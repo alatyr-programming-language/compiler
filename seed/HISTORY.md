@@ -2397,6 +2397,30 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.2 -> 0.8.3, PATCH: IR coverage batch and alias-shadow fix; no new surface for the user.
 # The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.4 -> 0.8.5   promoted 2026-11-28   seed/alatyr := Stage2
+#
+# WHY: non-literal panics refused to legacy emitter (fixing SIGILL crash), literal panics as inline write+exit syscalls (#1949).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 1986 hunks, 13873 added, 9191 removed. One sentence:
+# IR labels (.Lxir), frame-relative spills, and .byte sequences for syscall strings replace legacy conventions and push/pop pairs.
+# signal to STOP.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2148264 lines.
+# GAS SHA-256 (Stage2): cfe59c35e510bb51ba94f165c713bd456492ab73817883735559d9d07f15cec1.
+# Stage2 == Stage3 BINARY SHA-256:
+# d472702c1a5f0915005cd07b367c4c3606fd4509bc657e612ec859bba7d42098 (9241944 B).
+# All three answer `alatyr 0.8.5, spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.4) SHA-256:
+# 6edb6b6d779aff38e177ec8714c0b20f3b4b3b904f19fe3dc51ed27d6348bc90.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2148264 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.4 -> 0.8.5, PATCH: no behaviour change to user programs; the seed carries the IR panic handling.
+# The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------

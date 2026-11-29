@@ -134,6 +134,10 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.5 — 2026-11-28
+
+- Promote 0.8.4 -> 0.8.5: the seed carries inline write+exit syscalls for literal panics and refuses non-literal panics to the legacy emitter (#1949).
+
 ## 0.8.4 — 2026-11-26
 
 - **A range view `u[lo..hi]` over a byte-field struct array starts at element `lo` (#1289).** With

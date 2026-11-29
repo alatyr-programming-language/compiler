@@ -51,8 +51,8 @@ rs-ancestor: 55fba9086aeb2d197e4a1fe9c266722989a60abb
 # tree on every run, so a promotion that forgets to update them fails the gate instead of leaving the
 # file quietly describing a different compiler.
 #
-current-seed-sha256: 6edb6b6d779aff38e177ec8714c0b20f3b4b3b904f19fe3dc51ed27d6348bc90
-current-seed-version: 0.8.4
+current-seed-sha256: d472702c1a5f0915005cd07b367c4c3606fd4509bc657e612ec859bba7d42098
+current-seed-version: 0.8.5
 #
 # spec-pin: 1.12.0 (tag v1.12.0, spec commit 16a3d92)
 #
@@ -64,10 +64,10 @@ current-seed-version: 0.8.4
 # seed/HISTORY.md keep the pin as it stood when each was written — APPEND-ONLY history; this line, not those, is
 # the current claim.
 #
-# Promoted:      2026-11-26 (see the last entry in seed/HISTORY.md)
+# Promoted:      2026-11-28 (see the last entry in seed/HISTORY.md)
 # Promoted stage: Stage2, of a Stage1 == Stage2 == Stage3 convergence
-# GAS at promotion: 2125029 lines
-# GAS SHA-256:   4cf716c93caa40a54ae798c4b81b7b5aa7219f83aea9641c6d2fdeec6524c5eb
+# GAS at promotion: 2148264 lines
+# GAS SHA-256:   cfe59c35e510bb51ba94f165c713bd456492ab73817883735559d9d07f15cec1
 #
 # `current-seed-version` is the `version` field of `package.al` at the moment of the promotion, and by
 # the versioning order in CHANGELOG.md the two must agree at all times: the version moves ON a
