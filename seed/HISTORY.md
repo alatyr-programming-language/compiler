@@ -2405,7 +2405,7 @@ The original reading note, verbatim:
 #
 # THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 1986 hunks, 13873 added, 9191 removed. One sentence:
 # IR labels (.Lxir), frame-relative spills, and .byte sequences for syscall strings replace legacy conventions and push/pop pairs.
-# signal to STOP.
+# rbp-indexed load/store and explicit null checks.
 #
 # CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
 # Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2148264 lines.
@@ -2420,6 +2420,30 @@ The original reading note, verbatim:
 # The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
 #
 # VERSION 0.8.4 -> 0.8.5, PATCH: no behaviour change to user programs; the seed carries the IR panic handling.
+# The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.5 -> 0.8.6   promoted 2026-11-29   seed/alatyr := Stage2
+#
+# WHY: sign-only disagree tolerance in ib_coerce and VcLit context propagation (#1946) let the IR builder handle 149 more src functions, crossing the 70% threshold.
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 5990 hunks, 52959 added, 33584 removed. One sentence:
+# Legacy-to-IR backend switch: .LN labels and push/pop sequences replaced by .LxirN_K labels,
+# rbp-indexed load/store and explicit null checks.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2168017 lines.
+# GAS SHA-256 (Stage2): ce1ac109ddc92ff16c5a95b9db9ab979b92c36ba39eba2996cc931486f826486.
+# Stage2 == Stage3 BINARY SHA-256:
+# 3c9c5dacc6d0ff36dd7c86d21287d9bc6905a44b2e892806f9d9593dae7b91fc (9397592 B).
+# All three answer `alatyr 0.8.6, spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.5) SHA-256:
+# d472702c1a5f0915005cd07b367c4c3606fd4509bc657e612ec859bba7d42098.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2168017 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.5 -> 0.8.6, PATCH: internal IR coverage improvement, no user-visible behavior change.
 # The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 

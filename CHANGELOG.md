@@ -134,6 +134,10 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.6 — 2026-11-29
+
+- Promote 0.8.5 -> 0.8.6: sign-only disagree tolerance in ib_coerce and VcLit context propagation lift IR src coverage from 68.5% (3767/5502) to 71.2% (3916/5502) (#1946). Patch: internal IR coverage, no user-visible behavior change.
+
 ## 0.8.5 — 2026-11-28
 
 - Promote 0.8.4 -> 0.8.5: the seed carries inline write+exit syscalls for literal panics and refuses non-literal panics to the legacy emitter (#1949).
