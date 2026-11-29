@@ -76,7 +76,6 @@ aarch64	test/bare_prelude_print.al	run/133	#1200
 aarch64	test/bare_slice_field.al	run/133	#1191
 aarch64	test/bitcast_agg2word.al	run/133	#551
 aarch64	test/bitcast_agg2word_unchecked.al	run/133	#551
-aarch64	test/bitcast_ptr_struct.al	run/133	#1187
 aarch64	test/bitcast_ptr_struct_deref.al	run/133	#1188
 aarch64	test/byref_nested_field.al	run/133	#1187
 aarch64	test/callfield_generic.al	run/133	#1187
@@ -159,7 +158,6 @@ aarch64	test/fn_value_struct_ret.al	run/133	#1189
 aarch64	test/fold_capture_generic.al	run/133	#1196
 aarch64	test/fold_capture_multisite.al	run/133	#1196
 aarch64	test/for_aggregate_body_local.al	run/133	#1201
-aarch64	test/for_break_labels.al	run/133	#1202
 aarch64	test/for_in_global_array.al	run/133	#1201
 aarch64	test/for_in_global_struct_array.al	run/133	#1201
 aarch64	test/for_over_nonvar.al	run/133	#1201
@@ -292,7 +290,6 @@ aarch64	test/issue1421_for_direct_slice_call_narrow.al	run/133	#1200
 aarch64	test/issue1464_fnval_typed_controls.al	run/133	#1196
 aarch64	test/issue1464_owner_kind_controls.al	run/133	#1489
 aarch64	test/issue1497_block_scoped_shadow_const.al	run/133	#1502
-aarch64	test/issue1502_block_local_module_binding.al	run/133	#1502
 aarch64	test/issue1514_word_array_range_slice.al	run/133	#1288
 aarch64	test/issue1622_narrow_view_legacy_reslice.al	run/133	#1288
 aarch64	test/issue1684_out_u8_elem_last.al	run/139	#1692
@@ -833,7 +830,6 @@ riscv64	test/bare_prelude_print.al	run/133	#1200
 riscv64	test/bare_slice_field.al	run/133	#1191
 riscv64	test/bitcast_agg2word.al	run/133	#551
 riscv64	test/bitcast_agg2word_unchecked.al	run/133	#551
-riscv64	test/bitcast_ptr_struct.al	run/133	#1187
 riscv64	test/bitcast_ptr_struct_deref.al	run/133	#1188
 riscv64	test/byref_nested_field.al	run/133	#1187
 riscv64	test/callfield_generic.al	run/133	#1187
@@ -918,7 +914,6 @@ riscv64	test/fn_value_struct_ret.al	run/133	#1189
 riscv64	test/fold_capture_generic.al	run/133	#1196
 riscv64	test/fold_capture_multisite.al	run/133	#1196
 riscv64	test/for_aggregate_body_local.al	run/133	#1201
-riscv64	test/for_break_labels.al	run/133	#1202
 riscv64	test/for_in_global_array.al	run/133	#1201
 riscv64	test/for_in_global_struct_array.al	run/133	#1201
 riscv64	test/for_over_nonvar.al	run/133	#1201
@@ -1051,7 +1046,6 @@ riscv64	test/issue1421_for_direct_slice_call_narrow.al	run/133	#1200
 riscv64	test/issue1464_fnval_typed_controls.al	run/133	#1196
 riscv64	test/issue1464_owner_kind_controls.al	run/133	#1489
 riscv64	test/issue1497_block_scoped_shadow_const.al	run/133	#1502
-riscv64	test/issue1502_block_local_module_binding.al	run/133	#1502
 riscv64	test/issue1507_da_nested_elem_after_whole.al	run/133	#1194
 riscv64	test/issue1514_word_array_range_slice.al	run/133	#1288
 riscv64	test/issue1622_narrow_view_legacy_reslice.al	run/133	#1288
@@ -1807,7 +1801,6 @@ wasm	test/issue1421_for_direct_slice_call_narrow.al	run/134	#1200
 wasm	test/issue1464_fnval_typed_controls.al	run/134	#1196
 wasm	test/issue1464_owner_kind_controls.al	run/134	#1489
 wasm	test/issue1497_block_scoped_shadow_const.al	run/134	#1502
-wasm	test/issue1502_block_local_module_binding.al	run/134	#1502
 wasm	test/issue1507_da_nested_elem_after_whole.al	run/134	#1194
 wasm	test/issue1514_word_array_range_slice.al	run/134	#1288
 wasm	test/issue1622_narrow_view_legacy_reslice.al	run/134	#1288
