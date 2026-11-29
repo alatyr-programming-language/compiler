@@ -444,14 +444,19 @@ ib_ext_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, x : VRegId, to : IbKS) 
 }
 ## The value `x` at the type `to` sema gave its position (a binding, an argument, a result, a `break`
 ## or an arm value). An integer narrower than `to` that sema accepted there loses no value: it is
-## widened by `ext` (same signedness, or unsigned into signed). Any other mismatch is sema's two records
-## disagreeing, and the function is refused at `at`.
+## widened by `ext` (same signedness, or unsigned into signed). Same-width integers that differ only
+## in signedness are re-signed through `ext` (the bits are the same).  Any other mismatch is sema's
+## two records disagreeing, and the function is refused at `at`.
 ib_coerce := fn(bp : ptr(mut IbB), in out a : rt::Arena, x : VRegId, to : IbKS, at : ptr(Expr)) -> Option(VRegId) {
   from : IbKS = ib_vreg_ks(ib_b_f(bp), x)
   if ib_ks_eq(from, to) { return Option(VRegId).Some(x) }
-  widens := kty_is_int(from.ty) and kty_is_int(to.ty) and kty_bytes(from.ty) < kty_bytes(to.ty)
-    and (sgn_eq(from.sg, to.sg) or sgn_eq(from.sg, Sgn.SgU))
-  if widens { w := ib_ext_to(bp, a, x, to); return Option(VRegId).Some(w) }
+  if kty_is_int(from.ty) and kty_is_int(to.ty) {
+    widens := kty_bytes(from.ty) < kty_bytes(to.ty)
+      and (sgn_eq(from.sg, to.sg) or sgn_eq(from.sg, Sgn.SgU))
+    ## Same width, different sign: re-sign (the bits are identical at the same width).
+    resigns := kty_eq(from.ty, to.ty)
+    if widens or resigns { w := ib_ext_to(bp, a, x, to); return Option(VRegId).Some(w) }
+  }
   ib_no(bp, at, NyWhy.NwDisagree)
 }
 ## Narrow the 64-bit `x` to `to`: `fit` (traps `tk` when it does not fit) in a checked scope, `ext`
@@ -688,7 +693,11 @@ ib_bx_brand_ctor := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), c
   mut uk : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   match uko { Some(k) => { uk = k }; None => { return ib_no_call(bp, e, Construct.ECallBrand) } }
   ke := ib_ty(bp, e)?
-  if not ib_ks_eq(ke, uk) { return ib_no(bp, e, NyWhy.NwDisagree) }
+  if not ib_ks_eq(ke, uk) {
+    ## Same width, sign only: re-sign the brand's underlying to match sema.
+    if not (kty_eq(ke.ty, uk.ty) and kty_is_int(ke.ty)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+    uk = ke
+  }
   mut ae : Option(ptr(Expr)) = Option(ptr(Expr)).None
   match ah { Some(gq) => { ga := deref(arg_p(gq)); ae = Option(ptr(Expr)).Some(ga.e) }; None => {} }
   match ae {
@@ -926,7 +935,7 @@ ib_bx_var := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usiz
   match idv { Some(x) => { return ib_bx_global_at(bp, a, e, usize(x)) }; None => {} }
   found : IbBind = ib_lookup(bp, s, n)
   match found {
-    BdVal(r, rts, rtn) => { return ib_bx_local(bp, e, r) }
+    BdVal(r, rts, rtn) => { return ib_bx_local(bp, a, e, r) }
     ## A struct local is memory, never an IR value (§3.2): only a field read, a copy or an aggregate
     ## position reads it.
     BdAgg(fr, sd, ts, tn) => { return ib_no(bp, e, NyWhy.NwOutside) }
@@ -943,10 +952,20 @@ ib_bx_var := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usiz
   }
   ib_bx_global(bp, a, e, s, n)
 }
-ib_bx_local := fn(bp : ptr(mut IbB), e : ptr(Expr), r : VRegId) -> Option(VRegId) {
+## A local scalar variable read.  Sema's type `k` for the USE may differ from the vreg's type (from
+## the DECLARATION) when sema re-signs a value at context — e.g. a `u64` parameter used in a signed
+## comparison.  When only the signedness differs at the same width, re-sign through `ext` (a copy that
+## changes the annotation; the bits are the same).  Any other mismatch is a real disagreement (D6).
+ib_bx_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), r : VRegId) -> Option(VRegId) {
   k := ib_ty(bp, e)?
-  if not ib_ks_eq(ib_vreg_ks(ib_b_f(bp), r), k) { return ib_no(bp, e, NyWhy.NwDisagree) }
-  Option(VRegId).Some(r)
+  vk : IbKS = ib_vreg_ks(ib_b_f(bp), r)
+  if ib_ks_eq(vk, k) { return Option(VRegId).Some(r) }
+  ## Same kernel type, different signedness: the value is the same bits; re-sign it.
+  if kty_eq(vk.ty, k.ty) and kty_is_int(vk.ty) {
+    rs := ib_ext_to(bp, a, r, k)
+    return Option(VRegId).Some(rs)
+  }
+  ib_no(bp, e, NyWhy.NwDisagree)
 }
 ## The one value declaration named `[s, s+n)`: the declaration whose own name span it IS (the twins'
 ## front half rewrites a resolved `m::NAME` to its target's name span, `driver::d_qual_expr`), else the
@@ -5334,9 +5353,14 @@ ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
           match fo {
             Some(fld) => {
               k := ib_ty(bp, e)?
-              if not ib_ks_eq(k, IbKS(ty = fld.ty, sg = fld.sg)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+              fk := IbKS(ty = fld.ty, sg = fld.sg)
+              if not ib_ks_eq(k, fk) {
+                ## Same width, sign only: load at the field's type, then re-sign.
+                if not (kty_eq(k.ty, fk.ty) and kty_is_int(k.ty)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+              }
               pb := ib_place_base(pl)
-              lv := ib_load_at(bp, a, pb, ib_fld_plus(fld, pl.off))
+              mut lv := ib_load_at(bp, a, pb, ib_fld_plus(fld, pl.off))
+              if not ib_ks_eq(k, fk) { lv = ib_ext_to(bp, a, lv, k) }
               return Option(VRegId).Some(lv)
             }
             None => {}
@@ -5430,9 +5454,13 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
   match fo {
     Some(fld) => {
       k := ib_ty(bp, e)?
-      if not ib_ks_eq(k, IbKS(ty = fld.ty, sg = fld.sg)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+      fk := IbKS(ty = fld.ty, sg = fld.sg)
+      if not ib_ks_eq(k, fk) {
+        if not (kty_eq(k.ty, fk.ty) and kty_is_int(k.ty)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+      }
       opv := o_vreg(pa.v)
-      lv := ib_load_at(bp, a, opv, fld)
+      mut lv := ib_load_at(bp, a, opv, fld)
+      if not ib_ks_eq(k, fk) { lv = ib_ext_to(bp, a, lv, k) }
       return Option(VRegId).Some(lv)
     }
     None => {}
@@ -5555,7 +5583,9 @@ ib_bx_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr),
   mut eok := false
   match ek { Some(x) => { dk = x; eok = true } None => {} }
   if not eok { return ib_no(bp, e, NyWhy.NwOutside) }
-  if not ib_ks_eq(k, dk) { return ib_no(bp, e, NyWhy.NwDisagree) }
+  if not ib_ks_eq(k, dk) {
+    if not (kty_eq(k.ty, dk.ty) and kty_is_int(k.ty)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+  }
   if not iok {
     ## #1865: a runtime index — §1 item 3's `bound`. The index is evaluated first (an unsigned value,
     ## `ib_index`), then checked against the run's `cells` in a checked scope (Types §6.4, CG-13: the
@@ -7917,7 +7947,10 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     }
     return
   }
-  vo : Option(VRegId) = ib_bx(bp, a, e)
+  ## Use the function's return type as context, so a VcLit return expression (e.g. `return 0`) is
+  ## built at the known type instead of refused (#1946).
+  rk := IbKS(ty = fn_ret_ty(ib_b_f(bp)), sg = fn_ret_sg(ib_b_f(bp)))
+  vo : Option(VRegId) = ib_value_at(bp, a, e, rk)
   match vo { Some(v) => { ib_ret_value(bp, a, v, e) }; None => {} }
 }
 ## What the result convention says of an aggregate result type `[s, s+n)`: the word count it is
