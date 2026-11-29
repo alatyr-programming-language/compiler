@@ -1089,12 +1089,30 @@ ib_bool_operand := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
 }
 
 ## A comparison. Both operands carry sema's types and must agree; the predicate's `s`/`u` is theirs.
+## When one operand is VcLit (an untyped literal), the typed operand is built first and its type is
+## used as context for the VcLit one (#1946).
 ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
   cc : Cc = ib_bin_cc(b)
   ## IR-36: an equality over views compares content, not words.
   if ib_bin_is_eqne(b) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_eq(bp, a, e, b, l, r) }
-  lv := ib_bx(bp, a, l)?
-  rv := ib_bx(bp, a, r)?
+  lt : VTy = sty_get(l)
+  rt2 : VTy = sty_get(r)
+  mut lv : VRegId = VRegId(0)
+  mut rv : VRegId = VRegId(0)
+  if vty_is_lit(lt) and not vty_is_lit(rt2) {
+    ## Right typed, left VcLit: build right first, use its type as context for left.
+    rv = ib_bx(bp, a, r)?
+    rk0 : IbKS = ib_vreg_ks(ib_b_f(bp), rv)
+    lv = ib_value_at(bp, a, l, rk0)?
+  } else if vty_is_lit(rt2) and not vty_is_lit(lt) {
+    ## Left typed, right VcLit: build left first, use its type as context for right.
+    lv = ib_bx(bp, a, l)?
+    lk0 : IbKS = ib_vreg_ks(ib_b_f(bp), lv)
+    rv = ib_value_at(bp, a, r, lk0)?
+  } else {
+    lv = ib_bx(bp, a, l)?
+    rv = ib_bx(bp, a, r)?
+  }
   lk : IbKS = ib_vreg_ks(ib_b_f(bp), lv)
   rk : IbKS = ib_vreg_ks(ib_b_f(bp), rv)
   if not ib_ks_eq(lk, rk) { return ib_no(bp, e, NyWhy.NwDisagree) }
@@ -1110,14 +1128,15 @@ ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstB
 
 ## Two values, built in source order.
 IbPair := struct { l : VRegId, r : VRegId }
-## An integer operator `e`: its operands, built first (so a construct outside the subset is named before
-## any type is asked for), and the integer result type sema recorded for `e`, which both must have.
+## An integer operator `e`: the integer result type sema recorded for `e`, then its operands built at
+## that type — so a VcLit literal operand (sema left it untyped) is built at the expression's declared
+## type instead of refusing (#1946). Both operands must agree with the result type.
 ## (Flat, not `k : IbKS`: an `Option` of a struct holding a struct crashes the GAS dump path, #912.)
 IbIntOp := struct { ty : Kty, sg : Sgn, l : VRegId, r : VRegId }
 ib_int_operands := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), l : ptr(Expr), r : ptr(Expr)) -> Option(IbIntOp) {
-  lv := ib_bx(bp, a, l)?
-  rv := ib_bx(bp, a, r)?
   k := ib_int_ty(bp, e)?
+  lv := ib_value_at(bp, a, l, k)?
+  rv := ib_value_at(bp, a, r, k)?
   f := ib_b_f(bp)
   if not ib_ks_eq(ib_vreg_ks(f, lv), k) or not ib_ks_eq(ib_vreg_ks(f, rv), k) {
     ib_refuse_expr(bp, e, NyWhy.NwDisagree)
@@ -7741,37 +7760,9 @@ ib_global_addr := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, d : De
   pa
 }
 
-## The value of `e` at the type `k` of the struct field it initializes. A literal-only expression no
-## context typed (`VcLit`: sema gives a call argument its parameter's type, not yet a struct literal's
-## initializer its field's) takes the field's DECLARED type, the context Types §2.3 names: its exact
-## value as a constant at `k`, refused in a checked scope when `k` cannot hold it (sema accepts only
-## one that fits) and wrapped inside `unchecked`, as `ib_lit_const` does and for the same reason
-## (#1627). Anything else is `ib_value_at`.
+## Build `e` at a known context type `k`.  Since #1946 `ib_value_at` carries the VcLit handling
+## this function once held; retained as an alias so callers that document "context type" keep the name.
 ib_value_ctx := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS) -> Option(VRegId) {
-  t : VTy = sty_get(e)
-  if vty_is_lit(t) and kty_is_int(k.ty) {
-    ## A source literal above `i64`'s range is carried as its 64-bit pattern (`parser::int_at`, #881):
-    ## its value is that pattern read as a `u64`, which only a `u64` position holds.
-    po : Option(i64) = ib_u64_pattern_lit(bp, e)
-    match po {
-      Some(pv) => {
-        if not ib_ks_eq(k, ib_ks_i64(Sgn.SgU)) { return ib_no(bp, e, NyWhy.NwLit) }
-        pd := ib_konst(bp, a, k, pv)
-        return Option(VRegId).Some(pd)
-      }
-      None => {}
-    }
-    fo : Option(i64) = ib_lit_fold(e)
-    match fo {
-      Some(v) => {
-        if not ib_fold_fits(v, k) and not ib_b_unch(bp) { return ib_no(bp, e, NyWhy.NwLit) }
-        cv := ib_canon(v, k)
-        d := ib_konst(bp, a, k, cv)
-        return Option(VRegId).Some(d)
-      }
-      None => {}
-    }
-  }
   ib_value_at(bp, a, e, k)
 }
 
@@ -8353,11 +8344,12 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     BdNone => { ib_bs_global_assign(bp, a, h, ns, nl, v) }
   }
 }
-## A declaration's fresh vreg, holding its initializer at the binding's type.
+## A declaration's fresh vreg, holding its initializer at the binding's type.  The binding type is
+## resolved FIRST so that an untyped literal initializer (`x := 0`, VcLit) is built at the declared
+## type through `ib_value_at`'s context-type path (#1946).
 ib_decl_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, v : ptr(Expr)) -> Option(VRegId) {
-  vv := ib_bx(bp, a, v)?
   bk := ib_decl_ty(bp, h, ns)?
-  cv := ib_coerce(bp, a, vv, bk, v)?
+  cv := ib_value_at(bp, a, v, bk)?
   nv := ib_fresh(bp, a, bk)
   ib_mov(bp, a, nv, cv)
   Option(VRegId).Some(nv)
@@ -8368,8 +8360,34 @@ ib_assign_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, dv : VRegId, v : ptr
   co : Option(VRegId) = ib_value_at(bp, a, v, dk)
   match co { Some(cv) => { ib_mov(bp, a, dv, cv) }; None => {} }
 }
-## Build `e` and take it at the type `k` its position gives it (`ib_coerce`).
+## Build `e` and take it at the type `k` its position gives it (`ib_coerce`).  When `e` is a literal
+## or literal-only expression whose own type sema left unrecorded (`VcLit`), `k` acts as the context
+## type: the fold emits the value at `k` directly instead of refusing the function (#1946).
 ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS) -> Option(VRegId) {
+  t : VTy = sty_get(e)
+  if vty_is_lit(t) and kty_is_int(k.ty) {
+    ## A source literal above `i64`'s range is carried as its 64-bit pattern (`parser::int_at`, #881):
+    ## its value is that pattern read as a `u64`, which only a `u64` position holds.
+    po : Option(i64) = ib_u64_pattern_lit(bp, e)
+    match po {
+      Some(pv) => {
+        if not ib_ks_eq(k, ib_ks_i64(Sgn.SgU)) { return ib_no(bp, e, NyWhy.NwLit) }
+        pd := ib_konst(bp, a, k, pv)
+        return Option(VRegId).Some(pd)
+      }
+      None => {}
+    }
+    fo : Option(i64) = ib_lit_fold(e)
+    match fo {
+      Some(v) => {
+        if not ib_fold_fits(v, k) and not ib_b_unch(bp) { return ib_no(bp, e, NyWhy.NwLit) }
+        cv := ib_canon(v, k)
+        d := ib_konst(bp, a, k, cv)
+        return Option(VRegId).Some(d)
+      }
+      None => {}
+    }
+  }
   v := ib_bx(bp, a, e)?
   ib_coerce(bp, a, v, k, e)
 }
