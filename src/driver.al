@@ -2254,15 +2254,28 @@ d_insert_arg := fn(ah : Option(ptr(mut Arg)), k : usize, ae : ptr(Expr), na : pt
   }
   ah
 }
-## If Call `e` (span cs,cl; nargs; arg head ah) omits its allocator param, splice `ptr(amb)` at it.
+## If Call `e` (span cs,cl; nargs; arg head ah) omits its allocator param, splice the ambient at it.
+## `amb` is an arena-linked expression pointer. When bit 0 is CLEAR (step 1, `alloc::with`), the
+## ambient is a `mut Arena` local and needs `AddrOf` to become `ptr(mut Arena)`. When bit 0 is SET
+## (step 2, enclosing function's own parameter, #1468), the ambient IS the `ptr(mut Arena)` — inject
+## directly, no `AddrOf`.
 d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut Arg)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
   di1 := d_alloc_callee(decls, cs, cl, na, src)
   if di1 != 0 {
     k := d_arena_param_idx(decls, di1 - 1, na, src)
     p := d_param_count(decls, di1 - 1, na)
     if k >= 0 and nargs + 1 == p {
-      aexpr := unchecked bitcast(ptr(Expr), amb)
-      addr := unchecked bitcast(ptr(Expr), parser::newnode(na, Expr.AddrOf(aexpr)))
+      ## §5.5 step 2 (#1468): when `amb` is tagged (bit 0 set via +1), the ambient IS the
+      ## ptr(mut Arena) parameter — inject its Var directly. Step 1: wrap in AddrOf.
+      ## unchecked-ok: amb is an arena-linked Expr pointer carried as usize (the tagged-pointer convention)
+      mut addr : ptr(Expr) = unchecked bitcast(ptr(Expr), amb)
+      if amb % 2 == 1 {
+        ## unchecked-ok: strip the tag bit to recover the arena-linked Expr pointer
+        addr = unchecked bitcast(ptr(Expr), amb - 1)
+      } else {
+        ## unchecked-ok: wrap the arena-linked Expr pointer in a new AddrOf node
+        addr = unchecked bitcast(ptr(Expr), parser::newnode(na, Expr.AddrOf(addr)))
+      }
       nh := d_insert_arg(ah, usize(k), addr, na)
       nc := Expr.Call(cs, cl, nargs + 1, nh)
       deref(unchecked bitcast(ptr(mut Expr), e)) = nc
@@ -3127,7 +3140,37 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
     ## the function-only capture pass below.
     d_lift_expr(d.value, d.mod_start, d.mod_len, decls, na, tar)
     if d.is_fn {
-      d_elide_alloc_stmts(d.body_stmts, 0, decls, na, src)
+      ## §5.5 step 2 (#1468): when this function declares its own `ptr(mut Arena)` parameter, that
+      ## parameter IS the ambient allocator for the body — calls that elide get it injected directly.
+      ## Step 1 (`alloc::with`) overrides step 2 inside its scope (the recursive walk's nesting).
+      ## The tagged-pointer convention (bit 0 set) tells `d_elide_call` to inject the Var directly
+      ## instead of wrapping it in AddrOf.
+      mut s2amb : usize = 0
+      s2k := d_arena_param_idx(decls, i, na, src)
+      if s2k >= 0 {
+        mut s2ph := d.params_head
+        mut s2j : usize = 0
+        loop {
+          match s2ph {
+            Some(s2phq) => {
+              s2pm := deref(param_p(s2phq))
+              if s2j == usize(s2k) {
+                s2ve := parser::newnode(na, Expr.Var(s2pm.ns, s2pm.nl))
+                ## unchecked-ok: tag the arena-linked Expr pointer with bit 0 for step 2 convention
+                s2amb = unchecked bitcast(usize, s2ve) + 1
+              }
+              s2j = s2j + 1
+              s2ph = s2pm.next
+            }
+            None => { break }
+          }
+        }
+      }
+      d_elide_alloc_stmts(d.body_stmts, s2amb, decls, na, src)
+      ## §5.5 step 2 (#1468): when the function's body has a trailing return expression (d.value), that
+      ## expression is NOT part of body_stmts — the parser stores it separately (parser.al line 6724).
+      ## Walk it too: a call in `fn(a : ptr(mut Arena)) -> T { callee(x) }` is in d.value, not stmts.
+      if s2amb != 0 { d_elide_alloc_expr(d.value, s2amb, decls, na, src) }
       d_capture_pass(d.body_stmts, d.value, decls, na, d.params_head, src)
       d_lift_stmts(d.body_stmts, d.mod_start, d.mod_len, decls, na, tar)
     }
@@ -8505,6 +8548,14 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       pr2 := parser::parse_program(pc2, decls, tar)
       match pr2 {
         Result::Ok(n2) => {
+          ## §5.5 / #1468 — the driver's allocator-elision pass, the for-loop desugaring and the
+          ## index-op desugaring must run in single-file `check` as well as in multi-file `check_files`
+          ## and in every build path: without them, `alloc::with` splicing, `for` lowering, index
+          ## assignment lowering and step-2 ambient injection do not happen, and sema rejects
+          ## well-formed programs. `check_files` calls the same three at line 8189.
+          d_lift_lambdas(decls, ptr(na), ptr(tar), base)
+          d_desugar_iter_for(decls, ptr(na), base)
+          d_desugar_index_ops(decls, ptr(na), base)
           ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): collect and hand over the instance set, as
           ## `build` does, so `check` and `build` reach the same per-instance verdict.
           lower::collect_program(ptr(decls), base, ptr(na), na)

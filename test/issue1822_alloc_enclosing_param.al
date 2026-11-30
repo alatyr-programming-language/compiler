@@ -1,7 +1,5 @@
 ## Functions §5.5 step (2): within a function body its own allocator parameter IS the ambient, so the
-## call `take(41)` inside `outer` binds `take`'s `ar` to `outer`'s `ar`, and 41 to `x`. Not implemented
-## yet (#1468): the call-binding check (#1822) refuses it at check, located and naming `ar`, instead of
-## a build that reads `ar` and `x` from stray registers. 41 + 1 = 42 once #1468 lands.
+## call `take(41)` inside `outer` binds `take`'s `ar` to `outer`'s `ar`, and 41 to `x`. 41 + 1 = 42.
 sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
 take := fn(ar : ptr(mut Arena), x : u64) -> u64 { x + 1 }
 outer := fn(ar : ptr(mut Arena)) -> u64 { take(41) }
