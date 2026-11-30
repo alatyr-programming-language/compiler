@@ -69,7 +69,12 @@ pub agg_field_of := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx))
   proot := ptr_place_root(base, cx)
   bt := agg_base_struct_span(base, cx)
   if bt.n != 0 {
-    ft := field_type_span(cx.decls, cx.src, bt.s, bt.n, fs, fl, deref(cx.mar))
+    mut ft := field_type_span(cx.decls, cx.src, bt.s, bt.n, fs, fl, deref(cx.mar))
+    ## #1654 — in a generic instance, a field whose declared type is the type PARAMETER (`v : T` in
+    ## `Box(T)`) resolves to `T`, not to the substituted concrete type. Without this, the aggregate gate
+    ## sees `T` (not a struct/enum) and classifies the field as scalar, so enum/struct field data is lost.
+    if cx.gp_l != 0 and cx.it_l != 0 and ft.n != 0 and lower_ctx::streq(cx.src, ft.s, ft.n, cx.gp_s, cx.gp_l) { ft = CSpan(s = cx.it_s, n = cx.it_l) }
+    else if cx.gp2_l != 0 and cx.it2_l != 0 and ft.n != 0 and lower_ctx::streq(cx.src, ft.s, ft.n, cx.gp2_s, cx.gp2_l) { ft = CSpan(s = cx.it2_s, n = cx.it2_l) }
     ftb := base_type_name(cx.src, ft.s, ft.n)
     ## an aggregate FIELD is passed BY REFERENCE (its address) so `display` recurses into it — a
     ## struct/enum field, OR an ARRAY `[T; N]` / TUPLE `(…)` field (its type text starts `[`/`(`).

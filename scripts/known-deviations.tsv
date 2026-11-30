@@ -292,6 +292,7 @@ aarch64	test/issue1464_owner_kind_controls.al	run/133	#1489
 aarch64	test/issue1497_block_scoped_shadow_const.al	run/133	#1502
 aarch64	test/issue1514_word_array_range_slice.al	run/133	#1288
 aarch64	test/issue1622_narrow_view_legacy_reslice.al	run/133	#1288
+aarch64	test/issue1654_generic_enum_field_return.al	run/133	#1654
 aarch64	test/issue1684_out_u8_elem_last.al	run/139	#1692
 aarch64	test/issue1684_out_u8_elem_mid.al	run/139	#1692
 aarch64	test/issue169_native_byte_abi_unsupported.al	run/133	#1191
@@ -372,7 +373,7 @@ aarch64	test/issue926_const_chain_ok.al	run/133	#1189
 aarch64	test/issue926_const_qualified_same_name_ok.al	run/1	#1567
 aarch64	test/issue986_expect_call_receiver.al	run/133	#1200
 aarch64	test/issue986_expect_multiword_value_reject.al	run/133	#1200
-aarch64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1193
+aarch64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
 aarch64	test/issue987_vec_index_ops.al	run/133	#1200
 aarch64	test/issue987_vec_str_enum_result.al	run/133	#1200
 aarch64	test/issue987_vec_struct_result.al	run/133	#1200
@@ -1049,6 +1050,7 @@ riscv64	test/issue1497_block_scoped_shadow_const.al	run/133	#1502
 riscv64	test/issue1507_da_nested_elem_after_whole.al	run/133	#1194
 riscv64	test/issue1514_word_array_range_slice.al	run/133	#1288
 riscv64	test/issue1622_narrow_view_legacy_reslice.al	run/133	#1288
+riscv64	test/issue1654_generic_enum_field_return.al	run/133	#1654
 riscv64	test/issue1684_out_u8_elem_last.al	run/139	#1692
 riscv64	test/issue1684_out_u8_elem_mid.al	run/139	#1692
 riscv64	test/issue169_native_byte_abi_unsupported.al	run/133	#1191
@@ -1129,7 +1131,7 @@ riscv64	test/issue926_const_chain_ok.al	run/133	#1189
 riscv64	test/issue926_const_qualified_same_name_ok.al	run/1	#1567
 riscv64	test/issue986_expect_call_receiver.al	run/133	#1200
 riscv64	test/issue986_expect_multiword_value_reject.al	run/133	#1200
-riscv64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1193
+riscv64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
 riscv64	test/issue987_vec_index_ops.al	run/133	#1200
 riscv64	test/issue987_vec_str_enum_result.al	run/133	#1200
 riscv64	test/issue987_vec_struct_result.al	run/133	#1200
@@ -1804,6 +1806,7 @@ wasm	test/issue1497_block_scoped_shadow_const.al	run/134	#1502
 wasm	test/issue1507_da_nested_elem_after_whole.al	run/134	#1194
 wasm	test/issue1514_word_array_range_slice.al	run/134	#1288
 wasm	test/issue1622_narrow_view_legacy_reslice.al	run/134	#1288
+wasm	test/issue1654_generic_enum_field_return.al	run/134	#1654
 wasm	test/issue1684_out_u8_elem_last.al	run/134	#1692
 wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692
 wasm	test/issue169_native_byte_abi_unsupported.al	run/134	#1191
@@ -1882,7 +1885,7 @@ wasm	test/issue926_const_chain_ok.al	run/134	#1204
 wasm	test/issue926_const_qualified_same_name_ok.al	run/1	#1567
 wasm	test/issue986_expect_call_receiver.al	run/134	#1200
 wasm	test/issue986_expect_multiword_value_reject.al	run/134	#1200
-wasm	test/issue987_user_generic_ufcs_not_completed.al	run/134	#1193
+wasm	test/issue987_user_generic_ufcs_not_completed.al	run/134	#1654
 wasm	test/issue987_vec_index_ops.al	run/134	#1186
 wasm	test/issue987_vec_str_enum_result.al	run/134	#1186
 wasm	test/issue987_vec_struct_result.al	run/134	#1186
@@ -2266,8 +2269,6 @@ x86_64	test/inout_agg_whole_assign_in_alias.al	compile/1	#1637
 x86_64	test/inout_agg_whole_assign_in_alias_part.al	compile/1	#1637
 x86_64	test/issue1065_het_eq_declared.al	run/1	#1065
 x86_64	test/issue1065_het_eq_undeclared.al	run/42	#1065
-x86_64	test/issue987_user_generic_ufcs_not_completed.al	run/139	#1654
 x86_64	test/package/ir38_deref_foreign_amb/package.al	run/41	#1797
 x86_64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
 x86_64	test/package/issue972_stem_file_reject/src/a-b.al	compile/13	#972
-x86_64	test/package/issue987_user_module_alloc__vec_not_completed/package.al	run/139	#1654

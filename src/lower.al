@@ -12424,7 +12424,13 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
         return
       }
       fbt := agg_base_struct_span(fbase, cx)
-      fft := field_type_span(cx.decls, cx.src, fbt.s, fbt.n, ffs, ffl, deref(cx.mar))
+      mut fft := field_type_span(cx.decls, cx.src, fbt.s, fbt.n, ffs, ffl, deref(cx.mar))
+      ## #1654 — in a generic instance (`bget(T:type, b:ptr(Box(T))) -> T` at T=E) the base struct span
+      ## is the UNSUBSTITUTED `Box(T)`, so `field_type_span` resolves `v : T` to the PARAMETER `T`. The
+      ## `enum_decl_of("T")` below returns -1 and the field falls to the zero fallback. Substitute the
+      ## function-level type-param mapping (T -> E) so the enum gate sees the concrete type.
+      if cx.gp_l != 0 and cx.it_l != 0 and fft.n != 0 and lower_ctx::streq(cx.src, fft.s, fft.n, cx.gp_s, cx.gp_l) { fft = CSpan(s = cx.it_s, n = cx.it_l) }
+      else if cx.gp2_l != 0 and cx.it2_l != 0 and fft.n != 0 and lower_ctx::streq(cx.src, fft.s, fft.n, cx.gp2_s, cx.gp2_l) { fft = CSpan(s = cx.it2_s, n = cx.it2_l) }
       ffbn := base_type_name(cx.src, fft.s, fft.n)
       mut ffw := 0
       if fbt.n != 0 and fft.n != 0 and enum_decl_of(cx.decls, cx.src, ffbn.s, ffbn.n) >= 0 { ffw = 1 + enum_inst_words(cx.decls, cx.src, fft.s, fft.n, deref(cx.mar)) }
@@ -13605,10 +13611,20 @@ emit_struct_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx
         return
       }
       fbt := agg_base_struct_span(fbase, cx)
-      fft := field_type_span(cx.decls, cx.src, fbt.s, fbt.n, ffs, ffl, deref(cx.mar))
+      mut fft := field_type_span(cx.decls, cx.src, fbt.s, fbt.n, ffs, ffl, deref(cx.mar))
+      ## #1654 — in a generic instance (`bget(T:type, b:ptr(Box(T))) -> T`) the base struct span is the
+      ## UNSUBSTITUTED `Box(T)`, so `field_type_span` resolves field `v : T` to the PARAMETER `T`, not to
+      ## the concrete `E`. Without substitution `enum_decl_of("T")` returns -1 and the field falls to the
+      ## `$0` fallback — a silent zero return. Substitute the function's own type-param mapping (T -> E) so
+      ## the aggregate gate below sees the actual type, following the pattern at line 12000.
+      if cx.gp_l != 0 and cx.it_l != 0 and fft.n != 0 and lower_ctx::streq(cx.src, fft.s, fft.n, cx.gp_s, cx.gp_l) { fft = CSpan(s = cx.it_s, n = cx.it_l) }
+      else if cx.gp2_l != 0 and cx.it2_l != 0 and fft.n != 0 and lower_ctx::streq(cx.src, fft.s, fft.n, cx.gp2_s, cx.gp2_l) { fft = CSpan(s = cx.it2_s, n = cx.it2_l) }
       ffbn := base_type_name(cx.src, fft.s, fft.n)
       mut ffw := 0
       if fbt.n != 0 and fft.n != 0 and struct_decl_of(cx.decls, cx.src, ffbn.s, ffbn.n) >= 0 { ffw = struct_words(cx.decls, cx.src, fft.s, fft.n, deref(cx.mar)) }
+      ## #1654 — an ENUM-typed field is also multi-word (disc + payload). Without this the enum field fell
+      ## to the `$0` fallback. `agg_field_of` (place.al:78) already handles enum fields; this matches it.
+      if ffw == 0 and fbt.n != 0 and fft.n != 0 and enum_decl_of(cx.decls, cx.src, ffbn.s, ffbn.n) >= 0 { ffw = 1 + enum_inst_words(cx.decls, cx.src, fft.s, fft.n, deref(cx.mar)) }
       if ffw == 0 {
         push_str(sb, "  movq $0, %rax\n  movq $0, %rdx\n")
         return
@@ -33648,13 +33664,11 @@ fill_inferred_targs := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms
   if di < 0 { return }
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
   if not d.is_generic { return }
-  ## only a callee DECLARED in the standard library's `alloc::vec` (`module_is_stdlib`: the resolved
-  ## declaration's own module by identity, not by its mangled text — a package's own module file
-  ## `src/alloc__vec.al` mangles the same, Modules §6.6): the explicit form is measured right only
-  ## there. A user generic over a user generic struct (`bget(E, ptr(Box(E)))`, `second(E,
-  ## ptr(Pair(E)))`) answers wrong explicitly (103 for 42, #1654), so completing it would turn the
-  ## implicit call's trap into a wrong value.
-  if not module_is_stdlib(src, d.mod_start, d.mod_len, "alloc__vec") { return }
+  ## #987/#1654 — previously only a callee declared in `alloc::vec` was completed, because a user
+  ## generic over a user generic struct (`bget(E, ptr(Box(E)))`) answered wrong explicitly (#1654:
+  ## the type-param field read returned `{0,0}`). With #1654 fixed (the type-param substitution in
+  ## `emit_enum_value`'s / `emit_struct_value`'s `Expr::Field` handler + `agg_field_of`), the explicit
+  ## form is correct for user generics too — the guard is removed.
   ## the type parameters lead and are all omitted; the first value parameter is `ptr([mut] X)`
   mut ntpc : usize = 0
   mut recv : Option(ptr(mut Param)) = Option(ptr(mut Param)).None
