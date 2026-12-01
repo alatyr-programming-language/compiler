@@ -8421,6 +8421,21 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
       None => {}
     }
   }
+  ## A literal `0` in a pointer position (Types §3.1: the null pointer constant). sema_vty_ctx does
+  ## not push VcPtr (doing so exposes latent overload-resolution bugs as disagrees, #1954), so a null
+  ## literal in a struct field, call argument, or annotated binding still carries VcLit; the builder
+  ## knows the kernel type is KPtr from its own context, so it folds the literal here.
+  if vty_is_lit(t) and kty_is_ptr(k.ty) {
+    pfo : Option(i64) = ib_lit_fold(e)
+    match pfo {
+      Some(pv) => {
+        if pv != 0 { return ib_no(bp, e, NyWhy.NwLit) }
+        pd := ib_konst(bp, a, k, 0)
+        return Option(VRegId).Some(pd)
+      }
+      None => {}
+    }
+  }
   v := ib_bx(bp, a, e)?
   ib_coerce(bp, a, v, k, e)
 }
