@@ -2472,3 +2472,30 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.3 -> 0.8.4, PATCH: cross-module callee and struct-literal path-head; no new surface for the user.
 # The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.6 -> 0.8.7   promoted 2026-12-01   seed/alatyr := Stage2
+#
+# WHY: null pointer literal folding in the IR builder (#1954). The builder's ib_value_at now
+# folds a literal 0 in a pointer context (Types §3.1 null pointer constant), without pushing
+# VcPtr through sema_vty_ctx (which exposed latent overload-resolution bugs as disagrees).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 236 hunks, 3268 added, 1976 removed. One sentence:
+# Four compiler-internal functions whose null-pointer-literal arguments previously prevented
+# IR selection now go through the shared IR path, replacing legacy register-save prologues
+# with the IR selector's frame-based calling convention.
+#
+# CONVERGENCE (bump first; scripts/fixpoint.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2169944 lines.
+# GAS SHA-256 (Stage2): 9657fb108e1dc9cdf36cfcd6276a7450ee64579fa1fcd436e51c6c62fb42e456.
+# Stage2 == Stage3 BINARY SHA-256:
+# a9ede75a804334645d630b433295de02520a8611618be86722c8f178ef23ec75 (9409832 B).
+# All three answer `alatyr 0.8.7, spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.6) SHA-256:
+# 3c9c5dacc6d0ff36dd7c86d21287d9bc6905a44b2e892806f9d9593dae7b91fc.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2169944 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.6 -> 0.8.7, PATCH: null pointer literal IR path; no user-visible behavior change.
+# The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
