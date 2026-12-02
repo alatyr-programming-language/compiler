@@ -501,7 +501,9 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
   gdo : Option(Decl) = sx_sym_decl(x, ip)
   match gdo {
     Some(g) => {
-      if not lower_layout::global_has_scalar_cell(g) or not global_needs_storage(x.src, g) { return false }
+      ## #1960: a folded `Option(ptr(T))` global is one word at its label too (the data emitter's `global_folded_span` arm).
+      has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
+      if not has_cell or not global_needs_storage(x.src, g) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
       sx_put(sb, "(%rip), %rax\n")

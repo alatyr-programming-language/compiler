@@ -2900,7 +2900,7 @@ global_folded_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : u
   if di < 0 { return CSpan(s = 0, n = 0) }
   d := deref(lower_ctx::decl_get(decls, usize(di)))
   lt := local_type_span(src, d.name_start, d.name_len)
-  if is_niche_folded(src, lt.s, lt.n) { return CSpan(s = lt.s, n = lt.n) }
+  if lower_layout::global_has_folded_ptr_cell(d, src) { return CSpan(s = lt.s, n = lt.n) }
   CSpan(s = 0, n = 0)
 }
 ## #824 — the NICHE-FOLDED ELEMENT type of a module-level array global declared `[Option(ptr(T)); N]`

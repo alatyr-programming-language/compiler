@@ -4506,6 +4506,19 @@ pub DECL_KIND_TEST : u8 = 5
 pub global_has_scalar_cell := fn(d : Decl) -> bool {
   d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and d.name_len != 0 and ex_value_is_scalar(d.value)
 }
+## Is module declaration `d` a `mut` global DECLARED with a niche-folded type
+## (`mut G : Option(ptr(T)) = Option.None`, #823)? Types §6.2 makes such a type exactly pointer-width,
+## `None` the all-zero word, so its one data cell is that word. x86_64's data emitter, its legacy reads
+## and stores (`lower::global_folded_span`) and the shared IR's whole-object read (#1960) all ask this.
+## The annotation decides: the initializer's bare `Option.None` names no type argument.
+## aarch64, riscv64 and wasm do NOT lay such a global out as this one word yet (#1961), so their
+## selectors never address it; only x86_64's does.
+pub global_has_folded_ptr_cell := fn(d : Decl, src : ptr(u8)) -> bool {
+  if d.is_fn or d.kind != DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 { return false }
+  if not ast::local_is_mut(src, d.name_start) { return false }
+  lt := ast::local_type_span(src, d.name_start, d.name_len)
+  lt.n != 0 and is_niche_folded(src, lt.s, lt.n)
+}
 ## Does module declaration `d` own a RUN of one-word cells — a fixed array whose initializer is all
 ## integer literals? `emit_a64_global_cells` / its riscv64 peer emit `<name>: .quad v0 .quad v1 …`,
 ## ONE `.quad` PER ELEMENT whatever the element's declared width (measured on `main`: `[u64; 2]`,

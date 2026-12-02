@@ -2903,6 +2903,16 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
   match deref(e) {
     Expr::StructLit(ss, sl, nf, fh) => { return ib_struct_named(bp, a, ss, sl) }
     Expr::Var(s, n) => {
+      ## #1960: a folded `Option(ptr(T))` global names the enum its annotation declares.
+      fg : Option(u64) = ib_folded_global(bp, s, n)
+      match fg {
+        Some(x) => {
+          fd : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+          flt := ast::local_type_span(ib_b_src(bp), fd.name_start, fd.name_len)
+          return ib_agg_named(bp, a, flt.s, flt.n)
+        }
+        None => {}
+      }
       if ib_names_global(bp, s, n) { return Option(IbSt).None }
       b : IbBind = ib_lookup(bp, s, n)
       match b {
@@ -3226,6 +3236,47 @@ ib_names_global := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
   g : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
   match g { Some(x) => { true }; None => { false } }
 }
+## #1960: the module value a name reads whole when it is a `mut` global of a niche-folded type
+## (`mut G : Option(ptr(T)) = Option.None`, `lower_layout::global_has_folded_ptr_cell`), else None.
+## Resolved in `ib_bx_var`'s order: a span that IS a module value's own name span is that value; else a
+## local binding of the name shadows every global; else the module value by name (`ib_global_decl`,
+## which refuses an ambiguous one).
+ib_folded_global := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
+  mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
+  match gd {
+    Some(x) => {}
+    None => {
+      b : IbBind = ib_lookup(bp, s, n)
+      match b {
+        BdNone => { gd = ib_global_decl(bp, s, n) }
+        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef => { return Option(u64).None }
+      }
+    }
+  }
+  match gd {
+    Some(x) => {
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+      if lower_layout::global_has_folded_ptr_cell(d, ib_b_src(bp)) { return gd }
+    }
+    None => {}
+  }
+  Option(u64).None
+}
+## #1960: global `di` (`ib_folded_global`) read whole — a fresh object copied from `addr @G`, as a
+## by-reference parameter's value is (`BdRef`), so no local aliases the global's cell. The cell is ONE
+## word (Types §6.2); a layout that says otherwise is a disagreement, never a wider copy.
+ib_folded_global_read := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, st : IbSt) -> Option(IbObj) {
+  if st.size != 8 {
+    ib_refuse_expr(bp, e, NyWhy.NwDisagree)
+    return Option(IbObj).None
+  }
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+  cfr := ib_new_obj(bp, a, st)
+  pa := ib_global_addr(bp, a, di, d)
+  opa := o_vreg(pa)
+  ib_copy_into(bp, a, cfr, opa, st.size)
+  Option(IbObj).Some(IbObj(fr = cfr, fresh = true))
+}
 
 ## The aggregate value `e` of struct type `st`, in memory. Sema must have recorded `e` as an aggregate.
 ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) -> Option(IbObj) {
@@ -3278,6 +3329,8 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
       }
     }
     Expr::Var(s, n) => {
+      fg : Option(u64) = ib_folded_global(bp, s, n)
+      match fg { Some(x) => { return ib_folded_global_read(bp, a, e, usize(x), st) }; None => {} }
       b : IbBind = ib_lookup(bp, s, n)
       match b {
         BdAgg(fr, sd, ts, tn) => { return Option(IbObj).Some(IbObj(fr = fr, fresh = false)) }
