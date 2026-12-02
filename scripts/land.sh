@@ -43,10 +43,11 @@
 #                                  reviewed head)
 #   scripts/land.sh --self-test          exercise the PR-shape, provenance and oracle-commit deciders
 #                                        without GitHub or a merge
-#   scripts/land.sh --xbackend-follow <gated-sha> <gate-log> <PR>...
+#   scripts/land.sh --baselines-follow <gated-sha> <gate-log> <PR>...   (also: --xbackend-follow)
 #       PHASE 6c alone (#1383): when the gate log's `xbackend diff:` line reports new-paths/new-rows
-#       or x86fix-paths/x86fix-rows (#1526), make and check the one-file baseline commit on
-#       <gated-sha>, moved by their sum, and print it; `none` otherwise.
+#       or x86fix-paths/x86fix-rows (#1526), or its IR stage reports a floor that GREW (#1957), make
+#       and check the one baselines commit on <gated-sha> — the xbackend baseline moved by their sum,
+#       each grown IR floor set to the gate's figure — and print it; `none` otherwise.
 #       The queue's batch path and a hand landing publish that commit, never the gated object alone.
 #
 #   ALATYR_LAND_ACCEPT_BASE=<sha>  acknowledge, for this one run, that origin/main's tip <sha> did NOT
@@ -740,12 +741,14 @@ main_provenance_step() { # parent-count pr-merged(yes|no|-) changed-paths commit
     return 1
   fi
   if [ "$1" = 1 ] && [ -n "$3" ]; then
-    ## The floors are checked before the oracle set that also lists them: a floors commit stands
-    ## alone (#1879), so the walk can read its numbers without another oracle riding the same commit.
+    ## The floors are checked before the oracle set that also lists them: a floors commit carries no
+    ## other oracle (#1879), so the walk can read its numbers. The one file beside them is the xbackend
+    ## baseline, which PHASE 6c's follow commit moves in the same commit when one gate grew both (#1957).
     if printf '%s\n' "$3" | grep -Eq "$LAND_TAIL_FLOORS_RE"; then
-      printf '%s\n' "$3" | grep -Evq "$LAND_TAIL_FLOORS_RE" || return 5
+      printf '%s\n' "$3" | grep -Evx "$LAND_TAIL_FLOORS_RE|scripts/xbackend_diff\\.baseline" | grep -q . || return 5
       echo "  REFUSE: main's $4 mixes the IR coverage floors with other paths; a floors commit changes"
-      echo "          scripts/ir_census.{src,targets}.baseline and nothing else (#1879)."
+      echo "          scripts/ir_census.{src,targets}.baseline, and at most scripts/xbackend_diff.baseline"
+      echo "          beside them, and nothing else (#1879, #1957)."
       return 1
     fi
     printf '%s\n' "$3" | grep -Evq "$LAND_TAIL_ORACLE_RE" || return 3
@@ -826,7 +829,7 @@ ir_floors_shape_ok() { # path parent-text commit-text -> 0 ok, 1 not (says why)
 }
 ir_floors_commit_ok() { # commit — every floor file it changes, read from git
   local p rc=0
-  for p in $(git diff-tree --no-commit-id --name-only -r "$1"); do
+  for p in $(git diff-tree --no-commit-id --name-only -r "$1" | grep -E "$LAND_TAIL_FLOORS_RE"); do
     ir_floors_shape_ok "$p in $(git rev-parse --short "$1")" \
       "$(git show "$1^:$p" 2>/dev/null)" "$(git show "$1:$p" 2>/dev/null)" || rc=1
   done
@@ -905,11 +908,10 @@ xb_follow_baseline_text() { # parent-baseline-text N M -> that text with paths+N
     { print }
     END { if (p != 1 || r != 1 || bad) exit 1 }'
 }
-xb_follow_message() { # gate-object gate-line N M P R x86fix-rows old-paths old-rows PR... -> the commit message
+xb_follow_body() { # gate-object gate-line N M P R x86fix-rows old-paths old-rows PR... -> the xbackend part of the message
   local obj="$1" line="$2" np="$3" nr="$4" fp="$5" fr="$6" fixrows="$7" op="$8" orow="$9" prs tp tr changed; shift 9
   tp=$((np + fp)); tr=$((nr + fr))
   prs="$(printf '#%s, ' "$@" | sed 's/, $//')"
-  printf 'chore(gates): xbackend baseline follows the landing of %s\n\n' "$prs"
   if [ "$#" -gt 1 ]; then
     printf 'The batch %s was gated as one object, %s. Its full gate held the\n' "$prs" "$(git rev-parse --short "$obj")"
   else
@@ -938,75 +940,185 @@ xb_follow_message() { # gate-object gate-line N M P R x86fix-rows old-paths old-
   printf 'After the push those paths are existing, so the line moves by exactly those figures and by nothing\n'
   printf 'else: paths %s -> %s, rows %s -> %s, every other line unchanged (#1383, #1526).\n' \
     "$op" "$((op + tp))" "$orow" "$((orow + tr))"
-  printf '\nThe gate'"'"'s line, verbatim:\n\n  %s\n\n' "$line"
-  printf 'Checked before publishing (scripts/land.sh xb_follow_commit_check): the only file is\n'
-  printf '%s, the parent is the gated object %s, and the file is the\n' "$XB_BASELINE" "$(git rev-parse --short "$obj")"
-  printf 'parent'"'"'s baseline with paths+%s rows+%s. A PR never edits this file (land.sh PHASE 2, #1019).\n' "$tp" "$tr"
+  printf '\nThe gate'"'"'s line, verbatim:\n\n  %s\n' "$line"
 }
-## Does commit C sit on PARENT and move the baseline by exactly N/M? Prints each refusal.
-xb_follow_commit_check() { # parent commit N M -> 0 ok, 1 REFUSE
-  local parent="$1" c="$2" np="$3" nr="$4" fail=0 paths want pm cm
+## THE IR COVERAGE FLOORS FOLLOW IN THE SAME COMMIT (#1957). The gate's IR stage holds
+## scripts/ir_census.{src,targets}.baseline as floors and passes coverage above one with a note,
+## `ir src ratchet: NOTE — <set>/ GREW its builder coverage A -> B; …` or `ir targets ratchet: <backend>
+## GREW its IR coverage A -> B; …` (ir_census.sh). A floor left at A lets a later slice fall back to it
+## with the gate green, so the follow commit sets each grown number to the gate's B. Every other line,
+## every `## <key>-coverage-ok` ack included, stays verbatim: this is the gate's own figure written
+## into the parent's file, never a re-measurement (`--ratchet-write` would drop the acks), and a floor
+## that did not grow is not touched. A is checked against the parent's floor: a gate that measured
+## against another floor did not gate this object. The two "held" lines prove the IR stage ran in this
+## log; a log without them says nothing about the floors, and an unknown is not zero.
+FL_SRC=scripts/ir_census.src.baseline
+FL_TARGETS=scripts/ir_census.targets.baseline
+FL_SRC_HELD='ir src ratchet: src/ and lib/ builder coverage at or above the baseline ('
+FL_TARGETS_HELD='ir targets gate: all four backends lower from the shared IR, at or above the baseline'
+fl_follow_lines() { # gate-log -> its GREW lines, verbatim
+  LC_ALL=C grep -E '^ir (src|targets) ratchet: .*GREW' "$1" 2>/dev/null
+}
+fl_follow_grew() { # gate-log -> "path key A B" per grown floor, one per line; 1 REFUSE (says why)
+  local log="$1" n raw rows why=""
+  n="$(grep -c -- "^$FL_SRC_HELD" "$log" 2>/dev/null)"; [ "$n" = 1 ] || why="$why ${n:-no} '${FL_SRC_HELD% (}' lines;"
+  n="$(grep -cxF -- "$FL_TARGETS_HELD" "$log" 2>/dev/null)"; [ "$n" = 1 ] || why="$why ${n:-no} '$FL_TARGETS_HELD' lines;"
+  raw="$(fl_follow_lines "$log")"
+  rows="$(printf '%s\n' "$raw" | LC_ALL=C sed -nE \
+    -e "s#^ir src ratchet: NOTE — (src|lib)/ GREW its builder coverage ([0-9]+) -> ([0-9]+); raise the floor when landing\\.\$#$FL_SRC \\1 \\2 \\3#p" \
+    -e "s#^ir targets ratchet: (x86_64|aarch64|riscv64|wasm) GREW its IR coverage ([0-9]+) -> ([0-9]+); raise the floor when landing\\.\$#$FL_TARGETS \\1 \\2 \\3#p")"
+  [ "$(printf '%s' "$raw" | grep -c .)" = "$(printf '%s' "$rows" | grep -c .)" ] ||
+    why="$why a GREW line that does not read as '<key> A -> B';"
+  n="$(printf '%s\n' "$rows" | awk 'NF { print $1, $2 }' | sort | uniq -d)"
+  [ -z "$n" ] || why="$why $(printf '%s' "$n" | awk '{ print $2 }' | tr '\n' ' ')reported twice;"
+  n="$(printf '%s\n' "$rows" | awk 'NF && $4 + 0 <= $3 + 0 { print $2 }')"
+  [ -z "$n" ] || why="$why $(printf '%s' "$n" | tr '\n' ' ')'GREW' to no more than its floor;"
+  if [ -n "$why" ]; then
+    echo "  REFUSE: the gate log $log does not say what the IR floors must follow:$why"
+    echo "          the IR stage's lines are unknown here, and an unknown is not zero (#1957)."
+    return 1
+  fi
+  [ -z "$rows" ] || printf '%s\n' "$rows"
+}
+## The parent's floor file with each grown key set to B. Every grown key must be on exactly one
+## `<key>=A` line, A the gate's own; every other line is printed as it was.
+fl_follow_text() { # parent-text grew-rows-for-this-file -> the new text; 1 REFUSE (says why)
+  FL_GREW="$2" awk '
+    BEGIN { n = split(ENVIRON["FL_GREW"], g, "\n")
+            for (i = 1; i <= n; i++) if (split(g[i], f, " ") == 4) { a[f[2]] = f[3]; b[f[2]] = f[4] } }
+    { k = $0; sub(/=.*/, "", k) }
+    /^#/ || index($0, "=") == 0 || !(k in a) { out[++o] = $0; next }
+    { v = substr($0, length(k) + 2); seen[k]++
+      if (v != a[k]) bad = bad " " k "=" v " where the gate measured against " a[k] ";"
+      out[++o] = k "=" b[k] }
+    END { for (k in a) if (seen[k] != 1) bad = bad " " k " is on " (seen[k] + 0) " lines, not one;"
+          if (bad != "") { print "  REFUSE: the parent'"'"'s floors are not the ones the gate held:" bad; exit 1 }
+          for (i = 1; i <= o; i++) print out[i] }' <<< "$1"
+}
+fl_follow_body() { # gate-log grew-rows -> the floors part of the message
+  printf 'The full gate'"'"'s IR stage measured coverage above the IR floors (#1786). Once this lands that\n'
+  printf 'coverage is the floor, so each grown number is set to the gate'"'"'s measurement and every other\n'
+  printf 'line, every coverage-ok ack included, stays as it was (#1957):\n\n'
+  printf '%s\n' "$2" | awk 'NF { printf "  %s: %s %s -> %s\n", $1, $2, $3, $4 }'
+  printf '\nThe gate'"'"'s lines, verbatim:\n\n'
+  fl_follow_lines "$1" | sed 's/^/  /'
+}
+## Does commit C sit on PARENT, move the xbackend baseline by exactly N/M, set exactly the grown IR
+## floors (GREW rows, `path key A B`) to their B, and change no other file? Prints each refusal. The
+## file set is the moved ones: the xbackend baseline when N/M is not zero (or when nothing else moves),
+## each floor file with a grown key. A floor that goes down is refused twice over: by the exact text,
+## and by ir_floors_shape_ok, the rule the provenance walk holds a floors commit to (#1879).
+xb_follow_commit_check() { # parent commit N M [grew-rows] -> 0 ok, 1 REFUSE
+  local parent="$1" c="$2" np="$3" nr="$4" grew="${5:-}" fail=0 paths wantp want pm cm f fr
   [ "$(git rev-list --parents -n 1 "$c" 2>/dev/null | wc -w | tr -d ' ')" = 2 ] &&
     [ "$(git rev-parse "$c^" 2>/dev/null)" = "$(git rev-parse "$parent^{commit}" 2>/dev/null)" ] ||
     { echo "  REFUSE: the baseline commit $c is not the one child of the gated object $parent"; fail=1; }
-  paths="$(git diff --name-only "$parent" "$c" 2>/dev/null)"
-  [ "$paths" = "$XB_BASELINE" ] ||
-    { echo "  REFUSE: the baseline commit changes {$(printf '%s' "$paths" | tr '\n' ' ')}, not $XB_BASELINE alone"; fail=1; }
-  pm="$(git ls-tree "$parent" -- "$XB_BASELINE" | cut -d' ' -f1)"; cm="$(git ls-tree "$c" -- "$XB_BASELINE" | cut -d' ' -f1)"
-  [ -n "$pm" ] && [ "$pm" = "$cm" ] || { echo "  REFUSE: the baseline's mode moved ($pm -> $cm)"; fail=1; }
-  if want="$(xb_follow_baseline_text "$(git show "$parent:$XB_BASELINE" 2>/dev/null)" "$np" "$nr")"; then
-    [ "$(printf '%s\n' "$want" | git hash-object --stdin)" = "$(git rev-parse "$c:$XB_BASELINE" 2>/dev/null)" ] ||
-      { echo "  REFUSE: $XB_BASELINE in $c is not the parent's moved by exactly paths+$np rows+$nr"; fail=1; }
-  else
-    echo "  REFUSE: the parent's $XB_BASELINE is malformed (one paths= and one rows= line, decimal)"; fail=1
-  fi
+  wantp="$( { { [ "$np" != 0 ] || [ "$nr" != 0 ] || [ -z "$grew" ]; } && echo "$XB_BASELINE"
+              printf '%s\n' "$grew" | awk 'NF { print $1 }'; } | sort -u)"
+  paths="$(git diff --name-only "$parent" "$c" 2>/dev/null | sort)"
+  [ "$paths" = "$wantp" ] ||
+    { echo "  REFUSE: the baseline commit changes {$(printf '%s' "$paths" | tr '\n' ' ')}, not {$(printf '%s' "$wantp" | tr '\n' ' ')} alone"; fail=1; }
+  for f in $wantp; do
+    pm="$(git ls-tree "$parent" -- "$f" | cut -d' ' -f1)"; cm="$(git ls-tree "$c" -- "$f" | cut -d' ' -f1)"
+    [ -n "$pm" ] && [ "$pm" = "$cm" ] || { echo "  REFUSE: $f's mode moved ($pm -> $cm)"; fail=1; }
+    if [ "$f" = "$XB_BASELINE" ]; then
+      if want="$(xb_follow_baseline_text "$(git show "$parent:$XB_BASELINE" 2>/dev/null)" "$np" "$nr")"; then
+        [ "$(printf '%s\n' "$want" | git hash-object --stdin)" = "$(git rev-parse "$c:$XB_BASELINE" 2>/dev/null)" ] ||
+          { echo "  REFUSE: $XB_BASELINE in $c is not the parent's moved by exactly paths+$np rows+$nr"; fail=1; }
+      else
+        echo "  REFUSE: the parent's $XB_BASELINE is malformed (one paths= and one rows= line, decimal)"; fail=1
+      fi
+      continue
+    fi
+    fr="$(printf '%s\n' "$grew" | awk -v f="$f" '$1 == f')"
+    if want="$(fl_follow_text "$(git show "$parent:$f" 2>/dev/null)" "$fr")"; then
+      [ "$(printf '%s\n' "$want" | git hash-object --stdin)" = "$(git rev-parse "$c:$f" 2>/dev/null)" ] ||
+        { echo "  REFUSE: $f in $c is not the parent's with exactly $(printf '%s' "$fr" | awk '{ printf "%s=%s ", $2, $4 }')set"; fail=1; }
+    else
+      printf '%s\n' "$want"; fail=1
+    fi
+    ir_floors_shape_ok "$f in $c" "$(git show "$parent:$f" 2>/dev/null)" "$(git show "$c:$f" 2>/dev/null)" || fail=1
+  done
   return "$fail"
 }
-## Make the baseline commit on TOP from the gate's log, by plumbing: no checkout moves, so the queue can
-## run it beside the tree it gated. Last line `xbackend-follow: none` (no coverage, no commit) or
-## `xbackend-follow: commit <sha> paths+N rows+M`; anything it refuses exits 1 with the reasons.
+## Make the baselines commit on TOP from the gate's log, by plumbing: no checkout moves, so the queue can
+## run it beside the tree it gated. The xbackend line is read from GATE-LOG, the IR floors' lines from
+## $XB_IR_LOG when set (PHASE 6c: full.sh writes them to another file), else from the same log (the
+## gate's whole output: the queue's, gate.yml's gate.log). Last line `xbackend-follow: none` (nothing
+## moves, no commit) or `xbackend-follow: commit <sha> paths+N rows+M[ floors+K]`; the name and the shape
+## without floors are #1383's, so a queue.sh from before #1957 still reads every commit it can check.
+## Anything it refuses exits 1 with the reasons.
 xb_follow() { # top gate-log PR...
-  local top="$1" log="$2" line cov np nr fp fr tp tr fixrows text blob idx tree mode c op orow trc; shift 2
+  local top="$1" log="$2" line cov np nr fp fr tp tr fixrows grew nfl text blob idx tree mode c op orow trc f prs; shift 2
   line="$(xb_follow_gate_line "$log")" || { printf '%s\n' "$line"; return 1; }
   cov="$(xb_follow_coverage "$line")" ||
     { echo "  REFUSE: the gate's line names no new-paths=/new-rows= pair: $line"; return 1; }
   read -r np nr fp fr <<< "$cov"
   fixrows="$(xb_follow_x86fix_rows "$log" "$fp" "$fr")" || { printf '%s\n' "$fixrows"; return 1; }
+  grew="$(fl_follow_grew "${XB_IR_LOG:-$log}")" || { printf '%s\n' "$grew"; return 1; }
+  nfl="$(printf '%s' "$grew" | grep -c .)"
   tp=$((np + fp)); tr=$((nr + fr))
   echo "  the gate: $line"
   [ -z "$fixrows" ] || printf '%s\n' "$fixrows" | sed 's/^/  x86_64 fixed, twin listed: /'
-  if [ "$tp" = 0 ] && [ "$tr" = 0 ]; then echo "xbackend-follow: none"; return 0; fi
-  text="$(git show "$top:$XB_BASELINE" 2>/dev/null)"
-  op="$(printf '%s\n' "$text" | sed -n 's/^paths=//p')"; orow="$(printf '%s\n' "$text" | sed -n 's/^rows=//p')"
-  text="$(xb_follow_baseline_text "$text" "$tp" "$tr")" ||
-    { echo "  REFUSE: $XB_BASELINE in $top is malformed"; return 1; }
-  mode="$(git ls-tree "$top" -- "$XB_BASELINE" | cut -d' ' -f1)"
-  blob="$(printf '%s\n' "$text" | git hash-object -w --stdin)" || return 1
+  [ -z "$grew" ] || printf '%s\n' "$grew" | awk '{ printf "  IR floor grew: %s %s %s -> %s\n", $1, $2, $3, $4 }'
+  if [ "$tp" = 0 ] && [ "$tr" = 0 ] && [ "$nfl" = 0 ]; then echo "xbackend-follow: none"; return 0; fi
   idx="$(git rev-parse --absolute-git-dir)/xb-follow-index.$$"
-  GIT_INDEX_FILE="$idx" git read-tree "$top" &&
-    GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$mode,$blob,$XB_BASELINE" &&
-    tree="$(GIT_INDEX_FILE="$idx" git write-tree)"; trc=$?
+  GIT_INDEX_FILE="$idx" git read-tree "$top" || { rm -f "$idx"; echo "  REFUSE: could not read $top"; return 1; }
+  if [ "$tp" != 0 ] || [ "$tr" != 0 ]; then
+    text="$(git show "$top:$XB_BASELINE" 2>/dev/null)"
+    op="$(printf '%s\n' "$text" | sed -n 's/^paths=//p')"; orow="$(printf '%s\n' "$text" | sed -n 's/^rows=//p')"
+    text="$(xb_follow_baseline_text "$text" "$tp" "$tr")" ||
+      { rm -f "$idx"; echo "  REFUSE: $XB_BASELINE in $top is malformed"; return 1; }
+    mode="$(git ls-tree "$top" -- "$XB_BASELINE" | cut -d' ' -f1)"
+    blob="$(printf '%s\n' "$text" | git hash-object -w --stdin)" &&
+      GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$mode,$blob,$XB_BASELINE" ||
+      { rm -f "$idx"; echo "  REFUSE: could not stage $XB_BASELINE"; return 1; }
+  fi
+  for f in $(printf '%s\n' "$grew" | awk 'NF { print $1 }' | sort -u); do
+    text="$(fl_follow_text "$(git show "$top:$f" 2>/dev/null)" "$(printf '%s\n' "$grew" | awk -v f="$f" '$1 == f')")" ||
+      { rm -f "$idx"; printf '%s\n' "$text"; return 1; }
+    mode="$(git ls-tree "$top" -- "$f" | cut -d' ' -f1)"
+    [ -n "$mode" ] && blob="$(printf '%s\n' "$text" | git hash-object -w --stdin)" &&
+      GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$mode,$blob,$f" ||
+      { rm -f "$idx"; echo "  REFUSE: could not stage $f"; return 1; }
+  done
+  tree="$(GIT_INDEX_FILE="$idx" git write-tree)"; trc=$?
   rm -f "$idx"
   [ "$trc" = 0 ] || { echo "  REFUSE: could not build the baseline commit's tree"; return 1; }
-  c="$(xb_follow_message "$top" "$line" "$np" "$nr" "$fp" "$fr" "$fixrows" "$op" "$orow" "$@" | git commit-tree "$tree" -p "$top")" ||
+  prs="$(printf '#%s, ' "$@" | sed 's/, $//')"
+  c="$( { printf 'chore(gates): baselines follow the landing of %s\n\n' "$prs"
+          if [ "$tp" != 0 ] || [ "$tr" != 0 ]; then
+            xb_follow_body "$top" "$line" "$np" "$nr" "$fp" "$fr" "$fixrows" "$op" "$orow" "$@"; printf '\n'
+          fi
+          [ -z "$grew" ] || { fl_follow_body "${XB_IR_LOG:-$log}" "$grew"; printf '\n'; }
+          printf 'Checked before publishing (scripts/land.sh xb_follow_commit_check): the commit changes\n\n'
+          git diff --name-only "$top" "$tree" | sed 's/^/  /'
+          printf '\nand nothing else, its one parent is the gated object %s, and each file is the\n' "$(git rev-parse --short "$top")"
+          printf 'parent'"'"'s moved by exactly the gate'"'"'s figures above, no floor lower. A PR never moves these\n'
+          printf 'numbers: the xbackend baseline is refused in land.sh PHASE 2 (#1019), the floors are the\n'
+          printf 'landing'"'"'s to move (alatyr-integrate, #1786).\n'
+        } | git commit-tree "$tree" -p "$top")" ||
     { echo "  REFUSE: git commit-tree failed"; return 1; }
   message_shape_check "baseline commit $c" "$(git log -1 --format=%b "$c")" || return 1
   attribution_trailer_check "baseline commit $c" "$(git log -1 --format=%B "$c")" || return 1
-  xb_follow_commit_check "$top" "$c" "$tp" "$tr" || return 1
-  echo "xbackend-follow: commit $c paths+$tp rows+$tr"
+  xb_follow_commit_check "$top" "$c" "$tp" "$tr" "$grew" || return 1
+  if [ "$nfl" = 0 ]; then echo "xbackend-follow: commit $c paths+$tp rows+$tr"
+  else echo "xbackend-follow: commit $c paths+$tp rows+$tr floors+$nfl"; fi
 }
-## The publish rule, PHASE 6c's last word before the GREEN verdict: coverage means the object to publish
-## is a commit whose parent is the gated object; none means the gated object itself. PHASE 6c builds its
-## arguments from what it just made, so today it cannot refuse; it holds the rule against a later edit
-## of that phase. The queue does not call it: queue_follow re-checks land.sh's commit itself (#1386).
-xb_follow_publish_ok() { # N M top publish publish-parent -> 0 ok, 1 REFUSE
-  if [ "$1" = 0 ] && [ "$2" = 0 ]; then
+## The publish rule, PHASE 6c's last word before the GREEN verdict: anything to follow means the object
+## to publish is a commit whose parent is the gated object; nothing means the gated object itself. N/M
+## are the xbackend move, K the grown IR floors (#1957). PHASE 6c builds its arguments from what it just
+## made, so today it cannot refuse; it holds the rule against a later edit of that phase. The queue does
+## not call it: queue_follow re-checks land.sh's commit itself (#1386).
+xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
+  if [ "$1" = 0 ] && [ "$2" = 0 ] && [ "${6:-0}" = 0 ]; then
     [ "$4" = "$3" ] && return 0
     echo "  REFUSE: the gate added no coverage, yet the published object is not the gated one"; return 1
   fi
   [ "$4" != "$3" ] && [ "$5" = "$3" ] && return 0
-  echo "  REFUSE: the gate reported new-paths=$1 new-rows=$2, but $4 is not the baseline commit on $3:"
-  echo "          pushing it would leave every next gate on main red on the ratchet alone (#1383)"
+  echo "  REFUSE: the gate reported new-paths=$1 new-rows=$2 and ${6:-0} grown IR floor(s), but $4 is not the"
+  echo "          baseline commit on $3: pushing it would leave every next gate on main red on the ratchet"
+  echo "          alone (#1383), or a grown floor where a later slice can fall back to it (#1957)"
   return 1
 }
 
@@ -1014,7 +1126,7 @@ xb_follow_publish_ok() { # N M top publish publish-parent -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=190  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877
+LAND_SELFTEST_EXPECTED=213  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -1557,15 +1669,20 @@ Not a bullet.
 
   # ---- 9 · the xbackend baseline follows every landing that added coverage (#1383). ---------
   #      A throwaway repository with a real baseline; the gate lines are #1309's batch gate.
-  local xr="$st/xr" here="$PWD" g0 g1 xtop xc xo xf
+  local xr="$st/xr" here="$PWD" g0 g1 xtop xc xo xf flh
   g0='xbackend diff: paths=906 rows=2487 sources=2383 hw-defined=8 raw-escape=0 target-na=6 quiet=0 attributed=0 unexplained=0'
-  printf '%s new-paths=2 new-rows=6\n' "$g0" > "$st/xg-cov"
-  printf 'stuff\n%s new-paths=0 new-rows=0\n*** FULL GATE: GREEN (sweeps RAN) ***\n' "$g0" > "$st/xg-zero"
+  # Every log below is a gate's whole output, so it carries the IR stage's two "held" lines (#1957);
+  # they lead it, so a log cut short by `head` loses its xbackend rows, not them.
+  flh="$(printf '%s(src=4022 lib=218)\n%s' "$FL_SRC_HELD" "$FL_TARGETS_HELD")"
+  printf '%s\n%s new-paths=2 new-rows=6\n' "$flh" "$g0" > "$st/xg-cov"
+  printf '%s\nstuff\n%s new-paths=0 new-rows=0\n*** FULL GATE: GREEN (sweeps RAN) ***\n' "$flh" "$g0" > "$st/xg-zero"
   printf '*** FULL GATE: GREEN (sweeps RAN) ***\n' > "$st/xg-none"
   cat "$st/xg-cov" "$st/xg-zero" > "$st/xg-two"
   export GIT_AUTHOR_NAME=st GIT_AUTHOR_EMAIL=st@example.invalid GIT_COMMITTER_NAME=st GIT_COMMITTER_EMAIL=st@example.invalid
   mkdir -p "$xr/scripts" && cd "$xr" && git init -q . &&
     printf 'paths=906\nrows=2487\nhw-defined=8\nraw-escape=0\ntarget-na=6\nunexplained=0\n' > "$XB_BASELINE" &&
+    printf 'src=4022\n## lib-coverage-ok: #1084 — planted: an ack the follow must keep.\nlib=218\n' > "$FL_SRC" &&
+    printf 'x86_64=4644\naarch64=2663\nriscv64=2663\n## wasm-coverage-ok: #1084 — planted: an ack on a floor that does not grow.\nwasm=2094\n' > "$FL_TARGETS" &&
     printf 'x\n' > other && git add -A && git commit -q -m 'chore: base' -m 'body' && xtop="$(git rev-parse HEAD)" ||
     { cd "$here"; echo "land self-test: cannot build the baseline fixture repository" >&2; return 1; }
   [ "$(xb_follow_coverage "$(xb_follow_gate_line "$st/xg-cov")")" = "2 6 0 0" ]; _ck $? xb-follow-misread-the-gate-line
@@ -1574,13 +1691,13 @@ Not a bullet.
   # match — fewer rows, or rows under a line that claims none — is refused, never guessed.
   local xfr='test/issue1182_for_array_param_agg.al'
   local xfd='expect: trap -> run 42'
-  printf '%s new-paths=2 new-rows=6 x86fix-paths=1 x86fix-rows=3\nxbackend x86fix: %s aarch64 run/133 #1201 %s\nxbackend x86fix: %s riscv64 run/133 #1201 %s\nxbackend x86fix: %s wasm run/134 #1201 %s\n' \
-    "$g0" "$xfr" "$xfd" "$xfr" "$xfd" "$xfr" "$xfd" > "$st/xg-fix"
+  printf '%s\n%s new-paths=2 new-rows=6 x86fix-paths=1 x86fix-rows=3\nxbackend x86fix: %s aarch64 run/133 #1201 %s\nxbackend x86fix: %s riscv64 run/133 #1201 %s\nxbackend x86fix: %s wasm run/134 #1201 %s\n' \
+    "$flh" "$g0" "$xfr" "$xfd" "$xfr" "$xfd" "$xfr" "$xfd" > "$st/xg-fix"
   # A row without the base -> head directive (the clause-5b review of #1527) is not well formed.
   sed 's/ expect: trap -> run 42$//' "$st/xg-fix" > "$st/xg-fix-nodir"
   sed 's/ expect: trap -> run 42$/ expect: reject -> accept/' "$st/xg-fix" > "$st/xg-fix-accept"
-  head -n 3 "$st/xg-fix" > "$st/xg-fix-short"
-  { printf '%s new-paths=2 new-rows=6\n' "$g0"; tail -n 1 "$st/xg-fix"; } > "$st/xg-fix-orphan"
+  head -n 5 "$st/xg-fix" > "$st/xg-fix-short"
+  { printf '%s\n%s new-paths=2 new-rows=6\n' "$flh" "$g0"; tail -n 1 "$st/xg-fix"; } > "$st/xg-fix-orphan"
   [ "$(xb_follow_coverage "$(xb_follow_gate_line "$st/xg-fix")")" = "2 6 1 3" ]; _ck $? xb-follow-misread-the-x86fix-pair
   xb_follow_gate_line "$st/xg-none" >/dev/null; [ $? = 1 ]; _ck $? xb-follow-took-a-gate-log-with-no-coverage-line-as-zero
   xb_follow_gate_line "$st/xg-two" >/dev/null; [ $? = 1 ]; _ck $? xb-follow-took-a-gate-log-with-two-coverage-lines
@@ -1591,7 +1708,7 @@ Not a bullet.
     [ "$(git show "$xc:$XB_BASELINE" | tr '\n' ' ')" = 'paths=908 rows=2493 hw-defined=8 raw-escape=0 target-na=6 unexplained=0 ' ]
   _ck $? "xb-follow-did-not-move-the-baseline-by-exactly-the-coverage($(printf '%s' "$xo" | tail -n 3 | tr '\n' ' '))"
   [ -n "$xc" ] && git log -1 --format=%B "$xc" | grep -qxF "  $g0 new-paths=2 new-rows=6" &&
-    git log -1 --format=%s "$xc" | grep -qxF 'chore(gates): xbackend baseline follows the landing of #1309, #1320'
+    git log -1 --format=%s "$xc" | grep -qxF 'chore(gates): baselines follow the landing of #1309, #1320'
   _ck $? xb-follow-message-lacks-the-verbatim-gate-line-or-a-batch-member
   xo="$(xb_follow "$xtop" "$st/xg-fix" 1389)"
   xf="$(printf '%s\n' "$xo" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+3 rows+9$/\1/p')"
@@ -1631,6 +1748,91 @@ Not a bullet.
   xb_follow_commit_check "$xtop" "$xpar" 2 6 >/dev/null; [ $? = 1 ]; _ck $? xb-follow-allowed-the-right-file-on-an-intermediate-parent
   xb_follow_commit_check "$xtop" "$xtwo" 2 6 >/dev/null; [ $? = 1 ]; _ck $? xb-follow-allowed-a-two-parent-commit
   xb_follow_commit_check "$xtop" "$xmode" 2 6 >/dev/null; [ $? = 1 ]; _ck $? xb-follow-allowed-a-mode-change-of-the-baseline
+
+  # ---- 9b · the IR coverage floors follow in the same commit (#1957). ---------------------------
+  #      The gate's GREW lines as ir_census.sh prints them; each planted floor file carries an ack.
+  local gs gl gx gr fz fs ft fb fo fsrc ftg fw
+  gs='ir src ratchet: NOTE — src/ GREW its builder coverage 4022 -> 4030; raise the floor when landing.'
+  gl='ir src ratchet: NOTE — lib/ GREW its builder coverage 218 -> 220; raise the floor when landing.'
+  gx='ir targets ratchet: x86_64 GREW its IR coverage 4644 -> 4650; raise the floor when landing.'
+  gr='ir targets ratchet: riscv64 GREW its IR coverage 2663 -> 2671; raise the floor when landing.'
+  fz="$g0 new-paths=0 new-rows=0 x86fix-paths=0 x86fix-rows=0"
+  fsrc='src=4030 ## lib-coverage-ok: #1084 — planted: an ack the follow must keep. lib=218 '
+  ftg='x86_64=4650 aarch64=2663 riscv64=2671 ## wasm-coverage-ok: #1084 — planted: an ack on a floor that does not grow. wasm=2094 '
+  printf '%s\n%s\n%s\n' "$flh" "$gs" "$fz" > "$st/fg-src"
+  printf '%s\n%s\n%s\n%s\n' "$flh" "$gx" "$gr" "$fz" > "$st/fg-tgt"
+  printf '%s\n%s\n%s\n%s\n%s new-paths=2 new-rows=6\n' "$flh" "$gs" "$gl" "$gx" "$g0" > "$st/fg-both"
+  # src only: one file, the grown key set to B, the other key and the ack kept; xbackend untouched.
+  xo="$(xb_follow "$xtop" "$st/fg-src" 1957)"
+  fs="$(printf '%s\n' "$xo" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+1$/\1/p')"
+  [ -n "$fs" ] && [ "$(git diff --name-only "$xtop" "$fs")" = "$FL_SRC" ] && [ "$(git show "$fs:$FL_SRC" | tr '\n' ' ')" = "$fsrc" ] &&
+    git log -1 --format=%B "$fs" | grep -qxF "  $gs" && git log -1 --format=%s "$fs" | grep -qxF 'chore(gates): baselines follow the landing of #1957'
+  _ck $? "floors-follow-src-only-is-not-the-src-file-with-src-set-and-the-ack-kept($(printf '%s' "$xo" | tail -n 2 | tr '\n' ' '))"
+  # targets only: two grown backends, the ack on the third kept; the src floor untouched.
+  xo="$(xb_follow "$xtop" "$st/fg-tgt" 1957)"
+  ft="$(printf '%s\n' "$xo" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+2$/\1/p')"
+  [ -n "$ft" ] && [ "$(git diff --name-only "$xtop" "$ft")" = "$FL_TARGETS" ] && [ "$(git show "$ft:$FL_TARGETS" | tr '\n' ' ')" = "$ftg" ]
+  _ck $? "floors-follow-targets-only-is-not-the-targets-file-with-two-backends-set-and-the-ack-kept($(printf '%s' "$xo" | tail -n 2 | tr '\n' ' '))"
+  # both, with xbackend coverage: one commit, three files, every gate line quoted verbatim.
+  xo="$(xb_follow "$xtop" "$st/fg-both" 1957 1960)"
+  fb="$(printf '%s\n' "$xo" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+2 rows+6 floors+3$/\1/p')"
+  [ -n "$fb" ] && [ "$(git diff --name-only "$xtop" "$fb" | tr '\n' ' ')" = "$FL_SRC $FL_TARGETS $XB_BASELINE " ] &&
+    [ "$(git show "$fb:$FL_SRC" | tr '\n' ' ')" = "${fsrc/lib=218/lib=220}" ] &&
+    [ "$(git show "$fb:$FL_TARGETS" | tr '\n' ' ')" = "${ftg/riscv64=2671/riscv64=2663}" ] &&
+    [ "$(git show "$fb:$XB_BASELINE" | head -n 2 | tr '\n' ' ')" = 'paths=908 rows=2493 ' ] &&
+    git log -1 --format=%B "$fb" | grep -qxF "  $gl" && git log -1 --format=%B "$fb" | grep -qxF "  $gx" &&
+    git log -1 --format=%B "$fb" | grep -qxF "  $g0 new-paths=2 new-rows=6" &&
+    xb_follow_commit_check "$xtop" "$fb" 2 6 "$(fl_follow_grew "$st/fg-both")" >/dev/null
+  _ck $? "floors-follow-both-is-not-one-commit-of-the-three-files($(printf '%s' "$xo" | tail -n 2 | tr '\n' ' '))"
+  # neither: nothing grew and no xbackend coverage, so no commit (xg-zero above is that log).
+  [ "$(xb_follow "$xtop" "$st/xg-zero" 1957 | tail -n 1)" = 'xbackend-follow: none' ] && [ -z "$(fl_follow_grew "$st/xg-zero")" ]
+  _ck $? floors-follow-made-a-commit-when-nothing-grew
+  # The log must say what the IR stage held: no held lines, a GREW line twice, one that does not read,
+  # one that did not grow, or an A that is not the gated object's floor is refused, never guessed.
+  grep -v '^ir targets gate: ' "$st/fg-src" > "$st/fg-noheld"
+  grep -v '^ir src ratchet: src/ and lib/' "$st/fg-src" > "$st/fg-nosrcheld"
+  cat "$st/fg-src" > "$st/fg-dup"; printf '%s\n' "$gs" >> "$st/fg-dup"
+  sed 's/GREW its builder coverage 4022 -> 4030/GREW its builder coverage 4022 => 4030/' "$st/fg-src" > "$st/fg-bad"
+  sed 's/4022 -> 4030/4022 -> 4022/' "$st/fg-src" > "$st/fg-flat"
+  sed 's/4022 -> 4030/4000 -> 4030/' "$st/fg-src" > "$st/fg-wrongA"
+  for fw in noheld nosrcheld dup bad flat; do
+    xb_follow "$xtop" "$st/fg-$fw" 1957 >/dev/null; [ $? = 1 ]; _ck $? "floors-follow-took-a-log-$fw"
+  done
+  xo="$(xb_follow "$xtop" "$st/fg-wrongA" 1957)"; [ $? = 1 ] && case "$xo" in *'src=4022 where the gate measured against 4000'*) true ;; *) false ;; esac
+  _ck $? floors-follow-took-a-gate-that-measured-against-another-floor
+  # The commit check: one wrong number, a floor lowered, a dropped ack, a floor file moved that did not
+  # grow, a grown one left out. Each is the src-only commit with ONE thing changed.
+  fo() { # file text -> a commit on xtop with FILE set to TEXT, beside what fs changed
+    local i="$st/fo-idx"
+    GIT_INDEX_FILE="$i" git read-tree "$fs" && GIT_INDEX_FILE="$i" git update-index --cacheinfo \
+      "100644,$(printf '%s\n' "$2" | git hash-object -w --stdin),$1" &&
+      git commit-tree "$(GIT_INDEX_FILE="$i" git write-tree)" -p "$xtop" -m 'chore(gates): planted' -m body; rm -f "$i"
+  }
+  local fgs; fgs="$(fl_follow_grew "$st/fg-src")"
+  xb_follow_commit_check "$xtop" "$fs" 0 0 "$fgs" >/dev/null; _ck $? floors-check-refused-the-exact-src-only-commit
+  xb_follow_commit_check "$xtop" "$(fo "$FL_SRC" "$(git show "$fs:$FL_SRC")")" 0 0 "$fgs" >/dev/null
+  _ck $? floors-check-planted-commit-builder-is-not-neutral
+  xb_follow_commit_check "$xtop" "$(fo "$FL_SRC" "$(git show "$fs:$FL_SRC" | sed 's/^src=4030$/src=4031/')")" 0 0 "$fgs" >/dev/null
+  [ $? = 1 ]; _ck $? floors-check-allowed-a-number-the-gate-line-does-not-hold
+  xb_follow_commit_check "$xtop" "$(fo "$FL_SRC" "$(git show "$fs:$FL_SRC" | sed 's/^lib=218$/lib=200/')")" 0 0 "$fgs" >/dev/null
+  [ $? = 1 ]; _ck $? floors-check-allowed-a-floor-that-goes-down
+  xb_follow_commit_check "$xtop" "$(fo "$FL_SRC" "$(git show "$fs:$FL_SRC" | grep -v '^## ')")" 0 0 "$fgs" >/dev/null
+  [ $? = 1 ]; _ck $? floors-check-allowed-a-dropped-coverage-ok-ack
+  xb_follow_commit_check "$xtop" "$(fo "$FL_TARGETS" "$(git show "$xtop:$FL_TARGETS" | sed 's/^wasm=2094$/wasm=2100/')")" 0 0 "$fgs" >/dev/null
+  [ $? = 1 ]; _ck $? floors-check-allowed-a-floor-file-the-gate-did-not-grow
+  xb_follow_commit_check "$xtop" "$fs" 2 6 "$fgs" >/dev/null
+  [ $? = 1 ]; _ck $? floors-check-allowed-a-commit-without-the-xbackend-move-it-owes
+  xb_follow_commit_check "$xtop" "$fs" 0 0 "$(fl_follow_grew "$st/fg-tgt")" >/dev/null
+  [ $? = 1 ]; _ck $? floors-check-allowed-a-commit-without-a-grown-floor-file
+  # The publish rule counts grown floors: the gated object alone is refused when one grew.
+  xb_follow_publish_ok 0 0 "$xtop" "$xtop" "" 1 >/dev/null; [ $? = 1 ]; _ck $? floors-publish-allowed-the-gated-object-with-a-grown-floor
+  xb_follow_publish_ok 0 0 "$xtop" "$fs" "$xtop" 1 >/dev/null; _ck $? floors-publish-refused-the-floors-commit
+  # The provenance walk takes the combined commit as a floors commit, and nothing more beside it.
+  main_provenance_step 1 - "$(printf '%s\n' "$XB_BASELINE" "$FL_SRC" "$FL_TARGETS")" fx1 >/dev/null 2>&1
+  [ $? = 5 ]; _ck $? provenance-did-not-take-a-floors-and-xbackend-follow-commit-as-a-candidate
+  main_provenance_step 1 - "$(printf '%s\n' "$XB_BASELINE" "$FL_SRC" scripts/corpus.manifest)" fx2 >/dev/null 2>&1
+  [ $? = 1 ]; _ck $? provenance-allowed-the-manifest-riding-a-floors-and-xbackend-commit
+  ir_floors_commit_ok "$fb" >/dev/null; _ck $? provenance-floors-check-refused-the-combined-follow-commit
   printf 'paths=x\nrows=1\n' > "$XB_BASELINE" && git commit -q -am 'chore: bad' -m 'body' &&
     { xb_follow HEAD "$st/xg-cov" 1 >/dev/null; [ $? = 1 ]; }; _ck $? xb-follow-moved-a-malformed-baseline
   cd "$here"; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -1652,7 +1854,7 @@ Not a bullet.
   echo "ok   land PR-shape self-test: $k checks — the oracle-mixing, seed-binary, seed/VERSION"
   echo "     append-only, one-file-oracle-commit, predicted-delta base, oracle-commit path-set and"
   echo "     main-provenance refusals and the push-capability probe, each in both directions, the"
-  echo "     predicted-delta decider, and the xbackend baseline commit every covering landing makes"
+  echo "     predicted-delta decider, and the baselines commit (xbackend line, IR floors) a landing makes"
   return 0
 }
 
@@ -1675,11 +1877,14 @@ if [ "${1:-}" = '--self-test' ]; then
   exit "$LAND_ST_RC"
 fi
 
-## `--xbackend-follow <gated-sha> <gate-log> <PR>...`: PHASE 6c alone, for an object gated elsewhere —
-## the queue's batch (run from the base's copy of this script, never the batch's), or a hand landing
-## gated on omen or by gate.yml (its gate.log). Moves no checkout; prints xb_follow's report.
-if [ "${1:-}" = '--xbackend-follow' ]; then
-  [ "$#" -ge 4 ] || die "use --xbackend-follow <gated 40-hex sha> <gate log> <PR>..."
+## `--baselines-follow <gated-sha> <gate-log> <PR>...` (its #1383 name `--xbackend-follow` is the same
+## entry): PHASE 6c alone, for an object gated elsewhere — the queue's batch (run from the base's copy of
+## this script, never the batch's), or a hand landing gated on omen or by gate.yml. The log is the
+## gate's whole output (gate.yml's gate.log, or full.sh's stdout on omen): it carries both the xbackend
+## line and the IR stage's floor lines (#1957). Moves no checkout; prints xb_follow's report.
+if [ "${1:-}" = '--xbackend-follow' ] || [ "${1:-}" = '--baselines-follow' ]; then
+  [ "$#" -ge 4 ] || die "use $1 <gated 40-hex sha> <gate log> <PR>..."
+  unset XB_IR_LOG
   case "$2" in *[!0-9a-f]*) die "the gated object must be a full sha, got '$2'" ;; esac
   [ "${#2}" = 40 ] && git cat-file -e "$2^{commit}" 2>/dev/null || die "the gated object '$2' is not a full commit sha here"
   [ -f "$3" ] || die "no gate log at '$3'"
@@ -2107,9 +2312,15 @@ fi
 ## The landing owns the move, oracle or not; the PR cannot (PHASE 2 refuses it, #1019). The numbers
 ## are the gate's own line (full.sh's target/full_xbackend.log of THIS gate), and the commit sits on
 ## the object the gate's verdict covers: the merge, or its one-file oracle commit.
+## The IR coverage floors the same gate grew move in the same commit (#1957); their lines are in the
+## IR stage's own log, full.sh's target/full_ir_verify.log of THIS gate.
 XB_GATE_LOG="$ROOT/target/full_xbackend.log"
 [ -f "$XB_GATE_LOG" ] && [ "$XB_GATE_LOG" -nt "$GATE_STAMP" ] ||
   { verdict "NOT LANDABLE — the gate left no fresh $XB_GATE_LOG; what it newly covered is unknown"; exit 1; }
+XB_IR_LOG="$ROOT/target/full_ir_verify.log"
+[ -f "$XB_IR_LOG" ] && [ "$XB_IR_LOG" -nt "$GATE_STAMP" ] ||
+  { verdict "NOT LANDABLE — the gate left no fresh $XB_IR_LOG; whether it grew an IR floor is unknown"; exit 1; }
+export XB_IR_LOG
 XB_OUT="$(xb_follow "$PUBLISH" "$XB_GATE_LOG" "$PR")"; xb_rc=$?
 XB_C="$(printf '%s\n' "$XB_OUT" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) .*$/\1/p')"
 if [ "$xb_rc" != 0 ] || { [ -z "$XB_C" ] && [ "$(printf '%s\n' "$XB_OUT" | tail -n 1)" != 'xbackend-follow: none' ]; }; then
@@ -2118,20 +2329,21 @@ if [ "$xb_rc" != 0 ] || { [ -z "$XB_C" ] && [ "$(printf '%s\n' "$XB_OUT" | tail 
   exit 1
 fi
 if [ -n "$XB_C" ]; then
-  say "PHASE 6c — the xbackend baseline moves by the coverage this gate added"
+  say "PHASE 6c — the xbackend baseline and the IR floors follow what this gate measured"
   printf '%s\n' "$XB_OUT"
   git switch --quiet --detach "$XB_C" || die "could not move to the baseline commit $XB_C"
-  echo "  baseline commit $XB_C: $XB_BASELINE alone, on $PUBLISH"
+  echo "  baseline commit $XB_C: $(git diff --name-only "$PUBLISH" "$XB_C" | tr '\n' ' ')alone, on $PUBLISH"
   XB_PARENT="$PUBLISH"; PUBLISH="$XB_C"
 else
   XB_PARENT=""
 fi
 XB_COV="$(xb_follow_coverage "$(xb_follow_gate_line "$XB_GATE_LOG")" | awk '{ print $1 + $3, $2 + $4 }')"
-xb_follow_publish_ok ${XB_COV% *} ${XB_COV#* } "${XB_PARENT:-$PUBLISH}" "$PUBLISH" "$(git rev-parse "$PUBLISH^" 2>/dev/null)" ||
+XB_NFL="$(fl_follow_grew "$XB_IR_LOG" | grep -c .)"
+xb_follow_publish_ok ${XB_COV% *} ${XB_COV#* } "${XB_PARENT:-$PUBLISH}" "$PUBLISH" "$(git rev-parse "$PUBLISH^" 2>/dev/null)" "$XB_NFL" ||
   { verdict "NOT LANDABLE — the object to publish does not carry the gate's coverage"; exit 1; }
 
 verdict "GATE GREEN on the merged tree — $PUBLISH is landable"
-[ "$PUBLISH" != "$M" ] && echo "  ($PUBLISH = gated merge $M + its one-file tail: the predicted oracle and/or the xbackend baseline commit)"
+[ "$PUBLISH" != "$M" ] && echo "  ($PUBLISH = gated merge $M + its tail: the predicted oracle and/or the baselines commit)"
 cat <<EOF
 
 Publish EXACTLY this object. The lease is the integrator token: it fails, server-side, if main moved

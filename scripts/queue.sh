@@ -44,7 +44,10 @@
 #   is the gated one plus ONE commit moving scripts/xbackend_diff.baseline by exactly N+P and M+R, made
 #   by the base's `land.sh --xbackend-follow` (its PHASE 6c, #1383), naming every member and each x86fix
 #   row with its issue, and checked again here against the gate's own line;
-#   without it every next gate on main would be red on the ratchet alone. Zero coverage, no commit.
+#   without it every next gate on main would be red on the ratchet alone. The same commit sets each IR
+#   coverage floor the gate's IR stage reports as GREW (scripts/ir_census.{src,targets}.baseline, #1957)
+#   to the gate's figure, every other line and ack kept, and is checked here against those lines too.
+#   Nothing to follow, no commit.
 #   A refused baseline commit pushes nothing and labels every member `queue-failed` (#1386).
 #   Red: the set is bisected — its first half is gated alone, recursively — so a red PR is isolated
 #   and marked `queue-failed` with its log tail, while the PRs that are green land. Every refusal and
@@ -184,15 +187,17 @@ queue_push_args() { # object base
 }
 
 ## What `land.sh --xbackend-follow` (#1383) said the batch must publish. Prints the object: the gated
-## one when the gate added no coverage (`xbackend-follow: none`), the baseline commit when it did; fails
-## on anything else — a refusal, no verdict line, two, or an abbreviated sha. The queue then re-checks
-## that commit's parent and file set itself before pushing it.
+## one when nothing follows (`xbackend-follow: none`), the baselines commit when the gate added
+## xbackend coverage or grew an IR floor (`… floors+K`, #1957); fails on anything else — a refusal, no
+## verdict line, two, or an abbreviated sha. The queue then re-checks that commit's parent, file set
+## and numbers itself before pushing it.
 queue_follow_object() { # land-output gated-object -> object; 1 none decidable
   local last c
   last="$(printf '%s\n' "$1" | grep '^xbackend-follow: ')"
   [ "$(printf '%s\n' "$last" | grep -c .)" = 1 ] || return 1
   [ "$last" = 'xbackend-follow: none' ] && { echo "$2"; return 0; }
-  c="$(printf '%s\n' "$last" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+[0-9][0-9]* rows+[0-9][0-9]*$/\1/p')"
+  c="$(printf '%s\n' "$last" | sed -n -e 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+[0-9][0-9]* rows+[0-9][0-9]*$/\1/p' \
+         -e 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+[0-9][0-9]* rows+[0-9][0-9]* floors+[1-9][0-9]*$/\1/p')"
   [ -n "$c" ] && [ "$c" != "$2" ] || return 1
   echo "$c"
 }
@@ -338,7 +343,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=120  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571
+QUEUE_SELFTEST_EXPECTED=132  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957
 queue_self_test() {
   local k=0 bad="" log t
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
@@ -419,6 +424,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   t="$(mktemp -d "$ROOT/target/queue-selftest.XXXXXX")" && cd "$t" && git init -q . || { cd "$here"; return 1; }
   export GIT_AUTHOR_NAME=st GIT_AUTHOR_EMAIL=st@example.invalid GIT_COMMITTER_NAME=st GIT_COMMITTER_EMAIL=st@example.invalid
   mkdir scripts && printf 'paths=1\nrows=1\n' > scripts/xbackend_diff.baseline && printf 'x\n' > other &&
+    printf 'src=4022\n## lib-coverage-ok: #1084 — planted: an ack the follow keeps.\nlib=218\n' > scripts/ir_census.src.baseline &&
+    printf 'x86_64=4644\naarch64=2663\nriscv64=2663\nwasm=2094\n' > scripts/ir_census.targets.baseline &&
     git add -A && xg="$(git commit-tree "$(git write-tree)" -m g)" &&
     xe="$(git commit-tree "$xg^{tree}" -p "$xg" -m e)" &&
     printf 'paths=3\nrows=7\n' > scripts/xbackend_diff.baseline && git add -A && xp="$(git write-tree)" &&
@@ -442,6 +449,43 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   xgl 'new-paths=2 new-rows=6'
   rm -f "$t/ran"; [ "$(DRY=screen; BUILT="$xg"; queue_follow 1309 2>/dev/null)" = "$xg" ] && [ ! -e "$t/ran" ]
   _ck $? follow-under-dry-screen-ran-land-or-published-another-object
+  # #1957: the same commit carries the IR floors the gate grew. The queue reads the GREW lines itself and
+  # wants each grown `<key>=A` set to B, every other line (the ack too) byte for byte, nothing else.
+  [ "$(queue_follow_object "xbackend-follow: commit $b paths+0 rows+0 floors+2" "$a")" = "$b" ]; _ck $? follow-floors-verdict-did-not-publish-the-commit
+  ! queue_follow_object "xbackend-follow: commit $b paths+0 rows+0 floors+0" "$a" >/dev/null; _ck $? follow-took-a-floors-count-of-zero
+  local gs gx fsrc ftg fboth fw fd fdrop
+  gs='ir src ratchet: NOTE — src/ GREW its builder coverage 4022 -> 4030; raise the floor when landing.'
+  gx='ir targets ratchet: x86_64 GREW its IR coverage 4644 -> 4650; raise the floor when landing.'
+  xfl() { # xbackend-pair GREW-line... -> gate.log
+    local p="$1"; shift; xgl "$p"; [ "$#" = 0 ] || printf '%s\n' "$@" >> "$t/gate.log"; }
+  xfc() { # sed-on-src sed-on-targets [xbackend-text] -> a commit on xg
+    git show "$xg:scripts/ir_census.src.baseline" | sed "$1" > scripts/ir_census.src.baseline &&
+      git show "$xg:scripts/ir_census.targets.baseline" | sed "$2" > scripts/ir_census.targets.baseline &&
+      git show "$xg:scripts/xbackend_diff.baseline" > scripts/xbackend_diff.baseline &&
+      { [ -z "${3:-}" ] || printf '%s' "$3" > scripts/xbackend_diff.baseline; } && printf 'x\n' > other &&
+      git add scripts other && git commit-tree "$(git write-tree)" -p "$xg" -m f; } # not -A: gate.log lives here
+  fsrc="$(xfc 's/^src=4022$/src=4030/' '')" && ftg="$(xfc '' 's/^x86_64=4644$/x86_64=4650/')" &&
+    fboth="$(xfc 's/^src=4022$/src=4030/' 's/^x86_64=4644$/x86_64=4650/' "$(printf 'paths=3\nrows=7\n')")" &&
+    fw="$(xfc 's/^src=4022$/src=4031/' '')" && fdrop="$(xfc 's/^src=4022$/src=4030/; /^## /d' '')"
+  _ck $? follow-could-not-build-the-floors-commits
+  xfl 'new-paths=0 new-rows=0' "$gs"
+  [ "$(qf "$fsrc")" = "$fsrc" ]; _ck $? follow-refused-a-src-only-floors-commit-keeping-the-ack
+  [ "$(qf "$fw")" = "" ]; _ck $? follow-took-a-floor-number-the-gate-line-does-not-hold
+  [ "$(qf "$fdrop")" = "" ]; _ck $? follow-took-a-floors-commit-that-drops-an-ack
+  xfl 'new-paths=0 new-rows=0' "$gx"
+  [ "$(qf "$ftg")" = "$ftg" ]; _ck $? follow-refused-a-targets-only-floors-commit
+  xfl 'new-paths=2 new-rows=6' "$gs" "$gx"
+  [ "$(qf "$fboth")" = "$fboth" ]; _ck $? follow-refused-one-commit-moving-xbackend-and-both-floors
+  [ "$(qf "$fsrc")" = "" ]; _ck $? follow-took-a-commit-missing-a-moved-file
+  xfl 'new-paths=0 new-rows=0'
+  [ "$(qf "$fsrc")" = "" ]; _ck $? follow-took-a-floors-commit-the-gate-did-not-grow
+  xfl 'new-paths=0 new-rows=0' "${gs/4022 -> /4000 -> }"
+  [ "$(qf "$fsrc")" = "" ]; _ck $? follow-took-a-floor-the-gate-measured-against-another-base
+  # Neither: land.sh says none, and the gated object is what the queue publishes.
+  fd="$(declare -f queue_follow_run)"; queue_follow_run() { printf 'xbackend-follow: none\n'; }
+  [ "$(qf "")" = "$xg" ]; _ck $? follow-nothing-to-follow-did-not-publish-the-gated-object
+  eval "$fd"
+  xgl 'new-paths=2 new-rows=6'
   # A refused baseline commit after a green batch labels every member once; it cannot start, nothing.
   comment() { echo "comment:$1" >> "$t/ql"; }; relabel() { echo "relabel:$1 +$2 -$3" >> "$t/ql"; }
   queue_publish() { echo "publish:$1" >> "$t/ql"; }; queue_accept() { echo accept >> "$t/ql"; }
@@ -454,7 +498,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_follow_run() { return 2; }; : > "$t/ql"
   queue_land 1 3 > "$t/qland.out" 2>/dev/null; lt=$?
   [ "$lt" = 1 ] && [ ! -s "$t/ql" ]; _ck $? "follow-that-could-not-start-labelled-or-published($(tr '\n' ';' < "$t/ql"))"
-  unset -f qf xgl comment relabel queue_publish queue_accept queue_follow_run; unset 'HEAD[1]' 'HEAD[3]' QF_C
+  unset -f qf xgl xfl xfc comment relabel queue_publish queue_accept queue_follow_run; unset 'HEAD[1]' 'HEAD[3]' QF_C
   DRY="$qd" BUILT="$qb" BUILT_BASE="$qbb" BUILT_FOR="$qbf" GATE_LOG="$qgl"
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
   cd "$here"; rm -rf "$t"
@@ -916,16 +960,50 @@ queue_follow_gate_move() { # gate-log -> "paths rows" the baseline must move by;
     -e 's/^xbackend diff: paths=[0-9][0-9]* .* new-paths=\([0-9][0-9]*\) new-rows=\([0-9][0-9]*\)$/\1 \2 0 0/p' |
     awk 'NR == 1 { print $1 + $3, $2 + $4; f = 1 } END { exit !f }'
 }
+## The IR floors the gate grew (#1957), read from the same log independently of land.sh's reader:
+## `<file> <key> <A> <B>` per ir_census.sh GREW line. 1 when a GREW line does not read, or one key is
+## reported twice.
+queue_follow_gate_floors() { # gate-log -> rows; 1 unreadable
+  local raw rows
+  raw="$(LC_ALL=C grep -E '^ir (src|targets) ratchet: .*GREW' "$1" 2>/dev/null)"
+  rows="$(printf '%s\n' "$raw" | LC_ALL=C awk '
+    /^ir src ratchet: NOTE — (src|lib)\/ GREW its builder coverage [0-9]+ -> [0-9]+; raise the floor when landing\.$/ {
+      k = $6; sub(/\/$/, "", k); b = $13; sub(/;$/, "", b); print "scripts/ir_census.src.baseline", k, $11, b; next }
+    /^ir targets ratchet: (x86_64|aarch64|riscv64|wasm) GREW its IR coverage [0-9]+ -> [0-9]+; raise the floor when landing\.$/ {
+      b = $11; sub(/;$/, "", b); print "scripts/ir_census.targets.baseline", $4, $9, b }')"
+  [ "$(printf '%s' "$raw" | grep -c .)" = "$(printf '%s' "$rows" | grep -c .)" ] || return 1
+  [ -z "$(printf '%s\n' "$rows" | awk 'NF && $4 + 0 <= $3 + 0')" ] || return 1
+  [ -z "$(printf '%s\n' "$rows" | awk 'NF { print $1, $2 }' | sort | uniq -d)" ] || return 1
+  [ -z "$rows" ] || printf '%s\n' "$rows"
+}
+## The queue's own check of land.sh's commit: its ONE parent is the gated object; it changes exactly the
+## files the gate moves — the xbackend baseline when its move is not zero, each floor file with a grown
+## key (#1957) — and nothing else; the xbackend baseline's paths=/rows= move by exactly the gate's
+## figures; and each floor file is the parent's with exactly the grown `<key>=A` lines set to B, every
+## other line (each `## …-coverage-ok` ack too) byte for byte.
 queue_follow_commit_ok() { # gated commit gate-log -> 0 ok, 1 not
-  local want got o
+  local want got o fl paths f
   [ "$(git rev-list --parents -n 1 "$2" 2>/dev/null | wc -w | tr -d ' ')" = 2 ] &&
-    [ "$(git rev-parse "$2^" 2>/dev/null)" = "$1" ] &&
-    [ "$(git diff --name-only "$1" "$2" 2>/dev/null)" = scripts/xbackend_diff.baseline ] || return 1
+    [ "$(git rev-parse "$2^" 2>/dev/null)" = "$1" ] || return 1
   want="$(queue_follow_gate_move "$3")" || return 1
-  got="$(for o in "$1" "$2"; do git show "$o:scripts/xbackend_diff.baseline" 2>/dev/null |
-           awk -F= '$1 == "paths" { p = $2 } $1 == "rows" { r = $2 } END { print p + 0, r + 0 }'; done |
-         awk 'NR == 1 { p = $1; r = $2 } NR == 2 { print $1 - p, $2 - r }')"
-  [ -n "$got" ] && [ "$got" = "$want" ]
+  fl="$(queue_follow_gate_floors "$3")" || return 1
+  paths="$( { [ "$want" != '0 0' ] && echo scripts/xbackend_diff.baseline; printf '%s\n' "$fl" | awk 'NF { print $1 }'; } | sort -u)"
+  [ -n "$paths" ] && [ "$(git diff --name-only "$1" "$2" 2>/dev/null | sort)" = "$paths" ] || return 1
+  if [ "$want" != '0 0' ]; then
+    got="$(for o in "$1" "$2"; do git show "$o:scripts/xbackend_diff.baseline" 2>/dev/null |
+             awk -F= '$1 == "paths" { p = $2 } $1 == "rows" { r = $2 } END { print p + 0, r + 0 }'; done |
+           awk 'NR == 1 { p = $1; r = $2 } NR == 2 { print $1 - p, $2 - r }')"
+    [ -n "$got" ] && [ "$got" = "$want" ] || return 1
+  fi
+  for f in $(printf '%s\n' "$fl" | awk 'NF { print $1 }' | sort -u); do
+    got="$(git show "$1:$f" 2>/dev/null | QF_ROWS="$(printf '%s\n' "$fl" | awk -v f="$f" '$1 == f')" awk '
+      BEGIN { n = split(ENVIRON["QF_ROWS"], r, "\n")
+              for (i = 1; i <= n; i++) if (split(r[i], x, " ") == 4) { a[x[2] "=" x[3]] = x[2] "=" x[4]; want++ } }
+      ($0 in a) { print a[$0]; hit++; next }
+      { print }
+      END { if (hit != want) exit 1 }')" || return 1
+    [ "$(printf '%s\n' "$got" | git hash-object --stdin)" = "$(git rev-parse "$2:$f" 2>/dev/null)" ] || return 1
+  done
 }
 ## Prints the object to publish: BUILT (no coverage, or DRY=screen, which gated nothing) or its checked
 ## baseline commit. 1 = refused: the same inputs would refuse again, so the caller labels the members
@@ -940,7 +1018,7 @@ queue_follow() { # PR...
   obj="$(queue_follow_object "$out" "$BUILT")" || return 1
   if [ "$obj" != "$BUILT" ]; then
     queue_follow_commit_ok "$BUILT" "$obj" "$GATE_LOG" ||
-      { echo "queue: $obj is not one commit on $BUILT changing scripts/xbackend_diff.baseline alone, by the gate's new + x86fix figures" >> "$GATE_LOG.follow"; return 1; }
+      { echo "queue: $obj is not one commit on $BUILT changing exactly the baselines the gate moves (the xbackend line by its new + x86fix figures, each grown IR floor to its figure)" >> "$GATE_LOG.follow"; return 1; }
   fi
   echo "$obj"
 }

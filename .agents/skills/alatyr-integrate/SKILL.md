@@ -594,11 +594,12 @@ prints the push command for that exact object. If the ratchet shows the baseline
 `new-paths=N new-rows=M` above zero, the landing has added fixtures whose cross-backend difference was
 already in the compiler, and after the push those paths are existing: a baseline left in place makes
 every next gate on `main` red on the ratchet alone (#1309 did). So land.sh, oracle or not, commits
-`chore(gates): xbackend baseline follows the landing of #PR` on the object the gate's verdict covers
+`chore(gates): baselines follow the landing of #PR` on the object the gate's verdict covers
 (the merge, or its oracle commit), with the gate line verbatim in the body. It is arithmetic on the
 parent's file: `paths` and `rows` move by exactly N and M, every other line holds, and a lower
-measurement is never folded in. `xb_follow_commit_check` refuses it unless the only file is the
-baseline, the parent is the gated object and the numbers are the gate line's; a publish that carries
+measurement is never folded in. `xb_follow_commit_check` refuses it unless its files are exactly the
+baselines the gate moved (this one, and the IR floors below), the parent is the gated object and the
+numbers are the gate lines'; a publish that carries
 coverage without it is refused. N = M = 0 makes no commit. Since #1526 the line also carries
 `x86fix-paths=P x86fix-rows=R`: rows on an existing path where x86_64 now meets the fixture's
 `## expect:` (and did not at the base, where all four agreed) and every twin row is a trap or refusal
@@ -610,28 +611,33 @@ directive the change rewrote is held only from a base `trap` or `reject`, and ne
 `expect: <base> -> <head>` and the message lists every `directive changed:` — before landing, check
 that the new value is the one the specification gives.
 The queue's batch path runs the same step through the base's
-`scripts/land.sh --xbackend-follow <gated sha> <gate log> <PR>...`, one commit for
-the batch's total naming each member, and re-checks its one parent, its one file and its move
-against the gate's own line before the push.
+`scripts/land.sh --xbackend-follow <gated sha> <gate log> <PR>...` (also spelled `--baselines-follow`),
+one commit for the batch's total naming each member, and re-checks its one parent, its file set and
+every number against the gate's own lines before the push.
 When that commit is refused after a green batch gate, nothing is pushed and every member is labelled
 `queue-failed` with a comment and a `refused at follow` queue.log line (#1386): the same inputs would
 refuse again, so the batch is not re-gated every pass. A hand
 landing gated elsewhere (omen, or `gate.yml`'s `gate.log`) runs that same command on the gated
 object, or on its oracle commit after a hand PHASE 6a, and publishes the commit it prints.
 
-**The IR coverage floors follow a landing that grows them** (#1786). The full gate's IR stage holds
-`scripts/ir_census.src.baseline` (src/ and lib/ functions the shared IR builds) and
+**The IR coverage floors follow in the same commit** (#1786, automated by #1957). The full gate's IR
+stage holds `scripts/ir_census.src.baseline` (src/ and lib/ functions the shared IR builds) and
 `scripts/ir_census.targets.baseline` (per-backend selections) as floors. Coverage above a floor passes
 with a note, `ir src ratchet: NOTE — <set>/ GREW its builder coverage A -> B` or `ir targets ratchet:
 <backend> GREW …`, so a floor left where it was lets a later slice fall back to it with the gate green.
-Neither land.sh nor the queue moves these floors. After every landing whose gate log carries such a
-line, the integrator commits `chore(gates): IR coverage floors follow the landing of #PR` on the
-published `main`: the floor files only, every number set to the gate line's `B`, the lines quoted
-verbatim in the body. Check it with `scripts/ir_census.sh --gate --quiet` (it must hold), then push it
-like any other follow commit. `--ratchet-write` rewrites BOTH files from one local run, numbers only:
-it drops any `## …-coverage-ok` ack line, so restore an ack that still applies by hand. Keep a file whose
-gate printed no GREW line out of the commit (`git checkout -- <file>`). A floor never goes down
-without a `## <set>-coverage-ok: #<issue>` ack, and a feature PR never moves one.
+PHASE 6c moves them: the follow commit above, now `chore(gates): baselines follow the landing of #PR`,
+also sets every grown number to the gate line's `B` and keeps every other line and every
+`## …-coverage-ok` ack verbatim, the GREW lines quoted in the body. A file with no GREW line stays out
+of the commit; with only floors grown, the xbackend baseline stays out. land.sh reads the lines from
+the IR stage's `target/full_ir_verify.log`; the queue and `--baselines-follow` from the gate's whole
+output (omen's gate log, `gate.yml`'s `gate.log`), which must carry the stage's two "at or above the
+baseline" lines, or the follow is refused (unknown is not zero). `xb_follow_commit_check` and the
+queue's own `queue_follow_commit_ok` refuse a commit that touches another file, sits on another
+parent, holds a number other than the gate's, drops an ack or lowers a floor, and they refuse a gate
+line whose `A` is not the gated object's floor. There is no separate floors commit to write by hand,
+and the provenance walk takes the combined commit as a floors commit (#1879). A floor never goes down
+without a `## <set>-coverage-ok: #<issue>` ack, in its own reviewed commit, and a feature PR never
+moves one.
 
 When the gate ran on `.github/workflows/gate.yml` rather than locally, do PHASE 6a by hand on the
 detached merge. Run `--check-delta "$BASE_MANIFEST" corpus.manifest scripts/corpus.expected-delta`
