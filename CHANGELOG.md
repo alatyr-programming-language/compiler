@@ -134,6 +134,10 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.9 — 2026-12-02
+
+- Promote 0.8.8 -> 0.8.9: byte-layout struct return fix removes an early refusal in the IR builder, lifting src coverage from 73.1% (4022/5502) to 75.8% (4171/5502) (#1956). Patch: internal IR coverage, no user-visible behavior change.
+
 ## 0.8.7 — 2026-12-01
 
 - Promote 0.8.6 -> 0.8.7: null pointer literal folding in the IR builder (ib_value_at KPtr context, #1954). Patch: internal IR coverage, no user-visible behavior change.

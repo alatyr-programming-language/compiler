@@ -2445,6 +2445,32 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.5 -> 0.8.6, PATCH: internal IR coverage improvement, no user-visible behavior change.
 # The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.8 -> 0.8.9   promoted 2026-12-02   seed/alatyr := Stage2
+#
+# WHY: the byte-layout struct return fix (#1956) widens IR coverage from 73.1% to 75.8% (+149 functions).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 5348 hunks, 50066 added, 28991 removed. One sentence:
+# 149 more src/ functions go through the shared IR builder after removing the byte-layout early refusal
+# from struct-return crossing (#1956), adding their IR-lowered bodies (.Lxir blocks with register
+# moves, field loads, null checks) and removing the legacy stack-based fallbacks.
+# signal to STOP.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2195780 lines.
+# GAS SHA-256 (Stage2): 3e06214caa0ce8b593cddbeced65acd50de35650b99951de28ea39311088d34e.
+# Stage2 == Stage3 BINARY SHA-256:
+# 8277e9c3bf13f301c8aba2e0219a4e2f32f5b09afdcc008ed11c424a6fa20981 (9598248 B).
+# All three answer `alatyr 0.8.9, spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.8) SHA-256:
+# 955d9dc4c6102a237896a3863c11e74338203aba98568119bf3224fb94a5028e.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2195780 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.8 -> 0.8.9, PATCH: internal IR coverage improvement, no user-visible behavior change.
+# The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------
