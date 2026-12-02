@@ -2499,3 +2499,30 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.6 -> 0.8.7, PATCH: null pointer literal IR path; no user-visible behavior change.
 # The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.7 -> 0.8.8   promoted 2026-12-02   seed/alatyr := Stage2
+#
+# WHY: bare-return sentinel fix (#1955). The parser synthesised Num(0,0,0) for a bare `return`
+# (no value) in a void function, but ex_is_no_tail checks for Num(-1,_,0). ib_bs_return did not
+# recognise the bare return as void and tried to build it as a value expression — hitting VcLit /
+# sema-gap literal: expr Num on every void function that used bare `return`. Changing the
+# sentinel to Num(-1,0,0) unlocks ~101 src/ functions for the shared IR.
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 15624 hunks, 32474 added, 27701 removed. One sentence:
+# 101 void-returning compiler functions that used bare `return` now go through the shared IR
+# path (replacing legacy register-save prologues with the IR selector's frame-based calling
+# convention), plus the sentinel value changes from `movq $0, %rax` to `movq $-1, %rax` at
+# every remaining legacy-emitted bare-return site and the version strings.
+#
+# CONVERGENCE (bump first; scripts/fixpoint.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2174717 lines.
+# GAS SHA-256 (Stage2): 3b42baf0860de17322a5792c0bde6c6501045e9f08c9833b270f3d5232dfe2a1.
+# Stage2 == Stage3 BINARY SHA-256:
+# 955d9dc4c6102a237896a3863c11e74338203aba98568119bf3224fb94a5028e (9454888 B).
+# All three answer `alatyr 0.8.8, spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.7) SHA-256:
+# a9ede75a804334645d630b433295de02520a8611618be86722c8f178ef23ec75.
+#
+# VERSION 0.8.7 -> 0.8.8, PATCH: bare-return sentinel fix; no user-visible behavior change.
+# The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
