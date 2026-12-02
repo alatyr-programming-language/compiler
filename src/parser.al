@@ -4307,14 +4307,17 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## A BARE `return` (no value) — `if cond { return }` in a unit fn — is followed directly by
     ## the block close `}` (kind 13), a `;` separator (kind 30), or EOF. Without this guard the
     ## handler always parsed `p_or`, which on a `}` drifted the cursor and silently swallowed the
-    ## block's closing brace (and, in turn, the following decl). Synthesize a `Num(0)` value (a
-    ## unit fn ignores %rax) so the AST shape stays uniform and the lower emits a harmless push.
+    ## block's closing brace (and, in turn, the following decl). Synthesize the `Num(-1, 0, 0)`
+    ## no-tail sentinel (`ex_is_no_tail`) so `ib_bs_return` and the x86 lower both recognise a
+    ## bare return as void — the old `Num(0)` was not recognised by `ex_is_no_tail` (which checks
+    ## for value -1), so the IR builder tried to build it as a real value expression and failed
+    ## with sema-gap literal on every void-returning function that used bare `return`.
     if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 {
       ## Bind the synthesized value node to a TEMP first — an inline `newnode(…)` nested as a
       ## constructor argument inside `Stmt.Return(…)` inside `snode(…)` mis-lowers (the nested
-      ## multi-word `Expr.Num(0)` arg yields a stray handle, not the node pointer). Mirrors the
+      ## multi-word `Expr.Num(…)` arg yields a stray handle, not the node pointer). Mirrors the
       ## proven `dummy := newnode(…)` pattern in the match-arm handler.
-      z := newnode(pc.arena, Expr.Num(0, 0, 0))
+      z := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
       return snode(pc.arena, Stmt.Return(z, Option.None))
     }
     rv := p_or(pc)
