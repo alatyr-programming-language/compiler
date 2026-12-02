@@ -8006,7 +8006,7 @@ ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in o
 ## cause; also asked of a struct FIELD of a result (`ib_ret_field_words`).
 ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in out a : rt::Arena) -> IbAggRet {
   lk := lower_layout::layout_kind(decls, src, s, n, a)
-  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) { return IbAggRet.ArNo(Construct.CSigResultLevered) }
+  if lower_layout::layout_kind_is_packed(lk) { return IbAggRet.ArNo(Construct.CSigResultLevered) }
   sdi := lower_layout::struct_decl_of(decls, src, s, n)
   if sdi < 0 { return IbAggRet.ArNo(ib_agg_ret_nonstruct(decls, src, s, n)) }
   d : Decl = deref(ib_decl_ptr(decls, usize(sdi)))
