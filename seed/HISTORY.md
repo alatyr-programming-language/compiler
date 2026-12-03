@@ -2471,6 +2471,31 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.8 -> 0.8.9, PATCH: internal IR coverage improvement, no user-visible behavior change.
 # The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.9 -> 0.8.10   promoted 2026-12-03   seed/alatyr := Stage2
+#
+# WHY: Three batched IR coverage PRs: scalar out/in out parameters as memory references (#1962/#1965),
+# mut Option(ptr(T)) module globals read whole (#1960/#1966), and struct results with a niche-folded
+# Option(ptr) field (#1963/#1978).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 3270 hunks, 40257 added, 20819 removed. One sentence:
+# IR labels (.LxirN) replace legacy labels (.LN), stack load/store/lea patterns from function bodies the IR builder now emits through its three new paths.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2216765 lines.
+# GAS SHA-256 (Stage2): 3b2faf3873428cfef62240e8b26d367528e9e17b69b2d65b63fc48c8561bf24e.
+# Stage2 == Stage3 BINARY SHA-256:
+# 236747f42485cd752a6f83d10be19cd0e7469186273f75fe55be5369789d2e07 (9730520 B).
+# All three answer `alatyr 0.8.10, spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.9) SHA-256:
+# 8277e9c3bf13f301c8aba2e0219a4e2f32f5b09afdcc008ed11c424a6fa20981.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2216765 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.9 -> 0.8.10, Patch: three feature PRs with additive IR paths, no breaking change.
+# The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------

@@ -134,6 +134,24 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.10 — 2026-12-03
+
+- Scalar `out` and `in out` parameters are built as memory references in the shared IR: the callee
+  loads through and stores to a pointer the caller passes, eliminating copy-in/copy-out (#1962;
+  Functions §2.1, §4.1). The CSigParamMode refusal bucket (115 functions) is eliminated. PATCH.
+
+- The shared IR now reads a `mut` module global of a niche-folded type, `mut G : Option(ptr(T)) =
+  Option.None`, whole: a fresh one-word object copied from the global's address, in every position an
+  aggregate takes (a return, a `match` scrutinee, an initializer, an argument) (#1960; Types §6.2).
+  x86_64 selects such a reader from the IR at the label its data emitter already gives the global, one
+  word, and its legacy emitter, its data cell and the IR now ask one predicate,
+  `lower_layout::global_has_folded_ptr_cell`. aarch64, riscv64 and wasm still lay the global out as a
+  two-word tagged pair, and the twins drop a store to it (#1961), so their selectors keep refusing it and
+  those readers stay on their legacy paths. A store to such a global is not built by the IR yet.
+- The shared IR builds functions that return, or call a function returning, a struct with a
+  niche-folded `Option(ptr(T))` field, as one pointer word (#1963; Types §6.2, Memory §4.2). aarch64,
+  riscv64 and wasm keep such functions on their legacy emitters (#1724). PATCH.
+
 ## 0.8.9 — 2026-12-02
 
 - Promote 0.8.8 -> 0.8.9: byte-layout struct return fix removes an early refusal in the IR builder, lifting src coverage from 73.1% (4022/5502) to 75.8% (4171/5502) (#1956). Patch: internal IR coverage, no user-visible behavior change.
