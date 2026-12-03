@@ -8096,11 +8096,12 @@ ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in o
       }
     }
   }
-  ib_agg_ret_struct(decls, src, s, n, a)
+  ib_agg_ret_struct(decls, src, s, n, a, fc)
 }
 ## `ib_agg_ret`'s answer for a result `[s, s+n)` that is no view, enum or tuple: a struct's words, or the
-## cause; also asked of a struct FIELD of a result (`ib_ret_field_words`).
-ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in out a : rt::Arena) -> IbAggRet {
+## cause; also asked of a struct FIELD of a result (`ib_ret_field_words`). `fc` is set when a field, at
+## any depth, is a niche-folded `Option(ptr(T))` (#1963).
+ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in out a : rt::Arena, in out fc : bool) -> IbAggRet {
   lk := lower_layout::layout_kind(decls, src, s, n, a)
   if lower_layout::layout_kind_is_packed(lk) { return IbAggRet.ArNo(Construct.CSigResultLevered) }
   sdi := lower_layout::struct_decl_of(decls, src, s, n)
@@ -8120,7 +8121,7 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
     match f {
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
-        fo : IbAggRet = ib_ret_field_words(decls, src, fd, a)
+        fo : IbAggRet = ib_ret_field_words(decls, src, fd, a, fc)
         match fo { ArWords(w) => {}; ArNo(c) => { return fo } }
         fp := lower_layout::field_byte_place(decls, src, s, n, fd.ns, fd.nl, a)
         if not fp.addressable or fp.off != i64(8 * cw) { return IbAggRet.ArNo(Construct.CSigResultSlots) }
@@ -8150,7 +8151,11 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
 ## WORD-GRANULAR child x86_64 and the twins build alike) and its own fields qualify. An enum takes its
 ## tag and payload words when it is a plain, unfolded enum whose every component is a kernel scalar: the
 ## shape whose size the layout (`agg_words`) and the twins' legacy emitters (`1 + enum_max_arity`) agree on.
-ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDecl, in out a : rt::Arena) -> IbAggRet {
+## #1963: a niche-folded `Option(ptr(T))` takes one word, the pointer itself, `None` the null word (Types
+## §6.2, Memory §4.2), as `ib_folded_shape` lays it out and x86_64's legacy literal writes it since #1688.
+## The aarch64, riscv64 and wasm legacy emitters do not (#1724), so it sets `fc` (`ir::fn_folded_comp`)
+## and their selectors keep every function on either side of the crossing legacy.
+ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDecl, in out a : rt::Arena, in out fc : bool) -> IbAggRet {
   vt : VTy = sema::sema_vty_name(src, fd.ts, fd.tl, decls)
   c : VCls = vt.cls
   match c {
@@ -8171,7 +8176,7 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
   sdi := lower_layout::struct_decl_of(decls, src, full.s, full.n)
   if sdi >= 0 {
     if not lower_layout::layout_struct_is_word_stored(decls, src, full.s, full.n, a) { return IbAggRet.ArNo(Construct.CSigResultChildLayout) }
-    sub : IbAggRet = ib_agg_ret_struct(decls, src, full.s, full.n, a)
+    sub : IbAggRet = ib_agg_ret_struct(decls, src, full.s, full.n, a, fc)
     return sub
   }
   mut efc := false
@@ -8179,15 +8184,20 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
   match eo2 {
     Some(est) => {
       if efc or ib_enum_has_agg_comp(decls, src, a, est) { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
+      if lower_layout::is_niche_folded(src, est.s, est.n) {
+        if est.size != 8 { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
+        fc = true
+        return IbAggRet.ArWords(1)
+      }
       ed : Decl = deref(ib_decl_ptr(decls, est.di))
-      if ed.is_generic or lower_layout::is_niche_folded(src, est.s, est.n) { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
+      if ed.is_generic { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
       if est.size == 0 or est.size % 8 != 0 { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
       return IbAggRet.ArWords(est.size / 8)
     }
     None => {}
   }
   fw : Option(Construct) = ib_agg_fld_why(decls, src, fd)
-  match fw { Some(fc) => { IbAggRet.ArNo(fc) }; None => { IbAggRet.ArWords(1) } }
+  match fw { Some(fwc) => { IbAggRet.ArNo(fwc) }; None => { IbAggRet.ArWords(1) } }
 }
 ## IR-41 (#1786): rewrite every narrower-than-a-word scalar field of the struct `st` held in object `fr`
 ## at byte `off` — and of each struct field in it, recursively — as the canonical WORD its slot is
