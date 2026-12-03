@@ -10061,6 +10061,11 @@ check_ir_took ir_index_bytes_bound at
 ## §2.1, §4.1). The value rides the fixture's `## expect:` on all four backends; this row asserts the
 ## callees are the IR's on x86_64 (the parent emitted every one of them legacy, `peek` alone selected).
 check_ir_took ir_inout_scalar_param inc acc both setg neg flip rw fill
+## #1960: a `mut` global of a niche-folded type, `Option(ptr(T))`, read whole by the shared IR in every
+## aggregate position; x86_64 selects each reader. aarch64, riscv64 and wasm keep them legacy and miss
+## (`scripts/known-deviations.tsv`: #1191 on the twins, #1961 on wasm).
+run_x86 ir_global_folded_read 42
+check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shadow
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
