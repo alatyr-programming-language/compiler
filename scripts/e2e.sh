@@ -10057,6 +10057,10 @@ check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
 check_ir_index
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
+## #1962: a scalar `out` / `in out` parameter is built as a reference to the caller's place (Functions
+## §2.1, §4.1). The value rides the fixture's `## expect:` on all four backends; this row asserts the
+## callees are the IR's on x86_64 (the parent emitted every one of them legacy, `peek` alone selected).
+check_ir_took ir_inout_scalar_param inc acc both setg neg flip rw fill
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.

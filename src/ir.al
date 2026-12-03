@@ -530,6 +530,9 @@ pub IrFn := struct {
   ## IR-39 (#1786): the builder reached a struct with an array or aggregate field through a pointer or
   ## as a parameter (`fn_agg_field`).
   agg_field : bool,
+  ## #1962: the builder bound a scalar `out` / `in out` parameter to the caller's address
+  ## (`fn_place_scalar`); the legacy wasm caller passes that parameter's value instead (#1692).
+  place_scalar : bool,
 }
 
 ## A program: its functions, in order (an `OkFn` operand is an index into `fns`), and the symbols its
@@ -713,7 +716,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false)
+             deref_whole = false, agg_field = false, place_scalar = false)
   deref(f) = nf
   f
 }
@@ -750,6 +753,8 @@ pub fn_set_deref_whole := fn(f : ptr(mut IrFn)) { deref(f).deref_whole = true }
 ## word, #1727), so their selectors leave such a function to the legacy emitter.
 pub fn_agg_field := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.agg_field }
 pub fn_set_agg_field := fn(f : ptr(mut IrFn)) { deref(f).agg_field = true }
+pub fn_place_scalar := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.place_scalar }
+pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true }
 fn_nlabels := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.nlabels }
 fn_vregs := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.vregs }
 fn_frames := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.frames }

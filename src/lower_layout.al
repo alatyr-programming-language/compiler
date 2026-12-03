@@ -182,6 +182,19 @@ wa_any_agg_param := fn(ph : Option(ptr(mut Param)), src : ptr(u8), decls : ptr(r
 wa_agg_by_place := fn(pm : Param, src : ptr(u8), decls : ptr(rt::Vec)) -> bool {
   ast::param_by_place(pm) and (struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 or enum_decl_of(decls, src, pm.ts, pm.tl) >= 0)
 }
+## #1962: is `pm` a SCALAR `out` / `in out` parameter, which every legacy emitter passes as the address
+## of the caller's whole-word place (Functions §2.1, §4.1)? Not a struct, an enum, a `str`, or a pointer
+## to a struct or an enum: those travel in their own by-reference representation, so `out` / `in out`
+## adds no second level of indirection to them (`lower::callee_out_scalar`, `aarch64::
+## a64_param_is_out_scalar`, `riscv64::rv_param_out_scalar` and `wat::wat_param_out_scalar` ask the
+## same question of the same spelling). The IR builder asks it here.
+pub param_place_scalar := fn(pm : Param, src : ptr(u8), decls : ptr(rt::Vec)) -> bool {
+  if not ast::param_by_place(pm) { return false }
+  if struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 or enum_decl_of(decls, src, pm.ts, pm.tl) >= 0 { return false }
+  if str_at((src + pm.ts), pm.tl) == "str" { return false }
+  if str_at((src + pm.ts), pm.tl) == "ptr" and (struct_decl_of(decls, src, pm.pps, pm.ppl) >= 0 or enum_decl_of(decls, src, pm.pps, pm.ppl) >= 0) { return false }
+  true
+}
 ## Is `[s, s+n)` the name of such a parameter?
 wa_names_agg_param := fn(ph : Option(ptr(mut Param)), src : ptr(u8), decls : ptr(rt::Vec), s : usize, n : usize) -> bool {
   mut p := ph

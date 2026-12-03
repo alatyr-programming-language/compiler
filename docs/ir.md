@@ -761,6 +761,13 @@ IR signature onto registers or wasm params:
 - an `in` aggregate argument (a struct, an enum, a fixed array) by the address of a caller-owned copy
   (the spec's documented byte-copy, Functions §4.1); an `out` / `in out` one by the address of the
   caller's place itself. A fixed array's direction is `ast::param_array_by_place` (#1632);
+- a scalar `out` / `in out` argument by the address of the caller's place too (#1962;
+  `lower_layout::param_place_scalar`). The callee binds the name to that address (`BdMemRef`): each read
+  is a `load` through it at the type's own width, each write a `store` of the place's whole word (a
+  narrow integer extended, a `bool` into a zeroed word, `ib_store_slot`), because every legacy caller
+  passes a whole-word place and every legacy reader loads it whole. Nothing is cached or written back
+  at exit: another name may reach the same place during the call (Memory §5.7). The legacy wasm caller
+  passes the value instead (#1692), so wasm keeps such a function legacy (`ir::fn_place_scalar`);
 - an aggregate result of **one to eight words** in the result registers (`x0..x7` on aarch64,
   `a0..a7` on riscv64): the IR result is the `ptr` to the value and `ret_words` — recorded once by the
   builder, never recomputed by a backend — tells the selector how many words to read through it. The
