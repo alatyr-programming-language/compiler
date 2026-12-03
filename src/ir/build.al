@@ -3272,7 +3272,7 @@ ib_folded_global := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
       b : IbBind = ib_lookup(bp, s, n)
       match b {
         BdNone => { gd = ib_global_decl(bp, s, n) }
-        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef => { return Option(u64).None }
+        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => { return Option(u64).None }
       }
     }
   }
