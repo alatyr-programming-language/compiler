@@ -305,7 +305,7 @@ aarch64	test/issue1746_shadow_callee_later.al	run/133	#1189
 aarch64	test/issue1808_alias_type_fn_instance.al	run/133	#1193
 aarch64	test/issue1809_deref_whole_array.al	compile/1	#1811
 aarch64	test/issue1810_instance_spelling.al	run/133	#1193
-aarch64	test/issue1822_alloc_enclosing_param.al	run/133	#1468
+aarch64	test/issue1822_alloc_enclosing_param.al	run/133	#1990
 aarch64	test/issue1822_binding_controls.al	run/133	#1199
 aarch64	test/issue1827_deref_deref_field.al	run/133	#1188
 aarch64	test/issue1827_ptr_local_named_type.al	run/133	#1188
@@ -372,7 +372,7 @@ aarch64	test/issue804_default_int_array_ok.al	run/133	#1194
 aarch64	test/issue805_exhaustive_controls.al	run/133	#577
 aarch64	test/issue913_struct_lit_nested_field.al	run/133	#577
 aarch64	test/issue926_const_chain_ok.al	run/133	#1189
-aarch64	test/issue926_const_qualified_same_name_ok.al	run/1	#1567
+aarch64	test/issue926_const_qualified_same_name_ok.al	run/1	#1991
 aarch64	test/issue986_expect_call_receiver.al	run/133	#1200
 aarch64	test/issue986_expect_multiword_value_reject.al	run/133	#1200
 aarch64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
@@ -1065,7 +1065,7 @@ riscv64	test/issue1746_shadow_callee_later.al	run/133	#1189
 riscv64	test/issue1808_alias_type_fn_instance.al	run/133	#1193
 riscv64	test/issue1809_deref_whole_array.al	compile/1	#1811
 riscv64	test/issue1810_instance_spelling.al	run/133	#1193
-riscv64	test/issue1822_alloc_enclosing_param.al	run/133	#1468
+riscv64	test/issue1822_alloc_enclosing_param.al	run/133	#1990
 riscv64	test/issue1822_binding_controls.al	run/133	#1199
 riscv64	test/issue1827_deref_deref_field.al	run/133	#1188
 riscv64	test/issue1827_ptr_local_named_type.al	run/133	#1188
@@ -1132,7 +1132,7 @@ riscv64	test/issue804_default_int_array_ok.al	run/133	#1194
 riscv64	test/issue805_exhaustive_controls.al	run/133	#577
 riscv64	test/issue913_struct_lit_nested_field.al	run/133	#577
 riscv64	test/issue926_const_chain_ok.al	run/133	#1189
-riscv64	test/issue926_const_qualified_same_name_ok.al	run/1	#1567
+riscv64	test/issue926_const_qualified_same_name_ok.al	run/1	#1991
 riscv64	test/issue986_expect_call_receiver.al	run/133	#1200
 riscv64	test/issue986_expect_multiword_value_reject.al	run/133	#1200
 riscv64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
@@ -1825,7 +1825,7 @@ wasm	test/issue1808_alias_type_fn_instance.al	run/134	#1193
 wasm	test/issue1808_tparam_shadows_alias.al	run/134	#1188
 wasm	test/issue1809_deref_whole_array.al	compile/1	#1811
 wasm	test/issue1810_instance_spelling.al	run/134	#1193
-wasm	test/issue1822_alloc_enclosing_param.al	run/134	#1468
+wasm	test/issue1822_alloc_enclosing_param.al	run/134	#1990
 wasm	test/issue1822_binding_controls.al	run/134	#1186
 wasm	test/issue1827_deref_deref_field.al	run/134	#1188
 wasm	test/issue1827_ptr_local_named_type.al	run/134	#1188
@@ -1889,7 +1889,7 @@ wasm	test/issue804_default_int_array_ok.al	run/134	#1194
 wasm	test/issue805_exhaustive_controls.al	run/134	#1190
 wasm	test/issue913_struct_lit_nested_field.al	run/134	#1190
 wasm	test/issue926_const_chain_ok.al	run/134	#1204
-wasm	test/issue926_const_qualified_same_name_ok.al	run/1	#1567
+wasm	test/issue926_const_qualified_same_name_ok.al	run/1	#1991
 wasm	test/issue986_expect_call_receiver.al	run/134	#1200
 wasm	test/issue986_expect_multiword_value_reject.al	run/134	#1200
 wasm	test/issue987_user_generic_ufcs_not_completed.al	run/134	#1654
