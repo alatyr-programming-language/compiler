@@ -12110,6 +12110,31 @@ sema_vty_site := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> bool 
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
+## Issue #1747 — the bit width `bitcast` (Types §4.4) can be sure of for a type, or 0 when not known
+## here: a primitive integer/float name, a pointer (64), a `str` or a `[T]` view (128).
+sema_bitcast_bits := fn(src : ptr(u8), t : Ty, s : usize, n : usize) -> u64 {
+  if kind_is_ptr(t.kind) { return 64 }
+  if kind_is_str(t.kind) { return 128 }
+  if n == 0 { return 0 }
+  w := str_at((src + s), n)
+  if w == "u8" or w == "i8" { return 8 }
+  if w == "u16" or w == "i16" { return 16 }
+  if w == "u32" or w == "i32" or w == "f32" { return 32 }
+  if w == "u64" or w == "i64" or w == "f64" or w == "usize" or w == "isize" { return 64 }
+  if str_at((src + s), 1) == "[" and str_at((src + s + n - 1), 1) == "]" {
+    mut i : usize = 1
+    mut depth : u64 = 0
+    while i + 1 < n {
+      c := str_at((src + s + i), 1)
+      if c == "[" or c == "(" { depth += 1 }
+      if c == "]" or c == ")" { depth -= 1 }
+      if c == ";" and depth == 0 { return 0 }
+      i += 1
+    }
+    return 128
+  }
+  0
+}
 check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
   ## `bitcast(T, v)` has the type `T`, never `v`'s (Types §4.3; #716 for the in-match arm). Every
   ## bitcast now reaches the checker as an `Expr::Bitcast` node — the identity class the lowerers
@@ -12129,6 +12154,12 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     if kind_is_bool(bcv.kind) and not kind_is_bool(btt.kind) and not kind_is_unknown(btt.kind) {
       return Result(Ty, CheckErr).Err(located_err(bct.s))
     }
+    ## Issue #1747 — Types §4.4: the same equal-bit-width rule, `unchecked` or not, for the widths
+    ## known here: a primitive integer/float name, a pointer (one word), and a `str` or `[T]` view (two
+    ## words). Anything else (fixed arrays, structs, brands, generic T) is left to later stages.
+    tw := sema_bitcast_bits(src, btt, bct.s, bct.n)
+    vw := sema_bitcast_bits(src, bcv, bcv.ns, bcv.nl)
+    if tw != 0 and vw != 0 and tw != vw { return Result(Ty, CheckErr).Err(mismatch_err(bct.s, 0)) }
     return Result(Ty, CheckErr).Ok(btt)
   }
   ibm := sema_direct_brand_if_mismatch(e, src, locals, nloc)
