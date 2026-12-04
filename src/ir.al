@@ -1843,6 +1843,9 @@ pub verify_prog := fn(p : IrProg, in out a : rt::Arena, in out sb : rt::StrBuf) 
 ## The construct a `NotYet` names.
 pub Construct := enum {
   CGeneric, CEmpty, CSignature, CBodyless,
+  ## #1994 (docs/ir.md §7.2, slice 6 for x86): a generic INSTANCE outside the slice the builder takes,
+  ## by cause (`ir::build`'s `build_inst`; the x86 selector's label check is `CInstLabel`).
+  CInstTArg, CInstSig, CInstSpell, CInstLabel,
   ## The signature family (#683, `docs/ir-slice-3.md` §12): `CSignature` was ONE label for every
   ## refused parameter and result shape, so the census could not say which shape dominates and a slice
   ## could be cut for 12 paths. Each arm below is the shape the builder actually met; `CSignature`
@@ -1892,6 +1895,10 @@ pub Construct := enum {
 pub construct_name := fn(c : Construct) -> str {
   match c {
     CGeneric => { "generic function (needs a mono instance)" }; CEmpty => { "empty body" }
+    CInstTArg => { "generic instance: a type argument that is not a built-in scalar or pointer name" }
+    CInstSig => { "generic instance: a parameter or result outside the scalar convention" }
+    CInstSpell => { "generic instance: the body spells a type parameter or holds a comptime/lambda construct" }
+    CInstLabel => { "generic instance: a label or convention the x86 selector does not define" }
     CSignature => { "signature (a parameter or result that is not a kernel scalar)" }
     CSigResultWide => { "signature: aggregate result wider than eight words" }
     CSigResultEmpty => { "signature: aggregate result with no fields" }
@@ -3136,6 +3143,22 @@ pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usi
   if ap_held(di, d) { return SelIn.SiLegacy }
   mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
   out : BuildOut = build_one(p, decls, src, di, a, why)
+  sel_verified(p, src, d, out, a)
+}
+## #1994: the selector's input for mono's instance `ii` of generic function `gi` at the written type
+## arguments `t`, built by `build_inst` (in the instance's record context) and verified as any function.
+## The instance's label and convention are the selector's to check; `SiLegacy` keeps the legacy body.
+pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena) -> SelIn {
+  ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
+  dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), gi))
+  d : Decl = deref(dp)
+  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  out : BuildOut = build_inst(p, decls, src, gi, ii, t, a, why)
+  sel_verified(p, src, d, out, a)
+}
+## A built function the verifier accepts goes to the selector; a verifier refusal is a located internal
+## error on stderr (docs/ir.md §5) and the function stays legacy, as does a refused one.
+sel_verified := fn(p : IrProg, src : ptr(u8), d : Decl, out : BuildOut, in out a : rt::Arena) -> SelIn {
   match out {
     Built(fid) => {
       f := prog_fn(p, fid)

@@ -291,7 +291,7 @@ ib_vty_why := fn(t : VTy) -> NyWhy {
 ## The kernel type sema recorded for `e`. Without one the function is refused at `e`, naming sema's gap
 ## (D6: never a default).
 ib_ty := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(IbKS) {
-  t : VTy = sty_get(e)
+  t : VTy = sty_get_cur(e)
   ko : Option(IbKS) = ib_vty_ks(t)
   match ko { Some(k) => { return ko }; None => {} }
   w : NyWhy = ib_vty_why(t)
@@ -300,7 +300,7 @@ ib_ty := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(IbKS) {
 }
 ## The kernel type sema recorded for the binding declared at name offset `ns` (statement `h`).
 ib_bind_ty := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), ns : usize) -> Option(IbKS) {
-  t : VTy = sty_bind_get(ns)
+  t : VTy = sty_bind_get_cur(ns)
   ko : Option(IbKS) = ib_vty_ks(t)
   match ko { Some(k) => { return ko }; None => {} }
   w : NyWhy = ib_vty_why(t)
@@ -311,7 +311,7 @@ ib_bind_ty := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), ns : usize) -> Option(IbK
 ## with its assignment cause (a float, or another non-kernel type); a sema gap stays a sema gap, as
 ## `ib_vty_why` and `nywhy_is_gap` decide it.
 ib_decl_ty := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), ns : usize) -> Option(IbKS) {
-  t : VTy = sty_bind_get(ns)
+  t : VTy = sty_bind_get_cur(ns)
   ko : Option(IbKS) = ib_vty_ks(t)
   match ko { Some(k) => { return ko }; None => {} }
   w : NyWhy = ib_vty_why(t)
@@ -1132,8 +1132,8 @@ ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstB
   cc : Cc = ib_bin_cc(b)
   ## IR-36: an equality over views compares content, not words.
   if ib_bin_is_eqne(b) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_eq(bp, a, e, b, l, r) }
-  lt : VTy = sty_get(l)
-  rt2 : VTy = sty_get(r)
+  lt : VTy = sty_get_cur(l)
+  rt2 : VTy = sty_get_cur(r)
   mut lv : VRegId = VRegId(0)
   mut rv : VRegId = VRegId(0)
   if vty_is_lit(lt) and not vty_is_lit(rt2) {
@@ -1226,7 +1226,7 @@ ib_bin_is_sub := fn(b : AstBin) -> bool {
 ib_is_ptr_arith := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Bin(op, l, r) => {
-      if ib_vty_is_ptr(sty_get(e)) or ib_vty_is_ptr(sty_get(l)) or ib_vty_is_ptr(sty_get(r)) { return true }
+      if ib_vty_is_ptr(sty_get_cur(e)) or ib_vty_is_ptr(sty_get_cur(l)) or ib_vty_is_ptr(sty_get_cur(r)) { return true }
       bo : Option(AstBin) = ib_bin_of(op)
       match bo {
         Some(b) => {
@@ -1272,7 +1272,7 @@ ib_arith_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr)) -
 ## same whichever unit the offset counts. Pointer difference (`p - q`, both pointers) is still
 ## refused; a wider pointee (whose scale the spec does not state) likewise.
 ib_bx_ptr_add := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
-  if ib_vty_is_ptr(sty_get(r)) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
+  if ib_vty_is_ptr(sty_get_cur(r)) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
   if not ib_bin_is_add(b) and not ib_bin_is_sub(b) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
   po : Option(IbSpan) = ib_arith_pointee(bp, a, l)
   match po {
@@ -1291,7 +1291,7 @@ ib_bx_ptr_add := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : 
   ## A literal offset takes `usize` from its position; any other is built at its own type and must be an
   ## unsigned integer, widened to the address width.
   mut no : Option(VRegId) = Option(VRegId).None
-  if vty_is_lit(sty_get(r)) { no = ib_value_ctx(bp, a, r, ib_ks_i64(Sgn.SgU)) } else { no = ib_bx(bp, a, r) }
+  if vty_is_lit(sty_get_cur(r)) { no = ib_value_ctx(bp, a, r, ib_ks_i64(Sgn.SgU)) } else { no = ib_bx(bp, a, r) }
   mut nv0 : VRegId = VRegId(0)
   match no { Some(x) => { nv0 = x }; None => { return Option(VRegId).None } }
   nk : IbKS = ib_vreg_ks(f, nv0)
@@ -1680,7 +1680,7 @@ ib_call_brand_convert := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Exp
 ib_bx_conv := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), to : IbKS, na : usize, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   if na != 1 or not kty_is_int(to.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
   a0 := deref(arg_at(ah, "argument list ended early"))
-  lk : VTy = sty_get(a0.e)
+  lk : VTy = sty_get_cur(a0.e)
   if vty_is_lit(lk) {
     nv : Option(i64) = ib_num_value(a0.e)
     match nv { Some(lv) => { c := ib_konst(bp, a, to, ib_canon(lv, to)); return Option(VRegId).Some(c) }; None => {} }
@@ -2261,7 +2261,7 @@ ib_inline_params_ok := fn(bp : ptr(mut IbB), d : Decl) -> bool {
 ## operators and `unchecked` alone, each node carrying a kernel type sema recorded (what `ib_bx` builds it
 ## from, so an expression this accepts is not refused for a missing type).
 ib_inline_expr_ok := fn(bp : ptr(mut IbB), d : Decl, e : ptr(Expr)) -> bool {
-  t : VTy = sty_get(e)
+  t : VTy = sty_get_cur(e)
   ko : Option(IbKS) = ib_vty_ks(t)
   match ko { Some(k) => {}; None => { return false } }
   match deref(e) {
@@ -3166,7 +3166,7 @@ IbRecPt := enum { RpType(IbSpan), RpForeign, RpNone }
 ## Asking emits nothing.
 ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
   bv : IbB = deref(bp)
-  sp : TySpell = sty_spell_get(de)
+  sp : TySpell = sty_spell_get_cur(de)
   f : SpellForm = sp.form
   match f { SfText => {}; SfBytesView | SfI64 | SfU8 => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
@@ -3304,7 +3304,7 @@ ib_folded_global_read := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Exp
 ## The aggregate value `e` of struct type `st`, in memory. Sema must have recorded `e` as an aggregate.
 ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) -> Option(IbObj) {
   if ib_b_failed(bp) { return Option(IbObj).None }
-  t : VTy = sty_get(e)
+  t : VTy = sty_get_cur(e)
   if not ib_vty_is_agg(t) {
     mut w : NyWhy = ib_vty_why(t)
     if not nywhy_is_gap(w) { w = NyWhy.NwDisagree }
@@ -4635,7 +4635,7 @@ ib_match_chain := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), a
 ## `bool` value — then the arm chain.
 ib_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : Option(ptr(mut Arm)), md : u8, res : Option(VRegId), rk : IbKS) {
   if not ib_arms_ok(bp, scr, arms, md) { return }
-  t : VTy = sty_get(scr)
+  t : VTy = sty_get_cur(scr)
   if ib_vty_is_agg(t) {
     sto : Option(IbSt) = ib_agg_type_of(bp, a, scr)
     match sto {
@@ -5795,7 +5795,7 @@ ib_arr_lit_elem := fn(bp : ptr(mut IbB), v : ptr(Expr)) -> Option(IbSpan) {
                   | Expr::Bitcast | Expr::Loop => { return Option(IbSpan).None }
               }
             }
-            eko : Option(IbKS) = ib_vty_ks(sty_get(gx))
+            eko : Option(IbKS) = ib_vty_ks(sty_get_cur(gx))
             match eko { Some(ek) => { if not ib_ks_eq(ek, k) { return Option(IbSpan).None } }; None => { return Option(IbSpan).None } }
             cnt = cnt + 1
             g = ga.next
@@ -7776,7 +7776,7 @@ ib_mem_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize
 }
 ## The kernel type of the address-taken local declared at `ns`: sema's record of the binding.
 ib_mem_ks := fn(ns : usize) -> Option(IbKS) {
-  t : VTy = sty_bind_get(ns)
+  t : VTy = sty_bind_get_cur(ns)
   ib_vty_ks(t)
 }
 ## A read of a scalar in memory — an address-taken local (`base` its frame object) or a scalar `out` /
@@ -8445,9 +8445,9 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
   src := ib_b_src(bp)
   ## #1705: `mut x : T` of an aggregate type (the parser's zero sentinel is no initializer); a scalar one
   ## keeps its vreg path below, where the sentinel is a value no read can observe (Types §9.4).
-  if ast::local_is_uninit(src, ns, nl) and ib_vty_is_agg(sty_bind_get(ns)) { ib_bs_uninit_decl(bp, a, h, ns, nl); return }
+  if ast::local_is_uninit(src, ns, nl) and ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_uninit_decl(bp, a, h, ns, nl); return }
   if ast::assign_is_decl(src, ns, nl) {
-    if ib_vty_is_agg(sty_bind_get(ns)) { ib_bs_agg_decl(bp, a, h, ns, nl, v); return }
+    if ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_agg_decl(bp, a, h, ns, nl, v); return }
     nvo : Option(VRegId) = ib_decl_value(bp, a, h, ns, v)
     match nvo {
       Some(nv) => {
@@ -8504,7 +8504,7 @@ ib_assign_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, dv : VRegId, v : ptr
 ## or literal-only expression whose own type sema left unrecorded (`VcLit`), `k` acts as the context
 ## type: the fold emits the value at `k` directly instead of refusing the function (#1946).
 ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS) -> Option(VRegId) {
-  t : VTy = sty_get(e)
+  t : VTy = sty_get_cur(e)
   if vty_is_lit(t) and kty_is_int(k.ty) {
     ## A source literal above `i64`'s range is carried as its 64-bit pattern (`parser::int_at`, #881):
     ## its value is that pattern read as a `u64`, which only a `u64` position holds.
@@ -8793,14 +8793,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   f := fn_new(a, fnm.ptr, fnm.len, has_ret, rk.ty, rk.sg)
   if rwords > 0 { fn_set_ret_words(f, rwords) }
   if sig_fc { fn_set_folded_comp(f) }
-  nb := IbB(f = f, p = p, src = src, decls = decls, mod_s = d.mod_start, mod_n = d.mod_len,
-          bnames = wb_new(a, 16), blens = wb_new(a, 16), bvregs = wb_new(a, 16),
-          bagg = wb_new(a, 16), bmem = wb_new(a, 16), barr = wb_new(a, 16), bsd = wb_new(a, 16), bts = wb_new(a, 16), btn = wb_new(a, 16),
-          taken = wb_new(a, 8),
-          lexit = wb_new(a, 8), lcont = wb_new(a, 8), lres = wb_new(a, 8), lhasres = wb_new(a, 8), lbroken = wb_new(a, 8),
-          unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
-          fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di)
-  mut bb := nb
+  mut bb : IbB = ib_b_new(f, p, src, decls, d, di, a)
   if rwords > 0 { bb.rs = d.ret_ts; bb.rn = d.ret_tl }
   bp := ptr(mut bb)
   ## The names `ptr(x)` takes, before any binding is made (an address-taken local lives in memory).
@@ -8895,6 +8888,22 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
       None => { break }
     }
   }
+  ib_build_body(bp, a, p, f, d, has_ret, why)
+}
+## A fresh builder for the body of declaration `d` (index `di`) into function `f`.
+ib_b_new := fn(f : ptr(mut IrFn), p : IrProg, src : ptr(u8), decls : ptr(rt::Vec), d : Decl, di : usize, in out a : rt::Arena) -> IbB {
+  IbB(f = f, p = p, src = src, decls = decls, mod_s = d.mod_start, mod_n = d.mod_len,
+      bnames = wb_new(a, 16), blens = wb_new(a, 16), bvregs = wb_new(a, 16),
+      bagg = wb_new(a, 16), bmem = wb_new(a, 16), barr = wb_new(a, 16), bsd = wb_new(a, 16), bts = wb_new(a, 16), btn = wb_new(a, 16),
+      taken = wb_new(a, 8),
+      lexit = wb_new(a, 8), lcont = wb_new(a, 8), lres = wb_new(a, 8), lhasres = wb_new(a, 8), lbroken = wb_new(a, 8),
+      unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
+      fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di)
+}
+## The body of `d` into `f`, its parameters already bound in `bp`: the statements, the tail and the
+## return, then `f` joins `p`. Shared by a plain function (`ib_build_one`) and a generic instance
+## (`ib_build_inst`).
+ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr(mut IrFn), d : Decl, has_ret : bool, in out why : BuildWhy) -> BuildOut {
   has_tail := expr_present(d.value) and not lower_layout::ex_is_no_tail(d.value)
   if has_ret and not has_tail { ib_bs_tail(bp, a, d.body_stmts) } else { ib_bs(bp, a, d.body_stmts) }
   if not ib_b_failed(bp) and not ib_b_term(bp) {
@@ -8918,6 +8927,228 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   if fb.failed { why.c = fb.fail_c; why.w = fb.fail_w; why.span = fb.fail_s; return BuildOut.Refused }
   fid := prog_add(p, a, f)
   BuildOut.Built(fid)
+}
+
+## ── generic instances (#1994, docs/ir.md §7.2 slice 6 for x86) ──
+##
+## Build the INSTANCE `ii` of generic function `gi` at the written type arguments `t` (mono's `Inst`,
+## whose list index is sema's `InstId`, docs/ir-slice-1.md §8.3). The body is the generic's own tree,
+## not a copy: every value type in it is sema's record for that node in the instance's context, which
+## sema wrote when it re-checked the body with the type parameters bound (§8.3, e2), so the record
+## context is entered for the build and left after it. A node sema left untyped there is a sema gap,
+## counted and never defaulted (D6). The type parameters are erased: they take no IR parameter, as
+## the legacy caller passes none (Comptime §3.4).
+##
+## Slice 1 builds an instance only when nothing in it needs a type spelling read under the
+## substitution beyond the signature:
+## - every written type argument is a kernel scalar or a pointer spelled by its built-in name
+##   (`ib_name_ks`), not a float, not a brand or an alias (`CInstTArg`): such a name means the same in
+##   every module, so the instance's module reads it as the caller wrote it;
+## - each value parameter and the result is spelled either exactly as a type parameter (the written
+##   argument) or with no type parameter in it, by value, a kernel scalar, not a float (`CInstSig`);
+## - the body spells no type parameter and holds no construct that carries a type spelling the
+##   builder would have to substitute: a lambda, a comptime field or a comptime statement
+##   (`CInstSpell`, `ib_inst_spells`).
+pub build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+  d : Decl = deref(ib_decl_ptr(decls, gi))
+  was_on := lower_layout::type_ref_mod_on()
+  was_s := lower_layout::type_ref_mod_s()
+  was_l := lower_layout::type_ref_mod_l()
+  lower_layout::set_type_ref_module(d.mod_start, d.mod_len, lower::root_mod_s(), lower::root_mod_l())
+  rec_enter_inst(InstId(ii))
+  out : BuildOut = ib_build_inst(p, decls, src, gi, t, a, why)
+  rec_leave()
+  if was_on { lower_layout::set_type_ref_module(was_s, was_l, lower::root_mod_s(), lower::root_mod_l()) } else { lower_layout::clear_type_ref_module() }
+  out
+}
+ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+  d : Decl = deref(ib_decl_ptr(decls, gi))
+  why.span = u64(d.name_start)
+  why.w = NyWhy.NwOutside
+  why.c = Construct.CGeneric
+  if not d.is_fn or not d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return BuildOut.Refused }
+  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { why.c = Construct.CBodyless; return BuildOut.Refused }
+  ntp := lower::tparam_count(decls, i64(gi), src, a)
+  why.c = Construct.CInstTArg
+  if ntp == 0 or not lower_layout::gen_tparam_count_supported(i64(ntp)) { return BuildOut.Refused }
+  na := d.arity
+  i1 := lower::tparam_idx(decls, i64(gi), src, a)
+  i2 := if ntp >= 2 { lower::tparam_idx2(decls, i64(gi), src, a) } else { na }
+  i3 := if ntp >= 3 { lower::tparam_idx3(decls, i64(gi), src, a) } else { na }
+  if not ib_inst_targ_ok(decls, src, t.ts, t.tl) { return BuildOut.Refused }
+  if ntp >= 2 and not ib_inst_targ_ok(decls, src, t.ts2, t.tl2) { return BuildOut.Refused }
+  if ntp >= 3 and not ib_inst_targ_ok(decls, src, t.ts3, t.tl3) { return BuildOut.Refused }
+  g := ib_gen_names(src, d, i1, i2, i3, t)
+  why.c = Construct.CInstSpell
+  if ib_inst_spells_stmts(src, g, d.body_stmts) or (expr_present(d.value) and ib_inst_spells(src, g, d.value)) { return BuildOut.Refused }
+  why.c = Construct.CInstSig
+  mut has_ret := false
+  mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
+  if d.ret_tl != 0 {
+    rso : Option(IbInstTy) = ib_inst_ty(decls, src, g, d.ret_ts, d.ret_tl)
+    match rso { Some(rt0) => { rk = rt0.k; has_ret = true }; None => { return BuildOut.Refused } }
+  }
+  fnm := str_at((src + d.name_start), d.name_len)
+  f := fn_new(a, fnm.ptr, fnm.len, has_ret, rk.ty, rk.sg)
+  mut bb : IbB = ib_b_new(f, p, src, decls, d, gi, a)
+  bp := ptr(mut bb)
+  ib_scan_stmts(bp, a, d.body_stmts)
+  ib_scan_opt(bp, a, d.value)
+  mut pp := d.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if k != i1 and k != i2 and k != i3 {
+          if pm.pmode != 0 { return BuildOut.Refused }
+          pto : Option(IbInstTy) = ib_inst_ty(decls, src, g, pm.ts, pm.tl)
+          match pto {
+            Some(pt) => {
+              pv := new_param(f, a, pt.k.ty, pt.k.sg)
+              if ib_is_taken(bp, pm.ns, pm.nl) {
+                if not ib_ks_word(pt.k) { why.c = Construct.EAddrOf; return BuildOut.Refused }
+                ib_mem_local(bp, a, pm.ns, pm.nl, pm.ns, pv)
+              } else {
+                ib_bind_typed(bp, a, pm.ns, pm.nl, pv, pt.s, pt.n)
+              }
+            }
+            None => { return BuildOut.Refused }
+          }
+        }
+        k = k + 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  ib_build_body(bp, a, p, f, d, has_ret, why)
+}
+## Whether the written type argument `[s, s+n)` is in slice 1: a kernel scalar or a pointer by its
+## built-in name, not a float.
+ib_inst_targ_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if n == 0 { return false }
+  ko : Option(IbKS) = ib_name_ks(src, s, n)
+  match ko { Some(k) => { not ib_type_is_float(decls, src, s, n) }; None => { false } }
+}
+## A signature type of an instance: its kernel type and the spelling the parameter is bound with.
+IbInstTy := struct { k : IbKS, s : usize, n : usize }
+## The signature spelling `[s, s+n)` of generic `d` in the instance `g`: exactly a type parameter is
+## its written argument; a spelling with no type parameter in it is itself; any other spelling
+## (`ptr(T)`, `Option(T)`) is outside slice 1. `None` also for a float or a non-scalar.
+ib_inst_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> Option(IbInstTy) {
+  mut ws := s
+  mut wn := n
+  if g.nl != 0 and streq(src, s, n, g.ns, g.nl) { ws = g.t.ts; wn = g.t.tl }
+  else if g.nl2 != 0 and streq(src, s, n, g.ns2, g.nl2) { ws = g.t.ts2; wn = g.t.tl2 }
+  else if g.nl3 != 0 and streq(src, s, n, g.ns3, g.nl3) { ws = g.t.ts3; wn = g.t.tl3 }
+  else if ib_names_tparam(src, g, s, n) { return Option(IbInstTy).None }
+  if ib_type_is_float(decls, src, ws, wn) { return Option(IbInstTy).None }
+  ko : Option(IbKS) = ib_type_ks(decls, src, ws, wn)
+  match ko {
+    Some(k) => { Option(IbInstTy).Some(IbInstTy(k = k, s = ws, n = wn)) }
+    None => { Option(IbInstTy).None }
+  }
+}
+## Whether the spelling `[s, s+n)` names one of `g`'s type parameters as a whole identifier.
+ib_names_tparam := fn(src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> bool {
+  ib_span_names(src, s, n, g.ns, g.nl) or ib_span_names(src, s, n, g.ns2, g.nl2) or ib_span_names(src, s, n, g.ns3, g.nl3)
+}
+## Whether the statements spell a type parameter of `g`, or hold a construct whose type spelling the
+## builder would have to substitute (see `build_inst`). The walk visits every statement and expression
+## variant, so a new one is a check error here.
+ib_inst_spells_stmts := fn(src : ptr(u8), g : IbGenSub, head : Option(ptr(mut Stmt))) -> bool {
+  mut h : Option(ptr(mut Stmt)) = head
+  loop {
+    match h {
+      Some(hq) => {
+        if ib_inst_spells_stmt(src, g, hq) { return true }
+        h = stmt_next(hq)
+      }
+      None => { break }
+    }
+  }
+  false
+}
+ib_inst_spells_opt := fn(src : ptr(u8), g : IbGenSub, e : ptr(Expr)) -> bool { expr_present(e) and ib_inst_spells(src, g, e) }
+ib_inst_spells_stmt := fn(src : ptr(u8), g : IbGenSub, h : ptr(mut Stmt)) -> bool {
+  st := deref(stmt_p(Stmt, h))
+  match st {
+    Stmt::Assign(ns, nl, v, nx) => {
+      lt := ast::local_type_span(src, ns, nl)
+      if lt.n != 0 and ib_names_tparam(src, g, lt.s, lt.n) { return true }
+      ib_inst_spells(src, g, v)
+    }
+    Stmt::While(c, b, nx) => { ib_inst_spells(src, g, c) or ib_inst_spells_stmts(src, g, b) }
+    Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { ib_inst_spells(src, g, fv) }
+    Stmt::Return(rv, nx) => { ib_inst_spells_opt(src, g, rv) }
+    Stmt::If(c, th, el, nx) => { ib_inst_spells(src, g, c) or ib_inst_spells_stmts(src, g, th) or ib_inst_spells_stmts(src, g, el) }
+    Stmt::For(fns, fnl, lo, hi, b, nx) => { ib_inst_spells(src, g, lo) or ib_inst_spells_opt(src, g, hi) or ib_inst_spells_stmts(src, g, b) }
+    Stmt::DerefAssign(dp, v, nx) => { ib_inst_spells(src, g, dp) or ib_inst_spells(src, g, v) }
+    Stmt::FieldPathAssign(pl, pv, nx) => { ib_inst_spells(src, g, pl) or ib_inst_spells(src, g, pv) }
+    Stmt::Loop(b, nx) => { ib_inst_spells_stmts(src, g, b) }
+    Stmt::Break(bv, bd, nx) => { ib_inst_spells_opt(src, g, bv) }
+    Stmt::Continue(cd, nx) => { false }
+    Stmt::ExprStmt(e, nx) => { ib_inst_spells(src, g, e) }
+    Stmt::Unchecked(b, nx) => { ib_inst_spells_stmts(src, g, b) }
+    Stmt::IndexAssign(ib, ix, iv, nx) => { ib_inst_spells(src, g, ib) or ib_inst_spells(src, g, ix) or ib_inst_spells(src, g, iv) }
+    Stmt::Match(scr, arms, nx) => { ib_inst_spells(src, g, scr) or ib_inst_spells_arms(src, g, arms) }
+    Stmt::IndexFieldAssign(fb, fix, ffs, ffl, fv, nx) => { ib_inst_spells(src, g, fb) or ib_inst_spells(src, g, fix) or ib_inst_spells(src, g, fv) }
+    Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange | Stmt::AllocWith => { true }
+  }
+}
+ib_inst_spells_arms := fn(src : ptr(u8), g : IbGenSub, arms : Option(ptr(mut Arm))) -> bool {
+  mut q : Option(ptr(mut Arm)) = arms
+  loop {
+    match q {
+      Some(gq) => {
+        arm := deref(ast::arm_p(gq))
+        if arm.vl != 0 and ib_names_tparam(src, g, arm.vs, arm.vl) { return true }
+        if ib_inst_spells_stmts(src, g, arm.body_stmts) or ib_inst_spells_opt(src, g, arm.body) { return true }
+        q = arm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+ib_inst_spells_args := fn(src : ptr(u8), g : IbGenSub, ah : Option(ptr(mut Arg))) -> bool {
+  mut q : Option(ptr(mut Arg)) = ah
+  loop {
+    match q {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if ib_inst_spells(src, g, ga.e) { return true }
+        q = ga.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+ib_inst_spells := fn(src : ptr(u8), g : IbGenSub, e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => { ib_names_tparam(src, g, s, n) }
+    Expr::Call(cs, cl, na, ah) => { ib_names_tparam(src, g, cs, cl) or ib_inst_spells_args(src, g, ah) }
+    Expr::StructLit(ss, sl, nf, fh) => { ib_names_tparam(src, g, ss, sl) or ib_inst_spells_args(src, g, fh) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { ib_names_tparam(src, g, es, el) or ib_inst_spells_args(src, g, ph) }
+    Expr::Bitcast(inner, ts, tl) => { ib_names_tparam(src, g, ts, tl) or ib_inst_spells(src, g, inner) }
+    Expr::FnRef(fs, fl, fx) => { ib_names_tparam(src, g, fs, fl) }
+    Expr::Bin(op, l, r) => { ib_inst_spells(src, g, l) or ib_inst_spells(src, g, r) }
+    Expr::If(c, th, el) => { ib_inst_spells(src, g, c) or ib_inst_spells_opt(src, g, th) or ib_inst_spells_opt(src, g, el) }
+    Expr::Match(scr, arms) => { ib_inst_spells(src, g, scr) or ib_inst_spells_arms(src, g, arms) }
+    Expr::Field(b, fs, fl) => { ib_inst_spells(src, g, b) }
+    Expr::AddrOf(pl) => { ib_inst_spells(src, g, pl) }
+    Expr::Deref(pl) => { ib_inst_spells(src, g, pl) }
+    Expr::ArrayLit(nel, eh) => { ib_inst_spells_args(src, g, eh) }
+    Expr::Index(ib, ix) => { ib_inst_spells(src, g, ib) or ib_inst_spells(src, g, ix) }
+    Expr::Try(tp) => { ib_inst_spells(src, g, tp) }
+    Expr::Slice(sb, lo, hi) => { ib_inst_spells(src, g, sb) or ib_inst_spells_opt(src, g, lo) or ib_inst_spells_opt(src, g, hi) }
+    Expr::Unchecked(inner) => { ib_inst_spells(src, g, inner) }
+    Expr::Loop(b) => { ib_inst_spells_stmts(src, g, b) }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { false }
+    Expr::CompField | Expr::Lambda => { true }
+  }
 }
 
 ## Slice 3d / 4b: bind the struct or enum parameter `pm` held by reference (see `ib_build_one`). Answers
