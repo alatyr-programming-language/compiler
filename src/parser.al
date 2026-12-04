@@ -6791,7 +6791,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         if t.kind == 10 { pd = pd + 1 }
         if t.kind == 11 { pd = pd - 1 }
         if bd == 1 and pd == 0 and (str_eq(tx, ":") or str_eq(tx, "=") or str_eq(tx, "mut")) {
-          reject_at(pc, "a raw union member has no field name, default or `mut` (Types §6.3); write the member as `m(T)`", t.start)
+          reject_at(pc, "a raw union member has no field name, default, discriminant or `mut` (Types §6.3); write the member as `m(T)`", t.start)
         }
         q = q + 1
       }
