@@ -163,13 +163,14 @@ CallOut := enum { CoValue(VRegId), CoVoid, CoRefused, CoAgg(FrameId) }
 ## unannotated fixed array local (`barr` 3, #1622) or a fixed-array parameter (`barr` 4: its address
 ## vreg in `bvregs`, its length in `bsd`, its element type span in `bts`/`btn`, #1626). `ib_bind_*`
 ## write the codes and `ib_lookup` alone reads them back into `IbBind`. `taken` holds the name spans `ptr(x)` takes in the function
-## (`ib_scan_taken`), two words each.
+## (`ib_scan_taken`), two words each; `ptaken` likewise the names passed as the place argument of a
+## scalar `out` / `in out` parameter (`ib_scan_place_args`).
 IbB := struct {
   f : ptr(mut IrFn), p : IrProg,
   src : ptr(u8), decls : ptr(rt::Vec), mod_s : usize, mod_n : usize,
   bnames : ptr(mut WBuf), blens : ptr(mut WBuf), bvregs : ptr(mut WBuf),
   bagg : ptr(mut WBuf), bmem : ptr(mut WBuf), barr : ptr(mut WBuf), bsd : ptr(mut WBuf), bts : ptr(mut WBuf), btn : ptr(mut WBuf),
-  taken : ptr(mut WBuf),
+  taken : ptr(mut WBuf), ptaken : ptr(mut WBuf),
   lexit : ptr(mut WBuf), lcont : ptr(mut WBuf), lres : ptr(mut WBuf), lhasres : ptr(mut WBuf), lbroken : ptr(mut WBuf),
   unch : bool, term : bool,
   failed : bool, fail_c : Construct, fail_w : NyWhy, fail_s : u64,
@@ -2373,6 +2374,11 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         }
         None => {}
       }
+      ## A scalar `out` / `in out` parameter takes the address of the caller's place (`ib_scalar_place_arg`).
+      if lower_layout::param_place_scalar(pm, ib_b_src(bp), ib_b_decls(bp)) and not ast::param_is_array(pm) {
+        spo : Option(VRegId) = ib_scalar_place_arg(bp, a, ae, want)
+        match spo { Some(sp) => { return spo }; None => { if ib_b_failed(bp) { return spo } } }
+      }
     }
     None => {
       ## #1026: an `out` / `in out` aggregate parameter is bound by a PLACE argument and passed the
@@ -2467,6 +2473,119 @@ ib_by_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -
       | Expr::Loop => {}
   }
   Option(IbPlace).None
+}
+## The address of the caller's place an argument `ae` names for a scalar `out` / `in out` parameter of
+## kernel type `want` — the place itself, never a copy (Functions §2.1, §2.3: read and written in place;
+## §4.1: passed by reference to it). Every callee, legacy or IR-built (`BdMemRef`, #1962), reads and
+## writes such a place as one WHOLE WORD (docs/ir.md §3.7), so only a place that is a whole word of its
+## own is passed:
+## - a local in a frame object (`ib_scan_place_args` put it there; `ib_mem_local` keeps its word canonical);
+## - a scalar `out` / `in out` parameter passed on: the caller's address it already holds;
+## - a mutable module scalar's one-word cell (`global_has_scalar_cell`);
+## - a one-word field of a WORD-tier struct place, every field of which is an 8-byte slot (`ib_place_of`);
+## - a one-word element of a word array (`ib_arr_place`, stride 8); the index is evaluated and checked here.
+## Anything else answers None and the call is refused (`ECallArgMode`): a narrow field or element (the
+## callee's whole-word store would overwrite its neighbours), a place through `deref(p)`, a register
+## local. The legacy wasm callee takes the VALUE of a scalar place (#1692), so the function is marked
+## (`fn_place_scalar`) and wasm emits it with its legacy emitter, which passes the value too.
+ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr), want : IbKS) -> Option(VRegId) {
+  mut r : Option(VRegId) = Option(VRegId).None
+  match deref(ae) {
+    Expr::Var(s, n) => {
+      ## As `ib_bx_var` resolves a name: a module value's own name span, else a local, else a global.
+      mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
+      match gd {
+        Some(x) => {}
+        None => {
+          bd : IbBind = ib_lookup(bp, s, n)
+          match bd {
+            BdMem(mf, mns) => {
+              bk : Option(IbKS) = ib_mem_ks(mns)
+              match bk { Some(k) => { if ib_ks_eq(k, want) { r = Option(VRegId).Some(ib_addr_obj(bp, a, mf)) } }; None => {} }
+            }
+            BdMemRef(mrv, mrn) => {
+              bk : Option(IbKS) = ib_mem_ks(mrn)
+              match bk { Some(k) => { if ib_ks_eq(k, want) { r = Option(VRegId).Some(mrv) } }; None => {} }
+            }
+            BdNone => { gd = ib_global_decl(bp, s, n) }
+            BdVal | BdAgg | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef => {}
+          }
+        }
+      }
+      match gd {
+        Some(x) => {
+          di := usize(x)
+          src := ib_b_src(bp)
+          d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+          if ast::local_is_mut(src, d.name_start) and lower_layout::global_has_scalar_cell(d) and not ast::binding_is_comptime(src, d.name_start) {
+            r = Option(VRegId).Some(ib_global_addr(bp, a, di, d))
+          }
+        }
+        None => {}
+      }
+    }
+    Expr::Field(fb, fs, fl) => {
+      if ib_ks_word(want) {
+        plo : Option(IbPlace) = ib_place_of(bp, a, fb)
+        match plo {
+          Some(pl) => {
+            sto : Option(IbSt) = ib_place_st(bp, a, pl)
+            match sto {
+              Some(st) => {
+                fo : Option(IbFld) = ib_field(bp, a, st, fs, fl)
+                match fo {
+                  Some(fld) => {
+                    if ib_struct_word(bp, a, st) and not fld.be and ib_ks_eq(IbKS(ty = fld.ty, sg = fld.sg), want) {
+                      base := ib_place_ptr(bp, a, pl)
+                      fo2 := usize(fld.off)
+                      if fo2 == 0 { r = Option(VRegId).Some(base) } else {
+                        o := ib_ptr_plus(bp, a, base, fo2)
+                        r = Option(VRegId).Some(VRegId(usize(o.v)))
+                      }
+                    }
+                  }
+                  None => {}
+                }
+              }
+              None => {}
+            }
+          }
+          None => {}
+        }
+      }
+    }
+    Expr::Index(xb, xi) => {
+      if ib_ks_word(want) {
+        apo : Option(IbArrAt) = ib_arr_place(bp, a, xb)
+        match apo {
+          Some(ap) => {
+            if ap.stride == 8 and ib_ks_eq(ib_arr_at_ks(ap), want) {
+              x : IbIx = ib_arr_index(bp, a, ap, xi)
+              eo : Option(IbElem) = ib_arr_elem(bp, a, ae, ap, x)
+              match eo {
+                Some(el) => {
+                  base : VRegId = if opndk_is_frame(el.bk) { ib_addr_obj(bp, a, FrameId(usize(el.bv))) } else { VRegId(usize(el.bv)) }
+                  eoff := usize(el.off)
+                  if eoff == 0 { r = Option(VRegId).Some(base) } else {
+                    o := ib_ptr_plus(bp, a, base, eoff)
+                    r = Option(VRegId).Some(VRegId(usize(o.v)))
+                  }
+                }
+                None => { return Option(VRegId).None }
+              }
+            }
+          }
+          None => {}
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  match r { Some(v) => { fn_set_place_scalar(ib_b_f(bp)) }; None => {} }
+  r
 }
 ## The address of place `pl`, as a `ptr` vreg.
 ib_place_ptr := fn(bp : ptr(mut IbB), in out a : rt::Arena, pl : IbPlace) -> VRegId {
@@ -7669,12 +7788,65 @@ ib_addr_frame := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fr :
 ## Was `ptr([s, s+n))` seen by the scan?
 ib_is_taken := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
   bv : IbB = deref(bp)
+  ib_names_in(bv.src, bv.taken, s, n)
+}
+## Was `[s, s+n)` passed as the place argument of a scalar `out` / `in out` parameter (the scan below)?
+ib_is_place_taken := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
+  bv : IbB = deref(bp)
+  ib_names_in(bv.src, bv.ptaken, s, n)
+}
+## Does the list of name spans `ws` (two words each, start and length) hold the name `[s, s+n)`?
+ib_names_in := fn(src : ptr(u8), ws : ptr(mut WBuf), s : usize, n : usize) -> bool {
   mut i : usize = 0
-  while i + 1 < wb_len(bv.taken) {
-    if wb_get(bv.taken, i + 1) == n and streq(bv.src, wb_get(bv.taken, i), n, s, n) { return true }
+  while i + 1 < wb_len(ws) {
+    if wb_get(ws, i + 1) == n and streq(src, wb_get(ws, i), n, s, n) { return true }
     i = i + 2
   }
   false
+}
+## The names a call to `[cs, cs+cl)` passes, bare, to a scalar `out` / `in out` parameter: such a local's
+## address is passed (`ib_scalar_place_arg`), so it lives in a frame object as an address-taken one does.
+## The callee is resolved as the call resolves it (`ib_callee_decl`); one that does not resolve marks
+## nothing, and the call is then refused before any argument is passed.
+ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, ah : Option(ptr(mut Arg))) {
+  dio : Option(u64) = ib_callee_decl(bp, a, cs, cl)
+  match dio {
+    Some(di) => {
+      bv : IbB = deref(bp)
+      d : Decl = deref(ib_decl_ptr(bv.decls, usize(di)))
+      mut pp := d.params_head
+      mut g : Option(ptr(mut Arg)) = ah
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            match pp {
+              Some(pq) => {
+                pm := deref(param_p(pq))
+                if lower_layout::param_place_scalar(pm, bv.src, bv.decls) and not ast::param_is_array(pm) {
+                  match deref(ga.e) {
+                    Expr::Var(s, n) => {
+                      k1 := wb_push(bv.ptaken, a, s)
+                      k2 := wb_push(bv.ptaken, a, n)
+                    }
+                    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+                      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+                      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+                      | Expr::Loop => {}
+                  }
+                }
+                pp = pm.next
+              }
+              None => { return }
+            }
+            g = ga.next
+          }
+          None => { return }
+        }
+      }
+    }
+    None => {}
+  }
 }
 ib_scan_stmts := fn(bp : ptr(mut IbB), in out a : rt::Arena, head : Option(ptr(mut Stmt))) {
   mut h : Option(ptr(mut Stmt)) = head
@@ -7749,7 +7921,7 @@ ib_scan_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     }
     Expr::Bin(op, l, r) => { ib_scan_expr(bp, a, l); ib_scan_expr(bp, a, r) }
     Expr::If(c, t, x) => { ib_scan_expr(bp, a, c); ib_scan_expr(bp, a, t); ib_scan_expr(bp, a, x) }
-    Expr::Call(cs, cl, na, ah) => { ib_scan_args(bp, a, ah) }
+    Expr::Call(cs, cl, na, ah) => { ib_scan_place_args(bp, a, cs, cl, ah); ib_scan_args(bp, a, ah) }
     Expr::StructLit(ss, sl, nf, fh) => { ib_scan_args(bp, a, fh) }
     Expr::Field(b, fs, fl) => { ib_scan_expr(bp, a, b) }
     Expr::Deref(p) => { ib_scan_expr(bp, a, p) }
@@ -7767,11 +7939,13 @@ ib_scan_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
 }
 
 ## A fresh one-word frame object holding `v`, for the address-taken local `[s, s+n)` declared at `ns`.
+## A narrow value (a scalar place argument's local) is stored as the canonical word (`ib_store_slot`);
+## a word scalar is stored as itself.
 ib_mem_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, ns : usize, v : VRegId) {
   fr := new_frame(ib_b_f(bp), a, 8, 8)
   k : IbKS = ib_vreg_ks(ib_b_f(bp), v)
   ofr := o_frame(fr)
-  ib_store_at(bp, a, ofr, ib_word_fld(k), v)
+  ib_store_slot(bp, a, ofr, ib_word_fld(k), v)
   ib_bind_mem(bp, a, s, n, fr, ns)
 }
 ## The kernel type of the address-taken local declared at `ns`: sema's record of the binding.
@@ -8457,6 +8631,13 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
           ib_mem_local(bp, a, ns, nl, ns, nv)
           return
         }
+        ## A local passed as a scalar `out` / `in out` place argument lives in memory too, at any scalar
+        ## width: its one word is kept canonical (`ib_mem_local`, `ib_bs_mem_assign`), as the callee's
+        ## whole-word reads and writes of a scalar place require (#1962).
+        if ib_is_place_taken(bp, ns, nl) {
+          ib_mem_local(bp, a, ns, nl, ns, nv)
+          return
+        }
         lts := ast::local_type_span(src, ns, nl)
         ib_bind_typed(bp, a, ns, nl, nv, lts.s, lts.n)
       }
@@ -8796,7 +8977,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   nb := IbB(f = f, p = p, src = src, decls = decls, mod_s = d.mod_start, mod_n = d.mod_len,
           bnames = wb_new(a, 16), blens = wb_new(a, 16), bvregs = wb_new(a, 16),
           bagg = wb_new(a, 16), bmem = wb_new(a, 16), barr = wb_new(a, 16), bsd = wb_new(a, 16), bts = wb_new(a, 16), btn = wb_new(a, 16),
-          taken = wb_new(a, 8),
+          taken = wb_new(a, 8), ptaken = wb_new(a, 8),
           lexit = wb_new(a, 8), lcont = wb_new(a, 8), lres = wb_new(a, 8), lhasres = wb_new(a, 8), lbroken = wb_new(a, 8),
           unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
           fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di)

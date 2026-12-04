@@ -10061,6 +10061,12 @@ check_ir_took ir_index_bytes_bound at
 ## §2.1, §4.1). The value rides the fixture's `## expect:` on all four backends; this row asserts the
 ## callees are the IR's on x86_64 (the parent emitted every one of them legacy, `peek` alone selected).
 check_ir_took ir_inout_scalar_param inc acc both setg neg flip rw fill
+## #1996: the caller side — the shared IR passes a scalar place (a local, a parameter passed on, a module
+## scalar, a word element, a WORD-tier field) to an `out` / `in out` parameter by its address (Functions
+## §2.3, §4.1). The values ride the fixtures' `## expect:`; these rows assert the callers are the IR's on
+## x86_64 (the parent refused each one, `ECallArgMode`, and emitted it legacy; #1696's died with 139).
+check_ir_took ir_place_arg_scalar main twice
+check_ir_took issue1696_field_place_arg main
 ## #1960: a `mut` global of a niche-folded type, `Option(ptr(T))`, read whole by the shared IR in every
 ## aggregate position; x86_64 selects each reader. aarch64, riscv64 and wasm keep them legacy and miss
 ## (`scripts/known-deviations.tsv`: #1191 on the twins, #1961 on wasm).
