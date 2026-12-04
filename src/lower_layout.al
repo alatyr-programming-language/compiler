@@ -6953,7 +6953,7 @@ pub targ_arr_elem := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
   semi := targ_arr_semi(src, s, n)
   targ_trim(src, s + 1, semi - s - 1)
 }
-targ_arr_len := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
+pub targ_arr_len := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
   semi := targ_arr_semi(src, s, n)
   mut e := s + n
   if e > semi + 1 and str_at((src + e - 1), 1) == "]" { e = e - 1 }
