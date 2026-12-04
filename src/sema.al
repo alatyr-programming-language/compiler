@@ -9732,15 +9732,58 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
 ## gives it a type (an annotated binding, a `return`, the fn's tail, or the other operand of a binary
 ## operator — Types §2.3), and the context REWRITES its record (`sema_vty_push`). An expression sema
 ## cannot type stays `VcUnknown`: the census counts it as a sema gap, and nothing defaults it (§3.8.4).
+## Issue #1762 — whether the callee name at `s` follows a `.` (a method call `a.f(b)`, Types §4.5),
+## which names a function, not a local.
+sema_after_dot := fn(src : ptr(u8), s : usize) -> bool {
+  mut p := s
+  while p > 0 and (str_at((src + p - 1), 1) == " " or str_at((src + p - 1), 1) == "\n") { p -= 1 }
+  p > 0 and str_at((src + p - 1), 1) == "."
+}
+## Issue #1762 — `check` keeps a block's locals until the function ends, but Declarations §6.1 ends a
+## binding with its block. Whether the LAST local named [s, s+n) is still in scope at `s`: no `}`
+## closes its block between its declaration and `s`. String literals and `##` comments are skipped.
+sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> bool {
+  mut decl : usize = 0
+  mut found := false
+  mut i : usize = 0
+  while i < nloc {
+    l := lvec_at(locals, i)
+    if streq(src, l.ns, l.nl, s, n) and l.ns < s { decl = l.ns; found = true }
+    i += 1
+  }
+  if not found { return false }
+  mut depth : u64 = 0
+  mut p := decl
+  while p < s {
+    c := str_at((src + p), 1)
+    if c == "\"" {
+      p += 1
+      while p < s and str_at((src + p), 1) != "\"" {
+        if str_at((src + p), 1) == "\\" { p += 1 }
+        p += 1
+      }
+    } else if c == "#" and p + 1 < s and str_at((src + p + 1), 1) == "#" {
+      while p < s and str_at((src + p), 1) != "\n" { p += 1 }
+    } else if c == "{" {
+      depth += 1
+    } else if c == "}" {
+      if depth == 0 { return false }
+      depth -= 1
+    }
+    p += 1
+  }
+  true
+}
 pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
   ## Issue #1762 — Declarations §5/§6.1: a local shadows a module function of its name, so a call
   ## through a local whose declared type is a plain value (integer, bool, `str`, array) names a value
   ## that is not callable. It used to call the module function, or compiled with no callee at all.
   ncs := expr_call_callee_span(e)
-  if ncs.n != 0 and nloc != 0 and not ecallee_is(ncs.s) {
+  if ncs.n != 0 and nloc != 0 and not ecallee_is(ncs.s) and not sema_after_dot(src, ncs.s) {
     nlk := local_lookup(locals, nloc, src, ncs.s, ncs.n)
     k := nlk.ty.kind
-    if nlk.found and not nlk.poison and (kind_is_int(k) or kind_is_bool(k) or kind_is_str(k) or kind_is_array(k)) {
+    if nlk.found and not nlk.poison and (kind_is_int(k) or kind_is_bool(k) or kind_is_str(k) or kind_is_array(k))
+      and sema_local_in_scope_at(locals, nloc, src, ncs.s, ncs.n) {
       return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
     }
   }
