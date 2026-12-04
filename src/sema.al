@@ -9817,6 +9817,7 @@ sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s 
   }
   if not found { return false }
   mut depth : u64 = 0
+  mut pdepth : u64 = 0
   mut p := decl
   while p < s {
     c := str_at((src + p), 1)
@@ -9828,6 +9829,19 @@ sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s 
       }
     } else if c == "#" and p + 1 < s and str_at((src + p + 1), 1) == "#" {
       while p < s and str_at((src + p), 1) != "\n" { p += 1 }
+    } else if c == "'" {
+      ## a char literal: `'{'`, `'"'`, `'\''` hold no brace or quote of the program's own
+      p += 1
+      while p < s and str_at((src + p), 1) != "'" {
+        if str_at((src + p), 1) == "\\" { p += 1 }
+        p += 1
+      }
+    } else if c == "(" {
+      pdepth += 1
+    } else if c == ")" {
+      ## a `)` closing a list the name was declared in: a lambda/fn PARAMETER, scoped to its body
+      if pdepth == 0 { return false }
+      pdepth -= 1
     } else if c == "{" {
       depth += 1
     } else if c == "}" {
