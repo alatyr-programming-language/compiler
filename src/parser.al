@@ -6765,6 +6765,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## no `union`, so admitting the keyword here is fixpoint-neutral.
   if tok_kw(pc, "struct") or tok_kw(pc, "enum") or tok_kw(pc, "union") {
     k : u8 = if tok_kw(pc, "struct") { 2 } else { 3 }   ## enum AND union → kind 3 (variant-shaped)
+    is_union := tok_kw(pc, "union")
     pc.idx = pc.idx + 1                       ## 'struct' / 'enum' / 'union'
     ## The body MUST open with `{` (kind 12). A PARAMETERIZED spelling `Name := struct(T : type) { … }`
     ## is not Alatyr — the generic forms are `Name(T) := struct { … }` and the type-function
@@ -6773,6 +6774,27 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## the compiler died with SIGILL (rc 132, core dumped) and NO diagnostic. Reject it located.
     if cur(pc).kind != 12 {
       reject_at(pc, "selfhost: a `struct`/`enum`/`union` body must open with `{` - a parameterized `Name := struct(T : type) { ... }` is not valid Alatyr; write `Name(T) := struct { ... }` or `Name := fn(T : type) -> type { return struct { ... } }`", cur(pc).start)
+    }
+    ## Issue #1317 — Types §6.3: a raw union member has no field name, default or `mut`; its form is
+    ## `m(T)`. The member list parser takes the struct spelling `m : T` too, which then ran (and `fmt`
+    ## printed as `m,`, dropping the type). Refuse it located at the member's `:` / `=` / `mut`.
+    if is_union {
+      mut q := pc.idx + 1
+      mut bd := 1
+      mut pd := 0
+      nt := ntoks(pc)
+      while q < nt and bd > 0 {
+        t := tok_at(pc, q)
+        tx := str_at(pc.src + t.start, t.len)
+        if t.kind == 12 { bd = bd + 1 }
+        if t.kind == 13 { bd = bd - 1 }
+        if t.kind == 10 { pd = pd + 1 }
+        if t.kind == 11 { pd = pd - 1 }
+        if bd == 1 and pd == 0 and (str_eq(tx, ":") or str_eq(tx, "=") or str_eq(tx, "mut")) {
+          reject_at(pc, "a raw union member has no field name, default or `mut` (Types §6.3); write the member as `m(T)`", t.start)
+        }
+        q = q + 1
+      }
     }
     fhead := parse_struct_members(pc, sm_packed)         ## '{ member, … }' (consumes the closing '}')
     ## optional trailing `when <comptime-predicate>` DECLARATION-GUARD on a `struct`/`enum` type decl
