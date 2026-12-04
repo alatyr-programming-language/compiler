@@ -27,7 +27,6 @@ aarch64	test/accept_comptime_unchecked_wrap.al	run/133	#1189
 aarch64	test/accept_enum_match_deref_annotated_local.al	run/133	#577
 aarch64	test/accept_enum_match_param_deref.al	run/133	#577
 aarch64	test/accept_issue1663_expr_callee.al	run/133	#1189
-aarch64	test/accept_issue1663_mutable_place_args.al	run/133	#1194
 aarch64	test/accept_issue1663_param_shadows_callee.al	run/133	#1189
 aarch64	test/accept_issue1719_declared_len_array_param.al	run/133	#1194
 aarch64	test/accept_issue1719_fc_len_str_field_str.al	run/133	#1203
@@ -784,7 +783,6 @@ riscv64	test/accept_comptime_unchecked_wrap.al	run/133	#1189
 riscv64	test/accept_enum_match_deref_annotated_local.al	run/133	#577
 riscv64	test/accept_enum_match_param_deref.al	run/133	#577
 riscv64	test/accept_issue1663_expr_callee.al	run/133	#1189
-riscv64	test/accept_issue1663_mutable_place_args.al	run/133	#1194
 riscv64	test/accept_issue1663_param_shadows_callee.al	run/133	#1189
 riscv64	test/accept_issue1719_declared_len_array_param.al	run/133	#1194
 riscv64	test/accept_issue1719_fc_len_str_field_str.al	run/133	#1203
@@ -1752,6 +1750,7 @@ wasm	test/ir_field_ptr_prefix.al	run/134	#1863
 wasm	test/ir_global_folded_read.al	run/134	#1961
 wasm	test/ir_index_bytes.al	run/134	#1194
 wasm	test/ir_inout_scalar_param.al	run/134	#1692
+wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187
 wasm	test/ir_str_at_view_eq.al	run/134	#1188
 wasm	test/ir_str_param_cross.al	run/134	#1184
@@ -1816,6 +1815,7 @@ wasm	test/issue1622_narrow_view_legacy_reslice.al	run/134	#1288
 wasm	test/issue1654_generic_enum_field_return.al	run/134	#1654
 wasm	test/issue1684_out_u8_elem_last.al	run/134	#1692
 wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692
+wasm	test/issue1696_field_place_arg.al	run/134	#1692
 wasm	test/issue169_native_byte_abi_unsupported.al	run/134	#1191
 wasm	test/issue169_wasm_nested_return.al	run/134	#1191
 wasm	test/issue171_global_const_str.al	run/134	#1200

@@ -531,7 +531,8 @@ pub IrFn := struct {
   ## as a parameter (`fn_agg_field`).
   agg_field : bool,
   ## #1962: the builder bound a scalar `out` / `in out` parameter to the caller's address
-  ## (`fn_place_scalar`); the legacy wasm caller passes that parameter's value instead (#1692).
+  ## (`fn_place_scalar`), or passed a scalar place's address to such a parameter of a callee
+  ## (`ir__build::ib_scalar_place_arg`); the legacy wasm caller and callee pass the value instead (#1692).
   place_scalar : bool,
 }
 

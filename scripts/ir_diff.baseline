@@ -1,4 +1,4 @@
-32
+33
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -173,5 +173,12 @@
 # the two paths now disagree on the computed exit code. Legacy x86 runs to 248, the default to 8;
 # the difference is in functions the IR path now takes (the IR track takes no legacy-x86 fixes, #980):
 #     test/accept_call_arg_conform_wide.al              legacy run 248   default run 8    (#1949)
+#
+# It was 32 and it is 33 because #1996's fixture is new (gate run 47393557244 on d5135e2f, part ir, the
+# only new row): legacy passes a struct field's VALUE to an `in out` parameter whose callee stores
+# through an address (#1696) and dies with SIGSEGV; the default now passes the field's address from the
+# shared IR (Functions §2.3, Memory §1.6) and answers the fixture's `## expect: run 42`, as aarch64 and
+# riscv64 do. The IR track takes no legacy-x86 fixes (#980):
+#     test/issue1696_field_place_arg.al                 legacy run 139   default run 42   (#1696)
 #
 # Lowering the number means fixing a row, not editing this file.
