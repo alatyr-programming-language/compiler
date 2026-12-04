@@ -9744,7 +9744,7 @@ sema_after_dot := fn(src : ptr(u8), s : usize) -> bool {
 ## closes its block between its declaration and `s`. String literals and `##` comments are skipped.
 sema_ident_byte := fn(src : ptr(u8), p : usize) -> bool {
   c := str_at((src + p), 1)
-  (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+  return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
 }
 sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> bool {
   mut decl : usize = 0
