@@ -9759,7 +9759,9 @@ sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s 
   if not found or SEMA_FN_BODY == 0 { return false }
   if idx < SEMA_FN_ARITY { return true }
   dns := lvec_at(locals, idx).ns
-  if dns >= s { return false }
+  ## A lambda's parameters and body locals are recorded at their enclosing binding's offset, not at
+  ## their own name: a record whose offset does not spell the name is not judged.
+  if dns >= s or not streq(src, dns, n, s, n) { return false }
   mut h := SEMA_FN_BODY
   while h != 0 {
     if sema_stmt_bind_ns(h) == dns { return true }
@@ -18516,6 +18518,7 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
   ## the declared return type's tag — threaded into `check_stmts` so EVERY early `return <e>`
   ## (including in if/while/match branches) is checked against it, not just the tail expr.
   mut da := da_new(a, 16)
+  ## unchecked-ok: the body head kept as the usize statement handle `stmt_next_at` walks
   match d.body_stmts { Some(bq) => { SEMA_FN_BODY = unchecked bitcast(usize, bq) }; None => { SEMA_FN_BODY = 0 } }
   SEMA_FN_ARITY = d.arity
   rs := check_stmts(d.body_stmts, decls, upto, src, a, ptr(locals), d.arity, ptr(da))
