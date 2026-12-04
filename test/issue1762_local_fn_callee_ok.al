@@ -5,7 +5,7 @@ wrap := fn(x : u64) -> u64 { x }
 main := fn() -> u64 {
   f := pick
   g : fn(u64) -> u64 = pick
-  c : u64 = 1
+  mut c : u64 = 1
   if c == 1 {
     pick : u64 = 5
     c = pick
@@ -14,6 +14,6 @@ main := fn() -> u64 {
   s := "ab"
   len : usize = s.len()
   n := s.len()
-  f(g(pick(38))) + u64(n - len) + wrap
+  f(g(pick(39))) + u64(n - len) + wrap
 }
 ## expect: run 42
