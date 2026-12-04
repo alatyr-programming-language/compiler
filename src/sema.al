@@ -9742,6 +9742,10 @@ sema_after_dot := fn(src : ptr(u8), s : usize) -> bool {
 ## Issue #1762 — `check` keeps a block's locals until the function ends, but Declarations §6.1 ends a
 ## binding with its block. Whether the LAST local named [s, s+n) is still in scope at `s`: no `}`
 ## closes its block between its declaration and `s`. String literals and `##` comments are skipped.
+sema_ident_byte := fn(src : ptr(u8), p : usize) -> bool {
+  c := str_at((src + p), 1)
+  (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+}
 sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> bool {
   mut decl : usize = 0
   mut found := false
@@ -9772,6 +9776,10 @@ sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s 
         if str_at((src + p), 1) == "\\" { p += 1 }
         p += 1
       }
+    } else if c == "f" and p + 2 < s and str_at((src + p), 3) == "fn(" and (p == 0 or not sema_ident_byte(src, p - 1)) {
+      ## a lambda between the binding and the call: its parameters and body locals are its own, and
+      ## how `check` records them is not judged here, so the call is left alone (review of #2007)
+      return false
     } else if c == "(" {
       pdepth += 1
     } else if c == ")" {
