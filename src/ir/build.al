@@ -3199,13 +3199,26 @@ ib_deref_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr),
     Some(ps) => {
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
-        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) { return sto } }
+        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) { return sto } }
         None => {}
       }
     }
     None => {}
   }
   Option(IbSt).None
+}
+## #1998: may struct `st` be read WHOLE through `deref(p)` though no place through a pointer reaches it? A
+## BYTE-tier struct (`lower_layout::layout_kind`) may: the read is a copy of its `size` bytes into a fresh
+## object, and every offset the builder then reads the object at is `lower_layout::field_byte_place`, the
+## §6.1 offset (Types §6.1) every legacy reader of such a pointee uses (`deref(p).f`), so the copy is the
+## legacy whole read (`movq` word by word into a §6.1 local) cut to the object. The object stays local:
+## a byte-tier struct still crosses no call (`ib_struct_word_why`), and a field through the pointer is
+## still refused (`ib_struct_ptr_why`), since x86_64's `p.f = v` writes the word offset (#1790). A
+## `@packed` pointee stays refused (`EDerefLevered`): no legacy whole read of one was measured.
+ib_deref_byte_whole := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  bv : IbB = deref(bp)
+  lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
+  lower_layout::layout_kind_is_byte(lk)
 }
 ## #1723: why `deref(pe)` read whole is not built — the construct a refusal names — or `EDeref` when it
 ## can be: neither spelled nor recorded (`EDerefPointee`), names no aggregate the builder lays out
@@ -3219,7 +3232,7 @@ ib_deref_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe :
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
         Some(st) => {
-          if ib_st_is_enum(bp, st) { return Construct.EDeref }
+          if ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st) { return Construct.EDeref }
           wo : Option(Construct) = ib_struct_ptr_why(bp, a, st)
           match wo { Some(wc) => { return wc }; None => { return Construct.EDeref } }
         }
