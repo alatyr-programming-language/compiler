@@ -12121,6 +12121,7 @@ sema_bitcast_bits := fn(src : ptr(u8), t : Ty, s : usize, n : usize) -> u64 {
   if w == "u16" or w == "i16" { return 16 }
   if w == "u32" or w == "i32" or w == "f32" { return 32 }
   if w == "u64" or w == "i64" or w == "f64" or w == "usize" or w == "isize" { return 64 }
+  if w == "str" { return 128 }
   if str_at((src + s), 1) == "[" and str_at((src + s + n - 1), 1) == "]" {
     mut i : usize = 1
     mut depth : u64 = 0
@@ -12158,7 +12159,14 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     ## known here: a primitive integer/float name, a pointer (one word), and a `str` or `[T]` view (two
     ## words). Anything else (fixed arrays, structs, brands, generic T) is left to later stages.
     tw := sema_bitcast_bits(src, btt, bct.s, bct.n)
-    vw := sema_bitcast_bits(src, bcv, bcv.ns, bcv.nl)
+    mut vw := sema_bitcast_bits(src, bcv, bcv.ns, bcv.nl)
+    ## A `str` local or parameter reaches here with its view tag dropped (`prov_str_view`); its
+    ## declared type text still says what it is.
+    bvs := expr_var_span(bci)
+    if vw == 0 and bvs.n != 0 {
+      blk := local_lookup(locals, nloc, src, bvs.s, bvs.n)
+      if blk.found and not blk.poison { vw = sema_bitcast_bits(src, blk.ty, blk.ty.ns, blk.ty.nl) }
+    }
     if tw != 0 and vw != 0 and tw != vw { return Result(Ty, CheckErr).Err(mismatch_err(bct.s, 0)) }
     return Result(Ty, CheckErr).Ok(btt)
   }
