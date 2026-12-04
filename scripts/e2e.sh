@@ -6784,12 +6784,12 @@ EOF
 ## and one, a float against a pointer, is a shape the specification does not decide, so no fixture may
 ## state a run value for any of them. Each must never be `Built`: either `check` refuses the
 ## program (once #1747 is fixed) or the builder answers `NotYet(expr Bitcast, ...)` located at the
-## `bitcast` itself. MEASURED on this lane: the emit path erases an identity-class `bitcast` (a word
-## scalar or `ptr(<scalar>)` target) into its operand at every emit entry (`ast::bitcast_identity_erase`,
-## #529) while sema's record stays the target's, so `ir_bitcast_ptr_usize`'s `cross` is refused there as
-## a sema-gap and stays legacy on every backend (#1781); `alatyr ir` does not erase, and shows
-## the builder's rule. A `ptr(<user type>)` target is kept, so `ir_bitcast_ptr_user`'s `get` is built
-## on the emit path, and the helper asserts that each of the four backends selects it.
+## `bitcast` itself. The emit path erases an identity-class `bitcast` (a word scalar or `ptr(<scalar>)`
+## target) into its operand at every emit entry (`ast::bitcast_identity_erase`, #529) while sema's record
+## stays the target's; `ir::select_input` puts the nodes back for the build (#1781), so
+## `ir_bitcast_ptr_usize`'s `cross` and `issue1781_erased_bitcast_emit`'s `nested` and `peek` are built
+## there as under `alatyr ir`. A `ptr(<user type>)` target is never erased (`ir_bitcast_ptr_user`'s
+## `get`). The helper asserts that each of the four backends selects all four functions.
 check_ir_bitcast_ptr() {
   local rep rc bad=0 d="$T/ir_bitcast_ptr"
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL ir #980 ptr<->integer bitcast: scratch"; fail=1; return; }
@@ -6827,19 +6827,24 @@ check_ir_bitcast_ptr() {
       echo "FAIL ir #980 ${stem}::${fn} must refuse at the bitcast: rc=$rc"; grep -E '^fn ' "$rep" | head -3 | sed 's/^/     /'; bad=1
     fi
   done
-  ## `ir_bitcast_ptr_user`'s `get` fabricates a `ptr(S)` (a target the emit path keeps, unlike the
-  ## identity class): every backend must TAKE it from the shared IR, so its `bits` reaches each selector.
-  local v asm
-  for v in x86-ir aarch64 riscv64 wat; do
-    asm="$d/user.$v"
-    "$CC" "$v" "$E2E_TEST/ir_bitcast_ptr_user.al" > "$asm" 2>/dev/null; rc=$?
-    if [ "$rc" != 0 ] || ! awk '/ir: selected from the shared IR/ { s = 1; next }
-        s && /^[[:space:]]*\.(globl|global|type|p2align|align)/ { next }
-        s { if ($0 ~ /(^|__|[$])get([: ]|$)/) f = 1; s = 0 } END { exit !f }' "$asm"; then
-      echo "FAIL ir #980 ir_bitcast_ptr_user::get not selected from the shared IR on $v: rc=$rc"; bad=1
-    fi
+  ## Every backend must TAKE each of these from the shared IR, so its `bits` reaches each selector:
+  ## `get` fabricates a `ptr(S)` (a target the emit path keeps), the other three hold identity-class
+  ## crossings the emit entry erased (#1781).
+  local v asm spec stem fn
+  for spec in "ir_bitcast_ptr_user|get" "ir_bitcast_ptr_usize|cross" "issue1781_erased_bitcast_emit|nested" \
+      "issue1781_erased_bitcast_emit|peek"; do
+    stem="${spec%%|*}"; fn="${spec##*|}"
+    for v in x86-ir aarch64 riscv64 wat; do
+      asm="$d/$stem.$fn.$v"
+      "$CC" "$v" "$E2E_TEST/$stem.al" > "$asm" 2>/dev/null; rc=$?
+      if [ "$rc" != 0 ] || ! awk -v fn="$fn" '/ir: selected from the shared IR/ { s = 1; next }
+          s && /^[[:space:]]*\.(globl|global|type|p2align|align)/ { next }
+          s { if ($0 ~ ("(^|__|[$])" fn "([: ]|$)")) f = 1; s = 0 } END { exit !f }' "$asm"; then
+        echo "FAIL ir #980 $stem::$fn not selected from the shared IR on $v: rc=$rc"; bad=1
+      fi
+    done
   done
-  if [ "$bad" = 0 ]; then echo "ok   ir #980 ptr<->integer bitcast: built under a grant and selected on four backends; narrow, unequal, float and ungranted shapes are never built"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   ir #980 ptr<->integer bitcast: built under a grant and selected on four backends, erased or kept (#1781); narrow, unequal, float and ungranted shapes are never built"; else fail=1; fi
 }
 
 ## #1865: two `expr Index` shapes the builder now builds, each a checked read (Types §6.4). A runtime
@@ -10181,6 +10186,10 @@ run ir_bitcast_ptr_user 42
 run_a64 ir_bitcast_ptr_user 42
 run_rv64 ir_bitcast_ptr_user 42
 run_wat ir_bitcast_ptr_user 42
+run issue1781_erased_bitcast_emit 42
+run_a64 issue1781_erased_bitcast_emit 42
+run_rv64 issue1781_erased_bitcast_emit 42
+run_wat issue1781_erased_bitcast_emit 42
 ## ...and an access through a fabricated address at or above 2^32 traps on wasm, as it faults natively,
 ## rather than reading the location its low 32 bits name (Memory §1.4, I11).
 run_x86_trap ir_bitcast_ptr_high 139

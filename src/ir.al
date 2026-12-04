@@ -3135,7 +3135,11 @@ pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usi
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
   if ap_held(di, d) { return SelIn.SiLegacy }
   mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  ## #1781: the builder reads the tree sema typed, with each identity-class `bitcast` the emit entry
+  ## erased put back for the build; the legacy lowerers read the erased one again after it.
+  ast::bitcast_identity_unerase()
   out : BuildOut = build_one(p, decls, src, di, a, why)
+  ast::bitcast_identity_reerase()
   match out {
     Built(fid) => {
       f := prog_fn(p, fid)
