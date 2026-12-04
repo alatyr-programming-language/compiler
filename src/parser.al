@@ -6786,10 +6786,10 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       while q < nt and bd > 0 {
         t := tok_at(pc, q)
         tx := str_at(pc.src + t.start, t.len)
-        if t.kind == 12 { bd = bd + 1 }
-        if t.kind == 13 { bd = bd - 1 }
-        if t.kind == 10 { pd = pd + 1 }
-        if t.kind == 11 { pd = pd - 1 }
+        if t.kind == 12 { bd = bd + 1 }   ## kind-literal-ok: '{', the bracket kinds as in p_factor
+        if t.kind == 13 { bd = bd - 1 }   ## kind-literal-ok: '}'
+        if t.kind == 10 { pd = pd + 1 }   ## kind-literal-ok: '('
+        if t.kind == 11 { pd = pd - 1 }   ## kind-literal-ok: ')'
         if bd == 1 and pd == 0 and (str_eq(tx, ":") or str_eq(tx, "=") or str_eq(tx, "mut")) {
           reject_at(pc, "a raw union member has no field name, default, discriminant or `mut` (Types §6.3); write the member as `m(T)`", t.start)
         }
