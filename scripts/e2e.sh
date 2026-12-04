@@ -10067,6 +10067,11 @@ check_ir_took ir_inout_scalar_param inc acc both setg neg flip rw fill
 ## x86_64 (the parent refused each one, `ECallArgMode`, and emitted it legacy; #1696's died with 139).
 check_ir_took ir_place_arg_scalar main twice
 check_ir_took issue1696_field_place_arg main
+## #1639: a module-global `mut` struct is a place in the shared IR, `addr @G` plus the field offset: bound
+## whole to an `in out` aggregate parameter, a field of it to an `in out` scalar one, a field written and
+## read in place. The value rides the fixture's `## expect:`; this row asserts `main` and `shadow` are the
+## IR's on x86_64 (the parent refused `main`, `ECallArgMode`, and its legacy path answered 1).
+check_ir_took issue1639_global_struct_place main shadow
 ## #1960: a `mut` global of a niche-folded type, `Option(ptr(T))`, read whole by the shared IR in every
 ## aggregate position; x86_64 selects each reader. aarch64, riscv64 and wasm keep them legacy and miss
 ## (`scripts/known-deviations.tsv`: #1191 on the twins, #1961 on wasm).

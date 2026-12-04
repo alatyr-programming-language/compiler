@@ -4560,6 +4560,32 @@ pub global_word_array_cells := fn(d : Decl) -> i64 {
   if n == 0 { return 0 - 1 }
   i64(n)
 }
+## #1639: does module declaration `d` own a RUN of one-word cells laid down by a struct literal — a
+## struct global whose every field initializer is a foldable word (`ex_is_foldable_word`)? The data
+## emitters walk the literal's fields in declaration order and write ONE `.quad` per such field
+## (`lower::emit_global_data_cells`, `aarch64::emit_a64_global_cells`, `riscv64::emit_rv_global_cells`),
+## and wasm one 8-byte cell (`emit_wat_agg_cells`), so field `i` is at byte `8 * i` on every target, by
+## construction of the emitter. Answers the number of cells, or -1 when `d` is not such a run. Only a
+## struct whose own layout puts field `i` at `8 * i` may be addressed so; the IR builder checks that
+## (`ib_global_place`), and every selector admits `addr @G` of such a global.
+pub global_word_struct_cells := fn(d : Decl) -> i64 {
+  if d.is_fn or d.kind != DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 { return 0 - 1 }
+  mut n : usize = 0
+  mut fg : Option(ptr(mut Arg)) = ex_struct_lit_args(d.value)
+  loop {
+    match fg {
+      Some(fq) => {
+        fa := deref(arg_p(fq))
+        if not ex_is_foldable_word(fa.e) { return 0 - 1 }
+        n = n + 1
+        fg = fa.next
+      }
+      None => { break }
+    }
+  }
+  if n == 0 { return 0 - 1 }
+  i64(n)
+}
 ## Is `v` a compile-time SCALAR literal (a number or a bool), and what is its value? The two are
 ## separate because a value of 0 is indistinguishable from "not a literal" in the second answer.
 pub ex_value_is_scalar := fn(v : ptr(Expr)) -> bool {

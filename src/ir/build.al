@@ -2462,7 +2462,8 @@ ib_by_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -
         BdStr(sf) => {}
         BdArrI(xf, xes, xen, xw) => {}
         BdArrRef(qv, qn, qes, qel) => {}
-        BdNone => {}
+        ## #1639: a module-global `mut` struct (`ib_global_place`).
+        BdNone => { return ib_place_name(bp, a, s, n) }
       }
     }
     Expr::Deref(pe) => { return ib_place_of(bp, a, ae) }
@@ -3052,7 +3053,8 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
         }
         None => {}
       }
-      if ib_names_global(bp, s, n) { return Option(IbSt).None }
+      ## #1639: a `mut` struct global the IR addresses as a place names its struct.
+      if ib_names_global(bp, s, n) { return ib_global_struct(bp, a, ib_decl_named_at(ib_b_decls(bp), s, n, false)) }
       b : IbBind = ib_lookup(bp, s, n)
       match b {
         BdAgg(fr, sd, ts, tn) => { return ib_agg_bound(bp, a, sd, ts, tn) }
@@ -3065,7 +3067,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
         BdRef(rv, rsd, rts, rtn) => { return ib_agg_bound(bp, a, rsd, rts, rtn) }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
-        BdNone => {}
+        BdNone => { return ib_global_struct(bp, a, ib_global_decl(bp, s, n)) }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -3492,7 +3494,20 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
         }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
-        BdNone => {}
+        BdNone => {
+          ## #1639: a `mut` struct global read whole — a fresh object copied from its place (a snapshot:
+          ## a later write to the global does not reach it).
+          gpo : Option(IbPlace) = ib_place_name(bp, a, s, n)
+          match gpo {
+            Some(gpl) => {
+              gfr := ib_new_obj(bp, a, st)
+              gsrc := ib_place_base(gpl)
+              ib_copy_into(bp, a, gfr, gsrc, st.size)
+              return Option(IbObj).Some(IbObj(fr = gfr, fresh = true))
+            }
+            None => {}
+          }
+        }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -5084,10 +5099,12 @@ ib_type_span_full := fn(src : ptr(u8), ts : usize, tn : usize) -> IbSpan {
   }
   IbSpan(s = ts, n = tn)
 }
-## The place a struct named `[s, s+n)` occupies: a struct local's object, or the struct a pointer
-## local or parameter (declared `ptr(S)`) points at — one word per field through a pointer (see above).
+## The place a struct named `[s, s+n)` occupies: a struct local's object, the struct a pointer
+## local or parameter (declared `ptr(S)`) points at — one word per field through a pointer (see above) —
+## or a module-global `mut` struct (`ib_global_place`). Resolved in `ib_bx_var`'s order: a span that IS a
+## module value's own name span is that value; else a local binding; else the module value by name.
 ib_place_name := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbPlace) {
-  if ib_names_global(bp, s, n) { return Option(IbPlace).None }
+  if ib_names_global(bp, s, n) { return ib_global_place(bp, a, ib_decl_named_at(ib_b_decls(bp), s, n, false)) }
   bd : IbBind = ib_lookup(bp, s, n)
   match bd {
     BdAgg(fr, sd, ts, tn) => { return Option(IbPlace).Some(IbPlace(bk = OpndK.OkFrame, bv = i64(usize(fr)), di = sd, s = ts, n = tn, off = 0)) }
@@ -5116,7 +5133,62 @@ ib_place_name := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usiz
     BdRef(rv, rsd, rts, rtn) => { return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(rv)), di = rsd, s = rts, n = rtn, off = 0)) }
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
-    BdNone => {}
+    BdNone => { return ib_global_place(bp, a, ib_global_decl(bp, s, n)) }
+  }
+  Option(IbPlace).None
+}
+## #1639: the struct type of module value `gd` when it is a `mut` struct global the IR addresses as a
+## place (Memory §1.6: a variable reference is a place). Its cells are laid down by the target's data
+## emitter, one word per field of a struct literal of foldable words (`global_word_struct_cells`), and
+## legacy-emitted functions read and write them at those words. So only a struct whose layout IS that
+## word image qualifies: the test a struct reached through a pointer passes (`ib_struct_ptr_ok`), with
+## scalar fields only (a nested struct's image is not proved for the data emitters), one cell per field.
+## The type is the global's annotation, else its struct-literal initializer's. Anything else answers None
+## and the function falls back (D7). Asking emits nothing.
+ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)) -> Option(IbSt) {
+  match gd {
+    Some(x) => {
+      src := ib_b_src(bp)
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+      if not ast::local_is_mut(src, d.name_start) or ast::binding_is_comptime(src, d.name_start) { return Option(IbSt).None }
+      lts := ast::local_type_span(src, d.name_start, d.name_len)
+      mut ts : usize = lts.s
+      mut tn : usize = lts.n
+      if tn == 0 and expr_present(d.value) and lower_ctx::expr_is_struct_lit(d.value) {
+        ts = lower_ctx::expr_struct_lit_ns(d.value)
+        tn = lower_ctx::expr_struct_lit_nl(d.value)
+      }
+      if tn == 0 { return Option(IbSt).None }
+      sto : Option(IbSt) = ib_struct_named(bp, a, ts, tn)
+      match sto {
+        Some(st) => {
+          if not ib_struct_scalar_fields(bp, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
+          if lower_layout::global_word_struct_cells(d) != i64(ib_struct_nfields(bp, st)) { return Option(IbSt).None }
+          return sto
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbSt).None
+}
+## #1639: the place a `mut` struct global (`ib_global_struct`) occupies — its symbol's address, `addr @G`.
+ib_global_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)) -> Option(IbPlace) {
+  sto : Option(IbSt) = ib_global_struct(bp, a, gd)
+  match sto {
+    Some(st) => {
+      match gd {
+        Some(x) => {
+          di := usize(x)
+          d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+          ga := ib_global_addr(bp, a, di, d)
+          return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(ga)), di = st.di, s = st.s, n = st.n, off = 0))
+        }
+        None => {}
+      }
+    }
+    None => {}
   }
   Option(IbPlace).None
 }
