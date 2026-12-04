@@ -9803,62 +9803,43 @@ sema_after_dot := fn(src : ptr(u8), s : usize) -> bool {
   while p > 0 and (str_at((src + p - 1), 1) == " " or str_at((src + p - 1), 1) == "\n") { p -= 1 }
   p > 0 and str_at((src + p - 1), 1) == "."
 }
-## Issue #1762 — `check` keeps a block's locals until the function ends, but Declarations §6.1 ends a
-## binding with its block. Whether the LAST local named [s, s+n) is still in scope at `s`: no `}`
-## closes its block between its declaration and `s`. String literals and `##` comments are skipped.
-sema_ident_byte := fn(src : ptr(u8), p : usize) -> bool {
-  c := str_at((src + p), 1)
-  return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
-}
-sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> bool {
-  mut decl : usize = 0
+## Issue #1762 — the function whose body `check_stmts` is judging (its body head and parameter count),
+## set by `check_fn_body` around its call. `check` keeps a nested block's locals until the function ends,
+## so the fence below judges only a local that is surely in scope at any later point of that body: a
+## parameter, or a binding of the body's own top-level statement list. A binding inside a nested block,
+## loop, match arm or lambda is not judged.
+mut SEMA_FN_BODY : usize = 0
+mut SEMA_FN_ARITY : usize = 0
+sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize, a : ptr(mut rt::Arena)) -> bool {
+  mut idx : usize = 0
   mut found := false
   mut i : usize = 0
   while i < nloc {
     l := lvec_at(locals, i)
-    if streq(src, l.ns, l.nl, s, n) and l.ns < s { decl = l.ns; found = true }
+    if streq(src, l.ns, l.nl, s, n) { idx = i; found = true }
     i += 1
   }
-  if not found { return false }
-  mut depth : u64 = 0
-  mut pdepth : u64 = 0
-  mut p := decl
-  while p < s {
-    c := str_at((src + p), 1)
-    if c == "\"" {
-      p += 1
-      while p < s and str_at((src + p), 1) != "\"" {
-        if str_at((src + p), 1) == "\\" { p += 1 }
-        p += 1
-      }
-    } else if c == "#" and p + 1 < s and str_at((src + p + 1), 1) == "#" {
-      while p < s and str_at((src + p), 1) != "\n" { p += 1 }
-    } else if c == "'" {
-      ## a char literal: `'{'`, `'"'`, `'\''` hold no brace or quote of the program's own
-      p += 1
-      while p < s and str_at((src + p), 1) != "'" {
-        if str_at((src + p), 1) == "\\" { p += 1 }
-        p += 1
-      }
-    } else if c == "f" and p + 2 < s and str_at((src + p), 3) == "fn(" and (p == 0 or not sema_ident_byte(src, p - 1)) {
-      ## a lambda between the binding and the call: its parameters and body locals are its own, and
-      ## how `check` records them is not judged here, so the call is left alone (review of #2007)
-      return false
-    } else if c == "(" {
-      pdepth += 1
-    } else if c == ")" {
-      ## a `)` closing a list the name was declared in: a lambda/fn PARAMETER, scoped to its body
-      if pdepth == 0 { return false }
-      pdepth -= 1
-    } else if c == "{" {
-      depth += 1
-    } else if c == "}" {
-      if depth == 0 { return false }
-      depth -= 1
-    }
-    p += 1
+  if not found or SEMA_FN_BODY == 0 { return false }
+  if idx < SEMA_FN_ARITY { return true }
+  dns := lvec_at(locals, idx).ns
+  if dns >= s { return false }
+  mut h := SEMA_FN_BODY
+  while h != 0 {
+    if sema_stmt_bind_ns(h) == dns { return true }
+    h = stmt_next_at(h, a)
   }
-  true
+  false
+}
+## The name offset a top-level `Stmt::Assign` binds, or 0 for any other statement.
+sema_stmt_bind_ns := fn(h : usize) -> usize {
+  st := deref(stmt_p(Stmt, h))
+  match st {
+    Stmt::Assign(ns, nl, v, nx) => { ns }
+    Stmt::While | Stmt::FieldAssign | Stmt::FieldPathAssign | Stmt::Return | Stmt::If | Stmt::Match
+      | Stmt::For | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::Loop
+      | Stmt::Unchecked | Stmt::AllocWith | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf
+      | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => { 0 }
+  }
 }
 pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
   ## Issue #1762 — Declarations §5/§6.1: a local shadows a module function of its name, so a call
@@ -9869,7 +9850,7 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     nlk := local_lookup(locals, nloc, src, ncs.s, ncs.n)
     k := nlk.ty.kind
     if nlk.found and not nlk.poison and (kind_is_int(k) or kind_is_bool(k) or kind_is_str(k) or kind_is_array(k))
-      and sema_local_in_scope_at(locals, nloc, src, ncs.s, ncs.n) {
+      and sema_local_in_scope_at(locals, nloc, src, ncs.s, ncs.n, a) {
       return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
     }
   }
@@ -18638,7 +18619,13 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
   ## the declared return type's tag — threaded into `check_stmts` so EVERY early `return <e>`
   ## (including in if/while/match branches) is checked against it, not just the tail expr.
   mut da := da_new(a, 16)
+  sv_body := SEMA_FN_BODY
+  sv_arity := SEMA_FN_ARITY
+  match d.body_stmts { Some(bq) => { SEMA_FN_BODY = unchecked bitcast(usize, bq) }; None => { SEMA_FN_BODY = 0 } }
+  SEMA_FN_ARITY = d.arity
   rs := check_stmts(d.body_stmts, decls, upto, src, a, ptr(locals), d.arity, ptr(da))
+  SEMA_FN_BODY = sv_body
+  SEMA_FN_ARITY = sv_arity
   match rs {
     Result::Ok(n) => { nloc = n }
     Result::Err(e) => { err = e; failed = true }
