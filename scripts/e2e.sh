@@ -1131,9 +1131,9 @@ EOF
      && grep -qE '^fn ir_deref_why::pn NotYet\(signature: struct parameter with an aggregate field and a signed or nested sub-word scalar, .*ir_deref_why\.al:47:1\)$' "$rep" \
      && grep -qE '^fn ir_deref_why::unlaid NotYet\(expr Deref: pointee aggregate the builder does not lay out, .*ir_deref_why\.al:9:15\)$' "$rep" \
      && grep -q '^fn ir_deref_why::recorded Built$' "$rep" \
-     && grep -qE '^fn ir_deref_why::narrow NotYet\(expr Deref: scalar narrower than a word through a pointer, .*ir_deref_why\.al:17:41\)$' "$rep" \
+     && grep -q '^fn ir_deref_why::narrow Built$' "$rep" \
      && grep -q '^fn ir_deref_why::whole Built$' "$rep" && grep -q 'verify_failed=0$' "$rep"; then
-    echo "ok   ir #1723 deref read whole: built for a spelled or recorded enum pointee, a word-per-field struct (read and narrow write), a struct with a scalar-enum field (IR-39) and a BYTE-tier struct (#1998); each other cause names its refusal"
+    echo "ok   ir #1723 deref read whole: built for a spelled or recorded enum pointee, a word-per-field struct (read and narrow write), a struct with a scalar-enum field (IR-39), a BYTE-tier struct (#1998) and a narrow scalar read (#1995); each other cause names its refusal"
   else echo "FAIL ir #1723 deref read whole: rc=$rc"; grep -E '^fn ir_deref_why::' "$rep" | head -5 | sed 's/^/     /'; fail=1; fi
   ## #1723: an enum with a niche-folded `Option(ptr(T))` component. x86_64's legacy emitter lays the
   ## component out as the IR does, one pointer word (#852), so x86_64 selects `walk` from the IR. The
@@ -10104,6 +10104,11 @@ check_ir_took ir37_ptr_byte_tier whole wk
 ## IR. The value rides the fixture's `## expect:`; this row asserts the functions are the IR's on x86_64
 ## (the parent failed the build: `IR verify V7` in `arm` and `tally`).
 check_ir_took ir_if_divergent_branch seq arm tally main
+## #1995: `ptr(xs)` of a whole array local of 1- or 8-byte elements, built by the shared IR. The values
+## ride each fixture's `## expect:`; these rows assert x86_64 selects the address-takers from the IR
+## (the parent refused each at `expr AddrOf`, and its legacy emitter answered #1812's 0).
+check_ir_took ir_addr_array_local words alias bytes_at inferred
+check_ir_took issue1812_ptr_byte_array_local main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
