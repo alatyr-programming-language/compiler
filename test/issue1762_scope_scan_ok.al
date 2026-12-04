@@ -14,6 +14,6 @@ main := fn() -> u64 {
     pick : u64 = 1
     y + pick
   }
-  pick(38) + c + h(0) + j(0) - 2
+  pick(38) + c + h(0) + j(0)
 }
 ## expect: run 42
