@@ -11,7 +11,7 @@ main := fn() -> u64 {
     # open { and don't say "hi
     c = pick - 4
   }
-  for pick in 0..2 { c = c + pick - pick }
+  for pick in 0..2 { w := pick }
   h := fn(pick : u64) -> u64 { pick + 1 }
   j := fn(y : u64) -> u64 {
     pick : u64 = 1
