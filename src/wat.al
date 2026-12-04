@@ -8514,7 +8514,8 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   gtab := ir::wb_new(ga, 8)
   for gi in 0..cnt {
     gd := deref(decl_get(decls, gi))
-    if lower_layout::global_word_array_cells(gd) > 0 {
+    ## #1639: a struct global laid out one 8-byte cell per field (`global_word_struct_cells`) too.
+    if lower_layout::global_word_array_cells(gd) > 0 or lower_layout::global_word_struct_cells(gd) > 0 {
       gb := agg_global_base(decls, src, gd.name_start, gd.name_len, a)
       if gb >= 0 {
         q1 := ir::wb_push(gtab, ga, gi)
