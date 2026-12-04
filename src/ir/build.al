@@ -4894,9 +4894,9 @@ ib_bx_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), in
 ## other) — and, since IR-37, for the WORD tier with narrow scalar fields, one word each
 ## (`ib_struct_ptr_why`); a BYTE-tier, `@packed` or nested struct is `NotYet` there. A struct local's
 ## own fields (slice 3a) never cross, so any tier 3a builds is fine there.
-## Likewise a scalar read or written through `deref(p)`, or an address-taken scalar local, must be an
-## 8-byte kernel type: a narrower store through a pointer would leave the upper bytes of a word a
-## legacy reader loads whole.
+## Likewise a scalar written through `deref(p)`, or an address-taken scalar local, must be an 8-byte
+## kernel type: a narrower store through a pointer would leave the upper bytes of a word a legacy
+## reader loads whole. A scalar READ through `deref(p)` may be narrower (#1995, `ib_bx_deref`).
 
 ## A place: its base operand's kind and payload, and the struct type there. Flat — the base is not an
 ## `Opnd` field — because an `Option` of a struct holding a struct crashes the frozen seed's build (the
@@ -5704,8 +5704,9 @@ ib_bx_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr),
 ## compares unsigned (#707).
 ##
 ## Why the layout is the IR's own here (Q4, rule 7.1.1): a local array never meets legacy code in this
-## slice — passing one to a call is an aggregate argument (3d: refused by the call), `ptr(xs)` and a
-## slice `xs[a..b]` are refused, an array is never returned (`signature`). So the stride is the spec's,
+## slice — passing one to a call is an aggregate argument (3d: refused by the call), `ptr(xs)` is built
+## only at a 1- or 8-byte stride (`ib_arr_addr_agreed`, #1995), a slice `xs[a..b]` follows the view
+## rules below, and an array is never returned (`signature`). So the stride is the spec's,
 ## `lower_layout::layout_elem_stride_bytes` — for a kernel scalar its own width. An array FIELD lives in
 ## a struct whose layout `lower_layout` decides (the struct's `size(T)` must stay x86_64's), so only an
 ## 8-byte element is admitted there: every tier then places element `i` of the field at `8 i` past
@@ -7530,15 +7531,25 @@ ib_bs_uninit_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
 
 ## A one-word kernel scalar (8 bytes): what a pointer or an address-taken local may move (see above).
 ib_ks_word := fn(k : IbKS) -> bool { kty_bytes(k.ty) == 8 }
+## A kernel integer or `bool` narrower than a word: what a `deref(p)` READ may load at its own width.
+ib_ks_narrow_int := fn(k : IbKS) -> bool {
+  match k.ty {
+    KI8 | KI16 | KI32 | KBool => { true }
+    KI64 | KPtr | KF32 | KF64 | KNone => { false }
+  }
+}
 ## The place-free field of a whole scalar at an address: offset 0, type `k`.
 ib_word_fld := fn(k : IbKS) -> IbFld { IbFld(off = ByteOff(0), ty = k.ty, sg = k.sg, be = false) }
 
-## `deref(p)` of a scalar: a `load` at sema's type of the read, which must be one word.
+## `deref(p)` of a scalar: a `load` at sema's type of the read. A narrower one (#1995) is a `load` of
+## the place's low bytes at that width: every target is little-endian, and every legacy writer through a
+## pointer leaves the value in those bytes, whether it stores them alone or the canonical word. Only a
+## STORE through a pointer stays one word (`ib_bs_deref_assign`, the "places" band).
 ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr)) -> Option(VRegId) {
   pv := ib_bx(bp, a, pe)?
   if not kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) { return ib_no(bp, e, NyWhy.NwDisagree) }
   k := ib_ty(bp, e)?
-  if not ib_ks_word(k) {
+  if not ib_ks_word(k) and not ib_ks_narrow_int(k) {
     sp : Option(u64) = expr_span(e)
     ib_refuse(bp, Construct.EDerefNarrow, NyWhy.NwOutside, sp)
     return Option(VRegId).None
@@ -7606,8 +7617,9 @@ ib_ptr_pointee_ks := fn(bp : ptr(mut IbB), pe : ptr(Expr)) -> Option(IbKS) {
   }
   Option(IbKS).None
 }
-## `ptr(x)`: the address of a local in memory — a WORD-tier struct local's object, or an address-taken
-## scalar local's (`ib_scan_taken` made it one). Sema's record of the expression must be a pointer.
+## `ptr(x)`: the address of a local in memory — a WORD-tier struct local's object, an address-taken
+## scalar local's (`ib_scan_taken` made it one), or a whole array local's (#1995). Sema's record of the
+## expression must be a pointer.
 ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr)) -> Option(VRegId) {
   match deref(pl) {
     Expr::Var(s, n) => {
@@ -7625,10 +7637,18 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         ## `ptr(x)` of a scalar `out` / `in out` parameter: the builder refuses such a parameter at the
         ## signature (`CSigParamTaken`), so this arm is reached by no built function.
         BdMemRef(mrv, mrn) => {}
-        ## `ptr(xs)` of an array would hand legacy code an IR-laid-out array: no agreement is proved
-        ## for that (Q4), so it is refused (the function falls back).
-        BdArr(af, ats, atn) => {}
-        BdArrI(xf, xn, xes, xen) => {}
+        ## `ptr(xs)` of a whole array local (#1995): its frame object's address, when the element
+        ## stride is one every reader agrees on (`ib_arr_addr_agreed`).
+        BdArr(af, ats, atn) => {
+          ro : Option(IbArr) = ib_arr_of(bp, a, ats, atn, false)
+          if ib_arr_addr_agreed(ro) { return ib_addr_frame(bp, a, e, af) }
+        }
+        BdArrI(xf, xn, xes, xen) => {
+          xo : Option(IbArr) = ib_arr_inf_of(bp, a, xn, xes, xen)
+          if ib_arr_addr_agreed(xo) { return ib_addr_frame(bp, a, e, xf) }
+        }
+        ## `ptr(xs)` of an array parameter would be the caller's place, which an `in` array is not
+        ## (Functions §4.1, #1632): refused.
         BdArrRef(qv, qn, qes, qel) => {}
         BdVal(v, vts, vtn) => {}
         BdRef(rv, rsd, rts, rtn) => {}
@@ -7643,6 +7663,17 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
       | Expr::Loop => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
+}
+## May the address of an IR-laid-out array local `ro` leave the function (#1995, Q4)? Element `i` is at
+## `base + i * stride` (Types §6.4). A legacy-emitted reader of the pointee meets it only through
+## `deref(p)` whole (#1809) or a raw pointer, and both read a 1-byte or an 8-byte element at that same
+## stride; a 2- or 4-byte element's legacy copy is refused (#1559). So exactly those two strides are
+## admitted, and any other array stays refused (the function falls back), never guessed.
+ib_arr_addr_agreed := fn(ro : Option(IbArr)) -> bool {
+  match ro {
+    Some(r) => { r.stride == 1 or r.stride == 8 }
+    None => { false }
+  }
 }
 ib_addr_frame := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fr : FrameId) -> Option(VRegId) {
   k := ib_ty(bp, e)?
