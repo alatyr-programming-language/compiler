@@ -10071,6 +10071,11 @@ check_ir_took ir_inout_scalar_param inc acc both setg neg flip rw fill
 ## (`scripts/known-deviations.tsv`: #1191 on the twins, #1961 on wasm).
 run_x86 ir_global_folded_read 42
 check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shadow
+## #1995: `ptr(xs)` of a whole array local of 1- or 8-byte elements, built by the shared IR. The values
+## ride each fixture's `## expect:`; these rows assert x86_64 selects the address-takers from the IR
+## (the parent refused each at `expr AddrOf`, and its legacy emitter answered #1812's 0).
+check_ir_took ir_addr_array_local words alias bytes_at inferred
+check_ir_took issue1812_ptr_byte_array_local main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
