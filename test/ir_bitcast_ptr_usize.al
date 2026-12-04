@@ -13,17 +13,13 @@
 ## and ASLR. `a != 0` compares two INTEGERS (`a` is a `usize`), not a pointer with an integer, so it
 ## needs no grant of its own (Memory §4.5's comparison rule).
 ##
-## WHY THE CROSSING SITS IN A CALLEE TAKING A POINTER: every emit entry erases an identity-class
-## `bitcast` — a word-scalar target such as `usize`, or `ptr(<scalar>)` such as `ptr(u64)` — into its
-## operand in place (`ast::bitcast_identity_erase`, #529), while sema's record for that node stays the
-## bitcast's target type. On the emit path the builder therefore meets `p` recorded
-## as an integer and holding a pointer vreg, and refuses `cross` as a sema-gap disagreement — correctly,
-## since it never builds on a type that contradicts the value's own record. `main` keeps its `ptr(x)` and
-## its call IR-built while `cross` falls back to the legacy emitter, which already lowers this crossing
-## (#548). `alatyr ir` does not erase, and there BOTH functions are Built with `verify_failed=0`: that is
-## the half this slice changes, and `check_ir_bitcast_ptr` in `scripts/e2e.sh` pins it. Until #1781
-## is fixed no selector receives THESE crossings; a `ptr(<user type>)` target is not erased and does
-## reach every selector (`ir_bitcast_ptr_user`).
+## The crossing sits in a callee taking a pointer. Every emit entry erases an identity-class `bitcast` —
+## a word-scalar target such as `usize`, or `ptr(<scalar>)` such as `ptr(u64)` — into its operand in
+## place (`ast::bitcast_identity_erase`, #529), while sema's record for that node stays the bitcast's
+## target type. Until #1781 the builder met `p` there recorded as an integer and holding a pointer vreg,
+## and `cross` fell back to the legacy emitter on every backend; `ir::select_input` now puts the nodes
+## back for the build, so `check_ir_bitcast_ptr` in `scripts/e2e.sh` asserts that each backend selects
+## `cross` from the shared IR, as `alatyr ir` builds it.
 cross := fn(p : ptr(u64)) -> u64 {
   ## pointer → usize: the address read out as an integer value (Memory §4.5).
   a := unchecked bitcast(usize, p)
