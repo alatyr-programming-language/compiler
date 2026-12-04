@@ -1444,6 +1444,62 @@ is ACCEPTS (233 rows, closed by moving located refusals out of x86's lowering), 
 rows (`asm`, raw transfer, `naked` — declared per backend, never a disagreement), and whatever D1
 declares hardware-defined.
 
+#### Slice 6 on x86_64: generic instance bodies (#1994)
+
+Until this slice the builder refused every generic declaration (`CGeneric`). A call to an instance has
+been built since IR-40 (#1786), but the instance body was always emitted by `emit_fn`. The front half
+has already monomorphised, so no new IR construct is needed. What is new is building a body under a
+substitution.
+
+- **What the builder receives.** `emit_program` walks mono's list (`mono_insts`). Each entry `i` is a
+  generic declaration `gi` plus its written type arguments (`ts/tl`, `ts2/tl2`, `ts3/tl3`, as
+  `ir::IrTArgs`). The x86 hook `x86_isel_try_inst(decls, gi, i, t, …)` passes all three to
+  `ir::select_input_inst`, which calls `ir::build_inst`. The body is the generic's own tree, not a
+  copy. Its type parameters are erased: they take no IR parameter, because the legacy caller passes
+  none for them (Comptime §3.4).
+- **Types under the substitution.** Mono's index `i` is sema's `InstId`: sema re-checked the body
+  under that instance and recorded each node's type there (docs/ir-slice-1.md §8.3, e2). `build_inst`
+  enters that record context (`rec_enter_inst`) for the build and leaves it afterwards. Every type
+  query in the builder reads the current context: `sty_get_cur`, `sty_bind_get_cur` and
+  `sty_spell_get_cur`. For a plain function the context is empty, and those queries answer exactly
+  what `sty_get`/`sty_bind_get`/`sty_spell_get` answered. No type is re-derived from a spelling. A
+  node sema left untyped in the instance is a sema gap: it is counted and never defaulted (D6). The
+  signature is the one place where spellings are read. There, a parameter or result spelled exactly
+  as a type parameter takes the written argument, and any other spelling is read as written, in the
+  generic's own module.
+- **The symbol.** The instance is defined under the label `emit_fn` gives it:
+  `emit_generic_label` over the same written arguments, with `.globl` where `mangled_symbol_is_global`
+  says so. Legacy and IR-built call sites therefore reach one definition. An instance whose label
+  would need more than that is not selected, and stays with `emit_fn`. `x86_inst_label_ok` decides
+  this, and it is the same check IR-40's call sites use: an overload set's
+  `emit_generic_sig_suffix`, a `when` guard, an extern, `naked` or C convention, or an `@export` alias.
+- **Selection and fallback, per instance.** The builder, the verifier and the selector each answer
+  for the one instance. Any refusal leaves that instance alone to `emit_fn` in its record context,
+  exactly as before. The other instances of the same generic are not affected.
+
+**Slice 1 (scalar instances).** An instance is built only when no type spelling inside it needs
+substituting, beyond the signature:
+
+- it has exactly one type parameter (`CInstMulti`). With two or three, sema records a value of the
+  second type parameter at the first argument's type (#2005, a wrong value on the legacy path too).
+  The builder would see a disagreement, or worse, a same-width pair it would silently re-sign. The
+  substitution already handles three, so the hold lifts when #2005 closes;
+- every written type argument is a kernel scalar or pointer named by its built-in name. A float, a
+  brand or an alias is refused (`CInstTArg`), because a built-in name means the same thing in every
+  module;
+- each value parameter and the result is either exactly a type parameter, or a spelling with no type
+  parameter in it. Either way it must be an `in`-mode kernel scalar that is not a float
+  (`CInstSig`). `ptr(T)` and `Option(T)` are outside this slice;
+- the body spells no type parameter. It holds no lambda, comptime field, comptime statement or
+  `alloc::with` either (`CInstSpell`). `ib_inst_spells` walks every statement and expression variant,
+  so adding a new variant is a check error there.
+
+The remaining instances follow by measured share: aggregate type arguments, a body that spells `T`
+(it needs the spelling substituted, from sema's spelling records), overload sets, and two or three
+type arguments (after #2005). The twins select instance bodies only where that does not lower their counts (epic
+#1992, criterion 4). Each slice moves the self-build's own instances to the IR, so each slice owes a
+seed promotion (§7.4).
+
 ### 7.3 Why slice 1 is small in rows and still first
 
 Slice 1 moves few disagreeing rows (~30 in the corpus) because the scalar core mostly works on the
