@@ -770,7 +770,7 @@ bash scripts/ir_census.sh --self-test > "$IRV_LOG" 2>&1
 irv_st_rc=$?
 ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
 irv_rc=$?
-grep -E "^(ir_census self-test:|ir self-test:|  (set|corpus|lib/|src/) |ir census gate:|\*\*\* ir census gate|ir coverage per backend:|  backend |  (x86_64|aarch64|riscv64|wasm) +[0-9]|ir targets gate:|\*\*\* ir targets|ir targets ratchet:|ir src ratchet:|\*\*\* ir src ratchet|  ack: |x86 emission census|  (generic instances:|broken walks)|x86 legacy (gate|ratchet):|\*\*\* x86 legacy)" "$IRV_LOG"
+grep -E "^(ir_census self-test:|ir self-test:|  (set|corpus|lib/|src/) |ir census gate:|\*\*\* ir census gate|ir coverage per backend:|  backend |  (x86_64|aarch64|riscv64|wasm) +[0-9]|ir targets gate:|\*\*\* ir targets|ir targets ratchet:|ir src ratchet:|\*\*\* ir src ratchet|  ack: |x86 emission census|  (generic instances:|broken walks|refused )|x86 legacy (gate|ratchet):|\*\*\* x86 legacy)" "$IRV_LOG"
 # #1993: the legacy-emission line, read like the coverage lines above: absent means unmeasured.
 x86_legacy="$(grep -E "^x86 legacy gate: src=" "$IRV_LOG" | tail -1)"
 if [ -z "$x86_legacy" ]; then
