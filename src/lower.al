@@ -86,7 +86,7 @@ ecallee_is := ast::ecallee_is
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).
-(x86_isel_try, x86_isel_plan) := isel
+(x86_isel_try, x86_isel_try_inst, x86_isel_plan) := isel
 ## COMPILE-TIME FOLDING (`src/lower/ctfold.al`) — a CHILD module under MOD-12. It is NOT called
 ## `comptime`: `comptime` is a KEYWORD, so `(…) := comptime` is a parse error, and a submodule named
 ## after it could never be imported by bare name (measured — see the file's header).
@@ -35062,11 +35062,15 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
       ipcx := PCtx(src = src, decls = decls, mar = mar, inst = true, its = e.ts, itl = e.tl, its2 = e.ts2, itl2 = e.tl2, its3 = e.ts3, itl3 = e.tl3, vinst = true)
       ## docs/ir-slice-1.md §8.3–§8.4 — the instance's body is emitted in its record context: mono's
       ## index `i` IS the `InstId` sema re-checked the body under (`sema_inst_walk`), so a consumer
-      ## asking `ir::sty_get_cur` here reads that instance's records. Census-only in e4: no emitted
-      ## byte reads the context yet.
-      lower_layout::ir_rec_enter_inst(i)
-      emit_fn(gd, 0, sb, ptr(ipcx), nl)
-      lower_layout::ir_rec_leave()
+      ## asking `ir::sty_get_cur` here reads that instance's records. #1994 (`docs/ir.md` §7.2 slice 6):
+      ## the shared IR's x86 selector takes the instance first, under the same label; a refusal falls
+      ## back to `emit_fn` for this instance alone.
+      it := ir::IrTArgs(ts = e.ts, tl = e.tl, ts2 = e.ts2, tl2 = e.tl2, ts3 = e.ts3, tl3 = e.tl3)
+      if not (X86_IR_SELECT and x86_isel_try_inst(decls, e.gi, i, it, sb, src, a)) {
+        lower_layout::ir_rec_enter_inst(i)
+        emit_fn(gd, 0, sb, ptr(ipcx), nl)
+        lower_layout::ir_rec_leave()
+      }
       mar.off = emit_hw                          ## reclaim this instance's dead per-fn scratch
     }
   }
