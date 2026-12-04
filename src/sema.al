@@ -9740,7 +9740,8 @@ sema_after_dot := fn(src : ptr(u8), s : usize) -> bool {
   p > 0 and str_at((src + p - 1), 1) == "."
 }
 ## Issue #1762 — the function whose body `check_stmts` is judging (its body head and parameter count),
-## set by `check_fn_body` around its call. `check` keeps a nested block's locals until the function ends,
+## set as each function's check begins and left set through its tail expression (a later
+## function's check overwrites it; another body's offsets never match). `check` keeps a nested block's locals until the function ends,
 ## so the fence below judges only a local that is surely in scope at any later point of that body: a
 ## parameter, or a binding of the body's own top-level statement list. A binding inside a nested block,
 ## loop, match arm or lambda is not judged.
@@ -18515,13 +18516,9 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
   ## the declared return type's tag — threaded into `check_stmts` so EVERY early `return <e>`
   ## (including in if/while/match branches) is checked against it, not just the tail expr.
   mut da := da_new(a, 16)
-  sv_body := SEMA_FN_BODY
-  sv_arity := SEMA_FN_ARITY
   match d.body_stmts { Some(bq) => { SEMA_FN_BODY = unchecked bitcast(usize, bq) }; None => { SEMA_FN_BODY = 0 } }
   SEMA_FN_ARITY = d.arity
   rs := check_stmts(d.body_stmts, decls, upto, src, a, ptr(locals), d.arity, ptr(da))
-  SEMA_FN_BODY = sv_body
-  SEMA_FN_ARITY = sv_arity
   match rs {
     Result::Ok(n) => { nloc = n }
     Result::Err(e) => { err = e; failed = true }
