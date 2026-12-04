@@ -1,4 +1,4 @@
-34
+36
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -163,7 +163,7 @@
 # (scripts/fixture_oracle.sh) reads only the legacy header shapes (`## build_reject`, `## Expected exit:
 # N`) in the first 30 lines, never the `## expect:` directive these files state. #1626's and #1632's
 # files also say `Expected exit 42` in their headers, so ir_diff attributes those rows itself
-# (LEGACY-WRONG; attributed=2 unexplained=29). Every row is explained above, by its file's own directive
+# (LEGACY-WRONG; attributed=2 unexplained=29, 34 with the rows after this paragraph). Every row is explained above, by its file's own directive
 # (#1786's issue447 row, which states none and is held by the corpus manifest, by its header and e2e rows).
 #
 
@@ -189,5 +189,13 @@
 # do. Measured on omen (native x86_64) with this change's Stage1. The IR track takes no legacy-x86
 # fixes (#980):
 #     test/issue1639_global_struct_place.al             legacy run 6     default run 42   (#1639)
+#
+# It was 34 and it is 36 because #1995's slice 1 builds `ptr(xs)` of a whole array local from the shared
+# IR, and its two fixtures are new (gate run 47432729181 on 4b893cd9, part ir, the only two new rows).
+# Both state `## expect: run 42`; the default answers it. Legacy x86 gives a local array's address one
+# word below its bytes, the defect #1812 records, and reads the wrong words (0 and 102); the IR track
+# takes no legacy-x86 fixes (#980):
+#     test/ir_addr_array_local.al                       legacy run 102   default run 42   (#1812)
+#     test/issue1812_ptr_byte_array_local.al            legacy run 0     default run 42   (#1812)
 #
 # Lowering the number means fixing a row, not editing this file.
