@@ -52,7 +52,7 @@ stmt_label_span := ast::stmt_label_span
 ## extraction, same integer/capacity classification), so `check` and `build` agree byte-for-byte on
 ## which enum is rejected.
 (enum_repr_ty, repr_ty_is_integer, repr_ty_capacity) := lower_layout
-(targ_arr_elem, targ_arr_len, targ_same) := lower_layout
+(targ_arr_elem, targ_arr_len) := lower_layout
 (ct_width, ct_signed, ct_fits, ct_min, ct_ult, ct_umulov, ct_smulov, ct_arith_ovf) := lower_layout
 ## #602 — "was this `Num` written with a leading `-`?" is decided ONCE, in `lower_layout`, because
 ## the four emitters ask it too; re-deriving it here would let the two passes drift.
@@ -6081,13 +6081,29 @@ sema_array_ann_var_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8),
   if vs.n == 0 { return false }
   lk := local_lookup(locals, nloc, src, vs.s, vs.n)
   if not lk.found or lk.poison or lk.ty.nl == 0 or str_at((src + lk.ty.ns), 1) != "[" { return false }
-  la := targ_arr_len(src, ann_s, ann_n)
-  lb := targ_arr_len(src, lk.ty.ns, lk.ty.nl)
-  if la.n == 0 or lb.n == 0 { return false }
-  if sema_dec_digits(src, la.s, la.n) and sema_dec_digits(src, lb.s, lb.n) and sema_dec_differ(src, la.s, la.n, lb.s, lb.n) { return true }
-  ea := targ_arr_elem(src, ann_s, ann_n)
-  eb := targ_arr_elem(src, lk.ty.ns, lk.ty.nl)
-  not targ_same(decls, src, ea.s, ea.n, eb.s, eb.n)
+  sema_arr_surely_differ(src, ann_s, ann_n, lk.ty.ns, lk.ty.nl)
+}
+## Whether two type spans are CERTAINLY different types: fixed arrays whose literal lengths differ or
+## whose elements certainly differ (recursively), or two different primitive scalar names. Any other
+## pair (a named length, an alias, a function type, a struct) is not judged and answers false.
+sema_prim_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  w := str_at((src + s), n)
+  w == "u8" or w == "i8" or w == "u16" or w == "i16" or w == "u32" or w == "i32" or w == "u64" or w == "i64"
+    or w == "usize" or w == "isize" or w == "f32" or w == "f64" or w == "bool"
+}
+sema_arr_surely_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : usize) -> bool {
+  if an == 0 or bn == 0 { return false }
+  if str_at((src + as), 1) == "[" and str_at((src + bs), 1) == "[" {
+    la := targ_arr_len(src, as, an)
+    lb := targ_arr_len(src, bs, bn)
+    if la.n == 0 or lb.n == 0 { return false }
+    if sema_dec_digits(src, la.s, la.n) and sema_dec_digits(src, lb.s, lb.n) and sema_dec_differ(src, la.s, la.n, lb.s, lb.n) { return true }
+    ea := targ_arr_elem(src, as, an)
+    eb := targ_arr_elem(src, bs, bn)
+    return sema_arr_surely_differ(src, ea.s, ea.n, eb.s, eb.n)
+  }
+  if sema_prim_name(src, as, an) and sema_prim_name(src, bs, bn) { return str_at((src + as), an) != str_at((src + bs), bn) }
+  false
 }
 
 sema_wrapper_payload_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
