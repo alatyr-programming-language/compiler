@@ -1,4 +1,4 @@
-33
+34
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -180,5 +180,14 @@
 # shared IR (Functions §2.3, Memory §1.6) and answers the fixture's `## expect: run 42`, as aarch64 and
 # riscv64 do. The IR track takes no legacy-x86 fixes (#980):
 #     test/issue1696_field_place_arg.al                 legacy run 139   default run 42   (#1696)
+#
+# It was 33 and it is 34 because #1639's fixture is new: legacy binds a module-global struct, and a
+# field of it, to an `in out` parameter by passing the VALUE where the callee stores through an address
+# (#1639: the global keeps its old value; #1696: SIGSEGV), and the fixture's first wrong check answers 6;
+# the default now builds the global as a place from the shared IR, `addr @G` plus the field offset
+# (Memory §1.6, Functions §2.3), and answers the fixture's `## expect: run 42`, as aarch64 and riscv64
+# do. Measured on omen (native x86_64) with this change's Stage1. The IR track takes no legacy-x86
+# fixes (#980):
+#     test/issue1639_global_struct_place.al             legacy run 6     default run 42   (#1639)
 #
 # Lowering the number means fixing a row, not editing this file.
