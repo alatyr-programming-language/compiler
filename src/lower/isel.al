@@ -950,7 +950,7 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, nvc
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
   if np > SX_MAX_ARGS or not sx_plain_label(x, d) { return false }
-  if str_at((x.src + d.name_start), d.name_len) == "_start" { return false }
+  if str_at((x.src + d.name_start), d.name_len) == "_start" { SX_DECLINE = X86Emit.XeEntry; return false }
   frame := x.ftop
   sx_put(sb, "# ir: selected from the shared IR\n")
   if nvc {
@@ -1015,11 +1015,65 @@ pub x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf,
   if d.is_fn and ir::sig_has_narrow_view(src, d) {
     if sx_nv_in(di) {
       if not sx_sel(decls, di, sb, src, a, true) { panic("selfhost: x86 isel — the plan admitted an IR-built copy (#1622) the selector then refused") }
+      x86fn_row(X86Emit.XeIrNarrowCopy, src, d, "", "", "")
     }
+    SX_DECLINE = X86Emit.XeNarrowView
     return false
   }
   sx_sel(decls, di, sb, src, a, false)
 }
+
+## ── #1993: which path emitted each x86_64 function definition, and why ──
+## One census row per definition, on fd 96 (`ir::x86fn_emit`; nothing is written unless the harness
+## opened it, and no emitted byte depends on it). `emit_program` writes the row at each of `emit_fn`'s
+## callers and after each selection; `scripts/ir_census.sh` counts the rows per set and cause, and the
+## full gate holds the legacy count with a ratchet (epic #1992, criterion 2: the count must reach 0).
+pub X86Emit := enum {
+  XeIr,                 ## selected from the shared IR under the function's own label
+  XeIrNarrowCopy,       ## the IR-built copy of a narrow-view function, under `sx_nv_label` (#1622)
+  XeUnbuilt,            ## legacy: the builder did not build it (`NotYet`, a sema gap, or held)
+  XeSelector,           ## legacy: built, but this selector refused an op, the arity or the label
+  XeNarrowView,         ## legacy: its signature holds a narrow-element view, so its own label stays legacy
+  XeEntry,              ## legacy: `_start`, the process entry, which the selector leaves to `emit_fn`
+  XeIrOff,              ## legacy: IR selection is off (`alatyr x86-legacy`)
+  XeInstance,           ## legacy: a generic instance body (the IR builder refuses `CGeneric`)
+  XeUncheckedInstance,  ## legacy: an UNCHECKED instance (Comptime §7.5, CT-11)
+  XeTest                ## legacy: a `@test` body in the TOOL-5 test artifact
+}
+## Why `x86_isel_try` last answered false: set on each refusal path, read by `x86fn_fallback`.
+mut SX_DECLINE : X86Emit = X86Emit.XeUnbuilt
+## The two words of a row: the path and the cause.
+x86fn_path_name := fn(k : X86Emit) -> str {
+  match k {
+    XeIr | XeIrNarrowCopy => { "ir" }
+    XeUnbuilt | XeSelector | XeNarrowView | XeEntry | XeIrOff | XeInstance | XeUncheckedInstance | XeTest => { "legacy" }
+  }
+}
+x86fn_cause_name := fn(k : X86Emit) -> str {
+  match k {
+    XeIr => { "plain" }
+    XeIrNarrowCopy => { "narrow-copy" }
+    XeUnbuilt => { "unbuilt" }
+    XeSelector => { "selector" }
+    XeNarrowView => { "narrow-view" }
+    XeEntry => { "entry" }
+    XeIrOff => { "ir-off" }
+    XeInstance => { "instance" }
+    XeUncheckedInstance => { "unchecked-instance" }
+    XeTest => { "test" }
+  }
+}
+## One row: `t1`..`t3` are a generic instance's type-argument spellings, empty when absent.
+pub x86fn_row := fn(k : X86Emit, src : ptr(u8), d : Decl, t1 : str, t2 : str, t3 : str) {
+  if not ir::x86fn_open() { return }
+  ir::x86fn_emit(x86fn_path_name(k), x86fn_cause_name(k), src, d, t1, t2, t3)
+}
+## The row of a function `x86_isel_try` declined (or that selection never saw: `ir_on` false).
+pub x86fn_fallback := fn(src : ptr(u8), d : Decl, ir_on : bool) {
+  if ir_on { x86fn_row(SX_DECLINE, src, d, "", "", "") } else { x86fn_row(X86Emit.XeIrOff, src, d, "", "", "") }
+}
+## The trailer of one program emission (`ir::x86fn_end`).
+pub x86fn_done := fn() { ir::x86fn_end() }
 
 ## #1622, the narrow-view boundary on x86_64. The IR lays an array of a narrow element at the element's
 ## own stride (Types §6.4) and steps a view over it so; the legacy emitter keeps one word per element,
@@ -1157,6 +1211,7 @@ sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr
       if ob % 16 != 0 { ob = ob + (16 - ob % 16) }
       x := SxX(f = f, p = p, src = src, decls = decls, fid = SX_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo, ftop = vb + ob)
       mark := sb.len
+      SX_DECLINE = X86Emit.XeSelector
       if sx_fn(sb, x, d, ia, nvc) {
         SX_FN = SX_FN + 1
         return true
@@ -1164,6 +1219,6 @@ sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr
       sb.len = mark
       false
     }
-    SiLegacy => { false }
+    SiLegacy => { SX_DECLINE = X86Emit.XeUnbuilt; false }
   }
 }
