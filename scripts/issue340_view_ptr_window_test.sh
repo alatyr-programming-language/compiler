@@ -96,7 +96,8 @@ write_annotated() { # path, gap
 }
 
 ## A struct FIELD holding a `ptr(u8)` is not the `<view>.ptr` shape this helper recovers; it keeps the
-## word-sized fallback on both compilers. Guards against a fix that widens the shape it fires on.
+## word-sized fallback on the parent (104, a wrong value). Since #1995 the shared IR builds it and reads
+## the byte (42). Guards against a fix that widens the legacy scan's shape.
 write_field_shape() { # path, gap
   {
     printf '%s\n' \
@@ -151,7 +152,11 @@ run_case() { # name, source, want
 assert_load() { # source, wanted-insn, forbidden-insn, label
   local source="$1" want="$2" deny="$3" label="$4" gas="$work/$4.gas"
   "$ALATYR" "$source" > "$gas" 2>/dev/null
-  if ! grep -qF "$want" "$gas"; then
+  # The legacy emitter spells a zero-offset load `(%rax)`; the shared-IR selector (`sx_load`, which
+  # builds these functions since #1995) spells it `0(%rax)`. Either spelling of the wanted load passes.
+  # The forbidden word load stays the legacy spelling: an IR-selected function legitimately carries
+  # `movq 0(%rax), %rax` word loads of its own, and its byte read is held by the value checks above.
+  if ! grep -qF "$want" "$gas" && ! grep -qF "${want/(%rax)/0(%rax)}" "$gas"; then
     echo "FAIL issue340_$label: emitted GAS lacks '$want'" >&2
     exit 1
   fi
@@ -163,12 +168,12 @@ assert_load() { # source, wanted-insn, forbidden-insn, label
 }
 
 # Shared expectations. The 507-space control is the last spelling the old fixed window covered, so it
-# must be correct on both compilers; the annotated and struct-field shapes are unchanged on both.
+# must be correct on both compilers; the annotated shape is unchanged on both.
 run_case control_507   "$work/control_507.al"   42
 run_case annotated_600 "$work/annotated_600.al" 42
-run_case field_600     "$work/field_600.al"     104
 
 if [ "$mode" = parent ]; then
+  run_case field_600    "$work/field_600.al"    104
   run_case boundary_508 "$work/boundary_508.al" 100
   run_case far_2000     "$work/far_2000.al"     100
   run_case bytes_600    "$work/bytes_600.al"    101
@@ -176,6 +181,10 @@ if [ "$mode" = parent ]; then
   assert_load "$work/boundary_508.al" 'movq (%rax), %rax' 'movzbq (%rax), %rax' parent_boundary_508
   echo 'ok   issue340: parent loses the byte pointee one space past the old window'
 else
+  ## #1995: the shared IR builds `main` here, and its `deref(q)` of a `ptr(u8)` loads the one byte
+  ## Types §9.4 requires, so the struct-field shape answers 42 too. The legacy emitter's 104 was its
+  ## word-sized fallback, a wrong value.
+  run_case field_600    "$work/field_600.al"    42
   run_case boundary_508 "$work/boundary_508.al" 42
   run_case far_2000     "$work/far_2000.al"     42
   run_case bytes_600    "$work/bytes_600.al"    42

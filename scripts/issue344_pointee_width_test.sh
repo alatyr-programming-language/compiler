@@ -63,7 +63,9 @@ else
   run_case issue344_control_483 "$control" 42
   run_case issue344_boundary_484 "$boundary" 42
   "$ALATYR" "$boundary" > "$work/boundary.gas" 2>/dev/null
-  grep -qF 'movzbq (%rax), %rax' "$work/boundary.gas" || {
+  # The legacy emitter spells the byte load `movzbq (%rax), %rax`; the shared-IR selector, which builds
+  # this function since #1995 (`sx_load`), spells its zero offset: `movzbq 0(%rax), %rax`.
+  grep -qE 'movzbq (0)?\(%rax\), %rax' "$work/boundary.gas" || {
     echo 'FAIL issue344_boundary_484: byte-sized load is missing' >&2
     exit 1
   }
