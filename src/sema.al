@@ -9733,6 +9733,17 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
 ## operator — Types §2.3), and the context REWRITES its record (`sema_vty_push`). An expression sema
 ## cannot type stays `VcUnknown`: the census counts it as a sema gap, and nothing defaults it (§3.8.4).
 pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
+  ## Issue #1762 — Declarations §5/§6.1: a local shadows a module function of its name, so a call
+  ## through a local whose declared type is a plain value (integer, bool, `str`, array) names a value
+  ## that is not callable. It used to call the module function, or compiled with no callee at all.
+  ncs := expr_call_callee_span(e)
+  if ncs.n != 0 and nloc != 0 and not ecallee_is(ncs.s) {
+    nlk := local_lookup(locals, nloc, src, ncs.s, ncs.n)
+    k := nlk.ty.kind
+    if nlk.found and not nlk.poison and (kind_is_int(k) or kind_is_bool(k) or kind_is_str(k) or kind_is_array(k)) {
+      return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
+    }
+  }
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
   if ir::sty_on() {
     match r {
