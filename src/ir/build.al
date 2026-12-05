@@ -8942,6 +8942,10 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
       if ib_is_taken(bp, pm.ns, pm.nl) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
+        if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
+          ib_byte_param(bp, a, pm, st)
+          return Option(Construct).None
+        }
         wo : Option(Construct) = ib_struct_word_why(bp, a, st)
         match wo { Some(wc) => { return wo }; None => {} }
       }
@@ -8951,6 +8955,22 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
     None => { return Option(Construct).Some(Construct.CSigParamUnresolved) }
   }
   Option(Construct).None
+}
+## #2000: bind the immutable BYTE-tier struct parameter `pm` of type `st` (`lower_layout::layout_kind` =
+## byte). It arrives as the address of the caller's §6.1 image (Types §6.1) — measured on the legacy
+## x86_64 caller: `leaq` of its own local laid out at the `field_byte_place` offsets, the image the
+## x86_64 legacy callee reads through that address at the same offsets. The twins' legacy callers do not
+## always pass it, so their selectors decline the function (`ir::fn_byte_param`). The image is copied
+## into a local object of `st.size` (`layout_type_size_bytes`) bytes and bound as a local value, which
+## the builder already reads at the §6.1 offsets (#1758), so the callee owns its value (Functions: by
+## value). An `out` / `in out` one, and a `@packed` one, keep their refusal (`ib_struct_word_why`).
+ib_byte_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, st : IbSt) {
+  rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
+  fr := ib_new_obj(bp, a, st)
+  orv := o_vreg(rv)
+  ib_copy_into(bp, a, fr, orv, st.size)
+  ib_bind_agg(bp, a, pm.ns, pm.nl, fr, st)
+  fn_set_byte_param(ib_b_f(bp))
 }
 ## #1622: bind the view parameter `pm` (element layout `el`): it arrives as the address of the caller's
 ## `{ptr, len}` pair, which is copied into a view object of its own and bound as a view local. Answers
