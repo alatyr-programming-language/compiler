@@ -2526,6 +2526,38 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.10 -> 0.8.11, PATCH: an additive IR path that also fixes #1696's x86_64 crash; no new surface for the user.
 # The specification pin moved 1.12.0 -> 1.14.0 in its own commit d205e80b (PR #1989) before this promotion: the 0.8.10 seed answers spec 1.12.0, the 0.8.11 seed spec 1.14.0. It did not move here.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.11 -> 0.8.12   promoted 2026-12-05   seed/alatyr := Stage2
+#
+# WHY: #1781 (PR #2014): a function holding an identity-class `bitcast` (a word-scalar or
+# `ptr(<scalar>)` target) is now built by the shared IR at emission, as `alatyr ir` already built it:
+# `ir::select_input` puts the nodes each emit entry erased back for the build. The 0.8.11 seed could
+# not reproduce that emission (gate run 47539486116 on b02e1349: red at fixpoint, full_fp DIFFER
+# seed=2231879 gas1=gas2=2270925, and at the corpus pair the integrator's oracle commit records).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 10565 hunks, 106187 added, 67141 removed. One sentence:
+# 270 functions holding an identity-class `bitcast` are now selected from the shared IR on x86_64
+# instead of the legacy emitter (3316 -> 3586 `# ir: selected from the shared IR` markers; IR frame
+# stores/loads and .Lxir labels replace legacy push/pop and .L labels), and the two already-IR
+# `rt::push_int` and `iface::iface_push_int` lose one frame temporary, the copy the erased
+# `unchecked bitcast(usize, 0 - n)` had left; no function was added or removed, and the other 5916
+# function bodies are byte-identical (6188 functions compared one by one after normalization).
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2270925 lines.
+# GAS SHA-256 (Stage2): eb45879f6ae327e408c5206e4490b376a2573bed254d45ae4e23e92764e5b886.
+# Stage2 == Stage3 BINARY SHA-256:
+# 98512bd7bb71248cd525dad28197bf6652bc544d660b070cb27d5d6c626ca868 (10132960 B).
+# All three answer `alatyr 0.8.12, spec 1.14.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.11) SHA-256:
+# 0e5ac08b9e05419545799040471a5d98c9c91742f13c8d51f847378e09e8ab68.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2270925 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.11 -> 0.8.12, PATCH: an additive IR path (more functions built and selected); no new surface for the user.
+# The specification pin (spec 1.14.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------

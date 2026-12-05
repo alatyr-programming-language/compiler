@@ -134,6 +134,25 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.12 — 2026-12-05
+
+- The shared IR now treats a module-global `mut` struct as a place, `addr @G` plus the field offset
+  (#1639; Memory §1.6, Functions §2.3). It is bound whole to an `in out` parameter, a field of it to an
+  `in out` scalar parameter, its fields are read and written in place, and it is read whole as a
+  snapshot. Only a struct global the data emitters lay out one word per field is taken (a struct
+  literal of foldable words, `lower_layout::global_word_struct_cells`, with a WORD-tier struct of scalar
+  fields, narrow ones included); every selector addresses such a global. On x86_64 this fixes #1639's
+  program, where the call wrote elsewhere and the global kept its old value (1 where 42 was due), and
+  the module-global field of #1696 (139). Binding a global with a narrow or nested field to an `in out`
+  parameter stays legacy and still loses the write (#2023). wasm keeps a caller of an `in out` scalar
+  on its legacy path (#1692).
+- A function holding an identity-class `bitcast` (a word-scalar or `ptr(<scalar>)` target, such as
+  `unchecked bitcast(usize, p)`) is now built by the shared IR when a program is compiled, as
+  `alatyr ir` already built it (#1781; Types §4.4, Memory §4.5). Each emit entry rewrites such a node
+  into its operand for the legacy lowerers, and the builder met the operand under the bitcast's type and
+  refused the function, so every backend emitted it through its legacy path. The builder now reads the
+  nodes as written.
+
 ## 0.8.11 — 2026-12-05
 
 - The shared IR now passes a scalar place to an `out` / `in out` parameter by its address, the caller
