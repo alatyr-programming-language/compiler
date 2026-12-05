@@ -777,14 +777,15 @@ IR signature onto registers or wasm params:
   **1022 refusals** in the family `signature: aggregate result wider than two words`. The golden
   `ig_notyet`, which pinned the refusal, moved with it. That family was one label for every reason
   the builder answered "no word count" (#1033), and only one of them was width: `ib_agg_ret` now names
-  each cause as its own `CSigResult*` construct. A struct result is refused as wider than eight words,
-  with no fields, byte-layout, generic, or by the first field the convention cannot take: a fixed array,
-  a sub-word scalar, a brand or alias of a scalar (the field test reads scalar names only), a float, or a
-  type that is no scalar at all (a struct, an enum, a view). Any other result is refused as what it is: a
-  view the builder cannot type, a fixed array (the parser records `[T; N]` by its `[` head), an enum or
-  generic enum instance the register tier cannot lay out, a tuple, a scalar reached only through a type
-  alias, a float, a function type, `Never`, and last a type that names nothing the builder resolves
-  there. Only the label moves: every one of these was refused before, and still is.
+  each cause as its own `CSigResult*` construct. A struct result is refused (since #1813 not for its
+  width: only an enum is still refused as wider than eight words) with no fields, byte-layout, generic,
+  or by the first field the convention cannot take: a fixed array, a sub-word scalar, a brand or alias
+  of a scalar (the field test reads scalar names only), a float, or a type that is no scalar at all (a
+  struct, an enum, a view). Any other result is refused as what it is: a view the builder cannot type, a
+  fixed array (the parser records `[T; N]` by its `[` head), an enum or generic enum instance the
+  register tier cannot lay out, a tuple, a scalar reached only through a type alias, a float, a function
+  type, `Never`, and last a type that names nothing the builder resolves there. Only the label moves:
+  every one of these was refused before, and still is.
   Since IR-41 (#1786) a struct result takes the fields the legacy emitters already return word by word:
   a sub-word scalar or `bool` (the field owns a whole word; before `ret` the builder rewrites each such
   word in canonical form — sign-extended, or zero-extended — because the legacy x86_64 and aarch64
@@ -798,15 +799,18 @@ IR signature onto registers or wasm params:
   while its reader takes a word per field), an enum field that is generic, folded or holds an aggregate
   (`CSigResultEnumField`), an array of arrays or of non-word elements, and the cases above. On x86_64
   the register set is the legacy one, `rax, rdx, rcx, r8, r9, r10, r11`: `sx_agg_ret` / `sx_agg_res`
-  move one to seven words of a struct result and decline at eight, where legacy x86_64 returns through
-  the hidden `%rdi` pointer while aarch64 and riscv64 still return eight words in registers; an enum
-  result keeps its two-word ceiling there. The sret path below is still unbuilt. In `src/` it holds
-  nine functions (`ir::inst0`, `ir::st_mk`, `ib_agarr_place`, `lower::cx_subst`, `sema::lvec_new`,
-  `da_new`, `da_copy`, `da_union_src`, `sema_instruments_take`) and about ten of the 182 remaining
-  `callee result is neither …` call sites; most of the rest call a function with a byte-layout
-  (narrow-tier) struct result, such as the parser's `tok_at` / `cur`;
-- an aggregate result **wider than eight words**, or one the caller asks to receive by address, through a
-  hidden first `ptr` parameter (sret) into a caller frame object;
+  move one to seven words of a struct result, and from eight words on take the sret convention below,
+  where legacy x86_64 returns through the hidden `%rdi` pointer while aarch64 and riscv64 still return
+  eight words in registers; an enum result keeps its two-word ceiling there;
+- a struct result **wider than eight words** (#1813) is built like any other: the IR result is the
+  address of its words, `ret_words` their count, and the call's result lands in a caller frame object.
+  The hidden pointer is the selector's, never an IR parameter, because the targets disagree on where
+  sret starts. x86_64 takes legacy's convention (`fn_returns_sret`, a struct of eight words or more:
+  `sx_sret`): the caller passes the frame object's address in `%rdi` and at most five arguments from
+  `%rsi` on; the callee saves `%rdi` below its frame objects, copies the result's words through it at
+  `ret` and returns it in `%rax`. aarch64 (`x8`, `a64_ret_struct_words`), riscv64 and wasm decline both
+  ends of such a call until their legacy conventions are measured (`w > 8` in `sa_agg_ret` /
+  `sr_agg_ret`, `nb > 64` in `*_agg_res`, `sw_fn`);
 - the callee symbol — module path, overload suffix, generic instance tag — is computed by the builder,
   once, so all four targets name a function the same way (the ASSEMBLE class and the twins'
   first-name-match go away together);
