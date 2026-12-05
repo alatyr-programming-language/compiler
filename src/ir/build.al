@@ -1449,15 +1449,38 @@ ib_bx_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), c : ptr(E
   ## word (#973: `g8(1, 1, S2(k1 = 1, …, k3 = g3(S2(k1 = p15.k3, …), …)))` returned `p15.k3`, a silent
   ## wrong value on aarch64 and riscv64 where x86_64 and the model answer 1). `ib_value_ctx` folds a
   ## literal at `k` and otherwise builds it and coerces, so nothing else about the branch changes.
-  tv0 := ib_value_ctx(bp, a, t, k)?
-  tv := ib_coerce(bp, a, tv0, k, t)?
-  ib_mov(bp, a, res, tv)
+  ##
+  ## A branch may diverge (`else { panic(…) }`): its build answers no value with `term` set and nothing
+  ## refused (`ib_bx_callv`, D2). It assigns nothing, and the region is still closed: returning on the
+  ## missing value left the `if` without its `else`/`end`, which V7 refused in the enclosing sequence
+  ## (`lower::emit_byte_array_return_value`'s `Expr::Num` arm). The value is live only after a branch
+  ## that falls through; when both diverge, so does the `if`, and it answers no value with `term` set.
+  ib_b_set_term(bp, false)
+  if not ib_bx_if_branch(bp, a, t, k, res) { return Option(VRegId).None }
+  tt := ib_b_term(bp)
   ib_plain(bp, a, Op.OpElse)
-  xv0 := ib_value_ctx(bp, a, x, k)?
-  xv := ib_coerce(bp, a, xv0, k, x)?
-  ib_mov(bp, a, res, xv)
+  ib_b_set_term(bp, false)
+  if not ib_bx_if_branch(bp, a, x, k, res) { return Option(VRegId).None }
+  et := ib_b_term(bp)
   ib_plain(bp, a, Op.OpEnd)
+  ib_b_set_term(bp, tt and et)
+  if tt and et { return Option(VRegId).None }
   Option(VRegId).Some(res)
+}
+## One branch of a value `if`: its value moved into `res`, or nothing when it diverges (`term` set, no
+## refusal). Answers false when the branch was refused, so the `if` is too.
+ib_bx_if_branch := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), k : IbKS, res : VRegId) -> bool {
+  vo : Option(VRegId) = ib_value_ctx(bp, a, b, k)
+  match vo {
+    Some(v0) => {
+      co : Option(VRegId) = ib_coerce(bp, a, v0, k, b)
+      match co {
+        Some(v) => { ib_mov(bp, a, res, v); true }
+        None => { false }
+      }
+    }
+    None => { ib_b_term(bp) and not ib_b_failed(bp) }
+  }
 }
 
 ## A value `loop { … break v … }`: the result vreg is assigned at each `break v`.

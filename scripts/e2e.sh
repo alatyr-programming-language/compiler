@@ -10087,6 +10087,10 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
 check_ir_took ir37_ptr_byte_tier whole wk
+## A value `if` with a divergent (`panic`) branch, as a match arm's body, closes its region in the shared
+## IR. The value rides the fixture's `## expect:`; this row asserts the functions are the IR's on x86_64
+## (the parent failed the build: `IR verify V7` in `arm` and `tally`).
+check_ir_took ir_if_divergent_branch seq arm tally main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.

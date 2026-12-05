@@ -4,3 +4,6 @@
   of such a pointee reads it. x86_64 and wasm select such a function from the IR; aarch64 and riscv64
   keep it on their legacy emitters (#1727). A field reached through such a pointer and a `@packed`
   pointee are still not built by the IR. PATCH.
+- The shared IR closes a value `if` whose one branch diverges (`else { panic(…) }`) as a match arm's
+  body; it used to leave the region open, and the IR verifier failed the build with an internal error
+  (`IR verify V7`). PATCH.
