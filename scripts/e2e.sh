@@ -10060,6 +10060,10 @@ check_ir_took ir_enum_inst_cross sum code wrap unwrap flag fcode
 ## fixture's `## expect:` on all four backends, whose other selectors decline the wider-than-eight case.
 check_ir_took ir_sret_mixed mk mk5 bump fwd rd
 check_ir_took ir41_ret_eight_words mk rd
+## #1813: an enum counts its layout size in a `when size(T)` guard and in a tuple's size (Types §6.1/§6.2);
+## both read an enum as 0 bytes before.
+run when_size_enum 42
+run size_tuple_enum 42
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz

@@ -1,8 +1,11 @@
-## Seed-forms row `call_sret_field_return` (#1813, state `seed`): a field read straight off a call whose
+## Seed-forms row `call_sret_field_return` (#2030, state `seed`): a field read straight off a call whose
 ## struct result is eight words or more (legacy x86_64 returns it through the hidden pointer,
-## `fn_returns_sret`), as the value of a `return`, is emitted by the legacy path as the constant 0 and
-## the call is never made, so `pick(42)` answers 0, not 42. The tree builds such a function from the
-## shared IR and answers 42. Due 42. Workaround: src/lower_layout.al:standard_type_byte_size and
+## `fn_returns_sret`), unbound, in any expression position: `return f().x`, `if f().x == k`,
+## `y := f().x`, `f().x + 1`. The legacy emitter makes no call and reads the field as 0. The frozen seed
+## emits all of the compiler through that path, so `pick(42)` below answers 0 under the seed, not 42.
+## The tree answers 42 only because it builds `pick` from the shared IR (#1813). A function the tree
+## still emits through the legacy path gets 0 in the same positions (#2030). So write the bound form
+## everywhere (`r := f() ; r.x`). Due 42. Workaround: src/lower_layout.al:standard_type_byte_size and
 ## :layout_type_size_bytes bind the `enum_layout` result before reading its `size`.
 W := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64, j : u64 }
 wide := fn(x : u64) -> W {
