@@ -482,7 +482,7 @@ how much of the signature mass is still unclassified, and it must stay 0.
 | `CSigResultWide` | an aggregate result whose word count `ib_agg_ret_words` cannot deliver (> 2 words) | `ib_build_one`, the result tier |
 | `CSigParamMode` | a parameter declared with a mode (`in`/`out`/by-ref), scalar or aggregate | both param arms |
 | `CSigParamTaken` | an address-taken aggregate parameter — the callee would hold the caller's memory | the aggregate param arm |
-| `CSigParamLevered` | `@packed`, or the byte tier `@offset`/`@endian` put it in: byte-exact for a LOCAL value only (Q4) | `ib_struct_word_why` |
+| `CSigParamLevered` | `@packed`, or the byte tier `@offset`/`@endian` put it in: byte-exact for a LOCAL value only (Q4); an immutable BYTE-tier parameter is copied into a local since #2000 (`ib_byte_param`) | `ib_struct_word_why` |
 | `CSigParamNestedField` | an array or nested-aggregate field, whose place through a pointer is unproved (Q4) | `ib_struct_word_why` |
 | `CSigParamPadded` | padding the literal would leave undefined, so the caller's words are not the callee's | `ib_struct_word_why` |
 | `CSigParamUnresolved` | the type name resolves to no struct or enum HERE — another module, a generic instance, `Slice(T)`, `str` | `ib_agg_named` → `None` |
