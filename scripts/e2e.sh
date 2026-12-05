@@ -10050,6 +10050,10 @@ run_x86 ir_enum_inst 42
 run_x86 ir_enum_inst_cross 42
 check_ir_took ir_enum_inst sum pass code depth ident
 check_ir_took ir_enum_inst_cross sum code wrap unwrap flag fcode
+## #1994: one-type-parameter generic instances with a built-in scalar type argument and a scalar
+## signature are built by the shared IR and selected under their legacy instance labels
+## (docs/ir.md §7.2 slice 6).
+check_ir_took ir_inst_scalar same__u8 same__i16 add__u32 add__i64 add__u16
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz

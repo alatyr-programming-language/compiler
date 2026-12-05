@@ -198,8 +198,14 @@ report() { # set
 # The census self-test (docs/ir-slice-1.md §8.5): planted programs, expected `#signrec` columns.
 self_test() {
   local fails=0 checks=0
+  # `lt` spells T in its body, so the shared IR leaves the instance to the legacy emitter whose
+  # records this census reads (docs/ir.md §7.2 slice 6, `CInstSpell`); without the local, `lt` is
+  # IR-built and writes no `#signrec` row.
   cat > "$W/st_inst.al" <<'AL'
-lt := fn(T : type, a : T, b : T) -> bool { return a < b }
+lt := fn(T : type, a : T, b : T) -> bool {
+  c : T = b
+  return a < c
+}
 main := fn() -> u64 {
   x : i64 = 0 - 1
   y : u64 = 1
