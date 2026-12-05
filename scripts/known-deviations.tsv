@@ -242,7 +242,6 @@ aarch64	test/issue1181_nested_for_slice_len.al	run/133	#1187
 aarch64	test/issue1181_slice_elem_for.al	run/133	#1187
 aarch64	test/issue1182_annotated_view_local.al	run/133	#1187
 aarch64	test/issue1182_for_array_param_agg.al	run/133	#1201
-aarch64	test/issue1209_deref_bitcast_field_inline.al	run/133	#1188
 aarch64	test/issue1209_deref_bitcast_ptr_fields.al	run/133	#1188
 aarch64	test/issue1209_deref_bitcast_struct.al	run/133	#1188
 aarch64	test/issue1212_alias_vec_get.al	run/133	#577
@@ -306,7 +305,6 @@ aarch64	test/issue1809_deref_whole_array.al	compile/1	#1811
 aarch64	test/issue1810_instance_spelling.al	run/133	#1193
 aarch64	test/issue1822_alloc_enclosing_param.al	run/133	#1990
 aarch64	test/issue1822_binding_controls.al	run/133	#1199
-aarch64	test/issue1827_deref_deref_field.al	run/133	#1188
 aarch64	test/issue1827_ptr_local_named_type.al	run/133	#1188
 aarch64	test/issue1828_deref_inferred_array.al	compile/1	#1811
 aarch64	test/issue1859_comment_before_colon_deref.al	compile/1	#1811
@@ -1000,7 +998,6 @@ riscv64	test/issue1181_nested_for_slice_len.al	run/133	#1187
 riscv64	test/issue1181_slice_elem_for.al	run/133	#1187
 riscv64	test/issue1182_annotated_view_local.al	run/133	#1187
 riscv64	test/issue1182_for_array_param_agg.al	run/133	#1201
-riscv64	test/issue1209_deref_bitcast_field_inline.al	run/133	#1188
 riscv64	test/issue1209_deref_bitcast_ptr_fields.al	run/133	#1188
 riscv64	test/issue1209_deref_bitcast_struct.al	run/133	#1188
 riscv64	test/issue1212_alias_vec_get.al	run/133	#577
@@ -1065,7 +1062,6 @@ riscv64	test/issue1809_deref_whole_array.al	compile/1	#1811
 riscv64	test/issue1810_instance_spelling.al	run/133	#1193
 riscv64	test/issue1822_alloc_enclosing_param.al	run/133	#1990
 riscv64	test/issue1822_binding_controls.al	run/133	#1199
-riscv64	test/issue1827_deref_deref_field.al	run/133	#1188
 riscv64	test/issue1827_ptr_local_named_type.al	run/133	#1188
 riscv64	test/issue1828_deref_inferred_array.al	compile/1	#1811
 riscv64	test/issue1859_comment_before_colon_deref.al	compile/1	#1811
@@ -1760,9 +1756,6 @@ wasm	test/issue1181_nested_for_slice_len.al	run/134	#1187
 wasm	test/issue1181_slice_elem_for.al	run/134	#1187
 wasm	test/issue1182_annotated_view_local.al	run/134	#1288
 wasm	test/issue1182_for_array_param_agg.al	run/134	#1201
-wasm	test/issue1209_deref_bitcast_field_inline.al	run/134	#1188
-wasm	test/issue1209_deref_bitcast_ptr_fields.al	run/134	#1188
-wasm	test/issue1209_deref_bitcast_struct.al	run/134	#1188
 wasm	test/issue1212_alias_vec_get.al	run/134	#1190
 wasm	test/issue1212_alias_vec_get_direct_reject.al	run/134	#1190
 wasm	test/issue1212_option_deref_struct.al	run/134	#1188
@@ -1827,7 +1820,6 @@ wasm	test/issue1809_deref_whole_array.al	compile/1	#1811
 wasm	test/issue1810_instance_spelling.al	run/134	#1193
 wasm	test/issue1822_alloc_enclosing_param.al	run/134	#1990
 wasm	test/issue1822_binding_controls.al	run/134	#1186
-wasm	test/issue1827_deref_deref_field.al	run/134	#1188
 wasm	test/issue1827_ptr_local_named_type.al	run/134	#1188
 wasm	test/issue1828_deref_inferred_array.al	compile/1	#1811
 wasm	test/issue1859_comment_before_colon_deref.al	compile/1	#1811

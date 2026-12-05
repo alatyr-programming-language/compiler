@@ -1145,8 +1145,98 @@ pub bitcast_identity_has := fn(p : ptr(Expr), s : usize, n : usize) -> bool {
   false
 }
 
-## Forget every entry. Called wherever the driver rewinds the AST arena for a re-parse.
-pub bitcast_identity_reset := fn() { BCI_LEN = 0 }
+## Forget every entry, recorded or erased. Called wherever the driver rewinds the AST arena for a
+## re-parse.
+pub bitcast_identity_reset := fn() {
+  BCI_LEN = 0
+  BCE_LEN = 0
+}
+
+## The ERASED set (#1781): every node `bitcast_identity_erase` rewrote, four words each (node address,
+## operand address, target start, target length). The shared IR builder must read the tree `sema` typed:
+## sema keys the node's type by its address and records the bitcast's TARGET there, so the operand's
+## copy found at that address is a value whose own vreg disagrees with its record (`sema-gap disagree`),
+## and the emit path refused every function holding one while `alatyr ir`, which never erases, built it.
+## So `ir::select_input` puts the nodes back for the build (`bitcast_identity_unerase`) and rewrites them
+## again after it (`bitcast_identity_reerase`); every legacy lowerer still reads only the erased tree
+## (#529). A control label the erasure copied onto a node stays on it while it is put back: the builder
+## asks a label of a loop only, never of a `Bitcast`.
+mut BCE_BASE : rt::WTab = rt::WTab(0)
+mut BCE_LEN : usize = 0
+mut BCE_CAP : rt::Words = rt::Words(0)
+
+## Note that the node at `k` was rewritten into a copy of the operand at `op`, target `[s, s+n)`.
+bce_note := fn(k : usize, op : usize, s : usize, n : usize) {
+  mut bb := BCE_BASE
+  mut bc := BCE_CAP
+  rt::wtab_reserve(bb, bc, rt::wtab_words(BCE_LEN, 4), rt::wtab_words(BCE_LEN + 1, 4))
+  BCE_BASE = bb
+  BCE_CAP = bc
+  rt::wtab_set(BCE_BASE, rt::wtab_at(BCE_LEN, 4, 0), k)
+  rt::wtab_set(BCE_BASE, rt::wtab_at(BCE_LEN, 4, 1), op)
+  rt::wtab_set(BCE_BASE, rt::wtab_at(BCE_LEN, 4, 2), s)
+  rt::wtab_set(BCE_BASE, rt::wtab_at(BCE_LEN, 4, 3), n)
+  BCE_LEN = BCE_LEN + 1
+}
+## Word `w` of the 64-byte node slot at address `k` (`parser::newnode` allocates every `Expr` in one).
+bci_slot_word := fn(k : usize, w : usize) -> ptr(mut usize) {
+  ## unchecked-ok: `k` is the address of a live 64-byte `Expr` slot of the arena being lowered.
+  unchecked bitcast(ptr(mut usize), k + w * 8)
+}
+## Copy the whole slot at `from` over the slot at `to`, word by word (the erasure's own form, #790).
+bci_copy_slot := fn(to : usize, from : usize) {
+  mut w : usize = 0
+  while w < 8 {
+    deref(bci_slot_word(to, w)) = deref(bci_slot_word(from, w))
+    w = w + 1
+  }
+}
+## Whether the slots at `x` and `y` hold the same eight words.
+bci_same_slot := fn(x : usize, y : usize) -> bool {
+  mut w : usize = 0
+  while w < 8 {
+    if deref(bci_slot_word(x, w)) != deref(bci_slot_word(y, w)) { return false }
+    w = w + 1
+  }
+  true
+}
+## Put every erased node back as the `Bitcast` it was, last erased first: an outer node of
+## `bitcast(A, bitcast(B, v))` is a copy of its inner node only while that one is still erased. A node
+## that no longer holds its operand's copy (rewritten since) is left alone, and the builder refuses it as
+## before.
+pub bitcast_identity_unerase := fn() {
+  mut i := BCE_LEN
+  while i > 0 {
+    i = i - 1
+    k := rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 0))
+    op := rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 1))
+    if bci_same_slot(k, op) {
+      ## unchecked-ok: `k` and `op` are the addresses of the live `Expr` nodes the erasure noted.
+      np := unchecked bitcast(ptr(mut Expr), k)
+      ## unchecked-ok: as above.
+      ip := unchecked bitcast(ptr(Expr), op)
+      deref(np) = Expr.Bitcast(ip, rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 2)), rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 3)))
+    }
+  }
+}
+## Rewrite again, first erased first, every noted node that is the `Bitcast` `bitcast_identity_unerase`
+## put back (its operand and target unchanged).
+pub bitcast_identity_reerase := fn() {
+  mut i : usize = 0
+  while i < BCE_LEN {
+    k := rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 0))
+    op := rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 1))
+    ## unchecked-ok: `k` is the address of a live `Expr` node the erasure noted.
+    np := unchecked bitcast(ptr(Expr), k)
+    oo : Option(ptr(Expr)) = bci_operand(np, rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 2)), rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 3)))
+    match oo {
+      ## unchecked-ok: the operand's address is compared with the noted one, never dereferenced here.
+      Some(q) => { if unchecked bitcast(usize, q) == op { bci_copy_slot(k, op) } }
+      None => {}
+    }
+    i = i + 1
+  }
+}
 
 ## ── UNARY-NEGATION ZERO SET (#1154) ─────────────────────────────────────────────────────────────────
 ## The parser builds unary `-x` as `Bin(17, Num(0, 0, 0), x)`, the same AST shape as a WRITTEN `0 - x`.
@@ -1203,13 +1293,13 @@ pub neg_zero_is := fn(p : ptr(Expr)) -> bool {
 ## Forget every entry. Called wherever the driver rewinds the AST arena for a re-parse.
 pub neg_zero_reset := fn() { NEGZ_N = 0 }
 
-## The operand of the `Bitcast` node at `p` whose target span is exactly `[s, s+n)`, else null.
+## The operand of the `Bitcast` node at `p` whose target span is exactly `[s, s+n)`, if `p` is one.
 ## A standalone single-match helper: a `match deref(e)` in its own fn dispatches reliably under the
 ## seed, unlike an arm added to a big payload match.
-bci_operand := fn(p : ptr(Expr), s : usize, n : usize) -> ptr(Expr) {
-  mut r := unchecked bitcast(ptr(Expr), 0)
+bci_operand := fn(p : ptr(Expr), s : usize, n : usize) -> Option(ptr(Expr)) {
+  mut r : Option(ptr(Expr)) = Option(ptr(Expr)).None
   match deref(p) {
-    Expr::Bitcast(inner, ts, tl) => { if ts == s and tl == n { r = inner } }
+    Expr::Bitcast(inner, ts, tl) => { if ts == s and tl == n { r = Option(ptr(Expr)).Some(inner) } }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
       | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
@@ -1219,30 +1309,34 @@ bci_operand := fn(p : ptr(Expr), s : usize, n : usize) -> ptr(Expr) {
 }
 
 ## Rewrite every recorded identity-class node inside `[lo, hi)` into a copy of its operand, in
-## creation order, then forget the table. Idempotent: a second call finds nothing to do.
+## creation order, note it in the erased set, then forget the table. Idempotent: a second call finds
+## nothing to do.
 pub bitcast_identity_erase := fn(lo : usize, hi : usize) {
   mut i : usize = 0
   while i < BCI_LEN {
     k := rt::wtab_get(BCI_BASE, rt::wtab_at(i, 3, 0))
     if k >= lo and k < hi {
       np := unchecked bitcast(ptr(mut Expr), k)
-      inner := bci_operand(np, rt::wtab_get(BCI_BASE, rt::wtab_at(i, 3, 1)), rt::wtab_get(BCI_BASE, rt::wtab_at(i, 3, 2)))
-      if unchecked bitcast(usize, inner) != 0 {
-        ## Copy the operand's whole 64-byte node slot word by word (`parser::newnode` allocates every
-        ## `Expr` in a 64-byte slot). A whole-enum `deref(np) = deref(inner)` is what this means, but the
-        ## compiler did not copy an enum through two derefs at all — neither the tag nor the payload
-        ## (#790; measured, the copy left a `Var` whose name span pointed nowhere, and the x86 lowerer
-        ## faulted hashing it). The tree is fixed and seed 0.2.7 handles it (its registry row retired),
-        ## so this word-by-word copy may become `deref(np) = deref(inner)` in a change of its own.
-        mut w : usize = 0
-        while w < 8 {
-          dw := unchecked bitcast(ptr(mut usize), k + w * 8)
-          sw := unchecked bitcast(ptr(usize), unchecked bitcast(usize, inner) + w * 8)
-          deref(dw) = deref(sw)
-          w = w + 1
+      ts := rt::wtab_get(BCI_BASE, rt::wtab_at(i, 3, 1))
+      tl := rt::wtab_get(BCI_BASE, rt::wtab_at(i, 3, 2))
+      io : Option(ptr(Expr)) = bci_operand(np, ts, tl)
+      match io {
+        Some(inner) => {
+          ## Copy the operand's whole 64-byte node slot word by word (`parser::newnode` allocates every
+          ## `Expr` in a 64-byte slot). A whole-enum `deref(np) = deref(inner)` is what this means, but
+          ## the compiler did not copy an enum through two derefs at all — neither the tag nor the
+          ## payload (#790; measured, the copy left a `Var` whose name span pointed nowhere, and the x86
+          ## lowerer faulted hashing it). The tree is fixed and seed 0.2.7 handles it (its registry row
+          ## retired), so this word-by-word copy may become `deref(np) = deref(inner)` in a change of
+          ## its own.
+          ## unchecked-ok: the operand's address keys the erased set and names the slot to copy.
+          op := unchecked bitcast(usize, inner)
+          bci_copy_slot(k, op)
+          bce_note(k, op, ts, tl)
+          ls := expr_label_span(inner)
+          if ls.n != 0 { expr_label_mark(np, ls.s, ls.n) }
         }
-        ls := expr_label_span(inner)
-        if ls.n != 0 { expr_label_mark(np, ls.s, ls.n) }
+        None => {}
       }
     }
     i = i + 1
