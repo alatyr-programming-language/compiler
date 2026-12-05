@@ -596,7 +596,8 @@ sw_mem := fn(in out sb : rt::StrBuf, x : SwX, ip : ptr(mut ir::IrInst), copy : b
 ## — copied into the frame object that receives it.
 sw_agg_res := fn(in out sb : rt::StrBuf, x : SwX, ip : ptr(mut ir::IrInst)) -> bool {
   nb := ir::frame_bytes(x.f, usize(ir::i_dv(ip)))
-  if nb == 0 or nb > 512 or nb % 8 != 0 { return false }
+  ## #1813: a result of more than eight words is declined (`sw_fn`'s note).
+  if nb == 0 or nb > 64 or nb % 8 != 0 { return false }
   sw_set(sb, x.s0)
   mut o : usize = 0
   while o < nb {
@@ -815,6 +816,9 @@ sw_fn := fn(in out sb : rt::StrBuf, x : SwX, d : Decl, in out a : rt::Arena) -> 
   ## #1962: a scalar `out` / `in out` parameter is the caller's address in the IR, while the legacy wasm
   ## caller passes its value and has no scalar place to pass (#1692): such a function stays legacy here.
   if ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_agg_field(x.f) or ir::fn_place_scalar(x.f) { return false }
+  ## #1813: the builder builds a struct result of more than eight words; how legacy wasm returns one is
+  ## not measured yet, so such a function, and every call to one (`sw_agg_res`), stays legacy here.
+  if ir::fn_ret_words(x.f) > 8 { return false }
   ## Slice 3w: frame objects live on the shadow stack in linear memory (`docs/ir.md` §6), laid out from
   ## `fp`, the value of the module's `$__sp` at entry. This first step does not pop the frame on return:
   ## the legacy emitter bump-allocates the same way and never reclaims, and a legacy callee may hand back

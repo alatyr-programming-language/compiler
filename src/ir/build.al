@@ -8306,12 +8306,13 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
       None => { break }
     }
   }
-  ## The ceiling is the register-return set: aarch64 x0..x7 and riscv64 a0..a7, which is what
-  ## `sa_agg_ret` / `sr_agg_ret` emit (their `if w == 0 or w > 8` is the same bound). Widened
-  ## from two words by owner decision on #1026; `ig_notyet`'s golden moved with it. x86_64's legacy
-  ## register set holds seven (`fn_returns_struct`), and its selector takes no more (`sx_agg_ret`).
+  ## No ceiling on the words (#1813): the IR result is the address of the words and `ret_words` their
+  ## count, whatever their number, and each selector maps it onto its target's convention or declines.
+  ## The register-return set is aarch64 x0..x7 and riscv64 a0..a7 (`sa_agg_ret` / `sr_agg_ret`: `if
+  ## w == 0 or w > 8`), whose selectors decline a wider struct until its sret convention is measured;
+  ## x86_64's legacy register set holds seven (`fn_returns_struct`, `sx_agg_ret`), and from eight words
+  ## its selector takes legacy's hidden-pointer convention (`sx_sret`). An enum keeps its ceiling above.
   if nf == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
-  if cw > 8 { return IbAggRet.ArNo(Construct.CSigResultWide) }
   if lower_layout::struct_words(decls, src, s, n, a) != cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   IbAggRet.ArWords(cw)

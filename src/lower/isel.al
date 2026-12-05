@@ -39,8 +39,10 @@
 ## (the location of a trap that carries none), the region stack (opener instruction indices), and the
 ## frame objects: their placement (`ir::frame_place` from 0: one offset per object, then the end) and
 ## `ftop`, the bytes the frame reserves below %rbp (the vreg slots and then the objects, each rounded
-## to 16) — object `k` lives at `-ftop + off_k(%rbp)`.
-SxX := struct { f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf), ftop : i64 }
+## to 16) — object `k` lives at `-ftop + off_k(%rbp)`. `sret` (#1813) is the frame offset of the slot
+## that holds the hidden result pointer of a function legacy returns through it (`fn_returns_sret`):
+## `-(ftop + 8)(%rbp)`, in sixteen bytes reserved below the objects; none for any other function.
+SxX := struct { f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf), ftop : i64, sret : Option(i64) }
 
 ## The number of the next function this selector emits, for its `.Lxir<n>_<k>` labels.
 mut SX_FN : usize = 0
@@ -622,9 +624,9 @@ sx_retreg := fn(k : usize) -> str {
   if k == 5 { return "%r10" }
   "%r11"
 }
-## The most words an aggregate result crosses in: two for an enum or a view (the convention this
-## selector has always taken), seven for a struct (IR-41, #1786: legacy `fn_returns_struct`; an eight-word
-## struct is legacy's sret, which this selector does not take). `rs`/`rn` is the result's type span.
+## The most words an aggregate result crosses in registers: two for an enum or a view (the convention
+## this selector has always taken), seven for a struct (IR-41, #1786: legacy `fn_returns_struct`; a struct
+## of eight words or more is legacy's sret, `sx_sret_res` / `sx_sret_ret`). `rs`/`rn` is the result's type span.
 sx_agg_max_words := fn(x : SxX, rs : usize, rn : usize) -> usize {
   if rn != 0 and struct_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
   2
@@ -671,7 +673,47 @@ sx_agg_ret := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), d : 
   }
   true
 }
-sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+## #1813: legacy x86_64's sret convention, for a struct result of eight words or more
+## (`fn_returns_sret`, the one place that decides it on both sides of a call). The caller passes the
+## address of word 0 of the receiving object in %rdi and the arguments from %rsi on, five at most
+## (`emit_call_args`: `sc_shift`, `reg_cap`); the callee saves %rdi, writes word `k` at `8k` through it
+## (`emit_struct_to_sret`) and returns the pointer in %rax, which no caller reads.
+sx_sret := fn(x : SxX, d : Decl, a : rt::Arena) -> bool { fn_returns_sret(d, x.decls, x.src, a) }
+## The argument register of argument `j` of a call, one register later when the hidden result pointer
+## takes %rdi (`h`).
+sx_argreg_h := fn(j : usize, h : bool) -> Option(SxR) {
+  if h { return sx_argreg(j + 1) }
+  sx_argreg(j)
+}
+## #1813: the receiving side of an sret call — the address of the frame object that receives the result,
+## into %rdi, after the arguments are in their registers. The object holds exactly the words the callee
+## writes (`struct_words`), or the call is declined.
+sx_sret_res := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), cd : Decl, a : rt::Arena) -> bool {
+  if not ir::opndk_is_frame(ir::i_dk(ip)) { return false }
+  nb := ir::frame_bytes(x.f, usize(ir::i_dv(ip)))
+  if nb != 8 * struct_words(x.decls, x.src, cd.ret_ts, cd.ret_tl, a) { return false }
+  sx_base(sb, x, SxR.XrDi, ir::i_dk(ip), ir::i_dv(ip))
+}
+## #1813: `ret %p` of a function legacy returns through the hidden pointer — its `w` words, read through
+## `%p`, written at `8k` through the pointer saved at entry, which then goes back in %rax.
+sx_sret_ret := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), so : i64) -> bool {
+  w := ir::fn_ret_words(x.f)
+  if w == 0 { return false }
+  if not sx_base(sb, x, SxR.XrSi, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  sx_put(sb, "  movq "); sx_int(sb, so); sx_put(sb, "(%rbp), %rdi\n")
+  mut k : usize = 0
+  while k < w {
+    sx_put(sb, "  movq ")
+    if k != 0 { sx_int(sb, i64(k * 8)) }
+    sx_put(sb, "(%rsi), %rcx\n  movq %rcx, ")
+    if k != 0 { sx_int(sb, i64(k * 8)) }
+    sx_put(sb, "(%rdi)\n")
+    k = k + 1
+  }
+  sx_put(sb, "  movq %rdi, %rax\n")
+  true
+}
+sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt::Arena) -> bool {
   n := ir::i_n(ip)
   if n > SX_MAX_ARGS { return false }
   cio : Option(u64) = sx_sym_di(x, ip)
@@ -697,17 +739,23 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
       nvw := not inst and ir::sig_has_narrow_view(x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
+      ## #1813: an instance's `-> T` result is not a plain struct to `fn_returns_sret` (#1324), so it
+      ## keeps the register ceiling below.
+      srt := not inst and sx_sret(x, cd, a)
       mut j : usize = 0
       while j < n {
         av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
-        ro : Option(SxR) = sx_argreg(j)
+        ro : Option(SxR) = sx_argreg_h(j, srt)
         match ro { Some(r) => { sx_ldv(sb, r, av) }; None => { return false } }
         j = j + 1
       }
+      if srt { if not sx_sret_res(sb, x, ip, cd, a) { return false } }
       sx_put(sb, "  call ")
       if inst { emit_generic_label(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) }
       else if nvw { sx_nv_label(sb, x.src, cd) } else { emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len) }
       sx_put(sb, "\n")
+      ## #1813: the callee wrote an sret result into the frame object already.
+      if srt { return true }
       ## Slice 3d: an aggregate result arrives in %rax, %rdx, … — x86_64's legacy convention for a
       ## struct of up to seven words (IR-41) — and is stored into its frame object.
       if ir::opndk_is_frame(ir::i_dk(ip)) { return sx_agg_res(sb, x, ip, cd) }
@@ -882,7 +930,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     OpZero => { sx_mem(sb, x, ip, false) }
     OpGep => { sx_gep(sb, ip) }
     OpBound => { sx_bound(sb, x, ip) }
-    OpCall => { sx_call(sb, x, ip) }
+    OpCall => { sx_call(sb, x, ip, a) }
     OpBlock | OpUnch => { sx_stk_push(x, a, SxAt(i)); true }
     OpLoop => { sx_stk_push(x, a, SxAt(i)); sx_def_lbl(sb, x, SxAt(i)); true }
     OpIf => {
@@ -911,8 +959,15 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     OpBrIf => { sx_br(sb, x, ip, true) }
     OpRet => {
       ## Slice 3d: an aggregate result's words go to the result registers instead of a value.
+      ## #1813: or through the hidden result pointer, when the function has one.
       agg := ir::fn_ret_words(x.f) > 0
-      if agg { if not sx_agg_ret(sb, x, ip, d) { return false } }
+      if agg {
+        sro : Option(i64) = x.sret
+        match sro {
+          Some(so) => { if not sx_sret_ret(sb, x, ip, so) { return false } }
+          None => { if not sx_agg_ret(sb, x, ip, d) { return false } }
+        }
+      }
       if not agg {
         match ir::i_ak(ip) {
           OkVReg => { sx_ldv(sb, SxR.XrAx, sx_slot(usize(ir::i_av(ip)))) }
@@ -951,7 +1006,10 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, nvc
   np := ir::fn_nparams(x.f)
   if np > SX_MAX_ARGS or not sx_plain_label(x, d) { return false }
   if sx_is_entry(x.src, d) { return false }
-  frame := x.ftop
+  ## #1813: sixteen bytes below the objects for the hidden result pointer's slot (`SxX.sret`).
+  mut frame := x.ftop
+  sro : Option(i64) = x.sret
+  match sro { Some(so) => { frame = x.ftop + 16 }; None => {} }
   sx_put(sb, "# ir: selected from the shared IR\n")
   if nvc {
     if mangled_symbol_is_global(x.src, d) {
@@ -978,9 +1036,18 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, nvc
   }
   sx_put(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n")
   if frame != 0 { sx_put(sb, "  subq $"); sx_int(sb, frame); sx_put(sb, ", %rsp\n") }
+  ## #1813: the hidden result pointer arrives in %rdi and the parameters from %rsi on (`sx_sret`).
+  mut srt := false
+  match sro {
+    Some(so) => {
+      srt = true
+      sx_put(sb, "  movq %rdi, "); sx_int(sb, so); sx_put(sb, "(%rbp)\n")
+    }
+    None => {}
+  }
   mut pi : usize = 0
   while pi < np {
-    ro : Option(SxR) = sx_argreg(pi)
+    ro : Option(SxR) = sx_argreg_h(pi, srt)
     match ro { Some(r) => { sx_stv(sb, r, sx_slot(pi)) }; None => { return false } }
     pi = pi + 1
   }
@@ -1218,7 +1285,10 @@ sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr
       if vb % 16 != 0 { vb = vb + 8 }
       mut ob : i64 = i64(ir::wb_get(fo, ir::wb_len(fo) - 1))
       if ob % 16 != 0 { ob = ob + (16 - ob % 16) }
-      x := SxX(f = f, p = p, src = src, decls = decls, fid = SX_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo, ftop = vb + ob)
+      ## #1813: a struct result legacy returns through the hidden pointer (`sx_sret`).
+      mut so : Option(i64) = Option(i64).None
+      if ir::fn_ret_words(f) > 0 and fn_returns_sret(d, decls, src, ia) { so = Option(i64).Some(0 - (vb + ob + 8)) }
+      x := SxX(f = f, p = p, src = src, decls = decls, fid = SX_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo, ftop = vb + ob, sret = so)
       mark := sb.len
       if sx_fn(sb, x, d, ia, nvc) {
         SX_FN = SX_FN + 1
