@@ -262,6 +262,10 @@ Stacked on `c67cfa8`.
   and a slice `xs[a..b]` are refused, an array is never returned (`signature`), a nested array or an
   aggregate element is refused, `for x in xs` (the iterable `for`) is refused. So the IR's layout of an
   array local is internal to one function, as 3a's struct locals are.
+  *Later (#1995):* `ptr(xs)` of a whole array local is built when its element is 1 or 8 bytes wide
+  (`ib_arr_addr_agreed`). A legacy reader meets the pointee only through a whole `deref(p)` copy
+  (#1809) or a raw pointer, and both read those two strides as Types §6.4 places them. The legacy copy
+  of a 2- or 4-byte element is refused (#1559), so `ptr(xs)` of such an array stays refused.
 - **Outside**: global arrays beyond §7.1, slices and `str` as two-word aggregates (next PR), arrays of
   structs, nested arrays, `size(xs)`/`align(xs)` of an array.
 
