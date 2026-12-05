@@ -1,7 +1,7 @@
 ## Issue #1762 — scope cases that must stay accepted (reviews of #2007): char literals `'{'`/`'"'` and
-## `#` comments in a closed block, a `for` variable of the same name, a lambda parameter and a lambda-body
-## local of the same name, and calls `h(0)` / `j(0)` through locals holding lambdas (a function value is
-## one scalar word to the type records, so a check by kind alone takes it for a value). Accept-only: running this shape segfaults on the parent too (#2008's class).
+## `#` comments in a closed block that shadows `pick`, and a `for` variable of the same name. The lambda
+## cases are in issue1762_lambda_scope_ok.al: a block-local shadow and a lambda in one function crash at
+## run on the parent too (#2008).
 pick := fn(x : u64) -> u64 { x + 1 }
 main := fn() -> u64 {
   mut c : u64 = 1
@@ -12,12 +12,13 @@ main := fn() -> u64 {
     # open { and don't say "hi
     c = pick - 4
   }
-  for pick in 0..2 { w := pick }
-  h := fn(pick : u64) -> u64 { pick + 1 }
-  j := fn(y : u64) -> u64 {
-    pick : u64 = 1
-    y + pick
-  }
-  pick(38) + c + h(0) + j(0)
+  pick(38) + c + looped()
 }
-## expect: accept
+## A `for` variable named `pick`, in a function of its own: beside the block-local `pick` above, the
+## legacy x86 emitter crashes at run (#2008's class).
+looped := fn() -> u64 {
+  mut s : u64 = 0
+  for pick in 0..3 { s += u64(pick) }
+  pick(0) + s - 2
+}
+## expect: run 42
