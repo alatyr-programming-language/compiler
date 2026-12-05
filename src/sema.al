@@ -9823,9 +9823,10 @@ sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s 
   if not found or SEMA_FN_BODY == 0 { return false }
   if idx < SEMA_FN_ARITY { return true }
   dns := lvec_at(locals, idx).ns
-  ## A lambda's parameters and body locals are recorded at their enclosing binding's offset, not at
-  ## their own name: a record whose offset does not spell the name is not judged.
-  if dns >= s or not streq(src, dns, n, s, n) { return false }
+  ## A lambda's parameters and body locals carry no name offset (0), and 0 is also what
+  ## `sema_stmt_bind_ns` answers for a statement that binds nothing: such a record is not judged, nor
+  ## one whose offset does not spell the name.
+  if dns == 0 or dns >= s or not streq(src, dns, n, s, n) { return false }
   mut h := SEMA_FN_BODY
   while h != 0 {
     if sema_stmt_bind_ns(h) == dns { return true }
