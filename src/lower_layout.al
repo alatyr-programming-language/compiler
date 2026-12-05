@@ -2302,7 +2302,11 @@ pub standard_type_byte_size := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usiz
       if layout_kind_is_byte(layout_kind(decls, src, ts, tl, a)) { return standard_struct_bytes(decls, src, ts, tl, a) }
       return struct_words(decls, src, ts, tl, a) * 8
     }
-    if enum_decl_of(decls, src, ts, tl) >= 0 { return enum_layout(decls, src, ts, tl, a).size }
+    if enum_decl_of(decls, src, ts, tl) >= 0 {
+      ## seed form `call_sret_field_return` (scripts/seed_forms.tsv, #1813): the result is bound first.
+      el := enum_layout(decls, src, ts, tl, a)
+      return el.size
+    }
     if str_at((src + ts), tl) == "str" { return 16 }
   }
   scalar_byte_size(src, ts, tl)
@@ -2411,7 +2415,11 @@ pub layout_type_size_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize
     return bytes
   }
   if is_union_decl(decls, src, ts, tl) { return union_words(decls, src, ts, tl, a) * 8 }
-  if enum_decl_of(decls, src, sbn.s, sbn.n) >= 0 { return enum_layout(decls, src, ts, tl, a).size }
+  if enum_decl_of(decls, src, sbn.s, sbn.n) >= 0 {
+    ## seed form `call_sret_field_return` (scripts/seed_forms.tsv, #1813): the result is bound first.
+    el := enum_layout(decls, src, ts, tl, a)
+    return el.size
+  }
   type_byte_size(src, ts, tl)
 }
 
