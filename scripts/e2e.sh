@@ -10050,6 +10050,11 @@ run_x86 ir_enum_inst 42
 run_x86 ir_enum_inst_cross 42
 check_ir_took ir_enum_inst sum pass code depth ident
 check_ir_took ir_enum_inst_cross sum code wrap unwrap flag fcode
+## #1813: a struct result of eight words or more crosses between IR-built and legacy functions on x86_64
+## through legacy's hidden result pointer (`sx_sret`), in each direction; the values ride each
+## fixture's `## expect:` on all four backends, whose other selectors decline the wider-than-eight case.
+check_ir_took ir_sret_mixed mk mk5 bump fwd rd
+check_ir_took ir41_ret_eight_words mk rd
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
