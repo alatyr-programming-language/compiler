@@ -2496,6 +2496,36 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.9 -> 0.8.10, Patch: three feature PRs with additive IR paths, no breaking change.
 # The specification pin (spec 1.12.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.10 -> 0.8.11   promoted 2026-12-05   seed/alatyr := Stage2
+#
+# WHY: #1996 (PR #2011): the shared IR passes a scalar place to an `out` / `in out` parameter by its
+# address (Functions §2.1, §2.3, §4.1), so callers it refused with ECallArgMode are now built and
+# selected from it; the 0.8.10 seed could not reproduce that emission (gate run 47409968958 on f4b5c71:
+# fixpoint-only red, full_fp DIFFER seed=2218533 gas1=2223477).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 1387 hunks, 14144 added, 9200 removed. One sentence:
+# 26 src functions that pass a scalar place (a local, or an `in out` parameter passed on) to an
+# `out` / `in out` parameter are now selected from the shared IR on x86_64 instead of the legacy emitter
+# (3274 -> 3300 `# ir: selected from the shared IR` markers; IR frame stores/loads and .Lxir labels
+# replace legacy push/pop and .L labels); no function was added or removed, and every other function
+# body is byte-identical.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2223477 lines.
+# GAS SHA-256 (Stage2): 44560b2e9f03ee3ac1a0c22f42cab1e5028b93647fdae143ff42494fc5d1e78c.
+# Stage2 == Stage3 BINARY SHA-256:
+# 0e5ac08b9e05419545799040471a5d98c9c91742f13c8d51f847378e09e8ab68 (9783224 B).
+# All three answer `alatyr 0.8.11, spec 1.14.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.10) SHA-256:
+# 236747f42485cd752a6f83d10be19cd0e7469186273f75fe55be5369789d2e07.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2223477 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.10 -> 0.8.11, PATCH: an additive IR path that also fixes #1696's x86_64 crash; no new surface for the user.
+# The specification pin moved 1.12.0 -> 1.14.0 in its own commit d205e80b (PR #1989) before this promotion: the 0.8.10 seed answers spec 1.12.0, the 0.8.11 seed spec 1.14.0. It did not move here.
 ```
 
 # ---------------------------------------------------------------------------------------------
