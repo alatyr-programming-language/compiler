@@ -4513,10 +4513,12 @@ pub sign_row := fn(who : str, op : u8, l : ptr(Expr), r : ptr(Expr), src : ptr(u
 ## For every function DEFINITION the x86_64 backend emits, one row saying which path emitted it and why,
 ## and one trailer per program emission:
 ##   #x86fn <path> <cause> <file>:<line>:<col> <module>::<name>[<T1>;<T2>;<T3>]
-##   #x86fn-end rows=<n> lost=<n> legacy=<n>
+##   #x86fn-end rows=<n> lost=<n> legacy=<n> unpaired=<n>
 ## `legacy` counts the entries into `emit_fn` itself (#2013, `x86fn_legacy_entry`), whatever its caller
 ## wrote, so the census can require it to equal the `legacy` rows: a caller that writes no row (an
-## alias, a second call on a line, a caller in another module) makes the two disagree.
+## alias, a second call on a line, a caller in another module) makes the two disagree. `unpaired` counts
+## the `legacy` rows not followed by an entry and the entries not preceded by one, so the census can
+## require it to be 0: an extra row and a rowless call cannot cancel out in the totals.
 ## `<path>` is `ir` (the shared-IR selector, `src/lower/isel.al`) or `legacy` (`emit_fn`); the causes are
 ## named by `isel::x86fn_cause_name`; the bracket is a generic instance's type arguments. The channel is
 ## file descriptor 96, the convention of the #299, #529 and §3.8.5 instruments (fds 99, 98, 97): it is
@@ -4527,6 +4529,10 @@ mut X86FN_OPEN : bool = false
 mut X86FN_ROWS : usize = 0
 mut X86FN_LOST : usize = 0
 mut X86FN_LEGACY : usize = 0
+## Pairing: a `legacy` row waits for the `emit_fn` entry its caller makes next. A row no entry follows,
+## or an entry no row precedes, is `unpaired`, so a rowless call cannot cancel out an entryless row.
+mut X86FN_PENDING : bool = false
+mut X86FN_UNPAIRED : usize = 0
 x86fn_fd := fn() -> usize { 96 }
 pub x86fn_open := fn() -> bool {
   if not X86FN_PROBED {
@@ -4562,6 +4568,8 @@ pub x86fn_emit := fn(path : str, cause : str, src : ptr(u8), d : Decl, t1 : str,
   }
   put(sb, "\n")
   X86FN_ROWS = X86FN_ROWS + 1
+  if X86FN_PENDING { X86FN_UNPAIRED = X86FN_UNPAIRED + 1 }
+  X86FN_PENDING = path == "legacy"
   x86fn_flush(sb)
 }
 ## The trailer of one program emission: a run whose channel went quiet or lost a row says so, so the
@@ -4575,6 +4583,8 @@ pub x86fn_end := fn() {
   put_u(sb, X86FN_LOST)
   put(sb, " legacy=")
   put_u(sb, X86FN_LEGACY)
+  put(sb, " unpaired=")
+  if X86FN_PENDING { put_u(sb, X86FN_UNPAIRED + 1) } else { put_u(sb, X86FN_UNPAIRED) }
   put(sb, "\n")
   x86fn_flush(sb)
 }
@@ -4583,6 +4593,7 @@ pub x86fn_end := fn() {
 pub x86fn_legacy_entry := fn() {
   if not x86fn_open() { return }
   X86FN_LEGACY = X86FN_LEGACY + 1
+  if X86FN_PENDING { X86FN_PENDING = false } else { X86FN_UNPAIRED = X86FN_UNPAIRED + 1 }
 }
 ## docs/ir-slice-1.md §8.4 (e4) — the RECORDS a consumer can read at one of x86's legacy signedness
 ## decisions, in the context the emitter is in (the record-context stack above): for each operand, the
