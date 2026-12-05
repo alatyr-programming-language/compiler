@@ -4508,6 +4508,71 @@ pub sign_row := fn(who : str, op : u8, l : ptr(Expr), r : ptr(Expr), src : ptr(u
   if not sign_open() { return }
   if signed { sign_emit(who, op, l, r, src, "s") } else { sign_emit(who, op, l, r, src, "u") }
 }
+
+## ───────────────────────────── the x86_64 emission census (#1993) ─────────────────────────────
+##
+## For every function DEFINITION the x86_64 backend emits, one row saying which path emitted it and why,
+## and one trailer per program emission:
+##   #x86fn <path> <cause> <file>:<line>:<col> <module>::<name>[<T1>;<T2>;<T3>]
+##   #x86fn-end rows=<n> lost=<n>
+## `<path>` is `ir` (the shared-IR selector, `src/lower/isel.al`) or `legacy` (`emit_fn`); the causes are
+## named by `isel::x86fn_cause_name`; the bracket is a generic instance's type arguments. The channel is
+## file descriptor 96, the convention of the #299, #529 and §3.8.5 instruments (fds 99, 98, 97): it is
+## open only when the harness opens it (`alatyr <verb> <file> 96>rows`), an ordinary run writes nothing,
+## and no emitted byte depends on it, so the census owes no promotion. `scripts/ir_census.sh` reads it.
+mut X86FN_PROBED : bool = false
+mut X86FN_OPEN : bool = false
+mut X86FN_ROWS : usize = 0
+mut X86FN_LOST : usize = 0
+x86fn_fd := fn() -> usize { 96 }
+pub x86fn_open := fn() -> bool {
+  if not X86FN_PROBED {
+    X86FN_PROBED = true
+    X86FN_OPEN = rt::sys_write(1, x86fn_fd(), 0, 0) == 0
+  }
+  X86FN_OPEN
+}
+## Write one row through the row buffer the signedness census uses (each row is written whole).
+x86fn_flush := fn(in out sb : rt::StrBuf) {
+  rowlen : usize = sb.len
+  w := rt::sb_flush(sb, x86fn_fd())
+  if w != isize(rowlen) { X86FN_LOST = X86FN_LOST + 1 }
+}
+## One function definition: `t1`..`t3` are a generic instance's type arguments, empty when absent.
+pub x86fn_emit := fn(path : str, cause : str, src : ptr(u8), d : Decl, t1 : str, t2 : str, t3 : str) {
+  if not x86fn_open() { return }
+  mut sb := sign_buf()
+  put(sb, "#x86fn ")
+  put(sb, path)
+  put(sb, " ")
+  put(sb, cause)
+  put(sb, " ")
+  put_src_loc(sb, src, d.name_start)
+  put(sb, " ")
+  put_qual_name(sb, src, d)
+  if t1.len != 0 {
+    put(sb, "[")
+    put(sb, t1)
+    if t2.len != 0 { put(sb, ";"); put(sb, t2) }
+    if t3.len != 0 { put(sb, ";"); put(sb, t3) }
+    put(sb, "]")
+  }
+  put(sb, "\n")
+  X86FN_ROWS = X86FN_ROWS + 1
+  x86fn_flush(sb)
+}
+## The trailer of one program emission: a run whose channel went quiet or lost a row says so, so the
+## census can refuse it instead of reading a missing row as a function that was never emitted.
+pub x86fn_end := fn() {
+  if not x86fn_open() { return }
+  mut sb := sign_buf()
+  put(sb, "#x86fn-end rows=")
+  put_u(sb, X86FN_ROWS)
+  put(sb, " lost=")
+  put_u(sb, X86FN_LOST)
+  put(sb, "\n")
+  x86fn_flush(sb)
+}
 ## docs/ir-slice-1.md §8.4 (e4) — the RECORDS a consumer can read at one of x86's legacy signedness
 ## decisions, in the context the emitter is in (the record-context stack above): for each operand, the
 ## record with no context, in the current instance alone, and in the current instance and iteration

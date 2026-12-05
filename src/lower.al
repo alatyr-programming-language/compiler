@@ -86,7 +86,7 @@ ecallee_is := ast::ecallee_is
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).
-(x86_isel_try, x86_isel_plan) := isel
+(x86_emit_path, x86_isel_plan, X86Emit, x86fn_selected, x86fn_row, x86fn_done) := isel
 ## COMPILE-TIME FOLDING (`src/lower/ctfold.al`) — a CHILD module under MOD-12. It is NOT called
 ## `comptime`: `comptime` is a KEYWORD, so `(…) := comptime` is a parse error, and a submodule named
 ## after it could never be imported by bare name (measured — see the file's header).
@@ -34409,6 +34409,7 @@ emit_unchecked_instances := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf,
       while k < rt::vec_len(deref(up)) {
         ui := rt::vec_get(deref(up), k)
         ud := deref(lower_ctx::decl_get(decls, ui))
+        x86fn_row(X86Emit.XeUncheckedInstance, src, ud, "", "", "")
         emit_fn(ud, ui, sb, ptr(upcx), nl)
         mar.off = emit_hw
         k += 1
@@ -34983,12 +34984,18 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     ## emit no body here; calls to it were routed to the external symbol by `emit_mangled_call`.
     if d.kind == 1 and not d.is_generic and not decl_is_variadic(d, src, deref(mar)) and extern_symbol(src, d.name_start, d.name_len).n == 0 {
       if rb_get(rb, ti) == 1 {
-        if not (X86_IR_SELECT and x86_isel_try(decls, ti, sb, src, a)) { emit_fn(d, ti, sb, ptr(pcx), nl) }
+        ## #1993: each definition's census row (fd 96; inert unless opened) names the path and the cause.
+        how : X86Emit = x86_emit_path(decls, ti, sb, src, a, X86_IR_SELECT)
+        x86fn_row(how, src, d, "", "", "")
+        if not x86fn_selected(how) { emit_fn(d, ti, sb, ptr(pcx), nl) }
       }
     }
     ## `@test` bodies belong only to the dedicated TOOL-5 artifact. Production executables and
     ## object/archive library artifacts must not carry test code or accidentally retain its helpers.
-    else if d.kind == 5 and test_artifact { emit_fn(d, ti, sb, ptr(pcx), nl) }
+    else if d.kind == 5 and test_artifact {
+      x86fn_row(X86Emit.XeTest, src, d, "", "", "")
+      emit_fn(d, ti, sb, ptr(pcx), nl)
+    }
     ## `@abi(syscall)` declarations are bodyless call-graph nodes, not unconditional roots.
     ## `mark_calls_*` already marks a kind-4 callee from each retained function; honor that
     ## reachability bit here so a declaration referenced only by an omitted @test body does not
@@ -35065,6 +35072,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
       ## asking `ir::sty_get_cur` here reads that instance's records. Census-only in e4: no emitted
       ## byte reads the context yet.
       lower_layout::ir_rec_enter_inst(i)
+      x86fn_row(X86Emit.XeInstance, src, gd, str_at((src + e.ts), e.tl), str_at((src + e.ts2), e.tl2), str_at((src + e.ts3), e.tl3))
       emit_fn(gd, 0, sb, ptr(ipcx), nl)
       lower_layout::ir_rec_leave()
       mar.off = emit_hw                          ## reclaim this instance's dead per-fn scratch
@@ -35073,6 +35081,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## The UNCHECKED instances the emission above selected (Comptime §7.5, CT-11): inside the instances
   ## span, after every ordinary definition, so each recorded `@convert` already has its checked copy.
   emit_unchecked_instances(decls, sb, src, mar, nl, emit_hw)
+  x86fn_done()
   ifree := 0
   ## slice 1c-β: close the final (instances) span at the end of the GAS and publish the span count.
   if spanbase != 0 {
