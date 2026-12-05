@@ -52,6 +52,7 @@ stmt_label_span := ast::stmt_label_span
 ## extraction, same integer/capacity classification), so `check` and `build` agree byte-for-byte on
 ## which enum is rejected.
 (enum_repr_ty, repr_ty_is_integer, repr_ty_capacity) := lower_layout
+(targ_arr_elem, targ_arr_len) := lower_layout
 (ct_width, ct_signed, ct_fits, ct_min, ct_ult, ct_umulov, ct_smulov, ct_arith_ovf) := lower_layout
 ## #602 — "was this `Num` written with a leading `-`?" is decided ONCE, in `lower_layout`, because
 ## the four emitters ask it too; re-deriving it here would let the two passes drift.
@@ -6042,6 +6043,69 @@ sema_wrapper_payload_arg_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : u
 ## shapes remain on their established tolerant paths. Direct calls and inferred locals are the only
 ## value forms admitted by `sema_wrapper_value_ty`; the caller supplies the current function module
 ## for resolving an unqualified named destination.
+## Issue #1572 / #1871 — Declarations §3.1: a fixed array `[E; N]` is assignable only to the same array
+## type. An annotated binding initialized from a local whose recorded type is a fixed array of another
+## element type or another LITERAL length (`ys : [u64; 2] = xs` with `xs : [u64; 3]`) is a mismatch.
+## A length written as a name (`[u64; K]`) is not evaluated here, so such a pair is left alone.
+sema_dec_digits := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  if n == 0 { return false }
+  mut i : usize = 0
+  while i < n {
+    c := str_at((src + s + i), 1)
+    if c != "_" and (c < "0" or c > "9") { return false }
+    i += 1
+  }
+  true
+}
+## The first significant digit at or after `i` of [s, s+n): skips `_` and leading zeros when `lead`.
+sema_dec_next := fn(src : ptr(u8), s : usize, n : usize, i : usize, lead : bool) -> usize {
+  mut j := i
+  while j < n and (str_at((src + s + j), 1) == "_" or (lead and str_at((src + s + j), 1) == "0")) { j += 1 }
+  j
+}
+## Whether two decimal literal spans (`_` separators allowed) denote different values.
+sema_dec_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : usize) -> bool {
+  mut i := sema_dec_next(src, as, an, 0, true)
+  mut j := sema_dec_next(src, bs, bn, 0, true)
+  loop {
+    if i >= an or j >= bn { return i < an or j < bn }
+    if str_at((src + as + i), 1) != str_at((src + bs + j), 1) { return true }
+    i = sema_dec_next(src, as, an, i + 1, false)
+    j = sema_dec_next(src, bs, bn, j + 1, false)
+  }
+  false
+}
+sema_array_ann_var_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
+  if ann_n == 0 or str_at((src + ann_s), 1) != "[" { return false }
+  vs := expr_var_span(v)
+  if vs.n == 0 { return false }
+  lk := local_lookup(locals, nloc, src, vs.s, vs.n)
+  if not lk.found or lk.poison or lk.ty.nl == 0 or str_at((src + lk.ty.ns), 1) != "[" { return false }
+  sema_arr_surely_differ(src, ann_s, ann_n, lk.ty.ns, lk.ty.nl)
+}
+## Whether two type spans are CERTAINLY different types: fixed arrays whose literal lengths differ or
+## whose elements certainly differ (recursively), or two different primitive scalar names. Any other
+## pair (a named length, an alias, a function type, a struct) is not judged and answers false.
+sema_prim_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  w := str_at((src + s), n)
+  w == "u8" or w == "i8" or w == "u16" or w == "i16" or w == "u32" or w == "i32" or w == "u64" or w == "i64"
+    or w == "usize" or w == "isize" or w == "f32" or w == "f64" or w == "bool"
+}
+sema_arr_surely_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : usize) -> bool {
+  if an == 0 or bn == 0 { return false }
+  if str_at((src + as), 1) == "[" and str_at((src + bs), 1) == "[" {
+    la := targ_arr_len(src, as, an)
+    lb := targ_arr_len(src, bs, bn)
+    if la.n == 0 or lb.n == 0 { return false }
+    if sema_dec_digits(src, la.s, la.n) and sema_dec_digits(src, lb.s, lb.n) and sema_dec_differ(src, la.s, la.n, lb.s, lb.n) { return true }
+    ea := targ_arr_elem(src, as, an)
+    eb := targ_arr_elem(src, bs, bn)
+    return sema_arr_surely_differ(src, ea.s, ea.n, eb.s, eb.n)
+  }
+  if sema_prim_name(src, as, an) and sema_prim_name(src, bs, bn) { return str_at((src + as), an) != str_at((src + bs), bn) }
+  false
+}
+
 sema_wrapper_payload_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
   if ann_n == 0 { return false }
   wt := sema_wrapper_value_ty(v, decls, upto, src, locals, nloc)
@@ -16126,6 +16190,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           ## emit-to-stdout backend reject the same direct-call/inferred-local wrapper forms before
           ## lowering can consume the payload-sized slot.
           if sema_wrapper_payload_binding_bad(v, decls, upto, src, locals, cnt, ann.s, ann.n) { bad_decl = true }
+          if sema_array_ann_var_bad(v, decls, src, locals, cnt, ann.s, ann.n) { bad_decl = true }
           ## Declarations §3.1 assignability, on the RELIABLE literal tag (`ann_lit_incompatible`) —
           ## `tv.tag` above is 0 for a literal whose `check_expr` arm does not dispatch, so the
           ## annotation constrained nothing. Located at the binding's own name span.
