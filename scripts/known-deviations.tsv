@@ -637,6 +637,7 @@ aarch64	test/serialize_roundtrip.al	run/133	#1188
 aarch64	test/shift_intrinsics.al	run/133	#1191
 aarch64	test/size_array_type.al	run/133	#713
 aarch64	test/size_scalar_tparam.al	run/133	#713
+aarch64	test/size_tuple_enum.al	run/133	#713
 aarch64	test/slice_array_elem_len.al	run/133	#1191
 aarch64	test/slice_array_elem_store.al	run/133	#1191
 aarch64	test/slice_array_elem_view_locals.al	run/133	#1187
@@ -1395,6 +1396,7 @@ riscv64	test/serialize_roundtrip.al	run/133	#1188
 riscv64	test/shift_intrinsics.al	run/133	#1191
 riscv64	test/size_array_type.al	run/133	#713
 riscv64	test/size_scalar_tparam.al	run/133	#713
+riscv64	test/size_tuple_enum.al	run/133	#713
 riscv64	test/slice_array_elem_len.al	run/133	#1191
 riscv64	test/slice_array_elem_store.al	run/133	#1191
 riscv64	test/slice_array_elem_view_locals.al	run/133	#1187
@@ -2137,6 +2139,7 @@ wasm	test/serialize_roundtrip.al	run/134	#1186
 wasm	test/shift_intrinsics.al	run/134	#1191
 wasm	test/size_array_type.al	run/134	#713
 wasm	test/size_scalar_tparam.al	run/134	#713
+wasm	test/size_tuple_enum.al	run/134	#713
 wasm	test/slice_array_elem_len.al	run/134	#1187
 wasm	test/slice_array_elem_store.al	run/134	#1187
 wasm	test/slice_array_elem_view_locals.al	run/134	#1187
