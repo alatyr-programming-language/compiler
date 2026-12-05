@@ -1493,8 +1493,10 @@ substituting, beyond the signature:
 The remaining instances follow by measured share: aggregate type arguments, a body that spells `T`
 (it needs the spelling substituted, from sema's spelling records), overload sets, and two or three
 type arguments (after #2005). The twins select instance bodies only where that does not lower their counts (epic
-#1992, criterion 4). Each slice moves the self-build's own instances to the IR, so each slice owes a
-seed promotion (§7.4).
+#1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
+instances to the IR: slice 1 owes none, since the self-build's one scalar instance, `parser__node_ptr__u8`,
+takes an `rt::Arena` and returns `ptr(mut T)` and stays refused (`CInstSig`); the frozen seed and Stage1
+emit byte-identical GAS.
 
 ### 7.3 Why slice 1 is small in rows and still first
 
