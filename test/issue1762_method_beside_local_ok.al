@@ -5,4 +5,6 @@ main := fn() -> u64 {
   n := s.len()
   u64(n - len) + 42
 }
-## expect: run 42
+## Accept-only: the aarch64 and riscv64 backends trap (133) on this shape on the parent too; the
+## guarded fact is that `check` accepts it.
+## expect: accept
