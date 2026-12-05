@@ -9821,11 +9821,13 @@ sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s 
     i += 1
   }
   if not found or SEMA_FN_BODY == 0 { return false }
+  ## A binding that holds a function value (a lifted lambda, a function's name) is one scalar word to
+  ## the type records (Functions §1.5), and a call through it is the call it names.
+  if lvec_at(locals, idx).prov == prov_fn_value() { return false }
   if idx < SEMA_FN_ARITY { return true }
   dns := lvec_at(locals, idx).ns
-  ## A lambda's parameters and body locals carry no name offset (0), and 0 is also what
-  ## `sema_stmt_bind_ns` answers for a statement that binds nothing: such a record is not judged, nor
-  ## one whose offset does not spell the name.
+  ## 0 is what `sema_stmt_bind_ns` answers for a statement that binds nothing, so a record at offset 0
+  ## is not judged, nor one whose offset does not spell the name.
   if dns == 0 or dns >= s or not streq(src, dns, n, s, n) { return false }
   mut h := SEMA_FN_BODY
   while h != 0 {

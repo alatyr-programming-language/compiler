@@ -1,7 +1,7 @@
 ## Issue #1762 — scope cases that must stay accepted (reviews of #2007): char literals `'{'`/`'"'` and
 ## `#` comments in a closed block, a `for` variable of the same name, a lambda parameter and a lambda-body
-## local of the same name (they carry name offset 0, and the module function `pick` starts at offset 0,
-## so a check by offset alone takes them for a top-level binding). Accept-only: running this shape segfaults on the parent too (#2008's class).
+## local of the same name, and calls `h(0)` / `j(0)` through locals holding lambdas (a function value is
+## one scalar word to the type records, so a check by kind alone takes it for a value). Accept-only: running this shape segfaults on the parent too (#2008's class).
 pick := fn(x : u64) -> u64 { x + 1 }
 main := fn() -> u64 {
   mut c : u64 = 1
