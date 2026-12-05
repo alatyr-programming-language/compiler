@@ -10111,6 +10111,8 @@ check_ir_took ir_if_divergent_branch seq arm tally main
 ## (the parent refused each at `expr AddrOf`, and its legacy emitter answered #1812's 0).
 check_ir_took ir_addr_array_local words alias bytes_at inferred
 check_ir_took issue1812_ptr_byte_array_local main
+run_x86 ir_byte_tier_param 42
+check_ir_took ir_byte_tier_param get gk
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
