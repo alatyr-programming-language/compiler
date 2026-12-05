@@ -1121,7 +1121,8 @@ pn := fn(s : SN) -> u64 { 0 }
 main := fn() -> u64 { 0 }
 EOF
   "$CC" ir "$dw" > "$rep" 2>/dev/null; rc=$?
-  if [ "$rc" = 0 ] && grep -qE '^fn ir_deref_why::tier NotYet\(expr Deref: @packed or byte-layout struct pointee, .*ir_deref_why\.al:5:17\)$' "$rep" \
+  ## #1998: `tier` reads a BYTE-tier pointee whole, a copy of its §6.1 image, so it is built; `packed` stays refused.
+  if [ "$rc" = 0 ] && grep -q '^fn ir_deref_why::tier Built$' "$rep" \
      && grep -q '^fn ir_deref_why::word Built$' "$rep" && grep -q '^fn ir_deref_why::fieldw Built$' "$rep" \
      && grep -qE '^fn ir_deref_why::packed NotYet\(expr Deref: @packed or byte-layout struct pointee, .*ir_deref_why\.al:32:49\)$' "$rep" \
      && grep -q '^fn ir_deref_why::nested Built$' "$rep" \
@@ -1132,7 +1133,7 @@ EOF
      && grep -q '^fn ir_deref_why::recorded Built$' "$rep" \
      && grep -qE '^fn ir_deref_why::narrow NotYet\(expr Deref: scalar narrower than a word through a pointer, .*ir_deref_why\.al:17:41\)$' "$rep" \
      && grep -q '^fn ir_deref_why::whole Built$' "$rep" && grep -q 'verify_failed=0$' "$rep"; then
-    echo "ok   ir #1723 deref read whole: built for a spelled or recorded enum pointee, a word-per-field struct (read and narrow write) and a struct with a scalar-enum field (IR-39); each other cause names its refusal"
+    echo "ok   ir #1723 deref read whole: built for a spelled or recorded enum pointee, a word-per-field struct (read and narrow write), a struct with a scalar-enum field (IR-39) and a BYTE-tier struct (#1998); each other cause names its refusal"
   else echo "FAIL ir #1723 deref read whole: rc=$rc"; grep -E '^fn ir_deref_why::' "$rep" | head -5 | sed 's/^/     /'; fail=1; fi
   ## #1723: an enum with a niche-folded `Option(ptr(T))` component. x86_64's legacy emitter lays the
   ## component out as the IR does, one pointer word (#852), so x86_64 selects `walk` from the IR. The
@@ -10066,6 +10067,12 @@ check_ir_took ir_inout_scalar_param inc acc both setg neg flip rw fill
 ## (`scripts/known-deviations.tsv`: #1191 on the twins, #1961 on wasm).
 run_x86 ir_global_folded_read 42
 check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shadow
+## #1998: `deref(p)` read whole of a BYTE-tier struct pointee (Types §6.1) — a copy of its §6.1 image; x86_64
+## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
+run_x86 ir37_ptr_byte_tier 42
+check_ir_took ir37_ptr_byte_tier whole wk
+run_x86 ir_byte_tier_param 42
+check_ir_took ir_byte_tier_param get gk
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.

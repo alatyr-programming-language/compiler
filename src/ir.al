@@ -533,6 +533,9 @@ pub IrFn := struct {
   ## #1962: the builder bound a scalar `out` / `in out` parameter to the caller's address
   ## (`fn_place_scalar`); the legacy wasm caller passes that parameter's value instead (#1692).
   place_scalar : bool,
+  ## #2000: the builder received a BYTE-tier struct parameter by copying the caller's §6.1 image
+  ## (`fn_byte_param`).
+  byte_param : bool,
 }
 
 ## A program: its functions, in order (an `OkFn` operand is an index into `fns`), and the symbols its
@@ -716,7 +719,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, place_scalar = false)
+             deref_whole = false, agg_field = false, place_scalar = false, byte_param = false)
   deref(f) = nf
   f
 }
@@ -755,6 +758,13 @@ pub fn_agg_field := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.agg
 pub fn_set_agg_field := fn(f : ptr(mut IrFn)) { deref(f).agg_field = true }
 pub fn_place_scalar := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.place_scalar }
 pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true }
+## #2000: whether `f` receives a BYTE-tier struct parameter as the address of the caller's §6.1 image
+## (Types §6.1), copied into a local. x86_64's legacy callers pass that image (measured). The aarch64,
+## riscv64 and wasm legacy callers do not always: a struct literal argument is written a word per field
+## (#2018), and a narrow-scalar BYTE-tier struct keeps its historical word carrier, which their legacy
+## callees fence with a trap (#169). Their selectors therefore leave such a function to the legacy emitter.
+pub fn_byte_param := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.byte_param }
+pub fn_set_byte_param := fn(f : ptr(mut IrFn)) { deref(f).byte_param = true }
 fn_nlabels := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.nlabels }
 fn_vregs := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.vregs }
 fn_frames := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.frames }

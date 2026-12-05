@@ -3199,13 +3199,26 @@ ib_deref_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr),
     Some(ps) => {
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
-        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) { return sto } }
+        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) { return sto } }
         None => {}
       }
     }
     None => {}
   }
   Option(IbSt).None
+}
+## #1998: may struct `st` be read WHOLE through `deref(p)` though no place through a pointer reaches it? A
+## BYTE-tier struct (`lower_layout::layout_kind`) may: the read is a copy of its `size` bytes into a fresh
+## object, and every offset the builder then reads the object at is `lower_layout::field_byte_place`, the
+## §6.1 offset (Types §6.1) every legacy reader of such a pointee uses (`deref(p).f`), so the copy is the
+## legacy whole read (`movq` word by word into a §6.1 local) cut to the object. The object stays local:
+## a byte-tier struct still crosses no call (`ib_struct_word_why`), and a field through the pointer is
+## still refused (`ib_struct_ptr_why`), since x86_64's `p.f = v` writes the word offset (#1790). A
+## `@packed` pointee stays refused (`EDerefLevered`): no legacy whole read of one was measured.
+ib_deref_byte_whole := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  bv : IbB = deref(bp)
+  lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
+  lower_layout::layout_kind_is_byte(lk)
 }
 ## #1723: why `deref(pe)` read whole is not built — the construct a refusal names — or `EDeref` when it
 ## can be: neither spelled nor recorded (`EDerefPointee`), names no aggregate the builder lays out
@@ -3219,7 +3232,7 @@ ib_deref_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe :
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
         Some(st) => {
-          if ib_st_is_enum(bp, st) { return Construct.EDeref }
+          if ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st) { return Construct.EDeref }
           wo : Option(Construct) = ib_struct_ptr_why(bp, a, st)
           match wo { Some(wc) => { return wc }; None => { return Construct.EDeref } }
         }
@@ -8929,6 +8942,10 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
       if ib_is_taken(bp, pm.ns, pm.nl) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
+        if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
+          ib_byte_param(bp, a, pm, st)
+          return Option(Construct).None
+        }
         wo : Option(Construct) = ib_struct_word_why(bp, a, st)
         match wo { Some(wc) => { return wo }; None => {} }
       }
@@ -8938,6 +8955,22 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
     None => { return Option(Construct).Some(Construct.CSigParamUnresolved) }
   }
   Option(Construct).None
+}
+## #2000: bind the immutable BYTE-tier struct parameter `pm` of type `st` (`lower_layout::layout_kind` =
+## byte). It arrives as the address of the caller's §6.1 image (Types §6.1) — measured on the legacy
+## x86_64 caller: `leaq` of its own local laid out at the `field_byte_place` offsets, the image the
+## x86_64 legacy callee reads through that address at the same offsets. The twins' legacy callers do not
+## always pass it, so their selectors decline the function (`ir::fn_byte_param`). The image is copied
+## into a local object of `st.size` (`layout_type_size_bytes`) bytes and bound as a local value, which
+## the builder already reads at the §6.1 offsets (#1758), so the callee owns its value (Functions: by
+## value). An `out` / `in out` one, and a `@packed` one, keep their refusal (`ib_struct_word_why`).
+ib_byte_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, st : IbSt) {
+  rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
+  fr := ib_new_obj(bp, a, st)
+  orv := o_vreg(rv)
+  ib_copy_into(bp, a, fr, orv, st.size)
+  ib_bind_agg(bp, a, pm.ns, pm.nl, fr, st)
+  fn_set_byte_param(ib_b_f(bp))
 }
 ## #1622: bind the view parameter `pm` (element layout `el`): it arrives as the address of the caller's
 ## `{ptr, len}` pair, which is copied into a view object of its own and bound as a view local. Answers
