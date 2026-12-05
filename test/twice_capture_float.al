@@ -6,7 +6,7 @@
 ## "symbol already defined". `emit_rodata_expr` now DEDUPS float `.rodata` entries by source offset (one
 ## shared entry; both `movsd .Lflt<offset>` loads resolve to it), so the program assembles and runs.
 ## c := 1; twice(f, 20) = (20+1) + (20+1) = 42; the `u64(1.5)=1` bias is added then subtracted back.
-twice := fn(g : u64, x : u64) -> u64 {
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 {
   half := 1.5
   return g(x) + g(x) + u64(half) - 1
 }

@@ -26,7 +26,7 @@
 ## none of the three models an indirect call through a callable param. The trap is the POINT here: what
 ## this fixture pins is that every backend produces text its assembler ACCEPTS, so the failure is the
 ## program's own fail-loud rather than the emitter handing the toolchain something unparsable.
-thrice := fn(g : u64, x : u64) -> u64 { return g(x) + g(x) + g(x) }
+thrice := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) + g(x) + g(x) }
 main := fn() -> u64 {
   c := 4
   f := fn(n : u64) -> u64 { return n + c }
