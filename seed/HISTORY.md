@@ -2558,6 +2558,48 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.11 -> 0.8.12, PATCH: an additive IR path (more functions built and selected); no new surface for the user.
 # The specification pin (spec 1.14.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.12 -> 0.8.13   promoted 2026-12-06   seed/alatyr := Stage2
+#
+# WHY: #1813 (PR #2029) and #1998 (PR #2016), merged and gated as one object. #2029: the shared IR
+# builds a struct result of any width, and x86_64 selects a function that returns or calls a struct of
+# eight words or more through legacy's hidden result pointer (`fn_returns_sret`); `lower_layout` binds
+# the `enum_layout` result before reading its size (seed form `call_sret_field_return`, #2030), so an
+# enum counts its layout size and a struct with an enum field is word-granular. #2016: a `deref(p)`
+# read whole of a BYTE-tier struct pointee is built, and a value `if` with a divergent branch closes
+# its region. The 0.8.12 seed could not reproduce either emission (gate run 47577696592 on 60ddf82c and
+# gate run 47578386845 on 02740393: each red only at fixpoint, full_fp DIFFER seed=2271886
+# gas1=gas2=2274777 and seed=2271172 gas1=gas2=2280461). The promoted seed builds the planted
+# `call_sret_field_return` program right (seed=42), so its row is retired in this promotion's tail.
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 3807 hunks, 33689 added, 21509 removed. One sentence:
+# 102 functions are now selected from the shared IR on x86_64 instead of the legacy emitter (3592 ->
+# 3694 `# ir: selected from the shared IR` markers; IR frame stores/loads and .Lxir labels replace
+# legacy push/pop and .L labels): 41 from #2029, the functions that return or call a struct of eight
+# words or more and the `sema` functions over `Ty` now that an enum has a nonzero size (21 in `ir`,
+# among them `ir::inst0`, `ir::st_mk` and the `e_*`/`ib_*` emitters; `lower::cx_subst`; 5 in
+# `lower_layout`, among them `enum_layout`; 14 in `sema`), and 61 from #2016, all in `lower*`, the
+# readers of a BYTE-tier struct (chiefly `SlotEntry`) whole through `deref(…)`. The set is exactly the
+# union of the two PRs measured alone (41 re-measured here on 27c0002c + #2029 alone, 61 the lane measured for #2016 alone); no legacy-emitted or IR-selected
+# function changed, none was added or removed, and the other 6092 of 6194 function bodies are
+# byte-identical (compared one by one after normalization). Stage1 binary SHA-256 (built by the 0.8.12
+# seed): 56fff1a339407c399e24c5b376b6eff5a73422b479189ad9dea87c7e3b9c165c.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2284313 lines.
+# GAS SHA-256 (Stage2): f5590131590ae103a4591c4eb7c2824e0bcb8e83eddf8fc36801695b318a3074.
+# Stage2 == Stage3 BINARY SHA-256:
+# a39cce185ae93b203bd0b4292d12c98d1354ce28ce60bd41a79dc99dfa872cc5 (10227808 B).
+# All three answer `alatyr 0.8.13, spec 1.14.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.12) SHA-256:
+# 98512bd7bb71248cd525dad28197bf6652bc544d660b070cb27d5d6c626ca868.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2284313 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.12 -> 0.8.13, PATCH: additive IR paths (more functions built and selected) and an enum counting its layout size in `when size(T)` and tuple layout (a wrong value fixed, Types §6.1/§6.2); no new surface for the user.
+# The specification pin (spec 1.14.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------
