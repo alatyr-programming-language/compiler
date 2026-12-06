@@ -88,7 +88,9 @@
 # and the functions the builder or the selector declined (`x86_walks` below). The table carries generic
 # coverage by instance, and under `--gate` each set's legacy count is held by a CEILING: it may only
 # fall. Epic #1992 deletes `emit_fn` when all three reach 0. The count is observation only: no emitted
-# byte depends on the census channel (fd 96).
+# byte depends on the census channel (fd 96). The number of corpus programs x86_64 refuses is held the
+# same way (`refused`), so a program that stops emitting cannot pass for one whose functions moved to
+# the IR (#2013). The self-build and the test walk run in the background, beside the corpus passes.
 #
 # ## Usage
 #
@@ -379,7 +381,9 @@ src_ratchet() {
 # function the builder or the selector declined. The compiler writes one row per function DEFINITION it
 # emits, on fd 96 (`ir::x86fn_emit`, `src/lower/isel.al` `X86Emit`; inert unless the harness opens it):
 #   #x86fn <path> <cause> <file>:<line>:<col> <module>::<name>[<T1>;<T2>;<T3>]
-#   #x86fn-end rows=<n> lost=<n>
+#   #x86fn-end rows=<n> lost=<n> legacy=<n>
+# `legacy` is counted inside `emit_fn` itself (#2013), so it must equal the walk's `legacy` rows: a caller
+# that writes no row (an alias, a second call on a line, a caller in another module) breaks the walk.
 # Three walks open it: the x86_64 corpus emission of `--targets` (each program, and the lib/ functions
 # it reaches), the self-build (`alatyr build package.al` into a scratch target dir: src/ and the lib/ it
 # reaches), and `alatyr test` over every tracked source that declares a `@test` (the only walk that emits
@@ -388,19 +392,29 @@ src_ratchet() {
 # LEGACY when any walk emitted it so. The gate holds each set's legacy count with a ceiling
 # (`scripts/ir_census.x86legacy.baseline`): it may only fall, and the epic deletes `emit_fn` at 0.
 #
-# x86_walk_check <rows> — a walk's channel is whole: its last trailer counts every row and lost none.
-# Prints the reason and answers 1 otherwise; a walk that wrote nothing at all answers 0 (nothing emitted).
+# x86_walk_check <rows> — a walk's channel is whole: its last trailer counts every row, lost none,
+# counts as many entries into `emit_fn` as there are `legacy` rows, and pairs each `legacy` row with the
+# entry that follows it (`unpaired=0`). Every collected walk ran to the end
+# of an emission (a corpus program only when x86_64 accepted it, rc 0), so an empty channel is broken
+# too: a walk that failed before emission must not read as one that emitted nothing (#2013). Prints the
+# reason and answers 1 otherwise.
 x86_walk_check() {
-  local f="$1" nrows trail want lost
-  [ -s "$f" ] || return 0
+  local f="$1" nrows nleg trail want lost leg unp re
+  [ -s "$f" ] || { echo "the channel is empty: the walk ended before its emission did"; return 1; }
   nrows=$(grep -c '^#x86fn ' "$f" || true)
+  nleg=$(grep -c '^#x86fn legacy ' "$f" || true)
   trail=$(grep '^#x86fn-end ' "$f" | tail -1)
   [ -n "$trail" ] || { echo "no #x86fn-end trailer after $nrows rows"; return 1; }
-  want=$(printf '%s' "$trail" | sed -nE 's/^#x86fn-end rows=([0-9]+) lost=([0-9]+)$/\1/p')
-  lost=$(printf '%s' "$trail" | sed -nE 's/^#x86fn-end rows=([0-9]+) lost=([0-9]+)$/\2/p')
-  [ -n "$want" ] && [ -n "$lost" ] || { echo "malformed trailer '$trail'"; return 1; }
+  re='^#x86fn-end rows=([0-9]+) lost=([0-9]+) legacy=([0-9]+) unpaired=([0-9]+)$'
+  want=$(printf '%s' "$trail" | sed -nE "s/$re/\\1/p")
+  lost=$(printf '%s' "$trail" | sed -nE "s/$re/\\2/p")
+  leg=$(printf '%s' "$trail" | sed -nE "s/$re/\\3/p")
+  unp=$(printf '%s' "$trail" | sed -nE "s/$re/\\4/p")
+  [ -n "$want" ] && [ -n "$lost" ] && [ -n "$leg" ] && [ -n "$unp" ] || { echo "malformed trailer '$trail'"; return 1; }
   [ "$lost" = 0 ] || { echo "the channel lost $lost rows"; return 1; }
   [ "$want" = "$nrows" ] || { echo "the trailer counts $want rows, the channel holds $nrows"; return 1; }
+  [ "$leg" = "$nleg" ] || { echo "emit_fn was entered $leg times, the channel holds $nleg legacy rows (a caller that writes no row)"; return 1; }
+  [ "$unp" = 0 ] || { echo "$unp legacy rows and emit_fn entries are unpaired (a row with no call next, or a call with no row before it)"; return 1; }
   grep -vqE '^#x86fn(-end)? ' "$f" && { echo "a line that is not a row"; return 1; }
   return 0
 }
@@ -418,6 +432,8 @@ x86_walk_check() {
 x86_collect() {
   local d="$1" r name base why rootreal home
   : > "$d/x86fn.tsv"; : > "$d/x86fn.bad"; : > "$d/x86fn.abs"
+  # Runs that never became walks: a corpus timeout or crash, a missing run (`x86_corpus_walks`).
+  [ -s "$d/walks.bad" ] && cat "$d/walks.bad" >> "$d/x86fn.bad"
   rootreal="$(realpath -m "$ROOT")"
   for r in "$d"/*.rows; do
     [ -e "$r" ] || continue
@@ -487,6 +503,12 @@ x86_report() {
     printf '  %-8s %9s %8s %8s  %s\n' "$lbl" "$nf" "$ni" "$nl" "${causes:--}"
     echo "$set=$nl" >> "$d/x86legacy.txt"
   done
+  # The corpus programs x86_64 refused (`x86_corpus_walks`): held like a legacy count, so a program that
+  # stops emitting cannot lower `corpus` unseen.
+  local nref=0
+  [ -f "$d/corpus.refused" ] && nref=$(wc -l < "$d/corpus.refused" | tr -d ' ')
+  printf '  refused  %9s programs x86_64 refused (their rows are not counted)\n' "$nref"
+  echo "refused=$nref" >> "$d/x86legacy.txt"
   # Generic coverage by instance: an instance is a row with type arguments; its template is the same
   # identity without them. A template is covered when every instance any walk emitted is IR-selected.
   awk -F'\t' '
@@ -498,8 +520,9 @@ x86_report() {
   if [ -s "$d/x86fn.bad" ]; then echo "  broken walks or rows:"; sed 's/^/    /' "$d/x86fn.bad"; fi
 }
 
-# x86legacy_ratchet <baseline> — each set's legacy count may not RISE. 0 held, 1 rose, 2 the baseline
-# is unusable. The mirror of `src_ratchet`: all three sets named, lines validated, and a rise recorded,
+# x86legacy_ratchet <baseline> — each set's legacy count, and the corpus programs x86_64 refuses
+# (`refused`, #2013), may not RISE. 0 held, 1 rose, 2 the baseline is unusable. The mirror of
+# `src_ratchet`: all four keys named, lines validated, and a rise recorded,
 # never hidden, by `## <set>-legacy-ok: #<issue> — <reason>` (a function honestly moved to legacy, e.g.
 # a selector that now refuses a miscompiled op). A fall passes with a NOTE: lower the ceiling on landing.
 x86legacy_ratchet() {
@@ -511,7 +534,7 @@ x86legacy_ratchet() {
     case "$line" in
       \#\#[[:space:]]*[a-z]*-legacy-ok:*)
         key="${line#\#\# }"; key="${key%%-legacy-ok:*}"
-        case "$key" in src|lib|corpus) ;; *) echo "x86 legacy ratchet: ack names no known set: '$line'" >&2; return 2 ;; esac
+        case "$key" in src|lib|corpus|refused) ;; *) echo "x86 legacy ratchet: ack names no known set: '$line'" >&2; return 2 ;; esac
         ack="${line#*-legacy-ok:}"
         case "$ack" in *'#'[0-9]*) ;; *) echo "x86 legacy ratchet: the $key ack cites no issue — a reason must name one" >&2; return 2 ;; esac
         continue ;;
@@ -519,14 +542,14 @@ x86legacy_ratchet() {
     esac
     key="${line%%=*}"; want="${line#*=}"
     case "$want" in ''|*[!0-9]*) echo "x86 legacy ratchet: malformed baseline line '$line'" >&2; return 2 ;; esac
-    case "$key" in src|lib|corpus) ;; *) echo "x86 legacy ratchet: unknown set '$key' in baseline" >&2; return 2 ;; esac
+    case "$key" in src|lib|corpus|refused) ;; *) echo "x86 legacy ratchet: unknown set '$key' in baseline" >&2; return 2 ;; esac
     case " $seen " in *" $key "*) echo "x86 legacy ratchet: $key named twice in baseline" >&2; return 2 ;; esac
     seen="$seen $key"
   done < "$f"
-  for key in src lib corpus; do
+  for key in src lib corpus refused; do
     case " $seen " in *" $key "*) ;; *) echo "x86 legacy ratchet: baseline names no $key — that set is unheld" >&2; return 2 ;; esac
   done
-  for key in src lib corpus; do
+  for key in src lib corpus refused; do
     want="$(awk -F= -v k="$key" '$1 == k {print $2; exit}' "$f")"
     have="$(awk -F= -v k="$key" '$1 == k {print $2; exit}' "$W/x86legacy.txt")"
     [ -n "$have" ] || { echo "x86 legacy ratchet: no measurement for $key" >&2; return 2; }
@@ -540,8 +563,13 @@ x86legacy_ratchet() {
         echo "  ceiling is raised by $over in its own reviewed commit."
         continue
       fi
-      echo "x86 legacy ratchet: FAIL — x86_64 emits MORE $key functions through the legacy emitter than the ceiling: $want -> $have"
-      echo "  Epic #1992 deletes \`emit_fn\` when every count is 0; a function moving back to it is a regression."
+      if [ "$key" = refused ]; then
+        echo "x86 legacy ratchet: FAIL — x86_64 refuses MORE corpus programs than the ceiling: $want -> $have"
+        echo "  A refused program's functions leave the count (#2013): a program that stops emitting is a regression."
+      else
+        echo "x86 legacy ratchet: FAIL — x86_64 emits MORE $key functions through the legacy emitter than the ceiling: $want -> $have"
+        echo "  Epic #1992 deletes \`emit_fn\` when every count is 0; a function moving back to it is a regression."
+      fi
       echo "  If it is an honest correction (the IR path miscompiled it and now refuses it per the spec),"
       echo "  RECORD that. Add to scripts/ir_census.x86legacy.baseline:"
       echo "    ## $key-legacy-ok: #<issue> — <what was wrong, and what restores the IR path>"
@@ -556,24 +584,21 @@ x86legacy_ratchet() {
   return $rc
 }
 
-# x86_walks <corpus-list> — gather the three walks into `$W/x86/` (after `targets`, whose x86_64 pass
-# wrote each corpus program's rows). Answers 1 when the self-build failed: without it src/ is unmeasured.
-x86_walks() {
-  local CL="$1" f key n rc td p dir
-  mkdir -p "$W/x86"
-  # The corpus: a program x86_64 emitted whole (rc 0); a refused program emitted nothing to count.
-  while read -r f; do
-    key=$(printf '%s' "$f" | tr '/' '_')
-    [ -f "$W/s.x86_64.$key.n" ] || continue
-    read -r n rc < "$W/s.x86_64.$key.n"
-    [ "$rc" = 0 ] && [ -f "$W/s.x86_64.$key.x86fn" ] && cp "$W/s.x86_64.$key.x86fn" "$W/x86/c.$key.rows"
-  done < "$CL"
+# x86_bg_walks — the self-build and the test walk, into `$W/x86/`. `x86_bg_start` runs it in the
+# background as soon as the census starts, so its wall time overlaps the corpus passes instead of
+# following them (#2013: in series it took the gate's ir part from ~65 to ~113 min). Each walk's own
+# seconds go to `$W/x86/<walk>.secs`.
+x86_bg_walks() {
+  local td rc t0 f key p dir kind
+  t0=$SECONDS
   # The self-build, into a scratch target dir inside the package (the manifest refuses one outside it).
   td="target/ir_census_x86.$$"
   timeout 2400 "$AL" build --target-dir "$td" package.al > "$W/x86/self.out" 2>&1 96>"$W/x86/self.rows" < /dev/null
   rc=$?
-  rm -rf "$ROOT/$td"
+  rm -rf "${ROOT:?}/$td"
   echo "$rc" > "$W/x86/self.rc"
+  echo $((SECONDS - t0)) > "$W/x86/self.secs"
+  t0=$SECONDS
   # The test bodies: `alatyr test` over each tracked source declaring a `@test`, in its package when it
   # has one (the nearest `package.al` below test/). The runner's own verdict is not this census's
   # business — a fixture may fail its tests on purpose — but its channel must be whole.
@@ -589,25 +614,87 @@ x86_walks() {
   while IFS=$'\t' read -r kind f; do
     key=$(printf '%s' "$f" | tr '/' '_')
     if [ "$kind" = p ]; then
-      ( cd "$ROOT/$f" && timeout 120 "$AL" test package.al > "$W/x86/t.$key.out" 2>&1 96>"$W/x86/t.$key.rows" < /dev/null )
+      # The redirects sit on the subshell, so a failed `cd` still leaves an (empty, so broken) channel.
+      ( cd "$ROOT/$f" && timeout 120 "$AL" test package.al ) > "$W/x86/t.$key.out" 2>&1 96>"$W/x86/t.$key.rows" < /dev/null
       printf '%s' "$f" > "$W/x86/t.$key.base"
     else
       timeout 120 "$AL" test "$f" > "$W/x86/t.$key.out" 2>&1 96>"$W/x86/t.$key.rows" < /dev/null
     fi
   done < "$W/x86/tests.list"
-  [ "$rc" = 0 ] || { echo "x86 emission census: the self-build failed (rc=$rc); src/ is unmeasured:"; tail -5 "$W/x86/self.out" | sed 's/^/  /'; return 1; }
-  return 0
+  echo $((SECONDS - t0)) > "$W/x86/tests.secs"
+}
+X86_BG=""
+x86_bg_start() {
+  mkdir -p "$W/x86"
+  x86_bg_walks > "$W/x86/bg.log" 2>&1 &
+  X86_BG=$!
+}
+# x86_kill_tree <pid> — stop <pid> so it forks nothing more, then end its descendants and it: a package
+# test walk's `timeout`/`alatyr` is a grandchild of the background job and must not outlive `$W`.
+x86_kill_tree() {
+  local c
+  kill -STOP "$1" 2>/dev/null
+  for c in $(pgrep -P "$1" 2>/dev/null); do x86_kill_tree "$c"; done
+  kill -TERM "$1" 2>/dev/null; kill -CONT "$1" 2>/dev/null
 }
 
-# x86_src_hooks — every `emit_fn(` call in `src/lower.al` writes its census row on the line before it
-# (an `x86fn_` call). A new caller without one would emit legacy code the census never sees. Prints
-# the unhooked lines; answers their count.
-x86_src_hooks() {
-  awk '
-    { code = $0; sub(/##.*/, "", code) }
-    code ~ /(^|[^a-z_])emit_fn\(/ && code !~ /emit_fn := / { if (prev !~ /x86fn_/) { print FILENAME ":" FNR ": " $0; n++ } }
-    { if (code ~ /[^ ]/) prev = code }
-    END { exit n }' "${1:-$ROOT/src/lower.al}"
+# x86_tests_check <dir> <wait-status> — the test walk is complete, or each gap is a broken walk by name
+# in `<dir>/walks.bad` (#2013, review of #2019): the background job exited 0 and wrote its completion
+# marker `tests.secs`, `tests.list` names at least one `@test` source, and each entry has its channel.
+# `x86_collect` reads only the channels that exist, so a walk that never ran would otherwise vanish.
+x86_tests_check() {
+  local d="$1" wrc="$2" kind f key
+  [ "$wrc" = 0 ] || echo "tests: the background walks exited rc=$wrc" >> "$d/walks.bad"
+  [ -f "$d/tests.secs" ] || echo "tests: the test walk did not finish (no tests.secs)" >> "$d/walks.bad"
+  if [ ! -s "$d/tests.list" ]; then
+    echo "tests: no @test source listed (tests.list is empty or missing); the test walk ran nothing" >> "$d/walks.bad"
+    return 0
+  fi
+  while IFS=$'\t' read -r kind f; do
+    key=$(printf '%s' "$f" | tr '/' '_')
+    [ -f "$d/t.$key.rows" ] || echo "t.$key: no test walk recorded" >> "$d/walks.bad"
+  done < "$d/tests.list"
+}
+
+# x86_corpus_walks <corpus-list> <dir> — the corpus walks, from the x86_64 pass of `targets` (each
+# program's `s.x86_64.<key>.n`: selections and exit code, and its `.x86fn` rows). Exit 0 is a walk,
+# copied as `<dir>/c.<key>.rows` and checked whole by `x86_collect`. A timeout (124) or a death by
+# signal (128 and above) is a broken walk, by name, in `<dir>/walks.bad`: a slow runner must not lower
+# the count. Any other exit is a refusal (a located diagnostic, or `panic`'s exit 1 after the first
+# rows): its rows are not counted and the program goes to `<dir>/corpus.refused`, which the gate holds
+# with a ceiling (#2013).
+x86_corpus_walks() {
+  local CL="$1" d="$2" f key n rc
+  : > "$d/walks.bad"; : > "$d/corpus.refused"
+  while read -r f; do
+    key=$(printf '%s' "$f" | tr '/' '_')
+    if [ ! -f "$W/s.x86_64.$key.n" ]; then echo "c.$key: no x86_64 run recorded" >> "$d/walks.bad"; continue; fi
+    read -r n rc < "$W/s.x86_64.$key.n"
+    case "$rc" in
+      0) if [ -f "$W/s.x86_64.$key.x86fn" ]; then cp "$W/s.x86_64.$key.x86fn" "$d/c.$key.rows"; else : > "$d/c.$key.rows"; fi ;;
+      124) echo "c.$key: the x86_64 run timed out (rc=124); its rows are not counted" >> "$d/walks.bad" ;;
+      ''|*[!0-9]*) echo "c.$key: no exit code recorded ('$rc')" >> "$d/walks.bad" ;;
+      *) if [ "$rc" -ge 128 ]; then echo "c.$key: the x86_64 run died by a signal (rc=$rc); its rows are not counted" >> "$d/walks.bad"
+         else echo "$f" >> "$d/corpus.refused"; fi ;;
+    esac
+  done < "$CL"
+}
+
+# x86_walks <corpus-list> — gather the three walks into `$W/x86/` (after `targets`): the corpus walks,
+# then wait for the background ones. Answers 1 when the self-build failed: without it src/ is unmeasured.
+x86_walks() {
+  local CL="$1" rc t0 wrc=0
+  mkdir -p "$W/x86"
+  x86_corpus_walks "$CL" "$W/x86"
+  t0=$SECONDS
+  [ -n "$X86_BG" ] || x86_bg_start
+  wait "$X86_BG" || wrc=$?
+  X86_BG=""
+  x86_tests_check "$W/x86" "$wrc"
+  echo "x86 emission census walks: self-build $(cat "$W/x86/self.secs" 2>/dev/null || echo '?')s and test walk $(cat "$W/x86/tests.secs" 2>/dev/null || echo '?')s in the background; waited $((SECONDS - t0))s after the corpus passes"
+  rc="$(cat "$W/x86/self.rc" 2>/dev/null || echo none)"
+  [ "$rc" = 0 ] || { echo "x86 emission census: the self-build failed (rc=$rc); src/ is unmeasured:"; tail -5 "$W/x86/self.out" 2>/dev/null | sed 's/^/  /'; cat "$W/x86/bg.log" 2>/dev/null | sed 's/^/  /'; return 1; }
+  return 0
 }
 
 # analyse <dir> — read a collected census from <dir> (corpus.list, c.<key>.out/.rc, lib.out/.rc,
@@ -910,16 +997,16 @@ if [ "$SELFTEST" = 1 ]; then
     local d="$T/$1"; rm -rf "$d"; mkdir -p "$d"
     printf '%s\n' '#x86fn ir plain test/p.al:1:1 p::main' '#x86fn legacy instance test/p.al:2:1 p::id[u64]' \
       '#x86fn legacy instance test/p.al:2:1 p::id[u8]' "#x86fn legacy unbuilt $ROOT/target/debug/../../lib/base/v.al:3:5 base__v::grow" \
-      '#x86fn-end rows=4 lost=0' > "$d/c.test_p.al.rows"
+      '#x86fn-end rows=4 lost=0 legacy=3 unpaired=0' > "$d/c.test_p.al.rows"
     printf '%s\n' '#x86fn ir plain src/main.al:1:1 main::main' '#x86fn legacy selector src/lower.al:9:1 lower::f' \
       "#x86fn ir plain $ROOT/target/x/../../lib/base/v.al:3:5 base__v::grow" '#x86fn legacy entry package.al:22:1 _start' \
-      '#x86fn-end rows=4 lost=0' > "$d/self.rows"
-    printf '%s\n' '#x86fn legacy test src/main.al:5:1 main::a test title' '#x86fn-end rows=1 lost=0' > "$d/t.test_package_q.rows"
+      '#x86fn-end rows=4 lost=0 legacy=2 unpaired=0' > "$d/self.rows"
+    printf '%s\n' '#x86fn legacy test src/main.al:5:1 main::a test title' '#x86fn-end rows=1 lost=0 legacy=1 unpaired=0' > "$d/t.test_package_q.rows"
     ## Names with spaces and nested brackets, and synthesised functions with no source (a corpus one,
     ## and a library one, placed by its module's name).
     printf '%s\n' '#x86fn legacy instance test/r.al:5:1 r::read[[u8; 16]]' '#x86fn legacy instance test/r.al:5:1 r::read[(u64, u64)]' \
       '#x86fn legacy unbuilt <no source> r::__hoflam7' '#x86fn legacy instance <no source> alloc__vec::__hoflam9[u64;u64]' \
-      '#x86fn-end rows=4 lost=0' > "$d/c.test_r.al.rows"
+      '#x86fn-end rows=4 lost=0 legacy=4 unpaired=0' > "$d/c.test_r.al.rows"
     printf 'test/package/q' > "$d/t.test_package_q.base"
   }
   x86plant x86clean
@@ -930,11 +1017,11 @@ if [ "$SELFTEST" = 1 ]; then
   printf '%s\n' "$out" | grep -qE '^  lib/ +2 +0 +2  instance=1 unbuilt=1$' || c=1
   printf '%s\n' "$out" | grep -qE '^  corpus +7 +1 +6  instance=4 test=1 unbuilt=1$' || c=1
   printf '%s\n' "$out" | grep -qF 'generic instances: 5 emitted, 0 IR-selected; templates: 3, covered (every instance IR-selected) 0' || c=1
-  [ "$(tr '\n' ' ' < "$T/x86clean/x86legacy.txt")" = "src=2 lib=2 corpus=6 " ] || c=1
+  [ "$(tr '\n' ' ' < "$T/x86clean/x86legacy.txt")" = "src=2 lib=2 corpus=6 refused=0 " ] || c=1
   [ "$c" = 0 ] || { printf '%s\n' "$out" | sed 's/^/     /'; cat "$T/x86clean/x86fn.bad" 2>/dev/null | sed 's/^/     bad: /'; }
   chk "$c" "x86 census self-test: per set and cause, a function once per set, legacy wins, lib/ resolved, package rows attributed, spaced names and <no source> placed"
   ## A broken channel is refused by name, never counted as fewer functions.
-  x86plant x86lost; sed -i.bak 's/^#x86fn-end rows=4 lost=0$/#x86fn-end rows=4 lost=1/' "$T/x86lost/self.rows"
+  x86plant x86lost; sed -i.bak 's/^#x86fn-end rows=4 lost=0 legacy=2 unpaired=0$/#x86fn-end rows=4 lost=1 legacy=2 unpaired=0/' "$T/x86lost/self.rows"
   x86_collect "$T/x86lost"; c=0; grep -q '^self: the channel lost 1 rows$' "$T/x86lost/x86fn.bad" || c=1
   chk "$c" "x86 census self-test: a walk that lost a row is broken, by name"
   x86plant x86trail; sed -i.bak '/^#x86fn-end/d' "$T/x86trail/c.test_p.al.rows"
@@ -943,8 +1030,8 @@ if [ "$SELFTEST" = 1 ]; then
   x86plant x86count; sed -i.bak '2d' "$T/x86count/self.rows"
   x86_collect "$T/x86count"; c=0; grep -q '^self: the trailer counts 4 rows, the channel holds 3$' "$T/x86count/x86fn.bad" || c=1
   chk "$c" "x86 census self-test: a trailer disagreeing with its rows is broken, by name"
-  x86plant x86noset; printf '%s\n' '#x86fn legacy unbuilt /elsewhere/x.al:1:1 x::f' '#x86fn-end rows=1 lost=0' > "$T/x86noset/c.test_z.al.rows"
-  sed -i.bak 's/^#x86fn-end rows=4 lost=0$/#x86fn-end rows=4 lost=2/' "$T/x86noset/self.rows"
+  x86plant x86noset; printf '%s\n' '#x86fn legacy unbuilt /elsewhere/x.al:1:1 x::f' '#x86fn-end rows=1 lost=0 legacy=1 unpaired=0' > "$T/x86noset/c.test_z.al.rows"
+  sed -i.bak 's/^#x86fn-end rows=4 lost=0 legacy=2 unpaired=0$/#x86fn-end rows=4 lost=2 legacy=2 unpaired=0/' "$T/x86noset/self.rows"
   x86_collect "$T/x86noset"; c=0; grep -q '^a row whose file is in no set: ' "$T/x86noset/x86fn.bad" || c=1
   grep -q '^self: the channel lost 2 rows$' "$T/x86noset/x86fn.bad" || c=1
   chk "$c" "x86 census self-test: a row in no set is reported, not dropped, beside a broken walk"
@@ -952,9 +1039,9 @@ if [ "$SELFTEST" = 1 ]; then
   x86plant x86plus
   printf '%s\n' '#x86fn ir plain src/main.al:1:1 main::main' '#x86fn legacy selector src/lower.al:9:1 lower::f' \
     "#x86fn ir plain $ROOT/target/x/../../lib/base/v.al:3:5 base__v::grow" '#x86fn legacy entry package.al:22:1 _start' \
-    '#x86fn legacy unbuilt src/lower.al:40:1 lower::g' '#x86fn-end rows=5 lost=0' > "$T/x86plus/self.rows"
+    '#x86fn legacy unbuilt src/lower.al:40:1 lower::g' '#x86fn-end rows=5 lost=0 legacy=3 unpaired=0' > "$T/x86plus/self.rows"
   x86_collect "$T/x86plus"; x86_report "$T/x86plus" >/dev/null 2>&1
-  printf 'src=2\nlib=2\ncorpus=6\n' > "$T/xbase"
+  printf 'src=2\nlib=2\ncorpus=6\nrefused=0\n' > "$T/xbase"
   W="$T/x86clean"; out="$(x86legacy_ratchet "$T/xbase" 2>&1)"; rc=$?
   chk "$([ "$rc" = 0 ] && [ -z "$out" ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: held at the ceiling, silently (rc=$rc)"
   W="$T/x86plus"; out="$(x86legacy_ratchet "$T/xbase" 2>&1)"; rc=$?
@@ -962,35 +1049,99 @@ if [ "$SELFTEST" = 1 ]; then
   printf '%s\n' "$out" | grep -q 'MORE src functions through the legacy emitter than the ceiling: 2 -> 3' || c=1
   printf '%s\n' "$out" | grep -q 'src-legacy-ok: #<issue>' || c=1
   chk "$c" "x86 legacy ratchet self-test: a PLANTED extra legacy emission turns it red, naming the set (rc=$rc)"
-  printf 'src=2\n## src-legacy-ok: #1084 — planted: lower::g was miscompiled by the selector and is refused now.\nlib=2\ncorpus=6\n' > "$T/xbase_ack"
+  printf 'src=2\n## src-legacy-ok: #1084 — planted: lower::g was miscompiled by the selector and is refused now.\nlib=2\ncorpus=6\nrefused=0\n' > "$T/xbase_ack"
   out="$(x86legacy_ratchet "$T/xbase_ack" 2>&1)"; rc=$?
   c=0; [ "$rc" = 0 ] || c=1; printf '%s\n' "$out" | grep -q 'src is 1 ABOVE the ceiling 2 -> 3, ACKNOWLEDGED' || c=1
   chk "$c" "x86 legacy ratchet self-test: a cited ack holds the excess and prints it (rc=$rc)"
-  printf 'src=2\n## src-legacy-ok: it is fine.\nlib=2\ncorpus=6\n' > "$T/xbase_nocite"
+  printf 'src=2\n## src-legacy-ok: it is fine.\nlib=2\ncorpus=6\nrefused=0\n' > "$T/xbase_nocite"
   x86legacy_ratchet "$T/xbase_nocite" >/dev/null 2>&1; rc=$?
   chk "$([ "$rc" = 2 ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: an ack citing no issue is refused (rc=$rc)"
-  printf 'src=4\nlib=2\ncorpus=6\n' > "$T/xbase_fell"
+  printf 'src=4\nlib=2\ncorpus=6\nrefused=0\n' > "$T/xbase_fell"
   out="$(x86legacy_ratchet "$T/xbase_fell" 2>&1)"; rc=$?
   c=0; [ "$rc" = 0 ] || c=1; printf '%s\n' "$out" | grep -q 'NOTE — src FELL 4 -> 3; lower the ceiling' || c=1
   chk "$c" "x86 legacy ratchet self-test: a fall passes with a note to lower the ceiling (rc=$rc)"
   printf 'src=2\nlib=1\n' > "$T/xbase_nocorpus"
   x86legacy_ratchet "$T/xbase_nocorpus" >/dev/null 2>&1; rc=$?
   chk "$([ "$rc" = 2 ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: a baseline naming no corpus is unusable (rc=$rc)"
-  printf 'src=2\nlib=x\ncorpus=6\n' > "$T/xbase_bad"
+  printf 'src=2\nlib=x\ncorpus=6\nrefused=0\n' > "$T/xbase_bad"
   x86legacy_ratchet "$T/xbase_bad" >/dev/null 2>&1; rc=$?
   chk "$([ "$rc" = 2 ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: a malformed baseline is not a pass (rc=$rc)"
   x86legacy_ratchet "$T/nope" >/dev/null 2>&1; rc=$?
   chk "$([ "$rc" = 2 ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: no baseline is not a pass (rc=$rc)"
   W="$T/x86clean"; out="$(x86legacy_ratchet "$X86_BASELINE" 2>&1)"; rc=$?
   chk "$([ "$rc" != 2 ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: the committed scripts/ir_census.x86legacy.baseline parses (rc=$rc)"
-  ## Every `emit_fn` call writes its row: the committed tree, then a planted caller without one.
-  out="$(x86_src_hooks)"; rc=$?
-  chk "$([ "$rc" = 0 ] && [ -z "$out" ] && echo 0 || echo 1)" "x86 census self-test sources: every emit_fn call in src/lower.al writes its census row (rc=$rc)"
-  printf '%s\n' 'emit_fn := fn(d : Decl) {' '}' '  x86fn_row(X86Emit.XeTest, src, d, "", "", "")' '  emit_fn(d, ti, sb, ptr(pcx), nl)' \
-    '  ## a comment naming emit_fn(d) is not a call' '  other(d)' '  emit_fn(gd, 0, sb, ptr(ipcx), nl)' > "$T/lower_planted.al"
-  out="$(x86_src_hooks "$T/lower_planted.al")"; rc=$?
-  c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'lower_planted.al:7: ' || c=1
-  chk "$c" "x86 census self-test sources: a PLANTED emit_fn call without a row is named (rc=$rc)"
+  printf 'src=2\nlib=2\ncorpus=6\n' > "$T/xbase_norefused"
+  x86legacy_ratchet "$T/xbase_norefused" >/dev/null 2>&1; rc=$?
+  chk "$([ "$rc" = 2 ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: a baseline naming no refused count is unusable (rc=$rc)"
+  ## #2013: `emit_fn` counts its own entries. A PLANTED aliased caller (`ef := emit_fn; ef(…)`) enters it
+  ## and writes no row: the trailer then counts one legacy entry more than the channel holds.
+  x86plant x86alias; sed -i.bak 's/^#x86fn-end rows=4 lost=0 legacy=2 unpaired=0$/#x86fn-end rows=4 lost=0 legacy=3 unpaired=1/' "$T/x86alias/self.rows"
+  x86_collect "$T/x86alias"; c=0
+  grep -q '^self: emit_fn was entered 3 times, the channel holds 2 legacy rows (a caller that writes no row)$' "$T/x86alias/x86fn.bad" || c=1
+  [ "$(wc -l < "$T/x86alias/x86fn.bad" | tr -d ' ')" = 1 ] || c=1
+  chk "$c" "x86 census self-test: a PLANTED aliased emit_fn caller (an entry with no row) breaks its walk, by name"
+  x86plant x86oldtrail; sed -i.bak 's/^#x86fn-end rows=4 lost=0 legacy=2 unpaired=0$/#x86fn-end rows=4 lost=0 legacy=2/' "$T/x86oldtrail/self.rows"
+  x86_collect "$T/x86oldtrail"; c=0; grep -q "^self: malformed trailer '#x86fn-end rows=4 lost=0 legacy=2'$" "$T/x86oldtrail/x86fn.bad" || c=1
+  chk "$c" "x86 census self-test: a trailer without the unpaired count is malformed, not trusted"
+  ## A walk that failed before emission (an empty channel) is broken, never a walk that emitted nothing.
+  x86plant x86empty; : > "$T/x86empty/t.test_package_q.rows"
+  x86_collect "$T/x86empty"; c=0
+  grep -q '^t.test_package_q: the channel is empty: the walk ended before its emission did$' "$T/x86empty/x86fn.bad" || c=1
+  chk "$c" "x86 census self-test: a PLANTED test walk that failed before emission is broken, by name"
+  ## Review of #2019: a legacy row with no `emit_fn` call and a call with no row cancel out in the
+  ## totals (legacy=2, 2 rows); the pairing count still breaks the walk, by name.
+  x86plant x86pair; sed -i.bak 's/^#x86fn-end rows=4 lost=0 legacy=2 unpaired=0$/#x86fn-end rows=4 lost=0 legacy=2 unpaired=2/' "$T/x86pair/self.rows"
+  x86_collect "$T/x86pair"; c=0
+  grep -q '^self: 2 legacy rows and emit_fn entries are unpaired ' "$T/x86pair/x86fn.bad" || c=1
+  [ "$(wc -l < "$T/x86pair/x86fn.bad" | tr -d ' ')" = 1 ] || c=1
+  chk "$c" "x86 census self-test: a PLANTED rowless call cancelling an entryless row is unpaired, by name"
+  ## Review of #2019: the background test walk must finish and leave a channel per listed source. A
+  ## PLANTED test walk that died after the self-build (rc 137, no tests.secs) with one listed source
+  ## never walked is broken by name; an empty `tests.list` is broken too.
+  x86plant x86tests; printf 'p\ttest/package/q\nf\ttest/m.al\n' > "$T/x86tests/tests.list"
+  : > "$T/x86tests/walks.bad"; x86_tests_check "$T/x86tests" 137; x86_collect "$T/x86tests"; c=0
+  grep -qx 'tests: the background walks exited rc=137' "$T/x86tests/x86fn.bad" || c=1
+  grep -qx 'tests: the test walk did not finish (no tests.secs)' "$T/x86tests/x86fn.bad" || c=1
+  grep -qx 't.test_m.al: no test walk recorded' "$T/x86tests/x86fn.bad" || c=1
+  [ "$(wc -l < "$T/x86tests/x86fn.bad" | tr -d ' ')" = 3 ] || c=1
+  x86plant x86tdone; printf 'p\ttest/package/q\n' > "$T/x86tdone/tests.list"; echo 2 > "$T/x86tdone/tests.secs"
+  : > "$T/x86tdone/walks.bad"; x86_tests_check "$T/x86tdone" 0; x86_collect "$T/x86tdone"
+  [ ! -s "$T/x86tdone/x86fn.bad" ] || c=1
+  x86plant x86tnone; : > "$T/x86tnone/tests.list"; echo 0 > "$T/x86tnone/tests.secs"
+  : > "$T/x86tnone/walks.bad"; x86_tests_check "$T/x86tnone" 0; x86_collect "$T/x86tnone"
+  grep -q '^tests: no @test source listed ' "$T/x86tnone/x86fn.bad" || c=1
+  [ "$c" = 0 ] || cat "$T"/x86t*/x86fn.bad | sed 's/^/     bad: /'
+  chk "$c" "x86 census self-test: a PLANTED missing test walk (job died, no completion marker, a listed source with no channel) and an empty test list are broken, by name; a finished one is clean"
+  ## The corpus walks by exit code: 0 a walk (an absent channel is broken by x86_collect), 124 and a
+  ## signal broken by name, any other exit a refusal held by the `refused` ceiling; a missing run broken.
+  cw="$T/x86corpus"; rm -rf "$cw"; mkdir -p "$cw/x86"
+  printf '%s\n' test/a.al test/b.al test/c.al test/d.al test/e.al test/f.al test/g.al > "$cw/list"
+  printf '1 0\n' > "$cw/s.x86_64.test_a.al.n"; printf '%s\n' '#x86fn ir plain test/a.al:1:1 a::main' '#x86fn-end rows=1 lost=0 legacy=0 unpaired=0' > "$cw/s.x86_64.test_a.al.x86fn"
+  printf '0 1\n' > "$cw/s.x86_64.test_b.al.n"; printf '%s\n' '#x86fn legacy unbuilt test/b.al:1:1 b::f' > "$cw/s.x86_64.test_b.al.x86fn"
+  printf '0 40\n' > "$cw/s.x86_64.test_c.al.n"
+  printf '0 124\n' > "$cw/s.x86_64.test_d.al.n"
+  printf '0 139\n' > "$cw/s.x86_64.test_e.al.n"
+  printf '0 0\n' > "$cw/s.x86_64.test_f.al.n"
+  ( W="$cw"; x86_corpus_walks "$cw/list" "$cw/x86" ); x86_collect "$cw/x86"; ( x86_report "$cw/x86" >/dev/null 2>&1 )
+  c=0
+  [ "$(tr '\n' ' ' < "$cw/x86/corpus.refused")" = "test/b.al test/c.al " ] || c=1
+  grep -q '^c.test_d.al: the x86_64 run timed out (rc=124); its rows are not counted$' "$cw/x86/x86fn.bad" || c=1
+  grep -q '^c.test_e.al: the x86_64 run died by a signal (rc=139); its rows are not counted$' "$cw/x86/x86fn.bad" || c=1
+  grep -q '^c.test_g.al: no x86_64 run recorded$' "$cw/x86/x86fn.bad" || c=1
+  grep -q '^c.test_f.al: the channel is empty: ' "$cw/x86/x86fn.bad" || c=1
+  [ "$(wc -l < "$cw/x86/x86fn.bad" | tr -d ' ')" = 4 ] || c=1
+  grep -qx 'refused=2' "$cw/x86/x86legacy.txt" || c=1
+  [ "$c" = 0 ] || sed 's/^/     bad: /' "$cw/x86/x86fn.bad"
+  chk "$c" "x86 census self-test: corpus walks by exit code — refusals counted, a timeout, a signal, a missing run and an empty channel broken by name"
+  ## A program that stops emitting raises `refused`, which the ceiling holds.
+  W="$cw/x86"; printf 'src=0\nlib=0\ncorpus=0\nrefused=1\n' > "$T/xbase_ref"; out="$(x86legacy_ratchet "$T/xbase_ref" 2>&1)"; rc=$?
+  c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'refuses MORE corpus programs than the ceiling: 1 -> 2' || c=1
+  chk "$c" "x86 legacy ratchet self-test: a PLANTED newly refused corpus program turns it red (rc=$rc)"
+  ## `emit_fn` counts its entry as its first statement, and that is its only census call.
+  c=0
+  awk '/^pub emit_fn := fn\(/ { getline; while ($0 ~ /^ *##/) getline; if ($0 ~ /^  x86fn_legacy_entry\(\)$/) ok = 1 } END { exit !ok }' "$ROOT/src/lower.al" || c=1
+  [ "$(grep -c 'x86fn_legacy_entry()' "$ROOT/src/lower.al")" = 1 ] || c=1
+  chk "$c" "x86 census self-test sources: emit_fn's first statement counts its entry, once"
   echo "ir_census self-test: $st_n checks, $st_fail failed"
   [ "$st_fail" = 0 ] || exit 1
   exit 0
@@ -1000,7 +1151,8 @@ fi
 # Absolute: the test walk runs a package's tests from inside its directory.
 case "$AL" in /*) ;; *) AL="$(cd "$(dirname "$AL")" && pwd)/$(basename "$AL")" ;; esac
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+# The background walks (`x86_bg_start`) die with the census, with every descendant (`x86_kill_tree`).
+trap '[ -z "$X86_BG" ] || { x86_kill_tree "$X86_BG"; wait "$X86_BG" 2>/dev/null; }; rm -rf "$W"' EXIT
 
 # The verb must exist and prove itself before its numbers mean anything: a compiler without the
 # builder, or one whose verifier refuses nothing, would print a census of nothing.
@@ -1012,6 +1164,8 @@ if [ "$st_rc" != 0 ] || ! grep -q '^ir self-test: [0-9]* passed, 0 failed$' "$W/
   exit 1
 fi
 grep '^ir self-test: ' "$W/selftest"
+# #2013: the self-build and the test walk of the x86 emission census start now, beside the corpus passes.
+[ "$TARGETS" = 1 ] && x86_bg_start
 
 # ---- corpus: one `alatyr ir <file>` per tracked program ----
 git ls-files 'test/*.al' | sort -u > "$W/corpus.list"
@@ -1076,8 +1230,6 @@ if [ "$TARGETS" = 1 ]; then
     x86_collect "$W/x86"
     x86_report "$W/x86"
     cp "$W/x86/x86legacy.txt" "$W/x86legacy.txt"
-    x86_unhooked="$(x86_src_hooks)" || x86rc=1
-    [ -z "$x86_unhooked" ] || { echo "x86 emission census: an \`emit_fn\` call writes no census row:"; printf '%s\n' "$x86_unhooked" | sed 's/^/  /'; }
     [ -s "$W/x86/x86fn.bad" ] && x86rc=1
     if [ "$RATCHET_WRITE" = 1 ]; then
       awk -F'\t' '{print $1"="$4}' "$W/targets.txt" > "$BASELINE" || exit 2
@@ -1088,9 +1240,9 @@ if [ "$TARGETS" = 1 ]; then
       exit 0
     fi
     if [ "$GATE" = 1 ]; then
-      echo "x86 legacy gate: $(tr '\n' ' ' < "$W/x86legacy.txt")total=$(awk -F= '{s += $2} END {print s + 0}' "$W/x86legacy.txt")"
+      echo "x86 legacy gate: $(tr '\n' ' ' < "$W/x86legacy.txt")total=$(awk -F= '$1 != "refused" {s += $2} END {print s + 0}' "$W/x86legacy.txt")"
       if [ "$x86rc" != 0 ]; then
-        echo "*** x86 legacy gate: FAIL — the emission census is incomplete (a broken walk, an unhooked emit_fn, or the self-build, above) ***"
+        echo "*** x86 legacy gate: FAIL — the emission census is incomplete (a broken walk, or the self-build, above) ***"
         analyse_rc=1
       elif ! x86legacy_ratchet "$X86_BASELINE"; then
         echo "*** x86 legacy gate: FAIL — x86_64 emits more functions through the legacy emitter (above) ***"; analyse_rc=1
