@@ -779,6 +779,25 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
 ## (`x86_plain_label`, in the parent: its parts live in sibling modules this file cannot name).
 sx_plain_label := fn(x : SxX, d : Decl) -> bool { x86_plain_label(x.decls, x.src, d) }
 
+## The label a selected function is defined under. `SlPlain`: the legacy mangled label of a plain
+## function. `SlNarrow`: the IR-built copy of a function whose signature holds a narrow-element view,
+## under `sx_nv_label` (no export alias: a foreign caller reaches the legacy one). `SlInst`: the generic
+## instance at the written type arguments passed beside it (`ir::IrTArgs`), under `emit_generic_label`
+## (#1994).
+SxLbl := enum { SlPlain, SlNarrow, SlInst }
+
+## No type arguments: the `IrTArgs` a plain function or a narrow-view copy is selected with.
+sx_no_targs := fn() -> ir::IrTArgs { ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0) }
+
+## Whether `d` may be defined under label `lk`. An instance's label was admitted by
+## `x86_inst_label_ok` before it was built (`x86_isel_try_inst`); an export alias stays legacy.
+sx_label_ok := fn(x : SxX, d : Decl, lk : SxLbl) -> bool {
+  match lk {
+    SlInst => { export_name(x.src, d.name_start, d.name_len).n == 0 }
+    SlPlain | SlNarrow => { sx_plain_label(x, d) }
+  }
+}
+
 ## `%r = syscall %nr(args…)` (ABI §5): the Linux x86_64 system-call convention — the number in %rax,
 ## up to six arguments in %rdi, %rsi, %rdx, %r10, %r8, %r9, `syscall`, the result in %rax. Argument
 ## position 3 uses %r10 (not %rcx — the `syscall` instruction clobbers %rcx and %r11).
@@ -1002,44 +1021,66 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
 ## written; the caller rewinds it — when the function is refused. The labels are the ones `emit_fn`
 ## writes for a plain function: an `@export` alias, the mangled label, `.globl` where the legacy
 ## emitter makes it global. A `_start` (the process entry, not a function) is left to `emit_fn`.
-## `nvc`: select the IR-built copy of a function whose signature holds a narrow-element view, under
-## the label `sx_nv_label` spells instead (no export alias: a foreign caller reaches the legacy one).
-sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, nvc : bool) -> bool {
+## The label `sx_fn` defines (`SxLbl`; `t` the written type arguments of an `SlInst`).
+sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk : SxLbl, t : ir::IrTArgs) -> bool {
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
-  if np > SX_MAX_ARGS or not sx_plain_label(x, d) { return false }
+  if np > SX_MAX_ARGS or not sx_label_ok(x, d, lk) { return false }
   if sx_is_entry(x.src, d) { return false }
   ## #1813: sixteen bytes below the objects for the hidden result pointer's slot (`SxX.sret`).
   mut frame := x.ftop
   sro : Option(i64) = x.sret
   match sro { Some(so) => { frame = x.ftop + 16 }; None => {} }
   sx_put(sb, "# ir: selected from the shared IR\n")
-  if nvc {
-    if mangled_symbol_is_global(x.src, d) {
-      sx_put(sb, ".globl ")
+  match lk {
+    SlNarrow => {
+      if mangled_symbol_is_global(x.src, d) {
+        sx_put(sb, ".globl ")
+        sx_nv_label(sb, x.src, d)
+        sx_put(sb, "\n")
+      }
       sx_nv_label(sb, x.src, d)
-      sx_put(sb, "\n")
     }
-    sx_nv_label(sb, x.src, d)
-  } else {
-    exn := export_name(x.src, d.name_start, d.name_len)
-    if exn.n != 0 and entry_export_moved(d.mod_start, d.mod_len, d.name_start, d.name_len) == false {
-      sx_put(sb, ".global ")
-      sx_put(sb, str_at(x.src + exn.s, exn.n))
-      sx_put(sb, "\n")
-      sx_put(sb, str_at(x.src + exn.s, exn.n))
-      sx_put(sb, ":\n")
+    SlInst => {
+      if mangled_symbol_is_global(x.src, d) {
+        sx_put(sb, ".globl ")
+        emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+        sx_put(sb, "\n")
+      }
+      emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
     }
-    if mangled_symbol_is_global(x.src, d) {
-      sx_put(sb, ".globl ")
-      emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
-      sx_put(sb, "\n")
-    }
-    emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+    SlPlain => { sx_fn_plain_label(sb, x, d) }
   }
+  sx_fn_body(sb, x, d, a, np, frame)
+}
+
+## The labels `emit_fn` writes for a plain function: an `@export` alias, `.globl` where the legacy
+## emitter makes it global, the mangled label.
+sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl) {
+  exn := export_name(x.src, d.name_start, d.name_len)
+  if exn.n != 0 and entry_export_moved(d.mod_start, d.mod_len, d.name_start, d.name_len) == false {
+    sx_put(sb, ".global ")
+    sx_put(sb, str_at(x.src + exn.s, exn.n))
+    sx_put(sb, "\n")
+    sx_put(sb, str_at(x.src + exn.s, exn.n))
+    sx_put(sb, ":\n")
+  }
+  if mangled_symbol_is_global(x.src, d) {
+    sx_put(sb, ".globl ")
+    emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+    sx_put(sb, "\n")
+  }
+  emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+}
+
+## The function after its label: frame, parameters, instructions, the shared return and its literals.
+## `frame` is `x.ftop` plus the sixteen bytes of the hidden result pointer's slot when it has one
+## (`sx_fn`); `np` is the parameter count, read there too.
+sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, np : usize, frame : i64) -> bool {
   sx_put(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n")
   if frame != 0 { sx_put(sb, "  subq $"); sx_int(sb, frame); sx_put(sb, ", %rsp\n") }
   ## #1813: the hidden result pointer arrives in %rdi and the parameters from %rsi on (`sx_sret`).
+  sro : Option(i64) = x.sret
   mut srt := false
   match sro {
     Some(so) => {
@@ -1084,13 +1125,28 @@ x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src
   d : Decl = deref(lower_ctx::decl_get(decls, di))
   if d.is_fn and ir::sig_has_narrow_view(src, d) {
     if sx_nv_in(di) {
-      nvsel : X86Emit = sx_sel(decls, di, sb, src, a, true)
+      nvsel : X86Emit = sx_sel(decls, di, sb, src, a, SxLbl.SlNarrow)
       if not x86fn_selected(nvsel) { panic("selfhost: x86 isel — the plan admitted an IR-built copy (#1622) the selector then refused") }
       x86fn_row(X86Emit.XeIrNarrowCopy, src, d, "", "", "")
     }
     return X86Emit.XeNarrowView
   }
-  sx_sel(decls, di, sb, src, a, false)
+  sx_sel(decls, di, sb, src, a, SxLbl.SlPlain)
+}
+
+## #1994, `docs/ir.md` §7.2 slice 6: the hook in `emit_program`'s instance loop. Emit instance `ii` of
+## mono's list — generic declaration `gi` at the written type arguments `t` — from the shared IR under
+## its legacy instance label, when that label is a plain one (`x86_inst_label_ok`), its signature holds
+## no narrow-element view, and the builder, the verifier and this selector all take it. Answers
+## whether it did; on false nothing was written and the caller emits the instance the legacy way.
+pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, gi))
+  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) { return false }
+  if ir::sig_has_narrow_view(src, d) { return false }
+  mut ia := a
+  p := ir::prog_new(ia)
+  si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
+  x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
 }
 ## The path of declaration `di` in `emit_program`'s loop: `x86_isel_try` when IR selection is on
 ## (`ir_on`, `X86_IR_SELECT`), else `XeIrOff` (`alatyr x86-legacy`). Not `XeIr`: emit it with `emit_fn`.
@@ -1114,7 +1170,7 @@ pub X86Emit := enum {
   XeNarrowView,         ## legacy: its signature holds a narrow-element view, so its own label stays legacy
   XeEntry,              ## legacy: `_start`, the process entry, which the selector leaves to `emit_fn`
   XeIrOff,              ## legacy: IR selection is off (`alatyr x86-legacy`)
-  XeInstance,           ## legacy: a generic instance body (the IR builder refuses `CGeneric`)
+  XeInstance,           ## legacy: a generic instance body the shared IR did not take (#1994 takes scalar ones)
   XeUncheckedInstance,  ## legacy: an UNCHECKED instance (Comptime §7.5, CT-11)
   XeTest                ## legacy: a `@test` body in the TOOL-5 test artifact
 }
@@ -1218,7 +1274,7 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
         sa : rt::Arena = deref(mar)
         fn0 := SX_FN
         mark := sb.len
-        how : X86Emit = sx_sel(decls, i, sb, src, sa, true)
+        how : X86Emit = sx_sel(decls, i, sb, src, sa, SxLbl.SlNarrow)
         ok := x86fn_selected(how)
         sb.len = mark
         SX_FN = fn0
@@ -1260,7 +1316,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
             sa : rt::Arena = deref(mar)
             fn0 := SX_FN
             mark := sb.len
-            how : X86Emit = sx_sel(decls, r, sb, src, sa, false)
+            how : X86Emit = sx_sel(decls, r, sb, src, sa, SxLbl.SlPlain)
             ok = x86fn_selected(how)
             sb.len = mark
             SX_FN = fn0
@@ -1274,15 +1330,22 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
   }
 }
 
-## Build, verify and select declaration `di` into `sb` (`nvc`: as its IR-built copy, see `sx_fn`).
+## Build, verify and select declaration `di` into `sb` under label `lk` (see `SxLbl`).
 ## Answers `XeIr` when it did; otherwise nothing was written, and the answer is why (#1993).
-sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, nvc : bool) -> X86Emit {
+sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, lk : SxLbl) -> X86Emit {
   mut ia := a
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
+  d : Decl = deref(lower_ctx::decl_get(decls, di))
+  sx_sel_in(decls, d, p, si, sb, src, ia, lk, sx_no_targs())
+}
+
+## Select the built and verified function `si` of declaration `d` into `sb` under label `lk` (`t`: see
+## `sx_fn`).
+## Answers `XeIr` when it did; otherwise nothing was written, and the answer is why (#1993).
+sx_sel_in := fn(decls : ptr(rt::Vec), d : Decl, p : ir::IrProg, si : ir::SelIn, in out sb : rt::StrBuf, src : ptr(u8), in out ia : rt::Arena, lk : SxLbl, t : ir::IrTArgs) -> X86Emit {
   match si {
     SiBuilt(f) => {
-      d : Decl = deref(lower_ctx::decl_get(decls, di))
       fo := ir::frame_place(f, ia, 0)
       mut vb : i64 = i64(ir::fn_nvregs(f)) * 8
       if vb % 16 != 0 { vb = vb + 8 }
@@ -1293,7 +1356,7 @@ sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr
       if ir::fn_ret_words(f) > 0 and fn_returns_sret(d, decls, src, ia) { so = Option(i64).Some(0 - (vb + ob + 8)) }
       x := SxX(f = f, p = p, src = src, decls = decls, fid = SX_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo, ftop = vb + ob, sret = so)
       mark := sb.len
-      if sx_fn(sb, x, d, ia, nvc) {
+      if sx_fn(sb, x, d, ia, lk, t) {
         SX_FN = SX_FN + 1
         return X86Emit.XeIr
       }
