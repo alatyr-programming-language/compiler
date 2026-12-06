@@ -4030,13 +4030,22 @@ emit_rv_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : p
       if pidx >= 0 { if rv_param_out_scalar(params_head, src, decls, pidx) { outscalar = true } }
       useframe := (bidx < 0) and (not isagg) and (not outscalar) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
       gname := str_at((src + ns), nl)
+      ## #1991 — a module-level const read whose name ANOTHER module also spells folds to its value,
+      ## as x86_64's `const_rhs` does, instead of addressing the bare-name label the two share. `None`
+      ## ⇒ the label path below, unchanged. Locals, parameters and match bindings outrank it: the gate
+      ## is the same one the label arm uses.
+      civ := lower_layout::const_ref_int_value(decls, src, ns, nl)
+      mut cfold := false
+      mut cval : i64 = 0
+      if lower_layout::opt_i64_is_some(civ) { cfold = true ; cval = lower_layout::opt_i64_or(civ, 0) }
       if bidx >= 0 { push_str(sb, "  ld a0, ") ; push_int(sb, bbase + (bidx + 1) * 8) ; push_str(sb, "(s0)\n") }
       if (bidx < 0) and outscalar { push_str(sb, "  ld t1, ") ; push_int(sb, voff) ; push_str(sb, "(s0)\n  ld a0, 0(t1)\n") }
       if useframe { push_str(sb, "  ld a0, ") ; push_int(sb, voff) ; push_str(sb, "(s0)\n") }
-      if (bidx < 0) and (not isagg) and (not outscalar) and (not useframe) and isglob {
+      if (bidx < 0) and (not isagg) and (not outscalar) and (not useframe) and cfold { push_str(sb, "  li a0, ") ; push_int(sb, cval) ; push_str(sb, "\n") }
+      if (bidx < 0) and (not isagg) and (not outscalar) and (not useframe) and (not cfold) and isglob {
         push_str(sb, "  la a0, ") ; push_str(sb, gname) ; push_str(sb, "\n  ld a0, 0(a0)\n")
       }
-      if (bidx < 0) and (not isagg) and (not outscalar) and (not useframe) and (not isglob) { push_str(sb, "  ebreak # unresolved var\n") }
+      if (bidx < 0) and (not isagg) and (not outscalar) and (not useframe) and (not cfold) and (not isglob) { push_str(sb, "  ebreak # unresolved var\n") }
       if (bidx < 0) and isagg { push_str(sb, "  ebreak # bare struct/array value (copy/arg deferred)\n") }
     }
     Expr::Field(base, fs, fl) => {
@@ -7850,6 +7859,9 @@ emit_rv_fn := fn(d : Decl, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8),
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return }
   ## #1633: a whole `p = v` into an `out` / `in out` struct or enum parameter is refused, never dropped.
   lower_layout::refuse_inout_agg_whole_assign(d, src, decls)
+  ## #1991 — publish the module of the function being emitted, so a module-level const read inside it
+  ## resolves in THIS module's text (Modules §2/§3) instead of by the bare name alone.
+  lower_layout::set_const_ref_module(d.mod_start, d.mod_len)
   fname := str_at((src + d.name_start), d.name_len)
   isgen := rv_fn_is_generic(d.params_head, src, a)
   ## GENERICS (§8 mono): a generic fn emits NO standalone body — each instance is emitted separately.
