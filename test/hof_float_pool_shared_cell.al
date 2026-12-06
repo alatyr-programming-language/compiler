@@ -25,7 +25,7 @@
 ## now ASSEMBLES and LINKS and the program reaches its own trap, instead of `as` refusing the file
 ## outright. Only x86_64 exercises the arithmetic, and there a mis-keyed dedup would show as a wrong
 ## value rather than as a duplicate symbol.
-scale := fn(g : u64, x : u64) -> u64 {
+scale := fn(g : fn(u64) -> u64, x : u64) -> u64 {
   up := 3.5
   down := 1.25
   return g(x) + g(x) + u64(up) - u64(down)

@@ -9796,7 +9796,70 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
 ## gives it a type (an annotated binding, a `return`, the fn's tail, or the other operand of a binary
 ## operator — Types §2.3), and the context REWRITES its record (`sema_vty_push`). An expression sema
 ## cannot type stays `VcUnknown`: the census counts it as a sema gap, and nothing defaults it (§3.8.4).
+## Issue #1762 — whether the callee name at `s` follows a `.` (a method call `a.f(b)`, Types §4.5),
+## which names a function, not a local.
+sema_after_dot := fn(src : ptr(u8), s : usize) -> bool {
+  mut p := s
+  while p > 0 and (str_at((src + p - 1), 1) == " " or str_at((src + p - 1), 1) == "\n") { p -= 1 }
+  p > 0 and str_at((src + p - 1), 1) == "."
+}
+## Issue #1762 — the function whose body `check_stmts` is judging (its body head and parameter count),
+## set as each function's check begins and left set through its tail expression (a later
+## function's check overwrites it; another body's offsets never match). `check` keeps a nested block's locals until the function ends,
+## so the fence below judges only a local that is surely in scope at any later point of that body: a
+## parameter, or a binding of the body's own top-level statement list. A binding inside a nested block,
+## loop, match arm or lambda is not judged.
+mut SEMA_FN_BODY : usize = 0
+mut SEMA_FN_ARITY : usize = 0
+sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize, a : ptr(mut rt::Arena)) -> bool {
+  mut idx : usize = 0
+  mut found := false
+  mut i : usize = 0
+  while i < nloc {
+    l := lvec_at(locals, i)
+    if streq(src, l.ns, l.nl, s, n) { idx = i; found = true }
+    i += 1
+  }
+  if not found or SEMA_FN_BODY == 0 { return false }
+  ## A binding that holds a function value (a lifted lambda, a function's name) is one scalar word to
+  ## the type records (Functions §1.5), and a call through it is the call it names.
+  if lvec_at(locals, idx).prov == prov_fn_value() { return false }
+  if idx < SEMA_FN_ARITY { return true }
+  dns := lvec_at(locals, idx).ns
+  ## 0 is what `sema_stmt_bind_ns` answers for a statement that binds nothing, so a record at offset 0
+  ## is not judged, nor one whose offset does not spell the name.
+  if dns == 0 or dns >= s or not streq(src, dns, n, s, n) { return false }
+  mut h := SEMA_FN_BODY
+  while h != 0 {
+    if sema_stmt_bind_ns(h) == dns { return true }
+    h = stmt_next_at(h, a)
+  }
+  false
+}
+## The name offset a top-level `Stmt::Assign` binds, or 0 for any other statement.
+sema_stmt_bind_ns := fn(h : usize) -> usize {
+  st := deref(stmt_p(Stmt, h))
+  match st {
+    Stmt::Assign(ns, nl, v, nx) => { ns }
+    Stmt::While | Stmt::FieldAssign | Stmt::FieldPathAssign | Stmt::Return | Stmt::If | Stmt::Match
+      | Stmt::For | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::Loop
+      | Stmt::Unchecked | Stmt::AllocWith | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf
+      | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => { 0 }
+  }
+}
 pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
+  ## Issue #1762 — Declarations §5/§6.1: a local shadows a module function of its name, so a call
+  ## through a local whose declared type is a plain value (integer, bool, `str`, array) names a value
+  ## that is not callable. It used to call the module function, or compiled with no callee at all.
+  ncs := expr_call_callee_span(e)
+  if ncs.n != 0 and nloc != 0 and not ecallee_is(ncs.s) and not sema_after_dot(src, ncs.s) {
+    nlk := local_lookup(locals, nloc, src, ncs.s, ncs.n)
+    k := nlk.ty.kind
+    if nlk.found and not nlk.poison and (kind_is_int(k) or kind_is_bool(k) or kind_is_str(k) or kind_is_array(k))
+      and sema_local_in_scope_at(locals, nloc, src, ncs.s, ncs.n, a) {
+      return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
+    }
+  }
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
   if ir::sty_on() {
     match r {
@@ -18562,6 +18625,9 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
   ## the declared return type's tag — threaded into `check_stmts` so EVERY early `return <e>`
   ## (including in if/while/match branches) is checked against it, not just the tail expr.
   mut da := da_new(a, 16)
+  ## unchecked-ok: the body head kept as the usize statement handle `stmt_next_at` walks
+  match d.body_stmts { Some(bq) => { SEMA_FN_BODY = unchecked bitcast(usize, bq) }; None => { SEMA_FN_BODY = 0 } }
+  SEMA_FN_ARITY = d.arity
   rs := check_stmts(d.body_stmts, decls, upto, src, a, ptr(locals), d.arity, ptr(da))
   match rs {
     Result::Ok(n) => { nloc = n }
@@ -18718,12 +18784,20 @@ check_decl := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a 
   SEMA_VTY_RET_N = d.ret_tl
   SEMA_DECL_PARAMS = d.params_head
   SEMA_DECL_IDX = upto
-  if d.kind == lower_layout::DECL_KIND_FN { return check_fn(d, decls, upto, src, a) }
+  ## Issue #1762 — a lambda body is checked here too, in the middle of its enclosing function's check;
+  ## keep that function's `SEMA_FN_BODY` / `SEMA_FN_ARITY` once the nested check returns.
+  if d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_TEST {
+    sv_body := SEMA_FN_BODY
+    sv_arity := SEMA_FN_ARITY
+    fr := check_fn(d, decls, upto, src, a)
+    SEMA_FN_BODY = sv_body
+    SEMA_FN_ARITY = sv_arity
+    return fr
+  }
   ## A `@test` body (Tooling §TOOL-5: an anonymous `fn()` the test runner calls) is code like any fn
   ## body and is checked as one. It used to be skipped, so its expressions had no recorded type and
   ## its type errors surfaced only as a wrong run (found by IR slice 1 step e3: x86's signedness
   ## decision in `test/package/abi_reachability`'s `@test` stopped at a value sema never typed).
-  if d.kind == lower_layout::DECL_KIND_TEST { return check_fn(d, decls, upto, src, a) }
   if d.kind == 0 {
     mut failed_word := 0
     mut fspan_word := 0

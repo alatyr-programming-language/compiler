@@ -6,7 +6,7 @@
 ## (`twice(f, 20) -> twice(f, 20, c)`). `g` stays a code-pointer param called through its slot; f's
 ## lifted fn already takes `(n, c)`. So the captures travel VISIBLY, no dyn/box (I3).
 ## c := 1; twice(f, 20) = (20+1) + (20+1) = 42.
-twice := fn(g : u64, x : u64) -> u64 { return g(x) + g(x) }
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) + g(x) }
 main := fn() -> u64 {
   c := 1
   f := fn(n : u64) -> u64 { return n + c }
