@@ -814,7 +814,9 @@ sw_fn := fn(in out sb : rt::StrBuf, x : SwX, d : Decl, in out a : rt::Arena) -> 
   ## is proved against x86_64's legacy layout only (`ir::fn_agg_field`).
   ## #1962: a scalar `out` / `in out` parameter is the caller's address in the IR, while the legacy wasm
   ## caller passes its value and has no scalar place to pass (#1692): such a function stays legacy here.
-  if ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_agg_field(x.f) or ir::fn_place_scalar(x.f) { return false }
+  ## #2000: a BYTE-tier struct parameter received as the caller's §6.1 image: this emitter's legacy
+  ## callers do not always pass that image (`ir::fn_byte_param`).
+  if ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_agg_field(x.f) or ir::fn_place_scalar(x.f) or ir::fn_byte_param(x.f) { return false }
   ## Slice 3w: frame objects live on the shadow stack in linear memory (`docs/ir.md` §6), laid out from
   ## `fp`, the value of the module's `$__sp` at entry. This first step does not pop the frame on return:
   ## the legacy emitter bump-allocates the same way and never reclaims, and a legacy callee may hand back

@@ -1449,15 +1449,38 @@ ib_bx_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), c : ptr(E
   ## word (#973: `g8(1, 1, S2(k1 = 1, …, k3 = g3(S2(k1 = p15.k3, …), …)))` returned `p15.k3`, a silent
   ## wrong value on aarch64 and riscv64 where x86_64 and the model answer 1). `ib_value_ctx` folds a
   ## literal at `k` and otherwise builds it and coerces, so nothing else about the branch changes.
-  tv0 := ib_value_ctx(bp, a, t, k)?
-  tv := ib_coerce(bp, a, tv0, k, t)?
-  ib_mov(bp, a, res, tv)
+  ##
+  ## A branch may diverge (`else { panic(…) }`): its build answers no value with `term` set and nothing
+  ## refused (`ib_bx_callv`, D2). It assigns nothing, and the region is still closed: returning on the
+  ## missing value left the `if` without its `else`/`end`, which V7 refused in the enclosing sequence
+  ## (`lower::emit_byte_array_return_value`'s `Expr::Num` arm). The value is live only after a branch
+  ## that falls through; when both diverge, so does the `if`, and it answers no value with `term` set.
+  ib_b_set_term(bp, false)
+  if not ib_bx_if_branch(bp, a, t, k, res) { return Option(VRegId).None }
+  tt := ib_b_term(bp)
   ib_plain(bp, a, Op.OpElse)
-  xv0 := ib_value_ctx(bp, a, x, k)?
-  xv := ib_coerce(bp, a, xv0, k, x)?
-  ib_mov(bp, a, res, xv)
+  ib_b_set_term(bp, false)
+  if not ib_bx_if_branch(bp, a, x, k, res) { return Option(VRegId).None }
+  et := ib_b_term(bp)
   ib_plain(bp, a, Op.OpEnd)
+  ib_b_set_term(bp, tt and et)
+  if tt and et { return Option(VRegId).None }
   Option(VRegId).Some(res)
+}
+## One branch of a value `if`: its value moved into `res`, or nothing when it diverges (`term` set, no
+## refusal). Answers false when the branch was refused, so the `if` is too.
+ib_bx_if_branch := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), k : IbKS, res : VRegId) -> bool {
+  vo : Option(VRegId) = ib_value_ctx(bp, a, b, k)
+  match vo {
+    Some(v0) => {
+      co : Option(VRegId) = ib_coerce(bp, a, v0, k, b)
+      match co {
+        Some(v) => { ib_mov(bp, a, res, v); true }
+        None => { false }
+      }
+    }
+    None => { ib_b_term(bp) and not ib_b_failed(bp) }
+  }
 }
 
 ## A value `loop { … break v … }`: the result vreg is assigned at each `break v`.
@@ -3320,13 +3343,26 @@ ib_deref_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr),
     Some(ps) => {
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
-        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) { return sto } }
+        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) { return sto } }
         None => {}
       }
     }
     None => {}
   }
   Option(IbSt).None
+}
+## #1998: may struct `st` be read WHOLE through `deref(p)` though no place through a pointer reaches it? A
+## BYTE-tier struct (`lower_layout::layout_kind`) may: the read is a copy of its `size` bytes into a fresh
+## object, and every offset the builder then reads the object at is `lower_layout::field_byte_place`, the
+## §6.1 offset (Types §6.1) every legacy reader of such a pointee uses (`deref(p).f`), so the copy is the
+## legacy whole read (`movq` word by word into a §6.1 local) cut to the object. The object stays local:
+## a byte-tier struct still crosses no call (`ib_struct_word_why`), and a field through the pointer is
+## still refused (`ib_struct_ptr_why`), since x86_64's `p.f = v` writes the word offset (#1790). A
+## `@packed` pointee stays refused (`EDerefLevered`): no legacy whole read of one was measured.
+ib_deref_byte_whole := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  bv : IbB = deref(bp)
+  lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
+  lower_layout::layout_kind_is_byte(lk)
 }
 ## #1723: why `deref(pe)` read whole is not built — the construct a refusal names — or `EDeref` when it
 ## can be: neither spelled nor recorded (`EDerefPointee`), names no aggregate the builder lays out
@@ -3340,7 +3376,7 @@ ib_deref_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe :
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
         Some(st) => {
-          if ib_st_is_enum(bp, st) { return Construct.EDeref }
+          if ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st) { return Construct.EDeref }
           wo : Option(Construct) = ib_struct_ptr_why(bp, a, st)
           match wo { Some(wc) => { return wc }; None => { return Construct.EDeref } }
         }
@@ -9182,6 +9218,10 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
       if ib_is_taken(bp, pm.ns, pm.nl) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
+        if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
+          ib_byte_param(bp, a, pm, st)
+          return Option(Construct).None
+        }
         wo : Option(Construct) = ib_struct_word_why(bp, a, st)
         match wo { Some(wc) => { return wo }; None => {} }
       }
@@ -9191,6 +9231,22 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
     None => { return Option(Construct).Some(Construct.CSigParamUnresolved) }
   }
   Option(Construct).None
+}
+## #2000: bind the immutable BYTE-tier struct parameter `pm` of type `st` (`lower_layout::layout_kind` =
+## byte). It arrives as the address of the caller's §6.1 image (Types §6.1) — measured on the legacy
+## x86_64 caller: `leaq` of its own local laid out at the `field_byte_place` offsets, the image the
+## x86_64 legacy callee reads through that address at the same offsets. The twins' legacy callers do not
+## always pass it, so their selectors decline the function (`ir::fn_byte_param`). The image is copied
+## into a local object of `st.size` (`layout_type_size_bytes`) bytes and bound as a local value, which
+## the builder already reads at the §6.1 offsets (#1758), so the callee owns its value (Functions: by
+## value). An `out` / `in out` one, and a `@packed` one, keep their refusal (`ib_struct_word_why`).
+ib_byte_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, st : IbSt) {
+  rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
+  fr := ib_new_obj(bp, a, st)
+  orv := o_vreg(rv)
+  ib_copy_into(bp, a, fr, orv, st.size)
+  ib_bind_agg(bp, a, pm.ns, pm.nl, fr, st)
+  fn_set_byte_param(ib_b_f(bp))
 }
 ## #1622: bind the view parameter `pm` (element layout `el`): it arrives as the address of the caller's
 ## `{ptr, len}` pair, which is copied into a view object of its own and bound as a view local. Answers
