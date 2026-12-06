@@ -11681,6 +11681,9 @@ run_wat issue447_nested_enum_place_match 134
 ## 22 (`Tag.Green`), while `x86-legacy` keeps the located reject (no legacy-x86 fixes, #980).
 run_x86 issue447_nested_enum_place_byref_reject 22
 legacy_reject_has issue447_nested_enum_place_byref_reject "leaf of a nested field through a pointer"
+## #2031: legacy x86_64 refuses, located, `w = f(w)` over a wide (sret) struct result, which handed the
+## callee one address as both the hidden result pointer and the argument (it answered 9 for 42).
+legacy_reject_has issue2031_sret_dst_arg_alias "into a local it also takes as an argument"
 run_wat issue449_enum_field_control 42
 ## issue #472 — a GENERIC OVERLOAD SET shared ONE linker symbol, because the instance label
 ## `<module>__<fn>__<typetag>` is built from the TYPE ARGUMENTS ALONE and the value parameters take no

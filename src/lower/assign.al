@@ -2596,6 +2596,46 @@ emit_words_from_rax := fn(in out sb : strbuf::StrBuf, dst : i64, nf : usize) {
   }
 }
 
+## #2031: the argument of the call `v` that names the local whose slots start at `base`, as its name
+## span (`n == 0` when there is none). Legacy x86_64 passes a wide (sret) struct result's destination as
+## the hidden pointer and an aggregate argument by its own address, so `w = f(w)` hands the callee one
+## address twice. A legacy callee writes the result through the hidden pointer while it still reads the
+## argument, and answers a permuted value. Only an argument that is the bare local is that shape.
+sret_call_arg_is_dst := fn(v : ptr(Expr), base : i64, cx : ptr(LCtx)) -> CSpan {
+  if base < 0 { return CSpan(s = 0, n = 0) }
+  match deref(v) {
+    Expr::Call(cs, cl, nargs, args_head) => {
+      mut g : Option(ptr(mut Arg)) = args_head
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            vn := var_name_span(ga.e)
+            if vn.n != 0 and slot_of(cx.slots, cx.src, vn.s, vn.n) == base { return vn }
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+      CSpan(s = 0, n = 0)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CSpan(s = 0, n = 0) }
+  }
+}
+
+## #2031: refuse, located, the legacy `w = f(w)` over a wide (sret) struct result (see above). The IR
+## path stages the result in a fresh frame object and is not refused; this is the legacy residue.
+refuse_sret_dst_arg := fn(v : ptr(Expr), base : i64, cx : ptr(LCtx)) {
+  sad := sret_call_arg_is_dst(v, base, cx)
+  if sad.n != 0 {
+    lower_show_src_line(cx.src, sad.s)
+    panic("selfhost: x86_64 legacy: this call (the source line above) returns a struct of eight words or more through a hidden result pointer into a local it also takes as an argument, so the callee would read its argument after overwriting it (#2031). Bind the result to a new local first (`n := f(w)`, then `w = n`).")
+  }
+}
+
 pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   ## A comptime binding has no runtime store. Its value is re-entered only when a later expression
   ## asks for the name through `emit_gas`.
@@ -2923,6 +2963,7 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     ## ADDRESS as the hidden %rdi, then emit the call. The callee writes the whole struct through
     ## that pointer directly into `name`'s slots — so nothing to copy afterwards.
     base := slot_of(cx.slots, cx.src, ns, nl2)
+    refuse_sret_dst_arg(v, base, cx)
     ov_sc := cx.sret_call
     cx.sret_call = base
     emit_struct_value(v, sb, cx, a, nl)
@@ -2934,6 +2975,7 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     ## the instance (whose `d_is_sret` now also resolves through the substitution) writes the whole
     ## struct into `c`'s slots. Nothing to read back from the return registers.
     base := slot_of(cx.slots, cx.src, ns, nl2)
+    refuse_sret_dst_arg(v, base, cx)
     ov_sc := cx.sret_call
     cx.sret_call = base
     emit_struct_value(v, sb, cx, a, nl)
