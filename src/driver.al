@@ -4557,6 +4557,23 @@ d_entry_result_kind := fn(src : ptr(u8), d : Decl) -> i64 {
   -1
 }
 
+## ABI appendix §3.3 (TOOL-31): the entry prologue terminates the process with the body's result, `0`
+## when the body has none. The default `_start` wrapper calls the `main` of the module span `[ms, ms+ml)`;
+## answer whether that declaration declares a result (`ret_tl`, the span `d_entry_result_kind` reads
+## first), so a no-result `main` exits 0 instead of with
+## whatever its body left in `%rax` (#1983). A `main` this cannot find keeps the result-passing wrapper.
+d_default_main_has_result := fn(decls : rt::Vec, src : ptr(u8), ms : usize, ml : usize) -> bool {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.is_fn and d.mod_start == ms and d.mod_len == ml and str_at((src + d.name_start), d.name_len) == "main" {
+      return d.ret_tl != 0
+    }
+    i += 1
+  }
+  true
+}
+
 ## A wrapped entry with no exact `@export` surrenders its §6.1 spelling to the generated wrapper and is
 ## re-emitted under the reserved `__alatyr_raw_entry_body`. Catch an exact export or an anonymous-root
 ## function that already claims that reserved name before GAS is emitted.
@@ -6238,6 +6255,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
       strbuf::push_str(gas, "\n")
       strbuf::push_str(gas, entry)
       strbuf::push_str(gas, ":\n  call ")
+      mut main_has_result := true
       if n > 0 {
         mut es := rt::vec_get(mod_start, n - 1)
         mut el := rt::vec_get(mod_len, n - 1)
@@ -6257,10 +6275,14 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
           strbuf::push_str(gas, em)
           strbuf::push_str(gas, "__")
         }
+        main_has_result = d_default_main_has_result(decls, base, es, el)
       } else {
         strbuf::push_str(gas, "main__")
       }
-      strbuf::push_str(gas, "main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
+      ## ABI appendix §3.3: exit with the body's result, `0` when it has none (#1983).
+      if main_has_result { strbuf::push_str(gas, "main\n  movq %rax, %rdi\n") }
+      else { strbuf::push_str(gas, "main\n  xorq %rdi, %rdi\n") }
+      strbuf::push_str(gas, "  movq $60, %rax\n  syscall\n")
     }
   }
   ## TOOL-6/P3: build the deterministic exported interface/layout sidecar only for split builds.

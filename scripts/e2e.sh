@@ -14452,6 +14452,9 @@ run_x86 issue1681_inline_variadic_fixed 42
 ## Stage1 of `a5fc9766` and the 0.6.0 seed (x86_64).
 run issue1827_deref_deref_param 42
 run_x86 issue1827_deref_deref_field 42
+## #1983 / ABI appendix §3.3 — a no-result `main` exits 0, not with the register its body left behind.
+## Registered as plain `run`, so the sweeps carry it to aarch64, riscv64 and wasm.
+run issue1983_noresult_main_exit 0
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.
