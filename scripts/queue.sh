@@ -343,7 +343,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=132  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957
+QUEUE_SELFTEST_EXPECTED=136  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044
 queue_self_test() {
   local k=0 bad="" log t
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
@@ -426,6 +426,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   mkdir scripts && printf 'paths=1\nrows=1\n' > scripts/xbackend_diff.baseline && printf 'x\n' > other &&
     printf 'src=4022\n## lib-coverage-ok: #1084 — planted: an ack the follow keeps.\nlib=218\n' > scripts/ir_census.src.baseline &&
     printf 'x86_64=4644\naarch64=2663\nriscv64=2663\nwasm=2094\n' > scripts/ir_census.targets.baseline &&
+    printf '# planted prose\nsrc=1772\nlib=962\ncorpus=2278\nrefused=921\n' > scripts/ir_census.x86legacy.baseline &&
     git add -A && xg="$(git commit-tree "$(git write-tree)" -m g)" &&
     xe="$(git commit-tree "$xg^{tree}" -p "$xg" -m e)" &&
     printf 'paths=3\nrows=7\n' > scripts/xbackend_diff.baseline && git add -A && xp="$(git write-tree)" &&
@@ -458,7 +459,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   gx='ir targets ratchet: x86_64 GREW its IR coverage 4644 -> 4650; raise the floor when landing.'
   xfl() { # xbackend-pair GREW-line... -> gate.log
     local p="$1"; shift; xgl "$p"; [ "$#" = 0 ] || printf '%s\n' "$@" >> "$t/gate.log"; }
-  xfc() { # sed-on-src sed-on-targets [xbackend-text] -> a commit on xg
+  xfc() { # sed-on-src sed-on-targets [xbackend-text [sed-on-x86]] -> a commit on xg
+    git show "$xg:scripts/ir_census.x86legacy.baseline" | sed "${4:-}" > scripts/ir_census.x86legacy.baseline &&
     git show "$xg:scripts/ir_census.src.baseline" | sed "$1" > scripts/ir_census.src.baseline &&
       git show "$xg:scripts/ir_census.targets.baseline" | sed "$2" > scripts/ir_census.targets.baseline &&
       git show "$xg:scripts/xbackend_diff.baseline" > scripts/xbackend_diff.baseline &&
@@ -481,6 +483,18 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   [ "$(qf "$fsrc")" = "" ]; _ck $? follow-took-a-floors-commit-the-gate-did-not-grow
   xfl 'new-paths=0 new-rows=0' "${gs/4022 -> /4000 -> }"
   [ "$(qf "$fsrc")" = "" ]; _ck $? follow-took-a-floor-the-gate-measured-against-another-base
+  # #2044: an x86 legacy ceiling that FELL is lowered in the same commit, only that key; `refused` and the
+  # prose stay, and a FELL that does not fall, or one of `refused`, moves nothing.
+  local cs fx fxr
+  cs='x86 legacy ratchet: NOTE — src FELL 1772 -> 1700; lower the ceiling when landing.'
+  fx="$(xfc '' '' '' 's/^src=1772$/src=1700/')" && fxr="$(xfc '' '' '' 's/^src=1772$/src=1700/; s/^refused=921$/refused=900/')"
+  _ck $? follow-could-not-build-the-ceilings-commits
+  xfl 'new-paths=0 new-rows=0' "$cs"
+  [ "$(qf "$fx")" = "$fx" ] && [ "$(qf "$fxr")" = "" ]; _ck $? follow-refused-a-lowered-ceiling-or-took-a-moved-refused
+  xfl 'new-paths=0 new-rows=0' "${cs/-> 1700/-> 1772}"
+  [ "$(qf "$fx")" = "" ]; _ck $? follow-took-a-ceiling-that-did-not-fall
+  xfl 'new-paths=0 new-rows=0' "${cs/src FELL 1772 -> 1700/refused FELL 921 -> 900}"
+  [ "$(qf "$fxr")" = "" ]; _ck $? follow-moved-refused-on-a-refused-fell-line
   # Neither: land.sh says none, and the gated object is what the queue publishes.
   fd="$(declare -f queue_follow_run)"; queue_follow_run() { printf 'xbackend-follow: none\n'; }
   [ "$(qf "")" = "$xg" ]; _ck $? follow-nothing-to-follow-did-not-publish-the-gated-object
@@ -960,19 +974,23 @@ queue_follow_gate_move() { # gate-log -> "paths rows" the baseline must move by;
     -e 's/^xbackend diff: paths=[0-9][0-9]* .* new-paths=\([0-9][0-9]*\) new-rows=\([0-9][0-9]*\)$/\1 \2 0 0/p' |
     awk 'NR == 1 { print $1 + $3, $2 + $4; f = 1 } END { exit !f }'
 }
-## The IR floors the gate grew (#1957), read from the same log independently of land.sh's reader:
-## `<file> <key> <A> <B>` per ir_census.sh GREW line. 1 when a GREW line does not read, or one key is
-## reported twice.
+## The IR floors the gate grew (#1957) and the x86 legacy ceilings that fell (#2044), read from the same
+## log independently of land.sh's reader: `<file> <key> <A> <B>` per ir_census.sh GREW line and per
+## src/lib/corpus FELL line (`refused` moves by hand, never here). 1 when such a line does not read,
+## moves the wrong way, or one key is reported twice.
 queue_follow_gate_floors() { # gate-log -> rows; 1 unreadable
   local raw rows
-  raw="$(LC_ALL=C grep -E '^ir (src|targets) ratchet: .*GREW' "$1" 2>/dev/null)"
+  raw="$(LC_ALL=C grep -E '^ir (src|targets) ratchet: .*GREW|^x86 legacy ratchet: NOTE — (src|lib|corpus) FELL' "$1" 2>/dev/null)"
   rows="$(printf '%s\n' "$raw" | LC_ALL=C awk '
     /^ir src ratchet: NOTE — (src|lib)\/ GREW its builder coverage [0-9]+ -> [0-9]+; raise the floor when landing\.$/ {
       k = $6; sub(/\/$/, "", k); b = $13; sub(/;$/, "", b); print "scripts/ir_census.src.baseline", k, $11, b; next }
     /^ir targets ratchet: (x86_64|aarch64|riscv64|wasm) GREW its IR coverage [0-9]+ -> [0-9]+; raise the floor when landing\.$/ {
-      b = $11; sub(/;$/, "", b); print "scripts/ir_census.targets.baseline", $4, $9, b }')"
+      b = $11; sub(/;$/, "", b); print "scripts/ir_census.targets.baseline", $4, $9, b; next }
+    /^x86 legacy ratchet: NOTE — (src|lib|corpus) FELL [0-9]+ -> [0-9]+; lower the ceiling when landing\.$/ {
+      b = $10; sub(/;$/, "", b); print "scripts/ir_census.x86legacy.baseline", $6, $8, b }')"
   [ "$(printf '%s' "$raw" | grep -c .)" = "$(printf '%s' "$rows" | grep -c .)" ] || return 1
-  [ -z "$(printf '%s\n' "$rows" | awk 'NF && $4 + 0 <= $3 + 0')" ] || return 1
+  # A floor only grows, a ceiling only falls (#2044); a row that does neither is not the gate's.
+  [ -z "$(printf '%s\n' "$rows" | awk 'NF && ($1 == "scripts/ir_census.x86legacy.baseline" ? $4 + 0 >= $3 + 0 : $4 + 0 <= $3 + 0)')" ] || return 1
   [ -z "$(printf '%s\n' "$rows" | awk 'NF { print $1, $2 }' | sort | uniq -d)" ] || return 1
   [ -z "$rows" ] || printf '%s\n' "$rows"
 }
