@@ -2560,7 +2560,11 @@ a64_aggval_words_e := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : pt
     ## destination local to point the callee's x8 at, so the field arm materializes the whole result into an
     ## A64_AGG block and loads the field from it (emit_a64_expr's Field arm). It reserves its words HERE,
     ## exactly as the wide-call ARGUMENT above does; without it the bump allocator walks past the frame top.
-    Expr::Field(base, fs, fl) => { c = a64_aggval_words_e(base, src, a, decls) ; csrs := a64_call_ret_sret_span(base, decls, src, a) ; if csrs.n != 0 { c = c + i64(struct_words(decls, src, csrs.s, csrs.n, a)) } }
+    ## The guard is the FIELD ARM'S OWN, word for word: a shape the arm will not take must reserve NOTHING,
+    ## or the frame moves and every stack offset in the emitted file moves with it — the corpus oracle
+    ## compares the captured stream byte for byte, and `test/ambient_io.al` moved on gate run 47824450057
+    ## (`DETAIL-CHANGED aarch64/riscv64 link/1 -> link/1`) for exactly this reason.
+    Expr::Field(base, fs, fl) => { c = a64_aggval_words_e(base, src, a, decls) ; csrs := a64_call_ret_sret_span(base, decls, src, a) ; cfw := i64(struct_words(decls, src, csrs.s, csrs.n, a)) ; if csrs.n != 0 and cfw > 8 and a64_struct_all_word_scalar(decls, src, csrs.s, csrs.n, a) and a64_field_is_scalar(decls, src, csrs.s, csrs.n, fs, fl, a) and std_struct_is_word_granular(decls, src, csrs.s, csrs.n, a) and field_word_offset(decls, src, csrs.s, csrs.n, fs, fl, a) >= 0 { c = c + cfw } }
     Expr::Index(base, idx) => { c = a64_aggval_words_e(base, src, a, decls) + a64_aggval_words_e(idx, src, a, decls) }
     Expr::Unchecked(inner) => { c = a64_aggval_words_e(inner, src, a, decls) }
     Expr::StructLit(ss, sl, nf, fh) => { mut g : Option(ptr(mut Arg)) = fh ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; c = c + a64_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
@@ -5067,7 +5071,11 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           A64_SRET_DST_ON = oon ; A64_SRET_DST = oof ; A64_SRET_DST_IND = oid
           push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, cblk + cfoff * 8) ; push_str(sb, "]\n")
         }
-        if not callsretok { push_str(sb, "  brk #0 // #2028 wide struct-return field read needs a word-granular layout and an A64_AGG block\n") }
+        ## NO fallback message of its own here: a shape this arm does not take must reach the emitter's
+        ## ORIGINAL fail-loud `brk #0 // unsupported field access` below, byte for byte. A located #2028
+        ## comment is worth nothing against a corpus oracle that compares the captured stream — it moved
+        ## `test/ambient_io.al` on gate run 47824450057 (`DETAIL-CHANGED … link/1 -> link/1`), where the
+        ## read is a `[u8]` view of a `std::io::print` argument and was already failing loudly.
       }
       if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not bindaggok) and (not lchainok) and (not callsretok) { push_str(sb, "  brk #0 // unsupported field access\n") }
     }
