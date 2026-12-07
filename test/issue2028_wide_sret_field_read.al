@@ -8,7 +8,8 @@
 ## two guards hold TWO sibling reads in ONE expression, which must land in two distinct blocks or the
 ## second call overwrites the first and the sum is wrong. A wrong word returns a non-zero code, never a
 ## silent 42. A struct of eight words or FEWER is out of scope here: the shared-IR selector takes such a
-## function, and its legacy spelling is a separate gap recorded by the PR that fixes this one.
+## function and answers, while its spelling inside a function the selector declines traps on aarch64 and
+## riscv64 before and after this change alike — that gap is #2039, not this one.
 W := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64, j : u64 }
 V := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
 wide := fn(x : u64) -> W { W(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9, j = x) }
