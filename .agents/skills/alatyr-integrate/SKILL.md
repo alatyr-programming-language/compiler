@@ -341,7 +341,10 @@ Three boundaries bound this, and each of them was measured rather than imagined:
   repeatable way to notice anything. **Re-derive each PR's prediction on the merged object; never
   carry it over.**
 
-If a reseed is owed, it is committed **onto `M` before the gate runs**, so that the fixpoint that is
+A reseed is owed when the gate says `*** FULL GATE: RESEED OWED …` (#2043: every stage green but
+FIXPOINT, which found `seed != Stage1` with `Stage1 == Stage2`; `full.sh` exits 3, and gate.yml concludes
+`success` with a warning annotation). It is never GREEN: `land.sh` and the queue refuse it as they
+refused its FAILURES before. If a reseed is owed, it is committed **onto `M` before the gate runs**, so that the fixpoint that is
 verified is the fixpoint that ships: land the `src/` change → **bump the version set first** (the
 three rows marked *before the build* in the table below) → seed builds Stage1 → Stage1 builds
 Stage2 → Stage2 builds Stage3 → require `Stage1 == Stage2 == Stage3` in the **emitted GAS**,

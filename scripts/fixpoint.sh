@@ -183,7 +183,7 @@ seed_identity_check() { # version-file package-file seed-binary
 ## invocation, BEFORE the decision it is about — and in a SUBSHELL, because a `set -u` unbound
 ## variable or an arithmetic error inside a driven function unwinds to top level and ENDS THE
 ## SCRIPT, printing nothing at all; the completion marker below is what notices instead.
-FIXPOINT_SELFTEST_EXPECTED=50  # +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
+FIXPOINT_SELFTEST_EXPECTED=55  # +5 for #2043: RESEED OWED, DIVERGED (rc and line), an empty Stage1, a flagged run; +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
 # The verdict at the end of a run, a function so the self-test drives the REAL decision (review of
 # PR #1105): a mid-promotion run (ALATYR_RESEED=1) must end at rc 4 and never print the fixpoint
 # line, even when seed == Stage1 == Stage2.
@@ -203,6 +203,14 @@ fixpoint_verdict() { # mid-promotion(0|1) gas-seed gas1 gas2
     return 0
   fi
   echo "DIFFER: seed=$(wc -l<"$2") gas1=$(wc -l<"$3") gas2=$(wc -l<"$4")"
+  # Which disagreement (#2043): Stage1 == Stage2 with the seed apart is the stale seed a promotion
+  # answers; anything else is not promotable. `scripts/full.sh` reads this line, and re-decides it
+  # from the same files, to print `*** FULL GATE: RESEED OWED` instead of FAILURES.
+  if [ -s "$3" ] && diff -q "$3" "$4" >/dev/null 2>&1; then
+    echo "fixpoint: RESEED OWED — seed != Stage1, Stage1 == Stage2 ($(wc -l < "$3" | tr -d " ") lines)"
+  else
+    echo "fixpoint: DIVERGED — Stage1 != Stage2 (or Stage1 emitted nothing); no promotion answers this"
+  fi
   echo "  (seed != Stage1 means the committed seed/alatyr is STALE vs src/. The recovery is a SELF-PROMOTE,"
   echo "   not a rebuild from the frozen Rust ancestor — that ancestor can no longer parse the current src/."
   echo "   Build Stage1, let it build Stage2 and Stage3. Require Stage1 == Stage2 == Stage3 in the emitted GAS,"
@@ -395,6 +403,18 @@ fixpoint_seed_identity_selftest() { # work-dir
   case "$out" in *'TOOL-1 FIXPOINT'*) _ck 0 x ;; *) _ck 1 "unflagged-agreeing-run-without-the-verdict" ;; esac
   out="$(fixpoint_verdict 0 "$st/gx" "$st/g1" "$st/g2" 2>&1)"; rc=$?
   [ "$rc" = 4 ]; _ck $? "a-stale-seed-reported-a-fixpoint(rc=$rc)"
+  # #2043 · which disagreement. A stale seed under Stage1 == Stage2 is RESEED OWED; Stage1 != Stage2,
+  #        or an empty Stage1, is DIVERGED and never RESEED OWED; a flagged run prints neither.
+  case "$out" in *'fixpoint: RESEED OWED — seed != Stage1, Stage1 == Stage2 (1 lines)'*) _ck 0 x ;;
+    *) _ck 1 "a-stale-seed-under-Stage1==Stage2-was-not-RESEED-OWED" ;; esac
+  out="$(fixpoint_verdict 0 "$st/g0" "$st/g1" "$st/gx" 2>&1)"; rc=$?
+  [ "$rc" = 4 ]; _ck $? "Stage1!=Stage2-not-rc-4(rc=$rc)"
+  case "$out" in *'RESEED OWED'*) _ck 1 "Stage1!=Stage2-read-as-RESEED-OWED" ;;
+    *'fixpoint: DIVERGED'*) _ck 0 x ;; *) _ck 1 "Stage1!=Stage2-not-DIVERGED" ;; esac
+  : > "$st/ge"; out="$(fixpoint_verdict 0 "$st/g0" "$st/ge" "$st/ge" 2>&1)"
+  case "$out" in *'RESEED OWED'*) _ck 1 "an-empty-Stage1-read-as-RESEED-OWED" ;; *) _ck 0 x ;; esac
+  out="$(fixpoint_verdict 1 "$st/gx" "$st/g1" "$st/g2" 2>&1)"
+  case "$out" in *'RESEED OWED'*) _ck 1 "a-flagged-run-read-as-RESEED-OWED" ;; *) _ck 0 x ;; esac
 
   # 1105 review (2nd) · the flag reaches the verdict. The rc-4 checks above drive fixpoint_verdict with
   #        a literal 1; these prove the two links that feed it: seed_identity_check sets the global on a

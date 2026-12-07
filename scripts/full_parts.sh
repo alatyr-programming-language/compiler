@@ -33,9 +33,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ## The coverage names full.sh's serial verdict defaults to `NO COVERAGE LINE` (#1598)
 FULL_PARTS_COVER_REQUIRED="ird fc ig"
 
-## aggregate TABLE DIR OBJECT -> stdout: the verdict; 0 GREEN, 1 anything else
+## aggregate TABLE DIR OBJECT -> stdout: the verdict; 0 GREEN, 3 RESEED OWED (#2043: only the FIXPOINT
+## part not green, and it found exactly a stale seed with Stage1 == Stage2), 1 anything else
 aggregate() {
-  local table="$1" dir="$2" obj="$3" bad=0 p want got log n red sw="" xb=0 reasons=""
+  local table="$1" dir="$2" obj="$3" bad=0 p want got log n red sw="" xb=0 reasons="" owed=""
   why() { reasons="${reasons}    $*"$'\n'; bad=1; }
   [ -n "$obj" ] || why "no gate object was named"
   for p in $(printf '%s\n' "$table" | awk '{ print $1 }' | uniq); do
@@ -44,8 +45,21 @@ aggregate() {
     n="$(grep -c "^gate object: $obj " "$log")"
     [ "$n" = 1 ] || why "part $p: its log names gate object $obj $n time(s), want 1"
     [ "$(grep -c '\*\*\* FULL GATE' "$log")" = 0 ] || why "part $p: carries a whole-gate verdict line, which only the aggregate prints"
-    n="$(grep -cE '^--- full part [a-z0-9-]+: (GREEN|FAILURES|REFUSED)' "$log")"
+    n="$(grep -cE '^--- full part [a-z0-9-]+: (GREEN|FAILURES|REFUSED|RESEED OWED)' "$log")"
     if [ "$n" != 1 ]; then why "part $p: $n part verdict lines, want 1 (the job stopped before its verdict?)"
+    elif grep -qx -- "--- full part $p: RESEED OWED ---" "$log"; then
+      ## #2043: only the part that ran FIXPOINT, with no red stage and its one reseed=owed line. A
+      ## RESEED OWED anywhere else is not a verdict this script knows, so it is red.
+      if ! printf '%s\n' "$table" | awk -v p="$p" '$1 == p && $2 == "fixpoint" { f = 1 } END { exit !f }'; then
+        why "part $p: says RESEED OWED, but FIXPOINT is not one of its stages"
+      elif [ -n "$(grep -E "^full part: $p red=" "$log" | tail -1 | sed "s/^full part: $p red=//")" ]; then
+        why "part $p: says RESEED OWED beside red stages: $(grep -E "^full part: $p red=" "$log" | tail -1)"
+      elif [ "$(grep -cx "full part: $p reseed=owed" "$log")" != 1 ]; then
+        why "part $p: says RESEED OWED without exactly one 'full part: $p reseed=owed' line"
+      else
+        owed="$(grep -m1 '^fixpoint: RESEED OWED — ' "$log" | sed 's/^fixpoint: RESEED OWED — //')"
+        owed="${owed:-seed != Stage1, Stage1 == Stage2}"
+      fi
     elif ! grep -qx -- "--- full part $p: GREEN ---" "$log"; then
       why "part $p: $(grep -E '^--- full part ' "$log")"
       red="$(grep -E "^full part: $p red=" "$log" | tail -1 | sed "s/^full part: $p red=//")"
@@ -72,7 +86,18 @@ aggregate() {
     echo "*** FULL GATE: FAILURES ***"
     echo "  the parts of gate object ${obj:-?} (scripts/full_parts.sh, #1568):"
     printf '%s' "$reasons"
+    [ -z "$owed" ] || echo "  (the fixpoint part also found the seed stale with Stage1 == Stage2: a reseed is owed too, once the rest is fixed)"
     return 1
+  fi
+  if [ -n "$owed" ]; then
+    ## #2043: every part green but the fixpoint part, which found exactly a stale seed. Never GREEN; rc 3.
+    if [ "$sw" = RAN ]; then echo "*** FULL GATE: RESEED OWED (sweeps RAN) ***"
+    else echo "*** FULL GATE: RESEED OWED — and the SWEEPS DID NOT RUN (sweeps STATUS=$sw) ***"; fi
+    echo "    Every part is green except FIXPOINT, which found $owed."
+    echo "    NOT LANDABLE as it is: the integrator promotes the seed (AGENTS.md \"Reproducibility\"), and the"
+    echo "    promoted tree's own gate must say GREEN. A lane says \"reseed owed\" in its PR and stops."
+    echo "    gate object:     $obj"
+    return 3
   fi
   if [ "$sw" = RAN ]; then echo "*** FULL GATE: GREEN (sweeps RAN) ***"
   else
@@ -187,6 +212,39 @@ sweeps sweeps'
   green; sed -i.b 's/STATUS=RAN/STATUS=SKIPPED/' "$d/r/sweeps.log"; run > /dev/null
   chk "control: sweeps that did not run are green but say so" "$(grep -c 'SWEEPS DID NOT RUN' "$d/out")" "1"
   green; sed -i.b '/STATUS=/d' "$d/r/sweeps.log"; chk "plant: a sweeps part with no STATUS is red" "$(run)" "1:1"
+
+  ## #2043: RESEED OWED. A table with a fixpoint part; its part says RESEED OWED the way full.sh does.
+  local T0="$T"
+  T='fixpoint fixpoint
+fixpoint module-checks
+a s1
+a s2
+corpus xb
+sweeps sweeps'
+  owedp() { # [red-stages] — the fixpoint part, RESEED OWED
+    { echo "gate object: $O  base: b  runner: 4 cpu"; echo "DIFFER: seed=8 gas1=9 gas2=9"
+      echo "fixpoint: RESEED OWED — seed != Stage1, Stage1 == Stage2 (9 lines)"
+      echo "full part: fixpoint ran=fixpoint,module-checks"; echo "full part: fixpoint red=${1:-}"
+      echo "full part: fixpoint reseed=owed"; echo "--- full part fixpoint: RESEED OWED ---"; } > "$d/r/fixpoint.log"; }
+  owedg() { green; owedp; }
+  owedg; chk "control: the fixpoint part RESEED OWED, every other part green, is RESEED OWED (rc 3), one verdict line" "$(run)" "3:1"
+  chk "control: the RESEED OWED verdict line is exact and says the sweeps ran" "$(grep -c '^\*\*\* FULL GATE: RESEED OWED (sweeps RAN) \*\*\*$' "$d/out")" "1"
+  chk "control: the RESEED OWED verdict never reads as GREEN" "$(grep -c 'FULL GATE: GREEN' "$d/out")" "0"
+  chk "control: the RESEED OWED verdict names what FIXPOINT found" "$(grep -c 'found seed != Stage1, Stage1 == Stage2 (9 lines)' "$d/out")" "1"
+  owedg; sed -i.b 's/: GREEN ---$/: FAILURES ---/' "$d/r/a.log"; echo "full part: a red=s2" >> "$d/r/a.log"
+  chk "plant: RESEED OWED beside a red non-fixpoint part is FAILURES" "$(run)" "1:1"
+  chk "control: that FAILURES still says a reseed is owed too" "$(grep -c 'a reseed is owed too' "$d/out")" "1"
+  owedg; rm "$d/r/corpus.log"; chk "plant: RESEED OWED beside a missing part is FAILURES" "$(run)" "1:1"
+  owedg; owedp module-checks; chk "plant: a fixpoint part RESEED OWED beside its own red stage is FAILURES" "$(run)" "1:1"
+  owedg; sed -i.b '/reseed=owed/d' "$d/r/fixpoint.log"; chk "plant: RESEED OWED without its reseed=owed line is FAILURES" "$(run)" "1:1"
+  owedg; sed -i.b '/^--- full part a: GREEN ---$/d' "$d/r/a.log"; printf 'full part: a reseed=owed\n--- full part a: RESEED OWED ---\n' >> "$d/r/a.log"
+  chk "plant: RESEED OWED from a part that does not run FIXPOINT is FAILURES" "$(run)" "1:1"
+  owedg; sed -i.b 's/^--- full part fixpoint: RESEED OWED ---$/--- full part fixpoint: FAILURES ---/' "$d/r/fixpoint.log"
+  chk "plant: a fixpoint part FAILURES (Stage1 != Stage2) is FAILURES" "$(run)" "1:1"
+  owedg; echo "--- full part fixpoint: GREEN ---" >> "$d/r/fixpoint.log"; chk "plant: a fixpoint part with RESEED OWED and GREEN lines is FAILURES" "$(run)" "1:1"
+  owedg; sed -i.b 's/STATUS=RAN/STATUS=SKIPPED/' "$d/r/sweeps.log"; run > /dev/null
+  chk "control: RESEED OWED with sweeps that did not run says so" "$(grep -c '^\*\*\* FULL GATE: RESEED OWED — and the SWEEPS DID NOT RUN (sweeps STATUS=SKIPPED) \*\*\*$' "$d/out")" "1"
+  T="$T0"
 
   green; echo "full part cover: zz a  b|c — d	e" >> "$d/r/a.log"; run > /dev/null
   chk "control: a coverage value keeps its spaces, tabs and punctuation" "$(grep -cF "    [a] zz a  b|c — d	e" "$d/out")" "1"

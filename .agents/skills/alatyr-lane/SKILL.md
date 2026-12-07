@@ -508,8 +508,11 @@ gh run download <run-id> -n gate-<sha> -D target/gate-<run-id>  # the verdict: t
 ```
 
 The workflow runs the gate as parallel parts (#1568, `scripts/full.sh --parts`), FIXPOINT in a part of
-its own (#1873, so a reseed-owed gate reads `red stages: fixpoint` there), and its `verdict` job
-aggregates them (`scripts/full_parts.sh`). `gate.log` holds every part's output and then that one verdict. A part's own `--- full part <part>:` line is not a verdict, and
+its own (#1873), and its `verdict` job aggregates them (`scripts/full_parts.sh`). A head whose only red
+is a stale seed (`seed != Stage1`, `Stage1 == Stage2`) reads `*** FULL GATE: RESEED OWED (sweeps RAN)
+***` (#2043), and the run concludes `success` with a warning: no log to read by hand. It is the lane's
+green-but-for-the-seed, never GREEN — say "reseed owed" in the PR (§6). Any other red, including
+`fixpoint: DIVERGED` (Stage1 != Stage2), is `*** FULL GATE: FAILURES ***`. `gate.log` holds every part's output and then that one verdict. A part's own `--- full part <part>:` line is not a verdict, and
 the `gate-<sha>-<part>` artifacts hold each part's per-stage logs.
 
 The gate's first stage is `scripts/corpus_enum_check.sh`, and it refuses in about a second when the
@@ -534,8 +537,8 @@ old one compares a longer source with a shorter one and proves nothing.
 ## 6 · What you may not touch
 
 - **`seed/alatyr`** — a reseed is the maintainer's act and needs three-stage evidence
-  (`Stage1 == Stage2 == Stage3`). If the fixpoint reports `seed != Stage1`, say "reseed owed" in the
-  PR and stop. Do not commit a seed binary: the evidence is not a property of the diff, so nobody
+  (`Stage1 == Stage2 == Stage3`). If the gate says `*** FULL GATE: RESEED OWED` (the fixpoint found
+  `seed != Stage1` and `Stage1 == Stage2`, nothing else red), say "reseed owed" in the PR and stop. Do not commit a seed binary: the evidence is not a property of the diff, so nobody
   can verify it from your PR.
 - **`seed/VERSION`** — append-only. Never rewrite entries to make old hashes resolve.
 - **`scripts/corpus.manifest`, `scripts/idiom.baseline`, `scripts/needle.baseline`** — the THREE
