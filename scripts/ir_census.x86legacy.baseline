@@ -1,4 +1,25 @@
+# The x86 emission ceiling (#1993): each count may only fall. Epic #1992 deletes `emit_fn` when the
+# three legacy counts reach 0, and `refused` (#2013) holds the corpus programs x86_64 will not emit at
+# all, so a program that stops emitting cannot pass for one whose functions moved to the shared IR.
+#
+# refused=921 — 918 at `6432fd5e`, plus three programs that joined the corpus on top of it. Each
+# refusal is right, and none is the census swallowing a program it should still emit:
+#   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
+#     `u64` local `pick` shadows the module function, so `pick(41)` calls a value that is not callable
+#     (Declarations §5, §6.1). `alatyr x86-ir` answers exactly that: `check: type mismatch at line 6`.
+#     Added by #2007. An ill-formed program: refusing it is the correct verdict on every backend.
+#   test/issue1762_param_callee_neg.al — the same reject for a `u64` PARAMETER named `pick`, which
+#     shadows the module function through the whole body, also inside the nested `if` (Declarations
+#     §6.1). Added by #2007. Same message, same verdict: ill-formed, refused as the fixture states.
+#   test/issue2031_sret_dst_arg_alias.al — `## expect: run 42`, and x86_64 refuses it LOCATED at
+#     `w = lsw(w)`: the legacy emitter passes `w` both as the hidden result pointer of a nine-word
+#     struct result and as the argument, so the callee reads words it has already overwritten — on the
+#     parent x86_64 ran to 9. #2034 left a located reject rather than a wrong value (AGENTS.md:
+#     "A trap is acceptable; a wrong value is not"), held by the row
+#     `x86_64  test/issue2031_sret_dst_arg_alias.al  compile/1  #2031` of known-deviations.tsv. The
+#     program stays well-formed and every other backend answers 42; the refusal closes when the shared
+#     IR builds such a caller (an IR caller stages the result in a fresh frame object), under #2031.
 src=2141
 lib=975
 corpus=2382
-refused=918
+refused=921
