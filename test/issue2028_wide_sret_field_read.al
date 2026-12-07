@@ -10,6 +10,8 @@
 ## silent 42. A struct of eight words or FEWER is out of scope here: the shared-IR selector takes such a
 ## function and answers, while its spelling inside a function the selector declines traps on aarch64 and
 ## riscv64 before and after this change alike — that gap is #2039, not this one.
+## Expected exit 42. x86-legacy still answers 1 (the first guard: a field read off a ten-word sret call
+## result; no legacy-x86 fix, #980): a row of scripts/ir_diff.baseline.
 W := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64, j : u64 }
 V := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
 wide := fn(x : u64) -> W { W(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9, j = x) }
