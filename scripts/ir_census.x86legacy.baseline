@@ -2,6 +2,23 @@
 # three legacy counts reach 0, and `refused` (#2013) holds the corpus programs x86_64 will not emit at
 # all, so a program that stops emitting cannot pass for one whose functions moved to the shared IR.
 #
+# #2050 pins dead wrong-value issues as fixtures; no function moves back to the legacy emitter, but the
+# new programs are measured too. On main `f2fb5b27` with #2050 (GitHub gate run 48482745311 on
+# `cee94ef8`, part ir) the census read src=1774 lib=983 corpus=2286 refused=925, total=5043: lib +21,
+# corpus +11, refused +4 over main. `lib` and `corpus`: the fixtures of #1296, #1363, #1379 and #1653 are
+# the first corpus programs to instantiate `alloc::vec::{at,new,push}` and `base::alloc` at
+# `Option(u64)`, `Option(S)`, `Result(S, u64)`, `Vec(u64)` and `base::derive::eq` at a tuple payload;
+# x86_64 emits those generic instances through the legacy emitter, as it does every other instance of
+# them (the hidden legacy share of epic #1992), and the new programs' own functions that call them.
+# `refused`: four refusals, each right — the ill-formed test/issue1351_type_via_missing_module.al
+# (`## expect: reject "path head names no struct"`), and the `src/main.al` of the packages
+# issue1653_vec_at_qualified_elem, issue1673_root_const_vs_sibling and
+# issue1775_user_module_named_like_lib compiled alone, which name a sibling module that is not
+# there (`## expect: reject` in each; the package itself runs).
+# Rebased onto main `c4bfbb90`, where #1573 had raised `refused` to 923 with its two ill-formed
+# fixtures: 923 + 4 = 927. lib and corpus did not move there.
+# The ceilings below are raised to those measured numbers, exactly.
+#
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
@@ -36,6 +53,6 @@
 # from 2278 to 2275. `refused` was 921 there; #1573 adds its two ill-formed fixtures, so 923, as each
 # refusal above says why.
 src=1774
-lib=962
-corpus=2275
-refused=923
+lib=983
+corpus=2286
+refused=927
