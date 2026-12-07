@@ -507,6 +507,18 @@ reject_here := fn(in out pc : PC, what : str) -> usize {
   return 0
 }
 
+## Grammar §3.6: a parameter is `[in] [comptime] name : T` or `(out | in out) name : T`; its direction
+## is `in`, `out` or `in out` (Functions §2.1), and `mut` is not one. Both parameter loops take the token
+## at the cursor as the name and step over the next as `:`, so a leading `mut` shifted every later read:
+## `fn(mut ys : [u64])` crashed the compiler (SIGILL) and other spellings drew an unrelated refusal
+## (#1573). Refuse it here, located at the `mut`. `mut` lexes as a keyword, so it is never a name.
+reject_mut_param := fn(in out pc : PC) -> usize {
+  if tok_kw(pc, "mut") {
+    zmp := reject_here(pc, "selfhost: a parameter takes no `mut` - its direction is `in`, `out` or `in out` (Functions §2.1, Grammar §3.6); write `in out` to update the place the caller passes, or copy the parameter into a `mut` local")
+  }
+  return 0
+}
+
 ## Does token `i` start EXACTLY where token `i-1` ends — i.e. are the two ADJACENT in the source, with
 ## no whitespace, newline or comment between? The lexer emits NO newline tokens, so adjacency is the
 ## only thing that tells a CALL POSTFIX (`xs[0](10)`, `mk()(41)`) apart from a following STATEMENT that
@@ -1960,6 +1972,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       mut lphead : Option(ptr(mut Param)) = Option.None
       mut lptail : Option(ptr(mut Param)) = Option.None
       while cur(pc).kind != 11 and cur(pc).kind != 0 {
+        zlm := reject_mut_param(pc)
         lpn := cur(pc); pc.idx = pc.idx + 1     ## param name
         pc.idx = pc.idx + 1                     ## ':'
         lpt := cur(pc)                          ## type head token
@@ -6329,6 +6342,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## desugar marks the decl generic either way. `src/` declares no comptime param → dormant
       ## for the self-host build (fixpoint-neutral).
       if tok_kw(pc, "comptime") { saw_ct = true; pc.idx = pc.idx + 1 }
+      zmp := reject_mut_param(pc)
       pn := cur(pc); pc.idx = pc.idx + 1      ## param name
       pc.idx = pc.idx + 1                     ## ':'
       mut pts := 0

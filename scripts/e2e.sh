@@ -12493,6 +12493,10 @@ run ambient_strbuf 42
 ## on the parent (`8f74bed`), which is the measurement this pair now inverts.
 check_build_located ambient_alloc_into 39 "check: invalid"
 check_build_located ambient_alloc_into_struct 40 "check: invalid"
+## #1573: a `mut` parameter is outside Grammar §3.6. Both rows crashed (SIGILL) or drew an unrelated
+## refusal on the parent; each is now refused by the parser, located at the parameter.
+check_build_located issue1573_mut_param 7 "a parameter takes no"
+check_build_located issue1573_mut_param_in 5 "a parameter takes no"
 run ambient_alloc_attr 42
 run ambient_alloc_scalar 42
 run ambient_alloc_deref_field 42

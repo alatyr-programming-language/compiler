@@ -2,7 +2,7 @@
 # three legacy counts reach 0, and `refused` (#2013) holds the corpus programs x86_64 will not emit at
 # all, so a program that stops emitting cannot pass for one whose functions moved to the shared IR.
 #
-# refused=921 — 918 at `6432fd5e`, plus three programs that joined the corpus on top of it. Each
+# refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
 #     `u64` local `pick` shadows the module function, so `pick(41)` calls a value that is not callable
@@ -19,7 +19,12 @@
 #     `x86_64  test/issue2031_sret_dst_arg_alias.al  compile/1  #2031` of known-deviations.tsv. The
 #     program stays well-formed and every other backend answers 42; the refusal closes when the shared
 #     IR builds such a caller (an IR caller stages the result in a fresh frame object), under #2031.
+#   test/issue1573_mut_param.al — `## expect: reject "a parameter takes no" "at line 7"`; the parameter
+#     `mut ys : [u64]` is not a parameter (Grammar §3.6: a direction is `in`, `out` or `in out`,
+#     Functions §2.1). The parser refuses it located at the `mut`; on the parent it crashed the compiler.
+#     Added by #1573. An ill-formed program: refusing it is the correct verdict on every backend.
+#   test/issue1573_mut_param_in.al — the same reject for `in mut y : u64`, at line 5. Added by #1573.
 src=2141
 lib=975
 corpus=2382
-refused=921
+refused=923
