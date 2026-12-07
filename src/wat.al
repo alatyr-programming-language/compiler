@@ -4142,6 +4142,34 @@ struct_all_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   ok
 }
 
+## Are ALL fields of struct `[s, s+n)` a PLAIN word SCALAR — a scalar TYPE name, not merely a ONE-WORD
+## carrier? `struct_all_scalar` asks the second question, and an ENUM field answers yes to it; but on WASM
+## that word is a POINTER to the `{disc, payload…}` block (#449), so a read that treats it as the value
+## hands out an address as a number. #2028's field-off-a-wide-CALL arm needs the first question, and only
+## that one: measured, with `struct_all_scalar` alone the arm fired on `mk().kind` and the wasm sweep
+## reported `issue791_call_result_agg_field: wasm=2 want=42`, a silent miscompile where it used to trap.
+wat_struct_all_word_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  di := struct_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  mut f := d.fields_head
+  mut ok := true
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if not ty_is_scalar(fd.ts, fd.tl, decls, src) { ok = false }
+        if arrty_semi(src, fd.ts, fd.tl) != 0 { ok = false }
+        if fd.tl >= 5 and str_at((src + fd.ts), 5) == "Slice" { ok = false }
+        if field_words(decls, src, fd.ts, fd.tl, fd.wsize, a) != 1 { ok = false }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  ok
+}
+
 ## A standard-byte struct whose historical word carrier is not ABI-safe on WASM. Direct byte-array
 ## structs already have their dedicated byte-aware parameter/return paths, and a word-granular shape
 ## has identical §6.1 and word positions. The remaining multi-word narrow scalar/nested structs from
@@ -5827,17 +5855,25 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
             push_int(sb, woff * 8)
             push_str(sb, "))))")
           } else {
-            ## #2028 — `mk(k).j`: a SCALAR field read straight off a struct-returning CALL in value position.
-            ## On WASM every struct return — however wide — comes back as the address of its `$__sp` block
-            ## (there are no result registers to spill), so the read is the ordinary nested-field load off the
-            ## base the call already yields; only `expr_struct_type_of` answers `{0,0}` for a `Call` root, so
-            ## the shape fell to the `(unreachable)` below while its ≤8-word twin is IR-selected and answers.
-            ## Resolve the callee's DECLARED struct return instead, and load the field's word off the block.
-            ## A struct with a non-scalar field, a byte-tier layout, and any other base stay fail-loud.
+            ## #2028 — `mk(k).j`: a SCALAR field read straight off a WIDE struct-returning CALL in value
+            ## position. On WASM every struct return comes back as the address of its `$__sp` block (there
+            ## are no result registers to spill), so the read is the ordinary nested-field load off the base
+            ## the call already yields; only `expr_struct_type_of` answers `{0,0}` for a `Call` root, so the
+            ## shape fell to the `(unreachable)` below. TWO fences keep this to #2028's shape and nothing
+            ## wider: `> 8 words`, the same ceiling the aarch64 / riscv64 arms take through
+            ## `*_ret_sret_words` (a narrower result is the shared-IR selector's, and its legacy spelling is
+            ## #2039), and EVERY field a plain word SCALAR — `struct_all_scalar` asks only for a ONE-WORD
+            ## carrier, which an ENUM field has too, but on WASM that word is a POINTER to the
+            ## `{disc, payload…}` block (#449), so loading it hands out an address as a value. Measured:
+            ## with only `struct_all_scalar` the arm fired on `mk().kind` of an eight-word struct and the
+            ## wasm sweep reported `issue791_call_result_agg_field: wasm=2 want=42`, a SILENT MISCOMPILE
+            ## where the backend used to trap 134. Any other base stays fail-loud.
             cn := expr_call_name(base)
             mut cbtype := CSpan(s = 0, n = 0)
             if cn.n != 0 { cbtype = callee_ret_struct(decls, src, cn.s, cn.n, ex_call_argh(base), a) }
-            if cbtype.n != 0 and struct_all_scalar(decls, src, cbtype.s, cbtype.n, a) and std_struct_is_word_granular(decls, src, cbtype.s, cbtype.n, a) {
+            mut cbwide := false
+            if cbtype.n != 0 { cbwide = struct_words(decls, src, cbtype.s, cbtype.n, a) > 8 }
+            if cbwide and wat_struct_all_word_scalar(decls, src, cbtype.s, cbtype.n, a) and std_struct_is_word_granular(decls, src, cbtype.s, cbtype.n, a) {
               woff := field_word_offset(decls, src, cbtype.s, cbtype.n, fs, fl, a)
               if woff >= 0 {
                 push_str(sb, "(i64.load (i32.wrap_i64 (i64.add ")
