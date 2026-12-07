@@ -82,7 +82,7 @@ ecallee_is := ast::ecallee_is
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
 ## §3 ancestor chain; `emit_fn_ir` itself stays HERE too, because it calls the `collect_slots` CHILD and
 ## a child-to-child bare call is a SIBLING reach that Modules §3 gives no legal spelling.
-(is_scalar_leaf_shape, index_plain_scalar_struct, ir_var_vreg, ir_argreg_id, ir_csreg_id, ir_native_scalar, ir_phys_name, ir_lower_expr, ir_lower_stmts, ir_render) := ir
+(is_scalar_leaf_shape, index_plain_scalar_struct, ir_var_vreg, ir_argreg_id, ir_csreg_id, ir_native_scalar, ir_phys_name, ir_lower_expr, ir_lower_stmts, ir_render, x86fn_legacy_entry) := ir
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).
@@ -31524,6 +31524,8 @@ agg_pool_fit := fn(peak : i64, base : i64, reserved : usize) -> AggPoolFit {
 ## takes the same blocks as the first and fits. It is re-emitted only when it outgrew the first
 ## reservation, so every function that built before keeps its exact frame and text (fixpoint-neutral).
 pub emit_fn := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx), in out nl : usize) {
+  ## #2013: the census counts this entry itself (fd 96, inert unless opened), whatever the caller wrote.
+  x86fn_legacy_entry()
   ## #1633: a whole `p = v` into an `out` / `in out` struct or enum parameter is refused, never dropped
   ## (before slot collection, whose width check used to refuse it only by accident).
   lower_layout::refuse_inout_agg_whole_assign(d, p.src, p.decls)
