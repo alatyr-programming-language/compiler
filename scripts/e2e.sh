@@ -9086,6 +9086,9 @@ root_package_test issue1737_field_type_control "T _start" "T main__main" "T wide
 # #1751, #1929: a struct literal's path head names one struct, through a module alias, and its named
 # fields are bound by name (Types §9.3; Modules §4.1, §4.2).
 root_package_test issue1751_alias_head_decoy "T _start" "T main__main"
+root_package_test issue1653_vec_at_qualified_elem "T _start" "T main__main"
+root_package_test issue1673_root_const_vs_sibling "T _start" "T main__main"
+root_package_test issue1775_user_module_named_like_lib "T _start" "T main__main"
 root_package_test issue1929_qualified_out_of_order "T _start" "T main__main"
 issue11_signature_type_name_test
 issue11_package_type_name_test
