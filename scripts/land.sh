@@ -733,7 +733,9 @@ LAND_TAIL_RETIRE_RE='^(scripts/seed_forms\.tsv|scripts/seed_forms/[a-z0-9_]+\.al
 ## `ir_floors_shape_ok` holds what alatyr-integrate states: a floor never goes down unless the same
 ## commit adds a `## <key>-coverage-ok: #<issue>` ack for it. An ack the parent already carried does
 ## not count — it excused an earlier shortfall, not this lowering.
-LAND_TAIL_FLOORS_RE='^(scripts/ir_census\.src\.baseline|scripts/ir_census\.targets\.baseline)$'
+## The x86 legacy ceilings (#2044) are a floors file in the walk's sense: the follow commit moves them,
+## and `fl_shape_ok` holds each file to its own direction (a floor never down, a ceiling never up).
+LAND_TAIL_FLOORS_RE='^(scripts/ir_census\.src\.baseline|scripts/ir_census\.targets\.baseline|scripts/ir_census\.x86legacy\.baseline)$'
 main_provenance_step() { # parent-count pr-merged(yes|no|-) changed-paths commit
   if [ "$1" -ge 2 ]; then
     [ "$2" = yes ] && return 0
@@ -747,8 +749,8 @@ main_provenance_step() { # parent-count pr-merged(yes|no|-) changed-paths commit
     if printf '%s\n' "$3" | grep -Eq "$LAND_TAIL_FLOORS_RE"; then
       printf '%s\n' "$3" | grep -Evx "$LAND_TAIL_FLOORS_RE|scripts/xbackend_diff\\.baseline" | grep -q . || return 5
       echo "  REFUSE: main's $4 mixes the IR coverage floors with other paths; a floors commit changes"
-      echo "          scripts/ir_census.{src,targets}.baseline, and at most scripts/xbackend_diff.baseline"
-      echo "          beside them, and nothing else (#1879, #1957)."
+      echo "          scripts/ir_census.{src,targets,x86legacy}.baseline, and at most scripts/xbackend_diff.baseline"
+      echo "          beside them, and nothing else (#1879, #1957, #2044)."
       return 1
     fi
     printf '%s\n' "$3" | grep -Evq "$LAND_TAIL_ORACLE_RE" || return 3
@@ -827,10 +829,34 @@ ir_floors_shape_ok() { # path parent-text commit-text -> 0 ok, 1 not (says why)
   echo "          A floor never goes down without an ack (alatyr-integrate, #1879)."
   return 1
 }
-ir_floors_commit_ok() { # commit — every floor file it changes, read from git
+## Does the x86 legacy ceilings file's change only LOWER src/lib/corpus (#2044)? Input as above. Every
+## line that is not `src=`/`lib=`/`corpus=` — `refused=`, the prose, any `## <set>-legacy-ok` ack — must
+## stay byte for byte, and each of the three must be present, decimal, and no higher than the parent's.
+## A raise is a reviewed PR's (the ratchet's own message says so), never a landing tail's.
+x86_ceilings_shape_ok() { # path parent-text commit-text -> 0 ok, 1 not (says why)
+  local k v nv why=""
+  [ "$(printf '%s\n' "$2" | grep -Ev '^(src|lib|corpus)=')" = "$(printf '%s\n' "$3" | grep -Ev '^(src|lib|corpus)=')" ] ||
+    why="$why it changes a line other than src=/lib=/corpus= (refused=, the prose, an ack);"
+  for k in src lib corpus; do
+    v="$(printf '%s\n' "$2" | sed -n "s/^$k=//p")"; nv="$(printf '%s\n' "$3" | sed -n "s/^$k=//p")"
+    case "$v" in ''|*[!0-9]*) why="$why the parent's $k is not one number ($v);"; continue ;; esac
+    case "$nv" in ''|*[!0-9]*) why="$why its $k is not one number ($nv);"; continue ;; esac
+    [ "$nv" -le "$v" ] || why="$why it raises the $k ceiling $v -> $nv;"
+  done
+  [ -z "$why" ] && return 0
+  echo "  REFUSE: $1 is not an x86 legacy ceilings follow:$why"
+  echo "          A ceiling never goes up in a landing tail (#2044); raise one in a reviewed PR."
+  return 1
+}
+## The rule for one floors-or-ceilings file, by its path.
+fl_shape_ok() { # file msg parent-text commit-text
+  if [ "$1" = scripts/ir_census.x86legacy.baseline ]; then x86_ceilings_shape_ok "$2" "$3" "$4"
+  else ir_floors_shape_ok "$2" "$3" "$4"; fi
+}
+ir_floors_commit_ok() { # commit — every floor or ceiling file it changes, read from git
   local p rc=0
   for p in $(git diff-tree --no-commit-id --name-only -r "$1" | grep -E "$LAND_TAIL_FLOORS_RE"); do
-    ir_floors_shape_ok "$p in $(git rev-parse --short "$1")" \
+    fl_shape_ok "$p" "$p in $(git rev-parse --short "$1")" \
       "$(git show "$1^:$p" 2>/dev/null)" "$(git show "$1:$p" 2>/dev/null)" || rc=1
   done
   return $rc
@@ -956,23 +982,36 @@ FL_SRC=scripts/ir_census.src.baseline
 FL_TARGETS=scripts/ir_census.targets.baseline
 FL_SRC_HELD='ir src ratchet: src/ and lib/ builder coverage at or above the baseline ('
 FL_TARGETS_HELD='ir targets gate: all four backends lower from the shared IR, at or above the baseline'
-fl_follow_lines() { # gate-log -> its GREW lines, verbatim
-  LC_ALL=C grep -E '^ir (src|targets) ratchet: .*GREW' "$1" 2>/dev/null
+## THE X86 LEGACY CEILINGS FOLLOW TOO (#2044). The x86 legacy ratchet (ir_census.sh, #1993) holds
+## scripts/ir_census.x86legacy.baseline as CEILINGS and passes a set that fell with `x86 legacy ratchet:
+## NOTE — <set> FELL A -> B; lower the ceiling when landing.` Nobody did: src fell 2141 -> 1772 and its
+## ceiling stayed for three days (#2042 lowered it by hand), room for a later change to move functions
+## back onto `emit_fn` with the gate green. So the same commit lowers src/lib/corpus to the gate's B, the
+## mirror of a floor: only down, never up. `refused=` and every `#` line stay verbatim: `refused` moves
+## by hand with the prose that says why each refusal is right. The held line proves the census ran.
+FL_X86=scripts/ir_census.x86legacy.baseline
+FL_X86_HELD='x86 legacy gate: every set at or below its legacy ceiling ('
+fl_follow_lines() { # gate-log -> its GREW lines and its followed FELL lines, verbatim
+  LC_ALL=C grep -E '^ir (src|targets) ratchet: .*GREW|^x86 legacy ratchet: NOTE — (src|lib|corpus) FELL' "$1" 2>/dev/null
 }
-fl_follow_grew() { # gate-log -> "path key A B" per grown floor, one per line; 1 REFUSE (says why)
+fl_follow_grew() { # gate-log -> "path key A B" per grown floor or fallen ceiling, one per line; 1 REFUSE (says why)
   local log="$1" n raw rows why=""
   n="$(grep -c -- "^$FL_SRC_HELD" "$log" 2>/dev/null)"; [ "$n" = 1 ] || why="$why ${n:-no} '${FL_SRC_HELD% (}' lines;"
   n="$(grep -cxF -- "$FL_TARGETS_HELD" "$log" 2>/dev/null)"; [ "$n" = 1 ] || why="$why ${n:-no} '$FL_TARGETS_HELD' lines;"
+  n="$(grep -c -- "^$FL_X86_HELD" "$log" 2>/dev/null)"; [ "$n" = 1 ] || why="$why ${n:-no} '${FL_X86_HELD% (}' lines;"
   raw="$(fl_follow_lines "$log")"
   rows="$(printf '%s\n' "$raw" | LC_ALL=C sed -nE \
     -e "s#^ir src ratchet: NOTE — (src|lib)/ GREW its builder coverage ([0-9]+) -> ([0-9]+); raise the floor when landing\\.\$#$FL_SRC \\1 \\2 \\3#p" \
-    -e "s#^ir targets ratchet: (x86_64|aarch64|riscv64|wasm) GREW its IR coverage ([0-9]+) -> ([0-9]+); raise the floor when landing\\.\$#$FL_TARGETS \\1 \\2 \\3#p")"
+    -e "s#^ir targets ratchet: (x86_64|aarch64|riscv64|wasm) GREW its IR coverage ([0-9]+) -> ([0-9]+); raise the floor when landing\\.\$#$FL_TARGETS \\1 \\2 \\3#p" \
+    -e "s#^x86 legacy ratchet: NOTE — (src|lib|corpus) FELL ([0-9]+) -> ([0-9]+); lower the ceiling when landing\\.\$#$FL_X86 \\1 \\2 \\3#p")"
   [ "$(printf '%s' "$raw" | grep -c .)" = "$(printf '%s' "$rows" | grep -c .)" ] ||
-    why="$why a GREW line that does not read as '<key> A -> B';"
+    why="$why a GREW or FELL line that does not read as '<key> A -> B';"
   n="$(printf '%s\n' "$rows" | awk 'NF { print $1, $2 }' | sort | uniq -d)"
   [ -z "$n" ] || why="$why $(printf '%s' "$n" | awk '{ print $2 }' | tr '\n' ' ')reported twice;"
-  n="$(printf '%s\n' "$rows" | awk 'NF && $4 + 0 <= $3 + 0 { print $2 }')"
+  n="$(printf '%s\n' "$rows" | awk -v x="$FL_X86" 'NF && $1 != x && $4 + 0 <= $3 + 0 { print $2 }')"
   [ -z "$n" ] || why="$why $(printf '%s' "$n" | tr '\n' ' ')'GREW' to no more than its floor;"
+  n="$(printf '%s\n' "$rows" | awk -v x="$FL_X86" 'NF && $1 == x && $4 + 0 >= $3 + 0 { print $2 }')"
+  [ -z "$n" ] || why="$why $(printf '%s' "$n" | tr '\n' ' ')'FELL' to no less than its ceiling;"
   if [ -n "$why" ]; then
     echo "  REFUSE: the gate log $log does not say what the IR floors must follow:$why"
     echo "          the IR stage's lines are unknown here, and an unknown is not zero (#1957)."
@@ -996,9 +1035,10 @@ fl_follow_text() { # parent-text grew-rows-for-this-file -> the new text; 1 REFU
           for (i = 1; i <= o; i++) print out[i] }' <<< "$1"
 }
 fl_follow_body() { # gate-log grew-rows -> the floors part of the message
-  printf 'The full gate'"'"'s IR stage measured coverage above the IR floors (#1786). Once this lands that\n'
-  printf 'coverage is the floor, so each grown number is set to the gate'"'"'s measurement and every other\n'
-  printf 'line, every coverage-ok ack included, stays as it was (#1957):\n\n'
+  printf 'The full gate'"'"'s IR stage measured coverage above the IR floors (#1786), or x86_64 legacy\n'
+  printf 'emission below its ceilings (#1993). Once this lands that is the new floor or ceiling, so each\n'
+  printf 'moved number is set to the gate'"'"'s measurement and every other line, every ack, refused= and\n'
+  printf 'the prose included, stays as it was (#1957, #2044):\n\n'
   printf '%s\n' "$2" | awk 'NF { printf "  %s: %s %s -> %s\n", $1, $2, $3, $4 }'
   printf '\nThe gate'"'"'s lines, verbatim:\n\n'
   fl_follow_lines "$1" | sed 's/^/  /'
@@ -1037,7 +1077,7 @@ xb_follow_commit_check() { # parent commit N M [grew-rows] -> 0 ok, 1 REFUSE
     else
       printf '%s\n' "$want"; fail=1
     fi
-    ir_floors_shape_ok "$f in $c" "$(git show "$parent:$f" 2>/dev/null)" "$(git show "$c:$f" 2>/dev/null)" || fail=1
+    fl_shape_ok "$f" "$f in $c" "$(git show "$parent:$f" 2>/dev/null)" "$(git show "$c:$f" 2>/dev/null)" || fail=1
   done
   return "$fail"
 }
@@ -1126,7 +1166,7 @@ xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=213  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957
+LAND_SELFTEST_EXPECTED=229  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -1673,7 +1713,7 @@ Not a bullet.
   g0='xbackend diff: paths=906 rows=2487 sources=2383 hw-defined=8 raw-escape=0 target-na=6 quiet=0 attributed=0 unexplained=0'
   # Every log below is a gate's whole output, so it carries the IR stage's two "held" lines (#1957);
   # they lead it, so a log cut short by `head` loses its xbackend rows, not them.
-  flh="$(printf '%s(src=4022 lib=218)\n%s' "$FL_SRC_HELD" "$FL_TARGETS_HELD")"
+  flh="$(printf '%s(src=4022 lib=218)\n%s\n%s(src=1772 lib=962 corpus=2278 refused=921)' "$FL_SRC_HELD" "$FL_TARGETS_HELD" "$FL_X86_HELD")"
   printf '%s\n%s new-paths=2 new-rows=6\n' "$flh" "$g0" > "$st/xg-cov"
   printf '%s\nstuff\n%s new-paths=0 new-rows=0\n*** FULL GATE: GREEN (sweeps RAN) ***\n' "$flh" "$g0" > "$st/xg-zero"
   printf '*** FULL GATE: GREEN (sweeps RAN) ***\n' > "$st/xg-none"
@@ -1683,6 +1723,7 @@ Not a bullet.
     printf 'paths=906\nrows=2487\nhw-defined=8\nraw-escape=0\ntarget-na=6\nunexplained=0\n' > "$XB_BASELINE" &&
     printf 'src=4022\n## lib-coverage-ok: #1084 — planted: an ack the follow must keep.\nlib=218\n' > "$FL_SRC" &&
     printf 'x86_64=4644\naarch64=2663\nriscv64=2663\n## wasm-coverage-ok: #1084 — planted: an ack on a floor that does not grow.\nwasm=2094\n' > "$FL_TARGETS" &&
+    printf '# planted: the prose the follow must keep.\nsrc=1772\nlib=962\ncorpus=2278\nrefused=921\n' > "$FL_X86" &&
     printf 'x\n' > other && git add -A && git commit -q -m 'chore: base' -m 'body' && xtop="$(git rev-parse HEAD)" ||
     { cd "$here"; echo "land self-test: cannot build the baseline fixture repository" >&2; return 1; }
   [ "$(xb_follow_coverage "$(xb_follow_gate_line "$st/xg-cov")")" = "2 6 0 0" ]; _ck $? xb-follow-misread-the-gate-line
@@ -1804,7 +1845,7 @@ Not a bullet.
   # grow, a grown one left out. Each is the src-only commit with ONE thing changed.
   fo() { # file text -> a commit on xtop with FILE set to TEXT, beside what fs changed
     local i="$st/fo-idx"
-    GIT_INDEX_FILE="$i" git read-tree "$fs" && GIT_INDEX_FILE="$i" git update-index --cacheinfo \
+    GIT_INDEX_FILE="$i" git read-tree "${3:-$fs}" && GIT_INDEX_FILE="$i" git update-index --cacheinfo \
       "100644,$(printf '%s\n' "$2" | git hash-object -w --stdin),$1" &&
       git commit-tree "$(GIT_INDEX_FILE="$i" git write-tree)" -p "$xtop" -m 'chore(gates): planted' -m body; rm -f "$i"
   }
@@ -1833,6 +1874,65 @@ Not a bullet.
   main_provenance_step 1 - "$(printf '%s\n' "$XB_BASELINE" "$FL_SRC" scripts/corpus.manifest)" fx2 >/dev/null 2>&1
   [ $? = 1 ]; _ck $? provenance-allowed-the-manifest-riding-a-floors-and-xbackend-commit
   ir_floors_commit_ok "$fb" >/dev/null; _ck $? provenance-floors-check-refused-the-combined-follow-commit
+
+  # ---- 9c · the x86 legacy ceilings follow DOWN, never up (#2044). ------------------------------
+  #      The ratchet's FELL notes as ir_census.sh prints them; `refused=` and the prose never move.
+  local cs cc cr xs xs2 xm fx9 fxs
+  cs='x86 legacy ratchet: NOTE — src FELL 1772 -> 1700; lower the ceiling when landing.'
+  cc='x86 legacy ratchet: NOTE — corpus FELL 2278 -> 2270; lower the ceiling when landing.'
+  cr='x86 legacy ratchet: NOTE — refused FELL 921 -> 900; lower the ceiling when landing.'
+  fx9='# planted: the prose the follow must keep. src=1700 lib=962 corpus=2278 refused=921 '
+  printf '%s\n%s\n%s\n' "$flh" "$cs" "$fz" > "$st/fx-src"
+  printf '%s\n%s\n%s\n%s\n' "$flh" "$cs" "$cc" "$fz" > "$st/fx-two"
+  printf '%s\n%s\n%s\n%s\n' "$flh" "$gs" "$cs" "$fz" > "$st/fx-mix"
+  printf '%s\n%s\n%s\n' "$flh" "$cr" "$fz" > "$st/fx-refused"
+  # src fell: one file, src set to B, lib/corpus/refused and the prose as they were.
+  xo="$(xb_follow "$xtop" "$st/fx-src" 2044)"
+  xs="$(printf '%s\n' "$xo" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+1$/\1/p')"
+  [ -n "$xs" ] && [ "$(git diff --name-only "$xtop" "$xs")" = "$FL_X86" ] && [ "$(git show "$xs:$FL_X86" | tr '\n' ' ')" = "$fx9" ] &&
+    git log -1 --format=%B "$xs" | grep -qxF "  $cs" && xb_follow_commit_check "$xtop" "$xs" 0 0 "$(fl_follow_grew "$st/fx-src")" >/dev/null
+  _ck $? "ceilings-follow-src-fell-is-not-the-x86-file-with-src-lowered-and-the-rest-kept($(printf '%s' "$xo" | tail -n 2 | tr '\n' ' '))"
+  # two sets fell: both lowered in the one file.
+  xo="$(xb_follow "$xtop" "$st/fx-two" 2044)"
+  xs2="$(printf '%s\n' "$xo" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+2$/\1/p')"
+  [ -n "$xs2" ] && [ "$(git show "$xs2:$FL_X86" | tr '\n' ' ')" = "${fx9/corpus=2278/corpus=2270}" ]
+  _ck $? "ceilings-follow-two-fallen-sets-are-not-both-lowered($(printf '%s' "$xo" | tail -n 2 | tr '\n' ' '))"
+  # a floor grew and a ceiling fell: one commit, the two files.
+  xo="$(xb_follow "$xtop" "$st/fx-mix" 2044)"
+  xm="$(printf '%s\n' "$xo" | sed -n 's/^xbackend-follow: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+2$/\1/p')"
+  [ -n "$xm" ] && [ "$(git diff --name-only "$xtop" "$xm" | tr '\n' ' ')" = "$FL_SRC $FL_X86 " ] &&
+    [ "$(git show "$xm:$FL_SRC" | tr '\n' ' ')" = "$fsrc" ] && [ "$(git show "$xm:$FL_X86" | tr '\n' ' ')" = "$fx9" ] &&
+    xb_follow_commit_check "$xtop" "$xm" 0 0 "$(fl_follow_grew "$st/fx-mix")" >/dev/null
+  _ck $? "ceilings-follow-with-a-grown-floor-is-not-one-commit-of-the-two-files($(printf '%s' "$xo" | tail -n 2 | tr '\n' ' '))"
+  # `refused` FELL is the prose's to move: no commit.
+  [ "$(xb_follow "$xtop" "$st/fx-refused" 2044 | tail -n 1)" = 'xbackend-follow: none' ] && [ -z "$(fl_follow_grew "$st/fx-refused")" ]
+  _ck $? ceilings-follow-moved-refused
+  # No held line, a FELL to no less, an A that is not the gated object's ceiling: refused.
+  grep -v "^$FL_X86_HELD" "$st/fx-src" > "$st/fx-noheld"
+  sed 's/src FELL 1772 -> 1700/src FELL 1772 -> 1772/' "$st/fx-src" > "$st/fx-flat"
+  sed 's/src FELL 1772 -> 1700/src FELL 1772 -> 1800/' "$st/fx-src" > "$st/fx-up"
+  sed 's/src FELL 1772 -> 1700/src FELL 1800 -> 1700/' "$st/fx-src" > "$st/fx-wrongA"
+  for fw in noheld flat up wrongA; do
+    xb_follow "$xtop" "$st/fx-$fw" 2044 >/dev/null; [ $? = 1 ]; _ck $? "ceilings-follow-took-a-log-$fw"
+  done
+  # The commit check: each is the src-fell commit with ONE thing changed.
+  fxs="$(fl_follow_grew "$st/fx-src")"
+  xb_follow_commit_check "$xtop" "$(fo "$FL_X86" "$(git show "$xs:$FL_X86" | sed 's/^src=1700$/src=1701/')" "$xs")" 0 0 "$fxs" >/dev/null
+  [ $? = 1 ]; _ck $? ceilings-check-allowed-a-number-the-gate-line-does-not-hold
+  xb_follow_commit_check "$xtop" "$(fo "$FL_X86" "$(git show "$xs:$FL_X86" | sed 's/^lib=962$/lib=990/')" "$xs")" 0 0 "$fxs" >/dev/null
+  [ $? = 1 ]; _ck $? ceilings-check-allowed-a-ceiling-that-goes-up
+  xb_follow_commit_check "$xtop" "$(fo "$FL_X86" "$(git show "$xs:$FL_X86" | sed 's/^refused=921$/refused=900/')" "$xs")" 0 0 "$fxs" >/dev/null
+  [ $? = 1 ]; _ck $? ceilings-check-allowed-refused-to-move
+  xb_follow_commit_check "$xtop" "$(fo "$FL_X86" "$(git show "$xs:$FL_X86" | grep -v '^# ')" "$xs")" 0 0 "$fxs" >/dev/null
+  [ $? = 1 ]; _ck $? ceilings-check-allowed-the-prose-to-move
+  # Provenance: a ceilings commit is a follow candidate; its file check takes a fall, refuses a raise.
+  main_provenance_step 1 - "$FL_X86" fx3 >/dev/null 2>&1
+  [ $? = 5 ]; _ck $? provenance-did-not-take-a-ceilings-follow-commit-as-a-candidate
+  ir_floors_commit_ok "$xs" >/dev/null; _ck $? provenance-ceilings-check-refused-the-follow-commit
+  ir_floors_commit_ok "$(fo "$FL_X86" "$(git show "$xtop:$FL_X86" | sed 's/^corpus=2278$/corpus=2300/')" "$xtop")" >/dev/null
+  [ $? = 1 ]; _ck $? provenance-ceilings-check-allowed-a-raised-ceiling
+  ir_floors_commit_ok "$(fo "$FL_X86" "$(git show "$xtop:$FL_X86" | sed 's/^refused=921$/refused=922/')" "$xtop")" >/dev/null
+  [ $? = 1 ]; _ck $? provenance-ceilings-check-allowed-refused-to-move
   printf 'paths=x\nrows=1\n' > "$XB_BASELINE" && git commit -q -am 'chore: bad' -m 'body' &&
     { xb_follow HEAD "$st/xg-cov" 1 >/dev/null; [ $? = 1 ]; }; _ck $? xb-follow-moved-a-malformed-baseline
   cd "$here"; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL

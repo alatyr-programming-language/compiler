@@ -639,6 +639,15 @@ and the provenance walk takes the combined commit as a floors commit (#1879). A 
 without a `## <set>-coverage-ok: #<issue>` ack, in its own reviewed commit, and a feature PR never
 moves one.
 
+**The x86 legacy ceilings follow the same way, downward** (#2044). `scripts/ir_census.x86legacy.baseline`
+holds what x86_64 still emits through `emit_fn` (`src=`, `lib=`, `corpus=`) as CEILINGS, and a set
+below its ceiling passes with `x86 legacy ratchet: NOTE — <set> FELL A -> B; lower the ceiling when
+landing.` The same follow commit sets each fallen `<set>=A` to `B`; the gate's whole output must carry
+the one `x86 legacy gate: every set at or below its legacy ceiling (…)` line, or the follow is refused.
+`refused=` and every `#` line are never touched by it: `refused` moves by hand, with the prose that
+says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
+raises a number, or that touches any line but those three, so a ceiling goes up only in a reviewed PR.
+
 When the gate ran on `.github/workflows/gate.yml` rather than locally, do PHASE 6a by hand on the
 detached merge. Run `--check-delta "$BASE_MANIFEST" corpus.manifest scripts/corpus.expected-delta`
 on the artifact (it must exit 0), copy the artifact over `scripts/corpus.manifest`, and commit that
