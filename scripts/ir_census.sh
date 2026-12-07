@@ -1259,7 +1259,7 @@ if [ "$TARGETS" = 1 ]; then
       elif ! x86legacy_ratchet "$X86_BASELINE"; then
         echo "*** x86 legacy gate: FAIL — x86_64 emits more functions through the legacy emitter (above) ***"; analyse_rc=1
       else
-        echo "x86 legacy gate: every set at or below its legacy ceiling ($(grep -v '^##' "$X86_BASELINE" | tr '\n' ' ' | sed 's/ *$//'))"
+        echo "x86 legacy gate: every set at or below its legacy ceiling ($(grep -E '^(src|lib|corpus|refused)=' "$X86_BASELINE" | tr '\n' ' ' | sed 's/ *$//'))"
       fi
     fi
     if [ "$GATE" = 1 ]; then
