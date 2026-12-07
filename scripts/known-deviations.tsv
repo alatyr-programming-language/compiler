@@ -1814,6 +1814,7 @@ wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692
 wasm	test/issue1696_field_place_arg.al	run/134	#1692
 wasm	test/issue169_native_byte_abi_unsupported.al	run/134	#1191
 wasm	test/issue169_wasm_nested_return.al	run/134	#1191
+wasm	test/issue1701_place_arg_ok.al	run/134	#1692
 wasm	test/issue171_global_const_str.al	run/134	#1200
 wasm	test/issue1746_shadow_callee_earlier.al	run/134	#1189
 wasm	test/issue1746_shadow_callee_later.al	run/134	#1189

@@ -2,7 +2,7 @@
 # three legacy counts reach 0, and `refused` (#2013) holds the corpus programs x86_64 will not emit at
 # all, so a program that stops emitting cannot pass for one whose functions moved to the shared IR.
 #
-# refused=921 — 918 at `6432fd5e`, plus three programs that joined the corpus on top of it. Each
+# refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
 #     `u64` local `pick` shadows the module function, so `pick(41)` calls a value that is not callable
@@ -19,7 +19,12 @@
 #     `x86_64  test/issue2031_sret_dst_arg_alias.al  compile/1  #2031` of known-deviations.tsv. The
 #     program stays well-formed and every other backend answers 42; the refusal closes when the shared
 #     IR builds such a caller (an IR caller stages the result in a fresh frame object), under #2031.
+#   test/issue1701_place_arg_u32.al — `## expect: reject "type mismatch" "at line 11"`; a mutable `u32`
+#     local passed to an `in out x : u64` parameter is not a place of the matching type (Functions §2.3).
+#     On the parent it built and ran to 132. Added by #1701. Ill-formed: refused on every backend.
+#   test/issue1701_place_arg_u8.al — the same reject for a `u8` local passed to an `out` `u64`
+#     parameter, at line 8; on the parent it ran to 40. Added by #1701.
 src=2141
 lib=975
 corpus=2382
-refused=921
+refused=923

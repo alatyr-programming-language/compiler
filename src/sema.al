@@ -12701,13 +12701,16 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
   ## Where it raises none, this fence's refusal is the report: a `u32` local into `in out x : u64` was
   ## accepted on the parent (the arm does not ask a place argument for the MATCHING type §2.3 requires,
   ## a gap of its own) and now answers `immutable binding` because the local is immutable. Both answers
-  ## refuse an ill-formed program. Fail-open everywhere the callee is not one plain non-generic
+  ## refuse an ill-formed program. The MATCHING-type half (#1701) is asked here too, after mutability:
+  ## a MUTABLE `u32` local into `in out x : u64` answers `type mismatch` at the argument.
+  ## Fail-open everywhere the callee is not one plain non-generic
   ## module-level fn (`sema_call_place_arg_err`: a shadowing local or an expression callee is not judged).
   if ecs.n != 0 {
-    pae : Option(usize) = sema_call_place_arg_err(e, decls, upto, src, locals, nloc, ecs.s, ecs.n)
+    pae : PlaceArgVerdict = sema_call_place_arg_err(e, decls, upto, src, locals, nloc, ecs.s, ecs.n)
     match pae {
-      Some(pas) => { mark_failed(locals, immutable_err(pas)) }
-      None => {}
+      PlaceArgVerdict::Immutable(pas) => { mark_failed(locals, immutable_err(pas)) }
+      PlaceArgVerdict::Mistyped(pms) => { mark_failed(locals, mismatch_err(pms, 0)) }
+      PlaceArgVerdict::Fine => {}
     }
   }
   ## EXHAUSTIVENESS for a VALUE match (§60/CF-1) — the dual of the `check_stmts` statement-match check.
@@ -18251,6 +18254,37 @@ sema_out_arg_is_non_place := fn(e : ptr(Expr)) -> bool {
   }
 }
 
+## Issue #1701 / Functions §2.3 — a place argument MUST be "of the matching type". Answers the argument's
+## offset when a bare local whose recorded type is one primitive scalar is handed to a scalar `out` /
+## `in out` parameter declared as another (`mut lo : u32` into `in out x : u64`): the callee would store
+## the parameter's width through a narrower place, the neighbour's bytes included. Widening is an
+## implicit conversion of a VALUE (Types §4.3); a place is the caller's own storage and is not converted.
+## The two types come from the sema record (`local_lookup`) and the parameter's AST type span, never from
+## the call's text. Not judged, so still accepted: `usize` / `isize`, which are target-width aliases of an
+## unsigned or signed kernel integer (Types §7), a field, element or `deref` place, an unrecorded or
+## poisoned local, and any non-primitive type (struct, enum, brand, generic `T`); arrays are
+## `param_array_by_place` and not asked here. Fail-open: it can only add a refusal.
+sema_out_arg_mistyped_span := fn(e : ptr(Expr), pm : Param, src : ptr(u8), locals : ptr(LVec), nloc : usize) -> Option(usize) {
+  vs := expr_var_span(e)
+  if vs.n == 0 or nloc == 0 { return Option.None }
+  lk := local_lookup(locals, nloc, src, vs.s, vs.n)
+  if not lk.found or lk.poison or lk.ty.nl == 0 or pm.tl == 0 { return Option.None }
+  if sema_target_width_alias(src, pm.ts, pm.tl) or sema_target_width_alias(src, lk.ty.ns, lk.ty.nl) { return Option.None }
+  if sema_arr_surely_differ(src, pm.ts, pm.tl, lk.ty.ns, lk.ty.nl) { return Option.Some(vs.s) }
+  Option.None
+}
+## `usize` / `isize` (Types §7): prelude aliases that expand to the target's pointer-width integer, so a
+## spelled `u64` / `u32` may be the same type on one target and another on the next.
+sema_target_width_alias := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  w := str_at((src + s), n)
+  w == "usize" or w == "isize"
+}
+
+## The verdict of `sema_call_place_arg_err` over one call's place arguments (#1663, #1701): every place
+## argument is fine, or the first offending one is an immutable place or a place of another type, with
+## the offset to locate.
+PlaceArgVerdict := enum { Fine, Immutable(usize), Mistyped(usize) }
+
 ## Issue #1663 — the arguments of one resolved call against its callee's declared directions. Walks the
 ## parameters and the arguments in lockstep (the resolver below admits ONLY `arity == nargs`, so the two
 ## lists are the same length and argument `i` IS parameter `i`; a named argument list is normalized into
@@ -18258,11 +18292,13 @@ sema_out_arg_is_non_place := fn(e : ptr(Expr)) -> bool {
 ## 50-5-3 — and a NAMED argument to an `out` parameter does not parse at all, measured on the parent:
 ## `f(a = 20, o = r)` is refused before `check` reports anything). Asks each parameter the ONE place
 ## question of `ast::param_by_place` / `ast::param_array_by_place` (never `pmode` against a number,
-## ast.al §715) and hands each place argument to `sema_out_arg_immutable_span`. Returns the first
-## offending offset, `None` when every place argument is a mutable place or the callee is not judged.
+## ast.al §715) and hands each place argument to `sema_out_arg_immutable_span`, then a scalar one to
+## `sema_out_arg_mistyped_span` (#1701). Returns the first offending argument as a `PlaceArgVerdict`,
+## `Fine` when every place argument is a mutable place of a type not proved different, or the callee is
+## not judged.
 ##
 ## WHICH callee: the module-level signature is applied ONLY when the call really goes to it. Two call
-## shapes reach this sink with a callee name that is NOT a module-level fn, and both answer `None`:
+## shapes reach this sink with a callee name that is NOT a module-level fn, and both answer `Fine`:
 ##  - an EXPRESSION callee (`fs[0](v)`, FN-6): the parser stores the root variable's name as the callee
 ##    span and the callee expression itself as ARGUMENT 0 (`p_ecallee`, `src/parser.al`), so a lockstep
 ##    walk would pair every argument one parameter off. `ecallee_is` tells it apart, as the #269 fence
@@ -18272,12 +18308,12 @@ sema_out_arg_is_non_place := fn(e : ptr(Expr)) -> bool {
 ##    Judging such a call from the local's `fn(...)` type is a residual of #1663, not done here.
 ##    `local_in` reads the function-wide local set (#1003), so a block-local of that name whose block
 ##    has ENDED also turns the fence off for a later call to the module fn — fail-open, named on #1663.
-sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, cs : usize, cn : usize) -> Option(usize) {
-  if ecallee_is(cs) { return Option.None }
-  if sema_colon_pos(src, cs, cn) < 0 and nloc != 0 and local_in(locals, nloc, src, cs, cn) { return Option.None }
+sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, cs : usize, cn : usize) -> PlaceArgVerdict {
+  if ecallee_is(cs) { return PlaceArgVerdict.Fine }
+  if sema_colon_pos(src, cs, cn) < 0 and nloc != 0 and local_in(locals, nloc, src, cs, cn) { return PlaceArgVerdict.Fine }
   lv := deref(locals)
   di := sema_direct_call_decl_idx(decls, upto, src, cs, cn, expr_call_arity(e), lv.mod_s, lv.mod_l)
-  if di < 0 { return Option.None }
+  if di < 0 { return PlaceArgVerdict.Fine }
   mut pp := deref(decl_get(decls, usize(di))).params_head
   mut aa := expr_call_args_head(e)
   loop {
@@ -18293,7 +18329,14 @@ sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize,
             if byplace {
               sp : Option(usize) = sema_out_arg_immutable_span(ca.e, decls, src, locals, nloc, cs)
               match sp {
-                Some(spo) => { return Option.Some(spo) }
+                Some(spo) => { return PlaceArgVerdict.Immutable(spo) }
+                None => {}
+              }
+            }
+            if param_by_place(pm) {
+              mt : Option(usize) = sema_out_arg_mistyped_span(ca.e, pm, src, locals, nloc)
+              match mt {
+                Some(mto) => { return PlaceArgVerdict.Mistyped(mto) }
                 None => {}
               }
             }
@@ -18308,7 +18351,7 @@ sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize,
     }
     if not step { break }
   }
-  Option.None
+  PlaceArgVerdict.Fine
 }
 
 ## Issue #1663 / Memory §4.4 — `ptr(mut <place>)` over a place whose AND-path is not writable GAINS a

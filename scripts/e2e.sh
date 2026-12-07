@@ -14365,6 +14365,11 @@ run issue1434_declared_forget_legacy 42
 ## until spec#166 decides shadowing against overloading; each reject row compiled silently on the parent.
 check_build_located reject_issue1719_declared_len_str 11 "type mismatch"
 check_build_located reject_issue1719_declared_len_str_param_ufcs 7 "type mismatch"
+## #1701: a place argument of another primitive type for a scalar `out` / `in out` parameter
+## (Functions §2.3). Both were accepted on the parent (a 132 trap, a 40); the control still runs.
+check_build_located issue1701_place_arg_u32 11 "type mismatch"
+check_build_located issue1701_place_arg_u8 8 "type mismatch"
+run issue1701_place_arg_ok 42
 check_build_located reject_issue1719_declared_len_view 8 "type mismatch"
 run accept_issue1719_declared_len_u64 42
 run accept_issue1719_declared_len_array_param 42
