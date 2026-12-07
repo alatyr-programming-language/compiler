@@ -981,6 +981,33 @@ a64_struct_all_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
   }
   ok
 }
+## Are ALL fields of struct `[s,n)` a PLAIN word SCALAR — a scalar TYPE name, not merely a ONE-WORD
+## carrier? `a64_struct_all_scalar` asks the second question, and an ENUM field answers yes to it; on this
+## backend such a field's word is the address of the `{disc, payload…}` block, so a read that treats it as
+## the value hands out an address as a number (#449 is the wasm twin of the same fact). #2028's
+## field-off-a-wide-CALL arm needs the first question, and only that one — the wasm sweep caught exactly
+## that mistake on `mk().kind` (`issue791_call_result_agg_field: wasm=2 want=42`).
+a64_struct_all_word_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  di := struct_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  mut f := d.fields_head
+  mut ok := true
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if not ty_is_scalar(fd.ts, fd.tl, decls, src) { ok = false }
+        if arrty_semi(src, fd.ts, fd.tl) != 0 { ok = false }
+        if fd.tl >= 5 and str_at((src + fd.ts), 5) == "Slice" { ok = false }
+        if field_words(decls, src, fd.ts, fd.tl, fd.wsize, a) != 1 { ok = false }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  ok
+}
 ## A standard-byte struct whose historical word carrier is not ABI-safe on this backend. Direct
 ## byte-array structs are already handled by their dedicated bounded-byte paths, and a word-granular
 ## shape has identical §6.1 and word positions. The remaining multi-word shapes are the narrow
@@ -5019,23 +5046,28 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       mut callsretok := false
       if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not bindaggok) and (not lchainok) {
         csrs := a64_call_ret_sret_span(base, decls, src, a)
-        if csrs.n != 0 {
-          cfw := i64(struct_words(decls, src, csrs.s, csrs.n, a))
-          cfoff := field_word_offset(decls, src, csrs.s, csrs.n, fs, fl, a)
-          csfok := a64_field_is_scalar(decls, src, csrs.s, csrs.n, fs, fl, a)
-          cswg := std_struct_is_word_granular(decls, src, csrs.s, csrs.n, a)
-          if csfok and cswg and cfoff >= 0 and cfw > 0 and (A64_AGG + cfw * 8) <= A64_AGG_LIM {
-            callsretok = true
-            cblk := A64_AGG
-            A64_AGG = A64_AGG + cfw * 8
-            oon := A64_SRET_DST_ON ; oof := A64_SRET_DST ; oid := A64_SRET_DST_IND
-            A64_SRET_DST_ON = true ; A64_SRET_DST = cblk ; A64_SRET_DST_IND = false
-            emit_a64_expr(base, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-            A64_SRET_DST_ON = oon ; A64_SRET_DST = oof ; A64_SRET_DST_IND = oid
-            push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, cblk + cfoff * 8) ; push_str(sb, "]\n")
-          }
-          if not callsretok { push_str(sb, "  brk #0 // #2028 wide struct-return field read needs a word-granular layout and an A64_AGG block\n") }
+        cfw := i64(struct_words(decls, src, csrs.s, csrs.n, a))
+        cfoff := field_word_offset(decls, src, csrs.s, csrs.n, fs, fl, a)
+        csfok := a64_field_is_scalar(decls, src, csrs.s, csrs.n, fs, fl, a)
+        cswg := std_struct_is_word_granular(decls, src, csrs.s, csrs.n, a)
+        ## `cfw > 8` is the issue's own fence: at ≤ 8 words the value comes back in x0–x7, so this arm
+        ## would be a SECOND, unproven path to a shape the IR selector already answers — and with an enum
+        ## field a WRONG one, since such a field's word is the address of its `{disc, payload}` block
+        ## (#449). `a64_struct_all_word_scalar` is the same fact read off the field types: every word of
+        ## the block must be a plain scalar, so the load below is the value and not an address.
+        if csrs.n != 0 and cfw > 8 and csfok and cswg and cfoff >= 0 and
+           a64_struct_all_word_scalar(decls, src, csrs.s, csrs.n, a) and
+           (A64_AGG + cfw * 8) <= A64_AGG_LIM {
+          callsretok = true
+          cblk := A64_AGG
+          A64_AGG = A64_AGG + cfw * 8
+          oon := A64_SRET_DST_ON ; oof := A64_SRET_DST ; oid := A64_SRET_DST_IND
+          A64_SRET_DST_ON = true ; A64_SRET_DST = cblk ; A64_SRET_DST_IND = false
+          emit_a64_expr(base, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+          A64_SRET_DST_ON = oon ; A64_SRET_DST = oof ; A64_SRET_DST_IND = oid
+          push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, cblk + cfoff * 8) ; push_str(sb, "]\n")
         }
+        if not callsretok { push_str(sb, "  brk #0 // #2028 wide struct-return field read needs a word-granular layout and an A64_AGG block\n") }
       }
       if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not bindaggok) and (not lchainok) and (not callsretok) { push_str(sb, "  brk #0 // unsupported field access\n") }
     }
