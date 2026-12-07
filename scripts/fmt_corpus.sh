@@ -86,6 +86,11 @@ ALLOW=(
   ## program cannot compile. Unseen until #1567, because the source itself crashed the x86_64 build
   ## (NOCOMPILE-BASE). Delete this entry with the #654 fix.
   "COMPILEFAIL issue926_const_qualified_same_name_ok"
+  ## #654, the same shape as the entry above. #1991's fixture needs two modules that spell one const
+  ## name — that IS the defect — so its flattened text redeclares `X` (`check: duplicate name at line
+  ## 3`, measured on omen with the Stage1 at this branch). No fixture for #1991 can survive a fmt
+  ## that deletes `module`; delete this entry with the #654 fix, together with the one above.
+  "COMPILEFAIL issue1991_qualified_const_same_name_fold"
 )
 allowed() { # class rel -> 0 if this exact (class, fixture) pair is a known, reasoned residual
   local k="$1 $2" e

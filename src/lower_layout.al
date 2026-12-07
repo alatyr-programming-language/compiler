@@ -4666,7 +4666,16 @@ pub ex_value_fold := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), dept
     Expr::Num(x, s, n) => { r = i64(x) }
     Expr::BoolLit(x) => { r = i64(x) }
     Expr::Var(vs, vn) => {
-      cv := const_module_decl_value(decls, src, vs, vn)
+      mut cv := const_module_decl_value(decls, src, vs, vn)
+      ## #1991 — under `const_ref_int_value` ONLY: resolve the name in the module whose TEXT spells it
+      ## (Modules §2/§3), so another module's same-named `X` cannot answer for this one. Outside that
+      ## fold the historical last-wins resolver answers, byte-for-byte as it does today — the `.data`
+      ## cell loop runs outside any function and must not read a published module it never set.
+      if CRM_STRICT {
+        hd := type_path_head(src, vs, vn)
+        di := const_ref_decl(decls, src, vs, vn, hd, CRM_S, CRM_L, CRM_SET)
+        if di >= 0 { cv = deref(decl_get(decls, usize(di))).value }
+      }
       ## null-ok: `const_module_decl_value` spells "no such const" as a null ptr(Expr) — the same
       ## null-link convention `const_struct_field_value` uses two functions below; compared against 0
       ## to ask "did it resolve", nothing is dereferenced on the null path.
@@ -8244,6 +8253,157 @@ pub variant_disc := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
 ## unconverted `0`): ONE level only, so a constant that aliases another constant is not chased; a
 ## `mut` global is excluded (runtime `.data` storage, not a compile-time constant); a field chain
 ## deeper than one is not resolved; and nothing but a bare `Var` or a `Var`-rooted `Field` is.
+
+## ─── #1991 — the module whose TEXT a twin backend is emitting ─────────────────────
+##
+## The three twins name a module-level global by its BARE source identifier: `emit_a64_program` lays
+## one `.quad` cell per scalar global under the plain name (`src/aarch64.al` 9448-9450), and the
+## `Var` read arm addresses it by that same spelling (`src/aarch64.al` 4761, `src/riscv64.al` 4037,
+## `src/wat.al` 5110). The spelling is the whole symbol, so two modules that each declare `X` share
+## ONE address. Measured on the seed 0.8.13 with `test/issue926_const_qualified_same_name_ok.al`
+## (`pub X : u64 = 1` in `m`, `X : u64 = m::X + 1` in the root module): the root's `X` gets no cell
+## at all — a `Bin` initializer is not a scalar literal, so the cell loop skips it — and its read
+## emits `adrp x0, X`, which is `m`'s cell: 1 where 2 is due, on aarch64, riscv64 and wasm alike.
+## Raise `m`'s value to 5 and the program answers 5: the cell, not the binding.
+##
+## x86_64 has no such cell to miss. `lower::const_rhs` resolves the name through
+## `lower::module_const_value`, which asks `lower::global_ref_candidate` — module-aware, because
+## `lower::set_global_ref_module` publishes the module being lowered — and folds the VALUE into the
+## use. This is that step for the twins, in the one module all three already share. The naming module
+## is PUBLISHED here rather than threaded through every emitter, exactly as `TRM` publishes it for a
+## type name above: `emit_a64_fn` / `emit_rv_fn` / `emit_wat_fn` each hold their own
+## `Decl.mod_start`/`mod_len`, and one publisher per function covers every reference under it.
+##
+## It answers `None` — and every caller keeps the path it takes today, byte for byte — wherever the
+## answer is NOT certain: no module published (an early pass, or the `.data` cell loop, which runs
+## outside any function), no declaration of that name in the naming module, TWO of them (Modules §5
+## makes that ill-formed; this resolver never picks one), a `mut` global (runtime `.data`, not a
+## constant), or an initializer that is not an INTEGER constant. That last guard is the #574 class:
+## folding `F : f64 = 1 + 2` to the integer 3 and reading it as an `f64` would trade today's loud
+## trap for a silent denormal, so a `FloatLit` anywhere in the tree refuses the fold. And it does not
+## fire at all unless TWO modules spell the name (`const_name_count`): where the name is unique the
+## bare-name cell is the right address, so every other program's GAS stays byte-identical — the
+## const-to-const fold of a unique name, which traps on these backends today, is #1189/#1204's own
+## scope and stays theirs.
+mut CRM_S : usize = 0
+mut CRM_L : usize = 0
+mut CRM_SET : bool = false
+## True ONLY while `const_ref_int_value` folds, so the module-aware step inside `ex_value_fold` fires
+## for that fold and for nothing else: a cell laid down by `emit_*_program`'s `.data` loop keeps the
+## value the historical last-wins resolver gives it today.
+mut CRM_STRICT : bool = false
+
+## Publish the module of the function a twin backend is about to emit (`emit_a64_fn`, `emit_rv_fn`,
+## `emit_wat_fn`). Unpublished ⇒ every question below answers `None`.
+pub set_const_ref_module := fn(ms : usize, ml : usize) { CRM_S = ms ; CRM_L = ml ; CRM_SET = true }
+
+## The index of the module-level VALUE declaration a reference names, or -1 when that is not certain.
+## `hd` is the `::` head of the spelling (0/0 for a bare name): Modules §2 — a path names its module
+## outright, §3 — a bare name resolves in the module whose text spells it. A qualified spelling whose
+## head names no module is NOT answered here, so this never invents an owner; it only refuses to
+## answer. `[ms, ms+ml)` is the naming module, `on` saying whether there is one at all.
+const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, hd : LSpan, ms : usize, ml : usize, on : bool) -> i64 {
+  if n == 0 { return -1 }
+  if hd.n == 0 and on == false { return -1 }
+  cnt := rt::vec_len(deref(decls))
+  mut best : i64 = -1
+  mut hits : i64 = 0
+  mut i : usize = 0
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    mut ok := false
+    if d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and d.name_len == n {
+      if streq(src, d.name_start, d.name_len, s, n) {
+        if hd.n != 0 { ok = type_module_eq(src, d.mod_start, d.mod_len, hd.s, hd.n) }
+        else { ok = on and type_module_eq(src, d.mod_start, d.mod_len, ms, ml) }
+      }
+    }
+    if ok { hits = hits + 1 ; best = i64(i) }
+    i += 1
+  }
+  if hits == 1 { return best }
+  -1
+}
+
+## Is the expression `e`, read under the naming module `[ms, ms+ml)`, an INTEGER constant? A number or
+## a bool is; `+ - * / %` over integer constants is (the same op set `ex_value_fold` folds); a `Var`
+## is when the non-`mut` const it names is one, and the names INSIDE that const's initializer are
+## named by the const's OWN module, not the caller's (Declarations §7.1: an initializer is evaluated
+## with its own module's bindings). Everything else — a `FloatLit` above all, a call, a field, a
+## struct — answers false and leaves the caller on the path it already takes.
+const_int_shape := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, on : bool, depth : i64) -> bool {
+  mut r := false
+  if depth > EX_VALUE_DEPTH { return false }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit => { r = true }
+    Expr::Bin(op, l, rr) => {
+      if op == 16 or op == 17 or op == 18 or op == 19 or op == 29 {
+        lo := const_int_shape(l, decls, src, ms, ml, on, depth + 1)
+        ro := const_int_shape(rr, decls, src, ms, ml, on, depth + 1)
+        if lo and ro { r = true }
+      }
+    }
+    Expr::Var(vs, vn) => {
+      hd := type_path_head(src, vs, vn)
+      di := const_ref_decl(decls, src, vs, vn, hd, ms, ml, on)
+      if di >= 0 {
+        d := deref(decl_get(decls, usize(di)))
+        if ast::local_is_mut(src, d.name_start) == false { r = const_int_shape(d.value, decls, src, d.mod_start, d.mod_len, true, depth + 1) }
+      }
+    }
+    Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+
+## How many module-level VALUE declarations carry the name `[s, s+n)`, across EVERY module? More than
+## one is the collision #1991 is about. The fold fires ONLY where this answers 2 or more: when the
+## name is unique its bare-name cell is the right address and the read keeps the path it takes today,
+## so the change touches no other program's GAS (AGENTS §4, "fire on the exact shape that is broken").
+const_name_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  mut k : i64 = 0
+  mut i : usize = 0
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and d.name_len == n {
+      if streq(src, d.name_start, d.name_len, s, n) { k = k + 1 }
+    }
+    i += 1
+  }
+  k
+}
+
+## The twins' comptime value of the module-level const reference `[s, s+n)` at a read site, or `None`
+## when the caller must keep the address it addresses today. #1991.
+pub const_ref_int_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(i64) {
+  none := Option(i64).None
+  if n == 0 or CRM_SET == false { return none }
+  ## The collision guard, first and cheap: no two modules spell this name ⇒ nothing to disambiguate.
+  if const_name_count(decls, src, s, n) < 2 { return none }
+  hd := type_path_head(src, s, n)
+  di := const_ref_decl(decls, src, s, n, hd, CRM_S, CRM_L, CRM_SET)
+  if di < 0 { return none }
+  d := deref(decl_get(decls, usize(di)))
+  if ast::local_is_mut(src, d.name_start) { return none }
+  isnull := unchecked bitcast(usize, d.value) == 0 ## null-ok: #1069 — `Decl.value` spells "no initializer" as a null ptr(Expr); guarded, never dereferenced.
+  if isnull { return none }
+  ok := const_int_shape(d.value, decls, src, d.mod_start, d.mod_len, true, 0)
+  if ok == false { return none }
+  prev_s := CRM_S
+  prev_l := CRM_L
+  CRM_S = d.mod_start
+  CRM_L = d.mod_len
+  CRM_STRICT = true
+  v := ex_value_fold(d.value, decls, src, 0)
+  CRM_STRICT = false
+  CRM_S = prev_s
+  CRM_L = prev_l
+  Option(i64).Some(v)
+}
 
 ## The value expression of the module-level CONSTANT named `[s, s+n)`, else null. `kind == 0` with
 ## no recorded `ret_tl` path excludes a type ALIAS and a listed member projection; `is_fn == false`

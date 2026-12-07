@@ -5088,6 +5088,13 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       ## branches, which `wat_param_shadow_enter` has already excluded), so the read sees what the
       ## `:=` wrote rather than the argument the caller passed. #430.
       pshadow := wat_param_shadow_active(src, ns, nl)
+      ## #1991 — a module-level CONST read folds to its value, as x86_64's `const_rhs` does, instead
+      ## of addressing the bare-name global that two modules share. `None` ⇒ the branches below,
+      ## unchanged. A binding, a parameter and a local outrank it: they are asked first.
+      civ := lower_layout::const_ref_int_value(decls, src, ns, nl)
+      mut cfold := false
+      mut cval : i64 = 0
+      if lower_layout::opt_i64_is_some(civ) { cfold = true ; cval = lower_layout::opt_i64_or(civ, 0) }
       if bind_blocked {
         push_str(sb, "(unreachable) (; aggregate match binding unsupported on WAT ;)\n")
       } else if wat_bound_lambda(body_head, src, ns, nl, decls) >= 0 {
@@ -5104,6 +5111,10 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       } else if pidx >= 0 {
         push_str(sb, "(local.get ")
         push_int(sb, pidx)
+        push_str(sb, ")")
+      } else if cfold {
+        push_str(sb, "(i64.const ")
+        push_int(sb, cval)
         push_str(sb, ")")
       } else if is_global(decls, src, ns, nl, a) {
         gname := str_at((src + ns), nl)
@@ -8208,6 +8219,9 @@ emit_wat_fn := fn(d : Decl, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8)
   if is_ext { return }
   ## #1633: a whole `p = v` into an `out` / `in out` struct or enum parameter is refused, never dropped.
   lower_layout::refuse_inout_agg_whole_assign(d, src, decls)
+  ## #1991 — publish the module of the function being emitted, so a module-level const read inside it
+  ## resolves in THIS module's text (Modules §2/§3) instead of by the bare name alone.
+  lower_layout::set_const_ref_module(d.mod_start, d.mod_len)
   isgen := wat_fn_is_generic(d.params_head, src, a)
   WAT_SUB_GPS = 0
   WAT_SUB_GPL = 0
