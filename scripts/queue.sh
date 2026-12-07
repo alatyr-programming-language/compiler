@@ -154,9 +154,13 @@ queue_gate_green() { # rc log
 }
 ## 0 green; 1 red — a non-zero exit WITH the gate's own failure verdict, so the PRs are to blame;
 ## 2 anything else (nix develop failed, the disk filled, a refusal before any stage): not the PRs'.
+## RESEED OWED (#2043, full.sh rc 3) is red here, as it was when it printed FAILURES: the composed object
+## owes a promotion the queue does not make, and bisection names the member whose emission moved.
+QUEUE_RESEED_OWED_RE='^\*\*\* FULL GATE: RESEED OWED'
 queue_gate_verdict() { # rc log
   queue_gate_green "$1" "$2" && return 0
   [ "$1" != 0 ] && grep -q '^\*\*\* FULL GATE: FAILURES \*\*\*' "$2" 2>/dev/null && return 1
+  [ "$1" = 3 ] && grep -q "$QUEUE_RESEED_OWED_RE" "$2" 2>/dev/null && return 1
   return 2
 }
 
@@ -172,6 +176,8 @@ queue_solo_outcome() { # log
   if [ -n "$g" ] && [ "$(printf '%s\n' "$g" | wc -l | tr -d ' ')" = 1 ]; then echo "green $g"; return; fi
   if grep -q -E '^\*\*\* NOT LANDABLE — gate rc [1-9][0-9]*, post-gate assertions ok \*\*\*$' "$1" &&
      grep -q '^\*\*\* FULL GATE: FAILURES \*\*\*' "$1"; then echo red; return; fi
+  if grep -q -E '^\*\*\* NOT LANDABLE — gate rc 3, post-gate assertions ok \*\*\*$' "$1" &&
+     grep -q "$QUEUE_RESEED_OWED_RE" "$1"; then echo red; return; fi # #2043: a promotion is owed
   if grep -q -e '^\*\*\* NOT LANDABLE — the fresh manifest does not realise' \
              -e '^\*\*\* NOT LANDABLE — the predicted oracle failed its checks' \
              -e '^\*\*\* NOT LANDABLE — the corpus pre-walk does not realise' "$1"; then echo red; return; fi
@@ -291,6 +297,10 @@ queue_runner_verdict() { # object run-line gate-log
   [ "$co" = success ] && grep -q '^\*\*\* FULL GATE: GREEN (sweeps RAN) \*\*\*$' "$3" && return 0
   [ "$co" = failure ] && grep -q '^\*\*\* FULL GATE: FAILURES \*\*\*$' "$3" &&
     grep -qE '^--- full part [a-z0-9-]+: FAILURES' "$3" && return 1
+  ## #2043: RESEED OWED concludes `success` (gate.yml), and stays red here, as its FAILURES was: every
+  ## part ran, and the fixpoint part gave its own RESEED OWED verdict, so this member owes a promotion.
+  [ "$co" = success ] && grep -q "$QUEUE_RESEED_OWED_RE" "$3" &&
+    grep -qx -- '--- full part fixpoint: RESEED OWED ---' "$3" && return 1
   return 2
 }
 
@@ -343,7 +353,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=132  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957
+QUEUE_SELFTEST_EXPECTED=139  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +7 #2043
 queue_self_test() {
   local k=0 bad="" log t
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
@@ -381,6 +391,14 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_gate_verdict 1 "$t/red"; [ $? = 1 ]; _ck $? gate-verdict-did-not-blame-a-red-gate
   printf 'error: nix develop failed\n' > "$t/died"
   queue_gate_verdict 1 "$t/died"; [ $? = 2 ]; _ck $? gate-verdict-blamed-the-PRs-for-a-gate-that-never-ran
+  # #2043: RESEED OWED is never green, and red (charged, bisected) as its FAILURES was.
+  printf 'stuff\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' > "$t/owed"
+  queue_gate_green 3 "$t/owed"; [ $? = 1 ]; _ck $? gate-verdict-took-RESEED-OWED-as-green
+  queue_gate_green 0 "$t/owed"; [ $? = 1 ]; _ck $? gate-verdict-took-RESEED-OWED-with-rc0-as-green
+  queue_gate_verdict 3 "$t/owed"; [ $? = 1 ]; _ck $? gate-verdict-did-not-hold-RESEED-OWED-red
+  queue_gate_verdict 1 "$t/owed"; [ $? = 2 ]; _ck $? gate-verdict-took-RESEED-OWED-from-a-gate-that-did-not-exit-3
+  printf '*** FULL GATE: RESEED OWED (sweeps RAN) ***\n\n*** NOT LANDABLE — gate rc 3, post-gate assertions ok ***\n' > "$t/s-owed"
+  [ "$(queue_solo_outcome "$t/s-owed")" = red ]; _ck $? solo-did-not-hold-RESEED-OWED-red
   # The solo outcomes, one log each.
   printf '*** FULL GATE: GREEN (sweeps RAN) ***\n\n*** GATE GREEN on the merged tree — %s is landable ***\n' "$a" > "$t/s-green"
   [ "$(queue_solo_outcome "$t/s-green")" = "green $a" ]; _ck $? solo-missed-green
@@ -559,6 +577,11 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/two"; [ $? = 2 ]; _ck $? runner-took-a-log-with-two-verdicts
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/none"; [ $? = 2 ]; _ck $? runner-took-a-run-with-no-log
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/nosweeps"; [ $? = 2 ]; _ck $? runner-took-a-green-whose-sweeps-did-not-run
+  # #2043: gate.yml concludes `success` on RESEED OWED; the stack is red, never green.
+  printf -- '--- full part fixpoint: RESEED OWED ---\nx\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' > "$t/owed"
+  queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/owed"; [ $? = 1 ]; _ck $? runner-did-not-hold-a-RESEED-OWED-stack-red
+  printf 'x\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' > "$t/owed-nopart"
+  queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/owed-nopart"; [ $? = 2 ]; _ck $? runner-blamed-RESEED-OWED-with-no-fixpoint-part-verdict
   # The chain, in a planted repository: a stale green from an older base is another object.
   ( cd "$t" && git init -q -b main c && cd c && git config user.email q@x && git config user.name q &&
     git commit -q --allow-empty -m old && git tag old && git commit -q --allow-empty -m base && git tag base &&
