@@ -2174,7 +2174,11 @@ rv_aggval_words_e := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr
     Expr::Bin(op, l, r) => { c = rv_aggval_words_e(l, src, a, decls) + rv_aggval_words_e(r, src, a, decls) }
     Expr::If(cc, t, f) => { c = rv_aggval_words_e(cc, src, a, decls) + rv_aggval_words_e(t, src, a, decls) + rv_aggval_words_e(f, src, a, decls) }
     Expr::Call(cs, cl, n, ah) => { mut g : Option(ptr(mut Arg)) = ah ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; if expr_is_struct_lit(ga.e) { c = c + i64(struct_words(decls, src, expr_struct_lit_ns(ga.e), expr_struct_lit_nl(ga.e), a)) } ; if expr_is_enum_lit(ga.e) { c = c + 1 + i64(enum_max_arity(decls, src, expr_enum_lit_ns(ga.e), expr_enum_lit_nl(ga.e), a)) } ; crc := rv_call_ret_struct_span(ga.e, decls, src, a) ; if crc.n != 0 { c = c + i64(struct_words(decls, src, crc.s, crc.n, a)) } ; cre := rv_call_ret_enum_span(ga.e, decls, src, a) ; if cre.n != 0 { c = c + 1 + i64(enum_max_arity(decls, src, cre.s, cre.n, a)) } ; srr := rv_call_ret_sret_span(ga.e, decls, src, a) ; if srr.n != 0 { c = c + i64(struct_words(decls, src, srr.s, srr.n, a)) } ; esr := rv_call_ret_enum_sret_span(ga.e, decls, src, a) ; if esr.n != 0 { c = c + 1 + i64(enum_max_arity(decls, src, esr.s, esr.n, a)) } ; c = c + rv_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
-    Expr::Field(base, fs, fl) => { c = rv_aggval_words_e(base, src, a, decls) }
+    ## #2028: a SCALAR field read straight off a WIDE (SRET) struct-returning CALL — `mk(k).j` — has no
+    ## destination local to point the callee's a0 indirect-result pointer at, so the field arm materializes
+    ## the whole result into an RV_AGG block and loads the field from it (emit_rv_expr's Field arm). It
+    ## reserves its words HERE, exactly as the wide-call ARGUMENT above does.
+    Expr::Field(base, fs, fl) => { c = rv_aggval_words_e(base, src, a, decls) ; csrs := rv_call_ret_sret_span(base, decls, src, a) ; if csrs.n != 0 { c = c + i64(struct_words(decls, src, csrs.s, csrs.n, a)) } }
     Expr::Index(base, idx) => { c = rv_aggval_words_e(base, src, a, decls) + rv_aggval_words_e(idx, src, a, decls) }
     Expr::Unchecked(inner) => { c = rv_aggval_words_e(inner, src, a, decls) }
     Expr::StructLit(ss, sl, nf, fh) => { mut g : Option(ptr(mut Arg)) = fh ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; c = c + rv_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
@@ -4265,7 +4269,40 @@ emit_rv_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : p
           }
         }
       }
-      if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not lchainok) and (not bindaggok) { push_str(sb, "  ebreak # unsupported field access\n") }
+      ## #2028 — `mk(k).j`: a SCALAR field read straight off a WIDE (SRET) struct-returning CALL, in value
+      ## position with NO destination local. Every arm above reads from a frame HOME (a local, a param, a
+      ## global, an index) or composes one; an anonymous call result has none, so the read fell to the
+      ## fail-loud `ebreak` below — while the ≤8-word twin of this shape is taken by the shared-IR selector
+      ## and answers. LP64 delivers a struct wider than the 8-word register budget through the callee's a0
+      ## indirect result, so reserve a block in the RV_AGG region (sized by `rv_aggval_words_e`'s Field
+      ## arm), hand its base down as the callee's a0 — the same one-shot `emit_rv_sretcall_arg` uses, saved
+      ## and restored so a SIBLING read at `mk(k).i + mk(k).j` gets its own distinct block — make the call,
+      ## then load the field's word from the block. Fires ONLY where the emitter used to trap (every flag
+      ## above false), so nothing that already emits changes shape. A field the word-granular layout cannot
+      ## place, a struct whose words the block cannot hold, and a byte-tier result stay a LOUD `ebreak`
+      ## that names #2028.
+      mut callsretok := false
+      if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not lchainok) and (not bindaggok) {
+        csrs := rv_call_ret_sret_span(base, decls, src, a)
+        if csrs.n != 0 {
+          cfw := i64(struct_words(decls, src, csrs.s, csrs.n, a))
+          cfoff := field_word_offset(decls, src, csrs.s, csrs.n, fs, fl, a)
+          csfok := rv_field_is_scalar(decls, src, csrs.s, csrs.n, fs, fl, a)
+          cswg := std_struct_is_word_granular(decls, src, csrs.s, csrs.n, a)
+          if csfok and cswg and cfoff >= 0 and cfw > 0 and (RV_AGG + cfw * 8) <= RV_AGG_LIM {
+            callsretok = true
+            cblk := RV_AGG
+            RV_AGG = RV_AGG + cfw * 8
+            son := RV_SRET_DST_ON ; sof := RV_SRET_DST ; sid := RV_SRET_DST_IND
+            RV_SRET_DST_ON = true ; RV_SRET_DST = cblk ; RV_SRET_DST_IND = false
+            emit_rv_expr(base, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+            RV_SRET_DST_ON = son ; RV_SRET_DST = sof ; RV_SRET_DST_IND = sid
+            push_str(sb, "  ld a0, ") ; push_int(sb, cblk + cfoff * 8) ; push_str(sb, "(s0)\n")
+          }
+          if not callsretok { push_str(sb, "  ebreak # #2028 wide struct-return field read needs a word-granular layout and an RV_AGG block\n") }
+        }
+      }
+      if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not lchainok) and (not bindaggok) and (not callsretok) { push_str(sb, "  ebreak # unsupported field access\n") }
     }
     ## `v.(f)` (Expr::CompField) — a member access named by the comptime field-unroll loop var `f`. When
     ## `f` is the active loop var (RV_CF_VAR set), reduce to a scalar field READ of `v` at the CURRENT field

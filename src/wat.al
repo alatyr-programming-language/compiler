@@ -5827,7 +5827,30 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
             push_int(sb, woff * 8)
             push_str(sb, "))))")
           } else {
-            push_str(sb, "(unreachable) (; unsupported field access ;)\n")
+            ## #2028 — `mk(k).j`: a SCALAR field read straight off a struct-returning CALL in value position.
+            ## On WASM every struct return — however wide — comes back as the address of its `$__sp` block
+            ## (there are no result registers to spill), so the read is the ordinary nested-field load off the
+            ## base the call already yields; only `expr_struct_type_of` answers `{0,0}` for a `Call` root, so
+            ## the shape fell to the `(unreachable)` below while its ≤8-word twin is IR-selected and answers.
+            ## Resolve the callee's DECLARED struct return instead, and load the field's word off the block.
+            ## A struct with a non-scalar field, a byte-tier layout, and any other base stay fail-loud.
+            cn := expr_call_name(base)
+            mut cbtype := CSpan(s = 0, n = 0)
+            if cn.n != 0 { cbtype = callee_ret_struct(decls, src, cn.s, cn.n, ex_call_argh(base), a) }
+            if cbtype.n != 0 and struct_all_scalar(decls, src, cbtype.s, cbtype.n, a) and std_struct_is_word_granular(decls, src, cbtype.s, cbtype.n, a) {
+              woff := field_word_offset(decls, src, cbtype.s, cbtype.n, fs, fl, a)
+              if woff >= 0 {
+                push_str(sb, "(i64.load (i32.wrap_i64 (i64.add ")
+                emit_wat_expr(base, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+                push_str(sb, " (i64.const ")
+                push_int(sb, woff * 8)
+                push_str(sb, "))))")
+              } else {
+                push_str(sb, "(unreachable) (; #2028 struct-return field offset unresolved ;)\n")
+              }
+            } else {
+              push_str(sb, "(unreachable) (; unsupported field access ;)\n")
+            }
           }
         }
       }
