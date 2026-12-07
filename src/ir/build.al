@@ -9260,9 +9260,10 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
 ## counted and never defaulted (D6). The type parameters are erased: they take no IR parameter, as
 ## the legacy caller passes none (Comptime §3.4).
 ##
-## Slice 1 builds an instance only when nothing in it needs a type spelling read under the
+## Slices 1 and 2 build an instance only when nothing in it needs a type spelling read under the
 ## substitution beyond the signature:
-## - it has one type parameter: with two or three, sema's records are wrong (#2005, `CInstMulti`);
+## - it has one, two or three type parameters (slice 2 took two and three once sema bound each to its
+##   own argument, #2005; four or more are refused before this, `gen_tparam_count_supported`);
 ## - every written type argument is a kernel scalar or a pointer spelled by its built-in name
 ##   (`ib_name_ks`), not a float, not a brand or an alias (`CInstTArg`): such a name means the same in
 ##   every module, so the instance's module reads it as the caller wrote it;
@@ -9293,9 +9294,6 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   ntp := lower::tparam_count(decls, i64(gi), src, a)
   why.c = Construct.CInstTArg
   if ntp == 0 or not lower_layout::gen_tparam_count_supported(i64(ntp)) { return BuildOut.Refused }
-  ## #2005: sema records a value of the second type parameter at the FIRST argument's type, so the
-  ## records of such an instance cannot be read. The substitution below already handles three.
-  if ntp >= 2 { why.c = Construct.CInstMulti; return BuildOut.Refused }
   na := d.arity
   i1 := lower::tparam_idx(decls, i64(gi), src, a)
   i2 := if ntp >= 2 { lower::tparam_idx2(decls, i64(gi), src, a) } else { na }

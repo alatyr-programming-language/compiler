@@ -10970,10 +10970,16 @@ sema_inst_bound_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ed : usize, s : 
           if ed == 0 and SEMA_DECL_IDX != ie.gi { return Option(VSpan).None }
           gd := deref(decl_get(decls, ie.gi))
           ord : Option(u64) = sema_tparam_type_ordinal(gd.params_head, src, s, n)
+          ## The ordinal is bound and compared, never matched as a literal payload (`Some(2) =>`): this
+          ## compiler and the frozen seed take such an arm for ANY `Some` (#2051), which bound every type
+          ## parameter to the FIRST argument (#2005).
           match ord {
-            Some(1) => { if ie.tl != 0 { return Option(VSpan).Some(VSpan(s = ie.ts, n = ie.tl)) } else { return Option(VSpan).None } }
-            Some(2) => { if ie.tl2 != 0 { return Option(VSpan).Some(VSpan(s = ie.ts2, n = ie.tl2)) } else { return Option(VSpan).None } }
-            Some(3) => { if ie.tl3 != 0 { return Option(VSpan).Some(VSpan(s = ie.ts3, n = ie.tl3)) } else { return Option(VSpan).None } }
+            Some(o) => {
+              if o == 1 and ie.tl != 0 { return Option(VSpan).Some(VSpan(s = ie.ts, n = ie.tl)) }
+              if o == 2 and ie.tl2 != 0 { return Option(VSpan).Some(VSpan(s = ie.ts2, n = ie.tl2)) }
+              if o == 3 and ie.tl3 != 0 { return Option(VSpan).Some(VSpan(s = ie.ts3, n = ie.tl3)) }
+              return Option(VSpan).None
+            }
             None => { return Option(VSpan).None }
           }
         }

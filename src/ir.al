@@ -1847,9 +1847,7 @@ pub Construct := enum {
   ## #1994 (docs/ir.md §7.2, slice 6 for x86): a generic INSTANCE outside the slice the builder takes,
   ## by cause (`ir::build`'s `build_inst`). An instance the x86 selector's label check declines
   ## (`x86_inst_label_ok`) is never built, so it has no construct here.
-  ## `CInstMulti`: two or more type parameters, held until #2005 (sema records a second type
-  ## parameter's values at the first argument's type; a same-width pair would be re-signed silently).
-  CInstTArg, CInstSig, CInstSpell, CInstMulti,
+  CInstTArg, CInstSig, CInstSpell,
   ## The signature family (#683, `docs/ir-slice-3.md` §12): `CSignature` was ONE label for every
   ## refused parameter and result shape, so the census could not say which shape dominates and a slice
   ## could be cut for 12 paths. Each arm below is the shape the builder actually met; `CSignature`
@@ -1902,7 +1900,6 @@ pub construct_name := fn(c : Construct) -> str {
     CInstTArg => { "generic instance: a type argument that is not a built-in scalar or pointer name" }
     CInstSig => { "generic instance: a parameter or result outside the scalar convention" }
     CInstSpell => { "generic instance: the body spells a type parameter or holds a comptime/lambda construct" }
-    CInstMulti => { "generic instance: two or more type parameters (#2005)" }
     CSignature => { "signature (a parameter or result that is not a kernel scalar)" }
     CSigResultWide => { "signature: aggregate result wider than eight words" }
     CSigResultEmpty => { "signature: aggregate result with no fields" }
