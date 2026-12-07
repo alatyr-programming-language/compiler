@@ -1,4 +1,4 @@
-36
+37
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -197,5 +197,14 @@
 # takes no legacy-x86 fixes (#980):
 #     test/ir_addr_array_local.al                       legacy run 102   default run 42   (#1812)
 #     test/issue1812_ptr_byte_array_local.al            legacy run 0     default run 42   (#1812)
+#
+# It was 36 and it is 37 because #413's fixture is new (#2050; gate run 47907435431 on 84d9d80b, part
+# ir, the only new row). A nested block's `r := Result(usize, u32).Ok(7)` shadows the enclosing
+# `Option(usize)` `r` only inside its block (Declarations §5, §6.1), so the `match` sees `Some(9)` and
+# the program answers its `## expect: run 109`; the default builds it from the shared IR and answers
+# 109. Legacy x86 shares one function-wide slot per name and refuses the rebinding to a different
+# aggregate type with a located diagnostic, no wrong value (the same refusal as #1867's row; the IR
+# track takes no legacy-x86 fixes, #980):
+#     test/issue413_nested_shadow_other_type.al         legacy build 1   default run 109  (#413)
 #
 # Lowering the number means fixing a row, not editing this file.

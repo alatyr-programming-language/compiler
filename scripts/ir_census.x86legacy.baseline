@@ -2,6 +2,21 @@
 # three legacy counts reach 0, and `refused` (#2013) holds the corpus programs x86_64 will not emit at
 # all, so a program that stops emitting cannot pass for one whose functions moved to the shared IR.
 #
+# #2050 pins dead wrong-value issues as fixtures; no function moves back to the legacy emitter, but the
+# new programs are measured too (gate run 47907435431 on 84d9d80b, part ir: lib 975 -> 983, refused
+# 921 -> 925, src and corpus below their ceilings). `lib`: the fixtures of #1296, #1363, #1379 and #1653
+# are the first corpus programs to instantiate `alloc::vec::{at,new,push}` and `base::alloc` at
+# `Option(u64)`, `Option(S)`, `Result(S, u64)`, `Vec(u64)` and `base::derive::eq` at a tuple payload;
+# x86_64 emits those generic instances through the legacy emitter, as it does every other instance of
+# them (the hidden legacy share of epic #1992). `refused`: four refusals, each right — the ill-formed
+# test/issue1351_type_via_missing_module.al (`## expect: reject "path head names no struct"`), and the
+# `src/main.al` of the packages issue1653_vec_at_qualified_elem, issue1673_root_const_vs_sibling and
+# issue1775_user_module_named_like_lib compiled alone, which name a sibling module that is not there
+# (`## expect: reject` in each; the package itself runs). Fold both into the numbers when they are next
+# re-measured on main.
+## lib-legacy-ok: #1992 — #2050's fixtures are the first to instantiate vec/alloc/derive at these types; x86_64 emits every generic instance through emit_fn until the epic moves them
+## refused-legacy-ok: #2013 — #2050 adds one ill-formed fixture (issue1351) and three package src/main.al files that are refused alone by design
+#
 # refused=921 — 918 at `6432fd5e`, plus three programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
