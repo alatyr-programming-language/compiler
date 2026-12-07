@@ -525,6 +525,8 @@ x86_report() {
 # `src_ratchet`: all four keys named, lines validated, and a rise recorded,
 # never hidden, by `## <set>-legacy-ok: #<issue> — <reason>` (a function honestly moved to legacy, e.g.
 # a selector that now refuses a miscompiled op). A fall passes with a NOTE: lower the ceiling on landing.
+# A line starting with `#` that is not an ack is PROSE (#2019): it says why a ceiling is the number it
+# is — which programs it accepts, and why each refusal is right — and holds no count of its own.
 x86legacy_ratchet() {
   local f="$1" line key want have rc=0 seen="" ack over
   [ -s "$f" ] || { echo "x86 legacy ratchet: NO baseline at $f — write it with:" \
@@ -538,6 +540,7 @@ x86legacy_ratchet() {
         ack="${line#*-legacy-ok:}"
         case "$ack" in *'#'[0-9]*) ;; *) echo "x86 legacy ratchet: the $key ack cites no issue — a reason must name one" >&2; return 2 ;; esac
         continue ;;
+      \#*) continue ;;   # prose: a `#` line says WHY a ceiling is what it is; it holds no number
       *=*) ;; *) echo "x86 legacy ratchet: malformed baseline line '$line'" >&2; return 2 ;;
     esac
     key="${line%%=*}"; want="${line#*=}"
@@ -1137,6 +1140,15 @@ if [ "$SELFTEST" = 1 ]; then
   W="$cw/x86"; printf 'src=0\nlib=0\ncorpus=0\nrefused=1\n' > "$T/xbase_ref"; out="$(x86legacy_ratchet "$T/xbase_ref" 2>&1)"; rc=$?
   c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'refuses MORE corpus programs than the ceiling: 1 -> 2' || c=1
   chk "$c" "x86 legacy ratchet self-test: a PLANTED newly refused corpus program turns it red (rc=$rc)"
+  ## A `#` line is prose, not a held number: it names the programs a ceiling accepts and says why each
+  ## refusal is right. It must pass at the ceiling, and must not hide a rise (#2019).
+  { printf '# planted prose: two refusals, both right.\n'; cat "$cw/x86/x86legacy.txt"; } > "$T/xbase_prose"
+  out="$(x86legacy_ratchet "$T/xbase_prose" 2>&1)"; rc=$?
+  chk "$([ "$rc" = 0 ] && [ -z "$out" ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: a # comment is prose, read and not counted (rc=$rc)"
+  { printf '# planted prose beside a ceiling one below the measurement.\n'; printf 'src=0\nlib=0\ncorpus=0\nrefused=1\n'; } > "$T/xbase_prose_rise"
+  out="$(x86legacy_ratchet "$T/xbase_prose_rise" 2>&1)"; rc=$?
+  c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'refuses MORE corpus programs than the ceiling: 1 -> 2' || c=1
+  chk "$c" "x86 legacy ratchet self-test: a # comment does not hide a rise (rc=$rc)"
   ## `emit_fn` counts its entry as its first statement, and that is its only census call.
   c=0
   awk '/^pub emit_fn := fn\(/ { getline; while ($0 ~ /^ *##/) getline; if ($0 ~ /^  x86fn_legacy_entry\(\)$/) ok = 1 } END { exit !ok }' "$ROOT/src/lower.al" || c=1
