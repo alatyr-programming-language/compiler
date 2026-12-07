@@ -5882,7 +5882,10 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
                 push_int(sb, woff * 8)
                 push_str(sb, "))))")
               } else {
-                push_str(sb, "(unreachable) (; #2028 struct-return field offset unresolved ;)\n")
+                ## The emitter's ORIGINAL fail-loud text, unchanged: a shape this arm does not take must
+                ## produce the bytes it produced before, byte for byte (the corpus oracle compares the
+                ## captured stream; gate run 47824450057, `test/ambient_io.al` on the twins).
+                push_str(sb, "(unreachable) (; unsupported field access ;)\n")
               }
             } else {
               push_str(sb, "(unreachable) (; unsupported field access ;)\n")

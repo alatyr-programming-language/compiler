@@ -2205,7 +2205,11 @@ rv_aggval_words_e := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr
     ## destination local to point the callee's a0 indirect-result pointer at, so the field arm materializes
     ## the whole result into an RV_AGG block and loads the field from it (emit_rv_expr's Field arm). It
     ## reserves its words HERE, exactly as the wide-call ARGUMENT above does.
-    Expr::Field(base, fs, fl) => { c = rv_aggval_words_e(base, src, a, decls) ; csrs := rv_call_ret_sret_span(base, decls, src, a) ; if csrs.n != 0 { c = c + i64(struct_words(decls, src, csrs.s, csrs.n, a)) } }
+    ## #2028: as on aarch64 — the field arm materializes a wide struct call result into an RV_AGG block.
+    ## The guard is the FIELD ARM'S OWN, word for word: a shape the arm will not take reserves NOTHING, or
+    ## the frame moves and every stack offset in the emitted file moves with it (corpus oracle, byte-for-byte
+    ## comparison; `test/ambient_io.al` moved on gate run 47824450057 for exactly this reason).
+    Expr::Field(base, fs, fl) => { c = rv_aggval_words_e(base, src, a, decls) ; csrs := rv_call_ret_sret_span(base, decls, src, a) ; cfw := i64(struct_words(decls, src, csrs.s, csrs.n, a)) ; if csrs.n != 0 and cfw > 8 and rv_struct_all_word_scalar(decls, src, csrs.s, csrs.n, a) and rv_field_is_scalar(decls, src, csrs.s, csrs.n, fs, fl, a) and std_struct_is_word_granular(decls, src, csrs.s, csrs.n, a) and field_word_offset(decls, src, csrs.s, csrs.n, fs, fl, a) >= 0 { c = c + cfw } }
     Expr::Index(base, idx) => { c = rv_aggval_words_e(base, src, a, decls) + rv_aggval_words_e(idx, src, a, decls) }
     Expr::Unchecked(inner) => { c = rv_aggval_words_e(inner, src, a, decls) }
     Expr::StructLit(ss, sl, nf, fh) => { mut g : Option(ptr(mut Arg)) = fh ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; c = c + rv_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
@@ -4332,7 +4336,9 @@ emit_rv_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : p
           RV_SRET_DST_ON = son ; RV_SRET_DST = sof ; RV_SRET_DST_IND = sid
           push_str(sb, "  ld a0, ") ; push_int(sb, cblk + cfoff * 8) ; push_str(sb, "(s0)\n")
         }
-        if not callsretok { push_str(sb, "  ebreak # #2028 wide struct-return field read needs a word-granular layout and an RV_AGG block\n") }
+        ## NO fallback message of its own here: a shape this arm does not take must reach the emitter's
+        ## ORIGINAL fail-loud `ebreak # unsupported field access` below, byte for byte (corpus oracle,
+        ## byte-for-byte comparison of the captured stream; gate run 47824450057, `test/ambient_io.al`).
       }
       if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not lchainok) and (not bindaggok) and (not callsretok) { push_str(sb, "  ebreak # unsupported field access\n") }
     }
