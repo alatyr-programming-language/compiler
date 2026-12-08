@@ -54,7 +54,7 @@ rs-ancestor: 55fba9086aeb2d197e4a1fe9c266722989a60abb
 current-seed-sha256: a39cce185ae93b203bd0b4292d12c98d1354ce28ce60bd41a79dc99dfa872cc5
 current-seed-version: 0.8.13
 #
-# spec-pin: 1.14.0 (tag v1.14.0, spec commit 1c96f86)
+# spec-pin: 1.15.0 (tag v1.15.0, spec commit c06aea4)
 #
 # `spec-pin` is the SPECIFICATION revision this tree is answerable to — a DIFFERENT axis from
 # `current-seed-version` above, which is the compiler's own version and moves on a seed promotion and
