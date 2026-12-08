@@ -1,4 +1,4 @@
-36
+37
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -197,5 +197,12 @@
 # takes no legacy-x86 fixes (#980):
 #     test/ir_addr_array_local.al                       legacy run 102   default run 42   (#1812)
 #     test/issue1812_ptr_byte_array_local.al            legacy run 0     default run 42   (#1812)
+#
+# It was 36 and it is 37 because #2028's fixture is new: a field read straight off a TEN-word struct-return
+# call (`wide(k).j`) in value position, with no destination local. The shared-IR path and all three twins
+# answer the fixture's `## expect: run 42`; x86-legacy fails the first guard and answers 1 — a legacy sret
+# field-read defect. #2028 fixes the TWINS only (the issue's scope); the IR track takes no legacy-x86 fix
+# (#980), so the row stays until emit_fn goes. Measured on omen (native x86_64) with this change's Stage1:
+#     test/issue2028_wide_sret_field_read.al            legacy run 1     default run 42   (#980)
 #
 # Lowering the number means fixing a row, not editing this file.

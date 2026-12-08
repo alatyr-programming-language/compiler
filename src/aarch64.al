@@ -981,6 +981,33 @@ a64_struct_all_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
   }
   ok
 }
+## Are ALL fields of struct `[s,n)` a PLAIN word SCALAR — a scalar TYPE name, not merely a ONE-WORD
+## carrier? `a64_struct_all_scalar` asks the second question, and an ENUM field answers yes to it; on this
+## backend such a field's word is the address of the `{disc, payload…}` block, so a read that treats it as
+## the value hands out an address as a number (#449 is the wasm twin of the same fact). #2028's
+## field-off-a-wide-CALL arm needs the first question, and only that one — the wasm sweep caught exactly
+## that mistake on `mk().kind` (`issue791_call_result_agg_field: wasm=2 want=42`).
+a64_struct_all_word_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  di := struct_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  mut f := d.fields_head
+  mut ok := true
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if not ty_is_scalar(fd.ts, fd.tl, decls, src) { ok = false }
+        if arrty_semi(src, fd.ts, fd.tl) != 0 { ok = false }
+        if fd.tl >= 5 and str_at((src + fd.ts), 5) == "Slice" { ok = false }
+        if field_words(decls, src, fd.ts, fd.tl, fd.wsize, a) != 1 { ok = false }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  ok
+}
 ## A standard-byte struct whose historical word carrier is not ABI-safe on this backend. Direct
 ## byte-array structs are already handled by their dedicated bounded-byte paths, and a word-granular
 ## shape has identical §6.1 and word positions. The remaining multi-word shapes are the narrow
@@ -2529,7 +2556,15 @@ a64_aggval_words_e := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : pt
     Expr::Bin(op, l, r) => { c = a64_aggval_words_e(l, src, a, decls) + a64_aggval_words_e(r, src, a, decls) }
     Expr::If(cc, t, f) => { c = a64_aggval_words_e(cc, src, a, decls) + a64_aggval_words_e(t, src, a, decls) + a64_aggval_words_e(f, src, a, decls) }
     Expr::Call(cs, cl, n, ah) => { mut g : Option(ptr(mut Arg)) = ah ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; if expr_is_struct_lit(ga.e) { c = c + i64(struct_words(decls, src, expr_struct_lit_ns(ga.e), expr_struct_lit_nl(ga.e), a)) } ; if expr_is_enum_lit(ga.e) { c = c + 1 + i64(enum_max_arity(decls, src, expr_enum_lit_ns(ga.e), expr_enum_lit_nl(ga.e), a)) } ; crc := a64_call_ret_struct_span(ga.e, decls, src, a) ; if crc.n != 0 { c = c + i64(struct_words(decls, src, crc.s, crc.n, a)) } ; cre := a64_call_ret_enum_span(ga.e, decls, src, a) ; if cre.n != 0 { c = c + 1 + i64(enum_max_arity(decls, src, cre.s, cre.n, a)) } ; srr := a64_call_ret_sret_span(ga.e, decls, src, a) ; if srr.n != 0 { c = c + i64(struct_words(decls, src, srr.s, srr.n, a)) } ; ers := a64_call_ret_enum_sret_span(ga.e, decls, src, a) ; if ers.n != 0 { c = c + 1 + i64(enum_max_arity(decls, src, ers.s, ers.n, a)) } ; c = c + a64_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
-    Expr::Field(base, fs, fl) => { c = a64_aggval_words_e(base, src, a, decls) }
+    ## #2028: a SCALAR field read straight off a WIDE (SRET) struct-returning CALL — `mk(k).j` — has no
+    ## destination local to point the callee's x8 at, so the field arm materializes the whole result into an
+    ## A64_AGG block and loads the field from it (emit_a64_expr's Field arm). It reserves its words HERE,
+    ## exactly as the wide-call ARGUMENT above does; without it the bump allocator walks past the frame top.
+    ## The guard is the FIELD ARM'S OWN, word for word: a shape the arm will not take must reserve NOTHING,
+    ## or the frame moves and every stack offset in the emitted file moves with it — the corpus oracle
+    ## compares the captured stream byte for byte, and `test/ambient_io.al` moved on gate run 47824450057
+    ## (`DETAIL-CHANGED aarch64/riscv64 link/1 -> link/1`) for exactly this reason.
+    Expr::Field(base, fs, fl) => { c = a64_aggval_words_e(base, src, a, decls) ; csrs := a64_call_ret_sret_span(base, decls, src, a) ; cfw := i64(struct_words(decls, src, csrs.s, csrs.n, a)) ; if csrs.n != 0 and cfw > 8 and a64_struct_all_word_scalar(decls, src, csrs.s, csrs.n, a) and a64_field_is_scalar(decls, src, csrs.s, csrs.n, fs, fl, a) and std_struct_is_word_granular(decls, src, csrs.s, csrs.n, a) and field_word_offset(decls, src, csrs.s, csrs.n, fs, fl, a) >= 0 { c = c + cfw } }
     Expr::Index(base, idx) => { c = a64_aggval_words_e(base, src, a, decls) + a64_aggval_words_e(idx, src, a, decls) }
     Expr::Unchecked(inner) => { c = a64_aggval_words_e(inner, src, a, decls) }
     Expr::StructLit(ss, sl, nf, fh) => { mut g : Option(ptr(mut Arg)) = fh ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; c = c + a64_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
@@ -5001,7 +5036,48 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           }
         }
       }
-      if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not bindaggok) and (not lchainok) { push_str(sb, "  brk #0 // unsupported field access\n") }
+      ## #2028 — `mk(k).j`: a SCALAR field read straight off a WIDE (SRET) struct-returning CALL, in value
+      ## position with NO destination local. Every arm above reads from a frame HOME (a local, a param, a
+      ## global, an index) or composes one; an anonymous call result has none, so the read fell to the
+      ## fail-loud `brk` below — while the ≤8-word twin of this shape is taken by the shared-IR selector and
+      ## answers. The callee delivers the whole struct through the AAPCS64 x8 indirect-result pointer, so
+      ## reserve a block in the A64_AGG region (sized by `a64_aggval_words_e`'s Field arm), hand its base
+      ## down as the callee's x8 — the same one-shot `emit_a64_sretcall_arg` uses, saved and restored so a
+      ## SIBLING read at `mk(k).i + mk(k).j` gets its own distinct block — make the call, then load the
+      ## field's word from the block. Fires ONLY where the emitter used to trap (every flag above false), so
+      ## nothing that already emits changes shape. A field the word-granular layout cannot place, a struct
+      ## whose words the block cannot hold, and a byte-tier result stay a LOUD `brk` that names #2028.
+      mut callsretok := false
+      if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not bindaggok) and (not lchainok) {
+        csrs := a64_call_ret_sret_span(base, decls, src, a)
+        cfw := i64(struct_words(decls, src, csrs.s, csrs.n, a))
+        cfoff := field_word_offset(decls, src, csrs.s, csrs.n, fs, fl, a)
+        csfok := a64_field_is_scalar(decls, src, csrs.s, csrs.n, fs, fl, a)
+        cswg := std_struct_is_word_granular(decls, src, csrs.s, csrs.n, a)
+        ## `cfw > 8` is the issue's own fence: at ≤ 8 words the value comes back in x0–x7, so this arm
+        ## would be a SECOND, unproven path to a shape the IR selector already answers — and with an enum
+        ## field a WRONG one, since such a field's word is the address of its `{disc, payload}` block
+        ## (#449). `a64_struct_all_word_scalar` is the same fact read off the field types: every word of
+        ## the block must be a plain scalar, so the load below is the value and not an address.
+        if csrs.n != 0 and cfw > 8 and csfok and cswg and cfoff >= 0 and
+           a64_struct_all_word_scalar(decls, src, csrs.s, csrs.n, a) and
+           (A64_AGG + cfw * 8) <= A64_AGG_LIM {
+          callsretok = true
+          cblk := A64_AGG
+          A64_AGG = A64_AGG + cfw * 8
+          oon := A64_SRET_DST_ON ; oof := A64_SRET_DST ; oid := A64_SRET_DST_IND
+          A64_SRET_DST_ON = true ; A64_SRET_DST = cblk ; A64_SRET_DST_IND = false
+          emit_a64_expr(base, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+          A64_SRET_DST_ON = oon ; A64_SRET_DST = oof ; A64_SRET_DST_IND = oid
+          push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, cblk + cfoff * 8) ; push_str(sb, "]\n")
+        }
+        ## NO fallback message of its own here: a shape this arm does not take must reach the emitter's
+        ## ORIGINAL fail-loud `brk #0 // unsupported field access` below, byte for byte. A located #2028
+        ## comment is worth nothing against a corpus oracle that compares the captured stream — it moved
+        ## `test/ambient_io.al` on gate run 47824450057 (`DETAIL-CHANGED … link/1 -> link/1`), where the
+        ## read is a `[u8]` view of a `std::io::print` argument and was already failing loudly.
+      }
+      if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not bindaggok) and (not lchainok) and (not callsretok) { push_str(sb, "  brk #0 // unsupported field access\n") }
     }
     ## `v.(f)` (Expr::CompField) — a member access named by the comptime field-unroll loop var `f`. When
     ## `f` is the active loop var (A64_CF_VAR set), reduce to a scalar field READ of `v` at the CURRENT
