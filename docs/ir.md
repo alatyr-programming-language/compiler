@@ -1480,10 +1480,12 @@ substitution.
 **Slice 1 (scalar instances).** An instance is built only when no type spelling inside it needs
 substituting, beyond the signature:
 
-- it has exactly one type parameter (`CInstMulti`). With two or three, sema records a value of the
-  second type parameter at the first argument's type (#2005, a wrong value on the legacy path too).
-  The builder would see a disagreement, or worse, a same-width pair it would silently re-sign. The
-  substitution already handles three, so the hold lifts when #2005 closes;
+- it has one, two or three type parameters. Slice 1 held two and three, because sema recorded a
+  value of the second type parameter at the first argument's type (#2005, a wrong value on the legacy
+  path too). The cause was a `match` on the ordinal written with literal payload patterns
+  (`Some(2) =>`), which the compiler takes for any `Some` (#2051). **Slice 2** binds the ordinal
+  instead, and lifts the hold. Four or more stay refused at the call (`gen_tparam_count_supported`,
+  #476);
 - every written type argument is a kernel scalar or pointer named by its built-in name. A float, a
   brand or an alias is refused (`CInstTArg`), because a built-in name means the same thing in every
   module;
@@ -1495,8 +1497,7 @@ substituting, beyond the signature:
   so adding a new variant is a check error there.
 
 The remaining instances follow by measured share: aggregate type arguments, a body that spells `T`
-(it needs the spelling substituted, from sema's spelling records), overload sets, and two or three
-type arguments (after #2005). The twins select instance bodies only where that does not lower their counts (epic
+(it needs the spelling substituted, from sema's spelling records), and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR: slice 1 owes none, since the self-build's one scalar instance, `parser__node_ptr__u8`,
 takes an `rt::Arena` and returns `ptr(mut T)` and stays refused (`CInstSig`); the frozen seed and Stage1

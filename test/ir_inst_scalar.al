@@ -4,7 +4,7 @@
 ## the same definition. Each body reads its types from sema's records for that instance (option A).
 ##   * `same(u8)` / `same(i16)`: the result is re-canonicalized at the argument's width and signedness;
 ##   * `add(u32)` / `add(i64)`: arithmetic at the instance's own type, with its overflow check;
-##   * `pick(u8, i32)`: two type parameters, so it stays legacy until #2005;
+##   * `pick(u8, i32)`: two type parameters, built since slice 2 (#2005);
 ##   * `twice(u16)`: its body spells `T` (`add(T, v, v)`), so slice 1 leaves it legacy; the `add(u16)`
 ##     it calls is IR-built and reached from a legacy caller.
 ## A swapped or mis-extended value answers its own code; 42 when all hold.

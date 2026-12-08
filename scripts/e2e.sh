@@ -10068,7 +10068,9 @@ run size_tuple_enum 42
 ## #1994: one-type-parameter generic instances with a built-in scalar type argument and a scalar
 ## signature are built by the shared IR and selected under their legacy instance labels
 ## (docs/ir.md §7.2 slice 6).
-check_ir_took ir_inst_scalar same__u8 same__i16 add__u32 add__i64 add__u16
+check_ir_took ir_inst_scalar same__u8 same__i16 add__u32 add__i64 add__u16 pick__u8__i32
+## #2005, #1994 slice 2: instances with two and three type parameters, each typed at its own argument.
+check_ir_took issue2005_two_tparam_inst neg__u8__i32 wid__u8__i32 neg__u8__i8 neg__i8__u8 third__u8__u32__i16
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
