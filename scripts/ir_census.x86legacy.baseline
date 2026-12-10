@@ -19,6 +19,14 @@
 # fixtures: 923 + 4 = 927. lib and corpus did not move there.
 # The ceilings below are raised to those measured numbers, exactly.
 #
+# #1981 (CT-15) raises corpus and refused by exactly what it adds, measured by GitHub gate run
+# 48575736463 (part ir) on `d15d9b7b`: corpus 2286 -> 2288, refused 927 -> 930; src and lib do not
+# move (the omen self-build's legacy set is identical to the base's; both new helpers are IR).
+#   corpus +2: test/issue1981_slot_controls.al — `pick` returns a value-`if` (NotYet(expr If)) and
+#     `main` builds `S(o = Option.None)`, a struct literal of a type the builder does not lay out.
+#   refused +3: test/issue1981_reject_{inferred,operand,overload}_none.al — each `## expect: reject`
+#     with the CT-15 diagnostic, ill-formed by Comptime §3.3; refusing them is the right verdict.
+#
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
@@ -54,5 +62,5 @@
 # refusal above says why.
 src=1774
 lib=983
-corpus=2286
-refused=927
+corpus=2288
+refused=930

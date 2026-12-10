@@ -268,6 +268,46 @@ unapplied_type_fn_err := fn(s : usize, n : usize) -> CheckErr {
   if hn > UNRESOLVED_QUAL_HEAD_LEN_CAP { hn = UNRESOLVED_QUAL_HEAD_LEN_CAP }
   UNAPPLIED_TYPE_FN_DIAG_MARKER + diag_span(s) * 128 + hn
 }
+## #1981 / Comptime §3.3 (CT-15) — a variant constructor written through an unapplied type-function
+## (`Option.None`) where no slot gives it type arguments and its arguments do not determine them: "a
+## located Semantic diagnostic naming the type-function, never a default". The upper half of the
+## unapplied-type-function window, payload 128-wide the same way (the name's offset and length), so the
+## driver renders it in that window's branch and every other decoded range stays byte-identical.
+UNSLOTTED_CTOR_DIAG_MARKER : usize = 6901750000000000000
+unslotted_ctor_err := fn(s : usize, n : usize) -> CheckErr {
+  mut hn := n
+  if hn > UNRESOLVED_QUAL_HEAD_LEN_CAP { hn = UNRESOLVED_QUAL_HEAD_LEN_CAP }
+  UNSLOTTED_CTOR_DIAG_MARKER + diag_span(s) * 128 + hn
+}
+## #1981 / Comptime §3.3 (CT-15) — the refusal for `e` in a position that is no slot (an inferred
+## binding, an operator's operand, a `match` scrutinee, an argument to an overload set), else 0: `e` is
+## a constructor whose written type is a bare type-function name (`Option`, not `Option(u64)`) and that
+## takes no argument, so nothing determines its type arguments. A constructor with arguments
+## (`Option.Some(n)`) infers them from those (Comptime §3.3) and is not judged here.
+sema_unslotted_ctor_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  mut r : CheckErr = 0
+  match deref(e) {
+    Expr::EnumLit(es, el, vs, vl, np, ph) => {
+      ## the constructor's type span is the type-function's NAME alone, also when the arguments are
+      ## written: the parser's `is_generic_enum_ctor` rewrites `Option(u64).None` to a bare `Option`
+      ## head and keeps no record of the arguments, so "unapplied" is read from the byte after the
+      ## name: no `(`.
+      mut k := es + el
+      while _sws1(src, k) { k += 1 }
+      if el != 0 and not ast::span_is_synthetic(es) and str_at((src + k), 1) != "(" and sema_type_fn_named(decls, src, es, el) {
+        match ph {
+          Some(_g) => {}
+          None => { r = unslotted_ctor_err(es, el) }
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
 ## Issue #693 / Types §6.2 + §9.4 — a FIELD ACCESS whose OWNER is an ENUM VALUE. An enum value is a
 ## discriminant plus the payload of ONE variant; it has no field table at all, so `v.a` names nothing,
 ## whatever `a` happens to spell in a neighbouring struct. Measured on the parent, the read answered a
@@ -12459,6 +12499,28 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
   ## Conservative: only Var-local args, only when BOTH pointees resolve to a known struct/enum → never a
   ## false reject. Stepped bools (the isolated `streq` dodges the `cmp-and-fn-call` mis-lower scar).
   ecs := sema_call_decl_span(e, src, locals, nloc)
+  ## #1981 (CT-15) — a parameter of an overload set is no slot: the set is resolved by its argument
+  ## types only, so `g(Option.None)` with two `g` declarations gives `Option.None` no type to take.
+  if ecs.n != 0 and not ast::span_is_synthetic(ecs.s) {
+    ofs := sema_call_fn_scan(decls, src, ecs.s, ecs.n)
+    if ofs.hits >= 2 {
+      mut og : Option(ptr(mut Arg)) = expr_call_args_head(e)
+      loop {
+        match og {
+          Some(ogq) => {
+            oga := deref(arg_p(ogq))
+            ouce := sema_unslotted_ctor_err(oga.e, decls, src)
+            if ouce != 0 {
+              mark_failed(locals, ouce)
+              return Result(Ty, CheckErr).Err(ouce)
+            }
+            og = oga.next
+          }
+          None => { break }
+        }
+      }
+    }
+  }
   ## #1822 — every parameter of a judged direct call is bound (Functions §2.3, §5.1), in statement and
   ## value position alike, whatever the callee's place in declaration order.
   if sema_call_binding_judged(decls, src, ecs.s, ecs.n) {
@@ -12791,6 +12853,13 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     Expr::Bin(op, l, r) => {
       tl := check_expr(l, decls, upto, src, a, locals, nloc)?
       tr := check_expr(r, decls, upto, src, a, locals, nloc)?
+      ## #1981 (CT-15) — an operator's operand is no slot: `o == Option.None` has no type to take.
+      mut buce : CheckErr = sema_unslotted_ctor_err(l, decls, src)
+      if buce == 0 { buce = sema_unslotted_ctor_err(r, decls, src) }
+      if buce != 0 {
+        mark_failed(locals, buce)
+        return Result(Ty, CheckErr).Err(buce)
+      }
       ## #716 — this arm ran for the first time when `check_expr`'s dispatch was typed, and it was
       ## written for kernel scalars only. An AGGREGATE operand (a struct, enum or array: 3/4/7 and the
       ## hidden 9/10) is a user OPERATOR overload (`@inline < := fn(a : Ver, b : Ver) -> u64`) or a
@@ -12855,6 +12924,12 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     }
     Expr::Match(scrut, head) => {
       cs := check_expr(scrut, decls, upto, src, a, locals, nloc)?
+      ## #1981 (CT-15) — a `match` scrutinee is no slot.
+      muce := sema_unslotted_ctor_err(scrut, decls, src)
+      if muce != 0 {
+        mark_failed(locals, muce)
+        return Result(Ty, CheckErr).Err(muce)
+      }
       ## SCALAR exhaustiveness (§5.1/§5.4) for a VALUE match — the dual of `check_stmts`' statement
       ## match. Issue #788: decided from the checked scrutinee's type, so `match b { true => … }` and
       ## `match n { 0 => …; 1 => … }` no longer deliver 0 from a value no arm covers.
@@ -16144,6 +16219,11 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           lau := sema_local_ann_type_unknown(SEMA_DECL_PARAMS, decls, src, ann.s, ann.n)
           if lau != 0 { mark_failed(locals, lau) }
         }
+        ## #1981 (CT-15) — an inferred binding is no slot: `x := Option.None` has no type to take.
+        if not assign_is_reassign(src, ns, nl) and ann.n == 0 {
+          uce := sema_unslotted_ctor_err(v, decls, src)
+          if uce != 0 { mark_failed(locals, uce) }
+        }
         ## Issue #215 bounded fallback: reject the exact direct annotation in the shared semantic pass,
         ## so `check`, build, and all emit-to-stdout backends cannot accept a silent wrong value/trap.
         ## Reassignments and every non-local shape remain outside this local declaration fence.
@@ -16849,6 +16929,9 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
       }
       Stmt::Match(sc, ah, nx) => {
         cs := check_expr_da_allow_enum_array_root(sc, decls, upto, src, a, locals, cnt, da)?
+        ## #1981 (CT-15) — a `match` scrutinee is no slot.
+        smuce := sema_unslotted_ctor_err(sc, decls, src)
+        if smuce != 0 { return Result(usize, CheckErr).Err(smuce) }
         mut arm : Option(ptr(mut Arm)) = ah
         loop {
           match arm {
