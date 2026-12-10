@@ -371,6 +371,15 @@ call_unbound_param_err := fn(s : usize, ps : usize, w : CallUnbound) -> CheckErr
 ## this window ends at CT_DIAG_MARKER, so every other decoded range stays byte-identical.
 CALL_RENAMED_GENERIC_DIAG_MARKER : usize = 6916000000000000000
 call_renamed_generic_err := fn(s : usize) -> CheckErr { CALL_RENAMED_GENERIC_DIAG_MARKER + diag_span(s) * 4 }
+## #1979 / Functions §5.5, Memory §5.2.1 (MEM-15) — a call that elides an allocator parameter
+## `ptr(mut X)` with a concrete `X`, where the argument the elision supplies is `ptr(mut Y)` of another
+## type: ill-formed, "a located Semantic diagnostic naming the parameter's type and the type of the
+## argument the elision supplies. No conversion applies". The payload is the call's offset times 4; the
+## two type names the renderer quotes are `alloc_type_param_s` / `alloc_type_amb_s` below. It is the
+## fourth call-binding class, above CALL_RENAMED_GENERIC (whose payload, an offset times 4, stays far
+## below 500000000000000) and below CT_DIAG_MARKER, so every other decoded range stays byte-identical.
+CALL_ALLOC_TYPE_DIAG_MARKER : usize = 6916500000000000000
+call_alloc_type_err := fn(s : usize) -> CheckErr { CALL_ALLOC_TYPE_DIAG_MARKER + diag_span(s) * 4 }
 ## Issue #221 / Modules §3 — a qualified read of a private module constant deserves a stable reason,
 ## while the surrounding visibility walk still returns a source offset for every other declaration kind.
 ## Keep this class between the direct multidimensional-field fence and the comptime classes so every
@@ -704,6 +713,25 @@ mut SEMA_DECL_PARAMS : Option(ptr(mut Param)) = Option.None
 ## instance's own generic, never inside another declaration checked in the instance's record context
 ## (a comptime-variadic callee expanded there, docs/ir-slice-1.md §8.4).
 mut SEMA_DECL_IDX : usize = 0
+## #1979 / Functions §5.5 (MEM-15) — the innermost `alloc::with` scope `check_stmts` is inside: its
+## operand node, and the struct/enum declaration and spelling offset of that operand's type (`None` when
+## the type is not one declaration: unknown, a type parameter, a generic instance). `driver::d_elide_call`
+## fills an elided `ptr(mut Arena)` parameter with a NEW `AddrOf` around THIS operand node, so an
+## argument `AddrOf(x)` whose `x` is this very node is the elided argument, never one a user wrote (a
+## written `ptr(mut m)` is a node of its own). Set and restored by `sema_amb_enter` / `sema_amb_leave`.
+## The declaration is held as its `ptr(Decl)`, a niche-folded one-word `Option`: a two-word
+## `Option(usize)` mutable global cannot take a non-literal whole-value assignment (`lower.al`,
+## `emit_mut_global_whole_assign`), and the seed builds this file through that path.
+mut SEMA_AMB_E : Option(ptr(Expr)) = Option.None
+mut SEMA_AMB_TY : Option(ptr(Decl)) = Option.None
+mut SEMA_AMB_S : usize = 0
+SemaAmbient := struct { e : Option(ptr(Expr)), ty : Option(ptr(Decl)), s : usize }
+## The two type names of the first `call_alloc_type_err`, each as the offset of an identifier (the last
+## segment of its spelling): the parameter's pointee and the ambient's type. Read by the driver's renderer.
+mut SEMA_ALLOC_TY_PARAM_S : usize = 0
+mut SEMA_ALLOC_TY_AMB_S : usize = 0
+pub alloc_type_param_s := fn() -> usize { SEMA_ALLOC_TY_PARAM_S }
+pub alloc_type_amb_s := fn() -> usize { SEMA_ALLOC_TY_AMB_S }
 ## docs/ir-slice-1.md §8.3 (e2) — the monomorphization instance `check_program` is re-checking a
 ## generic body for is the instance of the current RECORD CONTEXT (`ir::rec_inst()`, `None` during the
 ## ordinary generic pass): the per-instance walk pushes it with `ir::rec_enter_inst` and pops it after
@@ -3528,6 +3556,135 @@ sema_call_binding_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(r
       }
       if unbound and el >= 0 { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAlloc) }
       else if r == 0 and el >= 0 { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAllocOrDefault) }
+    }
+    None => {}
+  }
+  r
+}
+## #1979 / Functions §5.5 (MEM-15) — the struct/enum declaration the type text `[s, s+n)` written at `s`
+## denotes: a bare name by `type_decl_index` (Modules §3 ranking from the writing module), a qualified one
+## by `qualified_type_decl` (module heads and aliases). `None` when no single declaration answers, and the
+## caller then refuses nothing: two declarations are told apart only when each resolves.
+sema_alloc_type_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  mut r : Option(usize) = Option(usize).None
+  if n != 0 {
+    if type_span_has_path_sep(src, s, n) {
+      qi := qualified_type_decl(decls, src, s, n)
+      if qi >= 0 { r = Option(usize).Some(usize(qi)) }
+    } else {
+      ti := type_decl_index(decls, rt::vec_len(deref(decls)), src, s, n)
+      if ti != 0 { r = Option(usize).Some(ti - 1) }
+    }
+  }
+  r
+}
+## #1979 — enter an `alloc::with(ae)` scope: record `ae` and its type's declaration (`SEMA_AMB_*`), and
+## answer the enclosing scope's record for `sema_amb_leave`. The type is read from `ae`'s spelling, the
+## declaration text the recorder already reads for it (`sema_spell_child`); a spelling that is not one
+## plain name of a declaration (a type parameter, a generic instance, a wrapper) records `None`.
+sema_amb_enter := fn(ae : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> SemaAmbient {
+  prev := SemaAmbient(e = SEMA_AMB_E, ty = SEMA_AMB_TY, s = SEMA_AMB_S)
+  sp : ir::TySpell = sema_spell_norm(sema_spell_child(ae, locals, nloc, decls, src, a), decls, src)
+  mut ty : Option(ptr(Decl)) = Option(ptr(Decl)).None
+  mut ts : usize = 0
+  if sema_spell_text(sp) and not sema_spell_head_is_param(sp, decls, src) {
+    ti : Option(usize) = sema_alloc_type_decl(decls, src, sp.s, sp.n)
+    match ti {
+      Some(i) => { ty = Option(ptr(Decl)).Some(decl_get(decls, i)) }
+      None => {}
+    }
+    tl := name_tail(src, sp.s, sp.n)
+    ts = tl.s
+  }
+  SEMA_AMB_E = Option(ptr(Expr)).Some(ae)
+  SEMA_AMB_TY = ty
+  SEMA_AMB_S = ts
+  prev
+}
+sema_amb_leave := fn(prev : SemaAmbient) {
+  SEMA_AMB_E = prev.e
+  SEMA_AMB_TY = prev.ty
+  SEMA_AMB_S = prev.s
+}
+## #1979 — is the argument `x` the one the driver spliced for an elided allocator in the scope whose
+## operand is `ae`? Node identity, see `SEMA_AMB_E`.
+sema_arg_is_ambient := fn(x : ptr(Expr), ae : ptr(Expr)) -> bool {
+  mut r := false
+  match deref(x) {
+    Expr::AddrOf(inner) => {
+      ## unchecked-ok: node identity of two arena-linked Expr pointers; no address is fabricated or read
+      r = unchecked bitcast(usize, inner) == unchecked bitcast(usize, ae)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+## #1979 / Functions §5.5 (MEM-15) — the refusal for a direct call whose argument the elision supplied
+## (`sema_arg_is_ambient`) has a type other than its `ptr(X)` parameter's concrete `X`, else 0. Both
+## types must resolve to a declaration (`sema_alloc_type_decl`), and they must be two different ones; an
+## unresolved side refuses nothing. The driver splices only at a `ptr(… Arena)` parameter, so that is the
+## parameter this meets; the protocol and generic spellings (`ptr(mut alloc)`, `ptr(mut A)`) are never
+## spliced there and never resolve to a concrete declaration here.
+sema_call_alloc_type_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  mut r : CheckErr = 0
+  amb : Option(ptr(Expr)) = SEMA_AMB_E
+  aty : Option(ptr(Decl)) = SEMA_AMB_TY
+  match amb {
+    Some(ae) => {
+      match aty {
+        Some(ad) => {
+          ## unchecked-ok: declaration identity of two `decl_get` pointers into one decl table; nothing is read through it
+          ati : usize = unchecked bitcast(usize, ad)
+          di : Option(usize) = sema_call_fn_decl(decls, src, cs, cl)
+          match di {
+            Some(i) => {
+              d := deref(decl_get(decls, i))
+              mut pp := d.params_head
+              mut g : Option(ptr(mut Arg)) = expr_call_args_head(e)
+              loop {
+                match pp {
+                  Some(ppq) => {
+                    pm := deref(param_p(ppq))
+                    match g {
+                      Some(gq) => {
+                        ga := deref(arg_p(gq))
+                        isptr := pm.tl != 0 and pm.ppl != 0 and str_at((src + pm.ts), pm.tl) == "ptr"
+                        if r == 0 and isptr and sema_arg_is_ambient(ga.e, ae) {
+                          pti : Option(usize) = sema_alloc_type_decl(decls, src, pm.pps, pm.ppl)
+                          match pti {
+                            Some(pi) => {
+                              ## unchecked-ok: declaration identity, as for `ati` above
+                              pdi : usize = unchecked bitcast(usize, decl_get(decls, pi))
+                              if pdi != ati {
+                                r = call_alloc_type_err(cs)
+                                if SEMA_ALLOC_TY_PARAM_S == 0 {
+                                  ptl := name_tail(src, pm.pps, pm.ppl)
+                                  SEMA_ALLOC_TY_PARAM_S = ptl.s
+                                  SEMA_ALLOC_TY_AMB_S = SEMA_AMB_S
+                                }
+                              }
+                            }
+                            None => {}
+                          }
+                        }
+                        g = ga.next
+                      }
+                      None => { break }
+                    }
+                    pp = pm.next
+                  }
+                  None => { break }
+                }
+              }
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
     }
     None => {}
   }
@@ -12468,6 +12625,15 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       return Result(Ty, CheckErr).Err(cbe)
     }
   }
+  ## #1979 — an argument the allocator elision supplied has its concrete parameter's type (Functions
+  ## §5.5, MEM-15); the driver spliced it before sema ran, so only the type is left to judge.
+  if ecs.n != 0 {
+    cate := sema_call_alloc_type_err(e, ecs.s, ecs.n, decls, src)
+    if cate != 0 {
+      mark_failed(locals, cate)
+      return Result(Ty, CheckErr).Err(cate)
+    }
+  }
   ## #1915 — a bare call reading a generic through a renaming binding (`f := M::g`) is refused here, at
   ## the call, until #1920 lets the lower instantiate `M::g` under the call's name.
   if sema_call_renames_generic(decls, src, ecs.s, ecs.n) {
@@ -17114,7 +17280,12 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
       }
       Stmt::AllocWith(ae, b, nx) => {
         alloc_base := cnt
-        cnt = check_stmts(b, decls, upto, src, a, locals, cnt, da)?
+        ## #1979 (MEM-15): the scope's ambient, for the elided-argument check at each call in the body;
+        ## restored BEFORE the `?`, so an early return cannot leak it.
+        amb_prev : SemaAmbient = sema_amb_enter(ae, decls, src, a, locals, cnt)
+        abr := check_stmts(b, decls, upto, src, a, locals, cnt, da)
+        sema_amb_leave(amb_prev)
+        cnt = abr?
         sema_unshadow_after_block(locals, src, alloc_base, cnt)
         cur = nx
       }
