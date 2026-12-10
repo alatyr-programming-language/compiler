@@ -9396,6 +9396,9 @@ fmt_test_has_all fmt_wrap_chain_after_op 42 "xxxxxxxxxxxxxxxxxxxx := aaaaaaaaaaa
     "    bbbbbbbbbbbbbbbbbbbbbbbbb -" "    ccccccccccccccccccccccc -" "    dddddddddddddddddddd" \
     "yyyyyyyyyyyyyyyyyyyy := aaaaaaaaaaaaaaaaaaaa +" "zzzzzzzzzzzzzzzzzzzz := aaaaaaaaaaaaaaaaaaaa == 50 and" \
     "wwwwwwwwwwwwwwwwwwww := aaaaaaaaaaaaaaaaaaaa < bbbbbbbbbbbbbbbbbbbbbbbbb or"
+## TOOL-29 (spec 1.13.0, #1988): an overflowing member chain, and one with an always multi-line link,
+## break BEFORE each `.`, one link per continuation line; the formatted program must still run to 42.
+fmt_test_has_all fmt_wrap_member_chain 42 "    .id()" "    .val" "    .bump(fn(v : u64) -> u64 {"
 ## Both spellings, so a fix cannot pass by always writing `mut`: the parser keeps only the POINTEE span
 ## for a sub-word bitcast target, so `mut` was absent from the AST and fmt wrote `ptr(u8)` for both —
 ## the same program today, a different SOURCE, and a build break the day pointer mutability is enforced.

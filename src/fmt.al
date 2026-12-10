@@ -1485,8 +1485,259 @@ emit_fmt_postfix_base := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(
 ## Pretty-print an expression. Kept as the one entry every recursive render goes through: it used to
 ## restore the target of a `bitcast` the parser had erased, and since #529 no bitcast reaches fmt
 ## erased — the parser keeps every `Expr::Bitcast` node and only the lowerers see them removed.
+##
+## §4.3.3's member-chain bullet (TOOL-29) is decided here, at the one entry: a member chain is
+## rendered single-line first and, when `fmt_chain_wrap_needed` says so, re-rendered broken before
+## each `.` by `fmt_emit_chain_broken`. Every node of the chain's spine passes through here, so an
+## inner node may decide first; the outermost one re-renders the whole spine, which discards that.
 emit_fmt_expr_res := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
-  emit_fmt_expr_core(e, sb, src, a, decls, reserve)
+  if fmt_chain_dots(e, src) >= 2 {
+    cmark := sb.len
+    cind := fmt_sb_indent(sb)
+    emit_fmt_expr_core(e, sb, src, a, decls, reserve)
+    if fmt_chain_wrap_needed(sb, cmark, reserve) { fmt_emit_chain_broken(e, cind + 2, sb, src, a, decls, reserve) }
+  } else {
+    emit_fmt_expr_core(e, sb, src, a, decls, reserve)
+  }
+}
+
+## ---- §4.3.3, member chains (TOOL-29) -------------------------------------------------------------
+##
+## A MEMBER CHAIN is a postfix expression whose own postfix sequence has two or more `.` postfixes
+## (Tooling §4.3.3, Grammar §3.4). Its RECEIVER is the primary with the postfixes before the first
+## `.`; each LINK is one `.` postfix with the call, index and `?` postfixes that follow it up to the
+## next `.`. Every `.` counts — a field, a `.N` tuple component, a `.(f)` projection, a dot call, a
+## variant constructor — because the layout does not depend on that classification. One that
+## overflows, or whose receiver or link is always multi-line, breaks BEFORE each `.`: the receiver
+## stays on the opening line and each link begins its own continuation line one level in, `.` first.
+## A line beginning with `.` continues the previous one (Grammar §2.6, SYN-12), so the re-parse
+## rebuilds the identical tree and the render stays idempotent.
+##
+## The AST has no postfix-sequence node: each postfix step is its own node over its base, and a dot
+## call or a stdlib variant constructor is an ordinary `Call` carrying its receiver as argument 0
+## (`fmt_call_is_dot`). These probes walk that spine. `fmt_chain_base` is the base a step continues
+## from, or None when `e` is the receiver; `fmt_chain_is_dot` says whether the step is a `.` postfix.
+## A local `E.V(…)` construction is one `Expr::EnumLit` node: its `.V` is a link on the receiver `E`.
+
+## Argument 0 of a dot call or an expression-callee call — its receiver or its callee chain.
+fmt_arg0_expr := fn(ah : Option(ptr(mut Arg))) -> ptr(Expr) {
+  a0 := deref(arg_at(ah, "argument list ended early"))
+  a0.e
+}
+
+fmt_chain_base := fn(e : ptr(Expr), src : ptr(u8)) -> Option(ptr(Expr)) {
+  mut r : Option(ptr(Expr)) = Option.None
+  match deref(e) {
+    Expr::Field(fb, ffs, ffl) => { r = Option.Some(fb) }
+    Expr::Index(ib, iix) => { r = Option.Some(ib) }
+    Expr::Slice(sb0, slo, shi) => { r = Option.Some(sb0) }
+    Expr::CompField(cb, ci) => { r = Option.Some(cb) }
+    Expr::Try(ti) => { r = Option.Some(ti) }
+    Expr::Call(cs, cl, nn, ah) => {
+      if fmt_call_is_ecallee(cs, nn, ah) { r = Option.Some(fmt_arg0_expr(ah)) }
+      else if fmt_call_is_dot(cs, nn, ah, src) { r = Option.Some(fmt_arg0_expr(ah)) }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+
+fmt_chain_is_dot := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+  mut r := false
+  match deref(e) {
+    Expr::Field(fb, ffs, ffl) => { r = true }
+    Expr::Index(ib, iix) => { r = fmt_sep_is_dot(ib, iix, src) }
+    Expr::CompField(cb, ci) => { r = true }
+    Expr::EnumLit(es, el, evs, evl, enp, eph) => { r = true }
+    Expr::Call(cs, cl, nn, ah) => {
+      if not fmt_call_is_ecallee(cs, nn, ah) { r = fmt_call_is_dot(cs, nn, ah, src) }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Slice | Expr::Try => {}
+  }
+  r
+}
+
+## The number of `.` postfixes in `e`'s own postfix sequence: 2 or more makes `e` a member chain.
+fmt_chain_dots := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut node := e
+  loop {
+    if fmt_chain_is_dot(node, src) { n += 1 }
+    match fmt_chain_base(node, src) {
+      Some(b) => { node = b }
+      None => { break }
+    }
+  }
+  n
+}
+
+## The §4.3.3 verdict on a member chain just rendered single-line into `[mark, sb.len)`: break it when
+## its opening line overflows, or when the trial holds ANY line break. A line break there is either a
+## descendant's wrap, which belongs out here (§4.3.3: the outermost construct wraps first), or an
+## always multi-line receiver or link — a `fn` value's body, a wrapped `match` — which makes the chain
+## break whatever the width (TOOL-29); `fmt_region_has_wrap` deliberately ignores the second kind, so
+## it is not used. A `##` comment on the line suppresses it (§4.3.4). Rolls the buffer back to `mark`
+## when it returns true, like `fmt_wrap_needed`.
+fmt_chain_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize) -> bool {
+  if fmt_line_has_comment(sb, mark) { return false }
+  mut need := fmt_open_line_cols(sb, mark) + reserve > 100
+  mut i := mark
+  while not need and i < sb.len {
+    if bytes(str_at((sb.data + i), 1))[0] == 10 { need = true }
+    i += 1
+  }
+  if not need { return false }
+  sb.len = mark
+  true
+}
+
+## Begin a member-chain link's continuation line at `ind` columns.
+fmt_chain_newline := fn(in out sb : rt::StrBuf, ind : usize) {
+  push_str(sb, "\n")
+  fmt_emit_spaces(sb, ind)
+}
+
+## The broken spelling of the member chain `e` (TOOL-29): the receiver on the current line, then each
+## link on its own line at `ind` columns, `.` first. Each step is spelled exactly as its single-line
+## arm in `emit_fmt_expr_core` spells it — the same grouping parens round a receiver, the same
+## recovered `.N` and dropped-call forms — with the line break before its `.` as the one difference.
+## A link's argument list or index then wraps by its own rule only if its line still overflows.
+## `reserve` belongs to the chain's last step; every step below it is followed on its line by more of
+## the chain, which it does not see, so it gets 0, as the single-line render gives a postfix base.
+fmt_emit_chain_broken := fn(e : ptr(Expr), ind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
+  match deref(e) {
+    Expr::Field(base, fs, fl) => {
+      fmt_emit_chain_recv(base, ind, sb, src, a, decls)
+      fmt_chain_newline(sb, ind)
+      push_str(sb, ".")
+      push_str(sb, str_at((src + fs), fl))
+    }
+    Expr::Index(base, idx) => {
+      fmt_emit_chain_recv(base, ind, sb, src, a, decls)
+      if fmt_sep_is_dot(base, idx, src) {
+        fmt_chain_newline(sb, ind)
+        push_str(sb, ".")
+        emit_fmt_expr(idx, sb, src, a, decls)
+      } else {
+        push_str(sb, "[")
+        emit_fmt_expr(idx, sb, src, a, decls)
+        push_str(sb, "]")
+      }
+    }
+    Expr::Slice(base, lo, hi) => {
+      fmt_emit_chain_recv(base, ind, sb, src, a, decls)
+      push_str(sb, "[")
+      emit_fmt_expr(lo, sb, src, a, decls)
+      push_str(sb, "..")
+      emit_fmt_expr(hi, sb, src, a, decls)
+      push_str(sb, "]")
+    }
+    Expr::CompField(base, idx) => {
+      ## `emit_fmt_expr_core` renders this base with `emit_fmt_expr`, without the `unchecked` parens.
+      match fmt_chain_base(base, src) {
+        Some(cb) => { fmt_emit_chain_broken(base, ind, sb, src, a, decls, 0) }
+        None => { emit_fmt_expr(base, sb, src, a, decls) }
+      }
+      fmt_chain_newline(sb, ind)
+      push_str(sb, ".(")
+      emit_fmt_expr(idx, sb, src, a, decls)
+      push_str(sb, ")")
+    }
+    Expr::Try(inner) => {
+      fmt_emit_chain_recv(inner, ind, sb, src, a, decls)
+      push_str(sb, "?")
+    }
+    Expr::Call(cs, cl, nn, ah) => { fmt_emit_chain_call(cs, cl, nn, ah, ind, sb, src, a, decls, reserve) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => {
+      fmt_emit_enumlit(es, el, vs, vl, ph, Option(usize).Some(ind), sb, src, a, decls, reserve)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {
+      emit_fmt_expr_core(e, sb, src, a, decls, reserve)
+    }
+  }
+}
+
+## The base of a `.f` / `[i]` / `[lo..hi]` / `?` step in the broken spelling: the rest of the chain,
+## or — at the receiver — the render `emit_fmt_postfix_base` gives it on one line.
+fmt_emit_chain_recv := fn(base : ptr(Expr), ind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  match fmt_chain_base(base, src) {
+    Some(b) => { fmt_emit_chain_broken(base, ind, sb, src, a, decls, 0) }
+    None => {
+      match deref(base) {
+        Expr::EnumLit(es, el, vs, vl, np, ph) => { fmt_emit_chain_broken(base, ind, sb, src, a, decls, 0) }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+          | Expr::StructLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+          | Expr::FloatLit | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop
+          | Expr::Index | Expr::Field | Expr::Slice | Expr::CompField | Expr::Try => {
+          emit_fmt_postfix_base(base, sb, src, a, decls)
+        }
+      }
+    }
+  }
+}
+
+## A dot call or an expression-callee call in the broken spelling — the `Expr::Call` arm of
+## `emit_fmt_expr_core` with the break before the `.`. A separate function, like
+## `fmt_emit_arg_list_multi`, so the argument-0 read is not bound inside a nested `if` of a match arm.
+fmt_emit_chain_call := fn(cs : usize, cl : usize, nn : usize, ah : Option(ptr(mut Arg)), ind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
+  da0 := deref(arg_at(ah, "argument list ended early"))
+  r := da0.e
+  if fmt_call_is_ecallee(cs, nn, ah) {
+    fmt_emit_chain_recv(r, ind, sb, src, a, decls)
+  } else {
+    match fmt_chain_base(r, src) {
+      Some(rb) => { fmt_emit_chain_broken(r, ind, sb, src, a, decls, 0) }
+      None => { fmt_emit_dot_recv(r, ind, sb, src, a, decls) }
+    }
+    fmt_chain_newline(sb, ind)
+    push_str(sb, ".")
+    push_str(sb, str_at((src + cs), cl))
+  }
+  fmt_emit_arg_list(da0.next, "(", ")", sb, src, a, decls, reserve)
+}
+
+## The receiver of a dot call, grouped as the single-line `Expr::Call` arm groups it: a `Bin` or an
+## `Unchecked` receiver keeps its parens, since `.` binds tighter than either. A local `E.V(…)` receiver
+## is itself the chain's first link.
+fmt_emit_dot_recv := fn(r : ptr(Expr), ind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  if fmt_chain_is_dot(r, src) {
+    fmt_emit_chain_broken(r, ind, sb, src, a, decls, 0)
+  } else {
+    mut wrap := fmt_expr_prec(r) < 100
+    if fmt_is_unchecked(r) { wrap = true }
+    if wrap { push_str(sb, "(") }
+    emit_fmt_base(r, sb, src, a, decls)
+    if wrap { push_str(sb, ")") }
+  }
+}
+
+## `E.V` / `E.V(p0, …)`, a local enum construction — its single-line form, or, with `brk` Some, broken
+## before the `.V` at that many columns as the first link of a member chain.
+fmt_emit_enumlit := fn(es : usize, el : usize, vs : usize, vl : usize, ph : Option(ptr(mut Arg)), brk : Option(usize), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
+  ## `E.V` construction (DOT — vs patterns' `::`); a payloaded variant appends `(p0, …)`.
+  push_str(sb, str_at((src + es), el))
+  ## A GENERIC INSTANCE head `Tri(A, B, C).First(a)` (Types §9.2) keeps only the BASE name span, so
+  ## the type-argument group was dropped and `Tri.First(a)` no longer named a type. Recover it
+  ## verbatim: the only thing that can directly follow an enum-name span here is that group — a
+  ## payload `(…)` comes after the `.V`, never after `E`.
+  if bytes(str_at((src + es + el), 1))[0] == 40 {                                  ## '('
+    gl := skip_balanced_group(src, es + el)
+    if gl != 0 { push_str(sb, str_at((src + es + el), gl - (es + el))) }
+  }
+  match brk {
+    Some(bi) => { fmt_chain_newline(sb, bi) }
+    None => {}
+  }
+  push_str(sb, ".")
+  push_str(sb, str_at((src + vs), vl))
+  ## §4.3.3 — an enum CONSTRUCTOR's payload wraps by the same rule as a call's argument list.
+  if arg_any(ph) { fmt_emit_arg_list(ph, "(", ")", sb, src, a, decls, reserve) }
 }
 
 ## Pretty-print an expression in canonical form. Fail-loud on a form outside the v1 core.
@@ -1685,20 +1936,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       }
     }
     Expr::EnumLit(es, el, vs, vl, np, ph) => {
-      ## `E.V` construction (DOT — vs patterns' `::`); a payloaded variant appends `(p0, …)`.
-      push_str(sb, str_at((src + es), el))
-      ## A GENERIC INSTANCE head `Tri(A, B, C).First(a)` (Types §9.2) keeps only the BASE name span, so
-      ## the type-argument group was dropped and `Tri.First(a)` no longer named a type. Recover it
-      ## verbatim: the only thing that can directly follow an enum-name span here is that group — a
-      ## payload `(…)` comes after the `.V`, never after `E`.
-      if bytes(str_at((src + es + el), 1))[0] == 40 {                                  ## '('
-        gl := skip_balanced_group(src, es + el)
-        if gl != 0 { push_str(sb, str_at((src + es + el), gl - (es + el))) }
-      }
-      push_str(sb, ".")
-      push_str(sb, str_at((src + vs), vl))
-      ## §4.3.3 — an enum CONSTRUCTOR's payload wraps by the same rule as a call's argument list.
-      if ph != 0 { fmt_emit_arg_list(ph, "(", ")", sb, src, a, decls, reserve) }
+      fmt_emit_enumlit(es, el, vs, vl, ph, Option(usize).None, sb, src, a, decls, reserve)
     }
     Expr::Match(scrut, arms_head) => {
       mm := sb.len
