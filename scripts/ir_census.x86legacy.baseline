@@ -52,7 +52,7 @@
 # `*_struct_all_word_scalar` helpers that x86 emits through `emit_fn`; #2053 (`1e3453ed`) took corpus
 # from 2278 to 2275. `refused` was 921 there; #1573 adds its two ill-formed fixtures, so 923, as each
 # refusal above says why.
-src=1774
-lib=983
-corpus=2286
+src=1761
+lib=982
+corpus=2282
 refused=927
