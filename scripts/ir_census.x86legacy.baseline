@@ -19,6 +19,18 @@
 # fixtures: 923 + 4 = 927. lib and corpus did not move there.
 # The ceilings below are raised to those measured numbers, exactly.
 #
+# #1988 (TOOL-29) raises src and corpus by exactly what it adds, measured on omen with the head
+# Stage1 (`alatyr build`, fd 96 rows) on main `8303e750` (src=1761 lib=982 corpus=2282 refused=927):
+# src 1761 -> 1762, corpus 2282 -> 2285; lib and refused do not move.
+#   src +1: `fmt::fmt_emit_call_args`, the forwarder through which the member-chain renderer reaches
+#     `fmt_emit_arg_list`: that function takes eight parameters, and the x86 selector refuses a call
+#     with more than six arguments (`src/lower/isel.al`: the legacy stack-argument layout is not
+#     modelled). The fourteen other new functions are IR-selected; the renderer reads its indent
+#     from the buffer so that each stays at six parameters.
+#   corpus +3: test/fmt_wrap_member_chain.al — `bump` takes a `fn` value, and `main` passes it the
+#     lambda (`fmt_wrap_member_chain::` at 13:19) that is the always multi-line link TOOL-29 names;
+#     the IR builder builds none of the three (NotYet, `unbuilt`), as for every corpus `fn` value.
+#
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
@@ -52,7 +64,7 @@
 # `*_struct_all_word_scalar` helpers that x86 emits through `emit_fn`; #2053 (`1e3453ed`) took corpus
 # from 2278 to 2275. `refused` was 921 there; #1573 adds its two ill-formed fixtures, so 923, as each
 # refusal above says why.
-src=1761
+src=1762
 lib=982
-corpus=2282
+corpus=2285
 refused=927
