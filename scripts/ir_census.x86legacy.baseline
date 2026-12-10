@@ -19,6 +19,21 @@
 # fixtures: 923 + 4 = 927. lib and corpus did not move there.
 # The ceilings below are raised to those measured numbers, exactly.
 #
+# #1979 (MEM-15) raises src, corpus and refused by exactly what it adds, measured on omen with the
+# head Stage1's self-build (`alatyr build package.al`, fd 96 rows) against the base's, and by GitHub
+# gate run 48564107168 (part ir) on `b31c0b66`: src 1774 -> 1776, corpus +1, refused +1.
+#   src +2: `sema::sema_amb_enter` and `sema::sema_amb_leave` save and restore the `alloc::with`
+#     ambient in the module globals `SEMA_AMB_E` / `SEMA_AMB_TY`, typed `Option(ptr(Expr))` and
+#     `Option(ptr(Decl))` (strict form 1). The IR builder refuses a store to such a global,
+#     `NotYet(assign: module binding with no one-word scalar cell the builder stores)`; that store is
+#     #1961 (and the read half #1960). The six other new functions of the change are IR-selected.
+#   corpus +1: test/issue1979_ambient_type_controls.al — its `main` calls `std::os::arena(…)`, whose
+#     generic-enum result the builder cannot lay out (`std__os::arena` is itself NotYet(signature:
+#     generic enum instance result…)), so `main` is NotYet(expr Call) and goes to legacy, as every
+#     corpus `main` that opens an OS arena does today.
+#   refused +1: test/issue1979_reject_ambient_type.al — `## expect: reject "the ambient allocator
+#     supplies" "at line 14"`, ill-formed by Functions §5.5; refusing it is the right verdict.
+#
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
@@ -52,7 +67,7 @@
 # `*_struct_all_word_scalar` helpers that x86 emits through `emit_fn`; #2053 (`1e3453ed`) took corpus
 # from 2278 to 2275. `refused` was 921 there; #1573 adds its two ill-formed fixtures, so 923, as each
 # refusal above says why.
-src=1774
+src=1776
 lib=983
-corpus=2286
-refused=927
+corpus=2287
+refused=928

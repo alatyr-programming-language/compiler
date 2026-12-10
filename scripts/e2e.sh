@@ -12502,6 +12502,11 @@ check_build_located ambient_alloc_into_struct 40 "check: invalid"
 ## refusal on the parent; each is now refused by the parser, located at the parameter.
 check_build_located issue1573_mut_param 7 "a parameter takes no"
 check_build_located issue1573_mut_param_in 5 "a parameter takes no"
+## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
+## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
+## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
+check_build_located issue1979_reject_ambient_type 14 "the ambient allocator supplies"
+run issue1979_ambient_type_controls 42
 run ambient_alloc_attr 42
 run ambient_alloc_scalar 42
 run ambient_alloc_deref_field 42
