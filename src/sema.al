@@ -294,7 +294,7 @@ sema_unslotted_ctor_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)
       ## name: no `(`.
       mut k := es + el
       while _sws1(src, k) { k += 1 }
-      if el != 0 and not ast::span_is_synthetic(es) and str_at((src + k), 1) != "(" and sema_type_fn_named(decls, src, es, el) {
+      if el != 0 and not ast::span_is_synthetic(es) and str_at((src + k), 1) != "(" and sema_ctor_type_is_fn(decls, src, es, el) {
         match ph {
           Some(_g) => {}
           None => { r = unslotted_ctor_err(es, el) }
@@ -307,6 +307,18 @@ sema_unslotted_ctor_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)
       | Expr::Bitcast | Expr::Loop => {}
   }
   r
+}
+## #1981 — is the constructor type `[s, s+n)` a TYPE FUNCTION, judged on the declaration the name
+## resolves to from the module that writes it (#762, `type_decl_index`), not on any declaration of
+## that name: a program's own non-generic `Entry := enum { A, B }` beside the library's generic
+## `alloc::hashmap::Entry` is a plain enum, and `x := Entry.A` is well-formed. When no struct or enum
+## declaration resolves, the generic one `sema_type_fn_named` found is the only candidate.
+sema_ctor_type_is_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if not sema_type_fn_named(decls, src, s, n) { return false }
+  ti := type_decl_index(decls, rt::vec_len(deref(decls)), src, s, n)
+  if ti == 0 { return true }
+  d := deref(decl_get(decls, ti - 1))
+  d.is_generic and d.is_fn == false
 }
 ## Issue #693 / Types §6.2 + §9.4 — a FIELD ACCESS whose OWNER is an ENUM VALUE. An enum value is a
 ## discriminant plus the payload of ONE variant; it has no field table at all, so `v.a` names nothing,

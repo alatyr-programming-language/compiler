@@ -12269,6 +12269,9 @@ check_build_located issue1981_reject_inferred_none 8 "takes its type arguments f
 check_build_located issue1981_reject_operand_none 9 "takes its type arguments from the slot"
 check_build_located issue1981_reject_overload_none 10 "takes its type arguments from the slot"
 run issue1981_slot_controls 42
+## A program's own non-generic `Entry` beside the library's generic `alloc::hashmap::Entry` is no type
+## function: the name resolves in the writing module (review of #2068).
+run issue1981_local_enum_named_like_generic 42
 ## #1396 — an `if` operand the routing does not classify (first branch a local) is refused, located.
 build_reject_has issue1396_branch_operand_reject "operand with a multi-word struct/enum value is not yet supported"
 run comptime_enum_eq 42
