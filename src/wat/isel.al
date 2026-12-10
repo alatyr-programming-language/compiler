@@ -815,7 +815,9 @@ sw_fn := fn(in out sb : rt::StrBuf, x : SwX, d : Decl, in out a : rt::Arena) -> 
   ## is proved against x86_64's legacy layout only (`ir::fn_agg_field`).
   ## #1962: a scalar `out` / `in out` parameter is the caller's address in the IR, while the legacy wasm
   ## caller passes its value and has no scalar place to pass (#1692): such a function stays legacy here.
-  if ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_agg_field(x.f) or ir::fn_place_scalar(x.f) { return false }
+  ## #2000: a BYTE-tier struct parameter received as the caller's §6.1 image: this emitter's legacy
+  ## callers do not always pass that image (`ir::fn_byte_param`).
+  if ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_agg_field(x.f) or ir::fn_place_scalar(x.f) or ir::fn_byte_param(x.f) { return false }
   ## #1813: the builder builds a struct result of more than eight words; how legacy wasm returns one is
   ## not measured yet, so such a function, and every call to one (`sw_agg_res`), stays legacy here.
   if ir::fn_ret_words(x.f) > 8 { return false }
