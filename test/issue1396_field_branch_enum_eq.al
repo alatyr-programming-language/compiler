@@ -74,8 +74,8 @@ main := fn() -> u64 {
   ## an `Option(u64)` field
   if not (h.o == Option.Some(3)) { return 31 }
   if h.o == Option.Some(4) { return 32 }
-  if h.o == Option.None { return 33 }
-  if not (g.o == Option.None) { return 34 }
+  if h.o == Option(u64).None { return 33 }
+  if not (g.o == Option(u64).None) { return 34 }
   ## a by-reference param base, a `deref(p)` base
   if byref(h) != 0 { return 35 }
   if viaptr(ptr(h)) != 0 { return 36 }
