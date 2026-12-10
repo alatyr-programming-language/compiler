@@ -77,6 +77,24 @@ No single check is sufficient:
   merge plus maintainer oracle commit must pass the complete gate before publish.
 - The full gate covers fixpoint, e2e, corpus, formatter, duplicate-decision, wildcard-arm, strict-form,
   seed-form, invariant, and cross-target checks; an individual green check is never sufficient.
+- The gate has three verdicts (#2043): `*** FULL GATE: GREEN …`, `*** FULL GATE: FAILURES ***`, and
+  `*** FULL GATE: RESEED OWED …`. The third is printed exactly when every stage is green but FIXPOINT,
+  and FIXPOINT found `seed != Stage1` with `Stage1 == Stage2`: `scripts/fixpoint.sh` prints
+  `fixpoint: RESEED OWED — …`, and `scripts/full.sh` re-decides it from the three GAS files of the same
+  run (non-empty, written by this run, Stage1 and Stage2 equal, the seed apart). Stage1 != Stage2
+  (`fixpoint: DIVERGED`), an empty Stage1 emission, a mid-promotion run, or any other red stage or part
+  is FAILURES. Why: over 2026-11-30..12-07, 41 of 96 gate.yml runs failed, and the largest class, 16
+  of the 40 whose jobs could be read, had the fixpoint part as their only red part; every lane and the
+  integrator told that apart from a real red by reading part logs by hand.
+  RESEED OWED is not GREEN and never lands as it is: `full.sh` and `full_parts.sh --aggregate` exit 3,
+  the text holds no `FULL GATE: GREEN`, `land.sh` refuses any non-zero gate, and the queue holds it red
+  (bisected, as its FAILURES was). The promotion is the integrator's, and the promoted tree's own gate
+  must say GREEN. On a `gate/**` run it concludes `success` with a warning annotation: a run's colour
+  is not a verdict, and a red colour on every head that changes the compiler's emission told nobody
+  anything; the queue reads the line, not the colour.
+- Superseded runs: `concurrency: gate-${{ github.ref }}` cancels a run when the same `gate/**` branch is
+  pushed again. Runs of different branches that share a prefix are left alone: a lane gates two heads on
+  purpose, and the queue's stacks share a prefix, so a prefix does not prove one run replaces another.
 - The docs-only gate is available only when
   `.agents/skills/alatyr-lane/classify_docs_only.sh <base> <head>` accepts the complete committed range
   and both worker and integrator independently inspect every hunk. Its allowlist is regular,

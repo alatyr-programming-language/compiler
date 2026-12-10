@@ -17,6 +17,11 @@
 # part's. Each part prints `--- full part <part>: …`, which is not a gate verdict and contains no
 # `*** FULL GATE`.
 #
+# RESEED OWED (#2043). When every part is green but FIXPOINT, and FIXPOINT found exactly a stale seed
+# (seed != Stage1, Stage1 == Stage2), the verdict is `*** FULL GATE: RESEED OWED …` and the run
+# concludes `success` with a warning annotation: the colour is not a verdict, and this keeps it telling
+# "a promotion is owed" from "something to fix". It is never GREEN and never landable as it is.
+#
 # Artifacts, for every run including a red one:
 #   gate-<sha>          gate.log: every part's full.sh output in table order, then the aggregate
 #                       verdict (its last `*** FULL GATE` line), plus the corpus part's manifest files
@@ -79,12 +84,20 @@ jobs:
           # 12-core gate machine) past 10 s on both attempts, so the ceiling is scaled here — it still
           # kills a genuine hang, 60 s later.
           ALATYR_E2E_RUNTIME_TIMEOUT: 60s
+        # Exit 3 is the fixpoint part's RESEED OWED (#2043): the part ran to its verdict, which the
+        # verdict job reads from the log; the job's colour is not a verdict (AGENTS.md), so it stays green.
         run: |
           ulimit -c 0
           set -o pipefail
           mkdir -p parts
+          rc=0
           { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
-            nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log"
+            nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log" || rc=$?
+          if [ "$rc" = 3 ] && grep -qx -- "--- full part $ALATYR_FULL_PART: RESEED OWED ---" "parts/$ALATYR_FULL_PART.log"; then
+            echo "::warning title=RESEED OWED::part $ALATYR_FULL_PART: seed != Stage1, Stage1 == Stage2; the verdict job decides the gate"
+            rc=0
+          fi
+          exit "$rc"
 
       - name: Explain the corpus manifest
         if: always() && matrix.part == 'corpus'
@@ -139,6 +152,14 @@ jobs:
           cat verdict.txt
           cat verdict.txt >> gate.log
           grep -E '^\*\*\*' verdict.txt >> "$GITHUB_STEP_SUMMARY" || true
+          # RESEED OWED (#2043, rc 3): every part green but FIXPOINT, which found exactly a stale seed.
+          # The run concludes `success` with a warning annotation, so the colour separates "a promotion
+          # is owed" from "something to fix"; landing never reads the colour (queue.sh takes GREEN only
+          # from the `*** FULL GATE: GREEN` line, and its RESEED OWED line is red there, as before).
+          if [ "$rc" = 3 ] && grep -q '^\*\*\* FULL GATE: RESEED OWED' verdict.txt; then
+            echo "::warning title=RESEED OWED::$(grep -m1 '^\*\*\* FULL GATE' verdict.txt) — not landable until the integrator promotes the seed"
+            rc=0
+          fi
           exit "$rc"
 
       - uses: actions/upload-artifact@v4

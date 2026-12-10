@@ -87,6 +87,62 @@ EOF
   echo "ok   full gate self-test: the red-gate stage summary skips dump-failed=/verify-failed= counters (#1491)"
 }
 
+## RESEED OWED (#2043). The most common red was FIXPOINT alone with `seed != Stage1` and `Stage1 ==
+## Stage2`: the committed seed is stale against src/, which only the integrator's promotion answers, and
+## every lane and the integrator read logs by hand to tell it from a real red (41 of 96 gate.yml runs
+## failed over 2026-11-30..12-07; in 16 of the 40 readable ones the fixpoint part was the only red
+## part). So it has its own verdict, `*** FULL GATE: RESEED OWED …`, exactly when that is the ONLY red:
+## any other red stage, a Stage1 != Stage2 disagreement or an empty Stage1 emission stays FAILURES. The
+## verdict never contains `FULL GATE: GREEN`, and the gate exits 3, so every reader that lands on GREEN
+## (queue.sh, land.sh) still refuses it until a promotion.
+##
+## full_fp_reseed_owed RC LOG SEED-GAS GAS1 GAS2 EPOCH -> 0 when this run's FIXPOINT is that case. It does
+## not take fixpoint.sh's word alone: the line must be there, and the three GAS files THIS run wrote must
+## say the same (Stage1 == Stage2, non-empty, the seed apart).
+full_fp_reseed_owed() {
+  local m
+  [ "$1" = 4 ] || return 1
+  [ "$(grep -c '^fixpoint: RESEED OWED — seed != Stage1, Stage1 == Stage2 (' "$2" 2>/dev/null)" = 1 ] || return 1
+  grep -qE '^(fixpoint: DIVERGED|mid-promotion:|FAIL)' "$2" 2>/dev/null && return 1
+  [ -s "$4" ] && [ -s "$5" ] && [ -f "$3" ] || return 1
+  for m in "$3" "$4" "$5"; do
+    [ "$(stat -c %Y "$m" 2>/dev/null || stat -f %m "$m")" -ge "$6" ] || return 1
+  done
+  cmp -s "$4" "$5" && ! cmp -s "$3" "$4"
+}
+## full_verdict_kind FAIL RESEED-OWED -> GREEN, RESEED-OWED or FAILURES: any other red wins (#2043)
+full_verdict_kind() {
+  if [ "$1" != 0 ]; then echo FAILURES; elif [ "$2" = 1 ]; then echo RESEED-OWED; else echo GREEN; fi
+}
+_full_reseed_owed_self_test() {
+  local d e rc=0 n=0 got
+  d="$(mktemp -d)"; e=$(( $(date +%s) - 5 ))
+  ck() { n=$((n + 1)); [ "$2" = "$3" ] || { echo "FAIL full gate self-test: $1: got $2, want $3" >&2; rc=1; }; }
+  plant() { # seed gas1 gas2 log-line...
+    printf '%s' "$1" > "$d/s"; printf '%s' "$2" > "$d/1"; printf '%s' "$3" > "$d/2"; shift 3
+    { echo "DIFFER: seed=1 gas1=1 gas2=1"; printf '%s\n' "$@"; } > "$d/log"; }
+  owed() { full_fp_reseed_owed "${1:-4}" "$d/log" "$d/s" "$d/1" "$d/2" "${2:-$e}"; echo $?; }
+  L='fixpoint: RESEED OWED — seed != Stage1, Stage1 == Stage2 (1 lines)'
+  plant 'a' 'b' 'b' "$L";                   ck "control: seed != Stage1 == Stage2 is RESEED OWED" "$(owed)" 0
+  plant 'a' 'b' 'c' "$L";                   ck "plant: Stage1 != Stage2 (gas1 != gas2) is not RESEED OWED, whatever the log says" "$(owed)" 1
+  plant 'a' 'b' 'c' 'fixpoint: DIVERGED — x'; ck "plant: a DIVERGED fixpoint is not RESEED OWED" "$(owed)" 1
+  plant 'a' '' '' "$L";                     ck "plant: an empty Stage1 emission is not RESEED OWED" "$(owed)" 1
+  plant 'b' 'b' 'b' "$L";                   ck "plant: seed == Stage1 is not RESEED OWED (it would have been green)" "$(owed)" 1
+  plant 'a' 'b' 'b';                        ck "plant: no RESEED OWED line from fixpoint.sh is not RESEED OWED" "$(owed)" 1
+  plant 'a' 'b' 'b' "$L" "$L";              ck "plant: two RESEED OWED lines are not RESEED OWED" "$(owed)" 1
+  plant 'a' 'b' 'b' "$L" 'mid-promotion: x'; ck "plant: a mid-promotion run is not RESEED OWED" "$(owed)" 1
+  plant 'a' 'b' 'b' "$L" 'FAIL: x';         ck "plant: a FAIL line in the fixpoint log is not RESEED OWED" "$(owed)" 1
+  plant 'a' 'b' 'b' "$L";                   ck "plant: fixpoint.sh rc 2 (a build failed) is not RESEED OWED" "$(owed 2)" 1
+  plant 'a' 'b' 'b' "$L";                   ck "plant: GAS older than this run is not RESEED OWED" "$(owed 4 $((e + 3600)))" 1
+  ck "control: nothing red is GREEN" "$(full_verdict_kind 0 0)" GREEN
+  ck "control: RESEED OWED alone is RESEED-OWED" "$(full_verdict_kind 0 1)" RESEED-OWED
+  ck "plant: RESEED OWED beside any other red stage is FAILURES" "$(full_verdict_kind 1 1)" FAILURES
+  ck "plant: a red stage without it is FAILURES" "$(full_verdict_kind 1 0)" FAILURES
+  rm -rf "$d"
+  [ "$rc" = 0 ] && echo "ok   full gate self-test: RESEED OWED only for seed != Stage1 == Stage2 and nothing else red ($n checks, #2043)"
+  return "$rc"
+}
+
 ## PARTS (#1568). The stages fall into parts that share nothing but the compiler under test (Stage1
 ## built by the seed, which each part without E2E rebuilds for itself, as E2E does for the serial run),
 ## so `.github/workflows/gate.yml` runs them as parallel jobs, each on its own runner, and the
@@ -191,12 +247,15 @@ full_part_verdict() {
   for v in ce_cover sp_cover wa_cover cf_cover sf_cover cm_cover fc_line ig_line sfr_cover irv_cover st_cover ird_cover pg_cover cmx_cover pl_cover; do
     n="${!v:-}"; [ -n "$n" ] && printf 'full part cover: %s %s\n' "${v%_*}" "$n"
   done
-  if [ "$fail" != 0 ]; then
-    echo "--- full part $FULL_PART: FAILURES ---"
-    full_failed_stages
-  else
-    echo "--- full part $FULL_PART: GREEN ---"
-  fi
+  case "$(full_verdict_kind "$fail" "$full_reseed_owed")" in
+    FAILURES) echo "--- full part $FULL_PART: FAILURES ---"; full_failed_stages ;;
+    RESEED-OWED)
+      # The aggregate reads both lines (scripts/full_parts.sh): only the part that ran FIXPOINT may
+      # say it, with no red stage (#2043). Exit 3, like the serial verdict: not GREEN.
+      echo "full part: $FULL_PART reseed=owed"
+      echo "--- full part $FULL_PART: RESEED OWED ---"; exit 3 ;;
+    *) echo "--- full part $FULL_PART: GREEN ---" ;;
+  esac
   exit "$fail"
 }
 
@@ -211,6 +270,7 @@ if [ "${1:-}" = "--self-test" ]; then
   _full_gate_filter_self_test_rc=$?
   [ "$_full_gate_filter_self_test_rc" = 0 ] || exit "$_full_gate_filter_self_test_rc"
   _full_stage_summary_self_test || exit 1
+  _full_reseed_owed_self_test || exit 1
   # The INPUT-SET decider's gate-of-the-gate (issue #645). It belongs here, with the gate's other
   # self-tests, for the reason that issue records: on a healthy tree the enumeration check never
   # reaches its own failure verdict, so a neutered decider would go on printing a green line for
@@ -336,6 +396,7 @@ if [ "${1:-}" = "--force-sweeps" ]; then SWEEP_ARGS+=(--force); shift; fi
 [ -n "${1:-}" ] && SWEEP_ARGS+=("$1")
 
 fail=0
+full_reseed_owed=0   # FIXPOINT's one promotable red (#2043); read only by the verdicts, never as `fail`
 
 # Logs live in this checkout's own target/, never a fixed /tmp path: every worktree runs this script, and a
 # shared path means two lanes silently overwrite each other's evidence (and then read the other's).
@@ -476,8 +537,18 @@ fi
 if full_part_runs fixpoint; then
 echo "### FIXPOINT ###"
 bash scripts/fixpoint.sh > "$FP_LOG" 2>&1
-grep -iE "TOOL-1 FIXPOINT|FAIL" "$FP_LOG"
-grep -q "TOOL-1 FIXPOINT: seed == Stage1 == Stage2" "$FP_LOG" || { echo "  (fixpoint NOT green — a reseed change needs the 3-stage check; see \"Reproducibility\" in AGENTS.md and docs/rationale/reproducibility.md)"; fail=1; }
+fp_rc=$?
+grep -iE "TOOL-1 FIXPOINT|FAIL|^fixpoint: (RESEED OWED|DIVERGED)" "$FP_LOG"
+if grep -q "TOOL-1 FIXPOINT: seed == Stage1 == Stage2" "$FP_LOG"; then :
+elif full_fp_reseed_owed "$fp_rc" "$FP_LOG" target/gas_seed.s target/gas1.s target/gas2.s "$gate_started_epoch"; then
+  # Not `fail`: the one red a promotion answers (#2043). The verdict says RESEED OWED only when no
+  # other stage is red; it is never GREEN and never landable as it is.
+  full_reseed_owed=1
+  echo "  (fixpoint: RESEED OWED — the committed seed is stale against src/ and Stage1 == Stage2 in this run's"
+  echo "   GAS; the integrator promotes, see \"Reproducibility\" in AGENTS.md. Not a green fixpoint.)"
+else
+  echo "  (fixpoint NOT green — a reseed change needs the 3-stage check; see \"Reproducibility\" in AGENTS.md and docs/rationale/reproducibility.md)"; fail=1
+fi
 fi
 
 # The whole-program MODULE invariants over the compiler's OWN assembly (callee_module_check.sh,
@@ -1169,9 +1240,20 @@ fi
 
 [ -z "$FULL_PART" ] || full_part_verdict  # a part prints its own verdict and exits (#1568)
 
-if [ "$fail" != 0 ]; then
+full_verdict="$(full_verdict_kind "$fail" "$full_reseed_owed")"
+if [ "$full_verdict" = FAILURES ]; then
   echo "*** FULL GATE: FAILURES ***"
+  [ "$full_reseed_owed" = 1 ] && echo "  (FIXPOINT also found the seed stale with Stage1 == Stage2: a reseed is owed too, once the rest is fixed)"
   full_failed_stages
+elif [ "$full_verdict" = RESEED-OWED ]; then
+  # #2043: every stage green but FIXPOINT, and FIXPOINT found exactly a stale seed. Not GREEN, rc 3.
+  if [ "$sw_status" = "RAN" ]; then echo "*** FULL GATE: RESEED OWED (sweeps RAN) ***"
+  else echo "*** FULL GATE: RESEED OWED — and the SWEEPS DID NOT RUN (sweeps STATUS=$sw_status) ***"; fi
+  echo "    Every stage is green except FIXPOINT, which found seed != Stage1 and Stage1 == Stage2"
+  echo "    ($(grep -m1 '^fixpoint: RESEED OWED' "$FP_LOG" | sed 's/^fixpoint: RESEED OWED — //')). NOT LANDABLE"
+  echo "    as it is: the integrator promotes the seed (AGENTS.md \"Reproducibility\"), and the promoted"
+  echo "    tree's own gate must say GREEN. A lane says \"reseed owed\" in its PR and stops."
+  fail=3
 elif [ "$sw_status" = "RAN" ]; then
   echo "*** FULL GATE: GREEN (sweeps RAN) ***"
   echo "    corpus enum:     $ce_cover"

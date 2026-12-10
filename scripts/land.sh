@@ -2325,7 +2325,10 @@ git diff --exit-code --quiet -- scripts/corpus.manifest scripts/idiom.baseline s
 [ "$post_fail" = 0 ] && echo "  the gated tree is exactly $M"
 
 # --- PHASE 6 — the verdict, and then STOP ---------------------------------------------------------
+## rc 3 is `*** FULL GATE: RESEED OWED` (#2043): not landable either. The promotion is the integrator's
+## (alatyr-integrate §3), and the promoted tree's own gate must say GREEN.
 if [ "$gate_rc" != 0 ] || [ "$post_fail" != 0 ]; then
+  [ "$gate_rc" = 3 ] && echo "  the gate says RESEED OWED: promote the seed on this merge (alatyr-integrate), then gate the promoted tree"
   verdict "NOT LANDABLE — gate rc $gate_rc, post-gate assertions $([ "$post_fail" = 0 ] && echo ok || echo FAILED)"
   echo "The merge commit $M is left in place, detached, for inspection. \`git switch main\` to leave it."
   exit 1
