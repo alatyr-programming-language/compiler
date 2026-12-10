@@ -9462,16 +9462,20 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   if not A64_TEST_MODE {
     push_str(sb, ".text\n.global _start\n_start:\n  bl ")
     mut entry_found := false
+    mut entry_void := false
     mut ei : usize = 0
     while ei < cnt {
       d := deref(decl_get(decls, ei))
       if not entry_found and d.kind == 1 and d.name_len == 4 and str_at((src + d.name_start), d.name_len) == "main" and extern_symbol(src, d.name_start, d.name_len).n == 0 {
         a64_emit_fn_label(sb, src, d)
         entry_found = true
+        entry_void = d.ret_tl == 0
       }
       ei += 1
     }
     if not entry_found { push_str(sb, "main") }
+    ## ABI appendix §3.3: exit with the body's result, `0` when it has none (#1983).
+    if entry_void { push_str(sb, "\n  mov x0, #0") }
     push_str(sb, "\n  mov x8, #93\n  svc #0\n")
   }
   ## GENERICS (§8 mono): instances are RECORDED DURING EMIT — every generic CALL site (`emit_a64_expr`)

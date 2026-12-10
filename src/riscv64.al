@@ -8454,8 +8454,20 @@ pub emit_rv_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : pt
   ## dereferences garbage and segfaults (module_const's HEIGHT read). The `.option norelax` around the
   ## gp-load is mandatory — otherwise the linker relaxes the gp setup itself into nonsense.
   if RV_TEST_MODE { rv_emit_test_runner(decls, sb, src, a) }
-  if not RV_TEST_MODE { push_str(sb, ".text\n.global _start\n_start:\n.option push\n.option norelax\n  la gp, __global_pointer$\n.option pop\n  call main\n  li a7, 93\n  ecall\n") }
   cnt := rt::vec_len(deref(decls))
+  if not RV_TEST_MODE {
+    push_str(sb, ".text\n.global _start\n_start:\n.option push\n.option norelax\n  la gp, __global_pointer$\n.option pop\n  call main\n")
+    ## ABI appendix §3.3: exit with the body's result, `0` when it has none (#1983).
+    mut entry_void := false
+    mut ei : usize = 0
+    while ei < cnt {
+      d := deref(decl_get(decls, ei))
+      if d.is_fn and str_at((src + d.name_start), d.name_len) == "main" { entry_void = d.ret_tl == 0 ; ei = cnt }
+      else { ei += 1 }
+    }
+    if entry_void { push_str(sb, "  li a0, 0\n") }
+    push_str(sb, "  li a7, 93\n  ecall\n")
+  }
   ## GENERICS (§8 mono): instances are RECORDED DURING EMIT — every generic CALL site (emit_rv_expr)
   ## resolves its type-arg and appends via rv_inst_add (dedup) into the fixed RV_INST_* arrays.
   ## Emitting the non-generic fns seeds the set; the mono loop below emits each instance, and an

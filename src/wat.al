@@ -8630,7 +8630,18 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
     mi = mi + 1
   }
   push_str(sb, "  (func $_start\n")
-  push_str(sb, "    (call $proc_exit (i32.wrap_i64 (call $main))))\n")
+  ## ABI appendix §3.3: exit with the body's result, `0` when it has none (#1983). A no-result `$main`
+  ## is emitted without `(result i64)`, so it is called as a statement and the status is the constant.
+  mut entry_void := false
+  mut ei : usize = 0
+  xcnt := rt::vec_len(deref(decls))
+  while ei < xcnt {
+    ed := deref(decl_get(decls, ei))
+    if ed.is_fn and str_at((src + ed.name_start), ed.name_len) == "main" { entry_void = ed.ret_tl == 0 ; ei = xcnt }
+    else { ei += 1 }
+  }
+  if entry_void { push_str(sb, "    (call $main)\n    (call $proc_exit (i32.const 0)))\n") }
+  else { push_str(sb, "    (call $proc_exit (i32.wrap_i64 (call $main))))\n") }
   push_str(sb, "  (export \"_start\" (func $_start))\n")
   ## $__itoa_s: the SIGNED twin of $__itoa (Stdlib appendix §2 — base-10, minimal digits, a leading
   ## `-` for a negative two's-complement value). Selected by the hole's static type in
