@@ -90,7 +90,9 @@
 # fall. Epic #1992 deletes `emit_fn` when all three reach 0. The count is observation only: no emitted
 # byte depends on the census channel (fd 96). The number of corpus programs x86_64 refuses is held the
 # same way (`refused`), so a program that stops emitting cannot pass for one whose functions moved to
-# the IR (#2013). The self-build and the test walk run in the background, beside the corpus passes.
+# the IR (#2013). A program whose `## expect:` states that refusal is counted apart, as the reported-only
+# `refused-expected` (#2072): refusing an ill-formed program is its correct verdict, not a lost program.
+# The self-build and the test walk run in the background, beside the corpus passes.
 #
 # ## Usage
 #
@@ -111,6 +113,8 @@
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 2
+# `expect_scan`: what a fixture states (#1126), read to tell an expected refusal from a lost program (#2072).
+. "$ROOT/scripts/fixture_oracle.sh"
 AL="${ALATYR:-$ROOT/target/debug/alatyr}"
 JOBS=8
 NREASONS=12
@@ -504,11 +508,15 @@ x86_report() {
     echo "$set=$nl" >> "$d/x86legacy.txt"
   done
   # The corpus programs x86_64 refused (`x86_corpus_walks`): held like a legacy count, so a program that
-  # stops emitting cannot lower `corpus` unseen.
-  local nref=0
+  # stops emitting cannot lower `corpus` unseen. A refusal its fixture states (#2072) is counted apart,
+  # as `refused-expected`: reported only, never a ceiling, and never written to the baseline.
+  local nref=0 nexp=0
   [ -f "$d/corpus.refused" ] && nref=$(wc -l < "$d/corpus.refused" | tr -d ' ')
-  printf '  refused  %9s programs x86_64 refused (their rows are not counted)\n' "$nref"
+  [ -f "$d/corpus.refused-expected" ] && nexp=$(wc -l < "$d/corpus.refused-expected" | tr -d ' ')
+  printf '  refused  %9s programs x86_64 refused with no stated refusal (their rows are not counted; held)\n' "$nref"
+  printf '  refused  %9s programs x86_64 refused as their `## expect:` states (refused-expected; reported only)\n' "$nexp"
   echo "refused=$nref" >> "$d/x86legacy.txt"
+  echo "refused-expected=$nexp" >> "$d/x86legacy.txt"
   # Generic coverage by instance: an instance is a row with type arguments; its template is the same
   # identity without them. A template is covered when every instance any walk emitted is IR-selected.
   awk -F'\t' '
@@ -544,6 +552,7 @@ x86legacy_ratchet() {
       *=*) ;; *) echo "x86 legacy ratchet: malformed baseline line '$line'" >&2; return 2 ;;
     esac
     key="${line%%=*}"; want="${line#*=}"
+    [ "$key" != refused-expected ] || { echo "x86 legacy ratchet: refused-expected is reported only (#2072) and holds no ceiling; remove it from the baseline" >&2; return 2; }
     case "$want" in ''|*[!0-9]*) echo "x86 legacy ratchet: malformed baseline line '$line'" >&2; return 2 ;; esac
     case "$key" in src|lib|corpus|refused) ;; *) echo "x86 legacy ratchet: unknown set '$key' in baseline" >&2; return 2 ;; esac
     case " $seen " in *" $key "*) echo "x86 legacy ratchet: $key named twice in baseline" >&2; return 2 ;; esac
@@ -665,10 +674,15 @@ x86_tests_check() {
 # signal (128 and above) is a broken walk, by name, in `<dir>/walks.bad`: a slow runner must not lower
 # the count. Any other exit is a refusal (a located diagnostic, or `panic`'s exit 1 after the first
 # rows): its rows are not counted and the program goes to `<dir>/corpus.refused`, which the gate holds
-# with a ceiling (#2013).
+# with a ceiling (#2013) — unless its fixture STATES that refusal (#2072): a program whose `## expect:`
+# for x86_64 (its `expect(x86_64)` line, else its unscoped one; `expect_scan`, the one reader) is
+# `reject` goes to `<dir>/corpus.refused-expected` instead, which is reported and holds no ceiling. A
+# correct refusal of an ill-formed program is not a program that stopped emitting. Paths are read
+# relative to <root> (default `$ROOT`); a missing or malformed directive is no statement, so the
+# program stays under the ceiling.
 x86_corpus_walks() {
-  local CL="$1" d="$2" f key n rc
-  : > "$d/walks.bad"; : > "$d/corpus.refused"
+  local CL="$1" d="$2" root="${3:-$ROOT}" f key n rc
+  : > "$d/walks.bad"; : > "$d/corpus.refused.all"; : > "$d/corpus.refused"; : > "$d/corpus.refused-expected"
   while read -r f; do
     key=$(printf '%s' "$f" | tr '/' '_')
     if [ ! -f "$W/s.x86_64.$key.n" ]; then echo "c.$key: no x86_64 run recorded" >> "$d/walks.bad"; continue; fi
@@ -678,9 +692,27 @@ x86_corpus_walks() {
       124) echo "c.$key: the x86_64 run timed out (rc=124); its rows are not counted" >> "$d/walks.bad" ;;
       ''|*[!0-9]*) echo "c.$key: no exit code recorded ('$rc')" >> "$d/walks.bad" ;;
       *) if [ "$rc" -ge 128 ]; then echo "c.$key: the x86_64 run died by a signal (rc=$rc); its rows are not counted" >> "$d/walks.bad"
-         else echo "$f" >> "$d/corpus.refused"; fi ;;
+         else echo "$f" >> "$d/corpus.refused.all"; fi ;;
     esac
   done < "$CL"
+  x86_refusals_stated "$d/corpus.refused.all" "$root" > "$d/refused.stated"
+  # FILENAME, not `NR == FNR`: with no stated refusal the first file is empty, and `NR == FNR` would
+  # read every refused program as a statement and count none of them.
+  awk 'FILENAME == S { st[$0] = 1; next } { print > ($0 in st ? E : U) }' S="$d/refused.stated" \
+    E="$d/corpus.refused-expected" U="$d/corpus.refused" "$d/refused.stated" "$d/corpus.refused.all"
+}
+
+# x86_refusals_stated <list> <root> — the paths of <list> (relative to <root>) whose fixture states a
+# refusal on x86_64: the `expect(x86_64)` directive when there is one, else the unscoped `expect`, read
+# by `expect_scan` (scripts/fixture_oracle.sh) in one awk process. A missing file states nothing.
+x86_refusals_stated() {
+  local list="$1" root="$2" f
+  local -a fs=()
+  ( cd "$root" || exit 2
+    while read -r f; do [ -f "$f" ] && fs+=("$f"); done < "$list"
+    [ "${#fs[@]}" = 0 ] || expect_scan "${fs[@]}" ) |
+    awk -F'\t' '$2 == "x86_64" { x[$1] = $3 } $2 == "*" { u[$1] = $3 }
+      END { for (f in u) if (!(f in x)) x[f] = u[f]; for (f in x) if (x[f] == "reject") print f }'
 }
 
 # x86_walks <corpus-list> — gather the three walks into `$W/x86/` (after `targets`): the corpus walks,
@@ -1020,7 +1052,7 @@ if [ "$SELFTEST" = 1 ]; then
   printf '%s\n' "$out" | grep -qE '^  lib/ +2 +0 +2  instance=1 unbuilt=1$' || c=1
   printf '%s\n' "$out" | grep -qE '^  corpus +7 +1 +6  instance=4 test=1 unbuilt=1$' || c=1
   printf '%s\n' "$out" | grep -qF 'generic instances: 5 emitted, 0 IR-selected; templates: 3, covered (every instance IR-selected) 0' || c=1
-  [ "$(tr '\n' ' ' < "$T/x86clean/x86legacy.txt")" = "src=2 lib=2 corpus=6 refused=0 " ] || c=1
+  [ "$(tr '\n' ' ' < "$T/x86clean/x86legacy.txt")" = "src=2 lib=2 corpus=6 refused=0 refused-expected=0 " ] || c=1
   [ "$c" = 0 ] || { printf '%s\n' "$out" | sed 's/^/     /'; cat "$T/x86clean/x86fn.bad" 2>/dev/null | sed 's/^/     bad: /'; }
   chk "$c" "x86 census self-test: per set and cause, a function once per set, legacy wins, lib/ resolved, package rows attributed, spaced names and <no source> placed"
   ## A broken channel is refused by name, never counted as fewer functions.
@@ -1118,36 +1150,76 @@ if [ "$SELFTEST" = 1 ]; then
   ## The corpus walks by exit code: 0 a walk (an absent channel is broken by x86_collect), 124 and a
   ## signal broken by name, any other exit a refusal held by the `refused` ceiling; a missing run broken.
   cw="$T/x86corpus"; rm -rf "$cw"; mkdir -p "$cw/x86"
-  printf '%s\n' test/a.al test/b.al test/c.al test/d.al test/e.al test/f.al test/g.al > "$cw/list"
+  printf '%s\n' test/a.al test/b.al test/c.al test/d.al test/e.al test/f.al test/g.al test/h.al test/i.al test/j.al test/k.al > "$cw/list"
+  ## #2072: what each refused program's fixture states, under a planted root. b states nothing; c states
+  ## `reject` (expected); h states `reject` unscoped but `run` for x86_64 (the scoped line wins: not
+  ## expected); i states `run 0` (a program that should run and is refused: held); j states `reject`
+  ## for x86_64 only (expected). A refused program whose file is absent states nothing.
+  mkdir -p "$cw/root/test"; m='main := fn() -> u64 { return 0 }'
+  printf '%s\n' "$m" > "$cw/root/test/b.al"
+  printf '%s\n' "$m" '## expect: reject "planted"' > "$cw/root/test/c.al"
+  printf '%s\n' "$m" '## expect: reject' '## expect(x86_64): run 0' > "$cw/root/test/h.al"
+  printf '%s\n' "$m" '## expect: run 0' > "$cw/root/test/i.al"
+  printf '%s\n' "$m" '## expect(x86_64): reject' > "$cw/root/test/j.al"
+  printf '1 2\n' > "$cw/s.x86_64.test_h.al.n"; printf '0 1\n' > "$cw/s.x86_64.test_i.al.n"; printf '0 1\n' > "$cw/s.x86_64.test_j.al.n"
+  printf '0 1\n' > "$cw/s.x86_64.test_k.al.n"
   printf '1 0\n' > "$cw/s.x86_64.test_a.al.n"; printf '%s\n' '#x86fn ir plain test/a.al:1:1 a::main' '#x86fn-end rows=1 lost=0 legacy=0 unpaired=0' > "$cw/s.x86_64.test_a.al.x86fn"
   printf '0 1\n' > "$cw/s.x86_64.test_b.al.n"; printf '%s\n' '#x86fn legacy unbuilt test/b.al:1:1 b::f' > "$cw/s.x86_64.test_b.al.x86fn"
   printf '0 40\n' > "$cw/s.x86_64.test_c.al.n"
   printf '0 124\n' > "$cw/s.x86_64.test_d.al.n"
   printf '0 139\n' > "$cw/s.x86_64.test_e.al.n"
   printf '0 0\n' > "$cw/s.x86_64.test_f.al.n"
-  ( W="$cw"; x86_corpus_walks "$cw/list" "$cw/x86" ); x86_collect "$cw/x86"; ( x86_report "$cw/x86" >/dev/null 2>&1 )
+  ( W="$cw"; x86_corpus_walks "$cw/list" "$cw/x86" "$cw/root" ); x86_collect "$cw/x86"; out="$(x86_report "$cw/x86" 2>&1)"
   c=0
-  [ "$(tr '\n' ' ' < "$cw/x86/corpus.refused")" = "test/b.al test/c.al " ] || c=1
+  [ "$(tr '\n' ' ' < "$cw/x86/corpus.refused")" = "test/b.al test/h.al test/i.al test/k.al " ] || c=1
+  [ "$(tr '\n' ' ' < "$cw/x86/corpus.refused-expected")" = "test/c.al test/j.al " ] || c=1
+  printf '%s\n' "$out" | grep -qE '^  refused +4 programs x86_64 refused with no stated refusal' || c=1
+  printf '%s\n' "$out" | grep -qE '^  refused +2 programs x86_64 refused as their `## expect:` states \(refused-expected; reported only\)' || c=1
   grep -q '^c.test_d.al: the x86_64 run timed out (rc=124); its rows are not counted$' "$cw/x86/x86fn.bad" || c=1
   grep -q '^c.test_e.al: the x86_64 run died by a signal (rc=139); its rows are not counted$' "$cw/x86/x86fn.bad" || c=1
   grep -q '^c.test_g.al: no x86_64 run recorded$' "$cw/x86/x86fn.bad" || c=1
   grep -q '^c.test_f.al: the channel is empty: ' "$cw/x86/x86fn.bad" || c=1
   [ "$(wc -l < "$cw/x86/x86fn.bad" | tr -d ' ')" = 4 ] || c=1
-  grep -qx 'refused=2' "$cw/x86/x86legacy.txt" || c=1
+  grep -qx 'refused=4' "$cw/x86/x86legacy.txt" || c=1; grep -qx 'refused-expected=2' "$cw/x86/x86legacy.txt" || c=1
   [ "$c" = 0 ] || sed 's/^/     bad: /' "$cw/x86/x86fn.bad"
-  chk "$c" "x86 census self-test: corpus walks by exit code — refusals counted, a timeout, a signal, a missing run and an empty channel broken by name"
+  chk "$c" "x86 census self-test: corpus walks by exit code — refusals counted, a timeout, a signal, a missing run and an empty channel broken by name; a refusal its fixture states counted apart (#2072)"
   ## A program that stops emitting raises `refused`, which the ceiling holds.
-  W="$cw/x86"; printf 'src=0\nlib=0\ncorpus=0\nrefused=1\n' > "$T/xbase_ref"; out="$(x86legacy_ratchet "$T/xbase_ref" 2>&1)"; rc=$?
-  c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'refuses MORE corpus programs than the ceiling: 1 -> 2' || c=1
+  W="$cw/x86"; printf 'src=0\nlib=0\ncorpus=0\nrefused=3\n' > "$T/xbase_ref"; out="$(x86legacy_ratchet "$T/xbase_ref" 2>&1)"; rc=$?
+  c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'refuses MORE corpus programs than the ceiling: 3 -> 4' || c=1
   chk "$c" "x86 legacy ratchet self-test: a PLANTED newly refused corpus program turns it red (rc=$rc)"
+  ## #2072, both ways. The two PLANTED refusals their fixtures state (c, j) do not move `refused`: a
+  ## ceiling at the four unstated ones holds, silently. A PLANTED program that should run (`expect: run`)
+  ## and is refused does move it: without i the ceiling is 3, and the plant turns it red (above).
+  printf 'src=0\nlib=0\ncorpus=0\nrefused=4\n' > "$T/xbase_refexp"; out="$(x86legacy_ratchet "$T/xbase_refexp" 2>&1)"; rc=$?
+  chk "$([ "$rc" = 0 ] && [ -z "$out" ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: PLANTED refusals that their fixtures state leave the refused ceiling held (rc=$rc)"
+  cw2="$T/x86corpus_run"; rm -rf "$cw2"; mkdir -p "$cw2/x86"; cp -R "$cw/root" "$cw2/root"; cp "$cw"/s.x86_64.* "$cw2/"
+  printf '%s\n' test/a.al test/b.al test/c.al test/h.al test/j.al test/k.al > "$cw2/list"
+  ( W="$cw2"; x86_corpus_walks "$cw2/list" "$cw2/x86" "$cw2/root" ); ( x86_report "$cw2/x86" >/dev/null 2>&1 )
+  W="$cw2/x86"; out="$(x86legacy_ratchet "$T/xbase_ref" 2>&1)"; rc0=$?
+  W="$cw/x86"; out="$(x86legacy_ratchet "$T/xbase_ref" 2>&1)"; rc=$?
+  c=0; [ "$rc0" = 0 ] || c=1; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'ceiling: 3 -> 4' || c=1
+  chk "$c" "x86 legacy ratchet self-test: a PLANTED refused program whose fixture expects a run raises refused (without it rc=$rc0, with it rc=$rc)"
+  ## No refused program states a refusal: every one stays counted (an empty statement list is not
+  ## "all of them stated").
+  cw3="$T/x86corpus_none"; rm -rf "$cw3"; mkdir -p "$cw3/x86"; cp -R "$cw/root" "$cw3/root"; cp "$cw"/s.x86_64.* "$cw3/"
+  printf '%s\n' test/a.al test/b.al test/i.al test/k.al > "$cw3/list"
+  ( W="$cw3"; x86_corpus_walks "$cw3/list" "$cw3/x86" "$cw3/root" ); ( x86_report "$cw3/x86" >/dev/null 2>&1 )
+  c=0; [ "$(tr '\n' ' ' < "$cw3/x86/corpus.refused")" = "test/b.al test/i.al test/k.al " ] || c=1
+  [ ! -s "$cw3/x86/corpus.refused-expected" ] || c=1
+  grep -qx 'refused=3' "$cw3/x86/x86legacy.txt" || c=1; grep -qx 'refused-expected=0' "$cw3/x86/x86legacy.txt" || c=1
+  chk "$c" "x86 census self-test: with NO stated refusal among the refused programs, every one is held by refused"
+  printf 'src=0\nlib=0\ncorpus=0\nrefused=4\nrefused-expected=2\n' > "$T/xbase_refexp_held"
+  out="$(x86legacy_ratchet "$T/xbase_refexp_held" 2>&1)"; rc=$?
+  c=0; [ "$rc" = 2 ] || c=1; printf '%s\n' "$out" | grep -q 'refused-expected is reported only' || c=1
+  chk "$c" "x86 legacy ratchet self-test: a baseline holding refused-expected is refused, by name — it holds no ceiling (rc=$rc)"
   ## A `#` line is prose, not a held number: it names the programs a ceiling accepts and says why each
   ## refusal is right. It must pass at the ceiling, and must not hide a rise (#2019).
-  { printf '# planted prose: two refusals, both right.\n'; cat "$cw/x86/x86legacy.txt"; } > "$T/xbase_prose"
+  { printf '# planted prose: two refusals, both right.\n'; grep -v '^refused-expected=' "$cw/x86/x86legacy.txt"; } > "$T/xbase_prose"
   out="$(x86legacy_ratchet "$T/xbase_prose" 2>&1)"; rc=$?
   chk "$([ "$rc" = 0 ] && [ -z "$out" ] && echo 0 || echo 1)" "x86 legacy ratchet self-test: a # comment is prose, read and not counted (rc=$rc)"
-  { printf '# planted prose beside a ceiling one below the measurement.\n'; printf 'src=0\nlib=0\ncorpus=0\nrefused=1\n'; } > "$T/xbase_prose_rise"
+  { printf '# planted prose beside a ceiling one below the measurement.\n'; printf 'src=0\nlib=0\ncorpus=0\nrefused=3\n'; } > "$T/xbase_prose_rise"
   out="$(x86legacy_ratchet "$T/xbase_prose_rise" 2>&1)"; rc=$?
-  c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'refuses MORE corpus programs than the ceiling: 1 -> 2' || c=1
+  c=0; [ "$rc" = 1 ] || c=1; printf '%s\n' "$out" | grep -q 'refuses MORE corpus programs than the ceiling: 3 -> 4' || c=1
   chk "$c" "x86 legacy ratchet self-test: a # comment does not hide a rise (rc=$rc)"
   ## `emit_fn` counts its entry as its first statement, and that is its only census call.
   c=0
@@ -1247,12 +1319,12 @@ if [ "$TARGETS" = 1 ]; then
       awk -F'\t' '{print $1"="$4}' "$W/targets.txt" > "$BASELINE" || exit 2
       echo "ir targets ratchet: WROTE $BASELINE ($(tr '\n' ' ' < "$BASELINE"))"
       [ "$x86rc" = 0 ] || { echo "x86 legacy ratchet: NOT written — the measurement is broken (above)" >&2; exit 2; }
-      cp "$W/x86legacy.txt" "$X86_BASELINE" || exit 2
+      grep -v '^refused-expected=' "$W/x86legacy.txt" > "$X86_BASELINE" || exit 2
       echo "x86 legacy ratchet: WROTE $X86_BASELINE ($(tr '\n' ' ' < "$X86_BASELINE"))"
       exit 0
     fi
     if [ "$GATE" = 1 ]; then
-      echo "x86 legacy gate: $(tr '\n' ' ' < "$W/x86legacy.txt")total=$(awk -F= '$1 != "refused" {s += $2} END {print s + 0}' "$W/x86legacy.txt")"
+      echo "x86 legacy gate: $(tr '\n' ' ' < "$W/x86legacy.txt")total=$(awk -F= '$1 != "refused" && $1 != "refused-expected" {s += $2} END {print s + 0}' "$W/x86legacy.txt")"
       if [ "$x86rc" != 0 ]; then
         echo "*** x86 legacy gate: FAIL — the emission census is incomplete (a broken walk, or the self-build, above) ***"
         analyse_rc=1
