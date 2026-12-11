@@ -1698,11 +1698,9 @@ fmt_emit_postfix := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a :
       ## FN-6: a call through an EXPRESSION CALLEE (`fs[0](10)`) is an ordinary `Call` node whose
       ## ARGUMENT 0 IS the callee and whose name span is BORROWED from the callee's root variable —
       ## render it back as `<arg0>(arg1, …)`, never as the literal `fs(fs[0], 10)` the fields spell.
-      ## The callee chain is a postfix expression (highest precedence) — never needs grouping parens.
       ## UFCS / non-local-enum construction: `recv.method(args)` desugared to `method(recv, args)`.
       if fmt_call_is_ecallee(cs, nn, ah) {
-        if brk { fmt_emit_postfix_recv(fmt_arg0_expr(ah), sb, src, a, decls, true) }
-        else { emit_fmt_expr(fmt_arg0_expr(ah), sb, src, a, decls) }
+        fmt_emit_ecallee(fmt_arg0_expr(ah), sb, src, a, decls, brk)
       } else if fmt_call_is_dot(cs, nn, ah, src) {
         fmt_emit_dot_recv(fmt_arg0_expr(ah), sb, src, a, decls, brk)
         fmt_postfix_dot(sb, brk, ind)
@@ -1739,6 +1737,17 @@ fmt_emit_postfix_recv := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(
     return
   }
   emit_fmt_postfix_base(base, sb, src, a, decls)
+}
+
+## The callee chain of an expression-callee call (FN-6): with `brk`, as a postfix base of the broken
+## chain; otherwise the ordinary render, without grouping parens (a callee chain is a postfix
+## expression, the highest precedence).
+fmt_emit_ecallee := fn(c : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), brk : bool) {
+  if brk {
+    fmt_emit_postfix_recv(c, sb, src, a, decls, true)
+    return
+  }
+  emit_fmt_expr(c, sb, src, a, decls)
 }
 
 ## The receiver of a dot call: with `brk` and when it continues the chain, the rest of the chain
