@@ -1,4 +1,4 @@
-38
+39
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -213,5 +213,12 @@
 # aggregate type with a located diagnostic, no wrong value (the same refusal as #1867's row; the IR
 # track takes no legacy-x86 fixes, #980):
 #     test/issue413_nested_shadow_other_type.al         legacy build 1   default run 109  (#413)
+#
+# It was 38 and it is 39 because #1994 slice 3's fixture is new (#2086; gate run 48781738438 on 7cae818c,
+# part ir, the only new row). The default builds the generic instances at struct and enum type
+# arguments from the shared IR and answers the fixture's `## expect: run 42`, as the twins' rows in
+# scripts/known-deviations.tsv record for their side; legacy x86 carries word 0 of an aggregate generic
+# result only (#1585) and the program crashes. The IR track takes no legacy-x86 fixes (#980):
+#     test/ir_inst_agg.al                               legacy run 139   default run 42   (#1585)
 #
 # Lowering the number means fixing a row, not editing this file.
