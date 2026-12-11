@@ -496,10 +496,29 @@ nix develop -c bash scripts/pre_gate.sh "$BASE"       # the rows and sweeps the 
 ```
 
 It runs every e2e row for a compiler change, the rows naming a changed fixture, lib module or lib
-function otherwise, and the sweep of each changed emitter. It names the full-gate stages it did not
-run, so a green pre-gate is "worth a full gate", never a verdict. Then the full gate, on the exact
-head, on a `gate/**` branch (the GitHub runner; do not run `full.sh` on omen, which the merge queue
-and every lane share):
+function otherwise, the sweep of each changed emitter, and the gate's own self-test (FULL GATE
+SELF-TEST) when a `scripts/` file or this skill changed. It builds no Stage1 when no planned stage needs
+one, and reuses one built from the same `src/`, `package.al` and seed by any worktree of the clone. It
+names the full-gate stages it did not run, so a green pre-gate is "worth a full gate", never a verdict.
+Its verdict line carries its time, and every run appends a row to `runs.tsv` in the clone's git common
+dir (`git rev-parse --git-common-dir`, then `alatyr-pre-gate/`).
+
+**Iterate on the pre-gate; push `gate/**` once** (#2078). The hosted runner pool runs about three or
+four full gates at a time, and the merge queue's runs wait behind every lane run: in the week to
+2026-12-11 a landing cost 3.8 hosted runs, 24 of 99 of them cancelled before a verdict. So:
+
+- After each change, re-run the pre-gate on omen. A red pre-gate is fixed and re-run there, never
+  pushed to the pool to see what happens.
+- Push `gate/**` **once**, on the committed head you hand over, after the pre-gate is GREEN. A red
+  hosted gate is read from its `gate.log`, reproduced with the pre-gate or the one stage's script on
+  omen, fixed, and pushed once more; a push while a run of the same head is still going is not made.
+- A planted-defect gate proof (a deliberately broken head that shows a gate stage refusing it) is a
+  separate `gate/**` push **only when the PR changes the gate itself**: `scripts/full.sh`,
+  `scripts/full_parts.sh`, a stage's own script, or `.github/workflows/gate.yml`. Any other decider is
+  proved by its `--self-test` rows, which the pre-gate runs.
+
+Then the full gate, on the exact head, on a `gate/**` branch (the GitHub runner; do not run `full.sh`
+on omen, which the merge queue and every lane share):
 
 ```sh
 git diff --exit-code && git diff --cached --exit-code # the gate runs the commit, not your worktree
