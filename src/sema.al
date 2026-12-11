@@ -10155,8 +10155,12 @@ sema_ptr_arith_err := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> CheckErr {
       if not ir::op_is_additive(op) { return 0 }
       lp := sema_ptr_valued(l)
       if sema_ptr_valued(r) {
-        if lp { return ptr_arith_err(s_of(e, a), PtrArithShape.PaTwoPtrs) }
-        return ptr_arith_err(s_of(e, a), PtrArithShape.PaIntLeft)
+        ## located at the operator's leftmost written offset, as `sema_mixed_signedness` locates it
+        mut at : usize = s_of(l, a)
+        sp : Option(u64) = ir::expr_span(e)
+        match sp { Some(x) => { at = usize(x) }; None => {} }
+        if lp { return ptr_arith_err(at, PtrArithShape.PaTwoPtrs) }
+        return ptr_arith_err(at, PtrArithShape.PaIntLeft)
       }
       if not lp { return 0 }
       rt0 : ir::VTy = sema_sty_get(r)
