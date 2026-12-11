@@ -12264,6 +12264,16 @@ run issue1394_call_enum_eq 42
 ## and the `v := if c { mk(1) } else { … }` binding and argument of the same branch shape. NON-VACUOUS:
 ## on the parent `17cb8c1e` (x86_64) the fixture exits 11: `h.e == E.T(4, 5)` compared word 0 with `$0`.
 run issue1396_field_branch_enum_eq 42
+## #1981 (CT-15, Comptime §3.3): `Option.None` with no slot — an inferred binding, an operator's
+## operand, an overload set's argument — passed check and ran to 42 on the parent; each is now refused
+## at the constructor, naming the type-function. The slots CT-15 names keep typing it (controls, 42).
+check_build_located issue1981_reject_inferred_none 8 "takes its type arguments from the slot"
+check_build_located issue1981_reject_operand_none 9 "takes its type arguments from the slot"
+check_build_located issue1981_reject_overload_none 10 "takes its type arguments from the slot"
+run issue1981_slot_controls 42
+## A program's own non-generic `Entry` beside the library's generic `alloc::hashmap::Entry` is no type
+## function: the name resolves in the writing module (review of #2068).
+run issue1981_local_enum_named_like_generic 42
 ## #1396 — an `if` operand the routing does not classify (first branch a local) is refused, located.
 build_reject_has issue1396_branch_operand_reject "operand with a multi-word struct/enum value is not yet supported"
 run comptime_enum_eq 42
@@ -12504,6 +12514,11 @@ check_build_located ambient_alloc_into_struct 40 "check: invalid"
 ## refusal on the parent; each is now refused by the parser, located at the parameter.
 check_build_located issue1573_mut_param 7 "a parameter takes no"
 check_build_located issue1573_mut_param_in 5 "a parameter takes no"
+## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
+## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
+## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
+check_build_located issue1979_reject_ambient_type 14 "the ambient allocator supplies"
+run issue1979_ambient_type_controls 42
 run ambient_alloc_attr 42
 run ambient_alloc_scalar 42
 run ambient_alloc_deref_field 42
