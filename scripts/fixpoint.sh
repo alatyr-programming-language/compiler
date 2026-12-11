@@ -183,7 +183,7 @@ seed_identity_check() { # version-file package-file seed-binary
 ## invocation, BEFORE the decision it is about — and in a SUBSHELL, because a `set -u` unbound
 ## variable or an arithmetic error inside a driven function unwinds to top level and ENDS THE
 ## SCRIPT, printing nothing at all; the completion marker below is what notices instead.
-FIXPOINT_SELFTEST_EXPECTED=55  # +5 for #2043: RESEED OWED, DIVERGED (rc and line), an empty Stage1, a flagged run; +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
+FIXPOINT_SELFTEST_EXPECTED=69  # +14 for #2096: the background emissions' status files (a clean one, non-zero, missing, started early, a lost wait status, serial, the run's calls); +5 for #2043: RESEED OWED, DIVERGED (rc and line), an empty Stage1, a flagged run; +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
 # The verdict at the end of a run, a function so the self-test drives the REAL decision (review of
 # PR #1105): a mid-promotion run (ALATYR_RESEED=1) must end at rc 4 and never print the fixpoint
 # line, even when seed == Stage1 == Stage2.
@@ -220,6 +220,47 @@ fixpoint_verdict() { # mid-promotion(0|1) gas-seed gas1 gas2
   echo "   to seed/HISTORY.md, and re-run this script on the promoted tree. Why Stage2, and what a readable"
   echo "   delta looks like: docs/rationale/reproducibility.md and alatyr-integrate SKILL.md section 3.)"
   return 4
+}
+
+## BACKGROUND EMISSIONS (#2085, #2096). Two GAS emissions run beside the builds (OVERLAP, below). Each job
+## writes its own exit to `$FP_BG_DIR/<name>.rc` as its LAST step, through a rename, and the stage reads
+## that file, never `wait`'s status: bash drops a reaped job's saved status when a later child reuses its
+## PID, and `wait` then answers 127 for a job that ran to its end (#2087, ir_census.sh's bg.rc). Stderr
+## goes to `<name>.err`, printed under a failure. A non-zero status, or none (the job was killed before it
+## could write one), is a FAIL line and the exit code of the compiler that emitted it, as a failed build
+## of that compiler gives (seed 2, Stage1 3), so it never reaches fixpoint_verdict: a truncated seed
+## emission under Stage1 == Stage2 would otherwise read as RESEED OWED. Under ALATYR_FIXPOINT_SERIAL=1 the
+## same job runs in the foreground and writes the same file.
+FP_BG_DIR="$ROOT/target/fixpoint-bg"
+fp_bg_job() { # name out-file cmd... -> cmd > out-file, then its exit to <name>.rc, last, through a rename
+  local name="$1" out="$2" rc; shift 2
+  "$@" > "$out" 2> "$FP_BG_DIR/$name.err"; rc=$?
+  echo "$rc" > "$FP_BG_DIR/$name.rc.tmp" && mv "$FP_BG_DIR/$name.rc.tmp" "$FP_BG_DIR/$name.rc"
+}
+fp_bg() { # name out-file cmd... -> fp_bg_job in the background, pid in FP_BG ("" when run serially)
+  mkdir -p "$FP_BG_DIR"
+  rm -f "$FP_BG_DIR/$1.rc" "$FP_BG_DIR/$1.rc.tmp" "$FP_BG_DIR/$1.err"
+  if [ "${ALATYR_FIXPOINT_SERIAL:-}" = 1 ]; then fp_bg_job "$@"; FP_BG=""
+  else fp_bg_job "$@" & FP_BG=$!; fi
+}
+# fp_bg_check name what pid -> 0 when the job's status file says 0; else the FAIL line, the tail of its
+# stderr, and 1. `wait` only blocks until the job has ended or was already reaped, so the file is complete
+# when read; its own status is discarded. Not called in `$(…)`: a subshell has no children to wait for.
+fp_bg_check() {
+  local name="$1" what="$2" st
+  [ -z "${3:-}" ] || wait "$3" 2>/dev/null
+  if [ ! -f "$FP_BG_DIR/$name.rc" ]; then
+    echo "FAIL: $what wrote no status ($FP_BG_DIR/$name.rc); it did not run to its end"
+  else
+    st="$(cat "$FP_BG_DIR/$name.rc")"
+    case "$st" in
+      0) return 0 ;;
+      ''|*[!0-9]*) echo "FAIL: $what wrote an unreadable status '$st'" ;;
+      *) echo "FAIL: $what (rc=$st)" ;;
+    esac
+  fi
+  [ ! -s "$FP_BG_DIR/$name.err" ] || tail -5 "$FP_BG_DIR/$name.err" | sed 's/^/      /'
+  return 1
 }
 
 fixpoint_seed_identity_selftest() { # work-dir
@@ -429,6 +470,60 @@ fixpoint_seed_identity_selftest() { # work-dir
   grep -qx 'fixpoint_verdict "${FP_MID_PROMOTION:-0}" target/gas_seed.s target/gas1.s target/gas2.s' "$ROOT/scripts/fixpoint.sh"
   _ck $? "the-run-does-not-pass-FP_MID_PROMOTION-to-fixpoint_verdict"
 
+  # 2096 · the background emissions' result is their status file, never `wait`. Driven through the REAL
+  #        fp_bg / fp_bg_check over a scratch FP_BG_DIR; each PLANTED defect must turn the stage red.
+  local FP_BG_DIR="$st/bg" ALATYR_FIXPOINT_SERIAL="" pid
+  _fpdie() { kill -KILL "$BASHPID"; }   # ends the job's own subshell before it can write a status
+  # control: a clean emission is read as 0, says nothing, and its output is the command's.
+  fp_bg ok "$st/ok.s" printf 'x\n'
+  fp_bg_check ok "a planted emission" "$FP_BG" > "$st/o" 2>&1; rc=$?
+  [ "$rc" = 0 ] && [ ! -s "$st/o" ]; _ck $? "a-clean-emission-was-not-read-as-0(rc=$rc: $(cat "$st/o"))"
+  [ "$(cat "$st/ok.s")" = x ]; _ck $? "a-clean-emission-did-not-write-its-output"
+  # PLANTED 1: the status file says non-zero; the FAIL line names it, with the job's stderr under it.
+  fp_bg three "$st/three.s" sh -c 'echo planted-stderr >&2; exit 3'
+  fp_bg_check three "a planted emission" "$FP_BG" > "$st/o" 2>&1; rc=$?
+  [ "$rc" = 1 ]; _ck $? "a-non-zero-status-did-not-fail-the-stage(rc=$rc)"
+  grep -qx 'FAIL: a planted emission (rc=3)' "$st/o"; _ck $? "a-non-zero-status-was-not-named($(cat "$st/o"))"
+  grep -q 'planted-stderr' "$st/o"; _ck $? "a-failed-emission's-stderr-was-not-shown"
+  # PLANTED 2: no status file — the job was killed before its last step. A stale status from an earlier
+  #            run in the same directory must not stand in for it, so a 0 is planted first.
+  mkdir -p "$FP_BG_DIR"; echo 0 > "$FP_BG_DIR/gone.rc"
+  fp_bg gone "$st/gone.s" _fpdie
+  fp_bg_check gone "a planted emission" "$FP_BG" > "$st/o" 2>&1; rc=$?
+  [ "$rc" = 1 ]; _ck $? "a-missing-status-did-not-fail-the-stage(rc=$rc)"
+  grep -q '^FAIL: a planted emission wrote no status ' "$st/o"; _ck $? "a-missing-status-was-not-named($(cat "$st/o"))"
+  # PLANTED 3: Stage1's emission started before Stage1 exists. The run removes last run's copies first,
+  #            so the command is not there and its status is 127; and in the script the emission's start
+  #            follows the copy that creates target/stage1, which follows the removal.
+  fp_bg early "$st/early.s" "$st/not-yet/stage1" "$st/package.al"
+  fp_bg_check early "Stage1's GAS emission" "$FP_BG" > "$st/o" 2>&1; rc=$?
+  [ "$rc" = 1 ]; _ck $? "an-emission-started-before-its-compiler-exists-did-not-fail(rc=$rc)"
+  grep -qx "FAIL: Stage1's GAS emission (rc=127)" "$st/o"; _ck $? "an-early-emission-was-not-named($(cat "$st/o"))"
+  local l_rm l_cp l_bg
+  l_rm="$(grep -n '^rm -f target/gas_seed.s .*"$ROOT/target/stage1"' "$ROOT/scripts/fixpoint.sh" | head -1 | cut -d: -f1)"
+  l_cp="$(grep -n '^cp "$STAGE1" "$ROOT/target/stage1"$' "$ROOT/scripts/fixpoint.sh" | head -1 | cut -d: -f1)"
+  l_bg="$(grep -n '^fp_bg stage1-gas ' "$ROOT/scripts/fixpoint.sh" | head -1 | cut -d: -f1)"
+  [ -n "$l_rm" ] && [ -n "$l_cp" ] && [ -n "$l_bg" ] && [ "$l_rm" -lt "$l_cp" ] && [ "$l_cp" -lt "$l_bg" ]
+  _ck $? "the-run-starts-Stage1's-emission-before-copying-Stage1(rm=$l_rm,cp=$l_cp,bg=$l_bg)"
+  # #2087's case: the job's status is LOST to the reading shell (an inner subshell starts and reaps it,
+  # so `wait` answers 127). The status file still answers: 0 is clean, 3 is red.
+  for plant in lost0:0 lost3:3; do
+    ( fp_bg "${plant%%:*}" "$st/lost.s" sh -c "exit ${plant#*:}"; wait "$FP_BG" 2>/dev/null; echo "$FP_BG" > "$st/pid" )
+    pid="$(cat "$st/pid")"; wait "$pid" 2>/dev/null; echo "$?" > "$st/w"
+    fp_bg_check "${plant%%:*}" "a planted emission" "$pid" > "$st/o" 2>&1; rc=$?
+    [ "$(cat "$st/w")" = 127 ] && { { [ "${plant#*:}" = 0 ] && [ "$rc" = 0 ]; } || { [ "${plant#*:}" != 0 ] && [ "$rc" = 1 ]; }; }
+    _ck $? "a-lost-wait-status-was-not-read-from-the-file(${plant}:wait=$(cat "$st/w"),rc=$rc)"
+  done
+  # serially (ALATYR_FIXPOINT_SERIAL=1) the same job runs in the foreground and is judged the same way.
+  ALATYR_FIXPOINT_SERIAL=1 fp_bg serial "$st/serial.s" sh -c 'exit 5'
+  fp_bg_check serial "a planted emission" "$FP_BG" > "$st/o" 2>&1; rc=$?
+  [ "$rc" = 1 ] && [ -z "$FP_BG" ] && grep -qx 'FAIL: a planted emission (rc=5)' "$st/o"
+  _ck $? "a-serial-non-zero-status-did-not-fail-the-stage(rc=$rc,pid=$FP_BG)"
+  # the run calls the checker for both emissions, each with its compiler's exit code.
+  grep -qx 'fp_bg_check seed-gas "the seed'"'"'s GAS emission" "$FP_SEED_GAS" || exit 2' "$ROOT/scripts/fixpoint.sh" &&
+    grep -qx 'fp_bg_check stage1-gas "Stage1'"'"'s GAS emission" "$FP_S1_GAS" || exit 3' "$ROOT/scripts/fixpoint.sh"
+  _ck $? "the-run-does-not-check-both-emissions'-status"
+
   printf '%s' "$bad" > "$st/bad"; printf '%s' "$k" > "$st/checks"; : > "$st/complete"
   if [ -n "$bad" ]; then echo "*** fixpoint seed-identity selftest: FAILED —$bad ***"; return 1; fi
   if [ "$k" -lt "$FIXPOINT_SELFTEST_EXPECTED" ]; then
@@ -443,7 +538,9 @@ fixpoint_seed_identity_selftest() { # work-dir
   echo "  answers right, answers wrong, fails to answer, and cannot be executed (the skip says so);"
   echo '  and the spec suffix the CLI cites (`alatyr <ver>, spec <pin>`), in both directions and with'
   echo "  no version before the comma, so the parse cannot become a rubber stamp; and the #1104"
-  echo "  mid-promotion opt-in with its limits: a newer answer, a half bump and a foreign digest stay refused"
+  echo "  mid-promotion opt-in with its limits: a newer answer, a half bump and a foreign digest stay refused;"
+  echo "  and the background emissions read from their status files (#2096): non-zero, missing, started"
+  echo "  before Stage1 exists and a lost wait status are red or read right, serially too"
   return 0
 }
 
@@ -481,19 +578,18 @@ rm -f "$ROOT/target/debug/alatyr" "$ROOT/target/debug/alatyr.s" "$ROOT/target/de
 ## the one it was; only when they run changed, and each is waited for before its file is read. An
 ## emission writes only its own stdout file, and the builds write target/debug/, which no emission
 ## reads (each runs from its own copy, target/stage1). The serial order is ALATYR_FIXPOINT_SERIAL=1.
-fp_bg() { # out-file cmd... -> runs cmd > out-file in the background (serially when asked), pid in FP_BG
-  if [ "${ALATYR_FIXPOINT_SERIAL:-}" = 1 ]; then "${@:2}" > "$1" 2>/dev/null; FP_BG=""
-  else "${@:2}" > "$1" 2>/dev/null & FP_BG=$!; fi
-}
-fp_wait() { [ -z "${1:-}" ] || wait "$1"; }
+## Each job's result is its status file (fp_bg, fp_bg_check above), never `wait`'s answer (#2096).
 ## An early exit (a failed build) must not leave an emission running into the next stage's files.
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 
 step "Stage1 — the committed seed builds the tree (alatyr build) -> target/debug/alatyr or legacy target/alatyr"
 SEED_LOG="$ROOT/target/fixpoint_seedbuild.log"
-## The seed's GAS (the `gas` step below) is emitted while the seed builds Stage1.
-rm -f target/gas_seed.s target/gas1.s target/gas2.s
-fp_bg target/gas_seed.s "$SEED" "$M"; FP_SEED_GAS="$FP_BG"
+## The seed's GAS (the `gas` step below) is emitted while the seed builds Stage1. The copies a previous
+## run left go first: Stage1's emission started before this run's `cp` below then finds no compiler and
+## fails by its status (rc 127), instead of emitting with last run's Stage1 (#2096).
+rm -f target/gas_seed.s target/gas1.s target/gas2.s "$ROOT/target/stage1" "$ROOT/target/stage2"
+rm -rf "$FP_BG_DIR"
+fp_bg seed-gas target/gas_seed.s "$SEED" "$M"; FP_SEED_GAS="$FP_BG"
 "$SEED" build "$M" >"$SEED_LOG" 2>&1
 seed_rc=$?
 tail -1 "$SEED_LOG"
@@ -509,11 +605,12 @@ cp "$STAGE1" "$ROOT/target/stage1"
 
 step "gas — the seed and Stage1 emit the tree's GAS"
 ## The seed's was emitted beside its build above; Stage1's is emitted beside its build of Stage2 below.
-fp_bg target/gas1.s "$ROOT/target/stage1" "$M"; FP_S1_GAS="$FP_BG"
+fp_bg stage1-gas target/gas1.s "$ROOT/target/stage1" "$M"; FP_S1_GAS="$FP_BG"
 
 step "Stage2 — Stage1 builds the tree -> target/debug/alatyr (then emits GAS)"
 "$ROOT/target/stage1" build "$M" >/dev/null 2>&1
-fp_wait "$FP_SEED_GAS"; fp_wait "$FP_S1_GAS"
+fp_bg_check seed-gas "the seed's GAS emission" "$FP_SEED_GAS" || exit 2
+fp_bg_check stage1-gas "Stage1's GAS emission" "$FP_S1_GAS" || exit 3
 echo "seed=$(wc -l < target/gas_seed.s) stage1=$(wc -l < target/gas1.s) lines"
 STAGE2="$ROOT/target/debug/alatyr"
 [ -x "$STAGE2" ] || { echo "FAIL: Stage1 did not build target/debug/alatyr"; exit 3; }
