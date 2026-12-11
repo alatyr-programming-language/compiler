@@ -283,6 +283,17 @@ pr_deviation_issues_closed_by_pr_check() { # table-text pr-text -> 0 clean, 1 RE
   return 1
 }
 
+## The deviation table as it will stand on main once the PR lands: the one at a clean merge of <head> into
+## <base>, else (a conflict, or no table in the merge) the head's own (#2064). The head alone is not it: a
+## PR branched before main closed an issue and dropped its line still carries that line, which the merge
+## drops, and the open check refused such a PR for a line it never touched (#2075 after #2067, 2026-12-11).
+land_deviation_table() { # base head -> the table text on stdout
+  local f=scripts/known-deviations.issues.tsv tree
+  tree="$(git merge-tree --write-tree --no-messages "$1" "$2" 2>/dev/null)" && git cat-file -e "$tree:$f" 2>/dev/null &&
+    { git show "$tree:$f"; return 0; }
+  git show "$2:$f" 2>/dev/null
+}
+
 ## A regenerated oracle owns a commit that touches nothing else.
 pr_oracle_commit_isolation_check() { # oracle-path commit other-file-count
   case "${3:-0}" in ''|0) return 0 ;; esac
@@ -1185,7 +1196,7 @@ xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=233  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +4 #2064
+LAND_SELFTEST_EXPECTED=234  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +5 #2064
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -1521,6 +1532,21 @@ Not a bullet.
   ( cd "$gc" && land_changelog_only_conflict t1 d2 ) >/dev/null 2>&1; _ck $? screen-missed-a-changelog-only-conflict
   ( cd "$gc" && ! land_changelog_only_conflict t1 sx && ! land_changelog_only_conflict b0 d2 ) >/dev/null 2>&1
   _ck $? screen-sent-alone-a-source-conflict-or-a-clean-merge
+
+  # ---- 5d2 · the deviation table is read at the merge, not at the head (#2064). dm is main after a fix
+  #      dropped line 14; dp branched before it and touches another file. The merge has no line 14; the
+  #      head does. A conflict on the table falls back to the head.
+  local gd="$st/gd" dt=scripts/known-deviations.issues.tsv
+  ( set -e
+    git init --quiet -b d0 "$gd"; cd "$gd"
+    git config user.name t; git config user.email t@t; git config commit.gpgsign false; git config core.hooksPath /dev/null
+    mkdir scripts; printf '# issue\n11\ta\n14\tb\n' > "$dt"; git add -A; git commit --quiet -m base
+    git switch --quiet -c dm d0; printf '# issue\n11\ta\n' > "$dt"; git commit --quiet -am fix14
+    git switch --quiet -c dp d0; echo x > other; git add other; git commit --quiet -m other
+    git switch --quiet -c dc d0; printf '# issue\n11\tc\n14\tb\n' > "$dt"; git commit --quiet -am edit11
+    [ "$(land_deviation_table dm dp | tr '\n' '|')" = '# issue|11	a|' ] &&
+    [ "$(land_deviation_table dm dc | tr '\n' '|')" = '# issue|11	c|14	b|' ] ) >/dev/null 2>&1
+  _ck $? deviation-table-read-at-the-head-instead-of-the-merge
 
   # ---- 5e · a CLEAN CHANGELOG.md merge over a promotion still files the PR's bullet under
   #      `## Unreleased` (#1319). u0 has one Unreleased bullet; ua adds one below it; up promotes u0's
@@ -2237,9 +2263,10 @@ done
 pr_xbackend_baseline_edit_check "$CHANGED" || shape_fail=1
 if git cat-file -e "$HEAD_SHA:scripts/known-deviations.issues.tsv" 2>/dev/null; then
   DEV_OPEN="$(gh issue list -R "$REPO" --state open --limit 5000 --json number --jq '.[].number' 2>/dev/null)" || DEV_OPEN=""
-  pr_deviation_issues_open_check "$(git show "$HEAD_SHA:scripts/known-deviations.issues.tsv")" "$DEV_OPEN" || shape_fail=1
+  DEV_TABLE="$(land_deviation_table "$BASE" "$HEAD_SHA")"
+  pr_deviation_issues_open_check "$DEV_TABLE" "$DEV_OPEN" || shape_fail=1
   PR_TEXT="$(gh pr view "$PR" -R "$REPO" --json body,title --jq '.title + "\n" + .body' 2>/dev/null || true)"
-  pr_deviation_issues_closed_by_pr_check "$(git show "$HEAD_SHA:scripts/known-deviations.issues.tsv")" "$PR_TEXT" || shape_fail=1
+  pr_deviation_issues_closed_by_pr_check "$DEV_TABLE" "$PR_TEXT" || shape_fail=1
 fi
 pr_seed_version_append_only_check "$CHANGED" "${dels:-0}" || shape_fail=1
 for oracle in scripts/corpus.manifest scripts/idiom.baseline scripts/needle.baseline; do
