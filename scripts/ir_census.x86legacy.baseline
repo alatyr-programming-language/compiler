@@ -36,6 +36,17 @@
 #   refused +1: test/issue1979_reject_ambient_type.al — `## expect: reject "the ambient allocator
 #     supplies" "at line 14"`, ill-formed by Functions §5.5; refusing it is the right verdict.
 #
+# #1981 (CT-15) raises corpus and refused by exactly what it adds, measured by GitHub gate run
+# 48575736463 (part ir) on `d15d9b7b`: corpus +2, refused +3; src and lib do not move (the omen
+# self-build's legacy set is identical to the base's; both new helpers are IR). Stacked on #1979
+# (`1f7b71cb`: src=1763 lib=982 corpus=2283 refused=928): corpus 2283 -> 2286, refused 928 -> 931.
+# Stacked, the corpus moves by 3, not 2: the queue's gate of main + #1979 + #1981 (`911e22e9`, run
+# 48755895607, part ir) measured corpus=2286 against main + #1979's 2283 (green, run 48755887544).
+#   corpus +2: test/issue1981_slot_controls.al — `pick` returns a value-`if` (NotYet(expr If)) and
+#     `main` builds `S(o = Option.None)`, a struct literal of a type the builder does not lay out.
+#   refused +3: test/issue1981_reject_{inferred,operand,overload}_none.al — each `## expect: reject`
+#     with the CT-15 diagnostic, ill-formed by Comptime §3.3; refusing them is the right verdict.
+#
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
@@ -71,5 +82,5 @@
 # refusal above says why.
 src=1763
 lib=982
-corpus=2283
-refused=928
+corpus=2286
+refused=931
