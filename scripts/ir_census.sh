@@ -636,10 +636,26 @@ x86_bg_walks() {
   echo $((SECONDS - t0)) > "$W/x86/tests.secs"
 }
 X86_BG=""
+# The job writes its own exit to `bg.rc`, last, through a rename: `x86_bg_wait` reads that file, never
+# `wait`'s status (#2087). bash keeps a finished job's status in a bounded table and drops it when a
+# later child reuses the PID; the corpus passes fork thousands (omen's pid_max is 65535), and twice on
+# 2026-12-11 `wait` answered 127, "not a child of this shell", for walks that had finished.
 x86_bg_start() {
   mkdir -p "$W/x86"
-  x86_bg_walks > "$W/x86/bg.log" 2>&1 &
+  rm -f "$W/x86/bg.rc" "$W/x86/bg.rc.tmp"
+  { x86_bg_walks; echo "$?" > "$W/x86/bg.rc.tmp" && mv "$W/x86/bg.rc.tmp" "$W/x86/bg.rc"; } > "$W/x86/bg.log" 2>&1 &
   X86_BG=$!
+}
+# x86_bg_wait <dir> <pid> — wait for the background job, then set X86_BG_RC from `<dir>/bg.rc`: its exit,
+# or `none` when it ended without writing one (killed by a signal). `wait`'s own status is not read: it
+# is 127 when bash has dropped the job's saved status, though the job ran to its end (#2087). `wait`
+# returns only once the job has ended or was already reaped, so the file is complete when read. Not
+# called in `$(…)`: a subshell has no children to wait for.
+X86_BG_RC=""
+x86_bg_wait() {
+  wait "$2" 2>/dev/null
+  if [ -f "$1/bg.rc" ]; then X86_BG_RC="$(cat "$1/bg.rc")"; else X86_BG_RC=none; fi
+  case "$X86_BG_RC" in ''|*[!0-9]*) X86_BG_RC=none ;; esac
 }
 # x86_kill_tree <pid> — stop <pid> so it forks nothing more, then end its descendants and it: a package
 # test walk's `timeout`/`alatyr` is a grandchild of the background job and must not outlive `$W`.
@@ -650,13 +666,17 @@ x86_kill_tree() {
   kill -TERM "$1" 2>/dev/null; kill -CONT "$1" 2>/dev/null
 }
 
-# x86_tests_check <dir> <wait-status> — the test walk is complete, or each gap is a broken walk by name
+# x86_tests_check <dir> <bg.rc> — the test walk is complete, or each gap is a broken walk by name
 # in `<dir>/walks.bad` (#2013, review of #2019): the background job exited 0 and wrote its completion
 # marker `tests.secs`, `tests.list` names at least one `@test` source, and each entry has its channel.
 # `x86_collect` reads only the channels that exist, so a walk that never ran would otherwise vanish.
 x86_tests_check() {
   local d="$1" wrc="$2" kind f key
-  [ "$wrc" = 0 ] || echo "tests: the background walks exited rc=$wrc" >> "$d/walks.bad"
+  case "$wrc" in
+    0) ;;
+    none) echo "tests: the background walks wrote no bg.rc; they did not run to their end" >> "$d/walks.bad" ;;
+    *) echo "tests: the background walks exited rc=$wrc" >> "$d/walks.bad" ;;
+  esac
   [ -f "$d/tests.secs" ] || echo "tests: the test walk did not finish (no tests.secs)" >> "$d/walks.bad"
   if [ ! -s "$d/tests.list" ]; then
     echo "tests: no @test source listed (tests.list is empty or missing); the test walk ran nothing" >> "$d/walks.bad"
@@ -723,7 +743,7 @@ x86_walks() {
   x86_corpus_walks "$CL" "$W/x86"
   t0=$SECONDS
   [ -n "$X86_BG" ] || x86_bg_start
-  wait "$X86_BG" || wrc=$?
+  x86_bg_wait "$W/x86" "$X86_BG"; wrc="$X86_BG_RC"
   X86_BG=""
   x86_tests_check "$W/x86" "$wrc"
   echo "x86 emission census walks: self-build $(cat "$W/x86/self.secs" 2>/dev/null || echo '?')s and test walk $(cat "$W/x86/tests.secs" 2>/dev/null || echo '?')s in the background; waited $((SECONDS - t0))s after the corpus passes"
@@ -1147,6 +1167,37 @@ if [ "$SELFTEST" = 1 ]; then
   grep -q '^tests: no @test source listed ' "$T/x86tnone/x86fn.bad" || c=1
   [ "$c" = 0 ] || cat "$T"/x86t*/x86fn.bad | sed 's/^/     bad: /'
   chk "$c" "x86 census self-test: a PLANTED missing test walk (job died, no completion marker, a listed source with no channel) and an empty test list are broken, by name; a finished one is clean"
+  ## #2087: the background job's exit comes from its `bg.rc`, never from `wait`. Each PLANTED job's
+  ## status is LOST: an inner subshell starts it and reaps it, so to the shell that reads it `wait`
+  ## answers 127, "not a child of this shell", for a job that ran to its end — as when bash drops a
+  ## reaped job's saved status. The census still reads its real exit: 0, 3, and `none` (killed by a
+  ## signal before it could write one, which x86_tests_check names). The stub replaces x86_bg_walks in
+  ## the subshell only.
+  bgw="$T/x86bgwait"; rm -rf "$bgw"; mkdir -p "$bgw"
+  for plant in ok:0 three:3 killed:none; do
+    ( W="$bgw/${plant%%:*}"
+      case "${plant%%:*}" in
+        ok) x86_bg_walks() { :; } ;;
+        three) x86_bg_walks() { return 3; } ;;
+        killed) x86_bg_walks() { kill -KILL "$BASHPID"; } ;;
+      esac
+      ( x86_bg_start; wait "$X86_BG" 2>/dev/null; echo "$X86_BG" > "$W/pid" ) 2>/dev/null
+      pid="$(cat "$W/pid")"
+      wait "$pid" 2>/dev/null; echo "$?" > "$W/second.wait"
+      x86_bg_wait "$W/x86" "$pid"; echo "$X86_BG_RC" > "$W/read.rc"
+      : > "$W/x86/walks.bad"; x86_tests_check "$W/x86" "$X86_BG_RC" )
+  done
+  c=0
+  for plant in ok:0 three:3 killed:none; do
+    d="$bgw/${plant%%:*}"
+    [ "$(cat "$d/second.wait" 2>/dev/null)" = 127 ] || c=1
+    [ "$(cat "$d/read.rc" 2>/dev/null)" = "${plant#*:}" ] || c=1
+  done
+  ! grep -q '^tests: the background walks' "$bgw/ok/x86/walks.bad" || c=1
+  grep -qx 'tests: the background walks exited rc=3' "$bgw/three/x86/walks.bad" || c=1
+  grep -qx 'tests: the background walks wrote no bg.rc; they did not run to their end' "$bgw/killed/x86/walks.bad" || c=1
+  [ "$c" = 0 ] || for d in "$bgw"/*; do echo "     bad: $(basename "$d") second wait $(cat "$d/second.wait" 2>/dev/null), read $(cat "$d/read.rc" 2>/dev/null)"; done
+  chk "$c" "x86 census self-test: a PLANTED lost wait status (wait answers 127) still reads the job's own bg.rc — 0 clean, 3 broken, none (killed) broken by name (#2087)"
   ## The corpus walks by exit code: 0 a walk (an absent channel is broken by x86_collect), 124 and a
   ## signal broken by name, any other exit a refusal held by the `refused` ceiling; a missing run broken.
   cw="$T/x86corpus"; rm -rf "$cw"; mkdir -p "$cw/x86"
