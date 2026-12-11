@@ -19,6 +19,34 @@
 # fixtures: 923 + 4 = 927. lib and corpus did not move there.
 # The ceilings below are raised to those measured numbers, exactly.
 #
+# #1979 (MEM-15) raises src, corpus and refused by exactly what it adds, measured on omen with the
+# head Stage1's self-build (`alatyr build package.al`, fd 96 rows) against the base's, and by GitHub
+# gate run 48564107168 (part ir) on `b31c0b66`: src +2, corpus +1, refused +1. Rebased onto main
+# `8303e750` (src=1761 lib=982 corpus=2282 refused=927, after seed 0.8.14): src 1761 -> 1763, corpus
+# 2282 -> 2283, refused 927 -> 928; lib does not move.
+#   src +2: `sema::sema_amb_enter` and `sema::sema_amb_leave` save and restore the `alloc::with`
+#     ambient in the module globals `SEMA_AMB_E` / `SEMA_AMB_TY`, typed `Option(ptr(Expr))` and
+#     `Option(ptr(Decl))` (strict form 1). The IR builder refuses a store to such a global,
+#     `NotYet(assign: module binding with no one-word scalar cell the builder stores)`; that store is
+#     #1961 (and the read half #1960). The six other new functions of the change are IR-selected.
+#   corpus +1: test/issue1979_ambient_type_controls.al — its `main` calls `std::os::arena(…)`, whose
+#     generic-enum result the builder cannot lay out (`std__os::arena` is itself NotYet(signature:
+#     generic enum instance result…)), so `main` is NotYet(expr Call) and goes to legacy, as every
+#     corpus `main` that opens an OS arena does today.
+#   refused +1: test/issue1979_reject_ambient_type.al — `## expect: reject "the ambient allocator
+#     supplies" "at line 14"`, ill-formed by Functions §5.5; refusing it is the right verdict.
+#
+# #1981 (CT-15) raises corpus and refused by exactly what it adds, measured by GitHub gate run
+# 48575736463 (part ir) on `d15d9b7b`: corpus +2, refused +3; src and lib do not move (the omen
+# self-build's legacy set is identical to the base's; both new helpers are IR). Stacked on #1979
+# (`1f7b71cb`: src=1763 lib=982 corpus=2283 refused=928): corpus 2283 -> 2286, refused 928 -> 931.
+# Stacked, the corpus moves by 3, not 2: the queue's gate of main + #1979 + #1981 (`911e22e9`, run
+# 48755895607, part ir) measured corpus=2286 against main + #1979's 2283 (green, run 48755887544).
+#   corpus +2: test/issue1981_slot_controls.al — `pick` returns a value-`if` (NotYet(expr If)) and
+#     `main` builds `S(o = Option.None)`, a struct literal of a type the builder does not lay out.
+#   refused +3: test/issue1981_reject_{inferred,operand,overload}_none.al — each `## expect: reject`
+#     with the CT-15 diagnostic, ill-formed by Comptime §3.3; refusing them is the right verdict.
+#
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
@@ -63,7 +91,10 @@
 # test/issue2031_sret_dst_arg_alias.al (above) and test/package/issue703_global_module_scope_qualified/
 # package.al. The ceiling is lowered from 927 to those 321. Every refusal listed above as `## expect:
 # reject` now sits under `refused-expected`; the prose stays as the record of why each was right.
-src=1761
+# Replayed on #2068's head `106ba415` (with #2067) merged with this change, its own Stage1: 931
+# refused, 610 stated (606 + the four `## expect: reject` fixtures of #1979/#1981, whose `refused`
+# raises above now count as `refused-expected`), 321 unstated. src/lib/corpus are main's at `aec2f8b0`.
+src=1763
 lib=982
-corpus=2282
+corpus=2286
 refused=321
