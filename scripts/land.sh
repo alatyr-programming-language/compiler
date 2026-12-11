@@ -268,11 +268,12 @@ pr_deviation_issues_open_check() { # table-text open-numbers -> 0 clean, 1 REFUS
 ## table with the issues open NOW, so it passes the very PR whose landing closes the issue; the stale line
 ## then refuses every later PR screened on the new main. This check sees the closing marker instead.
 ## `Refs #N` is a bounded slice that leaves the issue open, so its line stays.
-## Inputs: the table text and the PR's body plus title.
+## Inputs: the table text and the PR's title plus body. Empty text is a failed query: every PR has a title.
 pr_deviation_issues_closed_by_pr_check() { # table-text pr-text -> 0 clean, 1 REFUSE
-  [ -n "$1" ] && [ -n "$2" ] || return 0
+  [ -n "$1" ] || return 0
+  [ -n "$2" ] || { echo "  REFUSE: the PR title and body are empty, so its closing markers cannot be checked (not a pass)"; return 2; }
   local closing hit
-  closing="$(printf '%s\n' "$2" | grep -oiE '(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]]+#[0-9]+' | grep -oE '[0-9]+$' | sort -u)"
+  closing="$(printf '%s\n' "$2" | grep -oiE '(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?)(:[[:space:]]*|[[:space:]]+)#[0-9]+' | grep -oE '[0-9]+$' | sort -u)"
   [ -n "$closing" ] || return 0
   hit="$(printf '%s\n' "$1" | awk -F'\t' 'NR == FNR { C[$1] = 1; next } /^#/ || $0 == "" { next } ($1 in C) && !S[$1]++ { printf " #%s", $1 }' \
     <(printf '%s\n' "$closing") - )"
@@ -1196,7 +1197,7 @@ xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=234  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +5 #2064
+LAND_SELFTEST_EXPECTED=236  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +7 #2064
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -1315,6 +1316,10 @@ docs/xbackend_diff.baseline-notes.md" >/dev/null 2>&1
   case "$out" in *'#14.'*) _ck 0 x ;; *) _ck 1 deviation-closed-by-pr-did-not-name-the-issue ;; esac
   pr_deviation_issues_closed_by_pr_check "$_dt" "A bounded slice. Refs #14" >/dev/null 2>&1
   _ck $? "deviation-closed-by-pr-refused-a-refs-marker"
+  pr_deviation_issues_closed_by_pr_check "$_dt" "CLOSES: #14" >/dev/null 2>&1; [ "$?" = 1 ]
+  _ck $? "deviation-closed-by-pr-missed-a-colon-marker"
+  pr_deviation_issues_closed_by_pr_check "$_dt" "" >/dev/null 2>&1; [ "$?" = 2 ]
+  _ck $? "deviation-closed-by-pr-took-an-empty-pr-text-for-a-pass"
   pr_deviation_issues_closed_by_pr_check "$_dt" "Closes #140; disclosed #11" >/dev/null 2>&1
   _ck $? "deviation-closed-by-pr-matched-a-longer-number-or-a-word-inside-a-word"
   ## The known-deviation issues are open (#1126 S2).
