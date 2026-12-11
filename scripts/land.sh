@@ -1251,7 +1251,8 @@ follow_merge_ok() { # merge
 ## Build the merge that carries a pending follow: M's parents, M's message plus the section, M's tree
 ## with each moved baseline set from its first parent's file. Moves no checkout. Prints
 ## `follow-merge: commit <sha> floors+K`, or `follow-merge: none` when the lines move nothing; exits 1
-## with the reasons on anything it refuses, and the caller composes without the follow.
+## with the reasons on anything it refuses, and the caller publishes the follow as a commit of its own
+## (`--baselines-follow`) before it composes again: a follow is never dropped.
 fm_follow_merge() { # merge gate-lines gated PR...
   local m="$1" log="$2" gated="$3" grew idx f text mode blob tree c prs; shift 3
   [ "$(git rev-list --parents -n 1 "$m" 2>/dev/null | wc -w | tr -d ' ')" = 3 ] ||

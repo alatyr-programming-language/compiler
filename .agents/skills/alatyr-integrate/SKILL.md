@@ -664,11 +664,17 @@ exactly the gated object. The provenance walk (below) asks `follow_merge_ok` of 
 the section. Lagging floors and ceilings are only looser, by one landing's delta, and the queue's gate
 applies them first, so no landing uses the slack; a lane gating on `main`'s tip may. An xbackend move
 is never deferred (a lagging baseline turns every gate on `main` red, #1309): it keeps the follow
-commit, which then carries the floors too. A follow the next merge cannot carry (main moved past the
-gated object, a solo landing, a member that moves a baseline file) is dropped with a queue.log line:
-every number in it is absolute, so the next gate reports it again against the looser file. With
-nothing queued for 24 h (`ALATYR_QUEUE_FOLLOW_IDLE`), the queue publishes the old follow commit
-instead. A hand landing still publishes the PHASE 6c commit.
+commit, which then carries the floors too. A follow is **never dropped**: a ceiling left looser than
+`main` measures lets a landing regress by up to the slack and still pass (#2070 criterion 5). When
+the next merge cannot carry it — `main` moved past the gated object, a solo landing (land.sh gates
+`main` as it stands), land.sh or the queue refused the carrying merge, or land.sh could not run — the
+queue publishes the old follow commit at once and composes the batch again on it. On a moved `main`
+it applies each `<key>=A` still in `main`'s file; a key a later commit set is that commit's. A follow
+that cannot be published stays recorded and ends the pass; a human looks at queue.log. With nothing
+queued for 24 h (`ALATYR_QUEUE_FOLLOW_IDLE`), the queue publishes the old follow commit too. Before a
+hand landing, publish a pending follow (`queue.sh --status` names it) the same way, with
+`land.sh --baselines-follow <main> target/queue/pending-follow/lines <PR>...` on omen; the hand
+landing's own PHASE 6c commit follows as before.
 
 When the gate ran on `.github/workflows/gate.yml` rather than locally, do PHASE 6a by hand on the
 detached merge. Run `--check-delta "$BASE_MANIFEST" corpus.manifest scripts/corpus.expected-delta`
