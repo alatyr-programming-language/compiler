@@ -269,7 +269,7 @@ pr_deviation_issues_open_check() { # table-text open-numbers -> 0 clean, 1 REFUS
 ## then refuses every later PR screened on the new main. This check sees the closing marker instead.
 ## `Refs #N` is a bounded slice that leaves the issue open, so its line stays.
 ## Inputs: the table text and the PR's title plus body. Empty text is a failed query: every PR has a title.
-pr_deviation_issues_closed_by_pr_check() { # table-text pr-text -> 0 clean, 1 REFUSE
+pr_deviation_issues_closed_by_pr_check() { # table-text pr-text -> 0 clean, 1 REFUSE, 2 no answer
   [ -n "$1" ] || return 0
   [ -n "$2" ] || { echo "  REFUSE: the PR title and body are empty, so its closing markers cannot be checked (not a pass)"; return 2; }
   local closing hit
