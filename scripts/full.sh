@@ -30,6 +30,11 @@ _full_gate_filter_guard() {
     echo "FAIL: authoritative scripts/full.sh refuses non-empty ALATYR_E2E_FILTER; use scripts/e2e_fast.sh <filter> or run filtered scripts/e2e.sh directly." >&2
     return 2
   fi
+  ## One shard of E2E is never the gate's E2E (#2073): only `--e2e-shard` sets it, for e2e.sh alone.
+  if [ -n "${ALATYR_E2E_SHARD:-}" ]; then
+    echo "FAIL: authoritative scripts/full.sh refuses ALATYR_E2E_SHARD; gate.yml's shard jobs run 'full.sh --e2e-shard <k> <dir>' and the e2e part judges their union." >&2
+    return 2
+  fi
   return 0
 }
 
@@ -61,6 +66,12 @@ _full_gate_filter_self_test() {
       ;;
   esac
   echo "ok   full gate self-test: non-empty ALATYR_E2E_FILTER is rejected before the gate"
+  _full_probe_output="$(ALATYR_E2E_SHARD=1/4 bash "$ROOT/scripts/full.sh" 2>&1)"
+  _full_probe_rc=$?
+  case "$_full_probe_rc:$_full_probe_output" in
+    2:*"refuses ALATYR_E2E_SHARD"*) echo "ok   full gate self-test: an inherited ALATYR_E2E_SHARD is rejected before the gate (#2073)" ;;
+    *) echo "FAIL full gate self-test: full.sh with ALATYR_E2E_SHARD=1/4 exited $_full_probe_rc without refusing it" >&2; return 1 ;;
+  esac
 }
 
 # The failure-shaped line the red-gate summary looks for in each per-stage log (#1491). A `failed=N`
@@ -158,14 +169,18 @@ _full_reseed_owed_self_test() {
 ## measures the Stage2 FIXPOINT leaves in target/debug/alatyr, so a stage over Stage2 (#1824) belongs
 ## there. This table is the ONE place that says which stage belongs to which part. A stage it does not
 ## name refuses the gate, and the aggregate refuses a stage that ran twice or not at all. Dependencies
-## decide the grouping: fmt-corpus uses e2e's Stage1 snapshot, and fixture-expect and xbackend read the
-## corpus manifest's observed walk.
+## decide the grouping: fixture-expect and xbackend read the corpus manifest's observed walk. Time
+## decides the rest (#2073 step 2; run 48754808561, minutes on a 4-core runner after the 12-minute build
+## job): E2E alone was 74, so gate.yml runs it as FULL_E2E_SHARDS shard jobs and the e2e part judges
+## their union (E2E SHARDS below); fmt-corpus, idiom and pilots (8) left it for a part of their own,
+## `fmt`. The ir part was 58: ir-verifier alone is 28 (its census self-build already overlaps the corpus
+## passes), so sign-census (6), strict-typed (16) and ir-diff (5) are the part `ir-checks`.
 FULL_PART_TABLE='fixpoint fixpoint
 fixpoint module-checks
 e2e e2e
-e2e fmt-corpus
-e2e idiom
-e2e pilots
+fmt fmt-corpus
+fmt idiom
+fmt pilots
 corpus corpus-manifest
 corpus fixture-expect
 corpus axis
@@ -175,9 +190,9 @@ corpus ptrint-census
 corpus ptrint-gate
 corpus seed-forms
 ir ir-verifier
-ir sign-census
-ir strict-typed
-ir ir-diff
+ir-checks sign-census
+ir-checks strict-typed
+ir-checks ir-diff
 sweeps sweeps
 sweeps progen
 sweeps container-matrix'
@@ -321,6 +336,99 @@ _full_shared_build_self_test() {
   return "$rc"
 }
 
+## E2E SHARDS (#2073 step 2). E2E alone took 74 minutes on a hosted runner (run 48754808561), and
+## two of its rows are two thirds of its row-seconds (e2e.sh's E2E_SHARD_ALONE). gate.yml runs it as
+## FULL_E2E_SHARDS jobs, `full.sh --e2e-shard <k> <dir>` (ALATYR_E2E_SHARD=k/n for scripts/e2e.sh, which
+## puts each of those rows in a shard alone, 1 and 2, and spreads the others over the rest), each on the
+## build job's Stage1. Each leaves
+## in <dir>: `shard` (k/n), `object`, `rc`, `e2e.log`, `rows.tsv` (the table index and text of every row
+## it ran) and `snapshot.sha256` (the binary e2e.sh measured). The E2E stage of the e2e part, handed
+## their directories (ALATYR_FULL_E2E_SHARDS), runs no row itself: it is green only when the n shards
+## are exactly 1..n of this object, each green and measuring the shared Stage1, and their rows put
+## together are this tree's whole table, each row once (`ALATYR_E2E_LIST_ROWS`). That is the
+## completeness e2e.sh proves for one run (#600), proved over the union. Without shards (omen, a lane's
+## run) the stage runs e2e.sh whole, as before.
+FULL_E2E_SHARDS=4
+## full_e2e_shards_bad DIR OBJECT STAGE1_SHA256 N TABLE -> stdout: why the shard directories under DIR
+## (each `*/shard`, at any depth up to 3) are not this object's whole E2E, one reason a line; nothing
+## when they are. TABLE is a file of every row of this tree's table, one a line, in table order.
+full_e2e_shards_bad() {
+  local dir="$1" obj="$2" sha="$3" n="$4" table="$5" f s k got seen="" rows
+  [ -d "$dir" ] || { echo "no shard directory '$dir'"; return 0; }
+  rows="$(mktemp)"
+  while IFS= read -r f; do
+    s="$(dirname "$f")"; got="$(cat "$f" 2>/dev/null)"; k="${got%%/*}"
+    case "$got" in
+      [1-9]*/"$n") ;;
+      *) echo "shard ${s##*/}: says '$got', the gate runs shards 1..$n"; continue ;;
+    esac
+    case "$k" in *[!0-9]*) echo "shard ${s##*/}: says '$got', not <k>/$n"; continue ;; esac
+    if [ "$k" -gt "$n" ]; then echo "shard $got: there are only $n shards"; continue; fi
+    case " $seen " in *" $k "*) echo "shard $got: reported twice"; continue ;; esac
+    seen="$seen $k"
+    [ "$(cat "$s/object" 2>/dev/null)" = "$obj" ] || echo "shard $got: ran object '$(cat "$s/object" 2>/dev/null)', this part gates '$obj'"
+    [ "$(cat "$s/rc" 2>/dev/null)" = 0 ] || echo "shard $got: rc='$(cat "$s/rc" 2>/dev/null)', want 0"
+    [ "$(grep -cx '\*\*\* e2e: all green \*\*\*' "$s/e2e.log" 2>/dev/null)" = 1 ] || echo "shard $got: its e2e.log does not say '*** e2e: all green ***' exactly once"
+    grep -qE "^\*\*\* e2e: rows=[0-9]+ .* filter='' shard=$k/$n \*\*\*\$" "$s/e2e.log" 2>/dev/null || echo "shard $got: its e2e.log has no unfiltered counts line for shard $k/$n"
+    [ -n "$sha" ] && [ "$(cat "$s/snapshot.sha256" 2>/dev/null)" = "$sha" ] || echo "shard $got: measured the binary '$(cat "$s/snapshot.sha256" 2>/dev/null)', the shared Stage1 is '$sha'"
+    if [ -f "$s/rows.tsv" ]; then cat "$s/rows.tsv" >> "$rows"; else echo "shard $got: no rows.tsv (which rows it ran is unknown)"; fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 3 -name shard -type f | sort)
+  for k in $(seq 1 "$n"); do
+    case " $seen " in *" $k "*) ;; *) echo "shard $k/$n: missing (its job did not run, failed early, or uploaded nothing)" ;; esac
+  done
+  ## The union, by table index and text: every row once, nothing else.
+  if ! diff <(awk '{ print NR "\t" $0 }' "$table") <(sort -t "$(printf '\t')" -k1,1n -s "$rows") > "$rows.diff"; then
+    echo "the shards' rows are not this tree's table, each row once: $(grep -c '^<' "$rows.diff") table row(s) not run, $(grep -c '^>' "$rows.diff") run row(s) not in the table or run twice"
+    grep -E '^[<>]' "$rows.diff" | head -3 | sed 's/^/  /'
+  fi
+  rm -f "$rows" "$rows.diff"
+  return 0
+}
+_full_e2e_shards_self_test() {
+  local d rc=0 n=0 O=0123abcd S=5ha k
+  d="$(mktemp -d)"
+  ck() { n=$((n + 1)); [ "$2" = "$3" ] || { echo "FAIL full gate self-test: $1: got [$2], want [$3]" >&2; rc=1; }; }
+  printf 'run a 42 \nrun b 7 \next_test heavy \nrun a 42 \nrun c 0 \n' > "$d/table"
+  shard() { # k rows-as-table-indices…
+    local k="$1" s="$d/x/art-$1" i; shift; mkdir -p "$s"
+    echo "$k/3" > "$s/shard"; echo "$O" > "$s/object"; echo 0 > "$s/rc"; echo "$S" > "$s/snapshot.sha256"
+    printf "*** e2e: rows=%s recorded=5 executed=%s lost=0 filter='' shard=%s/3 ***\n*** e2e: all green ***\n" "$#" "$#" "$k" > "$s/e2e.log"
+    : > "$s/rows.tsv"; for i in "$@"; do printf '%s\t%s\n' "$i" "$(sed -n "${i}p" "$d/table")" >> "$s/rows.tsv"; done
+  }
+  good() { rm -rf "$d/x"; shard 1 3; shard 2 1 4; shard 3 2 5; }
+  bad() { [ -n "$(full_e2e_shards_bad "$d/x" "${1:-$O}" "$S" 3 "$d/table")" ] && echo 1 || echo 0; }
+  good; ck "control: three green shards of this object whose rows are the table, each once, are accepted" "$(bad)" 0
+  good; sort -r "$d/x/art-2/rows.tsv" > "$d/r"; mv "$d/r" "$d/x/art-2/rows.tsv"; ck "control: a shard's rows in another order are accepted" "$(bad)" 0
+  why() { full_e2e_shards_bad "$d/x" "$O" "$S" 3 "$d/table" | grep -c -- "$1"; }
+  good; rm -rf "$d/x/art-2"; ck "plant: a missing shard is refused, by name" "$(why 'shard 2/3: missing')" 1
+  good; mkdir -p "$d/x/again"; cp "$d/x/art-2/"* "$d/x/again/"; ck "plant: a shard reported twice is refused, by name" "$(why 'shard 2/3: reported twice')" 1
+  good; shard 4 3; ck "plant: a shard beyond n is refused" "$(bad)" 1
+  good; for k in 1 2 3; do sed -i.b "s|/3|/4|" "$d/x/art-$k/shard"; done; ck "plant: shards of another n are refused" "$(bad)" 1
+  good; ck "plant: shards of another object are refused" "$(bad fedcba98)" 1
+  good; echo 1 > "$d/x/art-3/rc"; ck "plant: a shard whose rc is 1 is refused" "$(bad)" 1
+  good; sed -i.b 's/all green/FAILURES/' "$d/x/art-1/e2e.log"; ck "plant: a shard that is not all green is refused" "$(bad)" 1
+  good; sed -i.b "s/filter=''/filter='run a'/" "$d/x/art-1/e2e.log"; ck "plant: a filtered shard is refused" "$(bad)" 1
+  good; echo other > "$d/x/art-2/snapshot.sha256"; ck "plant: a shard that measured another binary is refused" "$(bad)" 1
+  good; sed -i.b '/^4	/d' "$d/x/art-2/rows.tsv"; ck "plant: a table row no shard ran is refused" "$(bad)" 1
+  good; printf '1\trun a 42 \n' >> "$d/x/art-3/rows.tsv"; ck "plant: a row run in two shards is refused" "$(bad)" 1
+  good; printf 'run a 43 \n' > "$d/t2"; sed -n '2,5p' "$d/table" >> "$d/t2"; mv "$d/table" "$d/t1"; mv "$d/t2" "$d/table"
+  ck "plant: shards of another table (a row's text differs) are refused" "$(bad)" 1; mv "$d/t1" "$d/table"
+  good; rm "$d/x/art-3/rows.tsv"; ck "plant: a shard with no rows.tsv is refused" "$(bad)" 1
+  rm -rf "$d/x"; mkdir -p "$d/x"; ck "plant: no shard at all is refused" "$(bad)" 1
+  ## The real e2e.sh: its FULL_E2E_SHARDS shards partition its table, and shard 1 is E2E_SHARD_ALONE.
+  ALATYR_E2E_LIST_ROWS=1 bash "$ROOT/scripts/e2e.sh" > "$d/real" 2>&1
+  : > "$d/realsh"
+  for k in $(seq 1 "$FULL_E2E_SHARDS"); do ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="$k/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" >> "$d/realsh" 2>&1; done
+  ck "the real e2e.sh: its $FULL_E2E_SHARDS shards hold every table row once" "$(sort -t "$(printf '\t')" -k1,1n "$d/realsh" | cut -f2- | cmp -s - "$d/real" && [ -s "$d/real" ] && echo same)" same
+  ck "the real e2e.sh: shard 1 runs env_size_test alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="1/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test env_size_test "
+  ck "the real e2e.sh: shard 2 runs osplit_arena_mode_test alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="2/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test osplit_arena_mode_test "
+  ck "plant: the real e2e.sh refuses a shard and a filter together" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD=1/2 ALATYR_E2E_FILTER=run bash "$ROOT/scripts/e2e.sh" 2>&1 | grep -c 'select rows two ways')" 1
+  ck "plant: the real e2e.sh refuses shard 3 of 2" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD=3/2 bash "$ROOT/scripts/e2e.sh" > /dev/null 2>&1; echo $?)" 1
+  rm -rf "$d"
+  [ "$rc" = 0 ] && echo "ok   full gate self-test: the e2e part takes its shards only as this object's whole table, each row once, all green, on the shared Stage1 ($n checks, #2073)"
+  return "$rc"
+}
+
 if [ "${1:-}" = "--parts" ]; then printf '%s\n' "$FULL_PART_TABLE"; exit 0; fi
 _full_gate_filter_guard || exit $?
 if [ -n "$FULL_PART" ] && ! printf '%s\n' "$FULL_PART_TABLE" | awk -v p="$FULL_PART" '$1 == p { f = 1 } END { exit !f }'; then
@@ -334,6 +442,7 @@ if [ "${1:-}" = "--self-test" ]; then
   _full_stage_summary_self_test || exit 1
   _full_reseed_owed_self_test || exit 1
   _full_shared_build_self_test || exit 1
+  _full_e2e_shards_self_test || exit 1
   # The INPUT-SET decider's gate-of-the-gate (issue #645). It belongs here, with the gate's other
   # self-tests, for the reason that issue records: on a healthy tree the enumeration check never
   # reaches its own failure verdict, so a neutered decider would go on printing a green line for
@@ -478,6 +587,38 @@ if [ "${1:-}" = "--shared-build" ]; then
   exit 0
 fi
 
+## One E2E shard (#2073, E2E SHARDS above): gate.yml's e2e shard job k. Not a part and no verdict: the
+## e2e part judges what this leaves in <dir>. It runs on the build job's Stage1 only.
+if [ "${1:-}" = "--e2e-shard" ]; then
+  _es_k="${2:-}"; ES="${3:?usage: full.sh --e2e-shard <k> <dir>}"
+  [ -z "$FULL_PART" ] || { echo "FAIL: --e2e-shard is a shard of the e2e part, not a part (ALATYR_FULL_PART='$FULL_PART')" >&2; exit 2; }
+  case "$_es_k" in [1-9]|[1-9][0-9]) ;; *) echo "FAIL: --e2e-shard wants a shard number 1..$FULL_E2E_SHARDS, got '$_es_k'" >&2; exit 2 ;; esac
+  [ "$_es_k" -le "$FULL_E2E_SHARDS" ] || { echo "FAIL: --e2e-shard $_es_k: there are $FULL_E2E_SHARDS shards (FULL_E2E_SHARDS)" >&2; exit 2; }
+  rm -rf "$ES"; mkdir -p "$ES"; ES="$(cd "$ES" && pwd)"
+  echo "$_es_k/$FULL_E2E_SHARDS" > "$ES/shard"; git rev-parse HEAD > "$ES/object"; echo 1 > "$ES/rc"
+  echo "### E2E SHARD $_es_k/$FULL_E2E_SHARDS (judged with the other shards by the e2e part) ###"
+  _es_why="$(full_shared_build_bad "${ALATYR_FULL_SHARED_BUILD:-}" "$(git rev-parse HEAD)")"
+  [ -z "$_es_why" ] || { echo "  FAIL e2e shard: $_es_why (ALATYR_FULL_SHARED_BUILD)"; exit 1; }
+  bash scripts/corpus_enum_check.sh > "$ES/corpus_enum.log" 2>&1 || { echo "  FAIL e2e shard: the git index and the worktree do not name the same .al corpus"; cat "$ES/corpus_enum.log"; exit 1; }
+  rm -f target/alatyr target/alatyr.s target/alatyr.o target/debug/alatyr target/debug/alatyr.s target/debug/alatyr.o
+  mkdir -p target/debug
+  cp "$ALATYR_FULL_SHARED_BUILD/alatyr" target/debug/alatyr && chmod 755 target/debug/alatyr || { echo "  FAIL e2e shard: could not install the shared Stage1"; exit 1; }
+  export ALATYR_FULL_MODULE_CHECKS=1   # as the serial E2E sees it (MODULE CHECKS below)
+  ALATYR_E2E_SHARD="$_es_k/$FULL_E2E_SHARDS" ALATYR_E2E_REBUILD=stale bash scripts/e2e.sh > "$ES/e2e.log" 2>&1
+  _es_rc=$?
+  cp target/e2e/shard-rows.tsv "$ES/rows.tsv" 2>/dev/null
+  full_sha256 target/e2e/cc/bin/alatyr > "$ES/snapshot.sha256"
+  grep -E '^\*\*\* e2e' "$ES/e2e.log"
+  if ! full_e2e_took_shared "$ES/e2e.log" target/e2e/cc/bin/alatyr "$ALATYR_FULL_SHARED_BUILD/alatyr"; then
+    echo "  FAIL e2e shard: did not measure the shared Stage1 (it rebuilt, or its snapshot is another binary)" | tee -a "$ES/e2e.log"
+    _es_rc=1
+  fi
+  [ "$_es_rc" = 0 ] || grep -E '^(FAIL|MISS)' "$ES/e2e.log" | head -20 | sed 's/^/  /'
+  echo "$_es_rc" > "$ES/rc"
+  echo "e2e shard: $(cat "$ES/shard") object=$(cat "$ES/object") rows=$(wc -l < "$ES/rows.tsv" 2>/dev/null | tr -d ' ') rc=$_es_rc"
+  exit "$_es_rc"
+fi
+
 ## A part given the build job's output (#2073) checks it and does not repeat the self-test; any other run
 ## runs it here, the FIXPOINT part included.
 SHARED_BUILD=""
@@ -500,6 +641,18 @@ else
   bash "$ROOT/scripts/full.sh" --self-test
   _full_self_test_rc=$?
   [ "$_full_self_test_rc" = 0 ] || { echo "  full gate self-test failed (rc=$_full_self_test_rc)"; exit 1; }
+fi
+
+## The e2e part judges gate.yml's E2E shards instead of running e2e.sh (#2073, E2E SHARDS above). Only
+## that part, and only on the shared build the shards ran on.
+E2E_SHARDS_DIR=""
+if [ -n "${ALATYR_FULL_E2E_SHARDS:-}" ]; then
+  if ! full_part_has e2e || [ -z "$SHARED_BUILD" ]; then
+    echo "$(full_refused) — ALATYR_FULL_E2E_SHARDS is for the part that runs E2E, on the build job's Stage1"
+    echo "    (ALATYR_FULL_SHARED_BUILD); this run is part '${FULL_PART:-<serial>}' (#2073). $(full_refused_end)"
+    exit 1
+  fi
+  E2E_SHARDS_DIR="$(cd "$ALATYR_FULL_E2E_SHARDS" 2>/dev/null && pwd)" || E2E_SHARDS_DIR="$ALATYR_FULL_E2E_SHARDS"
 fi
 
 SWEEP_ARGS=()
@@ -716,14 +869,34 @@ fi
 
 if full_part_runs e2e; then
 echo "### E2E ###"
-if [ -n "$SHARED_BUILD" ]; then
+if [ -n "$E2E_SHARDS_DIR" ]; then
+  ## gate.yml's shard jobs ran the rows; this stage judges their union (#2073, E2E SHARDS above).
+  echo "  the $FULL_E2E_SHARDS shards of gate.yml's e2e shard jobs, judged together (#2073):"
+  : > "$E2E_LOG"
+  while IFS= read -r _es_f; do
+    _es_d="$(dirname "$_es_f")"
+    { echo "=== e2e shard $(cat "$_es_f") ($_es_d) ==="; cat "$_es_d/e2e.log" 2>/dev/null; } >> "$E2E_LOG"
+    echo "    shard $(cat "$_es_f"): rc=$(cat "$_es_d/rc" 2>/dev/null) rows=$(wc -l < "$_es_d/rows.tsv" 2>/dev/null | tr -d ' ') $(grep -E '^\*\*\* e2e: (all green|FAILURES)' "$_es_d/e2e.log" 2>/dev/null | head -1)"
+    grep -E '^(FAIL|MISS)' "$_es_d/e2e.log" 2>/dev/null | head -10 | sed 's/^/      /'
+  done < <(find "$E2E_SHARDS_DIR" -mindepth 1 -maxdepth 3 -name shard -type f 2>/dev/null | sort)
+  ALATYR_E2E_LIST_ROWS=1 bash scripts/e2e.sh > "$LOGDIR/full_e2e_table.txt" 2>&1
+  _es_why="$(full_e2e_shards_bad "$E2E_SHARDS_DIR" "$(git rev-parse HEAD)" "$(awk 'NR == 1 { print $1 }' "$SHARED_BUILD/alatyr.sha256")" "$FULL_E2E_SHARDS" "$LOGDIR/full_e2e_table.txt")"
+  if [ -n "$_es_why" ]; then
+    printf '%s\n' "$_es_why" | sed 's/^/  FAIL e2e shards: /' | tee -a "$E2E_LOG"
+    fail=1
+  else
+    echo "  e2e shards: $FULL_E2E_SHARDS of $FULL_E2E_SHARDS green on the shared Stage1; their rows are this tree's table, $(wc -l < "$LOGDIR/full_e2e_table.txt" | tr -d ' ') rows, each once" | tee -a "$E2E_LOG"
+  fi
+elif [ -n "$SHARED_BUILD" ]; then
   ALATYR_E2E_REBUILD=stale bash scripts/e2e.sh > "$E2E_LOG" 2>&1
 else
   bash scripts/e2e.sh > "$E2E_LOG" 2>&1
 fi
+if [ -z "$E2E_SHARDS_DIR" ]; then
 grep -iE "\*\*\* e2e" "$E2E_LOG"
 grep -q "\*\*\* e2e: all green \*\*\*" "$E2E_LOG" || { echo "  FAILURES:"; grep -i "^FAIL" "$E2E_LOG" | head; fail=1; }
-if [ -n "$SHARED_BUILD" ]; then
+fi
+if [ -n "$SHARED_BUILD" ] && [ -z "$E2E_SHARDS_DIR" ]; then
   if full_e2e_took_shared "$E2E_LOG" target/e2e/cc/bin/alatyr "$SHARED_BUILD/alatyr"; then
     echo "  e2e measured the shared Stage1 (snapshot == build job's binary, no rebuild)"
   else
@@ -766,12 +939,17 @@ fi
 # behind but which a later `build` in this same checkout would replace under us. That makes this step
 # ORDER-DEPENDENT on the E2E step: fmt_corpus.sh honours $ALATYR and fails loud when it is absent
 # (it falls back to target/debug/alatyr only when $ALATYR is unset), so a reordering breaks visibly
-# rather than measuring a different compiler than the one the row counts above belong to.
+# rather than measuring a different compiler than the one the row counts above belong to. In a part
+# without E2E (`fmt`, #2073) there is no snapshot: it measures target/debug/alatyr, the Stage1 that part
+# installed from the build job (hash-checked) or built from the seed, the binary E2E's snapshot copies,
+# and no stage of that part builds the compiler after it.
 fi
 if full_part_runs fmt-corpus; then
 echo "### FMT CORPUS (fmt arbiter: test/ programs + src/ & lib/ modules) ###"
 FC_LOG="$LOGDIR/full_fmt_corpus.log"
-ALATYR="$ROOT/target/e2e/cc/bin/alatyr" bash scripts/fmt_corpus.sh --jobs 8 > "$FC_LOG" 2>&1
+FC_CC="$ROOT/target/e2e/cc/bin/alatyr"
+if [ -n "$FULL_PART" ] && ! full_part_has e2e; then FC_CC="$ROOT/target/debug/alatyr"; fi
+ALATYR="$FC_CC" bash scripts/fmt_corpus.sh --jobs 8 > "$FC_LOG" 2>&1
 fc_rc=$?
 # `fmt corpus selftest` is surfaced beside the coverage lines for the same reason the sweeps surface
 # theirs: it is the non-vacuity check on the two wall-clock ceilings and the ALLOW deciders, and a

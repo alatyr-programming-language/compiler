@@ -18,7 +18,15 @@
 # takes that Stage1 (ALATYR_FULL_SHARED_BUILD), after full.sh checks it is of this object, its self-test
 # passed and its sha256 is the recorded one. The `fixpoint` job does not wait: building Stage1 from the
 # seed is its stage, and it runs its own self-test. A failed build job skips the matrix, and the
-# aggregate reads every missing part as red. The `verdict` job turns
+# aggregate reads every missing part as red.
+#
+# SPLIT PARTS (#2073 step 2). With the build shared, the run was the build job plus its slowest part:
+# 12 + 58 (ir), and e2e took 84 (run 48754808561). So ir is two parts (`ir`: ir-verifier; `ir-checks`:
+# sign census, strict typed, ir diff), fmt-corpus, idiom and pilots are the part `fmt`, and E2E's rows
+# run in the `e2e-shard` jobs (`full.sh --e2e-shard k`, the build job's Stage1), which the `e2e` job
+# (`part (e2e)`) judges together: every shard of this object green, and their rows this tree's whole
+# table, each once. FIXPOINT's five compilations overlap where they do not depend on each other
+# (scripts/fixpoint.sh, OVERLAP). The stages and what each proves are unchanged. The `verdict` job turns
 # their logs into the gate's ONE verdict with `scripts/full_parts.sh --aggregate`. A part that is
 # missing, cancelled, red, or that ran other stages than its own reads as red. The run's log carries
 # exactly one `*** FULL GATE` line, the verdict job's, and exactly one `xbackend diff:` line, the corpus
@@ -37,6 +45,7 @@
 #                       then the aggregate verdict (its last `*** FULL GATE` line), plus the corpus
 #                       part's manifest files
 #   gate-<sha>-<part>   that part's full.sh output and its per-stage target/*.log
+#   e2e-shard-<sha>-<k> shard k's e2e.log, rows.tsv, rc, object, snapshot.sha256 and job.log (#2073)
 #   in gate-<sha>:
 #     corpus.manifest   the manifest this run GENERATED (byte-for-byte what `--write` would commit)
 #     explain.txt       `corpus_manifest.sh --explain` of the committed manifest against it
@@ -170,8 +179,9 @@ jobs:
         # The parts of scripts/full.sh's FULL_PART_TABLE. The verdict job compares the part logs with
         # the table, so a part added there and not here is a red gate, not a silent skip, and a part
         # here that the table does not name is red too.
-        # fixpoint is the `fixpoint` job above, which does not wait for `build`.
-        part: [e2e, corpus, ir, sweeps]
+        # fixpoint is the `fixpoint` job above, which does not wait for `build`; e2e is the `e2e` job
+        # below, which judges the `e2e-shard` jobs (#2073).
+        part: [fmt, corpus, ir, ir-checks, sweeps]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -244,8 +254,133 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  e2e-shard:
+    # One shard of E2E's rows (#2073 step 2): E2E alone took 74 minutes on one runner (run 48754808561).
+    # `full.sh --e2e-shard k` runs shard k of FULL_E2E_SHARDS on the build job's Stage1; it is not a part
+    # and prints no verdict. The `e2e` job judges the shards together.
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1..FULL_E2E_SHARDS of scripts/full.sh. The e2e part refuses a missing, extra or doubled shard.
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Make room for the nix store
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build the dev shell
+        run: nix develop -c true
+
+      - name: Take the build job's Stage1
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-${{ github.sha }}
+          path: target/shared-build
+
+      - name: E2E, one shard
+        env:
+          ALATYR_FULL_SHARED_BUILD: ${{ github.workspace }}/target/shared-build
+          # As for the parts: a ceiling on a child that does not terminate, scaled to a 4-core runner.
+          ALATYR_E2E_RUNTIME_TIMEOUT: 60s
+        run: |
+          ulimit -c 0
+          set -o pipefail
+          rc=0
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  e2e shard: ${{ matrix.shard }}"
+            nix develop -c bash scripts/full.sh --e2e-shard "${{ matrix.shard }}" target/e2e-shard; } 2>&1 | tee target/e2e-shard.log || rc=$?
+          mkdir -p target/e2e-shard
+          cp target/e2e-shard.log target/e2e-shard/job.log
+          exit "$rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-shard-${{ github.sha }}-${{ matrix.shard }}
+          path: target/e2e-shard/
+          if-no-files-found: warn
+          retention-days: 30
+
+  e2e:
+    # E2E's part (#2073): it runs the pre-build checks and judges the `e2e-shard` jobs, which ran the rows
+    # (scripts/full.sh, E2E SHARDS). It runs when a shard failed too, so its log names the shard and its
+    # rows; a missing shard is red there.
+    name: part (e2e)
+    needs: [build, e2e-shard]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Make room for the nix store
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build the dev shell
+        run: nix develop -c true
+
+      - name: Take the build job's Stage1
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-${{ github.sha }}
+          path: target/shared-build
+
+      - name: Take the E2E shards
+        uses: actions/download-artifact@v4
+        # A shard that uploaded nothing is judged missing by the part, not here.
+        continue-on-error: true
+        with:
+          pattern: e2e-shard-${{ github.sha }}-*
+          path: target/e2e-shards
+
+      - name: Full gate, one part
+        env:
+          ALATYR_FULL_PART: e2e
+          ALATYR_FULL_SHARED_BUILD: ${{ github.workspace }}/target/shared-build
+          ALATYR_FULL_E2E_SHARDS: ${{ github.workspace }}/target/e2e-shards
+        run: |
+          ulimit -c 0
+          set -o pipefail
+          mkdir -p parts target/e2e-shards
+          rc=0
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
+            nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log" || rc=$?
+          exit "$rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-${{ github.sha }}-e2e
+          path: |
+            parts/*.log
+            target/*.log
+            target/full_e2e_table.txt
+          if-no-files-found: warn
+          retention-days: 30
+
   verdict:
-    needs: [build, fixpoint, part]
+    needs: [build, fixpoint, e2e-shard, e2e, part]
     # Whenever the run itself was not cancelled, so a red, timed-out or cancelled part still yields a red
     # verdict rather than no verdict at all. A run superseded by a new push gets none: it is not a verdict
     # on anything, and a FAILURES line there would read as a cause.
@@ -274,7 +409,8 @@ jobs:
           # The build job's output first (#2073): a failed self-test or seed build is the cause of every
           # part that then did not run, and the aggregate reads those as missing, so red.
           if [ -f shared-build/build.log ]; then cat shared-build/build.log > gate.log; else : > gate.log; fi
-          echo "build job: ${{ needs.build.result }} (the self-test and the Stage1 of the e2e, corpus, ir and sweeps parts, #2073)" | tee -a gate.log
+          echo "build job: ${{ needs.build.result }} (the self-test and the Stage1 of every part but fixpoint, and of the e2e shards, #2073)" | tee -a gate.log
+          echo "e2e shard jobs: ${{ needs['e2e-shard'].result }} (judged by the e2e part, #2073)" | tee -a gate.log
           # Every part log the matrix uploaded, not only the table's, so a matrix part the table does
           # not name reaches the aggregate, which refuses it; gate.log in table order, then any extra
           # part (#1598). In full_parts.sh so its self-test plants the artifacts.
