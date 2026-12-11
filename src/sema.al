@@ -10103,7 +10103,15 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
         mx : Option(u64) = sema_mixed_signedness(e, a)
         match mx { Some(at) => { return Result(Ty, CheckErr).Err(signedness_conversion_err(usize(at))) }; None => {} }
         pae := sema_ptr_arith_err(e, a)
-        if pae != 0 { return Result(Ty, CheckErr).Err(pae) }
+        if pae != 0 {
+          ps0 : usize = (pae - PTR_ARITH_DIAG_MARKER) / 4
+          ps1 := sema_probe_line_start(src, ps0)
+          w0 := rt::fd_str(2, "PTRARITH ")
+          w1 := rt::fd_int(2, i64(pae % 4), deref(a))
+          w2 := rt::fd_str(2, " ")
+          w3 := rt::fd_str(2, str_at((src + ps1), sema_probe_line_len(src, ps1)))
+          w4 := rt::fd_str(2, "\n")
+        }
       }
       Result::Err(x) => {}
     }
@@ -10168,6 +10176,16 @@ sema_ptr_arith_err := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> CheckErr {
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => { 0 }
   }
+}
+sema_probe_line_start := fn(src : ptr(u8), s : usize) -> usize {
+  mut p := s
+  while p > 0 and str_at((src + p - 1), 1) != "\n" { p -= 1 }
+  p
+}
+sema_probe_line_len := fn(src : ptr(u8), s : usize) -> usize {
+  mut n : usize = 0
+  while n < 200 and str_at((src + s + n), 1) != "\n" { n += 1 }
+  n
 }
 ## #942 — Types §4.2/§4.3: a value that reaches a declared integer RESULT (an early `return <v>` or the
 ## fn's tail) and that sema recorded as an integer of the OTHER signedness needs a **numeric**
