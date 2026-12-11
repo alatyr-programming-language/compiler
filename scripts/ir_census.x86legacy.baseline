@@ -52,7 +52,18 @@
 # `*_struct_all_word_scalar` helpers that x86 emits through `emit_fn`; #2053 (`1e3453ed`) took corpus
 # from 2278 to 2275. `refused` was 921 there; #1573 adds its two ill-formed fixtures, so 923, as each
 # refusal above says why.
+#
+# #2072: `refused` now counts only the refused programs whose fixture does NOT state that refusal. A
+# program whose `## expect:` for x86_64 is `reject` (its `expect(x86_64)` line, else its unscoped one)
+# is counted as `refused-expected`, reported on every gate and held by no ceiling: refusing an
+# ill-formed program is its correct verdict. Measured on omen at `04b7cef7` (main) with its own Stage1,
+# `alatyr x86-ir` over all 3133 corpus programs: 927 refused, exactly the ceiling above, of which 606
+# state `reject` and 321 do not — 317 state nothing, and 4 state `run 42` and are refused:
+# test/inout_agg_whole_assign_in_alias.al, test/inout_agg_whole_assign_in_alias_part.al,
+# test/issue2031_sret_dst_arg_alias.al (above) and test/package/issue703_global_module_scope_qualified/
+# package.al. The ceiling is lowered from 927 to those 321. Every refusal listed above as `## expect:
+# reject` now sits under `refused-expected`; the prose stays as the record of why each was right.
 src=1761
 lib=982
 corpus=2282
-refused=927
+refused=321
