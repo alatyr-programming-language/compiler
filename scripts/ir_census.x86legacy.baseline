@@ -46,6 +46,14 @@
 #     `main` builds `S(o = Option.None)`, a struct literal of a type the builder does not lay out.
 #   refused +3: test/issue1981_reject_{inferred,operand,overload}_none.al — each `## expect: reject`
 #     with the CT-15 diagnostic, ill-formed by Comptime §3.3; refusing them is the right verdict.
+# #1994 slice 3 (struct and enum type arguments of generic instances) raises src by 5 on top of main's
+# value: 1763 -> 1768. Measured on omen against `04b7cef7` (src=1761) with the head Stage1's self-build,
+# fd 96 rows: 1766. The change adds six helpers to src/ir/build.al (`ib_call_inst`,
+# `ib_gen_call_agg_type`, `ib_gen_agg_ret`, `ib_inst_agg_arg`, `inst_sig_decl`, `ib_tparam_arg`). Each is
+# legacy for the reason its neighbours already are: `ib_gen_names`, `ib_gen_ks`, `ib_inst_ty` and
+# `ib_agg_named` stay legacy too (`selector` five, `unbuilt` `ib_gen_agg_ret`, the share epic #1992
+# tracks). Against that +6, the self-build's instance `ast::stmt_p[Stmt]` moves to the IR: -1. The same
+# change lowers corpus by 28 (2282 -> 2254 at the base), which the landing lowers.
 #
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
@@ -80,7 +88,7 @@
 # `*_struct_all_word_scalar` helpers that x86 emits through `emit_fn`; #2053 (`1e3453ed`) took corpus
 # from 2278 to 2275. `refused` was 921 there; #1573 adds its two ill-formed fixtures, so 923, as each
 # refusal above says why.
-src=1763
+src=1768
 lib=982
 corpus=2286
 refused=931
