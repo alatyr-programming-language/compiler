@@ -26,12 +26,13 @@
 # run in the `e2e-shard` jobs (`full.sh --e2e-shard k`, the build job's Stage1), which the `e2e` job
 # (`part (e2e)`) judges together: every shard of this object green, and their rows this tree's whole
 # table, each once. FIXPOINT's five compilations overlap where they do not depend on each other
-# (scripts/fixpoint.sh, OVERLAP). The stages and what each proves are unchanged. The `verdict` job turns
-# their logs into the gate's ONE verdict with `scripts/full_parts.sh --aggregate`. A part that is
-# missing, cancelled, red, or that ran other stages than its own reads as red. The run's log carries
-# exactly one `*** FULL GATE` line, the verdict job's, and exactly one `xbackend diff:` line, the corpus
-# part's. Each part prints `--- full part <part>: …`, which is not a gate verdict and contains no
-# `*** FULL GATE`.
+# (scripts/fixpoint.sh, OVERLAP). Step 3: the IR census is two stages in two parts, `ir` (ir-verifier)
+# and `ir-targets` (scripts/full.sh, THE IR CENSUS IN TWO STAGES). What each stage proves is unchanged.
+# The `verdict` job turns their logs into the gate's ONE verdict with `scripts/full_parts.sh
+# --aggregate`. A part that is missing, cancelled, red, or that ran other stages than its own reads as
+# red. The run's log carries exactly one `*** FULL GATE` line, the verdict job's, and exactly one
+# `xbackend diff:` line, the corpus part's. Each part prints `--- full part <part>: …`, which is not a
+# gate verdict and contains no `*** FULL GATE`.
 #
 # RESEED OWED (#2043). When every part is green but FIXPOINT, and FIXPOINT found exactly a stale seed
 # (seed != Stage1, Stage1 == Stage2), the verdict is `*** FULL GATE: RESEED OWED …` and the run
@@ -181,7 +182,7 @@ jobs:
         # here that the table does not name is red too.
         # fixpoint is the `fixpoint` job above, which does not wait for `build`; e2e is the `e2e` job
         # below, which judges the `e2e-shard` jobs (#2073).
-        part: [fmt, corpus, ir, ir-checks, sweeps]
+        part: [fmt, corpus, ir, ir-targets, ir-checks, sweeps]
     steps:
       - uses: actions/checkout@v4
         with:
