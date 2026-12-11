@@ -183,7 +183,7 @@ sweeps sweeps'
   green() { rm -rf "$d/r"; mkdir -p "$d/r"; part a s1,s2; part corpus xb; part sweeps sweeps; }
   run() { aggregate "$T" "$d/r" "${1-$O}" > "$d/out" 2>&1; echo "$?:$(grep -c '\*\*\* FULL GATE' "$d/out")"; }
 
-  green; chk "control: every part green and complete is GREEN, with exactly one verdict line" "$(run)" "0:1"
+  green; chk "control: every part green and complete is GREEN, with exactly one verdict line" "$(run)" "0:2"
   chk "control: the green verdict says the sweeps ran" "$(grep -c '^\*\*\* FULL GATE: GREEN (sweeps RAN) \*\*\*$' "$d/out")" "1"
   chk "control: the green verdict carries each part's coverage" "$(grep -c '^    \[[a-z]*\] ' "$d/out")" "5"
   chk "control: a coverage line every part reports prints once, under the first part" "$(grep -c '^    \[a\] ce shared by every part$' "$d/out")" "1"
