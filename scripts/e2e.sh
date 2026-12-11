@@ -10116,6 +10116,12 @@ check_ir_took ir_addr_array_local words alias bytes_at inferred
 check_ir_took issue1812_ptr_byte_array_local main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
+## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
+## `xs[k].f = side()` traps on `k` before `side()` runs — and a global word array element store keeps OP-10.
+run op13_store_order 31
+check_ir_took op13_store_order main
+run op13_store_index_check_first 132
+check_ir_took op13_store_index_check_first main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.

@@ -5855,20 +5855,13 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
 ## wasm selects it too: `addr @G` is the linear-memory base its legacy data emitter gave `G`
 ## (`agg_global_base`, handed to the selector by `wat.al`), where the same run lies one word per cell.
 ib_bx_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), ix : ptr(Expr)) -> Option(VRegId) {
-  bv : IbB = deref(bp)
-  bs : usize = lower_layout::ex_var_ns(b)
-  bn : usize = lower_layout::ex_var_nl(b)
-  if bn == 0 { return ib_no(bp, e, NyWhy.NwOutside) }
-  ## The same ambiguity refusal as `ib_global_decl`: a qualified path and a bare name share the Var
-  ## span, so two globals of one name cannot be told apart here.
-  gd : Option(u64) = ib_global_decl(bp, bs, bn)
+  gd : Option(u64) = ib_global_cells_decl(bp, b)
   mut di : usize = 0
   mut ok := false
   match gd { Some(x) => { di = usize(x); ok = true } None => {} }
   if not ok { return ib_no(bp, e, NyWhy.NwOutside) }
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   cells := lower_layout::global_word_array_cells(d)
-  if cells <= 0 { return ib_no(bp, e, NyWhy.NwOutside) }
   io : Option(i64) = ib_num_value(ix)
   mut iv : i64 = 0
   mut iok := false
@@ -5882,10 +5875,7 @@ ib_bx_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr),
   if not ib_ks_word(k) { return ib_no(bp, e, NyWhy.NwOutside) }
   ## The declared element type must agree with sema's record of this node — the same check
   ## `ib_bx_field` makes against the field's declared type.
-  lts := ast::local_type_span(bv.src, d.name_start, d.name_len)
-  es := lower_layout::arr_field_elem_span(bv.src, lts.s, lts.n)
-  if es.n == 0 { return ib_no(bp, e, NyWhy.NwOutside) }
-  ek : Option(IbKS) = ib_name_ks(bv.src, es.s, es.n)
+  ek : Option(IbKS) = ib_global_cell_ks(bp, d)
   mut dk : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   mut eok := false
   match ek { Some(x) => { dk = x; eok = true } None => {} }
@@ -5918,6 +5908,80 @@ ib_bx_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr),
   ofd := IbFld(off = ByteOff(usize(iv) * 8), ty = k.ty, sg = k.sg, be = false)
   lv := ib_load_at(bp, a, opa, ofd)
   Option(VRegId).Some(lv)
+}
+## The declaration of the module-global run of one-word cells the name `b` reads
+## (`lower_layout::global_word_array_cells` > 0), else `None`. The one answer `ib_bx_index_global` reads
+## and `ib_bs_index_global` writes. The same ambiguity refusal as `ib_global_decl`: a qualified path and
+## a bare name share the Var span, so two globals of one name cannot be told apart here.
+ib_global_cells_decl := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(u64) {
+  bs : usize = lower_layout::ex_var_ns(b)
+  bn : usize = lower_layout::ex_var_nl(b)
+  if bn == 0 { return Option(u64).None }
+  gd : Option(u64) = ib_global_decl(bp, bs, bn)
+  match gd {
+    Some(x) => {
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+      if lower_layout::global_word_array_cells(d) > 0 { return gd }
+    }
+    None => {}
+  }
+  Option(u64).None
+}
+## The kernel type the element of such a global `d` is declared with (`[T; N]`'s `T`).
+ib_global_cell_ks := fn(bp : ptr(mut IbB), d : Decl) -> Option(IbKS) {
+  src := ib_b_src(bp)
+  lts := ast::local_type_span(src, d.name_start, d.name_len)
+  es := lower_layout::arr_field_elem_span(src, lts.s, lts.n)
+  if es.n == 0 { return Option(IbKS).None }
+  ib_name_ks(src, es.s, es.n)
+}
+## `G[i] = v` into a module-global run of one-word cells, the place `ib_bx_index_global` reads (#2056).
+## The order is OP-10's (Types §6.4): the index, then the value at the declared element type, then the
+## bound check against the run's `N` (in a checked scope only) and the `store`. A literal index outside
+## the run is refused, as for the read. Answers false when `b` is no such global (nothing emitted).
+ib_bs_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), b : ptr(Expr), ix : ptr(Expr), v : ptr(Expr)) -> bool {
+  gd : Option(u64) = ib_global_cells_decl(bp, b)
+  match gd {
+    Some(x) => {
+      di := usize(x)
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+      cells := usize(lower_layout::global_word_array_cells(d))
+      eko : Option(IbKS) = ib_global_cell_ks(bp, d)
+      match eko {
+        Some(ek) => {
+          if ib_ks_word(ek) {
+            ix0 : IbIx = ib_index_below(bp, a, cells, ix)
+            match ix0 { IxRefused => { return true }; IxLit(i) => {}; IxVal(iv) => {} }
+            vo : Option(VRegId) = ib_value_ctx(bp, a, v, ek)
+            match vo {
+              Some(vv) => {
+                ga := ib_global_addr(bp, a, di, d)
+                match ix0 {
+                  IxLit(i) => {
+                    oga := o_vreg(ga)
+                    ib_store_at(bp, a, oga, IbFld(off = ByteOff(i * 8), ty = ek.ty, sg = ek.sg, be = false), vv)
+                  }
+                  IxVal(iv) => {
+                    q := ib_checked_gep(bp, a, ix, IbSeq.SqRef(ga, cells), iv, 8)
+                    oq := o_vreg(q)
+                    ib_store_at(bp, a, oq, ib_word_fld(ek), vv)
+                  }
+                  IxRefused => {}
+                }
+              }
+              None => {}
+            }
+            return true
+          }
+        }
+        None => {}
+      }
+      ib_refuse_stmt(bp, h, NyWhy.NwOutside)
+      return true
+    }
+    None => {}
+  }
+  false
 }
 
 ## ── fixed arrays (slice 3c, `docs/ir-slice-3.md` §7) ──
@@ -7249,6 +7313,7 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
     None => {}
   }
   if ib_bs_agarr_index_assign(bp, a, b, ix, v) { return }
+  if ib_bs_index_global(bp, a, h, b, ix, v) { return }
   ib_refuse_stmt(bp, h, NyWhy.NwOutside)
 }
 
@@ -7675,8 +7740,10 @@ ib_bs_agarr_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(
   }
   false
 }
-## `xs[i].f = v` of a scalar field `f` of a struct element, in the same order: the index, the value at the
-## field's declared type, then the checked element place and a `store`. Answers false when `b` is not an
+## `xs[i].f = v` of a scalar field `f` of a struct element, in OP-13's order (Memory §1.6 "Store", #2056):
+## the place first — the index and its check at its own site (CG-13), so `xs[10].f = f()` traps before
+## `f()` runs — then the value at the field's declared type, then the `store`. (The element's own check
+## after the value is OP-10's, for a whole element `xs[i] = v` only.) Answers false when `b` is not an
 ## aggregate-element array local (nothing emitted).
 ib_bs_agarr_field_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), b : ptr(Expr), ix : ptr(Expr), fs : usize, fl : usize, fv : ptr(Expr)) -> bool {
   gpo : Option(IbAgAt) = ib_agarr_place(bp, a, b)
@@ -7690,11 +7757,11 @@ ib_bs_agarr_field_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(
             Some(fld) => {
               x : IbIx = ib_index_below(bp, a, gp.n, ix)
               match x { IxRefused => { return true }; IxLit(i) => {}; IxVal(iv) => {} }
-              vo : Option(VRegId) = ib_value_ctx(bp, a, fv, IbKS(ty = fld.ty, sg = fld.sg))
-              match vo {
-                Some(vv) => {
-                  plo : Option(IbPlace) = ib_agarr_elem(bp, a, ix, gp, x)
-                  match plo { Some(pl) => { pb := ib_place_base(pl); ib_store_at(bp, a, pb, ib_fld_plus(fld, pl.off), vv) }; None => {} }
+              plo : Option(IbPlace) = ib_agarr_elem(bp, a, ix, gp, x)
+              match plo {
+                Some(pl) => {
+                  vo : Option(VRegId) = ib_value_ctx(bp, a, fv, IbKS(ty = fld.ty, sg = fld.sg))
+                  match vo { Some(vv) => { pb := ib_place_base(pl); ib_store_at(bp, a, pb, ib_fld_plus(fld, pl.off), vv) }; None => {} }
                 }
                 None => {}
               }
@@ -7785,64 +7852,77 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
   lv := ib_load_at(bp, a, opv, ib_word_fld(k))
   Option(VRegId).Some(lv)
 }
-## `deref(p) = v` of a scalar: `p` a pointer name declared `ptr(T)`, `T` a one-word kernel scalar; the
-## value first, then the pointer (the legacy order), then the `store`.
+## `deref(p) = v` (OP-13, Memory §1.6 "Store"; #2056): the place first — the pointer operand `pe`, any
+## operand whose declaration spells its pointee (`ib_deref_pointee`: a pointer name, a call, a field, a
+## `bitcast`, under `unchecked`) — then the value, then the store. So `deref(pl()) = rv()` runs `pl`
+## before `rv`. A one-word kernel scalar pointee is a `store` of the word (a narrower one stays refused:
+## a store through a pointer stays one word, `ib_bx_deref`). An aggregate pointee a place through a
+## pointer may be — an enum, or a struct `ib_struct_ptr_ok` admits, the rule a whole `deref(p)` read
+## takes (`ib_deref_agg_type`) — is built in its own object first, since it may read the pointee
+## (`deref(p) = P(a = p.b, b = p.a)`, #952), then copied into the place.
 ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), pe : ptr(Expr), dv : ptr(Expr)) {
-  ko : Option(IbKS) = ib_ptr_pointee_ks(bp, pe)
-  match ko {
-    Some(k) => {
-      if ib_ks_word(k) {
-        vo : Option(VRegId) = ib_value_ctx(bp, a, dv, k)
-        match vo {
-          Some(v) => {
-            po : Option(VRegId) = ib_bx(bp, a, pe)
-            match po {
+  po : Option(IbSpan) = ib_deref_pointee(bp, a, pe)
+  match po {
+    Some(ps) => {
+      ko : Option(IbKS) = ib_name_ks(ib_b_src(bp), ps.s, ps.n)
+      match ko {
+        Some(k) => {
+          if ib_ks_word(k) {
+            pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
+            match pvo {
               Some(pv) => {
-                if not kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) { ib_refuse_stmt(bp, h, NyWhy.NwDisagree); return }
-                opv := o_vreg(pv)
-                ib_store_at(bp, a, opv, ib_word_fld(k), v)
+                vo : Option(VRegId) = ib_value_ctx(bp, a, dv, k)
+                match vo { Some(v) => { opv := o_vreg(pv); ib_store_at(bp, a, opv, ib_word_fld(k), v) }; None => {} }
               }
               None => {}
             }
+            return
           }
-          None => {}
         }
-        return
+        None => {
+          sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
+          match sto {
+            Some(st) => {
+              if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) {
+                pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
+                match pvo {
+                  Some(pv) => {
+                    oo : Option(IbObj) = ib_agg(bp, a, dv, st)
+                    match oo {
+                      Some(o) => {
+                        pl := IbPlace(bk = OpndK.OkVReg, bv = i64(usize(pv)), di = st.di, s = st.s, n = st.n, off = 0)
+                        ib_copy_to_place(bp, a, pl, o.fr, st.size)
+                        ## Two legacy emitters store such a pointee as one word (#1727): `ir::fn_deref_whole`.
+                        fn_set_deref_whole(ib_b_f(bp))
+                      }
+                      None => {}
+                    }
+                  }
+                  None => {}
+                }
+                return
+              }
+            }
+            None => {}
+          }
+        }
       }
     }
     None => {}
   }
   ib_refuse_stmt(bp, h, NyWhy.NwOutside)
 }
-## The kernel scalar a pointer NAME's declared type `ptr(T)` points at.
-ib_ptr_pointee_ks := fn(bp : ptr(mut IbB), pe : ptr(Expr)) -> Option(IbKS) {
-  match deref(pe) {
-    Expr::Var(s, n) => {
-      if ib_names_global(bp, s, n) { return Option(IbKS).None }
-      bd : IbBind = ib_lookup(bp, s, n)
-      match bd {
-        BdVal(v, vts, vtn) => {
-          po : Option(IbSpan) = ib_pointee(bp, vts, vtn)
-          match po { Some(ps) => { return ib_name_ks(ib_b_src(bp), ps.s, ps.n) }; None => {} }
-        }
-        BdAgg(fr, sd, ts, tn) => {}
-        BdMem(mf, mns) => {}
-        BdMemRef(mrv, mrn) => {}
-        BdArr(af, ats, atn) => {}
-        BdArrI(xf, xn, xes, xen) => {}
-        BdArrRef(qv, qn, qes, qel) => {}
-        BdRef(rv, rsd, rts, rtn) => {}
-        BdView(wf, wes, wen) => {}
-        BdStr(sf) => {}
-        BdNone => {}
-      }
+## The pointer operand of `deref(pe) = v`, evaluated: a `ptr` value, else the statement is refused.
+ib_deref_assign_ptr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), pe : ptr(Expr)) -> Option(VRegId) {
+  po : Option(VRegId) = ib_bx(bp, a, pe)
+  match po {
+    Some(pv) => {
+      if kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) { return po }
+      ib_refuse_stmt(bp, h, NyWhy.NwDisagree)
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => {}
+    None => {}
   }
-  Option(IbKS).None
+  Option(VRegId).None
 }
 ## `ptr(x)`: the address of a local in memory — a WORD-tier struct local's object, an address-taken
 ## scalar local's (`ib_scan_taken` made it one), or a whole array local's (#1995). Sema's record of the
