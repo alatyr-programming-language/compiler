@@ -55,6 +55,19 @@
 # tracks). Against that +6, the self-build's instance `ast::stmt_p[Stmt]` moves to the IR: -1. The same
 # change lowers corpus by 28 (2282 -> 2254 at the base), which the landing lowers.
 #
+# #1988 (TOOL-29) raises src and corpus by exactly what it adds, measured on omen with the head
+# Stage1 (`alatyr build`, fd 96 rows) against the base's: src +1, corpus +3; lib and refused do not
+# move. On main `aec2f8b0` (src=1763 lib=982 corpus=2286 refused=931, after #1979 and #1981): src
+# 1763 -> 1764, corpus 2286 -> 2289.
+#   src +1: `fmt::fmt_emit_postfix_args`, the forwarder through which the postfix renderer reaches
+#     `fmt_emit_arg_list`: that function takes eight parameters, and the x86 selector refuses a call
+#     with more than six arguments (`src/lower/isel.al`: the legacy stack-argument layout is not
+#     modelled). The fifteen other new functions are IR-selected; the renderer reads its indent
+#     from the buffer so that each stays at six parameters.
+#   corpus +3: test/fmt_wrap_member_chain.al — `bump` takes a `fn` value, and `main` passes it the
+#     lambda (`fmt_wrap_member_chain::` at 13:19) that is the always multi-line link TOOL-29 names;
+#     the IR builder builds none of the three (NotYet, `unbuilt`), as for every corpus `fn` value.
+#
 # refused=923 — 918 at `6432fd5e`, plus five programs that joined the corpus on top of it. Each
 # refusal is right, and none is the census swallowing a program it should still emit:
 #   test/issue1762_local_value_callee_neg.al — `## expect: reject "type mismatch at line 6"`; the
@@ -88,7 +101,24 @@
 # `*_struct_all_word_scalar` helpers that x86 emits through `emit_fn`; #2053 (`1e3453ed`) took corpus
 # from 2278 to 2275. `refused` was 921 there; #1573 adds its two ill-formed fixtures, so 923, as each
 # refusal above says why.
-src=1768
+#
+# #2072: `refused` now counts only the refused programs whose fixture does NOT state that refusal. A
+# program whose `## expect:` for x86_64 is `reject` (its `expect(x86_64)` line, else its unscoped one)
+# is counted as `refused-expected`, reported on every gate and held by no ceiling: refusing an
+# ill-formed program is its correct verdict. Measured on omen at `04b7cef7` (main) with its own Stage1,
+# `alatyr x86-ir` over all 3133 corpus programs: 927 refused, exactly the ceiling above, of which 606
+# state `reject` and 321 do not — 317 state nothing, and 4 state `run 42` and are refused:
+# test/inout_agg_whole_assign_in_alias.al, test/inout_agg_whole_assign_in_alias_part.al,
+# test/issue2031_sret_dst_arg_alias.al (above) and test/package/issue703_global_module_scope_qualified/
+# package.al. The ceiling is lowered from 927 to those 321. Every refusal listed above as `## expect:
+# reject` now sits under `refused-expected`; the prose stays as the record of why each was right.
+# Replayed on #2068's head `106ba415` (with #2067) merged with this change, its own Stage1: 931
+# refused, 610 stated (606 + the four `## expect: reject` fixtures of #1979/#1981, whose `refused`
+# raises above now count as `refused-expected`), 321 unstated. src/lib/corpus are main's at `aec2f8b0`.
+#
+# Merged with main after #2081 and #1988: #1994 slice 3's +5 sits on main's src=1764, so 1769;
+# corpus and refused are main's (2289, 321), lowered further at the landing.
+src=1769
 lib=982
-corpus=2286
-refused=931
+corpus=2289
+refused=321

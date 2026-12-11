@@ -145,6 +145,7 @@ aarch64	test/enum_sret_wide_match_call.al	run/133	#577
 aarch64	test/enum_str_payload.al	run/133	#1203
 aarch64	test/enum_struct_payload.al	run/133	#1191
 aarch64	test/fixed_array_len.al	run/133	#1187
+aarch64	test/fmt_wrap_member_chain.al	run/133	#1196
 aarch64	test/fn_value_bound_callee.al	run/133	#1189
 aarch64	test/fn_value_enum_ret.al	run/133	#1189
 aarch64	test/fn_value_expr_callee.al	run/133	#1189
@@ -911,6 +912,7 @@ riscv64	test/enum_sret_wide_match_call.al	run/133	#577
 riscv64	test/enum_str_payload.al	run/133	#1203
 riscv64	test/enum_struct_payload.al	run/133	#1191
 riscv64	test/fixed_array_len.al	run/133	#1187
+riscv64	test/fmt_wrap_member_chain.al	run/133	#1196
 riscv64	test/fn_value_bound_callee.al	run/133	#1189
 riscv64	test/fn_value_enum_ret.al	run/133	#1189
 riscv64	test/fn_value_expr_callee.al	run/133	#1189
@@ -1675,6 +1677,7 @@ wasm	test/enum_struct_payload.al	run/134	#1190
 wasm	test/enum_unit_local_cmp.al	run/134	#1192
 wasm	test/fixed_array_len.al	run/134	#1187
 wasm	test/fmt_comptime_var_arm_stmt.al	run/134	#1191
+wasm	test/fmt_wrap_member_chain.al	run/134	#1196
 wasm	test/fn_value_bound_callee.al	run/134	#1189
 wasm	test/fn_value_enum_ret.al	run/134	#1189
 wasm	test/fn_value_expr_callee.al	run/134	#1189

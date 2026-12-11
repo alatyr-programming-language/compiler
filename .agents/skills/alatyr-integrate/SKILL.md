@@ -317,7 +317,7 @@ The screening is where the safety lives, and all of it happens before anything i
 
 The merge queue does this screening and gating mechanically: after the §2 review, run
 `scripts/queue.sh --enqueue N=<the reviewed head sha>`, and the timer on omen composes, gates, bisects and publishes (#1127;
-the rules are in the script's header), with the PHASE 6c baseline commit (§4) when the gate added coverage. Only the integrator enqueues. A batch built by hand instead
+the rules are in the script's header), with the PHASE 6c baseline commit (§4) when the gate moved the xbackend baseline; a follow of the IR floors and x86 legacy ceilings alone rides in the next merge the queue composes instead (#2074, §4). Only the integrator enqueues. A batch built by hand instead
 uses the manual merge above and the §4 gate, and keeps the push its own leased statement.
 
 Three boundaries bound this, and each of them was measured rather than imagined:
@@ -343,8 +343,8 @@ Three boundaries bound this, and each of them was measured rather than imagined:
 
 A reseed is owed when the gate says `*** FULL GATE: RESEED OWED …` (#2043: every stage green but
 FIXPOINT, which found `seed != Stage1` with `Stage1 == Stage2`; `full.sh` exits 3, and gate.yml concludes
-`success` with a warning annotation). It is never GREEN: `land.sh` and the queue refuse it as they
-refused its FAILURES before. If a reseed is owed, it is committed **onto `M` before the gate runs**, so that the fixpoint that is
+`success` with a warning annotation). It is never GREEN: `land.sh` refuses it as it refused its
+FAILURES before, and the queue promotes it and holds it for you (below). If a reseed is owed, it is committed **onto `M` before the gate runs**, so that the fixpoint that is
 verified is the fixpoint that ships: land the `src/` change → **bump the version set first** (the
 three rows marked *before the build* in the table below) → seed builds Stage1 → Stage1 builds
 Stage2 → Stage2 builds Stage3 → require `Stage1 == Stage2 == Stage3` in the **emitted GAS**,
@@ -379,6 +379,24 @@ four distinguishable line shapes, every insertion immediately before a byte load
 and pointer the three preceding lines set up. One recognizable pattern, repeated, is what a
 reviewable delta looks like. A delta that resists a one-sentence characterization is the signal to
 stop and find out why, not to promote and let the next reseed inherit the question.
+
+**In the queue, a RESEED OWED gate is promoted and held for you** (#2074). The queue no longer
+bisects it as red: the whole set (a stack member: the object under it, once `main` is that object)
+goes to the base's `scripts/promote.sh prepare <patch+1> --base <gated object>`, the queue fills the
+markers it can answer (the WHY names the members, the version class is PATCH, the subject and the
+CHANGELOG line), commits with `promote.sh commit`, checks the commit is the atomic set on the gated
+object alone, and gates that stack once more. Every PR gets the label `reseed-owed`. A green stack is
+**held** (`queue.sh --status`; the PR comment carries the `delta.txt` summary and
+`promotion-held: <sha>`) and nothing else lands meanwhile. You read the normalized seed delta
+(`target/queue/promotion/delta.txt` and `delta.diff` on omen) and state it in one sentence, the
+pass condition above, then run on omen
+`scripts/queue.sh --accept-promotion <PR>=<held sha> "<one sentence>."`. The next pass pushes exactly
+the held object, with the sentence in the landing comment; the tree's HISTORY entry and commit message
+point to the PR's `promotion-delta:` line. A delta you cannot describe in one sentence is not
+accepted: find out why. The hold is dropped (and the set composed again) when `main` moves, a member's
+head moves, or a member leaves the queue. A red promotion gate, a prepare or commit that refuses, and
+a solo landing that meets RESEED OWED are handed to you: `queue` off, `reseed-owed` on, never
+`queue-failed`; promote by hand as below.
 
 A self-promote also **releases a version**, in the same commit that replaces the seed. `version` in the
 repository's own `package.al` is the compiler's identity: it is part of the input tree, so it stays
@@ -651,6 +669,31 @@ the one `x86 legacy gate: every set at or below its legacy ceiling (…)` line, 
 says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
 raises a number, or that touches any line but those three, so a ceiling goes up only in a reviewed PR.
 
+**In the queue, a follow of floors and ceilings alone rides in the next merge** (#2074). When the
+gate's xbackend move is zero, the queue pushes the gated object with no follow commit and records the
+gate's lines as a pending follow (`target/queue/pending-follow/` on omen; `queue.sh --status` shows
+it). The next merge it composes onto that object, the first member's, is rebuilt by the base's
+`land.sh --follow-into-merge`: the same parents and message, the same `fl_follow_text` arithmetic on
+the first parent's files, and a `Baselines-follow: <gated sha> (…)` section quoting the gate's lines.
+`follow_merge_ok` (land.sh) and `queue_follow_merge_ok` (queue.sh) refuse a merge whose baseline files
+differ from that by one unit, that moves another baseline file, whose first parent is not the gated
+object, or whose member changes a baseline file; then that merge is gated, and the pushed tip is
+exactly the gated object. The provenance walk (below) asks `follow_merge_ok` of every merge carrying
+the section. Lagging floors and ceilings are only looser, by one landing's delta, and the queue's gate
+applies them first, so no landing uses the slack; a lane gating on `main`'s tip may. An xbackend move
+is never deferred (a lagging baseline turns every gate on `main` red, #1309): it keeps the follow
+commit, which then carries the floors too. A follow is **never dropped**: a ceiling left looser than
+`main` measures lets a landing regress by up to the slack and still pass (#2070 criterion 5). When
+the next merge cannot carry it — `main` moved past the gated object, a solo landing (land.sh gates
+`main` as it stands), land.sh or the queue refused the carrying merge, or land.sh could not run — the
+queue publishes the old follow commit at once and composes the batch again on it. On a moved `main`
+it applies each `<key>=A` still in `main`'s file; a key a later commit set is that commit's. A follow
+that cannot be published stays recorded and ends the pass; a human looks at queue.log. With nothing
+queued for 24 h (`ALATYR_QUEUE_FOLLOW_IDLE`), the queue publishes the old follow commit too. Before a
+hand landing, publish a pending follow (`queue.sh --status` names it) the same way, with
+`land.sh --baselines-follow <main> target/queue/pending-follow/lines <PR>...` on omen; the hand
+landing's own PHASE 6c commit follows as before.
+
 When the gate ran on `.github/workflows/gate.yml` rather than locally, do PHASE 6a by hand on the
 detached merge. Run `--check-delta "$BASE_MANIFEST" corpus.manifest scripts/corpus.expected-delta`
 on the artifact (it must exit 0), copy the artifact over `scripts/corpus.manifest`, and commit that
@@ -676,7 +719,9 @@ classification, docs-only gate, snapshot comparison, and leased push in this pro
 **Provenance (PHASE 1b).** land.sh refuses to build on a `main` whose tip did not come through a pull
 request. It asks GitHub for the tip's PR. It also accepts a short tail of the commits this procedure
 appends after a PR merge: a one-file oracle commit, an `xbackend_diff.baseline` commit, and a reseed
-(`seed/alatyr` plus its companions). Anything else is a direct push that no gate saw. Find out what
+(`seed/alatyr` plus its companions). A PR merge that carries a `Baselines-follow:` section (#2074, §4)
+must move the baselines by exactly the gate lines it quotes (`follow_merge_ok`), or the walk refuses
+it. Anything else is a direct push that no gate saw. Find out what
 it is. If it is acceptable, acknowledge it for one run with `ALATYR_LAND_ACCEPT_BASE=<that sha>
 scripts/land.sh <pr>`, and say so in the landing report. A GitHub API failure is a refusal, not a pass.
 
@@ -710,7 +755,9 @@ git push origin "$M:refs/heads/main" --force-with-lease=refs/heads/main:"$BASE"
 
 The lease is the integrator token: it fails, server-side, if `main` moved after `BASE` was read. When
 it fails, the PR is re-merged and re-gated — there is no version of this where a tree reaches `main`
-without a gate having seen that exact tree.
+without a gate having seen that exact tree. A queue landing whose merge carries the previous landing's
+floors follow (§4, #2074) is no exception: the follow is applied before the gate, so the pushed object
+is still the gated one, and the acceptance comment names the follow it carries.
 
 The post-landing steps below are mandatory and happen only after the push succeeds. Read the PR's
 head repository and branch; do not guess them from a local ref:
