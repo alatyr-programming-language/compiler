@@ -8711,6 +8711,13 @@ build_reject_has unchecked_mixed_signedness "implicit signed/unsigned conversion
 build_reject_has signedness_mixed_compare "implicit signed/unsigned conversion"
 build_reject_has signedness_mixed_literal_default "implicit signed/unsigned conversion"
 run signedness_spelled_ok 42
+## #2055 / Memory §4.5, MEM-17 -- pointer arithmetic is `p + n` / `p - n` with an unsigned byte offset:
+## a signed offset, an integer on the left (`n + p`) and two pointers (`p - q`) are refused, each located.
+build_reject_has reject_mem17_signed_offset "with a SIGNED offset"
+build_reject_has reject_mem17_int_plus_ptr "an INTEGER plus or minus a POINTER"
+build_reject_has reject_mem17_ptr_minus_ptr "two POINTERS in one arithmetic operator"
+check_reject_has reject_mem17_signed_offset "with a SIGNED offset"
+run mem17_ptr_offset_forms 42
 run signedness_shadow_records 42
 ## #942 -- the same rule at a RESULT sink: an early `return` and a fn tail whose recorded integer type
 ## differs in signedness from the declared result are refused at the returned value, worded for one

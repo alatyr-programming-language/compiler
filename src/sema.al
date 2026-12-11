@@ -339,6 +339,26 @@ SEAM_CMP_GRANT_DIAG_MARKER : usize = 6902500000000000000
 seam_cmp_outside_grant_err := fn(s : usize) -> CheckErr {
   SEAM_CMP_GRANT_DIAG_MARKER + diag_span(s) * 4
 }
+## #2055 / Memory §4.5, MEM-17 — an operator that is not pointer arithmetic although a pointer meets it:
+## pointer arithmetic is `p + n` / `p - n` with `n` unsigned, so a signed `n`, an integer on the left
+## (`n + p`) and two pointers (`p - q`) are ill-formed. The shape (`PtrArithShape`) rides in the low two
+## bits. Placed above SEAM_CMP_GRANT_DIAG_MARKER and below SCALAR_FIELD_ACCESS_DIAG_MARKER, so only the
+## seam window's upper bound moves and every other decoded CheckErr range stays byte-identical.
+PTR_ARITH_DIAG_MARKER : usize = 6902750000000000000
+pub PtrArithShape := enum { PaSigned, PaIntLeft, PaTwoPtrs }
+ptr_arith_err := fn(s : usize, shape : PtrArithShape) -> CheckErr {
+  mut low : usize = 0
+  match shape { PaSigned => { low = 0 }; PaIntLeft => { low = 1 }; PaTwoPtrs => { low = 2 } }
+  PTR_ARITH_DIAG_MARKER + diag_span(s) * 4 + low
+}
+## The message of a `ptr_arith_err` code, `raw` being the code less the marker. One wording for the
+## `check` and the build renderers (driver).
+pub ptr_arith_msg := fn(raw : usize) -> str {
+  low := raw % 4
+  if low == 0 { return "pointer arithmetic with a SIGNED offset: `p + n` and `p - n` take an unsigned `n`, a count of bytes (Memory §4.5, MEM-17) - convert the offset to an unsigned type, `usize(n)`, or step back with `p - m`" }
+  if low == 1 { return "an INTEGER plus or minus a POINTER: pointer arithmetic is written pointer first, `p + n` / `p - n` (Memory §4.5, MEM-17) - write `p + n`" }
+  "two POINTERS in one arithmetic operator: `p - q` is not pointer arithmetic (Memory §4.5, MEM-17) - a distance is `bitcast(usize, p) - bitcast(usize, q)`, inside `unchecked`"
+}
 enum_field_access_err := fn(s : usize) -> CheckErr { ENUM_FIELD_ACCESS_DIAG_MARKER + diag_span(s) * 4 }
 ## Issue #703 / Types §6.1 — a FIELD ACCESS whose OWNER is a plain SCALAR (`sema_scalar_owner_field_err`).
 ## Placed above SEAM_CMP_GRANT_DIAG_MARKER and below the CT window, so only the seam window's upper bound
@@ -10082,6 +10102,8 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
         ## is a NUMERIC conversion, always explicit, and no operator takes an `iN` and a `uM`.
         mx : Option(u64) = sema_mixed_signedness(e, a)
         match mx { Some(at) => { return Result(Ty, CheckErr).Err(signedness_conversion_err(usize(at))) }; None => {} }
+        pae := sema_ptr_arith_err(e, a)
+        if pae != 0 { return Result(Ty, CheckErr).Err(pae) }
       }
       Result::Err(x) => {}
     }
@@ -10107,6 +10129,44 @@ sema_mixed_signedness := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> Option(u64
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => { Option(u64).None }
+  }
+}
+## #2055 / Memory §4.5, MEM-17 — is `e` a pointer value by the records: recorded as a pointer, or itself
+## `x + n` / `x - n` over a pointer `x`. The checker still types `p + n` as an integer (the #529 seam),
+## so `src + p + 1` is `(src + p) + 1` with the inner sum recorded at `usize`.
+sema_ptr_valued := fn(e : ptr(Expr)) -> bool {
+  t0 : ir::VTy = sema_sty_get(e)
+  c : ir::VCls = t0.cls
+  match c { VcPtr => { return true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcFloat | VcAgg => {} }
+  match deref(e) {
+    Expr::Bin(op, l, r) => { ir::op_is_additive(op) and sema_ptr_valued(l) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## #2055 / Memory §4.5, MEM-17 — the refusal of a `+` or `-` that a pointer meets and that is not
+## `p + n` / `p - n` with an unsigned `n`: a pointer on the right (`n + p`, `p - q`), or a signed `n`. A
+## literal `n` takes `usize` from its position and is well-formed. `0` when `e` is none of these.
+sema_ptr_arith_err := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> CheckErr {
+  match deref(e) {
+    Expr::Bin(op, l, r) => {
+      if not ir::op_is_additive(op) { return 0 }
+      lp := sema_ptr_valued(l)
+      if sema_ptr_valued(r) {
+        if lp { return ptr_arith_err(s_of(e, a), PtrArithShape.PaTwoPtrs) }
+        return ptr_arith_err(s_of(e, a), PtrArithShape.PaIntLeft)
+      }
+      if not lp { return 0 }
+      rt0 : ir::VTy = sema_sty_get(r)
+      if ir::vty_is_int(rt0) and ir::vty_same_sign(rt0, ir::vty_s(8)) { return ptr_arith_err(s_of(r, a), PtrArithShape.PaSigned) }
+      0
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { 0 }
   }
 }
 ## #942 — Types §4.2/§4.3: a value that reaches a declared integer RESULT (an early `return <v>` or the
