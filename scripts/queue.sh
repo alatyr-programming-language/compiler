@@ -715,7 +715,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     ! ( STACK=(a b c); SV=("" g ""); queue_stack_decided )
   _ck $? stack-decided-waited-past-a-green-deepest-or-not-for-a-deeper-one
   ( STACK=(a b c); SV=("" "" g); queue_stack_keeps 0 && queue_stack_keeps 1 && ! queue_stack_keeps 2 ) &&
-    ! ( STACK=(a b c); SV=("" r ""); queue_stack_keeps 0 )
+    ! ( STACK=(a b c); SV=("" r ""); queue_stack_keeps 0 ) && ! ( STACK=(a b c); SV=(r "" g); queue_stack_keeps 1 ) &&
+    ! ( STACK=(a b c); SV=("" p g); queue_stack_keeps 0 )
   _ck $? stack-cleanup-cancelled-a-run-a-green-deepest-contains-or-kept-one-it-does-not
   [ "$(queue_stack_plan B M g g g)" = "land 0 moved" ]; _ck $? stack-plan-landed-on-a-main-that-moved
   [ "$(queue_stack_plan "" "" g)" = "land 0 moved" ]; _ck $? stack-plan-landed-with-no-base
@@ -1819,8 +1820,11 @@ queue_stack_build() { # PR...
   say "stacks on $STACK_BASE:$(for i in "${!STACK[@]}"; do printf ' S%d=%s(+#%s)' $((i + 1)) "${STACK[i]:0:12}" "${STACK_FOR[i]}"; done)"
 }
 ## Is the round decided? Every stack up to and including the first one that is not green has a verdict;
-## or (#2093) the DEEPEST stack is green and no stack below it is red or owes a promotion, so no verdict
-## still to come can change what lands: the shallower runs are cancelled (they are contained in it).
+## or (#2093) the DEEPEST stack is green and no stack below it is red or owes a promotion AT THIS POLL.
+## A red still to come below it would have stopped the landing under queue_stack_plan's rule, but the
+## green deepest stack gated every member below it whole, so landing it is right whichever verdict comes
+## later: the rule is "no red seen by the time the deepest is green", by design. The shallower runs it
+## contains are left to finish (queue_stack_keeps), not cancelled.
 queue_stack_decided() {
   local v last
   last="${SV[${#STACK[@]} - 1]:-}"
@@ -1878,8 +1882,10 @@ queue_stack_gate() {
 ## (#2093) is left to finish instead: its cancellation would count against the cancelled-gate share of
 ## #2070, and it costs the pool no more than the wait for it did.
 queue_stack_keeps() { # index -> 0 when the run of stack <index> is left running
-  local n="${#STACK[@]}"
-  [ "$n" -gt 0 ] && [ "$1" -lt $((n - 1)) ] && [ "${SV[$((n - 1))]:-}" = g ]
+  local n="${#STACK[@]}" v
+  [ "$n" -gt 0 ] && [ "$1" -lt $((n - 1)) ] && [ "${SV[$((n - 1))]:-}" = g ] || return 1
+  for v in ${SV[@]+"${SV[@]}"}; do case "$v" in r|p) return 1 ;; esac; done   # the landing's condition
+  return 0
 }
 queue_stack_cleanup() {
   local i id
