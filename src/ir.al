@@ -1907,7 +1907,7 @@ pub Construct := enum {
 pub construct_name := fn(c : Construct) -> str {
   match c {
     CGeneric => { "generic function (needs a mono instance)" }; CEmpty => { "empty body" }
-    CInstTArg => { "generic instance: a type argument that is not a built-in scalar or pointer name" }
+    CInstTArg => { "generic instance: a type argument that is not a built-in scalar or pointer name, nor a struct or enum name" }
     CInstSig => { "generic instance: a parameter or result outside the scalar convention" }
     CInstSpell => { "generic instance: the body spells a type parameter or holds a comptime/lambda construct" }
     CSignature => { "signature (a parameter or result that is not a kernel scalar)" }
@@ -3173,6 +3173,11 @@ pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi 
   out : BuildOut = build_inst(p, decls, src, gi, ii, t, a, why)
   ast::bitcast_identity_reerase()
   sel_verified(p, src, d, out, a)
+}
+## #1994 slice 3: generic `gi` as its instance at `t` presents its result to a selector (`build`'s
+## `inst_sig_decl`): a `-> T` at a struct or enum argument reads as that argument.
+pub inst_result_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena) -> Decl {
+  inst_sig_decl(decls, src, gi, t, a)
 }
 ## A built function the verifier accepts goes to the selector; a verifier refusal is a located internal
 ## error on stderr (docs/ir.md §5) and the function stays legacy, as does a refused one.

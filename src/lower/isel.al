@@ -722,7 +722,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
   cio : Option(u64) = sx_sym_di(x, ip)
   match cio {
     Some(ci) => {
-      cd : Decl = deref(lower_ctx::decl_get(x.decls, usize(ci)))
+      mut cd : Decl = deref(lower_ctx::decl_get(x.decls, usize(ci)))
       ## IR-40 (#1786): a generic instance is called at the label `emit_program` defines it under
       ## (`emit_generic_label`, the one mangling its definition and every legacy call site use), and
       ## only when that definition is certain (`x86_inst_label_ok`); a plain callee at its bare label.
@@ -734,6 +734,10 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
           if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3) { return false }
           inst = true
           t = w
+          ## #1994 slice 3: a `-> T` result at a struct or enum argument is received at that
+          ## argument's word count (`sx_agg_res`).
+          mut ca := a
+          cd = ir::inst_result_decl(x.decls, x.src, usize(ci), w, ca)
         }
         None => { if not sx_plain_label(x, cd) { return false } }
       }
@@ -1140,10 +1144,14 @@ x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src
 ## no narrow-element view, and the builder, the verifier and this selector all take it. Answers
 ## whether it did; on false nothing was written and the caller emits the instance the legacy way.
 pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
-  d : Decl = deref(lower_ctx::decl_get(decls, gi))
   if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) { return false }
-  if ir::sig_has_narrow_view(src, d) { return false }
   mut ia := a
+  ## #1994 slice 3: a `-> T` result at a struct or enum argument is selected at that argument's
+  ## convention. Legacy defines and calls an instance without the hidden result pointer whatever its
+  ## result (#1324, as `sx_call` keeps), so an instance whose result would take one stays legacy.
+  d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
+  if ir::sig_has_narrow_view(src, d) { return false }
+  if fn_returns_sret(d, decls, src, ia) { return false }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
   x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
