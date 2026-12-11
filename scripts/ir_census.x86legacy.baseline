@@ -107,7 +107,15 @@
 # Replayed on #2068's head `106ba415` (with #2067) merged with this change, its own Stage1: 931
 # refused, 610 stated (606 + the four `## expect: reject` fixtures of #1979/#1981, whose `refused`
 # raises above now count as `refused-expected`), 321 unstated. src/lib/corpus are main's at `aec2f8b0`.
-src=1764
+#
+# #2055 (MEM-17, slice 2): the shared IR builds `p + n` / `p - n` over any pointee as `gep p, n, 1`.
+# Measured on omen with each tree's own Stage1, `scripts/ir_census.sh --gate`: main `a70c8b51` read
+# src=1764 lib=982 corpus=2289; the change merged on it read src=1729 lib=982 corpus=2290. src is
+# lowered to 1729 (35 functions off `emit_fn`). corpus is +1 on top of main's value: the new fixture
+# test/mem17_gep_any_pointee.al adds six functions, of which `second`, `half`, `back`, `via_call` and
+# `id` are IR-selected, and `main`, which takes `ptr(w[0])` (`NotYet(expr AddrOf)`), is emitted by the
+# legacy path. It answers 42 there too.
+src=1729
 lib=982
-corpus=2289
+corpus=2290
 refused=321
