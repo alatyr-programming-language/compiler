@@ -21,9 +21,21 @@
 #   is named as theirs, and when no selected fixture has a row, no e2e runs (#1294);
 # - the sweep of each backend whose emitter changed (`src/aarch64*` a64, `src/riscv64*` rv64,
 #   `src/wat*` wasm); all three for any other compiler change except the x86-only emit files that
-#   scripts/sweeps.sh also exempts; none for a `lib/`- or `test/`-only change (the full gate runs them).
+#   scripts/sweeps.sh also exempts; none for a `lib/`- or `test/`-only change (the full gate runs them);
+# - FULL GATE SELF-TEST (`scripts/full.sh --self-test`, every decider's planted rows) for any `scripts/`
+#   file or a change to the lane skill (#2078);
+# - a Stage1 only when a planned stage runs one, or src/, package.al or seed/ changed; otherwise the
+#   NOT RUN line names STAGE1 (#2078: three runs whose plan held no stage, 918-1225 s, were nothing but it).
 #
-# ## Usage (inside `nix develop`, on omen for the timing target of < 5 min)
+# ## Time and the run log (#2078)
+#
+# The verdict line carries the wall time from the start of the plan. Every run appends one row to
+# `<git common dir>/alatyr-pre-gate/runs.tsv` (ALATYR_PRE_GATE_STATE overrides the directory): date
+# (UTC, at the verdict), base, head (`+dirty` when the tree is), seconds, verdict, ran, host, 1-min
+# load at the start, tab-separated. Stage1s are cached beside it, keyed by content, and shared by
+# every worktree of the clone.
+#
+# ## Usage (inside `nix develop`, on omen for the timing target of <= 600 s)
 #
 #   bash scripts/pre_gate.sh [<base>]   base defaults to `git merge-base HEAD origin/main`
 #   bash scripts/pre_gate.sh --plan [<base>]   print the plan and run nothing
@@ -39,12 +51,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PG_X86_ONLY="src/lower.al src/regalloc.al src/lower_asm.al"   # = scripts/sweeps.sh X86_ONLY
 PG_MAX="${ALATYR_PRE_GATE_MAX_FIXTURES:-400}"
 
-## The planner, pure: changed paths on stdin, one per line. Prints `e2e all|rows|none` and one
-## `sweep <name>` line per sweep, in a64 rv64 wasm order.
+## The planner, pure: changed paths on stdin, one per line. Prints `e2e all|rows|none`, one
+## `sweep <name>` line per sweep, in a64 rv64 wasm order, and `selftest` when a gate script or the lane
+## skill changed (#2078): those are judged by FULL GATE SELF-TEST, which needs no Stage1.
 pre_gate_plan() {
-  local f e2e=none a64=0 rv64=0 wasm=0 x86only
+  local f e2e=none a64=0 rv64=0 wasm=0 x86only selftest=0
   while IFS= read -r f; do
     [ -n "$f" ] || continue
+    case "$f" in
+      scripts/*|.agents/skills/alatyr-lane/*) selftest=1 ;;
+    esac
     case "$f" in
       src/aarch64.al|src/aarch64/*) e2e=all; a64=1 ;;
       src/riscv64.al|src/riscv64/*) e2e=all; rv64=1 ;;
@@ -64,7 +80,41 @@ pre_gate_plan() {
   [ "$a64" = 0 ] || echo "sweep a64"
   [ "$rv64" = 0 ] || echo "sweep rv64"
   [ "$wasm" = 0 ] || echo "sweep wasm"
+  [ "$selftest" = 0 ] || echo "selftest"
 }
+
+## Whether this run builds (or reuses) a Stage1, pure (#2078): $1 the e2e plan after the row selection,
+## $2 the planned sweeps, changed paths on stdin. Prints `stage1 need` or `stage1 skip`. Stage1 is a
+## function of src/, package.al and the seed alone, so when none of them changed it is the base's Stage1,
+## which the base's own landing gate built; and when no planned stage runs it, building it judges nothing
+## this change can reach. The week of 2026-12-11 measured three pre-gates whose plan held no stage at
+## 918-1225 s, every second of it that Stage1 (`ran=stage1`).
+pre_gate_stage1_need() {
+  local e2e="$1" sweeps="$2" f need=0
+  [ "$e2e" = none ] || need=1
+  [ -z "${sweeps// /}" ] || need=1
+  while IFS= read -r f; do
+    case "$f" in src/*|package.al|seed/*) need=1 ;; esac
+  done
+  if [ "$need" = 1 ]; then echo "stage1 need"; else echo "stage1 skip"; fi
+}
+
+## Where runs are recorded and Stage1s cached (#2078): the clone's git common dir, which every worktree
+## of one clone shares (on omen ~/Documents/alatyr-programming-language/compiler/.git/alatyr-pre-gate/),
+## so a Stage1 one lane built is reused by the next lane on the same src/, and one log holds every
+## lane's runs. ALATYR_PRE_GATE_STATE overrides it.
+pre_gate_state() {
+  [ -z "${ALATYR_PRE_GATE_STATE:-}" ] || { printf '%s\n' "$ALATYR_PRE_GATE_STATE"; return; }
+  local c; c="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  printf '%s\n' "$c/alatyr-pre-gate"
+}
+
+## One row of runs.tsv, pure: date base head seconds verdict ran host load1, tab-separated, one line.
+## `scripts/metrics.sh` reads it by column NUMBER, so a new column goes at the end, never between.
+pre_gate_row() {
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$(printf '%s' "$6" | tr '\t\n' '  ')" "$7" "$8"
+}
+PG_TSV_HEADER='# date	base	head	seconds	verdict	ran	host	load1 — one row per scripts/pre_gate.sh run (#2078)'
 
 ## The fixtures a `test/`/`lib/` change selects, as e2e row substrings (path under test/, no `.al`).
 ## $1 base; changed paths on stdin.
@@ -133,9 +183,28 @@ pre_gate_self_test() {
   t 'the wat emitter + a fixture' 'test/foo.al src/wat.al' 'e2e all sweep wasm '
   t 'x86-only emit file: all rows, no sweep' 'src/lower.al' 'e2e all '
   t 'front end: all rows + every sweep' 'src/sema.al' 'e2e all sweep a64 sweep rv64 sweep wasm '
-  t 'the e2e table: all rows' 'scripts/e2e.sh' 'e2e all '
+  t 'the e2e table: all rows + the gate self-test' 'scripts/e2e.sh' 'e2e all selftest '
   t 'package.al: everything' 'package.al' 'e2e all sweep a64 sweep rv64 sweep wasm '
   t 'a rows-change after an all-change stays all' 'src/lower.al test/x.al' 'e2e all '
+  t 'a gate script: the gate self-test, no e2e' 'scripts/queue.sh' 'e2e none selftest '
+  t 'the lane skill: the gate self-test' '.agents/skills/alatyr-lane/SKILL.md' 'e2e none selftest '
+  t 'another skill: nothing' '.agents/skills/alatyr-integrate/SKILL.md' 'e2e none '
+  # Whether a Stage1 is built (#2078): only when a planned stage runs one or one of its inputs changed.
+  s1() { got="$(printf '%s\n' $4 | pre_gate_stage1_need "$2" "$3")"
+         if [ "$got" = "stage1 $5" ]; then echo "  ok   stage1: $1"; else echo "  FAIL stage1: $1: got '$got' want 'stage1 $5'"; bad=1; fi; }
+  s1 'docs only: skip' none '' 'README.md docs/x.md' skip
+  s1 'scripts only: skip' none '' 'scripts/queue.sh .agents/skills/alatyr-lane/SKILL.md' skip
+  s1 'nothing changed: skip' none '' '' skip
+  s1 'e2e rows: need' rows '' 'test/x.al' need
+  s1 'every row: need' all '' 'scripts/e2e.sh' need
+  s1 'a sweep alone: need' none 'a64 ' 'docs/x.md' need
+  s1 'the seed changed, no stage planned: need' none '' 'seed/alatyr' need
+  s1 'package.al, no stage planned: need' none '' 'package.al' need
+  s1 'a src file, no stage planned: need' none '' 'src/x.al' need
+  got="$(pre_gate_row 2026-12-11T10:00:00Z b h 42 GREEN $'selftest\te2e:all\nstage1' omen 4.5)"
+  if [ "$got" = "$(printf '2026-12-11T10:00:00Z\tb\th\t42\tGREEN\tselftest e2e:all stage1\tomen\t4.5')" ] && [ "$(printf '%s\n' "$got" | grep -c '')" = 1 ]
+  then echo "  ok   row: eight tab-separated columns on one line, a tab or newline in ran= folded"
+  else echo "  FAIL row: got '$got'"; bad=1; fi
   got="$(printf '%s\n' 'echo "### E2E ###"' "echo '### FMT CORPUS (every file) ###'" 'echo "### SIGN CENSUS (self-test) ###"' \
     '  echo "### NOT A STAGE ###"' 'echo "plain"' | pre_gate_headings | tr '\n' '|')"
   if [ "$got" = 'E2E|FMT CORPUS|SIGN CENSUS|' ]; then echo "  ok   headings: double- and single-quoted, not indented ones"
@@ -193,6 +262,30 @@ pre_gate_self_test() {
   got="$(bash "$r/scripts/pre_gate.sh" --plan HEAD 2>&1 | sed -n 's/^pre-gate: plan //p')"
   if [ "$got" = 'e2e=rows (1 fixtures: old …) sweeps=none' ]; then echo "  ok   driver: beside an edited fixture with a row, only that row runs"
   else echo "  FAIL driver: mixed: got '$got'"; bad=1; fi
+  # The driver in run mode (#2078), on the same scratch repository, which has no seed: a docs-only change
+  # builds no Stage1, says so on NOT RUN, and appends a GREEN row to the clone's runs.tsv; a changed gate
+  # script runs the gate self-test, and a planted failing decider there is RED, in the verdict and the row.
+  ( cd "$r" && git checkout -q -- test && rm -f test/corpus_only.al && mkdir -p docs && echo x > docs/x.md )
+  out="$(env -u ALATYR_PRE_GATE_STATE bash "$r/scripts/pre_gate.sh" HEAD 2>&1)"; rc=$?
+  tsv="$r/.git/alatyr-pre-gate/runs.tsv"
+  if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qE '^pre-gate: GREEN in [0-9]+s ran=none red=none$' &&
+     printf '%s\n' "$out" | grep -q '^pre-gate: NOT RUN .*STAGE1(no_src' && [ ! -e "$r/target/debug/alatyr" ] &&
+     [ "$(grep -vc '^#' "$tsv" 2>/dev/null)" = 1 ] && [ "$(grep -v '^#' "$tsv" | awk -F'\t' '{ print NF, $5, $6 }')" = '8 GREEN none' ]
+  then echo "  ok   run: docs only builds no Stage1, names it NOT RUN, and logs one GREEN row in the clone's runs.tsv"
+  else echo "  FAIL run: docs only: rc $rc, out: $(printf '%s' "$out" | tail -3 | tr '\n' '|') tsv: $(tr '\t\n' ',|' < "$tsv" 2>/dev/null)"; bad=1; fi
+  printf '%s\n' '[ "${1:-}" = --self-test ] && { echo "FAIL planted decider"; exit 1; }' 'echo "### FULL GATE SELF-TEST ###"' \
+    'echo "### E2E ###"' > "$r/scripts/full.sh"
+  out="$(env -u ALATYR_PRE_GATE_STATE bash "$r/scripts/pre_gate.sh" HEAD 2>&1)"; rc=$?
+  if [ "$rc" = 1 ] && printf '%s\n' "$out" | grep -qE '^pre-gate: RED in [0-9]+s ran=selftest red=selftest$' &&
+     [ "$(grep -v '^#' "$tsv" | tail -1 | cut -f5)" = RED ]
+  then echo "  ok   run: a changed gate script runs the gate self-test, and its planted failure is RED, row too"
+  else echo "  FAIL run: planted self-test failure: rc $rc, out: $(printf '%s' "$out" | tail -3 | tr '\n' '|')"; bad=1; fi
+  sed -i.bak 1d "$r/scripts/full.sh" && rm -f "$r/scripts/full.sh.bak"
+  out="$(env -u ALATYR_PRE_GATE_STATE bash "$r/scripts/pre_gate.sh" HEAD 2>&1)"; rc=$?
+  if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qE '^pre-gate: GREEN in [0-9]+s ran=selftest red=none$' &&
+     ! printf '%s\n' "$out" | grep -q '^pre-gate: NOT RUN .*FULL_GATE_SELF-TEST'
+  then echo "  ok   run: a passing gate self-test is GREEN and leaves the NOT RUN list"
+  else echo "  FAIL run: passing self-test: rc $rc, out: $(printf '%s' "$out" | tail -3 | tr '\n' '|')"; bad=1; fi
   rm -rf "$r"
   echo "pre_gate self-test: $([ "$bad" = 0 ] && echo PASS || echo FAIL)"
   return "$bad"
@@ -210,11 +303,15 @@ if [ -z "$base" ]; then
 fi
 git rev-parse --verify --quiet "$base^{commit}" >/dev/null || { echo "pre-gate: base '$base' does not resolve"; exit 2; }
 
+# The clock starts before the plan: listing the e2e rows is part of what a lane waits for (#2078).
+s0=$(date +%s)
+load0="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || uptime | sed -E 's/.*load averages?: *([0-9.,]+).*/\1/; s/,$//')"
 LOG="$ROOT/target/pre_gate"; rm -rf "$LOG"; mkdir -p "$LOG"
 pre_gate_changed "$base" > "$LOG/changed"
 plan="$(pre_gate_plan < "$LOG/changed")"
 e2e="$(printf '%s\n' "$plan" | sed -n 's/^e2e //p')"
 sweeps="$(printf '%s\n' "$plan" | sed -n 's/^sweep //p' | tr '\n' ' ')"
+selftest=0; ! printf '%s\n' "$plan" | grep -qx selftest || selftest=1
 if [ "$e2e" = rows ]; then
   pre_gate_fixtures "$base" < "$LOG/changed" > "$LOG/selected"
   ALATYR_E2E_LIST_ROWS=1 bash scripts/e2e.sh > "$LOG/rows" 2> "$LOG/rows.err" && [ -s "$LOG/rows" ] ||
@@ -229,30 +326,62 @@ if [ "$e2e" = rows ]; then
   [ "$e2e" = all ] || [ "$nc" = 0 ] || echo "pre-gate: $nc selected fixture(s) no e2e row names; CORPUS MANIFEST and FIXTURE EXPECT judge them (NOT RUN below): $(head -8 "$LOG/corpus_only" | tr '\n' ' ')…"
 fi
 echo "pre-gate: base $(git rev-parse --short "$base"), $(grep -c '' "$LOG/changed") changed path(s)"
-echo "pre-gate: plan e2e=$e2e$([ "$e2e" = rows ] && echo " ($(grep -c '' "$LOG/fixtures") fixtures: $(head -8 "$LOG/fixtures" | tr '\n' ' ')…)") sweeps=${sweeps:-none}"
+echo "pre-gate: plan e2e=$e2e$([ "$e2e" = rows ] && echo " ($(grep -c '' "$LOG/fixtures") fixtures: $(head -8 "$LOG/fixtures" | tr '\n' ' ')…)") sweeps=${sweeps:-none}$([ "$selftest" = 0 ] || echo ' selftest')"
+stage1="$(pre_gate_stage1_need "$e2e" "$sweeps" < "$LOG/changed" | sed 's/^stage1 //')"
+[ "$stage1" = need ] || echo "pre-gate: no Stage1: no src/, package.al or seed/ change, and no planned stage runs one"
 [ "$mode" = run ] || exit 0
 
 ran=(); red=()
-s0=$(date +%s)
+STATE="$(pre_gate_state)" || STATE="$ROOT/target/pre_gate_state"
+## The verdict line, and its row in $STATE/runs.tsv. $1 GREEN|RED; the row is appended whatever the
+## verdict, and a log that cannot be written is said, never a changed exit status.
+pre_gate_finish() {
+  local secs=$(( $(date +%s) - s0 )) head row
+  echo "pre-gate: $1 in ${secs}s ran=${ran[*]:-none} red=${red[*]:-none}"
+  head="$(git rev-parse HEAD)"; [ -z "$(git status --porcelain --untracked-files=normal)" ] || head="$head+dirty"
+  row="$(pre_gate_row "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(git rev-parse "$base")" "$head" "$secs" "$1" "${ran[*]:-none}" "$(hostname -s 2>/dev/null || hostname)" "$load0")"
+  { mkdir -p "$STATE" && { [ -s "$STATE/runs.tsv" ] || printf '%s\n' "$PG_TSV_HEADER" > "$STATE/runs.tsv"; } &&
+    printf '%s\n' "$row" >> "$STATE/runs.tsv"; } 2>/dev/null ||
+    echo "pre-gate: could not append the run to $STATE/runs.tsv"
+}
+if [ "$selftest" = 1 ]; then
+  # A gate script or the lane skill changed: the gate's own first stage, the planted self-tests of every
+  # decider. It runs before Stage1, which it does not need, so a broken decider is red in seconds.
+  echo "### FULL GATE SELF-TEST ###"
+  bash scripts/full.sh --self-test > "$LOG/selftest.log" 2>&1
+  rc=$?
+  grep -E '^(FAIL|.*self-test: (PASS|FAIL))' "$LOG/selftest.log" | tail -12
+  ran+=(selftest); [ "$rc" = 0 ] || red+=(selftest)
+fi
+if [ "$stage1" = need ]; then
 echo "### STAGE1 ###"
 # The seed build is single-threaded and dominates the pre-gate: measured 431 s on omen at load 4-7
 # (2026-10-30). Stage1 is a function of src/, package.al and the seed alone (the stdlib is read from the
 # tree at run time: e2e links lib/ beside its compiler snapshot), so a Stage1 built from the same bytes
-# is reused. The cache is this worktree's own (target/pre_gate_cache/), keyed by the content of those
-# inputs, uncommitted edits included.
+# is reused, keyed by the content of those inputs, uncommitted edits included. The cache is the clone's
+# (#2078: $STATE/stage1/, shared by every worktree), so a lane's first run on a lib/ or test/ change
+# reuses the Stage1 another lane built on the same base; it keeps the 8 newest.
 key="$( { find src -type f | sort | xargs sha256sum; sha256sum package.al seed/alatyr; } | sha256sum | cut -c1-16)"
-CACHE="$ROOT/target/pre_gate_cache/$key"
-if [ -x "$CACHE/alatyr" ]; then
-  mkdir -p target/debug && cp "$CACHE/alatyr" target/debug/alatyr
-  echo "  Stage1 reused from target/pre_gate_cache/$key (same src/, package.al, seed)"
+CACHE="$STATE/stage1/$key"
+if [ -x "$CACHE/alatyr" ] && mkdir -p target/debug && cp "$CACHE/alatyr" target/debug/alatyr.pg.$$ 2>/dev/null &&
+   mv -f target/debug/alatyr.pg.$$ target/debug/alatyr; then
+  echo "  Stage1 reused from $CACHE (same src/, package.al, seed)"
   ran+=(stage1:cached)
 else
-  rm -f target/debug/alatyr
+  rm -f target/debug/alatyr target/debug/alatyr.pg.$$
   if ! ./seed/alatyr build package.al > "$LOG/stage1.log" 2>&1 || [ ! -x target/debug/alatyr ]; then
-    tail -20 "$LOG/stage1.log"; echo "pre-gate: RED ran=stage1 (the seed could not build the tree)"; exit 1
+    tail -20 "$LOG/stage1.log"; echo "pre-gate: the seed could not build the tree"
+    ran+=(stage1); red+=(stage1); pre_gate_finish RED; exit 1
   fi
-  rm -rf "$ROOT/target/pre_gate_cache"; mkdir -p "$CACHE" && cp target/debug/alatyr "$CACHE/alatyr"
+  # Published by one rename, so a lane reading the cache never sees half a binary; a lost race keeps
+  # the winner's copy, which is built from the same bytes.
+  tmp="$STATE/stage1/.tmp.$$"
+  { mkdir -p "$tmp" && cp target/debug/alatyr "$tmp/alatyr" && { [ -e "$CACHE" ] || mv "$tmp" "$CACHE"; }
+    rm -rf "$tmp"
+    ls -1t "$STATE/stage1" | tail -n +9 | while IFS= read -r old; do rm -rf "${STATE:?}/stage1/$old"; done
+  } 2>/dev/null || echo "  (could not publish Stage1 to $CACHE)"
   ran+=(stage1)
+fi
 fi
 if [ "$e2e" != none ]; then
   echo "### E2E ($e2e) ###"
@@ -273,10 +402,14 @@ for s in $sweeps; do
   ran+=("sweep:$s"); [ "$rc" = 0 ] || red+=("sweep:$s")
 done
 # Every full-gate stage, by its own heading, less the two this script covers: the list cannot go stale.
-not_run="$(pre_gate_headings < scripts/full.sh | grep -vxE 'E2E|SWEEPS' | sed 's/ /_/g' | tr '\n' ' ')"
+# FULL GATE SELF-TEST leaves the list only when this run ran it.
+covered='E2E|SWEEPS'; [ "$selftest" = 0 ] || covered="$covered|FULL GATE SELF-TEST"
+not_run="$(pre_gate_headings < scripts/full.sh | grep -vxE "$covered" | sed 's/ /_/g' | tr '\n' ' ')"
 [ "$e2e" = all ] || not_run="E2E(rest) $not_run"
 for s in a64 rv64 wasm; do case " $sweeps " in *" $s "*) ;; *) not_run="sweep:$s $not_run" ;; esac; done
+# A skipped Stage1 is said by name (#2078): the base's Stage1, which no planned stage needed.
+[ "$stage1" = need ] || not_run="STAGE1(no_src/package.al/seed_change,_no_stage_uses_it) $not_run"
 verdict=GREEN; [ "${#red[@]}" = 0 ] || verdict=RED
-echo "pre-gate: $verdict in $(( $(date +%s) - s0 ))s ran=${ran[*]} red=${red[*]:-none}"
+pre_gate_finish "$verdict"
 echo "pre-gate: NOT RUN (the full gate runs them): $not_run"
 [ "$verdict" = GREEN ]
