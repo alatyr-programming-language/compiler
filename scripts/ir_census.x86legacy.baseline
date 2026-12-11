@@ -22,10 +22,10 @@
 # #1988 (TOOL-29) raises src and corpus by exactly what it adds, measured on omen with the head
 # Stage1 (`alatyr build`, fd 96 rows) on main `8303e750` (src=1761 lib=982 corpus=2282 refused=927):
 # src 1761 -> 1762, corpus 2282 -> 2285; lib and refused do not move.
-#   src +1: `fmt::fmt_emit_call_args`, the forwarder through which the member-chain renderer reaches
+#   src +1: `fmt::fmt_emit_postfix_args`, the forwarder through which the postfix renderer reaches
 #     `fmt_emit_arg_list`: that function takes eight parameters, and the x86 selector refuses a call
 #     with more than six arguments (`src/lower/isel.al`: the legacy stack-argument layout is not
-#     modelled). The fourteen other new functions are IR-selected; the renderer reads its indent
+#     modelled). The fifteen other new functions are IR-selected; the renderer reads its indent
 #     from the buffer so that each stays at six parameters.
 #   corpus +3: test/fmt_wrap_member_chain.al — `bump` takes a `fn` value, and `main` passes it the
 #     lambda (`fmt_wrap_member_chain::` at 13:19) that is the always multi-line link TOOL-29 names;
