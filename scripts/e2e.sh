@@ -10081,6 +10081,9 @@ check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
 check_ir_index
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
+## #2055 (MEM-17): `p + n` / `p - n` count bytes for any pointee, built as `gep p, n, 1`; the value rides
+## the fixture's `## expect:` on all four backends, this row asserts x86 took each function from the IR.
+check_ir_took mem17_gep_any_pointee second half back via_call
 ## #1962: a scalar `out` / `in out` parameter is built as a reference to the caller's place (Functions
 ## §2.1, §4.1). The value rides the fixture's `## expect:` on all four backends; this row asserts the
 ## callees are the IR's on x86_64 (the parent emitted every one of them legacy, `peek` alone selected).
