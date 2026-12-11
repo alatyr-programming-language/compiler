@@ -60,6 +60,14 @@
 #   cannot be published stays recorded and ends the pass. After ALATYR_QUEUE_FOLLOW_IDLE (24 h) with
 #   nothing queued, the old follow commit is published too.
 #   A refused baseline commit pushes nothing and labels every member `queue-failed` (#1386).
+#   RESEED OWED (#2043: green but for FIXPOINT's stale seed) is not red and is not bisected (#2074): the
+#   queue runs the base's `scripts/promote.sh prepare` (a PATCH version) on the gated object, fills the
+#   PROMOTE-OWED markers it can, commits, and gates merge + promotion as one object. Green, it is HELD
+#   (members labelled `reseed-owed`, a `promotion-held: <sha>` comment with the delta summary) until the
+#   integrator reads the normalized seed delta and states it in one sentence with `--accept-promotion`;
+#   the next pass pushes it. While a promotion is held nothing else lands; it is dropped when main moves
+#   past its base or a member leaves the queue. What the queue cannot finish (a refused prepare or
+#   commit, a promotion gate not green, a solo PR) goes to the integrator: `queue` off, `reseed-owed` on.
 #   Red: the set is bisected — its first half is gated alone, recursively — so a red PR is isolated
 #   and marked `queue-failed` with its log tail, while the PRs that are green land. Every refusal and
 #   `queue-failed` relabel also writes one `#N refused at <stage> on <sha8>: <reason>` line to queue.log
@@ -91,6 +99,9 @@
 #   scripts/queue.sh --enqueue N=SHA ...  (the integrator, after reviewing head SHA) label + marker;
 #                                         refused when the PR's head is no longer SHA
 #   scripts/queue.sh --status             the queue, and whether each PR's last verdict names its head
+#   scripts/queue.sh --accept-promotion N=SHA "<one sentence>."
+#                                         (the integrator, after reading the held promotion's normalized
+#                                         seed delta) records the reading; the next pass pushes SHA (#2074)
 #   scripts/queue.sh --once               one pass (what the timer runs on omen)
 #   scripts/queue.sh --install            from the dedicated checkout .worktrees/queue on omen: write
 #                                         and start the systemd user timer
@@ -166,20 +177,22 @@ queue_gate_green() { # rc log
   [ "$1" = 0 ] && grep -q '^\*\*\* FULL GATE: GREEN (sweeps RAN) \*\*\*' "$2" 2>/dev/null
 }
 ## 0 green; 1 red — a non-zero exit WITH the gate's own failure verdict, so the PRs are to blame;
-## 2 anything else (nix develop failed, the disk filled, a refusal before any stage): not the PRs'.
-## RESEED OWED (#2043, full.sh rc 3) is red here, as it was when it printed FAILURES: the composed object
-## owes a promotion the queue does not make, and bisection names the member whose emission moved.
+## 2 anything else (nix develop failed, the disk filled, a refusal before any stage): not the PRs';
+## 3 RESEED OWED (#2043, full.sh rc 3): every stage is green but FIXPOINT, whose seed is stale against
+## Stage1 == Stage2. That is not red and is never bisected (#2074): the queue promotes the seed on the
+## gated object and holds the promotion for the integrator (queue_promote).
 QUEUE_RESEED_OWED_RE='^\*\*\* FULL GATE: RESEED OWED'
 queue_gate_verdict() { # rc log
   queue_gate_green "$1" "$2" && return 0
   [ "$1" != 0 ] && grep -q '^\*\*\* FULL GATE: FAILURES \*\*\*' "$2" 2>/dev/null && return 1
-  [ "$1" = 3 ] && grep -q "$QUEUE_RESEED_OWED_RE" "$2" 2>/dev/null && return 1
+  [ "$1" = 3 ] && grep -q "$QUEUE_RESEED_OWED_RE" "$2" 2>/dev/null && return 3
   return 2
 }
 
 ## What a solo `land.sh N` run (no --push) decided, from its log. Prints one of:
 ##   green <sha>  exactly one GATE GREEN line naming a full object id
 ##   red          the gate or the PR's predicted oracle failed: the PR's fault
+##   reseed       the gate said RESEED OWED (#2043): not red; the integrator promotes (#2074)
 ##   refused      PR shape, a conflict with main, or the screen (fork)
 ##   moved        the head moved past the reviewed one
 ##   infra        anything else (provenance, a tree that moved, a nondeterministic walk, …)
@@ -190,7 +203,7 @@ queue_solo_outcome() { # log
   if grep -q -E '^\*\*\* NOT LANDABLE — gate rc [1-9][0-9]*, post-gate assertions ok \*\*\*$' "$1" &&
      grep -q '^\*\*\* FULL GATE: FAILURES \*\*\*' "$1"; then echo red; return; fi
   if grep -q -E '^\*\*\* NOT LANDABLE — gate rc 3, post-gate assertions ok \*\*\*$' "$1" &&
-     grep -q "$QUEUE_RESEED_OWED_RE" "$1"; then echo red; return; fi # #2043: a promotion is owed
+     grep -q "$QUEUE_RESEED_OWED_RE" "$1"; then echo reseed; return; fi # #2043: a promotion is owed
   if grep -q -e '^\*\*\* NOT LANDABLE — the fresh manifest does not realise' \
              -e '^\*\*\* NOT LANDABLE — the predicted oracle failed its checks' \
              -e '^\*\*\* NOT LANDABLE — the corpus pre-walk does not realise' "$1"; then echo red; return; fi
@@ -238,13 +251,94 @@ queue_strike() { # dir key -> prints the count after this strike
 }
 queue_strike_clear() { rm -f "$1/strike-$(printf '%s' "$2" | cksum | cut -d' ' -f1)"; } # dir key
 
+## ---- the promotion a RESEED OWED gate owes (#2074): its deciders ----
+## The version a queue promotion takes: the PATCH after OLD (CHANGELOG.md "Versioning policy": the seed
+## carries an emission the gate already judged, no surface of its own). 1 when OLD is not M.m.p.
+queue_promotion_version() { # old -> new
+  printf '%s\n' "$1" | grep -qxE '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' || return 1
+  printf '%s.%s\n' "${1%.*}" "$(( ${1##*.} + 1 ))"
+}
+## The integrator's reading of the normalized seed delta (AGENTS.md "Reproducibility"): ONE sentence —
+## one line, at most 300 characters, ending with a period, with no second sentence (`. X`) inside it and
+## no PROMOTE-OWED marker left in it.
+queue_delta_sentence_ok() { # sentence -> 0 ok, 1 not
+  local s="$1"
+  case "$s" in *$'\n'*|*PROMOTE-OWED*) return 1 ;; esac
+  [ "${#s}" -le 300 ] && printf '%s\n' "$s" | grep -qE '^[^[:space:]].*[^[:space:]]\.$' &&
+    ! printf '%s\n' "$s" | grep -qE '[.!?][[:space:]]+[A-Z]'
+}
+## The last `<key>: <40-hex>` line a trusted author (OWNER, MEMBER, COLLABORATOR) wrote, from the
+## `<assoc><TAB><line>` comment lines pr_comment_lines prints; nothing when there is none.
+queue_trusted_marker() { # key assoc-lines -> sha or nothing
+  printf '%s\n' "$2" | awk -F'\t' -v k="$1: " '
+    ($1 == "OWNER" || $1 == "MEMBER" || $1 == "COLLABORATOR") && index($2, k) == 1 {
+      s = substr($2, length(k) + 1); sub(/[[:space:]]+$/, "", s)
+      if (s ~ /^[0-9a-f]+$/ && length(s) == 40) h = s
+    }
+    END { if (h != "") print h }'
+}
+## The integrator's acceptance of the held promotion OBJ: a trusted `promotion-accepted: <OBJ>` line
+## followed at once, in the same comment, by a trusted `promotion-delta: <sentence>` line whose sentence
+## passes queue_delta_sentence_ok. Prints the sentence of the last such pair; 1 when there is none.
+queue_promotion_accepted() { # assoc-lines obj -> sentence; 1 none
+  local s
+  s="$(printf '%s\n' "$1" | awk -F'\t' -v o="promotion-accepted: $2" '
+    function trusted() { return $1 == "OWNER" || $1 == "MEMBER" || $1 == "COLLABORATOR" }
+    trusted() && prev && index($2, "promotion-delta: ") == 1 { s = substr($2, 18); sub(/[[:space:]]+$/, "", s) }
+    { t = $2; sub(/[[:space:]]+$/, "", t); prev = trusted() && t == o }
+    END { if (s != "") print s }')"
+  [ -n "$s" ] && queue_delta_sentence_ok "$s" && printf '%s\n' "$s"
+}
+## Is OBJ the promotion of the gated merge GATED? One commit whose one parent is GATED, changing
+## seed/alatyr and nothing outside the atomic set (AGENTS.md "Reproducibility"; land.sh's
+## LAND_TAIL_RESEED_RE), so the provenance walk reads it as the reseed tail it is.
+queue_promotion_shape_ok() { # gated obj -> 0 ok, 1 not
+  local files
+  [ "$(git rev-list --parents -n 1 "$2" 2>/dev/null)" = "$(git rev-parse "$2" 2>/dev/null) $1" ] || return 1
+  files="$(git diff --name-only "$1" "$2" 2>/dev/null)" && printf '%s\n' "$files" | grep -qx seed/alatyr || return 1
+  ! printf '%s\n' "$files" | grep -Evq '^(package\.al|seed/alatyr|seed/VERSION|seed/HISTORY\.md|scripts/package_cli_test\.sh|CHANGELOG\.md|changelog\.d/[1-9][0-9]*-[a-z0-9-]+\.md)$'
+}
+## Fill what the queue can of the PROMOTE-OWED markers `scripts/promote.sh prepare` left in DIR: the WHY
+## (the members and their issues), the version class (PATCH), the subject, an empty release's CHANGELOG
+## line, and in place of the delta sentence the pointer to where the integrator states it on
+## acceptance (`promotion-delta:`, queue_promotion_accepted). Each marker line is matched exactly as
+## promote.sh writes it; a line it does not know keeps its marker, and `promote.sh commit` refuses.
+queue_promotion_fill() { # dir old new gated members-text prs-text
+  local d="$1" o="$2" n="$3" g="$4" m="$5" p="$6" f
+  _qpf() { # file from to: the first occurrence of FROM on each line, replaced
+    [ -f "$1" ] || return 0
+    awk -v a="$2" -v b="$3" '{ i = index($0, a); if (i) $0 = substr($0, 1, i - 1) b substr($0, i + length(a)); print }' "$1" > "$1.qpf" &&
+      mv "$1.qpf" "$1"
+  }
+  f="$d/seed/HISTORY.md"
+  _qpf "$f" "# WHY: PROMOTE-OWED — the change whose emission the seed must carry, with its issue." \
+    "# WHY: the emission of $m, which the merge queue gated as ${g:0:12} and found RESEED OWED (#2046)."
+  _qpf "$f" "# PROMOTE-OWED — read target/promote/delta.txt and delta.diff; a delta that resists one sentence is the" \
+    "# The integrator's, on acceptance: the \`promotion-delta:\` line on $p (#2074). A delta that resists one sentence is the"
+  _qpf "$f" "# VERSION $o -> $n, PROMOTE-OWED: PATCH, MINOR or MAJOR by CHANGELOG.md \"Versioning policy\", and why." \
+    "# VERSION $o -> $n, PATCH: the merge queue's promotion of a gated change, with no surface of its own (#2074)."
+  _qpf "$d/CHANGELOG.md" "- PROMOTE-OWED — what this generation carries, and its version class." \
+    "- The seed is promoted to carry the emission of $m (PATCH; the merge queue, #2074)."
+  f="$d/target/promote/COMMIT_MSG"
+  _qpf "$f" "chore(seed): promote $o -> $n — PROMOTE-OWED one line on what the seed now carries" \
+    "chore(seed): promote $o -> $n — the emission of $p"
+  _qpf "$f" "PROMOTE-OWED: why (the issue whose emission the seed must carry)." \
+    "Why: the emission of $m, which the merge queue gated as $g and found RESEED OWED (#2046); version class PATCH."
+  _qpf "$f" " PROMOTE-OWED: the one sentence." \
+    " The one-sentence reading is the integrator's, stated on acceptance as the \`promotion-delta:\` line on $p (#2074)."
+  unset -f _qpf
+}
+
 ## The bisection driver. It calls three functions the caller defines:
-##   queue_try PR...   0 green, 1 red, 2 not the PRs' fault (ends the pass, everything stays queued)
+##   queue_try PR...   0 green, 1 red, 2 not the PRs' fault (ends the pass, everything stays queued),
+##                     3 RESEED OWED
 ##   queue_land PR...  publish the object queue_try last built for exactly these PRs
 ##   queue_fail PR     mark one PR red
+##   queue_promote PR... promote the seed on the object queue_try last built, and hold it (#2074)
 ## A red set of n>1 is narrowed to its first floor(n/2); the rest wait behind it in the same pass, so
 ## a red PR in [a r c] costs five gates: [a r c] red, [a] green and lands, [r c] red, [r] red and
-## fails, [c] green and lands.
+## fails, [c] green and lands. A RESEED OWED set is not narrowed: it is green but for the seed, so the
+## whole set is promoted and held, and the pass ends (the hold is first in line, queue_promotion_tend).
 queue_drive() { # PR...
   local set=("$@") rest=() h
   while [ "${#set[@]}" -gt 0 ]; do
@@ -252,6 +346,7 @@ queue_drive() { # PR...
     case $? in
       0) queue_land "${set[@]}" || return 0
          set=(${rest[@]+"${rest[@]}"}); rest=() ;;
+      3) queue_promote "${set[@]}"; return 0 ;;
       1) if [ "${#set[@]}" = 1 ]; then
            queue_fail "${set[0]}"
            set=(${rest[@]+"${rest[@]}"}); rest=()
@@ -274,11 +369,12 @@ queue_drive() { # PR...
 ## split further is still split: the members after the red one are recomposed on the new main.
 
 ## What one round of stacks decided. Input: the base the stacks were composed on, what main is now,
-## and one verdict per stack in order — g green, r red (the run's own FAILURES verdict), n anything
-## else (cancelled, timed out, no verdict, a verdict for another object). Prints `land K`, then the
-## reason the round went no deeper: `fail J` (stack J red over a green prefix: member J is red),
-## `stop J` (stack J has no verdict that blames anyone) or `moved` (main is no longer the base: no
-## verdict counts, nothing lands, everything is recomposed next pass).
+## and one verdict per stack in order — g green, r red (the run's own FAILURES verdict), p RESEED OWED
+## (#2074), n anything else (cancelled, timed out, no verdict, a verdict for another object). Prints
+## `land K`, then the reason the round went no deeper: `fail J` (stack J red over a green prefix: member
+## J is red), `promote J` (stack J owes a promotion over a green prefix), `stop J` (stack J has no
+## verdict that blames anyone) or `moved` (main is no longer the base: no verdict counts, nothing
+## lands, everything is recomposed next pass).
 queue_stack_plan() { # base main-now verdict...
   local base="$1" now="$2" k=0 v; shift 2
   [ -n "$base" ] && [ "$base" = "$now" ] || { echo "land 0 moved"; return; }
@@ -286,6 +382,7 @@ queue_stack_plan() { # base main-now verdict...
     case "$v" in
       g) k=$((k + 1)) ;;
       r) echo "land $k fail $((k + 1))"; return ;;
+      p) echo "land $k promote $((k + 1))"; return ;;
       *) echo "land $k stop $((k + 1))"; return ;;
     esac
   done
@@ -301,6 +398,7 @@ queue_stack_plan() { # base main-now verdict...
 ## a nix install that failed): that is omen's "no verdict", not the member's red.
 ## 2 otherwise — another object's run, still running, cancelled or timed out (an operator act or the
 ## runner's, not the member's), or a log without exactly one verdict line: never green, never blamed.
+## 3 RESEED OWED, as queue_gate_verdict's 3.
 queue_runner_verdict() { # object run-line gate-log
   local sha st co n
   IFS=$'\t' read -r sha st co _ <<< "$2"
@@ -310,10 +408,10 @@ queue_runner_verdict() { # object run-line gate-log
   [ "$co" = success ] && grep -q '^\*\*\* FULL GATE: GREEN (sweeps RAN) \*\*\*$' "$3" && return 0
   [ "$co" = failure ] && grep -q '^\*\*\* FULL GATE: FAILURES \*\*\*$' "$3" &&
     grep -qE '^--- full part [a-z0-9-]+: FAILURES' "$3" && return 1
-  ## #2043: RESEED OWED concludes `success` (gate.yml), and stays red here, as its FAILURES was: every
-  ## part ran, and the fixpoint part gave its own RESEED OWED verdict, so this member owes a promotion.
+  ## #2043: RESEED OWED concludes `success` (gate.yml). Every part ran, and the fixpoint part gave its
+  ## own RESEED OWED verdict, so this stack owes a promotion: 3, never red (#2074).
   [ "$co" = success ] && grep -q "$QUEUE_RESEED_OWED_RE" "$3" &&
-    grep -qx -- '--- full part fixpoint: RESEED OWED ---' "$3" && return 1
+    grep -qx -- '--- full part fixpoint: RESEED OWED ---' "$3" && return 3
   return 2
 }
 
@@ -334,11 +432,12 @@ queue_stack_chain_ok() { # base object=head...
 
 ## The stacks driver. It calls the functions the caller defines:
 ##   queue_stack_build PR...  compose STACK=(S1 … Sn) on origin/main, base STACK_BASE; non-zero ends the pass
-##   queue_stack_gate         gate every stack at once; SV=(one g, r or n per stack, in order)
+##   queue_stack_gate         gate every stack at once; SV=(one g, r, p or n per stack, in order)
 ##   queue_main_now           print what main is now
 ##   queue_stack_land K PR... publish stack K, which holds exactly these PRs
 ##   queue_stack_fail J PR    stack J is red over a green prefix: mark its member PR red
 ##   queue_stack_stop J PR    stack J, which PR completes, has no verdict: a strike, the pass ends
+##   queue_stack_promote J PR stack J owes a promotion: promote and hold it, the pass ends (#2074)
 QUEUE_DEPTH="${ALATYR_QUEUE_DEPTH:-3}"
 queue_stack_drive() { # PR...
   local rest=("$@") n plan k what j now vs i before
@@ -356,6 +455,7 @@ queue_stack_drive() { # PR...
     case "$what" in
       fail) queue_stack_fail "$j" "${rest[$((j - 1))]}"; rest=("${rest[@]:j}") ;;
       stop) queue_stack_stop "$j" "${rest[$((j - 1))]}"; return 0 ;;
+      promote) queue_stack_promote "$j" "${rest[$((j - 1))]}"; return 0 ;;
       moved) return 0 ;;
       '') rest=("${rest[@]:k}") ;;
       *) say "internal: the stack plan '$plan' is not one the driver knows; this pass ends"; return 0 ;;
@@ -366,10 +466,12 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=163  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074
+QUEUE_SELFTEST_EXPECTED=204  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed
 queue_self_test() {
-  local k=0 bad="" log t qland_def
+  local k=0 bad="" log t qland_def qprom_def qsprom_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
+  qprom_def="$(declare -f queue_promote)"   # likewise
+  qsprom_def="$(declare -f queue_stack_promote)"
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
   local a=1111111111111111111111111111111111111111 b=2222222222222222222222222222222222222222
   t="$(printf 'OWNER\treview ok\nOWNER\tqueue-head: %s\nMEMBER\tqueue-head: %s\nCONTRIBUTOR\tqueue-head: %s' "$a" "$b" "$a")"
@@ -405,14 +507,14 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_gate_verdict 1 "$t/red"; [ $? = 1 ]; _ck $? gate-verdict-did-not-blame-a-red-gate
   printf 'error: nix develop failed\n' > "$t/died"
   queue_gate_verdict 1 "$t/died"; [ $? = 2 ]; _ck $? gate-verdict-blamed-the-PRs-for-a-gate-that-never-ran
-  # #2043: RESEED OWED is never green, and red (charged, bisected) as its FAILURES was.
+  # #2043: RESEED OWED is never green; #2074: nor red — its own verdict, 3, which a promotion answers.
   printf 'stuff\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' > "$t/owed"
   queue_gate_green 3 "$t/owed"; [ $? = 1 ]; _ck $? gate-verdict-took-RESEED-OWED-as-green
   queue_gate_green 0 "$t/owed"; [ $? = 1 ]; _ck $? gate-verdict-took-RESEED-OWED-with-rc0-as-green
-  queue_gate_verdict 3 "$t/owed"; [ $? = 1 ]; _ck $? gate-verdict-did-not-hold-RESEED-OWED-red
+  queue_gate_verdict 3 "$t/owed"; [ $? = 3 ]; _ck $? gate-verdict-did-not-give-RESEED-OWED-its-own-verdict
   queue_gate_verdict 1 "$t/owed"; [ $? = 2 ]; _ck $? gate-verdict-took-RESEED-OWED-from-a-gate-that-did-not-exit-3
   printf '*** FULL GATE: RESEED OWED (sweeps RAN) ***\n\n*** NOT LANDABLE — gate rc 3, post-gate assertions ok ***\n' > "$t/s-owed"
-  [ "$(queue_solo_outcome "$t/s-owed")" = red ]; _ck $? solo-did-not-hold-RESEED-OWED-red
+  [ "$(queue_solo_outcome "$t/s-owed")" = reseed ]; _ck $? solo-did-not-tell-RESEED-OWED-from-red
   # The solo outcomes, one log each.
   printf '*** FULL GATE: GREEN (sweeps RAN) ***\n\n*** GATE GREEN on the merged tree — %s is landable ***\n' "$a" > "$t/s-green"
   [ "$(queue_solo_outcome "$t/s-green")" = "green $a" ]; _ck $? solo-missed-green
@@ -579,7 +681,13 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_try() { log="$log try:$*;"; return 0; }
   queue_land() { log="$log land:$*;"; return 1; }
   log=""; queue_drive 1 3; [ "$log" = " try:1 3; land:1 3;" ]; _ck $? "failed-publish-did-not-end-the-pass($log)"
-  unset -f queue_try queue_land queue_fail
+  # #2074: a RESEED OWED set is neither bisected nor failed: the whole set is promoted, and the pass ends.
+  queue_land() { log="$log land:$*;"; }; queue_promote() { log="$log promote:$*;"; }
+  queue_try() { log="$log try:$*;"; case " $* " in *' 2 '*) return 3 ;; esac; return 0; }
+  log=""; queue_drive 1 2 3; [ "$log" = " try:1 2 3; promote:1 2 3;" ]; _ck $? "RESEED-OWED-set-was-bisected-or-failed($log)"
+  queue_try() { log="$log try:$*;"; case "$*" in '1 2 3') return 1 ;; esac; return 3; }
+  log=""; queue_drive 1 2 3; [ "$log" = " try:1 2 3; try:1; promote:1;" ]; _ck $? "RESEED-OWED-half-did-not-end-the-pass($log)"
+  unset -f queue_try queue_land queue_fail queue_promote
   # ---- speculative stacks (#1571): the round's plan, the runner's verdict, the chain, the driver ----
   [ "$(queue_stack_plan B B g g g)" = "land 3" ]; _ck $? stack-plan-did-not-land-three-greens-at-once
   [ "$(queue_stack_plan B B g r g)" = "land 1 fail 2" ]; _ck $? stack-plan-did-not-strike-the-member-of-a-red-S2
@@ -587,6 +695,9 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   [ "$(queue_stack_plan B M g g g)" = "land 0 moved" ]; _ck $? stack-plan-landed-on-a-main-that-moved
   [ "$(queue_stack_plan "" "" g)" = "land 0 moved" ]; _ck $? stack-plan-landed-with-no-base
   [ "$(queue_stack_plan B B g n r)" = "land 1 stop 2" ]; _ck $? stack-plan-blamed-a-stack-with-no-verdict
+  [ "$(queue_stack_plan B B g p g)" = "land 1 promote 2" ] && [ "$(queue_stack_plan B B p g)" = "land 0 promote 1" ]
+  _ck $? stack-plan-did-not-promote-a-RESEED-OWED-stack-over-its-green-prefix
+  [ "$(queue_stack_plan B M p)" = "land 0 moved" ]; _ck $? stack-plan-promoted-on-a-main-that-moved
   mkdir -p "$ROOT/target" && t="$(mktemp -d "$ROOT/target/queue-selftest.XXXXXX")" || return 1
   printf 'x\n*** FULL GATE: GREEN (sweeps RAN) ***\n' > "$t/green"
   printf 'x\n*** FULL GATE: FAILURES ***\n' > "$t/red"
@@ -605,9 +716,9 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/two"; [ $? = 2 ]; _ck $? runner-took-a-log-with-two-verdicts
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/none"; [ $? = 2 ]; _ck $? runner-took-a-run-with-no-log
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/nosweeps"; [ $? = 2 ]; _ck $? runner-took-a-green-whose-sweeps-did-not-run
-  # #2043: gate.yml concludes `success` on RESEED OWED; the stack is red, never green.
+  # #2043: gate.yml concludes `success` on RESEED OWED; the stack is never green, and (#2074) not red.
   printf -- '--- full part fixpoint: RESEED OWED ---\nx\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' > "$t/owed"
-  queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/owed"; [ $? = 1 ]; _ck $? runner-did-not-hold-a-RESEED-OWED-stack-red
+  queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/owed"; [ $? = 3 ]; _ck $? runner-did-not-give-a-RESEED-OWED-stack-its-own-verdict
   printf 'x\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' > "$t/owed-nopart"
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/owed-nopart"; [ $? = 2 ]; _ck $? runner-blamed-RESEED-OWED-with-no-fixpoint-part-verdict
   # The chain, in a planted repository: a stale green from an older base is another object.
@@ -648,31 +759,40 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     gh_cmd() { case "$2" in list) echo 33 ;; *) c="$c gh:$*" ;; esac; }; git() { :; }
     queue_stack_cleanup; [ "$c" = " gh:run cancel 33 -R $REPO" ]
   ); _ck $? cleanup-did-not-cancel-a-run-it-had-not-seen
-  # One round against a stubbed runner: S1 green, S2 red; each verdict clears its member's strike.
+  # One round against a stubbed runner: S1 green, S2 red, S3 RESEED OWED (#2074: p, gate.yml says
+  # success); each verdict clears its member's strike.
   (
-    QDIR="$t" DRY=0 QUEUE_RUNNER_WAIT=1 STACK=("$a" "$b") STACK_FOR=(7 8) HEAD[7]="$a" HEAD[8]="$b"
+    c="$(printf 'c%.0s' {1..40})"
+    QDIR="$t" DRY=0 QUEUE_RUNNER_WAIT=1 STACK=("$a" "$b" "$c") STACK_FOR=(7 8 9) HEAD[7]="$a" HEAD[8]="$b" HEAD[9]="$c"
     say() { :; }; sleep() { :; }; git() { :; }
     gh_cmd() { case "$2" in
-        list) printf '%s\tcompleted\t%s\t%s\turl\n' "${8#gate/queue-}" "$([ "${8#gate/queue-}" = "$a" ] && echo success || echo failure)" 5 ;;
-        download) mkdir -p "$9"; if [ "$7" = "gate-$a" ]; then printf '*** FULL GATE: GREEN (sweeps RAN) ***\n'
-                  else printf -- '--- full part ir: FAILURES ---\n*** FULL GATE: FAILURES ***\n'; fi > "$9/gate.log" ;;
+        list) printf '%s\tcompleted\t%s\t%s\turl\n' "${8#gate/queue-}" "$([ "${8#gate/queue-}" = "$b" ] && echo failure || echo success)" 5 ;;
+        download) mkdir -p "$9"; case "$7" in
+                    "gate-$a") printf '*** FULL GATE: GREEN (sweeps RAN) ***\n' ;;
+                    "gate-$c") printf -- '--- full part fixpoint: RESEED OWED ---\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' ;;
+                    *) printf -- '--- full part ir: FAILURES ---\n*** FULL GATE: FAILURES ***\n' ;;
+                  esac > "$9/gate.log" ;;
       esac; }
-    queue_strike "$t" "7=$a stack" >/dev/null; queue_strike "$t" "8=$b stack" >/dev/null
-    queue_stack_gate; [ "${SV[*]}" = "g r" ] && ! ls "$t"/strike-* >/dev/null 2>&1
+    queue_strike "$t" "7=$a stack" >/dev/null; queue_strike "$t" "8=$b stack" >/dev/null; queue_strike "$t" "9=$c stack" >/dev/null
+    queue_stack_gate; [ "${SV[*]}" = "g r p" ] && ! ls "$t"/strike-* >/dev/null 2>&1
   ); _ck $? stack-gate-misread-a-round-or-kept-a-strike-past-its-verdict
   STACK=(); SV=(); STACK_LOGS=(); STACK_RUNS=(); STACK_FOR=(); STACK_BASE=""
   rm -rf "$t"; unset -f rl cs
   # The driver against a fake runner: a stack is red when it holds a PR in FR, has no verdict when it
   # holds one in FN, and is green otherwise; FM is what main is when the round ends.
-  local FR FN FM qdp="$QUEUE_DEPTH"
+  local FR FN FM FP qdp="$QUEUE_DEPTH"
   queue_stack_build() { log="$log build:$*;"; STACK_BASE=B; STACK=(); local p s=""; for p in "$@"; do s="$s$p"; STACK+=("$s"); done; }
   queue_stack_gate() { local i x; SV=(); for i in "${!STACK[@]}"; do x=g
-      case "${STACK[i]}" in *[$FN]*) x=n ;; esac; case "${STACK[i]}" in *[$FR]*) x=r ;; esac; SV+=("$x"); done; }
+      case "${STACK[i]}" in *[$FN]*) x=n ;; esac; case "${STACK[i]}" in *[$FP]*) x=p ;; esac
+      case "${STACK[i]}" in *[$FR]*) x=r ;; esac; SV+=("$x"); done; }
   queue_main_now() { echo "$FM"; }
   queue_stack_land() { log="$log land:$*;"; }
   queue_stack_fail() { log="$log fail:$*;"; }
   queue_stack_stop() { log="$log stop:$*;"; }
-  QUEUE_DEPTH=3 FR=_ FN=_ FM=B
+  queue_stack_promote() { log="$log promote:$*;"; }
+  QUEUE_DEPTH=3 FR=_ FN=_ FM=B FP=_
+  FP=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:1 1; promote:2 2;" ]; _ck $? "stacks-RESEED-OWED-S2-not-promoted-after-its-prefix($log)"
+  FP=_
   log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:3 1 2 3;" ]; _ck $? "stacks-three-greens-not-one-push($log)"
   FR=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:1 1; fail:2 2; build:3; land:1 3;" ]; _ck $? "stacks-red-S2($log)"
   FR=1; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; fail:1 1; build:2 3; land:2 2 3;" ]; _ck $? "stacks-red-S1($log)"
@@ -683,7 +803,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   log=""; queue_stack_drive 1 2; [ "$log" = " build:1 2; land:1 1; stop:2 2;" ]; _ck $? "stacks-a-missing-verdict-was-not-n($log)"
   QUEUE_DEPTH=0; log=""; queue_stack_drive 1 2 >/dev/null; [ "$log" = "" ]; _ck $? "stacks-built-at-depth-0($log)"
   QUEUE_DEPTH="$qdp"
-  unset -f queue_stack_build queue_stack_gate queue_main_now queue_stack_land queue_stack_fail queue_stack_stop
+  unset -f queue_stack_build queue_stack_gate queue_main_now queue_stack_land queue_stack_fail queue_stack_stop queue_stack_promote
   # The bootstrap recovers the queue checkout from a merge left in flight (#1423), and still cleans dirt.
   ## The scratch clone names its branch `main` EXPLICITLY, three times over: `git init -b`, the bare
   ## repo's HEAD, and every clone's `-b`. A row that inherits the machine's `init.defaultBranch` passes
@@ -915,6 +1035,12 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   [ "$(sed -n '2p' "$pt/ql")" = land ] && [ "$(wc -l < "$pt/ql" | tr -d ' ')" = 2 ] &&
     [ "$(git rev-parse "$po^" 2>/dev/null)" = "$pg" ] && ! queue_pending_get
   _ck $? "solo-landing-ran-without-publishing-the-pending-follow($(cat "$pt/ql" | tr '\n' ' '))"
+  # #2074: a solo RESEED OWED is not red: it goes to the integrator, `queue` off and `reseed-owed` on.
+  printf '#!/bin/sh\necho "  base=%s"\necho "  merged as %s"\necho "*** FULL GATE: RESEED OWED (sweeps RAN) ***"\necho "*** NOT LANDABLE — gate rc 3, post-gate assertions ok ***"\nexit 1\n' "$pg" "$pg" > scripts/land.sh
+  queue_pending_clear; : > "$pt/ql"; git switch -q --detach gated
+  ( relabel() { echo "relabel:$1:+$2:-$3" >> "$pt/ql"; }; queue_fail() { echo "fail:$1" >> "$pt/ql"; }
+    queue_solo 7 >/dev/null 2>&1; [ "$(cat "$pt/ql")" = "relabel:7:+reseed-owed:-queue" ] )
+  _ck $? "solo-RESEED-OWED-was-failed-or-left-queued($(tr '\n' ' ' < "$pt/ql"))"
   rm -f scripts/land.sh; QDIR="$pqd"; unset -f wait_for_box comment relabel
   # queue_land: a floors-only follow publishes the gated object and records it; an xbackend move
   # publishes the follow commit and records nothing.
@@ -929,6 +1055,13 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   PF_C="$(git rev-parse fc)" PF_P=0 PF_R=0 queue_land 7 >/dev/null 2>&1
   [ "$(cat "$pt/ql")" = "publish:$(git rev-parse fc)" ] && queue_pending_get && [ "$PF_PRS" = 9 ]
   _ck $? "uncarried-pending-follow-was-cleared-or-overwritten($(cat "$pt/ql"))"
+  # An object that carries ANOTHER follow (a promotion held across a landing that recorded this one) is
+  # not this record's carrier, though the carrying merge is its ancestor.
+  queue_pending_record "$pg" "$pt/gate.log" 9; QUEUE_FOLLOW_CARRIED="$b" QUEUE_FOLLOW_CARRIED_IN="$pg"; : > "$pt/ql"
+  PF_C="$(git rev-parse fc)" PF_P=0 PF_R=0 queue_land 7 >/dev/null 2>&1
+  [ "$(cat "$pt/ql")" = "publish:$(git rev-parse fc)" ] && queue_pending_get && [ "$PF_PRS" = 9 ]
+  _ck $? "pending-follow-taken-as-carried-by-a-merge-carrying-another($(cat "$pt/ql"))"
+  QUEUE_FOLLOW_CARRIED="" QUEUE_FOLLOW_CARRIED_IN=""
   queue_pending_clear; GATE_LOG="$pt/gate-x.log"; : > "$pt/ql"
   PF_C="$(git rev-parse fcx)" PF_P=2 PF_R=6 queue_land 7 >/dev/null 2>&1
   [ "$(cat "$pt/ql")" = "publish:$(git rev-parse fcx)" ] && ! queue_pending_get
@@ -948,6 +1081,152 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_pending_idle >/dev/null 2>&1; po="$(_pub moved)"
   [ -n "$po" ] && ! queue_pending_get; _ck $? "idle-follow-on-a-moved-main-was-not-published-on-it($(cat "$pt/ql"))"
   git update-ref refs/heads/main "$pg"
+  # ---- the promotion a RESEED OWED gate owes (#2074) ------------------------------------------------
+  [ "$(queue_promotion_version 0.8.2) $(queue_promotion_version 0.9.9) $(queue_promotion_version 1.0.10)" = "0.8.3 0.9.10 1.0.11" ]
+  _ck $? promotion-version-not-the-next-patch
+  ! queue_promotion_version v0.8.2 && ! queue_promotion_version 0.8 && ! queue_promotion_version 0.08.1 &&
+    ! queue_promotion_version ""; _ck $? promotion-version-took-a-malformed-version
+  queue_delta_sentence_ok "The IR selector now emits cmov for two-arm value ifs in 14 functions."; _ck $? delta-sentence-refused-one-sentence
+  ! queue_delta_sentence_ok "" && ! queue_delta_sentence_ok "$(printf 'One line.\nTwo lines.')" &&
+    ! queue_delta_sentence_ok "no period at the end"; _ck $? delta-sentence-took-an-empty-two-line-or-unended-reading
+  ! queue_delta_sentence_ok "PROMOTE-OWED the one sentence."; _ck $? delta-sentence-took-a-marker
+  ! queue_delta_sentence_ok "$(printf 'a%.0s' {1..300})."; _ck $? delta-sentence-took-an-overlong-reading
+  ! queue_delta_sentence_ok "Labels moved. Two functions changed."; _ck $? delta-sentence-took-two-sentences
+  [ "$(queue_trusted_marker promotion-held "$(printf 'OWNER\tpromotion-held: %s\nMEMBER\tpromotion-held: %s\nCONTRIBUTOR\tpromotion-held: %s' "$a" "$b" "$a")")" = "$b" ]
+  _ck $? held-marker-not-the-last-trusted-one
+  _acc() { printf '%s\tpromotion-accepted: %s\n%s\tpromotion-delta: %s\n' "$1" "$2" "$1" "$3"; }
+  [ "$(queue_promotion_accepted "$(_acc OWNER "$a" 'Labels renumber only.')" "$a")" = 'Labels renumber only.' ]; _ck $? acceptance-missed-a-trusted-one
+  ! queue_promotion_accepted "$(_acc OWNER "$b" 'Labels renumber only.')" "$a" >/dev/null; _ck $? acceptance-took-another-objects
+  ! queue_promotion_accepted "$(_acc CONTRIBUTOR "$a" 'Labels renumber only.')" "$a" >/dev/null; _ck $? acceptance-took-an-outside-author
+  ! queue_promotion_accepted "$(printf 'OWNER\tpromotion-accepted: %s\nOWNER\tx\nOWNER\tpromotion-delta: Labels renumber only.' "$a")" "$a" >/dev/null
+  _ck $? acceptance-took-a-delta-detached-from-its-acceptance
+  ! queue_promotion_accepted "$(printf 'CONTRIBUTOR\tpromotion-accepted: %s\nOWNER\tpromotion-delta: Labels renumber only.' "$a")" "$a" >/dev/null
+  _ck $? acceptance-took-an-outside-authors-acceptance-line
+  ! queue_promotion_accepted "$(_acc OWNER "$a" 'Labels moved. Code too.')" "$a" >/dev/null; _ck $? acceptance-took-two-sentences
+  # The fill: every marker the queue knows, exactly as this tree's promote.sh writes it, and no other.
+  local pps drift="" l qph qpm pd ppm="$PM_DIR" pp QP_PREP QP_V QP_HIST QP_MSG QP_STRAY=0 QM QS QA
+  pps="$(git -C "$ROOT" show "$qhead:scripts/promote.sh")"
+  for l in '# WHY: $OWED — the change whose emission the seed must carry, with its issue.' \
+    '# $OWED — read target/promote/delta.txt and delta.diff; a delta that resists one sentence is the' \
+    '# VERSION $old -> $new, $OWED: PATCH, MINOR or MAJOR by CHANGELOG.md \"Versioning policy\", and why.' \
+    '"- " o " — what this generation carries, and its version class."' \
+    'chore(seed): promote $old -> $new — $OWED one line on what the seed now carries' \
+    '$OWED: why (the issue whose emission the seed must carry).' ' $OWED: the one sentence."'; do
+    printf '%s\n' "$pps" | grep -qF -- "$l" || drift="$drift [$l]"
+  done
+  [ -z "$drift" ]; _ck $? "promotion-fill-drifted-from-promote.sh:$drift"
+  qph="$(printf '%s\n' '# 0.8.2 -> 0.8.3' '# WHY: PROMOTE-OWED — the change whose emission the seed must carry, with its issue.' '#' \
+    '# PROMOTE-OWED — read target/promote/delta.txt and delta.diff; a delta that resists one sentence is the' '# signal to STOP.' \
+    '# VERSION 0.8.2 -> 0.8.3, PROMOTE-OWED: PATCH, MINOR or MAJOR by CHANGELOG.md "Versioning policy", and why.')"
+  qpm="$(printf '%s\n' 'chore(seed): promote 0.8.2 -> 0.8.3 — PROMOTE-OWED one line on what the seed now carries' '' \
+    'PROMOTE-OWED: why (the issue whose emission the seed must carry).' '' \
+    'Seed->Stage1 delta, normalized: 3 hunks, 4 added, 4 removed. PROMOTE-OWED: the one sentence.')"
+  pd="$pt/fill"; mkdir -p "$pd/seed" "$pd/target/promote"
+  printf '%s\n' "$qph" > "$pd/seed/HISTORY.md"; printf '%s\n' "$qpm" > "$pd/target/promote/COMMIT_MSG"
+  printf '%s\n' '## 0.8.3 — 2026-12-11' '' '- PROMOTE-OWED — what this generation carries, and its version class.' > "$pd/CHANGELOG.md"
+  queue_promotion_fill "$pd" 0.8.2 0.8.3 "$a" '#7 (#2000)' '#7'
+  ! grep -rq PROMOTE-OWED "$pd" && grep -q '^# VERSION 0.8.2 -> 0.8.3, PATCH: ' "$pd/seed/HISTORY.md" &&
+    grep -q '^# WHY: the emission of #7 (#2000), ' "$pd/seed/HISTORY.md" &&
+    grep -qx 'chore(seed): promote 0.8.2 -> 0.8.3 — the emission of #7' "$pd/target/promote/COMMIT_MSG" &&
+    grep -q 'promotion-delta:' "$pd/target/promote/COMMIT_MSG" && grep -q PATCH "$pd/CHANGELOG.md"
+  _ck $? promotion-fill-left-a-known-marker-or-took-another-class
+  printf '%s\n' '# PROMOTE-OWED — a judgement the queue does not know.' >> "$pd/seed/HISTORY.md"
+  queue_promotion_fill "$pd" 0.8.2 0.8.3 "$a" '#7 (#2000)' '#7'
+  grep -qx '# PROMOTE-OWED — a judgement the queue does not know.' "$pd/seed/HISTORY.md"; _ck $? promotion-fill-erased-a-marker-it-does-not-know
+  # The promotion's shape: one commit on the gated object, seed/alatyr within the atomic set.
+  ( set -e; git switch -q --detach gated; mkdir -p seed; printf 'current-seed-version: 0.8.2\n' > seed/VERSION
+    printf 'seed0\n' > seed/alatyr; git add seed; git commit -q -m 'chore: the gated object' -m body; git tag pgated
+    printf 'seed1\n' > seed/alatyr; printf 'current-seed-version: 0.8.3\n' > seed/VERSION; git commit -q -am promote -m body; git tag pgood
+    printf 'x\n' > stray; git add stray; git commit -q --amend -m promote -m body; git tag pstray
+    git switch -q --detach pgated; printf 'x\n' >> CHANGELOG.md; git add CHANGELOG.md; git commit -q -m promote -m body; git tag pnoseed
+    git switch -q --detach pgood; printf 'seed2\n' > seed/alatyr; git commit -q -am promote -m body; git tag ptwo
+    git switch -q --detach gated ) >/dev/null 2>&1
+  queue_promotion_shape_ok "$(git rev-parse pgated)" "$(git rev-parse pgood)"; _ck $? promotion-shape-refused-a-promotion
+  ! queue_promotion_shape_ok "$(git rev-parse pgated)" "$(git rev-parse pstray)"; _ck $? promotion-shape-took-a-path-outside-the-atomic-set
+  ! queue_promotion_shape_ok "$(git rev-parse pgated)" "$(git rev-parse pnoseed)"; _ck $? promotion-shape-took-a-commit-without-the-seed
+  ! queue_promotion_shape_ok "$(git rev-parse pgated)" "$(git rev-parse ptwo)"; _ck $? promotion-shape-took-a-commit-not-on-the-gated-object
+  # queue_promote against a stubbed promote.sh and gate: green is HELD (labelled, commented, nothing
+  # pushed); a red promotion gate, a failed prepare and a marker the queue cannot fill go to the
+  # integrator (`queue` off, `reseed-owed` on), never red, and the last two are never gated.
+  QP_PREP=0 QP_V=g QP_HIST="$qph" QP_MSG="$qpm"; eval "$qprom_def"; eval "$qsprom_def"
+  queue_promotion_prepare_run() { # new worktree gated log
+    echo prepare >> "$pt/qc"; [ "$QP_PREP" = 0 ] || { echo "promote: no convergence — planted" > "$4"; return 2; }
+    git worktree add -q --detach "$2" "$3" && mkdir -p "$2/target/promote" && printf 'seed1\n' > "$2/seed/alatyr" &&
+      printf 'current-seed-version: %s\n' "$1" > "$2/seed/VERSION" && printf '%s\n' "$QP_HIST" > "$2/seed/HISTORY.md" &&
+      printf '%s\n' "$QP_MSG" > "$2/target/promote/COMMIT_MSG" && echo 'seed -> Stage1 delta: 3 hunks' > "$2/target/promote/delta.txt" &&
+      : > "$2/target/promote/delta.diff" && echo "promote: PREPARED" > "$4"
+  }
+  queue_promotion_commit_run() { # worktree log — refuses, as promote.sh commit does, while a marker is left
+    ! grep -q PROMOTE-OWED "$1/seed/HISTORY.md" "$1/target/promote/COMMIT_MSG" || { echo "promote: still PROMOTE-OWED" >> "$2"; return 2; }
+    [ "$QP_STRAY" = 1 ] && echo x > "$1/stray"
+    git -C "$1" add seed && { [ "$QP_STRAY" != 1 ] || git -C "$1" add stray; } && git -C "$1" commit -q -F "$1/target/promote/COMMIT_MSG"
+  }
+  queue_promotion_gate() { echo "gate:$1" >> "$pt/qc"; PM_V="$QP_V"; PM_LOG="$pt/pgate.log"; PM_MACHINE=omen; PM_URL=""; }
+  comment() { echo "comment:$1" >> "$pt/qc"; printf '%s\n' "$2" > "$pt/qcb"; }
+  relabel() { echo "relabel:$1:+$2:-$3" >> "$pt/qc"; }
+  pqd="$QDIR"; QDIR="$pt/q"; PM_DIR="$pt/pm"; mkdir -p "$QDIR"
+  BUILT="$(git rev-parse pgated)" BUILT_BASE="$pg" BUILT_FOR=7 GATE_LOG="$pt/gate.log"
+  HEAD[7]="$a"; LINK[7]="Closes #2000"; BRANCH[7]=lane/x; : > "$pt/qc"; : > "$pt/ql"
+  queue_promote 7 >/dev/null 2>&1
+  queue_promotion_get && [ "$(git rev-parse "$PM_OBJ^" 2>/dev/null)" = "$BUILT" ] &&
+    [ "$(git rev-parse refs/queue/promotion 2>/dev/null)" = "$PM_OBJ" ] && grep -qx "promotion-held: $PM_OBJ" "$pt/qcb" &&
+    grep -qx 'relabel:7:+reseed-owed:-' "$pt/qc" && ! grep -q -e ':-queue' -e queue-failed "$pt/qc" &&
+    git log -1 --format=%s "$PM_OBJ" | grep -qx 'chore(seed): promote 0.8.2 -> 0.8.3 — the emission of #7' && [ ! -s "$pt/ql" ]
+  _ck $? "green-promotion-was-not-held($(tr '\n' ' ' < "$pt/qc"))"
+  pp="$PM_OBJ"; rm -rf "$pt/pm-held"; cp -R "$PM_DIR" "$pt/pm-held"
+  QP_V=r; queue_promotion_clear; : > "$pt/qc"; queue_promote 7 >/dev/null 2>&1
+  ! queue_promotion_get && grep -qx 'relabel:7:+reseed-owed:-queue' "$pt/qc" && ! grep -q queue-failed "$pt/qc" &&
+    ! git rev-parse -q --verify refs/queue/promotion >/dev/null; _ck $? "red-promotion-gate-was-held-or-blamed($(tr '\n' ' ' < "$pt/qc"))"
+  QP_V=g QP_PREP=1; : > "$pt/qc"; queue_promote 7 >/dev/null 2>&1
+  ! queue_promotion_get && grep -qx 'relabel:7:+reseed-owed:-queue' "$pt/qc" && ! grep -q '^gate:' "$pt/qc" &&
+    grep -q 'promote.sh prepare 0.8.3` failed' "$pt/qcb"; _ck $? "failed-prepare-was-gated-or-not-handed-over($(tr '\n' ' ' < "$pt/qc"))"
+  QP_PREP=0 QP_HIST="$qph"$'\n''# PROMOTE-OWED — a judgement the queue does not know.'; : > "$pt/qc"; queue_promote 7 >/dev/null 2>&1
+  ! queue_promotion_get && grep -qx 'relabel:7:+reseed-owed:-queue' "$pt/qc" && ! grep -q '^gate:' "$pt/qc" &&
+    grep -q 'promote.sh commit` refused' "$pt/qcb"; _ck $? "unfillable-promotion-was-committed-or-gated($(tr '\n' ' ' < "$pt/qc"))"
+  QP_HIST="$qph"; QP_STRAY=1; : > "$pt/qc"; queue_promote 7 >/dev/null 2>&1
+  ! queue_promotion_get && grep -qx 'relabel:7:+reseed-owed:-queue' "$pt/qc" && ! grep -q '^gate:' "$pt/qc"
+  _ck $? "promotion-outside-the-atomic-set-was-gated($(tr '\n' ' ' < "$pt/qc"))"
+  QP_STRAY=0
+  # A stack promotes only while main is the object under it; otherwise its member is composed again.
+  ( STACK_BASE=B STACK=(s1 s2) STACK_LOGS=(l1 l2) STACK_RUNS=(u1 u2) STACK_FOR=(7 8); f=""
+    queue_promote() { f="$f promote:$*@$BUILT/$BUILT_BASE"; }; queue_main_now() { echo "$QM"; }; say() { :; }
+    QM=s1; queue_stack_promote 2 8; QM=B; queue_stack_promote 2 8; QM=B; queue_stack_promote 1 7
+    [ "$f" = " promote:8@s2/s1 promote:7@s1/B" ] ); _ck $? stack-promotion-not-on-the-object-under-it
+  # The hold, tended at the start of a pass: a moved main or a member out of the queue drops it; an
+  # acceptance of exactly the held object pushes it through queue_land, with the sentence in the record.
+  queue_main_now() { echo "$QM"; }; queue_promotion_pr_state() { echo "$QS"; }; pr_comment_lines() { printf '%s\n' "$QA"; }
+  queue_follow_run() { echo 'xbackend-follow: none'; }; queue_accept() { printf '%s\n' "${PROMOTION_SENTENCE:-}" > "$pt/qacc"; }
+  _held() { queue_promotion_clear; cp -R "$pt/pm-held" "$PM_DIR"; git update-ref refs/queue/promotion "$pp"; : > "$pt/qc"; : > "$pt/ql"; }
+  queue_pending_clear; QS="OPEN $a queue,reseed-owed" QA=""
+  _held; QM="$b"; queue_promotion_tend >/dev/null 2>&1; rc=$?
+  [ "$rc" = 1 ] && ! queue_promotion_get && [ ! -s "$pt/ql" ] && grep -qx 'relabel:7:+:-reseed-owed' "$pt/qc"
+  _ck $? "held-promotion-survived-a-moved-main(rc=$rc)"
+  _held; QM="$pg"; queue_promotion_tend >/dev/null 2>&1; rc=$?
+  [ "$rc" = 0 ] && queue_promotion_get && [ ! -s "$pt/ql" ]; _ck $? "unaccepted-promotion-was-pushed-or-dropped(rc=$rc $(cat "$pt/ql"))"
+  _held; QA="$(_acc OWNER "$pp" 'Labels renumber only.')"; queue_promotion_tend >/dev/null 2>&1; rc=$?
+  [ "$rc" = 0 ] && [ "$(cat "$pt/ql")" = "publish:$pp" ] && ! queue_promotion_get && grep -qx 'relabel:7:+:-reseed-owed' "$pt/qc" &&
+    [ "$(cat "$pt/qacc")" = 'Labels renumber only.' ]; _ck $? "accepted-promotion-not-pushed-with-its-reading(rc=$rc $(cat "$pt/ql"))"
+  _held; QA=""; QS="OPEN $a reseed-owed"; queue_promotion_tend >/dev/null 2>&1; rc=$?
+  [ "$rc" = 1 ] && ! queue_promotion_get && [ ! -s "$pt/ql" ]; _ck $? "held-promotion-survived-a-member-leaving-the-queue(rc=$rc)"
+  _held; QS="OPEN $b queue,reseed-owed"; queue_promotion_tend >/dev/null 2>&1; rc=$?
+  [ "$rc" = 1 ] && ! queue_promotion_get && [ ! -s "$pt/ql" ]; _ck $? "held-promotion-survived-a-moved-member-head(rc=$rc)"
+  # The integrator's command writes what the tend reads, and only for the promotion held for that PR.
+  rm -f "$pt/acc"
+  ( pr_field() { echo "queue,reseed-owed"; }; pr_comment_lines() { printf 'OWNER\tpromotion-held: %s\n' "$pp"; }
+    gh_cmd() { printf '%s\n' "${@: -1}" > "$pt/acc"; }; queue_accept_promotion "7=$pp" "Labels renumber only." ) >/dev/null 2>&1 &&
+    [ "$(queue_promotion_accepted "$(awk '{ print "OWNER\t" $0 }' "$pt/acc")" "$pp")" = 'Labels renumber only.' ]
+  _ck $? acceptance-command-wrote-what-the-queue-does-not-read
+  rm -f "$pt/acc"
+  ! ( pr_field() { echo "queue,reseed-owed"; }; pr_comment_lines() { printf 'OWNER\tpromotion-held: %s\n' "$pp"; }
+      gh_cmd() { : > "$pt/acc"; }; queue_accept_promotion "7=$b" "Labels renumber only." ) >/dev/null 2>&1 &&
+    ! ( pr_field() { echo "queue"; }; pr_comment_lines() { printf 'OWNER\tpromotion-held: %s\n' "$pp"; }
+      gh_cmd() { : > "$pt/acc"; }; queue_accept_promotion "7=$pp" "Labels renumber only." ) >/dev/null 2>&1 &&
+    ! ( pr_field() { echo "queue,reseed-owed"; }; pr_comment_lines() { printf 'OWNER\tpromotion-held: %s\n' "$pp"; }
+      gh_cmd() { : > "$pt/acc"; }; queue_accept_promotion "7=$pp" "Labels moved. Code too." ) >/dev/null 2>&1 && [ ! -e "$pt/acc" ]
+  _ck $? acceptance-command-accepted-another-object-or-an-unlabelled-PR
+  queue_promotion_clear; QDIR="$pqd"; PM_DIR="$ppm"
+  unset -f queue_promotion_prepare_run queue_promotion_commit_run queue_promotion_gate comment relabel queue_main_now \
+    queue_promotion_pr_state pr_comment_lines _held _acc; unset 'LINK[7]' 'BRANCH[7]'
   unset -f queue_publish queue_accept queue_follow_run _pub; unset 'HEAD[7]' PF_C PF_P PF_R
   QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-origin/main}"; PF_DIR="$pfd"; DRY="$pdry"
   BUILT="$pbu" BUILT_BASE="$pbb" BUILT_FOR="$pbf" GATE_LOG="$pgl"
@@ -962,7 +1241,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   echo "     push arguments, the xbackend baseline commit and its refusal, busy box, the bisection plan,"
   echo "     the bootstrap recovery (#1423), the append-only batch settle (#1390) and the speculative"
   echo "     stacks on the runner: plan, verdict, chain and driver (#1571), and the pending follow carried"
-  echo "     by the next merge, and published at once whenever it cannot be (#2074)"
+  echo "     by the next merge, and published at once whenever it cannot be (#2074), and the promotion a"
+  echo "     RESEED OWED gate owes: made, gated, held for --accept-promotion, or handed over (#2074)"
 }
 
 # ---- GitHub ------------------------------------------------------------------------------------------
@@ -978,10 +1258,15 @@ relabel() { # pr add remove
   return 0
 }
 pr_field() { gh_cmd pr view "$1" -R "$REPO" --json "$2" --jq "$3"; } # pr json-field jq
-pr_marker() { # pr -> reviewed head; non-zero when GitHub could not be read. Paginated: a marker
-  local c   # posted after the 100th comment must still count.
-  c="$(gh_cmd api --paginate "repos/$REPO/issues/$1/comments" \
-        --jq '.[] | .author_association as $a | .body | split("\n")[] | "\($a)\t\(.)"')" || return 2
+## Every comment line of a PR as `<authorAssociation><TAB><line>`, oldest first. Paginated: a marker
+## posted after the 100th comment must still count.
+pr_comment_lines() { # pr
+  gh_cmd api --paginate "repos/$REPO/issues/$1/comments" \
+    --jq '.[] | .author_association as $a | .body | split("\n")[] | "\($a)\t\(.)"'
+}
+pr_marker() { # pr -> reviewed head; non-zero when GitHub could not be read
+  local c
+  c="$(pr_comment_lines "$1")" || return 2
   queue_marker_head "$c"
 }
 
@@ -1092,6 +1377,17 @@ ${LINK[$pr]}"
   done
 }
 
+## full.sh on the checkout as it stands, into LOG; full.sh's exit code. No token, no global git or gh
+## config: the gated tree's code runs as the queue's user, bounded by the §2 review (## Trust).
+queue_full_gate() { # log
+  local empty_gh rc; empty_gh="$(mktemp -d "$QDIR/gh-empty.XXXXXX")"
+  ( ulimit -c 0
+    env -u GH_TOKEN -u GITHUB_TOKEN GIT_CONFIG_GLOBAL=/dev/null GH_CONFIG_DIR="$empty_gh" \
+      nix develop -c bash scripts/full.sh --force-sweeps ) > "$1" 2>&1 9>&-
+  rc=$?
+  rm -rf "$empty_gh"
+  return "$rc"
+}
 queue_try() { # PR... — compose onto origin/main and gate
   [ "$DRY" = screen ] || wait_for_box || return 2   # before the base is read: a long wait would void the lease
   queue_compose_onto_main "$@" || return 2
@@ -1101,12 +1397,8 @@ queue_try() { # PR... — compose onto origin/main and gate
   GATE_LOG="$QDIR/gate-$(date -u +%Y%m%dT%H%M%S)-$(git rev-parse --short HEAD).log"
   if [ "$DRY" = screen ]; then say "(dry=screen) composed $BUILT for $(prs_h "$@"); no gate"; return 0; fi
   say "gating $BUILT (base $base) for $(prs_h "$@"); log $GATE_LOG"
-  local empty_gh rc; empty_gh="$(mktemp -d "$QDIR/gh-empty.XXXXXX")"
-  ( ulimit -c 0
-    env -u GH_TOKEN -u GITHUB_TOKEN GIT_CONFIG_GLOBAL=/dev/null GH_CONFIG_DIR="$empty_gh" \
-      nix develop -c bash scripts/full.sh --force-sweeps ) > "$GATE_LOG" 2>&1 9>&-
-  rc=$?
-  rm -rf "$empty_gh"
+  local rc
+  queue_full_gate "$GATE_LOG"; rc=$?
   git diff --exit-code --quiet && git diff --cached --exit-code --quiet &&
     [ "$(git rev-parse HEAD)" = "$BUILT" ] || { say "the tree moved during the gate; this pass ends"; return 2; }
   local key="" v; for pr in "$@"; do key="$key $pr=${HEAD[$pr]}"; done
@@ -1114,6 +1406,7 @@ queue_try() { # PR... — compose onto origin/main and gate
   case $v in
     0) queue_strike_clear "$QDIR" "$key"; say "GREEN on $BUILT"; return 0 ;;
     1) queue_strike_clear "$QDIR" "$key"; say "RED (full.sh rc $rc) on $BUILT"; return 1 ;;
+    3) queue_strike_clear "$QDIR" "$key"; say "RESEED OWED on $BUILT: not red, a promotion is owed (#2074)"; return 3 ;;
   esac
   if [ "$(queue_strike "$QDIR" "$key")" -ge 2 ]; then
     queue_strike_clear "$QDIR" "$key"
@@ -1142,6 +1435,7 @@ queue_accept() { # how object base log PR...
 $(git diff --quiet "$obj^" "$obj" -- scripts/xbackend_diff.baseline 2>/dev/null || echo "- xbackend baseline: \`$obj\` moves it by the gate's newly covered and x86_64-fixed paths and rows (#1526), alone, on the gated object (#1383)")
 $([ "${QUEUE_FOLLOW_DEFERRED:-0}" = 1 ] && echo "- baselines follow: the IR floors and x86 legacy ceilings this gate moved are pending; the next merge the queue composes carries them, before its gate (#2074)")
 $(git log --first-parent --format=%B "$base..$obj" 2>/dev/null | grep -m1 '^Baselines-follow: ' | sed 's/^Baselines-follow: \([0-9a-f]\{12\}\)[0-9a-f]*.*$/- baselines follow: this object carries the follow of `\1` in its first merge commit, gated with it (#2074)/')
+$([ -n "${PROMOTION_SENTENCE:-}" ] && echo "- seed promotion (#2074): \`$PM_OBJ\` promotes the seed $PM_OLD -> $PM_NEW (PATCH) on the merge \`$PM_GATED\`, which said RESEED OWED; gated with it. The integrator's reading of the normalized seed delta: $PROMOTION_SENTENCE")
 - check: \`git merge-base --is-ancestor $obj origin/main\`
 ${LINK[$pr]:+- issue: ${LINK[$pr]}}"
     relabel "$pr" "" queue
@@ -1444,9 +1738,10 @@ queue_land() { # PR... — publish exactly BUILT, or BUILT plus its one-file xba
   esac
   ## #2074: the pending follow is consumed only by an object that carries it. Any other keeps it (the
   ## next compose finds main moved past its gated object and publishes it), and then this landing's own
-  ## follow is not deferred either: one record never overwrites another.
+  ## follow is not deferred either: one record never overwrites another. The carried follow must be THIS
+  ## record's (a promotion held across a landing that recorded a newer one carries only the older).
   local carried=1
-  if queue_pending_get && ! { [ -n "$QUEUE_FOLLOW_CARRIED_IN" ] &&
+  if queue_pending_get && ! { [ -n "$QUEUE_FOLLOW_CARRIED_IN" ] && [ "$QUEUE_FOLLOW_CARRIED" = "$PF_GATED" ] &&
        git merge-base --is-ancestor "$QUEUE_FOLLOW_CARRIED_IN" "$BUILT" 2>/dev/null; }; then
     carried=0; say "$BUILT does not carry the pending follow of $PF_GATED; it is kept, and published on the next pass"
   fi
@@ -1534,7 +1829,7 @@ queue_stack_gate() {
         { sleep 20; gh_cmd run download "$id" -R "$REPO" -n "gate-$obj" -D "$dir" >/dev/null 2>&1; }
       STACK_LOGS[i]="$dir/gate.log"; STACK_RUNS[i]="$url"
       queue_runner_verdict "$obj" "$line" "$dir/gate.log"
-      case $? in 0) SV[i]=g ;; 1) SV[i]=r ;; *) SV[i]=n ;; esac
+      case $? in 0) SV[i]=g ;; 1) SV[i]=r ;; 3) SV[i]=p ;; *) SV[i]=n ;; esac
       # A verdict clears the member's stack strike, as any verdict does on omen.
       [ "${SV[i]}" = n ] || queue_strike_clear "$QDIR" "${STACK_FOR[i]}=${HEAD[${STACK_FOR[i]}]} stack"
       say "S$((i + 1)) ${obj:0:12} (+#${STACK_FOR[i]}): ${SV[i]} — $(gate_line "$dir/gate.log") $url"
@@ -1590,6 +1885,230 @@ queue_stack_stop() { # J PR
     queue_fail "$pr"; return 0
   fi
   say "S$1 (+#$pr) ended with no verdict; this pass ends, everything stays queued"
+}
+## Stack J owes a promotion. It is promoted on S_J only while main is the object under S_J (the base,
+## or the prefix just landed whole); after a follow commit or any other move, member J is composed and
+## gated again next pass.
+queue_stack_promote() { # J PR
+  local j="$1" pr="$2" under now
+  queue_stack_select "$j"; BUILT_FOR="$pr"
+  if [ "$j" -gt 1 ]; then under="${STACK[$j - 2]}"; else under="$STACK_BASE"; fi
+  now="$(queue_main_now)" || { say "could not read main before promoting S$j; this pass ends"; return 0; }
+  [ "$now" = "$under" ] ||
+    { say "S$j (+#$pr) owes a promotion, but main is $now, not the object under it; it is composed again next pass"; return 0; }
+  BUILT_BASE="$under"
+  queue_promote "$pr"
+}
+
+## ---- the promotion a RESEED OWED gate owes (#2074) ----
+## A RESEED OWED gate is green but for the seed: FIXPOINT found seed != Stage1 and Stage1 == Stage2
+## (#2043). The queue makes the promotion AGENTS.md "Reproducibility" describes, with the base's
+## scripts/promote.sh (`prepare` on the gated object, a PATCH version), fills what it can of the
+## PROMOTE-OWED markers (queue_promotion_fill), commits, and gates merge + promotion as one object on
+## the same gate a batch gets (omen's full.sh, or a gate/queue-<sha> run). Green, it is HELD: the
+## members are labelled `reseed-owed`, each gets a `promotion-held: <sha>` comment with the delta
+## summary, and nothing lands until the integrator reads the normalized seed delta and states it in one
+## sentence with `--accept-promotion N=SHA "<sentence>"`. Each pass tends the hold first
+## (queue_promotion_tend): accepted, the promotion lands through queue_land (its own follow included);
+## dropped when main moved past its base, or a member left the queue or moved its head. Anything the
+## queue cannot finish — prepare or commit refused, a promotion gate not green, a solo landing (its
+## predicted oracle is published on the merge by land.sh PHASE 6a, which a RESEED OWED gate never
+## reaches) — goes to the integrator: `queue` comes off, `reseed-owed` stays, and nothing is red.
+PM_DIR="$QDIR/promotion"
+PM_OBJ=""; PM_BASE=""; PM_GATED=""; PM_OLD=""; PM_NEW=""; PM_LOG=""; PM_PRS=""; PM_AT=""
+PM_MACHINE=""; PM_URL=""; PM_CARRIED=""; PM_CARRIED_IN=""; PM_V=""; PROMOTION_SENTENCE=""
+queue_promotion_get() { # -> sets PM_* and HEAD/BRANCH/LINK of its members; 1 none
+  local pr h b l
+  PM_OBJ=""; PM_PRS=""
+  [ -s "$PM_DIR/obj" ] && [ -s "$PM_DIR/members" ] || return 1
+  PM_OBJ="$(cat "$PM_DIR/obj")"; PM_BASE="$(cat "$PM_DIR/base")"; PM_GATED="$(cat "$PM_DIR/gated")"
+  read -r PM_OLD PM_NEW < "$PM_DIR/version"; PM_LOG="$(cat "$PM_DIR/log")"; PM_AT="$(cat "$PM_DIR/at")"
+  PM_MACHINE="$(cat "$PM_DIR/machine")"; PM_URL="$(cat "$PM_DIR/url")"
+  read -r PM_CARRIED PM_CARRIED_IN < "$PM_DIR/carried"
+  while IFS=$'\t' read -r pr h b l; do
+    [ -n "$pr" ] || continue
+    PM_PRS="${PM_PRS:+$PM_PRS }$pr"; HEAD[$pr]="$h"; BRANCH[$pr]="$b"; LINK[$pr]="$l"
+  done < "$PM_DIR/members"
+  [ "${#PM_OBJ}" = 40 ] && [ -n "$PM_PRS" ] && [ -n "$PM_BASE" ]
+}
+queue_promotion_record() { # delta-dir PR... — the hold of PM_OBJ, a promotion of BUILT on BUILT_BASE
+  local dd="$1" pr; shift
+  [ "$DRY" = 0 ] || return 0
+  rm -rf "$PM_DIR"; mkdir -p "$PM_DIR" || return 1
+  cp "$dd/delta.txt" "$dd/delta.diff" "$PM_DIR/" 2>/dev/null
+  for pr in "$@"; do printf '%s\t%s\t%s\t%s\n' "$pr" "${HEAD[$pr]}" "${BRANCH[$pr]}" "${LINK[$pr]}"; done > "$PM_DIR/members" &&
+    printf '%s\n' "$BUILT_BASE" > "$PM_DIR/base" && printf '%s\n' "$BUILT" > "$PM_DIR/gated" &&
+    printf '%s %s\n' "$PM_OLD" "$PM_NEW" > "$PM_DIR/version" && printf '%s\n' "$PM_LOG" > "$PM_DIR/log" &&
+    printf '%s\n' "$PM_MACHINE" > "$PM_DIR/machine" && printf '%s\n' "$PM_URL" > "$PM_DIR/url" &&
+    printf '%s %s\n' "${QUEUE_FOLLOW_CARRIED:--}" "${QUEUE_FOLLOW_CARRIED_IN:--}" > "$PM_DIR/carried" &&
+    date +%s > "$PM_DIR/at" && printf '%s\n' "$PM_OBJ" > "$PM_DIR/obj"   # obj last: it marks a whole record
+}
+queue_promotion_clear() {
+  [ "$DRY" = 0 ] || return 0
+  rm -rf "$PM_DIR"; git update-ref -d refs/queue/promotion 2>/dev/null; return 0
+}
+## The base's scripts/promote.sh, as the base's land.sh is run (## Trust): the checkout stands at
+## BUILT_BASE, and `prepare` works in its own derived worktree on the gated object. Its build and
+## fixpoint run the gated tree's code, so they run as its gate does: no token, no global git or gh config.
+queue_promotion_prepare_run() { # new-version worktree gated log
+  local empty_gh rc; empty_gh="$(mktemp -d "$QDIR/gh-empty.XXXXXX")"
+  git switch --quiet --detach "$BUILT_BASE" || return 2
+  ( ulimit -c 0
+    env -u GH_TOKEN -u GITHUB_TOKEN GIT_CONFIG_GLOBAL=/dev/null GH_CONFIG_DIR="$empty_gh" \
+      nix develop -c bash scripts/promote.sh prepare "$1" --worktree "$2" --base "$3" ) > "$4" 2>&1 9>&-
+  rc=$?; rm -rf "$empty_gh"; return "$rc"
+}
+queue_promotion_commit_run() { # worktree log — the base's promote.sh commit (markers, atomic set, trailer)
+  git switch --quiet --detach "$BUILT_BASE" || return 2
+  bash scripts/promote.sh commit "$1" >> "$2" 2>&1 9>&-
+}
+queue_promotion_scrub() { # worktree — the queue's own derived worktree, never anyone else's
+  [ -e "$1" ] || return 0
+  git worktree remove --force "$1" 2>/dev/null || rm -rf "$1"
+  git worktree prune 2>/dev/null; return 0
+}
+## Gate the promotion OBJ as a batch is gated: omen's full.sh in this checkout, or its own gate/queue-<sha>
+## run. Sets PM_V (g green, r red, p RESEED OWED again, n no verdict), PM_LOG, PM_MACHINE, PM_URL.
+queue_promotion_gate() { # obj PR...
+  local obj="$1" rc; shift
+  PM_V=n; PM_LOG=""; PM_MACHINE=omen; PM_URL=""
+  if [ "$RUNNER" = github ]; then
+    STACK=("$obj"); STACK_FOR=("$1"); queue_stack_gate
+    PM_V="${SV[0]:-n}"; PM_LOG="${STACK_LOGS[0]}"; PM_URL="${STACK_RUNS[0]}"; PM_MACHINE="the GitHub runner"
+    STACK=(); STACK_FOR=(); SV=(); return 0
+  fi
+  wait_for_box || return 0
+  git switch --quiet --detach "$obj" || return 0
+  PM_LOG="$QDIR/gate-$(date -u +%Y%m%dT%H%M%S)-${obj:0:9}-promotion.log"
+  say "gating the promotion $obj of $BUILT for $(prs_h "$@"); log $PM_LOG"
+  queue_full_gate "$PM_LOG"; rc=$?
+  git diff --exit-code --quiet && git diff --cached --exit-code --quiet && [ "$(git rev-parse HEAD)" = "$obj" ] ||
+    { say "the tree moved during the promotion's gate"; return 0; }
+  queue_gate_verdict "$rc" "$PM_LOG"
+  case $? in 0) PM_V=g ;; 1) PM_V=r ;; 3) PM_V=p ;; esac
+  return 0
+}
+## The promotion the queue cannot finish goes to the integrator: `queue` comes off, `reseed-owed` goes
+## on, nothing is red (the gate on the merge was green but for the seed).
+queue_promotion_handoff() { # why log PR...
+  local why="$1" log="$2" pr; shift 2
+  say "the promotion of $BUILT for $(prs_h "$@") goes to the integrator: $why"
+  for pr in "$@"; do
+    refused "$pr" promote "${HEAD[$pr]}" "RESEED OWED; promotion handed to the integrator: $why"
+    comment "$pr" "**Merge queue: RESEED OWED — the promotion is the integrator's** on head \`${HEAD[$pr]}\` (\`scripts/queue.sh\`, #2074).
+
+Members $(prs_h "$@") were gated as \`$BUILT\` on \`$BUILT_BASE\`: \`$(gate_line "$GATE_LOG")\` — every stage green but FIXPOINT, whose seed is stale against Stage1 == Stage2 (#2043). This is not red. The queue's own promotion stopped: $why.${log:+ Its log: \`${log#"$ROOT"/}\` on omen.}
+
+\`queue\` came off and \`reseed-owed\` is on: promote on this merge by hand (alatyr-integrate §3, \`scripts/promote.sh\`), or fix the cause and re-enqueue."
+    relabel "$pr" reseed-owed queue
+  done
+}
+## A RESEED OWED gate on BUILT (on BUILT_BASE, for exactly PR...): promote, gate, hold. Always 0: the
+## pass ends after it, whatever it decided.
+queue_promote() { # PR...
+  [ "$BUILT_FOR" = "$*" ] || die "internal: asked to promote [$*] but built [$BUILT_FOR]"
+  local pr wt plog obj dd
+  say "RESEED OWED on $BUILT for $(prs_h "$@"): promoting the seed on it (#2074)"
+  if [ "$DRY" != 0 ]; then say "(dry) would run scripts/promote.sh prepare on $BUILT and hold the promotion"; return 0; fi
+  for pr in "$@"; do relabel "$pr" reseed-owed ""; done
+  PM_OLD="$(git show "$BUILT:seed/VERSION" 2>/dev/null | sed -n 's/^current-seed-version: //p' | head -n 1)"
+  PM_NEW="$(queue_promotion_version "$PM_OLD")" ||
+    { queue_promotion_handoff "the seed version '$PM_OLD' of $BUILT is not MAJOR.MINOR.PATCH" "" "$@"; return 0; }
+  wt="$QDIR/promote-$PM_NEW"; plog="$QDIR/promote-${BUILT:0:12}.log"; dd="$QDIR/promote-delta"
+  queue_promotion_scrub "$wt"; rm -rf "$dd"
+  say "scripts/promote.sh prepare $PM_NEW on $BUILT in $wt; log $plog"
+  if ! queue_promotion_prepare_run "$PM_NEW" "$wt" "$BUILT" "$plog"; then
+    queue_promotion_handoff "\`scripts/promote.sh prepare $PM_NEW\` failed: $(tail -n 1 "$plog" 2>/dev/null)" "$plog" "$@"
+    queue_promotion_scrub "$wt"; return 0
+  fi
+  queue_promotion_fill "$wt" "$PM_OLD" "$PM_NEW" "$BUILT" \
+    "$(for pr in "$@"; do printf '#%s%s, ' "$pr" "${LINK[$pr]:+ (#${LINK[$pr]##*#})}"; done | sed 's/, $//')" "$(prs_h "$@")"
+  if ! queue_promotion_commit_run "$wt" "$plog"; then
+    queue_promotion_handoff "\`scripts/promote.sh commit\` refused: $(tail -n 1 "$plog" 2>/dev/null)" "$plog" "$@"
+    queue_promotion_scrub "$wt"; return 0
+  fi
+  obj="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
+  mkdir -p "$dd" && cp "$wt/target/promote/delta.txt" "$wt/target/promote/delta.diff" "$dd/" 2>/dev/null
+  queue_promotion_scrub "$wt"
+  if ! queue_promotion_shape_ok "$BUILT" "$obj"; then
+    queue_promotion_handoff "the promotion $obj is not one commit on $BUILT changing seed/alatyr within the atomic set" "$plog" "$@"
+    return 0
+  fi
+  git update-ref refs/queue/promotion "$obj"   # the held object stays reachable until it lands or drops
+  PM_OBJ="$obj"
+  queue_promotion_gate "$obj" "$@"
+  if [ "$PM_V" != g ]; then
+    queue_promotion_handoff "the gate on the promotion $obj is not green: \`$(gate_line "$PM_LOG")\`" "$PM_LOG" "$@"
+    git update-ref -d refs/queue/promotion 2>/dev/null; return 0
+  fi
+  queue_promotion_record "$dd" "$@" || { say "could not record the hold of $obj; this pass ends"; return 0; }
+  say "HELD the promotion $obj ($PM_OLD -> $PM_NEW) of $(prs_h "$@") for --accept-promotion"
+  for pr in "$@"; do
+    comment "$pr" "**Merge queue: seed promotion held for the integrator** (\`scripts/queue.sh\`, #2074).
+
+Members $(prs_h "$@") were gated as \`$BUILT\` on \`$BUILT_BASE\`: \`$(gate_line "$GATE_LOG")\` — green but for the seed (#2043). The queue promoted the seed $PM_OLD -> $PM_NEW (PATCH) on it with \`scripts/promote.sh\` as \`$obj\`, and gated that object on $PM_MACHINE: \`$(gate_line "$PM_LOG")\`${PM_URL:+ ($PM_URL)}. Nothing is pushed until the normalized seed->Stage1 delta is read and stated in one sentence (AGENTS.md, Reproducibility):
+
+\`scripts/queue.sh --accept-promotion $pr=$obj \"<one sentence>.\"\`
+
+The summary (\`delta.txt\`; \`delta.diff\` is under \`target/queue/promotion/\` on omen):
+
+\`\`\`
+$(head -n 24 "$PM_DIR/delta.txt" 2>/dev/null)
+\`\`\`
+
+promotion-held: $obj"
+  done
+  return 0
+}
+## Drop the hold: `reseed-owed` off every member, the record and its ref gone. A member still labelled
+## `queue` is composed and gated again by this pass or the next.
+queue_promotion_drop() { # why
+  local pr
+  say "the held promotion $PM_OBJ of $(prs_h $PM_PRS) is dropped: $1"
+  for pr in $PM_PRS; do
+    comment "$pr" "**Merge queue: held promotion dropped** (\`$PM_OBJ\`, #2074): $1. A member still labelled \`queue\` is composed and gated again."
+    relabel "$pr" "" reseed-owed
+  done
+  queue_promotion_clear
+}
+## What GitHub says of a member: `<state> <head> <labels,comma>`.
+queue_promotion_pr_state() { # pr
+  gh_cmd pr view "$1" -R "$REPO" --json state,headRefOid,labels --jq '[.state, .headRefOid, ([.labels[].name] | join(","))] | join(" ")'
+}
+## The hold comes first in every pass. 0: the pass ends (still held, landed, or GitHub could not be
+## read); 1: no hold, or it was dropped, and the pass goes on.
+queue_promotion_tend() {
+  local now pr st h lb lines s="" rc
+  queue_promotion_get || return 1
+  now="$(queue_main_now)" || { say "could not read main while a promotion is held; this pass ends"; return 0; }
+  [ "$now" = "$PM_BASE" ] || { queue_promotion_drop "main moved from its base $PM_BASE to $now"; return 1; }
+  for pr in $PM_PRS; do
+    read -r st h lb <<< "$(queue_promotion_pr_state "$pr")"
+    [ -n "$st" ] || { say "could not read #$pr from GitHub while its promotion is held; this pass ends"; return 0; }
+    if [ "$st" != OPEN ] || [ "$h" != "${HEAD[$pr]}" ] || [[ ",$lb," != *,queue,* ]]; then
+      queue_promotion_drop "#$pr is $st at ${h:0:12}, labelled '${lb}': it left the queue or moved past the reviewed head"; return 1
+    fi
+  done
+  for pr in $PM_PRS; do
+    lines="$(pr_comment_lines "$pr")" || { say "could not read #$pr's comments; this pass ends"; return 0; }
+    s="$(queue_promotion_accepted "$lines" "$PM_OBJ")" && break
+  done
+  if [ -z "$s" ]; then
+    say "the promotion $PM_OBJ of $(prs_h $PM_PRS) is held for \`--accept-promotion N=$PM_OBJ\`; nothing else lands"
+    return 0
+  fi
+  say "the promotion $PM_OBJ of $(prs_h $PM_PRS) was accepted: $s"
+  BUILT="$PM_OBJ"; BUILT_BASE="$PM_BASE"; BUILT_FOR="$PM_PRS"; GATE_LOG="$PM_LOG"
+  GATE_MACHINE="$PM_MACHINE"; GATE_RUN_URL="$PM_URL"; STACK_NOTE=""
+  QUEUE_FOLLOW_CARRIED="${PM_CARRIED#-}"; QUEUE_FOLLOW_CARRIED_IN="${PM_CARRIED_IN#-}"; PROMOTION_SENTENCE="$s"
+  # shellcheck disable=SC2086
+  queue_land $PM_PRS; rc=$?
+  PROMOTION_SENTENCE=""
+  if [ "$rc" = 0 ]; then
+    for pr in $PM_PRS; do relabel "$pr" "" reseed-owed; done
+    queue_promotion_clear
+  fi
+  return 0
 }
 
 ## Which of the screened PRs compose onto origin/main, in order? One that conflicts with main alone is
@@ -1657,6 +2176,8 @@ queue_solo() { # pr -> 0 done (landed, failed or dropped), 2 the pass ends
       queue_publish "$obj" "$BUILT_BASE" || return 2
       queue_accept "alone, through land.sh" "$obj" "$BUILT_BASE" "$log" "$pr" ;;
     red) queue_strike_clear "$QDIR" "$pr=${HEAD[$pr]}"; queue_fail "$pr" ;;
+    reseed) queue_strike_clear "$QDIR" "$pr=${HEAD[$pr]}"; BUILT_FOR="$pr"
+      queue_promotion_handoff "a solo landing's promotion is the integrator's: land.sh publishes its predicted oracle on the merge (PHASE 6a), which a RESEED OWED gate never reaches" "$log" "$pr" ;;
     refused)
       refused "$pr" solo "${HEAD[$pr]}" "$(grep -m1 -E 'REFUSE|^\*\*\* LAND REFUSED' "$log" | sed 's/^ *//')"
       comment "$pr" "**Merge queue: refused** on head \`${HEAD[$pr]}\` before any gate ran (\`land.sh $pr\`, solo). Its verdict lines:
@@ -1736,6 +2257,8 @@ queue_once() {
   fi
   case "$RUNNER" in omen|github) ;; *) die "ALATYR_QUEUE_RUNNER is omen or github, not '$RUNNER'" ;; esac
   queue_bootstrap_recover || die "the queue checkout cannot be cleaned to origin/main (#1423) — see above"
+  ## #2074: a held promotion is first in line; while it is held, nothing else lands.
+  if queue_promotion_tend; then git switch --quiet --detach origin/main 2>/dev/null; return 0; fi
   local prs pr head marker out why solo batch=() shead rc base draft labels body
   prs="$(gh_cmd pr list -R "$REPO" --label queue --state open --json number --jq '.[].number' | sort -n | head -n "$QUEUE_MAX")"
   [ -n "$prs" ] || { say "queue empty"; queue_pending_idle; git switch --quiet --detach origin/main 2>/dev/null; return 0; }
@@ -1819,8 +2342,34 @@ queue-head: $head" >/dev/null || die "could not comment on #$pr"
   done
 }
 
+## The integrator's acceptance of a held promotion (#2074): after reading the normalized seed delta
+## (the `promotion-held` comment, target/queue/promotion/delta.diff on omen), state it in one sentence.
+## Refused unless PR is labelled reseed-owed and SHA is the promotion the queue said it holds for it.
+queue_accept_promotion() { # PR=SHA sentence
+  local arg="$1" s="${2:-}" pr want held lb
+  pr="${arg%%=*}"; want="${arg#*=}"
+  case "$pr" in ''|0*|*[!0-9]*) die "use --accept-promotion N=<held 40-hex sha> \"<one sentence>.\", got '$arg'" ;; esac
+  case "$want" in ''|*[!0-9a-f]*) die "use --accept-promotion N=<held 40-hex sha> \"<one sentence>.\", got '$arg'" ;; esac
+  [ "${#want}" = 40 ] || die "use the full 40-hex sha of the held promotion, got '$want'"
+  queue_delta_sentence_ok "$s" ||
+    die "state the normalized seed delta in ONE sentence, one line ending with a period, as the second argument (AGENTS.md, Reproducibility)"
+  lb="$(pr_field "$pr" labels '[.labels[].name] | join(",")')" || die "cannot read #$pr"
+  [[ ",$lb," == *,reseed-owed,* ]] || die "#$pr is not labelled reseed-owed: the queue holds no promotion of it"
+  held="$(queue_trusted_marker promotion-held "$(pr_comment_lines "$pr")")" || die "cannot read #$pr's comments"
+  [ "$held" = "$want" ] || die "the promotion held for #$pr is ${held:-none}, not $want: read the latest promotion-held comment"
+  gh_cmd pr comment "$pr" -R "$REPO" --body "Promotion accepted: the normalized seed->Stage1 delta was read (AGENTS.md, Reproducibility; #2074).
+
+promotion-accepted: $want
+promotion-delta: $s" >/dev/null || die "could not comment on #$pr"
+  echo "accepted the promotion $want of #$pr; the next pass pushes it"
+}
+
 queue_status() {
   local pr head marker labels
+  if queue_promotion_get; then
+    printf 'promotion %s (%s -> %s) of %s on base %s, held since %s for --accept-promotion (#2074)\n' "$PM_OBJ" \
+      "$PM_OLD" "$PM_NEW" "$(prs_h $PM_PRS)" "${PM_BASE:0:12}" "$(date -u -d "@$PM_AT" +%FT%TZ 2>/dev/null || echo "at $PM_AT")"
+  fi
   if queue_pending_get; then
     printf 'pending follow of %s (%s), recorded %s; the next merge carries it (#2074)\n' "${PF_GATED:0:12}" \
       "$(prs_h $PF_PRS)" "$(date -u -d "@$PF_AT" +%FT%TZ 2>/dev/null || echo "at $PF_AT")"
@@ -1872,6 +2421,7 @@ case "${1:-}" in
   --self-test) queue_self_test ;;
   --enqueue)   shift; [ $# -gt 0 ] || die "--enqueue needs PR numbers"; queue_enqueue "$@" ;;
   --status)    queue_status ;;
+  --accept-promotion) shift; [ $# = 2 ] || die "--accept-promotion N=SHA \"<one sentence>.\""; queue_accept_promotion "$@" ;;
   --once)
     ## Only in the dedicated checkout (a pass detaches and switches the tree), and only from a copy
     ## under target/queue/ (a switch rewrites scripts/queue.sh under the running bash, the #1093 hazard).
