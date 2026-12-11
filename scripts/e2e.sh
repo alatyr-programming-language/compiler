@@ -81,6 +81,13 @@
 #                              the driver itself sees it — loops and `_`-prefixed wrappers already
 #                              expanded — so a reader of the registrations (scripts/fixture_expect.sh,
 #                              #1126) parses the rows rather than re-deriving them with a grep.
+#   ALATYR_E2E_SHARD=<k>/<n>   run only shard k of n (#2073: gate.yml's e2e shard jobs, through
+#                              `scripts/full.sh --e2e-shard`). The j-th row of E2E_SHARD_ALONE takes
+#                              shard j alone; every other row goes round-robin over the rest. The
+#                              shard writes `target/e2e/shard-rows.tsv` (table index, TAB, row) and the
+#                              e2e part judges the union of all n against the whole table. With
+#                              ALATYR_E2E_LIST_ROWS it prints that shard's `index<TAB>row` lines instead.
+#                              Never together with a filter.
 set -u
 # AGENTS.md: "Run everything with `ulimit -c 0` — fail-loud traps drop 8 MB core dumps." Several
 # fixtures trap ON PURPOSE (that IS the assertion), so the suite must set this itself rather than
@@ -104,6 +111,47 @@ if [ -n "${ALATYR_E2E_FILTER_FILE:-}" ]; then
   [ "${#FILTER_SUBS[@]}" -gt 0 ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' names no substring"; exit 1; }
   FILTER="file:$ALATYR_E2E_FILTER_FILE (${#FILTER_SUBS[@]} substrings)"
 fi
+SHARD="${ALATYR_E2E_SHARD:-}"
+SHARD_K=0; SHARD_N=0
+if [ -n "$SHARD" ]; then
+  [ -z "$FILTER" ] || { echo "FAIL: ALATYR_E2E_SHARD and a filter select rows two ways; set one"; exit 1; }
+  case "$SHARD" in
+    [1-9]*/[1-9]*) SHARD_K="${SHARD%%/*}"; SHARD_N="${SHARD#*/}" ;;
+    *) echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1 ;;
+  esac
+  case "$SHARD_K$SHARD_N" in *[!0-9]*) echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1 ;; esac
+  [ "$SHARD_K" -le "$SHARD_N" ] || { echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1; }
+fi
+## The rows that each take a shard alone (#2073): the j-th line takes shard j. On omen's cost file
+## (target/e2e_cost.tsv) these two are 3120 of the suite's 4809 row-seconds: `ext_test env_size_test`
+## runs 8 concurrent self-builds (1852 s), `ext_test osplit_arena_mode_test` checks a whole package in
+## one process (1268 s; 688 s alone). Beside other rows either would make its shard the slowest by far.
+## Every other row goes round-robin over the remaining shards. With n no larger than this list, the list
+## is ignored and every row goes round-robin over all n. Which shard a row runs in decides only where it
+## runs: the e2e part checks that the n shards ran every row of the table exactly once, whatever this
+## list says. One row per line, as spelled in the table (a recorded row's trailing space is dropped).
+E2E_SHARD_ALONE='ext_test env_size_test
+ext_test osplit_arena_mode_test'
+E2E_SHARD_ALONE_N=0
+while IFS= read -r _e2e_alone; do [ -n "$_e2e_alone" ] && E2E_SHARD_ALONE_N=$((E2E_SHARD_ALONE_N + 1)); done <<< "$E2E_SHARD_ALONE"
+## _e2e_shard_of INDEX ROW N -> E2E_SHARD_OF: the shard (1..N) that runs table row INDEX (no subshell:
+## it is asked once per row)
+_e2e_shard_of() {
+  local r="${2% }" a="$E2E_SHARD_ALONE_N" j=0 line
+  if [ "$3" -gt "$a" ]; then
+    case $'\n'"$E2E_SHARD_ALONE"$'\n' in
+      *$'\n'"$r"$'\n'*)
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          j=$((j + 1))
+          [ "$line" = "$r" ] && { E2E_SHARD_OF=$j; return; }
+        done <<< "$E2E_SHARD_ALONE" ;;
+    esac
+    E2E_SHARD_OF=$(( a + 1 + $1 % ($3 - a) ))
+  else
+    E2E_SHARD_OF=$(( 1 + $1 % $3 ))
+  fi
+}
 E2E_TEST="${ALATYR_E2E_TEST_DIR:-$ROOT/test}"
 WORK="$ROOT/target/e2e"
 
@@ -14489,6 +14537,13 @@ E2E_PHASE=dispatch
 _e2e_check_armed || exit 1
 E2E_RECORDED="$E2E_N"
 if [ -n "${ALATYR_E2E_LIST_ROWS:-}" ]; then
+  if [ -n "$SHARD" ]; then
+    for ((i = 1; i <= E2E_RECORDED; i++)); do
+      _e2e_shard_of "$i" "${E2E_ROW[i]}" "$SHARD_N"
+      [ "$E2E_SHARD_OF" = "$SHARD_K" ] && printf '%s\t%s\n' "$i" "${E2E_ROW[i]}"
+    done
+    exit 0
+  fi
   for ((i = 1; i <= E2E_RECORDED; i++)); do printf '%s\n' "${E2E_ROW[i]}"; done
   exit 0
 fi
@@ -14970,6 +15025,26 @@ if [ -n "$FILTER" ]; then
   E2E_N="$keptn"
 fi
 
+## One shard of the table (#2073). The selection is recorded with each row's TABLE index, so the e2e
+## part can prove the shards together ran every row once; a shard alone is never the gate's E2E.
+if [ -n "$SHARD" ]; then
+  echo "=== e2e: SHARD $SHARD_K/$SHARD_N — one of $SHARD_N; the gate's e2e part judges their union ==="
+  declare -a KEEP=()
+  keptn=0
+  : > "$WORK/shard-rows.tsv"
+  for ((i = 1; i <= E2E_N; i++)); do
+    _e2e_shard_of "$i" "${E2E_ROW[i]}" "$SHARD_N"
+    [ "$E2E_SHARD_OF" = "$SHARD_K" ] || continue
+    keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"
+    printf '%s\t%s\n' "$i" "${E2E_ROW[i]}" >> "$WORK/shard-rows.tsv"
+  done
+  [ "$keptn" -gt 0 ] || { echo "FAIL: shard $SHARD selects no row (E2E_SHARD_ALONE names no row of the table?)"; exit 1; }
+  unset E2E_ROW
+  declare -a E2E_ROW=()
+  for ((i = 1; i <= keptn; i++)); do E2E_ROW[i]="${KEEP[i]}"; done
+  E2E_N="$keptn"
+fi
+
 echo "=== e2e: $E2E_N rows, $E2E_KINDS assertion kinds, -j$JOBS (compiler: $CC) ==="
 _e2e_schedule
 _e2e_dispatch
@@ -14982,7 +15057,8 @@ _e2e_report
 E2E_ASSERTIONS=$(grep -chE '^(ok|FAIL|MISS|skip) ' "$WORK"/out/* 2>/dev/null | awk '{s += $1} END {print s + 0}')
 E2E_SKIPPED=$(grep -ch '^skip ' "$WORK"/out/* 2>/dev/null | awk '{s += $1} END {print s + 0}')
 E2E_MISSING=$(grep -ch '^MISS ' "$WORK"/out/* 2>/dev/null | awk '{s += $1} END {print s + 0}')
-_e2e_completeness_check "$E2E_EXECUTED" "$E2E_N" "$E2E_LOST" "$E2E_RECORDED" "$FILTER" || fail=1
+## A shard selects fewer rows than the table by design, like a filter; the e2e part judges the union.
+_e2e_completeness_check "$E2E_EXECUTED" "$E2E_N" "$E2E_LOST" "$E2E_RECORDED" "$FILTER${SHARD:+shard:$SHARD}" || fail=1
 # Ceiling breaches that were RE-OBSERVED instead of reported (issue #537). Zero is the normal number.
 # Anything else is the only evidence a run leaves that it was contending with something for the machine,
 # so it goes on the console and into the summary line rather than into a log nobody opens.
@@ -14994,6 +15070,6 @@ if [ "${E2E_REOBSERVED:-0}" != 0 ]; then
   echo "*** e2e: $E2E_REOBSERVED runtime ceiling breach(es) were re-observed before being judged (a breach is measured twice; only a child that breaches every attempt is reported) ***"
   awk -F'\t' '{printf "     re-observed: row %s, attempt %s, ceiling %s, child %s\n", $1, $3, $2, $4}' "$WORK/runtime-reobserved"
 fi
-echo "*** e2e: rows=$E2E_N recorded=$E2E_RECORDED executed=$E2E_EXECUTED lost=$E2E_LOST assertions=$E2E_ASSERTIONS skipped=$E2E_SKIPPED missing=$E2E_MISSING failed=$E2E_FAILED reobserved=${E2E_REOBSERVED:-0} jobs=$JOBS filter='$FILTER' ***"
+echo "*** e2e: rows=$E2E_N recorded=$E2E_RECORDED executed=$E2E_EXECUTED lost=$E2E_LOST assertions=$E2E_ASSERTIONS skipped=$E2E_SKIPPED missing=$E2E_MISSING failed=$E2E_FAILED reobserved=${E2E_REOBSERVED:-0} jobs=$JOBS filter='$FILTER'${SHARD:+ shard=$SHARD} ***"
 [ "$fail" = 0 ] && echo "*** e2e: all green ***" || echo "*** e2e: FAILURES ***"
 exit "$fail"
