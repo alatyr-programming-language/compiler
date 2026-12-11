@@ -1244,48 +1244,15 @@ ib_is_ptr_arith := fn(e : ptr(Expr)) -> bool {
   }
   false
 }
-## The pointee of the pointer operand `l` of address arithmetic: the one its declaration spells
-## (`ib_deref_pointee`), through any number of `+` steps (`src + p + 1` is `(src + p) + 1`). Asking emits
-## nothing.
-ib_arith_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr)) -> Option(IbSpan) {
-  match deref(l) {
-    Expr::Bin(op, bl, br) => {
-      if not ib_is_ptr_arith(l) { return Option(IbSpan).None }
-      bo : Option(AstBin) = ib_bin_of(op)
-      match bo {
-        Some(b) => { if ib_bin_is_add(b) or ib_bin_is_sub(b) { return ib_arith_pointee(bp, a, bl) } }
-        None => {}
-      }
-      return Option(IbSpan).None
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => {}
-  }
-  ib_deref_pointee(bp, a, l)
-}
-## IR-36: `p + n` and `p - n` for `p : ptr(B)`, `B` a one-byte integer as `p`'s declaration
-## spells it, and `n` an unsigned integer — `gep p, n, 1` (add) or `gep p, (0-n), 1` (sub).
-## Pointer arithmetic is address arithmetic (Memory §4.5): an overflow is the ISA's answer,
-## so no guard is owed in any scope, and the legacy lowering emits none either (a plain address
-## add or sub). The scale is one byte, which is also one element of `B`, so the address is the
-## same whichever unit the offset counts. Pointer difference (`p - q`, both pointers) is still
-## refused; a wider pointee (whose scale the spec does not state) likewise.
+## IR-36, MEM-17 (Memory §4.5, #2055): `p + n` and `p - n` for `p : ptr(T)` and `n` an unsigned integer
+## are the address `n` bytes past / before `p`, whatever `T` is — `gep p, n, 1` (add) or `gep p, (0-n), 1`
+## (sub). Pointer arithmetic is address arithmetic: an overflow is the ISA's answer, so no guard is owed
+## in any scope, and the legacy lowering emits none either (a plain address add or sub, in bytes). An
+## integer on the left (`n + p`), two pointers (`p - q`) and a signed `n` are ill-formed, and the checker
+## refuses them; they stay refused here too.
 ib_bx_ptr_add := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
   if ib_vty_is_ptr(sty_get_cur(r)) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
   if not ib_bin_is_add(b) and not ib_bin_is_sub(b) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
-  po : Option(IbSpan) = ib_arith_pointee(bp, a, l)
-  match po {
-    Some(ps) => {
-      ko : Option(IbKS) = ib_name_ks(ib_b_src(bp), ps.s, ps.n)
-      match ko {
-        Some(k) => { if not kty_is_int(k.ty) or kty_bytes(k.ty) != 1 { return ib_no_at(bp, e, Construct.EBinPtrWide) } }
-        None => { return ib_no_at(bp, e, Construct.EBinPtrWide) }
-      }
-    }
-    None => { return ib_no_at(bp, e, Construct.EBinPtrPointee) }
-  }
   pv := ib_bx(bp, a, l)?
   f := ib_b_f(bp)
   if not kty_is_ptr(vreg_ty(f, usize(pv))) { return ib_no(bp, l, NyWhy.NwDisagree) }
