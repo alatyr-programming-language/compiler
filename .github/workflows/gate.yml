@@ -9,8 +9,16 @@
 # PARTS (#1568). Run one after another on one 4-core runner, the stages took 82 minutes (run
 # 42653954256). So the `part` jobs run `full.sh` once per part of its table (`scripts/full.sh --parts`,
 # ALATYR_FULL_PART), in parallel. FIXPOINT is a part of its own (#1873), with module-checks, the one
-# stage that reads what it writes; every other part builds its own Stage1 from the seed. Run in each
-# part, FIXPOINT took 38-59 of each part's 66-96 minutes (run 44932527031). The `verdict` job turns
+# stage that reads what it writes. Run in each part, FIXPOINT took 38-59 of each part's 66-96 minutes
+# (run 44932527031).
+#
+# BUILD ONCE (#2073). Every other part built its own Stage1 from the seed (10-19 minutes each, run
+# 48652134606) and repeated the full gate self-test. The `build` job now does both once
+# (`full.sh --shared-build`) and uploads `stage1-<sha>`; the `part` matrix waits for it and each part
+# takes that Stage1 (ALATYR_FULL_SHARED_BUILD), after full.sh checks it is of this object, its self-test
+# passed and its sha256 is the recorded one. The `fixpoint` job does not wait: building Stage1 from the
+# seed is its stage, and it runs its own self-test. A failed build job skips the matrix, and the
+# aggregate reads every missing part as red. The `verdict` job turns
 # their logs into the gate's ONE verdict with `scripts/full_parts.sh --aggregate`. A part that is
 # missing, cancelled, red, or that ran other stages than its own reads as red. The run's log carries
 # exactly one `*** FULL GATE` line, the verdict job's, and exactly one `xbackend diff:` line, the corpus
@@ -23,8 +31,11 @@
 # "a promotion is owed" from "something to fix". It is never GREEN and never landable as it is.
 #
 # Artifacts, for every run including a red one:
-#   gate-<sha>          gate.log: every part's full.sh output in table order, then the aggregate
-#                       verdict (its last `*** FULL GATE` line), plus the corpus part's manifest files
+#   stage1-<sha>        the build job's output: build.log, self-test.log, self-test.rc, object, alatyr
+#                       (Stage1) and alatyr.sha256
+#   gate-<sha>          gate.log: the build job's output, every part's full.sh output in table order,
+#                       then the aggregate verdict (its last `*** FULL GATE` line), plus the corpus
+#                       part's manifest files
 #   gate-<sha>-<part>   that part's full.sh output and its per-stage target/*.log
 #   in gate-<sha>:
 #     corpus.manifest   the manifest this run GENERATED (byte-for-byte what `--write` would commit)
@@ -44,18 +55,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  part:
+  build:
+    # The full gate self-test and Stage1 from the seed, once for the `part` matrix (#2073).
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # `wildcard_arm_check.sh` measures against `git merge-base origin/main HEAD`, and the
+          # corpus checks enumerate the git index, so the full history and `origin/main` are needed.
+          fetch-depth: 0
+
+      - name: Make room for the nix store
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build the dev shell
+        run: nix develop -c true
+
+      - name: Self-test and Stage1, once
+        run: |
+          ulimit -c 0
+          set -o pipefail
+          mkdir -p target
+          rc=0
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  job: build"
+            nix develop -c bash scripts/full.sh --shared-build target/shared-build; } 2>&1 | tee target/build.log || rc=$?
+          mkdir -p target/shared-build
+          cp target/build.log target/shared-build/build.log
+          exit "$rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage1-${{ github.sha }}
+          path: target/shared-build/
+          if-no-files-found: warn
+          retention-days: 30
+
+  fixpoint:
+    # FIXPOINT's part (#1873). It does not wait for `build` (#2073): building Stage1 from the seed, then
+    # Stage2 from Stage1, is the stage itself, and it runs its own self-test.
+    name: part (fixpoint)
     runs-on: ubuntu-latest
     timeout-minutes: 330
-    strategy:
-      # Every part runs to its own verdict: a red part must not cancel the others, or the run would
-      # report one cause where there are several. The aggregate is red either way.
-      fail-fast: false
-      matrix:
-        # The parts of scripts/full.sh's FULL_PART_TABLE. The verdict job compares the part logs with
-        # the table, so a part added there and not here is a red gate, not a silent skip, and a part
-        # here that the table does not name is red too.
-        part: [fixpoint, e2e, corpus, ir, sweeps]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,7 +127,82 @@ jobs:
 
       - name: Full gate, one part
         env:
+          ALATYR_FULL_PART: fixpoint
+          # The e2e runtime ceiling bounds a child that does not terminate; it is not a stopwatch
+          # (scripts/e2e.sh, #537). This 4-core runner runs `fmt_large_input`'s 1.77 s child (on the
+          # 12-core gate machine) past 10 s on both attempts, so the ceiling is scaled here — it still
+          # kills a genuine hang, 60 s later.
+          ALATYR_E2E_RUNTIME_TIMEOUT: 60s
+        # Exit 3 is the fixpoint part's RESEED OWED (#2043): the part ran to its verdict, which the
+        # verdict job reads from the log; the job's colour is not a verdict (AGENTS.md), so it stays green.
+        run: |
+          ulimit -c 0
+          set -o pipefail
+          mkdir -p parts
+          rc=0
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
+            nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log" || rc=$?
+          if [ "$rc" = 3 ] && grep -qx -- "--- full part $ALATYR_FULL_PART: RESEED OWED ---" "parts/$ALATYR_FULL_PART.log"; then
+            echo "::warning title=RESEED OWED::part $ALATYR_FULL_PART: seed != Stage1, Stage1 == Stage2; the verdict job decides the gate"
+            rc=0
+          fi
+          exit "$rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-${{ github.sha }}-fixpoint
+          path: |
+            parts/*.log
+            target/*.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  part:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      # Every part runs to its own verdict: a red part must not cancel the others, or the run would
+      # report one cause where there are several. The aggregate is red either way.
+      fail-fast: false
+      matrix:
+        # The parts of scripts/full.sh's FULL_PART_TABLE. The verdict job compares the part logs with
+        # the table, so a part added there and not here is a red gate, not a silent skip, and a part
+        # here that the table does not name is red too.
+        # fixpoint is the `fixpoint` job above, which does not wait for `build`.
+        part: [e2e, corpus, ir, sweeps]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # `wildcard_arm_check.sh` measures against `git merge-base origin/main HEAD`, and the
+          # corpus checks enumerate the git index, so the full history and `origin/main` are needed.
+          fetch-depth: 0
+
+      - name: Make room for the nix store
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build the dev shell
+        run: nix develop -c true
+
+      - name: Take the build job's Stage1
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-${{ github.sha }}
+          path: target/shared-build
+
+      - name: Full gate, one part
+        env:
           ALATYR_FULL_PART: ${{ matrix.part }}
+          # The build job's Stage1 and self-test (#2073); full.sh checks the object, rc and sha256.
+          ALATYR_FULL_SHARED_BUILD: ${{ github.workspace }}/target/shared-build
           # The e2e runtime ceiling bounds a child that does not terminate; it is not a stopwatch
           # (scripts/e2e.sh, #537). This 4-core runner runs `fmt_large_input`'s 1.77 s child (on the
           # 12-core gate machine) past 10 s on both attempts, so the ceiling is scaled here — it still
@@ -121,7 +245,7 @@ jobs:
           retention-days: 30
 
   verdict:
-    needs: part
+    needs: [build, fixpoint, part]
     # Whenever the run itself was not cancelled, so a red, timed-out or cancelled part still yields a red
     # verdict rather than no verdict at all. A run superseded by a new push gets none: it is not a verdict
     # on anything, and a FAILURES line there would read as a cause.
@@ -136,10 +260,21 @@ jobs:
           pattern: gate-${{ github.sha }}-*
           path: downloaded
 
+      - name: The build job's log
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: stage1-${{ github.sha }}
+          path: shared-build
+
       - name: The gate's verdict
         run: |
           set -o pipefail
           mkdir -p parts
+          # The build job's output first (#2073): a failed self-test or seed build is the cause of every
+          # part that then did not run, and the aggregate reads those as missing, so red.
+          if [ -f shared-build/build.log ]; then cat shared-build/build.log > gate.log; else : > gate.log; fi
+          echo "build job: ${{ needs.build.result }} (the self-test and the Stage1 of the e2e, corpus, ir and sweeps parts, #2073)" | tee -a gate.log
           # Every part log the matrix uploaded, not only the table's, so a matrix part the table does
           # not name reaches the aggregate, which refuses it; gate.log in table order, then any extra
           # part (#1598). In full_parts.sh so its self-test plants the artifacts.
