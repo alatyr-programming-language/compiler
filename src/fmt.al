@@ -1601,31 +1601,62 @@ fmt_chain_newline := fn(in out sb : rt::StrBuf, ind : usize) {
 }
 
 ## The broken spelling of the member chain `e` (TOOL-29): the receiver on the current line, then each
-## link on its own line one level in, `.` first. Each step is spelled exactly as its single-line arm in
-## `emit_fmt_expr_core` spells it — the same grouping parens round a receiver, the same recovered `.N`
-## and dropped-call forms — with the line break before its `.` as the one difference. A link's
-## argument list or index then wraps by its own rule only if its line still overflows.
+## link on its own line one level in, `.` first. It is `fmt_emit_postfix` with `brk` set, the same
+## renderer `emit_fmt_expr_core` uses for the single-line spelling, so the two cannot drift apart. A
+## link's argument list or index then wraps by its own rule only if its line still overflows.
+##
+## `reserve` belongs to the chain's last step; every step below it is followed on its line by more of
+## the chain, which it does not see, so it gets 0, as the single-line render gives a postfix base.
+fmt_emit_chain_broken := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
+  if fmt_emit_postfix(e, sb, src, a, decls, true) { fmt_emit_postfix_args(e, sb, src, a, decls, reserve) }
+}
+
+## Whether `e` continues a member chain below it: it is a `.` postfix itself, or it has a base.
+fmt_chain_more := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+  mut more := fmt_chain_is_dot(e, src)
+  match fmt_chain_base(e, src) {
+    Some(b) => { more = true }
+    None => {}
+  }
+  more
+}
+
+## The `.` of a postfix step: with `brk`, on its own continuation line at `ind` columns (TOOL-29).
+fmt_postfix_dot := fn(in out sb : rt::StrBuf, brk : bool, ind : usize) {
+  if brk { fmt_chain_newline(sb, ind) }
+  push_str(sb, ".")
+}
+
+## One postfix step — `.f`, `.N` / `[i]`, `[lo..hi]`, `.(f)`, `?`, a call, an `E.V` construction —
+## rendered up to, not including, its `(…)` argument list. Returns whether one follows; the caller
+## renders it with `fmt_emit_postfix_args` and its own reserve. This is the ONE renderer of the postfix
+## family: `emit_fmt_expr_core` calls it with `brk` false (the single-line spelling) and
+## `fmt_emit_chain_broken` with `brk` true (TOOL-29's broken spelling). The separator is the only
+## thing `brk` changes: a line break before each `.`, and a base that is itself a chain rendered
+## broken too.
 ##
 ## The continuation indent is read from the buffer at ENTRY: every step recurses into its base before
 ## it writes anything, so each one is entered while the buffer still ends on the chain's opening line.
 ## Reading it there rather than passing it keeps every function here at six parameters or fewer, the
-## most the x86 selector takes from the shared IR (`src/lower/isel.al`, #1992). `reserve` belongs to
-## the chain's last step; every step below it is followed on its line by more of the chain, which it
-## does not see, so it gets 0, as the single-line render gives a postfix base.
-fmt_emit_chain_broken := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
-  ind := fmt_sb_indent(sb) + 2
+## most the x86 selector takes from the shared IR (`src/lower/isel.al`, #1992). Argument 0 is read
+## through `fmt_arg0_expr`, never bound inside a nested `if` of a match arm (see
+## `fmt_emit_arg_list_multi`).
+fmt_emit_postfix := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), brk : bool) -> bool {
+  mut ind : usize = 0
+  if brk { ind = fmt_sb_indent(sb) + 2 }
+  mut args := false
   match deref(e) {
     Expr::Field(base, fs, fl) => {
-      fmt_emit_chain_recv(base, sb, src, a, decls)
-      fmt_chain_newline(sb, ind)
-      push_str(sb, ".")
+      fmt_emit_postfix_recv(base, sb, src, a, decls, brk)
+      fmt_postfix_dot(sb, brk, ind)
       push_str(sb, str_at((src + fs), fl))
     }
     Expr::Index(base, idx) => {
-      fmt_emit_chain_recv(base, sb, src, a, decls)
+      ## `t.N` (a tuple component) and `xs[N]` (an array element) are the SAME node — see
+      ## `fmt_sep_is_dot` for how the written separator is recovered, and why guessing corrupts.
+      fmt_emit_postfix_recv(base, sb, src, a, decls, brk)
       if fmt_sep_is_dot(base, idx, src) {
-        fmt_chain_newline(sb, ind)
-        push_str(sb, ".")
+        fmt_postfix_dot(sb, brk, ind)
         emit_fmt_expr(idx, sb, src, a, decls)
       } else {
         push_str(sb, "[")
@@ -1633,8 +1664,9 @@ fmt_emit_chain_broken := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8)
         push_str(sb, "]")
       }
     }
+    ## `base[lo..hi]` — a range-slice sub-view (str §3.5 / typed array-slice).
     Expr::Slice(base, lo, hi) => {
-      fmt_emit_chain_recv(base, sb, src, a, decls)
+      fmt_emit_postfix_recv(base, sb, src, a, decls, brk)
       push_str(sb, "[")
       emit_fmt_expr(lo, sb, src, a, decls)
       push_str(sb, "..")
@@ -1642,95 +1674,109 @@ fmt_emit_chain_broken := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8)
       push_str(sb, "]")
     }
     Expr::CompField(base, idx) => {
-      ## `emit_fmt_expr_core` renders this base with `emit_fmt_expr`, without the `unchecked` parens.
-      match fmt_chain_base(base, src) {
-        Some(cb) => { fmt_emit_chain_broken(base, sb, src, a, decls, 0) }
-        None => { emit_fmt_expr(base, sb, src, a, decls) }
+      ## comptime field/variant projection `v.(f)` — the member named by the comptime loop var `f`.
+      ## Its base is rendered with `emit_fmt_expr`, without the `unchecked` parens.
+      mut cbrk := false
+      if brk {
+        match fmt_chain_base(base, src) {
+          Some(cb) => { cbrk = true }
+          None => {}
+        }
       }
-      fmt_chain_newline(sb, ind)
-      push_str(sb, ".(")
+      if cbrk { fmt_emit_chain_broken(base, sb, src, a, decls, 0) } else { emit_fmt_expr(base, sb, src, a, decls) }
+      fmt_postfix_dot(sb, brk, ind)
+      push_str(sb, "(")
       emit_fmt_expr(idx, sb, src, a, decls)
       push_str(sb, ")")
     }
+    ## `<inner>?` — the tryable `?` operator (postfix).
     Expr::Try(inner) => {
-      fmt_emit_chain_recv(inner, sb, src, a, decls)
+      fmt_emit_postfix_recv(inner, sb, src, a, decls, brk)
       push_str(sb, "?")
     }
-    Expr::Call(cs, cl, nn, ah) => { fmt_emit_chain_call(e, sb, src, a, decls, reserve) }
+    Expr::Call(cs, cl, nn, ah) => {
+      ## FN-6: a call through an EXPRESSION CALLEE (`fs[0](10)`) is an ordinary `Call` node whose
+      ## ARGUMENT 0 IS the callee and whose name span is BORROWED from the callee's root variable —
+      ## render it back as `<arg0>(arg1, …)`, never as the literal `fs(fs[0], 10)` the fields spell.
+      ## The callee chain is a postfix expression (highest precedence) — never needs grouping parens.
+      ## UFCS / non-local-enum construction: `recv.method(args)` desugared to `method(recv, args)`.
+      if fmt_call_is_ecallee(cs, nn, ah) {
+        if brk { fmt_emit_postfix_recv(fmt_arg0_expr(ah), sb, src, a, decls, true) }
+        else { emit_fmt_expr(fmt_arg0_expr(ah), sb, src, a, decls) }
+      } else if fmt_call_is_dot(cs, nn, ah, src) {
+        fmt_emit_dot_recv(fmt_arg0_expr(ah), sb, src, a, decls, brk)
+        fmt_postfix_dot(sb, brk, ind)
+        push_str(sb, str_at((src + cs), cl))
+      } else {
+        push_str(sb, str_at((src + cs), cl))
+      }
+      args = true
+    }
     Expr::EnumLit(es, el, vs, vl, np, ph) => {
-      ## A local `E.V(…)`: the receiver `E` (its recovered type-argument group included), then `.V`.
+      ## `E.V` construction (DOT — vs patterns' `::`); a payloaded variant appends `(p0, …)`. In a
+      ## chain, a local `E.V(…)` is the receiver `E` (its recovered type-argument group included),
+      ## then the link `.V`.
       fmt_emit_enum_head(es, el, sb, src)
-      fmt_chain_newline(sb, ind)
-      push_str(sb, ".")
+      fmt_postfix_dot(sb, brk, ind)
       push_str(sb, str_at((src + vs), vl))
-      if arg_any(ph) { fmt_emit_call_args(ph, sb, src, a, decls, reserve) }
+      args = arg_any(ph)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {
-      emit_fmt_expr_core(e, sb, src, a, decls, reserve)
+      panic("selfhost: fmt — fmt_emit_postfix reached an expression that is no postfix step")
     }
   }
+  args
 }
 
-## The base of a `.f` / `[i]` / `[lo..hi]` / `?` step, or an expression callee, in the broken spelling:
-## the rest of the chain, or — at the receiver — the render `emit_fmt_postfix_base` gives it on one
-## line. A local `E.V(…)` receiver is itself the chain's first link.
-fmt_emit_chain_recv := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
-  mut more := fmt_chain_is_dot(base, src)
-  match fmt_chain_base(base, src) {
-    Some(b) => { more = true }
-    None => {}
-  }
-  if more {
+## The base of a `.f` / `[i]` / `[lo..hi]` / `?` step, or an expression callee: with `brk` and when it
+## continues the chain, the rest of the chain broken; otherwise `emit_fmt_postfix_base`'s render. A
+## local `E.V(…)` receiver is itself the chain's first link.
+fmt_emit_postfix_recv := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), brk : bool) {
+  if brk and fmt_chain_more(base, src) {
     fmt_emit_chain_broken(base, sb, src, a, decls, 0)
     return
   }
   emit_fmt_postfix_base(base, sb, src, a, decls)
 }
 
-## The receiver of a dot call in the broken spelling: the rest of the chain, or the receiver grouped as
-## the single-line `Expr::Call` arm groups it — a `Bin` or an `Unchecked` receiver keeps its parens,
-## since `.` binds tighter than either, and a dropped call is recovered by `emit_fmt_base`.
-fmt_emit_dot_recv := fn(r : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
-  mut more := fmt_chain_is_dot(r, src)
-  match fmt_chain_base(r, src) {
-    Some(rb) => { more = true }
-    None => {}
-  }
-  if more {
+## The receiver of a dot call: with `brk` and when it continues the chain, the rest of the chain
+## broken; otherwise the receiver grouped — a `Bin` receiver (`(a + b).m()`) keeps its parens, since
+## `.` binds tighter than any operator and `a + b.m()` would re-parse differently, and an `Unchecked`
+## receiver too (#410), whose rendered `unchecked (…)` would otherwise swallow the `.m()` into its own
+## operand. A dropped call is recovered by `emit_fmt_base`.
+fmt_emit_dot_recv := fn(r : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), brk : bool) {
+  if brk and fmt_chain_more(r, src) {
     fmt_emit_chain_broken(r, sb, src, a, decls, 0)
-  } else {
-    mut wrap := fmt_expr_prec(r) < 100
-    if fmt_is_unchecked(r) { wrap = true }
-    if wrap { push_str(sb, "(") }
-    emit_fmt_base(r, sb, src, a, decls)
-    if wrap { push_str(sb, ")") }
+    return
   }
+  mut wrap := fmt_expr_prec(r) < 100
+  if fmt_is_unchecked(r) { wrap = true }
+  if wrap { push_str(sb, "(") }
+  emit_fmt_base(r, sb, src, a, decls)
+  if wrap { push_str(sb, ")") }
 }
 
-## A dot call or an expression-callee call in the broken spelling — the `Expr::Call` arm of
-## `emit_fmt_expr_core` with the break before the `.`. Argument 0 is read through `fmt_arg0_expr` and
-## `fmt_arg_rest`, never bound inside a nested `if` of a match arm (see `fmt_emit_arg_list_multi`).
-fmt_emit_chain_call := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
-  ind := fmt_sb_indent(sb) + 2
+## The `(…)` argument list after a postfix step `fmt_emit_postfix` rendered: a call's arguments (after
+## argument 0 for a dot call or an expression-callee call) or an enum constructor's payload, by
+## §4.3.3's list rule (`fmt_emit_arg_list`), which renders it single-line and re-renders it
+## one-argument-per-line when the opening line overflows 100 columns. Its own function because
+## `fmt_emit_arg_list` takes eight parameters: the x86 selector refuses a call with more than six
+## arguments, so only this forwarder goes through the legacy emitter, not the postfix renderer.
+fmt_emit_postfix_args := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
   match deref(e) {
     Expr::Call(cs, cl, nn, ah) => {
-      r := fmt_arg0_expr(ah)
-      if fmt_call_is_ecallee(cs, nn, ah) {
-        fmt_emit_chain_recv(r, sb, src, a, decls)
-      } else {
-        fmt_emit_dot_recv(r, sb, src, a, decls)
-        fmt_chain_newline(sb, ind)
-        push_str(sb, ".")
-        push_str(sb, str_at((src + cs), cl))
-      }
-      fmt_emit_call_args(fmt_arg_rest(ah), sb, src, a, decls, reserve)
+      mut g : Option(ptr(mut Arg)) = ah
+      if fmt_call_is_ecallee(cs, nn, ah) { g = fmt_arg_rest(ah) }
+      else if fmt_call_is_dot(cs, nn, ah, src) { g = fmt_arg_rest(ah) }
+      fmt_emit_arg_list(g, "(", ")", sb, src, a, decls, reserve)
     }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { fmt_emit_arg_list(ph, "(", ")", sb, src, a, decls, reserve) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
-      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Index
-      | Expr::Field | Expr::Slice | Expr::CompField | Expr::Try => {}
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Index | Expr::Field
+      | Expr::Slice | Expr::CompField | Expr::Try => {}
   }
 }
 
@@ -1738,14 +1784,6 @@ fmt_emit_chain_call := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), 
 fmt_arg_rest := fn(ah : Option(ptr(mut Arg))) -> Option(ptr(mut Arg)) {
   a0 := deref(arg_at(ah, "argument list ended early"))
   a0.next
-}
-
-## A call's or an enum constructor's `(…)` argument list, §4.3.3's list rule (`fmt_emit_arg_list`).
-## Its own function because `fmt_emit_arg_list` takes eight parameters: the x86 selector refuses a
-## call with more than six arguments, so only this forwarder goes through the legacy emitter, not the
-## chain renderers that call it.
-fmt_emit_call_args := fn(head : Option(ptr(mut Arg)), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
-  fmt_emit_arg_list(head, "(", ")", sb, src, a, decls, reserve)
 }
 
 ## The head of an `E.V` construction: the enum name and, for a GENERIC INSTANCE head
@@ -1864,58 +1902,10 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         if fmt_wrap_needed_res(sb, bmark, reserve) { fmt_emit_bin_chain(e, bind, sb, src, a, decls) }
       }
     }
-    Expr::Call(cs, cl, nn, ah) => {
-      ## FN-6: a call through an EXPRESSION CALLEE (`fs[0](10)`) is an ordinary `Call` node whose
-      ## ARGUMENT 0 IS the callee and whose name span is BORROWED from the callee's root variable —
-      ## render it back as `<arg0>(arg1, …)`, never as the literal `fs(fs[0], 10)` the fields spell.
-      ec := fmt_call_is_ecallee(cs, nn, ah)
-      ## UFCS / non-local-enum construction: `recv.method(args)` desugared to `method(recv, args)`.
-      mut dc := false
-      if ec == false { dc = fmt_call_is_dot(cs, nn, ah, src) }
-      mut g : Option(ptr(mut Arg)) = ah
-      if ec {
-        ga0 := deref(arg_at(ah, "argument list ended early"))
-        ## the callee chain is a postfix expression (highest precedence) — never needs grouping parens.
-        emit_fmt_expr(ga0.e, sb, src, a, decls)
-        g = ga0.next
-      } else if dc {
-        da0 := deref(arg_at(ah, "argument list ended early"))
-        ## a `Bin` receiver (`(a + b).m()`) must keep its grouping parens — `.` binds tighter than any
-        ## operator, so an unparenthesized render would re-parse as `a + b.m()`.
-        mut wrap := fmt_expr_prec(da0.e) < 100
-        ## …and an `Unchecked` receiver for the same reason one level down (#410): the rendered
-        ## `unchecked (…)` would otherwise swallow the `.m()` into its own operand.
-        if fmt_is_unchecked(da0.e) { wrap = true }
-        if wrap { push_str(sb, "(") }
-        emit_fmt_base(da0.e, sb, src, a, decls)
-        if wrap { push_str(sb, ")") }
-        push_str(sb, ".")
-        push_str(sb, str_at((src + cs), cl))
-        g = da0.next
-      } else {
-        push_str(sb, str_at((src + cs), cl))
-      }
-      ## §4.3.3 — the argument list is one of the four wrapping forms; `fmt_emit_arg_list` renders it
-      ## single-line and re-renders it one-argument-per-line when the opening line overflows 100 columns.
-      fmt_emit_arg_list(g, "(", ")", sb, src, a, decls, reserve)
-    }
-    Expr::Field(base, fs, fl) => {
-      emit_fmt_postfix_base(base, sb, src, a, decls)
-      push_str(sb, ".")
-      push_str(sb, str_at((src + fs), fl))
-    }
-    Expr::Index(base, idx) => {
-      ## `t.N` (a tuple component) and `xs[N]` (an array element) are the SAME node — see
-      ## `fmt_sep_is_dot` for how the written separator is recovered, and why guessing corrupts.
-      emit_fmt_postfix_base(base, sb, src, a, decls)
-      if fmt_sep_is_dot(base, idx, src) {
-        push_str(sb, ".")
-        emit_fmt_expr(idx, sb, src, a, decls)
-      } else {
-        push_str(sb, "[")
-        emit_fmt_expr(idx, sb, src, a, decls)
-        push_str(sb, "]")
-      }
+    ## Every postfix step goes through the one postfix renderer, single-line here (`brk` false); the
+    ## broken spelling of a member chain is the same renderer with `brk` set (TOOL-29).
+    Expr::Call | Expr::Field | Expr::Index | Expr::Slice | Expr::CompField | Expr::Try | Expr::EnumLit => {
+      if fmt_emit_postfix(e, sb, src, a, decls, false) { fmt_emit_postfix_args(e, sb, src, a, decls, reserve) }
     }
     Expr::Deref(p) => {
       push_str(sb, "deref(")
@@ -1955,14 +1945,6 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       if fmt_if_wrap_needed(sb, imark) {
         fmt_emit_if_expr(c, t, f, fmt_if_cond_chainable(c), true, iind, sb, src, a, decls)
       }
-    }
-    Expr::EnumLit(es, el, vs, vl, np, ph) => {
-      ## `E.V` construction (DOT — vs patterns' `::`); a payloaded variant appends `(p0, …)`.
-      fmt_emit_enum_head(es, el, sb, src)
-      push_str(sb, ".")
-      push_str(sb, str_at((src + vs), vl))
-      ## §4.3.3 — an enum CONSTRUCTOR's payload wraps by the same rule as a call's argument list.
-      if ph != 0 { fmt_emit_arg_list(ph, "(", ")", sb, src, a, decls, reserve) }
     }
     Expr::Match(scrut, arms_head) => {
       mm := sb.len
@@ -2039,13 +2021,6 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         if fmt_wrap_needed_res(sb, smark, reserve) { fmt_emit_scanfields(ah, fopen, sind, true, sb, src, a, decls) }
       }
     }
-    Expr::CompField(base, idx) => {
-      ## comptime field/variant projection `v.(f)` — the member named by the comptime loop var `f`.
-      emit_fmt_expr(base, sb, src, a, decls)
-      push_str(sb, ".(")
-      emit_fmt_expr(idx, sb, src, a, decls)
-      push_str(sb, ")")
-    }
     Expr::ArrayLit(al_n, al_e) => {
       fmt_emit_arraylit(al_n, al_e, sb, src, a, decls, reserve)
     }
@@ -2084,20 +2059,6 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
     ## `1.5` — a float literal, rendered from its verbatim source span (the lexer preserves the text).
     Expr::FloatLit(fs, fl) => {
       push_str(sb, str_at((src + fs), fl))
-    }
-    ## `<inner>?` — the tryable `?` operator (postfix).
-    Expr::Try(inner) => {
-      emit_fmt_postfix_base(inner, sb, src, a, decls)
-      push_str(sb, "?")
-    }
-    ## `base[lo..hi]` — a range-slice sub-view (str §3.5 / typed array-slice).
-    Expr::Slice(base, lo, hi) => {
-      emit_fmt_postfix_base(base, sb, src, a, decls)
-      push_str(sb, "[")
-      emit_fmt_expr(lo, sb, src, a, decls)
-      push_str(sb, "..")
-      emit_fmt_expr(hi, sb, src, a, decls)
-      push_str(sb, "]")
     }
     ## FN-6 — an inline function VALUE `fn(sig) { body }` (fmt does not lift, so it sees `Lambda`, not
     ## `FnRef`). Rendered like a fn definition's signature + braced body.
