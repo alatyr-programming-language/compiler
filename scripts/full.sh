@@ -174,7 +174,9 @@ _full_reseed_owed_self_test() {
 ## job): E2E alone was 74, so gate.yml runs it as FULL_E2E_SHARDS shard jobs and the e2e part judges
 ## their union (E2E SHARDS below); fmt-corpus, idiom and pilots (8) left it for a part of their own,
 ## `fmt`. The ir part was 58: ir-verifier alone is 28 (its census self-build already overlaps the corpus
-## passes), so sign-census (6), strict-typed (16) and ir-diff (5) are the part `ir-checks`.
+## passes), so sign-census (6), strict-typed (16) and ir-diff (5) are the part `ir-checks`. The census
+## itself was then 36 of the ir part's 38 (run 48777949506), so it is two stages, `ir-verifier` and
+## `ir-targets`, in parts of their own (step 3, THE IR CENSUS IN TWO STAGES below).
 FULL_PART_TABLE='fixpoint fixpoint
 fixpoint module-checks
 e2e e2e
@@ -190,6 +192,7 @@ corpus ptrint-census
 corpus ptrint-gate
 corpus seed-forms
 ir ir-verifier
+ir-targets ir-targets
 ir-checks sign-census
 ir-checks strict-typed
 ir-checks ir-diff
@@ -1144,42 +1147,72 @@ fi
 # census refuses to count anything until `alatyr ir --self-test` has shown every verifier rule refusing
 # its planted violation. Inert: nothing emitted depends on the IR before slice 1c.
 fi
+## THE IR CENSUS IN TWO STAGES (#2073 step 3). scripts/ir_census.sh --gate took 36 of the ir part's 38
+## minutes on a four-core runner (run 48777949506), and it did not wait for its x86 self-build (`waited 0s
+## after the corpus passes`): it ran the corpus passes and then the src/ builder walk, one process on one
+## core (1367 s on omen), in series. So the census is two slices (`--part`), each a stage of its
+## own part: `ir-verifier` (the builder and verifier over the corpus, lib/ and src/, with the lib/ and src/
+## walks beside the corpus pass, and the src/lib floors) and `ir-targets` (the four backends' selections
+## and floors, x86_64's emission census and its ceilings, with the self-build beside them). The slices
+## partition the census's work and its checks and read the same baselines, so every number is still
+## measured once and held by the same line. Run serially (no part: omen, the merge queue) the first stage
+## runs the whole census once (`--part all`), so the self-build still overlaps every corpus pass, and the
+## second reads its lines from that one log, target/full_ir_verify.log, which land.sh's PHASE 6c reads.
+## irc_run PART -> runs the census slice PART (or, serially, the whole census once) into $IRV_LOG, and
+## sets irc_rc to its exit; prints its summary lines.
+IRV_LOG="$LOGDIR/full_ir_verify.log"
+irc_ran_all=""
+irc_run() {
+  irc_rc=0; irc_slice="$1"
+  if [ -z "$FULL_PART" ]; then
+    [ -n "$irc_ran_all" ] && return 0
+    irc_ran_all=1; irc_slice=all
+    ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --part all --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
+  else
+    ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --part "$1" --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
+  fi
+  irc_rc=$?
+  grep -E "^(ir_census self-test:|ir self-test:|  (set|corpus|lib/|src/) |ir census gate:|\*\*\* ir census gate|ir coverage per backend:|  backend |  (x86_64|aarch64|riscv64|wasm) +[0-9]|ir targets gate:|\*\*\* ir targets|ir targets ratchet:|ir src ratchet:|\*\*\* ir src ratchet|  ack: |x86 emission census|  (generic instances:|broken walks|refused )|x86 legacy (gate|ratchet):|\*\*\* x86 legacy|ir census phases)" "$IRV_LOG"
+}
+## irc_fail -> the census slice failed: say so with its failure lines, and fail the stage
+irc_fail() {
+  echo "  FAILURES (from $IRV_LOG): scripts/ir_census.sh --gate --part $irc_slice rc=$irc_rc"
+  grep -E "^(FAIL|  failed corpus runs|    |  VERIFIER REFUSALS|\*\*\* )" "$IRV_LOG" | head -20 | sed 's/^/  /'
+  fail=1
+}
+## irc_needs LINE-REGEX WHAT -> the census printed a line matching LINE-REGEX, or WHAT is unknown: a failure
+irc_needs() {
+  grep -qE "$1" "$IRV_LOG" && return 0
+  echo "  (scripts/ir_census.sh --gate printed no '${1#^}' line — $2 is unknown, treating as a failure)"
+  fail=1; return 1
+}
 if full_part_runs ir-verifier; then
 echo "### IR VERIFIER (every built function of test/, lib/, src/ must verify; planted refusals must fail) ###"
-IRV_LOG="$LOGDIR/full_ir_verify.log"
 bash scripts/ir_census.sh --self-test > "$IRV_LOG" 2>&1
 irv_st_rc=$?
-ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
-irv_rc=$?
-grep -E "^(ir_census self-test:|ir self-test:|  (set|corpus|lib/|src/) |ir census gate:|\*\*\* ir census gate|ir coverage per backend:|  backend |  (x86_64|aarch64|riscv64|wasm) +[0-9]|ir targets gate:|\*\*\* ir targets|ir targets ratchet:|ir src ratchet:|\*\*\* ir src ratchet|  ack: |x86 emission census|  (generic instances:|broken walks|refused )|x86 legacy (gate|ratchet):|\*\*\* x86 legacy)" "$IRV_LOG"
-# #1993: the legacy-emission line, read like the coverage lines above: absent means unmeasured.
-x86_legacy="$(grep -E "^x86 legacy gate: src=" "$IRV_LOG" | tail -1)"
-if [ -z "$x86_legacy" ]; then
-  echo "  (scripts/ir_census.sh --gate printed no 'x86 legacy gate:' line — what x86_64 emits through the"
-  echo "   legacy emitter is unknown, treating as a failure)"
-  fail=1
-fi
+[ "$irv_st_rc" = 0 ] || { echo "  FAILURES (from $IRV_LOG): census self-test rc=$irv_st_rc"; grep -E '^FAIL' "$IRV_LOG" | head -20 | sed 's/^/  /'; fail=1; }
+irc_run verify
+[ "$irc_rc" = 0 ] || irc_fail
 irv_cover="$(grep -E "^ir census gate: " "$IRV_LOG" | tail -1 | sed 's/^ir census gate: //')"
-# The per-backend coverage line (`--targets`, implied by --gate): the number that says each of the four
-# emitters really lowers from the shared IR, and the one §7.2 needs before it may delete a backend's
-# private copies. Absent means the measurement did not happen — unknown, so a failure, by the same rule
-# as the verifier's coverage line above.
-ir_cov="$(grep -E "^ir coverage per backend:" "$IRV_LOG" | tail -1)"
-if [ -z "$ir_cov" ]; then
-  echo "  (scripts/ir_census.sh --gate printed no per-backend coverage line — whether the four backends"
-  echo "   lower from the shared IR is unknown, treating as a failure)"
-  fail=1
-fi
-if [ "$irv_st_rc" != 0 ] || [ "$irv_rc" != 0 ]; then
-  echo "  FAILURES (from $IRV_LOG): census self-test rc=$irv_st_rc, verifier gate rc=$irv_rc"
-  grep -E "^(FAIL|  failed corpus runs|    |  VERIFIER REFUSALS)" "$IRV_LOG" | head -20 | sed 's/^/  /'
-  fail=1
-fi
 if [ -z "$irv_cover" ]; then
   echo "  (scripts/ir_census.sh --gate printed no 'ir census gate:' coverage line — what it verified is"
   echo "   unknown, treating as a failure)"
   fail=1; irv_cover="UNKNOWN — no coverage line"
 fi
+irc_needs "^ir src ratchet: " "the src/ and lib/ builder floor"
+fi
+## The targets slice: each backend's coverage, held by its floor (`docs/ir.md` §6, §7.2), and what x86_64
+## still emits through the legacy emitter (#1993), held by the ceilings. Each line absent means
+## unmeasured: a failure.
+if full_part_runs ir-targets; then
+echo "### IR TARGETS (each backend's IR selections at its floor; x86_64's legacy emission under its ceilings) ###"
+[ -n "$FULL_PART" ] && : > "$IRV_LOG"
+irc_run targets
+[ "$irc_rc" = 0 ] || irc_fail
+irc_needs "^ir coverage per backend:" "whether the four backends lower from the shared IR"
+for be in x86_64 aarch64 riscv64 wasm; do irc_needs "^  $be +[0-9]" "whether $be lowers from the shared IR"; done
+irc_needs "^(ir targets gate: |\*\*\* ir targets)" "the coverage floors' verdict"
+irc_needs "^x86 legacy gate: src=" "what x86_64 emits through the legacy emitter"
 
 # The SIGNEDNESS CENSUS's record-context self-test (`docs/ir-slice-1.md` §8.5, step e4). The census
 # itself only reports, but the record keys it reads are what 1e will switch x86's queries onto, so its
