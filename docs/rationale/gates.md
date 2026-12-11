@@ -92,6 +92,16 @@ No single check is sufficient:
   must say GREEN. On a `gate/**` run it concludes `success` with a warning annotation: a run's colour
   is not a verdict, and a red colour on every head that changes the compiler's emission told nobody
   anything; the queue reads the line, not the colour.
+- Every verdict but GREEN of `full_parts.sh --aggregate` is followed by one cause line (#2071),
+  `*** FULL GATE CLASS: <class> ***`, exactly one of `infra` (a part with no log or verdict, a bare
+  `before-parts`, rc 126/127), `pr`, `baseline` (only ratchet stages red, each one a ceiling or floor
+  that moved: `full part: <p> moved=`), `oracle-owed` (`corpus-manifest`, alone or with a stale seed)
+  and `reseed-owed`, decided in that order by `verdict_class`. The verdict stays the one line starting
+  `*** FULL GATE:`. Why: of 38 red runs over 2026-12-04..11, 13 were red by design (a reseed or an
+  oracle owed), 3 carried the x86 legacy ratchet under the name `ir-verifier`, and 1 named only
+  `before-parts`; none of that could be read off the verdict. So the x86 legacy ratchet is its own stage,
+  `x86-legacy`; `before-parts` names its cause (`before-parts[strict-forms rc=1]`); every stage prints
+  `stage <name>: <seconds>s`; and `scripts/metrics.sh` counts the window's gate.yml runs by class.
 - Superseded runs: `concurrency: gate-${{ github.ref }}` cancels a run when the same `gate/**` branch is
   pushed again. Runs of different branches that share a prefix are left alone: a lane gates two heads on
   purpose, and the queue's stacks share a prefix, so a prefix does not prove one run replaces another.

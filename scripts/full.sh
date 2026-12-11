@@ -143,6 +143,89 @@ _full_reseed_owed_self_test() {
   return "$rc"
 }
 
+## X86 LEGACY, a stage of its own (#2071). The legacy ratchet runs inside `ir_census.sh --gate` with the
+## verifier and fails the same rc, so its red used to be printed as `ir-verifier` although the verifier
+## accepted every function (3 of 38 red runs, 2026-12-04..11). Two deciders over that one log:
+##
+## full_irv_x86_only RC LOG -> 0 when the census's failure is the x86 legacy gate's alone: rc 1, the x86
+## legacy FAIL banner, the verifier's own pass banner, and no other `*** … FAIL` line. ir-verifier is then
+## not red for it; x86-legacy is.
+full_irv_x86_only() {
+  [ "$1" = 1 ] && grep -q '^\*\*\* x86 legacy gate: FAIL' "$2" &&
+    grep -q '^\*\*\* ir census gate: the verifier accepted all ' "$2" &&
+    ! grep -E '^\*\*\* .*FAIL' "$2" | grep -vq '^\*\*\* x86 legacy gate: FAIL'
+}
+## full_x86_legacy LOG -> ok (a measurement, every set at or below its ceiling), moved (the ratchet's
+## FAIL: a count rose above its ceiling, every ratchet line a FAIL, NOTE or ACKNOWLEDGED one — a baseline
+## movement, full_moved), or red (no measurement, the census incomplete, a baseline it cannot read).
+full_x86_legacy() {
+  grep -qE '^x86 legacy gate: src=' "$1" || { echo red; return; }
+  if ! grep -q '^\*\*\* x86 legacy gate: FAIL' "$1"; then echo ok
+  elif grep -q '^\*\*\* x86 legacy gate: FAIL — the emission census is incomplete' "$1"; then echo red
+  elif grep -q '^x86 legacy ratchet: FAIL — ' "$1" &&
+       ! grep '^x86 legacy ratchet: ' "$1" | grep -vqE '^x86 legacy ratchet: (FAIL — |NOTE — |[a-z]+ is [0-9]+ ABOVE the ceiling .*ACKNOWLEDGED\.$)'; then echo moved
+  else echo red; fi
+}
+_full_x86_legacy_self_test() {
+  local d rc=0 n=0 V M B R I
+  d="$(mktemp -d)"
+  ck() { n=$((n + 1)); [ "$2" = "$3" ] || { echo "FAIL full gate self-test: $1: got $2, want $3" >&2; rc=1; }; }
+  V='*** ir census gate: the verifier accepted all 9 built functions, and every run reported ***'
+  M='x86 legacy gate: src=1 lib=1 corpus=1 refused=1 total=3'
+  B='*** x86 legacy gate: FAIL — x86_64 emits more functions through the legacy emitter (above) ***'
+  R='x86 legacy ratchet: FAIL — x86_64 refuses MORE corpus programs than the ceiling: 927 -> 930'
+  I='*** x86 legacy gate: FAIL — the emission census is incomplete (a broken walk, or the self-build, above) ***'
+  lg() { printf '%s\n' "$@" > "$d/l"; }
+  only() { full_irv_x86_only "$1" "$d/l"; echo $?; }
+  lg "$V" "$M" "x86 legacy gate: every set at or below its legacy ceiling (src=1)"
+  ck "control: a measured legacy gate at its ceilings is ok" "$(full_x86_legacy "$d/l")" ok
+  lg "$V" "$M" "$R" "$B";        ck "control: a ceiling rise alone is a movement" "$(full_x86_legacy "$d/l")" moved
+  ck "control: the census failing on the legacy gate alone leaves ir-verifier green" "$(only 1)" 0
+  ck "plant: the same log with census rc 2 stays ir-verifier's red" "$(only 2)" 1
+  lg "$M" "$R" "$B";             ck "plant: without the verifier's pass banner it stays ir-verifier's red" "$(only 1)" 1
+  lg "$V" "$M" "$R" "$B" '*** ir targets gate: FAIL — a backend lost IR coverage (above) ***'
+  ck "plant: another FAIL banner beside it stays ir-verifier's red" "$(only 1)" 1
+  lg "$V" "$M" "$R" "x86 legacy ratchet: no measurement for lib" "$B"
+  ck "plant: a rise beside an unreadable measurement is red, not a movement" "$(full_x86_legacy "$d/l")" red
+  lg "$V" "$M" "    tests: the background walks exited rc=127" "$I"
+  ck "plant: an incomplete census is red, not a movement" "$(full_x86_legacy "$d/l")" red
+  lg "$V" "x86 legacy gate: every set at or below its legacy ceiling (src=1)"
+  ck "plant: no 'x86 legacy gate: src=' measurement is red" "$(full_x86_legacy "$d/l")" red
+  lg "$V" "$M" "$B";             ck "plant: the FAIL banner with no ratchet FAIL line is red" "$(full_x86_legacy "$d/l")" red
+  lg "$V" "$M";                  ck "control: no legacy FAIL banner is not the legacy gate's failure" "$(only 1)" 1
+  rm -rf "$d"
+  [ "$rc" = 0 ] && echo "ok   full gate self-test: the x86 legacy ratchet is its own stage, and a ceiling rise is a movement ($n checks, #2071)"
+  return "$rc"
+}
+## The part bookkeeping a red verdict is classified from (#2071): what `before-parts` names, the moved
+## list, and a `stage <name>: <n>s` line per stage. A fake two-part table, driven in subshells.
+_full_part_marks_self_test() {
+  local rc=0 n=0 out
+  ck() { n=$((n + 1)); [ "$2" = "$3" ] || { echo "FAIL full gate self-test: $1: got [$2], want [$3]" >&2; rc=1; }; }
+  drive() { # part, then shell code run between the pre-build checks and the stages
+    ( FULL_PART_TABLE=$'x s1\nx s2\ny s3'; FULL_PART="$1"; FULL_PART_RED=""; FULL_PART_RAN=""; FULL_PART_MOVED=""
+      FULL_PART_ANY=0; fail=0; _fp_cur=""; _fp_pre_red=""; _fp_pre_fail=0; _fp_s1_rc=0; _clk_name=""; _clk_t=$SECONDS
+      eval "$2"
+      for s in s1 s2 s3; do if full_part_runs "$s"; then eval "${3:-:}"; fi; done
+      full_clock ""; full_part_mark
+      echo "red=$FULL_PART_RED moved=$FULL_PART_MOVED ran=$FULL_PART_RAN" ) 2>&1; }
+  out="$(drive x 'full_pre_end spec-pin 0; fail=1; full_pre_end strict-forms 1')"
+  ck "plant: a failed pre-build check is named in before-parts with its rc" "$(printf '%s\n' "$out" | tail -1)" "red=before-parts[strict-forms rc=1] moved= ran=s1,s2"
+  ck "control: every pre-build check and every stage of the part prints its wall time" "$(printf '%s\n' "$out" | grep -oE '^stage [a-z0-9-]+:' | grep -v '^stage setup-before-' | tr '\n' ' ')" "stage spec-pin: stage strict-forms: stage s1: stage s2: "
+  out="$(drive y 'fail=1; full_pre_end spec-pin 0; full_pre_end wildcard-arms 2')"
+  ck "plant: a pre-check that set fail with rc 0, and a later one with rc 2, are both named" "$(printf '%s\n' "$out" | tail -1)" "red=before-parts[spec-pin rc=0;wildcard-arms rc=2] moved= ran=s3"
+  out="$(drive y '_fp_s1_rc=127; fail=1')"
+  ck "plant: the part's own Stage1 build is named with its rc" "$(printf '%s\n' "$out" | tail -1)" "red=before-parts[part-stage1 rc=127] moved= ran=s3"
+  out="$(drive y 'fail=1')"
+  ck "plant: a red before the stages with no recorded cause says unattributed" "$(printf '%s\n' "$out" | tail -1)" "red=before-parts[unattributed] moved= ran=s3"
+  out="$(drive x '' '[ "$s" = s2 ] && { fail=1; full_moved s2; }')"
+  ck "control: a stage that moved a ceiling is red and listed as moved" "$(printf '%s\n' "$out" | tail -1)" "red=s2 moved=s2 ran=s1,s2"
+  out="$(drive x '' 'fail=0')"
+  ck "control: no red, no cause" "$(printf '%s\n' "$out" | tail -1)" "red= moved= ran=s1,s2"
+  [ "$rc" = 0 ] && echo "ok   full gate self-test: before-parts names its cause, moved stages and stage wall times are recorded ($n checks, #2071)"
+  return "$rc"
+}
+
 ## PARTS (#1568). The stages fall into parts that share nothing but the compiler under test (Stage1
 ## built by the seed, which each part without E2E rebuilds for itself, as E2E does for the serial run),
 ## so `.github/workflows/gate.yml` runs them as parallel jobs, each on its own runner, and the
@@ -172,6 +255,7 @@ corpus ptrint-census
 corpus ptrint-gate
 corpus seed-forms
 ir ir-verifier
+ir x86-legacy
 ir sign-census
 ir strict-typed
 ir ir-diff
@@ -196,21 +280,56 @@ full_part_runs() {
     echo "  FAIL full parts: stage '$1' is in no part of FULL_PART_TABLE (scripts/full.sh, #1568)"
     fail=1; return 1
   fi
-  [ -z "$FULL_PART" ] || [ "$owner" = "$FULL_PART" ] || return 1
+  if [ -n "$FULL_PART" ] && [ "$owner" != "$FULL_PART" ]; then full_clock ""; return 1; fi
+  full_clock "$1"
   FULL_PART_RAN="${FULL_PART_RAN:+$FULL_PART_RAN,}$1"
   [ -z "$FULL_PART" ] || full_part_mark "$1"
   return 0
 }
+
+## STAGE WALL TIMES (#2071): `stage <name>: <seconds>s` for every stage, so the critical path of a part
+## can be read from its log (#2070 T-time). full_clock NEXT ends the stage that was running (nothing
+## printed when none was) and starts NEXT ("" for none: the time until the next stage of this part is
+## printed as `stage setup-before-<stage>:`, the part's own Stage1 build among it). The pre-build checks
+## end through full_pre_end; `setup` is the self-test and the corpus enumeration before them.
+_clk_name=""; _clk_t=0
+full_clock() {
+  if [ -n "$_clk_name" ]; then echo "stage $_clk_name: $((SECONDS - _clk_t))s"; _clk_t=$SECONDS
+  elif [ -n "${1:-}" ]; then
+    [ "$((SECONDS - _clk_t))" = 0 ] || echo "stage setup-before-$1: $((SECONDS - _clk_t))s"; _clk_t=$SECONDS
+  fi
+  _clk_name="${1:-}"
+}
+
+## full_pre_end NAME RC -> the pre-build check NAME has ended with RC: print its wall time, and when it
+## set `fail`, record it as the cause a part's `before-parts` red names (#2071: one run was red in every
+## part with `before-parts` and nothing else, and its cause could not be read).
+_fp_pre_red=""; _fp_pre_fail=0
+full_pre_end() {
+  echo "stage $1: $((SECONDS - _clk_t))s"; _clk_t=$SECONDS; _clk_name=""
+  if [ "$2" != 0 ] || { [ "$fail" != 0 ] && [ "$_fp_pre_fail" = 0 ]; }; then _fp_pre_red="${_fp_pre_red:+$_fp_pre_red;}$1 rc=$2"; fi
+  _fp_pre_fail="$fail"
+}
+
+## full_moved STAGE -> STAGE's red is a ratchet's ceiling or floor moving, and nothing else in it failed.
+## The part says so in `full part: <p> moved=`; scripts/full_parts.sh reads it as the `baseline` class
+## when every red stage is one (#2071). Call it only where the stage has proved that is its only red.
+full_moved() { FULL_PART_MOVED="${FULL_PART_MOVED:+$FULL_PART_MOVED,}$1"; }
 
 ## full_part_mark [NEXT] -> in part mode, name the stage that just ended in FULL_PART_RED when it set
 ## `fail`, then start NEXT clean. Only the verdicts read `fail`, so clearing it between stages changes
 ## nothing but the attribution; FULL_PART_ANY keeps the OR. A red before the first part stage (the
 ## pre-build stages) is named `before-parts`; FIXPOINT is a stage of its own part, `fixpoint` (#1873).
 ## Several stages print only a parenthetical on stdout, so without this a red part could not name its
-## cause (#1570 review N2).
+## cause (#1570 review N2). `before-parts` carries its cause in brackets (#2071): the pre-build checks
+## that failed and their rc (full_pre_end), and the part's own Stage1 build when it failed —
+## `before-parts[strict-forms rc=1]`; `unattributed` when nothing recorded one.
 full_part_mark() {
+  local why
   if [ "$fail" != 0 ]; then
-    FULL_PART_RED="${FULL_PART_RED:+$FULL_PART_RED,}${_fp_cur:-before-parts}"; FULL_PART_ANY=1
+    why="$_fp_pre_red"
+    [ "${_fp_s1_rc:-0}" = 0 ] || why="${why:+$why;}part-stage1 rc=$_fp_s1_rc"
+    FULL_PART_RED="${FULL_PART_RED:+$FULL_PART_RED,}${_fp_cur:-before-parts[${why:-unattributed}]}"; FULL_PART_ANY=1
   fi
   fail=0; _fp_cur="${1:-}"
 }
@@ -239,10 +358,12 @@ full_failed_stages() {
 ## the one `*** FULL GATE` line, so a part's green cannot be read as the gate's.
 full_part_verdict() {
   local v n
+  full_clock ""
   full_part_mark
   fail="${FULL_PART_ANY:-0}"
   echo "full part: $FULL_PART ran=$FULL_PART_RAN"
   echo "full part: $FULL_PART red=${FULL_PART_RED:-}"
+  echo "full part: $FULL_PART moved=${FULL_PART_MOVED:-}"
   [ "$FULL_PART" = sweeps ] && echo "full part: sweeps STATUS=${sw_status:-UNKNOWN}"
   for v in ce_cover sp_cover wa_cover cf_cover sf_cover cm_cover fc_line ig_line sfr_cover irv_cover st_cover ird_cover pg_cover cmx_cover pl_cover; do
     n="${!v:-}"; [ -n "$n" ] && printf 'full part cover: %s %s\n' "${v%_*}" "$n"
@@ -271,6 +392,8 @@ if [ "${1:-}" = "--self-test" ]; then
   [ "$_full_gate_filter_self_test_rc" = 0 ] || exit "$_full_gate_filter_self_test_rc"
   _full_stage_summary_self_test || exit 1
   _full_reseed_owed_self_test || exit 1
+  _full_x86_legacy_self_test || exit 1
+  _full_part_marks_self_test || exit 1
   # The INPUT-SET decider's gate-of-the-gate (issue #645). It belongs here, with the gate's other
   # self-tests, for the reason that issue records: on a healthy tree the enumeration check never
   # reaches its own failure verdict, so a neutered decider would go on printing a green line for
@@ -434,6 +557,7 @@ if [ -z "$ce_cover" ]; then
   echo "    what it compared is unknown. $(full_refused_end)"
   exit 1
 fi
+full_pre_end setup "$ce_rc"   # the self-test and the corpus enumeration (#2071)
 
 # The SPEC-PIN check (issue #1000). A text join over the five places this repository states one number —
 # `src/spec_revision.al`, README.md, AGENTS.md "The pin", scripts/package_cli_test.sh's expected
@@ -461,16 +585,21 @@ if [ -z "$sp_cover" ]; then
   echo "   treating as a failure)"
   fail=1; sp_cover="UNKNOWN — no coverage line"
 fi
+full_pre_end spec-pin "$sp_rc"
 
 # AGENTS.md stays at most 150 lines (#1130): rules there, reasons in docs/rationale/. A text count, cheap,
 # and like the pin check it does not stop the gate.
 echo '### AGENTS.md SIZE (rules only, at most 150 lines) ###'
-if ! bash scripts/agents_size_check.sh; then fail=1; fi
+bash scripts/agents_size_check.sh; _as_rc=$?
+[ "$_as_rc" = 0 ] || fail=1
+full_pre_end agents-size "$_as_rc"
 
 # The fixed-array parameter plan holds every name the compiler calls without writing it (#1641): a
 # helper that synthesizes or picks a callee by a literal name must find that name in ir::ap_synth_name.
 echo '### IR ARRAY-PARAM SYNTHESIZED NAMES (every synthesized callee name is held) ###'
-if ! bash scripts/ir_ap_names_check.sh; then fail=1; fi
+bash scripts/ir_ap_names_check.sh; _apn_rc=$?
+[ "$_apn_rc" = 0 ] || fail=1
+full_pre_end ir-ap-names "$_apn_rc"
 
 # CHANGELOG FRAGMENTS (#1566): a new entry is its own file `changelog.d/<issue>-<slug>.md`, so no two
 # PRs edit one anchor; a line ADDED under CHANGELOG.md's `## Unreleased` against the merge base is
@@ -487,6 +616,7 @@ if [ -z "$cf_cover" ]; then
   echo "   treating as a failure)"
   fail=1; cf_cover="UNKNOWN — no coverage line"
 fi
+full_pre_end changelog-fragments "$cf_rc"
 
 # The WILDCARD-ARM check (issue #658). A pure source scan like the idiom gate — no compiler, ~8 s —
 # and it runs here, before the six minutes of building, because the author of a new `_ =>` arm should
@@ -512,6 +642,7 @@ if [ -z "$wa_cover" ]; then
   echo "   unknown, treating as a failure)"
   fail=1; wa_cover="UNKNOWN — no coverage line"
 fi
+full_pre_end wildcard-arms "$wa_rc"
 
 # The STRICT-FORMS check, lexical half (issue #691). A pure source scan like the wildcard check above,
 # for the same reasons and in the same place: no compiler, ~3 s, no oracle file — it counts the forms
@@ -533,6 +664,7 @@ if [ -z "$sf_cover" ]; then
   echo "   treating as a failure)"
   fail=1; sf_cover="UNKNOWN — no coverage line"
 fi
+full_pre_end strict-forms "$sf_rc"
 
 if full_part_runs fixpoint; then
 echo "### FIXPOINT ###"
@@ -842,13 +974,6 @@ irv_st_rc=$?
 ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
 irv_rc=$?
 grep -E "^(ir_census self-test:|ir self-test:|  (set|corpus|lib/|src/) |ir census gate:|\*\*\* ir census gate|ir coverage per backend:|  backend |  (x86_64|aarch64|riscv64|wasm) +[0-9]|ir targets gate:|\*\*\* ir targets|ir targets ratchet:|ir src ratchet:|\*\*\* ir src ratchet|  ack: |x86 emission census|  (generic instances:|broken walks|refused )|x86 legacy (gate|ratchet):|\*\*\* x86 legacy)" "$IRV_LOG"
-# #1993: the legacy-emission line, read like the coverage lines above: absent means unmeasured.
-x86_legacy="$(grep -E "^x86 legacy gate: src=" "$IRV_LOG" | tail -1)"
-if [ -z "$x86_legacy" ]; then
-  echo "  (scripts/ir_census.sh --gate printed no 'x86 legacy gate:' line — what x86_64 emits through the"
-  echo "   legacy emitter is unknown, treating as a failure)"
-  fail=1
-fi
 irv_cover="$(grep -E "^ir census gate: " "$IRV_LOG" | tail -1 | sed 's/^ir census gate: //')"
 # The per-backend coverage line (`--targets`, implied by --gate): the number that says each of the four
 # emitters really lowers from the shared IR, and the one §7.2 needs before it may delete a backend's
@@ -860,7 +985,11 @@ if [ -z "$ir_cov" ]; then
   echo "   lower from the shared IR is unknown, treating as a failure)"
   fail=1
 fi
-if [ "$irv_st_rc" != 0 ] || [ "$irv_rc" != 0 ]; then
+## #2071: the x86 legacy ratchet runs inside `ir_census.sh --gate` and fails its rc, but it is a stage of
+## its own, `x86-legacy`, below. This stage leaves that rc to it exactly when the census exited 1 and the
+## x86 legacy gate's FAIL banner is its ONLY `*** … FAIL` line, beside the verifier's own pass banner;
+## any other failure stays this stage's.
+if [ "$irv_st_rc" != 0 ] || { [ "$irv_rc" != 0 ] && ! full_irv_x86_only "$irv_rc" "$IRV_LOG"; }; then
   echo "  FAILURES (from $IRV_LOG): census self-test rc=$irv_st_rc, verifier gate rc=$irv_rc"
   grep -E "^(FAIL|  failed corpus runs|    |  VERIFIER REFUSALS)" "$IRV_LOG" | head -20 | sed 's/^/  /'
   fail=1
@@ -869,6 +998,35 @@ if [ -z "$irv_cover" ]; then
   echo "  (scripts/ir_census.sh --gate printed no 'ir census gate:' coverage line — what it verified is"
   echo "   unknown, treating as a failure)"
   fail=1; irv_cover="UNKNOWN — no coverage line"
+fi
+
+# The X86 LEGACY ratchet (#1993), a stage of its own (#2071): what x86_64 still emits through the legacy
+# emitter, and the corpus programs it refuses, may not rise above scripts/ir_census.x86legacy.baseline.
+# ir_census.sh --gate measures it in the IR VERIFIER's run above; this stage reads that log
+# (full_x86_legacy). A ceiling rise is a red that names itself a movement (full_moved: the verdict's
+# `baseline` class); no measurement or an incomplete census is a red of its own. The FAIL line goes into
+# the stage log, so full_failed_stages names this stage with its cause.
+fi
+if full_part_runs x86-legacy; then
+echo "### X86 LEGACY (x86_64 functions through the legacy emitter, and refused programs, may not rise) ###"
+X86L_LOG="$LOGDIR/full_x86_legacy.log"
+if [ -z "${IRV_LOG:-}" ] || [ ! -s "$IRV_LOG" ]; then
+  echo "  FAIL x86-legacy: no IR census log from this run's IR VERIFIER stage — nothing was measured" | tee "$X86L_LOG"
+  fail=1
+else
+  grep -E '^(x86 emission census|x86 legacy (gate|ratchet):|\*\*\* x86 legacy)' "$IRV_LOG" > "$X86L_LOG"
+  case "$(full_x86_legacy "$IRV_LOG")" in
+    ok) ;;
+    moved)
+      echo "  FAIL x86-legacy: a legacy count rose above its ceiling — $(grep -m1 '^x86 legacy ratchet: FAIL — ' "$IRV_LOG" | sed 's/^x86 legacy ratchet: FAIL — //')" | tee -a "$X86L_LOG"
+      fail=1; full_moved x86-legacy ;;
+    *)
+      _x86l_why="$(awk '/^  broken walks or rows:/ { f = 1; next } f && /^    / { sub(/^ +/, ""); print; exit } f { f = 0 }' "$IRV_LOG")"
+      [ -n "$_x86l_why" ] || _x86l_why="$(grep -m1 -E '^x86 emission census: the self-build failed|^x86 legacy ratchet: ' "$IRV_LOG")"
+      echo "  FAIL x86-legacy: not measured or not readable — ${_x86l_why:-no 'x86 legacy gate: src=' line}" | tee -a "$X86L_LOG"
+      fail=1 ;;
+  esac
+  grep -E '^\*\*\* x86 legacy|^x86 legacy gate: every set' "$X86L_LOG"
 fi
 
 # The SIGNEDNESS CENSUS's record-context self-test (`docs/ir-slice-1.md` §8.5, step e4). The census
@@ -1239,6 +1397,7 @@ fi
 fi
 
 [ -z "$FULL_PART" ] || full_part_verdict  # a part prints its own verdict and exits (#1568)
+full_clock ""   # the last stage's wall time (#2071)
 
 full_verdict="$(full_verdict_kind "$fail" "$full_reseed_owed")"
 if [ "$full_verdict" = FAILURES ]; then
