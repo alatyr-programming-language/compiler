@@ -21,6 +21,7 @@
 #
 # Usage (inside `nix develop`):  bash scripts/full.sh [--force-sweeps] [<base-ref>]
 #                                bash scripts/full.sh --self-test
+#                                bash scripts/full.sh --shared-build <dir>   (gate.yml's build job, #2073)
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT" || exit 1
 
@@ -148,10 +149,12 @@ _full_reseed_owed_self_test() {
 ## so `.github/workflows/gate.yml` runs them as parallel jobs, each on its own runner, and the
 ## authoritative verdict is `scripts/full_parts.sh --aggregate`: GREEN only when every part ran exactly
 ## its stages and went GREEN. With ALATYR_FULL_PART unset (the merge queue on omen, a lane's own run)
-## every stage runs in order, as before. Every part runs the cheap pre-build stages itself; no compiler
-## crosses jobs. FIXPOINT is a part of its own (#1873), with the one stage that reads what it writes
-## (module-checks, over target/gas1.s); the other parts rebuild Stage1 from the seed and read nothing of
-## it. Run in all four parts it was 38-59 of each part's 66-96 minutes (run 44932527031). Its part
+## every stage runs in order, as before. Every part runs the cheap pre-build stages itself. FIXPOINT is a
+## part of its own (#1873), with the one stage that reads what it writes (module-checks, over
+## target/gas1.s); the other parts take Stage1 from gate.yml's build job, which builds it from the seed
+## once and runs the self-test once (#2073, SHARED BUILD below), and read nothing of FIXPOINT's. Without
+## that job (ALATYR_FULL_SHARED_BUILD unset) each part rebuilds Stage1 from the seed, as before.
+## FIXPOINT run in all four parts was 38-59 of each part's 66-96 minutes (run 44932527031). Its part
 ## measures the Stage2 FIXPOINT leaves in target/debug/alatyr, so a stage over Stage2 (#1824) belongs
 ## there. This table is the ONE place that says which stage belongs to which part. A stage it does not
 ## name refuses the gate, and the aggregate refuses a stage that ran twice or not at all. Dependencies
@@ -259,6 +262,65 @@ full_part_verdict() {
   exit "$fail"
 }
 
+## SHARED BUILD (#2073). Each part built its own Stage1 from the seed (10-19 minutes on a hosted runner,
+## run 48652134606) and repeated this script's self-test. gate.yml's `build` job now runs
+## `full.sh --shared-build DIR` once: the self-test, then Stage1 from the seed, written to DIR as
+## `alatyr`, `alatyr.sha256`, `object` (the commit it built), `self-test.rc` and the logs. A part run
+## with ALATYR_FULL_SHARED_BUILD=DIR takes that Stage1 instead of building one and does not repeat the
+## self-test, after checking all of it below. The FIXPOINT part never takes it: building Stage1 from the
+## seed and comparing it with Stage2 is that stage, so it builds its own and does not wait for the job.
+## full_part_has STAGE -> 0 when the chosen part's stages include STAGE (the table decides, not names)
+full_part_has() {
+  [ -n "$FULL_PART" ] && printf '%s\n' "$FULL_PART_TABLE" | awk -v p="$FULL_PART" -v s="$1" '$1 == p && $2 == s { f = 1 } END { exit !f }'
+}
+full_sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null; } | awk 'NR == 1 { print $1 }'; }
+## full_shared_build_bad DIR OBJECT -> stdout: why DIR is not a usable shared build of OBJECT; nothing
+## when it is one (the self-test passed there, and the binary is the one the build job recorded)
+full_shared_build_bad() {
+  local d="$1" obj="$2" want got
+  [ -d "$d" ] || { echo "no shared build directory '$d'"; return 0; }
+  got="$(cat "$d/object" 2>/dev/null)"
+  [ -n "$obj" ] && [ "$got" = "$obj" ] || { echo "the shared build is of object '$got', this part gates '$obj'"; return 0; }
+  got="$(cat "$d/self-test.rc" 2>/dev/null)"
+  [ "$got" = 0 ] || { echo "the build job's full gate self-test did not pass (self-test.rc='$got')"; return 0; }
+  [ -s "$d/alatyr" ] || { echo "the shared build holds no Stage1 binary ($d/alatyr)"; return 0; }
+  want="$(awk 'NR == 1 { print $1 }' "$d/alatyr.sha256" 2>/dev/null)"; got="$(full_sha256 "$d/alatyr")"
+  [ -n "$want" ] && [ "$want" = "$got" ] || echo "the shared Stage1 hashes to '$got', the build job recorded '$want'"
+  return 0
+}
+## full_e2e_took_shared E2E_LOG SNAPSHOT SHARED -> 0 when E2E measured the shared Stage1: it did not
+## rebuild (e2e.sh prints `=== building Stage1` when it does) and its snapshot is that binary, byte for byte
+full_e2e_took_shared() {
+  ! grep -q '^=== building Stage1' "$1" 2>/dev/null && [ -s "$2" ] && cmp -s "$2" "$3"
+}
+_full_shared_build_self_test() {
+  local d rc=0 n=0 O=0123abcd
+  d="$(mktemp -d)"
+  ck() { n=$((n + 1)); [ "$2" = "$3" ] || { echo "FAIL full gate self-test: $1: got [$2], want [$3]" >&2; rc=1; }; }
+  good() { rm -rf "$d/s"; mkdir -p "$d/s"; printf 'stage1 bytes\n' > "$d/s/alatyr"
+    full_sha256 "$d/s/alatyr" > "$d/s/alatyr.sha256"; echo "$O" > "$d/s/object"; echo 0 > "$d/s/self-test.rc"; }
+  bad() { [ -n "$(full_shared_build_bad "$d/s" "${1:-$O}")" ] && echo 1 || echo 0; }
+  good; ck "control: a complete shared build of this object is taken" "$(bad)" 0
+  good; ck "plant: a shared build of another object is refused" "$(bad fedcba98)" 1
+  good; ck "plant: no gate object named is refused" "$(full_shared_build_bad "$d/s" '' | grep -c .)" 1
+  good; echo 1 > "$d/s/self-test.rc"; ck "plant: a build whose self-test failed is refused" "$(bad)" 1
+  good; rm "$d/s/self-test.rc"; ck "plant: a build that never recorded its self-test is refused" "$(bad)" 1
+  good; printf 'other bytes\n' > "$d/s/alatyr"; ck "plant: a Stage1 that is not the recorded one is refused" "$(bad)" 1
+  good; rm "$d/s/alatyr.sha256"; ck "plant: a Stage1 with no recorded sha256 is refused" "$(bad)" 1
+  good; rm "$d/s/alatyr"; ck "plant: a build with no Stage1 is refused" "$(bad)" 1
+  good; rm -rf "$d/s"; ck "plant: a missing shared build is refused" "$(bad)" 1
+  good; cp "$d/s/alatyr" "$d/snap"; echo '*** e2e: all green ***' > "$d/e2e.log"
+  ck "control: E2E that measured the shared Stage1 is accepted" "$(full_e2e_took_shared "$d/e2e.log" "$d/snap" "$d/s/alatyr"; echo $?)" 0
+  echo '=== building Stage1 (seed builds the current tree) ===' >> "$d/e2e.log"
+  ck "plant: E2E that rebuilt Stage1 is refused" "$(full_e2e_took_shared "$d/e2e.log" "$d/snap" "$d/s/alatyr"; echo $?)" 1
+  echo '*** e2e: all green ***' > "$d/e2e.log"; printf 'other bytes\n' > "$d/snap"
+  ck "plant: E2E whose snapshot is another binary is refused" "$(full_e2e_took_shared "$d/e2e.log" "$d/snap" "$d/s/alatyr"; echo $?)" 1
+  rm -f "$d/snap"; ck "plant: E2E with no snapshot is refused" "$(full_e2e_took_shared "$d/e2e.log" "$d/snap" "$d/s/alatyr"; echo $?)" 1
+  rm -rf "$d"
+  [ "$rc" = 0 ] && echo "ok   full gate self-test: a part takes the shared Stage1 only of its own object, self-test passed, hash matching ($n checks, #2073)"
+  return "$rc"
+}
+
 if [ "${1:-}" = "--parts" ]; then printf '%s\n' "$FULL_PART_TABLE"; exit 0; fi
 _full_gate_filter_guard || exit $?
 if [ -n "$FULL_PART" ] && ! printf '%s\n' "$FULL_PART_TABLE" | awk -v p="$FULL_PART" '$1 == p { f = 1 } END { exit !f }'; then
@@ -271,6 +333,7 @@ if [ "${1:-}" = "--self-test" ]; then
   [ "$_full_gate_filter_self_test_rc" = 0 ] || exit "$_full_gate_filter_self_test_rc"
   _full_stage_summary_self_test || exit 1
   _full_reseed_owed_self_test || exit 1
+  _full_shared_build_self_test || exit 1
   # The INPUT-SET decider's gate-of-the-gate (issue #645). It belongs here, with the gate's other
   # self-tests, for the reason that issue records: on a healthy tree the enumeration check never
   # reaches its own failure verdict, so a neutered decider would go on printing a green line for
@@ -386,10 +449,58 @@ if [ "${1:-}" = "--self-test" ]; then
   exit $?
 fi
 
-echo "### FULL GATE SELF-TEST ###"
-bash "$ROOT/scripts/full.sh" --self-test
-_full_self_test_rc=$?
-[ "$_full_self_test_rc" = 0 ] || { echo "  full gate self-test failed (rc=$_full_self_test_rc)"; exit 1; }
+## The build job of gate.yml (#2073): the self-test and Stage1, once, for every part but FIXPOINT's.
+if [ "${1:-}" = "--shared-build" ]; then
+  SB="${2:?usage: full.sh --shared-build <dir>}"
+  [ -z "$FULL_PART" ] || { echo "FAIL: --shared-build serves the parts; it is not one (ALATYR_FULL_PART='$FULL_PART')" >&2; exit 2; }
+  rm -rf "$SB"; mkdir -p "$SB"; SB="$(cd "$SB" && pwd)"
+  git rev-parse HEAD > "$SB/object"
+  echo "### FULL GATE SELF-TEST (once, for every part that takes this build) ###"
+  bash "$ROOT/scripts/full.sh" --self-test 2>&1 | tee "$SB/self-test.log"
+  _full_self_test_rc=${PIPESTATUS[0]}
+  echo "$_full_self_test_rc" > "$SB/self-test.rc"
+  [ "$_full_self_test_rc" = 0 ] || { echo "  full gate self-test failed (rc=$_full_self_test_rc)"; exit 1; }
+  echo "### SHARED BUILD: Stage1 from the seed, once, for the parts ###"
+  rm -f target/alatyr target/alatyr.s target/alatyr.o target/debug/alatyr target/debug/alatyr.s target/debug/alatyr.o
+  _sb_t0=$(date +%s)
+  seed/alatyr build package.al > "$SB/stage1.log" 2>&1
+  _sb_rc=$?
+  if [ "$_sb_rc" != 0 ] || [ ! -x target/debug/alatyr ]; then
+    echo "  FAIL shared build: the seed did not build Stage1 into target/debug/alatyr (rc=$_sb_rc, $SB/stage1.log)"
+    tail -20 "$SB/stage1.log" | sed 's/^/    /'
+    exit 1
+  fi
+  cp target/debug/alatyr "$SB/alatyr"
+  full_sha256 "$SB/alatyr" > "$SB/alatyr.sha256"
+  _sb_why="$(full_shared_build_bad "$SB" "$(git rev-parse HEAD)")"
+  [ -z "$_sb_why" ] || { echo "  FAIL shared build: $_sb_why"; exit 1; }
+  echo "shared build: object=$(cat "$SB/object") stage1 sha256=$(cat "$SB/alatyr.sha256") self-test rc=0 seed build $(( $(date +%s) - _sb_t0 ))s"
+  exit 0
+fi
+
+## A part given the build job's output (#2073) checks it and does not repeat the self-test; any other run
+## runs it here, the FIXPOINT part included.
+SHARED_BUILD=""
+if [ -n "$FULL_PART" ] && [ -n "${ALATYR_FULL_SHARED_BUILD:-}" ]; then
+  if full_part_has fixpoint; then
+    echo "$(full_refused) — the part that runs FIXPOINT builds its own Stage1 from the seed; it was handed"
+    echo "    ALATYR_FULL_SHARED_BUILD (gate.yml, #2073). $(full_refused_end)"
+    exit 1
+  fi
+  _sb_why="$(full_shared_build_bad "$ALATYR_FULL_SHARED_BUILD" "$(git rev-parse HEAD)")"
+  if [ -n "$_sb_why" ]; then
+    echo "$(full_refused) — $_sb_why (ALATYR_FULL_SHARED_BUILD, #2073). $(full_refused_end)"
+    exit 1
+  fi
+  SHARED_BUILD="$(cd "$ALATYR_FULL_SHARED_BUILD" && pwd)"
+  echo "### FULL GATE SELF-TEST (run once by gate.yml's build job, not here) ###"
+  echo "  passed there for gate object $(cat "$SHARED_BUILD/object"): $(grep -cE '^ *ok ' "$SHARED_BUILD/self-test.log" 2>/dev/null) ok lines, rc=0"
+else
+  echo "### FULL GATE SELF-TEST ###"
+  bash "$ROOT/scripts/full.sh" --self-test
+  _full_self_test_rc=$?
+  [ "$_full_self_test_rc" = 0 ] || { echo "  full gate self-test failed (rc=$_full_self_test_rc)"; exit 1; }
+fi
 
 SWEEP_ARGS=()
 if [ "${1:-}" = "--force-sweeps" ]; then SWEEP_ARGS+=(--force); shift; fi
@@ -582,8 +693,17 @@ fi
 # that binary; FIXPOINT leaves Stage2 there. A part with neither E2E nor FIXPOINT rebuilds Stage1 the same
 # way here, so it measures the compiler the serial gate measures, also on a FIXPOINT-red tree, where the
 # two binaries differ (#1570 review N1). The FIXPOINT part keeps the Stage2 it built (#1824). The rule
-# follows the table, not part names.
-if [ -n "$FULL_PART" ] && ! printf '%s\n' "$FULL_PART_TABLE" | awk -v p="$FULL_PART" '$1 == p && ($2 == "e2e" || $2 == "fixpoint") { f = 1 } END { exit !f }'; then
+# follows the table, not part names. Given the build job's Stage1 (#2073), every part but FIXPOINT's
+# takes it, E2E's part included, and E2E then measures it instead of rebuilding (checked after E2E).
+if [ -n "$SHARED_BUILD" ]; then
+  echo "### PART $FULL_PART: Stage1 shared by gate.yml's build job (built once from the seed, sha256 $(cat "$SHARED_BUILD/alatyr.sha256")) ###"
+  rm -f target/alatyr target/alatyr.s target/alatyr.o target/debug/alatyr target/debug/alatyr.s target/debug/alatyr.o
+  mkdir -p target/debug
+  if ! { cp "$SHARED_BUILD/alatyr" target/debug/alatyr && chmod 755 target/debug/alatyr && cmp -s "$SHARED_BUILD/alatyr" target/debug/alatyr; }; then
+    echo "  FAIL part $FULL_PART: could not install the shared Stage1 into target/debug/alatyr" | tee "$LOGDIR/full_part_stage1.log"
+    fail=1
+  fi
+elif [ -n "$FULL_PART" ] && ! full_part_has e2e && ! full_part_has fixpoint; then
   echo "### PART $FULL_PART: Stage1 from the seed (what E2E leaves for the serial gate's later stages) ###"
   rm -f target/alatyr target/alatyr.s target/alatyr.o target/debug/alatyr target/debug/alatyr.s target/debug/alatyr.o
   seed/alatyr build package.al > "$LOGDIR/full_part_stage1.log" 2>&1
@@ -596,9 +716,21 @@ fi
 
 if full_part_runs e2e; then
 echo "### E2E ###"
-bash scripts/e2e.sh > "$E2E_LOG" 2>&1
+if [ -n "$SHARED_BUILD" ]; then
+  ALATYR_E2E_REBUILD=stale bash scripts/e2e.sh > "$E2E_LOG" 2>&1
+else
+  bash scripts/e2e.sh > "$E2E_LOG" 2>&1
+fi
 grep -iE "\*\*\* e2e" "$E2E_LOG"
 grep -q "\*\*\* e2e: all green \*\*\*" "$E2E_LOG" || { echo "  FAILURES:"; grep -i "^FAIL" "$E2E_LOG" | head; fail=1; }
+if [ -n "$SHARED_BUILD" ]; then
+  if full_e2e_took_shared "$E2E_LOG" target/e2e/cc/bin/alatyr "$SHARED_BUILD/alatyr"; then
+    echo "  e2e measured the shared Stage1 (snapshot == build job's binary, no rebuild)"
+  else
+    echo "  FAIL e2e: did not measure the shared Stage1 (it rebuilt, or its snapshot is another binary)" | tee -a "$E2E_LOG"
+    fail=1
+  fi
+fi
 
 # The corpus manifest is UNCONDITIONAL, and that is deliberate. The sweeps may skip because an
 # x86-emit-only change provably cannot alter non-x86 output; no such argument exists for the manifest,
