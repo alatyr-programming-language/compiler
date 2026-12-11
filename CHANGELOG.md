@@ -134,6 +134,31 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.15 — 2026-12-11
+
+- A call that elides a concrete allocator parameter `ptr(mut X)` inside `alloc::with(m)`, where `m`
+  is of another type (an `std::os::OsArena` for a `ptr(mut Arena)` parameter), is now refused at the
+  call with a located diagnostic naming both types (Functions §5.5, MEM-15). It used to pass check and
+  run with the wrong allocator. Pass the allocator explicitly. PATCH.
+- A variant constructor written through an unapplied type-function with no arguments, `Option.None`,
+  is now refused with a located diagnostic naming the type-function where no slot gives it a type: an
+  inferred binding (`a := Option.None`), an operator's operand (`o == Option.None`), a `match`
+  scrutinee, or an argument to an overload set (Comptime §3.3, CT-15). It used to pass check. Write the
+  type arguments, `Option(u64).None`, or annotate the binding. PATCH.
+- `alatyr fmt` now breaks a member chain, a postfix expression with two or more `.` postfixes, before
+  each `.` when it overflows 100 columns or holds an always multi-line receiver or link: the receiver
+  stays on the opening line and each link starts its own continuation line one level in, `.` first
+  (#1988; Tooling §4.3.3, TOOL-29). It used to keep such a chain on one line.
+- On x86_64, a generic call whose result is a later type parameter at a multi-word struct or enum
+  (`pick(u64, S2, 1, s)` for `pick := fn(A : type, B : type, a : A, b : B) -> B`) now delivers the whole
+  value when the instance and its caller are built by the shared IR: before, only the first word came
+  back (#1585). A caller the IR does not build yet still reads the first word only. PATCH.
+- A store evaluates its place first (OP-13, spec 1.15.0, Memory §1.6): `deref(p()) = q()` runs `p()`
+  before `q()`, and `xs[10].f = f()` traps before `f()` runs, wherever the shared IR builds the
+  function. The IR now builds `deref(e) = v` through any pointer operand whose declaration spells its
+  pointee (a call, a field, a `bitcast`), into a one-word scalar or a pointer-reachable struct or enum,
+  and `G[i] = v` into a module-global word array (OP-10's order). PATCH.
+
 ## 0.8.14 — 2026-12-10
 
 - A parameter written with `mut` (`fn(mut ys : [u64])`, `fn(in mut y : u64)`) is now refused at the
