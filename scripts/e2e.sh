@@ -6884,6 +6884,31 @@ check_ir_index() {
   done
   if [ "$bad" = 0 ]; then echo "ok   ir #1865 index: G[i] and bytes(x)[i] built; G[i] selected on the twins"; else fail=1; fi
 }
+## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
+## parent refused `put` and `main` at `stmt IndexAssign`; x86_64 still declines `addr @G` of an array, so
+## the twins' selection is what shows the IR's store runs.
+check_ir_store_global() {
+  local rep rc bad=0 d="$T/ir_store_global" f v asm
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL ir #2056 store global: scratch"; fail=1; return; }
+  rep="$d/ir.out"
+  "$CC" ir "$E2E_TEST/op13_store_global_cells.al" > "$rep" 2>/dev/null; rc=$?
+  for f in put main; do
+    if [ "$rc" != 0 ] || ! grep -q "^fn op13_store_global_cells::$f Built\$" "$rep"; then
+      echo "FAIL ir #2056 op13_store_global_cells::$f built: rc=$rc"; grep -E "^fn op13_store_global_cells::$f " "$rep" | sed 's/^/     /'; bad=1
+    fi
+  done
+  grep -q 'verify_failed=0$' "$rep" || { echo "FAIL ir #2056 op13_store_global_cells verify"; bad=1; }
+  for v in aarch64 riscv64 wat; do
+    asm="$d/sel.$v"
+    "$CC" "$v" "$E2E_TEST/op13_store_global_cells.al" > "$asm" 2>/dev/null; rc=$?
+    if [ "$rc" != 0 ] || ! awk '/ir: selected from the shared IR/ { s = 1; next }
+        s && /^[[:space:]]*\.(globl|global|type|p2align|align)/ { next }
+        s { if ($0 ~ /(^|__|[$])put([: ]|$)/) f = 1; s = 0 } END { exit !f }' "$asm"; then
+      echo "FAIL ir #2056 op13_store_global_cells::put not selected from the shared IR on $v: rc=$rc"; bad=1
+    fi
+  done
+  if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
+}
 
 _e2e_arm() {
   local f body n=0
@@ -10079,6 +10104,7 @@ run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
 ## #1865: `bytes(x)[i]` and a runtime-indexed module-global word array (`check_ir_index`).
 check_ir_index
+check_ir_store_global
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
 ## #1962: a scalar `out` / `in out` parameter is built as a reference to the caller's place (Functions
@@ -10117,8 +10143,9 @@ check_ir_took issue1812_ptr_byte_array_local main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
-## `xs[k].f = side()` traps on `k` before `side()` runs — and a global word array element store keeps OP-10.
-run op13_store_order 31
+## `xs[k].f = side()` traps on `k` before `side()` runs. `G[i] = v` is `check_ir_store_global`.
+run op13_store_order 15
+run op13_store_global_cells 42
 check_ir_took op13_store_order main
 run op13_store_index_check_first 132
 check_ir_took op13_store_index_check_first main
