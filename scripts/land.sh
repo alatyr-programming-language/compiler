@@ -264,6 +264,25 @@ pr_deviation_issues_open_check() { # table-text open-numbers -> 0 clean, 1 REFUS
   return 1
 }
 
+## A PR that closes an issue leaves no line of it in the table (#2064). The open check above compares the
+## table with the issues open NOW, so it passes the very PR whose landing closes the issue; the stale line
+## then refuses every later PR screened on the new main. This check sees the closing marker instead.
+## `Refs #N` is a bounded slice that leaves the issue open, so its line stays.
+## Inputs: the table text and the PR's body plus title.
+pr_deviation_issues_closed_by_pr_check() { # table-text pr-text -> 0 clean, 1 REFUSE
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  local closing hit
+  closing="$(printf '%s\n' "$2" | grep -oiE '(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]]+#[0-9]+' | grep -oE '[0-9]+$' | sort -u)"
+  [ -n "$closing" ] || return 0
+  hit="$(printf '%s\n' "$1" | awk -F'\t' 'NR == FNR { C[$1] = 1; next } /^#/ || $0 == "" { next } ($1 in C) && !S[$1]++ { printf " #%s", $1 }' \
+    <(printf '%s\n' "$closing") - )"
+  [ -z "$hit" ] && return 0
+  echo "  REFUSE: this PR closes issue(s) that scripts/known-deviations.issues.tsv still names:$hit."
+  echo "          The fix deletes each one's rows and its table line (#1126 S2); a slice that leaves"
+  echo "          the issue open says \`Refs #N\` instead (#2064)."
+  return 1
+}
+
 ## A regenerated oracle owns a commit that touches nothing else.
 pr_oracle_commit_isolation_check() { # oracle-path commit other-file-count
   case "${3:-0}" in ''|0) return 0 ;; esac
@@ -1166,7 +1185,7 @@ xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=229  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044
+LAND_SELFTEST_EXPECTED=233  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +4 #2064
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -1278,6 +1297,15 @@ src/lower.al" 2>&1)"; rc=$?
   pr_xbackend_baseline_edit_check "scripts/xbackend_diff.baseline.bak
 docs/xbackend_diff.baseline-notes.md" >/dev/null 2>&1
   _ck $? "baseline-edit-allowed-a-lookalike-path"
+  ## A PR that closes an issue leaves no line of it in the table (#2064).
+  _dt="$(printf '# issue\trule\tdifference\trows|none\n11\tr\td\trows\n14\tr\td\tnone')"
+  out="$(pr_deviation_issues_closed_by_pr_check "$_dt" "Fix the exit. Closes #14" 2>&1)"; rc=$?
+  [ "$rc" = 1 ]; _ck $? "deviation-closed-by-pr-allowed-a-closing-pr-that-keeps-its-line"
+  case "$out" in *'#14.'*) _ck 0 x ;; *) _ck 1 deviation-closed-by-pr-did-not-name-the-issue ;; esac
+  pr_deviation_issues_closed_by_pr_check "$_dt" "A bounded slice. Refs #14" >/dev/null 2>&1
+  _ck $? "deviation-closed-by-pr-refused-a-refs-marker"
+  pr_deviation_issues_closed_by_pr_check "$_dt" "Closes #140; disclosed #11" >/dev/null 2>&1
+  _ck $? "deviation-closed-by-pr-matched-a-longer-number-or-a-word-inside-a-word"
   ## The known-deviation issues are open (#1126 S2).
   _dt="$(printf '# issue\trule\tdifference\trows|none\n11\tr\td\trows\n14\tr\td\tnone')"
   pr_deviation_issues_open_check "$_dt" "$(printf '11\n14\n99')" >/dev/null 2>&1
@@ -2210,6 +2238,8 @@ pr_xbackend_baseline_edit_check "$CHANGED" || shape_fail=1
 if git cat-file -e "$HEAD_SHA:scripts/known-deviations.issues.tsv" 2>/dev/null; then
   DEV_OPEN="$(gh issue list -R "$REPO" --state open --limit 5000 --json number --jq '.[].number' 2>/dev/null)" || DEV_OPEN=""
   pr_deviation_issues_open_check "$(git show "$HEAD_SHA:scripts/known-deviations.issues.tsv")" "$DEV_OPEN" || shape_fail=1
+  PR_TEXT="$(gh pr view "$PR" -R "$REPO" --json body,title --jq '.title + "\n" + .body' 2>/dev/null || true)"
+  pr_deviation_issues_closed_by_pr_check "$(git show "$HEAD_SHA:scripts/known-deviations.issues.tsv")" "$PR_TEXT" || shape_fail=1
 fi
 pr_seed_version_append_only_check "$CHANGED" "${dels:-0}" || shape_fail=1
 for oracle in scripts/corpus.manifest scripts/idiom.baseline scripts/needle.baseline; do
