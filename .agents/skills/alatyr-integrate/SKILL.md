@@ -343,8 +343,8 @@ Three boundaries bound this, and each of them was measured rather than imagined:
 
 A reseed is owed when the gate says `*** FULL GATE: RESEED OWED …` (#2043: every stage green but
 FIXPOINT, which found `seed != Stage1` with `Stage1 == Stage2`; `full.sh` exits 3, and gate.yml concludes
-`success` with a warning annotation). It is never GREEN: `land.sh` and the queue refuse it as they
-refused its FAILURES before. If a reseed is owed, it is committed **onto `M` before the gate runs**, so that the fixpoint that is
+`success` with a warning annotation). It is never GREEN: `land.sh` refuses it as it refused its
+FAILURES before, and the queue promotes it and holds it for you (below). If a reseed is owed, it is committed **onto `M` before the gate runs**, so that the fixpoint that is
 verified is the fixpoint that ships: land the `src/` change → **bump the version set first** (the
 three rows marked *before the build* in the table below) → seed builds Stage1 → Stage1 builds
 Stage2 → Stage2 builds Stage3 → require `Stage1 == Stage2 == Stage3` in the **emitted GAS**,
@@ -379,6 +379,24 @@ four distinguishable line shapes, every insertion immediately before a byte load
 and pointer the three preceding lines set up. One recognizable pattern, repeated, is what a
 reviewable delta looks like. A delta that resists a one-sentence characterization is the signal to
 stop and find out why, not to promote and let the next reseed inherit the question.
+
+**In the queue, a RESEED OWED gate is promoted and held for you** (#2074). The queue no longer
+bisects it as red: the whole set (a stack member: the object under it, once `main` is that object)
+goes to the base's `scripts/promote.sh prepare <patch+1> --base <gated object>`, the queue fills the
+markers it can answer (the WHY names the members, the version class is PATCH, the subject and the
+CHANGELOG line), commits with `promote.sh commit`, checks the commit is the atomic set on the gated
+object alone, and gates that stack once more. Every PR gets the label `reseed-owed`. A green stack is
+**held** (`queue.sh --status`; the PR comment carries the `delta.txt` summary and
+`promotion-held: <sha>`) and nothing else lands meanwhile. You read the normalized seed delta
+(`target/queue/promotion/delta.txt` and `delta.diff` on omen) and state it in one sentence, the
+pass condition above, then run on omen
+`scripts/queue.sh --accept-promotion <PR>=<held sha> "<one sentence>."`. The next pass pushes exactly
+the held object, with the sentence in the landing comment; the tree's HISTORY entry and commit message
+point to the PR's `promotion-delta:` line. A delta you cannot describe in one sentence is not
+accepted: find out why. The hold is dropped (and the set composed again) when `main` moves, a member's
+head moves, or a member leaves the queue. A red promotion gate, a prepare or commit that refuses, and
+a solo landing that meets RESEED OWED are handed to you: `queue` off, `reseed-owed` on, never
+`queue-failed`; promote by hand as below.
 
 A self-promote also **releases a version**, in the same commit that replaces the seed. `version` in the
 repository's own `package.al` is the compiler's identity: it is part of the input tree, so it stays
