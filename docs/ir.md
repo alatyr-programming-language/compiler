@@ -919,7 +919,9 @@ is refused in `ib_view_lit_elem_ptr`, and `ptr(b[k])` anywhere else stays refuse
 (`lower_layout::layout_kind`), and a `@packed` one byte by byte; the builder now lays out both as locals,
 with an array of 1-byte elements (`[bool; N]` too) at stride 1 (Types §6.4) and a
 struct child only when it is word-granular, so that its word and byte layouts coincide. A levered struct
-still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`, `ib_bx_addr_of`).
+still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`, `ib_bx_addr_of`),
+except two whole copies of a BYTE-tier one: `deref(p)` read whole (#1998) and an immutable parameter, received
+as the address of the caller's §6.1 image and copied into a local (`ib_byte_param`, #2000).
 
 A **qualified callee** (`m::f(…)`) that the front half did not rewrite to a declaration's name span is
 taken from the resolver x86's own call emission uses, `lower::resolve_callee_idx`, which is what

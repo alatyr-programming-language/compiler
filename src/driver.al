@@ -5017,6 +5017,10 @@ DIAG_CALL_UNBOUND_PARAM_SLOT : usize = 33554432
 ## #1915 / #1920 — the third call-binding class, `sema::CALL_RENAMED_GENERIC_DIAG_MARKER`: a bare call
 ## through a binding that renames a generic function; payload the call's offset times 4.
 DIAG_CALL_RENAMED_GENERIC_MARKER : usize = 6916000000000000000
+## #1979 / Functions §5.5 (MEM-15) — the fourth call-binding class, `sema::CALL_ALLOC_TYPE_DIAG_MARKER`:
+## an elided concrete allocator parameter filled from an ambient of another type; payload the call's
+## offset times 4, the two type names from `sema::alloc_type_param_s` / `sema::alloc_type_amb_s`.
+DIAG_CALL_ALLOC_TYPE_MARKER : usize = 6916500000000000000
 ## `sema::CallUnbound`'s kinds as the payload carries them: an `in` parameter, an `out` / `in out` one,
 ## an elided allocator with no ambient, and a call ambiguous between eliding the allocator and taking a
 ## default (spec#171).
@@ -5027,6 +5031,7 @@ DIAG_CALL_UNBOUND_KIND_ALLOC_OR_DEFAULT : usize = 3
 d_is_call_binding := fn(code : usize) -> bool { code >= DIAG_CALL_TOO_MANY_MARKER and code < DIAG_CT_MARKER }
 ## The call's source offset a call-binding `code` carries.
 d_call_binding_span := fn(code : usize) -> usize {
+  if code >= DIAG_CALL_ALLOC_TYPE_MARKER { return (code - DIAG_CALL_ALLOC_TYPE_MARKER) / 4 }
   if code >= DIAG_CALL_RENAMED_GENERIC_MARKER { return (code - DIAG_CALL_RENAMED_GENERIC_MARKER) / 4 }
   if code >= DIAG_CALL_UNBOUND_PARAM_MARKER { return ((code - DIAG_CALL_UNBOUND_PARAM_MARKER) / 4) / DIAG_CALL_UNBOUND_PARAM_SLOT }
   (code - DIAG_CALL_TOO_MANY_MARKER) / DIAG_ENUM_VARIANT_ARITY_SLOT
@@ -5034,7 +5039,15 @@ d_call_binding_span := fn(code : usize) -> usize {
 ## Stream a call-binding `code`'s message to fd 2: the unbound parameter by name, both counts, or the
 ## callee spelling of a renamed generic.
 d_call_binding_msg := fn(code : usize, base : usize, in out a : rt::Arena) {
-  if code >= DIAG_CALL_RENAMED_GENERIC_MARKER {
+  if code >= DIAG_CALL_ALLOC_TYPE_MARKER {
+    ps := sema::alloc_type_param_s()
+    ts := sema::alloc_type_amb_s()
+    w15 := rt::fd_str(2, "the call elides an allocator parameter of type `ptr(mut ")
+    if ps != 0 { w16 := rt::fd_str(2, str_at(base + ps, d_diag_ident_len(base, ps))) }
+    w17 := rt::fd_str(2, ")`, and the ambient allocator supplies `ptr(mut ")
+    if ts != 0 { w18 := rt::fd_str(2, str_at(base + ts, d_diag_ident_len(base, ts))) }
+    w19 := rt::fd_str(2, ")`: the argument an elision supplies must have the parameter's type, and no conversion applies (Functions §5.5) — pass the allocator explicitly")
+  } else if code >= DIAG_CALL_RENAMED_GENERIC_MARKER {
     ## #1920 is the issue for real support: instantiate `M::g` under the call's name.
     sp := (code - DIAG_CALL_RENAMED_GENERIC_MARKER) / 4
     w12 := rt::fd_str(2, "a call through `")

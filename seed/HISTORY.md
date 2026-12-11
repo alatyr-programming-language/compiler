@@ -2600,6 +2600,34 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.12 -> 0.8.13, PATCH: additive IR paths (more functions built and selected) and an enum counting its layout size in `when size(T)` and tuple layout (a wrong value fixed, Types §6.1/§6.2); no new surface for the user.
 # The specification pin (spec 1.14.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.13 -> 0.8.14   promoted 2026-12-10   seed/alatyr := Stage2
+#
+# WHY: #2000 (PR #2022): the shared IR builds a function with an immutable BYTE-tier struct parameter
+# (Types §6.1) by copying the caller's §6.1 image into a local, and x86_64 selects such a function from
+# it; the 0.8.13 seed could not reproduce that emission (gate run 48482881233 on fa9172a0: fixpoint-only
+# red, full_fp DIFFER seed=2295664 gas1=2298114).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 514 hunks, 5372 added, 2922 removed. One sentence:
+# 13 `src/` functions with an immutable BYTE-tier struct parameter are selected from the shared IR on
+# x86_64 instead of the legacy emitter (each gains its `# ir: selected from the shared IR` marker: 13
+# added, 0 removed); no other function's code changes.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2298825 lines.
+# GAS SHA-256 (Stage2): 85c7179b99983f50aa7960d8c13310b244728f9d3f73069ea4f67e3e06043f34.
+# Stage2 == Stage3 BINARY SHA-256:
+# 96e5abcfe51c6cf6c63b5a185e17f4220872b2ee696dbfad119a0d6d07caa6b4 (10295600 B).
+# All three answer `alatyr 0.8.14, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.13) SHA-256:
+# a39cce185ae93b203bd0b4292d12c98d1354ce28ce60bd41a79dc99dfa872cc5.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2298825 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.13 -> 0.8.14, PATCH: an additive IR path for one more parameter shape; no new surface for the user.
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------

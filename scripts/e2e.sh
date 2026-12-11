@@ -10114,6 +10114,8 @@ check_ir_took ir_if_divergent_branch seq arm tally main
 ## (the parent refused each at `expr AddrOf`, and its legacy emitter answered #1812's 0).
 check_ir_took ir_addr_array_local words alias bytes_at inferred
 check_ir_took issue1812_ptr_byte_array_local main
+run_x86 ir_byte_tier_param 42
+check_ir_took ir_byte_tier_param get gk
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
@@ -12512,6 +12514,11 @@ check_build_located ambient_alloc_into_struct 40 "check: invalid"
 ## refusal on the parent; each is now refused by the parser, located at the parameter.
 check_build_located issue1573_mut_param 7 "a parameter takes no"
 check_build_located issue1573_mut_param_in 5 "a parameter takes no"
+## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
+## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
+## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
+check_build_located issue1979_reject_ambient_type 14 "the ambient allocator supplies"
+run issue1979_ambient_type_controls 42
 run ambient_alloc_attr 42
 run ambient_alloc_scalar 42
 run ambient_alloc_deref_field 42

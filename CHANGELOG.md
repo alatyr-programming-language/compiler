@@ -134,6 +134,53 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.14 — 2026-12-10
+
+- A parameter written with `mut` (`fn(mut ys : [u64])`, `fn(in mut y : u64)`) is now refused at the
+  parameter with a located diagnostic: a direction is `in`, `out` or `in out` (Functions §2.1). The
+  compiler used to crash with SIGILL on some spellings and to report an unrelated unclosed group or
+  missing body on others. PATCH.
+- A `main` that declares no result now exits with status 0 on every backend, as ABI appendix §3.3
+  requires. The default entry wrapper passed the result register to the exit call whatever `main`
+  declared, so `main := fn() { x : u64 = 42 }` exited 42. PATCH.
+- A module-level `const` read on aarch64, riscv64 and wasm now resolves in the module whose text
+  spells it, so `X : u64 = m::X + 1` answers 2 where it answered 1. The three twins named a
+  module-level global by its bare source identifier and addressed that label for every read, so two
+  modules that each declare `X` shared one address and the read reached whichever cell survived. The
+  value is now folded into the use, as x86_64 has always folded it. The fold fires only where two
+  modules spell the same name: a `mut` global, a float, and every uniquely-named const keep the cell
+  they address today. PATCH.
+- The shared IR now builds `ptr(xs)` of a whole fixed-array local whose element is 1 or 8 bytes wide:
+  the address of the array's frame object, where element `i` sits at `i * stride` (#1995; Memory §4.3,
+  Types §6.4), and a `deref(p)` read of an integer or `bool` narrower than a word. x86_64 now emits such
+  a function from the IR. Its legacy emitter gave a local `[u8; N]`'s address one word below the bytes
+  (#1812, 0 for 42). An array of 2- or 4-byte elements, an array parameter, a module global, and a
+  field or element place are still refused at `expr AddrOf`.
+- The shared IR builds a function with an immutable BYTE-tier struct parameter — a struct with a direct
+  `[u8; N]` field, or only scalar fields with one narrower than a word (#2000; Types §6.1): the
+  parameter arrives as the address of the caller's §6.1 image, as x86_64's legacy callers pass it, and
+  is copied into a local of the struct's size, read at its §6.1 field offsets. x86_64 selects such a
+  function from the IR; aarch64, riscv64 and wasm keep it on their legacy emitters, whose callers do
+  not always pass the §6.1 image (#2018, #169). An `out` / `in out`
+  such parameter, a `@packed` one, and passing a BYTE-tier argument from an IR-built caller are still
+  not built by the IR. PATCH.
+- A field read straight off a struct-valued call — `wide(k).j` as the value of a `return`, an `if`
+  guard or an operand — runs on aarch64, riscv64 and wasm. When the struct is wider than the eight
+  register-result words, the callee delivers it through the hidden result pointer (x8 on AArch64, a0 on
+  LP64) or its `$__sp` block on wasm, and an anonymous result has no local to point any of them at: all
+  three twins fell to their fail-loud field arm (aarch64 and riscv64 SIGTRAP 133, wasm `unreachable`
+  134). Each now reserves a scratch block in its own aggregate region, hands its base down as the hidden
+  result pointer for that one call, and loads the field's word back out of it; two sibling reads in one
+  expression get two distinct blocks. A result whose layout the emitter cannot place stays a located trap.
+  The shape was already answered at eight words or fewer, where the shared-IR selector takes the function.
+  PATCH.
+- The legacy x86_64 emitter refuses `w = f(w)` with a located diagnostic when `f` returns a struct of
+  eight words or more. It used to pass `w`'s address as both the hidden result pointer and the
+  argument, so a callee that reads its argument after writing its result answered a wrong value. Bind
+  the result to a new local first (`n := f(w)`, then `w = n`). The shared IR is not affected. The
+  legacy aarch64 and riscv64 emitters still answer the overwritten value, recorded as known
+  deviations (#2031). PATCH.
+
 ## 0.8.13 — 2026-12-06
 
 - The shared IR builds functions that return, or call a function returning, a struct wider than eight

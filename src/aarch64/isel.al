@@ -804,7 +804,9 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   ## word, so an IR-built reader would see a half-written value (`ir::fn_deref_whole`, #1727).
   ## IR-39 (#1786): a struct with an array or aggregate field reached through a pointer or as a parameter
   ## is proved against x86_64's legacy layout only (`ir::fn_agg_field`).
-  if ir::ret_is_view(x.src, d) or ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_deref_whole(x.f) or ir::fn_agg_field(x.f) { return false }
+  ## #2000: a BYTE-tier struct parameter received as the caller's §6.1 image: this target's legacy
+  ## callers do not always pass that image (`ir::fn_byte_param`).
+  if ir::ret_is_view(x.src, d) or ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_deref_whole(x.f) or ir::fn_agg_field(x.f) or ir::fn_byte_param(x.f) { return false }
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
   if np > 8 or nv > SA_MAX_VREGS { return false }
