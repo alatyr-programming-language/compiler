@@ -181,6 +181,16 @@ full_x86_legacy() {
        ! grep '^x86 legacy ratchet: ' "$1" | grep -vqE '^x86 legacy ratchet: (FAIL — |NOTE — |[a-z]+ is [0-9]+ ABOVE the ceiling .*ACKNOWLEDGED\.$)'; then echo moved
   else echo red; fi
 }
+## full_x86_legacy_say STAGE-LOG -> the stage's own verdict line. Never the census's lines again: irc_run
+## already printed them, and land.sh's follow reader needs the held `x86 legacy gate: every set …` line
+## exactly once in the gate log (a re-echo here refused #2077's own green landing, 2026-12-12).
+full_x86_legacy_say() {
+  if grep -q '^x86 legacy gate: every set at or below' "$1" && ! grep -q '^\*\*\* x86 legacy gate: FAIL' "$1"; then
+    echo "  ok x86-legacy: every set at or below its ceiling (the census's line above)"
+  else
+    echo "  x86-legacy: red (the census's FAIL lines above, and $1)"
+  fi
+}
 _full_x86_legacy_self_test() {
   local d rc=0 n=0 V M B R I T C
   d="$(mktemp -d)"
@@ -212,6 +222,12 @@ _full_x86_legacy_self_test() {
   ck "plant: no 'x86 legacy gate: src=' measurement is red" "$(full_x86_legacy "$d/l")" red
   lg "$V" "$M" "$B";             ck "plant: the FAIL banner with no ratchet FAIL line is red" "$(full_x86_legacy "$d/l")" red
   lg "$V" "$M";                  ck "control: no legacy FAIL banner is not the legacy gate's failure" "$(only 1)" 1
+  lg "$M" "x86 legacy gate: every set at or below its legacy ceiling (src=1)"
+  ck "plant: the stage re-printed a census line land.sh's follow reader counts (it needs exactly one)" \
+    "$(full_x86_legacy_say "$d/l" | grep -cE '^(x86 legacy (gate|ratchet):|\*\*\* )')" 0
+  ck "control: a held legacy gate says ok in the stage's own words" "$(full_x86_legacy_say "$d/l")" \
+    "  ok x86-legacy: every set at or below its ceiling (the census's line above)"
+  lg "$M" "$R" "$B";             ck "control: a ceiling rise is not said ok" "$(full_x86_legacy_say "$d/l" | cut -c1-17)" "  x86-legacy: red"
   rm -rf "$d"
   [ "$rc" = 0 ] && echo "ok   full gate self-test: the x86 legacy ratchet is its own stage, and a ceiling rise is a movement ($n checks, #2071)"
   return "$rc"
@@ -1387,7 +1403,7 @@ else
       echo "  FAIL x86-legacy: not measured or not readable — ${_x86l_why:-no 'x86 legacy gate: src=' line}" | tee -a "$X86L_LOG"
       fail=1 ;;
   esac
-  grep -E '^\*\*\* x86 legacy|^x86 legacy gate: every set' "$X86L_LOG"
+  full_x86_legacy_say "$X86L_LOG"
 fi
 
 # The SIGNEDNESS CENSUS's record-context self-test (`docs/ir-slice-1.md` §8.5, step e4). The census
