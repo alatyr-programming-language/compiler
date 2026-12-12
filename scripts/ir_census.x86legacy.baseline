@@ -118,7 +118,7 @@
 #
 # Merged with main after #2081 and #1988: #1994 slice 3's +5 sits on main's src=1764, so 1769;
 # corpus and refused are main's (2289, 321), lowered further at the landing.
-src=1769
-lib=982
-corpus=2289
+src=1729
+lib=981
+corpus=2256
 refused=321
