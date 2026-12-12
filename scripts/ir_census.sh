@@ -123,6 +123,7 @@ GATE=0
 TARGETS=0
 RATCHET_WRITE=0
 SELFTEST=0
+PART=all
 BASELINE="$ROOT/scripts/ir_census.targets.baseline"
 SRC_BASELINE="$ROOT/scripts/ir_census.src.baseline"
 X86_BASELINE="$ROOT/scripts/ir_census.x86legacy.baseline"
@@ -135,9 +136,30 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS="$2"; shift 2 ;;
     --reasons) NREASONS="$2"; shift 2 ;;
     --quiet) QUIET=1; shift ;;
-    *) echo "usage: $0 [--gate] [--targets] [--jobs N] [--reasons N] [--quiet] | --self-test" >&2; exit 2 ;;
+    --part) PART="${2:-}"; shift 2 || shift ;;
+    *) echo "usage: $0 [--gate] [--targets] [--part verify|targets] [--jobs N] [--reasons N] [--quiet] | --self-test" >&2; exit 2 ;;
   esac
 done
+# --part: one slice of the census, for a gate part of its own (#2073 step 3). The two slices partition
+# the work and the checks, and `all` (the default) is their union in one process:
+#   verify   the builder and verifier over the corpus, lib/ and src/, and the src/lib floors
+#   targets  the four backends' selections and their floors, and x86_64's emission census (self-build
+#            and test walk) and its ceilings
+# A slice reads the same baselines; `--ratchet-write` writes all three, so it needs `all`.
+census_part_bes() {
+  case "$1" in
+    all|targets) printf 'x86_64 aarch64 riscv64 wasm' ;;
+    verify) printf '' ;;
+    *) return 1 ;;
+  esac
+}
+CENSUS_BES="$(census_part_bes "$PART")" ||
+  { echo "ir_census: --part '$PART' is neither verify nor targets (nor all)" >&2; exit 2; }
+census_measures() { case " $CENSUS_BES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+census_verifies() { case "$PART" in all|verify) return 0 ;; *) return 1 ;; esac; }
+[ "$PART" = targets ] && TARGETS=1
+[ "$RATCHET_WRITE" = 1 ] && [ "$PART" != all ] &&
+  { echo "ir_census: --ratchet-write writes every baseline, so it takes the whole census, not --part $PART" >&2; exit 2; }
 ulimit -c 0
 
 # A report line's verdict, and its reason (the construct, after an optional `sema-gap <class>: `).
@@ -171,11 +193,12 @@ count_selected() { grep -cF -- "$1" "$2" 2>/dev/null || true; }
 targets() {
   local CL="$1" be verb mk key
   : > "$W/targets.txt"
-  for be in x86_64 aarch64 riscv64 wasm; do
+  for be in $CENSUS_BES; do
     : > "$W/sel.$be.list"
     while read -r f; do printf '%s\t%s\n' "$be" "$f" >> "$W/sel.$be.list"; done < "$CL"
     export -f one_sel sel_marker sel_verb count_selected
     xargs -P "$JOBS" -I{} bash -c 'one_sel "$@"' _ {} < "$W/sel.$be.list"
+    phase "targets-$be"
     local nprogs=0 nwith=0 nfns=0 nref=0
     # One file per program (the `one()` pattern), never a shared append: 12 workers writing one file
     # would interleave.
@@ -636,10 +659,26 @@ x86_bg_walks() {
   echo $((SECONDS - t0)) > "$W/x86/tests.secs"
 }
 X86_BG=""
+# The job writes its own exit to `bg.rc`, last, through a rename: `x86_bg_wait` reads that file, never
+# `wait`'s status (#2087). bash keeps a finished job's status in a bounded table and drops it when a
+# later child reuses the PID; the corpus passes fork thousands (omen's pid_max is 65535), and twice on
+# 2026-12-11 `wait` answered 127, "not a child of this shell", for walks that had finished.
 x86_bg_start() {
   mkdir -p "$W/x86"
-  x86_bg_walks > "$W/x86/bg.log" 2>&1 &
+  rm -f "$W/x86/bg.rc" "$W/x86/bg.rc.tmp"
+  { x86_bg_walks; echo "$?" > "$W/x86/bg.rc.tmp" && mv "$W/x86/bg.rc.tmp" "$W/x86/bg.rc"; } > "$W/x86/bg.log" 2>&1 &
   X86_BG=$!
+}
+# x86_bg_wait <dir> <pid> — wait for the background job, then set X86_BG_RC from `<dir>/bg.rc`: its exit,
+# or `none` when it ended without writing one (killed by a signal). `wait`'s own status is not read: it
+# is 127 when bash has dropped the job's saved status, though the job ran to its end (#2087). `wait`
+# returns only once the job has ended or was already reaped, so the file is complete when read. Not
+# called in `$(…)`: a subshell has no children to wait for.
+X86_BG_RC=""
+x86_bg_wait() {
+  wait "$2" 2>/dev/null
+  if [ -f "$1/bg.rc" ]; then X86_BG_RC="$(cat "$1/bg.rc")"; else X86_BG_RC=none; fi
+  case "$X86_BG_RC" in ''|*[!0-9]*) X86_BG_RC=none ;; esac
 }
 # x86_kill_tree <pid> — stop <pid> so it forks nothing more, then end its descendants and it: a package
 # test walk's `timeout`/`alatyr` is a grandchild of the background job and must not outlive `$W`.
@@ -650,13 +689,17 @@ x86_kill_tree() {
   kill -TERM "$1" 2>/dev/null; kill -CONT "$1" 2>/dev/null
 }
 
-# x86_tests_check <dir> <wait-status> — the test walk is complete, or each gap is a broken walk by name
+# x86_tests_check <dir> <bg.rc> — the test walk is complete, or each gap is a broken walk by name
 # in `<dir>/walks.bad` (#2013, review of #2019): the background job exited 0 and wrote its completion
 # marker `tests.secs`, `tests.list` names at least one `@test` source, and each entry has its channel.
 # `x86_collect` reads only the channels that exist, so a walk that never ran would otherwise vanish.
 x86_tests_check() {
   local d="$1" wrc="$2" kind f key
-  [ "$wrc" = 0 ] || echo "tests: the background walks exited rc=$wrc" >> "$d/walks.bad"
+  case "$wrc" in
+    0) ;;
+    none) echo "tests: the background walks wrote no bg.rc; they did not run to their end" >> "$d/walks.bad" ;;
+    *) echo "tests: the background walks exited rc=$wrc" >> "$d/walks.bad" ;;
+  esac
   [ -f "$d/tests.secs" ] || echo "tests: the test walk did not finish (no tests.secs)" >> "$d/walks.bad"
   if [ ! -s "$d/tests.list" ]; then
     echo "tests: no @test source listed (tests.list is empty or missing); the test walk ran nothing" >> "$d/walks.bad"
@@ -723,7 +766,7 @@ x86_walks() {
   x86_corpus_walks "$CL" "$W/x86"
   t0=$SECONDS
   [ -n "$X86_BG" ] || x86_bg_start
-  wait "$X86_BG" || wrc=$?
+  x86_bg_wait "$W/x86" "$X86_BG"; wrc="$X86_BG_RC"
   X86_BG=""
   x86_tests_check "$W/x86" "$wrc"
   echo "x86 emission census walks: self-build $(cat "$W/x86/self.secs" 2>/dev/null || echo '?')s and test walk $(cat "$W/x86/tests.secs" 2>/dev/null || echo '?')s in the background; waited $((SECONDS - t0))s after the corpus passes"
@@ -860,6 +903,11 @@ if [ "$SELFTEST" = 1 ]; then
   expect nosummary 1 "(no summary line)"
   plant librc "fn p::f Built" 0 "fn base::g Built" 139
   expect librc 1 "lib_rc=139"
+  ## #2073: the lib/ and src/ walks run in the background; one that left no exit reads `missing`. A
+  ## PLANTED src/ walk with a whole report but no exit fails the gate, by name.
+  plant srcmissing "fn p::f Built" 0 "fn base::g Built" 0
+  echo missing > "$T/srcmissing/src.rc"
+  expect srcmissing 1 "src_rc=missing"
   # The census counts what it reads: the clean plant's one Built line, its one sema gap.
   cl="$(GATE=0 QUIET=0 analyse "$T/clean" 2>&1)"
   if printf '%s\n' "$cl" | grep -qE '^  corpus +1 +1 +0 +0 +0 +0$' && printf '%s\n' "$cl" | grep -qE '^  lib/ +1 +0 +1 +0 +1 +0$' \
@@ -955,6 +1003,18 @@ if [ "$SELFTEST" = 1 ]; then
   chk "$([ "$rc" = 2 ] && echo 0 || echo 1)" "ir targets ratchet self-test: a malformed baseline is not a pass (rc=$rc)"
   targets_ratchet "$T/nope" >/dev/null 2>&1; rc=$?
   chk "$([ "$rc" = 2 ] && echo 0 || echo 1)" "ir targets ratchet self-test: no baseline is not a pass (rc=$rc)"
+
+  ## ── #2073 step 3: the census in slices (`--part`). ──
+  ## The slices partition the work: verify measures no backend and is the only slice that verifies;
+  ## targets measures all four; together they are `all`. An unknown slice is refused.
+  c=0
+  [ -z "$(census_part_bes verify)" ] || c=1
+  [ "$(census_part_bes targets)" = "$(census_part_bes all)" ] || c=1
+  [ "$(census_part_bes all)" = "x86_64 aarch64 riscv64 wasm" ] || c=1
+  ( PART=verify; census_verifies ) || c=1; ( PART=all; census_verifies ) || c=1
+  ( PART=targets; census_verifies ) && c=1
+  census_part_bes x86 > /dev/null && c=1
+  chk "$c" "ir census slices: verify verifies and measures no backend, targets measures all four and does not verify, together all"
 
   ## ── the builder's src/ and lib/ coverage: a floor per set, never silently lower. ──
   ## A planted census whose src/ builds 2 of 3 and lib/ 1 of 1.
@@ -1147,6 +1207,37 @@ if [ "$SELFTEST" = 1 ]; then
   grep -q '^tests: no @test source listed ' "$T/x86tnone/x86fn.bad" || c=1
   [ "$c" = 0 ] || cat "$T"/x86t*/x86fn.bad | sed 's/^/     bad: /'
   chk "$c" "x86 census self-test: a PLANTED missing test walk (job died, no completion marker, a listed source with no channel) and an empty test list are broken, by name; a finished one is clean"
+  ## #2087: the background job's exit comes from its `bg.rc`, never from `wait`. Each PLANTED job's
+  ## status is LOST: an inner subshell starts it and reaps it, so to the shell that reads it `wait`
+  ## answers 127, "not a child of this shell", for a job that ran to its end — as when bash drops a
+  ## reaped job's saved status. The census still reads its real exit: 0, 3, and `none` (killed by a
+  ## signal before it could write one, which x86_tests_check names). The stub replaces x86_bg_walks in
+  ## the subshell only.
+  bgw="$T/x86bgwait"; rm -rf "$bgw"; mkdir -p "$bgw"
+  for plant in ok:0 three:3 killed:none; do
+    ( W="$bgw/${plant%%:*}"
+      case "${plant%%:*}" in
+        ok) x86_bg_walks() { :; } ;;
+        three) x86_bg_walks() { return 3; } ;;
+        killed) x86_bg_walks() { kill -KILL "$BASHPID"; } ;;
+      esac
+      ( x86_bg_start; wait "$X86_BG" 2>/dev/null; echo "$X86_BG" > "$W/pid" ) 2>/dev/null
+      pid="$(cat "$W/pid")"
+      wait "$pid" 2>/dev/null; echo "$?" > "$W/second.wait"
+      x86_bg_wait "$W/x86" "$pid"; echo "$X86_BG_RC" > "$W/read.rc"
+      : > "$W/x86/walks.bad"; x86_tests_check "$W/x86" "$X86_BG_RC" )
+  done
+  c=0
+  for plant in ok:0 three:3 killed:none; do
+    d="$bgw/${plant%%:*}"
+    [ "$(cat "$d/second.wait" 2>/dev/null)" = 127 ] || c=1
+    [ "$(cat "$d/read.rc" 2>/dev/null)" = "${plant#*:}" ] || c=1
+  done
+  ! grep -q '^tests: the background walks' "$bgw/ok/x86/walks.bad" || c=1
+  grep -qx 'tests: the background walks exited rc=3' "$bgw/three/x86/walks.bad" || c=1
+  grep -qx 'tests: the background walks wrote no bg.rc; they did not run to their end' "$bgw/killed/x86/walks.bad" || c=1
+  [ "$c" = 0 ] || for d in "$bgw"/*; do echo "     bad: $(basename "$d") second wait $(cat "$d/second.wait" 2>/dev/null), read $(cat "$d/read.rc" 2>/dev/null)"; done
+  chk "$c" "x86 census self-test: a PLANTED lost wait status (wait answers 127) still reads the job's own bg.rc — 0 clean, 3 broken, none (killed) broken by name (#2087)"
   ## The corpus walks by exit code: 0 a walk (an absent channel is broken by x86_collect), 124 and a
   ## signal broken by name, any other exit a refusal held by the `refused` ceiling; a missing run broken.
   cw="$T/x86corpus"; rm -rf "$cw"; mkdir -p "$cw/x86"
@@ -1236,7 +1327,9 @@ fi
 case "$AL" in /*) ;; *) AL="$(cd "$(dirname "$AL")" && pwd)/$(basename "$AL")" ;; esac
 W="$(mktemp -d)"
 # The background walks (`x86_bg_start`) die with the census, with every descendant (`x86_kill_tree`).
-trap '[ -z "$X86_BG" ] || { x86_kill_tree "$X86_BG"; wait "$X86_BG" 2>/dev/null; }; rm -rf "$W"' EXIT
+# So do the lib/ and src/ walks (`MODULE_WALKS`, #2073).
+MODULE_WALKS=""
+trap '[ -z "$X86_BG" ] || { x86_kill_tree "$X86_BG"; wait "$X86_BG" 2>/dev/null; }; for p in $MODULE_WALKS; do x86_kill_tree "$p"; wait "$p" 2>/dev/null; done; rm -rf "$W"' EXIT
 
 # The verb must exist and prove itself before its numbers mean anything: a compiler without the
 # builder, or one whose verifier refuses nothing, would print a census of nothing.
@@ -1249,13 +1342,34 @@ if [ "$st_rc" != 0 ] || ! grep -q '^ir self-test: [0-9]* passed, 0 failed$' "$W/
 fi
 grep '^ir self-test: ' "$W/selftest"
 # #2013: the self-build and the test walk of the x86 emission census start now, beside the corpus passes.
-[ "$TARGETS" = 1 ] && x86_bg_start
+[ "$TARGETS" = 1 ] && census_measures x86_64 && x86_bg_start
+# Each phase's wall seconds, printed last as `ir census phases:` (#2073: what a part's time is made of).
+PHASES=""; ph_t0=$SECONDS
+phase() { PHASES="$PHASES $1=$((SECONDS - ph_t0))s"; ph_t0=$SECONDS; }
 
-# ---- corpus: one `alatyr ir <file>` per tracked program ----
 git ls-files 'test/*.al' | sort -u > "$W/corpus.list"
 ncorpus=$(wc -l < "$W/corpus.list" | tr -d ' ')
 [ "$ncorpus" -gt 0 ] || { echo "ir_census: no corpus sources" >&2; exit 2; }
 export AL W
+analyse_rc=0
+if census_verifies; then
+# ---- lib/ and src/: one raw-module walk each, in the background beside the corpus pass (#2073) ----
+# Each walk is ONE process over its whole set, so it uses one core. Run after the corpus pass, the src/
+# walk alone kept three of a gate runner's four cores idle for most of the slice. Each writes its own
+# exit to `<set>.rc` (through a rename, last) and its seconds to `<set>.secs`; `wait`'s status is not
+# read (#2087), and a walk that left no `<set>.rc` reads `missing`, which analyse fails.
+module_walk() {
+  local set="$1" t0=$SECONDS
+  xargs "$AL" ir --modules < "$W/$set.list" > "$W/$set.out" 2> "$W/$set.err"
+  echo "$?" > "$W/$set.rc.tmp" && mv "$W/$set.rc.tmp" "$W/$set.rc"
+  echo $((SECONDS - t0)) > "$W/$set.secs"
+}
+git ls-files 'lib/*.al' 'lib/**/*.al' | sort -u > "$W/lib.list"
+git ls-files 'src/*.al' 'src/**/*.al' | sort -u > "$W/src.list"
+module_walk src & MODULE_WALKS="$!"
+module_walk lib & MODULE_WALKS="$MODULE_WALKS $!"
+
+# ---- corpus: one `alatyr ir <file>` per tracked program ----
 one() {
   f="$1"
   key=$(printf '%s' "$f" | tr '/' '_')
@@ -1264,16 +1378,13 @@ one() {
 }
 export -f one
 xargs -P "$JOBS" -I{} bash -c 'one "$@"' _ {} < "$W/corpus.list"
+phase corpus-ir
+for p in $MODULE_WALKS; do wait "$p" 2>/dev/null; done
+MODULE_WALKS=""
+for set in lib src; do [ -f "$W/$set.rc" ] || echo missing > "$W/$set.rc"; done
+phase lib-src-wait
+PHASES="$PHASES (lib-walk=$(cat "$W/lib.secs" 2>/dev/null || echo '?')s src-walk=$(cat "$W/src.secs" 2>/dev/null || echo '?')s)"
 
-# ---- lib/ and src/: one raw-module walk each ----
-git ls-files 'lib/*.al' 'lib/**/*.al' | sort -u > "$W/lib.list"
-git ls-files 'src/*.al' 'src/**/*.al' | sort -u > "$W/src.list"
-xargs "$AL" ir --modules < "$W/lib.list" > "$W/lib.out" 2> "$W/lib.err"
-echo "$?" > "$W/lib.rc"
-xargs "$AL" ir --modules < "$W/src.list" > "$W/src.out" 2> "$W/src.err"
-echo "$?" > "$W/src.rc"
-
-analyse_rc=0
 analyse "$W" || analyse_rc=$?
 
 # ---- the builder's coverage of src/ and lib/, held (`--gate`) or written (`--ratchet-write`) ----
@@ -1287,14 +1398,15 @@ elif [ "$GATE" = 1 ]; then
     echo "*** ir src ratchet: FAIL — the builder's coverage of src/ or lib/ (above) ***"; analyse_rc=1
   fi
 fi
+fi
 
-# ---- per-backend coverage (`--targets`) ----
-if [ "$TARGETS" = 1 ]; then
+# ---- per-backend coverage (`--targets`): every backend of this part (`--part verify` has none) ----
+if [ "$TARGETS" = 1 ] && [ -n "$CENSUS_BES" ]; then
   # Before any count means anything: each selector must exist and write its marker, exactly once. A
   # renamed marker would silently read as "this backend selects nothing", and a marker written twice per
   # function would double the count. Both are checked here, in the source, not inferred from output.
   sel_ok=1
-  for be in x86_64 aarch64 riscv64 wasm; do
+  for be in $CENSUS_BES; do
     case "$be" in
       x86_64) sf="src/lower/isel.al" ;;
       wasm)   sf="src/wat/isel.al" ;;
@@ -1310,11 +1422,14 @@ if [ "$TARGETS" = 1 ]; then
     # #1993: what x86_64 still emits through `emit_fn`, from the x86_64 pass above plus the self-build
     # and the test walk.
     x86rc=0
-    x86_walks "$W/corpus.list" || x86rc=1
-    x86_collect "$W/x86"
-    x86_report "$W/x86"
-    cp "$W/x86/x86legacy.txt" "$W/x86legacy.txt"
-    [ -s "$W/x86/x86fn.bad" ] && x86rc=1
+    if census_measures x86_64; then
+      x86_walks "$W/corpus.list" || x86rc=1
+      phase x86-walks-wait
+      x86_collect "$W/x86"
+      x86_report "$W/x86"
+      cp "$W/x86/x86legacy.txt" "$W/x86legacy.txt"
+      [ -s "$W/x86/x86fn.bad" ] && x86rc=1
+    fi
     if [ "$RATCHET_WRITE" = 1 ]; then
       awk -F'\t' '{print $1"="$4}' "$W/targets.txt" > "$BASELINE" || exit 2
       echo "ir targets ratchet: WROTE $BASELINE ($(tr '\n' ' ' < "$BASELINE"))"
@@ -1323,7 +1438,7 @@ if [ "$TARGETS" = 1 ]; then
       echo "x86 legacy ratchet: WROTE $X86_BASELINE ($(tr '\n' ' ' < "$X86_BASELINE"))"
       exit 0
     fi
-    if [ "$GATE" = 1 ]; then
+    if [ "$GATE" = 1 ] && census_measures x86_64; then
       echo "x86 legacy gate: $(tr '\n' ' ' < "$W/x86legacy.txt")total=$(awk -F= '$1 != "refused" && $1 != "refused-expected" {s += $2} END {print s + 0}' "$W/x86legacy.txt")"
       if [ "$x86rc" != 0 ]; then
         echo "*** x86 legacy gate: FAIL — the emission census is incomplete (a broken walk, or the self-build, above) ***"
@@ -1350,4 +1465,5 @@ if [ "$TARGETS" = 1 ]; then
   fi
 fi
 
+echo "ir census phases (part $PART, --jobs $JOBS):$PHASES$( [ -f "$W/x86/self.secs" ] && printf ' x86-self-build=%ss (background)' "$(cat "$W/x86/self.secs")")"
 exit $analyse_rc

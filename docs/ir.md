@@ -1498,7 +1498,30 @@ substituting, beyond the signature:
   `alloc::with` either (`CInstSpell`). `ib_inst_spells` walks every statement and expression variant,
   so adding a new variant is a check error there.
 
-The remaining instances follow by measured share: aggregate type arguments, a body that spells `T`
+**Slice 3 (struct and enum type arguments).** Measured at `04b7cef7` over the corpus, 979 distinct
+instances were refused: 577 for a type argument (`CInstTArg`), 302 for a body that spells a type
+parameter (`CInstSpell`) and 88 for the signature (`CInstSig`). 353 of the 577 have only struct or enum
+names besides scalars as arguments; 89 have `str`, and 121 a type application, an array or a tuple.
+Slice 3 takes the first shape:
+
+- a written type argument may also be the bare name, possibly qualified, of a non-generic struct or
+  enum (`ib_targ_agg`). It is resolved from the module that wrote it (#1734), so a caller's struct
+  means the caller's declaration inside a generic of another module;
+- a parameter spelled exactly as such a type parameter arrives as the address of a caller-owned copy,
+  and such a result is returned in the result registers. These are the conventions of a plain
+  function's aggregate parameter and result (`ib_agg_param`, `ib_agg_ret`), and the legacy instances
+  of one type parameter use them too (measured: `id(S3)` returns in `%rax`, `%rdx`, `%rcx`). An IR-built
+  caller passes and receives them the same way (`ib_call_generic`, as `ib_call_decl`);
+- the x86 selector decides the result convention from the result's spelling. For an instance it reads
+  the declaration with that spelling replaced by the written argument (`ir::inst_result_decl`), at
+  the definition and at each call. An instance whose result would take legacy's hidden result pointer
+  (eight words or more) stays legacy, because legacy defines and calls every instance without one (#1324).
+
+Before this slice, `pick(A, B, a, b) -> B` at a two-word struct `B` returned word 0 only, in both the
+legacy callee and the legacy caller (#1585). The IR-built instance, called from an IR-built caller,
+returns both words; a caller the IR still refuses reads word 0 only, so #1585 stays open for it.
+
+The remaining instances follow by measured share: `str` and type applications as arguments, a body that spells `T`
 (it needs the spelling substituted, from sema's spelling records), and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR: slice 1 owes none, since the self-build's one scalar instance, `parser__node_ptr__u8`,
