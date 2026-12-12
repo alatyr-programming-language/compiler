@@ -317,7 +317,7 @@ The screening is where the safety lives, and all of it happens before anything i
 
 The merge queue does this screening and gating mechanically: after the §2 review, run
 `scripts/queue.sh --enqueue N=<the reviewed head sha>`, and the timer on omen composes, gates, bisects and publishes (#1127;
-the rules are in the script's header), with the PHASE 6c baseline commit (§4) when the gate moved the xbackend baseline; a follow of the IR floors and x86 legacy ceilings alone rides in the next merge the queue composes instead (#2074, §4). Only the integrator enqueues. A batch built by hand instead
+the rules are in the script's header), with no follow commit: the baselines a green gate moves (the xbackend line, the IR floors, the x86 legacy ceilings) ride in the next merge the queue composes (#2074, #2079, §4). Only the integrator enqueues. A batch built by hand instead
 uses the manual merge above and the §4 gate, and keeps the push its own leased statement.
 
 Three boundaries bound this, and each of them was measured rather than imagined:
@@ -669,36 +669,46 @@ the one `x86 legacy gate: every set at or below its legacy ceiling (…)` line, 
 says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
 raises a number, or that touches any line but those three, so a ceiling goes up only in a reviewed PR.
 
-**In the queue, the follow rides in the next merge** (#2074, #2079). The queue publishes the gate's
-lines as `refs/queue/pending-follow` on origin (a parentless commit, `queue: pending follow of <gated
-sha>`), then pushes the gated object with no follow commit, and records the lines as the pending
-follow (`target/queue/pending-follow/` on omen; `queue.sh --status` shows it). The next merge it
-composes onto that object, the first member's, is rebuilt by the base's `land.sh --follow-into-merge`:
-the same parents and message, the same `fl_follow_text` arithmetic on the first parent's files (and
-`xb_follow_baseline_text` on its xbackend baseline), and a
-`Baselines-follow: <gated sha> (…)` section quoting the gate's lines.
-`follow_merge_ok` (land.sh) and `queue_follow_merge_ok` (queue.sh) refuse a merge whose baseline files
-differ from that by one unit, that moves another baseline file, whose first parent is not the gated
-object, or whose member changes a baseline file; then that merge is gated, and the pushed tip is
-exactly the gated object. The provenance walk (below) asks `follow_merge_ok` of every merge carrying
-the section. Until then every gate whose base (`git merge-base origin/main HEAD`) is the gated object
-— the queue's, a lane's, the GitHub runner's — reads the committed baselines plus that ref:
-`scripts/pending_follow.sh --resolve` (full.sh, before any stage) prints `pending follow applied:
-<sha>|none` and hands the IR and xbackend ratchets the moved files, computed by land.sh's own follow
-arithmetic. It applies nothing on another base, nor on a tree whose files already differ from the
-gated object's (the carrying merge itself); a ref that does not read refuses the gate as infra. So
-the lag neither loosens a floor for any gate nor turns the xbackend ratchet red (#1309), and an
-xbackend move is deferred like the floors. When the ref cannot be pushed, the queue publishes the
-follow commit instead. A follow is **never dropped**: a ceiling left looser than
-`main` measures lets a landing regress by up to the slack and still pass (#2070 criterion 5). When
-the next merge cannot carry it — `main` moved past the gated object, a solo landing (land.sh gates
-`main` as it stands), land.sh or the queue refused the carrying merge, or land.sh could not run — the
-queue publishes the old follow commit at once and composes the batch again on it. On a moved `main`
-it applies each `<key>=A` still in `main`'s file; a key a later commit set is that commit's. A follow
-that cannot be published stays recorded and ends the pass; a human looks at queue.log. With nothing
-queued for 24 h (`ALATYR_QUEUE_FOLLOW_IDLE`), the queue publishes the old follow commit too. Before a
-hand landing, publish a pending follow (`queue.sh --status` names it) the same way, with
-`land.sh --baselines-follow <main> target/queue/pending-follow/lines <PR>...` on omen; the hand
+**In the queue, the follow rides in the next merge** (#2074, #2079). The queue pushes the gated
+object with no follow commit and records the gate's lines as the pending follow
+(`target/queue/pending-follow/` in the queue's worktree on omen; `queue.sh --status` shows it). The
+next merge it composes onto that object, the first member's, is rebuilt by the base's
+`land.sh --follow-into-merge`: the same parents and message, the same `fl_follow_text` arithmetic on
+the first parent's files and `xb_follow_baseline_text` on its xbackend baseline, and a
+`Baselines-follow: <gated sha> (…)` section quoting the gate's lines. `follow_merge_ok` (land.sh) and
+`queue_follow_merge_ok` (queue.sh) refuse a merge whose baseline files differ from that by one unit,
+that moves another baseline file, whose first parent is not the gated object, or whose member changes
+a baseline file; then that merge is gated, and the pushed tip is exactly the gated object. The
+provenance walk (below) asks `follow_merge_ok` of every merge carrying the section.
+
+**What a gate reads meanwhile** (#2079). A gate's line comes only from protected, reproducible
+sources: the tree under test, and origin/main's history as the checkout has it. Nothing the queue
+publishes besides main is read, and `refs/queue/*` never is. The xbackend stage runs
+`scripts/pending_follow.sh --resolve` and prints the base, the numbers and their source. A tree that
+moves its own line (the queue's carrying merge) is held to it. A tree on an older base is held to the
+line of the merge on origin/main that carried that base's follow (`land.sh --follow-merge-ok`; a
+carrier that does not check turns the stage red). In the window before the carrying merge lands, the
+committed line holds. A ratchet red that holds again with `--base <gated>^1`, the view the gated
+object's own gate had, is printed as `xbackend window: … class baseline`: only the lag, and the
+lane re-gates after the carrying merge. Any other red is the PR's. The IR floors and x86 legacy
+ceilings are never read this way: lagging, they are only looser, and the queue's gate reads them from
+the carrying merge.
+
+A follow is **never dropped and never zeroed**: a ceiling left looser than `main` measures lets a
+landing regress by up to the slack and still pass (#2070 criterion 5). When the next merge cannot
+carry it — `main` moved past the gated object, a solo landing (land.sh gates `main` as it stands),
+land.sh or the queue refused the carrying merge, or land.sh could not run — the queue publishes the
+old follow commit at once and composes the batch again on it. On a moved `main` it applies each
+`<key>=A` still in `main`'s file; a key a later commit set is that commit's. An xbackend move is
+relative, so when a commit after the gated object changed the xbackend line the queue **hands over**:
+it keeps the record, publishes nothing, and ends each pass with `HAND OVER` in queue.log. The
+integrator publishes the follow by hand, or removes the record when `main` already carries it. A
+follow that cannot be published stays recorded and ends the pass; a human looks at queue.log. With
+nothing queued for 24 h (`ALATYR_QUEUE_FOLLOW_IDLE`), the queue publishes the old follow commit too.
+**A hand landing refuses while a follow is pending** (`land_pending_follow_check`, PHASE 0: any
+worktree of the repository holding `target/queue/pending-follow/gated`). Enqueue the PR instead, or
+publish the follow first with `land.sh --baselines-follow <main> <queue
+worktree>/target/queue/pending-follow/lines <PR>...` on omen and remove that record. The hand
 landing's own PHASE 6c commit follows as before.
 
 When the gate ran on `.github/workflows/gate.yml` rather than locally, do PHASE 6a by hand on the

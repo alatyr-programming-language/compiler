@@ -1,81 +1,156 @@
 #!/usr/bin/env bash
-# scripts/pending_follow.sh — the merge queue's pending baselines follow, as a gate reads it (#2079).
+# scripts/pending_follow.sh — the deferred xbackend follow, as a gate reads it from history (#2079).
 #
-# Why this exists. A landing moves the baselines its gate measured past: the xbackend line by the
-# coverage it added (#1383, #1526), the IR floors it grew (#1957), the x86 legacy ceilings it lowered
-# (#2044). Since #2074 the queue pushes the gated object ALONE and the next merge it composes onto
-# that object carries the follow inside the merge commit (scripts/land.sh `--follow-into-merge`).
-# Until that merge lands, main's committed baselines lag by one follow. For the floors that is slack;
-# for the xbackend baseline it is a red gate: every gate on main counts the landed coverage as
-# existing paths and finds the line GREW past a baseline that never saw it (#1309). So the queue
-# publishes the pending follow on origin, refs/queue/pending-follow, and every gate whose BASE is the
-# gated object reads its baselines moved by exactly that follow, with the arithmetic the follow
-# commit and the carrying merge use (land.sh fm_follow_texts: xb_follow_baseline_text,
-# fl_follow_text). The gate's own numbers are then judged against the line main will hold once the
-# follow lands, never a looser one: the moves are the gated object's measured moves, nothing else.
+# Why this exists. A landing moves the xbackend baseline by the coverage its gate admitted beside the
+# line (new-paths/new-rows, x86fix rows; #1383, #1526). Since #2074/#2079 the merge queue pushes the
+# gated object G ALONE and the next merge it composes onto G carries that move inside the merge commit
+# (`Baselines-follow: <G>`, scripts/land.sh --follow-into-merge, checked by land.sh follow_merge_ok).
+# Until then main's committed xbackend baseline lags G's measurement, and a gate whose base is G counts
+# G's admitted coverage as existing paths: its ratchet goes red although the change under test added
+# nothing (#1309).
 #
-# What counts as the gate's base: `git merge-base <remote>/main HEAD` (else `main`), the order
-# scripts/xbackend_diff.sh resolves its own --base in. A follow of any other object is not applied:
-# a tree on an older main never contained the landing, one on a newer main contains its follow.
-# A tree that already moves a file the follow moves (the carrying merge itself, a stack composed on
-# it) is not applied twice.
+# The rule (the integrator's, #2099 review): a gate's verdict depends only on PROTECTED, reproducible
+# sources — the tree under test and origin/main's history. Never on a ref any pusher can force
+# (refs/queue/* has no ruleset), and never on anything fetched while the gate runs. So:
+#
+#   1. The tree under test carries its own line (its baseline differs from its base's: the queue's
+#      carrying merge, a stack on it, a re-measurement): nothing is applied. The numbers are printed,
+#      and the carrying merge named when there is one.
+#   2. Else, origin/main's history carries the follow of the base B: the commit on its first-parent
+#      chain whose first parent is B is either a merge with a `Baselines-follow: <B>` section that
+#      land.sh follow_merge_ok accepts, or the old follow commit on B (`chore(gates): baselines follow
+#      the landing of …`, touching only baseline files). Its xbackend baseline is the line this gate is
+#      held to — the line main has held since. A carrier that does not check REFUSES (rc 1): history
+#      itself is broken, and the gate must not guess.
+#   3. Else nothing in history carries a follow of B (the window between G landing and the merge that
+#      carries it, or a base with nothing to follow): nothing is applied, the committed line holds, and
+#      B is recorded as a WINDOW base. Should the ratchet then go red, `--window` asks the one question
+#      that tells the lag from a fault: does the same measurement hold with `--base B^1` — the view
+#      B's own gate had, which admitted B's coverage beside the line? Yes: the red is only B's move not
+#      yet in history, class `baseline` (a re-gate after the carrying merge lands answers green). No:
+#      the red is the tree's own, class `pr`. Only a classification: nothing is applied, the stage stays
+#      red. Its one blind spot is a change that worsens a fixture B itself added; the queue's gate, on
+#      the carrying merge, judges that exactly.
+#
+# The ref and origin/main as read: `origin/main` as it is in this checkout (ALATYR_PENDING_FOLLOW_MAIN
+# overrides), never fetched here, and its sha is printed, so the verdict is re-derivable from the log.
+# One consumer: only the xbackend stage (part `corpus`) reads the line, so the parts of a parts run
+# cannot disagree on it. The IR floors and x86 legacy ceilings are not read here: lagging, they are
+# only looser, and the queue's gate reads them from the carrying merge itself (#2074).
 #
 # Usage:
 #   scripts/pending_follow.sh --resolve <dir>
-#       Prints exactly one line, `pending follow applied: <gated sha>` (the moved baselines are then
-#       under <dir>/scripts/, for the ratchets to read) or `pending follow applied: none (<why>)`.
-#       Exit 0 either way. Exit 1 when the published follow does not read as one (the gate REFUSES
-#       before any stage: the queue published it, so it is infrastructure, never the PR's fault, and
-#       it is never taken for "none"). Exit 2 on bad usage.
-#       ALATYR_PENDING_FOLLOW_REMOTE (default origin) names the remote. A remote that cannot be read
-#       applies nothing and says so: the committed baselines, the strict reading.
+#       Prints `pending follow: base <B> …`, a numbers line when a line differs from B's, and exactly
+#       one `pending follow applied: <carrier sha> (…)` or `pending follow applied: none (…)`. When
+#       applied, the line is at <dir>/scripts/xbackend_diff.baseline; for a window base <dir>/window
+#       holds B. Exit 0 either way; 1 when a carrier on origin/main does not check (refuse).
+#   scripts/pending_follow.sh --window <dir> <manifest> <baseline> <log>
+#       After a red ratchet: 0 and one `xbackend window:` line saying class baseline when <dir> marks a
+#       window base and the ratchet holds with --base <B^1>; 1 (and the line saying why) otherwise.
+#       ALATYR_PENDING_FOLLOW_XB overrides the xbackend_diff command (the self-test's probe).
 #   scripts/pending_follow.sh --self-test
-#       planted repositories with a bare origin: a follow on the base is applied, one on another
-#       object is ignored, a malformed one refuses, no ref is none, a tree that carries it is none.
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REF=refs/queue/pending-follow
+XB=scripts/xbackend_diff.baseline
+PF_FILES="$XB scripts/ir_census.src.baseline scripts/ir_census.targets.baseline scripts/ir_census.x86legacy.baseline"
+PF_FOLLOW_SUBJECT='chore(gates): baselines follow the landing of '
 
-## pf_resolve DIR -> the one `pending follow applied:` line; 0, or 1 (refused: the reasons printed)
-pf_resolve() {
-  local dir="$1" remote="${ALATYR_PENDING_FOLLOW_REMOTE:-origin}" base ls rc sha out
-  rm -rf "$dir" "$dir.msg"
-  base="$(git -C "$ROOT" merge-base "$remote/main" HEAD 2>/dev/null || git -C "$ROOT" merge-base main HEAD 2>/dev/null)"
-  ls="$(git -C "$ROOT" ls-remote --exit-code "$remote" "$REF" 2>/dev/null)"; rc=$?
-  if [ "$rc" = 2 ]; then echo "pending follow applied: none (no $REF on $remote)"; return 0; fi
-  if [ "$rc" != 0 ]; then
-    echo "pending follow applied: none ($remote could not be read, rc=$rc: the committed baselines hold, the strict reading)"
-    return 0
+pf_nums() { awk -F= '$1 == "paths" { p = $2 } $1 == "rows" { r = $2 } END { print (p == "" ? "?" : p) " " (r == "" ? "?" : r) }'; }
+## pf_move FROM-TEXT TO-TEXT SOURCE -> `  scripts/xbackend_diff.baseline: paths A -> A', rows R -> R' (SOURCE)`
+pf_move() {
+  local a b
+  read -r a1 a2 <<< "$(printf '%s\n' "$1" | pf_nums)"; read -r b1 b2 <<< "$(printf '%s\n' "$2" | pf_nums)"
+  echo "  $XB: paths $a1 -> $b1, rows $a2 -> $b2 ($3)"
+}
+## pf_child B TIP -> the commit on TIP's first-parent chain whose first parent is B; 1 none
+pf_child() {
+  local c
+  c="$(git -C "$ROOT" rev-list --first-parent --reverse "$1..$2" 2>/dev/null | head -n 1)"
+  [ -n "$c" ] && [ "$(git -C "$ROOT" rev-parse -q --verify "$c^1" 2>/dev/null)" = "$1" ] && echo "$c"
+}
+## pf_carrier C B -> 0 C carries B's follow (prints merge|commit), 3 it carries none, 1 it claims one that
+## does not check (the reasons printed)
+pf_carrier() {
+  local c="$1" b="$2" np out rc f
+  np="$(git -C "$ROOT" rev-list --parents -n 1 "$c" | wc -w | tr -d ' ')"
+  if git -C "$ROOT" log -1 --format=%B "$c" | grep -q "^Baselines-follow: $b\( \|$\)"; then
+    out="$(cd "$ROOT" && bash scripts/land.sh --follow-merge-ok "$c" 2>&1)"; rc=$?
+    [ "$rc" = 0 ] && { echo merge; return 0; }
+    printf '%s\n' "$out" | sed 's/^/  /'
+    echo "  REFUSE: $c on origin/main carries a follow of $b that land.sh follow_merge_ok does not accept (rc=$rc)"
+    return 1
   fi
-  sha="$(printf '%s\n' "$ls" | awk -v r="$REF" '$2 == r { print $1 }')"
-  case "$sha" in *[!0-9a-f]*|'') echo "  REFUSE: $remote answered no object for $REF"; return 1 ;; esac
-  [ "${#sha}" = 40 ] || { echo "  REFUSE: $remote answered '$sha' for $REF, not a full sha"; return 1; }
+  [ "$np" = 2 ] || return 3   # the old follow commit has exactly one parent, the base
+  case "$(git -C "$ROOT" log -1 --format=%s "$c")" in "$PF_FOLLOW_SUBJECT"*) ;; *) return 3 ;; esac
+  for f in $(git -C "$ROOT" diff --name-only "$b" "$c"); do
+    case " $PF_FILES " in *" $f "*) ;; *)
+      echo "  REFUSE: $c on origin/main is titled a baselines follow of $b but changes $f"; return 1 ;;
+    esac
+  done
+  echo commit
+}
+
+pf_resolve() { # dir -> 0, 1 refuse
+  local dir="$1" ref="${ALATYR_PENDING_FOLLOW_MAIN:-origin/main}" tip base c kind rc tree btxt ctxt
+  rm -rf "$dir"; mkdir -p "$dir" || { echo "  REFUSE: could not make $dir"; return 1; }
+  tip="$(git -C "$ROOT" rev-parse -q --verify "$ref^{commit}" 2>/dev/null)"
+  if [ -z "$tip" ]; then
+    echo "pending follow applied: none ($ref does not resolve here: the committed line holds)"; return 0
+  fi
+  base="$(git -C "$ROOT" merge-base "$tip" HEAD 2>/dev/null)"
   if [ -z "$base" ]; then
-    echo "pending follow applied: none (this tree has no merge base with $remote/main: nothing is its base)"; return 0
+    echo "pending follow applied: none (HEAD has no merge base with $ref $tip: the committed line holds)"; return 0
   fi
-  if ! git -C "$ROOT" fetch --quiet --no-tags "$remote" "+$REF:$REF" 2>/dev/null; then
-    echo "pending follow applied: none ($REF could not be fetched from $remote: the committed baselines hold, the strict reading)"
+  echo "pending follow: base $base (merge-base of HEAD $(git -C "$ROOT" rev-parse HEAD) and $ref $tip)"
+  btxt="$(git -C "$ROOT" show "$base:$XB" 2>/dev/null)"
+  ## 1. The tree carries its own line.
+  if [ "$(git -C "$ROOT" hash-object "$ROOT/$XB" 2>/dev/null)" != "$(git -C "$ROOT" rev-parse -q --verify "$base:$XB" 2>/dev/null)" ]; then
+    tree="this tree moves it itself"
+    c="$(pf_child "$base" HEAD)" && git -C "$ROOT" log -1 --format=%B "$c" | grep -q "^Baselines-follow: $base\( \|$\)" &&
+      tree="carried in this tree by $c"
+    pf_move "$btxt" "$(cat "$ROOT/$XB")" "$tree"
+    echo "pending follow applied: none (this tree carries its own xbackend line: $tree)"; return 0
+  fi
+  ## 2. origin/main's history carries the follow of the base.
+  if c="$(pf_child "$base" "$tip")"; then
+    kind="$(pf_carrier "$c" "$base")"; rc=$?
+    [ "$rc" = 1 ] && { printf '%s\n' "$kind"; rm -rf "$dir"; return 1; }
+    if [ "$rc" = 0 ]; then
+      ctxt="$(git -C "$ROOT" show "$c:$XB" 2>/dev/null)"
+      if [ "$ctxt" != "$btxt" ]; then
+        mkdir -p "$dir/scripts" && printf '%s\n' "$ctxt" > "$dir/$XB" || { echo "  REFUSE: could not write $dir/$XB"; return 1; }
+        pf_move "$btxt" "$ctxt" "from $c:$XB, the follow $kind of $base on $ref"
+        echo "pending follow applied: $c (the follow of $base, carried on $ref by the $kind $c)"; return 0
+      fi
+      echo "pending follow applied: none ($c on $ref carries the follow of $base, and it moves no xbackend line)"; return 0
+    fi
+  fi
+  ## 3. Nothing in history carries it: a window base.
+  printf '%s\n' "$base" > "$dir/window"
+  if [ "$base" = "$tip" ]; then
+    echo "pending follow applied: none (nothing on $ref carries a follow of its tip $base yet: the committed line holds)"
+  else
+    echo "pending follow applied: none (no commit on $ref carries a follow of $base: the committed line holds)"
+  fi
+}
+
+pf_window() { # dir manifest baseline log -> 0 class baseline, 1 not
+  local dir="$1" b p rc
+  [ -s "$dir/window" ] || { echo "xbackend window: none (the base's follow is in this tree or in history): the red is this tree's"; return 1; }
+  b="$(cat "$dir/window")"
+  p="$(git -C "$ROOT" rev-parse -q --verify "$b^1" 2>/dev/null)" ||
+    { echo "xbackend window: $b has no first parent to hold the measurement against: the red is this tree's"; return 1; }
+  ${ALATYR_PENDING_FOLLOW_XB:-bash "$ROOT/scripts/xbackend_diff.sh"} --ratchet --base "$p" --baseline "$3" "$2" > "$4" 2>&1; rc=$?
+  if [ "$rc" = 0 ]; then
+    echo "xbackend window: the ratchet holds with --base $p (the view $b's own gate had): the red is only $b's own move, not on origin/main yet — class baseline (#2079)"
     return 0
   fi
-  [ "$(git -C "$ROOT" rev-parse -q --verify "$REF" 2>/dev/null)" = "$sha" ] &&
-    [ "$(git -C "$ROOT" cat-file -t "$sha" 2>/dev/null)" = commit ] ||
-    { echo "  REFUSE: $REF on $remote is not the commit $sha it named"; return 1; }
-  mkdir -p "$(dirname "$dir")" && git -C "$ROOT" log -1 --format=%B "$sha" > "$dir.msg" ||
-    { echo "  REFUSE: could not read the message of $sha"; return 1; }
-  out="$(bash "$ROOT/scripts/land.sh" --pending-baselines "$dir.msg" "$base" "$dir" 2>&1)"; rc=$?
-  case "$rc" in
-    0) printf '%s\n' "$out" | grep -v '^pending-baselines: ' | sed 's/^/  /'
-       printf '  %s\n' "$(printf '%s\n' "$out" | grep '^pending-baselines: applied ' | sed 's/^pending-baselines: //')"
-       echo "pending follow applied: $(git -C "$ROOT" log -1 --format=%s "$sha" | sed 's/^queue: pending follow of //')" ;;
-    4) echo "pending follow applied: none ($(printf '%s\n' "$out" | sed -n 's/^pending-baselines: none — //p' | head -n 1))" ;;
-    *) printf '%s\n' "$out" | sed 's/^/  /'
-       echo "  REFUSE: the pending follow $sha on $remote does not read (land.sh --pending-baselines rc=$rc)"
-       rm -rf "$dir"; return 1 ;;
-  esac
+  echo "xbackend window: the ratchet is red with --base $p too (rc=$rc, $4): the red is this tree's"
+  return 1
 }
 
 pf_self_test() {
-  local t n=0 bad="" here="$PWD" g l out rc held xb
+  local t n=0 bad="" here="$PWD" b0 g m fc lane out rc held xb fake
   t="$(mktemp -d)" || return 1
   ck() { n=$((n + 1)); [ "$2" = 0 ] || bad="$bad $1"; }
   export GIT_AUTHOR_NAME=pf GIT_AUTHOR_EMAIL=pf@example.invalid GIT_COMMITTER_NAME=pf GIT_COMMITTER_EMAIL=pf@example.invalid
@@ -83,69 +158,96 @@ pf_self_test() {
     'ir targets gate: all four backends lower from the shared IR, at or above the baseline' \
     'x86 legacy gate: every set at or below its legacy ceiling (src=1772 lib=962 corpus=2278 refused=921)')"
   xb='xbackend diff: paths=906 rows=2487 sources=2383 hw-defined=8 raw-escape=0 target-na=6 quiet=0 attributed=0 unexplained=0 new-paths=1 new-rows=3 x86fix-paths=0 x86fix-rows=0'
-  ## The landing gated G and deferred this follow: one xbackend path and a src floor.
-  pfmsg() { # gated -> the message the queue publishes
-    printf 'queue: pending follow of %s\n\nBaselines-follow: %s (the landing of #7, #2074)\n' "$1" "$1"
-    { printf '%s\n' "$held"; echo "$xb"; echo 'ir src ratchet: NOTE — src/ GREW its builder coverage 4022 -> 4030; raise the floor when landing.'; } | sed 's/^/  /'
-  }
-  pfpub() { # message-file -> pushes it as the ref, a parentless commit on the empty tree
-    git -C "$t/w" push -q -f origin "$(git -C "$t/w" commit-tree "$(git -C "$t/w" hash-object -w -t tree /dev/null)" < "$1"):$REF"
-  }
   ( set -e
-    git init -q --bare "$t/origin.git"
     git init -q "$t/w"; cd "$t/w"
     mkdir -p scripts
     cp "$ROOT/scripts/land.sh" "$ROOT/scripts/attribution.sh" "$ROOT/scripts/pending_follow.sh" scripts/
     printf 'paths=906\nrows=2487\nhw-defined=8\nraw-escape=0\ntarget-na=6\nunexplained=0\n' > scripts/xbackend_diff.baseline
-    printf 'src=4022\n## lib-coverage-ok: #1084 — planted: an ack the follow keeps.\nlib=218\n' > scripts/ir_census.src.baseline
+    printf 'src=4022\nlib=218\n' > scripts/ir_census.src.baseline
     printf 'x86_64=4644\naarch64=2663\nriscv64=2663\nwasm=2094\n' > scripts/ir_census.targets.baseline
     printf '# planted prose.\nsrc=1772\nlib=962\ncorpus=2278\nrefused=921\n' > scripts/ir_census.x86legacy.baseline
-    git add -A; git commit -q -m 'chore: base'; git branch -M main
-    git remote add origin "$t/origin.git"; git push -q origin main; git fetch -q origin
-    git switch -q -c lane; echo x > other; git add other; git commit -q -m 'feat: a lane on the gated object'
-  ) || { rm -rf "$t"; echo "pending_follow self-test: could not build the planted repository" >&2; return 1; }
+    git add -A; git commit -q -m 'chore: base'; git branch -M main; git tag b0
+    git switch -q -c m7; echo a > a.al; git add a.al; git commit -q -m 'feat: member 7'
+    git switch -q main; git merge -q --no-ff -m 'merge #7: planted' m7; git tag g   # G: gated, its move deferred
+    git switch -q -c m8 b0; echo b > b.al; git add b.al; git commit -q -m 'feat: member 8'
+    git switch -q --detach g; git merge -q --no-ff -m 'merge #8: planted' m8; git tag m0
+    git switch -q -c lane g; echo x > lane.txt; git add lane.txt; git commit -q -m 'feat: a lane on G'
+  ) >/dev/null 2>&1 || { rm -rf "$t"; echo "pending_follow self-test: could not build the planted repository" >&2; return 1; }
   cd "$t/w" || return 1
-  g="$(git rev-parse main)"; l="$(git rev-parse lane)"
-  r() { out="$(bash scripts/pending_follow.sh --resolve "$t/w/target/pf")"; rc=$?; }
-  # No ref on origin: none, and nothing written.
-  r; [ "$rc" = 0 ] && [ "$out" = "pending follow applied: none (no $REF on origin)" ] && [ ! -e "$t/w/target/pf" ]
-  ck "no-ref-was-not-none($out)" $?
-  # A follow on the gate's base: applied, by exactly its lines, every other line and ack kept.
-  pfmsg "$g" > "$t/m-g"; pfpub "$t/m-g"
-  r; [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | grep -c '^pending follow applied: ')" = 1 ] &&
-    [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $g" ] &&
-    [ "$(tr '\n' ' ' < target/pf/scripts/xbackend_diff.baseline)" = 'paths=907 rows=2490 hw-defined=8 raw-escape=0 target-na=6 unexplained=0 ' ] &&
-    [ "$(tr '\n' ' ' < target/pf/scripts/ir_census.src.baseline)" = 'src=4030 ## lib-coverage-ok: #1084 — planted: an ack the follow keeps. lib=218 ' ] &&
-    [ ! -e target/pf/scripts/ir_census.targets.baseline ] && [ ! -e target/pf/scripts/ir_census.x86legacy.baseline ]
-  ck "follow-on-the-base-was-not-applied($out)" $?
-  # A follow of another object (here the lane's own head, which is no gate's base): ignored.
-  pfmsg "$l" > "$t/m-l"; pfpub "$t/m-l"
-  r; [ "$rc" = 0 ] && [ "${out#pending follow applied: none (it is the follow of $l}" != "$out" ] && [ ! -e target/pf ]
-  ck "follow-on-another-object-was-not-ignored($out)" $?
-  # Malformed: no section, or a line that does not read. Refused, never read as none.
-  printf 'queue: pending follow of %s\n\nno section here\n' "$g" > "$t/m-bad"; pfpub "$t/m-bad"
-  r; [ "$rc" = 1 ] && ! printf '%s\n' "$out" | grep -q '^pending follow applied: ' && [ ! -e target/pf ]
-  ck "malformed-follow-did-not-refuse($out)" $?
-  sed 's/new-rows=3 /new-rows=x /' "$t/m-g" > "$t/m-bad2"; pfpub "$t/m-bad2"
-  r; [ "$rc" = 1 ] && ! printf '%s\n' "$out" | grep -q '^pending follow applied: '
-  ck "follow-with-an-unreadable-xbackend-line-did-not-refuse($out)" $?
-  # A tree that carries the follow already (the next merge, a stack on it): not applied twice.
-  pfpub "$t/m-g"
-  printf 'paths=907\nrows=2490\nhw-defined=8\nraw-escape=0\ntarget-na=6\nunexplained=0\n' > scripts/xbackend_diff.baseline
-  r; [ "$rc" = 0 ] && [ "${out#pending follow applied: none (this tree}" != "$out" ] && [ ! -e target/pf ]
-  ck "follow-applied-twice-on-a-tree-that-carries-it($out)" $?
-  git checkout -q -- scripts/xbackend_diff.baseline
-  cd "$here"; rm -rf "$t"; unset -f ck pfmsg pfpub r
+  b0="$(git rev-parse b0)"; g="$(git rev-parse g)"; lane="$(git rev-parse lane)"
+  { printf '%s\n' "$held"; echo "$xb"; } > "$t/lines"
+  ## The carrying merge exactly as the queue builds it: land.sh --follow-into-merge on G.
+  m="$(bash scripts/land.sh --follow-into-merge "$(git rev-parse m0)" "$t/lines" "$g" 8 2>/dev/null |
+       sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+1 rows+3 floors+0$/\1/p')"
+  r() { out="$(bash scripts/pending_follow.sh --resolve "$t/pf")"; rc=$?; }
+  main_at() { git update-ref refs/remotes/origin/main "$1"; }
+  # 1. Window: origin/main is G, nothing carries G's follow. A forged ref with a looser line is never read.
+  git update-ref refs/queue/pending-follow "$(printf 'queue: pending follow of %s\n\nBaselines-follow: %s (forged)\n  %s\n' "$g" "$g" \
+    "${xb/new-paths=1 new-rows=3/new-paths=50 new-rows=90}" | git commit-tree "$(git hash-object -w -t tree /dev/null)")"
+  main_at "$g"; r
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (nothing on origin/main carries a follow of its tip $g yet: the committed line holds)" ] &&
+    [ "$(cat "$t/pf/window")" = "$g" ] && [ ! -e "$t/pf/$XB" ]
+  ck "window-base-not-marked-or-a-forged-ref-was-read($out)" $?
+  # 2. An older base: origin/main went on to the carrying merge. Its line is applied, numbers and source printed.
+  [ -n "$m" ] && main_at "$m" && r
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $m (the follow of $g, carried on origin/main by the merge $m)" ] &&
+    printf '%s\n' "$out" | grep -qxF "  $XB: paths 906 -> 907, rows 2487 -> 2490 (from $m:$XB, the follow merge of $g on origin/main)" &&
+    [ "$(head -n 2 "$t/pf/$XB" | tr '\n' ' ')" = 'paths=907 rows=2490 ' ] && [ ! -e "$t/pf/window" ]
+  ck "older-base-did-not-read-the-carrying-merge-from-history($out)" $?
+  # 3. A carrier on origin/main that does not check (its line one path looser than the quoted move): refused.
+  fake="$(git commit-tree "$(git ls-tree "$m" | sed "s/$(git rev-parse "$m:scripts")/$(
+      { git ls-tree "$m:scripts" | grep -v xbackend_diff.baseline
+        printf '100644 blob %s\txbackend_diff.baseline\n' "$(git show "$m:$XB" | sed 's/^paths=907$/paths=908/' | git hash-object -w --stdin)"; } | git mktree)/" | git mktree)" \
+      -p "$g" -p "$(git rev-parse m8)" -m "$(git log -1 --format=%B "$m")")"
+  main_at "$fake"; r
+  [ "$rc" = 1 ] && ! printf '%s\n' "$out" | grep -q '^pending follow applied: ' && [ ! -e "$t/pf/$XB" ]
+  ck "carrier-that-does-not-check-was-applied($out)" $?
+  # 4. The old follow commit on G (idle fallback, a refused merge): applied the same way.
+  git switch -q --detach g
+  sed -i.b 's/^paths=906$/paths=907/; s/^rows=2487$/rows=2490/' scripts/xbackend_diff.baseline && rm -f scripts/xbackend_diff.baseline.b
+  git commit -q -am 'chore(gates): baselines follow the landing of #7' -m body; fc="$(git rev-parse HEAD)"
+  git switch -q lane; main_at "$fc"; r
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $fc (the follow of $g, carried on origin/main by the commit $fc)" ] &&
+    [ "$(head -n 2 "$t/pf/$XB" | tr '\n' ' ')" = 'paths=907 rows=2490 ' ]
+  ck "old-follow-commit-on-the-base-was-not-applied($out)" $?
+  # 5. A first-parent child of the base that carries nothing: none, and a window base.
+  main_at "$(git rev-parse m0)"; r
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (no commit on origin/main carries a follow of $g: the committed line holds)" ] &&
+    [ ! -e "$t/pf/$XB" ] && [ "$(cat "$t/pf/window")" = "$g" ]
+  ck "child-that-carries-nothing-applied-something($out)" $?
+  # 6. The tree under test carries the follow (the queue's carrying merge, gated on origin/main = G).
+  git switch -q --detach "$m"; main_at "$g"; r
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (this tree carries its own xbackend line: carried in this tree by $m)" ] &&
+    printf '%s\n' "$out" | grep -qxF "  $XB: paths 906 -> 907, rows 2487 -> 2490 (carried in this tree by $m)" &&
+    [ ! -e "$t/pf/$XB" ] && [ ! -e "$t/pf/window" ]
+  ck "tree-that-carries-its-line-was-applied-again-or-unnamed($out)" $?
+  # 7–9. The window classification: it asks the ratchet with --base G^1, and only for a window base.
+  git switch -q lane; main_at "$g"; r
+  printf '#!/usr/bin/env bash\n[ "$2" = "--base" ] && [ "$3" = "%s" ]\n' "$b0" > "$t/xb-holds-on-b0"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$t/xb-red"
+  out="$(ALATYR_PENDING_FOLLOW_XB="bash $t/xb-holds-on-b0" bash scripts/pending_follow.sh --window "$t/pf" mf bl "$t/wl")"; rc=$?
+  [ "$rc" = 0 ] && [ "${out#xbackend window: the ratchet holds with --base $b0 }" != "$out" ]
+  ck "window-red-of-the-base-move-alone-not-class-baseline($out)" $?
+  out="$(ALATYR_PENDING_FOLLOW_XB="bash $t/xb-red" bash scripts/pending_follow.sh --window "$t/pf" mf bl "$t/wl")"; rc=$?
+  [ "$rc" = 1 ]
+  ck "window-red-of-the-tree-itself-called-class-baseline($out)" $?
+  main_at "$m"; r
+  out="$(ALATYR_PENDING_FOLLOW_XB="bash $t/xb-holds-on-b0" bash scripts/pending_follow.sh --window "$t/pf" mf bl "$t/wl")"; rc=$?
+  [ "$rc" = 1 ]
+  ck "red-against-a-follow-from-history-called-class-baseline($out)" $?
+  cd "$here"; rm -rf "$t"; unset -f ck r main_at
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
-  if [ -n "$bad" ] || [ "$n" != 6 ]; then
-    echo "*** pending_follow self-test: FAILED ($n checks, expected 6):$bad ***"; return 1
+  if [ -n "$bad" ] || [ "$n" != 9 ]; then
+    echo "*** pending_follow self-test: FAILED ($n checks, expected 9):$bad ***"; return 1
   fi
-  echo "ok   pending_follow self-test: $n checks — a pending follow on the gate's base is applied by exactly its"
-  echo "     lines, one of another object is ignored, a malformed one refuses, no ref and a carried one are none (#2079)"
+  echo "ok   pending_follow self-test: $n checks — the line is the tree's or origin/main history's, never a ref's;"
+  echo "     a carrier that does not check refuses; a window red is class baseline only when --base B^1 holds (#2079)"
 }
 
 case "${1:-}" in
   --resolve) [ "$#" = 2 ] || { echo "usage: $0 --resolve <dir>" >&2; exit 2; }; pf_resolve "$2"; exit $? ;;
+  --window) [ "$#" = 5 ] || { echo "usage: $0 --window <dir> <manifest> <baseline> <log>" >&2; exit 2; }
+            pf_window "$2" "$3" "$4" "$5"; exit $? ;;
   --self-test) pf_self_test; exit $? ;;
   *) sed -n '2,/^set -u/p' "$0" | sed -e 's/^# \{0,1\}//' -e '$d'; exit 2 ;;
 esac

@@ -49,16 +49,15 @@
 #   to the gate's figure, every other line and ack kept, and is checked here against those lines too.
 #   Nothing to follow, no commit.
 #   A follow publishes no commit (#2074, #2079): the gated object is pushed alone, the gate's lines
-#   are recorded as the PENDING follow (target/queue/pending-follow/) and published BEFORE main moves
-#   as `refs/queue/pending-follow` on origin (a parentless commit naming the gated object and quoting
-#   the lines), and the next merge the queue composes onto that object carries them inside the merge
-#   commit — `land.sh --follow-into-merge`, a `Baselines-follow: <gated sha>` section quoting the
-#   lines, checked by land.sh's follow_merge_ok and the queue's own queue_follow_merge_ok — before
-#   that merge is gated. Until then every gate whose base is the gated object reads the committed
-#   baselines plus that ref (scripts/pending_follow.sh, full.sh's PENDING FOLLOW step), so the xbackend
-#   move is deferred too: a lagging xbackend baseline no longer turns those gates red (#1309), and the
-#   floors are no looser for them. A ref that cannot be pushed defers nothing: the follow commit is
-#   published as before. A follow is never dropped: one the next
+#   are recorded as the PENDING follow (target/queue/pending-follow/), and the next merge the queue
+#   composes onto that object carries them inside the merge commit — `land.sh --follow-into-merge`, a
+#   `Baselines-follow: <gated sha>` section quoting the lines, checked by land.sh's follow_merge_ok and
+#   the queue's own queue_follow_merge_ok — before that merge is gated. The xbackend move is deferred
+#   too (#2079). Nothing is published for the gates to read: a gate reads its line only from the tree
+#   under test or origin/main's history (scripts/pending_follow.sh) — the queue's gate from the merge
+#   that carries the follow, a gate on an older base from that merge once it landed, and a gate in the
+#   window before it says a red that is only the lag is class `baseline`. A follow is never dropped
+#   and never zeroed: one the next
 #   merge cannot carry (main moved past the gated object, a solo landing, a refusal, land.sh could not
 #   run) is published at once as the old follow commit and the batch is composed again on it; one that
 #   cannot be published stays recorded and ends the pass. After ALATYR_QUEUE_FOLLOW_IDLE (24 h) with
@@ -481,7 +480,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=217  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +8 #2079
+QUEUE_SELFTEST_EXPECTED=214  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +5 #2079
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1032,13 +1031,17 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
       "100644,$(git rev-parse "$pg:scripts/xbackend_diff.baseline"),scripts/xbackend_diff.baseline" &&
       git log -1 --format=%B "$pc" | git commit-tree "$(GIT_INDEX_FILE="$pi" git write-tree)" -p "$pg" -p "$(git rev-parse member)")"; rm -f "$pi"
   ! queue_follow_merge_ok "$(git rev-parse merged)" "$pm" "$PF_DIR/lines" "$pg"; _ck $? follow-merge-queue-check-took-a-merge-without-the-xbackend-move
-  # On a main that moved past the gated object and changed the xbackend baseline, the move is zeroed.
+  # On a main that moved past the gated object and changed the xbackend baseline, the relative move is
+  # neither zeroed nor applied (#2099 review, finding 4): HAND OVER, the record kept, nothing published.
+  # A main that moved without changing that line still takes the move.
   ( git switch -q --detach gated
     printf 'paths=5\nrows=5\n' > scripts/xbackend_diff.baseline; git commit -q -am 'chore: an xbackend change' -m body
-    queue_pending_lines_on "$pg" HEAD "$PF_DIR/lines" > "$pt/xon"
-    grep -q 'new-paths=0 new-rows=0$' "$pt/xon" && ! grep -q 'new-paths=2' "$pt/xon" && grep -q '^ir src ratchet: NOTE' "$pt/xon"
+    queue_pending_lines_on "$pg" HEAD "$PF_DIR/lines" > "$pt/xon"; [ $? = 2 ] || exit 1
+    queue_follow() { echo "follow" >> "$pt/xq"; }; queue_publish() { echo "publish:$1" >> "$pt/xq"; }; : > "$pt/xq"
+    queue_pending_publish "$(git rev-parse HEAD)" "planted" > "$pt/xsay" 2>&1; [ $? = 1 ] || exit 1
+    [ ! -s "$pt/xq" ] && queue_pending_get && [ "$PF_GATED" = "$pg" ] && grep -q 'HAND OVER' "$pt/xsay" || exit 1
     git show "$pg:scripts/xbackend_diff.baseline" | grep -qx paths=1 && queue_pending_lines_on "$pg" moved "$PF_DIR/lines" | grep -q 'new-paths=2 new-rows=6$' ) >/dev/null 2>&1
-  _ck $? xbackend-move-applied-on-a-main-that-changed-the-xbackend-baseline
+  _ck $? xbackend-move-zeroed-or-applied-on-a-main-that-changed-the-xbackend-baseline
   git switch -q --detach gated
   # A follow is never dropped (#2074 review). Every case the next merge cannot carry publishes the old
   # follow commit at once, made by this tree's land.sh --baselines-follow; the push is recorded in ql.
@@ -1124,24 +1127,9 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_pending_clear; GATE_LOG="$pt/gate-x.log"; : > "$pt/ql"
   PF_C="$(git rev-parse fcx)" PF_P=2 PF_R=6 queue_land 7 >/dev/null 2>&1
   [ "$(cat "$pt/ql")" = "publish:$pg" ] && queue_pending_get && [ "$PF_GATED" = "$pg" ] &&
-    git fetch -q origin "+$PF_REF:refs/selftest/pf" &&
-    [ "$(git log -1 --format=%s refs/selftest/pf)" = "queue: pending follow of $pg" ] &&
-    [ "$(git rev-list --parents -n 1 refs/selftest/pf | wc -w | tr -d ' ')" = 1 ] &&
-    git log -1 --format=%B refs/selftest/pf | grep -q "^Baselines-follow: $pg (the landing of #7, #2074)$" &&
-    git log -1 --format=%B refs/selftest/pf | grep -q '^  xbackend diff: paths=1 .* new-paths=2 new-rows=6$'
-  _ck $? "xbackend-follow-was-not-deferred-and-published-at-the-ref($(cat "$pt/ql"))"
-  # The ref the gates read cannot be pushed: the follow commit is published, nothing is recorded.
-  queue_pending_clear; : > "$pt/ql"; ( PF_REF='refs/queue/bad..name'
-    PF_C="$(git rev-parse fcx)" PF_P=2 PF_R=6 queue_land 7 >/dev/null 2>&1
-    [ "$(cat "$pt/ql")" = "publish:$(git rev-parse fcx)" ] && ! queue_pending_get )
-  _ck $? "follow-deferred-though-its-ref-could-not-be-published($(cat "$pt/ql"))"
-  # Clearing the record deletes the ref; the main push rejected removes the ref that named the object.
-  queue_pending_record "$pg" "$pt/gate-x.log" 7; queue_pending_clear
-  ! git ls-remote --exit-code origin "$PF_REF" >/dev/null 2>&1; _ck $? cleared-pending-follow-left-its-ref
-  queue_publish() { echo "publish:$1" >> "$pt/ql"; return 1; }; : > "$pt/ql"
-  PF_C="$(git rev-parse fcx)" PF_P=2 PF_R=6 queue_land 7 >/dev/null 2>&1
-  [ "$(cat "$pt/ql")" = "publish:$pg" ] && ! queue_pending_get && ! git ls-remote --exit-code origin "$PF_REF" >/dev/null 2>&1
-  _ck $? "rejected-push-left-a-ref-naming-an-object-not-landed($(cat "$pt/ql"))"
+    grep -q '^xbackend diff: paths=1 .* new-paths=2 new-rows=6$' "$PF_DIR/lines" &&
+    [ -z "$(git ls-remote origin 'refs/queue/*' 2>/dev/null)" ]
+  _ck $? "xbackend-follow-was-not-deferred-or-something-but-main-was-published($(cat "$pt/ql"))"
   queue_publish() { echo "publish:$1" >> "$pt/ql"; }
   # The idle fallback: past the idle time with main still at the gated object, the old follow commit.
   GATE_LOG="$pt/gate.log"; queue_pending_record "$pg" "$pt/gate.log" 7; : > "$pt/ql"
@@ -1624,14 +1612,15 @@ queue_xb_text_ok() { # from to "N M" -> 0 ok, 1 not
   [ "$(printf '%s\n' "$got" | git hash-object --stdin)" = "$(git rev-parse "$2:scripts/xbackend_diff.baseline" 2>/dev/null)" ]
 }
 
-## ---- the pending follow (#2074) ----
-## A landing publishes no follow commit: the queue publishes the gate's lines at PF_REF on origin,
-## pushes the gated object, records the lines here, and the NEXT merge it composes onto that object
-## carries the follow inside the merge commit, before that merge is gated (land.sh --follow-into-merge;
-## land.sh follow_merge_ok is what the provenance walk asks of it). While the files lag, by one
-## landing's delta, every gate whose base is the gated object applies the follow from PF_REF first
-## (scripts/pending_follow.sh, #2079), so no landing uses the slack, and the xbackend move, whose lag
-## would make those gates red on the ratchet (#1309), is deferred like the floors.
+## ---- the pending follow (#2074, #2079) ----
+## A landing publishes no follow commit: the queue pushes the gated object, records the gate's lines
+## here, and the NEXT merge it composes onto that object carries the follow inside the merge commit,
+## before that merge is gated (land.sh --follow-into-merge; land.sh follow_merge_ok is what the
+## provenance walk asks of it). The queue's gate runs on that merge, so no landing uses the floors'
+## slack. The xbackend move is deferred too (#2079): a gate whose base is the gated object reads the
+## committed line until the carrying merge lands, and then reads it from that merge on origin/main
+## (scripts/pending_follow.sh); in between, its red on the lag alone is class `baseline`. Nothing the
+## queue publishes besides main is ever read by a gate.
 ## A follow is NEVER dropped (#2074 review): a ceiling left looser than main measures is a window in
 ## which a landing regresses by up to the slack and still passes, which #2070 criterion 5 forbids. So
 ## whenever the next merge cannot carry it — main moved past the gated object, a solo landing (land.sh
@@ -1644,39 +1633,13 @@ PF_DIR="$QDIR/pending-follow"
 QUEUE_FOLLOW_IDLE="${ALATYR_QUEUE_FOLLOW_IDLE:-86400}"
 PF_GATED=""; PF_PRS=""; PF_AT=""
 ## Does land.sh's report hold one follow commit that moves something? 0 defer, 1 not. Since #2079 an
-## xbackend move is deferred like the floors: the gates read it from the published pending follow.
+## xbackend move is deferred like the floors (the carrying merge moves its line too).
 queue_follow_defer() { # land-output
   local v
   v="$(printf '%s\n' "$1" | grep '^xbackend-follow: ')"
   [ "$(printf '%s\n' "$v" | grep -c .)" = 1 ] &&
     printf '%s\n' "$v" | grep -qx 'xbackend-follow: commit [0-9a-f]\{40\} paths+[0-9][0-9]* rows+[0-9][0-9]*\( floors+[1-9][0-9]*\)\{0,1\}' &&
     ! printf '%s\n' "$v" | grep -qx 'xbackend-follow: commit [0-9a-f]\{40\} paths+0 rows+0'
-}
-## The pending follow every gate reads (#2079): a parentless commit on the empty tree at PF_REF on
-## origin, whose message names the gated object and quotes the gate's lines in land.sh's
-## `Baselines-follow:` section shape. scripts/pending_follow.sh fetches it with a plain `git fetch` (the
-## GitHub runner has no secret) and applies it only on a gate whose base IS the gated object.
-PF_REF="refs/queue/pending-follow"
-queue_pending_ref_message() { # gated lines-file PR... -> the ref commit's message
-  local g="$1" lines="$2"; shift 2
-  printf 'queue: pending follow of %s\n\nBaselines-follow: %s (the landing of %s, #2074)\n' "$g" "$g" "$(prs_h "$@")"
-  sed 's/^/  /' "$lines"
-}
-queue_pending_ref_publish() { # gated gate-log PR... -> 0 the ref names this follow on origin, 1 not
-  local g="$1" log="$2" c m; shift 2
-  [ "$DRY" = 0 ] || { say "(dry) would publish the pending follow of $g at $PF_REF"; return 0; }
-  m="$(mktemp "$ROOT/target/queue-pf-msg.XXXXXX")" || return 1
-  queue_pending_lines "$log" > "$m.lines" && [ -s "$m.lines" ] &&
-    queue_pending_ref_message "$g" "$m.lines" "$@" > "$m" &&
-    c="$(git commit-tree "$(git hash-object -w -t tree /dev/null)" < "$m")" &&
-    git push --quiet --no-verify -f origin "$c:$PF_REF"; local rc=$?
-  rm -f "$m" "$m.lines"
-  [ "$rc" = 0 ] || { say "could not publish the pending follow of $g at $PF_REF on origin"; return 1; }
-  say "the pending follow of $g is published at $PF_REF ($c)"
-}
-queue_pending_ref_clear() { # best effort: a ref left behind names an object no later gate has as base
-  [ "$DRY" = 0 ] || return 0
-  git push --quiet --no-verify origin ":$PF_REF" 2>/dev/null || true
 }
 ## Is a pending follow recorded at AT due for the idle fallback at NOW?
 queue_pending_due() { # at now idle-seconds -> 0 due, 1 not
@@ -1700,11 +1663,7 @@ queue_pending_record() { # gated gate-log PR...
   queue_pending_lines "$log" > "$PF_DIR/lines" && printf '%s\n' "$*" > "$PF_DIR/prs" &&
     date +%s > "$PF_DIR/at" && printf '%s\n' "$g" > "$PF_DIR/gated"   # gated last: it marks a whole record
 }
-queue_pending_clear() { # [keep-ref] -> the record gone, and its ref on origin unless keep-ref
-  [ "$DRY" = 0 ] || return 0
-  [ -d "$PF_DIR" ] && [ "${1:-}" != keep-ref ] && queue_pending_ref_clear
-  rm -rf "$PF_DIR"
-}
+queue_pending_clear() { [ "$DRY" = 0 ] || return 0; rm -rf "$PF_DIR"; }
 ## The queue's own check of land.sh's follow-carrying merge C, made from the merge M it composed: the
 ## same two parents; it changes exactly the files the pending lines move, each M's file with exactly the
 ## grown or fallen keys set; the xbackend baseline (#2079), when the lines move it, M's with paths=/rows=
@@ -1732,23 +1691,20 @@ queue_follow_merge_ok() { # composed-merge carrying-merge lines gated -> 0 ok, 1
 ## commit (a later landing's own follow, measured on an object that contains the gated one, or a
 ## reviewed change), so it is that commit's and is left out; every other line stays, each key still at
 ## the gated object's A included. 1 when ON does not contain the gated object (main was rewritten: the
-## follow has nothing to apply to).
+## follow has nothing to apply to). 2 HAND OVER (#2079 review, finding 4): the lines move the xbackend
+## line, and a commit after the gated object changed it. That move is relative (paths+N rows+M, no
+## `key=A` to find), and the change may be the move itself carried by hand, a re-measurement, or
+## another landing's follow; the cases cannot be told apart, so the move is never zeroed nor applied
+## twice by guess — the integrator decides.
 queue_pending_lines_on() { # gated on lines-file
   local g="$1" on="$2" l row rf rk ra
   [ "$g" = "$on" ] && { cat "$3"; return; }
   git merge-base --is-ancestor "$g" "$on" 2>/dev/null || return 1
-  # The xbackend move (#2079) is relative, so it has no `key=A` to find: when a later commit changed the
-  # xbackend baseline, its move is zeroed rather than risked twice (a lagging one is only stricter).
-  local xbsame=1
-  [ "$(git rev-parse "$g:scripts/xbackend_diff.baseline" 2>/dev/null)" = "$(git rev-parse "$on:scripts/xbackend_diff.baseline" 2>/dev/null)" ] || xbsame=0
+  if [ "$(queue_follow_gate_move "$3")" != '0 0' ] &&
+     [ "$(git rev-parse "$g:scripts/xbackend_diff.baseline" 2>/dev/null)" != "$(git rev-parse "$on:scripts/xbackend_diff.baseline" 2>/dev/null)" ]; then
+    return 2
+  fi
   while IFS= read -r l; do
-    if [ "$xbsame" = 0 ]; then
-      case "$l" in
-        "xbackend x86fix: "*) continue ;;
-        "xbackend diff: "*) l="$(printf '%s\n' "$l" | sed -e 's/ new-paths=[0-9]* new-rows=[0-9]*/ new-paths=0 new-rows=0/' \
-                                  -e 's/ x86fix-paths=[0-9]* x86fix-rows=[0-9]*$/ x86fix-paths=0 x86fix-rows=0/')" ;;
-      esac
-    fi
     row="$(printf '%s\n' "$l" > "$PF_DIR/one-line" && queue_follow_gate_floors "$PF_DIR/one-line")"
     if [ -n "$row" ]; then   # `file key A B`: kept only while ON's file still holds key=A
       read -r rf rk ra _ <<< "$row"
@@ -1767,10 +1723,14 @@ queue_pending_publish() { # on why
   local on="$1" why="$2" obj rc sb="$BUILT" sbb="$BUILT_BASE" sbf="$BUILT_FOR" sgl="$GATE_LOG"
   queue_pending_get || return 0
   if [ "$DRY" != 0 ]; then say "(dry) would publish the pending follow of $PF_GATED on $on: $why"; return 0; fi
-  if ! queue_pending_lines_on "$PF_GATED" "$on" "$PF_DIR/lines" > "$PF_DIR/publish-lines"; then
-    say "main $on does not contain the gated $PF_GATED: its follow has no object to apply to; cleared"
-    queue_pending_clear; return 0
-  fi
+  queue_pending_lines_on "$PF_GATED" "$on" "$PF_DIR/lines" > "$PF_DIR/publish-lines"
+  case "$?" in
+    0) ;;
+    2) say "HAND OVER: the pending follow of $PF_GATED moves the xbackend line, and main $on changed that line after it; the move is relative, so it is neither zeroed nor applied again by guess. The record is KEPT ($PF_DIR) and this pass ends: the integrator publishes it by hand (land.sh --baselines-follow) or removes the record when $on already carries it (#2079)"
+       return 1 ;;
+    *) say "main $on does not contain the gated $PF_GATED: its follow has no object to apply to; cleared"
+       queue_pending_clear; return 0 ;;
+  esac
   say "publishing the pending follow of $PF_GATED ($(prs_h $PF_PRS)) as a follow commit on $on: $why (#2074)"
   BUILT="$on"; BUILT_BASE="$on"; BUILT_FOR="$PF_PRS"; GATE_LOG="$PF_DIR/publish-lines"
   obj="$(queue_follow $PF_PRS)"; rc=$?
@@ -1884,28 +1844,16 @@ queue_land() { # PR... — publish exactly BUILT, or BUILT plus its one-file xba
        git merge-base --is-ancestor "$QUEUE_FOLLOW_CARRIED_IN" "$BUILT" 2>/dev/null; }; then
     carried=0; say "$BUILT does not carry the pending follow of $PF_GATED; it is kept, and published on the next pass"
   fi
-  ## The follow rides in the next merge; the gated object is pushed (#2074). It is published at PF_REF
-  ## BEFORE main moves (#2079), so a gate on the pushed object finds it; when the ref cannot be pushed,
-  ## the follow commit is published as before.
+  ## The follow rides in the next merge; the gated object is pushed (#2074), the xbackend move too (#2079).
   QUEUE_FOLLOW_DEFERRED=0
   if [ "$carried" = 1 ] && [ "$obj" != "$BUILT" ] && queue_follow_defer "$(cat "$GATE_LOG.follow" 2>/dev/null)"; then
-    if queue_pending_ref_publish "$BUILT" "$GATE_LOG" "$@"; then
-      QUEUE_FOLLOW_DEFERRED=1; obj="$BUILT"
-      say "the follow of $BUILT is pending: it rides in the next merge, and every gate on $BUILT reads it from $PF_REF (#2074, #2079)"
-    else
-      say "the follow of $BUILT is published as its follow commit $obj instead"
-    fi
+    QUEUE_FOLLOW_DEFERRED=1; obj="$BUILT"
+    say "the follow of $BUILT is pending: it rides in the next merge (#2074, #2079)"
   fi
   [ "$obj" != "$BUILT" ] && say "xbackend baseline commit $obj on the gated $BUILT"
-  if ! queue_publish "$obj" "$BUILT_BASE"; then
-    # The ref now names an object that did not land: name the kept record's again, or none.
-    if [ "$QUEUE_FOLLOW_DEFERRED" = 1 ]; then
-      if queue_pending_get; then queue_pending_ref_publish "$PF_GATED" "$PF_DIR/lines" $PF_PRS; else queue_pending_ref_clear; fi
-    fi
-    return 1
-  fi
-  if [ "$QUEUE_FOLLOW_DEFERRED" = 1 ]; then queue_pending_clear keep-ref; queue_pending_record "$BUILT" "$GATE_LOG" "$@"
-  elif [ "$carried" = 1 ]; then queue_pending_clear; fi
+  queue_publish "$obj" "$BUILT_BASE" || return 1
+  [ "$carried" = 1 ] && queue_pending_clear
+  [ "$QUEUE_FOLLOW_DEFERRED" = 1 ] && queue_pending_record "$BUILT" "$GATE_LOG" "$@"
   queue_accept "batch" "$obj" "$BUILT_BASE" "$GATE_LOG" "$@"
 }
 

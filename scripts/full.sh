@@ -545,8 +545,8 @@ if [ "${1:-}" = "--self-test" ]; then
   bash "$ROOT/scripts/land.sh" --self-test
   _full_land_self_test_rc=$?
   [ "$_full_land_self_test_rc" = 0 ] || exit "$_full_land_self_test_rc"
-  # The pending follow's reader (#2079): planted repositories with a bare origin — a follow on the gate's
-  # base is applied by exactly its lines, one of another object is ignored, a malformed one refuses.
+  # The deferred xbackend follow's reader (#2079): planted repositories — the line is the tree's or
+  # origin/main history's, never a ref's; a carrier that does not check refuses; the window class.
   bash "$ROOT/scripts/pending_follow.sh" --self-test
   _full_pending_follow_self_test_rc=$?
   [ "$_full_pending_follow_self_test_rc" = 0 ] || exit "$_full_pending_follow_self_test_rc"
@@ -709,28 +709,6 @@ if [ -z "$ce_cover" ]; then
   echo "    what it compared is unknown. $(full_refused_end)"
   exit 1
 fi
-
-# The PENDING FOLLOW (#2079). The merge queue pushes a green object alone and defers its baselines
-# follow into the next merge (#2074); until that merge lands, main's committed baselines lag by that one
-# follow, and a lagging xbackend baseline turns every gate on main red on its ratchet (#1309). The queue
-# publishes the follow on origin (refs/queue/pending-follow); when its gated object is this gate's base
-# and this tree does not carry it yet, the xbackend, IR and x86 legacy ratchets below read the baselines
-# moved by exactly that follow (scripts/pending_follow.sh, land.sh fm_follow_texts: the follow commit's
-# own arithmetic). No threshold moves by anything but the gated object's measured moves. A published
-# follow that does not read REFUSES the gate before any stage: the queue's fault, never the PR's.
-echo '### PENDING FOLLOW (the queue'"'"'s deferred baselines follow, read where this gate'"'"'s base is its object) ###'
-PF_EFF="$LOGDIR/pending-follow"; PF_LOG="$LOGDIR/full_pending_follow.log"
-bash scripts/pending_follow.sh --resolve "$PF_EFF" > "$PF_LOG" 2>&1
-pf_rc=$?
-cat "$PF_LOG"
-pf_line="$(grep -E '^pending follow applied: ' "$PF_LOG" | tail -1)"
-if [ "$pf_rc" != 0 ] || [ -z "$pf_line" ]; then
-  echo "$(full_refused) before any stage ran — the queue's pending follow on origin does not read (above),"
-  echo "    so what this gate's baselines are is unknown (#2079). $(full_refused_end)"
-  exit 1
-fi
-## pf_baseline FILE -> the baseline a ratchet reads: the pending follow's moved copy when it moved FILE
-pf_baseline() { if [ -f "$PF_EFF/$1" ]; then echo "$PF_EFF/$1"; else echo "$ROOT/$1"; fi; }
 
 # The SPEC-PIN check (issue #1000). A text join over the five places this repository states one number —
 # `src/spec_revision.al`, README.md, AGENTS.md "The pin", scripts/package_cli_test.sh's expected
@@ -1197,12 +1175,10 @@ irc_run() {
   if [ -z "$FULL_PART" ]; then
     [ -n "$irc_ran_all" ] && return 0
     irc_ran_all=1; irc_slice=all
+    ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --part all --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
+  else
+    ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --part "$1" --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
   fi
-  ## The floors and ceilings as the pending follow moves them (#2079, PENDING FOLLOW above).
-  ALATYR="$ROOT/target/debug/alatyr" ALATYR_IR_TARGETS_BASELINE="$(pf_baseline scripts/ir_census.targets.baseline)" \
-    ALATYR_IR_SRC_BASELINE="$(pf_baseline scripts/ir_census.src.baseline)" \
-    ALATYR_IR_X86_BASELINE="$(pf_baseline scripts/ir_census.x86legacy.baseline)" \
-    bash scripts/ir_census.sh --gate --quiet --part "$irc_slice" --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
   irc_rc=$?
   grep -E "^(ir_census self-test:|ir self-test:|  (set|corpus|lib/|src/) |ir census gate:|\*\*\* ir census gate|ir coverage per backend:|  backend |  (x86_64|aarch64|riscv64|wasm) +[0-9]|ir targets gate:|\*\*\* ir targets|ir targets ratchet:|ir src ratchet:|\*\*\* ir src ratchet|  ack: |x86 emission census|  (generic instances:|broken walks|refused )|x86 legacy (gate|ratchet):|\*\*\* x86 legacy|ir census phases)" "$IRV_LOG"
 }
@@ -1338,9 +1314,34 @@ XB_LOG="$LOGDIR/full_xbackend.log"
 ## missing proof line. Lowering the count passes and says to tighten the baseline in the same PR.
 bash scripts/xbackend_diff.sh --self-test >> "$XB_LOG" 2>&1
 xd_st_rc=$?
-## The line as the pending follow moves it (#2079, PENDING FOLLOW above); the committed one otherwise.
-bash scripts/xbackend_diff.sh --ratchet --baseline "$(pf_baseline scripts/xbackend_diff.baseline)" "$ROOT/target/corpus-manifest/observed.manifest" >> "$XB_LOG" 2>&1
+## THE LINE (#2079). The merge queue defers a landing's xbackend move into the next merge it composes
+## (`Baselines-follow:`), so between a landing G and that merge, main's committed line lags G's own
+## measurement. The line this gate is held to comes only from protected, reproducible sources — the
+## tree under test, or the merge on origin/main (as this checkout has it, never fetched here) that
+## carried the base's follow, checked by land.sh follow_merge_ok — and pending_follow.sh prints it, its
+## numbers and its source. Nothing a pusher can force (refs/queue/*) is read. A carrier on origin/main
+## that does not check is a red of its own: history is broken, and the gate does not guess.
+PF_DIR_X="$LOGDIR/pending-follow"; PF_LOG="$LOGDIR/full_pending_follow.log"
+bash scripts/pending_follow.sh --resolve "$PF_DIR_X" > "$PF_LOG" 2>&1
+pf_rc=$?
+cat "$PF_LOG"
+XB_LINE="$ROOT/scripts/xbackend_diff.baseline"
+[ -f "$PF_DIR_X/scripts/xbackend_diff.baseline" ] && XB_LINE="$PF_DIR_X/scripts/xbackend_diff.baseline"
+if [ "$pf_rc" != 0 ] || [ "$(grep -c '^pending follow applied: ' "$PF_LOG")" != 1 ]; then
+  echo "  scripts/pending_follow.sh could not say which xbackend line holds (rc=$pf_rc, above): RED (#2079)"
+  fail=1
+fi
+bash scripts/xbackend_diff.sh --ratchet --baseline "$XB_LINE" "$ROOT/target/corpus-manifest/observed.manifest" >> "$XB_LOG" 2>&1
 xd_rc=$?
+## THE WINDOW (#2079). Before the carrying merge lands, a gate on G reads the committed line, and G's
+## own admitted coverage counts as existing paths. When that alone turns the ratchet red — the same
+## measurement holds with --base G^1, the view G's own gate had — the red is class `baseline`, never the
+## PR's: the stage stays red, and a re-gate after the carrying merge lands answers. Classification only.
+if [ "$xd_rc" = 1 ] && [ "$xd_st_rc" = 0 ] && [ "$pf_rc" = 0 ]; then
+  if bash scripts/pending_follow.sh --window "$PF_DIR_X" "$ROOT/target/corpus-manifest/observed.manifest" "$XB_LINE" "$LOGDIR/full_xbackend_window.log"; then
+    declare -F full_moved >/dev/null && full_moved xbackend   # #2071's `baseline` class, where it has landed
+  fi
+fi
 ## `xbackend x86fix:` names each row the x86fix figure holds outside the line (#1526), so the gate log
 ## the queue and a hand landing read (`land.sh --xbackend-follow`) can name them in the baseline commit.
 grep -E "^(xbackend_diff self-test:|xbackend diff:|xbackend ratchet:|xbackend x86fix:)" "$XB_LOG"

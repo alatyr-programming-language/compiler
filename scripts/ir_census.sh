@@ -124,11 +124,9 @@ TARGETS=0
 RATCHET_WRITE=0
 SELFTEST=0
 PART=all
-## full.sh hands the gate the floors and ceilings as the queue's pending follow moves them (#2079,
-## scripts/pending_follow.sh); every other caller reads the committed files.
-BASELINE="${ALATYR_IR_TARGETS_BASELINE:-$ROOT/scripts/ir_census.targets.baseline}"
-SRC_BASELINE="${ALATYR_IR_SRC_BASELINE:-$ROOT/scripts/ir_census.src.baseline}"
-X86_BASELINE="${ALATYR_IR_X86_BASELINE:-$ROOT/scripts/ir_census.x86legacy.baseline}"
+BASELINE="$ROOT/scripts/ir_census.targets.baseline"
+SRC_BASELINE="$ROOT/scripts/ir_census.src.baseline"
+X86_BASELINE="$ROOT/scripts/ir_census.x86legacy.baseline"
 while [ $# -gt 0 ]; do
   case "$1" in
     --gate) GATE=1; TARGETS=1; shift ;;
