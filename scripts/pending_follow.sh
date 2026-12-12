@@ -32,8 +32,10 @@
 #      red. Its one blind spot is a change that worsens a fixture B itself added; the queue's gate, on
 #      the carrying merge, judges that exactly.
 #
-# The ref and origin/main as read: `origin/main` as it is in this checkout (ALATYR_PENDING_FOLLOW_MAIN
-# overrides), never fetched here, and its sha is printed, so the verdict is re-derivable from the log.
+# The ref and origin/main as read: the remote-tracking ref `refs/remotes/origin/main` as it is in this
+# checkout, by its full name (ALATYR_PENDING_FOLLOW_MAIN overrides) — a short `origin/main` would resolve
+# a pushed tag of that name first — never fetched here; the name and its sha are printed, so the
+# verdict is re-derivable from the log.
 # One consumer: only the xbackend stage (part `corpus`) reads the line, so the parts of a parts run
 # cannot disagree on it. The IR floors and x86 legacy ceilings are not read here: lagging, they are
 # only looser, and the queue's gate reads them from the carrying merge itself (#2074).
@@ -91,7 +93,7 @@ pf_carrier() {
 }
 
 pf_resolve() { # dir -> 0, 1 refuse
-  local dir="$1" ref="${ALATYR_PENDING_FOLLOW_MAIN:-origin/main}" tip base c kind rc tree btxt ctxt
+  local dir="$1" ref="${ALATYR_PENDING_FOLLOW_MAIN:-refs/remotes/origin/main}" tip base c kind rc tree btxt ctxt
   rm -rf "$dir"; mkdir -p "$dir" || { echo "  REFUSE: could not make $dir"; return 1; }
   tip="$(git -C "$ROOT" rev-parse -q --verify "$ref^{commit}" 2>/dev/null)"
   if [ -z "$tip" ]; then
@@ -185,13 +187,13 @@ pf_self_test() {
   git update-ref refs/queue/pending-follow "$(printf 'queue: pending follow of %s\n\nBaselines-follow: %s (forged)\n  %s\n' "$g" "$g" \
     "${xb/new-paths=1 new-rows=3/new-paths=50 new-rows=90}" | git commit-tree "$(git hash-object -w -t tree /dev/null)")"
   main_at "$g"; r
-  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (nothing on origin/main carries a follow of its tip $g yet: the committed line holds)" ] &&
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (nothing on refs/remotes/origin/main carries a follow of its tip $g yet: the committed line holds)" ] &&
     [ "$(cat "$t/pf/window")" = "$g" ] && [ ! -e "$t/pf/$XB" ]
   ck "window-base-not-marked-or-a-forged-ref-was-read($out)" $?
   # 2. An older base: origin/main went on to the carrying merge. Its line is applied, numbers and source printed.
   [ -n "$m" ] && main_at "$m" && r
-  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $m (the follow of $g, carried on origin/main by the merge $m)" ] &&
-    printf '%s\n' "$out" | grep -qxF "  $XB: paths 906 -> 907, rows 2487 -> 2490 (from $m:$XB, the follow merge of $g on origin/main)" &&
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $m (the follow of $g, carried on refs/remotes/origin/main by the merge $m)" ] &&
+    printf '%s\n' "$out" | grep -qxF "  $XB: paths 906 -> 907, rows 2487 -> 2490 (from $m:$XB, the follow merge of $g on refs/remotes/origin/main)" &&
     [ "$(head -n 2 "$t/pf/$XB" | tr '\n' ' ')" = 'paths=907 rows=2490 ' ] && [ ! -e "$t/pf/window" ]
   ck "older-base-did-not-read-the-carrying-merge-from-history($out)" $?
   # 3. A carrier on origin/main that does not check (its line one path looser than the quoted move): refused.
@@ -207,12 +209,12 @@ pf_self_test() {
   sed -i.b 's/^paths=906$/paths=907/; s/^rows=2487$/rows=2490/' scripts/xbackend_diff.baseline && rm -f scripts/xbackend_diff.baseline.b
   git commit -q -am 'chore(gates): baselines follow the landing of #7' -m body; fc="$(git rev-parse HEAD)"
   git switch -q lane; main_at "$fc"; r
-  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $fc (the follow of $g, carried on origin/main by the commit $fc)" ] &&
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $fc (the follow of $g, carried on refs/remotes/origin/main by the commit $fc)" ] &&
     [ "$(head -n 2 "$t/pf/$XB" | tr '\n' ' ')" = 'paths=907 rows=2490 ' ]
   ck "old-follow-commit-on-the-base-was-not-applied($out)" $?
   # 5. A first-parent child of the base that carries nothing: none, and a window base.
   main_at "$(git rev-parse m0)"; r
-  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (no commit on origin/main carries a follow of $g: the committed line holds)" ] &&
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (no commit on refs/remotes/origin/main carries a follow of $g: the committed line holds)" ] &&
     [ ! -e "$t/pf/$XB" ] && [ "$(cat "$t/pf/window")" = "$g" ]
   ck "child-that-carries-nothing-applied-something($out)" $?
   # 6. The tree under test carries the follow (the queue's carrying merge, gated on origin/main = G).
@@ -235,10 +237,17 @@ pf_self_test() {
   out="$(ALATYR_PENDING_FOLLOW_XB="bash $t/xb-holds-on-b0" bash scripts/pending_follow.sh --window "$t/pf" mf bl "$t/wl")"; rc=$?
   [ "$rc" = 1 ]
   ck "red-against-a-follow-from-history-called-class-baseline($out)" $?
+  # 10. A pushed tag named origin/main (a short name outranks the remote-tracking ref) pointing at the
+  #     carrying merge: never read; the remote-tracking ref (G, a window base) is, by its full name.
+  main_at "$g"; git tag origin/main "$m" 2>/dev/null; r
+  [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: none (nothing on refs/remotes/origin/main carries a follow of its tip $g yet: the committed line holds)" ] &&
+    [ ! -e "$t/pf/$XB" ] && [ "$(cat "$t/pf/window")" = "$g" ]
+  ck "a-tag-named-origin/main-was-read-instead-of-the-remote-tracking-ref($out)" $?
+  git tag -d origin/main >/dev/null 2>&1
   cd "$here"; rm -rf "$t"; unset -f ck r main_at
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
-  if [ -n "$bad" ] || [ "$n" != 9 ]; then
-    echo "*** pending_follow self-test: FAILED ($n checks, expected 9):$bad ***"; return 1
+  if [ -n "$bad" ] || [ "$n" != 10 ]; then
+    echo "*** pending_follow self-test: FAILED ($n checks, expected 10):$bad ***"; return 1
   fi
   echo "ok   pending_follow self-test: $n checks — the line is the tree's or origin/main history's, never a ref's;"
   echo "     a carrier that does not check refuses; a window red is class baseline only when --base B^1 holds (#2079)"
