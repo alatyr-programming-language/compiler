@@ -16,9 +16,16 @@
 # 48652134606) and repeated the full gate self-test. The `build` job now does both once
 # (`full.sh --shared-build`) and uploads `stage1-<sha>`; the `part` matrix waits for it and each part
 # takes that Stage1 (ALATYR_FULL_SHARED_BUILD), after full.sh checks it is of this object, its self-test
-# passed and its sha256 is the recorded one. The `fixpoint` job does not wait: building Stage1 from the
-# seed is its stage, and it runs its own self-test. A failed build job skips the matrix, and the
-# aggregate reads every missing part as red.
+# passed and its sha256 is the recorded one. A failed build job skips the matrix, and the aggregate
+# reads every missing part as red.
+#
+# FIXPOINT IN THREE JOBS (#2100). Its overlapped compilations (below) did not reliably beat the serial
+# order on a 4-core runner: the fixpoint part took 35-66 minutes over ten runs (12-11..12-12). Now the
+# seed's GAS is the job `fixpoint gas (seed)` (needs nothing) and Stage1's the job `fixpoint gas (stage1)`
+# (the build job's Stage1). `part (fixpoint)` takes that Stage1 like every part, builds Stage2 from it,
+# emits Stage2's GAS, fetches the two artifacts as they appear and judges seed == Stage1 == Stage2 byte
+# for byte with the unchanged fixpoint_verdict (scripts/fixpoint.sh, SEPARATE JOBS). A missing, foreign,
+# failed or empty artifact is red there. The serial run (omen, the queue) is unchanged.
 #
 # SPLIT PARTS (#2073 step 2). With the build shared, the run was the build job plus its slowest part:
 # 12 + 58 (ir), and e2e took 84 (run 48754808561). So ir is two parts (`ir`: ir-verifier; `ir-checks`:
@@ -108,12 +115,99 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  fixpoint-seed-gas:
+    # FIXPOINT's seed emission on a runner of its own (#2100): the seed emits the tree's GAS. It needs
+    # nothing; the fixpoint part fetches the artifact and judges it (scripts/fixpoint.sh, SEPARATE JOBS).
+    name: fixpoint gas (seed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make room for the nix store
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build the dev shell
+        run: nix develop -c true
+
+      - name: The seed emits the tree's GAS
+        run: |
+          ulimit -c 0
+          echo "gate object: $(git rev-parse HEAD)  runner: $(nproc) cpu  job: fixpoint gas (seed)"
+          nix develop -c bash scripts/fixpoint.sh --emit-gas seed target/fixpoint-gas/seed
+
+      - uses: actions/upload-artifact@v4
+        # Always: a failed emission uploads its rc, which the fixpoint part reads as red.
+        if: always()
+        with:
+          name: fixpoint-gas-${{ github.sha }}-seed
+          path: target/fixpoint-gas/seed/
+          if-no-files-found: warn
+          retention-days: 30
+
+  fixpoint-s1-gas:
+    # FIXPOINT's Stage1 emission on a runner of its own (#2100): the build job's Stage1 emits the tree's
+    # GAS. The fixpoint part checks it was emitted by the Stage1 it builds Stage2 from, byte for byte.
+    name: fixpoint gas (stage1)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make room for the nix store
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build the dev shell
+        run: nix develop -c true
+
+      - name: Take the build job's Stage1
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-${{ github.sha }}
+          path: target/shared-build
+
+      - name: Stage1 emits the tree's GAS
+        run: |
+          ulimit -c 0
+          echo "gate object: $(git rev-parse HEAD)  runner: $(nproc) cpu  job: fixpoint gas (stage1)"
+          nix develop -c bash scripts/fixpoint.sh --emit-gas stage1 target/fixpoint-gas/stage1 target/shared-build/alatyr
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fixpoint-gas-${{ github.sha }}-stage1
+          path: target/fixpoint-gas/stage1/
+          if-no-files-found: warn
+          retention-days: 30
+
   fixpoint:
-    # FIXPOINT's part (#1873). It does not wait for `build` (#2073): building Stage1 from the seed, then
-    # Stage2 from Stage1, is the stage itself, and it runs its own self-test.
+    # FIXPOINT's part (#1873). Since #2100 it takes the build job's Stage1 (checked like every part's,
+    # ALATYR_FULL_SHARED_BUILD), builds Stage2 from it and emits Stage2's GAS, while the two jobs above
+    # emit the seed's and Stage1's on runners of their own. It fetches their artifacts as they appear
+    # (scripts/gate_fetch_artifact.sh, which needs `actions: read`) and judges the three with the unchanged
+    # fixpoint_verdict; a missing, foreign, failed or empty artifact is red (scripts/fixpoint.sh).
     name: part (fixpoint)
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -134,9 +228,21 @@ jobs:
       - name: Build the dev shell
         run: nix develop -c true
 
+      - name: Take the build job's Stage1
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-${{ github.sha }}
+          path: target/shared-build
+
       - name: Full gate, one part
         env:
           ALATYR_FULL_PART: fixpoint
+          # The build job's Stage1 and self-test (#2073); full.sh checks the object, rc and sha256.
+          ALATYR_FULL_SHARED_BUILD: ${{ github.workspace }}/target/shared-build
+          # Where the two fixpoint gas jobs' artifacts arrive (#2100); fixpoint.sh waits for both.
+          ALATYR_FULL_FIXPOINT_GAS: ${{ github.workspace }}/target/fixpoint-gas
+          # Read-only, for listing and downloading this run's artifacts (gate_fetch_artifact.sh).
+          GH_TOKEN: ${{ github.token }}
           # The e2e runtime ceiling bounds a child that does not terminate; it is not a stopwatch
           # (scripts/e2e.sh, #537). This 4-core runner runs `fmt_large_input`'s 1.77 s child (on the
           # 12-core gate machine) past 10 s on both attempts, so the ceiling is scaled here — it still
@@ -147,7 +253,10 @@ jobs:
         run: |
           ulimit -c 0
           set -o pipefail
-          mkdir -p parts
+          mkdir -p parts target/fixpoint-gas
+          # Outside the dev shell, where `gh` is: each writes <dir>.done when it ends, found or not.
+          bash scripts/gate_fetch_artifact.sh "fixpoint-gas-$GITHUB_SHA-seed" "fixpoint gas (seed)" target/fixpoint-gas/seed > target/fixpoint_fetch_seed.log 2>&1 &
+          bash scripts/gate_fetch_artifact.sh "fixpoint-gas-$GITHUB_SHA-stage1" "fixpoint gas (stage1)" target/fixpoint-gas/stage1 > target/fixpoint_fetch_stage1.log 2>&1 &
           rc=0
           { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
             nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log" || rc=$?
@@ -179,7 +288,7 @@ jobs:
         # The parts of scripts/full.sh's FULL_PART_TABLE. The verdict job compares the part logs with
         # the table, so a part added there and not here is a red gate, not a silent skip, and a part
         # here that the table does not name is red too.
-        # fixpoint is the `fixpoint` job above, which does not wait for `build`; e2e is the `e2e` job
+        # fixpoint is the `fixpoint` job above, with its two gas jobs (#2100); e2e is the `e2e` job
         # below, which judges the `e2e-shard` jobs (#2073).
         part: [fmt, corpus, ir, ir-checks, sweeps]
     steps:
@@ -380,7 +489,7 @@ jobs:
           retention-days: 30
 
   verdict:
-    needs: [build, fixpoint, e2e-shard, e2e, part]
+    needs: [build, fixpoint-seed-gas, fixpoint-s1-gas, fixpoint, e2e-shard, e2e, part]
     # Whenever the run itself was not cancelled, so a red, timed-out or cancelled part still yields a red
     # verdict rather than no verdict at all. A run superseded by a new push gets none: it is not a verdict
     # on anything, and a FAILURES line there would read as a cause.
@@ -409,8 +518,9 @@ jobs:
           # The build job's output first (#2073): a failed self-test or seed build is the cause of every
           # part that then did not run, and the aggregate reads those as missing, so red.
           if [ -f shared-build/build.log ]; then cat shared-build/build.log > gate.log; else : > gate.log; fi
-          echo "build job: ${{ needs.build.result }} (the self-test and the Stage1 of every part but fixpoint, and of the e2e shards, #2073)" | tee -a gate.log
+          echo "build job: ${{ needs.build.result }} (the self-test and the Stage1 of every part, the e2e shards and the Stage1 gas job, #2073, #2100)" | tee -a gate.log
           echo "e2e shard jobs: ${{ needs['e2e-shard'].result }} (judged by the e2e part, #2073)" | tee -a gate.log
+          echo "fixpoint gas jobs: seed ${{ needs['fixpoint-seed-gas'].result }}, stage1 ${{ needs['fixpoint-s1-gas'].result }} (judged by the fixpoint part, #2100)" | tee -a gate.log
           # Every part log the matrix uploaded, not only the table's, so a matrix part the table does
           # not name reaches the aggregate, which refuses it; gate.log in table order, then any extra
           # part (#1598). In full_parts.sh so its self-test plants the artifacts.

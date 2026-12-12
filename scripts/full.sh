@@ -282,8 +282,10 @@ full_part_verdict() {
 ## `full.sh --shared-build DIR` once: the self-test, then Stage1 from the seed, written to DIR as
 ## `alatyr`, `alatyr.sha256`, `object` (the commit it built), `self-test.rc` and the logs. A part run
 ## with ALATYR_FULL_SHARED_BUILD=DIR takes that Stage1 instead of building one and does not repeat the
-## self-test, after checking all of it below. The FIXPOINT part never takes it: building Stage1 from the
-## seed and comparing it with Stage2 is that stage, so it builds its own and does not wait for the job.
+## self-test, after checking all of it below. The FIXPOINT part takes it only together with the seed's and
+## Stage1's GAS emitted by gate.yml's two fixpoint gas jobs (ALATYR_FULL_FIXPOINT_GAS, #2100): the seed
+## built that Stage1 in the build job, and scripts/fixpoint.sh (SEPARATE JOBS) builds Stage2 from it and
+## judges the three emissions as before. Given neither, it builds its own Stage1 from the seed, as before.
 ## full_part_has STAGE -> 0 when the chosen part's stages include STAGE (the table decides, not names)
 full_part_has() {
   [ -n "$FULL_PART" ] && printf '%s\n' "$FULL_PART_TABLE" | awk -v p="$FULL_PART" -v s="$1" '$1 == p && $2 == s { f = 1 } END { exit !f }'
@@ -301,6 +303,19 @@ full_shared_build_bad() {
   [ -s "$d/alatyr" ] || { echo "the shared build holds no Stage1 binary ($d/alatyr)"; return 0; }
   want="$(awk 'NR == 1 { print $1 }' "$d/alatyr.sha256" 2>/dev/null)"; got="$(full_sha256 "$d/alatyr")"
   [ -n "$want" ] && [ "$want" = "$got" ] || echo "the shared Stage1 hashes to '$got', the build job recorded '$want'"
+  return 0
+}
+## full_fixpoint_gas_bad PART-RUNS-FIXPOINT(0|1) SHARED-BUILD FIXPOINT-GAS -> stdout: why this run may not
+## take the build job's Stage1 / the fixpoint gas jobs' emissions; nothing when it may (#2100). The two
+## come together in the part that runs FIXPOINT and nowhere else: a FIXPOINT handed the shared Stage1
+## without the emissions would have no seed GAS to compare, and one handed the emissions alone no Stage1.
+full_fixpoint_gas_bad() {
+  if [ "$1" = 1 ]; then
+    [ -z "$2" ] && [ -n "$3" ] && echo "ALATYR_FULL_FIXPOINT_GAS is taken only with the build job's Stage1 (ALATYR_FULL_SHARED_BUILD)"
+    [ -n "$2" ] && [ -z "$3" ] && echo "the part that runs FIXPOINT takes the build job's Stage1 only with the fixpoint gas jobs' emissions (ALATYR_FULL_FIXPOINT_GAS)"
+  else
+    [ -z "$3" ] || echo "ALATYR_FULL_FIXPOINT_GAS is for the part that runs FIXPOINT"
+  fi
   return 0
 }
 ## full_e2e_took_shared E2E_LOG SNAPSHOT SHARED -> 0 when E2E measured the shared Stage1: it did not
@@ -331,6 +346,13 @@ _full_shared_build_self_test() {
   echo '*** e2e: all green ***' > "$d/e2e.log"; printf 'other bytes\n' > "$d/snap"
   ck "plant: E2E whose snapshot is another binary is refused" "$(full_e2e_took_shared "$d/e2e.log" "$d/snap" "$d/s/alatyr"; echo $?)" 1
   rm -f "$d/snap"; ck "plant: E2E with no snapshot is refused" "$(full_e2e_took_shared "$d/e2e.log" "$d/snap" "$d/s/alatyr"; echo $?)" 1
+  ## #2100: the FIXPOINT part takes the shared Stage1 and the gas jobs' emissions together, or neither.
+  ck "control: the FIXPOINT part with neither builds its own, as before" "$(full_fixpoint_gas_bad 1 '' '' | grep -c .)" 0
+  ck "control: the FIXPOINT part with both takes them" "$(full_fixpoint_gas_bad 1 sb gas | grep -c .)" 0
+  ck "control: another part with the shared Stage1 alone takes it" "$(full_fixpoint_gas_bad 0 sb '' | grep -c .)" 0
+  ck "plant: the FIXPOINT part with the shared Stage1 and no emissions is refused" "$(full_fixpoint_gas_bad 1 sb '' | grep -c .)" 1
+  ck "plant: the FIXPOINT part with emissions and no shared Stage1 is refused" "$(full_fixpoint_gas_bad 1 '' gas | grep -c .)" 1
+  ck "plant: emissions given to another part are refused" "$(full_fixpoint_gas_bad 0 sb gas | grep -c .)" 1
   rm -rf "$d"
   [ "$rc" = 0 ] && echo "ok   full gate self-test: a part takes the shared Stage1 only of its own object, self-test passed, hash matching ($n checks, #2073)"
   return "$rc"
@@ -558,7 +580,7 @@ if [ "${1:-}" = "--self-test" ]; then
   exit $?
 fi
 
-## The build job of gate.yml (#2073): the self-test and Stage1, once, for every part but FIXPOINT's.
+## The build job of gate.yml (#2073): the self-test and Stage1, once, for every part (FIXPOINT's since #2100).
 if [ "${1:-}" = "--shared-build" ]; then
   SB="${2:?usage: full.sh --shared-build <dir>}"
   [ -z "$FULL_PART" ] || { echo "FAIL: --shared-build serves the parts; it is not one (ALATYR_FULL_PART='$FULL_PART')" >&2; exit 2; }
@@ -622,18 +644,26 @@ fi
 ## A part given the build job's output (#2073) checks it and does not repeat the self-test; any other run
 ## runs it here, the FIXPOINT part included.
 SHARED_BUILD=""
+## FIXPOINT's Stage1 and the seed's and Stage1's GAS come from gate.yml's jobs only through these two,
+## which this script sets (below, #2100); never from the caller's environment.
+unset ALATYR_FIXPOINT_STAGE1 ALATYR_FIXPOINT_GAS_DIR
+_fg_why="$(full_fixpoint_gas_bad "$(full_part_has fixpoint && echo 1 || echo 0)" "${FULL_PART:+${ALATYR_FULL_SHARED_BUILD:-}}" "${ALATYR_FULL_FIXPOINT_GAS:-}")"
+if [ -n "$_fg_why" ]; then
+  echo "$(full_refused) — $_fg_why (gate.yml, #2100). $(full_refused_end)"
+  exit 1
+fi
 if [ -n "$FULL_PART" ] && [ -n "${ALATYR_FULL_SHARED_BUILD:-}" ]; then
-  if full_part_has fixpoint; then
-    echo "$(full_refused) — the part that runs FIXPOINT builds its own Stage1 from the seed; it was handed"
-    echo "    ALATYR_FULL_SHARED_BUILD (gate.yml, #2073). $(full_refused_end)"
-    exit 1
-  fi
   _sb_why="$(full_shared_build_bad "$ALATYR_FULL_SHARED_BUILD" "$(git rev-parse HEAD)")"
   if [ -n "$_sb_why" ]; then
     echo "$(full_refused) — $_sb_why (ALATYR_FULL_SHARED_BUILD, #2073). $(full_refused_end)"
     exit 1
   fi
   SHARED_BUILD="$(cd "$ALATYR_FULL_SHARED_BUILD" && pwd)"
+  if [ -n "${ALATYR_FULL_FIXPOINT_GAS:-}" ]; then
+    mkdir -p "$ALATYR_FULL_FIXPOINT_GAS"
+    export ALATYR_FIXPOINT_STAGE1="$SHARED_BUILD/alatyr" ALATYR_FIXPOINT_GAS_DIR="$(cd "$ALATYR_FULL_FIXPOINT_GAS" && pwd)"
+    echo "### FIXPOINT: Stage1 from gate.yml's build job, the seed's and Stage1's GAS from its fixpoint gas jobs (#2100) ###"
+  fi
   echo "### FULL GATE SELF-TEST (run once by gate.yml's build job, not here) ###"
   echo "  passed there for gate object $(cat "$SHARED_BUILD/object"): $(grep -cE '^ *ok ' "$SHARED_BUILD/self-test.log" 2>/dev/null) ok lines, rc=0"
 else
@@ -847,8 +877,9 @@ fi
 # way here, so it measures the compiler the serial gate measures, also on a FIXPOINT-red tree, where the
 # two binaries differ (#1570 review N1). The FIXPOINT part keeps the Stage2 it built (#1824). The rule
 # follows the table, not part names. Given the build job's Stage1 (#2073), every part but FIXPOINT's
-# takes it, E2E's part included, and E2E then measures it instead of rebuilding (checked after E2E).
-if [ -n "$SHARED_BUILD" ]; then
+# installs it here (FIXPOINT's builds Stage2 from it, #2100), E2E's part included, and E2E then
+# measures it instead of rebuilding (checked after E2E).
+if [ -n "$SHARED_BUILD" ] && ! full_part_has fixpoint; then
   echo "### PART $FULL_PART: Stage1 shared by gate.yml's build job (built once from the seed, sha256 $(cat "$SHARED_BUILD/alatyr.sha256")) ###"
   rm -f target/alatyr target/alatyr.s target/alatyr.o target/debug/alatyr target/debug/alatyr.s target/debug/alatyr.o
   mkdir -p target/debug

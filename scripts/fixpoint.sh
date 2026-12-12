@@ -183,7 +183,7 @@ seed_identity_check() { # version-file package-file seed-binary
 ## invocation, BEFORE the decision it is about — and in a SUBSHELL, because a `set -u` unbound
 ## variable or an arithmetic error inside a driven function unwinds to top level and ENDS THE
 ## SCRIPT, printing nothing at all; the completion marker below is what notices instead.
-FIXPOINT_SELFTEST_EXPECTED=70  # +15 for #2096: the background emissions' status files (a clean one, non-zero, missing, started early, a lost wait status, serial, the run's calls) and a TERMed job ending its command; +5 for #2043: RESEED OWED, DIVERGED (rc and line), an empty Stage1, a flagged run; +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
+FIXPOINT_SELFTEST_EXPECTED=88  # +18 for #2100: the emission jobs' artifacts (a good one taken fresh; missing, foreign object, none named, other kind, foreign compiler, failed, no status, empty, truncated, refused take; the emitter's exit; the wait both ways; the run's calls; the fetch self-test); +15 for #2096: the background emissions' status files (a clean one, non-zero, missing, started early, a lost wait status, serial, the run's calls) and a TERMed job ending its command; +5 for #2043: RESEED OWED, DIVERGED (rc and line), an empty Stage1, a flagged run; +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
 # The verdict at the end of a run, a function so the self-test drives the REAL decision (review of
 # PR #1105): a mid-promotion run (ALATYR_RESEED=1) must end at rc 4 and never print the fixpoint
 # line, even when seed == Stage1 == Stage2.
@@ -269,6 +269,70 @@ fp_bg_check() {
   fi
   [ ! -s "$FP_BG_DIR/$name.err" ] || tail -5 "$FP_BG_DIR/$name.err" | sed 's/^/      /'
   return 1
+}
+
+## SEPARATE JOBS (#2100). On a hosted 4-core runner the two overlapped emissions above did not reliably
+## beat the serial order (fixpoint part 35-66 minutes over ten runs, 12-11..12-12). So gate.yml runs each
+## of the two emissions on a runner of its own, and the fixpoint part takes them as artifacts:
+##   `fixpoint.sh --emit-gas seed DIR`          the seed's GAS (job `fixpoint gas (seed)`, needs nothing)
+##   `fixpoint.sh --emit-gas stage1 DIR STAGE1` Stage1's GAS, from the build job's Stage1 (needs `build`)
+## Each leaves in DIR: kind, object (the commit), compiler.sha256 (the binary that emitted), gas.s,
+## gas.sha256, rc and err. The fixpoint part runs this script with ALATYR_FIXPOINT_STAGE1 (the build job's
+## Stage1, which scripts/full.sh checked: this object, self-test passed, the recorded sha256) and
+## ALATYR_FIXPOINT_GAS_DIR (where seed/ and stage1/ arrive; seed.done and stage1.done say a fetch ended).
+## It builds Stage2 from that Stage1 and emits Stage2's GAS, then waits for both artifacts, takes each only
+## when fp_given_gas_bad finds nothing wrong, and copies them to target/gas_seed.s and target/gas1.s: the
+## same fixpoint_verdict then reads the same three files. Without the two variables nothing here runs.
+fp_sha256() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+fp_emit_gas() { # kind dir compiler -> the artifact in dir; returns the emission's exit
+  local kind="$1" d="$2" cc="$3" rc
+  rm -rf "$d"; mkdir -p "$d" || return 1
+  echo "$kind" > "$d/kind"; git -C "$ROOT" rev-parse HEAD > "$d/object"; fp_sha256 "$cc" > "$d/compiler.sha256"
+  "$cc" "$M" > "$d/gas.s" 2> "$d/err"; rc=$?
+  fp_sha256 "$d/gas.s" > "$d/gas.sha256"; echo "$rc" > "$d/rc"
+  echo "fixpoint gas: kind=$kind object=$(cat "$d/object") compiler=$(cat "$d/compiler.sha256") rc=$rc lines=$(wc -l < "$d/gas.s" | tr -d ' ')"
+  [ "$rc" = 0 ] || tail -5 "$d/err" | sed 's/^/      /'
+  return "$rc"
+}
+## fp_given_gas_bad DIR KIND OBJECT COMPILER-SHA256 -> stdout: why DIR is not KIND's GAS of OBJECT emitted
+## by that compiler, one reason; nothing when it is. A missing, foreign or empty artifact is never taken.
+fp_given_gas_bad() {
+  local d="$1" kind="$2" obj="$3" csha="$4" got
+  [ -d "$d" ] || { echo "no $kind GAS artifact ($d): its job did not run, failed early, or uploaded nothing"; return 0; }
+  got="$(cat "$d/kind" 2>/dev/null)"
+  [ "$got" = "$kind" ] || { echo "the $kind GAS artifact says kind '$got'"; return 0; }
+  got="$(cat "$d/object" 2>/dev/null)"
+  [ -n "$obj" ] && [ "$got" = "$obj" ] || { echo "the $kind GAS artifact is of object '$got', this run gates '$obj'"; return 0; }
+  got="$(cat "$d/compiler.sha256" 2>/dev/null)"
+  [ -n "$csha" ] && [ "$got" = "$csha" ] || { echo "the $kind GAS was emitted by the binary '$got', the $kind here is '$csha'"; return 0; }
+  got="$(cat "$d/rc" 2>/dev/null)"
+  [ "$got" = 0 ] || { echo "the $kind GAS emission exited rc='$got'"; return 0; }
+  [ -s "$d/gas.s" ] || { echo "the $kind GAS artifact holds no GAS (gas.s missing or empty)"; return 0; }
+  got="$(fp_sha256 "$d/gas.s")"
+  [ "$got" = "$(cat "$d/gas.sha256" 2>/dev/null)" ] || echo "the $kind gas.s hashes to '$got', its job recorded '$(cat "$d/gas.sha256" 2>/dev/null)'"
+  return 0
+}
+## fp_given_wait DIR SECONDS -> 0 once DIR/seed.done and DIR/stage1.done exist; 1 after SECONDS without both
+fp_given_wait() {
+  local t=0
+  while [ ! -f "$1/seed.done" ] || [ ! -f "$1/stage1.done" ]; do
+    [ "$t" -lt "$2" ] || return 1
+    sleep 5; t=$((t + 5))
+  done
+}
+## fp_given_take DIR KIND OBJECT COMPILER-SHA256 OUT -> 0 with the artifact's gas.s copied to OUT (a fresh
+## file: full.sh reads RESEED OWED only from GAS written during its run); else the FAIL line and 1
+fp_given_take() {
+  local why
+  rm -f "$5"
+  why="$(fp_given_gas_bad "$1/$2" "$2" "$3" "$4")"
+  if [ -n "$why" ]; then
+    echo "FAIL: $why"
+    cat "$1/$2.done" 2>/dev/null | head -3 | sed 's/^/      fetch: /'
+    tail -5 "$1/$2/err" 2>/dev/null | sed 's/^/      /'
+    return 1
+  fi
+  cp "$1/$2/gas.s" "$5"
 }
 
 fixpoint_seed_identity_selftest() { # work-dir
@@ -542,6 +606,66 @@ fixpoint_seed_identity_selftest() { # work-dir
     grep -qx 'fp_bg_check stage1-gas "Stage1'"'"'s GAS emission" "$FP_S1_GAS" || exit 3' "$ROOT/scripts/fixpoint.sh"
   _ck $? "the-run-does-not-check-both-emissions'-status"
 
+  # 2100 · the emissions of gate.yml's own jobs. Driven through the REAL fp_emit_gas / fp_given_gas_bad /
+  #        fp_given_take / fp_given_wait over a scratch directory; each PLANTED defect must be refused,
+  #        by its reason, and the control taken byte for byte as a file fresher than the run's start.
+  local G="$st/given" O CS t0 M="$st/pkg.al"
+  O="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"
+  printf 'pkg\n' > "$M"
+  printf '#!/bin/sh\nprintf "gas of %%s\\n" "$1"\n' > "$st/cc"; chmod +x "$st/cc"; CS="$(fp_sha256 "$st/cc")"
+  _gv() { # kind -> a good artifact of kind in $G/kind, emitted by the real fp_emit_gas
+    fp_emit_gas "$1" "$G/$1" "$st/cc" > /dev/null 2>&1
+  }
+  _why() { fp_given_gas_bad "$G/seed" seed "${1-$O}" "${2-$CS}"; }
+  _gv seed; out="$(_why)"
+  [ -z "$out" ] && [ -n "$O" ]; _ck $? "a-good-seed-GAS-artifact-was-refused($out)"
+  _gv seed; rm -rf "$G/seed"
+  case "$(_why)" in *'no seed GAS artifact'*) _ck 0 x ;; *) _ck 1 "a-missing-artifact-was-taken" ;; esac
+  _gv seed; echo 0123abcd > "$G/seed/object"
+  case "$(_why)" in *"of object '0123abcd'"*) _ck 0 x ;; *) _ck 1 "an-artifact-of-another-object-was-taken" ;; esac
+  _gv seed; case "$(_why '')" in *'this run gates'*) _ck 0 x ;; *) _ck 1 "an-artifact-was-taken-with-no-object-named" ;; esac
+  _gv seed; echo stage1 > "$G/seed/kind"
+  case "$(_why)" in *"says kind 'stage1'"*) _ck 0 x ;; *) _ck 1 "Stage1's-GAS-was-taken-as-the-seed's" ;; esac
+  _gv seed; case "$(_why "$O" 0000)" in *'emitted by the binary'*) _ck 0 x ;; *) _ck 1 "GAS-from-a-foreign-compiler-was-taken" ;; esac
+  _gv seed; echo 3 > "$G/seed/rc"
+  case "$(_why)" in *"exited rc='3'"*) _ck 0 x ;; *) _ck 1 "a-failed-emission-was-taken" ;; esac
+  _gv seed; rm "$G/seed/rc"
+  case "$(_why)" in *"exited rc=''"*) _ck 0 x ;; *) _ck 1 "an-emission-with-no-status-was-taken" ;; esac
+  _gv seed; : > "$G/seed/gas.s"; fp_sha256 "$G/seed/gas.s" > "$G/seed/gas.sha256"
+  case "$(_why)" in *'holds no GAS'*) _ck 0 x ;; *) _ck 1 "an-empty-GAS-artifact-was-taken" ;; esac
+  _gv seed; printf 'gas of' > "$G/seed/gas.s"
+  case "$(_why)" in *'gas.s hashes to'*) _ck 0 x ;; *) _ck 1 "a-truncated-GAS-artifact-was-taken" ;; esac
+  # fp_emit_gas itself: a compiler that fails leaves rc != 0 in the artifact, so it is refused downstream.
+  printf '#!/bin/sh\necho planted >&2\nexit 7\n' > "$st/ccbad"; chmod +x "$st/ccbad"
+  fp_emit_gas seed "$G/seed" "$st/ccbad" > /dev/null 2>&1; rc=$?
+  [ "$rc" = 7 ] && [ "$(cat "$G/seed/rc")" = 7 ]; _ck $? "fp_emit_gas-lost-the-emission's-exit(rc=$rc)"
+  # take: the control is copied byte for byte and fresh (full.sh's RESEED OWED reading needs mtime >= the
+  # run's start, so a copy keeping the artifact's old time would turn RESEED OWED into FAILURES).
+  _gv seed; touch -t 200001010000 "$G/seed/gas.s"; t0="$(date +%s)"
+  fp_given_take "$G" seed "$O" "$CS" "$st/taken.s" > "$st/o" 2>&1; rc=$?
+  [ "$rc" = 0 ] && cmp -s "$G/seed/gas.s" "$st/taken.s" && [ "$(stat -c %Y "$st/taken.s" 2>/dev/null || stat -f %m "$st/taken.s")" -ge "$t0" ]
+  _ck $? "a-good-artifact-was-not-taken-byte-for-byte-as-a-fresh-file(rc=$rc)"
+  echo 5 > "$G/seed/rc"; printf 'stale\n' > "$st/taken.s"
+  fp_given_take "$G" seed "$O" "$CS" "$st/taken.s" > "$st/o" 2>&1; rc=$?
+  [ "$rc" = 1 ] && [ ! -e "$st/taken.s" ] && grep -q "^FAIL: the seed GAS emission exited rc='5'" "$st/o"
+  _ck $? "a-refused-artifact-left-a-GAS-file-or-no-FAIL-line(rc=$rc)"
+  # wait: both markers end it; one missing is a timeout, not a pass.
+  rm -f "$G/seed.done" "$G/stage1.done"; : > "$G/seed.done"; : > "$G/stage1.done"
+  fp_given_wait "$G" 0; _ck $? "fp_given_wait-did-not-end-on-both-markers"
+  rm -f "$G/stage1.done"
+  ! fp_given_wait "$G" 0; _ck $? "fp_given_wait-ended-without-Stage1's-marker"
+  : > "$G/stage1.done"; rm -f "$G/seed.done"
+  ! fp_given_wait "$G" 0; _ck $? "fp_given_wait-ended-without-the-seed's-marker"
+  # the run takes both artifacts, each with its compiler's exit code, and judges them with the one verdict.
+  grep -qx '  fp_given_take "$FP_GIVEN" seed "$FP_OBJ" "$(fp_sha256 "$SEED")" target/gas_seed.s || exit 2' "$ROOT/scripts/fixpoint.sh" &&
+    grep -qx '  fp_given_take "$FP_GIVEN" stage1 "$FP_OBJ" "$(fp_sha256 "$ROOT/target/stage1")" target/gas1.s || exit 3' "$ROOT/scripts/fixpoint.sh" &&
+    [ "$(grep -cx 'fixpoint_verdict "${FP_MID_PROMOTION:-0}" target/gas_seed.s target/gas1.s target/gas2.s' "$ROOT/scripts/fixpoint.sh")" = 1 ]
+  _ck $? "the-run-does-not-take-both-artifacts-or-judges-them-apart"
+  # the fetch gate.yml's fixpoint part runs for each artifact: found, missing, unpacking failed, timed out
+  # and stale files each end in the marker fp_given_wait reads, saying which (its own planted rows).
+  bash "$ROOT/scripts/gate_fetch_artifact.sh" --self-test > "$st/o" 2>&1
+  _ck $? "the-artifact-fetch-self-test-failed($(grep -m3 FAIL "$st/o" | tr '\n' ' '))"
+
   printf '%s' "$bad" > "$st/bad"; printf '%s' "$k" > "$st/checks"; : > "$st/complete"
   if [ -n "$bad" ]; then echo "*** fixpoint seed-identity selftest: FAILED —$bad ***"; return 1; fi
   if [ "$k" -lt "$FIXPOINT_SELFTEST_EXPECTED" ]; then
@@ -558,9 +682,36 @@ fixpoint_seed_identity_selftest() { # work-dir
   echo "  no version before the comma, so the parse cannot become a rubber stamp; and the #1104"
   echo "  mid-promotion opt-in with its limits: a newer answer, a half bump and a foreign digest stay refused;"
   echo "  and the background emissions read from their status files (#2096): non-zero, missing, started"
-  echo "  before Stage1 exists and a lost wait status are red or read right, serially too"
+  echo "  before Stage1 exists and a lost wait status are red or read right, serially too; and the"
+  echo "  emission jobs' artifacts (#2100): missing, of another object or kind, from a foreign compiler,"
+  echo "  failed, empty or truncated are refused, and a good one is taken byte for byte as a fresh file"
   return 0
 }
+
+## gate.yml's two emission jobs (SEPARATE JOBS above): one GAS emission, recorded as an artifact. The
+## judging is the fixpoint part's, so neither the self-test nor the seed identity runs here.
+if [ "${1:-}" = "--emit-gas" ]; then
+  FP_EMIT_DIR="${3:?usage: fixpoint.sh --emit-gas seed DIR | --emit-gas stage1 DIR STAGE1}"
+  case "${2:-}" in
+    seed) [ -z "${4:-}" ] || { echo "FAIL: --emit-gas seed takes no compiler: it is seed/alatyr" >&2; exit 2; }
+      fp_emit_gas seed "$FP_EMIT_DIR" "$SEED"; exit $? ;;
+    stage1) [ -s "${4:-}" ] || { echo "FAIL: --emit-gas stage1 wants the build job's Stage1, got '${4:-}'" >&2; exit 2; }
+      ## Run from target/stage1, the path the serial order runs it from: it finds lib/ relative to itself.
+      mkdir -p "$ROOT/target"; rm -f "$ROOT/target/stage1"
+      cp "$4" "$ROOT/target/stage1" && chmod 755 "$ROOT/target/stage1" || { echo "FAIL: could not install '$4' as target/stage1"; exit 2; }
+      fp_emit_gas stage1 "$FP_EMIT_DIR" "$ROOT/target/stage1"; exit $? ;;
+    *) echo "FAIL: --emit-gas seed|stage1, got '${2:-}'" >&2; exit 2 ;;
+  esac
+fi
+
+## The fixpoint part of gate.yml (SEPARATE JOBS above): both variables, or neither.
+FP_GIVEN=""
+if [ -n "${ALATYR_FIXPOINT_STAGE1:-}" ] || [ -n "${ALATYR_FIXPOINT_GAS_DIR:-}" ]; then
+  if [ -z "${ALATYR_FIXPOINT_STAGE1:-}" ] || [ -z "${ALATYR_FIXPOINT_GAS_DIR:-}" ]; then
+    echo "FAIL: ALATYR_FIXPOINT_STAGE1 and ALATYR_FIXPOINT_GAS_DIR are given together or not at all (#2100)"; exit 2
+  fi
+  FP_GIVEN="$ALATYR_FIXPOINT_GAS_DIR"; FP_OBJ="$(git rev-parse HEAD)"
+fi
 
 step "seed identity — seed/VERSION's CURRENT SEED block vs the committed tree"
 FP_ST="$ROOT/target/fixpoint-selftest"
@@ -600,6 +751,32 @@ rm -f "$ROOT/target/debug/alatyr" "$ROOT/target/debug/alatyr.s" "$ROOT/target/de
 ## An early exit (a failed build) must not leave an emission running into the next stage's files.
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 
+## Stage2 from target/stage1 is in target/debug/alatyr: keep a copy and emit its GAS (both orders).
+fp_stage2_gas() {
+  STAGE2="$ROOT/target/debug/alatyr"
+  [ -x "$STAGE2" ] || { echo "FAIL: Stage1 did not build target/debug/alatyr"; exit 3; }
+  cp "$STAGE2" "$ROOT/target/stage2"
+  "$ROOT/target/stage2" "$M" > target/gas2.s 2>/dev/null
+  echo "stage2=$(wc -l < target/gas2.s) lines"
+}
+
+if [ -n "$FP_GIVEN" ]; then
+  ## SEPARATE JOBS (#2100): the build job's Stage1, the two emissions from their own jobs.
+  step "Stage1 — the committed seed built it in gate.yml's build job (scripts/full.sh --shared-build)"
+  rm -f target/gas_seed.s target/gas1.s target/gas2.s "$ROOT/target/stage1" "$ROOT/target/stage2"
+  [ -s "$ALATYR_FIXPOINT_STAGE1" ] || { echo "FAIL: no Stage1 at ALATYR_FIXPOINT_STAGE1='$ALATYR_FIXPOINT_STAGE1'"; exit 2; }
+  cp "$ALATYR_FIXPOINT_STAGE1" "$ROOT/target/stage1" && chmod 755 "$ROOT/target/stage1" || { echo "FAIL: could not install Stage1 as target/stage1"; exit 2; }
+  echo "stage1: sha256 $(fp_sha256 "$ROOT/target/stage1") (object $FP_OBJ)"
+  step "Stage2 — Stage1 builds the tree -> target/debug/alatyr (then emits GAS)"
+  "$ROOT/target/stage1" build "$M" >/dev/null 2>&1
+  fp_stage2_gas
+  step "gas — the seed's and Stage1's, emitted by gate.yml's fixpoint gas jobs"
+  fp_given_wait "$FP_GIVEN" "${ALATYR_FIXPOINT_GAS_WAIT:-7200}" || {
+    echo "FAIL: the seed's and Stage1's GAS artifacts did not both arrive in ${ALATYR_FIXPOINT_GAS_WAIT:-7200}s ($FP_GIVEN/{seed,stage1}.done)"; exit 2; }
+  fp_given_take "$FP_GIVEN" seed "$FP_OBJ" "$(fp_sha256 "$SEED")" target/gas_seed.s || exit 2
+  fp_given_take "$FP_GIVEN" stage1 "$FP_OBJ" "$(fp_sha256 "$ROOT/target/stage1")" target/gas1.s || exit 3
+  echo "seed=$(wc -l < target/gas_seed.s) stage1=$(wc -l < target/gas1.s) lines"
+else
 step "Stage1 — the committed seed builds the tree (alatyr build) -> target/debug/alatyr or legacy target/alatyr"
 SEED_LOG="$ROOT/target/fixpoint_seedbuild.log"
 ## The seed's GAS (the `gas` step below) is emitted while the seed builds Stage1. The copies a previous
@@ -630,11 +807,8 @@ step "Stage2 — Stage1 builds the tree -> target/debug/alatyr (then emits GAS)"
 fp_bg_check seed-gas "the seed's GAS emission" "$FP_SEED_GAS" || exit 2
 fp_bg_check stage1-gas "Stage1's GAS emission" "$FP_S1_GAS" || exit 3
 echo "seed=$(wc -l < target/gas_seed.s) stage1=$(wc -l < target/gas1.s) lines"
-STAGE2="$ROOT/target/debug/alatyr"
-[ -x "$STAGE2" ] || { echo "FAIL: Stage1 did not build target/debug/alatyr"; exit 3; }
-cp "$STAGE2" "$ROOT/target/stage2"
-"$ROOT/target/stage2" "$M" > target/gas2.s 2>/dev/null
-echo "stage2=$(wc -l < target/gas2.s) lines"
+fp_stage2_gas
+fi
 
 step "self-sufficiency — Stage1 builds+links+runs an arbitrary program (no seed at runtime)"
 printf 'main := fn() -> u64 { return 7 + 35 }\n' > target/smoke.al
