@@ -545,6 +545,11 @@ if [ "${1:-}" = "--self-test" ]; then
   bash "$ROOT/scripts/land.sh" --self-test
   _full_land_self_test_rc=$?
   [ "$_full_land_self_test_rc" = 0 ] || exit "$_full_land_self_test_rc"
+  # The pending follow's reader (#2079): planted repositories with a bare origin — a follow on the gate's
+  # base is applied by exactly its lines, one of another object is ignored, a malformed one refuses.
+  bash "$ROOT/scripts/pending_follow.sh" --self-test
+  _full_pending_follow_self_test_rc=$?
+  [ "$_full_pending_follow_self_test_rc" = 0 ] || exit "$_full_pending_follow_self_test_rc"
   # The progen nightly's issue hook (#1128): which backend a finding blames, and open / comment /
   # reopen on its marker. A hook nobody has seen decide is a hook that opens nothing on a red night.
   python3 "$ROOT/scripts/progen_report.py" --self-test || exit 1
@@ -704,6 +709,28 @@ if [ -z "$ce_cover" ]; then
   echo "    what it compared is unknown. $(full_refused_end)"
   exit 1
 fi
+
+# The PENDING FOLLOW (#2079). The merge queue pushes a green object alone and defers its baselines
+# follow into the next merge (#2074); until that merge lands, main's committed baselines lag by that one
+# follow, and a lagging xbackend baseline turns every gate on main red on its ratchet (#1309). The queue
+# publishes the follow on origin (refs/queue/pending-follow); when its gated object is this gate's base
+# and this tree does not carry it yet, the xbackend, IR and x86 legacy ratchets below read the baselines
+# moved by exactly that follow (scripts/pending_follow.sh, land.sh fm_follow_texts: the follow commit's
+# own arithmetic). No threshold moves by anything but the gated object's measured moves. A published
+# follow that does not read REFUSES the gate before any stage: the queue's fault, never the PR's.
+echo '### PENDING FOLLOW (the queue'"'"'s deferred baselines follow, read where this gate'"'"'s base is its object) ###'
+PF_EFF="$LOGDIR/pending-follow"; PF_LOG="$LOGDIR/full_pending_follow.log"
+bash scripts/pending_follow.sh --resolve "$PF_EFF" > "$PF_LOG" 2>&1
+pf_rc=$?
+cat "$PF_LOG"
+pf_line="$(grep -E '^pending follow applied: ' "$PF_LOG" | tail -1)"
+if [ "$pf_rc" != 0 ] || [ -z "$pf_line" ]; then
+  echo "$(full_refused) before any stage ran — the queue's pending follow on origin does not read (above),"
+  echo "    so what this gate's baselines are is unknown (#2079). $(full_refused_end)"
+  exit 1
+fi
+## pf_baseline FILE -> the baseline a ratchet reads: the pending follow's moved copy when it moved FILE
+pf_baseline() { if [ -f "$PF_EFF/$1" ]; then echo "$PF_EFF/$1"; else echo "$ROOT/$1"; fi; }
 
 # The SPEC-PIN check (issue #1000). A text join over the five places this repository states one number —
 # `src/spec_revision.al`, README.md, AGENTS.md "The pin", scripts/package_cli_test.sh's expected
@@ -1170,10 +1197,12 @@ irc_run() {
   if [ -z "$FULL_PART" ]; then
     [ -n "$irc_ran_all" ] && return 0
     irc_ran_all=1; irc_slice=all
-    ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --part all --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
-  else
-    ALATYR="$ROOT/target/debug/alatyr" bash scripts/ir_census.sh --gate --quiet --part "$1" --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
   fi
+  ## The floors and ceilings as the pending follow moves them (#2079, PENDING FOLLOW above).
+  ALATYR="$ROOT/target/debug/alatyr" ALATYR_IR_TARGETS_BASELINE="$(pf_baseline scripts/ir_census.targets.baseline)" \
+    ALATYR_IR_SRC_BASELINE="$(pf_baseline scripts/ir_census.src.baseline)" \
+    ALATYR_IR_X86_BASELINE="$(pf_baseline scripts/ir_census.x86legacy.baseline)" \
+    bash scripts/ir_census.sh --gate --quiet --part "$irc_slice" --jobs "${ALATYR_IR_JOBS:-8}" >> "$IRV_LOG" 2>&1
   irc_rc=$?
   grep -E "^(ir_census self-test:|ir self-test:|  (set|corpus|lib/|src/) |ir census gate:|\*\*\* ir census gate|ir coverage per backend:|  backend |  (x86_64|aarch64|riscv64|wasm) +[0-9]|ir targets gate:|\*\*\* ir targets|ir targets ratchet:|ir src ratchet:|\*\*\* ir src ratchet|  ack: |x86 emission census|  (generic instances:|broken walks|refused )|x86 legacy (gate|ratchet):|\*\*\* x86 legacy|ir census phases)" "$IRV_LOG"
 }
@@ -1309,7 +1338,8 @@ XB_LOG="$LOGDIR/full_xbackend.log"
 ## missing proof line. Lowering the count passes and says to tighten the baseline in the same PR.
 bash scripts/xbackend_diff.sh --self-test >> "$XB_LOG" 2>&1
 xd_st_rc=$?
-bash scripts/xbackend_diff.sh --ratchet "$ROOT/target/corpus-manifest/observed.manifest" >> "$XB_LOG" 2>&1
+## The line as the pending follow moves it (#2079, PENDING FOLLOW above); the committed one otherwise.
+bash scripts/xbackend_diff.sh --ratchet --baseline "$(pf_baseline scripts/xbackend_diff.baseline)" "$ROOT/target/corpus-manifest/observed.manifest" >> "$XB_LOG" 2>&1
 xd_rc=$?
 ## `xbackend x86fix:` names each row the x86fix figure holds outside the line (#1526), so the gate log
 ## the queue and a hand landing read (`land.sh --xbackend-follow`) can name them in the baseline commit.

@@ -44,10 +44,16 @@
 #   scripts/land.sh --self-test          exercise the PR-shape, provenance and oracle-commit deciders
 #                                        without GitHub or a merge
 #   scripts/land.sh --follow-into-merge <merge-sha> <gate-lines> <gated-sha> <PR>...
-#       #2074: rebuild <merge-sha>, composed on <gated-sha>, with the IR floors and x86 legacy ceilings
-#       the gate lines move set inside the merge commit, and a `Baselines-follow:` section quoting
-#       them; prints `follow-merge: commit <sha> floors+K` or `follow-merge: none`. The queue's
-#       pending follow (scripts/queue.sh). The provenance walk checks such a merge (follow_merge_ok).
+#       #2074: rebuild <merge-sha>, composed on <gated-sha>, with the baselines the gate lines move
+#       (the xbackend line since #2079, the IR floors, the x86 legacy ceilings) set inside the merge
+#       commit, and a `Baselines-follow:` section quoting them; prints `follow-merge: commit <sha>
+#       paths+N rows+M floors+K` or `follow-merge: none`. The queue's pending follow
+#       (scripts/queue.sh). The provenance walk checks such a merge (follow_merge_ok).
+#   scripts/land.sh --pending-baselines <message-file> <base-sha> <dir>
+#       #2079: the queue's published pending follow (refs/queue/pending-follow) as the gate of a tree
+#       on <base-sha> reads it: exit 0 and the moved baselines under <dir> when it is the follow of that
+#       base and this tree does not carry it yet; 4 when it is not this gate's; 1 when it does not read.
+#       scripts/pending_follow.sh drives it.
 #   scripts/land.sh --baselines-follow <gated-sha> <gate-log> <PR>...   (also: --xbackend-follow)
 #       PHASE 6c alone (#1383): when the gate log's `xbackend diff:` line reports new-paths/new-rows
 #       or x86fix-paths/x86fix-rows (#1526), or its IR stage reports a floor that GREW (#1957), make
@@ -1198,22 +1204,25 @@ xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
   return 1
 }
 
-## THE FOLLOW RIDES IN THE NEXT MERGE (#2074). A follow commit of its own is one more first-parent
-## commit per landing (15 of 47 in the week to 2026-12-11), and main's tip is then an object no gate
-## ran on. So when a queue landing moves only the IR floors and x86 legacy ceilings, the queue records
-## the gate's lines as a PENDING follow and pushes the gated object alone; the NEXT merge it composes
-## onto that object carries the follow inside the merge commit, before that merge is gated. Those
-## files are only looser while they lag (a floor lower, a ceiling higher than measured), so the slack
-## is one landing's delta and no gate turns red on it; the queue's gate always applies the follow
-## first, so no landing can use the slack. An xbackend move is never deferred: a baseline below the
-## measured count makes every gate on main red on the ratchet (#1309), so it keeps its follow commit.
+## THE FOLLOW RIDES IN THE NEXT MERGE (#2074, #2079). A follow commit of its own is one more
+## first-parent commit per landing (15 of 47 in the week to 2026-12-11), and main's tip is then an
+## object no gate ran on. So the queue records the gate's lines as a PENDING follow and pushes the gated
+## object alone; the NEXT merge it composes onto that object carries the follow inside the merge commit,
+## before that merge is gated. The floors and ceilings are only looser while they lag, by one landing's
+## delta, and the queue's gate applies the follow first, so no landing uses the slack. The xbackend
+## baseline lagging would be worse: below the measured count it makes every gate on main red on the
+## ratchet (#1309). So the queue also publishes the pending follow on origin (refs/queue/pending-follow,
+## queue.sh), and every gate whose base is the gated object reads its baselines moved by exactly that
+## follow (`--pending-baselines` below, scripts/pending_follow.sh) — then the xbackend move rides in
+## the next merge too (#2079).
 ##
 ## The merge carries the gate's lines in its message, `Baselines-follow: <gated sha> (…)` and below it
-## each line quoted with two spaces: the xbackend line (its move is zero), the three "held" lines, and
-## every GREW/FELL line. follow_merge_ok proves, from the commit alone, that its baseline files are its
-## first parent's moved by exactly those lines (the same fl_follow_text arithmetic as the follow commit)
-## and that no member changed any of them. The provenance walk (PHASE 1b) asks it of every merge that
-## carries the section; a merge without one is what it was before.
+## each line quoted with two spaces: the xbackend line and its `xbackend x86fix:` rows, the three "held"
+## lines, and every GREW/FELL line. follow_merge_ok proves, from the commit alone, that its baseline
+## files are its first parent's moved by exactly those lines (fm_follow_texts: the same
+## xb_follow_baseline_text and fl_follow_text arithmetic as the follow commit) and that no member
+## changed any of them. The provenance walk (PHASE 1b) asks it of every merge that carries the section;
+## a merge without one is what it was before.
 FM_SECTION='Baselines-follow:'
 FM_FILES="$XB_BASELINE $FL_SRC $FL_TARGETS $FL_X86"
 fm_quote_lines() { # gate-log -> the lines a follow is computed from, verbatim, in log order
@@ -1236,14 +1245,45 @@ fm_section() { # message
     on { exit }
     END { if (!q) exit 1 }' || { echo "  REFUSE: the '$FM_SECTION' section quotes no gate line"; return 1; }
 }
+## The baseline files a follow's gate lines move, each as it is in BASE moved by exactly those lines:
+## the xbackend baseline by new + x86fix (xb_follow_baseline_text; the x86fix rows named as
+## xb_follow_x86fix_rows asks), each floor or ceiling by fl_follow_text (A checked against BASE's file).
+## Writes each moved file's new text to DIR/<path> and prints the paths, one per line; nothing when the
+## lines move nothing. 1 REFUSE (says why): the one place a carried or pending follow is computed.
+fm_follow_texts() { # base lines-file dir
+  local base="$1" lines="$2" dir="$3" line cov np nr fp fr grew f text out=""
+  line="$(xb_follow_gate_line "$lines")" || { printf '%s\n' "$line"; return 1; }
+  cov="$(xb_follow_coverage "$line")" ||
+    { echo "  REFUSE: the follow's 'xbackend diff:' line names no new-paths=/new-rows= pair: $line"; return 1; }
+  read -r np nr fp fr <<< "$cov"
+  text="$(xb_follow_x86fix_rows "$lines" "$fp" "$fr")" || { printf '%s\n' "$text"; return 1; }
+  grew="$(fl_follow_grew "$lines")" || { printf '%s\n' "$grew"; return 1; }
+  if [ "$((np + fp))" != 0 ] || [ "$((nr + fr))" != 0 ]; then
+    text="$(xb_follow_baseline_text "$(git show "$base:$XB_BASELINE" 2>/dev/null)" "$((np + fp))" "$((nr + fr))")" ||
+      { echo "  REFUSE: $XB_BASELINE in $base is malformed (one paths= and one rows= line, decimal)"; return 1; }
+    mkdir -p "$dir/$(dirname "$XB_BASELINE")" && printf '%s\n' "$text" > "$dir/$XB_BASELINE" ||
+      { echo "  REFUSE: could not write $dir/$XB_BASELINE"; return 1; }
+    out="$XB_BASELINE"
+  fi
+  for f in $(printf '%s\n' "$grew" | awk 'NF { print $1 }' | sort -u); do
+    git cat-file -e "$base:$f" 2>/dev/null || { echo "  REFUSE: $base has no $f to move"; return 1; }
+    text="$(fl_follow_text "$(git show "$base:$f" 2>/dev/null)" "$(printf '%s\n' "$grew" | awk -v f="$f" '$1 == f')")" ||
+      { printf '%s\n' "$text"; return 1; }
+    mkdir -p "$dir/$(dirname "$f")" && printf '%s\n' "$text" > "$dir/$f" || { echo "  REFUSE: could not write $dir/$f"; return 1; }
+    out="${out:+$out
+}$f"
+  done
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
 ## Does merge M carry exactly the follow its section names? 0 yes; 3 it has no section (nothing to
 ## check); 1 REFUSE, with the reasons. M has two parents, the first is the section's gated object; the
-## quoted lines read as a follow (fl_follow_grew: the held lines, A against the floor) with a zero
-## xbackend move; no member changed a baseline file (each is the same at the merge base and the second
-## parent); each moved file is its first parent's with exactly the grown keys set (fl_follow_text) and
-## passes fl_shape_ok; every other baseline file is the first parent's byte for byte.
+## quoted lines read as a follow (fm_follow_texts: the xbackend line and its x86fix rows, the held
+## lines, A against the floor) that moves something; no member changed a baseline file (each is the
+## same at the merge base and the second parent); each moved file is its first parent's moved by
+## exactly those lines (a floors file also passes fl_shape_ok); every other baseline file is the first
+## parent's byte for byte.
 follow_merge_ok() { # merge
-  local m="$1" sec rc sha p1 p2 mb lines cov np nr fp fr grew f want fail=0 tmp
+  local m="$1" sec rc sha p1 p2 mb lines moved f fail=0 tmp dir
   sec="$(fm_section "$(git log -1 --format=%B "$m" 2>/dev/null)")"; rc=$?
   [ "$rc" = 3 ] && return 3
   [ "$rc" = 0 ] || { printf '%s\n' "$sec"; return 1; }
@@ -1252,56 +1292,53 @@ follow_merge_ok() { # merge
     { echo "  REFUSE: $m carries a follow but is not a two-parent merge"; return 1; }
   p1="$(git rev-parse "$m^1")"; p2="$(git rev-parse "$m^2")"
   [ "$p1" = "$sha" ] || { echo "  REFUSE: $m carries the follow of $sha, but its first parent is $p1"; return 1; }
-  tmp="$(git rev-parse --absolute-git-dir)/fm-lines.$$"; printf '%s\n' "$lines" > "$tmp"
-  cov="$(xb_follow_coverage "$(xb_follow_gate_line "$tmp")")" ||
-    { rm -f "$tmp"; echo "  REFUSE: the follow in $m quotes no one readable 'xbackend diff:' line"; return 1; }
-  read -r np nr fp fr <<< "$cov"
-  [ "$((np + fp))" = 0 ] && [ "$((nr + fr))" = 0 ] ||
-    { rm -f "$tmp"; echo "  REFUSE: the follow in $m quotes an xbackend move; that one is a follow commit of its own"; return 1; }
-  grew="$(fl_follow_grew "$tmp")" || { rm -f "$tmp"; printf '%s\n' "$grew"; return 1; }
-  rm -f "$tmp"
-  [ -n "$grew" ] || { echo "  REFUSE: the follow in $m quotes no GREW or FELL line"; return 1; }
-  mb="$(git merge-base "$p1" "$p2" 2>/dev/null)" || { echo "  REFUSE: $m's parents have no merge base"; return 1; }
+  tmp="$(git rev-parse --absolute-git-dir)/fm-lines.$$"; dir="$tmp.d"; rm -rf "$dir"
+  printf '%s\n' "$lines" > "$tmp"
+  moved="$(fm_follow_texts "$p1" "$tmp" "$dir")" || { rm -rf "$tmp" "$dir"; printf '%s\n' "$moved"; return 1; }
+  [ -n "$moved" ] || { rm -rf "$tmp" "$dir"; echo "  REFUSE: the follow in $m moves nothing (no xbackend move, no GREW or FELL line)"; return 1; }
+  mb="$(git merge-base "$p1" "$p2" 2>/dev/null)" || { rm -rf "$tmp" "$dir"; echo "  REFUSE: $m's parents have no merge base"; return 1; }
   for f in $FM_FILES; do
     [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" = "$(git rev-parse -q --verify "$p2:$f" 2>/dev/null)" ] ||
       { echo "  REFUSE: the member merged by $m changes $f; a follow does not ride on that merge"; fail=1; continue; }
-    if printf '%s\n' "$grew" | awk -v f="$f" '$1 == f { x = 1 } END { exit !x }'; then
-      want="$(fl_follow_text "$(git show "$p1:$f" 2>/dev/null)" "$(printf '%s\n' "$grew" | awk -v f="$f" '$1 == f')")" ||
-        { printf '%s\n' "$want"; fail=1; continue; }
-      [ "$(printf '%s\n' "$want" | git hash-object --stdin)" = "$(git rev-parse "$m:$f" 2>/dev/null)" ] &&
+    if printf '%s\n' "$moved" | grep -qxF "$f"; then
+      [ "$(git hash-object "$dir/$f")" = "$(git rev-parse "$m:$f" 2>/dev/null)" ] &&
         [ "$(git ls-tree "$p1" -- "$f" | cut -d' ' -f1)" = "$(git ls-tree "$m" -- "$f" | cut -d' ' -f1)" ] ||
-        { echo "  REFUSE: $f in $m is not its first parent's with exactly the quoted lines' figures set"; fail=1; continue; }
-      fl_shape_ok "$f" "$f in $m" "$(git show "$p1:$f" 2>/dev/null)" "$(git show "$m:$f" 2>/dev/null)" || fail=1
+        { echo "  REFUSE: $f in $m is not its first parent's moved by exactly the quoted lines' figures"; fail=1; continue; }
+      [ "$f" = "$XB_BASELINE" ] ||
+        fl_shape_ok "$f" "$f in $m" "$(git show "$p1:$f" 2>/dev/null)" "$(git show "$m:$f" 2>/dev/null)" || fail=1
     else
       [ "$(git rev-parse -q --verify "$p1:$f" 2>/dev/null)" = "$(git rev-parse -q --verify "$m:$f" 2>/dev/null)" ] ||
         { echo "  REFUSE: $m changes $f, which its follow does not move"; fail=1; }
     fi
   done
+  rm -rf "$tmp" "$dir"
   return "$fail"
 }
 ## Build the merge that carries a pending follow: M's parents, M's message plus the section, M's tree
-## with each moved baseline set from its first parent's file. Moves no checkout. Prints
-## `follow-merge: commit <sha> floors+K`, or `follow-merge: none` when the lines move nothing; exits 1
-## with the reasons on anything it refuses, and the caller publishes the follow as a commit of its own
-## (`--baselines-follow`) before it composes again: a follow is never dropped.
+## with each moved baseline set from its first parent's file (fm_follow_texts). Moves no checkout.
+## Prints `follow-merge: commit <sha> paths+N rows+M floors+K` (the xbackend move and the moved floors
+## and ceilings; #2079 — before it, `follow-merge: commit <sha> floors+K`, floors only), or
+## `follow-merge: none` when the lines move nothing; exits 1 with the reasons on anything it refuses,
+## and the caller publishes the follow as a commit of its own (`--baselines-follow`) before it composes
+## again: a follow is never dropped.
 fm_follow_merge() { # merge gate-lines gated PR...
-  local m="$1" log="$2" gated="$3" grew idx f text mode blob tree c prs; shift 3
+  local m="$1" log="$2" gated="$3" moved dir idx f mode blob tree c prs np nr fp fr nfl; shift 3
   [ "$(git rev-list --parents -n 1 "$m" 2>/dev/null | wc -w | tr -d ' ')" = 3 ] ||
     { echo "  REFUSE: $m is not a two-parent merge"; return 1; }
   [ "$(git rev-parse "$m^1")" = "$(git rev-parse -q --verify "$gated^{commit}" 2>/dev/null)" ] ||
     { echo "  REFUSE: $m is not composed on the gated object $gated: main moved, the follow is stale"; return 1; }
-  grew="$(fl_follow_grew "$log")" || { printf '%s\n' "$grew"; return 1; }
-  [ -n "$grew" ] || { echo "follow-merge: none"; return 0; }
+  dir="$(git rev-parse --absolute-git-dir)/fm-follow-texts.$$"; rm -rf "$dir"
+  moved="$(fm_follow_texts "$gated" "$log" "$dir")" || { rm -rf "$dir"; printf '%s\n' "$moved"; return 1; }
+  [ -n "$moved" ] || { rm -rf "$dir"; echo "follow-merge: none"; return 0; }
   idx="$(git rev-parse --absolute-git-dir)/fm-follow-index.$$"
-  GIT_INDEX_FILE="$idx" git read-tree "$m" || { rm -f "$idx"; echo "  REFUSE: could not read $m"; return 1; }
-  for f in $(printf '%s\n' "$grew" | awk 'NF { print $1 }' | sort -u); do
-    text="$(fl_follow_text "$(git show "$gated:$f" 2>/dev/null)" "$(printf '%s\n' "$grew" | awk -v f="$f" '$1 == f')")" ||
-      { rm -f "$idx"; printf '%s\n' "$text"; return 1; }
+  GIT_INDEX_FILE="$idx" git read-tree "$m" || { rm -rf "$idx" "$dir"; echo "  REFUSE: could not read $m"; return 1; }
+  for f in $moved; do
     mode="$(git ls-tree "$m" -- "$f" | cut -d' ' -f1)"
-    [ -n "$mode" ] && blob="$(printf '%s\n' "$text" | git hash-object -w --stdin)" &&
+    [ -n "$mode" ] && blob="$(git hash-object -w "$dir/$f")" &&
       GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$mode,$blob,$f" ||
-      { rm -f "$idx"; echo "  REFUSE: could not stage $f"; return 1; }
+      { rm -rf "$idx" "$dir"; echo "  REFUSE: could not stage $f"; return 1; }
   done
+  rm -rf "$dir"
   tree="$(GIT_INDEX_FILE="$idx" git write-tree)" || { rm -f "$idx"; echo "  REFUSE: could not write the tree"; return 1; }
   rm -f "$idx"
   prs="$(printf '#%s, ' "$@" | sed 's/, $//')"
@@ -1311,14 +1348,55 @@ fm_follow_merge() { # merge gate-lines gated PR...
         } | git commit-tree "$tree" -p "$(git rev-parse "$m^1")" -p "$(git rev-parse "$m^2")")" ||
     { echo "  REFUSE: git commit-tree failed"; return 1; }
   follow_merge_ok "$c" || return 1
-  echo "follow-merge: commit $c floors+$(printf '%s' "$grew" | grep -c .)"
+  read -r np nr fp fr <<< "$(xb_follow_coverage "$(xb_follow_gate_line "$log")")"
+  nfl="$(fl_follow_grew "$log" | grep -c .)"
+  echo "follow-merge: commit $c paths+$((np + fp)) rows+$((nr + fr)) floors+$nfl"
+}
+## THE PENDING FOLLOW AS A GATE READS IT (#2079). The queue publishes its pending follow on origin as
+## refs/queue/pending-follow: one parentless commit whose message is `queue: pending follow of <gated>`
+## and then the same `Baselines-follow:` section the carrying merge will hold (queue.sh
+## queue_pending_publish_ref). A gate whose base is that gated object measures a tree in which the
+## follow has not landed yet, so its ratchets read the baselines moved by exactly that follow — the
+## arithmetic of fm_follow_texts, on the gated object's files. Exactly one of:
+##   0  applied: each moved file's text written to DIR/<path>; prints `pending-baselines: applied <gated> <path>...`
+##   4  not this gate's: prints `pending-baselines: none — <why>` (another base; or this tree already
+##      moves a file the follow moves — the merge carrying it, or a change moving it itself — so the
+##      follow is not applied twice)
+##   1  REFUSE: the message does not read as a pending follow, or its lines do not read against the
+##      gated object's baselines. The gate refuses before any stage: the queue published it, so it is
+##      infrastructure, never the PR's fault, and it is never read as "none".
+pending_baselines() { # message-file base dir
+  local msg="$1" base="$2" dir="$3" sec rc g tmp moved f
+  sec="$(fm_section "$(cat "$msg" 2>/dev/null)")"; rc=$?
+  [ "$rc" = 3 ] && { echo "  REFUSE: the pending follow carries no '$FM_SECTION' section"; return 1; }
+  [ "$rc" = 0 ] || { printf '%s\n' "$sec"; return 1; }
+  g="$(printf '%s\n' "$sec" | head -n 1)"
+  [ "$(head -n 1 "$msg")" = "queue: pending follow of $g" ] ||
+    { echo "  REFUSE: the pending follow's subject is not 'queue: pending follow of $g'"; return 1; }
+  tmp="$(git rev-parse --absolute-git-dir)/pf-lines.$$"; printf '%s\n' "$sec" | tail -n +2 > "$tmp"
+  fl_follow_grew "$tmp" > /dev/null && xb_follow_coverage "$(xb_follow_gate_line "$tmp")" > /dev/null ||
+    { fl_follow_grew "$tmp"; rm -f "$tmp"; echo "  REFUSE: the pending follow of $g does not read as a follow"; return 1; }
+  if [ "$g" != "$base" ]; then
+    rm -f "$tmp"; echo "pending-baselines: none — it is the follow of $g; this gate's base is $base"; return 4
+  fi
+  rm -rf "$dir"; mkdir -p "$dir" || { rm -f "$tmp"; echo "  REFUSE: could not make $dir"; return 1; }
+  moved="$(fm_follow_texts "$g" "$tmp" "$dir")" || { rm -f "$tmp"; printf '%s\n' "$moved"; return 1; }
+  rm -f "$tmp"
+  [ -n "$moved" ] || { echo "  REFUSE: the pending follow of $g moves nothing"; return 1; }
+  for f in $moved; do
+    [ "$(git hash-object "$(git rev-parse --show-toplevel)/$f" 2>/dev/null)" = "$(git rev-parse -q --verify "$g:$f" 2>/dev/null)" ] && continue
+    rm -rf "$dir"
+    echo "pending-baselines: none — this tree's $f is not the gated object's: it already carries the follow, or moves the file itself"
+    return 4
+  done
+  echo "pending-baselines: applied $g $(printf '%s' "$moved" | tr '\n' ' ')"
 }
 
 # ------------------------------------------------------------------------------------------------
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=246  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064
+LAND_SELFTEST_EXPECTED=254  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +8 #2079
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2131,7 +2209,7 @@ Not a bullet.
   fp2f="$(git commit-tree "$fp2f^{tree}" -p "$xtop" -m 'feat: planted member moving a floor' -m body)"
   fm0f="$(git commit-tree "$fp2f^{tree}" -p "$xtop" -p "$fp2f" -m 'merge #9: planted' -m 'Refs #2074')"
   fmo="$(fm_follow_merge "$fm0" "$st/fg-src" "$xtop" 9)"
-  fmc="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) floors+1$/\1/p')"
+  fmc="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+1$/\1/p')"
   [ -n "$fmc" ] && follow_merge_ok "$fmc" >/dev/null &&
     [ "$(git rev-parse "$fmc^1") $(git rev-parse "$fmc^2")" = "$xtop $fp2" ] &&
     git show "$fmc:$FL_SRC" | grep -qx 'src=4030' && git show "$fmc:$FL_SRC" | grep -q '^## lib-coverage-ok' &&
@@ -2152,8 +2230,40 @@ Not a bullet.
   fm_follow_merge "$fm0f" "$st/fg-src" "$xtop" 9 >/dev/null; [ $? = 1 ]; _ck $? follow-merge-rode-on-a-member-that-moves-a-floor
   fm="$(git commit-tree "$fp2^{tree}" -p "$fp2" -p "$xtop" -m 'merge #9: planted')"
   fm_follow_merge "$fm" "$st/fg-src" "$xtop" 9 >/dev/null; [ $? = 1 ]; _ck $? follow-merge-applied-a-stale-follow-to-a-moved-main
-  fm_follow_merge "$fm0" "$st/fg-both" "$xtop" 9 >/dev/null; [ $? = 1 ]; _ck $? follow-merge-deferred-an-xbackend-move
   [ "$(fm_follow_merge "$fm0" "$st/xg-zero" "$xtop" 9)" = 'follow-merge: none' ]; _ck $? follow-merge-made-a-commit-for-nothing-grown
+  # #2079: the xbackend move rides in the merge too, by new + x86fix, the floors beside it.
+  fmo="$(fm_follow_merge "$fm0" "$st/fg-both" "$xtop" 9)"
+  fm="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+2 rows+6 floors+3$/\1/p')"
+  [ -n "$fm" ] && follow_merge_ok "$fm" >/dev/null && [ "$(git show "$fm:$XB_BASELINE" | head -n 2 | tr '\n' ' ')" = 'paths=908 rows=2493 ' ] &&
+    [ "$(git show "$fm:$FL_SRC" | tr '\n' ' ')" = "${fsrc/lib=218/lib=220}" ] && [ "$(git rev-parse "$fm:other")" = "$(git rev-parse "$fp2:other")" ]
+  _ck $? "follow-merge-did-not-carry-an-xbackend-move-with-the-floors($fmo)"
+  fm="$(fmt "$fm" "$XB_BASELINE" "$(git show "$fm:$XB_BASELINE" | sed 's/^paths=908$/paths=909/')")"
+  follow_merge_ok "$fm" >/dev/null; [ $? = 1 ]; _ck $? follow-merge-check-took-an-xbackend-baseline-one-path-off
+  fmo="$(fm_follow_merge "$fm0" "$st/xg-fix" "$xtop" 9)"
+  fm="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+3 rows+9 floors+0$/\1/p')"
+  [ -n "$fm" ] && follow_merge_ok "$fm" >/dev/null && [ "$(git show "$fm:$XB_BASELINE" | head -n 2 | tr '\n' ' ')" = 'paths=909 rows=2496 ' ] &&
+    git log -1 --format=%B "$fm" | grep -qxF "  xbackend x86fix: $xfr wasm run/134 #1201 $xfd"
+  _ck $? "follow-merge-did-not-carry-an-x86fix-move-with-its-named-rows($fmo)"
+  # #2079: the published pending follow, as a gate on xtop (this worktree) reads it.
+  local pfm="$st/pf-msg" pfd="$st/pf-dir" pfo
+  { printf 'queue: pending follow of %s\n\n%s %s (the landing of #9, #2074)\n' "$xtop" "$FM_SECTION" "$xtop"; fm_quote_lines "$st/fg-both" | sed 's/^/  /'; } > "$pfm"
+  pfo="$(pending_baselines "$pfm" "$xtop" "$pfd")"
+  [ $? = 0 ] && [ "$pfo" = "pending-baselines: applied $xtop $XB_BASELINE $FL_SRC $FL_TARGETS" ] &&
+    [ "$(head -n 2 "$pfd/$XB_BASELINE" | tr '\n' ' ')" = 'paths=908 rows=2493 ' ] && [ "$(tr '\n' ' ' < "$pfd/$FL_SRC")" = "${fsrc/lib=218/lib=220}" ] &&
+    [ ! -e "$pfd/$FL_X86" ]
+  _ck $? "pending-baselines-did-not-apply-the-follow-of-the-gates-base($pfo)"
+  pfo="$(pending_baselines "$pfm" "$fp2" "$pfd")"; [ $? = 4 ] && [ "${pfo#pending-baselines: none}" != "$pfo" ]
+  _ck $? "pending-baselines-applied-the-follow-of-another-object($pfo)"
+  sed '1s/^queue: pending follow of /queue: pending follw of /' "$pfm" > "$st/pf-bad1"
+  pending_baselines "$st/pf-bad1" "$xtop" "$pfd" >/dev/null; [ $? = 1 ]; _ck $? pending-baselines-took-a-message-of-another-subject
+  sed 's/new-paths=2 new-rows=6$/new-paths=2/' "$pfm" > "$st/pf-bad2"
+  pending_baselines "$st/pf-bad2" "$fp2" "$pfd" >/dev/null; [ $? = 1 ]; _ck $? pending-baselines-read-a-malformed-follow-as-not-its-own
+  sed 's/4022 -> 4030/4000 -> 4030/' "$pfm" > "$st/pf-bad3"
+  pending_baselines "$st/pf-bad3" "$xtop" "$pfd" >/dev/null; [ $? = 1 ]; _ck $? pending-baselines-applied-a-floor-the-gated-object-does-not-hold
+  git show "$fm:$XB_BASELINE" > "$XB_BASELINE"
+  pfo="$(pending_baselines "$pfm" "$xtop" "$pfd")"; [ $? = 4 ] && [ ! -e "$pfd" ]
+  _ck $? "pending-baselines-applied-twice-on-a-tree-that-carries-it($pfo)"
+  git checkout -q -- "$XB_BASELINE"
   unset -f fmt
   printf 'paths=x\nrows=1\n' > "$XB_BASELINE" && git commit -q -am 'chore: bad' -m 'body' &&
     { xb_follow HEAD "$st/xg-cov" 1 >/dev/null; [ $? = 1 ]; }; _ck $? xb-follow-moved-a-malformed-baseline
@@ -2226,6 +2336,17 @@ if [ "${1:-}" = '--follow-into-merge' ]; then
   [ -f "$3" ] || die "no gate lines at '$3'"
   for a in "${@:5}"; do case "$a" in ''|0*|*[!0-9]*) die "PR numbers only, got '$a'" ;; esac; done
   fm_follow_merge "$2" "$3" "$4" "${@:5}"
+  exit $?
+fi
+## `--pending-baselines <message-file> <base-sha> <dir>` (#2079): the queue's published pending follow,
+## as the gate of a tree on BASE reads it (scripts/pending_follow.sh). Moves no checkout; exits as
+## pending_baselines says: 0 applied, 4 not this gate's, 1 refused.
+if [ "${1:-}" = '--pending-baselines' ]; then
+  [ "$#" = 4 ] || die "use $1 <message file> <base sha> <dir>"
+  [ -f "$2" ] || die "no pending follow message at '$2'"
+  case "$3" in *[!0-9a-f]*) die "the base must be a full sha, got '$3'" ;; esac
+  [ "${#3}" = 40 ] && git cat-file -e "$3^{commit}" 2>/dev/null || die "the base '$3' is not a full commit sha here"
+  pending_baselines "$2" "$3" "$4"
   exit $?
 fi
 

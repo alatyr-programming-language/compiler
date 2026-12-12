@@ -669,20 +669,27 @@ the one `x86 legacy gate: every set at or below its legacy ceiling (…)` line, 
 says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
 raises a number, or that touches any line but those three, so a ceiling goes up only in a reviewed PR.
 
-**In the queue, a follow of floors and ceilings alone rides in the next merge** (#2074). When the
-gate's xbackend move is zero, the queue pushes the gated object with no follow commit and records the
-gate's lines as a pending follow (`target/queue/pending-follow/` on omen; `queue.sh --status` shows
-it). The next merge it composes onto that object, the first member's, is rebuilt by the base's
-`land.sh --follow-into-merge`: the same parents and message, the same `fl_follow_text` arithmetic on
-the first parent's files, and a `Baselines-follow: <gated sha> (…)` section quoting the gate's lines.
+**In the queue, the follow rides in the next merge** (#2074, #2079). The queue publishes the gate's
+lines as `refs/queue/pending-follow` on origin (a parentless commit, `queue: pending follow of <gated
+sha>`), then pushes the gated object with no follow commit, and records the lines as the pending
+follow (`target/queue/pending-follow/` on omen; `queue.sh --status` shows it). The next merge it
+composes onto that object, the first member's, is rebuilt by the base's `land.sh --follow-into-merge`:
+the same parents and message, the same `fl_follow_text` arithmetic on the first parent's files (and
+`xb_follow_baseline_text` on its xbackend baseline), and a
+`Baselines-follow: <gated sha> (…)` section quoting the gate's lines.
 `follow_merge_ok` (land.sh) and `queue_follow_merge_ok` (queue.sh) refuse a merge whose baseline files
 differ from that by one unit, that moves another baseline file, whose first parent is not the gated
 object, or whose member changes a baseline file; then that merge is gated, and the pushed tip is
 exactly the gated object. The provenance walk (below) asks `follow_merge_ok` of every merge carrying
-the section. Lagging floors and ceilings are only looser, by one landing's delta, and the queue's gate
-applies them first, so no landing uses the slack; a lane gating on `main`'s tip may. An xbackend move
-is never deferred (a lagging baseline turns every gate on `main` red, #1309): it keeps the follow
-commit, which then carries the floors too. A follow is **never dropped**: a ceiling left looser than
+the section. Until then every gate whose base (`git merge-base origin/main HEAD`) is the gated object
+— the queue's, a lane's, the GitHub runner's — reads the committed baselines plus that ref:
+`scripts/pending_follow.sh --resolve` (full.sh, before any stage) prints `pending follow applied:
+<sha>|none` and hands the IR and xbackend ratchets the moved files, computed by land.sh's own follow
+arithmetic. It applies nothing on another base, nor on a tree whose files already differ from the
+gated object's (the carrying merge itself); a ref that does not read refuses the gate as infra. So
+the lag neither loosens a floor for any gate nor turns the xbackend ratchet red (#1309), and an
+xbackend move is deferred like the floors. When the ref cannot be pushed, the queue publishes the
+follow commit instead. A follow is **never dropped**: a ceiling left looser than
 `main` measures lets a landing regress by up to the slack and still pass (#2070 criterion 5). When
 the next merge cannot carry it — `main` moved past the gated object, a solo landing (land.sh gates
 `main` as it stands), land.sh or the queue refused the carrying merge, or land.sh could not run — the
