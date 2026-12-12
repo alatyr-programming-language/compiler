@@ -75,14 +75,15 @@
 # - With ALATYR_QUEUE_RUNNER=github (#1571) the batch is gated as speculative stacks instead: S1 =
 #   main+A, S2 = S1+B, … up to ALATYR_QUEUE_DEPTH (3), each pushed to its own gate/queue-<sha> run of
 #   .github/workflows/gate.yml at once. A stack's verdict is its run's conclusion AND the one verdict
-#   line of its `gate-<sha>` artifact, for exactly that object, and it counts only while main is still
-#   the base the stacks were composed on (each Sk's parents are checked to chain back to it). The
-#   deepest green prefix lands in ONE push of exactly that object, with its xbackend baseline commit
-#   made from that stack's own gate.log. A red Sk over a green S(k-1) has isolated its member, which is
-#   marked `queue-failed`; the members after it are recomposed on the new main. A cancelled, timed-out
-#   or verdict-less run blames no one: the pass ends, and the second time for the same head is charged
-#   to its member, as on omen. Solo PRs stay on omen, which the runner cannot replace for the native
-#   seed; an object is never gated on both. The acceptance comment names the machine that gated it.
+#   line of its `gate-<sha>` artifact, for exactly that object, and it counts only while main is
+#   still the base the stacks were composed on (each Sk's parents are checked to chain back to it).
+#   The deepest green stack no red one precedes lands in ONE push of exactly that object (#2093),
+#   with its xbackend baseline commit made from that stack's own gate.log. A red Sk over a green
+#   S(k-1) has isolated its member, which is marked `queue-failed`; the members after it are
+#   recomposed on the new main. A cancelled, timed-out or verdict-less run blames no one: the pass
+#   ends, and the second time for the same head is charged to its member, as on omen. Solo PRs stay
+#   on omen, which the runner cannot replace for the native seed; an object is never gated on both.
+#   The acceptance comment names the machine that gated it.
 # - A failure that is not the PR's (provenance of main, a fetch, the tree moving, a busy box) ends the
 #   pass and changes no label: the PRs stay queued for the next one.
 #
@@ -361,12 +362,13 @@ queue_drive() { # PR...
 }
 
 ## ---- speculative stacks on the GitHub runner (#1571) ----
-## With ALATYR_QUEUE_RUNNER=github a batch is not gated as one object on omen. The queue composes
-## S1 = base+A, S2 = S1+B, … up to ALATYR_QUEUE_DEPTH, gates every Sk at once as its own gate/** run,
-## and lands the deepest green prefix in ONE push of exactly that gated object. Each stack adds one
-## member, so a red Sk over a green S(k-1) has already isolated its member: that is the bisection's
-## answer, reached in one round instead of log2(n) gates in a row. A batch that bisection would have
-## split further is still split: the members after the red one are recomposed on the new main.
+## With ALATYR_QUEUE_RUNNER=github a batch is not gated as one object on omen. The queue composes S1 =
+## base+A, S2 = S1+B, … up to ALATYR_QUEUE_DEPTH, gates every Sk at once as its own gate/** run, and
+## lands the deepest green stack that no red one precedes (#2093) in ONE push of exactly that object,
+## without waiting for the shallower stacks it contains. Each stack adds one member, so a red Sk over a
+## green S(k-1) has already isolated its member: that is the bisection's answer, reached in one round
+## instead of log2(n) gates in a row. A batch that bisection would have split further is still split:
+## the members after the red one are recomposed on the new main.
 
 ## What one round of stacks decided. Input: the base the stacks were composed on, what main is now,
 ## and one verdict per stack in order — g green, r red (the run's own FAILURES verdict), p RESEED OWED
@@ -375,18 +377,27 @@ queue_drive() { # PR...
 ## J is red), `promote J` (stack J owes a promotion over a green prefix), `stop J` (stack J has no
 ## verdict that blames anyone) or `moved` (main is no longer the base: no verdict counts, nothing
 ## lands, everything is recomposed next pass).
+## #2093: K is the DEEPEST green stack that no red (r) or promotion (p) stack precedes, not the end of
+## the first run of greens. Sk is S(k-1) plus one member, gated whole, so a green Sk is a verdict on every
+## member below it, and a shallower stack still running (or lost: n) holds nothing back. A red or a
+## promotion below it still stops there: that verdict blames or holds a member, whatever comes after.
 queue_stack_plan() { # base main-now verdict...
-  local base="$1" now="$2" k=0 v; shift 2
+  local base="$1" now="$2" k=0 i=0 v; shift 2
   [ -n "$base" ] && [ "$base" = "$now" ] || { echo "land 0 moved"; return; }
+  local vs=("$@")
   for v in "$@"; do
+    i=$((i + 1))
     case "$v" in
-      g) k=$((k + 1)) ;;
-      r) echo "land $k fail $((k + 1))"; return ;;
-      p) echo "land $k promote $((k + 1))"; return ;;
-      *) echo "land $k stop $((k + 1))"; return ;;
+      g) k=$i ;;
+      r|p) break ;;
     esac
   done
-  echo "land $k"
+  [ "$k" -lt "$#" ] || { echo "land $k"; return; }
+  case "${vs[$k]}" in
+    r) echo "land $k fail $((k + 1))" ;;
+    p) echo "land $k promote $((k + 1))" ;;
+    *) echo "land $k stop $((k + 1))" ;;
+  esac
 }
 
 ## The verdict of one stack's run. Input: the stack's object, the run as `headSha<TAB>status<TAB>
@@ -466,7 +477,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=204  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed
+QUEUE_SELFTEST_EXPECTED=209  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -692,6 +703,21 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   [ "$(queue_stack_plan B B g g g)" = "land 3" ]; _ck $? stack-plan-did-not-land-three-greens-at-once
   [ "$(queue_stack_plan B B g r g)" = "land 1 fail 2" ]; _ck $? stack-plan-did-not-strike-the-member-of-a-red-S2
   [ "$(queue_stack_plan B B r g g)" = "land 0 fail 1" ]; _ck $? stack-plan-landed-over-a-red-S1
+  ## #2093: the deepest green stack lands though a shallower one has no verdict yet; a red or a
+  ## promotion below it still stops there.
+  [ "$(queue_stack_plan B B n g)" = "land 2" ]; _ck $? stack-plan-waited-on-a-shallower-stack-a-deeper-green-contains
+  [ "$(queue_stack_plan B B g n g)" = "land 3" ] && [ "$(queue_stack_plan B B n g r)" = "land 2 fail 3" ]
+  _ck $? stack-plan-missed-the-deepest-green-or-its-red-successor
+  [ "$(queue_stack_plan B B r n g)" = "land 0 fail 1" ] && [ "$(queue_stack_plan B B n p g)" = "land 0 stop 1" ] &&
+    [ "$(queue_stack_plan B B n n)" = "land 0 stop 1" ]
+  _ck $? stack-plan-landed-over-a-red-or-a-promotion-below
+  ( STACK=(a b c); SV=("" "" g); queue_stack_decided ) && ! ( STACK=(a b c); SV=("" r g); queue_stack_decided ) &&
+    ! ( STACK=(a b c); SV=("" g ""); queue_stack_decided )
+  _ck $? stack-decided-waited-past-a-green-deepest-or-not-for-a-deeper-one
+  ( STACK=(a b c); SV=("" "" g); queue_stack_keeps 0 && queue_stack_keeps 1 && ! queue_stack_keeps 2 ) &&
+    ! ( STACK=(a b c); SV=("" r ""); queue_stack_keeps 0 ) && ! ( STACK=(a b c); SV=(r "" g); queue_stack_keeps 1 ) &&
+    ! ( STACK=(a b c); SV=("" p g); queue_stack_keeps 0 )
+  _ck $? stack-cleanup-cancelled-a-run-a-green-deepest-contains-or-kept-one-it-does-not
   [ "$(queue_stack_plan B M g g g)" = "land 0 moved" ]; _ck $? stack-plan-landed-on-a-main-that-moved
   [ "$(queue_stack_plan "" "" g)" = "land 0 moved" ]; _ck $? stack-plan-landed-with-no-base
   [ "$(queue_stack_plan B B g n r)" = "land 1 stop 2" ]; _ck $? stack-plan-blamed-a-stack-with-no-verdict
@@ -1793,9 +1819,19 @@ queue_stack_build() { # PR...
     { say "the stacks of $(prs_h "$@") are not one chain on $STACK_BASE; this pass ends"; return 2; }
   say "stacks on $STACK_BASE:$(for i in "${!STACK[@]}"; do printf ' S%d=%s(+#%s)' $((i + 1)) "${STACK[i]:0:12}" "${STACK_FOR[i]}"; done)"
 }
-## Is the round decided? Every stack up to and including the first one that is not green has a verdict.
+## Is the round decided? Every stack up to and including the first one that is not green has a verdict;
+## or (#2093) the DEEPEST stack is green and no stack below it is red or owes a promotion AT THIS POLL.
+## A red still to come below it would have stopped the landing under queue_stack_plan's rule, but the
+## green deepest stack gated every member below it whole, so landing it is right whichever verdict comes
+## later: the rule is "no red seen by the time the deepest is green", by design. The shallower runs it
+## contains are left to finish (queue_stack_keeps), not cancelled.
 queue_stack_decided() {
-  local v
+  local v last
+  last="${SV[${#STACK[@]} - 1]:-}"
+  if [ "${#STACK[@]}" -gt 0 ] && [ "$last" = g ]; then
+    for v in ${SV[@]+"${SV[@]}"}; do case "$v" in r|p) last=""; break ;; esac; done
+    [ "$last" = g ] && return 0
+  fi
   for v in ${SV[@]+"${SV[@]}"}; do
     case "$v" in g) ;; '') return 1 ;; *) return 0 ;; esac
   done
@@ -1842,11 +1878,19 @@ queue_stack_gate() {
   queue_stack_cleanup
 }
 ## The gate branches go once the round is decided; a run no verdict depends on any more is cancelled,
-## so it frees its runners for the next round.
+## so it frees its runners for the next round. A shallower run that a green deepest stack contains
+## (#2093) is left to finish instead: its cancellation would count against the cancelled-gate share of
+## #2070, and it costs the pool no more than the wait for it did.
+queue_stack_keeps() { # index -> 0 when the run of stack <index> is left running
+  local n="${#STACK[@]}" v
+  [ "$n" -gt 0 ] && [ "$1" -lt $((n - 1)) ] && [ "${SV[$((n - 1))]:-}" = g ] || return 1
+  for v in ${SV[@]+"${SV[@]}"}; do case "$v" in r|p) return 1 ;; esac; done   # the landing's condition
+  return 0
+}
 queue_stack_cleanup() {
   local i id
   for i in "${!STACK[@]}"; do
-    if [ -z "${SV[i]}" ]; then
+    if [ -z "${SV[i]}" ] && ! queue_stack_keeps "$i"; then
       id="${STACK_IDS[i]}"   # unknown when the round ended before the run was first seen
       [ -n "$id" ] || id="$(gh_cmd run list -R "$REPO" --workflow gate.yml --branch "gate/queue-${STACK[i]}" \
         --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null)"
@@ -1864,7 +1908,10 @@ queue_stack_select() { # K
   BUILT="${STACK[$1 - 1]}"; BUILT_BASE="$STACK_BASE"; GATE_LOG="${STACK_LOGS[$1 - 1]}"
   GATE_MACHINE="the GitHub runner"; GATE_RUN_URL="${STACK_RUNS[$1 - 1]}"
   STACK_NOTE="as stack S$1 of $(prs_h ${STACK_FOR[@]+"${STACK_FOR[@]}"}) on the runner"
-  [ "$1" -gt 1 ] && STACK_NOTE="$STACK_NOTE, over a green S$(($1 - 1))"
+  if [ "$1" -gt 1 ]; then
+    if [ "${SV[$1 - 2]:-}" = g ]; then STACK_NOTE="$STACK_NOTE, over a green S$(($1 - 1))"
+    else STACK_NOTE="$STACK_NOTE, which contains S1..S$(($1 - 1)) (not waited for, #2093)"; fi
+  fi
 }
 queue_stack_land() { # K PR...
   local k="$1"; shift
