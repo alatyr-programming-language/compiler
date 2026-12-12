@@ -474,8 +474,26 @@ mkdir -p target
 rm -f "$ROOT/target/alatyr" "$ROOT/target/alatyr.s" "$ROOT/target/alatyr.o"
 rm -f "$ROOT/target/debug/alatyr" "$ROOT/target/debug/alatyr.s" "$ROOT/target/debug/alatyr.o"
 
+## OVERLAP (#2073). The five compilations below were run one after another: 51 of the fixpoint part's 54
+## minutes on a hosted runner (run 48754808561). Two of them depend on nothing the chain before them
+## produces, so each runs beside the chain: the seed's GAS beside the seed's build of Stage1, and
+## Stage1's GAS beside Stage1's build of Stage2. Every process, input, output file and comparison is
+## the one it was; only when they run changed, and each is waited for before its file is read. An
+## emission writes only its own stdout file, and the builds write target/debug/, which no emission
+## reads (each runs from its own copy, target/stage1). The serial order is ALATYR_FIXPOINT_SERIAL=1.
+fp_bg() { # out-file cmd... -> runs cmd > out-file in the background (serially when asked), pid in FP_BG
+  if [ "${ALATYR_FIXPOINT_SERIAL:-}" = 1 ]; then "${@:2}" > "$1" 2>/dev/null; FP_BG=""
+  else "${@:2}" > "$1" 2>/dev/null & FP_BG=$!; fi
+}
+fp_wait() { [ -z "${1:-}" ] || wait "$1"; }
+## An early exit (a failed build) must not leave an emission running into the next stage's files.
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+
 step "Stage1 — the committed seed builds the tree (alatyr build) -> target/debug/alatyr or legacy target/alatyr"
 SEED_LOG="$ROOT/target/fixpoint_seedbuild.log"
+## The seed's GAS (the `gas` step below) is emitted while the seed builds Stage1.
+rm -f target/gas_seed.s target/gas1.s target/gas2.s
+fp_bg target/gas_seed.s "$SEED" "$M"; FP_SEED_GAS="$FP_BG"
 "$SEED" build "$M" >"$SEED_LOG" 2>&1
 seed_rc=$?
 tail -1 "$SEED_LOG"
@@ -490,12 +508,13 @@ fi
 cp "$STAGE1" "$ROOT/target/stage1"
 
 step "gas — the seed and Stage1 emit the tree's GAS"
-"$SEED" "$M" > target/gas_seed.s 2>/dev/null
-"$ROOT/target/stage1" "$M" > target/gas1.s 2>/dev/null
-echo "seed=$(wc -l < target/gas_seed.s) stage1=$(wc -l < target/gas1.s) lines"
+## The seed's was emitted beside its build above; Stage1's is emitted beside its build of Stage2 below.
+fp_bg target/gas1.s "$ROOT/target/stage1" "$M"; FP_S1_GAS="$FP_BG"
 
 step "Stage2 — Stage1 builds the tree -> target/debug/alatyr (then emits GAS)"
 "$ROOT/target/stage1" build "$M" >/dev/null 2>&1
+fp_wait "$FP_SEED_GAS"; fp_wait "$FP_S1_GAS"
+echo "seed=$(wc -l < target/gas_seed.s) stage1=$(wc -l < target/gas1.s) lines"
 STAGE2="$ROOT/target/debug/alatyr"
 [ -x "$STAGE2" ] || { echo "FAIL: Stage1 did not build target/debug/alatyr"; exit 3; }
 cp "$STAGE2" "$ROOT/target/stage2"
