@@ -123,14 +123,16 @@ if [ -n "$SHARD" ]; then
   [ "$SHARD_K" -le "$SHARD_N" ] || { echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1; }
 fi
 ## The rows that each take a shard alone (#2073): the j-th line takes shard j. On omen's cost file
-## (target/e2e_cost.tsv) these two are 3120 of the suite's 4809 row-seconds: `ext_test env_size_test`
-## runs 8 concurrent self-builds (1852 s), `ext_test osplit_arena_mode_test` checks a whole package in
-## one process (1268 s; 688 s alone). Beside other rows either would make its shard the slowest by far.
+## (target/e2e_cost.tsv) env_size_test and osplit were 3120 of the suite's 4809 row-seconds:
+## `ext_test env_size_test` ran 8 concurrent self-builds (1852 s; 34-43 min on a gate runner), so it is
+## two rows of 4 (`half-a`, `half-b`), and `ext_test osplit_arena_mode_test` checks a whole package in
+## one process (1268 s; 688 s alone). Beside other rows any of them would make its shard the slowest.
 ## Every other row goes round-robin over the remaining shards. With n no larger than this list, the list
 ## is ignored and every row goes round-robin over all n. Which shard a row runs in decides only where it
 ## runs: the e2e part checks that the n shards ran every row of the table exactly once, whatever this
 ## list says. One row per line, as spelled in the table (a recorded row's trailing space is dropped).
-E2E_SHARD_ALONE='ext_test env_size_test
+E2E_SHARD_ALONE='ext_test env_size_test half-a
+ext_test env_size_test half-b
 ext_test osplit_arena_mode_test'
 E2E_SHARD_ALONE_N=0
 while IFS= read -r _e2e_alone; do [ -n "$_e2e_alone" ] && E2E_SHARD_ALONE_N=$((E2E_SHARD_ALONE_N + 1)); done <<< "$E2E_SHARD_ALONE"
@@ -6347,14 +6349,14 @@ _ext_verdict() { # name, status, log
   return 0
 }
 
-ext_test() { # name
+ext_test() { # name [argument] — the argument, when given, is the script's one argument (#2073)
   script="$ROOT/scripts/$1.sh"
   [ -f "$script" ] || { echo "MISS $1(ext): no $script"; fail=1; return; }
-  log="$T/ext_$1.log"
-  ALATYR="$CC" bash "$script" > "$log" 2>&1 < /dev/null
+  log="$T/ext_$1${2:+_$2}.log"
+  ALATYR="$CC" bash "$script" ${2:+"$2"} > "$log" 2>&1 < /dev/null
   got=$?
   cat "$log"
-  _ext_verdict "$1" "$got" "$log" || fail=1
+  _ext_verdict "$1${2:+ $2}" "$got" "$log" || fail=1
 }
 
 ## Issue #297 / Comptime §§8.2–9.1 + Tooling §5 — the lower's unsupported comptime-if fold must
@@ -9226,7 +9228,11 @@ ext_test package_cli_test
 ## failed EFAULT. The compiler then reported "the assembler rejected the emitted assembly" although `as`
 ## had never run, which is why a driver defect read as a codegen regression for weeks. This also locks the
 ## split diagnostics: could-not-run (19) / rejected-the-input (13) / not-on-PATH (11).
-ext_test env_size_test
+## Two rows, one script (#2073): its eight self-builds took 34-43 min as one row on a four-core runner.
+## `half-a` runs every other check and self-builds 1-4, `half-b` self-builds 5-8; E2E_SHARD_ALONE puts
+## them in different shards.
+ext_test env_size_test half-a
+ext_test env_size_test half-b
 ## Issue #344: keep the inferred `ptr(u8)` pointee-width boundary fixture private so the
 ## regression exercises the generated 483/484-byte source-recovery boundary without adding corpus
 ## oracle rows. The script also asserts the emitted x86 load width.

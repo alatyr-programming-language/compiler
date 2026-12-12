@@ -337,9 +337,11 @@ _full_shared_build_self_test() {
 }
 
 ## E2E SHARDS (#2073 step 2). E2E alone took 74 minutes on a hosted runner (run 48754808561), and
-## two of its rows are two thirds of its row-seconds (e2e.sh's E2E_SHARD_ALONE). gate.yml runs it as
+## two of its rows were two thirds of its row-seconds. The longer, env_size_test, is now two rows
+## (`half-a`, `half-b`, four self-builds each; 34-43 min as one row in runs 48777949506/48777964721).
+## Those three rows are e2e.sh's E2E_SHARD_ALONE. gate.yml runs E2E as
 ## FULL_E2E_SHARDS jobs, `full.sh --e2e-shard <k> <dir>` (ALATYR_E2E_SHARD=k/n for scripts/e2e.sh, which
-## puts each of those rows in a shard alone, 1 and 2, and spreads the others over the rest), each on the
+## puts each of those rows in a shard alone, 1 to 3, and every other row in shard 4), each on the
 ## build job's Stage1. Each leaves
 ## in <dir>: `shard` (k/n), `object`, `rc`, `e2e.log`, `rows.tsv` (the table index and text of every row
 ## it ran) and `snapshot.sha256` (the binary e2e.sh measured). The E2E stage of the e2e part, handed
@@ -415,13 +417,14 @@ _full_e2e_shards_self_test() {
   ck "plant: shards of another table (a row's text differs) are refused" "$(bad)" 1; mv "$d/t1" "$d/table"
   good; rm "$d/x/art-3/rows.tsv"; ck "plant: a shard with no rows.tsv is refused" "$(bad)" 1
   rm -rf "$d/x"; mkdir -p "$d/x"; ck "plant: no shard at all is refused" "$(bad)" 1
-  ## The real e2e.sh: its FULL_E2E_SHARDS shards partition its table, and shard 1 is E2E_SHARD_ALONE.
+  ## The real e2e.sh: its FULL_E2E_SHARDS shards partition its table, and shards 1-3 are E2E_SHARD_ALONE.
   ALATYR_E2E_LIST_ROWS=1 bash "$ROOT/scripts/e2e.sh" > "$d/real" 2>&1
   : > "$d/realsh"
   for k in $(seq 1 "$FULL_E2E_SHARDS"); do ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="$k/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" >> "$d/realsh" 2>&1; done
   ck "the real e2e.sh: its $FULL_E2E_SHARDS shards hold every table row once" "$(sort -t "$(printf '\t')" -k1,1n "$d/realsh" | cut -f2- | cmp -s - "$d/real" && [ -s "$d/real" ] && echo same)" same
-  ck "the real e2e.sh: shard 1 runs env_size_test alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="1/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test env_size_test "
-  ck "the real e2e.sh: shard 2 runs osplit_arena_mode_test alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="2/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test osplit_arena_mode_test "
+  ck "the real e2e.sh: shard 1 runs env_size_test half-a alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="1/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test env_size_test half-a "
+  ck "the real e2e.sh: shard 2 runs env_size_test half-b alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="2/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test env_size_test half-b "
+  ck "the real e2e.sh: shard 3 runs osplit_arena_mode_test alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="3/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test osplit_arena_mode_test "
   ck "plant: the real e2e.sh refuses a shard and a filter together" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD=1/2 ALATYR_E2E_FILTER=run bash "$ROOT/scripts/e2e.sh" 2>&1 | grep -c 'select rows two ways')" 1
   ck "plant: the real e2e.sh refuses shard 3 of 2" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD=3/2 bash "$ROOT/scripts/e2e.sh" > /dev/null 2>&1; echo $?)" 1
   rm -rf "$d"
