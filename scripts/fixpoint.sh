@@ -183,7 +183,7 @@ seed_identity_check() { # version-file package-file seed-binary
 ## invocation, BEFORE the decision it is about — and in a SUBSHELL, because a `set -u` unbound
 ## variable or an arithmetic error inside a driven function unwinds to top level and ENDS THE
 ## SCRIPT, printing nothing at all; the completion marker below is what notices instead.
-FIXPOINT_SELFTEST_EXPECTED=69  # +14 for #2096: the background emissions' status files (a clean one, non-zero, missing, started early, a lost wait status, serial, the run's calls); +5 for #2043: RESEED OWED, DIVERGED (rc and line), an empty Stage1, a flagged run; +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
+FIXPOINT_SELFTEST_EXPECTED=70  # +15 for #2096: the background emissions' status files (a clean one, non-zero, missing, started early, a lost wait status, serial, the run's calls) and a TERMed job ending its command; +5 for #2043: RESEED OWED, DIVERGED (rc and line), an empty Stage1, a flagged run; +12 for the #1104 opt-in: 4 bump-first tree, 2 verdict line, 1 version order, 5 limits; +5 the end-of-run verdict, +3 the flag reaching it (PR #1105 reviews)
 # The verdict at the end of a run, a function so the self-test drives the REAL decision (review of
 # PR #1105): a mid-promotion run (ALATYR_RESEED=1) must end at rc 4 and never print the fixpoint
 # line, even when seed == Stage1 == Stage2.
@@ -232,9 +232,17 @@ fixpoint_verdict() { # mid-promotion(0|1) gas-seed gas1 gas2
 ## emission under Stage1 == Stage2 would otherwise read as RESEED OWED. Under ALATYR_FIXPOINT_SERIAL=1 the
 ## same job runs in the foreground and writes the same file.
 FP_BG_DIR="$ROOT/target/fixpoint-bg"
+## The compiler runs as the job's own child, so a TERM to the job (the EXIT trap's `kill $(jobs -p)`
+## reaches the job's subshell, not the compiler under it) is passed on to the compiler and waited for:
+## an early exit must not leave a ~480 MB compile running for minutes into the next stage (#2098 review).
+## The trap is cleared again, since serially this runs in the script's own shell.
 fp_bg_job() { # name out-file cmd... -> cmd > out-file, then its exit to <name>.rc, last, through a rename
-  local name="$1" out="$2" rc; shift 2
-  "$@" > "$out" 2> "$FP_BG_DIR/$name.err"; rc=$?
+  local name="$1" out="$2" rc c; shift 2
+  FP_BG_SELF="$BASHPID"
+  "$@" > "$out" 2> "$FP_BG_DIR/$name.err" & c=$!
+  trap 'kill "$c" 2>/dev/null; wait "$c" 2>/dev/null; exit 143' TERM
+  wait "$c"; rc=$?
+  trap - TERM
   echo "$rc" > "$FP_BG_DIR/$name.rc.tmp" && mv "$FP_BG_DIR/$name.rc.tmp" "$FP_BG_DIR/$name.rc"
 }
 fp_bg() { # name out-file cmd... -> fp_bg_job in the background, pid in FP_BG ("" when run serially)
@@ -473,7 +481,7 @@ fixpoint_seed_identity_selftest() { # work-dir
   # 2096 · the background emissions' result is their status file, never `wait`. Driven through the REAL
   #        fp_bg / fp_bg_check over a scratch FP_BG_DIR; each PLANTED defect must turn the stage red.
   local FP_BG_DIR="$st/bg" ALATYR_FIXPOINT_SERIAL="" pid
-  _fpdie() { kill -KILL "$BASHPID"; }   # ends the job's own subshell before it can write a status
+  _fpdie() { kill -KILL "$FP_BG_SELF"; }   # ends the job's own subshell before it can write a status
   # control: a clean emission is read as 0, says nothing, and its output is the command's.
   fp_bg ok "$st/ok.s" printf 'x\n'
   fp_bg_check ok "a planted emission" "$FP_BG" > "$st/o" 2>&1; rc=$?
@@ -519,6 +527,16 @@ fixpoint_seed_identity_selftest() { # work-dir
   fp_bg_check serial "a planted emission" "$FP_BG" > "$st/o" 2>&1; rc=$?
   [ "$rc" = 1 ] && [ -z "$FP_BG" ] && grep -qx 'FAIL: a planted emission (rc=5)' "$st/o"
   _ck $? "a-serial-non-zero-status-did-not-fail-the-stage(rc=$rc,pid=$FP_BG)"
+  # PLANTED 4: an early exit TERMs the job (the EXIT trap's `kill $(jobs -p)` names the job's subshell);
+  #            the command under it must end too, not run on into the next stage.
+  fp_bg leak "$st/leak.s" sh -c 'echo $$ > "$0"; exec sleep 30' "$st/leak.pid"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$st/leak.pid" ] && break; sleep 0.2; done
+  kill -TERM "$FP_BG" 2>/dev/null; wait "$FP_BG" 2>/dev/null
+  pid="$(cat "$st/leak.pid" 2>/dev/null)"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+  ! { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
+  _ck $? "a-TERMed-job-left-its-command-running(pid=${pid:-none})"
+  [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null
   # the run calls the checker for both emissions, each with its compiler's exit code.
   grep -qx 'fp_bg_check seed-gas "the seed'"'"'s GAS emission" "$FP_SEED_GAS" || exit 2' "$ROOT/scripts/fixpoint.sh" &&
     grep -qx 'fp_bg_check stage1-gas "Stage1'"'"'s GAS emission" "$FP_S1_GAS" || exit 3' "$ROOT/scripts/fixpoint.sh"
