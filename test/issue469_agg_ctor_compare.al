@@ -112,7 +112,7 @@ main := fn() -> u64 {
   ## --- `Option`, the most-used enum in the language, and a GENERIC one -------------------------
   if Option.Some(1) == Option.Some(1) {} else { return 66 }
   if Option.Some(1) == Option.Some(2) { return 67 }
-  if Option.None == Option.Some(5) { return 68 }
+  if Option(u64).None == Option(u64).Some(5) { return 68 }
 
   ## --- CONTROLS: already-correct paths ---------------------------------------------------------
   f := Pay.B(7, 7)

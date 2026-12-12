@@ -34,7 +34,7 @@ main := fn() -> u64 {
   o : Option(u64) = Option.Some(7)
   if not (id(Option(u64), o) == Option.Some(7)) { return 25 }
   if id(Option(u64), o) == Option.Some(8) { return 26 }
-  if id(Option(u64), o) == Option.None { return 27 }
+  if id(Option(u64), o) == Option(u64).None { return 27 }
   42
 }
 ## expect: run 42

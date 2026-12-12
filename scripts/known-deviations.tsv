@@ -145,6 +145,7 @@ aarch64	test/enum_sret_wide_match_call.al	run/133	#577
 aarch64	test/enum_str_payload.al	run/133	#1203
 aarch64	test/enum_struct_payload.al	run/133	#1191
 aarch64	test/fixed_array_len.al	run/133	#1187
+aarch64	test/fmt_wrap_member_chain.al	run/133	#1196
 aarch64	test/fn_value_bound_callee.al	run/133	#1189
 aarch64	test/fn_value_enum_ret.al	run/133	#1189
 aarch64	test/fn_value_expr_callee.al	run/133	#1189
@@ -234,6 +235,7 @@ aarch64	test/ir_field_ptr_call.al	run/133	#1863
 aarch64	test/ir_field_ptr_prefix.al	run/133	#1863
 aarch64	test/ir_global_folded_read.al	run/133	#1191
 aarch64	test/ir_index_bytes.al	run/133	#1194
+aarch64	test/ir_inst_agg.al	run/133	#1187
 aarch64	test/ir_str_at_view_eq.al	run/133	#1188
 aarch64	test/ir_str_param_cross.al	run/133	#1184
 aarch64	test/issue1065_het_eq_declared.al	run/133	#1192
@@ -309,6 +311,9 @@ aarch64	test/issue1822_binding_controls.al	run/133	#1199
 aarch64	test/issue1827_ptr_local_named_type.al	run/133	#1188
 aarch64	test/issue1828_deref_inferred_array.al	compile/1	#1811
 aarch64	test/issue1859_comment_before_colon_deref.al	compile/1	#1811
+aarch64	test/issue1979_ambient_type_controls.al	run/133	#577
+aarch64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
+aarch64	test/issue1981_slot_controls.al	run/133	#1191
 aarch64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
 aarch64	test/issue263_slice_narrow_field_write.al	run/133	#263
 aarch64	test/issue345_ptr_target_spacing.al	run/133	#550
@@ -907,6 +912,7 @@ riscv64	test/enum_sret_wide_match_call.al	run/133	#577
 riscv64	test/enum_str_payload.al	run/133	#1203
 riscv64	test/enum_struct_payload.al	run/133	#1191
 riscv64	test/fixed_array_len.al	run/133	#1187
+riscv64	test/fmt_wrap_member_chain.al	run/133	#1196
 riscv64	test/fn_value_bound_callee.al	run/133	#1189
 riscv64	test/fn_value_enum_ret.al	run/133	#1189
 riscv64	test/fn_value_expr_callee.al	run/133	#1189
@@ -995,6 +1001,7 @@ riscv64	test/ir_field_ptr_call.al	run/133	#1863
 riscv64	test/ir_field_ptr_prefix.al	run/133	#1863
 riscv64	test/ir_global_folded_read.al	run/133	#1191
 riscv64	test/ir_index_bytes.al	run/133	#1194
+riscv64	test/ir_inst_agg.al	run/133	#1187
 riscv64	test/ir_ptr_agree.al	run/133	#1187
 riscv64	test/ir_str_at_view_eq.al	run/133	#1188
 riscv64	test/ir_str_param_cross.al	run/133	#1184
@@ -1072,6 +1079,9 @@ riscv64	test/issue1822_binding_controls.al	run/133	#1199
 riscv64	test/issue1827_ptr_local_named_type.al	run/133	#1188
 riscv64	test/issue1828_deref_inferred_array.al	compile/1	#1811
 riscv64	test/issue1859_comment_before_colon_deref.al	compile/1	#1811
+riscv64	test/issue1979_ambient_type_controls.al	run/133	#577
+riscv64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
+riscv64	test/issue1981_slot_controls.al	run/133	#1191
 riscv64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
 riscv64	test/issue263_slice_narrow_field_write.al	run/133	#263
 riscv64	test/issue345_ptr_target_spacing.al	run/133	#550
@@ -1667,6 +1677,7 @@ wasm	test/enum_struct_payload.al	run/134	#1190
 wasm	test/enum_unit_local_cmp.al	run/134	#1192
 wasm	test/fixed_array_len.al	run/134	#1187
 wasm	test/fmt_comptime_var_arm_stmt.al	run/134	#1191
+wasm	test/fmt_wrap_member_chain.al	run/134	#1196
 wasm	test/fn_value_bound_callee.al	run/134	#1189
 wasm	test/fn_value_enum_ret.al	run/134	#1189
 wasm	test/fn_value_expr_callee.al	run/134	#1189
@@ -1758,6 +1769,7 @@ wasm	test/ir_field_ptr_prefix.al	run/134	#1863
 wasm	test/ir_global_folded_read.al	run/134	#1961
 wasm	test/ir_index_bytes.al	run/134	#1194
 wasm	test/ir_inout_scalar_param.al	run/134	#1692
+wasm	test/ir_inst_agg.al	run/134	#1187
 wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187
 wasm	test/ir_str_at_view_eq.al	run/134	#1188
@@ -1836,6 +1848,8 @@ wasm	test/issue1822_binding_controls.al	run/134	#1186
 wasm	test/issue1827_ptr_local_named_type.al	run/134	#1188
 wasm	test/issue1828_deref_inferred_array.al	compile/1	#1811
 wasm	test/issue1859_comment_before_colon_deref.al	compile/1	#1811
+wasm	test/issue1979_ambient_type_controls.al	run/134	#1190
+wasm	test/issue1981_local_enum_named_like_generic.al	run/134	#1186
 wasm	test/issue263_slice_narrow_field_write.al	run/134	#263
 wasm	test/issue345_ptr_target_spacing.al	run/134	#1186
 wasm	test/issue349_arena_bad_alignment.al	run/134	#1186
