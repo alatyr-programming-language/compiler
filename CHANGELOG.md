@@ -134,6 +134,15 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.16 — 2026-12-12
+
+- The shared IR builds pointer arithmetic `p + n` / `p - n` over any pointee as a byte offset,
+  `gep p, n, 1` (Memory §4.5, MEM-17). It used to build it only over a one-byte pointee and leave every
+  other function to the legacy x86_64 emitter, which already counted bytes, so no value changes. PATCH.
+- The merge queue lands the deepest green stack of a round as soon as it is green, without waiting for
+  the shallower stacks it contains; a red or reseed-owed stack below it still stops the landing there,
+  and the shallower runs are left to finish rather than cancelled (#2093).
+
 ## 0.8.15 — 2026-12-11
 
 - A call that elides a concrete allocator parameter `ptr(mut X)` inside `alloc::with(m)`, where `m`
