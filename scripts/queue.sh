@@ -417,7 +417,8 @@ queue_runner_verdict() { # object run-line gate-log
   local sha st co n
   IFS=$'\t' read -r sha st co _ <<< "$2"
   [ -n "$1" ] && [ "$sha" = "$1" ] && [ "$st" = completed ] || return 2
-  n="$(grep -c '^\*\*\* FULL GATE' "$3" 2>/dev/null)"
+  ## the verdict lines; `*** FULL GATE CLASS:` (#2071) follows a red one and is not a second verdict
+  n="$(grep -c '^\*\*\* FULL GATE:' "$3" 2>/dev/null)"
   [ "$n" = 1 ] || return 2
   [ "$co" = success ] && grep -q '^\*\*\* FULL GATE: GREEN (sweeps RAN) \*\*\*$' "$3" && return 0
   [ "$co" = failure ] && grep -q '^\*\*\* FULL GATE: FAILURES \*\*\*$' "$3" &&
@@ -480,7 +481,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=214  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +5 #2079
+QUEUE_SELFTEST_EXPECTED=215  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -739,6 +740,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_runner_verdict "$a" "$(rl "$a" in_progress success)" "$t/green"; [ $? = 2 ]; _ck $? runner-took-an-unfinished-run
   printf '%s\n' '--- full part ir: FAILURES ---' >> "$t/red"
   queue_runner_verdict "$a" "$(rl "$a" completed failure)" "$t/red"; [ $? = 1 ]; _ck $? runner-did-not-blame-a-part-that-failed-a-stage
+  printf 'x\n*** FULL GATE: FAILURES ***\n*** FULL GATE CLASS: pr ***\n--- full part ir: FAILURES ---\n' > "$t/red-class"
+  queue_runner_verdict "$a" "$(rl "$a" completed failure)" "$t/red-class"; [ $? = 1 ]; _ck $? runner-read-the-class-line-as-a-second-verdict
   printf 'x\n*** FULL GATE: FAILURES ***\n    part ir: no log (the job did not run, was cancelled, or uploaded nothing)\n' > "$t/lost"
   queue_runner_verdict "$a" "$(rl "$a" completed failure)" "$t/lost"; [ $? = 2 ]; _ck $? runner-blamed-a-member-for-a-lost-part
   queue_runner_verdict "$a" "$(rl "$a" completed success)" "$t/red"; [ $? = 2 ]; _ck $? runner-took-success-over-a-FAILURES-line

@@ -20,7 +20,8 @@
 #
 # Runs from any checkout with `gh` authenticated, on macOS or Linux: every date is computed inside jq
 # (`now`, `fromdateiso8601`), so neither BSD nor GNU `date` syntax is assumed. Needs bash, git, gh, jq,
-# awk. It writes only a private `mktemp -d` directory under target/, which it removes.
+# awk. It writes a private `mktemp -d` directory under target/, which it removes, and the per-run verdict
+# class cache target/metrics-gate/, which it keeps.
 #
 # What each line measures, so that a reader can re-derive it:
 #   issues      `gh issue list --state all`: open now; createdAt and closedAt inside the window. PRs are
@@ -38,6 +39,10 @@
 #               scripts/known-deviations.tsv exists (#1126 S2) its rows per backend are reported instead.
 #   gate time   `gh run list --workflow gate.yml`: the last five completed (green or red) hosted runs,
 #               updatedAt − startedAt. Cancelled runs are skipped: they did not run to a verdict.
+#   gate verdicts  every gate.yml run created in the window, by the cause class of its verdict (#2071:
+#               green / pr / baseline / oracle-owed / reseed-owed / infra, read from the run's gate-<sha>
+#               artifact, cached per run id and classifier in target/metrics-gate/), and its cancelled
+#               runs split into superseded by a later run of the same branch and other.
 #   seed        `scripts/promote.sh due` (#1129), given the open `reseed-owed` count above and the date
 #               of the last commit on origin/main that touched seed/alatyr: due on an owed issue, a live
 #               `seed` row in scripts/seed_forms.tsv, or seven days; `n/a` when it cannot tell.
@@ -92,6 +97,34 @@ x86_disagreements() { # manifest, glob-root (the directory that holds test/)
       }' "$manifest" -
 }
 
+## gate_tally: one row per gate.yml run on stdin, `id <TAB> branch <TAB> createdAt <TAB> status <TAB>
+## conclusion <TAB> class` (class: what scripts/full_parts.sh says of the run's verdict, empty when it was
+## not read) -> the `gate verdicts` row (#2071). A completed run that is neither green, red nor cancelled
+## (timed out, failed to start) is red `infra`, as is a red run whose verdict could not be read. A
+## cancelled run is `superseded` when a later run of the same branch exists in the input, else `other`
+## (cancelled by hand, or replaced under a new branch name).
+gate_tally() {
+  awk -F'\t' '
+    { id[NR] = $1; br[NR] = $2; at[NR] = $3; st[NR] = $4; co[NR] = $5; cl[NR] = $6
+      if (!($2 in last) || $3 > last[$2]) last[$2] = $3 }
+    END {
+      split("pr baseline oracle-owed reseed-owed infra", known, " ")
+      for (i = 1; i <= NR; i++) {
+        if (st[i] != "completed") { run++; continue }
+        if (co[i] == "cancelled") { can++; if (at[i] < last[br[i]]) sup++; else oth++; continue }
+        c = (co[i] == "success" || co[i] == "failure") ? cl[i] : "infra"
+        if (c == "green") { g++; continue }
+        ok = 0; for (j = 1; j <= 5; j++) if (c == known[j]) ok = 1
+        if (!ok) c = "infra"
+        red++; k[c]++
+      }
+      printf "%d runs: green %d; red %d (pr %d, baseline %d, oracle-owed %d, reseed-owed %d, infra %d); cancelled %d (superseded by the same branch %d, other %d)",
+        NR, g, red, k["pr"], k["baseline"], k["oracle-owed"], k["reseed-owed"], k["infra"], can, sup, oth
+      if (run) printf "; not finished %d", run
+      printf "\n"
+    }'
+}
+
 self_test() {
   local d rc=0 got
   mkdir -p "$ROOT/target" && d="$(mktemp -d "$ROOT/target/metrics-selftest.XXXXXX")" || return 2
@@ -119,8 +152,25 @@ self_test() {
   chk "a wrong exit and a build_reject that ran disagree (aarch64 rows ignored)" "$got" "test/rej_runs.al test/wrong.al "
   got="$(awk -F'\t' '$1=="unobserved"{print $2}' "$d/out")"; chk "a fixture with no x86_64 row is unobserved" "$got" "test/new.al"
   got="$(grep -c 'prose' "$d/out")";       chk "a header without a declaration is not compared"    "$got" "0"
+  ## #2071: the gate verdicts counter
+  got="$(printf '%s\n' \
+    "1	gate/a	2026-12-10T01:00:00Z	completed	cancelled	" \
+    "2	gate/a	2026-12-10T02:00:00Z	completed	failure	pr" \
+    "3	gate/b	2026-12-10T03:00:00Z	completed	cancelled	" \
+    "4	gate/c	2026-12-10T04:00:00Z	completed	success	green" \
+    "5	gate/c	2026-12-10T05:00:00Z	completed	success	reseed-owed" \
+    "6	gate/d	2026-12-10T06:00:00Z	completed	failure	" \
+    "7	gate/e	2026-12-10T07:00:00Z	completed	timed_out	" \
+    "8	gate/e	2026-12-10T08:00:00Z	completed	failure	baseline" \
+    "9	gate/f	2026-12-10T09:00:00Z	completed	failure	oracle-owed" \
+    "10	gate/f	2026-12-10T10:00:00Z	in_progress		" \
+    "11	gate/g	2026-12-10T11:00:00Z	completed	failure	bogus" | gate_tally)"
+  chk "gate verdicts: classes counted, an unread or unknown verdict and a timeout are infra, cancels split" "$got" \
+    "11 runs: green 1; red 7 (pr 1, baseline 1, oracle-owed 1, reseed-owed 1, infra 3); cancelled 2 (superseded by the same branch 1, other 1); not finished 1"
+  got="$(printf '' | gate_tally)"
+  chk "gate verdicts: no run counts nothing" "$got" "0 runs: green 0; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 0 (superseded by the same branch 0, other 0)"
   rm -rf "$d"
-  [ "$rc" = 0 ] && echo "metrics self-test: 8 checks, 0 failed" || echo "metrics self-test: FAILED"
+  [ "$rc" = 0 ] && echo "metrics self-test: 10 checks, 0 failed" || echo "metrics self-test: FAILED"
   return "$rc"
 }
 
@@ -207,6 +257,47 @@ gate_line="$(gh run list -R "$REPO" --workflow gate.yml -L 40 \
       else "\(map(tostring + " min") | join(", ")) (last \(length) hosted gate.yml runs, newest first)" end')"
 [ -n "$gate_line" ] || gate_line="n/a — gh run list failed"
 
+## ---- gate verdicts by cause class (#2071) ----------------------------------------------------------
+## Every gate.yml run created in the window. A finished green or red run is classified from its own
+## `gate-<sha>` artifact: the `*** FULL GATE CLASS:` line when the verdict carries one, else
+## `scripts/full_parts.sh --classify` over the verdict block (runs from before #2071). A run's class
+## never changes, so it is cached by run id, under the hash of the classifier that read it
+## (target/metrics-gate/<hash of scripts/full_parts.sh>/), and each run is downloaded once per classifier.
+GATE_RUN_LIMIT=500
+if gh run list -R "$REPO" --workflow gate.yml -L "$GATE_RUN_LIMIT" \
+     --json databaseId,headBranch,headSha,status,conclusion,createdAt > "$W/runs.json" 2>/dev/null; then
+  ## newest first: when the list is full and its oldest run is still inside the window, runs are missing
+  jq -e --argjson days "$DAYS" --argjson lim "$GATE_RUN_LIMIT" \
+    'length < $lim or (.[-1].createdAt | fromdateiso8601) < (now - $days * 86400)' "$W/runs.json" > /dev/null ||
+    echo "metrics.sh: $GATE_RUN_LIMIT gate.yml runs do not reach back over the window; the gate verdicts row undercounts" >&2
+  GATE_CACHE="$ROOT/target/metrics-gate/$(git hash-object "$ROOT/scripts/full_parts.sh" | cut -c1-12)"
+  mkdir -p "$GATE_CACHE"
+  jq -r --argjson days "$DAYS" '(now - $days * 86400) as $cut
+    | .[] | select((.createdAt | fromdateiso8601) >= $cut)
+    | [.databaseId, .headBranch, .createdAt, .status, (.conclusion // ""), .headSha] | @tsv' "$W/runs.json" |
+    while IFS=$'\t' read -r id br at st co sha; do
+      cls=""
+      if [ "$st" = completed ] && { [ "$co" = success ] || [ "$co" = failure ]; }; then
+        cf="$GATE_CACHE/$id.class"
+        if [ -s "$cf" ]; then cls="$(cat "$cf")"
+        else
+          rm -rf "$W/dl"; mkdir -p "$W/dl"
+          if gh run download "$id" -R "$REPO" -n "gate-$sha" -D "$W/dl" < /dev/null > /dev/null 2>&1 && [ -s "$W/dl/gate.log" ]; then
+            cls="$(sed -n 's/^\*\*\* FULL GATE CLASS: \([a-z-]*\) \*\*\*$/\1/p' "$W/dl/gate.log" | head -1)"
+            [ -n "$cls" ] || cls="$(bash "$ROOT/scripts/full_parts.sh" --classify "$W/dl/gate.log")"
+            printf '%s\n' "$cls" > "$cf"
+          else
+            cls=infra   # no artifact: no verdict anyone can read. Not cached: the download may come back.
+          fi
+        fi
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$br" "$at" "$st" "$co" "$cls"
+    done > "$W/gate_runs.tsv"
+  verdicts_line="$(gate_tally < "$W/gate_runs.tsv")"
+else
+  verdicts_line="n/a — gh run list failed"
+fi
+
 ## ---- container matrix (#1124) and pilots (#1125) ---------------------------------------------------
 ## These two rows used to be hardcoded `n/a — no matrix report on main yet` / `no pilot exists on main
 ## yet`, written before either landed. Both HAVE landed: the matrix runs inside the full gate and its
@@ -266,6 +357,8 @@ cat <<EOF
 | pilots on main | $pl_line |
 | full-gate wall time, hosted | $gate_line |
 | full-gate wall time, omen | n/a — omen runs are not recorded anywhere this script can read |
+| gate verdicts, hosted (gate.yml, window) | $verdicts_line |
+| gate verdicts, omen queue | n/a — omen runs are not recorded anywhere this script can read |
 | seed promotion (last $seed_last) | $seed_line |
 
 <sub>Produced by \`scripts/metrics.sh --days $DAYS\`; every number above comes from a command in that script.</sub>

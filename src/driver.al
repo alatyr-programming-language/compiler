@@ -7251,7 +7251,15 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   rt::arena_init(sc, 134217728)
   paths := d_ambient_paths(sc, path)
   mut tar := rt::Arena(base = 0, off = 0, cap = 0)
-  rt::arena_init(tar, 536870912)
+  ## `ir --modules` (`D_IR_ALL`, the census's `src/` row) keeps every built function's IR in `tar` until
+  ## its report is flushed (`ir::report_program`), so its use grows with the number of functions the
+  ## builder takes, not with the source alone. Measured on omen at `a70c8b51`: the `src/` walk (4675 of
+  ## 5616 built) finished inside 512 MiB, and with #2055's pointer arithmetic over any pointee (4731
+  ## built) it died with `rt: arena overflow (bump past cap)`. It gets 2 GiB; `mmap` is lazy, so the
+  ## resident cost is still what is used (peak RSS about 750 MB either way). A fixed cap is still a
+  ## fixed cap (#801).
+  tcap : usize = if D_IR_ALL == 1 { 2147483648 } else { 536870912 }
+  rt::arena_init(tar, tcap)
   mut na := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(na, 536870912)
   ## tokens get their OWN arena, reset per module — see the long note in `compile_files_mode`: a

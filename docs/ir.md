@@ -972,13 +972,11 @@ call to another built-in.
   integer-to-pointer crossing Memory §4.5 names, which this builder does not build, and it is refused
   as ``call: `str_at` at an integer address (an integer-to-pointer crossing)``; such a call stays with
   the legacy emitter, whose `str_at` result is wrong today (#1782).
-- **`p + n`**, pointer arithmetic (Memory §4.5, a raw operation), is `gep p, n, 1`. It is built only
-  when the pointee is a one-byte integer, where an offset in bytes and an offset in elements are the
-  same address. The spec does not yet say which of the two `p + n` means for a wider pointee
-  (spec#170), so the builder refuses every other shape with an `expr Bin: …` cause of its own:
-  - an operator other than `+`, or a pointer on the right;
-  - a pointee the operand's declaration does not spell;
-  - a pointee wider than one byte;
+- **`p + n`**, pointer arithmetic (Memory §4.5, a raw operation), is `gep p, n, 1`, and `p - n` is
+  `gep p, 0 - n, 1`: the offset counts bytes whatever the pointee is (MEM-17, #2055), so the pointee
+  is never asked. Two shapes stay refused, each with an `expr Bin: …` cause of its own (MEM-17 makes
+  `n + p`, `p - q` and a signed offset ill-formed):
+  - an operator other than `+`/`-`, or a pointer on the right (`n + p`, `p - q`);
   - an offset that is not an unsigned integer.
 
   The checker records `p + n` as an integer (#529), so the builder recognises address arithmetic by
