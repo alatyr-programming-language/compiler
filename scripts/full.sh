@@ -282,7 +282,11 @@ _full_part_marks_self_test() {
 ## `fmt`. The ir part was 58: ir-verifier alone is 28 (its census self-build already overlaps the corpus
 ## passes), so sign-census (6), strict-typed (16) and ir-diff (5) are the part `ir-checks`. The census
 ## itself was then 36 of the ir part's 38 (run 48777949506), so it is two stages, `ir-verifier` and
-## `ir-targets`, in parts of their own (step 3, THE IR CENSUS IN TWO STAGES below).
+## `ir-targets`, in parts of their own (step 3, THE IR CENSUS IN TWO STAGES below). #2106 (run
+## 49149156581, seconds): ir-checks was 2563 (strict-typed 1454, sign-census 593, ir-diff 415) and corpus
+## 2082 (corpus-manifest 955, ptrint-gate 943, the other six <= 13 each), so no part runs two heavy stages:
+## strict-typed is a part of its own, and brand-census, ptrint-census, ptrint-gate and seed-forms are the part
+## `census`, away from corpus-manifest and the two stages that read its observed walk.
 FULL_PART_TABLE='fixpoint fixpoint
 fixpoint module-checks
 e2e e2e
@@ -293,16 +297,16 @@ corpus corpus-manifest
 corpus fixture-expect
 corpus axis
 corpus xbackend
-corpus brand-census
-corpus ptrint-census
-corpus ptrint-gate
-corpus seed-forms
+census brand-census
+census ptrint-census
+census ptrint-gate
+census seed-forms
 ir ir-verifier
 ir-targets ir-targets
 ir-targets x86-legacy
 ir-checks sign-census
-ir-checks strict-typed
 ir-checks ir-diff
+strict-typed strict-typed
 sweeps sweeps
 sweeps progen
 sweeps container-matrix'

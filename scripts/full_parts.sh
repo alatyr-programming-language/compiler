@@ -248,6 +248,22 @@ guards_match_table() {
   return "$rc"
 }
 
+## matrix_matches_table GATEYML TABLE -> 0 when the parts gate.yml runs (each literal
+## `ALATYR_FULL_PART: <part>` of a job of its own, and the `part: [...]` matrix) are TABLE's parts, each
+## once; prints each mismatch (#2106: a part added to the table and not to the matrix is otherwise only
+## found by a red hosted gate)
+matrix_matches_table() {
+  local w t rc=0
+  [ "$(grep -cE '^ *part: \[.*\] *$' "$1")" = 1 ] || { echo "  gate.yml: not exactly one 'part: [...]' matrix line"; rc=1; }
+  w="$({ sed -nE 's/^ *ALATYR_FULL_PART: ([a-z0-9-]+) *$/\1/p' "$1"
+         sed -nE 's/^ *part: \[(.*)\] *$/\1/p' "$1" | tr ',' '\n' | tr -d ' '; } | grep -v '^$' | sort)"
+  t="$(printf '%s\n' "$2" | awk '{ print $1 }' | sort -u)"
+  [ -z "$(printf '%s\n' "$w" | uniq -d)" ] || { echo "  run twice by gate.yml: $(printf '%s\n' "$w" | uniq -d | tr '\n' ' ')"; rc=1; }
+  [ -z "$(comm -23 <(printf '%s\n' "$w" | uniq) <(printf '%s\n' "$t"))" ] || { echo "  run by gate.yml, not in the table: $(comm -23 <(printf '%s\n' "$w" | uniq) <(printf '%s\n' "$t") | tr '\n' ' ')"; rc=1; }
+  [ -z "$(comm -13 <(printf '%s\n' "$w" | uniq) <(printf '%s\n' "$t"))" ] || { echo "  in the table, never run by gate.yml: $(comm -13 <(printf '%s\n' "$w" | uniq) <(printf '%s\n' "$t") | tr '\n' ' ')"; rc=1; }
+  return "$rc"
+}
+
 self_test() {
   local d rc=0 n=0 T O=0123abcd FULL_PARTS_COVER_REQUIRED=ird
   d="$(mktemp -d)"; trap 'rm -rf "$d"' RETURN
@@ -428,6 +444,28 @@ sweeps sweeps'
   ## (38-59 of each part's 66-96 minutes, run 44932527031), together with module-checks, the one stage
   ## that reads what it writes (target/gas1.s) and that a part without it SKIPPED silently.
   chk "the real scripts/full.sh: FIXPOINT's part is FIXPOINT and module-checks" "$(bash "$ROOT/scripts/full.sh" --parts | awk '$2 == "fixpoint" { p = $1 } { s[$1] = s[$1] "," $2 } END { print p ":" s[p] }')" "fixpoint:,fixpoint,module-checks"
+  ## #2106: gate.yml runs exactly the table's parts, each once, and the aggregate over the REAL table
+  ## requires every one of them (strict-typed and census included): a part that did not run is red.
+  local TR G="$ROOT/.github/workflows/gate.yml" p
+  TR="$(bash "$ROOT/scripts/full.sh" --parts)"
+  matrix_matches_table "$G" "$TR"; chk "the real gate.yml: its jobs and part matrix run exactly the table's parts, each once" "$?" "0"
+  for p in $(sed -nE 's/^ *part: \[(.*)\] *$/\1/p' "$G" | tr ',' ' '); do
+    sed -E "/^ *part: \[/{ s/\[$p, /[/; s/, $p([],])/\1/; }" "$G" > "$d/m.yml"
+    matrix_matches_table "$d/m.yml" "$TR" > /dev/null; chk "plant: a gate.yml matrix without the part '$p' is refused" "$?" "1"
+  done
+  sed -E 's/^( *part: \[.*)\]/\1, extra]/' "$G" > "$d/m.yml"
+  matrix_matches_table "$d/m.yml" "$TR" > /dev/null; chk "plant: a matrix part the table does not name is refused" "$?" "1"
+  sed -E 's/^( *part: \[.*)\]/\1, fixpoint]/' "$G" > "$d/m.yml"
+  matrix_matches_table "$d/m.yml" "$TR" > /dev/null; chk "plant: a part run by its own job and by the matrix is refused" "$?" "1"
+  matrix_matches_table "$G" "$(printf '%s\n' "$TR" | grep -v '^census ')" > /dev/null; chk "plant: a matrix part whose stages left the table is refused" "$?" "1"
+  T0="$T"; T="$TR"
+  realg() { rm -rf "$d/r"; mkdir -p "$d/r"; local q
+    for q in $(printf '%s\n' "$T" | awk '{ print $1 }' | uniq); do part "$q" "$(printf '%s\n' "$T" | awk -v q="$q" '$1 == q { print $2 }' | paste -sd, -)"; done; }
+  realg; chk "control: every part of the real table green and complete is GREEN" "$(run)" "0:1"
+  for p in $(printf '%s\n' "$T" | awk '{ print $1 }' | uniq); do
+    realg; rm "$d/r/$p.log"; chk "plant: the real table without part '$p' is not GREEN" "$(run):$(grep -c "part $p: no log" "$d/out")" "1:1:1"
+  done
+  T="$T0"
   [ "$rc" = 0 ] && echo "full parts self-test: $n checks, 0 failed" || echo "full parts self-test: FAILED"
   return "$rc"
 }
