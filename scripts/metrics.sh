@@ -94,6 +94,20 @@ queue_wait() {
     }'
 }
 
+## pre_gate_wait: one pre-gate wall time in seconds per line on stdin -> one line: the median and the
+## longest in minutes, over how many runs, and how many answered over 10 min (#2070 criterion 2:
+## pre-gate ≤10 min). awk, for the same reason as median_hours. Empty input -> n/a.
+pre_gate_wait() {
+  awk '
+    { n++; v[n] = $1 + 0; if ($1 + 0 > 600) over++; if ($1 + 0 > mx) mx = $1 + 0 }
+    END {
+      if (n == 0) { print "n/a — no pre-gate run recorded in the window"; exit }
+      for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }
+      m = (n % 2 == 1) ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2
+      printf "median %.1f min, longest %.1f min over %d runs; %d over 10 min\n", m / 60, mx / 60, n, over + 0
+    }'
+}
+
 ## x86_disagreements MANIFEST TESTDIR-PREFIX -> one line per declaring fixture:
 ##   verdict <TAB> path <TAB> declared <TAB> observed
 ## verdict is `agree`, `DISAGREE` or `unobserved` (the fixture has no x86_64 row). `declared` is the
@@ -262,6 +276,15 @@ self_test() {
   chk "plant: a classifier that answers nothing gives no class (never cached as infra)" "$got" "rc=1"
   printf 'echo bogus\n' > "$d/bogus.sh"; got="$(gate_log_class "$d/gl-green" "$d/bogus.sh"; echo "rc=$?")"
   chk "plant: a classifier that answers no known class gives no class" "$got" "rc=1"
+  ## #2078: the pre-gate wall time
+  got="$(printf '120\n300\n900\n' | pre_gate_wait)"
+  chk "pre-gate: median and longest in minutes, the over-10-min counted" "$got" \
+    "median 5.0 min, longest 15.0 min over 3 runs; 1 over 10 min"
+  got="$(printf '60\n180\n' | pre_gate_wait)"
+  chk "pre-gate: an even count is the mean of the middle two" "$got" \
+    "median 2.0 min, longest 3.0 min over 2 runs; 0 over 10 min"
+  got="$(printf '' | pre_gate_wait)"
+  chk "pre-gate: no run is n/a, not zero" "$got" "n/a — no pre-gate run recorded in the window"
   got="$(printf '' | gate_tally)"
   chk "gate verdicts: no run counts nothing" "$got" "0 runs: green 0; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 0 (superseded by the same branch 0, other 0)"
   rm -rf "$d"
@@ -489,6 +512,20 @@ seed_rc=$?
 seed_line="${seed_line#"${seed_line%%[! ]*}"}"
 case $seed_rc in 0) seed_line="**due** — $seed_line (\`scripts/promote.sh prepare\`)" ;; 1) ;; *) seed_line="n/a — $seed_line" ;; esac
 
+## ---- pre-gate wall time (#2078) ---------------------------------------------------------------------
+## scripts/pre_gate.sh appends one row per run to `<git common dir>/alatyr-pre-gate/runs.tsv`
+## (ALATYR_PRE_GATE_STATE overrides the directory), read here by column number as that script promises:
+## field 1 the UTC date, field 4 the wall seconds, field 6 the stages that ran (`none` = a warm-up that
+## built nothing and timed nothing, not an answer). The file is written on the box that runs pre-gate
+## (omen) and is never committed; off that box, or before any run, it is absent and the row says so —
+## never a false 0. The window is the same $since_day as everything else (the date sorts as a string).
+pg_tsv="${ALATYR_PRE_GATE_STATE:-$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/alatyr-pre-gate}/runs.tsv"
+if [ -s "$pg_tsv" ]; then
+  pre_gate_line="$(awk -F'\t' -v cut="$since_day" '!/^#/ && $1 >= cut && $6 != "none" { print $4 }' "$pg_tsv" | pre_gate_wait)"
+else
+  pre_gate_line="n/a — no pre-gate runs recorded in $pg_tsv (#2078); pre_gate.sh writes it on the box it runs on (omen)"
+fi
+
 ## ---- the block --------------------------------------------------------------------------------------
 cat <<EOF
 ### Metrics — $today (window: $DAYS days, since $week_from; origin/main $MAIN)
@@ -509,7 +546,7 @@ cat <<EOF
 | gate verdicts, hosted (gate.yml, window) | $verdicts_line |
 | gate verdicts, omen queue | n/a — omen runs are not recorded anywhere this script can read |
 | gate runs per landing | $per_landing_line |
-| pre-gate wall time (omen) | n/a — pre_gate.sh runs are not recorded anywhere this script can read (#2078) |
+| pre-gate wall time (omen) | $pre_gate_line |
 | queue wait, last enqueue → landed | $queue_wait_line |
 | "baselines follow" commits (first-parent) | $follow_n |
 | open \`reseed-owed\` items | $reseed_line |
