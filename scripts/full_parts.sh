@@ -23,12 +23,13 @@
 #   - the sweeps part reports `sweeps STATUS=RAN`. Any other status prints the same "SWEEPS DID NOT RUN"
 #     verdict full.sh prints.
 #
-# ## What a red verdict says (#2071)
+# ## What class a verdict has (#2071, #2105)
 #
-# Any verdict but GREEN is followed by one line, `*** FULL GATE CLASS: <class> ***`, naming exactly one
-# of infra / pr / baseline / oracle-owed / reseed-owed (verdict_class below says how), so a reader can
-# tell "fix your PR" from "the integrator owes a step" and "the runner broke" without reading the logs.
-# The verdict itself stays the one line that starts `*** FULL GATE:`.
+# Every verdict is followed by one line, `*** FULL GATE CLASS: <class> ***`, naming exactly one of
+# green / infra / pr / baseline / oracle-owed / reseed-owed (verdict_class below says how), so a reader
+# can tell "fix your PR" from "the integrator owes a step" and "the runner broke" without reading the
+# logs, and scripts/metrics.sh counts a green run as green from its own line. The verdict itself stays
+# the one line that starts `*** FULL GATE:`; the class line does not start that way.
 #
 # Usage:  bash scripts/full_parts.sh --collect <download-dir> <gate-object-sha> <parts-dir> <gate.log>
 #         bash scripts/full_parts.sh --aggregate <dir-of-<part>.log> <gate-object-sha>
@@ -44,7 +45,7 @@ FULL_PARTS_COVER_REQUIRED="ird fc ig"
 ## verdict_class [FILE] -> stdout: the ONE cause class of a verdict block (#2071), read from FILE or stdin:
 ## the aggregate's own output, or the `*** FULL GATE` block of an older gate.log that has no class line
 ## (scripts/metrics.sh replays those). The first rule that holds wins:
-##   green        the verdict is GREEN (no class line is printed for it);
+##   green        the verdict is GREEN, with or without the sweeps;
 ##   infra        the gate could not judge: a part with no log or no verdict (cancelled, timed out, lost
 ##                runner), a log naming another object, a bare `before-parts` (no cause recorded) or one
 ##                whose cause exited 126/127, a stage failure line saying rc=126/127, no verdict at all;
@@ -99,17 +100,35 @@ verdict_class() {
     }' "${1:-/dev/stdin}"
 }
 
-## aggregate TABLE DIR OBJECT -> stdout: the verdict, and on any verdict but GREEN its cause class on the
-## next line, `*** FULL GATE CLASS: <class> ***` (#2071, verdict_class). The verdict line stays the one
-## line starting `*** FULL GATE:`; readers that count verdicts count that prefix (scripts/queue.sh).
+## aggregate TABLE DIR OBJECT -> stdout: the verdict, and right after it its class, exactly one line
+## `*** FULL GATE CLASS: <class> ***` (#2071, verdict_class; GREEN's too, #2105). The verdict ends at its
+## first line closing with `***` (GREEN without the sweeps spans three lines). The verdict line stays the
+## one line starting `*** FULL GATE:`; readers that count verdicts count that prefix (scripts/queue.sh).
 ## rc: 0 GREEN, 3 RESEED OWED, 1 anything else, as aggregate_body.
 aggregate() {
-  local out rc
+  local out rc k
   out="$(aggregate_body "$@")"; rc=$?
-  printf '%s\n' "$out" | head -1
-  [ "$rc" = 0 ] || echo "*** FULL GATE CLASS: $(printf '%s\n' "$out" | verdict_class) ***"
-  printf '%s\n' "$out" | tail -n +2
+  k="$(printf '%s\n' "$out" | awk '/\*\*\*$/ { print NR; exit }')"
+  printf '%s\n' "$out" | head -n "${k:-1}"
+  echo "*** FULL GATE CLASS: $(printf '%s\n' "$out" | verdict_class) ***"
+  printf '%s\n' "$out" | tail -n +"$(( ${k:-1} + 1 ))"
   return "$rc"
+}
+
+## classify [FILE] -> stdout: the class of a finished gate.log (or verdict block), from FILE or stdin: its
+## one `*** FULL GATE CLASS:` line when it carries exactly one (the aggregate's own answer), else
+## verdict_class over the verdict block, which starts at the first `*** FULL GATE:` line (a gate.log
+## holds every part's output first, whose own reason lines must not be read as the verdict's). A log
+## with no verdict line is infra.
+classify() {
+  local t c
+  [ -z "${1:-}" ] || [ -r "$1" ] || { echo "full parts: --classify: cannot read '$1'" >&2; return 2; }
+  t="$(cat "${1:-/dev/stdin}")"
+  c="$(printf '%s\n' "$t" | sed -n 's/^\*\*\* FULL GATE CLASS: \([a-z-]*\) \*\*\*$/\1/p')"
+  case "$c" in
+    green|pr|baseline|oracle-owed|reseed-owed|infra) echo "$c"; return 0 ;;
+  esac
+  printf '%s\n' "$t" | awk '/^\*\*\* FULL GATE:/ { p = 1 } p' | verdict_class
 }
 
 ## aggregate_body TABLE DIR OBJECT -> stdout: the verdict; 0 GREEN, 3 RESEED OWED (#2043: only the FIXPOINT
@@ -337,10 +356,15 @@ sweeps sweeps'
   owedg; sed -i.b 's/STATUS=RAN/STATUS=SKIPPED/' "$d/r/sweeps.log"; run > /dev/null
   chk "control: RESEED OWED with sweeps that did not run says so" "$(grep -c '^\*\*\* FULL GATE: RESEED OWED — and the SWEEPS DID NOT RUN (sweeps STATUS=SKIPPED) \*\*\*$' "$d/out")" "1"
 
-  ## #2071: the cause class. Each class planted once at least; every red verdict carries exactly one
-  ## class line, right after the verdict line, and GREEN none.
+  ## #2071: the cause class. Each class planted once at least; every verdict carries exactly one class
+  ## line, right after the verdict, GREEN's too (#2105).
   fpg() { green; part fixpoint fixpoint,module-checks; }
-  fpg; chk "control: a GREEN verdict carries no class line" "$(cls)" "0::0"
+  fpg; chk "class green: a GREEN verdict carries the class line green, not infra" "$(cls)" "0:green:1"
+  chk "control: GREEN's class line follows the verdict line" "$(sed -n 2p "$d/out")" "*** FULL GATE CLASS: green ***"
+  chk "control: GREEN's class line keeps one '*** FULL GATE:' verdict line" "$(grep -c '^\*\*\* FULL GATE:' "$d/out")" "1"
+  fpg; sed -i.b 's/STATUS=RAN/STATUS=SKIPPED/' "$d/r/sweeps.log"
+  chk "class green: GREEN without the sweeps is green" "$(cls)" "0:green:1"
+  chk "control: its class line follows the whole three-line verdict" "$(sed -n 4p "$d/out")" "*** FULL GATE CLASS: green ***"
   fpg; redp a s2; chk "class pr: a red ordinary stage" "$(cls)" "1:pr:1"
   chk "control: the class line follows the verdict line" "$(sed -n 2p "$d/out")" "*** FULL GATE CLASS: pr ***"
   chk "control: the class line keeps one '*** FULL GATE:' verdict line" "$(grep -c '^\*\*\* FULL GATE:' "$d/out")" "1"
@@ -378,9 +402,27 @@ sweeps sweeps'
   fpg; sed -i.b 's/^--- full part a: GREEN ---$/--- full part a: REFUSED before any stage ran ---/' "$d/r/a.log"
   chk "class pr: a part refused before any stage (an unstaged fixture)" "$(cls)" "1:pr:1"
   fpg; part a s1 ; chk "class pr: a part that skipped one of its stages" "$(cls)" "1:pr:1"
-  ## --classify reads the verdict block of a whole gate.log, not the part output before it
-  fpg; redp a s2 s2; aggregate "$T" "$d/r" "$O" > "$d/v" 2>&1; cat "$d/r"/*.log "$d/v" > "$d/g.log"
-  chk "control: --classify of a gate.log says the class line's class" "$(bash "$ROOT/scripts/full_parts.sh" --classify "$d/g.log")" "baseline"
+  ## --classify reads the verdict block of a whole gate.log, not the part output before it (#2105): each
+  ## class in -> that class out, from the class line, and from the same log with its class line removed
+  ## (a run from before #2071, or a green from before #2105). Row: `line:classify:classify-without-line`.
+  clf() { aggregate "$T" "$d/r" "$O" > "$d/v" 2>&1; cat "$d/r"/*.log "$d/v" > "$d/g.log"
+    sed '/^\*\*\* FULL GATE CLASS:/d' "$d/g.log" > "$d/g0.log"
+    echo "$(sed -n 's/^\*\*\* FULL GATE CLASS: \(.*\) \*\*\*$/\1/p' "$d/g.log"):$(bash "$ROOT/scripts/full_parts.sh" --classify "$d/g.log"):$(bash "$ROOT/scripts/full_parts.sh" --classify < "$d/g0.log")"; }
+  fpg; chk "--classify green: a whole green gate.log" "$(clf)" "green:green:green"
+  fpg; sed -i.b 's/STATUS=RAN/STATUS=SKIPPED/' "$d/r/sweeps.log"; chk "--classify green: green without the sweeps" "$(clf)" "green:green:green"
+  fpg; redp a s2; chk "--classify pr" "$(clf)" "pr:pr:pr"
+  fpg; redp a s2 s2; chk "--classify baseline" "$(clf)" "baseline:baseline:baseline"
+  fpg; redp corpus corpus-manifest; chk "--classify oracle-owed" "$(clf)" "oracle-owed:oracle-owed:oracle-owed"
+  owedg; chk "--classify reseed-owed: the RESEED OWED verdict" "$(clf)" "reseed-owed:reseed-owed:reseed-owed"
+  fpg; redp fixpoint fixpoint '' '    full_fp                      DIFFER: seed=8 gas1=9 gas2=9'
+  chk "--classify reseed-owed: a stale-seed FIXPOINT red" "$(clf)" "reseed-owed:reseed-owed:reseed-owed"
+  fpg; rm "$d/r/corpus.log"; chk "--classify infra: a missing part" "$(clf)" "infra:infra:infra"
+  fpg; redp a s2 s2; clf > /dev/null; sed 's/^\*\*\* FULL GATE CLASS: baseline \*\*\*$/*** FULL GATE CLASS: pr ***/' "$d/g.log" > "$d/g1.log"
+  chk "--classify: the log's own class line is the answer" "$(bash "$ROOT/scripts/full_parts.sh" --classify "$d/g1.log")" "pr"
+  fpg; clf > /dev/null; sed '/^\*\*\* FULL GATE/d' "$d/g.log" > "$d/g2.log"
+  chk "--classify infra: a gate.log with no '*** FULL GATE' line (the verdict job never ran)" "$(bash "$ROOT/scripts/full_parts.sh" --classify "$d/g2.log")" "infra"
+  chk "--classify infra: an empty gate.log" "$(bash "$ROOT/scripts/full_parts.sh" --classify /dev/null)" "infra"
+  chk "--classify: a missing file is an error, not a class" "$(bash "$ROOT/scripts/full_parts.sh" --classify "$d/nope" 2>/dev/null; echo "rc=$?")" "rc=2"
   ## Verdict blocks from before #2071, as the replay (scripts/metrics.sh) meets them: runs of 2026-12-04..11.
   vb() { printf '%s\n' '*** FULL GATE: FAILURES ***' '  the parts of gate object 0 (scripts/full_parts.sh, #1568):' "$@" | verdict_class; }
   chk "replay infra: before-parts in every part, no cause (run 47426348438)" "$(vb '    part e2e: --- full part e2e: FAILURES ---' '      red stages: before-parts' '    part ir: --- full part ir: FAILURES ---' '      red stages: before-parts')" "infra"
@@ -435,9 +477,7 @@ sweeps sweeps'
 case "${1:-}" in
   --aggregate) aggregate "$(bash "$ROOT/scripts/full.sh" --parts)" "${2:?the directory of part logs}" "${3:-}" ;;
   --collect) collect "$(bash "$ROOT/scripts/full.sh" --parts)" "${2:?the download directory}" "${3:?the gate object}" "${4:?the parts directory}" "${5:?the gate log}" ;;
-  ## The verdict block starts at the first `*** FULL GATE:` line: a gate.log holds every part's output
-  ## first, whose own reason lines must not be read as the verdict's.
-  --classify) awk '/^\*\*\* FULL GATE:/ { p = 1 } p' "${2:-/dev/stdin}" | verdict_class ;;
+  --classify) classify "${2:-}" ;;
   --self-test) self_test ;;
   -h|--help|'') sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d'; [ -n "${1:-}" ] ;;
   *) echo "full parts: unknown argument '$1' (try --help)" >&2; exit 2 ;;

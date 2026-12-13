@@ -92,7 +92,8 @@ No single check is sufficient:
   must say GREEN. On a `gate/**` run it concludes `success` with a warning annotation: a run's colour
   is not a verdict, and a red colour on every head that changes the compiler's emission told nobody
   anything; the queue reads the line, not the colour.
-- Every verdict but GREEN of `full_parts.sh --aggregate` is followed by one cause line (#2071),
+- Every verdict of `full_parts.sh --aggregate` is followed by one cause line (#2071; GREEN's too since
+  #2105, `green`, so `scripts/metrics.sh` counts a green run from its own line and never as `infra`),
   `*** FULL GATE CLASS: <class> ***`, exactly one of `infra` (a part with no log or verdict, a bare
   `before-parts`, rc 126/127), `pr`, `baseline` (only ratchet stages red, each one a ceiling or floor
   that moved: `full part: <p> moved=`), `oracle-owed` (`corpus-manifest`, alone or with a stale seed)

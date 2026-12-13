@@ -150,6 +150,20 @@ gate_tally() {
     }'
 }
 
+## gate_log_class GATELOG [CLASSIFIER] -> stdout: the cause class of one finished run's gate.log (#2071,
+## #2105): its one `*** FULL GATE CLASS: <class> ***` line, else `CLASSIFIER --classify` (default
+## scripts/full_parts.sh; runs from before the line existed). rc 1 and no output when neither gives one of
+## the six classes: the caller neither caches nor trusts such an answer, so a broken classifier cannot
+## turn into a permanent `infra` (#2105: green 0, infra 85 of 106).
+gate_log_class() {
+  local c
+  c="$(sed -n 's/^\*\*\* FULL GATE CLASS: \([a-z-]*\) \*\*\*$/\1/p' "$1")"
+  case "$c" in green|pr|baseline|oracle-owed|reseed-owed|infra) echo "$c"; return 0 ;; esac
+  c="$(bash "${2:-$ROOT/scripts/full_parts.sh}" --classify "$1" 2>/dev/null)"
+  case "$c" in green|pr|baseline|oracle-owed|reseed-owed|infra) echo "$c"; return 0 ;; esac
+  return 1
+}
+
 ## follow_count: first-parent subjects on stdin -> how many are a published baselines follow (#2070).
 follow_count() { grep -c -E '^chore\(gates\): (baselines|IR coverage floors|IR src baseline|xbackend baseline) follows? ' || true; }
 
@@ -208,6 +222,46 @@ self_test() {
     "median 2.0 h, longest 5.0 h over 3 queued PRs; 1 over 4 h (#2); 1 landed without the queue"
   got="$(printf '9\t-\n' | queue_wait)"
   chk "queue wait: no queued PR is n/a, not zero" "$got" "n/a — no merged PR entered the queue (1 landed without it)"
+  ## #2105: the per-run classify path, driven with a local gate.log per class (no network): the class line
+  ## when the log has one, and scripts/full_parts.sh --classify on the same log without it (older runs).
+  ## Each fixture carries part output above the verdict that would misclassify if it were read as the
+  ## verdict's ("red stages: s9", a part's own FAILURES line).
+  gl() { # name verdict-line [verdict-block-line...]
+    local f="$d/gl-$1"; shift
+    { printf '%s\n' 'gate object: 0123abcd  base: b  runner: 4 cpu' '--- full part e2e: FAILURES ---' '      red stages: s9' "$1"
+      shift; printf '%s\n' "$@"; } > "$f"; }
+  gl green '*** FULL GATE: GREEN (sweeps RAN) ***' '    gate object:     0123abcd, 4 parts in parallel'
+  gl green-nosw '*** FULL GATE: GREEN — but the SWEEPS DID NOT RUN (sweeps STATUS=SKIPPED): the aarch64/' \
+    '    riscv64/wasm backends were NOT exercised by the sweeps. Re-run with --force-sweeps before' '    landing any change that can reach a backend. ***'
+  gl pr '*** FULL GATE: FAILURES ***' '    part a: --- full part a: FAILURES ---' '      red stages: s2'
+  gl baseline '*** FULL GATE: FAILURES ***' '    part a: --- full part a: FAILURES ---' '      red stages: s2' '      moved stages: s2'
+  gl oracle-owed '*** FULL GATE: FAILURES ***' '    part corpus: --- full part corpus: FAILURES ---' '      red stages: corpus-manifest'
+  gl reseed-owed '*** FULL GATE: RESEED OWED (sweeps RAN) ***' '    Every part is green except FIXPOINT, which found seed != Stage1.'
+  gl infra '*** FULL GATE: FAILURES ***' '    part sweeps: no log (the job did not run, was cancelled, or uploaded nothing)'
+  printf '%s\n' 'gate object: 0123abcd' '--- full part e2e: GREEN ---' > "$d/gl-noverdict"
+  ## with_line NAME CLASS: the same log as the aggregate writes it now, the class line after the verdict
+  with_line() { awk -v c="$2" '{ print } /\*\*\*$/ && !done { print "*** FULL GATE CLASS: " c " ***"; done = 1 }' "$d/gl-$1" > "$d/gl-$1.new"; }
+  ## class_rows CLASSIFIER -> one `name=got` per fixture, read with and without the class line
+  class_rows() {
+    local x c
+    for x in green green-nosw pr baseline oracle-owed reseed-owed infra noverdict; do
+      c="$(gate_log_class "$d/gl-$x" "$1")" || c="none"; printf '%s=%s ' "$x" "$c"
+    done
+    for x in green pr baseline oracle-owed reseed-owed infra; do
+      with_line "$x" "$x"; c="$(gate_log_class "$d/gl-$x.new" "$1")" || c="none"; printf 'line-%s=%s ' "$x" "$c"
+    done; }
+  want_rows='green=green green-nosw=green pr=pr baseline=baseline oracle-owed=oracle-owed reseed-owed=reseed-owed infra=infra noverdict=infra line-green=green line-pr=pr line-baseline=baseline line-oracle-owed=oracle-owed line-reseed-owed=reseed-owed line-infra=infra '
+  chk "gate classify: each class in, that class out; green is green, no verdict line is infra" "$(class_rows "$ROOT/scripts/full_parts.sh")" "$want_rows"
+  with_line pr baseline; got="$(gate_log_class "$d/gl-pr.new")"
+  chk "gate classify: the class line is read first" "$got" "baseline"
+  ## plant: a classifier that treats green as infra (the #2105 symptom) turns the green rows red
+  sed 's/if (v == "green") { print "green"; exit }/if (v == "green") { print "infra"; exit }/' "$ROOT/scripts/full_parts.sh" > "$d/planted.sh"
+  got="$(class_rows "$d/planted.sh" | tr ' ' '\n' | grep -c '^green')"; got="$got:$(class_rows "$d/planted.sh" | tr ' ' '\n' | grep -cE '^green(-nosw)?=infra$')"
+  chk "plant: a classifier reading green as infra is caught (both green rows read infra)" "$got" "2:2"
+  printf 'exit 0\n' > "$d/mute.sh"; got="$(gate_log_class "$d/gl-green" "$d/mute.sh"; echo "rc=$?")"
+  chk "plant: a classifier that answers nothing gives no class (never cached as infra)" "$got" "rc=1"
+  printf 'echo bogus\n' > "$d/bogus.sh"; got="$(gate_log_class "$d/gl-green" "$d/bogus.sh"; echo "rc=$?")"
+  chk "plant: a classifier that answers no known class gives no class" "$got" "rc=1"
   got="$(printf '' | gate_tally)"
   chk "gate verdicts: no run counts nothing" "$got" "0 runs: green 0; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 0 (superseded by the same branch 0, other 0)"
   rm -rf "$d"
@@ -341,10 +395,11 @@ fi
 
 ## ---- gate verdicts by cause class (#2071) ----------------------------------------------------------
 ## Every gate.yml run created in the window. A finished green or red run is classified from its own
-## `gate-<sha>` artifact: the `*** FULL GATE CLASS:` line when the verdict carries one, else
-## `scripts/full_parts.sh --classify` over the verdict block (runs from before #2071). A run's class
-## never changes, so it is cached by run id, under the hash of the classifier that read it
-## (target/metrics-gate/<hash of scripts/full_parts.sh>/), and each run is downloaded once per classifier.
+## `gate-<sha>` artifact by gate_log_class: the `*** FULL GATE CLASS:` line when the verdict carries one
+## (every verdict since #2105, red ones since #2071), else `scripts/full_parts.sh --classify` over the
+## verdict block. A run's class never changes, so it is cached by run id, under the hash of the classifier
+## that read it (target/metrics-gate/<hash of scripts/full_parts.sh>/), and each run is downloaded once
+## per classifier. Only one of the six classes is cached; anything else is read again next time.
 GATE_RUN_LIMIT=500
 if gh run list -R "$REPO" --workflow gate.yml -L "$GATE_RUN_LIMIT" \
      --json databaseId,headBranch,headSha,status,conclusion,createdAt > "$W/runs.json" 2>/dev/null; then
@@ -361,13 +416,18 @@ if gh run list -R "$REPO" --workflow gate.yml -L "$GATE_RUN_LIMIT" \
       cls=""
       if [ "$st" = completed ] && { [ "$co" = success ] || [ "$co" = failure ]; }; then
         cf="$GATE_CACHE/$id.class"
-        if [ -s "$cf" ]; then cls="$(cat "$cf")"
-        else
+        cls="$(cat "$cf" 2>/dev/null)"
+        ## a cache entry that is not a class (an empty answer cached before #2105) is read again
+        case "$cls" in green|pr|baseline|oracle-owed|reseed-owed|infra) ;; *) cls="" ;; esac
+        if [ -z "$cls" ]; then
           rm -rf "$W/dl"; mkdir -p "$W/dl"
           if gh run download "$id" -R "$REPO" -n "gate-$sha" -D "$W/dl" < /dev/null > /dev/null 2>&1 && [ -s "$W/dl/gate.log" ]; then
-            cls="$(sed -n 's/^\*\*\* FULL GATE CLASS: \([a-z-]*\) \*\*\*$/\1/p' "$W/dl/gate.log" | head -1)"
-            [ -n "$cls" ] || cls="$(bash "$ROOT/scripts/full_parts.sh" --classify "$W/dl/gate.log")"
-            printf '%s\n' "$cls" > "$cf"
+            if cls="$(gate_log_class "$W/dl/gate.log" < /dev/null)"; then printf '%s\n' "$cls" > "$cf"
+            else
+              ## never cached: a classifier that cannot answer is this script's fault, not the run's
+              echo "metrics.sh: run $id: scripts/full_parts.sh gave no class for its gate.log; counted infra, not cached" >&2
+              cls=infra
+            fi
           else
             cls=infra   # no artifact: no verdict anyone can read. Not cached: the download may come back.
           fi
