@@ -37,8 +37,15 @@
 #               of that declaration, #683). A row with no declaration is not compared; the count of
 #               fixtures that declare anything is printed beside it, so the denominator is visible. Once
 #               scripts/known-deviations.tsv exists (#1126 S2) its rows per backend are reported instead.
-#   gate time   `gh run list --workflow gate.yml`: the last five completed (green or red) hosted runs,
-#               updatedAt − startedAt. Cancelled runs are skipped: they did not run to a verdict.
+#   gate time   `gh run list --workflow gate.yml`: the last ten completed (green or red) hosted runs,
+#               updatedAt − startedAt, and their median (#2070). Cancelled runs are skipped: they did not
+#               run to a verdict.
+#   per landing the window's gate.yml runs (every conclusion) divided by its merged PRs (#2070, #2078).
+#   follows     first-parent subjects of the window that are a published baselines follow (#2070).
+#   reseed-owed open issues and PRs labelled reseed-owed, each aged from the last time its timeline
+#               added the label (#2070: none older than 24 h).
+#   queue wait  per merged PR, its last `queue-head:` comment before the merge to the merge: median,
+#               longest, and the PRs over 4 h (#2070); PRs with no such comment are counted apart.
 #   gate verdicts  every gate.yml run created in the window, by the cause class of its verdict (#2071:
 #               green / pr / baseline / oracle-owed / reseed-owed / infra, read from the run's gate-<sha>
 #               artifact, cached per run id and classifier in target/metrics-gate/), and its cancelled
@@ -66,6 +73,24 @@ median_hours() {
       if (NR == 0) { print "n/a"; exit }
       m = (NR % 2 == 1) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
       print int(m / 3600 * 10 + 0.5) / 10
+    }'
+}
+
+## queue_wait: `PR<TAB>seconds` per merged PR on stdin (seconds from its last `queue-head:` comment
+## before the merge to the merge; `-` when it never entered the queue) -> one line: the median and the
+## longest wait, how many waited over 4 h and which (#2070 criterion 2: none), and how many landed
+## without the queue. awk, for the same reason as median_hours.
+queue_wait() {
+  awk -F'\t' '
+    $2 == "-" { off++; next }
+    { n++; v[n] = $2 + 0; if ($2 + 0 > 4 * 3600) { over++; who = who " #" $1 } if ($2 + 0 > mx) mx = $2 + 0 }
+    END {
+      if (n == 0) { printf "n/a — no merged PR entered the queue"; if (off) printf " (%d landed without it)", off; print ""; exit }
+      for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }
+      m = (n % 2 == 1) ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2
+      printf "median %.1f h, longest %.1f h over %d queued PRs; %d over 4 h", m / 3600, mx / 3600, n, over + 0
+      if (over) printf " (%s)", substr(who, 2)
+      printf "; %d landed without the queue\n", off + 0
     }'
 }
 
@@ -125,10 +150,13 @@ gate_tally() {
     }'
 }
 
+## follow_count: first-parent subjects on stdin -> how many are a published baselines follow (#2070).
+follow_count() { grep -c -E '^chore\(gates\): (baselines|IR coverage floors|IR src baseline|xbackend baseline) follows? ' || true; }
+
 self_test() {
-  local d rc=0 got
+  local d rc=0 got n=0
   mkdir -p "$ROOT/target" && d="$(mktemp -d "$ROOT/target/metrics-selftest.XXXXXX")" || return 2
-  chk() { if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1 — got '$2', want '$3'"; rc=1; fi; }
+  chk() { n=$((n + 1)); if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1 — got '$2', want '$3'"; rc=1; fi; }
   got="$(printf '' | median_hours)";                    chk "median of nothing is n/a"          "$got" "n/a"
   got="$(printf '3600\n' | median_hours)";              chk "median of one value"               "$got" "1"
   got="$(printf '36000\n3600\n7200\n' | median_hours)"; chk "median of an odd count is sorted"  "$got" "2"
@@ -167,10 +195,23 @@ self_test() {
     "11	gate/g	2026-12-10T11:00:00Z	completed	failure	bogus" | gate_tally)"
   chk "gate verdicts: classes counted, an unread or unknown verdict and a timeout are infra, cancels split" "$got" \
     "11 runs: green 1; red 7 (pr 1, baseline 1, oracle-owed 1, reseed-owed 1, infra 3); cancelled 2 (superseded by the same branch 1, other 1); not finished 1"
+  ## #2070: the follow-commit counter
+  got="$(printf '%s\n' 'chore(gates): baselines follow the landing of #2022' \
+    'chore(gates): xbackend baseline follows the landing of #1999' 'chore(gates): IR coverage floors follow the landing of #1' \
+    'chore(gates): IR src baseline follows bare-return sentinel fix' 'merge #2066: lane/x' \
+    'chore(seed): promote 0.8.13 -> 0.8.14' 'fix(gates): the follow commit of a baselines follow' | follow_count)"
+  chk "follow commits: four published spellings count, a merge, a promotion and a fix do not" "$got" "4"
+  got="$(printf 'merge #1: x\n' | follow_count)"; chk "follow commits: none counts 0" "$got" "0"
+  ## #2070: the queue wait
+  got="$(printf '1\t3600\n2\t18000\n3\t-\n4\t7200\n' | queue_wait)"
+  chk "queue wait: median and longest of the queued, the over-4-h named, the unqueued counted apart" "$got" \
+    "median 2.0 h, longest 5.0 h over 3 queued PRs; 1 over 4 h (#2); 1 landed without the queue"
+  got="$(printf '9\t-\n' | queue_wait)"
+  chk "queue wait: no queued PR is n/a, not zero" "$got" "n/a — no merged PR entered the queue (1 landed without it)"
   got="$(printf '' | gate_tally)"
   chk "gate verdicts: no run counts nothing" "$got" "0 runs: green 0; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 0 (superseded by the same branch 0, other 0)"
   rm -rf "$d"
-  [ "$rc" = 0 ] && echo "metrics self-test: 10 checks, 0 failed" || echo "metrics self-test: FAILED"
+  [ "$rc" = 0 ] && echo "metrics self-test: $n checks, 0 failed" || echo "metrics self-test: FAILED"
   return "$rc"
 }
 
@@ -225,12 +266,24 @@ land_n="$(wc -l < "$W/fp" | tr -d ' ')"
 merge_n="$(awk 'NF > 2' "$W/fp" | wc -l | tr -d ' ')"
 since_day="$(jq -rn --argjson days "$DAYS" '(now - $days * 86400) | strftime("%Y-%m-%d")')"
 gh pr list -R "$REPO" --state merged --search "merged:>=$since_day" -L 1000 \
-  --json number,createdAt,mergedAt > "$W/prs.json" || { echo "metrics.sh: gh pr list failed" >&2; exit 2; }
+  --json number,createdAt,mergedAt,comments > "$W/prs.json" || { echo "metrics.sh: gh pr list failed" >&2; exit 2; }
 jq -r --argjson days "$DAYS" '(now - $days * 86400) as $cut
   | .[] | select((.mergedAt | fromdateiso8601) >= $cut)
   | (.mergedAt | fromdateiso8601) - (.createdAt | fromdateiso8601)' "$W/prs.json" > "$W/lead"
 pr_n="$(wc -l < "$W/lead" | tr -d ' ')"
 lead_h="$(median_hours < "$W/lead")"
+## Queue wait (#2070 criterion 2): from the last `queue-head:` line (the integrator's enqueue, written
+## after review) posted before the merge, to the merge; only by an author queue.sh trusts
+## (queue_marker_head: OWNER, MEMBER, COLLABORATOR). gh returns a PR's first 100 comments. A PR re-enqueued after a red or a conflict is
+## measured from its last enqueue, so a hold or a stalled queue shows; the time before is lead time's.
+jq -r --argjson days "$DAYS" '(now - $days * 86400) as $cut
+  | .[] | select((.mergedAt | fromdateiso8601) >= $cut)
+  | (.mergedAt | fromdateiso8601) as $m
+  | ([.comments[]? | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR")
+      | select(.body | test("(^|\n)queue-head: [0-9a-f]{40}"))
+      | (.createdAt | fromdateiso8601) | select(. <= $m)] | max) as $q
+  | "\(.number)\t\(if $q == null then "-" else ($m - $q) end)"' "$W/prs.json" > "$W/qwait"
+queue_wait_line="$(queue_wait < "$W/qwait")"
 
 ## ---- correctness debt -----------------------------------------------------------------------------
 if [ -f scripts/known-deviations.tsv ]; then
@@ -249,13 +302,42 @@ else
 fi
 
 ## ---- gate wall time ------------------------------------------------------------------------------
-gate_line="$(gh run list -R "$REPO" --workflow gate.yml -L 40 \
+## The last ten completed (green or red) runs, and their median (#2070 criterion 2: median ≤ 45 min).
+gate_line="$(gh run list -R "$REPO" --workflow gate.yml -L 60 \
     --json conclusion,status,startedAt,updatedAt 2>/dev/null |
-  jq -r '[.[] | select(.status == "completed" and (.conclusion == "success" or .conclusion == "failure"))][:5]
+  jq -r '[.[] | select(.status == "completed" and (.conclusion == "success" or .conclusion == "failure"))][:10]
     | map(((.updatedAt | fromdateiso8601) - (.startedAt | fromdateiso8601)) / 60 | round)
     | if length == 0 then "n/a — no completed hosted run"
-      else "\(map(tostring + " min") | join(", ")) (last \(length) hosted gate.yml runs, newest first)" end')"
+      else (sort) as $s | ($s | length) as $n
+        | (if $n % 2 == 1 then $s[($n - 1) / 2] else (($s[$n / 2 - 1] + $s[$n / 2]) / 2) end) as $med
+        | "median \($med) min — \(map(tostring) | join(", ")) (last \(length) hosted gate.yml runs, newest first)" end')"
 [ -n "$gate_line" ] || gate_line="n/a — gh run list failed"
+
+## ---- landing tails (#2070 criterion 3) -------------------------------------------------------------
+## "baselines follow" commits: first-parent commits of the window that land.sh/queue.sh publish beside a
+## gated object (`chore(gates): baselines follow the landing of #N`, and its older spellings).
+git log --first-parent --since="$DAYS days ago" --format='%s' origin/main > "$W/fp_subj" || exit 2
+follow_n="$(follow_count < "$W/fp_subj")"
+## Open items labelled reseed-owed, and how long each has carried the label (from its timeline, the last
+## time the label was added): the criterion is none older than one day.
+## A failed list or a timeline that does not say when the label came is `n/a`, never a 0 (#2080 review).
+reseed_line=""
+if gh issue list -R "$REPO" --label reseed-owed --state open --json number -q '.[].number' > "$W/ro_n" 2>/dev/null &&
+   gh pr list -R "$REPO" --label reseed-owed --state open --json number -q '.[].number' >> "$W/ro_n" 2>/dev/null; then
+  : > "$W/ro_at"
+  while read -r n; do
+    [ -n "$n" ] || continue
+    at="$(gh api "repos/$REPO/issues/$n/timeline" --paginate \
+      -q '[.[] | select(.event == "labeled" and .label.name == "reseed-owed") | .created_at] | last // empty' 2>/dev/null | tail -n 1)"
+    [ -n "$at" ] || { reseed_line="n/a — the timeline of #$n does not say when reseed-owed was added"; break; }
+    printf '%s\t%s\n' "$n" "$at" >> "$W/ro_at"
+  done < "$W/ro_n"
+  [ -n "$reseed_line" ] || reseed_line="$(jq -R -r -s '[split("\n")[] | select(length > 0) | split("\t")
+      | {n: .[0], h: ((now - (.[1] | fromdateiso8601)) / 3600 | floor)}]
+    | "\(length) open, \([.[] | select(.h >= 24)] | length) older than 24 h"
+      + (if length > 0 then " (" + (map("#\(.n) \(.h) h") | join(", ")) + ")" else "" end)' "$W/ro_at")"
+fi
+[ -n "$reseed_line" ] || reseed_line="n/a — gh failed"
 
 ## ---- gate verdicts by cause class (#2071) ----------------------------------------------------------
 ## Every gate.yml run created in the window. A finished green or red run is classified from its own
@@ -294,8 +376,15 @@ if gh run list -R "$REPO" --workflow gate.yml -L "$GATE_RUN_LIMIT" \
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$br" "$at" "$st" "$co" "$cls"
     done > "$W/gate_runs.tsv"
   verdicts_line="$(gate_tally < "$W/gate_runs.tsv")"
+  runs_n="$(wc -l < "$W/gate_runs.tsv" | tr -d ' ')"
+  if [ "$pr_n" -gt 0 ]; then
+    per_landing_line="$(awk -v r="$runs_n" -v p="$pr_n" 'BEGIN { printf "%.1f (%d gate.yml runs created in the window / %d PRs merged)", r / p, r, p }')"
+  else
+    per_landing_line="n/a — no PR merged in the window ($runs_n gate.yml runs)"
+  fi
 else
   verdicts_line="n/a — gh run list failed"
+  per_landing_line="n/a — gh run list failed"
 fi
 
 ## ---- container matrix (#1124) and pilots (#1125) ---------------------------------------------------
@@ -359,6 +448,11 @@ cat <<EOF
 | full-gate wall time, omen | n/a — omen runs are not recorded anywhere this script can read |
 | gate verdicts, hosted (gate.yml, window) | $verdicts_line |
 | gate verdicts, omen queue | n/a — omen runs are not recorded anywhere this script can read |
+| gate runs per landing | $per_landing_line |
+| pre-gate wall time (omen) | n/a — pre_gate.sh runs are not recorded anywhere this script can read (#2078) |
+| queue wait, last enqueue → landed | $queue_wait_line |
+| "baselines follow" commits (first-parent) | $follow_n |
+| open \`reseed-owed\` items | $reseed_line |
 | seed promotion (last $seed_last) | $seed_line |
 
 <sub>Produced by \`scripts/metrics.sh --days $DAYS\`; every number above comes from a command in that script.</sub>
