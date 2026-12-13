@@ -154,9 +154,9 @@ gate_tally() {
 follow_count() { grep -c -E '^chore\(gates\): (baselines|IR coverage floors|IR src baseline|xbackend baseline) follows? ' || true; }
 
 self_test() {
-  local d rc=0 got
+  local d rc=0 got n=0
   mkdir -p "$ROOT/target" && d="$(mktemp -d "$ROOT/target/metrics-selftest.XXXXXX")" || return 2
-  chk() { if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1 — got '$2', want '$3'"; rc=1; fi; }
+  chk() { n=$((n + 1)); if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1 — got '$2', want '$3'"; rc=1; fi; }
   got="$(printf '' | median_hours)";                    chk "median of nothing is n/a"          "$got" "n/a"
   got="$(printf '3600\n' | median_hours)";              chk "median of one value"               "$got" "1"
   got="$(printf '36000\n3600\n7200\n' | median_hours)"; chk "median of an odd count is sorted"  "$got" "2"
@@ -211,7 +211,7 @@ self_test() {
   got="$(printf '' | gate_tally)"
   chk "gate verdicts: no run counts nothing" "$got" "0 runs: green 0; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 0 (superseded by the same branch 0, other 0)"
   rm -rf "$d"
-  [ "$rc" = 0 ] && echo "metrics self-test: 14 checks, 0 failed" || echo "metrics self-test: FAILED"
+  [ "$rc" = 0 ] && echo "metrics self-test: $n checks, 0 failed" || echo "metrics self-test: FAILED"
   return "$rc"
 }
 
@@ -273,12 +273,14 @@ jq -r --argjson days "$DAYS" '(now - $days * 86400) as $cut
 pr_n="$(wc -l < "$W/lead" | tr -d ' ')"
 lead_h="$(median_hours < "$W/lead")"
 ## Queue wait (#2070 criterion 2): from the last `queue-head:` line (the integrator's enqueue, written
-## after review) posted before the merge, to the merge. A PR re-enqueued after a red or a conflict is
+## after review) posted before the merge, to the merge; only by an author queue.sh trusts
+## (queue_marker_head: OWNER, MEMBER, COLLABORATOR). gh returns a PR's first 100 comments. A PR re-enqueued after a red or a conflict is
 ## measured from its last enqueue, so a hold or a stalled queue shows; the time before is lead time's.
 jq -r --argjson days "$DAYS" '(now - $days * 86400) as $cut
   | .[] | select((.mergedAt | fromdateiso8601) >= $cut)
   | (.mergedAt | fromdateiso8601) as $m
-  | ([.comments[]? | select(.body | test("(^|\n)queue-head: [0-9a-f]{40}"))
+  | ([.comments[]? | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR")
+      | select(.body | test("(^|\n)queue-head: [0-9a-f]{40}"))
       | (.createdAt | fromdateiso8601) | select(. <= $m)] | max) as $q
   | "\(.number)\t\(if $q == null then "-" else ($m - $q) end)"' "$W/prs.json" > "$W/qwait"
 queue_wait_line="$(queue_wait < "$W/qwait")"
@@ -318,17 +320,23 @@ git log --first-parent --since="$DAYS days ago" --format='%s' origin/main > "$W/
 follow_n="$(follow_count < "$W/fp_subj")"
 ## Open items labelled reseed-owed, and how long each has carried the label (from its timeline, the last
 ## time the label was added): the criterion is none older than one day.
-reseed_line="$(
-  { gh issue list -R "$REPO" --label reseed-owed --state open --json number -q '.[].number'
-    gh pr list -R "$REPO" --label reseed-owed --state open --json number -q '.[].number'; } 2>/dev/null |
+## A failed list or a timeline that does not say when the label came is `n/a`, never a 0 (#2080 review).
+reseed_line=""
+if gh issue list -R "$REPO" --label reseed-owed --state open --json number -q '.[].number' > "$W/ro_n" 2>/dev/null &&
+   gh pr list -R "$REPO" --label reseed-owed --state open --json number -q '.[].number' >> "$W/ro_n" 2>/dev/null; then
+  : > "$W/ro_at"
   while read -r n; do
-    gh api "repos/$REPO/issues/$n/timeline" --paginate \
-      -q '[.[] | select(.event == "labeled" and .label.name == "reseed-owed") | .created_at] | last // empty' 2>/dev/null |
-      sed "s/^/$n\t/"
-  done | jq -R -r -s '[split("\n")[] | select(length > 0) | split("\t")
+    [ -n "$n" ] || continue
+    at="$(gh api "repos/$REPO/issues/$n/timeline" --paginate \
+      -q '[.[] | select(.event == "labeled" and .label.name == "reseed-owed") | .created_at] | last // empty' 2>/dev/null | tail -n 1)"
+    [ -n "$at" ] || { reseed_line="n/a — the timeline of #$n does not say when reseed-owed was added"; break; }
+    printf '%s\t%s\n' "$n" "$at" >> "$W/ro_at"
+  done < "$W/ro_n"
+  [ -n "$reseed_line" ] || reseed_line="$(jq -R -r -s '[split("\n")[] | select(length > 0) | split("\t")
       | {n: .[0], h: ((now - (.[1] | fromdateiso8601)) / 3600 | floor)}]
     | "\(length) open, \([.[] | select(.h >= 24)] | length) older than 24 h"
-      + (if length > 0 then " (" + (map("#\(.n) \(.h) h") | join(", ")) + ")" else "" end)')"
+      + (if length > 0 then " (" + (map("#\(.n) \(.h) h") | join(", ")) + ")" else "" end)' "$W/ro_at")"
+fi
 [ -n "$reseed_line" ] || reseed_line="n/a — gh failed"
 
 ## ---- gate verdicts by cause class (#2071) ----------------------------------------------------------
