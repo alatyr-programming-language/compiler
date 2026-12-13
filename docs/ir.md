@@ -972,13 +972,11 @@ call to another built-in.
   integer-to-pointer crossing Memory §4.5 names, which this builder does not build, and it is refused
   as ``call: `str_at` at an integer address (an integer-to-pointer crossing)``; such a call stays with
   the legacy emitter, whose `str_at` result is wrong today (#1782).
-- **`p + n`**, pointer arithmetic (Memory §4.5, a raw operation), is `gep p, n, 1`. It is built only
-  when the pointee is a one-byte integer, where an offset in bytes and an offset in elements are the
-  same address. The spec does not yet say which of the two `p + n` means for a wider pointee
-  (spec#170), so the builder refuses every other shape with an `expr Bin: …` cause of its own:
-  - an operator other than `+`, or a pointer on the right;
-  - a pointee the operand's declaration does not spell;
-  - a pointee wider than one byte;
+- **`p + n`**, pointer arithmetic (Memory §4.5, a raw operation), is `gep p, n, 1`, and `p - n` is
+  `gep p, 0 - n, 1`: the offset counts bytes whatever the pointee is (MEM-17, #2055), so the pointee
+  is never asked. Two shapes stay refused, each with an `expr Bin: …` cause of its own (MEM-17 makes
+  `n + p`, `p - q` and a signed offset ill-formed):
+  - an operator other than `+`/`-`, or a pointer on the right (`n + p`, `p - q`);
   - an offset that is not an unsigned integer.
 
   The checker records `p + n` as an integer (#529), so the builder recognises address arithmetic by
@@ -1498,7 +1496,30 @@ substituting, beyond the signature:
   `alloc::with` either (`CInstSpell`). `ib_inst_spells` walks every statement and expression variant,
   so adding a new variant is a check error there.
 
-The remaining instances follow by measured share: aggregate type arguments, a body that spells `T`
+**Slice 3 (struct and enum type arguments).** Measured at `04b7cef7` over the corpus, 979 distinct
+instances were refused: 577 for a type argument (`CInstTArg`), 302 for a body that spells a type
+parameter (`CInstSpell`) and 88 for the signature (`CInstSig`). 353 of the 577 have only struct or enum
+names besides scalars as arguments; 89 have `str`, and 121 a type application, an array or a tuple.
+Slice 3 takes the first shape:
+
+- a written type argument may also be the bare name, possibly qualified, of a non-generic struct or
+  enum (`ib_targ_agg`). It is resolved from the module that wrote it (#1734), so a caller's struct
+  means the caller's declaration inside a generic of another module;
+- a parameter spelled exactly as such a type parameter arrives as the address of a caller-owned copy,
+  and such a result is returned in the result registers. These are the conventions of a plain
+  function's aggregate parameter and result (`ib_agg_param`, `ib_agg_ret`), and the legacy instances
+  of one type parameter use them too (measured: `id(S3)` returns in `%rax`, `%rdx`, `%rcx`). An IR-built
+  caller passes and receives them the same way (`ib_call_generic`, as `ib_call_decl`);
+- the x86 selector decides the result convention from the result's spelling. For an instance it reads
+  the declaration with that spelling replaced by the written argument (`ir::inst_result_decl`), at
+  the definition and at each call. An instance whose result would take legacy's hidden result pointer
+  (eight words or more) stays legacy, because legacy defines and calls every instance without one (#1324).
+
+Before this slice, `pick(A, B, a, b) -> B` at a two-word struct `B` returned word 0 only, in both the
+legacy callee and the legacy caller (#1585). The IR-built instance, called from an IR-built caller,
+returns both words; a caller the IR still refuses reads word 0 only, so #1585 stays open for it.
+
+The remaining instances follow by measured share: `str` and type applications as arguments, a body that spells `T`
 (it needs the spelling substituted, from sema's spelling records), and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR: slice 1 owes none, since the self-build's one scalar instance, `parser__node_ptr__u8`,

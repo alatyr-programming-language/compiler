@@ -268,6 +268,58 @@ unapplied_type_fn_err := fn(s : usize, n : usize) -> CheckErr {
   if hn > UNRESOLVED_QUAL_HEAD_LEN_CAP { hn = UNRESOLVED_QUAL_HEAD_LEN_CAP }
   UNAPPLIED_TYPE_FN_DIAG_MARKER + diag_span(s) * 128 + hn
 }
+## #1981 / Comptime §3.3 (CT-15) — a variant constructor written through an unapplied type-function
+## (`Option.None`) where no slot gives it type arguments and its arguments do not determine them: "a
+## located Semantic diagnostic naming the type-function, never a default". The upper half of the
+## unapplied-type-function window, payload 128-wide the same way (the name's offset and length), so the
+## driver renders it in that window's branch and every other decoded range stays byte-identical.
+UNSLOTTED_CTOR_DIAG_MARKER : usize = 6901750000000000000
+unslotted_ctor_err := fn(s : usize, n : usize) -> CheckErr {
+  mut hn := n
+  if hn > UNRESOLVED_QUAL_HEAD_LEN_CAP { hn = UNRESOLVED_QUAL_HEAD_LEN_CAP }
+  UNSLOTTED_CTOR_DIAG_MARKER + diag_span(s) * 128 + hn
+}
+## #1981 / Comptime §3.3 (CT-15) — the refusal for `e` in a position that is no slot (an inferred
+## binding, an operator's operand, a `match` scrutinee, an argument to an overload set), else 0: `e` is
+## a constructor whose written type is a bare type-function name (`Option`, not `Option(u64)`) and that
+## takes no argument, so nothing determines its type arguments. A constructor with arguments
+## (`Option.Some(n)`) infers them from those (Comptime §3.3) and is not judged here.
+sema_unslotted_ctor_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  mut r : CheckErr = 0
+  match deref(e) {
+    Expr::EnumLit(es, el, vs, vl, np, ph) => {
+      ## the constructor's type span is the type-function's NAME alone, also when the arguments are
+      ## written: the parser's `is_generic_enum_ctor` rewrites `Option(u64).None` to a bare `Option`
+      ## head and keeps no record of the arguments, so "unapplied" is read from the byte after the
+      ## name: no `(`.
+      mut k := es + el
+      while _sws1(src, k) { k += 1 }
+      if el != 0 and not ast::span_is_synthetic(es) and str_at((src + k), 1) != "(" and sema_ctor_type_is_fn(decls, src, es, el) {
+        match ph {
+          Some(_g) => {}
+          None => { r = unslotted_ctor_err(es, el) }
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+## #1981 — is the constructor type `[s, s+n)` a TYPE FUNCTION, judged on the declaration the name
+## resolves to from the module that writes it (#762, `type_decl_index`), not on any declaration of
+## that name: a program's own non-generic `Entry := enum { A, B }` beside the library's generic
+## `alloc::hashmap::Entry` is a plain enum, and `x := Entry.A` is well-formed. When no struct or enum
+## declaration resolves, the generic one `sema_type_fn_named` found is the only candidate.
+sema_ctor_type_is_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if not sema_type_fn_named(decls, src, s, n) { return false }
+  ti := type_decl_index(decls, rt::vec_len(deref(decls)), src, s, n)
+  if ti == 0 { return true }
+  d := deref(decl_get(decls, ti - 1))
+  d.is_generic and d.is_fn == false
+}
 ## Issue #693 / Types §6.2 + §9.4 — a FIELD ACCESS whose OWNER is an ENUM VALUE. An enum value is a
 ## discriminant plus the payload of ONE variant; it has no field table at all, so `v.a` names nothing,
 ## whatever `a` happens to spell in a neighbouring struct. Measured on the parent, the read answered a
@@ -371,6 +423,15 @@ call_unbound_param_err := fn(s : usize, ps : usize, w : CallUnbound) -> CheckErr
 ## this window ends at CT_DIAG_MARKER, so every other decoded range stays byte-identical.
 CALL_RENAMED_GENERIC_DIAG_MARKER : usize = 6916000000000000000
 call_renamed_generic_err := fn(s : usize) -> CheckErr { CALL_RENAMED_GENERIC_DIAG_MARKER + diag_span(s) * 4 }
+## #1979 / Functions §5.5, Memory §5.2.1 (MEM-15) — a call that elides an allocator parameter
+## `ptr(mut X)` with a concrete `X`, where the argument the elision supplies is `ptr(mut Y)` of another
+## type: ill-formed, "a located Semantic diagnostic naming the parameter's type and the type of the
+## argument the elision supplies. No conversion applies". The payload is the call's offset times 4; the
+## two type names the renderer quotes are `alloc_type_param_s` / `alloc_type_amb_s` below. It is the
+## fourth call-binding class, above CALL_RENAMED_GENERIC (whose payload, an offset times 4, stays far
+## below 500000000000000) and below CT_DIAG_MARKER, so every other decoded range stays byte-identical.
+CALL_ALLOC_TYPE_DIAG_MARKER : usize = 6916500000000000000
+call_alloc_type_err := fn(s : usize) -> CheckErr { CALL_ALLOC_TYPE_DIAG_MARKER + diag_span(s) * 4 }
 ## Issue #221 / Modules §3 — a qualified read of a private module constant deserves a stable reason,
 ## while the surrounding visibility walk still returns a source offset for every other declaration kind.
 ## Keep this class between the direct multidimensional-field fence and the comptime classes so every
@@ -704,6 +765,25 @@ mut SEMA_DECL_PARAMS : Option(ptr(mut Param)) = Option.None
 ## instance's own generic, never inside another declaration checked in the instance's record context
 ## (a comptime-variadic callee expanded there, docs/ir-slice-1.md §8.4).
 mut SEMA_DECL_IDX : usize = 0
+## #1979 / Functions §5.5 (MEM-15) — the innermost `alloc::with` scope `check_stmts` is inside: its
+## operand node, and the struct/enum declaration and spelling offset of that operand's type (`None` when
+## the type is not one declaration: unknown, a type parameter, a generic instance). `driver::d_elide_call`
+## fills an elided `ptr(mut Arena)` parameter with a NEW `AddrOf` around THIS operand node, so an
+## argument `AddrOf(x)` whose `x` is this very node is the elided argument, never one a user wrote (a
+## written `ptr(mut m)` is a node of its own). Set and restored by `sema_amb_enter` / `sema_amb_leave`.
+## The declaration is held as its `ptr(Decl)`, a niche-folded one-word `Option`: a two-word
+## `Option(usize)` mutable global cannot take a non-literal whole-value assignment (`lower.al`,
+## `emit_mut_global_whole_assign`), and the seed builds this file through that path.
+mut SEMA_AMB_E : Option(ptr(Expr)) = Option.None
+mut SEMA_AMB_TY : Option(ptr(Decl)) = Option.None
+mut SEMA_AMB_S : usize = 0
+SemaAmbient := struct { e : Option(ptr(Expr)), ty : Option(ptr(Decl)), s : usize }
+## The two type names of the first `call_alloc_type_err`, each as the offset of an identifier (the last
+## segment of its spelling): the parameter's pointee and the ambient's type. Read by the driver's renderer.
+mut SEMA_ALLOC_TY_PARAM_S : usize = 0
+mut SEMA_ALLOC_TY_AMB_S : usize = 0
+pub alloc_type_param_s := fn() -> usize { SEMA_ALLOC_TY_PARAM_S }
+pub alloc_type_amb_s := fn() -> usize { SEMA_ALLOC_TY_AMB_S }
 ## docs/ir-slice-1.md §8.3 (e2) — the monomorphization instance `check_program` is re-checking a
 ## generic body for is the instance of the current RECORD CONTEXT (`ir::rec_inst()`, `None` during the
 ## ordinary generic pass): the per-instance walk pushes it with `ir::rec_enter_inst` and pops it after
@@ -3528,6 +3608,135 @@ sema_call_binding_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(r
       }
       if unbound and el >= 0 { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAlloc) }
       else if r == 0 and el >= 0 { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAllocOrDefault) }
+    }
+    None => {}
+  }
+  r
+}
+## #1979 / Functions §5.5 (MEM-15) — the struct/enum declaration the type text `[s, s+n)` written at `s`
+## denotes: a bare name by `type_decl_index` (Modules §3 ranking from the writing module), a qualified one
+## by `qualified_type_decl` (module heads and aliases). `None` when no single declaration answers, and the
+## caller then refuses nothing: two declarations are told apart only when each resolves.
+sema_alloc_type_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  mut r : Option(usize) = Option(usize).None
+  if n != 0 {
+    if type_span_has_path_sep(src, s, n) {
+      qi := qualified_type_decl(decls, src, s, n)
+      if qi >= 0 { r = Option(usize).Some(usize(qi)) }
+    } else {
+      ti := type_decl_index(decls, rt::vec_len(deref(decls)), src, s, n)
+      if ti != 0 { r = Option(usize).Some(ti - 1) }
+    }
+  }
+  r
+}
+## #1979 — enter an `alloc::with(ae)` scope: record `ae` and its type's declaration (`SEMA_AMB_*`), and
+## answer the enclosing scope's record for `sema_amb_leave`. The type is read from `ae`'s spelling, the
+## declaration text the recorder already reads for it (`sema_spell_child`); a spelling that is not one
+## plain name of a declaration (a type parameter, a generic instance, a wrapper) records `None`.
+sema_amb_enter := fn(ae : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> SemaAmbient {
+  prev := SemaAmbient(e = SEMA_AMB_E, ty = SEMA_AMB_TY, s = SEMA_AMB_S)
+  sp : ir::TySpell = sema_spell_norm(sema_spell_child(ae, locals, nloc, decls, src, a), decls, src)
+  mut ty : Option(ptr(Decl)) = Option(ptr(Decl)).None
+  mut ts : usize = 0
+  if sema_spell_text(sp) and not sema_spell_head_is_param(sp, decls, src) {
+    ti : Option(usize) = sema_alloc_type_decl(decls, src, sp.s, sp.n)
+    match ti {
+      Some(i) => { ty = Option(ptr(Decl)).Some(decl_get(decls, i)) }
+      None => {}
+    }
+    tl := name_tail(src, sp.s, sp.n)
+    ts = tl.s
+  }
+  SEMA_AMB_E = Option(ptr(Expr)).Some(ae)
+  SEMA_AMB_TY = ty
+  SEMA_AMB_S = ts
+  prev
+}
+sema_amb_leave := fn(prev : SemaAmbient) {
+  SEMA_AMB_E = prev.e
+  SEMA_AMB_TY = prev.ty
+  SEMA_AMB_S = prev.s
+}
+## #1979 — is the argument `x` the one the driver spliced for an elided allocator in the scope whose
+## operand is `ae`? Node identity, see `SEMA_AMB_E`.
+sema_arg_is_ambient := fn(x : ptr(Expr), ae : ptr(Expr)) -> bool {
+  mut r := false
+  match deref(x) {
+    Expr::AddrOf(inner) => {
+      ## unchecked-ok: node identity of two arena-linked Expr pointers; no address is fabricated or read
+      r = unchecked bitcast(usize, inner) == unchecked bitcast(usize, ae)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+## #1979 / Functions §5.5 (MEM-15) — the refusal for a direct call whose argument the elision supplied
+## (`sema_arg_is_ambient`) has a type other than its `ptr(X)` parameter's concrete `X`, else 0. Both
+## types must resolve to a declaration (`sema_alloc_type_decl`), and they must be two different ones; an
+## unresolved side refuses nothing. The driver splices only at a `ptr(… Arena)` parameter, so that is the
+## parameter this meets; the protocol and generic spellings (`ptr(mut alloc)`, `ptr(mut A)`) are never
+## spliced there and never resolve to a concrete declaration here.
+sema_call_alloc_type_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  mut r : CheckErr = 0
+  amb : Option(ptr(Expr)) = SEMA_AMB_E
+  aty : Option(ptr(Decl)) = SEMA_AMB_TY
+  match amb {
+    Some(ae) => {
+      match aty {
+        Some(ad) => {
+          ## unchecked-ok: declaration identity of two `decl_get` pointers into one decl table; nothing is read through it
+          ati : usize = unchecked bitcast(usize, ad)
+          di : Option(usize) = sema_call_fn_decl(decls, src, cs, cl)
+          match di {
+            Some(i) => {
+              d := deref(decl_get(decls, i))
+              mut pp := d.params_head
+              mut g : Option(ptr(mut Arg)) = expr_call_args_head(e)
+              loop {
+                match pp {
+                  Some(ppq) => {
+                    pm := deref(param_p(ppq))
+                    match g {
+                      Some(gq) => {
+                        ga := deref(arg_p(gq))
+                        isptr := pm.tl != 0 and pm.ppl != 0 and str_at((src + pm.ts), pm.tl) == "ptr"
+                        if r == 0 and isptr and sema_arg_is_ambient(ga.e, ae) {
+                          pti : Option(usize) = sema_alloc_type_decl(decls, src, pm.pps, pm.ppl)
+                          match pti {
+                            Some(pi) => {
+                              ## unchecked-ok: declaration identity, as for `ati` above
+                              pdi : usize = unchecked bitcast(usize, decl_get(decls, pi))
+                              if pdi != ati {
+                                r = call_alloc_type_err(cs)
+                                if SEMA_ALLOC_TY_PARAM_S == 0 {
+                                  ptl := name_tail(src, pm.pps, pm.ppl)
+                                  SEMA_ALLOC_TY_PARAM_S = ptl.s
+                                  SEMA_ALLOC_TY_AMB_S = SEMA_AMB_S
+                                }
+                              }
+                            }
+                            None => {}
+                          }
+                        }
+                        g = ga.next
+                      }
+                      None => { break }
+                    }
+                    pp = pm.next
+                  }
+                  None => { break }
+                }
+              }
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
     }
     None => {}
   }
@@ -12459,6 +12668,28 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
   ## Conservative: only Var-local args, only when BOTH pointees resolve to a known struct/enum → never a
   ## false reject. Stepped bools (the isolated `streq` dodges the `cmp-and-fn-call` mis-lower scar).
   ecs := sema_call_decl_span(e, src, locals, nloc)
+  ## #1981 (CT-15) — a parameter of an overload set is no slot: the set is resolved by its argument
+  ## types only, so `g(Option.None)` with two `g` declarations gives `Option.None` no type to take.
+  if ecs.n != 0 and not ast::span_is_synthetic(ecs.s) {
+    ofs := sema_call_fn_scan(decls, src, ecs.s, ecs.n)
+    if ofs.hits >= 2 {
+      mut og : Option(ptr(mut Arg)) = expr_call_args_head(e)
+      loop {
+        match og {
+          Some(ogq) => {
+            oga := deref(arg_p(ogq))
+            ouce := sema_unslotted_ctor_err(oga.e, decls, src)
+            if ouce != 0 {
+              mark_failed(locals, ouce)
+              return Result(Ty, CheckErr).Err(ouce)
+            }
+            og = oga.next
+          }
+          None => { break }
+        }
+      }
+    }
+  }
   ## #1822 — every parameter of a judged direct call is bound (Functions §2.3, §5.1), in statement and
   ## value position alike, whatever the callee's place in declaration order.
   if sema_call_binding_judged(decls, src, ecs.s, ecs.n) {
@@ -12466,6 +12697,15 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     if cbe != 0 {
       mark_failed(locals, cbe)
       return Result(Ty, CheckErr).Err(cbe)
+    }
+  }
+  ## #1979 — an argument the allocator elision supplied has its concrete parameter's type (Functions
+  ## §5.5, MEM-15); the driver spliced it before sema ran, so only the type is left to judge.
+  if ecs.n != 0 {
+    cate := sema_call_alloc_type_err(e, ecs.s, ecs.n, decls, src)
+    if cate != 0 {
+      mark_failed(locals, cate)
+      return Result(Ty, CheckErr).Err(cate)
     }
   }
   ## #1915 — a bare call reading a generic through a renaming binding (`f := M::g`) is refused here, at
@@ -12791,6 +13031,13 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     Expr::Bin(op, l, r) => {
       tl := check_expr(l, decls, upto, src, a, locals, nloc)?
       tr := check_expr(r, decls, upto, src, a, locals, nloc)?
+      ## #1981 (CT-15) — an operator's operand is no slot: `o == Option.None` has no type to take.
+      mut buce : CheckErr = sema_unslotted_ctor_err(l, decls, src)
+      if buce == 0 { buce = sema_unslotted_ctor_err(r, decls, src) }
+      if buce != 0 {
+        mark_failed(locals, buce)
+        return Result(Ty, CheckErr).Err(buce)
+      }
       ## #716 — this arm ran for the first time when `check_expr`'s dispatch was typed, and it was
       ## written for kernel scalars only. An AGGREGATE operand (a struct, enum or array: 3/4/7 and the
       ## hidden 9/10) is a user OPERATOR overload (`@inline < := fn(a : Ver, b : Ver) -> u64`) or a
@@ -12855,6 +13102,12 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     }
     Expr::Match(scrut, head) => {
       cs := check_expr(scrut, decls, upto, src, a, locals, nloc)?
+      ## #1981 (CT-15) — a `match` scrutinee is no slot.
+      muce := sema_unslotted_ctor_err(scrut, decls, src)
+      if muce != 0 {
+        mark_failed(locals, muce)
+        return Result(Ty, CheckErr).Err(muce)
+      }
       ## SCALAR exhaustiveness (§5.1/§5.4) for a VALUE match — the dual of `check_stmts`' statement
       ## match. Issue #788: decided from the checked scrutinee's type, so `match b { true => … }` and
       ## `match n { 0 => …; 1 => … }` no longer deliver 0 from a value no arm covers.
@@ -16144,6 +16397,11 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           lau := sema_local_ann_type_unknown(SEMA_DECL_PARAMS, decls, src, ann.s, ann.n)
           if lau != 0 { mark_failed(locals, lau) }
         }
+        ## #1981 (CT-15) — an inferred binding is no slot: `x := Option.None` has no type to take.
+        if not assign_is_reassign(src, ns, nl) and ann.n == 0 {
+          uce := sema_unslotted_ctor_err(v, decls, src)
+          if uce != 0 { mark_failed(locals, uce) }
+        }
         ## Issue #215 bounded fallback: reject the exact direct annotation in the shared semantic pass,
         ## so `check`, build, and all emit-to-stdout backends cannot accept a silent wrong value/trap.
         ## Reassignments and every non-local shape remain outside this local declaration fence.
@@ -16849,6 +17107,9 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
       }
       Stmt::Match(sc, ah, nx) => {
         cs := check_expr_da_allow_enum_array_root(sc, decls, upto, src, a, locals, cnt, da)?
+        ## #1981 (CT-15) — a `match` scrutinee is no slot.
+        smuce := sema_unslotted_ctor_err(sc, decls, src)
+        if smuce != 0 { return Result(usize, CheckErr).Err(smuce) }
         mut arm : Option(ptr(mut Arm)) = ah
         loop {
           match arm {
@@ -17114,7 +17375,12 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
       }
       Stmt::AllocWith(ae, b, nx) => {
         alloc_base := cnt
-        cnt = check_stmts(b, decls, upto, src, a, locals, cnt, da)?
+        ## #1979 (MEM-15): the scope's ambient, for the elided-argument check at each call in the body;
+        ## restored BEFORE the `?`, so an early return cannot leak it.
+        amb_prev : SemaAmbient = sema_amb_enter(ae, decls, src, a, locals, cnt)
+        abr := check_stmts(b, decls, upto, src, a, locals, cnt, da)
+        sema_amb_leave(amb_prev)
+        cnt = abr?
         sema_unshadow_after_block(locals, src, alloc_base, cnt)
         cur = nx
       }

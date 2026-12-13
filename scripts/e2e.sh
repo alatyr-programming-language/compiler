@@ -81,6 +81,13 @@
 #                              the driver itself sees it — loops and `_`-prefixed wrappers already
 #                              expanded — so a reader of the registrations (scripts/fixture_expect.sh,
 #                              #1126) parses the rows rather than re-deriving them with a grep.
+#   ALATYR_E2E_SHARD=<k>/<n>   run only shard k of n (#2073: gate.yml's e2e shard jobs, through
+#                              `scripts/full.sh --e2e-shard`). The j-th row of E2E_SHARD_ALONE takes
+#                              shard j alone; every other row goes round-robin over the rest. The
+#                              shard writes `target/e2e/shard-rows.tsv` (table index, TAB, row) and the
+#                              e2e part judges the union of all n against the whole table. With
+#                              ALATYR_E2E_LIST_ROWS it prints that shard's `index<TAB>row` lines instead.
+#                              Never together with a filter.
 set -u
 # AGENTS.md: "Run everything with `ulimit -c 0` — fail-loud traps drop 8 MB core dumps." Several
 # fixtures trap ON PURPOSE (that IS the assertion), so the suite must set this itself rather than
@@ -104,6 +111,49 @@ if [ -n "${ALATYR_E2E_FILTER_FILE:-}" ]; then
   [ "${#FILTER_SUBS[@]}" -gt 0 ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' names no substring"; exit 1; }
   FILTER="file:$ALATYR_E2E_FILTER_FILE (${#FILTER_SUBS[@]} substrings)"
 fi
+SHARD="${ALATYR_E2E_SHARD:-}"
+SHARD_K=0; SHARD_N=0
+if [ -n "$SHARD" ]; then
+  [ -z "$FILTER" ] || { echo "FAIL: ALATYR_E2E_SHARD and a filter select rows two ways; set one"; exit 1; }
+  case "$SHARD" in
+    [1-9]*/[1-9]*) SHARD_K="${SHARD%%/*}"; SHARD_N="${SHARD#*/}" ;;
+    *) echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1 ;;
+  esac
+  case "$SHARD_K$SHARD_N" in *[!0-9]*) echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1 ;; esac
+  [ "$SHARD_K" -le "$SHARD_N" ] || { echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1; }
+fi
+## The rows that each take a shard alone (#2073): the j-th line takes shard j. On omen's cost file
+## (target/e2e_cost.tsv) env_size_test and osplit were 3120 of the suite's 4809 row-seconds:
+## `ext_test env_size_test` ran 8 concurrent self-builds (1852 s; 34-43 min on a gate runner), so it is
+## two rows of 4 (`half-a`, `half-b`), and `ext_test osplit_arena_mode_test` checks a whole package in
+## one process (1268 s; 688 s alone). Beside other rows any of them would make its shard the slowest.
+## Every other row goes round-robin over the remaining shards. With n no larger than this list, the list
+## is ignored and every row goes round-robin over all n. Which shard a row runs in decides only where it
+## runs: the e2e part checks that the n shards ran every row of the table exactly once, whatever this
+## list says. One row per line, as spelled in the table (a recorded row's trailing space is dropped).
+E2E_SHARD_ALONE='ext_test env_size_test half-a
+ext_test env_size_test half-b
+ext_test osplit_arena_mode_test'
+E2E_SHARD_ALONE_N=0
+while IFS= read -r _e2e_alone; do [ -n "$_e2e_alone" ] && E2E_SHARD_ALONE_N=$((E2E_SHARD_ALONE_N + 1)); done <<< "$E2E_SHARD_ALONE"
+## _e2e_shard_of INDEX ROW N -> E2E_SHARD_OF: the shard (1..N) that runs table row INDEX (no subshell:
+## it is asked once per row)
+_e2e_shard_of() {
+  local r="${2% }" a="$E2E_SHARD_ALONE_N" j=0 line
+  if [ "$3" -gt "$a" ]; then
+    case $'\n'"$E2E_SHARD_ALONE"$'\n' in
+      *$'\n'"$r"$'\n'*)
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          j=$((j + 1))
+          [ "$line" = "$r" ] && { E2E_SHARD_OF=$j; return; }
+        done <<< "$E2E_SHARD_ALONE" ;;
+    esac
+    E2E_SHARD_OF=$(( a + 1 + $1 % ($3 - a) ))
+  else
+    E2E_SHARD_OF=$(( 1 + $1 % $3 ))
+  fi
+}
 E2E_TEST="${ALATYR_E2E_TEST_DIR:-$ROOT/test}"
 WORK="$ROOT/target/e2e"
 
@@ -6299,14 +6349,14 @@ _ext_verdict() { # name, status, log
   return 0
 }
 
-ext_test() { # name
+ext_test() { # name [argument] — the argument, when given, is the script's one argument (#2073)
   script="$ROOT/scripts/$1.sh"
   [ -f "$script" ] || { echo "MISS $1(ext): no $script"; fail=1; return; }
-  log="$T/ext_$1.log"
-  ALATYR="$CC" bash "$script" > "$log" 2>&1 < /dev/null
+  log="$T/ext_$1${2:+_$2}.log"
+  ALATYR="$CC" bash "$script" ${2:+"$2"} > "$log" 2>&1 < /dev/null
   got=$?
   cat "$log"
-  _ext_verdict "$1" "$got" "$log" || fail=1
+  _ext_verdict "$1${2:+ $2}" "$got" "$log" || fail=1
 }
 
 ## Issue #297 / Comptime §§8.2–9.1 + Tooling §5 — the lower's unsupported comptime-if fold must
@@ -6883,6 +6933,31 @@ check_ir_index() {
     fi
   done
   if [ "$bad" = 0 ]; then echo "ok   ir #1865 index: G[i] and bytes(x)[i] built; G[i] selected on the twins"; else fail=1; fi
+}
+## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
+## parent refused `put` and `main` at `stmt IndexAssign`; x86_64 still declines `addr @G` of an array, so
+## the twins' selection is what shows the IR's store runs.
+check_ir_store_global() {
+  local rep rc bad=0 d="$T/ir_store_global" f v asm
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL ir #2056 store global: scratch"; fail=1; return; }
+  rep="$d/ir.out"
+  "$CC" ir "$E2E_TEST/op13_store_global_cells.al" > "$rep" 2>/dev/null; rc=$?
+  for f in put main; do
+    if [ "$rc" != 0 ] || ! grep -q "^fn op13_store_global_cells::$f Built\$" "$rep"; then
+      echo "FAIL ir #2056 op13_store_global_cells::$f built: rc=$rc"; grep -E "^fn op13_store_global_cells::$f " "$rep" | sed 's/^/     /'; bad=1
+    fi
+  done
+  grep -q 'verify_failed=0$' "$rep" || { echo "FAIL ir #2056 op13_store_global_cells verify"; bad=1; }
+  for v in aarch64 riscv64 wat; do
+    asm="$d/sel.$v"
+    "$CC" "$v" "$E2E_TEST/op13_store_global_cells.al" > "$asm" 2>/dev/null; rc=$?
+    if [ "$rc" != 0 ] || ! awk '/ir: selected from the shared IR/ { s = 1; next }
+        s && /^[[:space:]]*\.(globl|global|type|p2align|align)/ { next }
+        s { if ($0 ~ /(^|__|[$])put([: ]|$)/) f = 1; s = 0 } END { exit !f }' "$asm"; then
+      echo "FAIL ir #2056 op13_store_global_cells::put not selected from the shared IR on $v: rc=$rc"; bad=1
+    fi
+  done
+  if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -9153,7 +9228,11 @@ ext_test package_cli_test
 ## failed EFAULT. The compiler then reported "the assembler rejected the emitted assembly" although `as`
 ## had never run, which is why a driver defect read as a codegen regression for weeks. This also locks the
 ## split diagnostics: could-not-run (19) / rejected-the-input (13) / not-on-PATH (11).
-ext_test env_size_test
+## Two rows, one script (#2073): its eight self-builds took 34-43 min as one row on a four-core runner.
+## `half-a` runs every other check and self-builds 1-4, `half-b` self-builds 5-8; E2E_SHARD_ALONE puts
+## them in different shards.
+ext_test env_size_test half-a
+ext_test env_size_test half-b
 ## Issue #344: keep the inferred `ptr(u8)` pointee-width boundary fixture private so the
 ## regression exercises the generated 483/484-byte source-recovery boundary without adding corpus
 ## oracle rows. The script also asserts the emitted x86 load width.
@@ -9396,6 +9475,9 @@ fmt_test_has_all fmt_wrap_chain_after_op 42 "xxxxxxxxxxxxxxxxxxxx := aaaaaaaaaaa
     "    bbbbbbbbbbbbbbbbbbbbbbbbb -" "    ccccccccccccccccccccccc -" "    dddddddddddddddddddd" \
     "yyyyyyyyyyyyyyyyyyyy := aaaaaaaaaaaaaaaaaaaa +" "zzzzzzzzzzzzzzzzzzzz := aaaaaaaaaaaaaaaaaaaa == 50 and" \
     "wwwwwwwwwwwwwwwwwwww := aaaaaaaaaaaaaaaaaaaa < bbbbbbbbbbbbbbbbbbbbbbbbb or"
+## TOOL-29 (spec 1.13.0, #1988): an overflowing member chain, and one with an always multi-line link,
+## break BEFORE each `.`, one link per continuation line; the formatted program must still run to 42.
+fmt_test_has_all fmt_wrap_member_chain 42 "    .id()" "    .val" "    .bump(fn(v : u64) -> u64 {"
 ## Both spellings, so a fix cannot pass by always writing `mut`: the parser keeps only the POINTEE span
 ## for a sub-word bitcast target, so `mut` was absent from the AST and fmt wrote `ptr(u8)` for both —
 ## the same program today, a different SOURCE, and a build break the day pointer mutability is enforced.
@@ -10074,13 +10156,20 @@ run size_tuple_enum 42
 check_ir_took ir_inst_scalar same__u8 same__i16 add__u32 add__i64 add__u16 pick__u8__i32
 ## #2005, #1994 slice 2: instances with two and three type parameters, each typed at its own argument.
 check_ir_took issue2005_two_tparam_inst neg__u8__i32 wid__u8__i32 neg__u8__i8 neg__i8__u8 third__u8__u32__i16
+## #1994 slice 3, #1585: instances at a struct or enum type argument, their aggregate parameters and
+## `-> T` results in the plain aggregate convention, called from IR-built callers (`via` stays legacy).
+check_ir_took ir_inst_agg pick__u64__ir_inst_agg__S2 pick__u64__ir_inst_agg__E id__ir_inst_agg__S3 fst__ir_inst_agg__S2 bound code tagged three second legacy main
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
 ## #1865: `bytes(x)[i]` and a runtime-indexed module-global word array (`check_ir_index`).
 check_ir_index
+check_ir_store_global
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
+## #2055 (MEM-17): `p + n` / `p - n` count bytes for any pointee, built as `gep p, n, 1`; the value rides
+## the fixture's `## expect:` on all four backends, this row asserts x86 took each function from the IR.
+check_ir_took mem17_gep_any_pointee second half back via_call
 ## #1962: a scalar `out` / `in out` parameter is built as a reference to the caller's place (Functions
 ## §2.1, §4.1). The value rides the fixture's `## expect:` on all four backends; this row asserts the
 ## callees are the IR's on x86_64 (the parent emitted every one of them legacy, `peek` alone selected).
@@ -10116,6 +10205,13 @@ check_ir_took ir_addr_array_local words alias bytes_at inferred
 check_ir_took issue1812_ptr_byte_array_local main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
+## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
+## `xs[k].f = side()` traps on `k` before `side()` runs. `G[i] = v` is `check_ir_store_global`.
+run op13_store_order 15
+run op13_store_global_cells 42
+check_ir_took op13_store_order main
+run op13_store_index_check_first 132
+check_ir_took op13_store_index_check_first main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
@@ -12264,6 +12360,16 @@ run issue1394_call_enum_eq 42
 ## and the `v := if c { mk(1) } else { … }` binding and argument of the same branch shape. NON-VACUOUS:
 ## on the parent `17cb8c1e` (x86_64) the fixture exits 11: `h.e == E.T(4, 5)` compared word 0 with `$0`.
 run issue1396_field_branch_enum_eq 42
+## #1981 (CT-15, Comptime §3.3): `Option.None` with no slot — an inferred binding, an operator's
+## operand, an overload set's argument — passed check and ran to 42 on the parent; each is now refused
+## at the constructor, naming the type-function. The slots CT-15 names keep typing it (controls, 42).
+check_build_located issue1981_reject_inferred_none 8 "takes its type arguments from the slot"
+check_build_located issue1981_reject_operand_none 9 "takes its type arguments from the slot"
+check_build_located issue1981_reject_overload_none 10 "takes its type arguments from the slot"
+run issue1981_slot_controls 42
+## A program's own non-generic `Entry` beside the library's generic `alloc::hashmap::Entry` is no type
+## function: the name resolves in the writing module (review of #2068).
+run issue1981_local_enum_named_like_generic 42
 ## #1396 — an `if` operand the routing does not classify (first branch a local) is refused, located.
 build_reject_has issue1396_branch_operand_reject "operand with a multi-word struct/enum value is not yet supported"
 run comptime_enum_eq 42
@@ -12504,6 +12610,11 @@ check_build_located ambient_alloc_into_struct 40 "check: invalid"
 ## refusal on the parent; each is now refused by the parser, located at the parameter.
 check_build_located issue1573_mut_param 7 "a parameter takes no"
 check_build_located issue1573_mut_param_in 5 "a parameter takes no"
+## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
+## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
+## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
+check_build_located issue1979_reject_ambient_type 14 "the ambient allocator supplies"
+run issue1979_ambient_type_controls 42
 run ambient_alloc_attr 42
 run ambient_alloc_scalar 42
 run ambient_alloc_deref_field 42
@@ -14474,6 +14585,13 @@ E2E_PHASE=dispatch
 _e2e_check_armed || exit 1
 E2E_RECORDED="$E2E_N"
 if [ -n "${ALATYR_E2E_LIST_ROWS:-}" ]; then
+  if [ -n "$SHARD" ]; then
+    for ((i = 1; i <= E2E_RECORDED; i++)); do
+      _e2e_shard_of "$i" "${E2E_ROW[i]}" "$SHARD_N"
+      [ "$E2E_SHARD_OF" = "$SHARD_K" ] && printf '%s\t%s\n' "$i" "${E2E_ROW[i]}"
+    done
+    exit 0
+  fi
   for ((i = 1; i <= E2E_RECORDED; i++)); do printf '%s\n' "${E2E_ROW[i]}"; done
   exit 0
 fi
@@ -14955,6 +15073,26 @@ if [ -n "$FILTER" ]; then
   E2E_N="$keptn"
 fi
 
+## One shard of the table (#2073). The selection is recorded with each row's TABLE index, so the e2e
+## part can prove the shards together ran every row once; a shard alone is never the gate's E2E.
+if [ -n "$SHARD" ]; then
+  echo "=== e2e: SHARD $SHARD_K/$SHARD_N — one of $SHARD_N; the gate's e2e part judges their union ==="
+  declare -a KEEP=()
+  keptn=0
+  : > "$WORK/shard-rows.tsv"
+  for ((i = 1; i <= E2E_N; i++)); do
+    _e2e_shard_of "$i" "${E2E_ROW[i]}" "$SHARD_N"
+    [ "$E2E_SHARD_OF" = "$SHARD_K" ] || continue
+    keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"
+    printf '%s\t%s\n' "$i" "${E2E_ROW[i]}" >> "$WORK/shard-rows.tsv"
+  done
+  [ "$keptn" -gt 0 ] || { echo "FAIL: shard $SHARD selects no row (E2E_SHARD_ALONE names no row of the table?)"; exit 1; }
+  unset E2E_ROW
+  declare -a E2E_ROW=()
+  for ((i = 1; i <= keptn; i++)); do E2E_ROW[i]="${KEEP[i]}"; done
+  E2E_N="$keptn"
+fi
+
 echo "=== e2e: $E2E_N rows, $E2E_KINDS assertion kinds, -j$JOBS (compiler: $CC) ==="
 _e2e_schedule
 _e2e_dispatch
@@ -14967,7 +15105,8 @@ _e2e_report
 E2E_ASSERTIONS=$(grep -chE '^(ok|FAIL|MISS|skip) ' "$WORK"/out/* 2>/dev/null | awk '{s += $1} END {print s + 0}')
 E2E_SKIPPED=$(grep -ch '^skip ' "$WORK"/out/* 2>/dev/null | awk '{s += $1} END {print s + 0}')
 E2E_MISSING=$(grep -ch '^MISS ' "$WORK"/out/* 2>/dev/null | awk '{s += $1} END {print s + 0}')
-_e2e_completeness_check "$E2E_EXECUTED" "$E2E_N" "$E2E_LOST" "$E2E_RECORDED" "$FILTER" || fail=1
+## A shard selects fewer rows than the table by design, like a filter; the e2e part judges the union.
+_e2e_completeness_check "$E2E_EXECUTED" "$E2E_N" "$E2E_LOST" "$E2E_RECORDED" "$FILTER${SHARD:+shard:$SHARD}" || fail=1
 # Ceiling breaches that were RE-OBSERVED instead of reported (issue #537). Zero is the normal number.
 # Anything else is the only evidence a run leaves that it was contending with something for the machine,
 # so it goes on the console and into the summary line rather than into a log nobody opens.
@@ -14979,6 +15118,6 @@ if [ "${E2E_REOBSERVED:-0}" != 0 ]; then
   echo "*** e2e: $E2E_REOBSERVED runtime ceiling breach(es) were re-observed before being judged (a breach is measured twice; only a child that breaches every attempt is reported) ***"
   awk -F'\t' '{printf "     re-observed: row %s, attempt %s, ceiling %s, child %s\n", $1, $3, $2, $4}' "$WORK/runtime-reobserved"
 fi
-echo "*** e2e: rows=$E2E_N recorded=$E2E_RECORDED executed=$E2E_EXECUTED lost=$E2E_LOST assertions=$E2E_ASSERTIONS skipped=$E2E_SKIPPED missing=$E2E_MISSING failed=$E2E_FAILED reobserved=${E2E_REOBSERVED:-0} jobs=$JOBS filter='$FILTER' ***"
+echo "*** e2e: rows=$E2E_N recorded=$E2E_RECORDED executed=$E2E_EXECUTED lost=$E2E_LOST assertions=$E2E_ASSERTIONS skipped=$E2E_SKIPPED missing=$E2E_MISSING failed=$E2E_FAILED reobserved=${E2E_REOBSERVED:-0} jobs=$JOBS filter='$FILTER'${SHARD:+ shard=$SHARD} ***"
 [ "$fail" = 0 ] && echo "*** e2e: all green ***" || echo "*** e2e: FAILURES ***"
 exit "$fail"

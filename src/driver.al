@@ -5017,6 +5017,10 @@ DIAG_CALL_UNBOUND_PARAM_SLOT : usize = 33554432
 ## #1915 / #1920 — the third call-binding class, `sema::CALL_RENAMED_GENERIC_DIAG_MARKER`: a bare call
 ## through a binding that renames a generic function; payload the call's offset times 4.
 DIAG_CALL_RENAMED_GENERIC_MARKER : usize = 6916000000000000000
+## #1979 / Functions §5.5 (MEM-15) — the fourth call-binding class, `sema::CALL_ALLOC_TYPE_DIAG_MARKER`:
+## an elided concrete allocator parameter filled from an ambient of another type; payload the call's
+## offset times 4, the two type names from `sema::alloc_type_param_s` / `sema::alloc_type_amb_s`.
+DIAG_CALL_ALLOC_TYPE_MARKER : usize = 6916500000000000000
 ## `sema::CallUnbound`'s kinds as the payload carries them: an `in` parameter, an `out` / `in out` one,
 ## an elided allocator with no ambient, and a call ambiguous between eliding the allocator and taking a
 ## default (spec#171).
@@ -5027,6 +5031,7 @@ DIAG_CALL_UNBOUND_KIND_ALLOC_OR_DEFAULT : usize = 3
 d_is_call_binding := fn(code : usize) -> bool { code >= DIAG_CALL_TOO_MANY_MARKER and code < DIAG_CT_MARKER }
 ## The call's source offset a call-binding `code` carries.
 d_call_binding_span := fn(code : usize) -> usize {
+  if code >= DIAG_CALL_ALLOC_TYPE_MARKER { return (code - DIAG_CALL_ALLOC_TYPE_MARKER) / 4 }
   if code >= DIAG_CALL_RENAMED_GENERIC_MARKER { return (code - DIAG_CALL_RENAMED_GENERIC_MARKER) / 4 }
   if code >= DIAG_CALL_UNBOUND_PARAM_MARKER { return ((code - DIAG_CALL_UNBOUND_PARAM_MARKER) / 4) / DIAG_CALL_UNBOUND_PARAM_SLOT }
   (code - DIAG_CALL_TOO_MANY_MARKER) / DIAG_ENUM_VARIANT_ARITY_SLOT
@@ -5034,7 +5039,15 @@ d_call_binding_span := fn(code : usize) -> usize {
 ## Stream a call-binding `code`'s message to fd 2: the unbound parameter by name, both counts, or the
 ## callee spelling of a renamed generic.
 d_call_binding_msg := fn(code : usize, base : usize, in out a : rt::Arena) {
-  if code >= DIAG_CALL_RENAMED_GENERIC_MARKER {
+  if code >= DIAG_CALL_ALLOC_TYPE_MARKER {
+    ps := sema::alloc_type_param_s()
+    ts := sema::alloc_type_amb_s()
+    w15 := rt::fd_str(2, "the call elides an allocator parameter of type `ptr(mut ")
+    if ps != 0 { w16 := rt::fd_str(2, str_at(base + ps, d_diag_ident_len(base, ps))) }
+    w17 := rt::fd_str(2, ")`, and the ambient allocator supplies `ptr(mut ")
+    if ts != 0 { w18 := rt::fd_str(2, str_at(base + ts, d_diag_ident_len(base, ts))) }
+    w19 := rt::fd_str(2, ")`: the argument an elision supplies must have the parameter's type, and no conversion applies (Functions §5.5) — pass the allocator explicitly")
+  } else if code >= DIAG_CALL_RENAMED_GENERIC_MARKER {
     ## #1920 is the issue for real support: instantiate `M::g` under the call's name.
     sp := (code - DIAG_CALL_RENAMED_GENERIC_MARKER) / 4
     w12 := rt::fd_str(2, "a call through `")
@@ -5084,6 +5097,10 @@ DIAG_UNRESOLVED_QUAL_HEAD_SLOT : usize = 128
 ## the low 7 bits are the name's LENGTH, the rest its source offset. It sits between the
 ## unresolved-`::`-head and enum-field-access windows, so only the former's upper bound moves.
 DIAG_UNAPPLIED_TYPE_FN_MARKER : usize = 6901500000000000000
+## #1981 / Comptime §3.3 (CT-15) — the upper half of that window (`sema::UNSLOTTED_CTOR_DIAG_MARKER`):
+## a variant constructor through an unapplied type-function in a position that is no slot, the same
+## 128-wide payload (the type-function's name). Rendered in the window's branch.
+DIAG_UNSLOTTED_CTOR_MARKER : usize = 6901750000000000000
 ## CT-12 / Comptime §2.6 — the COMPTIME guard-failure class (shared with sema::comptime_err). Above
 ## the ambiguous marker so every pre-existing `CheckErr` value decodes byte-for-byte as before; the
 ## payload uses eight-byte slots (low three bits = the guard kind, the rest = the source offset).
@@ -5306,6 +5323,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     span = raw / DIAG_UNRESOLVED_QUAL_HEAD_SLOT
   } else if unapplied_type_fn {
     raw = code - DIAG_UNAPPLIED_TYPE_FN_MARKER
+    if code >= DIAG_UNSLOTTED_CTOR_MARKER { raw = code - DIAG_UNSLOTTED_CTOR_MARKER }
     span = raw / DIAG_UNRESOLVED_QUAL_HEAD_SLOT
   } else if enum_dup_disc {
     raw = code - DIAG_ENUM_DUP_DISC_MARKER
@@ -5385,6 +5403,13 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
       wccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
       wccc1 := rt::fd_str(2, str_at(base + span, d_diag_ident_len(base, span)))
       wccc2 := rt::fd_str(2, "` reaches back to itself through its initializer — a module-level binding's initializer must be compile-time-known and comptime initializers are evaluated in dependency order, so a cycle among them has no order to evaluate it in (Declarations §7.1); give it a value that does not reach back to itself")
+    }
+    else if unapplied_type_fn and code >= DIAG_UNSLOTTED_CTOR_MARKER {
+      wkua5 := rt::fd_str(2, "the variant constructor's type function `")
+      wkua6 := rt::fd_str(2, str_at(base + span, raw % DIAG_UNRESOLVED_QUAL_HEAD_SLOT))
+      wkua7 := rt::fd_str(2, "` takes its type arguments from the slot the constructor fills, and here there is none (an inferred binding, an operator's operand, a `match` scrutinee, or an argument to an overload set) and no argument determines them: write them, `")
+      wkua8 := rt::fd_str(2, str_at(base + span, raw % DIAG_UNRESOLVED_QUAL_HEAD_SLOT))
+      wkua9 := rt::fd_str(2, "(T).…` (Comptime §3.3)")
     }
     else if unapplied_type_fn {
       wkua0 := rt::fd_str(2, "type function `")
@@ -7226,7 +7251,15 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   rt::arena_init(sc, 134217728)
   paths := d_ambient_paths(sc, path)
   mut tar := rt::Arena(base = 0, off = 0, cap = 0)
-  rt::arena_init(tar, 536870912)
+  ## `ir --modules` (`D_IR_ALL`, the census's `src/` row) keeps every built function's IR in `tar` until
+  ## its report is flushed (`ir::report_program`), so its use grows with the number of functions the
+  ## builder takes, not with the source alone. Measured on omen at `a70c8b51`: the `src/` walk (4675 of
+  ## 5616 built) finished inside 512 MiB, and with #2055's pointer arithmetic over any pointee (4731
+  ## built) it died with `rt: arena overflow (bump past cap)`. It gets 2 GiB; `mmap` is lazy, so the
+  ## resident cost is still what is used (peak RSS about 750 MB either way). A fixed cap is still a
+  ## fixed cap (#801).
+  tcap : usize = if D_IR_ALL == 1 { 2147483648 } else { 536870912 }
+  rt::arena_init(tar, tcap)
   mut na := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(na, 536870912)
   ## tokens get their OWN arena, reset per module — see the long note in `compile_files_mode`: a
@@ -8357,6 +8390,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     span = raw / DIAG_UNRESOLVED_QUAL_HEAD_SLOT
   } else if unapplied_type_fn {
     raw = r - DIAG_UNAPPLIED_TYPE_FN_MARKER
+    if r >= DIAG_UNSLOTTED_CTOR_MARKER { raw = r - DIAG_UNSLOTTED_CTOR_MARKER }
     span = raw / DIAG_UNRESOLVED_QUAL_HEAD_SLOT
   } else if enum_dup_disc {
     raw = r - DIAG_ENUM_DUP_DISC_MARKER
@@ -8440,6 +8474,13 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
       dwccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
       dwccc1 := rt::fd_str(2, str_at(base + span, d_diag_ident_len(base, span)))
       dwccc2 := rt::fd_str(2, "` reaches back to itself through its initializer — a module-level binding's initializer must be compile-time-known and comptime initializers are evaluated in dependency order, so a cycle among them has no order to evaluate it in (Declarations §7.1); give it a value that does not reach back to itself")
+    }
+    else if unapplied_type_fn and r >= DIAG_UNSLOTTED_CTOR_MARKER {
+      dwkua5 := rt::fd_str(2, "the variant constructor's type function `")
+      dwkua6 := rt::fd_str(2, str_at(base + span, raw % DIAG_UNRESOLVED_QUAL_HEAD_SLOT))
+      dwkua7 := rt::fd_str(2, "` takes its type arguments from the slot the constructor fills, and here there is none (an inferred binding, an operator's operand, a `match` scrutinee, or an argument to an overload set) and no argument determines them: write them, `")
+      dwkua8 := rt::fd_str(2, str_at(base + span, raw % DIAG_UNRESOLVED_QUAL_HEAD_SLOT))
+      dwkua9 := rt::fd_str(2, "(T).…` (Comptime §3.3)")
     }
     else if unapplied_type_fn {
       dwkua0 := rt::fd_str(2, "type function `")
