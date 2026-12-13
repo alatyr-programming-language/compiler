@@ -118,7 +118,14 @@
 #
 # Merged with main after #2081 and #1988: #1994 slice 3's +5 sits on main's src=1764, so 1769;
 # corpus and refused are main's (2289, 321), lowered further at the landing.
-src=1729
+#
+# #2055 (MEM-17, slice 2): the shared IR builds `p + n` / `p - n` over any pointee as `gep p, n, 1`.
+# Measured on omen with each tree's own Stage1, `scripts/ir_census.sh --gate --quiet --jobs 8`: main
+# `5204ee43` read src=1729 lib=981 corpus=2256; the change merged on it (`3023d7ce`) read src=1694
+# lib=981 corpus=2256. src is lowered to 1694 (35 functions off `emit_fn`); lib and corpus are main's.
+# The new fixture test/mem17_gep_any_pointee.al adds six functions and all six, `main` included, are
+# IR-selected, so it costs the corpus ceiling nothing.
+src=1694
 lib=981
 corpus=2256
 refused=321

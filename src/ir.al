@@ -1899,7 +1899,7 @@ pub Construct := enum {
   ## The `deref` family (#1723): `EDeref` stays the label of a refusal no cause was found for.
   EDerefPointee, EDerefUnlaid, EDerefTier, EDerefLevered, EDerefNested, EDerefNarrow, EDerefForeign,
   ## Address arithmetic (IR-36): `EBin` stays the label of a refusal no cause was found for.
-  EBinPtrOp, EBinPtrPointee, EBinPtrWide, EBinPtrOffset, EBinViewEq,
+  EBinPtrOp, EBinPtrOffset, EBinViewEq,
   ## IR-39 (#1786): the child kinds a pointee's nested field is still refused for, by name.
   EDerefNestedNarrow, EDerefNestedFolded, EDerefNestedEnumAgg,
   EStrLit, EArrayLit, EIndex, ETry, EFloatLit, ESlice, ECompField, EUnchecked, ELambda, EFnRef, EBitcast, ELoop,
@@ -1968,8 +1968,6 @@ pub construct_name := fn(c : Construct) -> str {
     EDerefNestedEnumAgg => { "expr Deref: struct pointee with an enum field holding an aggregate payload" }
     EDerefForeign => { "expr Deref: pointee type written in another module and not proven to be the same type in this module" }
     EBinPtrOp => { "expr Bin: pointer arithmetic other than `p + n`" }
-    EBinPtrPointee => { "expr Bin: pointer arithmetic whose pointee the operand's declaration does not spell" }
-    EBinPtrWide => { "expr Bin: pointer arithmetic over a pointee other than a one-byte integer" }
     EBinPtrOffset => { "expr Bin: pointer offset that is not an unsigned integer" }
     EBinViewEq => { "expr Bin: equality of views other than `str`" }
     EStrLit => { "expr StrLit" }; EArrayLit => { "expr ArrayLit" }
