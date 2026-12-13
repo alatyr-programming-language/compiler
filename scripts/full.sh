@@ -691,6 +691,11 @@ if [ "${1:-}" = "--self-test" ]; then
   bash "$ROOT/scripts/land.sh" --self-test
   _full_land_self_test_rc=$?
   [ "$_full_land_self_test_rc" = 0 ] || exit "$_full_land_self_test_rc"
+  # The deferred xbackend follow's reader (#2079): planted repositories — the line is the tree's or
+  # origin/main history's, never a ref's; a carrier that does not check refuses; the window class.
+  bash "$ROOT/scripts/pending_follow.sh" --self-test
+  _full_pending_follow_self_test_rc=$?
+  [ "$_full_pending_follow_self_test_rc" = 0 ] || exit "$_full_pending_follow_self_test_rc"
   # The progen nightly's issue hook (#1128): which backend a finding blames, and open / comment /
   # reopen on its marker. A hook nobody has seen decide is a hook that opens nothing on a red night.
   python3 "$ROOT/scripts/progen_report.py" --self-test || exit 1
@@ -1498,8 +1503,34 @@ XB_LOG="$LOGDIR/full_xbackend.log"
 ## missing proof line. Lowering the count passes and says to tighten the baseline in the same PR.
 bash scripts/xbackend_diff.sh --self-test >> "$XB_LOG" 2>&1
 xd_st_rc=$?
-bash scripts/xbackend_diff.sh --ratchet "$ROOT/target/corpus-manifest/observed.manifest" >> "$XB_LOG" 2>&1
+## THE LINE (#2079). The merge queue defers a landing's xbackend move into the next merge it composes
+## (`Baselines-follow:`), so between a landing G and that merge, main's committed line lags G's own
+## measurement. The line this gate is held to comes only from protected, reproducible sources — the
+## tree under test, or the merge on origin/main (as this checkout has it, never fetched here) that
+## carried the base's follow, checked by land.sh follow_merge_ok — and pending_follow.sh prints it, its
+## numbers and its source. Nothing a pusher can force (refs/queue/*) is read. A carrier on origin/main
+## that does not check is a red of its own: history is broken, and the gate does not guess.
+PF_DIR_X="$LOGDIR/pending-follow"; PF_LOG="$LOGDIR/full_pending_follow.log"
+bash scripts/pending_follow.sh --resolve "$PF_DIR_X" > "$PF_LOG" 2>&1
+pf_rc=$?
+cat "$PF_LOG"
+XB_LINE="$ROOT/scripts/xbackend_diff.baseline"
+[ -f "$PF_DIR_X/scripts/xbackend_diff.baseline" ] && XB_LINE="$PF_DIR_X/scripts/xbackend_diff.baseline"
+if [ "$pf_rc" != 0 ] || [ "$(grep -c '^pending follow applied: ' "$PF_LOG")" != 1 ]; then
+  echo "  scripts/pending_follow.sh could not say which xbackend line holds (rc=$pf_rc, above): RED (#2079)"
+  fail=1
+fi
+bash scripts/xbackend_diff.sh --ratchet --baseline "$XB_LINE" "$ROOT/target/corpus-manifest/observed.manifest" >> "$XB_LOG" 2>&1
 xd_rc=$?
+## THE WINDOW (#2079). Before the carrying merge lands, a gate on G reads the committed line, and G's
+## own admitted coverage counts as existing paths. When that alone turns the ratchet red — the same
+## measurement holds with --base G^1, the view G's own gate had — the red is class `baseline`, never the
+## PR's: the stage stays red, and a re-gate after the carrying merge lands answers. Classification only.
+if [ "$xd_rc" = 1 ] && [ "$xd_st_rc" = 0 ] && [ "$pf_rc" = 0 ]; then
+  if bash scripts/pending_follow.sh --window "$PF_DIR_X" "$ROOT/target/corpus-manifest/observed.manifest" "$XB_LINE" "$LOGDIR/full_xbackend_window.log"; then
+    declare -F full_moved >/dev/null && full_moved xbackend   # #2071's `baseline` class, where it has landed
+  fi
+fi
 ## `xbackend x86fix:` names each row the x86fix figure holds outside the line (#1526), so the gate log
 ## the queue and a hand landing read (`land.sh --xbackend-follow`) can name them in the baseline commit.
 grep -E "^(xbackend_diff self-test:|xbackend diff:|xbackend ratchet:|xbackend x86fix:)" "$XB_LOG"
