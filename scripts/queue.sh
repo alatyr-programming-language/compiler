@@ -504,7 +504,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=218  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +9 #2103
+QUEUE_SELFTEST_EXPECTED=221  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +12 #2103
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1340,10 +1340,22 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_promotion_overdue() { return 1; }
   _held2; QT="$(( $(cat "$PM_DIR/at") + 7200 ))"; queue_promotion_tend > "$pt/qlog" 2>&1; rc=$?
   ! _expired; _ck $? planted-hold-forever-passed-the-limit-row
+  eval "$pover"
+  # A hold time the queue cannot trust — a word, trailing junk, the future — drops the hold at once and
+  # the pass goes on; it never aborts the pass (set -u, arithmetic) or holds until then (#2104 review).
+  _bad_at() { # at-text -> 0 when the tend dropped the hold, said why, and returned 1
+    _held2; QT="$(( $(cat "$PM_DIR/at") + 60 ))"; printf '%s\n' "$1" > "$PM_DIR/at"
+    ( set -u; queue_promotion_tend > "$pt/qlog" 2>&1 ); rc=$?
+    [ "$rc" = 1 ] && grep -qx 'relabel:7:+reseed-owed:-queue' "$pt/qc" && grep -qx 'relabel:8:+reseed-owed:-queue' "$pt/qc" &&
+      grep -q "is not a time the queue can trust" "$pt/qlog"
+  }
+  _bad_at abc; _ck $? "a-word-for-the-hold-time-aborted-the-pass-or-kept-the-hold(rc=$rc)"
+  _bad_at 12x; _ck $? "a-hold-time-with-trailing-junk-aborted-the-pass-or-kept-the-hold(rc=$rc)"
+  _held2; _bad_at "$(( $(cat "$PM_DIR/at") + 3600 ))"; _ck $? "a-hold-time-in-the-future-kept-the-hold(rc=$rc)"
   eval "$pnow"; eval "$pover"
   queue_promotion_clear; QDIR="$pqd"; PM_DIR="$ppm"
   unset -f queue_promotion_prepare_run queue_promotion_commit_run queue_promotion_gate comment relabel queue_main_now \
-    queue_promotion_pr_state pr_comment_lines _held _held2 _expired _acc _pre; unset 'LINK[7]' 'BRANCH[7]' 'HEAD[8]' 'LINK[8]' 'BRANCH[8]'
+    queue_promotion_pr_state pr_comment_lines _held _held2 _expired _acc _pre _bad_at; unset 'LINK[7]' 'BRANCH[7]' 'HEAD[8]' 'LINK[8]' 'BRANCH[8]'
   unset -f queue_publish queue_accept queue_follow_run _pub; unset 'HEAD[7]' PF_C PF_P PF_R
   QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-origin/main}"; PF_DIR="$pfd"; DRY="$pdry"
   BUILT="$pbu" BUILT_BASE="$pbb" BUILT_FOR="$pbf" GATE_LOG="$pgl"
@@ -2261,8 +2273,20 @@ promotion-accepted: $PM_OBJ
 promotion-delta: ${PRESTATED_S[$pr]:-}"
   done
 }
-## Is the hold (held at PM_AT) at or past QUEUE_PROMOTION_HOLD seconds?
-queue_promotion_overdue() { [ $(( $(queue_now_s) - PM_AT )) -ge "$QUEUE_PROMOTION_HOLD" ]; }
+## The hold's age in seconds; nothing when PM_AT is not a time it can trust: not all digits, or more
+## than 300 s in the future. Such a hold is overdue at once — a garbled or future `at` must never hold
+## the queue (#2104 review), and must not reach shell arithmetic (under set -u a word aborts the pass).
+queue_promotion_age() {
+  local now; now="$(queue_now_s)"
+  case "$PM_AT" in ''|*[!0-9]*) return 0 ;; esac
+  [ $((10#$PM_AT)) -le $((now + 300)) ] || return 0
+  echo $((now - 10#$PM_AT))
+}
+## Is the hold (held at PM_AT) at or past QUEUE_PROMOTION_HOLD seconds, or its time untrustworthy?
+queue_promotion_overdue() {
+  local age; age="$(queue_promotion_age)"
+  [ -z "$age" ] || [ "$age" -ge "$QUEUE_PROMOTION_HOLD" ]
+}
 queue_promotion_hold_h() { # the limit, readable
   if [ $((QUEUE_PROMOTION_HOLD % 3600)) = 0 ]; then echo "$((QUEUE_PROMOTION_HOLD / 3600)) h"
   else echo "$((QUEUE_PROMOTION_HOLD / 60)) min"; fi
@@ -2271,12 +2295,15 @@ queue_promotion_hold_h() { # the limit, readable
 ## they would be gated into the same RESEED OWED again. They leave the queue labelled `reseed-owed`,
 ## each with a comment saying how to re-enqueue with the reading pre-stated; the pass goes on.
 queue_promotion_expire() {
-  local pr age=$(( $(queue_now_s) - PM_AT ))
-  say "the held promotion $PM_OBJ of $(prs_h $PM_PRS) is dropped: unaccepted for $((age / 60)) min, past ALATYR_QUEUE_PROMOTION_HOLD ($(queue_promotion_hold_h)); its members leave the queue labelled reseed-owed and the others go on (#2103)"
+  local pr age held
+  age="$(queue_promotion_age)"
+  if [ -n "$age" ]; then held="unaccepted for $((age / 60)) min"
+  else held="its hold time '$PM_AT' is not a time the queue can trust (garbled, or in the future)"; fi
+  say "the held promotion $PM_OBJ of $(prs_h $PM_PRS) is dropped: $held, past ALATYR_QUEUE_PROMOTION_HOLD ($(queue_promotion_hold_h)); its members leave the queue labelled reseed-owed and the others go on (#2103)"
   for pr in $PM_PRS; do
     comment "$pr" "**Merge queue: held promotion dropped at the hold limit** (\`$PM_OBJ\`, $PM_OLD -> $PM_NEW; #2103).
 
-It was held $((age / 60)) min with no \`--accept-promotion\`, past the limit of $(queue_promotion_hold_h) (\`ALATYR_QUEUE_PROMOTION_HOLD\`), so the queue stopped holding it rather than stop every other landing. \`queue\` came off and \`reseed-owed\` stays. Read the delta summary in the \`promotion-held\` comment above, then re-enqueue with the reading pre-stated; the queue gates, promotes and lands it with no hold:
+It was held with no \`--accept-promotion\` ($held), past the limit of $(queue_promotion_hold_h) (\`ALATYR_QUEUE_PROMOTION_HOLD\`), so the queue stopped holding it rather than stop every other landing. \`queue\` came off and \`reseed-owed\` stays. Read the delta summary in the \`promotion-held\` comment above, then re-enqueue with the reading pre-stated; the queue gates, promotes and lands it with no hold:
 
 \`scripts/queue.sh --enqueue $pr=${HEAD[$pr]} --promotion \"<one sentence>.\"\`"
     relabel "$pr" reseed-owed queue
@@ -2483,6 +2510,7 @@ queue_once() {
   fi
   case "$RUNNER" in omen|github) ;; *) die "ALATYR_QUEUE_RUNNER is omen or github, not '$RUNNER'" ;; esac
   case "$QUEUE_PROMOTION_HOLD" in ''|*[!0-9]*) die "ALATYR_QUEUE_PROMOTION_HOLD is a number of seconds, not '$QUEUE_PROMOTION_HOLD'" ;; esac
+  QUEUE_PROMOTION_HOLD=$((10#$QUEUE_PROMOTION_HOLD))   # base 10: `0800` is 800 s, not an octal error
   queue_bootstrap_recover || die "the queue checkout cannot be cleaned to origin/main (#1423) — see above"
   ## #2074: a held promotion is first in line; while it is held, nothing else lands — for at most
   ## ALATYR_QUEUE_PROMOTION_HOLD, after which it is dropped and the pass goes on (#2103).
