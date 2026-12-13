@@ -394,7 +394,19 @@ pass condition above, then run on omen
 the held object, with the sentence in the landing comment; the tree's HISTORY entry and commit message
 point to the PR's `promotion-delta:` line. A delta you cannot describe in one sentence is not
 accepted: find out why. The hold is dropped (and the set composed again) when `main` moves, a member's
-head moves, or a member leaves the queue. A red promotion gate, a prepare or commit that refuses, and
+head moves, or a member leaves the queue.
+
+**State the sentence at review time when you can, so the hold never stops the queue** (#2103). When
+your §2 review shows a PR moves the compiler's emission (a RESEED OWED gate is coming), enqueue it as
+`scripts/queue.sh --enqueue N=<sha> --promotion "<one sentence>."`, stating the delta you expect the
+promotion to carry. A green promotion whose members all carry a pre-stated sentence is accepted by the
+pass that sees it green: the queue posts each member's `promotion-delta:` line as `--accept-promotion`
+would, and lands it with no hold. Re-enqueueing drops the sentence unless you state it again; doing so
+at the same head while a promotion is held accepts it. A hold without one lasts at most
+`ALATYR_QUEUE_PROMOTION_HOLD` (2 h): then the queue drops it, its members leave the queue labelled
+`reseed-owed` with a comment giving the re-enqueue command, and the other PRs go on. Read the held
+comment's delta summary and re-enqueue with `--promotion`; it then lands with no further act of yours.
+A red promotion gate, a prepare or commit that refuses, and
 a solo landing that meets RESEED OWED are handed to you: `queue` off, `reseed-owed` on, never
 `queue-failed`; promote by hand as below.
 
