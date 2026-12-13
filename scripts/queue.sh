@@ -65,9 +65,14 @@
 #   PROMOTE-OWED markers it can, commits, and gates merge + promotion as one object. Green, it is HELD
 #   (members labelled `reseed-owed`, a `promotion-held: <sha>` comment with the delta summary) until the
 #   integrator reads the normalized seed delta and states it in one sentence with `--accept-promotion`;
-#   the next pass pushes it. While a promotion is held nothing else lands; it is dropped when main moves
-#   past its base or a member leaves the queue. What the queue cannot finish (a refused prepare or
-#   commit, a promotion gate not green, a solo PR) goes to the integrator: `queue` off, `reseed-owed` on.
+#   the next pass pushes it. The sentence can be stated at review time instead (#2103): with
+#   `--enqueue N=SHA --promotion "<sentence>."`, a green promotion whose members all carry one is
+#   accepted by the pass that sees it green, with no hold. While a promotion is held nothing else lands,
+#   for at most ALATYR_QUEUE_PROMOTION_HOLD (2 h): then its members leave the queue labelled
+#   `reseed-owed`, told how to re-enqueue with `--promotion`, and the others go on. It is dropped at once
+#   when main moves past its base or a member leaves the queue. What the queue cannot finish (a refused
+#   prepare or commit, a promotion gate not green, a solo PR) goes to the integrator: `queue` off,
+#   `reseed-owed` on.
 #   Red: the set is bisected — its first half is gated alone, recursively — so a red PR is isolated
 #   and marked `queue-failed` with its log tail, while the PRs that are green land. Every refusal and
 #   `queue-failed` relabel also writes one `#N refused at <stage> on <sha8>: <reason>` line to queue.log
@@ -99,6 +104,9 @@
 #
 #   scripts/queue.sh --enqueue N=SHA ...  (the integrator, after reviewing head SHA) label + marker;
 #                                         refused when the PR's head is no longer SHA
+#   scripts/queue.sh --enqueue N=SHA --promotion "<one sentence>."
+#                                         as above, with the reading of the seed delta pre-stated: a
+#                                         green promotion of it lands with no hold (#2103)
 #   scripts/queue.sh --status             the queue, and whether each PR's last verdict names its head
 #   scripts/queue.sh --accept-promotion N=SHA "<one sentence>."
 #                                         (the integrator, after reading the held promotion's normalized
@@ -119,6 +127,8 @@
 #   ALATYR_QUEUE_DEPTH=3     the deepest stack one round gates (#1571)
 #   ALATYR_QUEUE_FOLLOW_IDLE=86400  seconds a pending follow waits with nothing queued before the queue
 #                            publishes it as a follow commit (#2074)
+#   ALATYR_QUEUE_PROMOTION_HOLD=7200  seconds an unaccepted promotion is held before it is dropped and
+#                            its members leave the queue labelled reseed-owed (#2103)
 set -u
 
 SELF="$0"
@@ -289,6 +299,23 @@ queue_promotion_accepted() { # assoc-lines obj -> sentence; 1 none
     { t = $2; sub(/[[:space:]]+$/, "", t); prev = trusted() && t == o }
     END { if (s != "") print s }')"
   [ -n "$s" ] && queue_delta_sentence_ok "$s" && printf '%s\n' "$s"
+}
+## The reading the integrator pre-stated at review time (#2103): `--enqueue N=SHA --promotion "<s>."`
+## writes a trusted `promotion-prestated: <s>` line at once after its `queue-head: <SHA>` line, and a
+## `promotion-stated-by: <who>, <when>` line after that. Only the LAST trusted queue-head marker counts,
+## and only for HEAD: a re-enqueue, at a new head or without --promotion, drops the sentence. Prints the
+## sentence (it must pass queue_delta_sentence_ok), then who stated it and when; 1 when there is none.
+queue_promotion_prestated() { # assoc-lines head -> sentence NL who-when; 1 none
+  local out s
+  out="$(printf '%s\n' "$1" | awk -F'\t' -v want="$2" '
+    function trusted() { return $1 == "OWNER" || $1 == "MEMBER" || $1 == "COLLABORATOR" }
+    { t = $2; sub(/[[:space:]]+$/, "", t); p = prev; q = sprev; prev = ""; sprev = 0 }
+    trusted() && p != "" && index(t, "promotion-prestated: ") == 1 { s = substr(t, 22); w = ""; sprev = 1 }
+    trusted() && q && index(t, "promotion-stated-by: ") == 1 { w = substr(t, 22) }
+    trusted() && t ~ /^queue-head: [0-9a-f]+$/ && length(t) == 52 { h = substr(t, 13); s = ""; w = ""; prev = h }
+    END { if (h == want && s != "") { print s; print w } }')"
+  s="$(printf '%s\n' "$out" | head -n 1)"
+  [ -n "$s" ] && queue_delta_sentence_ok "$s" && printf '%s\n' "$out"
 }
 ## Is OBJ the promotion of the gated merge GATED? One commit whose one parent is GATED, changing
 ## seed/alatyr and nothing outside the atomic set (AGENTS.md "Reproducibility"; land.sh's
@@ -477,7 +504,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=209  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093
+QUEUE_SELFTEST_EXPECTED=218  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +9 #2103
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1129,8 +1156,22 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   ! queue_promotion_accepted "$(printf 'CONTRIBUTOR\tpromotion-accepted: %s\nOWNER\tpromotion-delta: Labels renumber only.' "$a")" "$a" >/dev/null
   _ck $? acceptance-took-an-outside-authors-acceptance-line
   ! queue_promotion_accepted "$(_acc OWNER "$a" 'Labels moved. Code too.')" "$a" >/dev/null; _ck $? acceptance-took-two-sentences
+  # #2103: the reading pre-stated at enqueue counts for the last trusted queue-head only, at that head.
+  _pre() { printf '%s\tqueue-head: %s\n%s\tpromotion-prestated: %s\n%s\tpromotion-stated-by: nvn, 2026-12-13T00:00:00Z\n' "$1" "$2" "$1" "$3" "$1"; }
+  [ "$(queue_promotion_prestated "$(_pre OWNER "$a" 'Labels renumber only.')" "$a")" = 'Labels renumber only.'$'\n''nvn, 2026-12-13T00:00:00Z' ]
+  _ck $? prestated-missed-a-trusted-sentence
+  ! queue_promotion_prestated "$(_pre OWNER "$a" 'Labels renumber only.'; printf 'OWNER\tqueue-head: %s\n' "$b")" "$a" >/dev/null &&
+    ! queue_promotion_prestated "$(_pre OWNER "$a" 'Labels renumber only.'; printf 'OWNER\tqueue-head: %s\n' "$b")" "$b" >/dev/null &&
+    ! queue_promotion_prestated "$(_pre OWNER "$a" 'Labels renumber only.'; printf 'OWNER\tqueue-head: %s\n' "$a")" "$a" >/dev/null
+  _ck $? prestated-survived-a-re-enqueue
+  ! queue_promotion_prestated "$(_pre CONTRIBUTOR "$a" 'Labels renumber only.')" "$a" >/dev/null &&
+    ! queue_promotion_prestated "$(printf 'OWNER\tqueue-head: %s\nCONTRIBUTOR\tpromotion-prestated: Labels renumber only.\n' "$a")" "$a" >/dev/null &&
+    ! queue_promotion_prestated "$(printf 'OWNER\tqueue-head: %s\nOWNER\tx\nOWNER\tpromotion-prestated: Labels renumber only.\n' "$a")" "$a" >/dev/null &&
+    ! queue_promotion_prestated "$(_pre OWNER "$a" 'Labels moved. Code too.')" "$a" >/dev/null
+  _ck $? prestated-took-an-outsider-a-detached-line-or-two-sentences
   # The fill: every marker the queue knows, exactly as this tree's promote.sh writes it, and no other.
-  local pps drift="" l qph qpm pd ppm="$PM_DIR" pp QP_PREP QP_V QP_HIST QP_MSG QP_STRAY=0 QM QS QA
+  local pps drift="" l qph qpm pd ppm="$PM_DIR" pp QP_PREP QP_V QP_HIST QP_MSG QP_STRAY=0 QM QS QS8 QA QA8 QT pp2 pnow pover pw
+  local PRESTATED=""; local -a PRESTATED_S PRESTATED_BY
   pps="$(git -C "$ROOT" show "$qhead:scripts/promote.sh")"
   for l in '# WHY: $OWED — the change whose emission the seed must carry, with its issue.' \
     '# $OWED — read target/promote/delta.txt and delta.diff; a delta that resists one sentence is the' \
@@ -1190,6 +1231,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_promotion_gate() { echo "gate:$1" >> "$pt/qc"; PM_V="$QP_V"; PM_LOG="$pt/pgate.log"; PM_MACHINE=omen; PM_URL=""; }
   comment() { echo "comment:$1" >> "$pt/qc"; printf '%s\n' "$2" > "$pt/qcb"; }
   relabel() { echo "relabel:$1:+$2:-$3" >> "$pt/qc"; }
+  QA=""; QA8=""; QS8=""; pr_comment_lines() { case "$1" in 8) printf '%s\n' "$QA8" ;; *) printf '%s\n' "$QA" ;; esac; }
   pqd="$QDIR"; QDIR="$pt/q"; PM_DIR="$pt/pm"; mkdir -p "$QDIR"
   BUILT="$(git rev-parse pgated)" BUILT_BASE="$pg" BUILT_FOR=7 GATE_LOG="$pt/gate.log"
   HEAD[7]="$a"; LINK[7]="Closes #2000"; BRANCH[7]=lane/x; : > "$pt/qc"; : > "$pt/ql"
@@ -1220,7 +1262,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     [ "$f" = " promote:8@s2/s1 promote:7@s1/B" ] ); _ck $? stack-promotion-not-on-the-object-under-it
   # The hold, tended at the start of a pass: a moved main or a member out of the queue drops it; an
   # acceptance of exactly the held object pushes it through queue_land, with the sentence in the record.
-  queue_main_now() { echo "$QM"; }; queue_promotion_pr_state() { echo "$QS"; }; pr_comment_lines() { printf '%s\n' "$QA"; }
+  queue_main_now() { echo "$QM"; }; queue_promotion_pr_state() { case "$1" in 8) echo "$QS8" ;; *) echo "$QS" ;; esac; }
   queue_follow_run() { echo 'xbackend-follow: none'; }; queue_accept() { printf '%s\n' "${PROMOTION_SENTENCE:-}" > "$pt/qacc"; }
   _held() { queue_promotion_clear; cp -R "$pt/pm-held" "$PM_DIR"; git update-ref refs/queue/promotion "$pp"; : > "$pt/qc"; : > "$pt/ql"; }
   queue_pending_clear; QS="OPEN $a queue,reseed-owed" QA=""
@@ -1250,9 +1292,58 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     ! ( pr_field() { echo "queue,reseed-owed"; }; pr_comment_lines() { printf 'OWNER\tpromotion-held: %s\n' "$pp"; }
       gh_cmd() { : > "$pt/acc"; }; queue_accept_promotion "7=$pp" "Labels moved. Code too." ) >/dev/null 2>&1 && [ ! -e "$pt/acc" ]
   _ck $? acceptance-command-accepted-another-object-or-an-unlabelled-PR
+  # #2103: `--enqueue N=SHA --promotion` writes what the queue reads, and refuses a second sentence.
+  rm -f "$pt/enq" "$pt/enq2"
+  ( pr_field() { echo "$a"; }; gh_cmd() { case "$1 $2" in 'pr comment') printf '%s\n' "${@: -1}" > "$pt/enq" ;; 'api user') echo nvn ;; esac; }
+    queue_enqueue "7=$a" --promotion "Labels renumber only." ) >/dev/null 2>&1 &&
+    [ "$(queue_promotion_prestated "$(awk '{ print "OWNER\t" $0 }' "$pt/enq")" "$a" | head -n 1)" = 'Labels renumber only.' ] &&
+    ! ( pr_field() { echo "$a"; }; gh_cmd() { : > "$pt/enq2"; }; queue_enqueue "7=$a" --promotion "Labels moved. Code too." ) >/dev/null 2>&1 &&
+    [ ! -e "$pt/enq2" ]
+  _ck $? enqueue-promotion-wrote-what-the-queue-does-not-read-or-took-two-sentences
+  # A green promotion whose members all pre-stated the reading is accepted by the pass that gates it:
+  # the acceptance --accept-promotion would write is posted, and it lands with no hold.
+  queue_promotion_clear; QP_V=g; : > "$pt/qc"; : > "$pt/ql"; rm -f "$pt/qacc"
+  BUILT="$(git rev-parse pgated)" BUILT_BASE="$pg" BUILT_FOR=7 GATE_LOG="$pt/gate.log"; HEAD[7]="$a"
+  QA="$(_pre OWNER "$a" 'Labels renumber only.')"; queue_promote 7 >/dev/null 2>&1; po="$(sed -n 's/^publish://p' "$pt/ql")"
+  [ -n "$po" ] && [ "$(git rev-parse "$po^" 2>/dev/null)" = "$(git rev-parse pgated)" ] && ! queue_promotion_get &&
+    grep -qx "promotion-accepted: $po" "$pt/qcb" && grep -qx 'promotion-delta: Labels renumber only.' "$pt/qcb" &&
+    [ "$(cat "$pt/qacc" 2>/dev/null)" = 'Labels renumber only.' ] && grep -qx 'relabel:7:+:-reseed-owed' "$pt/qc"
+  _ck $? "prestated-green-promotion-was-held-or-landed-without-its-reading($(tr '\n' ' ' < "$pt/qc"))"
+  # A stack with one member lacking a sentence is held.
+  queue_promotion_clear; : > "$pt/qc"; : > "$pt/ql"
+  BUILT="$(git rev-parse pgated)" BUILT_BASE="$pg" BUILT_FOR="7 8"; HEAD[8]="$b"; LINK[8]="Closes #2001"; BRANCH[8]=lane/y
+  QA8="$(printf 'OWNER\tqueue-head: %s\n' "$b")"; queue_promote 7 8 >/dev/null 2>&1
+  queue_promotion_get && [ "$PM_PRS" = "7 8" ] && [ ! -s "$pt/ql" ] && grep -qx "promotion-held: $PM_OBJ" "$pt/qcb"
+  _ck $? "stack-with-a-member-lacking-a-sentence-was-not-held($(tr '\n' ' ' < "$pt/qc"))"
+  pp2="$PM_OBJ"; rm -rf "$pt/pm-held2"; cp -R "$PM_DIR" "$pt/pm-held2"
+  _held2() { queue_promotion_clear; cp -R "$pt/pm-held2" "$PM_DIR"; git update-ref refs/queue/promotion "$pp2"; : > "$pt/qc"; : > "$pt/ql"; rm -f "$pt/qacc"; }
+  pnow="$(declare -f queue_now_s)"; pover="$(declare -f queue_promotion_overdue)"; queue_now_s() { echo "$QT"; }
+  QM="$pg" QS="OPEN $a queue,reseed-owed" QS8="OPEN $b queue,reseed-owed"
+  # Held, its last member re-enqueued at the same head with --promotion: the next tend lands it.
+  _held2; QT="$(( $(cat "$PM_DIR/at") + 60 ))"; QA8="$(_pre OWNER "$b" 'Labels renumber only.')"
+  queue_promotion_tend >/dev/null 2>&1; rc=$?
+  [ "$rc" = 0 ] && [ "$(cat "$pt/ql")" = "publish:$pp2" ] && ! queue_promotion_get && [ "$(cat "$pt/qacc" 2>/dev/null)" = 'Labels renumber only.' ]
+  _ck $? "held-promotion-not-landed-once-every-member-pre-stated(rc=$rc $(cat "$pt/ql"))"
+  # Past ALATYR_QUEUE_PROMOTION_HOLD the hold is dropped: its members leave the queue labelled
+  # reseed-owed, told how to re-enqueue with --promotion, one log line says so, and the pass goes on (1).
+  _expired() { # -> 0 when the tend dropped the [7 8] hold at its limit
+    [ "$rc" = 1 ] && ! queue_promotion_get && [ ! -s "$pt/ql" ] && grep -qx 'relabel:7:+reseed-owed:-queue' "$pt/qc" &&
+      grep -qx 'relabel:8:+reseed-owed:-queue' "$pt/qc" && grep -qF -- "--enqueue 8=$b --promotion" "$pt/qcb" &&
+      [ "$(grep -c 'is dropped: unaccepted for 120 min' "$pt/qlog")" = 1 ]
+  }
+  QA8="$(printf 'OWNER\tqueue-head: %s\n' "$b")"
+  _held2; QT="$(( $(cat "$PM_DIR/at") + 7199 ))"; queue_promotion_tend > "$pt/qlog" 2>&1; rc=$?
+  [ "$rc" = 0 ] && queue_promotion_get && [ ! -s "$pt/ql" ] && ! grep -q relabel "$pt/qc"; pw=$?
+  _held2; QT="$(( $(cat "$PM_DIR/at") + 7200 ))"; queue_promotion_tend > "$pt/qlog" 2>&1; rc=$?
+  [ "$pw" = 0 ] && _expired; _ck $? "held-promotion-outlived-its-limit-or-stopped-the-pass(rc=$rc $(tr '\n' ' ' < "$pt/qc"))"
+  # The old behaviour planted back — a hold that never expires — is red on the same row.
+  queue_promotion_overdue() { return 1; }
+  _held2; QT="$(( $(cat "$PM_DIR/at") + 7200 ))"; queue_promotion_tend > "$pt/qlog" 2>&1; rc=$?
+  ! _expired; _ck $? planted-hold-forever-passed-the-limit-row
+  eval "$pnow"; eval "$pover"
   queue_promotion_clear; QDIR="$pqd"; PM_DIR="$ppm"
   unset -f queue_promotion_prepare_run queue_promotion_commit_run queue_promotion_gate comment relabel queue_main_now \
-    queue_promotion_pr_state pr_comment_lines _held _acc; unset 'LINK[7]' 'BRANCH[7]'
+    queue_promotion_pr_state pr_comment_lines _held _held2 _expired _acc _pre; unset 'LINK[7]' 'BRANCH[7]' 'HEAD[8]' 'LINK[8]' 'BRANCH[8]'
   unset -f queue_publish queue_accept queue_follow_run _pub; unset 'HEAD[7]' PF_C PF_P PF_R
   QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-origin/main}"; PF_DIR="$pfd"; DRY="$pdry"
   BUILT="$pbu" BUILT_BASE="$pbb" BUILT_FOR="$pbf" GATE_LOG="$pgl"
@@ -1268,7 +1359,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   echo "     the bootstrap recovery (#1423), the append-only batch settle (#1390) and the speculative"
   echo "     stacks on the runner: plan, verdict, chain and driver (#1571), and the pending follow carried"
   echo "     by the next merge, and published at once whenever it cannot be (#2074), and the promotion a"
-  echo "     RESEED OWED gate owes: made, gated, held for --accept-promotion, or handed over (#2074)"
+  echo "     RESEED OWED gate owes: made, gated, held for --accept-promotion, or handed over (#2074),"
+  echo "     accepted with no hold by a reading pre-stated at enqueue, or dropped at the hold limit (#2103)"
 }
 
 # ---- GitHub ------------------------------------------------------------------------------------------
@@ -1955,12 +2047,21 @@ queue_stack_promote() { # J PR
 ## the same gate a batch gets (omen's full.sh, or a gate/queue-<sha> run). Green, it is HELD: the
 ## members are labelled `reseed-owed`, each gets a `promotion-held: <sha>` comment with the delta
 ## summary, and nothing lands until the integrator reads the normalized seed delta and states it in one
-## sentence with `--accept-promotion N=SHA "<sentence>"`. Each pass tends the hold first
+## sentence with `--accept-promotion N=SHA "<sentence>"` — or until the hold limit below (#2103), when
+## the sentence was not pre-stated at enqueue. Each pass tends the hold first
 ## (queue_promotion_tend): accepted, the promotion lands through queue_land (its own follow included);
 ## dropped when main moved past its base, or a member left the queue or moved its head. Anything the
 ## queue cannot finish — prepare or commit refused, a promotion gate not green, a solo landing (its
 ## predicted oracle is published on the merge by land.sh PHASE 6a, which a RESEED OWED gate never
 ## reaches) — goes to the integrator: `queue` comes off, `reseed-owed` stays, and nothing is red.
+## #2103: the hold is off the critical path. A member enqueued with `--promotion "<sentence>."` carries
+## the reading pre-stated (queue_promotion_prestated); a green promotion whose members all carry one is
+## accepted by the pass that sees it green, each sentence posted as the `promotion-delta:` line
+## --accept-promotion would write, and lands at once. Any other hold lasts at most QUEUE_PROMOTION_HOLD
+## seconds; then it is dropped: its members leave the queue labelled `reseed-owed`, with a comment on
+## how to re-enqueue with --promotion, and the pass goes on to the other queued PRs.
+QUEUE_PROMOTION_HOLD="${ALATYR_QUEUE_PROMOTION_HOLD:-7200}"
+queue_now_s() { date +%s; }
 PM_DIR="$QDIR/promotion"
 PM_OBJ=""; PM_BASE=""; PM_GATED=""; PM_OLD=""; PM_NEW=""; PM_LOG=""; PM_PRS=""; PM_AT=""
 PM_MACHINE=""; PM_URL=""; PM_CARRIED=""; PM_CARRIED_IN=""; PM_V=""; PROMOTION_SENTENCE=""
@@ -2089,6 +2190,11 @@ queue_promote() { # PR...
     git update-ref -d refs/queue/promotion 2>/dev/null; return 0
   fi
   queue_promotion_record "$dd" "$@" || { say "could not record the hold of $obj; this pass ends"; return 0; }
+  if queue_promotion_prestatements "$@"; then   # #2103: accepted by this pass, no hold
+    queue_promotion_accept_prestated "$@"
+    queue_promotion_get && queue_promotion_land "$PRESTATED"
+    return 0
+  fi
   say "HELD the promotion $obj ($PM_OLD -> $PM_NEW) of $(prs_h "$@") for --accept-promotion"
   for pr in "$@"; do
     comment "$pr" "**Merge queue: seed promotion held for the integrator** (\`scripts/queue.sh\`, #2074).
@@ -2096,6 +2202,8 @@ queue_promote() { # PR...
 Members $(prs_h "$@") were gated as \`$BUILT\` on \`$BUILT_BASE\`: \`$(gate_line "$GATE_LOG")\` — green but for the seed (#2043). The queue promoted the seed $PM_OLD -> $PM_NEW (PATCH) on it with \`scripts/promote.sh\` as \`$obj\`, and gated that object on $PM_MACHINE: \`$(gate_line "$PM_LOG")\`${PM_URL:+ ($PM_URL)}. Nothing is pushed until the normalized seed->Stage1 delta is read and stated in one sentence (AGENTS.md, Reproducibility):
 
 \`scripts/queue.sh --accept-promotion $pr=$obj \"<one sentence>.\"\`
+
+Unaccepted, the hold is dropped after $(queue_promotion_hold_h) (#2103); re-enqueuing the same head with \`--promotion \"<one sentence>.\"\` also accepts it.
 
 The summary (\`delta.txt\`; \`delta.diff\` is under \`target/queue/promotion/\` on omen):
 
@@ -2115,6 +2223,63 @@ queue_promotion_drop() { # why
   for pr in $PM_PRS; do
     comment "$pr" "**Merge queue: held promotion dropped** (\`$PM_OBJ\`, #2074): $1. A member still labelled \`queue\` is composed and gated again."
     relabel "$pr" "" reseed-owed
+  done
+  queue_promotion_clear
+}
+## #2103: does every member carry a pre-stated reading for its reviewed head? 0 yes, and PRESTATED is
+## the reading the landing quotes (each distinct sentence once), PRESTATED_S[pr] and PRESTATED_BY[pr]
+## each member's; 1 a member carries none; 2 GitHub could not be read.
+PRESTATED=""; PRESTATED_S=(); PRESTATED_BY=()
+queue_promotion_prestatements() { # PR...
+  local pr lines out
+  PRESTATED=""; PRESTATED_S=(); PRESTATED_BY=()
+  for pr in "$@"; do
+    lines="$(pr_comment_lines "$pr")" || return 2
+    out="$(queue_promotion_prestated "$lines" "${HEAD[$pr]}")" || return 1
+    PRESTATED_S[$pr]="$(printf '%s\n' "$out" | head -n 1)"
+    PRESTATED_BY[$pr]="$(printf '%s\n' "$out" | sed -n 2p)"
+    case " $PRESTATED " in *" ${PRESTATED_S[$pr]} "*) ;; *) PRESTATED="${PRESTATED:+$PRESTATED }${PRESTATED_S[$pr]}" ;; esac
+  done
+  [ -n "$PRESTATED" ]
+}
+## Post, on each member, the acceptance --accept-promotion would write, with that member's pre-stated
+## sentence (so the HISTORY.md and commit pointer to the `promotion-delta:` line stays true), and log it
+## with who stated it and when. Reads PM_OBJ and what queue_promotion_prestatements set.
+queue_promotion_accept_prestated() { # PR...
+  local pr
+  for pr in "$@"; do
+    say "the promotion $PM_OBJ of $(prs_h "$@") is accepted for #$pr by the reading pre-stated at its enqueue (#2103), by ${PRESTATED_BY[$pr]:-an unrecorded author}: ${PRESTATED_S[$pr]:-}"
+    comment "$pr" "**Merge queue: seed promotion accepted by the pre-stated reading** (\`scripts/queue.sh\`, #2103).
+
+The promotion \`$PM_OBJ\` ($PM_OLD -> $PM_NEW, PATCH) of $(prs_h "$@") was gated green on $PM_MACHINE: \`$(gate_line "$PM_LOG")\`${PM_URL:+ ($PM_URL)}. Its normalized seed->Stage1 delta was stated at the enqueue of \`${HEAD[$pr]}\` by ${PRESTATED_BY[$pr]:-an unrecorded author} (\`--enqueue --promotion\`), and the queue lands it with no hold. The summary (\`delta.txt\`):
+
+\`\`\`
+$(head -n 24 "$PM_DIR/delta.txt" 2>/dev/null)
+\`\`\`
+
+promotion-accepted: $PM_OBJ
+promotion-delta: ${PRESTATED_S[$pr]:-}"
+  done
+}
+## Is the hold (held at PM_AT) at or past QUEUE_PROMOTION_HOLD seconds?
+queue_promotion_overdue() { [ $(( $(queue_now_s) - PM_AT )) -ge "$QUEUE_PROMOTION_HOLD" ]; }
+queue_promotion_hold_h() { # the limit, readable
+  if [ $((QUEUE_PROMOTION_HOLD % 3600)) = 0 ]; then echo "$((QUEUE_PROMOTION_HOLD / 3600)) h"
+  else echo "$((QUEUE_PROMOTION_HOLD / 60)) min"; fi
+}
+## #2103: a hold past its limit is dropped as a moved main drops it, but its members do not stay queued:
+## they would be gated into the same RESEED OWED again. They leave the queue labelled `reseed-owed`,
+## each with a comment saying how to re-enqueue with the reading pre-stated; the pass goes on.
+queue_promotion_expire() {
+  local pr age=$(( $(queue_now_s) - PM_AT ))
+  say "the held promotion $PM_OBJ of $(prs_h $PM_PRS) is dropped: unaccepted for $((age / 60)) min, past ALATYR_QUEUE_PROMOTION_HOLD ($(queue_promotion_hold_h)); its members leave the queue labelled reseed-owed and the others go on (#2103)"
+  for pr in $PM_PRS; do
+    comment "$pr" "**Merge queue: held promotion dropped at the hold limit** (\`$PM_OBJ\`, $PM_OLD -> $PM_NEW; #2103).
+
+It was held $((age / 60)) min with no \`--accept-promotion\`, past the limit of $(queue_promotion_hold_h) (\`ALATYR_QUEUE_PROMOTION_HOLD\`), so the queue stopped holding it rather than stop every other landing. \`queue\` came off and \`reseed-owed\` stays. Read the delta summary in the \`promotion-held\` comment above, then re-enqueue with the reading pre-stated; the queue gates, promotes and lands it with no hold:
+
+\`scripts/queue.sh --enqueue $pr=${HEAD[$pr]} --promotion \"<one sentence>.\"\`"
+    relabel "$pr" reseed-owed queue
   done
   queue_promotion_clear
 }
@@ -2141,13 +2306,27 @@ queue_promotion_tend() {
     s="$(queue_promotion_accepted "$lines" "$PM_OBJ")" && break
   done
   if [ -z "$s" ]; then
-    say "the promotion $PM_OBJ of $(prs_h $PM_PRS) is held for \`--accept-promotion N=$PM_OBJ\`; nothing else lands"
+    # shellcheck disable=SC2086
+    queue_promotion_prestatements $PM_PRS; rc=$?
+    [ "$rc" = 2 ] && { say "could not read the comments of $(prs_h $PM_PRS); this pass ends"; return 0; }
+    # shellcheck disable=SC2086
+    [ "$rc" = 0 ] && { queue_promotion_accept_prestated $PM_PRS; s="$PRESTATED"; }
+  fi
+  if [ -z "$s" ]; then
+    queue_promotion_overdue && { queue_promotion_expire; return 1; }   # #2103: a hold is bounded
+    say "the promotion $PM_OBJ of $(prs_h $PM_PRS) is held for \`--accept-promotion N=$PM_OBJ\`; nothing else lands until $(queue_promotion_hold_h) after it was held"
     return 0
   fi
   say "the promotion $PM_OBJ of $(prs_h $PM_PRS) was accepted: $s"
+  queue_promotion_land "$s"
+  return 0
+}
+## Land the held promotion (PM_*, from queue_promotion_get) with the reading S, through queue_land.
+queue_promotion_land() { # sentence
+  local pr rc
   BUILT="$PM_OBJ"; BUILT_BASE="$PM_BASE"; BUILT_FOR="$PM_PRS"; GATE_LOG="$PM_LOG"
   GATE_MACHINE="$PM_MACHINE"; GATE_RUN_URL="$PM_URL"; STACK_NOTE=""
-  QUEUE_FOLLOW_CARRIED="${PM_CARRIED#-}"; QUEUE_FOLLOW_CARRIED_IN="${PM_CARRIED_IN#-}"; PROMOTION_SENTENCE="$s"
+  QUEUE_FOLLOW_CARRIED="${PM_CARRIED#-}"; QUEUE_FOLLOW_CARRIED_IN="${PM_CARRIED_IN#-}"; PROMOTION_SENTENCE="$1"
   # shellcheck disable=SC2086
   queue_land $PM_PRS; rc=$?
   PROMOTION_SENTENCE=""
@@ -2303,8 +2482,10 @@ queue_once() {
     flock -n 9 || { say "another pass holds the lock"; return 0; }
   fi
   case "$RUNNER" in omen|github) ;; *) die "ALATYR_QUEUE_RUNNER is omen or github, not '$RUNNER'" ;; esac
+  case "$QUEUE_PROMOTION_HOLD" in ''|*[!0-9]*) die "ALATYR_QUEUE_PROMOTION_HOLD is a number of seconds, not '$QUEUE_PROMOTION_HOLD'" ;; esac
   queue_bootstrap_recover || die "the queue checkout cannot be cleaned to origin/main (#1423) — see above"
-  ## #2074: a held promotion is first in line; while it is held, nothing else lands.
+  ## #2074: a held promotion is first in line; while it is held, nothing else lands — for at most
+  ## ALATYR_QUEUE_PROMOTION_HOLD, after which it is dropped and the pass goes on (#2103).
   if queue_promotion_tend; then git switch --quiet --detach origin/main 2>/dev/null; return 0; fi
   local prs pr head marker out why solo batch=() shead rc base draft labels body
   prs="$(gh_cmd pr list -R "$REPO" --label queue --state open --json number --jq '.[].number' | sort -n | head -n "$QUEUE_MAX")"
@@ -2371,18 +2552,42 @@ $(printf '%s\n' "$out" | tail -n 25)
   return 0
 }
 
-queue_enqueue() { # PR=SHA...  — the SHA is the head the review read; a later push is not reviewed
-  local arg pr want head
-  for arg in "$@"; do
+## `--promotion "<sentence>."` after N=SHA pre-states that PR's reading of the seed delta a RESEED OWED
+## gate on it would owe (#2103); it is checked as --accept-promotion checks its sentence, before anything
+## is written.
+queue_enqueue() { # PR=SHA [--promotion SENTENCE] ...  — the SHA is the head the review read
+  local arg pr want head i n=0 by pairs=() sents=()
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --promotion ]; then
+      [ "$n" -gt 0 ] && [ -z "${sents[n - 1]}" ] && [ $# -ge 2 ] || die "use --enqueue N=SHA --promotion \"<one sentence>.\""
+      queue_delta_sentence_ok "$2" ||
+        die "pre-state the normalized seed delta in ONE sentence, one line ending with a period (AGENTS.md, Reproducibility)"
+      sents[n - 1]="$2"; shift 2; continue
+    fi
+    pairs[n]="$1"; sents[n]=""; n=$((n + 1)); shift
+  done
+  for arg in "${pairs[@]}"; do
     pr="${arg%%=*}"; want="${arg#*=}"
     case "$pr" in ''|0*|*[!0-9]*) die "use --enqueue N=<reviewed 40-hex sha>, got '$arg'" ;; esac
     case "$want" in ''|*[!0-9a-f]*) die "use --enqueue N=<reviewed 40-hex sha>, got '$arg'" ;; esac
     [ "${#want}" = 40 ] || die "use the full 40-hex sha of the reviewed head, got '$want'"
+  done
+  for i in "${!pairs[@]}"; do
+    arg="${pairs[i]}"; pr="${arg%%=*}"; want="${arg#*=}"
     head="$(pr_field "$pr" headRefOid .headRefOid)" || die "cannot read #$pr"
     [ "$head" = "$want" ] || die "#$pr's head is $head, not the reviewed $want: review the current head"
-    gh_cmd pr comment "$pr" -R "$REPO" --body "Reviewed (alatyr-integrate §2); entering the merge queue (#1127).
+    if [ -n "${sents[i]}" ]; then
+      by="$(gh_cmd api user --jq .login 2>/dev/null)" || by=""
+      gh_cmd pr comment "$pr" -R "$REPO" --body "Reviewed (alatyr-integrate §2); entering the merge queue (#1127). The reading of the seed delta a RESEED OWED gate on this head would owe is pre-stated (#2103): a green promotion of it lands with no hold.
+
+queue-head: $head
+promotion-prestated: ${sents[i]}
+promotion-stated-by: ${by:-the enqueuing account}, $(date -u +%FT%TZ)" >/dev/null || die "could not comment on #$pr"
+    else
+      gh_cmd pr comment "$pr" -R "$REPO" --body "Reviewed (alatyr-integrate §2); entering the merge queue (#1127).
 
 queue-head: $head" >/dev/null || die "could not comment on #$pr"
+    fi
     gh_cmd pr edit "$pr" -R "$REPO" --add-label queue >/dev/null || die "could not label #$pr"
     gh_cmd pr edit "$pr" -R "$REPO" --remove-label queue-failed >/dev/null 2>&1 || true
     echo "enqueued #$pr at $head"
@@ -2414,8 +2619,9 @@ promotion-delta: $s" >/dev/null || die "could not comment on #$pr"
 queue_status() {
   local pr head marker labels
   if queue_promotion_get; then
-    printf 'promotion %s (%s -> %s) of %s on base %s, held since %s for --accept-promotion (#2074)\n' "$PM_OBJ" \
-      "$PM_OLD" "$PM_NEW" "$(prs_h $PM_PRS)" "${PM_BASE:0:12}" "$(date -u -d "@$PM_AT" +%FT%TZ 2>/dev/null || echo "at $PM_AT")"
+    printf 'promotion %s (%s -> %s) of %s on base %s, held since %s for --accept-promotion (#2074), dropped %s after (#2103)\n' "$PM_OBJ" \
+      "$PM_OLD" "$PM_NEW" "$(prs_h $PM_PRS)" "${PM_BASE:0:12}" "$(date -u -d "@$PM_AT" +%FT%TZ 2>/dev/null || echo "at $PM_AT")" \
+      "$(queue_promotion_hold_h)"
   fi
   if queue_pending_get; then
     printf 'pending follow of %s (%s), recorded %s; the next merge carries it (#2074)\n' "${PF_GATED:0:12}" \
