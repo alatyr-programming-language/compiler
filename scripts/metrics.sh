@@ -50,6 +50,8 @@
 #               green / pr / baseline / oracle-owed / reseed-owed / infra, read from the run's gate-<sha>
 #               artifact, cached per run id and classifier in target/metrics-gate/), and its cancelled
 #               runs split into superseded by a later run of the same branch and other.
+#   crit-1 cancels  the #2070 criterion-1 cancel rate (#2119): the `other` (abandoned) cancels of the
+#               gate verdicts row over all its runs; superseded ones are queue recomposition, excluded.
 #   seed        `scripts/promote.sh due` (#1129), given the open `reseed-owed` count above and the date
 #               of the last commit on origin/main that touched seed/alatyr: due on an owed issue, a live
 #               `seed` row in scripts/seed_forms.tsv, or seven days; `n/a` when it cannot tell.
@@ -142,8 +144,12 @@ x86_disagreements() { # manifest, glob-root (the directory that holds test/)
 ## (timed out, failed to start) is red `infra`, as is a red run whose verdict could not be read. A
 ## cancelled run is `superseded` when a later run of the same branch exists in the input, else `other`
 ## (cancelled by hand, or replaced under a new branch name).
+## gate_tally crit1 -> instead, the #2070 criterion-1 cancel rate over the same rows and the same split
+## (#2119, goal owner 2026-12-14): only the `other` (abandoned) cancels count against the 10 % cap; a
+## superseded one is the landing queue recomposing a stack when main advances, and a later run of the
+## same branch carries its verdict, so it is reported but excluded.
 gate_tally() {
-  awk -F'\t' '
+  awk -F'\t' -v mode="${1:-}" '
     { id[NR] = $1; br[NR] = $2; at[NR] = $3; st[NR] = $4; co[NR] = $5; cl[NR] = $6
       if (!($2 in last) || $3 > last[$2]) last[$2] = $3 }
     END {
@@ -156,6 +162,13 @@ gate_tally() {
         ok = 0; for (j = 1; j <= 5; j++) if (c == known[j]) ok = 1
         if (!ok) c = "infra"
         red++; k[c]++
+      }
+      if (mode == "crit1") {
+        if (NR == 0) { print "n/a — no gate run in the window"; exit }
+        p = 100 * oth / NR
+        printf "%d/%d = %.1f%% (abandoned/other only; %d superseded-by-same-branch excluded as queue recomposition) — %s\n",
+          oth, NR, p, sup, (oth * 10 <= NR) ? "within the 10% cap" : "OVER the 10% cap"
+        exit
       }
       printf "%d runs: green %d; red %d (pr %d, baseline %d, oracle-owed %d, reseed-owed %d, infra %d); cancelled %d (superseded by the same branch %d, other %d)",
         NR, g, red, k["pr"], k["baseline"], k["oracle-owed"], k["reseed-owed"], k["infra"], can, sup, oth
@@ -252,6 +265,24 @@ self_test() {
     "11	gate/g	2026-12-10T11:00:00Z	completed	failure	bogus" | gate_tally)"
   chk "gate verdicts: classes counted, an unread or unknown verdict and a timeout are infra, cancels split" "$got" \
     "11 runs: green 1; red 7 (pr 1, baseline 1, oracle-owed 1, reseed-owed 1, infra 3); cancelled 2 (superseded by the same branch 1, other 1); not finished 1"
+  ## #2119: the crit-1 cancel rate counts the abandoned (`other`) cancels only. The plant: three
+  ## superseded cancels of one queue branch would put the raw rate at 4/10 = 40 %; excluded, it is 1/10.
+  crit1_rows() { # N-other-cancels: a queue branch cancelled 3x then green, N abandoned branches, greens to 10
+    local i r=0
+    for i in 1 2 3; do r=$((r + 1)); printf '%s\tgate/q\t2026-12-10T0%s:00:00Z\tcompleted\tcancelled\t\n' "$r" "$i"; done
+    r=$((r + 1)); printf '%s\tgate/q\t2026-12-10T04:00:00Z\tcompleted\tsuccess\tgreen\n' "$r"
+    for i in $(seq 1 "$1"); do r=$((r + 1)); printf '%s\tgate/x%s\t2026-12-10T05:00:00Z\tcompleted\tcancelled\t\n' "$r" "$i"; done
+    while [ "$r" -lt 10 ]; do r=$((r + 1)); printf '%s\tgate/g%s\t2026-12-10T06:00:00Z\tcompleted\tsuccess\tgreen\n' "$r" "$r"; done; }
+  got="$(crit1_rows 1 | gate_tally crit1)"
+  chk "crit1 plant: superseded cancels are excluded (raw 4/10 would be over the cap)" "$got" \
+    "1/10 = 10.0% (abandoned/other only; 3 superseded-by-same-branch excluded as queue recomposition) — within the 10% cap"
+  got="$(crit1_rows 2 | gate_tally crit1)"
+  chk "crit1 plant: abandoned cancels alone over 10% are OVER the cap" "$got" \
+    "2/10 = 20.0% (abandoned/other only; 3 superseded-by-same-branch excluded as queue recomposition) — OVER the 10% cap"
+  got="$(crit1_rows 1 | gate_tally)"
+  chk "crit1: the full breakdown still reports both buckets" "$got" \
+    "10 runs: green 6; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 4 (superseded by the same branch 3, other 1)"
+  got="$(printf '' | gate_tally crit1)"; chk "crit1: no run is n/a, not zero" "$got" "n/a — no gate run in the window"
   ## #2070: the follow-commit counter
   got="$(printf '%s\n' 'chore(gates): baselines follow the landing of #2022' \
     'chore(gates): xbackend baseline follows the landing of #1999' 'chore(gates): IR coverage floors follow the landing of #1' \
@@ -498,6 +529,7 @@ if gh run list -R "$REPO" --workflow gate.yml -L "$GATE_RUN_LIMIT" \
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$br" "$at" "$st" "$co" "$cls"
     done > "$W/gate_runs.tsv"
   verdicts_line="$(gate_tally < "$W/gate_runs.tsv")"
+  crit1_cancel_line="$(gate_tally crit1 < "$W/gate_runs.tsv")"
   runs_n="$(wc -l < "$W/gate_runs.tsv" | tr -d ' ')"
   if [ "$pr_n" -gt 0 ]; then
     per_landing_line="$(awk -v r="$runs_n" -v p="$pr_n" 'BEGIN { printf "%.1f (%d gate.yml runs created in the window / %d PRs merged)", r / p, r, p }')"
@@ -506,6 +538,7 @@ if gh run list -R "$REPO" --workflow gate.yml -L "$GATE_RUN_LIMIT" \
   fi
 else
   verdicts_line="n/a — gh run list failed"
+  crit1_cancel_line="n/a — gh run list failed"
   per_landing_line="n/a — gh run list failed"
 fi
 
@@ -587,6 +620,7 @@ cat <<EOF
 | full-gate wall time, hosted | $gate_line |
 | full-gate wall time, omen | n/a — omen runs are not recorded anywhere this script can read |
 | gate verdicts, hosted (gate.yml, window) | $verdicts_line |
+| cancelled for criterion 1, hosted (≤ 10 %) | $crit1_cancel_line |
 | gate verdicts, omen queue | n/a — omen runs are not recorded anywhere this script can read |
 | gate runs per landing | $per_landing_line |
 | pre-gate wall time (omen) | $pre_gate_line |
