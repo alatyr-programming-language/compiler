@@ -94,6 +94,20 @@ queue_wait() {
     }'
 }
 
+## pre_gate_wait: one pre-gate wall time in seconds per line on stdin -> one line: the median and the
+## longest in minutes, over how many runs, and how many answered over 10 min (#2070 criterion 2:
+## pre-gate ≤10 min). awk, for the same reason as median_hours. Empty input -> n/a.
+pre_gate_wait() {
+  awk '
+    { n++; v[n] = $1 + 0; if ($1 + 0 > 600) over++; if ($1 + 0 > mx) mx = $1 + 0 }
+    END {
+      if (n == 0) { print "n/a — no pre-gate run recorded in the window"; exit }
+      for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }
+      m = (n % 2 == 1) ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2
+      printf "median %.1f min, longest %.1f min over %d runs; %d over 10 min\n", m / 60, mx / 60, n, over + 0
+    }'
+}
+
 ## x86_disagreements MANIFEST TESTDIR-PREFIX -> one line per declaring fixture:
 ##   verdict <TAB> path <TAB> declared <TAB> observed
 ## verdict is `agree`, `DISAGREE` or `unobserved` (the fixture has no x86_64 row). `declared` is the
@@ -166,6 +180,35 @@ gate_log_class() {
 
 ## follow_count: first-parent subjects on stdin -> how many are a published baselines follow (#2070).
 follow_count() { grep -c -E '^chore\(gates\): (baselines|IR coverage floors|IR src baseline|xbackend baseline) follows? ' || true; }
+
+## composition_verdict DEV PIN FP MISSING -> the crit-5 (#2070) line; pure, the self-test drives it.
+## DEV: the committed deviation-row count; PIN: SPEC_REVISION or empty; FP: the sped-up parts' self-test
+## check count (empty = it did not pass); MISSING: the baseline files that are absent, space-separated.
+## #2070 crit 5: the full gate's composition and thresholds un-weakened, each sped-up stage self-tested.
+composition_verdict() {
+  local dev="$1" pin="$2" fp="$3" miss="$4" msg=""
+  [ -n "$pin" ] || msg="${msg} no SPEC_REVISION pin;"
+  case "$dev" in ''|*[!0-9]*) msg="${msg} deviations unreadable;" ;; *) [ "$dev" -le 2266 ] || msg="${msg} deviations $dev > 2266;" ;; esac
+  [ -n "$fp" ] || msg="${msg} the sped-up parts' self-test did not pass;"
+  [ -z "$miss" ] || msg="${msg} missing baselines:$miss;"
+  if [ -n "$msg" ]; then printf 'WEAKENED —%s\n' "$msg"; return 1; fi
+  printf 'intact — sped-up parts self-test %s checks pass, deviations %s <= 2266, pin %s on the tag, x86-legacy/targets/src baselines present\n' "$fp" "$dev" "$pin"
+}
+
+## composition_intact: gather the crit-5 values from origin/main — build-free: the committed deviations
+## count, the SPEC_REVISION pin, the presence of the ceiling/floor/src baselines, and the sped-up parts'
+## own self-test (scripts/full_parts.sh --self-test: matrix_matches_table and the aggregate over the real
+## table, each planted once, #2106/#2105) — and judge them.
+composition_intact() {
+  local dev pin fp miss="" f
+  dev="$(git show origin/main:scripts/container-matrix.deviations.tsv 2>/dev/null | grep -vc '^#')"
+  pin="$(git show origin/main:src/spec_revision.al 2>/dev/null | sed -n 's/.*SPEC_REVISION *:= *"\([0-9][0-9.]*\)".*/\1/p' | head -1)"
+  fp="$(bash "$ROOT/scripts/full_parts.sh" --self-test 2>&1 | sed -n 's/^full parts self-test: \([0-9]*\) checks, 0 failed$/\1/p')"
+  for f in ir_census.x86legacy.baseline ir_census.targets.baseline ir_census.src.baseline; do
+    git cat-file -e "origin/main:scripts/$f" 2>/dev/null || miss="$miss scripts/$f"
+  done
+  composition_verdict "$dev" "$pin" "$fp" "$miss"
+}
 
 self_test() {
   local d rc=0 got n=0
@@ -262,8 +305,27 @@ self_test() {
   chk "plant: a classifier that answers nothing gives no class (never cached as infra)" "$got" "rc=1"
   printf 'echo bogus\n' > "$d/bogus.sh"; got="$(gate_log_class "$d/gl-green" "$d/bogus.sh"; echo "rc=$?")"
   chk "plant: a classifier that answers no known class gives no class" "$got" "rc=1"
+  ## #2078: the pre-gate wall time
+  got="$(printf '120\n300\n900\n' | pre_gate_wait)"
+  chk "pre-gate: median and longest in minutes, the over-10-min counted" "$got" \
+    "median 5.0 min, longest 15.0 min over 3 runs; 1 over 10 min"
+  got="$(printf '60\n180\n' | pre_gate_wait)"
+  chk "pre-gate: an even count is the mean of the middle two" "$got" \
+    "median 2.0 min, longest 3.0 min over 2 runs; 0 over 10 min"
+  got="$(printf '' | pre_gate_wait)"
+  chk "pre-gate: no run is n/a, not zero" "$got" "n/a — no pre-gate run recorded in the window"
   got="$(printf '' | gate_tally)"
   chk "gate verdicts: no run counts nothing" "$got" "0 runs: green 0; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 0 (superseded by the same branch 0, other 0)"
+  ## #2070 crit 5: the composition & thresholds verdict (deviations, pin, the sped-up parts' self-test,
+  ## the ceiling/floor/src baselines). Each threshold planted loosened once; `verdict:rc` on one line.
+  cv() { local o; o="$(composition_verdict "$@")"; printf '%s:%s' "$o" "$?"; }
+  chk "crit5: all thresholds held is intact" "$(cv 31 1.15.0 40 '')" \
+    "intact — sped-up parts self-test 40 checks pass, deviations 31 <= 2266, pin 1.15.0 on the tag, x86-legacy/targets/src baselines present:0"
+  chk "crit5 plant: a loosened deviations ceiling is WEAKENED" "$(cv 3000 1.15.0 40 '')" "WEAKENED — deviations 3000 > 2266;:1"
+  chk "crit5 plant: a removed pin is WEAKENED" "$(cv 31 '' 40 '')" "WEAKENED — no SPEC_REVISION pin;:1"
+  chk "crit5 plant: a sped-up stage self-test not passing is WEAKENED" "$(cv 31 1.15.0 '' '')" "WEAKENED — the sped-up parts' self-test did not pass;:1"
+  chk "crit5 plant: a dropped ceiling baseline is WEAKENED" "$(cv 31 1.15.0 40 ' scripts/ir_census.x86legacy.baseline')" "WEAKENED — missing baselines: scripts/ir_census.x86legacy.baseline;:1"
+  chk "crit5 plant: an unreadable deviations count is WEAKENED" "$(cv x 1.15.0 40 '')" "WEAKENED — deviations unreadable;:1"
   rm -rf "$d"
   [ "$rc" = 0 ] && echo "metrics self-test: $n checks, 0 failed" || echo "metrics self-test: FAILED"
   return "$rc"
@@ -489,6 +551,23 @@ seed_rc=$?
 seed_line="${seed_line#"${seed_line%%[! ]*}"}"
 case $seed_rc in 0) seed_line="**due** — $seed_line (\`scripts/promote.sh prepare\`)" ;; 1) ;; *) seed_line="n/a — $seed_line" ;; esac
 
+## ---- pre-gate wall time (#2078) ---------------------------------------------------------------------
+## scripts/pre_gate.sh appends one row per run to `<git common dir>/alatyr-pre-gate/runs.tsv`
+## (ALATYR_PRE_GATE_STATE overrides the directory), read here by column number as that script promises:
+## field 1 the UTC date, field 4 the wall seconds, field 6 the stages that ran (`none` = a warm-up that
+## built nothing and timed nothing, not an answer). The file is written on the box that runs pre-gate
+## (omen) and is never committed; off that box, or before any run, it is absent and the row says so —
+## never a false 0. The window is the same $since_day as everything else (the date sorts as a string).
+pg_tsv="${ALATYR_PRE_GATE_STATE:-$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/alatyr-pre-gate}/runs.tsv"
+if [ -s "$pg_tsv" ]; then
+  pre_gate_line="$(awk -F'\t' -v cut="$since_day" '!/^#/ && $1 >= cut && $6 != "none" { print $4 }' "$pg_tsv" | pre_gate_wait)"
+else
+  pre_gate_line="n/a — no pre-gate runs recorded in $pg_tsv (#2078); pre_gate.sh writes it on the box it runs on (omen)"
+fi
+
+## ---- full gate composition & thresholds (#2070 crit 5) ----------------------------------------------
+composition_line="$(composition_intact)"
+
 ## ---- the block --------------------------------------------------------------------------------------
 cat <<EOF
 ### Metrics — $today (window: $DAYS days, since $week_from; origin/main $MAIN)
@@ -502,6 +581,7 @@ cat <<EOF
 | landings on main (first-parent) | $land_n commits, $merge_n of them merges |
 | PRs merged / median lead time | $pr_n / $lead_h h (opened → merged) |
 | $debt_label | $dev_line |
+| full gate composition & thresholds (crit 5) | $composition_line |
 | container matrix \`WRONG\` cells | $cm_line |
 | pilots on main | $pl_line |
 | full-gate wall time, hosted | $gate_line |
@@ -509,7 +589,7 @@ cat <<EOF
 | gate verdicts, hosted (gate.yml, window) | $verdicts_line |
 | gate verdicts, omen queue | n/a — omen runs are not recorded anywhere this script can read |
 | gate runs per landing | $per_landing_line |
-| pre-gate wall time (omen) | n/a — pre_gate.sh runs are not recorded anywhere this script can read (#2078) |
+| pre-gate wall time (omen) | $pre_gate_line |
 | queue wait, last enqueue → landed | $queue_wait_line |
 | "baselines follow" commits (first-parent) | $follow_n |
 | open \`reseed-owed\` items | $reseed_line |
