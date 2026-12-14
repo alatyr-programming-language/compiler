@@ -181,6 +181,35 @@ gate_log_class() {
 ## follow_count: first-parent subjects on stdin -> how many are a published baselines follow (#2070).
 follow_count() { grep -c -E '^chore\(gates\): (baselines|IR coverage floors|IR src baseline|xbackend baseline) follows? ' || true; }
 
+## composition_verdict DEV PIN FP MISSING -> the crit-5 (#2070) line; pure, the self-test drives it.
+## DEV: the committed deviation-row count; PIN: SPEC_REVISION or empty; FP: the sped-up parts' self-test
+## check count (empty = it did not pass); MISSING: the baseline files that are absent, space-separated.
+## #2070 crit 5: the full gate's composition and thresholds un-weakened, each sped-up stage self-tested.
+composition_verdict() {
+  local dev="$1" pin="$2" fp="$3" miss="$4" msg=""
+  [ -n "$pin" ] || msg="${msg} no SPEC_REVISION pin;"
+  case "$dev" in ''|*[!0-9]*) msg="${msg} deviations unreadable;" ;; *) [ "$dev" -le 2266 ] || msg="${msg} deviations $dev > 2266;" ;; esac
+  [ -n "$fp" ] || msg="${msg} the sped-up parts' self-test did not pass;"
+  [ -z "$miss" ] || msg="${msg} missing baselines:$miss;"
+  if [ -n "$msg" ]; then printf 'WEAKENED —%s\n' "$msg"; return 1; fi
+  printf 'intact — sped-up parts self-test %s checks pass, deviations %s <= 2266, pin %s on the tag, x86-legacy/targets/src baselines present\n' "$fp" "$dev" "$pin"
+}
+
+## composition_intact: gather the crit-5 values from origin/main — build-free: the committed deviations
+## count, the SPEC_REVISION pin, the presence of the ceiling/floor/src baselines, and the sped-up parts'
+## own self-test (scripts/full_parts.sh --self-test: matrix_matches_table and the aggregate over the real
+## table, each planted once, #2106/#2105) — and judge them.
+composition_intact() {
+  local dev pin fp miss="" f
+  dev="$(git show origin/main:scripts/container-matrix.deviations.tsv 2>/dev/null | grep -vc '^#')"
+  pin="$(git show origin/main:src/spec_revision.al 2>/dev/null | sed -n 's/.*SPEC_REVISION *:= *"\([0-9][0-9.]*\)".*/\1/p' | head -1)"
+  fp="$(bash "$ROOT/scripts/full_parts.sh" --self-test 2>&1 | sed -n 's/^full parts self-test: \([0-9]*\) checks, 0 failed$/\1/p')"
+  for f in ir_census.x86legacy.baseline ir_census.targets.baseline ir_census.src.baseline; do
+    git cat-file -e "origin/main:scripts/$f" 2>/dev/null || miss="$miss scripts/$f"
+  done
+  composition_verdict "$dev" "$pin" "$fp" "$miss"
+}
+
 self_test() {
   local d rc=0 got n=0
   mkdir -p "$ROOT/target" && d="$(mktemp -d "$ROOT/target/metrics-selftest.XXXXXX")" || return 2
@@ -287,6 +316,16 @@ self_test() {
   chk "pre-gate: no run is n/a, not zero" "$got" "n/a — no pre-gate run recorded in the window"
   got="$(printf '' | gate_tally)"
   chk "gate verdicts: no run counts nothing" "$got" "0 runs: green 0; red 0 (pr 0, baseline 0, oracle-owed 0, reseed-owed 0, infra 0); cancelled 0 (superseded by the same branch 0, other 0)"
+  ## #2070 crit 5: the composition & thresholds verdict (deviations, pin, the sped-up parts' self-test,
+  ## the ceiling/floor/src baselines). Each threshold planted loosened once; `verdict:rc` on one line.
+  cv() { local o; o="$(composition_verdict "$@")"; printf '%s:%s' "$o" "$?"; }
+  chk "crit5: all thresholds held is intact" "$(cv 31 1.15.0 40 '')" \
+    "intact — sped-up parts self-test 40 checks pass, deviations 31 <= 2266, pin 1.15.0 on the tag, x86-legacy/targets/src baselines present:0"
+  chk "crit5 plant: a loosened deviations ceiling is WEAKENED" "$(cv 3000 1.15.0 40 '')" "WEAKENED — deviations 3000 > 2266;:1"
+  chk "crit5 plant: a removed pin is WEAKENED" "$(cv 31 '' 40 '')" "WEAKENED — no SPEC_REVISION pin;:1"
+  chk "crit5 plant: a sped-up stage self-test not passing is WEAKENED" "$(cv 31 1.15.0 '' '')" "WEAKENED — the sped-up parts' self-test did not pass;:1"
+  chk "crit5 plant: a dropped ceiling baseline is WEAKENED" "$(cv 31 1.15.0 40 ' scripts/ir_census.x86legacy.baseline')" "WEAKENED — missing baselines: scripts/ir_census.x86legacy.baseline;:1"
+  chk "crit5 plant: an unreadable deviations count is WEAKENED" "$(cv x 1.15.0 40 '')" "WEAKENED — deviations unreadable;:1"
   rm -rf "$d"
   [ "$rc" = 0 ] && echo "metrics self-test: $n checks, 0 failed" || echo "metrics self-test: FAILED"
   return "$rc"
@@ -526,6 +565,9 @@ else
   pre_gate_line="n/a — no pre-gate runs recorded in $pg_tsv (#2078); pre_gate.sh writes it on the box it runs on (omen)"
 fi
 
+## ---- full gate composition & thresholds (#2070 crit 5) ----------------------------------------------
+composition_line="$(composition_intact)"
+
 ## ---- the block --------------------------------------------------------------------------------------
 cat <<EOF
 ### Metrics — $today (window: $DAYS days, since $week_from; origin/main $MAIN)
@@ -539,6 +581,7 @@ cat <<EOF
 | landings on main (first-parent) | $land_n commits, $merge_n of them merges |
 | PRs merged / median lead time | $pr_n / $lead_h h (opened → merged) |
 | $debt_label | $dev_line |
+| full gate composition & thresholds (crit 5) | $composition_line |
 | container matrix \`WRONG\` cells | $cm_line |
 | pilots on main | $pl_line |
 | full-gate wall time, hosted | $gate_line |
