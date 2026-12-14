@@ -49,6 +49,105 @@
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT" || exit 1
 . "$ROOT/scripts/sweep_common.sh"
+. "$ROOT/scripts/shared_build.sh"
+
+## sweeps_cc_is_shared CC DIR -> 0 when CC is byte for byte the Stage1 the build job recorded in DIR;
+## otherwise says why on stdout and returns 1
+sweeps_cc_is_shared() {
+  local want got
+  want="$(awk 'NR == 1 { print $1 }' "$2/alatyr.sha256" 2>/dev/null)"; got="$(full_sha256 "$1")"
+  [ -n "$want" ] && [ "$got" = "$want" ] && return 0
+  echo "FAIL: sweeps: the compiler under test $1 hashes to '$got'; the build job's checked Stage1 is '$want'"
+  echo "  (a swapped, rebuilt or corrupted binary; progen and the container matrix would measure it too)"
+  return 1
+}
+## sweeps_take_shared ROOT DIR -> 0 with SWEEP_CC set to ROOT/target/debug/alatyr when DIR is the build
+## job's checked Stage1 of HEAD (scripts/shared_build.sh) and that binary is the one installed there;
+## installs it when nothing is. Otherwise says why on stdout and returns 1. Never builds from the seed.
+sweeps_take_shared() {
+  local root="$1" d="$2" why cc="$1/target/debug/alatyr"
+  why="$(full_shared_build_bad "$d" "$(git -C "$root" rev-parse HEAD 2>/dev/null)")"
+  if [ -n "$why" ]; then
+    echo "FAIL: sweeps: ALATYR_FULL_SHARED_BUILD is not a usable shared build: $why"
+    return 1
+  fi
+  if [ ! -e "$cc" ]; then
+    mkdir -p "$root/target/debug" && cp "$d/alatyr" "$cc" && chmod 755 "$cc" ||
+      { echo "FAIL: sweeps: could not install the shared Stage1 as $cc"; return 1; }
+  fi
+  sweeps_cc_is_shared "$cc" "$d" || return 1
+  [ -x "$cc" ] || { echo "FAIL: sweeps: $cc is the checked Stage1 but not executable"; return 1; }
+  SWEEP_CC="$cc"
+  echo "sweeps: compiler under test is the build job's checked Stage1, sha256 $(full_sha256 "$cc") (ALATYR_FULL_SHARED_BUILD, no seed rebuild)"
+  return 0
+}
+
+## The planted-defect self-test (#2117, epic #2070 criterion 5): this very script, copied into a scratch
+## tree whose seed build and three sweeps are stubs that log what they ran on. Unset or empty, the
+## seed builds and all three sweeps run on its binary; given the shared build, all three run on the
+## checked Stage1 and the seed never builds; a swapped, corrupted or foreign binary is refused before
+## any sweep, and one clobbered during the sweeps is refused after them.
+sweeps_self_test() {
+  local t rc=0 n=0 out src="$ROOT/scripts" want
+  t="$(mktemp -d)" || return 1
+  ck() { n=$((n + 1)); [ "$2" = "$3" ] || { echo "FAIL sweeps self-test: $1: got [$2], want [$3]" >&2; rc=1; }; }
+  mkdir -p "$t/w/scripts" "$t/s"
+  cp "$src/sweeps.sh" "$src/shared_build.sh" "$t/w/scripts/"
+  cat > "$t/w/scripts/sweep_common.sh" <<'EOF'
+sweep_build_compiler() { echo seed-build >> "$1/target/events"; mkdir -p "$1/target/debug"; printf 'rebuilt\n' > "$1/target/debug/alatyr"; chmod 755 "$1/target/debug/alatyr"; }
+sweep_select_compiler() { SWEEP_CC="$1/target/debug/alatyr"; }
+EOF
+  for s in a64 rv64 wasm; do
+    cat > "$t/w/scripts/${s}_sweep.sh" <<EOF
+r="\$(cd "\$(dirname "\$0")/.." && pwd)"
+echo "$s \$(cat "\$ALATYR_SWEEP_CC")" >> "\$r/target/events"
+[ ! -e "\$r/target/clobber" ] || printf 'clobbered\n' > "\$r/target/debug/alatyr"
+echo "${s}_sweep: compiler \$ALATYR_SWEEP_CC"
+echo "*** ${s}_sweep: no silent miscompiles ***"
+EOF
+  done
+  git -C "$t/w" init -q && git -C "$t/w" add -A &&
+    git -C "$t/w" -c user.name=t -c user.email=t@t commit -qm t || { rm -rf "$t"; return 1; }
+  ## shared DIR as the build job writes it, of the scratch HEAD; target/debug/alatyr as full.sh installs it
+  good() { rm -rf "$t/s" "$t/w/target"; mkdir -p "$t/s" "$t/w/target/debug"; printf 'checked\n' > "$t/s/alatyr"
+    full_sha256 "$t/s/alatyr" > "$t/s/alatyr.sha256"; git -C "$t/w" rev-parse HEAD > "$t/s/object"
+    echo 0 > "$t/s/self-test.rc"; cp "$t/s/alatyr" "$t/w/target/debug/alatyr"; chmod 755 "$t/w/target/debug/alatyr"; }
+  run() { out="$(bash "$t/w/scripts/sweeps.sh" --force 2>&1 < /dev/null; echo "rc=$?")"; }
+  ev() { cat "$t/w/target/events" 2>/dev/null | tr '\n' ',' ; }
+  status() { printf '%s\n' "$out" | grep -oE '^sweeps: STATUS=[A-Z]+|^rc=[0-9]+' | tr '\n' ' '; }
+
+  good; run_unset() { out="$(env -u ALATYR_FULL_SHARED_BUILD bash "$t/w/scripts/sweeps.sh" --force 2>&1 < /dev/null; echo "rc=$?")"; }
+  run_unset; ck "control: unset, the seed builds and all three sweeps run on its binary" "$(ev)|$(status)" \
+    "seed-build,a64 rebuilt,rv64 rebuilt,wasm rebuilt,|sweeps: STATUS=RAN rc=0 "
+  good; ALATYR_FULL_SHARED_BUILD= run; ck "control: empty (full.sh took no shared build) is unset" "$(ev)|$(status)" \
+    "seed-build,a64 rebuilt,rv64 rebuilt,wasm rebuilt,|sweeps: STATUS=RAN rc=0 "
+  good; ALATYR_FULL_SHARED_BUILD="$t/s" run; ck "control: shared, all three sweeps run on the checked Stage1, no seed build" \
+    "$(ev)|$(status)" "a64 checked,rv64 checked,wasm checked,|sweeps: STATUS=RAN rc=0 "
+  ck "control: shared, the binary left for progen and the container matrix is the checked Stage1" \
+    "$(cat "$t/w/target/debug/alatyr")" "checked"
+  good; rm "$t/w/target/debug/alatyr"; ALATYR_FULL_SHARED_BUILD="$t/s" run
+  ck "control: shared, nothing installed: the checked Stage1 is installed, not rebuilt" "$(ev)|$(status)" \
+    "a64 checked,rv64 checked,wasm checked,|sweeps: STATUS=RAN rc=0 "
+  good; printf 'rebuilt\n' > "$t/w/target/debug/alatyr"; ALATYR_FULL_SHARED_BUILD="$t/s" run
+  ck "plant: a swapped compiler under test is refused before any sweep" "$(ev)|$(status)" "|sweeps: STATUS=REGRESSION rc=1 "
+  want="$(full_sha256 "$t/s/alatyr")"
+  ck "plant: the refusal names the checked Stage1's hash" "$(printf '%s\n' "$out" | grep -c "checked Stage1 is '$want'")" 1
+  good; printf 'x' >> "$t/w/target/debug/alatyr"; ALATYR_FULL_SHARED_BUILD="$t/s" run
+  ck "plant: a corrupted compiler under test is refused before any sweep" "$(ev)|$(status)" "|sweeps: STATUS=REGRESSION rc=1 "
+  good; printf 'x' >> "$t/s/alatyr"; ALATYR_FULL_SHARED_BUILD="$t/s" run
+  ck "plant: a shared Stage1 that is not the recorded one is refused" "$(ev)|$(status)" "|sweeps: STATUS=REGRESSION rc=1 "
+  good; echo fedcba98 > "$t/s/object"; ALATYR_FULL_SHARED_BUILD="$t/s" run
+  ck "plant: a shared build of another object is refused" "$(ev)|$(status)" "|sweeps: STATUS=REGRESSION rc=1 "
+  good; ALATYR_FULL_SHARED_BUILD="$t/missing" run
+  ck "plant: a missing shared build is refused, not rebuilt" "$(ev)|$(status)" "|sweeps: STATUS=REGRESSION rc=1 "
+  good; touch "$t/w/target/clobber"; ALATYR_FULL_SHARED_BUILD="$t/s" run
+  ck "plant: a compiler under test clobbered during the sweeps is refused after them" "$(ev)|$(status)" \
+    "a64 checked,rv64 clobbered,wasm clobbered,|sweeps: STATUS=REGRESSION rc=1 "
+  rm -rf "$t"
+  [ "$rc" = 0 ] && echo "ok   sweeps self-test: the sweeps run on the build job's checked Stage1 or the seed's, never on another binary ($n checks, #2117)"
+  return "$rc"
+}
+if [ "${1:-}" = "--self-test" ]; then sweeps_self_test; exit $?; fi
 
 FORCE=0
 if [ "${1:-}" = "--force" ]; then FORCE=1; shift; fi
@@ -148,6 +247,19 @@ echo "sweeps: RUNNING ($reason)"
 ## did that same build three times, each on top of the previous sweep's artifacts. The state the three
 ## sweeps share is now explicit, built once, and verified once — here, where a failure can be reported
 ## properly instead of surfacing as a bare `FAIL: seed build` from whichever sweep hit it.
+##
+## In a gate part (#2117) `full.sh` passes ALATYR_FULL_SHARED_BUILD, non-empty only when it took the
+## build job's checked Stage1 and installed it as target/debug/alatyr. The sweeps then run on that
+## binary instead of rebuilding it from the seed (~741 s on the runner), and so do progen and the
+## container matrix after them, which read target/debug/alatyr. A compiler under test that is not
+## byte for byte the checked Stage1 is refused, before any sweep and again after the last one.
+if [ -n "${ALATYR_FULL_SHARED_BUILD:-}" ]; then
+  if ! sweeps_take_shared "$ROOT" "$ALATYR_FULL_SHARED_BUILD"; then
+    echo "sweeps: STATUS=REGRESSION"
+    echo "*** sweeps: REGRESSION (the compiler under test is not the build job's checked Stage1 — see above) ***"
+    exit 1
+  fi
+else
 if ! sweep_build_compiler "$ROOT" sweeps; then
   echo "sweeps: STATUS=REGRESSION"
   echo "*** sweeps: REGRESSION (could not build the compiler under test — see the diagnosis above) ***"
@@ -157,6 +269,7 @@ if ! sweep_select_compiler "$ROOT"; then
   echo "sweeps: STATUS=REGRESSION"
   echo "*** sweeps: REGRESSION (seed created no usable compiler-under-test) ***"
   exit 1
+fi
 fi
 export ALATYR_SWEEP_CC="$SWEEP_CC"
 echo "sweeps: compiler under test = $ALATYR_SWEEP_CC ($(wc -c < "$ALATYR_SWEEP_CC") bytes)"
@@ -190,6 +303,10 @@ run_sweep() {
 echo "=== a64_sweep ===";  run_sweep scripts/a64_sweep.sh  a64  || { fail=1; failed="$failed a64"; }
 echo "=== rv64_sweep ==="; run_sweep scripts/rv64_sweep.sh rv64 || { fail=1; failed="$failed rv64"; }
 echo "=== wasm_sweep ==="; run_sweep scripts/wasm_sweep.sh wasm || { fail=1; failed="$failed wasm"; }
+## progen and the container matrix run on target/debug/alatyr next: it must still be the checked Stage1
+if [ -n "${ALATYR_FULL_SHARED_BUILD:-}" ] && ! sweeps_cc_is_shared "$SWEEP_CC" "$ALATYR_FULL_SHARED_BUILD"; then
+  fail=1; failed="$failed shared-stage1"
+fi
 
 if [ "$fail" = 0 ]; then
   echo "sweeps: STATUS=RAN"

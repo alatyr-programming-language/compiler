@@ -439,21 +439,8 @@ full_part_verdict() {
 full_part_has() {
   [ -n "$FULL_PART" ] && printf '%s\n' "$FULL_PART_TABLE" | awk -v p="$FULL_PART" -v s="$1" '$1 == p && $2 == s { f = 1 } END { exit !f }'
 }
-full_sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null; } | awk 'NR == 1 { print $1 }'; }
-## full_shared_build_bad DIR OBJECT -> stdout: why DIR is not a usable shared build of OBJECT; nothing
-## when it is one (the self-test passed there, and the binary is the one the build job recorded)
-full_shared_build_bad() {
-  local d="$1" obj="$2" want got
-  [ -d "$d" ] || { echo "no shared build directory '$d'"; return 0; }
-  got="$(cat "$d/object" 2>/dev/null)"
-  [ -n "$obj" ] && [ "$got" = "$obj" ] || { echo "the shared build is of object '$got', this part gates '$obj'"; return 0; }
-  got="$(cat "$d/self-test.rc" 2>/dev/null)"
-  [ "$got" = 0 ] || { echo "the build job's full gate self-test did not pass (self-test.rc='$got')"; return 0; }
-  [ -s "$d/alatyr" ] || { echo "the shared build holds no Stage1 binary ($d/alatyr)"; return 0; }
-  want="$(awk 'NR == 1 { print $1 }' "$d/alatyr.sha256" 2>/dev/null)"; got="$(full_sha256 "$d/alatyr")"
-  [ -n "$want" ] && [ "$want" = "$got" ] || echo "the shared Stage1 hashes to '$got', the build job recorded '$want'"
-  return 0
-}
+## full_sha256 and full_shared_build_bad live in scripts/shared_build.sh, which sweeps.sh sources too (#2117)
+. "$ROOT/scripts/shared_build.sh"
 ## full_e2e_took_shared E2E_LOG SNAPSHOT SHARED -> 0 when E2E measured the shared Stage1: it did not
 ## rebuild (e2e.sh prints `=== building Stage1` when it does) and its snapshot is that binary, byte for byte
 full_e2e_took_shared() {
@@ -618,6 +605,7 @@ if [ "${1:-}" = "--self-test" ]; then
   _full_stage_summary_self_test || exit 1
   _full_reseed_owed_self_test || exit 1
   _full_shared_build_self_test || exit 1
+  bash "$ROOT/scripts/sweeps.sh" --self-test || exit 1
   _full_e2e_shards_self_test || exit 1
   _full_x86_legacy_self_test || exit 1
   _full_part_marks_self_test || exit 1
@@ -1650,7 +1638,10 @@ fi
 fi
 if full_part_runs sweeps; then
 echo "### SWEEPS (conditional) ###"
-bash scripts/sweeps.sh "${SWEEP_ARGS[@]}" 2>&1 | tee "$LOGDIR/full_sweeps.log"
+# Given the build job's Stage1, sweeps.sh runs on it instead of rebuilding it from the seed, and refuses
+# a target/debug/alatyr that is not it, so progen and the container matrix below measure the checked
+# binary too (#2117). Empty (serial gate, or no shared build) means what it always did: the seed builds.
+ALATYR_FULL_SHARED_BUILD="$SHARED_BUILD" bash scripts/sweeps.sh "${SWEEP_ARGS[@]}" 2>&1 | tee "$LOGDIR/full_sweeps.log"
 [ "${PIPESTATUS[0]}" = 0 ] || fail=1
 sw_status="$(grep -oE '^sweeps: STATUS=[A-Z]+' "$LOGDIR/full_sweeps.log" | tail -1 | cut -d= -f2)"
 if [ -z "$sw_status" ]; then
