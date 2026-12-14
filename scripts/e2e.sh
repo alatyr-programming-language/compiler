@@ -122,18 +122,21 @@ if [ -n "$SHARD" ]; then
   case "$SHARD_K$SHARD_N" in *[!0-9]*) echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1 ;; esac
   [ "$SHARD_K" -le "$SHARD_N" ] || { echo "FAIL: ALATYR_E2E_SHARD must be <k>/<n> with 1 <= k <= n, got '$SHARD'"; exit 1; }
 fi
-## The rows that each take a shard alone (#2073): the j-th line takes shard j. On omen's cost file
-## (target/e2e_cost.tsv) env_size_test and osplit were 3120 of the suite's 4809 row-seconds:
-## `ext_test env_size_test` ran 8 concurrent self-builds (1852 s; 34-43 min on a gate runner), so it is
-## two rows of 4 (`half-a`, `half-b`), and `ext_test osplit_arena_mode_test` checks a whole package in
-## one process (1268 s; 688 s alone). Beside other rows any of them would make its shard the slowest.
+## The rows that each take a shard alone (#2073, #2110): the j-th line takes shard j. On omen's cost
+## file (target/e2e_cost.tsv) env_size_test and osplit were 3120 of the suite's 4809 row-seconds:
+## `ext_test env_size_test` ran 8 concurrent self-builds (1852 s; 34-43 min on a gate runner). As two
+## rows of 4 its shards took 870-1975 s on gate runs 48818961907..49158862041 while osplit's took
+## 390-740 s and all the rest 120-250 s, so it is four rows of 2 (`part-1-of-4`..`part-4-of-4`), each
+## alone. `ext_test osplit_arena_mode_test` (one process, 688 s alone on omen) is not on this list: it
+## shares the last shard with every other row, whose 4 workers finish those in about the time it runs.
 ## Every other row goes round-robin over the remaining shards. With n no larger than this list, the list
 ## is ignored and every row goes round-robin over all n. Which shard a row runs in decides only where it
 ## runs: the e2e part checks that the n shards ran every row of the table exactly once, whatever this
 ## list says. One row per line, as spelled in the table (a recorded row's trailing space is dropped).
-E2E_SHARD_ALONE='ext_test env_size_test half-a
-ext_test env_size_test half-b
-ext_test osplit_arena_mode_test'
+E2E_SHARD_ALONE='ext_test env_size_test part-1-of-4
+ext_test env_size_test part-2-of-4
+ext_test env_size_test part-3-of-4
+ext_test env_size_test part-4-of-4'
 E2E_SHARD_ALONE_N=0
 while IFS= read -r _e2e_alone; do [ -n "$_e2e_alone" ] && E2E_SHARD_ALONE_N=$((E2E_SHARD_ALONE_N + 1)); done <<< "$E2E_SHARD_ALONE"
 ## _e2e_shard_of INDEX ROW N -> E2E_SHARD_OF: the shard (1..N) that runs table row INDEX (no subshell:
@@ -9228,11 +9231,13 @@ ext_test package_cli_test
 ## failed EFAULT. The compiler then reported "the assembler rejected the emitted assembly" although `as`
 ## had never run, which is why a driver defect read as a codegen regression for weeks. This also locks the
 ## split diagnostics: could-not-run (19) / rejected-the-input (13) / not-on-PATH (11).
-## Two rows, one script (#2073): its eight self-builds took 34-43 min as one row on a four-core runner.
-## `half-a` runs every other check and self-builds 1-4, `half-b` self-builds 5-8; E2E_SHARD_ALONE puts
-## them in different shards.
-ext_test env_size_test half-a
-ext_test env_size_test half-b
+## Four rows, one script (#2073, #2110): its eight self-builds took 34-43 min as one row on a four-core
+## runner, and four at once still 870-1975 s. `part-1-of-4` runs every other check and self-builds 1-2,
+## `part-K-of-4` self-builds 2K-1 and 2K; E2E_SHARD_ALONE puts each in a shard of its own.
+ext_test env_size_test part-1-of-4
+ext_test env_size_test part-2-of-4
+ext_test env_size_test part-3-of-4
+ext_test env_size_test part-4-of-4
 ## Issue #344: keep the inferred `ptr(u8)` pointee-width boundary fixture private so the
 ## regression exercises the generated 483/484-byte source-recovery boundary without adding corpus
 ## oracle rows. The script also asserts the emitted x86 load width.

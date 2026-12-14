@@ -16,7 +16,7 @@
 #   1. a LARGE BUT LEGAL environment builds successfully (no truncation at a 64 KiB cliff), and
 #   2. no failure of the spawn path is ever reported as "the assembler rejected the assembly".
 #
-# Run standalone:  nix develop -c bash scripts/env_size_test.sh [all|half-a|half-b]
+# Run standalone:  nix develop -c bash scripts/env_size_test.sh [all|part-K-of-N]
 # `ALATYR` overrides the compiler under test (default: `target/alatyr`, the just-built Stage1).
 # The FROZEN SEED no longer carries the defect — the 2026-08-19/20 promote carried the envp fix into
 # the bootstrap binary itself (see the 2026-08-19/20 entries in `seed/HISTORY.md`; without the fix every
@@ -33,38 +33,51 @@
 # cannot report about itself. (`scripts/e2e.sh` replays these lines verbatim and counts them into
 # its own `assertions=`, so the count is also visible from outside.)
 #
-# ## HALVES (#2073)
+# ## PARTS (#2073, #2110)
 #
 # The repeated self-builds (check 3) are most of this script's time: eight concurrent self-builds on a
-# four-core gate runner took 34-43 minutes, the longest e2e shard. So e2e runs it as two rows,
-# `ext_test env_size_test half-a` and `ext_test env_size_test half-b`, which its shards place apart.
-# `half-a` runs checks 1, 2 and 4 and the first half of the self-builds; `half-b` runs the second half
-# of the self-builds alone. Together they run every build and every assertion of `all` (the default):
-# check 3's one verdict becomes one per half, over its own reps (`env_size_reps_of`, self-tested below
-# to partition 1..ALATYR_ENV_REPS).
+# four-core gate runner took 34-43 minutes, and four (two halves) still 870-1975 s, the longest e2e
+# shards. So e2e runs it as four rows, `ext_test env_size_test part-1-of-4` to `part-4-of-4`, which
+# its shards place apart. `part-K-of-N` runs the K-th of N contiguous, near-equal slices of the
+# self-build reps; part 1 also runs checks 1, 2 and 4. Together the N parts run every build and every
+# assertion of `all` (the default): check 3's one verdict becomes one per part, over its own reps
+# (`env_size_reps_of`, self-tested below to partition 1..ALATYR_ENV_REPS).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CC="${ALATYR:-$ROOT/target/alatyr}"
-HALF="${1:-all}"
-case "$HALF" in
-  all) EXPECT_ASSERTIONS=11 ;;
-  half-a) EXPECT_ASSERTIONS=11 ;;
-  half-b) EXPECT_ASSERTIONS=1 ;;
-  *) echo "FAIL env_size: unknown half '$HALF' (all, half-a or half-b)"; exit 1 ;;
-esac
-
-## env_size_reps_of HALF REPS -> stdout: the rep numbers HALF runs, one per line. `half-a` takes the
-## first ceil(REPS/2), `half-b` the rest, `all` every one; anything else answers 1.
-env_size_reps_of() {
-  local a=$(( ($2 + 1) / 2 ))
+## env_size_part_k PART -> stdout: K of `part-K-of-N` (1 <= K <= N, plain decimals), or `all`;
+## anything else answers 1.
+env_size_part_k() {
+  local k n
   case "$1" in
-    all) [ "$2" -lt 1 ] || seq 1 "$2" ;;
-    half-a) [ "$a" -lt 1 ] || seq 1 "$a" ;;
-    half-b) [ "$2" -le "$a" ] || seq $((a + 1)) "$2" ;;
+    all) echo all; return 0 ;;
+    part-[1-9]*-of-[1-9]*) k="${1#part-}"; n="${k#*-of-}"; k="${k%%-of-*}" ;;
     *) return 1 ;;
   esac
+  case "$k$n" in *[!0-9]*) return 1 ;; esac
+  [ "$k" -le "$n" ] || return 1
+  echo "$k"
 }
+## env_size_reps_of PART REPS -> stdout: the rep numbers PART runs, one per line. `part-K-of-N` takes
+## rep i exactly when K = 1 + (i-1)*N/REPS (integer division): N contiguous slices whose sizes differ
+## by at most one, in order. `all` takes every rep; anything else answers 1.
+env_size_reps_of() {
+  local k n i
+  k="$(env_size_part_k "$1")" || return 1
+  if [ "$k" = all ]; then [ "$2" -lt 1 ] || seq 1 "$2"; return 0; fi
+  n="${1##*-of-}"
+  for ((i = 1; i <= $2; i++)); do
+    [ $(( 1 + (i - 1) * n / $2 )) = "$k" ] && echo "$i"
+  done
+  return 0
+}
+PART="${1:-all}"
+case "$(env_size_part_k "$PART")" in
+  all|1) EXPECT_ASSERTIONS=11 ;;
+  [1-9]*) EXPECT_ASSERTIONS=1 ;;
+  *) echo "FAIL env_size: unknown part '$PART' (all, or part-K-of-N with 1 <= K <= N)"; exit 1 ;;
+esac
 
 if [ ! -x "$CC" ]; then
   echo "FAIL env_size: compiler not found at $CC" >&2
@@ -112,7 +125,7 @@ env_size_verdict() { # checks-run failures-seen expected
 # in a SUBSHELL, and records what it found in files — a bash arithmetic error or a `set -u` unbound
 # variable inside a driven function unwinds to top level and ENDS THE SCRIPT, so a diagnostic
 # written for that case can never print. The completion marker below is what notices instead.
-ENV_SIZE_SELFTEST_EXPECTED=20
+ENV_SIZE_SELFTEST_EXPECTED=27
 env_size_selftest() {
   local st="$WORK/selftest" bad="" k=0 out
   rm -rf "$st"; mkdir -p "$st"
@@ -152,18 +165,24 @@ env_size_selftest() {
   # 2d …and one that ran MORE than it owes is red too: the count is an identity, not a floor.
   out="$(env_size_verdict 12 0 11 2>&1)"; [ $? = 1 ]; _ck $? verdict-passed-a-run-with-an-unexpected-extra-check
 
-  # ---- 3 · `env_size_reps_of`: the halves partition the reps (#2073). ------------------------
-  # For 8, 7 and 1 reps, half-a then half-b is exactly `all`, in order, each rep once; and a half
-  # that lost its reps (a planted empty half-b for 8) is caught by the same comparison.
-  local r ab
-  for r in 8 7 1; do
-    ab="$(env_size_reps_of half-a "$r"; env_size_reps_of half-b "$r")"
-    [ "$ab" = "$(seq 1 "$r")" ] && [ "$(env_size_reps_of all "$r")" = "$(seq 1 "$r")" ]
-    _ck $? "reps-halves-do-not-partition-$r($(printf '%s' "$ab" | tr '\n' ,))"
+  # ---- 3 · `env_size_reps_of`: the parts partition the reps (#2073, #2110). ------------------
+  # For 2 and 4 parts of 8, 7 and 1 reps, parts 1..N in order are exactly `all`, each rep once; and
+  # a part that lost its reps (a planted missing part 4 of 4 for 8) is caught by the same comparison.
+  local r n p ab
+  for n in 2 4; do
+    for r in 8 7 1; do
+      ab="$(for ((p = 1; p <= n; p++)); do env_size_reps_of "part-$p-of-$n" "$r"; done)"
+      [ "$ab" = "$(seq 1 "$r")" ] && [ "$(env_size_reps_of all "$r")" = "$(seq 1 "$r")" ]
+      _ck $? "reps-$n-parts-do-not-partition-$r($(printf '%s' "$ab" | tr '\n' ,))"
+    done
   done
-  [ "$(env_size_reps_of half-a 8 | tr '\n' ,)" = "1,2,3,4," ]; _ck $? reps-half-a-of-8-is-not-1-4
-  ab="$(env_size_reps_of half-a 8)"; [ "$ab" != "$(seq 1 8)" ]; _ck $? reps-planted-lost-half-b-not-caught
-  env_size_reps_of half-c 8 > /dev/null; [ $? = 1 ]; _ck $? reps-unknown-half-answered
+  [ "$(env_size_reps_of part-1-of-4 8 | tr '\n' ,)" = "1,2," ]; _ck $? reps-part-1-of-4-of-8-is-not-1-2
+  [ "$(env_size_reps_of part-4-of-4 8 | tr '\n' ,)" = "7,8," ]; _ck $? reps-part-4-of-4-of-8-is-not-7-8
+  ab="$(for p in 1 2 3; do env_size_reps_of "part-$p-of-4" 8; done)"; [ "$ab" != "$(seq 1 8)" ]
+  _ck $? reps-planted-lost-part-4-not-caught
+  for p in part-5-of-4 part-0-of-4 part-x-of-4 half-a; do
+    env_size_reps_of "$p" 8 > /dev/null; [ $? = 1 ]; _ck $? "reps-unknown-part-$p-answered"
+  done
 
   printf '%s' "$bad" > "$st/bad"
   printf '%s' "$k"   > "$st/checks"
@@ -179,7 +198,7 @@ env_size_selftest() {
   fi
   echo "ok   env_size selftest: $k checks — pass/flunk in both directions, and the run-level"
   echo "     verdict on a clean run, a failed run, a run that lost a check and one that gained one;"
-  echo "     the two halves partition the self-build reps"
+  echo "     the parts partition the self-build reps"
   return 0
 }
 ## In a SUBSHELL, and the verdict is read from what it RECORDED, so neither an unwind to top level
@@ -297,7 +316,7 @@ check_no_false_codegen_diagnosis() {
 ##    under `$ROOT/target`. Every rep's artifact remains byte-identical to an in-place self-build.
 check_repeated_self_build() {
   local reps="${ALATYR_ENV_REPS:-8}" i rc chunk n j bad=0 lost=0 mine
-  mine="$(env_size_reps_of "$HALF" "$reps" | tr '\n' ' ')"
+  mine="$(env_size_reps_of "$PART" "$reps" | tr '\n' ' ')"
   local repdir reps_dir="$WORK/reps"
   chunk="$(head -c 4000 /dev/zero | tr '\0' 'x')"
   n=$(( ${ALATYR_ENV_PAD:-80000} / 4008 + 1 ))
@@ -331,12 +350,12 @@ check_repeated_self_build() {
   done
   local k; k="$(printf '%s' "$mine" | wc -w | tr -d ' ')"
   if [ "$k" -lt 1 ]; then
-    flunk "env_size(self): $HALF of $reps reps runs no self-build"
+    flunk "env_size(self): $PART of $reps reps runs no self-build"
   elif [ "$bad" = "0" ] && [ "$lost" = "0" ]; then
-    if [ "$HALF" = all ]; then pass "env_size(self): $reps concurrent self-builds, 0 failures"
-    else pass "env_size(self): $HALF, reps ${mine% } of $reps: $k concurrent self-builds, 0 failures"; fi
+    if [ "$PART" = all ]; then pass "env_size(self): $reps concurrent self-builds, 0 failures"
+    else pass "env_size(self): $PART, reps ${mine% } of $reps: $k concurrent self-builds, 0 failures"; fi
   else
-    flunk "env_size(self): $bad of $k self-builds ($HALF of $reps) failed, $lost reported nothing"
+    flunk "env_size(self): $bad of $k self-builds ($PART of $reps) failed, $lost reported nothing"
   fi
 }
 
@@ -393,7 +412,8 @@ X") pass "env_size(newline): a toolchain diagnostic ends in a newline" ;;
   rm -rf "$shim"
 }
 
-if [ "$HALF" != half-b ]; then
+## Checks 1, 2 and 4 run once, in `all` or in part 1.
+if [ "$EXPECT_ASSERTIONS" = 11 ]; then
   check_large_env_builds
   check_no_false_codegen_diagnosis
   check_spawn_vs_rejection

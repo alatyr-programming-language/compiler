@@ -266,7 +266,7 @@ jobs:
       fail-fast: false
       matrix:
         # 1..FULL_E2E_SHARDS of scripts/full.sh. The e2e part refuses a missing, extra or doubled shard.
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
         with:
