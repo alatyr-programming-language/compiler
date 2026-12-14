@@ -92,6 +92,14 @@
 #   ends, and the second time for the same head is charged to its member, as on omen. Solo PRs stay
 #   on omen, which the runner cannot replace for the native seed; an object is never gated on both.
 #   The acceptance comment names the machine that gated it.
+# - A member whose own change (its diff from the merge base with main) touches .github/workflows/**
+#   cannot be pushed by the queue at all: it pushes over HTTPS with a token that lacks the `workflow`
+#   scope, and GitHub refuses such a gate/** branch or main (#2115). The pass drops it after its screen,
+#   before anything is composed: `queue` off, `needs-hand-land` on, a comment naming the paths, and the
+#   integrator lands it by hand over SSH. It leaves the queue as a `hold` does; it is never
+#   `queue-failed`, since nothing about it is red. As a backstop, a gate/queue-<sha> push GitHub still
+#   refuses as a workflow change drops the member that stack adds the same way, and the rest is composed
+#   again without it, instead of ending the pass and jamming every member stacked under it.
 # - A failure that is not the PR's (provenance of main, a fetch, the tree moving, a busy box) ends the
 #   pass and changes no label: the PRs stay queued for the next one.
 #
@@ -120,7 +128,8 @@
 #   scripts/queue.sh --self-test          the deciders: marker, entry rules, gate verdict, push
 #                                         arguments, busy box, bisection plan, and the append-only batch
 #                                         settle against a planted repository (#1390), and the
-#                                         speculative stacks against a fake runner (#1571)
+#                                         speculative stacks against a fake runner (#1571), and the
+#                                         member the queue cannot push, handed over (#2115)
 #
 #   ALATYR_QUEUE_DRY=1       --once screens, composes and gates but neither pushes, labels nor comments
 #   ALATYR_QUEUE_DRY=screen  as 1, and no gate runs (each counted green): a check of the plumbing
@@ -472,9 +481,33 @@ queue_stack_chain_ok() { # base object=head...
   done
 }
 
+## ---- a member the queue cannot push (#2115) ----
+## The queue pushes over HTTPS with a token that lacks the `workflow` scope, so GitHub refuses any push
+## — a gate/queue-<sha> branch or main — whose new commits change .github/workflows/**. Such a member
+## cannot be gated or published by the queue at all, and every stack above it carries its commits, so
+## one such member used to end every pass and jam the members stacked under it. It is dropped instead.
+
+## Does the member's own change touch .github/workflows/**? Its diff from its merge base with BASE —
+## what it adds, not what main moved under it — with renames split, so a file moved or deleted out of
+## the directory counts. 0 it does (the paths printed), 1 it does not, 2 git could not tell.
+queue_touches_workflows() { # base head -> paths; 0 touches, 1 not, 2 unknown
+  local mb out
+  mb="$(git merge-base "$1" "$2" 2>/dev/null)" || return 2
+  out="$(git diff --no-renames --name-only "$mb" "$2" -- .github/workflows 2>/dev/null)" || return 2
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+## Is this push's stderr GitHub's refusal of a workflow change? The backstop for what the diff above
+## does not see (a commit that changes a workflow and a later one that reverts it).
+queue_push_workflow_refused() { # push-stderr -> 0 yes, 1 no
+  printf '%s\n' "$1" | grep -qE 'refusing to allow .* to create or update workflow'
+}
+
 ## The stacks driver. It calls the functions the caller defines:
 ##   queue_stack_build PR...  compose STACK=(S1 … Sn) on origin/main, base STACK_BASE; non-zero ends the pass
-##   queue_stack_gate         gate every stack at once; SV=(one g, r, p or n per stack, in order)
+##   queue_stack_gate         gate every stack at once; SV=(one g, r, p or n per stack, in order); 4 when
+##                            GitHub refused the push of stack STACK_DROP as a workflow change (#2115)
+##   queue_stack_handland J PR  that refusal: PR leaves the queue for a hand landing; the rest is recomposed
 ##   queue_main_now           print what main is now
 ##   queue_stack_land K PR... publish stack K, which holds exactly these PRs
 ##   queue_stack_fail J PR    stack J is red over a green prefix: mark its member PR red
@@ -488,7 +521,14 @@ queue_stack_drive() { # PR...
     n="${#rest[@]}"; [ "$n" -gt "$QUEUE_DEPTH" ] && n="$QUEUE_DEPTH"
     before="${#rest[@]}"
     queue_stack_build "${rest[@]:0:n}" || return 0
-    queue_stack_gate || return 0
+    STACK_DROP=""; queue_stack_gate; i=$?
+    if [ "$i" = 4 ] && [ "${STACK_DROP:-0}" -ge 1 ] 2>/dev/null && [ "$STACK_DROP" -le "$n" ]; then
+      j="$STACK_DROP"   # #2115: that member leaves the queue; the others are composed again without it
+      queue_stack_handland "$j" "${rest[$((j - 1))]}"
+      rest=("${rest[@]:0:j-1}" "${rest[@]:j}")
+      continue
+    fi
+    [ "$i" = 0 ] || return 0
     now="$(queue_main_now)" || return 0
     vs=(); for ((i = 0; i < n; i++)); do vs+=("${SV[i]:-n}"); done   # a stack with no verdict is n
     plan="$(queue_stack_plan "$STACK_BASE" "$now" "${vs[@]}")"
@@ -508,12 +548,13 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=227  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103
+QUEUE_SELFTEST_EXPECTED=237  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115
 queue_self_test() {
-  local k=0 bad="" log t qland_def qprom_def qsprom_def
+  local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
   qprom_def="$(declare -f queue_promote)"   # likewise
   qsprom_def="$(declare -f queue_stack_promote)"
+  qsgate_def="$(declare -f queue_stack_gate)"   # the driver rows replace it with a fake; #2115's rows need it
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
   local a=1111111111111111111111111111111111111111 b=2222222222222222222222222222222222222222
   t="$(printf 'OWNER\treview ok\nOWNER\tqueue-head: %s\nMEMBER\tqueue-head: %s\nCONTRIBUTOR\tqueue-head: %s' "$a" "$b" "$a")"
@@ -862,7 +903,71 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   log=""; queue_stack_drive 1 2; [ "$log" = " build:1 2; land:1 1; stop:2 2;" ]; _ck $? "stacks-a-missing-verdict-was-not-n($log)"
   QUEUE_DEPTH=0; log=""; queue_stack_drive 1 2 >/dev/null; [ "$log" = "" ]; _ck $? "stacks-built-at-depth-0($log)"
   QUEUE_DEPTH="$qdp"
-  unset -f queue_stack_build queue_stack_gate queue_main_now queue_stack_land queue_stack_fail queue_stack_stop queue_stack_promote
+  # #2115: GitHub refuses the push of a stack holding a PR in FW as a workflow change. That member leaves
+  # the queue labelled needs-hand-land (never queue-failed), and the rest is composed again and lands.
+  local wq; wq="$(mktemp -d)"
+  queue_stack_gate() { local i; SV=(); for i in "${!STACK[@]}"; do
+      case "${STACK[i]}" in *[$FW]*) STACK_DROP=$((i + 1)); return 4 ;; esac; SV+=(g); done; }
+  _hl() { # PR... -> log and $wq/qc, with the real queue_stack_handland and queue_hand_land
+    : > "$wq/qc"; log=""
+    ( comment() { printf 'comment:%s:%s\n' "$1" "$2" >> "$wq/qc"; }; relabel() { printf 'relabel:%s:+%s:-%s\n' "$@" >> "$wq/qc"; }
+      say() { :; }; queue_stack_drive "$@"; printf '%s' "$log" > "$wq/log" ); log="$(cat "$wq/log")"
+  }
+  FW=2; _hl 1 2
+  [ "$log" = " build:1 2; build:1; land:1 1;" ] && [ "$(grep '^relabel:' "$wq/qc")" = "relabel:2:+needs-hand-land:-queue" ] &&
+    grep -q '^comment:2:\*\*Merge queue: needs a hand landing\*\*' "$wq/qc"
+  _ck $? "workflow-S2-jammed-S1-or-was-not-handed-over($log $(tr '\n' ' ' < "$wq/qc"))"
+  FW=2; _hl 1 2 3; [ "$log" = " build:1 2 3; build:1 3; land:2 1 3;" ] && ! grep -q queue-failed "$wq/qc"
+  _ck $? "workflow-S2-of-three-did-not-recompose-the-rest($log)"
+  FW=1; _hl 1 2; [ "$log" = " build:1 2; build:2; land:1 2;" ] && grep -qx 'relabel:1:+needs-hand-land:-queue' "$wq/qc"
+  _ck $? "workflow-S1-did-not-leave-the-queue($log)"
+  FW=12; _hl 1 2; [ "$log" = " build:1 2; build:2;" ] && [ "$(grep -c '^relabel:.*needs-hand-land' "$wq/qc")" = 2 ]
+  _ck $? "two-workflow-members-were-not-both-handed-over($log)"
+  unset -f queue_stack_build queue_stack_gate queue_main_now queue_stack_land queue_stack_fail queue_stack_stop queue_stack_promote _hl
+  eval "$qsgate_def"   # the real push loop, for the rows below
+  # The real push loop: a workflow refusal names its stack and returns 4 after cleaning up; any other
+  # refused push still ends the pass (2) and drops no one.
+  _pg() { # refusal-text -> rc; pushes and deletions in $wq/push
+    : > "$wq/push"
+    ( QDIR="$wq" DRY=0 STACK=(s1 s2 s3) STACK_FOR=(7 8 9) STACK_DROP=""
+      say() { :; }; sleep() { :; }; gh_cmd() { :; }
+      git() { case "${*: -1}" in
+          s2:*) printf '%s\n' "$QPT" >&2; return 1 ;;
+          s*:*) echo "push:${*: -1}" >> "$wq/push" ;;
+          *) echo "delete:${*: -1}" >> "$wq/push" ;;
+        esac; }
+      queue_stack_gate >/dev/null 2>&1; rc=$?; echo "$rc ${STACK_DROP:-none}" )
+  }
+  QPT=' ! [remote rejected] s2 -> gate/queue-s2 (refusing to allow an OAuth App to create or update workflow `.github/workflows/gate.yml` without `workflow` scope)'
+  [ "$(_pg)" = "4 2" ] && [ "$(tr '\n' ' ' < "$wq/push")" = "push:s1:refs/heads/gate/queue-s1 delete:gate/queue-s1 delete:gate/queue-s2 delete:gate/queue-s3 " ]
+  _ck $? "push-loop-did-not-name-the-workflow-stack($(tr '\n' ' ' < "$wq/push"))"
+  QPT=' ! [rejected]        s2 -> gate/queue-s2 (fetch first)'
+  [ "$(_pg)" = "2 none" ]; _ck $? push-loop-dropped-a-member-for-a-refusal-that-is-not-a-workflow-change
+  unset -f _pg; unset QPT
+  queue_push_workflow_refused 'remote: refusing to allow a GitHub App to create or update workflow `.github/workflows/x.yml` without `workflows` permission' &&
+    ! queue_push_workflow_refused 'error: failed to push some refs to origin'
+  _ck $? push-refusal-misread
+  # The up-front check, in a planted repository: W changes gate.yml, M only scripts/metrics.sh, X merges a
+  # main whose gate.yml moved (its own change is metrics only), D deletes a workflow.
+  ( cd "$wq" && git init -q -b main r && cd r && git config user.email q@x && git config user.name q &&
+    mkdir -p .github/workflows scripts && echo a > .github/workflows/gate.yml && echo b > .github/workflows/old.yml &&
+    echo m > scripts/metrics.sh && git add -A && git commit -q -m base && git tag base &&
+    git switch -q -c bw && echo a2 > .github/workflows/gate.yml && git commit -q -am w && git tag W &&
+    git switch -q -c bm base && echo m2 > scripts/metrics.sh && git commit -q -am m && git tag M &&
+    git switch -q -c bd base && git rm -q .github/workflows/old.yml && git commit -q -m d && git tag D &&
+    git switch -q main && echo a3 > .github/workflows/gate.yml && git commit -q -am main2 && git tag main2 &&
+    git switch -q -c bx M && git merge -q --no-ff -m x main2 && git tag X ) >/dev/null 2>&1
+  ( cd "$wq/r" && [ "$(queue_touches_workflows base W)" = .github/workflows/gate.yml ] &&
+    ! queue_touches_workflows base M >/dev/null && ! queue_touches_workflows main2 X >/dev/null &&
+    queue_touches_workflows base D >/dev/null ); _ck $? workflow-diff-misread-a-member
+  ( cd "$wq/r" && queue_touches_workflows base "$(printf 'f%.0s' {1..40})" >/dev/null; [ $? = 2 ] ); _ck $? workflow-diff-guessed-on-a-missing-head
+  : > "$wq/qc"
+  ( cd "$wq/r" && HEAD[7]="$(git rev-parse M)" HEAD[8]="$(git rev-parse W)"
+    comment() { printf 'comment:%s:%s\n' "$1" "$2" >> "$wq/qc"; }; relabel() { printf 'relabel:%s:+%s:-%s\n' "$@" >> "$wq/qc"; }; say() { :; }
+    queue_workflow_screen 7 base && { queue_workflow_screen 8 base; [ $? = 1 ]; } ) &&
+    [ "$(grep '^relabel:' "$wq/qc")" = "relabel:8:+needs-hand-land:-queue" ] && grep -q '^comment:8:.*it changes `.github/workflows/gate.yml`' "$wq/qc"
+  _ck $? "upfront-workflow-member-not-handed-over-or-another-dropped($(tr '\n' ' ' < "$wq/qc"))"
+  rm -rf "$wq"
   # The bootstrap recovers the queue checkout from a merge left in flight (#1423), and still cleans dirt.
   ## The scratch clone names its branch `main` EXPLICITLY, three times over: `git init -b`, the bare
   ## repo's HEAD, and every clone's `-b`. A row that inherits the machine's `init.defaultBranch` passes
@@ -1414,7 +1519,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   echo "     stacks on the runner: plan, verdict, chain and driver (#1571), and the pending follow carried"
   echo "     by the next merge, and published at once whenever it cannot be (#2074), and the promotion a"
   echo "     RESEED OWED gate owes: made, gated, held for --accept-promotion, or handed over (#2074),"
-  echo "     accepted with no hold by a reading pre-stated at enqueue, or dropped at the hold limit (#2103)"
+  echo "     accepted with no hold by a reading pre-stated at enqueue, or dropped at the hold limit (#2103),"
+  echo "     and a member that changes .github/workflows handed to a hand landing, never jamming the rest (#2115)"
 }
 
 # ---- GitHub ------------------------------------------------------------------------------------------
@@ -1979,6 +2085,28 @@ The label moved to \`queue-failed\`. Fix, push, and re-enqueue after review."
   relabel "$pr" queue-failed queue
 }
 
+## #2115: a member the queue cannot push leaves the queue for the integrator's hand landing over SSH,
+## labelled `needs-hand-land` — never `queue-failed`: nothing about it is red — and the others go on.
+queue_hand_land() { # pr why
+  local pr="$1"
+  refused "$pr" push "${HEAD[$pr]:-}" "needs a hand landing: $2"
+  comment "$pr" "**Merge queue: needs a hand landing** on head \`${HEAD[$pr]:-}\` (\`scripts/queue.sh\`, #2115): $2.
+
+The queue pushes over HTTPS with a token that lacks the \`workflow\` scope, so GitHub refuses any \`gate/**\` branch or \`main\` it pushes that changes \`.github/workflows/**\`. Nothing here is red. \`queue\` came off and \`needs-hand-land\` is on: the integrator gates and lands this PR by hand over SSH (alatyr-integrate). The other queued PRs go on without it."
+  relabel "$pr" needs-hand-land queue
+}
+## The pass's up-front check of one screened member (its reviewed head fetched): 0 it stays, 1 it touches
+## .github/workflows/** and went to a hand landing, 2 git could not tell (the pass ends).
+queue_workflow_screen() { # pr base
+  local pr="$1" paths
+  paths="$(queue_touches_workflows "$2" "${HEAD[$pr]}")"
+  case $? in
+    1) return 0 ;;
+    0) queue_hand_land "$pr" "it changes \`$(printf '%s' "$paths" | tr '\n' ' ')\`"; return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
 ## ---- the runner's side of the stacks (#1571) ----
 ## Every stack is pushed to gate/queue-<sha>, which runs .github/workflows/gate.yml on exactly that
 ## object; its verdict is the run's conclusion AND the one `*** FULL GATE` line of its `gate-<sha>`
@@ -1988,7 +2116,7 @@ The label moved to \`queue-failed\`. Fix, push, and re-enqueue after review."
 ## gate's: the composed tree's own full.sh judges it there, and the composed tree's own gate.yml here,
 ## both bounded by the §2 review that precedes --enqueue.
 QUEUE_RUNNER_WAIT="${ALATYR_QUEUE_RUNNER_WAIT:-240}"   # minutes; the slowest of 30 runs took 146
-STACK_BASE=""; STACK=(); STACK_FOR=(); SV=(); STACK_LOGS=(); STACK_RUNS=(); STACK_IDS=()
+STACK_BASE=""; STACK=(); STACK_FOR=(); SV=(); STACK_LOGS=(); STACK_RUNS=(); STACK_IDS=(); STACK_DROP=""
 queue_stack_build() { # PR...
   local i pairs=()
   STACK=(); STACK_FOR=("$@"); SV=(); STACK_LOGS=(); STACK_RUNS=(); STACK_IDS=()
@@ -2024,9 +2152,18 @@ queue_stack_gate() {
   if [ "$DRY" = screen ]; then
     for i in "${!STACK[@]}"; do SV[i]=g; done; say "(dry=screen) no runner gate; every stack counted green"; return 0
   fi
-  for obj in "${STACK[@]}"; do
-    git push --quiet --no-verify origin "$obj:refs/heads/gate/queue-$obj" ||
-      { say "could not push gate/queue-$obj; this pass ends"; sleep 15; queue_stack_cleanup; return 2; }
+  local err
+  for i in "${!STACK[@]}"; do
+    obj="${STACK[i]}"
+    err="$(git push --quiet --no-verify origin "$obj:refs/heads/gate/queue-$obj" 2>&1)" && continue
+    printf '%s\n' "$err" | sed 's/^/  /'
+    ## #2115: refused as a workflow change. The stacks below were pushed, so member i+1 added it; it
+    ## leaves the queue and the rest is composed again without it, instead of ending the pass.
+    if queue_push_workflow_refused "$err"; then
+      say "GitHub refused gate/queue-$obj as a workflow change: #${STACK_FOR[i]} goes to a hand landing (#2115)"
+      STACK_DROP=$((i + 1)); queue_stack_cleanup; return 4
+    fi
+    say "could not push gate/queue-$obj; this pass ends"; sleep 15; queue_stack_cleanup; return 2
   done
   say "gating ${#STACK[@]} stack(s) on the runner (gate/queue-<sha>), at most $QUEUE_RUNNER_WAIT min"
   deadline=$(( $(date +%s) + QUEUE_RUNNER_WAIT * 60 ))
@@ -2101,6 +2238,9 @@ queue_stack_land() { # K PR...
 queue_stack_fail() { # J PR
   queue_stack_select "$1"
   queue_fail "$2"
+}
+queue_stack_handland() { # J PR
+  queue_hand_land "$2" "GitHub refused the push of its stack S$1 (\`gate/queue-${STACK[$1 - 1]:-?}\`) as a workflow change"
 }
 queue_stack_stop() { # J PR
   local pr="$2" key
@@ -2638,6 +2778,16 @@ $(printf '%s\n' "$out" | tail -n 25)
     fi
     BRANCH[$pr]="$(pr_field "$pr" headRefName .headRefName)" && [ -n "${BRANCH[$pr]}" ] ||
       { say "could not read #$pr's branch from GitHub; this pass ends"; return 0; }
+    ## #2115: a member that changes .github/workflows/** cannot be pushed by the queue; it goes to a
+    ## hand landing before anything is composed, so it never jams the members stacked with it.
+    git fetch --quiet origin main "+refs/pull/$pr/head:refs/remotes/pr/$pr" ||
+      { say "could not fetch #$pr; this pass ends"; return 0; }
+    queue_workflow_screen "$pr" origin/main
+    case $? in
+      0) ;;
+      1) continue ;;
+      *) say "git could not tell whether #$pr changes .github/workflows; this pass ends"; return 0 ;;
+    esac
     solo="$(printf '%s\n' "$out" | sed -n 's/^land-screen: .* solo=\([a-z]*\) .*$/\1/p')"
     if [ "$solo" = yes ]; then
       [ "${#batch[@]}" = 0 ] || continue   # a solo PR waits until it is first in line
