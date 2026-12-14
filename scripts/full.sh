@@ -488,12 +488,13 @@ _full_shared_build_self_test() {
 }
 
 ## E2E SHARDS (#2073 step 2). E2E alone took 74 minutes on a hosted runner (run 48754808561), and
-## two of its rows were two thirds of its row-seconds. The longer, env_size_test, is now two rows
-## (`half-a`, `half-b`, four self-builds each; 34-43 min as one row in runs 48777949506/48777964721).
-## Those three rows are e2e.sh's E2E_SHARD_ALONE. gate.yml runs E2E as
-## FULL_E2E_SHARDS jobs, `full.sh --e2e-shard <k> <dir>` (ALATYR_E2E_SHARD=k/n for scripts/e2e.sh, which
-## puts each of those rows in a shard alone, 1 to 3, and every other row in shard 4), each on the
-## build job's Stage1. Each leaves
+## two of its rows were two thirds of its row-seconds. The longer, env_size_test, is now four rows
+## (`part-1-of-4`..`part-4-of-4`, two self-builds each; 34-43 min as one row in runs
+## 48777949506/48777964721, 870-1975 s as two rows of four, #2110). Those four rows are e2e.sh's
+## E2E_SHARD_ALONE. gate.yml runs E2E as FULL_E2E_SHARDS jobs, `full.sh --e2e-shard <k> <dir>`
+## (ALATYR_E2E_SHARD=k/n for scripts/e2e.sh, which puts each of those rows in a shard alone, 1 to 4,
+## and every other row, osplit_arena_mode_test among them, in shard 5), each on the build job's
+## Stage1. Each leaves
 ## in <dir>: `shard` (k/n), `object`, `rc`, `e2e.log`, `rows.tsv` (the table index and text of every row
 ## it ran) and `snapshot.sha256` (the binary e2e.sh measured). The E2E stage of the e2e part, handed
 ## their directories (ALATYR_FULL_E2E_SHARDS), runs no row itself: it is green only when the n shards
@@ -501,7 +502,7 @@ _full_shared_build_self_test() {
 ## together are this tree's whole table, each row once (`ALATYR_E2E_LIST_ROWS`). That is the
 ## completeness e2e.sh proves for one run (#600), proved over the union. Without shards (omen, a lane's
 ## run) the stage runs e2e.sh whole, as before.
-FULL_E2E_SHARDS=4
+FULL_E2E_SHARDS=5
 ## full_e2e_shards_bad DIR OBJECT STAGE1_SHA256 N TABLE -> stdout: why the shard directories under DIR
 ## (each `*/shard`, at any depth up to 3) are not this object's whole E2E, one reason a line; nothing
 ## when they are. TABLE is a file of every row of this tree's table, one a line, in table order.
@@ -568,14 +569,35 @@ _full_e2e_shards_self_test() {
   ck "plant: shards of another table (a row's text differs) are refused" "$(bad)" 1; mv "$d/t1" "$d/table"
   good; rm "$d/x/art-3/rows.tsv"; ck "plant: a shard with no rows.tsv is refused" "$(bad)" 1
   rm -rf "$d/x"; mkdir -p "$d/x"; ck "plant: no shard at all is refused" "$(bad)" 1
-  ## The real e2e.sh: its FULL_E2E_SHARDS shards partition its table, and shards 1-3 are E2E_SHARD_ALONE.
+  ## The real e2e.sh: its FULL_E2E_SHARDS shards partition its table, shards 1-4 are E2E_SHARD_ALONE's
+  ## env_size_test parts, and osplit_arena_mode_test runs with every other row in shard 5 (#2110).
   ALATYR_E2E_LIST_ROWS=1 bash "$ROOT/scripts/e2e.sh" > "$d/real" 2>&1
   : > "$d/realsh"
   for k in $(seq 1 "$FULL_E2E_SHARDS"); do ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="$k/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" >> "$d/realsh" 2>&1; done
   ck "the real e2e.sh: its $FULL_E2E_SHARDS shards hold every table row once" "$(sort -t "$(printf '\t')" -k1,1n "$d/realsh" | cut -f2- | cmp -s - "$d/real" && [ -s "$d/real" ] && echo same)" same
-  ck "the real e2e.sh: shard 1 runs env_size_test half-a alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="1/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test env_size_test half-a "
-  ck "the real e2e.sh: shard 2 runs env_size_test half-b alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="2/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test env_size_test half-b "
-  ck "the real e2e.sh: shard 3 runs osplit_arena_mode_test alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="3/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test osplit_arena_mode_test "
+  for k in 1 2 3 4; do
+    ck "the real e2e.sh: shard $k runs env_size_test part-$k-of-4 alone" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="$k/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2-)" "ext_test env_size_test part-$k-of-4 "
+  done
+  ck "the real e2e.sh: shard 5 runs osplit_arena_mode_test" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="5/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" | cut -f2- | grep -cx 'ext_test osplit_arena_mode_test ')" 1
+  ## The real assignment judged by the real judge: shard directories holding exactly the rows the real
+  ## e2e.sh assigns are accepted, and the same with one row in no shard, or in two, are refused.
+  real() { # plant: none | lost | twice
+    local k s; rm -rf "$d/x"
+    for k in $(seq 1 "$FULL_E2E_SHARDS"); do
+      s="$d/x/art-$k"; mkdir -p "$s"
+      echo "$k/$FULL_E2E_SHARDS" > "$s/shard"; echo "$O" > "$s/object"; echo 0 > "$s/rc"; echo "$S" > "$s/snapshot.sha256"
+      printf "*** e2e: rows=1 recorded=1 executed=1 lost=0 filter='' shard=%s/%s ***\n*** e2e: all green ***\n" "$k" "$FULL_E2E_SHARDS" > "$s/e2e.log"
+      ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD="$k/$FULL_E2E_SHARDS" bash "$ROOT/scripts/e2e.sh" > "$s/rows.tsv" 2>&1
+    done
+    case "$1" in
+      lost) sed -i.b '1d' "$d/x/art-$FULL_E2E_SHARDS/rows.tsv" ;;
+      twice) head -1 "$d/x/art-1/rows.tsv" >> "$d/x/art-$FULL_E2E_SHARDS/rows.tsv" ;;
+    esac
+    [ -n "$(full_e2e_shards_bad "$d/x" "$O" "$S" "$FULL_E2E_SHARDS" "$d/real")" ] && echo 1 || echo 0
+  }
+  ck "control: the real e2e.sh's $FULL_E2E_SHARDS shards are accepted as this table, each row once" "$(real none)" 0
+  ck "plant: the real assignment with a row in no shard is refused" "$(real lost)" 1
+  ck "plant: the real assignment with a row in two shards is refused" "$(real twice)" 1
   ck "plant: the real e2e.sh refuses a shard and a filter together" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD=1/2 ALATYR_E2E_FILTER=run bash "$ROOT/scripts/e2e.sh" 2>&1 | grep -c 'select rows two ways')" 1
   ck "plant: the real e2e.sh refuses shard 3 of 2" "$(ALATYR_E2E_LIST_ROWS=1 ALATYR_E2E_SHARD=3/2 bash "$ROOT/scripts/e2e.sh" > /dev/null 2>&1; echo $?)" 1
   rm -rf "$d"
