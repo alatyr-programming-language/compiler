@@ -9645,7 +9645,16 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
     }
     None => {}
   }
-  ib_inst_enum_app(decls, src, g, ms, ml, s, n, a)
+  eo : Option(IbSpan) = ib_inst_enum_app(decls, src, g, s, n, a)
+  match eo {
+    Some(e) => {
+      ## The whole spelling resolves alike from the published module and from module `[ms, ms+ml)`,
+      ## where the generic writes it (`lower_layout::type_span_resolves_alike`, the call side's check).
+      if lower_layout::type_span_resolves_alike(decls, src, e.s, e.n, ms, ml, 4) { return eo }
+    }
+    None => {}
+  }
+  Option(IbSpan).None
 }
 ## Slice 4 (#1994): the spelling an instance's signature type `[s, s+n)` takes when it applies a generic
 ## enum to `g`'s type parameters (`Option(T)`, `Result(T, E)`), each replaced by its written argument. The
@@ -9656,12 +9665,12 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
 ## - every type parameter it names is bound to a built-in scalar name, not a pointer and not a float
 ##   (`ib_targ_scalar`): such a name means the same in every module, as slice 1 says of its arguments;
 ## - the base names a generic enum, the only enum and the only type of that name among the declarations,
-##   so every module that resolves it, a selector's included, reaches the same declaration; and the
-##   whole spelling resolves alike from the published module and from module `[ms, ms+ml)`, where the
-##   generic writes it (`lower_layout::type_span_resolves_alike`, the call side's check);
+##   so every module that resolves it, a selector's included, reaches the same declaration;
 ## - the instance is not niche-folded: a folded `Option(ptr(…))` stays where it was.
-## `None` otherwise, and the instance or the call stays refused.
-ib_inst_enum_app := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : usize, ml : usize, s0 : usize, n0 : usize, in out a : rt::Arena) -> Option(IbSpan) {
+## `None` otherwise, and the instance or the call stays refused. Its caller `ib_inst_agg_arg` then asks
+## that the spelling resolve alike from the generic's own module. The function keeps to six parameters and
+## six-argument calls, x86_64's selector ceiling (`SX_MAX_ARGS`), so it is emitted from the IR.
+ib_inst_enum_app := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s0 : usize, n0 : usize, in out a : rt::Arena) -> Option(IbSpan) {
   ## A signature's span may stop at the base name; its `(…)` follows in the source.
   full : IbSpan = ib_type_span_full(src, s0, n0)
   s := full.s
@@ -9717,7 +9726,6 @@ ib_inst_enum_app := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : u
   ed : Decl = deref(ib_decl_ptr(decls, usize(edi)))
   if not ed.is_generic or ed.kind != lower_layout::DECL_KIND_ENUM { return Option(IbSpan).None }
   if lower_layout::is_niche_folded(src, ws, wn) { return Option(IbSpan).None }
-  if not lower_layout::type_span_resolves_alike(decls, src, ws, wn, ms, ml, 4) { return Option(IbSpan).None }
   Option(IbSpan).Some(IbSpan(s = ws, n = wn))
 }
 ## Slice 4: the arena the synthesized spellings live in, for the rest of the process. A caller's arena will
