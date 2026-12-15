@@ -139,7 +139,7 @@ pub arg_at := fn(cmd : str, i : usize) -> str {
   while e < cmd.len and bytes(cmd)[e] != 0 { e = e + 1 }
   if off > cmd.len { off = cmd.len }
   if e > cmd.len { e = cmd.len }
-  base := unchecked bitcast(usize, cmd.ptr)
+  base := cmd.ptr
   return str_at(base + off, e - off)
 }
 
@@ -750,7 +750,7 @@ link_with_libs := fn(in out a : rt::Arena, outo_c : usize, out_c : usize, entry 
     }
   }
   ## the raw linker_flags (each already a whole flag token, e.g. `-L/abs/dir`), BEFORE the `-l`s.
-  lb := unchecked bitcast(usize, lflags.ptr)
+  lb := lflags.ptr
   mut fi : usize = 0
   while fi < lflags.len {
     mut fe := fi
@@ -763,7 +763,7 @@ link_with_libs := fn(in out a : rt::Arena, outo_c : usize, out_c : usize, entry 
     fi = fe + 1
   }
   ## each library name as `-l<name>`.
-  nb := unchecked bitcast(usize, libnames.ptr)
+  nb := libnames.ptr
   mut li : usize = 0
   while li < libnames.len {
     mut le := li
@@ -823,7 +823,7 @@ emission_push_u64 := fn(in out b : rt::StrBuf, n : u64) {
 ## newlines, so this is an unambiguous claimed-input mapping. A mismatch is retained as an explicit
 ## marker rather than silently assigning a neighboring source to a GAS span.
 emission_input_path := fn(paths : str, want : usize) -> str {
-  base := unchecked bitcast(usize, paths.ptr)
+  base := paths.ptr
   mut seg : usize = 0
   mut i : usize = 0
   mut seen : usize = 0
@@ -1063,7 +1063,7 @@ pub dir_of := fn(path : str) -> str {
     if bytes(path)[i] == 47 { last = i; seen = true }
     i += 1
   }
-  base := unchecked bitcast(usize, path.ptr)
+  base := path.ptr
   if seen == false { return str_at(base, 0) }
   return str_at(base, last)
 }
@@ -1081,7 +1081,7 @@ parent_dir := fn(path : str) -> str {
     i += 1
   }
   if seen == false { return "." }
-  base := unchecked bitcast(usize, path.ptr)
+  base := path.ptr
   if last == 0 { return str_at(base, 1) }
   return str_at(base, last)
 }
@@ -1095,7 +1095,7 @@ file_stem := fn(path : str) -> str {
     if bytes(path)[i] == 47 { start = i + 1 }
     i += 1
   }
-  base := unchecked bitcast(usize, path.ptr)
+  base := path.ptr
   mut n := path.len - start
   if n >= 3 and str_at(base + start + n - 3, 3) == ".al" { n = n - 3 }
   return str_at(base + start, n)
@@ -1162,7 +1162,7 @@ sort_path_lines := fn(in out a : rt::Arena, astr : str) -> str {
     i += 1
   }
   mut out := rt::strbuf(a, astr.len + 16)
-  ab := unchecked bitcast(usize, astr.ptr)
+  ab := astr.ptr
   mut k : usize = 0
   while k < n {
     kp := rt::push_str(out, str_at(ab + rt::wtab_get(tb, rt::wtab_at(k, 2, 0)), rt::wtab_get(tb, rt::wtab_at(k, 2, 1))))
@@ -1179,7 +1179,7 @@ pub list_al_in_dir := fn(in out a : rt::Arena, dir : str) -> str {
   ## avoids opening any directory twice.
   all := list_al_in_tree(a, dir)
   mut out := rt::strbuf(a, all.len + 16)
-  base := unchecked bitcast(usize, all.ptr)
+  base := all.ptr
   mut p : usize = 0
   while p < all.len {
     mut e := p
@@ -1330,7 +1330,7 @@ pub normalize_path := fn(in out a : rt::Arena, p : str) -> str {
   abs := p.len > 0 and bytes(p)[0] == 47
   mut out := rt::strbuf(a, p.len + 16)
   if abs { kk := rt::push_byte(out, 47) }
-  pbase := unchecked bitcast(usize, p.ptr)
+  pbase := p.ptr
   mut minlen : usize = 0
   if abs { minlen = 1 }
   mut i : usize = 0
@@ -1412,7 +1412,7 @@ abs_norm_path := fn(in out a : rt::Arena, p : str) -> str {
 ## the chain walk asks "which one?", and both must agree on the answer, so they share this scan.
 edge_live_target := fn(in out edges : rt::StrBuf, in out dead : rt::StrBuf, from : str) -> str {
   s := str_at(edges.data, edges.len)
-  sbase := unchecked bitcast(usize, s.ptr)
+  sbase := s.ptr
   mut res := str_at(sbase, 0)
   mut found := false
   mut ls : usize = 0
@@ -1458,7 +1458,7 @@ mut CYCLE_HEAD_N := 0
 ## miss a cycle that closes BESIDE it (`b -> c -> b`, discovered while walking `root -> a -> c`) —
 ## while every edge of that cycle is nonetheless recorded here.
 graph_cycle_chain := fn(in out a : rt::Arena, nodes : str, in out edges : rt::StrBuf) -> str {
-  nbase := unchecked bitcast(usize, nodes.ptr)
+  nbase := nodes.ptr
   mut dead := rt::strbuf(a, 65536)
   mut changed := true
   while changed {
@@ -1523,7 +1523,7 @@ graph_cycle_chain := fn(in out a : rt::Arena, nodes : str, in out edges : rt::St
   ## render from the FIRST occurrence of the repeated node (the path may start with a tail that only
   ## LEADS INTO the cycle — those nodes survive the peel too, but they are not part of the cycle)
   ps := str_at(path.data, path.len)
-  pbase := unchecked bitcast(usize, ps.ptr)
+  pbase := ps.ptr
   mut out := rt::strbuf(a, path.len + 256)
   mut emitting := false
   mut ls2 : usize = 0
@@ -1632,7 +1632,7 @@ manifest_package_bounds := fn(mtext : str) -> bool {
   MANIFEST_PACKAGE_OPEN = 0
   MANIFEST_PACKAGE_END = 0
   mut i : usize = 0
-  base := unchecked bitcast(usize, mtext.ptr)
+  base := mtext.ptr
   while i < mtext.len {
     c := bytes(mtext)[i]
     if c == 35 {
@@ -1664,7 +1664,7 @@ manifest_package_bounds := fn(mtext : str) -> bool {
 manifest_has_root_main := fn(mtext : str) -> bool {
   mut i := MANIFEST_PACKAGE_END
   mut block_depth := 0
-  base := unchecked bitcast(usize, mtext.ptr)
+  base := mtext.ptr
   while i < mtext.len {
     c := bytes(mtext)[i]
     if c == 35 {
@@ -1736,7 +1736,7 @@ mut CLI_TARGET_STARTUP : usize = 0
 mut CLI_TARGET_SUBSYSTEM : usize = 0
 
 manifest_trim := fn(s : str, start : usize, end : usize) -> str {
-  base := unchecked bitcast(usize, s.ptr)
+  base := s.ptr
   mut lo := start
   mut hi := end
   while lo < hi and manifest_space(bytes(s)[lo]) { lo += 1 }
@@ -1780,7 +1780,7 @@ manifest_call_field_value := fn(s : str, open : usize, end : usize, wanted : str
   MANIFEST_FIELD_VALUE_S = 0
   MANIFEST_FIELD_VALUE_N = 0
   MANIFEST_FIELD_OFFSET = 0
-  base := unchecked bitcast(usize, s.ptr)
+  base := s.ptr
   mut p := open + 1
   mut depth := 0
   mut found := false
@@ -1817,7 +1817,7 @@ manifest_call_field_value := fn(s : str, open : usize, end : usize, wanted : str
 }
 
 manifest_machine_variant := fn(s : str) -> str {
-  base := unchecked bitcast(usize, s.ptr)
+  base := s.ptr
   mut p := manifest_skip_trivia(s, 0, s.len)
   mut e := manifest_ident_end(s, p, s.len)
   if e == p or str_at(base + p, e - p) != "Machine" { return str_at(base, 0) }
@@ -1832,7 +1832,7 @@ manifest_machine_variant := fn(s : str) -> str {
 ## variant fields; the v1 language constructor grammar is positional, so this bounded unit validates
 ## exactly the published `Machine.Variant(arch, …)` surface.
 manifest_machine_arg := fn(s : str, wanted : usize) -> str {
-  base := unchecked bitcast(usize, s.ptr)
+  base := s.ptr
   mut open := s.len
   mut i : usize = 0
   while i < s.len and open == s.len {
@@ -1951,7 +1951,7 @@ manifest_unknown_field_error := fn(in out a : rt::Arena, pkg_al : str, owner : s
 ## opaque here; their own schema belongs to the manifest checker. This pass is specifically the closed
 ## Package and Dependency field boundary that the CLI's raw scanner used to ignore.
 manifest_validate_call_fields := fn(in out a : rt::Arena, mtext : str, open : usize, end : usize, owner : str, pkg_al : str) {
-  base := unchecked bitcast(usize, mtext.ptr)
+  base := mtext.ptr
   mut p := open + 1
   mut depth := 0
   while p < end {
@@ -2121,7 +2121,7 @@ manifest_validate_target_call := fn(in out a : rt::Arena, mtext : str, open : us
 ## Walk only Target constructors inside the Package call. Comments and strings are skipped and each
 ## target is balanced before the next one, so an untrusted example cannot create a phantom schema node.
 manifest_validate_target_calls := fn(in out a : rt::Arena, mtext : str, package_open : usize, package_end : usize, pkg_al : str) {
-  base := unchecked bitcast(usize, mtext.ptr)
+  base := mtext.ptr
   mut p := package_open + 1
   while p < package_end {
     c := bytes(mtext)[p]
@@ -2144,7 +2144,7 @@ manifest_validate_target_calls := fn(in out a : rt::Arena, mtext : str, package_
 ## Read one direct string field from a structurally bounded call. Used for dependency aliases; unlike
 ## `mf_find_word`, this cannot take an `alias = …` written in a comment or nested constructor.
 manifest_call_string_field := fn(s : str, open : usize, end : usize, wanted : str) -> str {
-  base := unchecked bitcast(usize, s.ptr)
+  base := s.ptr
   mut p := open + 1
   mut depth := 0
   while p < end {
@@ -2177,7 +2177,7 @@ manifest_call_string_field := fn(s : str, open : usize, end : usize, wanted : st
 }
 
 manifest_validate_dependency_calls := fn(in out a : rt::Arena, mtext : str, open : usize, end : usize, pkg_al : str) {
-  base := unchecked bitcast(usize, mtext.ptr)
+  base := mtext.ptr
   mut p := open + 1
   while p < end {
     c := bytes(mtext)[p]
@@ -2245,7 +2245,7 @@ dep_config_error := fn(in out a : rt::Arena, msg : str, pkg_al : str, detail : s
 ## the dependency is reached under its own name). Locate the enclosing call structurally, so
 ## `Dependency ( … )` and comments/strings have the same meaning as the parser.
 dep_alias_at := fn(mtext : str, hit : usize) -> str {
-  mbase := unchecked bitcast(usize, mtext.ptr)
+  mbase := mtext.ptr
   mut dep_open := 0
   mut dep_end := 0
   mut k : usize = 0
@@ -2291,7 +2291,7 @@ dep_alias_at := fn(mtext : str, hit : usize) -> str {
 scan_deps_into_queue := fn(in out a : rt::Arena, pkg_al : str, pkgdir : str, in out queue : rt::StrBuf, in out edges : rt::StrBuf) {
   mc := cstr(a, pkg_al)
   mtext := read_proc(a, mc, 262144)
-  mbase := unchecked bitcast(usize, mtext.ptr)
+  mbase := mtext.ptr
   ## `base_dir` — the directory relative dependency paths resolve AGAINST, kept in the spelling the
   ## caller used so every file this resolver opens stays as relative as the manifest argument was. A
   ## BARE manifest path has an empty `pkgdir`: the package is then the CURRENT directory, `.`.
@@ -2415,7 +2415,7 @@ scan_deps_into_queue := fn(in out a : rt::Arena, pkg_al : str, pkgdir : str, in 
 manifest_field := fn(in out a : rt::Arena, pkg_al : str, field : str) -> str {
   mc := cstr(a, pkg_al)
   mtext := read_proc(a, mc, 262144)
-  mbase := unchecked bitcast(usize, mtext.ptr)
+  mbase := mtext.ptr
   if field.len == 0 { return str_at(mbase, 0) }
   mut i : usize = 0
   while i + field.len <= mtext.len {
@@ -2456,7 +2456,7 @@ manifest_limits_normalize := fn(in out a : rt::Arena, raw : str) -> str {
   ## `rt::StrBuf` keeps eight bytes of slack for every push; the normalized list is no longer a view,
   ## so reserve the input length plus that invariant's headroom.
   mut out := rt::strbuf(a, raw.len + 16)
-  base := unchecked bitcast(usize, raw.ptr)
+  base := raw.ptr
   mut i : usize = 0
   while i < raw.len {
     c := bytes(raw)[i]
@@ -2490,7 +2490,7 @@ manifest_limits_normalize := fn(in out a : rt::Arena, raw : str) -> str {
 manifest_limits := fn(in out a : rt::Arena, pkg_al : str) -> str {
   mc := cstr(a, pkg_al)
   mtext := read_proc(a, mc, 262144)
-  mbase := unchecked bitcast(usize, mtext.ptr)
+  mbase := mtext.ptr
   mut i : usize = 0
   while i + 6 <= mtext.len {
     hit := bytes(mtext)[i] == 108 and bytes(mtext)[i+1] == 105 and bytes(mtext)[i+2] == 109 and bytes(mtext)[i+3] == 105 and bytes(mtext)[i+4] == 116 and bytes(mtext)[i+5] == 115   ## "limits"
@@ -2534,7 +2534,7 @@ manifest_limits := fn(in out a : rt::Arena, pkg_al : str) -> str {
 manifest_list_field := fn(in out a : rt::Arena, pkg_al : str, field : str) -> str {
   mc := cstr(a, pkg_al)
   mtext := read_proc(a, mc, 262144)
-  mbase := unchecked bitcast(usize, mtext.ptr)
+  mbase := mtext.ptr
   if field.len == 0 { return str_at(mbase, 0) }
   mut i : usize = 0
   while i + field.len <= mtext.len {
@@ -2584,7 +2584,7 @@ manifest_list_field := fn(in out a : rt::Arena, pkg_al : str, field : str) -> st
 ## the only strings are the `Lib(name = "…")` values, so this yields exactly the library names; within
 ## a `linker_flags = […]` block it yields each raw flag. A trailing quote-less remainder is ignored.
 extract_quoted_lines := fn(in out a : rt::Arena, s : str) -> str {
-  sbase := unchecked bitcast(usize, s.ptr)
+  sbase := s.ptr
   mut out := rt::strbuf(a, s.len + 64)
   mut i : usize = 0
   while i < s.len {
@@ -2669,7 +2669,7 @@ mf_find_word := fn(s : str, from : usize, word : str) -> i64 {
 ## Follow the field grammar and skip trivia before the value; searching blindly for the next quote
 ## would let a quoted comment supply a fake value. Empty if malformed. (Used for `name = "…"`.)
 mf_quoted := fn(s : str, wi : usize, wl : usize) -> str {
-  bb := unchecked bitcast(usize, s.ptr)
+  bb := s.ptr
   mut q := manifest_skip_trivia(s, wi + wl, s.len)
   if q >= s.len or bytes(s)[q] != 61 { return str_at(bb, 0) }   ## '=' (61)
   q = manifest_skip_trivia(s, q + 1, s.len)
@@ -2690,7 +2690,7 @@ mf_quoted := fn(s : str, wi : usize, wl : usize) -> str {
 ## skip to `=`, skip whitespace, then a quoted `"…"` yields its inner text (a str-typed flag default) else
 ## read the token up to `,` / `)` / whitespace (a bool `true`/`false`, an integer, or an enum `E.V`).
 mf_token := fn(s : str, wi : usize, wl : usize) -> str {
-  bb := unchecked bitcast(usize, s.ptr)
+  bb := s.ptr
   mut p := manifest_skip_trivia(s, wi + wl, s.len)
   if p >= s.len or bytes(s)[p] != 61 { return str_at(bb, 0) }   ## '=' (61)
   p = manifest_skip_trivia(s, p + 1, s.len)
@@ -2720,7 +2720,7 @@ mut CLI_SELECTED_TARGET_N : usize = 0
 
 manifest_target_record := fn(in out a : rt::Arena, pkg_al : str) -> str {
   blk := manifest_list_field(a, pkg_al, "targets")
-  bb := unchecked bitcast(usize, blk.ptr)
+  bb := blk.ptr
   mut first_s : usize = 0
   mut first_n := 0
   mut i : usize = 0
@@ -3092,7 +3092,7 @@ manifest_plan_target_reject := fn(in out a : rt::Arena, pkg_al : str) -> usize {
 ## is structural and skips comments/strings so a quoted example cannot become a dependency record.
 manifest_dynamic_lib_names := fn(in out a : rt::Arena, pkg_al : str) -> str {
   blk := manifest_list_field(a, pkg_al, "libs")
-  base := unchecked bitcast(usize, blk.ptr)
+  base := blk.ptr
   mut out := rt::strbuf(a, blk.len + 32)
   mut i : usize = 0
   while i < blk.len {
@@ -3460,7 +3460,7 @@ manifest_target_command_reject := fn(in out a : rt::Arena, pkg_al : str, backend
 ## real `flags = [` (a LEFT-boundary `flags` — `as_flags`/`linker_flags` are skipped by `mf_find_word`)
 ## and capture to the matching `]`. The `flags` values are the per-profile FlagSet overrides (§2.6).
 manifest_profile_flags_block := fn(in out a : rt::Arena, plist : str, sel : str) -> str {
-  pbase := unchecked bitcast(usize, plist.ptr)
+  pbase := plist.ptr
   mut i := 0
   mut done := false
   while not done {
@@ -3730,7 +3730,7 @@ manifest_has_package := fn(in out a : rt::Arena, pkg_al : str) -> bool {
 manifest_package_binding := fn(in out a : rt::Arena, pkg_al : str) -> str {
   mc := cstr(a, pkg_al)
   mtext := read_proc(a, mc, 262144)
-  base := unchecked bitcast(usize, mtext.ptr)
+  base := mtext.ptr
   mut i : usize = 0
   while i < mtext.len {
     c := bytes(mtext)[i]
@@ -3850,7 +3850,7 @@ manifest_target_count := fn(in out a : rt::Arena, pkg_al : str) -> usize {
 ## authoritative for the full Target schema and for the multi-target name requirements.
 manifest_target_names := fn(in out a : rt::Arena, pkg_al : str) -> str {
   blk := manifest_list_field(a, pkg_al, "targets")
-  bb := unchecked bitcast(usize, blk.ptr)
+  bb := blk.ptr
   mut out := rt::strbuf(a, blk.len + 64)
   mut i : usize = 0
   while i + 7 <= blk.len {
@@ -4532,7 +4532,7 @@ run_all_manifest_targets := fn(in out a : rt::Arena, pkg_al : str, cmd : str, n 
     mut target := ""
     mut drop_selector := true
     if name_count == 1 {
-      nb := unchecked bitcast(usize, names.ptr)
+      nb := names.ptr
       mut end : usize = 0
       while end < names.len and bytes(names)[end] != 10 { end += 1 }
       target = str_at(nb, end)
@@ -4677,7 +4677,7 @@ pub lib_dir := fn(in out a : rt::Arena) -> str {
   if r <= 0 { return str_at(buf.data, 0) }
   rl := unchecked bitcast(usize, r)
   exe := str_at(buf.data, rl)
-  eb := unchecked bitcast(usize, exe.ptr)
+  eb := exe.ptr
   mut cut : usize = 0
   mut i : usize = 0
   while i < rl { if bytes(exe)[i] == 47 { cut = i } ; i = i + 1 }   ## last '/'
@@ -4733,7 +4733,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## scan queue: parallel (ptr, len) words of each source already read into the arena.
   mut sq := rt::Vec(data = rt::bump(a, 4096 * 8), len = 0, cap = 4096)
   ## seed with the user sources
-  ub := unchecked bitcast(usize, user_paths.ptr)
+  ub := user_paths.ptr
   mut up : usize = 0
   while up < user_paths.len {
     mut ue := up

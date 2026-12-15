@@ -830,22 +830,22 @@ a64_body := fn() -> Option(ptr(mut Stmt)) { A64_BODY }
 ## instance's substitution (`T`'s name span → the concrete type span) rides four module globals, set
 ## per-instance in `emit_a64_program`'s mono pass (the A64_PARAMS/A64_CHK pattern — one fn at a time,
 ## no re-entrancy) and read by `a64_comp_cond_fold` (`comptime if T == …`). Zero → no substitution.
-mut A64_SUB_GPS := 0    ## the generic type-param NAME span start …
+mut A64_SUB_GPS : usize = 0    ## the generic type-param NAME span start …
 mut A64_SUB_GPL : usize = 0    ## … and length (0 = no active substitution)
-mut A64_SUB_ITS := 0    ## the instance's concrete type span start …
-mut A64_SUB_ITL := 0    ## … and length (non-zero while emitting an instance = instance mode)
+mut A64_SUB_ITS : usize = 0    ## the instance's concrete type span start …
+mut A64_SUB_ITL : usize = 0    ## … and length (non-zero while emitting an instance = instance mode)
 ## 2nd/3rd type-param substitution (a leading RUN of 2..3 comptime type-params, `pick3(A, B, C, …)`):
 ## the NAME span (GPS2/GPL2, GPS3/GPL3) → the instance concrete type span (ITS2/ITL2, ITS3/ITL3). 0/0
 ## when the instance has fewer type-params. The 2nd/3rd type-args are BARE scalar names (array/tuple
 ## _2/_3 are rejected in a64_resolve_typearg → the call falls to a fail-loud stub).
 mut A64_SUB_GPS2 := 0
 mut A64_SUB_GPL2 := 0
-mut A64_SUB_ITS2 := 0
-mut A64_SUB_ITL2 := 0
+mut A64_SUB_ITS2 : usize = 0
+mut A64_SUB_ITL2 : usize = 0
 mut A64_SUB_GPS3 := 0
 mut A64_SUB_GPL3 := 0
-mut A64_SUB_ITS3 := 0
-mut A64_SUB_ITL3 := 0
+mut A64_SUB_ITS3 : usize = 0
+mut A64_SUB_ITL3 : usize = 0
 
 ## The collected monomorphization instance set for the current program: three parallel FIXED module
 ## arrays (generic-decl index / type-arg span start / type-arg span length), `A64_INST_N` live entries.
@@ -903,13 +903,13 @@ a64_flt_first := fn(off : usize) -> bool {
 ## Resolved-type-arg OUT registers (the a64 idiom avoids returning a multi-word CSpan from a helper —
 ## the frozen seed can truncate such a return in some call contexts). `a64_resolve_typearg` writes the
 ## span here; callers read it.
-mut A64_TA_S := 0
-mut A64_TA_N := 0
+mut A64_TA_S : usize = 0
+mut A64_TA_N : usize = 0
 ## resolved 2nd/3rd type-args (leading-run generics), same OUT-register idiom.
-mut A64_TA_S2 := 0
-mut A64_TA_N2 := 0
-mut A64_TA_S3 := 0
-mut A64_TA_N3 := 0
+mut A64_TA_S2 : usize = 0
+mut A64_TA_N2 : usize = 0
+mut A64_TA_S3 : usize = 0
+mut A64_TA_N3 : usize = 0
 
 ## Element WORD stride of the `Slice(E)` PARAM `[ns,nl]`: struct_words for a struct E, 1+enum_max_arity
 ## for an enum E, else 0 (not an aggregate slice param). The by-reference param's element step in words.

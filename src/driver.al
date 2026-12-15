@@ -3452,7 +3452,7 @@ module_name := fn(p : str) -> str {
   ## absolute byte base of the path str ({ptr,len}); reads use the spec byte view `bytes(p)[i]`,
   ## the result is a `str_at(base+start, len)` VIEW (avoids the `p[start..end]` range-slice, which
   ## the lean self-host parser does not yet handle — and str_at lowers identically under both).
-  pb := unchecked bitcast(usize, p.ptr)
+  pb := p.ptr
   ## start = one past the last '/'
   mut start : usize = 0
   mut i : usize = 0
@@ -3624,7 +3624,7 @@ d_stem_is_ident := fn(s : str) -> bool {
 ## so they are not judged: their stem names no module.
 pub module_stem_refusal := fn(in out a : rt::Arena, paths : str) -> str {
   ## unchecked-ok: a `str_at` view of one line of `paths` needs its byte base (the `module_name` idiom).
-  pb := unchecked bitcast(usize, paths.ptr)
+  pb := paths.ptr
   mut seg : usize = 0
   mut si : usize = 0
   while si <= paths.len {
@@ -4473,7 +4473,7 @@ d_manifest_owned_module := fn(src : ptr(u8), ms : usize, ml : usize, pv : rt::Ve
 ## name; ordinary underscores remain ordinary underscores.  Keeping this comparison strict prevents
 ## `foo::bar` from accidentally resolving to a distinct `foo_bar` module.
 d_entry_module_eq := fn(src : ptr(u8), ms : usize, ml : usize, entry : str, head_len : usize) -> bool {
-  eb := unchecked bitcast(usize, entry.ptr)
+  eb := entry.ptr
   mut mi : usize = 0
   mut ei : usize = 0
   mut ok := true
@@ -4498,7 +4498,7 @@ d_entry_module_eq := fn(src : ptr(u8), ms : usize, ml : usize, entry : str, head
 ## package cannot become the executable's entry merely by exporting a matching symbol.
 d_entry_matches_decl := fn(src : ptr(u8), d : Decl, entry : str) -> bool {
   if d.kind != 1 or d.name_len == 0 { return false }
-  eb := unchecked bitcast(usize, entry.ptr)
+  eb := entry.ptr
   mut sep : usize = 0
   mut qualified := false
   mut i : usize = 0
@@ -4979,6 +4979,11 @@ DIAG_ENUM_FIELD_ACCESS_MARKER : usize = 6902000000000000000
 ## access on an enum value that the program never wrote, with an offset invented by subtracting the wrong
 ## marker.
 DIAG_SEAM_CMP_GRANT_MARKER : usize = 6902500000000000000
+## #2055 / Memory §4.5, MEM-17 — the sema-side POINTER ARITHMETIC class (`sema::PTR_ARITH_DIAG_MARKER`):
+## a signed offset, `n + p`, or `p - q`, its shape in the low two bits (`sema::ptr_arith_msg` words it).
+## It sits between the pointer-vs-integer comparison class and scalar-field-access, so only the seam
+## window's upper bound moves.
+DIAG_PTR_ARITH_MARKER : usize = 6902750000000000000
 ## Issue #703 / Types §6.1 — the sema-side SCALAR-OWNER FIELD ACCESS class
 ## (`sema::SCALAR_FIELD_ACCESS_DIAG_MARKER`). It sits between the pointer-vs-integer comparison class and the
 ## comptime window, so only the seam window's upper bound moves and every other decoded range stays
@@ -5222,7 +5227,8 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   unresolved_qual_head := code >= DIAG_UNRESOLVED_QUAL_HEAD_MARKER and code < DIAG_UNAPPLIED_TYPE_FN_MARKER
   unapplied_type_fn := code >= DIAG_UNAPPLIED_TYPE_FN_MARKER and code < DIAG_ENUM_FIELD_ACCESS_MARKER
   enum_field_access := code >= DIAG_ENUM_FIELD_ACCESS_MARKER and code < DIAG_SEAM_CMP_GRANT_MARKER
-  seam_cmp_grant := code >= DIAG_SEAM_CMP_GRANT_MARKER and code < DIAG_SCALAR_FIELD_ACCESS_MARKER
+  seam_cmp_grant := code >= DIAG_SEAM_CMP_GRANT_MARKER and code < DIAG_PTR_ARITH_MARKER
+  ptr_arith := code >= DIAG_PTR_ARITH_MARKER and code < DIAG_SCALAR_FIELD_ACCESS_MARKER
   scalar_field_access := code >= DIAG_SCALAR_FIELD_ACCESS_MARKER and code < DIAG_CONST_CYCLE_MARKER
   const_cycle := code >= DIAG_CONST_CYCLE_MARKER and code < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := code >= DIAG_FNVAL_FIELD_ACCESS_MARKER and code < DIAG_NUMERIC_COND_MARKER
@@ -5304,6 +5310,9 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   } else if seam_cmp_grant {
     raw = code - DIAG_SEAM_CMP_GRANT_MARKER
     span = raw / 4
+  } else if ptr_arith {
+    raw = code - DIAG_PTR_ARITH_MARKER
+    span = raw / 4
   } else if fnval_field_access {
     raw = code - DIAG_FNVAL_FIELD_ACCESS_MARKER
     span = raw / 4
@@ -5362,7 +5371,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   ## then the default `unbound_err(0,0)` == 1. The standard-byte tuple global fence is also a located
   ## CheckErr when its declaration starts at byte offset 0, so keep that dedicated class in the located
   ## branch. Other zero-span failures remain honest unlocated messages.
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or scalar_field_access or fnval_field_access or numeric_cond or const_cycle or global_init_call or unknown_ctor or manifest_value {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or scalar_field_access or fnval_field_access or numeric_cond or const_cycle or global_init_call or unknown_ctor or manifest_value {
     if limit {
       wk0 := rt::fd_str(2, "@limits(")
       wk1 := rt::fd_str(2, limit_name(kind))
@@ -5395,6 +5404,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if private_const { wkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
     else if enum_field_access { wkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { wscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
+    else if ptr_arith { wscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
     else if fnval_field_access { wkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
@@ -5749,7 +5759,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## file path has no embedded newline; no `alloc::vec(str)`, which the self-host lower cannot
   ## compile). Scan it into an rt `str`-vector `pv` (2-word {ptr,len} records) for random access by
   ## module index, exactly as the old `Vec(str)` param provided. Empty segments are skipped.
-  pbase := unchecked bitcast(usize, paths.ptr)
+  pbase := paths.ptr
   mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
   ## Put the anonymous package root FIRST.  The final module in `pv` remains the package entry
   ## module, as required by the existing build/link convention.
@@ -7267,7 +7277,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   mut tokar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(tokar, 536870912)
   ## scan the newline-joined path list into an rt `str`-vector for random access by module index
-  pbase := unchecked bitcast(usize, paths.ptr)
+  pbase := paths.ptr
   mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
   mut si : usize = 0
   mut seg : usize = 0
@@ -8003,7 +8013,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   rt::arena_init(na, 536870912)
   mut tokar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(tokar, 536870912)
-  pbase := unchecked bitcast(usize, paths.ptr)
+  pbase := paths.ptr
   mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
   ## Keep the anonymous root first so the existing final-module entry convention is unchanged.
   mut manifest := d_manifest_path(tar)
@@ -8289,7 +8299,8 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   unresolved_qual_head := r >= DIAG_UNRESOLVED_QUAL_HEAD_MARKER and r < DIAG_UNAPPLIED_TYPE_FN_MARKER
   unapplied_type_fn := r >= DIAG_UNAPPLIED_TYPE_FN_MARKER and r < DIAG_ENUM_FIELD_ACCESS_MARKER
   enum_field_access := r >= DIAG_ENUM_FIELD_ACCESS_MARKER and r < DIAG_SEAM_CMP_GRANT_MARKER
-  seam_cmp_grant := r >= DIAG_SEAM_CMP_GRANT_MARKER and r < DIAG_SCALAR_FIELD_ACCESS_MARKER
+  seam_cmp_grant := r >= DIAG_SEAM_CMP_GRANT_MARKER and r < DIAG_PTR_ARITH_MARKER
+  ptr_arith := r >= DIAG_PTR_ARITH_MARKER and r < DIAG_SCALAR_FIELD_ACCESS_MARKER
   scalar_field_access := r >= DIAG_SCALAR_FIELD_ACCESS_MARKER and r < DIAG_CONST_CYCLE_MARKER
   const_cycle := r >= DIAG_CONST_CYCLE_MARKER and r < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := r >= DIAG_FNVAL_FIELD_ACCESS_MARKER and r < DIAG_NUMERIC_COND_MARKER
@@ -8371,6 +8382,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   } else if seam_cmp_grant {
     raw = r - DIAG_SEAM_CMP_GRANT_MARKER
     span = raw / 4
+  } else if ptr_arith {
+    raw = r - DIAG_PTR_ARITH_MARKER
+    span = raw / 4
   } else if fnval_field_access {
     raw = r - DIAG_FNVAL_FIELD_ACCESS_MARKER
     span = raw / 4
@@ -8430,7 +8444,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## standard-byte tuple global fence is also a located CheckErr when its declaration starts at byte
   ## offset 0, so keep that dedicated class in the located branch. Other zero-span failures remain
   ## honest unlocated messages (no misleading kind/line).
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or scalar_field_access or fnval_field_access or numeric_cond or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or scalar_field_access or fnval_field_access or numeric_cond or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
     if limit {
       if kind == DIAG_LINKER_SYMBOL_KIND { dwk0 := rt::fd_str(2, "duplicate linker symbol") }
       else {
@@ -8466,6 +8480,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if private_const { dwkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
     else if enum_field_access { dwkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { dwscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
+    else if ptr_arith { dwscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
     else if fnval_field_access { dwkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }

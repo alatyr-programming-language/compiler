@@ -10638,7 +10638,7 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
             ## is POINTER DIFFERENCE (underflows to a huge two's-complement offset when base_abs < src),
             ## deliberately modular — route through `rt::off`, not a checked integer `-` (I11 / CG-8).
             ## `(src + s)` later wraps it back. This is THE origin of every rebased span.
-            res = CSpan(s = unchecked (base_abs - src), n = hl)   ## INTENTIONAL modular underflow — rebase seam
+            res = CSpan(s = unchecked (base_abs - bitcast(usize, src)), n = hl)   ## INTENTIONAL modular underflow — rebase seam
           }
         }
       }
@@ -10703,7 +10703,7 @@ subst_slice_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
               ## back by `src + s` at every consumer). The length is the BASE head length `hl` ("Slice"),
               ## NOT the full string — so `base_type_name` reads the head and `typearg_at` (which starts at
               ## `s + n`) lands exactly on the synthesized `(<elem>)`. This is the `subst_enum_ret_span` seam.
-              res = CSpan(s = unchecked (base_abs - src), n = hl)
+              res = CSpan(s = unchecked (base_abs - bitcast(usize, src)), n = hl)
             }
           }
         }
@@ -10824,7 +10824,7 @@ subst_inst_struct_span := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : p
   }
   push_str(msb, ")")
   base_abs := unchecked bitcast(usize, rt::strbuf_base(msb))
-  res = CSpan(s = unchecked (base_abs - src), n = bn.n)   ## INTENTIONAL modular underflow — rebase seam
+  res = CSpan(s = unchecked (base_abs - bitcast(usize, src)), n = bn.n)   ## INTENTIONAL modular underflow — rebase seam
   res
 }
 
@@ -10895,7 +10895,7 @@ subst_gen_struct_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u
                 }
                 push_str(msb, ")")
                 base_abs := unchecked bitcast(usize, rt::strbuf_base(msb))
-                res = CSpan(s = unchecked (base_abs - src), n = bn.n)   ## rebase seam
+                res = CSpan(s = unchecked (base_abs - bitcast(usize, src)), n = bn.n)   ## rebase seam
               }
             }
           }
@@ -10997,7 +10997,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
         ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
         base_abs := unchecked bitcast(usize, rt::strbuf_base(msb))
         ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
-        res = CSpan(s = unchecked (base_abs - src), n = bn.n)   ## rebase seam
+        res = CSpan(s = unchecked (base_abs - bitcast(usize, src)), n = bn.n)   ## rebase seam
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
@@ -11107,7 +11107,7 @@ subst_param_enum_span := fn(pts : usize, ptl : usize, decls : ptr(rt::Vec), src 
   base_abs := unchecked bitcast(usize, rt::strbuf_base(msb))
   ## rebase into a `src`-relative handle (modular pointer diff, wrapped back by `src + s`); length is
   ## the BASE head `bn.n` so `typearg_at` (starting at `s + n`) lands on the synthesized `(<elem>…)`.
-  res = CSpan(s = unchecked (base_abs - src), n = bn.n)   ## INTENTIONAL modular underflow — rebase seam
+  res = CSpan(s = unchecked (base_abs - bitcast(usize, src)), n = bn.n)   ## INTENTIONAL modular underflow — rebase seam
   res
 }
 
@@ -11522,7 +11522,7 @@ synth_lit_type := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt:
   base_abs := unchecked bitcast(usize, rt::strbuf_base(msb))
   ## rebase the synthesized text into a `src`-relative handle (modular pointer diff — the `subst_enum_ret_span`
   ## seam); length = the base-head (`ef.el`) so `typearg_at` scans the trailing `(…)`.
-  CSpan(s = unchecked (base_abs - src), n = ef.el)
+  CSpan(s = unchecked (base_abs - bitcast(usize, src)), n = ef.el)
 }
 
 ## Bind an explicitly uninitialized local from its declared type rather than the parser's zero sentinel.
@@ -18773,7 +18773,7 @@ generic_inst_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
       if cl == 0 { return CSpan(s = 0, n = 0) }
       ## the head's `(` — only whitespace may sit between the callee lexeme and it.
       mut i := cs + cl
-      mut op := 0
+      mut op : usize = 0
       mut lim := cs + cl + 8
       while op == 0 and i < lim {
         c := str_at((src + i), 1)
@@ -18933,7 +18933,7 @@ pub type_arg_full_at := fn(args_head : Option(ptr(mut Arg)), ti : usize, decls :
   if iv.n != 0 {
     mut scan := iv.s
     mut steps := 0
-    mut open := 0
+    mut open : usize = 0
     while scan > 0 and steps < 64 and open == 0 {
       scan = scan - 1
       if str_at(src + scan, 1) == "(" { open = scan }
@@ -28204,7 +28204,7 @@ emit_match_stmt := fn(scrut : ptr(Expr), head_in : Option(ptr(mut Arm)), in out 
         ## by-ref `Ty` param. A multi-binding / scalar payload keeps one-word-per-binding scalars.
         nbind2 := bind_count(am2.binds_head)
         mut agg_ek2 : u8 = 0
-        mut ptys2 := 0
+        mut ptys2 : usize = 0
         mut ptyn2 := 0
         mut ptup2 := 0                       ## component count when the payload is a TUPLE (0 = not)
         mut array_ess2 := 0
@@ -33768,7 +33768,7 @@ fill_inferred_targs := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms
   ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
   qabs := unchecked bitcast(usize, rt::strbuf_base(msb))
   ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
-  qs := unchecked (qabs - src)
+  qs := unchecked (qabs - bitcast(usize, src))
   nn := cp.na + ntpc
   if generic_decl_of(decls, src, qs, qn, ms, ml, nn, head, a) != di { return }
   if ret_call_target(decls, src, qs, qn, nn, head, a) != di { return }

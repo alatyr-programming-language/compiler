@@ -1197,11 +1197,6 @@ ib_int_ty := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(IbKS) {
   Option(IbKS).Some(k)
 }
 
-## Is a recorded value type a pointer?
-ib_vty_is_ptr := fn(t : VTy) -> bool {
-  c : VCls = t.cls
-  match c { VcPtr => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcFloat | VcAgg => { false } }
-}
 ## Refuse at `e` for cause `c`, as an expression builder's answer.
 ib_no_at := fn(bp : ptr(mut IbB), e : ptr(Expr), c : Construct) -> Option(VRegId) {
   sp : Option(u64) = expr_span(e)
@@ -1227,7 +1222,7 @@ ib_bin_is_sub := fn(b : AstBin) -> bool {
 ib_is_ptr_arith := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Bin(op, l, r) => {
-      if ib_vty_is_ptr(sty_get_cur(e)) or ib_vty_is_ptr(sty_get_cur(l)) or ib_vty_is_ptr(sty_get_cur(r)) { return true }
+      if vty_is_ptr(sty_get_cur(e)) or vty_is_ptr(sty_get_cur(l)) or vty_is_ptr(sty_get_cur(r)) { return true }
       bo : Option(AstBin) = ib_bin_of(op)
       match bo {
         Some(b) => {
@@ -1251,7 +1246,7 @@ ib_is_ptr_arith := fn(e : ptr(Expr)) -> bool {
 ## integer on the left (`n + p`), two pointers (`p - q`) and a signed `n` are ill-formed, and the checker
 ## refuses them; they stay refused here too.
 ib_bx_ptr_add := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
-  if ib_vty_is_ptr(sty_get_cur(r)) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
+  if vty_is_ptr(sty_get_cur(r)) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
   if not ib_bin_is_add(b) and not ib_bin_is_sub(b) { return ib_no_at(bp, e, Construct.EBinPtrOp) }
   pv := ib_bx(bp, a, l)?
   f := ib_b_f(bp)

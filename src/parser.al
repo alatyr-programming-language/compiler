@@ -639,7 +639,7 @@ synth_ident_span := fn(in out pc : PC, nm : str) -> usize {
   mut sb := rt::strbuf(deref(pc.arena), 32)
   k := rt::push_str(sb, nm)
   base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
-  unchecked (base_abs - pc.src)   ## INTENTIONAL modular underflow (base_abs may be < src) — the rebase seam
+  unchecked (base_abs - bitcast(usize, pc.src))   ## INTENTIONAL modular underflow (base_abs may be < src) — the rebase seam
 }
 
 ## Overwrite arg `h`'s `.next`. `pub` for the driver's FN-6 capture call-rewrite (the store must run in
@@ -6345,7 +6345,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       zmp := reject_mut_param(pc)
       pn := cur(pc); pc.idx = pc.idx + 1      ## param name
       pc.idx = pc.idx + 1                     ## ':'
-      mut pts := 0
+      mut pts : usize = 0
       mut ptl := 0
       mut p_is_arr := false
       mut p_arrlen := 0                        ## static length N of an `[T; N]` array param (0 if none)
