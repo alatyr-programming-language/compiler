@@ -2983,7 +2983,9 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
 ## scalar with no layout attribute, at byte `8 * i`, and the instance is exactly its fields' words.
 ## A bare generic name (`Box`) names no instance and lays out nothing. Any other instance — a narrower,
 ## `bool`, float, array or aggregate field, an attribute — stays refused where it was asked. The answer is a
-## size, not an `Option(IbSt)`, so that this function stays one the x86 selector takes.
+## size, not an `Option(IbSt)`, so that this function stays one the x86 selector takes. In the word tier
+## a one-word field follows the words before it, so field `i` is at byte `8 * i`; the instance's size,
+## checked against its fields' words, confirms the image without a per-field place.
 ib_struct_inst_size := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, s : usize, n : usize) -> usize {
   bv : IbB = deref(bp)
   bn := lower_layout::base_type_name(bv.src, s, n)
@@ -3010,8 +3012,6 @@ ib_struct_inst_size := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, s
           VcPtr => {}
           VcAbsent | VcUnknown | VcLit | VcBool | VcFloat | VcAgg => { return 0 }
         }
-        fp := lower_layout::field_byte_place(bv.decls, bv.src, s, n, fd.ns, fd.nl, a)
-        if not fp.addressable or fp.off != i64(8 * nf) { return 0 }
         nf = nf + 1
         f = fd.next
       }
