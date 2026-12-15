@@ -26,8 +26,9 @@
 ## address operand `$k` is `leaq <its offset>(%rbp)`. `load`/`store` take the width from the IR type,
 ## `copy`/`zero` are `rep movsb`/`rep stosb` (%rdi, %rsi, %rcx are caller-saved).
 ##
-## A selector may REFUSE a function (an op it does not select, more than 6 parameters or arguments —
-## the legacy stack-argument layout is not modelled —, a declaration whose label the legacy emitter
+## A selector may REFUSE a function (an op it does not select, a call with more than 6 arguments — a
+## parameter past the sixth is read from the caller's stack, a pushed argument is not modelled yet
+## (#2125) —, a declaration whose label the legacy emitter
 ## spells specially); the caller then rewinds the output and emits the function the legacy way.
 ##
 ## The file shares its stem with the three twins' selectors (#871: same-stem child modules share one
@@ -67,7 +68,8 @@ sx_rb := fn(r : SxR) -> str {
   match r { XrAx => { "%al" }; XrCx => { "%cl" }; XrDx => { "%dl" }; XrDi => { "%dil" }; XrSi => { "%sil" }; XrR8 => { "%r8b" }; XrR9 => { "%r9b" } }
 }
 ## The integer argument registers of the legacy convention, by position (six; a seventh argument
-## travels on the stack, which this selector does not model).
+## travels on the stack: a parameter is read from there, `sx_stack_param_off`, while a call still
+## refuses one, #2125).
 sx_argreg := fn(i : usize) -> Option(SxR) {
   if i == 0 { return Option(SxR).Some(SxR.XrDi) }
   if i == 1 { return Option(SxR).Some(SxR.XrSi) }
@@ -78,6 +80,11 @@ sx_argreg := fn(i : usize) -> Option(SxR) {
   Option(SxR).None
 }
 SX_MAX_ARGS : usize = 6
+## #2125: the frame offset of parameter `i` (`i >= SX_MAX_ARGS`, no hidden result pointer) — FN-10, ABI
+## appendix §2 and §4.1 (SysV): the caller pushes the seventh and later arguments, the seventh at the lowest
+## address, so above the return address and the saved %rbp it sits at `16(%rbp)` and each later one
+## eight bytes higher. The legacy parameter spill reads the same words (`emit_fn`'s stack-arg tier).
+sx_stack_param_off := fn(i : usize) -> i64 { 16 + i64(i - SX_MAX_ARGS) * 8 }
 
 ## A frame slot of the selected function: slot `k` holds IR vreg `k` (frame slots first, §6).
 SxSlot := brand(usize)
@@ -1029,7 +1036,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
 sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk : SxLbl, t : ir::IrTArgs) -> bool {
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
-  if np > SX_MAX_ARGS or not sx_label_ok(x, d, lk) { return false }
+  if not sx_label_ok(x, d, lk) { return false }
   if sx_is_entry(x.src, d) { return false }
   ## #1813: sixteen bytes below the objects for the hidden result pointer's slot (`SxX.sret`).
   mut frame := x.ftop
@@ -1096,7 +1103,16 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
   mut pi : usize = 0
   while pi < np {
     ro : Option(SxR) = sx_argreg_h(pi, srt)
-    match ro { Some(r) => { sx_stv(sb, r, sx_slot(pi)) }; None => { return false } }
+    match ro {
+      Some(r) => { sx_stv(sb, r, sx_slot(pi)) }
+      None => {
+        ## #2125 slice 1: a parameter past the sixth arrived on the stack. Under the hidden result
+        ## pointer the stack starts one parameter earlier; that shift is slice 3's, so it is refused.
+        if srt { return false }
+        sx_put(sb, "  movq "); sx_int(sb, sx_stack_param_off(pi)); sx_put(sb, "(%rbp), %rax\n")
+        sx_stv(sb, SxR.XrAx, sx_slot(pi))
+      }
+    }
     pi = pi + 1
   }
   pi = 0
