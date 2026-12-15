@@ -9687,7 +9687,7 @@ ib_inst_enum_app := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : u
       wo : Option(IbSpan) = ib_tparam_arg(src, g, s + i, j - i)
       match wo {
         Some(w) => {
-          if not ib_targ_scalar(decls, src, w.s, w.n) { return Option(IbSpan).None }
+          if not ib_targ_scalar(src, w.s, w.n) { return Option(IbSpan).None }
           k1 := rt::push_str(sb, str_at((src + w.s), w.n))
           wn = wn + w.n
         }
@@ -9706,8 +9706,10 @@ ib_inst_enum_app := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : u
   ## unchecked-ok: the synthesized spelling's address read as an integer to rebase it on `src`.
   wabs := unchecked bitcast(usize, rt::strbuf_base(sb))
   wabs1 := wabs + 2
-  ## unchecked-ok: #1994 — modular pointer difference into the process-lifetime IB_SYN arena; every consumer wraps it back with `src + s`.
-  ws := unchecked (wabs1 - src)
+  ## unchecked-ok: `src` read as an integer, the base the synthesized spelling is rebased on.
+  sabs := unchecked bitcast(usize, src)
+  ## unchecked-ok: #1994 — modular difference of two addresses into the process-lifetime IB_SYN arena, as `parser::synth_hof_name` rebases its name; every consumer wraps it back with `src + s`.
+  ws := unchecked (wabs1 - sabs)
   wbn := lower_layout::base_type_name(src, ws, wn)
   if not ib_enum_name_unique(decls, src, wbn.s, wbn.n) { return Option(IbSpan).None }
   edi := lower_layout::enum_decl_of(decls, src, wbn.s, wbn.n)
@@ -9745,11 +9747,14 @@ ib_syn_strbuf := fn(a : rt::Arena, cap : usize) -> rt::StrBuf {
   IB_SYN_OFF = sa.off
   sb
 }
-## Slice 4: whether the written type argument `[s, s+n)` is a built-in scalar name, not a pointer and not a
-## float (`ib_name_ks`), so it can stand in a synthesized spelling read from any module.
-ib_targ_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  ko : Option(IbKS) = ib_name_ks(src, s, n)
-  match ko { Some(k) => { not kty_is_ptr(k.ty) and not ib_type_is_float(decls, src, s, n) }; None => { false } }
+## Slice 4: whether the written type argument `[s, s+n)` is a built-in integer or `bool` name, not a pointer
+## and not a float, so it can stand in a synthesized spelling read from any module. It asks sema's one table
+## of scalar names (`sema_vty_scalar`, the table `ib_name_ks` reads) for the class, as `ib_type_is_float`
+## does: a call answering `Option(IbKS)` keeps a function off x86_64's selector.
+ib_targ_scalar := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  t : VTy = sema::sema_vty_scalar(src, s, n)
+  c : VCls = t.cls
+  match c { VcInt | VcBool => { true }; VcAbsent | VcUnknown | VcLit | VcPtr | VcFloat | VcAgg => { false } }
 }
 ## Slice 4: whether the bare type name `[s, s+n)` (its last `::` segment) is declared exactly once among
 ## `decls`, and as an enum: no second enum and no struct of that name anywhere.
