@@ -1,4 +1,4 @@
-41
+42
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -229,5 +229,13 @@
 # exit 7 (#2088 records the legacy order; the IR track takes no legacy-x86 fixes, #980):
 #     test/op13_store_order.al                          legacy run 8     default run 15   (#2088)
 #     test/op13_store_index_check_first.al              legacy run 7     default run 132  (#2088)
+#
+# It was 41 and it is 42 because #1798's fixture is new (gate run 49535828519 on ab520dc9, part
+# ir-checks, the only new row). `generic_field` reads `deref(b.p)` through a `ptr(T)` field of the
+# generic struct instance `Box(S)`; the shared IR now lays the instance out (Types §5/§6: a
+# monomorphised struct is laid out as the concrete struct with its type argument in place), so the
+# default builds it and answers the fixture's `## expect: run 42`. Legacy x86 answers 36 — the defect
+# #1798 records; the IR track takes no legacy-x86 fixes (#980), so the row stays until emit_fn goes:
+#     test/issue1798_generic_field_deref.al             legacy run 36    default run 42   (#1798)
 #
 # Lowering the number means fixing a row, not editing this file.
