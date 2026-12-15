@@ -5926,6 +5926,26 @@ sema_decl_args_unproven := fn(ph : Option(ptr(mut Param)), e : ptr(Expr), cs : u
   }
   cs
 }
+## The spelling an argument is judged by: the one sema recorded for it, else, through an `unchecked`
+## grant and a byte offset `p + n` / `p - n`, the pointer's own (Memory §4.5, MEM-17: the sum has `p`'s
+## type). An offset whose right operand is a pointer too is refused by `sema_ptr_arith_err`, not here.
+sema_arg_spell := fn(v : ptr(Expr)) -> ir::TySpell {
+  mut res : ir::TySpell = sema_sty_spell_get(v)
+  if sema_spell_known(res) { return res }
+  match deref(v) {
+    Expr::Unchecked(inner) => { res = sema_arg_spell(inner) }
+    Expr::Bin(op, l, r) => {
+      if ir::op_is_additive(op) and not sema_ptr_valued(r) {
+        lsp : ir::TySpell = sema_arg_spell(l)
+        if ir::spell_ptr_layer(lsp) { res = lsp }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  res
+}
 ## Is the argument `v` PROVEN to be accepted by the parameter `pm`, from what sema recorded for `v`?
 ## A builtin integer, float or bool parameter taken by value is judged by value class (Types §4.2/§4.3:
 ## only widening — the same domain and signedness, no fewer bytes — is implicit; a brand never is): an
@@ -5936,7 +5956,7 @@ sema_decl_args_unproven := fn(ph : Option(ptr(mut Param)), e : ptr(Expr), cs : u
 sema_arg_fits_param := fn(pm : Param, v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
   psp : ir::TySpell = sema_spell_param(pm, src)
   if not sema_spell_text(psp) { return false }
-  asp : ir::TySpell = sema_spell_norm(sema_sty_spell_get(v), decls, src)
+  asp : ir::TySpell = sema_spell_norm(sema_arg_spell(v), decls, src)
   if pm.pmode == 0 and is_builtin_scalar_name(src, psp.s, psp.n) {
     pv : ir::VTy = sema_vty_scalar(src, psp.s, psp.n)
     vt : ir::VTy = sema_sty_get(v)
@@ -6001,6 +6021,8 @@ sema_spell_fits := fn(asp : ir::TySpell, ts : usize, tn : usize, decls : ptr(rt:
     if ta.n == 0 or um.n != ta.n { return false }
     return sema_spell_fits(sema_spell_norm(sema_spell_unwrap(asp), decls, src), ta.s, ta.n, decls, src, depth + 1)
   }
+  ## a byte view's element spells `u8` without text: `s.ptr` of a `str` is `ptr(u8)` (Types §7)
+  if ir::spell_u8(asp) { return str_at((src + ts), tn) == "u8" }
   if not sema_spell_text(asp) or sema_spell_mentions_env(asp, decls, src) { return false }
   sema_type_text_same(src, asp.s, asp.n, ts, tn)
 }
