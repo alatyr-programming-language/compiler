@@ -10151,6 +10151,11 @@ check_ir_took ir_enum_inst_cross sum code wrap unwrap flag fcode
 ## fixture's `## expect:` on all four backends, whose other selectors decline the wider-than-eight case.
 check_ir_took ir_sret_mixed mk mk5 bump fwd rd
 check_ir_took ir41_ret_eight_words mk rd
+## #1798: a program's generic struct instance in plain functions — parameter, literal, field read and
+## write, whole copy — laid out through the instance's type arguments (Types §5/§6); `lg_sum` and `main`
+## stay legacy, so the instance crosses by value in both directions.
+check_ir_took ir_generic_struct_inst sum neg bump call_lg
+check_ir_took issue1798_generic_field_deref generic_field
 ## #1813: an enum counts its layout size in a `when size(T)` guard and in a tuple's size (Types §6.1/§6.2);
 ## both read an enum as 0 bytes before.
 run when_size_enum 42
