@@ -9705,8 +9705,8 @@ ib_inst_enum_app := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : u
   }
   ## unchecked-ok: the synthesized spelling's address read as an integer to rebase it on `src`.
   wabs := unchecked bitcast(usize, rt::strbuf_base(sb))
-  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`.
   wabs1 := wabs + 2
+  ## unchecked-ok: #1994 — modular pointer difference into the process-lifetime IB_SYN arena; every consumer wraps it back with `src + s`.
   ws := unchecked (wabs1 - src)
   wbn := lower_layout::base_type_name(src, ws, wn)
   if not ib_enum_name_unique(decls, src, wbn.s, wbn.n) { return Option(IbSpan).None }
