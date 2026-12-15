@@ -1528,7 +1528,7 @@ lay out at all (#1798), and `Option(T)` or `Result(T, E)` signatures. Slice 4 ta
 which needs no generic struct:
 
 - a parameter or result spelled as a generic enum applied to the type parameters is read with each type
-  parameter replaced by its written argument (`ib_inst_enum_app`). That text exists nowhere in the
+  parameter replaced by its written argument (`ib_inst_agg_arg`). That text exists nowhere in the
   source, so it is written into an arena of its own that lives as long as the process
   (`ib_syn_strbuf`), and answered as a span rebased on `src`, as `lower::fill_inferred_targs` writes a
   synthesized callee name. The layout then reads `Option(u8)` as if it were written. A caller's arena
