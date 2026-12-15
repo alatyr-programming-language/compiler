@@ -10151,6 +10151,10 @@ check_ir_took ir_enum_inst_cross sum code wrap unwrap flag fcode
 ## fixture's `## expect:` on all four backends, whose other selectors decline the wider-than-eight case.
 check_ir_took ir_sret_mixed mk mk5 bump fwd rd
 check_ir_took ir41_ret_eight_words mk rd
+## #2125 slice 1: a callee with seven, eight or nine parameters is selected from the shared IR, reading
+## the seventh and later from the caller's stack; its legacy caller pushes them (the value rides the
+## fixture's `## expect:` on every backend).
+check_ir_took ir_stack_params p7 p8 p9
 ## #1813: an enum counts its layout size in a `when size(T)` guard and in a tuple's size (Types §6.1/§6.2);
 ## both read an enum as 0 bytes before.
 run when_size_enum 42
