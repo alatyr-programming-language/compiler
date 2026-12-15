@@ -134,6 +134,63 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.17 — 2026-12-15
+
+- **The shared IR lays out a generic struct instance in a plain function (#1798, epic #1992).** An
+  instance such as `Pair(u64)` or `Box(S)` used as a parameter, a local, a literal or a field was refused
+  by the IR builder, so the function stayed on the legacy x86_64 emitter, where `deref(b.p)` through a
+  `ptr(T)` field of `Box(S)` answered 36 for 42. The builder now types each field through the
+  instance's type arguments (Types §5/§6) and takes an instance whose fields are all 8-byte integer or
+  pointer words. Such functions are built by the shared IR on every backend. Narrower, float, array and
+  aggregate fields, and generic struct results, are later slices.
+- **`scripts/metrics.sh` reports each criterion of the landing-loop epic (#2070).** The hosted gate time
+  line now gives the median of the last ten runs. New lines report gate runs per landing, the
+  first-parent "baselines follow" commits of the window, the open `reseed-owed` items aged from the
+  time each was labelled (`n/a`, never 0, when gh cannot say), and the queue wait: per merged PR, from
+  its last trusted `queue-head:` enqueue comment to the merge, with the median, the longest and the PRs
+  over 4 h. The pre-gate wall time says `n/a` and points to #2078, which records it.
+- **A red gate names its cause class (#2071).** Every verdict of the parallel gate but GREEN is now
+  followed by `*** FULL GATE CLASS: <class> ***`, one of `infra`, `pr`, `baseline`, `oracle-owed` and
+  `reseed-owed`, so a run says whether the PR needs a fix, the integrator owes a step, or the runner
+  broke. The x86 legacy ratchet is a stage of its own, `x86-legacy`, rather than a red `ir-verifier`;
+  a red before the first stage names the check that failed and its exit code
+  (`before-parts[strict-forms rc=1]`); every stage prints its wall time; and `scripts/metrics.sh`
+  counts the window's hosted gate runs by class, and its cancelled runs by whether a later run of the
+  same branch replaced them.
+- A landing's baselines follow (the xbackend line, the IR floors, the x86 legacy ceilings) now rides
+  inside the next landing's merge commit in every common path, never as a `chore(gates): baselines
+  follow` commit of its own: the queue carries it on a main that moved past the gated object (only the
+  lines that still apply there), a solo landing's merge carries the pending follow
+  (`ALATYR_LAND_CARRY_FOLLOW`) and records its own for the next merge (`ALATYR_LAND_DEFER_FOLLOW`), and
+  a follow of floors and ceilings alone waits for the next merge however long. Each carrying merge
+  names the gated object in its `Baselines-follow:` section and is checked by `land.sh`
+  (`follow_merge_ok`) and by the queue, which refuse any figure off the quoted gate lines (#2074).
+- The merge queue no longer stops while a seed promotion waits for the integrator: `--enqueue N=SHA
+  --promotion "<one sentence>."` pre-states the reading of the seed delta, and a green promotion whose
+  members all carry one lands in the pass that gates it; any other hold is dropped after
+  `ALATYR_QUEUE_PROMOTION_HOLD` (2 h), its members leaving the queue labelled `reseed-owed`, and the
+  other queued PRs go on (#2103).
+- The merge queue no longer jams on a PR that changes `.github/workflows/**`, which its token cannot
+  push: such a PR leaves the queue labelled `needs-hand-land` for the integrator to land by hand, and
+  the other queued PRs are composed, gated and landed without it (#2115).
+- **The sweeps part runs on the build job's checked Stage1 (#2117).** `scripts/sweeps.sh` no longer
+  rebuilds Stage1 from the seed in a gate part (about 12 minutes on the hosted runner): given
+  `ALATYR_FULL_SHARED_BUILD`, it takes the binary `full.sh` installed, and refuses one whose sha256 is
+  not the build job's, before the sweeps and again after them, so `progen` and the container matrix
+  measure the checked binary too. Without it, local runs build from the seed as before.
+  `scripts/sweeps.sh --self-test` plants a swapped, corrupted, foreign and clobbered binary.
+- **`scripts/metrics.sh` reads #2070 criterion 1 against abandoned cancels only (#2119).** A new row,
+  `cancelled for criterion 1`, gives the window's hand-cancelled or renamed-away gate runs over all its
+  runs, e.g. `13/111 = 11.7% (abandoned/other only; 9 superseded-by-same-branch excluded as queue
+  recomposition)`, and whether that is within the 10 % cap. A run cancelled because a later run of the
+  same branch replaced it is the landing queue recomposing a stack, not a wasted gate; it stays in the
+  `gate verdicts` breakdown but no longer counts against the cap.
+- x86_64 selects a function with more than six parameters from the shared IR, reading the seventh and
+  later from the caller's stack in the SysV layout the legacy emitter uses, so a legacy caller reaches
+  an IR-built callee of any arity (#2125, slice 1). A call with more than six arguments, and a function
+  that returns through the hidden result pointer with a parameter past the fifth, stay on the legacy
+  emitter. PATCH.
+
 ## 0.8.16 — 2026-12-12
 
 - The shared IR builds pointer arithmetic `p + n` / `p - n` over any pointee as a byte offset,
