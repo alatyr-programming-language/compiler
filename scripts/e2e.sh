@@ -10164,6 +10164,9 @@ check_ir_took issue2005_two_tparam_inst neg__u8__i32 wid__u8__i32 neg__u8__i8 ne
 ## #1994 slice 3, #1585: instances at a struct or enum type argument, their aggregate parameters and
 ## `-> T` results in the plain aggregate convention, called from IR-built callers (`via` stays legacy).
 check_ir_took ir_inst_agg pick__u64__ir_inst_agg__S2 pick__u64__ir_inst_agg__E id__ir_inst_agg__S3 fst__ir_inst_agg__S2 bound code tagged three second legacy main
+## #1994 slice 4: instances whose signature applies a generic enum to scalar type arguments
+## (`Option(T)`, `Result(T, E)`), called from IR-built `main`; `mkv` and `via` stay legacy.
+check_ir_took ir_inst_enum_app first_or__u8 first_or__i32 first_or__i64 pass__u64 is_ok__u16__u8 ok_or__u16__u8 mk__i64 main
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
