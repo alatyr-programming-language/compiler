@@ -2892,10 +2892,23 @@ ib_vty_is_agg := fn(t : VTy) -> bool {
 ## The struct type named `[s, s+n)`, when the builder lays it out (see the band comment).
 ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbSt) {
   bv : IbB = deref(bp)
-  sdi := lower_layout::struct_decl_of(bv.decls, bv.src, s, n)
-  if sdi < 0 { return Option(IbSt).None }
+  mut sdi := lower_layout::struct_decl_of(bv.decls, bv.src, s, n)
+  ## #1798: an instance spelled whole (`Box(S)`) is resolved by its head.
+  if sdi < 0 {
+    bn := lower_layout::base_type_name(bv.src, s, n)
+    if bn.n == n { return Option(IbSt).None }
+    sdi = lower_layout::struct_decl_of(bv.decls, bv.src, bn.s, bn.n)
+    if sdi < 0 { return Option(IbSt).None }
+    gd : Decl = deref(ib_decl_ptr(bv.decls, usize(sdi)))
+    if not gd.is_generic { return Option(IbSt).None }
+  }
   d : Decl = deref(ib_decl_ptr(bv.decls, usize(sdi)))
-  if d.is_generic { return Option(IbSt).None }
+  if d.is_generic {
+    full : IbSpan = ib_type_span_full(bv.src, s, n)
+    isz := ib_struct_inst_size(bp, a, usize(sdi), full.s, full.n)
+    if isz == 0 { return Option(IbSt).None }
+    return Option(IbSt).Some(IbSt(di = usize(sdi), s = full.s, n = full.n, size = isz, align = 8))
+  }
   lk := lower_layout::layout_kind(bv.decls, bv.src, s, n, a)
   ## Slice 3e: a `@packed` struct is laid out byte-exactly by `lower_layout::field_byte_place` (the one
   ## answer for every tier), `@offset` and `@endian` fields included. It stays a LOCAL value: every place
@@ -2961,6 +2974,73 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
   if packed { al = 1 }
   Option(IbSt).Some(IbSt(di = usize(sdi), s = s, n = n, size = sz, align = al))
 }
+## #1798: the size of instance `[s, s+n)` (spelled whole) of the generic struct declared at `di` (`Box(S)`,
+## `Pair(u64)`), or 0 when the builder does not lay it out; `ib_struct_named` makes the `IbSt`. Types
+## §5/§6 lay a monomorphised struct out exactly as the concrete struct with each type parameter replaced
+## by its argument, so every field is typed through the instance (`ib_fld_span`). This slice takes the
+## shape where that layout and the one `lower_layout` gives the instance (the legacy emitters' image)
+## are one image whatever tier names it: every field, substituted, is an 8-byte integer or pointer kernel
+## scalar with no layout attribute, at byte `8 * i`, and the instance is exactly its fields' words.
+## A bare generic name (`Box`) names no instance and lays out nothing. Any other instance — a narrower,
+## `bool`, float, array or aggregate field, an attribute — stays refused where it was asked. The answer is a
+## size, not an `Option(IbSt)`, so that this function stays one the x86 selector takes. In the word tier
+## a one-word field follows the words before it, so field `i` is at byte `8 * i`; the instance's size,
+## checked against its fields' words, confirms the image without a per-field place.
+ib_struct_inst_size := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, s : usize, n : usize) -> usize {
+  bv : IbB = deref(bp)
+  bn := lower_layout::base_type_name(bv.src, s, n)
+  if bn.n == n { return 0 }
+  lk := lower_layout::layout_kind(bv.decls, bv.src, s, n, a)
+  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) { return 0 }
+  if lower_layout::struct_align_attr(bv.decls, bv.src, s, n) >= 1 { return 0 }
+  st0 := IbSt(di = di, s = s, n = n, size = 0, align = 8)
+  d : Decl = deref(ib_decl_ptr(bv.decls, di))
+  mut f := d.fields_head
+  mut nf : usize = 0
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        if fd.wsize != 1 { return 0 }
+        if lower_layout::field_align_attr(bv.src, fd.ns) >= 0 or lower_layout::field_offset_attr(bv.src, fd.ns) >= 0
+          or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return 0 }
+        sp : IbSpan = ib_fld_span(bp, a, st0, fq)
+        t : VTy = sema::sema_vty_scalar(bv.src, sp.s, sp.n)
+        c : VCls = t.cls
+        match c {
+          VcInt => { if t.bytes != 8 { return 0 } }
+          VcPtr => {}
+          VcAbsent | VcUnknown | VcLit | VcBool | VcFloat | VcAgg => { return 0 }
+        }
+        nf = nf + 1
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  if nf == 0 { return 0 }
+  sz := lower_layout::layout_type_size_bytes(bv.decls, bv.src, s, n, a)
+  if sz != 8 * nf { return 0 }
+  sz
+}
+## #1798: the type span field `fq` of struct `st` has in `st`: its declared span, or — when `st` is an
+## instance of a generic struct and the field's type is one of its type parameters — the instance's type
+## argument at that parameter's position (the substitution `ib_variant_comp_span_in` makes for a generic
+## enum's component). An empty span when the instance spells no argument there. Asking emits nothing.
+ib_fld_span := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fq : ptr(mut FieldDecl)) -> IbSpan {
+  bv : IbB = deref(bp)
+  fd := deref(ast::fld_p(fq))
+  d : Decl = deref(ib_decl_ptr(bv.decls, st.di))
+  if d.is_generic {
+    pos := lower_layout::param_pos(bv.decls, st.di, bv.src, fd.ts, fd.tl, a)
+    if pos >= 0 {
+      bn := lower_layout::base_type_name(bv.src, st.s, st.n)
+      ta := lower_layout::typearg_at(bv.src, bn.s, bn.n, usize(pos))
+      return IbSpan(s = ta.s, n = ta.n)
+    }
+  }
+  IbSpan(s = fd.ts, n = fd.tl)
+}
 ## The struct type of a struct local bound with declaration `sd` and type span `[ts, ts+tn)`.
 ib_struct_bound := fn(bp : ptr(mut IbB), in out a : rt::Arena, sd : usize, ts : usize, tn : usize) -> Option(IbSt) {
   so : Option(IbSt) = ib_struct_named(bp, a, ts, tn)
@@ -2979,7 +3059,8 @@ ib_struct_padded := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bo
     match f {
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        fks : IbSpan = ib_fld_span(bp, a, st, fq)
+        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
         match ko {
           Some(k) => { w = w + usize(kty_bytes(k.ty)) }
           None => {
@@ -2995,7 +3076,7 @@ ib_struct_padded := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bo
   w != st.size
 }
 ## Is every field of struct `st` one kernel scalar (no array field)?
-ib_struct_scalar_fields := fn(bp : ptr(mut IbB), st : IbSt) -> bool {
+ib_struct_scalar_fields := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
   bv : IbB = deref(bp)
   d : Decl = deref(ib_decl_ptr(bv.decls, st.di))
   mut f := d.fields_head
@@ -3003,7 +3084,8 @@ ib_struct_scalar_fields := fn(bp : ptr(mut IbB), st : IbSt) -> bool {
     match f {
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        fks : IbSpan = ib_fld_span(bp, a, st, fq)
+        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
         match ko { Some(k) => {}; None => { return false } }
         f = fd.next
       }
@@ -3022,7 +3104,8 @@ ib_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, f
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
-          ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+          fks : IbSpan = ib_fld_span(bp, a, st, fq)
+          ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
           match ko {
             Some(k) => {
               fp := lower_layout::field_byte_place(bv.decls, bv.src, st.s, st.n, fs, fl, a)
@@ -5246,7 +5329,7 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
       sto : Option(IbSt) = ib_struct_named(bp, a, ts, tn)
       match sto {
         Some(st) => {
-          if not ib_struct_scalar_fields(bp, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
+          if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
           if lower_layout::global_word_struct_cells(d) != i64(ib_struct_nfields(bp, st)) { return Option(IbSt).None }
           return sto
         }
@@ -5372,7 +5455,7 @@ ib_struct_word_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> 
   ## whose upper bytes are zero (the object was zeroed, or copied from a legacy canonical word), and a
   ## legacy reader loads the whole word: that is the canonical word only for an UNSIGNED narrow field or a
   ## `bool`, so a signed one keeps the struct from crossing, and so does any narrow field nested deeper.
-  if not ib_struct_scalar_fields(bp, st) {
+  if not ib_struct_scalar_fields(bp, a, st) {
     io : Option(Construct) = ib_struct_image_why(bp, a, st, IbNk.NkUnsigned, true)
     match io { Some(ic) => { return io }; None => {} }
     fn_set_agg_field(ib_b_f(bp))
@@ -5404,7 +5487,7 @@ ib_struct_ptr_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> O
   }
   ## IR-39 (#1786): a struct with an array or aggregate field, when its WORD-tier image is proved
   ## (`ib_struct_image_why`); its own scalar fields may be narrower than their words, as above.
-  if not ib_struct_scalar_fields(bp, st) {
+  if not ib_struct_scalar_fields(bp, a, st) {
     io : Option(Construct) = ib_struct_image_why(bp, a, st, IbNk.NkAny, false)
     match io { Some(ic) => { return io }; None => {} }
     fn_set_agg_field(ib_b_f(bp))
@@ -5483,7 +5566,8 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
         fd := deref(ast::fld_p(fq))
         fp := lower_layout::field_byte_place(bv.decls, bv.src, st.s, st.n, fd.ns, fd.nl, a)
         if not fp.addressable or fp.off != i64(8 * w) { return ib_image_no(pm, IbImgNo.InImage) }
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        fks : IbSpan = ib_fld_span(bp, a, st, fq)
+        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
         match ko {
           Some(k) => {
             if kty_bytes(k.ty) != 8 {
