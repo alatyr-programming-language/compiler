@@ -2039,7 +2039,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                 None => {
                   ## Slice 3: a `T` parameter at a struct or enum argument takes the address of a
                   ## caller-owned copy (`ib_arg`), the instance's convention (`ib_build_inst`).
-                  pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, pm.ts, pm.tl)
+                  pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
                   match pao {
                     Some(pa) => {
                       mut ps : Param = pm
@@ -2138,7 +2138,7 @@ ib_gen_call_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, 
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   if d.ret_tl == 0 or na != d.arity { return Option(IbSt).None }
   g : IbGenSub = ib_call_inst(bp, a, di, ah)
-  rao : Option(IbSpan) = ib_inst_agg_arg(ib_b_decls(bp), ib_b_src(bp), g, d.ret_ts, d.ret_tl)
+  rao : Option(IbSpan) = ib_inst_agg_arg(ib_b_decls(bp), ib_b_src(bp), g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
   match rao { Some(ra) => { return ib_agg_named(bp, a, ra.s, ra.n) }; None => {} }
   Option(IbSt).None
 }
@@ -2148,7 +2148,7 @@ ib_gen_call_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, 
 ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGenSub) -> Option(IbSt) {
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
-  rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.ret_ts, d.ret_tl)
+  rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
   match rao {
     Some(ra) => {
       mut rfc := false
@@ -9532,7 +9532,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
     match rso {
       Some(rt0) => { rk = rt0.k; has_ret = true }
       None => {
-        rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.ret_ts, d.ret_tl)
+        rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
         match rao {
           Some(ra) => {
             rr : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, sig_fc)
@@ -9580,7 +9580,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
               ## Slice 3: a parameter spelled exactly as a type parameter whose argument is a struct or
               ## enum arrives as the address of a caller-owned copy, as a plain function's aggregate
               ## parameter does (`ib_agg_param`), bound at the written argument.
-              pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, pm.ts, pm.tl)
+              pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
               match pao {
                 Some(pa) => {
                   mut ps : Param = pm
@@ -9633,14 +9633,147 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
 }
 ## Slice 3: the written argument an instance's signature spelling `[s, s+n)` stands for, when the spelling
 ## is exactly one of `g`'s type parameters and that argument is a struct or enum name (`ib_targ_agg`).
-## `None` for any other spelling: those stay with `ib_inst_ty`.
-ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> Option(IbSpan) {
+## Slice 4: or the substituted spelling of a generic enum applied to the type parameters (`Option(T)`,
+## `ib_inst_enum_app`), for generic declaration module `[ms, ms+ml)`. `None` for any other spelling:
+## those stay with `ib_inst_ty`.
+ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : usize, ml : usize, s : usize, n : usize, in out a : rt::Arena) -> Option(IbSpan) {
   wo : Option(IbSpan) = ib_tparam_arg(src, g, s, n)
   match wo {
-    Some(w) => { if ib_targ_agg(decls, src, w.s, w.n) { return wo } }
+    Some(w) => {
+      if ib_targ_agg(decls, src, w.s, w.n) { return wo }
+      return Option(IbSpan).None
+    }
     None => {}
   }
-  Option(IbSpan).None
+  ib_inst_enum_app(decls, src, g, ms, ml, s, n, a)
+}
+## Slice 4 (#1994): the spelling an instance's signature type `[s, s+n)` takes when it applies a generic
+## enum to `g`'s type parameters (`Option(T)`, `Result(T, E)`), each replaced by its written argument. The
+## text exists nowhere in the source, so it is written into the arena and answered as a span rebased on
+## `src` (`unchecked (addr - src)`, which every reader wraps back with `src + s`), as
+## `lower::fill_inferred_targs` writes a synthesized callee name; the layout then reads it as it reads a
+## written `Option(u64)`. It is answered only when
+## - every type parameter it names is bound to a built-in scalar name, not a pointer and not a float
+##   (`ib_targ_scalar`): such a name means the same in every module, as slice 1 says of its arguments;
+## - the base names a generic enum, the only enum and the only type of that name among the declarations,
+##   so every module that resolves it, a selector's included, reaches the same declaration; and the
+##   whole spelling resolves alike from the published module and from module `[ms, ms+ml)`, where the
+##   generic writes it (`lower_layout::type_span_resolves_alike`, the call side's check);
+## - the instance is not niche-folded: a folded `Option(ptr(…))` stays where it was.
+## `None` otherwise, and the instance or the call stays refused.
+ib_inst_enum_app := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : usize, ml : usize, s0 : usize, n0 : usize, in out a : rt::Arena) -> Option(IbSpan) {
+  ## A signature's span may stop at the base name; its `(…)` follows in the source.
+  full : IbSpan = ib_type_span_full(src, s0, n0)
+  s := full.s
+  n := full.n
+  if not ib_names_tparam(src, g, s, n) { return Option(IbSpan).None }
+  bn := lower_layout::base_type_name(src, s, n)
+  if bn.n == n or ib_names_tparam(src, g, bn.s, bn.n) { return Option(IbSpan).None }
+  mut maxw : usize = g.t.tl
+  if g.t.tl2 > maxw { maxw = g.t.tl2 }
+  if g.t.tl3 > maxw { maxw = g.t.tl3 }
+  ## Two leading spaces: a reader looking left of the span for a `::` qualifier (`type_path_head` reads
+  ## the two bytes before it) then reads them, not a neighbouring buffer's bytes nor, for the arena's
+  ## first buffer, the unmapped byte below it. `sb_byte` keeps 8 bytes of slack past the last one.
+  mut sb := ib_syn_strbuf(a, 2 + n * (maxw + 1) + 8)
+  k0 := rt::push_str(sb, "  ")
+  mut wn : usize = 0
+  mut i : usize = 0
+  while i < n {
+    starts := lower_layout::ll_ident_byte(src, s + i) and (i == 0 or not lower_layout::ll_ident_byte(src, s + i - 1))
+    if starts {
+      mut j : usize = i
+      while j < n and lower_layout::ll_ident_byte(src, s + j) { j = j + 1 }
+      wo : Option(IbSpan) = ib_tparam_arg(src, g, s + i, j - i)
+      match wo {
+        Some(w) => {
+          if not ib_targ_scalar(decls, src, w.s, w.n) { return Option(IbSpan).None }
+          k1 := rt::push_str(sb, str_at((src + w.s), w.n))
+          wn = wn + w.n
+        }
+        None => {
+          k2 := rt::push_str(sb, str_at((src + s + i), j - i))
+          wn = wn + (j - i)
+        }
+      }
+      i = j
+    } else {
+      k3 := rt::push_str(sb, str_at((src + s + i), 1))
+      wn = wn + 1
+      i = i + 1
+    }
+  }
+  ## unchecked-ok: the synthesized spelling's address read as an integer to rebase it on `src`.
+  wabs := unchecked bitcast(usize, rt::strbuf_base(sb))
+  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`.
+  wabs1 := wabs + 2
+  ws := unchecked (wabs1 - src)
+  wbn := lower_layout::base_type_name(src, ws, wn)
+  if not ib_enum_name_unique(decls, src, wbn.s, wbn.n) { return Option(IbSpan).None }
+  edi := lower_layout::enum_decl_of(decls, src, wbn.s, wbn.n)
+  if edi < 0 { return Option(IbSpan).None }
+  ed : Decl = deref(ib_decl_ptr(decls, usize(edi)))
+  if not ed.is_generic or ed.kind != lower_layout::DECL_KIND_ENUM { return Option(IbSpan).None }
+  if lower_layout::is_niche_folded(src, ws, wn) { return Option(IbSpan).None }
+  if not lower_layout::type_span_resolves_alike(decls, src, ws, wn, ms, ml, 4) { return Option(IbSpan).None }
+  Option(IbSpan).Some(IbSpan(s = ws, n = wn))
+}
+## Slice 4: the arena the synthesized spellings live in, for the rest of the process. A caller's arena will
+## not do: a selector asks for an instance's result spelling through a copy of its arena (`lower::isel`'s
+## `sx_call`, `mut ca := a`) and goes on allocating from the original, which would write over the text
+## while the declaration still points at it. Mapped on first use (`rt::arena_init`; the pages are
+## touched only as they fill), and an overflow traps (`rt::bump`), never overruns.
+mut IB_SYN_ON : bool = false
+mut IB_SYN_BASE : usize = 0
+mut IB_SYN_OFF : usize = 0
+IB_SYN_CAP : usize = 67108864
+ib_syn_strbuf := fn(a : rt::Arena, cap : usize) -> rt::StrBuf {
+  ## `a` is only the shape `arena_init` fills; nothing is reserved from it.
+  mut sa := a
+  if IB_SYN_ON {
+    ## unchecked-ok: the base address `arena_init` mapped, kept as a word between calls.
+    sa.base = unchecked bitcast(ptr(mut u8), IB_SYN_BASE)
+    sa.off = IB_SYN_OFF
+    sa.cap = IB_SYN_CAP
+  } else {
+    rt::arena_init(sa, IB_SYN_CAP)
+    ## unchecked-ok: the mapped base kept as a word, read back as a pointer above.
+    IB_SYN_BASE = unchecked bitcast(usize, sa.base)
+    IB_SYN_ON = true
+  }
+  sb := rt::strbuf(sa, cap)
+  IB_SYN_OFF = sa.off
+  sb
+}
+## Slice 4: whether the written type argument `[s, s+n)` is a built-in scalar name, not a pointer and not a
+## float (`ib_name_ks`), so it can stand in a synthesized spelling read from any module.
+ib_targ_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  ko : Option(IbKS) = ib_name_ks(src, s, n)
+  match ko { Some(k) => { not kty_is_ptr(k.ty) and not ib_type_is_float(decls, src, s, n) }; None => { false } }
+}
+## Slice 4: whether the bare type name `[s, s+n)` (its last `::` segment) is declared exactly once among
+## `decls`, and as an enum: no second enum and no struct of that name anywhere.
+ib_enum_name_unique := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  mut ts := s
+  mut tn := n
+  mut i : usize = 0
+  while i + 1 < n {
+    if str_at((src + s + i), 2) == "::" { ts = s + i + 2; tn = n - i - 2 }
+    i = i + 1
+  }
+  cnt := rt::vec_len(deref(decls))
+  mut hits : usize = 0
+  mut ok := true
+  mut k : usize = 0
+  while k < cnt {
+    d : Decl = deref(ib_decl_ptr(decls, k))
+    if d.name_len == tn and streq(src, d.name_start, d.name_len, ts, tn) {
+      if d.kind == lower_layout::DECL_KIND_ENUM { hits = hits + 1 }
+      if d.kind == lower_layout::DECL_KIND_STRUCT { ok = false }
+    }
+    k = k + 1
+  }
+  ok and hits == 1
 }
 ## Slice 3: generic declaration `gi` as its instance at `t` presents its result to a target's selector: a
 ## result spelled exactly as a type parameter whose argument is a struct or enum (`ib_inst_agg_arg`) is
@@ -9651,7 +9784,7 @@ pub inst_sig_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrT
   if d.ret_tl == 0 { return d }
   tp : IbTps = ib_tps(decls, src, gi, a)
   g := ib_gen_names(src, d, tp.i1, tp.i2, tp.i3, t)
-  rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.ret_ts, d.ret_tl)
+  rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
   match rao { Some(ra) => { d.ret_ts = ra.s; d.ret_tl = ra.n }; None => {} }
   d
 }
