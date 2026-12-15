@@ -651,7 +651,9 @@ When that commit is refused after a green batch gate, nothing is pushed and ever
 `queue-failed` with a comment and a `refused at follow` queue.log line (#1386): the same inputs would
 refuse again, so the batch is not re-gated every pass. A hand
 landing gated elsewhere (omen, or `gate.yml`'s `gate.log`) runs that same command on the gated
-object, or on its oracle commit after a hand PHASE 6a, and publishes the commit it prints.
+object, or on its oracle commit after a hand PHASE 6a, and publishes the commit it prints. Since
+#2074 the queue's batches and solo landings never take this path except on a fault (below): the
+follow rides in the next merge.
 
 **The IR coverage floors follow in the same commit** (#1786, automated by #1957). The full gate's IR
 stage holds `scripts/ir_census.src.baseline` (src/ and lib/ functions the shared IR builds) and
@@ -689,9 +691,18 @@ next merge it composes onto that object, the first member's, is rebuilt by the b
 the first parent's files and `xb_follow_baseline_text` on its xbackend baseline, and a
 `Baselines-follow: <gated sha> (…)` section quoting the gate's lines. `follow_merge_ok` (land.sh) and
 `queue_follow_merge_ok` (queue.sh) refuse a merge whose baseline files differ from that by one unit,
-that moves another baseline file, whose first parent is not the gated object, or whose member changes
-a baseline file; then that merge is gated, and the pushed tip is exactly the gated object. The
-provenance walk (below) asks `follow_merge_ok` of every merge carrying the section.
+that moves another baseline file, whose first parent neither is nor contains the gated object, or
+whose member changes a baseline file; then that merge is gated, and the pushed tip is exactly the
+gated object. The provenance walk (below) asks `follow_merge_ok` of every merge carrying the section.
+No `chore(gates): baselines follow` commit enters first-parent on the common paths (#2070 criterion
+3a): a main that moved past the gated object (a promotion, a hand landing, an integrator's commit)
+still has the follow carried by the next merge composed on it, with only the lines that still apply
+there — a `<key>=A` no longer in that main's file was set by a later commit and is left out, and a
+section names the gated object, so `fm_lines_on` and `queue_pending_lines_on` give the same lines. A
+solo landing carries the pending follow in land.sh's own merge (`ALATYR_LAND_CARRY_FOLLOW`, PHASE 3)
+and records its own follow for the next merge instead of publishing it (`ALATYR_LAND_DEFER_FOLLOW`,
+PHASE 6c, checked against the commit `xb_follow` built: same files, same blobs). The queue checks
+the green solo object carries the pending follow (`queue_solo_follow_ok`) before it pushes.
 
 **What a gate reads meanwhile** (#2079). A gate's line comes only from protected, reproducible
 sources: the tree under test, and origin/main's history as the checkout has it. Nothing the queue
@@ -707,21 +718,27 @@ ceilings are never read this way: lagging, they are only looser, and the queue's
 the carrying merge.
 
 A follow is **never dropped and never zeroed**: a ceiling left looser than `main` measures lets a
-landing regress by up to the slack and still pass (#2070 criterion 5). When the next merge cannot
-carry it — `main` moved past the gated object, a solo landing (land.sh gates `main` as it stands),
-land.sh or the queue refused the carrying merge, or land.sh could not run — the queue publishes the
-old follow commit at once and composes the batch again on it. On a moved `main` it applies each
-`<key>=A` still in `main`'s file; a key a later commit set is that commit's. An xbackend move is
-relative, so when a commit after the gated object changed the xbackend line the queue **hands over**:
-it keeps the record, publishes nothing, and ends each pass with `HAND OVER` in queue.log. The
-integrator publishes the follow by hand, or removes the record when `main` already carries it. A
-follow that cannot be published stays recorded and ends the pass; a human looks at queue.log. With
-nothing queued for 24 h (`ALATYR_QUEUE_FOLLOW_IDLE`), the queue publishes the old follow commit too.
+landing regress by up to the slack and still pass (#2070 criterion 5). Only a fault publishes the old
+follow commit, at once, on `main` as it stands, and the batch is composed again on it: land.sh or the
+queue refused the carrying merge, land.sh could not run, or a solo landing's land.sh refused to carry
+it (`LAND REFUSED (pending follow)`). Each is a standalone follow commit in first-parent and worth a
+look in queue.log. When `main` already carries the follow (a merge with its section), the record is
+cleared. An xbackend move is relative, so when a commit after the gated object changed the xbackend
+line the queue **hands over**: it keeps the record, publishes nothing, and ends each pass with `HAND
+OVER` in queue.log. The integrator carries the follow by hand (below), or removes the record when
+`main` already carries it. A follow that cannot be published stays recorded and ends the pass; a human
+looks at queue.log. With nothing queued for 24 h (`ALATYR_QUEUE_FOLLOW_IDLE`), a follow that moves the
+xbackend line is published as the old commit, since until a merge carries it every gate on `main`
+reads that line short; a follow of floors and ceilings alone waits for the next merge however long.
 **A hand landing refuses while a follow is pending** (`land_pending_follow_check`, PHASE 0: any
 worktree of the repository holding `target/queue/pending-follow/gated`). Enqueue the PR instead, or
-publish the follow first with `land.sh --baselines-follow <main> <queue
-worktree>/target/queue/pending-follow/lines <PR>...` on omen and remove that record. The hand
-landing's own PHASE 6c commit follows as before.
+carry it in the hand landing's own merge: on omen, with the queue between passes, run
+`ALATYR_LAND_CARRY_FOLLOW=<queue worktree>/target/queue/pending-follow
+ALATYR_LAND_DEFER_FOLLOW=<your worktree>/target/deferred-follow bash scripts/land.sh <PR>`. After the
+push the queue finds the carrier and clears its record; then move the deferred record into the
+queue's place (`rm -rf <queue>/target/queue/pending-follow && mv <your>/target/deferred-follow
+<queue>/target/queue/pending-follow`), so the next merge carries this landing's follow too. A hand
+landing without `ALATYR_LAND_DEFER_FOLLOW` still publishes its PHASE 6c commit, a standalone follow.
 
 When the gate ran on `.github/workflows/gate.yml` rather than locally, do PHASE 6a by hand on the
 detached merge. Run `--check-delta "$BASE_MANIFEST" corpus.manifest scripts/corpus.expected-delta`
