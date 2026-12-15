@@ -2232,21 +2232,21 @@ mut WAT_RET_TUPLE := 0
 ## Zero → no substitution. (The A64_* dual; WAT labels are function-local, so each emitted function
 ## gets its own deterministic monotonic namespace. The allocator is reset at emit_wat_body entry so
 ## repeated generic instances and repeated program emissions are independent of prior backend state.)
-mut WAT_SUB_GPS := 0    ## the generic type-param NAME span start …
+mut WAT_SUB_GPS : usize = 0    ## the generic type-param NAME span start …
 mut WAT_SUB_GPL : usize = 0    ## … and length (0 = no active substitution)
-mut WAT_SUB_ITS := 0    ## the instance's concrete type span start …
-mut WAT_SUB_ITL := 0    ## … and length (non-zero while emitting an instance = instance mode)
+mut WAT_SUB_ITS : usize = 0    ## the instance's concrete type span start …
+mut WAT_SUB_ITL : usize = 0    ## … and length (non-zero while emitting an instance = instance mode)
 ## 2nd/3rd LEADING type-param of a 2/3-type-param generic (`pick3(A, B, C, …)`): NAME → instance-type
 ## substitution for the 2nd (GPS2/GPL2 → ITS2/ITL2) and 3rd (GPS3/GPL3 → ITS3/ITL3). 0 = absent. The
 ## A64_SUB_*2/*3 dual.
 mut WAT_SUB_GPS2 := 0
 mut WAT_SUB_GPL2 : usize = 0
-mut WAT_SUB_ITS2 := 0
-mut WAT_SUB_ITL2 := 0
+mut WAT_SUB_ITS2 : usize = 0
+mut WAT_SUB_ITL2 : usize = 0
 mut WAT_SUB_GPS3 := 0
 mut WAT_SUB_GPL3 : usize = 0
-mut WAT_SUB_ITS3 := 0
-mut WAT_SUB_ITL3 := 0
+mut WAT_SUB_ITS3 : usize = 0
+mut WAT_SUB_ITL3 : usize = 0
 ## Check the EFFECTIVE value parameters of the current function. Generic instances substitute the
 ## active type-parameter spans before asking the shared ABI-fence predicate; comptime `type` params
 ## have no runtime boundary and are skipped.
@@ -2345,12 +2345,12 @@ wat_ovl_decl_at_span := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
 ## Resolved-type-arg OUT registers (avoid returning a multi-word span from a helper — the frozen seed
 ## can truncate such a return in some call contexts). wat_resolve_typearg writes here; callers read it.
 ## S2/N2, S3/N3 = the 2nd/3rd leading type-arg of a multi-type-param call.
-mut WAT_TA_S := 0
-mut WAT_TA_N := 0
-mut WAT_TA_S2 := 0
-mut WAT_TA_N2 := 0
-mut WAT_TA_S3 := 0
-mut WAT_TA_N3 := 0
+mut WAT_TA_S : usize = 0
+mut WAT_TA_N : usize = 0
+mut WAT_TA_S2 : usize = 0
+mut WAT_TA_N2 : usize = 0
+mut WAT_TA_S3 : usize = 0
+mut WAT_TA_N3 : usize = 0
 ## comptime FIELD-unroll context (`Stmt::CompFor` over `typeinfo(T).fields`). Set/restored per field in
 ## the CompFor arm; WAT_CF_VAR_L == 0 = NOT inside a field unroll (all `v.(f)`/`f.type` inert). `v.(f)`
 ## (Expr::CompField) reads the CURRENT field (WAT_CF_FLD_*) of `v`; `f.type` (a type-arg) → WAT_CF_TY_*.
