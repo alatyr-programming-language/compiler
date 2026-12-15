@@ -70,6 +70,15 @@ pf_child() {
   c="$(git -C "$ROOT" rev-list --first-parent --reverse "$1..$2" 2>/dev/null | head -n 1)"
   [ -n "$c" ] && [ "$(git -C "$ROOT" rev-parse -q --verify "$c^1" 2>/dev/null)" = "$1" ] && echo "$c"
 }
+## pf_later B TIP -> the oldest commit on TIP's first-parent chain after B whose message has a
+## `Baselines-follow: <B>` section; nothing when none has (#2074: carried on a main that moved past B)
+pf_later() {
+  local c
+  for c in $(git -C "$ROOT" rev-list --first-parent --reverse "$1..$2" 2>/dev/null); do
+    git -C "$ROOT" log -1 --format=%B "$c" | grep -q "^Baselines-follow: $1\\( \\|\$\\)" && { echo "$c"; return 0; }
+  done
+  return 0
+}
 ## pf_carrier C B -> 0 C carries B's follow (prints merge|commit), 3 it carries none, 1 it claims one that
 ## does not check (the reasons printed)
 pf_carrier() {
@@ -113,9 +122,18 @@ pf_resolve() { # dir -> 0, 1 refuse
     pf_move "$btxt" "$(cat "$ROOT/$XB")" "$tree"
     echo "pending follow applied: none (this tree carries its own xbackend line: $tree)"; return 0
   fi
-  ## 2. origin/main's history carries the follow of the base.
-  if c="$(pf_child "$base" "$tip")"; then
+  ## 2. origin/main's history carries the follow of the base: its first-parent child, or (#2074) the
+  ##    first later merge on that chain whose section names the base — the follow rode in the next
+  ##    merge on a main that moved past the base (land.sh follow_merge_ok then holds the xbackend move
+  ##    to the line the base itself had).
+  c="$(pf_child "$base" "$tip")"; rc=3
+  if [ -n "$c" ]; then
     kind="$(pf_carrier "$c" "$base")"; rc=$?
+  fi
+  if [ "$rc" = 3 ] && c2="$(pf_later "$base" "$tip")" && [ -n "$c2" ] && [ "$c2" != "$c" ]; then
+    c="$c2"; kind="$(pf_carrier "$c" "$base")"; rc=$?
+  fi
+  if [ -n "$c" ]; then
     [ "$rc" = 1 ] && { printf '%s\n' "$kind"; rm -rf "$dir"; return 1; }
     if [ "$rc" = 0 ]; then
       ctxt="$(git -C "$ROOT" show "$c:$XB" 2>/dev/null)"
@@ -152,7 +170,7 @@ pf_window() { # dir manifest baseline log -> 0 class baseline, 1 not
 }
 
 pf_self_test() {
-  local t n=0 bad="" here="$PWD" b0 g m fc lane out rc held xb fake
+  local t n=0 bad="" here="$PWD" b0 g m mx fc lane out rc held xb fake
   t="$(mktemp -d)" || return 1
   ck() { n=$((n + 1)); [ "$2" = 0 ] || bad="$bad $1"; }
   export GIT_AUTHOR_NAME=pf GIT_AUTHOR_EMAIL=pf@example.invalid GIT_COMMITTER_NAME=pf GIT_COMMITTER_EMAIL=pf@example.invalid
@@ -237,6 +255,17 @@ pf_self_test() {
   out="$(ALATYR_PENDING_FOLLOW_XB="bash $t/xb-holds-on-b0" bash scripts/pending_follow.sh --window "$t/pf" mf bl "$t/wl")"; rc=$?
   [ "$rc" = 1 ]
   ck "red-against-a-follow-from-history-called-class-baseline($out)" $?
+  # 11. #2074: main moved past G (an integrator commit X), and the next merge carried G's follow on X.
+  #     A gate on G finds that merge further up the first-parent chain and reads its line.
+  git switch -q --detach g; echo x > x.txt; git add x.txt; git commit -q -m 'chore: moved' -m body
+  git merge -q --no-ff -m 'merge #8: planted' m8
+  mx="$(bash scripts/land.sh --follow-into-merge "$(git rev-parse HEAD)" "$t/lines" "$g" 8 2>/dev/null |
+       sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+1 rows+3 floors+0$/\1/p')"
+  git switch -q lane; [ -n "$mx" ] && main_at "$mx" && r
+  [ "$rc" = 0 ] && [ "$(git rev-parse "$mx^1^1")" = "$g" ] &&
+    [ "$(printf '%s\n' "$out" | tail -n 1)" = "pending follow applied: $mx (the follow of $g, carried on refs/remotes/origin/main by the merge $mx)" ] &&
+    [ "$(head -n 2 "$t/pf/$XB" | tr '\n' ' ')" = 'paths=907 rows=2490 ' ] && [ ! -e "$t/pf/window" ]
+  ck "follow-carried-on-a-moved-main-not-read-from-history($out)" $?
   # 10. A pushed tag named origin/main (a short name outranks the remote-tracking ref) pointing at the
   #     carrying merge: never read; the remote-tracking ref (G, a window base) is, by its full name.
   main_at "$g"; git tag origin/main "$m" 2>/dev/null; r
@@ -246,11 +275,12 @@ pf_self_test() {
   git tag -d origin/main >/dev/null 2>&1
   cd "$here"; rm -rf "$t"; unset -f ck r main_at
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
-  if [ -n "$bad" ] || [ "$n" != 10 ]; then
-    echo "*** pending_follow self-test: FAILED ($n checks, expected 10):$bad ***"; return 1
+  if [ -n "$bad" ] || [ "$n" != 11 ]; then
+    echo "*** pending_follow self-test: FAILED ($n checks, expected 11):$bad ***"; return 1
   fi
   echo "ok   pending_follow self-test: $n checks — the line is the tree's or origin/main history's, never a ref's;"
-  echo "     a carrier that does not check refuses; a window red is class baseline only when --base B^1 holds (#2079)"
+  echo "     a carrier that does not check refuses; a window red is class baseline only when --base B^1 holds (#2079);"
+  echo "     a follow carried on a main that moved past its base is read from history too (#2074)"
 }
 
 case "${1:-}" in
