@@ -30,14 +30,13 @@ pub codepoint_count := fn(s : str) -> usize {
 ## length, viewed as a plain byte slice.
 pub bytes := fn(s : str) -> Slice(u8) { return Slice(u8)(ptr = s.ptr, len = s.len) }
 
-## `str_at` — a `str` **view** over the `n` raw bytes at address `p` (§3.6): the raw
-## inverse of `bytes`, encapsulating the `usize → ptr(u8) → Slice(u8) → str`
-## reinterpretation so a caller scanning a byte buffer by address (a lexer reading
-## `base + offset`) names a lexeme in **one** step instead of three. **Unchecked**: the
-## bytes are assumed valid UTF-8 and the view aliases storage the caller keeps alive —
-## the unsafety lives here, not at every call site. No copy; the view shares the bytes.
-pub str_at := fn(p : usize, n : usize) -> str {
-  sl := Slice(u8)(ptr = unchecked bitcast(ptr(u8), p), len = n)
+## `str_at` — a `str` **view** over the `n` raw bytes at `p` (Stdlib appendix §3.6, STD-14): the raw
+## inverse of `bytes`, so a caller scanning a byte buffer (a lexer reading `src + offset`, a byte
+## offset under Memory §4.5, MEM-17) names a lexeme in one step. **Unchecked** (CG-7): the bytes are
+## assumed valid UTF-8 and the view aliases storage the caller keeps alive, so every call is written
+## inside an `unchecked` grant. No copy; the view shares the bytes.
+pub str_at := fn(p : ptr(u8), n : usize) -> str {
+  sl := Slice(u8)(ptr = p, len = n)
   unchecked bitcast(str, sl)
 }
 
@@ -388,15 +387,14 @@ pub ends_with := fn(s : str, suffix : str) -> bool {
 ## `str` (not `Option`) — `Option(str)` truncates its payload today; test presence with `starts_with`.
 pub strip_prefix := fn(s : str, prefix : str) -> str {
   if not starts_with(s, prefix) { return s }
-  p := unchecked bitcast(ptr(u8), bitcast(usize, s.ptr) + prefix.len)
-  str_at(unchecked bitcast(usize, p), s.len - prefix.len)
+  str_at(unchecked (s.ptr + prefix.len), s.len - prefix.len)
 }
 
 ## `strip_suffix` — `s` with a trailing `suffix` removed if it is present, else `s` UNCHANGED. A `str`
 ## VIEW (keeps the start, so no pointer arithmetic).
 pub strip_suffix := fn(s : str, suffix : str) -> str {
   if not ends_with(s, suffix) { return s }
-  str_at(bitcast(usize, s.ptr), s.len - suffix.len)
+  str_at(s.ptr, s.len - suffix.len)
 }
 
 ## `trim_start_matches` / `trim_end_matches` / `trim_matches` — like `trim*` but strip a SPECIFIC byte
@@ -406,14 +404,13 @@ pub trim_start_matches := fn(s : str, b : u8) -> str {
   bs := bytes(s)
   mut i : usize = 0
   while i < s.len and bs[i] == b { i += 1 }
-  p := unchecked bitcast(ptr(u8), bitcast(usize, s.ptr) + i)
-  str_at(unchecked bitcast(usize, p), s.len - i)
+  str_at(unchecked (s.ptr + i), s.len - i)
 }
 pub trim_end_matches := fn(s : str, b : u8) -> str {
   bs := bytes(s)
   mut n : usize = s.len
   while n > 0 and bs[n - 1] == b { n -= 1 }
-  str_at(bitcast(usize, s.ptr), n)
+  str_at(s.ptr, n)
 }
 pub trim_matches := fn(s : str, b : u8) -> str {
   t := trim_start_matches(s, b)
@@ -429,8 +426,7 @@ pub trim_start := fn(s : str) -> str {
   bs := bytes(s)
   mut i : usize = 0
   while i < s.len and is_ascii_ws(bs[i]) { i += 1 }
-  p := unchecked bitcast(ptr(u8), bitcast(usize, s.ptr) + i)
-  str_at(unchecked bitcast(usize, p), s.len - i)
+  str_at(unchecked (s.ptr + i), s.len - i)
 }
 
 ## `s` with trailing ASCII whitespace removed (keeps the start, so no pointer arithmetic).
@@ -438,7 +434,7 @@ pub trim_end := fn(s : str) -> str {
   bs := bytes(s)
   mut n : usize = s.len
   while n > 0 and is_ascii_ws(bs[n - 1]) { n -= 1 }
-  str_at(bitcast(usize, s.ptr), n)
+  str_at(s.ptr, n)
 }
 
 ## `s` with BOTH leading and trailing ASCII whitespace removed. The intermediate `trim_start` result is

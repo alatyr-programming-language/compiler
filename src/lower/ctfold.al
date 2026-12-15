@@ -164,7 +164,7 @@ bf_parse_int := fn(s : str) -> i64 {
 build_flag_scan := fn(name : str) -> i64 {
   if BUILD_FLAGS_N == 0 { return 0 - 3 }
   blob := str_at(unchecked bitcast(ptr(u8), BUILD_FLAGS_P), BUILD_FLAGS_N)
-  bb := unchecked bitcast(usize, blob.ptr)
+  bb := blob.ptr
   mut i : usize = 0
   while i < blob.len {
     mut e := i
@@ -227,7 +227,7 @@ build_flag_str_eq := fn(name : str, head : str, tail : str) -> i64 {
     return 0
   }
   blob := str_at(unchecked bitcast(ptr(u8), BUILD_FLAGS_P), BUILD_FLAGS_N)
-  bb := unchecked bitcast(usize, blob.ptr)
+  bb := blob.ptr
   mut i : usize = 0
   while i < blob.len {
     mut e := i

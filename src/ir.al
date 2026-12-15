@@ -4471,6 +4471,8 @@ pub sign_open := fn() -> bool {
 }
 ## Is `op` one of the signedness-dependent binary operators the census follows?
 pub sign_op_followed := fn(op : u8) -> bool { op == 19 or op == 29 or op == 24 or op == 25 or op == 26 or op == 27 }
+## Is `op` `+` or `-`, the two operators pointer arithmetic is written with (Memory §4.5, MEM-17)?
+pub op_is_additive := fn(op : u8) -> bool { op == 16 or op == 17 }
 ## The start of the line holding offset `off`.
 line_start := fn(src : ptr(u8), off : usize) -> usize {
   mut p := off
@@ -4812,6 +4814,11 @@ vcls_known := fn(c : VCls) -> bool {
 }
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
+## Is `t` a pointer record? Sema's MEM-17 typing and the builder's `p + n` ask it (#2055).
+pub vty_is_ptr := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcPtr => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcFloat | VcAgg => { false } }
+}
 pub vty_is_lit := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_lit(c) }
 ## Do two integer records have one signedness?
 pub vty_same_sign := fn(a : VTy, b : VTy) -> bool {

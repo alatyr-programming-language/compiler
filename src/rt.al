@@ -18,7 +18,7 @@ pub addr := fn(base : ptr(u8), off : usize) -> ptr(u8) { unchecked { base + off 
 ## when `target < src` this deliberately underflows to a huge two's-complement offset that `addr(src,
 ## off)` later wraps back — the modular round-trip. `unchecked` so the `-` underflow guard never traps
 ## it. The migration seam's subtraction half (becomes typed pointer difference under usize->ptr).
-pub off := fn(p : ptr(u8), base : ptr(u8)) -> usize { unchecked { p - base } }
+pub off := fn(p : ptr(u8), base : ptr(u8)) -> usize { unchecked { bitcast(usize, p) - bitcast(usize, base) } }
 
 pub Arena := struct { base : ptr(mut u8), off : usize, cap : usize }
 
