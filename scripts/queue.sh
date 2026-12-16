@@ -553,7 +553,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=246  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry
+QUEUE_SELFTEST_EXPECTED=248  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -883,6 +883,31 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     queue_strike "$t" "7=$a stack" >/dev/null; queue_strike "$t" "8=$b stack" >/dev/null; queue_strike "$t" "9=$c stack" >/dev/null
     queue_stack_gate; [ "${SV[*]}" = "g r p" ] && ! ls "$t"/strike-* >/dev/null 2>&1
   ); _ck $? stack-gate-misread-a-round-or-kept-a-strike-past-its-verdict
+  # #2131: a completed run whose gate-<obj> artifact is not yet downloadable leaves SV unset this
+  # iteration (download tries 1,2 miss), so the deadline loop retries and reads the verdict once the
+  # artifact lands (try 3) — rather than reading a missing log as `n` and forcing a wasted re-gate.
+  (
+    QDIR="$t" DRY=0 QUEUE_RUNNER_WAIT=1 STACK=("$a") STACK_FOR=(7) HEAD[7]="$a"
+    say() { :; }; sleep() { :; }; git() { :; }; dl=0
+    gh_cmd() { case "$2" in
+        list) printf '%s\tcompleted\tsuccess\t5\turl\n' "${8#gate/queue-}" ;;
+        download) dl=$((dl + 1)); mkdir -p "$9"
+                  [ "$dl" -ge 3 ] && { printf '*** FULL GATE: GREEN (sweeps RAN) ***\n' > "$9/gate.log"; } || return 1 ;;
+      esac; }
+    queue_stack_gate; [ "${SV[*]}" = "g" ] && [ "$dl" -ge 3 ]
+  ); _ck $? stack-gate-did-not-retry-a-lagging-gate-artifact
+  # #2131: a run whose artifact never downloads is bounded — after QUEUE_ARTIFACT_RETRIES iterations
+  # the stack falls through to the `n` it would have given (and re-gates), rather than holding the
+  # queue to the whole QUEUE_RUNNER_WAIT deadline. Here the bound is 3: it retries, then counts n.
+  (
+    QDIR="$t" DRY=0 QUEUE_RUNNER_WAIT=1 QUEUE_ARTIFACT_RETRIES=3 STACK=("$a") STACK_FOR=(7) HEAD[7]="$a"
+    say() { :; }; sleep() { :; }; git() { :; }; dl=0
+    gh_cmd() { case "$2" in
+        list) printf '%s\tcompleted\tsuccess\t5\turl\n' "${8#gate/queue-}" ;;
+        download) dl=$((dl + 1)); mkdir -p "$9"; return 1 ;;
+      esac; }
+    queue_stack_gate; [ "${SV[*]}" = "n" ] && [ "$dl" -ge 6 ]
+  ); _ck $? stack-gate-did-not-bound-a-lost-gate-artifact
   STACK=(); SV=(); STACK_LOGS=(); STACK_RUNS=(); STACK_FOR=(); STACK_BASE=""
   rm -rf "$t"; unset -f rl cs
   # The driver against a fake runner: a stack is red when it holds a PR in FR, has no verdict when it
@@ -2254,8 +2279,9 @@ queue_stack_decided() {
 }
 queue_stack_gate() {
   local i obj line st id url dir deadline
+  local -a MISS=()   # #2131: per-stack count of gate-<obj> artifact-download misses on a completed run
   SV=(); STACK_LOGS=(); STACK_RUNS=(); STACK_IDS=()
-  for i in "${!STACK[@]}"; do SV[i]=""; STACK_LOGS[i]=""; STACK_RUNS[i]=""; STACK_IDS[i]=""; done
+  for i in "${!STACK[@]}"; do SV[i]=""; STACK_LOGS[i]=""; STACK_RUNS[i]=""; STACK_IDS[i]=""; MISS[i]=0; done
   if [ "$DRY" = screen ]; then
     for i in "${!STACK[@]}"; do SV[i]=g; done; say "(dry=screen) no runner gate; every stack counted green"; return 0
   fi
@@ -2287,6 +2313,22 @@ queue_stack_gate() {
       dir="$QDIR/stack-$obj"; rm -rf "$dir"; mkdir -p "$dir"
       gh_cmd run download "$id" -R "$REPO" -n "gate-$obj" -D "$dir" >/dev/null 2>&1 ||
         { sleep 20; gh_cmd run download "$id" -R "$REPO" -n "gate-$obj" -D "$dir" >/dev/null 2>&1; }
+      # #2131: the run is `completed`, but its `gate-<obj>` artifact can lag that status by seconds
+      # — both downloads then miss and leave no gate.log. Reading a verdict off a missing log gives
+      # `n` (queue_runner_verdict's return 2), which locks this stack to `n` for the round and forces
+      # a wasted re-gate. Leave SV[i] UNSET and `continue` instead: the deadline `while :` loop below
+      # retries this run next iteration, and reads the verdict once the artifact lands. Bounded by
+      # QUEUE_ARTIFACT_RETRIES (5 iterations, ~5 min at the loop's sleep 60) so a run whose artifact
+      # is genuinely lost does not hold the queue to the whole QUEUE_RUNNER_WAIT deadline: past the
+      # bound it falls through to the `n` it would have given, and re-gates.
+      if [ ! -s "$dir/gate.log" ]; then
+        MISS[i]=$(( ${MISS[i]:-0} + 1 ))
+        if [ "${MISS[i]}" -lt "${QUEUE_ARTIFACT_RETRIES:-5}" ]; then
+          say "S$((i + 1)) ${obj:0:12} (+#${STACK_FOR[i]}): completed, gate-$obj artifact not yet downloadable (try ${MISS[i]}) — will retry $url"
+          continue
+        fi
+        say "S$((i + 1)) ${obj:0:12} (+#${STACK_FOR[i]}): gate-$obj artifact still missing after ${MISS[i]} tries — counting no verdict $url"
+      fi
       STACK_LOGS[i]="$dir/gate.log"; STACK_RUNS[i]="$url"
       queue_runner_verdict "$obj" "$line" "$dir/gate.log"
       case $? in 0) SV[i]=g ;; 1) SV[i]=r ;; 3) SV[i]=p ;; *) SV[i]=n ;; esac

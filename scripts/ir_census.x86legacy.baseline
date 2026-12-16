@@ -126,6 +126,6 @@
 # The new fixture test/mem17_gep_any_pointee.al adds six functions and all six, `main` included, are
 # IR-selected, so it costs the corpus ceiling nothing.
 src=1548
-lib=971
-corpus=2236
+lib=961
+corpus=2231
 refused=321
