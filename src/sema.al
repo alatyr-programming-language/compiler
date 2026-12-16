@@ -281,9 +281,12 @@ unslotted_ctor_err := fn(s : usize, n : usize) -> CheckErr {
 }
 ## #1981 / Comptime §3.3 (CT-15) — the refusal for `e` in a position that is no slot (an inferred
 ## binding, an operator's operand, a `match` scrutinee, an argument to an overload set), else 0: `e` is
-## a constructor whose written type is a bare type-function name (`Option`, not `Option(u64)`) and that
-## takes no argument, so nothing determines its type arguments. A constructor with arguments
-## (`Option.Some(n)`) infers them from those (Comptime §3.3) and is not judged here.
+## a constructor whose written type is a bare type-function name (`Option`, not `Option(u64)`) and whose
+## arguments do not determine every type argument: none at all (`Option.None`), or components that
+## name only some of the type-function's parameters (`Result.Ok(5)` leaves `E`). An argument that is
+## itself such a constructor fills a component whose type is not fixed either, so it is judged the same
+## way (`Option.Some(Option.None)`). The slot reaches a constructor through the arms of an `if` or
+## `match` whose value fills it, and so does its absence: `x := if c { Option.None } else { … }`.
 sema_unslotted_ctor_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
   mut r : CheckErr = 0
   match deref(e) {
@@ -296,15 +299,155 @@ sema_unslotted_ctor_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)
       while _sws1(src, k) { k += 1 }
       if el != 0 and not ast::span_is_synthetic(es) and str_at((src + k), 1) != "(" and sema_ctor_type_is_fn(decls, src, es, el) {
         match ph {
-          Some(_g) => {}
+          Some(_g) => {
+            mut ag : Option(ptr(mut Arg)) = ph
+            loop {
+              match ag {
+                Some(agq) => {
+                  aga := deref(arg_p(agq))
+                  if r == 0 { r = sema_unslotted_ctor_err(aga.e, decls, src) }
+                  ag = aga.next
+                }
+                None => { break }
+              }
+            }
+            if r == 0 and not sema_ctor_args_determine(decls, src, es, el, vs, vl) { r = unslotted_ctor_err(es, el) }
+          }
           None => { r = unslotted_ctor_err(es, el) }
         }
       }
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+    Expr::If(_c, it, ie) => {
+      r = sema_unslotted_ctor_err(it, decls, src)
+      if r == 0 { r = sema_unslotted_ctor_err(ie, decls, src) }
+    }
+    Expr::Match(_ms, mh) => {
+      mut am : Option(ptr(mut Arm)) = mh
+      loop {
+        match am {
+          Some(amq) => {
+            arm := deref(arm_p(amq))
+            if r == 0 { r = sema_unslotted_ctor_err(arm.body, decls, src) }
+            am = arm.next
+          }
+          None => { break }
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit
       | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+## #1981 / Comptime §3.3 (CT-15) — do the arguments of the variant `[vs, vs+vl)` of the type-function
+## `[s, s+n)` determine every one of its type arguments? Each type parameter must be named in the
+## variant's component list: `Some(T)` names `T`, while `Ok(T)` leaves `E` of `Result(T, E)` to no
+## argument. The declaration is the one `sema_ctor_type_is_fn` judged (`type_decl_index`, else the
+## first type-function of that name). `FieldDecl` records the first component's type span only, so the
+## list is read from there up to its closing parenthesis, as `sema_enum_payload_ty` reads component
+## `k`. An unknown variant, or one with no components, answers `true`: an argument count that does not
+## fit is `sema_enum_variant_arity`'s refusal.
+sema_ctor_args_determine := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, vs : usize, vl : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  mut di : usize = type_decl_index(decls, cnt, src, s, n)
+  if di == 0 {
+    mut i : usize = 0
+    while i < cnt and di == 0 {
+      d0 := deref(decl_get(decls, i))
+      if d0.is_generic and d0.is_fn == false and streq(src, d0.name_start, d0.name_len, s, n) { di = i + 1 }
+      i += 1
+    }
+  }
+  if di == 0 { return true }
+  d := deref(decl_get(decls, di - 1))
+  ntp := sema_tparam_count(d.params_head, src)
+  if ntp == 0 or ntp > 63 { return true }
+  mut f := d.fields_head
+  mut ts : usize = 0
+  mut found := false
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if not found and streq(src, fd.ns, fd.nl, vs, vl) {
+          found = true
+          ts = fd.ts
+        }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  if not found or ts == 0 { return true }
+  ## the component list `[ts, p)`: up to the `)` that closes it at depth 0
+  mut p := ts
+  mut depth : usize = 0
+  mut going := true
+  while going {
+    c := str_at((src + p), 1)
+    if c == "(" or c == "[" { depth += 1 }
+    else if (c == ")" or c == "]") and depth > 0 { depth -= 1 }
+    else if c == ")" or c == "}" or c == "\n" { going = false }
+    if going { p += 1 }
+  }
+  ## the type parameters named in it, one bit per 1-based ordinal
+  mut seen : u64 = 0
+  mut i : usize = ts
+  while i < p {
+    mut j : usize = i
+    while j < p and sema_gref_ident_byte(src, j) { j += 1 }
+    if j > i {
+      ord : Option(u64) = sema_tparam_type_ordinal(d.params_head, src, i, j - i)
+      match ord {
+        Some(o) => { seen = seen | shl(u64(1), usize(o)) }
+        None => {}
+      }
+      i = j
+    } else {
+      i += 1
+    }
+  }
+  all : u64 = shl(u64(1), ntp + 1) - 2
+  (seen & all) == all
+}
+## #1981 / Comptime §3.3 (CT-15) — "a parameter whose declared type mentions a type-parameter of the
+## callee that the call has not written is not a slot": the refusal for an argument of the call `e` to
+## the generic function `decls[di]` that sits at such a parameter, else 0. The call writes none of the
+## type parameters when its argument count is the value parameters' (`id(Option.None)` for
+## `id := fn(T : type, v : T)`), the shape `sema_spell_call_targ` binds by inference; a call that
+## writes them (`id(Option(u64), Option.None)`) gives every parameter its type, and any other count is
+## left to the arity checks.
+sema_generic_param_ctor_err := fn(e : ptr(Expr), di : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  d := deref(decl_get(decls, di))
+  if not d.is_fn or not d.is_generic { return 0 }
+  ntp := sema_tparam_count(d.params_head, src)
+  if ntp == 0 or expr_call_arity(e) + ntp != d.arity { return 0 }
+  mut r : CheckErr = 0
+  mut pp := d.params_head
+  mut ag : Option(ptr(mut Arg)) = expr_call_args_head(e)
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if str_at((src + pm.ts), pm.tl) != "type" {
+          match ag {
+            Some(agq) => {
+              aga := deref(arg_p(agq))
+              sp := sema_spell_param(pm, src)
+              if r == 0 and sp.n != 0 and sema_spell_mentions_param(d.params_head, src, sp.s, sp.n, false) {
+                r = sema_unslotted_ctor_err(aga.e, decls, src)
+              }
+              ag = aga.next
+            }
+            None => {}
+          }
+        }
+        pp = pm.next
+      }
+      None => { break }
+    }
   }
   r
 }
@@ -12783,6 +12926,20 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
         }
       }
     }
+    else if ofs.hits == 1 {
+      ## bound to an annotated local first: the frozen seed cannot see the enum type of a field scrutinee
+      ofl : Option(usize) = ofs.last
+      match ofl {
+        Some(ogi) => {
+          gpce := sema_generic_param_ctor_err(e, ogi, decls, src)
+          if gpce != 0 {
+            mark_failed(locals, gpce)
+            return Result(Ty, CheckErr).Err(gpce)
+          }
+        }
+        None => {}
+      }
+    }
   }
   ## #1822 — every parameter of a judged direct call is bound (Functions §2.3, §5.1), in statement and
   ## value position alike, whatever the callee's place in declaration order.
@@ -23392,6 +23549,15 @@ check_program_decl := fn(dp : ptr(Decl), decls : ptr(rt::Vec), i : usize, cnt : 
     ## `src/`+`lib/` is a §2.3 built-in.
     ua := sema_unknown_prefix_attr(decls, cnt, src, d.name_start)
     if ua != 0 { return unbound_err(ua, 0) }
+    ## #1981 (CT-15) — a module-level inferred binding is no slot: `G := Option.None` has no type to take.
+    ## A global carries no annotation field; its `: T` is read after the name (`global_type_span`'s way).
+    if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl == 0 and local_type_span(src, d.name_start, d.name_len).n == 0 {
+      ## null-ok: #1069 — `Decl.value` spells "no initializer" as a null ptr(Expr); guarded, never dereferenced.
+      if unchecked bitcast(usize, d.value) != 0 {
+        gce := sema_unslotted_ctor_err(d.value, decls, src)
+        if gce != 0 { return gce }
+      }
+    }
     cr := check_decl(d, decls, i, src, a)
     match cr {
       Result::Ok(c) => { if c != 0 { return 1 } }
