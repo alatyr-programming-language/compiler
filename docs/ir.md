@@ -1519,6 +1519,32 @@ Before this slice, `pick(A, B, a, b) -> B` at a two-word struct `B` returned wor
 legacy callee and the legacy caller (#1585). The IR-built instance, called from an IR-built caller,
 returns both words; a caller the IR still refuses reads word 0 only, so #1585 stays open for it.
 
+**Slice 4 (a generic enum applied to the type parameters).** Measured at `12a2a996` with a probe build
+over the corpus, 967 distinct instances were refused: 550 for a body that spells a type parameter
+(`CInstSpell`), 262 for a type argument (`CInstTArg`) and 127 for the signature (`CInstSig`). With the
+`CInstSpell` check skipped in the probe, 349 of the 550 are then refused for the signature too: the
+library's containers (`Vec(T)`, `HashMap(K, V)`, `Handle(T)`), whose generic structs the builder does not
+lay out at all (#1798), and `Option(T)` or `Result(T, E)` signatures. Slice 4 takes the second shape,
+which needs no generic struct:
+
+- a parameter or result spelled as a generic enum applied to the type parameters is read with each type
+  parameter replaced by its written argument (`ib_inst_agg_arg`). That text exists nowhere in the
+  source, so it is written into an arena of its own that lives as long as the process
+  (`ib_syn_strbuf`), and answered as a span rebased on `src`, as `lower::fill_inferred_targs` writes a
+  synthesized callee name. The layout then reads `Option(u8)` as if it were written. A caller's arena
+  would not do: `sx_call` asks for the result spelling through a copy of its arena and goes on
+  allocating from the original;
+- it is answered only when every type parameter it names is bound to a built-in scalar name, not a
+  pointer and not a float. A built-in name means the same in every module, and a pointer argument
+  could make the instance niche-folded, which is left where it was. The enum must be the only enum and
+  the only type of its name among the declarations, so any module that resolves the spelling, a
+  selector's included, reaches the same declaration. The self-build declares a second `Option`
+  (`ast::Option`), so none of its instances move and this slice owes no promotion;
+- the instance's parameter and result, and an IR-built caller's argument and result, take the plain
+  aggregate conventions, through the same `ib_inst_agg_arg` that slice 3 uses for a bare type parameter.
+  An IR-built caller also checks that the spelling resolves alike from its module and from the
+  generic's (`type_span_resolves_alike`).
+
 The remaining instances follow by measured share: `str` and type applications as arguments, a body that spells `T`
 (it needs the spelling substituted, from sema's spelling records), and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
