@@ -489,20 +489,6 @@ fmt_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
   return fmt_wrap_needed_res(sb, mark, 0)
 }
 
-## §4.3.3 verdict for the ONE construct whose overflow is invisible to the sub-construct that caused
-## it: an INLINE if-EXPRESSION. Its condition's own width verdict is taken before ` { … } else { … }`
-## exists, so a condition that fits at 96 columns yields a 116-column LINE. Only the OPENING-LINE
-## width counts here — deliberately NOT `fmt_region_has_wrap`: a descendant that broke a line inside
-## a BRANCH already took the outermost wrap available to it, and re-taking that decision out here
-## would wrap the CONDITION for an overflow it did not cause. A `##` comment suppresses it (§4.3.4).
-## Rolls the buffer back to `mark` when it returns true, exactly like `fmt_wrap_needed`.
-fmt_if_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
-  if fmt_line_has_comment(sb, mark) { return false }
-  if fmt_open_line_cols(sb, mark) <= 100 { return false }
-  sb.len = mark
-  true
-}
-
 ## The WRAPPED spelling of a plain `Arg` list: one element per line at `ind + 2` columns, each with a
 ## trailing comma (canonical for a wrapped list, §4.3.3 — a single-line list has none), then `close`
 ## back at `ind`. A separate function on purpose: the self-host lower miscompiles an `Arg` read bound
@@ -1943,16 +1929,14 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       push_str(sb, ")")
     }
     Expr::If(c, t, f) => {
-      ## Rendered inline first, then RE-rendered with the condition's operator chain broken when the
-      ## whole line overflows (§4.3.3): the condition is the only construct on that line the spec
-      ## names a wrapped spelling for, and its own verdict could not see the ` { … } else { … }` that
-      ## follows it. `fmt_emit_if_expr` is the single renderer, parameterized by that one choice, so
-      ## the two spellings cannot drift apart.
+      ## Tooling §4.3.3 (TOOL-24): an `Expr::If` is a value-`if` whose branches each hold one
+      ## expression, so it is one-line-eligible; it stays on one line when nothing in it broke a line and
+      ## the line fits (`fmt_oneline_kept`), and is otherwise laid out in the statement-`if` shape.
       imark := sb.len
       iind := fmt_sb_indent(sb)
-      fmt_emit_if_expr(c, t, f, false, false, iind, sb, src, a, decls)
-      if fmt_if_wrap_needed(sb, imark) {
-        fmt_emit_if_expr(c, t, f, fmt_if_cond_chainable(c), true, iind, sb, src, a, decls)
+      fmt_emit_if_expr(c, t, f, false, iind, sb, src, a, decls)
+      if not fmt_oneline_kept(sb, imark) {
+        fmt_emit_if_expr(c, t, f, true, iind, sb, src, a, decls)
       }
     }
     Expr::Match(scrut, arms_head) => {
@@ -2958,55 +2942,77 @@ fmt_stmt_lead_attr := fn(src : ptr(u8), name_s : usize, out_s : ptr(mut usize)) 
 ## own comment records it), so the destructuring lives out here. It is also the third of the `Bin`
 ## destructuring probes the §4.3.3 chain renderer needs (`fmt_is_bin` / `fmt_bin_op` / `fmt_bin_left`
 ## sit with the other single-match probes), for the same reason: a `match` nested inside a `match` arm.
-## `if c { t } else { f }` as an EXPRESSION, in one of its two §4.3.3 spellings: `chain` false is the
-## single-line form, `chain` true breaks the CONDITION after each of its operators at `ind + 2`
-## columns (§4.3.3's operator-chain bullet, TOOL-28) and leaves the braced arms on the last continuation line.
+## `if c { t } else { f }` as an EXPRESSION, in one of its two §4.3.3 spellings (TOOL-24): `multi` false
+## is the one-line form `if c { a } else if c2 { b } else { d }`, `multi` true the WRAPPED form, the
+## statement-`if` shape — each branch on its own line one level deeper, `} else {` / `} else if c2 {` on
+## the line closing the previous branch. In the wrapped form a link's CONDITION stays on its `if` line
+## and is broken after each of its operators at `ind + 2` columns (§4.3.3's operator-chain bullet,
+## TOOL-28) only when that line still overflows (`fmt_emit_if_head`): the outermost construct wraps first.
 ## An `else` whose whole content is another `if` is the `else if` CHAIN of Control Flow §4 and stays
-## FLAT: re-braced as `} else { if … }` it becomes the LAST element of a block, which the parser
+## FLAT, in both forms: its links take the layout of the outermost `if` (§4.3.3), so they are rendered
+## here, never through `emit_fmt_expr`, which would take a second, inner verdict on the tail of the chain.
+## Re-braced as `} else { if … }` the link becomes the LAST element of a block, which the parser
 ## classifies as an if-EXPRESSION, so pass 2 sees a different tree and renders it differently — that
 ## is what made fmt non-idempotent on six of the compiler's own modules. Worse, it is not even
 ## semantics-preserving: an arm that is a `deref(p) = v` store parses, in that position, as the bare
 ## place `deref(p)` and the store is silently LOST.
-fmt_emit_if_expr := fn(c : ptr(Expr), t : ptr(Expr), f : ptr(Expr), chain : bool, multi : bool, ind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
-  push_str(sb, "if ")
-  if chain { fmt_emit_bin_chain(c, ind, sb, src, a, decls) }
-  if not chain { emit_fmt_expr(c, sb, src, a, decls) }
+fmt_emit_if_expr := fn(c : ptr(Expr), t : ptr(Expr), f : ptr(Expr), multi : bool, ind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
   if multi {
-    push_str(sb, " {\n")
+    fmt_emit_if_head(c, ind, sb, src, a, decls)
+    push_str(sb, "\n")
     fmt_emit_spaces(sb, ind + 2)
     emit_fmt_expr(t, sb, src, a, decls)
     push_str(sb, "\n")
     fmt_emit_spaces(sb, ind)
-    if fmt_expr_is_if(f) {
-      push_str(sb, "} else ")
-      match deref(f) {
-        Expr::If(fc, ft, ff) => { fmt_emit_if_expr(fc, ft, ff, fmt_if_cond_chainable(fc), true, ind, sb, src, a, decls) }
-        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::Call
-          | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
-          | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
-          | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { panic("selfhost: fmt — value-if chain shape disappeared during formatting") }
-      }
-    } else {
-      push_str(sb, "} else {\n")
-      fmt_emit_spaces(sb, ind + 2)
-      emit_fmt_expr(f, sb, src, a, decls)
-      push_str(sb, "\n")
-      fmt_emit_spaces(sb, ind)
-      push_str(sb, "}")
-    }
   } else {
+    push_str(sb, "if ")
+    emit_fmt_expr(c, sb, src, a, decls)
     push_str(sb, " { ")
     emit_fmt_expr(t, sb, src, a, decls)
-    if fmt_expr_is_if(f) {
-      push_str(sb, " } else ")
-      emit_fmt_expr(f, sb, src, a, decls)
-    } else {
-      push_str(sb, " } else { ")
-      emit_fmt_expr(f, sb, src, a, decls)
-      push_str(sb, " }")
+    push_str(sb, " ")
+  }
+  if fmt_expr_is_if(f) {
+    push_str(sb, "} else ")
+    match deref(f) {
+      Expr::If(fc, ft, ff) => { fmt_emit_if_expr(fc, ft, ff, multi, ind, sb, src, a, decls) }
+      Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::Call
+        | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+        | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+        | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { panic("selfhost: fmt — value-if chain shape disappeared during formatting") }
     }
+    return
+  }
+  if multi {
+    push_str(sb, "} else {\n")
+    fmt_emit_spaces(sb, ind + 2)
+    emit_fmt_expr(f, sb, src, a, decls)
+    push_str(sb, "\n")
+    fmt_emit_spaces(sb, ind)
+    push_str(sb, "}")
+  } else {
+    push_str(sb, "} else { ")
+    emit_fmt_expr(f, sb, src, a, decls)
+    push_str(sb, " }")
   }
   return
+}
+
+## The `if <condition> {` line of one link of a WRAPPED value-`if` (TOOL-24). The condition is written
+## whole; only when that line then overflows 100 columns, and the condition is an operator chain
+## (`fmt_if_cond_chainable`), is it re-written broken after each operator at `ind + 2` columns
+## (TOOL-28), the `{` ending its last continuation line. The line is measured from its start, so an
+## `} else if` link counts the `} else ` before it.
+fmt_emit_if_head := fn(c : ptr(Expr), ind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  hm := sb.len
+  push_str(sb, "if ")
+  emit_fmt_expr(c, sb, src, a, decls)
+  push_str(sb, " {")
+  if fmt_if_cond_chainable(c) and fmt_open_line_cols(sb, hm) > 100 {
+    sb.len = hm
+    push_str(sb, "if ")
+    fmt_emit_bin_chain(c, ind, sb, src, a, decls)
+    push_str(sb, " {")
+  }
 }
 
 ## Can the CONDITION of an inline if-expression be re-rendered as a broken operator chain

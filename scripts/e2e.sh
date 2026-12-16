@@ -9530,9 +9530,18 @@ fi
 run fmt_match_one_line 42
 ## §4.2.3 caps the LINE, but the verdict only ever saw the construct: a parameter list that fits and a
 ## pending `-> R` that does not still overflows, and an inline value-`if` whose condition fits while
-## ` { 42 } else { 1 }` pushes the line past 100 does too.
-fmt_test_has_all fmt_wrap_if_expr_cond 42 "  if alpha_counter == 1 and" "    bravo_counter == 1 and" "    alpha_counter != 9 {" "    42" "  } else {" "    1"
+## ` { 42 } else { 1 }` pushes the line past 100 does too. Since #1552 (TOOL-24) the value-`if` itself
+## wraps, the outermost construct first, and its 96-column `if` line then fits, so the condition stays
+## whole. `test/fmt_value_if_one_line.al` keeps a condition that still overflows, which is broken.
+fmt_test_has_all fmt_wrap_if_expr_cond 42 "  if alpha_counter == 1 and bravo_counter == 1 and charlie_counter == 1 and alpha_counter != 9 {" "    42" "  } else {" "    1"
 run fmt_wrap_if_expr_cond 42
+## TOOL-24 (Tooling §4.3.3, spec 1.15.0; #1552): an eligible value-`if` that fits is joined, an `else if`
+## chain included. One that overflows is wrapped in the statement-`if` shape, never broken inside a
+## branch's `+` chain, with an `else if` chain kept flat. Its condition is broken after each operator
+## only when the `if` line still overflows. A `match` branch is laid out on its own line once the `if`
+## wraps. A tail `if` whose branch holds two elements keeps the block layout.
+fmt_test_has_all fmt_value_if_one_line 42 "  b : u64 = if c { 5 } else { 6 }" "  d : u64 = if n == 0 { 1 } else if n == 1 { 2 } else { 3 }" "  z : u64 = if cond_long_name_here(n) {" "    4000000000000000000 + 10000000" "  y : u64 = if cond_long_name_here(n) { 3000000000000000000 } else { 4000000000000000000 + 1000000 }" "  e : u64 = if n == 0 {" "  } else if n == 1 {" "    1000000000000000003" "  if alpha_counter == 1 and" "    delta_counter == 1 and" "    alpha_counter != 9 {" "  g : u64 = if c {" "    match o { None => 1000000000000000000; Some(v) => v + 1000000000000000000 }" "    x : u64 = 30"
+run fmt_value_if_one_line 42
 fmt_test_has_all fmt_wrap_params_ret_reserve 42 "  h : u64," ") -> u64 {"
 run fmt_wrap_params_ret_reserve 42
 ## The existing chain fixture was registered as `run` only, so it could not see the rendering — it was
