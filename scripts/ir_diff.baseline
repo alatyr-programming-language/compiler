@@ -1,4 +1,4 @@
-42
+43
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -237,5 +237,15 @@
 # default builds it and answers the fixture's `## expect: run 42`. Legacy x86 answers 36 — the defect
 # #1798 records; the IR track takes no legacy-x86 fixes (#980), so the row stays until emit_fn goes:
 #     test/issue1798_generic_field_deref.al             legacy run 36    default run 42   (#1798)
+#
+# It was 42 and it is 43 because #2055's control fixture is new (#2123; gate run 49523235426 on
+# bf41ea5c, part ir, the only new row). Its `forms` takes `p + 3`, `p + n`, `p + k`, `p + 1 + 2` and
+# `e - n` over a `ptr(u8)` (Memory §4.5, MEM-17); the default builds both functions from the shared IR
+# and answers the fixture's `## expect: run 42`. Legacy x86 computes every one of those offsets right
+# (measured on omen with `main` passing `ptr(b[0])` instead: both paths read all five bytes right), but
+# `main` takes the whole-array address of its `[u8; 4]` local, which legacy x86 places one word below
+# the bytes, the defect #1812 records, so the first read misses and it answers 1. The IR track takes
+# no legacy-x86 fixes (#980):
+#     test/mem17_ptr_offset_forms.al                    legacy run 1     default run 42   (#1812)
 #
 # Lowering the number means fixing a row, not editing this file.

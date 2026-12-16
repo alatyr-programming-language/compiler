@@ -125,7 +125,7 @@
 # lib=981 corpus=2256. src is lowered to 1694 (35 functions off `emit_fn`); lib and corpus are main's.
 # The new fixture test/mem17_gep_any_pointee.al adds six functions and all six, `main` included, are
 # IR-selected, so it costs the corpus ceiling nothing.
-src=1694
+src=1559
 lib=974
-corpus=2249
+corpus=2236
 refused=321

@@ -587,18 +587,18 @@ rv_body := fn() -> Option(ptr(mut Stmt)) { RV_BODY }
 ## The instance substitution (`T`'s name span → the concrete type span) rides module globals, set
 ## per-instance in emit_rv_program's mono pass and read by rv_comp_cond_fold (`comptime if T == …`).
 ## Zero → no substitution. _2/_3 carry the 2nd/3rd type-param of a leading run (pick3(A,B,C,…)).
-mut RV_SUB_GPS := 0    ## the generic type-param NAME span start …
+mut RV_SUB_GPS : usize = 0    ## the generic type-param NAME span start …
 mut RV_SUB_GPL : usize = 0    ## … and length (0 = no active substitution)
-mut RV_SUB_ITS := 0    ## the instance's concrete type span start …
-mut RV_SUB_ITL := 0    ## … and length (non-zero while emitting an instance = instance mode)
+mut RV_SUB_ITS : usize = 0    ## the instance's concrete type span start …
+mut RV_SUB_ITL : usize = 0    ## … and length (non-zero while emitting an instance = instance mode)
 mut RV_SUB_GPS2 := 0
 mut RV_SUB_GPL2 := 0
-mut RV_SUB_ITS2 := 0
-mut RV_SUB_ITL2 := 0
+mut RV_SUB_ITS2 : usize = 0
+mut RV_SUB_ITL2 : usize = 0
 mut RV_SUB_GPS3 := 0
 mut RV_SUB_GPL3 := 0
-mut RV_SUB_ITS3 := 0
-mut RV_SUB_ITL3 := 0
+mut RV_SUB_ITS3 : usize = 0
+mut RV_SUB_ITL3 : usize = 0
 ## Instances RECORDED DURING EMIT at each generic call site (rv_inst_add) and consumed to emit one
 ## `<fn>__<tag>` body per (generic-fn, type) pair. gi = the generic decl index; ts/tl = concrete type.
 mut RV_INST_GI : [usize; 512] = [0; 512]
@@ -648,12 +648,12 @@ rv_flt_first := fn(off : usize) -> bool {
   return true
 }
 ## Resolved type-arg of the current generic call (rv_resolve_typearg out-globals; no multi-word return).
-mut RV_TA_S := 0
-mut RV_TA_N := 0
-mut RV_TA_S2 := 0
-mut RV_TA_N2 := 0
-mut RV_TA_S3 := 0
-mut RV_TA_N3 := 0
+mut RV_TA_S : usize = 0
+mut RV_TA_N : usize = 0
+mut RV_TA_S2 : usize = 0
+mut RV_TA_N2 : usize = 0
+mut RV_TA_S3 : usize = 0
+mut RV_TA_N3 : usize = 0
 ## Comptime FIELD/VARIANT unroll context (mirror A64_CF_*; inert when *_L == 0). RV_CF_VAR = the unroll
 ## loop var, RV_CF_FLD = current field name, RV_CF_TY = current field type span; RV_ARM_BINDS = the
 ## current match arm's bind list head (for payload-binding type inference in rv_resolve_typearg).
@@ -7907,8 +7907,8 @@ emit_rv_export := fn(in out sb : rt::StrBuf, src : ptr(u8), name_s : usize, name
 ## (`docs/ir-slice-2.md`).
 rv_emit_call_target := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) {
   cnt := rt::vec_len(deref(decls))
-  mut es := 0
-  mut en := 0
+  mut es : usize = 0
+  mut en : usize = 0
   mut i : usize = 0
   while i < cnt {
     sd := deref(decl_get(decls, i))
