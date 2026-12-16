@@ -1066,15 +1066,15 @@ int_at := fn(in out pc : PC) -> i64 {
 ## shape the surrounding code uses (a non-place struct ctor cannot store directly through a ptr).
 set_arm_next := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), nx : ptr(mut Arm)) {
   o := deref(arm_p(h))
-  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = Option.Some(nx), vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = o.body_stmts, hi = o.hi)
+  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = Option.Some(nx), vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = o.body_stmts, hi = o.hi, braced = o.braced)
 }
-set_arm_body := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), b : ptr(Expr)) {
+set_arm_body := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), b : ptr(Expr), br : bool) {
   o := deref(arm_p(h))
-  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = b, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = o.body_stmts, hi = o.hi)
+  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = b, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = o.body_stmts, hi = o.hi, braced = br)
 }
 set_arm_body_stmts := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), bs : Option(ptr(mut Stmt))) {
   o := deref(arm_p(h))
-  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = bs, hi = o.hi)
+  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = bs, hi = o.hi, braced = o.braced)
 }
 
 ## Read a scalar-literal pattern ENDPOINT under the cursor and advance past it (Control Flow §5.4):
@@ -1187,7 +1187,7 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
     else if cur(pc).kind == 37 { pc.idx = pc.idx + 1; hi = pat_endpoint(pc); w = 6 }
   }
   dummy := newnode(pc.arena, Expr.Num(0, 0, 0))
-  anode(pc.arena, Arm(wild = w, lit = lit, body = dummy, next = Option.None, vs = vs, vl = vl, binds_head = bhead, body_stmts = Option.None, hi = hi))
+  anode(pc.arena, Arm(wild = w, lit = lit, body = dummy, next = Option.None, vs = vs, vl = vl, binds_head = bhead, body_stmts = Option.None, hi = hi, braced = false))
 }
 
 ## Is the cursor on a pointer intrinsic `mem :: (addr|val) (` — the `::`-path shape this toy
@@ -2144,12 +2144,12 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           pc.idx = pc.idx + 1                 ## '=>'
           tbe := p_or(pc)                     ## EXPRESSION body
           pc.idx = pc.idx + 1                 ## '}' (comptime-for body close)
-          anew2 := anode(pc.arena, Arm(wild = 2, lit = 0, body = tbe, next = Option.None, vs = cfv.start, vl = cfv.len, binds_head = bhead, body_stmts = Option.None, hi = 0))
+          anew2 := anode(pc.arena, Arm(wild = 2, lit = 0, body = tbe, next = Option.None, vs = cfv.start, vl = cfv.len, binds_head = bhead, body_stmts = Option.None, hi = 0, braced = false))
           match armt {
             Some(armt0) => {
               ap2 := arm_p(armt0)
               old2 := deref(ap2)
-              upd2 := Arm(wild = old2.wild, lit = old2.lit, body = old2.body, next = Option.Some(anew2), vs = old2.vs, vl = old2.vl, binds_head = old2.binds_head, body_stmts = old2.body_stmts, hi = old2.hi)
+              upd2 := Arm(wild = old2.wild, lit = old2.lit, body = old2.body, next = Option.Some(anew2), vs = old2.vs, vl = old2.vl, binds_head = old2.binds_head, body_stmts = old2.body_stmts, hi = old2.hi, braced = old2.braced)
               deref(ap2) = upd2
             }
             None => { armh = Option.Some(anew2) }
@@ -2185,12 +2185,16 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           }
         }
         pc.idx = pc.idx + 1              ## '=>'
+        ## `=> { e }` vs `=> e`: `p_or` keeps only `e`, so record the brace for `fmt` (TOOL-23).
+        ## Both ends are checked, so `{ a } + b` (a block as the first operand) is not a braced body.
+        abopen := cur(pc).kind == 12     ## kind-literal-ok: '{', the bracket kinds as in p_factor
         abody := p_or(pc)
+        abraced := abopen and tok_at(pc, pc.idx - 1).kind == 13   ## kind-literal-ok: '}', as above
         ## wire the shared body onto every alternative and splice the chain into the arm list, in order.
         mut g : Option(ptr(mut Arm)) = Option.Some(first)
         loop { match g { Some(gq) => {
           gm := deref(arm_p(gq))
-          set_arm_body(pc.arena, gq, abody)
+          set_arm_body(pc.arena, gq, abody, abraced)
           match armt { Some(armt0) => { set_arm_next(pc.arena, armt0, gq) }; None => { armh = Option.Some(gq) } }
           armt = Option.Some(gq)
           g = gm.next
@@ -4091,12 +4095,12 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
           cmbody = Option.Some(p_stmt(pc))
         }
         dummycm := newnode(pc.arena, Expr.Num(0, 0, 0))
-        anewcm := anode(pc.arena, Arm(wild = cw, lit = 0, body = dummycm, next = Option.None, vs = cvs, vl = cvl, binds_head = Option.None, body_stmts = cmbody, hi = 0))
+        anewcm := anode(pc.arena, Arm(wild = cw, lit = 0, body = dummycm, next = Option.None, vs = cvs, vl = cvl, binds_head = Option.None, body_stmts = cmbody, hi = 0, braced = false))
         match cmtail {
           Some(cmtail0) => {
             apcm := arm_p(cmtail0)
             oldcm := deref(apcm)
-            updcm := Arm(wild = oldcm.wild, lit = oldcm.lit, body = oldcm.body, next = Option.Some(anewcm), vs = oldcm.vs, vl = oldcm.vl, binds_head = oldcm.binds_head, body_stmts = oldcm.body_stmts, hi = oldcm.hi)
+            updcm := Arm(wild = oldcm.wild, lit = oldcm.lit, body = oldcm.body, next = Option.Some(anewcm), vs = oldcm.vs, vl = oldcm.vl, binds_head = oldcm.binds_head, body_stmts = oldcm.body_stmts, hi = oldcm.hi, braced = oldcm.braced)
             deref(apcm) = updcm
           }
           None => { cmhead = Option.Some(anewcm) }
@@ -4416,12 +4420,12 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
         pc.idx = pc.idx + 1                 ## '}' (arm body)
         pc.idx = pc.idx + 1                 ## '}' (comptime-for body)
 dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
-        anewc := anode(pc.arena, Arm(wild = 2, lit = 0, body = dummyc, next = Option.None, vs = cfv.start, vl = cfv.len, binds_head = bhead, body_stmts = tbody, hi = 0))
+        anewc := anode(pc.arena, Arm(wild = 2, lit = 0, body = dummyc, next = Option.None, vs = cfv.start, vl = cfv.len, binds_head = bhead, body_stmts = tbody, hi = 0, braced = false))
         match armt {
           Some(armt0) => {
             apc := arm_p(armt0)
             oldc := deref(apc)
-            updc := Arm(wild = oldc.wild, lit = oldc.lit, body = oldc.body, next = Option.Some(anewc), vs = oldc.vs, vl = oldc.vl, binds_head = oldc.binds_head, body_stmts = oldc.body_stmts, hi = oldc.hi)
+            updc := Arm(wild = oldc.wild, lit = oldc.lit, body = oldc.body, next = Option.Some(anewc), vs = oldc.vs, vl = oldc.vl, binds_head = oldc.binds_head, body_stmts = oldc.body_stmts, hi = oldc.hi, braced = oldc.braced)
             deref(apc) = updc
           }
           None => { armh = Option.Some(anewc) }

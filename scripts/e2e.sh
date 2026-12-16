@@ -9304,7 +9304,9 @@ fmt_test_has_all fmt_erased_bitcast_target 42 "arg := sink(unchecked bitcast(usi
 fmt_test_has fmt_test_decl 42 "@test(\"a test with no return type at all\")"
 fmt_test_has fmt_comptime_param 42 "fn(comptime N : u64, a : w(N)"
 fmt_test_has fmt_compfor_typeinfo_arg 42 "comptime for f in typeinfo(B).fields"
-fmt_test_has fmt_comptime_arm_template 42 "comptime for v in typeinfo(T).variants { T.(v)(pa) =>"
+## TOOL-23: a match holding a `comptime for` arm template is never one-line-eligible, so it is wrapped.
+fmt_test_has_all fmt_comptime_arm_template 42 "        comptime for v in typeinfo(T).variants {" \
+    "          T.(v)(pa) => match b { T.(v)(pb) => pa == pb; _ => false }"
 fmt_test_has fmt_comptime_var_arm_stmt 42 "T.(v)(pb) => {"
 ## the OWN-LINE prefix attribute -- the form that became MEANINGFUL the same day fmt was last swept, and
 ## so was silently erased by it (the packed declaration changed from size 7 to the natural size 24).
@@ -9436,7 +9438,7 @@ fmt_test_has fmt_enum_forms 49 "mut GE := [E.A(1), E.B(2)]"
 ## list also pins the bare arm staying bare, which the exit code alone cannot see.
 fmt_test_has_all issue393_fmt_variant_qualification 42 "Result::Ok(h) => {" \
     "Result::Err(e) => {" "AllocError.OutOfMemory => {" "AllocError.SizeTooLarge => {" \
-    "match t { Tag::Red => 1, Tag.Green => 2, Blue => 4 }" "Tag::Blue => {" "Tag.Blue => {"
+    "match t { Tag::Red => 1; Tag.Green => 2; Blue => 4 }" "Tag::Blue => {" "Tag.Blue => {"
 ## §5 fmt: the PARAMETER surface — head-token-only types (`ptr(mut R)`→`ptr`, `Slice(u64)`→`Slice`,
 ## `[u64;2]`→`u64`, `fn(u64)->E`→`fn`), erased `in out`/`out` modes and erased defaults. These were the
 ## worst of the family: formatting silently turned deref_field_write 42→0 and fn_value_enum_ret 42→211.
@@ -9504,6 +9506,21 @@ fmt_test_has_all fmt_bitcast_ptr_mut 42 "bitcast(ptr(mut u8), addr)" "bitcast(pt
 ## Flow §4 names. `run` alongside `fmt_test_has_all` because the formatted program must still run.
 fmt_test_has_all fmt_elseif_chain_stmt 42 "} else if "
 run fmt_elseif_chain_stmt 42
+## TOOL-23 (Tooling §4.3.3, spec 1.15.0; #1551): a one-line-eligible `match` that fits is joined with
+## `; ` (fmt used `,`, a Parse error under SYN-8), braced arm bodies keep their braces, one that
+## overflows is wrapped with no separator and its braced body as a block, a statement-position `match`
+## whose arms each hold one expression is joined too, and one whose arm assigns is wrapped.
+## `grep -F` reads a multi-line needle as alternatives, so each needle is one line, and the absence of
+## a `,` after an arm (which the parser still accepts, #1528, so the run cannot show it) is its own check.
+fmt_test_has_all fmt_match_one_line 42 "  x : u64 = match s { Shade.Red => 1; Shade.Green => 2; Shade.Blue => 3 }" "  return match o { None => { 0 }; Some(v) => { v } }" "  y : u64 = match s { Shade.Red | Shade.Green => 10; Shade.Blue => { 20 } }" "  w : u64 = match s {" "    Shade.Red => 1000000000000000001 + 1000000000000000002" "    Shade.Blue => {" "  match o { None => { bump(ptr(mut acc), 4) }; Some(v) => { bump(ptr(mut acc), v) } }" "      r = 9"
+if [ -f "$T/e2e_fmt_match_one_line.fmt1.al" ]; then
+  if grep -qE '(=>.*|^ *\}),$' "$T/e2e_fmt_match_one_line.fmt1.al"; then
+    echo "FAIL fmt_match_one_line(fmt-lacks): an arm is followed by ','"; fail=1
+  else
+    echo "ok   fmt_match_one_line(fmt-lacks): [no ',' after an arm]"
+  fi
+fi
+run fmt_match_one_line 42
 ## §4.2.3 caps the LINE, but the verdict only ever saw the construct: a parameter list that fits and a
 ## pending `-> R` that does not still overflows, and an inline value-`if` whose condition fits while
 ## ` { 42 } else { 1 }` pushes the line past 100 does too.
