@@ -1,12 +1,11 @@
-## Comptime §1.1 (pin 1.9.0) leaves open what `&`, `|` and `^` give over a negative operand (spec#91),
-## so the compiler must not choose a value for `(0 - 1) & 255`. This fixture pins that the IR builder's
-## literal-only bitwise fold (#1611) does not fold it: PR #1612's earlier head a733b92d folded it to 255
-## and the program returned 55 on x86-ir, aarch64, riscv64 and wasm (measured on omen).
-## The expression is built as written, as before #1612: `0 - 1` is checked at `u8` and traps, on every
-## path. The trap is the overflow, not a decision about spec#91.
+## Comptime §1.1 (CT-16, spec#91 decided): in an integer constant expression `&`, `|` and `^` act on
+## the unbounded two's complement, whatever the context type, so `(0 - 1) & 255` is 255 at `u8` and
+## the program returns 55 (#2058). At pin 1.9.0 this was open, and the fixture pinned that the IR
+## builder's literal-only bitwise fold (#1611) did not choose a value: the expression was built as
+## written and `0 - 1` trapped at `u8` on every path.
 ## Its sibling: issue1611_neg_operand_bits_nested.
 main := fn() -> u64 {
   a : u8 = (0 - 1) & 255
   u64(a) - 200
 }
-## expect: trap
+## expect: run 55
