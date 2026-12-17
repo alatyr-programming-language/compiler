@@ -3583,9 +3583,9 @@ pub push_module_name := fn(in out bld : strbuf::StrBuf, p : str, in out seps : r
 ## the latent-gap rule) — a scanned source file or directory whose stem maps to a module path segment
 ## must have a stem that is an identifier (Grammar §2.2) and is not a keyword or a reserved word
 ## (Grammar §2.3). The word list is §2.3's own: its keyword block (which includes `in`) and the reserved
-## `async` / `await`. The contextual-only `out` and `scoped` are ordinary identifiers outside their
-## positions, and whether such a stem is valid is open (latent spec#199), so they are refused with their
-## own reason until it is decided. This is not the lexer's `kw_kind` set, which answers a different
+## `async` / `await`. The contextual-only `out`, `scoped` and `is` are ordinary identifiers outside their
+## positions; MOD-18 (Modules §1; pinned spec 1.15.0) makes a contextual-keyword stem ill-formed as
+## well, so they are refused by the rule with their own reason. This is not the lexer's `kw_kind` set, which answers a different
 ## question (how a token is lexed) and omits `mod`, `abi`, `scoped`, `async` and `await`.
 StemWord := enum { StemPlain, StemKeyword, StemContextual }
 d_stem_word := fn(s : str) -> StemWord {
@@ -3595,7 +3595,7 @@ d_stem_word := fn(s : str) -> StemWord {
   if s == "in" or s == "break" or s == "continue" or s == "return" or s == "defer" { return StemWord.StemKeyword }
   if s == "struct" or s == "enum" or s == "union" or s == "fn" or s == "type" or s == "mod" { return StemWord.StemKeyword }
   if s == "abi" or s == "dyn" or s == "async" or s == "await" { return StemWord.StemKeyword }
-  if s == "out" or s == "scoped" { return StemWord.StemContextual }
+  if s == "out" or s == "scoped" or s == "is" { return StemWord.StemContextual }
   StemWord.StemPlain
 }
 
@@ -3693,7 +3693,7 @@ d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
           k3 := strbuf::push_str(out, "`, which is a keyword or a reserved word (Grammar §2.3), not an identifier (Modules §1, spec#192)")
         }
         StemWord::StemContextual => {
-          k3 := strbuf::push_str(out, "`, a contextual keyword (Grammar §2.3); whether it may be a module stem is undecided (spec#199), so it is refused")
+          k3 := strbuf::push_str(out, "`, a contextual keyword (Grammar §2.3), which is not a legal module stem (Modules §1, MOD-18)")
         }
       }
       ## unchecked-ok: the message is a `str` view of the arena-owned buffer `out`.
