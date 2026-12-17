@@ -10184,6 +10184,9 @@ check_ir_took ir_inst_agg pick__u64__ir_inst_agg__S2 pick__u64__ir_inst_agg__E i
 ## #1994 slice 4: instances whose signature applies a generic enum to scalar type arguments
 ## (`Option(T)`, `Result(T, E)`), called from IR-built `main`; `mkv` and `via` stay legacy.
 check_ir_took ir_inst_enum_app first_or__u8 first_or__i32 first_or__i64 pass__u64 is_ok__u16__u8 ok_or__u16__u8 mk__i64 main
+## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
+## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
+check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
