@@ -9584,7 +9584,20 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
                   pco : Option(Construct) = ib_agg_param(bp, a, ps)
                   match pco { Some(pc) => { why.c = pc; return BuildOut.Refused }; None => {} }
                 }
-                None => { return BuildOut.Refused }
+                None => {
+                  ## Slice 5: a parameter whose spelling names no type parameter is the same in every
+                  ## instance, so a struct or enum one arrives as a plain function's aggregate parameter
+                  ## does (`ib_agg_param`, resolved in the generic's module, where it is written). Every
+                  ## member of a generic overload set in the corpus takes one: the value parameters are
+                  ## what tells the members apart (#472). A fixed array (`ast::param_is_array`, whose
+                  ## spelling is only its element) and anything spelling a type parameter stay refused.
+                  ## A view (`str`, `[]T`) is not this shape either: `ib_build_one` binds it apart.
+                  if ast::param_is_array(pm) or ib_names_tparam(src, g, pm.ts, pm.tl) { return BuildOut.Refused }
+                  pvw : Option(IbVEl) = ib_view_type_elem(decls, src, a, pm.ts, pm.tl)
+                  match pvw { Some(vw) => { return BuildOut.Refused }; None => {} }
+                  pno : Option(Construct) = ib_agg_param(bp, a, pm)
+                  match pno { Some(pc) => { why.c = pc; return BuildOut.Refused }; None => {} }
+                }
               }
             }
           }

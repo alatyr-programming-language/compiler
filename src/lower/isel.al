@@ -738,7 +738,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       mut t := ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
       match ito {
         Some(w) => {
-          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3) { return false }
+          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3, false) { return false }
           inst = true
           t = w
           ## #1994 slice 3: a `-> T` result at a struct or enum argument is received at that
@@ -1056,9 +1056,13 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk 
       if mangled_symbol_is_global(x.src, d) {
         sx_put(sb, ".globl ")
         emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+        emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
         sx_put(sb, "\n")
       }
+      ## #1994 slice 5: a member of a generic overload set carries its per-signature suffix (#472), the
+      ## label `emit_fn` defines and every legacy call site names, from the same `Decl`; a no-op otherwise.
       emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+      emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
     }
     SlPlain => { sx_fn_plain_label(sb, x, d) }
   }
@@ -1160,7 +1164,9 @@ x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src
 ## no narrow-element view, and the builder, the verifier and this selector all take it. Answers
 ## whether it did; on false nothing was written and the caller emits the instance the legacy way.
 pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
-  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) { return false }
+  ## Slice 5: a member of a generic overload set too (`allow_overload`), defined under its suffixed
+  ## label (`sx_fn`); a call site may not name it, so `sx_call` asks with `allow_overload = false`.
+  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true) { return false }
   mut ia := a
   ## #1994 slice 3: a `-> T` result at a struct or enum argument is selected at that argument's
   ## convention. Legacy defines and calls an instance without the hidden result pointer whatever its
