@@ -125,7 +125,19 @@
 # lib=981 corpus=2256. src is lowered to 1694 (35 functions off `emit_fn`); lib and corpus are main's.
 # The new fixture test/mem17_gep_any_pointee.al adds six functions and all six, `main` included, are
 # IR-selected, so it costs the corpus ceiling nothing.
+#
+# #1981 (CT-15), residual half: refuses `Option.None` in the remaining unslotted positions and adds one
+# control fixture. Measured on omen against committed main `f4d3a77a` (src=1548 lib=961 corpus=2231
+# refused=321, after #2137 flushed #2126's pending follow) with this change's own Stage1 self-build
+# (`scripts/ir_census.sh --targets --jobs 8`, fd 96): corpus 2231 -> 2234; src, lib and refused do not
+# move. The five reject fixtures are refused at check and define no function.
+#   corpus +3: test/issue1981_residual_controls.al — three of its functions emit through `emit_fn`.
+#     `main` is `unbuilt`: its body builds the aggregate enum literals `Option.Some(n)` and
+#     `Result(u64, u8).Ok(5)` and calls generic instances the builder does not lay out, as every corpus
+#     `main` over aggregate enums does today. `id[Option(u64)]` and `first[u64]` are `instance`: x86_64
+#     emits every generic instance through the legacy emitter, the hidden legacy share of epic #1992.
+#     The fourth function, `one`, is IR-selected.
 src=1548
 lib=961
-corpus=2231
+corpus=2234
 refused=321

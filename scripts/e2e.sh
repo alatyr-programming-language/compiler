@@ -12392,6 +12392,17 @@ check_build_located issue1981_reject_inferred_none 8 "takes its type arguments f
 check_build_located issue1981_reject_operand_none 9 "takes its type arguments from the slot"
 check_build_located issue1981_reject_overload_none 10 "takes its type arguments from the slot"
 run issue1981_slot_controls 42
+## #1981 residual (CT-15): an argument list that leaves a type argument undetermined, a generic callee's
+## parameter the call writes no type argument for, a module-level inferred binding, an `if` arm feeding
+## an inferred binding, and a constructor nested in an unslotted one passed check on the parent.
+check_build_located issue1981_reject_partial_args 9 "takes its type arguments from the slot"
+check_build_located issue1981_reject_generic_param_none 10 "takes its type arguments from the slot"
+check_build_located issue1981_reject_global_none 8 "takes its type arguments from the slot"
+check_build_located issue1981_reject_if_arm_none 10 "takes its type arguments from the slot"
+check_build_located issue1981_reject_nested_none 9 "takes its type arguments from the slot"
+## The residual forms stay well-formed: a check-accept, not a run — the generic Option/Result instances
+## are #1191 aggregate-enum stubs that trap at runtime on the twins and wasm (CT-15 is a check property).
+check_accept issue1981_residual_controls
 ## A program's own non-generic `Entry` beside the library's generic `alloc::hashmap::Entry` is no type
 ## function: the name resolves in the writing module (review of #2068).
 run issue1981_local_enum_named_like_generic 42
