@@ -5030,6 +5030,13 @@ DIAG_CALL_RENAMED_GENERIC_MARKER : usize = 6916000000000000000
 ## an elided concrete allocator parameter filled from an ambient of another type; payload the call's
 ## offset times 4, the two type names from `sema::alloc_type_param_s` / `sema::alloc_type_amb_s`.
 DIAG_CALL_ALLOC_TYPE_MARKER : usize = 6916500000000000000
+## #1980 / Functions §5.5 (FN-19) — the fifth call-binding class, `sema::CALL_FN19_VARIADIC_DIAG_MARKER`:
+## a call to a variadic callee whose allocator parameter a positional argument reaches, ambiguous between
+## the allocator and the trailing variadic. The payload packs the call offset and the allocator parameter's
+## name offset (`call * SLOT + param`), decoded like CALL_UNBOUND_PARAM but without the kind field. Its
+## marker sits above CALL_UNBOUND_PARAM and below CALL_RENAMED_GENERIC, so every other decoded range stays
+## byte-identical.
+DIAG_CALL_FN19_VARIADIC_MARKER : usize = 6912000000000000000
 ## `sema::CallUnbound`'s kinds as the payload carries them: an `in` parameter, an `out` / `in out` one,
 ## an elided allocator with no ambient, and a call ambiguous between eliding the allocator and taking a
 ## default (spec#171).
@@ -5042,6 +5049,7 @@ d_is_call_binding := fn(code : usize) -> bool { code >= DIAG_CALL_TOO_MANY_MARKE
 d_call_binding_span := fn(code : usize) -> usize {
   if code >= DIAG_CALL_ALLOC_TYPE_MARKER { return (code - DIAG_CALL_ALLOC_TYPE_MARKER) / 4 }
   if code >= DIAG_CALL_RENAMED_GENERIC_MARKER { return (code - DIAG_CALL_RENAMED_GENERIC_MARKER) / 4 }
+  if code >= DIAG_CALL_FN19_VARIADIC_MARKER { return (code - DIAG_CALL_FN19_VARIADIC_MARKER) / DIAG_CALL_UNBOUND_PARAM_SLOT }
   if code >= DIAG_CALL_UNBOUND_PARAM_MARKER { return ((code - DIAG_CALL_UNBOUND_PARAM_MARKER) / 4) / DIAG_CALL_UNBOUND_PARAM_SLOT }
   (code - DIAG_CALL_TOO_MANY_MARKER) / DIAG_ENUM_VARIANT_ARITY_SLOT
 }
@@ -5062,6 +5070,11 @@ d_call_binding_msg := fn(code : usize, base : usize, in out a : rt::Arena) {
     w12 := rt::fd_str(2, "a call through `")
     w13 := rt::fd_str(2, str_at(base + sp, d_diag_ident_len(base, sp)))
     w14 := rt::fd_str(2, "`, an alias that renames a generic function (`f := M::g`, Modules §4.1), is not supported yet, #1920 — call the generic function by its own name or path")
+  } else if code >= DIAG_CALL_FN19_VARIADIC_MARKER {
+    ps := (code - DIAG_CALL_FN19_VARIADIC_MARKER) % DIAG_CALL_UNBOUND_PARAM_SLOT
+    w20 := rt::fd_str(2, "the call is ambiguous between the allocator parameter `")
+    if ps != 0 { w21 := rt::fd_str(2, str_at(base + ps, d_diag_ident_len(base, ps))) }
+    w22 := rt::fd_str(2, "` and the trailing variadic parameter: a positional argument reaches the allocator, so whether it binds the allocator or the variadic takes it is ill-formed for trailing arguments written out (Functions §5.5, FN-19) — name the allocator beside the positional arguments")
   } else if code >= DIAG_CALL_UNBOUND_PARAM_MARKER {
     raw := code - DIAG_CALL_UNBOUND_PARAM_MARKER
     ps := (raw / 4) % DIAG_CALL_UNBOUND_PARAM_SLOT

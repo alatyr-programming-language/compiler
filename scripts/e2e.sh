@@ -12678,6 +12678,11 @@ check_build_located issue1573_mut_param_in 5 "a parameter takes no"
 ## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
 check_build_located issue1979_reject_ambient_type 14 "the ambient allocator supplies"
 run issue1979_ambient_type_controls 42
+## #1980 (FN-19, Functions §5.5): a short call to a variadic callee (`alloc::fmt::format`) with an
+## allocator parameter, a positional argument reaching the allocator's position. `format("{}", 5)`
+## inside `alloc::with` passed `check` and failed at link on the parent; it is now refused at the
+## call, naming the allocator and the variadic.
+check_build_located reject_fn19_format_trailing 18 "and the trailing variadic parameter"
 run ambient_alloc_attr 42
 run ambient_alloc_scalar 42
 run ambient_alloc_deref_field 42

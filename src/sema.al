@@ -605,6 +605,23 @@ call_renamed_generic_err := fn(s : usize) -> CheckErr { CALL_RENAMED_GENERIC_DIA
 ## below 500000000000000) and below CT_DIAG_MARKER, so every other decoded range stays byte-identical.
 CALL_ALLOC_TYPE_DIAG_MARKER : usize = 6916500000000000000
 call_alloc_type_err := fn(s : usize) -> CheckErr { CALL_ALLOC_TYPE_DIAG_MARKER + diag_span(s) * 4 }
+## #1980 / Functions §5.5 (FN-19) — a direct call to a variadic callee (§7) with one allocator
+## parameter `a` (§5.5), where a positional argument reaches `a`'s position: the written reading binds
+## `a` and the elided reading gives the trailing variadic one more argument, so the call is ambiguous
+## (FN-19) and ill-formed, "a located Semantic diagnostic naming both candidates, `a` and the variadic
+## parameter". The payload packs the call's offset and the allocator parameter's name offset like
+## CALL_UNBOUND_PARAM (`call * SLOT + param`), without the kind field. The marker sits above
+## CALL_UNBOUND_PARAM (whose payloads reach ~4.5e15 above its own marker, far below here) and below
+## CALL_RENAMED_GENERIC; the largest payload (2^25 * 2^25 + 2^25 < 2^51) stays below it, so every other
+## decoded range is byte-identical.
+CALL_FN19_VARIADIC_DIAG_MARKER : usize = 6912000000000000000
+call_fn19_variadic_err := fn(s : usize, ps : usize) -> CheckErr {
+  mut cs := diag_span(s)
+  mut pn := ps
+  if cs >= CALL_UNBOUND_PARAM_SLOT { cs = 0 }
+  if pn >= CALL_UNBOUND_PARAM_SLOT { pn = 0 }
+  CALL_FN19_VARIADIC_DIAG_MARKER + cs * CALL_UNBOUND_PARAM_SLOT + pn
+}
 ## Issue #221 / Modules §3 — a qualified read of a private module constant deserves a stable reason,
 ## while the surrounding visibility walk still returns a source offset for every other declaration kind.
 ## Keep this class between the direct multidimensional-field fence and the comptime classes so every
@@ -3844,6 +3861,89 @@ sema_arg_is_ambient := fn(x : ptr(Expr), ae : ptr(Expr)) -> bool {
       | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+## #1980 / Functions §5.5 (FN-19) — the refusal for a direct call to a variadic callee (§7) that has one
+## allocator parameter `a` (§5.5), where a positional argument reaches `a`'s position (the call carries at
+## least `a`'s index + 1 arguments): the written reading binds `a` and the elided reading gives the trailing
+## variadic one more argument (FN-19), so the call is ambiguous and ill-formed. Returns the located
+## diagnostic naming `a`, else 0. A unique, non-generic callee spelled by name or path only. A short call
+## that does not reach `a`'s position (`format("done")`) binds alike in both readings and is not refused
+## here. Named call arguments do not parse yet, so every argument is positional and `a` is never named at
+## the call; the driver may have spliced the ambient at `a` inside an `alloc::with` (that too reaches `a`'s
+## position), and that spliced form is the §5.5 explicit reading FN-19 also makes ill-formed. The allocator
+## is detected as the driver splices it — a `ptr(mut Arena)` parameter (the concrete spelling); exactly one.
+sema_call_fn19_variadic_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  mut r : CheckErr = 0
+  if cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) or not sema_direct_named_call(src, cs, cl) { return 0 }
+  mut idx : i64 = 0 - 1
+  di : Option(usize) = sema_call_fn_decl(decls, src, cs, cl)
+  match di {
+    Some(i) => { idx = i64(i) }
+    None => {
+      ## A qualified cross-module allocator callee (`alloc::fmt::format`) the module-aware resolver above
+      ## leaves unresolved — `format` is both a fn in `alloc::fmt` and a re-export alias in `std::fmt`, two
+      ## declarations of the name — so `sema_call_fn_decl` finds no single one. The driver's allocator
+      ## splice matches such a callee by its LAST path segment (`d_alloc_callee` via `d_span_tail`); FN-19
+      ## matches it the same way: the UNIQUE variadic fn whose bare name equals the call's last segment,
+      ## else none. A comptime-variadic fn (`args : ...` with a `comptime for` body) is marked
+      ## `is_generic`, so this is NOT filtered on `is_generic`; `decl_is_variadic` is the discriminator.
+      ## Only a variadic callee with an allocator parameter reaches the refusal below, and the tree
+      ## declares exactly one such fn, so the segment is decisive. Qualified calls only; a bare call
+      ## resolves above. `name_tail` is unusable here: it stops at the FIRST `::`, so a doubly-qualified
+      ## `alloc::fmt::format` yields `fmt::format`, which the decl's bare `format` never equals (#1980).
+      qh := lower_layout::type_path_head(src, cs, cl)
+      if qh.n != 0 {
+        mut segs := cs
+        mut segn := cl
+        mut ci : usize = 0
+        while ci + 1 < cl {
+          if str_at((src + cs + ci), 2) == "::" { segs = cs + ci + 2; segn = cl - ci - 2; ci += 2 } else { ci += 1 }
+        }
+        mut hits : usize = 0
+        cnt := rt::vec_len(deref(decls))
+        mut k2 : usize = 0
+        while k2 < cnt {
+          d2 := deref(decl_get(decls, k2))
+          if d2.is_fn and decl_is_variadic(d2, src) and streq(src, d2.name_start, d2.name_len, segs, segn) {
+            hits += 1
+            idx = i64(k2)
+          }
+          k2 += 1
+        }
+        if hits != 1 { idx = 0 - 1 }
+      }
+    }
+  }
+  if idx >= 0 {
+    d := deref(decl_get(decls, usize(idx)))
+    if decl_is_variadic(d, src) {
+      mut pp := d.params_head
+      mut k : i64 = 0
+      mut ai : i64 = 0 - 1
+      mut aname : usize = 0
+      mut acount : i64 = 0
+      loop {
+        match pp {
+          Some(ppq) => {
+            pm := deref(param_p(ppq))
+            if pm.ppl != 0 and str_at((src + pm.ts), pm.tl) == "ptr" and str_at((src + pm.pps), pm.ppl) == "Arena" {
+              ai = k
+              aname = pm.ns
+              acount += 1
+            }
+            k += 1
+            pp = pm.next
+          }
+          None => { break }
+        }
+      }
+      if ai >= 0 and acount == 1 {
+        nargs := expr_call_arity(e)
+        if i64(nargs) >= ai + 1 { r = call_fn19_variadic_err(cs, aname) }
+      }
+    }
   }
   r
 }
@@ -13003,6 +13103,16 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     if cate != 0 {
       mark_failed(locals, cate)
       return Result(Ty, CheckErr).Err(cate)
+    }
+  }
+  ## #1980 — a call to a variadic callee with one allocator parameter, where a positional argument reaches
+  ## the allocator's position, is ambiguous between binding the allocator and the trailing variadic
+  ## (Functions §5.5, FN-19); refused, located at the call.
+  if ecs.n != 0 {
+    cfe := sema_call_fn19_variadic_err(e, ecs.s, ecs.n, decls, src)
+    if cfe != 0 {
+      mark_failed(locals, cfe)
+      return Result(Ty, CheckErr).Err(cfe)
     }
   }
   ## #1915 — a bare call reading a generic through a renaming binding (`f := M::g`) is refused here, at
