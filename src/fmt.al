@@ -1956,14 +1956,21 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       }
     }
     Expr::Match(scrut, arms_head) => {
+      ## Tooling §4.3.3 (TOOL-23): a one-line-eligible `match` (no `comptime for` arm template; every
+      ## arm body one expression, bare or braced, that is not always multi-line) stays on one line when
+      ## it fits, and is wrapped one arm per line otherwise; any other `match` is always wrapped.
       mm := sb.len
       mind := fmt_sb_indent(sb)
-      push_str(sb, "match ")
-      emit_fmt_expr(scrut, sb, src, a, decls)
-      push_str(sb, " { ")
-      emit_fmt_arms(arms_head, sb, src, a, decls)
-      push_str(sb, " }")
-      if fmt_wrap_needed(sb, mm) {
+      mut keep := false
+      if not fmt_arms_have_template(arms_head) {
+        push_str(sb, "match ")
+        emit_fmt_expr(scrut, sb, src, a, decls)
+        push_str(sb, " { ")
+        emit_fmt_arms(arms_head, sb, src, a, decls)
+        push_str(sb, " }")
+        keep = fmt_oneline_kept(sb, mm)
+      }
+      if not keep {
         push_str(sb, "match ")
         emit_fmt_expr(scrut, sb, src, a, decls)
         push_str(sb, " {\n")
@@ -2345,9 +2352,46 @@ fmt_same_value_arm_body := fn(a : Arm, b : Arm) -> bool {
   unchecked bitcast(usize, a.body) == unchecked bitcast(usize, b.body)
 }
 
-## Pretty-print a comma-separated value-match arm list in its compact form. Wrapping is decided by the
-## caller after this trial; this function deliberately remains the one-line renderer used by the
-## existing formatter for all constructs that fit.
+## Does a value-match arm list hold a `comptime for` arm TEMPLATE (`wild == 2`)? Such a `match` is not
+## one-line-eligible (Tooling §4.3.3, TOOL-23): a template is never collapsed onto one line.
+fmt_arms_have_template := fn(arms_head : Option(ptr(mut Arm))) -> bool {
+  mut arm : Option(ptr(mut Arm)) = arms_head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        if am.wild == 2 { return true }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## The §4.3.3 verdict on a ONE-LINE-ELIGIBLE value-`if` or `match` just rendered in its one-line form
+## into `[mark, sb.len)` (TOOL-23, TOOL-24): it stays iff it is still one line — no descendant broke a
+## line, which an always multi-line descendant (a `fn` value's body, a `match` that is not eligible)
+## always does — and that line fits in 100 columns. Otherwise the buffer is rolled back to `mark` for the
+## wrapped form and the answer is false. Unlike `fmt_wrap_needed`, a `##` on the line does not suppress
+## the wrap: a trailing comment neither keeps such a construct on one line nor is measured (§4.3.4).
+fmt_oneline_kept := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
+  mut i := mark
+  mut nl := false
+  while i < sb.len {
+    if bytes(str_at((sb.data + i), 1))[0] == 10 { nl = true }
+    i += 1
+  }
+  if not nl { if fmt_open_line_cols(sb, mark) <= 100 { return true } }
+  sb.len = mark
+  false
+}
+
+## Pretty-print a value-match arm list in its ONE-LINE form (Tooling §4.3.3, TOOL-23):
+## `p1 => e1; p2 => { e2 }` — arms in source order separated by `; ` (never `,`, which SYN-8 makes a
+## Parse error), none after the last, an OR-pattern on its arm's line, and each arm body in the form
+## it was written in (`Arm.braced`). Whether this form stays is the caller's `fmt_oneline_kept`
+## verdict; a list holding a `comptime for` template never reaches here (`fmt_arms_have_template`).
 emit_fmt_arms := fn(arms_head : Option(ptr(mut Arm)), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
   mut arm : Option(ptr(mut Arm)) = arms_head
   mut first := true
@@ -2355,7 +2399,7 @@ emit_fmt_arms := fn(arms_head : Option(ptr(mut Arm)), in out sb : rt::StrBuf, sr
     match arm {
       Some(armq) => {
         am := deref(arm_p(armq))
-        if not first { push_str(sb, ", ") }
+        if not first { push_str(sb, "; ") }
         fmt_emit_value_arm_pattern(am, sb, src, a, decls)
         mut g : Option(ptr(mut Arm)) = am.next
         loop {
@@ -2372,8 +2416,9 @@ emit_fmt_arms := fn(arms_head : Option(ptr(mut Arm)), in out sb : rt::StrBuf, sr
         }
         push_str(sb, " => ")
         if stmt_any(am.body_stmts) { panic("selfhost: fmt — braced match arm not modelled") }
+        if am.braced { push_str(sb, "{ ") }
         emit_fmt_expr(am.body, sb, src, a, decls)
-        if am.wild == 2 { push_str(sb, " }") }
+        if am.braced { push_str(sb, " }") }
         first = false
         arm = g
       }
@@ -2382,7 +2427,27 @@ emit_fmt_arms := fn(arms_head : Option(ptr(mut Arm)), in out sb : rt::StrBuf, sr
   }
 }
 
-## Wrapped value-match arms: one arm per line, expression arms with a trailing comma, and a comptime
+## The body of one arm of a WRAPPED value-match arm list, after its ` => `, through the end of its line:
+## a bare expression ends the arm; a braced one (`Arm.braced`) is laid out as any block (§4.3.2) — `{`,
+## the expression at `indent + 4` columns, `}` back at the arm's `indent + 2` — so `Some(v) => { true }`
+## becomes three lines (Tooling §4.3.3: an arm-body block follows the construct's shape).
+fmt_emit_arm_body_wrapped := fn(am : Arm, indent : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  if am.braced {
+    push_str(sb, "{\n")
+    fmt_emit_spaces(sb, indent + 4)
+    emit_fmt_expr(am.body, sb, src, a, decls)
+    push_str(sb, "\n")
+    fmt_emit_spaces(sb, indent + 2)
+    push_str(sb, "}\n")
+    return
+  }
+  emit_fmt_expr(am.body, sb, src, a, decls)
+  push_str(sb, "\n")
+}
+
+## Wrapped value-match arms: one arm per line with NO separator (Tooling §4.3.3, TOOL-23: a `,` after an
+## arm is a Parse error, SYN-8, and the newline alone separates arms), a braced arm body laid out as any
+## block (`p => {`, the expression one level deeper, `}`), and a comptime
 ## template rendered as a real block even when its own header/body would fit on one line. OR-pattern
 ## continuations start one further level in, with `|` at the beginning of the continuation line.
 emit_fmt_arms_multi := fn(arms_head : Option(ptr(mut Arm)), indent : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
@@ -2452,8 +2517,7 @@ emit_fmt_arms_multi := fn(arms_head : Option(ptr(mut Arm)), indent : usize, in o
         } else {
           push_str(sb, " => ")
           if stmt_any(am.body_stmts) { panic("selfhost: fmt — braced match arm not modelled") }
-          emit_fmt_expr_res(am.body, sb, src, a, decls, 1)
-          push_str(sb, ",\n")
+          fmt_emit_arm_body_wrapped(am, indent, sb, src, a, decls)
         }
         arm = g
       }
@@ -2669,6 +2733,71 @@ emit_fmt_comptime_arms := fn(arms_head : Option(ptr(mut Arm)), scrut : ptr(Expr)
   }
 }
 
+## The one EXPRESSION a statement-match arm's block holds, or `None` when the block is not exactly one
+## element that is an expression (Tooling §4.3.3, TOOL-23): an empty block, two elements, an
+## assignment, a `return`/`break`, a labeled or `defer` statement, and a `comptime for` arm template
+## each make the `match` not one-line-eligible.
+fmt_stmt_arm_expr := fn(am : Arm, src : ptr(u8)) -> Option(ptr(Expr)) {
+  if am.wild == 2 { return Option.None }
+  match am.body_stmts {
+    Some(bq) => {
+      st := deref(stmt_p(Stmt, bq))
+      match st {
+        Stmt::ExprStmt(ex, nx) => {
+          if stmt_any(nx) { return Option.None }
+          if stmt_label_span(bq).n != 0 { return Option.None }
+          if fmt_is_defer(ex, src) or fmt_is_deferblk(ex, src) or fmt_is_deferblkend(ex, src) { return Option.None }
+          return Option.Some(ex)
+        }
+        Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+          | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+          | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor
+          | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+      }
+    }
+    None => {}
+  }
+  Option.None
+}
+
+## True when `o` holds an expression. The statement-match eligibility loop (inlined into `emit_fmt_stmts`)
+## asks it of `fmt_stmt_arm_expr`'s answer; a `fn` keeps that off the critical big-function's arm.
+fmt_arm_expr_some := fn(o : Option(ptr(Expr))) -> bool { match o { Some(_e) => { true }; None => { false } } }
+
+## The PATTERN of one statement-match arm (every kind but the `comptime for` template, `wild == 2`),
+## shared by the wrapped and the one-line statement-match renderers so the two cannot drift apart.
+fmt_emit_stmt_arm_pattern := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  if am.wild == 1 { push_str(sb, "_") }
+  if am.wild == 3 {
+    ## A `T.(v)(p)` arm of a statement match nested in a comptime unroll (#1369: derive's `eq`
+    ## matches `b` against the outer arm's variant). The statement-match twin of the value-match
+    ## pattern, rendered by the same function: the head as the author spelled it, then `.(v)`.
+    fmt_emit_value_arm_pattern(am, sb, src, a, decls)
+  }
+  if am.wild == 4 {
+    ## STR-LITERAL pattern `"lit" => { … }` (§5.4): `am.lit` holds the `Expr::StrLit` node handle
+    ## (recovered as a `ptr(Expr)`), rendered `"…"` by the StrLit arm — the statement-match twin of the
+    ## value-match `emit_fmt_arms` str-pattern case.
+    pat := unchecked bitcast(ptr(Expr), usize(am.lit))
+    emit_fmt_expr(pat, sb, src, a, decls)
+  }
+  ## SCALAR RANGE patterns (§5.4): half-open `lo..hi` (wild 5) / inclusive `lo..=hi` (wild 6) — the
+  ## statement-match twin of the value-match range case. Endpoints re-emit as decimal literals.
+  if am.wild == 5 { push_int(sb, am.lit); push_str(sb, ".."); push_int(sb, am.hi) }
+  if am.wild == 6 { push_int(sb, am.lit); push_str(sb, "..="); push_int(sb, am.hi) }
+  if am.wild == 0 {
+    if am.vl != 0 {
+      ## the statement-match twin of the value-match qualifier recovery above: a `match` whose arms
+      ## are braced blocks renders here, and it de-qualified `Result::Ok` exactly the same way.
+      svps := fmt_variant_pat_start(src, am.vs, am.vl)
+      push_str(sb, str_at((src + svps), am.vs + am.vl - svps))
+      emit_fmt_binds(am.binds_head, sb, src)
+    } else {
+      push_int(sb, am.lit)
+    }
+  }
+}
+
 ## Pretty-print a STATEMENT-match's arm list (each body a braced statement block). The PATTERN follows
 ## the value-match form (variant `V(b0, …)` / integer literal / `_`); the body renders multi-line and
 ## indented (like `emit_fmt_comptime_arms`). A str-literal pattern (`wild == 4`) renders `"…"`; comptime
@@ -2700,35 +2829,7 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
           push_str(sb, "}\n")
         } else {
         emit_indent(sb, indent + 1)
-        if am.wild == 1 { push_str(sb, "_") }
-        if am.wild == 3 {
-          ## A `T.(v)(p)` arm of a statement match nested in a comptime unroll (#1369: derive's `eq`
-          ## matches `b` against the outer arm's variant). The statement-match twin of the value-match
-          ## pattern, rendered by the same function: the head as the author spelled it, then `.(v)`.
-          fmt_emit_value_arm_pattern(am, sb, src, a, decls)
-        }
-        if am.wild == 4 {
-          ## STR-LITERAL pattern `"lit" => { … }` (§5.4): `am.lit` holds the `Expr::StrLit` node handle
-          ## (recovered as a `ptr(Expr)`), rendered `"…"` by the StrLit arm — the statement-match twin of the
-          ## value-match `emit_fmt_arms` str-pattern case.
-          pat := unchecked bitcast(ptr(Expr), usize(am.lit))
-          emit_fmt_expr(pat, sb, src, a, decls)
-        }
-        ## SCALAR RANGE patterns (§5.4): half-open `lo..hi` (wild 5) / inclusive `lo..=hi` (wild 6) — the
-        ## statement-match twin of the value-match range case. Endpoints re-emit as decimal literals.
-        if am.wild == 5 { push_int(sb, am.lit); push_str(sb, ".."); push_int(sb, am.hi) }
-        if am.wild == 6 { push_int(sb, am.lit); push_str(sb, "..="); push_int(sb, am.hi) }
-        if am.wild == 0 {
-          if am.vl != 0 {
-            ## the statement-match twin of the value-match qualifier recovery above: a `match` whose arms
-            ## are braced blocks renders here, and it de-qualified `Result::Ok` exactly the same way.
-            svps := fmt_variant_pat_start(src, am.vs, am.vl)
-            push_str(sb, str_at((src + svps), am.vs + am.vl - svps))
-            emit_fmt_binds(am.binds_head, sb, src)
-          } else {
-            push_int(sb, am.lit)
-          }
-        }
+        fmt_emit_stmt_arm_pattern(am, sb, src, a, decls)
         push_str(sb, " => {\n")
         emit_fmt_stmts(am.body_stmts, body_head, sb, src, a, indent + 2, decls, tparam)
         emit_indent(sb, indent + 1)
@@ -3034,6 +3135,22 @@ fmt_defer_action := fn(e : ptr(Expr), src : ptr(u8)) -> ptr(Expr) {
   r
 }
 
+## Is `e` the `__defer(<expr>)` marker (`defer <expr>`), the question `fmt_defer_action` answers with a
+## handle, asked as a `bool` for a caller that only needs to know (`fmt_stmt_arm_expr`).
+fmt_is_defer := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+  mut r := false
+  match deref(e) {
+    Expr::Call(cs, cl, nn, ah) => {
+      if cl == 7 and nn == 1 and str_at((src + cs), 7) == "__defer" { r = true }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+
 ## Is `e` the `__deferblk()` marker that OPENS the `defer { S1; S2 }` desugar chain (zero args)?
 fmt_is_deferblk := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
   mut r := false
@@ -3266,15 +3383,67 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
           }
           Stmt::Match(scrut, arms_head, nx) => {
             ## a STATEMENT-match: its arm bodies are BRACED statement blocks (that is what made the parser
-            ## classify it a statement, not an expression), so it renders MULTI-LINE — the inline
-            ## `emit_fmt_arms` (value-match, bare arms) would fail-loud on the braced bodies.
+            ## classify it a statement, not an expression). Tooling §4.3.3 (TOOL-23) applies in any
+            ## position: when every arm's block holds one expression (`fmt_stmt_arm_expr`) the one-line
+            ## form `match x { A => { f() }; B => { g() } }` is tried and kept when it fits
+            ## (`fmt_oneline_kept`); otherwise the arm list is wrapped one arm per line. Written INLINE
+            ## (not as its own `fn`) because the orchestration needs `body_head`/`indent`/`tparam` on top
+            ## of the four threaded values — nine in all — and a `fn` of nine parameters is refused by the
+            ## x86 instruction selector (more than six; `src/lower/isel.al`), so it would lower through the
+            ## legacy `emit_fn` and raise the x86-legacy ceiling (#1992). FLAT ifs, not nested if/else: the
+            ## documented big-fn landmine this module warns about. `fmt_oneline_kept` rolls the buffer back
+            ## to `mark` when the trial does not fit, so the wrapped path starts clean.
             emit_indent(sb, indent)
-            push_str(sb, "match ")
-            emit_fmt_expr(scrut, sb, src, a, decls)
-            push_str(sb, " {\n")
-            emit_fmt_stmt_match_arms(arms_head, body_head, sb, src, a, decls, indent, tparam)
-            emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            mark := sb.len
+            mut eligible := true
+            mut carm : Option(ptr(mut Arm)) = arms_head
+            loop {
+              match carm {
+                Some(cq) => {
+                  cam := deref(arm_p(cq))
+                  if not fmt_arm_expr_some(fmt_stmt_arm_expr(cam, src)) { eligible = false }
+                  carm = cam.next
+                }
+                None => { break }
+              }
+            }
+            mut done := false
+            if eligible {
+              push_str(sb, "match ")
+              emit_fmt_expr(scrut, sb, src, a, decls)
+              push_str(sb, " { ")
+              mut mfirst := true
+              carm = arms_head
+              loop {
+                match carm {
+                  Some(cq) => {
+                    cam := deref(arm_p(cq))
+                    if not mfirst { push_str(sb, "; ") }
+                    fmt_emit_stmt_arm_pattern(cam, sb, src, a, decls)
+                    push_str(sb, " => { ")
+                    cex := fmt_stmt_arm_expr(cam, src)
+                    match cex {
+                      Some(ex) => { emit_fmt_expr(ex, sb, src, a, decls) }
+                      None => { panic("selfhost: fmt — a one-line statement-match arm lost its expression") }
+                    }
+                    push_str(sb, " }")
+                    mfirst = false
+                    carm = cam.next
+                  }
+                  None => { break }
+                }
+              }
+              push_str(sb, " }")
+              if fmt_oneline_kept(sb, mark) { push_str(sb, "\n"); done = true }
+            }
+            if not done {
+              push_str(sb, "match ")
+              emit_fmt_expr(scrut, sb, src, a, decls)
+              push_str(sb, " {\n")
+              emit_fmt_stmt_match_arms(arms_head, body_head, sb, src, a, decls, indent, tparam)
+              emit_indent(sb, indent)
+              push_str(sb, "}\n")
+            }
             s = nx
           }
           Stmt::CompMatch(cmsc, cmah, nx) => {

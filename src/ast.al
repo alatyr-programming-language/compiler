@@ -505,6 +505,12 @@ pub Arm := struct {
   vs : usize, vl : usize, binds_head : Option(ptr(mut Bind)),
   body_stmts : Option(ptr(mut Stmt)),
   hi : i64,                     ## range-pattern upper bound (wild 5/6); `lit` is the lower bound
+  ## An EXPRESSION-position arm whose body was written as a block holding one expression
+  ## (`Some(v) => { v }`) rather than the bare expression (`Some(v) => v`). The parser keeps only the
+  ## inner expression in `body`, so this is the one trace of the braces, and `fmt` needs it: an arm body
+  ## keeps the form it was written in (Tooling §4.3.3, TOOL-23). Read by `fmt` only; false for a
+  ## statement-position arm, whose body is always braced.
+  braced : bool,
 }
 
 ## `Arm`-list plumbing (§6 ptr-typing). `Arm.next` and the arm-list HEADS in the `Expr::Match` /

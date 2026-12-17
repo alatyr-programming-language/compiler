@@ -2812,9 +2812,9 @@ d_iterfor_rewrite := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo : ptr(E
   ## §2.3 — `Some` is present (yield and continue), `None` is absent (leave the loop)
   dummy := parser::newnode(na, Expr.Num(0, 0, 0))
   brk := parser::snode(na, Stmt.Break(unchecked bitcast(ptr(Expr), 0), 0, Option.None))
-  armn := parser::anode(na, Arm(wild = 0, lit = 0, body = dummy, next = Option.None, vs = nos, vl = nol, binds_head = Option.None, body_stmts = Option.Some(brk), hi = 0))
+  armn := parser::anode(na, Arm(wild = 0, lit = 0, body = dummy, next = Option.None, vs = nos, vl = nol, binds_head = Option.None, body_stmts = Option.Some(brk), hi = 0, braced = false))
   bh := parser::bnode(na, Bind(ns = pys, nl = pyl, next = Option.None))
-  arms := parser::anode(na, Arm(wild = 0, lit = 0, body = dummy, next = Option.Some(armn), vs = sms, vl = sml, binds_head = Option.Some(bh), body_stmts = Option.Some(bindst), hi = 0))
+  arms := parser::anode(na, Arm(wild = 0, lit = 0, body = dummy, next = Option.Some(armn), vs = sms, vl = sml, binds_head = Option.Some(bh), body_stmts = Option.Some(bindst), hi = 0, braced = false))
   mst := parser::snode(na, Stmt.Match(parser::newnode(na, Expr.Var(ops, opl)), Option.Some(arms), Option.None))
   ## `__foropt<N> := next(__forit<N>)`, then the match — both inside the loop
   nca := parser::gnode(na, Arg(e = parser::newnode(na, Expr.Var(its, itl)), next = Option.None))

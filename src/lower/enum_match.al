@@ -510,7 +510,7 @@ pub try_folded_value_scrut := fn(scrut : ptr(Expr), skip : bool, in out sb : str
 ## Set an `Arm`'s `next` link (bind-then-store — an inline `deref(node_ptr(Arm,…)) = Arm(…)` mis-lowers).
 pub set_arm_next := fn(mar : ptr(mut rt::Arena), h : ptr(mut Arm), nx : ptr(mut Arm)) {
   old := deref(arm_p(h))
-  upd := Arm(wild = old.wild, lit = old.lit, body = old.body, next = Option.Some(nx), vs = old.vs, vl = old.vl, binds_head = old.binds_head, body_stmts = old.body_stmts, hi = old.hi)
+  upd := Arm(wild = old.wild, lit = old.lit, body = old.body, next = Option.Some(nx), vs = old.vs, vl = old.vl, binds_head = old.binds_head, body_stmts = old.body_stmts, hi = old.hi, braced = old.braced)
   deref(arm_p(h)) = upd
 }
 
@@ -549,7 +549,7 @@ pub expand_variant_arms := fn(head : Option(ptr(mut Arm)), es : usize, el : usiz
               match fv {
                 Some(fvq) => {
                   fvm := deref(fld_p(fvq))
-                  ai := mk_arm(deref(cx.mar), Arm(wild = 0, lit = 0, body = am.body, next = Option.None, vs = fvm.ns, vl = fvm.nl, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = 0))
+                  ai := mk_arm(deref(cx.mar), Arm(wild = 0, lit = 0, body = am.body, next = Option.None, vs = fvm.ns, vl = fvm.nl, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = 0, braced = false))
                   match nt { Some(ntq) => { set_arm_next(cx.mar, ntq, ai) }; None => { nh = Option.Some(ai) } }
                   nt = Option.Some(ai)
                   fv = fvm.next
@@ -561,11 +561,11 @@ pub expand_variant_arms := fn(head : Option(ptr(mut Arm)), es : usize, el : usiz
         } else if am.wild == 3 {
           ## `T.(v)` comptime-variant PATTERN → resolve `v` to the current loop variant (`cf_curvar`,
           ## set by the enclosing comptime-for arm body). A concrete variant arm matching that variant.
-          ai := mk_arm(deref(cx.mar), Arm(wild = 0, lit = 0, body = am.body, next = Option.None, vs = cx.cf_curvar_s, vl = cx.cf_curvar_l, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = 0))
+          ai := mk_arm(deref(cx.mar), Arm(wild = 0, lit = 0, body = am.body, next = Option.None, vs = cx.cf_curvar_s, vl = cx.cf_curvar_l, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = 0, braced = false))
           match nt { Some(ntq) => { set_arm_next(cx.mar, ntq, ai) }; None => { nh = Option.Some(ai) } }
           nt = Option.Some(ai)
         } else {
-          ai := mk_arm(deref(cx.mar), Arm(wild = am.wild, lit = am.lit, body = am.body, next = Option.None, vs = am.vs, vl = am.vl, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = am.hi))
+          ai := mk_arm(deref(cx.mar), Arm(wild = am.wild, lit = am.lit, body = am.body, next = Option.None, vs = am.vs, vl = am.vl, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = am.hi, braced = am.braced))
           match nt { Some(ntq) => { set_arm_next(cx.mar, ntq, ai) }; None => { nh = Option.Some(ai) } }
           nt = Option.Some(ai)
         }

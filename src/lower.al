@@ -24106,7 +24106,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
               ## arm (`body_stmts`), which has no bare-expression field home → fail loud (never a silent 0).
               if unchecked bitcast(usize, mam.body) == 0 { panic("selfhost: field read off a match-EXPRESSION whose arm has a STATEMENT-list body (not a single value expression) is not lowered — bind the match to a local first, then read the field") }
               mfb := node_ptr(Expr, deref(cx.mar), mk_expr(deref(cx.mar), Expr.Field(mam.body, fs, fl)))
-              mai := mk_arm(deref(cx.mar), Arm(wild = mam.wild, lit = mam.lit, body = mfb, next = Option.None, vs = mam.vs, vl = mam.vl, binds_head = mam.binds_head, body_stmts = mam.body_stmts, hi = mam.hi))
+              mai := mk_arm(deref(cx.mar), Arm(wild = mam.wild, lit = mam.lit, body = mfb, next = Option.None, vs = mam.vs, vl = mam.vl, binds_head = mam.binds_head, body_stmts = mam.body_stmts, hi = mam.hi, braced = mam.braced))
               match mnt { Some(mntq) => { set_arm_next(cx.mar, mntq, mai) }; None => { mnh = Option.Some(mai) } }
               mnt = Option.Some(mai)
               marm = mam.next

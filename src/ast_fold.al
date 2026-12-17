@@ -132,12 +132,12 @@ pub fold := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> ptr(mut Expr) {
           Some(armq) => {
             am := deref(arm_p(armq))
             fb := fold(am.body, a)
-            anew := newarm(a, Arm(wild = am.wild, lit = am.lit, body = fb, next = Option.None, vs = am.vs, vl = am.vl, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = am.hi))
+            anew := newarm(a, Arm(wild = am.wild, lit = am.lit, body = fb, next = Option.None, vs = am.vs, vl = am.vl, binds_head = am.binds_head, body_stmts = am.body_stmts, hi = am.hi, braced = am.braced))
             match ntail {
               Some(ntailq) => {
                 ap := arm_p(ntailq)
                 old := deref(ap)
-                upd := Arm(wild = old.wild, lit = old.lit, body = old.body, next = Option.Some(anew), vs = old.vs, vl = old.vl, binds_head = old.binds_head, body_stmts = old.body_stmts, hi = old.hi)
+                upd := Arm(wild = old.wild, lit = old.lit, body = old.body, next = Option.Some(anew), vs = old.vs, vl = old.vl, binds_head = old.binds_head, body_stmts = old.body_stmts, hi = old.hi, braced = old.braced)
                 deref(ap) = upd
               }
               None => { nhead = Option.Some(anew) }
