@@ -146,7 +146,19 @@
 ## corpus-legacy-ok: #2057 — typ20_two_step_forms.al's `main` builds `p := ptr(x)` (address-of a stack
 ##   local) and a two-step bitcast through `usize`, which the IR builder cannot lay out, so `main`
 ##   lowers via the legacy emit_fn (#x86fn legacy unbuilt). The reject fixtures define no function. +1.
+#
+# #2061 (CF-13): refuses a `for` range whose two bounds have no common type (a signed and an unsigned
+# bound). Measured on omen against committed main `ba428fd5` (src=1548 lib=945 corpus=2227 refused=321,
+# after #2133 and the folded f3d4324e follow) with this change's own Stage1 self-build
+# (`scripts/ir_census.sh --targets --jobs 8`): corpus 2227 -> 2228; src, lib and refused do not move.
+# Three control fixtures.
+#   corpus +1: test/cf13_same_sign_range_widen.al — its `main` emits through `emit_fn`
+#     (`NotYet(stmt For)`: the IR builder's `for` does not yet lower a widening `u16..u32` range, the
+#     hidden legacy share of epic #1992). test/cf13_lit_bound_range.al's `main` is IR-selected (`Built`,
+#     a literal `0` lower bound), so it costs the corpus ceiling nothing.
+#   refused +0: test/reject_cf13_opposite_sign_range.al is refused at check and declares its refusal
+#     with `## expect: reject`, so it is refused-expected (#2072) and holds no ceiling.
 src=1548
 lib=945
-corpus=2227
+corpus=2228
 refused=321
