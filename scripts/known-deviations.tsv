@@ -2262,6 +2262,7 @@ wasm	test/twice_capture.al	run/134	#1195
 wasm	test/twice_capture_float.al	run/134	#1195
 wasm	test/twice_capture_generic.al	run/134	#1195
 wasm	test/twice_capture_multisite.al	run/134	#1195
+wasm	test/typ20_two_step_forms.al	run/134	#1188
 wasm	test/typeinfo_kinds.al	run/134	#1184
 wasm	test/ufcs_call_checked.al	run/134	#1184
 wasm	test/ufcs_call_recv_unwrap.al	run/134	#1200

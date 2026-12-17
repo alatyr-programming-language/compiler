@@ -502,6 +502,16 @@ pub ptr_arith_msg := fn(raw : usize) -> str {
   if low == 1 { return "an INTEGER plus or minus a POINTER: pointer arithmetic is written pointer first, `p + n` / `p - n` (Memory §4.5, MEM-17) - write `p + n`" }
   "two POINTERS in one arithmetic operator: `p - q` is not pointer arithmetic (Memory §4.5, MEM-17) - a distance is `bitcast(usize, p) - bitcast(usize, q)`, inside `unchecked`"
 }
+## #2057 / Types §4.4, TYP-20 — a `bitcast` between a pointer type and a floating-point type, in either
+## direction: ill-formed at equal bit-width and inside an `unchecked` grant too. Placed above
+## PTR_ARITH_DIAG_MARKER and below SCALAR_FIELD_ACCESS_DIAG_MARKER, so only the pointer-arithmetic
+## window's upper bound moves and every other decoded CheckErr range stays byte-identical.
+PTR_FLOAT_CAST_DIAG_MARKER : usize = 6902875000000000000
+ptr_float_cast_err := fn(s : usize) -> CheckErr { PTR_FLOAT_CAST_DIAG_MARKER + diag_span(s) * 4 }
+## The message of a `ptr_float_cast_err` code: one wording for the `check` and the build renderers.
+pub ptr_float_cast_msg := fn() -> str {
+  "a `bitcast` between a POINTER and a FLOATING-POINT type is ill-formed, in either direction and inside `unchecked` too (Types §4.4, TYP-20) - cross in two steps through `usize`: `bitcast(f64, unchecked bitcast(usize, p))`, `unchecked bitcast(ptr(T), bitcast(usize, x))`"
+}
 enum_field_access_err := fn(s : usize) -> CheckErr { ENUM_FIELD_ACCESS_DIAG_MARKER + diag_span(s) * 4 }
 ## Issue #703 / Types §6.1 — a FIELD ACCESS whose OWNER is a plain SCALAR (`sema_scalar_owner_field_err`).
 ## Placed above SEAM_CMP_GRANT_DIAG_MARKER and below the CT window, so only the seam window's upper bound
@@ -10310,6 +10320,36 @@ sema_ptr_valued := fn(e : ptr(Expr)) -> bool {
       | Expr::Loop => { false }
   }
 }
+## #2057 / Types §4.4, TYP-20 — the refusal of `bitcast(T, x)` when one of `T` and `x`'s type is a
+## plain `ptr(…)` and the other is `f32` / `f64`, located at the target type; `0` otherwise. Only a
+## plain pointer is judged here: whether `Option(ptr(T))`, a code pointer `fn(…)` and a brand over a
+## pointer count as pointer types is OPEN (spec#266), so they are left as the pin's spec says until it
+## is decided, rather than guessed. The operand is judged by its record (`VcPtr` / `VcFloat`, written
+## when it was checked), its checked kind, and a float literal; the target by its written text.
+sema_bitcast_ptr_float_err := fn(x : ptr(Expr), xt : Ty, ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  if tl == 0 { return 0 }
+  tv : ir::VTy = sema_vty_name(src, ts, tl, decls)
+  tc : ir::VCls = tv.cls
+  mut t_float := false
+  match tc { VcFloat => { t_float = true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => {} }
+  t_ptr := sema_type_text_is_ptr(src, ts, tl)
+  if not t_float and not t_ptr { return 0 }
+  xv : ir::VTy = sema_sty_get(x)
+  xc : ir::VCls = xv.cls
+  mut x_float := sema_is_float_lit(x)
+  mut x_ptr := false
+  match xc { VcFloat => { x_float = true }; VcPtr => { x_ptr = true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcAgg => {} }
+  if kind_is_ptr(xt.kind) { x_ptr = true }
+  if (t_float and x_ptr) or (t_ptr and x_float) { return ptr_float_cast_err(ts) }
+  0
+}
+## Is the type written at `[s, s+n)` a plain pointer `ptr(…)` for TYP-20? The spec#266-open forms
+## (`fn(…)`, `Option(ptr(T))`, a brand over a pointer) are deliberately NOT a pointer here.
+sema_type_text_is_ptr := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  bn := base_type_name(src, s, n)
+  if bn.n == 0 { return false }
+  str_at((src + bn.s), bn.n) == "ptr"
+}
 ## #2055 / Memory §4.5, MEM-17 — the refusal of a `+` or `-` that a pointer meets and that is not
 ## `p + n` / `p - n` with an unsigned `n`: a pointer on the right (`n + p`, `p - q`), or a signed `n`. A
 ## literal `n` takes `usize` from its position and is well-formed. `0` when `e` is none of these.
@@ -12747,6 +12787,12 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       if blk.found and not blk.poison { vw = sema_bitcast_bits(src, blk.ty, blk.ty.ns, blk.ty.nl) }
     }
     if tw != 0 and vw != 0 and tw != vw { return Result(Ty, CheckErr).Err(mismatch_err(bct.s, 0)) }
+    ## #2057 / Types §4.4, TYP-20 — never between a plain `ptr(…)` and `f32` / `f64`, in either
+    ## direction. On this PRE-MATCH path (scar #2): the in-match `Expr::Bitcast` arm is not dispatched
+    ## under the seed. The spec#266-open forms (`Option(ptr)`, a code pointer, a brand over a pointer)
+    ## are left as the pin's spec says, not refused here.
+    bpf := sema_bitcast_ptr_float_err(bci, bcv, bct.s, bct.n, decls, src)
+    if bpf != 0 { return Result(Ty, CheckErr).Err(bpf) }
     return Result(Ty, CheckErr).Ok(btt)
   }
   ibm := sema_direct_brand_if_mismatch(e, src, locals, nloc)

@@ -137,7 +137,16 @@
 #     `main` over aggregate enums does today. `id[Option(u64)]` and `first[u64]` are `instance`: x86_64
 #     emits every generic instance through the legacy emitter, the hidden legacy share of epic #1992.
 #     The fourth function, `one`, is IR-selected.
+#
+# #2057 (TYP-20): refuses a bitcast between a plain pointer and f32/f64, and adds one two-step control
+# fixture plus five reject fixtures. Measured on omen against committed main `e0ddfad2` (src=1548
+# lib=961 corpus=2234 refused=321) with this change's own Stage1 self-build (`scripts/ir_census.sh
+# --targets --jobs 8`, fd 96): corpus 2234 -> 2235; src, lib and refused do not move. The five reject
+# fixtures are refused at check and define no function.
+## corpus-legacy-ok: #2057 — typ20_two_step_forms.al's `main` builds `p := ptr(x)` (address-of a stack
+##   local) and a two-step bitcast through `usize`, which the IR builder cannot lay out, so `main`
+##   lowers via the legacy emit_fn (#x86fn legacy unbuilt). The reject fixtures define no function. +1.
 src=1548
 lib=961
-corpus=2234
+corpus=2235
 refused=321
