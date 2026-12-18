@@ -1228,8 +1228,9 @@ xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
 ## lines, and every GREW/FELL line. follow_merge_ok proves, from the commit alone, that its baseline
 ## files are its first parent's moved by exactly those lines (fm_follow_texts: the same
 ## xb_follow_baseline_text and fl_follow_text arithmetic as the follow commit) and that no member
-## changed any of them. The provenance walk (PHASE 1b) asks it of every merge that carries the section;
-## a merge without one is what it was before.
+## changed any of them (#2143: one the follow does not move may carry the member's change). The
+## provenance walk (PHASE 1b) asks it of every merge that carries the section; a merge without one is
+## what it was before.
 FM_SECTION='Baselines-follow:'
 FM_FILES="$XB_BASELINE $FL_SRC $FL_TARGETS $FL_X86"
 fm_quote_lines() { # gate-log -> the lines a follow is computed from, verbatim, in log order
@@ -1286,10 +1287,11 @@ fm_follow_texts() { # base lines-file dir
 ## check); 1 REFUSE, with the reasons. M has two parents, the first is the section's gated object or a
 ## main that moved past it (#2074: then an xbackend move needs the gated object's own line there); the
 ## quoted lines read as a follow (fm_follow_texts: the xbackend line and its x86fix rows, the held
-## lines, A against the floor) that moves something; no member changed a baseline file (each is the
-## same at the merge base and the second parent); each moved file is its first parent's moved by
+## lines, A against the floor) that moves something; the member changed no file the follow moves (each
+## is the same at the merge base and the second parent); each moved file is its first parent's moved by
 ## exactly those lines (a floors file also passes fl_shape_ok); every other baseline file is the first
-## parent's byte for byte.
+## parent's byte for byte, or (#2143) one the member changed and the first parent did not since the
+## merge base, which M holds exactly as the member does.
 follow_merge_ok() { # merge
   local m="$1" sec rc sha p1 p2 mb lines moved f fail=0 tmp dir
   sec="$(fm_section "$(git log -1 --format=%B "$m" 2>/dev/null)")"; rc=$?
@@ -1315,8 +1317,19 @@ follow_merge_ok() { # merge
   fi
   mb="$(git merge-base "$p1" "$p2" 2>/dev/null)" || { rm -rf "$tmp" "$dir"; echo "  REFUSE: $m's parents have no merge base"; return 1; }
   for f in $FM_FILES; do
-    [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" = "$(git rev-parse -q --verify "$p2:$f" 2>/dev/null)" ] ||
-      { echo "  REFUSE: the member merged by $m changes $f; a follow does not ride on that merge"; fail=1; continue; }
+    if [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" != "$(git rev-parse -q --verify "$p2:$f" 2>/dev/null)" ]; then
+      ## #2143: the member changed F. A file the follow moves too is a collision never composed by
+      ## guess; a disjoint one rides beside the follow when M holds exactly the member's F and nothing
+      ## after the merge base changed F on the first-parent side (no three-way result to vouch for).
+      if printf '%s\n' "$moved" | grep -qxF "$f"; then
+        echo "  REFUSE: the member merged by $m changes $f, which its follow moves too; a follow does not ride on that merge"; fail=1
+      elif [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" != "$(git rev-parse -q --verify "$p1:$f" 2>/dev/null)" ]; then
+        echo "  REFUSE: the member merged by $m changes $f, and so does its first parent since their merge base; a follow does not ride on that merge"; fail=1
+      elif [ "$(git ls-tree "$p2" -- "$f")" != "$(git ls-tree "$m" -- "$f")" ]; then
+        echo "  REFUSE: $f in $m is not the member's $f that $m merges"; fail=1
+      fi
+      continue
+    fi
     if printf '%s\n' "$moved" | grep -qxF "$f"; then
       [ "$(git hash-object "$dir/$f")" = "$(git rev-parse "$m:$f" 2>/dev/null)" ] &&
         [ "$(git ls-tree "$p1" -- "$f" | cut -d' ' -f1)" = "$(git ls-tree "$m" -- "$f" | cut -d' ' -f1)" ] ||
@@ -1482,7 +1495,7 @@ land_defer_follow() { # dir gated follow-commit lines-file PR... -> 0 recorded; 
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=260  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry
+LAND_SELFTEST_EXPECTED=265  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2314,6 +2327,32 @@ Not a bullet.
         git commit-tree "$fmc^{tree}" -p "$xtop" -p "$fp2")"
   follow_merge_ok "$fm" >/dev/null; [ $? = 1 ]; _ck $? follow-merge-check-took-a-quoted-line-the-tree-does-not-hold
   fm_follow_merge "$fm0f" "$st/fg-src" "$xtop" 9 >/dev/null; [ $? = 1 ]; _ck $? follow-merge-rode-on-a-member-that-moves-a-floor
+  # #2143: a member moving a DISJOINT baseline (the x86-legacy ceiling) carries the src floor follow beside
+  # it; the merge holds both, and no follow is left to a first-parent commit of its own.
+  local fp2x fm0x fmxc mvc
+  fp2x="$(fmt "$fp2" "$FL_X86" "$(git show "$xtop:$FL_X86" | sed 's/^corpus=2278$/corpus=2279/')" "$fp2" "$fp2")"
+  fp2x="$(git commit-tree "$fp2x^{tree}" -p "$xtop" -m 'feat: planted member moving a ceiling' -m body)"
+  fm0x="$(git commit-tree "$fp2x^{tree}" -p "$xtop" -p "$fp2x" -m 'merge #9: planted' -m 'Refs #2143')"
+  fmo="$(fm_follow_merge "$fm0x" "$st/fg-src" "$xtop" 9)"
+  fmxc="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+1$/\1/p')"
+  [ -n "$fmxc" ] && follow_merge_ok "$fmxc" >/dev/null &&
+    [ "$(git rev-parse "$fmxc^1") $(git rev-parse "$fmxc^2")" = "$xtop $fp2x" ] &&
+    git show "$fmxc:$FL_SRC" | grep -qx 'src=4030' && git show "$fmxc:$FL_X86" | grep -qx 'corpus=2279' &&
+    [ "$(git rev-parse "$fmxc:$FL_X86")" = "$(git rev-parse "$fp2x:$FL_X86")" ] &&
+    git log -1 --format=%B "$fmxc" | grep -q "^$FM_SECTION $xtop " && git log -1 --format=%B "$fmxc" | grep -qxF "  $gs" &&
+    [ -z "$(git rev-list --first-parent "$xtop..$fmxc" | while read -r c; do git log -1 --format=%s "$c"; done | grep '^chore(gates): baselines follow')" ]
+  _ck $? "follow-merge-did-not-carry-the-follow-beside-a-member-moving-a-disjoint-ceiling($fmo)"
+  fm="$(fmt "$fmxc" "$FL_X86" "$(git show "$xtop:$FL_X86")" "$xtop" "$fp2x")"
+  follow_merge_ok "$fm" 2>&1 | grep -q "is not the member's"; _ck $? follow-merge-check-took-a-merge-that-dropped-the-member-ceiling
+  fm="$(fmt "$fmxc" "$FL_SRC" "$(git show "$xtop:$FL_SRC")" "$xtop" "$fp2x")"
+  follow_merge_ok "$fm" >/dev/null; [ $? = 1 ]; _ck $? follow-merge-check-took-a-merge-that-dropped-the-follow-floor
+  fm="$(fmt "$fm0f" "$FL_SRC" "$(git show "$fmxc:$FL_SRC")" "$xtop" "$fp2f")"
+  fm="$(git log -1 --format=%B "$fmxc" | git commit-tree "$fm^{tree}" -p "$xtop" -p "$fp2f")"
+  follow_merge_ok "$fm" 2>&1 | grep -q "which its follow moves too"; _ck $? follow-merge-check-took-a-follow-on-a-member-moving-the-same-floor
+  mvc="$(fmt "$xtop" "$FL_X86" "$(git show "$xtop:$FL_X86" | sed 's/^corpus=2278$/corpus=2277/')")"
+  mvc="$(git commit-tree "$mvc^{tree}" -p "$xtop" -m 'chore: planted later ceiling' -m body)"
+  fm="$(git log -1 --format=%B "$fmxc" | git commit-tree "$fmxc^{tree}" -p "$mvc" -p "$fp2x")"
+  follow_merge_ok "$fm" 2>&1 | grep -q "and so does its first parent"; _ck $? follow-merge-check-took-a-ceiling-both-sides-moved
   # #2074: main moved past the gated object. mv1 is a later landing on xtop that moves no baseline; fp3
   # a member on it; fmv their plain merge. The follow rides in fmv, never a commit of its own.
   local mv1 fp3 fmv fmvc mvs fmvs mvx fmvx

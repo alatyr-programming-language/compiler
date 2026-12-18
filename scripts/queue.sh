@@ -553,7 +553,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=248  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131
+QUEUE_SELFTEST_EXPECTED=250  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1148,6 +1148,9 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     git switch -q -c bm gated; sed 's/^lib=218$/lib=219/' scripts/ir_census.src.baseline > f && mv f scripts/ir_census.src.baseline
     git commit -q -am 'feat: a member that moves a floor' -m body; git tag bmember
     git switch -q --detach gated; git merge -q --no-ff -m 'merge #7: member' bmember; git tag bmerged
+    git switch -q -c xm gated; sed 's/^wasm=2094$/wasm=2095/' scripts/ir_census.targets.baseline > f && mv f scripts/ir_census.targets.baseline
+    git commit -q -am 'feat: a member that moves a baseline the follow does not' -m body; git tag xmember
+    git switch -q --detach gated; git merge -q --no-ff -m 'merge #7: member' xmember; git tag xmerged
     git switch -q --detach gated
     sed 's/^src=4022$/src=4030/' scripts/ir_census.src.baseline > f && mv f scripts/ir_census.src.baseline
     sed 's/^src=1772$/src=1700/' scripts/ir_census.x86legacy.baseline > f && mv f scripts/ir_census.x86legacy.baseline
@@ -1258,6 +1261,25 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   [ "$rc" = 3 ] && [ -n "$po" ] && [ -z "$QUEUE_FOLLOW_CARRIED" ] && ! queue_pending_get &&
     git show "$po:scripts/ir_census.src.baseline" | grep -qx 'src=4030'
   _ck $? "refused-pending-follow-was-not-published(rc=$rc $(cat "$pt/ql"))"
+  # #2143: a member moving a DISJOINT baseline (targets) carries the follow (src floor, x86 ceiling)
+  # beside its own move: nothing published, the merge holds both; the solo check agrees, and refuses a
+  # carrier that dropped the member's move.
+  queue_pending_record "$pg" "$pt/gate.log" 7; : > "$pt/ql"; git switch -q --detach xmerged
+  queue_apply_pending >/dev/null 2>&1; rc=$?; pc="$(git rev-parse HEAD)"
+  [ "$rc" = 0 ] && [ ! -s "$pt/ql" ] && [ "$QUEUE_FOLLOW_CARRIED" = "$pg" ] &&
+    [ "$(git rev-parse "$pc^1") $(git rev-parse "$pc^2")" = "$pg $(git rev-parse xmember)" ] &&
+    git show "$pc:scripts/ir_census.src.baseline" | grep -qx 'src=4030' &&
+    git show "$pc:scripts/ir_census.x86legacy.baseline" | grep -qx 'src=1700' &&
+    git show "$pc:scripts/ir_census.targets.baseline" | grep -qx 'wasm=2095' &&
+    queue_follow_merge_ok "$(git rev-parse xmerged)" "$pc" "$PF_DIR/lines" "$pg" && _nofollow "$pg" "$pc"
+  _ck $? "follow-not-carried-beside-a-member-moving-a-disjoint-baseline(rc=$rc $(cat "$pt/ql"))"
+  pm="$(GIT_INDEX_FILE="$pi" git read-tree "$pc" && GIT_INDEX_FILE="$pi" git update-index --cacheinfo \
+      "100644,$(git rev-parse "$pg:scripts/ir_census.targets.baseline"),scripts/ir_census.targets.baseline" &&
+      git log -1 --format=%B "$pc" | git commit-tree "$(GIT_INDEX_FILE="$pi" git write-tree)" -p "$pg" -p "$(git rev-parse xmember)")"; rm -f "$pi"
+  local pqx="$QDIR"; QDIR="$pt/q"; mkdir -p "$QDIR"
+  queue_solo_follow_ok "$PF_DIR" "" "$pg" "$pc" && ! queue_solo_follow_ok "$PF_DIR" "" "$pg" "$pm"
+  _ck $? solo-follow-check-refused-a-disjoint-member-move-or-took-a-carrier-that-dropped-it
+  QDIR="$pqx"; queue_pending_clear
   # land.sh --follow-into-merge cannot run: published on the gated object all the same.
   eval "$(declare -f queue_base_land | sed '1s/^queue_base_land/qst_base_land/')"
   queue_base_land() { [ "$1" = --follow-into-merge ] && return 2; qst_base_land "$@"; }
@@ -2775,7 +2797,7 @@ queue_compose_screen() { # PR...
 ## back to its first parent's by exactly what queue_follow_merge_ok computes from the record — or no
 ## line of the record moves anything on BASE any more. SD holds a record: it is OBJ's.
 queue_solo_follow_ok() { # carry sd base obj -> 0 ok, 1 not
-  local carry="$1" sd="$2" base="$3" obj="$4" c p1 idx f m lf
+  local carry="$1" sd="$2" base="$3" obj="$4" c p1 p2 mb src idx f m lf
   if [ -n "$carry" ]; then
     c="$(queue_pending_carrier "$PF_GATED" "$obj")"
     if [ -z "$c" ]; then
@@ -2785,10 +2807,18 @@ queue_solo_follow_ok() { # carry sd base obj -> 0 ok, 1 not
       rm -f "$lf"
     else
       git merge-base --is-ancestor "$base" "$c" 2>/dev/null && [ "$(git rev-parse "$c^1" 2>/dev/null)" = "$base" ] || return 1
-      p1="$base"; idx="$QDIR/solo-follow-idx.$$"
+      p1="$base"; p2="$(git rev-parse "$c^2")"; mb="$(git merge-base "$p1" "$p2")" || return 1
+      idx="$QDIR/solo-follow-idx.$$"
       GIT_INDEX_FILE="$idx" git read-tree "$c" || { rm -f "$idx"; return 1; }
+      ## #2143: a baseline the member changed is put back to the member's, not the first parent's, so
+      ## a follow rides beside a disjoint member move; a file both sides changed is not reconstructed.
       for f in scripts/xbackend_diff.baseline scripts/ir_census.src.baseline scripts/ir_census.targets.baseline scripts/ir_census.x86legacy.baseline; do
-        GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$(git ls-tree "$p1" -- "$f" | awk '{ print $1 "," $3 }'),$f" || { rm -f "$idx"; return 1; }
+        src="$p1"
+        if [ "$(git rev-parse -q --verify "$mb:$f")" != "$(git rev-parse -q --verify "$p2:$f")" ]; then
+          [ "$(git rev-parse -q --verify "$mb:$f")" = "$(git rev-parse -q --verify "$p1:$f")" ] || { rm -f "$idx"; return 1; }
+          src="$p2"
+        fi
+        GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$(git ls-tree "$src" -- "$f" | awk '{ print $1 "," $3 }'),$f" || { rm -f "$idx"; return 1; }
       done
       m="$(git log -1 --format=%s "$c" | git commit-tree "$(GIT_INDEX_FILE="$idx" git write-tree)" -p "$p1" -p "$(git rev-parse "$c^2")")"
       rm -f "$idx"
