@@ -808,29 +808,37 @@ ib_bx_num := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v : i64)
   Option(VRegId).Some(d)
 }
 
-## The exact value of a literal-only `+ - *` expression, when it and every step of it fit `i64` (a
-## comptime number is exact, Types §2.3; a value this cannot represent is not folded, and its literals
-## are then built at their own types, where `ib_bx_num` refuses one that does not fit).
-ib_lit_fold := fn(e : ptr(Expr)) -> Option(i64) { ib_lit_fold_in(e, false) }
-## `ib_lit_fold`, which with `bits_nonneg` also refuses a bitwise step over a negative operand anywhere
-## in the tree, nested ones too (`((0 - 1) & 255) | 0`). What `& | ^` give over a negative operand is
-## open (Comptime §1.1, spec#91), so the bitwise fold (`ib_bx_bits`) must not choose a value for it: the
-## expression is built as written, as before that fold existed (#1612). Without the flag the step keeps
-## its two's-complement reading, which the `+ - *` fold over a bitwise operand already used (#1627).
-ib_lit_fold_in := fn(e : ptr(Expr), bits_nonneg : bool) -> Option(i64) {
+## The exact value of a literal-only integer constant expression, when it and every step of it fit
+## `i64` (a comptime number is exact, Types §2.3; a value this cannot represent is not folded, and its
+## literals are then built at their own types, where `ib_bx_num` refuses one that does not fit). Every
+## step gives the answer of the SIGNED run-time operator, whatever the context type (Comptime §1.1,
+## CT-16): an unsigned context does not make `0 - 8` in `a : u64 = (0 - 8) & 255` an unsigned
+## subtraction, so the tree folds to 248 instead of being built at `u64`, where `0 - 8` traps (#2058).
+ib_lit_fold := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) { ib_lit_fold_in(bp, e, false) }
+## `in_tree` is whether `e` is an operand of an enclosing folded step. Only there is a negative `Num`
+## folded: a written `-N` (its span opens with the `-`, #602) and the `~x` desugar's all-ones word
+## (`x ^ -1`, no span) are exact negative numbers. A negative `Num` spelled in digits is a literal above
+## `i64`'s range carried as its `u64` pattern (`ib_u64_pattern_lit`), which this exact fold cannot
+## represent, so it is never folded. A bare negative `Num` at the top is left to `ib_bx_num` and its
+## callers, which give it its type as before.
+ib_lit_fold_in := fn(bp : ptr(mut IbB), e : ptr(Expr), in_tree : bool) -> Option(i64) {
   match deref(e) {
     Expr::Num(v, s, n) => {
-      if v < 0 { return Option(i64).None }
-      Option(i64).Some(v)
+      if v >= 0 { return Option(i64).Some(v) }
+      if not in_tree { return Option(i64).None }
+      if n == 0 { return Option(i64).Some(v) }
+      c := bytes(str_at((ib_b_src(bp) + s), 1))[0]
+      if c == 45 { return Option(i64).Some(v) }
+      Option(i64).None
     }
     Expr::Bin(op, l, r) => {
       bo : Option(AstBin) = ib_bin_of(op)
       match bo {
         Some(b) => {
-          lo : Option(i64) = ib_lit_fold_in(l, bits_nonneg)
-          ro : Option(i64) = ib_lit_fold_in(r, bits_nonneg)
+          lo : Option(i64) = ib_lit_fold_in(bp, l, true)
+          ro : Option(i64) = ib_lit_fold_in(bp, r, true)
           match lo {
-            Some(x) => { match ro { Some(y) => { ib_lit_step_in(b, x, y, bits_nonneg) }; None => { Option(i64).None } } }
+            Some(x) => { match ro { Some(y) => { ib_lit_step(b, x, y) }; None => { Option(i64).None } } }
             None => { Option(i64).None }
           }
         }
@@ -844,7 +852,7 @@ ib_lit_fold_in := fn(e : ptr(Expr), bits_nonneg : bool) -> Option(i64) {
     ## block and asked each `Num` its OWN type — which is `VcLit`, no context having reached it — and the
     ## function was refused as `sema-gap literal` and fell back to the legacy emitter, which carries its
     ## own silent wrong value (#967; progen seeds 2074802946 and 2074803225, #966).
-    Expr::Unchecked(inner) => { ib_lit_fold_in(inner, bits_nonneg) }
+    Expr::Unchecked(inner) => { ib_lit_fold_in(bp, inner, in_tree) }
     Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
       | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
       | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Call | Expr::Bitcast | Expr::Loop => { Option(i64).None }
@@ -867,7 +875,8 @@ ib_u64_pattern_lit := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
   }
   Option(i64).None
 }
-## One exact `+ - *` step over `i64`, when the result fits; any other operator is not folded.
+## One exact arithmetic or bitwise step over `i64`, when the result fits; any other operator is not
+## folded.
 IB_I64_MAX : i64 = 9223372036854775807
 IB_I64_MIN : i64 = 0 - 9223372036854775807 - 1
 IB_MUL_SAFE : i64 = 3037000499
@@ -886,25 +895,31 @@ ib_lit_step := fn(b : AstBin, x : i64, y : i64) -> Option(i64) {
       if x > IB_MUL_SAFE or x < 0 - IB_MUL_SAFE or y > IB_MUL_SAFE or y < 0 - IB_MUL_SAFE { return Option(i64).None }
       Option(i64).Some(x * y)
     }
+    ## `/` truncates toward zero and `%` takes the dividend's sign: the signed run-time operators, which
+    ## `i64`'s own `/` and `%` are (Comptime §1.1, CT-16: `-7 / 2` is -3, `-7 % 2` is -1, `7 / -2` is -3).
+    ## A zero divisor has no exact result and is not folded: the operation is built as written, and its
+    ## comptime diagnostic is sema's (CT-12). `MIN / -1` is 2^63, which `i64` cannot represent, so it is
+    ## not folded either; `MIN % -1` is exactly 0, answered without the division that would trap.
+    BDiv => {
+      if y == 0 or (x == IB_I64_MIN and y == 0 - 1) { return Option(i64).None }
+      Option(i64).Some(x / y)
+    }
+    BRem => {
+      if y == 0 { return Option(i64).None }
+      if y == 0 - 1 { return Option(i64).Some(0) }
+      Option(i64).Some(x % y)
+    }
     ## Bitwise over two constants is EXACT in i64 — no overflow is possible, so no guard is needed; each
-    ## caller decides whether its type holds the result (`ib_fold_fits`). `~x` (`x ^ -1`) never reaches this
-    ## step: `ib_lit_fold` refuses the desugar's negative `Num`. They were not folded, so
+    ## caller decides whether its type holds the result (`ib_fold_fits`). `i64`'s two's complement is the
+    ## unbounded two's complement for every value it holds, so a negative operand folds as CT-16 reads
+    ## it (`-8 & 255` is 248, `~7` = `7 ^ -1` is -8, `-1 ^ 5` is -6). They were not folded, so
     ## `unchecked (10 | 0)` in a struct-literal field never folded and the function fell back to legacy
     ## (#966 pg5; see `ib_lit_fold`'s `Unchecked` arm).
     BBand => { Option(i64).Some(x & y) }
     BBor => { Option(i64).Some(x | y) }
     BBxor => { Option(i64).Some(x ^ y) }
-    BDiv | BRem | BEq | BNe | BLt | BGt | BLe | BGe | BAnd | BOr | BNot => { Option(i64).None }
+    BEq | BNe | BLt | BGt | BLe | BGe | BAnd | BOr | BNot => { Option(i64).None }
   }
-}
-## `ib_lit_step`, refusing with `bits_nonneg` a bitwise step over a negative operand (`ib_lit_fold_in`).
-ib_lit_step_in := fn(b : AstBin, x : i64, y : i64, bits_nonneg : bool) -> Option(i64) {
-  bk : AstBinK = ib_bin_kind(b)
-  match bk {
-    BkBits => { if bits_nonneg and (x < 0 or y < 0) { return Option(i64).None } }
-    BkLogic | BkCmp | BkArith => {}
-  }
-  ib_lit_step(b, x, y)
 }
 ## Does type `k` hold the exact value `v` of a FOLDED literal-only expression? A negative `v` fits only
 ## a signed `k`, at 64 bits too. Not `ib_lit_fits`, which asks it of a `match` arm's literal and takes
@@ -1282,7 +1297,7 @@ ib_bx_arith := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : As
   ## A literal-only `+ - *` is a comptime number (Types §2.3): its exact value takes the type the
   ## context gave the expression, never each literal's. `a : i8 = 0 - 128` is -128, although sema types
   ## the literal `128` at `i8` too, where it does not fit.
-  fo : Option(i64) = ib_lit_fold(e)
+  fo : Option(i64) = ib_lit_fold(bp, e)
   match fo {
     Some(v) => { return ib_lit_const(bp, a, e, v) }
     None => {}
@@ -1373,13 +1388,12 @@ ib_zero_left_no_member := fn(b : AstBin, l : ptr(Expr), signed : bool) -> bool {
 ## A literal-only one is a comptime number (Types §2.3) folded exactly: without this, `a : u64 = 40 & 2`
 ## was built as a runtime `and` and x86_64 selected `andq $2` (#1611). Unlike `ib_lit_const` it never
 ## wraps, inside `unchecked` too (Comptime §1.1): a value the type cannot hold is not folded, and the
-## expression is built as written by the code below, which is what ran before this fold existed. Such a
-## result needs an operand outside the type's range too (`& | ^` of in-range values stays in range).
-## Sema should reject it (#1627). Nor does it fold a tree with a bitwise step over a negative operand,
-## whose value the spec leaves open (Comptime §1.1, spec#91; `ib_lit_fold_in`): that too is built as
-## written, as before.
+## expression is built as written by the code below, which is what ran before this fold existed: an
+## operand outside the type's range (`256 | 1` at `u8`), or a negative result at an unsigned type
+## (`~0` at `u8` is -1 under CT-16). Sema should reject both (#1627). A negative operand folds with
+## CT-16's answer (`ib_lit_step`), so `(0 - 1) & 255` at `u8` is 255 (#2058).
 ib_bx_bits := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
-  fo : Option(i64) = ib_lit_fold_in(e, true)
+  fo : Option(i64) = ib_lit_fold(bp, e)
   match fo {
     Some(v) => {
       fk := ib_int_ty(bp, e)?
@@ -7447,7 +7461,7 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
 ## May one node be evaluated once per element of a fill `[v; N]`? The parser desugars the fill to N
 ## references to ONE node and the legacy emitters evaluate it per element; for a literal-only `v`
 ## (no side effect) that is the same as evaluating it once, so the question needs no decision here.
-ib_fill_pure := fn(e : ptr(Expr)) -> bool {
+ib_fill_pure := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Num(v, s, n) => { return true }
     Expr::BoolLit(v) => { return true }
@@ -7455,7 +7469,7 @@ ib_fill_pure := fn(e : ptr(Expr)) -> bool {
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
-  lf : Option(i64) = ib_lit_fold(e)
+  lf : Option(i64) = ib_lit_fold(bp, e)
   match lf { Some(x) => { true }; None => { false } }
 }
 ## An array literal `[e0, …]` (or a fill `[v; N]`) stored element by element into the array at `ap`,
@@ -7474,7 +7488,7 @@ ib_arr_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ap : Ib
         match g {
           Some(gq) => {
             ga := deref(arg_p(gq))
-            match prev { Some(pe) => { if pe == ga.e and not ib_fill_pure(ga.e) { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false } }; None => {} }
+            match prev { Some(pe) => { if pe == ga.e and not ib_fill_pure(bp, ga.e) { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false } }; None => {} }
             vo : Option(VRegId) = ib_value_ctx(bp, a, ga.e, k)
             match vo {
               Some(vv) => { ib_store_at(bp, a, ofr, IbFld(off = ByteOff(usize(ap.off) + i * ap.stride), ty = k.ty, sg = k.sg, be = false), vv) }
@@ -9045,7 +9059,7 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
       }
       None => {}
     }
-    fo : Option(i64) = ib_lit_fold(e)
+    fo : Option(i64) = ib_lit_fold(bp, e)
     match fo {
       Some(v) => {
         if not ib_fold_fits(v, k) and not ib_b_unch(bp) { return ib_no(bp, e, NyWhy.NwLit) }
@@ -9061,7 +9075,7 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
   ## literal in a struct field, call argument, or annotated binding still carries VcLit; the builder
   ## knows the kernel type is KPtr from its own context, so it folds the literal here.
   if vty_is_lit(t) and kty_is_ptr(k.ty) {
-    pfo : Option(i64) = ib_lit_fold(e)
+    pfo : Option(i64) = ib_lit_fold(bp, e)
     match pfo {
       Some(pv) => {
         if pv != 0 { return ib_no(bp, e, NyWhy.NwLit) }

@@ -1,4 +1,4 @@
-43
+46
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -247,5 +247,16 @@
 # the bytes, the defect #1812 records, so the first read misses and it answers 1. The IR track takes
 # no legacy-x86 fixes (#980):
 #     test/mem17_ptr_offset_forms.al                    legacy run 1     default run 42   (#1812)
+#
+# It was 43 and it is 46 because #2058 folds an integer constant expression's negative operand of `/`,
+# `%`, `&`, `|`, `^` and `~` to the signed run-time operator's answer (Comptime §1.1, CT-16). The shared
+# IR builds each program's `main` with the folded constant and answers what the fixture states, as
+# aarch64, riscv64 and wasm do. Legacy x86's emit_fn does not fold CT-16 and builds the unsigned runtime
+# operation, where `0 - 8` or `0 - 1` underflows the context type and traps (132); the two issue1611
+# fixtures agreed on the parent (both trapped, no row) and ct16_neg_operands is a new fixture. The IR
+# track takes no legacy-x86 fixes (#980):
+#     test/ct16_neg_operands.al                         legacy run 132   default run 42   (#2058)
+#     test/issue1611_neg_operand_bits_top.al            legacy run 132   default run 55   (#2058)
+#     test/issue1611_neg_operand_bits_nested.al         legacy run 132   default run 55   (#2058)
 #
 # Lowering the number means fixing a row, not editing this file.
