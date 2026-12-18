@@ -8100,6 +8100,15 @@ emit_wat_body := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), void : bool,
   ## and the tail expression overwrites it (aarch64 emit_a64_fn / riscv64 emit_rv_fn: statements, then
   ## `if (not void) and has_tail { emit …(d.value) }`).
   emit_wat_stmts(head, head, false, (not void) and (not has_ret) and ex_is_no_tail(tail), sb, a, src, params_head, pcount, decls, Option.None, 0)
+  if void and not ex_is_no_tail(tail) {
+    ## #2065 — a `print(…)` that ENDS a no-result fn is its trailing expression, not a statement; a void
+    ## fn emitted no tail at all, so the print was silently dropped. Emit it as the statement arm does.
+    tpi := print_call_info(tail, src, a)
+    if tpi.ok {
+      if has_hole(src, tpi.ss, tpi.sl, a) { emit_print_template(tpi, sb, a, src, params_head, pcount, head, decls, Option.None, 0) }
+      else { emit_print(sb, tpi) }
+    }
+  }
   if (not void) and (not has_ret) {
     if ex_is_no_tail(tail) {
       ## no tail EXPRESSION: either a tail value-match just returned in every arm (this caps the
@@ -8574,7 +8583,15 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   ## data segments for every print/println string literal (must precede the funcs that reference them)
   for i in 0..cnt {
     d := deref(decl_get(decls, i))
-    if d.kind == 1 { emit_wat_str_data_stmts(d.body_stmts, sb, src, a) }
+    if d.kind == 1 {
+      emit_wat_str_data_stmts(d.body_stmts, sb, src, a)
+      ## #2065 — the data of a print that ends a no-result fn (its trailing expression, emitted by
+      ## `emit_wat_body`).
+      if d.ret_tl == 0 {
+        tdi := print_call_info(d.value, src, a)
+        if tdi.ok { emit_str_data_seg(sb, src, tdi.ss, tdi.sl, tdi.lbl, tdi.nl, a) }
+      }
+    }
   }
   ## GENERICS (§8 mono): instances are RECORDED DURING EMIT — each generic CALL site (emit_wat_expr)
   ## resolves its type-arg and appends via wat_inst_add (dedup) into the fixed WAT_INST_* arrays. The
