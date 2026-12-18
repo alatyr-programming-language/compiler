@@ -131,6 +131,11 @@
 #
 #   --rows FILE / --manifest FILE / --test-dir DIR / --deviations FILE / --issues FILE
 #                                                   read these instead (the self-test uses them)
+#   --only FILE                                     judge only the fixtures FILE lists (`test/x.al` or
+#                                                   `x.al`, one per line; #2148, scripts/fixture_precheck.sh):
+#                                                   every finding on them, nothing about the others —
+#                                                   another fixture's deviation row is not an orphan, and
+#                                                   an issue no row names is not counted
 #   --observed FILE                                 what each backend did. Required by --gate. Otherwise
 #                                                   the default is the walk at target/corpus-manifest/
 #                                                   observed.manifest; with no walk, --report and --list
@@ -204,7 +209,15 @@ claims() { # rows-file test-dir
 ## corpus_files (run inside the test directory) -> every fixture, relative, sorted. The manifest's
 ## `git ls-files 'test/*.al'` matches below test/ too (test/package/…, test/ffi/…), so this does; and the
 ## gate's first stage (corpus_enum_check.sh) already holds the index and the worktree to the same set.
-corpus_files() { find . -name '*.al' -not -path '*/target/*' | sed 's|^\./||' | LC_ALL=C sort; }
+## With --only (FE_ONLY, #2148) the corpus is the listed fixtures that exist, and nothing else is judged.
+corpus_files() {
+  if [ -n "${FE_ONLY:-}" ]; then
+    find . -name '*.al' -not -path '*/target/*' | sed 's|^\./||' | LC_ALL=C sort |
+      awk 'FILENAME == ARGV[1] { n = $0; sub(/^test\//, "", n); W[n] = 1; next } ($0 in W)' "$FE_ONLY" -
+  else
+    find . -name '*.al' -not -path '*/target/*' | sed 's|^\./||' | LC_ALL=C sort
+  fi
+}
 
 ## legacy TESTDIR -> TSV  name  exit:N|reject   for the files whose header holds a legacy declaration
 legacy() { # test-dir
@@ -235,7 +248,7 @@ fmt_needles() { # rows-file
 ## MODE is report | list:<what> | generate | review. One awk program holds every rule, so the report,
 ## the lists, the generator and the review list cannot answer the same question two ways.
 evaluate() {
-  awk -F'\t' -v OFS='\t' -v MODE="$1" -v US="$US" -v BACKENDS="$BACKENDS" -v EXCERPT="$(printf '%s' "$EXCERPT_HOLD" | tr '\n' ' ')" -v FMTHOLD=" $FMT_TRAILING_HOLD " -v GATE="${GATE:-0}" '
+  awk -F'\t' -v OFS='\t' -v MODE="$1" -v US="$US" -v BACKENDS="$BACKENDS" -v EXCERPT="$(printf '%s' "$EXCERPT_HOLD" | tr '\n' ' ')" -v FMTHOLD=" $FMT_TRAILING_HOLD " -v GATE="${GATE:-0}" -v ONLY="${FE_ONLY:+1}" '
     function trapst(b) { return b == "x86_64" ? 132 : (b == "wasm" ? 134 : 133) }
     ## a registration status on backend b (or on * , read as x86_64: the table is x86_64-native)
     function norm(o, b,   n) {
@@ -451,11 +464,13 @@ evaluate() {
         if (MODE == "generate") { k = split(lines, la, "\n"); for (j = 1; j <= k; j++) print f, la[j] }
       }
       for (k in DVOBS) if (!(k in DVSEEN)) {
-        split(k, kk, SUBSEP); n_orph++
+        split(k, kk, SUBSEP)
+        if (ONLY && !(kk[2] in ALL)) continue   # --only (#2148): a row of another fixture is for the full stage
+        n_orph++
         if (MODE == "list:orphan") print kk[1], "test/" kk[2] ".al", "line " DVLINE[k] ": no directive speaks for this backend, or no manifest row"
       }
       for (x in ISS) {
-        if (ISS[x] == "rows" && !(x in DVUSED)) { n_issbad++; if (MODE == "list:issues") print "#" x, "marked rows, but no deviation row names it" }
+        if (ISS[x] == "rows" && !(x in DVUSED) && !ONLY) { n_issbad++; if (MODE == "list:issues") print "#" x, "marked rows, but no deviation row names it" }
         if (MODE == "list:issue-numbers") print x
       }
       for (i = 1; i <= n_dvbad; i++) if (MODE == "list:issues") print "-", DVBAD[i]
@@ -465,6 +480,7 @@ evaluate() {
       if (GATE == 1) {
         n_held = 0; for (f in ALL) if (!(f in HASDIR) && (f in HELD)) n_held++
         n_iss = 0; for (x in ISS) n_iss++
+        if (ONLY) printf "fixture expect (--only, #2148): judging only the %d listed fixture(s); orphan rows of other fixtures and issues no row names are left to the full stage\n", n_all
         printf "fixture expect (S3 verdict): fixtures=%d with-directive=%d; held by the committed corpus.manifest with no directive yet: %d (the review list: --review)\n", n_all, n_dir, n_held
         printf "  directives: %d rows missed and listed under %d issues; stale %d, unlisted %d, changed %d, orphan %d, unissued %d, unobserved %d, file/issue-table problems %d\n", n_dev, n_iss, n_stale, n_unl, n_chg, n_orph, n_noiss, n_pend, n_issbad
         printf "  header vs registration %d; malformed directives %d; fixtures with no directive and no manifest row %d\n", n_a, n_mal, n_unst
@@ -730,6 +746,25 @@ EOF
   cp "$d/t/bare.al" "$d/g/newbare.al"; got="$(OB "$d/m") $(run_mode list:unstated "$d/rows" "$d/m2" "$d/g" "$d/dv" "$d/is" "$d/m" | cut -f1 | tr '\n' ' ')"
   chk "a fixture with no directive and no committed manifest row is UNSTATED and fails (a new fixture states its expectation)" "$got" "1 newbare "
   rm "$d/g/newbare.al"; got="$(OB "$d/m")"; chk "a fixture with no directive that the committed manifest holds passes (the review list)" "$got" "0"
+  ## --only (#2148, the pre-check): the verdict on the listed fixtures alone, as `test/x.al` or `x.al`. A
+  ## bad fixture outside the list is not judged and the same one listed is; the deviation rows of an
+  ## unlisted fixture are not orphans, and its issue is not "named by no row".
+  OO() { FE_ONLY="$d/only" GATE=1 run_mode report "$d/rows" "$d/m2" "$d/g" "$d/dv" "$d/is" "$d/m" > /dev/null; echo "$?"; }
+  cp "$d/t/bare.al" "$d/g/newbare.al"; printf 'test/good.al\n' > "$d/only"
+  got="$(OO)"; chk "--only: an unstated fixture outside the list is not judged" "$got" "0"
+  printf 'test/good.al\nnewbare.al\n' > "$d/only"
+  got="$(OO) $(FE_ONLY="$d/only" run_mode list:unstated "$d/rows" "$d/m2" "$d/g" "$d/dv" "$d/is" "$d/m" | cut -f1 | tr '\n' ' ')"
+  chk "--only: the same fixture listed is UNSTATED and fails" "$got" "1 newbare "
+  rm "$d/g/newbare.al"; printf 'test/bare.al\n' > "$d/only"
+  got="$(OO) $(G)"; chk "--only: an unlisted fixture's deviation rows are no orphans (control: the whole verdict still passes)" "$got" "0 0"
+  dv "$R1" "$R2" "$R3" "aarch64${T}test/bare.al${T}run/133${T}#11"
+  got="$(OO)"; chk "--only: a listed fixture's own orphan row still fails" "$got" "1"
+  dv "$R1" "$R2"; printf 'test/good.al\n' > "$d/only"
+  got="$(OO)"; chk "--only: a listed fixture the observation misses with no row is UNLISTED and fails" "$got" "1"
+  dv "$R1" "$R2" "$R3"; cp "$d/t/hdrdiff.al" "$d/g/"; printf 'test/good.al\ntest/hdrdiff.al\n' > "$d/only"
+  got="$(OO)"; printf 'test/good.al\n' > "$d/only"; got="$got $(OO)"
+  chk "--only: a listed header/registration disagreement fails (a); unlisted, it is not judged" "$got" "1 0"
+  rm "$d/g/hdrdiff.al"
   ## The CLI's choice of observation (#1225 review): with no --observed, `--list unlisted` once read the
   ## committed scope (m2), skipped `good` as unobserved and printed nothing with exit 0.
   OF() { local o rc; o="$(observation_for "$1" "$2" "$3" "$4" "$d/m2" 2>/dev/null)"; rc=$?; echo "${o#"$d/"}:$rc"; }
@@ -776,7 +811,7 @@ EOF
   return "$rc"
 }
 
-MODE=report ROWS="" MANIFEST="$ROOT/scripts/corpus.manifest" OBSERVED="" TESTDIR="$ROOT/test" WRITE=0 GATE=0
+FE_ONLY="" MODE=report ROWS="" MANIFEST="$ROOT/scripts/corpus.manifest" OBSERVED="" TESTDIR="$ROOT/test" WRITE=0 GATE=0
 DEVIATIONS="$ROOT/scripts/known-deviations.tsv" ISSUES="$ROOT/scripts/known-deviations.issues.tsv"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -794,6 +829,8 @@ while [ $# -gt 0 ]; do
     --test-dir)  TESTDIR="${2:-}"; shift 2 ;;
     --deviations) DEVIATIONS="${2:-}"; shift 2 ;;
     --issues)    ISSUES="${2:-}"; shift 2 ;;
+    --only)      FE_ONLY="${2:-}"; [ -f "$FE_ONLY" ] || { echo "fixture_expect.sh: --only needs a file listing fixtures" >&2; exit 2; }
+                 FE_ONLY="$(cd "$(dirname "$FE_ONLY")" && pwd)/$(basename "$FE_ONLY")"; shift 2 ;;
     --issues-open) MODE=issues-open; shift ;;
     --self-test) self_test; exit $? ;;
     -h|--help)   sed -n '2,/^set -u/p' "$ROOT/scripts/fixture_expect.sh" | sed '$d'; exit 0 ;;

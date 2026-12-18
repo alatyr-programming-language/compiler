@@ -17,13 +17,16 @@
 # - otherwise the rows that mention a selected fixture: every changed `test/**.al`, and every fixture
 #   that names a changed `lib/<dir>/<module>` (`<dir>::<module>`; `lib/base`, the prelude, runs every row) or a function whose definition a hunk touches;
 #   past ALATYR_PRE_GATE_MAX_FIXTURES (400) selected fixtures it runs every row instead. A selected
-#   fixture no e2e row names is judged by CORPUS MANIFEST and FIXTURE EXPECT, which it does not run: it
-#   is named as theirs, and when no selected fixture has a row, no e2e runs (#1294);
+#   fixture no e2e row names is judged by CORPUS MANIFEST and FIXTURE EXPECT, which it does not run
+#   (an added or modified one by the FIXTURE PRECHECK below): it is named as theirs, and when no
+#   selected fixture has a row, no e2e runs (#1294);
 # - the sweep of each backend whose emitter changed (`src/aarch64*` a64, `src/riscv64*` rv64,
 #   `src/wat*` wasm); all three for any other compiler change except the x86-only emit files that
 #   scripts/sweeps.sh also exempts; none for a `lib/`- or `test/`-only change (the full gate runs them);
 # - FULL GATE SELF-TEST (`scripts/full.sh --self-test`, every decider's planted rows) for any `scripts/`
 #   file or a change to the lane skill (#2078);
+# - FIXTURE PRECHECK (scripts/fixture_precheck.sh, #2148) when a `test/**.al` was added or modified:
+#   FIXTURE EXPECT's verdict on those fixtures, observed on the four backends by Stage1;
 # - a Stage1 only when a planned stage runs one, or src/, package.al or seed/ changed; otherwise the
 #   NOT RUN line names STAGE1 (#2078: three runs whose plan held no stage, 918-1225 s, were nothing but it).
 #
@@ -84,7 +87,8 @@ pre_gate_plan() {
 }
 
 ## Whether this run builds (or reuses) a Stage1, pure (#2078): $1 the e2e plan after the row selection,
-## $2 the planned sweeps, changed paths on stdin. Prints `stage1 need` or `stage1 skip`. Stage1 is a
+## $2 the planned sweeps, $3 1 when the FIXTURE PRECHECK runs (#2148: it observes with Stage1), changed
+## paths on stdin. Prints `stage1 need` or `stage1 skip`. Stage1 is a
 ## function of src/, package.al and the seed alone, so when none of them changed it is the base's Stage1,
 ## which the base's own landing gate built; and when no planned stage runs it, building it judges nothing
 ## this change can reach. The week of 2026-12-11 measured three pre-gates whose plan held no stage at
@@ -92,6 +96,7 @@ pre_gate_plan() {
 pre_gate_stage1_need() {
   local e2e="$1" sweeps="$2" f need=0
   [ "$e2e" = none ] || need=1
+  [ "${3:-0}" = 0 ] || need=1
   [ -z "${sweeps// /}" ] || need=1
   while IFS= read -r f; do
     case "$f" in src/*|package.al|seed/*) need=1 ;; esac
@@ -201,6 +206,9 @@ pre_gate_self_test() {
   s1 'the seed changed, no stage planned: need' none '' 'seed/alatyr' need
   s1 'package.al, no stage planned: need' none '' 'package.al' need
   s1 'a src file, no stage planned: need' none '' 'src/x.al' need
+  got="$(printf 'test/x.al\n' | pre_gate_stage1_need none '' 1)"
+  if [ "$got" = 'stage1 need' ]; then echo "  ok   stage1: a fixture only the pre-check judges: need (#2148)"
+  else echo "  FAIL stage1: the fixture pre-check observes with Stage1: got '$got'"; bad=1; fi
   got="$(pre_gate_row 2026-12-11T10:00:00Z b h 42 GREEN $'selftest\te2e:all\nstage1' omen 4.5)"
   if [ "$got" = "$(printf '2026-12-11T10:00:00Z\tb\th\t42\tGREEN\tselftest e2e:all stage1\tomen\t4.5')" ] && [ "$(printf '%s\n' "$got" | grep -c '')" = 1 ]
   then echo "  ok   row: eight tab-separated columns on one line, a tab or newline in ran= folded"
@@ -249,18 +257,18 @@ pre_gate_self_test() {
   # The driver, end to end in --plan mode, on a scratch repository whose e2e table names no row for a new
   # fixture: the plan is `e2e=none`, never the filter that e2e.sh refuses (the parent planned `rows`).
   mkdir -p "$r/scripts" "$r/test"
-  cp "$ROOT/scripts/pre_gate.sh" "$r/scripts/"
+  cp "$ROOT/scripts/pre_gate.sh" "$ROOT/scripts/fixture_precheck.sh" "$r/scripts/"
   printf '#!/usr/bin/env bash\n[ -n "${ALATYR_E2E_LIST_ROWS:-}" ] && echo "run old 42"\n' > "$r/scripts/e2e.sh"
   printf 'echo "### E2E ###"\necho "### CORPUS MANIFEST ###"\n' > "$r/scripts/full.sh"
   printf 'main := fn() -> u64 { 42 }\n' > "$r/test/old.al"
   ( cd "$r" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm base ) || bad=1
   printf 'main := fn() -> u64 { 42 }\n## expect: run 42\n' > "$r/test/corpus_only.al"
   got="$(bash "$r/scripts/pre_gate.sh" --plan HEAD 2>&1 | sed -n 's/^pre-gate: plan //p')"
-  if [ "$got" = 'e2e=none sweeps=none' ]; then echo "  ok   driver: a new fixture no row names plans no e2e"
-  else echo "  FAIL driver: a new fixture no row names: got '$got' want 'e2e=none sweeps=none'"; bad=1; fi
+  if [ "$got" = 'e2e=none sweeps=none fixture-precheck' ]; then echo "  ok   driver: a new fixture no row names plans no e2e, and the fixture pre-check (#2148)"
+  else echo "  FAIL driver: a new fixture no row names: got '$got' want 'e2e=none sweeps=none fixture-precheck'"; bad=1; fi
   printf '\n' >> "$r/test/old.al"
   got="$(bash "$r/scripts/pre_gate.sh" --plan HEAD 2>&1 | sed -n 's/^pre-gate: plan //p')"
-  if [ "$got" = 'e2e=rows (1 fixtures: old …) sweeps=none' ]; then echo "  ok   driver: beside an edited fixture with a row, only that row runs"
+  if [ "$got" = 'e2e=rows (1 fixtures: old …) sweeps=none fixture-precheck' ]; then echo "  ok   driver: beside an edited fixture with a row, only that row runs"
   else echo "  FAIL driver: mixed: got '$got'"; bad=1; fi
   # The driver in run mode (#2078), on the same scratch repository, which has no seed: a docs-only change
   # builds no Stage1, says so on NOT RUN, and appends a GREEN row to the clone's runs.tsv; a changed gate
@@ -323,11 +331,16 @@ if [ "$e2e" = rows ]; then
   nf="$(grep -c '' "$LOG/selected")"
   [ "$e2e" != all ] || echo "pre-gate: $nf fixtures selected (> $PG_MAX): every row"
   nc="$(grep -c '' "$LOG/corpus_only")"
-  [ "$e2e" = all ] || [ "$nc" = 0 ] || echo "pre-gate: $nc selected fixture(s) no e2e row names; CORPUS MANIFEST and FIXTURE EXPECT judge them (NOT RUN below): $(head -8 "$LOG/corpus_only" | tr '\n' ' ')…"
+  [ "$e2e" = all ] || [ "$nc" = 0 ] || echo "pre-gate: $nc selected fixture(s) no e2e row names; the FIXTURE PRECHECK judges the added and modified ones, and CORPUS MANIFEST and FIXTURE EXPECT the rest (NOT RUN below): $(head -8 "$LOG/corpus_only" | tr '\n' ' ')…"
 fi
+# The FIXTURE PRECHECK (#2148): FIXTURE EXPECT's verdict on every fixture added or modified since <base>,
+# whatever else the plan holds (the full gate stops its serial run on the same red).
+bash scripts/fixture_precheck.sh --select "$base" > "$LOG/precheck_fixtures" 2> "$LOG/precheck_select.err" ||
+  { cat "$LOG/precheck_select.err"; echo "pre-gate: scripts/fixture_precheck.sh --select failed"; exit 2; }
+precheck=0; [ ! -s "$LOG/precheck_fixtures" ] || precheck=1
 echo "pre-gate: base $(git rev-parse --short "$base"), $(grep -c '' "$LOG/changed") changed path(s)"
-echo "pre-gate: plan e2e=$e2e$([ "$e2e" = rows ] && echo " ($(grep -c '' "$LOG/fixtures") fixtures: $(head -8 "$LOG/fixtures" | tr '\n' ' ')…)") sweeps=${sweeps:-none}$([ "$selftest" = 0 ] || echo ' selftest')"
-stage1="$(pre_gate_stage1_need "$e2e" "$sweeps" < "$LOG/changed" | sed 's/^stage1 //')"
+echo "pre-gate: plan e2e=$e2e$([ "$e2e" = rows ] && echo " ($(grep -c '' "$LOG/fixtures") fixtures: $(head -8 "$LOG/fixtures" | tr '\n' ' ')…)") sweeps=${sweeps:-none}$([ "$selftest" = 0 ] || echo ' selftest')$([ "$precheck" = 0 ] || echo ' fixture-precheck')"
+stage1="$(pre_gate_stage1_need "$e2e" "$sweeps" "$precheck" < "$LOG/changed" | sed 's/^stage1 //')"
 [ "$stage1" = need ] || echo "pre-gate: no Stage1: no src/, package.al or seed/ change, and no planned stage runs one"
 [ "$mode" = run ] || exit 0
 
@@ -383,6 +396,14 @@ else
   ran+=(stage1)
 fi
 fi
+if [ "$precheck" = 1 ]; then
+  # On this run's Stage1 (target/debug/alatyr, newer than src/ and lib/), before the e2e rows: minutes.
+  echo "### FIXTURE PRECHECK ###"
+  bash scripts/fixture_precheck.sh "$base" > "$LOG/precheck.log" 2>&1
+  rc=$?
+  grep -E '^(fixture precheck: |  GATE: )' "$LOG/precheck.log" | head -40
+  ran+=(fixture-precheck); [ "$rc" = 0 ] || red+=(fixture-precheck)
+fi
 if [ "$e2e" != none ]; then
   echo "### E2E ($e2e) ###"
   if [ "$e2e" = rows ]; then
@@ -404,6 +425,7 @@ done
 # Every full-gate stage, by its own heading, less the two this script covers: the list cannot go stale.
 # FULL GATE SELF-TEST leaves the list only when this run ran it.
 covered='E2E|SWEEPS'; [ "$selftest" = 0 ] || covered="$covered|FULL GATE SELF-TEST"
+[ "$precheck" = 0 ] || covered="$covered|FIXTURE PRECHECK"
 not_run="$(pre_gate_headings < scripts/full.sh | grep -vxE "$covered" | sed 's/ /_/g' | tr '\n' ' ')"
 [ "$e2e" = all ] || not_run="E2E(rest) $not_run"
 for s in a64 rv64 wasm; do case " $sweeps " in *" $s "*) ;; *) not_run="sweep:$s $not_run" ;; esac; done

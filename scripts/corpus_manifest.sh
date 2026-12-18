@@ -107,6 +107,14 @@
 #                        header line or the row order, which no rebase can carry). land.sh always gives it
 #     --delta-self-test  the predicted-delta decider's planted self-test alone
 #
+#   --observe LIST OUT   the pre-check's walk (#2148, scripts/fixture_precheck.sh): observe only the
+#                        fixtures LIST names (one `test/….al` per line; an untracked one too), with the
+#                        same workers, into target/fixture-precheck/walk, and write the observation
+#                        to OUT in --check's observed.manifest format. Compares with nothing, runs none
+#                        of the self-tests and never reads or writes scripts/corpus.manifest. It keeps
+#                        the row count and the timeout re-observation, but not the per-backend
+#                        "two distinct exits" check, which a walk of two fixtures can fail honestly.
+#
 #   With scripts/corpus.expected-delta present and LIVE (its base_sha256 is the committed manifest),
 #   --check passes exactly when the fresh walk realises the declared delta, and says so on a
 #   `match by the declared delta` line: the oracle commit is then OWED, and the fresh manifest it
@@ -134,6 +142,9 @@ cd "$ROOT" || exit 1
 ## style choice: it is what keeps a tool diagnostic — and a corpus program's argv[0] — free of this
 ## checkout's location. Never make WORK absolute.
 WORK=target/corpus-manifest
+## --observe walks elsewhere (#2148), so a pre-check never touches the full walk's directory; its workers
+## are told by the one variable the parent exports, and only a worker reads it.
+if [ "${1:-}" = --worker ] && [ -n "${_ALATYR_CORPUS_WORK:-}" ]; then WORK="$_ALATYR_CORPUS_WORK"; fi
 
 # ---------------------------------------------------------------------------------------------------
 # Quarantined (source × backend) pairs.
@@ -389,6 +400,9 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "corpus manifest: --rebase-from needs the manifest the delta was predicted against" >&2; exit 2; }
       REBASE_FROM="$2"; shift ;;
     --delta-self-test) MODE=delta-selftest ;;
+    --observe)
+      [ "$#" -ge 3 ] || { echo "corpus manifest: --observe needs a fixture list and an output file" >&2; exit 2; }
+      MODE=observe; OBSERVE_LIST="$2"; OBSERVE_OUT="$3"; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "corpus manifest: unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -396,6 +410,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 die() { echo "corpus manifest: $*" >&2; exit 2; }
+## --observe (#2148): its own walk directory, relative like every WORK, handed to the workers
+if [ "$MODE" = observe ]; then
+  WORK=target/fixture-precheck/walk; export _ALATYR_CORPUS_WORK="$WORK"
+  [ -f "$OBSERVE_LIST" ] || die "--observe: no fixture list at $OBSERVE_LIST (paths are relative to $ROOT)"
+fi
 
 # ===================================================================================================
 # The JOIN, the predicted delta, and the modes that need no compiler.
@@ -1241,6 +1260,13 @@ echo "corpus manifest:   sha256 = $CC_SHA  ($PROVENANCE)"
 ## `git ls-files`, never `find`: an e2e or package run leaves GENERATED .al files under test/ (e.g.
 ## test/link/statstub/package.al), and an untracked file must not change the row count between runs.
 mapfile -t SOURCES < <(git -C "$ROOT" ls-files 'test/*.al' | sort)
+## --observe walks the list it is given instead (#2148): a lane's new fixture may not be tracked yet
+if [ "$MODE" = observe ]; then
+  mapfile -t SOURCES < <(grep -v '^$' "$OBSERVE_LIST" | sort -u)
+  for s in "${SOURCES[@]}"; do
+    case "$s" in test/*.al) [ -f "$s" ] || die "--observe: $s is not a file" ;; *) die "--observe: $s is not a test/….al path" ;; esac
+  done
+fi
 SRC_COUNT="${#SOURCES[@]}"
 [ "$SRC_COUNT" -gt 0 ] || die "the tracked test/*.al corpus is empty"
 for s in "${SOURCES[@]}"; do
@@ -1575,7 +1601,9 @@ mkdir -p "$WORK/rows" "$WORK/x86_64" "$WORK/aarch64" "$WORK/riscv64" "$WORK/wasm
 GENERATED="$WORK/corpus.manifest"
 BODY="$WORK/body"
 
-if [ -f "$MANIFEST" ]; then
+if [ "$MODE" = observe ]; then
+  : # --observe (#2148) neither reads nor proves the committed baseline: it compares with nothing
+elif [ -f "$MANIFEST" ]; then
   declared="$(sed -n 's/^row_count=//p' "$MANIFEST" | head -1)"
   actual="$(body_rows "$MANIFEST")"
   if [ "${declared:-x}" != "$actual" ]; then
@@ -2026,7 +2054,8 @@ phase_relabel_selftest || exit 2
 wasm_phase_selftest || exit 2
 run_delta_selftest || exit 2
 
-frame_perturbation_selftest || exit 2
+## --observe (#2148) skips the one self-test that compiles: the full gate's walk runs it
+[ "$MODE" = observe ] || frame_perturbation_selftest || exit 2
 if [ "$MODE" = selftest ]; then
   echo "corpus manifest: self-tests only; committed corpus.manifest untouched"
   exit 0
@@ -2089,8 +2118,15 @@ done < "$JOBFILE"
 [ "$fail" = 0 ] || die "the corpus walk is incomplete; the rows below are NOT a full manifest"
 
 # --- the gate of the gate: non-vacuity, counted from the BODY ---------------------------------------
-check_body_shape "$BODY" "$EXPECT_ROWS" "$SRC_COUNT" "$EXCLUDED_PAIRS" || exit 2
-ROWS="$CM_ROWS"
+if [ "$MODE" = observe ]; then
+  ## the row count holds (#2148); "two distinct exits per backend" is a property of a corpus, not of the
+  ## two fixtures a pre-check walks, which may all exit alike
+  ROWS="$(body_rows "$BODY")"
+  [ "$ROWS" = "$EXPECT_ROWS" ] || die "--observe: the body holds $ROWS rows, want $EXPECT_ROWS ($SRC_COUNT × 4 − $EXCLUDED_PAIRS)"
+else
+  check_body_shape "$BODY" "$EXPECT_ROWS" "$SRC_COUNT" "$EXCLUDED_PAIRS" || exit 2
+  ROWS="$CM_ROWS"
+fi
 ## A `*_timeout` row is the one observation that can move because the MACHINE was busy rather than
 ## because the compiler changed, so it is never silent. What is reported now is the SECOND observation:
 ## a row that reaches here breached the ceiling in the parallel walk AND again on its own, so the stage
@@ -2151,7 +2187,7 @@ SCOPED_ROWS="$(grep -c '' < "$WORK/scoped")"
 SCOPED_SRC="$(cut -f2 "$WORK/scoped" | sort -u | grep -c '')"
 DIRECTED_N="$(grep -c '' < "$WORK/directed")"
 SIDECAR_SRC="$(awk -F'\t' 'FILENAME == ARGV[1] { D[$1] = 1; next } ($2 in D) { print $2 }' "$WORK/directed" "$WORK/scoped" | sort -u | grep -c '')"
-echo "corpus manifest: scope — the committed oracle holds $SCOPED_SRC of $SRC_COUNT sources ($SCOPED_ROWS rows):" \
+[ "$MODE" = observe ] || echo "corpus manifest: scope — the committed oracle holds $SCOPED_SRC of $SRC_COUNT sources ($SCOPED_ROWS rows):" \
      "$((SCOPED_SRC - SIDECAR_SRC)) with no directive, $SIDECAR_SRC directive sources that print (the output sidecar);" \
      "the other $((DIRECTED_N - SIDECAR_SRC)) directive sources are judged by fixture_expect.sh against $OBSERVED"
 
@@ -2174,6 +2210,11 @@ write_manifest() { # scope-line source-count row-count body
   cat "$4"
 }
 write_manifest "every source (the observation of this walk; never committed)" "$SRC_COUNT" "$ROWS" "$BODY" > "$OBSERVED"
+if [ "$MODE" = observe ]; then
+  cp "$OBSERVED" "$OBSERVE_OUT" || die "--observe: could not write $OBSERVE_OUT"
+  echo "corpus manifest: OBSERVED $SRC_COUNT listed source(s), $ROWS rows, into $OBSERVE_OUT (--observe, #2148; nothing compared)"
+  exit 0
+fi
 write_manifest "sources with no ## expect: directive, and directive sources that print (#1126 S3)" \
   "$SCOPED_SRC" "$SCOPED_ROWS" "$WORK/scoped" > "$GENERATED"
 
