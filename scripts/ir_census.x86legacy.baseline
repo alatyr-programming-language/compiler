@@ -163,5 +163,5 @@
 #     with `## expect: reject`, so it is refused-expected (#2072) and holds no ceiling.
 src=1548
 lib=945
-corpus=2227
+corpus=2226
 refused=321
