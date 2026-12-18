@@ -680,6 +680,12 @@ if [ "${1:-}" = "--self-test" ]; then
   bash "$ROOT/scripts/fixture_expect.sh" --self-test
   _full_fixture_expect_self_test_rc=$?
   [ "$_full_fixture_expect_self_test_rc" = 0 ] || exit "$_full_fixture_expect_self_test_rc"
+  # The FIXTURE PRECHECK (#2148) stops the serial gate on its red, so its selection and verdict are
+  # planted: #2140's three red states (unstated, unlisted, (a)) must be RED, a clean fixture GREEN, no
+  # changed fixture NONE with no walk, and an observation that could not run 2, never a green.
+  bash "$ROOT/scripts/fixture_precheck.sh" --self-test
+  _full_fixture_precheck_self_test_rc=$?
+  [ "$_full_fixture_precheck_self_test_rc" = 0 ] || exit "$_full_fixture_precheck_self_test_rc"
   # The SPEC-PIN decider's gate-of-the-gate (issue #1000), for the enumeration check's reason: on a tree
   # that agrees, the pin check never reaches its own failure verdict, so a neutered decider would print
   # the same green line forever. Thirteen planted trees drive it — FOUR controls that must stay green (two
@@ -992,6 +998,38 @@ if [ -z "$sf_cover" ]; then
   fail=1; sf_cover="UNKNOWN — no coverage line"
 fi
 full_pre_end strict-forms "$sf_rc"
+
+# The FIXTURE PRECHECK (#2148). FIXTURE EXPECT's verdict on the fixtures this change adds or modifies,
+# observed on the four backends by Stage1 (scripts/fixture_precheck.sh: corpus_manifest.sh --observe, then
+# fixture_expect.sh --gate --only). It runs in minutes, and only when a fixture changed. #2140 was red three
+# times at FIXTURE EXPECT, each time ~2 hours into a serial run, for its two new fixtures. Its findings are a
+# subset of FIXTURE EXPECT's on this tree (the same decider and observation code, on fewer fixtures), so a
+# red here is a red gate: the serial run stops with that verdict instead of spending hours to reach it. A
+# pre-check that could not run is no finding, and FIXTURE EXPECT judges the fixtures as before. A part does
+# not run it: gate.yml's parts run beside each other, and the corpus part reaches FIXTURE EXPECT anyway.
+if [ -z "$FULL_PART" ]; then
+echo "### FIXTURE PRECHECK (added or modified fixtures: directive, their walk, e2e registration; before FIXPOINT) ###"
+FPC_LOG="$LOGDIR/full_fixture_precheck.log"
+bash scripts/fixture_precheck.sh > "$FPC_LOG" 2>&1
+fpc_rc=$?
+grep -E '^(fixture precheck: |corpus manifest: compiler|  GATE: )' "$FPC_LOG"
+full_pre_end fixture-precheck "$([ "$fpc_rc" = 1 ] && echo 1 || echo 0)"
+if [ "$fpc_rc" = 1 ]; then
+  {
+    echo "*** FULL GATE: FAILURES ***"
+    echo "      red stages: fixture-precheck"
+    echo "  the FIXTURE PRECHECK is red (#2148): FIXTURE EXPECT is red on this tree, so the serial gate stopped"
+    echo "  before FIXPOINT; no later stage ran. The findings ($FPC_LOG):"
+    grep -E '^fixture precheck: FINDING ' "$FPC_LOG" | head -40 | sed 's/^/    /'
+  } > "$LOGDIR/fixture_precheck_verdict.txt"
+  head -n 1 "$LOGDIR/fixture_precheck_verdict.txt"
+  echo "*** FULL GATE CLASS: $(bash scripts/full_parts.sh --classify "$LOGDIR/fixture_precheck_verdict.txt") ***"
+  tail -n +2 "$LOGDIR/fixture_precheck_verdict.txt"
+  exit 1
+elif [ "$fpc_rc" != 0 ]; then
+  echo "  (the pre-check could not run, rc=$fpc_rc: no finding; FIXTURE EXPECT below judges these fixtures)"
+fi
+fi
 
 if full_part_runs fixpoint; then
 echo "### FIXPOINT ###"
