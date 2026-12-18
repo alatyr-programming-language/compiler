@@ -28,8 +28,9 @@
 #   bash scripts/fixture_precheck.sh --select <base>   print the selection and run nothing (pre_gate.sh)
 #   bash scripts/fixture_precheck.sh --self-test   the selection and the verdict, on planted fixtures
 #
-# The compiler is corpus_manifest.sh's own choice: ALATYR_CORPUS_CC, else this checkout's
-# target/debug/alatyr when it is newer than src/ and lib/, else Stage1 built here from seed/alatyr.
+# The compiler is ALATYR_CORPUS_CC (corpus_manifest.sh's own variable; pre_gate.sh passes the Stage1 it
+# installed), else Stage1 put into target/debug/alatyr by `scripts/pre_gate.sh --stage1`: from the clone's
+# cache, keyed by the content of src/, package.al and the seed, or built by the seed and published there.
 # Output: the selected fixtures, FIXTURE EXPECT's `GATE:` line, one `fixture precheck: FINDING <class>
 # <item>` line per finding, then `fixture precheck: GREEN|RED fixtures=<n> in <s>s`, or `… NONE` when
 # nothing was selected. Exit 0 green or none, 1 red, 2 could not run. Logs go to target/fixture-precheck/.
@@ -56,6 +57,16 @@ fp_run() {
   n="$(grep -c '' "$log/fixtures")"
   echo "fixture precheck: base $(git -C "$ROOT" rev-parse --short "$base"), $n added or modified fixture(s)$([ "$n" = 0 ] || echo ": $(head -8 "$log/fixtures" | tr '\n' ' ')$([ "$n" -le 8 ] || echo …)")"
   if [ "$n" = 0 ]; then echo "fixture precheck: NONE fixtures=0 in $((SECONDS - s0))s"; return 0; fi
+  ## Stage1 from the clone's content-keyed cache, else the seed (scripts/pre_gate.sh --stage1): the seed
+  ## build is the cost of this script, measured at more than 10 minutes on omen, and a lane's pre-gate or an
+  ## earlier pre-check on the same src/, package.al and seed already built it
+  if [ -z "${ALATYR_CORPUS_CC:-}" ]; then
+    ( cd "$ROOT" && bash scripts/pre_gate.sh --stage1 ) > "$log/stage1.log" 2>&1 || {
+      tail -15 "$log/stage1.log" | sed 's/^/  | /'
+      echo "fixture precheck: no Stage1 (scripts/pre_gate.sh --stage1, $log/stage1.log)"
+      echo "fixture precheck: NOT RUN fixtures=$n in $((SECONDS - s0))s"; return 2; }
+    grep -E '^  Stage1 ' "$log/stage1.log" | sed 's/^  /fixture precheck: /'
+  fi
   bash "$ROOT/scripts/corpus_manifest.sh" --observe "$log/fixtures" "$log/observed.manifest" > "$log/observe.log" 2>&1
   rc=$?
   grep -E '^corpus manifest: (compiler|OBSERVED|WARNING)' "$log/observe.log"
@@ -133,7 +144,7 @@ EOF
   pc() {
     local out rc
     rm -f "$r/scripts/observed.called"
-    out="$(bash "$r/scripts/fixture_precheck.sh" HEAD~1 2>&1)"; rc=$?
+    out="$(ALATYR_CORPUS_CC=/stub bash "$r/scripts/fixture_precheck.sh" HEAD~1 2>&1)"; rc=$?
     if [ "$rc" = "$2" ] && printf '%s\n' "$out" | grep -qF -- "$3"; then echo "  ok   $1"
     else echo "  FAIL $1: rc $rc (want $2), no line '$3' in: $(printf '%s' "$out" | tail -6 | tr '\n' '|')"; bad=1; fi
   }

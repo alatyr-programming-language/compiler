@@ -43,6 +43,7 @@
 #   bash scripts/pre_gate.sh [<base>]   base defaults to `git merge-base HEAD origin/main`
 #   bash scripts/pre_gate.sh --plan [<base>]   print the plan and run nothing
 #   bash scripts/pre_gate.sh --self-test       the planner, on planted change sets
+#   bash scripts/pre_gate.sh --stage1          Stage1 into target/debug/alatyr, from the cache or the seed
 #
 # Output: the plan, each stage's own output, then `pre-gate: GREEN|RED ran=<stages> not-run=<stages>`.
 # Exit 0 green, 1 red, 2 could not run. Logs go to target/pre_gate/, never a shared path.
@@ -112,6 +113,38 @@ pre_gate_state() {
   [ -z "${ALATYR_PRE_GATE_STATE:-}" ] || { printf '%s\n' "$ALATYR_PRE_GATE_STATE"; return; }
   local c; c="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
   printf '%s\n' "$c/alatyr-pre-gate"
+}
+
+## Stage1 into target/debug/alatyr, from the clone's cache or the seed (#2078). $1 the build log. Run in
+## $ROOT. Returns 0 built, 3 reused, 1 the seed could not build the tree. `--stage1` runs it alone, for
+## scripts/fixture_precheck.sh (#2148).
+## The seed build is single-threaded and dominates the pre-gate: measured 431 s on omen at load 4-7
+## (2026-10-30). Stage1 is a function of src/, package.al and the seed alone (the stdlib is read from the
+## tree at run time: e2e links lib/ beside its compiler snapshot), so a Stage1 built from the same bytes
+## is reused, keyed by the content of those inputs, uncommitted edits included. The cache is the clone's
+## (#2078: $STATE/stage1/, shared by every worktree), so a lane's first run on a lib/ or test/ change
+## reuses the Stage1 another lane built on the same base; it keeps the 8 newest.
+pre_gate_stage1() {
+  local blog="$1" state key cache tmp
+  state="$(pre_gate_state)" || state="$ROOT/target/pre_gate_state"
+  key="$( { find src -type f | sort | xargs sha256sum; sha256sum package.al seed/alatyr; } | sha256sum | cut -c1-16)"
+  cache="$state/stage1/$key"
+  if [ -x "$cache/alatyr" ] && mkdir -p target/debug && cp "$cache/alatyr" target/debug/alatyr.pg.$$ 2>/dev/null &&
+     mv -f target/debug/alatyr.pg.$$ target/debug/alatyr; then
+    echo "  Stage1 reused from $cache (same src/, package.al, seed)"
+    return 3
+  fi
+  rm -f target/debug/alatyr target/debug/alatyr.pg.$$
+  if ! ./seed/alatyr build package.al > "$blog" 2>&1 || [ ! -x target/debug/alatyr ]; then return 1; fi
+  # Published by one rename, so a lane reading the cache never sees half a binary; a lost race keeps
+  # the winner's copy, which is built from the same bytes.
+  tmp="$state/stage1/.tmp.$$"
+  { mkdir -p "$tmp" && cp target/debug/alatyr "$tmp/alatyr" && { [ -e "$cache" ] || mv "$tmp" "$cache"; }
+    rm -rf "$tmp"
+    ls -1t "$state/stage1" | tail -n +9 | while IFS= read -r old; do rm -rf "${state:?}/stage1/$old"; done
+  } 2>/dev/null || echo "  (could not publish Stage1 to $cache)"
+  echo "  Stage1 built by the seed and published to $cache"
+  return 0
 }
 
 ## One row of runs.tsv, pure: date base head seconds verdict ran host load1, tab-separated, one line.
@@ -302,6 +335,9 @@ pre_gate_self_test() {
 mode=run
 case "${1:-}" in
   --self-test) pre_gate_self_test; exit $? ;;
+  --stage1) cd "$ROOT" || exit 2; mkdir -p target; pre_gate_stage1 target/pre_gate_stage1.log; rc=$?
+            [ "$rc" != 1 ] || { tail -20 target/pre_gate_stage1.log; echo "pre-gate: the seed could not build the tree"; exit 1; }
+            exit 0 ;;
   --plan) mode=plan; shift ;;
 esac
 cd "$ROOT" || exit 2
@@ -368,38 +404,18 @@ if [ "$selftest" = 1 ]; then
 fi
 if [ "$stage1" = need ]; then
 echo "### STAGE1 ###"
-# The seed build is single-threaded and dominates the pre-gate: measured 431 s on omen at load 4-7
-# (2026-10-30). Stage1 is a function of src/, package.al and the seed alone (the stdlib is read from the
-# tree at run time: e2e links lib/ beside its compiler snapshot), so a Stage1 built from the same bytes
-# is reused, keyed by the content of those inputs, uncommitted edits included. The cache is the clone's
-# (#2078: $STATE/stage1/, shared by every worktree), so a lane's first run on a lib/ or test/ change
-# reuses the Stage1 another lane built on the same base; it keeps the 8 newest.
-key="$( { find src -type f | sort | xargs sha256sum; sha256sum package.al seed/alatyr; } | sha256sum | cut -c1-16)"
-CACHE="$STATE/stage1/$key"
-if [ -x "$CACHE/alatyr" ] && mkdir -p target/debug && cp "$CACHE/alatyr" target/debug/alatyr.pg.$$ 2>/dev/null &&
-   mv -f target/debug/alatyr.pg.$$ target/debug/alatyr; then
-  echo "  Stage1 reused from $CACHE (same src/, package.al, seed)"
-  ran+=(stage1:cached)
-else
-  rm -f target/debug/alatyr target/debug/alatyr.pg.$$
-  if ! ./seed/alatyr build package.al > "$LOG/stage1.log" 2>&1 || [ ! -x target/debug/alatyr ]; then
-    tail -20 "$LOG/stage1.log"; echo "pre-gate: the seed could not build the tree"
-    ran+=(stage1); red+=(stage1); pre_gate_finish RED; exit 1
-  fi
-  # Published by one rename, so a lane reading the cache never sees half a binary; a lost race keeps
-  # the winner's copy, which is built from the same bytes.
-  tmp="$STATE/stage1/.tmp.$$"
-  { mkdir -p "$tmp" && cp target/debug/alatyr "$tmp/alatyr" && { [ -e "$CACHE" ] || mv "$tmp" "$CACHE"; }
-    rm -rf "$tmp"
-    ls -1t "$STATE/stage1" | tail -n +9 | while IFS= read -r old; do rm -rf "${STATE:?}/stage1/$old"; done
-  } 2>/dev/null || echo "  (could not publish Stage1 to $CACHE)"
-  ran+=(stage1)
-fi
+pre_gate_stage1 "$LOG/stage1.log"; rc=$?
+case "$rc" in
+  0) ran+=(stage1) ;;
+  3) ran+=(stage1:cached) ;;
+  *) tail -20 "$LOG/stage1.log"; echo "pre-gate: the seed could not build the tree"
+     ran+=(stage1); red+=(stage1); pre_gate_finish RED; exit 1 ;;
+esac
 fi
 if [ "$precheck" = 1 ]; then
   # On this run's Stage1 (target/debug/alatyr, newer than src/ and lib/), before the e2e rows: minutes.
   echo "### FIXTURE PRECHECK ###"
-  bash scripts/fixture_precheck.sh "$base" > "$LOG/precheck.log" 2>&1
+  ALATYR_CORPUS_CC="$ROOT/target/debug/alatyr" bash scripts/fixture_precheck.sh "$base" > "$LOG/precheck.log" 2>&1
   rc=$?
   grep -E '^(fixture precheck: |  GATE: )' "$LOG/precheck.log" | head -40
   ran+=(fixture-precheck); [ "$rc" = 0 ] || red+=(fixture-precheck)
