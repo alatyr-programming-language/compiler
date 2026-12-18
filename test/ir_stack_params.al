@@ -1,9 +1,9 @@
 ## #2125 slice 1: a function with more than six parameters is selected from the shared IR on x86_64,
 ## reading the seventh and later from the caller's stack (FN-10, ABI appendix §2: SysV, the seventh at
 ## 16(%rbp), each later one eight bytes higher). `p7`, `p8` and `p9` are IR-built callees; `main`
-## calls each with more than six arguments, which the selector does not push yet (slice 2), so `main`
-## stays on the legacy emitter and this is the legacy-caller to IR-callee direction. The parent refused
-## all three callees at their parameter count. Odd and even stack counts, narrow and signed stack
+## calls each with more than six arguments, pushed by the selector since slice 2 (`ir_stack_args` holds
+## the legacy-caller direction). The parent of slice 1 refused all three callees at their parameter
+## count. Odd and even stack counts, narrow and signed stack
 ## parameters (re-canonicalized at entry) and a pointer on the stack are each read once.
 P := struct { a : u64, b : u64 }
 ## Each position has its own weight, so a swapped or shifted slot changes the sum.
