@@ -8554,7 +8554,9 @@ pub emit_rv_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : pt
   mut si : usize = 0
   while si < cnt {
     d := deref(decl_at(Decl, rt::vec_get(deref(decls), si)))
-    if d.kind == 1 { emit_rv_str_data(d.body_stmts, sb, src, a) }
+    ## #2065 — a print that ENDS a no-result fn is its trailing expression (`d.value`), not a statement:
+    ## its `.Lstr` data is owed too, or the write that references it fails at link.
+    if d.kind == 1 { emit_rv_str_data(d.body_stmts, sb, src, a) ; rv_str_data_if_print(d.value, sb, src, a) }
     si += 1
   }
   ## FLOAT rodata — one `.Lflt<start>: .double` cell per FloatLit in every fn body. The walk MUST
