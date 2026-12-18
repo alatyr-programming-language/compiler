@@ -146,6 +146,21 @@
 ## corpus-legacy-ok: #2057 — typ20_two_step_forms.al's `main` builds `p := ptr(x)` (address-of a stack
 ##   local) and a two-step bitcast through `usize`, which the IR builder cannot lay out, so `main`
 ##   lowers via the legacy emit_fn (#x86fn legacy unbuilt). The reject fixtures define no function. +1.
+#
+# #2061 (CF-13): refuses a `for` range whose two bounds have no common type (a signed and an unsigned
+# bound). Measured on omen against committed main `3d534f8e`, whose committed corpus ceiling still
+# reads 2227 (src=1548 lib=945 refused=321) while main itself measures 2225 — #2138 and #2144 lowered
+# the share, and that drop rides as a pending follow not yet folded into the committed file. With this
+# change's own Stage1 self-build (`scripts/ir_census.sh --targets --jobs 8`) the one new legacy program
+# brings the measured corpus to 2226, which sits under the committed ceiling 2227, so the ceiling value
+# does not move here and this landing's own follow lowers it to the measured 2226; src, lib and refused
+# do not move. Three control fixtures.
+#   corpus +1: test/cf13_same_sign_range_widen.al — its `main` emits through `emit_fn`
+#     (`NotYet(stmt For)`: the IR builder's `for` does not yet lower a widening `u16..u32` range, the
+#     hidden legacy share of epic #1992). test/cf13_lit_bound_range.al's `main` is IR-selected (`Built`,
+#     a literal `0` lower bound), so it costs the corpus ceiling nothing.
+#   refused +0: test/reject_cf13_opposite_sign_range.al is refused at check and declares its refusal
+#     with `## expect: reject`, so it is refused-expected (#2072) and holds no ceiling.
 src=1548
 lib=945
 corpus=2227

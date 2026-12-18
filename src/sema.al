@@ -10494,6 +10494,27 @@ sema_result_sign_err := fn(rts : usize, rtl : usize, rv : ptr(Expr), fallback : 
   if at == 0 { at = fallback }
   signedness_result_err(at)
 }
+
+## Control Flow §6 (CF-13, spec 1.15.0) — a range `lo..hi` iterated by `for` yields its ELEMENT TYPE,
+## the common type of its two bounds: a literal bound takes the other's, two literal bounds take the
+## native signed default. Two bounds WITH NO COMMON TYPE make the range ill-formed; the signed/unsigned
+## pair is the one the recorded value types see — the range operator's two operands, one signed and one
+## unsigned, and a signed<->unsigned conversion is always explicit (Types §4.3, only widening is
+## implicit). `0` when the bounds agree or either is not an integer of its own: a literal bound is no
+## integer of its own and takes the other's type (Types §2.3; `sema_vty_range` has already pushed it, so
+## it reads as the shared type here), and `vty_is_int` is false for a still-literal leaf. Located at the
+## lower bound's first written offset, so the refusal points into the source.
+sema_range_bounds_sign_err := fn(lo : ptr(Expr), hi : ptr(Expr), a : ptr(mut rt::Arena)) -> CheckErr {
+  if not ir::sty_on() { return 0 }
+  lt : ir::VTy = sema_sty_get(lo)
+  ht : ir::VTy = sema_sty_get(hi)
+  if not ir::vty_is_int(lt) or not ir::vty_is_int(ht) { return 0 }
+  if ir::vty_same_sign(lt, ht) { return 0 }
+  mut at : usize = s_of(lo, a)
+  sp : Option(u64) = ir::expr_span(lo)
+  match sp { Some(x) => { at = usize(x) }; None => {} }
+  signedness_conversion_err(at)
+}
 ## Is `op` a boolean operator (`and`, `or`, `not`)?
 sema_vty_op_is_boolean := fn(op : u8) -> bool { op == 40 or op == 41 or op == 42 }
 ## The declaration offset of the innermost local named `[s, s+n)`, when one is in scope.
@@ -17739,7 +17760,13 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           if not kind_is_unknown(tlo.kind) and not kind_is_int(tlo.kind) { return Result(usize, CheckErr).Err(mismatch_err(s_of(flo, a), 0)) }
           if not kind_is_unknown(thi.kind) and not kind_is_int(thi.kind) { return Result(usize, CheckErr).Err(mismatch_err(s_of(fhi, a), 0)) }
           ## docs/ir-slice-1.md §2 — the two bounds have one type: a literal bound takes the other's.
-          if ir::sty_on() { sema_sty_bind_put(fns, sema_vty_range(flo, fhi)) }
+          ## Control Flow §6 (CF-13) — the range operator's two operands are its bounds; two NON-literal
+          ## bounds of opposite signedness have no common type, so the range is ill-formed.
+          if ir::sty_on() {
+            sema_sty_bind_put(fns, sema_vty_range(flo, fhi))
+            rbe := sema_range_bounds_sign_err(flo, fhi, a)
+            if rbe != 0 { return Result(usize, CheckErr).Err(rbe) }
+          }
           vtag = TyKind.TyInt
         } else {
           tf := check_expr_da(flo, decls, upto, src, a, locals, cnt, da)?
