@@ -92,7 +92,11 @@
 #   with its xbackend baseline commit made from that stack's own gate.log. A red Sk over a green
 #   S(k-1) has isolated its member, which is marked `queue-failed`; the members after it are
 #   recomposed on the new main. A cancelled, timed-out or verdict-less run blames no one: the pass
-#   ends, and the second time for the same head is charged to its member, as on omen. Solo PRs stay
+#   ends, and the second time for the same head is charged to its member, as on omen. A red Sk whose
+#   `*** FULL GATE CLASS:` is infra (#2151, read by `full_parts.sh --classify`) is not the member's
+#   either: it keeps `queue`, is never isolated, and heads a new round, once per head
+#   (QUEUE_INFRA_REGATES); a second infra red in a row at that head takes `queue` off with a comment
+#   naming the class, never `queue-failed`, and ends the pass. Solo PRs stay
 #   on omen, which the runner cannot replace for the native seed; an object is never gated on both.
 #   The acceptance comment names the machine that gated it.
 # - A member whose own change (its diff from the merge base with main) touches .github/workflows/**
@@ -416,9 +420,11 @@ queue_drive() { # PR...
 
 ## What one round of stacks decided. Input: the base the stacks were composed on, what main is now,
 ## and one verdict per stack in order — g green, r red (the run's own FAILURES verdict), p RESEED OWED
-## (#2074), n anything else (cancelled, timed out, no verdict, a verdict for another object). Prints
-## `land K`, then the reason the round went no deeper: `fail J` (stack J red over a green prefix: member
-## J is red), `promote J` (stack J owes a promotion over a green prefix), `stop J` (stack J has no
+## (#2074), i red whose class is infra (#2151: the runner broke; like n it blames no one and holds no
+## deeper green back), n anything else (cancelled, timed out, no verdict, a verdict for another object).
+## Prints `land K`, then the reason the round went no deeper: `fail J` (stack J red over a green prefix:
+## member J is red), `promote J` (stack J owes a promotion over a green prefix), `infra J` (stack J is
+## an infra red: member J is gated again, bounded), `stop J` (stack J has no
 ## verdict that blames anyone) or `moved` (main is no longer the base: no verdict counts, nothing
 ## lands, everything is recomposed next pass).
 ## #2093: K is the DEEPEST green stack that no red (r) or promotion (p) stack precedes, not the end of
@@ -440,6 +446,7 @@ queue_stack_plan() { # base main-now verdict...
   case "${vs[$k]}" in
     r) echo "land $k fail $((k + 1))" ;;
     p) echo "land $k promote $((k + 1))" ;;
+    i) echo "land $k infra $((k + 1))" ;;
     *) echo "land $k stop $((k + 1))" ;;
   esac
 }
@@ -470,6 +477,19 @@ queue_runner_verdict() { # object run-line gate-log
     grep -qx -- '--- full part fixpoint: RESEED OWED ---' "$3" && return 3
   return 2
 }
+## #2151: is a red stack's class infra — the runner broke (a 503 at checkout, a lost part), not the
+## member? Read with the classifier the gate's own `*** FULL GATE CLASS:` line comes from, never a second
+## reading of the log here: one source of truth.
+queue_red_is_infra() { # gate-log -> 0 infra, 1 any other class
+  [ "$(bash "$ROOT/scripts/full_parts.sh" --classify "$1" 2>/dev/null)" = infra ]
+}
+## How many times an infra-class red stack is gated again for the same member at the same head before
+## the member leaves the queue with an infra comment. One: a transient runner fault (GitHub 503, a lost
+## runner) clears within the minutes before the re-gate, while each runner gate holds the pool for up to
+## ~2.5 h, and a second infra red in a row at one head is the pattern the no-verdict strike already
+## treats as "not transient" — a persistent outage, or a PR that breaks the runner in a way the
+## classifier reads as infra — which a person must look at.
+QUEUE_INFRA_REGATES=1
 
 ## Are these the stacks of these members on this base? S1's first parent is the base and its second
 ## the member's reviewed head, Sk's first parent is S(k-1): so a green verdict counts only for the base
@@ -517,6 +537,8 @@ queue_push_workflow_refused() { # push-stderr -> 0 yes, 1 no
 ##   queue_stack_land K PR... publish stack K, which holds exactly these PRs
 ##   queue_stack_fail J PR    stack J is red over a green prefix: mark its member PR red
 ##   queue_stack_stop J PR    stack J, which PR completes, has no verdict: a strike, the pass ends
+##   queue_stack_infra J PR   stack J is an infra-class red (#2151): 0 gate PR again, 1 the bound is
+##                            spent (PR has left the queue with an infra comment), the pass ends
 ##   queue_stack_promote J PR stack J owes a promotion: promote and hold it, the pass ends (#2074)
 QUEUE_DEPTH="${ALATYR_QUEUE_DEPTH:-3}"
 queue_stack_drive() { # PR...
@@ -543,6 +565,10 @@ queue_stack_drive() { # PR...
       fail) queue_stack_fail "$j" "${rest[$((j - 1))]}"; rest=("${rest[@]:j}") ;;
       stop) queue_stack_stop "$j" "${rest[$((j - 1))]}"; return 0 ;;
       promote) queue_stack_promote "$j" "${rest[$((j - 1))]}"; return 0 ;;
+      ## #2151: never isolated, never relabelled: member J heads the next round, at most
+      ## QUEUE_INFRA_REGATES times per head (queue_stack_infra counts); spent, the pass ends.
+      infra) queue_stack_infra "$j" "${rest[$((j - 1))]}" || return 0
+             rest=("${rest[@]:k}"); continue ;;
       moved) return 0 ;;
       '') rest=("${rest[@]:k}") ;;
       *) say "internal: the stack plan '$plan' is not one the driver knows; this pass ends"; return 0 ;;
@@ -553,13 +579,15 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=250  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143
+QUEUE_SELFTEST_EXPECTED=255  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
   qprom_def="$(declare -f queue_promote)"   # likewise
   qsprom_def="$(declare -f queue_stack_promote)"
   qsgate_def="$(declare -f queue_stack_gate)"   # the driver rows replace it with a fake; #2115's rows need it
+  local qfail_def qsfail_def   # likewise, for #2151's driver rows
+  qfail_def="$(declare -f queue_fail)"; qsfail_def="$(declare -f queue_stack_fail)"
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
   local a=1111111111111111111111111111111111111111 b=2222222222222222222222222222222222222222
   t="$(printf 'OWNER\treview ok\nOWNER\tqueue-head: %s\nMEMBER\tqueue-head: %s\nCONTRIBUTOR\tqueue-head: %s' "$a" "$b" "$a")"
@@ -803,6 +831,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   [ "$(queue_stack_plan B B g p g)" = "land 1 promote 2" ] && [ "$(queue_stack_plan B B p g)" = "land 0 promote 1" ]
   _ck $? stack-plan-did-not-promote-a-RESEED-OWED-stack-over-its-green-prefix
   [ "$(queue_stack_plan B M p)" = "land 0 moved" ]; _ck $? stack-plan-promoted-on-a-main-that-moved
+  [ "$(queue_stack_plan B B g i r)" = "land 1 infra 2" ] && [ "$(queue_stack_plan B B i g)" = "land 2" ]
+  _ck $? stack-plan-blamed-an-infra-red-or-held-a-deeper-green-behind-it   # #2151
   mkdir -p "$ROOT/target" && t="$(mktemp -d "$ROOT/target/queue-selftest.XXXXXX")" || return 1
   printf 'x\n*** FULL GATE: GREEN (sweeps RAN) ***\n' > "$t/green"
   printf 'x\n*** FULL GATE: FAILURES ***\n' > "$t/red"
@@ -877,12 +907,27 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
         download) mkdir -p "$9"; case "$7" in
                     "gate-$a") printf '*** FULL GATE: GREEN (sweeps RAN) ***\n' ;;
                     "gate-$c") printf -- '--- full part fixpoint: RESEED OWED ---\n*** FULL GATE: RESEED OWED (sweeps RAN) ***\n' ;;
-                    *) printf -- '--- full part ir: FAILURES ---\n*** FULL GATE: FAILURES ***\n' ;;
+                    *) printf -- '--- full part ir: FAILURES ---\n*** FULL GATE: FAILURES ***\n*** FULL GATE CLASS: pr ***\n' ;;
                   esac > "$9/gate.log" ;;
       esac; }
     queue_strike "$t" "7=$a stack" >/dev/null; queue_strike "$t" "8=$b stack" >/dev/null; queue_strike "$t" "9=$c stack" >/dev/null
     queue_stack_gate; [ "${SV[*]}" = "g r p" ] && ! ls "$t"/strike-* >/dev/null 2>&1
   ); _ck $? stack-gate-misread-a-round-or-kept-a-strike-past-its-verdict
+  # #2151: a red whose class (full_parts.sh --classify) is infra is i, not r; a pr-class red stays r.
+  # An infra verdict keeps its member's infra count, any other verdict clears it.
+  (
+    QDIR="$t" DRY=0 QUEUE_RUNNER_WAIT=1 STACK=("$a" "$b") STACK_FOR=(7 8) HEAD[7]="$a" HEAD[8]="$b"
+    say() { :; }; sleep() { :; }; git() { :; }
+    gh_cmd() { case "$2" in
+        list) printf '%s\tcompleted\tfailure\t5\turl\n' "${8#gate/queue-}" ;;
+        download) mkdir -p "$9"; printf -- '--- full part e2e-1: FAILURES ---\n*** FULL GATE: FAILURES ***\n*** FULL GATE CLASS: %s ***\n' \
+                    "$([ "$7" = "gate-$a" ] && echo infra || echo pr)" > "$9/gate.log" ;;
+      esac; }
+    sk() { printf '%s/strike-%s' "$t" "$(printf '%s' "$1" | cksum | cut -d' ' -f1)"; }
+    queue_strike "$t" "7=$a infra" >/dev/null; queue_strike "$t" "8=$b infra" >/dev/null
+    queue_stack_gate; [ "${SV[*]}" = "i r" ] && [ -e "$(sk "7=$a infra")" ] && [ ! -e "$(sk "8=$b infra")" ]
+  ); _ck $? stack-gate-blamed-an-infra-red-or-misread-its-count
+  rm -f "$t"/strike-*
   # #2131: a completed run whose gate-<obj> artifact is not yet downloadable leaves SV unset this
   # iteration (download tries 1,2 miss), so the deadline loop retries and reads the verdict once the
   # artifact lands (try 3) — rather than reading a missing log as `n` and forcing a wasted re-gate.
@@ -935,6 +980,30 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   log=""; queue_stack_drive 1 2; [ "$log" = " build:1 2; land:1 1; stop:2 2;" ]; _ck $? "stacks-a-missing-verdict-was-not-n($log)"
   QUEUE_DEPTH=0; log=""; queue_stack_drive 1 2 >/dev/null; [ "$log" = "" ]; _ck $? "stacks-built-at-depth-0($log)"
   QUEUE_DEPTH="$qdp"
+  # #2151: a stack holding a PR in FI is an infra-class red (i) every round, one in FI1 only on the
+  # first. With the real queue_stack_infra and queue_stack_fail: an infra red is gated again with no
+  # relabel; a second in a row at the head takes `queue` off with the infra comment, never
+  # queue-failed, and ends the pass; a pr-class red (FR) still isolates and relabels.
+  local FI FI1 iq; iq="$(mktemp -d)"
+  queue_stack_gate() { local i x; ir=$((ir + 1)); SV=(); for i in "${!STACK[@]}"; do x=g
+      case "${STACK[i]}" in *[$FI]*) x=i ;; esac; case "${STACK[i]}" in *[$FR]*) x=r ;; esac
+      case "${STACK[i]}" in *[$FI1]*) [ "$ir" -gt 1 ] || x=i ;; esac; SV+=("$x"); done; }
+  _ih() { # PR... -> log and $iq/qc
+    : > "$iq/qc"; rm -f "$iq"/strike-*; log=""
+    ( QDIR="$iq"; HEAD[1]="$a"; HEAD[2]="$b"; HEAD[3]="$a"; ir=0; STACK_LOGS=(l l l); STACK_RUNS=(u u u)
+      comment() { printf 'comment:%s:%s\n' "$1" "$2" >> "$iq/qc"; }; relabel() { printf 'relabel:%s:+%s:-%s\n' "$@" >> "$iq/qc"; }
+      say() { :; }; eval "$qfail_def"; eval "$qsfail_def"; queue_stack_drive "$@"; printf '%s' "$log" > "$iq/log" ); log="$(cat "$iq/log")"
+  }
+  FR=_ FI=_ FI1=2; _ih 1 2 3; [ "$log" = " build:1 2 3; land:1 1; build:2 3; land:2 2 3;" ] && [ ! -s "$iq/qc" ]
+  _ck $? "stacks-infra-S2-was-not-re-gated-or-was-relabelled($log $(tr '\n' ' ' < "$iq/qc"))"
+  FR=2 FI=_ FI1=_; _ih 1 2 3; [ "$log" = " build:1 2 3; land:1 1; build:3; land:1 3;" ] &&
+    grep -qx 'relabel:2:+queue-failed:-queue' "$iq/qc" && grep -q '^comment:2:\*\*Merge queue: red\*\*' "$iq/qc"
+  _ck $? "stacks-pr-class-red-S2-was-not-isolated-and-relabelled($log $(tr '\n' ' ' < "$iq/qc"))"
+  FR=_ FI=2 FI1=_; _ih 1 2 3; [ "$log" = " build:1 2 3; land:1 1; build:2 3;" ] &&
+    [ "$(grep '^relabel:' "$iq/qc")" = "relabel:2:+:-queue" ] && grep -q '^comment:2:\*\*Merge queue: infra\*\*' "$iq/qc" &&
+    ! grep -q -e '^relabel:.*queue-failed' -e 'Merge queue: red' "$iq/qc"
+  _ck $? "stacks-infra-twice-did-not-end-with-the-infra-comment($log $(tr '\n' ' ' < "$iq/qc"))"
+  rm -rf "$iq"; unset -f _ih; FR=_
   # #2115: GitHub refuses the push of a stack holding a PR in FW as a workflow change. That member leaves
   # the queue labelled needs-hand-land (never queue-failed), and the rest is composed again and lands.
   local wq; wq="$(mktemp -d)"
@@ -2354,7 +2423,11 @@ queue_stack_gate() {
       STACK_LOGS[i]="$dir/gate.log"; STACK_RUNS[i]="$url"
       queue_runner_verdict "$obj" "$line" "$dir/gate.log"
       case $? in 0) SV[i]=g ;; 1) SV[i]=r ;; 3) SV[i]=p ;; *) SV[i]=n ;; esac
-      # A verdict clears the member's stack strike, as any verdict does on omen.
+      # #2151: a red whose class is infra blames no one: i, gated again (queue_stack_infra).
+      [ "${SV[i]}" = r ] && queue_red_is_infra "$dir/gate.log" && SV[i]=i
+      # A verdict clears the member's stack strike, as any verdict does on omen; one that is not infra
+      # clears its infra count too.
+      case "${SV[i]}" in g|r|p) queue_strike_clear "$QDIR" "${STACK_FOR[i]}=${HEAD[${STACK_FOR[i]}]} infra" ;; esac
       [ "${SV[i]}" = n ] || queue_strike_clear "$QDIR" "${STACK_FOR[i]}=${HEAD[${STACK_FOR[i]}]} stack"
       say "S$((i + 1)) ${obj:0:12} (+#${STACK_FOR[i]}): ${SV[i]} — $(gate_line "$dir/gate.log") $url"
     done
@@ -2423,6 +2496,28 @@ queue_stack_stop() { # J PR
     queue_fail "$pr"; return 0
   fi
   say "S$1 (+#$pr) ended with no verdict; this pass ends, everything stays queued"
+}
+## #2151: stack J is red and its class is infra. The member keeps `queue` and is gated again, at most
+## QUEUE_INFRA_REGATES times at this head (counted across passes, cleared by any other verdict). Spent,
+## it leaves the queue with a comment naming the class — `queue` off, never `queue-failed`: nothing in
+## the PR is to fix — and the integrator re-enqueues it once the runner is healthy.
+queue_stack_infra() { # J PR -> 0 gate it again, 1 the bound is spent
+  local pr="$2" key n
+  queue_stack_select "$1"; key="$pr=${HEAD[$pr]} infra"
+  n="$(queue_strike "$QDIR" "$key")"
+  if [ "$n" -le "$QUEUE_INFRA_REGATES" ]; then
+    say "S$1 (+#$pr) red, class infra: infra, re-gating ($n of $QUEUE_INFRA_REGATES) — $(gate_line "$GATE_LOG")"
+    return 0
+  fi
+  queue_strike_clear "$QDIR" "$key"
+  refused "$pr" gate "${HEAD[$pr]}" "infra $n times in a row, left the queue unblamed ($(gate_line "$GATE_LOG"))"
+  comment "$pr" "**Merge queue: infra** on head \`${HEAD[$pr]}\` (\`scripts/queue.sh\`, #2151).
+
+Gated ${STACK_NOTE:-alone} on \`$BUILT_BASE\` as \`$BUILT\`: \`$(gate_line "$GATE_LOG")\`, \`*** FULL GATE CLASS: infra ***\`. $(queue_log_where "$GATE_LOG").
+
+The gate's class is **infra**: the runner broke (a fetch, a lost or cancelled part), not this PR, and it did so $n times in a row at this head ($QUEUE_INFRA_REGATES re-gate allowed). Nothing in the PR needs fixing. The \`queue\` label came off (not \`queue-failed\`); the integrator re-enqueues it once the runner is healthy."
+  relabel "$pr" "" queue
+  return 1
 }
 ## Stack J owes a promotion. It is promoted on S_J only while main is the object under S_J (the base,
 ## or the prefix just landed whole); after a follow commit or any other move, member J is composed and
