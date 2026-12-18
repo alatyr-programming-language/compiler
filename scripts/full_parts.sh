@@ -34,6 +34,7 @@
 # Usage:  bash scripts/full_parts.sh --collect <download-dir> <gate-object-sha> <parts-dir> <gate.log>
 #         bash scripts/full_parts.sh --aggregate <dir-of-<part>.log> <gate-object-sha>
 #         bash scripts/full_parts.sh --classify [<gate.log or verdict block>]   (stdin when omitted)
+#         bash scripts/full_parts.sh --with-class < <verdict block>   (full.sh's serial verdict, #2146)
 #         bash scripts/full_parts.sh --self-test
 set -u
 export LC_ALL=C
@@ -106,13 +107,23 @@ verdict_class() {
 ## one line starting `*** FULL GATE:`; readers that count verdicts count that prefix (scripts/queue.sh).
 ## rc: 0 GREEN, 3 RESEED OWED, 1 anything else, as aggregate_body.
 aggregate() {
-  local out rc k
+  local out rc
   out="$(aggregate_body "$@")"; rc=$?
+  printf '%s\n' "$out" | with_class
+  return "$rc"
+}
+
+## with_class -> stdin: a verdict block starting at its `*** FULL GATE:` line; stdout: the same block with
+## its one class line inserted right after the verdict. The ONE place that places and derives the class
+## line, for the aggregate and for full.sh's serial verdict (#2146), which prints `red stages:` and
+## `moved stages:` lines in the aggregate's shape for verdict_class to read.
+with_class() {
+  local out k
+  out="$(cat)"
   k="$(printf '%s\n' "$out" | awk '/\*\*\*$/ { print NR; exit }')"
   printf '%s\n' "$out" | head -n "${k:-1}"
   echo "*** FULL GATE CLASS: $(printf '%s\n' "$out" | verdict_class) ***"
   printf '%s\n' "$out" | tail -n +"$(( ${k:-1} + 1 ))"
-  return "$rc"
 }
 
 ## classify [FILE] -> stdout: the class of a finished gate.log (or verdict block), from FILE or stdin: its
@@ -447,6 +458,32 @@ sweeps sweeps'
   chk "replay infra: a part with no log beside red stages (run 47391943884)" "$(vb '    part e2e: --- full part e2e: FAILURES ---' '      red stages: e2e' '    part sweeps: no log (the job did not run, was cancelled, or uploaded nothing)')" "infra"
   chk "replay: a verdict block with no verdict line is infra" "$(printf 'x\n' | verdict_class)" "infra"
   chk "replay: a GREEN block is green" "$(printf '*** FULL GATE: GREEN (sweeps RAN) ***\n' | verdict_class)" "green"
+  ## #2146: full.sh's serial verdict through --with-class, in the shape full.sh prints it. `sv` gives
+  ## "<class>:<line 2>:<count of '*** FULL GATE:' lines>:<count of class lines>".
+  sv() { printf '%s\n' "$@" | bash "$ROOT/scripts/full_parts.sh" --with-class > "$d/sv"
+    echo "$(sed -n 's/^\*\*\* FULL GATE CLASS: \(.*\) \*\*\*$/\1/p' "$d/sv"):$(sed -n 2p "$d/sv" | cut -c1-19):$(grep -c '^\*\*\* FULL GATE:' "$d/sv"):$(grep -c '^\*\*\* FULL GATE CLASS:' "$d/sv")"; }
+  SF='*** FULL GATE: FAILURES ***'; SS='  stages that failed (from the per-stage logs of this run):'
+  chk "serial pr: fixture-expect red, its indented GATE: FAIL named (the #2140 land)" \
+    "$(sv "$SF" '      red stages: fixture-expect' "$SS" '    full_fixture_expect          GATE: FAIL — (a)=0 unstated=2')" "pr:*** FULL GATE CLASS:1:1"
+  chk "serial baseline: only the x86 legacy ceiling moved" \
+    "$(sv "$SF" '      red stages: x86-legacy' '      moved stages: x86-legacy' "$SS")" "baseline:*** FULL GATE CLASS:1:1"
+  chk "serial pr: a moved ratchet beside another red stage" \
+    "$(sv "$SF" '      red stages: x86-legacy,e2e' '      moved stages: x86-legacy' "$SS")" "pr:*** FULL GATE CLASS:1:1"
+  chk "serial oracle-owed: corpus-manifest alone" \
+    "$(sv "$SF" '      red stages: corpus-manifest' "$SS")" "oracle-owed:*** FULL GATE CLASS:1:1"
+  chk "serial reseed-owed: fixpoint alone with gas1 == gas2 != seed" \
+    "$(sv "$SF" '      red stages: fixpoint' "$SS" '    full_fp                      DIFFER: seed=1 gas1=2 gas2=2')" "reseed-owed:*** FULL GATE CLASS:1:1"
+  chk "serial pr: a pre-stage check with its cause" \
+    "$(sv "$SF" '      red stages: before-parts[strict-forms rc=1]' "$SS")" "pr:*** FULL GATE CLASS:1:1"
+  chk "serial infra: a stage tool that could not run (rc=127)" \
+    "$(sv "$SF" '      red stages: e2e' "$SS" '    full_e2e                     FAIL e2e: rc=127')" "infra:*** FULL GATE CLASS:1:1"
+  chk "plant: the serial block before #2146 (no red stages line) could only read as infra" \
+    "$(sv "$SF" "$SS" '    NO per-stage log carries a failure line — the cause is in this script'"'"'s')" "infra:*** FULL GATE CLASS:1:1"
+  chk "serial reseed-owed: the RESEED OWED verdict" \
+    "$(sv '*** FULL GATE: RESEED OWED (sweeps RAN) ***' '    Every stage is green except FIXPOINT')" "reseed-owed:*** FULL GATE CLASS:1:1"
+  chk "serial pr: a refusal before any stage" "$(sv '*** FULL GATE: REFUSED — x ***')" "pr:*** FULL GATE CLASS:1:1"
+  sv '*** FULL GATE: GREEN — but the SWEEPS DID NOT RUN (sweeps STATUS=SKIPPED): the aarch64/' '    riscv64 x' '    landing x. ***' '    corpus enum:     y' > /dev/null
+  chk "serial green: the class line follows the whole three-line verdict" "$(sed -n 4p "$d/sv"):$(sed -n 5p "$d/sv")" "*** FULL GATE CLASS: green ***:    corpus enum:     y"
   T="$T0"
 
   green; echo "full part cover: zz a  b|c — d	e" >> "$d/r/a.log"; run > /dev/null
@@ -516,6 +553,7 @@ case "${1:-}" in
   --aggregate) aggregate "$(bash "$ROOT/scripts/full.sh" --parts)" "${2:?the directory of part logs}" "${3:-}" ;;
   --collect) collect "$(bash "$ROOT/scripts/full.sh" --parts)" "${2:?the download directory}" "${3:?the gate object}" "${4:?the parts directory}" "${5:?the gate log}" ;;
   --classify) classify "${2:-}" ;;
+  --with-class) with_class ;;
   --self-test) self_test ;;
   -h|--help|'') sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d'; [ -n "${1:-}" ] ;;
   *) echo "full parts: unknown argument '$1' (try --help)" >&2; exit 2 ;;

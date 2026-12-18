@@ -78,7 +78,9 @@ _full_gate_filter_self_test() {
 # counter counts only as its own word: the IR DIFF coverage line carries `dump-failed=1` and
 # `verify-failed=N`, which are reported, not gating, and matched an unanchored `failed=[1-9]` — so every
 # red gate listed full_ir_diff as failed whatever that stage's verdict was.
-_FULL_STAGE_FAIL_RE='^(  FAIL|FAIL|GATE: FAIL|DIFFER|Terminated)|WRONG=[1-9]|(^|[^-])failed=[1-9]|exited [1-9]'
+# A stage's own verdict line may sit at column 0 or under the two-space indent most stage scripts print
+# (#2146: fixture_expect.sh's `  GATE: FAIL — … unstated=2` went unnamed); deeper indents are nested output.
+_FULL_STAGE_FAIL_RE='^(  )?(FAIL|GATE: FAIL|DIFFER|Terminated)|WRONG=[1-9]|(^|[^-])failed=[1-9]|exited [1-9]'
 
 _full_stage_summary_self_test() {
   local line want got
@@ -95,8 +97,12 @@ hit|*** e2e: rows=3264 executed=3264 lost=0 assertions=4360 skipped=0 missing=0 
 hit|pilots: libraries=3 tests=11 programs=3 cases=6 failed=1
 miss|pilots: libraries=3 tests=11 programs=3 cases=6 failed=0
 hit|FAIL golden ig_agg: the built IR and every refusal equal the golden report
+hit|  GATE: FAIL — (a)=0 malformed=0 stale=0 unlisted=0 changed=0 orphan=0 unissued=0 table=0 unobserved=0 unstated=2; all must be 0 (see --list <name>)
+miss|  GATE: ok — every directive is met on every backend of this walk
+hit|  FAIL: Stage1 != Stage2 in the emitted GAS
+miss|    FAIL planted: a nested self-test line
 EOF
-  echo "ok   full gate self-test: the red-gate stage summary skips dump-failed=/verify-failed= counters (#1491)"
+  echo "ok   full gate self-test: the red-gate stage summary skips dump-failed=/verify-failed= counters (#1491) and names an indented GATE: FAIL (#2146)"
 }
 
 ## RESEED OWED (#2043). The most common red was FIXPOINT alone with `seed != Stage1` and `Stage1 ==
@@ -257,6 +263,10 @@ _full_part_marks_self_test() {
   ck "control: a stage that moved a ceiling is red and listed as moved" "$(printf '%s\n' "$out" | tail -1)" "red=s2 moved=s2 ran=s1,s2"
   out="$(drive x '' 'fail=0')"
   ck "control: no red, no cause" "$(printf '%s\n' "$out" | tail -1)" "red= moved= ran=s1,s2"
+  out="$(drive '' 'fail=1; full_pre_end spec-pin 0' '[ "$s" = s3 ] && { fail=1; full_moved s3; }')"
+  ck "plant: the serial run (no part) records its red stages and causes too (#2146)" "$(printf '%s\n' "$out" | tail -1)" "red=before-parts[spec-pin rc=0],s3 moved=s3 ran=s1,s2,s3"
+  out="$(drive '' '' '[ "$s" = s2 ] && fail=1')"
+  ck "plant: a serial red in the middle stage is named, the stages after it stay clean (#2146)" "$(printf '%s\n' "$out" | tail -1)" "red=s2 moved= ran=s1,s2,s3"
   [ "$rc" = 0 ] && echo "ok   full gate self-test: before-parts names its cause, moved stages and stage wall times are recorded ($n checks, #2071)"
   return "$rc"
 }
@@ -311,7 +321,7 @@ sweeps sweeps
 sweeps progen
 sweeps container-matrix'
 FULL_PART="${ALATYR_FULL_PART:-}"
-FULL_PART_RAN=""
+FULL_PART_RAN=""; FULL_PART_RED=""; FULL_PART_MOVED=""; FULL_PART_ANY=0; _fp_cur=""
 
 ## full_part_runs STAGE -> 0 when STAGE runs in this invocation (every stage when no part is chosen), and
 ## records that it ran. A stage the table does not name sets fail and does not run.
@@ -319,7 +329,11 @@ FULL_PART_RAN=""
 ## refusal is that part's verdict, `--- full part <p>: REFUSED … ---`, so the run keeps one `*** FULL GATE`
 ## line (the aggregate's) even when every part refuses (#1570 review N4).
 full_refused() { if [ -n "$FULL_PART" ]; then printf -- '--- full part %s: REFUSED' "$FULL_PART"; else printf '*** FULL GATE: REFUSED'; fi; }
-full_refused_end() { if [ -n "$FULL_PART" ]; then printf -- '---'; else printf '***'; fi; }
+## A serial refusal is a verdict, so its class line follows it (#2146), from the same verdict_class.
+full_refused_end() {
+  if [ -n "$FULL_PART" ]; then printf -- '---'
+  else printf '***\n*** FULL GATE CLASS: %s ***' "$(printf '*** FULL GATE: REFUSED ***\n' | bash "$ROOT/scripts/full_parts.sh" --classify)"; fi
+}
 
 full_part_runs() {
   local owner
@@ -331,7 +345,7 @@ full_part_runs() {
   if [ -n "$FULL_PART" ] && [ "$owner" != "$FULL_PART" ]; then full_clock ""; return 1; fi
   full_clock "$1"
   FULL_PART_RAN="${FULL_PART_RAN:+$FULL_PART_RAN,}$1"
-  [ -z "$FULL_PART" ] || full_part_mark "$1"
+  full_part_mark "$1"   # the serial verdict names its red stages too (#2146)
   return 0
 }
 
@@ -364,8 +378,9 @@ full_pre_end() {
 ## when every red stage is one (#2071). Call it only where the stage has proved that is its only red.
 full_moved() { FULL_PART_MOVED="${FULL_PART_MOVED:+$FULL_PART_MOVED,}$1"; }
 
-## full_part_mark [NEXT] -> in part mode, name the stage that just ended in FULL_PART_RED when it set
-## `fail`, then start NEXT clean. Only the verdicts read `fail`, so clearing it between stages changes
+## full_part_mark [NEXT] -> name the stage that just ended in FULL_PART_RED when it set `fail` (in part
+## mode and, since #2146, serially: the serial verdict prints the list for its class line), then start NEXT
+## clean. Only the verdicts read `fail`, so clearing it between stages changes
 ## nothing but the attribution; FULL_PART_ANY keeps the OR. A red before the first part stage (the
 ## pre-build stages) is named `before-parts`; FIXPOINT is a stage of its own part, `fixpoint` (#1873).
 ## Several stages print only a parenthetical on stdout, so without this a red part could not name its
@@ -1823,10 +1838,20 @@ fi
 
 [ -z "$FULL_PART" ] || full_part_verdict  # a part prints its own verdict and exits (#1568)
 full_clock ""   # the last stage's wall time (#2071)
+full_part_mark  # the last stage's red, if any; `fail` is again the OR of every stage's (#2146)
+fail="$FULL_PART_ANY"
 
+## THE SERIAL VERDICT'S CLASS (#2146). Every verdict is followed by exactly one `*** FULL GATE CLASS:
+## <class> ***` line, as the aggregate's is (scripts/full_parts.sh). The block is written whole, then
+## `full_parts.sh --with-class` inserts the line, from the `red stages:`/`moved stages:` lines this run
+## recorded, by the one verdict_class there. The group below is not a subshell, so `fail=3` holds.
+SERIAL_VERDICT="$LOGDIR/serial_verdict.txt"
 full_verdict="$(full_verdict_kind "$fail" "$full_reseed_owed")"
+{
 if [ "$full_verdict" = FAILURES ]; then
   echo "*** FULL GATE: FAILURES ***"
+  echo "      red stages: $FULL_PART_RED"
+  [ -z "$FULL_PART_MOVED" ] || echo "      moved stages: $FULL_PART_MOVED"
   [ "$full_reseed_owed" = 1 ] && echo "  (FIXPOINT also found the seed stale with Stage1 == Stage2: a reseed is owed too, once the rest is fixed)"
   full_failed_stages
 elif [ "$full_verdict" = RESEED-OWED ]; then
@@ -1875,4 +1900,11 @@ else
   echo "    container matrix: $cmx_cover"
   echo "    pilots:          ${pl_cover:-NO SUMMARY LINE}"
 fi
+} > "$SERIAL_VERDICT"
+if ! _sv_out="$(bash "$ROOT/scripts/full_parts.sh" --with-class < "$SERIAL_VERDICT")" ||
+   [ "$(printf '%s\n' "$_sv_out" | grep -c '^\*\*\* FULL GATE CLASS: ')" != 1 ]; then
+  ## the classifier itself broke: the verdict stands, and the class says the gate could not judge
+  _sv_out="$(head -n 1 "$SERIAL_VERDICT")"$'\n''*** FULL GATE CLASS: infra ***'$'\n'"$(tail -n +2 "$SERIAL_VERDICT")"
+fi
+printf '%s\n' "$_sv_out"
 exit "$fail"
