@@ -161,7 +161,18 @@
 #     a literal `0` lower bound), so it costs the corpus ceiling nothing.
 #   refused +0: test/reject_cf13_opposite_sign_range.al is refused at check and declares its refusal
 #     with `## expect: reject`, so it is refused-expected (#2072) and holds no ceiling.
-src=1548
+#
+# #2125 slice 2 (epic #1992): the x86 selector pushes the seventh and later arguments of a call (SysV,
+# FN-10, ABI appendix §2/§4.1), where it refused every call with more than six arguments. Measured on
+# omen against committed main `3d534f8e` (measured src=1548 lib=945 corpus=2225 refused=321) and with
+# this change's own Stage1 (`scripts/ir_census.sh --targets --jobs 10`, fd 96): src 1548 -> 1037,
+# corpus 2225 -> 2212; lib and refused do not move. On the base, 533 of the 740 src functions in
+# `selector` were refused at such a call; the head's `selector` is 229, so 22 of the 533 still meet
+# another refusal (among them an sret call with a stack argument, slice 3). corpus -13 is -15 over the
+# existing programs and +2 for test/ir_stack_args.al, whose `l9` and `lc` hold a float local on
+# purpose (the control's legacy callee and legacy caller). Rebased onto main `0eb59770`, whose #2061
+# measures corpus 2226 (+1): corpus 2226 -> 2213.
+src=1037
 lib=945
-corpus=2226
+corpus=2213
 refused=321
