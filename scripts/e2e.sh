@@ -10243,6 +10243,9 @@ check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__typ
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
+## #1992: an enum result of three to seven words crosses between IR-built and legacy functions in
+## legacy's register convention, on both sides of a call.
+check_ir_took ir_enum_wide_result mk_k mk_p mk_t mk_6 fwd_p ci main
 ## #1865: `bytes(x)[i]` and a runtime-indexed module-global word array (`check_ir_index`).
 check_ir_index
 check_ir_store_global

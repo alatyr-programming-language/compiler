@@ -636,11 +636,15 @@ sx_retreg := fn(k : usize) -> str {
   if k == 5 { return "%r10" }
   "%r11"
 }
-## The most words an aggregate result crosses in registers: two for an enum or a view (the convention
-## this selector has always taken), seven for a struct (IR-41, #1786: legacy `fn_returns_struct`; a struct
-## of eight words or more is legacy's sret, `sx_sret_res` / `sx_sret_ret`). `rs`/`rn` is the result's type span.
+## The most words an aggregate result crosses in registers, legacy x86_64's register set `sx_retreg`: seven
+## for a struct (IR-41, #1786: legacy `fn_returns_struct`; a struct of eight words or more is legacy's
+## sret, `sx_sret_res` / `sx_sret_ret`), seven for an enum (#1992: legacy `fn_returns_enum` returns the tag
+## in %rax and payload word `i` in `emit_retreg(i + 1)`, the words of the IR's enum layout in order; one of
+## eight words or more is legacy's enum sret, `fn_returns_enum_sret`, which this selector does not take),
+## and two for a view, its `{ptr, len}` pair. `rs`/`rn` is the result's type span.
 sx_agg_max_words := fn(x : SxX, rs : usize, rn : usize) -> usize {
   if rn != 0 and struct_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
+  if rn != 0 and enum_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
   2
 }
 ## The register that holds the address of an aggregate result's `w` words while they move: %rcx for
