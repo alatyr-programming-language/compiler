@@ -7447,10 +7447,10 @@ run p0_parser_if_deref_store 42
 run_wat p0_parser_if_deref_store 42
 run_a64 p0_parser_if_deref_store 42
 run_rv64 p0_parser_if_deref_store 42
-## P0 ABI: scalar in out write-back is by-place on AArch64/RV64, and the WASM backend
-## traps on this unsupported pointer/ABI shape rather than returning a misleading value.
+## P0 ABI: scalar in out write-back is by-place on every backend; wasm since #1712 (it trapped, 134,
+## while the legacy wasm emitter had no scalar place).
 run p0_inout_scalar_writeback 42
-run_wat p0_inout_scalar_writeback 134
+run_wat p0_inout_scalar_writeback 42
 run_a64 p0_inout_scalar_writeback 42
 run_rv64 p0_inout_scalar_writeback 42
 ## P0 ABI: a final side-effecting call in a void function must not disappear.
