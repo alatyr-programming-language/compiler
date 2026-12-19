@@ -1147,7 +1147,7 @@ binding_rhs_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usi
 ## declared first. Consulted when the §3 ancestor ranking has found nothing AND the name is declared in
 ## more than one module, i.e. on the path that used to guess, and when a binding nearer than the
 ## declaring ancestor shadows that declaration (`shadowing_binding_mod`, #1915).
-binding_callee_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> i64 {
+pub binding_callee_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> i64 {
   if nl == 0 { return 0 - 1 }
   cnt := rt::vec_len(deref(decls))
   bh := binding_head_span(decls, src, ns, nl, cs, cl)

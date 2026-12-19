@@ -1,3 +1,6 @@
+## e2e / #1740, Modules §4.1 — `lower::b::run` calls `h()` through the named function alias
+## `h := lower::a::a_helper` (`src/lower/b.al`); the alias is erased, so the call is `a_helper`'s: 42.
+## aarch64 and riscv64 trapped with 133 and wasm with 134 (`undefined/builtin callee h`) until #1740.
 app := Package(
   version = "0.1.0",
   source_dir = "src",
@@ -13,3 +16,4 @@ app := Package(
     ),
   ],
 )
+## expect: run 42
