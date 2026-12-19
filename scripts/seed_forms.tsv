@@ -19,6 +19,7 @@
 #
 # name	state	due	issue	sites
 #
-# live-rows: 2
+# live-rows: 3
 oneline_call_compound_if_in_while	tree	42	#1652	src/lower.al:fill_inferred_targs
 sibling_option_locals	tree	42	#1886	src/ir/build.al:ib_bx_ptr_field
+deref_call_struct_arg	tree	42	#1345	src/lower.al:mark_qualified_name

@@ -19612,6 +19612,13 @@ range_bound_is_unsigned := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
 ## no suffix → fixpoint byte-identical.
 
 ## Count NON-generic fn (kind 1) / syscall-fn (kind 4) decls named (ns,nl) in module (ms,ml).
+## Is `d` a member of the overload set named `ns`/`nl` in module `ms`/`ml` (a non-generic fn or extern
+## of that name declared in that module)? The one membership test `overload_set_count` and the
+## qualified-callee reachability mark (#1745) share.
+overload_member := fn(d : Decl, src : ptr(u8), ns : usize, nl : usize, ms : usize, ml : usize) -> bool {
+  (d.kind == 1 or d.kind == 4) and d.is_generic == false and lower_ctx::streq(src, d.name_start, d.name_len, ns, nl) and lower_ctx::streq(src, d.mod_start, d.mod_len, ms, ml)
+}
+
 pub overload_set_count := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, ms : usize, ml : usize) -> usize {
   cnt := rt::vec_len(deref(decls))
   mut c : usize = 0
@@ -19622,9 +19629,7 @@ pub overload_set_count := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl
     i := dni_at(cnt, j)
     if DNH == 0 or DNH_N != cnt or rt::rec_get(unchecked bitcast(ptr(mut u8), DNH), i) == th {
       d := deref(lower_ctx::decl_get(decls, i))
-      if (d.kind == 1 or d.kind == 4) and d.is_generic == false and lower_ctx::streq(src, d.name_start, d.name_len, ns, nl) and lower_ctx::streq(src, d.mod_start, d.mod_len, ms, ml) {
-        c += 1
-      }
+      if overload_member(d, src, ns, nl, ms, ml) { c += 1 }
     }
     j += 1
   }
@@ -33085,6 +33090,21 @@ mark_qualified_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), cs : 
   idx := callee_decl_idx_qual(decls, src, ts, tl, cs, hl, _mark_ms, _mark_ml)
   if idx < 0 { return false }
   rb_set(rb, usize(idx), 1)
+  ## #1745 — when the callee is overloaded, the member the call selects is decided by its argument
+  ## types at emit (`overload_resolve_idx`), which this walk cannot ask. Keep every member of the set
+  ## in the callee's module, as the bare-call `mark_name` over-approximation does; marking only the
+  ## first-ranked one left the selected member unemitted (`undefined m__pick__u8` at link).
+  cd := deref(lower_ctx::decl_get(decls, usize(idx)))
+  if overload_set_count(decls, src, cd.name_start, cd.name_len, cd.mod_start, cd.mod_len) >= 2 {
+    cnt := rt::vec_len(deref(decls))
+    mut k : usize = 0
+    while k < cnt {
+      ## seed-form `deref_call_struct_arg` (#1345): bind the `Decl` before passing it by value.
+      kd := deref(lower_ctx::decl_get(decls, k))
+      if overload_member(kd, src, cd.name_start, cd.name_len, cd.mod_start, cd.mod_len) { rb_set(rb, k, 1) }
+      k += 1
+    }
+  }
   true
 }
 ## Mark every kind-1 fn whose name is the literal `nm` reachable — for the `{}`-template `print`

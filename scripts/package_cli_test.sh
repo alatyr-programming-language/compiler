@@ -2708,6 +2708,9 @@ run_pkg_exit issue703_global_module_scope issue703-global-module-scope 42
 # both modules declare, and a module-path call into an overload set the IR refuses (legacy picks the member).
 run_pkg_exit issue1744_qualified_callee_ir issue1744-qualified-callee-ir 42
 run_pkg_exit issue1744_qualified_overload_ir issue1744-qualified-overload-ir 42
+# #1745: an overload set whose members are reached ONLY through module-path calls from another module
+# keeps every member (x86_64 emitted just the first-ranked one and failed at link on `m__pick__u8`).
+run_pkg_exit issue1745_qualified_overload_only issue1745-qualified-overload-only 42
 # #1772: bare calls to a name several modules declare, built through the shared IR on x86_64 as the
 # calling module binds them (own declaration, alias import, projection), beside decoys that would change
 # the answer, and a bare call into the module's own overload set that keeps the legacy emitter.
