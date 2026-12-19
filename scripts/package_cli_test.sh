@@ -2488,6 +2488,70 @@ fi
 # Tooling §4: build, run, test, and check all accept the same profile selectors.
 # `check` proves argument routing. `run` additionally proves the selected profile's
 # manifest flag reaches `build.*` before lowering.
+## #1975 — Tooling §4 (TOOL-10/13): `-o <path>` is an option of `build` (the artifact's complete path
+## and name: no affix, target_dir not consulted) and of `check` (accepted, no artifact); more than one
+## artifact under `-o` is a Config diagnostic. The parent refused every `build -o`/`check -o` as an
+## unrecognised flag. A trailing `-o` (after the file list) keeps that diagnostic: the spec gives the CLI
+## no argument order, so that form waits for it.
+run_build_out_path() {
+  local tmp rc run_rc
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/pkg/src" "$tmp/bare" "$tmp/chk"
+  printf 'main := fn() -> u64 { return 42 }\n' > "$tmp/bare/neg.al"
+  ( cd "$tmp/bare" && "$CC" build -o "$tmp/bare/exact.bin" neg.al ) >"$tmp/o1" 2>"$tmp/e1"; rc=$?
+  "$tmp/bare/exact.bin" >/dev/null 2>&1; run_rc=$?
+  if [ "$rc" = 0 ] && [ -x "$tmp/bare/exact.bin" ] && [ "$run_rc" = 42 ] && [ ! -e "$tmp/bare/target/debug/neg" ]; then
+    echo "ok   build_out_bare: build -o <path> <file.al> writes exactly <path> and nothing under target/"
+  else
+    echo "FAIL build_out_bare: rc=$rc run=$run_rc; stderr=$(cat "$tmp/e1")"; fail=1
+  fi
+  cat > "$tmp/pkg/package.al" <<'EOF'
+app := Package(source_dir = "src", target_dir = "out",
+  targets = [Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf,
+                    entry = "_start", output = "prog")])
+EOF
+  printf 'main := fn() -> u64 { return 42 }\n' > "$tmp/pkg/src/main.al"
+  ( cd "$tmp/pkg" && "$CC" build -o "$tmp/named" package.al ) >"$tmp/o2" 2>"$tmp/e2"; rc=$?
+  "$tmp/named" >/dev/null 2>&1; run_rc=$?
+  if [ "$rc" = 0 ] && [ -x "$tmp/named" ] && [ "$run_rc" = 42 ] && [ ! -e "$tmp/pkg/out/debug/prog" ]; then
+    echo "ok   build_out_manifest: build -o <path> package.al writes exactly <path>, target_dir not consulted"
+  else
+    echo "FAIL build_out_manifest: rc=$rc run=$run_rc; stderr=$(cat "$tmp/e2")"; fail=1
+  fi
+  ( cd "$ROOT/test/package/multi_target_layout" && "$CC" build -o "$tmp/many" --target all package.al ) >"$tmp/o3" 2>"$tmp/e3"; rc=$?
+  if [ "$rc" != 0 ] && [ ! -e "$tmp/many" ] && grep -qF 'alatyr: config: --target all cannot be combined with -o' "$tmp/e3"; then
+    echo "ok   build_out_target_all: build -o with --target all over two targets is a Config diagnostic"
+  else
+    echo "FAIL build_out_target_all: rc=$rc; stderr=$(cat "$tmp/e3")"; fail=1
+  fi
+  printf 'main := fn() -> u64 { return 42 }\n' > "$tmp/chk/c.al"
+  ( cd "$tmp/chk" && "$CC" check -o "$tmp/chk/none.bin" c.al ) >"$tmp/o4" 2>"$tmp/e4"; rc=$?
+  if [ "$rc" = 0 ] && [ ! -e "$tmp/chk/none.bin" ] && [ ! -e "$tmp/chk/target" ]; then
+    echo "ok   check_out: check -o <path> is accepted and writes nothing"
+  else
+    echo "FAIL check_out: rc=$rc; stderr=$(cat "$tmp/e4")"; fail=1
+  fi
+  ( cd "$tmp/chk" && "$CC" build c.al -o "$tmp/chk/late.bin" ) >"$tmp/o5" 2>"$tmp/e5"; rc=$?
+  if [ "$rc" != 0 ] && [ ! -e "$tmp/chk/late.bin" ] && grep -qF 'alatyr: config: unrecognised command or flag `-o`' "$tmp/e5"; then
+    echo "ok   build_out_trailing: a -o after the file list keeps the unrecognised-flag diagnostic"
+  else
+    echo "FAIL build_out_trailing: rc=$rc; stderr=$(cat "$tmp/e5")"; fail=1
+  fi
+  ( cd "$tmp/chk" && "$CC" run -o "$tmp/chk/r.bin" c.al ) >"$tmp/o6" 2>"$tmp/e6"; rc=$?
+  if [ "$rc" != 0 ] && [ ! -e "$tmp/chk/r.bin" ] && grep -qF 'alatyr: config: -o is supported only by `build` and `check`' "$tmp/e6"; then
+    echo "ok   run_out_refused: run -o is a Config diagnostic, not a silent ignore"
+  else
+    echo "FAIL run_out_refused: rc=$rc; stderr=$(cat "$tmp/e6")"; fail=1
+  fi
+  "$CC" build --help >"$tmp/o7" 2>&1
+  if grep -qE '^  -o <path> ' "$tmp/o7"; then
+    echo "ok   build_out_help: build --help lists -o"
+  else
+    echo "FAIL build_out_help: -o missing from build --help"; fail=1
+  fi
+  rm -rf "$tmp"
+}
+
 run_noarg_help
 run_help_version
 run_command_help
@@ -2515,6 +2579,7 @@ run_dep_cycle_diag
 run_dep_spelling_identity
 run_tool12_entry_resolution
 run_check_build_parity
+run_build_out_path
 run_test_entry_file tool7_entry_start "program with its own entry"
 run_test_entry_file tool7_entry_main_reached "a test reaches main"
 run_manifestless_cleanup
