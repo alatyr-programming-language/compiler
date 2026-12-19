@@ -632,10 +632,17 @@ sw_call := fn(in out sb : rt::StrBuf, x : SwX, ip : ptr(mut ir::IrInst)) -> bool
       ## at byte 8 of the unfolded pair, where the folded shape has only one word — so neither end of
       ## such a call is taken from the IR here (`ir::sig_pins_legacy`, #1576).
       if ir::sig_pins_legacy(x.decls, x.src, cd) { return false }
+      ## #1712: a held callee with a scalar place parameter is legacy, and takes the place's value.
+      if ir::place_held(x.decls, x.src, ir::sym_decl(x.p, ir::SymId(usize(ir::i_av(ip))))) { return false }
       n := ir::i_n(ip)
       mut j : usize = 0
       while j < n {
-        sw_get(sb, ir::pool_get(x.f, ir::i_pool(ip) + j))
+        av := ir::pool_get(x.f, ir::i_pool(ip) + j)
+        ## #1712: an argument `addr @g` of a module scalar names a wasm global, which has no memory
+        ## address to pass as a place (`sw_addr`), so such a call is declined.
+        gao : Option(usize) = sw_addr_of(x, av)
+        match gao { Some(s) => { return false }; None => {} }
+        sw_get(sb, av)
         j = j + 1
       }
       sw_put(sb, "    call $")
@@ -813,11 +820,13 @@ sw_fn := fn(in out sb : rt::StrBuf, x : SwX, d : Decl, in out a : rt::Arena) -> 
   ## emitter does not lay it out as the IR does (`ir::fn_folded_comp`, #1723).
   ## IR-39 (#1786): a struct with an array or aggregate field reached through a pointer or as a parameter
   ## is proved against x86_64's legacy layout only (`ir::fn_agg_field`).
-  ## #1962: a scalar `out` / `in out` parameter is the caller's address in the IR, while the legacy wasm
-  ## caller passes its value and has no scalar place to pass (#1692): such a function stays legacy here.
+  ## #1712: a scalar `out` / `in out` parameter is the caller's address in the IR, while the legacy wasm
+  ## caller passes its value (#1692). `wat_isel_plan` admits such a function only when every caller is
+  ## selected here (`ir::ap_set_place`), and `sw_call` refuses a call to one the plan holds, so both
+  ## ends of every such call come from one emitter.
   ## #2000: a BYTE-tier struct parameter received as the caller's §6.1 image: this emitter's legacy
   ## callers do not always pass that image (`ir::fn_byte_param`).
-  if ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_agg_field(x.f) or ir::fn_place_scalar(x.f) or ir::fn_byte_param(x.f) { return false }
+  if ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_agg_field(x.f) or ir::fn_byte_param(x.f) { return false }
   ## #1813: the builder builds a struct result of more than eight words; how legacy wasm returns one is
   ## not measured yet, so such a function, and every call to one (`sw_agg_res`), stays legacy here.
   if ir::fn_ret_words(x.f) > 8 { return false }
@@ -942,6 +951,7 @@ pub wat_isel_try := fn(decls : ptr(rt::Vec), di : usize, gt : ptr(mut ir::WBuf),
 ## first word, and its array copies are wrong: #1626). Each caller is tried with this selector and
 ## rewound. The tables come from `a`, which the program loop then allocates past.
 pub wat_isel_plan := fn(decls : ptr(rt::Vec), gt : ptr(mut ir::WBuf), in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena) {
+  ir::ap_set_place(true)
   if not ir::ap_plan_begin(decls, src, a) { return }
   mut first := true
   while ir::ap_round(first) {
