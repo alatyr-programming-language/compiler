@@ -1840,7 +1840,6 @@ wasm	test/issue1639_global_struct_place.al	run/134	#1692
 wasm	test/issue1654_generic_enum_field_return.al	run/134	#1654
 wasm	test/issue1684_out_u8_elem_last.al	run/134	#1692
 wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692
-wasm	test/issue1696_field_place_arg.al	run/134	#1692
 wasm	test/issue169_native_byte_abi_unsupported.al	run/134	#1191
 wasm	test/issue169_wasm_nested_return.al	run/134	#1191
 wasm	test/issue171_global_const_str.al	run/134	#1200

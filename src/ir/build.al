@@ -2575,7 +2575,7 @@ ib_by_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -
 ## Anything else answers None and the call is refused (`ECallArgMode`): a narrow field or element (the
 ## callee's whole-word store would overwrite its neighbours), a place through `deref(p)`, a register
 ## local. The legacy wasm callee takes the VALUE of a scalar place (#1692), so the function is marked
-## (`fn_place_scalar`) and wasm emits it with its legacy emitter, which passes the value too.
+## (`fn_place_scalar`); wasm selects it only when the plan admits both ends (`ir::ap_set_place`, #1712).
 ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr), want : IbKS) -> Option(VRegId) {
   mut r : Option(VRegId) = Option(VRegId).None
   match deref(ae) {

@@ -14690,6 +14690,13 @@ run issue2037_same_name_globals_two_modules 42
 run_a64 issue2037_same_name_globals_two_modules 42
 run_rv64 issue2037_same_name_globals_two_modules 42
 run_wat issue2037_same_name_globals_two_modules 42
+## #1712 / Functions §2.3 — `in out` / `out` scalar parameters write the caller's local, also when a
+## callee passes its own `in out` parameter on. NON-VACUOUS: wasm run/134 at the parent (the legacy
+## callee's trap at the write; 12 before #1694).
+run issue1712_inout_scalar_local_place 42
+run_a64 issue1712_inout_scalar_local_place 42
+run_rv64 issue1712_inout_scalar_local_place 42
+run_wat issue1712_inout_scalar_local_place 42
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.
