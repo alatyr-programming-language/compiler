@@ -5349,6 +5349,7 @@ scan_cli_inputs := fn(cmd : str, fi : usize, n : usize) {
       CLI_OUT_COUNT += 1
       if i + 1 < n {
         oa := arg_at(cmd, i + 1)
+        ## unchecked-ok: the argument's byte base, for the `str_at` view the build reads back.
         CLI_OUT_P = unchecked bitcast(usize, oa.ptr)
         CLI_OUT_N = oa.len
         i += 2
