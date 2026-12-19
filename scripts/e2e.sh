@@ -10248,6 +10248,9 @@ check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
 check_ir_took ir_enum_wide_result mk_k mk_p mk_t mk_6 fwd_p ci main
 ## #1865: `bytes(x)[i]` and a runtime-indexed module-global word array (`check_ir_index`).
 check_ir_index
+## #1992: an array global laid out one word per element is addressed from the shared IR on x86_64, its
+## cells written and read by IR-built and legacy functions alike.
+check_ir_took ir_global_word_array put get bump tab main
 check_ir_store_global
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at

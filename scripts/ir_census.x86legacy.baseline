@@ -188,7 +188,13 @@
 # functions refused at an aggregate call result or return. corpus -110 is -114 over the existing
 # programs and +4 for test/ir_enum_wide_result.al, whose `lk`, `lm`, `lw` hold a float local and whose
 # `mk_7` returns an eight-word enum (legacy's enum sret) on purpose.
-src=884
+#
+# Epic #1992, address op: the x86 selector takes `addr @G` of an array global laid out one word per
+# element (`global_word_array_cells`), as the aarch64 and riscv64 selectors already do. Measured by this
+# change's own full gate, stacked on the enum results above (fd 96): src 884 -> 846, corpus
+# 2101 -> 2091; lib and refused do not move. corpus -10 is -12 over the existing programs and +2 for
+# test/ir_global_word_array.al, whose `lput` and `lsum` hold a float local on purpose.
+src=846
 lib=945
 corpus=2206
 refused=321
