@@ -5977,10 +5977,12 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
 }
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
-## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar,
-## a fixed array of 8-byte kernel scalars (`ib_arr_of`) or — before it, epic #1992 — an aggregate child
-## IR-39's image rule proves (`ib_agg_child_why`), carries no layout attribute, and sits at byte
-## `8 * w`, `w` the words before it, in `lower_layout::field_byte_place` — the place x86_64's legacy
+## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar
+## (or a brand or alias over one, not a float: `ib_prefix_ks`), a fixed array of 8-byte kernel scalars
+## (`ib_arr_of`) or — before it, epic #1992 — an array of niche-folded `Option(ptr(T))`
+## (`ib_folded_arr_len`) or an aggregate child IR-39's image rule proves (`ib_agg_child_why`), carries no
+## layout attribute, and sits at byte `8 * w`, `w` the words before it, in
+## `lower_layout::field_byte_place` — the place x86_64's legacy
 ## emitter reads and writes (`ib_struct_image_why`). Such a field has that offset whatever the children
 ## after it turn out to be (Types §6.1: declaration order). A levered (`@packed`, BYTE-tier), `@align`
 ## or generic struct is refused. A narrow field is read at its own width at the start of its word, as
@@ -6004,7 +6006,7 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
           or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return Option(IbFld).None }
         fp := lower_layout::field_byte_place(bv.decls, bv.src, s, n, fd.ns, fd.nl, a)
         if not fp.addressable or fp.off != i64(8 * w) { return Option(IbFld).None }
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        ko : Option(IbKS) = ib_prefix_ks(bv.decls, bv.src, fd.ts, fd.tl)
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
           match ko {
             Some(k) => {
@@ -6029,9 +6031,19 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
               ## An aggregate child the image rule proves (a niche-folded `Option(ptr(T))`, an enum of
               ## scalar components, a word-image struct): its words, and the next field's `8 * w` check
               ## holds the count against `field_byte_place`.
+              ## Or an array of niche-folded `Option(ptr(T))`, one pointer word per element.
               None => {
-                co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, false, w)
-                match co { Some(cc) => { return Option(IbFld).None }; None => {} }
+                no : Option(u64) = ib_folded_arr_len(bp, a, fd.ts, fd.tl)
+                match no {
+                  Some(nn) => {
+                    if fd.wsize != usize(nn) { return Option(IbFld).None }
+                    w = w + usize(nn)
+                  }
+                  None => {
+                    co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, false, w)
+                    match co { Some(cc) => { return Option(IbFld).None }; None => {} }
+                  }
+                }
               }
             }
           }
@@ -6042,6 +6054,34 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
     }
   }
   Option(IbFld).None
+}
+## The kernel type of a field the word-prefix rule reads or steps over: a scalar name, or a brand or
+## alias over one (`ib_type_ks`; `rt::WTab := brand(usize)` is one word), but never a float, which
+## `ib_type_ks` would answer as a 64-bit integer word (`ib_type_is_float`).
+ib_prefix_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
+  if ib_type_is_float(decls, src, ts, tl) { return Option(IbKS).None }
+  ib_type_ks(decls, src, ts, tl)
+}
+## The `N` of an array FIELD `[Option(ptr(T)); N]` whose element is niche-folded to one pointer word
+## (Types §6.2, Memory §4.2) at a stride of 8 bytes, as `lower_layout` lays it out: `N` words.
+ib_folded_arr_len := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(u64) {
+  bv : IbB = deref(bp)
+  if tn == 0 { return Option(u64).None }
+  if lower_layout::array_type_has_array_element(bv.src, ts, tn) { return Option(u64).None }
+  es := lower_layout::arr_field_elem_span(bv.src, ts, tn)
+  if es.n == 0 { return Option(u64).None }
+  esp : IbSpan = ib_type_span_full(bv.src, es.s, es.n)
+  so : Option(IbSt) = ib_agg_named(bp, a, esp.s, esp.n)
+  match so {
+    Some(sub) => {
+      if not ib_st_is_enum(bp, sub) or not ib_st_is_folded(bp, sub) or sub.size != 8 { return Option(u64).None }
+    }
+    None => { return Option(u64).None }
+  }
+  if lower_layout::layout_elem_stride_bytes(bv.decls, bv.src, es.s, es.n, a) != 8 { return Option(u64).None }
+  no : Option(u64) = lower_layout::arr_type_lit_len(bv.src, ts, tn)
+  match no { Some(x) => { if x == 0 { return Option(u64).None } }; None => {} }
+  no
 }
 
 ## `T[i]` of a module-global fixed array whose cells the target's data emitter already lays out as a
