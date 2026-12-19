@@ -1232,6 +1232,7 @@ xb_follow_publish_ok() { # N M top publish publish-parent [K] -> 0 ok, 1 REFUSE
 ## provenance walk (PHASE 1b) asks it of every merge that carries the section; a merge without one is
 ## what it was before.
 FM_SECTION='Baselines-follow:'
+FM_COMPOSED='Baselines-composed:'   # #2164: one line per baseline line the member and the follow both move
 FM_FILES="$XB_BASELINE $FL_SRC $FL_TARGETS $FL_X86"
 fm_quote_lines() { # gate-log -> the lines a follow is computed from, verbatim, in log order
   LC_ALL=C grep -E '^xbackend diff: paths=|^xbackend x86fix: |^ir src ratchet: |^ir targets (gate|ratchet): |^x86 legacy (gate|ratchet): ' "$1" 2>/dev/null
@@ -1283,17 +1284,68 @@ fm_follow_texts() { # base lines-file dir
   done
   [ -z "$out" ] || printf '%s\n' "$out"
 }
+## A MEMBER THAT MOVES THE SAME BASELINE (#2164). Every #1992 PR moves the census baselines, so the
+## next member after a landing that grew a floor or lowered a ceiling usually changes a file its pending
+## follow moves too. Refusing that merge published the follow as a commit of its own and left the member
+## conflicting with it. The two moves compose as a hand rebase composes them: on each line the follow
+## moves, the member's delta lands on the follow's value, `member - base + follow` (the base the member's
+## merge base, which is the first parent's file: a first parent that changed the file since the merge
+## base still refuses, as there is then no one text to compose on), and every other line is the
+## member's. The merge's gate judges the composed number like any other. Refused only where a line is
+## not a plain number: a key on other than one `<key>=<decimal>` line at the base or in the member's
+## file, a base that is not the follow's A, or a negative result. The xbackend baseline composes the
+## same way (the member's paths=/rows= moved by the follow's relative figures).
+## The composed text of FILE from the member's copy, on stdout; one `Baselines-composed:` line per key
+## the member moved, appended to NOTES. 1 REFUSE (says why, on stdout).
+fm_compose_text() { # file base-rev member-rev lines-file notes-file
+  local f="$1" b="$2" p="$3" lines="$4" notes="$5" np nr fp fr bt pt t t2 k bv pv
+  bt="$(git show "$b:$f" 2>/dev/null)"; pt="$(git show "$p:$f" 2>/dev/null)"
+  if [ "$f" = "$XB_BASELINE" ]; then
+    read -r np nr fp fr <<< "$(xb_follow_coverage "$(xb_follow_gate_line "$lines")")"
+    t="$(xb_follow_baseline_text "$pt" "$((np + fp))" "$((nr + fr))")" && xb_follow_baseline_text "$bt" 0 0 >/dev/null ||
+      { echo "  REFUSE: $f at the base or in the member is not one paths= and one rows= line, decimal; the moves do not compose"; return 1; }
+    for k in paths rows; do
+      bv="$(printf '%s\n' "$bt" | sed -n "s/^$k=//p")"; pv="$(printf '%s\n' "$pt" | sed -n "s/^$k=//p")"
+      [ "$bv" = "$pv" ] && continue
+      if [ "$k" = paths ]; then t2=$((np + fp)); else t2=$((nr + fr)); fi
+      printf '%s %s %s: the member moves %s -> %s and the follow %s -> %s, so %s (#2164)\n' \
+        "$FM_COMPOSED" "$f" "$k" "$bv" "$pv" "$bv" "$((bv + t2))" "$((pv + t2))" >> "$notes"
+    done
+    printf '%s\n' "$t"; return 0
+  fi
+  FC_ROWS="$(fl_follow_grew "$lines" | awk -v f="$f" '$1 == f')" FC_BASE="$bt" awk -v f="$f" -v notes="$notes" -v c="$FM_COMPOSED" '
+    BEGIN { n = split(ENVIRON["FC_ROWS"], g, "\n")
+            for (i = 1; i <= n; i++) if (split(g[i], x, " ") == 4) { a[x[2]] = x[3]; b[x[2]] = x[4] }
+            m = split(ENVIRON["FC_BASE"], bl, "\n")
+            for (i = 1; i <= m; i++) { k = bl[i]; if (k ~ /^#/ || index(k, "=") == 0) continue
+              sub(/=.*/, "", k); if (!(k in a)) continue; bs[k]++; bv[k] = substr(bl[i], length(k) + 2) } }
+    { k = $0; sub(/=.*/, "", k) }
+    /^#/ || index($0, "=") == 0 || !(k in a) { out[++o] = $0; next }
+    { seen[k]++; mv[k] = substr($0, length(k) + 2); ko[++o] = k }
+    END { for (k in a) {
+            if (seen[k] != 1 || bs[k] != 1) { bad = bad " " k " is on " (seen[k] + 0) " line(s) of the member'"'"'s file and " (bs[k] + 0) " of the base'"'"'s, not one each;"; continue }
+            if (mv[k] !~ /^[0-9]+$/ || bv[k] !~ /^[0-9]+$/) { bad = bad " " k "=" mv[k] " (the member) or " k "=" bv[k] " (the base) is not a plain number;"; continue }
+            if (bv[k] != a[k]) { bad = bad " the base holds " k "=" bv[k] " where the gate measured against " a[k] ";"; continue }
+            r[k] = mv[k] - bv[k] + b[k]
+            if (r[k] < 0) bad = bad " " k " composes to " r[k] ";" }
+          if (bad != "") { print "  REFUSE: " f ": the member'"'"'s move and its follow'"'"'s do not compose:" bad; exit 1 }
+          for (i = 1; i <= o; i++) print ((i in ko) ? ko[i] "=" r[ko[i]] : out[i])
+          for (k in a) if (mv[k] != bv[k])
+            printf "%s %s %s: the member moves %s -> %s and the follow %s -> %s, so %d (#2164)\n", c, f, k, bv[k], mv[k], a[k], b[k], r[k] >> notes }' <<< "$pt"
+}
 ## Does merge M carry exactly the follow its section names? 0 yes; 3 it has no section (nothing to
 ## check); 1 REFUSE, with the reasons. M has two parents, the first is the section's gated object or a
 ## main that moved past it (#2074: then an xbackend move needs the gated object's own line there); the
 ## quoted lines read as a follow (fm_follow_texts: the xbackend line and its x86fix rows, the held
-## lines, A against the floor) that moves something; the member changed no file the follow moves (each
-## is the same at the merge base and the second parent); each moved file is its first parent's moved by
+## lines, A against the floor) that moves something; a file the follow moves and the member changed is
+## the member's composed with the follow (fm_compose_text, #2164), the first parent's file the merge
+## base's, and the message names each composed line (`Baselines-composed:`); each other moved file is
+## its first parent's moved by
 ## exactly those lines (a floors file also passes fl_shape_ok); every other baseline file is the first
 ## parent's byte for byte, or (#2143) one the member changed and the first parent did not since the
 ## merge base, which M holds exactly as the member does.
 follow_merge_ok() { # merge
-  local m="$1" sec rc sha p1 p2 mb lines moved f fail=0 tmp dir
+  local m="$1" sec rc sha p1 p2 mb lines moved f fail=0 tmp dir text notes
   sec="$(fm_section "$(git log -1 --format=%B "$m" 2>/dev/null)")"; rc=$?
   [ "$rc" = 3 ] && return 3
   [ "$rc" = 0 ] || { printf '%s\n' "$sec"; return 1; }
@@ -1316,15 +1368,22 @@ follow_merge_ok() { # merge
     return 1
   fi
   mb="$(git merge-base "$p1" "$p2" 2>/dev/null)" || { rm -rf "$tmp" "$dir"; echo "  REFUSE: $m's parents have no merge base"; return 1; }
+  notes="$tmp.notes"; : > "$notes"
   for f in $FM_FILES; do
     if [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" != "$(git rev-parse -q --verify "$p2:$f" 2>/dev/null)" ]; then
-      ## #2143: the member changed F. A file the follow moves too is a collision never composed by
-      ## guess; a disjoint one rides beside the follow when M holds exactly the member's F and nothing
-      ## after the merge base changed F on the first-parent side (no three-way result to vouch for).
-      if printf '%s\n' "$moved" | grep -qxF "$f"; then
-        echo "  REFUSE: the member merged by $m changes $f, which its follow moves too; a follow does not ride on that merge"; fail=1
-      elif [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" != "$(git rev-parse -q --verify "$p1:$f" 2>/dev/null)" ]; then
+      ## #2143: the member changed F. A disjoint one rides beside the follow when M holds exactly the
+      ## member's F and nothing after the merge base changed F on the first-parent side (no three-way
+      ## result to vouch for). #2164: a file the follow moves too rides on the same terms, composed:
+      ## M holds the member's F with the follow's move composed on each line it moves (fm_compose_text).
+      if [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" != "$(git rev-parse -q --verify "$p1:$f" 2>/dev/null)" ]; then
         echo "  REFUSE: the member merged by $m changes $f, and so does its first parent since their merge base; a follow does not ride on that merge"; fail=1
+      elif printf '%s\n' "$moved" | grep -qxF "$f"; then
+        text="$(fm_compose_text "$f" "$mb" "$p2" "$tmp" "$notes")" || { printf '%s\n' "$text"; fail=1; continue; }
+        [ "$(printf '%s\n' "$text" | git hash-object --stdin)" = "$(git rev-parse "$m:$f" 2>/dev/null)" ] &&
+          [ "$(git ls-tree "$p2" -- "$f" | cut -d' ' -f1)" = "$(git ls-tree "$m" -- "$f" | cut -d' ' -f1)" ] ||
+          { echo "  REFUSE: $f in $m is not the member's $f with the follow's move composed on each line it moves (#2164)"; fail=1; continue; }
+        [ "$f" = "$XB_BASELINE" ] ||
+          fl_shape_ok "$f" "$f in $m" "$(git show "$p2:$f" 2>/dev/null)" "$(git show "$m:$f" 2>/dev/null)" || fail=1
       elif [ "$(git ls-tree "$p2" -- "$f")" != "$(git ls-tree "$m" -- "$f")" ]; then
         echo "  REFUSE: $f in $m is not the member's $f that $m merges"; fail=1
       fi
@@ -1341,7 +1400,11 @@ follow_merge_ok() { # merge
         { echo "  REFUSE: $m changes $f, which its follow does not move"; fail=1; }
     fi
   done
-  rm -rf "$tmp" "$dir"
+  ## #2164: the message says each composed line, exactly the ones the tree holds composed.
+  [ "$(sort "$notes" 2>/dev/null)" = "$(git log -1 --format=%B "$m" | grep "^$FM_COMPOSED " | sort)" ] ||
+    { echo "  REFUSE: the '$FM_COMPOSED' lines of $m are not the member's moves its follow was composed with:"
+      sed 's/^/    want: /' "$notes"; fail=1; }
+  rm -rf "$tmp" "$dir" "$notes"
   return "$fail"
 }
 ## The lines of a follow recorded on GATED that still apply on ON, a main at or past it (#2074). All of
@@ -1383,7 +1446,7 @@ fm_lines_on() { # gated on lines-file
 ## `follow-merge: none` when the lines move nothing (on a moved main: nothing is left to move); exits 1
 ## with the reasons on anything it refuses.
 fm_follow_merge() { # merge gate-lines gated PR...
-  local m="$1" log="$2" gated="$3" p1 lf rc moved dir idx f mode blob tree c prs np nr fp fr nfl; shift 3
+  local m="$1" log="$2" gated="$3" p1 p2 mb lf rc moved dir idx f mode blob tree c prs np nr fp fr nfl text notes; shift 3
   [ "$(git rev-list --parents -n 1 "$m" 2>/dev/null | wc -w | tr -d ' ')" = 3 ] ||
     { echo "  REFUSE: $m is not a two-parent merge"; return 1; }
   p1="$(git rev-parse "$m^1")"
@@ -1398,23 +1461,34 @@ fm_follow_merge() { # merge gate-lines gated PR...
   dir="$(git rev-parse --absolute-git-dir)/fm-follow-texts.$$"; rm -rf "$dir"
   moved="$(fm_follow_texts "$p1" "$log" "$dir")" || { rm -rf "$dir" "$lf"; printf '%s\n' "$moved"; return 1; }
   [ -n "$moved" ] || { rm -rf "$dir" "$lf"; echo "follow-merge: none"; return 0; }
+  ## #2164: a file the member moves too is the member's with the follow's move composed on it, when the
+  ## first parent did not change it since the merge base (else follow_merge_ok refuses, below).
+  p2="$(git rev-parse "$m^2")"; mb="$(git merge-base "$p1" "$p2" 2>/dev/null)"; notes="$dir.notes"; : > "$notes"
+  for f in $moved; do
+    [ -n "$mb" ] && [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" != "$(git rev-parse -q --verify "$p2:$f" 2>/dev/null)" ] &&
+      [ "$(git rev-parse -q --verify "$mb:$f" 2>/dev/null)" = "$(git rev-parse -q --verify "$p1:$f" 2>/dev/null)" ] || continue
+    text="$(fm_compose_text "$f" "$mb" "$p2" "$log" "$notes")" || { rm -rf "$dir" "$lf" "$notes"; printf '%s\n' "$text"; return 1; }
+    printf '%s\n' "$text" > "$dir/$f" || { rm -rf "$dir" "$lf" "$notes"; echo "  REFUSE: could not write $dir/$f"; return 1; }
+  done
   idx="$(git rev-parse --absolute-git-dir)/fm-follow-index.$$"
-  GIT_INDEX_FILE="$idx" git read-tree "$m" || { rm -rf "$idx" "$dir" "$lf"; echo "  REFUSE: could not read $m"; return 1; }
+  GIT_INDEX_FILE="$idx" git read-tree "$m" || { rm -rf "$idx" "$dir" "$lf" "$notes"; echo "  REFUSE: could not read $m"; return 1; }
   for f in $moved; do
     mode="$(git ls-tree "$m" -- "$f" | cut -d' ' -f1)"
     [ -n "$mode" ] && blob="$(git hash-object -w "$dir/$f")" &&
       GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$mode,$blob,$f" ||
-      { rm -rf "$idx" "$dir" "$lf"; echo "  REFUSE: could not stage $f"; return 1; }
+      { rm -rf "$idx" "$dir" "$lf" "$notes"; echo "  REFUSE: could not stage $f"; return 1; }
   done
   rm -rf "$dir"
-  tree="$(GIT_INDEX_FILE="$idx" git write-tree)" || { rm -f "$idx" "$lf"; echo "  REFUSE: could not write the tree"; return 1; }
+  tree="$(GIT_INDEX_FILE="$idx" git write-tree)" || { rm -f "$idx" "$lf" "$notes"; echo "  REFUSE: could not write the tree"; return 1; }
   rm -f "$idx"
   prs="$(printf '#%s, ' "$@" | sed 's/, $//')"
   c="$( { git log -1 --format=%B "$m" | awk '{ l[NR] = $0 } END { n = NR; while (n > 0 && l[n] == "") n--; for (i = 1; i <= n; i++) print l[i] }'
           printf '\n%s %s (the landing of %s, #2074)\n' "$FM_SECTION" "$(git rev-parse "$gated^{commit}")" "$prs"
           fm_quote_lines "$log" | sed 's/^/  /'
+          [ ! -s "$notes" ] || { printf '\n'; sort "$notes"; }
         } | git commit-tree "$tree" -p "$(git rev-parse "$m^1")" -p "$(git rev-parse "$m^2")")" ||
-    { rm -f "$lf"; echo "  REFUSE: git commit-tree failed"; return 1; }
+    { rm -f "$lf" "$notes"; echo "  REFUSE: git commit-tree failed"; return 1; }
+  rm -f "$notes"
   follow_merge_ok "$c" || { rm -f "$lf"; return 1; }
   read -r np nr fp fr <<< "$(xb_follow_coverage "$(xb_follow_gate_line "$log")")"
   nfl="$(fl_follow_grew "$log" | grep -c .)"; rm -f "$lf"
@@ -1495,7 +1569,7 @@ land_defer_follow() { # dir gated follow-commit lines-file PR... -> 0 recorded; 
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=265  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143
+LAND_SELFTEST_EXPECTED=274  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2326,7 +2400,13 @@ Not a bullet.
   fm="$(git log -1 --format=%B "$fmc" | sed "s/src\\/ GREW its builder coverage 4022 -> 4030/src\\/ GREW its builder coverage 4022 -> 4031/" |
         git commit-tree "$fmc^{tree}" -p "$xtop" -p "$fp2")"
   follow_merge_ok "$fm" >/dev/null; [ $? = 1 ]; _ck $? follow-merge-check-took-a-quoted-line-the-tree-does-not-hold
-  fm_follow_merge "$fm0f" "$st/fg-src" "$xtop" 9 >/dev/null; [ $? = 1 ]; _ck $? follow-merge-rode-on-a-member-that-moves-a-floor
+  # #2164: a member that changed the floor file the follow moves (an ack of its own) composes: the
+  # member's file, the follow's src on it, and no composed line, as the member moved no number.
+  fmo="$(fm_follow_merge "$fm0f" "$st/fg-src" "$xtop" 9)"
+  fm="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+1$/\1/p')"
+  [ -n "$fm" ] && follow_merge_ok "$fm" >/dev/null && git show "$fm:$FL_SRC" | grep -qx 'src=4030' &&
+    git show "$fm:$FL_SRC" | grep -qx '## src-coverage-ok: #1 — planted' && ! git log -1 --format=%B "$fm" | grep -q "^$FM_COMPOSED"
+  _ck $? "follow-merge-did-not-compose-on-a-member-that-changed-the-floor-file($fmo)"
   # #2143: a member moving a DISJOINT baseline (the x86-legacy ceiling) carries the src floor follow beside
   # it; the merge holds both, and no follow is left to a first-parent commit of its own.
   local fp2x fm0x fmxc mvc
@@ -2348,7 +2428,54 @@ Not a bullet.
   follow_merge_ok "$fm" >/dev/null; [ $? = 1 ]; _ck $? follow-merge-check-took-a-merge-that-dropped-the-follow-floor
   fm="$(fmt "$fm0f" "$FL_SRC" "$(git show "$fmxc:$FL_SRC")" "$xtop" "$fp2f")"
   fm="$(git log -1 --format=%B "$fmxc" | git commit-tree "$fm^{tree}" -p "$xtop" -p "$fp2f")"
-  follow_merge_ok "$fm" 2>&1 | grep -q "which its follow moves too"; _ck $? follow-merge-check-took-a-follow-on-a-member-moving-the-same-floor
+  follow_merge_ok "$fm" 2>&1 | grep -q "composed on each line it moves"; _ck $? follow-merge-check-took-a-merge-that-dropped-the-member-change-to-a-followed-file
+  # #2164: the member moves the same line (src 4022 -> 4025) the follow moves (4022 -> 4030): one merge
+  # carries both, src = 4025 - 4022 + 4030 = 4033, the message says so, and no follow commit is made.
+  local fp2s fm0s fmsc fmsm cl
+  fp2s="$(fmt "$fp2" "$FL_SRC" "$(git show "$xtop:$FL_SRC" | sed 's/^src=4022$/src=4025/')" "$fp2" "$fp2")"
+  fp2s="$(git commit-tree "$fp2s^{tree}" -p "$xtop" -m 'feat: planted member moving the src floor' -m body)"
+  fm0s="$(git commit-tree "$fp2s^{tree}" -p "$xtop" -p "$fp2s" -m 'merge #9: planted' -m 'Refs #2164')"
+  cl="$FM_COMPOSED $FL_SRC src: the member moves 4022 -> 4025 and the follow 4022 -> 4030, so 4033 (#2164)"
+  fmo="$(fm_follow_merge "$fm0s" "$st/fg-src" "$xtop" 9)"
+  fmsc="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+1$/\1/p')"
+  [ -n "$fmsc" ] && follow_merge_ok "$fmsc" >/dev/null && [ "$(git rev-parse "$fmsc^1") $(git rev-parse "$fmsc^2")" = "$xtop $fp2s" ] &&
+    [ "$(git show "$fmsc:$FL_SRC" | tr '\n' ' ')" = "${fsrc/src=4030/src=4033}" ] && git log -1 --format=%B "$fmsc" | grep -qxF "$cl" &&
+    git log -1 --format=%B "$fmsc" | grep -qxF "  $gs" && [ "$(git rev-list --first-parent "$xtop..$fmsc" | wc -l | tr -d ' ')" = 1 ]
+  _ck $? "follow-merge-did-not-compose-a-member-moving-the-same-floor-line($fmo)"
+  for fw in 4030 4025 4034; do   # the follow alone, the member alone, one unit off: each refused
+    fm="$(fmt "$fmsc" "$FL_SRC" "$(git show "$fmsc:$FL_SRC" | sed "s/^src=4033\$/src=$fw/")" "$xtop" "$fp2s")"
+    fm="$(git log -1 --format=%B "$fmsc" | git commit-tree "$fm^{tree}" -p "$xtop" -p "$fp2s")"
+    follow_merge_ok "$fm" 2>&1 | grep -q "composed on each line it moves"; _ck $? "follow-merge-check-took-a-wrong-composition-src=$fw"
+  done
+  fm="$(git log -1 --format=%B "$fmsc" | grep -v "^$FM_COMPOSED" | git commit-tree "$fmsc^{tree}" -p "$xtop" -p "$fp2s")"
+  follow_merge_ok "$fm" 2>&1 | grep -q "lines of .* are not the member's moves"; _ck $? follow-merge-check-took-a-composed-line-the-message-does-not-say
+  fm="$(git log -1 --format=%B "$fmsc" | sed 's/so 4033 (#2164)$/so 4034 (#2164)/' | git commit-tree "$fmsc^{tree}" -p "$xtop" -p "$fp2s")"
+  follow_merge_ok "$fm" >/dev/null; [ $? = 1 ]; _ck $? follow-merge-check-took-a-composed-line-with-a-wrong-number
+  # A line that is not a plain number does not compose: refused, nothing made.
+  fmsm="$(fmt "$fp2" "$FL_SRC" "$(git show "$xtop:$FL_SRC" | sed 's/^src=4022$/src=4025 + 1/')" "$fp2" "$fp2")"
+  fmsm="$(git commit-tree "$fmsm^{tree}" -p "$xtop" -m 'feat: planted member, a src line that is no number' -m body)"
+  fmsm="$(git commit-tree "$fmsm^{tree}" -p "$xtop" -p "$fmsm" -m 'merge #9: planted' -m body)"
+  fmo="$(fm_follow_merge "$fmsm" "$st/fg-src" "$xtop" 9)"; [ $? = 1 ] && case "$fmo" in *'is not a plain number'*) true ;; *) false ;; esac
+  _ck $? "follow-merge-composed-a-line-that-is-not-a-plain-number($fmo)"
+  # A ceiling composes the same way, downwards: member src 1772 -> 1760, follow 1772 -> 1700, so 1688.
+  fmsm="$(fmt "$fp2" "$FL_X86" "$(git show "$xtop:$FL_X86" | sed 's/^src=1772$/src=1760/')" "$fp2" "$fp2")"
+  fmsm="$(git commit-tree "$fmsm^{tree}" -p "$xtop" -m 'feat: planted member lowering the src ceiling' -m body)"
+  fmsm="$(git commit-tree "$fmsm^{tree}" -p "$xtop" -p "$fmsm" -m 'merge #9: planted' -m body)"
+  fmo="$(fm_follow_merge "$fmsm" "$st/fx-src" "$xtop" 9)"
+  fm="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+0 rows+0 floors+1$/\1/p')"
+  [ -n "$fm" ] && follow_merge_ok "$fm" >/dev/null && [ "$(git show "$fm:$FL_X86" | tr '\n' ' ')" = "${fx9/src=1700/src=1688}" ] &&
+    git log -1 --format=%B "$fm" | grep -qxF "$FM_COMPOSED $FL_X86 src: the member moves 1772 -> 1760 and the follow 1772 -> 1700, so 1688 (#2164)"
+  _ck $? "follow-merge-did-not-compose-a-member-lowering-the-same-ceiling($fmo)"
+  # The xbackend line: the member's paths 906 -> 907, the follow's +2, so 909; rows only the follow's.
+  fmsm="$(fmt "$fp2" "$XB_BASELINE" "$(git show "$xtop:$XB_BASELINE" | sed 's/^paths=906$/paths=907/')" "$fp2" "$fp2")"
+  fmsm="$(git commit-tree "$fmsm^{tree}" -p "$xtop" -m 'feat: planted member moving the xbackend line' -m body)"
+  fmsm="$(git commit-tree "$fmsm^{tree}" -p "$xtop" -p "$fmsm" -m 'merge #9: planted' -m body)"
+  fmo="$(fm_follow_merge "$fmsm" "$st/fg-both" "$xtop" 9)"
+  fm="$(printf '%s\n' "$fmo" | sed -n 's/^follow-merge: commit \([0-9a-f]\{40\}\) paths+2 rows+6 floors+3$/\1/p')"
+  [ -n "$fm" ] && follow_merge_ok "$fm" >/dev/null && [ "$(git show "$fm:$XB_BASELINE" | head -n 2 | tr '\n' ' ')" = 'paths=909 rows=2493 ' ] &&
+    [ "$(git log -1 --format=%B "$fm" | grep -c "^$FM_COMPOSED")" = 1 ] &&
+    git log -1 --format=%B "$fm" | grep -qxF "$FM_COMPOSED $XB_BASELINE paths: the member moves 906 -> 907 and the follow 906 -> 908, so 909 (#2164)"
+  _ck $? "follow-merge-did-not-compose-a-member-moving-the-xbackend-line($fmo)"
   mvc="$(fmt "$xtop" "$FL_X86" "$(git show "$xtop:$FL_X86" | sed 's/^corpus=2278$/corpus=2277/')")"
   mvc="$(git commit-tree "$mvc^{tree}" -p "$xtop" -m 'chore: planted later ceiling' -m body)"
   fm="$(git log -1 --format=%B "$fmxc" | git commit-tree "$fmxc^{tree}" -p "$mvc" -p "$fp2x")"
