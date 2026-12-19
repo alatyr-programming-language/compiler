@@ -10248,9 +10248,10 @@ check_ir_index
 ## #1992: an array global laid out one word per element is addressed from the shared IR on x86_64, its
 ## cells written and read by IR-built and legacy functions alike.
 check_ir_took ir_global_word_array put get bump tab main
-## #1992: a scalar field read through a pointer past aggregate children IR-39's image rule proves (a
-## niche-folded `Option(ptr)`, an enum of scalar components, a word-image struct) is IR-built on x86_64.
-check_ir_took ir_field_ptr_agg_prefix rd re rw
+## #1992: a scalar field read through a pointer past children the word-prefix rule proves (a niche-folded
+## `Option(ptr)` and an array of them, an enum of scalar components, a word-image struct, a brand over a
+## word) is IR-built on x86_64.
+check_ir_took ir_field_ptr_agg_prefix rd re rw rt rv
 check_ir_store_global
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
