@@ -801,7 +801,10 @@ IR signature onto registers or wasm params:
   the register set is the legacy one, `rax, rdx, rcx, r8, r9, r10, r11`: `sx_agg_ret` / `sx_agg_res`
   move one to seven words of a struct result, and from eight words on take the sret convention below,
   where legacy x86_64 returns through the hidden `%rdi` pointer while aarch64 and riscv64 still return
-  eight words in registers; an enum result keeps its two-word ceiling there;
+  eight words in registers. An enum result takes the same seven registers on x86_64 (#1992: legacy
+  `fn_returns_enum` returns the tag in `%rax` and the payload words in `%rdx`, `%rcx`, … in order,
+  the IR's enum words); one of eight words or more is legacy's enum sret
+  (`fn_returns_enum_sret`), which `sx_agg_max_words` keeps declining;
 - a struct result **wider than eight words** (#1813) is built like any other: the IR result is the
   address of its words, `ret_words` their count, and the call's result lands in a caller frame object.
   The hidden pointer is the selector's, never an IR parameter, because the targets disagree on where
