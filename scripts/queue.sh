@@ -81,6 +81,16 @@
 #   when main moves past its base or a member leaves the queue. What the queue cannot finish (a refused
 #   prepare or commit, a promotion gate not green, a solo PR) goes to the integrator: `queue` off,
 #   `reseed-owed` on.
+#   A promotion is not started while another queued PR can land without it (#2167): a prepare and its
+#   gate take hours, and nothing can land in parallel, because the promotion is valid only on the exact
+#   base it was prepared on. When a RESEED OWED verdict arrives and another PR is queued (a later member
+#   of the round, or any PR GitHub lists with `queue`, enqueued during the gate too) that is not itself
+#   waiting on a promotion, the RESEED OWED members WAIT: the object, its base and its gate are recorded
+#   (target/queue/reseed-wait/), they stay queued, and the others go first, in the same pass and later
+#   ones (waiting members are screened last). Once nothing else landable is queued, the promotion
+#   starts: on the recorded object when main is still its base (that gate still holds), else they are
+#   composed onto the new main and gated again first. A wait lasts at most ALATYR_QUEUE_RESEED_WAIT
+#   (2 h) from the member's first wait at its head; past it, the promotion starts whatever is queued.
 #   Red: the set is bisected — its first half is gated alone, recursively — so a red PR is isolated
 #   and marked `queue-failed` with its log tail, while the PRs that are green land. Every refusal and
 #   `queue-failed` relabel also writes one `#N refused at <stage> on <sha8>: <reason>` line to queue.log
@@ -150,6 +160,8 @@
 #                            publishes it as a follow commit (#2074)
 #   ALATYR_QUEUE_PROMOTION_HOLD=7200  seconds an unaccepted promotion is held before it is dropped and
 #                            its members leave the queue labelled reseed-owed (#2103)
+#   ALATYR_QUEUE_RESEED_WAIT=7200  seconds a RESEED OWED member waits for other landable PRs before
+#                            its promotion starts whatever is queued (#2167)
 set -u
 
 SELF="$0"
@@ -389,7 +401,9 @@ queue_promotion_fill() { # dir old new gated members-text prs-text
 ## A red set of n>1 is narrowed to its first floor(n/2); the rest wait behind it in the same pass, so
 ## a red PR in [a r c] costs five gates: [a r c] red, [a] green and lands, [r c] red, [r] red and
 ## fails, [c] green and lands. A RESEED OWED set is not narrowed: it is green but for the seed, so the
-## whole set is promoted and held, and the pass ends (the hold is first in line, queue_promotion_tend).
+## whole set is promoted and held, and the pass ends (the hold is first in line, queue_promotion_tend)
+## — unless queue_reseed_waits finds another landable PR queued (#2167): then queue_reseed_defer records
+## the set as waiting and the rest is gated in its place.
 queue_drive() { # PR...
   local set=("$@") rest=() h
   while [ "${#set[@]}" -gt 0 ]; do
@@ -397,7 +411,13 @@ queue_drive() { # PR...
     case $? in
       0) queue_land "${set[@]}" || return 0
          set=(${rest[@]+"${rest[@]}"}); rest=() ;;
-      3) queue_promote "${set[@]}"; return 0 ;;
+      ## #2167: while another landable PR is queued, the set waits and the others go on first.
+      3) if queue_reseed_waits ${rest[@]+"${rest[@]}"} -- "${set[@]}"; then
+           queue_reseed_defer "$BUILT_BASE" "${set[@]}"
+           set=(${rest[@]+"${rest[@]}"}); rest=()
+         else
+           queue_promote "${set[@]}"; return 0
+         fi ;;
       1) if [ "${#set[@]}" = 1 ]; then
            queue_fail "${set[0]}"
            set=(${rest[@]+"${rest[@]}"}); rest=()
@@ -542,6 +562,8 @@ queue_push_workflow_refused() { # push-stderr -> 0 yes, 1 no
 ##   queue_stack_infra J PR   stack J is an infra-class red (#2151): 0 gate PR again, 1 the bound is
 ##                            spent (PR has left the queue with an infra comment), the pass ends
 ##   queue_stack_promote J PR stack J owes a promotion: promote and hold it, the pass ends (#2074)
+##   queue_stack_defer J PR   stack J owes a promotion while other landable PRs are queued
+##                            (queue_reseed_waits): PR waits, the members after it go on (#2167)
 QUEUE_DEPTH="${ALATYR_QUEUE_DEPTH:-3}"
 queue_stack_drive() { # PR...
   local rest=("$@") n plan k what j now vs i before
@@ -566,7 +588,12 @@ queue_stack_drive() { # PR...
     case "$what" in
       fail) queue_stack_fail "$j" "${rest[$((j - 1))]}"; rest=("${rest[@]:j}") ;;
       stop) queue_stack_stop "$j" "${rest[$((j - 1))]}"; return 0 ;;
-      promote) queue_stack_promote "$j" "${rest[$((j - 1))]}"; return 0 ;;
+      ## #2167: while another landable PR is queued, member J waits and the others go on first.
+      promote) if queue_reseed_waits "${rest[@]:j}" -- "${rest[$((j - 1))]}"; then
+                 queue_stack_defer "$j" "${rest[$((j - 1))]}"; rest=("${rest[@]:j}")
+               else
+                 queue_stack_promote "$j" "${rest[$((j - 1))]}"; return 0
+               fi ;;
       ## #2151: never isolated, never relabelled: member J heads the next round, at most
       ## QUEUE_INFRA_REGATES times per head (queue_stack_infra counts); spent, the pass ends.
       infra) queue_stack_infra "$j" "${rest[$((j - 1))]}" || return 0
@@ -580,8 +607,56 @@ queue_stack_drive() { # PR...
   done
 }
 
+## ---- a RESEED OWED member waits for the landable ones (#2167): its deciders ----
+## A promotion takes hours (`promote.sh prepare`, then a gate) and cannot outlive a main that moved, so
+## while it runs nothing else can land. So it is not started while another queued PR can land without
+## it: the RESEED OWED member WAITS (queue_reseed_defer records it), the others land first, and its
+## promotion starts once nothing else landable is queued — on the exact base it was gated on when main
+## has not moved since (the recorded gate still holds: a promotion is prepared on that object, whose
+## parent is that base), else composed and gated again on the tip they left. A wait is bounded by
+## QUEUE_RESEED_WAIT, so a steady stream of other PRs never starves it.
+
+## Wait, or promote now? AGE is the seconds since the member first waited at its head (nothing: it has
+## not waited yet; anything not a number: a time the queue cannot trust), OTHERS the number of other
+## landable PRs queued. 0 wait, 1 promote now: nothing else is queued, the bound is spent, or the time
+## is garbled — which never holds a promotion back.
+queue_reseed_defers() { # age limit others -> 0 wait, 1 promote now
+  case "$3" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$3" -gt 0 ] || return 1
+  [ -n "$1" ] || return 0
+  case "$1" in *[!0-9]*) return 1 ;; esac
+  case "$2" in ''|*[!0-9]*) return 1 ;; esac
+  [ $((10#$1)) -lt $((10#$2)) ]
+}
+## The other landable PRs: each candidate (a later member of this round, or a PR labelled `queue`) that
+## is neither one the RESEED OWED object holds nor one already waiting on a promotion, once each.
+queue_reseed_others() { # "owed PR..." "waiting PR..." candidate... -> one PR per line
+  local skip=" $1 $2 " p; shift 2
+  for p in "$@"; do
+    case "$skip" in *" $p "*) continue ;; esac
+    skip="$skip$p "; echo "$p"
+  done
+}
+## The order a pass screens the queued PRs in: a member whose wait is spent first (it is promoted now),
+## then every PR that is not waiting, then the waiting ones — so ALATYR_QUEUE_MAX never fills with
+## waiting members while a landable PR stands behind them.
+queue_reseed_order() { # "waiting PR..." "overdue PR..." PR... -> one PR per line
+  local w=" $1 " o=" $2 " p; shift 2
+  for p in "$@"; do case "$o" in *" $p "*) echo "$p" ;; esac; done
+  for p in "$@"; do case "$w$o" in *" $p "*) ;; *) echo "$p" ;; esac; done
+  for p in "$@"; do case "$o" in *" $p "*) ;; *) case "$w" in *" $p "*) echo "$p" ;; esac ;; esac; done
+}
+## May a waiting set be promoted on its recorded gate, with no gate again? Only when main is still the
+## base its object was composed on, and every member of that object is still queued at its recorded head
+## (SCREENED: `PR=HEAD` of this pass's screen). 0 yes, 1 compose and gate again on main.
+queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse, 1 not
+  local m
+  [ -n "$1" ] && [ "$1" = "$2" ] && [ -n "$3" ] || return 1
+  for m in $3; do case " $4 " in *" $m "*) ;; *) return 1 ;; esac; done
+}
+
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=258  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164
+QUEUE_SELFTEST_EXPECTED=271  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -590,6 +665,8 @@ queue_self_test() {
   qsgate_def="$(declare -f queue_stack_gate)"   # the driver rows replace it with a fake; #2115's rows need it
   local qfail_def qsfail_def   # likewise, for #2151's driver rows
   qfail_def="$(declare -f queue_fail)"; qsfail_def="$(declare -f queue_stack_fail)"
+  local qqp_def qrd_def qsd_def   # likewise, for #2167's driver rows
+  qqp_def="$(declare -f queue_queued_prs)"; qrd_def="$(declare -f queue_reseed_defer)"; qsd_def="$(declare -f queue_stack_defer)"
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
   local a=1111111111111111111111111111111111111111 b=2222222222222222222222222222222222222222
   t="$(printf 'OWNER\treview ok\nOWNER\tqueue-head: %s\nMEMBER\tqueue-head: %s\nCONTRIBUTOR\tqueue-head: %s' "$a" "$b" "$a")"
@@ -802,11 +879,19 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_land() { log="$log land:$*;"; return 1; }
   log=""; queue_drive 1 3; [ "$log" = " try:1 3; land:1 3;" ]; _ck $? "failed-publish-did-not-end-the-pass($log)"
   # #2074: a RESEED OWED set is neither bisected nor failed: the whole set is promoted, and the pass ends.
+  # #2167: ... once no other landable PR is queued (QQ: what GitHub lists as queued); until then it
+  # waits (defer) and the others go first. No wait record exists here (an empty RW_DIR).
+  local QQ rwd="$RW_DIR"; RW_DIR="$(mktemp -d)"; QQ=""
+  queue_queued_prs() { printf '%s\n' $QQ; }; queue_reseed_defer() { shift; log="$log defer:$*;"; }
   queue_land() { log="$log land:$*;"; }; queue_promote() { log="$log promote:$*;"; }
   queue_try() { log="$log try:$*;"; case " $* " in *' 2 '*) return 3 ;; esac; return 0; }
   log=""; queue_drive 1 2 3; [ "$log" = " try:1 2 3; promote:1 2 3;" ]; _ck $? "RESEED-OWED-set-was-bisected-or-failed($log)"
   queue_try() { log="$log try:$*;"; case "$*" in '1 2 3') return 1 ;; esac; return 3; }
-  log=""; queue_drive 1 2 3; [ "$log" = " try:1 2 3; try:1; promote:1;" ]; _ck $? "RESEED-OWED-half-did-not-end-the-pass($log)"
+  log=""; queue_drive 1 2 3; [ "$log" = " try:1 2 3; try:1; defer:1; try:2 3; promote:2 3;" ]; _ck $? "RESEED-OWED-half-did-not-wait-for-the-rest($log)"
+  # The 2026-12-19 case on omen: #1 alone in its batch, #5 enqueued during its gate: #1 waits.
+  queue_try() { log="$log try:$*;"; case "$*" in 1) return 3 ;; esac; return 0; }
+  QQ="1 5"; log=""; queue_drive 1 2>/dev/null; [ "$log" = " try:1; defer:1;" ]; _ck $? "RESEED-OWED-promoted-over-a-PR-enqueued-during-its-gate($log)"
+  QQ=""
   unset -f queue_try queue_land queue_fail queue_promote
   # ---- speculative stacks (#1571): the round's plan, the runner's verdict, the chain, the driver ----
   [ "$(queue_stack_plan B B g g g)" = "land 3" ]; _ck $? stack-plan-did-not-land-three-greens-at-once
@@ -970,7 +1055,32 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_stack_stop() { log="$log stop:$*;"; }
   queue_stack_promote() { log="$log promote:$*;"; }
   QUEUE_DEPTH=3 FR=_ FN=_ FM=B FP=_
-  FP=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:1 1; promote:2 2;" ]; _ck $? "stacks-RESEED-OWED-S2-not-promoted-after-its-prefix($log)"
+  queue_stack_defer() { log="$log defer:$*;"; }
+  # #2167: S2 owes a promotion and #3 can land without it: #2 waits, #3 is composed again and lands.
+  FP=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:1 1; defer:2 2; build:3; land:1 3;" ]; _ck $? "stacks-RESEED-OWED-S2-did-not-wait-for-S3($log)"
+  # The planted case: a RESEED OWED stack (#1) and a queued green PR (#2). The green one lands, and no
+  # prepare starts in this pass. _first A B LOG holds when A occurs in LOG and no B occurs before it;
+  # it is shown to refuse the reverse order, so the row below can fail.
+  _first() { case "$3" in *"$1"*) case "${3%%"$1"*}" in *"$2"*) return 1 ;; esac; return 0 ;; esac; return 1; }
+  ! _first 'land:1 2;' 'promote:' ' build:1 2; promote:1 1; land:1 2;' && _first 'land:1 2;' 'promote:' ' build:2; land:1 2; promote:1 1;'
+  _ck $? reseed-order-check-took-a-promotion-before-the-green-landing
+  FP=1; log=""; queue_stack_drive 1 2
+  [ "$log" = " build:1 2; defer:1 1; build:2; land:1 2;" ] && _first 'land:1 2;' 'promote:' "$log"; _ck $? "stacks-RESEED-OWED-S1-promoted-before-a-green-PR-landed($log)"
+  # The 2026-12-19 case: #1 alone in its round, #5 enqueued during its gate (GitHub lists it): #1 waits.
+  QQ="1 5"; log=""; queue_stack_drive 1; [ "$log" = " build:1; defer:1 1;" ]; _ck $? "stacks-RESEED-OWED-promoted-over-a-PR-enqueued-during-its-gate($log)"
+  # Nothing else queued (only itself): the promotion starts at once, as before.
+  QQ="1"; log=""; queue_stack_drive 1; [ "$log" = " build:1; promote:1 1;" ]; _ck $? "stacks-RESEED-OWED-alone-did-not-promote($log)"
+  # The only other queued PR is itself waiting on a promotion: it is not landable without one, so no wait.
+  mkdir -p "$RW_DIR/w5"; printf '5\t%s\n' "$a" > "$RW_DIR/w5/members"; printf '%s\n' "$(date +%s)" > "$RW_DIR/w5/at"
+  QQ="1 5"; log=""; queue_stack_drive 1; [ "$log" = " build:1; promote:1 1;" ]; _ck $? "stacks-RESEED-OWED-waited-on-another-waiting-PR($log)"
+  rm -rf "$RW_DIR/w5"
+  # The bound: #1 first waited at this head past ALATYR_QUEUE_RESEED_WAIT ago: promoted though #5 is queued.
+  mkdir -p "$RW_DIR/w1"; printf '1\t%s\n' "$a" > "$RW_DIR/w1/members"; HEAD[1]="$a"
+  printf '%s\n' "$(( $(date +%s) - QUEUE_RESEED_WAIT - 1 ))" > "$RW_DIR/w1/at"
+  QQ="1 5"; log=""; queue_stack_drive 1 >/dev/null; [ "$log" = " build:1; promote:1 1;" ]; _ck $? "stacks-RESEED-OWED-starved-past-its-wait-bound($log)"
+  printf '%s\n' "$(( $(date +%s) - 60 ))" > "$RW_DIR/w1/at"
+  QQ="1 5"; log=""; queue_stack_drive 1; [ "$log" = " build:1; defer:1 1;" ]; _ck $? "stacks-RESEED-OWED-within-its-bound-did-not-wait($log)"
+  rm -rf "$RW_DIR/w1"; unset 'HEAD[1]'; QQ=""; unset -f _first
   FP=_
   log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:3 1 2 3;" ]; _ck $? "stacks-three-greens-not-one-push($log)"
   FR=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:1 1; fail:2 2; build:3; land:1 3;" ]; _ck $? "stacks-red-S2($log)"
@@ -1027,6 +1137,16 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   FW=12; _hl 1 2; [ "$log" = " build:1 2; build:2;" ] && [ "$(grep -c '^relabel:.*needs-hand-land' "$wq/qc")" = 2 ]
   _ck $? "two-workflow-members-were-not-both-handed-over($log)"
   unset -f queue_stack_build queue_stack_gate queue_main_now queue_stack_land queue_stack_fail queue_stack_stop queue_stack_promote _hl
+  eval "$qqp_def"; eval "$qrd_def"; eval "$qsd_def"; rm -rf "$RW_DIR"; RW_DIR="$rwd"
+  # ---- #2167: the wait's deciders ----
+  queue_reseed_defers "" 7200 1 && queue_reseed_defers 7199 7200 2 && ! queue_reseed_defers "" 7200 0 &&
+    ! queue_reseed_defers 7200 7200 1 && ! queue_reseed_defers x 7200 1 && ! queue_reseed_defers 12x 7200 1 &&
+    ! queue_reseed_defers 5 7200 ""; _ck $? reseed-wait-decided-wrong-on-others-bound-or-a-garbled-time
+  [ "$(queue_reseed_others "1" "5" 2 1 5 2 3 | tr '\n' ' ')" = "2 3 " ]; _ck $? reseed-others-counted-the-owed-a-waiting-or-a-duplicate
+  [ "$(queue_reseed_order "4 6" "6" 2 4 6 8 | tr '\n' ' ')" = "6 2 8 4 " ]; _ck $? reseed-order-not-spent-then-landable-then-waiting
+  queue_reseed_reuse_ok B B " 1=h" " 1=h 2=k" && ! queue_reseed_reuse_ok M B " 1=h" " 1=h" &&
+    ! queue_reseed_reuse_ok B B " 1=h" " 1=x" && ! queue_reseed_reuse_ok "" "" " 1=h" " 1=h" && ! queue_reseed_reuse_ok B B "" " 1=h"
+  _ck $? reseed-reuse-took-a-moved-main-or-a-moved-head
   eval "$qsgate_def"   # the real push loop, for the rows below
   # The real push loop: a workflow refusal names its stack and returns 4 after cleaning up; any other
   # refused push still ends the pass (2) and drops no one.
@@ -1708,6 +1828,27 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   _bad_at 12x; _ck $? "a-hold-time-with-trailing-junk-aborted-the-pass-or-kept-the-hold(rc=$rc)"
   _held2; _bad_at "$(( $(cat "$PM_DIR/at") + 3600 ))"; _ck $? "a-hold-time-in-the-future-kept-the-hold(rc=$rc)"
   eval "$pnow"; eval "$pover"
+  # #2167: the wait record, and its resume. A wait records the object, its base and gate; a wait again at
+  # the same head keeps its first time and comments once; the resume promotes the recorded object only
+  # while main is that base and the member is at its recorded head, and otherwise asks for a gate again.
+  rm -f "$pt/rws"
+  ( RW_DIR="$pt/rw"; DRY=0; QUEUE_RESEED_WAIT=7200; _s() { echo "$1" > "$pt/rws"; exit 1; }
+    comment() { echo "comment:$1" >> "$pt/rwc"; }; say() { :; }; rm -f "$pt/rwc" "$pt/rwp"
+    BUILT="$(git rev-parse pgated)" GATE_LOG="$pt/gate.log" GATE_MACHINE="the GitHub runner" GATE_RUN_URL=u STACK_NOTE=n
+    HEAD[7]="$a"; RESEED_OTHERS=9
+    queue_reseed_defer "$pg" 7
+    d="$(queue_reseed_dir_of 7 "$a")" && [ "$(cat "$d/under")" = "$pg" ] && [ "$(cat "$d/obj")" = "$BUILT" ] && [ -s "$d/gate.log" ] &&
+      [ "$(git rev-parse "refs/queue/reseed-wait/$BUILT")" = "$BUILT" ] && [ "$(grep -c . "$pt/rwc")" = 1 ] &&
+      [ "$(queue_reseed_age 7)" -lt 5 ] || _s record
+    printf '%s\n' "$(( $(date +%s) - 3000 ))" > "$d/at"; queue_reseed_defer "$pg" 7
+    w="$(queue_reseed_age 7)"; [ "$w" -ge 3000 ] && [ "$w" -lt 3010 ] && [ "$(grep -c . "$pt/rwc")" = 1 ] || _s again
+    queue_promote() { echo "promote:$*@$BUILT/$BUILT_BASE" > "$pt/rwp"; }
+    queue_main_now() { echo "$pg"; }; queue_reseed_resume 7 && [ "$(cat "$pt/rwp")" = "promote:7@$BUILT/$pg" ] || _s reuse
+    rm -f "$pt/rwp"; queue_main_now() { echo "$b"; }; ! queue_reseed_resume 7 && [ ! -e "$pt/rwp" ] || _s moved-main
+    HEAD[7]="$b"; queue_main_now() { echo "$pg"; }; ! queue_reseed_resume 7 && [ ! -e "$pt/rwp" ] || _s moved-head
+    HEAD[7]="$a"; queue_reseed_clear 7; ! queue_reseed_dir_of 7 >/dev/null &&
+      ! git rev-parse -q --verify "refs/queue/reseed-wait/$BUILT" >/dev/null || _s clear
+  ); _ck $? "reseed-wait-record-or-resume-wrong-at-$(cat "$pt/rws" 2>/dev/null)"
   queue_promotion_clear; QDIR="$pqd"; PM_DIR="$ppm"
   unset -f queue_promotion_prepare_run queue_promotion_commit_run queue_promotion_gate comment relabel queue_main_now \
     queue_promotion_pr_state pr_comment_lines _held _held2 _expired _acc _pre _bad_at; unset 'LINK[7]' 'BRANCH[7]' 'HEAD[8]' 'LINK[8]' 'BRANCH[8]'
@@ -1728,7 +1869,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   echo "     by the next merge, on a moved main and in a solo landing too, published only on a fault (#2074), and the promotion a"
   echo "     RESEED OWED gate owes: made, gated, held for --accept-promotion, or handed over (#2074),"
   echo "     accepted with no hold by a reading pre-stated at enqueue, or dropped at the hold limit (#2103),"
-  echo "     and a member that changes .github/workflows handed to a hand landing, never jamming the rest (#2115)"
+  echo "     and a member that changes .github/workflows handed to a hand landing, never jamming the rest (#2115),"
+  echo "     and a RESEED OWED member waiting, bounded, while other queued PRs land first (#2167)"
 }
 
 # ---- GitHub ------------------------------------------------------------------------------------------
@@ -1926,6 +2068,7 @@ $([ -n "${PROMOTION_SENTENCE:-}" ] && echo "- seed promotion (#2074): \`$PM_OBJ\
 ${LINK[$pr]:+- issue: ${LINK[$pr]}}"
     relabel "$pr" "" queue
     relabel "$pr" "" in-progress
+    queue_reseed_clear "$pr"   # #2167: a waiting member that landed (green on a later gate) waits no more
     git update-ref -d "refs/remotes/pr/$pr" 2>/dev/null
     branch="${BRANCH[$pr]}"
     if [ "$DRY" = 0 ] && git merge-base --is-ancestor "${HEAD[$pr]}" "$obj" &&
@@ -2371,6 +2514,7 @@ $(grep -E 'FAIL|MISMATCH|REFUSED|NOT LANDABLE|error' "$GATE_LOG" 2>/dev/null | t
 
 The label moved to \`queue-failed\`. Fix, push, and re-enqueue after review."
   relabel "$pr" queue-failed queue
+  queue_reseed_clear "$pr"
 }
 
 ## #2115: a member the queue cannot push leaves the queue for the integrator's hand landing over SSH,
@@ -2598,6 +2742,133 @@ queue_stack_promote() { # J PR
   queue_promote "$pr"
 }
 
+## ---- a RESEED OWED member waits for the landable ones (#2167): its records ----
+## One directory per waiting object under RW_DIR, named by it: `members` (`PR<TAB>head` per line),
+## `under` (the base the object was composed on), `obj`, `gate.log` (a copy of its RESEED OWED gate's),
+## `machine`, `url`, `note`, `carried` (the pending follow its first merge carries, as the promotion
+## record keeps it) and `at` (when its members first waited at these heads: the wait's bound counts from
+## it, across every gate again). A ref keeps the object reachable while it waits.
+QUEUE_RESEED_WAIT="${ALATYR_QUEUE_RESEED_WAIT:-7200}"
+RW_DIR="$QDIR/reseed-wait"
+queue_queued_prs() { gh_cmd pr list -R "$REPO" --label queue --state open --json number --jq '.[].number'; }
+queue_reseed_waiting() { # -> `PR<TAB>head` of every waiting member
+  local f
+  for f in "$RW_DIR"/*/members; do [ -f "$f" ] && cat "$f"; done; return 0
+}
+queue_reseed_dir_of() { # PR [head] -> the record that holds PR (at head, when given); 1 none
+  local f
+  for f in "$RW_DIR"/*/members; do
+    [ -f "$f" ] || continue
+    if [ -n "${2:-}" ]; then grep -qx "$1"$'\t'"$2" "$f" || continue
+    else cut -f1 "$f" | grep -qx "$1" || continue; fi
+    dirname "$f"; return 0
+  done
+  return 1
+}
+## Seconds since the earliest wait of these PRs (at HEAD[pr] when it is known); nothing when none has
+## waited, `x` when a record's time is not one the queue can trust (garbled, or more than 300 s ahead).
+queue_reseed_age() { # PR...
+  local pr d at best="" now; now="$(queue_now_s)"
+  for pr in "$@"; do
+    d="$(queue_reseed_dir_of "$pr" "${HEAD[$pr]:-}")" || continue
+    at="$(cat "$d/at" 2>/dev/null)"
+    case "$at" in ''|*[!0-9]*) echo x; return 0 ;; esac
+    [ $((10#$at)) -le $((now + 300)) ] || { echo x; return 0; }
+    if [ -z "$best" ] || [ $((10#$at)) -lt "$best" ]; then best=$((10#$at)); fi
+  done
+  [ -z "$best" ] || echo $((now - best))
+}
+queue_reseed_clear() { # PR... — every record that holds one of them, and its ref
+  local pr d
+  for pr in "$@"; do
+    while d="$(queue_reseed_dir_of "$pr")"; do
+      [ "$DRY" = 0 ] || return 0
+      git update-ref -d "refs/queue/reseed-wait/$(basename "$d")" 2>/dev/null
+      rm -rf "$d"
+    done
+  done
+  return 0
+}
+## Does the RESEED OWED object for OWED wait? Asks GitHub what is queued now — the PRs enqueued while it
+## was gated count, as they did on 2026-12-19, when #2158 and #2160 were enqueued during #2162's gate —
+## and counts with the later members AFTER of this round. 0 wait (RESEED_OTHERS names the others), 1
+## promote now. A queue GitHub cannot list counts only AFTER: promoting is what the queue did before.
+RESEED_OTHERS=""
+queue_reseed_waits() { # AFTER... -- OWED...
+  local after=() waiting queued others age n
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do after+=("$1"); shift; done
+  [ $# -gt 0 ] && shift
+  waiting="$(queue_reseed_waiting | cut -f1 | tr '\n' ' ')"
+  queued="$(queue_queued_prs 2>/dev/null)" ||
+    { queued=""; say "could not list the queue on GitHub; only this round's later members count as others"; }
+  # shellcheck disable=SC2086
+  others="$(queue_reseed_others "$*" "$waiting" ${after[@]+"${after[@]}"} $queued)"
+  n="$(printf '%s' "$others" | grep -c .)"
+  age="$(queue_reseed_age "$@")"
+  RESEED_OTHERS="$(printf '%s ' $others | sed 's/ $//')"
+  queue_reseed_defers "$age" "$QUEUE_RESEED_WAIT" "$n" && return 0
+  if [ "$n" -gt 0 ]; then
+    say "RESEED OWED for $(prs_h "$@") has waited ${age}s, past ALATYR_QUEUE_RESEED_WAIT (${QUEUE_RESEED_WAIT}s): it is promoted now, though $(prs_h $RESEED_OTHERS) are queued (#2167)"
+  fi
+  return 1
+}
+## Record BUILT (gated RESEED OWED on UNDER, for exactly PR...) as waiting. Its `at` is the earliest wait
+## of these PRs at these heads, so a gate again does not restart the bound; the first wait comments.
+queue_reseed_defer() { # under PR...
+  local under="$1" pr d at first=1 age; shift
+  say "RESEED OWED on $BUILT for $(prs_h "$@"): its promotion waits while $(prs_h $RESEED_OTHERS) can land without it (#2167)"
+  [ "$DRY" = 0 ] || { say "(dry) would record the wait of $BUILT"; return 0; }
+  age="$(queue_reseed_age "$@")"
+  case "$age" in '') at="$(queue_now_s)" ;; x) at="$(queue_now_s)"; first=0 ;; *) at=$(( $(queue_now_s) - age )); first=0 ;; esac
+  queue_reseed_clear "$@"
+  d="$RW_DIR/$BUILT"
+  mkdir -p "$d" && cp "$GATE_LOG" "$d/gate.log" 2>/dev/null
+  for pr in "$@"; do printf '%s\t%s\n' "$pr" "${HEAD[$pr]}"; done > "$d/members" &&
+    printf '%s\n' "$under" > "$d/under" && printf '%s\n' "$BUILT" > "$d/obj" &&
+    printf '%s\n' "$GATE_MACHINE" > "$d/machine" && printf '%s\n' "$GATE_RUN_URL" > "$d/url" &&
+    printf '%s\n' "$STACK_NOTE" > "$d/note" &&
+    printf '%s %s\n' "${QUEUE_FOLLOW_CARRIED:--}" "${QUEUE_FOLLOW_CARRIED_IN:--}" > "$d/carried" &&
+    printf '%s\n' "$at" > "$d/at" || { say "could not record the wait of $BUILT; it is composed and gated again"; rm -rf "$d"; return 0; }
+  git update-ref "refs/queue/reseed-wait/$BUILT" "$BUILT" 2>/dev/null
+  [ "$first" = 1 ] || return 0
+  for pr in "$@"; do
+    comment "$pr" "**Merge queue: RESEED OWED — the promotion waits for the landable PRs** on head \`${HEAD[$pr]}\` (\`scripts/queue.sh\`, #2167).
+
+Members $(prs_h "$@") were gated ${STACK_NOTE:-alone} as \`$BUILT\` on \`$under\`: \`$(gate_line "$GATE_LOG")\` — green but for the seed (#2043). A promotion holds the queue for hours, so it starts once nothing else landable is queued: $(prs_h $RESEED_OTHERS) go first. This PR stays queued. If main has not moved by then, the promotion is made on this exact object; otherwise it is composed and gated again on the new main first. The wait lasts at most $((QUEUE_RESEED_WAIT / 60)) min (\`ALATYR_QUEUE_RESEED_WAIT\`)."
+  done
+}
+## Stack J owes a promotion and waits: the object under it is its base (S(J-1), or the stacks' base).
+queue_stack_defer() { # J PR
+  local j="$1" under
+  queue_stack_select "$j"; BUILT_FOR="$2"
+  if [ "$j" -gt 1 ]; then under="${STACK[$j - 2]}"; else under="$STACK_BASE"; fi
+  queue_reseed_defer "$under" "$2"
+}
+## Nothing else landable is queued: promote the waiting PRs, in screen order. The first one's record is
+## promoted on its recorded gate when queue_reseed_reuse_ok says that gate still holds (0). Otherwise
+## (1) the caller composes every waiting PR onto main as a batch and gates it again, and a RESEED OWED
+## there is promoted (or, when a PR was enqueued meanwhile, waits again with its bound kept).
+queue_reseed_resume() { # PR... -> 0 promoted on the recorded gate (the pass ends), 1 compose them again
+  local d m now members="" screened="" pr prs=()
+  for pr in "$@"; do screened="$screened $pr=${HEAD[$pr]}"; done
+  if d="$(queue_reseed_dir_of "$1" "${HEAD[$1]}")"; then
+    while IFS=$'\t' read -r pr m; do [ -n "$pr" ] && { members="$members $pr=$m"; prs+=("$pr"); }; done < "$d/members"
+    now="$(queue_main_now)" || { say "could not read main before resuming the wait of $(prs_h "$@"); this pass ends"; return 0; }
+    if queue_reseed_reuse_ok "$now" "$(cat "$d/under")" "$members" "$screened" &&
+       [ "$(git rev-parse -q --verify "$(cat "$d/obj")^{commit}" 2>/dev/null)" = "$(cat "$d/obj")" ]; then
+      BUILT="$(cat "$d/obj")"; BUILT_BASE="$now"; BUILT_FOR="${prs[*]}"; GATE_LOG="$d/gate.log"
+      GATE_MACHINE="$(cat "$d/machine")"; GATE_RUN_URL="$(cat "$d/url")"; STACK_NOTE="$(cat "$d/note")"
+      read -r QUEUE_FOLLOW_CARRIED QUEUE_FOLLOW_CARRIED_IN < "$d/carried"
+      QUEUE_FOLLOW_CARRIED="${QUEUE_FOLLOW_CARRIED#-}"; QUEUE_FOLLOW_CARRIED_IN="${QUEUE_FOLLOW_CARRIED_IN#-}"
+      say "nothing else landable is queued: promoting $BUILT for $(prs_h "${prs[@]}") on its recorded RESEED OWED gate — main is still $now, the exact base it was composed on (#2167)"
+      queue_promote "${prs[@]}"
+      return 0
+    fi
+  fi
+  say "nothing else landable is queued: $(prs_h "$@") are composed onto main and gated again, main not being the base of their recorded RESEED OWED gate (#2167)"
+  return 1
+}
+
 ## ---- the promotion a RESEED OWED gate owes (#2074) ----
 ## A RESEED OWED gate is green but for the seed: FIXPOINT found seed != Stage1 and Stage1 == Stage2
 ## (#2043). The queue makes the promotion AGENTS.md "Reproducibility" describes, with the base's
@@ -2717,6 +2988,7 @@ queue_promote() { # PR...
   local pr wt plog obj dd
   say "RESEED OWED on $BUILT for $(prs_h "$@"): promoting the seed on it (#2074)"
   if [ "$DRY" != 0 ]; then say "(dry) would run scripts/promote.sh prepare on $BUILT and hold the promotion"; return 0; fi
+  queue_reseed_clear "$@"   # #2167: the wait is over; the promotion and its hold take it from here
   for pr in "$@"; do relabel "$pr" reseed-owed ""; done
   PM_OLD="$(git show "$BUILT:seed/VERSION" 2>/dev/null | sed -n 's/^current-seed-version: //p' | head -n 1)"
   PM_NEW="$(queue_promotion_version "$PM_OLD")" ||
@@ -3132,12 +3404,30 @@ queue_once() {
   case "$RUNNER" in omen|github) ;; *) die "ALATYR_QUEUE_RUNNER is omen or github, not '$RUNNER'" ;; esac
   case "$QUEUE_PROMOTION_HOLD" in ''|*[!0-9]*) die "ALATYR_QUEUE_PROMOTION_HOLD is a number of seconds, not '$QUEUE_PROMOTION_HOLD'" ;; esac
   QUEUE_PROMOTION_HOLD=$((10#$QUEUE_PROMOTION_HOLD))   # base 10: `0800` is 800 s, not an octal error
+  case "$QUEUE_RESEED_WAIT" in ''|*[!0-9]*) die "ALATYR_QUEUE_RESEED_WAIT is a number of seconds, not '$QUEUE_RESEED_WAIT'" ;; esac
+  QUEUE_RESEED_WAIT=$((10#$QUEUE_RESEED_WAIT))
   queue_bootstrap_recover || die "the queue checkout cannot be cleaned to origin/main (#1423) — see above"
   ## #2074: a held promotion is first in line; while it is held, nothing else lands — for at most
   ## ALATYR_QUEUE_PROMOTION_HOLD, after which it is dropped and the pass goes on (#2103).
   if queue_promotion_tend; then git switch --quiet --detach origin/main 2>/dev/null; return 0; fi
   local prs pr head marker out why solo batch=() shead rc base draft labels body
-  prs="$(gh_cmd pr list -R "$REPO" --label queue --state open --json number --jq '.[].number' | sort -n | head -n "$QUEUE_MAX")"
+  local all wpr waiting=() wlist="" olist="" wage
+  all="$(queue_queued_prs)" || { say "could not list the queue on GitHub; this pass ends"; return 0; }
+  all="$(printf '%s\n' "$all" | sort -n)"
+  ## #2167: a waiting record whose member left the queue goes; the waiting members are screened last
+  ## (a member whose wait is spent, first), so they never take the places of landable PRs.
+  while IFS=$'\t' read -r wpr _; do
+    [ -n "$wpr" ] || continue
+    if ! printf '%s\n' "$all" | grep -qx "$wpr"; then
+      say "#$wpr left the queue while its RESEED OWED promotion waited; its wait record goes (#2167)"
+      queue_reseed_clear "$wpr"; continue
+    fi
+    wlist="$wlist $wpr"
+    wage="$(HEAD=(); queue_reseed_age "$wpr")"
+    queue_reseed_defers "$wage" "$QUEUE_RESEED_WAIT" 1 || olist="$olist $wpr"
+  done < <(queue_reseed_waiting)
+  # shellcheck disable=SC2086
+  prs="$(queue_reseed_order "$wlist" "$olist" $all | head -n "$QUEUE_MAX")"
   [ -n "$prs" ] || { say "queue empty"; queue_pending_idle; git switch --quiet --detach origin/main 2>/dev/null; return 0; }
   say "queued: $(echo $prs)"
   for pr in $prs; do
@@ -3193,6 +3483,16 @@ $(printf '%s\n' "$out" | tail -n 25)
       1) continue ;;
       *) say "git could not tell whether #$pr changes .github/workflows; this pass ends"; return 0 ;;
     esac
+    ## #2167: a member waiting at its recorded head is set aside while anything else can land (one whose
+    ## wait is spent is composed as any member); at another head, its wait is void.
+    case " $wlist " in *" $pr "*)
+      if queue_reseed_dir_of "$pr" "$head" >/dev/null; then
+        case " $olist " in *" $pr "*) ;; *) waiting+=("$pr"); continue ;; esac
+      else
+        say "#$pr is queued at $head, not the head its RESEED OWED gate waited at; its wait record goes (#2167)"
+        queue_reseed_clear "$pr"
+      fi ;;
+    esac
     solo="$(printf '%s\n' "$out" | sed -n 's/^land-screen: .* solo=\([a-z]*\) .*$/\1/p')"
     if [ "$solo" = yes ]; then
       [ "${#batch[@]}" = 0 ] || continue   # a solo PR waits until it is first in line
@@ -3200,6 +3500,14 @@ $(printf '%s\n' "$out" | tail -n 25)
     fi
     batch+=("$pr")
   done
+  ## #2167: nothing else landable: the waiting members' promotion starts — on their recorded gate when
+  ## main is still its base, else composed onto main and gated again as a batch.
+  if [ "${#batch[@]}" = 0 ] && [ "${#waiting[@]}" -gt 0 ]; then
+    if queue_reseed_resume "${waiting[@]}"; then git switch --quiet --detach origin/main 2>/dev/null; return 0; fi
+    batch=("${waiting[@]}")
+  elif [ "${#waiting[@]}" -gt 0 ]; then
+    say "$(prs_h "${waiting[@]}") wait for their RESEED OWED promotion while $(prs_h "${batch[@]}") can land (#2167)"
+  fi
   if [ "${#batch[@]}" -gt 0 ]; then
     queue_compose_screen "${batch[@]}"
     # shellcheck disable=SC2086

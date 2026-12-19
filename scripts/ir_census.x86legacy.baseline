@@ -182,5 +182,5 @@
 # `l7` and `lc` hold a float local on purpose.
 src=1033
 lib=945
-corpus=2210
+corpus=2206
 refused=321
