@@ -194,7 +194,18 @@
 # change's own full gate, stacked on the enum results above (fd 96): src 884 -> 846, corpus
 # 2101 -> 2091; lib and refused do not move. corpus -10 is -12 over the existing programs and +2 for
 # test/ir_global_word_array.al, whose `lput` and `lsum` hold a float local on purpose.
-src=846
+#
+# Epic #1992, word-prefix fields: the IR builder reads and writes a scalar field through a pointer to a
+# struct it does not lay out whole when every field before it is one the word-prefix rule proves — now
+# also a niche-folded `Option(ptr(T))`, an enum of scalar components, a word-image struct (the children
+# IR-39's image rule proves, `ib_agg_child_why`), an array of niche-folded `Option(ptr(T))` and a brand
+# over a kernel scalar — where it took only scalars and arrays of 8-byte scalars before. `LCtx` has each
+# of them before the fields most `cx.*` reads and writes of the legacy emitter name. Measured on omen
+# with this change's own Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 12`, fd 96),
+# stacked on the address op above: src 846 -> 805; lib, corpus and refused do not move. The new fixture
+# test/ir_field_ptr_agg_prefix.al adds seven functions; six are IR-selected and `main` holds a float
+# local on purpose (the legacy writer and reader), against one existing corpus function off `emit_fn`.
+src=805
 lib=945
 corpus=2206
 refused=321

@@ -6007,7 +6007,7 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
 ## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar
-## (or a brand or alias over one, not a float: `ib_prefix_ks`), a fixed array of 8-byte kernel scalars
+## (or a brand or alias over one, not a float: `ib_field_ks`), a fixed array of 8-byte kernel scalars
 ## (`ib_arr_of`) or — before it, epic #1992 — an array of niche-folded `Option(ptr(T))`
 ## (`ib_folded_arr_len`) or an aggregate child IR-39's image rule proves (`ib_agg_child_why`), carries no
 ## layout attribute, and sits at byte `8 * w`, `w` the words before it, in
@@ -6035,7 +6035,7 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
           or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return Option(IbFld).None }
         fp := lower_layout::field_byte_place(bv.decls, bv.src, s, n, fd.ns, fd.nl, a)
         if not fp.addressable or fp.off != i64(8 * w) { return Option(IbFld).None }
-        ko : Option(IbKS) = ib_prefix_ks(bv.decls, bv.src, fd.ts, fd.tl)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
           match ko {
             Some(k) => {
@@ -6083,10 +6083,10 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
   }
   Option(IbFld).None
 }
-## The kernel type of a field the word-prefix rule reads or steps over: a scalar name, or a brand or
-## alias over one (`ib_type_ks`; `rt::WTab := brand(usize)` is one word), but never a float, which
+## The kernel type of a declared field type: a scalar name, or a brand or alias over one (`ib_type_ks`;
+## `rt::WTab := brand(usize)` is one word), but never a float, which
 ## `ib_type_ks` would answer as a 64-bit integer word (`ib_type_is_float`).
-ib_prefix_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
+ib_field_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
   if ib_type_is_float(decls, src, ts, tl) { return Option(IbKS).None }
   ib_type_ks(decls, src, ts, tl)
 }
