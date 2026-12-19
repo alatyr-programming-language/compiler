@@ -5697,7 +5697,36 @@ ib_store_slot := fn(bp : ptr(mut IbB), in out a : rt::Arena, base : Opnd, fd : I
 ## `s.f = v` / `p.f = v` (FieldAssign): a `store` at the field's place, the value at its declared type.
 ib_bs_field_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), bns : usize, bnl : usize, fns : usize, fnl : usize, fv : ptr(Expr)) {
   plo : Option(IbPlace) = ib_place_name(bp, a, bns, bnl)
+  match plo {
+    Some(pl) => {}
+    None => { if ib_bs_prefix_store(bp, a, bns, bnl, fns, fnl, fv) { return } }
+  }
   ib_bs_store_field(bp, a, h, plo, fns, fnl, fv)
+}
+## Epic #1992: `p.f = v` through a pointer NAME to a struct not laid out whole (`ib_place_name` took no
+## place), when `f` is in the struct's WORD PREFIX (`ib_prefix_field`) — the store half of #1863 (a).
+## The value is built at the field's type, then stored as the field's whole word (`ib_store_slot`: the
+## prefix gives each field a word of its own, which the legacy readers load whole). Like the read, it
+## is proved against x86_64's legacy layout only, so the function is marked `fn_agg_field`. Answers
+## whether it handled the statement (built, or refused while building the value).
+ib_bs_prefix_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, bns : usize, bnl : usize, fns : usize, fnl : usize, fv : ptr(Expr)) -> bool {
+  pao : Option(IbPtrAt) = ib_ptr_name_at(bp, bns, bnl)
+  match pao {
+    Some(pa) => {
+      fo : Option(IbFld) = ib_prefix_field(bp, a, pa.s, pa.n, fns, fnl)
+      match fo {
+        Some(fld) => {
+          fn_set_agg_field(ib_b_f(bp))
+          vo : Option(VRegId) = ib_value_ctx(bp, a, fv, IbKS(ty = fld.ty, sg = fld.sg))
+          match vo { Some(v) => { ib_store_slot(bp, a, o_vreg(pa.v), fld, v) }; None => {} }
+          return true
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  false
 }
 ## `<place>.f = v` (FieldPathAssign) where the place is `deref(p)` or a name; deeper paths are outside.
 ib_bs_field_path_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), pl : ptr(Expr), pv : ptr(Expr)) {
