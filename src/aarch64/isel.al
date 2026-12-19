@@ -401,11 +401,10 @@ sa_addr := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_word_struct_cells(g) > 0
       if not has_cell { return false }
-      gname := str_at((x.src + g.name_start), g.name_len)
       sa_put(sb, "  adrp x11, ")
-      sa_put(sb, gname)
+      lower_layout::push_decl_global_label(sb, x.decls, x.src, g)
       sa_put(sb, "\n  add x11, x11, :lo12:")
-      sa_put(sb, gname)
+      lower_layout::push_decl_global_label(sb, x.decls, x.src, g)
       sa_put(sb, "\n")
       sa_st11(sb, ip)
     }
