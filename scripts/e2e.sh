@@ -10252,6 +10252,8 @@ check_ir_took ir_global_word_array put get bump tab main
 ## `Option(ptr)` and an array of them, an enum of scalar components, a word-image struct, a brand over a
 ## word) is IR-built on x86_64, and so is a store to such a field (`set`).
 check_ir_took ir_field_ptr_agg_prefix rd re rw rt rv set
+## #1992: a struct with brand and alias fields over kernel scalars is laid out by the shared IR on x86_64.
+check_ir_took ir_brand_fields mk sum bump main
 check_ir_store_global
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
