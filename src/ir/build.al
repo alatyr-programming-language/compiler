@@ -6016,10 +6016,9 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
               None => {
                 no : Option(u64) = ib_folded_arr_len(bp, a, fd.ts, fd.tl)
                 match no {
-                  Some(nn) => {
-                    if fd.wsize != usize(nn) { return Option(IbFld).None }
-                    w = w + usize(nn)
-                  }
+                  ## Not held by `wsize`: the parser records 0 ("evaluate at layout") for an element type
+                  ## longer than one token. The next field's `8 * w` check holds the count instead.
+                  Some(nn) => { w = w + usize(nn) }
                   None => {
                     co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, false, w)
                     match co { Some(cc) => { return Option(IbFld).None }; None => {} }
@@ -6044,7 +6043,8 @@ ib_prefix_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) 
   ib_type_ks(decls, src, ts, tl)
 }
 ## The `N` of an array FIELD `[Option(ptr(T)); N]` whose element is niche-folded to one pointer word
-## (Types §6.2, Memory §4.2) at a stride of 8 bytes, as `lower_layout` lays it out: `N` words.
+## (Types §6.2, Memory §4.2): `N` words. Only stepped over, never indexed, so the word count is all the
+## prefix rule needs, and the next field's `field_byte_place` check holds it.
 ib_folded_arr_len := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(u64) {
   bv : IbB = deref(bp)
   if tn == 0 { return Option(u64).None }
@@ -6059,7 +6059,6 @@ ib_folded_arr_len := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn 
     }
     None => { return Option(u64).None }
   }
-  if lower_layout::layout_elem_stride_bytes(bv.decls, bv.src, es.s, es.n, a) != 8 { return Option(u64).None }
   no : Option(u64) = lower_layout::arr_type_lit_len(bv.src, ts, tn)
   match no { Some(x) => { if x == 0 { return Option(u64).None } }; None => {} }
   no
