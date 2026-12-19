@@ -3216,7 +3216,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       }
       ## #1639: a `mut` struct global the IR addresses as a place names its struct.
       ## #1837: or an immutable one initialized by a literal, which the IR builds where it is read.
-      if ib_names_global(bp, s, n) { return ib_global_agg_struct(bp, a, ib_decl_named_at(ib_b_decls(bp), s, n, false)) }
+      if ib_names_global(bp, s, n) { return ib_global_struct(bp, a, ib_decl_named_at(ib_b_decls(bp), s, n, false), IbGRead.GrWhole) }
       b : IbBind = ib_lookup(bp, s, n)
       match b {
         BdAgg(fr, sd, ts, tn) => { return ib_agg_bound(bp, a, sd, ts, tn) }
@@ -3229,7 +3229,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
         BdRef(rv, rsd, rts, rtn) => { return ib_agg_bound(bp, a, rsd, rts, rtn) }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
-        BdNone => { return ib_global_agg_struct(bp, a, ib_global_decl(bp, s, n)) }
+        BdNone => { return ib_global_struct(bp, a, ib_global_decl(bp, s, n), IbGRead.GrWhole) }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -3687,7 +3687,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
           ## #1837: an immutable struct global read whole — its literal built into a fresh object.
           mut lgd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
           match lgd { Some(lx) => {}; None => { lgd = ib_global_decl(bp, s, n) } }
-          lso : Option(IbSt) = ib_global_lit_struct(bp, a, lgd)
+          lso : Option(IbSt) = ib_global_struct(bp, a, lgd, IbGRead.GrLit)
           match lso {
             Some(lst) => {
               match lgd {
@@ -5331,21 +5331,42 @@ ib_place_name := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usiz
   }
   Option(IbPlace).None
 }
-## #1639: the struct type of module value `gd` when it is a `mut` struct global the IR addresses as a
-## place (Memory §1.6: a variable reference is a place). Its cells are laid down by the target's data
-## emitter, one word per field of a struct literal of foldable words (`global_word_struct_cells`), and
-## legacy-emitted functions read and write them at those words. So only a struct whose layout IS that
-## word image qualifies: the test a struct reached through a pointer passes (`ib_struct_ptr_ok`), with
-## scalar fields only (a nested struct's image is not proved for the data emitters), one cell per field.
-## The type is the global's annotation, else its struct-literal initializer's. Anything else answers None
-## and the function falls back (D7). Asking emits nothing.
-ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)) -> Option(IbSt) {
+## Which module struct values `ib_global_struct` answers for: a `mut` one the IR addresses as a place
+## (#1639), an immutable one the IR reads whole from its literal (#1837), or either.
+IbGRead := enum { GrPlace, GrLit, GrWhole }
+## The struct type of module value `gd` read as `rd`. Anything else answers None and the function falls
+## back (D7). Asking emits nothing. The type is the global's annotation, else its struct-literal
+## initializer's.
+##
+## #1639, a `mut` struct global (Memory §1.6: a variable reference is a place): its cells are laid down by
+## the target's data emitter, one word per field of a struct literal of foldable words
+## (`global_word_struct_cells`), and legacy-emitted functions read and write them at those words. So only
+## a struct whose layout IS that word image qualifies: the test a struct reached through a pointer passes
+## (`ib_struct_ptr_ok`), with scalar fields only (a nested struct's image is not proved for the data
+## emitters), one cell per field.
+##
+## #1837, an IMMUTABLE struct global whose initializer is a struct literal of foldable words: x86_64 lays
+## down no storage for it (`global_needs_storage`; the legacy emitter inlines its literal), so it is no
+## place: the IR reads it whole by building that literal into a fresh object where it is read, as
+## `ib_bx_global_at` folds a module constant's literal into a `const`. Its fields name nothing, so building
+## them in the reading function resolves no name in the wrong module. Both readings live here, in one
+## function, because the x86 selector does not yet take an `Option(IbSt)` result: a second such function
+## would be one more legacy function (#1992).
+ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64), rd : IbGRead) -> Option(IbSt) {
   match gd {
     Some(x) => {
       src := ib_b_src(bp)
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
-      if not ast::local_is_mut(src, d.name_start) or ast::binding_is_comptime(src, d.name_start) { return Option(IbSt).None }
+      if ast::binding_is_comptime(src, d.name_start) { return Option(IbSt).None }
       lts := ast::local_type_span(src, d.name_start, d.name_len)
+      if not ast::local_is_mut(src, d.name_start) {
+        match rd { GrPlace => { return Option(IbSt).None }; GrLit => {}; GrWhole => {} }
+        if not expr_present(d.value) or not lower_ctx::expr_is_struct_lit(d.value) { return Option(IbSt).None }
+        if lower_layout::global_word_struct_cells(d) <= 0 { return Option(IbSt).None }
+        if lts.n != 0 { return ib_struct_named(bp, a, lts.s, lts.n) }
+        return ib_struct_named(bp, a, lower_ctx::expr_struct_lit_ns(d.value), lower_ctx::expr_struct_lit_nl(d.value))
+      }
+      match rd { GrLit => { return Option(IbSt).None }; GrPlace => {}; GrWhole => {} }
       mut ts : usize = lts.s
       mut tn : usize = lts.n
       if tn == 0 and expr_present(d.value) and lower_ctx::expr_is_struct_lit(d.value) {
@@ -5367,39 +5388,9 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
   }
   Option(IbSt).None
 }
-## #1837: the struct type of module value `gd` when it is an IMMUTABLE struct global whose initializer is
-## a struct literal of foldable words (`global_word_struct_cells`: numbers, bools and their arithmetic).
-## x86_64 lays down no storage for it (`global_needs_storage`; the legacy emitter inlines its literal),
-## so it is no place: the IR reads it whole by building that literal into a fresh object where it is
-## read, as `ib_bx_global_at` folds a module constant's literal into a `const`. Its fields name nothing,
-## so building them in the reading function resolves no name in the wrong module. The type is the
-## global's annotation, else the literal's. Anything else answers None (D7). Asking emits nothing.
-ib_global_lit_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)) -> Option(IbSt) {
-  match gd {
-    Some(x) => {
-      src := ib_b_src(bp)
-      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
-      if ast::local_is_mut(src, d.name_start) or ast::binding_is_comptime(src, d.name_start) { return Option(IbSt).None }
-      if not expr_present(d.value) or not lower_ctx::expr_is_struct_lit(d.value) { return Option(IbSt).None }
-      if lower_layout::global_word_struct_cells(d) <= 0 { return Option(IbSt).None }
-      lts := ast::local_type_span(src, d.name_start, d.name_len)
-      if lts.n != 0 { return ib_struct_named(bp, a, lts.s, lts.n) }
-      return ib_struct_named(bp, a, lower_ctx::expr_struct_lit_ns(d.value), lower_ctx::expr_struct_lit_nl(d.value))
-    }
-    None => {}
-  }
-  Option(IbSt).None
-}
-## The struct type of module value `gd` read whole: a `mut` struct global's place (`ib_global_struct`),
-## else an immutable one's literal (`ib_global_lit_struct`, #1837).
-ib_global_agg_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)) -> Option(IbSt) {
-  sto : Option(IbSt) = ib_global_struct(bp, a, gd)
-  match sto { Some(st) => { return sto }; None => {} }
-  ib_global_lit_struct(bp, a, gd)
-}
 ## #1639: the place a `mut` struct global (`ib_global_struct`) occupies — its symbol's address, `addr @G`.
 ib_global_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)) -> Option(IbPlace) {
-  sto : Option(IbSt) = ib_global_struct(bp, a, gd)
+  sto : Option(IbSt) = ib_global_struct(bp, a, gd, IbGRead.GrPlace)
   match sto {
     Some(st) => {
       match gd {

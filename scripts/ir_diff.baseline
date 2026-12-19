@@ -1,4 +1,4 @@
-46
+47
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -258,5 +258,13 @@
 #     test/ct16_neg_operands.al                         legacy run 132   default run 42   (#2058)
 #     test/issue1611_neg_operand_bits_top.al            legacy run 132   default run 55   (#2058)
 #     test/issue1611_neg_operand_bits_nested.al         legacy run 132   default run 55   (#2058)
+#
+# It was 46 and it is 47 because #1837's fixture is new (gate run 50503002456 on 231a5787, part ir, the
+# only new row). `main` passes an immutable struct global by value, `id(G)` with `G : S = S(a = 5, g = 9)`
+# (Functions §2.1, §4.1). x86_64 lays down no storage for such a global (`global_needs_storage`); the
+# default builds `main` from the shared IR, reads `G` whole from its literal and answers the fixture's
+# `## expect: run 42`, as aarch64, riscv64 and wasm do. Legacy x86's emit_fn passes the address 0 and
+# faults (139), the defect #1837 records. The IR track takes no legacy-x86 fixes (#980):
+#     test/issue1837_immutable_struct_global_arg.al     legacy run 139   default run 42   (#1837)
 #
 # Lowering the number means fixing a row, not editing this file.
