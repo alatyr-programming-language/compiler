@@ -3,7 +3,7 @@
 ## of `v`. Answers 10 + 1 + 21 + 10 = 42.
 ##
 ## Base `740c73fe` (omen): refused at check with `invalid at line 6 in main` on every backend. The
-## fix makes x86_64 answer 42; the twins still trap (#1740).
+## fix makes x86_64 answer 42; the twins answer 42 since #1740.
 app := Package(
   version = "0.1.0",
   source_dir = "src",
