@@ -2949,7 +2949,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
     match f {
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         match ko {
           Some(k) => { if fd.wsize != 1 { return Option(IbSt).None } }
           None => {
@@ -3078,7 +3078,7 @@ ib_struct_padded := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bo
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         fks : IbSpan = ib_fld_span(bp, a, st, fq)
-        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
         match ko {
           Some(k) => { w = w + usize(kty_bytes(k.ty)) }
           None => {
@@ -3103,7 +3103,7 @@ ib_struct_scalar_fields := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         fks : IbSpan = ib_fld_span(bp, a, st, fq)
-        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
         match ko { Some(k) => {}; None => { return false } }
         f = fd.next
       }
@@ -3123,7 +3123,7 @@ ib_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, f
         fd := deref(ast::fld_p(fq))
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
           fks : IbSpan = ib_fld_span(bp, a, st, fq)
-          ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+          ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
           match ko {
             Some(k) => {
               fp := lower_layout::field_byte_place(bv.decls, bv.src, st.s, st.n, fs, fl, a)
@@ -3910,7 +3910,7 @@ ib_field_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usiz
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
-          ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+          ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
           match ko { Some(k) => { return Option(IbSub).None }; None => {} }
           fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
           so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
@@ -5624,7 +5624,7 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
         fp := lower_layout::field_byte_place(bv.decls, bv.src, st.s, st.n, fd.ns, fd.nl, a)
         if not fp.addressable or fp.off != i64(8 * w) { return ib_image_no(pm, IbImgNo.InImage) }
         fks : IbSpan = ib_fld_span(bp, a, st, fq)
-        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
         match ko {
           Some(k) => {
             if kty_bytes(k.ty) != 8 {
@@ -6087,6 +6087,9 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
 ## `rt::WTab := brand(usize)` is one word), but never a float, which
 ## `ib_type_ks` would answer as a 64-bit integer word (`ib_type_is_float`).
 ib_field_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
+  ## A scalar name answers at once; only another name pays for the declaration scans below.
+  ko : Option(IbKS) = ib_name_ks(src, ts, tl)
+  match ko { Some(k) => { return ko }; None => {} }
   if ib_type_is_float(decls, src, ts, tl) { return Option(IbKS).None }
   ib_type_ks(decls, src, ts, tl)
 }
@@ -8832,7 +8835,7 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
     VcFloat => { return IbAggRet.ArNo(Construct.CSigResultFloatField) }
     VcInt | VcBool | VcPtr | VcAbsent | VcUnknown | VcLit | VcAgg => {}
   }
-  ko : Option(IbKS) = ib_name_ks(src, fd.ts, fd.tl)
+  ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
   match ko { Some(k) => { if fd.wsize == 1 and not ib_span_is_fixed_array(src, fd.ts, fd.tl) { return IbAggRet.ArWords(1) } }; None => {} }
   if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) {
     if lower_layout::array_type_has_array_element(src, fd.ts, fd.tl) { return IbAggRet.ArNo(Construct.CSigResultArrayField) }
@@ -8884,7 +8887,7 @@ ib_ret_canon := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, st : I
     match f {
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         match ko {
           Some(k) => {
             if fd.wsize == 1 and (kty_is_narrow(k.ty) or kty_is_bool(k.ty)) {
@@ -8976,7 +8979,7 @@ ib_agg_ret_nonstruct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
 ## names the cause (#1033): a fixed array, a sub-word scalar, a brand or alias of a scalar (the field
 ## test reads scalar names, not `ib_type_ks`'s brand follow), a float, or a type that is no scalar at all.
 ib_agg_fld_why := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDecl) -> Option(Construct) {
-  ko : Option(IbKS) = ib_name_ks(src, fd.ts, fd.tl)
+  ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
   match ko { Some(k) => { if fd.wsize == 1 and ib_ks_word(k) { return Option(Construct).None } }; None => {} }
   ## `wsize` counts words only for an array field (`[T; N]` is N, a computed length 0).
   if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) { return Option(Construct).Some(Construct.CSigResultArrayField) }
