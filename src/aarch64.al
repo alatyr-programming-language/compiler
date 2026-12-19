@@ -3689,8 +3689,7 @@ emit_a64_place_addr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, 
       push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, 16 + pidx * 8) ; push_str(sb, "]\n")
     }
     if pidx < 0 and a64_is_array_global(decls, src, vns, vnl) {
-      gname := str_at((src + vns), vnl)
-      push_str(sb, "  adrp x0, ") ; push_str(sb, gname) ; push_str(sb, "\n  add x0, x0, :lo12:") ; push_str(sb, gname) ; push_str(sb, "\n")
+      push_str(sb, "  adrp x0, ") ; lower_layout::push_global_label(sb, decls, src, vns, vnl) ; push_str(sb, "\n  add x0, x0, :lo12:") ; lower_layout::push_global_label(sb, decls, src, vns, vnl) ; push_str(sb, "\n")
     }
     if pidx < 0 and not a64_is_array_global(decls, src, vns, vnl) {
       voff := a64_local_off(body_head, src, vns, vnl, pcount, a, decls)
@@ -3753,8 +3752,7 @@ a64_emit_out_scalar_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Are
       if not done {
         isglob := a64_is_global(decls, src, ns, nl, a)
         if isglob {
-          gname := str_at((src + ns), nl)
-          push_str(sb, "  adrp x0, ") ; push_str(sb, gname) ; push_str(sb, "\n  add x0, x0, :lo12:") ; push_str(sb, gname) ; push_str(sb, "\n")
+          push_str(sb, "  adrp x0, ") ; lower_layout::push_global_label(sb, decls, src, ns, nl) ; push_str(sb, "\n  add x0, x0, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ns, nl) ; push_str(sb, "\n")
           done = true
         }
       }
@@ -4788,7 +4786,6 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       mut voff := a64_local_off(body_head, src, ns, nl, pcount, a, decls)
       if pidx >= 0 { voff = 16 + pidx * 8 }
       useframe := (bidx < 0) and (not isagg) and (not isout) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
-      gname := str_at((src + ns), nl)
       ## #1991 — a module-level const read whose name ANOTHER module also spells folds to its value,
       ## as x86_64's `const_rhs` does, instead of addressing the bare-name label the two share. `None`
       ## ⇒ the label path below, unchanged. Locals, parameters and match bindings outrank it: the gate
@@ -4802,7 +4799,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       if useframe { push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, voff) ; push_str(sb, "]\n") }
       if (bidx < 0) and (not isagg) and (not isout) and (not useframe) and cfold { push_str(sb, "  ldr x0, =") ; push_int(sb, cval) ; push_str(sb, "\n") }
       if (bidx < 0) and (not isagg) and (not isout) and (not useframe) and (not cfold) and isglob {
-        push_str(sb, "  adrp x0, ") ; push_str(sb, gname) ; push_str(sb, "\n  add x0, x0, :lo12:") ; push_str(sb, gname) ; push_str(sb, "\n  ldr x0, [x0]\n")
+        push_str(sb, "  adrp x0, ") ; lower_layout::push_global_label(sb, decls, src, ns, nl) ; push_str(sb, "\n  add x0, x0, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ns, nl) ; push_str(sb, "\n  ldr x0, [x0]\n")
       }
       if (bidx < 0) and (not isagg) and (not isout) and (not useframe) and (not cfold) and (not isglob) { push_str(sb, "  brk #0 // unresolved var\n") }
       if (bidx < 0) and isagg { push_str(sb, "  brk #0 // bare struct/array value (copy/arg deferred)\n") }
@@ -4949,8 +4946,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
               if not ebyte { push_str(sb, "  ldr x0, [x2, #") ; push_int(sb, ewofb) ; push_str(sb, "]\n") }
             }
             if eisga {
-              gen := str_at((src + ins), inl)
-              push_str(sb, "  adrp x2, ") ; push_str(sb, gen) ; push_str(sb, "\n  add x2, x2, :lo12:") ; push_str(sb, gen) ; push_str(sb, "\n  add x2, x2, x0\n")
+              push_str(sb, "  adrp x2, ") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n  add x2, x2, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n  add x2, x2, x0\n")
               if ebyte {
                 ftb := field_type_span(decls, src, esp.s, esp.n, fs, fl, a)
                 fw := scalar_byte_size(src, ftb.s, ftb.n)
@@ -4984,8 +4980,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       groot := a64_gchain_root(e)
       gchainok := gwoff >= 0 and gtype.n != 0 and ty_is_scalar(gtype.s, gtype.n, decls, src)
       if gchainok {
-        gcn := str_at((src + groot.s), groot.n)
-        push_str(sb, "  adrp x0, ") ; push_str(sb, gcn) ; push_str(sb, "\n  add x0, x0, :lo12:") ; push_str(sb, gcn) ; push_str(sb, "\n  ldr x0, [x0, #") ; push_int(sb, gwoff * 8) ; push_str(sb, "]\n")
+        push_str(sb, "  adrp x0, ") ; lower_layout::push_global_label(sb, decls, src, groot.s, groot.n) ; push_str(sb, "\n  add x0, x0, :lo12:") ; lower_layout::push_global_label(sb, decls, src, groot.s, groot.n) ; push_str(sb, "\n  ldr x0, [x0, #") ; push_int(sb, gwoff * 8) ; push_str(sb, "]\n")
       }
       ## `c.v.a` — a SCALAR field of a NESTED struct LOCAL at ANY depth ≥ 2 (the base is itself a Field).
       ## Resolve the cumulative frame WORD offset (nested structs flattened) through the chain rooted at a
@@ -5154,9 +5149,8 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           usewordagg = true
         }
       }
-      gname := str_at((src + ins), inl)
       if useframe { push_str(sb, "  add x0, x29, #") ; push_int(sb, voff) ; push_str(sb, "\n") }
-      if useglob { push_str(sb, "  adrp x0, ") ; push_str(sb, gname) ; push_str(sb, "\n  add x0, x0, :lo12:") ; push_str(sb, gname) ; push_str(sb, "\n") }
+      if useglob { push_str(sb, "  adrp x0, ") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n  add x0, x0, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n") }
       if (not deepaddr) and (not useframe) and (not useglob) and (not usewordagg) { push_str(sb, "  brk #0 // unsupported addr-of\n") }
     }
     ## `deref(<scalar ptr>)` — LOAD one word through the pointer. The pointer value (a frame slot holding
@@ -6049,8 +6043,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           gnelR := i64(a64_alit_nel(a64_global_value(decls, src, bns, bnl)))
           if gnelR > 0 { push_str(sb, "  mov x1, #") ; push_int(sb, gnelR) ; push_str(sb, "\n  cmp x0, x1\n  b.lo 1f\n  brk #0 // bounds\n1:\n") }
         }
-        gcn := str_at((src + bns), bnl)
-        push_str(sb, "  adrp x2, ") ; push_str(sb, gcn) ; push_str(sb, "\n  add x2, x2, :lo12:") ; push_str(sb, gcn) ; push_str(sb, "\n  ldr x0, [x2, x0, lsl #3]\n")
+        push_str(sb, "  adrp x2, ") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  add x2, x2, :lo12:") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  ldr x0, [x2, x0, lsl #3]\n")
       }
       else if pidxI >= 0 and a64_param_gen_arr_stride(params_head, src, bns, bnl, a, decls) > 0 {
         ## `a[i]` on a GENERIC array PARAM (`a : T`, T → `[E; N]` scalar element in this instance): the
@@ -7606,7 +7599,6 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             mut voff := poff
             if pidx >= 0 { voff = 16 + pidx * 8 }
             useframe := (not isagg) and (not iscr) and (not iscre) and (not issret) and (not isenumsret) and (not iscopy) and (not isgcopy) and (not iseix) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
-            gname := str_at((src + ns), nl)
             if useframe and isout { push_str(sb, "  ldr x1, [x29, #") ; push_int(sb, voff) ; push_str(sb, "]\n  str x0, [x1]\n") }
             if useframe and (not isout) { push_str(sb, "  str x0, [x29, #") ; push_int(sb, voff) ; push_str(sb, "]\n") }
             ## agg-var copy: word-copy p's slots (soff) into q's slots (poff). Only when q has a frame home.
@@ -7622,8 +7614,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             ## slots. Loads reflect the global's CURRENT words at the copy point (a later write to the global does
             ## not touch the independent local), matching the by-value snapshot semantics.
             if isgcopy and poff >= 0 {
-              gsrc := str_at((src + vcns), vcnl)
-              push_str(sb, "  adrp x9, ") ; push_str(sb, gsrc) ; push_str(sb, "\n  add x9, x9, :lo12:") ; push_str(sb, gsrc) ; push_str(sb, "\n")
+              push_str(sb, "  adrp x9, ") ; lower_layout::push_global_label(sb, decls, src, vcns, vcnl) ; push_str(sb, "\n  add x9, x9, :lo12:") ; lower_layout::push_global_label(sb, decls, src, vcns, vcnl) ; push_str(sb, "\n")
               mut gwk := i64(0)
               while gwk < gcopyw { push_str(sb, "  ldr x0, [x9, #") ; push_int(sb, gwk * 8) ; push_str(sb, "]\n  str x0, [x29, #") ; push_int(sb, poff + gwk * 8) ; push_str(sb, "]\n") ; gwk = gwk + 1 }
             }
@@ -7659,8 +7650,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
                   push_str(sb, "  mov x1, #") ; push_int(sb, eixw * 8) ; push_str(sb, "\n  mul x0, x0, x1\n")
                   if eixla { push_str(sb, "  add x2, x0, x29\n  add x2, x2, #") ; push_int(sb, eixoff) ; push_str(sb, "\n") }
                   if eixga {
-                    eign := str_at((src + ex_var_ns(ex_index_base(v))), ex_var_nl(ex_index_base(v)))
-                    push_str(sb, "  adrp x2, ") ; push_str(sb, eign) ; push_str(sb, "\n  add x2, x2, :lo12:") ; push_str(sb, eign) ; push_str(sb, "\n  add x2, x2, x0\n")
+                    push_str(sb, "  adrp x2, ") ; lower_layout::push_global_label(sb, decls, src, ex_var_ns(ex_index_base(v)), ex_var_nl(ex_index_base(v))) ; push_str(sb, "\n  add x2, x2, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ex_var_ns(ex_index_base(v)), ex_var_nl(ex_index_base(v))) ; push_str(sb, "\n  add x2, x2, x0\n")
                   }
                   mut eck := i64(0)
                   while eck < eixw {
@@ -7672,7 +7662,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             }
             if iseix and poff < 0 { push_str(sb, "  brk #0 // array-element copy to unresolved local\n") }
             if (not isagg) and (not iscr) and (not iscre) and (not issret) and (not isenumsret) and (not iscopy) and (not isgcopy) and (not iseix) and (not useframe) and isglob {
-              push_str(sb, "  adrp x9, ") ; push_str(sb, gname) ; push_str(sb, "\n  add x9, x9, :lo12:") ; push_str(sb, gname) ; push_str(sb, "\n  str x0, [x9]\n")
+              push_str(sb, "  adrp x9, ") ; lower_layout::push_global_label(sb, decls, src, ns, nl) ; push_str(sb, "\n  add x9, x9, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ns, nl) ; push_str(sb, "\n  str x0, [x9]\n")
             }
             if (not isagg) and (not iscr) and (not iscre) and (not issret) and (not isenumsret) and (not iscopy) and (not isgcopy) and (not iseix) and (not useframe) and (not isglob) { push_str(sb, "  brk #0 // assign to unresolved var\n") }
             ## WIDE-STRUCT SRET bind `s := mk(…)`: set the one-shot destination hand-off (s's frame offset), emit
@@ -7791,7 +7781,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
                   Some(ggq) => {
                     gga := deref(arg_p(ggq))
                     if not a64_emit_enum_param_disc(gga.e, sb, a, src, params_head, body_head, decls) { emit_a64_expr(gga.e, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base) }
-                    push_str(sb, "  adrp x9, ") ; push_str(sb, gname) ; push_str(sb, "\n  add x9, x9, :lo12:") ; push_str(sb, gname)
+                    push_str(sb, "  adrp x9, ") ; lower_layout::push_global_label(sb, decls, src, ns, nl) ; push_str(sb, "\n  add x9, x9, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ns, nl)
                     push_str(sb, "\n  str x0, [x9, #") ; push_int(sb, gk * 8) ; push_str(sb, "]\n")
                     gk += 1
                     gg = gga.next
@@ -8013,8 +8003,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
               push_str(sb, "  mov x1, #") ; push_int(sb, estrideB) ; push_str(sb, "\n  mul x0, x0, x1\n")
               if eaisla { push_str(sb, "  add x0, x0, x29\n  add x0, x0, #") ; push_int(sb, aoff) ; push_str(sb, "\n") }
               if eaisga {
-                eagn := str_at((src + bns), bnl)
-                push_str(sb, "  adrp x2, ") ; push_str(sb, eagn) ; push_str(sb, "\n  add x2, x2, :lo12:") ; push_str(sb, eagn) ; push_str(sb, "\n  add x0, x0, x2\n")
+                push_str(sb, "  adrp x2, ") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  add x2, x2, :lo12:") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  add x0, x0, x2\n")
               }
               push_str(sb, "  str x0, [sp, #-16]!\n")
               if eaislit and eabyte { _stdp := a64_std_store_struct_atptr(ival, 0, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base) }
@@ -8096,8 +8085,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
                 gnelW := i64(a64_alit_nel(a64_global_value(decls, src, bns, bnl)))
                 if gnelW > 0 { push_str(sb, "  mov x1, #") ; push_int(sb, gnelW) ; push_str(sb, "\n  cmp x0, x1\n  b.lo 1f\n  brk #0 // bounds\n1:\n") }
               }
-              gcn := str_at((src + bns), bnl)
-              push_str(sb, "  adrp x2, ") ; push_str(sb, gcn) ; push_str(sb, "\n  add x2, x2, :lo12:") ; push_str(sb, gcn) ; push_str(sb, "\n  ldr x1, [sp], #16\n  str x1, [x2, x0, lsl #3]\n")
+              push_str(sb, "  adrp x2, ") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  add x2, x2, :lo12:") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  ldr x1, [sp], #16\n  str x1, [x2, x0, lsl #3]\n")
             }
             else if deepagg {
               ## `xs[i].arr[j] = P(...)` — the bounded aggregate-leaf path. The destination address is kept on
@@ -8185,8 +8173,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
               push_str(sb, "  mov x1, #") ; push_int(sb, fstrb) ; push_str(sb, "\n  mul x0, x0, x1\n")
               if fla { push_str(sb, "  add x2, x0, x29\n  add x2, x2, #") ; push_int(sb, faoff) ; push_str(sb, "\n") }
               if fga {
-                fgn := str_at((src + fins), finl)
-                push_str(sb, "  adrp x2, ") ; push_str(sb, fgn) ; push_str(sb, "\n  add x2, x2, :lo12:") ; push_str(sb, fgn) ; push_str(sb, "\n  add x2, x2, x0\n")
+                push_str(sb, "  adrp x2, ") ; lower_layout::push_global_label(sb, decls, src, fins, finl) ; push_str(sb, "\n  add x2, x2, :lo12:") ; lower_layout::push_global_label(sb, decls, src, fins, finl) ; push_str(sb, "\n  add x2, x2, x0\n")
               }
               push_str(sb, "  ldr x0, [sp], #16\n")
               if fbyte {
@@ -8286,8 +8273,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
                 gwoff := field_word_offset(decls, src, gstys, gstyn, fns, fnl, a)
                 if gwoff >= 0 {
                   gok = true
-                  gcn := str_at((src + bns), bnl)
-                  push_str(sb, "  adrp x9, ") ; push_str(sb, gcn) ; push_str(sb, "\n  add x9, x9, :lo12:") ; push_str(sb, gcn) ; push_str(sb, "\n  str x0, [x9, #") ; push_int(sb, gwoff * 8) ; push_str(sb, "]\n")
+                  push_str(sb, "  adrp x9, ") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  add x9, x9, :lo12:") ; lower_layout::push_global_label(sb, decls, src, bns, bnl) ; push_str(sb, "\n  str x0, [x9, #") ; push_int(sb, gwoff * 8) ; push_str(sb, "]\n")
                 }
               }
             } }
@@ -8303,8 +8289,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             groot := a64_gchain_root(place)
             gpok := gwoff >= 0 and gtype.n != 0 and ty_is_scalar(gtype.s, gtype.n, decls, src)
             if gpok {
-              gcn := str_at((src + groot.s), groot.n)
-              push_str(sb, "  adrp x9, ") ; push_str(sb, gcn) ; push_str(sb, "\n  add x9, x9, :lo12:") ; push_str(sb, gcn) ; push_str(sb, "\n  str x0, [x9, #") ; push_int(sb, gwoff * 8) ; push_str(sb, "]\n")
+              push_str(sb, "  adrp x9, ") ; lower_layout::push_global_label(sb, decls, src, groot.s, groot.n) ; push_str(sb, "\n  add x9, x9, :lo12:") ; lower_layout::push_global_label(sb, decls, src, groot.s, groot.n) ; push_str(sb, "\n  str x0, [x9, #") ; push_int(sb, gwoff * 8) ; push_str(sb, "]\n")
             }
             ## `c.v.a = e` — the LOCAL dual: a nested scalar-field WRITE of a struct LOCAL at ANY depth. Resolve
             ## the cumulative frame WORD offset (nested structs flattened) through the chain rooted at a struct
@@ -9538,16 +9523,14 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
     ## neutered to a NAMELESS kind-0 no-op (`lower_layout::apply_when_guards`), and a nameless global cell would
     ## emit an EMPTY label (`.align 3` / `:` / `.quad …`) that `as` rejects. As-if-absent means no cell.
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
-      gname := str_at((src + d.name_start), d.name_len)
-      push_str(sb, ".align 3\n") ; push_str(sb, gname) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ex_value_init(d.value, decls, src)) ; push_str(sb, "\n")
+      push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ex_value_init(d.value, decls, src)) ; push_str(sb, "\n")
     }
     ## a FLOAT-valued global (`mut F := 40.0`) — its `.data` cell is a `.double` (IEEE bits), not a
     ## `.quad`. Guard `d.value` on null (some kind-0 decls carry no value expr) before touching it.
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
       if unchecked bitcast(usize, d.value) != 0 {
         if expr_is_float_lit(d.value) {
-          gname := str_at((src + d.name_start), d.name_len)
-          push_str(sb, ".align 3\n") ; push_str(sb, gname) ; push_str(sb, ":\n  .double ") ; push_str(sb, str_at((src + expr_float_lit_ns(d.value)), expr_float_lit_nl(d.value))) ; push_str(sb, "\n")
+          push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .double ") ; push_str(sb, str_at((src + expr_float_lit_ns(d.value)), expr_float_lit_nl(d.value))) ; push_str(sb, "\n")
         }
       }
     }
@@ -9556,8 +9539,7 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
       if unchecked bitcast(usize, d.value) != 0 {
         if a64_value_is_agg(d.value) {
-          gname := str_at((src + d.name_start), d.name_len)
-          push_str(sb, ".align 3\n") ; push_str(sb, gname) ; push_str(sb, ":\n")
+          push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n")
           emit_a64_global_cells(d.value, sb, decls, src, a)
         }
       }
