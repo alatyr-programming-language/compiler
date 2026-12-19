@@ -7779,6 +7779,11 @@ check_accept issue1914_named_alloc
 ## the twins trap on its `alloc::with` statement (#2154) and wasm on `sys_mmap` (#1186): deviation rows
 run issue1914_named_alloc 42
 ## the three refusals (test/reject_issue1914_named_*.al) state name and line in `## expect: reject`
+## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
+## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
+## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`
+check_accept issue1913_alloc_elided
+run issue1913_alloc_elided 42
 build_reject_has value_expr_assign_view_byte_reject "or a pointer dereference [module value_expr_assign_view_byte_reject, at line 14"
 check_reject_has value_expr_assign_view_byte_reject "or a pointer dereference [module value_expr_assign_view_byte_reject, at line 14"
 ## …and the place forms the fence must NOT catch, in both the plain and the compound spelling. The

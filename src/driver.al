@@ -2357,6 +2357,20 @@ d_amb_arg := fn(amb : usize, na : ptr(mut rt::Arena)) -> ptr(Expr) {
   }
   addr
 }
+## #1913 — the §5.1 default expression of parameter `q` of `d`; the caller has FN-16's word that it has one.
+d_param_default_at := fn(d : Decl, q : usize, src : ptr(u8)) -> ptr(Expr) {
+  mut ph := d.params_head
+  mut i : usize = 0
+  while i < q {
+    pq := deref(param_p(ast::param_at(ph, "d_param_default_at: a parameter past the list's end")))
+    ph = pq.next
+    i += 1
+  }
+  pm := deref(param_p(ast::param_at(ph, "d_param_default_at: a parameter past the list's end")))
+  if not ast::param_has_default(pm, src) { panic("d_param_default_at: an elided call skips a parameter without a default") }
+  ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
+  unchecked bitcast(ptr(Expr), pm.pps)
+}
 ## If Call `e` (span cs,cl; nargs; arg head ah) omits its allocator param, splice the ambient at it.
 ## `amb` is an arena-linked expression pointer. When bit 0 is CLEAR (step 1, `alloc::with`), the
 ## ambient is a `mut Arena` local and needs `AddrOf` to become `ptr(mut Arena)`. When bit 0 is SET
@@ -2366,10 +2380,26 @@ d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Op
   di1 := d_alloc_callee(decls, cs, cl, na, src)
   if di1 != 0 {
     k := d_arena_param_idx(decls, di1 - 1, na, src)
-    p := d_param_count(decls, di1 - 1, na)
-    if k >= 0 and nargs + 1 == p {
-      nh := d_insert_arg(ah, usize(k), d_amb_arg(amb, na), na)
-      nc := Expr.Call(cs, cl, nargs + 1, nh)
+    d := deref(decl_at(Decl, rt::vec_get(decls, di1 - 1)))
+    if k >= 0 and sema::fn16_splices(d, nargs, src) {
+      ## #1913 — parameters between the written arguments and the allocator all have defaults
+      ## (FN-16's elided reading is viable): write them out so the ambient lands at index `k`.
+      mut h : Option(ptr(mut Arg)) = ah
+      mut n : usize = nargs
+      while n < usize(k) {
+        h = d_insert_arg(h, n, d_param_default_at(d, n, src), na)
+        n += 1
+      }
+      h = d_insert_arg(h, usize(k), d_amb_arg(amb, na), na)
+      n += 1
+      ## and the defaults after it, so the call sema judges is complete (read again with the allocator
+      ## written, a call short of defaults would be FN-16 ambiguous)
+      p := d_param_count(decls, di1 - 1, na)
+      while n < p {
+        h = d_insert_arg(h, n, d_param_default_at(d, n, src), na)
+        n += 1
+      }
+      nc := Expr.Call(cs, cl, n, h)
       deref(unchecked bitcast(ptr(mut Expr), e)) = nc
     }
   }
@@ -5142,7 +5172,7 @@ DIAG_CALL_ALLOC_TYPE_MARKER : usize = 6916500000000000000
 DIAG_CALL_FN19_VARIADIC_MARKER : usize = 6912000000000000000
 ## `sema::CallUnbound`'s kinds as the payload carries them: an `in` parameter, an `out` / `in out` one,
 ## an elided allocator with no ambient, and a call ambiguous between eliding the allocator and taking a
-## default (spec#171).
+## default (ill-formed by FN-16, #1913).
 DIAG_CALL_UNBOUND_KIND_PLACE : usize = 1
 DIAG_CALL_UNBOUND_KIND_ALLOC : usize = 2
 DIAG_CALL_UNBOUND_KIND_ALLOC_OR_DEFAULT : usize = 3
@@ -5183,15 +5213,15 @@ d_call_binding_msg := fn(code : usize, base : usize, in out a : rt::Arena) {
     ps := (raw / 4) % DIAG_CALL_UNBOUND_PARAM_SLOT
     pk := raw % 4
     if pk == DIAG_CALL_UNBOUND_KIND_ALLOC_OR_DEFAULT {
-      w10 := rt::fd_str(2, "the call is one argument short of a function with an allocator parameter `")
+      w10 := rt::fd_str(2, "the call can be read two ways: a positional argument binds the allocator parameter `")
     } else {
       w0 := rt::fd_str(2, "the call leaves parameter `")
     }
     if ps != 0 { w1 := rt::fd_str(2, str_at(base + ps, d_diag_ident_len(base, ps))) }
     if pk == DIAG_CALL_UNBOUND_KIND_ALLOC_OR_DEFAULT {
-      w11 := rt::fd_str(2, "` and a parameter with a default: whether the call elides the allocator (Functions §5.5) or takes the default (§5.1) is not specified yet, spec#171 — pass every argument")
+      w11 := rt::fd_str(2, "`, or the allocator is elided and a parameter with a default takes it; both readings bind every parameter and differ, so the call is ill-formed (Functions §5.5, FN-16) — write the defaulted argument out to pass the allocator, or name the arguments")
     } else if pk == DIAG_CALL_UNBOUND_KIND_ALLOC {
-      w9 := rt::fd_str(2, "` unbound: the call is one argument short of a function with this allocator parameter, read as eliding it (Functions §5.5), and no ambient allocator reaches the call (Memory §5.2.1) — pass every argument, or enclose the call in `alloc::with`; inside one, a call in a struct literal, index, array literal, lambda body, field base or `deref` is not reached yet (#1846), and the caller's own allocator parameter is not taken as the ambient yet (#1468)")
+      w9 := rt::fd_str(2, "` unbound: the call elides this allocator parameter (Functions §5.5, FN-16), and no ambient allocator reaches the call (Memory §5.2.1) — pass the allocator, or enclose the call in `alloc::with`; inside one, a call in a struct literal, index, array literal, lambda body, field base or `deref` is not reached yet (#1846)")
     } else if pk == DIAG_CALL_UNBOUND_KIND_PLACE {
       w2 := rt::fd_str(2, "` unbound: an `out` / `in out` parameter needs a mutable place argument — an `in out` parameter is always bound by one, and binding an `out` by projection is not implemented yet, #1702 (Functions §2.3)")
     } else {
