@@ -1850,8 +1850,9 @@ d_fwd_call_arity := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt:
 ## generic `Name := fn(T) -> type` constructor), that literal is really a named call. A driver pass
 ## recovers the field names by SOURCE-SCAN (the established discipline for parser-erased info), matches
 ## them to `f`'s parameters, REORDERS the value args into parameter order, and overwrites the node with
-## a `Call` (StructLit and Call have the same 4-field shape). A name/arity mismatch is fail-loud (a
-## silent 0-struct miscompile otherwise). No AST growth — names live in the source, values in the args.
+## a `Call` (StructLit and Call have the same 4-field shape). A name that binds nothing, or a parameter
+## left unbound, is a located refusal (a silent 0-struct miscompile otherwise). No AST growth — names
+## live in the source, values in the args.
 d_ident_char := fn(c : str) -> bool {
   if c == "" { return false }
   if c == " " { return false }
@@ -1956,17 +1957,88 @@ d_arg_count := fn(fhead : Option(ptr(mut Arg)), na : ptr(mut rt::Arena)) -> usiz
   loop { match g { Some(gq) => { ga := deref(arg_p(gq)); k = k + 1; g = ga.next }; None => { break } } }
   k
 }
+## #1914 — a LOCATED refusal of a named call, before sema runs: `<a><name><b> [module M, at line N, near
+## `<callee>`]`, the shape of the parser's `reject_at`. Module and line come from the published file
+## table (`lower_layout::spelling_file_at` / `spelling_module_of` / `spelling_line_at`); without one the
+## bracket says so. Six parameters, scalar-returning lookups, no syscall call: the x86 IR selector
+## takes this function and its caller `d_rewrite_named_call` (it refuses a call of more than six
+## arguments, a call returning an `Option(ModSpan)`, and an `@abi(syscall)` call), so neither goes to
+## the legacy emitter (#1993's ceiling).
+d_named_call_reject := fn(src : ptr(u8), callee : CSpan, a : str, nm : CSpan, b : str, na : ptr(mut rt::Arena)) {
+  cs := callee.s
+  cl := callee.n
+  mut mb := rt::strbuf(deref(na), 512 + nm.n + cl)
+  k1 := rt::push_str(mb, a)
+  k2 := rt::push_str(mb, str_at((src + nm.s), nm.n))
+  k3 := rt::push_str(mb, b)
+  fo : Option(u64) = lower_layout::spelling_file_at(src, cs)
+  match fo {
+    Some(fk) => {
+      ms : lower_layout::ModSpan = lower_layout::spelling_module_of(fk)
+      ln := lower_layout::spelling_line_at(src, cs)
+      k4 := rt::push_str(mb, " [module ")
+      k5 := rt::push_str(mb, str_at((src + ms.s), ms.l))
+      k6 := rt::push_str(mb, ", at line ")
+      k7 := rt::push_int(mb, i64(ln))
+      k8 := rt::push_str(mb, ", near `")
+    }
+    None => { k11 := rt::push_str(mb, " [no source position published, near `") }
+  }
+  k12 := rt::push_str(mb, str_at((src + cs), cl))
+  ## unchecked-ok: the message buffer's base read as an address to view it as a `str`
+  mbi := unchecked bitcast(usize, rt::strbuf_base(mb))
+  ## unchecked-ok: the same address back as a byte pointer
+  mbp := unchecked bitcast(ptr(u8), mbi)
+  ## the computed head of the message on fd 2, then `panic` with its literal tail (fd 2, exit 1):
+  ## the IR builder takes no `panic` of a computed message, and the x86 IR selector refuses a direct
+  ## `rt::sys_exit` syscall call, so this is the one shape that keeps the function on the shared IR
+  wm := rt::fd_str(2, str_at(mbp, rt::buf_len(mb)))
+  panic("`]")
+}
 ## Rewrite a named-call StructLit `f(b = e1, a = e0)` in place to a positional `Call(f, e0, e1)`:
-## match each field name to a parameter and reorder the value args. Fail-loud on any name/arity mismatch.
-d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fhead : Option(ptr(mut Arg)), di : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
-  arity := (deref(decl_at(Decl, rt::vec_get(decls, di)))).arity
+## match each field name to a parameter and reorder the value args (Functions §5.2).
+## #1914 — every parameter the call does not name is bound as §5.3/§5.5 say, so the positional call
+## the rewrite builds is COMPLETE: an `in` parameter with a §5.1 default takes its default expression,
+## and the allocator parameter (§5.5; the `ptr(mut Arena)` one `d_arena_param_idx` finds) takes the
+## ambient `amb` (the tagged pointer `d_amb_arg` reads: step 1 `alloc::with`, step 2 the enclosing
+## function's own allocator parameter). With every argument named, the positional arguments reach no
+## parameter, so FN-16's two readings are one binding and the allocator is elided. A parameter left
+## over with nothing to bind it, a name that matches no parameter, and a name given twice are refused,
+## located at the callee.
+d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fhead : Option(ptr(mut Arg)), di : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), amb : usize) {
+  dd := deref(decl_at(Decl, rt::vec_get(decls, di)))
+  arity := dd.arity
   m := d_arg_count(fhead, na)
-  if m != arity { panic("selfhost: named call argument count does not match the function's arity") }
+  callee := CSpan(s = ss, n = sl)
+  ## every written name binds exactly one parameter, once
+  mut jn : usize = 0
+  while jn < m {
+    fnj := d_field_name_at(src, ss + sl, jn)
+    mut hit := false
+    mut q : usize = 0
+    while q < arity {
+      pq := d_param_name_at(decls, di, q, na)
+      if fnj.n != 0 { if str_at((src + fnj.s), fnj.n) == str_at((src + pq.s), pq.n) { hit = true } }
+      q += 1
+    }
+    if not hit { d_named_call_reject(src, callee, "selfhost: the named argument `", fnj, "` matches no parameter of the callee (Functions §5.2)", na) }
+    mut jp : usize = 0
+    while jp < jn {
+      fnp := d_field_name_at(src, ss + sl, jp)
+      if str_at((src + fnp.s), fnp.n) == str_at((src + fnj.s), fnj.n) { d_named_call_reject(src, callee, "selfhost: the argument `", fnj, "` is named twice (Functions §5.3)", na) }
+      jp += 1
+    }
+    jn += 1
+  }
+  el := d_arena_param_idx(decls, di, na, src)
+  mut ph := dd.params_head
   ## build the reordered arg list: output position p = the value whose field name == param p's name.
   mut head : Option(ptr(mut Arg)) = Option.None
   mut tail : Option(ptr(mut Arg)) = Option.None
   mut p : usize = 0
   while p < arity {
+    pm := deref(param_p(ast::param_at(ph, "d_rewrite_named_call: a parameter past the list's end")))
+    ph = pm.next
     pn := d_param_name_at(decls, di, p, na)
     ## find the source-order field j whose name matches param p
     mut j := 0
@@ -1976,11 +2048,25 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
       if fn0.n != 0 { if str_at((src + fn0.s), fn0.n) == str_at((src + pn.s), pn.n) { found = j } }
       j = j + 1
     }
-    if found < 0 { panic("selfhost: named call argument does not match any parameter name") }
-    ve := d_arg_e_at(fhead, usize(found), na)
-    argh := parser::gnode(na, Arg(e = ve, next = Option.None))
-    match tail { Some(tl0) => { parser::set_arg_next(na, tl0, Option.Some(argh)) }; None => { head = Option.Some(argh) } }
-    tail = Option.Some(argh)
+    mut vo : Option(ptr(Expr)) = Option(ptr(Expr)).None
+    if found >= 0 { vo = Option(ptr(Expr)).Some(d_arg_e_at(fhead, usize(found), na)) }
+    else if i64(p) == el {
+      if amb == 0 { d_named_call_reject(src, callee, "selfhost: the named call leaves the allocator parameter `", pn, "` unbound: no `alloc::with` encloses it and the calling function has no allocator parameter; pass it explicitly (Functions §5.5, step 4)", na) }
+      vo = Option(ptr(Expr)).Some(d_amb_arg(amb, na))
+    } else if ast::param_has_default(pm, src) {
+      ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
+      vo = Option(ptr(Expr)).Some(unchecked bitcast(ptr(Expr), pm.pps))
+    } else {
+      d_named_call_reject(src, callee, "selfhost: the named call leaves parameter `", pn, "` unbound: it has no default, so it needs an argument (Functions §2.3, §5.1)", na)
+    }
+    match vo {
+      Some(ve) => {
+        argh := parser::gnode(na, Arg(e = ve, next = Option.None))
+        match tail { Some(tl0) => { parser::set_arg_next(na, tl0, Option.Some(argh)) }; None => { head = Option.Some(argh) } }
+        tail = Option.Some(argh)
+      }
+      None => { panic("d_rewrite_named_call: a parameter neither bound nor refused") }
+    }
     p = p + 1
   }
   nc := Expr.Call(ss, sl, arity, head)
@@ -1994,7 +2080,8 @@ d_rewrite_fwd_expr := fn(e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena)
       mut g : Option(ptr(mut Arg)) = fhead
       loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_rewrite_fwd_expr(ga.e, decls, na, src); g = ga.next }; None => { break } } }
       di := d_value_fn_idx(decls, ss, sl, na, src)
-      if di != 0 { d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src) }
+      ## #1914 — a named call `d_elide_alloc_expr` did not reach has no ambient to give an omitted allocator
+      if di != 0 { d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, 0) }
     }
     Expr::Unchecked(inner) => { d_rewrite_fwd_expr(inner, decls, na, src) }
     Expr::Try(inner) => { d_rewrite_fwd_expr(inner, decls, na, src) }
@@ -2254,6 +2341,22 @@ d_insert_arg := fn(ah : Option(ptr(mut Arg)), k : usize, ae : ptr(Expr), na : pt
   }
   ah
 }
+## The argument an elided allocator takes from the non-zero ambient `amb`, an arena-linked expression
+## pointer. When bit 0 is CLEAR (step 1, `alloc::with`), the ambient is a `mut Arena` local and needs
+## `AddrOf` to become `ptr(mut Arena)`. When bit 0 is SET (step 2, the enclosing function's own
+## parameter, #1468), the ambient IS the `ptr(mut Arena)` — used directly, no `AddrOf`.
+d_amb_arg := fn(amb : usize, na : ptr(mut rt::Arena)) -> ptr(Expr) {
+  ## unchecked-ok: amb is an arena-linked Expr pointer carried as usize (the tagged-pointer convention)
+  mut addr : ptr(Expr) = unchecked bitcast(ptr(Expr), amb)
+  if amb % 2 == 1 {
+    ## unchecked-ok: strip the tag bit to recover the arena-linked Expr pointer
+    addr = unchecked bitcast(ptr(Expr), amb - 1)
+  } else {
+    ## unchecked-ok: wrap the arena-linked Expr pointer in a new AddrOf node
+    addr = unchecked bitcast(ptr(Expr), parser::newnode(na, Expr.AddrOf(addr)))
+  }
+  addr
+}
 ## If Call `e` (span cs,cl; nargs; arg head ah) omits its allocator param, splice the ambient at it.
 ## `amb` is an arena-linked expression pointer. When bit 0 is CLEAR (step 1, `alloc::with`), the
 ## ambient is a `mut Arena` local and needs `AddrOf` to become `ptr(mut Arena)`. When bit 0 is SET
@@ -2265,18 +2368,7 @@ d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Op
     k := d_arena_param_idx(decls, di1 - 1, na, src)
     p := d_param_count(decls, di1 - 1, na)
     if k >= 0 and nargs + 1 == p {
-      ## §5.5 step 2 (#1468): when `amb` is tagged (bit 0 set via +1), the ambient IS the
-      ## ptr(mut Arena) parameter — inject its Var directly. Step 1: wrap in AddrOf.
-      ## unchecked-ok: amb is an arena-linked Expr pointer carried as usize (the tagged-pointer convention)
-      mut addr : ptr(Expr) = unchecked bitcast(ptr(Expr), amb)
-      if amb % 2 == 1 {
-        ## unchecked-ok: strip the tag bit to recover the arena-linked Expr pointer
-        addr = unchecked bitcast(ptr(Expr), amb - 1)
-      } else {
-        ## unchecked-ok: wrap the arena-linked Expr pointer in a new AddrOf node
-        addr = unchecked bitcast(ptr(Expr), parser::newnode(na, Expr.AddrOf(addr)))
-      }
-      nh := d_insert_arg(ah, usize(k), addr, na)
+      nh := d_insert_arg(ah, usize(k), d_amb_arg(amb, na), na)
       nc := Expr.Call(cs, cl, nargs + 1, nh)
       deref(unchecked bitcast(ptr(mut Expr), e)) = nc
     }
@@ -2297,7 +2389,18 @@ d_elide_alloc_expr := fn(e : ptr(Expr), amb : usize, decls : rt::Vec, na : ptr(m
     ## #992 — a `match` is lexical scope like any block (Memory §5.2.1): its scrutinee and its arms are
     ## inside the enclosing `alloc::with`, and an `alloc::with` written in an arm is reached through it.
     Expr::Match(sc, ah) => { d_elide_alloc_expr(sc, amb, decls, na, src); d_elide_alloc_arms(ah, amb, decls, na, src) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StructLit | Expr::Field
+    ## #1914 — a named call (a `StructLit` naming a value function, see `d_rewrite_named_call`) is
+    ## rewritten HERE, where the ambient is known, so an allocator it omits takes it. Its arguments are
+    ## call arguments, walked like a `Call`'s; a real struct literal's fields are still not (#1846).
+    Expr::StructLit(ss, sl, nf, fhead) => {
+      di := d_value_fn_idx(decls, ss, sl, na, src)
+      if di != 0 {
+        mut g : Option(ptr(mut Arg)) = fhead
+        loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_elide_alloc_expr(ga.e, amb, decls, na, src); g = ga.next }; None => { break } } }
+        d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, amb)
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Field
       | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
