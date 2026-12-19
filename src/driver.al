@@ -6738,6 +6738,30 @@ mut D_BACKEND := 0
 ## AArch64 switches to the caller-module span for the one permitted injected mono closure.
 mut D_EMS : usize = 0
 mut D_EML : usize = 0
+## #1740 — the decl index + 1 of the function a BARE call names through a named alias of the calling
+## module `[ms,ml)` (`h := lower::a::a_helper`, then `h()`), else 0. Modules §4.1: an alias is erased and
+## names the declaration its path names, so the call is that declaration's. x86_64 answers it with
+## `lower::binding_callee_idx` (`callee_decl_idx`'s fallback); this asks the same resolver, so the twins
+## and x86_64 cannot disagree on the target. Only a name the calling module does not itself declare as
+## a function is an alias call: its own function is the ordinary bare call, left as it is.
+d_alias_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
+  if cl == 0 or d_colon_pos(src, cs, cl) >= 0 { return 0 }
+  cnt := rt::vec_len(decls)
+  mut i : usize = 0
+  while i < cnt {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.is_fn and d.name_len == cl and d_mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) {
+      if str_at((src + d.name_start), d.name_len) == str_at((src + cs), cl) { return 0 }
+    }
+    i += 1
+  }
+  mut dv := decls
+  bi := lower::binding_callee_idx(ptr(dv), src, cs, cl, ms, ml)
+  if bi < 0 { return 0 }
+  td := deref(decl_at(Decl, rt::vec_get(decls, usize(bi))))
+  if not td.is_fn or td.is_generic or td.name_len == 0 { return 0 }
+  usize(bi) + 1
+}
 d_qual_target_ok := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   di := d_qual_target(cs, cl, ms, ml, decls, src)
   if di == 0 { return 0 }
@@ -6793,6 +6817,11 @@ d_mark_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
     }
     return
   }
+  ## #1740: a bare call through a named alias reaches the aliased function, which `d_qual_expr` names.
+  ai := d_alias_callee(cs, cl, ms, ml, decls, src)
+  if ai != 0 {
+    if rt::rec_get(kb, ai - 1) == 0 { rt::rec_set(kb, ai - 1, 1) ; D_KEEP_CHANGED = 1 }
+  }
   cnt := rt::vec_len(decls)
   mut i : usize = 0
   while i < cnt {
@@ -6847,6 +6876,7 @@ d_qual_expr := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : p
         D_QUAL_ARGS = ah
         mut di := d_qual_target_ok(cs, cl, ms, ml, decls, src)
         if di == 0 { di = d_own_syscall(cs, cl, ms, ml, decls, src) }
+        if di == 0 { di = d_alias_callee(cs, cl, ms, ml, decls, src) }
         if di != 0 {
           td := deref(decl_at(Decl, rt::vec_get(decls, di - 1)))
           nc := Expr.Call(td.name_start, td.name_len, nargs, ah)
@@ -7021,7 +7051,10 @@ d_qual_sweep := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), keep
 ## global — the two decl shapes the module-unaware backends name by the source identifier.)
 d_emits_bare_label := fn(d : Decl) -> bool {
   if d.kind == 1 { return true }
-  return d.is_fn == false and d.kind == 0 and d.arity == 0 and unchecked bitcast(usize, d.value) != 0
+  ## #1740: a binding `mk := m::mk` (an alias, or a brand) is kind 0 with a placeholder value and its
+  ## path in the `ret` span; it is erased (Modules §4.1) and emits no label, so it is no module value
+  ## (`ret_tl == 0`, as `lower`'s data emitter tells them apart) and cannot clash with `m::mk`.
+  return d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and unchecked bitcast(usize, d.value) != 0
 }
 
 ## Do two KEPT decls emit the SAME bare label? The module-unaware backends have exactly one label per
