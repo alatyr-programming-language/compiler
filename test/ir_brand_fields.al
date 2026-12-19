@@ -3,7 +3,8 @@
 ## representation (Types §4.4, §5.4), one word per field here. `mk` (struct result), `sum` (by-value
 ## parameter, field reads), `bump` (field writes through a pointer) and `main` are IR-built on x86_64;
 ## `lround` holds a float local, which keeps it on the legacy emitter, so the struct crosses between
-## IR-built and legacy code in both directions, by value and as a result.
+## IR-built and legacy code in both directions, by value and as a result. The twins trap on the brand
+## conversion `Id(i)` (#1197), as on every brand-constructing fixture.
 Id := brand(u64)
 Off := brand(i64)
 Wd := usize
