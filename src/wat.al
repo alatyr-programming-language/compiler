@@ -8547,7 +8547,9 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
     ## NAMELESS kind-0 no-op (`lower_layout::apply_when_guards`); a nameless `(global $ …)` is not valid WAT.
     ## As-if-absent means no cell. The three aggregate-global walkers carry the same guard so the
     ## linear-memory offsets they compute stay in agreement.
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
+    ## #1740: a binding `mk := m::mk` (an alias or a brand, `ret_tl != 0`) is erased and emits no symbol
+    ## (Modules §4.1, §9), as x86_64's data emitter skips it; its cell `mk` collided with the function.
+    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
       push_str(sb, "  (global $")
       ir::put_symbol_name(sb, src, d.name_start, d.name_len)
       push_str(sb, " (mut i64) (i64.const ")
