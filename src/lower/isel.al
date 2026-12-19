@@ -26,10 +26,9 @@
 ## address operand `$k` is `leaq <its offset>(%rbp)`. `load`/`store` take the width from the IR type,
 ## `copy`/`zero` are `rep movsb`/`rep stosb` (%rdi, %rsi, %rcx are caller-saved).
 ##
-## A selector may REFUSE a function (an op it does not select, a call with more than 6 arguments — a
-## parameter past the sixth is read from the caller's stack, a pushed argument is not modelled yet
-## (#2125) —, a declaration whose label the legacy emitter
-## spells specially); the caller then rewinds the output and emits the function the legacy way.
+## A selector may REFUSE a function (an op it does not select, a stack argument or parameter beside a
+## hidden result pointer (#2125 slice 3), a declaration whose label the legacy emitter spells
+## specially); the caller then rewinds the output and emits the function the legacy way.
 ##
 ## The file shares its stem with the three twins' selectors (#871: same-stem child modules share one
 ## namespace), so every name here carries the `sx_`/`Sx`/`x86_` prefix, as theirs carry their own.
@@ -68,8 +67,8 @@ sx_rb := fn(r : SxR) -> str {
   match r { XrAx => { "%al" }; XrCx => { "%cl" }; XrDx => { "%dl" }; XrDi => { "%dil" }; XrSi => { "%sil" }; XrR8 => { "%r8b" }; XrR9 => { "%r9b" } }
 }
 ## The integer argument registers of the legacy convention, by position (six; a seventh argument
-## travels on the stack: a parameter is read from there, `sx_stack_param_off`, while a call still
-## refuses one, #2125).
+## travels on the stack, #2125: a parameter is read from there, `sx_stack_param_off`, and a call pushes
+## it, `sx_push_stack_args`).
 sx_argreg := fn(i : usize) -> Option(SxR) {
   if i == 0 { return Option(SxR).Some(SxR.XrDi) }
   if i == 1 { return Option(SxR).Some(SxR.XrSi) }
@@ -723,9 +722,30 @@ sx_sret_ret := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), so 
   sx_put(sb, "  movq %rdi, %rax\n")
   true
 }
+## #2125 slice 2: the words a call pushes below its register arguments — the seventh and later of `n`
+## arguments, and one pad word when their count is odd — FN-10, ABI appendix §2 and §4.1 (SysV,
+## `stack_align` 16). The frame keeps %rsp on a 16-byte boundary in the body (`ftop` is rounded to 16),
+## so an even word count leaves it there at the `call`. Legacy `emit_call_args` pushes the same words
+## (`nstack_args`, `align_pad`), so the callee reads them where `sx_stack_param_off` and the legacy
+## parameter spill do.
+sx_stack_words := fn(n : usize) -> usize {
+  if n <= SX_MAX_ARGS { return 0 }
+  ns := n - SX_MAX_ARGS
+  ns + ns % 2
+}
+## #2125 slice 2: push arguments `n-1` down to the seventh of the call at `ip`, the seventh last (at the
+## lowest address, `16(%rbp)` in the callee), after the pad word when their count is odd.
+sx_push_stack_args := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), n : usize) {
+  if (n - SX_MAX_ARGS) % 2 != 0 { sx_put(sb, "  subq $8, %rsp\n") }
+  mut j := n
+  while j > SX_MAX_ARGS {
+    j = j - 1
+    av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
+    sx_put(sb, "  pushq "); sx_int(sb, sx_off(av)); sx_put(sb, "(%rbp)\n")
+  }
+}
 sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt::Arena) -> bool {
   n := ir::i_n(ip)
-  if n > SX_MAX_ARGS { return false }
   cio : Option(u64) = sx_sym_di(x, ip)
   match cio {
     Some(ci) => {
@@ -756,8 +776,12 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       ## #1813: an instance's `-> T` result is not a plain struct to `fn_returns_sret` (#1324), so it
       ## keeps the register ceiling below.
       srt := not inst and sx_sret(x, cd, a)
+      ## #2125 slice 2: past the sixth, arguments are pushed (`sx_push_stack_args`). Under the hidden
+      ## result pointer the stack starts one argument earlier; that shift is slice 3's, so a sixth
+      ## argument there still finds no register and the call is refused below.
+      if not srt and n > SX_MAX_ARGS { sx_push_stack_args(sb, x, ip, n) }
       mut j : usize = 0
-      while j < n {
+      while j < n and (srt or j < SX_MAX_ARGS) {
         av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
         ro : Option(SxR) = sx_argreg_h(j, srt)
         match ro { Some(r) => { sx_ldv(sb, r, av) }; None => { return false } }
@@ -768,6 +792,12 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       if inst { emit_generic_label(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) }
       else if nvw { sx_nv_label(sb, x.src, cd) } else { emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len) }
       sx_put(sb, "\n")
+      ## #2125 slice 2: the caller takes back the words it pushed (SysV); `addq` leaves the result
+      ## registers alone.
+      if not srt {
+        sw := sx_stack_words(n)
+        if sw != 0 { sx_put(sb, "  addq $"); sx_u(sb, sw * 8); sx_put(sb, ", %rsp\n") }
+      }
       ## #1813: the callee wrote an sret result into the frame object already.
       if srt { return true }
       ## Slice 3d: an aggregate result arrives in %rax, %rdx, … — x86_64's legacy convention for a
