@@ -7768,6 +7768,22 @@ run cf13_lit_bound_range 42
 run_a64 cf13_lit_bound_range 42
 run_rv64 cf13_lit_bound_range 42
 run_wat cf13_lit_bound_range 42
+## #1914 / Functions §5.1–§5.5 (FN-16): a named call omits a defaulted parameter or the allocator, and an
+## unbound parameter, an unknown name and an allocator with no ambient are refused, located.
+check_accept issue1914_named_default
+run issue1914_named_default 42
+run_a64 issue1914_named_default 42
+run_rv64 issue1914_named_default 42
+run_wat issue1914_named_default 42
+check_accept issue1914_named_alloc
+## the twins trap on its `alloc::with` statement (#2154) and wasm on `sys_mmap` (#1186): deviation rows
+run issue1914_named_alloc 42
+## the three refusals (test/reject_issue1914_named_*.al) state name and line in `## expect: reject`
+## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
+## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
+## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`
+check_accept issue1913_alloc_elided
+run issue1913_alloc_elided 42
 build_reject_has value_expr_assign_view_byte_reject "or a pointer dereference [module value_expr_assign_view_byte_reject, at line 14"
 check_reject_has value_expr_assign_view_byte_reject "or a pointer dereference [module value_expr_assign_view_byte_reject, at line 14"
 ## …and the place forms the fence must NOT catch, in both the plain and the compound spelling. The
@@ -10001,7 +10017,7 @@ build_reject_has reject_nested_tuple_deep "nested mixed-kind tuple element acces
 build_reject_has reject_nested_tuple_write_deep "nested mixed-kind tuple element access"
 ## FN §5.1: NAMED call arguments — out-of-order diff(b=8, a=50) reorders to diff(50,8)=42; unknown name = fail-loud.
 run named_args 42
-build_reject_has reject_named_arg_unknown "named call argument does not match"
+build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
