@@ -5640,27 +5640,8 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
                 w = w + r.n
               }
               None => {
-                fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
-                so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
-                match so {
-                  Some(sub) => {
-                    if ib_st_is_enum(bp, sub) {
-                      if ib_st_is_folded(bp, sub) {
-                        if sub.size != 8 { return ib_image_no(pm, IbImgNo.InFolded) }
-                      } else {
-                        if not ib_enum_scalar_comps(bp, a, sub) { return ib_image_no(pm, IbImgNo.InEnumAgg) }
-                        if sub.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, fsp.s, fsp.n, a)) { return ib_image_no(pm, IbImgNo.InImage) }
-                      }
-                    } else {
-                      if ib_st_levered(bp, a, sub) { return ib_image_no(pm, IbImgNo.InImage) }
-                      co : Option(Construct) = ib_struct_image_why(bp, a, sub, IbNk.NkNone, pm)
-                      match co { Some(cc) => { return co }; None => {} }
-                    }
-                    if sub.size % 8 != 0 { return ib_image_no(pm, IbImgNo.InImage) }
-                    w = w + sub.size / 8
-                  }
-                  None => { return ib_image_no(pm, IbImgNo.InImage) }
-                }
+                co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, pm, w)
+                match co { Some(cc) => { return co }; None => {} }
               }
             }
           }
@@ -5672,6 +5653,37 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
   }
   if w == 0 or st.size != 8 * w { return ib_image_no(pm, IbImgNo.InImage) }
   Option(Construct).None
+}
+## IR-39 (#1786): a field of the aggregate type spelled `[ts, ts+tl)` — neither a kernel scalar nor a
+## fixed array — as `ib_struct_image_why` admits it: a niche-folded `Option(ptr(T))` of one word, an enum
+## of scalar components (`1 + enum_inst_words` words), or a struct whose own image passes with no
+## sub-word scalar. Adds its words to `w`, or answers the cause (labelled by `pm`). Shared by the image
+## rule and the word-prefix rule (`ib_prefix_field`), so the two prove a child the same way.
+ib_agg_child_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl : usize, pm : bool, in out w : usize) -> Option(Construct) {
+  bv : IbB = deref(bp)
+  fsp : IbSpan = ib_type_span_full(bv.src, ts, tl)
+  so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
+  match so {
+    Some(sub) => {
+      if ib_st_is_enum(bp, sub) {
+        if ib_st_is_folded(bp, sub) {
+          if sub.size != 8 { return ib_image_no(pm, IbImgNo.InFolded) }
+        } else {
+          if not ib_enum_scalar_comps(bp, a, sub) { return ib_image_no(pm, IbImgNo.InEnumAgg) }
+          if sub.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, fsp.s, fsp.n, a)) { return ib_image_no(pm, IbImgNo.InImage) }
+        }
+      } else {
+        if ib_st_levered(bp, a, sub) { return ib_image_no(pm, IbImgNo.InImage) }
+        co : Option(Construct) = ib_struct_image_why(bp, a, sub, IbNk.NkNone, pm)
+        match co { Some(cc) => { return co }; None => {} }
+      }
+      if sub.size % 8 != 0 { return ib_image_no(pm, IbImgNo.InImage) }
+      w = w + sub.size / 8
+      return Option(Construct).None
+    }
+    None => {}
+  }
+  ib_image_no(pm, IbImgNo.InImage)
 }
 ## The label of refusal `why`: the parameter family when `pm`, the `deref` one otherwise.
 ib_image_no := fn(pm : bool, why : IbImgNo) -> Option(Construct) {
@@ -5965,8 +5977,9 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
 }
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
-## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar or
-## a fixed array of 8-byte kernel scalars (`ib_arr_of`), carries no layout attribute, and sits at byte
+## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar,
+## a fixed array of 8-byte kernel scalars (`ib_arr_of`) or — before it, epic #1992 — an aggregate child
+## IR-39's image rule proves (`ib_agg_child_why`), carries no layout attribute, and sits at byte
 ## `8 * w`, `w` the words before it, in `lower_layout::field_byte_place` — the place x86_64's legacy
 ## emitter reads and writes (`ib_struct_image_why`). Such a field has that offset whatever the children
 ## after it turn out to be (Types §6.1: declaration order). A levered (`@packed`, BYTE-tier), `@align`
@@ -6013,7 +6026,13 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
                 if fd.wsize != r.n { return Option(IbFld).None }
                 w = w + r.n
               }
-              None => { return Option(IbFld).None }
+              ## An aggregate child the image rule proves (a niche-folded `Option(ptr(T))`, an enum of
+              ## scalar components, a word-image struct): its words, and the next field's `8 * w` check
+              ## holds the count against `field_byte_place`.
+              None => {
+                co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, false, w)
+                match co { Some(cc) => { return Option(IbFld).None }; None => {} }
+              }
             }
           }
         }
