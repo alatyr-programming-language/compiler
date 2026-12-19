@@ -52,7 +52,9 @@
 #   are recorded as the PENDING follow (target/queue/pending-follow/), and the next merge the queue
 #   composes onto that object carries them inside the merge commit — `land.sh --follow-into-merge`, a
 #   `Baselines-follow: <gated sha>` section quoting the lines, checked by land.sh's follow_merge_ok and
-#   the queue's own queue_follow_merge_ok — before that merge is gated. The xbackend move is deferred
+#   the queue's own queue_follow_merge_ok — before that merge is gated. A member that moves the same
+#   baseline line rides too: the two moves compose, `member - base + follow`, and the merge's
+#   `Baselines-composed:` lines say so (#2164). The xbackend move is deferred
 #   too (#2079). Nothing is published for the gates to read: a gate reads its line only from the tree
 #   under test or origin/main's history (scripts/pending_follow.sh) — the queue's gate from the merge
 #   that carries the follow, a gate on an older base from that merge once it landed, and a gate in the
@@ -579,7 +581,7 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=255  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151
+QUEUE_SELFTEST_EXPECTED=258  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1214,9 +1216,13 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     sed 's/^src=4022$/src=4025/' scripts/ir_census.src.baseline > f && mv f scripts/ir_census.src.baseline
     git commit -q -am 'chore(gates): a later follow' -m body; git tag moved2
     git merge -q --no-ff -m 'merge #7: member' member; git tag stale2
-    git switch -q -c bm gated; sed 's/^lib=218$/lib=219/' scripts/ir_census.src.baseline > f && mv f scripts/ir_census.src.baseline
-    git commit -q -am 'feat: a member that moves a floor' -m body; git tag bmember
+    git switch -q -c bm gated; sed 's/^src=4022$/src=4022 + 0/' scripts/ir_census.src.baseline > f && mv f scripts/ir_census.src.baseline
+    git commit -q -am 'feat: a member whose floor line is no plain number' -m body; git tag bmember
     git switch -q --detach gated; git merge -q --no-ff -m 'merge #7: member' bmember; git tag bmerged
+    git switch -q -c cm gated; sed 's/^src=4022$/src=4025/' scripts/ir_census.src.baseline > f && mv f scripts/ir_census.src.baseline
+    sed 's/^src=1772$/src=1760/' scripts/ir_census.x86legacy.baseline > f && mv f scripts/ir_census.x86legacy.baseline
+    git commit -q -am 'feat: a member that moves the lines the follow moves' -m body; git tag cmember
+    git switch -q --detach gated; git merge -q --no-ff -m 'merge #7: member' cmember; git tag cmerged
     git switch -q -c xm gated; sed 's/^wasm=2094$/wasm=2095/' scripts/ir_census.targets.baseline > f && mv f scripts/ir_census.targets.baseline
     git commit -q -am 'feat: a member that moves a baseline the follow does not' -m body; git tag xmember
     git switch -q --detach gated; git merge -q --no-ff -m 'merge #7: member' xmember; git tag xmerged
@@ -1324,12 +1330,33 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_apply_pending >/dev/null 2>&1; rc=$?
   [ "$rc" = 0 ] && [ ! -s "$pt/ql" ] && [ -z "$QUEUE_FOLLOW_CARRIED" ] && [ "$(git rev-parse HEAD)" = "$pm" ] && ! queue_pending_get
   _ck $? "pending-follow-carried-again-past-the-merge-that-carries-it(rc=$rc $(cat "$pt/ql"))"
-  # land.sh refuses the carrying merge (its member moves a floor file): published on the gated object.
+  # land.sh refuses the carrying merge (its member's src floor is no plain number, so the two moves do
+  # not compose, #2164): published on the gated object.
   queue_pending_record "$pg" "$pt/gate.log" 7; : > "$pt/ql"; git switch -q --detach bmerged
   queue_apply_pending >/dev/null 2>&1; rc=$?; po="$(_pub gated)"
   [ "$rc" = 3 ] && [ -n "$po" ] && [ -z "$QUEUE_FOLLOW_CARRIED" ] && ! queue_pending_get &&
     git show "$po:scripts/ir_census.src.baseline" | grep -qx 'src=4030'
   _ck $? "refused-pending-follow-was-not-published(rc=$rc $(cat "$pt/ql"))"
+  # #2164: a member moving the SAME lines (src floor 4022 -> 4025, src ceiling 1772 -> 1760) carries
+  # the follow (4022 -> 4030, 1772 -> 1700) composed: src=4033 and src=1688, one merge, nothing
+  # published, no follow commit; the queue's check refuses a wrong composition or an unsaid one.
+  queue_pending_record "$pg" "$pt/gate.log" 7; : > "$pt/ql"; git switch -q --detach cmerged
+  queue_apply_pending >/dev/null 2>&1; rc=$?; pc="$(git rev-parse HEAD)"
+  [ "$rc" = 0 ] && [ ! -s "$pt/ql" ] && [ "$QUEUE_FOLLOW_CARRIED" = "$pg" ] &&
+    [ "$(git rev-parse "$pc^1") $(git rev-parse "$pc^2")" = "$pg $(git rev-parse cmember)" ] &&
+    git show "$pc:scripts/ir_census.src.baseline" | grep -qx 'src=4033' &&
+    git show "$pc:scripts/ir_census.x86legacy.baseline" | grep -qx 'src=1688' &&
+    [ "$(git log -1 --format=%B "$pc" | grep -c '^Baselines-composed: ')" = 2 ] &&
+    queue_follow_merge_ok "$(git rev-parse cmerged)" "$pc" "$PF_DIR/lines" "$pg" && _nofollow "$pg" "$pc"
+  _ck $? "follow-not-carried-composed-on-a-member-moving-the-same-lines(rc=$rc $(cat "$pt/ql"))"
+  pm="$(GIT_INDEX_FILE="$pi" git read-tree "$pc" && GIT_INDEX_FILE="$pi" git update-index --cacheinfo \
+      "100644,$(git show "$pc:scripts/ir_census.src.baseline" | sed 's/^src=4033$/src=4030/' | git hash-object -w --stdin),scripts/ir_census.src.baseline" &&
+      git log -1 --format=%B "$pc" | git commit-tree "$(GIT_INDEX_FILE="$pi" git write-tree)" -p "$pg" -p "$(git rev-parse cmember)")"; rm -f "$pi"
+  ! queue_follow_merge_ok "$(git rev-parse cmerged)" "$pm" "$PF_DIR/lines" "$pg"; _ck $? follow-merge-queue-check-took-a-composition-that-dropped-the-member-move
+  pm="$(git log -1 --format=%B "$pc" | grep -v 'scripts/ir_census.x86legacy.baseline src: the member moves' |
+        git commit-tree "$pc^{tree}" -p "$pg" -p "$(git rev-parse cmember)")"
+  ! queue_follow_merge_ok "$(git rev-parse cmerged)" "$pm" "$PF_DIR/lines" "$pg"; _ck $? follow-merge-queue-check-took-a-composed-line-the-message-does-not-say
+  queue_pending_clear
   # #2143: a member moving a DISJOINT baseline (targets) carries the follow (src floor, x86 ceiling)
   # beside its own move: nothing published, the merge holds both; the solo check agrees, and refuses a
   # carrier that dropped the member's move.
@@ -2066,7 +2093,7 @@ queue_pending_clear() { [ "$DRY" = 0 ] || return 0; rm -rf "$PF_DIR"; }
 ## moved by exactly the gate's new + x86fix figures and every other line byte for byte; and C's message
 ## is M's with the `Baselines-follow: <gated>` section.
 queue_follow_merge_ok() { # composed-merge carrying-merge lines gated -> 0 ok, 1 not
-  local m="$1" c="$2" fl f files want p1 lf rc xb=scripts/xbackend_diff.baseline
+  local m="$1" c="$2" fl f files want p1 mb lf rc xb=scripts/xbackend_diff.baseline
   [ "$(git rev-list --parents -n 1 "$c" 2>/dev/null | cut -d' ' -f2-)" = "$(git rev-list --parents -n 1 "$m" 2>/dev/null | cut -d' ' -f2-)" ] &&
     [ "$(git rev-list --parents -n 1 "$m" 2>/dev/null | wc -w | tr -d ' ')" = 3 ] || return 1
   ## #2074: M sits on the gated object, or on a main that moved past it; then the lines that still apply
@@ -2079,12 +2106,50 @@ queue_follow_merge_ok() { # composed-merge carrying-merge lines gated -> 0 ok, 1
   files="$( { [ "$want" != '0 0' ] && echo "$xb"; printf '%s\n' "$fl" | awk 'NF { print $1 }'; } | sort -u)"
   [ -n "$files" ] && [ "$(git diff --name-only "$m" "$c" 2>/dev/null | sort)" = "$files" ] || return 1
   for f in $files; do
-    [ "$(git rev-parse "$m:$f" 2>/dev/null)" = "$(git rev-parse "$p1:$f" 2>/dev/null)" ] || return 1
-    if [ "$f" = "$xb" ]; then queue_xb_text_ok "$m" "$c" "$want" || return 1
+    if [ "$(git rev-parse "$m:$f" 2>/dev/null)" != "$(git rev-parse "$p1:$f" 2>/dev/null)" ]; then
+      ## #2164: the member moved F too. It composes only when the first parent's F is the merge base's
+      ## and M's is the member's; then each moved line is the member's moved by the follow's delta.
+      mb="$(git merge-base "$p1" "$m^2" 2>/dev/null)" &&
+        [ "$(git rev-parse "$mb:$f" 2>/dev/null)" = "$(git rev-parse "$p1:$f" 2>/dev/null)" ] &&
+        [ "$(git rev-parse "$m:$f" 2>/dev/null)" = "$(git rev-parse "$m^2:$f" 2>/dev/null)" ] || return 1
+      queue_compose_ok "$p1" "$m" "$c" "$f" "$fl" "$want" || return 1
+    elif [ "$f" = "$xb" ]; then queue_xb_text_ok "$m" "$c" "$want" || return 1
     else queue_floor_text_ok "$m" "$c" "$f" "$fl" || return 1; fi
   done
   git log -1 --format=%B "$c" | grep -q "^Baselines-follow: $4 " &&
     [ "$(git log -1 --format=%s "$c")" = "$(git log -1 --format=%s "$m")" ]
+}
+## A follow composed on a member's move of the same file (#2164), the queue's own reading: in C, FILE is
+## M's (the member's) with each moved number V set to V - A + B (the follow's `key A B`, A the first
+## parent's; for the xbackend line, paths/rows plus the follow's MOVE), every other line byte for byte,
+## and C's message holds one `Baselines-composed:` line for each number the member moved off A.
+queue_compose_ok() { # p1 m c file rows "N M" -> 0 ok, 1 not
+  local p1="$1" m="$2" c="$3" f="$4" rows k a b v d got msg
+  msg="$(git log -1 --format=%B "$c")"
+  if [ "$f" = scripts/xbackend_diff.baseline ]; then
+    queue_xb_text_ok "$m" "$c" "$6" || return 1
+    for k in paths rows; do
+      a="$(git show "$p1:$f" | sed -n "s/^$k=//p")"; v="$(git show "$m:$f" | sed -n "s/^$k=//p")"
+      [ "$a" = "$v" ] && continue
+      if [ "$k" = paths ]; then d="${6% *}"; else d="${6#* }"; fi
+      printf '%s\n' "$msg" | grep -qxF "Baselines-composed: $f $k: the member moves $a -> $v and the follow $a -> $((a + d)), so $((v + d)) (#2164)" || return 1
+    done
+    return 0
+  fi
+  rows="$(printf '%s\n' "$5" | awk -v f="$f" '$1 == f')"
+  got="$(git show "$m:$f" 2>/dev/null)"
+  while read -r _ k a b; do
+    [ -n "$k" ] || continue
+    [ "$(git show "$p1:$f" | grep -c "^$k=")" = 1 ] && git show "$p1:$f" | grep -qx "$k=$a" || return 1
+    [ "$(printf '%s\n' "$got" | grep -c "^$k=")" = 1 ] || return 1
+    v="$(printf '%s\n' "$got" | sed -n "s/^$k=//p")"
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((v - a + b)) -ge 0 ] || return 1
+    got="$(printf '%s\n' "$got" | sed "s/^$k=$v\$/$k=$((v - a + b))/")"
+    [ "$v" = "$a" ] || printf '%s\n' "$msg" |
+      grep -qxF "Baselines-composed: $f $k: the member moves $a -> $v and the follow $a -> $b, so $((v - a + b)) (#2164)" || return 1
+  done <<< "$rows"
+  [ "$(printf '%s\n' "$got" | git hash-object --stdin)" = "$(git rev-parse "$c:$f" 2>/dev/null)" ]
 }
 ## The pending lines a follow commit on ON applies: all of them when ON is the gated object. On a main
 ## that moved past it, a GREW/FELL line whose `<key>=A` is no longer in ON's file was set by a later
