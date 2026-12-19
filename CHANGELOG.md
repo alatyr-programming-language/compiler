@@ -134,6 +134,56 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.19 — 2026-12-19
+
+- **`fmt` lays out `match` by TOOL-23 (Tooling §4.3.3, spec 1.15.0; #1551).** A one-line-eligible
+  `match`, one whose every arm body is one expression (bare or braced) and which holds no `comptime for`
+  arm template, is written `match x { p1 => e1; p2 => e2 }` when it fits in 100 columns, in any
+  position. Otherwise it is wrapped one arm per line. `fmt` used to separate arms with `,`, a Parse
+  error under SYN-8, both on one line and wrapped. It now writes `; ` on one line and nothing between
+  wrapped arms. An arm body keeps the form it was written in: `=> { v }` keeps its braces, which `fmt`
+  used to drop, and a braced body in a wrapped `match` becomes a three-line block.
+- **`fmt` lays out a value-`if` by TOOL-24 (Tooling §4.3.3, spec 1.15.0; #1552).** A value-`if` whose
+  every branch holds one expression, through each `else if` link, is written on one line when it fits
+  in 100 columns. Otherwise it takes the statement-`if` shape: each branch on its own lines, `} else {`
+  and `} else if c {` on the closing line, the chain flat. `fmt` used to keep an overflowing value-`if`
+  on its line and break it inside a branch's operator chain, or always break its condition when it
+  wrapped. The condition is now broken after each operator only when the `if` line still overflows,
+  because the outermost construct wraps first.
+- **`check` refuses an ambiguous short call to a variadic callee with an allocator parameter (FN-19,
+  Functions §5.5, spec 1.15.0; #1980).** When a callee has one allocator parameter `a` and a trailing
+  variadic parameter (§7), and a positional argument reaches `a`'s position, the written reading binds
+  `a` and the elided reading gives the variadic one more argument: the call is ambiguous and ill-formed,
+  a located Semantic diagnostic naming `a` and the variadic. `alloc::fmt::format("{}", 5)` used to pass
+  `check` and fail at link with `undefined reference`; it is now refused at the call. PATCH.
+- A variant constructor written through an unapplied type-function is now refused with the located
+  Comptime §3.3 (CT-15) diagnostic in the remaining positions that give it no slot: when its arguments
+  leave a type argument undetermined (`x := Result.Ok(5)`), at a generic callee's parameter whose type
+  names a type parameter the call does not write (`id(Option.None)`), in a module-level inferred binding
+  (`G := Option.None`), in an `if` or `match` arm whose value feeds an unslotted position, and as the
+  argument of another unslotted constructor. Writing the type arguments stays well-formed. PATCH.
+- On x86_64, the shared IR now builds a generic instance whose parameters or result apply a generic enum
+  to its type parameters (`unwrap_or := fn(T : type, o : Option(T), d : T) -> T`, `Result(T, E)`) at
+  built-in scalar type arguments, and an IR-built caller calls it in the plain aggregate convention.
+  The emitted values are unchanged. PATCH.
+- A `bitcast` between a plain `ptr(…)` and `f32` / `f64`, in either direction, is now refused with a
+  located diagnostic (Types §4.4, TYP-20), inside `unchecked` too; the crossing is written in two steps
+  through `usize`. Whether `Option(ptr(T))`, a code pointer and a brand over a pointer count as pointer
+  types here is open (spec#266), so those forms are left as the pinned spec says, not refused. PATCH.
+- An integer constant expression with a negative operand of `/`, `%`, `&`, `|`, `^` or `~` now gives
+  the signed run-time operator's answer whatever the context type (Comptime §1.1, CT-16): `a : u64 =
+  (0 - 8) & 255` is 248 and `a : u64 = (0 - 7) / 2 + 10` is 7, where they trapped on every backend.
+  PATCH.
+- A scanned source file or directory whose stem is a contextual keyword — `out`, `scoped` or `is` —
+  is now refused by rule (Modules §1, MOD-18), with the same located diagnostic as a keyword stem,
+  rather than as an undecided question (spec#199); `is.al`, which passed before, is refused too.
+  `in` was already refused as a keyword proper (MOD-17). PATCH.
+- A `for` range `lo..hi` whose two bounds have no common type is now refused with a located
+  signed/unsigned diagnostic (Control Flow §6, CF-13): the range operator's two operands, one signed
+  and one unsigned, have no implicit conversion between them (only widening is implicit, Types §4.3).
+  A literal bound still takes the other's type, two literal bounds still take the native signed default,
+  and two bounds of one signedness that differ only in width keep their common wider type. PATCH.
+
 ## 0.8.18 — 2026-12-16
 
 - **Pointer arithmetic is a byte offset of the pointer's own type (Memory §4.5, MEM-17; #2055).** The
