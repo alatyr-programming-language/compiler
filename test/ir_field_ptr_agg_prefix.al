@@ -2,9 +2,10 @@
 ## array of `u32` follows), when every child before the field is one the word-prefix rule proves: a
 ## niche-folded `Option(ptr(u8))`, an enum of scalar components, a word-image struct, an array of
 ## niche-folded `Option(ptr(u8))` and a brand over `u64` — the shapes `LCtx` has. `rd`, `re`, `rw`, `rt`
-## and `rv` are IR-built on x86_64. `rz` reads past the `u32` array and stays legacy. `mk` holds a float
-## local, which keeps it on the legacy emitter, so legacy code writes the struct the IR-built readers
-## read. Each child holds non-zero words, so a reader one word off answers a wrong sum.
+## and `rv` are IR-built on x86_64, and so is `set`, which stores to prefix fields. `rz` reads past the
+## `u32` array and stays legacy. `mk` and `lsum` hold a float local, which keeps them on the legacy
+## emitter, so legacy code writes the words the IR-built readers read and reads the words `set` writes.
+## Each child holds non-zero words, so a reader or writer one word off answers a wrong sum.
 Pt := struct { x : u64, y : u64 }
 Sh := enum { Dot(u64), Box(u64, u64) }
 Tag := brand(u64)
@@ -18,6 +19,16 @@ rw := fn(p : ptr(P)) -> u64 { p.d }
 rt := fn(p : ptr(P)) -> Tag { p.t }
 rv := fn(p : ptr(P)) -> u64 { p.v }
 rz := fn(p : ptr(P)) -> u64 { p.z }
+## IR: the store half, `p.f = v` in the word prefix; `lsum` (legacy) reads the words back.
+set := fn(p : ptr(mut P), d : u64, t : Tag) {
+  p.d = d
+  p.t = t
+  p.v = p.v + 1
+}
+lsum := fn(p : ptr(P)) -> u64 {
+  z : f64 = 1.0
+  p.d + u64(p.t) + p.v + p.z + p.c
+}
 mk := fn(c : u64, k : ptr(u8)) -> P {
   z : f64 = 1.0
   n := Option(ptr(u8)).None
@@ -27,13 +38,19 @@ mk := fn(c : u64, k : ptr(u8)) -> P {
 }
 main := fn() -> u64 {
   k : u8 = 7
-  s := mk(4, ptr(k))
+  mut s := mk(4, ptr(k))
   if rd(ptr(s)) != 3 { return 1 }
   if re(ptr(s)) != 8 { return 2 }
   if rw(ptr(s)) != 30 { return 3 }
   if u64(rt(ptr(s))) != 11 { return 4 }
   if rv(ptr(s)) != 12 { return 5 }
   if rz(ptr(s)) != 9 { return 6 }
+  ## 30 + 11 + 12 + 9 + 4 = 66, then 20 + 3 + 13 + 9 + 4 = 49
+  if lsum(ptr(s)) != 66 { return 7 }
+  set(ptr(mut s), 20, Tag(3))
+  if lsum(ptr(s)) != 49 { return 8 }
+  if rw(ptr(s)) != 20 or u64(rt(ptr(s))) != 3 or rd(ptr(s)) != 3 { return 9 }
+  s.d = 30
   ## 3 + 8 + 30 + 1 = 42
   rd(ptr(s)) + re(ptr(s)) + rw(ptr(s)) + 1
 }
