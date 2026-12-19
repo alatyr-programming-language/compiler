@@ -4672,8 +4672,8 @@ pub ex_value_fold := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), dept
       ## fold the historical last-wins resolver answers, byte-for-byte as it does today — the `.data`
       ## cell loop runs outside any function and must not read a published module it never set.
       if CRM_STRICT {
-        hd := type_path_head(src, vs, vn)
-        di := const_ref_decl(decls, src, vs, vn, hd, CRM_S, CRM_L, CRM_SET)
+        crm := ModSpan(s = CRM_S, l = CRM_L)
+        di := const_ref_decl(decls, src, vs, vn, crm, CRM_SET)
         if di >= 0 { cv = deref(decl_get(decls, usize(di))).value }
       }
       ## null-ok: `const_module_decl_value` spells "no such const" as a null ptr(Expr) — the same
@@ -8298,12 +8298,17 @@ mut CRM_STRICT : bool = false
 pub set_const_ref_module := fn(ms : usize, ml : usize) { CRM_S = ms ; CRM_L = ml ; CRM_SET = true }
 
 ## The index of the module-level VALUE declaration a reference names, or -1 when that is not certain.
-## `hd` is the `::` head of the spelling (0/0 for a bare name): Modules §2 — a path names its module
-## outright, §3 — a bare name resolves in the module whose text spells it. A qualified spelling whose
-## head names no module is NOT answered here, so this never invents an owner; it only refuses to
-## answer. `[ms, ms+ml)` is the naming module, `on` saying whether there is one at all.
-pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, hd : LSpan, ms : usize, ml : usize, on : bool) -> i64 {
+## `hd`, read here, is the `::` head of the spelling (0/0 for a bare name): Modules §2 — a path names
+## its module outright, §3 — a bare name resolves in the module whose text spells it. A qualified
+## spelling whose head names no module is NOT answered here, so this never invents an owner; it only
+## refuses to answer. `nm` is the naming module, `on` saying whether there is one at all. Six
+## parameters (#2037): the x86 IR selector refuses a call of more than six arguments, and every caller,
+## the shared IR builder's `ib_global_decl` among them, must stay selectable.
+pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nm : ModSpan, on : bool) -> i64 {
   if n == 0 { return -1 }
+  hd := type_path_head(src, s, n)
+  ms := nm.s
+  ml := nm.l
   if hd.n == 0 and on == false { return -1 }
   cnt := rt::vec_len(deref(decls))
   mut best : i64 = -1
@@ -8344,8 +8349,8 @@ const_int_shape := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : u
       }
     }
     Expr::Var(vs, vn) => {
-      hd := type_path_head(src, vs, vn)
-      di := const_ref_decl(decls, src, vs, vn, hd, ms, ml, on)
+      vnm := ModSpan(s = ms, l = ml)
+      di := const_ref_decl(decls, src, vs, vn, vnm, on)
       if di >= 0 {
         d := deref(decl_get(decls, usize(di)))
         if ast::local_is_mut(src, d.name_start) == false { r = const_int_shape(d.value, decls, src, d.mod_start, d.mod_len, true, depth + 1) }
@@ -8384,8 +8389,8 @@ pub const_ref_int_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   if n == 0 or CRM_SET == false { return none }
   ## The collision guard, first and cheap: no two modules spell this name ⇒ nothing to disambiguate.
   if const_name_count(decls, src, s, n) < 2 { return none }
-  hd := type_path_head(src, s, n)
-  di := const_ref_decl(decls, src, s, n, hd, CRM_S, CRM_L, CRM_SET)
+  crm := ModSpan(s = CRM_S, l = CRM_L)
+  di := const_ref_decl(decls, src, s, n, crm, CRM_SET)
   if di < 0 { return none }
   d := deref(decl_get(decls, usize(di)))
   if ast::local_is_mut(src, d.name_start) { return none }
@@ -8431,8 +8436,8 @@ pub push_decl_global_label := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), s
 ## declare, or one this cannot resolve, keeps the bare spelling it had.
 pub push_global_label := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) {
   if n != 0 and CRM_SET and const_name_count(decls, src, s, n) >= 2 {
-    hd := type_path_head(src, s, n)
-    di := const_ref_decl(decls, src, s, n, hd, CRM_S, CRM_L, CRM_SET)
+    crm := ModSpan(s = CRM_S, l = CRM_L)
+    di := const_ref_decl(decls, src, s, n, crm, CRM_SET)
     if di >= 0 {
       gd : Decl = deref(decl_get(decls, usize(di)))
       push_decl_global_label(sb, decls, src, gd)

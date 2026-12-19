@@ -91,6 +91,10 @@ ALLOW=(
   ## 3`, measured on omen with the Stage1 at this branch). No fixture for #1991 can survive a fmt
   ## that deletes `module`; delete this entry with the #654 fix, together with the one above.
   "COMPILEFAIL issue1991_qualified_const_same_name_fold"
+  ## #654, the same shape again: #2037's fixture needs two modules that each declare a global `X` and
+  ## `Y`, so its flattened text redeclares them (`check: duplicate name`, measured on omen with the
+  ## Stage1 at this branch). Delete this entry with the #654 fix, together with the two above.
+  "COMPILEFAIL issue2037_same_name_globals_two_modules"
 )
 allowed() { # class rel -> 0 if this exact (class, fixture) pair is a known, reasoned residual
   local k="$1 $2" e
