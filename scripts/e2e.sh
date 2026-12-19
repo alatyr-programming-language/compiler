@@ -14683,6 +14683,13 @@ run_x86 issue1827_deref_deref_field 42
 ## #1983 / ABI appendix §3.3 — a no-result `main` exits 0, not with the register its body left behind.
 ## Registered as plain `run`, so the sweeps carry it to aarch64, riscv64 and wasm.
 run issue1983_noresult_main_exit 0
+## #2037 / Modules §6.1, §6.7 — two modules each declare a global `X` (and a const `Y`): the twins
+## qualify the data label by its module when the name collides. NON-VACUOUS: assemble/1 on aarch64,
+## riscv64 and wasm at the parent (two cells under one bare label).
+run issue2037_same_name_globals_two_modules 42
+run_a64 issue2037_same_name_globals_two_modules 42
+run_rv64 issue2037_same_name_globals_two_modules 42
+run_wat issue2037_same_name_globals_two_modules 42
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.
