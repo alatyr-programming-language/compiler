@@ -1567,7 +1567,6 @@ wasm	test/accept_comptime_unchecked_wrap.al	run/134	#1204
 wasm	test/accept_enum_match_deref_annotated_local.al	run/134	#1188
 wasm	test/accept_enum_match_param_deref.al	run/134	#1188
 wasm	test/accept_issue1663_expr_callee.al	run/134	#1189
-wasm	test/accept_issue1663_mutable_place_args.al	run/134	#1194
 wasm	test/accept_issue1663_param_shadows_callee.al	assemble/1	#1196
 wasm	test/accept_issue1719_declared_len_array_param.al	run/134	#1194
 wasm	test/accept_issue1719_fc_len_ptr_u8.al	run/134	#1188
