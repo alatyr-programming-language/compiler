@@ -172,7 +172,15 @@
 # existing programs and +2 for test/ir_stack_args.al, whose `l9` and `lc` hold a float local on
 # purpose (the control's legacy callee and legacy caller). Rebased onto main `0eb59770`, whose #2061
 # measures corpus 2226 (+1): corpus 2226 -> 2213.
-src=1037
+#
+# #2125 slice 3 (epic #1992): under the hidden result pointer (`sx_sret`, a struct result of eight words
+# or more) the x86 selector passes five arguments in %rsi..%r9 and pushes the sixth and later, and reads
+# such a callee's stack parameters from 16(%rbp) on, where it refused both (legacy's convention and the
+# ABI appendix §3.2: the result address is the first integer argument). Measured by this change's own
+# full gate over #2153's head `7ee02f3d` (fd 96): src 1037 -> 1033, corpus 2213 -> 2211; lib and refused
+# do not move. corpus -2 is -4 over the existing programs and +2 for test/ir_sret_stack_args.al, whose
+# `l7` and `lc` hold a float local on purpose.
+src=1033
 lib=945
-corpus=2213
+corpus=2211
 refused=321
