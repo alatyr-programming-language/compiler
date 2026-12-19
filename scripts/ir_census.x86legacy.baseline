@@ -180,7 +180,15 @@
 # full gate over #2153's head `7ee02f3d` (fd 96): src 1037 -> 1033, corpus 2213 -> 2211; lib and refused
 # do not move. corpus -2 is -4 over the existing programs and +2 for test/ir_sret_stack_args.al, whose
 # `l7` and `lc` hold a float local on purpose.
-src=1033
+#
+# Epic #1992, aggregate results: the x86 selector moves an enum result of up to seven words in legacy's
+# registers (`fn_returns_enum`: the tag in %rax, payload word i in `emit_retreg(i + 1)`), where it capped
+# an enum at two. Measured by this change's own full gate, stacked on #2125 slice 3 (fd 96): src
+# 1033 -> 884, corpus 2211 -> 2101; lib and refused do not move. src `selector` falls 225 -> 76, the src
+# functions refused at an aggregate call result or return. corpus -110 is -114 over the existing
+# programs and +4 for test/ir_enum_wide_result.al, whose `lk`, `lm`, `lw` hold a float local and whose
+# `mk_7` returns an eight-word enum (legacy's enum sret) on purpose.
+src=884
 lib=945
-corpus=2211
+corpus=2101
 refused=321
