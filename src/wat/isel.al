@@ -430,7 +430,7 @@ sw_load := fn(in out sb : rt::StrBuf, x : SwX, ip : ptr(mut ir::IrInst)) -> bool
       di := ir::sym_decl(x.p, ir::SymId(s))
       g : Decl = deref(lower_ctx::decl_get(x.decls, di))
       sw_put(sb, "    global.get $")
-      ir::put_symbol_name(sb, x.src, g.name_start, g.name_len)
+      lower_layout::push_decl_global_label(sb, x.decls, x.src, g)
       sw_put(sb, "\n")
       if not sw_canon(sb, ty, sg) { return false }
       return sw_setd(sb, ip)
@@ -459,7 +459,7 @@ sw_store := fn(in out sb : rt::StrBuf, x : SwX, ip : ptr(mut ir::IrInst)) -> boo
       di := ir::sym_decl(x.p, ir::SymId(s))
       g : Decl = deref(lower_ctx::decl_get(x.decls, di))
       sw_put(sb, "    global.set $")
-      ir::put_symbol_name(sb, x.src, g.name_start, g.name_len)
+      lower_layout::push_decl_global_label(sb, x.decls, x.src, g)
       sw_put(sb, "\n")
       return true
     }

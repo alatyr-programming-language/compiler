@@ -1037,7 +1037,17 @@ ib_global_decl := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
   ## `G` and silently wrong for `geo::G` — measured: `test/package/module_global_shadow` answered 82
   ## (41 + 41) where the ancestor's 1 was due. Refusing falls the function back to the legacy emitter
   ## (D7), which resolves the path and answers 42.
-  if nany >= 2 { return Option(u64).None }
+  ## #2037: the head is not lost, though: it is read back from the source before the span
+  ## (`lower_layout::type_path_head`), and the one resolver the twins' data labels and #1991's fold
+  ## use (`lower_layout::const_ref_decl`) answers a path by its module and a bare name by the
+  ## function's own module (Modules §2, §3). It answers only when exactly one declaration fits;
+  ## anything else still refuses here.
+  if nany >= 2 {
+    hd := lower_layout::type_path_head(bv.src, s, n)
+    ri := lower_layout::const_ref_decl(bv.decls, bv.src, s, n, hd, bv.mod_s, bv.mod_n, true)
+    if ri < 0 { return Option(u64).None }
+    return Option(u64).Some(u64(ri))
+  }
   if nown == 1 { return own }
   if nown == 0 and nany == 1 { return any }
   Option(u64).None

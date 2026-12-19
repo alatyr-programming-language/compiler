@@ -8302,7 +8302,7 @@ pub set_const_ref_module := fn(ms : usize, ml : usize) { CRM_S = ms ; CRM_L = ml
 ## outright, §3 — a bare name resolves in the module whose text spells it. A qualified spelling whose
 ## head names no module is NOT answered here, so this never invents an owner; it only refuses to
 ## answer. `[ms, ms+ml)` is the naming module, `on` saying whether there is one at all.
-const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, hd : LSpan, ms : usize, ml : usize, on : bool) -> i64 {
+pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, hd : LSpan, ms : usize, ml : usize, on : bool) -> i64 {
   if n == 0 { return -1 }
   if hd.n == 0 and on == false { return -1 }
   cnt := rt::vec_len(deref(decls))
@@ -8403,6 +8403,43 @@ pub const_ref_int_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   CRM_S = prev_s
   CRM_L = prev_l
   Option(i64).Some(v)
+}
+
+## #2037 — the data label a twin backend gives the module-level global declaration `d`: its bare name,
+## unless two or more modules declare a global of that name, in which case it is qualified by its module
+## path (`m__X`, Modules §6.1: `::` → `__`). Two cells under one bare label were an assembler reject
+## (Modules §6.7: every emitted linker symbol MUST be unique). A unique name keeps its bare label, so
+## every other program's GAS stays byte-identical. The definition (`emit_*_program`'s `.data` loop) and
+## every address of the cell go through this one spelling, so they cannot disagree.
+pub push_decl_global_label := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl) {
+  if const_name_count(decls, src, d.name_start, d.name_len) >= 2 {
+    if d.mod_len == 0 { k0 := rt::push_str(sb, "main") }
+    mut i : usize = 0
+    while i < d.mod_len {
+      c := str_at((src + d.mod_start + i), 1)
+      if c == ":" { k1 := rt::push_str(sb, "_") } else { k2 := rt::push_str(sb, c) }
+      i += 1
+    }
+    k3 := rt::push_str(sb, "__")
+  }
+  k4 := rt::push_str(sb, str_at((src + d.name_start), d.name_len))
+}
+
+## #2037 — the data label of the module-level global that the reference `[s, s+n)` names, read in the
+## function the twin is emitting (published by `set_const_ref_module`): resolved in its naming module as
+## `const_ref_int_value` resolves it, then spelled by `push_decl_global_label`. A name no two modules
+## declare, or one this cannot resolve, keeps the bare spelling it had.
+pub push_global_label := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) {
+  if n != 0 and CRM_SET and const_name_count(decls, src, s, n) >= 2 {
+    hd := type_path_head(src, s, n)
+    di := const_ref_decl(decls, src, s, n, hd, CRM_S, CRM_L, CRM_SET)
+    if di >= 0 {
+      gd : Decl = deref(decl_get(decls, usize(di)))
+      push_decl_global_label(sb, decls, src, gd)
+      return
+    }
+  }
+  k := rt::push_str(sb, str_at((src + s), n))
 }
 
 ## The value expression of the module-level CONSTANT named `[s, s+n)`, else null. `kind == 0` with

@@ -5145,16 +5145,15 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         push_int(sb, cval)
         push_str(sb, ")")
       } else if is_global(decls, src, ns, nl, a) {
-        gname := str_at((src + ns), nl)
         push_str(sb, "(global.get $")
-        push_str(sb, gname)
+        lower_layout::push_global_label(sb, decls, src, ns, nl)
         push_str(sb, ")")
       } else if wat_is_float_global(decls, src, ns, nl) {
         ## a float module global: its `(mut f64)` cell reinterpreted to the i64 bits the value model
         ## carries. When the init text is not recoverable the cell was never emitted → TRAP instead.
         if wat_float_global_init_ok(decls, src, ns, nl) {
           push_str(sb, "(i64.reinterpret_f64 (global.get $")
-          push_str(sb, str_at((src + ns), nl))
+          lower_layout::push_global_label(sb, decls, src, ns, nl)
           push_str(sb, "))")
         } else {
           push_str(sb, "(unreachable) (; float module global (wasm: no init) ;)\n")
@@ -6764,7 +6763,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
               ## for the `(mut f64)` cell. When the init text is not recoverable (cell never emitted) → TRAP.
               if wat_float_global_init_ok(decls, src, ns, nl) {
                 push_str(sb, "    (global.set $")
-                push_str(sb, str_at((src + ns), nl))
+                lower_layout::push_global_label(sb, decls, src, ns, nl)
                 push_str(sb, " (f64.reinterpret_i64 ")
                 emit_wat_expr(v, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
                 push_str(sb, "))\n")
@@ -6773,9 +6772,8 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
               }
               s = nx
             } else if is_global(decls, src, ns, nl, a) {
-              gname := str_at((src + ns), nl)
               push_str(sb, "    (global.set $")
-              push_str(sb, gname)
+              lower_layout::push_global_label(sb, decls, src, ns, nl)
               push_str(sb, " ")
               if wat_direct_float_num(v, src, ns, nl, decls, fn_head, params_head, pcount, a, bind_head) {
                 push_str(sb, "(i64.reinterpret_f64 (f64.convert_i64_s ")
@@ -8551,7 +8549,7 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
     ## (Modules §4.1, §9), as x86_64's data emitter skips it; its cell `mk` collided with the function.
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
       push_str(sb, "  (global $")
-      ir::put_symbol_name(sb, src, d.name_start, d.name_len)
+      lower_layout::push_decl_global_label(sb, decls, src, d)
       push_str(sb, " (mut i64) (i64.const ")
       push_int(sb, ex_value_init(d.value, decls, src))
       push_str(sb, "))\n")
@@ -8566,7 +8564,7 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
       init := wat_float_global_init(src, d.name_start, d.name_len)
       if init.n != 0 {
         push_str(sb, "  (global $")
-        ir::put_symbol_name(sb, src, d.name_start, d.name_len)
+        lower_layout::push_decl_global_label(sb, decls, src, d)
         push_str(sb, " (mut f64) (f64.const ")
         push_str(sb, str_at((src + init.s), init.n))
         push_str(sb, "))\n")
