@@ -806,11 +806,12 @@ IR signature onto registers or wasm params:
   address of its words, `ret_words` their count, and the call's result lands in a caller frame object.
   The hidden pointer is the selector's, never an IR parameter, because the targets disagree on where
   sret starts. x86_64 takes legacy's convention (`fn_returns_sret`, a struct of eight words or more:
-  `sx_sret`): the caller passes the frame object's address in `%rdi` and at most five arguments from
-  `%rsi` on; the callee saves `%rdi` below its frame objects, copies the result's words through it at
-  `ret` and returns it in `%rax`. aarch64 (`x8`, `a64_ret_struct_words`), riscv64 and wasm decline both
-  ends of such a call until their legacy conventions are measured (`w > 8` in `sa_agg_ret` /
-  `sr_agg_ret`, `nb > 64` in `*_agg_res`, `sw_fn`);
+  `sx_sret`): the caller passes the frame object's address in `%rdi`, five arguments from `%rsi` on
+  and the rest on the stack, the sixth at the lowest address (#2125 slice 3, ABI appendix §3.2: the
+  address is the first integer argument); the callee saves `%rdi` below its frame objects, copies the
+  result's words through it at `ret` and returns it in `%rax`. aarch64 (`x8`, `a64_ret_struct_words`),
+  riscv64 and wasm decline both ends of such a call until their legacy conventions are measured
+  (`w > 8` in `sa_agg_ret` / `sr_agg_ret`, `nb > 64` in `*_agg_res`, `sw_fn`);
 - the callee symbol — module path, overload suffix, generic instance tag — is computed by the builder,
   once, so all four targets name a function the same way (the ASSEMBLE class and the twins'
   first-name-match go away together);
