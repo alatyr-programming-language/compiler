@@ -10171,7 +10171,9 @@ value_is_float := fn(e : ptr(Expr), slots : ptr(SVec), src : ptr(u8), decls : pt
   match deref(e) {
     Expr::FloatLit(fs, fl) => { true }
     Expr::Var(s, n) => {
-      if slot_of(ptr(slots), src, s, n) < 0 {
+      ## `slots` is already the `ptr(SVec)` `slot_of` takes; `ptr(slots)` is the address of this
+      ## parameter (Memory §4.3), which only the legacy emitter read as `slots` itself.
+      if slot_of(slots, src, s, n) < 0 {
         is_mut_float_global(decls, src, s, n)   ## a float-valued mutable global (no frame slot)
       } else {
         ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, s, n)))
