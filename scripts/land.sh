@@ -33,6 +33,16 @@
 #       `land-screen: pr=N head=SHA solo=yes|no link=<relation marker>` and exits 0 when the PR may be
 #       merged; solo=yes when it carries an oracle file or a predicted delta, which is gated alone.
 #       scripts/queue.sh (#1127) screens each queued PR this way before batching it.
+#   scripts/land.sh <pr-number> --compose
+#       #2149: PHASES 0-3 (preconditions, provenance, shape, the delta rebase, the merge and its
+#       CHANGELOG and delta settles, the pending follow it carries) and stop, gating nothing. Prints
+#       `land-compose: merged=<M> base=<B>`. The queue's runner route for a solo PR: M is gated on the
+#       runner, and its oracle commit is made from that gate's artifact with --oracle-follow.
+#   scripts/land.sh --oracle-follow <merge-sha> <manifest> <gate-log> <PR>
+#       #2149: the gate log must hold one GREEN verdict, name only <merge-sha> as its gate object and
+#       say `match by the declared delta`; then the one-file oracle commit O on the merge is made by the
+#       same function as PHASE 6a (oracle_follow_make): the manifest must realise the merge's own delta
+#       and be its result_sha256 byte for byte. Prints `oracle-follow: commit <O>`; moves no checkout.
 #   scripts/land.sh --settle-append-only <path>...
 #       PHASE 3's conflict settle alone, in a merge already in progress in this tree, for the queue's
 #       batch composer (#1390). Settles scripts/e2e.sh with land_append_only_merge, only when every
@@ -1491,11 +1501,109 @@ land_defer_follow() { # dir gated follow-commit lines-file PR... -> 0 recorded; 
     { echo "  REFUSE: could not write the record in $d"; return 1; }
 }
 
+## ---- THE ORACLE FOLLOW (#2149) ----
+## PHASE 6a's predicted oracle commit, made with git plumbing on a gated merge M, so it needs no
+## checkout of M and no walk here. The solo landing makes it in PHASE 6a from its own gate's fresh
+## manifest; the queue's runner route (`--oracle-follow`, scripts/queue.sh) makes it from the
+## `corpus.manifest` of the `gate-<M>` artifact. One function for both, so the two routes cannot drift.
+## What it proves, from the files and never from a log line: M carries a predicted delta; the manifest
+## realises it against M's committed manifest (`corpus_manifest.sh --check-delta`) and is byte for byte
+## the `result_sha256` M's delta declares — so a manifest from another object passes only by being the
+## very result the gated tree declares; the xbackend ratchet (M's line) holds on it, as PHASE 6a ran it;
+## and the commit O has one parent, M, changes scripts/corpus.manifest alone, holds that manifest byte
+## for byte, and has a well-shaped body with no attribution trailer. Everything it reads of M is M's own
+## blob (`git show M:path`): the delta, the committed manifest, the xbackend line. The scripts it runs
+## are this checkout's, never M's: the queue runs it from the base's copy.
+## Prints the checks' lines, then `oracle-follow: commit <O>`. 1 REFUSE (says why); 4 the manifest does
+## not realise M's delta (the gate's own walk then was not what the delta says: the PR's fault).
+oracle_follow_make() { # merge fresh-manifest PR
+  local m="$1" fresh="$2" pr="$3" tmp idx res base_sha rebased="" issue pairs ratchet rrc o mode blob tree p2d
+  [ -f "$fresh" ] || { echo "  REFUSE: no manifest at '$fresh'"; return 1; }
+  git cat-file -e "$m:$DELTA_REL" 2>/dev/null ||
+    { echo "  REFUSE: $m carries no $DELTA_REL: there is no prediction whose oracle could be committed"; return 1; }
+  tmp="$(mktemp -d)" || { echo "  REFUSE: no scratch directory"; return 1; }
+  git show "$m:scripts/corpus.manifest" > "$tmp/committed" 2>/dev/null && git show "$m:$DELTA_REL" > "$tmp/delta" 2>/dev/null &&
+    git show "$m:$XB_BASELINE" > "$tmp/xb" 2>/dev/null ||
+    { rm -rf "$tmp"; echo "  REFUSE: could not read the manifest, the delta or the xbackend line of $m"; return 1; }
+  if ! bash "$ROOT/scripts/corpus_manifest.sh" --check-delta "$tmp/committed" "$fresh" "$tmp/delta" > "$tmp/cd" 2>&1; then
+    sed 's/^/  /' "$tmp/cd"; rm -rf "$tmp"
+    echo "  REFUSE: the manifest does not realise $m's $DELTA_REL when re-checked from the files"; return 4
+  fi
+  sed 's/^/  /' "$tmp/cd"
+  res="$(sed -n 's/^result_sha256=//p' "$tmp/delta" | head -n 1)"
+  [ -n "$res" ] && [ "$(sha256_of < "$fresh")" = "$res" ] ||
+    { rm -rf "$tmp"; echo "  REFUSE: the manifest is not the result_sha256 $m's $DELTA_REL declares (${res:-none}): it is not that tree's walk"; return 1; }
+  ratchet="$(bash "$ROOT/scripts/xbackend_diff.sh" --self-test >/dev/null 2>&1 &&
+             bash "$ROOT/scripts/xbackend_diff.sh" --ratchet --baseline "$tmp/xb" "$fresh" 2>&1)"; rrc=$?
+  printf '%s\n' "$ratchet" | grep -E '^xbackend (diff|ratchet):' | sed 's/^/  /'
+  [ "$rrc" = 0 ] || { rm -rf "$tmp"; echo "  REFUSE: the xbackend ratchet refuses the new manifest (rc $rrc)"; return 1; }
+  base_sha="$(sha256_of < "$tmp/committed")"
+  ## A delta PHASE 2 rebased (#1264): the PR's own file, M's second parent's, was declared against another base.
+  p2d="$(git show "$m^2:$DELTA_REL" 2>/dev/null | sed -n 's/^base_sha256=//p' | head -n 1)"
+  [ -n "$p2d" ] && [ "$p2d" != "$(sed -n 's/^base_sha256=//p' "$tmp/delta" | head -n 1)" ] && rebased="$p2d"
+  issue="$(git log -1 --format=%B "$m" | sed -n -E 's/^(Closes|Fixes|Resolves|Refs) #([0-9]+).*$/\2/p' | head -n 1)"
+  pairs="$(sed -n 's/^pairs=//p' "$tmp/delta" | head -n 1)"
+  {
+    printf 'chore(oracle): record the corpus transitions #%s predicted\n\n' "$pr"
+    printf 'The corpus manifest the full gate generated on merge %s, committed byte for byte. That\n' "$(git rev-parse --short "$m")"
+    printf 'walk differed from the committed manifest by exactly the %s pair(s) declared in\n' "$pairs"
+    printf '%s (base %s, result %s)' "$DELTA_REL" "$(printf '%s' "$base_sha" | cut -c1-12)" "$(printf '%s' "$res" | cut -c1-12)"
+    [ -n "$rebased" ] && printf ',\nrebased by PHASE 2 from the PR'"'"'s prediction against %s (#1264)' "$(printf '%s' "$rebased" | cut -c1-12)"
+    printf ', so this commit\n'
+    printf 'changes no source byte and the gate on its parent is its verdict (scripts/land.sh, oracle_follow_make).\n\n'
+    printf 'scripts/corpus_manifest.sh --explain <baseline> <new>, verbatim:\n\n'
+    ALATYR_CORPUS_EXPLAIN_CAP=400 bash "$ROOT/scripts/corpus_manifest.sh" --explain "$tmp/committed" "$fresh" 2>&1 | sed 's/^/  /'
+    printf '\nVerification: corpus_manifest.sh --check-delta and sha256 against result_sha256; the commit\n'
+    printf 'changes scripts/corpus.manifest alone; xbackend_diff.sh --ratchet on it:\n'
+    printf '%s\n' "$ratchet" | grep -E '^xbackend (diff|ratchet):' | sed 's/^/  /'
+    [ -n "$issue" ] && printf '\nRefs #%s\n' "$issue"
+  } > "$tmp/msg"
+  idx="$tmp/index"; mode="$(git ls-tree "$m" -- scripts/corpus.manifest | cut -d' ' -f1)"
+  blob="$(git hash-object -w "$fresh")" && [ -n "$mode" ] && GIT_INDEX_FILE="$idx" git read-tree "$m" &&
+    GIT_INDEX_FILE="$idx" git update-index --cacheinfo "$mode,$blob,scripts/corpus.manifest" &&
+    tree="$(GIT_INDEX_FILE="$idx" git write-tree)" && o="$(git commit-tree "$tree" -p "$m" -F "$tmp/msg")" ||
+    { rm -rf "$tmp"; echo "  REFUSE: could not make the oracle commit on $m"; return 1; }
+  rm -rf "$tmp"
+  oracle_follow_commit_ok "$m" "$o" "$fresh" || return 1
+  echo "oracle-follow: commit $o"
+}
+## Is O the one-file oracle commit of FRESH on M? One parent, M; scripts/corpus.manifest alone, at its
+## mode, byte for byte FRESH; a body of the required shape and no attribution trailer. 1 REFUSE.
+oracle_follow_commit_ok() { # merge oracle-commit fresh-manifest
+  local m="$1" o="$2" fresh="$3" fail=0
+  [ "$(git rev-list --parents -n 1 "$o" 2>/dev/null)" = "$(git rev-parse "$o" 2>/dev/null) $(git rev-parse "$m" 2>/dev/null)" ] ||
+    { echo "  FAIL: the oracle commit $o does not have exactly one parent, the gated merge $m"; fail=1; }
+  oracle_commit_paths_check "$(git diff --name-only "$m" "$o" 2>/dev/null)" || fail=1
+  [ "$(git ls-tree "$m" -- scripts/corpus.manifest | cut -d' ' -f1)" = "$(git ls-tree "$o" -- scripts/corpus.manifest | cut -d' ' -f1)" ] ||
+    { echo "  FAIL: the oracle commit changes the manifest's mode"; fail=1; }
+  [ "$(git rev-parse "$o:scripts/corpus.manifest" 2>/dev/null)" = "$(git hash-object "$fresh")" ] ||
+    { echo "  FAIL: the committed oracle is not the gated run's manifest"; fail=1; }
+  message_shape_check "oracle commit $o" "$(git log -1 --format=%b "$o")" || fail=1
+  attribution_trailer_check "oracle commit $o" "$(git log -1 --format=%B "$o")" || fail=1
+  return "$fail"
+}
+## The runner's gate log (#2149), before its manifest is believed: ONE verdict line, GREEN; every
+## `gate object:` line it holds names M and none another; and the corpus stage realised the declared delta.
+## The queue reads the same run's conclusion and object (queue_runner_verdict); this holds on its own.
+oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
+  local m="$1" log="$2" n fail=0
+  n="$(grep -c '^\*\*\* FULL GATE:' "$log" 2>/dev/null)"
+  [ "$n" = 1 ] && grep -qx '\*\*\* FULL GATE: GREEN (sweeps RAN) \*\*\*' "$log" ||
+    { echo "  REFUSE: the gate log's verdict is not one GREEN (sweeps RAN) line ($n verdict line(s)): $(grep -m1 '^\*\*\* FULL GATE:' "$log" 2>/dev/null)"; fail=1; }
+  grep -q "^gate object: $m " "$log" 2>/dev/null ||
+    { echo "  REFUSE: the gate log names no part gating $m"; fail=1; }
+  [ -z "$(grep '^gate object: ' "$log" 2>/dev/null | grep -v "^gate object: $m ")" ] ||
+    { echo "  REFUSE: the gate log names another gate object: $(grep '^gate object: ' "$log" | grep -v "^gate object: $m " | head -n 1)"; fail=1; }
+  grep -q '^corpus manifest: match by the declared delta' "$log" 2>/dev/null ||
+    { echo "  REFUSE: the gate's corpus stage did not say 'match by the declared delta'"; fail=1; }
+  return "$fail"
+}
+
 # ------------------------------------------------------------------------------------------------
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=265  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143
+LAND_SELFTEST_EXPECTED=279  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +14 #2149
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2425,6 +2533,67 @@ Not a bullet.
     { ALATYR_QUEUE_PENDING_DIR="" land_pending_follow_check >/dev/null; [ $? = 1 ]; }
   _ck $? hand-landing-did-not-find-the-queue-worktrees-pending-follow
   rm -rf "$st/wq" "$st/pq"; git worktree prune
+  # #2149: the oracle follow, on a planted merge M whose PR declares a one-pair delta A -> B. Each
+  # planted defect is one the runner route must refuse: a manifest from another object, the base's own
+  # manifest, a merge with no prediction, a gate log that is not one GREEN verdict on M with the
+  # declared-delta match, and an oracle commit that is not the one file on M, byte for byte, unsigned.
+  local oe='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' ob of ofn om omn oo o ox ol
+  local orow='test/accept_call_arg_conform_wide.al'
+  {
+    printf '# Alatyr per-file corpus manifest; generated by scripts/corpus_manifest.sh\n# planted (#2149)\n'
+    printf 'format=alatyr-corpus-manifest-v2\nsource_glob=test/*.al\nscope=planted\nsource_count=1\n'
+    printf 'backend_order=x86_64,aarch64,riscv64,wasm\nexcluded_pairs=0\nrow_count=3\n'
+    printf 'columns=backend<TAB>path<TAB>phase<TAB>exit<TAB>stdout_sha256<TAB>stderr_sha256\n'
+    printf 'x86_64\t%s\trun\t8\t%s\t%s\naarch64\t%s\tassemble\t1\t%s\t%s\nriscv64\t%s\tassemble\t1\t%s\t%s\n' \
+      "$orow" "$oe" "$oe" "$orow" "$oe" "$oe" "$orow" "$oe" "$oe"
+  } > "$st/om-A"
+  awk -F'\t' 'BEGIN{OFS="\t"} $1=="aarch64"{$4=99}1' "$st/om-A" > "$st/om-B"
+  awk -F'\t' 'BEGIN{OFS="\t"} $1=="x86_64"{$4=77}1' "$st/om-A" > "$st/om-C"
+  bash "$ROOT/scripts/corpus_manifest.sh" --emit-expected "$st/om-A" "$st/om-B" > "$st/om-D" 2>/dev/null
+  oft() { # base path file -> a commit on BASE with PATH holding FILE's bytes
+    local i="$st/oft-idx" b; rm -f "$i"
+    b="$(git hash-object -w "$3")" && GIT_INDEX_FILE="$i" git read-tree "$1" &&
+      GIT_INDEX_FILE="$i" git update-index --add --cacheinfo "100644,$b,$2" &&
+      git commit-tree "$(GIT_INDEX_FILE="$i" git write-tree)" -p "$1" -m 'test: planted' -m body; rm -f "$i"
+  }
+  ob="$(oft "$xtop" scripts/corpus.manifest "$st/om-A")" && of="$(oft "$ob" "$DELTA_REL" "$st/om-D")" &&
+    ofn="$(oft "$ob" other "$st/om-C")" &&
+    om="$(git commit-tree "$of^{tree}" -p "$ob" -p "$of" -m 'merge #9: planted' -m body -m 'Closes #2149')" &&
+    omn="$(git commit-tree "$ofn^{tree}" -p "$ob" -p "$ofn" -m 'merge #9: planted' -m body -m 'Closes #2149')" ||
+    { cd "$here"; echo "land self-test: cannot build the oracle-follow fixture" >&2; return 1; }
+  oo="$(oracle_follow_make "$om" "$st/om-B" 9)"
+  o="$(printf '%s\n' "$oo" | sed -n 's/^oracle-follow: commit \([0-9a-f]\{40\}\)$/\1/p')"
+  [ -n "$o" ] && [ "$(git rev-list --parents -n 1 "$o")" = "$o $om" ] &&
+    [ "$(git rev-parse "$o:scripts/corpus.manifest")" = "$(git hash-object "$st/om-B")" ] &&
+    [ "$(git log -1 --format=%s "$o")" = 'chore(oracle): record the corpus transitions #9 predicted' ] &&
+    git log -1 --format=%B "$o" | grep -qx 'Refs #2149'
+  _ck $? "oracle-follow-did-not-commit-the-manifest-that-realises-the-delta($oo)"
+  oracle_follow_make "$om" "$st/om-C" 9 >/dev/null; [ $? = 4 ]; _ck $? oracle-follow-took-a-manifest-from-another-object
+  oracle_follow_make "$om" "$st/om-A" 9 >/dev/null; [ $? = 4 ]; _ck $? oracle-follow-took-the-base-manifest-as-the-predicted-one
+  oracle_follow_make "$omn" "$st/om-B" 9 >/dev/null; [ $? = 1 ]; _ck $? oracle-follow-committed-an-oracle-for-a-merge-with-no-delta
+  oracle_follow_make "$om" "$st/om-none" 9 >/dev/null; [ $? = 1 ]; _ck $? oracle-follow-went-ahead-with-no-manifest
+  ol="$st/om-log"
+  printf 'gate object: %s  base: %s\nstuff\ncorpus manifest: match by the declared delta (1 pair)\n*** FULL GATE: GREEN (sweeps RAN) ***\ngate object: %s  base: %s\n' \
+    "$om" "$ob" "$om" "$ob" > "$ol"
+  oracle_follow_gate_ok "$om" "$ol" >/dev/null; _ck $? oracle-follow-refused-a-green-gate-log-of-the-merge
+  sed 's/GREEN (sweeps RAN)/RED (1 FAILURE)/' "$ol" > "$ol-red"
+  oracle_follow_gate_ok "$om" "$ol-red" >/dev/null; [ $? = 1 ]; _ck $? oracle-follow-took-a-red-gate
+  { cat "$ol"; printf 'gate object: %s  base: %s\n' "$of" "$ob"; } > "$ol-other"
+  oracle_follow_gate_ok "$om" "$ol-other" >/dev/null; [ $? = 1 ]; _ck $? oracle-follow-took-a-gate-log-naming-another-object
+  grep -v '^corpus manifest:' "$ol" > "$ol-nod"
+  oracle_follow_gate_ok "$om" "$ol-nod" >/dev/null; [ $? = 1 ]; _ck $? oracle-follow-took-a-gate-whose-corpus-stage-did-not-match-the-delta
+  { cat "$ol"; printf '*** FULL GATE: GREEN (sweeps RAN) ***\n'; } > "$ol-two"
+  oracle_follow_gate_ok "$om" "$ol-two" >/dev/null; [ $? = 1 ]; _ck $? oracle-follow-took-a-gate-log-with-two-verdicts
+  ox="$(git commit-tree "$o^{tree}" -p "$ob" -F <(git log -1 --format=%B "$o"))"
+  oracle_follow_commit_ok "$om" "$ox" "$st/om-B" >/dev/null; [ $? = 1 ]; _ck $? oracle-commit-check-took-a-commit-on-another-parent
+  ox="$(oft "$o" other "$st/om-B")"
+  oracle_follow_commit_ok "$om" "$(git commit-tree "$ox^{tree}" -p "$om" -m 'chore(oracle): x' -m body)" "$st/om-B" >/dev/null; [ $? = 1 ]
+  _ck $? oracle-commit-check-took-a-commit-changing-a-second-file
+  oracle_follow_commit_ok "$om" "$(oft "$om" scripts/corpus.manifest "$st/om-C")" "$st/om-B" >/dev/null; [ $? = 1 ]
+  _ck $? oracle-commit-check-took-a-manifest-other-than-the-artifact
+  oracle_follow_commit_ok "$om" "$(git commit-tree "$o^{tree}" -p "$om" -m 'chore(oracle): x' -m body -m 'Co-Authored-By: X <x@y>')" "$st/om-B" >/dev/null
+  [ $? = 1 ]; _ck $? oracle-commit-check-took-an-attribution-trailer
+  unset -f oft
   printf 'paths=x\nrows=1\n' > "$XB_BASELINE" && git commit -q -am 'chore: bad' -m 'body' &&
     { xb_follow HEAD "$st/xg-cov" 1 >/dev/null; [ $? = 1 ]; }; _ck $? xb-follow-moved-a-malformed-baseline
   cd "$here"; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -2507,6 +2676,22 @@ if [ "${1:-}" = '--follow-merge-ok' ]; then
   follow_merge_ok "$2"
   exit $?
 fi
+## `--oracle-follow <merge-sha> <manifest> <gate-log> <PR>` (#2149): the oracle commit of a merge gated
+## on the runner — the queue's route for a PR with a predicted delta. The gate log and the manifest are
+## the `gate-<M>` artifact's. Run from the base's copy of this script; moves no checkout; prints
+## oracle_follow_make's report, ending `oracle-follow: commit <O>`.
+if [ "${1:-}" = '--oracle-follow' ]; then
+  [ "$#" = 5 ] || die "use $1 <merge sha> <manifest> <gate log> <PR>"
+  case "$2" in *[!0-9a-f]*) die "a full sha, got '$2'" ;; esac
+  [ "${#2}" = 40 ] && git cat-file -e "$2^{commit}" 2>/dev/null || die "'$2' is not a full commit sha here"
+  [ -f "$3" ] || die "no manifest at '$3'"
+  [ -f "$4" ] || die "no gate log at '$4'"
+  case "$5" in ''|0*|*[!0-9]*) die "a PR number, got '$5'" ;; esac
+  oracle_follow_gate_ok "$2" "$4" || exit 1
+  oracle_follow_make "$2" "$3" "$5"; rc=$?
+  [ "$rc" = 0 ] || exit 1
+  exit 0
+fi
 
 PR="${1:-}"
 case "$PR" in
@@ -2515,14 +2700,17 @@ esac
 DO_PUSH=0
 DO_REWALK=1
 DO_SCREEN=0
+DO_COMPOSE=0
 for a in "${@:2}"; do
   case "$a" in
     --push) DO_PUSH=1 ;;
     --screen) DO_SCREEN=1 ;;
+    --compose) DO_COMPOSE=1 ;;
     --no-rewalk) DO_REWALK=0 ;;
     *) die "unknown option: $a" ;;
   esac
 done
+[ "$DO_COMPOSE" = 1 ] && { [ "$DO_PUSH" = 0 ] && [ "$DO_SCREEN" = 0 ] || die "--compose gates and pushes nothing; it takes neither --push nor --screen"; }
 
 # --- PHASE 0 — preconditions ----------------------------------------------------------------------
 # Each of these has cost somebody a measurement. A dirty tree makes "the gate ran on the merge" false;
@@ -2812,6 +3000,14 @@ fi
 echo "  merged as $M"
 [ -n "$LANDING_DELTA" ] && ! git diff --quiet "$PR_REF" "$M" -- "$DELTA_REL" &&
   echo "  $DELTA_REL in the merge is $LANDING_DELTA; the PR's branch is unchanged"
+## #2149: --compose stops here. The queue gates M on the runner and makes the oracle commit from that
+## gate's artifact (--oracle-follow). PHASE 3b is not run: it only fails a rebased delta early, and the
+## full gate decides the same question.
+if [ "$DO_COMPOSE" = 1 ]; then
+  echo "land-compose: merged=$M base=$BASE"
+  verdict "COMPOSED — $M is the merge to gate; nothing was gated"
+  exit 0
+fi
 echo "  a reseed, if one is owed, is committed ON TOP OF THIS COMMIT, before the gate runs —"
 echo "  so that the fixpoint that is verified is the fixpoint that ships."
 
@@ -2890,47 +3086,15 @@ FRESH="$ROOT/target/corpus-manifest/corpus.manifest"
 PUBLISH="$M"
 if [ -f "$CM_LOG" ] && [ "$CM_LOG" -nt "$GATE_STAMP" ] && grep -q '^corpus manifest: match by the declared delta' "$CM_LOG"; then
   say "PHASE 6a — the predicted oracle commit (the gate realised $DELTA_REL exactly)"
-  o_fail=0
   [ -f "$FRESH" ] && [ "$FRESH" -nt "$GATE_STAMP" ] || die "the gate's fresh manifest $FRESH is missing or older than this gate"
-  # Re-decide from the files rather than trusting the log line.
-  bash scripts/corpus_manifest.sh --check-delta scripts/corpus.manifest "$FRESH" "$DELTA_REL" || {
-    verdict "NOT LANDABLE — the fresh manifest does not realise $DELTA_REL when re-checked"; exit 1; }
-  O_RESULT="$(sed -n 's/^result_sha256=//p' "$DELTA_REL" | head -n 1)"
-  [ "$(sha256_of < "$FRESH")" = "$O_RESULT" ] || { echo "  FAIL: fresh manifest is not result_sha256"; o_fail=1; }
-  O_RATCHET="$(bash scripts/xbackend_diff.sh --self-test >/dev/null 2>&1 && bash scripts/xbackend_diff.sh --ratchet "$FRESH" 2>&1)"
-  o_ratchet_rc=$?
-  printf '%s\n' "$O_RATCHET" | grep -E '^xbackend (diff|ratchet):' | sed 's/^/  /'
-  [ "$o_ratchet_rc" = 0 ] || { echo "  FAIL: the xbackend ratchet refuses the new manifest (rc $o_ratchet_rc)"; o_fail=1; }
-  [ "$o_fail" = 0 ] || { verdict "NOT LANDABLE — the predicted oracle failed its checks; $M left detached"; exit 1; }
-
-  O_EXPLAIN="$(ALATYR_CORPUS_EXPLAIN_CAP=400 bash scripts/corpus_manifest.sh --explain scripts/corpus.manifest "$FRESH")"
-  O_PAIRS="$(sed -n 's/^pairs=//p' "$DELTA_REL" | head -n 1)"
-  O_MSG="$ROOT/target/land-oracle-commit.msg"
-  {
-    printf 'chore(oracle): record the corpus transitions #%s predicted\n\n' "$PR"
-    printf 'The corpus manifest the full gate generated on merge %s, committed byte for byte. That\n' "$(git rev-parse --short "$M")"
-    printf 'walk differed from the committed manifest by exactly the %s pair(s) declared in\n' "$O_PAIRS"
-    printf '%s (base %s, result %s)' "$DELTA_REL" "$(printf '%s' "$BASE_MANIFEST_SHA" | cut -c1-12)" "$(printf '%s' "$O_RESULT" | cut -c1-12)"
-    [ -n "$DELTA_REBASED_FROM" ] && printf ',\nrebased by PHASE 2 from the PR'"'"'s prediction against %s (#1264)' "$(printf '%s' "$DELTA_REBASED_FROM" | cut -c1-12)"
-    printf ', so this commit\n'
-    printf 'changes no source byte and the gate on its parent is its verdict (scripts/land.sh PHASE 6a).\n\n'
-    printf 'scripts/corpus_manifest.sh --explain <baseline> <new>, verbatim:\n\n'
-    printf '%s\n' "$O_EXPLAIN" | sed 's/^/  /'
-    printf '\nVerification: cmp against the gated run'"'"'s fresh manifest; the commit changes\n'
-    printf 'scripts/corpus.manifest alone; xbackend_diff.sh --ratchet on it:\n'
-    printf '%s\n' "$O_RATCHET" | grep -E '^xbackend (diff|ratchet):' | sed 's/^/  /'
-    [ -n "$ISSUE" ] && printf '\nRefs #%s\n' "$ISSUE"
-  } > "$O_MSG"
-  cp "$FRESH" scripts/corpus.manifest
-  git add scripts/corpus.manifest
-  git commit --quiet --no-verify -F "$O_MSG" || die "could not create the oracle commit"
-  O="$(git rev-parse HEAD)"
-  message_shape_check "oracle commit $O" "$(git log -1 --format=%b "$O")" || o_fail=1
-  attribution_trailer_check "oracle commit $O" "$(git log -1 --format=%B "$O")" || o_fail=1
-  [ "$(git rev-parse "$O^")" = "$M" ] || { echo "  FAIL: the oracle commit's parent is not the gated merge"; o_fail=1; }
-  oracle_commit_paths_check "$(git diff --name-only "$M" "$O")" || o_fail=1
-  git show "$O:scripts/corpus.manifest" | cmp -s - "$FRESH" || { echo "  FAIL: the committed oracle is not the fresh manifest"; o_fail=1; }
-  [ "$o_fail" = 0 ] || { verdict "NOT LANDABLE — the oracle commit $O failed its shape checks"; exit 1; }
+  # Re-decide from the files rather than trusting the log line: oracle_follow_make, the one maker of
+  # the oracle commit, which the queue's runner route runs too (#2149).
+  O_OUT="$(oracle_follow_make "$M" "$FRESH" "$PR")"; o_rc=$?
+  printf '%s\n' "$O_OUT" | grep -v '^oracle-follow: '
+  O="$(printf '%s\n' "$O_OUT" | sed -n 's/^oracle-follow: commit \([0-9a-f]\{40\}\)$/\1/p')"
+  [ "$o_rc" = 4 ] && { verdict "NOT LANDABLE — the fresh manifest does not realise $DELTA_REL when re-checked"; exit 1; }
+  [ "$o_rc" = 0 ] && [ -n "$O" ] || { verdict "NOT LANDABLE — the predicted oracle failed its checks; $M left detached"; exit 1; }
+  git switch --quiet --detach "$O" || die "could not move to the oracle commit $O"
   echo "  oracle commit $O: scripts/corpus.manifest alone, byte-identical to the gated run's fresh walk"
 
   if [ "$DO_REWALK" = 1 ]; then

@@ -19,7 +19,8 @@
 #   `main`, be ready (not draft, no `hold`), carry exactly one line-initial relation marker, and pass
 #   `land.sh N --screen` (preconditions, provenance, PR shape; forks refused) on its reviewed head.
 # - A PR that carries an oracle file or a predicted delta is gated alone by `land.sh N` (its PHASE 6a
-#   owns that path, and its PHASE 6c the baseline commit on it), as alatyr-integrate §3 requires.
+#   owns that path, and its PHASE 6c the baseline commit on it), as alatyr-integrate §3 requires
+#   (with ALATYR_QUEUE_RUNNER=github, alone on the runner: see the stacks below, #2149).
 #   A delta made stale by another landing is rebased by land.sh itself (#1264), at the screen and
 #   again in the solo landing, whose gate runs on the merge that carries the rebased copy. That solo
 #   landing walks the corpus alone first (land.sh PHASE 3b), and a rebased delta the walk does not realise is `red` without a full gate; the queue needs nothing
@@ -96,9 +97,15 @@
 #   `*** FULL GATE CLASS:` is infra (#2151, read by `full_parts.sh --classify`) is not the member's
 #   either: it keeps `queue`, is never isolated, and heads a new round, once per head
 #   (QUEUE_INFRA_REGATES); a second infra red in a row at that head takes `queue` off with a comment
-#   naming the class, never `queue-failed`, and ends the pass. Solo PRs stay
-#   on omen, which the runner cannot replace for the native seed; an object is never gated on both.
-#   The acceptance comment names the machine that gated it.
+#   naming the class, never `queue-failed`, and ends the pass. A solo PR goes to the runner too
+#   (#2149): the base's `land.sh N --compose` makes its merge M on main (the delta rebase, the
+#   CHANGELOG settle, the pending follow carried) and gates nothing; M is gated alone as a one-stack
+#   round, with every verdict a stack has; green, the base's `land.sh --oracle-follow` makes the oracle
+#   commit of its predicted delta on M from the run's own `corpus.manifest` — one GREEN verdict for M
+#   alone, the declared-delta match, the delta re-decided from the files, by the same function as
+#   PHASE 6a — the queue checks that commit again, and it lands with its baselines follow in one push,
+#   leased on the base. ALATYR_QUEUE_SOLO=omen keeps the serial `land.sh N` on omen. An object is never
+#   gated on both. The acceptance comment names the machine that gated it.
 # - A member whose own change (its diff from the merge base with main) touches .github/workflows/**
 #   cannot be pushed by the queue at all: it pushes over HTTPS with a token that lacks the `workflow`
 #   scope, and GitHub refuses such a gate/** branch or main (#2115). The pass drops it after its screen,
@@ -136,7 +143,8 @@
 #                                         arguments, busy box, bisection plan, and the append-only batch
 #                                         settle against a planted repository (#1390), and the
 #                                         speculative stacks against a fake runner (#1571), and the
-#                                         member the queue cannot push, handed over (#2115)
+#                                         member the queue cannot push, handed over (#2115), and a solo
+#                                         PR on the runner: its compose and its oracle commit (#2149)
 #
 #   ALATYR_QUEUE_DRY=1       --once screens, composes and gates but neither pushes, labels nor comments
 #   ALATYR_QUEUE_DRY=screen  as 1, and no gate runs (each counted green): a check of the plumbing
@@ -144,6 +152,9 @@
 #                            gate/** runs and land the deepest green prefix in one push (#1571); with
 #                            DRY=1 it still pushes the gate/queue-<sha> branches, never main
 #   ALATYR_QUEUE_DEPTH=3     the deepest stack one round gates (#1571)
+#   ALATYR_QUEUE_SOLO=runner with RUNNER=github, a solo PR is composed by `land.sh N --compose`, gated
+#                            alone on the runner, and its oracle commit made from that run's artifact
+#                            (#2149); `omen` keeps the serial `land.sh N` on omen
 #   ALATYR_QUEUE_FOLLOW_IDLE=86400  seconds a pending follow waits with nothing queued before the queue
 #                            publishes it as a follow commit (#2074)
 #   ALATYR_QUEUE_PROMOTION_HOLD=7200  seconds an unaccepted promotion is held before it is dropped and
@@ -579,13 +590,14 @@ queue_stack_drive() { # PR...
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=255  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151
+QUEUE_SELFTEST_EXPECTED=280  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +25 #2149
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
   qprom_def="$(declare -f queue_promote)"   # likewise
   qsprom_def="$(declare -f queue_stack_promote)"
   qsgate_def="$(declare -f queue_stack_gate)"   # the driver rows replace it with a fake; #2115's rows need it
+  local qsland_def; qsland_def="$(declare -f queue_stack_land)"   # likewise, for #2149's rows
   local qfail_def qsfail_def   # likewise, for #2151's driver rows
   qfail_def="$(declare -f queue_fail)"; qsfail_def="$(declare -f queue_stack_fail)"
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
@@ -1689,6 +1701,128 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   BUILT="$pbu" BUILT_BASE="$pbb" BUILT_FOR="$pbf" GATE_LOG="$pgl"
   cd "$here" || return 1
   rm -rf "$pt"
+  # ---- #2149: a solo PR on the runner. Each planted defect is one the route must refuse. ----
+  local s2 sB sF sM sO sx sl; s2="$(mktemp -d "$ROOT/target/queue-selftest-2149.XXXXXX")" || return 1
+  printf 'land-compose: merged=%s base=%s\n\n*** COMPOSED — %s is the merge to gate; nothing was gated ***\n' "$a" "$b" "$a" > "$s2/c-ok"
+  [ "$(queue_compose_outcome "$s2/c-ok")" = "composed $a $b" ]; _ck $? compose-outcome-missed-a-composed-merge
+  { cat "$s2/c-ok"; printf 'land-compose: merged=%s base=%s\n' "$b" "$b"; } > "$s2/c-two"
+  [ "$(queue_compose_outcome "$s2/c-two")" = infra ]; _ck $? compose-outcome-took-two-merges
+  grep -v COMPOSED "$s2/c-ok" > "$s2/c-nov"
+  [ "$(queue_compose_outcome "$s2/c-nov")" = infra ]; _ck $? compose-outcome-took-a-merge-without-its-verdict
+  sed "s/merged=$a/merged=${a:0:12}/" "$s2/c-ok" > "$s2/c-short"
+  [ "$(queue_compose_outcome "$s2/c-short")" = infra ]; _ck $? compose-outcome-took-an-abbreviated-merge
+  printf '*** LAND REFUSED (PR shape) — planted ***\n' > "$s2/c-shape"
+  [ "$(queue_compose_outcome "$s2/c-shape")" = refused ]; _ck $? compose-outcome-missed-a-shape-refusal
+  printf '*** LAND REFUSED (head moved) — planted ***\n' > "$s2/c-moved"
+  [ "$(queue_compose_outcome "$s2/c-moved")" = moved ]; _ck $? compose-outcome-missed-a-moved-head
+  printf '*** LAND REFUSED (pending follow) — planted ***\n' > "$s2/c-follow"
+  [ "$(queue_compose_outcome "$s2/c-follow")" = follow ]; _ck $? compose-outcome-blamed-the-PR-for-a-follow-it-could-not-carry
+  # A planted repository: base B (manifest A), the PR's head F (a delta A -> B), M = B + F, and O the
+  # one-file oracle commit of the artifact manifest on M.
+  export GIT_AUTHOR_NAME=st GIT_AUTHOR_EMAIL=st@example.invalid GIT_COMMITTER_NAME=st GIT_COMMITTER_EMAIL=st@example.invalid
+  printf 'row a 1\n' > "$s2/mA"; printf 'row a 2\n' > "$s2/mB"; printf 'row a 3\n' > "$s2/mC"
+  _q2c() { # parent path file -> a commit on PARENT with PATH holding FILE
+    local i="$s2/idx"; rm -f "$i"
+    GIT_INDEX_FILE="$i" git read-tree "$1" && GIT_INDEX_FILE="$i" git update-index --add --cacheinfo "100644,$(git hash-object -w "$3"),$2" &&
+      git commit-tree "$(GIT_INDEX_FILE="$i" git write-tree)" -p "$1" -m 'test: planted' -m body; rm -f "$i"
+  }
+  printf 'base_sha256=%s\nresult_sha256=%s\npairs=1\n' "$(queue_sha256 < "$s2/mA")" "$(queue_sha256 < "$s2/mB")" > "$s2/delta"
+  mkdir -p "$s2/r" && cd "$s2/r" && git init -q . && mkdir scripts && cp "$s2/mA" scripts/corpus.manifest &&
+    printf 'paths=906\nrows=2487\n' > scripts/xbackend_diff.baseline && git add -A &&
+    git commit -q -m 'chore: base' -m body && sB="$(git rev-parse HEAD)" && sF="$(_q2c "$sB" scripts/corpus.expected-delta "$s2/delta")" &&
+    sM="$(git commit-tree "$sF^{tree}" -p "$sB" -p "$sF" -m 'merge #7: planted' -m 'Closes #2149')" &&
+    sO="$(_q2c "$sM" scripts/corpus.manifest "$s2/mB")" ||
+    { cd "$here"; echo "queue self-test: cannot build the #2149 fixture repository" >&2; return 1; }
+  queue_oracle_commit_ok "$sM" "$sO" "$s2/mB" "$sB" "$sF"; _ck $? oracle-commit-check-refused-the-oracle-of-the-artifact
+  queue_oracle_commit_ok "$sM" "$(_q2c "$sB" scripts/corpus.manifest "$s2/mB")" "$s2/mB" "$sB" "$sF"; [ $? = 1 ]
+  _ck $? oracle-commit-check-took-a-commit-on-another-parent
+  queue_oracle_commit_ok "$sM" "$(_q2c "$sO" other "$s2/mB" | xargs -I{} git commit-tree '{}^{tree}' -p "$sM" -m x)" "$s2/mB" "$sB" "$sF"; [ $? = 1 ]
+  _ck $? oracle-commit-check-took-a-commit-changing-a-second-file
+  queue_oracle_commit_ok "$sM" "$sO" "$s2/mC" "$sB" "$sF"; [ $? = 1 ]; _ck $? oracle-commit-check-took-a-commit-other-than-the-artifact
+  queue_oracle_commit_ok "$sM" "$(_q2c "$sM" scripts/corpus.manifest "$s2/mC")" "$s2/mC" "$sB" "$sF"; [ $? = 1 ]
+  _ck $? oracle-commit-check-took-an-artifact-manifest-from-another-object
+  queue_oracle_commit_ok "$sM" "$sO" "$s2/mB" "$sB" "$a"; [ $? = 1 ]; _ck $? oracle-commit-check-took-a-merge-of-another-head
+  # The landing of the green solo stack, with land.sh --oracle-follow (FO, FRC) and queue_land faked.
+  mkdir -p "$s2/stack"; cp "$s2/mB" "$s2/stack/corpus.manifest"
+  printf 'gate object: %s  base: %s\ncorpus manifest: match by the declared delta — planted\n*** FULL GATE: GREEN (sweeps RAN) ***\n' "$sM" "$sB" > "$s2/stack/gate.log"
+  _sl() { # FO FRC [log] -> rc; $s2/ql holds what happened
+    : > "$s2/ql"
+    ( FO="$1" FRC="$2"; HEAD[7]="$sF"; QUEUE_STACK_SOLO=1; STACK=("$sM"); STACK_FOR=(7); STACK_BASE="$sB"
+      STACK_LOGS=("${3:-$s2/stack/gate.log}"); STACK_RUNS=(u); SV=(g)
+      queue_base_land() { echo "base_land:$1:$2" >> "$s2/ql"; [ "$1" = --oracle-follow ] || return 2; echo "  planted"; [ -n "$FO" ] && echo "oracle-follow: commit $FO"; return "$FRC"; }
+      queue_land() { echo "land:$*:$BUILT:$QUEUE_ORACLE" >> "$s2/ql"; }
+      comment() { echo "comment:$1:$2" >> "$s2/ql"; }; relabel() { echo "relabel:$1:+$2:-$3" >> "$s2/ql"; }
+      refused() { :; }; say() { :; }; eval "$qsland_def"
+      queue_stack_land 1 7 ) >/dev/null 2>&1
+  }
+  _sl "$sO" 0; [ $? = 0 ] && [ "$(grep -c . "$s2/ql")" = 2 ] && grep -qx "land:7:$sO:$sO" "$s2/ql" && grep -q "^base_land:--oracle-follow:$sM$" "$s2/ql"
+  _ck $? "solo-runner-did-not-land-the-oracle-commit($(tr '\n' ' ' < "$s2/ql"))"
+  _sl "$(_q2c "$sB" scripts/corpus.manifest "$s2/mB")" 0; [ $? = 1 ] && ! grep -q '^land:' "$s2/ql" && grep -qx 'relabel:7:+queue-failed:-queue' "$s2/ql"
+  _ck $? "solo-runner-landed-a-wrong-oracle-commit($(tr '\n' ' ' < "$s2/ql"))"
+  _sl "" 1; [ $? = 1 ] && ! grep -q '^land:' "$s2/ql" && grep -qx 'relabel:7:+queue-failed:-queue' "$s2/ql" &&
+    grep -q '^comment:7:\*\*Merge queue: refused after a green gate\*\*' "$s2/ql"
+  _ck $? "solo-runner-landed-when-land.sh-refused-the-gate-or-its-manifest($(tr '\n' ' ' < "$s2/ql"))"
+  _sl "" 2; [ $? = 1 ] && ! grep -q -e '^land:' -e '^relabel:' "$s2/ql"
+  _ck $? "solo-runner-blamed-the-PR-when-land.sh-could-not-run($(tr '\n' ' ' < "$s2/ql"))"
+  grep -v 'declared delta' "$s2/stack/gate.log" > "$s2/stack/plain.log"
+  _sl "$sO" 0 "$s2/stack/plain.log"; [ $? = 0 ] && [ "$(cat "$s2/ql")" = "land:7:$sM:" ]
+  _ck $? "solo-runner-made-an-oracle-for-a-gate-that-realised-no-delta($(tr '\n' ' ' < "$s2/ql"))"
+  # The driver in solo mode: a red stack is isolated as any red stack is; RESEED OWED is handed over.
+  _sd() { # verdict -> $s2/ql
+    : > "$s2/ql"
+    ( HEAD[7]="$sF"; QUEUE_STACK_SOLO=1; QDIR="$s2"
+      queue_stack_build() { STACK=("$sM"); STACK_FOR=(7); STACK_BASE="$sB"; STACK_LOGS=("$s2/stack/gate.log"); STACK_RUNS=(u); }
+      queue_stack_gate() { SV=("$SDV"); }; queue_main_now() { echo "$sB"; }
+      queue_land() { echo land >> "$s2/ql"; }; queue_promote() { echo promote >> "$s2/ql"; }
+      comment() { echo "comment:$1:$2" >> "$s2/ql"; }; relabel() { echo "relabel:$1:+$2:-$3" >> "$s2/ql"; }
+      refused() { :; }; say() { :; }
+      eval "$qfail_def"; eval "$qsfail_def"; eval "$qsprom_def"
+      queue_stack_drive 7 ) >/dev/null 2>&1
+  }
+  SDV=r _sd; grep -qx 'relabel:7:+queue-failed:-queue' "$s2/ql" && grep -q 'alone on the runner (composed by land.sh --compose, #2149)' "$s2/ql" && ! grep -qx land "$s2/ql"
+  _ck $? "solo-runner-red-stack-was-not-isolated($(tr '\n' ' ' < "$s2/ql"))"
+  SDV=p _sd; [ "$(grep -c '^relabel:' "$s2/ql")" = 1 ] && grep -qx 'relabel:7:+reseed-owed:-queue' "$s2/ql" && ! grep -qx -e promote -e land "$s2/ql"
+  _ck $? "solo-runner-RESEED-OWED-was-promoted-or-left-queued($(tr '\n' ' ' < "$s2/ql"))"
+  ( QUEUE_STACK_SOLO=0; DRY=0; queue_stack_drive() { echo "drive:$*:$QUEUE_STACK_SOLO" > "$s2/ql"; }
+    queue_solo_runner 7; [ "$(cat "$s2/ql")" = "drive:7:1" ] && [ "$QUEUE_STACK_SOLO" = 0 ] )
+  _ck $? solo-runner-did-not-drive-one-solo-stack-or-left-solo-mode-on
+  # The compose: the base's land.sh (a stub here) reports M on origin/main; the checkout must stand at it.
+  # S2CASE picks what the stub does: ok composes M and stands at it; stray names M but stays on main;
+  # shape refuses the PR.
+  cat > "$s2/land-stub" <<'STUB'
+#!/bin/sh
+case "$S2CASE" in
+  ok) git switch -q --detach "$S2M" || exit 9; echo "land-compose: merged=$S2M base=$S2B"; echo '*** COMPOSED — planted ***' ;;
+  stray) echo "land-compose: merged=$S2M base=$S2B"; echo '*** COMPOSED — planted ***' ;;
+  *) echo '*** LAND REFUSED (PR shape) — planted ***'; exit 1 ;;
+esac
+STUB
+  git init -q --bare "$s2/o.git" && git remote add origin "$s2/o.git" && cp "$s2/land-stub" scripts/land.sh &&
+    git add scripts/land.sh && git commit -q -m 'chore: stub' -m body && git push -q origin HEAD:refs/heads/main && git fetch -q origin &&
+    sB="$(git rev-parse origin/main)" && sx="$(_q2c "$sB" scripts/corpus.expected-delta "$s2/delta")" &&
+    sM="$(git commit-tree "$sx^{tree}" -p "$sB" -p "$sF" -m 'merge #7: planted')" ||
+    { cd "$here"; echo "queue self-test: cannot build the #2149 origin" >&2; return 1; }
+  _scs() { # case -> $s2/ql
+    : > "$s2/ql"
+    ( export S2CASE="$1" S2M="$sM" S2B="$sB"; HEAD[7]="$sF"; QDIR="$s2"; PF_DIR="${2:-$s2/no-pending}"; DRY=0
+      comment() { echo "comment:$1:$2" >> "$s2/ql"; }; relabel() { echo "relabel:$1:+$2:-$3" >> "$s2/ql"; }; refused() { :; }; say() { :; }
+      queue_solo_compose 7; rc=$?
+      echo "rc:$rc base:$COMPOSE_BASE objs:${COMPOSE_OBJS[*]} ref:$QUEUE_LAND_REF" >> "$s2/ql" ) >/dev/null 2>&1
+  }
+  _scs ok; grep -qx "rc:0 base:$sB objs:$sM ref:$sB" "$s2/ql"
+  _ck $? "solo-compose-did-not-take-the-merge-land.sh-composed($(tr '\n' ' ' < "$s2/ql"))"
+  _scs stray; grep -qx "rc:2 base: objs: ref:${QUEUE_LAND_REF}" "$s2/ql" && ! grep -q '^relabel:' "$s2/ql"
+  _ck $? "solo-compose-gated-a-merge-the-checkout-does-not-stand-at($(tr '\n' ' ' < "$s2/ql"))"
+  # A pending follow to carry (the xbackend line +2/+6 of the planted gate on main's parent), and a merge
+  # land.sh reports that does not carry it: nothing composed, the record kept.
+  printf 'xbackend diff: paths=906 rows=2487 sources=1 hw-defined=8 raw-escape=0 target-na=6 quiet=0 attributed=0 unexplained=0 new-paths=2 new-rows=6\n' > "$s2/pf-gate.log"
+  ( PF_DIR="$s2/pf"; DRY=0; queue_pending_record "$(git rev-parse "$sB^")" "$s2/pf-gate.log" 6 )
+  _scs ok "$s2/pf"; grep -qx "rc:2 base: objs: ref:${QUEUE_LAND_REF}" "$s2/ql" && [ "$(cat "$s2/pf/gated")" = "$(git rev-parse "$sB^")" ]
+  _ck $? "solo-compose-gated-a-merge-that-drops-the-pending-follow($(tr '\n' ' ' < "$s2/ql"))"
+  _scs shape; grep -q '^rc:2 ' "$s2/ql" && grep -qx 'relabel:7:+queue-failed:-queue' "$s2/ql" && grep -q 'land.sh 7 --compose' "$s2/ql"
+  _ck $? "solo-compose-did-not-send-a-refused-PR-back($(tr '\n' ' ' < "$s2/ql"))"
+  cd "$here"; unset -f _q2c _sl _sd _scs; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+  rm -rf "$s2"
   if [ -n "$bad" ]; then echo "*** queue self-test: FAILED —$bad ***"; return 1; fi
   if [ "$k" -ne "$QUEUE_SELFTEST_EXPECTED" ]; then
     echo "*** queue self-test: ran $k checks, expected exactly $QUEUE_SELFTEST_EXPECTED: a check was lost or added uncounted ***"
@@ -1701,7 +1835,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   echo "     by the next merge, on a moved main and in a solo landing too, published only on a fault (#2074), and the promotion a"
   echo "     RESEED OWED gate owes: made, gated, held for --accept-promotion, or handed over (#2074),"
   echo "     accepted with no hold by a reading pre-stated at enqueue, or dropped at the hold limit (#2103),"
-  echo "     and a member that changes .github/workflows handed to a hand landing, never jamming the rest (#2115)"
+  echo "     and a member that changes .github/workflows handed to a hand landing, never jamming the rest (#2115),"
+  echo "     and a solo PR on the runner: composed by land.sh, gated alone, its oracle committed from the artifact (#2149)"
 }
 
 # ---- GitHub ------------------------------------------------------------------------------------------
@@ -1878,7 +2013,7 @@ gate_line() { grep -m1 '^\*\*\* FULL GATE' "$1" 2>/dev/null || echo '(no verdict
 ## Where a reader finds a gate's log: under target/queue/ on omen, or the runner's run and artifact.
 queue_log_where() { # log
   if [ "${GATE_MACHINE:-omen}" = omen ]; then echo "log \`$(basename "$1")\` under \`target/queue/\` on omen"
-  else echo "run ${GATE_RUN_URL:-(unknown)}, artifact \`gate-$BUILT\`"; fi
+  else echo "run ${GATE_RUN_URL:-(unknown)}, artifact \`gate-${QUEUE_GATED:-$BUILT}\`"; fi
 }
 
 ## After a push: one acceptance per PR, labels off, the PR's snapshot ref and branch removed.
@@ -1894,6 +2029,7 @@ queue_accept() { # how object base log PR...
 $(git diff --quiet "$obj^" "$obj" -- scripts/xbackend_diff.baseline 2>/dev/null || echo "- xbackend baseline: \`$obj\` moves it by the gate's newly covered and x86_64-fixed paths and rows (#1526), alone, on the gated object (#1383)")
 $([ "${QUEUE_FOLLOW_DEFERRED:-0}" = 1 ] && echo "- baselines follow: the IR floors and x86 legacy ceilings this gate moved are pending; the next merge the queue composes carries them, before its gate (#2074)")
 $(git log --first-parent --format=%B "$base..$obj" 2>/dev/null | grep -m1 '^Baselines-follow: ' | sed 's/^Baselines-follow: \([0-9a-f]\{12\}\)[0-9a-f]*.*$/- baselines follow: this object carries the follow of `\1` in its first merge commit, gated with it (#2074)/')
+$([ -n "${QUEUE_ORACLE:-}" ] && echo "- predicted oracle: \`$QUEUE_ORACLE\` commits the runner's own \`corpus.manifest\` (artifact \`gate-$QUEUE_GATED\`) on the gated merge, made by the base's \`land.sh --oracle-follow\` and checked again by the queue (#2149)")
 $([ -n "${PROMOTION_SENTENCE:-}" ] && echo "- seed promotion (#2074): \`$PM_OBJ\` promotes the seed $PM_OLD -> $PM_NEW (PATCH) on the merge \`$PM_GATED\`, which said RESEED OWED; gated with it. The integrator's reading of the normalized seed delta: $PROMOTION_SENTENCE")
 - check: \`git merge-base --is-ancestor $obj origin/main\`
 ${LINK[$pr]:+- issue: ${LINK[$pr]}}"
@@ -2290,7 +2426,8 @@ queue_land() { # PR... — publish exactly BUILT, or BUILT plus its one-file xba
   queue_publish "$obj" "$BUILT_BASE" || return 1
   [ "$carried" = 1 ] && queue_pending_clear
   [ "$QUEUE_FOLLOW_DEFERRED" = 1 ] && queue_pending_record "$BUILT" "$GATE_LOG" "$@"
-  queue_accept "batch" "$obj" "$BUILT_BASE" "$GATE_LOG" "$@"
+  if [ "$QUEUE_STACK_SOLO" = 1 ]; then queue_accept "alone on the runner, composed by land.sh --compose (#2149)" "$obj" "$BUILT_BASE" "$GATE_LOG" "$@"
+  else queue_accept "batch" "$obj" "$BUILT_BASE" "$GATE_LOG" "$@"; fi
 }
 
 queue_fail() { # PR
@@ -2334,8 +2471,9 @@ queue_workflow_screen() { # pr base
 ## Every stack is pushed to gate/queue-<sha>, which runs .github/workflows/gate.yml on exactly that
 ## object; its verdict is the run's conclusion AND the one `*** FULL GATE` line of its `gate-<sha>`
 ## artifact (queue_runner_verdict). An omen gate and a runner gate never both claim an object: in this
-## mode a batch is gated on the runner only, and a solo PR (oracle, predicted delta) on omen only,
-## through land.sh as before — the runner cannot run what needs the native seed. Trust is the omen
+## mode a batch is gated on the runner only, and a solo PR (oracle, predicted delta) on the runner too,
+## as a one-stack round composed by land.sh (#2149, queue_solo_runner), or on omen only, through
+## `land.sh N` as before, with ALATYR_QUEUE_SOLO=omen. Trust is the omen
 ## gate's: the composed tree's own full.sh judges it there, and the composed tree's own gate.yml here,
 ## both bounded by the §2 review that precedes --enqueue.
 QUEUE_RUNNER_WAIT="${ALATYR_QUEUE_RUNNER_WAIT:-240}"   # minutes; the slowest of 30 runs took 146
@@ -2343,7 +2481,8 @@ STACK_BASE=""; STACK=(); STACK_FOR=(); SV=(); STACK_LOGS=(); STACK_RUNS=(); STAC
 queue_stack_build() { # PR...
   local i pairs=()
   STACK=(); STACK_FOR=("$@"); SV=(); STACK_LOGS=(); STACK_RUNS=(); STACK_IDS=()
-  queue_compose_onto_main "$@" || return 2
+  if [ "$QUEUE_STACK_SOLO" = 1 ]; then queue_solo_compose "$@" || return 2   # #2149: land.sh composes it
+  else queue_compose_onto_main "$@" || return 2; fi
   STACK_BASE="$COMPOSE_BASE"; STACK=("${COMPOSE_OBJS[@]}")
   for i in "${!STACK[@]}"; do pairs+=("${STACK[i]}=${HEAD[${STACK_FOR[i]}]}"); done
   queue_stack_chain_ok "$STACK_BASE" "${pairs[@]}" ||
@@ -2469,6 +2608,7 @@ queue_stack_select() { # K
   BUILT="${STACK[$1 - 1]}"; BUILT_BASE="$STACK_BASE"; GATE_LOG="${STACK_LOGS[$1 - 1]}"
   GATE_MACHINE="the GitHub runner"; GATE_RUN_URL="${STACK_RUNS[$1 - 1]}"
   STACK_NOTE="as stack S$1 of $(prs_h ${STACK_FOR[@]+"${STACK_FOR[@]}"}) on the runner"
+  [ "$QUEUE_STACK_SOLO" = 1 ] && STACK_NOTE="alone on the runner (composed by land.sh --compose, #2149)"
   if [ "$1" -gt 1 ]; then
     if [ "${SV[$1 - 2]:-}" = g ]; then STACK_NOTE="$STACK_NOTE, over a green S$(($1 - 1))"
     else STACK_NOTE="$STACK_NOTE, which contains S1..S$(($1 - 1)) (not waited for, #2093)"; fi
@@ -2476,6 +2616,7 @@ queue_stack_select() { # K
 }
 queue_stack_land() { # K PR...
   local k="$1"; shift
+  [ "$QUEUE_STACK_SOLO" = 1 ] && { queue_solo_runner_land "$k" "$@"; return; }   # #2149
   queue_stack_select "$k"; BUILT_FOR="$*"
   queue_land "$@"
 }
@@ -2525,6 +2666,10 @@ The gate's class is **infra**: the runner broke (a fetch, a lost or cancelled pa
 queue_stack_promote() { # J PR
   local j="$1" pr="$2" under now
   queue_stack_select "$j"; BUILT_FOR="$pr"
+  if [ "$QUEUE_STACK_SOLO" = 1 ]; then   # #2149: as the omen route's solo RESEED OWED
+    queue_promotion_handoff "a solo landing's promotion is the integrator's: the predicted oracle is committed on the gated merge, which a RESEED OWED gate never reaches (#2149)" "" "$pr"
+    return 0
+  fi
   if [ "$j" -gt 1 ]; then under="${STACK[$j - 2]}"; else under="$STACK_BASE"; fi
   now="$(queue_main_now)" || { say "could not read main before promoting S$j; this pass ends"; return 0; }
   [ "$now" = "$under" ] ||
@@ -2934,22 +3079,10 @@ queue_solo() { # pr -> 0 done (landed, failed or dropped), 2 the pass ends
   ## follow is recorded for the next merge (ALATYR_LAND_DEFER_FOLLOW, into SD, installed after the
   ## push): a solo landing publishes no follow commit either.
   git fetch --quiet origin main || { say "could not fetch main before the solo landing of #$pr; this pass ends"; return 2; }
-  local carry="" sd="$QDIR/solo-follow" carrier
+  local carry="" sd="$QDIR/solo-follow"
   rm -rf "$sd"
-  if queue_pending_get; then
-    if ! git merge-base --is-ancestor "$PF_GATED" origin/main 2>/dev/null; then
-      say "main does not contain the gated $PF_GATED: its follow has no object to apply to; cleared"; queue_pending_clear
-    elif carrier="$(queue_pending_carrier "$PF_GATED" "$(git rev-parse origin/main)")" && [ -n "$carrier" ]; then
-      say "main already carries the follow of $PF_GATED, in $carrier; the record is cleared"; queue_pending_clear
-    else
-      queue_pending_lines_on "$PF_GATED" "$(git rev-parse origin/main)" "$PF_DIR/lines" > /dev/null
-      if [ $? = 2 ]; then
-        say "HAND OVER: the pending follow of $PF_GATED moves the xbackend line, and main changed that line after it; the record is KEPT ($PF_DIR) and this pass ends (#2079)"
-        return 2
-      fi
-      carry="$PF_DIR"
-    fi
-  fi
+  queue_solo_carry || return 2
+  carry="$SOLO_CARRY"
   say "solo landing #$pr (oracle or predicted delta) at ${HEAD[$pr]}${carry:+, carrying the pending follow of $PF_GATED}; log $log"
   ( env -u GH_TOKEN -u GITHUB_TOKEN ALATYR_LAND_EXPECT_HEAD="${HEAD[$pr]}" ALATYR_LAND_CARRY_FOLLOW="$carry" \
       ALATYR_LAND_DEFER_FOLLOW="$sd" bash scripts/land.sh "$pr" ) > "$log" 2>&1 9>&-
@@ -2987,9 +3120,42 @@ queue_solo() { # pr -> 0 done (landed, failed or dropped), 2 the pass ends
     red) queue_strike_clear "$QDIR" "$pr=${HEAD[$pr]}"; queue_fail "$pr" ;;
     reseed) queue_strike_clear "$QDIR" "$pr=${HEAD[$pr]}"; BUILT_FOR="$pr"
       queue_promotion_handoff "a solo landing's promotion is the integrator's: land.sh publishes its predicted oracle on the merge (PHASE 6a), which a RESEED OWED gate never reaches" "$log" "$pr" ;;
+    *) queue_solo_settle "$pr" "$out" "$log" "land.sh $pr"; return $? ;;
+  esac
+  return 0
+}
+## The pending follow a solo merge carries (#2074), read before land.sh runs on origin/main: SOLO_CARRY
+## is PF_DIR when there is one to carry, empty when there is none — or main already carries it, or no
+## longer holds its gated object, and the record is cleared. 2: HAND OVER (main changed the xbackend line
+## after the gated object), the record kept and the pass ends.
+SOLO_CARRY=""
+queue_solo_carry() {
+  local carrier
+  SOLO_CARRY=""
+  queue_pending_get || return 0
+  if ! git merge-base --is-ancestor "$PF_GATED" origin/main 2>/dev/null; then
+    say "main does not contain the gated $PF_GATED: its follow has no object to apply to; cleared"; queue_pending_clear
+  elif carrier="$(queue_pending_carrier "$PF_GATED" "$(git rev-parse origin/main)")" && [ -n "$carrier" ]; then
+    say "main already carries the follow of $PF_GATED, in $carrier; the record is cleared"; queue_pending_clear
+  else
+    queue_pending_lines_on "$PF_GATED" "$(git rev-parse origin/main)" "$PF_DIR/lines" > /dev/null
+    if [ $? = 2 ]; then
+      say "HAND OVER: the pending follow of $PF_GATED moves the xbackend line, and main changed that line after it; the record is KEPT ($PF_DIR) and this pass ends (#2079)"
+      return 2
+    fi
+    SOLO_CARRY="$PF_DIR"
+  fi
+  return 0
+}
+## The outcomes the solo landing on omen and the solo compose for the runner (#2149) share, from
+## queue_solo_outcome: refused (back to the author), moved (dropped), and anything that is not the
+## PR's (a strike; the second at one head charges it). WHAT names the land.sh run. 0 done, 2 the pass ends.
+queue_solo_settle() { # pr outcome log what
+  local pr="$1" out="$2" log="$3" what="$4"
+  case "$out" in
     refused)
       refused "$pr" solo "${HEAD[$pr]}" "$(grep -m1 -E 'REFUSE|^\*\*\* LAND REFUSED' "$log" | sed 's/^ *//')"
-      comment "$pr" "**Merge queue: refused** on head \`${HEAD[$pr]}\` before any gate ran (\`land.sh $pr\`, solo). Its verdict lines:
+      comment "$pr" "**Merge queue: refused** on head \`${HEAD[$pr]}\` before any gate ran (\`$what\`, solo). Its verdict lines:
 
 \`\`\`
 $(grep -E '^\*\*\* |REFUSE' "$log" | tail -n 15)
@@ -3009,9 +3175,127 @@ $(grep -E '^\*\*\* ' "$log" | tail -n 10)
 \`\`\`"
          relabel "$pr" queue-failed queue; return 0
        fi
-       say "solo landing of #$pr stopped for a reason that is not the PR's; this pass ends, see $log"; return 2 ;;
+       say "solo landing of #$pr (\`$what\`) stopped for a reason that is not the PR's; this pass ends, see $log"; return 2 ;;
   esac
   return 0
+}
+
+## ---- a solo PR on the runner (#2149) ----
+## With ALATYR_QUEUE_RUNNER=github, a PR the screen sends alone (an oracle file, a predicted delta, a
+## CHANGELOG settle) is not landed by the serial `land.sh N` on omen any more: the base's land.sh composes
+## its merge M (`--compose`: PHASES 0-3 — preconditions, provenance, shape, the delta rebase, the merge
+## and its settles, the pending follow carried), M is gated alone as a one-stack round on a
+## gate/queue-<M> run, and every verdict is the stacks' (queue_stack_drive): red isolates it, no verdict
+## strikes it, infra re-gates it, RESEED OWED hands it to the integrator. Green, the oracle commit O of
+## its predicted delta is made on M from that run's own `corpus.manifest` (queue_solo_runner_land), and
+## O lands with its baselines follow through queue_land: one push, leased on the base. ALATYR_QUEUE_SOLO=
+## omen keeps the omen route.
+QUEUE_SOLO_ON="${ALATYR_QUEUE_SOLO:-runner}"
+QUEUE_STACK_SOLO=0; QUEUE_GATED=""; QUEUE_ORACLE=""
+queue_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
+## What `land.sh N --compose` decided, from its log: `composed <merge> <base>` — exactly one
+## `land-compose:` line of two full ids, and its COMPOSED verdict — or queue_solo_outcome's refused,
+## moved or follow; anything else is infra. A compose gates nothing, so it is never green or red.
+queue_compose_outcome() { # log
+  local l
+  l="$(grep '^land-compose: ' "$1" 2>/dev/null)"
+  if [ "$(printf '%s' "$l" | grep -c .)" = 1 ] && grep -q '^\*\*\* COMPOSED — ' "$1" &&
+     printf '%s\n' "$l" | grep -qE '^land-compose: merged=[0-9a-f]{40} base=[0-9a-f]{40}$'; then
+    printf '%s\n' "$l" | sed 's/^land-compose: merged=\([0-9a-f]*\) base=\([0-9a-f]*\)$/composed \1 \2/'; return
+  fi
+  case "$(queue_solo_outcome "$1")" in refused|moved|follow) queue_solo_outcome "$1" ;; *) echo infra ;; esac
+}
+## The queue's own check of the oracle commit the base's `land.sh --oracle-follow` made on the gated
+## merge M, independent of land.sh's: M is the merge of the reviewed HEAD onto BASE (its two parents);
+## O has ONE parent, M, and changes scripts/corpus.manifest alone, to the artifact's bytes; and the
+## artifact is the result_sha256 M's own scripts/corpus.expected-delta declares, so a manifest of another
+## object passes only by being that very walk. 0 ok, 1 not.
+queue_oracle_commit_ok() { # merge oracle manifest base head
+  local m="$1" o="$2" f="$3" res
+  [ -n "$m" ] && [ -n "$o" ] && [ -s "$f" ] || return 1
+  [ "$(git rev-list --parents -n 1 "$m" 2>/dev/null)" = "$m $4 $5" ] || return 1
+  [ "$(git rev-list --parents -n 1 "$o" 2>/dev/null)" = "$o $m" ] || return 1
+  [ "$(git diff --no-renames --name-only "$m" "$o" 2>/dev/null)" = scripts/corpus.manifest ] || return 1
+  [ "$(git rev-parse "$o:scripts/corpus.manifest" 2>/dev/null)" = "$(git hash-object "$f")" ] || return 1
+  res="$(git show "$m:scripts/corpus.expected-delta" 2>/dev/null | sed -n 's/^result_sha256=//p' | head -n 1)"
+  [ -n "$res" ] && [ "$(queue_sha256 < "$f")" = "$res" ]
+}
+## queue_stack_build's solo half: the base's land.sh composes the merge on origin/main, carrying the
+## pending follow (checked here as queue_solo checks a solo landing's object). Sets COMPOSE_BASE and
+## COMPOSE_OBJS=(M). 0 composed; 2 the pass ends (the PR refused, dropped or struck, or not the PR's).
+queue_solo_compose() { # pr
+  local pr="$1" log="$QDIR/compose-$1-$(date -u +%Y%m%dT%H%M%S).log" out m b carry
+  COMPOSE_OBJS=(); COMPOSE_BASE=""; QUEUE_FOLLOW_CARRIED=""; QUEUE_FOLLOW_CARRIED_IN=""
+  git fetch --quiet origin main && git switch --quiet --detach origin/main ||
+    { say "could not fetch main before composing #$pr; this pass ends"; return 2; }
+  queue_solo_carry || return 2
+  carry="$SOLO_CARRY"
+  say "composing #$pr alone (oracle or predicted delta) at ${HEAD[$pr]} with land.sh --compose, for the runner${carry:+, carrying the pending follow of $PF_GATED}; log $log"
+  ( env -u GH_TOKEN -u GITHUB_TOKEN ALATYR_LAND_EXPECT_HEAD="${HEAD[$pr]}" ALATYR_LAND_CARRY_FOLLOW="$carry" \
+      bash scripts/land.sh "$pr" --compose ) > "$log" 2>&1 9>&-
+  GATE_LOG="$log"
+  out="$(queue_compose_outcome "$log")"
+  case "$out" in
+    composed\ *) read -r _ m b <<< "$out" ;;
+    follow)
+      say "#$pr: land.sh refused to carry the pending follow of $PF_GATED in its merge"
+      git switch --quiet --detach origin/main 2>/dev/null
+      queue_pending_publish "$(git rev-parse origin/main)" "the solo compose of #$pr could not carry it"; return 2 ;;
+    *) git switch --quiet --detach origin/main 2>/dev/null
+       queue_solo_settle "$pr" "$out" "$log" "land.sh $pr --compose"; return 2 ;;
+  esac
+  [ "$(git rev-parse HEAD)" = "$m" ] && git diff --quiet && git diff --cached --quiet ||
+    { say "#$pr: the checkout is not clean at the composed merge $m; this pass ends"; return 2; }
+  if [ -n "$carry" ]; then
+    queue_solo_follow_ok "$carry" "" "$b" "$m" ||
+      { say "#$pr: the composed merge $m does not carry the pending follow of $PF_GATED; nothing gated, this pass ends"; return 2; }
+    QUEUE_FOLLOW_CARRIED="$PF_GATED"; QUEUE_FOLLOW_CARRIED_IN="$m"
+  fi
+  COMPOSE_BASE="$b"; COMPOSE_OBJS=("$m"); QUEUE_LAND_REF="$b"
+}
+## queue_stack_land's solo half. When the runner's gate realised M's predicted delta, the BASE's land.sh
+## (--oracle-follow: one GREEN verdict for M alone, the declared-delta match, the delta re-decided from
+## the files) makes the oracle commit O on M from the run's own corpus.manifest; the queue checks O again
+## (queue_oracle_commit_ok), and O lands. A refused O pushes nothing and the member leaves the queue
+## `queue-failed`, as a refused baselines commit does; a land.sh that cannot run ends the pass.
+queue_solo_runner_land() { # K PR
+  local pr="$2" m out rc o f
+  queue_stack_select "$1"; BUILT_FOR="$pr"; m="$BUILT"; QUEUE_GATED="$m"; QUEUE_ORACLE=""
+  if grep -q '^corpus manifest: match by the declared delta' "$GATE_LOG" 2>/dev/null; then
+    f="$(dirname "$GATE_LOG")/corpus.manifest"
+    git switch --quiet --detach "$BUILT_BASE" ||
+      { say "could not switch to the base $BUILT_BASE for the oracle of #$pr; this pass ends"; return 1; }
+    out="$(QUEUE_LAND_REF="$BUILT_BASE" queue_base_land --oracle-follow "$m" "$f" "$GATE_LOG" "$pr" 2>&1)"; rc=$?
+    printf '%s\n' "$out" > "$GATE_LOG.oracle"
+    [ "$rc" = 2 ] && { say "could not run land.sh --oracle-follow on $m; nothing pushed, this pass ends"; return 1; }
+    o="$(printf '%s\n' "$out" | sed -n 's/^oracle-follow: commit \([0-9a-f]\{40\}\)$/\1/p')"
+    if [ "$rc" != 0 ] || [ "$(printf '%s' "$o" | grep -c .)" != 1 ] ||
+       ! queue_oracle_commit_ok "$m" "$o" "$f" "$BUILT_BASE" "${HEAD[$pr]}"; then
+      echo "queue: ${o:-no commit} is not the one-file oracle commit on $m of the artifact that realises its delta" >> "$GATE_LOG.oracle"
+      say "the oracle commit on the green $m was refused (#2149); nothing pushed, #$pr leaves the queue"
+      queue_oracle_failed "$pr"; return 1
+    fi
+    say "oracle commit $o on the gated $m, from the runner's artifact gate-$m (#2149)"
+    BUILT="$o"; QUEUE_ORACLE="$o"
+  fi
+  queue_land "$pr"
+}
+queue_oracle_failed() { # PR
+  local pr="$1"
+  refused "$pr" oracle "${HEAD[$pr]}" "the oracle commit on the green $QUEUE_GATED was refused (#2149)"
+  comment "$pr" "**Merge queue: refused after a green gate** on head \`${HEAD[$pr]}\` (\`scripts/queue.sh\`, #2149). It was gated alone on the runner as \`$QUEUE_GATED\` (\`$(gate_line "$GATE_LOG")\`; $(queue_log_where "$GATE_LOG")), but the oracle commit of its predicted delta, made from that run's \`corpus.manifest\` by the base's \`land.sh --oracle-follow\`, was refused, so nothing was pushed. Its report:
+
+\`\`\`
+$(tail -n 20 "$GATE_LOG.oracle" 2>/dev/null)
+\`\`\`
+
+The label moved to \`queue-failed\`. Fix the cause (most often a \`scripts/corpus.expected-delta\` the gated walk does not realise), and re-enqueue after review."
+  relabel "$pr" queue-failed queue
+}
+queue_solo_runner() { # pr
+  if [ "$DRY" = screen ]; then say "(dry=screen) #$1 would be composed by land.sh --compose and gated alone on the runner"; return 0; fi
+  QUEUE_STACK_SOLO=1; queue_stack_drive "$1"; QUEUE_STACK_SOLO=0
+  QUEUE_GATED=""; QUEUE_ORACLE=""
 }
 
 ## Recover the queue checkout to `origin/main` before a pass (#1423). A compose that conflicts mid-merge
@@ -3065,6 +3349,7 @@ queue_once() {
     flock -n 9 || { say "another pass holds the lock"; return 0; }
   fi
   case "$RUNNER" in omen|github) ;; *) die "ALATYR_QUEUE_RUNNER is omen or github, not '$RUNNER'" ;; esac
+  case "$QUEUE_SOLO_ON" in runner|omen) ;; *) die "ALATYR_QUEUE_SOLO is runner or omen, not '$QUEUE_SOLO_ON'" ;; esac
   case "$QUEUE_PROMOTION_HOLD" in ''|*[!0-9]*) die "ALATYR_QUEUE_PROMOTION_HOLD is a number of seconds, not '$QUEUE_PROMOTION_HOLD'" ;; esac
   QUEUE_PROMOTION_HOLD=$((10#$QUEUE_PROMOTION_HOLD))   # base 10: `0800` is 800 s, not an octal error
   queue_bootstrap_recover || die "the queue checkout cannot be cleaned to origin/main (#1423) — see above"
@@ -3131,7 +3416,9 @@ $(printf '%s\n' "$out" | tail -n 25)
     solo="$(printf '%s\n' "$out" | sed -n 's/^land-screen: .* solo=\([a-z]*\) .*$/\1/p')"
     if [ "$solo" = yes ]; then
       [ "${#batch[@]}" = 0 ] || continue   # a solo PR waits until it is first in line
-      queue_solo "$pr"; git switch --quiet --detach origin/main 2>/dev/null; return 0
+      if [ "$RUNNER" = github ] && [ "$QUEUE_SOLO_ON" = runner ]; then queue_solo_runner "$pr"   # #2149
+      else queue_solo "$pr"; fi
+      git switch --quiet --detach origin/main 2>/dev/null; return 0
     fi
     batch+=("$pr")
   done
