@@ -10263,6 +10263,10 @@ check_ir_took issue1696_field_place_arg main
 ## read in place. The value rides the fixture's `## expect:`; this row asserts `main` and `shadow` are the
 ## IR's on x86_64 (the parent refused `main`, `ECallArgMode`, and its legacy path answered 1).
 check_ir_took issue1639_global_struct_place main shadow
+## #1837: an immutable struct global read whole is its literal, built by the shared IR into a fresh
+## object where it is read (x86_64 lays down no storage for it; the parent's legacy `main` passed the
+## address 0 and died with 139). This row asserts `main` is the IR's on x86_64.
+check_ir_took issue1837_immutable_struct_global_arg main
 ## #1960: a `mut` global of a niche-folded type, `Option(ptr(T))`, read whole by the shared IR in every
 ## aggregate position; x86_64 selects each reader. aarch64, riscv64 and wasm keep them legacy and miss
 ## (`scripts/known-deviations.tsv`: #1191 on the twins, #1961 on wasm).
@@ -13024,6 +13028,11 @@ run_x86 ir_deref_agg_call 42
 run_wat ir_deref_agg_call 42
 run_x86 ir_deref_agg_read 42
 run_x86 ir_deref_folded_comp 42
+# #1837 — an immutable struct global passed by value (Functions §2.1, §4.1): the parent died with 139.
+run_x86 issue1837_immutable_struct_global_arg 42
+run_a64 issue1837_immutable_struct_global_arg 42
+run_rv64 issue1837_immutable_struct_global_arg 42
+run_wat issue1837_immutable_struct_global_arg 42
 # #1711 — `?` on a folded `Option(ptr(T))` tests the variant by its meaning and reads the one word; the
 # parent compared the word with `Some`'s discriminant and loaded byte 8, an IR verifier refusal (70).
 run_x86 ir_option_ptr_try 42
