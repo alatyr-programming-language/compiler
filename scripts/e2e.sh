@@ -10215,6 +10215,9 @@ check_ir_took ir_stack_params p7 p8 p9 main
 ## #2125 slice 2: a call with seven, eight or nine arguments is selected from the shared IR, pushing the
 ## seventh and later (a pad word first when their count is odd) to an IR-built or a legacy callee.
 check_ir_took ir_stack_args q7 q8 pair7 c1 c2 main
+## #2125 slice 3: under the hidden result pointer five arguments ride registers and the sixth and later
+## are pushed, on both sides of a call between IR-built and legacy functions.
+check_ir_took ir_sret_stack_args s6 s7 s8 c1 main
 ## #1813: an enum counts its layout size in a `when size(T)` guard and in a tuple's size (Types §6.1/§6.2);
 ## both read an enum as 0 bytes before.
 run when_size_enum 42
