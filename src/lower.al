@@ -28978,6 +28978,16 @@ emit_st_comp_if := fn(ccond : ptr(Expr), cthen : Option(ptr(mut Stmt)), celse : 
   cx.tail = ov_tail
 }
 
+## Is `e` a `{}`-template variadic `print(…)` call (callee resolved from module `[ms, ms+ml)`)? The one
+## question every walk asks of a `print` statement — emission, reachability and the mono pre-pass — at
+## an `ExprStmt` and at a no-result fn's trailing expression (#2065). It is the only function that
+## makes `variadic_print_target`'s eight-argument call, which x86_64's IR selector does not take
+## (`SX_MAX_ARGS`), so its callers stay selectable.
+is_variadic_print_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, a : rt::Arena) -> bool {
+  vcp := call_parts(e)
+  vcp.is_call and variadic_print_target(decls, src, vcp.cs, vcp.cl, vcp.na, ms, ml, a) >= 0
+}
+
 ## The `Stmt::ExprStmt` arm of `emit_stmts`, moved out verbatim (Step 4.1). Takes `head` because the
 ## variadic-`print` expansion needs the block head; the caller keeps `s = nx`. Touches no module global.
 emit_st_expr_stmt := fn(e : ptr(Expr), nx : Option(ptr(mut Stmt)), head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
@@ -28993,8 +29003,8 @@ emit_st_expr_stmt := fn(e : ptr(Expr), nx : Option(ptr(mut Stmt)), head : Option
   ## `io::print(seg)` / `print_one(arg)` call sequence (Functions §7.1) instead of a plain call
   ## to the (register-passed, un-expandable) variadic fn.
   mut vpr := false
-  vcp := call_parts(e)
-  if vcp.is_call and variadic_print_target(cx.decls, cx.src, vcp.cs, vcp.cl, vcp.na, cx.mod_s, cx.mod_l, a) >= 0 {
+  if is_variadic_print_call(e, cx.decls, cx.src, cx.mod_s, cx.mod_l, a) {
+    vcp := call_parts(e)
     emit_variadic_print(vcp.ah, head, sb, cx, a, nl)
     vpr = true
   }
@@ -32324,6 +32334,14 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
     ## len/%rdx (the str dual — mirrors the `Stmt::Return` ret_str path).
     emit_str_pair(d.value, sb, ptr(cx), deref(p.mar), nl)
     push_str(sb, "  popq %rdx\n  popq %rax\n")
+  } else if d.ret_tl == 0 and is_variadic_print_call(d.value, cx.decls, cx.src, cx.mod_s, cx.mod_l, deref(p.mar)) {
+    ## #2065 — a `{}`-template variadic `print(…)` as the TRAILING expression of a no-result fn (the
+    ## parser makes it `d.value`, not an `ExprStmt`, when nothing follows it): expand it exactly as the
+    ## statement arm does (`emit_st_expr_stmt`). The plain call below named the un-expandable variadic
+    ## `std__fmt__print`, which no unit defines, so the program failed at link. It has no result, so
+    ## nothing is delivered in %rax.
+    vtp := call_parts(d.value)
+    emit_variadic_print(vtp.ah, d.body_stmts, sb, ptr(cx), deref(p.mar), nl)
   } else {
     ## The TRAILING value of a fn whose own return is none of the shapes above — including a fn with
     ## no declared return at all, where `sink := fn() { mk() }`'s call is the trailing EXPRESSION (the
@@ -33157,6 +33175,7 @@ mark_op_body_helpers := fn(op : i64, rb : usize, decls : ptr(rt::Vec), src : ptr
         ## `{ udiv128(a, b) }` is a single tail expr stored in `d.value`) — mirroring the reachability
         ## fixpoint driver, which walks both `body_stmts` and `value` of a reachable fn.
         mark_calls_stmts(d.body_stmts, rb, decls, src, a)
+        if d.ret_tl == 0 { mark_variadic_print_deps(d.value, rb, decls, src, a) }
         mark_calls_expr(d.value, rb, decls, src, a)
       }
     }
@@ -33339,6 +33358,18 @@ mark_calls_expr := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), src : ptr
   }
 }
 
+## A `{}`-template variadic `print` emits `io::print` / `print_one_int` by mangled label (not in the
+## AST) — mark them reachable so they are emitted (print_one is a generic root already). Asked of an
+## `ExprStmt` and of a no-result fn's trailing expression (#2065): the two places a `print` statement
+## stands.
+mark_variadic_print_deps := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  if is_variadic_print_call(e, decls, src, 0, 0, a) {
+    mark_lit(rb, decls, src, "print")
+    mark_lit(rb, decls, src, "print_one_int")
+    mark_lit(rb, decls, src, "print_one_float")
+  }
+}
+
 mark_calls_stmts := fn(head : Option(ptr(mut Stmt)), rb : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
   mut s : Option(ptr(mut Stmt)) = head
   loop {
@@ -33368,14 +33399,7 @@ mark_calls_stmts := fn(head : Option(ptr(mut Stmt)), rb : usize, decls : ptr(rt:
           Stmt::Break(_bv, _bd, nx) => { s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => {
-            ## a `{}`-template variadic `print` emits `io::print` / `print_one_int` by mangled label (not
-            ## in the AST) — mark them reachable so they are emitted (print_one is a generic root already).
-            ecp := call_parts(e)
-            if ecp.is_call and variadic_print_target(decls, src, ecp.cs, ecp.cl, ecp.na, 0, 0, a) >= 0 {
-              mark_lit(rb, decls, src, "print")
-              mark_lit(rb, decls, src, "print_one_int")
-              mark_lit(rb, decls, src, "print_one_float")
-            }
+            mark_variadic_print_deps(e, rb, decls, src, a)
             mark_calls_expr(e, rb, decls, src, a)
             s = nx
           }
@@ -34227,6 +34251,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       COLLECT_MOD_S = d.mod_start
       COLLECT_MOD_L = d.mod_len
       collect_insts_stmts(d.body_stmts, insts, decls, src, a, d.params_head)
+      if d.ret_tl == 0 { collect_variadic_print_call(d.value, d.body_stmts, insts, decls, src, a) }
       collect_insts_expr(d.value, insts, decls, src, a, d.params_head)
       COLLECT_BODY = Option.None
       COLLECT_FN_BODY = Option.None
@@ -34302,6 +34327,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       COLLECT_MOD_S = gd.mod_start
       COLLECT_MOD_L = gd.mod_len
       collect_insts_stmts(gd.body_stmts, tmp, decls, src, a, gd.params_head)
+      if gd.ret_tl == 0 { collect_variadic_print_call(gd.value, gd.body_stmts, tmp, decls, src, a) }
       collect_insts_expr(gd.value, tmp, decls, src, a, gd.params_head)
       COLLECT_BODY = Option.None
       COLLECT_FN_BODY = Option.None
@@ -34611,6 +34637,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           ## undefined reference at link. This is the type-side twin of `mark_name`'s §3 rank.
           lower_layout::set_type_ref_module(d.mod_start, d.mod_len, ROOT_MOD_S, ROOT_MOD_L)
           mark_calls_stmts(d.body_stmts, rb, decls, src, a)
+          if d.ret_tl == 0 { mark_variadic_print_deps(d.value, rb, decls, src, a) }
           mark_calls_expr(d.value, rb, decls, src, a)
         }
         rb_set(pb, i, 1)
