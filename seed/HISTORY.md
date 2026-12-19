@@ -2748,6 +2748,30 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.18 -> 0.8.19, PATCH: the merge queue's promotion of a gated change, with no surface of its own (#2074).
 # The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.19 -> 0.8.20   promoted 2026-12-19   seed/alatyr := Stage2
+#
+# WHY: the emission of #2162 (#2125), which the merge queue gated as 3005d59f82b7 and found RESEED OWED (#2046).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 114 hunks, 863 added, 628 removed. One sentence:
+# The integrator's, on acceptance: the `promotion-delta:` line on #2162 (#2074). A delta that resists one sentence is the
+# signal to STOP.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2436813 lines.
+# GAS SHA-256 (Stage2): c57fe8907b322f3bb5b73095de8cfb78d936be18de4baf6c4d2471a2f82f7de8.
+# Stage2 == Stage3 BINARY SHA-256:
+# ac2845280d58fd4927e59b9ad72b48dbb8eb2a9aa4567a1a9f53373773133126 (11372856 B).
+# All three answer `alatyr 0.8.20, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.19) SHA-256:
+# 50bd81e1c06d88c760045590f001b1ac886afe9375987e9da839c5e952cb90c1.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2436813 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.19 -> 0.8.20, PATCH: the merge queue's promotion of a gated change, with no surface of its own (#2074).
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------

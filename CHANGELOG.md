@@ -134,6 +134,10 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.20 — 2026-12-19
+
+- The seed is promoted to carry the emission of #2162 (#2125) (PATCH; the merge queue, #2074).
+
 ## 0.8.19 — 2026-12-19
 
 - **`fmt` lays out `match` by TOOL-23 (Tooling §4.3.3, spec 1.15.0; #1551).** A one-line-eligible
