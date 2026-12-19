@@ -1959,38 +1959,41 @@ d_arg_count := fn(fhead : Option(ptr(mut Arg)), na : ptr(mut rt::Arena)) -> usiz
 }
 ## #1914 — a LOCATED refusal of a named call, before sema runs: `<a><name><b> [module M, at line N, near
 ## `<callee>`]`, the shape of the parser's `reject_at`. Module and line come from the published file
-## table (`lower_layout::spelling_module_at` / `spelling_line_at`); without one the bracket says so.
-d_named_call_reject := fn(src : ptr(u8), cs : usize, cl : usize, a : str, ns : usize, nl : usize, b : str, na : ptr(mut rt::Arena)) {
-  mut mb := rt::strbuf(deref(na), 512 + nl + cl)
+## table (`lower_layout::spelling_file_at` / `spelling_module_of` / `spelling_line_at`); without one the
+## bracket says so. Six parameters, scalar-returning lookups, no syscall call: the x86 IR selector
+## takes this function and its caller `d_rewrite_named_call` (it refuses a call of more than six
+## arguments, a call returning an `Option(ModSpan)`, and an `@abi(syscall)` call), so neither goes to
+## the legacy emitter (#1993's ceiling).
+d_named_call_reject := fn(src : ptr(u8), callee : CSpan, a : str, nm : CSpan, b : str, na : ptr(mut rt::Arena)) {
+  cs := callee.s
+  cl := callee.n
+  mut mb := rt::strbuf(deref(na), 512 + nm.n + cl)
   k1 := rt::push_str(mb, a)
-  k2 := rt::push_str(mb, str_at((src + ns), nl))
+  k2 := rt::push_str(mb, str_at((src + nm.s), nm.n))
   k3 := rt::push_str(mb, b)
-  ln := lower_layout::spelling_line_at(src, cs)
-  mo : Option(lower_layout::ModSpan) = lower_layout::spelling_module_at(src, cs)
-  match mo {
-    Some(ms) => {
+  fo : Option(u64) = lower_layout::spelling_file_at(src, cs)
+  match fo {
+    Some(fk) => {
+      ms : lower_layout::ModSpan = lower_layout::spelling_module_of(fk)
+      ln := lower_layout::spelling_line_at(src, cs)
       k4 := rt::push_str(mb, " [module ")
       k5 := rt::push_str(mb, str_at((src + ms.s), ms.l))
       k6 := rt::push_str(mb, ", at line ")
       k7 := rt::push_int(mb, i64(ln))
       k8 := rt::push_str(mb, ", near `")
-      k9 := rt::push_str(mb, str_at((src + cs), cl))
-      k10 := rt::push_str(mb, "`]")
     }
-    None => {
-      k11 := rt::push_str(mb, " [no source position published, near `")
-      k12 := rt::push_str(mb, str_at((src + cs), cl))
-      k13 := rt::push_str(mb, "`]")
-    }
+    None => { k11 := rt::push_str(mb, " [no source position published, near `") }
   }
+  k12 := rt::push_str(mb, str_at((src + cs), cl))
   ## unchecked-ok: the message buffer's base read as an address to view it as a `str`
   mbi := unchecked bitcast(usize, rt::strbuf_base(mb))
   ## unchecked-ok: the same address back as a byte pointer
   mbp := unchecked bitcast(ptr(u8), mbi)
-  ## what `panic` does with the message (fd 2, then exit 1), spelled out: the IR builder takes no
-  ## `panic` of a computed message, and this function stays on the shared IR
+  ## the computed head of the message on fd 2, then `panic` with its literal tail (fd 2, exit 1):
+  ## the IR builder takes no `panic` of a computed message, and the x86 IR selector refuses a direct
+  ## `rt::sys_exit` syscall call, so this is the one shape that keeps the function on the shared IR
   wm := rt::fd_str(2, str_at(mbp, rt::buf_len(mb)))
-  xc := rt::sys_exit(60, 1)
+  panic("`]")
 }
 ## Rewrite a named-call StructLit `f(b = e1, a = e0)` in place to a positional `Call(f, e0, e1)`:
 ## match each field name to a parameter and reorder the value args (Functions §5.2).
@@ -2006,6 +2009,7 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
   dd := deref(decl_at(Decl, rt::vec_get(decls, di)))
   arity := dd.arity
   m := d_arg_count(fhead, na)
+  callee := CSpan(s = ss, n = sl)
   ## every written name binds exactly one parameter, once
   mut jn : usize = 0
   while jn < m {
@@ -2017,11 +2021,11 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
       if fnj.n != 0 { if str_at((src + fnj.s), fnj.n) == str_at((src + pq.s), pq.n) { hit = true } }
       q += 1
     }
-    if not hit { d_named_call_reject(src, ss, sl, "selfhost: the named argument `", fnj.s, fnj.n, "` matches no parameter of the callee (Functions §5.2)", na) }
+    if not hit { d_named_call_reject(src, callee, "selfhost: the named argument `", fnj, "` matches no parameter of the callee (Functions §5.2)", na) }
     mut jp : usize = 0
     while jp < jn {
       fnp := d_field_name_at(src, ss + sl, jp)
-      if str_at((src + fnp.s), fnp.n) == str_at((src + fnj.s), fnj.n) { d_named_call_reject(src, ss, sl, "selfhost: the argument `", fnj.s, fnj.n, "` is named twice (Functions §5.3)", na) }
+      if str_at((src + fnp.s), fnp.n) == str_at((src + fnj.s), fnj.n) { d_named_call_reject(src, callee, "selfhost: the argument `", fnj, "` is named twice (Functions §5.3)", na) }
       jp += 1
     }
     jn += 1
@@ -2047,13 +2051,13 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
     mut vo : Option(ptr(Expr)) = Option(ptr(Expr)).None
     if found >= 0 { vo = Option(ptr(Expr)).Some(d_arg_e_at(fhead, usize(found), na)) }
     else if i64(p) == el {
-      if amb == 0 { d_named_call_reject(src, ss, sl, "selfhost: the named call leaves the allocator parameter `", pn.s, pn.n, "` unbound: no `alloc::with` encloses it and the calling function has no allocator parameter; pass it explicitly (Functions §5.5, step 4)", na) }
+      if amb == 0 { d_named_call_reject(src, callee, "selfhost: the named call leaves the allocator parameter `", pn, "` unbound: no `alloc::with` encloses it and the calling function has no allocator parameter; pass it explicitly (Functions §5.5, step 4)", na) }
       vo = Option(ptr(Expr)).Some(d_amb_arg(amb, na))
     } else if ast::param_has_default(pm, src) {
       ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
       vo = Option(ptr(Expr)).Some(unchecked bitcast(ptr(Expr), pm.pps))
     } else {
-      d_named_call_reject(src, ss, sl, "selfhost: the named call leaves parameter `", pn.s, pn.n, "` unbound: it has no default, so it needs an argument (Functions §2.3, §5.1)", na)
+      d_named_call_reject(src, callee, "selfhost: the named call leaves parameter `", pn, "` unbound: it has no default, so it needs an argument (Functions §2.3, §5.1)", na)
     }
     match vo {
       Some(ve) => {

@@ -619,39 +619,21 @@ spelling_file := fn(so : ptr(rt::Vec), sl : ptr(rt::Vec), off : usize) -> Option
   Option(u64).None
 }
 
-## The module whose TEXT holds offset `s` of `src`, read off the published file table: `None` for a
-## synthetic span, an offset outside every file, a buffer the table was not published for, or no
-## table. The one answer to "which module wrote this span", read by `type_naming_at` below and by
-## sema's `sema_span_module`.
-pub spelling_module_at := fn(src : ptr(u8), s : usize) -> Option(ModSpan) {
-  none := Option(ModSpan).None
+## The index of the published file whose TEXT holds offset `s` of `src`: `None` for a synthetic span,
+## an offset outside every file, a buffer the table was not published for, or no table. The one lookup
+## behind `spelling_module_at` and `spelling_line_at`. #1914: a caller the x86 IR selector must take asks
+## this and `spelling_module_of`, because the selector refuses a call returning an `Option(ModSpan)`.
+pub spelling_file_at := fn(src : ptr(u8), s : usize) -> Option(u64) {
+  none := Option(u64).None
   if ast::span_is_synthetic(s) { return none }
   srco : Option(ptr(u8)) = TSM_SRC
-  mso : Option(ptr(rt::Vec)) = TSM_MS
-  mlo : Option(ptr(rt::Vec)) = TSM_ML
   soo : Option(ptr(rt::Vec)) = TSM_SO
   slo : Option(ptr(rt::Vec)) = TSM_SL
   match srco { Some(ps) => { if ps != src { return none } }; None => { return none } }
-  match mso {
-    Some(ms) => {
-      match mlo {
-        Some(ml) => {
-          match soo {
-            Some(so) => {
-              match slo {
-                Some(sl) => {
-                  fo : Option(u64) = spelling_file(so, sl, s)
-                  match fo {
-                    Some(k) => { return Option(ModSpan).Some(ModSpan(s = rt::vec_get(deref(ms), usize(k)), l = rt::vec_get(deref(ml), usize(k)))) }
-                    None => {}
-                  }
-                }
-                None => {}
-              }
-            }
-            None => {}
-          }
-        }
+  match soo {
+    Some(so) => {
+      match slo {
+        Some(sl) => { return spelling_file(so, sl, s) }
         None => {}
       }
     }
@@ -659,31 +641,53 @@ pub spelling_module_at := fn(src : ptr(u8), s : usize) -> Option(ModSpan) {
   }
   none
 }
+## The module identity span of published file `k`, an index `spelling_file_at` answered (the table
+## publishes the module and the file columns together, `set_spelling_modules`).
+pub spelling_module_of := fn(k : u64) -> ModSpan {
+  mso : Option(ptr(rt::Vec)) = TSM_MS
+  mlo : Option(ptr(rt::Vec)) = TSM_ML
+  mut r := ModSpan(s = 0, l = 0)
+  match mso {
+    Some(ms) => {
+      match mlo {
+        Some(ml) => { r = ModSpan(s = rt::vec_get(deref(ms), usize(k)), l = rt::vec_get(deref(ml), usize(k))) }
+        None => { panic("lower_layout: spelling_module_of — a file index with no published module table") }
+      }
+    }
+    None => { panic("lower_layout: spelling_module_of — a file index with no published module table") }
+  }
+  r
+}
+## The module whose TEXT holds offset `s` of `src`, read off the published file table: `None` exactly
+## when `spelling_file_at` is. The one answer to "which module wrote this span", read by
+## `type_naming_at` below and by sema's `sema_span_module`.
+pub spelling_module_at := fn(src : ptr(u8), s : usize) -> Option(ModSpan) {
+  fo : Option(u64) = spelling_file_at(src, s)
+  match fo {
+    Some(k) => {
+      m : ModSpan = spelling_module_of(k)
+      return Option(ModSpan).Some(m)
+    }
+    None => {}
+  }
+  Option(ModSpan).None
+}
 ## #1914 — the 1-based line of offset `s` within the file whose text holds it, read off the same published
 ## table as `spelling_module_at`; 0 when that answers `None` (no table, a synthetic span, another buffer).
 ## For a driver pass that refuses a construct before sema runs and has no other way to locate it.
 pub spelling_line_at := fn(src : ptr(u8), s : usize) -> u64 {
-  if ast::span_is_synthetic(s) { return 0 }
-  srco : Option(ptr(u8)) = TSM_SRC
-  soo : Option(ptr(rt::Vec)) = TSM_SO
-  slo : Option(ptr(rt::Vec)) = TSM_SL
-  match srco { Some(ps) => { if ps != src { return 0 } }; None => { return 0 } }
+  fo : Option(u64) = spelling_file_at(src, s)
   mut r : u64 = 0
-  match soo {
-    Some(so) => {
-      match slo {
-        Some(sl) => {
-          fo : Option(u64) = spelling_file(so, sl, s)
-          match fo {
-            Some(k) => {
-              mut p : usize = rt::vec_get(deref(so), usize(k))
-              r = 1
-              while p < s {
-                if str_at((src + p), 1) == "\n" { r += 1 }
-                p += 1
-              }
-            }
-            None => {}
+  match fo {
+    Some(k) => {
+      soo : Option(ptr(rt::Vec)) = TSM_SO
+      match soo {
+        Some(so) => {
+          mut p : usize = rt::vec_get(deref(so), usize(k))
+          r = 1
+          while p < s {
+            if str_at((src + p), 1) == "\n" { r += 1 }
+            p += 1
           }
         }
         None => {}
