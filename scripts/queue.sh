@@ -600,7 +600,9 @@ queue_stack_drive() { # PR...
       fail) queue_stack_fail "$j" "${rest[$((j - 1))]}"; rest=("${rest[@]:j}") ;;
       stop) queue_stack_stop "$j" "${rest[$((j - 1))]}"; return 0 ;;
       ## #2167: while another landable PR is queued, member J waits and the others go on first.
-      promote) if queue_reseed_waits "${rest[@]:j}" -- "${rest[$((j - 1))]}"; then
+      ## Never a solo stack on the runner (#2149): its RESEED OWED is the integrator's, handed over by
+      ## queue_stack_promote, since its predicted oracle never reaches a promotion's object.
+      promote) if [ "$QUEUE_STACK_SOLO" != 1 ] && queue_reseed_waits "${rest[@]:j}" -- "${rest[$((j - 1))]}"; then
                  queue_stack_defer "$j" "${rest[$((j - 1))]}"; rest=("${rest[@]:j}")
                else
                  queue_stack_promote "$j" "${rest[$((j - 1))]}"; return 0
@@ -667,7 +669,7 @@ queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse,
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=296  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +25 #2149
+QUEUE_SELFTEST_EXPECTED=297  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1943,6 +1945,8 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
       queue_stack_gate() { SV=("$SDV"); }; queue_main_now() { echo "$sB"; }
       queue_land() { echo land >> "$s2/ql"; }; queue_promote() { echo promote >> "$s2/ql"; }
       comment() { echo "comment:$1:$2" >> "$s2/ql"; }; relabel() { echo "relabel:$1:+$2:-$3" >> "$s2/ql"; }
+      queue_queued_prs() { printf '%s\n' ${SDQ:-}; }; queue_reseed_waiting() { :; }   # never GitHub here
+      queue_stack_defer() { echo "defer:$*" >> "$s2/ql"; }
       refused() { :; }; say() { :; }
       eval "$qfail_def"; eval "$qsfail_def"; eval "$qsprom_def"
       queue_stack_drive 7 ) >/dev/null 2>&1
@@ -1951,6 +1955,10 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   _ck $? "solo-runner-red-stack-was-not-isolated($(tr '\n' ' ' < "$s2/ql"))"
   SDV=p _sd; [ "$(grep -c '^relabel:' "$s2/ql")" = 1 ] && grep -qx 'relabel:7:+reseed-owed:-queue' "$s2/ql" && ! grep -qx -e promote -e land "$s2/ql"
   _ck $? "solo-runner-RESEED-OWED-was-promoted-or-left-queued($(tr '\n' ' ' < "$s2/ql"))"
+  # #2167's wait never applies to a solo stack: with another landable PR queued (8), RESEED OWED is
+  # still handed over at once, never deferred (planted: the deferral applied to it).
+  SDQ="7 8" SDV=p _sd; grep -qx 'relabel:7:+reseed-owed:-queue' "$s2/ql" && ! grep -q -e '^defer:' -e '^promote$' -e '^land$' "$s2/ql"
+  _ck $? "solo-runner-RESEED-OWED-waited-for-other-queued-PRs($(tr '\n' ' ' < "$s2/ql"))"
   ( QUEUE_STACK_SOLO=0; DRY=0; queue_stack_drive() { echo "drive:$*:$QUEUE_STACK_SOLO" > "$s2/ql"; }
     queue_solo_runner 7; [ "$(cat "$s2/ql")" = "drive:7:1" ] && [ "$QUEUE_STACK_SOLO" = 0 ] )
   _ck $? solo-runner-did-not-drive-one-solo-stack-or-left-solo-mode-on
