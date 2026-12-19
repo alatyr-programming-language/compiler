@@ -659,6 +659,40 @@ pub spelling_module_at := fn(src : ptr(u8), s : usize) -> Option(ModSpan) {
   }
   none
 }
+## #1914 — the 1-based line of offset `s` within the file whose text holds it, read off the same published
+## table as `spelling_module_at`; 0 when that answers `None` (no table, a synthetic span, another buffer).
+## For a driver pass that refuses a construct before sema runs and has no other way to locate it.
+pub spelling_line_at := fn(src : ptr(u8), s : usize) -> u64 {
+  if ast::span_is_synthetic(s) { return 0 }
+  srco : Option(ptr(u8)) = TSM_SRC
+  soo : Option(ptr(rt::Vec)) = TSM_SO
+  slo : Option(ptr(rt::Vec)) = TSM_SL
+  match srco { Some(ps) => { if ps != src { return 0 } }; None => { return 0 } }
+  mut r : u64 = 0
+  match soo {
+    Some(so) => {
+      match slo {
+        Some(sl) => {
+          fo : Option(u64) = spelling_file(so, sl, s)
+          match fo {
+            Some(k) => {
+              mut p : usize = rt::vec_get(deref(so), usize(k))
+              r = 1
+              while p < s {
+                if str_at((src + p), 1) == "\n" { r += 1 }
+                p += 1
+              }
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  r
+}
 
 ## The naming module for a type name spelled at offset `s` of `src`: the module whose text holds it,
 ## else the published one. ONE answer, read by every ranked resolver below.
