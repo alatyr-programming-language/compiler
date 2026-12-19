@@ -3685,7 +3685,7 @@ cli_profile := fn(in out a : rt::Arena, cmd : str, n : usize, emp : str) -> str 
     ak := arg_at(cmd, k)
     if ak == "--release" { return "release" }
     if ak == "--profile" and k + 1 < n { return arg_at(cmd, k + 1) }
-    if ak == "--target-dir" or ak == "--target" { if k + 1 < n { k += 2 } else { k += 1 } } else { k += 1 }
+    if ak == "--target-dir" or ak == "--target" or ak == "-o" { if k + 1 < n { k += 2 } else { k += 1 } } else { k += 1 }
   }
   dp := manifest_field(a, emp, "default_profile")
   if dp.len != 0 { return dp }
@@ -4180,6 +4180,7 @@ cli_help := fn(in out a : rt::Arena, fd : usize, status : usize) -> usize {
   ko := rt::push_str(b, "Options of build, run, test, check and plan:\n")
   km := rt::push_str(b, "  --manifest <path>    use this package.al instead of searching upward from .\n")
   kt := rt::push_str(b, "  --target <name>      select a manifest Target (build and plan also take `all`)\n")
+  kz := rt::push_str(b, "  -o <path>            build: write the artifact to exactly <path>; check: accepted, writes nothing\n")
   kd := rt::push_str(b, "  --target-dir <dir>   put artifacts under <dir> instead of the manifest's target_dir\n")
   kr := rt::push_str(b, "  --release            select the release profile\n")
   kp := rt::push_str(b, "  --profile <name>     select a named profile (default: debug)\n")
@@ -4254,11 +4255,12 @@ cli_command_help := fn(in out a : rt::Arena, v : CliVerb) -> usize {
     k6 := rt::push_str(b, "  --profile <name>     select a named profile (default: debug)\n")
   }
   extra := match v {
-    CvBuild => { "  --target all         build every Target\n  --plan               also write the build plan\n  -v, --verbose        report the resolved modules and artifact\n  -q, --quiet          omit the build summary\n" }
+    CvBuild => { "  -o <path>            write the artifact to exactly <path> (before the file list)\n  --target all         build every Target\n  --plan               also write the build plan\n  -v, --verbose        report the resolved modules and artifact\n  -q, --quiet          omit the build summary\n" }
     CvPlan => { "  --target all         plan every Target\n" }
     CvTest => { "  -j <n>, -j<n>        run up to <n> tests at once (before the package)\n  -k                   keep going after a failing test (before the package)\n" }
     CvRun => { "  -- <args>...         pass the remaining arguments to the program\n" }
-    CvNew | CvCheck | CvFmt => { "" }
+    CvCheck => { "  -o <path>            accepted as by build; check writes no artifact\n" }
+    CvNew | CvFmt => { "" }
   }
   k7 := rt::push_str(b, extra)
   k8 := rt::push_str(b, "  -h, --help           show this usage\n")
@@ -5274,6 +5276,9 @@ mut CLI_INPUT_FIRST := 0
 mut CLI_TARGET_DIR_COUNT := 0
 mut CLI_TARGET_DIR_P := 0
 mut CLI_TARGET_DIR_N := 0
+mut CLI_OUT_COUNT := 0
+mut CLI_OUT_P := 0
+mut CLI_OUT_N := 0
 mut CLI_TARGET_SELECT_COUNT := 0
 mut CLI_TARGET_SELECT_P := 0
 mut CLI_TARGET_SELECT_N := 0
@@ -5298,6 +5303,9 @@ scan_cli_inputs := fn(cmd : str, fi : usize, n : usize) {
   CLI_TARGET_DIR_COUNT = 0
   CLI_TARGET_DIR_P = 0
   CLI_TARGET_DIR_N = 0
+  CLI_OUT_COUNT = 0
+  CLI_OUT_P = 0
+  CLI_OUT_N = 0
   CLI_TARGET_SELECT_COUNT = 0
   CLI_TARGET_SELECT_P = 0
   CLI_TARGET_SELECT_N = 0
@@ -5329,6 +5337,21 @@ scan_cli_inputs := fn(cmd : str, fi : usize, n : usize) {
         td := arg_at(cmd, i + 1)
         CLI_TARGET_DIR_P = unchecked bitcast(usize, td.ptr)
         CLI_TARGET_DIR_N = td.len
+        i += 2
+      } else {
+        CLI_OPTION_BAD = true
+        i += 1
+      }
+    } else if x == "-o" and CLI_INPUT_COUNT == 0 {
+      ## #1975 — `-o <path>` names the artifact's complete path (Tooling §4, TOOL-10/13). Only in the
+      ## option position before the file list: whether options may follow it is not settled by the
+      ## spec, so a trailing `-o` stays the unrecognised-flag diagnostic of the `else` arm below.
+      CLI_OUT_COUNT += 1
+      if i + 1 < n {
+        oa := arg_at(cmd, i + 1)
+        ## unchecked-ok: the argument's byte base, for the `str_at` view the build reads back.
+        CLI_OUT_P = unchecked bitcast(usize, oa.ptr)
+        CLI_OUT_N = oa.len
         i += 2
       } else {
         CLI_OPTION_BAD = true
@@ -5380,6 +5403,21 @@ scan_cli_inputs := fn(cmd : str, fi : usize, n : usize) {
   }
 }
 
+## The option grammar the argument walkers below share (Tooling §4): how many arguments the option `x`
+## spans — 2 for an option that takes a value, 1 for a flag, 0 for a non-option (a source path). One
+## answer, so the walkers that find the inputs cannot disagree about where an option's value ends.
+cli_option_span := fn(x : str) -> usize {
+  if x == "--plan" or x == "--quiet" or x == "-q" or x == "--verbose" or x == "-v" or x == "--release" { return 1 }
+  if x == "--profile" or x == "--manifest" or x == "--target-dir" or x == "--target" or x == "-o" { return 2 }
+  0
+}
+
+## The index after the option at `i` spanning `w` arguments; a value option with no value left spans one.
+cli_option_next := fn(i : usize, w : usize, n : usize) -> usize {
+  if i + w <= n { return i + w }
+  i + 1
+}
+
 ## The source list for a manifest-less invocation. The first listed source is the synthesized package's
 ## root module, and the driver convention makes the LAST module the `_start` wrapper's `main` module,
 ## so the root is emitted last after any additional listed modules. Option tokens are not source files.
@@ -5388,11 +5426,8 @@ bare_file_paths := fn(in out a : rt::Arena, cmd : str, fi : usize, n : usize) ->
   mut i := fi
   while i < n and first == n {
     x := arg_at(cmd, i)
-    if x == "--plan" or x == "--quiet" or x == "-q" or x == "--verbose" or x == "-v" { i += 1 }
-    else if x == "--release" { i += 1 }
-    else if x == "--profile" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--manifest" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--target-dir" or x == "--target" { if i + 1 < n { i += 2 } else { i += 1 } }
+    w := cli_option_span(x)
+    if w != 0 { i = cli_option_next(i, w, n) }
     else { first = i }
   }
   if first == n { return "" }
@@ -5400,12 +5435,9 @@ bare_file_paths := fn(in out a : rt::Arena, cmd : str, fi : usize, n : usize) ->
   i = fi
   while i < n {
     x := arg_at(cmd, i)
-    mut skip := false
-    if x == "--plan" or x == "--quiet" or x == "-q" or x == "--verbose" or x == "-v" { skip = true ; i += 1 }
-    else if x == "--release" { skip = true ; i += 1 }
-    else if x == "--profile" { skip = true ; if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--manifest" { skip = true ; if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--target-dir" or x == "--target" { skip = true ; if i + 1 < n { i += 2 } else { i += 1 } }
+    w := cli_option_span(x)
+    skip := w != 0
+    if skip { i = cli_option_next(i, w, n) }
     else { i += 1 }
     if skip == false {
       if i - 1 != first {
@@ -5430,11 +5462,8 @@ cli_input_n := fn(cmd : str, fi : usize, n : usize) -> usize {
   mut i := fi
   while i < n {
     x := arg_at(cmd, i)
-    if x == "--plan" or x == "--quiet" or x == "-q" or x == "--verbose" or x == "-v" { i += 1 }
-    else if x == "--release" { i += 1 }
-    else if x == "--profile" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--manifest" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--target-dir" or x == "--target" { if i + 1 < n { i += 2 } else { i += 1 } }
+    w := cli_option_span(x)
+    if w != 0 { i = cli_option_next(i, w, n) }
     else { c += 1 ; i += 1 }
   }
   c
@@ -5447,11 +5476,8 @@ cli_first_input := fn(cmd : str, fi : usize, n : usize) -> str {
   mut i := fi
   while i < n {
     x := arg_at(cmd, i)
-    if x == "--plan" or x == "--quiet" or x == "-q" or x == "--verbose" or x == "-v" { i += 1 }
-    else if x == "--release" { i += 1 }
-    else if x == "--profile" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--manifest" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--target-dir" or x == "--target" { if i + 1 < n { i += 2 } else { i += 1 } }
+    w := cli_option_span(x)
+    if w != 0 { i = cli_option_next(i, w, n) }
     else { return x }
   }
   ""
@@ -5465,11 +5491,8 @@ plan_bare_inputs_reject := fn(in out a : rt::Arena, cmd : str, fi : usize, n : u
   mut i := fi
   while i < n {
     x := arg_at(cmd, i)
-    if x == "--plan" or x == "--quiet" or x == "-q" or x == "--verbose" or x == "-v" { i += 1 }
-    else if x == "--release" { i += 1 }
-    else if x == "--profile" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--manifest" { if i + 1 < n { i += 2 } else { i += 1 } }
-    else if x == "--target-dir" or x == "--target" { if i + 1 < n { i += 2 } else { i += 1 } }
+    w := cli_option_span(x)
+    if w != 0 { i = cli_option_next(i, w, n) }
     else {
       if path_exists(a, x) == false { return cli_config_diag(a, "the input file does not exist") }
       i += 1
@@ -6069,6 +6092,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if CLI_BUILD_PLAN and mode != 6 { return cli_config_diag(a, "--plan is supported only by `build`") }
     if CLI_VENDOR_DIR_COUNT > 0 { return cli_config_diag(a, "--vendor-dir is not supported in v1") }
     if CLI_TARGET_DIR_COUNT > 1 { return cli_config_diag(a, "--target-dir was specified more than once") }
+    if CLI_OUT_COUNT > 1 { return cli_config_diag(a, "-o was specified more than once") }
+    if CLI_OUT_COUNT != 0 and mode != 3 and mode != 6 { return cli_config_diag(a, "-o is supported only by `build` and `check`") }
     if CLI_MANIFEST_COUNT > 1 { return cli_config_diag(a, "--manifest was specified more than once") }
     if CLI_MANIFEST_COUNT == 1 {
       if CLI_INPUT_COUNT != 0 { return cli_config_diag(a, "a file list cannot be combined with --manifest") }
@@ -6120,7 +6145,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## `--target all` is a multi-artifact selection. Defer target-specific publication to the per-target
     ## dispatch below; the ordinary resolver must not interpret the reserved word as a Target.name and
     ## must not publish the first target's machine model for every command.
-    if mode == 1 and CLI_TARGET_SELECT_ALL and manifest_target_count(a, pkg_arg) > 1 {
+    if (mode == 1 or CLI_OUT_COUNT != 0) and CLI_TARGET_SELECT_ALL and manifest_target_count(a, pkg_arg) > 1 {
       return cli_config_diag(a, "--target all cannot be combined with -o")
     }
     if (mode == 6 or mode == 12) and CLI_TARGET_SELECT_ALL {
@@ -6485,7 +6510,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## an already-existing dir is fine — sys_mkdir's EEXIST is ignored). `alatyr build <pkg>`.
     mut mpath := pkg_arg
     mut outp := ""
-    if is_pkg { outp = manifest_target_artifact(a, mpath, "", selected_profile) }
+    if CLI_OUT_COUNT != 0 { outp = str_at(CLI_OUT_P, CLI_OUT_N) }   ## #1975 — the path as named, no affix
+    else if is_pkg { outp = manifest_target_artifact(a, mpath, "", selected_profile) }
     else {
       root_file := cli_first_input(cmd, fi, path_n)
       if root_file.len == 0 { return cli_config_diag(a, "the bare file list is empty") }
