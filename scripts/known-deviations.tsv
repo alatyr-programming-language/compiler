@@ -1179,7 +1179,6 @@ riscv64	test/match_slice_payload_for.al	run/133	#1191
 riscv64	test/match_struct_value.al	run/133	#1191
 riscv64	test/module_global_init_expr.al	run/133	#1189
 riscv64	test/module_str_const.al	run/133	#1189
-riscv64	test/module_struct_copy.al	run/133	#1189
 riscv64	test/mutex_basic.al	run/133	#1189
 riscv64	test/mutex_st.al	run/133	#1200
 riscv64	test/nested_enum_copy.al	run/133	#577
@@ -1938,7 +1937,6 @@ wasm	test/match_slice_payload_for.al	run/134	#1190
 wasm	test/match_struct_value.al	run/134	#1187
 wasm	test/module_global_init_expr.al	run/134	#1204
 wasm	test/module_str_const.al	run/134	#1204
-wasm	test/module_struct_copy.al	run/134	#1204
 wasm	test/mutex_basic.al	run/134	#1189
 wasm	test/mutex_st.al	run/134	#1200
 wasm	test/nested_enum_copy.al	run/134	#1190
