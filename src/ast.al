@@ -761,6 +761,12 @@ pub param_is_array := fn(pm : Param) -> bool { pm.pmode == 1 or pm.pmode == 4 }
 ## Is `pm` an array-shaped `out` / `in out` parameter (`pmode` 4), bound to the caller's place and
 ## written in place (Functions §2.1)? An `in` one (`pmode` 1) is an immutable copy.
 pub param_array_by_place := fn(pm : Param) -> bool { pm.pmode == 4 }
+## #1914 — does `pm` carry a §5.1 default (Functions §5.1)? Only an `in` value parameter (`pmode` 0) can,
+## and the parser stores the default's `Expr` in `pps`, which a `ptr` parameter uses for its pointee span
+## instead: so a non-zero `pps` on a non-`ptr` value parameter is the default.
+pub param_has_default := fn(pm : Param, src : ptr(u8)) -> bool {
+  pm.pmode == 0 and pm.pps != 0 and (src + pm.ts).str_at(pm.tl) != "ptr"
+}
 pub param_any := fn(h : Option(ptr(mut Param))) -> bool { match h { Some(_q) => { true }; None => { false } } }
 pub param_at := fn(h : Option(ptr(mut Param)), msg : str) -> ptr(mut Param) {
   match h { Some(q) => { q }; None => { panic(msg) } }

@@ -565,7 +565,7 @@ call_too_many_err := fn(s : usize, declared : usize, supplied : usize) -> CheckE
 ## kind of parameter it is (`CallUnbound`): an `in` one with no default, an `out` / `in out` one (the
 ## compiler does not project an `out` yet, #1702), an allocator parameter the call elides with no
 ## ambient to fill it (§5.5 step 4), or a call that is ambiguous between eliding the allocator and
-## taking a default (spec#171, refused until decided). One word carries the CALL's offset, which
+## taking a default (ill-formed by FN-16, #1913). One word carries the CALL's offset, which
 ## locates the diagnostic, the PARAMETER's name offset, which the renderer quotes, and the kind:
 ## `(call * CALL_UNBOUND_PARAM_SLOT + param) * 4 + kind`, kind 0 `in`, 1 place, 2 allocator, 3
 ## allocator-or-default (the driver's `DIAG_CALL_UNBOUND_KIND_*`). Each
@@ -3696,30 +3696,125 @@ callee_arg_param_ty := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s :
 ## into a STRUCT parameter is the place representation the pointer ABI passes, and the checker and
 ## lower accept it by design. One predicate for every argument compare that meets it (#726).
 sema_arg_place_ptr_seam := fn(at : Ty, pt : Ty) -> bool { kind_is_ptr(at.kind) and kind_is_struct(pt.kind) }
-## #726 — the index of the ALLOCATOR parameter a call ELIDES (Functions §5.5), or -1. A callee whose
-## `ptr(mut Arena)` parameter is left out takes it from the ambient, so the written arguments map to
-## the parameters around it. The same shape the driver's `alloc::with` splice recognises (one
-## `ptr(… Arena)` parameter, exactly one argument short); a unique callee only.
+## #1913 / Functions §5.5 (FN-16) — which binding a call with `nargs` POSITIONAL arguments has, for a
+## callee `d` with ONE allocator parameter `a` (the `ptr(… Arena)` parameter, the one spelling the
+## driver's splice recognises), neither generic nor variadic. The written reading binds the i-th
+## argument to the i-th parameter; the elided reading skips `a`. A reading is viable when every
+## argument binds a parameter and every parameter it leaves unbound may be omitted: an `in` one with a
+## §5.1 default (`ast::param_has_default`), or `a` itself. An `out` one is not, until projection is
+## implemented (#1702). When no argument reaches `a`'s position the two readings are one binding, with
+## `a` elided. Otherwise exactly one viable reading is the binding, and two are `Ambiguous`: for this
+## callee shape the elided reading then binds a defaulted parameter the written one omits, which FN-16
+## makes ill-formed. `Unjudged` for any other callee (no allocator, two, a generic or a variadic one,
+## FN-17/FN-19); the driver keeps its one-argument-short splice for those.
+## The ONE answer to "does this call elide its allocator": `driver::d_elide_call` splices the ambient
+## when it says `Elided`, and `sema_call_binding_err` refuses what is left (`Elided` with no ambient,
+## `Ambiguous`). Read on the call as written, before or after the splice: a spliced call binds `a`.
+pub Fn16 := enum { Unjudged, Written, Elided, Ambiguous, Unviable }
+pub fn16_binding := fn(d : Decl, nargs : usize, src : ptr(u8)) -> Fn16 {
+  if d.is_generic or decl_is_variadic(d, src) or decl_is_slice_variadic(d) { return Fn16.Unjudged }
+  mut k : i64 = 0 - 1
+  mut acount : usize = 0
+  mut np : usize = 0
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if pm.ppl != 0 and str_at((src + pm.ts), pm.tl) == "ptr" and str_at((src + pm.pps), pm.ppl) == "Arena" {
+          k = i64(np)
+          acount += 1
+        }
+        np += 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  if acount != 1 { return Fn16.Unjudged }
+  if nargs > np { return Fn16.Unviable }
+  ## a reading is viable when every parameter it leaves over may be omitted
+  mut wok := true
+  mut eok := nargs + 1 <= np
+  mut q : i64 = 0
+  pp = d.params_head
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if q != k {
+          dflt := ast::param_has_default(pm, src)
+          mut rank : i64 = q
+          if q > k { rank = q - 1 }
+          if q >= i64(nargs) and not dflt { wok = false }
+          if rank >= i64(nargs) and not dflt { eok = false }
+        }
+        q += 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  mut r : Fn16 = Fn16.Unviable
+  if i64(nargs) <= k {
+    if eok { r = Fn16.Elided }
+  } else if wok and eok {
+    r = Fn16.Ambiguous
+  } else if wok {
+    r = Fn16.Written
+  } else if eok {
+    r = Fn16.Elided
+  }
+  r
+}
+## #1913 — does the driver splice the ambient allocator into a call of `d` with `nargs` positional
+## arguments? Exactly when FN-16 binds it the elided way. An `Ambiguous` call is ill-formed and left
+## for `sema_call_binding_err` to refuse (#1845: the splice used to hide it); a callee `fn16_binding`
+## does not judge keeps the old shape, exactly one argument short.
+pub fn16_splices := fn(d : Decl, nargs : usize, src : ptr(u8)) -> bool {
+  mut r := false
+  fb : Fn16 = fn16_binding(d, nargs, src)
+  match fb {
+    Fn16::Elided => { r = true }
+    Fn16::Ambiguous => {}
+    Fn16::Written => {}
+    Fn16::Unviable => {}
+    Fn16::Unjudged => { r = d.arity == nargs + 1 }
+  }
+  r
+}
+## #726 — the index of the ALLOCATOR parameter a call ELIDES (Functions §5.5), or -1: the written
+## arguments map to the parameters around it. #1913 — decided by `fn16_binding` (an `Elided` or an
+## `Ambiguous` call; the latter is refused, and reads like the former until then); a callee it does not
+## judge keeps the driver's splice shape, one `ptr(… Arena)` parameter and exactly one argument short.
+## A unique callee only.
 callee_elided_alloc_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nargs : usize) -> i64 {
   mut r : i64 = 0 - 1
   di : Option(usize) = sema_call_fn_decl(decls, src, s, n)
   match di {
     Some(i) => {
       d := deref(decl_get(decls, i))
-      if d.arity == nargs + 1 {
-        mut pp := d.params_head
-        mut k : i64 = 0
-        loop {
-          match pp {
-            Some(ppq) => {
-              pm := deref(param_p(ppq))
-              if pm.ppl != 0 and str_at((src + pm.ts), pm.tl) == "ptr" and str_at((src + pm.pps), pm.ppl) == "Arena" { r = k }
-              k += 1
-              pp = pm.next
-            }
-            None => { break }
+      mut k : i64 = 0 - 1
+      mut pp := d.params_head
+      mut j : i64 = 0
+      loop {
+        match pp {
+          Some(ppq) => {
+            pm := deref(param_p(ppq))
+            if pm.ppl != 0 and str_at((src + pm.ts), pm.tl) == "ptr" and str_at((src + pm.pps), pm.ppl) == "Arena" { k = j }
+            j += 1
+            pp = pm.next
           }
+          None => { break }
         }
+      }
+      fb : Fn16 = fn16_binding(d, nargs, src)
+      match fb {
+        Fn16::Elided => { r = k }
+        Fn16::Ambiguous => { r = k }
+        Fn16::Written => {}
+        Fn16::Unviable => {}
+        Fn16::Unjudged => { if d.arity == nargs + 1 { r = k } }
       }
     }
     None => {}
@@ -3751,14 +3846,12 @@ sema_call_binding_judged := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, 
 ## is always bound by a place, and an `out` one by a place too until projection is implemented (#1702).
 ## Statement and value position alike, the callee declared before or after the caller.
 ## An allocator the call elides (§5.5) gets no allowance: `driver::d_elide_alloc_stmts` has already
-## spliced the ambient of an enclosing `alloc::with` (step 1) into the call before sema runs, so an
-## allocator still missing has nothing to fill it — step 4's compile error, or step 2, which is not
-## implemented (#1468). When the in-order reading leaves a parameter unbound and the call has the
-## elision shape (`callee_elided_alloc_idx`), the written arguments are read around the allocator, and
-## the ALLOCATOR is the parameter named. When the in-order reading binds the call whole (the parameter
-## it leaves over has a default) and the call has the elision shape too, either reading binds every
-## parameter, and which one the call means is a spec gap (spec#171): refused, naming the allocator,
-## rather than guessed. Inside `alloc::with` the driver's splice hides that shape from sema (#1845).
+## spliced the ambient (step 1 `alloc::with`, step 2 the caller's own allocator parameter) into every
+## call it reaches whose FN-16 binding (`fn16_binding`) is the elided one, before sema runs, so a call
+## still read as `Elided` has nothing to fill its allocator — step 4's compile error, naming the
+## ALLOCATOR. A call whose two readings are both viable and differ is `Ambiguous`, ill-formed by FN-16
+## (#1913), refused naming the allocator; the driver never splices it, inside `alloc::with` or out
+## (#1845). Every other call is judged in order.
 sema_call_binding_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
   mut r : CheckErr = 0
   di : Option(usize) = sema_call_fn_decl(decls, src, cs, cl)
@@ -3796,8 +3889,14 @@ sema_call_binding_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(r
           None => { break }
         }
       }
-      if unbound and el >= 0 { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAlloc) }
-      else if r == 0 and el >= 0 { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAllocOrDefault) }
+      fb : Fn16 = fn16_binding(d, nargs, src)
+      match fb {
+        Fn16::Elided => { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAlloc) }
+        Fn16::Ambiguous => { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAllocOrDefault) }
+        Fn16::Written => {}
+        Fn16::Unviable => {}
+        Fn16::Unjudged => { if unbound and el >= 0 { r = call_unbound_param_err(cs, el_name, CallUnbound.UnboundAlloc) } }
+      }
     }
     None => {}
   }
