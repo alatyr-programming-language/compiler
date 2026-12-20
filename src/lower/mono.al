@@ -163,6 +163,15 @@ pub block_decl_type := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize
   _bdt_active = false
   LocalTypeSpan(s = rs, n = rn)
 }
+## If `e` is a `{}`-template variadic `print` call, collect a `print_one(<argtype>)` per hole (the arg's
+## type resolved from its declaration in the block `head`). Asked of an `ExprStmt` and of a no-result
+## fn's trailing expression (#2065): the two places a `print` statement stands.
+pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  if is_variadic_print_call(e, decls, src, 0, 0, a) {
+    ecp := call_parts(e)
+    collect_variadic_print(ecp.ah, head, insts, decls, src, a)
+  }
+}
 ## Collect the `print_one(<argtype>)` instances a `{}`-template variadic `print` call expands to.
 ## Resolve the same hole shapes as `emit_variadic_print`: plain Vars use their declaring Assign,
 ## indexed fixed-array reads use the declared element type, and calls use their declared return type.
@@ -706,12 +715,7 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
           Stmt::Break(_bv, _bd, nx) => { s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => {
-            ## a `{}`-template variadic `print` → collect a `print_one(<argtype>)` per hole (the arg's
-            ## type resolved from its declaration in THIS block `head`).
-            ecp := call_parts(e)
-            if ecp.is_call and variadic_print_target(decls, src, ecp.cs, ecp.cl, ecp.na, 0, 0, a) >= 0 {
-              collect_variadic_print(ecp.ah, head, insts, decls, src, a)
-            }
+            collect_variadic_print_call(e, head, insts, decls, src, a)
             collect_insts_expr(e, insts, decls, src, a, penv)
             s = nx
           }

@@ -9002,6 +9002,9 @@ print_hole_minus_want="$(cat "$E2E_TEST/print_hole_unary_minus.out")"
 ## A missing or empty golden would make all three non-x86 rows compare "" with "" and pass vacuously.
 [ -n "$print_hole_minus_want" ] || { echo "FAIL print_hole_unary_minus: the expected-output golden $E2E_TEST/print_hole_unary_minus.out is missing or empty; the four-backend rows below would compare nothing"; fail=1; }
 run_x86_out print_hole_unary_minus 42
+## #2065 — a `print` as the last statement of a no-result fn (main included) is expanded, not a call
+## to the undefined variadic `std__fmt__print`; the text carries the verdict, the exit is 0 (TOOL-31).
+run_x86_out print_tail_no_result 0
 ## Issue #486 / class #464 — the NON-VACUITY row for the hole chain's terminal arm. A hole no arm
 ## recognises used to contribute zero bytes and render as the empty string while the statement, the
 ## call and the exit code all reported success; it is now a located refusal. `-x` over an
@@ -13762,6 +13765,7 @@ run_wat_out print_hole_signed_render "$print_hole_signed_want" 42
 run_wat_out print_hole_signed_shapes "$print_hole_shapes_want" 42
 ## Issue #486 — the same four backends against the #486 golden (see the x86 row above).
 run_wat_out print_hole_unary_minus "$print_hole_minus_want" 42
+run_wat_out print_tail_no_result $'k = 42\ndone' 0
 run_wat operator_compare 42
 run_wat hex_literal 42
 run_wat wasm_nested_local 45
@@ -13878,6 +13882,7 @@ run_a64_out print_hole_signed_render "$print_hole_signed_want" 42
 run_a64_out print_hole_signed_shapes "$print_hole_shapes_want" 42
 ## Issue #486 — the same four backends against the #486 golden (see the x86 row above).
 run_a64_out print_hole_unary_minus "$print_hole_minus_want" 42
+run_a64_out print_tail_no_result $'k = 42\ndone' 0
 ## riscv64 backend (scalar kernel + scalar globals): cross-validate against the same
 ## expected exits as the x86_64 / WASM / aarch64 backends.
 run_rv64 smoke 42
@@ -13939,6 +13944,7 @@ run_rv64_out print_hole_signed_render "$print_hole_signed_want" 42
 run_rv64_out print_hole_signed_shapes "$print_hole_shapes_want" 42
 ## Issue #486 — the same four backends against the #486 golden (see the x86 row above).
 run_rv64_out print_hole_unary_minus "$print_hole_minus_want" 42
+run_rv64_out print_tail_no_result $'k = 42\ndone' 0
 
 ## Issue #306: axis-only coverage for mixed-width struct fields and narrow aggregate arguments.
 ## The local mixed-width, pointer-path, and narrow aggregate fixtures run on every supported backend;
