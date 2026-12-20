@@ -2505,7 +2505,12 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         sto : Option(IbSt) = ib_agg_named(bp, a, pm.ts, pm.tl)
         match sto {
           Some(st) => {
-            if ib_st_is_enum(bp, st) or ib_struct_word(bp, a, st) {
+            ## #2000: a BYTE-tier struct goes the same way, as the address of a caller-owned §6.1 image —
+            ## what x86_64's legacy callee reads and `ib_byte_param` copies. The twins' legacy callees do
+            ## not always read that image, so their selectors decline the caller (`ir::fn_byte_param`).
+            byte := not ib_st_is_enum(bp, st) and ib_deref_byte_whole(bp, a, st)
+            if byte { fn_set_byte_param(ib_b_f(bp)) }
+            if ib_st_is_enum(bp, st) or ib_struct_word(bp, a, st) or byte {
               oo : Option(IbObj) = ib_agg(bp, a, ae, st)
               match oo {
                 Some(o) => {
@@ -2949,7 +2954,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
     match f {
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         match ko {
           Some(k) => { if fd.wsize != 1 { return Option(IbSt).None } }
           None => {
@@ -3078,7 +3083,7 @@ ib_struct_padded := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bo
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         fks : IbSpan = ib_fld_span(bp, a, st, fq)
-        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
         match ko {
           Some(k) => { w = w + usize(kty_bytes(k.ty)) }
           None => {
@@ -3103,7 +3108,7 @@ ib_struct_scalar_fields := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         fks : IbSpan = ib_fld_span(bp, a, st, fq)
-        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
         match ko { Some(k) => {}; None => { return false } }
         f = fd.next
       }
@@ -3123,7 +3128,7 @@ ib_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, f
         fd := deref(ast::fld_p(fq))
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
           fks : IbSpan = ib_fld_span(bp, a, st, fq)
-          ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+          ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
           match ko {
             Some(k) => {
               fp := lower_layout::field_byte_place(bv.decls, bv.src, st.s, st.n, fs, fl, a)
@@ -3910,7 +3915,7 @@ ib_field_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usiz
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
-          ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+          ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
           match ko { Some(k) => { return Option(IbSub).None }; None => {} }
           fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
           so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
@@ -5624,7 +5629,7 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
         fp := lower_layout::field_byte_place(bv.decls, bv.src, st.s, st.n, fd.ns, fd.nl, a)
         if not fp.addressable or fp.off != i64(8 * w) { return ib_image_no(pm, IbImgNo.InImage) }
         fks : IbSpan = ib_fld_span(bp, a, st, fq)
-        ko : Option(IbKS) = ib_name_ks(bv.src, fks.s, fks.n)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fks.s, fks.n)
         match ko {
           Some(k) => {
             if kty_bytes(k.ty) != 8 {
@@ -5640,27 +5645,8 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
                 w = w + r.n
               }
               None => {
-                fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
-                so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
-                match so {
-                  Some(sub) => {
-                    if ib_st_is_enum(bp, sub) {
-                      if ib_st_is_folded(bp, sub) {
-                        if sub.size != 8 { return ib_image_no(pm, IbImgNo.InFolded) }
-                      } else {
-                        if not ib_enum_scalar_comps(bp, a, sub) { return ib_image_no(pm, IbImgNo.InEnumAgg) }
-                        if sub.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, fsp.s, fsp.n, a)) { return ib_image_no(pm, IbImgNo.InImage) }
-                      }
-                    } else {
-                      if ib_st_levered(bp, a, sub) { return ib_image_no(pm, IbImgNo.InImage) }
-                      co : Option(Construct) = ib_struct_image_why(bp, a, sub, IbNk.NkNone, pm)
-                      match co { Some(cc) => { return co }; None => {} }
-                    }
-                    if sub.size % 8 != 0 { return ib_image_no(pm, IbImgNo.InImage) }
-                    w = w + sub.size / 8
-                  }
-                  None => { return ib_image_no(pm, IbImgNo.InImage) }
-                }
+                co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, pm, w)
+                match co { Some(cc) => { return co }; None => {} }
               }
             }
           }
@@ -5672,6 +5658,37 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
   }
   if w == 0 or st.size != 8 * w { return ib_image_no(pm, IbImgNo.InImage) }
   Option(Construct).None
+}
+## IR-39 (#1786): a field of the aggregate type spelled `[ts, ts+tl)` — neither a kernel scalar nor a
+## fixed array — as `ib_struct_image_why` admits it: a niche-folded `Option(ptr(T))` of one word, an enum
+## of scalar components (`1 + enum_inst_words` words), or a struct whose own image passes with no
+## sub-word scalar. Adds its words to `w`, or answers the cause (labelled by `pm`). Shared by the image
+## rule and the word-prefix rule (`ib_prefix_field`), so the two prove a child the same way.
+ib_agg_child_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl : usize, pm : bool, in out w : usize) -> Option(Construct) {
+  bv : IbB = deref(bp)
+  fsp : IbSpan = ib_type_span_full(bv.src, ts, tl)
+  so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
+  match so {
+    Some(sub) => {
+      if ib_st_is_enum(bp, sub) {
+        if ib_st_is_folded(bp, sub) {
+          if sub.size != 8 { return ib_image_no(pm, IbImgNo.InFolded) }
+        } else {
+          if not ib_enum_scalar_comps(bp, a, sub) { return ib_image_no(pm, IbImgNo.InEnumAgg) }
+          if sub.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, fsp.s, fsp.n, a)) { return ib_image_no(pm, IbImgNo.InImage) }
+        }
+      } else {
+        if ib_st_levered(bp, a, sub) { return ib_image_no(pm, IbImgNo.InImage) }
+        co : Option(Construct) = ib_struct_image_why(bp, a, sub, IbNk.NkNone, pm)
+        match co { Some(cc) => { return co }; None => {} }
+      }
+      if sub.size % 8 != 0 { return ib_image_no(pm, IbImgNo.InImage) }
+      w = w + sub.size / 8
+      return Option(Construct).None
+    }
+    None => {}
+  }
+  ib_image_no(pm, IbImgNo.InImage)
 }
 ## The label of refusal `why`: the parameter family when `pm`, the `deref` one otherwise.
 ib_image_no := fn(pm : bool, why : IbImgNo) -> Option(Construct) {
@@ -5733,7 +5750,36 @@ ib_store_slot := fn(bp : ptr(mut IbB), in out a : rt::Arena, base : Opnd, fd : I
 ## `s.f = v` / `p.f = v` (FieldAssign): a `store` at the field's place, the value at its declared type.
 ib_bs_field_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), bns : usize, bnl : usize, fns : usize, fnl : usize, fv : ptr(Expr)) {
   plo : Option(IbPlace) = ib_place_name(bp, a, bns, bnl)
+  match plo {
+    Some(pl) => {}
+    None => { if ib_bs_prefix_store(bp, a, bns, bnl, fns, fnl, fv) { return } }
+  }
   ib_bs_store_field(bp, a, h, plo, fns, fnl, fv)
+}
+## Epic #1992: `p.f = v` through a pointer NAME to a struct not laid out whole (`ib_place_name` took no
+## place), when `f` is in the struct's WORD PREFIX (`ib_prefix_field`) — the store half of #1863 (a).
+## The value is built at the field's type, then stored as the field's whole word (`ib_store_slot`: the
+## prefix gives each field a word of its own, which the legacy readers load whole). Like the read, it
+## is proved against x86_64's legacy layout only, so the function is marked `fn_agg_field`. Answers
+## whether it handled the statement (built, or refused while building the value).
+ib_bs_prefix_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, bns : usize, bnl : usize, fns : usize, fnl : usize, fv : ptr(Expr)) -> bool {
+  pao : Option(IbPtrAt) = ib_ptr_name_at(bp, bns, bnl)
+  match pao {
+    Some(pa) => {
+      fo : Option(IbFld) = ib_prefix_field(bp, a, pa.s, pa.n, fns, fnl)
+      match fo {
+        Some(fld) => {
+          fn_set_agg_field(ib_b_f(bp))
+          vo : Option(VRegId) = ib_value_ctx(bp, a, fv, IbKS(ty = fld.ty, sg = fld.sg))
+          match vo { Some(v) => { ib_store_slot(bp, a, o_vreg(pa.v), fld, v) }; None => {} }
+          return true
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  false
 }
 ## `<place>.f = v` (FieldPathAssign) where the place is `deref(p)` or a name; deeper paths are outside.
 ib_bs_field_path_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), pl : ptr(Expr), pv : ptr(Expr)) {
@@ -5965,9 +6011,12 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
 }
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
-## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar or
-## a fixed array of 8-byte kernel scalars (`ib_arr_of`), carries no layout attribute, and sits at byte
-## `8 * w`, `w` the words before it, in `lower_layout::field_byte_place` — the place x86_64's legacy
+## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar
+## (or a brand or alias over one, not a float: `ib_field_ks`), a fixed array of 8-byte kernel scalars
+## (`ib_arr_of`) or — before it, epic #1992 — an array of niche-folded `Option(ptr(T))`
+## (`ib_folded_arr_len`) or an aggregate child IR-39's image rule proves (`ib_agg_child_why`), carries no
+## layout attribute, and sits at byte `8 * w`, `w` the words before it, in
+## `lower_layout::field_byte_place` — the place x86_64's legacy
 ## emitter reads and writes (`ib_struct_image_why`). Such a field has that offset whatever the children
 ## after it turn out to be (Types §6.1: declaration order). A levered (`@packed`, BYTE-tier), `@align`
 ## or generic struct is refused. A narrow field is read at its own width at the start of its word, as
@@ -5991,7 +6040,7 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
           or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return Option(IbFld).None }
         fp := lower_layout::field_byte_place(bv.decls, bv.src, s, n, fd.ns, fd.nl, a)
         if not fp.addressable or fp.off != i64(8 * w) { return Option(IbFld).None }
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
           match ko {
             Some(k) => {
@@ -6013,7 +6062,22 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
                 if fd.wsize != r.n { return Option(IbFld).None }
                 w = w + r.n
               }
-              None => { return Option(IbFld).None }
+              ## An aggregate child the image rule proves (a niche-folded `Option(ptr(T))`, an enum of
+              ## scalar components, a word-image struct): its words, and the next field's `8 * w` check
+              ## holds the count against `field_byte_place`.
+              ## Or an array of niche-folded `Option(ptr(T))`, one pointer word per element.
+              None => {
+                no : Option(u64) = ib_folded_arr_len(bp, a, fd.ts, fd.tl)
+                match no {
+                  ## Not held by `wsize`: the parser records 0 ("evaluate at layout") for an element type
+                  ## longer than one token. The next field's `8 * w` check holds the count instead.
+                  Some(nn) => { w = w + usize(nn) }
+                  None => {
+                    co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, false, w)
+                    match co { Some(cc) => { return Option(IbFld).None }; None => {} }
+                  }
+                }
+              }
             }
           }
         }
@@ -6023,6 +6087,37 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
     }
   }
   Option(IbFld).None
+}
+## The kernel type of a declared field type: a scalar name, or a brand or alias over one (`ib_type_ks`;
+## `rt::WTab := brand(usize)` is one word), but never a float, which
+## `ib_type_ks` would answer as a 64-bit integer word (`ib_type_is_float`).
+ib_field_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
+  ## A scalar name answers at once; only another name pays for the declaration scans below.
+  ko : Option(IbKS) = ib_name_ks(src, ts, tl)
+  match ko { Some(k) => { return ko }; None => {} }
+  if ib_type_is_float(decls, src, ts, tl) { return Option(IbKS).None }
+  ib_type_ks(decls, src, ts, tl)
+}
+## The `N` of an array FIELD `[Option(ptr(T)); N]` whose element is niche-folded to one pointer word
+## (Types §6.2, Memory §4.2): `N` words. Only stepped over, never indexed, so the word count is all the
+## prefix rule needs, and the next field's `field_byte_place` check holds it.
+ib_folded_arr_len := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(u64) {
+  bv : IbB = deref(bp)
+  if tn == 0 { return Option(u64).None }
+  if lower_layout::array_type_has_array_element(bv.src, ts, tn) { return Option(u64).None }
+  es := lower_layout::arr_field_elem_span(bv.src, ts, tn)
+  if es.n == 0 { return Option(u64).None }
+  esp : IbSpan = ib_type_span_full(bv.src, es.s, es.n)
+  so : Option(IbSt) = ib_agg_named(bp, a, esp.s, esp.n)
+  match so {
+    Some(sub) => {
+      if not ib_st_is_enum(bp, sub) or not ib_st_is_folded(bp, sub) or sub.size != 8 { return Option(u64).None }
+    }
+    None => { return Option(u64).None }
+  }
+  no : Option(u64) = lower_layout::arr_type_lit_len(bv.src, ts, tn)
+  match no { Some(x) => { if x == 0 { return Option(u64).None } }; None => {} }
+  no
 }
 
 ## `T[i]` of a module-global fixed array whose cells the target's data emitter already lays out as a
@@ -8690,6 +8785,19 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   if sdi < 0 { return IbAggRet.ArNo(ib_agg_ret_nonstruct(decls, src, s, n)) }
   d : Decl = deref(ib_decl_ptr(decls, usize(sdi)))
   if d.is_generic { return IbAggRet.ArNo(Construct.CSigResultGeneric) }
+  ## #1814: a BYTE-tier struct of kernel integer scalars whose fields share words (`sema::Local`: two `u8`
+  ## in one word) is returned as the words of its §6.1 image, `struct_words` of them: the count x86_64's
+  ## legacy callee loads from its own image into `%rax`.. (`fn_returns_struct`, `emit_retreg`) and its
+  ## legacy caller stores, word k at byte 8k, into a local it then reads at the §6.1 offsets. The image
+  ## must be exactly those words. The twins' legacy emitters are not measured for this crossing, so `fc`
+  ## is set and their selectors keep every function on either side of it legacy (as for #1963).
+  if lower_layout::layout_kind_is_byte(lk) and ib_byte_scalars_shared(decls, src, s, n, d, a) {
+    sw := lower_layout::struct_words(decls, src, s, n, a)
+    if sw == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
+    if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * sw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
+    fc = true
+    return IbAggRet.ArWords(sw)
+  }
   ## IR-41 (#1786): the WORD-tier struct's words, field by field (`ib_ret_field_words`). Each field
   ## starts at the word the words before it end on (`field_byte_place`, the one layout answer), and the
   ## struct is exactly those words in both models: the IR's size (`layout_type_size_bytes`, what
@@ -8725,6 +8833,33 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   IbAggRet.ArWords(cw)
 }
+## #1814: is struct `d` (spelled `[s, s+n)`) made only of kernel integer scalars, with some field not
+## starting at the word its index names — two or more of them sharing a word? Such a struct is crossed as
+## its §6.1 image's words (`ib_agg_ret_struct`) and never rewritten word by word (`ib_ret_canon`): a
+## whole-word store at one field's offset would overwrite the next. A float field answers false, so it
+## keeps its own refusal.
+ib_byte_scalars_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, d : Decl, in out a : rt::Arena) -> bool {
+  mut f := d.fields_head
+  mut i : usize = 0
+  mut shared := false
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
+        match ko { Some(k) => {}; None => { return false } }
+        if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) { return false }
+        fp := lower_layout::field_byte_place(decls, src, s, n, fd.ns, fd.nl, a)
+        if not fp.addressable { return false }
+        if fp.off != i64(8 * i) { shared = true }
+        i = i + 1
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  shared
+}
 ## IR-41 (#1786): the words field `fd` of a WORD-tier struct result takes in the result convention, or
 ## why it keeps the result out (`ib_agg_fld_why`). A kernel scalar takes one word — a narrower one too:
 ## the WORD tier gives it a word of its own, the legacy emitters move that whole word (IR-37's
@@ -8745,7 +8880,7 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
     VcFloat => { return IbAggRet.ArNo(Construct.CSigResultFloatField) }
     VcInt | VcBool | VcPtr | VcAbsent | VcUnknown | VcLit | VcAgg => {}
   }
-  ko : Option(IbKS) = ib_name_ks(src, fd.ts, fd.tl)
+  ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
   match ko { Some(k) => { if fd.wsize == 1 and not ib_span_is_fixed_array(src, fd.ts, fd.tl) { return IbAggRet.ArWords(1) } }; None => {} }
   if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) {
     if lower_layout::array_type_has_array_element(src, fd.ts, fd.tl) { return IbAggRet.ArNo(Construct.CSigResultArrayField) }
@@ -8792,12 +8927,16 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
 ib_ret_canon := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, st : IbSt, off : usize) {
   bv : IbB = deref(bp)
   d : Decl = deref(ib_decl_ptr(bv.decls, st.di))
+  ## #1814: a BYTE-tier struct whose fields share words is returned as its image, read at the §6.1
+  ## offsets on the other side; a canonical word here would overwrite the field after it.
+  lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
+  if lower_layout::layout_kind_is_byte(lk) and ib_byte_scalars_shared(bv.decls, bv.src, st.s, st.n, d, a) { return }
   mut f := d.fields_head
   loop {
     match f {
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
-        ko : Option(IbKS) = ib_name_ks(bv.src, fd.ts, fd.tl)
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         match ko {
           Some(k) => {
             if fd.wsize == 1 and (kty_is_narrow(k.ty) or kty_is_bool(k.ty)) {
@@ -8889,7 +9028,7 @@ ib_agg_ret_nonstruct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
 ## names the cause (#1033): a fixed array, a sub-word scalar, a brand or alias of a scalar (the field
 ## test reads scalar names, not `ib_type_ks`'s brand follow), a float, or a type that is no scalar at all.
 ib_agg_fld_why := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDecl) -> Option(Construct) {
-  ko : Option(IbKS) = ib_name_ks(src, fd.ts, fd.tl)
+  ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
   match ko { Some(k) => { if fd.wsize == 1 and ib_ks_word(k) { return Option(Construct).None } }; None => {} }
   ## `wsize` counts words only for an array field (`[T; N]` is N, a computed length 0).
   if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) { return Option(Construct).Some(Construct.CSigResultArrayField) }

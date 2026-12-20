@@ -1,7 +1,9 @@
-## Seed-forms row `sibling_option_locals` (#1886, state `tree`): two locals with the same name and
+## Seed-forms row `sibling_option_locals` (#1886, state `seed`): two locals with the same name and
 ## different `Option(struct)` types, declared in sibling scopes (here the branches of an `if`/`else`),
 ## read the second one's payload at the first one's layout on x86_64, so `f(false, 10)` answers 11, not
 ## 21. Due 42. Workaround: src/ir/build.al:ib_bx_ptr_field names the two locals apart (`npo`, `dpo`).
+## The tree answers 42 since the x86 selector took enum results of up to seven words (#1992): `f` is
+## IR-selected, and the IR scopes the two locals apart; legacy `emit_fn` still reads them as one.
 P := struct { v : u64, s : u64, n : u64 }
 S := struct { s : u64, n : u64 }
 lp := fn(x : u64) -> Option(P) { Option(P).Some(P(v = x, s = 1, n = 2)) }

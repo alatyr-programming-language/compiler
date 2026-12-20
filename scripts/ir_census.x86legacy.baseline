@@ -180,7 +180,49 @@
 # full gate over #2153's head `7ee02f3d` (fd 96): src 1037 -> 1033, corpus 2213 -> 2211; lib and refused
 # do not move. corpus -2 is -4 over the existing programs and +2 for test/ir_sret_stack_args.al, whose
 # `l7` and `lc` hold a float local on purpose.
-src=1033
+#
+# Epic #1992, aggregate results: the x86 selector moves an enum result of up to seven words in legacy's
+# registers (`fn_returns_enum`: the tag in %rax, payload word i in `emit_retreg(i + 1)`), where it capped
+# an enum at two. Measured by this change's own full gate, stacked on #2125 slice 3 (fd 96): src
+# 1033 -> 884, corpus 2211 -> 2101; lib and refused do not move. src `selector` falls 225 -> 76, the src
+# functions refused at an aggregate call result or return. corpus -110 is -114 over the existing
+# programs and +4 for test/ir_enum_wide_result.al, whose `lk`, `lm`, `lw` hold a float local and whose
+# `mk_7` returns an eight-word enum (legacy's enum sret) on purpose.
+#
+# Epic #1992, address op: the x86 selector takes `addr @G` of an array global laid out one word per
+# element (`global_word_array_cells`), as the aarch64 and riscv64 selectors already do. Measured by this
+# change's own full gate, stacked on the enum results above (fd 96): src 884 -> 846, corpus
+# 2101 -> 2091; lib and refused do not move. corpus -10 is -12 over the existing programs and +2 for
+# test/ir_global_word_array.al, whose `lput` and `lsum` hold a float local on purpose.
+#
+# Epic #1992, word-prefix fields: the IR builder reads and writes a scalar field through a pointer to a
+# struct it does not lay out whole when every field before it is one the word-prefix rule proves — now
+# also a niche-folded `Option(ptr(T))`, an enum of scalar components, a word-image struct (the children
+# IR-39's image rule proves, `ib_agg_child_why`), an array of niche-folded `Option(ptr(T))` and a brand
+# over a kernel scalar — where it took only scalars and arrays of 8-byte scalars before. `LCtx` has each
+# of them before the fields most `cx.*` reads and writes of the legacy emitter name. Measured on omen
+# with this change's own Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 12`, fd 96),
+# stacked on the address op above: src 846 -> 805; lib, corpus and refused do not move. The new fixture
+# test/ir_field_ptr_agg_prefix.al adds seven functions; six are IR-selected and `main` holds a float
+# local on purpose (the legacy writer and reader), against one existing corpus function off `emit_fn`.
+# Epic #1992, brand and alias fields: the IR builder lays out a struct field typed by a brand or a type
+# alias over a kernel integer scalar as that scalar (`ib_field_ks` follows the chain; a float brand stays
+# refused), at every struct-layout site: by-value parameters and results, field reads and writes, the
+# image rule and the prefix rule. Structs such as `IbFld` (a `ByteOff` field) were refused whole before.
+# Measured on omen with this change's own Stage1 (`scripts/ir_census.sh --targets --part targets
+# --jobs 12`), stacked on the word-prefix change above: src 805 -> 756 (selector 38 -> 48: ten newly
+# built functions still meet a selector refusal), corpus 2091 -> 2089; lib and refused do not move. The
+# new fixture test/ir_brand_fields.al adds five functions; four are IR-selected and `lround` holds a
+# float local on purpose (the legacy side of the crossing).
+# Epic #1992, byte-tier crossings (#1814, #2000): a BYTE-tier struct of kernel integer scalars whose
+# fields share words (`sema::Local`, `lower::SlotEntry`) is returned as its §6.1 image's words, and a
+# BYTE-tier struct argument is passed as the address of a caller-owned §6.1 image, on x86_64; the twins
+# keep both sides legacy (`fn_folded_comp`, `fn_byte_param`). Measured on omen with this change's own
+# Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 12`), stacked on the brand-field change
+# above: src 756 -> 682, corpus 2089 -> 2084; lib and refused do not move. The new fixture
+# test/ir_byte_struct_cross.al adds ten functions; seven are IR-selected and `lmk`, `lsum` and `lget`
+# hold a float local on purpose (the legacy side of each crossing).
+src=682
 lib=945
 corpus=2206
 refused=321

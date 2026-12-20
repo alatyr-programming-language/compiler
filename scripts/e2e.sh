@@ -10243,8 +10243,23 @@ check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__typ
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
+## #1992: an enum result of three to seven words crosses between IR-built and legacy functions in
+## legacy's register convention, on both sides of a call.
+check_ir_took ir_enum_wide_result mk_k mk_p mk_t mk_6 fwd_p ci main
 ## #1865: `bytes(x)[i]` and a runtime-indexed module-global word array (`check_ir_index`).
 check_ir_index
+## #1992: an array global laid out one word per element is addressed from the shared IR on x86_64, its
+## cells written and read by IR-built and legacy functions alike.
+check_ir_took ir_global_word_array put get bump tab main
+## #1992: a scalar field read through a pointer past children the word-prefix rule proves (a niche-folded
+## `Option(ptr)` and an array of them, an enum of scalar components, a word-image struct, a brand over a
+## word) is IR-built on x86_64, and so is a store to such a field (`set`).
+check_ir_took ir_field_ptr_agg_prefix rd re rw rt rv set
+## #1992: a struct with brand and alias fields over kernel scalars is laid out by the shared IR on x86_64.
+check_ir_took ir_brand_fields mk sum bump main
+## #1814 / #2000: a BYTE-tier struct whose fields share words crosses a call as its §6.1 image on x86_64:
+## returned as the image's words, passed as the address of a caller-owned image.
+check_ir_took ir_byte_struct_cross mk id pass fwd mp main
 check_ir_store_global
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at

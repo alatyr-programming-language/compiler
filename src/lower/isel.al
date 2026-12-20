@@ -515,8 +515,11 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
       ## #1960: a folded `Option(ptr(T))` global is one word at its label too (the data emitter's `global_folded_span` arm).
       ## #1639: a struct global laid out as a run of one-word cells (`global_word_struct_cells`) is
       ## addressable too: `addr @G` names its first cell, and a field access adds the field's `8 * i`.
+      ## #1992: so is an array global laid out so (`global_word_array_cells`, the builder's own test in
+      ## `ib_global_cells_decl`): the legacy data emitter writes one `.quad` per element at the label, and
+      ## the builder's `gep` steps 8 bytes, as the aarch64 and riscv64 selectors already take it.
       has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
-        or lower_layout::global_word_struct_cells(g) > 0
+        or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
       if not has_cell or not global_needs_storage(x.src, g) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
@@ -636,11 +639,15 @@ sx_retreg := fn(k : usize) -> str {
   if k == 5 { return "%r10" }
   "%r11"
 }
-## The most words an aggregate result crosses in registers: two for an enum or a view (the convention
-## this selector has always taken), seven for a struct (IR-41, #1786: legacy `fn_returns_struct`; a struct
-## of eight words or more is legacy's sret, `sx_sret_res` / `sx_sret_ret`). `rs`/`rn` is the result's type span.
+## The most words an aggregate result crosses in registers, legacy x86_64's register set `sx_retreg`: seven
+## for a struct (IR-41, #1786: legacy `fn_returns_struct`; a struct of eight words or more is legacy's
+## sret, `sx_sret_res` / `sx_sret_ret`), seven for an enum (#1992: legacy `fn_returns_enum` returns the tag
+## in %rax and payload word `i` in `emit_retreg(i + 1)`, the words of the IR's enum layout in order; one of
+## eight words or more is legacy's enum sret, `fn_returns_enum_sret`, which this selector does not take),
+## and two for a view, its `{ptr, len}` pair. `rs`/`rn` is the result's type span.
 sx_agg_max_words := fn(x : SxX, rs : usize, rn : usize) -> usize {
   if rn != 0 and struct_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
+  if rn != 0 and enum_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
   2
 }
 ## The register that holds the address of an aggregate result's `w` words while they move: %rcx for
