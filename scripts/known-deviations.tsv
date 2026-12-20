@@ -245,6 +245,7 @@ aarch64	test/ir_inst_enum_app.al	run/139	#2124
 aarch64	test/ir_stack_params.al	run/133	#1727
 aarch64	test/ir_str_at_view_eq.al	run/133	#1188
 aarch64	test/ir_str_param_cross.al	run/133	#1184
+aarch64	test/ir_try_agg_payload.al	run/133	#1202
 aarch64	test/issue1065_het_eq_declared.al	run/133	#1192
 aarch64	test/issue1065_het_eq_undeclared.al	run/133	#1065
 aarch64	test/issue1081_derive_ptr_key.al	link/1	#1187
@@ -1021,6 +1022,7 @@ riscv64	test/ir_ptr_agree.al	run/133	#1187
 riscv64	test/ir_stack_params.al	run/133	#1727
 riscv64	test/ir_str_at_view_eq.al	run/133	#1188
 riscv64	test/ir_str_param_cross.al	run/133	#1184
+riscv64	test/ir_try_agg_payload.al	run/133	#1202
 riscv64	test/issue1065_het_eq_declared.al	run/133	#1192
 riscv64	test/issue1065_het_eq_undeclared.al	run/133	#1065
 riscv64	test/issue1081_derive_ptr_key.al	link/1	#1187
@@ -1796,6 +1798,7 @@ wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187
 wasm	test/ir_str_at_view_eq.al	run/134	#1188
 wasm	test/ir_str_param_cross.al	run/134	#1184
+wasm	test/ir_try_agg_payload.al	run/134	#1202
 wasm	test/issue1065_het_eq_declared.al	run/134	#1192
 wasm	test/issue1065_het_eq_undeclared.al	run/134	#1065
 wasm	test/issue1081_derive_ptr_key.al	run/134	#1187

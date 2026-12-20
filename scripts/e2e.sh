@@ -10338,6 +10338,11 @@ run ir_try 42
 run_a64 ir_try 42
 run_rv64 ir_try 42
 run_wat ir_try 42
+## #2183: `x := e?` whose success payload is a struct or an enum, built from the shared IR.
+## The twins and wasm emit these functions with their legacy emitters, where `?` is a fail-loud stub
+## (#1202): scripts/known-deviations.tsv.
+run ir_try_agg_payload 42
+check_ir_took ir_try_agg_payload sum_pt total relay area
 ## IR slice 3n: struct and enum fields of a struct local (sub-objects).
 run ir_nested_field 42
 run_a64 ir_nested_field 42
