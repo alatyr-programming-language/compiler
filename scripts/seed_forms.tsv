@@ -19,6 +19,5 @@
 #
 # name	state	due	issue	sites
 #
-# live-rows: 2
+# live-rows: 1
 oneline_call_compound_if_in_while	tree	42	#1652	src/lower.al:fill_inferred_targs
-sibling_option_locals	seed	42	#1886	src/ir/build.al:ib_bx_ptr_field
