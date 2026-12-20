@@ -205,7 +205,16 @@
 # stacked on the address op above: src 846 -> 805; lib, corpus and refused do not move. The new fixture
 # test/ir_field_ptr_agg_prefix.al adds seven functions; six are IR-selected and `main` holds a float
 # local on purpose (the legacy writer and reader), against one existing corpus function off `emit_fn`.
-src=805
+# Epic #1992, brand and alias fields: the IR builder lays out a struct field typed by a brand or a type
+# alias over a kernel integer scalar as that scalar (`ib_field_ks` follows the chain; a float brand stays
+# refused), at every struct-layout site: by-value parameters and results, field reads and writes, the
+# image rule and the prefix rule. Structs such as `IbFld` (a `ByteOff` field) were refused whole before.
+# Measured on omen with this change's own Stage1 (`scripts/ir_census.sh --targets --part targets
+# --jobs 12`), stacked on the word-prefix change above: src 805 -> 756 (selector 38 -> 48: ten newly
+# built functions still meet a selector refusal), corpus 2091 -> 2089; lib and refused do not move. The
+# new fixture test/ir_brand_fields.al adds five functions; four are IR-selected and `lround` holds a
+# float local on purpose (the legacy side of the crossing).
+src=756
 lib=945
 corpus=2206
 refused=321
