@@ -273,9 +273,10 @@ pr_xbackend_baseline_edit_check() { # changed-paths -> 0 clean, 1 REFUSE
 
 ## Every issue the known deviations name is OPEN (#1126 S2). The gate holds the table's consistency
 ## and runs with no GitHub credentials (queue.sh strips them), so the one fact it cannot see, an
-## issue's state, is checked here. The table is read from the PR head with `git show`, never by running
-## the PR's own scripts. A fix PR that closes an issue deletes its rows and its table line in the same
-## PR, so a closed issue still in the table is a row that outlived its fix, or a fix that never came.
+## issue's state, is checked here. The lines judged are the ones the PR adds (land_deviation_added_lines,
+## #2177), read with `git diff`, never by running the PR's own scripts. A fix PR that closes an issue
+## deletes its rows and its table line in the same PR, so a closed issue still in the table is a row that
+## outlived its fix, or a fix that never came.
 ## Inputs: the table text and the open issue numbers, one per line. An empty open list is a failed query.
 pr_deviation_issues_open_check() { # table-text open-numbers -> 0 clean, 1 REFUSE, 2 no answer
   [ -n "$1" ] || return 0
@@ -318,6 +319,17 @@ land_deviation_table() { # base head -> the table text on stdout
   tree="$(git merge-tree --write-tree --no-messages "$1" "$2" 2>/dev/null)" && git cat-file -e "$tree:$f" 2>/dev/null &&
     { git show "$tree:$f"; return 0; }
   git show "$2:$f" 2>/dev/null
+}
+
+## The table lines the PR itself adds or rewrites: `+` lines of the diff from its merge base with <base>
+## to <head> (#2177). The open check judges only these. A line inherited from an old base is not the PR's:
+## main's own table answers for main, and the merged table above falls back to the head on any conflict
+## anywhere in the tree, which refused #2165, #2171 and #2175 for #1739 rows main had already deleted.
+## No merge base is no answer: the head's whole table is judged, as before.
+land_deviation_added_lines() { # base head -> the added table lines on stdout
+  local f=scripts/known-deviations.issues.tsv mb
+  mb="$(git merge-base "$1" "$2" 2>/dev/null)" || { git show "$2:$f" 2>/dev/null; return 0; }
+  git diff --no-color --unified=0 "$mb" "$2" -- "$f" 2>/dev/null | awk '/^\+\+\+ / { next } /^\+/ { print substr($0, 2) }'
 }
 
 ## A regenerated oracle owns a commit that touches nothing else.
@@ -1677,7 +1689,7 @@ oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=288  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149
+LAND_SELFTEST_EXPECTED=290  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2032,6 +2044,20 @@ Not a bullet.
     [ "$(land_deviation_table dm dp | tr '\n' '|')" = '# issue|11	a|' ] &&
     [ "$(land_deviation_table dm dc | tr '\n' '|')" = '# issue|11	c|14	b|' ] ) >/dev/null 2>&1
   _ck $? deviation-table-read-at-the-head-instead-of-the-merge
+  ## The open check judges the lines the PR adds (#2177). dq branched before the fix and conflicts with dm
+  ## in another file, so the merged table falls back to the head with line 14; the PR added none of it.
+  ## da adds a line naming 17, closed.
+  ( set -e; cd "$gd"
+    git switch --quiet dm; echo m > other2; git add other2; git commit --quiet -m m
+    git switch --quiet -c dq d0; echo q > other2; git add other2; git commit --quiet -m q
+    land_deviation_table dm dq | grep -q '^14'
+    pr_deviation_issues_open_check "$(land_deviation_added_lines dm dq)" 11 ) >/dev/null 2>&1
+  _ck $? deviation-issues-refused-a-stale-line-the-pr-inherited
+  ( set -e; cd "$gd"
+    git switch --quiet -c da d0; printf '17\tz\n' >> "$dt"; git commit --quiet -am add17
+    rc=0; out="$(pr_deviation_issues_open_check "$(land_deviation_added_lines dm da)" "$(printf '11\n14')")" || rc=$?
+    [ "${rc:-0}" = 1 ] && case "$out" in *' #17.'*) ;; *) false ;; esac ) >/dev/null 2>&1
+  _ck $? deviation-issues-allowed-an-added-line-naming-a-closed-issue
 
   # ---- 5e · a CLEAN CHANGELOG.md merge over a promotion still files the PR's bullet under
   #      `## Unreleased` (#1319). u0 has one Unreleased bullet; ua adds one below it; up promotes u0's
@@ -3049,7 +3075,7 @@ pr_xbackend_baseline_edit_check "$CHANGED" || shape_fail=1
 if git cat-file -e "$HEAD_SHA:scripts/known-deviations.issues.tsv" 2>/dev/null; then
   DEV_OPEN="$(gh issue list -R "$REPO" --state open --limit 5000 --json number --jq '.[].number' 2>/dev/null)" || DEV_OPEN=""
   DEV_TABLE="$(land_deviation_table "$BASE" "$HEAD_SHA")"
-  pr_deviation_issues_open_check "$DEV_TABLE" "$DEV_OPEN" || shape_fail=1
+  pr_deviation_issues_open_check "$(land_deviation_added_lines "$BASE" "$HEAD_SHA")" "$DEV_OPEN" || shape_fail=1
   PR_TEXT="$(gh pr view "$PR" -R "$REPO" --json body,title --jq '.title + "\n" + .body' 2>/dev/null || true)"
   pr_deviation_issues_closed_by_pr_check "$DEV_TABLE" "$PR_TEXT" || shape_fail=1
 fi
