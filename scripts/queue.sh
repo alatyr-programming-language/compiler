@@ -92,6 +92,9 @@
 #   starts: on the recorded object when main is still its base (that gate still holds), else they are
 #   composed onto the new main and gated again first. A wait lasts at most ALATYR_QUEUE_RESEED_WAIT
 #   (2 h) from the member's first wait at its head; past it, the promotion starts whatever is queued.
+#   A PR that owes the same promotion is never such an other (#2178): a later member whose stack said
+#   RESEED OWED in the same round, or one whose head contains an owed or waiting member's head. RESEED
+#   OWED stacks on each other promote (or wait) together, once, on the top one, with no gate again.
 #   Red: the set is bisected — its first half is gated alone, recursively — so a red PR is isolated
 #   and marked `queue-failed` with its log tail, while the PRs that are green land. Every refusal and
 #   `queue-failed` relabel also writes one `#N refused at <stage> on <sha8>: <reason>` line to queue.log
@@ -572,12 +575,14 @@ queue_push_workflow_refused() { # push-stderr -> 0 yes, 1 no
 ##   queue_stack_stop J PR    stack J, which PR completes, has no verdict: a strike, the pass ends
 ##   queue_stack_infra J PR   stack J is an infra-class red (#2151): 0 gate PR again, 1 the bound is
 ##                            spent (PR has left the queue with an infra comment), the pass ends
-##   queue_stack_promote J PR stack J owes a promotion: promote and hold it, the pass ends (#2074)
-##   queue_stack_defer J PR   stack J owes a promotion while other landable PRs are queued
-##                            (queue_reseed_waits): PR waits, the members after it go on (#2167)
+##   queue_stack_promote J PR... stack J owes a promotion for its top members PR...: promote and hold
+##                            it, the pass ends (#2074); several when RESEED OWED stacks sit on each
+##                            other (#2178)
+##   queue_stack_defer J PR...   stack J owes a promotion while other landable PRs are queued
+##                            (queue_reseed_waits): PR... wait, the members after them go on (#2167)
 QUEUE_DEPTH="${ALATYR_QUEUE_DEPTH:-3}"
 queue_stack_drive() { # PR...
-  local rest=("$@") n plan k what j now vs i before
+  local rest=("$@") n plan k what j now vs i before t owed after
   case "$QUEUE_DEPTH" in ''|0*|*[!0-9]*) say "ALATYR_QUEUE_DEPTH must be a positive number, not '$QUEUE_DEPTH'"; return 0 ;; esac
   while [ "${#rest[@]}" -gt 0 ]; do
     n="${#rest[@]}"; [ "$n" -gt "$QUEUE_DEPTH" ] && n="$QUEUE_DEPTH"
@@ -602,10 +607,16 @@ queue_stack_drive() { # PR...
       ## #2167: while another landable PR is queued, member J waits and the others go on first.
       ## Never a solo stack on the runner (#2149): its RESEED OWED is the integrator's, handed over by
       ## queue_stack_promote, since its predicted oracle never reaches a promotion's object.
-      promote) if [ "$QUEUE_STACK_SOLO" != 1 ] && queue_reseed_waits "${rest[@]:j}" -- "${rest[$((j - 1))]}"; then
-                 queue_stack_defer "$j" "${rest[$((j - 1))]}"; rest=("${rest[@]:j}")
+      ## #2178: the RESEED OWED stacks right above J hold member J's change, so they owe the same
+      ## promotion: those members promote (or wait) WITH member J, as stack T, and no member whose stack
+      ## said RESEED OWED this round counts as landable without it.
+      promote) t="$j"; while [ "$t" -lt "$n" ] && [ "${vs[t]}" = p ]; do t=$((t + 1)); done
+               owed=("${rest[@]:j-1:t-j+1}"); after=()
+               for ((i = t; i < ${#rest[@]}; i++)); do [ "$i" -lt "$n" ] && [ "${vs[i]}" = p ] || after+=("${rest[i]}"); done
+               if [ "$QUEUE_STACK_SOLO" != 1 ] && queue_reseed_waits ${after[@]+"${after[@]}"} -- "${owed[@]}"; then
+                 queue_stack_defer "$t" "${owed[@]}"; rest=("${rest[@]:t}")
                else
-                 queue_stack_promote "$j" "${rest[$((j - 1))]}"; return 0
+                 queue_stack_promote "$t" "${owed[@]}"; return 0
                fi ;;
       ## #2151: never isolated, never relabelled: member J heads the next round, at most
       ## QUEUE_INFRA_REGATES times per head (queue_stack_infra counts); spent, the pass ends.
@@ -669,7 +680,7 @@ queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse,
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=297  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149
+QUEUE_SELFTEST_EXPECTED=301  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +4 #2178
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1071,15 +1082,32 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   QUEUE_DEPTH=3 FR=_ FN=_ FM=B FP=_
   queue_stack_defer() { log="$log defer:$*;"; }
   # #2167: S2 owes a promotion and #3 can land without it: #2 waits, #3 is composed again and lands.
-  FP=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2 3; land:1 1; defer:2 2; build:3; land:1 3;" ]; _ck $? "stacks-RESEED-OWED-S2-did-not-wait-for-S3($log)"
+  # #2178: #3 is not stacked on S2 in this round (depth 2), so it is another PR, not one owing S2's promotion.
+  FP=2 QUEUE_DEPTH=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2; land:1 1; defer:2 2; build:3; land:1 3;" ]; _ck $? "stacks-RESEED-OWED-S2-did-not-wait-for-S3($log)"
+  QUEUE_DEPTH=3
   # The planted case: a RESEED OWED stack (#1) and a queued green PR (#2). The green one lands, and no
   # prepare starts in this pass. _first A B LOG holds when A occurs in LOG and no B occurs before it;
   # it is shown to refuse the reverse order, so the row below can fail.
   _first() { case "$3" in *"$1"*) case "${3%%"$1"*}" in *"$2"*) return 1 ;; esac; return 0 ;; esac; return 1; }
   ! _first 'land:1 2;' 'promote:' ' build:1 2; promote:1 1; land:1 2;' && _first 'land:1 2;' 'promote:' ' build:2; land:1 2; promote:1 1;'
   _ck $? reseed-order-check-took-a-promotion-before-the-green-landing
-  FP=1; log=""; queue_stack_drive 1 2
-  [ "$log" = " build:1 2; defer:1 1; build:2; land:1 2;" ] && _first 'land:1 2;' 'promote:' "$log"; _ck $? "stacks-RESEED-OWED-S1-promoted-before-a-green-PR-landed($log)"
+  FP=1 QUEUE_DEPTH=1; log=""; queue_stack_drive 1 2
+  [ "$log" = " build:1; defer:1 1; build:2; land:1 2;" ] && _first 'land:1 2;' 'promote:' "$log"; _ck $? "stacks-RESEED-OWED-S1-promoted-before-a-green-PR-landed($log)"
+  QUEUE_DEPTH=3
+  # #2178, the 2026-12-20 case (#2165, #2175): S1 and S2 both RESEED OWED in one round, so S2 owes S1's
+  # promotion: one promotion of S2 for both members, no wait and no gate again, though GitHub lists both.
+  QQ="1 2"; log=""; queue_stack_drive 1 2; [ "$log" = " build:1 2; promote:2 1 2;" ]; _ck $? "stacks-RESEED-OWED-S2-on-S1-was-not-one-promotion($log)"
+  # #2178: #2 is not in #1's round (depth 1), but its head contains #1's: it is no other, so #1 promotes.
+  local cr; cr="$(mktemp -d)"
+  ( cd "$cr" && git init -q && git -c user.name=q -c user.email=q@q commit -q --allow-empty -m 1 &&
+    git -c user.name=q -c user.email=q@q commit -q --allow-empty -m 2 && git rev-parse HEAD~1 HEAD > "$cr/heads" ) 2>/dev/null
+  local h1 h2; { read -r h1; read -r h2; } < "$cr/heads" 2>/dev/null
+  ( cd "$cr" && queue_reseed_contains "$h2" "$b" "$h1" && ! queue_reseed_contains "$h1" "$h2" && ! queue_reseed_contains "" "$h1" )
+  _ck $? reseed-contains-misread-a-descendant-an-ancestor-or-an-unknown-head
+  log="$( cd "$cr" && HEAD[1]="$h1" HEAD[2]="$h2" QUEUE_DEPTH=1 QQ="1 2" log="" && say() { :; } &&
+          queue_stack_drive 1 2 && printf '%s' "$log" )"
+  [ "$log" = " build:1; promote:1 1;" ]; _ck $? "stacks-RESEED-OWED-waited-on-a-PR-stacked-on-it($log)"
+  rm -rf "$cr"; FP=1
   # The 2026-12-19 case: #1 alone in its round, #5 enqueued during its gate (GitHub lists it): #1 waits.
   QQ="1 5"; log=""; queue_stack_drive 1; [ "$log" = " build:1; defer:1 1;" ]; _ck $? "stacks-RESEED-OWED-promoted-over-a-PR-enqueued-during-its-gate($log)"
   # Nothing else queued (only itself): the promotion starts at once, as before.
@@ -1157,6 +1185,9 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     ! queue_reseed_defers 7200 7200 1 && ! queue_reseed_defers x 7200 1 && ! queue_reseed_defers 12x 7200 1 &&
     ! queue_reseed_defers 5 7200 ""; _ck $? reseed-wait-decided-wrong-on-others-bound-or-a-garbled-time
   [ "$(queue_reseed_others "1" "5" 2 1 5 2 3 | tr '\n' ' ')" = "2 3 " ]; _ck $? reseed-others-counted-the-owed-a-waiting-or-a-duplicate
+  # #2178: the object under the top members owing S_J's promotion is the stack below the first of them.
+  ( STACK_BASE=B STACK=(s1 s2 s3); [ "$(queue_stack_under 1 1)" = B ] && [ "$(queue_stack_under 3 1)" = s2 ] &&
+    [ "$(queue_stack_under 3 2)" = s1 ] && [ "$(queue_stack_under 2 2)" = B ] ); _ck $? stack-under-was-not-the-stack-below-the-owed-members
   [ "$(queue_reseed_order "4 6" "6" 2 4 6 8 | tr '\n' ' ')" = "6 2 8 4 " ]; _ck $? reseed-order-not-spent-then-landable-then-waiting
   queue_reseed_reuse_ok B B " 1=h" " 1=h 2=k" && ! queue_reseed_reuse_ok M B " 1=h" " 1=h" &&
     ! queue_reseed_reuse_ok B B " 1=h" " 1=x" && ! queue_reseed_reuse_ok "" "" " 1=h" " 1=h" && ! queue_reseed_reuse_ok B B "" " 1=h"
@@ -2879,20 +2910,25 @@ The gate's class is **infra**: the runner broke (a fetch, a lost or cancelled pa
 }
 ## Stack J owes a promotion. It is promoted on S_J only while main is the object under S_J (the base,
 ## or the prefix just landed whole); after a follow commit or any other move, member J is composed and
-## gated again next pass.
-queue_stack_promote() { # J PR
-  local j="$1" pr="$2" under now
-  queue_stack_select "$j"; BUILT_FOR="$pr"
+## gated again next pass. #2178: PR... are the top members of S_J that owe it (RESEED OWED stacks
+## on each other), and the object under them is the stack below the first of them.
+queue_stack_under() { # J count -> the object under the top COUNT members of S_J
+  local f=$(($1 - $2))
+  if [ "$f" -gt 0 ]; then echo "${STACK[$f - 1]}"; else echo "$STACK_BASE"; fi
+}
+queue_stack_promote() { # J PR...
+  local j="$1" under now; shift
+  queue_stack_select "$j"; BUILT_FOR="$*"
   if [ "$QUEUE_STACK_SOLO" = 1 ]; then   # #2149: as the omen route's solo RESEED OWED
-    queue_promotion_handoff "a solo landing's promotion is the integrator's: the predicted oracle is committed on the gated merge, which a RESEED OWED gate never reaches (#2149)" "" "$pr"
+    queue_promotion_handoff "a solo landing's promotion is the integrator's: the predicted oracle is committed on the gated merge, which a RESEED OWED gate never reaches (#2149)" "" "$@"
     return 0
   fi
-  if [ "$j" -gt 1 ]; then under="${STACK[$j - 2]}"; else under="$STACK_BASE"; fi
+  under="$(queue_stack_under "$j" "$#")"
   now="$(queue_main_now)" || { say "could not read main before promoting S$j; this pass ends"; return 0; }
   [ "$now" = "$under" ] ||
-    { say "S$j (+#$pr) owes a promotion, but main is $now, not the object under it; it is composed again next pass"; return 0; }
+    { say "S$j ($(prs_h "$@")) owes a promotion, but main is $now, not the object under it; it is composed again next pass"; return 0; }
   BUILT_BASE="$under"
-  queue_promote "$pr"
+  queue_promote "$@"
 }
 
 ## ---- a RESEED OWED member waits for the landable ones (#2167): its records ----
@@ -2946,16 +2982,33 @@ queue_reseed_clear() { # PR... — every record that holds one of them, and its 
 ## was gated count, as they did on 2026-12-19, when #2158 and #2160 were enqueued during #2162's gate —
 ## and counts with the later members AFTER of this round. 0 wait (RESEED_OTHERS names the others), 1
 ## promote now. A queue GitHub cannot list counts only AFTER: promoting is what the queue did before.
+## #2178: a PR whose head contains the head of an owed or waiting member (HEAD[pr] known: a member
+## screened this pass) carries that member's change, so it owes the same promotion and is no other.
 RESEED_OTHERS=""
+queue_reseed_contains() { # head head... -> 0 the first contains one of the others, 1 not or unknown
+  local h="$1" x; shift
+  [ -n "$h" ] || return 1
+  for x in "$@"; do [ -n "$x" ] && git merge-base --is-ancestor "$x" "$h" 2>/dev/null && return 0; done
+  return 1
+}
 queue_reseed_waits() { # AFTER... -- OWED...
-  local after=() waiting queued others age n
+  local after=() waiting queued others age n heads o kept=""
   while [ $# -gt 0 ] && [ "$1" != -- ]; do after+=("$1"); shift; done
   [ $# -gt 0 ] && shift
   waiting="$(queue_reseed_waiting | cut -f1 | tr '\n' ' ')"
+  heads="$(queue_reseed_waiting | cut -f2 | tr '\n' ' ')"
+  for o in "$@"; do heads="$heads ${HEAD[$o]:-}"; done
   queued="$(queue_queued_prs 2>/dev/null)" ||
     { queued=""; say "could not list the queue on GitHub; only this round's later members count as others"; }
   # shellcheck disable=SC2086
   others="$(queue_reseed_others "$*" "$waiting" ${after[@]+"${after[@]}"} $queued)"
+  for o in $others; do
+    # shellcheck disable=SC2086
+    if queue_reseed_contains "${HEAD[$o]:-}" $heads; then
+      say "#$o contains the head of a member owing a promotion; it is not landable without it (#2178)"
+    else kept="$kept$o"$'\n'; fi
+  done
+  others="$kept"
   n="$(printf '%s' "$others" | grep -c .)"
   age="$(queue_reseed_age "$@")"
   RESEED_OTHERS="$(printf '%s ' $others | sed 's/ $//')"
@@ -2990,12 +3043,12 @@ queue_reseed_defer() { # under PR...
 Members $(prs_h "$@") were gated ${STACK_NOTE:-alone} as \`$BUILT\` on \`$under\`: \`$(gate_line "$GATE_LOG")\` — green but for the seed (#2043). A promotion holds the queue for hours, so it starts once nothing else landable is queued: $(prs_h $RESEED_OTHERS) go first. This PR stays queued. If main has not moved by then, the promotion is made on this exact object; otherwise it is composed and gated again on the new main first. The wait lasts at most $((QUEUE_RESEED_WAIT / 60)) min (\`ALATYR_QUEUE_RESEED_WAIT\`)."
   done
 }
-## Stack J owes a promotion and waits: the object under it is its base (S(J-1), or the stacks' base).
-queue_stack_defer() { # J PR
-  local j="$1" under
-  queue_stack_select "$j"; BUILT_FOR="$2"
-  if [ "$j" -gt 1 ]; then under="${STACK[$j - 2]}"; else under="$STACK_BASE"; fi
-  queue_reseed_defer "$under" "$2"
+## Stack J owes a promotion for its top members PR... and waits: the object under them is the stack below
+## the first of them, or the stacks' base (#2178).
+queue_stack_defer() { # J PR...
+  local j="$1"; shift
+  queue_stack_select "$j"; BUILT_FOR="$*"
+  queue_reseed_defer "$(queue_stack_under "$j" "$#")" "$@"
 }
 ## Nothing else landable is queued: promote the waiting PRs, in screen order. The first one's record is
 ## promoted on its recorded gate when queue_reseed_reuse_ok says that gate still holds (0). Otherwise
