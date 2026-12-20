@@ -134,6 +134,10 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.21 — 2026-12-20
+
+- The seed is promoted to carry the emission of #2181 (#1814) (PATCH; the merge queue, #2074).
+
 ## 0.8.20 — 2026-12-19
 
 - The seed is promoted to carry the emission of #2162 (#2125) (PATCH; the merge queue, #2074).
