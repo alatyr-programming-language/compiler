@@ -5130,7 +5130,8 @@ ib_agg_try := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner :
   pso : Option(IbSub) = ib_try_payload_sub(bp, a, inner)
   match pso {
     Some(ps) => {
-      if ps.di != st.di or ps.size != st.size {
+      dst : IbSub = IbSub(off = 0, di = st.di, s = st.s, n = st.n, size = st.size)
+      if not ib_sub_same_type(bp, ps, dst) {
         ib_refuse_expr(bp, e, NyWhy.NwDisagree)
         return Option(IbObj).None
       }
