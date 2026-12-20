@@ -2505,7 +2505,12 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         sto : Option(IbSt) = ib_agg_named(bp, a, pm.ts, pm.tl)
         match sto {
           Some(st) => {
-            if ib_st_is_enum(bp, st) or ib_struct_word(bp, a, st) {
+            ## #2000: a BYTE-tier struct goes the same way, as the address of a caller-owned §6.1 image —
+            ## what x86_64's legacy callee reads and `ib_byte_param` copies. The twins' legacy callees do
+            ## not always read that image, so their selectors decline the caller (`ir::fn_byte_param`).
+            byte := not ib_st_is_enum(bp, st) and ib_deref_byte_whole(bp, a, st)
+            if byte { fn_set_byte_param(ib_b_f(bp)) }
+            if ib_st_is_enum(bp, st) or ib_struct_word(bp, a, st) or byte {
               oo : Option(IbObj) = ib_agg(bp, a, ae, st)
               match oo {
                 Some(o) => {
@@ -8780,6 +8785,19 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   if sdi < 0 { return IbAggRet.ArNo(ib_agg_ret_nonstruct(decls, src, s, n)) }
   d : Decl = deref(ib_decl_ptr(decls, usize(sdi)))
   if d.is_generic { return IbAggRet.ArNo(Construct.CSigResultGeneric) }
+  ## #1814: a BYTE-tier struct of kernel integer scalars whose fields share words (`sema::Local`: two `u8`
+  ## in one word) is returned as the words of its §6.1 image, `struct_words` of them: the count x86_64's
+  ## legacy callee loads from its own image into `%rax`.. (`fn_returns_struct`, `emit_retreg`) and its
+  ## legacy caller stores, word k at byte 8k, into a local it then reads at the §6.1 offsets. The image
+  ## must be exactly those words. The twins' legacy emitters are not measured for this crossing, so `fc`
+  ## is set and their selectors keep every function on either side of it legacy (as for #1963).
+  if lower_layout::layout_kind_is_byte(lk) and ib_byte_scalars_shared(decls, src, s, n, d, a) {
+    sw := lower_layout::struct_words(decls, src, s, n, a)
+    if sw == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
+    if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * sw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
+    fc = true
+    return IbAggRet.ArWords(sw)
+  }
   ## IR-41 (#1786): the WORD-tier struct's words, field by field (`ib_ret_field_words`). Each field
   ## starts at the word the words before it end on (`field_byte_place`, the one layout answer), and the
   ## struct is exactly those words in both models: the IR's size (`layout_type_size_bytes`, what
@@ -8814,6 +8832,33 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   if lower_layout::struct_words(decls, src, s, n, a) != cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   IbAggRet.ArWords(cw)
+}
+## #1814: is struct `d` (spelled `[s, s+n)`) made only of kernel integer scalars, with some field not
+## starting at the word its index names — two or more of them sharing a word? Such a struct is crossed as
+## its §6.1 image's words (`ib_agg_ret_struct`) and never rewritten word by word (`ib_ret_canon`): a
+## whole-word store at one field's offset would overwrite the next. A float field answers false, so it
+## keeps its own refusal.
+ib_byte_scalars_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, d : Decl, in out a : rt::Arena) -> bool {
+  mut f := d.fields_head
+  mut i : usize = 0
+  mut shared := false
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
+        match ko { Some(k) => {}; None => { return false } }
+        if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) { return false }
+        fp := lower_layout::field_byte_place(decls, src, s, n, fd.ns, fd.nl, a)
+        if not fp.addressable { return false }
+        if fp.off != i64(8 * i) { shared = true }
+        i = i + 1
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  shared
 }
 ## IR-41 (#1786): the words field `fd` of a WORD-tier struct result takes in the result convention, or
 ## why it keeps the result out (`ib_agg_fld_why`). A kernel scalar takes one word — a narrower one too:
@@ -8882,6 +8927,10 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
 ib_ret_canon := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, st : IbSt, off : usize) {
   bv : IbB = deref(bp)
   d : Decl = deref(ib_decl_ptr(bv.decls, st.di))
+  ## #1814: a BYTE-tier struct whose fields share words is returned as its image, read at the §6.1
+  ## offsets on the other side; a canonical word here would overwrite the field after it.
+  lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
+  if lower_layout::layout_kind_is_byte(lk) and ib_byte_scalars_shared(bv.decls, bv.src, st.s, st.n, d, a) { return }
   mut f := d.fields_head
   loop {
     match f {

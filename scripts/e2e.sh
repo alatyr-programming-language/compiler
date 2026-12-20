@@ -10257,6 +10257,9 @@ check_ir_took ir_global_word_array put get bump tab main
 check_ir_took ir_field_ptr_agg_prefix rd re rw rt rv set
 ## #1992: a struct with brand and alias fields over kernel scalars is laid out by the shared IR on x86_64.
 check_ir_took ir_brand_fields mk sum bump main
+## #1814 / #2000: a BYTE-tier struct whose fields share words crosses a call as its §6.1 image on x86_64:
+## returned as the image's words, passed as the address of a caller-owned image.
+check_ir_took ir_byte_struct_cross mk id pass fwd mp main
 check_ir_store_global
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
