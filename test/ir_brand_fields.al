@@ -1,6 +1,6 @@
 ## #1992: a struct whose fields are typed by a brand or a type alias over a kernel scalar is laid out by
-## the shared IR like one with the scalar itself: a brand and an alias keep their underlying type's exact
-## representation (Types §4.4, §5.4), one word per field here. `mk` (struct result), `sum` (by-value
+## the shared IR like one with the scalar itself: a brand never changes representation (Types §5.4), and
+## the name `Wd` stands for `usize`, so each field here is one word. `mk` (struct result), `sum` (by-value
 ## parameter, field reads), `bump` (field writes through a pointer) and `main` are IR-built on x86_64;
 ## `lround` holds a float local, which keeps it on the legacy emitter, so the struct crosses between
 ## IR-built and legacy code in both directions, by value and as a result. The twins trap on the brand
