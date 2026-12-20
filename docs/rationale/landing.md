@@ -80,7 +80,10 @@ placed in `pre-commit` installs cleanly and never fires (measured). In prose and
   the reviewed head. The queue composes up to four queued PRs onto `origin/main`, gates the composed
   object once with `full.sh`, pushes exactly that object with `--force-with-lease` on its base, comments
   on each member and deletes each member's remote branch; on red it bisects and marks the culprit
-  `queue-failed`. A PR carrying an oracle or a predicted delta is gated alone through `land.sh N`. The
+  `queue-failed`. A PR carrying an oracle or a predicted delta is gated alone: on omen through
+  `land.sh N`, or, with `ALATYR_QUEUE_RUNNER=github` (#2149), composed by `land.sh N --compose`, gated
+  alone on the runner, and given its oracle commit from that run's own `corpus.manifest` by
+  `land.sh --oracle-follow` — the same maker as PHASE 6a — before one push leased on its base. The
   rules below are what the queue enforces, and what a hand landing (a seed promotion, or the queue down)
   must follow itself. The queue does not touch any lane's local worktree: that cleanup stays with whoever
   owns it, after any landing.

@@ -702,7 +702,10 @@ section names the gated object, so `fm_lines_on` and `queue_pending_lines_on` gi
 solo landing carries the pending follow in land.sh's own merge (`ALATYR_LAND_CARRY_FOLLOW`, PHASE 3)
 and records its own follow for the next merge instead of publishing it (`ALATYR_LAND_DEFER_FOLLOW`,
 PHASE 6c, checked against the commit `xb_follow` built: same files, same blobs). The queue checks
-the green solo object carries the pending follow (`queue_solo_follow_ok`) before it pushes.
+the green solo object carries the pending follow (`queue_solo_follow_ok`) before it pushes. On the
+runner (#2149, `ALATYR_QUEUE_RUNNER=github`), `land.sh N --compose` makes the solo merge the same way,
+carrying the pending follow; the queue checks the merge carries it before it is gated, and the
+landing's own follow is deferred by `queue_land`, as a batch's is.
 
 **What a gate reads meanwhile** (#2079). A gate's line comes only from protected, reproducible
 sources: the tree under test, and origin/main's history as the checkout has it. Nothing the queue
