@@ -92,9 +92,11 @@
 #   starts: on the recorded object when main is still its base (that gate still holds), else they are
 #   composed onto the new main and gated again first. A wait lasts at most ALATYR_QUEUE_RESEED_WAIT
 #   (2 h) from the member's first wait at its head; past it, the promotion starts whatever is queued.
-#   A PR that owes the same promotion is never such an other (#2178): a later member whose stack said
-#   RESEED OWED in the same round, or one whose head contains an owed or waiting member's head. RESEED
-#   OWED stacks on each other promote (or wait) together, once, on the top one, with no gate again.
+#   A PR that owes the same promotion is never such an other (#2178): one whose head contains an owed
+#   or waiting member's head, decided by ancestry, never by its stack's verdict. RESEED OWED members
+#   stacked so in one round promote (or wait) together, once, on the top stack, with no gate again.
+#   A queued PR outside the ALATYR_QUEUE_MAX screen that is stacked on the owed head still defers the
+#   promotion: its head is unknown this pass, so it counts as an other.
 #   Red: the set is bisected — its first half is gated alone, recursively — so a red PR is isolated
 #   and marked `queue-failed` with its log tail, while the PRs that are green land. Every refusal and
 #   `queue-failed` relabel also writes one `#N refused at <stage> on <sha8>: <reason>` line to queue.log
@@ -582,7 +584,7 @@ queue_push_workflow_refused() { # push-stderr -> 0 yes, 1 no
 ##                            (queue_reseed_waits): PR... wait, the members after them go on (#2167)
 QUEUE_DEPTH="${ALATYR_QUEUE_DEPTH:-3}"
 queue_stack_drive() { # PR...
-  local rest=("$@") n plan k what j now vs i before t owed after
+  local rest=("$@") n plan k what j now vs i before t owed oh after
   case "$QUEUE_DEPTH" in ''|0*|*[!0-9]*) say "ALATYR_QUEUE_DEPTH must be a positive number, not '$QUEUE_DEPTH'"; return 0 ;; esac
   while [ "${#rest[@]}" -gt 0 ]; do
     n="${#rest[@]}"; [ "$n" -gt "$QUEUE_DEPTH" ] && n="$QUEUE_DEPTH"
@@ -607,12 +609,14 @@ queue_stack_drive() { # PR...
       ## #2167: while another landable PR is queued, member J waits and the others go on first.
       ## Never a solo stack on the runner (#2149): its RESEED OWED is the integrator's, handed over by
       ## queue_stack_promote, since its predicted oracle never reaches a promotion's object.
-      ## #2178: the RESEED OWED stacks right above J hold member J's change, so they owe the same
-      ## promotion: those members promote (or wait) WITH member J, as stack T, and no member whose stack
-      ## said RESEED OWED this round counts as landable without it.
-      promote) t="$j"; while [ "$t" -lt "$n" ] && [ "${vs[t]}" = p ]; do t=$((t + 1)); done
-               owed=("${rest[@]:j-1:t-j+1}"); after=()
-               for ((i = t; i < ${#rest[@]}; i++)); do [ "$i" -lt "$n" ] && [ "${vs[i]}" = p ] || after+=("${rest[i]}"); done
+      ## #2178: a RESEED OWED member right above J whose head contains an owed member's head carries
+      ## member J's change, so it owes the same promotion: it promotes (or waits) WITH member J, as
+      ## stack T. Decided by ancestry, never by the verdict: on the runner every stack above S_J says
+      ## RESEED OWED, whether or not its own member depends on J. Every other later member is AFTER.
+      promote) t="$j"; owed=("${rest[j-1]}"); oh=("${HEAD[${rest[j-1]}]:-}")
+               while [ "$t" -lt "$n" ] && [ "${vs[t]}" = p ] && queue_reseed_contains "${HEAD[${rest[t]}]:-}" "${oh[@]}"; do
+                 owed+=("${rest[t]}"); oh+=("${HEAD[${rest[t]}]:-}"); t=$((t + 1)); done
+               after=("${rest[@]:t}")
                if [ "$QUEUE_STACK_SOLO" != 1 ] && queue_reseed_waits ${after[@]+"${after[@]}"} -- "${owed[@]}"; then
                  queue_stack_defer "$t" "${owed[@]}"; rest=("${rest[@]:t}")
                else
@@ -680,7 +684,7 @@ queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse,
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=301  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +4 #2178
+QUEUE_SELFTEST_EXPECTED=302  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1081,33 +1085,40 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_stack_promote() { log="$log promote:$*;"; }
   QUEUE_DEPTH=3 FR=_ FN=_ FM=B FP=_
   queue_stack_defer() { log="$log defer:$*;"; }
+  # #2178 decides who owes a promotion by ancestry, so the rows below give the members real heads, made
+  # in a small repo: h1, h2 on h1 (stacked), and i2, i3 on the root (independent of h1 and of each other).
+  # _sd "HEADS" PR... drives with HEAD[k] the k-th of HEADS, inside that repo, and prints the log.
+  local cr h1 h2 i2 i3 et; cr="$(mktemp -d)"
+  ( cd "$cr" && git init -q && et="$(git mktree < /dev/null)" && export GIT_AUTHOR_NAME=q GIT_AUTHOR_EMAIL=q@q \
+      GIT_COMMITTER_NAME=q GIT_COMMITTER_EMAIL=q@q && r="$(git commit-tree "$et" -m r)" &&
+    a1="$(git commit-tree "$et" -p "$r" -m h1)" && git commit-tree "$et" -p "$a1" -m h2 > "$cr/h2" &&
+    echo "$a1" > "$cr/h1" && git commit-tree "$et" -p "$r" -m i2 > "$cr/i2" && git commit-tree "$et" -p "$r" -m i3 > "$cr/i3" ) 2>/dev/null
+  for et in h1 h2 i2 i3; do read -r "${et?}" < "$cr/$et" 2>/dev/null; done
+  _sd() { local hs="$1"; shift; ( cd "$cr" && hk=1 && for h in $hs; do HEAD[hk]="$h"; hk=$((hk + 1)); done &&
+      log="" && queue_stack_drive "$@" && printf '%s' "$log" ); }
   # #2167: S2 owes a promotion and #3 can land without it: #2 waits, #3 is composed again and lands.
-  # #2178: #3 is not stacked on S2 in this round (depth 2), so it is another PR, not one owing S2's promotion.
-  FP=2 QUEUE_DEPTH=2; log=""; queue_stack_drive 1 2 3; [ "$log" = " build:1 2; land:1 1; defer:2 2; build:3; land:1 3;" ]; _ck $? "stacks-RESEED-OWED-S2-did-not-wait-for-S3($log)"
-  QUEUE_DEPTH=3
+  # #2178: S3 says RESEED OWED too (it holds #2's change), but #3's head does not contain #2's: an other.
+  FP=2; log="$(_sd "$h1 $i2 $i3" 1 2 3)"; [ "$log" = " build:1 2 3; land:1 1; defer:2 2; build:3; land:1 3;" ]; _ck $? "stacks-RESEED-OWED-S2-did-not-wait-for-S3($log)"
   # The planted case: a RESEED OWED stack (#1) and a queued green PR (#2). The green one lands, and no
   # prepare starts in this pass. _first A B LOG holds when A occurs in LOG and no B occurs before it;
   # it is shown to refuse the reverse order, so the row below can fail.
   _first() { case "$3" in *"$1"*) case "${3%%"$1"*}" in *"$2"*) return 1 ;; esac; return 0 ;; esac; return 1; }
   ! _first 'land:1 2;' 'promote:' ' build:1 2; promote:1 1; land:1 2;' && _first 'land:1 2;' 'promote:' ' build:2; land:1 2; promote:1 1;'
   _ck $? reseed-order-check-took-a-promotion-before-the-green-landing
-  FP=1 QUEUE_DEPTH=1; log=""; queue_stack_drive 1 2
-  [ "$log" = " build:1; defer:1 1; build:2; land:1 2;" ] && _first 'land:1 2;' 'promote:' "$log"; _ck $? "stacks-RESEED-OWED-S1-promoted-before-a-green-PR-landed($log)"
-  QUEUE_DEPTH=3
-  # #2178, the 2026-12-20 case (#2165, #2175): S1 and S2 both RESEED OWED in one round, so S2 owes S1's
-  # promotion: one promotion of S2 for both members, no wait and no gate again, though GitHub lists both.
-  QQ="1 2"; log=""; queue_stack_drive 1 2; [ "$log" = " build:1 2; promote:2 1 2;" ]; _ck $? "stacks-RESEED-OWED-S2-on-S1-was-not-one-promotion($log)"
+  FP=1; log="$(_sd "$h1 $i2" 1 2)"
+  [ "$log" = " build:1 2; defer:1 1; build:2; land:1 2;" ] && _first 'land:1 2;' 'promote:' "$log"; _ck $? "stacks-RESEED-OWED-S1-promoted-before-a-green-PR-landed($log)"
+  # #2178, the 2026-12-20 case (#2165, #2175): #2 stacked on #1, S1 and S2 both RESEED OWED, so #2 owes
+  # #1's promotion: one promotion of S2 for both members, no wait and no gate again, though GitHub lists both.
+  QQ="1 2"; log="$(_sd "$h1 $h2" 1 2)"; [ "$log" = " build:1 2; promote:2 1 2;" ]; _ck $? "stacks-RESEED-OWED-S2-on-S1-was-not-one-promotion($log)"
+  # #2178, both kinds in one round: #2 on #1 joins the promotion, the independent #3 lands first.
+  QQ=""; log="$(_sd "$h1 $h2 $i3" 1 2 3)"; [ "$log" = " build:1 2 3; defer:2 1 2; build:3; land:1 3;" ]; _ck $? "stacks-RESEED-OWED-mixed-a-stacked-and-an-independent-PR($log)"
+  ( cd "$cr" && queue_reseed_contains "$h2" not-a-head "$h1" && ! queue_reseed_contains "$h1" "$h2" &&
+    ! queue_reseed_contains "$i2" "$h1" && ! queue_reseed_contains "" "$h1" )
+  _ck $? reseed-contains-misread-a-descendant-an-ancestor-a-sibling-or-an-unknown-head
   # #2178: #2 is not in #1's round (depth 1), but its head contains #1's: it is no other, so #1 promotes.
-  local cr; cr="$(mktemp -d)"
-  ( cd "$cr" && git init -q && git -c user.name=q -c user.email=q@q commit -q --allow-empty -m 1 &&
-    git -c user.name=q -c user.email=q@q commit -q --allow-empty -m 2 && git rev-parse HEAD~1 HEAD > "$cr/heads" ) 2>/dev/null
-  local h1 h2; { read -r h1; read -r h2; } < "$cr/heads" 2>/dev/null
-  ( cd "$cr" && queue_reseed_contains "$h2" "$b" "$h1" && ! queue_reseed_contains "$h1" "$h2" && ! queue_reseed_contains "" "$h1" )
-  _ck $? reseed-contains-misread-a-descendant-an-ancestor-or-an-unknown-head
-  log="$( cd "$cr" && HEAD[1]="$h1" HEAD[2]="$h2" QUEUE_DEPTH=1 QQ="1 2" log="" && say() { :; } &&
-          queue_stack_drive 1 2 && printf '%s' "$log" )"
+  log="$( QUEUE_DEPTH=1 QQ="1 2" && say() { :; } && _sd "$h1 $h2" 1 2 )"
   [ "$log" = " build:1; promote:1 1;" ]; _ck $? "stacks-RESEED-OWED-waited-on-a-PR-stacked-on-it($log)"
-  rm -rf "$cr"; FP=1
+  rm -rf "$cr"; unset -f _sd; FP=1
   # The 2026-12-19 case: #1 alone in its round, #5 enqueued during its gate (GitHub lists it): #1 waits.
   QQ="1 5"; log=""; queue_stack_drive 1; [ "$log" = " build:1; defer:1 1;" ]; _ck $? "stacks-RESEED-OWED-promoted-over-a-PR-enqueued-during-its-gate($log)"
   # Nothing else queued (only itself): the promotion starts at once, as before.
