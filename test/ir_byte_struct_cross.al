@@ -6,7 +6,7 @@
 ## by a legacy caller (`lget`), a legacy result read by an IR caller (`main`), an IR argument to a legacy
 ## callee (`fwd`) and to an IR one (`pass`). Each field holds a distinct value, so a field read one byte or
 ## one word off answers a wrong sum. The twins keep every function on either side of these crossings
-## legacy, so they run the program on their own emitters.
+## legacy, and their legacy emitters stub a standard-byte by-value boundary (#1191), so they trap.
 L := struct { ns : usize, nl : usize, tag : u8, prov : u8, tns : usize, tnl : usize }
 P := struct { a : u32, b : i32 }
 mk := fn(n : usize) -> L { L(ns = n, nl = 2, tag = 3, prov = 4, tns = 5, tnl = 6) }

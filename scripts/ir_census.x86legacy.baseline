@@ -214,7 +214,15 @@
 # built functions still meet a selector refusal), corpus 2091 -> 2089; lib and refused do not move. The
 # new fixture test/ir_brand_fields.al adds five functions; four are IR-selected and `lround` holds a
 # float local on purpose (the legacy side of the crossing).
-src=756
+# Epic #1992, byte-tier crossings (#1814, #2000): a BYTE-tier struct of kernel integer scalars whose
+# fields share words (`sema::Local`, `lower::SlotEntry`) is returned as its §6.1 image's words, and a
+# BYTE-tier struct argument is passed as the address of a caller-owned §6.1 image, on x86_64; the twins
+# keep both sides legacy (`fn_folded_comp`, `fn_byte_param`). Measured on omen with this change's own
+# Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 12`), stacked on the brand-field change
+# above: src 756 -> 682, corpus 2089 -> 2084; lib and refused do not move. The new fixture
+# test/ir_byte_struct_cross.al adds ten functions; seven are IR-selected and `lmk`, `lsum` and `lget`
+# hold a float local on purpose (the legacy side of each crossing).
+src=682
 lib=945
-corpus=2089
+corpus=2084
 refused=321
