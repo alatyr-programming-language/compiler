@@ -2659,9 +2659,45 @@ ap_called_at := fn(src : ptr(u8), q : usize, hi : usize) -> bool {
   }
   false
 }
+## #1712: on wasm alone, a function with a SCALAR `out` / `in out` parameter is a candidate too. The IR
+## takes such a parameter as the caller's address (`build`'s `ib_scalar_place_arg`), the legacy wasm
+## emitter as its value and has no scalar place to pass (#1692), so the two ends of such a call must
+## come from one emitter: the callee is IR-built only when every caller is (the plan), and an IR-built
+## caller does not call a held callee (`place_held`, asked by `sw_call`). The other targets' legacy
+## emitters pass the address as the IR does, so `wat_isel_plan` alone turns this on.
+mut AP_PLACE : bool = false
+pub ap_set_place := fn(on : bool) { AP_PLACE = on }
+## Whether `d` has a scalar `out` / `in out` parameter (`lower_layout::param_place_scalar`).
+sig_has_place_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(ast::param_p(pq))
+        if lower_layout::param_place_scalar(pm, src, decls) and not ast::param_is_array(pm) { return true }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## Whether the plan decides `d`: a fixed-array parameter function, or (#1712, wasm) a scalar place one.
+ap_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if not d.is_fn { return false }
+  if sig_has_fixed_array(d) { return true }
+  AP_PLACE and sig_has_place_scalar(decls, src, d)
+}
+## #1712: whether a call to `di` from an IR-built function must be refused, because `di` takes a scalar
+## place and the plan keeps it legacy (which takes the value).
+pub place_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, di))
+  if not AP_PLACE or not d.is_fn or not sig_has_place_scalar(decls, src, d) { return false }
+  ap_held(decls, src, di, d)
+}
 ## Whether the plan holds declaration `di` (with `d` its declaration) to its legacy emission.
-ap_held := fn(di : usize, d : Decl) -> bool {
-  if not d.is_fn or not sig_has_fixed_array(d) { return false }
+ap_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, d : Decl) -> bool {
+  if not ap_cand(decls, src, d) { return false }
   if not AP_ON { return true }
   match AP_ST { Some(w) => { wb_get(w, di) == 2 }; None => { true } }
 }
@@ -2755,7 +2791,7 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
   mut i : usize = 0
   while i < cnt and not any {
     d : Decl = deref(lower_ctx::decl_get(decls, i))
-    any = d.is_fn and sig_has_fixed_array(d)
+    any = ap_cand(decls, src, d)
     i = i + 1
   }
   if not any { return false }
@@ -2767,7 +2803,7 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
   while i < cnt {
     d : Decl = deref(lower_ctx::decl_get(decls, i))
     mut v : usize = 0
-    if d.is_fn and sig_has_fixed_array(d) {
+    if ap_cand(decls, src, d) {
       v = 1
       ## An `@export`ed function has foreign callers; a name that is not an identifier (an operator glyph)
       ## is called through a spelling the scan below does not see.
@@ -3149,7 +3185,7 @@ pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usi
   d : Decl = deref(dp)
   if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
-  if ap_held(di, d) { return SelIn.SiLegacy }
+  if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
   mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
   ## #1781: the builder reads the tree sema typed, with each identity-class `bitcast` the emit entry
   ## erased put back for the build; the legacy lowerers read the erased one again after it.

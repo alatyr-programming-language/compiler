@@ -7447,10 +7447,10 @@ run p0_parser_if_deref_store 42
 run_wat p0_parser_if_deref_store 42
 run_a64 p0_parser_if_deref_store 42
 run_rv64 p0_parser_if_deref_store 42
-## P0 ABI: scalar in out write-back is by-place on AArch64/RV64, and the WASM backend
-## traps on this unsupported pointer/ABI shape rather than returning a misleading value.
+## P0 ABI: scalar in out write-back is by-place on every backend; wasm since #1712 (it trapped, 134,
+## while the legacy wasm emitter had no scalar place).
 run p0_inout_scalar_writeback 42
-run_wat p0_inout_scalar_writeback 134
+run_wat p0_inout_scalar_writeback 42
 run_a64 p0_inout_scalar_writeback 42
 run_rv64 p0_inout_scalar_writeback 42
 ## P0 ABI: a final side-effecting call in a void function must not disappear.
@@ -14705,6 +14705,13 @@ run issue2037_same_name_globals_two_modules 42
 run_a64 issue2037_same_name_globals_two_modules 42
 run_rv64 issue2037_same_name_globals_two_modules 42
 run_wat issue2037_same_name_globals_two_modules 42
+## #1712 / Functions §2.3 — `in out` / `out` scalar parameters write the caller's local, also when a
+## callee passes its own `in out` parameter on. NON-VACUOUS: wasm run/134 at the parent (the legacy
+## callee's trap at the write; 12 before #1694).
+run issue1712_inout_scalar_local_place 42
+run_a64 issue1712_inout_scalar_local_place 42
+run_rv64 issue1712_inout_scalar_local_place 42
+run_wat issue1712_inout_scalar_local_place 42
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.

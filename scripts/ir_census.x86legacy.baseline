@@ -224,5 +224,5 @@
 # hold a float local on purpose (the legacy side of each crossing).
 src=682
 lib=945
-corpus=2206
+corpus=2079
 refused=321

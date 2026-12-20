@@ -1575,7 +1575,6 @@ wasm	test/accept_comptime_unchecked_wrap.al	run/134	#1204
 wasm	test/accept_enum_match_deref_annotated_local.al	run/134	#1188
 wasm	test/accept_enum_match_param_deref.al	run/134	#1188
 wasm	test/accept_issue1663_expr_callee.al	run/134	#1189
-wasm	test/accept_issue1663_mutable_place_args.al	run/134	#1194
 wasm	test/accept_issue1663_param_shadows_callee.al	assemble/1	#1196
 wasm	test/accept_issue1719_declared_len_array_param.al	run/134	#1194
 wasm	test/accept_issue1719_fc_len_ptr_u8.al	run/134	#1188
@@ -1852,7 +1851,6 @@ wasm	test/issue1639_global_struct_place.al	run/134	#1692
 wasm	test/issue1654_generic_enum_field_return.al	run/134	#1654
 wasm	test/issue1684_out_u8_elem_last.al	run/134	#1692
 wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692
-wasm	test/issue1696_field_place_arg.al	run/134	#1692
 wasm	test/issue169_native_byte_abi_unsupported.al	run/134	#1191
 wasm	test/issue169_wasm_nested_return.al	run/134	#1191
 wasm	test/issue171_global_const_str.al	run/134	#1200
