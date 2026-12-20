@@ -222,7 +222,14 @@
 # above: src 756 -> 682, corpus 2089 -> 2084; lib and refused do not move. The new fixture
 # test/ir_byte_struct_cross.al adds ten functions; seven are IR-selected and `lmk`, `lsum` and `lget`
 # hold a float local on purpose (the legacy side of each crossing).
+#
+# #2184 pins three already-fixed reproducers as fixtures (#719, #855 and #2088). On the queue's gate
+# object `53d5f171` (GitHub run 50656137836, part ir), the x86 census read src=682 lib=945 corpus=2083
+# refused=321, refused-expected=628. Against the committed ceilings only corpus rises, 2079 -> 2083;
+# src, lib and refused stay at their values below. The three new programs are measured too, and their
+# functions are counted by the same census. No corpus manifest delta is needed: each fixture states
+# `## expect:` and does not print.
 src=682
 lib=945
-corpus=2079
+corpus=2083
 refused=321
