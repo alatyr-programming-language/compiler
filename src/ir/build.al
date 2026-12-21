@@ -228,6 +228,11 @@ ib_no := fn(bp : ptr(mut IbB), e : ptr(Expr), w : NyWhy) -> Option(VRegId) {
   ib_refuse_expr(bp, e, w)
   Option(VRegId).None
 }
+## The same, as an aggregate builder's answer.
+ib_no_obj := fn(bp : ptr(mut IbB), e : ptr(Expr), w : NyWhy) -> Option(IbObj) {
+  ib_refuse_expr(bp, e, w)
+  Option(IbObj).None
+}
 ## Is `e` a call?
 ib_is_call := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
@@ -4075,11 +4080,40 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   }
   ## #1576: a slice view local (`[T]` / `Slice(T)`, or a range slice / copy of one).
   if ib_bs_view_decl(bp, a, h, ns, nl, IbSpan(s = lts.s, n = lts.n), v) { return }
+  ## #2183 is deliberately limited to a declaration initializer. Other aggregate positions keep
+  ## their existing refusal (notably #752 for an inline multi-word `?` argument).
   mut sto : Option(IbSt) = Option(IbSt).None
-  if lts.n != 0 { sto = ib_agg_named(bp, a, lts.s, lts.n) } else { sto = ib_agg_type_of(bp, a, v) }
+  mut try_inner : Option(ptr(Expr)) = Option(ptr(Expr)).None
+  mut payload_st : Option(IbSt) = Option(IbSt).None
+  match deref(v) {
+    Expr::Try(inner) => {
+      pso : Option(IbSub) = ib_try_payload_sub(bp, a, inner)
+      match pso {
+        Some(ps) => {
+          try_inner = Option(ptr(Expr)).Some(inner)
+          payload_st = Option(IbSt).Some(ib_sub_st(ps))
+        }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  if lts.n != 0 { sto = ib_agg_named(bp, a, lts.s, lts.n) } else {
+    match payload_st {
+      Some(st) => { sto = Option(IbSt).Some(st) }
+      None => { sto = ib_agg_type_of(bp, a, v) }
+    }
+  }
   match sto {
     Some(st) => {
-      oo : Option(IbObj) = ib_agg(bp, a, v, st)
+      mut oo : Option(IbObj) = Option(IbObj).None
+      match try_inner {
+        Some(inner) => { oo = ib_agg_try(bp, a, v, inner, st) }
+        None => { oo = ib_agg(bp, a, v, st) }
+      }
       match oo {
         Some(o) => {
           if o.fresh { ib_bind_agg(bp, a, ns, nl, o.fr, st); return }
@@ -5095,57 +5129,131 @@ ib_variant_disc := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : p
 }
 ib_bx_try := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr)) -> Option(VRegId) {
   k := ib_ty(bp, e)?
-  bv : IbB = deref(bp)
-  if bv.rn == 0 { return ib_no(bp, e, NyWhy.NwOutside) }
+  oo : Option(IbObj) = ib_try_split(bp, a, e, inner, k, false)
+  match oo {
+    Some(o) => {
+      ## The success payload is the value of `x?`: component 0, or the one word of a niche-folded operand.
+      sto : Option(IbSt) = ib_agg_type_of(bp, a, inner)
+      mut pf : IbFld = ib_comp_fld(0, k)
+      match sto { Some(st) => { if ib_st_is_folded(bp, st) { pf = ib_folded_comp_fld() } }; None => {} }
+      base := o_frame(o.fr)
+      v := ib_load_at(bp, a, base, pf)
+      return Option(VRegId).Some(v)
+    }
+    None => {}
+  }
+  Option(VRegId).None
+}
+## #2183: `x?` whose success payload is the aggregate `st` — the operand's `Some` / `Ok` component 0 as
+## a sub-object (`ib_try_payload_sub`), so its type is the enum declaration's, never a spelling's. On
+## success it is copied out of the operand's object into a fresh one; the failure path is the scalar
+## form's (`ib_try_split`).
+ib_agg_try := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), st : IbSt) -> Option(IbObj) {
+  pso : Option(IbSub) = ib_try_payload_sub(bp, a, inner)
+  match pso {
+    Some(ps) => {
+      dst : IbSub = IbSub(off = 0, di = st.di, s = st.s, n = st.n, size = st.size)
+      if not ib_sub_same_type(bp, ps, dst) {
+        ib_refuse_expr(bp, e, NyWhy.NwDisagree)
+        return Option(IbObj).None
+      }
+      none : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
+      o := ib_try_split(bp, a, e, inner, none, true)?
+      cfr := ib_new_obj(bp, a, st)
+      psrc := ib_frame_at(bp, a, o.fr, ps.off)
+      mut ci := inst0(Op.OpCopy)
+      set_a(ci, o_frame(cfr))
+      set_b(ci, psrc)
+      ci.n = st.size
+      k2 := emit(ib_b_f(bp), a, ci)
+      return Option(IbObj).Some(IbObj(fr = cfr, fresh = true))
+    }
+    None => {}
+  }
+  ib_refuse_expr(bp, e, NyWhy.NwOutside)
+  Option(IbObj).None
+}
+## #2183: the success payload of the `Option` / `Result` operand `inner` as an aggregate sub-object: the
+## `Some` / `Ok` variant's component 0 (`ib_variant_sub`). None for a scalar payload, a niche-folded
+## operand (its payload is one pointer word) or any other operand. Asking emits nothing.
+ib_try_payload_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, inner : ptr(Expr)) -> Option(IbSub) {
   sto : Option(IbSt) = ib_agg_type_of(bp, a, inner)
-  rto : Option(IbSt) = ib_enum_named(bp, a, bv.rs, bv.rn)
   match sto {
     Some(st) => {
-      match rto {
-        Some(rt) => { return ib_bx_try_on(bp, a, e, inner, st, rt, k) }
-        None => {}
-      }
+      if not ib_st_is_enum(bp, st) or ib_st_is_folded(bp, st) { return Option(IbSub).None }
+      tk := ib_try_kind(bp, st)
+      if tk == 0 { return Option(IbSub).None }
+      mut sn : str = "Some"
+      if tk == 2 { sn = "Ok" }
+      so : Option(ptr(mut FieldDecl)) = ib_variant_named(bp, st, sn)
+      match so { Some(sq) => { return ib_variant_sub(bp, a, st, sq, 0) }; None => {} }
     }
     None => {}
   }
-  ib_no(bp, e, NyWhy.NwOutside)
+  Option(IbSub).None
 }
-ib_bx_try_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), st : IbSt, rt : IbSt, k : IbKS) -> Option(VRegId) {
-  if not ib_st_is_enum(bp, st) { return ib_no(bp, e, NyWhy.NwOutside) }
-  tk := ib_try_kind(bp, st)
-  if tk == 0 or ib_try_kind(bp, rt) != tk { return ib_no(bp, e, NyWhy.NwOutside) }
-  mut sn : str = "Some"
-  mut fnm : str = "None"
-  if tk == 2 { sn = "Ok"; fnm = "Err" }
-  so : Option(ptr(mut FieldDecl)) = ib_variant_named(bp, st, sn)
-  fo : Option(ptr(mut FieldDecl)) = ib_variant_named(bp, st, fnm)
-  ro : Option(ptr(mut FieldDecl)) = ib_variant_named(bp, rt, fnm)
-  match so {
-    Some(sq) => {
-      match fo {
-        Some(fq) => {
-          match ro {
-            Some(rq) => { return ib_bx_try_build(bp, a, e, inner, st, rt, tk, k, sq, fq, rq) }
-            None => {}
-          }
+## `x?`'s operand `inner` built and split (Control Flow §8.2): on failure the function returns its own
+## `None` / `Err`; the answer is the operand's object, read on the success path that follows. `agg` says
+## the caller has proved the success payload an aggregate sub-object (`ib_agg_try`); otherwise it must be
+## a scalar component of sema's type `k`.
+ib_try_split := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), k : IbKS, agg : bool) -> Option(IbObj) {
+  bv : IbB = deref(bp)
+  if bv.rn != 0 {
+    sto : Option(IbSt) = ib_agg_type_of(bp, a, inner)
+    rto : Option(IbSt) = ib_enum_named(bp, a, bv.rs, bv.rn)
+    match sto {
+      Some(st) => {
+        match rto {
+          Some(rt) => { return ib_try_on(bp, a, e, inner, st, rt, k, agg) }
+          None => {}
         }
-        None => {}
       }
+      None => {}
     }
-    None => {}
   }
-  ib_no(bp, e, NyWhy.NwOutside)
+  ib_refuse_expr(bp, e, NyWhy.NwOutside)
+  Option(IbObj).None
 }
-ib_bx_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), st : IbSt, rt : IbSt, tk : u8, k : IbKS, sq : ptr(mut FieldDecl), fq : ptr(mut FieldDecl), rq : ptr(mut FieldDecl)) -> Option(VRegId) {
+ib_try_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), st : IbSt, rt : IbSt, k : IbKS, agg : bool) -> Option(IbObj) {
+  tk := ib_try_kind(bp, st)
+  if ib_st_is_enum(bp, st) and tk != 0 and ib_try_kind(bp, rt) == tk {
+    mut sn : str = "Some"
+    mut fnm : str = "None"
+    if tk == 2 { sn = "Ok"; fnm = "Err" }
+    so : Option(ptr(mut FieldDecl)) = ib_variant_named(bp, st, sn)
+    fo : Option(ptr(mut FieldDecl)) = ib_variant_named(bp, st, fnm)
+    ro : Option(ptr(mut FieldDecl)) = ib_variant_named(bp, rt, fnm)
+    match so {
+      Some(sq) => {
+        match fo {
+          Some(fq) => {
+            match ro {
+              Some(rq) => { return ib_try_build(bp, a, e, inner, st, rt, tk, k, agg, sq, fq, rq) }
+              None => {}
+            }
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+  ib_refuse_expr(bp, e, NyWhy.NwOutside)
+  Option(IbObj).None
+}
+ib_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), st : IbSt, rt : IbSt, tk : u8, k : IbKS, agg : bool, sq : ptr(mut FieldDecl), fq : ptr(mut FieldDecl), rq : ptr(mut FieldDecl)) -> Option(IbObj) {
   so : Option(i64) = ib_variant_disc(bp, a, st, sq)
   ro : Option(i64) = ib_variant_disc(bp, a, rt, rq)
   mut sidx : i64 = 0
   mut ridx : i64 = 0
-  match so { Some(x) => { sidx = x }; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
-  match ro { Some(x) => { ridx = x }; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
-  ## The success payload is the value of `x?`: sema's type of it must be the component's.
-  pko : Option(IbKS) = ib_variant_comp(bp, a, st, sq, 0)
-  match pko { Some(pk) => { if not ib_ks_eq(pk, k) { return ib_no(bp, e, NyWhy.NwDisagree) } }; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
+  match so { Some(x) => { sidx = x }; None => { return ib_no_obj(bp, e, NyWhy.NwOutside) } }
+  match ro { Some(x) => { ridx = x }; None => { return ib_no_obj(bp, e, NyWhy.NwOutside) } }
+  ## The success payload is the value of `x?`: sema's type of it must be the component's (an aggregate
+  ## one is `ib_agg_try`'s to prove).
+  if not agg {
+    pko : Option(IbKS) = ib_variant_comp(bp, a, st, sq, 0)
+    match pko { Some(pk) => { if not ib_ks_eq(pk, k) { return ib_no_obj(bp, e, NyWhy.NwDisagree) } }; None => { return ib_no_obj(bp, e, NyWhy.NwOutside) } }
+  }
   ## A `Result`'s error passes through unconverted only when both error components are one type.
   mut ek : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   ## An aggregate error component (`ib_variant_sub`) passes through as its bytes, from its payload place
@@ -5159,7 +5267,7 @@ ib_bx_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), in
     match eko {
       Some(x) => {
         ek = x
-        match rko { Some(y) => { if not ib_ks_eq(ek, y) { return ib_no(bp, e, NyWhy.NwOutside) } }; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
+        match rko { Some(y) => { if not ib_ks_eq(ek, y) { return ib_no_obj(bp, e, NyWhy.NwOutside) } }; None => { return ib_no_obj(bp, e, NyWhy.NwOutside) } }
       }
       None => {
         eso : Option(IbSub) = ib_variant_sub(bp, a, st, fq, 0)
@@ -5168,15 +5276,15 @@ ib_bx_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), in
           Some(es) => {
             match rso {
               Some(rs) => {
-                if not ib_sub_same_type(bp, es, rs) { return ib_no(bp, e, NyWhy.NwOutside) }
+                if not ib_sub_same_type(bp, es, rs) { return ib_no_obj(bp, e, NyWhy.NwOutside) }
                 eb = es.size
                 eoff = es.off
                 roff = rs.off
               }
-              None => { return ib_no(bp, e, NyWhy.NwOutside) }
+              None => { return ib_no_obj(bp, e, NyWhy.NwOutside) }
             }
           }
-          None => { return ib_no(bp, e, NyWhy.NwOutside) }
+          None => { return ib_no_obj(bp, e, NyWhy.NwOutside) }
         }
       }
     }
@@ -5218,11 +5326,7 @@ ib_bx_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), in
   ri := e_ret(ib_b_f(bp), a, oav)
   ib_plain(bp, a, Op.OpEnd)
   ib_b_set_term(bp, false)
-  base3 := o_frame(o.fr)
-  mut pf : IbFld = ib_comp_fld(0, k)
-  if sfold { pf = ib_folded_comp_fld() }
-  v := ib_load_at(bp, a, base3, pf)
-  Option(VRegId).Some(v)
+  Option(IbObj).Some(o)
 }
 
 ## ── places (slice 3b, `docs/ir-slice-3.md` §6) ──
