@@ -134,6 +134,20 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.22 — 2026-12-21
+
+- A call elides its allocator parameter whenever FN-16's elided reading is the only viable one
+  (Functions §5.5), not only when it is exactly one argument short: inside `alloc::with`, `dk()` and
+  `g(35)` now bind the ambient allocator and take their defaults. A call whose written and elided
+  readings are both viable and differ, such as `dk(ptr(mut other))`, is refused as ill-formed (FN-16)
+  inside `alloc::with` too, where it used to be read as eliding the allocator (#1845). PATCH.
+- A named call may now omit an `in` parameter that has a default, anywhere in the list, and the
+  default is supplied (Functions §5.1, §5.2): `add(a = 32)` with `b : u64 = 10` answers 42. A named
+  call that does not name the allocator parameter takes the ambient one (Functions §5.5, FN-16), so
+  `dk(k = 42)` inside `alloc::with` and `g(ar = p, x = 35)` bind as FN-16 says. A named call that leaves
+  a parameter unbound, names a parameter the callee does not have, or names one twice is refused with
+  a located diagnostic instead of an unlocated one. PATCH.
+
 ## 0.8.21 — 2026-12-20
 
 - The seed is promoted to carry the emission of #2181 (#1814) (PATCH; the merge queue, #2074).
