@@ -6281,6 +6281,33 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
+## the annotated local. The source is generated in this row's private scratch directory, so this is a
+## build-only regression with no corpus fixture and no oracle delta. The diagnostic is a legacy #752
+## guard, not a `check` rejection; do not turn it into a specification-level `expect: reject` claim.
+ir_try_agg_payload_mismatch_test() {
+  local d="$T/ir_try_agg_payload_mismatch"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_try_agg_payload_mismatch: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'pick := fn() -> Option(Option(u64)) {' \
+    '  m : u64 = 18446744073709551615' \
+    '  Option(Option(u64)).Some(Option(u64).Some(m))' \
+    '}' \
+    'bad := fn() -> Option(u64) {' \
+    '  p : Option(i64) = pick()?' \
+    '  match p {' \
+    '    Some(v) => { if v < 0 { return Option(u64).Some(1) }; Option(u64).Some(42) }' \
+    '    None => { Option(u64).Some(99) }' \
+    '  }' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  match bad() { Some(v) => v; None => 100 }' \
+    '}' > "$d/nested_option_mismatch.al"
+  local E2E_TEST="$d"
+  build_reject_has nested_option_mismatch "multi-word Ok payload"
+}
+
 ## The same imm32 boundary on the shared-IR selector (`alatyr x86-ir`, #1073). The legacy assertions above
 ## never read this path, so they stay green whatever it emits. The boundary helpers must be ones the selector
 ## TOOK (a `# ir: selected` marker before their label): a helper the selector declines is emitted the legacy
@@ -10343,6 +10370,7 @@ run_wat ir_try 42
 ## (#1202): scripts/known-deviations.tsv.
 run ir_try_agg_payload 42
 check_ir_took ir_try_agg_payload sum_pt total relay area
+ir_try_agg_payload_mismatch_test
 ## IR slice 3n: struct and enum fields of a struct local (sub-objects).
 run ir_nested_field 42
 run_a64 ir_nested_field 42
