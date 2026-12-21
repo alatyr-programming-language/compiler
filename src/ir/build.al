@@ -3280,13 +3280,8 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       gpo : Option(IbAgAt) = ib_agarr_place(bp, a, gb)
       match gpo { Some(gp) => { return Option(IbSt).Some(ib_agat_el(gp)) }; None => {} }
     }
-    ## #2183: `x?` — its operand's success payload, when that is an aggregate sub-object.
-    Expr::Try(inner) => {
-      pso : Option(IbSub) = ib_try_payload_sub(bp, a, inner)
-      match pso { Some(ps) => { return Option(IbSt).Some(ib_sub_st(ps)) }; None => {} }
-    }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match
-      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
+      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   Option(IbSt).None
@@ -3777,10 +3772,8 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
         None => { return Option(IbObj).None }
       }
     }
-    ## #2183: `x?` — the failure returned, the success payload copied out into a fresh object.
-    Expr::Try(inner) => { return ib_agg_try(bp, a, e, inner, st) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
-      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
+      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallAggPos)
@@ -4087,11 +4080,40 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   }
   ## #1576: a slice view local (`[T]` / `Slice(T)`, or a range slice / copy of one).
   if ib_bs_view_decl(bp, a, h, ns, nl, IbSpan(s = lts.s, n = lts.n), v) { return }
+  ## #2183 is deliberately limited to a declaration initializer. Other aggregate positions keep
+  ## their existing refusal (notably #752 for an inline multi-word `?` argument).
   mut sto : Option(IbSt) = Option(IbSt).None
-  if lts.n != 0 { sto = ib_agg_named(bp, a, lts.s, lts.n) } else { sto = ib_agg_type_of(bp, a, v) }
+  mut try_inner : Option(ptr(Expr)) = Option(ptr(Expr)).None
+  mut payload_st : Option(IbSt) = Option(IbSt).None
+  match deref(v) {
+    Expr::Try(inner) => {
+      pso : Option(IbSub) = ib_try_payload_sub(bp, a, inner)
+      match pso {
+        Some(ps) => {
+          try_inner = Option(ptr(Expr)).Some(inner)
+          payload_st = Option(IbSt).Some(ib_sub_st(ps))
+        }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  if lts.n != 0 { sto = ib_agg_named(bp, a, lts.s, lts.n) } else {
+    match payload_st {
+      Some(st) => { sto = Option(IbSt).Some(st) }
+      None => { sto = ib_agg_type_of(bp, a, v) }
+    }
+  }
   match sto {
     Some(st) => {
-      oo : Option(IbObj) = ib_agg(bp, a, v, st)
+      mut oo : Option(IbObj) = Option(IbObj).None
+      match try_inner {
+        Some(inner) => { oo = ib_agg_try(bp, a, v, inner, st) }
+        None => { oo = ib_agg(bp, a, v, st) }
+      }
       match oo {
         Some(o) => {
           if o.fresh { ib_bind_agg(bp, a, ns, nl, o.fr, st); return }
