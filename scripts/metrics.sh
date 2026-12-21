@@ -208,13 +208,17 @@ composition_verdict() {
   printf 'intact — sped-up parts self-test %s checks pass, deviations %s <= 2266, pin %s on the tag, x86-legacy/targets/src baselines present\n' "$fp" "$dev" "$pin"
 }
 
-## composition_intact: gather the crit-5 values from origin/main — build-free: the committed deviations
-## count, the SPEC_REVISION pin, the presence of the ceiling/floor/src baselines, and the sped-up parts'
-## own self-test (scripts/full_parts.sh --self-test: matrix_matches_table and the aggregate over the real
-## table, each planted once, #2106/#2105) — and judge them.
+## composition_intact: gather the crit-5 values from origin/main — build-free: the committed known-deviation
+## rows in scripts/known-deviations.tsv, the SPEC_REVISION pin, the presence of the ceiling/floor/src baselines,
+## and the sped-up parts' own self-test (scripts/full_parts.sh --self-test: matrix_matches_table and the aggregate
+## over the real table, each planted once, #2106/#2105) — and judge them.
 composition_intact() {
-  local dev pin fp miss="" f
-  dev="$(git show origin/main:scripts/container-matrix.deviations.tsv 2>/dev/null | grep -vc '^#')"
+  local dev pin fp miss="" f table
+  if table="$(git show origin/main:scripts/known-deviations.tsv 2>/dev/null)"; then
+    dev="$(printf '%s\n' "$table" | awk -F'\t' '!/^#/ && NF >= 4 { n++ } END { print n+0 }')"
+  else
+    dev=""
+  fi
   pin="$(git show origin/main:src/spec_revision.al 2>/dev/null | sed -n 's/.*SPEC_REVISION *:= *"\([0-9][0-9.]*\)".*/\1/p' | head -1)"
   fp="$(bash "$ROOT/scripts/full_parts.sh" --self-test 2>&1 | sed -n 's/^full parts self-test: \([0-9]*\) checks, 0 failed$/\1/p')"
   for f in ir_census.x86legacy.baseline ir_census.targets.baseline ir_census.src.baseline; do
@@ -357,6 +361,36 @@ self_test() {
   chk "crit5 plant: a sped-up stage self-test not passing is WEAKENED" "$(cv 31 1.15.0 '' '')" "WEAKENED — the sped-up parts' self-test did not pass;:1"
   chk "crit5 plant: a dropped ceiling baseline is WEAKENED" "$(cv 31 1.15.0 40 ' scripts/ir_census.x86legacy.baseline')" "WEAKENED — missing baselines: scripts/ir_census.x86legacy.baseline;:1"
   chk "crit5 plant: an unreadable deviations count is WEAKENED" "$(cv x 1.15.0 40 '')" "WEAKENED — deviations unreadable;:1"
+  ## Plant two different tables: #2070 names known-deviations.tsv, not the container matrix. The
+  ## known table has 2314 rows and must be red even though the matrix has only 31. Mock the two
+  ## external probes so this checks composition_intact itself without changing the checkout.
+  awk 'BEGIN {
+    print "# planted known deviations"
+    for (i = 0; i < 2314; i++) printf "x86_64\ttest/planted-%d.al\trun/0\t#1\n", i
+  }' > "$d/known-deviations.tsv"
+  awk 'BEGIN {
+    print "# planted container deviations"
+    for (i = 0; i < 31; i++) printf "x86_64\tplanted-%d\tREFUSED\t#1\n", i
+  }' > "$d/container-matrix.deviations.tsv"
+  ci() {
+    local o
+    o="$(
+      git() {
+        case "$*" in
+          "show origin/main:scripts/known-deviations.tsv") cat "$d/known-deviations.tsv" ;;
+          "show origin/main:scripts/container-matrix.deviations.tsv") cat "$d/container-matrix.deviations.tsv" ;;
+          "show origin/main:src/spec_revision.al") printf '%s\n' 'pub SPEC_REVISION := "1.15.0"' ;;
+          "cat-file -e origin/main:scripts/"*) return 0 ;;
+          *) return 1 ;;
+        esac
+      }
+      bash() { printf '%s\n' 'full parts self-test: 40 checks, 0 failed'; }
+      composition_intact
+    )"
+    printf '%s:%s' "$o" "$?"
+  }
+  chk "crit5 plant: the known-deviation table, not the container matrix, drives the ceiling" "$(ci)" \
+    "WEAKENED — deviations 2314 > 2266;:1"
   rm -rf "$d"
   [ "$rc" = 0 ] && echo "metrics self-test: $n checks, 0 failed" || echo "metrics self-test: FAILED"
   return "$rc"
