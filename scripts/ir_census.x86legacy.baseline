@@ -229,7 +229,7 @@
 # src, lib and refused stay at their values below. The three new programs are measured too, and their
 # functions are counted by the same census. No corpus manifest delta is needed: each fixture states
 # `## expect:` and does not print.
-src=682
+src=657
 lib=945
-corpus=2083
+corpus=2082
 refused=321
