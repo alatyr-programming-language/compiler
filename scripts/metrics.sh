@@ -367,6 +367,10 @@ self_test() {
   awk 'BEGIN {
     print "# planted known deviations"
     for (i = 0; i < 2314; i++) printf "x86_64\ttest/planted-%d.al\trun/0\t#1\n", i
+    print "# planted\tcomment\twith\tfields"
+    print ""
+    print "short\trow"
+    print "x86_64\ttest/short.al\trun/0"
   }' > "$d/known-deviations.tsv"
   awk 'BEGIN {
     print "# planted container deviations"
