@@ -13974,6 +13974,9 @@ check_a64_ir_refusal callc_clash 'another symbol of the program has the same nam
 ## #2210 — the rest of a C variadic.
 run_a64_ir package/issue2210_c_variadic/package 42
 check_a64_ir_refusal callc_rest_float 'the shared IR does not build .*' 'pf := @extern("printf") @abi(c) fn(f : ptr(u8), args : ...) -> i32\nmain := fn() -> u64 {\n  s := bytes("x")\n  x : f64 = 1.0\n  r := unchecked pf(s.ptr, x)\n  42\n}\n'
+## #2215 — the address of a view's data, an element (checked) and a field, when no legacy reader exists.
+run_a64_ir ir_a64_place_addr 42
+run_a64_ir ir_a64_place_addr_bound 133
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42

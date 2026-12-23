@@ -7712,8 +7712,8 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   }
   ## A str's `.ptr` is always an EXTERNAL byte address (a string literal or an arena allocation), never
   ## an element address of an IR-laid-out array: reading it is safe and the stride concern does not
-  ## apply. A general view's `.ptr` stays refused until stride agreement is proved (#1734).
-  if fl == 3 and str_at((src + fs), 3) == "ptr" and vw.utf8 {
+  ## apply. A general view's `.ptr` needs one layout for every reader (`ib_one_layout`, #1734).
+  if fl == 3 and str_at((src + fs), 3) == "ptr" and (vw.utf8 or ib_one_layout()) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
   }
@@ -8400,8 +8400,10 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         BdNone => {}
       }
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+    Expr::Index(xb, xi) => { if ib_one_layout() { return ib_addr_elem(bp, a, e, pl, xb, xi) } }
+    Expr::Field(fb, fs, fl) => { if ib_one_layout() { return ib_addr_field(bp, a, e, fb, fs, fl) } }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
@@ -8417,6 +8419,65 @@ ib_arr_addr_agreed := fn(ro : Option(IbArr)) -> bool {
     Some(r) => { r.stride == 1 or r.stride == 8 }
     None => { false }
   }
+}
+## Does every body of the output read memory at this builder's layout? Only when the whole program is
+## built here (`ap_all_ir`): a legacy body may step a narrow array by another stride (#1734, #1995), so
+## in a mixed output the address of a view's data, of an element or of a field stays refused.
+## The predicate goes away with `emit_fn` (#1992): every output is then built here.
+ib_one_layout := fn() -> bool { ap_all_ir() }
+## `ptr(xs[i])` of a scalar element of an array local, or of an array field of a struct local: the place
+## the load `xs[i]` reads, with the same bound check (Memory §4.1, Types §6.4). An array parameter's
+## element is not a place of this function (`BdArrRef`) and stays refused.
+ib_addr_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr), xb : ptr(Expr), xi : ptr(Expr)) -> Option(VRegId) {
+  apo : Option(IbArrAt) = ib_arr_place(bp, a, xb)
+  match apo {
+    Some(ap) => {
+      k := ib_ty(bp, e)?
+      if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+      if not opndk_is_frame(ap.bk) { return ib_no(bp, e, NyWhy.NwOutside) }
+      x : IbIx = ib_arr_index(bp, a, ap, xi)
+      eo : Option(IbElem) = ib_arr_elem(bp, a, pl, ap, x)
+      match eo {
+        Some(el) => {
+          base : VRegId = if opndk_is_frame(el.bk) { ib_addr_obj(bp, a, FrameId(usize(el.bv))) } else { VRegId(usize(el.bv)) }
+          o := ib_ptr_plus(bp, a, base, usize(el.off))
+          return Option(VRegId).Some(VRegId(usize(o.v)))
+        }
+        None => { return Option(VRegId).None }
+      }
+    }
+    None => {}
+  }
+  ib_no(bp, e, NyWhy.NwOutside)
+}
+## `ptr(s.f)` of a scalar field, `s` a struct local or a pointer to a struct: the place the load `s.f`
+## reads. A field stored in the other byte order is not readable through a plain pointer: refused.
+ib_addr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fb : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
+  if lower_layout::ex_var_nl(fb) == 0 { return ib_no(bp, e, NyWhy.NwOutside) }
+  plo : Option(IbPlace) = ib_place_of(bp, a, fb)
+  match plo {
+    Some(pl) => {
+      sto : Option(IbSt) = ib_place_st(bp, a, pl)
+      match sto {
+        Some(st) => {
+          fo : Option(IbFld) = ib_field(bp, a, st, fs, fl)
+          match fo {
+            Some(fld) => {
+              k := ib_ty(bp, e)?
+              if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+              if fld.be { return ib_no(bp, e, NyWhy.NwOutside) }
+              at := IbPlace(bk = pl.bk, bv = pl.bv, di = pl.di, s = pl.s, n = pl.n, off = pl.off + usize(fld.off))
+              return Option(VRegId).Some(ib_place_ptr(bp, a, at))
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  ib_no(bp, e, NyWhy.NwOutside)
 }
 ib_addr_frame := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fr : FrameId) -> Option(VRegId) {
   k := ib_ty(bp, e)?
