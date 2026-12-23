@@ -1370,6 +1370,14 @@ check_ir_dev_verb() {
   if [ "$rc" = 0 ] && grep -qx 'fn later::add Built' "$rep"; then
     echo "ok   ir --modules #1028 refusal: a later module's function still has its records"
   else echo "FAIL ir --modules #1028 refusal: rc=$rc"; grep '^fn ' "$rep" | sed 's/^/     /'; fail=1; fi
+  # #2121: the driver edits the declaration list after the check — here it appends the lifted lambda and
+  # drops `_start`, so the count is unchanged and every later index moves. sema's name index of the check
+  # must not answer for the edited list: `W` would name nothing and `f` would not build.
+  printf '_start := fn() { }\nW := u32\nf := fn(x : W) -> W { x }\ng := fn() -> u64 {\n  h := fn(a : u64) -> u64 { a + 1 }\n  h(2)\n}\n' > "$w1028/stale.al"
+  "$CC" ir --modules "$w1028/stale.al" > "$rep" 2>/dev/null; rc=$?
+  if [ "$rc" = 0 ] && grep -qx 'fn stale::f Built' "$rep"; then
+    echo "ok   ir --modules #2121: an alias resolves after the driver edited the declaration list"
+  else echo "FAIL ir --modules #2121 edited declaration list: rc=$rc"; grep '^fn ' "$rep" | sed 's/^/     /'; fail=1; fi
   # #1744: a module-path callee (`m::add(…)`) is resolved by x86's own resolver
   # (`lower::resolve_callee_idx`), so the caller builds. Since #1737 a callee whose signature names a
   # type both modules declare (`m::get(s : S)`) builds too: its `S` is resolved in `m`, which spells it.

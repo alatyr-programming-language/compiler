@@ -57,7 +57,7 @@ ecallee_is := ast::ecallee_is
 ## The decl NAME INDEX (`src/lower/decl_index.al`) — a CHILD module under MOD-12, imported by BARE NAME
 ## so the ~180 hot-path call sites are unchanged AND the boundary stays `@inline`-transparent: a
 ## qualified `decl_index::f(x)` call site does not expand an `@inline` callee, a bare-name one does.
-(name_hash, str_name_hash, dnh_skip, dic_is_convert, dic_live, dni_lo, dni_hi, dni_at, dcv_hi, dcv_at, build_decl_name_hash) := decl_index
+(name_hash, str_name_hash, dnh_skip, dic_is_convert, dic_live, dni_lo, dni_hi, dni_at, dcv_hi, dcv_at, build_decl_name_hash, drop_decl_name_index) := decl_index
 ## The ASSIGNMENT FORMS (`src/lower/assign.al`) — a CHILD module under MOD-12, imported by BARE NAME
 ## for the same two reasons: the call sites stay unchanged and the boundary stays `@inline`-transparent.
 ## The six ASSIGNMENT-STATEMENT ARMS of `emit_stmts` moved here too (`emit_st_*`), so `assign` is now
@@ -35144,4 +35144,5 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     if sp_n != 0 { rt::rec_set(unchecked bitcast(ptr(mut u8), spanbase), 2 + (sp_n - 1) * 2, sb.len - sp_prev) }
     rt::rec_set(unchecked bitcast(ptr(mut u8), spanbase), 0, sp_n)
   }
+  drop_decl_name_index()
 }

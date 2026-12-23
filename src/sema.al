@@ -4496,7 +4496,18 @@ slim_at := fn(cnt : usize, j : usize) -> usize {
   if SLIM_L == 0 or SNI_N != cnt { return j }
   rt::rec_get(unchecked bitcast(ptr(mut u8), SLIM_L), j)
 }
-build_sema_dnh := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena) {
+## Forget the name index: every scan covers all declarations again until the next build. The count and the
+## address cannot tell that a list was edited in place (the driver appends lifted lambdas and drops entry
+## declarations after the check), so whoever builds the index drops it before the list can change.
+pub drop_sema_name_index := fn() {
+  SDNH = 0
+  SDNH_N = 0
+  SNI_B = 0
+  SNI_N = 0
+  SNX = 0
+  SLIM_L = 0
+}
+pub build_sema_dnh := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena) {
   cnt := rt::vec_len(deref(decls))
   base := rt::bump(a, cnt * 8 + 8)
   mut nlim := 0
@@ -24196,11 +24207,12 @@ check_program_decl := fn(dp : ptr(Decl), decls : ptr(rt::Vec), i : usize, cnt : 
   0
 }
 pub check_program := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> usize {
-  ## The layout module's own name index, live for this check only: the driver may rename or drop
-  ## declarations before the emission, which builds its own.
+  ## The layout module's name index and sema's own (`check_program_walk`) are live for this check only: the
+  ## driver adds and drops declarations before the emission, which builds them again.
   lower_layout::build_layout_name_index(decls, src, deref(a))
   r := check_program_walk(decls, src, a)
   lower_layout::drop_layout_name_index()
+  drop_sema_name_index()
   r
 }
 check_program_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> usize {
