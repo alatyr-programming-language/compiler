@@ -1368,9 +1368,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 47 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 14 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 14 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 49 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 16 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 16 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -1865,6 +1865,48 @@ main := fn() -> u64 {
 EOF
   local E2E_TEST="$d"
   run_a64_ir ir_a64_wide_over 42
+}
+
+## #2208: `call_c`. Held here and not in test/: on x86_64 its `main` stays on the legacy emitter, and the
+## census ceiling of the corpus only falls (#1992).
+ir_a64_call_c_held_test() {
+  local d="$T/ir_a64_call_c_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_a64_call_c: scratch"; fail=1; return; }
+  cat > "$d/ir_a64_call_c.al" <<'EOF'
+## #2208 — calls of `@extern` declarations in the shared IR (`call_c`, ABI appendix §4.4): narrow signed and
+## unsigned arguments and results, a `bool`, a pointer, eight arguments, no result, and one symbol imported
+## under two names. The definitions are this program's own `@export`s. `aarch64-ir` refused every such call.
+@export("cc_low") def_low := fn(a : i8, b : u8, c : i16, d : u16) -> i32 { i32(a) + i32(b) + i32(c) + i32(d) }
+@export("cc_neg") def_neg := fn(a : i32) -> i32 { 0 - a }
+@export("cc_odd") def_odd := fn(a : u32) -> bool { a % 2 == 1 }
+@export("cc_put") def_put := fn(p : ptr(mut u64), v : u32) { deref(p) = u64(v) }
+@export("cc_sum") def_sum := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64) -> u64 {
+  a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h
+}
+
+low := @extern("cc_low") fn(a : i8, b : u8, c : i16, d : u16) -> i32
+neg := @extern("cc_neg") fn(a : i32) -> i32
+minus := @extern("cc_neg") fn(a : i32) -> i32
+odd := @extern("cc_odd") fn(a : u32) -> bool
+cc_put := @extern fn(p : ptr(mut u64), v : u32)
+sum := @extern("cc_sum") fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64) -> u64
+
+main := fn() -> u64 {
+  if low(-100, 200, -30000, 60000) != 30100 { return 1 }
+  if neg(7) != -7 { return 2 }
+  if minus(neg(7)) != 7 { return 3 }
+  if not odd(4294967295) { return 4 }
+  if odd(4294967294) { return 5 }
+  mut v : u64 = 1
+  cc_put(ptr(mut v), 4000000000)
+  if v != 4000000000 { return 6 }
+  if sum(1, 2, 3, 4, 5, 6, 7, 8) != 204 { return 7 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir ir_a64_call_c 42
 }
 
 ## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
@@ -21242,7 +21284,7 @@ ir_a64_instances_held_test
 run_a64_ir ir_a64_own_start 42
 ## a short function with a float, after a longer one was selected
 check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
-check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42
 ir_a64_wide_over_held_test
@@ -21250,6 +21292,12 @@ run_a64_ir wide_struct_return 42
 run_a64_ir sret_nested_call_arg 18
 run_a64_ir sret_trailing_return 42
 check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
+## #2208 — `call_c`: `@extern` declarations of integer-class words, and what it refuses.
+run_a64_ir extern_call 42
+ir_a64_call_c_held_test
+check_a64_ir_refusal callc_float 'the shared IR does not build `call: extern callee.*' 'root := @extern("sqrt") fn(x : f64) -> f64\nmain := fn() -> usize {\n  if root(4.0) > 1.0 { return 42 }\n  1\n}\n'
+check_a64_ir_refusal callc_nine 'the shared IR does not build `call: extern callee.*' 'nine := @extern fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64) -> u64\nmain := fn() -> u64 { nine(1, 2, 3, 4, 5, 6, 7, 8, 9) }\n'
+check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
