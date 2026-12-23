@@ -39,7 +39,7 @@
 ## frame objects: their placement (`ir::frame_place` from 0: one offset per object, then the end) and
 ## `ftop`, the bytes the frame reserves below %rbp (the vreg slots and then the objects, each rounded
 ## to 16) — object `k` lives at `-ftop + off_k(%rbp)`. `sret` (#1813) is the frame offset of the slot
-## that holds the hidden result pointer of a function legacy returns through it (`fn_returns_sret`):
+## that holds the hidden result pointer of a function legacy returns through it (`sx_sret_words`):
 ## `-(ftop + 8)(%rbp)`, in sixteen bytes reserved below the objects; none for any other function.
 SxX := struct { f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf), ftop : i64, sret : Option(i64) }
 
@@ -643,7 +643,7 @@ sx_retreg := fn(k : usize) -> str {
 ## for a struct (IR-41, #1786: legacy `fn_returns_struct`; a struct of eight words or more is legacy's
 ## sret, `sx_sret_res` / `sx_sret_ret`), seven for an enum (#1992: legacy `fn_returns_enum` returns the tag
 ## in %rax and payload word `i` in `emit_retreg(i + 1)`, the words of the IR's enum layout in order; one of
-## eight words or more is legacy's enum sret, `fn_returns_enum_sret`, which this selector does not take),
+## eight words or more is legacy's enum sret, the struct one's convention),
 ## and two for a view, its `{ptr, len}` pair. `rs`/`rn` is the result's type span.
 sx_agg_max_words := fn(x : SxX, rs : usize, rn : usize) -> usize {
   if rn != 0 and struct_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
@@ -692,13 +692,23 @@ sx_agg_ret := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), d : 
   }
   true
 }
-## #1813: legacy x86_64's sret convention, for a struct result of eight words or more
-## (`fn_returns_sret`, the one place that decides it on both sides of a call). The caller passes the
+## #1813: legacy x86_64's sret convention, for a struct or enum result of eight words or more
+## (`sx_sret_words`, the one place that decides it on both sides of a call). The caller passes the
 ## address of word 0 of the receiving object in %rdi and the arguments from %rsi on, five in registers
 ## and the rest on the stack (`emit_call_args`: `sc_shift`, `reg_cap`; `sx_reg_cap`); the callee saves
-## %rdi, writes word `k` at `8k` through it (`emit_struct_to_sret`) and returns the pointer in %rax,
+## %rdi, writes word `k` at `8k` through it (`emit_struct_to_sret`, `emit_enum_to_sret`) and returns the pointer in %rax,
 ## which no caller reads.
-sx_sret := fn(x : SxX, d : Decl, a : rt::Arena) -> bool { fn_returns_sret(d, x.decls, x.src, a) }
+sx_sret := fn(x : SxX, d : Decl, a : rt::Arena) -> bool {
+  match sx_sret_words(x.decls, x.src, d, a) { Some(w) => { true }; None => { false } }
+}
+## The words of `d`'s result as legacy counts them, when legacy returns it through the hidden pointer:
+## a struct's (`fn_returns_sret`), or an enum's tag and widest payload (`fn_returns_enum_sret`). Both
+## sides of a call hold the IR's own count to this one, so neither writes past the other's object.
+sx_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> Option(usize) {
+  if fn_returns_sret(d, decls, src, a) { return Option(usize).Some(struct_words(decls, src, d.ret_ts, d.ret_tl, a)) }
+  if fn_returns_enum_sret(d, decls, src, a) { return Option(usize).Some(1 + enum_type_payload_words(decls, src, d.ret_ts, d.ret_tl, a)) }
+  Option(usize).None
+}
 ## The argument register of argument `j` of a call, one register later when the hidden result pointer
 ## takes %rdi (`h`).
 sx_argreg_h := fn(j : usize, h : bool) -> Option(SxR) {
@@ -707,11 +717,11 @@ sx_argreg_h := fn(j : usize, h : bool) -> Option(SxR) {
 }
 ## #1813: the receiving side of an sret call — the address of the frame object that receives the result,
 ## into %rdi, after the arguments are in their registers. The object holds exactly the words the callee
-## writes (`struct_words`), or the call is declined.
+## writes (`sx_sret_words`), or the call is declined.
 sx_sret_res := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), cd : Decl, a : rt::Arena) -> bool {
   if not ir::opndk_is_frame(ir::i_dk(ip)) { return false }
   nb := ir::frame_bytes(x.f, usize(ir::i_dv(ip)))
-  if nb != 8 * struct_words(x.decls, x.src, cd.ret_ts, cd.ret_tl, a) { return false }
+  match sx_sret_words(x.decls, x.src, cd, a) { Some(w) => { if nb != 8 * w { return false } }; None => { return false } }
   sx_base(sb, x, SxR.XrDi, ir::i_dk(ip), ir::i_dv(ip))
 }
 ## #1813: `ret %p` of a function legacy returns through the hidden pointer — its `w` words, read through
@@ -785,7 +795,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
       nvw := not inst and ir::sig_has_narrow_view(x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
-      ## #1813: an instance's `-> T` result is not a plain struct to `fn_returns_sret` (#1324), so it
+      ## #1813: an instance's `-> T` result is not a plain aggregate to legacy's sret (#1324), so it
       ## keeps the register ceiling below.
       srt := not inst and sx_sret(x, cd, a)
       ## #2125 slices 2 and 3: past the register ones (six, five under the hidden result pointer,
@@ -1212,7 +1222,7 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   ## result (#1324, as `sx_call` keeps), so an instance whose result would take one stays legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
   if ir::sig_has_narrow_view(src, d) { return false }
-  if fn_returns_sret(d, decls, src, ia) { return false }
+  match sx_sret_words(decls, src, d, ia) { Some(w) => { return false }; None => {} }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
   x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
@@ -1420,9 +1430,13 @@ sx_sel_in := fn(decls : ptr(rt::Vec), d : Decl, p : ir::IrProg, si : ir::SelIn, 
       if vb % 16 != 0 { vb = vb + 8 }
       mut ob : i64 = i64(ir::wb_get(fo, ir::wb_len(fo) - 1))
       if ob % 16 != 0 { ob = ob + (16 - ob % 16) }
-      ## #1813: a struct result legacy returns through the hidden pointer (`sx_sret`).
+      ## #1813: a struct or enum result legacy returns through the hidden pointer (`sx_sret_words`). A
+      ## count that differs from the IR's finds no convention here: `sx_agg_ret` refuses that many words.
       mut so : Option(i64) = Option(i64).None
-      if ir::fn_ret_words(f) > 0 and fn_returns_sret(d, decls, src, ia) { so = Option(i64).Some(0 - (vb + ob + 8)) }
+      match sx_sret_words(decls, src, d, ia) {
+        Some(w) => { if ir::fn_ret_words(f) == w { so = Option(i64).Some(0 - (vb + ob + 8)) } }
+        None => {}
+      }
       x := SxX(f = f, p = p, src = src, decls = decls, fid = SX_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo, ftop = vb + ob, sret = so)
       mark := sb.len
       if sx_fn(sb, x, d, ia, lk, t) {
