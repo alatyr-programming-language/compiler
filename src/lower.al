@@ -6645,7 +6645,11 @@ global_init_value := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> i
       if op == 19 { res = unchecked (lv / rv) }
       if op == 29 { res = unchecked (lv % rv) }
     }
-    Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+    ## #1960: `B(v)` of a brand is `v`'s word (Types §4.4); any other call has no static word here.
+    Expr::Call(cs, cl, n, ah) => {
+      match lower_layout::brand_ctor_value(decls, src, e) { Some(v) => { res = global_init_value(v, decls, src) }; None => {} }
+    }
+    Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
