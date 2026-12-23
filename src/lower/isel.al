@@ -778,7 +778,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
           mut ca := a
           cd = ir::inst_result_decl(x.decls, x.src, usize(ci), w, ca)
         }
-        None => { if not sx_plain_label(x, cd) { return false } }
+        None => { if not x86_call_label(x.decls, x.src, cd) { return false } }
       }
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.

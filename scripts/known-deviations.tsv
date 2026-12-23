@@ -1568,6 +1568,7 @@ wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187
 wasm	test/ir_str_at_view_eq.al	run/134	#1188
 wasm	test/ir_str_param_cross.al	run/134	#1184
+wasm	test/ir_syscall_call.al	run/134	#1186
 wasm	test/ir_try_agg_payload.al	run/134	#1202
 wasm	test/issue1065_het_eq_declared.al	run/134	#1192
 wasm	test/issue1065_het_eq_undeclared.al	run/134	#1065

@@ -34152,6 +34152,17 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)
 }
+## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
+## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
+## defines the latter's trampoline under that same label and reads its parameters where any callee does
+## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
+## definition stays with `emit_syscall_fn`, so the selector never defines one.
+x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
+    return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  }
+  x86_plain_label(decls, src, d)
+}
 ## IR-40 (#1786): whether the instance of generic declaration `gi` at the written type arguments is
 ## one `emit_program` defines under `emit_generic_label`, so its label is reachable: mono's list holds
 ## it (`add_inst`'s own text equality), its declaration carries no `when` guard that could drop it, and
