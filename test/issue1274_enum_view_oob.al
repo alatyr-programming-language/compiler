@@ -9,8 +9,8 @@ main := fn() -> u64 {
   mut i : usize = 1
   i = i + 1
   match xs[i] {
-    E::A(v) => v,
-    E::B => 9,
+    E::A(v) => v
+    E::B => 9
   }
 }
 ## expect: trap

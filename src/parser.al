@@ -1103,6 +1103,20 @@ pat_int := fn(in out pc : PC) -> i64 {
   return int_at(pc)
 }
 
+## Step over the separator after a `match` arm. The arms are separated by a newline, which the lexer does
+## not emit, or by `;` (Grammar §3.7, Control Flow §5.3). A `,` is not one, after the last arm either
+## (SYN-8): it is refused at the comma, so a line ending in `,` never reads on into the next arm (#1528).
+## A `,` after the whole `match` (`f(match … { … }, y)`) follows its `}` and is never asked about here.
+p_arm_sep := fn(in out pc : PC) -> usize {
+  ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
+  if cur(pc).kind == 9 {
+    zac := reject_here(pc, "selfhost: a `,` is NOT AN ARM SEPARATOR: the arms of a `match` are separated by a newline or `;` (Grammar §3.7, Control Flow §5.3, SYN-8)")
+  }
+  ## kind-literal-ok: as above, `;`
+  if cur(pc).kind == 30 { pc.idx = pc.idx + 1 }
+  return 0
+}
+
 ## Parse ONE `match` pattern alternative (Control Flow §5.2/§5.4) and return a fresh `Arm` whose
 ## `body`/`body_stmts` are placeholders (a dummy `Num(0)` / 0) and `next = 0`. Handles the wildcard
 ## `_` (wild 1), `true`/`false` + integer + char literals (wild 0), a str literal (wild 4), negative
@@ -2155,7 +2169,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
             None => { armh = Option.Some(anew2) }
           }
           armt = Option.Some(anew2)
-          if cur(pc).kind == 30 { pc.idx = pc.idx + 1 }
+          zat := p_arm_sep(pc)
         }
         else {
         ## Parse the arm's pattern (one alternative), collect any OR-pattern `|`-alternatives, then
@@ -2199,14 +2213,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           armt = Option.Some(gq)
           g = gm.next
         }; None => { break } } }
-        ## optional arm separator: `;` (kind 30) OR `,` (kind 9). Only `,` was unhandled — a
-        ## comma-separated EXPRESSION match (`r := match x { 7 => 42, _ => 0 }`, the natural
-        ## int/str-match syntax) left `pc` parked on the `,`, so the next loop iteration parsed
-        ## the comma as a bogus pattern and desynced into unbounded p_factor recursion (a compiler
-        ## stack-overflow CRASH). The `;` path is byte-identical (fixpoint-neutral). The loop still
-        ## exits on `}` (kind 13), so a `,` AFTER the match (a call arg `f(match…{…}, y)`) is left
-        ## for the outer parser.
-        if cur(pc).kind == 30 or cur(pc).kind == 9 { pc.idx = pc.idx + 1 }
+        zas := p_arm_sep(pc)
         }
       }
       pc.idx = pc.idx + 1                 ## '}'
@@ -4106,7 +4113,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
           None => { cmhead = Option.Some(anewcm) }
         }
         cmtail = Option.Some(anewcm)
-        if cur(pc).kind == 30 { pc.idx = pc.idx + 1 }
+        zac := p_arm_sep(pc)
       }
       pc.idx = pc.idx + 1                 ## '}'
       return snode(pc.arena, Stmt.CompMatch(cmscrut, cmhead, Option.None))
@@ -4431,7 +4438,7 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
           None => { armh = Option.Some(anewc) }
         }
         armt = Option.Some(anewc)
-        if cur(pc).kind == 30 { pc.idx = pc.idx + 1 }
+        zat := p_arm_sep(pc)
       }
       else {
       ## Parse the arm's pattern (one alternative) + any OR-pattern `|`-alternatives (§5.4), then the
@@ -4473,7 +4480,7 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
         armt = Option.Some(gq)
         g = gm.next
       }; None => { break } } }
-      if cur(pc).kind == 30 { pc.idx = pc.idx + 1 }   ## optional ';'
+      zas := p_arm_sep(pc)
       }
     }
     pc.idx = pc.idx + 1                 ## '}'

@@ -34,12 +34,12 @@ stmt_first_plus := fn(e : E) -> u64 {
 }
 ## value match bound to an annotated local
 value_read := fn(e : E) -> u64 {
-  r : u64 = match e { B(q) => deref(q).w, Z => 0 }
+  r : u64 = match e { B(q) => deref(q).w; Z => 0 }
   r
 }
 ## tail match
 tail_read := fn(e : E) -> u64 {
-  match e { B(q) => deref(q).w, Z => 0 }
+  match e { B(q) => deref(q).w; Z => 0 }
 }
 ## the field read without spelling the `deref`
 auto_read := fn(e : E) -> u64 {
@@ -53,12 +53,12 @@ multi_read := fn(e : D) -> u64 {
 }
 ## a nested aggregate field
 nested_read := fn(e : EH) -> u64 {
-  r : u64 = match e { B(q) => deref(q).i.b, Z => 0 }
+  r : u64 = match e { B(q) => deref(q).i.b; Z => 0 }
   r
 }
 ## the enum reached through a pointer parameter
 by_ptr_read := fn(e : ptr(E)) -> u64 {
-  match deref(e) { B(q) => deref(q).w, Z => 0 }
+  match deref(e) { B(q) => deref(q).w; Z => 0 }
 }
 ## a write through a `ptr(mut N)` payload
 write_through := fn(e : M) {
@@ -69,7 +69,7 @@ write_multi := fn(e : DM) {
 }
 ## a pointer-to-enum payload matched through `deref`
 enum_pointee := fn(w : W) -> u64 {
-  r : u64 = match w { P(q) => match deref(q) { A(x) => x * 2, Bz => 1 }, Z => 0 }
+  r : u64 = match w { P(q) => match deref(q) { A(x) => x * 2; Bz => 1 }; Z => 0 }
   r
 }
 ## a generic enum's `ptr(T)` payload at `T = N`

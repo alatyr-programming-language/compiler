@@ -48,7 +48,7 @@ main := fn() -> u64 {
   if not (h.e == E.T(4, 5)) { return 11 }
   if not (E.T(4, 5) == h.e) { return 12 }
   if not ((if c { mk(1) } else { E.U }) == E.T(4, 5)) { return 13 }
-  if not ((match c { true => { mk(1) }, false => { E.U } }) == E.T(4, 5)) { return 14 }
+  if not ((match c { true => { mk(1) }; false => { E.U } }) == E.T(4, 5)) { return 14 }
   ## an enum field: equal tags with different payloads, `!=`
   if h.e == E.T(4, 6) { return 15 }
   if E.T(3, 5) == h.e { return 16 }
@@ -84,7 +84,7 @@ main := fn() -> u64 {
   if not (E.T(4, 5) == (if c { mk(1) } else { E.U })) { return 38 }
   if not ((if n { E.U } else { mk(1) }) == E.T(4, 5)) { return 39 }
   if (if n { mk(1) } else { mk(2) }) != E.T(4, 6) { return 40 }
-  if (match n { true => { mk(1) }, false => { E.U } }) != E.U { return 41 }
+  if (match n { true => { mk(1) }; false => { E.U } }) != E.U { return 41 }
   if not ((if c { mp(2) } else { P(x = 0, y = 0) }) == P(x = 3, y = 2)) { return 43 }
   if not ((if c { E.T(4, 5) } else { E.U }) == h.e) { return 44 }
   if not ((if c { mk(1) } else { E.U }) == x) { return 45 }
@@ -92,10 +92,10 @@ main := fn() -> u64 {
   ## the binding and the argument of the same shapes
   y := if c { mk(1) } else { E.U }
   if not (y == E.T(4, 5)) { return 51 }
-  z := match c { true => { mk(2) }, false => { E.U } }
+  z := match c { true => { mk(2) }; false => { E.U } }
   if z == E.T(4, 5) { return 52 }
   if not same(if c { mk(1) } else { E.U }, E.T(4, 5)) { return 53 }
-  if same(match c { true => { mk(2) }, false => { E.U } }, E.T(4, 5)) { return 54 }
+  if same(match c { true => { mk(2) }; false => { E.U } }, E.T(4, 5)) { return 54 }
   42
 }
 ## expect: run 42

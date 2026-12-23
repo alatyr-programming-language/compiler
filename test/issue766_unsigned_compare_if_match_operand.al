@@ -26,7 +26,7 @@ f := fn(x : u64) -> Result(u64, u64) {
 main := fn() -> u64 {
   big : u64 = 9223372036854775808
   e := E.A(9223372036854775808)
-  if not (match e { E::A(x) => x, E::B => 0 } > 1) {
+  if not (match e { E::A(x) => x; E::B => 0 } > 1) {
     return 1
   }
   p : u64 = 3
@@ -47,7 +47,7 @@ main := fn() -> u64 {
   if not (v >= p) {
     return 6
   }
-  if not (match f(big) { Result::Ok(w) => w, Result::Err(r) => 0 } > 1) {
+  if not (match f(big) { Result::Ok(w) => w; Result::Err(r) => 0 } > 1) {
     return 7
   }
   q : u64 = 7

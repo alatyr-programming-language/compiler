@@ -5,6 +5,6 @@ E := enum { A(u64), B(u64) }
 mut G := E.A(1)
 main := fn() -> u64 {
   G = E.B(42)
-  match G { E.A(x) => x, E.B(y) => y }
+  match G { E.A(x) => x; E.B(y) => y }
 }
 ## expect(x86_64): run 42
