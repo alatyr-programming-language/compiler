@@ -6699,14 +6699,22 @@ sema_dec_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : us
   }
   false
 }
+## The bare name `p` of a `deref(p)`, else an empty span.
+expr_deref_var_span := fn(e : ptr(Expr)) -> VSpan {
+  match deref(e) {
+    Expr::Deref(inner) => { expr_var_span(inner) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { VSpan(s = 0, n = 0) }
+  }
+}
 ## Memory §1.2, Types §6.4 — the array type `deref(p)` reads, for a pointer local or parameter `p` whose
 ## written type is `ptr([T; N])` or `ptr(mut [T; N])`. The local record keeps a pointee's NAME only, so
 ## the array spelling is read back from the annotation after the binding's own name. An inferred
 ## `p := ptr(a)`, or any other pointee, has none here and is not judged.
 sema_deref_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> Option(VSpan) {
-  inner := expr_deref_inner(v)
-  if unchecked bitcast(usize, inner) == 0 { return Option(VSpan).None }
-  vs := expr_var_span(inner)
+  vs := expr_deref_var_span(v)
   if vs.n == 0 { return Option(VSpan).None }
   mut at : usize = 0
   for i in 0..nloc {
