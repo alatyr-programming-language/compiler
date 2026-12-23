@@ -244,7 +244,15 @@
 # One corpus program (test/frontend_tables_program_labels.al) timed out in that loaded walk; run alone it
 # emits 21 functions, none legacy. corpus -25 is -28 over the existing programs and +3 for
 # test/ir_enum_sret.al, whose `lmk`, `lwide` and `lrd` hold a float local on purpose.
-src=591
+#
+# #1960 (epic #1992), one-word module cells: the IR builder reads, writes and addresses a `mut` global of a
+# brand built from a literal (`rt::WTab(0)`), and stores to a `mut Option(ptr(T))` global. Measured on
+# omen with this change's own Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 6`, fd 96),
+# stacked on #2192: src 591 -> 553 (unbuilt 566 -> 528; its own `ib_store_folded_global` is one of them,
+# as its neighbours that match an `Option(IbSt)` are), corpus 2047 -> 2046; lib and refused do not move.
+# corpus -1 is -4 over the existing programs and +3 for test/ir_global_word_cells.al: `gv` and `hv` hold a
+# float local on purpose, and `main` is unbuilt.
+src=553
 lib=941
-corpus=2047
+corpus=2046
 refused=321
