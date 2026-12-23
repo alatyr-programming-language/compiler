@@ -258,18 +258,20 @@ collect_struct_table := fn(decls : rt::Vec, src : ptr(u8), in out sv : rt::Vec) 
   }
 }
 
-## Whether the program defines its own `_start` entry (the spec ELF entry — Modules §6.1 unprefixed,
-## manifest `entry` default `_start`). When present, the lower emits it as the exact `_start` symbol
+## Whether the program defines its own `_start` entry (Modules §6.1 unprefixed; the driver's `entry`
+## value for a Target that writes none). When present, the lower emits it as the exact `_start` symbol
 ## and the driver must NOT synthesize its OWN `_start` wrapper (else a duplicate symbol / two entries).
 ## The declaration may be named `_start` or may provide the exact linker name through
 ## `@export("_start")` (Modules §6.3); both are the program's entry and must suppress the wrapper.
+## A declaration whose guard `sema::guard_is_false` folds emits nothing, so it does not count
+## (Comptime §9). A bodyless `@extern` import still counts (#3 residual).
 ## `src/` compiles no `_start` (its `package.al` manifest is excluded), so this is false for the
 ## self-host build → the wrapper is emitted exactly as before → the TOOL-1 fixpoint is unaffected.
 d_has_start := fn(decls : rt::Vec, src : ptr(u8)) -> bool {
   mut i : usize = 0
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if d.kind == 1 and d.name_len != 0 {
+    if d.kind == lower_layout::DECL_KIND_FN and d.name_len != 0 and sema::guard_is_false(d, src) == false {
       if str_at((src + d.name_start), d.name_len) == "_start" { return true }
       ex := d_export_name(src, d.name_start, d.name_len)
       if ex.n != 0 and str_at((src + ex.s), ex.n) == "_start" { return true }
@@ -277,6 +279,89 @@ d_has_start := fn(decls : rt::Vec, src : ptr(u8)) -> bool {
     i += 1
   }
   false
+}
+
+## The active `main` of the module span `[ms, ms+ml)`: its index in `decls`, or the declaration count when
+## there is none. A false-guarded declaration is absent (Comptime §9) and a `@test`'s name span is its
+## description, never a path. `callable` asks for a function with a body; without it a value, syscall, or
+## bodyless import named `main` also answers: an invalid entry form keeps its existing entry/ABI or
+## linker result, it is not evidence that the path names nothing. `export_ok` also admits an exact
+## `@export("main")` on a differently named declaration.
+d_module_main_index := fn(decls : rt::Vec, src : ptr(u8), ms : usize, ml : usize, export_ok : bool, callable : bool) -> usize {
+  cnt := rt::vec_len(decls)
+  mut i : usize = 0
+  while i < cnt {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.name_len != 0 and d.kind != lower_layout::DECL_KIND_TEST and d_mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) and sema::guard_is_false(d, src) == false {
+      mut is_main := str_at((src + d.name_start), d.name_len) == "main"
+      if export_ok and is_main == false {
+        ex := d_export_name(src, d.name_start, d.name_len)
+        if ex.n != 0 and str_at((src + ex.s), ex.n) == "main" { is_main = true }
+      }
+      if is_main and callable {
+        if d.kind != lower_layout::DECL_KIND_FN or d.is_fn == false { is_main = false }
+        else if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { is_main = false }
+      }
+      if is_main { return i }
+    }
+    i += 1
+  }
+  cnt
+}
+
+## One pass of `d_entry_module_index` over the candidate modules, in its order.
+d_entry_module_pass := fn(decls : rt::Vec, src : ptr(u8), n : usize, root_k : usize, mod_start : rt::Vec, mod_len : rt::Vec, backend : str, callable : bool) -> usize {
+  cnt := rt::vec_len(decls)
+  any_export := backend == "gas"
+  root_export := any_export or backend == "x86_64"
+  if backend == "x86_64" {
+    mut named := n
+    mut i : usize = 0
+    while i < n {
+      ms := rt::vec_get(mod_start, i)
+      ml := rt::vec_get(mod_len, i)
+      if str_at((src + ms), ml) == "main" and d_module_main_index(decls, src, ms, ml, root_export and i == root_k, callable) < cnt { named = i }
+      i += 1
+    }
+    if named < n { return named }
+  }
+  last := n - 1
+  last_export := any_export or (root_export and last == root_k)
+  if d_module_main_index(decls, src, rt::vec_get(mod_start, last), rt::vec_get(mod_len, last), last_export, callable) < cnt { return last }
+  if root_k < n and d_module_main_index(decls, src, rt::vec_get(mod_start, root_k), rt::vec_get(mod_len, root_k), root_export, callable) < cnt { return root_k }
+  n
+}
+
+## The module whose `main` the default entry calls, or `n` when no module supplies one. This is the ONE
+## selection rule: the missing-entry check and the x86 wrapper both use it. Candidates, in order: on
+## x86_64 a module named `main`; then the last module; then the package root. A callable `main` in any
+## candidate comes before an invalid form in an earlier one. `backend` says where `@export("main")`
+## defines the label the entry calls: "x86_64" calls `<module>__main`, so only in the unprefixed root
+## module; "gas" (aarch64, riscv64) aliases the exported label anywhere; "wat" calls `$main`, a name an
+## export does not define.
+d_entry_module_index := fn(decls : rt::Vec, src : ptr(u8), n : usize, root_k : usize, mod_start : rt::Vec, mod_len : rt::Vec, backend : str) -> usize {
+  if n == 0 { return n }
+  k := d_entry_module_pass(decls, src, n, root_k, mod_start, mod_len, backend, true)
+  if k < n { return k }
+  d_entry_module_pass(decls, src, n, root_k, mod_start, mod_len, backend, false)
+}
+
+## The pinned spec's default path is root-module `main`; the driver's established compatibility
+## wrapper also accepts the selected module's `main` and a source `_start`. The entry is missing only
+## when no active declaration satisfies either convention; `entry_k` is `d_entry_module_index`'s answer.
+d_default_entry_missing := fn(decls : rt::Vec, src : ptr(u8), entry_k : usize, n : usize) -> bool {
+  if entry_k < n { return false }
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.name_len != 0 and d.kind != lower_layout::DECL_KIND_TEST and sema::guard_is_false(d, src) == false {
+      if str_at((src + d.name_start), d.name_len) == "_start" { return false }
+      ex := d_export_name(src, d.name_start, d.name_len)
+      if ex.n != 0 and str_at((src + ex.s), ex.n) == "_start" { return false }
+    }
+    i += 1
+  }
+  true
 }
 
 DSpan := struct { s : usize, n : usize }
@@ -4694,17 +4779,17 @@ d_entry_result_kind := fn(src : ptr(u8), d : Decl) -> i64 {
 ## when the body has none. The default `_start` wrapper calls the `main` of the module span `[ms, ms+ml)`;
 ## answer whether that declaration declares a result (`ret_tl`, the span `d_entry_result_kind` reads
 ## first), so a no-result `main` exits 0 instead of with
-## whatever its body left in `%rax` (#1983). A `main` this cannot find keeps the result-passing wrapper.
+## whatever its body left in `%rax` (#1983). The declaration is the one `d_entry_module_index` selected
+## the module for: an inactive `when` alternative never answers. A `main` this cannot find, or one that
+## is not a function, keeps the result-passing wrapper.
 d_default_main_has_result := fn(decls : rt::Vec, src : ptr(u8), ms : usize, ml : usize) -> bool {
-  mut i : usize = 0
-  while i < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if d.is_fn and d.mod_start == ms and d.mod_len == ml and str_at((src + d.name_start), d.name_len) == "main" {
-      return d.ret_tl != 0
-    }
-    i += 1
-  }
-  true
+  root_export := lower::is_root_mod(ms, ml)
+  mut i := d_module_main_index(decls, src, ms, ml, root_export, true)
+  if i >= rt::vec_len(decls) { i = d_module_main_index(decls, src, ms, ml, root_export, false) }
+  if i >= rt::vec_len(decls) { return true }
+  d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+  if d.is_fn == false { return true }
+  d.ret_tl != 0
 }
 
 ## A wrapped entry with no exact `@export` surrenders its §6.1 spelling to the generated wrapper and is
@@ -4770,37 +4855,113 @@ d_package_entry_symbol := fn(decls : rt::Vec, src : ptr(u8), entry : str, pv : r
   str_at(0, 0)
 }
 
-## Locate the manifest's `entry` field without trusting arbitrary text in comments or string values.
-## The returned offset is global in the driver's concatenated source buffer and is shifted by one
-## byte so the existing located-reject renderer also locates a field beginning at file offset zero.
-d_manifest_entry_span := fn(src : ptr(u8), off : usize, len : usize) -> DSpan {
-  mut i : usize = 0
+## The name of the Target the CLI selected (`--target`, else the manifest's first), published before the
+## compile. A zero length means that Target is unnamed, so it is the first record of the manifest.
+mut D_SELECTED_TARGET_P : usize = 0
+mut D_SELECTED_TARGET_N : usize = 0
+
+pub set_selected_target := fn(p : usize, n : usize) -> i64 {
+  D_SELECTED_TARGET_P = p
+  D_SELECTED_TARGET_N = n
+  0
+}
+
+## Whether the compiled program owes a default entry declaration, published by the CLI before the
+## compile. The `entry` argument alone does not say it on the package surfaces that ignore the Target's.
+mut D_OWES_DEFAULT_ENTRY : bool = true
+
+pub set_owes_default_entry := fn(owes : bool) -> i64 {
+  D_OWES_DEFAULT_ENTRY = owes
+  0
+}
+
+## The offset just past the string literal that opens at `at` in the manifest region.
+d_manifest_string_end := fn(src : ptr(u8), off : usize, len : usize, at : usize) -> usize {
+  mut i := at + 1
   while i < len {
     c := str_at((src + off + i), 1)
-    if c == "#" {
-      while i < len and str_at((src + off + i), 1) != "\n" { i += 1 }
-    } else if c == "\"" {
+    if c == "\"" { return i + 1 }
+    if c == "\\" { i += 1 }
+    i += 1
+  }
+  len
+}
+
+## Locate the `entry` field of the SELECTED Target (Manifest §3.2: the span is this target's
+## `entry = …`), without trusting arbitrary text in comments, strings or another Target.
+## The returned offset is global in the driver's concatenated source buffer and is shifted by one
+## byte so the existing located-reject renderer also locates a field beginning at file offset zero.
+## `n == 5` names a written field; `n == 1` means the selected Target writes none.
+d_manifest_entry_span := fn(src : ptr(u8), off : usize, len : usize) -> DSpan {
+  m := str_at((src + off), len)
+  mut depth : usize = 0
+  mut target_depth : usize = 0   ## bracket depth of the open `Target(` record's fields; 0 = outside one
+  mut selected := false
+  mut entry_at : Option(usize) = Option(usize).None   ## this record's `entry` field
+  mut i := d_manifest_skip(m, 0)
+  while i < len {
+    c := str_at((src + off + i), 1)
+    if c == "\"" {
+      i = d_manifest_string_end(src, off, len, i)
+    } else if c == "(" or c == "[" {
+      depth += 1
       i += 1
-      while i < len {
-        if str_at((src + off + i), 1) == "\\" and i + 1 < len { i += 2 }
-        else if str_at((src + off + i), 1) == "\"" { i += 1; break }
-        else { i += 1 }
+    } else if c == ")" or c == "]" {
+      if target_depth != 0 and depth == target_depth {
+        if selected {
+          match entry_at { Some(e) => { return DSpan(s = off + e + 1, n = 5) }; None => { return DSpan(s = off + 1, n = 1) } }
+        }
+        target_depth = 0
       }
-    } else {
-      mut word := i + 5 <= len and str_at((src + off + i), 5) == "entry"
-      if word and i > 0 and d_manifest_ident(str_at((src + off + i - 1), 1)) { word = false }
-      if word and i + 5 < len and d_manifest_ident(str_at((src + off + i + 5), 1)) { word = false }
-      if word {
-        mut p := i + 5
-        while p < len and d_manifest_ws(str_at((src + off + p), 1)) { p += 1 }
-        if p < len and str_at((src + off + p), 1) == "=" {
-          return DSpan(s = off + i + 1, n = 5)
+      if depth > 0 { depth -= 1 }
+      i += 1
+    } else if d_manifest_ident(c) {
+      mut e := i + 1
+      while e < len and d_manifest_ident(str_at((src + off + e), 1)) { e += 1 }
+      word := str_at((src + off + i), e - i)
+      v := d_manifest_skip(m, e)
+      mut next := ""
+      if v < len { next = str_at((src + off + v), 1) }
+      if target_depth == 0 and word == "Target" and next == "(" {
+        target_depth = depth + 1
+        selected = D_SELECTED_TARGET_N == 0
+        entry_at = Option(usize).None
+      } else if target_depth != 0 and depth == target_depth and next == "=" {
+        if word == "entry" { entry_at = Option(usize).Some(i) }
+        if word == "name" and D_SELECTED_TARGET_N != 0 {
+          q := d_manifest_skip(m, v + 1)
+          if q + D_SELECTED_TARGET_N + 2 <= len and str_at((src + off + q), 1) == "\"" {
+            z := d_manifest_string_end(src, off, len, q)
+            if z == q + D_SELECTED_TARGET_N + 2 {
+              selected = str_at((src + off + q + 1), D_SELECTED_TARGET_N) == str_at(D_SELECTED_TARGET_P, D_SELECTED_TARGET_N)
+            }
+          }
         }
       }
+      i = e
+    } else {
       i += 1
     }
+    i = d_manifest_skip(m, i)
   }
   DSpan(s = off + 1, n = 1)
+}
+
+## Publish the file table and reject a missing default entry at the spec's location: the selected
+## Target's `entry` field when it writes one, otherwise the root source file's first byte. The
+## caller has already established that no declaration satisfies either entry convention.
+d_default_entry_reject := fn(src : ptr(u8), root_k : usize, n : usize, src_off : ptr(rt::Vec), src_len : ptr(rt::Vec), name_start : ptr(rt::Vec), name_len : ptr(rt::Vec), manifest_off : usize, manifest_len : usize, manifest_present : bool, a : rt::Arena) {
+  if n == 0 { return }
+  mut entry_root := root_k
+  if entry_root >= n { entry_root = n - 1 }
+  mut off := rt::vec_get(deref(src_off), entry_root)
+  if manifest_present {
+    entry_span := d_manifest_entry_span(src, manifest_off, manifest_len)
+    if entry_span.n == 5 { off = entry_span.s }
+  }
+  ## unchecked-ok: the file-table API carries live vector addresses as usize; the compile arena owns these vectors.
+  zdiag_entry := lower::set_codegen_files(unchecked bitcast(usize, name_start), unchecked bitcast(usize, name_len), unchecked bitcast(usize, src_off), unchecked bitcast(usize, src_len), n)
+  lower::ctfold::codegen_reject(src, off, rt::vec_get(deref(name_start), entry_root), rt::vec_get(deref(name_len), entry_root), "package entry does not resolve to a declaration", Option(usize).Some(entry_root), a)
 }
 
 ## Publish the package-owned module names to sema so the anonymous root's private declarations stop at
@@ -6221,6 +6382,17 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## §8 `@repr(T)` representability: reject a non-integer / too-narrow enum tag type (spec Types §8)
   ## fail-loud before emission. No `@repr` in the corpus → never fires for the self-host build.
   lower::validate_repr(ptr(decls), base)
+  ## Tooling §4 / Manifest §3.2 — the synthesized default `main` entry is a declaration path too.
+  ## Resolve it after the existing semantic/codegen checks but before any backend emission. Custom
+  ## entries, libraries/objects, and test runners keep their own entry contracts. The root fallback
+  ## covers a lone bare file, whose root rule is still bounded to multi-file lists; the published file
+  ## table lets the shared Codegen renderer locate even a root source at buffer offset zero.
+  if D_OWES_DEFAULT_ENTRY and not test_mode and not library_mode and entry == "_start" {
+    entry_mod := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, "x86_64")
+    if d_default_entry_missing(decls, base, entry_mod, n) {
+      d_default_entry_reject(base, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), manifest_off, manifest_len, MANIFEST_HAS, tar)
+    }
+  }
   ## TOOL-7 — the artifact `alatyr test` builds is a SEPARATE artifact whose entry point is the RUNNER's,
   ## so the package's own entry is NOT linked into it: drop every declaration that emits the entry symbol
   ## (`entry` here = the manifest `Target.entry`, default `_start` — the same notion the build path links
@@ -6456,15 +6628,12 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
       strbuf::push_str(gas, ":\n  call ")
       mut main_has_result := true
       if n > 0 {
-        mut es := rt::vec_get(mod_start, n - 1)
-        mut el := rt::vec_get(mod_len, n - 1)
-        mut mi : usize = 0
-        while mi < n {
-          ms := rt::vec_get(mod_start, mi)
-          ml := rt::vec_get(mod_len, mi)
-          if str_at(base + ms, ml) == "main" { es = ms; el = ml }
-          mi += 1
-        }
+        ## The check above accepted this program under the same selection. No module answers only when an
+        ## invalid `_start` form was accepted as present; that program keeps the last-module call.
+        mut wrap_k := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, "x86_64")
+        if wrap_k >= n { wrap_k = n - 1 }
+        es := rt::vec_get(mod_start, wrap_k)
+        el := rt::vec_get(mod_len, wrap_k)
         ## Modules §6.1 / Manifest §6 — when the entry module is the ANONYMOUS package root (a
         ## single-file package, `main` declared in `package.al`), its `main` is a ROOT-LEVEL
         ## declaration and emits UNPREFIXED. The wrapper must then call `main`, not the
@@ -7677,6 +7846,17 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## and an alternative the target drops was still built and still tied with its partner (#1577).
   if backend == 0 { lower_layout::apply_when_guards(ptr(decls), base, wat::wat_target_arch()) }
   if backend == 1 or backend == 2 or backend == 3 { lower_layout::apply_when_guards(ptr(decls), base, lower::ctfold::target_arch_name()) }
+  ## The three emit-to-stdout verbs use this same front end. Check only their ordinary executable
+  ## emission: a package twin is not checked here (#3 residual: its missing entry still reaches the
+  ## linker), cross-tests and raw module lists have runner/raw inspection contracts, and backend 3 is IR inspection rather than code emission.
+  if D_RAW_PATHS == 0 and D_PKG_ENTRY == 0 and D_TEST_MODE == 0 and D_IR_ALL == 0 and backend != 3 {
+    mut entry_backend := "gas"
+    if backend == 0 { entry_backend = "wat" }
+    entry_mod := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, entry_backend)
+    if d_default_entry_missing(decls, base, entry_mod, n) {
+      d_default_entry_reject(base, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), 0, 0, false, tar)
+    }
+  }
   ## Resolve `mod::fn` / `alias::fn` callees to the target decl's BARE name and prune the injected
   ## `lib/` closure to what the program reaches — without this the module-unaware backends cannot use
   ## any of the decls this front end just supplied. A single-module compile (nothing injected) skips

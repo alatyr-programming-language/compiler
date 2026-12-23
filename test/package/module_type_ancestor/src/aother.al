@@ -7,3 +7,4 @@ E := enum { Hit(u64), Miss, Big(u64, u64, u64) }
 Handle := Box
 never_ok_a := fn(v : u64) -> bool { return v == 0 }
 Nz := @require(never_ok_a) u64
+## expect: reject

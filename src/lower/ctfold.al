@@ -822,28 +822,61 @@ pub lower_show_src_line := fn(src : ptr(u8), off0 : usize) {
 ## the owning module name exactly like its semantic/config renderers. A plain in-memory compile has
 ## no table and therefore treats offset zero as the beginning of its one source file. This helper
 ## allocates only in the failing path; successful compiler output is unchanged.
-codegen_reject := fn(src : ptr(u8), off : usize, mod_s : usize, mod_l : usize, message : str, a : rt::Arena) {
+pub codegen_reject := fn(src : ptr(u8), off : usize, mod_s : usize, mod_l : usize, message : str, file : Option(usize), a : rt::Arena) {
   base := unchecked bitcast(usize, src)
   mut fbase := 0
   mut file_s := mod_s
   mut file_l := mod_l
   mut found := false
+  ## The missing-entry diagnostic supplies the real file index explicitly: several zero-length
+  ## files can share the buffer's end offset. Ordinary diagnostics instead prefer a non-empty file
+  ## containing the offset, and use an empty file only at its exact start when no such file exists.
+  mut explicit_file := false
   if CODEGEN_FILE_N != 0 and CODEGEN_FILE_SO_P != 0 {
     sov := unchecked bitcast(ptr(rt::Vec), CODEGEN_FILE_SO_P)
     slv := unchecked bitcast(ptr(rt::Vec), CODEGEN_FILE_SL_P)
     nsv := unchecked bitcast(ptr(rt::Vec), CODEGEN_FILE_NS_P)
     nlv := unchecked bitcast(ptr(rt::Vec), CODEGEN_FILE_NL_P)
-    mut i : usize = 0
-    while i < CODEGEN_FILE_N {
-      fo := rt::vec_get(deref(sov), i)
-      fl := rt::vec_get(deref(slv), i)
-      if off >= fo and off < fo + fl {
-        fbase = fo
-        file_s = rt::vec_get(deref(nsv), i)
-        file_l = rt::vec_get(deref(nlv), i)
+    match file {
+      Some(file_k) => {
+        if file_k < CODEGEN_FILE_N {
+          fbase = rt::vec_get(deref(sov), file_k)
+          file_s = rt::vec_get(deref(nsv), file_k)
+          file_l = rt::vec_get(deref(nlv), file_k)
+          found = true
+          explicit_file = true
+        }
+      }
+      None => {}
+    }
+    if explicit_file == false {
+      mut nonempty_found := false
+      mut empty_found := false
+      mut empty_k : usize = 0
+      mut i : usize = 0
+      while i < CODEGEN_FILE_N {
+        fo := rt::vec_get(deref(sov), i)
+        fl := rt::vec_get(deref(slv), i)
+        if fl != 0 and off >= fo and off < fo + fl {
+          fbase = fo
+          file_s = rt::vec_get(deref(nsv), i)
+          file_l = rt::vec_get(deref(nlv), i)
+          found = true
+          nonempty_found = true
+        } else if fl == 0 and off == fo and empty_found == false {
+          empty_found = true
+          empty_k = i
+        }
+        i += 1
+      }
+      ## A synthesized offset is not a real empty-file location. A non-empty containing file still
+      ## wins; only the zero-length exact match is declined here.
+      if nonempty_found == false and empty_found == true and ast::span_is_synthetic(off) == false {
+        fbase = rt::vec_get(deref(sov), empty_k)
+        file_s = rt::vec_get(deref(nsv), empty_k)
+        file_l = rt::vec_get(deref(nlv), empty_k)
         found = true
       }
-      i += 1
     }
   }
   ## If no table was published, the source is the whole input. If a table was published but the
@@ -857,7 +890,7 @@ codegen_reject := fn(src : ptr(u8), off : usize, mod_s : usize, mod_l : usize, m
   ## byte for the whole distance, and with NO file table published the `line = 0` branch above does not
   ## even fire. Say the construct instead.
   synth := ast::span_is_synthetic(off)
-  if synth { line = 0 }
+  if synth and explicit_file == false { line = 0 }
   if line != 0 {
     srcv := str_at(base, off)
     mut p := line_base
@@ -942,7 +975,7 @@ ct_bound_lit_off := fn(e : ptr(Expr)) -> usize {
 ## source span is rendered by the shared `codegen_reject` helper instead of echoing its whole line.
 pub comptime_reject_cond := fn(cond : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) {
   off := comptime_cond_src_off(cond)
-  codegen_reject(cx.src, off, cx.mod_s, cx.mod_l, "`comptime if` — cannot fold this comptime condition. The lower folds target machine projections, verify.checked, build.<flag>, a module const, an integer comparison, size(T), typeinfo(T).fields/variants.len, a type equality, a `match typeinfo(T)` kind test, resolves(…)/compiles(…), and and/or/not over those. Rejected rather than silently emitting NEITHER branch.", a)
+  codegen_reject(cx.src, off, cx.mod_s, cx.mod_l, "`comptime if` — cannot fold this comptime condition. The lower folds target machine projections, verify.checked, build.<flag>, a module const, an integer comparison, size(T), typeinfo(T).fields/variants.len, a type equality, a `match typeinfo(T)` kind test, resolves(…)/compiles(…), and and/or/not over those. Rejected rather than silently emitting NEITHER branch.", Option(usize).None, a)
 }
 ## Fold a `comptime if` condition at compile time: 1 = true (emit the then-branch), 0 = false (emit
 ## the else-branch), -1 = cannot fold — which the CALLER turns into a LOCATED REJECT
@@ -1366,7 +1399,7 @@ pub comptime_range_bound := fn(e : ptr(Expr), cx : ptr(LCtx)) -> i64 {
   match comptime_range_bound_at(e, cx, 0, true) {
     Some(v) => { v }
     None => {
-      codegen_reject(cx.src, ct_bound_site_off(e), cx.mod_s, cx.mod_l, "`comptime for` — this range bound is not comptime-known. A bound is an integer literal, a module const, `unchecked e`, typeinfo(T).n/.len, a comptime parameter, or + - * / % over those (Comptime §9.1). Rejected rather than unrolling over a bound of 0.", deref(cx.mar))
+      codegen_reject(cx.src, ct_bound_site_off(e), cx.mod_s, cx.mod_l, "`comptime for` — this range bound is not comptime-known. A bound is an integer literal, a module const, `unchecked e`, typeinfo(T).n/.len, a comptime parameter, or + - * / % over those (Comptime §9.1). Rejected rather than unrolling over a bound of 0.", Option(usize).None, deref(cx.mar))
       0
     }
   }
@@ -1378,7 +1411,7 @@ pub comptime_range_bound := fn(e : ptr(Expr), cx : ptr(LCtx)) -> i64 {
 pub comptime_range_count := fn(lo : ptr(Expr), hi : ptr(Expr), lo_v : i64, hi_v : i64, cx : ptr(LCtx)) -> u64 {
   n := ct_range_count(lo_v, hi_v, ct_range_w(lo, hi))
   if n > CT_UNROLL_BUDGET {
-    codegen_reject(cx.src, ct_bound_site_off(hi), cx.mod_s, cx.mod_l, "`comptime for` — this range unrolls more than 100000 iterations: budget exhausted. Comptime §2.2: an evaluation that exceeds the step budget is a compile-time failure, never a silent partial result.", deref(cx.mar))
+    codegen_reject(cx.src, ct_bound_site_off(hi), cx.mod_s, cx.mod_l, "`comptime for` — this range unrolls more than 100000 iterations: budget exhausted. Comptime §2.2: an evaluation that exceeds the step budget is a compile-time failure, never a silent partial result.", Option(usize).None, deref(cx.mar))
   }
   n
 }
@@ -1436,18 +1469,18 @@ ct_bound_guarded := fn(e : ptr(Expr), rr : ptr(Expr), cx : ptr(LCtx), op : u8, l
       ## Located at the divisor, the operand the guard is about; the whole bound if it has no span.
       mut dzoff := ct_bound_site_off(rr)
       if dzoff == 0 { dzoff = ct_bound_site_off(e) }
-      codegen_reject(cx.src, dzoff, cx.mod_s, cx.mod_l, "`comptime for` — this range bound divides by zero. Comptime §2.6: a guard that fails during comptime evaluation is a compile-time diagnostic, under `unchecked` too.", deref(cx.mar))
+      codegen_reject(cx.src, dzoff, cx.mod_s, cx.mod_l, "`comptime for` — this range bound divides by zero. Comptime §2.6: a guard that fails during comptime evaluation is a compile-time diagnostic, under `unchecked` too.", Option(usize).None, deref(cx.mar))
       Option(i64).Some(0)
     }
     RgOverflow => {
-      codegen_reject(cx.src, ct_bound_site_off(e), cx.mod_s, cx.mod_l, "`comptime for` — this range bound overflows its type. Comptime §2.6: a checked operation that fails during comptime evaluation is a compile-time diagnostic, never a wrapped bound; write `unchecked (…)` for the wrap.", deref(cx.mar))
+      codegen_reject(cx.src, ct_bound_site_off(e), cx.mod_s, cx.mod_l, "`comptime for` — this range bound overflows its type. Comptime §2.6: a checked operation that fails during comptime evaluation is a compile-time diagnostic, never a wrapped bound; write `unchecked (…)` for the wrap.", Option(usize).None, deref(cx.mar))
       Option(i64).Some(0)
     }
     RgDivOverflow => {
       ## Located at the divisor, as the zero-divisor reject is: `-1` is the operand the guard is about.
       mut doff := ct_bound_site_off(rr)
       if doff == 0 { doff = ct_bound_site_off(e) }
-      codegen_reject(cx.src, doff, cx.mod_s, cx.mod_l, "`comptime for` — this range bound divides the minimum value of its type by -1. Comptime §2.6: `MIN / -1`, and `MIN % -1` under `unchecked`, stay a diagnostic at comptime even inside `unchecked`, because the evaluator has no hardware behaviour to reproduce and I11 forbids inventing one; a checked `MIN % -1` yields 0 (§6.1) and is not refused.", deref(cx.mar))
+      codegen_reject(cx.src, doff, cx.mod_s, cx.mod_l, "`comptime for` — this range bound divides the minimum value of its type by -1. Comptime §2.6: `MIN / -1`, and `MIN % -1` under `unchecked`, stay a diagnostic at comptime even inside `unchecked`, because the evaluator has no hardware behaviour to reproduce and I11 forbids inventing one; a checked `MIN % -1` yields 0 (§6.1) and is not refused.", Option(usize).None, deref(cx.mar))
       Option(i64).Some(0)
     }
   }

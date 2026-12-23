@@ -3,3 +3,4 @@
 @export("tool13_outside_default_probe") outside := fn() -> u64 {
   return 7
 }
+## expect: reject

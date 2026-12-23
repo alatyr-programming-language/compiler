@@ -7,3 +7,4 @@ Handle := Box                                   ## a type ALIAS to the struct ab
 Cell := fn(T : type) -> type { return struct { v : T, tail : u64 } }
 always_ok := fn(v : u64) -> bool { return v != 0 }
 Nz := @require(always_ok) u64                   ## the @require CONTRACT: which predicate runs
+## expect: reject

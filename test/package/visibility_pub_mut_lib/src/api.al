@@ -8,3 +8,4 @@
 pub mut COUNT : u64 = 7
 mut PRIVATE_COUNT : u64 = 1
 pub bump := fn() -> u64 { COUNT = COUNT + PRIVATE_COUNT ; COUNT }
+## expect: reject

@@ -2895,6 +2895,20 @@ cli_twin_target_model := fn(arch : str, keep_manifest : bool) -> i64 {
   driver::set_target_model(CLI_TARGET_ARCH, CLI_TARGET_OS, CLI_TARGET_ENV, CLI_TARGET_CONTAINER, CLI_TARGET_STARTUP, CLI_TARGET_SUBSYSTEM)
 }
 
+## CG-14 / TOOL-27 — a directly driven non-ISA backend has no Machine variant. Its projections
+## match no enum variant (including `Os.none`/`Env.none`), rather than inheriting the host's Linux
+## projections. The scalar codes are just outside each enum's v1 range; the shared target fold
+## compares them without indexing an enum table and therefore folds every equality false.
+cli_non_isa_target_model := fn() -> i64 {
+  CLI_TARGET_ARCH = 6
+  CLI_TARGET_OS = 6
+  CLI_TARGET_ENV = 6
+  CLI_TARGET_CONTAINER = 4
+  CLI_TARGET_STARTUP = 2
+  CLI_TARGET_SUBSYSTEM = 3
+  driver::set_target_model(CLI_TARGET_ARCH, CLI_TARGET_OS, CLI_TARGET_ENV, CLI_TARGET_CONTAINER, CLI_TARGET_STARTUP, CLI_TARGET_SUBSYSTEM)
+}
+
 ## Canonical text for the four target projections used by TOOL-20's fixed meta records. Defaults are
 ## the host-shaped target currently implemented by this compiler; an unknown explicit token remains
 ## `invalid` so plan can fail closed instead of describing a target it did not resolve.
@@ -5852,6 +5866,9 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## length in the lean lower (the path would arrive 0-len → read_file_into faults).
     if n < 3 { return 40 }
     wpath := arg_at(cmd, fi)
+    ## WAT has no Machine variant: publish its no-variant projections before the semantic
+    ## pre-pass and the entry-existence check (CG-14 / TOOL-27).
+    wtm := cli_non_isa_target_model()
     ## TYPE-CHECK BEFORE EMITTING (I11 correct-or-trap). Without this the three emit-to-stdout
     ## surfaces handed the user code for a program the compiler already knows is ill-typed: the
     ## `-o` build path rejects it with a located `alatyr: check: …` and exit 1, while these three
@@ -6253,6 +6270,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   ## A package command's root module comes from the manifest, so the bare-list root must be cleared:
   ## the CLI can serve more than one command in a process and a stale span would rename a module.
   if is_pkg { brz := driver::set_bare_root_file(0, 0) }
+  ## Which Target's `entry` a located entry diagnostic names (Manifest §3.2).
+  stz := driver::set_selected_target(CLI_SELECTED_TARGET_P, CLI_SELECTED_TARGET_N)
   mrp := unchecked bitcast(usize, module_root.ptr)
   mrs := driver::set_module_root(mrp, module_root.len)
   ## spec#192 — a scanned file or directory whose stem is not an identifier makes the package
@@ -6326,6 +6345,15 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if mode == 3 { return driver::check_files(paths, a, lim_ceiling) }
   }
   if is_pkg and mode == 6 { entry_sym = manifest_entry(a, pkg_arg) }
+  ## The GAS dump (0) and `-o` (1) of a package compile the default executable shape whatever its Target
+  ## says. A Target with its own `entry`, or of a kind other than executable, does not owe a default one.
+  mut owes_default_entry := true
+  if is_pkg and (mode == 0 or mode == 1) {
+    dump_kind := manifest_target_kind(a, pkg_arg)
+    dump_entry := manifest_entry(a, pkg_arg)
+    owes_default_entry = dump_kind == "executable" and dump_entry == "_start"
+  }
+  odz := driver::set_owes_default_entry(owes_default_entry)
   if mode == 12 {
     mut root_plan_file := ""
     if not is_pkg { root_plan_file = cli_first_input(cmd, fi, path_n) }

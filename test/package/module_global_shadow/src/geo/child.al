@@ -4,3 +4,4 @@ mut G : u64 = 41
 pub run := fn() -> u64 {
   return G + geo::G
 }
+## expect: reject

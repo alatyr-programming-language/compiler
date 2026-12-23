@@ -19,3 +19,4 @@ pub tag_code := fn(t : Tag) -> u64 {
   }
 }
 pub take_priv := fn(p : Priv) -> u64 { p.v }
+## expect: reject

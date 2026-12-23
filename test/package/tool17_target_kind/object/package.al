@@ -11,3 +11,4 @@ app := Package(
     output = "tool17-kind-object.o",
   )],
 )
+## expect: reject
