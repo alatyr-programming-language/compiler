@@ -1929,6 +1929,68 @@ EOF
   run_a64_ir ir_a64_export_entry 42
 }
 
+## #2210: the rest of a C variadic, run on Linux and read in the macOS text, where it goes in its own stack
+## slots and the named arguments in registers. Held here and not in test/, as `ir_a64_call_c_held_test`.
+ir_a64_c_variadic_held_test() {
+  local d="$T/ir_a64_c_variadic_held_test" rc
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL ir_a64_c_variadic: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+## #2210 — the rest of a C variadic (`args : ...`, Functions §7.3) in `call_c`. The callees are this program's
+## own `@export`s with every parameter named: on Linux a variadic call passes the rest in the same registers.
+## On `mac` the rest goes on the stack (ABI appendix §4.4), which the test reads in the text.
+app := Package(
+    version = "0.1.0",
+    source_dir = "src",
+    target_dir = "target",
+    targets = [
+      Target(name = "host", arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "issue2210_c_variadic"),
+      Target(name = "linux", machine = Machine.Linux(Arch.x86_64), entry = "_start", output = "issue2210_c_variadic"),
+      Target(name = "mac", machine = Machine.Macos(Arch.aarch64), entry = "_start", output = "issue2210_c_variadic")
+    ]
+)
+
+_start := fn() {
+  r := main::main()
+  exit(r)
+}
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+@export("cv_sum") def_sum := fn(n : i64, a : i64, b : i64, c : i64) -> i64 { n * 1000 + a * 100 + b * 10 + c }
+@export("cv_open") def_open := fn(path : ptr(mut u64), flags : i32, mode : u32) -> i32 {
+  if deref(path) != 7 { return -1 }
+  flags + i32(mode)
+}
+@export("cv_none") def_none := fn(a : u64) -> u64 { a + 1 }
+
+sum := @extern("cv_sum") @abi(c) fn(n : i64, args : ...) -> i64
+c_open := @extern("cv_open") @abi(c) fn(path : ptr(mut u64), flags : i32, args : ...) -> i32
+none := @extern("cv_none") @abi(c) fn(a : u64, args : ...) -> u64
+
+pub main := fn() -> u64 {
+  small : i8 = -2
+  yes := true
+  if unchecked sum(3, 1, small, i64(4)) != 3084 { return 1 }
+  if unchecked sum(0, yes, 2, 3) != 123 { return 2 }
+  mut path : u64 = 7
+  mode : u32 = 420
+  if unchecked c_open(ptr(mut path), 577, mode) != 997 { return 3 }
+  if unchecked none(4) != 5 { return 4 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir package 42
+  "$CC" aarch64-ir "$d/package.al" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?
+  # `c_open`: one argument of the rest, so 16 bytes, the mode in the first slot, and x2 not loaded.
+  grep -B7 -x '  bl _cv_open' "$d/mac.s" > "$d/open.s"
+  if [ "$rc" = 0 ] && grep -qx '  sub sp, sp, #16' "$d/open.s" && grep -qx '  str x9, \[sp, #0\]' "$d/open.s" \
+    && grep -q '^  ldr x1, ' "$d/open.s" && ! grep -q '^  ldr x2, ' "$d/open.s" \
+    && grep -A1 -x '  bl _cv_open' "$d/mac.s" | grep -qx '  add sp, sp, #16'; then
+    echo "ok   a64_macho_variadic: the rest is on the stack"
+  else echo "FAIL a64_macho_variadic: rc=$rc"; sed 's/^/     /' "$d/mac.err" "$d/open.s" | head -12; fail=1; fi
+}
+
 ## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
 ## declare a generic `pick` that answers a different argument. Held here and not in test/: the aarch64,
 ## riscv64 and wat verbs take the root's `pick` for `m`'s and answer 2 (#41), a wrong value the
@@ -21324,6 +21386,9 @@ check_a64_ir_refusal callc_export_struct 'C cannot call its `@export` by the con
 check_a64_ir_refusal callc_export_big_ret 'C cannot call its `@export` by the convention its body is built for' 'Big := struct { a : i64, b : i64, c : i64 }\n@export("ex_b") ex_b := @abi(c) fn(x : i64) -> Big { Big(a = x, b = x, c = x) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
 check_a64_ir_refusal callc_export_nine 'C cannot call its `@export` by the convention its body is built for' '@export("ex_n") ex_n := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u8) -> i64 { i64(i) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
 check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
+## #2210 — the rest of a C variadic.
+ir_a64_c_variadic_held_test
+check_a64_ir_refusal callc_rest_float 'the shared IR does not build `expr Var`' 'pf := @extern("printf") @abi(c) fn(f : ptr(mut u64), args : ...) -> i32\nmain := fn() -> u64 {\n  mut s : u64 = 0\n  x : f64 = 1.0\n  r := unchecked pf(ptr(mut s), x)\n  42\n}\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42

@@ -2915,9 +2915,11 @@ ib_abi_is_aapcs64 := fn(src : ptr(u8), name_s : usize, name_l : usize) -> bool {
 }
 ## What `call_c` carries of an `@extern` declaration, and what C may call of an `@export`ed function (its body
 ## reads its parameters and returns its result by the same rule): C's convention, no generic, at most
-## `call_c_max` parameters, each one integer-class word passed by value (no float, aggregate, `out` or variadic
-## parameter), and such a result or none. The instruction keeps the declaration's types on its argument and
-## result vregs, so a selector applies its target's C ABI and decides who extends a narrow integer.
+## `call_c_max` parameters, each one integer-class word passed by value (no float, aggregate or `out`
+## parameter), and such a result or none. A C variadic's rest (`args : ...`, Functions §7.3) has no type to
+## judge here: each argument it takes is judged at the call. The instruction keeps the declaration's types on
+## its argument and result vregs, so a selector applies its target's C ABI and decides who extends a narrow
+## integer.
 pub ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if d.is_generic or d.arity > call_c_max() { return false }
   if not ib_abi_is_aapcs64(src, d.name_start, d.name_len) { return false }
@@ -2927,7 +2929,8 @@ pub ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool
     match pp {
       Some(pq) => {
         pm := deref(param_p(pq))
-        if pm.pmode != 0 or not ib_callc_ty_ok(decls, src, pm.ts, pm.tl) { return false }
+        rest := lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+        if not rest and (pm.pmode != 0 or not ib_callc_ty_ok(decls, src, pm.ts, pm.tl)) { return false }
         pp = pm.next
       }
       None => { break }
@@ -2944,6 +2947,14 @@ ib_callc_ty_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) 
 ib_callc_on := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   ap_all_ir() and ib_callc_sig_ok(decls, src, d)
 }
+## An argument the rest of a C variadic takes: at its own type, and an untyped integer literal at the
+## target's native signed integer. Its slot is canonical, so C's default promotion to `int` is already done.
+ib_callc_rest_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -> Option(VRegId) {
+  mut k : IbKS = ib_ks_i64(Sgn.SgS)
+  if not vty_is_lit(sty_get_cur(ae)) { k = ib_ty(bp, ae)? }
+  if not call_c_ty_ok(k.ty) { return ib_no(bp, ae, NyWhy.NwOutside) }
+  ib_value_at(bp, a, ae, k)
+}
 ## The most value arguments the builder passes in one call.
 IB_MAX_ARGS : usize = 32
 ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
@@ -2953,9 +2964,10 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ## More than `IB_MAX_ARGS` value arguments are outside the builder's subset; each selector has its own
   ## limit (x86_64 passes the words past its registers on the stack, #2125; aarch64 and riscv64 decline a
   ## call past their registers, and the twin stays legacy).
-  if d.arity != na { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if na > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   ext := lower::extern_symbol(src, d.name_start, d.name_len).n != 0
+  va := ext and lower_attrs::decl_is_variadic(d, src, a)
+  if d.arity != na and not (va and na + 1 >= d.arity) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+  if na > IB_MAX_ARGS or va and na > call_c_max() { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   if ext and not ib_callc_on(ib_b_decls(bp), src, d) {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
@@ -2965,7 +2977,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ## another module whose signature names a struct or enum that does not mean the same declaration from
   ## here, or that is ambiguous from here, is not called from the IR: the caller stays legacy, rather
   ## than resolve another module's `Error` or reject a valid program as ambiguous (#1731's review, B1).
-  if not ib_sig_resolves_here(bp, d) {
+  ## A variadic's rest is no type to resolve, and `call_c` admits no struct or enum anywhere else.
+  if not va and not ib_sig_resolves_here(bp, d) {
     ib_refuse_expr(bp, e, NyWhy.NwOutside)
     return CallOut.CoRefused
   }
@@ -3004,9 +3017,12 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
         match pp {
           Some(pq) => {
             pm := deref(param_p(pq))
-            avo : Option(VRegId) = ib_arg(bp, a, e, d, pm, ga.e)
+            rest := va and lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+            mut avo : Option(VRegId) = Option(VRegId).None
+            if rest { avo = ib_callc_rest_arg(bp, a, ga.e) } else { avo = ib_arg(bp, a, e, d, pm, ga.e) }
             match avo { Some(av) => { k1 := wb_push(args, a, usize(av)) }; None => { return CallOut.CoRefused } }
-            pp = pm.next
+            ## The rest is the last parameter and takes every argument left.
+            if not rest { pp = pm.next }
           }
           None => { return CallOut.CoRefused }
         }
