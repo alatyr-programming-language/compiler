@@ -7646,7 +7646,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## used to leave every later declaration without records — measured on `src/`, a refusal at `cli`'s
   ## `app.version` (the manifest's module, absent from a raw list) cost every later module its records.
   ## The emitting backends keep the early return, so what they select from the IR does not move.
-  wa0 := sema::set_walk_all(backend == 3)
+  ## #2188: the IR-only emission needs every reachable function's records too; its program was checked first.
+  wa0 := sema::set_walk_all(backend == 3 or D_A64_IR)
   styped := sema::check_program(ptr(decls), base, ptr(na))
   wa1 := sema::set_walk_all(wa0)
   ## Match the ordinary compile paths: lift parsed local lambdas before any lowering-side
@@ -7687,7 +7688,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## any of the decls this front end just supplied. A single-module compile (nothing injected) skips
   ## it: there is no qualified callee to resolve and nothing to prune.
   mut ed := decls
-  if n > 1 and D_IR_ALL == 0 {
+  ## The IR-only emission (`D_A64_IR`, #2188) resolves callees by declaration and keeps every module.
+  if n > 1 and D_IR_ALL == 0 and not D_A64_IR {
     ## The entry module the prune keeps reachability from: the last module, or — for a package
     ## (`compile_files_twin`) — the module named `main`, which is the package's entry exactly as the
     ## x86 package build names it (`_start` → `main__main`, falling back to the last module).
@@ -7757,6 +7759,19 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## the same declarations, and without it every lookup scanned the whole program.
   if backend == 3 { lower::build_decl_name_hash(ptr(ed), base, tar) }
   mut out := strbuf::strbuf(tar, 67108864)
+  if D_A64_IR {
+    ## The entry module, chosen as for the prune above: the last, or a package's `main`.
+    mut ir_k := n - 1
+    if D_PKG_ENTRY != 0 {
+      mut ik : usize = 0
+      while ik < n {
+        if rt::vec_get(name_len, ik) == 4 and str_at((strbuf::strbuf_base(bld) + rt::vec_get(name_start, ik)), 4) == "main" { ir_k = ik }
+        ik += 1
+      }
+    }
+    aarch64::irprog::emit_a64_ir_program(ptr(ed), out, base, strbuf::buf_len(bld), na, rt::vec_get(mod_start, ir_k), rt::vec_get(mod_len, ir_k))
+    return out
+  }
   if backend == 0 { wat::emit_wat_program(ptr(ed), out, base, strbuf::buf_len(bld), na) }
   if backend == 1 {
     mut cross_test_mode := D_TEST_MODE
@@ -7843,6 +7858,23 @@ pub compile_files_twin := fn(paths : str, in out a : Arena, backend : usize) -> 
   D_PKG_ENTRY = 0
   out
 }
+## #2188 — `alatyr aarch64-ir`: the AArch64 program from the shared IR alone (`src/aarch64/irprog.al`), over
+## a file and its ambient closure (`pkg` false) or a package's resolved module list. The caller reads
+## `a64_ir_refused` before it writes the output.
+mut D_A64_IR : bool = false
+pub compile_aarch64_ir := fn(paths : str, in out a : Arena, pkg : bool) -> strbuf::StrBuf {
+  D_A64_IR = true
+  if pkg {
+    D_RAW_PATHS = 1
+    D_PKG_ENTRY = 1
+  }
+  mut out := d_compile_file_multi(paths, 1)
+  D_RAW_PATHS = 0
+  D_PKG_ENTRY = 0
+  D_A64_IR = false
+  out
+}
+pub a64_ir_refused := fn() -> usize { aarch64::irprog::ap64_refused() }
 pub compile_files_ir_raw := fn(paths : str, in out a : Arena) -> strbuf::StrBuf {
   D_RAW_PATHS = 1
   D_IR_ALL = 1

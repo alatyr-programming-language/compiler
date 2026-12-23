@@ -9456,6 +9456,38 @@ emit_a64_float_data := fn(list : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
   }
 }
 
+## The `.data` cell of module global `d`: a scalar's `.quad`, a float's `.double`, an aggregate's run of
+## cells; nothing for any other declaration.
+emit_a64_global := fn(d : Decl, in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  ## `name_len != 0` on all three arms: a `when`-guarded decl that folded FALSE for this target was
+  ## neutered to a NAMELESS kind-0 no-op (`lower_layout::apply_when_guards`), and a nameless global cell would
+  ## emit an EMPTY label (`.align 3` / `:` / `.quad …`) that `as` rejects. As-if-absent means no cell.
+  ## #1740: a binding `mk := m::mk` (an alias or a brand, `ret_tl != 0`) is erased and emits no symbol
+  ## (Modules §4.1, §9), as x86_64's data emitter skips it; its cell `mk` collided with the function.
+  if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
+    push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ex_value_init(d.value, decls, src)) ; push_str(sb, "\n")
+  }
+  ## a FLOAT-valued global (`mut F := 40.0`) — its `.data` cell is a `.double` (IEEE bits), not a
+  ## `.quad`. Guard `d.value` on null (some kind-0 decls carry no value expr) before touching it.
+  if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
+    if unchecked bitcast(usize, d.value) != 0 {
+      if expr_is_float_lit(d.value) {
+        push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .double ") ; push_str(sb, str_at((src + expr_float_lit_ns(d.value)), expr_float_lit_nl(d.value))) ; push_str(sb, "\n")
+      }
+    }
+  }
+  ## an AGGREGATE global (struct/array/enum initializer) — its `.data` cells are emitted RECURSIVELY as
+  ## ascending 8-byte cells (nested struct fields flattened inline), addressed by its plain-name label.
+  if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
+    if unchecked bitcast(usize, d.value) != 0 {
+      if a64_value_is_agg(d.value) {
+        push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n")
+        emit_a64_global_cells(d.value, sb, decls, src, a)
+      }
+    }
+  }
+}
+
 pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), src_n : usize, a0 : rt::Arena) {
   ## `a` advances past the fixed-array parameter plan's tables (`a64_isel_plan`), when it reserves any.
   mut a := a0
@@ -9553,33 +9585,7 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   mut gi : usize = 0
   while gi < cnt {
     d := deref(decl_at(Decl, rt::vec_get(deref(decls), gi)))
-    ## `name_len != 0` on all three arms: a `when`-guarded decl that folded FALSE for this target was
-    ## neutered to a NAMELESS kind-0 no-op (`lower_layout::apply_when_guards`), and a nameless global cell would
-    ## emit an EMPTY label (`.align 3` / `:` / `.quad …`) that `as` rejects. As-if-absent means no cell.
-    ## #1740: a binding `mk := m::mk` (an alias or a brand, `ret_tl != 0`) is erased and emits no symbol
-    ## (Modules §4.1, §9), as x86_64's data emitter skips it; its cell `mk` collided with the function.
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
-      push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ex_value_init(d.value, decls, src)) ; push_str(sb, "\n")
-    }
-    ## a FLOAT-valued global (`mut F := 40.0`) — its `.data` cell is a `.double` (IEEE bits), not a
-    ## `.quad`. Guard `d.value` on null (some kind-0 decls carry no value expr) before touching it.
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
-      if unchecked bitcast(usize, d.value) != 0 {
-        if expr_is_float_lit(d.value) {
-          push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .double ") ; push_str(sb, str_at((src + expr_float_lit_ns(d.value)), expr_float_lit_nl(d.value))) ; push_str(sb, "\n")
-        }
-      }
-    }
-    ## an AGGREGATE global (struct/array/enum initializer) — its `.data` cells are emitted RECURSIVELY as
-    ## ascending 8-byte cells (nested struct fields flattened inline), addressed by its plain-name label.
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
-      if unchecked bitcast(usize, d.value) != 0 {
-        if a64_value_is_agg(d.value) {
-          push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n")
-          emit_a64_global_cells(d.value, sb, decls, src, a)
-        }
-      }
-    }
+    emit_a64_global(d, sb, decls, src, a)
     gi += 1
   }
   mut si : usize = 0
