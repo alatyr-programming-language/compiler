@@ -212,6 +212,7 @@ aarch64	test/ir41_ret_eight_words.al	run/133	#1191
 aarch64	test/ir41_ret_folded_field.al	run/133	#1724
 aarch64	test/ir41_ret_nested.al	run/133	#577
 aarch64	test/ir_a64_stack_args.al	run/133	#1184
+aarch64	test/ir_a64_wide_result.al	run/133	#1187
 aarch64	test/ir_addr_array_local.al	compile/1	#1811
 aarch64	test/ir_array_param_convert_caller.al	run/133	#1194
 aarch64	test/ir_array_param_legacy_caller.al	run/133	#1194
