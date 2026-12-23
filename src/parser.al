@@ -524,8 +524,9 @@ reject_mut_param := fn(in out pc : PC) -> usize {
 ## name token, so every place that takes a name asks here first, at token `i` (#1529).
 reject_lone_underscore := fn(in out pc : PC, i : usize) -> usize {
   ut := tok_at(pc, i)
+  ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
   if ut.kind == 1 and ut.len == 1 {
-    if str_eq(str_at(pc.src + ut.start, 1), "_") {
+    if str_at((pc.src + ut.start), 1) == "_" {
       zlu := reject_at(pc, "selfhost: the lone `_` is NOT AN IDENTIFIER: it is the wildcard pattern and the discard `_ := expr` inside a function body, never a name to bind or a value to read (Grammar §2.2, SYN-9)", ut.start)
     }
   }
