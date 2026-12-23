@@ -8852,15 +8852,18 @@ ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in o
     if ib_span_is_fixed_array(src, s, n) { return IbAggRet.ArNo(Construct.CSigResultArray) }
     return IbAggRet.ArNo(Construct.CSigResultView)
   }
-  ## Slice 4b: an enum result is returned in up to eight result registers, tag first — the legacy
-  ## emitters' register enum-return convention (measured: aarch64 x0..x7, riscv64 a0..a7).
+  ## Slice 4b: an enum result is its layout's words, tag first. No ceiling, as for a struct's (#1813,
+  ## `ib_agg_ret_struct`): each selector maps the words onto its target's convention or declines. The
+  ## twins return up to eight in registers (measured: aarch64 x0..x7, riscv64 a0..a7) and decline more,
+  ## wasm too; x86_64 returns seven in registers and more through legacy's hidden pointer
+  ## (`sx_sret_words`).
   eo : Option(IbSt) = ib_enum_named_in(decls, src, a, s, n, fc)
   match eo {
     Some(est) => {
       ## `ib_enum_named_in` answers a size of one word per tag and widest-variant component, or the
       ## one folded word, so `ew` is never 0; the `== 0` only keeps the bound the convention always had.
       ew := est.size / 8
-      if ew == 0 or ew > 8 { return IbAggRet.ArNo(Construct.CSigResultWide) }
+      if ew == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
       return IbAggRet.ArWords(ew)
     }
     None => {
@@ -8931,7 +8934,7 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   ## The register-return set is aarch64 x0..x7 and riscv64 a0..a7 (`sa_agg_ret` / `sr_agg_ret`: `if
   ## w == 0 or w > 8`), whose selectors decline a wider struct until its sret convention is measured;
   ## x86_64's legacy register set holds seven (`fn_returns_struct`, `sx_agg_ret`), and from eight words
-  ## its selector takes legacy's hidden-pointer convention (`sx_sret`). An enum keeps its ceiling above.
+  ## its selector takes legacy's hidden-pointer convention (`sx_sret`).
   if nf == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
   if lower_layout::struct_words(decls, src, s, n, a) != cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
