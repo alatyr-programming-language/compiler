@@ -209,7 +209,15 @@ ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), e : usize, d : Decl, in out s
   vf := ir::verify_failures()
   r : A64Sel = a64_isel_ir(p, decls, ap64_decl(w, e), inst, sb, src, fa, why)
   match r {
-    AsSelected => { ap64_reach_syms(w, fa, p, src) }
+    AsSelected(words) => {
+      ap64_reach_syms(w, fa, p, src)
+      ## `_start` passes no x8 (`ap64_start`), and the process has no use for such a result.
+      if e == ir::wb_get(w.queue, 0) and sa_res_wide(words) {
+        ap64_refuse_head(eb, src, d, inst)
+        ap64_put(eb, "the entry `main` returns more words than its wrapper receives")
+        ap64_refuse_tail(eb, src, d.name_start)
+      }
+    }
     AsUnbuilt => {
       ap64_refuse_head(eb, src, d, inst)
       if ir::verify_failures() != vf { ap64_put(eb, "the verifier refused its IR") } else {
