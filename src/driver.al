@@ -8655,6 +8655,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   io := lower::mono_insts_opt()
   match io { Some(iv) => { sema::set_insts(iv) }; None => {} }
   mut r := sema::check_program(ptr(decls), base, ptr(na))
+  ## #2121 — a twin compile may follow in this process over another declaration list, and lower's index
+  ## judges itself live by count alone: it ends with the check it was collected for.
+  lower::drop_decl_name_index()
   ## FND-11 — the LAXER-THAN-CEILING rule, which `check` was missing while `build` enforced it: a file whose
   ## `@limits` list OMITS a ceiling limit declares a weaker contract than the package allows. `check` ran
   ## only `enforce_ceiling` (does the code VIOLATE a restriction), so a module declaring `@limits(no_comptime)`
@@ -9033,6 +9036,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
           io2 := lower::mono_insts_opt()
           match io2 { Some(iv) => { sema::set_insts(iv) }; None => {} }
           rc = sema::check_program(ptr(decls), base, ptr(na))
+          lower::drop_decl_name_index()   ## as in check_files (#2121)
         }
         Result::Err(e2) => { pek2 := d_perr_kind(e2) ; zp2 := d_parse_diag_pc(pc2, pek2, 0, src.len, 0, 0, tar) ; rc = 9 }
       }
