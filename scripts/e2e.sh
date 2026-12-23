@@ -1681,17 +1681,21 @@ check_reexport_wat() {
 # (aarch64-unknown-linux-gnu-{as,ld}), run under qemu-aarch64, check the exit code — the same verify
 # loop as the native x86_64 / wasmtime paths. Requires the cross toolchain + qemu-aarch64 (flake
 # devShell); if absent this SKIPS (an env gap is not a failure) but says so.
-run_a64() { # name, want
-  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $1: aarch64 toolchain absent"; return; }
-  src="$E2E_TEST/$1.al"
-  [ -f "$src" ] || { echo "MISS $1: no $src"; fail=1; return; }
-  s="$T/e2e_$1.s"; o="$T/e2e_$1.o"; elf="$T/e2e_$1.elf"
-  "$CC" aarch64 "$src" > "$s" 2>/dev/null || { echo "FAIL $1(a64): emit"; fail=1; return; }
-  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $1(a64): as"; fail=1; return; }
-  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $1(a64): ld"; fail=1; return; }
+run_a64() { _e2e_a64 aarch64 a64 "$@"; } # name, want
+# The same through `aarch64-ir`: every function from the shared IR, none from the legacy emitter (#2188).
+run_a64_ir() { _e2e_a64 aarch64-ir a64-ir "$@"; } # name, want
+_e2e_a64() { # verb, label, name, want
+  local verb="$1" lb="$3($2)" n="$3" want="$4"
+  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $n: aarch64 toolchain absent"; return; }
+  src="$E2E_TEST/$n.al"
+  [ -f "$src" ] || { echo "MISS $n: no $src"; fail=1; return; }
+  s="$T/e2e_$n.s"; o="$T/e2e_$n.o"; elf="$T/e2e_$n.elf"
+  "$CC" "$verb" "$src" > "$s" 2>/dev/null || { echo "FAIL $lb: emit"; fail=1; return; }
+  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $lb: as"; fail=1; return; }
+  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $lb: ld"; fail=1; return; }
   _e2e_exec qemu-aarch64 "$elf" >/dev/null 2>&1; got=$?   # ulimit -c 0 is set in the prologue; a brk trap must not dump a core
-  if _e2e_runtime_failure "$1(a64)" "$got"; then return; fi
-  if [ "$got" = "$2" ]; then echo "ok   $1(a64): $got"; else echo "FAIL $1(a64): got $got want $2"; fail=1; fi
+  if _e2e_runtime_failure "$lb" "$got"; then return; fi
+  if [ "$got" = "$want" ]; then echo "ok   $lb: $got"; else echo "FAIL $lb: got $got want $want"; fail=1; fi
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
@@ -13877,6 +13881,7 @@ check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
 ## direct calls, value+statement `if`, `while`, `return`.
+run_a64_ir ir_a64_stack_args 42
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
