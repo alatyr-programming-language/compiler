@@ -6705,27 +6705,27 @@ sema_dec_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : us
 ## `p := ptr(a)`, or any other pointee, has none here and is not judged.
 sema_deref_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> Option(VSpan) {
   inner := expr_deref_inner(v)
-  if unchecked bitcast(usize, inner) == 0 { return None }
+  if unchecked bitcast(usize, inner) == 0 { return Option(VSpan).None }
   vs := expr_var_span(inner)
-  if vs.n == 0 { return None }
+  if vs.n == 0 { return Option(VSpan).None }
   mut at : usize = 0
   for i in 0..nloc {
     l := lvec_at(locals, i)
     if streq(src, l.ns, l.nl, vs.s, vs.n) { at = l.ns + l.nl }
   }
-  if at == 0 { return None }
+  if at == 0 { return Option(VSpan).None }
   p := sema_skip_blank(src, at)
-  if str_at((src + p), 1) != ":" { return None }
+  if str_at((src + p), 1) != ":" { return Option(VSpan).None }
   q := sema_skip_blank(src, p + 1)
-  if str_at((src + q), 4) != "ptr(" { return None }
+  if str_at((src + q), 4) != "ptr(" { return Option(VSpan).None }
   mut t := sema_skip_blank(src, q + 4)
   if str_at((src + t), 4) == "mut " { t = sema_skip_blank(src, t + 4) }
-  if str_at((src + t), 1) != "[" { return None }
+  if str_at((src + t), 1) != "[" { return Option(VSpan).None }
   mut e := t
   mut depth : usize = 0
   loop {
     c := str_at((src + e), 1)
-    if c == "" or c == "\n" { return None }
+    if c == "" or c == "\n" { return Option(VSpan).None }
     e += 1
     if c == "[" { depth += 1 }
     if c == "]" {
@@ -6733,7 +6733,7 @@ sema_deref_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nl
       if depth == 0 { break }
     }
   }
-  Some(VSpan(s = t, n = e - t))
+  Option(VSpan).Some(VSpan(s = t, n = e - t))
 }
 sema_skip_blank := fn(src : ptr(u8), from : usize) -> usize {
   mut p := from
@@ -6745,8 +6745,8 @@ sema_value_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nl
   vs := expr_var_span(v)
   if vs.n == 0 { return sema_deref_array_span(v, src, locals, nloc) }
   lk := local_lookup(locals, nloc, src, vs.s, vs.n)
-  if not lk.found or lk.poison or lk.ty.nl == 0 or str_at((src + lk.ty.ns), 1) != "[" { return None }
-  Some(VSpan(s = lk.ty.ns, n = lk.ty.nl))
+  if not lk.found or lk.poison or lk.ty.nl == 0 or str_at((src + lk.ty.ns), 1) != "[" { return Option(VSpan).None }
+  Option(VSpan).Some(VSpan(s = lk.ty.ns, n = lk.ty.nl))
 }
 ## Issue #1871 / Declarations §3.1 — a value of one array type does not initialize, or assign to, a
 ## place of another. `[ts, ts+tn)` is the place's type.
