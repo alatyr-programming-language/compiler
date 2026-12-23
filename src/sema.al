@@ -7061,7 +7061,9 @@ sema_shadowing_binding := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl
         d := deref(decl_get(decls, i))
         if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl != 0 {
           mut g := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
-          if proj and d.name_len == 0 {
+          ## the rank first: most listed projections sit off the calling module's chain, and reading a
+          ## projection's name list costs far more than ranking its module
+          if proj and d.name_len == 0 and sema_mod_anc_rank(src, d.mod_start, d.mod_len, cs, cl) > rb {
             ph := sema_projection_head_for(src, d.ret_ts, d.ret_tl, ns, nl)
             mut hl := ph.ml
             if ph.nl != 0 { hl = ph.ns + ph.nl - ph.ms }

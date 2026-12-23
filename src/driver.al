@@ -7928,6 +7928,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## (`ir::report_program`, below) reaches no emitter. x86_64 is untouched: `lower.al` keeps its own
   ## `LOWER_SRC_N` and its own copy of the scan (:6273, with a variadic case the shared one lacks).
   ast::set_src_extent(strbuf::buf_len(bld))
+  ## The name index the x86_64 emission resolves names through: the `ir` report runs the same builder over
+  ## the same declarations, and without it every lookup scanned the whole program.
+  if backend == 3 { lower::build_decl_name_hash(ptr(ed), base, tar) }
   mut out := strbuf::strbuf(tar, 67108864)
   if backend == 0 { wat::emit_wat_program(ptr(ed), out, base, strbuf::buf_len(bld), na) }
   if backend == 1 {

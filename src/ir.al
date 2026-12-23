@@ -2150,6 +2150,14 @@ module_of := fn(off : usize, offs : ptr(rt::Vec), lens : ptr(rt::Vec)) -> Option
   }
   Option(u64).None
 }
+## The last location `put_loc` counted to: the module's first byte, the offset, and its line and column.
+## A program's traps are written mostly in source order, so the next count resumes there instead of at the
+## module's first byte.
+mut PL_SO : usize = 0
+mut PL_OFF : usize = 0
+mut PL_LINE : usize = 0
+mut PL_COL : usize = 0
+mut PL_SRC : usize = 0
 ## `<file>:<line>:<col>` of offset `off`, counting from its module's first byte.
 put_loc := fn(in out sb : rt::StrBuf, src : ptr(u8), off : usize, paths : ptr(rt::Vec), offs : ptr(rt::Vec), lens : ptr(rt::Vec)) {
   mo : Option(u64) = module_of(off, offs, lens)
@@ -2162,10 +2170,18 @@ put_loc := fn(in out sb : rt::StrBuf, src : ptr(u8), off : usize, paths : ptr(rt
       mut line : usize = 1
       mut col : usize = 1
       mut q := so
+      ## unchecked-ok: the source buffer's address, only compared
+      sa := unchecked bitcast(usize, src)
+      if PL_LINE != 0 and PL_SRC == sa and PL_SO == so and PL_OFF <= off { q = PL_OFF; line = PL_LINE; col = PL_COL }
       while q < off {
         if str_at((src + q), 1) == "\n" { line = line + 1; col = 1 } else { col = col + 1 }
         q = q + 1
       }
+      PL_SRC = sa
+      PL_SO = so
+      PL_OFF = off
+      PL_LINE = line
+      PL_COL = col
       put(sb, ":")
       put_u(sb, line)
       put(sb, ":")
