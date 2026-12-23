@@ -125,8 +125,16 @@ ap64_entry := fn(decls : ptr(rt::Vec), src : ptr(u8), ems : usize, eml : usize) 
   Option(usize).None
 }
 ## `_start`: call `main` and exit with its result, 0 when it has none (ABI appendix §3.3), the wrapper
-## `emit_a64_program` writes.
+## `emit_a64_program` writes. On macOS `dyld` calls it as a function, so it keeps a frame, and the process
+## ends through `libSystem`'s `exit`; the link names it, `ld -lSystem -e __start`.
 ap64_start := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
+  if sa_macho() {
+    ap64_put(sb, ".text\n.p2align 2\n.global __start\n__start:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  bl _")
+    a64_emit_fn_label(sb, src, d)
+    if d.ret_tl == 0 { ap64_put(sb, "\n  mov x0, #0") }
+    ap64_put(sb, "\n  bl _exit\n  brk #0\n")
+    return
+  }
   ap64_put(sb, ".text\n.global _start\n_start:\n  bl ")
   a64_emit_fn_label(sb, src, d)
   if d.ret_tl == 0 { ap64_put(sb, "\n  mov x0, #0") }
@@ -134,9 +142,10 @@ ap64_start := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
 }
 
 ## Emit the program whose entry module is `[ems, ems+eml)` into `sb`. When any reachable function is
-## refused, `sb` is left empty and `ap64_refused` answers how many were.
-pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), src_n : usize, a0 : rt::Arena, ems : usize, eml : usize) {
+## refused, `sb` is left empty and `ap64_refused` answers how many were. `macho` asks for Mach-O text (#2206).
+pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), src_n : usize, a0 : rt::Arena, ems : usize, eml : usize, macho : bool) {
   mut a := a0
+  sa_set_macho(macho)
   ## The builder reads the tree with the identity-class `bitcast`s in place; it un-erases and re-erases
   ## them around each function, so they are erased here once, as in `emit_a64_program` (#1781).
   ast::bitcast_identity_erase(unchecked bitcast(usize, a.base), unchecked bitcast(usize, a.base) + a.off) ## unchecked-ok: the arena's own base address as the range bound the erasure compares node addresses with.
@@ -168,6 +177,7 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
       AP64_REFUSED = 1
       ap64_put(eb, "alatyr: aarch64-ir: the entry module has no function `main`")
       ap64_refuse_tail(eb, src, ems)
+      sa_set_macho(false)
       return
     }
   }
@@ -189,6 +199,7 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
   ir::ap_set_all_ir(false)
   if AP64_REFUSED != 0 {
     sb.len = mark
+    sa_set_macho(false)
     return
   }
   ap64_put(sb, ".data\n")
@@ -198,6 +209,7 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
     if not d.is_fn { emit_a64_global(d, sb, decls, src, a) }
     k = k + 1
   }
+  sa_set_macho(false)
 }
 ## One reachable function: its code and what it references, or its refusal. Its IR lives in a copy of `a`,
 ## given back when it is done.
@@ -230,7 +242,8 @@ ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), e : usize, d : Decl, in out s
     }
     AsRefused(at) => {
       ap64_refuse_head(eb, src, d, inst)
-      ap64_put(eb, "the aarch64 selector does not select it")
+      if sa_macho() and d.kind == lower_layout::DECL_KIND_SYSCALL { ap64_put(eb, "macOS has no `@abi(syscall)`, `libSystem` is its interface") }
+      else { ap64_put(eb, "the aarch64 selector does not select it") }
       ap64_refuse_tail(eb, src, at)
       ap64_reach_syms(w, fa, p, src)
     }

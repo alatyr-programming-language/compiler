@@ -1734,6 +1734,50 @@ check_a64_ir_refusal() { # name, reason, src
   fi
 }
 
+# #2206 — the target of a package picks the object format of `aarch64-ir`. The Mach-O text of
+# test/package/issue2206_macho is its Linux text with the symbol prefix, the local labels, the page addresses
+# and the read-only section spelled for Apple's `as`, after a start wrapper of its own. This host cannot
+# link Mach-O, so the instructions are held by that comparison and by running the Linux program.
+check_a64_macho() {
+  local pkg="$E2E_TEST/package/issue2206_macho/package.al" d="$T/a64_macho" rc got
+  mkdir -p "$d"
+  [ -f "$pkg" ] || { echo "MISS a64_macho: no $pkg"; fail=1; return; }
+  "$CC" aarch64-ir "$pkg" --target linux > "$d/elf.s" 2> "$d/elf.err"; rc=$?
+  [ "$rc" = 0 ] && { "$CC" aarch64-ir "$pkg" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?; }
+  if [ "$rc" != 0 ]; then echo "FAIL a64_macho: rc=$rc"; sed 's/^/     /' "$d"/*.err | head -4; fail=1; return; fi
+  # From the first function on, past each start wrapper.
+  sed -n '/^\/\/ ir:/,$p' "$d/elf.s" > "$d/elf.body"
+  sed -n '/^\/\/ ir:/,$p' "$d/mac.s" | sed -E \
+    -e 's/^_//' -e 's/^(  bl )_/\1/' -e 's/^(  adrp x11, )_?([A-Za-z0-9_]+)@PAGE$/\1\2/' \
+    -e 's/^(  add x11, x11, )_?([A-Za-z0-9_]+)@PAGEOFF$/\1:lo12:\2/' -e 's/^\.global _/.global /' \
+    -e 's/pushsection __TEXT,__const/pushsection .rodata/' -e 's/(^|[ :])Lir([0-9])/\1.Lir\2/g' > "$d/mac.body"
+  if ! cmp -s "$d/elf.body" "$d/mac.body"; then
+    echo "FAIL a64_macho: the bodies differ"; diff "$d/elf.body" "$d/mac.body" | head -6 | sed 's/^/     /'; fail=1; return
+  fi
+  if grep -qE 'svc|:lo12:|\.rodata|\.Lir' "$d/mac.s" || ! grep -qx '__start:' "$d/mac.s" || ! grep -qx '  bl _exit' "$d/mac.s" \
+    || ! grep -q '@PAGEOFF$' "$d/mac.s" || ! grep -q 'pushsection __TEXT,__const' "$d/mac.s"; then
+    echo "FAIL a64_macho: an ELF spelling, or no Mach-O start wrapper"; fail=1; return
+  fi
+  if command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    if ! aarch64-unknown-linux-gnu-as "$d/elf.s" -o "$d/p.o" 2>/dev/null || ! aarch64-unknown-linux-gnu-ld "$d/p.o" -o "$d/p.elf" 2>/dev/null; then
+      echo "FAIL a64_macho: as/ld"; fail=1; return
+    fi
+    _e2e_exec qemu-aarch64 "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL a64_macho: got $got want 42"; fail=1; return; }
+  fi
+  echo "ok   a64_macho: the Linux program in Mach-O spelling"
+  # ABI §5: no system call on macOS; and no start-up files.
+  for t in mac_syscall mac_libc; do
+    "$CC" aarch64-ir "$E2E_TEST/package/issue2206_macho_refused/package.al" --target $t > "$d/r.s" 2> "$d/r.err"; rc=$?
+    case $t in
+      mac_syscall) got='getpid cannot be emitted: macOS has no `@abi(syscall)`.* at .*main\.al:1:1$' ;;
+      *) got='the selected Machine has no linker/ABI implementation in this command' ;;
+    esac
+    if [ "$rc" = 1 ] && [ ! -s "$d/r.s" ] && grep -q "$got" "$d/r.err"; then echo "ok   a64_macho($t): refused"
+    else echo "FAIL a64_macho($t): rc=$rc"; sed 's/^/     /' "$d/r.err" | head -4; fail=1; fi
+  done
+}
+
 # `docs/ir.md` slice 0b — the twins fold a `comptime if build.<flag>` with x86's own function
 # (`lower::ctfold::closed_cond_fold`), so a flag the selected profile does not carry is refused alike on
 # every backend; before, the twins left the `comptime if` unfolded and trapped at run time.
@@ -21095,6 +21139,7 @@ check_sema_spell_records
 check_twin_package
 check_twin_package_env
 check_a64_ir_program
+check_a64_macho
 check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,

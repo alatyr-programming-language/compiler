@@ -50,6 +50,22 @@ sa_mixed := fn(x : SaX) -> bool { match x.peer { SpMixed => { true }; SpIr => { 
 mut SA_FN : usize = 0
 
 sa_put := fn(in out sb : rt::StrBuf, s : str) { k := rt::push_str(sb, s) }
+
+## Whether the text is for Mach-O and Apple's `as` (`Machine.Macos`, #2206) and not for ELF and GNU `as`.
+## Only `aarch64::irprog` sets it, for the one program it emits. The two differ in the prefix of a symbol,
+## the spelling of a local label and of a page address, the read-only section and system calls.
+mut SA_MACHO : bool = false
+pub sa_set_macho := fn(on : bool) { SA_MACHO = on }
+pub sa_macho := fn() -> bool { SA_MACHO }
+## What a symbol starts with: Mach-O spells the C name `f` as `_f`, and `libSystem`'s names follow it.
+pub sa_sym_pre := fn(in out sb : rt::StrBuf) { if SA_MACHO { sa_put(sb, "_") } }
+## What an assembler-local label starts with.
+sa_loc_pre := fn(in out sb : rt::StrBuf) { if SA_MACHO { sa_put(sb, "Lir") } else { sa_put(sb, ".Lir") } }
+## The two halves of an address, around the label each names: `adrp x11, <l>`, then the low 12 bits.
+sa_page_lo := fn(in out sb : rt::StrBuf) {
+  if SA_MACHO { sa_put(sb, "@PAGE\n  add x11, x11, ") } else { sa_put(sb, "\n  add x11, x11, :lo12:") }
+}
+sa_page_end := fn(in out sb : rt::StrBuf) { if SA_MACHO { sa_put(sb, "@PAGEOFF\n") } else { sa_put(sb, "\n") } }
 sa_int := fn(in out sb : rt::StrBuf, n : i64) { k := rt::push_int(sb, n) }
 sa_u := fn(in out sb : rt::StrBuf, n : usize) { k := rt::push_int(sb, i64(n)) }
 
@@ -94,17 +110,17 @@ sa_st11 := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
 
 ## `.Lir<fn>_<k>` — the one label family of a selected function. A region opener at instruction `k`
 ## names its label by `k`: a `block`'s end, a `loop`'s head, an `if`'s false arm, an `else`'s join.
-sa_lbl := fn(in out sb : rt::StrBuf, x : SaX, k : usize) { sa_put(sb, ".Lir"); sa_u(sb, x.fid); sa_put(sb, "_"); sa_u(sb, k) }
+sa_lbl := fn(in out sb : rt::StrBuf, x : SaX, k : usize) { sa_loc_pre(sb); sa_u(sb, x.fid); sa_put(sb, "_"); sa_u(sb, k) }
 sa_def_lbl := fn(in out sb : rt::StrBuf, x : SaX, k : usize) { sa_lbl(sb, x, k); sa_put(sb, ":\n") }
-sa_ret_lbl := fn(in out sb : rt::StrBuf, x : SaX) { sa_put(sb, ".Lir"); sa_u(sb, x.fid); sa_put(sb, "_ret") }
+sa_ret_lbl := fn(in out sb : rt::StrBuf, x : SaX) { sa_loc_pre(sb); sa_u(sb, x.fid); sa_put(sb, "_ret") }
 ## `.Lir<fn>_s<k>` — the label of the function's `str` literal `k` (#1576).
-sa_lit_lbl := fn(in out sb : rt::StrBuf, x : SaX, k : usize) { sa_put(sb, ".Lir"); sa_u(sb, x.fid); sa_put(sb, "_s"); sa_u(sb, k) }
+sa_lit_lbl := fn(in out sb : rt::StrBuf, x : SaX, k : usize) { sa_loc_pre(sb); sa_u(sb, x.fid); sa_put(sb, "_s"); sa_u(sb, k) }
 ## The function's `str` literals, each its bytes under `sa_lit_lbl` in `.rodata` (see `lower::isel`'s
 ## `sx_lits`).
 sa_lits := fn(in out sb : rt::StrBuf, x : SaX) {
   n := ir::prog_nlits(x.p)
   if n == 0 { return }
-  sa_put(sb, "  .pushsection .rodata\n")
+  if SA_MACHO { sa_put(sb, "  .pushsection __TEXT,__const\n") } else { sa_put(sb, "  .pushsection .rodata\n") }
   mut k : usize = 0
   while k < n {
     sa_lit_lbl(sb, x, k)
@@ -400,9 +416,9 @@ sa_addr := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
     k := usize(ir::i_av(ip))
     sa_put(sb, "  adrp x11, ")
     sa_lit_lbl(sb, x, k)
-    sa_put(sb, "\n  add x11, x11, :lo12:")
+    sa_page_lo(sb)
     sa_lit_lbl(sb, x, k)
-    sa_put(sb, "\n")
+    sa_page_end(sb)
     return sa_st11(sb, ip)
   }
   gdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
@@ -418,10 +434,12 @@ sa_addr := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
         or lower_layout::global_word_struct_cells(g) > 0
       if not has_cell { return false }
       sa_put(sb, "  adrp x11, ")
+      sa_sym_pre(sb)
       lower_layout::push_decl_global_label(sb, x.decls, x.src, g)
-      sa_put(sb, "\n  add x11, x11, :lo12:")
+      sa_page_lo(sb)
+      sa_sym_pre(sb)
       lower_layout::push_decl_global_label(sb, x.decls, x.src, g)
-      sa_put(sb, "\n")
+      sa_page_end(sb)
       sa_st11(sb, ip)
     }
     None => { false }
@@ -597,6 +615,7 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       sa_args(sb, x, ip)
       if not sa_wide_dst(sb, x, ip) { return false }
       sa_put(sb, "  bl ")
+      sa_sym_pre(sb)
       a64_emit_fn_label(sb, x.src, cd)
       sa_put(sb, "\n")
       sa_call_end(sb, x, ip, n)
@@ -618,6 +637,7 @@ sa_call_inst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n 
       sa_args(sb, x, ip)
       if not sa_wide_dst(sb, x, ip) { return false }
       sa_put(sb, "  bl ")
+      sa_sym_pre(sb)
       sa_inst_label(sb, x.src, d, t)
       sa_put(sb, "\n")
       sa_call_end(sb, x, ip, n)
@@ -727,17 +747,23 @@ sa_bswap := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
   if not sa_canon(sb, "x11", "w11", "x9", "w9", ty, ir::i_sg(ip)) { return false }
   sa_st11(sb, ip)
 }
-## The `write(2, msg, len)` and `exit(1)` of a `panic` (`ir::i_panic_call`), at AArch64's own numbers, 64 and 93.
+## The `write(2, msg, len)` and `exit(1)` of a `panic` (`ir::i_panic_call`), at AArch64's own numbers, 64 and 93;
+## on macOS the `libSystem` functions of those names.
 sa_panic_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   sa_args(sb, x, ip)
+  if SA_MACHO {
+    if ir::i_n(ip) == 1 { sa_put(sb, "  bl _exit\n") } else { sa_put(sb, "  bl _write\n") }
+    return true
+  }
   if ir::i_n(ip) == 1 { sa_put(sb, "  mov x8, #93\n  svc #0\n") } else { sa_put(sb, "  mov x8, #64\n  svc #0\n") }
   true
 }
 ## `%r = syscall %nr(args…)` (ABI §5): the Linux AArch64 system-call convention — the number in x8,
 ## up to six arguments in x0..x5, `svc #0`, the result in x0 (re-canonicalized from the destination's
-## type, as a call's is).
+## type, as a call's is). macOS has no such call (ABI §5), so there its declaration is refused.
 sa_syscall := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   if ir::i_panic_call(ip) { return sa_panic_call(sb, x, ip) }
+  if SA_MACHO { return false }
   n := ir::i_n(ip)
   if n > 6 { return false }
   if not sa_lda(sb, "x8", ip) { return false }
@@ -949,9 +975,10 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   sa_put(sb, "// ir: selected from the shared IR\n")
   io : Option(usize) = x.inst
   match io {
-    Some(ii) => { sa_inst_label(sb, x.src, d, sa_inst_targs(ii)) }
+    Some(ii) => { sa_sym_pre(sb); sa_inst_label(sb, x.src, d, sa_inst_targs(ii)) }
     None => {
       emit_a64_export(sb, x.src, d.name_start, d.name_len)
+      sa_sym_pre(sb)
       a64_emit_fn_label(sb, x.src, d)
     }
   }

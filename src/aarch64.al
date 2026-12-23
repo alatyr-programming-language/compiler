@@ -9043,8 +9043,8 @@ a64_params_need_standard_byte_abi_fence := fn(params_head : Option(ptr(mut Param
 emit_a64_export := fn(in out sb : rt::StrBuf, src : ptr(u8), name_s : usize, name_l : usize) {
   exn := export_name(src, name_s, name_l)
   if exn.n != 0 {
-    push_str(sb, ".global ") ; push_str(sb, str_at((src + exn.s), exn.n)) ; push_str(sb, "\n")
-    push_str(sb, str_at((src + exn.s), exn.n)) ; push_str(sb, ":\n")
+    push_str(sb, ".global ") ; sa_sym_pre(sb) ; push_str(sb, str_at((src + exn.s), exn.n)) ; push_str(sb, "\n")
+    sa_sym_pre(sb) ; push_str(sb, str_at((src + exn.s), exn.n)) ; push_str(sb, ":\n")
   }
 }
 emit_a64_fn := fn(d : Decl, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), decls : ptr(rt::Vec)) {
@@ -9509,14 +9509,14 @@ emit_a64_global := fn(d : Decl, in out sb : rt::StrBuf, decls : ptr(rt::Vec), sr
   ## #1740: a binding `mk := m::mk` (an alias or a brand, `ret_tl != 0`) is erased and emits no symbol
   ## (Modules §4.1, §9), as x86_64's data emitter skips it; its cell `mk` collided with the function.
   if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
-    push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ex_value_init(d.value, decls, src)) ; push_str(sb, "\n")
+    push_str(sb, ".align 3\n") ; sa_sym_pre(sb) ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ex_value_init(d.value, decls, src)) ; push_str(sb, "\n")
   }
   ## a FLOAT-valued global (`mut F := 40.0`) — its `.data` cell is a `.double` (IEEE bits), not a
   ## `.quad`. Guard `d.value` on null (some kind-0 decls carry no value expr) before touching it.
   if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
     if unchecked bitcast(usize, d.value) != 0 {
       if expr_is_float_lit(d.value) {
-        push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .double ") ; push_str(sb, str_at((src + expr_float_lit_ns(d.value)), expr_float_lit_nl(d.value))) ; push_str(sb, "\n")
+        push_str(sb, ".align 3\n") ; sa_sym_pre(sb) ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .double ") ; push_str(sb, str_at((src + expr_float_lit_ns(d.value)), expr_float_lit_nl(d.value))) ; push_str(sb, "\n")
       }
     }
   }
@@ -9525,7 +9525,7 @@ emit_a64_global := fn(d : Decl, in out sb : rt::StrBuf, decls : ptr(rt::Vec), sr
   if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
     if unchecked bitcast(usize, d.value) != 0 {
       if a64_value_is_agg(d.value) {
-        push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n")
+        push_str(sb, ".align 3\n") ; sa_sym_pre(sb) ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n")
         emit_a64_global_cells(d.value, sb, decls, src, a)
       }
     }
