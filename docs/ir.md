@@ -1354,7 +1354,7 @@ lowering therefore becomes a refusal on all four targets at once instead of a wr
 | V5 definite assignment | every vreg is assigned on every path that reaches a read (a structured forward dataflow) |
 | V6 memory | `load`/`store` widths ∈ {1,2,4,8}; a frame-object access lies inside the object; `copy`/`zero` sizes are non-negative constants or vregs |
 | V7 control | every `br` targets an enclosing region; labels are unique; nothing follows a terminator in a sequence; a function with a result returns or traps on every path |
-| V8 calls | arity and types match the callee's IR signature; an sret callee receives a frame-object address |
+| V8 calls | arity and types match the callee's IR signature; an sret callee receives a frame-object address; a `call_c` names a symbol and passes at most eight integer-class words |
 | V9 traps | every `trap`/`trap_if`, and every `chk` op, carries a kind and a source span |
 | V10 checked scope | a `chk` op never appears inside a region the builder marked `unchecked`, and a `wrap`/`hw` arithmetic op on a checked type appears only inside one |
 
