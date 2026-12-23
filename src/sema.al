@@ -2937,9 +2937,11 @@ sema_qual_type_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   qd := deref(decl_get(decls, usize(qi)))
   cnt := rt::vec_len(deref(decls))
   mut same := 0
-  for i in 0..cnt {
-    d := deref(decl_get(decls, i))
+  mut si := sni_first(decls, src, qd.name_start, qd.name_len)
+  while si < cnt {
+    d := deref(decl_get(decls, si))
     if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, qd.name_start, qd.name_len) { same += 1 }
+    si = sni_next(decls, si)
   }
   if same != 1 { return -1 }
   qi
@@ -2994,11 +2996,13 @@ resolve_ty := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec), nc
     ## the standalone semantic pass. The direct scan preserves the resolver's existing declaration
     ## order/scope rule and only recognizes the parser's nominal-brand marker (kind 0, arity 1).
     mut is_brand := false
-    for i in 0..ncnt {
-      d := deref(decl_get(decls, i))
+    mut bi := sni_first(decls, src, bn.s, bn.n)
+    while bi < ncnt {
+      d := deref(decl_get(decls, bi))
       if d.is_fn == false and d.kind == 0 and d.arity == 1 and d.ret_tl != 0 and streq(src, d.name_start, d.name_len, bn.s, bn.n) {
         is_brand = true
       }
+      bi = sni_next(decls, bi)
     }
     if is_brand {
       r = Ty(kind = TyKind.TyBrand, ns = ts, nl = tl)
@@ -3014,8 +3018,9 @@ resolve_ty := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec), nc
   nmod := sema_span_module(decls, src, bn.s)
   mut tbest : i64 = -1
   mut abest : i64 = -1
-  for i in 0..ncnt {
-    d := deref(decl_get(decls, i))
+  mut di := sni_first(decls, src, bn.s, bn.n)
+  while di < ncnt {
+    d := deref(decl_get(decls, di))
     if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, bn.s, bn.n) {
       tr := sema_span_rank(src, d.mod_start, d.mod_len, nmod)
       if tr >= tbest {
@@ -3034,17 +3039,18 @@ resolve_ty := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec), nc
         }
       }
     }
+    di = sni_next(decls, di)
   }
   if kind_is_unknown(r.kind) and alias_tl != 0 {
     at := base_type_name(src, alias_ts, alias_tl)
     ## The alias's RHS is spelled in the alias's own module, and ranked from there.
     anmod := sema_span_module(decls, src, at.s)
     mut atbest : i64 = -1
-    mut j : usize = 0
+    target := name_tail(src, at.s, at.n)
+    mut j := sni_first(decls, src, target.s, target.n)
     while j < ncnt {
       d := deref(decl_get(decls, j))
       if (d.kind == 2 or d.kind == 3) {
-        target := name_tail(src, at.s, at.n)
         if streq(src, d.name_start, d.name_len, target.s, target.n) {
           atr := sema_span_rank(src, d.mod_start, d.mod_len, anmod)
           if atr >= atbest {
@@ -3054,7 +3060,7 @@ resolve_ty := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec), nc
           }
         }
       }
-      j += 1
+      j = sni_next(decls, j)
     }
   }
   ## Issue #697 — `ast::Expr` is `Expr`: resolve a path-qualified name to its declaration.
@@ -3255,11 +3261,13 @@ sema_brand_is_prelude := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## `resolve_ty` scans directly here too.
 sema_brand_underlying := fn(decls : ptr(rt::Vec), ncnt : usize, src : ptr(u8), s : usize, n : usize) -> VSpan {
   mut r := VSpan(s = 0, n = 0)
-  for i in 0..ncnt {
+  mut i := sni_first(decls, src, s, n)
+  while i < ncnt {
     d := deref(decl_get(decls, i))
     if d.is_fn == false and d.kind == 0 and d.arity == 1 and d.ret_tl != 0 and streq(src, d.name_start, d.name_len, s, n) {
       if sema_brand_is_decl(src, d.name_start, d.name_len) { r = VSpan(s = d.ret_ts, n = d.ret_tl) }
     }
+    i = sni_next(decls, i)
   }
   r
 }
@@ -4023,14 +4031,14 @@ sema_call_fn19_variadic_err := fn(e : ptr(Expr), cs : usize, cl : usize, decls :
         }
         mut hits : usize = 0
         cnt := rt::vec_len(deref(decls))
-        mut k2 : usize = 0
+        mut k2 := sni_first(decls, src, segs, segn)
         while k2 < cnt {
           d2 := deref(decl_get(decls, k2))
           if d2.is_fn and decl_is_variadic(d2, src) and streq(src, d2.name_start, d2.name_len, segs, segn) {
             hits += 1
             idx = i64(k2)
           }
-          k2 += 1
+          k2 = sni_next(decls, k2)
         }
         if hits != 1 { idx = 0 - 1 }
       }
@@ -4370,9 +4378,11 @@ is_prelude_ns_var := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
 }
 ## Is the name [s, s+n) declared among the first `upto` bindings (the prefix in scope)?
 declared := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize) -> bool {
-  for i in 0..upto {
+  mut i := sni_first(decls, src, s, n)
+  while i < upto {
     d := deref(decl_get(decls, i))
     if streq(src, d.name_start, d.name_len, s, n) { return true }
+    i = sni_next(decls, i)
   }
   false
 }
@@ -4436,6 +4446,48 @@ sni_at := fn(cnt : usize, j : usize) -> usize {
   if sni_live(cnt) == false { return j }
   rt::rec_get(unchecked bitcast(ptr(mut u8), SNI_L), j)
 }
+## The name chains (#2121): `SNX[i]` is the next declaration after `i` whose name hash equals `i`'s, or
+## `SNI_N` when there is none. A scan "for every declaration named `[s, s+n)`" is then
+##   mut i := sni_first(decls, src, s, n) ; while i < upto { … ; i = sni_next(decls, i) }
+## and visits, in declaration order, the declarations of that name among `[0, upto)` (and those whose hash
+## collides, which the scan's own `streq` drops) where it read every declaration of the program. `upto`
+## may be any prefix. With no index over exactly this vector (`SNI_D`, `SNI_N`) the pair counts
+## `0, 1, 2, …`: the full scan.
+mut SNX : usize = 0
+mut SNI_D : usize = 0
+sni_word := fn(table : usize, i : usize) -> usize {
+  ## unchecked-ok: an index table `build_sema_dnh` allocated, kept as its address like its neighbours
+  rt::rec_get(unchecked bitcast(ptr(mut u8), table), i)
+}
+sni_chained := fn(decls : ptr(rt::Vec)) -> bool {
+  ## unchecked-ok: the declaration vector's address is compared, never followed (as `lni_live` does)
+  SNX != 0 and SNI_N == rt::vec_len(deref(decls)) and SNI_D == unchecked bitcast(usize, deref(decls).data)
+}
+sni_first := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> usize {
+  if not sni_chained(decls) { return 0 }
+  sni_first_of(decls, sema_name_hash(src, s, n))
+}
+## The same for the name hash `th` (`sema_tail_hash` gives the one `name_matches` compares).
+sni_first_of := fn(decls : ptr(rt::Vec), th : usize) -> usize {
+  if not sni_chained(decls) { return 0 }
+  b := th & (SNI_NB - 1)
+  mut j := sni_word(SNI_B, b)
+  je := sni_word(SNI_B, b + 1)
+  while j < je {
+    i := sni_word(SNI_L, j)
+    if sni_word(SDNH, i) == th { return i }
+    j += 1
+  }
+  SNI_N
+}
+sni_next := fn(decls : ptr(rt::Vec), i : usize) -> usize {
+  if not sni_chained(decls) { return i + 1 }
+  sni_word(SNX, i)
+}
+sni_min := fn(a : usize, b : usize) -> usize {
+  if a < b { return a }
+  b
+}
 slim_hi := fn(cnt : usize) -> usize {
   if SLIM_L == 0 or SNI_N != cnt { return cnt }
   SLIM_N
@@ -4494,6 +4546,27 @@ build_sema_dnh := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena) 
   SNI_L = lb
   SNI_NB = nb
   SNI_N = cnt
+  ## CHAIN each name: a bucket's slice is ascending, so the next equal hash in it is the next declaration
+  nx := rt::bump(a, cnt * 8 + 8)
+  b = 0
+  while b < nb {
+    mut p := sni_word(bb, b)
+    pe := sni_word(bb, b + 1)
+    while p < pe {
+      pi := sni_word(lb, p)
+      mut q := p + 1
+      while q < pe and sni_word(base, sni_word(lb, q)) != sni_word(base, pi) { q += 1 }
+      mut to := cnt
+      if q < pe { to = sni_word(lb, q) }
+      ## unchecked-ok: the chain table this build has just allocated, one word per declaration
+      rt::rec_set(unchecked bitcast(ptr(mut u8), nx), pi, to)
+      p += 1
+    }
+    b = b + 1
+  }
+  SNX = nx
+  ## unchecked-ok: the vector's address as the index's identity, compared only (`sni_chained`)
+  SNI_D = unchecked bitcast(usize, deref(decls).data)
   limb := rt::bump(a, nlim * 8 + 8)
   mut k := 0
   i = 0
@@ -4728,11 +4801,11 @@ type_decl_index := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usi
   if first != 0 { return first }
   if alias_tl != 0 {
     at := name_tail(src, alias_ts, alias_tl)
-    mut j : usize = 0
+    mut j := sni_first(decls, src, at.s, at.n)
     while j < upto {
       d := deref(decl_get(decls, j))
       if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, at.s, at.n) { return j + 1 }
-      j += 1
+      j = sni_next(decls, j)
     }
   }
   0
@@ -4788,14 +4861,14 @@ type_decl_index_ranked := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), 
   if not wm.found { return first }
   mut best : i64 = 0 - 1
   mut besti := first
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < upto {
     d := deref(decl_get(decls, i))
     if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, s, n) {
       r := lower_layout::type_mod_rank_from(src, d.mod_start, d.mod_len, wm.s, wm.n)
       if r > best { best = r; besti = i + 1 }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   besti
 }
@@ -4814,7 +4887,7 @@ sema_type_alias_chain_reject := fn(d : Decl, decls : ptr(rt::Vec), upto : usize,
   if tl == 0 { return 0 }
   target := base_type_name(src, ts, tl)
   if target.n == 0 { return 0 }
-  mut i : usize = 0
+  mut i := sni_first(decls, src, target.s, target.n)
   while i < upto {
     td := deref(decl_get(decls, i))
     if td.kind == 0 and td.name_len != 0 and streq(src, td.name_start, td.name_len, target.s, target.n) {
@@ -4823,7 +4896,7 @@ sema_type_alias_chain_reject := fn(d : Decl, decls : ptr(rt::Vec), upto : usize,
         return located_err(d.name_start)
       }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   0
 }
@@ -5868,14 +5941,14 @@ sema_unknown_type_ctor_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : us
   if qualified_type_name_known(decls, src, lit.s, lit.n) { return VSpan(s = 0, n = 0) }
   if callee_is_generic(decls, upto, src, lit.s, lit.n) { return VSpan(s = 0, n = 0) }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, lit.s, lit.n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.kind == 0 and d.alias_tl != 0 and streq(src, d.name_start, d.name_len, lit.s, lit.n) {
       ah := base_type_name(src, d.alias_ts, d.alias_tl)
       if callee_is_generic(decls, upto, src, ah.s, ah.n) { return VSpan(s = 0, n = 0) }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   VSpan(s = lit.s, n = lit.n)
 }
@@ -6465,7 +6538,7 @@ sema_direct_call_decl_idx := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8
   mut own_hits := 0
   mut global := 0 - 1
   mut global_hits := 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, tail_s, tail_n)
   while i < upto {
     d := deref(decl_get(decls, i))
     same := d.kind == 1 and d.is_generic == false and d.arity == nargs and streq(src, d.name_start, d.name_len, tail_s, tail_n)
@@ -6484,7 +6557,7 @@ sema_direct_call_decl_idx := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8
         }
       }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if head_n != 0 {
     if hits == 1 { return chosen }
@@ -6558,7 +6631,7 @@ sema_concrete_named_type := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8)
   mut qualified_hits := 0
   mut own_hits := 0
   mut global_hits := 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, name_s, name_n)
   while i < upto {
     d := deref(decl_get(decls, i))
     if d.kind == want and d.is_generic == false and streq(src, d.name_start, d.name_len, name_s, name_n) {
@@ -6569,7 +6642,7 @@ sema_concrete_named_type := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8)
         if sema_mod_seg_eq(src, d.mod_start, d.mod_len, ctx_s, ctx_l) { own_hits += 1 }
       }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if mod_n != 0 { return qualified_hits == 1 }
   if own_hits == 1 { return true }
@@ -7671,13 +7744,13 @@ sema_range_slice_elem_ty := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec),
 ## this lookup never recurses or turns an unresolved name into a guessed type expression.
 sema_direct_type_alias_span := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), name : VSpan) -> VSpan {
   mut r := VSpan(s = 0, n = 0)
-  mut i : usize = 0
+  mut i := sni_first(decls, src, name.s, name.n)
   while i < upto {
     d := deref(decl_get(decls, i))
     if d.kind == 0 and d.alias_tl != 0 and streq(src, d.name_start, d.name_len, name.s, name.n) {
       r = VSpan(s = d.alias_ts, n = d.alias_tl)
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   r
 }
@@ -8013,7 +8086,7 @@ global_type_span_in_mod := fn(decls : ptr(rt::Vec), src : ptr(u8), upto : usize,
 global_type_span_scoped := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ms : usize, ml : usize, any_mod : bool) -> VSpan {
   cnt := rt::vec_len(deref(decls))
   mut r := VSpan(s = 0, n = 0)
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     in_mod := any_mod or streq(src, d.mod_start, d.mod_len, ms, ml)
@@ -8021,7 +8094,7 @@ global_type_span_scoped := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
       lts := local_type_span(src, d.name_start, d.name_len)
       r = VSpan(s = lts.s, n = lts.n)
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   r
 }
@@ -8032,7 +8105,7 @@ global_struct_type_span := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   ann := global_type_span(decls, src, s, n)
   if ann.n != 0 and struct_decl_of(decls, src, ann.s, ann.n) >= 0 { return ann }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.is_fn == false and d.kind == 0 and streq(src, d.name_start, d.name_len, s, n) {
@@ -8043,7 +8116,7 @@ global_struct_type_span := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
         if kind_is_struct(call_ty.kind) and call_ty.nl != 0 { return VSpan(s = call_ty.ns, n = call_ty.nl) }
       }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   VSpan(s = 0, n = 0)
 }
@@ -8090,10 +8163,11 @@ sema_name_owner_is_enum := fn(decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(
 sema_global_name_anywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   mut i : usize = 0
   cnt := rt::vec_len(deref(decls))
+  i = sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if sema_is_global_decl(d, src) and streq(src, d.name_start, d.name_len, s, n) { return true }
-    i += 1
+    i = sni_next(decls, i)
   }
   false
 }
@@ -8636,11 +8710,11 @@ sema_call_returns_aggregate := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr
   cnt := rt::vec_len(deref(decls))
   mut chosen : i64 = -1
   mut matches := 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, cs.s, cs.n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.kind == 1 and d.arity == nargs and streq(src, d.name_start, d.name_len, cs.s, cs.n) { chosen = i64(i); matches += 1 }
-    i += 1
+    i = sni_next(decls, i)
   }
   if chosen < 0 or matches != 1 { return false }
   d := deref(decl_get(decls, usize(chosen)))
@@ -8767,7 +8841,10 @@ sema_const_binding_head := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, n
   mut r := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
   if nl == 0 or cl == 0 { return r }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  ## the declarations of this name and the nameless projections, merged in declaration order
+  mut nn := sni_first(decls, src, ns, nl)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
   while i < cnt {
     b := deref(decl_get(decls, i))
     if not b.is_fn and b.kind == lower_layout::DECL_KIND_VALUE and b.arity == 0 and b.ret_tl != 0 and sema_mod_seg_eq(src, b.mod_start, b.mod_len, cs, cl) {
@@ -8781,7 +8858,9 @@ sema_const_binding_head := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, n
         if g.qual { r = g }
       }
     }
-    i += 1
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
   }
   r
 }
@@ -9158,11 +9237,11 @@ match_scrut_enum_ty := fn(sc : ptr(Expr), decls : ptr(rt::Vec), upto : usize, sr
 enum_coverage_gap := fn(head : Option(ptr(mut Arm)), decls : ptr(rt::Vec), src : ptr(u8), ens : usize, enl : usize) -> bool {
   ncnt := rt::vec_len(deref(decls))
   mut edi : i64 = 0 - 1
-  mut di : usize = 0
+  mut di := sni_first(decls, src, ens, enl)
   while di < ncnt {
     d := deref(decl_get(decls, di))
     if d.kind == 3 and streq(src, d.name_start, d.name_len, ens, enl) { edi = i64(di) }
-    di += 1
+    di = sni_next(decls, di)
   }
   if edi < 0 { return false }
   ed := deref(decl_get(decls, usize(edi)))
@@ -9442,13 +9521,14 @@ comptime_expr_kind := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
       }
       mut i : usize = 0
       mut result := TyKind.TyUnknown
+      i = sni_first(decls, src, vs, vl)
       while i < upto {
         d := deref(decl_get(decls, i))
         if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0
            and local_is_mut(src, d.name_start) == false and streq(src, d.name_start, d.name_len, vs, vl) {
           result = comptime_expr_kind(d.value, decls, i, src, locals, nloc, depth + 1)
         }
-        i += 1
+        i = sni_next(decls, i)
       }
       result
     }
@@ -10985,7 +11065,7 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
   mut hit : usize = 0
   mut found : usize = 0
   mut found_by_span := false
-  mut i : usize = 0
+  mut i := sni_first_of(decls, sema_tail_hash(src, cs, cl))
   while i < upto {
     d := deref(decl_get(decls, i))
     if d.is_fn and d.name_start == cs and d.name_len == cl {
@@ -10999,7 +11079,7 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
       found = i
       if nc == 1 { break }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if hit == 1 and (found_by_span or nc != 0) {
     fd := deref(decl_get(decls, found))
@@ -11021,7 +11101,7 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
     }
     mut shi : usize = 0
     mut sfound : usize = 0
-    mut si : usize = 0
+    mut si := sni_first(decls, src, nm.s, nm.n)
     while si < upto {
       sd := deref(decl_get(decls, si))
       if sd.is_fn and sd.kind == lower_layout::DECL_KIND_SYSCALL {
@@ -11037,7 +11117,7 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
           }
         }
       }
-      si += 1
+      si = sni_next(decls, si)
     }
     if shi == 1 {
       sfd := deref(decl_get(decls, sfound))
@@ -11210,7 +11290,7 @@ sema_rec_alias_target := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
   mut rn : usize = 0
   mut best : i64 = 0 - 2
   mut at_best : usize = 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.kind == lower_layout::DECL_KIND_VALUE and d.alias_tl != 0 and streq(src, d.name_start, d.name_len, s, n) {
@@ -11219,7 +11299,7 @@ sema_rec_alias_target := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
       if r > best { best = r; at_best = 1; rs = d.alias_ts; rn = d.alias_tl }
       else if r == best { at_best += 1 }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if at_best != 1 { return VSpan(s = 0, n = 0) }
   VSpan(s = rs, n = rn)
@@ -11463,7 +11543,7 @@ sema_vty_syscall := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), decls 
   cnt := rt::vec_len(deref(decls))
   mut hit : Option(u64) = Option(u64).None
   mut nhit : usize = 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, cs, cl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL and (d.name_start == cs or streq(src, d.name_start, d.name_len, cs, cl)) {
@@ -11471,7 +11551,7 @@ sema_vty_syscall := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), decls 
       hit = Option(u64).Some(u64(i))
       nhit = nhit + 1
     }
-    i = i + 1
+    i = sni_next(decls, i)
   }
   if nhit != 1 { return ir::vty_unknown() }
   match hit {
@@ -12085,7 +12165,10 @@ sema_rec_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, w
   }
   if not wm.found { return Option(u64).None }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  ## the declarations of this name and the nameless projections, merged in declaration order
+  mut nn := sni_first(decls, src, s, n)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl != 0 and sema_mod_seg_eq(src, d.mod_start, d.mod_len, wm.s, wm.n) {
@@ -12101,7 +12184,9 @@ sema_rec_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, w
         if pg.qual { return sema_rec_qual(decls, src, pg.ms, pg.ns + pg.nl - pg.ms, s, n, wm, want_fn) }
       }
     }
-    i += 1
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
   }
   Option(u64).None
 }
@@ -12155,7 +12240,7 @@ sema_rec_pick_by := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usi
   mut at_best : usize = 0
   mut same_sig := true
   mut fi0 : usize = 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, ns, nl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     mut kind_ok := d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL
@@ -12174,7 +12259,7 @@ sema_rec_pick_by := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usi
         if d.is_generic or f0.is_generic or d.ret_tl == 0 or not streq(src, d.ret_ts, d.ret_tl, f0.ret_ts, f0.ret_tl) or not streq(src, d.mod_start, d.mod_len, f0.mod_start, f0.mod_len) { same_sig = false }
       }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if hits == 1 { return found }
   if hits == 0 or best < 0 { return Option(u64).None }
@@ -12200,7 +12285,7 @@ sema_rec_head_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : 
   mut ts : usize = 0
   mut tl : usize = 0
   mut hits : usize = 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, hs, hl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and streq(src, d.name_start, d.name_len, hs, hl) {
@@ -12211,7 +12296,7 @@ sema_rec_head_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : 
         if rv.n != 0 { ts = rv.s; tl = rv.n; hits += 1 }
       }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if hits != 1 or not sema_head_is_module(decls, src, ts, tl) { return sema_spell_none() }
   sema_spell_at(ts, tl)
@@ -12221,7 +12306,7 @@ sema_rec_head_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : 
 sema_rec_head_alias_in := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize, wm : SpanMod) -> ir::TySpell {
   if not wm.found { return sema_spell_none() }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, hs, hl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and streq(src, d.name_start, d.name_len, hs, hl) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, wm.s, wm.n) {
@@ -12237,7 +12322,7 @@ sema_rec_head_alias_in := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl
       if tl != 0 and sema_head_is_module(decls, src, ts, tl) { return sema_spell_at(ts, tl) }
       return sema_spell_none()
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   sema_spell_none()
 }
@@ -12355,11 +12440,11 @@ sema_type_decl_q := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
       cnt := rt::vec_len(deref(decls))
       mut found : usize = 0
       mut hits : usize = 0
-      mut i : usize = 0
+      mut i := sni_first(decls, src, g.ns, g.nl)
       while i < cnt {
         d := deref(decl_get(decls, i))
         if (d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM) and streq(src, d.name_start, d.name_len, g.ns, g.nl) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, h.s, h.n) { found = i + 1; hits += 1 }
-        i += 1
+        i = sni_next(decls, i)
       }
       if hits != 1 { return 0 }
       return found
@@ -12383,14 +12468,14 @@ sema_qual_scalar_target := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
       mut ts : usize = 0
       mut tl : usize = 0
       mut hits : usize = 0
-      mut i : usize = 0
+      mut i := sni_first(decls, src, g.ns, g.nl)
       while i < cnt {
         d := deref(decl_get(decls, i))
         if streq(src, d.name_start, d.name_len, g.ns, g.nl) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, h.s, h.n) {
           if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 1 and d.ret_tl != 0 and sema_brand_is_decl(src, d.name_start, d.name_len) { ts = d.ret_ts; tl = d.ret_tl; hits += 1 }
           else if d.kind == lower_layout::DECL_KIND_VALUE and d.alias_tl != 0 { ts = d.alias_ts; tl = d.alias_tl; hits += 1 }
         }
-        i += 1
+        i = sni_next(decls, i)
       }
       if hits != 1 { return VSpan(s = 0, n = 0) }
       return VSpan(s = ts, n = tl)
@@ -12632,14 +12717,14 @@ sema_spell_call_more := fn(e : ptr(Expr), cs : usize, cl : usize, na : usize, ah
       cnt := rt::vec_len(deref(decls))
       mut pick : Option(u64) = Option(u64).None
       mut hits : usize = 0
-      mut i : usize = 0
+      mut i := sni_first(decls, src, cs, cl)
       while i < cnt {
         d := deref(decl_get(decls, i))
         if d.kind == lower_layout::DECL_KIND_FN and streq(src, d.name_start, d.name_len, cs, cl) and sema_rec_arity_ok(d, u64(na), src) and sema_first_value_param_takes(d, rsp, decls, src) {
           hits += 1
           pick = Option(u64).Some(u64(i))
         }
-        i += 1
+        i = sni_next(decls, i)
       }
       if hits != 1 { return sema_spell_none() }
       match pick {
@@ -18950,13 +19035,15 @@ sema_bad_typeinfo_field_stmts := fn(head : Option(ptr(mut Stmt)), src : ptr(u8),
 type_is_owning := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), tns : usize, tnl : usize) -> bool {
   mut res := false
   if tnl == 0 { return res }
-  for i in 0..upto {
+  mut i := sni_first(decls, src, tns, tnl)
+  while i < upto {
     d := deref(decl_get(decls, i))
     if (d.kind == 1 or d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, tns, tnl) {
       p := d.name_start + d.name_len
       mut k : usize = 0
       while k < 64 { if str_at((src + p + k), 7) == "@owning" { res = true } ; k = k + 1 }
     }
+    i = sni_next(decls, i)
   }
   res
 }
@@ -21841,7 +21928,7 @@ sema_slice_sugar_reject := fn(d : Decl, src : ptr(u8)) -> usize {
 ## while still refusing an ordinary value binding whose RHS merely happens to be an identifier.
 sema_type_alias_known := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.kind == 0 and d.alias_tl != 0 and streq(src, d.name_start, d.name_len, s, n) {
@@ -21852,7 +21939,7 @@ sema_type_alias_known := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
       if w == "ptr" or w == "fn" or w == "bits8" or w == "bits16" or w == "bits32" or w == "bits64" { return true }
       if brand_underlying(decls, src, rhs.s, rhs.n).n != 0 { return true }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   false
 }
@@ -21896,11 +21983,11 @@ sema_signature_type_head_unknown := fn(ph : Option(ptr(mut Param)), decls : ptr(
 ## desugars both to an `is_generic` decl that is not a fn (a generic FN is `is_generic` and `is_fn`).
 sema_type_fn_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.is_generic and d.is_fn == false and streq(src, d.name_start, d.name_len, s, n) { return true }
-    i += 1
+    i = sni_next(decls, i)
   }
   false
 }
@@ -22067,12 +22154,12 @@ qualified_generic_span_reject := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : us
   ## its existing validators.
   mut generic_head := false
   cnt := rt::vec_len(deref(decls))
-  mut di : usize = 0
+  mut di := sni_first(decls, src, hs, hn)
   while di < cnt {
     gd := deref(decl_get(decls, di))
     if (gd.kind == 2 or gd.kind == 3) and gd.is_generic
        and streq(src, gd.name_start, gd.name_len, hs, hn) { generic_head = true }
-    di += 1
+    di = sni_next(decls, di)
   }
   if generic_head == false { return 0 }
   mut i := 0
@@ -22535,14 +22622,14 @@ sema_gref_split := fn(src : ptr(u8), s : usize, n : usize) -> SemaGRef {
 sema_vis_pair := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize, ns : usize, nl : usize, cs : usize, cl : usize, k1 : u8, k2 : u8) -> usize {
   if hl == 0 or nl == 0 { return 0 }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, ns, nl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if (d.kind == k1 or d.kind == k2) and d.name_len != 0
        and streq(src, d.name_start, d.name_len, ns, nl)
        and sema_mod_seg_eq(src, d.mod_start, d.mod_len, hs, hl)
        and sema_decl_visible_from(src, d, cs, cl) == false { return ns }
-    i += 1
+    i = sni_next(decls, i)
   }
   0
 }
@@ -22662,7 +22749,10 @@ sema_projection_head_for := fn(src : ptr(u8), rs : usize, rl : usize, ns : usize
 ## storage. Private targets are still rejected by sema_vis_declared before any body reaches this helper.
 sema_bound_name_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, cs : usize, cl : usize) -> bool {
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  ## the declarations of this name and the nameless projections, merged in declaration order
+  mut nn := sni_first(decls, src, s, n)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl != 0
@@ -22670,7 +22760,9 @@ sema_bound_name_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, 
       if d.name_len != 0 and streq(src, d.name_start, d.name_len, s, n) { return true }
       if d.name_len == 0 and sema_projection_head_for(src, d.ret_ts, d.ret_tl, s, n).qual { return true }
     }
-    i += 1
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
   }
   false
 }
@@ -22681,7 +22773,10 @@ sema_bound_name_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, 
 sema_binding_resolves := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize, k1 : u8, k2 : u8) -> bool {
   if nl == 0 or cl == 0 { return false }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  ## the declarations of this name and the nameless projections, merged in declaration order
+  mut nn := sni_first(decls, src, ns, nl)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
   while i < cnt {
     b := deref(decl_get(decls, i))
     if b.is_fn == false and b.kind == 0 and b.arity == 0 and b.ret_tl != 0
@@ -22698,16 +22793,18 @@ sema_binding_resolves := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl 
         if g.qual { hs = g.ms; hl = g.ml; ts = g.ns; tl = g.nl }
       }
       if hl != 0 {
-        mut j : usize = 0
+        mut j := sni_first(decls, src, ts, tl)
         while j < cnt {
           d := deref(decl_get(decls, j))
           if (d.kind == k1 or d.kind == k2) and streq(src, d.name_start, d.name_len, ts, tl)
              and sema_mod_head_matches(src, d.mod_start, d.mod_len, hs, hl) { return true }
-          j += 1
+          j = sni_next(decls, j)
         }
       }
     }
-    i += 1
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
   }
   false
 }
@@ -22723,7 +22820,7 @@ sema_type_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   cnt := rt::vec_len(deref(decls))
   mut hits := 0
   mut anypub := false
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, s, n) {
@@ -22731,7 +22828,7 @@ sema_type_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
       if decl_is_pub(src, d.name_start) { anypub = true }
       if sema_mod_head_matches(src, d.mod_start, d.mod_len, cs, cl) or sema_mod_anc_rank(src, d.mod_start, d.mod_len, cs, cl) >= 0 { return 0 }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if hits <= 1 or anypub { return 0 }
   if sema_binding_resolves(decls, src, s, n, cs, cl, 2, 3) { return 0 }
@@ -22743,13 +22840,13 @@ sema_type_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
 ## where a full scan is preferable to importing lower's mutable resolver state.
 sema_callee_arity_collision := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, cs : usize, cl : usize) -> bool {
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if (d.kind == 1 or d.kind == 4) and streq(src, d.name_start, d.name_len, s, n)
        and sema_mod_head_matches(src, d.mod_start, d.mod_len, cs, cl) == false
        and sema_mod_anc_rank(src, d.mod_start, d.mod_len, cs, cl) < 0 {
-      mut j : usize = 0
+      mut j := sni_first(decls, src, s, n)
       while j < cnt {
         e := deref(decl_get(decls, j))
         if j != i and (e.kind == 1 or e.kind == 4) and streq(src, e.name_start, e.name_len, s, n)
@@ -22757,10 +22854,10 @@ sema_callee_arity_collision := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize
            and sema_mod_anc_rank(src, e.mod_start, e.mod_len, cs, cl) < 0
            and e.arity == d.arity and e.is_generic == d.is_generic
            and sema_mod_seg_eq(src, e.mod_start, e.mod_len, d.mod_start, d.mod_len) == false { return true }
-        j += 1
+        j = sni_next(decls, j)
       }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   false
 }
@@ -22773,7 +22870,7 @@ sema_callee_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
   cnt := rt::vec_len(deref(decls))
   mut hits := 0
   mut generic := false
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if (d.kind == 1 or d.kind == 4) and streq(src, d.name_start, d.name_len, s, n) {
@@ -22781,7 +22878,7 @@ sema_callee_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
       if sema_mod_head_matches(src, d.mod_start, d.mod_len, cs, cl) or sema_mod_anc_rank(src, d.mod_start, d.mod_len, cs, cl) >= 0 { return 0 }
       hits += 1
     }
-  i += 1
+    i = sni_next(decls, i)
   }
   ## Generic calls have an additional resolver-owned tie-break (leading type-argument count and
   ## generic arity), so this non-generic mirror must not preempt it. The §3 reject family here is the
@@ -22822,7 +22919,7 @@ sema_bare_private := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   if sema_gref_split(src, s, n).qual { return 0 }
   cnt := rt::vec_len(deref(decls))
   mut hits := 0
-  mut i : usize = 0
+  mut i := sni_first(decls, src, s, n)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if (d.kind == k1 or d.kind == k2) and d.name_len != 0 and streq(src, d.name_start, d.name_len, s, n) {
@@ -22831,7 +22928,7 @@ sema_bare_private := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
          or decl_is_pub(src, d.name_start) { return 0 }
       hits += 1
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if hits == 0 { return 0 }
   if sema_binding_resolves(decls, src, s, n, cs, cl, k1, k2) { return 0 }
@@ -22843,13 +22940,13 @@ sema_bare_private := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
 sema_vis_reexport := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize, ns : usize, nl : usize) -> usize {
   if hl == 0 or nl == 0 { return 0 }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  mut i := sni_first(decls, src, ns, nl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.name_len != 0 and streq(src, d.name_start, d.name_len, ns, nl)
        and sema_mod_seg_eq(src, d.mod_start, d.mod_len, hs, hl)
        and decl_is_pub(src, d.name_start) == false { return ns }
-    i += 1
+    i = sni_next(decls, i)
   }
   0
 }
@@ -23104,7 +23201,7 @@ sema_global_ref_bad := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   mut any := false
   mut exact := false
   mut visible := false
-  mut i : usize = 0
+  mut i := sni_first(decls, src, g.ns, g.nl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if sema_is_global_decl(d, src) and streq(src, d.name_start, d.name_len, g.ns, g.nl) {
@@ -23120,7 +23217,7 @@ sema_global_ref_bad := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
         }
       } else if sema_mod_anc_rank(src, d.mod_start, d.mod_len, cs, cl) >= 0 { visible = true }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   if g.qual {
     if exact { return 0 }
@@ -23166,7 +23263,10 @@ sema_enum_global_array_binding := fn(decls : ptr(rt::Vec), src : ptr(u8), s : us
   z := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
   if n == 0 or cl == 0 { return z }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
+  ## the declarations of this name and the nameless projections, merged in declaration order
+  mut nn := sni_first(decls, src, s, n)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
   while i < cnt {
     b := deref(decl_get(decls, i))
     if b.is_fn == false and b.kind == 0 and b.arity == 0 and b.ret_tl != 0
@@ -23179,7 +23279,9 @@ sema_enum_global_array_binding := fn(decls : ptr(rt::Vec), src : ptr(u8), s : us
         if ph.qual { return SemaGRef(ms = ph.ms, ml = ph.ml, ns = s, nl = n, qual = true) }
       }
     }
-    i += 1
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
   }
   z
 }
@@ -23203,7 +23305,7 @@ sema_enum_global_array_use_bad := fn(base : ptr(Expr), decls : ptr(rt::Vec), upt
     ## visibility and enum-array classification exactly as the lower's binding_head_span path does.
     ba := sema_enum_global_array_binding(decls, src, g.ns, g.nl, cs, cl)
     if ba.qual {
-      mut ai : usize = 0
+      mut ai := sni_first(decls, src, ba.ns, ba.nl)
       while ai < cnt {
         ad := deref(decl_get(decls, ai))
         if sema_enum_global_array_decl(ad, decls, upto, src)
@@ -23213,7 +23315,7 @@ sema_enum_global_array_use_bad := fn(base : ptr(Expr), decls : ptr(rt::Vec), upt
           if not allow_root or not sema_enum_global_array_decl_lowerable(ad, decls, src) { return bv.s }
           return 0
         }
-        ai += 1
+        ai = sni_next(decls, ai)
       }
       ## The binding is known, but its target is not an enum-array global. Do not fall through to a
       ## same-name global from another module; the alias already determines what the source means.
@@ -23223,17 +23325,17 @@ sema_enum_global_array_use_bad := fn(base : ptr(Expr), decls : ptr(rt::Vec), upt
   }
   mut best := 0 - 1
   if not g.qual {
-    mut bi : usize = 0
+    mut bi := sni_first(decls, src, g.ns, g.nl)
     while bi < cnt {
       bd := deref(decl_get(decls, bi))
       if sema_is_global_decl(bd, src) and streq(src, bd.name_start, bd.name_len, g.ns, g.nl) {
         br := sema_mod_anc_rank(src, bd.mod_start, bd.mod_len, cs, cl)
         if br > best { best = br }
       }
-      bi += 1
+      bi = sni_next(decls, bi)
     }
   }
-  mut i : usize = 0
+  mut i := sni_first(decls, src, g.ns, g.nl)
   while i < cnt {
     d := deref(decl_get(decls, i))
     if sema_enum_global_array_decl(d, decls, upto, src) and streq(src, d.name_start, d.name_len, g.ns, g.nl) {
@@ -23243,7 +23345,7 @@ sema_enum_global_array_use_bad := fn(base : ptr(Expr), decls : ptr(rt::Vec), upt
       } else if sema_mod_anc_rank(src, d.mod_start, d.mod_len, cs, cl) == best { visible = true }
       if visible and (not allow_root or not sema_enum_global_array_decl_lowerable(d, decls, src)) { return bv.s }
     }
-    i += 1
+    i = sni_next(decls, i)
   }
   0
 }
