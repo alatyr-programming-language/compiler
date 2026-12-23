@@ -1721,6 +1721,19 @@ check_a64_ir_program() {
   fi
 }
 
+# #2190, #2194 — `aarch64-ir` refuses the program <src> (a printf format) with <reason> at a source location,
+# on stderr, with nothing on stdout and exit 1.
+check_a64_ir_refusal() { # name, reason, src
+  local d="$T/a64_ir_ref_$1" rc
+  mkdir -p "$d"; printf "$3" > "$d/p.al"
+  "$CC" aarch64-ir "$d/p.al" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/p.s" ] && grep -q "cannot be emitted: $2 at .*p\.al:[0-9]*:[0-9]*\$" "$d/p.err"; then
+    echo "ok   a64_ir_refusal($1)"
+  else
+    echo "FAIL a64_ir_refusal($1): rc=$rc, stdout $(wc -c < "$d/p.s") bytes"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  fi
+}
+
 # `docs/ir.md` slice 0b — the twins fold a `comptime if build.<flag>` with x86's own function
 # (`lower::ctfold::closed_cond_fold`), so a flag the selected profile does not carry is refused alike on
 # every backend; before, the twins left the `comptime if` unfolded and trapped at run time.
@@ -1759,13 +1772,65 @@ _e2e_a64() { # verb, label, name, want
   command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $n: aarch64 toolchain absent"; return; }
   src="$E2E_TEST/$n.al"
   [ -f "$src" ] || { echo "MISS $n: no $src"; fail=1; return; }
-  s="$T/e2e_$n.s"; o="$T/e2e_$n.o"; elf="$T/e2e_$n.elf"
+  s="$T/e2e_${n//\//_}.s"; o="$T/e2e_${n//\//_}.o"; elf="$T/e2e_${n//\//_}.elf"
   "$CC" "$verb" "$src" > "$s" 2>/dev/null || { echo "FAIL $lb: emit"; fail=1; return; }
   aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $lb: as"; fail=1; return; }
   aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $lb: ld"; fail=1; return; }
   _e2e_exec qemu-aarch64 "$elf" >/dev/null 2>&1; got=$?   # ulimit -c 0 is set in the prologue; a brk trap must not dump a core
   if _e2e_runtime_failure "$lb" "$got"; then return; fi
   if [ "$got" = "$want" ]; then echo "ok   $lb: $got"; else echo "FAIL $lb: got $got want $want"; fail=1; fi
+}
+
+## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
+## declare a generic `pick` that answers a different argument. Held here and not in test/: the aarch64,
+## riscv64 and wat verbs take the root's `pick` for `m`'s and answer 2 (#41), a wrong value the
+## cross-backend ratchet does not admit.
+ir_a64_instances_held_test() {
+  local d="$T/ir_a64_instances_held_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL ir_a64_instances: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+## #2190: `aarch64-ir` on a package of generic instances. `pick` is declared in the root and in `m`, and
+## the two answer different arguments; each is used at `u64` and at `u8`. Every function is built from the
+## shared IR, so the program also runs where no legacy emitter defines an instance.
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2190-instances",
+    ),
+  ],
+)
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+## `m`'s own generic `pick` answers its second argument; the root's answers the first.
+pick := fn(T : type, a : T, b : T) -> T { b }
+pub wide := fn(a : u64, b : u64) -> u64 { pick(u64, a, b) }
+pub narrow := fn(a : u8, b : u8) -> u8 { pick(u8, a, b) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+## `aarch64-ir` (#2190): generic instances with no legacy emitter beside them. `pick` is a generic of this
+## module and, with the arguments' order reversed, of `m`; each is used at `u64` and at `u8`, so the program
+## holds four instances whose labels differ only in the module or in the type.
+pick := fn(T : type, a : T, b : T) -> T { a }
+main := fn() -> u64 {
+  w := pick(u64, 1000, 7)
+  n := pick(u8, 200, 3)
+  if w != 1000 or n != 200 { return 1 }
+  if m::wide(1000, 7) != 7 { return 2 }
+  if m::narrow(200, 3) != 3 { return 3 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir package 42
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
@@ -21084,6 +21149,13 @@ check_twin_build_flag
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
 ## direct calls, value+statement `if`, `while`, `return`.
 run_a64_ir ir_a64_stack_args 42
+## generic instances: called and defined under one label, a `T` result at its own width
+run_a64_ir ir40_generic_two_targs_narrow 42
+ir_a64_instances_held_test
+run_a64_ir ir_a64_own_start 42
+## a short function with a float, after a longer one was selected
+check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
+check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
