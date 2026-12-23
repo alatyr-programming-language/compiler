@@ -1651,6 +1651,19 @@ check_a64_ir_program() {
   fi
 }
 
+# #2190, #2194 — `aarch64-ir` refuses the program <src> (a printf format) with <reason> at a source location,
+# on stderr, with nothing on stdout and exit 1.
+check_a64_ir_refusal() { # name, reason, src
+  local d="$T/a64_ir_ref_$1" rc
+  mkdir -p "$d"; printf "$3" > "$d/p.al"
+  "$CC" aarch64-ir "$d/p.al" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/p.s" ] && grep -q "cannot be emitted: $2 at .*p\.al:[0-9]*:[0-9]*\$" "$d/p.err"; then
+    echo "ok   a64_ir_refusal($1)"
+  else
+    echo "FAIL a64_ir_refusal($1): rc=$rc, stdout $(wc -c < "$d/p.s") bytes"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  fi
+}
+
 # `docs/ir.md` slice 0b — the twins fold a `comptime if build.<flag>` with x86's own function
 # (`lower::ctfold::closed_cond_fold`), so a flag the selected profile does not carry is refused alike on
 # every backend; before, the twins left the `comptime if` unfolded and trapped at run time.
@@ -1689,7 +1702,7 @@ _e2e_a64() { # verb, label, name, want
   command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $n: aarch64 toolchain absent"; return; }
   src="$E2E_TEST/$n.al"
   [ -f "$src" ] || { echo "MISS $n: no $src"; fail=1; return; }
-  s="$T/e2e_$n.s"; o="$T/e2e_$n.o"; elf="$T/e2e_$n.elf"
+  s="$T/e2e_${n//\//_}.s"; o="$T/e2e_${n//\//_}.o"; elf="$T/e2e_${n//\//_}.elf"
   "$CC" "$verb" "$src" > "$s" 2>/dev/null || { echo "FAIL $lb: emit"; fail=1; return; }
   aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $lb: as"; fail=1; return; }
   aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $lb: ld"; fail=1; return; }
@@ -13882,6 +13895,11 @@ check_twin_build_flag
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
 ## direct calls, value+statement `if`, `while`, `return`.
 run_a64_ir ir_a64_stack_args 42
+## generic instances: called and defined under one label, a `T` result at its own width
+run_a64_ir ir40_generic_two_targs_narrow 42
+run_a64_ir package/issue2190_instances/package 42
+run_a64_ir ir_a64_own_start 42
+check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42

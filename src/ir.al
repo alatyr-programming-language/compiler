@@ -3209,10 +3209,15 @@ pub select_input_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di :
 ## arguments `t`, built by `build_inst` (in the instance's record context) and verified as any function.
 ## The instance's label and convention are the selector's to check; `SiLegacy` keeps the legacy body.
 pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena) -> SelIn {
+  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = 0)
+  select_input_inst_why(p, decls, src, gi, ii, t, a, why)
+}
+## `select_input_inst`, answering in `why` what the builder refused and where, as `select_input_why`.
+pub select_input_inst_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena, in out why : BuildWhy) -> SelIn {
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), gi))
   d : Decl = deref(dp)
-  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  why.span = u64(d.name_start)
   ## #1781, as in `select_input`: the build reads the unerased tree, the legacy lowerers the erased one.
   ast::bitcast_identity_unerase()
   out : BuildOut = build_inst(p, decls, src, gi, ii, t, a, why)

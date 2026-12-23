@@ -11,9 +11,10 @@
 ## Names carry the `ap64_` prefix: same-stem child modules share one namespace (#871).
 (Decl) := ast
 
-## The reachable declarations, in the order they were first referenced (`queue`), and for each declaration
-## whether it is in that queue (`seen`, one word per declaration).
-Ap64Reach := struct { queue : ptr(mut ir::WBuf), seen : ptr(mut ir::WBuf) }
+## What the program reaches, in the order it was first referenced (`queue`), and for each entry whether it
+## is in that queue (`seen`). An entry below `ndecl` is that declaration; `ndecl + ii` is mono's generic
+## instance `ii`.
+Ap64Reach := struct { ndecl : usize, queue : ptr(mut ir::WBuf), seen : ptr(mut ir::WBuf) }
 
 ## How many functions the last `emit_a64_ir_program` refused; the verb exits 1 when any was.
 mut AP64_REFUSED : usize = 0
@@ -21,22 +22,41 @@ pub ap64_refused := fn() -> usize { AP64_REFUSED }
 
 ap64_put := fn(in out sb : rt::StrBuf, s : str) { k := rt::push_str(sb, s) }
 
-## Add declaration `di` once. Both tables were reserved for every declaration, so neither grows here.
-ap64_reach := fn(w : Ap64Reach, in out a : rt::Arena, di : usize) {
-  if ir::wb_get(w.seen, di) != 0 { return }
-  s := ir::wb_set(w.seen, di, 1)
-  q := ir::wb_push(w.queue, a, di)
+## Add entry `e` once. Both tables were reserved for every entry, so neither grows here.
+ap64_reach := fn(w : Ap64Reach, in out a : rt::Arena, e : usize) {
+  if ir::wb_get(w.seen, e) != 0 { return }
+  s := ir::wb_set(w.seen, e, 1)
+  q := ir::wb_push(w.queue, a, e)
 }
-## Add every declaration the program `p` of one function references. A generic instance is left out: the
-## selector refuses the call that names it, which is the line the user needs.
-ap64_reach_syms := fn(w : Ap64Reach, in out a : rt::Arena, p : ir::IrProg) {
+## Entry `e` as an index in mono's list; `None` when it is a plain declaration.
+ap64_inst := fn(w : Ap64Reach, e : usize) -> Option(usize) {
+  if e < w.ndecl { return Option(usize).None }
+  Option(usize).Some(e - w.ndecl)
+}
+## The declaration of entry `e`: an instance's is its generic.
+ap64_decl := fn(w : Ap64Reach, e : usize) -> usize {
+  io : Option(usize) = ap64_inst(w, e)
+  match io {
+    Some(ii) => {
+      n : lower_layout::Inst = sa_inst_at(ii)
+      n.gi
+    }
+    None => { e }
+  }
+}
+## Add everything the program `p` of one function references. An instance mono did not collect is left out:
+## the selector refuses the call that names it, which is the line the user needs.
+ap64_reach_syms := fn(w : Ap64Reach, in out a : rt::Arena, p : ir::IrProg, src : ptr(u8)) {
   n := ir::prog_nsyms(p)
   mut i : usize = 0
   while i < n {
     s := ir::SymId(i)
     t : Option(ir::IrTArgs) = ir::sym_targs(p, s)
     match t {
-      Some(targs) => {}
+      Some(targs) => {
+        ii : Option(usize) = lower::mono_inst_index(src, ir::sym_decl(p, s), targs)
+        match ii { Some(k) => { ap64_reach(w, a, w.ndecl + k) }; None => {} }
+      }
       None => { ap64_reach(w, a, ir::sym_decl(p, s)) }
     }
     i = i + 1
@@ -44,11 +64,15 @@ ap64_reach_syms := fn(w : Ap64Reach, in out a : rt::Arena, p : ir::IrProg) {
 }
 
 ## Claim the label of function `d`: false when an earlier function of the program has the same text. An
-## overload set shares one, and so do `c` of module `a::b` and `b__c` of module `a`. `labels` holds the
-## claimed ones end to end, `ends` where each of them ends; both were reserved for every function.
-ap64_claim_label := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in out a : rt::Arena, src : ptr(u8), d : Decl) -> bool {
+## overload set shares one, and so do `c` of module `a::b` and `b__c` of module `a`, or the instance `f(u64)`
+## and a function `f__u64`. `labels` holds the claimed ones end to end, `ends` where each of them ends; both
+## were reserved for every function.
+ap64_claim_label := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in out a : rt::Arena, src : ptr(u8), d : Decl, inst : Option(usize)) -> bool {
   at := labels.len
-  a64_emit_fn_label(labels, src, d)
+  match inst {
+    Some(ii) => { sa_inst_label(labels, src, d, sa_inst_targs(ii)) }
+    None => { a64_emit_fn_label(labels, src, d) }
+  }
   n := labels.len - at
   mut from : usize = 0
   mut j : usize = 0
@@ -65,11 +89,16 @@ ap64_claim_label := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in 
   true
 }
 
-## `alatyr: aarch64-ir: <module>::<fn> cannot be emitted: ` — the head of a refusal line.
-ap64_refuse_head := fn(in out eb : rt::StrBuf, src : ptr(u8), d : Decl) {
+## `alatyr: aarch64-ir: <module>::<fn> cannot be emitted: ` — the head of a refusal line. An instance adds
+## its label, which says at what type arguments.
+ap64_refuse_head := fn(in out eb : rt::StrBuf, src : ptr(u8), d : Decl, inst : Option(usize)) {
   AP64_REFUSED = AP64_REFUSED + 1
   ap64_put(eb, "alatyr: aarch64-ir: ")
   ir::put_qual_name(eb, src, d)
+  match inst {
+    Some(ii) => { ap64_put(eb, " (instance "); sa_inst_label(eb, src, d, sa_inst_targs(ii)); ap64_put(eb, ")") }
+    None => {}
+  }
   ap64_put(eb, " cannot be emitted: ")
 }
 ## The rest of the line, ` at <file>:<line>:<col>`, and the line's flush.
@@ -116,13 +145,18 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
   mark := sb.len
   mut eb := rt::strbuf(a, 65536)
   cnt := rt::vec_len(deref(decls))
-  sw := ir::wb_new(a, cnt + 1)
-  qw := ir::wb_new(a, cnt + 1)
+  io : Option(ptr(mut lower_layout::IVec)) = lower::mono_insts_opt()
+  ninst := match io { Some(v) => { lower_layout::ivec_len(v) }; None => { 0 } }
+  sw := ir::wb_new(a, cnt + ninst + 1)
+  qw := ir::wb_new(a, cnt + ninst + 1)
   mut i : usize = 0
-  while i < cnt { z := ir::wb_push(sw, a, 0); i = i + 1 }
-  w := Ap64Reach(queue = qw, seen = sw)
-  ends := ir::wb_new(a, cnt + 1)
-  mut labels := rt::strbuf(a, 65536 + cnt * 256)
+  while i < cnt + ninst { z := ir::wb_push(sw, a, 0); i = i + 1 }
+  w := Ap64Reach(ndecl = cnt, queue = qw, seen = sw)
+  ends := ir::wb_new(a, cnt + ninst + 2)
+  mut labels := rt::strbuf(a, 65536 + (cnt + ninst) * 256)
+  ## The wrapper's own label; a `_start` the program declares is never reached (`d_compile_file_multi`).
+  ap64_put(labels, "_start")
+  sl := ir::wb_push(ends, a, labels.len)
   eo : Option(usize) = ap64_entry(decls, src, ems, eml)
   match eo {
     Some(e) => {
@@ -140,14 +174,15 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
   ir::ap_set_all_ir(true)
   mut k : usize = 0
   while k < ir::wb_len(w.queue) {
-    di := ir::wb_get(w.queue, k)
-    d : Decl = deref(lower_ctx::decl_get(decls, di))
+    e := ir::wb_get(w.queue, k)
+    d : Decl = deref(lower_ctx::decl_get(decls, ap64_decl(w, e)))
     if d.is_fn {
-      if not ap64_claim_label(labels, ends, a, src, d) {
-        ap64_refuse_head(eb, src, d)
+      inst : Option(usize) = ap64_inst(w, e)
+      if not ap64_claim_label(labels, ends, a, src, d, inst) {
+        ap64_refuse_head(eb, src, d, inst)
         ap64_put(eb, "another function of the program has the same label")
         ap64_refuse_tail(eb, src, d.name_start)
-      } else { ap64_fn(w, decls, di, d, sb, eb, src, a) }
+      } else { ap64_fn(w, decls, e, d, sb, eb, src, a) }
     }
     k = k + 1
   }
@@ -159,23 +194,24 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
   ap64_put(sb, ".data\n")
   k = 0
   while k < ir::wb_len(w.queue) {
-    d : Decl = deref(lower_ctx::decl_get(decls, ir::wb_get(w.queue, k)))
+    d : Decl = deref(lower_ctx::decl_get(decls, ap64_decl(w, ir::wb_get(w.queue, k))))
     if not d.is_fn { emit_a64_global(d, sb, decls, src, a) }
     k = k + 1
   }
 }
 ## One reachable function: its code and what it references, or its refusal. Its IR lives in a copy of `a`,
 ## given back when it is done.
-ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), di : usize, d : Decl, in out sb : rt::StrBuf, in out eb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
+ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), e : usize, d : Decl, in out sb : rt::StrBuf, in out eb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
   mut fa := a
   p := ir::prog_new(fa)
   mut why := ir::build::BuildWhy(c = ir::Construct.CEmpty, w = ir::build::NyWhy.NwOutside, span = u64(d.name_start))
+  inst : Option(usize) = ap64_inst(w, e)
   vf := ir::verify_failures()
-  r : A64Sel = a64_isel_ir(p, decls, di, sb, src, fa, why)
+  r : A64Sel = a64_isel_ir(p, decls, ap64_decl(w, e), inst, sb, src, fa, why)
   match r {
-    AsSelected => { ap64_reach_syms(w, fa, p) }
+    AsSelected => { ap64_reach_syms(w, fa, p, src) }
     AsUnbuilt => {
-      ap64_refuse_head(eb, src, d)
+      ap64_refuse_head(eb, src, d, inst)
       if ir::verify_failures() != vf { ap64_put(eb, "the verifier refused its IR") } else {
         c : ir::Construct = why.c
         ap64_put(eb, "the shared IR does not build `")
@@ -185,10 +221,10 @@ ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), di : usize, d : Decl, in out 
       ap64_refuse_tail(eb, src, usize(why.span))
     }
     AsRefused(at) => {
-      ap64_refuse_head(eb, src, d)
+      ap64_refuse_head(eb, src, d, inst)
       ap64_put(eb, "the aarch64 selector does not select it")
       ap64_refuse_tail(eb, src, at)
-      ap64_reach_syms(w, fa, p)
+      ap64_reach_syms(w, fa, p, src)
     }
   }
 }
