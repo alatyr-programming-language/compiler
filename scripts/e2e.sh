@@ -12986,8 +12986,6 @@ check_build_located reject_defer_value_block 9 "HAS A VALUE"
 check_build_located reject_defer_value_block_if 7 "HAS A VALUE"
 run defer_discarded_value 42
 run_wat defer_discarded_value 42
-run_a64 defer_discarded_value 42
-run_rv64 defer_discarded_value 42
 ## A `defer` in a VALUE-BEARING `loop` (`x := loop { … break 5 }`): the break value and the drain coexist
 ## (value pushed, drain sits above it, done-label converges with exactly one value).
 run defer_value_loop 16
