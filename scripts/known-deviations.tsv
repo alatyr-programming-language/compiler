@@ -107,6 +107,7 @@ aarch64	test/comptime_resolves_args.al	run/133	#1193
 aarch64	test/comptime_typeinfo_arg.al	run/133	#1193
 aarch64	test/deep_arr_field_roots.al	run/133	#1194
 aarch64	test/deep_field_agg_if.al	run/133	#1191
+aarch64	test/defer_discarded_value.al	run/133	#1198
 aarch64	test/defer_drain_time.al	run/133	#1198
 aarch64	test/defer_lifo.al	run/133	#1198
 aarch64	test/defer_normal.al	run/133	#1198
@@ -884,6 +885,7 @@ riscv64	test/deep_arr_field_agg_elem.al	run/133	#1191
 riscv64	test/deep_arr_field_global.al	run/133	#1194
 riscv64	test/deep_arr_field_roots.al	run/133	#1191
 riscv64	test/deep_field_agg_if.al	run/133	#1191
+riscv64	test/defer_discarded_value.al	run/133	#1198
 riscv64	test/defer_drain_time.al	run/133	#1198
 riscv64	test/defer_lifo.al	run/133	#1198
 riscv64	test/defer_normal.al	run/133	#1198
