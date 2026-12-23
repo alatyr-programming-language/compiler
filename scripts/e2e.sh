@@ -7785,6 +7785,22 @@ check_reject_has value_expr_assign_call_reject "or a pointer dereference [module
 build_reject_has value_expr_assign_array_lit_reject "or a pointer dereference [module value_expr_assign_array_lit_reject, at line 12"
 check_reject_has value_expr_assign_array_lit_reject "or a pointer dereference [module value_expr_assign_array_lit_reject, at line 12"
 check_reject_has reject_cf13_opposite_sign_range "integers of opposite signedness"
+## #2061 -- the other ranges with no common type: a brand and another type, two brands, a constant bound
+## that does not fit the other's type; and `comptime for` by the same rule. The wider bound types `i`.
+check_build_located reject_cf13_brand_range 9 "brand conversion"
+check_build_located reject_cf13_two_brands_range 10 "brand conversion"
+check_build_located reject_cf13_neg_literal_bound 7 "type mismatch"
+check_build_located reject_cf13_wide_literal_bound 7 "type mismatch"
+check_build_located reject_cf13_const_expr_bound 7 "type mismatch"
+check_build_located reject_cf13_comptime_for_range 9 "integers of opposite signedness"
+run cf13_range_elem_is_wider_bound 42
+run_a64 cf13_range_elem_is_wider_bound 42
+run_rv64 cf13_range_elem_is_wider_bound 42
+run_wat cf13_range_elem_is_wider_bound 42
+run cf13_range_const_expr_bound 42
+run_a64 cf13_range_const_expr_bound 42
+run_rv64 cf13_range_const_expr_bound 42
+run_wat cf13_range_const_expr_bound 42
 check_accept cf13_same_sign_range_widen
 run cf13_same_sign_range_widen 42
 run_a64 cf13_same_sign_range_widen 42
