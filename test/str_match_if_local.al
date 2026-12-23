@@ -9,13 +9,13 @@ P := struct { a : u64, b : u64 }
 E := enum { Some(u64), None }
 main := fn() -> u64 {
   n : u64 = 0
-  s := match n { 0 => "hello", _ => "x" }        ## str via match: "hello" (len 5)
+  s := match n { 0 => "hello"; _ => "x" }        ## str via match: "hello" (len 5)
   c : bool = false
   t := if c { "hi" } else { "world!" }            ## str via if: "world!" (len 6)
-  p := match n { 0 => P(a = 20, b = 2), _ => P(a = 0, b = 0) }   ## struct via match: (20,2)
+  p := match n { 0 => P(a = 20, b = 2); _ => P(a = 0, b = 0) }   ## struct via match: (20,2)
   e := if c { E.None } else { E.Some(4) }         ## enum via if: Some(4)
-  tu := match n { 0 => (3, 2), _ => (0, 0) }      ## tuple via match: (3,2)
-  ev := match e { E::Some(x) => x, E::None => 0 } ## 4
+  tu := match n { 0 => (3, 2); _ => (0, 0) }      ## tuple via match: (3,2)
+  ev := match e { E::Some(x) => x; E::None => 0 } ## 4
   ## 5 + 6 + (20+2) + 4 + (3+2) = 42
   s.len + t.len + p.a + p.b + ev + tu.0 + tu.1
 }

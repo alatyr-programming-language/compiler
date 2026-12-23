@@ -32,51 +32,51 @@ mut G : Holder = Holder(t = Tag.Blue)
 ## the discriminant-0 variant is written FIRST: a compare-against-0 dispatch matches no arm.
 in_order := fn(v : Tag) -> u64 {
   h := Holder(t = v)
-  match h.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match h.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## `Green` is written FIRST: a compare-against-0 dispatch takes THIS arm for every scrutinee.
 reordered := fn(v : Tag) -> u64 {
   h := Holder(t = v)
-  match h.t { Green => 22, Red => 11, Blue => 33, _ => 91 }
+  match h.t { Green => 22; Red => 11; Blue => 33; _ => 91 }
 }
 
 ## no wildcard: an unmatched tail value-match delivers the `movq $0` no-arm fallback.
 no_wild := fn(v : Tag) -> u64 {
   h := Holder(t = v)
-  match h.t { Red => 11, Green => 22, Blue => 33 }
+  match h.t { Red => 11; Green => 22; Blue => 33 }
 }
 
 elem := fn(i : u64) -> u64 {
   cs := [Tag.Red, Tag.Green, Tag.Blue]
-  match cs[i] { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match cs[i] { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 field_elem := fn(i : u64) -> u64 {
   h := Held(items = [Tag.Red, Tag.Green, Tag.Blue])
-  match h.items[i] { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match h.items[i] { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 elem_field := fn(i : u64) -> u64 {
   xs := [Holder(t = Tag.Red), Holder(t = Tag.Green), Holder(t = Tag.Blue)]
-  match xs[i].t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match xs[i].t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## the payload must bind through the materialized place, not just the discriminant.
 payload := fn(x : Pay) -> u64 {
   b := Boxed(p = x)
-  match b.p { A(v) => v, B(v) => v + 100 }
+  match b.p { A(v) => v; B(v) => v + 100 }
 }
 
 global_field := fn() -> u64 {
-  match G.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match G.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## CONTROL — binding the field to a local first already dispatched correctly on the parent.
 bound_local := fn(v : Tag) -> u64 {
   h := Holder(t = v)
   x := h.t
-  match x { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match x { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## CONTROL — the braced statement form already dispatched correctly on the parent.

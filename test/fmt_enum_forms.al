@@ -31,9 +31,9 @@ mkV := fn() -> W {
 main := fn() -> u64 {
   x := GE[0]
   y := GE[1]
-  s := match x { E::A(n) => n, E::B(n) => n * 10 }
-  t := match y { E::A(n) => n, E::B(n) => n * 10 }
+  s := match x { E::A(n) => n; E::B(n) => n * 10 }
+  t := match y { E::A(n) => n; E::B(n) => n * 10 }
   v := mkV()
-  w := match v { W::Some(p) => p.a + p.b + p.c + p.d + p.e + p.f + p.g, W::None => 0 }
+  w := match v { W::Some(p) => p.a + p.b + p.c + p.d + p.e + p.f + p.g; W::None => 0 }
   return s + t + w
 }

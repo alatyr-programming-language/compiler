@@ -27,53 +27,53 @@ Boxed := struct { p : Pay }
 ## the discriminant-0 variant is written FIRST: a pointer-as-discriminant store matches no arm at all.
 in_order := fn(v : Tag) -> u64 {
   h := Holder(t = v)
-  match h.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match h.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## `Green` is written FIRST, so a discriminant that lands on 0 takes THIS arm for every scrutinee.
 reordered := fn(v : Tag) -> u64 {
   h := Holder(t = v)
-  match h.t { Green => 22, Red => 11, Blue => 33, _ => 91 }
+  match h.t { Green => 22; Red => 11; Blue => 33; _ => 91 }
 }
 
 ## no wildcard: an unmatched arm chain delivers the backend's no-arm fallback instead of trapping here.
 no_wild := fn(v : Tag) -> u64 {
   h := Holder(t = v)
-  match h.t { Red => 11, Green => 22, Blue => 33 }
+  match h.t { Red => 11; Green => 22; Blue => 33 }
 }
 
 ## the enum field must not displace the scalar field that follows it.
 sized := fn(v : Tag) -> u64 {
   s := Sized(t = v, n = 7)
   if s.n != 7 { return 70 }
-  match s.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match s.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## the struct is built in a CALLEE and returned: the return-register field store is the same one-word site.
 mk := fn(v : Tag) -> Holder { Holder(t = v) }
 via_return := fn(v : Tag) -> u64 {
   h := mk(v)
-  match h.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match h.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## a field read feeding the next field write — correct only once the first field holds a discriminant.
 refeed := fn(v : Tag) -> u64 {
   h := Holder(t = v)
   k := Holder(t = h.t)
-  match k.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match k.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## a PAYLOAD-carrying enum param: both the discriminant and the payload word must reach the field.
 pay_param := fn(x : Pay) -> u64 {
   b := Boxed(p = x)
-  match b.p { A(v) => v, B(v) => v + 100, _ => 91 }
+  match b.p { A(v) => v; B(v) => v + 100; _ => 91 }
 }
 
 ## a PAYLOAD-carrying enum LOCAL: word 0 landed, the payload word was dropped.
 pay_local := fn() -> u64 {
   e := Pay.B(5)
   b := Boxed(p = e)
-  match b.p { A(v) => v, B(v) => v + 100, _ => 91 }
+  match b.p { A(v) => v; B(v) => v + 100; _ => 91 }
 }
 
 ## CONTROL — a ONE-WORD enum local into the same field already answered correctly, and must keep doing so
@@ -81,14 +81,14 @@ pay_local := fn() -> u64 {
 unit_local := fn() -> u64 {
   e := Tag.Green
   h := Holder(t = e)
-  match h.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match h.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 ## CONTROL — an enum-RETURNING call into the same field already answered correctly.
 green := fn() -> Tag { Tag.Green }
 from_call := fn() -> u64 {
   h := Holder(t = green())
-  match h.t { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match h.t { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 main := fn() -> u64 {

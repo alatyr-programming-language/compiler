@@ -4,8 +4,8 @@
 ## `fh := deref(arg_p(al_e))` binding inside an `if` in this match arm crashed before it could emit.
 main := fn() -> u64 {
   xs := match 0 {
-    0 => [42; 3],
-    _ => [0, 0, 0],
+    0 => [42; 3]
+    _ => [0, 0, 0]
   }
   return xs[0]
 }

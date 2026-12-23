@@ -46,24 +46,24 @@ POuter := struct { head : u64, b : PBox }
 ## the discriminant-0 variant is written FIRST: a compare-against-0 dispatch matches no arm.
 tail_form := fn(v : Tag) -> u64 {
   o := Outer(lead = 7, inner = Inner(t = v))
-  match o.inner.t { Red => 11, Green => 22, Blue => 33, Amber => 44, Violet => 55, _ => 91 }
+  match o.inner.t { Red => 11; Green => 22; Blue => 33; Amber => 44; Violet => 55; _ => 91 }
 }
 
 ## `Green` is written FIRST: a compare-against-0 dispatch takes THIS arm for every scrutinee.
 reordered := fn(v : Tag) -> u64 {
   o := Outer(lead = 7, inner = Inner(t = v))
-  match o.inner.t { Green => 22, Red => 11, Blue => 33, Amber => 44, Violet => 55, _ => 91 }
+  match o.inner.t { Green => 22; Red => 11; Blue => 33; Amber => 44; Violet => 55; _ => 91 }
 }
 
 ## no wildcard: an unmatched tail value-match delivers the `movq $0` no-arm fallback.
 no_wild := fn(v : Tag) -> u64 {
   o := Outer(lead = 7, inner = Inner(t = v))
-  match o.inner.t { Red => 11, Green => 22, Blue => 33, Amber => 44, Violet => 55 }
+  match o.inner.t { Red => 11; Green => 22; Blue => 33; Amber => 44; Violet => 55 }
 }
 
 value_form := fn(v : Tag) -> u64 {
   o := Outer(lead = 7, inner = Inner(t = v))
-  y : u64 = match o.inner.t { Red => 11, Green => 22, Blue => 33, Amber => 44, Violet => 55, _ => 91 }
+  y : u64 = match o.inner.t { Red => 11; Green => 22; Blue => 33; Amber => 44; Violet => 55; _ => 91 }
   y
 }
 
@@ -76,26 +76,26 @@ stmt_form := fn(v : Tag) -> u64 {
 bound_form := fn(v : Tag) -> u64 {
   o := Outer(lead = 7, inner = Inner(t = v))
   x := o.inner.t
-  match x { Red => 11, Green => 22, Blue => 33, Amber => 44, Violet => 55, _ => 91 }
+  match x { Red => 11; Green => 22; Blue => 33; Amber => 44; Violet => 55; _ => 91 }
 }
 
 ## three levels, so the walk is a recursion and not a special-cased second hop.
 deep_form := fn(v : Tag) -> u64 {
   d := Deep(mid = Mid(pad = 7, inner = Inner(t = v)))
-  match d.mid.inner.t { Red => 11, Green => 22, Blue => 33, Amber => 44, Violet => 55, _ => 91 }
+  match d.mid.inner.t { Red => 11; Green => 22; Blue => 33; Amber => 44; Violet => 55; _ => 91 }
 }
 
 ## the PAYLOAD must bind through the materialized nested place — `Pay` is three words wide, so a
 ## dispatch that copies only the discriminant answers with a stale payload rather than a wrong arm.
 pay_tail := fn(x : Pay) -> u64 {
   po := POuter(head = 7, b = PBox(p = x))
-  match po.b.p { A(v) => v, B(v, w) => v + w }
+  match po.b.p { A(v) => v; B(v, w) => v + w }
 }
 
 pay_bound := fn(x : Pay) -> u64 {
   po := POuter(head = 7, b = PBox(p = x))
   q := po.b.p
-  match q { A(v) => v, B(v, w) => v + w }
+  match q { A(v) => v; B(v, w) => v + w }
 }
 
 ## CONTROL — the same nested read compared with `==` was already correct on the parent, which is what
@@ -114,7 +114,7 @@ cmp_control := fn(v : Tag) -> u64 {
 ## CONTROL — the ONE-LEVEL place is #396's shape and must not regress.
 one_level := fn(v : Tag) -> u64 {
   h := Holder(t = v)
-  match h.t { Red => 11, Green => 22, Blue => 33, Amber => 44, Violet => 55, _ => 91 }
+  match h.t { Red => 11; Green => 22; Blue => 33; Amber => 44; Violet => 55; _ => 91 }
 }
 
 main := fn() -> u64 {

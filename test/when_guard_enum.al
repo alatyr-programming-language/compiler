@@ -15,7 +15,7 @@ Sh := enum { Other } when target.arch == Arch.aarch64
 main := fn() -> u64 {
   s := Sh.Answer(42)
   match s {
-    Sh.Answer(v) => v,
+    Sh.Answer(v) => v
     Sh.Other => 0
   }
 }

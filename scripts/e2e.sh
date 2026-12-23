@@ -9590,7 +9590,7 @@ run fmt_elseif_chain_stmt 42
 ## overflows is wrapped with no separator and its braced body as a block, a statement-position `match`
 ## whose arms each hold one expression is joined too, and one whose arm assigns is wrapped.
 ## `grep -F` reads a multi-line needle as alternatives, so each needle is one line, and the absence of
-## a `,` after an arm (which the parser still accepts, #1528, so the run cannot show it) is its own check.
+## a `,` after an arm is its own check.
 fmt_test_has_all fmt_match_one_line 42 "  x : u64 = match s { Shade.Red => 1; Shade.Green => 2; Shade.Blue => 3 }" "  return match o { None => { 0 }; Some(v) => { v } }" "  y : u64 = match s { Shade.Red | Shade.Green => 10; Shade.Blue => { 20 } }" "  w : u64 = match s {" "    Shade.Red => 1000000000000000001 + 1000000000000000002" "    Shade.Blue => {" "  match o { None => { bump(ptr(mut acc), 4) }; Some(v) => { bump(ptr(mut acc), v) } }" "      r = 9"
 if [ -f "$T/e2e_fmt_match_one_line.fmt1.al" ]; then
   if grep -qE '(=>.*|^ *\}),$' "$T/e2e_fmt_match_one_line.fmt1.al"; then
@@ -12389,6 +12389,11 @@ run for_over_nonvar 42
 run for_over_bytes 42
 run for_over_struct_array 42
 run match_comma_arms 42
+## #1528 (SYN-8): a comma after an arm is a Parse diagnostic at that comma, after an expression arm, a
+## block arm (it drew an unrelated refusal, #1298) and the last arm.
+check_build_located reject_arm_comma_expr 5 "NOT AN ARM SEPARATOR"
+check_build_located reject_arm_comma_block 7 "NOT AN ARM SEPARATOR"
+check_build_located reject_arm_comma_last 4 "NOT AN ARM SEPARATOR"
 run continue_stmt 42
 ## loop-as-expression `break <expr>` (§7.2) + labeled `break name` / `continue name` (§2.1/§7.1):
 ## a value-yielding loop, a break-value from inside a conditional, two same-type break exits, a labeled

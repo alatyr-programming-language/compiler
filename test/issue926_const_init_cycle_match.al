@@ -13,7 +13,7 @@ B : u64 = 1
 
 ##
 ##
-A : u64 = match B { 1 => A, _ => 2 }
+A : u64 = match B { 1 => A; _ => 2 }
 
 main := fn() -> u64 {
   return A

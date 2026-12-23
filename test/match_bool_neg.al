@@ -4,7 +4,7 @@
 ## the digit → parser desync → a compiler stack-overflow CRASH. Both arm parsers (expression + statement
 ## match) now treat `true`/`false` as integer patterns (1/0) and consume `-N` as a negated literal.
 pick := fn(b : bool) -> u64 {
-  return match b { true => 40, false => 2 }
+  return match b { true => 40; false => 2 }
 }
 sgn := fn(x : i64) -> u64 {
   ## negative-literal patterns in a statement match
@@ -17,7 +17,7 @@ main := fn() -> u64 {
   b := pick(false)                      ## 2
   ## expression match with a negative literal pattern, bound to a local
   n : i64 = 0 - 5
-  z : u64 = match n { -5 => 0, -9 => 1, _ => 9 }   ## 0
+  z : u64 = match n { -5 => 0; -9 => 1; _ => 9 }   ## 0
   s := sgn(0 - 1)                       ## 0
   a + b + z + s                         ## 40 + 2 + 0 + 0 = 42
 }
