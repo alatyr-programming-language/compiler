@@ -60,7 +60,6 @@ aarch64	test/ambient_strmap.al	run/133	#1188
 aarch64	test/ambient_vec_set.al	run/133	#1200
 aarch64	test/arch_intrinsic.al	run/133	#1191
 aarch64	test/arr_elem_agg_from_call.al	run/133	#1194
-aarch64	test/array_deref_same_type.al	compile/1	#1811
 aarch64	test/array_enum_match.al	run/133	#577
 aarch64	test/array_of_tuples.al	run/133	#1194
 aarch64	test/array_slice_struct.al	run/133	#1187
@@ -833,7 +832,6 @@ riscv64	test/ambient_strmap.al	run/133	#1188
 riscv64	test/ambient_vec_set.al	run/133	#1200
 riscv64	test/arch_intrinsic.al	run/133	#1191
 riscv64	test/arr_elem_agg_from_call.al	run/133	#1194
-riscv64	test/array_deref_same_type.al	compile/1	#1811
 riscv64	test/array_enum_match.al	run/133	#577
 riscv64	test/array_of_tuples.al	run/133	#1191
 riscv64	test/array_slice_struct.al	run/133	#1187
@@ -1610,7 +1608,6 @@ wasm	test/ambient_vec_set.al	run/134	#1186
 wasm	test/arch_intrinsic.al	run/134	#1191
 wasm	test/arr_elem_agg_from_call.al	run/134	#1194
 wasm	test/arr_elem_local_after_ifassign.al	run/134	#1187
-wasm	test/array_deref_same_type.al	compile/1	#1811
 wasm	test/array_enum_match.al	run/134	#1190
 wasm	test/array_of_tuples.al	run/134	#1191
 wasm	test/array_struct_enum_field.al	run/134	#1863
