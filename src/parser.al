@@ -519,6 +519,19 @@ reject_mut_param := fn(in out pc : PC) -> usize {
   return 0
 }
 
+## Grammar §2.2 (SYN-9): the lone `_` is not an identifier. It is the wildcard pattern and the discard
+## `_ := expr`, and nothing else: never a name to bind, never a value to read. It lexes as an ordinary
+## name token, so every place that takes a name asks here first, at token `i` (#1529).
+reject_lone_underscore := fn(in out pc : PC, i : usize) -> usize {
+  ut := tok_at(pc, i)
+  if ut.kind == 1 and ut.len == 1 {
+    if str_eq(str_at(pc.src + ut.start, 1), "_") {
+      zlu := reject_at(pc, "selfhost: the lone `_` is NOT AN IDENTIFIER: it is the wildcard pattern and the discard `_ := expr` inside a function body, never a name to bind or a value to read (Grammar §2.2, SYN-9)", ut.start)
+    }
+  }
+  return 0
+}
+
 ## Does token `i` start EXACTLY where token `i-1` ends — i.e. are the two ADJACENT in the source, with
 ## no whitespace, newline or comment between? The lexer emits NO newline tokens, so adjacency is the
 ## only thing that tells a CALL POSTFIX (`xs[0](10)`, `mk()(41)`) apart from a following STATEMENT that
@@ -1987,6 +2000,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       mut lptail : Option(ptr(mut Param)) = Option.None
       while cur(pc).kind != 11 and cur(pc).kind != 0 {
         zlm := reject_mut_param(pc)
+        zul := reject_lone_underscore(pc, pc.idx)
         lpn := cur(pc); pc.idx = pc.idx + 1     ## param name
         pc.idx = pc.idx + 1                     ## ':'
         lpt := cur(pc)                          ## type head token
@@ -2134,6 +2148,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         if wt.kind == 2 and str_eq(str_at(pc.src + wt.start, wt.len), "comptime") {
           pc.idx = pc.idx + 1                 ## 'comptime'
           pc.idx = pc.idx + 1                 ## 'for'
+          zuc := reject_lone_underscore(pc, pc.idx)
           cfv := cur(pc); pc.idx = pc.idx + 1 ## loop var
           pc.idx = pc.idx + 1                 ## 'in'
           cfit := p_or(pc)                    ## typeinfo(T).variants
@@ -2374,6 +2389,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       if str_eq(kl, "in") or str_eq(kl, "out") { k2id = true }
     }
     if k == 1 or k2id {
+      zuf := reject_lone_underscore(pc, pc.idx)
       t := cur(pc)
       pc.idx = pc.idx + 1
       ## `true` / `false` — boolean literals. They are lexed as identifiers (not keywords), so
@@ -3914,6 +3930,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     arena_e := p_or(pc)
     pc.idx = pc.idx + 1                 ## ')'
     if tok_kw(pc, "mut") { pc.idx = pc.idx + 1 }
+    zua := reject_lone_underscore(pc, pc.idx)
     nm := cur(pc)
     pc.idx = pc.idx + 1                 ## binding name
     ## optional `: T` annotation — skip to the binding `:=` (kind 5) / `=` (kind 21).
@@ -4023,6 +4040,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       ## binding `v` to each in turn (no runtime loop; monomorphized).
       if isrange == false and hasparen == false {
         pc.idx = pc.idx + 1               ## 'for'
+        zup := reject_lone_underscore(pc, pc.idx)
         pvtok := cur(pc); pc.idx = pc.idx + 1   ## loop var
         pc.idx = pc.idx + 1               ## 'in'
         pitok := cur(pc); pc.idx = pc.idx + 1   ## pack name (bare ident)
@@ -4035,6 +4053,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       }
       if isrange == false {
         pc.idx = pc.idx + 1               ## 'for'
+        zuv := reject_lone_underscore(pc, pc.idx)
         vtok := cur(pc); pc.idx = pc.idx + 1   ## loop var
         pc.idx = pc.idx + 1               ## 'in'
         iter := p_or(pc)                  ## typeinfo(T).fields / .variants
@@ -4050,6 +4069,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
         ## `CompForRange` node; the lower UNROLLS it at compile time (the loop var binds each constant).
         ## Mirrors the runtime `for i in lo .. hi` parse (`lo`/`hi` via `p_or`, split on `..` kind 31).
         pc.idx = pc.idx + 1               ## 'for'
+        zur := reject_lone_underscore(pc, pc.idx)
         rvtok := cur(pc); pc.idx = pc.idx + 1   ## loop var
         pc.idx = pc.idx + 1               ## 'in'
         rlo := p_or(pc)                   ## lo bound
@@ -4399,6 +4419,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       if wt.kind == 2 and str_eq(str_at(pc.src + wt.start, wt.len), "comptime") {
         pc.idx = pc.idx + 1                 ## 'comptime'
         pc.idx = pc.idx + 1                 ## 'for'
+        zuc := reject_lone_underscore(pc, pc.idx)
         cfv := cur(pc); pc.idx = pc.idx + 1 ## loop var
         pc.idx = pc.idx + 1                 ## 'in'
         cfiter := p_or(pc)                  ## typeinfo(T).variants
@@ -4493,6 +4514,7 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
     loop_label_s := P_PEND_S
     loop_label_l := P_PEND_L
     pc.idx = pc.idx + 1                 ## 'for'
+    zui := reject_lone_underscore(pc, pc.idx)
     iv := cur(pc); pc.idx = pc.idx + 1 ## loop-variable ident
     pc.idx = pc.idx + 1                 ## 'in'
     lo := p_or(pc)
@@ -4708,6 +4730,10 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
   if value_assign_starts(pc) {
     zva := reject_here(pc, "selfhost: cannot assign to a value expression - the left side of a store must be a place: a name, a field or element of one, or a pointer dereference")
   }
+  ## The discard is exactly `_ := expr` (Grammar §3.1): `_ : T = e`, `_ = e`, `_ += e`, `_.f = e` and
+  ## `mut _ := e` all use `_` as a name.
+  ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
+  if had_mut or tok_at(pc, pc.idx + 1).kind != 5 { zus := reject_lone_underscore(pc, pc.idx) }
   nm := cur(pc)
   ## `var.field = <cmp>` — a struct field mutation (the `.` after the ident, an ident
   ## field name, then `=`). Recorded as a `FieldAssign` (base name span + field name span).
@@ -5620,6 +5646,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
     ## to FieldDecl: the comptime descriptor lower recovers it from the field-name source span (the same
     ## source-scan discipline as local_is_mut), keeping the bootstrap AST layout stable.
     if tok_kw(pc, "mut") { pc.idx = pc.idx + 1 }
+    zum := reject_lone_underscore(pc, pc.idx)
     mn := cur(pc); pc.idx = pc.idx + 1      ## member name
     mut marity := 0
     mut mts : usize = 0
@@ -6003,7 +6030,10 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   if cur(pc).kind == 10 {
     gopen := cur(pc)                          ## the '(' token — start of the verbatim import span
     pc.idx = pc.idx + 1                       ## '('
-    while cur(pc).kind != 11 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 }   ## names + ','
+    while cur(pc).kind != 11 and cur(pc).kind != 0 {                          ## names + ','
+      zug := reject_lone_underscore(pc, pc.idx)
+      pc.idx = pc.idx + 1
+    }
     pc.idx = pc.idx + 1                       ## ')'
     if cur(pc).kind == 5 { pc.idx = pc.idx + 1 }   ## ':='
     if cur(pc).kind == 1 { pc.idx = pc.idx + 1 }   ## head module ident
@@ -6023,6 +6053,8 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       body_stmts = Option.None, fields_head = Option.None, ret_ts = gopen.start, ret_tl = lastt.start + lastt.len - gopen.start,
       mod_start = pc.mod_s, mod_len = pc.mod_l, when_cond = unchecked bitcast(ptr(Expr), 0), alias_ts = 0, alias_tl = 0)))
   }
+  ## No name here, and no discard either: a statement is not a module item (Grammar §3.1).
+  zud := reject_lone_underscore(pc, pc.idx)
   name := cur(pc)
   ## Operator-fn NAMES: arithmetic 16/17/18/19/29, comparison 20/24..28, AND the bitwise glyphs 34
   ## `&` / 35 `|` / 36 `^` (OP-1 — the routing via `op_symbol`/`operator_decl_idx` already recognizes
@@ -6354,6 +6386,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## for the self-host build (fixpoint-neutral).
       if tok_kw(pc, "comptime") { saw_ct = true; pc.idx = pc.idx + 1 }
       zmp := reject_mut_param(pc)
+      zun := reject_lone_underscore(pc, pc.idx)
       pn := cur(pc); pc.idx = pc.idx + 1      ## param name
       pc.idx = pc.idx + 1                     ## ':'
       mut pts : usize = 0
