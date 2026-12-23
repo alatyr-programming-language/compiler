@@ -13,7 +13,7 @@
 ## `@alloc(a) x := init` -> `test/ambient_alloc_attr.al` / `test/ambient_alloc_scalar.al`, and the
 ## deep-cloned `__hoflam<fnpos>` closure -> `test/map_capture.al`.
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC + n ; 0 }
+bump := fn(n : u64) { ACC = ACC + n }
 deferred := fn() -> u64 {
   defer bump(1)
   defer bump(2)

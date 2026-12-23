@@ -7,9 +7,8 @@
 ## LAST, so it drains FIRST — mark(1), mark(2), then mark(3) → ACC = 123.
 mut ACC : u64 = 0
 
-mark := fn(n : u64) -> u64 {
+mark := fn(n : u64) {
   ACC = ACC * 10 + n
-  0
 }
 
 f := fn() -> u64 {

@@ -8,8 +8,8 @@
 ## The answer stays < 126 (the WASM sweep's WASI `proc_exit` accepts only [0,126)).
 mut A : u64 = 0
 mut B : u64 = 0
-seta := fn() -> u64 { A = 9 ; 0 }
-setb := fn() -> u64 { B = 5 ; 0 }
+seta := fn() { A = 9 }
+setb := fn() { B = 5 }
 
 tailform := fn() -> u64 {
   defer seta()

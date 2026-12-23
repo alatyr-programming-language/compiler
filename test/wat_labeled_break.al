@@ -4,7 +4,7 @@
 ## Labeled continue, value-bearing labeled breaks, labeled blocks, aggregate loop values, and
 ## bare/diverging value-loop paths remain explicit fail-loud follow-ups.
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 10 + n }
 
 main := fn() -> u64 {
   @label(outer) loop {

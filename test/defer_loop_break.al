@@ -4,7 +4,7 @@
 ## its defer bumps too → ACC 111. If the break-path defer were dropped, ACC would be 11; if it ran at
 ## the function end instead, ACC would be 11 then a late bump (1121 or similar).
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 10 + n }
 f := fn() -> u64 {
   mut i : u64 = 0
   loop {

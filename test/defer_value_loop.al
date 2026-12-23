@@ -4,7 +4,7 @@
 ## through and drains bump(1) → ACC 1; iteration 2 `break 5`s — its defer bumps too → ACC 11 — and
 ## yields x=5; `ACC + x` = 16. If the defer dropped on the value-break, ACC would be 1 + 5 = 6.
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 10 + n }
 f := fn() -> u64 {
   mut i : u64 = 0
   x := loop {

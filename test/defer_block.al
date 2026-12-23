@@ -4,7 +4,7 @@
 ## return VALUE is eval'ed before the drain; read the global after). If the block ran as two SEPARATE
 ## defers or in REVERSE order, ACC would be 21; if dropped, 0.
 mut ACC : u64 = 0
-mark := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
+mark := fn(n : u64) { ACC = ACC * 10 + n }
 f := fn() -> u64 {
   defer { mark(1); mark(2) }
   return ACC
