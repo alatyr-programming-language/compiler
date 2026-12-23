@@ -8851,10 +8851,14 @@ check_build_located reject_mem17_ptr_minus_ptr 7 "two POINTERS in one arithmetic
 run mem17_ptr_offset_forms 42
 ## #2057 (Types §4.4, TYP-20): a `bitcast` between a plain `ptr(…)` and `f32`/`f64` passed check and ran
 ## on the parent in either direction; it is refused at the target type now. The spec#266 open forms
-## (`Option(ptr)`, a code pointer, a brand over a pointer) are left as the pin's spec says. The two-step
-## crossing through `usize` and pointer-free float bitcasts stay well-formed.
+## (`Option(ptr)` and a code pointer) are refused too, worded as undecided. The two-step crossing through
+## `usize` and pointer-free float bitcasts stay well-formed.
 check_build_located reject_typ20_ptr_to_f64 8 "and a FLOATING-POINT type is ill-formed"
 check_build_located reject_typ20_f64_to_ptr 8 "and a FLOATING-POINT type is ill-formed"
+check_build_located reject_typ20_option_ptr_to_f64 8 "or a CODE POINTER and a FLOATING-POINT type is refused"
+check_build_located reject_typ20_f64_to_option_ptr 7 "or a CODE POINTER and a FLOATING-POINT type is refused"
+check_build_located reject_typ20_code_ptr_to_f64 8 "or a CODE POINTER and a FLOATING-POINT type is refused"
+check_build_located reject_typ20_f64_to_code_ptr 7 "or a CODE POINTER and a FLOATING-POINT type is refused"
 run typ20_two_step_forms 42
 ## the same offset into a PROGRAM declaration of `str_at` (#1719, fail closed): proven by its spelling
 run accept_issue1719_fc_str_at_ptr_offset 42
