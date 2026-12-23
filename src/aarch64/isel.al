@@ -36,8 +36,9 @@
 ## declaration list, a per-program function number for local labels, the function's own name span
 ## (the location of a trap that carries none), the region stack (opener instruction indices), and the
 ## placement of the frame objects (`ir::frame_place`: one byte offset from x29 per object, then the end).
-## `peer` says which emitter the function's callers and callees come from.
-SaX := struct { peer : SaPeer, f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf) }
+## `peer` says which emitter the function's callers and callees come from; `inst` is the function's index
+## in mono's list when it is a generic instance.
+SaX := struct { peer : SaPeer, inst : Option(usize), f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf) }
 
 ## What the other end of a call may be. `SpMixed`: a legacy-emitted function (`emit_a64_program`), so a
 ## shape the two emitters pass or lay out differently is refused. `SpIr`: an IR-built function only
@@ -575,10 +576,14 @@ sa_stack_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
 sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   n := ir::i_n(ip)
   if not sa_nargs_ok(x, n) { return false }
-  ## IR-40 (#1786): a generic instance is declined. This emitter spells an instance's label inline at its
-  ## definition and its legacy call site, and records the instance only at a legacy call site, so naming
-  ## it here would be a second copy of that mangling (#1804).
-  if ir::opnd_is_inst_sym(x.p, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  ## IR-40 (#1786): beside a legacy peer a generic instance is declined. The legacy emitter spells an
+  ## instance's label inline at its definition and its call site, and records the instance only at a call
+  ## site of its own, so naming it here would be a second copy of that mangling (#1804). With no legacy
+  ## peer the program's instances are mono's, under x86_64's label.
+  if ir::opnd_is_inst_sym(x.p, ir::i_ak(ip), ir::i_av(ip)) {
+    if sa_mixed(x) { return false }
+    return sa_call_inst(sb, x, ip, n)
+  }
   cdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
   match cdo {
     Some(cdq) => {
@@ -593,21 +598,57 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       sa_put(sb, "  bl ")
       a64_emit_fn_label(sb, x.src, cd)
       sa_put(sb, "\n")
-      if n > SA_REG_ARGS { sa_put(sb, "  add sp, sp, #"); sa_u(sb, sa_stack_bytes(n)); sa_put(sb, "\n") }
-      ## Slice 3d: an aggregate result arrives in x0 (and x1) and is stored into its frame object.
-      if ir::opndk_is_frame(ir::i_dk(ip)) { return sa_agg_res(sb, x, ip) }
-      dv : Option(usize) = sa_dst(ip)
-      mut ok := true
-      match dv {
-        Some(d) => {
-          sa_stv(sb, "x0", d)
-          ok = sa_canon_slot(sb, x, d, "x9", "w9")
-        }
-        None => {}
-      }
-      ok
+      sa_call_end(sb, x, ip, n)
     }
     None => { false }
+  }
+}
+## The call of a generic instance. `x86_inst_label_ok` admits the ones whose definition mono's list makes
+## certain, on any target: it holds the instance, and its label is the bare one.
+sa_call_inst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize) -> bool {
+  s := ir::SymId(usize(ir::i_av(ip)))
+  gi := ir::sym_decl(x.p, s)
+  to : Option(ir::IrTArgs) = ir::sym_targs(x.p, s)
+  match to {
+    Some(t) => {
+      if not lower::x86_inst_label_ok(x.decls, x.src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, false) { return false }
+      d : Decl = deref(lower_ctx::decl_get(x.decls, gi))
+      sa_stack_args(sb, x, ip)
+      sa_args(sb, x, ip)
+      sa_put(sb, "  bl ")
+      sa_inst_label(sb, x.src, d, t)
+      sa_put(sb, "\n")
+      sa_call_end(sb, x, ip, n)
+    }
+    None => { false }
+  }
+}
+## Instance `ii` of mono's list, and its type arguments.
+pub sa_inst_at := fn(ii : usize) -> lower_layout::Inst {
+  io : Option(ptr(mut lower_layout::IVec)) = lower::mono_insts_opt()
+  v := match io { Some(l) => { l }; None => { panic("selfhost: aarch64-ir — an instance was queued and mono has no list") } }
+  lower_layout::ivec_at(v, ii)
+}
+pub sa_inst_targs := fn(ii : usize) -> ir::IrTArgs {
+  n : lower_layout::Inst = sa_inst_at(ii)
+  ir::IrTArgs(ts = n.ts, tl = n.tl, ts2 = n.ts2, tl2 = n.tl2, ts3 = n.ts3, tl3 = n.tl3)
+}
+## The label of generic `d`'s instance at `t`, the one x86_64 defines and calls it under.
+pub sa_inst_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : ir::IrTArgs) {
+  lower::emit_generic_label(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+}
+## After the `bl` of a call with `n` argument words: the stack slots released, the result received.
+sa_call_end := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize) -> bool {
+  if n > SA_REG_ARGS { sa_put(sb, "  add sp, sp, #"); sa_u(sb, sa_stack_bytes(n)); sa_put(sb, "\n") }
+  ## Slice 3d: an aggregate result arrives in x0 (and x1) and is stored into its frame object.
+  if ir::opndk_is_frame(ir::i_dk(ip)) { return sa_agg_res(sb, x, ip) }
+  dv : Option(usize) = sa_dst(ip)
+  match dv {
+    Some(d) => {
+      sa_stv(sb, "x0", d)
+      sa_canon_slot(sb, x, d, "x9", "w9")
+    }
+    None => { true }
   }
 }
 ## Slice 3d: the words of a call's aggregate result — x0, x1, … — into the frame object that receives
@@ -877,8 +918,14 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   ## The last stack parameter is read at `[x29, #imm]`, which addresses at most 32760 bytes.
   if np > SA_REG_ARGS and frame + i64(sa_stack_bytes(np)) > 32760 { return false }
   sa_put(sb, "// ir: selected from the shared IR\n")
-  emit_a64_export(sb, x.src, d.name_start, d.name_len)
-  a64_emit_fn_label(sb, x.src, d)
+  io : Option(usize) = x.inst
+  match io {
+    Some(ii) => { sa_inst_label(sb, x.src, d, sa_inst_targs(ii)) }
+    None => {
+      emit_a64_export(sb, x.src, d.name_start, d.name_len)
+      a64_emit_fn_label(sb, x.src, d)
+    }
+  }
   sa_put(sb, ":\n")
   if frame <= 504 { sa_put(sb, "  stp x29, x30, [sp, #-"); sa_int(sb, frame); sa_put(sb, "]!\n") }
   else { sa_put(sb, "  mov x9, #"); sa_int(sb, frame); sa_put(sb, "\n  sub sp, sp, x9\n  stp x29, x30, [sp]\n") }
@@ -930,16 +977,16 @@ pub a64_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf,
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
   match si {
-    SiBuilt(f) => { sa_sel(f, p, decls, di, sb, src, ia, SaPeer.SpMixed) }
+    SiBuilt(f) => { sa_sel(f, p, decls, di, sb, src, ia, SaPeer.SpMixed, Option(usize).None) }
     SiLegacy => { false }
   }
 }
 ## Select the built function `f` of declaration `di`; on false `sb` is as it was.
-sa_sel := fn(f : ptr(mut ir::IrFn), p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, peer : SaPeer) -> bool {
+sa_sel := fn(f : ptr(mut ir::IrFn), p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, peer : SaPeer, inst : Option(usize)) -> bool {
   if ir::fn_has_float(f) { return false }
   d : Decl = deref(lower_ctx::decl_get(decls, di))
   fo := ir::frame_place(f, a, 16 + ir::fn_nvregs(f) * 8)
-  x := SaX(peer = peer, f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(a, 16), fobj = fo)
+  x := SaX(peer = peer, inst = inst, f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(a, 16), fobj = fo)
   mark := sb.len
   if sa_fn(sb, x, d, a) {
     SA_FN = SA_FN + 1
@@ -955,13 +1002,18 @@ pub A64Sel := enum {
   AsUnbuilt,          ## the builder refused it, and `why` says what and where, or the verifier did
   AsRefused(usize)    ## built, but this selector refused it, at this source offset
 }
-## Emit declaration `di` as a function of a program with no legacy function (`SaPeer.SpIr`). `p` is a fresh
-## program the caller made in `a`; its symbols are what the function references.
-pub a64_isel_ir := fn(p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, in out why : ir::BuildWhy) -> A64Sel {
-  si : ir::SelIn = ir::select_input_why(p, decls, src, di, a, why)
+## Emit declaration `di` as a function of a program with no legacy function (`SaPeer.SpIr`); a generic one
+## as instance `inst` of mono's list (sema's `InstId`). `p` is a fresh program the caller made in `a`; its symbols are what the
+## function references.
+pub a64_isel_ir := fn(p : ir::IrProg, decls : ptr(rt::Vec), di : usize, inst : Option(usize), in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, in out why : ir::BuildWhy) -> A64Sel {
+  mut si := ir::SelIn.SiLegacy
+  match inst {
+    Some(ii) => { si = ir::select_input_inst_why(p, decls, src, di, ii, sa_inst_targs(ii), a, why) }
+    None => { si = ir::select_input_why(p, decls, src, di, a, why) }
+  }
   match si {
     SiBuilt(f) => {
-      if sa_sel(f, p, decls, di, sb, src, a, SaPeer.SpIr) { return A64Sel.AsSelected }
+      if sa_sel(f, p, decls, di, sb, src, a, SaPeer.SpIr, inst) { return A64Sel.AsSelected }
       d : Decl = deref(lower_ctx::decl_get(decls, di))
       mut at : usize = d.name_start
       if SA_BEGUN != 0 {

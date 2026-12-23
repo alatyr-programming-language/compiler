@@ -7932,6 +7932,14 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## optional: `SEMA_INSTS` outlives one `check_program` call, and a list left over from an earlier
   ## program would index THIS tree's `decls` with another tree's `gi` — a wrong decl, or a crash.
   sic := sema::set_insts_clear()
+  ## The IR-only emission has no private list: it emits mono's instances, each built in the record context
+  ## sema's per-instance walk fills, so it collects the set and hands it over. A call the desugars below
+  ## create is not in the list: an instance only such a call names is refused at that call.
+  if D_A64_IR {
+    lower::collect_program(ptr(decls), base, ptr(na), na)
+    io := lower::mono_insts_opt()
+    match io { Some(iv) => { sih := sema::set_insts(iv) }; None => {} }
+  }
   ## docs/ir.md §3.8.6 — this run records library bodies too, so the twins' IR builder can select a
   ## library function whose records the walk completes (measured: `char_class` moves from a trap to the
   ## x86_64 value on the three twins; no other run moves).
@@ -8022,7 +8030,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## `_start` wrapper, while cross-target test artifacts have their runner. Exclude the package entry in
   ## both modes. This must not depend on D_TEST_MODE: raw backend emission deliberately leaves that flag
   ## false, and the entry exclusion is still required to avoid a duplicate `_start` symbol.
-  if backend == 0 or backend == 1 or backend == 2 or backend == 3 {
+  ## The IR-only emission follows what `main` reaches and never emits it. Its instances index `decls`, so the
+  ## list must keep its order.
+  if (backend == 0 or backend == 1 or backend == 2 or backend == 3) and not D_A64_IR {
     mut cross_entry := "_start"
     if D_TEST_ENTRY_N != 0 {
       cross_entry = str_at(unchecked bitcast(ptr(u8), D_TEST_ENTRY_P), D_TEST_ENTRY_N)
