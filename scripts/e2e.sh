@@ -12785,6 +12785,18 @@ check_build_located ambient_alloc_into_struct 40 "check: invalid"
 ## refusal on the parent; each is now refused by the parser, located at the parameter.
 check_build_located issue1573_mut_param 7 "a parameter takes no"
 check_build_located issue1573_mut_param_in 5 "a parameter takes no"
+## #1529 (SYN-9): the lone `_` is not an identifier. Every one of these was accepted; the discard and the
+## wildcard pattern stay.
+check_build_located reject_lone_underscore_read 5 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_param 3 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_loop_var 5 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_annotated 4 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_module 3 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_projection 5 "NOT AN IDENTIFIER"
+run lone_underscore_discard 42
+run_a64 lone_underscore_discard 42
+run_rv64 lone_underscore_discard 42
+run_wat lone_underscore_discard 42
 ## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
 ## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
 ## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
