@@ -193,7 +193,7 @@ Read from the code and cross-checked against the TRAP sites above. **S** support
 | comparisons, signedness | S | P | P | P | three different "unknown" defaults (#766) |
 | `and` / `or` short-circuit | S | **W** | **W** | **W** | both sides always evaluated — #777, found while measuring |
 | floats | P | P | P | P | `f64 % f64` answers a wrong value on all four — #778; wasm treats `f32` as `f64` |
-| locals, globals, consts | S | S | S | P | one slot per *name* for the whole function on the twins (shadowing shares it); a global struct's niche-folded `Option(ptr)` field is laid at one word, as it is read (#869) |
+| locals, globals, consts | S | S | S | P | one slot per *name* for the whole function on the twins (shadowing shares it); a global struct's niche-folded `Option(ptr)` field is laid at one word, as it is read (#869); a `mut` global of a brand built from a literal, and a store to a `mut` `Option(ptr(T))` global, are x86_64 only (#1960) |
 | `if` / `while` / `loop` / range `for` | S | S | S | S | |
 | `for`-in over an iterable | S | P | P | P | |
 | `break` / `continue`, labeled, with a value | S | P | P | P | |

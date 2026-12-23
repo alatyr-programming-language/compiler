@@ -10357,6 +10357,8 @@ run_rv64 ir_syscall_call 42
 check_ir_took ir_syscall_call put anon drop bad
 run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
+run ir_global_word_cells 42
+check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
