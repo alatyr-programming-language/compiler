@@ -1681,6 +1681,15 @@ check_a64_macho_variadic() {
     echo "ok   a64_macho_variadic: the rest is on the stack"
   else echo "FAIL a64_macho_variadic: rc=$rc"; sed 's/^/     /' "$d/mac.err" "$d/open.s" | head -12; fail=1; fi
 }
+check_a64_macho_std() {
+  local pkg="$E2E_TEST/package/issue2211_std_libsystem/package.al" d="$T/a64_macho_std" rc miss="" s
+  mkdir -p "$d"
+  "$CC" aarch64-ir "$pkg" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?
+  for s in _write ___error; do grep -qx "  bl $s" "$d/mac.s" || miss="$miss $s"; done
+  if [ "$rc" = 0 ] && [ -z "$miss" ] && ! grep -q 'svc' "$d/mac.s"; then
+    echo "ok   a64_macho_std: libSystem calls and no system call"
+  else echo "FAIL a64_macho_std: rc=$rc, not called:${miss:- none}"; head -4 "$d/mac.err" | sed 's/^/     /'; grep -n svc "$d/mac.s" | head -3; fail=1; fi
+}
 check_a64_macho() {
   local pkg="$E2E_TEST/package/issue2206_macho/package.al" d="$T/a64_macho" rc got
   mkdir -p "$d"
@@ -13949,6 +13958,7 @@ check_twin_package_env
 check_a64_ir_program
 check_a64_macho
 check_a64_macho_variadic
+check_a64_macho_std
 check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
@@ -13973,6 +13983,8 @@ check_a64_ir_refusal callc_nine 'the shared IR does not build `call: extern call
 check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
 ## #2210 — the rest of a C variadic.
 run_a64_ir package/issue2210_c_variadic/package 42
+## #2211 — `std::io` on Linux through the shared IR.
+run_a64_ir package/issue2211_std_libsystem/package 42
 check_a64_ir_refusal callc_rest_float 'the shared IR does not build .*' 'pf := @extern("printf") @abi(c) fn(f : ptr(u8), args : ...) -> i32\nmain := fn() -> u64 {\n  s := bytes("x")\n  x : f64 = 1.0\n  r := unchecked pf(s.ptr, x)\n  42\n}\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
