@@ -866,7 +866,7 @@ mut _layout_cache_dc : usize = 0
 layout_cache_use := fn(decls : ptr(rt::Vec), cnt : usize) {
   dkey := unchecked bitcast(usize, deref(decls).data)
   if _layout_cache_d == dkey and _layout_cache_dc == cnt { return }
-  mut i := 0
+  mut i : usize = 0
   while i < 512 {
     _sdc_n[i] = 0
     _edc_n[i] = 0
