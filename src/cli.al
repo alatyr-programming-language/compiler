@@ -6270,6 +6270,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   ## A package command's root module comes from the manifest, so the bare-list root must be cleared:
   ## the CLI can serve more than one command in a process and a stale span would rename a module.
   if is_pkg { brz := driver::set_bare_root_file(0, 0) }
+  ## Which Target's `entry` a located entry diagnostic names (Manifest §3.2).
+  stz := driver::set_selected_target(CLI_SELECTED_TARGET_P, CLI_SELECTED_TARGET_N)
   mrp := unchecked bitcast(usize, module_root.ptr)
   mrs := driver::set_module_root(mrp, module_root.len)
   ## spec#192 — a scanned file or directory whose stem is not an identifier makes the package
@@ -6343,6 +6345,15 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if mode == 3 { return driver::check_files(paths, a, lim_ceiling) }
   }
   if is_pkg and mode == 6 { entry_sym = manifest_entry(a, pkg_arg) }
+  ## The GAS dump (0) and `-o` (1) of a package compile the default executable shape whatever its Target
+  ## says. A Target with its own `entry`, or of a kind other than executable, does not owe a default one.
+  mut owes_default_entry := true
+  if is_pkg and (mode == 0 or mode == 1) {
+    dump_kind := manifest_target_kind(a, pkg_arg)
+    dump_entry := manifest_entry(a, pkg_arg)
+    owes_default_entry = dump_kind == "executable" and dump_entry == "_start"
+  }
+  odz := driver::set_owes_default_entry(owes_default_entry)
   if mode == 12 {
     mut root_plan_file := ""
     if not is_pkg { root_plan_file = cli_first_input(cmd, fi, path_n) }

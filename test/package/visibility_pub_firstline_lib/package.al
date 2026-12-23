@@ -13,4 +13,3 @@ app := Package(
     ),
   ],
 )
-## expect: reject

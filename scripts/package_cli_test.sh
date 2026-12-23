@@ -1716,6 +1716,71 @@ EOF
     echo "FAIL missing_entry_diag: explicit missing entry rc=$rc want_line=$want_line stderr=$(cat "$err")"; fail=1
   fi
 
+  # The span is the SELECTED Target's `entry` (Manifest §3.2): never another Target's, a comment's or a
+  # string's, wherever `name` stands in the record. A Target that writes none has no field to point at.
+  local many="$tmp/many" many_case many_entry many_line many_msg
+  mkdir -p "$many/src"
+  printf 'pub start := fn() { exit(42) }\n' >"$many/src/boot.al"
+  for many_case in default omitted path; do
+    many_msg='codegen: package entry does not resolve to a declaration'
+    case "$many_case" in
+      default) many_entry='entry = "_start",' many_line=8 ;;
+      omitted) many_entry='## entry = "_start"' many_line=1 ;;
+      path) many_entry='entry = "boot::nope",' many_line=8
+        many_msg='codegen: package entry does not resolve to exactly one package declaration' ;;
+    esac
+    cat >"$many/package.al" <<EOF
+app := Package(
+  version = "0.1.0", source_dir = "src", target_dir = "target",
+  targets = [
+    Target(name = "a", arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf,
+      entry = "boot::start", output = "a"),
+    Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf,
+      ## Target(name = "b", entry = "decoy")
+      $many_entry
+      name = "b", output = "b")],
+)
+EOF
+    rm -rf "$many/target"
+    (cd "$many" && "$CC" build --target b package.al) >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -qF "$many_msg at line $many_line in package" "$err"; then
+      echo "ok   missing_entry_diag: --target b ($many_case entry) is located in its own record"
+    else
+      echo "FAIL missing_entry_diag: --target b ($many_case entry) rc=$rc want_line=$many_line stderr=$(cat "$err")"; fail=1
+    fi
+  done
+  (cd "$many" && "$CC" run --target a package.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 42 ]; then
+    echo "ok   missing_entry_diag: --target a beside a bad --target b runs 42"
+  else
+    echo "FAIL missing_entry_diag: --target a control rc=$rc stderr=$(cat "$err")"; fail=1
+  fi
+
+  # The GAS dump of a package owes a default entry only when its Target does: one with its own `entry`,
+  # or of a library kind, is still dumped; one that needs the default and has none is refused.
+  local dump_case dump_fields dump_rc
+  for dump_case in own_entry library missing; do
+    case "$dump_case" in
+      own_entry) dump_fields='entry = "boot::start",' dump_rc=0 ;;
+      library) dump_fields='kind = Kind.static_lib,' dump_rc=0 ;;
+      missing) dump_fields='' dump_rc=1 ;;
+    esac
+    cat >"$many/package.al" <<EOF
+app := Package(
+  version = "0.1.0", source_dir = "src", target_dir = "target",
+  targets = [Target(name = "a", arch = Arch.x86_64, os = Os.linux, env = Env.gnu,
+    container = Container.elf, $dump_fields output = "a")],
+)
+EOF
+    (cd "$many" && "$CC" package.al) >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = "$dump_rc" ] && { [ "$rc" = 0 ] && [ -s "$out" ] && [ ! -s "$err" ] ||
+      { [ "$rc" = 1 ] && grep -qF 'codegen: package entry does not resolve to a declaration' "$err"; }; }; then
+      echo "ok   missing_entry_diag: the GAS dump of a package ($dump_case) answers $dump_rc"
+    else
+      echo "FAIL missing_entry_diag: GAS dump ($dump_case) rc=$rc want=$dump_rc stderr=$(cat "$err")"; fail=1
+    fi
+  done
+
   printf '@export("_start") program_start := fn() { exit(42) }\n' >"$tmp/export_start.al"
   (cd "$tmp" && "$CC" run export_start.al) >"$out" 2>"$err"; rc=$?
   if [ "$rc" = 42 ]; then

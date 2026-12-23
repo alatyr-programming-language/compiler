@@ -258,12 +258,13 @@ collect_struct_table := fn(decls : rt::Vec, src : ptr(u8), in out sv : rt::Vec) 
   }
 }
 
-## Whether the program defines its own `_start` entry (the spec ELF entry — Modules §6.1 unprefixed,
-## manifest `entry` default `_start`). When present, the lower emits it as the exact `_start` symbol
+## Whether the program defines its own `_start` entry (Modules §6.1 unprefixed; the driver's `entry`
+## value for a Target that writes none). When present, the lower emits it as the exact `_start` symbol
 ## and the driver must NOT synthesize its OWN `_start` wrapper (else a duplicate symbol / two entries).
 ## The declaration may be named `_start` or may provide the exact linker name through
 ## `@export("_start")` (Modules §6.3); both are the program's entry and must suppress the wrapper.
-## A false-guarded declaration emits nothing, so it does not count (Comptime §9).
+## A declaration whose guard `sema::guard_is_false` folds emits nothing, so it does not count
+## (Comptime §9). A bodyless `@extern` import still counts (#3 residual).
 ## `src/` compiles no `_start` (its `package.al` manifest is excluded), so this is false for the
 ## self-host build → the wrapper is emitted exactly as before → the TOOL-1 fixpoint is unaffected.
 d_has_start := fn(decls : rt::Vec, src : ptr(u8)) -> bool {
@@ -4854,54 +4855,113 @@ d_package_entry_symbol := fn(decls : rt::Vec, src : ptr(u8), entry : str, pv : r
   str_at(0, 0)
 }
 
-## Locate the manifest's `entry` field without trusting arbitrary text in comments or string values.
-## The returned offset is global in the driver's concatenated source buffer and is shifted by one
-## byte so the existing located-reject renderer also locates a field beginning at file offset zero.
-d_manifest_entry_span := fn(src : ptr(u8), off : usize, len : usize) -> DSpan {
-  mut i : usize = 0
+## The name of the Target the CLI selected (`--target`, else the manifest's first), published before the
+## compile. A zero length means that Target is unnamed, so it is the first record of the manifest.
+mut D_SELECTED_TARGET_P : usize = 0
+mut D_SELECTED_TARGET_N : usize = 0
+
+pub set_selected_target := fn(p : usize, n : usize) -> i64 {
+  D_SELECTED_TARGET_P = p
+  D_SELECTED_TARGET_N = n
+  0
+}
+
+## Whether the compiled program owes a default entry declaration, published by the CLI before the
+## compile. The `entry` argument alone does not say it on the package surfaces that ignore the Target's.
+mut D_OWES_DEFAULT_ENTRY : bool = true
+
+pub set_owes_default_entry := fn(owes : bool) -> i64 {
+  D_OWES_DEFAULT_ENTRY = owes
+  0
+}
+
+## The offset just past the string literal that opens at `at` in the manifest region.
+d_manifest_string_end := fn(src : ptr(u8), off : usize, len : usize, at : usize) -> usize {
+  mut i := at + 1
   while i < len {
     c := str_at((src + off + i), 1)
-    if c == "#" {
-      while i < len and str_at((src + off + i), 1) != "\n" { i += 1 }
-    } else if c == "\"" {
+    if c == "\"" { return i + 1 }
+    if c == "\\" { i += 1 }
+    i += 1
+  }
+  len
+}
+
+## Locate the `entry` field of the SELECTED Target (Manifest §3.2: the span is this target's
+## `entry = …`), without trusting arbitrary text in comments, strings or another Target.
+## The returned offset is global in the driver's concatenated source buffer and is shifted by one
+## byte so the existing located-reject renderer also locates a field beginning at file offset zero.
+## `n == 5` names a written field; `n == 1` means the selected Target writes none.
+d_manifest_entry_span := fn(src : ptr(u8), off : usize, len : usize) -> DSpan {
+  m := str_at((src + off), len)
+  mut depth : usize = 0
+  mut target_depth : usize = 0   ## bracket depth of the open `Target(` record's fields; 0 = outside one
+  mut selected := false
+  mut entry_at : Option(usize) = Option(usize).None   ## this record's `entry` field
+  mut i := d_manifest_skip(m, 0)
+  while i < len {
+    c := str_at((src + off + i), 1)
+    if c == "\"" {
+      i = d_manifest_string_end(src, off, len, i)
+    } else if c == "(" or c == "[" {
+      depth += 1
       i += 1
-      while i < len {
-        if str_at((src + off + i), 1) == "\\" and i + 1 < len { i += 2 }
-        else if str_at((src + off + i), 1) == "\"" { i += 1; break }
-        else { i += 1 }
+    } else if c == ")" or c == "]" {
+      if target_depth != 0 and depth == target_depth {
+        if selected {
+          match entry_at { Some(e) => { return DSpan(s = off + e + 1, n = 5) }; None => { return DSpan(s = off + 1, n = 1) } }
+        }
+        target_depth = 0
       }
-    } else {
-      mut word := i + 5 <= len and str_at((src + off + i), 5) == "entry"
-      if word and i > 0 and d_manifest_ident(str_at((src + off + i - 1), 1)) { word = false }
-      if word and i + 5 < len and d_manifest_ident(str_at((src + off + i + 5), 1)) { word = false }
-      if word {
-        mut p := i + 5
-        while p < len and d_manifest_ws(str_at((src + off + p), 1)) { p += 1 }
-        if p < len and str_at((src + off + p), 1) == "=" {
-          return DSpan(s = off + i + 1, n = 5)
+      if depth > 0 { depth -= 1 }
+      i += 1
+    } else if d_manifest_ident(c) {
+      mut e := i + 1
+      while e < len and d_manifest_ident(str_at((src + off + e), 1)) { e += 1 }
+      word := str_at((src + off + i), e - i)
+      v := d_manifest_skip(m, e)
+      mut next := ""
+      if v < len { next = str_at((src + off + v), 1) }
+      if target_depth == 0 and word == "Target" and next == "(" {
+        target_depth = depth + 1
+        selected = D_SELECTED_TARGET_N == 0
+        entry_at = Option(usize).None
+      } else if target_depth != 0 and depth == target_depth and next == "=" {
+        if word == "entry" { entry_at = Option(usize).Some(i) }
+        if word == "name" and D_SELECTED_TARGET_N != 0 {
+          q := d_manifest_skip(m, v + 1)
+          if q + D_SELECTED_TARGET_N + 2 <= len and str_at((src + off + q), 1) == "\"" {
+            z := d_manifest_string_end(src, off, len, q)
+            if z == q + D_SELECTED_TARGET_N + 2 {
+              selected = str_at((src + off + q + 1), D_SELECTED_TARGET_N) == str_at(D_SELECTED_TARGET_P, D_SELECTED_TARGET_N)
+            }
+          }
         }
       }
+      i = e
+    } else {
       i += 1
     }
+    i = d_manifest_skip(m, i)
   }
   DSpan(s = off + 1, n = 1)
 }
 
-## Publish the file table and reject a missing default entry at the spec's location: an explicit
-## manifest `entry` field when one was written, otherwise the root source file's first byte. The
+## Publish the file table and reject a missing default entry at the spec's location: the selected
+## Target's `entry` field when it writes one, otherwise the root source file's first byte. The
 ## caller has already established that no declaration satisfies either entry convention.
-d_default_entry_reject := fn(src : ptr(u8), root_k : usize, n : usize, src_off : rt::Vec, src_len : rt::Vec, name_start : rt::Vec, name_len : rt::Vec, manifest_off : usize, manifest_len : usize, manifest_present : bool, a : rt::Arena) {
+d_default_entry_reject := fn(src : ptr(u8), root_k : usize, n : usize, src_off : ptr(rt::Vec), src_len : ptr(rt::Vec), name_start : ptr(rt::Vec), name_len : ptr(rt::Vec), manifest_off : usize, manifest_len : usize, manifest_present : bool, a : rt::Arena) {
   if n == 0 { return }
   mut entry_root := root_k
   if entry_root >= n { entry_root = n - 1 }
-  mut off := rt::vec_get(src_off, entry_root)
+  mut off := rt::vec_get(deref(src_off), entry_root)
   if manifest_present {
     entry_span := d_manifest_entry_span(src, manifest_off, manifest_len)
     if entry_span.n == 5 { off = entry_span.s }
   }
   ## unchecked-ok: the file-table API carries live vector addresses as usize; the compile arena owns these vectors.
-  zdiag_entry := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), n)
-  lower::ctfold::codegen_reject(src, off, rt::vec_get(name_start, entry_root), rt::vec_get(name_len, entry_root), "package entry does not resolve to a declaration", Option(usize).Some(entry_root), a)
+  zdiag_entry := lower::set_codegen_files(unchecked bitcast(usize, name_start), unchecked bitcast(usize, name_len), unchecked bitcast(usize, src_off), unchecked bitcast(usize, src_len), n)
+  lower::ctfold::codegen_reject(src, off, rt::vec_get(deref(name_start), entry_root), rt::vec_get(deref(name_len), entry_root), "package entry does not resolve to a declaration", Option(usize).Some(entry_root), a)
 }
 
 ## Publish the package-owned module names to sema so the anonymous root's private declarations stop at
@@ -6318,10 +6378,10 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## entries, libraries/objects, and test runners keep their own entry contracts. The root fallback
   ## covers a lone bare file, whose root rule is still bounded to multi-file lists; the published file
   ## table lets the shared Codegen renderer locate even a root source at buffer offset zero.
-  if not test_mode and not library_mode and entry == "_start" {
+  if D_OWES_DEFAULT_ENTRY and not test_mode and not library_mode and entry == "_start" {
     entry_mod := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, "x86_64")
     if d_default_entry_missing(decls, base, entry_mod, n) {
-      d_default_entry_reject(base, root_k, n, src_off, src_len, name_start, name_len, manifest_off, manifest_len, MANIFEST_HAS, tar)
+      d_default_entry_reject(base, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), manifest_off, manifest_len, MANIFEST_HAS, tar)
     }
   }
   ## TOOL-7 — the artifact `alatyr test` builds is a SEPARATE artifact whose entry point is the RUNNER's,
@@ -7778,14 +7838,14 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   if backend == 0 { lower_layout::apply_when_guards(ptr(decls), base, wat::wat_target_arch()) }
   if backend == 1 or backend == 2 or backend == 3 { lower_layout::apply_when_guards(ptr(decls), base, lower::ctfold::target_arch_name()) }
   ## The three emit-to-stdout verbs use this same front end. Check only their ordinary executable
-  ## emission: package twins retain their manifest entry resolution, cross-tests and raw module lists
-  ## have runner/raw inspection contracts, and backend 3 is IR inspection rather than code emission.
+  ## emission: a package twin is not checked here (#3 residual: its missing entry still reaches the
+  ## linker), cross-tests and raw module lists have runner/raw inspection contracts, and backend 3 is IR inspection rather than code emission.
   if D_RAW_PATHS == 0 and D_PKG_ENTRY == 0 and D_TEST_MODE == 0 and D_IR_ALL == 0 and backend != 3 {
     mut entry_backend := "gas"
     if backend == 0 { entry_backend = "wat" }
     entry_mod := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, entry_backend)
     if d_default_entry_missing(decls, base, entry_mod, n) {
-      d_default_entry_reject(base, root_k, n, src_off, src_len, name_start, name_len, 0, 0, false, tar)
+      d_default_entry_reject(base, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), 0, 0, false, tar)
     }
   }
   ## Resolve `mod::fn` / `alias::fn` callees to the target decl's BARE name and prune the injected
