@@ -14714,6 +14714,11 @@ run issue1718_declared_bitcast_zero_args 42
 run issue1718_declared_bitcast_one_arg 42
 run issue1718_declared_bitcast_type_arg 42
 check_build_located reject_issue1718_bitcast_one_arg_undeclared 7 "unbound name"
+run array_deref_same_type 42
+check_build_located reject_array_deref_elem 5 "type mismatch"
+check_build_located reject_array_deref_len 5 "type mismatch"
+check_build_located reject_array_deref_assign 5 "type mismatch"
+check_build_located reject_array_assign_len 6 "type mismatch"
 
 ## #992 — `alloc::with(ar)` inside a match arm, and a match inside `alloc::with`, pass the ambient
 ## `ptr(ar)` to a call that omits its allocator (Memory §5.2.1); the splice never walked a `match`.
