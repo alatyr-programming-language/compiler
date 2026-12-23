@@ -2882,7 +2882,8 @@ cli_twin_arch := fn(twin : usize) -> str {
 ## This compiler's is gnu, the env `manifest_target_model` already resolves for a manifest that
 ## writes `Machine.Linux` without one (`CLI_TARGET_ENV`'s reset value), so both agree. Over a package
 ## (`keep_manifest`) the verb keeps the manifest's resolved Linux projections
-## (`manifest_target_command_reject` refuses every other os for it) and replaces only the arch.
+## (`manifest_target_command_reject` refuses every other os for it, but macos for `aarch64-ir`) and
+## replaces only the arch.
 cli_twin_target_model := fn(arch : str, keep_manifest : bool) -> i64 {
   if not keep_manifest {
     CLI_TARGET_OS = manifest_os_code("Os.linux")
@@ -3446,6 +3447,8 @@ manifest_target_command_reject := fn(in out a : rt::Arena, pkg_al : str, backend
     return 45
   }
   if mode == 3 { return 0 }
+  ## #2206 — `aarch64-ir` writes the program of a `Machine.Macos` that starts at its own entry.
+  if CLI_A64_IR and CLI_TARGET_OS == 3 and CLI_TARGET_STARTUP == 0 { return 0 }
   if CLI_TARGET_OS != 0 {
     manifest_located_error(a, "config: the selected Machine has no linker/ABI implementation in this command", pkg_al, "machine")
     return 45
@@ -4192,7 +4195,7 @@ cli_help := fn(in out a : rt::Arena, fd : usize, status : usize) -> usize {
   ## environment switch (Codegen §3.1).
   kq := rt::push_str(b, "Developer commands:\n")
   kw := rt::push_str(b, "  wat | aarch64 | riscv64 <file.al>  emit that backend's output to stdout\n")
-  ky := rt::push_str(b, "  aarch64-ir <file.al>  emit aarch64 from the shared IR alone; a function it cannot emit is refused\n")
+  ky := rt::push_str(b, "  aarch64-ir <file.al>  emit aarch64 from the shared IR alone; a function it cannot emit is refused; Mach-O for a Machine.Macos package\n")
   k9 := rt::push_str(b, "  ir       report the shared IR builder's answer per function\n")
   ka := rt::push_str(b, "  x86-ir   emit x86_64 selecting from the shared IR each function it builds (the default; this verb spells it out)\n")
   kb := rt::push_str(b, "  x86-legacy  emit x86_64 with the legacy emitter alone, never selecting from the shared IR\n\n")
@@ -5736,7 +5739,7 @@ mut CLI_A64_IR : bool = false
 ## Write an `aarch64-ir` program: nothing and status 1 when a function was refused (each is already a
 ## located line on stderr), 70 when the verifier refused a built one (docs/ir.md §5).
 cli_a64_ir_status := fn(paths : str, in out a : rt::Arena, pkg : bool) -> usize {
-  mut isb := driver::compile_aarch64_ir(paths, a, pkg)
+  mut isb := driver::compile_aarch64_ir(paths, a, pkg, pkg and CLI_TARGET_OS == 3)
   if ir::verify_failures() != 0 { return 70 }
   if driver::a64_ir_refused() != 0 { return 1 }
   islen := isb.len
@@ -6207,7 +6210,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     manifest_target_model(a, pkg_arg)
     ## The verb keeps the manifest's Linux env and replaces its arch, so the composed target must still
     ## be a per-arch appendix §1 row; one outside the set is a Config diagnostic (Manifest appendix §3.1).
-    if not manifest_linux_env_supported(manifest_arch_code(twin_arch), CLI_TARGET_ENV) {
+    ## `Machine.Macos` has no env.
+    if CLI_TARGET_OS != 3 and not manifest_linux_env_supported(manifest_arch_code(twin_arch), CLI_TARGET_ENV) {
       mut env_anchor := "env"
       trec := manifest_target_record(a, pkg_arg)
       if manifest_target_field_value(trec, "machine") { env_anchor = "machine" }
