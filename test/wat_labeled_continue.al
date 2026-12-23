@@ -5,7 +5,7 @@
 ## Value-bearing loops, labeled blocks, aggregate/value-bearing breaks, and bare/diverging value-loop
 ## paths remain outside this WAT slice and must stay fail-loud.
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 10 + n }
 
 main := fn() -> u64 {
   mut once : u64 = 0

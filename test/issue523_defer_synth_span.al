@@ -12,10 +12,10 @@
 ##
 ## `ast::span_is_synthetic` now classifies the marker's span as having no source position, and the
 ## attribution falls back to the desugar's own ARGUMENT — the cleanup the programmer wrote, which is on
-## the line of the `defer` keyword. `issue523_defer_real_span.al` is this file with the `defer ` removed
-## and the same header length, so the two must name the SAME line: one through a synthesized span, one
+## the line of the `defer` keyword. `issue523_defer_real_span.al` is this file with the `defer ` removed,
+## a `g` that returns and the same header length, so the two must name the SAME line: one through a synthesized span, one
 ## through a real one.
-g := fn(x : u64) -> u64 { return x }
+g := fn(x : u64) { _ := x }
 main := fn() -> u64 {
   mut u : u64
   defer g(u)

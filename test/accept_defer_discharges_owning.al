@@ -5,7 +5,7 @@
 ## where the same handle is dropped on the floor with no consumer and IS rejected.)
 Owned := @owning struct { v : u64 }
 mk := fn() -> Owned { Owned(v = 5) }
-close_it := fn(o : Owned) -> u64 { 0 }
+close_it := fn(o : Owned) { }
 main := fn() -> u64 {
   h := mk()
   defer close_it(h)
