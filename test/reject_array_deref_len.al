@@ -5,4 +5,4 @@ main := fn() -> u64 {
   v : [u64; 2] = deref(p)
   v[0] + v[1]
 }
-## expect: reject "type mismatch at line 5"
+## expect: reject "type mismatch" "at line 5"

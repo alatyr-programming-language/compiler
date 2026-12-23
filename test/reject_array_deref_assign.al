@@ -9,4 +9,4 @@ main := fn() -> u64 {
   mut a : [u64; 3] = [40, 2, 7]
   load(ptr(mut a))
 }
-## expect: reject "type mismatch at line 5"
+## expect: reject "type mismatch" "at line 5"

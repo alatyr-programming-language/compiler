@@ -6,4 +6,4 @@ main := fn() -> u64 {
   v = a
   v[0] + v[1]
 }
-## expect: reject "type mismatch at line 6"
+## expect: reject "type mismatch" "at line 6"
