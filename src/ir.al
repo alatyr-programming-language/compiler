@@ -199,6 +199,10 @@ opndk_is_fn := fn(k : OpndK) -> bool {
   match k { OkFn => { true }; OkNone | OkVReg | OkImm | OkFrame | OkSym | OkLabel | OkLit => { false } }
 }
 
+opndk_is_sym := fn(k : OpndK) -> bool {
+  match k { OkSym => { true }; OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { false } }
+}
+
 ## The textual mnemonic of an op.
 pub op_name := fn(o : Op) -> str {
   match o {
@@ -331,6 +335,17 @@ op_is_terminator := fn(o : Op) -> bool {
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
       | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBrIf | OpTrapIf => { false }
+  }
+}
+## The call of an `@extern` declaration, by the target's C ABI.
+op_is_call_c := fn(o : Op) -> bool {
+  match o {
+    OpCallC => { true }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
+      | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
+      | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpBlock
+      | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
 ## The region an opening op creates.
@@ -1505,8 +1520,25 @@ v8_args_are_vregs := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   }
   true
 }
+## The most arguments of a `call_c`: every target passes them in registers, or refuses the call.
+pub call_c_max := fn() -> usize { 8 }
+## Whether a value of type `t` may cross a `call_c`: one integer-class word.
+pub call_c_ty_ok := fn(t : Kty) -> bool { kty_is_int(t) or kty_is_bool(t) or kty_is_ptr(t) }
+## A `call_c` names a symbol, never an IR function (which has this compiler's convention, not C's), and its
+## argument and result vregs carry the declaration's own types, so a selector reads each width from them.
+v8_call_c := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
+  if not opndk_is_sym(i_ak(ip)) or i_n(ip) > call_c_max() { return false }
+  mut j : usize = 0
+  while j < i_n(ip) {
+    if not call_c_ty_ok(vreg_ty(f, call_arg(f, ip, j))) { return false }
+    j = j + 1
+  }
+  if no_dst(ip) { return true }
+  opndk_is_vreg(i_dk(ip)) and vreg_in(f, i_dv(ip)) and call_c_ty_ok(vreg_ty(f, usize(i_dv(ip))))
+}
 v8_call := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if not v8_args_are_vregs(f, ip) { return false }
+  if op_is_call_c(i_op(ip)) { return v8_call_c(f, ip) }
   if not opndk_is_fn(i_ak(ip)) { return true }
   ci := i_av(ip)
   if ci < 0 or usize(ci) >= prog_len(p) { return false }
@@ -2718,6 +2750,7 @@ pub place_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize) -> bool {
 ## every call are then IR-built, so the plan has nothing to hold.
 mut AP_ALL_IR : bool = false
 pub ap_set_all_ir := fn(on : bool) { AP_ALL_IR = on }
+pub ap_all_ir := fn() -> bool { AP_ALL_IR }
 ## Whether the plan holds declaration `di` (with `d` its declaration) to its legacy emission.
 ap_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, d : Decl) -> bool {
   if AP_ALL_IR { return false }
@@ -3602,6 +3635,31 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
     ox56 := o_vreg(y)
     k2 := e_binc(f, a, Op.OpAdd, Sgn.SgS, Kty.KI64, r, ox55, ox56, TrapKind.TkOverflow, 5)
     k3 := e_plain(f, a, Op.OpEnd)
+  } else if which == 14 {
+    ## V8 — a `call_c` of an IR function, which has no C convention.
+    mut cc := inst0(Op.OpCallC)
+    set_dst(cc, r)
+    ox60 := o_fn(FnId(0))
+    set_a(cc, ox60)
+    cc.pool = pool_push(f, a, usize(x))
+    k1 := pool_push(f, a, usize(y))
+    cc.n = 2
+    k2 := emit(f, a, cc)
+  } else if which == 15 {
+    ## V8 — a `call_c` with a float argument, which the integer registers do not carry.
+    fv := new_vreg(f, a, Kty.KF64, Sgn.SgNone)
+    ox61 := o_none()
+    mut fc := inst0(Op.OpFConst)
+    fc.ty = Kty.KF64
+    set_dst(fc, fv)
+    k1 := emit(f, a, fc)
+    mut cf := inst0(Op.OpCallC)
+    set_dst(cf, r)
+    ox62 := o_sym(SymId(0))
+    set_a(cf, ox62)
+    cf.pool = pool_push(f, a, usize(fv))
+    cf.n = 1
+    k2 := emit(f, a, cf)
   } else {
     ## V10 — a `wrap` op outside any `unchecked` region, not proven.
     ox57 := o_vreg(x)
@@ -3622,11 +3680,11 @@ st_want := fn(which : usize) -> VRule {
   if which == 4 or which == 5 { return VRule.V5 }
   if which == 6 { return VRule.V6 }
   if which == 7 or which == 8 or which == 9 { return VRule.V7 }
-  if which == 10 { return VRule.V8 }
+  if which == 10 or which == 14 or which == 15 { return VRule.V8 }
   if which == 11 { return VRule.V9 }
   VRule.V10
 }
-st_plants := fn() -> usize { 14 }
+st_plants := fn() -> usize { 16 }
 
 st_line := fn(in out sb : rt::StrBuf, ok : bool, what : str) {
   if ok { put(sb, "ok   ") } else { put(sb, "FAIL ") }

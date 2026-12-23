@@ -658,6 +658,30 @@ pub sa_inst_targs := fn(ii : usize) -> ir::IrTArgs {
 pub sa_inst_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : ir::IrTArgs) {
   lower::emit_generic_label(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
 }
+## `%r = call_c sym(args…)` — a C function by AAPCS64 (ABI appendix §4.4): integer-class words in x0..x7, the
+## result in x0. A slot is canonical, so a narrow argument leaves extended to its word, more than Linux's
+## variant asks for and what Apple's asks. The callee promises nothing above its result's width: a narrow
+## integer is extended again by `sa_call_end`, a `bool` is its low byte.
+sa_call_c := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
+  n := ir::i_n(ip)
+  if n > SA_REG_ARGS { return false }
+  cdo : Option(Decl) = sa_sym_decl(x, ip)
+  match cdo {
+    Some(d) => {
+      ex := lower::extern_symbol(x.src, d.name_start, d.name_len)
+      if ex.n == 0 { return false }
+      sa_args(sb, x, ip)
+      sa_put(sb, "  bl ")
+      sa_sym_pre(sb)
+      sa_put(sb, str_at((x.src + ex.s), ex.n))
+      sa_put(sb, "\n")
+      dv : Option(usize) = sa_dst(ip)
+      match dv { Some(v) => { if ir::kty_is_bool(ir::vreg_ty(x.f, v)) { sa_put(sb, "  and w0, w0, #0xff\n") } }; None => {} }
+      sa_call_end(sb, x, ip, n)
+    }
+    None => { false }
+  }
+}
 ## After the `bl` of a call with `n` argument words: the stack slots released, the result received.
 sa_call_end := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize) -> bool {
   if n > SA_REG_ARGS { sa_put(sb, "  add sp, sp, #"); sa_u(sb, sa_stack_bytes(n)); sa_put(sb, "\n") }
@@ -883,6 +907,7 @@ sa_inst := fn(in out sb : rt::StrBuf, x : SaX, in out a : rt::Arena, i : usize) 
     OpGep => { sa_gep(sb, ip) }
     OpBound => { sa_bound(sb, x, ip) }
     OpCall => { sa_call(sb, x, ip) }
+    OpCallC => { sa_call_c(sb, x, ip) }
     OpSyscall => { sa_syscall(sb, x, ip) }
     OpBlock | OpUnch => { stk_push(x, a, i); true }
     OpLoop => { stk_push(x, a, i); sa_def_lbl(sb, x, i); true }
