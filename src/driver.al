@@ -8075,7 +8075,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
         ik += 1
       }
     }
-    aarch64::irprog::emit_a64_ir_program(ptr(ed), out, srcb, strbuf::buf_len(bld), na, rt::vec_get(mod_start, ir_k), rt::vec_get(mod_len, ir_k))
+    aarch64::irprog::emit_a64_ir_program(ptr(ed), out, srcb, strbuf::buf_len(bld), na, rt::vec_get(mod_start, ir_k), rt::vec_get(mod_len, ir_k), D_A64_MACHO)
     return out
   }
   if backend == 0 { wat::emit_wat_program(ptr(ed), out, srcb, strbuf::buf_len(bld), na) }
@@ -8166,9 +8166,11 @@ pub compile_files_twin := fn(paths : str, in out a : Arena, backend : usize) -> 
 }
 ## #2188 — `alatyr aarch64-ir`: the AArch64 program from the shared IR alone (`src/aarch64/irprog.al`), over
 ## a file and its ambient closure (`pkg` false) or a package's resolved module list. The caller reads
-## `a64_ir_refused` before it writes the output.
+## `a64_ir_refused` before it writes the output. `macho`: Mach-O text, for `Machine.Macos` (#2206).
 mut D_A64_IR : bool = false
-pub compile_aarch64_ir := fn(paths : str, in out a : Arena, pkg : bool) -> strbuf::StrBuf {
+mut D_A64_MACHO : bool = false
+pub compile_aarch64_ir := fn(paths : str, in out a : Arena, pkg : bool, macho : bool) -> strbuf::StrBuf {
+  D_A64_MACHO = macho
   D_A64_IR = true
   if pkg {
     D_RAW_PATHS = 1
