@@ -12980,12 +12980,10 @@ run defer_nested_lifo 12
 run defer_drain_time 95
 run defer_value_order 44
 ## Issue #1530 — Memory §5.8 (SYN-10): a deferred action that has a value is refused at the value, in both
-## spellings and through an `if` that ends the block; the actions without one still drain.
+## spellings and through an `if` that ends the block; `defer_block` drains the actions without one.
 check_build_located reject_defer_value 7 "HAS A VALUE"
 check_build_located reject_defer_value_block 9 "HAS A VALUE"
 check_build_located reject_defer_value_block_if 7 "HAS A VALUE"
-run defer_discarded_value 42
-run_wat defer_discarded_value 42
 ## A `defer` in a VALUE-BEARING `loop` (`x := loop { … break 5 }`): the break value and the drain coexist
 ## (value pushed, drain sits above it, done-label converges with exactly one value).
 run defer_value_loop 16
