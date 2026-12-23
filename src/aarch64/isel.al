@@ -22,8 +22,14 @@
 ## `load`/`store` take the width from the IR type, `copy`/`zero` move whole words when the size is a
 ## multiple of 8 and bytes otherwise.
 ##
-## A selector may REFUSE a function (an op it does not select, more than 8 parameters, a frame past
-## the addressing range); the caller then rewinds the output and emits the function the legacy way.
+## The ninth and later argument words of a call travel on the stack: each in its own eight bytes, the
+## ninth at the callee's entry `sp`, the caller releasing them after the call (AAPCS64's slots for an
+## integer class, ABI appendix §4.4). Only between two IR-built functions (`SaPeer.SpIr`): a legacy peer's
+## classes and slots are its own.
+##
+## A selector may REFUSE a function (an op it does not select, more than 8 parameters beside a legacy
+## peer, a frame past the addressing range); the caller then rewinds the output and emits the function
+## the legacy way, or reports it (`aarch64::irprog`).
 (Decl) := ast
 
 ## What one function is selected against: the IR, the program its symbols index, the source, the
@@ -52,6 +58,8 @@ sa_off := fn(v : usize) -> i64 { 16 + i64(v) * 8 }
 SA_MAX_VREGS : usize = 4000
 ## The largest frame the prologue's `mov x9, #<frame>` encodes (a 16-bit immediate).
 SA_MAX_FRAME : i64 = 65520
+## How many argument words travel in registers, x0..x7.
+SA_REG_ARGS : usize = 8
 
 ## `  ldr <reg>, [x29, #<slot of v>]` / `  str …`.
 sa_ldv := fn(in out sb : rt::StrBuf, reg : str, v : usize) {
@@ -520,7 +528,8 @@ sa_mem := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), copy : b
 }
 ## The argument run of call or syscall `ip` into x0, x1, … (the one register mapping both share).
 sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
-  n := ir::i_n(ip)
+  mut n := ir::i_n(ip)
+  if n > SA_REG_ARGS { n = SA_REG_ARGS }
   mut j : usize = 0
   while j < n {
     av := ir::pool_get(x.f, ir::i_pool(ip) + j)
@@ -532,11 +541,40 @@ sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
     j = j + 1
   }
 }
+## The stack bytes the arguments (or parameters) past the register ones take, `sp`'s 16-byte alignment
+## included.
+sa_stack_bytes := fn(n : usize) -> usize {
+  if n <= SA_REG_ARGS { return 0 }
+  k := n - SA_REG_ARGS
+  (k + k % 2) * 8
+}
+## Whether `n` argument words may be passed: eight registers beside a legacy peer; otherwise as many
+## stack slots as `sub sp, sp, #imm` encodes in its 12 bits.
+sa_nargs_ok := fn(x : SaX, n : usize) -> bool {
+  if n <= SA_REG_ARGS { return true }
+  not sa_mixed(x) and sa_stack_bytes(n) <= 4080
+}
+## Store the arguments past the register ones into the slots below `sp`, which moves down over them.
+sa_stack_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
+  n := ir::i_n(ip)
+  if n <= SA_REG_ARGS { return }
+  sa_put(sb, "  sub sp, sp, #")
+  sa_u(sb, sa_stack_bytes(n))
+  sa_put(sb, "\n")
+  mut j := SA_REG_ARGS
+  while j < n {
+    sa_ldv(sb, "x9", ir::pool_get(x.f, ir::i_pool(ip) + j))
+    sa_put(sb, "  str x9, [sp, #")
+    sa_u(sb, (j - SA_REG_ARGS) * 8)
+    sa_put(sb, "]\n")
+    j = j + 1
+  }
+}
 ## A direct call: the arguments in x0..x7, `bl` the callee's legacy label, the result from x0,
 ## re-canonicalized from the destination's type.
 sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   n := ir::i_n(ip)
-  if n > 8 { return false }
+  if not sa_nargs_ok(x, n) { return false }
   ## IR-40 (#1786): a generic instance is declined. This emitter spells an instance's label inline at its
   ## definition and its legacy call site, and records the instance only at a legacy call site, so naming
   ## it here would be a second copy of that mangling (#1804).
@@ -549,10 +587,12 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       ## steps it by the word) or a `str` (legacy builds none) or a niche-folded option (legacy passes
       ## the unfolded tag and payload words): `ir::ret_is_view`, `ir::sig_pins_legacy` (#1622, #1576).
       if sa_mixed(x) and (ir::ret_is_view(x.src, cd) or ir::sig_pins_legacy(x.decls, x.src, cd)) { return false }
+      sa_stack_args(sb, x, ip)
       sa_args(sb, x, ip)
       sa_put(sb, "  bl ")
       a64_emit_fn_label(sb, x.src, cd)
       sa_put(sb, "\n")
+      if n > SA_REG_ARGS { sa_put(sb, "  add sp, sp, #"); sa_u(sb, sa_stack_bytes(n)); sa_put(sb, "\n") }
       ## Slice 3d: an aggregate result arrives in x0 (and x1) and is stored into its frame object.
       if ir::opndk_is_frame(ir::i_dk(ip)) { return sa_agg_res(sb, x, ip) }
       dv : Option(usize) = sa_dst(ip)
@@ -828,11 +868,13 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   if sa_mixed(x) and (ir::ret_is_view(x.src, d) or ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_deref_whole(x.f) or ir::fn_agg_field(x.f) or ir::fn_byte_param(x.f)) { return false }
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
-  if np > 8 or nv > SA_MAX_VREGS { return false }
+  if not sa_nargs_ok(x, np) or nv > SA_MAX_VREGS { return false }
   ## The vreg slots, then the frame objects (`x.fobj`'s last word is their end), rounded to 16.
   mut frame : i64 = i64(ir::wb_get(x.fobj, ir::wb_len(x.fobj) - 1))
   if frame % 16 != 0 { frame = frame + (16 - frame % 16) }
   if frame > SA_MAX_FRAME { return false }
+  ## The last stack parameter is read at `[x29, #imm]`, which addresses at most 32760 bytes.
+  if np > SA_REG_ARGS and frame + i64(sa_stack_bytes(np)) > 32760 { return false }
   sa_put(sb, "// ir: selected from the shared IR\n")
   emit_a64_export(sb, x.src, d.name_start, d.name_len)
   a64_emit_fn_label(sb, x.src, d)
@@ -841,12 +883,20 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   else { sa_put(sb, "  mov x9, #"); sa_int(sb, frame); sa_put(sb, "\n  sub sp, sp, x9\n  stp x29, x30, [sp]\n") }
   sa_put(sb, "  mov x29, sp\n")
   mut pi : usize = 0
-  while pi < np {
+  while pi < np and pi < SA_REG_ARGS {
     sa_put(sb, "  str x")
     sa_u(sb, pi)
     sa_put(sb, ", [x29, #")
     sa_int(sb, sa_off(pi))
     sa_put(sb, "]\n")
+    pi = pi + 1
+  }
+  ## The stack parameters lie above the saved frame, where the caller stored them.
+  while pi < np {
+    sa_put(sb, "  ldr x9, [x29, #")
+    sa_int(sb, frame + i64((pi - SA_REG_ARGS) * 8))
+    sa_put(sb, "]\n")
+    sa_stv(sb, "x9", pi)
     pi = pi + 1
   }
   pi = 0
