@@ -546,8 +546,10 @@ sa_mem := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), copy : b
   true
 }
 ## The argument run of call or syscall `ip` into x0, x1, … (the one register mapping both share).
-sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
-  mut n := ir::i_n(ip)
+sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) { sa_args_n(sb, x, ip, ir::i_n(ip)) }
+## The first `cnt` argument words of the call `ip`, as `sa_args` loads them.
+sa_args_n := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), cnt : usize) {
+  mut n := cnt
   if n > SA_REG_ARGS { n = SA_REG_ARGS }
   mut j : usize = 0
   while j < n {
@@ -658,6 +660,34 @@ pub sa_inst_targs := fn(ii : usize) -> ir::IrTArgs {
 pub sa_inst_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : ir::IrTArgs) {
   lower::emit_generic_label(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
 }
+## A C variadic's rest: Linux passes it as the named arguments, in registers; Apple's variant puts each
+## argument of it into its own eight-byte stack slot, and none into a register (ABI appendix §4.4).
+sa_c_named := fn(src : ptr(u8), d : Decl, n : usize) -> usize {
+  mut np : usize = 0
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl) { return np }
+        np = np + 1
+        pp = pm.next
+      }
+      None => { return n }
+    }
+  }
+  n
+}
+sa_c_rest := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), named : usize) {
+  mut j := named
+  while j < ir::i_n(ip) {
+    sa_ldv(sb, "x9", ir::pool_get(x.f, ir::i_pool(ip) + j))
+    sa_put(sb, "  str x9, [sp, #")
+    sa_u(sb, (j - named) * 8)
+    sa_put(sb, "]\n")
+    j = j + 1
+  }
+}
 ## `%r = call_c sym(args…)` — a C function by AAPCS64 (ABI appendix §4.4): integer-class words in x0..x7, the
 ## result in x0. A slot is canonical, so a narrow argument leaves extended to its word, more than Linux's
 ## variant asks for and what Apple's asks. The callee promises nothing above its result's width: a narrow
@@ -670,11 +700,21 @@ sa_call_c := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bo
     Some(d) => {
       ex := lower::extern_symbol(x.src, d.name_start, d.name_len)
       if ex.n == 0 { return false }
-      sa_args(sb, x, ip)
+      named := sa_c_named(x.src, d, n)
+      mut room : usize = 0
+      if SA_MACHO { room = (n - named + (n - named) % 2) * 8 }
+      if room > 0 {
+        sa_put(sb, "  sub sp, sp, #"); sa_u(sb, room); sa_put(sb, "\n")
+        sa_c_rest(sb, x, ip, named)
+        sa_args_n(sb, x, ip, named)
+      } else {
+        sa_args(sb, x, ip)
+      }
       sa_put(sb, "  bl ")
       sa_sym_pre(sb)
       sa_put(sb, str_at((x.src + ex.s), ex.n))
       sa_put(sb, "\n")
+      if room > 0 { sa_put(sb, "  add sp, sp, #"); sa_u(sb, room); sa_put(sb, "\n") }
       dv : Option(usize) = sa_dst(ip)
       match dv { Some(v) => { if ir::kty_is_bool(ir::vreg_ty(x.f, v)) { sa_put(sb, "  and w0, w0, #0xff\n") } }; None => {} }
       sa_call_end(sb, x, ip, n)

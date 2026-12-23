@@ -1668,6 +1668,19 @@ check_a64_ir_refusal() { # name, reason, src
 # test/package/issue2206_macho is its Linux text with the symbol prefix, the local labels, the page addresses
 # and the read-only section spelled for Apple's `as`, after a start wrapper of its own. This host cannot
 # link Mach-O, so the instructions are held by that comparison and by running the Linux program.
+## #2210 — the rest of a C variadic on macOS: in its own stack slots, the named arguments in registers.
+check_a64_macho_variadic() {
+  local d="$T/a64_macho_va" rc
+  mkdir -p "$d"
+  "$CC" aarch64-ir "$E2E_TEST/package/issue2210_c_variadic/package.al" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?
+  # `c_open`: one argument of the rest, so 16 bytes, the mode in the first slot, and x2 not loaded.
+  grep -B7 -x '  bl _cv_open' "$d/mac.s" > "$d/open.s"
+  if [ "$rc" = 0 ] && grep -qx '  sub sp, sp, #16' "$d/open.s" && grep -qx '  str x9, \[sp, #0\]' "$d/open.s" \
+    && grep -q '^  ldr x1, ' "$d/open.s" && ! grep -q '^  ldr x2, ' "$d/open.s" \
+    && grep -A1 -x '  bl _cv_open' "$d/mac.s" | grep -qx '  add sp, sp, #16'; then
+    echo "ok   a64_macho_variadic: the rest is on the stack"
+  else echo "FAIL a64_macho_variadic: rc=$rc"; sed 's/^/     /' "$d/mac.err" "$d/open.s" | head -12; fail=1; fi
+}
 check_a64_macho() {
   local pkg="$E2E_TEST/package/issue2206_macho/package.al" d="$T/a64_macho" rc got
   mkdir -p "$d"
@@ -13935,6 +13948,7 @@ check_twin_package
 check_twin_package_env
 check_a64_ir_program
 check_a64_macho
+check_a64_macho_variadic
 check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
@@ -13957,6 +13971,9 @@ run_a64_ir ir_a64_call_c 42
 check_a64_ir_refusal callc_float 'the shared IR does not build `call: extern callee.*' 'root := @extern("sqrt") fn(x : f64) -> f64\nmain := fn() -> usize {\n  if root(4.0) > 1.0 { return 42 }\n  1\n}\n'
 check_a64_ir_refusal callc_nine 'the shared IR does not build `call: extern callee.*' 'nine := @extern fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64) -> u64\nmain := fn() -> u64 { nine(1, 2, 3, 4, 5, 6, 7, 8, 9) }\n'
 check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
+## #2210 — the rest of a C variadic.
+run_a64_ir package/issue2210_c_variadic/package 42
+check_a64_ir_refusal callc_rest_float 'the shared IR does not build .*' 'pf := @extern("printf") @abi(c) fn(f : ptr(u8), args : ...) -> i32\nmain := fn() -> u64 {\n  s := bytes("x")\n  x : f64 = 1.0\n  r := unchecked pf(s.ptr, x)\n  42\n}\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
