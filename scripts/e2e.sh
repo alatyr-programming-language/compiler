@@ -13900,6 +13900,12 @@ run_a64_ir ir40_generic_two_targs_narrow 42
 run_a64_ir package/issue2190_instances/package 42
 run_a64_ir ir_a64_own_start 42
 check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+## #2194 — a result of more than eight words is written through x8.
+run_a64_ir ir_a64_wide_result 42
+run_a64_ir wide_struct_return 42
+run_a64_ir sret_nested_call_arg 18
+run_a64_ir sret_trailing_return 42
+check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42

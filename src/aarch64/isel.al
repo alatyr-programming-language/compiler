@@ -572,7 +572,7 @@ sa_stack_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
   }
 }
 ## A direct call: the arguments in x0..x7, `bl` the callee's legacy label, the result from x0,
-## re-canonicalized from the destination's type.
+## re-canonicalized from the destination's type. x8 carries the address of a wide result (`sa_wide_dst`).
 sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   n := ir::i_n(ip)
   if not sa_nargs_ok(x, n) { return false }
@@ -594,6 +594,7 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       if sa_mixed(x) and (ir::ret_is_view(x.src, cd) or ir::sig_pins_legacy(x.decls, x.src, cd)) { return false }
       sa_stack_args(sb, x, ip)
       sa_args(sb, x, ip)
+      if not sa_wide_dst(sb, x, ip) { return false }
       sa_put(sb, "  bl ")
       a64_emit_fn_label(sb, x.src, cd)
       sa_put(sb, "\n")
@@ -614,6 +615,7 @@ sa_call_inst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n 
       d : Decl = deref(lower_ctx::decl_get(x.decls, gi))
       sa_stack_args(sb, x, ip)
       sa_args(sb, x, ip)
+      if not sa_wide_dst(sb, x, ip) { return false }
       sa_put(sb, "  bl ")
       sa_inst_label(sb, x.src, d, t)
       sa_put(sb, "\n")
@@ -650,12 +652,32 @@ sa_call_end := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n :
     None => { true }
   }
 }
+## The aggregate result words that travel in registers, x0..x7: this compiler's own convention between its
+## functions. Between IR-built functions a longer result is written through the address the caller passes in
+## x8, the register ABI appendix §4.4 names for an indirect result (#2194).
+SA_REG_RES : usize = 8
+## Whether a result of `words` words needs x8 between IR-built functions.
+pub sa_res_wide := fn(words : usize) -> bool { words > SA_REG_RES }
+sa_wide := fn(x : SaX, words : usize) -> bool { sa_res_wide(words) and not sa_mixed(x) }
+## Before the `bl` of call `ip`: x8 = the frame object that receives a wide result. The builder gives every
+## call of an aggregate-returning function such an object, of the result's own size, also when the program
+## discards the result.
+sa_wide_dst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
+  if not ir::opndk_is_frame(ir::i_dk(ip)) { return true }
+  if not sa_wide(x, ir::frame_bytes(x.f, usize(ir::i_dv(ip))) / 8) { return true }
+  sa_base(sb, x, "x8", ir::i_dk(ip), ir::i_dv(ip))
+}
+## The slot past the vregs' that keeps a wide-result function's x8 from its entry to its `ret`.
+sa_wide_slot := fn(x : SaX) -> usize { ir::fn_nvregs(x.f) }
 ## Slice 3d: the words of a call's aggregate result — x0, x1, … — into the frame object that receives
 ## it: the legacy emitters' convention for a struct of up to two words and (slice 4b) an enum of up to
 ## eight, tag first.
 sa_agg_res := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   nb := ir::frame_bytes(x.f, usize(ir::i_dv(ip)))
-  if nb == 0 or nb > 64 or nb % 8 != 0 { return false }
+  if nb == 0 or nb % 8 != 0 { return false }
+  ## The callee wrote a wide result through x8 (`sa_wide_dst`).
+  if sa_wide(x, nb / 8) { return true }
+  if nb > SA_REG_RES * 8 { return false }
   if not sa_base(sb, x, "x9", ir::i_dk(ip), ir::i_dv(ip)) { return false }
   mut k : usize = 0
   while k * 8 < nb {
@@ -668,11 +690,18 @@ sa_agg_res := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> b
   }
   true
 }
-## Slice 3d: `ret %p` of an aggregate result — its words, read through the address, into x0, x1, ….
+## Slice 3d: `ret %p` of an aggregate result — its words, read through the address, into x0, x1, …, or
+## through the x8 of the entry when it is wide.
 sa_agg_ret := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   w := ir::fn_ret_words(x.f)
-  if w == 0 or w > 8 { return false }
+  if w == 0 or (w > SA_REG_RES and sa_mixed(x)) { return false }
   if not sa_base(sb, x, "x9", ir::i_ak(ip), ir::i_av(ip)) { return false }
+  if sa_wide(x, w) {
+    sa_ldv(sb, "x10", sa_wide_slot(x))
+    sa_put(sb, "  ldr x12, ="); sa_u(sb, w)
+    sa_put(sb, "\n1:\n  ldr x11, [x9], #8\n  str x11, [x10], #8\n  subs x12, x12, #1\n  b.ne 1b\n")
+    return true
+  }
   mut k : usize = 0
   while k < w {
     sa_put(sb, "  ldr x")
@@ -922,6 +951,7 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   if frame <= 504 { sa_put(sb, "  stp x29, x30, [sp, #-"); sa_int(sb, frame); sa_put(sb, "]!\n") }
   else { sa_put(sb, "  mov x9, #"); sa_int(sb, frame); sa_put(sb, "\n  sub sp, sp, x9\n  stp x29, x30, [sp]\n") }
   sa_put(sb, "  mov x29, sp\n")
+  if sa_wide(x, ir::fn_ret_words(x.f)) { sa_stv(sb, "x8", sa_wide_slot(x)) }
   mut pi : usize = 0
   while pi < np and pi < SA_REG_ARGS {
     sa_put(sb, "  str x")
@@ -976,7 +1006,13 @@ pub a64_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf,
 ## Select the built function `f` of declaration `di`; on false `sb` is as it was.
 sa_sel := fn(f : ptr(mut ir::IrFn), p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, peer : SaPeer, inst : Option(usize)) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, di))
-  fo := ir::frame_place(f, a, 16 + ir::fn_nvregs(f) * 8)
+  ## One slot more than the vregs when the result is wide (`sa_wide_slot`); beside a legacy peer it never is.
+  mut slots := ir::fn_nvregs(f)
+  match peer {
+    SpIr => { if sa_res_wide(ir::fn_ret_words(f)) { slots = slots + 1 } }
+    SpMixed => {}
+  }
+  fo := ir::frame_place(f, a, 16 + slots * 8)
   x := SaX(peer = peer, inst = inst, f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(a, 16), fobj = fo)
   mark := sb.len
   if sa_fn(sb, x, d, a) {
@@ -989,7 +1025,7 @@ sa_sel := fn(f : ptr(mut ir::IrFn), p : ir::IrProg, decls : ptr(rt::Vec), di : u
 
 ## What `a64_isel_ir` answered for one declaration.
 pub A64Sel := enum {
-  AsSelected,         ## its code is in the output
+  AsSelected(usize),  ## its code is in the output, and its aggregate result has this many words
   AsUnbuilt,          ## the builder refused it, and `why` says what and where, or the verifier did
   AsRefused(usize)    ## built, but this selector refused it, at this source offset
 }
@@ -1004,7 +1040,7 @@ pub a64_isel_ir := fn(p : ir::IrProg, decls : ptr(rt::Vec), di : usize, inst : O
   }
   match si {
     SiBuilt(f) => {
-      if sa_sel(f, p, decls, di, sb, src, a, SaPeer.SpIr, inst) { return A64Sel.AsSelected }
+      if sa_sel(f, p, decls, di, sb, src, a, SaPeer.SpIr, inst) { return A64Sel.AsSelected(ir::fn_ret_words(f)) }
       d : Decl = deref(lower_ctx::decl_get(decls, di))
       mut at : usize = d.name_start
       if SA_BEGUN != 0 {
