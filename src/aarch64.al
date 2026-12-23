@@ -57,7 +57,7 @@ cmp_operand_bitcast_kind := lower_layout::cmp_operand_bitcast_kind
 (ex_is_index, ex_index_base, ex_index_idx, ex_is_field, ex_is_num_lit, ex_is_zero_lit, zero_left_guard_skip) := lower_layout
 (ex_var_ns, ex_var_nl, ex_call_argh, ex_struct_lit_args, ex_enum_lit_args, ex_is_array_lit, ex_array_lit_ehead, ex_is_slice, ex_slice_base, ex_slice_lo, ex_slice_hi) := lower_layout
 (ex_value_is_scalar, ex_value_init, ex_is_cmp_op, ex_is_no_tail, str_esc_byte, dec_digit_val, bind_list_index) := lower_layout
-(arch_rhs_span, arch_guard_fold, apply_when_guards) := lower_layout
+(arch_rhs_span, apply_when_guards) := lower_layout
 variant_payload_type := lower_layout::variant_payload_type
 field_type_is_float := lower_layout::field_type_is_float
 
@@ -9572,7 +9572,7 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   ## COMPTIME `when`-GUARD gating (Comptime §7.1/§9; CT-5) — BEFORE any callee resolution or emission,
   ## exactly where x86 `lower::emit_program` runs it. A decl gated on another arch is neutered to an
   ## as-if-absent no-op here, so an arch-gated raw-`asm` body (`lib/std/thread.al`) never reaches `as`.
-  apply_when_guards(decls, src, lower::ctfold::target_arch_name())
+  apply_when_guards(decls, src, lower::ctfold::target_arch_name(), lower::ctfold::target_os_name())
   ## #1641's review: which fixed-array parameter functions stay legacy (`a64_isel_plan`).
   a64_isel_plan(decls, sb, src, a)
   cnt := rt::vec_len(deref(decls))
