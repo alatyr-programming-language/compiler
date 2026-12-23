@@ -143,9 +143,8 @@
 # lib=961 corpus=2234 refused=321) with this change's own Stage1 self-build (`scripts/ir_census.sh
 # --targets --jobs 8`, fd 96): corpus 2234 -> 2235; src, lib and refused do not move. The five reject
 # fixtures are refused at check and define no function.
-## corpus-legacy-ok: #2057 — typ20_two_step_forms.al's `main` builds `p := ptr(x)` (address-of a stack
-##   local) and a two-step bitcast through `usize`, which the IR builder cannot lay out, so `main`
-##   lowers via the legacy emit_fn (#x86fn legacy unbuilt). The reject fixtures define no function. +1.
+# typ20_two_step_forms.al's `main` builds `p := ptr(x)` (address of a stack local) and a two-step
+# bitcast through `usize`, which the IR builder does not lay out, so it is the one legacy function added.
 #
 # #2061 (CF-13): refuses a `for` range whose two bounds have no common type (a signed and an unsigned
 # bound). Measured on omen against committed main `3d534f8e`, whose committed corpus ceiling still
