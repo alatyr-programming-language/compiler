@@ -1006,6 +1006,7 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   mut best := 0 - 1
   mut besti := 0 - 1
   mut qi := 0 - 1
+  mut qbest : i64 = 0
   mut anypub := false
   th := _fnv_name(src, nm.s, nm.n)
   mut jc := lni_lo(decls, cnt, th)
@@ -1021,7 +1022,10 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
         if r > best { best = r ; besti = i64(i) }
-        if qh.n != 0 and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { qi = i64(i) }
+        if qh.n != 0 {
+          qr := path_head_rank(src, d.mod_start, d.mod_len, nmod, qh)
+          if qr > 0 and qr >= qbest { qbest = qr ; qi = i64(i) }
+        }
         if lower_attrs::decl_is_pub(src, d.name_start) { anypub = true }
       }
     }
@@ -5880,6 +5884,25 @@ pub try_success_disc := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
   res
 }
 
+## The enum (or, with `structs`, the struct or enum) named `nm` in the module the path head `qh` names
+## from the module that spells it at `s` (`path_head_rank`: the nearest scope wins), else -1. No cache.
+qualified_decl_near := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, nm : LSpan, qh : LSpan, structs : bool) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  nmod := type_naming_at(src, s)
+  mut best : i64 = 0
+  mut res := 0 - 1
+  mut i : usize = 0
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if (d.kind == DECL_KIND_ENUM or structs and d.kind == DECL_KIND_STRUCT) and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      r := path_head_rank(src, d.mod_start, d.mod_len, nmod, qh)
+      if r > best { best = r ; res = i64(i) }
+    }
+    i += 1
+  }
+  res
+}
+
 ## Module-exact enum lookup for a qualified generic TYPE ARGUMENT. This is intentionally separate
 ## from the legacy tail-only `enum_decl_of`: changing every qualified annotation in the self-host
 ## tree is a broader namespace migration. The generic substitution path calls this helper only for
@@ -5890,13 +5913,9 @@ pub qualified_enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize,
   if qh.n == 0 { return enum_decl_of(decls, src, s, n) }
   nm := name_tail(src, s, n)
   cnt := rt::vec_len(deref(decls))
+  hi := qualified_decl_near(decls, src, s, nm, qh, false)
+  if hi >= 0 { return hi }
   mut i : usize = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.kind == 3 and streq(src, d.name_start, d.name_len, nm.s, nm.n)
-       and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { return i64(i) }
-    i += 1
-  }
   ## Preserve the language's existing one-level renamed-module form (`ser::SerError`). Direct module
   ## identity above has priority; only an otherwise-unresolved short head is expanded once.
   ah := qualified_module_alias(decls, src, qh.s, qh.n)
@@ -5930,13 +5949,9 @@ pub qualified_type_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   if qh.n == 0 { return -1 }
   nm := name_tail(src, s, n)
   cnt := rt::vec_len(deref(decls))
+  hi := qualified_decl_near(decls, src, s, nm, qh, true)
+  if hi >= 0 { return hi }
   mut i : usize = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, nm.s, nm.n)
-       and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { return i64(i) }
-    i += 1
-  }
   ah := qualified_module_alias(decls, src, qh.s, qh.n)
   if ah.n != 0 {
     i = 0
@@ -6886,6 +6901,17 @@ targ_kind0_in := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, q
 ## of the spelling module: `k::C` beside `m`'s own `C := u8` is `m::k`'s `C` (#1808).
 targ_cand_rank := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSpan), qh : LSpan) -> i64 {
   if qh.n == 0 { return type_mod_rank_in(src, ms, ml, nmod) }
+  hr := path_head_rank(src, ms, ml, nmod, qh)
+  if hr > 0 { return hr }
+  if type_mod_head_matches(src, ms, ml, qh.s, qh.n) { return 1099511627775 }
+  0 - 1
+}
+
+## Does the path head `qh`, spelled in module `nmod`, name the module `[ms, ms+ml)` (Modules §2, §3;
+## Declarations §5)? 0 when it does not. Otherwise a rank, the nearest scope highest: `qh` navigated
+## from the spelling module or one of its ancestors (`kinds` in `geo::os` is `geo::kinds`), and last
+## the package root (`geo::kinds` written anywhere). Above every rank `type_mod_rank_in` gives (#2216).
+path_head_rank := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSpan), qh : LSpan) -> i64 {
   top : i64 = 1099511627776
   match nmod {
     Some(m) => {
@@ -6901,8 +6927,7 @@ targ_cand_rank := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSpa
     None => {}
   }
   if type_module_eq(src, ms, ml, qh.s, qh.n) { return top }
-  if type_mod_head_matches(src, ms, ml, qh.s, qh.n) { return top - 1 }
-  0 - 1
+  0
 }
 
 ## Whether a candidate of rank `r` (`targ_cand_rank`) is nameable from the naming module `nmod`: the

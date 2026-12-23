@@ -3,7 +3,7 @@
 ## then its defer increments FLAG to 3. The final value therefore proves both WAT try branches and the
 ## cleanup on each exit.
 mut FLAG : u64 = 0
-mark := fn() -> u64 { FLAG = FLAG + 1 ; 0 }
+mark := fn() { FLAG = FLAG + 1 }
 half := fn(x : u64) -> Option(u64) { if x > 0 { return Option.Some(x) } return Option.None }
 body := fn(x : u64) -> Option(u64) {
   defer mark()

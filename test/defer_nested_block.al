@@ -5,7 +5,7 @@
 ## fall-through (before the post-if bump(2)). If it had been deferred to the function end instead, ACC
 ## would be 21 (bump(2) then bump(1)); if dropped, 2.
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 10 + n }
 f := fn() -> u64 {
   if true {
     defer bump(1)

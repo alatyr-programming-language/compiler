@@ -23,9 +23,9 @@ main := fn() -> u64 {
   r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, neg1), 0)
   base := unchecked bitcast(usize, r)
   s0 := "ab"
-  deref(unchecked bitcast(ptr(mut usize), base)) = bitcast(usize, s0.ptr)
+  deref(unchecked bitcast(ptr(mut usize), base)) = unchecked bitcast(usize, s0.ptr)
   deref(unchecked bitcast(ptr(mut usize), base + 8)) = s0.len
-  deref(unchecked bitcast(ptr(mut usize), base + 16)) = bitcast(usize, s0.ptr)
+  deref(unchecked bitcast(ptr(mut usize), base + 16)) = unchecked bitcast(usize, s0.ptr)
   deref(unchecked bitcast(ptr(mut usize), base + 24)) = s0.len
   sv := Slice(str)(ptr = unchecked bitcast(ptr(str), base), len = 2)   ## str slice LOCAL
   if slen(sv) != 2 { return 2 }

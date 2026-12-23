@@ -11,9 +11,9 @@ bump := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
 
 main := fn() -> u64 {
   x_loop := @label(outer) loop {
-    defer bump(1)
+    defer { _ := bump(1) }
     loop {
-      defer bump(2)
+      defer { _ := bump(2) }
       break outer (bump(4) + 4)
     }
     break 9
@@ -23,9 +23,9 @@ main := fn() -> u64 {
   ACC = 0
   mut once : u64 = 0
   x_while := @label(outer) loop {
-    defer bump(1)
+    defer { _ := bump(1) }
     while once < 1 {
-      defer bump(2)
+      defer { _ := bump(2) }
       break outer (bump(4) + 4)
     }
     break 9
@@ -34,9 +34,9 @@ main := fn() -> u64 {
   if second != 425 { return 2 }
   ACC = 0
   x_for := @label(outer) loop {
-    defer bump(1)
+    defer { _ := bump(1) }
     for i in 0 .. 1 {
-      defer bump(2)
+      defer { _ := bump(2) }
       break outer (bump(4) + 4)
     }
     break 9

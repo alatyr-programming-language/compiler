@@ -514,9 +514,13 @@ ptr_float_cast_err := fn(s : usize, form : PtrForm) -> CheckErr {
   match form { PfPlain | PfNone => { low = 0 }; PfOpen => { low = 1 } }
   PTR_FLOAT_CAST_DIAG_MARKER + diag_span(s) * 4 + low
 }
-## The message of a `ptr_float_cast_err` code, `raw` being the code less the marker. One wording for the
-## `check` and the build renderers.
+## #1780 / Memory §4.5 — a `bitcast` between a pointer and an INTEGER, in either direction, outside an
+## `unchecked` grant: ill-formed there, legal inside one. The third `bitcast` refusal of this class.
+ptr_int_cast_grant_err := fn(s : usize) -> CheckErr { PTR_FLOAT_CAST_DIAG_MARKER + diag_span(s) * 4 + 2 }
+## The message of a `ptr_float_cast_err` or `ptr_int_cast_grant_err` code, `raw` being the code less the
+## marker. One wording for the `check` and the build renderers.
 pub ptr_float_cast_msg := fn(raw : usize) -> str {
+  if raw % 4 == 2 { return "a `bitcast` between a POINTER and an INTEGER outside `unchecked` is ill-formed, in either direction (Memory §4.5) - write `unchecked bitcast(usize, p)` / `unchecked bitcast(ptr(T), n)`; the grant covers the expression it is written on" }
   if raw % 4 == 1 { return "a `bitcast` between an `Option(ptr(T))` or a CODE POINTER and a FLOATING-POINT type is refused: whether these count as pointer types under Types §4.4 (TYP-20) is undecided (spec#266) - cross in two steps through `usize`: `bitcast(f64, unchecked bitcast(usize, p))`" }
   "a `bitcast` between a POINTER and a FLOATING-POINT type is ill-formed, in either direction and inside `unchecked` too (Types §4.4, TYP-20) - cross in two steps through `usize`: `bitcast(f64, unchecked bitcast(usize, p))`, `unchecked bitcast(ptr(T), bitcast(usize, x))`"
 }
@@ -556,6 +560,15 @@ fnval_field_access_err := fn(s : usize) -> CheckErr { FNVAL_FIELD_ACCESS_DIAG_MA
 ## (#1461 6903500000000000000, #1465 6904000000000000000, #1469 6904500000000000000) and below CT.
 NUMERIC_COND_DIAG_MARKER : usize = 6905000000000000000
 numeric_cond_err := fn(s : usize) -> CheckErr { NUMERIC_COND_DIAG_MARKER + diag_span(s) * 4 }
+## #1530 / Memory §5.8, Control Flow §9.3 (SYN-10) — a deferred action that has a value: nothing receives
+## it. Placed above NUMERIC_COND_DIAG_MARKER and below CALL_TOO_MANY_DIAG_MARKER, so only the
+## numeric-condition window's upper bound moves and every other decoded CheckErr range stays byte-identical.
+DEFER_VALUE_DIAG_MARKER : usize = 6905500000000000000
+defer_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 }
+## The message of a `defer_value_err` code: one wording for the `check` and the build renderers.
+pub defer_value_msg := fn() -> str {
+  "a deferred action that HAS A VALUE is ill-formed: nothing receives the value (Memory §5.8, SYN-10) - discard it explicitly, `defer { _ := f() }`"
+}
 ## Issue #1822 / Functions §2.3, §5.1 — a direct call that passes MORE arguments than its callee declares
 ## parameters: the surplus binds no parameter. The payload is the enum-variant-arity layout, 1024-wide:
 ## the low 5 bits the SUPPLIED count, the next 5 the DECLARED count (each clamped to
@@ -10577,6 +10590,33 @@ sema_bitcast_ptr_float_err := fn(x : ptr(Expr), xt : Ty, ts : usize, tl : usize,
   }
   match pf { PfPlain | PfOpen => { ptr_float_cast_err(ts, pf) }; PfNone => { 0 } }
 }
+## #1780 / Memory §4.5 — the refusal of `bitcast(T, x)` when one of `T` and `x`'s type is a plain
+## pointer and the other an integer, and no `unchecked` grant encloses it (`PTRINT_GRANT`, the depth the
+## comparison rule of #1030 reads); `0` otherwise. A brand over an integer is an integer here: it carries
+## the address out just the same. An `Option(ptr(T))` or a code pointer is not judged (`PfOpen`), nor is a
+## type the checker does not know, a generic's own parameter.
+sema_bitcast_ptr_int_err := fn(x : ptr(Expr), xt : Ty, ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  if tl == 0 or PTRINT_GRANT != 0 { return 0 }
+  xf : PtrForm = sema_operand_ptr_form(x, xt, src)
+  match xf {
+    PfPlain => {
+      tv : ir::VTy = sema_vty_name(src, ts, tl, decls)
+      if ir::vty_is_int(tv) { return ptr_int_cast_grant_err(ts) }
+      return 0
+    }
+    PfOpen => { return 0 }
+    PfNone => {}
+  }
+  tf : PtrForm = sema_type_text_ptr_form(src, ts, tl)
+  match tf {
+    PfPlain => {
+      xv : ir::VTy = sema_sty_get(x)
+      if ir::vty_is_int(xv) or ir::vty_is_lit(xv) or kind_is_int(xt.kind) { return ptr_int_cast_grant_err(ts) }
+      0
+    }
+    PfOpen | PfNone => { 0 }
+  }
+}
 sema_vty_is_float := fn(t : ir::VTy) -> bool {
   c : ir::VCls = t.cls
   match c { VcFloat => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => { false } }
@@ -13044,6 +13084,9 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     ## under the seed. The spec#266-open forms (`Option(ptr)`, a code pointer) are refused as undecided.
     bpf := sema_bitcast_ptr_float_err(bci, bcv, bct.s, bct.n, decls, src)
     if bpf != 0 { return Result(Ty, CheckErr).Err(bpf) }
+    ## #1780 / Memory §4.5 — nor between a pointer and an integer outside an `unchecked` grant.
+    bpi := sema_bitcast_ptr_int_err(bci, bcv, bct.s, bct.n, decls, src)
+    if bpi != 0 { return Result(Ty, CheckErr).Err(bpi) }
     return Result(Ty, CheckErr).Ok(btt)
   }
   ibm := sema_direct_brand_if_mismatch(e, src, locals, nloc)
@@ -16885,6 +16928,172 @@ sema_ct_members := fn(st : ptr(mut Stmt), cvs : usize, cvl : usize, civ : u8, cb
   }
 }
 
+## #1530 / Grammar §3.1, Functions §3.3 — what a block or an expression leaves when control reaches its end.
+## `EndValue` is answered only when the value is KNOWN: a call sema does not resolve to one declaration (a
+## builtin, an overload set, a function value) answers `EndNone`, so a caller that refuses a value never
+## refuses a program over an unknown. `EndNever` is a diverging end, which yields to its sibling arms.
+EndKind := enum { EndNone, EndValue, EndNever }
+## Two arms of one `if` / `match`: a diverging arm yields to the other, and the construct has a value
+## only when both have one (Functions §3.3).
+end_join := fn(x : EndKind, y : EndKind) -> EndKind {
+  match x {
+    EndNone => { match y { EndNone => { return EndKind.EndNone }; EndValue => { return EndKind.EndNone }; EndNever => { return EndKind.EndNone } } }
+    EndValue => { match y { EndNone => { return EndKind.EndNone }; EndValue => { return EndKind.EndValue }; EndNever => { return EndKind.EndValue } } }
+    EndNever => { return y }
+  }
+  EndKind.EndNone
+}
+sema_call_end := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> EndKind {
+  cs := sema_call_decl_span(e, src, locals, nloc)
+  if cs.n == 0 { return EndKind.EndNone }
+  if expr_call_arity(e) == 1 and sema_builtin_integer_cast_name(str_at((src + cs.s), cs.n)) { return EndKind.EndValue }
+  di : Option(usize) = sema_call_fn_decl(decls, src, cs.s, cs.n)
+  mut r : EndKind = EndKind.EndNone
+  match di {
+    Some(i) => {
+      d := deref(decl_get(decls, i))
+      if d.ret_tl != 0 {
+        r = EndKind.EndValue
+        if str_at((src + d.ret_ts), d.ret_tl) == "Never" { r = EndKind.EndNever }
+      }
+    }
+    None => {}
+  }
+  r
+}
+sema_expr_end := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> EndKind {
+  if not ir::expr_present(e) { return EndKind.EndNone }
+  match deref(e) {
+    Expr::Call(_cs, _cl, _na, _ah) => { return sema_call_end(e, decls, src, locals, nloc) }
+    Expr::Unchecked(inner) => { return sema_expr_end(inner, decls, src, locals, nloc) }
+    Expr::If(_c, t, f) => {
+      te : EndKind = sema_expr_end(t, decls, src, locals, nloc)
+      fe : EndKind = sema_expr_end(f, decls, src, locals, nloc)
+      return end_join(te, fe)
+    }
+    Expr::Match(_sc, ah) => { return sema_arms_end(ah, decls, src, locals, nloc) }
+    ## a `loop`'s value is its `break`s', which this question does not collect
+    Expr::Loop(_b) => { return EndKind.EndNone }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { return EndKind.EndValue }
+  }
+  EndKind.EndNone
+}
+sema_arms_end := fn(head : Option(ptr(mut Arm)), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> EndKind {
+  mut r : EndKind = EndKind.EndNever
+  mut arm : Option(ptr(mut Arm)) = head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        mut ae : EndKind = EndKind.EndNone
+        if ir::expr_present(am.body) { ae = sema_expr_end(am.body, decls, src, locals, nloc) }
+        else { ae = sema_stmts_end(am.body_stmts, Option(ptr(mut Stmt)).None, decls, src, locals, nloc) }
+        r = end_join(r, ae)
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  r
+}
+## The last statement of the list `head`, up to but not including `stop` (`None`: to the list's end).
+sema_last_before := fn(head : Option(ptr(mut Stmt)), stop : Option(ptr(mut Stmt))) -> Option(ptr(mut Stmt)) {
+  mut last : Option(ptr(mut Stmt)) = Option(ptr(mut Stmt)).None
+  mut cur : Option(ptr(mut Stmt)) = head
+  loop {
+    match cur {
+      Some(q) => {
+        match stop { Some(sq) => { if q == sq { break } }; None => {} }
+        last = cur
+        cur = stmt_next(q)
+      }
+      None => { break }
+    }
+  }
+  last
+}
+sema_stmts_end := fn(head : Option(ptr(mut Stmt)), stop : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> EndKind {
+  last : Option(ptr(mut Stmt)) = sema_last_before(head, stop)
+  match last {
+    Some(q) => {
+      st := deref(stmt_p(Stmt, q))
+      match st {
+        Stmt::ExprStmt(e, _nx) => { return sema_expr_end(e, decls, src, locals, nloc) }
+        Stmt::If(_c, th, el, _nx) => {
+          te : EndKind = sema_stmts_end(th, Option(ptr(mut Stmt)).None, decls, src, locals, nloc)
+          ee : EndKind = sema_stmts_end(el, Option(ptr(mut Stmt)).None, decls, src, locals, nloc)
+          return end_join(te, ee)
+        }
+        Stmt::Match(_sc, ah, _nx) => { return sema_arms_end(ah, decls, src, locals, nloc) }
+        Stmt::Unchecked(b, _nx) => { return sema_stmts_end(b, Option(ptr(mut Stmt)).None, decls, src, locals, nloc) }
+        Stmt::AllocWith(_ae, b, _nx) => { return sema_stmts_end(b, Option(ptr(mut Stmt)).None, decls, src, locals, nloc) }
+        Stmt::Return | Stmt::Break | Stmt::Continue => { return EndKind.EndNever }
+        Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::For | Stmt::DerefAssign | Stmt::IndexAssign
+          | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop | Stmt::CompIf | Stmt::CompFor
+          | Stmt::CompForRange | Stmt::CompMatch => {}
+      }
+    }
+    None => {}
+  }
+  EndKind.EndNone
+}
+## The source offset a refusal of the value of statement `q` names: its own expression's, or the
+## condition's / scrutinee's of an `if` / `match` that yields it; 0 when none has one.
+sema_stmt_value_span := fn(q : ptr(mut Stmt)) -> usize {
+  mut sp : Option(u64) = Option(u64).None
+  mut inner : Option(ptr(mut Stmt)) = Option(ptr(mut Stmt)).None
+  st := deref(stmt_p(Stmt, q))
+  match st {
+    Stmt::ExprStmt(e, _nx) => { sp = ir::expr_span(e) }
+    Stmt::If(c, _th, _el, _nx) => { sp = ir::expr_span(c) }
+    Stmt::Match(sc, _ah, _nx) => { sp = ir::expr_span(sc) }
+    Stmt::Unchecked(b, _nx) => { inner = sema_last_before(b, Option(ptr(mut Stmt)).None) }
+    Stmt::AllocWith(_ae, b, _nx) => { inner = sema_last_before(b, Option(ptr(mut Stmt)).None) }
+    Stmt::Return | Stmt::Break | Stmt::Continue | Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::For
+      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop
+      | Stmt::CompIf | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => {}
+  }
+  match inner { Some(iq) => { return sema_stmt_value_span(iq) }; None => {} }
+  match sp { Some(v) => { return usize(v) }; None => {} }
+  0
+}
+## #1530 / Memory §5.8 (SYN-10) — the refusal for the deferred action that the expression statement `q`
+## (its expression `e`) completes, when that action has a value; 0 otherwise, and 0 for any other statement.
+## The parser spells `defer <expr>` as `__defer(<expr>)` and `defer { … }` as the statements between
+## `__deferblk()` and `__deferblkend()`, kept in the same list `head`. A block is judged at its closing
+## marker, where the names it declares are in `locals`; an empty one ends in its opening marker, no value.
+sema_defer_value_err := fn(head : Option(ptr(mut Stmt)), q : ptr(mut Stmt), e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> CheckErr {
+  cs := expr_call_callee_span(e)
+  if cs.n == 0 { return 0 }
+  nm := str_at((src + cs.s), cs.n)
+  mut k : EndKind = EndKind.EndNone
+  mut at : usize = 0
+  if nm == "__defer" {
+    ah : Option(ptr(mut Arg)) = expr_call_args_head(e)
+    match ah {
+      Some(aq) => {
+        act := deref(arg_p(aq)).e
+        k = sema_expr_end(act, decls, src, locals, nloc)
+        sp : Option(u64) = ir::expr_span(act)
+        match sp { Some(v) => { at = usize(v) }; None => {} }
+      }
+      None => {}
+    }
+  } else if nm == "__deferblkend" {
+    stop : Option(ptr(mut Stmt)) = Option(ptr(mut Stmt)).Some(q)
+    k = sema_stmts_end(head, stop, decls, src, locals, nloc)
+    last : Option(ptr(mut Stmt)) = sema_last_before(head, stop)
+    match last { Some(lq) => { at = sema_stmt_value_span(lq) }; None => {} }
+  }
+  match k {
+    EndValue => { return defer_value_err(at) }
+    EndNone => {}
+    EndNever => {}
+  }
+  0
+}
 ## Check a fn body's arena-linked statement list (`head`, 0 = none) and grow the in-scope
 ## `locals` as bindings are introduced: an `Assign`'s value expression is checked, then its
 ## name is recorded with the value's synthesized type (so later statements see its type); a
@@ -17971,6 +18180,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
             return Result(usize, CheckErr).Err(unbound_code(e, decls, upto, src, a, locals, cnt))
           }
           ce := check_expr_da(e, decls, upto, src, a, locals, cnt, da)?
+          dfe := sema_defer_value_err(head, curq, e, decls, src, locals, cnt)
+          if dfe != 0 { return Result(usize, CheckErr).Err(dfe) }
         }
         cur = nx
       }

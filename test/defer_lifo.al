@@ -3,7 +3,7 @@
 ## bump does `ACC = ACC*4 + n`, so LIFO(3,2,1) => 3 -> 14 -> 57 (FIFO would give 1 -> 6 -> 27). main
 ## reads the global AFTER body returns, so the exit code 57 PROVES both that defers ran and their LIFO order.
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 4 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 4 + n }
 body := fn() -> u64 {
   defer bump(1)
   defer bump(2)

@@ -6988,8 +6988,8 @@ check_ir_bitcast_ptr() {
   ## (the float stays inside an integer function: a float signature would be refused before the bitcast)
   printf '%s\n' 'pf := fn(p : ptr(u64)) -> u64 { unchecked bitcast(f64, p); 42 }' \
     'main := fn() -> u64 { x : u64 = 1000; pf(ptr(x)) }' > "$d/bc_pf.al"
-  ## Memory §4.5: outside an `unchecked` grant the crossing is ill-formed; `check` accepts it (#1780), so
-  ## the builder must refuse it on its own.
+  ## Memory §4.5: outside an `unchecked` grant the crossing is ill-formed. `check` refuses it (#1780); the
+  ## builder keeps its own refusal, should it be handed one.
   printf '%s\n' 'ng := fn(p : ptr(u64)) -> u64 { bitcast(usize, p) + 39 }' \
     'main := fn() -> u64 { x : u64 = 1000; ng(ptr(x)) }' > "$d/bc_ng.al"
   ## ...and a block grant covers every crossing inside its block (Memory §4.5), so this one is built.
@@ -8960,6 +8960,14 @@ check_build_located reject_typ20_f64_to_option_ptr 7 "or a CODE POINTER and a FL
 check_build_located reject_typ20_code_ptr_to_f64 8 "or a CODE POINTER and a FLOATING-POINT type is refused"
 check_build_located reject_typ20_f64_to_code_ptr 7 "or a CODE POINTER and a FLOATING-POINT type is refused"
 run typ20_two_step_forms 42
+## #1780 (Memory §4.5): a `bitcast` between a pointer and an integer, in either direction, outside an
+## `unchecked` grant passed check on the parent; it is refused at the target type now. Inside one it runs.
+check_build_located reject_issue1780_ptr_to_int_outside_grant 8 "between a POINTER and an INTEGER outside \`unchecked\`"
+check_build_located reject_issue1780_int_to_ptr_outside_grant 7 "between a POINTER and an INTEGER outside \`unchecked\`"
+run issue1780_ptr_int_inside_grant 42
+run_a64 issue1780_ptr_int_inside_grant 42
+run_rv64 issue1780_ptr_int_inside_grant 42
+run_wat issue1780_ptr_int_inside_grant 42
 ## the same offset into a PROGRAM declaration of `str_at` (#1719, fail closed): proven by its spelling
 run accept_issue1719_fc_str_at_ptr_offset 42
 run signedness_shadow_records 42
@@ -13083,6 +13091,11 @@ run defer_nested_lifo 12
 ## VALUE is computed before the drain runs. Each defect yields a distinct number (41/32/31 and 58/3).
 run defer_drain_time 95
 run defer_value_order 44
+## Issue #1530 — Memory §5.8 (SYN-10): a deferred action that has a value is refused at the value, in both
+## spellings and through an `if` that ends the block; `defer_block` drains the actions without one.
+check_build_located reject_defer_value 7 "HAS A VALUE"
+check_build_located reject_defer_value_block 9 "HAS A VALUE"
+check_build_located reject_defer_value_block_if 7 "HAS A VALUE"
 ## A `defer` in a VALUE-BEARING `loop` (`x := loop { … break 5 }`): the break value and the drain coexist
 ## (value pushed, drain sits above it, done-label converges with exactly one value).
 run defer_value_loop 16

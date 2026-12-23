@@ -4,7 +4,7 @@
 ## Failure-first parent b52d1b2: x86_64=42, WAT=134; after the fix both targets must return 42.
 mut ACC : u64 = 0
 mut ONCE : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 10 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 10 + n }
 
 main := fn() -> u64 {
   ONCE = 0

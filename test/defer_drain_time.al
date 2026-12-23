@@ -10,7 +10,7 @@
 ## Each defect gives a DIFFERENT number: a registration-time `k` -> 41; a for-defer that drained once
 ## -> 32; a dropped while-defer -> 31. NB the answer stays < 126 (the WASM sweep's WASI `proc_exit`).
 mut ACC : u64 = 0
-bump := fn(n : u64) -> u64 { ACC = ACC * 3 + n ; 0 }
+bump := fn(n : u64) { ACC = ACC * 3 + n }
 
 ## (1) the action reads a LOCAL — drain-time evaluation sees k = 3.
 g := fn() -> u64 {
