@@ -3,7 +3,7 @@ pub mk := fn(x : u64) -> kinds::Er {
   kinds::Er.B(x)
 }
 pub rk := fn(x : u64) -> Result(u64, kinds::Er) {
-  if x == 0 { return Result(u64, kinds::Er).Err(mk(30)) }
+  if x == 0 { return Result(u64, kinds::Er).Err(kinds::Er.A) }
   Result(u64, kinds::Er).Ok(x)
 }
 ## Compiled alone (the corpus walk), this module file is a program with no entry declaration,
