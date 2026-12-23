@@ -4,3 +4,4 @@
 ## limit_scope_multi in e2e.sh runs `check A B` and expects ACCEPT.)
 @limits(no_comptime)
 aa := fn() -> u64 { return 1 }
+## expect: reject

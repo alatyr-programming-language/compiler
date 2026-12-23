@@ -3,3 +3,4 @@
 pub answer := fn() -> u64 {
   return 35
 }
+## expect: reject

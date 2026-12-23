@@ -6,3 +6,4 @@ helper := fn(x : u64) -> u64 {
   z := y + 1
   return z
 }
+## expect: reject

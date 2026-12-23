@@ -2,3 +2,4 @@
 ## not re-publish it upward (§4.3).
 priv_fn := fn() -> u64 { 42 }
 pub keep := fn() -> u64 { priv_fn() }
+## expect: reject

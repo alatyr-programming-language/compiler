@@ -3,3 +3,4 @@
 helper := fn() -> u64 { return 7 }
 
 pub run := fn() -> u64 { return helper() }
+## expect: reject

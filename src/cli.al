@@ -2895,6 +2895,20 @@ cli_twin_target_model := fn(arch : str, keep_manifest : bool) -> i64 {
   driver::set_target_model(CLI_TARGET_ARCH, CLI_TARGET_OS, CLI_TARGET_ENV, CLI_TARGET_CONTAINER, CLI_TARGET_STARTUP, CLI_TARGET_SUBSYSTEM)
 }
 
+## CG-14 / TOOL-27 — a directly driven non-ISA backend has no Machine variant. Its projections
+## match no enum variant (including `Os.none`/`Env.none`), rather than inheriting the host's Linux
+## projections. The scalar codes are just outside each enum's v1 range; the shared target fold
+## compares them without indexing an enum table and therefore folds every equality false.
+cli_non_isa_target_model := fn() -> i64 {
+  CLI_TARGET_ARCH = 6
+  CLI_TARGET_OS = 6
+  CLI_TARGET_ENV = 6
+  CLI_TARGET_CONTAINER = 4
+  CLI_TARGET_STARTUP = 2
+  CLI_TARGET_SUBSYSTEM = 3
+  driver::set_target_model(CLI_TARGET_ARCH, CLI_TARGET_OS, CLI_TARGET_ENV, CLI_TARGET_CONTAINER, CLI_TARGET_STARTUP, CLI_TARGET_SUBSYSTEM)
+}
+
 ## Canonical text for the four target projections used by TOOL-20's fixed meta records. Defaults are
 ## the host-shaped target currently implemented by this compiler; an unknown explicit token remains
 ## `invalid` so plan can fail closed instead of describing a target it did not resolve.
@@ -5852,6 +5866,9 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## length in the lean lower (the path would arrive 0-len → read_file_into faults).
     if n < 3 { return 40 }
     wpath := arg_at(cmd, fi)
+    ## WAT has no Machine variant: publish its no-variant projections before the semantic
+    ## pre-pass and the entry-existence check (CG-14 / TOOL-27).
+    wtm := cli_non_isa_target_model()
     ## TYPE-CHECK BEFORE EMITTING (I11 correct-or-trap). Without this the three emit-to-stdout
     ## surfaces handed the user code for a program the compiler already knows is ill-typed: the
     ## `-o` build path rejects it with a located `alatyr: check: …` and exit 1, while these three

@@ -10,3 +10,4 @@ app := Package(
     kind = Kind.shared_lib,
   )],
 )
+## expect: reject

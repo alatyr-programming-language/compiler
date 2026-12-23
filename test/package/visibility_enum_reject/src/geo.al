@@ -7,3 +7,4 @@ pub keep := fn() -> u64 {
     PrivTag::hi => { 42 }
   }
 }
+## expect: reject

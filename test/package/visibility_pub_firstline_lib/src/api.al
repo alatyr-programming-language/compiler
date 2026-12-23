@@ -6,3 +6,4 @@ pub first_line_api := fn() -> u64 { helper() }
 ## emitted as a LOCAL symbol (`t api__first_line_api`), unlinkable by a consumer of this library.
 ## Measured before the fix: `t api__first_line_api`. After: `T api__first_line_api`.
 helper := fn() -> u64 { 42 }
+## expect: reject

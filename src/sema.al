@@ -19861,7 +19861,7 @@ sema_arch_rhs_name := fn(e : ptr(Expr), src : ptr(u8)) -> VSpan {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { VSpan(s = 0, n = 0) }
   }
 }
-## Fold a DECLARATION `when`-guard predicate (Comptime §7.1/§9; CT-5) for the x86_64 build: 1 = TRUE
+## Fold a DECLARATION `when`-guard predicate (Comptime §7.1/§9; CT-5) for the published target model: 1 = TRUE
 ## (decl active), 0 = FALSE (decl "as if absent"), -1 = cannot fold (KEEP active). A BYTE-FOR-BYTE
 ## mirror of `lower::decl_guard_fold` so `check` agrees with `build` on which guarded decls exist —
 ## TARGET gating over the published machine and artifact facets (`target.arch`, `target.kind`, and
@@ -19908,13 +19908,13 @@ guard_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return -1 }
   }
 }
-## True iff decl `d` carries a `when`-guard that folds FALSE for this (x86_64) build — the spec's
+## True iff decl `d` carries a `when`-guard that folds FALSE for the published target model — the spec's
 ## "as if the declaration were absent" (Comptime §9). Such a decl is neither duplicate-checked nor
 ## body-checked (exactly as `lower::emit_program` neuters it), so a false-guarded companion (a target
 ## alternative whose body calls a symbol absent on this target, or whose name duplicates the active
 ## one) does not FALSE-reject. A decl with no guard (`when_cond == 0`) or a TRUE/unfoldable guard stays
 ## active. `src/`+`lib/` carry no `when` (every `when_cond` is 0) → always active → check unchanged.
-guard_is_false := fn(d : Decl, src : ptr(u8)) -> bool {
+pub guard_is_false := fn(d : Decl, src : ptr(u8)) -> bool {
   if unchecked bitcast(usize, d.when_cond) == 0 { return false }
   guard_fold(d.when_cond, src) == 0
 }

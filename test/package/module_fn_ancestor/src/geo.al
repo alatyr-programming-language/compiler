@@ -2,3 +2,4 @@
 ## `geo::child` and `geo::deep::leaf` without exposing them upward.
 helper := fn() -> u64 { return 20 }
 gid := fn(T : type, x : T) -> T { return x + 5 }
+## expect: reject

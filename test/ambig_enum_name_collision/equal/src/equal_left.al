@@ -19,3 +19,4 @@ pub check := fn() -> u64 {
 fail := fn() -> Result(u64, Error) {
   Result(u64, Error).Err(Error.Fourth)
 }
+## expect: reject

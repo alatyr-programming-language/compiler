@@ -11,3 +11,4 @@ app := Package(
     output = "libtool17-kind.a",
   )],
 )
+## expect: reject

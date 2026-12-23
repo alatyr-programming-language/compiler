@@ -1515,6 +1515,377 @@ run_pkg_exit() { # package dir, artifact stem, want-exit, [want symbol ...]
   rm -rf "$p/target"
 }
 
+# Tooling §4 / Manifest §3.2 — a manifest-less executable with no entry declaration is a Codegen
+# reject, not an assembler/linker failure or a successful emit-to-stdout. Keep this fixture dynamic:
+# it is a CLI regression, not another corpus row. `check` and raw IR inspection remain semantic-only;
+# valid `main` and an explicit `_start` retain their existing executable behavior.
+run_missing_entry_diag() {
+  local tmp missing out err rc verb
+  tmp=$(mktemp -d)
+  missing="$tmp/missing.al"
+  out=$(mktemp)
+  err=$(mktemp)
+  printf '## no entry declaration\nvalue := fn() -> u64 { return 7 }\n' >"$missing"
+
+  (cd "$tmp" && "$CC" check missing.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 0 ] && [ ! -s "$out" ] && [ ! -s "$err" ] && [ ! -e "$tmp/target" ]; then
+    echo "ok   missing_entry_diag: check is semantic-only and leaves no artifact"
+  else
+    echo "FAIL missing_entry_diag: check rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+  fi
+
+  for verb in build run; do
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" "$verb" missing.al) >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+      && grep -qF 'codegen: package entry does not resolve to a declaration at line 1 in missing' "$err" \
+      && [ ! -e "$tmp/target" ]; then
+      echo "ok   missing_entry_diag: $verb fails located Codegen before artifacts"
+    else
+      echo "FAIL missing_entry_diag: $verb rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+    fi
+  done
+
+  for verb in wat aarch64 riscv64; do
+    (cd "$tmp" && "$CC" "$verb" missing.al) >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+      && grep -qF 'codegen: package entry does not resolve to a declaration at line 1 in missing' "$err"; then
+      echo "ok   missing_entry_diag: $verb refuses before emitting output"
+    else
+      echo "FAIL missing_entry_diag: $verb rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+    fi
+  done
+
+  : >"$tmp/empty_root.al"
+  for verb in build run wat aarch64 riscv64; do
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" "$verb" empty_root.al) >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+      && grep -qF 'codegen: package entry does not resolve to a declaration at line 1 in empty_root' "$err" \
+      && [ ! -e "$tmp/target" ]; then
+      echo "ok   missing_entry_diag: $verb locates an empty root at line 1"
+    else
+      echo "FAIL missing_entry_diag: empty root $verb rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+    fi
+  done
+
+  printf 'value := fn() -> u64 { return 7 }\n' >"$tmp/other.al"
+  (cd "$tmp" && "$CC" build empty_root.al other.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+    && grep -qF 'codegen: package entry does not resolve to a declaration at line 1 in empty_root' "$err" \
+    && [ ! -e "$tmp/target" ]; then
+    echo "ok   missing_entry_diag: an empty root keeps its location before a following module"
+  else
+    echo "FAIL missing_entry_diag: empty root with following module rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+  fi
+
+  : >"$tmp/empty_other.al"
+  (cd "$tmp" && "$CC" build empty_root.al empty_other.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+    && grep -qF 'codegen: package entry does not resolve to a declaration at line 1 in empty_root' "$err" \
+    && ! grep -qF 'in empty_other' "$err" && [ ! -e "$tmp/target" ]; then
+    echo "ok   missing_entry_diag: two empty files keep the selected root location"
+  else
+    echo "FAIL missing_entry_diag: two empty files rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+  fi
+
+  printf 'E := enum { Zero, One }\n_start := fn() -> u64 {\n  mut x : u64 = 5\n  comptime v : E = E.One\n  comptime if v == E.One { x = 30 } else { x = 70 }\n  return x\n}\n' >"$tmp/bad.al"
+  (cd "$tmp" && "$CC" build empty_root.al bad.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+    && grep -qF 'at line 5 in bad' "$err" \
+    && ! grep -qF 'in empty_root' "$err"; then
+    echo "ok   missing_entry_diag: a non-empty module owns its Codegen diagnostic beside an empty file"
+  else
+    echo "FAIL missing_entry_diag: non-empty module beside empty root rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+  fi
+
+  (cd "$tmp" && "$CC" ir missing.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 0 ] && [ -s "$out" ]; then
+    echo "ok   missing_entry_diag: raw IR inspection remains available"
+  else
+    echo "FAIL missing_entry_diag: ir rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+  fi
+
+  printf 'main := fn() -> u64 { return 42 }\n' >"$tmp/main.al"
+  (cd "$tmp" && "$CC" run main.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 42 ]; then
+    echo "ok   missing_entry_diag: declared main control runs 42"
+  else
+    echo "FAIL missing_entry_diag: main control rc=$rc stderr=$(cat "$err")"; fail=1
+  fi
+  for verb in wat aarch64 riscv64; do
+    (cd "$tmp" && "$CC" "$verb" main.al) >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = 0 ] && [ -s "$out" ]; then
+      echo "ok   missing_entry_diag: $verb main control still emits"
+    else
+      echo "FAIL missing_entry_diag: $verb main control rc=$rc stderr=$(cat "$err")"; fail=1
+    fi
+  done
+
+  printf '_start := fn() { exit(42) }\n' >"$tmp/start.al"
+  (cd "$tmp" && "$CC" run start.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 42 ]; then
+    echo "ok   missing_entry_diag: explicit _start control runs 42"
+  else
+    echo "FAIL missing_entry_diag: _start control rc=$rc stderr=$(cat "$err")"; fail=1
+  fi
+
+  rm -rf "$tmp"
+  rm -f "$out" "$err"
+}
+
+# Package/root controls for the same missing-entry check. These are dynamic fixtures: they prove
+# that the conservative predicate does not reject the root-single-file and src/main.al forms, and
+# that exact exports are honoured and bodyless imports are not mistaken for absent declarations.
+run_missing_entry_package_controls() {
+  local tmp out err rc root multi missing explicit want_line
+  tmp=$(mktemp -d)
+  out=$(mktemp)
+  err=$(mktemp)
+  root="$tmp/root"
+  multi="$tmp/multi"
+  missing="$tmp/missing"
+  explicit="$tmp/explicit"
+  mkdir -p "$root" "$multi/src" "$missing/src" "$explicit/src"
+
+  cat >"$root/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0", target_dir = "target",
+  targets = [Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu,
+    container = Container.elf, entry = "_start", output = "root-main")],
+)
+main := fn() -> u64 { return 42 }
+EOF
+  (cd "$root" && "$CC" run package.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 42 ] && [ ! -s "$out" ] && [ ! -s "$err" ]; then
+    echo "ok   missing_entry_diag: single-file root main control runs 42"
+  else
+    echo "FAIL missing_entry_diag: root main rc=$rc stderr=$(cat "$err")"; fail=1
+  fi
+
+  cat >"$multi/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0", source_dir = "src", target_dir = "target",
+  targets = [Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu,
+    container = Container.elf, entry = "_start", output = "multi-main")],
+)
+EOF
+  printf 'main := fn() -> u64 { return 42 }\n' >"$multi/src/main.al"
+  printf 'pub unused := fn() -> u64 { return 7 }\n' >"$multi/src/helper.al"
+  (cd "$multi" && "$CC" run package.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 42 ] && [ ! -s "$out" ] && [ ! -s "$err" ]; then
+    echo "ok   missing_entry_diag: multi-module src/main.al control runs 42"
+  else
+    echo "FAIL missing_entry_diag: src/main.al rc=$rc stderr=$(cat "$err")"; fail=1
+  fi
+
+  cat >"$missing/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0", source_dir = "src", target_dir = "target",
+  targets = [Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu,
+    container = Container.elf, output = "missing-entry")],
+)
+EOF
+  printf 'value := fn() -> u64 { return 7 }\n' >"$missing/src/other.al"
+  rm -rf "$missing/target"
+  (cd "$missing" && "$CC" build package.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+    && grep -qF 'codegen: package entry does not resolve to a declaration at line 1 in package' "$err" \
+    && [ ! -e "$missing/target" ]; then
+    echo "ok   missing_entry_diag: package without an entry rejects at the root source"
+  else
+    echo "FAIL missing_entry_diag: package missing entry rc=$rc stderr=$(cat "$err")"; fail=1
+  fi
+
+  cat >"$explicit/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0", source_dir = "src", target_dir = "target",
+  targets = [Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu,
+    container = Container.elf, entry = "_start", output = "explicit-missing")],
+)
+EOF
+  printf 'value := fn() -> u64 { return 7 }\n' >"$explicit/src/other.al"
+  want_line=$(grep -n 'entry = "_start"' "$explicit/package.al" | cut -d: -f1)
+  rm -rf "$explicit/target"
+  (cd "$explicit" && "$CC" build package.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] \
+    && grep -qF "codegen: package entry does not resolve to a declaration at line $want_line in package" "$err" \
+    && [ ! -e "$explicit/target" ]; then
+    echo "ok   missing_entry_diag: explicit _start rejects at the manifest entry span"
+  else
+    echo "FAIL missing_entry_diag: explicit missing entry rc=$rc want_line=$want_line stderr=$(cat "$err")"; fail=1
+  fi
+
+  printf '@export("_start") program_start := fn() { exit(42) }\n' >"$tmp/export_start.al"
+  (cd "$tmp" && "$CC" run export_start.al) >"$out" 2>"$err"; rc=$?
+  if [ "$rc" = 42 ]; then
+    echo "ok   missing_entry_diag: exact-export _start control runs 42"
+  else
+    echo "FAIL missing_entry_diag: exact-export _start rc=$rc stderr=$(cat "$err")"; fail=1
+  fi
+
+  # These declarations exist even when their selected entry form is invalid. Pin the existing
+  # downstream result as well as the absence of the missing-declaration diagnostic; entry ABI and
+  # startup validity are residual scope, not a reason to call the path absent.
+  local present_name present_source want_rc want_err want_sym verb active
+  for present_name in extern_main extern_start syscall_main value_main; do
+    want_sym=
+    case "$present_name" in
+      extern_main)
+        present_source='main := @extern @abi(c) fn() -> u64'
+        want_rc=14
+        want_err='undefined reference to'
+        want_sym='extern_main__main'
+        ;;
+      extern_start)
+        present_source='_start := @extern @abi(c) fn()'
+        want_rc=0
+        want_err='cannot find entry symbol _start'
+        ;;
+      syscall_main)
+        present_source='main := @abi(syscall) fn() -> u64'
+        want_rc=14
+        want_err='undefined reference to'
+        want_sym='syscall_main__main'
+        ;;
+      value_main)
+        present_source='main := 42'
+        want_rc=14
+        want_err='undefined reference to'
+        want_sym='value_main__main'
+        ;;
+    esac
+    printf '%s\n' "$present_source" >"$tmp/$present_name.al"
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" build "$present_name.al") >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = "$want_rc" ] && [ ! -s "$out" ] \
+      && grep -qF "$want_err" "$err" \
+      && { [ -z "$want_sym" ] || grep -qF "$want_sym" "$err"; } \
+      && ! grep -qF 'package entry does not resolve to a declaration' "$err"; then
+      echo "ok   missing_entry_diag: $present_name retains its existing build result"
+    else
+      echo "FAIL missing_entry_diag: $present_name build rc=$rc want=$want_rc stderr=$(cat "$err")"; fail=1
+    fi
+    for verb in wat aarch64 riscv64; do
+      (cd "$tmp" && "$CC" "$verb" "$present_name.al") >"$out" 2>"$err"; rc=$?
+      if [ "$rc" = 0 ] && [ -s "$out" ] && [ ! -s "$err" ] \
+        && ! grep -qF 'package entry does not resolve to a declaration' "$err"; then
+        echo "ok   missing_entry_diag: $present_name $verb keeps its existing emission"
+      else
+        echo "FAIL missing_entry_diag: $present_name $verb rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+      fi
+    done
+  done
+
+  # Guard folding is target-specific. An active entry keeps the old result; a false-guarded entry
+  # is absent on that target and must take the located Codegen missing-entry path instead. Direct
+  # WAT has no Machine variant, so even its `target.os == Os.linux` comparison is false (TOOL-27).
+  local guard_name active
+  for guard_name in guard_x86 guard_aarch64 guard_os_windows guard_os_linux guard_start_windows; do
+    case "$guard_name" in
+      guard_x86)
+        printf 'main := fn() -> u64 when target.arch == Arch.x86_64 { return 42 }\n' >"$tmp/$guard_name.al"
+        ;;
+      guard_aarch64)
+        printf 'main := fn() -> u64 when target.arch == Arch.aarch64 { return 42 }\n' >"$tmp/$guard_name.al"
+        ;;
+      guard_os_windows)
+        printf 'main := fn() -> u64 when target.os == Os.windows { return 42 }\n' >"$tmp/$guard_name.al"
+        ;;
+      guard_os_linux)
+        printf 'main := fn() -> u64 when target.os == Os.linux { return 42 }\n' >"$tmp/$guard_name.al"
+        ;;
+      guard_start_windows)
+        printf '_start := fn() -> u64 when target.os == Os.windows { return 42 }\n' >"$tmp/$guard_name.al"
+        ;;
+    esac
+    for verb in build wat aarch64 riscv64; do
+      active=0
+      if [ "$guard_name" = guard_x86 ] && [ "$verb" = build ]; then active=1; fi
+      if [ "$guard_name" = guard_aarch64 ] && [ "$verb" = aarch64 ]; then active=1; fi
+      if [ "$guard_name" = guard_os_linux ] && [ "$verb" != wat ]; then active=1; fi
+      rm -rf "$tmp/target"
+      (cd "$tmp" && "$CC" "$verb" "$guard_name.al") >"$out" 2>"$err"; rc=$?
+      if [ "$active" = 1 ] && [ "$verb" = build ] && [ "$rc" = 0 ] && [ ! -s "$out" ] && [ ! -s "$err" ]; then
+        echo "ok   missing_entry_diag: $guard_name $verb keeps the active entry"
+      elif [ "$active" = 1 ] && [ "$verb" != build ] && [ "$rc" = 0 ] && [ -s "$out" ] && [ ! -s "$err" ]; then
+        echo "ok   missing_entry_diag: $guard_name $verb keeps the active entry"
+      elif [ "$active" = 0 ] && [ "$rc" = 1 ] && [ ! -s "$out" ] \
+        && { [ "$verb" != build ] || [ ! -e "$tmp/target" ]; } \
+        && grep -qF "codegen: package entry does not resolve to a declaration at line 1 in $guard_name" "$err"; then
+        echo "ok   missing_entry_diag: $guard_name $verb rejects the false-guarded entry"
+      else
+        echo "FAIL missing_entry_diag: $guard_name $verb active=$active rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"; fail=1
+      fi
+    done
+  done
+
+  # The wrapper and the check must agree on one entry. A false-guarded `_start` beside an active
+  # `main` must not suppress the wrapper; a module named `main` without a `main` must not capture the
+  # call from the root; `@export("main")` answers only where the x86 wrapper can call it.
+  local agree="$tmp/agree" agree_case agree_files agree_want agree_at
+  mkdir -p "$agree"
+  printf '_start := fn() -> u64 when target.os == Os.windows { return 7 }\nmain := fn() -> u64 { return 42 }\n' >"$agree/guarded_start.al"
+  printf '@export("_start") boot := fn() -> u64 when target.os == Os.windows { return 7 }\nmain := fn() -> u64 { return 42 }\n' >"$agree/guarded_export.al"
+  printf 'main := fn() -> u64 { return 42 }\n' >"$agree/zroot.al"
+  printf 'pub value := fn() -> u64 { return 7 }\n' >"$agree/main.al"
+  printf 'pub value := fn() -> u64 { return 7 }\n' >"$agree/other.al"
+  printf '@export("main") foo := fn() -> u64 { return 42 }\n' >"$agree/export_main.al"
+  printf '@test("main") fn() { }\n' >"$agree/test_main.al"
+  printf '@test("_start") fn() { }\n' >"$agree/test_start.al"
+  printf 'main := fn() when target.os == Os.windows { }\nmain := fn() -> u64 when target.os == Os.linux { return 42 }\n' >"$agree/two_mains.al"
+  mkdir -p "$agree/t" "$agree/v"
+  printf '@test("main") fn() { }\n' >"$agree/t/main.al"
+  printf 'pub main := 7\n' >"$agree/v/main.al"
+  for agree_case in guarded_start guarded_export root_beside_main root_beside_other export_main_root export_main_lone main_module_only \
+    test_main test_start root_beside_test_main root_beside_value_main two_mains; do
+    agree_want=42 agree_at=
+    case "$agree_case" in
+      guarded_start) agree_files='guarded_start.al' ;;
+      guarded_export) agree_files='guarded_export.al' ;;
+      root_beside_main) agree_files='zroot.al main.al' ;;
+      root_beside_other) agree_files='zroot.al other.al' ;;
+      export_main_root) agree_files='export_main.al other.al' ;;
+      export_main_lone) agree_files='export_main.al'; agree_want=1 agree_at=export_main ;;
+      main_module_only) agree_files='other.al main.al'; agree_want=1 agree_at=other ;;
+      test_main) agree_files='test_main.al'; agree_want=1 agree_at=test_main ;;
+      test_start) agree_files='test_start.al'; agree_want=1 agree_at=test_start ;;
+      root_beside_test_main) agree_files='zroot.al t/main.al' ;;
+      root_beside_value_main) agree_files='zroot.al v/main.al' ;;
+      two_mains) agree_files='two_mains.al' ;;
+    esac
+    # shellcheck disable=SC2086
+    (cd "$agree" && "$CC" run $agree_files) >"$out" 2>"$err"; rc=$?
+    if [ "$rc" = "$agree_want" ] && [ ! -s "$out" ] \
+      && { { [ "$agree_want" = 42 ] && [ ! -s "$err" ]; } \
+        || { [ "$agree_want" = 1 ] && grep -qxF "codegen: package entry does not resolve to a declaration at line 1 in $agree_at" "$err"; }; }; then
+      echo "ok   missing_entry_diag: $agree_case run agrees on one entry ($rc)"
+    else
+      echo "FAIL missing_entry_diag: $agree_case run rc=$rc want=$agree_want stderr=$(cat "$err")"; fail=1
+    fi
+  done
+  # The direct verbs compile one file, so these rows are lone files. `wat` calls `$main`, which an
+  # export does not define; aarch64 and riscv64 emit the exported label.
+  for agree_case in guarded_start export_main test_main test_start; do
+    for verb in wat aarch64 riscv64; do
+      agree_want=0
+      case "$agree_case:$verb" in test_*|export_main:wat) agree_want=1 ;; esac
+      (cd "$agree" && "$CC" "$verb" "$agree_case.al") >"$out" 2>"$err"; rc=$?
+      if [ "$agree_want" = 0 ] && [ "$rc" = 0 ] && [ -s "$out" ] && [ ! -s "$err" ]; then
+        echo "ok   missing_entry_diag: $agree_case $verb still emits its active main"
+      elif [ "$agree_want" = 1 ] && [ "$rc" = 1 ] && [ ! -s "$out" ] \
+        && grep -qF "codegen: package entry does not resolve to a declaration at line 1 in $agree_case" "$err"; then
+        echo "ok   missing_entry_diag: $agree_case $verb has no entry the backend can call"
+      else
+        echo "FAIL missing_entry_diag: $agree_case $verb rc=$rc want=$agree_want stderr=$(cat "$err")"; fail=1
+      fi
+    done
+  done
+
+  rm -rf "$tmp"
+  rm -f "$out" "$err"
+}
+
 # Tooling §4 / Modules §6.1, §6.3 — a package entry is a declaration path, not an arbitrary linker
 # argument. The negative package must fail in the driver's Codegen pre-emission check (with no target
 # directory and therefore no assembler/linker artifacts); `check` remains semantic-only. The positive
@@ -2577,6 +2948,8 @@ run_dep_config_diag
 run_manifest_structural_config
 run_dep_cycle_diag
 run_dep_spelling_identity
+run_missing_entry_diag
+run_missing_entry_package_controls
 run_tool12_entry_resolution
 run_check_build_parity
 run_build_out_path

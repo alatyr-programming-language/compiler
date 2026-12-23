@@ -9937,6 +9937,8 @@ run comptime_typeinfo_variants_len 42
 ## folding the bounded resolution predicate to a bool before lower. Both true and false paths, plus side-effect suppression,
 ## are covered. Malformed arity is a check-time rejection.
 check_accept compiles_module_query
+## Semantically valid module source still has no executable entry when compiled alone.
+build_reject_has compiles_module_query "codegen: package entry does not resolve to a declaration at line 1 in compiles_module_query"
 run compiles_value_query 42
 ## QUERY/CT-6: the build-path query mirror must agree with ordinary scalar `v.(f)` Field
 ## projection. `sum_projection` proves the ordinary call path; the query checks the same u64 field

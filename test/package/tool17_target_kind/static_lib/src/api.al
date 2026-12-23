@@ -4,3 +4,4 @@ pub probe := fn() -> u64 {
   comptime if target.kind != Kind.object { x = x + 22 } else { x = x + 200 }
   return x
 }
+## expect: reject

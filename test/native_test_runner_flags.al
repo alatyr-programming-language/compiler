@@ -17,3 +17,4 @@ after := fn() -> Result(usize, str) {
 soft := fn() -> u64 {
   return 1
 }
+## expect: reject

@@ -2,3 +2,7 @@ x86_64=5512
 aarch64=2959
 riscv64=2959
 wasm=2338
+## x86_64-coverage-ok: #3 — 107 functions of fixtures with no entry declaration are no longer emitted: those programs are refused before emission. Coverage by later slices restores the count.
+## aarch64-coverage-ok: #3 — 158 functions of fixtures with no entry declaration are no longer emitted: those programs are refused before emission. Coverage by later slices restores the count.
+## riscv64-coverage-ok: #3 — 159 functions of fixtures with no entry declaration are no longer emitted: those programs are refused before emission. Coverage by later slices restores the count.
+## wasm-coverage-ok: #3 — 150 functions of fixtures with no entry declaration are no longer emitted: those programs are refused before emission. Coverage by later slices restores the count.

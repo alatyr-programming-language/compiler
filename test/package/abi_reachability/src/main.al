@@ -27,3 +27,4 @@ pub production_api := fn() -> u64 {
   pid := unchecked sys_mmap(std::sysno::MMAP, 0, 4096, 3, 34, bitcast(usize, neg1), 0)
   if pid < 0 { panic("getpid failed") }
 }
+## expect: reject
