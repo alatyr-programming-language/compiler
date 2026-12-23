@@ -1781,6 +1781,36 @@ _e2e_a64() { # verb, label, name, want
   if [ "$got" = "$want" ]; then echo "ok   $lb: $got"; else echo "FAIL $lb: got $got want $want"; fail=1; fi
 }
 
+## #2194: a result of more than eight words assigned over the argument it was computed from, and one read
+## with no local for it. Held here and not in test/: the legacy x86_64 emitter refuses the first (#2031) and
+## misreads the second, and scripts/ir_diff.sh compares every program of test/ on both emitters.
+ir_a64_wide_over_held_test() {
+  local d="$T/ir_a64_wide_over_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_a64_wide_over: scratch"; fail=1; return; }
+  cat > "$d/ir_a64_wide_over.al" <<'EOF'
+S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
+mk := fn(n : u64) -> S9 {
+  S9(a = n, b = n + 1, c = n + 2, d = n + 3, e = n + 4, f = n + 5, g = n + 6, h = n + 7, i = n + 8)
+}
+step := fn(s : S9) -> S9 {
+  t := mk(s.i)
+  S9(a = t.i, b = s.a, c = t.a, d = s.b, e = s.c, f = s.d, g = s.e, h = s.f, i = s.g)
+}
+## a field read off the result with no local for it
+part := fn() -> u64 { mk(20).h }
+main := fn() -> u64 {
+  if part() != 27 { return 2 }
+  mut s := mk(1)
+  s = step(s)
+  if s.a == 17 and s.b == 1 and s.c == 9 and s.i == 7 { return 42 }
+  1
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir ir_a64_wide_over 42
+}
+
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
 # definitions must carry their module-qualified labels. The symbol arguments are deliberately not
 # searched in the fixture comments: this assertion reads the linked ELF produced from the emitted GAS.
@@ -21075,6 +21105,13 @@ run_a64_ir ir40_generic_two_targs_narrow 42
 run_a64_ir package/issue2190_instances/package 42
 run_a64_ir ir_a64_own_start 42
 check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+## #2194 — a result of more than eight words is written through x8.
+run_a64_ir ir_a64_wide_result 42
+ir_a64_wide_over_held_test
+run_a64_ir wide_struct_return 42
+run_a64_ir sret_nested_call_arg 18
+run_a64_ir sret_trailing_return 42
+check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
