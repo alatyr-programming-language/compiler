@@ -514,9 +514,13 @@ ptr_float_cast_err := fn(s : usize, form : PtrForm) -> CheckErr {
   match form { PfPlain | PfNone => { low = 0 }; PfOpen => { low = 1 } }
   PTR_FLOAT_CAST_DIAG_MARKER + diag_span(s) * 4 + low
 }
-## The message of a `ptr_float_cast_err` code, `raw` being the code less the marker. One wording for the
-## `check` and the build renderers.
+## #1780 / Memory §4.5 — a `bitcast` between a pointer and an INTEGER, in either direction, outside an
+## `unchecked` grant: ill-formed there, legal inside one. The third `bitcast` refusal of this class.
+ptr_int_cast_grant_err := fn(s : usize) -> CheckErr { PTR_FLOAT_CAST_DIAG_MARKER + diag_span(s) * 4 + 2 }
+## The message of a `ptr_float_cast_err` or `ptr_int_cast_grant_err` code, `raw` being the code less the
+## marker. One wording for the `check` and the build renderers.
 pub ptr_float_cast_msg := fn(raw : usize) -> str {
+  if raw % 4 == 2 { return "a `bitcast` between a POINTER and an INTEGER outside `unchecked` is ill-formed, in either direction (Memory §4.5) - write `unchecked bitcast(usize, p)` / `unchecked bitcast(ptr(T), n)`; the grant covers the expression it is written on" }
   if raw % 4 == 1 { return "a `bitcast` between an `Option(ptr(T))` or a CODE POINTER and a FLOATING-POINT type is refused: whether these count as pointer types under Types §4.4 (TYP-20) is undecided (spec#266) - cross in two steps through `usize`: `bitcast(f64, unchecked bitcast(usize, p))`" }
   "a `bitcast` between a POINTER and a FLOATING-POINT type is ill-formed, in either direction and inside `unchecked` too (Types §4.4, TYP-20) - cross in two steps through `usize`: `bitcast(f64, unchecked bitcast(usize, p))`, `unchecked bitcast(ptr(T), bitcast(usize, x))`"
 }
@@ -10577,6 +10581,33 @@ sema_bitcast_ptr_float_err := fn(x : ptr(Expr), xt : Ty, ts : usize, tl : usize,
   }
   match pf { PfPlain | PfOpen => { ptr_float_cast_err(ts, pf) }; PfNone => { 0 } }
 }
+## #1780 / Memory §4.5 — the refusal of `bitcast(T, x)` when one of `T` and `x`'s type is a plain
+## pointer and the other an integer, and no `unchecked` grant encloses it (`PTRINT_GRANT`, the depth the
+## comparison rule of #1030 reads); `0` otherwise. A brand over an integer is an integer here: it carries
+## the address out just the same. An `Option(ptr(T))` or a code pointer is not judged (`PfOpen`), nor is a
+## type the checker does not know, a generic's own parameter.
+sema_bitcast_ptr_int_err := fn(x : ptr(Expr), xt : Ty, ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CheckErr {
+  if tl == 0 or PTRINT_GRANT != 0 { return 0 }
+  xf : PtrForm = sema_operand_ptr_form(x, xt, src)
+  match xf {
+    PfPlain => {
+      tv : ir::VTy = sema_vty_name(src, ts, tl, decls)
+      if ir::vty_is_int(tv) { return ptr_int_cast_grant_err(ts) }
+      return 0
+    }
+    PfOpen => { return 0 }
+    PfNone => {}
+  }
+  tf : PtrForm = sema_type_text_ptr_form(src, ts, tl)
+  match tf {
+    PfPlain => {
+      xv : ir::VTy = sema_sty_get(x)
+      if ir::vty_is_int(xv) or ir::vty_is_lit(xv) or kind_is_int(xt.kind) { return ptr_int_cast_grant_err(ts) }
+      0
+    }
+    PfOpen | PfNone => { 0 }
+  }
+}
 sema_vty_is_float := fn(t : ir::VTy) -> bool {
   c : ir::VCls = t.cls
   match c { VcFloat => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => { false } }
@@ -13044,6 +13075,9 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     ## under the seed. The spec#266-open forms (`Option(ptr)`, a code pointer) are refused as undecided.
     bpf := sema_bitcast_ptr_float_err(bci, bcv, bct.s, bct.n, decls, src)
     if bpf != 0 { return Result(Ty, CheckErr).Err(bpf) }
+    ## #1780 / Memory §4.5 — nor between a pointer and an integer outside an `unchecked` grant.
+    bpi := sema_bitcast_ptr_int_err(bci, bcv, bct.s, bct.n, decls, src)
+    if bpi != 0 { return Result(Ty, CheckErr).Err(bpi) }
     return Result(Ty, CheckErr).Ok(btt)
   }
   ibm := sema_direct_brand_if_mismatch(e, src, locals, nloc)

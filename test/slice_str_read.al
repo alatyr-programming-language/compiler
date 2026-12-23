@@ -18,9 +18,9 @@ main := fn() -> u64 {
   base := unchecked bitcast(usize, r)
   s0 := "hi"
   s1 := "Bye"
-  deref(unchecked bitcast(ptr(mut usize), base)) = bitcast(usize, s0.ptr)
+  deref(unchecked bitcast(ptr(mut usize), base)) = unchecked bitcast(usize, s0.ptr)
   deref(unchecked bitcast(ptr(mut usize), base + 8)) = s0.len
-  deref(unchecked bitcast(ptr(mut usize), base + 16)) = bitcast(usize, s1.ptr)
+  deref(unchecked bitcast(ptr(mut usize), base + 16)) = unchecked bitcast(usize, s1.ptr)
   deref(unchecked bitcast(ptr(mut usize), base + 24)) = s1.len
   parts := Slice(str)(ptr = unchecked bitcast(ptr(str), base), len = 2)
   ## element 1 = "Bye": len 3, first byte 'B' == 66  ->  3*1000 + 66 = 3066
