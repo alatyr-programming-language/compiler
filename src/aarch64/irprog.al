@@ -1,0 +1,194 @@
+## selfhost::aarch64::irprog — a whole AArch64 program from the shared IR alone (#2188, epic #2187).
+##
+## `emit_a64_program` takes each function from the shared IR when it can and from the legacy emitter when
+## it cannot, over a declaration list the driver pruned by bare name. Here there is no legacy function:
+## - the program is the entry `main` and what its IR references, followed symbol by symbol, so a callee is
+##   the declaration the builder resolved and two functions of one name in two modules are two functions
+##   (their labels are module-qualified, Modules §6.1);
+## - a function the builder, the verifier or the selector refuses is a located refusal on stderr. The
+##   program then has no output (I11): a caller of it could only trap.
+##
+## Names carry the `ap64_` prefix: same-stem child modules share one namespace (#871).
+(Decl) := ast
+
+## The reachable declarations, in the order they were first referenced (`queue`), and for each declaration
+## whether it is in that queue (`seen`, one word per declaration).
+Ap64Reach := struct { queue : ptr(mut ir::WBuf), seen : ptr(mut ir::WBuf) }
+
+## How many functions the last `emit_a64_ir_program` refused; the verb exits 1 when any was.
+mut AP64_REFUSED : usize = 0
+pub ap64_refused := fn() -> usize { AP64_REFUSED }
+
+ap64_put := fn(in out sb : rt::StrBuf, s : str) { k := rt::push_str(sb, s) }
+
+## Add declaration `di` once. Both tables were reserved for every declaration, so neither grows here.
+ap64_reach := fn(w : Ap64Reach, in out a : rt::Arena, di : usize) {
+  if ir::wb_get(w.seen, di) != 0 { return }
+  s := ir::wb_set(w.seen, di, 1)
+  q := ir::wb_push(w.queue, a, di)
+}
+## Add every declaration the program `p` of one function references. A generic instance is left out: the
+## selector refuses the call that names it, which is the line the user needs.
+ap64_reach_syms := fn(w : Ap64Reach, in out a : rt::Arena, p : ir::IrProg) {
+  n := ir::prog_nsyms(p)
+  mut i : usize = 0
+  while i < n {
+    s := ir::SymId(i)
+    t : Option(ir::IrTArgs) = ir::sym_targs(p, s)
+    match t {
+      Some(targs) => {}
+      None => { ap64_reach(w, a, ir::sym_decl(p, s)) }
+    }
+    i = i + 1
+  }
+}
+
+## Claim the label of function `d`: false when an earlier function of the program has the same text. An
+## overload set shares one, and so do `c` of module `a::b` and `b__c` of module `a`. `labels` holds the
+## claimed ones end to end, `ends` where each of them ends; both were reserved for every function.
+ap64_claim_label := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in out a : rt::Arena, src : ptr(u8), d : Decl) -> bool {
+  at := labels.len
+  a64_emit_fn_label(labels, src, d)
+  n := labels.len - at
+  mut from : usize = 0
+  mut j : usize = 0
+  while j < ir::wb_len(ends) {
+    to := ir::wb_get(ends, j)
+    if to - from == n and str_at(labels.data + from, n) == str_at(labels.data + at, n) {
+      labels.len = at
+      return false
+    }
+    from = to
+    j = j + 1
+  }
+  q := ir::wb_push(ends, a, labels.len)
+  true
+}
+
+## `alatyr: aarch64-ir: <module>::<fn> cannot be emitted: ` — the head of a refusal line.
+ap64_refuse_head := fn(in out eb : rt::StrBuf, src : ptr(u8), d : Decl) {
+  AP64_REFUSED = AP64_REFUSED + 1
+  ap64_put(eb, "alatyr: aarch64-ir: ")
+  ir::put_qual_name(eb, src, d)
+  ap64_put(eb, " cannot be emitted: ")
+}
+## The rest of the line, ` at <file>:<line>:<col>`, and the line's flush.
+ap64_refuse_tail := fn(in out eb : rt::StrBuf, src : ptr(u8), at : usize) {
+  ap64_put(eb, " at ")
+  ir::put_src_loc(eb, src, at)
+  ap64_put(eb, "\n")
+  w := rt::sb_flush(eb, 2)
+  if w < 0 { panic("selfhost: aarch64-ir — a refusal could not be written to stderr") }
+  eb.len = 0
+}
+
+## The function `main` of the entry module `[ems, ems+eml)`.
+ap64_entry := fn(decls : ptr(rt::Vec), src : ptr(u8), ems : usize, eml : usize) -> Option(usize) {
+  cnt := rt::vec_len(deref(decls))
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    if d.kind == lower_layout::DECL_KIND_FN and str_at((src + d.name_start), d.name_len) == "main" and d.mod_len == eml {
+      if str_at((src + d.mod_start), d.mod_len) == str_at((src + ems), eml) { return Option(usize).Some(i) }
+    }
+    i = i + 1
+  }
+  Option(usize).None
+}
+## `_start`: call `main` and exit with its result, 0 when it has none (ABI appendix §3.3), the wrapper
+## `emit_a64_program` writes.
+ap64_start := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
+  ap64_put(sb, ".text\n.global _start\n_start:\n  bl ")
+  a64_emit_fn_label(sb, src, d)
+  if d.ret_tl == 0 { ap64_put(sb, "\n  mov x0, #0") }
+  ap64_put(sb, "\n  mov x8, #93\n  svc #0\n")
+}
+
+## Emit the program whose entry module is `[ems, ems+eml)` into `sb`. When any reachable function is
+## refused, `sb` is left empty and `ap64_refused` answers how many were.
+pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), src_n : usize, a0 : rt::Arena, ems : usize, eml : usize) {
+  mut a := a0
+  ## The builder reads the tree with the identity-class `bitcast`s in place; it un-erases and re-erases
+  ## them around each function, so they are erased here once, as in `emit_a64_program` (#1781).
+  ast::bitcast_identity_erase(unchecked bitcast(usize, a.base), unchecked bitcast(usize, a.base) + a.off) ## unchecked-ok: the arena's own base address as the range bound the erasure compares node addresses with.
+  ast::set_src_extent(src_n)
+  AP64_REFUSED = 0
+  mark := sb.len
+  mut eb := rt::strbuf(a, 65536)
+  cnt := rt::vec_len(deref(decls))
+  sw := ir::wb_new(a, cnt + 1)
+  qw := ir::wb_new(a, cnt + 1)
+  mut i : usize = 0
+  while i < cnt { z := ir::wb_push(sw, a, 0); i = i + 1 }
+  w := Ap64Reach(queue = qw, seen = sw)
+  ends := ir::wb_new(a, cnt + 1)
+  mut labels := rt::strbuf(a, 65536 + cnt * 256)
+  eo : Option(usize) = ap64_entry(decls, src, ems, eml)
+  match eo {
+    Some(e) => {
+      ap64_reach(w, a, e)
+      ed : Decl = deref(lower_ctx::decl_get(decls, e))
+      ap64_start(sb, src, ed)
+    }
+    None => {
+      AP64_REFUSED = 1
+      ap64_put(eb, "alatyr: aarch64-ir: the entry module has no function `main`")
+      ap64_refuse_tail(eb, src, ems)
+      return
+    }
+  }
+  ir::ap_set_all_ir(true)
+  mut k : usize = 0
+  while k < ir::wb_len(w.queue) {
+    di := ir::wb_get(w.queue, k)
+    d : Decl = deref(lower_ctx::decl_get(decls, di))
+    if d.is_fn {
+      if not ap64_claim_label(labels, ends, a, src, d) {
+        ap64_refuse_head(eb, src, d)
+        ap64_put(eb, "another function of the program has the same label")
+        ap64_refuse_tail(eb, src, d.name_start)
+      } else { ap64_fn(w, decls, di, d, sb, eb, src, a) }
+    }
+    k = k + 1
+  }
+  ir::ap_set_all_ir(false)
+  if AP64_REFUSED != 0 {
+    sb.len = mark
+    return
+  }
+  ap64_put(sb, ".data\n")
+  k = 0
+  while k < ir::wb_len(w.queue) {
+    d : Decl = deref(lower_ctx::decl_get(decls, ir::wb_get(w.queue, k)))
+    if not d.is_fn { emit_a64_global(d, sb, decls, src, a) }
+    k = k + 1
+  }
+}
+## One reachable function: its code and what it references, or its refusal. Its IR lives in a copy of `a`,
+## given back when it is done.
+ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), di : usize, d : Decl, in out sb : rt::StrBuf, in out eb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
+  mut fa := a
+  p := ir::prog_new(fa)
+  mut why := ir::build::BuildWhy(c = ir::Construct.CEmpty, w = ir::build::NyWhy.NwOutside, span = u64(d.name_start))
+  vf := ir::verify_failures()
+  r : A64Sel = a64_isel_ir(p, decls, di, sb, src, fa, why)
+  match r {
+    AsSelected => { ap64_reach_syms(w, fa, p) }
+    AsUnbuilt => {
+      ap64_refuse_head(eb, src, d)
+      if ir::verify_failures() != vf { ap64_put(eb, "the verifier refused its IR") } else {
+        c : ir::Construct = why.c
+        ap64_put(eb, "the shared IR does not build `")
+        ir::put_construct(eb, c)
+        ap64_put(eb, "`")
+      }
+      ap64_refuse_tail(eb, src, usize(why.span))
+    }
+    AsRefused(at) => {
+      ap64_refuse_head(eb, src, d)
+      ap64_put(eb, "the aarch64 selector does not select it")
+      ap64_refuse_tail(eb, src, at)
+      ap64_reach_syms(w, fa, p)
+    }
+  }
+}
