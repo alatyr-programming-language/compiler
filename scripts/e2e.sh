@@ -10291,7 +10291,7 @@ run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
 ## #1992: an enum result of three to seven words crosses between IR-built and legacy functions in
 ## legacy's register convention, on both sides of a call.
-check_ir_took ir_enum_wide_result mk_k mk_p mk_t mk_6 fwd_p ci main
+check_ir_took ir_enum_wide_result mk_k mk_p mk_t mk_6 mk_7 fwd_p ci main
 ## #1865: `bytes(x)[i]` and a runtime-indexed module-global word array (`check_ir_index`).
 check_ir_index
 ## #1992: an array global laid out one word per element is addressed from the shared IR on x86_64, its
@@ -10355,6 +10355,8 @@ run ir_syscall_call 42
 run_a64 ir_syscall_call 42
 run_rv64 ir_syscall_call 42
 check_ir_took ir_syscall_call put anon drop bad
+run ir_enum_sret 42
+check_ir_took ir_enum_sret mk wide fwd rd
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
