@@ -1324,9 +1324,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 31 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 14 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 14 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 33 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 16 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 16 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -14196,7 +14196,7 @@ run_a64_ir ir_a64_stack_args 42
 run_a64_ir ir40_generic_two_targs_narrow 42
 run_a64_ir package/issue2190_instances/package 42
 run_a64_ir ir_a64_own_start 42
-check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42
 ir_a64_wide_over_held_test
@@ -14204,6 +14204,12 @@ run_a64_ir wide_struct_return 42
 run_a64_ir sret_nested_call_arg 18
 run_a64_ir sret_trailing_return 42
 check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
+## #2208 — `call_c`: `@extern` declarations of integer-class words, and what it refuses.
+run_a64_ir extern_call 42
+run_a64_ir ir_a64_call_c 42
+check_a64_ir_refusal callc_float 'the shared IR does not build `call: extern callee.*' 'root := @extern("sqrt") fn(x : f64) -> f64\nmain := fn() -> usize {\n  if root(4.0) > 1.0 { return 42 }\n  1\n}\n'
+check_a64_ir_refusal callc_nine 'the shared IR does not build `call: extern callee.*' 'nine := @extern fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64) -> u64\nmain := fn() -> u64 { nine(1, 2, 3, 4, 5, 6, 7, 8, 9) }\n'
+check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
