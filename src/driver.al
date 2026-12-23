@@ -5559,7 +5559,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if enum_field_access { wkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { wscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { wscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
-    else if ptr_float_cast { wpfc := rt::fd_str(2, sema::ptr_float_cast_msg()) }
+    else if ptr_float_cast { wpfc := rt::fd_str(2, sema::ptr_float_cast_msg(raw)) }
     else if fnval_field_access { wkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
@@ -7675,8 +7675,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## The `ir` verb (backend 3) folds for the target it reports for, as the emitters do: without it a
   ## qualified read of a two-row name (`std::sysno::MMAP`) was neither rewritten nor kept by the prune,
   ## and an alternative the target drops was still built and still tied with its partner (#1577).
-  if backend == 0 { lower_layout::apply_when_guards(ptr(decls), base, wat::wat_target_arch()) }
-  if backend == 1 or backend == 2 or backend == 3 { lower_layout::apply_when_guards(ptr(decls), base, lower::ctfold::target_arch_name()) }
+  if backend == 0 { lower_layout::apply_when_guards(ptr(decls), base, wat::wat_target_arch(), lower::ctfold::target_os_name()) }
+  if backend == 1 or backend == 2 or backend == 3 { lower_layout::apply_when_guards(ptr(decls), base, lower::ctfold::target_arch_name(), lower::ctfold::target_os_name()) }
   ## Resolve `mod::fn` / `alias::fn` callees to the target decl's BARE name and prune the injected
   ## `lib/` closure to what the program reaches — without this the module-unaware backends cannot use
   ## any of the decls this front end just supplied. A single-module compile (nothing injected) skips
@@ -8717,7 +8717,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if enum_field_access { dwkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { dwscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { dwscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
-    else if ptr_float_cast { dwpfc := rt::fd_str(2, sema::ptr_float_cast_msg()) }
+    else if ptr_float_cast { dwpfc := rt::fd_str(2, sema::ptr_float_cast_msg(raw)) }
     else if fnval_field_access { dwkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
