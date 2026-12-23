@@ -229,7 +229,14 @@
 # src, lib and refused stay at their values below. The three new programs are measured too, and their
 # functions are counted by the same census. No corpus manifest delta is needed: each fixture states
 # `## expect:` and does not print.
-src=657
-lib=945
+#
+# #2191 (epic #1992), syscall callees: the x86 selector calls a bodyless `@abi(syscall)` declaration (ABI §5)
+# at its bare label, where `emit_syscall_fn` defines the trampoline and reads its parameters as any
+# callee does; it refused every caller of one. Measured on omen with this change's own Stage1
+# (`scripts/ir_census.sh --targets --part targets --jobs 6`, fd 96) on main `306d504e`: src 657 -> 625
+# (selector 50 -> 18), lib 945 -> 941, corpus 2082 -> 2072; refused does not move. The new fixture
+# test/ir_syscall_call.al is measured too: its `put`, `anon`, `drop` and `bad` are IR-selected, its `main` is legacy.
+src=625
+lib=941
 corpus=2065
 refused=321

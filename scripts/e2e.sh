@@ -10363,6 +10363,12 @@ check_ir_took ir_if_divergent_branch seq arm tally main
 ## (the parent refused each at `expr AddrOf`, and its legacy emitter answered #1812's 0).
 check_ir_took ir_addr_array_local words alias bytes_at inferred
 check_ir_took issue1812_ptr_byte_array_local main
+## #2191: a call to an `@abi(syscall)` declaration, built from the shared IR on x86_64. wasm has no
+## system calls and refuses the program (its row is in scripts/known-deviations.tsv).
+run ir_syscall_call 42
+run_a64 ir_syscall_call 42
+run_rv64 ir_syscall_call 42
+check_ir_took ir_syscall_call put anon drop bad
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
