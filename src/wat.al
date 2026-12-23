@@ -2286,7 +2286,7 @@ mut WAT_INST_TS2 : [usize; 512] = [0; 512]
 mut WAT_INST_TL2 : [usize; 512] = [0; 512]
 mut WAT_INST_TS3 : [usize; 512] = [0; 512]
 mut WAT_INST_TL3 : [usize; 512] = [0; 512]
-mut WAT_INST_N := 0
+mut WAT_INST_N : usize = 0
 ## ---------------------------------------------------------------------------------------------
 ## OVERLOAD LABELS (#567 — the wasm half of #475).
 ## ---------------------------------------------------------------------------------------------
@@ -2315,18 +2315,18 @@ mut WAT_INST_N := 0
 ## a LOCAL before it is pushed (an inline str-returning call as a `push_str` argument scrambles its
 ## {ptr,len} under the seed — the documented wat-emit scar). The two copies MUST stay identical.
 mut WAT_OVL_NS : [usize; 256] = [0; 256]
-mut WAT_OVL_N := 0
+mut WAT_OVL_N : usize = 0
 pub wat_ovl_reset := fn() { WAT_OVL_N = 0 }
 pub wat_ovl_mark := fn(ns : usize) {
   mut seen := false
-  mut i := 0
+  mut i : usize = 0
   while i < WAT_OVL_N { if WAT_OVL_NS[i] == ns { seen = true } ; i = i + 1 }
   if (not seen) and WAT_OVL_N < 256 { WAT_OVL_NS[WAT_OVL_N] = ns ; WAT_OVL_N = WAT_OVL_N + 1 }
 }
 pub wat_ovl_marked := fn(ns : usize) -> bool { wat_ovl_is_marked(ns) }
 wat_ovl_is_marked := fn(ns : usize) -> bool {
   mut r := false
-  mut i := 0
+  mut i : usize = 0
   while i < WAT_OVL_N { if WAT_OVL_NS[i] == ns { r = true } ; i = i + 1 }
   r
 }
@@ -2540,13 +2540,13 @@ wat_bind_pop := fn(head : Option(ptr(mut Bind))) {
 ##
 ## `emit_wat_body` runs the same entry for the fn body's OWN list and never pops it: a binding of a
 ## parameter's name at the top level covers the whole body, which is what the native backends do.
-mut WAT_PSH_N : i64 = 0
+mut WAT_PSH_N : usize = 0
 mut WAT_PSH_S : [usize; 64] = [0; 64]
 mut WAT_PSH_L : [usize; 64] = [0; 64]
 
 ## Is `[ns, ns+nl)` a parameter whose shadowing block is currently open?
 wat_param_shadow_active := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
-  mut i := 0
+  mut i : usize = 0
   mut r := false
   while i < WAT_PSH_N {
     if streq(src, WAT_PSH_S[i], WAT_PSH_L[i], ns, nl) { r = true }
@@ -2787,7 +2787,7 @@ wat_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
 ## type-arg text). The 2nd/3rd spans are read from the resolver's OUT globals (set by the immediately
 ## preceding wat_resolve_typearg). Bounded by the array size.
 wat_inst_add := fn(src : ptr(u8), gi : usize, ts : usize, tl : usize) {
-  mut i := 0
+  mut i : usize = 0
   mut found := false
   while i < WAT_INST_N {
     same0 := WAT_INST_GI[i] == gi and streq(src, WAT_INST_TS[i], WAT_INST_TL[i], ts, tl)
@@ -4536,7 +4536,7 @@ emit_str_data_seg := fn(in out sb : rt::StrBuf, src : ptr(u8), ss : usize, sl : 
   push_int(sb, str_data_off(lbl))
   push_str(sb, ") \"")
   raw := str_at((src + ss), sl * 4 + 16)
-  mut k := 0
+  mut k : usize = 0
   mut emitted : usize = 0
   while emitted < sl {
     if bytes(raw)[k] == 92 {
@@ -4627,7 +4627,7 @@ emit_print_template := fn(pi : PInfo, in out sb : rt::StrBuf, a : rt::Arena, src
   raw := str_at((src + pi.ss), pi.sl * 4 + 16)
   firstarg := deref(arg_at(pi.ah, "argument list ended early"))
   mut argp : Option(ptr(mut Arg)) = firstarg.next
-  mut k := 0
+  mut k : usize = 0
   mut dpos : usize = 0
   mut runstart : usize = 0
   while dpos < pi.sl {
@@ -8627,7 +8627,7 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   }
   ## emit one monomorphized instance per RECORDED (generic-fn, type) pair. WAT_SUB_ITS/ITL select the
   ## instance; emit_wat_fn drops the leading type-param and mangles `$<fn>__<tag>`.
-  mut mi := 0
+  mut mi : usize = 0
   while mi < WAT_INST_N {
     mgi := WAT_INST_GI[mi]
     WAT_SUB_ITS = WAT_INST_TS[mi]

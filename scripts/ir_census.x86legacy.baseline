@@ -252,7 +252,13 @@
 # as its neighbours that match an `Option(IbSt)` are), corpus 2047 -> 2046; lib and refused do not move.
 # corpus -1 is -4 over the existing programs and +3 for test/ir_global_word_cells.al: `gv` and `hv` hold a
 # float local on purpose, and `main` is unbuilt.
-src=553
+#
+# #2048 part B (epic #1992), index counters: 32 `src/` functions counted an array index with `mut i := 0`, a
+# signed native integer (Types §9.1), and the IR builder never reads a signed index as an address. The
+# counters and the module globals they are compared with are `usize` now (OP-12). Measured on omen with
+# this change's own Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 6`, fd 96), stacked on
+# #1960: src 553 -> 521 (unbuilt 528 -> 496); lib, corpus and refused do not move.
+src=521
 lib=941
 corpus=2046
 refused=321
