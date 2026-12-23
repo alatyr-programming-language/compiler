@@ -24196,6 +24196,14 @@ check_program_decl := fn(dp : ptr(Decl), decls : ptr(rt::Vec), i : usize, cnt : 
   0
 }
 pub check_program := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> usize {
+  ## The layout module's own name index, live for this check only: the driver may rename or drop
+  ## declarations before the emission, which builds its own.
+  lower_layout::build_layout_name_index(decls, src, deref(a))
+  r := check_program_walk(decls, src, a)
+  lower_layout::drop_layout_name_index()
+  r
+}
+check_program_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> usize {
   ## docs/ir-slice-1.md §8.4 — pack expansions are noted per check (an earlier, refused check in the
   ## same process may have left notes behind).
   ir::pack_reset()

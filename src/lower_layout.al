@@ -935,7 +935,8 @@ if lni_live(decls, cnt) == false { return false }
 rt::rec_get(unchecked bitcast(ptr(mut u8), LNH), i) != th
 }
 ## Build `LNH` + the `LNI` buckets over `decls`. Called from `lower::decl_index::build_decl_name_hash` (once per
-## `emit_program`, after lambda lifting finalizes `decls`) so both indexes cover the same decl vector.
+## `emit_program`, after lambda lifting finalizes `decls`) so both indexes cover the same decl vector, and
+## from `sema::check_program` for the check alone.
 pub build_layout_name_index := fn(decls : ptr(rt::Vec), src : ptr(u8), in out mar : rt::Arena) {
   cnt := rt::vec_len(deref(decls))
   base := rt::bump(mar, cnt * 8 + 8)
@@ -982,6 +983,8 @@ LNI_NB = nb
 LNI_N = cnt
 LNI_D = unchecked bitcast(usize, deref(decls).data)
 }
+## Forget the index: every cursor covers all declarations again until the next build.
+pub drop_layout_name_index := fn() { LNI_B = 0 }
 
 ## ---- the shared RANKED selector ----------------------------------------------------------------
 ## The declaration of kind `k` (2 = struct, 3 = enum OR raw union) whose TYPE tail-name matches, as
