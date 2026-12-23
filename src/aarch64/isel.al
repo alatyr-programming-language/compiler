@@ -30,7 +30,14 @@
 ## declaration list, a per-program function number for local labels, the function's own name span
 ## (the location of a trap that carries none), the region stack (opener instruction indices), and the
 ## placement of the frame objects (`ir::frame_place`: one byte offset from x29 per object, then the end).
-SaX := struct { f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf) }
+## `peer` says which emitter the function's callers and callees come from.
+SaX := struct { peer : SaPeer, f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf) }
+
+## What the other end of a call may be. `SpMixed`: a legacy-emitted function (`emit_a64_program`), so a
+## shape the two emitters pass or lay out differently is refused. `SpIr`: an IR-built function only
+## (`aarch64::irprog`, #2188), so both ends follow the IR's convention and those refusals do not apply.
+SaPeer := enum { SpMixed, SpIr }
+sa_mixed := fn(x : SaX) -> bool { match x.peer { SpMixed => { true }; SpIr => { false } } }
 
 ## The number of the next function this selector emits, for its `.Lir<n>_<k>` labels.
 mut SA_FN : usize = 0
@@ -541,7 +548,7 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       ## A view result (legacy returns its address, the IR its two words) or a narrow-element view (legacy
       ## steps it by the word) or a `str` (legacy builds none) or a niche-folded option (legacy passes
       ## the unfolded tag and payload words): `ir::ret_is_view`, `ir::sig_pins_legacy` (#1622, #1576).
-      if ir::ret_is_view(x.src, cd) or ir::sig_pins_legacy(x.decls, x.src, cd) { return false }
+      if sa_mixed(x) and (ir::ret_is_view(x.src, cd) or ir::sig_pins_legacy(x.decls, x.src, cd)) { return false }
       sa_args(sb, x, ip)
       sa_put(sb, "  bl ")
       a64_emit_fn_label(sb, x.src, cd)
@@ -791,6 +798,10 @@ sa_inst := fn(in out sb : rt::StrBuf, x : SaX, in out a : rt::Arena, i : usize) 
   }
 }
 
+## How many instructions `sa_fn` had begun when it returned: a refusal is at the last of them, or at the
+## function's signature or frame when it began none.
+mut SA_BEGUN : usize = 0
+
 ## Select function `f` (declaration `d`) into `sb`. Answers false — with `sb` possibly partly
 ## written; the caller rewinds it — when the function is refused.
 sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> bool {
@@ -805,7 +816,9 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   ## is proved against x86_64's legacy layout only (`ir::fn_agg_field`).
   ## #2000: a BYTE-tier struct parameter received as the caller's §6.1 image: this target's legacy
   ## callers do not always pass that image (`ir::fn_byte_param`).
-  if ir::ret_is_view(x.src, d) or ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_deref_whole(x.f) or ir::fn_agg_field(x.f) or ir::fn_byte_param(x.f) { return false }
+  ## None of these holds when no peer is legacy (`SaPeer`).
+  SA_BEGUN = 0
+  if sa_mixed(x) and (ir::ret_is_view(x.src, d) or ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_deref_whole(x.f) or ir::fn_agg_field(x.f) or ir::fn_byte_param(x.f)) { return false }
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
   if np > 8 or nv > SA_MAX_VREGS { return false }
@@ -837,6 +850,7 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   ni := ir::fn_ninst(x.f)
   mut i : usize = 0
   while i < ni {
+    SA_BEGUN = i + 1
     if not sa_inst(sb, x, a, i) { return false }
     i = i + 1
   }
@@ -858,19 +872,46 @@ pub a64_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf,
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
   match si {
-    SiBuilt(f) => {
-      d : Decl = deref(lower_ctx::decl_get(decls, di))
-      fo := ir::frame_place(f, ia, 16 + ir::fn_nvregs(f) * 8)
-      x := SaX(f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo)
-      mark := sb.len
-      if sa_fn(sb, x, d, ia) {
-        SA_FN = SA_FN + 1
-        return true
-      }
-      sb.len = mark
-      false
-    }
+    SiBuilt(f) => { sa_sel(f, p, decls, di, sb, src, ia, SaPeer.SpMixed) }
     SiLegacy => { false }
+  }
+}
+## Select the built function `f` of declaration `di`; on false `sb` is as it was.
+sa_sel := fn(f : ptr(mut ir::IrFn), p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, peer : SaPeer) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, di))
+  fo := ir::frame_place(f, a, 16 + ir::fn_nvregs(f) * 8)
+  x := SaX(peer = peer, f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(a, 16), fobj = fo)
+  mark := sb.len
+  if sa_fn(sb, x, d, a) {
+    SA_FN = SA_FN + 1
+    return true
+  }
+  sb.len = mark
+  false
+}
+
+## What `a64_isel_ir` answered for one declaration.
+pub A64Sel := enum {
+  AsSelected,         ## its code is in the output
+  AsUnbuilt,          ## the builder refused it, and `why` says what and where, or the verifier did
+  AsRefused(usize)    ## built, but this selector refused it, at this source offset
+}
+## Emit declaration `di` as a function of a program with no legacy function (`SaPeer.SpIr`). `p` is a fresh
+## program the caller made in `a`; its symbols are what the function references.
+pub a64_isel_ir := fn(p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, in out why : ir::BuildWhy) -> A64Sel {
+  si : ir::SelIn = ir::select_input_why(p, decls, src, di, a, why)
+  match si {
+    SiBuilt(f) => {
+      if sa_sel(f, p, decls, di, sb, src, a, SaPeer.SpIr) { return A64Sel.AsSelected }
+      d : Decl = deref(lower_ctx::decl_get(decls, di))
+      mut at : usize = d.name_start
+      if SA_BEGUN != 0 {
+        ip := ir::fn_inst(f, SA_BEGUN - 1)
+        if ir::i_has_span(ip) { at = ir::i_span(ip) }
+      }
+      A64Sel.AsRefused(at)
+    }
+    SiLegacy => { A64Sel.AsUnbuilt }
   }
 }
 
