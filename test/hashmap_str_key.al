@@ -49,7 +49,7 @@ main := fn() -> u64 {
   k2 : str = write_alpha(b2)
 
   ## the two keys are equal CONTENT in DISTINCT allocations — otherwise the test is vacuous
-  if bitcast(usize, k1.ptr) == bitcast(usize, k2.ptr) { return 100 }
+  if unchecked bitcast(usize, k1.ptr) == unchecked bitcast(usize, k2.ptr) { return 100 }
   if k1.len != 5 { return 101 }
   if k2.len != 5 { return 102 }
   if not str_eq(k1, k2) { return 103 }

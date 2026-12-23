@@ -405,7 +405,6 @@ aarch64	test/lambda_capture_multi.al	run/133	#1195
 aarch64	test/lambda_capture_multistmt.al	run/133	#1195
 aarch64	test/lambda_capture_struct.al	run/133	#1195
 aarch64	test/lambda_capture_via_apply.al	run/133	#1195
-aarch64	test/linked_walk.al	run/133	#1188
 aarch64	test/map_container.al	run/133	#1188
 aarch64	test/match_binding_root.al	run/133	#1194
 aarch64	test/match_binding_root_value.al	run/133	#1194
@@ -666,8 +665,6 @@ aarch64	test/slice_field_byref.al	run/133	#1191
 aarch64	test/slice_field_elem.al	run/133	#1191
 aarch64	test/slice_field_struct.al	run/133	#1191
 aarch64	test/slice_find_contains.al	run/133	#1200
-aarch64	test/slice_len_field.al	run/133	#1184
-aarch64	test/slice_local_arg.al	run/133	#1184
 aarch64	test/slice_mutate.al	run/133	#1200
 aarch64	test/slice_param_copy_local.al	run/133	#1187
 aarch64	test/slice_param_range_for.al	run/133	#1201
@@ -1183,7 +1180,6 @@ riscv64	test/lambda_capture_multi.al	run/133	#1195
 riscv64	test/lambda_capture_multistmt.al	run/133	#1195
 riscv64	test/lambda_capture_struct.al	run/133	#1195
 riscv64	test/lambda_capture_via_apply.al	run/133	#1195
-riscv64	test/linked_walk.al	run/133	#1188
 riscv64	test/map_container.al	run/133	#1188
 riscv64	test/match_binding_root.al	run/133	#1194
 riscv64	test/match_binding_root_value.al	run/133	#1194
@@ -1444,8 +1440,6 @@ riscv64	test/slice_field_byref.al	run/133	#1191
 riscv64	test/slice_field_elem.al	run/133	#1191
 riscv64	test/slice_field_struct.al	run/133	#1191
 riscv64	test/slice_find_contains.al	run/133	#1200
-riscv64	test/slice_len_field.al	run/133	#1184
-riscv64	test/slice_local_arg.al	run/133	#1184
 riscv64	test/slice_mutate.al	run/133	#1200
 riscv64	test/slice_param_copy_local.al	run/133	#1187
 riscv64	test/slice_param_range_for.al	run/133	#1201
@@ -1945,7 +1939,6 @@ wasm	test/issue988_vec_ufcs_subword_instance.al	run/134	#1186
 wasm	test/issue992_alloc_with_match_arm.al	run/134	#1190
 wasm	test/iter_for_chars.al	run/134	#1184
 wasm	test/iter_for_split.al	run/134	#1184
-wasm	test/linked_walk.al	run/134	#1205
 wasm	test/map_container.al	run/134	#1186
 wasm	test/match_binding_root.al	run/134	#1191
 wasm	test/match_binding_root_value.al	run/134	#1191

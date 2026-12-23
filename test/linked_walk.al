@@ -6,7 +6,7 @@ Node := struct { val : u64, next : ptr(Node) }
 sum := fn(head : ptr(Node)) -> u64 {
   mut acc : u64 = 0
   mut cur := head
-  while bitcast(usize, cur) != 0 {
+  while unchecked bitcast(usize, cur) != 0 {
     acc = acc + deref(cur).val
     cur = deref(cur).next
   }

@@ -15,11 +15,11 @@ main := fn() -> u64 {
   s0 := "one"
   s1 := "two"
   s2 := "three"
-  deref(unchecked bitcast(ptr(mut usize), tbase)) = bitcast(usize, s0.ptr)
+  deref(unchecked bitcast(ptr(mut usize), tbase)) = unchecked bitcast(usize, s0.ptr)
   deref(unchecked bitcast(ptr(mut usize), tbase + 8)) = s0.len
-  deref(unchecked bitcast(ptr(mut usize), tbase + 16)) = bitcast(usize, s1.ptr)
+  deref(unchecked bitcast(ptr(mut usize), tbase + 16)) = unchecked bitcast(usize, s1.ptr)
   deref(unchecked bitcast(ptr(mut usize), tbase + 24)) = s1.len
-  deref(unchecked bitcast(ptr(mut usize), tbase + 32)) = bitcast(usize, s2.ptr)
+  deref(unchecked bitcast(ptr(mut usize), tbase + 32)) = unchecked bitcast(usize, s2.ptr)
   deref(unchecked bitcast(ptr(mut usize), tbase + 40)) = s2.len
   parts := Slice(str)(ptr = unchecked bitcast(ptr(str), tbase), len = 3)
   jn := strm::join(ptr(ar), parts, ", ")
