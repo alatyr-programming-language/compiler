@@ -7,10 +7,41 @@
 ## that each `OsArena` is consumed (freed) exactly once on every normal exit. It is
 ## the linear resource the `alloc` tier (`Vec`/`String`/…) will build on.
 ##
-## `mmap(2)` / `munmap(2)` via `@abi(syscall)`, numbered per target by `std::sysno` (ABI §5).
-## Raw-level, so wrapped in `unchecked`.
+## The mapping itself is `map_anon` / `unmap`, chosen per platform.
+
+## The operating-system calls of this module, one name per call: a system call on Linux (ABI §5), numbered per
+## architecture by `std::sysno`; on macOS, which has no public system-call interface, a `libSystem` function.
+## Both answer as the Linux kernel does, `-errno` for a failure.
 sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
 sys_munmap := @abi(syscall) fn(num : usize, addr : usize, len : usize) -> isize
+c_mmap := @extern("mmap") @abi(c) fn(addr : usize, len : usize, prot : i32, flags : i32, fd : i32, off : i64) -> isize
+c_munmap := @extern("munmap") @abi(c) fn(addr : usize, len : usize) -> i32
+c_errno := @extern("__error") @abi(c) fn() -> ptr(i32)
+
+## A `libSystem` result: itself, or `-errno` when it is `-1`.
+or_errno := fn(r : isize) -> isize {
+  if r != -1 { return r }
+  0 - isize(deref(unchecked c_errno()))
+}
+
+## Map `len` bytes of fresh, zero-filled, readable and writable private memory: its address.
+## `prot` is PROT_READ | PROT_WRITE = 3; `flags` is MAP_PRIVATE | MAP_ANONYMOUS, 0x22 on Linux and
+## 0x1002 on macOS.
+map_anon := fn(len : usize) -> isize when target.os == Os.linux {
+  neg1 : isize = 0 - 1
+  unchecked sys_mmap(std::sysno::MMAP, 0, len, 3, 34, bitcast(usize, neg1), 0)
+}
+map_anon := fn(len : usize) -> isize when target.os == Os.macos {
+  or_errno(unchecked c_mmap(0, len, 3, 4098, -1, 0))
+}
+
+## Unmap the `len` bytes at `addr`: 0.
+unmap := fn(addr : usize, len : usize) -> isize when target.os == Os.linux {
+  unchecked sys_munmap(std::sysno::MUNMAP, addr, len)
+}
+unmap := fn(addr : usize, len : usize) -> isize when target.os == Os.macos {
+  or_errno(isize(unchecked c_munmap(addr, len)))
+}
 
 ## `OsArena` — an owning handle to an anonymous `mmap` region: its `base` pointer
 ## and byte `cap`. `@owning` makes it non-copyable and linear: it must be
@@ -19,17 +50,15 @@ sys_munmap := @abi(syscall) fn(num : usize, addr : usize, len : usize) -> isize
 OsArena := @owning struct { base : ptr(mut bits8), cap : usize }
 
 ## Map `len` bytes of fresh, zero-filled, read/write anonymous memory as an owning
-## arena. `prot = PROT_READ|PROT_WRITE = 3`; `flags = MAP_PRIVATE|MAP_ANONYMOUS =
-## 0x22 = 34`; `fd = -1`; `offset = 0`. This is a fallible std-tier operation:
-## `len = 0` is `Err(IoError.InvalidInput)`, and every negative Linux syscall result
+## arena. This is a fallible std-tier operation:
+## `len = 0` is `Err(IoError.InvalidInput)`, and every negative result
 ## is mapped through `io_error_result` before any pointer is constructed. An `Ok`
 ## result is the only path that can publish an owning `OsArena`.
 pub arena := fn(len : usize) -> Result(OsArena, io::IoError) {
   if len == 0 {
     return Result(OsArena, io::IoError).Err(io::IoError.InvalidInput)
   }
-  neg1 : isize = 0 - 1
-  r := unchecked sys_mmap(std::sysno::MMAP, 0, len, 3, 34, bitcast(usize, neg1), 0)
+  r := map_anon(len)
   if r < 0 {
     e := i32(0 - r)
     return io::io_error_result(OsArena, e)
@@ -56,7 +85,7 @@ pub region := fn(a : ptr(OsArena)) -> Arena {
 ## defunct, and there is nothing more to consume.
 pub free := fn(a : OsArena) -> isize {
   addr := unchecked bitcast(usize, a.base)
-  r := unchecked sys_munmap(std::sysno::MUNMAP, addr, a.cap)
+  r := unmap(addr, a.cap)
   forget(a)
   return r
 }
@@ -64,28 +93,82 @@ pub free := fn(a : OsArena) -> isize {
 ## --- Process inputs: command-line arguments and environment (Stdlib §7) ------
 ## Read at **call time** from the OS, not captured at the program entry — so the
 ## user-written `_start` is untouched and nothing is emitted unless these are
-## reached (Stdlib §2). On Linux the source is the per-process `/proc` files;
-## both are NUL-separated lists of byte strings, split with `seg_count` / `nth`.
+## reached (Stdlib §2). Both are NUL-separated lists of byte strings, split with
+## `seg_count` / `nth`: on Linux as the per-process `/proc` files hold them, on
+## macOS copied from the vectors `libSystem` keeps (ABI §3.3).
+
+c_argv := @extern("_NSGetArgv") @abi(c) fn() -> usize
+c_environ := @extern("_NSGetEnviron") @abi(c) fn() -> usize
+
+word_at := fn(p : usize) -> usize { deref(unchecked bitcast(ptr(usize), p)) }
+byte_at := fn(p : usize) -> u8 { deref(unchecked bitcast(ptr(u8), p)) }
+## Copy into `buf` up to `cap` bytes of the process's argument strings, or of its environment, from byte
+## `pos` on: the strings in order, each with its NUL. The count copied, 0 past the end.
+vector_read := fn(environ : bool, pos : usize, buf : ptr(mut u8), cap : usize) -> usize when target.os == Os.macos {
+  mut v : usize = 0
+  if environ { v = word_at(unchecked c_environ()) } else { v = word_at(unchecked c_argv()) }
+  to := unchecked bitcast(usize, buf)
+  mut at : usize = 0
+  mut got : usize = 0
+  while word_at(v) != 0 {
+    mut p := word_at(v)
+    mut more := true
+    while more {
+      b := byte_at(p)
+      if at >= pos {
+        if got == cap { return got }
+        deref(unchecked bitcast(ptr(mut u8), to + got)) = b
+        got += 1
+      }
+      at += 1
+      p += 1
+      more = b != 0
+    }
+    v += 8
+  }
+  got
+}
+
+Image := enum { Args, Environ }
+## Open an image for `image_read`; `image_close` ends it.
+image_open := fn(which : Image) -> Result(io::File, io::IoError) when target.os == Os.linux {
+  match which {
+    Args => { io::open("/proc/self/cmdline", 0) }
+    Environ => { io::open("/proc/self/environ", 0) }
+  }
+}
+image_open := fn(which : Image) -> Result(io::File, io::IoError) when target.os == Os.macos {
+  match which {
+    Args => { Result(io::File, io::IoError).Ok(io::File(fd = 0)) }
+    Environ => { Result(io::File, io::IoError).Ok(io::File(fd = 1)) }
+  }
+}
+## Read up to `cap` bytes of the image from byte `pos` on, 0 at its end. `pos` is what the reads before
+## this one returned together: a `/proc` file keeps that offset itself.
+image_read := fn(f : io::File, pos : usize, buf : ptr(mut u8), cap : usize) -> Result(usize, io::IoError) when target.os == Os.linux {
+  io::file_read(f, buf, cap)
+}
+image_read := fn(f : io::File, pos : usize, buf : ptr(mut u8), cap : usize) -> Result(usize, io::IoError) when target.os == Os.macos {
+  Result(usize, io::IoError).Ok(vector_read(f.fd == 1, pos, buf, cap))
+}
+image_close := fn(f : io::File) when target.os == Os.linux { cc := io::file_close(f) }
+image_close := fn(f : io::File) when target.os == Os.macos {}
 
 ## Read the process's command-line into `buf` (up to `cap` bytes): the program
-## name then each argument, **NUL-separated** (Linux `/proc/self/cmdline`).
+## name then each argument, **NUL-separated**.
 ## Returns the byte count read (`0` if the source could not be opened/read).
 ## Reuses the `std::io` file surface (which NUL-terminates the path internally).
-cmdline_path := fn() -> str { return "/proc/self/cmdline" }
-environ_path := fn() -> str { return "/proc/self/environ" }
-
 pub read_cmdline := fn(buf : ptr(mut u8), cap : usize) -> usize {
-  path := cmdline_path()
-  of := io::open(path, 0)
+  of := image_open(Image.Args)
   mut got : usize = 0
   match of {
     Result::Ok(f) => {
-      r := io::file_read(f, buf, cap)
+      r := image_read(f, 0, buf, cap)
       match r {
         Result::Ok(n) => { got = n }
         Result::Err(e) => { got = 0 }
       }
-      cc := io::file_close(f)
+      image_close(f)
     }
     Result::Err(e) => { got = 0 }
   }
@@ -93,22 +176,21 @@ pub read_cmdline := fn(buf : ptr(mut u8), cap : usize) -> usize {
 }
 
 ## Read the process's environment into `buf` (up to `cap` bytes): each entry
-## `NAME=VALUE`, **NUL-separated** (Linux `/proc/self/environ`). Returns the
+## `NAME=VALUE`, **NUL-separated**. Returns the
 ## byte count read. This is deliberately **one bounded read**, the counterpart of
 ## `read_cmdline`: a caller that needs the complete image repeats reads until EOF
 ## (as the allocating `env` does).
 pub read_environ := fn(buf : ptr(mut u8), cap : usize) -> usize {
-  path := environ_path()
-  of := io::open(path, 0)
+  of := image_open(Image.Environ)
   mut got : usize = 0
   match of {
     Result::Ok(f) => {
-      r := io::file_read(f, buf, cap)
+      r := image_read(f, 0, buf, cap)
       match r {
         Result::Ok(n) => { got = n }
         Result::Err(e) => { got = 0 }
       }
-      cc := io::file_close(f)
+      image_close(f)
     }
     Result::Err(e) => { got = 0 }
   }
@@ -209,7 +291,7 @@ pub env_lookup := fn(base : ptr(u8), len : usize, name : str) -> Option(Slice(u8
 ## (the OS image is trusted UTF-8; a checked, validating construction is additive).
 
 ## `env(allocator, name) -> Option(str)` (Stdlib §7): the value of environment
-## variable `name`, or `None`. Copies the **complete** `/proc/self/environ` image
+## variable `name`, or `None`. Copies the **complete** environment image
 ## into the arena, scans for the matching `NAME=VALUE` entry (`env_lookup`), and
 ## returns its value bytes as a `str` view into the arena.
 ##
@@ -224,8 +306,7 @@ pub env := fn(a : ptr(mut Arena), name : str) -> Option(str) {
   ## the open file reports EOF. `read_environ` remains the explicit up-to-cap
   ## low-level helper; the allocating API owns the completeness guarantee.
   mut data := alloc::strbuf::strbuf(a, 65536)
-  path := environ_path()
-  of := io::open(path, 0)
+  of := image_open(Image.Environ)
   match of {
     Result::Ok(f) => {
       mut done : bool = false
@@ -238,7 +319,7 @@ pub env := fn(a : ptr(mut Arena), name : str) -> Option(str) {
         ## local, and re-declaring one name at two nesting levels with two different enum
         ## types currently miscompiles the later `match` (issue #406). Distinct names are
         ## the right code here regardless; the compiler defect is tracked separately.
-        rd := io::file_read(f, dst, chunk)
+        rd := image_read(f, data.len, dst, chunk)
         match rd {
           Result::Ok(nr) => {
             if nr == 0 {
@@ -248,13 +329,13 @@ pub env := fn(a : ptr(mut Arena), name : str) -> Option(str) {
             }
           }
           Result::Err(e) => {
-            cc := io::file_close(f)
+            image_close(f)
             alloc::strbuf::strbuf_free(data)
             assert(false)
           }
         }
       }
-      cc := io::file_close(f)
+      image_close(f)
     }
     Result::Err(e) => {
       alloc::strbuf::strbuf_free(data)
@@ -278,7 +359,7 @@ pub env := fn(a : ptr(mut Arena), name : str) -> Option(str) {
 }
 
 ## `args(allocator) -> [str]` (Stdlib §7): the command-line arguments — the program
-## name first, then each argument — as a `Slice(str)`. Copies `/proc/self/cmdline`
+## name first, then each argument — as a `Slice(str)`. Copies the command line
 ## into the arena, then builds a `str` **table** in the arena (one `{ptr, len}` per
 ## NUL-separated segment, each viewing into the copied bytes) and returns a slice
 ## over it. The strings and the table are region-backed: valid for the arena's
@@ -289,8 +370,7 @@ pub args := fn(a : ptr(mut Arena)) -> Slice(str) {
   ## the open file reports EOF. `read_cmdline` remains the explicit up-to-cap
   ## low-level helper; the allocating API owns the completeness guarantee.
   mut data := alloc::strbuf::strbuf(a, 65536)
-  path := cmdline_path()
-  of := io::open(path, 0)
+  of := image_open(Image.Args)
   match of {
     Result::Ok(f) => {
       mut done : bool = false
@@ -299,7 +379,7 @@ pub args := fn(a : ptr(mut Arena)) -> Slice(str) {
         alloc::strbuf::reserve(data, chunk).expect("args: allocator out of memory")
         base := unchecked bitcast(usize, alloc::strbuf::strbuf_base(data))
         dst := unchecked bitcast(ptr(mut u8), base + data.len)
-        r := io::file_read(f, dst, chunk)
+        r := image_read(f, data.len, dst, chunk)
         match r {
           Result::Ok(nr) => {
             if nr == 0 {
@@ -309,13 +389,13 @@ pub args := fn(a : ptr(mut Arena)) -> Slice(str) {
             }
           }
           Result::Err(e) => {
-            cc := io::file_close(f)
+            image_close(f)
             alloc::strbuf::strbuf_free(data)
             assert(false)
           }
         }
       }
-      cc := io::file_close(f)
+      image_close(f)
     }
     Result::Err(e) => {
       alloc::strbuf::strbuf_free(data)
