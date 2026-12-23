@@ -4206,6 +4206,7 @@ cli_help := fn(in out a : rt::Arena, fd : usize, status : usize) -> usize {
   ## environment switch (Codegen §3.1).
   kq := rt::push_str(b, "Developer commands:\n")
   kw := rt::push_str(b, "  wat | aarch64 | riscv64 <file.al>  emit that backend's output to stdout\n")
+  ky := rt::push_str(b, "  aarch64-ir <file.al>  emit aarch64 from the shared IR alone; a function it cannot emit is refused\n")
   k9 := rt::push_str(b, "  ir       report the shared IR builder's answer per function\n")
   ka := rt::push_str(b, "  x86-ir   emit x86_64 selecting from the shared IR each function it builds (the default; this verb spells it out)\n")
   kb := rt::push_str(b, "  x86-legacy  emit x86_64 with the legacy emitter alone, never selecting from the shared IR\n\n")
@@ -5760,6 +5761,18 @@ emit_dump_status := fn(nwrote : isize, want : usize) -> usize {
 ## no module defined: 138 LINK rows on aarch64/riscv64 and 70 ASSEMBLE rows on wasm (§2.2). 0 = not a
 ## twin package emit; otherwise 1 + the driver's twin code (0 wasm, 1 aarch64, 2 riscv64).
 mut CLI_TWIN_PKG : usize = 0
+## `alatyr aarch64-ir` (#2188): the `aarch64` verb with every function from the shared IR (mode 8 with this set).
+mut CLI_A64_IR : bool = false
+## Write an `aarch64-ir` program: nothing and status 1 when a function was refused (each is already a
+## located line on stderr), 70 when the verifier refused a built one (docs/ir.md §5).
+cli_a64_ir_status := fn(paths : str, in out a : rt::Arena, pkg : bool) -> usize {
+  mut isb := driver::compile_aarch64_ir(paths, a, pkg)
+  if ir::verify_failures() != 0 { return 70 }
+  if driver::a64_ir_refused() != 0 { return 1 }
+  islen := isb.len
+  iw := rt::sb_flush(isb, 1)
+  emit_dump_status(iw, islen)
+}
 
 ## `cmd` without its `i`-th NUL-terminated argument.
 cli_drop_arg := fn(in out a : rt::Arena, cmd : str, i : usize) -> str {
@@ -5844,6 +5857,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if a1 == "plan" { mode = 12; fi = 2 }
     if a1 == "wat" { mode = 7; fi = 2 }
     if a1 == "aarch64" { mode = 8; fi = 2 }
+    if a1 == "aarch64-ir" { mode = 8; fi = 2; CLI_A64_IR = true }
     if a1 == "riscv64" { mode = 9; fi = 2 }
     if a1 == "fmt" { mode = 10; fi = 2 }
     if a1 == "selftest-regalloc" { mode = 11; fi = 2 }
@@ -5924,6 +5938,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## surface exits nonzero having emitted NOTHING (the emitter is not even called).
     asbc := driver::check_file_emit(apath, a)
     if asbc != 0 { return asbc }
+    if CLI_A64_IR { return cli_a64_ir_status(apath, a, false) }
     mut asb := driver::compile_file_aarch64(apath, a)
     ## IR slice 1c: a built function the verifier refused is a located internal error, never emitted (docs/ir.md §5).
     if ir::verify_failures() != 0 { return 70 }
@@ -6523,6 +6538,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## let the twin emit it to stdout (the emit verbs' contract: a refused program writes nothing).
     tcrc := driver::check_files(paths, a, lim_ceiling)
     if tcrc != 0 { return tcrc }
+    if CLI_A64_IR { return cli_a64_ir_status(paths, a, true) }
     mut tsb := driver::compile_files_twin(paths, a, CLI_TWIN_PKG - 1)
     tsblen := tsb.len
     td := rt::sb_flush(tsb, 1)

@@ -1633,6 +1633,32 @@ check_twin_package_env() {
   fi
 }
 
+# #2188 — `aarch64-ir` emits a whole package from the shared IR alone. The package has two modules that each
+# declare a private `helper`; the `aarch64` verb's bare-name prune drops both modules, so its `main` traps.
+# The second leg is the refusal: a function the mode cannot emit is one located line on stderr, nothing on
+# stdout and exit 1, never a trap in the output.
+check_a64_ir_program() {
+  local pkg="$E2E_TEST/package/issue2188_two_helpers/package.al" d="$T/a64_ir" rc got
+  mkdir -p "$d"
+  [ -f "$pkg" ] || { echo "MISS a64_ir_program: no $pkg"; fail=1; return; }
+  "$CC" aarch64-ir "$pkg" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" != 0 ] || ! grep -qx 'steps__helper:' "$d/p.s" || ! grep -qx 'base__helper:' "$d/p.s"; then
+    echo "FAIL a64_ir_program: rc=$rc, due both modules' helper"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  elif command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    if aarch64-unknown-linux-gnu-as "$d/p.s" -o "$d/p.o" 2>/dev/null && aarch64-unknown-linux-gnu-ld "$d/p.o" -o "$d/p.elf" 2>/dev/null; then
+      _e2e_exec qemu-aarch64 "$d/p.elf" >/dev/null 2>&1; got=$?
+      if [ "$got" = 42 ]; then echo "ok   a64_ir_program: 42"; else echo "FAIL a64_ir_program: got $got want 42"; fail=1; fi
+    else echo "FAIL a64_ir_program: as/ld"; fail=1; fi
+  else echo "skip a64_ir_program: aarch64 toolchain absent"; fi
+  printf 'half := fn(x : f64) -> f64 { return x / 2.0 }\nmain := fn() -> usize {\n  if half(4.0) > 1.0 { return 42 }\n  return 1\n}\n' > "$d/refuse.al"
+  "$CC" aarch64-ir "$d/refuse.al" > "$d/r.s" 2> "$d/r.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/r.s" ] && grep -q '^alatyr: aarch64-ir: .*main cannot be emitted: .* at .*refuse\.al:[0-9]*:[0-9]*$' "$d/r.err"; then
+    echo "ok   a64_ir_program(refusal): located, nothing on stdout"
+  else
+    echo "FAIL a64_ir_program(refusal): rc=$rc, stdout $(wc -c < "$d/r.s") bytes"; sed 's/^/     /' "$d/r.err" | head -4; fail=1
+  fi
+}
+
 # `docs/ir.md` slice 0b — the twins fold a `comptime if build.<flag>` with x86's own function
 # (`lower::ctfold::closed_cond_fold`), so a flag the selected profile does not carry is refused alike on
 # every backend; before, the twins left the `comptime if` unfolded and trapped at run time.
@@ -14068,6 +14094,7 @@ check_sema_ct_records
 check_sema_spell_records
 check_twin_package
 check_twin_package_env
+check_a64_ir_program
 check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
