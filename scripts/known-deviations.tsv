@@ -1763,6 +1763,7 @@ wasm	test/package/ir38_deref_foreign_amb/package.al	run/134	#1797
 wasm	test/package/ir40_generic_cross_module/package.al	run/134	#41
 wasm	test/package/issue1673_root_const_vs_sibling/package.al	run/2	#1673
 wasm	test/package/issue1673_root_const_vs_sibling/src/main.al	run/2	#1673
+wasm	test/package/issue1700_same_named_struct/package.al	run/134	#1692
 wasm	test/package/issue1734_alias_callee_agg_result/src/main.al	run/134	#1741
 wasm	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/134	#1741
 wasm	test/package/issue1744_qualified_collision_ir/package.al	run/134	#41

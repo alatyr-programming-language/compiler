@@ -19792,46 +19792,127 @@ sema_out_arg_is_non_place := fn(e : ptr(Expr)) -> bool {
 }
 
 ## Issue #1700 — the primitive scalar name a type text starts with (`u32`, `usize`, `bool`), else empty.
-## The span may run past the type (`local_type_span` of a parameter continues to the next one).
-sema_prim_head := fn(src : ptr(u8), s : usize, n : usize) -> VSpan {
+## The span may run past the type (`local_type_span` of a parameter continues to the next one). A program's
+## own declaration of the name (`u16 := u64`) hides the primitive, so the name is not judged. The base
+## library declares `bool`, `f32` and `f64` itself, each as a brand of its bits.
+sema_prim_head := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> VSpan {
+  none := VSpan(s = 0, n = 0)
   mut e : usize = 0
   while e < n and sema_gref_ident_byte(src, s + e) { e += 1 }
-  if e == 0 or not sema_prim_name(src, s, e) { return VSpan(s = 0, n = 0) }
+  if e == 0 or not sema_prim_name(src, s, e) { return none }
+  w := str_at((src + s), e)
+  lib_brand := w == "bool" or w == "f32" or w == "f64"
+  cnt := rt::vec_len(deref(decls))
+  mut i := sni_first(decls, src, s, e)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, s, e) and not (lib_brand and sema_brand_is_decl(src, d.name_start, d.name_len)) { return none }
+    i = sni_next(decls, i)
+  }
   VSpan(s = s, n = e)
 }
-## Issue #1700 — the primitive type a place is DECLARED with, else empty: a local's or parameter's
-## annotation, a struct field's, or an array element's. A place whose type no annotation states
-## (`mut a := 0`), a global, and a pointee have none here.
-sema_place_prim := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> VSpan {
+## Issue #1700, Types §4.1 — the struct declaration the type text `[s, s+n)` certainly names, `None` when it
+## names no struct or when another declaration may be meant: two modules may each declare an `S`. A qualified
+## name is certain with one declaration of it in the module its head names; a bare one by
+## `sema_type_decl_certain`. A type parameter names none.
+sema_place_struct_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  mut h : usize = 0
+  while h < n and (sema_gref_ident_byte(src, s + h) or str_at((src + s + h), 1) == ":") { h += 1 }
+  if h == 0 { return Option(usize).None }
+  ti := lower_layout::targ_decl(decls, src, s, h)
+  if ti < 0 { return Option(usize).None }
+  mut di := usize(ti)
+  g := sema_gref_split(src, s, h)
+  if g.qual {
+    q := sema_type_decl_q(decls, src, s, h)
+    if q == 0 { return Option(usize).None }
+    di = q - 1
+  }
+  d := deref(decl_get(decls, di))
+  if d.kind != lower_layout::DECL_KIND_STRUCT { return Option(usize).None }
+  all := sema_named_count(decls, src, g.ns, g.nl)
+  same := streq(src, d.name_start, d.name_len, g.ns, g.nl)
+  if all == 1 and same { return Option(usize).Some(di) }
+  ## the declaration's own name standing for a type is a resolver's answer, not a spelling
+  if s == d.name_start { return Option(usize).None }
+  if not g.qual {
+    if (same or all == 1) and sema_type_decl_certain(decls, src, s, h, d) { return Option(usize).Some(di) }
+    return Option(usize).None
+  }
+  ## another module whose path ends like `d`'s (`x::a` beside `a`) may be the one the head means
+  mut ls : usize = 0
+  mut k : usize = 0
+  while k + 1 < d.mod_len {
+    if str_at((src + d.mod_start + k), 2) == "__" or str_at((src + d.mod_start + k), 2) == "::" { ls = k + 2 }
+    k += 1
+  }
+  cnt := rt::vec_len(deref(decls))
+  mut hits : usize = 0
+  mut i := sni_first(decls, src, g.ns, g.nl)
+  while i < cnt {
+    o := deref(decl_get(decls, i))
+    if streq(src, o.name_start, o.name_len, g.ns, g.nl) and sema_mod_head_matches(src, o.mod_start, o.mod_len, d.mod_start + ls, d.mod_len - ls) { hits += 1 }
+    i = sni_next(decls, i)
+  }
+  if hits == 1 { return Option(usize).Some(di) }
+  Option(usize).None
+}
+## Issue #1700 — the text of the type a place is declared with, else empty: the annotation of the one local
+## or parameter of its name, or the type its initializer spells (`mut s := a::S(n = 1)`), then the declared
+## type of each field and the element type of each fixed array on the path. A field of a generic struct whose
+## type names a parameter has none here, and neither has a pointee or a global.
+sema_place_type := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> VSpan {
   none := VSpan(s = 0, n = 0)
   match deref(e) {
     Expr::Var(vs, vn) => {
-      ## `local_in`'s set keeps a block's locals after the block ends (#1003): two bindings of the name
-      ## that disagree leave the place unjudged, and so does a module-level value of that name, which the
-      ## name means again after the block.
+      ## `local_in`'s set keeps a block's locals after the block ends (#1003): with two of one name, or a
+      ## module-level value of it, which one is meant is not known.
       if sema_named_count(decls, src, vs, vn) != 0 { return none }
-      mut r := none
+      mut at : usize = 0
+      mut seen : usize = 0
       for i in 0..nloc {
         l := lvec_at(locals, i)
         if streq(src, l.ns, l.nl, vs, vn) {
-          if ast::span_is_synthetic(l.ns) { return none }
-          ann := local_type_span(src, l.ns, l.nl)
-          h := sema_prim_head(src, ann.s, ann.n)
-          if h.n == 0 or (r.n != 0 and sema_prims_differ(src, r.s, r.n, h.s, h.n)) { return none }
-          r = h
+          seen += 1
+          at = l.ns
         }
       }
-      return r
+      if seen != 1 or ast::span_is_synthetic(at) { return none }
+      ann := local_type_span(src, at, vn)
+      if ann.n != 0 { return VSpan(s = ann.s, n = ann.n) }
+      sp : ir::TySpell = sema_sty_bind_spell_get(at)
+      if sema_spell_text(sp) and sp.ed == 0 and not ast::span_is_synthetic(sp.s) { return VSpan(s = sp.s, n = sp.n) }
+      return none
     }
     Expr::Field(base, fs, fl) => {
-      bs := s3a_struct_span(base, decls, upto, src, locals, nloc, a)
-      if bs.n == 0 { return none }
-      ft := sema_field_ann_span(decls, upto, src, bs.s, bs.n, fs, fl, a)
-      return sema_prim_head(src, ft.s, ft.n)
+      bt := sema_place_type(base, decls, src, locals, nloc)
+      sd : Option(usize) = sema_place_struct_decl(decls, src, bt.s, bt.n)
+      match sd {
+        Some(di) => {
+          d := deref(decl_get(decls, di))
+          mut f := d.fields_head
+          loop {
+            match f {
+              Some(fq) => {
+                fd := deref(fld_p(fq))
+                if streq(src, fd.ns, fd.nl, fs, fl) {
+                  if d.is_generic and sema_spell_mentions_param(d.params_head, src, fd.ts, fd.tl, true) { return none }
+                  return VSpan(s = fd.ts, n = fd.tl)
+                }
+                f = fd.next
+              }
+              None => { break }
+            }
+          }
+        }
+        None => {}
+      }
+      return none
     }
     Expr::Index(base, ix) => {
-      es := sema_index_elem_ann(e, decls, src, locals, nloc, a)
-      return sema_prim_head(src, es.s, es.n)
+      bt := sema_place_type(base, decls, src, locals, nloc)
+      br := sema_bracket_span(src, bt.s, bt.n)
+      return array_elem_span(src, br.s, br.n)
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
@@ -19840,14 +19921,40 @@ sema_place_prim := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
   }
   none
 }
+## Issue #1700 — the primitive type a place is DECLARED with, else empty: a local's or parameter's
+## annotation, a struct field's, or an array element's. A local whose type no annotation states
+## (`mut a := 0`), a global, and a pointee have none here.
+sema_place_prim := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> VSpan {
+  none := VSpan(s = 0, n = 0)
+  vs := expr_var_span(e)
+  if vs.n == 0 {
+    pt := sema_place_type(e, decls, src, locals, nloc)
+    return sema_prim_head(decls, src, pt.s, pt.n)
+  }
+  ## Two bindings of the name that disagree leave the place unjudged (#1003), and so does a module-level
+  ## value of that name, which the name means again after a block has ended.
+  if sema_named_count(decls, src, vs.s, vs.n) != 0 { return none }
+  mut r := none
+  for i in 0..nloc {
+    l := lvec_at(locals, i)
+    if streq(src, l.ns, l.nl, vs.s, vs.n) {
+      if ast::span_is_synthetic(l.ns) { return none }
+      ann := local_type_span(src, l.ns, l.nl)
+      h := sema_prim_head(decls, src, ann.s, ann.n)
+      if h.n == 0 or (r.n != 0 and sema_prims_differ(src, r.s, r.n, h.s, h.n)) { return none }
+      r = h
+    }
+  }
+  r
+}
 ## Issue #1700 / Functions §2.3 — "A **place argument** (for `out` / `in out`) MUST be a **mutable** place
 ## of the matching type". Widening (Types §4.3) yields a value, never a place, so two different primitive
 ## types do not match, whichever is the wider: the callee would write its own width through the caller's
 ## place. Judged only when both the parameter and the place are declared with a primitive type.
-sema_place_arg_prim_bad := fn(e : ptr(Expr), pm : Param, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> bool {
-  pt := sema_prim_head(src, pm.ts, pm.tl)
+sema_place_arg_prim_bad := fn(e : ptr(Expr), pm : Param, decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> bool {
+  pt := sema_prim_head(decls, src, pm.ts, pm.tl)
   if pt.n == 0 { return false }
-  at := sema_place_prim(e, decls, upto, src, locals, nloc, a)
+  at := sema_place_prim(e, decls, src, locals, nloc)
   at.n != 0 and sema_prims_differ(src, pt.s, pt.n, at.s, at.n)
 }
 
@@ -19898,7 +20005,7 @@ sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize,
                 Some(spo) => { return immutable_err(spo) }
                 None => {}
               }
-              if param_by_place(pm) and sema_place_arg_prim_bad(ca.e, pm, decls, upto, src, locals, nloc, a) {
+              if param_by_place(pm) and sema_place_arg_prim_bad(ca.e, pm, decls, src, locals, nloc) {
                 ## `s_of` has no offset for an index or a field place: the place's root variable does.
                 rv := sema_place_root_var(ca.e)
                 if rv.n != 0 { return mismatch_err(rv.s, 0) }
