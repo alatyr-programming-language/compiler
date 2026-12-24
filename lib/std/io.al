@@ -85,7 +85,7 @@ ECONNREFUSED : i32 = 61 when target.os == Os.macos
 ## Write a byte slice to a file descriptor; returns the raw result of
 ## `os_write` (the byte count written, or a negative `-errno`). The slice's pointer/length go
 ## straight to it, so no copy occurs (I1/I2).
-pub write_fd := fn(fd : usize, buf : [u8]) -> isize {
+pub write_fd := fn(fd : usize, buf : Slice(u8)) -> isize {
   os_write(fd, buf.ptr, buf.len)
 }
 
@@ -164,7 +164,7 @@ io_result := fn(r : isize) -> Result(usize, IoError) {
 ## Write a byte slice to `fd`, returning `Ok(bytes_written)` or the mapped
 ## `IoError` — the fallible counterpart of `write_fd` (which returns the raw
 ## result). The slice goes straight to the syscall (no copy, I1/I2).
-pub write := fn(fd : usize, buf : [u8]) -> Result(usize, IoError) {
+pub write := fn(fd : usize, buf : Slice(u8)) -> Result(usize, IoError) {
   r := os_write(fd, buf.ptr, buf.len)
   io_result(r)
 }
@@ -235,7 +235,7 @@ pub file_read := fn(f : File, buf : ptr(mut u8), len : usize) -> Result(usize, I
 }
 
 ## Write a byte slice to the open file; `Ok(bytes_written)` or the mapped error.
-pub file_write := fn(f : File, buf : [u8]) -> Result(usize, IoError) {
+pub file_write := fn(f : File, buf : Slice(u8)) -> Result(usize, IoError) {
   fd := usize(bitcast(u32, f.fd))
   r := os_write(fd, buf.ptr, buf.len)
   io_result(r)
@@ -263,7 +263,7 @@ pub file_close := fn(f : File) -> Result(usize, IoError) {
 ## GAS on disk for the assembler (the toolchain-drive loop). One `write(2)`
 ## (partial-write looping is additive; a freshly created file accepts the buffer in
 ## one call for the sizes here).
-pub write_file := fn(path : str, buf : [u8]) -> Result(usize, IoError) {
+pub write_file := fn(path : str, buf : Slice(u8)) -> Result(usize, IoError) {
   f := open(path, OPEN_REWRITE)?
   wr := file_write(f, buf)
   mut n : usize = 0
