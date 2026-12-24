@@ -1595,12 +1595,20 @@ is declared under a type parameter's name, because the spelling may then be anot
 4's rule for a signature takes a generic struct too, and one made of one-word scalars (`Handle(T)`) is
 returned as its words. A body that names a type parameter alone, as a value or as a callee, stays refused.
 
+**Slice 8 (pointers, and `verify.checked`).** A pointer is one word whatever it points at, so an instance
+returns and takes `ptr(mut T)`, bound at the pointee the instance reads, and a `bitcast` target is read the
+same way. A local whose initializer is a `bitcast` to a pointer type has that type. `comptime if
+verify.checked` keeps the branch of the builder's own mode (Comptime §7.5, CT-11). That is the lexical
+mode, because the unchecked instance of a function that reads it is never asked of the builder. A `@convert`
+function that reads it stays refused: a call inside `unchecked` needs its unchecked instance (#364), and the
+twins, which have one copy, would answer such a call from the checked one.
+
 The remaining instances follow by measured share: `str` as an argument, a body that names a type parameter alone,
 and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
-instances to the IR: slice 1 owes none, since the self-build's one scalar instance, `parser__node_ptr__u8`,
-takes an `rt::Arena` and returns `ptr(mut T)` and stays refused (`CInstSig`); the frozen seed and Stage1
-emit byte-identical GAS.
+instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
+takes an `rt::Arena` and returns `ptr(mut T)`, and only slice 8 builds that. Since then every instance the
+self-build emits comes from the IR.
 
 ### 7.3 Why slice 1 is small in rows and still first
 

@@ -6991,6 +6991,27 @@ ir_try_agg_payload_mismatch_test() {
 
 ## The programs below are held here and not in test/: the legacy x86_64 emitter answers them wrongly or
 ## refuses them, and scripts/ir_diff.sh compares every program of test/ on both emitters.
+deref_store_branch_held_test() {
+  local d="$T/deref_store_branch_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL deref_store_branch_held_test: scratch"; fail=1; return; }
+  cat > "$d/deref_store_branch.al" <<'EOF'
+Rec := struct { a : u64, b : u64 }
+pick := fn(c : bool) -> u64 {
+  mut r := Rec(a = 7, b = 7)
+  p := unchecked bitcast(ptr(mut Rec), ptr(mut r))
+  deref(p) = if c { Rec(a = 30, b = 12) } else { Rec(a = 1, b = 2) }
+  return deref(p).a + deref(p).b
+}
+main := fn() -> u64 {
+  if pick(false) != 3 { return 1 }
+  return pick(true)
+}
+EOF
+  local E2E_TEST="$d"
+  run deref_store_branch 42
+  legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
+}
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -8039,6 +8060,9 @@ check_reject reject_global_struct_call_init_nonlit_assign
 emit_reject_has wat reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has aarch64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
+## WHOLE-STRUCT store through a pointer from an `if` (`deref(p) = if … { Rec(…) } …`): the shared IR stores
+## the whole value of the branch taken. The legacy emitter would drop words, so it still refuses.
+deref_store_branch_held_test
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
@@ -11195,6 +11219,11 @@ check_ir_took ir_inst_type_app taken refused flipped main slot_of__u32 slot_of__
 ## A `Slice(u32)` keeps to the legacy emitter on both sides of a call of an instance: its elements are four
 ## bytes apart on one path and a word on the other, and an IR-built `main` here answered 2.
 run slice_generic_u32_write 42
+## #1994 slice 8: instances over `ptr(mut T)`, a `bitcast` to it, and a body that reads `verify.checked`.
+run ir_inst_ptr_app 42
+check_ir_took ir_inst_ptr_app in_arena main put__i64 second__i64 take__i64
+run ir_verify_checked 42
+check_ir_took ir_verify_checked guarded open_coded early main
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

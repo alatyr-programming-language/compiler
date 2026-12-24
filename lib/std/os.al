@@ -336,7 +336,7 @@ pub args := fn(a : ptr(mut Arena)) -> Slice(str) {
     Result::Err(e) => { panic("args: allocator out of memory") }
   }
   ta := deref(a)
-  tbase := get(u8, ta, Handle(u8)(idx = tidx))
+  tbase := base::alloc::get(u8, ta, Handle(u8)(idx = tidx))
   tbase_int := unchecked bitcast(usize, tbase)
   mut i : usize = 0
   while i < count {

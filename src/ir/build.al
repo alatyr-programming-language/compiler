@@ -1526,7 +1526,9 @@ ib_bx_value_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b
 ## outside an `unchecked` grant, and a target the builder gives no kernel type stay refused, located at
 ## the `bitcast`.
 ib_bx_bitcast := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), ts : usize, tl : usize) -> Option(VRegId) {
-  to : Option(IbKS) = ib_name_ks(ib_b_src(bp), ts, tl)
+  tsp : Option(IbSpan) = ib_sp(bp, a, ts, tl)
+  mut to : Option(IbKS) = Option(IbKS).None
+  match tsp { Some(t) => { to = ib_name_ks(ib_b_src(bp), t.s, t.n) }; None => {} }
   match to { Some(tk) => {}; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
   xv := ib_bx(bp, a, inner)?
   k := ib_ty(bp, e)?
@@ -3449,7 +3451,10 @@ ib_deref_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) 
       }
     }
     Expr::Unchecked(inner) => { return ib_deref_pointee(bp, a, inner) }
-    Expr::Bitcast(inner, ts, tl) => { return ib_pointee(bp, ts, tl) }
+    Expr::Bitcast(inner, ts, tl) => {
+      tsp : Option(IbSpan) = ib_sp(bp, a, ts, tl)
+      match tsp { Some(t) => { return ib_pointee(bp, t.s, t.n) }; None => {} }
+    }
     Expr::Field(b, fs, fl) => {
       ## A struct local's or parameter's pointer field: the field's declared type in the struct definition
       ## names the pointee (`ib_field_decl_type_span`). Handles `sb.data + i` where `sb : StrBuf` and
@@ -5215,7 +5220,6 @@ ib_agg_bound := fn(bp : ptr(mut IbB), in out a : rt::Arena, sd : usize, ts : usi
   match so { Some(st) => { return so }; None => {} }
   ib_enum_bound(bp, a, sd, ts, tn)
 }
-## The aggregate type a declared type name `[s, s+n)` denotes: a struct, else an enum.
 ## #1994: the type spelling `[s, s+n)` of the body being built, as the instance reads it: with every type
 ## parameter it names replaced by its written argument (`ib_syn_spelling`), each spelling written once per
 ## instance. A plain function's spelling, and one that names no type parameter, is itself. `None`: an
@@ -5244,6 +5248,7 @@ ib_sp := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Op
   k3 := wb_push(bv.syn, a, w.n)
   Option(IbSpan).Some(w)
 }
+## The aggregate type a declared type name `[s, s+n)` denotes: a struct, else an enum.
 ib_agg_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbSt) {
   so : Option(IbSt) = ib_struct_named(bp, a, s, n)
   match so { Some(st) => { return so }; None => {} }
@@ -9627,7 +9632,8 @@ ib_scan_stmt := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
     Stmt::Match(scr, arms, nx) => { ib_scan_expr(bp, a, scr); ib_scan_arms(bp, a, arms) }
     Stmt::IndexFieldAssign(fb, fix, ffs, ffl, fv, nx) => { ib_scan_expr(bp, a, fb); ib_scan_expr(bp, a, fix); ib_scan_expr(bp, a, fv) }
     ## Constructs the builder refuses before it reaches anything inside them (see the band comment).
-    Stmt::Continue | Stmt::CompIf | Stmt::CompFor
+    Stmt::CompIf(c, th, el, nx) => { if ib_is_verify_checked(ib_b_src(bp), c) { ib_scan_stmts(bp, a, th); ib_scan_stmts(bp, a, el) } }
+    Stmt::Continue | Stmt::CompFor
       | Stmt::CompMatch | Stmt::CompForRange | Stmt::AllocWith => {}
   }
 }
@@ -10441,8 +10447,35 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
       ## #1705: `xs[i].f = v` of an aggregate-element array local; any other base stays outside.
       if not ib_bs_agarr_field_assign(bp, a, h, fb, fix, ffs, ffl, fv) { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
     }
-    Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
+    Stmt::CompIf(c, th, el, nx) => {
+      if ib_is_verify_checked(ib_b_src(bp), c) and not ib_in_convert(bp) {
+        if ib_b_unch(bp) { ib_bs_block(bp, a, el) } else { ib_bs_block(bp, a, th) }
+      } else { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
+    }
+    Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
       | Stmt::AllocWith => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
+  }
+}
+## Whether the function being built is a `@convert` one. Its UNCHECKED instance has callers
+## (`ib_call_brand_convert`), and a target with only one copy of the function would give them the checked
+## answer, so a conversion that reads `verify.checked` stays with its target's own emission (#364).
+ib_in_convert := fn(bp : ptr(mut IbB)) -> bool {
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), ib_b_di(bp)))
+  lower::fn_is_convert(ib_b_src(bp), d.name_start, d.name_len)
+}
+## Whether `e` is the comptime fact `verify.checked` (Comptime §7.5, CT-11). In a body it reads the lexical
+## mode, which is the builder's own (`ib_b_unch`); the UNCHECKED instance of a function that reads it is
+## never asked of the builder (`x86_isel_try` leaves it to `emit_fn`).
+ib_is_verify_checked := fn(src : ptr(u8), e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Field(b, fs, fl) => {
+      vn := lower_ctx::var_name_span(b)
+      vn.n != 0 and str_at((src + vn.s), vn.n) == "verify" and str_at((src + fs), fl) == "checked"
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
   }
 }
 ## `continue [name]`: restart the target loop (a range `for` leaves its body block, so its step runs).
@@ -10489,6 +10522,19 @@ ib_bs_if_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : 
   }
 }
 
+## The pointer type the initializer `e` writes itself: a `bitcast` to one, bare or under `unchecked`.
+ib_init_ptr_span := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbSpan) {
+  match deref(e) {
+    Expr::Unchecked(inner) => { return ib_init_ptr_span(bp, a, inner) }
+    Expr::Bitcast(inner, ts, tl) => {
+      if ib_spells_ptr(ib_b_src(bp), ts, tl) { return ib_sp(bp, a, ts, tl) }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+  }
+  Option(IbSpan).None
+}
 ## `x := e` / `x : T = e` binds a new vreg at the binding's type (sema's record of the declaration);
 ## `x = e` assigns the innermost binding of `x`.
 ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, v : ptr(Expr)) {
@@ -10515,7 +10561,11 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
           return
         }
         lts := ast::local_type_span(src, ns, nl)
-        if lts.n == 0 { ib_bind_recorded(bp, a, ns, nl, nv) } else { ib_bind_typed(bp, a, ns, nl, nv, lts.s, lts.n) }
+        ## `p := bitcast(ptr(mut T), x)`: the pointer type the initializer writes is the local's.
+        if lts.n == 0 {
+          bco : Option(IbSpan) = ib_init_ptr_span(bp, a, v)
+          match bco { Some(bc) => { ib_bind_typed(bp, a, ns, nl, nv, bc.s, bc.n) }; None => { ib_bind_recorded(bp, a, ns, nl, nv) } }
+        } else { ib_bind_typed(bp, a, ns, nl, nv, lts.s, lts.n) }
       }
       None => {}
     }
@@ -11192,7 +11242,11 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
       Some(rt0) => { rk = rt0.k; has_ret = true }
       None => {
         rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
-        match rao {
+        ## A pointer is one word whatever it points at (`ib_gen_ks` answers the caller the same).
+        if ib_spells_ptr(src, d.ret_ts, d.ret_tl) {
+          has_ret = true
+          rk = IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)
+        } else { match rao {
           Some(ra) => {
             rr : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, sig_fc)
             match rr { ArWords(w) => { rwords = w }; ArNo(c) => { return BuildOut.Refused } }
@@ -11201,7 +11255,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
             rk = IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)
           }
           None => { return BuildOut.Refused }
-        }
+        } }
       }
     }
   }
@@ -11239,12 +11293,18 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
                 pp = pm.next
                 continue
               }
+              ## A pointer is bound at the pointee the instance reads (`ib_sp`), so `deref` finds it.
+              mut bs := IbSpan(s = pt.s, n = pt.n)
+              if ib_spells_ptr(src, pm.ts, pm.tl) {
+                psp : Option(IbSpan) = ib_sp(bp, a, pm.ts, pm.tl)
+                match psp { Some(ps0) => { bs = ps0 }; None => { return BuildOut.Refused } }
+              }
               pv := new_param(f, a, pt.k.ty, pt.k.sg)
               if ib_is_taken(bp, pm.ns, pm.nl) {
                 if not ib_ks_word(pt.k) { why.c = Construct.EAddrOf; return BuildOut.Refused }
                 ib_mem_local(bp, a, pm.ns, pm.nl, pm.ns, pv)
               } else {
-                ib_bind_typed(bp, a, pm.ns, pm.nl, pv, pt.s, pt.n)
+                ib_bind_typed(bp, a, pm.ns, pm.nl, pv, bs.s, bs.n)
               }
             }
             None => {
@@ -11285,6 +11345,11 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
     }
   }
   ib_build_body(bp, a, p, f, d, has_ret, why)
+}
+## Whether the type spelling `[s, s+n)` is a pointer's.
+ib_spells_ptr := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  bn := lower_layout::base_type_name(src, s, n)
+  bn.n == 3 and str_at((src + bn.s), 3) == "ptr"
 }
 ## Whether the written type argument `[s, s+n)` is one the builder takes: a kernel scalar or a pointer by
 ## its built-in name, not a float (slice 1), or the name of a struct or enum (slice 3, `ib_targ_agg`).
@@ -11564,7 +11629,8 @@ ib_inst_spells_stmt := fn(src : ptr(u8), g : IbGenSub, h : ptr(mut Stmt)) -> boo
     Stmt::IndexAssign(ib, ix, iv, nx) => { ib_inst_spells(src, g, ib) or ib_inst_spells(src, g, ix) or ib_inst_spells(src, g, iv) }
     Stmt::Match(scr, arms, nx) => { ib_inst_spells(src, g, scr) or ib_inst_spells_arms(src, g, arms) }
     Stmt::IndexFieldAssign(fb, fix, ffs, ffl, fv, nx) => { ib_inst_spells(src, g, fb) or ib_inst_spells(src, g, fix) or ib_inst_spells(src, g, fv) }
-    Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange | Stmt::AllocWith => { true }
+    Stmt::CompIf(c, th, el, nx) => { not ib_is_verify_checked(src, c) or ib_inst_spells_stmts(src, g, th) or ib_inst_spells_stmts(src, g, el) }
+    Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange | Stmt::AllocWith => { true }
   }
 }
 ib_inst_spells_arms := fn(src : ptr(u8), g : IbGenSub, arms : Option(ptr(mut Arm))) -> bool {
@@ -11602,7 +11668,7 @@ ib_inst_spells := fn(src : ptr(u8), g : IbGenSub, e : ptr(Expr)) -> bool {
     Expr::Call(cs, cl, na, ah) => { ib_names_tparam(src, g, cs, cl) or ib_inst_spells_args(src, g, ah) }
     Expr::StructLit(ss, sl, nf, fh) => { ib_inst_spells_args(src, g, fh) }
     Expr::EnumLit(es, el, vs, vl, np, ph) => { ib_inst_spells_args(src, g, ph) }
-    Expr::Bitcast(inner, ts, tl) => { ib_names_tparam(src, g, ts, tl) or ib_inst_spells(src, g, inner) }
+    Expr::Bitcast(inner, ts, tl) => { ib_inst_spells(src, g, inner) }
     Expr::FnRef(fs, fl, fx) => { ib_names_tparam(src, g, fs, fl) }
     Expr::Bin(op, l, r) => { ib_inst_spells(src, g, l) or ib_inst_spells(src, g, r) }
     Expr::If(c, th, el) => { ib_inst_spells(src, g, c) or ib_inst_spells_opt(src, g, th) or ib_inst_spells_opt(src, g, el) }
