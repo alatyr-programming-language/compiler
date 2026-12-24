@@ -7306,6 +7306,46 @@ EOF
   ir_cross ir_ptr_narrow_store 42 local elem field
 }
 
+ir_range_slice_above_held_test() {
+  local d="$T/ir_range_slice_above_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_range_slice_above_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_range_slice_above.al" <<'EOF'
+## #2359 (Stdlib appendix §3.5): a range slice of a view above the length traps.
+cut := fn(v : Slice(u64), lo : usize, hi : usize) -> u64 {
+  w := v[lo..hi]
+  u64(w.len)
+}
+main := fn() -> u64 {
+  a : [u64; 4] = [1, 2, 3, 4]
+  cut(a[0..4], 1, 5)
+}
+## expect: trap
+EOF
+  local E2E_TEST="$d"
+  run_x86_trap ir_range_slice_above 132
+}
+
+ir_range_slice_crossed_held_test() {
+  local d="$T/ir_range_slice_crossed_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_range_slice_crossed_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_range_slice_crossed.al" <<'EOF'
+## #2359 (Stdlib appendix §3.5): a range slice of a view with the bounds crossed traps.
+cut := fn(v : Slice(u64), lo : usize, hi : usize) -> u64 {
+  w := v[lo..hi]
+  u64(w.len)
+}
+main := fn() -> u64 {
+  a : [u64; 4] = [1, 2, 3, 4]
+  cut(a[0..4], 3, 2)
+}
+## expect: trap
+EOF
+  local E2E_TEST="$d"
+  run_x86_trap ir_range_slice_crossed 132
+}
+
 issue2315_expect_struct_held_test() {
   local d="$T/issue2315_expect_struct_held_test"
   rm -rf "$d"
@@ -11515,6 +11555,10 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
+## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
+## legacy x86_64 emitter checks neither.
+ir_range_slice_above_held_test
+ir_range_slice_crossed_held_test
 ## #2315: `expect`, `unwrap` and `unwrap_or` at a struct result; an `Err` still ends the program.
 issue2315_expect_struct_held_test
 run issue2315_expect_panic 1

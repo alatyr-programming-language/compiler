@@ -8300,7 +8300,7 @@ ib_view_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ls : u
 ## A range is built over a whole fixed array local — annotated, or unannotated with a spelled element
 ## (`BdArrI`) — of any kernel-scalar element, at that element's own stride (Types §6.4), with LITERAL
 ## bounds `0 <= lo <= hi <= N`: proved in range, so no sub-slice check is owed (Stdlib appendix §3.5:
-## sub-slicing is bounds-checked; a runtime bound is refused, not built unchecked).
+## sub-slicing is bounds-checked). Any other bound, and a range of a view local, is checked (`ib_sub_view`).
 ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
   if ib_b_failed(bp) { return Option(IbVObj).None }
   mut got : Option(IbVObj) = Option(IbVObj).None
@@ -8726,10 +8726,56 @@ ib_bin_is_eqne := fn(b : AstBin) -> bool {
   }
 }
 
+## The view `{base + lo * stride, hi - lo}` of the run of `n` elements at `base` (#2359). Its bounds are values of
+## the run's index type, evaluated in order; outside `unchecked`, `hi > n` and `lo > hi` trap (Stdlib
+## appendix §3.5), located at `e`.
+ib_sub_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), base : VRegId, n : VRegId, lo : ptr(Expr), hi : ptr(Expr), el : IbVEl) -> Option(IbVObj) {
+  lv : VRegId = ib_bound_value(bp, a, lo)?
+  hv : VRegId = ib_bound_value(bp, a, hi)?
+  if not ib_b_unch(bp) {
+    ib_trap_gt(bp, a, e, hv, n)
+    ib_trap_gt(bp, a, e, lv, hv)
+  }
+  fr := ib_new_obj(bp, a, ib_view_st())
+  pv := ib_gep(bp, a, base, lv, el.stride)
+  ib_store_field(bp, a, fr, ib_view_ptr_fld(), pv)
+  olv := o_vreg(lv)
+  dv := ib_proven(bp, a, Op.OpSub, ib_ks_i64(Sgn.SgU), hv, olv)
+  ib_store_field(bp, a, fr, ib_view_len_fld(), dv)
+  Option(IbVObj).Some(ib_vobj(fr, true, el))
+}
+## A slice bound as a `u64`.
+ib_bound_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, x : ptr(Expr)) -> Option(VRegId) {
+  ix : IbIx = ib_index(bp, a, x)
+  match ix {
+    IxLit(i) => { Option(VRegId).Some(ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(i))) }
+    IxVal(v) => { Option(VRegId).Some(v) }
+    IxRefused => { Option(VRegId).None }
+  }
+}
+## Trap `bounds` at `e` when the `u64` `x` is above `y`.
+ib_trap_gt := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), x : VRegId, y : VRegId) {
+  f := ib_b_f(bp)
+  c := ib_fresh(bp, a, ib_bool_ks())
+  ox := o_vreg(x)
+  oy := o_vreg(y)
+  i1 := e_cmp(f, a, Cc.CcGt, Sgn.SgU, Kty.KI64, c, ox, oy)
+  i2 := e_trap_if(f, a, c, TrapKind.TkBounds, ib_span_of(bp, e), true)
+}
+## `v[lo..hi]` over the view local `v` names (#2359). Not over a `str`, whose bounds must lie on code-point
+## boundaries (Stdlib appendix §3.6).
+ib_view_of_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), w : IbView, lo : ptr(Expr), hi : ptr(Expr)) -> Option(IbVObj) {
+  if w.utf8 { return Option(IbVObj).None }
+  base := ib_load_field(bp, a, w.fr, ib_view_ptr_fld())
+  n := ib_load_field(bp, a, w.fr, ib_view_len_fld())
+  ib_sub_view(bp, a, e, base, n, lo, hi, IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = false))
+}
 ## `xs[lo..hi]` over a whole array local, into a fresh view object (see `ib_view_value`).
 ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), sb : ptr(Expr), lo : ptr(Expr), hi : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
   ## Only a whole array local: a field's run lives in a struct `lower_layout` lays out.
   if lower_layout::ex_var_nl(sb) == 0 { return Option(IbVObj).None }
+  vwo : Option(IbView) = ib_view_place(bp, a, sb)
+  match vwo { Some(vwb) => { return ib_view_of_view(bp, a, e, vwb, lo, hi) }; None => {} }
   apo : Option(IbArrAt) = ib_arr_place(bp, a, sb)
   match apo {
     Some(ap) => {
@@ -8738,14 +8784,15 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), sb :
       if not opndk_is_frame(ap.bk) { return Option(IbVObj).None }
       lov : Option(i64) = ib_num_value(lo)
       hiv : Option(i64) = ib_num_value(hi)
+      mut lits := false
       mut inr := false
       mut l : i64 = 0
       mut u : i64 = 0
       match lov {
-        Some(lx) => { match hiv { Some(hy) => { l = lx; u = hy; inr = lx >= 0 and hy >= lx and usize(hy) <= ap.n }; None => {} } }
+        Some(lx) => { match hiv { Some(hy) => { lits = true; l = lx; u = hy; inr = lx >= 0 and hy >= lx and usize(hy) <= ap.n }; None => {} } }
         None => {}
       }
-      if not inr { return Option(IbVObj).None }
+      if lits and not inr { return Option(IbVObj).None }
       ## The element type: the position's when it gives one (checked against the array's below), else
       ## the array local's own.
       mut elo : Option(IbVEl) = want
@@ -8759,6 +8806,12 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), sb :
       match elo {
         Some(vw) => {
           if not kty_eq(vw.ty, ap.ty) or not sgn_eq(vw.sg, ap.sg) or vw.stride != ap.stride { ib_refuse_expr(bp, e, NyWhy.NwDisagree); return Option(IbVObj).None }
+          if not lits {
+            rb := ib_addr_obj(bp, a, FrameId(usize(ap.bv)))
+            rp := ib_ptr_plus(bp, a, rb, usize(ap.off))
+            nv := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(ap.n))
+            return ib_sub_view(bp, a, e, VRegId(usize(rp.v)), nv, lo, hi, vw)
+          }
           ## Decided: only now is the view's frame object allocated.
           fr := ib_new_obj(bp, a, ib_view_st())
           base := ib_addr_obj(bp, a, FrameId(usize(ap.bv)))
