@@ -3627,8 +3627,13 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       ito : Option(IbSt) = ib_agg_type_of(bp, a, it)
       match ito { Some(st) => { return ito }; None => { return ib_agg_type_of(bp, a, ix) } }
     }
+    ## `x?` — the success payload of its operand's type.
+    Expr::Try(ti) => {
+      tpo : Option(IbSub) = ib_try_payload_sub(bp, a, ti)
+      match tpo { Some(tp) => { return ib_agg_named(bp, a, tp.s, tp.n) }; None => {} }
+    }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
-      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   Option(IbSt).None
@@ -4145,8 +4150,9 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
         None => { return Option(IbObj).None }
       }
     }
+    Expr::Try(ti) => { return ib_agg_try(bp, a, e, ti, st) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
-      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallAggPos)
@@ -6475,8 +6481,8 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
           | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
       }
     }
-    Expr::Call(cs, cl, na, ah) => {
-      ## Slice 3d: `mk(…).f` — the call's aggregate result in a fresh frame object, read in place.
+    Expr::Call | Expr::Try => {
+      ## Slice 3d: `mk(…).f`, `mk(…)?.f` — the aggregate result in a fresh frame object, read in place.
       sto : Option(IbSt) = ib_agg_type_of(bp, a, b)
       match sto {
         Some(st) => {
@@ -6515,7 +6521,7 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
     ## is evaluated (and checked) here, once.
     Expr::Index(gb, gix) => { return ib_agarr_index_place(bp, a, b, gb, gix) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   Option(IbPlace).None

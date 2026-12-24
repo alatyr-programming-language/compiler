@@ -7158,6 +7158,81 @@ EOF
   run_x86_trap ir_view_of_str_oob 132
 }
 
+ir_try_field_held_test() {
+  local d="$T/ir_try_field_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_try_field_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_try_field.al" <<'EOF'
+## #1863 shape (d): a field read off `f(…)?` (Errors §2, Types §6). The shared IR refused the function as
+## `expr Field`; the legacy x86_64 emitter then read `mk(x)?.p.y` as another field. The success payload is a
+## struct in a frame object of its own, and its field is read there; an error leaves before the read.
+P := struct { x : u64, y : u64 }
+S := struct { a : u64, p : P }
+E := enum { Bad }
+mk := fn(x : u64) -> Result(S, E) {
+  if x == 0 { return Result(S, E).Err(E.Bad) }
+  Result(S, E).Ok(S(a = x, p = P(x = x + 1, y = x + 2)))
+}
+mo := fn(x : u64) -> Option(P) {
+  if x == 0 { return Option(P).None }
+  Option(P).Some(P(x = x, y = x * 2))
+}
+first := fn(x : u64) -> Result(u64, E) {
+  n := mk(x)?.a
+  Result(u64, E).Ok(n)
+}
+inner := fn(x : u64) -> Result(u64, E) {
+  n := mk(x)?.p.y
+  Result(u64, E).Ok(n)
+}
+opt := fn(x : u64) -> Option(u64) {
+  Option(u64).Some(mo(x)?.y + mo(x + 1)?.x)
+}
+code := fn(r : Result(u64, E)) -> u64 {
+  match r { Ok(v) => { v }; Err(e) => { 100 } }
+}
+ocode := fn(r : Option(u64)) -> u64 {
+  match r { Some(v) => { v }; None => { 100 } }
+}
+main := fn() -> u64 {
+  if code(first(7)) != 7 { return 1 }
+  if code(first(0)) != 100 { return 2 }
+  if code(inner(7)) != 9 { return 3 }
+  if code(inner(0)) != 100 { return 4 }
+  if ocode(opt(5)) != 16 { return 5 }
+  if ocode(opt(0)) != 100 { return 6 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_try_field 42
+  check_ir_took ir_try_field first inner opt main
+}
+
+try_multiword_value_held_test() {
+  local d="$T/try_multiword_value_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL try_multiword_value_held_test: scratch"; fail=1; return; }
+  cat > "$d/try_multiword_value.al" <<'EOF'
+## Issue #752: the value of `?` over a multi-word success payload where a by-value struct argument is due.
+## The shared IR takes the payload into an object of its own and passes that (#1863). The legacy x86_64
+## emitter can pass one word only, so it refuses the program.
+T := struct { k : u64, a : u64, b : u64 }
+f := fn(n : u64) -> Result(T, u64) { Result(T, u64).Ok(T(k = n, a = 20, b = 22)) }
+use := fn(t : T) -> u64 { t.a + t.b }
+g := fn() -> Result(u64, u64) { Result(u64, u64).Ok(use(f(1)?)) }
+main := fn() -> u64 {
+  match g() { Result::Ok(v) => { return v } Result::Err(e) => { return 1 } }
+  0
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run try_multiword_value 42
+  legacy_reject_has try_multiword_value "multi-word Ok payload"
+}
+
 issue2315_expect_struct_held_test() {
   local d="$T/issue2315_expect_struct_held_test"
   rm -rf "$d"
@@ -9318,7 +9393,6 @@ check_accept issue857_applied_ok
 run issue857_applied_ok 42
 # Issue #752 — `x := <call>?` over a multi-word Ok payload binds every payload word (x86_64 returned 0).
 run issue752_try_multiword_payload 42
-build_reject_has reject_try_multiword_value "multi-word Ok payload"
 # Issue #771 — a `match` directly on a call returning `Result(S, E)` with a 3+-word struct payload. The
 # match scratch held two words and the rest were stored over the neighbouring locals (the first row ran
 # to 1 on the parent, a silent wrong value) or, with too few locals below it, the build aborted (the
@@ -11371,6 +11445,9 @@ ir_view_of_str_oob_held_test
 ## #2315: `expect`, `unwrap` and `unwrap_or` at a struct result; an `Err` still ends the program.
 issue2315_expect_struct_held_test
 run issue2315_expect_panic 1
+## #1863 shape (d): a field of the success payload of `f(…)?`.
+ir_try_field_held_test
+try_multiword_value_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
