@@ -4509,7 +4509,7 @@ pub intrinsic_spelling := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
   nm == "shl" or nm == "shr" or nm == "rotl" or nm == "rotr"
     or nm == "size" or nm == "align" or nm == "len" or nm == "sub" or nm == "expect"
     or nm == "str_at" or nm == "str_eq" or nm == "byte_at" or nm == "bytes"
-    or nm == "panic" or nm == "forget" or nm == "bitcast"
+    or nm == "panic" or nm == "forget" or nm == "bitcast" or nm == "fence"
 }
 pub callee_is_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
   if not intrinsic_spelling(src, cs, cl) { return false }
@@ -4526,7 +4526,86 @@ pub callee_is_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, 
     }
     j += 1
   }
+  al : Option(usize) = program_fn_alias(decls, src, cs, cl)
+  match al { Some(_i) => { true } None => { false } }
+}
+## #2285 / Declarations §6.1, Modules §4.1 — the alias of a function (`shl := m::f`, `shl := f`) that the
+## bare callee `[cs, cs+cl)` names: declared in the module whose text holds the call, or in its nearest
+## ancestor that has one. An alias of a function joins the prelude name's overload set as a function
+## declaration does, so the call reaches the declared function and never the intrinsic. Asked only for an
+## intrinsic's spelling. A `mut` binding is a variable, and a binding of any other value is not a function
+## (the spec leaves its meeting with the prelude open, spec#173): neither is answered.
+pub program_fn_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> Option(usize) {
+  mut r : Option(usize) = Option.None
+  mut best : i64 = -1
+  nmod := type_naming_at(src, cs)
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, cs, cl)
+  mut j := lni_lo(decls, cnt, th)
+  je := lni_hi(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
+    if not lni_skip(decls, cnt, i, th) {
+      d := deref(decl_get(decls, i))
+      if d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and streq(src, d.name_start, d.name_len, cs, cl)
+         and not module_spelled_ambient(src, d.mod_start, d.mod_len) and not ast::local_is_mut(src, d.name_start) {
+        rk := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
+        if rk > best and fn_alias_target(decls, src, i) {
+          best = rk
+          r = Option(usize).Some(i)
+        }
+      }
+    }
+    j += 1
+  }
+  r
+}
+## Does the value binding `ai` name a function?
+fn_alias_target := fn(decls : ptr(rt::Vec), src : ptr(u8), ai : usize) -> bool {
+  tg := fn_alias_path(decls, ai)
+  if tg.n == 0 { return false }
+  nm := name_tail(src, tg.s, tg.n)
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, nm.s, nm.n)
+  mut j := lni_lo(decls, cnt, th)
+  je := lni_hi(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
+    if not lni_skip(decls, cnt, i, th) {
+      if fn_alias_names(decls, src, ai, i) { return true }
+    }
+    j += 1
+  }
   false
+}
+## The right-hand side of the value binding `ai` when it is a path or a bare name, else 0/0. The parser
+## records a path as the binding's `ret` span and a bare name as its value.
+fn_alias_path := fn(decls : ptr(rt::Vec), ai : usize) -> LSpan {
+  d := deref(decl_get(decls, ai))
+  if d.ret_tl != 0 { return LSpan(s = d.ret_ts, n = d.ret_tl) }
+  ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+  if unchecked bitcast(usize, d.value) == 0 { return LSpan(s = 0, n = 0) }
+  at_var_span(d.value)
+}
+## Is declaration `fi` a function the alias `ai` names: `g` of the module the path `m::g` spells (through
+## one module alias), or for a bare `g` one of the alias's own module or of an ancestor of it?
+pub fn_alias_names := fn(decls : ptr(rt::Vec), src : ptr(u8), ai : usize, fi : usize) -> bool {
+  d := deref(decl_get(decls, fi))
+  if d.kind != DECL_KIND_FN { return false }
+  tg := fn_alias_path(decls, ai)
+  if tg.n == 0 { return false }
+  nm := name_tail(src, tg.s, tg.n)
+  if not streq(src, d.name_start, d.name_len, nm.s, nm.n) { return false }
+  ad := deref(decl_get(decls, ai))
+  ## the library's own function under its own name is the prelude's, which the intrinsic lowers
+  if module_spelled_ambient(src, d.mod_start, d.mod_len) and streq(src, ad.name_start, ad.name_len, nm.s, nm.n) { return false }
+  hd := type_path_head(src, tg.s, tg.n)
+  if hd.n == 0 {
+    return type_mod_rank_from(src, d.mod_start, d.mod_len, ad.mod_start, ad.mod_len) >= 0
+  }
+  if type_module_eq(src, d.mod_start, d.mod_len, hd.s, hd.n) { return true }
+  mh := qualified_module_alias(decls, src, hd.s, hd.n)
+  mh.n != 0 and type_module_eq(src, d.mod_start, d.mod_len, mh.s, mh.n)
 }
 ## Is `d` a fn the PROGRAM wrote under the name `[cs, cs+cl)`: an ambient-library module's declaration
 ## (`dir__stem`) does not count. The one per-declaration test `callee_is_program_fn` asks, and the walk
@@ -4545,6 +4624,11 @@ pub program_declares_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str) -> 
   while i < cnt {
     d := deref(decl_get(decls, i))
     if d.kind == DECL_KIND_FN and str_at((src + d.name_start), d.name_len) == nm and not module_spelled_ambient(src, d.mod_start, d.mod_len) { return true }
+    if d.kind == DECL_KIND_VALUE and str_at((src + d.name_start), d.name_len) == nm {
+      ## #2285: an alias of a function (`bitcast := f`) declares the name too
+      al : Option(usize) = program_fn_alias(decls, src, d.name_start, d.name_len)
+      match al { Some(_i) => { return true } None => {} }
+    }
     i += 1
   }
   false

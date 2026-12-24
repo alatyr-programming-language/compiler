@@ -6339,12 +6339,19 @@ agg_scalar_bad := fn(ss : usize, sn : usize, v : ptr(Expr), decls : ptr(rt::Vec)
 ## the call's arity, else the callee's — and 0 when the call is accepted.
 sema_program_intrinsic_call_bad := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> usize {
   nargs := expr_call_arity(e)
+  al : Option(usize) = lower_layout::program_fn_alias(decls, src, cs, cl)
   cnt := rt::vec_len(deref(decls))
   mut first_bad : usize = 0
   mut i : usize = 0
   while i < cnt {
     dp := decl_get(decls, i)
-    if lower_layout::decl_is_program_fn_named(dp, src, cs, cl) {
+    ## #2285: the function an alias of the name reaches (`shl := m::f`) is judged as one declared under it
+    mut named := lower_layout::decl_is_program_fn_named(dp, src, cs, cl)
+    match al {
+      Some(ai) => { if not named { named = lower_layout::fn_alias_names(decls, src, ai, i) } }
+      None => {}
+    }
+    if named {
       d := deref(dp)
       if not d.is_generic and d.arity == nargs and not decl_is_variadic(d, src) and not decl_is_slice_variadic(d) {
         bs := sema_decl_args_unproven(d.params_head, e, cs, decls, src, a)

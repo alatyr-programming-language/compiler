@@ -6998,6 +6998,135 @@ check_ir_store_global() {
   if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
 }
 
+## #2285 / Declarations §6.1 (FN-15), Modules §4.1 (MOD-4): a module-level alias of a function joins the overload
+## set of a prelude name, so a call its parameters accept reaches the declared function. Every alias here has the
+## name of a built-in the compiler lowers itself, over a function whose result the built-in cannot give.
+## The programs are kept here and not in the corpus: the shared IR does not build a call through a renaming
+## alias (#2156), and the corpus count of functions left to the old emitter is at its ceiling.
+## NON-VACUOUS: on `0c5b78f8` `plain` does not build on x86_64 and `views` answers 2 there.
+check_alias_over_builtin() {
+  local d="$T/alias_over_builtin" n got bad=0
+  rm -rf "$d"; mkdir -p "$d/plain/src" "$d/views/src" || { echo "FAIL alias_over_builtin: scratch"; fail=1; return; }
+  cat > "$d/plain/package.al" <<'AL'
+## Issue #2285 / Declarations §6.1 (FN-15), Modules §4.1 (MOD-4) — a module-level alias of a function joins
+## the overload set of a prelude name, so a call its parameters accept reaches the declared function. Each of
+## the aliases below has the name of a built-in the compiler lowers itself, and each function gives a result
+## the built-in cannot give.
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2285-alias-over-intrinsic",
+    ),
+  ],
+)
+AL
+  cat > "$d/plain/src/m.al" <<'AL'
+## Module `m`: the functions the root names through aliases.
+pub P := struct { a : u64, b : u64 }
+
+pub add := fn(x : u64, y : u64) -> u64 { x + y }
+pub scale := fn(p : P) -> u64 { p.a * p.b }
+pub weigh := fn(x : u64) -> u64 { x + 3 }
+pub sum := fn(x : f64, y : f64) -> f64 { x + y }
+pub join := fn(x : u8, y : u8) -> u8 { x + y }
+AL
+  cat > "$d/plain/src/main.al" <<'AL'
+## The root: aliases with the names of built-ins, called with arguments the declared functions take.
+shl := m::add
+rotr := m::add
+size := m::scale
+align := m::weigh
+rotl := m::sum
+shr := m::join
+
+main := fn() -> u64 {
+  if shl(40, 2) != 42 { return 1 }
+  if rotr(1, 2) != 3 { return 2 }
+  if size(m::P(a = 5, b = 2)) != 10 { return 3 }
+  if align(4) != 7 { return 4 }
+  if rotl(1.5, 2.0) != 3.5 { return 5 }
+  a : u8 = 40
+  if shr(a, 2) != 42 { return 6 }
+  42
+}
+AL
+  cat > "$d/views/package.al" <<'AL'
+## Issue #2285 / Declarations §6.1 (FN-15), Modules §4.1 (MOD-4) — the aliases of issue2285_alias_over_intrinsic
+## over functions that take a `str`, declared in a module that is not the root. The built-ins of
+## these names answer something else: `str_eq` is true for equal texts, `byte_at` gives 97 and `forget` nothing.
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2285-alias-over-view-intrinsic",
+    ),
+  ],
+)
+AL
+  cat > "$d/views/src/m.al" <<'AL'
+## Module `m`: the functions `sub` names through aliases.
+pub never := fn(a : str, b : str) -> bool { false }
+pub at := fn(s : str, i : u64) -> u64 { s.len + i }
+pub keep := fn(x : u64) -> u64 { x + 1 }
+AL
+  cat > "$d/views/src/main.al" <<'AL'
+## The root.
+main := fn() -> u64 { sub::here() }
+AL
+  cat > "$d/views/src/sub.al" <<'AL'
+## Module `sub` declares the aliases and calls through them (Modules §4.1).
+str_eq := m::never
+byte_at := m::at
+forget := m::keep
+
+pub here := fn() -> u64 {
+  if str_eq("a", "a") { return 1 }
+  byte_at("abc", 37) + forget(1)
+}
+AL
+  for n in plain views; do
+    if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL alias_over_builtin: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "alias_over_builtin $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n(x86_64) got $got want 42"; bad=1; }
+  done
+  ## `views` traps on the twins: they have no `str` literal argument (#1184)
+  _aob_gas() { # verb, tool prefix, qemu
+    command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
+    "$CC" "$1" "$d/plain/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
+      "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL alias_over_builtin: plain($1) emit/as/ld"; bad=1; return 0; }
+    _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: plain($1) got $got want 42"; bad=1; }
+  }
+  _aob_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
+  _aob_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
+  unset -f _aob_gas
+  if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+    if "$CC" wat "$d/plain/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
+      _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
+      [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: plain(wat) got $got want 42"; bad=1; }
+    else echo "FAIL alias_over_builtin: plain(wat) emit/wat2wasm"; bad=1; fi
+  fi
+  if [ "$bad" = 0 ]; then echo "ok   alias_over_builtin: aliases of functions win over the built-ins of their names"; else fail=1; fi
+}
+
 _e2e_arm() {
   local f body n=0
   while read -r _ _ f; do
@@ -9267,6 +9396,10 @@ root_package_test issue1734_alias_callee_agg_result_check "T _start" "T main__ma
 ## #1739: an import alias beside a qualified call to the same module; the twins answer it through
 ## the corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue1739_alias_call_beside_qualified "T _start" "T main__main" "T m__mk" "T m__two"
+check_alias_over_builtin
+## #2285, #1719: the call is judged by the parameters of the function the alias names, as for a declared one.
+## NON-VACUOUS: `0c5b78f8` accepts it and runs the built-in shift.
+check_build_located issue2285_alias_over_intrinsic_neg 8 "type mismatch"
 root_package_test issue1734_qualified_callee_agg_result "T _start" "T main__main" "T m__mk" "T m__weigh"
 ## #1737 / Modules §3, Types §4.1 — a struct's field types are its declaring module's, when the caller
 ## declares a same-named type; the control has no collision. NON-VACUOUS: 0 on `b74089f3` (x86_64).

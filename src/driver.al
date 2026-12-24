@@ -7133,6 +7133,7 @@ d_mark_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
   if ai != 0 {
     if rt::rec_get(kb, ai - 1) == 0 { rt::rec_set(kb, ai - 1, 1) ; D_KEEP_CHANGED = 1 }
   }
+  if ai == 0 and lower_layout::intrinsic_spelling(src, cs, cl) { d_mark_intrinsic_alias(cs, cl, decls, src) }
   cnt := rt::vec_len(decls)
   mut i : usize = 0
   while i < cnt {
@@ -7151,6 +7152,27 @@ d_mark_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
       }
     }
     i += 1
+  }
+}
+
+## #2285: a call spelled like an intrinsic that an alias of an ANCESTOR module answers (`shl := m::f` in
+## `sub`, called in `sub::c`) keeps the function the alias names. With the function pruned the alias named
+## nothing, and the call fell back to the intrinsic: a wrong value where the twins now trap, located.
+d_mark_intrinsic_alias := fn(cs : usize, cl : usize, decls : rt::Vec, src : ptr(u8)) {
+  ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
+  kb := unchecked bitcast(ptr(mut u8), D_KEEP)
+  mut dv := decls
+  al : Option(usize) = lower_layout::program_fn_alias(ptr(dv), src, cs, cl)
+  match al {
+    Some(ai) => {
+      cnt := rt::vec_len(decls)
+      mut i : usize = 0
+      while i < cnt {
+        if lower_layout::fn_alias_names(ptr(dv), src, ai, i) and rt::rec_get(kb, i) == 0 { rt::rec_set(kb, i, 1) ; D_KEEP_CHANGED = 1 }
+        i += 1
+      }
+    }
+    None => {}
   }
 }
 
