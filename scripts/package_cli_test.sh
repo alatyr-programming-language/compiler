@@ -3237,7 +3237,7 @@ run_pkg_check_build_located issue1746_qualified_arg_plain_reject 3 main "type mi
 run_pkg_exit issue1746_qualified_arg_control issue1746-qualified-arg-control 42
 # Issue #2051 / Modules §1 — the parser's memory of a function result must not outlive its file. The earlier
 # head of #2253 lost module `b`'s refusal to a `return` of module `a` and answered 3 for 6.
-run_pkg_check_build_located issue2051_result_mark_module_neg 3 b "whose value is a \`str\`, a struct or another aggregate"
+run_pkg_check_build_located issue2051_result_mark_module_neg 3 b "a LITERAL sub-pattern of a variant payload in a \`match\` whose value is a \`str\`, a struct or another aggregate, or of a type not known here, and is used before the function returns it: not supported yet (compiler limitation, #2051) - put the \`match\` in a function that returns it, or bind the payload and compare it in statements"
 # Issue #1753 / Functions §1.4 (FN-7), Modules §2 (MOD-3), §3, §5 — an unqualified call, UFCS included,
 # names the fns of the caller's own module (else its nearest declaring ancestor), never a same-named fn
 # of a child module. The parent (#1755 head e43bebee) checked all three reject packages at rc 0 and ran

@@ -4,4 +4,4 @@ pub f := fn(o : E) -> u64 {
   s.a + s.b + s.c
 }
 S := struct { a : u64, b : u64, c : u64 }
-## expect: reject "whose value is a `str`, a struct or another aggregate" "at line 3"
+## expect: reject "at line 3"
