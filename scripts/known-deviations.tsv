@@ -282,6 +282,7 @@ aarch64	test/issue1302_container_elem_enum.al	run/133	#1200
 aarch64	test/issue1303_enum_hash.al	run/133	#1189
 aarch64	test/issue1305_alias_callee_option.al	run/133	#1188
 aarch64	test/issue1307_instance_ptr_width.al	run/133	#1188
+aarch64	test/issue1324_inst_app_wide.al	run/1	#2265
 aarch64	test/issue1324_wide_gen_enum_arg.al	run/133	#1193
 aarch64	test/issue1324_wide_gen_enum_bound.al	run/133	#1193
 aarch64	test/issue1334_folded_deref_store.al	run/133	#1200
@@ -457,6 +458,9 @@ aarch64	test/package/ir1723_alias_deref_enum/package.al	run/133	#577
 aarch64	test/package/ir1723_alias_deref_same/package.al	run/133	#577
 aarch64	test/package/ir1723_alias_deref_struct/package.al	run/133	#1188
 aarch64	test/package/ir1723_qualified_deref_struct/package.al	run/133	#1188
+aarch64	test/package/ir1994_alias_struct_arg/package.al	run/133	#1190
+aarch64	test/package/ir1994_same_name_a/package.al	run/133	#1190
+aarch64	test/package/ir1994_same_name_b/package.al	run/133	#1190
 aarch64	test/package/ir38_deref_foreign_amb/package.al	run/133	#1797
 aarch64	test/package/ir38_deref_foreign_same/package.al	run/133	#1727
 aarch64	test/package/ir40_generic_cross_module/package.al	run/133	#41
@@ -950,6 +954,7 @@ riscv64	test/issue1302_container_elem_enum.al	run/133	#1200
 riscv64	test/issue1303_enum_hash.al	run/133	#1189
 riscv64	test/issue1305_alias_callee_option.al	run/133	#1188
 riscv64	test/issue1307_instance_ptr_width.al	run/133	#1188
+riscv64	test/issue1324_inst_app_wide.al	run/1	#2265
 riscv64	test/issue1324_wide_gen_enum_arg.al	run/133	#1193
 riscv64	test/issue1324_wide_gen_enum_bound.al	run/133	#1193
 riscv64	test/issue1334_folded_deref_store.al	run/133	#1200
@@ -1128,6 +1133,9 @@ riscv64	test/package/ir1723_alias_deref_enum/package.al	run/133	#577
 riscv64	test/package/ir1723_alias_deref_same/package.al	run/133	#577
 riscv64	test/package/ir1723_alias_deref_struct/package.al	run/133	#1188
 riscv64	test/package/ir1723_qualified_deref_struct/package.al	run/133	#1188
+riscv64	test/package/ir1994_alias_struct_arg/package.al	run/133	#1190
+riscv64	test/package/ir1994_same_name_a/package.al	run/133	#1190
+riscv64	test/package/ir1994_same_name_b/package.al	run/133	#1190
 riscv64	test/package/ir38_deref_foreign_amb/package.al	run/133	#1797
 riscv64	test/package/ir38_deref_foreign_same/package.al	run/133	#1727
 riscv64	test/package/ir40_generic_cross_module/package.al	run/133	#41
@@ -1621,6 +1629,7 @@ wasm	test/issue1302_container_elem_enum.al	run/134	#1186
 wasm	test/issue1303_enum_hash.al	run/134	#1189
 wasm	test/issue1305_alias_callee_option.al	run/134	#1186
 wasm	test/issue1307_instance_ptr_width.al	run/134	#1188
+wasm	test/issue1324_inst_app_wide.al	run/134	#1187
 wasm	test/issue1324_wide_gen_enum_arg.al	run/134	#1193
 wasm	test/issue1324_wide_gen_enum_bound.al	run/134	#1193
 wasm	test/issue1334_folded_deref_store.al	run/134	#1186
@@ -1792,6 +1801,9 @@ wasm	test/package/dep_lib/package.al	assemble/1	#3
 wasm	test/package/dep_lib_nested/package.al	assemble/1	#3
 wasm	test/package/ir1723_alias_deref_enum/package.al	run/134	#1188
 wasm	test/package/ir1723_alias_deref_same/package.al	run/134	#1188
+wasm	test/package/ir1994_alias_struct_arg/package.al	run/134	#1190
+wasm	test/package/ir1994_same_name_a/package.al	run/134	#1190
+wasm	test/package/ir1994_same_name_b/package.al	run/134	#1190
 wasm	test/package/ir38_deref_foreign_amb/package.al	run/134	#1797
 wasm	test/package/ir40_generic_cross_module/package.al	run/134	#41
 wasm	test/package/issue1673_root_const_vs_sibling/package.al	run/2	#1673
@@ -2011,6 +2023,7 @@ x86_64	test/inout_agg_whole_assign_in_alias.al	compile/1	#1637
 x86_64	test/inout_agg_whole_assign_in_alias_part.al	compile/1	#1637
 x86_64	test/issue1065_het_eq_declared.al	run/1	#1065
 x86_64	test/issue1065_het_eq_undeclared.al	run/42	#1065
+x86_64	test/issue1324_inst_app_wide.al	run/139	#1324
 x86_64	test/issue2031_sret_dst_arg_alias.al	compile/1	#2031
 x86_64	test/package/ir38_deref_foreign_amb/package.al	run/41	#1797
 x86_64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
