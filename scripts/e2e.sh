@@ -6593,6 +6593,32 @@ EOF
   legacy_reject_has issue986_expect_value_arg "only one word would arrive (#986)"
 }
 
+ir_view_of_str_oob_held_test() {
+  local d="$T/ir_view_of_str_oob_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_of_str_oob_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_of_str_oob.al" <<'EOF'
+## Types §6.4: an index into a `Slice(str)` past its length traps, as any view index does. The legacy
+## x86_64 emitter read the pair behind the view instead and went on.
+f := fn(v : Slice(str)) -> u64 {
+  mut i : usize = 3
+  s := v[i]
+  u64(s.len)
+}
+main := fn() -> u64 {
+  mut words : [usize; 6] = [0, 1, 0, 1, 0, 1]
+  a := "a"
+  words[0] = unchecked bitcast(usize, a.ptr)
+  words[2] = words[0]
+  words[4] = words[0]
+  f(Slice(str)(ptr = unchecked bitcast(ptr(str), unchecked bitcast(usize, ptr(mut words))), len = 3))
+}
+## expect: trap
+EOF
+  local E2E_TEST="$d"
+  run_x86_trap ir_view_of_str_oob 132
+}
+
 ## The same imm32 boundary on the shared-IR selector (`alatyr x86-ir`, #1073). The legacy assertions above
 ## never read this path, so they stay green whatever it emits. The boundary helpers must be ones the selector
 ## TOOK (a `# ir: selected` marker before their label): a helper the selector declines is emitted the legacy
@@ -10741,6 +10767,10 @@ check_ir_took ir_tail_match_struct three pick held name main
 ir_omitted_targs_held_test
 run ir_method_two_modules 42
 check_ir_took ir_method_two_modules half third main
+## #2304: a view whose elements are `str`: as a parameter, a result and a literal, indexed and walked.
+run ir_view_of_str 42
+check_ir_took ir_view_of_str total pick same joined main
+ir_view_of_str_oob_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

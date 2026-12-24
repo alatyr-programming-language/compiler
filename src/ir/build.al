@@ -6934,7 +6934,7 @@ ib_arr_field_ty := fn(bp : ptr(mut IbB), in out a : rt::Arena, lev : bool, ts : 
 ib_arr_inf_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize, en : usize) -> Option(IbArr) {
   if n == 0 { return Option(IbArr).None }
   elo : Option(IbVEl) = ib_view_elem(bp, a, es, en)
-  match elo { Some(el) => { return Option(IbArr).Some(IbArr(n = n, ty = el.ty, sg = el.sg, stride = el.stride)) }; None => {} }
+  match elo { Some(el) => { if ib_vel_pair(el) { return Option(IbArr).None }; return Option(IbArr).Some(IbArr(n = n, ty = el.ty, sg = el.sg, stride = el.stride)) }; None => {} }
   Option(IbArr).None
 }
 ## The element type an unannotated array literal `[T(x0), T(x1), …]` spells: `T`, the scalar every
@@ -7442,6 +7442,11 @@ ib_view_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, es : usize, en : usi
 }
 ib_view_elem_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, es : usize, en : usize) -> Option(IbVEl) {
   if en == 0 { return Option(IbVEl).None }
+  ## A view of `str`: each element is a two-word pair, read as a view of its own (`ib_view_str_elem`), so it
+  ## has no kernel type.
+  if ib_spells_str(src, es, en) {
+    return Option(IbVEl).Some(IbVEl(ty = Kty.KNone, sg = Sgn.SgNone, stride = 16, es = es, en = en, utf8 = false))
+  }
   ko : Option(IbKS) = ib_name_ks(src, es, en)
   mut k : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   match ko { Some(x) => { k = x }; None => { return Option(IbVEl).None } }
@@ -7500,6 +7505,8 @@ ib_vobj := fn(fr : FrameId, fresh : bool, el : IbVEl) -> IbVObj { IbVObj(fr = fr
 ## Two element layouts describe the same view type (a view of one may stand where the other is due); a
 ## `str` is not a `[u8]` (Types §7: its bytes carry the UTF-8 invariant).
 ib_vel_same := fn(x : IbVEl, y : IbVEl) -> bool { kty_eq(x.ty, y.ty) and sgn_eq(x.sg, y.sg) and x.stride == y.stride and x.utf8 == y.utf8 }
+## Is the element a pair of its own, a `str` (`ib_view_elem_in`)?
+ib_vel_pair := fn(x : IbVEl) -> bool { x.stride == 16 }
 ib_vobj_el := fn(w : IbVObj) -> IbVEl { IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8) }
 ## Bind `[ns, ns+nl)` to the view in frame object `fr` of element layout `el`: a `str`, or a slice.
 ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, fr : FrameId, el : IbVEl) {
@@ -7540,8 +7547,9 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
     }
     ## IR-36: `unchecked str_at(p, n)` — the view its operand is.
     Expr::Unchecked(inner) => { ib_is_view_expr(bp, a, inner) }
+    Expr::Index(xb, xi) => { ib_view_has_pairs(bp, a, xb) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => { false }
   }
@@ -7681,8 +7689,9 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_b_set_unch(bp, ou)
       ib_plain(bp, a, Op.OpEnd)
     }
+    Expr::Index(xb, xi) => { if ib_view_has_pairs(bp, a, xb) { got = ib_view_str_elem(bp, a, e, xb, xi) } }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
@@ -7699,6 +7708,38 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
   }
   ib_refuse_expr(bp, e, NyWhy.NwOutside)
   Option(IbVObj).None
+}
+## Does `b` name a view whose elements are pairs (a view of `str`)? Asking emits nothing.
+ib_view_has_pairs := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> bool {
+  wo : Option(IbView) = ib_view_place(bp, a, b)
+  match wo { Some(w) => { w.stride == 16 }; None => { false } }
+}
+## `v[i]` of a view of `str`: the element's `{ptr, len}` pair, copied from `ptr + i * 16` into an object of
+## its own, under the bound check any view index has (Types §6.4).
+ib_view_str_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), ix : ptr(Expr)) -> Option(IbVObj) {
+  wo : Option(IbView) = ib_view_place(bp, a, b)
+  match wo {
+    Some(w) => {
+      mut iv : VRegId = VRegId(0)
+      x : IbIx = ib_index(bp, a, ix)
+      match x {
+        IxLit(i) => { iv = ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(i)) }
+        IxVal(v0) => { iv = v0 }
+        IxRefused => { return Option(IbVObj).None }
+      }
+      q := ib_checked_gep(bp, a, e, IbSeq.SqView(w.fr), iv, w.stride)
+      return Option(IbVObj).Some(ib_vobj(ib_pair_at(bp, a, q), true, ib_str_el()))
+    }
+    None => {}
+  }
+  Option(IbVObj).None
+}
+## The two-word pair at address `q`, in an object of its own.
+ib_pair_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, q : VRegId) -> FrameId {
+  fr := ib_new_obj(bp, a, ib_view_st())
+  oq := o_vreg(q)
+  ib_copy_into(bp, a, fr, oq, 16)
+  fr
 }
 ## A `str` literal (#1576): its decoded bytes enter the program's literal table (`prog_lit`), and the
 ## view is that entry's address and its byte length in a fresh object — docs/ir.md §4's `addr @rodata`
@@ -10249,10 +10290,12 @@ ib_bs_for_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
 }
 ib_bs_for_view_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, w : IbVObj, body : Option(ptr(mut Stmt))) {
   ## The element binding's type is sema's record of `x`, which must be the view's element type.
-  xko : Option(IbKS) = ib_bind_ty(bp, h, ns)
-  match xko {
-    Some(xk) => { if not ib_ks_eq(xk, IbKS(ty = w.ty, sg = w.sg)) { ib_refuse_stmt(bp, h, NyWhy.NwDisagree); return } }
-    None => { return }
+  if not ib_vel_pair(ib_vobj_el(w)) {
+    xko : Option(IbKS) = ib_bind_ty(bp, h, ns)
+    match xko {
+      Some(xk) => { if not ib_ks_eq(xk, IbKS(ty = w.ty, sg = w.sg)) { ib_refuse_stmt(bp, h, NyWhy.NwDisagree); return } }
+      None => { return }
+    }
   }
   pv := ib_load_field(bp, a, w.fr, ib_view_ptr_fld())
   nv := ib_load_field(bp, a, w.fr, ib_view_len_fld())
@@ -10303,9 +10346,11 @@ ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
   match el {
     Some(fe) => {
       q := ib_gep(bp, a, fe.p, iv, fe.stride)
-      oq := o_vreg(q)
-      xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
-      ib_bind(bp, a, ns, nl, xv)
+      if fe.stride == 16 { ib_bind_str(bp, a, ns, nl, ib_pair_at(bp, a, q)) } else {
+        oq := o_vreg(q)
+        xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
+        ib_bind(bp, a, ns, nl, xv)
+      }
     }
     None => { ib_bind(bp, a, ns, nl, iv) }
   }
