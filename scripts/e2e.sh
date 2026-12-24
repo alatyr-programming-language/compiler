@@ -13213,6 +13213,11 @@ check_build_located reject_defer_value_block_if 7 "HAS A VALUE"
 ## (value pushed, drain sits above it, done-label converges with exactly one value).
 run defer_value_loop 16
 run_wat defer_value_loop 16
+## Issue #2360 — Memory §5.8: a deferred call must not change the result, whatever registers it travels in: three
+## and seven words by tail and nested `return`, then the four-word failure a `?` propagates.
+run defer_wide_result 42
+run_wat defer_wide_result 42
+run defer_try_wide_error 42
 ## DEFER BLOCK FAIL-LOUD: a `defer { }` may not contain control flow (`return`/`break`/`continue`/`?`) —
 ## a jump out of a cleanup would skip the rest of it / jump into stale labels (partial-cleanup hazard).
 build_reject_has defer_blk_reject "defer — a"
