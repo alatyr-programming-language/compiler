@@ -1,4 +1,4 @@
-## selfhost::lower::ir — the SCALAR-LEAF IR fast path: the shape PREDICATE that decides whether a
+## selfhost::lower::leaf_ir — the SCALAR-LEAF IR fast path: the shape PREDICATE that decides whether a
 ## function may bypass the text emitter, the IR builder (`ir_lower_*`), the barrier side-tables that let
 ## an unmodelled construct fall back to `emit_gas`/`emit_stmts` mid-body, and the renderer that turns the
 ## allocated IR back into GAS. 57 functions, one type (`IROperand`).

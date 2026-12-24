@@ -78,11 +78,11 @@ ecallee_is := ast::ecallee_is
 ## went with it; `COLLECT_BODY`/`COLLECT_MOD_*`/`EMIT_BODY`/`EMIT_PARAMS` stay HERE and are read and
 ## WRITTEN from the child through the §3 ancestor chain.
 (block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts) := mono
-## The SCALAR-LEAF IR FAST PATH (`src/lower/ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
+## The SCALAR-LEAF IR FAST PATH (`src/lower/leaf_ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
 ## §3 ancestor chain; `emit_fn_ir` itself stays HERE too, because it calls the `collect_slots` CHILD and
 ## a child-to-child bare call is a SIBLING reach that Modules §3 gives no legal spelling.
-(is_scalar_leaf_shape, index_plain_scalar_struct, ir_var_vreg, ir_argreg_id, ir_csreg_id, ir_native_scalar, ir_phys_name, ir_lower_expr, ir_lower_stmts, ir_render, x86fn_legacy_entry) := ir
+(is_scalar_leaf_shape, index_plain_scalar_struct, ir_var_vreg, ir_argreg_id, ir_csreg_id, ir_native_scalar, ir_phys_name, ir_lower_expr, ir_lower_stmts, ir_render, x86fn_legacy_entry) := leaf_ir
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).

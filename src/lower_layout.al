@@ -24,7 +24,7 @@ arg_any := ast::arg_any
 ## (Duplicated from `lower.al` — a 4-line leaf so the module is self-contained; cross-module
 ## constant churn is avoided.)
 ## docs/ir.md §3.8.5 — the signedness census hook (`ir::sign_row`), reachable from `lower` and its
-## children, where the name `ir` is `lower`'s own child module (`src/lower/ir.al`).
+## children, beside `lower`'s own child module `leaf_ir` (`src/lower/leaf_ir.al`).
 pub ir_sign_row := fn(who : str, op : u8, l : ptr(Expr), r : ptr(Expr), src : ptr(u8), signed : bool) { ir::sign_row(who, op, l, r, src, signed) }
 pub ir_sign_open := fn() -> bool { ir::sign_open() }
 ## docs/ir-slice-1.md §8.3 (e3) — x86's legacy signedness queries read sema's record in the current
@@ -4147,7 +4147,7 @@ pub ty_is_scalar := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u
 ##
 ## `decl_*` / `ex_*` / `arg_list_count` / `param_tuple_open_at` rather than the backends' own
 ## spellings: `tparam_count`, `param_tuple_open`, `expr_is_int_lit`, `expr_is_zero` and `argc` are
-## already declared in `lower`, `lower/mono`, `lower/ir`, `cli` or `lib/std/process`, and a second
+## already declared in `lower`, `lower/mono`, `lower/leaf_ir`, `cli` or `lib/std/process`, and a second
 ## declaration of one of those names would change what a BARE call elsewhere in the tree resolves
 ## against. `ex_is_index`/`ex_is_field` also avoid `parser`'s `expr_is_index`/`expr_is_field`.
 
