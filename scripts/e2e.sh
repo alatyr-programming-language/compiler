@@ -11048,7 +11048,6 @@ check_accept global_str_array_elem_byte_index
 run nested_enum_payload 42
 check_accept nested_enum_payload
 ## `==` / `!=` over PAYLOAD-carrying enums (Option + a user enum) — link + compute correctly.
-## #512: also a struct payload and a struct nested in it, whose derived `eq` the worklist must collect.
 run enum_eq_payload 42
 ## RAW UNION (spec Types §6.3) — untagged overlapping-variant type. (1) round-trip: write a member,
 ## read it back → the value; (2) reinterpret + no-tag: write member `s` (i64 -1), read a DIFFERENT
