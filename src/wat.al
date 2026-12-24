@@ -72,7 +72,7 @@ variant_payload_type := lower_layout::variant_payload_type
 (ex_is_index, ex_index_base, ex_index_idx, ex_is_field, ex_is_num_lit, ex_is_zero_lit, zero_left_guard_skip) := lower_layout
 (ex_var_ns, ex_var_nl, ex_call_argh, ex_struct_lit_args, ex_enum_lit_args, ex_is_array_lit, ex_array_lit_ehead, ex_is_slice, ex_slice_base, ex_slice_lo, ex_slice_hi) := lower_layout
 (ex_value_is_scalar, ex_value_init, ex_is_cmp_op, ex_is_no_tail, str_esc_byte, dec_digit_val, bind_list_index) := lower_layout
-(arch_rhs_span, arch_guard_fold, apply_when_guards) := lower_layout
+(arch_rhs_span, apply_when_guards) := lower_layout
 field_type_is_float := lower_layout::field_type_is_float
 field_type_span := lower::field_type_span
 compfor_iter_arg := lower_layout::compfor_iter_arg
@@ -8482,7 +8482,7 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   ## neutered to an as-if-absent no-op here, so an arch-gated raw-GAS `asm(…)` body never reaches WAT.
   ## It runs FIRST so `agg_globals_end` / `agg_global_base` / `emit_agg_global_data` all lay out linear
   ## memory over the SAME (already-gated) decl set and cannot disagree about an offset.
-  apply_when_guards(decls, src, wat_target_arch())
+  apply_when_guards(decls, src, wat_target_arch(), lower::ctfold::target_os_name())
   push_str(sb, "(module\n")
   ## `proc_exit` is imported under `$__wasi_proc_exit`; `$proc_exit` is the masking wrapper appended
   ## LAST (see the end of this function for why it exists and why it is last).

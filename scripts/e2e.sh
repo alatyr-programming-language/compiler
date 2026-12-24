@@ -1370,6 +1370,14 @@ check_ir_dev_verb() {
   if [ "$rc" = 0 ] && grep -qx 'fn later::add Built' "$rep"; then
     echo "ok   ir --modules #1028 refusal: a later module's function still has its records"
   else echo "FAIL ir --modules #1028 refusal: rc=$rc"; grep '^fn ' "$rep" | sed 's/^/     /'; fail=1; fi
+  # #2121: the driver edits the declaration list after the check — here it appends the lifted lambda and
+  # drops `_start`, so the count is unchanged and every later index moves. sema's name index of the check
+  # must not answer for the edited list: `W` would name nothing and `f` would not build.
+  printf '_start := fn() { }\nW := u32\nf := fn(x : W) -> W { x }\ng := fn() -> u64 {\n  h := fn(a : u64) -> u64 { a + 1 }\n  h(2)\n}\n' > "$w1028/stale.al"
+  "$CC" ir --modules "$w1028/stale.al" > "$rep" 2>/dev/null; rc=$?
+  if [ "$rc" = 0 ] && grep -qx 'fn stale::f Built' "$rep"; then
+    echo "ok   ir --modules #2121: an alias resolves after the driver edited the declaration list"
+  else echo "FAIL ir --modules #2121 edited declaration list: rc=$rc"; grep '^fn ' "$rep" | sed 's/^/     /'; fail=1; fi
   # #1744: a module-path callee (`m::add(…)`) is resolved by x86's own resolver
   # (`lower::resolve_callee_idx`), so the caller builds. Since #1737 a callee whose signature names a
   # type both modules declare (`m::get(s : S)`) builds too: its `S` is resolved in `m`, which spells it.
@@ -7785,6 +7793,22 @@ check_reject_has value_expr_assign_call_reject "or a pointer dereference [module
 build_reject_has value_expr_assign_array_lit_reject "or a pointer dereference [module value_expr_assign_array_lit_reject, at line 12"
 check_reject_has value_expr_assign_array_lit_reject "or a pointer dereference [module value_expr_assign_array_lit_reject, at line 12"
 check_reject_has reject_cf13_opposite_sign_range "integers of opposite signedness"
+## #2061 -- the other ranges with no common type: a brand and another type, two brands, a constant bound
+## that does not fit the other's type; and `comptime for` by the same rule. The wider bound types `i`.
+check_build_located reject_cf13_brand_range 9 "brand conversion"
+check_build_located reject_cf13_two_brands_range 10 "brand conversion"
+check_build_located reject_cf13_neg_literal_bound 7 "type mismatch"
+check_build_located reject_cf13_wide_literal_bound 7 "type mismatch"
+check_build_located reject_cf13_const_expr_bound 7 "type mismatch"
+check_build_located reject_cf13_comptime_for_range 9 "integers of opposite signedness"
+run cf13_range_elem_is_wider_bound 42
+run_a64 cf13_range_elem_is_wider_bound 42
+run_rv64 cf13_range_elem_is_wider_bound 42
+run_wat cf13_range_elem_is_wider_bound 42
+run cf13_range_const_expr_bound 42
+run_a64 cf13_range_const_expr_bound 42
+run_rv64 cf13_range_const_expr_bound 42
+run_wat cf13_range_const_expr_bound 42
 check_accept cf13_same_sign_range_widen
 run cf13_same_sign_range_widen 42
 run_a64 cf13_same_sign_range_widen 42
@@ -12802,6 +12826,18 @@ check_build_located ambient_alloc_into_struct 40 "check: invalid"
 ## refusal on the parent; each is now refused by the parser, located at the parameter.
 check_build_located issue1573_mut_param 7 "a parameter takes no"
 check_build_located issue1573_mut_param_in 5 "a parameter takes no"
+## #1529 (SYN-9): the lone `_` is not an identifier. Every one of these was accepted; the discard and the
+## wildcard pattern stay.
+check_build_located reject_lone_underscore_read 5 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_param 3 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_loop_var 5 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_annotated 4 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_module 3 "NOT AN IDENTIFIER"
+check_build_located reject_lone_underscore_projection 5 "NOT AN IDENTIFIER"
+run lone_underscore_discard 42
+run_a64 lone_underscore_discard 42
+run_rv64 lone_underscore_discard 42
+run_wat lone_underscore_discard 42
 ## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
 ## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
 ## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
@@ -14731,6 +14767,11 @@ run issue1718_declared_bitcast_zero_args 42
 run issue1718_declared_bitcast_one_arg 42
 run issue1718_declared_bitcast_type_arg 42
 check_build_located reject_issue1718_bitcast_one_arg_undeclared 7 "unbound name"
+run array_assign_same_type 42
+check_build_located reject_array_deref_elem 5 "type mismatch"
+check_build_located reject_array_deref_len 5 "type mismatch"
+check_build_located reject_array_deref_assign 5 "type mismatch"
+check_build_located reject_array_assign_len 6 "type mismatch"
 
 ## #992 — `alloc::with(ar)` inside a match arm, and a match inside `alloc::with`, pass the ambient
 ## `ptr(ar)` to a call that omits its allocator (Memory §5.2.1); the splice never walked a `match`.
@@ -14807,11 +14848,21 @@ run issue719_generic_enum_direct_arg 42
 run_a64 issue719_generic_enum_direct_arg 42
 run_rv64 issue719_generic_enum_direct_arg 42
 run_wat issue719_generic_enum_direct_arg 42
+## #719: the same with a multi-word payload.
+run issue719_multiword_enum_direct_arg 42
+run_a64 issue719_multiword_enum_direct_arg 42
+run_rv64 issue719_multiword_enum_direct_arg 42
+run_wat issue719_multiword_enum_direct_arg 42
 ## #855: an enum literal as a match scrutinee.
 run issue855_enum_literal_match 42
 run_a64 issue855_enum_literal_match 42
 run_rv64 issue855_enum_literal_match 42
 run_wat issue855_enum_literal_match 42
+## #1478: a field of an element of an array built by calls.
+run issue1478_call_built_array_elements 12
+run_a64 issue1478_call_built_array_elements 12
+run_rv64 issue1478_call_built_array_elements 12
+run_wat issue1478_call_built_array_elements 12
 ## #2088: a module-global element store evaluates its index before its value.
 run issue2088_store_global_order 32
 run_a64 issue2088_store_global_order 32
