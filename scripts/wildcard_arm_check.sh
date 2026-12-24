@@ -89,7 +89,7 @@
 # Usage (inside `nix develop`):  bash scripts/wildcard_arm_check.sh [<base-rev>]
 #                                bash scripts/wildcard_arm_check.sh --list [<root>]
 #                                bash scripts/wildcard_arm_check.sh --self-test
-# Base resolution, in order: `$1`, `$ALATYR_WILDCARD_BASE`, `git merge-base origin/main HEAD`,
+# Base resolution, in order: `$1`, `$ALATYR_WILDCARD_BASE`, `git merge-base refs/remotes/origin/main HEAD`,
 # `git merge-base main HEAD`. On `main` itself the merge base IS the head, so the delta is zero and
 # this check is green by construction.
 # Exit 0 = no unacknowledged addition.  1 = an addition (the arms are named).  2 = the check could
@@ -226,7 +226,9 @@ wa_decide() { # base-dir head-dir base-label [head-git-rev-for-line-locating]
 wa_resolve_base() {
   if [ -n "${WA_BASE_ARG:-}" ]; then git -C "$ROOT" rev-parse --verify -q "${WA_BASE_ARG}^{commit}" && return 0; return 1; fi
   if [ -n "${ALATYR_WILDCARD_BASE:-}" ]; then git -C "$ROOT" rev-parse --verify -q "${ALATYR_WILDCARD_BASE}^{commit}" && return 0; return 1; fi
-  git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null && return 0
+  ## By its FULL name (#2102): the short origin/main resolves a tag of that name first.
+  git -C "$ROOT" merge-base refs/remotes/origin/main HEAD 2>/dev/null &&
+    { echo "wildcard arms: the base is the merge base with refs/remotes/origin/main" >&2; return 0; }
   git -C "$ROOT" merge-base main HEAD 2>/dev/null && return 0
   return 1
 }
@@ -451,13 +453,26 @@ AL
   _wa_case "plant: the refusal names the added LINE" "$bd" "$hd" 1 DIFFBASE=HEAD \
     "on lines this change touched" "+ src/use.al:30" || bad=1
 
+  ## BASE — a pushed tag named origin/main (a short name outranks the remote-tracking ref) is never the
+  ## base (#2102): the tag stands at HEAD, where every delta would be zero.
+  hd="$t/b1"; mkdir -p "$hd"
+  ( cd "$hd" && git init -q && git config user.email wa@example.invalid && git config user.name wa &&
+    git config commit.gpgsign false && git commit -q --no-verify --allow-empty -m base &&
+    git update-ref refs/remotes/origin/main HEAD && git commit -q --no-verify --allow-empty -m head && git tag origin/main ) >/dev/null 2>&1
+  if [ "$( ROOT="$hd"; WA_BASE_ARG=; ALATYR_WILDCARD_BASE=; wa_resolve_base 2>"$t/b1.err" )" = "$(git -C "$hd" rev-parse HEAD~1)" ] &&
+     grep -q 'refs/remotes/origin/main' "$t/b1.err"; then
+    echo "ok   wildcard arms self-test [base: a tag named origin/main is not read]"
+  else
+    echo "FAIL wildcard arms self-test [base]: a tag named origin/main was read, or the ref was not named" >&2; bad=1
+  fi
+
   ## REFUSAL — an EMPTY corpus must not read as a pass.
   hd="$t/e1"; mkdir -p "$hd/src" "$hd/lib"
   _wa_case "refusal: empty corpus is not a pass" "$bd" "$hd" 2 "proved nothing" || bad=1
 
   rm -rf "$t"
   if [ "$bad" = 0 ]; then
-    echo "wildcard arms: gate-of-the-gate PASSED (6 planted additions refused, 1 no-corpus refusal, 5 controls)"
+    echo "wildcard arms: gate-of-the-gate PASSED (6 planted additions refused, 1 no-corpus refusal, 5 controls, 1 base)"
   else
     echo "wildcard arms: gate-of-the-gate FAILED" >&2
   fi
@@ -480,7 +495,7 @@ BASE="$(wa_resolve_base)" || {
   echo "wildcard arms: FAIL — no base commit could be resolved. This check is a DELTA against the" >&2
   echo "  merge base and holds no committed baseline of its own, so without a base there is nothing" >&2
   echo "  to compare. Tried, in order: the command-line argument, \$ALATYR_WILDCARD_BASE," >&2
-  echo "  'git merge-base origin/main HEAD', 'git merge-base main HEAD'." >&2
+  echo "  'git merge-base refs/remotes/origin/main HEAD', 'git merge-base main HEAD'." >&2
   exit 2
 }
 BD="$(mktemp -d)" || exit 2

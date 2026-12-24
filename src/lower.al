@@ -13412,7 +13412,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     if gv_i < nargs {
       gv_e := arg_expr_at(args_head, gv_i, a)
       mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-      if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+      if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
       if gv_ty.n != 0 {
         gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
         gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
@@ -18993,19 +18993,21 @@ generic_value_arg_idx := fn(args_head : Option(ptr(mut Arg)), decls : ptr(rt::Ve
   leading_type_arg_count(args_head, decls, src, a)
 }
 
-## A struct LITERAL's static type span — its constructor NAME `S` (the `(` sits past `cl`), the same
-## fact `expr_type_span`'s `StructLit` arm reads on the emit side. 0/0 for every other expression.
+## The type a constructor expression names: `S` of a struct literal `S(…)` (the `(` sits past `cl`), `E` of
+## an enum literal `E.V(…)` (#2134: an untyped `E.One(7)` left a generic overload set to its last member).
+## 0/0 for every other expression.
 ## Split out so the mono PRE-PASS and the EMIT pass type a generic call's first value argument
 ## through the SAME ladder (#472): the receiver pair `recv_full_pre`/`recv_full_emit` plus this. A
 ## shape one pass can type and the other cannot is not a harmless miss — it makes the recorded
 ## instance and the emitted call name different symbols, which was measured while building this fix
 ## as `undefined reference to repA__pick__u64__type_A` (the emit side read a struct literal that the
 ## pre-pass's Var-only resolver declined).
-struct_lit_type_span := fn(e : ptr(Expr)) -> CSpan {
+ctor_type_span := fn(e : ptr(Expr)) -> CSpan {
   match deref(e) {
     Expr::StructLit(cs, cl, nf, fhead) => { return CSpan(s = cs, n = cl) }
+    Expr::EnumLit(es, el, vs, vl, np, phead) => { return CSpan(s = es, n = el) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CSpan(s = 0, n = 0) }
   }
@@ -19030,7 +19032,8 @@ generic_sig_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs 
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
   if generic_overload_set_count(decls, src, gd.name_start, gd.name_len, gd.mod_start, gd.mod_len) < 2 { return gi }
   csb := self_param_base(decls, src, gi, a)
-  if lower_ctx::streq(src, csb.s, csb.n, vbs, vbl) { return gi }
+  vb := CSpan(s = vbs, n = vbl)
+  if overload_type_eq(src, csb, vb) { return gi }
   cnt := rt::vec_len(deref(decls))
   mut best := gi
   for i in 0..cnt {
@@ -19039,7 +19042,7 @@ generic_sig_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs 
        and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len)
        and lower_ctx::streq(src, d.mod_start, d.mod_len, gd.mod_start, gd.mod_len) {
       psb := self_param_base(decls, src, i64(i), a)
-      if psb.n != 0 and lower_ctx::streq(src, psb.s, psb.n, vbs, vbl) {
+      if psb.n != 0 and overload_type_eq(src, psb, vb) {
         ntpc := tparam_count(decls, i64(i), src, a)
         if d.arity == nargs or (ltac == 0 and d.arity >= ntpc and d.arity - ntpc == nargs) { best = i64(i) }
       }
@@ -20590,6 +20593,20 @@ norm_type_eq := fn(src : ptr(u8), s0 : usize, n0 : usize, s1 : usize, n1 : usize
   norm_type_str(src, s0, n0) == norm_type_str(src, s1, n1)
 }
 
+## Do two type heads name one type? By their text, else through the aliases of each (Declarations §1.3:
+## `F := E` makes `F` the type `E`), so `F.One(7)` selects the member declared with `e : E` (#2134).
+overload_type_eq := fn(src : ptr(u8), x : CSpan, y : CSpan) -> bool {
+  if norm_type_eq(src, x.s, x.n, y.s, y.n) { return true }
+  ux := mono_targ_unalias(src, x.s, x.n)
+  uy := mono_targ_unalias(src, y.s, y.n)
+  bx := base_type_name(src, ux.s, ux.n)
+  by := base_type_name(src, uy.s, uy.n)
+  if norm_type_eq(src, bx.s, bx.n, by.s, by.n) { return true }
+  ## `m::E` and `E` are one type when they name one declaration
+  dx := mono_targ_decl(src, bx.s, bx.n)
+  dx >= 0 and dx == mono_targ_decl(src, by.s, by.n)
+}
+
 ## Emit a decl's FULL per-signature suffix `__<t0>_<t1>_…` (each parameter's normalized base type).
 ## Both the definition and the resolved CALL emit this for the SAME decl, so overloads differing in
 ## ANY parameter position get distinct, matching labels (§1 item 3). `a` is the arena holding the
@@ -20629,7 +20646,8 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
 }
 
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
-## (`expr_type_span`) must equal the corresponding parameter's normalized base type; an argument
+## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
+## normalized base type; an argument
 ## whose type is not inferable (a bare literal) matches any parameter (a wildcard). Parameters live
 ## in `deref(cx.mar)`; the Arg nodes live in the emit arena `a`.
 overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> bool {
@@ -20643,10 +20661,11 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
           Some(gq) => {
             pm := deref(param_p(pq))
             an := deref(arg_p(gq))
-            at := expr_type_span(an.e, cx)
+            mut at := expr_type_span(an.e, cx)
+            if at.n == 0 { at = ctor_type_span(an.e) }
             if at.n != 0 {
               pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not norm_type_eq(cx.src, at.s, at.n, pb.s, pb.n) { return false }
+              if not overload_type_eq(cx.src, at, pb) { return false }
             } else if arg_is_num_literal(an.e) {
               ## a bare integer/bool literal defaults to an integer type — it can only match an integer
               ## scalar parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the
@@ -23345,7 +23364,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         if gv_i < nargs {
           gv_e := arg_expr_at(args_head, gv_i, a)
           mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-          if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+          if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
           if gv_ty.n != 0 {
             gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
             gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)

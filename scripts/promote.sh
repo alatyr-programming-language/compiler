@@ -196,6 +196,10 @@ is_due() {
 
 field() { sed -n "s/^$2: //p" "$1" | head -n 1; }
 
+## The path of --worktree, absolute: cmd_prepare changes into it and still names it afterwards (#1498).
+## A relative one is read from the caller's directory, where git worktree add makes it.
+abs_path() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+
 cmd_prepare() {
   local new="" wt="" base=HEAD
   while [ $# -gt 0 ]; do
@@ -209,6 +213,7 @@ cmd_prepare() {
   [ -n "$new" ] || die "prepare needs <new-version>"
   [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || die "the seed is a static x86_64 Linux binary: run on native x86_64 (emulation is not a gate)"
   [ -n "$wt" ] || wt="$ROOT/target/promote-$new"
+  wt="$(abs_path "$wt")"
   [ ! -e "$wt" ] || die "$wt exists; remove it (git worktree remove) or pass --worktree"
   local old; old="$(field "$ROOT/seed/VERSION" current-seed-version)"
   version_after "$old" "$new" || die "$new is not a version after the current seed's $old"
@@ -413,6 +418,15 @@ self_test() {
   printf "  printf 'alatyr 0.2.17, spec 1.6.0 (x)\\\\n' >\"\$want\"\n" > "$d/t/scripts/package_cli_test.sh"
   bump "$d/t" 0.2.18; got="$?:$(grep -c '"0.2.18"' "$d/t/package.al"):$(grep -c '"0.1.0"' "$d/t/package.al"):$(field "$d/t/seed/VERSION" current-seed-version):$(grep -c "alatyr 0.2.18, spec 1.6.0" "$d/t/scripts/package_cli_test.sh")"
   chk "the bump moves the first package version, the CURRENT SEED line and the --version line, nothing else" "$got" "0:1:1:0.2.18:1"
+  ## prepare itself, with a RELATIVE --worktree, up to the bump (#1498): it stops after it, at the fragment
+  ## check this tree has no script for.
+  git -C "$d/t" init -q && git -C "$d/t" add -A &&
+    git -C "$d/t" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --no-verify -m base
+  sed -i.b 's/version: 0.2.18/version: 0.2.17/' "$d/t/seed/VERSION"
+  got="$( cd "$d/t" && ROOT="$d/t" && uname() { case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac; } &&
+    cmd_prepare 0.2.19 --worktree rel/promote 2>&1 | grep -c '^promote: bumped package.al' )"
+  got="$got:$(sed -n 's/^  version = "\(.*\)"$/\1/p' "$d/t/rel/promote/package.al" 2>/dev/null)"
+  chk "prepare takes a relative --worktree: the tree it made is the tree it bumps" "$got" "1:0.2.19"
   printf "  printf 'alatyr 0.2.18, spec 1.6.0\\\\n'\n  printf 'alatyr 0.2.18, spec 1.6.0\\\\n'\n" > "$d/t/scripts/package_cli_test.sh"
   bump "$d/t" 0.2.19 2> /dev/null; chk "two expected --version lines are refused, not both rewritten" "$?" "2"
   printf '# Changelog\n\n## Unreleased\n\n- **A fix (#1).** It moves.\n\n## 0.2.17 — 2026-10-24\n\n- old\n' > "$d/cl"

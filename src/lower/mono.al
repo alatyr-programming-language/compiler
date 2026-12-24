@@ -534,7 +534,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if gv_i < nargs {
           gv_e := arg_expr_at(args_head, gv_i, a)
           mut gv_ty := recv_full_pre(gv_e, decls, src, penv, a)
-          if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+          if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
           if gv_ty.n != 0 {
             gv_bt := base_type_name(src, gv_ty.s, gv_ty.n)
             gi = generic_sig_redirect(decls, src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
