@@ -1620,7 +1620,18 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
     qv : Option(VRegId) = ib_bx_str_eq(bp, a, e, AstBin.BEq, x0.e, x1.e)
     return ib_call_out(qv)
   }
+  ## `forget(v)` discharges the obligation to consume `v` and runs nothing (Memory §5.9). The checker has
+  ## done its part, and naming a variable or its field has no effect, so no instruction is left. An
+  ## argument that may have an effect stays refused.
+  if nm == "forget" and na == 1 and ib_arg0_pure(ah) { return CallOut.CoVoid }
   ib_call_user(bp, a, e, cs, cl, na, ah)
+}
+## Is the first argument a place that evaluating leaves no trace of (`ib_place_pure`)?
+ib_arg0_pure := fn(ah : Option(ptr(mut Arg))) -> bool {
+  match ah {
+    Some(ap) => { av := deref(arg_p(ap)); ib_place_pure(av.e) }
+    None => { false }
+  }
 }
 ib_call_out := fn(v : Option(VRegId)) -> CallOut {
   match v { Some(x) => { CallOut.CoValue(x) }; None => { CallOut.CoRefused } }
