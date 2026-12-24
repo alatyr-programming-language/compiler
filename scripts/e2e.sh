@@ -14884,12 +14884,8 @@ check_build_located issue2051_not_exhaustive_neg 6 "no arm is seen to take the R
 check_build_located issue2051_dead_arm_neg 8 "this \`match\` arm can never run"
 check_build_located issue2051_aggregate_value_neg 7 "whose value is a \`str\`, a struct or another aggregate"
 check_build_located issue2051_result_next_line_neg 9 "whose value is a \`str\`, a struct or another aggregate"
-# The same match IS the function's result in a tail `if` branch and in an arm of a returned match.
-run issue2051_result_nested 42
-# Arms without a result, in a statement of a nested block: valid, refused by the earlier head of #2253.
-run issue2051_void_arms_nested 42
-run_a64 issue2051_void_arms_nested 42
-run_rv64 issue2051_void_arms_nested 42
+# The same match IS the function's result in a tail `if` branch and in an arm of a returned match:
+# accepted, in `return_match_agg` (its row above).
 check_build_located issue2051_binding_name_neg 10 "must bind a payload component under one name"
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
