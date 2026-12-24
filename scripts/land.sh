@@ -875,6 +875,17 @@ main_provenance_step() { # parent-count pr-merged(yes|no|-) changed-paths commit
 main_provenance_landed() { # commit pr-rows -> 0 landed as a PR, 1 not
   [ -n "$1" ] && printf '%s\n' "$2" | awk -F'\t' -v c="$1" '$1 != "" && $2 == "main" && $3 == c { f = 1 } END { exit !f }'
 }
+## The PR a merge names in its subject (`merge #N: ...`). When a PR landed inside another one, GitHub's
+## commits/<head>/pulls answers with either of them, one per call and at random (#2290), so a list without
+## the head's own PR proves nothing: PR N itself is then asked. The number only picks the PR to ask; what
+## proves the merge is GitHub's record of that PR, checked by main_provenance_pr_ok.
+main_provenance_subject_pr() { # subject -> N on stdout; 1 the subject names none
+  local n; n="$(printf '%s\n' "$1" | sed -n '1s/^merge #\([1-9][0-9]*\): .*$/\1/p')"
+  [ -n "$n" ] && printf '%s\n' "$n"
+}
+main_provenance_pr_ok() { # second-parent "merged-at TAB base-branch TAB head" -> 0 that PR merged it, 1 not
+  [ -n "$1" ] && printf '%s\n' "$2" | awk -F'\t' -v h="$1" 'NR == 1 && $1 != "" && $2 == "main" && $3 == h { f = 1 } END { exit !f }'
+}
 ## Is a return-4 commit a retirement in fact? Input: its `git diff-tree --name-status -r` lines and the
 ## +/- lines of its scripts/seed_forms.tsv diff. It modifies the registry, deletes at least one planted
 ## program and adds none; the removed rows are exactly the deleted programs; and the registry gains no
@@ -1731,7 +1742,7 @@ oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=314  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017
+LAND_SELFTEST_EXPECTED=320  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2252,6 +2263,14 @@ Not a bullet.
   main_provenance_landed "$ff" "$fr${ft}side$ft$ff"; [ $? = 1 ]; _ck $? provenance-took-a-PR-merged-into-another-branch
   main_provenance_landed "$ff" "$fr${ft}main${ft}deadbeef"; [ $? = 1 ]; _ck $? provenance-took-a-commit-inside-a-PR-as-its-merge
   main_provenance_landed "$ff" ''; [ $? = 1 ]; _ck $? provenance-took-a-commit-of-no-PR-as-landed
+  # GitHub named another PR that contains the merged head (#2290): the PR of the subject is asked.
+  [ "$(main_provenance_subject_pr 'merge #2232: lane/irC-2048')" = 2232 ]; _ck $? provenance-read-no-PR-from-a-merge-subject
+  ! main_provenance_subject_pr 'merge: main into lane/x (#7)' >/dev/null && ! main_provenance_subject_pr '' >/dev/null
+  _ck $? provenance-read-a-PR-from-a-subject-that-names-none
+  main_provenance_pr_ok 5d1af55e "$fr${ft}main${ft}5d1af55e"; _ck $? provenance-refused-the-PR-of-the-subject
+  main_provenance_pr_ok 5d1af55e "$fr${ft}main${ft}fd94249c"; [ $? = 1 ]; _ck $? provenance-took-a-PR-with-another-head
+  main_provenance_pr_ok 5d1af55e "${ft}main${ft}5d1af55e"; [ $? = 1 ]; _ck $? provenance-took-an-unmerged-PR-of-the-subject
+  main_provenance_pr_ok 5d1af55e "$fr${ft}side${ft}5d1af55e"; [ $? = 1 ]; _ck $? provenance-took-a-PR-of-the-subject-merged-elsewhere
   main_provenance_step 2 yes '' m1 >/dev/null 2>&1; _ck $? provenance-refused-a-PR-merge
   main_provenance_step 2 no '' m2 >/dev/null 2>&1; [ $? = 1 ]; _ck $? provenance-allowed-a-merge-of-no-PR
   out="$(main_provenance_step 1 - docs/ir-slice-3.md 3381d25 2>&1)"
@@ -3053,6 +3072,11 @@ while :; do
       2>/dev/null)" || die "could not ask GitHub which PR merged $prov_p2; provenance unknown, refusing"
     case "$prov_count" in ''|*[!0-9]*) die "unreadable PR association for $prov_p2; refusing" ;; esac
     [ "$prov_count" -ge 1 ] && prov_v=yes || prov_v=no
+    if [ "$prov_v" = no ] && prov_n2="$(main_provenance_subject_pr "$(git log -1 --format=%s "$prov_c")")"; then
+      prov_rows="$(gh api "repos/$REPO/pulls/$prov_n2" --jq '[.merged_at // "", .base.ref, .head.sha] | @tsv' 2>/dev/null)" ||
+        die "could not ask GitHub about #$prov_n2, which $prov_c names; provenance unknown, refusing"
+      if main_provenance_pr_ok "$prov_p2" "$prov_rows"; then prov_v=yes; fi
+    fi
   else
     prov_files="$(git diff-tree --no-commit-id --name-only -r "$prov_c")"
   fi

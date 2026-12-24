@@ -3266,6 +3266,8 @@ run_pkg_check_build_located issue1915_renamed_generic_alias_reject 2 geo__child 
 run_pkg_check_build_located issue1922_decl_beside_projection_reject 3 main "duplicate name"
 run_pkg_check_build_located issue1922_projection_beside_projection_reject 3 main "duplicate name"
 run_pkg_check_build_located issue1922_decl_beside_alias_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1777_alias_then_projection_reject 2 main "duplicate name"
+run_pkg_check_build_located issue1777_projection_then_alias_reject 2 main "duplicate name"
 run_pkg_exit issue1922_projection_overload issue1922-projection-overload 42
 
 run_tool15_manifest_handle
