@@ -12996,7 +12996,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     if gv_i < nargs {
       gv_e := arg_expr_at(args_head, gv_i, a)
       mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-      if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+      if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
       if gv_ty.n != 0 {
         gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
         gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
@@ -18573,19 +18573,21 @@ generic_value_arg_idx := fn(args_head : Option(ptr(mut Arg)), decls : ptr(rt::Ve
   leading_type_arg_count(args_head, decls, src, a)
 }
 
-## A struct LITERAL's static type span — its constructor NAME `S` (the `(` sits past `cl`), the same
-## fact `expr_type_span`'s `StructLit` arm reads on the emit side. 0/0 for every other expression.
+## The type a constructor expression names: `S` of a struct literal `S(…)` (the `(` sits past `cl`), `E` of
+## an enum literal `E.V(…)` (#2134: an untyped `E.One(7)` left a generic overload set to its last member).
+## 0/0 for every other expression.
 ## Split out so the mono PRE-PASS and the EMIT pass type a generic call's first value argument
 ## through the SAME ladder (#472): the receiver pair `recv_full_pre`/`recv_full_emit` plus this. A
 ## shape one pass can type and the other cannot is not a harmless miss — it makes the recorded
 ## instance and the emitted call name different symbols, which was measured while building this fix
 ## as `undefined reference to repA__pick__u64__type_A` (the emit side read a struct literal that the
 ## pre-pass's Var-only resolver declined).
-struct_lit_type_span := fn(e : ptr(Expr)) -> CSpan {
+ctor_type_span := fn(e : ptr(Expr)) -> CSpan {
   match deref(e) {
     Expr::StructLit(cs, cl, nf, fhead) => { return CSpan(s = cs, n = cl) }
+    Expr::EnumLit(es, el, vs, vl, np, phead) => { return CSpan(s = es, n = el) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CSpan(s = 0, n = 0) }
   }
@@ -20209,7 +20211,8 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
 }
 
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
-## (`expr_type_span`) must equal the corresponding parameter's normalized base type; an argument
+## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
+## normalized base type; an argument
 ## whose type is not inferable (a bare literal) matches any parameter (a wildcard). Parameters live
 ## in `deref(cx.mar)`; the Arg nodes live in the emit arena `a`.
 overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> bool {
@@ -20223,7 +20226,8 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
           Some(gq) => {
             pm := deref(param_p(pq))
             an := deref(arg_p(gq))
-            at := expr_type_span(an.e, cx)
+            mut at := expr_type_span(an.e, cx)
+            if at.n == 0 { at = ctor_type_span(an.e) }
             if at.n != 0 {
               pb := base_type_name(cx.src, pm.ts, pm.tl)
               if not norm_type_eq(cx.src, at.s, at.n, pb.s, pb.n) { return false }
@@ -22917,7 +22921,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         if gv_i < nargs {
           gv_e := arg_expr_at(args_head, gv_i, a)
           mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-          if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+          if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
           if gv_ty.n != 0 {
             gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
             gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)

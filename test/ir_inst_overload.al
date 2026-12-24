@@ -5,8 +5,8 @@
 ## would not link, and a member bound to the wrong body answers its own code.
 ##   * `pick`: three members, two of one arity told apart by a struct parameter, the third longer,
 ##     each at two instances (`u64`, `u8`);
-##   * `tag`: two members, one taking an enum, one a struct. The enum goes through a typed local: an
-##     enum-literal argument makes the legacy caller pick the last-declared member (#2134);
+##   * `tag`: two members, one taking an enum, one a struct. The enum comes from a typed local and
+##     as a literal, whose type is `E` too (Functions §1.4; it took the last-declared member, #2134);
 ##   * a parameter spelled with no type parameter is the same in every instance, so a struct or enum
 ##     one arrives as a plain function's aggregate parameter (the address of a caller-owned copy).
 ## Each row is its own function, so one the IR does not take leaves the others measured; 42 when all hold.
@@ -37,6 +37,8 @@ tags := fn() -> u64 {
   e2 : E = E.Two(2, 3)
   if tag(u64, e1) != 7 { return 16 }
   if tag(u64, e2) != 23 { return 17 }
+  if tag(u64, E.One(7)) != 7 { return 19 }
+  if tag(u64, E.Two(2, 3)) != 23 { return 20 }
   if tag(u64, A(x = 1)) != 101 { return 18 }
   0
 }
