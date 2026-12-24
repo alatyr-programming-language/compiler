@@ -7358,6 +7358,7 @@ run_a64 enum_disc_pin_high 42
 run_rv64 enum_disc_pin_high 42
 run_wat enum_disc_pin_high 42
 check_located reject_repr_pin_too_wide 4
+run enum_repr_guard_false 42
 check_located reject_enum_disc_run_past_64 4
 ## §8 a layout attribute misplaced AFTER the `:` (`v : @offset(0) u32`) is a fail-loud parse error — the
 ## canonical surface is the PREFIX `@offset(0) v : u32`. Formerly silently dropped (a wrong-layout

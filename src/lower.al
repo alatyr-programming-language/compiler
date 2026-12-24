@@ -34027,7 +34027,9 @@ pub validate_repr := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
-    if d.kind == 3 {
+    ## Comptime §9.2: the body of a declaration whose `when` is false is not checked.
+    excluded := ir::expr_present(d.when_cond) and decl_guard_fold(d.when_cond, src) == 0
+    if d.kind == 3 and not excluded {
       ## spec Types §6.2 — "Two variants resolving to the same value are ill-formed." A duplicate
       ## effective discriminant (a `= N` pin colliding with another pin or an auto-incremented value) is
       ## a compile diagnostic: fail LOUD here at build time rather than emit an ambiguous tag. An
