@@ -1,4 +1,4 @@
-50
+52
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -283,5 +283,12 @@
 # and answers the fixture's `## expect: run 42`; legacy x86's emit_fn still refuses the declaration
 # initializer. The IR track takes no legacy-x86 fixes (#980):
 #     test/ir_try_agg_payload.al                         legacy build 1   default run 42   (#2183)
+#
+# It was 50 and it is 52 because two fixtures of reproducers main already fixes are new. The default
+# answers each fixture's `## expect: run 42`, as aarch64, riscv64 and wasm do; legacy x86 refuses the
+# enum-literal scrutinee and the index into an inferred array copy. The IR track takes no legacy-x86
+# fixes (#980):
+#     test/issue855_enum_literal_payloads.al             legacy build 1   default run 42   (#855)
+#     test/issue1343_inferred_array_copy.al              legacy build 1   default run 42   (#1343)
 #
 # Lowering the number means fixing a row, not editing this file.
