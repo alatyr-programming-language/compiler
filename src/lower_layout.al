@@ -874,7 +874,7 @@ mut _layout_cache_dc : usize = 0
 layout_cache_use := fn(decls : ptr(rt::Vec), cnt : usize) {
   dkey := unchecked bitcast(usize, deref(decls).data)
   if _layout_cache_d == dkey and _layout_cache_dc == cnt { return }
-  mut i := 0
+  mut i : usize = 0
   while i < 512 {
     _sdc_n[i] = 0
     _edc_n[i] = 0
@@ -4551,6 +4551,36 @@ pub DECL_KIND_TEST : u8 = 5
 ## through such a cell.
 pub global_has_scalar_cell := fn(d : Decl) -> bool {
   d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and d.name_len != 0 and ex_value_is_scalar(d.value)
+}
+## The value a brand constructor call `B(v)` wraps, `v`: a brand has its underlying type's exact
+## representation (Types §4.4), so `v`'s word is the call's word. None for any other expression, for a
+## call that is not one argument, and for a `@require` type, whose construction runs a predicate (§8.1).
+pub brand_ctor_value := fn(decls : ptr(rt::Vec), src : ptr(u8), v : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(v) {
+    Expr::Call(cs, cl, n, ah) => {
+      if n != 1 or brand_underlying(decls, src, cs, cl).n == 0 or require_pred(decls, src, cs, cl).n != 0 { return Option(ptr(Expr)).None }
+      match ah {
+        Some(gq) => {
+          ga := deref(ast::arg_p(gq))
+          Option(ptr(Expr)).Some(ga.e)
+        }
+        None => { Option(ptr(Expr)).None }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(ptr(Expr)).None }
+  }
+}
+## #1960: is module declaration `d` a `mut` global initialized by a brand constructor over a literal
+## (`mut T : rt::WTab = rt::WTab(0)`)? x86_64's data emitter gives it the one word a scalar global has,
+## holding that literal (`lower::global_init_value`). aarch64, riscv64 and wasm give it no cell
+## (`global_has_scalar_cell` is their test), so only x86_64's selector addresses it.
+pub global_has_brand_cell := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn or d.kind != DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 { return false }
+  if not ast::local_is_mut(src, d.name_start) { return false }
+  match brand_ctor_value(decls, src, d.value) { Some(v) => { ex_value_is_scalar(v) }; None => { false } }
 }
 ## Is module declaration `d` a `mut` global DECLARED with a niche-folded type
 ## (`mut G : Option(ptr(T)) = Option.None`, #823)? Types §6.2 makes such a type exactly pointer-width,

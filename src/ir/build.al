@@ -1102,16 +1102,23 @@ ib_bx_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : u
   }
   ib_no(bp, e, NyWhy.NwOutside)
 }
+## Whether module value `d` is a one-word scalar cell its symbol names: a literal's, or (#1960) a brand
+## constructor's over a literal, which only x86_64 lays down (the other selectors refuse its `addr @G`).
+ib_global_cell := fn(bp : ptr(mut IbB), d : Decl) -> bool {
+  lower_layout::global_has_scalar_cell(d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d)
+}
 ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize) -> Option(VRegId) {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   mutable := ast::local_is_mut(src, d.name_start)
   ## A mutable module scalar is a place (slice 3b): read from its one-word cell, never folded.
-  if (mutable and not lower_layout::global_has_scalar_cell(d)) or ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) {
+  if (mutable and not ib_global_cell(bp, d)) or ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) {
     return ib_no(bp, e, NyWhy.NwOutside)
   }
   k := ib_ty(bp, e)?
-  lit : Option(i64) = ib_num_value(d.value)
+  mut lit : Option(i64) = ib_num_value(d.value)
+  ## #1960: a brand constructor over a literal is that literal's word.
+  match lower_layout::brand_ctor_value(ib_b_decls(bp), src, d.value) { Some(bv) => { lit = ib_num_value(bv) }; None => {} }
   match lit {
     Some(v) => { if not mutable { d := ib_konst(bp, a, k, ib_canon(v, k)); return Option(VRegId).Some(d) } }
     None => {}
@@ -2646,7 +2653,7 @@ ib_by_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -
 ## own is passed:
 ## - a local in a frame object (`ib_scan_place_args` put it there; `ib_mem_local` keeps its word canonical);
 ## - a scalar `out` / `in out` parameter passed on: the caller's address it already holds;
-## - a mutable module scalar's one-word cell (`global_has_scalar_cell`);
+## - a mutable module scalar's one-word cell (`ib_global_cell`);
 ## - a one-word field of a WORD-tier struct place, every field of which is an 8-byte slot (`ib_place_of`);
 ## - a one-word element of a word array (`ib_arr_place`, stride 8); the index is evaluated and checked here.
 ## Anything else answers None and the call is refused (`ECallArgMode`): a narrow field or element (the
@@ -2682,7 +2689,7 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
           di := usize(x)
           src := ib_b_src(bp)
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-          if ast::local_is_mut(src, d.name_start) and lower_layout::global_has_scalar_cell(d) and not ast::binding_is_comptime(src, d.name_start) {
+          if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) and not ast::binding_is_comptime(src, d.name_start) {
             r = Option(VRegId).Some(ib_global_addr(bp, a, di, d))
           }
         }
@@ -8717,9 +8724,12 @@ ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
       di := usize(x)
       src := ib_b_src(bp)
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-      if ast::local_is_mut(src, d.name_start) and lower_layout::global_has_scalar_cell(d) {
+      if lower_layout::global_has_folded_ptr_cell(d, src) { ib_store_folded_global(bp, a, h, di, d, v); return }
+      if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) {
         lts := ast::local_type_span(src, d.name_start, d.name_len)
-        mut ko : Option(IbKS) = ib_name_ks(src, lts.s, lts.n)
+        ## `ib_field_ks`: a brand or alias over a kernel integer is that integer, a float brand is refused.
+        mut ko : Option(IbKS) = Option(IbKS).None
+        if lts.n != 0 { ko = ib_field_ks(ib_b_decls(bp), src, lts.s, lts.n) }
         ## When the declaration has no type annotation (`mut X := 0`), `local_type_span` returns an
         ## empty span and `ib_name_ks` gives None.  Fall back to the declaration's initializer expression,
         ## which `global_has_scalar_cell` already constrains to Num or BoolLit.
@@ -8732,6 +8742,33 @@ ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
       ib_refuse_assign(bp, h, Construct.SAssignGlobal)
     }
     None => { ib_refuse_assign(bp, h, Construct.SAssignUnbound) }
+  }
+}
+## #1960: `G = v` of a `mut` global of a niche-folded type (`ib_folded_global`), the write beside
+## `ib_folded_global_read`: `v` is built as an object of the annotated type, then its ONE word (Types
+## §6.2) is copied to `addr @G`. The value is complete before the store, so `G = next(G)` reads the old one.
+ib_store_folded_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), di : usize, d : Decl, v : ptr(Expr)) {
+  lts := ast::local_type_span(ib_b_src(bp), d.name_start, d.name_len)
+  sto : Option(IbSt) = ib_agg_named(bp, a, lts.s, lts.n)
+  match sto {
+    Some(st) => {
+      if st.size != 8 { ib_refuse_assign(bp, h, Construct.SAssignGlobal); return }
+      vo : Option(IbObj) = ib_agg(bp, a, v, st)
+      match vo {
+        Some(o) => {
+          pa := ib_global_addr(bp, a, di, d)
+          mut it := inst0(Op.OpCopy)
+          opa := o_vreg(pa)
+          ofr := o_frame(o.fr)
+          set_a(it, opa)
+          set_b(it, ofr)
+          it.n = st.size
+          i := emit(ib_b_f(bp), a, it)
+        }
+        None => {}
+      }
+    }
+    None => { ib_refuse_assign(bp, h, Construct.SAssignGlobal) }
   }
 }
 ib_store_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, d : Decl, k : IbKS, v : ptr(Expr)) {
@@ -8951,15 +8988,18 @@ ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in o
     if ib_span_is_fixed_array(src, s, n) { return IbAggRet.ArNo(Construct.CSigResultArray) }
     return IbAggRet.ArNo(Construct.CSigResultView)
   }
-  ## Slice 4b: an enum result is returned in up to eight result registers, tag first — the legacy
-  ## emitters' register enum-return convention (measured: aarch64 x0..x7, riscv64 a0..a7).
+  ## Slice 4b: an enum result is its layout's words, tag first. No ceiling, as for a struct's (#1813,
+  ## `ib_agg_ret_struct`): each selector maps the words onto its target's convention or declines. The
+  ## twins return up to eight in registers (measured: aarch64 x0..x7, riscv64 a0..a7) and decline more,
+  ## wasm too; x86_64 returns seven in registers and more through legacy's hidden pointer
+  ## (`sx_sret_words`).
   eo : Option(IbSt) = ib_enum_named_in(decls, src, a, s, n, fc)
   match eo {
     Some(est) => {
       ## `ib_enum_named_in` answers a size of one word per tag and widest-variant component, or the
       ## one folded word, so `ew` is never 0; the `== 0` only keeps the bound the convention always had.
       ew := est.size / 8
-      if ew == 0 or ew > 8 { return IbAggRet.ArNo(Construct.CSigResultWide) }
+      if ew == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
       return IbAggRet.ArWords(ew)
     }
     None => {
@@ -9030,7 +9070,7 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   ## The register-return set is aarch64 x0..x7 and riscv64 a0..a7 (`sa_agg_ret` / `sr_agg_ret`: `if
   ## w == 0 or w > 8`), whose selectors decline a wider struct until its sret convention is measured;
   ## x86_64's legacy register set holds seven (`fn_returns_struct`, `sx_agg_ret`), and from eight words
-  ## its selector takes legacy's hidden-pointer convention (`sx_sret`). An enum keeps its ceiling above.
+  ## its selector takes legacy's hidden-pointer convention (`sx_sret`).
   if nf == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
   if lower_layout::struct_words(decls, src, s, n, a) != cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }

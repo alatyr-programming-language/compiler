@@ -1865,7 +1865,7 @@ pub Construct := enum {
   ## rather than folded into a family.
   ## The aggregate-result family (#1033): one arm per cause `ir::build`'s `ib_agg_ret` refuses, so the
   ## census ranks the causes instead of one label that named width for all of them.
-  CSigResultWide, CSigResultEmpty, CSigResultLevered, CSigResultUnresolved, CSigResultGeneric,
+  CSigResultEmpty, CSigResultLevered, CSigResultUnresolved, CSigResultGeneric,
   CSigResultArrayField, CSigResultNarrowField, CSigResultBrandField, CSigResultFloatField, CSigResultAggField,
   CSigResultView, CSigResultArray, CSigResultScalarAlias, CSigResultFloat, CSigResultFnType, CSigResultNever,
   CSigResultEnumInstance, CSigResultEnum, CSigResultTuple,
@@ -1911,7 +1911,6 @@ pub construct_name := fn(c : Construct) -> str {
     CInstSig => { "generic instance: a parameter or result outside the scalar convention" }
     CInstSpell => { "generic instance: the body spells a type parameter or holds a comptime/lambda construct" }
     CSignature => { "signature (a parameter or result that is not a kernel scalar)" }
-    CSigResultWide => { "signature: aggregate result wider than eight words" }
     CSigResultEmpty => { "signature: aggregate result with no fields" }
     CSigResultLevered => { "signature: byte-layout (@packed/@offset/@endian or narrow-tier) struct result" }
     CSigResultUnresolved => { "signature: result type names nothing the builder resolves here" }
