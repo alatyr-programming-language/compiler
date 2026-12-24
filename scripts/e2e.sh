@@ -1735,6 +1735,42 @@ run_rv64() { # name, want
   if [ "$got" = "$2" ]; then echo "ok   $1(rv64): $got"; else echo "FAIL $1(rv64): got $got want $2"; fail=1; fi
 }
 
+# #2287: a program of `$E2E_TEST` that ends in a panic, on both cross targets: exit code 1, and exactly the
+# message on stderr. `run_a64` and `run_rv64` drop stderr, so a lost or cut message would pass them.
+run_twins_panic() { # name, want-stderr
+  local src="$E2E_TEST/$1.al" want="$2" t emu tri s o elf err got
+  [ -f "$src" ] || { echo "MISS $1: no $src"; fail=1; return; }
+  for t in aarch64 riscv64; do
+    tri="$t-unknown-linux-gnu"; emu="qemu-$t"
+    command -v "$tri-as" >/dev/null 2>&1 && command -v "$emu" >/dev/null 2>&1 || { echo "skip $1($t-panic): $t toolchain absent"; continue; }
+    s="$T/e2e_${t}_panic_$1.s"; o="$T/e2e_${t}_panic_$1.o"; elf="$T/e2e_${t}_panic_$1.elf"; err="$T/e2e_${t}_panic_$1.stderr"
+    "$CC" "$t" "$src" > "$s" 2>/dev/null || { echo "FAIL $1($t-panic): emit"; fail=1; continue; }
+    "$tri-as" "$s" -o "$o" 2>/dev/null || { echo "FAIL $1($t-panic): as"; fail=1; continue; }
+    "$tri-ld" "$o" -o "$elf" 2>/dev/null || { echo "FAIL $1($t-panic): ld"; fail=1; continue; }
+    _e2e_exec "$emu" "$elf" >/dev/null 2>"$err"; got=$?
+    if _e2e_runtime_failure "$1($t-panic)" "$got"; then continue; fi
+    if [ "$got" = 1 ] && [ "$(<"$err")" = "$want" ]; then echo "ok   $1($t-panic): message and exit 1"
+    else echo "FAIL $1($t-panic): exit $got stderr=[$(<"$err")] want 1/[$want]"; fail=1; fi
+  done
+}
+## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
+issue2287_panic_message_test() {
+  run_twins_panic issue2287_panic_targets 'no way on'
+  local d="$T/issue2287_panic_message_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2287_panic_message: scratch"; fail=1; return; }
+  cat > "$d/issue2287_panic_str.al" <<'EOF'
+main := fn() -> u64 {
+  mut m := "first"
+  m = "the second one"
+  panic(m)
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_twins_panic issue2287_panic_str 'the second one'
+}
+
 # §8.3 riscv64 print: run under qemu-riscv64, check BOTH stdout and exit code.
 run_rv64_out() { # name, want-out, want-exit
   command -v riscv64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-riscv64 >/dev/null 2>&1 || { echo "skip $1: riscv64 toolchain absent"; return; }
@@ -14925,6 +14961,8 @@ run issue2088_store_global_order 32
 run_a64 issue2088_store_global_order 32
 run_rv64 issue2088_store_global_order 32
 run_wat issue2088_store_global_order 32
+## #2287: `panic` on the two cross targets, its message included.
+issue2287_panic_message_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has

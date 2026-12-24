@@ -282,8 +282,9 @@ EOF
 }
 
 # The same runner on the two cross targets: every test runs, the summary counts, the status counts.
-# Their backends do not lower a `panic` message or a `str` payload, so only what the test itself wrote is
-# due as detail; QEMU's own line about a trapped child is not compared.
+# Their legacy emitters, which build every test body, lower neither a `panic` message (#2287) nor a `str`
+# payload, so only what the test itself wrote is due as detail; QEMU's own line about a trapped child is not
+# compared.
 run_cross_test_report() {
   tmp=$(mktemp -d)
   mkdir -p "$tmp/src"
