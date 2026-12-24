@@ -4901,7 +4901,7 @@ ir1723_alias_deref_test() {
 ir38_deref_test() {
   local rep="$T/ir38_deref.ir" ok=1 f fn
   for f in "ir38_deref_inferred_local via_call via_addr" "ir38_deref_field_ptr by_value by_ptr" \
-           "ir38_deref_payload_ptr opt_sum ref_sum" "ir38_deref_recorded_enum by_local by_payload by_field"; do
+           "ir38_deref_payload_ptr opt_sum ref_sum" "ir38_deref_recorded_enum by_local by_payload by_field by_param"; do
     set -- $f
     local base="$1"; shift
     "$CC" ir "$E2E_TEST/$base.al" > "$rep" 2>/dev/null || { echo "FAIL ir38_deref/$base: ir rc=$?"; fail=1; ok=0; continue; }
@@ -7793,6 +7793,22 @@ check_reject_has value_expr_assign_call_reject "or a pointer dereference [module
 build_reject_has value_expr_assign_array_lit_reject "or a pointer dereference [module value_expr_assign_array_lit_reject, at line 12"
 check_reject_has value_expr_assign_array_lit_reject "or a pointer dereference [module value_expr_assign_array_lit_reject, at line 12"
 check_reject_has reject_cf13_opposite_sign_range "integers of opposite signedness"
+## #2061 -- the other ranges with no common type: a brand and another type, two brands, a constant bound
+## that does not fit the other's type; and `comptime for` by the same rule. The wider bound types `i`.
+check_build_located reject_cf13_brand_range 9 "brand conversion"
+check_build_located reject_cf13_two_brands_range 10 "brand conversion"
+check_build_located reject_cf13_neg_literal_bound 7 "type mismatch"
+check_build_located reject_cf13_wide_literal_bound 7 "type mismatch"
+check_build_located reject_cf13_const_expr_bound 7 "type mismatch"
+check_build_located reject_cf13_comptime_for_range 9 "integers of opposite signedness"
+run cf13_range_elem_is_wider_bound 42
+run_a64 cf13_range_elem_is_wider_bound 42
+run_rv64 cf13_range_elem_is_wider_bound 42
+run_wat cf13_range_elem_is_wider_bound 42
+run cf13_range_const_expr_bound 42
+run_a64 cf13_range_const_expr_bound 42
+run_rv64 cf13_range_const_expr_bound 42
+run_wat cf13_range_const_expr_bound 42
 check_accept cf13_same_sign_range_widen
 run cf13_same_sign_range_widen 42
 run_a64 cf13_same_sign_range_widen 42
@@ -10313,7 +10329,7 @@ run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
 ## #1992: an enum result of three to seven words crosses between IR-built and legacy functions in
 ## legacy's register convention, on both sides of a call.
-check_ir_took ir_enum_wide_result mk_k mk_p mk_t mk_6 fwd_p ci main
+check_ir_took ir_enum_wide_result mk_k mk_p mk_t mk_6 mk_7 fwd_p ci main
 ## #1865: `bytes(x)[i]` and a runtime-indexed module-global word array (`check_ir_index`).
 check_ir_index
 ## #1992: an array global laid out one word per element is addressed from the shared IR on x86_64, its
@@ -10371,6 +10387,16 @@ check_ir_took ir_if_divergent_branch seq arm tally main
 ## (the parent refused each at `expr AddrOf`, and its legacy emitter answered #1812's 0).
 check_ir_took ir_addr_array_local words alias bytes_at inferred
 check_ir_took issue1812_ptr_byte_array_local main
+## #2191: a call to an `@abi(syscall)` declaration, built from the shared IR on x86_64. wasm has no
+## system calls and refuses the program (its row is in scripts/known-deviations.tsv).
+run ir_syscall_call 42
+run_a64 ir_syscall_call 42
+run_rv64 ir_syscall_call 42
+check_ir_took ir_syscall_call put anon drop bad
+run ir_enum_sret 42
+check_ir_took ir_enum_sret mk wide fwd rd
+run ir_global_word_cells 42
+check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
@@ -12611,6 +12637,11 @@ run comptime_for_unchecked_bound 42
 run_a64 comptime_for_unchecked_bound 42
 run_rv64 comptime_for_unchecked_bound 42
 run_wat comptime_for_unchecked_bound 42
+## #1506: a literal-only bound outside `i64` is refused at its line on every surface, never unrolled 0 times.
+build_reject_has reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
+emit_reject_has aarch64 reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
+emit_reject_has riscv64 reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
+emit_reject_has wat reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
 build_reject_has reject_comptime_for_runtime_bound "range bound is not comptime-known"
 ## #684: a zero divisor in a range bound is a located diagnostic (Comptime §2.6), under `unchecked`
 ## too; x86 died with SIGFPE and the twins unrolled zero times. The twins now trap, never loop 0 times.
@@ -14822,11 +14853,21 @@ run issue719_generic_enum_direct_arg 42
 run_a64 issue719_generic_enum_direct_arg 42
 run_rv64 issue719_generic_enum_direct_arg 42
 run_wat issue719_generic_enum_direct_arg 42
+## #719: the same with a multi-word payload.
+run issue719_multiword_enum_direct_arg 42
+run_a64 issue719_multiword_enum_direct_arg 42
+run_rv64 issue719_multiword_enum_direct_arg 42
+run_wat issue719_multiword_enum_direct_arg 42
 ## #855: an enum literal as a match scrutinee.
 run issue855_enum_literal_match 42
 run_a64 issue855_enum_literal_match 42
 run_rv64 issue855_enum_literal_match 42
 run_wat issue855_enum_literal_match 42
+## #1478: a field of an element of an array built by calls.
+run issue1478_call_built_array_elements 12
+run_a64 issue1478_call_built_array_elements 12
+run_rv64 issue1478_call_built_array_elements 12
+run_wat issue1478_call_built_array_elements 12
 ## #2088: a module-global element store evaluates its index before its value.
 run issue2088_store_global_order 32
 run_a64 issue2088_store_global_order 32
@@ -14843,6 +14884,23 @@ check_build_located issue2051_not_exhaustive_neg 6 "no arm is seen to take the R
 check_build_located issue2051_dead_arm_neg 8 "this \`match\` arm can never run"
 check_build_located issue2051_aggregate_value_neg 7 "whose value is a \`str\`, a struct or another aggregate"
 check_build_located issue2051_binding_name_neg 10 "must bind a payload component under one name"
+
+## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
+## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
+## ended the name means the module function again.
+check_build_located issue2027_block_callee_neg 8 "type mismatch"
+check_build_located issue2027_for_callee_neg 6 "type mismatch"
+check_build_located issue2027_expr_body_callee_neg 4 "type mismatch"
+check_build_located issue2027_f64_callee_neg 6 "type mismatch"
+check_build_located issue2027_loop_value_callee_neg 7 "type mismatch"
+check_build_located issue2027_loop_value_nested_callee_neg 7 "type mismatch"
+check_build_located issue2027_lambda_param_callee_neg 6 "type mismatch"
+check_build_located issue2027_comptime_if_callee_neg 7 "type mismatch"
+check_build_located issue2027_comptime_for_callee_neg 8 "type mismatch"
+run issue2027_closed_block_ok 42
+run_a64 issue2027_closed_block_ok 42
+run_rv64 issue2027_closed_block_ok 42
+run_wat issue2027_closed_block_ok 42
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.

@@ -6449,6 +6449,20 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
   fhead
 }
 
+## Past the rest of the type whose head token was just taken: to the end of the `(…)` or `[…]` it opens.
+## Only an ADJACENT `(` belongs to the head (`tok_adjacent`): on the next line it opens a projection.
+skip_type_rest := fn(in out pc : PC) {
+  mut depth : usize = 0
+  if tok_at(pc, pc.idx - 1).kind == 14 { depth = 1 }   ## kind-literal-ok: '[', the head itself
+  loop {
+    k := cur(pc).kind
+    if k == 0 or depth == 0 and (k != 10 or not tok_adjacent(pc, pc.idx)) { return }   ## kind-literal-ok: EOF; '(' after the head
+    if k == 10 or k == 14 { depth += 1 }               ## kind-literal-ok: '(' '['
+    if k == 11 or k == 15 { depth = depth - 1 }        ## kind-literal-ok: ')' ']'
+    pc.idx += 1
+    if depth == 0 { return }
+  }
+}
 pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, ParseErr) {
   ## `@limits(<limit>, …)` — the translation unit's orthogonal-limit contract (I5/I9, FND-10/11). Parsed
   ## as its OWN kind-0 marker decl (alias-shaped: `value = Num(0)`, `ret_ts/ret_tl` = the FIRST limit's
@@ -7303,6 +7317,10 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     if saw_ct and str_eq(str_at(pc.src + rt.start, rt.len), "type") == false and is_opnm == false {
       panic("selfhost: a `comptime` value parameter is only supported on a type-function (`fn(comptime N : u64) -> type { … }`) or a glyph-named operator fn in this slice — generic named runtime fns over comptime values are a later slice")
     }
+    ## #2214 — a declaration without a body ends with its result type, which may be more than the head `rt`
+    ## holds: the argument list of `ptr(T)` / `Result(T, E)`, the rest of `[T]` / `[T; N]`. With a body the
+    ## skip to its `{` below takes that rest.
+    if (is_extern or is_syscall) and rt.len != 0 { skip_type_rest(pc) }
     ## An `@extern` fn has NO body — the `-> R` is the whole declaration (the definition is external).
     ## Emit an ORDINARY kind-1 Decl with an empty body: the lower routes calls to it to the external
     ## symbol (`extern_symbol`) and skips emitting a (non-existent) body. Kind 1 (not a new kind) so the

@@ -10,7 +10,30 @@ area := fn(s : Shape) -> u64 {
     Shape::Box(w, h) => { u64(w) * u64(h) }
   }
 }
+## #1343: `ys := xs` infers the array type (Declarations §3.2), so `ys[i]` indexes the copy: integer
+## elements, enum elements, and a copy that stays separate from its source.
+C := enum { R, G, B }
+copy_ints := fn() -> u64 {
+  xs : [u64; 2] = [7, 42]
+  ys := xs
+  ys[1]
+}
+copy_enums := fn() -> u64 {
+  xs : [C; 2] = [C.B, C.G]
+  ys := xs
+  match ys[0] { R => { return 1 }; G => { return 2 }; B => { return 42 } }
+  3
+}
+copy_separate := fn() -> u64 {
+  mut xs : [u64; 2] = [7, 42]
+  ys := xs
+  xs[1] = 5
+  ys[1]
+}
 main := fn() -> u64 {
+  if copy_ints() != 42 { return 101 }
+  if copy_enums() != 42 { return 102 }
+  if copy_separate() != 42 { return 103 }
   mut ss : [Shape; 3] = [Shape.Dot, Shape.Line(5), Shape.Box(2, 3)]
   mut r : u64 = 0
   mut k : usize = 0
