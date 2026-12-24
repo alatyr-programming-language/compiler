@@ -1554,6 +1554,15 @@ which needs no generic struct:
   An IR-built caller also checks that the spelling resolves alike from its module and from the
   generic's (`type_span_resolves_alike`).
 
+**Slice 6 (`out` and `in out` parameters).** An instance's by-place parameter takes a plain function's
+convention at the type the instance gives it. A scalar one arrives as the address of the caller's place
+(#1962), and the caller passes that address: `ib_param_takes_place` judges a parameter spelled exactly as a
+type parameter at the argument the call writes, both when the scan marks the locals whose address is
+passed and when the call passes it. A struct or enum one arrives as any aggregate parameter does. An
+aggregate parameter that names no type parameter is a plain function's parameter in every instance, so an
+IR-built caller passes it as such, when its name resolves alike from the caller's module. Assigning a
+whole struct into an `in out T` stays refused (#1637).
+
 The remaining instances follow by measured share: `str` and type applications as arguments, a body that spells `T`
 (it needs the spelling substituted, from sema's spelling records), and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
