@@ -49,7 +49,7 @@ pub cstring := fn(a : ptr(mut Arena), s : str) -> usize {
     Result::Err(e) => { panic("cstring: allocator out of memory") }
   }
   aa := deref(a)
-  base := get(u8, aa, Handle(u8)(idx = bidx))
+  base := base::alloc::get(u8, aa, Handle(u8)(idx = bidx))
   dst := unchecked bitcast(usize, base)
   src := unchecked bitcast(usize, bs.ptr)
   mut i : usize = 0
@@ -78,7 +78,7 @@ pub ptr_array := fn(a : ptr(mut Arena), ptrs : Slice(usize)) -> usize {
     Result::Err(e) => { panic("ptr_array: allocator out of memory") }
   }
   aa := deref(a)
-  base := get(u8, aa, Handle(u8)(idx = bidx))
+  base := base::alloc::get(u8, aa, Handle(u8)(idx = bidx))
   dst := unchecked bitcast(usize, base)
   mut i : usize = 0
   while i < count {
@@ -144,7 +144,7 @@ pub run := fn(path : str, args : Slice(str), a : ptr(mut Arena)) -> isize {
       Result::Err(e) => { exit(127) }
     }
     aa := deref(a)
-    base := get(u8, aa, Handle(u8)(idx = bidx))
+    base := base::alloc::get(u8, aa, Handle(u8)(idx = bidx))
     tbase := unchecked bitcast(usize, base)
     p0 := unchecked bitcast(ptr(mut usize), tbase)
     deref(p0) = path_c
@@ -173,7 +173,7 @@ pub run := fn(path : str, args : Slice(str), a : ptr(mut Arena)) -> isize {
     Result::Err(e) => { return neg1 }
   }
   aa := deref(a)
-  sbase := get(usize, aa, Handle(usize)(idx = sidx))
+  sbase := base::alloc::get(usize, aa, Handle(usize)(idx = sidx))
   sp := unchecked bitcast(usize, sbase)
   sw := unchecked bitcast(ptr(mut usize), sp)
   deref(sw) = 0
