@@ -1090,6 +1090,10 @@ set_arm_body_stmts := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), bs : Option(p
   o := deref(arm_p(h))
   deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = bs, hi = o.hi, braced = o.braced)
 }
+set_arm_hi := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), v : i64) {
+  o := deref(arm_p(h))
+  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = o.body_stmts, hi = v, braced = o.braced)
+}
 
 ## Read a scalar-literal pattern ENDPOINT under the cursor and advance past it (Control Flow §5.4):
 ## a char literal `'a'` (kind 41, decoded to its codepoint), a negative integer `-N` (kind 17 then
@@ -1239,9 +1243,6 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
 ## `fmt` reprints the pattern as written, so its parse keeps the arms (`compile_file_fmt`).
 mut P_PAT_KEEP : bool = false
 pub set_keep_patterns := fn(on : bool) { P_PAT_KEEP = on }
-## Token index where a function's result expression starts, the operand of `return` or the trailing
-## expression: a `match` there IS the result (`lit_group` marks one anywhere else, `ARM_PAYLOAD_TEST`).
-mut P_RESULT_AT : usize = 0
 ## How many payload literals `parse_pat_alt` has read; both arm loops compare it around one pattern.
 mut P_PAYLIT : usize = 0
 
@@ -1787,22 +1788,52 @@ lit_taken_before := fn(pc : PC, head : Option(ptr(mut LitArm)), at : usize, am :
   false
 }
 
-## Does token `i`, the one after a `match`, end the expression: `}`, `;`, the end, or a fresh line?
-lit_ends_operand := fn(in out pc : PC, i : usize) -> bool {
-  k := tok_at(pc, i).kind
-  if k == 13 or k == 30 or k == 0 { return true }   ## kind-literal-ok: lexer integers (#1910)
-  tok_line_fresh(pc, i)
+## Parse an expression whose value no other code of the function reads: the function's result (the operand
+## of `return`, or the trailing expression), or an expression statement.
+p_result := fn(in out pc : PC) -> ptr(mut Expr) {
+  e := p_or(pc)
+  lit_unmark(pc.arena, e)
+  e
+}
+## `lit_group` marks every value `match` it rewrites (`ast::ARM_PAYLOAD_TEST`). Take the mark off the ones
+## whose value is `e`'s own: `e` itself, a branch of the `if` it is, an arm of the `match` it is.
+## The parsed tree decides: with a `.b` or a `?` after the arm list, on its line or on the next (Grammar
+## §2.6, SYN-12), `e` is that access and no longer the `match`.
+lit_unmark := fn(a : ptr(mut rt::Arena), e : ptr(Expr)) {
+  match deref(e) {
+    Expr::If(_c, t, f) => {
+      lit_unmark(a, t)
+      lit_unmark(a, f)
+    }
+    Expr::Match(_s, head) => {
+      mut r : Option(ptr(mut Arm)) = head
+      loop {
+        match r {
+          Some(q) => {
+            am := deref(arm_p(q))
+            if am.vl != 0 and am.hi == ast::ARM_PAYLOAD_TEST { set_arm_hi(a, q, 0) }
+            lit_unmark(a, am.body)
+            r = am.next
+          }
+          None => { break }
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
 }
 
 ## Re-read the arm list that starts at the cursor and answer its rewritten form (the band comment above);
+## the rewritten arms of a VALUE `match` are marked, and `p_result` takes the mark off a function's result;
 ## the cursor ends on the closing `}`. Asked only when an arm has a payload literal.
-p_lit_arms := fn(in out pc : PC, stmts : bool, mark : i64) -> Option(ptr(mut Arm)) {
+p_lit_arms := fn(in out pc : PC, stmts : bool) -> Option(ptr(mut Arm)) {
   recs := lit_arms(pc, stmts)
   close := pc.idx
   lit_reject_dead(pc, recs)
-  ## a result position is the whole operand: `match … { … }.len()` uses the value before it is returned
-  mut mk := mark
-  if not stmts and not lit_ends_operand(pc, close + 1) { mk = ast::ARM_PAYLOAD_TEST }
+  mut mk : i64 = ast::ARM_PAYLOAD_TEST
+  if stmts { mk = 0 }
   mut head : Option(ptr(mut Arm)) = Option.None
   mut tail : Option(ptr(mut Arm)) = Option.None
   mut r : Option(ptr(mut LitArm)) = recs
@@ -2660,7 +2691,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           match lstail { Some(lt0) => { set_stmt_next(pc.arena, stmt_last(lt0), Option.Some(ls)) }; None => { lshead = Option.Some(ls) } }
           lstail = Option.Some(ls)
         } else {
-          le := p_or(pc)
+          le := p_result(pc)
           if cur(pc).kind == 13 or cur(pc).kind == 0 { lbody = le }
           else {
             les := snode(pc.arena, Stmt.ExprStmt(le, Option.None))
@@ -2735,8 +2766,6 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## `match <cmp> { <int|_> => <cmp> ; … }` — arms in an arena-linked list (38 `=>`,
     ## 30 `;`, `_` wildcard ident). The form the self-host lexer's own dispatch uses.
     if tok_kw(pc, "match") {
-      mut mark : i64 = ast::ARM_PAYLOAD_TEST   ## read by `p_lit_arms` alone (#2051)
-      if pc.idx == P_RESULT_AT { mark = 0 }
       pc.idx = pc.idx + 1                 ## 'match'
       scrut := p_or(pc)
       ## The arm list MUST open with `{`. Unchecked this skipped ONE token and started reading arms
@@ -2853,7 +2882,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         }
       }
       ## #2051 — a literal in a variant payload: read the list again, rewritten (`p_lit_arms`).
-      if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, false, mark) }
+      if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, false) }
       pc.idx = pc.idx + 1                 ## '}'
       return newnode(pc.arena, Expr.Match(scrut, armh))
     }
@@ -4987,8 +5016,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       z := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
       return snode(pc.arena, Stmt.Return(z, Option.None))
     }
-    P_RESULT_AT = pc.idx
-    rv := p_or(pc)
+    rv := p_result(pc)
     return snode(pc.arena, Stmt.Return(rv, Option.None))
   }
   ## `if <cmp> { <stmts> } [ else { <stmts> } ]` — a statement-position if. The branch
@@ -5132,7 +5160,7 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
       zas := p_arm_sep(pc)
       }
     }
-    if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, true, 0) }   ## #2051, as in `p_factor`
+    if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, true) }   ## #2051, as in `p_factor`
     pc.idx = pc.idx + 1                 ## '}'
     return snode(pc.arena, Stmt.Match(scrut, armh, Option.None))
   }
@@ -6180,7 +6208,7 @@ mut P_DEFER_BLK_NEST := 0
 ## One statement of a braced body: a `stmt_starts` form, else a bare expression statement.
 p_stmt_or_expr := fn(in out pc : PC) -> ptr(mut Stmt) {
   if stmt_starts(pc) { return p_stmt(pc) }
-  e := p_or(pc)
+  e := p_result(pc)     ## its value is dropped, or is the result where the block ends the function
   snode(pc.arena, Stmt.ExprStmt(e, Option.None))
 }
 p_stmts := fn(in out pc : PC) -> Option(ptr(mut Stmt)) {
@@ -6648,8 +6676,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         match stail { Some(st0) => { set_stmt_next(pc.arena, stmt_last(st0), Option.Some(s)) }; None => { shead = Option.Some(s) } }
         stail = Option.Some(s)
       } else {
-        P_RESULT_AT = pc.idx
-        e := p_or(pc)
+        e := p_result(pc)
         if cur(pc).kind == 13 or cur(pc).kind == 0 { tbody = e } else {
           es := snode(pc.arena, Stmt.ExprStmt(e, Option.None))
           match stail { Some(st0) => { set_stmt_next(pc.arena, stmt_last(st0), Option.Some(es)) }; None => { shead = Option.Some(es) } }
@@ -7428,8 +7455,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         match stail { Some(st0) => { set_stmt_next(pc.arena, stmt_last(st0), Option.Some(s)) }; None => { shead = Option.Some(s) } }
         stail = Option.Some(s)
       } else {
-        P_RESULT_AT = pc.idx
-        e := p_or(pc)
+        e := p_result(pc)
         if cur(pc).kind == 13 or cur(pc).kind == 0 {
           body = e                            ## trailing return expression (`}`/EOF follows)
         } else {

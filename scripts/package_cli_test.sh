@@ -3235,6 +3235,9 @@ run_pkg_check_build_located issue703_qualified_scalar_store_reject 2 a "a FIELD 
 run_pkg_check_build_located issue1746_qualified_arg_intrinsic_reject 3 main "type mismatch"
 run_pkg_check_build_located issue1746_qualified_arg_plain_reject 3 main "type mismatch"
 run_pkg_exit issue1746_qualified_arg_control issue1746-qualified-arg-control 42
+# Issue #2051 / Modules §1 — the parser's memory of a function result must not outlive its file. The earlier
+# head of #2253 lost module `b`'s refusal to a `return` of module `a` and answered 3 for 6.
+run_pkg_check_build_located issue2051_result_mark_module_neg 3 b "whose value is a \`str\`, a struct or another aggregate"
 # Issue #1753 / Functions §1.4 (FN-7), Modules §2 (MOD-3), §3, §5 — an unqualified call, UFCS included,
 # names the fns of the caller's own module (else its nearest declaring ancestor), never a same-named fn
 # of a child module. The parent (#1755 head e43bebee) checked all three reject packages at rc 0 and ran

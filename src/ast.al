@@ -501,9 +501,9 @@ pub Expr := enum {
 ## arm body is a STATEMENT LIST whose head handle is `body_stmts` (0 = empty); `body` is unused
 ## (a dummy `Expr` pointer). The two forms never mix within one arm — the parser sets exactly one.
 ##
-## `Arm.hi` of a variant arm whose body tests payload LITERALS, in an expression `match` that is not the
-## whole result of its function (`parser::p_lit_arms`). Sema refuses it there when the value of the `match` is an aggregate
-## (#2051).
+## `Arm.hi` of a variant arm whose body tests payload LITERALS, in an expression `match` whose value the
+## function uses itself instead of returning it (`parser::p_result`). Sema refuses it there when that value
+## is an aggregate (#2051).
 pub ARM_PAYLOAD_TEST : i64 = 1
 pub Arm := struct {
   wild : u8, lit : i64, body : ptr(Expr), next : Option(ptr(mut Arm)),
