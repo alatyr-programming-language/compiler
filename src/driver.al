@@ -173,7 +173,7 @@ d_collect_enum_table := fn(decls : rt::Vec, src : ptr(u8), in out ev : rt::Vec) 
 }
 
 ## Issue #1751 — the PASS-1 alias table the struct-literal parse follows (`parser::set_alias_tbl`):
-## one 6-word record per `name := path` declaration (kind 0, no arity, a right-hand side that is a
+## one 6-word record per `name := path` declaration or brand (kind 0, a right-hand side that is a
 ## recorded path or a single name — the shapes `lower_layout::qualified_module_alias` reads), `name,
 ## module, rhs` spans. Which of them stand for a module or a struct is the parser's question.
 d_alias_table_words := fn(decls : rt::Vec) -> usize {
@@ -181,12 +181,12 @@ d_alias_table_words := fn(decls : rt::Vec) -> usize {
   mut di : usize = 0
   while di < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, di)))
-    if d.kind == 0 and d.arity == 0 { w = w + 6 }
+    if d.kind == lower_layout::DECL_KIND_VALUE and d.arity <= 1 { w = w + 6 }
     di += 1
   }
   w
 }
-collect_alias_table := fn(decls : rt::Vec, in out av : rt::Vec) {
+collect_alias_table := fn(decls : rt::Vec, src : ptr(u8), in out av : rt::Vec) {
   mut di : usize = 0
   while di < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, di)))
@@ -194,12 +194,19 @@ collect_alias_table := fn(decls : rt::Vec, in out av : rt::Vec) {
     ## the parser keeps as the value `Var`.
     mut ars : usize = 0
     mut arl : usize = 0
-    if d.kind == 0 and d.arity == 0 {
+    ## A brand (`arity == 1`, its underlying type in the `ret` span) has the fields of that type.
+    if d.kind == lower_layout::DECL_KIND_VALUE and d.arity <= 1 {
       if d.ret_tl != 0 { ars = d.ret_ts ; arl = d.ret_tl }
-      else {
+      else if d.arity == 0 {
         vsp := d_var_span(d.value)
         ars = vsp.s
         arl = vsp.n
+      }
+      ## `Node := Box(u64)` (Types §7): a literal `Node(…)` has the fields of `Box`.
+      if arl == 0 and d.alias_tl != 0 {
+        bh := lower_layout::base_type_name(src, d.alias_ts, d.alias_tl)
+        ars = bh.s
+        arl = bh.n
       }
     }
     if arl != 0 {
@@ -6258,7 +6265,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
   mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
-  collect_alias_table(decls, av)
+  collect_alias_table(decls, base, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
@@ -7358,10 +7365,19 @@ d_qual_sweep := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), keep
   }
 }
 
+## Is `d` an alias of a struct or an enum, by the right-hand side the parser recorded for it?
+d_is_type_alias := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.alias_tl == 0 { return false }
+  bh := lower_layout::base_type_name(src, d.alias_ts, d.alias_tl)
+  lower_layout::struct_decl_of(ptr(decls), src, bh.s, bh.n) >= 0 or lower_layout::enum_decl_of(ptr(decls), src, bh.s, bh.n) >= 0
+}
 ## Does decl `d` emit a bare LINKER LABEL of its own name? (A kind-1 fn, or a module-level VALUE
 ## global — the two decl shapes the module-unaware backends name by the source identifier.)
-d_emits_bare_label := fn(d : Decl) -> bool {
+## A type alias in either spelling (`Node := Leaf`, `Two := Pair(u64)`) is erased too and emits none; pruned, it
+## left `m::Node` to mean another module's struct `Node` (#1839).
+d_emits_bare_label := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
   if d.kind == 1 { return true }
+  if d_is_type_alias(d, decls, src) { return false }
   ## #1740: a binding `mk := m::mk` (an alias, or a brand) is kind 0 with a placeholder value and its
   ## path in the `ret` span; it is erased (Modules §4.1) and emits no label, so it is no module value
   ## (`ret_tl == 0`, as `lower`'s data emitter tells them apart) and cannot clash with `m::mk`.
@@ -7378,12 +7394,12 @@ d_kept_name_clash := fn(decls : rt::Vec, src : ptr(u8), keep : usize) -> bool {
   while i < cnt {
     if rt::rec_get(kb, i) != 0 {
       di := deref(decl_at(Decl, rt::vec_get(decls, i)))
-      if di.name_len != 0 and d_emits_bare_label(di) {
+      if di.name_len != 0 and d_emits_bare_label(di, decls, src) {
         mut j := i + 1
         while j < cnt {
           if rt::rec_get(kb, j) != 0 {
             dj := deref(decl_at(Decl, rt::vec_get(decls, j)))
-            if dj.name_len == di.name_len and d_emits_bare_label(dj) {
+            if dj.name_len == di.name_len and d_emits_bare_label(dj, decls, src) {
               if str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
                 if d_ovl_wat_separable(di, dj, src) == false { return true }
               }
@@ -7427,7 +7443,7 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
     ## so the whole injected set is kept. (Dropping the GENERIC ones was tried and is WRONG: PASS 1
     ## already recorded their names in the parser's enum table, so `Option.Some(20)` still parses as an
     ## EnumLit and, with the decl gone, lowers with discriminant -1.)
-    if d_emits_bare_label(d) == false { seed = 1 }
+    if d_emits_bare_label(d, decls, src) == false { seed = 1 }
     rt::rec_set(kb, i, seed)
     i += 1
   }
@@ -7760,7 +7776,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
   mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
-  collect_alias_table(decls, av)
+  collect_alias_table(decls, base, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
@@ -8611,7 +8627,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
   mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
-  collect_alias_table(decls, av)
+  collect_alias_table(decls, base, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
@@ -9006,7 +9022,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
       parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
       mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
-      collect_alias_table(decls, av)
+      collect_alias_table(decls, base, av)
       parser::set_alias_tbl(ptr(av))
       na.off = 0
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)

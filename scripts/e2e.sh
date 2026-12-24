@@ -9302,6 +9302,12 @@ root_package_test issue1653_vec_at_qualified_elem "T _start" "T main__main"
 root_package_test issue1673_root_const_vs_sibling "T _start" "T main__main"
 root_package_test issue1775_user_module_named_like_lib "T _start" "T main__main"
 root_package_test issue1929_qualified_out_of_order "T _start" "T main__main"
+run issue1839_alias_literal_by_name 42
+run_a64 issue1839_alias_literal_by_name 42
+run_rv64 issue1839_alias_literal_by_name 42
+run_wat issue1839_alias_literal_by_name 42
+root_package_test issue1839_root_alias_over_struct "T main__main" "T m__own" "T n__own_n"
+root_package_test issue1839_qualified_alias_literal "T main__main" "T n__own"
 issue11_signature_type_name_test
 issue11_package_type_name_test
 ## Modules §§4.1/4.1.1 — a one-element listed projection after a bare module alias must remain a

@@ -577,6 +577,16 @@ pub set_spelling_modules := fn(src : ptr(u8), ms : ptr(rt::Vec), ml : ptr(rt::Ve
   TSM_SO = Option(ptr(rt::Vec)).Some(so)
   TSM_SL = Option(ptr(rt::Vec)).Some(sl)
   TSM_SEP = Option(ptr(rt::Vec)).Some(seps)
+  TSM_DIR_LO = 0
+  TSM_DIR_HI = 0
+}
+## The offsets of the first and the last `module <name>` line the parser met in this table's buffer
+## (`note_module_line`); `TSM_DIR_HI == 0` when it met none, which is every file but a few.
+mut TSM_DIR_LO : usize = 0
+mut TSM_DIR_HI : usize = 0
+pub note_module_line := fn(name_start : usize) {
+  if TSM_DIR_HI == 0 or name_start < TSM_DIR_LO { TSM_DIR_LO = name_start }
+  if name_start > TSM_DIR_HI { TSM_DIR_HI = name_start }
 }
 ## A single-source pipeline has one module, so the published module already answers every name.
 pub clear_spelling_modules := fn() {
@@ -662,6 +672,41 @@ pub spelling_module_of := fn(k : u64) -> ModSpan {
   }
   r
 }
+## The offset published file `k` starts at.
+spelling_file_start := fn(k : u64) -> usize {
+  soo : Option(ptr(rt::Vec)) = TSM_SO
+  match soo {
+    Some(so) => { return rt::vec_get(deref(so), usize(k)) }
+    None => { panic("lower_layout: spelling_file_start — a file index with no published module table") }
+  }
+  0
+}
+## The module offset `s` is written in, within the file that starts at `fs` and holds module `m`: the name
+## on the nearest `module <name>` line above `s`, else `m`. The parser stamps the declarations that
+## follow such a line with that name (`parser::parse_program`); without this the names in them were
+## resolved from the file's module (#1839).
+module_line_above := fn(src : ptr(u8), fs : usize, s : usize, m : ModSpan) -> ModSpan {
+  if TSM_DIR_HI == 0 or s < TSM_DIR_LO or fs > TSM_DIR_HI { return m }
+  mut p : usize = s
+  loop {
+    if p == fs or str_at((src + p - 1), 1) == "\n" {
+      mut q : usize = p
+      while q < s and str_at((src + q), 1) == " " { q += 1 }
+      if q + 7 < s and str_at((src + q), 7) == "module " {
+        q += 7
+        while q < s and str_at((src + q), 1) == " " { q += 1 }
+        mut e : usize = q
+        while e < s and ll_ident_byte(src, e) { e += 1 }
+        mut c : usize = e
+        while c < s and str_at((src + c), 1) == " " { c += 1 }
+        if e > q and c < s and str_at((src + c), 1) != ":" { return ModSpan(s = q, l = e - q) }
+      }
+    }
+    if p == fs { return m }
+    p -= 1
+  }
+  m
+}
 ## The module whose TEXT holds offset `s` of `src`, read off the published file table: `None` exactly
 ## when `spelling_file_at` is. The one answer to "which module wrote this span", read by
 ## `type_naming_at` below and by sema's `sema_span_module`.
@@ -669,7 +714,8 @@ pub spelling_module_at := fn(src : ptr(u8), s : usize) -> Option(ModSpan) {
   fo : Option(u64) = spelling_file_at(src, s)
   match fo {
     Some(k) => {
-      m : ModSpan = spelling_module_of(k)
+      fm : ModSpan = spelling_module_of(k)
+      m : ModSpan = module_line_above(src, spelling_file_start(k), s, fm)
       return Option(ModSpan).Some(m)
     }
     None => {}
@@ -725,10 +771,33 @@ pub type_mod_rank_in := fn(src : ptr(u8), as_ : usize, al : usize, nm : Option(M
 ## rule (1) above the §3 chain, so a QUALIFIED spelling (`m::A`, head `qh`) names its module outright.
 ## Without it the alias loops ranked by the spelling module alone, and `m::A` written in the root resolved
 ## to the root's own `A` (a non-generic read of `m`'s struct with the root's layout, #1808).
-alias_cand_rank := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSpan), qh : LSpan) -> i64 {
-  if qh.n != 0 and type_module_eq(src, ms, ml, qh.s, qh.n) { return 1099511627776 }
+## A head that is a module ALIAS (`g := m`, then `g::A`) names the aliased module `ah` just as outright
+## (Modules §4.1), below a module of the head's own name, as `type_decl_ranked` orders them.
+NAMED_MODULE_RANK : i64 = 1099511627776
+ALIASED_MODULE_RANK : i64 = 1099511627775
+alias_cand_rank := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSpan), qh : LSpan, ah : LSpan) -> i64 {
+  if qh.n != 0 and type_module_eq(src, ms, ml, qh.s, qh.n) { return NAMED_MODULE_RANK }
+  if ah.n != 0 and type_mod_head_matches(src, ms, ml, ah.s, ah.n) { return ALIASED_MODULE_RANK }
   type_mod_rank_in(src, ms, ml, nmod)
 }
+
+## The module a head `qh` stands for when it is a module alias, 0/0 otherwise.
+aliased_head := fn(decls : ptr(rt::Vec), src : ptr(u8), qh : LSpan) -> LSpan {
+  if qh.n == 0 { return qh }
+  qualified_module_alias(decls, src, qh.s, qh.n)
+}
+## The higher of two candidate ranks.
+max_rank := fn(a : i64, b : i64) -> i64 { if a > b { a } else { b } }
+## Is the nearest alias of a name (rank `ar`) nearer than the nearest struct or enum of it (rank `own`)? A
+## bare name means the nearest declaration of the Modules §3 chain, whatever its kind: `Node := Leaf` in
+## the root lost to a struct `Node` of an unrelated module, so the root's `ptr(Node)` was read with that
+## module's layout (#1839). A qualified name (head `qh`) means an alias only when the module it names
+## declares that alias.
+alias_is_nearer := fn(ar : i64, own : i64, qh : LSpan) -> bool {
+  ar > own and (qh.n == 0 or ar >= ALIASED_MODULE_RANK)
+}
+## The longest chain of aliases `struct_decl_of` and `enum_decl_of` follow; it ends a cycle.
+ALIAS_HOPS : usize = 8
 
 ## Write the SOURCE LINE containing byte offset `off` to stderr, then a span / a literal — the
 ## located-diagnostic trio `lower` has (`lower_show_src_line` / `vis_show_span` / `vis_show_str`),
@@ -1213,6 +1282,10 @@ type_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
         if r > best { best = r }
       }
+      ## an alias on the §3 chain answers the name too: nothing is ambiguous (#1839)
+      if d.kind == 0 and (d.ret_tl != 0 or d.alias_tl != 0) and streq(src, d.name_start, d.name_len, nm.s, nm.n) {  ## kind-literal-ok: `Decl.kind` has no named form yet; an alias, as in the tests beside it
+        best = max_rank(best, type_mod_rank_in(src, d.mod_start, d.mod_len, nmod))
+      }
     }
   }
   if hits <= 1 or best >= 0 { return false }
@@ -1271,6 +1344,9 @@ same_path_head := fn(src : ptr(u8), as_ : usize, an : usize, bs : usize, bn : us
 ## `type_decl_ranked` (Modules §3), so a SIBLING's same-named struct can no longer win by sorting
 ## last in declaration order.
 pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  struct_decl_of_from(decls, src, s, n, 0)
+}
+struct_decl_of_from := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, depth : usize) -> i64 {
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
@@ -1280,10 +1356,12 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
      and streq(src, _sdc_s[h], _sdc_n[h], s, n) and same_path_head(src, _sdc_s[h], _sdc_n[h], s, n) { return _sdc_i[h] }
   nm := name_tail(src, s, n)
   sqh := type_path_head(src, s, n)
-  mut res := type_decl_ranked(decls, src, s, n, 2, "struct")
+  sah := aliased_head(decls, src, sqh)
+  mut res := 0 - 1
   mut alias_ts := 0
   mut alias_tl := 0
   mut a_best := 0 - 1
+  mut own_best := 0 - 1
   th := _fnv_name(src, nm.s, nm.n)
   mut jc := lni_lo(decls, cnt, th)
   jce := lni_hi(decls, cnt, th)
@@ -1293,19 +1371,22 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
     d := deref(decl_get(decls, i))
+    if d.kind == 2 and streq(src, d.name_start, d.name_len, nm.s, nm.n) {  ## kind-literal-ok: `Decl.kind` has no named form yet; a struct, as in the tests beside it
+      own_best = max_rank(own_best, alias_cand_rank(src, d.mod_start, d.mod_len, nmod, sqh, sah))
+    }
     ## a TYPE ALIAS (kind 0 with a recorded RHS path, `String := strbuf::StrBuf`) — remember its
     ## target so an unmatched name can be followed to the aliased struct (one level, below). The
     ## alias declarations are ranked by the SAME §3 rule as the struct itself: an ancestor's alias
     ## shadows an unrelated module's same-named one instead of losing to declaration order.
     if d.kind == 0 and d.ret_tl != 0 and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
-      ar := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, sqh)
+      ar := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, sqh, sah)
       if ar >= a_best { a_best = ar; alias_ts = d.ret_ts; alias_tl = d.ret_tl }
     }
     ## a GENERIC-INSTANCE type alias (TYP-10 slice C, `u128 := uint(128)`, Types §7) — the same
     ## one-level follow, keyed on the parser-recorded alias span: its BASE HEAD names the aliased
     ## generic struct (`uint`). (`alias_rhs` below recovers the FULL span, value args included.)
     if d.kind == 0 and d.alias_tl != 0 and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
-      ar2 := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, sqh)
+      ar2 := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, sqh, sah)
       if ar2 >= a_best {
         abh := base_type_name(src, d.alias_ts, d.alias_tl)
         a_best = ar2; alias_ts = abh.s; alias_tl = abh.n
@@ -1313,8 +1394,12 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     }
     }
   }
-  ## no direct struct of this name, but the name is a type alias -> resolve its RHS (tail name).
-  if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 2, "struct") }
+  ## an alias declared nearer than every struct of the name is what the name means (`alias_is_nearer`).
+  alias_wins := alias_tl != 0 and alias_is_nearer(a_best, own_best, sqh)
+  if not alias_wins { res = type_decl_ranked(decls, src, s, n, 2, "struct") }
+  ## Otherwise an alias stands in only when no struct of the name exists: resolve its RHS (tail name).
+  if alias_wins and depth < ALIAS_HOPS { res = struct_decl_of_from(decls, src, alias_ts, alias_tl, depth + 1) }
+  else if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 2, "struct") }
   _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = src; _sdc_i[h] = res
   match nmod {
     Some(m) => { _sdc_ms[h] = m.s; _sdc_ml[h] = m.l; _sdc_ctx[h] = true }
@@ -1338,6 +1423,7 @@ pub alias_rhs := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -
   nm := name_tail(src, s, n)
   nmod := type_naming_at(src, s)
   rqh := type_path_head(src, s, n)
+  rah := aliased_head(decls, src, rqh)
   mut rs := s
   mut rn := n
   ## Modules §3: the alias declarations of one name are ranked, so an unrelated module's same-named
@@ -1353,8 +1439,8 @@ pub alias_rhs := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -
     jc = jc + 1
     d := deref(decl_get(decls, i))
     if d.kind == 0 and d.alias_tl != 0 and streq(src, d.name_start, d.name_len, nm.s, nm.n)
-       and alias_cand_rank(src, d.mod_start, d.mod_len, nmod, rqh) >= a_best {
-      a_best = alias_cand_rank(src, d.mod_start, d.mod_len, nmod, rqh)
+       and alias_cand_rank(src, d.mod_start, d.mod_len, nmod, rqh, rah) >= a_best {
+      a_best = alias_cand_rank(src, d.mod_start, d.mod_len, nmod, rqh, rah)
       bh := base_type_name(src, d.alias_ts, d.alias_tl)
       sdi := struct_decl_of(decls, src, bh.s, bh.n)
       edi := enum_decl_of(decls, src, bh.s, bh.n)
@@ -1386,6 +1472,7 @@ pub brand_underlying := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
   cnt := rt::vec_len(deref(decls))
   nm := name_tail(src, s, n)
   bqh := type_path_head(src, s, n)
+  bah := aliased_head(decls, src, bqh)
   nmod := type_naming_at(src, s)
   mut best := 0 - 1
   mut found := false
@@ -1405,7 +1492,7 @@ pub brand_underlying := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
       ## the underlying type. `>=` keeps the last of equal-rank candidates, i.e. the historical
       ## answer (the FIRST match) whenever no naming module is published (every rank -1).
       if d.kind == 0 and d.arity == 1 and d.ret_tl != 0 and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
-        r := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, bqh)
+        r := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, bqh, bah)
         if r > best or found == false { best = r; found = true; rs = d.ret_ts; rn = d.ret_tl }
       }
     }
@@ -5823,6 +5910,9 @@ pub packed_struct_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
 ## an enum resolver that disagreed with the struct resolver about which module a name means would be
 ## a second, independent lottery (a raw `union` parses to a kind-3 decl too, so this covers it).
 pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  enum_decl_of_from(decls, src, s, n, 0)
+}
+enum_decl_of_from := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, depth : usize) -> i64 {
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
@@ -5832,10 +5922,12 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
      and streq(src, _edc_s[h], _edc_n[h], s, n) and same_path_head(src, _edc_s[h], _edc_n[h], s, n) { return _edc_i[h] }
   nm := name_tail(src, s, n)
   eqh := type_path_head(src, s, n)
-  mut res := type_decl_ranked(decls, src, s, n, 3, "enum or union")
+  eah := aliased_head(decls, src, eqh)
+  mut res := 0 - 1
   mut alias_ts := 0
   mut alias_tl := 0
   mut a_best := 0 - 1
+  mut own_best := 0 - 1
   th := _fnv_name(src, nm.s, nm.n)
   mut jc := lni_lo(decls, cnt, th)
   jce := lni_hi(decls, cnt, th)
@@ -5844,8 +5936,11 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
+      if d.kind == 3 and streq(src, d.name_start, d.name_len, nm.s, nm.n) {  ## kind-literal-ok: `Decl.kind` has no named form yet; an enum or union, as in the tests beside it
+        own_best = max_rank(own_best, alias_cand_rank(src, d.mod_start, d.mod_len, nmod, eqh, eah))
+      }
       if d.kind == 0 and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
-        ar := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, eqh)
+        ar := alias_cand_rank(src, d.mod_start, d.mod_len, nmod, eqh, eah)
         if ar >= a_best {
           if d.ret_tl != 0 { a_best = ar; alias_ts = d.ret_ts; alias_tl = d.ret_tl }
           else if d.alias_tl != 0 {
@@ -5856,9 +5951,13 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
       }
     }
   }
-  ## Follow exactly one type-alias hop. The resolved declaration is still the nominal target;
+  ## An alias declared nearer than every enum of the name is what the name means (`alias_is_nearer`).
+  alias_wins := alias_tl != 0 and alias_is_nearer(a_best, own_best, eqh)
+  if not alias_wins { res = type_decl_ranked(decls, src, s, n, 3, "enum or union") }
+  ## The resolved declaration is still the nominal target;
   ## generic callers recover the full RHS through alias_rhs below.
-  if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 3, "enum or union") }
+  if alias_wins and depth < ALIAS_HOPS { res = enum_decl_of_from(decls, src, alias_ts, alias_tl, depth + 1) }
+  else if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 3, "enum or union") }
   _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = src; _edc_i[h] = res
   match nmod {
     Some(m) => { _edc_ms[h] = m.s; _edc_ml[h] = m.l; _edc_ctx[h] = true }

@@ -1452,6 +1452,11 @@ struct_rec_from := fn(pc : PC, s : usize, n : usize, cms : usize, cml : usize) -
   if best >= 0 { return besti }
   first
 }
+## The §3 rank of the struct record at `rec`, as seen from the module `[cms, cms+cml)`.
+struct_rec_rank := fn(pc : PC, rec : i64, cms : usize, cml : usize) -> i64 {
+  sv := structs_tbl()
+  lower_layout::type_mod_rank_from(pc.src, rt::vec_get(sv, usize(rec) + 2), rt::vec_get(sv, usize(rec) + 3), cms, cml)
+}
 ## The record of the struct named `[ns, ns+nl)` that module path `[hs, hs+hl)` declares (segment-aware,
 ## with the last-segment lib-path leniency every type query has), else -1.
 struct_rec_in_mod := fn(pc : PC, ns : usize, nl : usize, hs : usize, hl : usize) -> i64 {
@@ -1541,15 +1546,6 @@ alias_word := fn(rec : i64, k : usize) -> usize {
     None => { return 0 }
   }
 }
-## Whether the span `[s, s+n)` contains a `::`: an alias whose right-hand side is a recorded path.
-span_has_sep := fn(pc : PC, s : usize, n : usize) -> bool {
-  mut i : usize = 0
-  while i + 1 < n {
-    if str_at(pc.src + s + i, 2) == "::" { return true }
-    i = i + 1
-  }
-  false
-}
 ## Whether `[s, s+n)` is a plain path (identifiers joined by `::`): what an alias may stand for here.
 ## A right-hand side with arguments (`Vec(u64)`) or any other expression is not followed.
 span_is_path := fn(pc : PC, s : usize, n : usize) -> bool {
@@ -1567,7 +1563,8 @@ span_is_path := fn(pc : PC, s : usize, n : usize) -> bool {
 ## else -1. The head is a bare name or a path (`geo::S`, `g::S`), written in the module `[cms, cms+cml)`.
 ## Modules §4.1/§4.2 erase an alias, so a module alias in the head and a type alias as the name are
 ## followed, each resolved in the module that declares it; Types §4.1 makes the answer one nominal
-## declaration, never "the same name somewhere". A bare name keeps `struct_rec_of`'s §3 answer.
+## declaration, never "the same name somewhere". A bare name means the nearest
+## declaration of the §3 chain, a struct or an alias.
 struct_rec_head := fn(pc : PC, s : usize, n : usize, cms : usize, cml : usize, depth : usize) -> i64 {
   if depth > P_ALIAS_DEPTH { return 0 - 1 }
   if not span_is_path(pc, s, n) { return 0 - 1 }
@@ -1577,20 +1574,29 @@ struct_rec_head := fn(pc : PC, s : usize, n : usize, cms : usize, cml : usize, d
   while j + 1 < n {
     if str_at(pc.src + s + j, 2) == "::" { cut = i64(j) ; j = j + 2 } else { j = j + 1 }
   }
-  ## A bare name keeps the §3 answer. A TYPE alias as the name (`T := S`, `S := n::S`) is #1751's
-  ## residual scope: the layout does not follow it in every case yet (`lower_layout::struct_decl_of`
-  ## follows an alias only when no struct of that name is nameable), so following it here alone would
-  ## turn today's refusal into a wrong layout.
-  if cut < 0 { return struct_rec_from(pc, s, n, cms, cml) }
+  ## A bare name means the nearest declaration of the §3 chain. A type alias nearer than every struct of
+  ## the name is followed, as the layout follows it (`lower_layout::alias_is_nearer`, #1839).
+  if cut < 0 {
+    r := struct_rec_from(pc, s, n, cms, cml)
+    ra := alias_rec_of(pc, s, n, cms, cml, false)
+    if ra >= 0 and span_is_path(pc, alias_word(ra, 4), alias_word(ra, 5)) {
+      ar := lower_layout::type_mod_rank_from(pc.src, alias_word(ra, 2), alias_word(ra, 3), cms, cml)
+      if r < 0 or ar > struct_rec_rank(pc, r, cms, cml) {
+        return struct_rec_head(pc, alias_word(ra, 4), alias_word(ra, 5), alias_word(ra, 2), alias_word(ra, 3), depth + 1)
+      }
+    }
+    return r
+  }
   hl := usize(cut)
   ts := s + hl + 2
   tl := n - hl - 2
   struct_rec_qual(pc, ts, tl, s, hl, cms, cml, depth)
 }
 ## The record of the struct `[ts, ts+tl)` reached through the module path `[hs, hs+hl)` written in
-## `[cms, cms+cml)`: a struct that module declares; else an alias of that name it declares to a path
-## (a re-export, `pub T := n::S`, which the layout follows too), followed; else, when the path is a module alias seen from the writing module, the same
-## question of the module it aliases; else the struct when only one module declares that name.
+## `[cms, cms+cml)`: a struct that module declares; else an alias of that name it declares, followed as the
+## layout follows it (`pub T := n::S`, `pub T := S`; an alias of no plain path answers -1, never another
+## module's struct of the name, #1839); else, when the path is a module alias seen from the writing module,
+## the same question of the module it aliases; else the struct when only one module declares that name.
 struct_rec_of_head := fn(pc : PC, s : usize, n : usize) -> i64 {
   struct_rec_head(pc, s, n, pc.mod_s, pc.mod_l, 0)
 }
@@ -1599,7 +1605,7 @@ struct_rec_qual := fn(pc : PC, ts : usize, tl : usize, hs : usize, hl : usize, c
   r := struct_rec_in_mod(pc, ts, tl, hs, hl)
   if r >= 0 { return r }
   ra := alias_rec_of(pc, ts, tl, hs, hl, true)
-  if ra >= 0 and span_has_sep(pc, alias_word(ra, 4), alias_word(ra, 5)) {
+  if ra >= 0 {
     return struct_rec_head(pc, alias_word(ra, 4), alias_word(ra, 5), alias_word(ra, 2), alias_word(ra, 3), depth + 1)
   }
   ha := alias_rec_of(pc, hs, hl, cms, cml, false)
@@ -7009,6 +7015,7 @@ pub parse_program := fn(in out pc : PC, in out out_decls : rt::Vec, in out da : 
       mn := cur(pc); pc.idx = pc.idx + 1  ## module name
       pc.mod_s = mn.start
       pc.mod_l = mn.len
+      lower_layout::note_module_line(mn.start)
     } else {
       h := parse_decl(pc, da)?
       np := rt::vec_push(out_decls, h)
