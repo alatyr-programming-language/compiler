@@ -4901,7 +4901,7 @@ ir1723_alias_deref_test() {
 ir38_deref_test() {
   local rep="$T/ir38_deref.ir" ok=1 f fn
   for f in "ir38_deref_inferred_local via_call via_addr" "ir38_deref_field_ptr by_value by_ptr" \
-           "ir38_deref_payload_ptr opt_sum ref_sum" "ir38_deref_recorded_enum by_local by_payload by_field"; do
+           "ir38_deref_payload_ptr opt_sum ref_sum" "ir38_deref_recorded_enum by_local by_payload by_field by_param"; do
     set -- $f
     local base="$1"; shift
     "$CC" ir "$E2E_TEST/$base.al" > "$rep" 2>/dev/null || { echo "FAIL ir38_deref/$base: ir rc=$?"; fail=1; ok=0; continue; }
@@ -12637,6 +12637,11 @@ run comptime_for_unchecked_bound 42
 run_a64 comptime_for_unchecked_bound 42
 run_rv64 comptime_for_unchecked_bound 42
 run_wat comptime_for_unchecked_bound 42
+## #1506: a literal-only bound outside `i64` is refused at its line on every surface, never unrolled 0 times.
+build_reject_has reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
+emit_reject_has aarch64 reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
+emit_reject_has riscv64 reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
+emit_reject_has wat reject_issue1506_comptime_for_literal_bound "type mismatch at line 7 in "
 build_reject_has reject_comptime_for_runtime_bound "range bound is not comptime-known"
 ## #684: a zero divisor in a range bound is a located diagnostic (Comptime §2.6), under `unchecked`
 ## too; x86 died with SIGFPE and the twins unrolled zero times. The twins now trap, never loop 0 times.
