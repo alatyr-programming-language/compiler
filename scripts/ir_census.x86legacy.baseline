@@ -266,5 +266,5 @@
 # gone: it accepted any corpus excess, whatever its cause.
 src=518
 lib=941
-corpus=2038
+corpus=2037
 refused=321
