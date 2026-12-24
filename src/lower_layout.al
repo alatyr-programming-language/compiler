@@ -6160,20 +6160,20 @@ pub repr_ty_is_integer := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
   false
 }
 
-## The number of DISTINCT NON-NEGATIVE discriminant values a `@repr(T)` tag type `[ts, ts+tl)` can
-## represent (spec §8: T "MUST represent every discriminant value" 0..variant_count-1). u8 → 256,
-## i8 → 128 (0..127), u16 → 65536, i16 → 32768, u32 → the 32-bit cap. Returns 0 for a ≥32-bit-signed /
-## ≥64-bit type (`i32`/`u64`/`i64`/`usize`/`bitsN`), meaning "practically unbounded — do not bound-check"
-## (no test-sized enum reaches billions of variants). Drives the narrow-T representability rejection.
-pub repr_ty_capacity := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
-  if tl == 0 { return 0 }
+## The largest discriminant a `@repr(T)` tag type `[ts, ts+tl)` represents (spec §8). A discriminant is
+## never negative (Grammar §3.3), so a signed `T` holds up to its own maximum. An empty span (no `@repr`)
+## answers the widest tag, 2^64-1.
+pub repr_ty_max := fn(src : ptr(u8), ts : usize, tl : usize) -> u64 {
+  if tl == 0 { return 18446744073709551615 }
   t := str_at((src + ts), tl)
-  if t == "u8" { return 256 }
-  if t == "i8" { return 128 }
-  if t == "u16" { return 65536 }
-  if t == "i16" { return 32768 }
-  if t == "u32" { return 4294967296 }
-  0
+  if t == "i8" { return 127 }
+  if t == "u8" or t == "bits8" { return 255 }
+  if t == "i16" { return 32767 }
+  if t == "u16" or t == "bits16" { return 65535 }
+  if t == "i32" { return 2147483647 }
+  if t == "u32" or t == "bits32" { return 4294967295 }
+  if t == "i64" { return 9223372036854775807 }
+  18446744073709551615
 }
 
 ## The max payload WORD count over an enum's variants — the number of payload words in the enum's
@@ -8237,10 +8237,10 @@ pub max_agg_words_all := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) 
 ## SOURCE-SCANS the raw text right after the variant NAME `[ns, ns+nl)` — skipping an optional payload
 ## `(…)` — for a `= N`, mirroring the `@repr`/`@offset` source-scan discipline: the parser CONSUMES the
 ## `= N` tokens (so no `FieldDecl` field grows), and the value is recovered here — AST-neutral. Returns
-## the pinned NON-NEGATIVE integer (the complete Grammar §2.4 integer literal), or `-1` when the variant carries no pin.
-## `src/`+`lib/` pin NOTHING → every variant returns `-1` → the running discriminant equals the
+## the pinned NON-NEGATIVE integer (the complete Grammar §2.4 integer literal), up to 2^64-1, or `None` when the
+## variant carries no pin. `src/`+`lib/` pin NOTHING → every variant answers `None` → the running discriminant equals the
 ## positional index → BYTE-IDENTICAL → the TOOL-1 fixpoint holds.
-variant_pin := fn(src : ptr(u8), ns : usize, nl : usize) -> i64 {
+variant_pin := fn(src : ptr(u8), ns : usize, nl : usize) -> Option(u64) {
   mut p := ns + nl
   while _ws1(src, p) { p = p + 1 }
   ## skip a balanced payload `(…)` (`V(T, …) = N`) — bounded so malformed source cannot spin forever.
@@ -8257,8 +8257,8 @@ variant_pin := fn(src : ptr(u8), ns : usize, nl : usize) -> i64 {
     }
     while _ws1(src, p) { p = p + 1 }
   }
-  if str_at((src + p), 1) != "=" { return -1 }
-  if str_at((src + p + 1), 1) == "=" { return -1 }   ## `==` is not a pin (defensive; never in a variant)
+  if str_at((src + p), 1) != "=" { return Option(u64).None }
+  if str_at((src + p + 1), 1) == "=" { return Option(u64).None }   ## `==` is not a pin (defensive; never in a variant)
   p = p + 1
   while _ws1(src, p) { p = p + 1 }
   ## The parser's located lit_val_at already rejects malformed pins. Re-run the SAME pure
@@ -8267,51 +8267,76 @@ variant_pin := fn(src : ptr(u8), ns : usize, nl : usize) -> i64 {
   while _lit_char(src, p) { p = p + 1 }
   sp := str_at((src + start), p - start)
   if int_lit_err(sp) != 0 { panic("selfhost: enum discriminant pin is not a valid integer literal") }
-  i64(dec_val(sp))
+  pin : u64 = u64(dec_val(sp))
+  Option(u64).Some(pin)
+}
+
+## The discriminant of the variant named `[ns, ns+nl)` (Types §6.2): its pin, else `next`, the value an
+## unpinned variant takes at this place. `None` when it is unpinned and the run has passed 2^64-1.
+variant_tag := fn(src : ptr(u8), ns : usize, nl : usize, next : Option(u64)) -> Option(u64) {
+  pin : Option(u64) = variant_pin(src, ns, nl)
+  match pin { Some(n) => { return Option(u64).Some(n) }; None => {} }
+  next
+}
+
+## The value the variant after one with discriminant `tag` takes when it carries no pin: `tag + 1`, or
+## `None` past 2^64-1, which no tag type represents.
+tag_after := fn(tag : Option(u64)) -> Option(u64) {
+  match tag {
+    Some(v) => {
+      if v == 18446744073709551615 { return Option(u64).None }
+      return Option(u64).Some(v + 1)
+    }
+    None => {}
+  }
+  Option(u64).None
 }
 
 ## The effective discriminant of the variant at 0-based INDEX `target` in variant list `fields_head`
 ## (spec Types §6.2: first `0`, each subsequent previous `+1`, a `= N` pin overrides and the run
-## continues from `N + 1`). Shared by `variant_index` and `enum_dup_disc`. An un-pinned list resolves to
-## `0,1,2,…` == the positional index → byte-identical to the former positional behaviour.
-eff_disc_at := fn(src : ptr(u8), fields_head : Option(ptr(mut FieldDecl)), target : usize) -> i64 {
+## continues from `N + 1`), or `None` when it has none (`variant_tag`). An un-pinned list resolves to
+## `0,1,2,…` == the positional index.
+eff_disc_at := fn(src : ptr(u8), fields_head : Option(ptr(mut FieldDecl)), target : usize) -> Option(u64) {
   mut f := fields_head
-  mut running := 0
+  mut next : Option(u64) = Option(u64).Some(0)
   mut idx : usize = 0
-  mut res := -1
   loop {
     match f {
       Some(fq) => {
         fd := deref(fld_p(fq))
-        pin := variant_pin(src, fd.ns, fd.nl)
-        mut disc := running
-        if pin >= 0 { disc = pin }
-        if idx == target { res = disc }
-        running = disc + 1
+        tag : Option(u64) = variant_tag(src, fd.ns, fd.nl, next)
+        if idx == target { return tag }
+        next = tag_after(tag)
         idx = idx + 1
         f = fd.next
       }
       None => { break }
     }
   }
-  res
+  Option(u64).None
 }
 
-## The first DUPLICATED effective discriminant in enum `fields_head`, or `-1` when every variant resolves
-## to a distinct value (spec Types §6.2: "Two variants resolving to the same value are ill-formed").
-## All-pairs over the variants (enums are small); an un-pinned enum resolves to `0,1,2,…` (always
-## distinct) → `-1` → no rejection → fixpoint-neutral.
-pub enum_dup_disc := fn(src : ptr(u8), fields_head : Option(ptr(mut FieldDecl))) -> i64 {
+## Do two variants of enum `fields_head` resolve to the same discriminant (spec Types §6.2: "Two variants
+## resolving to the same value are ill-formed")? All-pairs over the variants (enums are small); an
+## un-pinned enum resolves to `0,1,2,…` (always distinct). A variant with no discriminant equals none:
+## `enum_disc_exceeds` refuses it.
+pub enum_dup_disc := fn(src : ptr(u8), fields_head : Option(ptr(mut FieldDecl))) -> bool {
   mut fi := fields_head
-  mut i := 0
+  mut i : usize = 0
   loop {
     match fi {
       Some(fiq) => {
-        di := eff_disc_at(src, fields_head, i)
-        mut j := 0
-        while j < i {
-          if eff_disc_at(src, fields_head, j) == di { return di }
-          j = j + 1
+        di : Option(u64) = eff_disc_at(src, fields_head, i)
+        match di {
+          Some(dv) => {
+            mut j : usize = 0
+            while j < i {
+              dj : Option(u64) = eff_disc_at(src, fields_head, j)
+              match dj { Some(pv) => { if pv == dv { return true } }; None => {} }
+              j = j + 1
+            }
+          }
+          None => {}
         }
         fdi := deref(fld_p(fiq))
         fi = fdi.next
@@ -8320,7 +8345,28 @@ pub enum_dup_disc := fn(src : ptr(u8), fields_head : Option(ptr(mut FieldDecl)))
       None => { break }
     }
   }
-  -1
+  false
+}
+
+## Is some discriminant of enum `fields_head` above `top`, the largest its tag type represents
+## (`repr_ty_max`)? Types §8: `T` "MUST represent every discriminant value (else a compile diagnostic)".
+## A variant numbered past 2^64-1 is above every `top`.
+pub enum_disc_exceeds := fn(src : ptr(u8), fields_head : Option(ptr(mut FieldDecl)), top : u64) -> bool {
+  mut f := fields_head
+  mut next : Option(u64) = Option(u64).Some(0)
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        tag : Option(u64) = variant_tag(src, fd.ns, fd.nl, next)
+        match tag { Some(v) => { if v > top { return true } }; None => { return true } }
+        next = tag_after(tag)
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  false
 }
 
 ## Resolve a variant NAME span to its DISCRIMINANT value within enum `[s, s+n)` (spec Types §6.2: the
@@ -8332,8 +8378,15 @@ pub variant_index := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   o : Option(i64) = variant_disc(decls, src, s, n, vs, vl, a)
   match o { Some(x) => { x }; None => { 0 - 1 } }
 }
+## Does `variant_index` place this variant? Ask this, never the sign of its answer: a discriminant of 2^63 or
+## more is a negative `i64`, and 2^64-1 is `-1` itself.
+pub variant_known := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, vs : usize, vl : usize, a : rt::Arena) -> bool {
+  o : Option(i64) = variant_disc(decls, src, s, n, vs, vl, a)
+  match o { Some(x) => { true }; None => { false } }
+}
 ## The discriminant of variant `[vs, vs+vl)` of the enum `[s, s+n)` — its pin, else one past the previous
-## variant's — or `None` when the enum does not resolve or names no such variant. `variant_index` is the
+## variant's — or `None` when the enum does not resolve or names no such variant. The answer is the tag word's
+## 64-bit pattern, so a discriminant of 2^63 or more reads as a negative `i64`. `variant_index` is the
 ## same answer with `-1` for `None`, for its legacy callers.
 pub variant_disc := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, vs : usize, vl : usize, a : rt::Arena) -> Option(i64) {
   ## STRIP `(…)` type-args so a parenthesized enum-instance span (`Option(u64)`) resolves the decl.
@@ -8351,24 +8404,24 @@ pub variant_disc := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   if di < 0 { return Option(i64).None }
   d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
   mut f := d.fields_head
-  mut running := 0
-  mut res := 0
-  mut found := false
+  mut next : Option(u64) = Option(u64).Some(0)
   loop {
     match f {
       Some(fq) => {
         fd := deref(fld_p(fq))
-        pin := variant_pin(src, fd.ns, fd.nl)
-        mut disc := running
-        if pin >= 0 { disc = pin }
-        if streq(src, fd.ns, fd.nl, vs, vl) { res = disc; found = true }
-        running = disc + 1
+        tag : Option(u64) = variant_tag(src, fd.ns, fd.nl, next)
+        if streq(src, fd.ns, fd.nl, vs, vl) {
+          match tag {
+            Some(v) => { bits : i64 = bitcast(i64, v); return Option(i64).Some(bits) }
+            None => { return Option(i64).None }
+          }
+        }
+        next = tag_after(tag)
         f = fd.next
       }
       None => { break }
     }
   }
-  if found { return Option(i64).Some(res) }
   Option(i64).None
 }
 
