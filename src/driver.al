@@ -5309,7 +5309,7 @@ DIAG_FNVAL_FIELD_ACCESS_MARKER : usize = 6904500000000000000
 ## clears the values already allocated to #1461, #1465 and #1469 and stays below `DIAG_CT_MARKER`.
 DIAG_NUMERIC_COND_MARKER : usize = 6905000000000000000
 ## #1530 / Memory §5.8 (SYN-10) — the sema-side DEFERRED VALUE class (`sema::DEFER_VALUE_DIAG_MARKER`),
-## worded once by `sema::defer_value_msg`. It sits between the numeric-condition class and the
+## worded once by `sema::defer_value_msg` (with the second refusal of the class, #2051). It sits between the numeric-condition class and the
 ## call-arity classes, so only the numeric-condition window's upper bound moves.
 DIAG_DEFER_VALUE_MARKER : usize = 6905500000000000000
 ## Issue #1822 / Functions §2.3, §5.1 — the sema-side CALL-BINDING classes: too many arguments
@@ -5732,7 +5732,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if fnval_field_access { wkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
-    else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
     else if scalar_field_access { wksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       wccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
@@ -8881,7 +8881,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if fnval_field_access { dwkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
-    else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
     else if scalar_field_access { dwksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       dwccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")

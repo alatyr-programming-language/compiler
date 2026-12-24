@@ -1239,6 +1239,9 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
 ## `fmt` reprints the pattern as written, so its parse keeps the arms (`compile_file_fmt`).
 mut P_PAT_KEEP : bool = false
 pub set_keep_patterns := fn(on : bool) { P_PAT_KEEP = on }
+## Token index where a function's result expression starts, the operand of `return` or the trailing
+## expression: a `match` there IS the result (`lit_group` marks one anywhere else, `ARM_PAYLOAD_TEST`).
+mut P_RESULT_AT : usize = 0
 ## How many payload literals `parse_pat_alt` has read; both arm loops compare it around one pattern.
 mut P_PAYLIT : usize = 0
 
@@ -1355,6 +1358,12 @@ pat_binds := fn(pc : PC, am : Arm) -> bool {
   false
 }
 
+## Is the name token `i` the label of a written argument or field, `f(v = 1)`: `=` after it and `(` or
+## `,` before it?
+tok_is_label := fn(pc : PC, i : usize) -> bool {
+  before := tok_at(pc, i - 1).kind
+  is_assign_tok(tok_at(pc, i + 1).kind) and (before == 10 or before == 9)   ## kind-literal-ok: lexer integers (#1910)
+}
 ## Do tokens `[from, to)` hold the name `[ns, ns+nl)`, other than as a member (`x.n`, `m::n`)?
 toks_name := fn(pc : PC, from : usize, to : usize, ns : usize, nl : usize) -> bool {
   mut i := from
@@ -1362,7 +1371,7 @@ toks_name := fn(pc : PC, from : usize, to : usize, ns : usize, nl : usize) -> bo
     t := tok_at(pc, i)
     ## kind-literal-ok: a name token not after `.` (22) or `::` (7); lexer integers (#1910)
     if t.kind == 1 and tok_at(pc, i - 1).kind != 22 and tok_at(pc, i - 1).kind != 7 {
-      if span_same(pc.src, t.start, t.len, ns, nl) { return true }
+      if span_same(pc.src, t.start, t.len, ns, nl) and not tok_is_label(pc, i) { return true }
     }
     i += 1
   }
@@ -1624,14 +1633,14 @@ lit_chain := fn(in out pc : PC, r : Option(ptr(mut LitArm)), vp : ptr(LitVar)) -
       LitBody(e = ie, s = Option.None)
     }
     None => {
-      zx := reject_at(pc, "selfhost: this `match` is NOT EXHAUSTIVE: the literal sub-patterns of this variant do not cover every payload value (Control Flow §5.1); add an arm that binds the payload, or a `_` arm", v.vs)
+      zx := reject_at(pc, "selfhost: no arm is seen to take the REMAINING payloads of this variant (Control Flow §5.1): add an arm that binds the payload, or a `_` arm. Only `true` and `false` of one component are recognized as covering it; ranges that cover a type and several `bool` components are not (compiler limitation, #2051)", v.vs)
       lit_body(pc, v.stmts)
     }
   }
 }
 
 ## The rewritten arm of the variant `am` names, for the whole list `head`.
-lit_group := fn(in out pc : PC, head : Option(ptr(mut LitArm)), am : Arm, stmts : bool) -> ptr(mut Arm) {
+lit_group := fn(in out pc : PC, head : Option(ptr(mut LitArm)), am : Arm, stmts : bool, mark : i64) -> ptr(mut Arm) {
   n := bind_count(am.binds_head)
   mut r := lit_next(pc, head, am.vs, am.vl)
   loop {
@@ -1658,7 +1667,7 @@ lit_group := fn(in out pc : PC, head : Option(ptr(mut LitArm)), am : Arm, stmts 
   }
   lv := LitVar(vs = am.vs, vl = am.vl, names = nh, total = lit_total(pc, head, am.vs, am.vl, n), stmts = stmts)
   bd := lit_chain(pc, head, ptr(lv))
-  anode(pc.arena, Arm(wild = 0, lit = 0, body = bd.e, next = Option.None, vs = am.vs, vl = am.vl, binds_head = nh, body_stmts = bd.s, hi = 0, braced = false))
+  anode(pc.arena, Arm(wild = 0, lit = 0, body = bd.e, next = Option.None, vs = am.vs, vl = am.vl, binds_head = nh, body_stmts = bd.s, hi = mark, braced = false))
 }
 
 ## Parse the arm list at the cursor (its first arm) into `LitArm`s, in source order.
@@ -1741,11 +1750,59 @@ lit_seen_before := fn(pc : PC, head : Option(ptr(mut LitArm)), at : usize, vs : 
   false
 }
 
+## Refuse an arm no value reaches: an earlier arm takes every payload of its variant, or is a `_` (Control
+## Flow §5.3). The rewrite would drop such an arm, body and errors with it.
+lit_reject_dead := fn(in out pc : PC, head : Option(ptr(mut LitArm))) {
+  mut r : Option(ptr(mut LitArm)) = head
+  loop {
+    match r {
+      Some(q) => {
+        la := deref(q)
+        am := deref(arm_p(la.arm))
+        if lit_taken_before(pc, head, la.pat, am) {
+          zd := reject_at(pc, "selfhost: this `match` arm can never run: an earlier arm takes every value it matches (Control Flow §5.3); move it before that arm, or remove it", tok_at(pc, la.pat).start)
+        }
+        r = la.next
+      }
+      None => { break }
+    }
+  }
+}
+## Does an alternative before the pattern at token `at` take every value `am` can match?
+lit_taken_before := fn(pc : PC, head : Option(ptr(mut LitArm)), at : usize, am : Arm) -> bool {
+  mut r : Option(ptr(mut LitArm)) = head
+  loop {
+    match r {
+      Some(q) => {
+        la := deref(q)
+        if la.pat == at { return false }
+        em := deref(arm_p(la.arm))
+        if la.lits == 0 and em.vl == 0 { return true }
+        if la.lits == 0 and lit_same_variant(pc, em, am.vs, am.vl) { return true }
+        r = la.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## Does token `i`, the one after a `match`, end the expression: `}`, `;`, the end, or a fresh line?
+lit_ends_operand := fn(in out pc : PC, i : usize) -> bool {
+  k := tok_at(pc, i).kind
+  if k == 13 or k == 30 or k == 0 { return true }   ## kind-literal-ok: lexer integers (#1910)
+  tok_line_fresh(pc, i)
+}
+
 ## Re-read the arm list that starts at the cursor and answer its rewritten form (the band comment above);
 ## the cursor ends on the closing `}`. Asked only when an arm has a payload literal.
-p_lit_arms := fn(in out pc : PC, stmts : bool) -> Option(ptr(mut Arm)) {
+p_lit_arms := fn(in out pc : PC, stmts : bool, mark : i64) -> Option(ptr(mut Arm)) {
   recs := lit_arms(pc, stmts)
   close := pc.idx
+  lit_reject_dead(pc, recs)
+  ## a result position is the whole operand: `match … { … }.len()` uses the value before it is returned
+  mut mk := mark
+  if not stmts and not lit_ends_operand(pc, close + 1) { mk = ast::ARM_PAYLOAD_TEST }
   mut head : Option(ptr(mut Arm)) = Option.None
   mut tail : Option(ptr(mut Arm)) = Option.None
   mut r : Option(ptr(mut LitArm)) = recs
@@ -1757,7 +1814,7 @@ p_lit_arms := fn(in out pc : PC, stmts : bool) -> Option(ptr(mut Arm)) {
         mut kept : Option(ptr(mut Arm)) = Option.Some(la.arm)
         if am.vl != 0 and lit_variant_tests(pc, recs, am.vs, am.vl) {
           if lit_seen_before(pc, recs, la.pat, am.vs, am.vl) { kept = Option.None }
-          else { kept = Option.Some(lit_group(pc, recs, am, stmts)) }
+          else { kept = Option.Some(lit_group(pc, recs, am, stmts, mk)) }
         }
         match kept {
           Some(oa) => {
@@ -2678,6 +2735,8 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## `match <cmp> { <int|_> => <cmp> ; … }` — arms in an arena-linked list (38 `=>`,
     ## 30 `;`, `_` wildcard ident). The form the self-host lexer's own dispatch uses.
     if tok_kw(pc, "match") {
+      mut mark : i64 = ast::ARM_PAYLOAD_TEST   ## read by `p_lit_arms` alone (#2051)
+      if pc.idx == P_RESULT_AT { mark = 0 }
       pc.idx = pc.idx + 1                 ## 'match'
       scrut := p_or(pc)
       ## The arm list MUST open with `{`. Unchecked this skipped ONE token and started reading arms
@@ -2794,7 +2853,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         }
       }
       ## #2051 — a literal in a variant payload: read the list again, rewritten (`p_lit_arms`).
-      if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, false) }
+      if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, false, mark) }
       pc.idx = pc.idx + 1                 ## '}'
       return newnode(pc.arena, Expr.Match(scrut, armh))
     }
@@ -4928,6 +4987,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       z := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
       return snode(pc.arena, Stmt.Return(z, Option.None))
     }
+    P_RESULT_AT = pc.idx
     rv := p_or(pc)
     return snode(pc.arena, Stmt.Return(rv, Option.None))
   }
@@ -5072,7 +5132,7 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
       zas := p_arm_sep(pc)
       }
     }
-    if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, true) }   ## #2051, as in `p_factor`
+    if haslit and not P_PAT_KEEP { pc.idx = arms_at; armh = p_lit_arms(pc, true, 0) }   ## #2051, as in `p_factor`
     pc.idx = pc.idx + 1                 ## '}'
     return snode(pc.arena, Stmt.Match(scrut, armh, Option.None))
   }
@@ -6574,6 +6634,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         match stail { Some(st0) => { set_stmt_next(pc.arena, stmt_last(st0), Option.Some(s)) }; None => { shead = Option.Some(s) } }
         stail = Option.Some(s)
       } else {
+        P_RESULT_AT = pc.idx
         e := p_or(pc)
         if cur(pc).kind == 13 or cur(pc).kind == 0 { tbody = e } else {
           es := snode(pc.arena, Stmt.ExprStmt(e, Option.None))
@@ -7349,6 +7410,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         match stail { Some(st0) => { set_stmt_next(pc.arena, stmt_last(st0), Option.Some(s)) }; None => { shead = Option.Some(s) } }
         stail = Option.Some(s)
       } else {
+        P_RESULT_AT = pc.idx
         e := p_or(pc)
         if cur(pc).kind == 13 or cur(pc).kind == 0 {
           body = e                            ## trailing return expression (`}`/EOF follows)

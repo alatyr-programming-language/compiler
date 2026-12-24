@@ -14839,8 +14839,10 @@ run issue2051_payload_literal 42
 run_a64 issue2051_payload_literal 42
 run_rv64 issue2051_payload_literal 42
 run_wat issue2051_payload_literal 42
-check_build_located issue2051_not_exhaustive_neg 6 "this \`match\` is NOT EXHAUSTIVE"
-check_build_located issue2051_binding_name_neg 9 "must bind a payload component under one name"
+check_build_located issue2051_not_exhaustive_neg 6 "no arm is seen to take the REMAINING payloads"
+check_build_located issue2051_dead_arm_neg 8 "this \`match\` arm can never run"
+check_build_located issue2051_aggregate_value_neg 7 "whose value is a \`str\`, a struct or another aggregate"
+check_build_located issue2051_binding_name_neg 10 "must bind a payload component under one name"
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.

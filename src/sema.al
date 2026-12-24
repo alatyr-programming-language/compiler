@@ -565,8 +565,13 @@ numeric_cond_err := fn(s : usize) -> CheckErr { NUMERIC_COND_DIAG_MARKER + diag_
 ## numeric-condition window's upper bound moves and every other decoded CheckErr range stays byte-identical.
 DEFER_VALUE_DIAG_MARKER : usize = 6905500000000000000
 defer_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 }
-## The message of a `defer_value_err` code: one wording for the `check` and the build renderers.
-pub defer_value_msg := fn() -> str {
+## #2051 — an expression `match` with payload literals whose aggregate value is not its function's result.
+## The second refusal of this class: a value the position it stands in cannot take.
+payload_test_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 + 1 }
+## The message of a `defer_value_err` or `payload_test_value_err` code, `raw` being the code less the marker:
+## one wording for the `check` and the build renderers.
+pub defer_value_msg := fn(raw : usize) -> str {
+  if raw % 4 == 1 { return "a LITERAL sub-pattern of a variant payload in a `match` whose value is a `str`, a struct or another aggregate, or of a type not known here, and is used before the function returns it: not supported yet (compiler limitation, #2051) - put the `match` in a function that returns it, or bind the payload and compare it in statements" }
   "a deferred action that HAS A VALUE is ill-formed: nothing receives the value (Memory §5.8, SYN-10) - discard it explicitly, `defer { _ := f() }`"
 }
 ## Issue #1822 / Functions §2.3, §5.1 — a direct call that passes MORE arguments than its callee declares
@@ -13754,6 +13759,43 @@ sema_bin_operand_deferred := fn(t : Ty) -> bool {
 }
 ## Issue #716 — the per-variant arms of `check_expr`, over a pointer PARAMETER so the lowering
 ## types the scrutinee. Every variant is routed here (#726).
+## #2051 — the refusal of a `match` the parser marked (`ast::ARM_PAYLOAD_TEST`) unless its value, of the type
+## `t` its arms agree on, is known to be a scalar; 0 otherwise. The rewritten arm body is a value `if`, and
+## x86_64 lowers one that yields an aggregate wrongly unless the `match` is the function's result.
+sema_payload_test_value_err := fn(head : Option(ptr(mut Arm)), t : Ty) -> CheckErr {
+  mut at : usize = 0
+  mut scalar := kind_is_int(t.kind) or kind_is_bool(t.kind) or kind_is_ptr(t.kind)
+  mut r : Option(ptr(mut Arm)) = head
+  loop {
+    match r {
+      Some(q) => {
+        am := deref(arm_p(q))
+        if at == 0 and am.vl != 0 and am.wild == 0 and am.hi == ast::ARM_PAYLOAD_TEST { at = am.vs }   ## kind-literal-ok: `Arm.wild` 0 is a literal or variant pattern (ast.al)
+        if sema_scalar_leaf(am.body) { scalar = true }
+        r = am.next
+      }
+      None => { break }
+    }
+  }
+  if at == 0 or scalar { return 0 }
+  payload_test_value_err(at)
+}
+## Is `e`, or a branch of the `if` it is, recorded as a scalar? All of them have one type (Control Flow §4.1).
+sema_scalar_leaf := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::If(_c, t, f) => { return sema_scalar_leaf(t) or sema_scalar_leaf(f) }
+    Expr::Num | Expr::BoolLit | Expr::FloatLit => { return true }
+    Expr::Var | Expr::Bin | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  sema_vty_one_word(sema_sty_get(e))
+}
+## Is `t` the record of a scalar value?
+sema_vty_one_word := fn(t : ir::VTy) -> bool {
+  c : ir::VCls = t.cls
+  match c { VcLit | VcInt | VcBool | VcPtr | VcFloat => { true }; VcAbsent | VcUnknown | VcAgg => { false } }
+}
 check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
   match deref(e) {
     Expr::Num(v, s, n) => { Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyInt, ns = 0, nl = 0)) }
@@ -13915,6 +13957,11 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
           }
           None => { break }
         }
+      }
+      ptve := sema_payload_test_value_err(head, acc)
+      if ptve != 0 {
+        mark_failed(locals, ptve)
+        return Result(Ty, CheckErr).Err(ptve)
       }
       Result(Ty, CheckErr).Ok(acc)
     }

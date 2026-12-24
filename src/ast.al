@@ -500,11 +500,18 @@ pub Expr := enum {
 ## `body` and `body_stmts` is 0. For a **statement-position** match (the `Stmt::Match` form) the
 ## arm body is a STATEMENT LIST whose head handle is `body_stmts` (0 = empty); `body` is unused
 ## (a dummy `Expr` pointer). The two forms never mix within one arm — the parser sets exactly one.
+##
+## `Arm.hi` of a variant arm whose body tests payload LITERALS, in an expression `match` that is not the
+## whole result of its function (`parser::p_lit_arms`). Sema refuses it there when the value of the `match` is an aggregate
+## (#2051).
+pub ARM_PAYLOAD_TEST : i64 = 1
 pub Arm := struct {
   wild : u8, lit : i64, body : ptr(Expr), next : Option(ptr(mut Arm)),
   vs : usize, vl : usize, binds_head : Option(ptr(mut Bind)),
   body_stmts : Option(ptr(mut Stmt)),
-  hi : i64,                     ## range-pattern upper bound (wild 5/6); `lit` is the lower bound
+  ## range-pattern upper bound (wild 5/6); `lit` is the lower bound. On a VARIANT arm it is 0, or
+  ## `ARM_PAYLOAD_TEST` (#2051)
+  hi : i64,
   ## An EXPRESSION-position arm whose body was written as a block holding one expression
   ## (`Some(v) => { v }`) rather than the bare expression (`Some(v) => v`). The parser keeps only the
   ## inner expression in `body`, so this is the one trace of the braces, and `fmt` needs it: an arm body
