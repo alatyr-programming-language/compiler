@@ -282,7 +282,10 @@
 # #2240 (epic #1992): the IR builder builds `panic(msg)` of a runtime `str` and the built-in `str_eq(a,
 # b)`. Measured on omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets
 # --jobs 4`, fd 96), stacked on #2239: src 447 -> 422, corpus 2019 -> 2017; lib and refused do not move.
-src=422
+#
+# The merge of main e987e97c into that stack: main without it reads src=519, and the merge, with #2249,
+# #2252, #2258, #2270 and #2277 beside it, src 420 (same command, --jobs 5); the others do not move.
+src=420
 lib=941
 corpus=2017
 refused=321
