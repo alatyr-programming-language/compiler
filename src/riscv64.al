@@ -36,7 +36,7 @@ stmt_any := ast::stmt_any
 ## The shared-IR instruction selector, a child module (`src/riscv64/isel.al`).
 (rv_isel_try, rv_isel_plan) := isel
 (layout_kind, layout_kind_is_packed, layout_kind_is_byte, struct_decl_of, struct_words, field_word_offset, field_words, standard_field_byte_offset, layout_field_offset_bytes, layout_elem_stride_bytes, array_elem_word_reservation, array_lit_byte_elem, std_array_elem_byte_tier, std_struct_is_byte_writable, std_struct_is_word_granular, standard_type_byte_size, scalar_byte_size, std_struct_has_direct_byte_layout, std_struct_has_byte_layout, std_struct_is_u8_pair, std_struct_is_native_u8_pair, packed_field_byte_offset, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, require_no_byte_layout_array_elem) := lower_layout
-(enum_decl_of, variant_index, enum_payload_words, enum_inst_words, agg_words) := lower_layout
+(enum_decl_of, variant_index, variant_known, enum_payload_words, enum_inst_words, agg_words) := lower_layout
 (typearg_at, base_type_name) := lower_layout
 (ann_tok_stop, scalar_name_is_signed, scalar_name_is_unsigned, scalar_name_is_float, scalar_name_narrow, scalar_name_is_int_conv, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, bitcast_target_is_pointer, deref_bitcast_pointee_bytes, deref_bitcast_pointee_signed) := lower_layout
 (ann_scan_signed, ann_scan_unsigned, ann_scan_narrow, ann_scan_float) := lower_layout
@@ -6180,7 +6180,8 @@ emit_rv_enumval_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, 
   enl := expr_enum_lit_nl(e)
   vidx := variant_index(decls, src, ens, enl, expr_enum_variant_ns(e), expr_enum_variant_nl(e), a)
   words := 1 + i64(enum_payload_words(decls, src, ens, enl, a))
-  ok := vidx >= 0 and (RV_AGG + words * 8) <= RV_AGG_LIM
+  known := variant_known(decls, src, ens, enl, expr_enum_variant_ns(e), expr_enum_variant_nl(e), a)
+  ok := known and (RV_AGG + words * 8) <= RV_AGG_LIM
   if ok {
     blk := RV_AGG
     RV_AGG = RV_AGG + words * 8
@@ -6994,7 +6995,7 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
             vidx := variant_index(decls, src, expr_enum_lit_ns(v), expr_enum_lit_nl(v), expr_enum_variant_ns(v), expr_enum_variant_nl(v), a)
             ## enum local construct `s := E.V(p…)`: disc at word 0, then each payload arg via the shared
             ## multi-word writer (scalar / struct / nested-enum payloads — §8 piece 3b; str stays loud).
-            elitok := iselit and poff >= 0 and vidx >= 0
+            elitok := iselit and poff >= 0 and variant_known(decls, src, expr_enum_lit_ns(v), expr_enum_lit_nl(v), expr_enum_variant_ns(v), expr_enum_variant_nl(v), a)
             if elitok {
               push_str(sb, "  li a0, ") ; push_int(sb, vidx) ; push_str(sb, "\n  sd a0, ") ; push_int(sb, poff) ; push_str(sb, "(s0)\n")
               mut eg : Option(ptr(mut Arg)) = ex_enum_lit_args(v)
