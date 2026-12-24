@@ -568,10 +568,13 @@ defer_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_sp
 ## #2051 — an expression `match` with payload literals whose aggregate value is not its function's result.
 ## The second refusal of this class: a value the position it stands in cannot take.
 payload_test_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 + 1 }
-## The message of a `defer_value_err` or `payload_test_value_err` code, `raw` being the code less the marker:
+## #2051 — a payload literal in a variant of several components, one of them wider than a machine word.
+payload_test_wide_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 + 2 }
+## The message of a `defer_value_err`, `payload_test_value_err` or `payload_test_wide_err` code, `raw` being the code less the marker:
 ## one wording for the `check` and the build renderers.
 pub defer_value_msg := fn(raw : usize) -> str {
   if raw % 4 == 1 { return "a LITERAL sub-pattern of a variant payload in a `match` whose value is a `str`, a struct or another aggregate, or of a type not known here, and is used before the function returns it: not supported yet (compiler limitation, #2051) - put the `match` in a function that returns it, or bind the payload and compare it in statements" }
+  if raw % 4 == 2 { return "a LITERAL sub-pattern in a variant with several payload components, of which one is not known to be a scalar: not supported yet (compiler limitation, #2051) - give the variant one struct for its payload, or scalar components only" }
   "a deferred action that HAS A VALUE is ill-formed: nothing receives the value (Memory §5.8, SYN-10) - discard it explicitly, `defer { _ := f() }`"
 }
 ## Issue #1822 / Functions §2.3, §5.1 — a direct call that passes MORE arguments than its callee declares
@@ -13875,6 +13878,23 @@ sema_payload_test_value_err := fn(head : Option(ptr(mut Arm)), t : Ty) -> CheckE
   if at == 0 or scalar { return 0 }
   payload_test_value_err(at)
 }
+## #2051 — the refusal of an arm the parser rewrote from payload literals when its variant has several
+## components and one is not known to fit a machine word; 0 otherwise. The emitters take component `k` from
+## word `k` of the payload, so beside a `str` or a struct the literal is compared with another component (#2334).
+sema_payload_test_wide_err := fn(sc : ptr(Expr), am : Arm, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {
+  if am.vl == 0 or am.wild != 0 or am.hi == 0 { return 0 }   ## kind-literal-ok: `Arm.wild` 0 is a literal or variant pattern (ast.al)
+  nb := bind_count(am.binds_head)
+  if nb < 2 { return 0 }
+  scs : ir::TySpell = sema_sty_spell_get(sc)
+  mut k : usize = 0
+  while k < nb {
+    sp : ir::TySpell = sema_spell_payload(scs, am.vs, am.vl, nb, k, decls, src, a)
+    t : ir::VTy = sema_vty_spell(sp, decls, src)
+    if not sema_vty_one_word(t) or t.bytes > 8 { return payload_test_wide_err(am.vs) }
+    k += 1
+  }
+  0
+}
 ## Is `e`, or a branch of the `if` it is, recorded as a scalar? All of them have one type (Control Flow §4.1).
 sema_scalar_leaf := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
@@ -14038,6 +14058,11 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
                 }
                 None => { break }
               }
+            }
+            ptwe := sema_payload_test_wide_err(scrut, am, decls, src, a)
+            if ptwe != 0 {
+              mark_failed(locals, ptwe)
+              return Result(Ty, CheckErr).Err(ptwe)
             }
             sema_spell_arm_binds(scrut, am, decls, src, a)
             cb := check_expr(am.body, decls, upto, src, a, locals, nl2)?
@@ -18207,6 +18232,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
                   None => { break }
                 }
               }
+              ptwe := sema_payload_test_wide_err(sc, am, decls, src, a)
+              if ptwe != 0 { return Result(usize, CheckErr).Err(ptwe) }
               sema_spell_arm_binds(sc, am, decls, src, a)
               cnt = check_stmts(am.body_stmts, decls, upto, src, a, locals, cnt, da)?
               lvec_truncate(deref(locals), base)

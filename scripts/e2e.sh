@@ -14886,6 +14886,7 @@ check_build_located issue2051_aggregate_value_neg 7 "whose value is a \`str\`, a
 check_build_located issue2051_result_next_line_neg 9 "whose value is a \`str\`, a struct or another aggregate"
 # The same match IS the function's result in a tail `if` branch and in an arm of a returned match:
 # accepted, in `return_match_agg` (its row above).
+check_build_located issue2051_wide_payload_neg 8 "in a variant with several payload components"
 check_build_located issue2051_binding_name_neg 10 "must bind a payload component under one name"
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is

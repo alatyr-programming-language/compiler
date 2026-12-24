@@ -1811,7 +1811,7 @@ lit_unmark := fn(a : ptr(mut rt::Arena), e : ptr(Expr)) {
         match r {
           Some(q) => {
             am := deref(arm_p(q))
-            if am.vl != 0 and am.hi == ast::ARM_PAYLOAD_TEST { set_arm_hi(a, q, 0) }
+            if am.vl != 0 and am.hi == ast::ARM_PAYLOAD_TEST { set_arm_hi(a, q, ast::ARM_PAYLOAD_LIT) }
             lit_unmark(a, am.body)
             r = am.next
           }
@@ -1833,7 +1833,7 @@ p_lit_arms := fn(in out pc : PC, stmts : bool) -> Option(ptr(mut Arm)) {
   close := pc.idx
   lit_reject_dead(pc, recs)
   mut mk : i64 = ast::ARM_PAYLOAD_TEST
-  if stmts { mk = 0 }
+  if stmts { mk = ast::ARM_PAYLOAD_LIT }
   mut head : Option(ptr(mut Arm)) = Option.None
   mut tail : Option(ptr(mut Arm)) = Option.None
   mut r : Option(ptr(mut LitArm)) = recs

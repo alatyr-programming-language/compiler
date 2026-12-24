@@ -505,12 +505,14 @@ pub Expr := enum {
 ## function uses itself instead of returning it (`parser::p_result`). Sema refuses it there when that value
 ## is an aggregate (#2051).
 pub ARM_PAYLOAD_TEST : i64 = 1
+## `Arm.hi` of every other variant arm whose body tests payload literals (#2051).
+pub ARM_PAYLOAD_LIT : i64 = 2
 pub Arm := struct {
   wild : u8, lit : i64, body : ptr(Expr), next : Option(ptr(mut Arm)),
   vs : usize, vl : usize, binds_head : Option(ptr(mut Bind)),
   body_stmts : Option(ptr(mut Stmt)),
   ## range-pattern upper bound (wild 5/6); `lit` is the lower bound. On a VARIANT arm it is 0, or
-  ## `ARM_PAYLOAD_TEST` (#2051)
+  ## `ARM_PAYLOAD_TEST` or `ARM_PAYLOAD_LIT` (#2051)
   hi : i64,
   ## An EXPRESSION-position arm whose body was written as a block holding one expression
   ## (`Some(v) => { v }`) rather than the bare expression (`Some(v) => v`). The parser keeps only the
