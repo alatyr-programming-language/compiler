@@ -14034,16 +14034,13 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
   ## span, so `err / 4 != 0` — WHERE that arm raises a mismatch for an immutable place argument (a `bool`
   ## or a struct local into `in out x : u64`, measured), the program still answers `type mismatch`.
   ## Where it raises none, this fence's refusal is the report: a `u32` local into `in out x : u64` was
-  ## accepted on the parent (the arm does not ask a place argument for the MATCHING type §2.3 requires,
-  ## a gap of its own) and now answers `immutable binding` because the local is immutable. Both answers
-  ## refuse an ill-formed program. Fail-open everywhere the callee is not one plain non-generic
-  ## module-level fn (`sema_call_place_arg_err`: a shadowing local or an expression callee is not judged).
+  ## accepted on the parent and now answers `immutable binding`; a `mut` one answers `type mismatch`, the
+  ## MATCHING type §2.3 requires (#1700). Every answer refuses an ill-formed program. Fail-open everywhere
+  ## the callee is not one plain non-generic module-level fn (`sema_call_place_arg_err`: a shadowing local
+  ## or an expression callee is not judged).
   if ecs.n != 0 {
-    pae : Option(usize) = sema_call_place_arg_err(e, decls, upto, src, locals, nloc, ecs.s, ecs.n)
-    match pae {
-      Some(pas) => { mark_failed(locals, immutable_err(pas)) }
-      None => {}
-    }
+    pae := sema_call_place_arg_err(e, decls, upto, src, locals, nloc, ecs.s, ecs.n, a)
+    if pae != 0 { mark_failed(locals, pae) }
   }
   ## EXHAUSTIVENESS for a VALUE match (§60/CF-1) — the dual of the `check_stmts` statement-match check.
   ## Done here (BEFORE the big `match deref(e)`) as a side-effect + fall-through, because the big match's
@@ -19794,6 +19791,64 @@ sema_out_arg_is_non_place := fn(e : ptr(Expr)) -> bool {
   }
 }
 
+## Issue #1700 — the primitive scalar name a type text starts with (`u32`, `usize`, `bool`), else empty.
+## The span may run past the type (`local_type_span` of a parameter continues to the next one).
+sema_prim_head := fn(src : ptr(u8), s : usize, n : usize) -> VSpan {
+  mut e : usize = 0
+  while e < n and sema_gref_ident_byte(src, s + e) { e += 1 }
+  if e == 0 or not sema_prim_name(src, s, e) { return VSpan(s = 0, n = 0) }
+  VSpan(s = s, n = e)
+}
+## Issue #1700 — the primitive type a place is DECLARED with, else empty: a local's or parameter's
+## annotation, a struct field's, or an array element's. A place whose type no annotation states
+## (`mut a := 0`), a global, and a pointee have none here.
+sema_place_prim := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> VSpan {
+  none := VSpan(s = 0, n = 0)
+  match deref(e) {
+    Expr::Var(vs, vn) => {
+      ## `local_in`'s set keeps a block's locals after the block ends (#1003): two bindings of the name
+      ## that disagree leave the place unjudged.
+      mut r := none
+      for i in 0..nloc {
+        l := lvec_at(locals, i)
+        if streq(src, l.ns, l.nl, vs, vn) {
+          if ast::span_is_synthetic(l.ns) { return none }
+          ann := local_type_span(src, l.ns, l.nl)
+          h := sema_prim_head(src, ann.s, ann.n)
+          if h.n == 0 or (r.n != 0 and not streq(src, r.s, r.n, h.s, h.n)) { return none }
+          r = h
+        }
+      }
+      return r
+    }
+    Expr::Field(base, fs, fl) => {
+      bs := s3a_struct_span(base, decls, upto, src, locals, nloc, a)
+      if bs.n == 0 { return none }
+      ft := sema_field_ann_span(decls, upto, src, bs.s, bs.n, fs, fl, a)
+      return sema_prim_head(src, ft.s, ft.n)
+    }
+    Expr::Index(base, ix) => {
+      es := sema_index_elem_ann(e, decls, src, locals, nloc, a)
+      return sema_prim_head(src, es.s, es.n)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  none
+}
+## Issue #1700 / Functions §2.3 — "A **place argument** (for `out` / `in out`) MUST be a **mutable** place
+## of the matching type". Widening (Types §4.3) yields a value, never a place, so two different primitive
+## types do not match, whichever is the wider: the callee would write its own width through the caller's
+## place. Judged only when both the parameter and the place are declared with a primitive type.
+sema_place_arg_prim_bad := fn(e : ptr(Expr), pm : Param, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> bool {
+  pt := sema_prim_head(src, pm.ts, pm.tl)
+  if pt.n == 0 { return false }
+  at := sema_place_prim(e, decls, upto, src, locals, nloc, a)
+  at.n != 0 and not streq(src, pt.s, pt.n, at.s, at.n)
+}
+
 ## Issue #1663 — the arguments of one resolved call against its callee's declared directions. Walks the
 ## parameters and the arguments in lockstep (the resolver below admits ONLY `arity == nargs`, so the two
 ## lists are the same length and argument `i` IS parameter `i`; a named argument list is normalized into
@@ -19801,11 +19856,12 @@ sema_out_arg_is_non_place := fn(e : ptr(Expr)) -> bool {
 ## 50-5-3 — and a NAMED argument to an `out` parameter does not parse at all, measured on the parent:
 ## `f(a = 20, o = r)` is refused before `check` reports anything). Asks each parameter the ONE place
 ## question of `ast::param_by_place` / `ast::param_array_by_place` (never `pmode` against a number,
-## ast.al §715) and hands each place argument to `sema_out_arg_immutable_span`. Returns the first
-## offending offset, `None` when every place argument is a mutable place or the callee is not judged.
+## ast.al §715) and hands each place argument to `sema_out_arg_immutable_span`, then to
+## `sema_place_arg_prim_bad` (#1700). Returns the first refusal, 0 when every place argument is a mutable
+## place of the matching type or the callee is not judged.
 ##
 ## WHICH callee: the module-level signature is applied ONLY when the call really goes to it. Two call
-## shapes reach this sink with a callee name that is NOT a module-level fn, and both answer `None`:
+## shapes reach this sink with a callee name that is NOT a module-level fn, and both answer 0:
 ##  - an EXPRESSION callee (`fs[0](v)`, FN-6): the parser stores the root variable's name as the callee
 ##    span and the callee expression itself as ARGUMENT 0 (`p_ecallee`, `src/parser.al`), so a lockstep
 ##    walk would pair every argument one parameter off. `ecallee_is` tells it apart, as the #269 fence
@@ -19815,13 +19871,14 @@ sema_out_arg_is_non_place := fn(e : ptr(Expr)) -> bool {
 ##    Judging such a call from the local's `fn(...)` type is a residual of #1663, not done here.
 ##    `local_in` reads the function-wide local set (#1003), so a block-local of that name whose block
 ##    has ENDED also turns the fence off for a later call to the module fn — fail-open, named on #1663.
-sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, cs : usize, cn : usize) -> Option(usize) {
-  if ecallee_is(cs) { return Option.None }
-  if sema_colon_pos(src, cs, cn) < 0 and nloc != 0 and local_in(locals, nloc, src, cs, cn) { return Option.None }
+sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, cs : usize, cn : usize, a : ptr(mut rt::Arena)) -> CheckErr {
+  if ecallee_is(cs) { return 0 }
+  if sema_colon_pos(src, cs, cn) < 0 and nloc != 0 and local_in(locals, nloc, src, cs, cn) { return 0 }
   lv := deref(locals)
   di := sema_direct_call_decl_idx(decls, upto, src, cs, cn, expr_call_arity(e), lv.mod_s, lv.mod_l)
-  if di < 0 { return Option.None }
-  mut pp := deref(decl_get(decls, usize(di))).params_head
+  if di < 0 { return 0 }
+  d := deref(decl_get(decls, usize(di)))
+  mut pp := d.params_head
   mut aa := expr_call_args_head(e)
   loop {
     mut step := false
@@ -19836,8 +19893,14 @@ sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize,
             if byplace {
               sp : Option(usize) = sema_out_arg_immutable_span(ca.e, decls, src, locals, nloc, cs)
               match sp {
-                Some(spo) => { return Option.Some(spo) }
+                Some(spo) => { return immutable_err(spo) }
                 None => {}
+              }
+              if param_by_place(pm) and sema_place_arg_prim_bad(ca.e, pm, decls, upto, src, locals, nloc, a) {
+                ## `s_of` has no offset for an index or a field place: the place's root variable does.
+                rv := sema_place_root_var(ca.e)
+                if rv.n != 0 { return mismatch_err(rv.s, 0) }
+                return mismatch_err(s_of(ca.e, a), 0)
               }
             }
             aa = ca.next
@@ -19851,7 +19914,7 @@ sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize,
     }
     if not step { break }
   }
-  Option.None
+  0
 }
 
 ## Issue #1663 / Memory §4.4 — `ptr(mut <place>)` over a place whose AND-path is not writable GAINS a
