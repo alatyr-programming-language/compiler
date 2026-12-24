@@ -380,8 +380,9 @@ pub enum_layout_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
 ## Strip a `mod::` qualifier from a TYPE-name span `[s, s+n)` → the bare type name span. A
 ## cross-module qualified type reference (`m0::P`, the shape `main` uses to construct a struct
 ## defined in another module) must resolve to the decl by its TAIL name `P` (mirroring nameres +
-## `lower::generic_decl_of`). Returns `[s, s+n)` unchanged when unqualified. Scans for the first
-## `:` byte (the `::` separator); the head length is its offset, the tail starts after `::`.
+## `lower::generic_decl_of`). Returns `[s, s+n)` unchanged when unqualified. The tail starts
+## after the LAST `::` of the path (`std::io::File` -> `File`, the separator `type_path_head` ends the head
+## at); the path ends at the `(` of its type arguments, whose own paths are not this name's.
 LSpan := struct { s : usize, n : usize }
 
 pub name_tail := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
@@ -391,7 +392,10 @@ pub name_tail := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
     ## `src + s + i` is POINTER arithmetic: `s` may be a REBASED handle (`s = name_ptr - src`) for a
     ## comptime-SYNTHESIZED type name, so `src + s` modularly reconstructs `name_ptr`. Route through
     ## `rt::addr` (address arithmetic), not a checked integer `+` (I11 / CG-8).
-    if str_at(((src + s) + i), 1) == ":" { cp = i64(i); i = n } else { i = i + 1 }
+    c := str_at(((src + s) + i), 1)
+    if c == "(" and cp >= 0 { i = n }
+    else if c == ":" { cp = i64(i); i = i + 2 }
+    else { i = i + 1 }
   }
   if cp >= 0 {
     hl := usize(cp)

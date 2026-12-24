@@ -747,6 +747,11 @@ if [ "${1:-}" = "--self-test" ]; then
   bash "$ROOT/scripts/metrics.sh" --self-test
   _full_metrics_self_test_rc=$?
   [ "$_full_metrics_self_test_rc" = 0 ] || exit "$_full_metrics_self_test_rc"
+  # The lane skill's issue selector (#1219): it needs jq, which the dev shell did not provide, and nothing
+  # ran its cases, so the breakage was silent.
+  bash "$ROOT/.agents/skills/alatyr-lane/select_issue_test.sh" || exit 1
+  # The fast loop ends with its build's verdict and never compiles the package a second time (#1166).
+  bash "$ROOT/scripts/dev.sh" --self-test || exit 1
   exit $?
 fi
 
@@ -1806,14 +1811,15 @@ fi
 
 # The CONTAINER MATRIX (#1124): element shape x container x operation, one generated program per cell
 # that stores known values in a library container and exits 42 only if every read equals what was
-# stored. On x86_64 every WRONG, CRASH and REFUSED cell must have its row, under an open issue, in
+# stored. On x86_64 every WRONG, TRAP, CRASH and REFUSED cell must have its row, under an open issue, in
 # scripts/container-matrix.deviations.tsv, and every row must still reproduce: the fix deletes its own
-# rows. A TRAP (the checked-failure `ud2`, rc 132) is a recorded outcome; a segfault, another signal or
-# a timeout is a CRASH (#1277). The self-test runs first: a planted wrong read must come out WRONG and a
-# planted segfault CRASH, each turning the rule red, or a green matrix below would mean nothing.
+# rows. A TRAP is the checked-failure `ud2` (rc 132) where the generator specifies none (#1415); a
+# segfault, another signal or a timeout is a CRASH (#1277). The self-test runs first: a planted wrong
+# read must come out WRONG, a planted trap TRAP and a planted segfault CRASH, each turning the rule red,
+# or a green matrix below would mean nothing.
 fi
 if full_part_runs container-matrix; then
-echo "### CONTAINER MATRIX (x86_64: WRONG/CRASH/REFUSED held by scripts/container-matrix.deviations.tsv) ###"
+echo "### CONTAINER MATRIX (x86_64: WRONG/TRAP/CRASH/REFUSED held by scripts/container-matrix.deviations.tsv) ###"
 CMX_LOG="$LOGDIR/full_container_matrix.log"
 cmx_cover="NOT RUN"
 if [ ! -x "$ROOT/target/debug/alatyr" ]; then

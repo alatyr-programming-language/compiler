@@ -1,11 +1,11 @@
-# The container matrix's known deviations (#1124): one row per x86_64 cell whose verdict is WRONG,
-# CRASH or REFUSED, `backend<TAB>cell<TAB>verdict<TAB>#issue`, sorted. `scripts/container_matrix.py --gate`
-# fails on a held cell with no row (UNLISTED), a row whose verdict differs (CHANGED), a row whose cell
-# now passes or traps (STALE: the fix deletes its own row), and a row naming no cell (UNKNOWN).
-# A TRAP (the checked-failure `ud2`, rc 132) is a recorded outcome and has no row; any other signal, a
-# timeout or a stray exit code is a CRASH and is held (#1277). The verdict holds a WRONG's check code, a
-# CRASH's rc and only the kind of a refusal (its message carries absolute paths). Measured at #987's
-# fix on main 9e60e8aa on omen, native x86_64, compiler built from this tree: 428 cells, OK=392
+# The container matrix's known deviations (#1124): one row per x86_64 cell whose verdict is not the one
+# the generator specifies (OK, for every cell today), `backend<TAB>cell<TAB>verdict<TAB>#issue`, sorted.
+# `scripts/container_matrix.py --gate` fails on a held cell with no row (UNLISTED), a row whose verdict differs (CHANGED), a row whose cell
+# now passes (STALE: the fix deletes its own row), and a row naming no cell (UNKNOWN). A TRAP (the
+# checked-failure `ud2`, rc 132) is held too unless the generator specifies it, so a crash that becomes a
+# trap keeps a row (#1415); any other signal, a timeout or a stray exit code is a CRASH (#1277).
+# The verdict holds a WRONG's check code, a CRASH's rc and only the kind of a refusal (its message
+# carries absolute paths). Measured at #987's fix on main 9e60e8aa on omen, native x86_64, compiler built from this tree: 428 cells, OK=392
 # WRONG=0 TRAP=3 CRASH=4 REFUSED=29. 33 rows under 5 open issues: 29 REFUSED (20 #1250, 8 #1280,
 # 1 #1249) and 4 CRASH 139 (2 #1608: an `Option` element of `vec::iter`'s slice; 2 #1308: a grown
 # OMap of `Option` values). The 15 struct and enum cells of `v[i]`, `v[a..b]` and `v.at(i)` (#987,
@@ -18,11 +18,16 @@
 # CRASH=10 REFUSED=21. The two `vec.index_write` Option cells observe OK. The six `v[i]`, `v[a..b]` and
 # `v.ufcs` Option cells now link and CRASH 139 under #1280: the element read passed as an aggregate
 # argument hands its callee a bad pointer (`same(v[i], …)` faults in its `rep movsb`).
+# Since #1415 holds the three #1304 traps, the list has 34 rows: 21 REFUSED, 10 CRASH, 3 TRAP. Measured so
+# on omen with main b2d6e8b4's Stage1, with the length and absent-key checks of #1616: the same counts.
 x86_64	deque.front_back.array3	REFUSED	#1250
 x86_64	deque.pop_back.array3	REFUSED	#1250
 x86_64	deque.pop_front.array3	REFUSED	#1250
 x86_64	deque.push_back_at.array3	REFUSED	#1250
 x86_64	deque.push_front.array3	REFUSED	#1250
+x86_64	hashmap.key.enumN	TRAP 132	#1304
+x86_64	hashmap.key.i64	TRAP 132	#1304
+x86_64	hashmap.key.i8	TRAP 132	#1304
 x86_64	hashmap.value.array3	REFUSED	#1250
 x86_64	none.control.array3	REFUSED	#1250
 x86_64	none.control.option_u64	REFUSED	#1249

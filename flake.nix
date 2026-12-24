@@ -32,6 +32,7 @@
             gawk
             (python3.withPackages (ps: [ ps.pyyaml ]))     # validate project-local agent skills
             bc                                           # scripts/incr_probe.sh's timing arithmetic
+            jq                                           # the lane skill's issue selector, scripts/metrics.sh (#1219)
             hyperfine                                    # reproducible timing when probing by hand
             perf valgrind                                # profilers (perf sampling / callgrind)
             # The cross-language comparison toolchains (rustc/zig/go/php/ruby/nodejs/python3) are NOT
