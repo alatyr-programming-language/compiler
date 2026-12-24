@@ -10649,6 +10649,9 @@ check_ir_took ir_if_expr_forms note sel both arg pt opt some main
 run ir_if_str 42
 check_ir_took ir_if_str guard word wlen main
 ir_if_param_branch_test
+## #2293: a store of a literal sema records no type for takes the type of its place (Types §6.5).
+run ir_lit_store 42
+check_ir_took ir_lit_store fld nar cell glob none main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

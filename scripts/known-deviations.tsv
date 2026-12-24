@@ -237,6 +237,7 @@ aarch64	test/ir_if_str.al	run/133	#1184
 aarch64	test/ir_index_bytes.al	run/133	#1194
 aarch64	test/ir_inst_agg.al	run/133	#1187
 aarch64	test/ir_inst_enum_app.al	run/139	#2124
+aarch64	test/ir_lit_store.al	run/133	#1188
 aarch64	test/ir_panic_str.al	run/133	#1184
 aarch64	test/ir_stack_params.al	run/133	#1727
 aarch64	test/ir_str_at_view_eq.al	run/133	#1188
@@ -897,6 +898,7 @@ riscv64	test/ir_if_str.al	run/133	#1184
 riscv64	test/ir_index_bytes.al	run/133	#1194
 riscv64	test/ir_inst_agg.al	run/133	#1187
 riscv64	test/ir_inst_enum_app.al	run/139	#2124
+riscv64	test/ir_lit_store.al	run/133	#1188
 riscv64	test/ir_panic_str.al	run/133	#1184
 riscv64	test/ir_ptr_agree.al	run/133	#1187
 riscv64	test/ir_stack_params.al	run/133	#1727
@@ -1562,6 +1564,7 @@ wasm	test/ir_index_bytes.al	run/134	#1194
 wasm	test/ir_inout_scalar_param.al	run/134	#1692
 wasm	test/ir_inst_agg.al	run/134	#1187
 wasm	test/ir_inst_enum_app.al	run/134	#2124
+wasm	test/ir_lit_store.al	run/134	#1188
 wasm	test/ir_panic_str.al	run/134	#1184
 wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187

@@ -2546,13 +2546,15 @@ vis_check_program := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
 }
 
 module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ptr(Expr) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, s, n)
   ## #1567 — a QUALIFIED reference (`m::X`, Modules §2) is never answered from, nor stored in, the cache:
   ## its key is the name text and the active module, which a bare `X` in the same module shares, so the
   ## two read each other's declaration (`X : u64 = m::X + 1` chased its own initializer until the stack
   ## overflowed).
   gqual := gref_split(src, s, n).qual
-  if not gqual and _mcv_n[h] == n and _mcv_src[h] == src and _mcv_ctx[h] == GLOBAL_REF_MOD_SET
+  if not gqual and _mcv_n[h] == n and _mcv_src[h] == srcw and _mcv_ctx[h] == GLOBAL_REF_MOD_SET
      and _mcv_ml[h] == GLOBAL_REF_MOD_L
      and lower_ctx::streq(src, _mcv_ms[h], _mcv_ml[h], GLOBAL_REF_MOD_S, GLOBAL_REF_MOD_L)
      and lower_ctx::streq(src, _mcv_s[h], _mcv_n[h], s, n) { return unchecked bitcast(ptr(Expr), _mcv_r[h]) }
@@ -2577,7 +2579,7 @@ module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     j += 1
   }
   if n != 0 and not gqual {
-    _mcv_s[h] = s; _mcv_n[h] = n; _mcv_src[h] = src; _mcv_r[h] = res
+    _mcv_s[h] = s; _mcv_n[h] = n; _mcv_src[h] = srcw; _mcv_r[h] = res
     _mcv_ms[h] = GLOBAL_REF_MOD_S; _mcv_ml[h] = GLOBAL_REF_MOD_L; _mcv_ctx[h] = GLOBAL_REF_MOD_SET
   }
   unchecked bitcast(ptr(Expr), res)
@@ -2587,9 +2589,11 @@ module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## stays ISOLATED in this frame — the caller then reads `struct_lit_info` in its own frame, matching the
 ## proven `const_struct_field` shape and avoiding the deep-stack fragility of returning a span directly).
 mut_global_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ptr(Expr) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, s, n)
   gqual := gref_split(src, s, n).qual   ## #1567: a qualified reference bypasses the cache, as in `module_const_value`
-  if not gqual and _mgv_n[h] == n and _mgv_src[h] == src and _mgv_ctx[h] == GLOBAL_REF_MOD_SET
+  if not gqual and _mgv_n[h] == n and _mgv_src[h] == srcw and _mgv_ctx[h] == GLOBAL_REF_MOD_SET
      and _mgv_ml[h] == GLOBAL_REF_MOD_L
      and lower_ctx::streq(src, _mgv_ms[h], _mgv_ml[h], GLOBAL_REF_MOD_S, GLOBAL_REF_MOD_L)
      and lower_ctx::streq(src, _mgv_s[h], _mgv_n[h], s, n) { return unchecked bitcast(ptr(Expr), _mgv_r[h]) }
@@ -2612,7 +2616,7 @@ mut_global_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     j += 1
   }
   if n != 0 and not gqual {
-    _mgv_s[h] = s; _mgv_n[h] = n; _mgv_src[h] = src; _mgv_r[h] = res
+    _mgv_s[h] = s; _mgv_n[h] = n; _mgv_src[h] = srcw; _mgv_r[h] = res
     _mgv_ms[h] = GLOBAL_REF_MOD_S; _mgv_ml[h] = GLOBAL_REF_MOD_L; _mgv_ctx[h] = GLOBAL_REF_MOD_SET
   }
   unchecked bitcast(ptr(Expr), res)
@@ -3810,7 +3814,7 @@ require_agg_type := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), s
   mut differs := false
   ## A struct under an enum's name (or the reverse) is always the collision: one resolves members by
   ## FIELD offset and the other by VARIANT discriminant, so no member agreement can make them one type.
-  if ent.ek != ek { differs = true }
+  if usize(ent.ek) != ek { differs = true }
   od := agg_decl_of_span(decls, src, ent.ek, ent.sns, ent.snl)
   nd := agg_decl_of_span(decls, src, ek, ts, tl)
   if agg_members_agree(decls, src, od, nd) == false { differs = true }
@@ -18478,7 +18482,8 @@ implicit_targ_from_recv := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, rec
             }
             if pos >= 0 {
               rbn := base_type_name(src, recv_ts, recv_tl)
-              return typearg_at(src, rbn.s, rbn.n, usize(pos))
+              rta := typearg_at(src, rbn.s, rbn.n, usize(pos))
+              return CSpan(s = rta.s, n = rta.n)
             }
           }
           p = pm.next
@@ -19428,7 +19433,7 @@ index_signedness_type_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
         si := slot_of(cx.slots, cx.src, bv.s, bv.n)
         if si >= 0 {
           ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
-          if ent.ek == 5 { lt = local_type_span(cx.src, ent.ns, ent.nl) }
+          if ent.ek == 5 { lts := local_type_span(cx.src, ent.ns, ent.nl); lt = CSpan(s = lts.s, n = lts.n) }
         }
       } else {
         ## A declared array FIELD has no SlotEntry of its own: recover the field's
@@ -33065,8 +33070,10 @@ mut _mn_ml : [usize; 512] = [0; 512]
 mut _mark_ms : usize = 0
 mut _mark_ml : usize = 0
 mark_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, ns, nl)
-  if _mn_n[h] == nl and _mn_src[h] == src and _mn_ms[h] == _mark_ms and _mn_ml[h] == _mark_ml and lower_ctx::streq(src, _mn_s[h], _mn_n[h], ns, nl) { return }
+  if _mn_n[h] == nl and _mn_src[h] == srcw and _mn_ms[h] == _mark_ms and _mn_ml[h] == _mark_ml and lower_ctx::streq(src, _mn_s[h], _mn_n[h], ns, nl) { return }
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, ns, nl)
   ## When the caller module contains a same-named declaration, that is the resolved bare call. Check
@@ -33107,7 +33114,7 @@ mark_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl 
     }
     k += 1
   }
-  if nl != 0 { _mn_s[h] = ns; _mn_n[h] = nl; _mn_src[h] = src; _mn_ms[h] = _mark_ms; _mn_ml[h] = _mark_ml }
+  if nl != 0 { _mn_s[h] = ns; _mn_n[h] = nl; _mn_src[h] = srcw; _mn_ms[h] = _mark_ms; _mn_ml[h] = _mark_ml }
 }
 ## Mark a qualified callee against its defining module and tail name. The ordinary `mark_name` path
 ## intentionally over-approximates bare calls, but applying it to `std::os::sys_mmap` also marks a
@@ -34531,7 +34538,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## float offsets ≤ the token count ≤ that cap, so `rt::vec_push` never overflows. For `src/`+`lib/`
   ## every float offset is unique → nothing is deduped → the GAS is byte-identical (fixpoint-neutral).
   scap := deref(decls).cap + 16
-  mut seen := rt::Vec(data = rt::bump(deref(mar), scap * 8), len = 0, cap = scap)
+  mut seen := rt::vec_cap(deref(mar), scap)
   ## TOOL-6 slice 1b-ii (per-module BLOCK reorg): the `.rodata` STRING-literal emission is MOVED down into
   ## the merged per-module loop (each module's `.rodata` strings now sit immediately before that same
   ## module's `.text` fn defs, forming ONE contiguous rodata+text block per module — the exact physical

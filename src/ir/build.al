@@ -825,7 +825,7 @@ ib_lit_fold := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) { ib_lit_fold
 ## (`x ^ -1`, no span) are exact negative numbers. A negative `Num` spelled in digits is a literal above
 ## `i64`'s range carried as its `u64` pattern (`ib_u64_pattern_lit`), which this exact fold cannot
 ## represent, so it is never folded. A bare negative `Num` at the top is left to `ib_bx_num` and its
-## callers, which give it its type as before.
+## callers, which give it its type as before; `ib_value_at`, whose position types it, passes `true`.
 ib_lit_fold_in := fn(bp : ptr(mut IbB), e : ptr(Expr), in_tree : bool) -> Option(i64) {
   match deref(e) {
     Expr::Num(v, s, n) => {
@@ -7520,7 +7520,9 @@ ib_view_str_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na 
   if na != 2 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return Option(IbVObj).None }
   a0 := deref(arg_at(ah, "argument list ended early"))
   a1 := deref(arg_at(a0.next, "argument list ended early"))
-  pvo : Option(VRegId) = ib_bx(bp, a, a0.e)
+  ## #2293: a literal address (`str_at(0, 0)`, the empty view) takes the parameter's type, `in p : usize`.
+  mut pvo : Option(VRegId) = Option(VRegId).None
+  if vty_is_lit(sty_get_cur(a0.e)) { pvo = ib_value_ctx(bp, a, a0.e, ib_ks_i64(Sgn.SgU)) } else { pvo = ib_bx(bp, a, a0.e) }
   match pvo {
     Some(pv) => {
       ## The address must be a pointer or a pointer-width integer (the `usize` address form of
@@ -9663,7 +9665,9 @@ ib_assign_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, dv : VRegId, v : ptr
 ## type: the fold emits the value at `k` directly instead of refusing the function (#1946).
 ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS) -> Option(VRegId) {
   t : VTy = sty_get_cur(e)
-  if vty_is_lit(t) and kty_is_int(k.ty) {
+  ## #2293: the same for a literal-only value sema recorded nothing for, and for a written `-N`, one
+  ## negative `Num` (`in_tree`, `ib_lit_fold_in`). A value outside `k` is refused.
+  if ib_vty_untyped(t) and kty_is_int(k.ty) {
     ## A source literal above `i64`'s range is carried as its 64-bit pattern (`parser::int_at`, #881):
     ## its value is that pattern read as a `u64`, which only a `u64` position holds.
     po : Option(i64) = ib_u64_pattern_lit(bp, e)
@@ -9675,7 +9679,7 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
       }
       None => {}
     }
-    fo : Option(i64) = ib_lit_fold(bp, e)
+    fo : Option(i64) = ib_lit_fold_in(bp, e, true)
     match fo {
       Some(v) => {
         if not ib_fold_fits(v, k) and not ib_b_unch(bp) { return ib_no(bp, e, NyWhy.NwLit) }
