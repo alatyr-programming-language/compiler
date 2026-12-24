@@ -57,7 +57,7 @@ ecallee_is := ast::ecallee_is
 ## The decl NAME INDEX (`src/lower/decl_index.al`) — a CHILD module under MOD-12, imported by BARE NAME
 ## so the ~180 hot-path call sites are unchanged AND the boundary stays `@inline`-transparent: a
 ## qualified `decl_index::f(x)` call site does not expand an `@inline` callee, a bare-name one does.
-(name_hash, str_name_hash, dnh_skip, dic_is_convert, dic_live, dni_lo, dni_hi, dni_at, dcv_hi, dcv_at, build_decl_name_hash) := decl_index
+(name_hash, str_name_hash, dnh_skip, dic_is_convert, dic_live, dni_lo, dni_hi, dni_at, dcv_hi, dcv_at, build_decl_name_hash, drop_decl_name_index) := decl_index
 ## The ASSIGNMENT FORMS (`src/lower/assign.al`) — a CHILD module under MOD-12, imported by BARE NAME
 ## for the same two reasons: the call sites stay unchanged and the boundary stays `@inline`-transparent.
 ## The six ASSIGNMENT-STATEMENT ARMS of `emit_stmts` moved here too (`emit_st_*`), so `assign` is now
@@ -1061,7 +1061,7 @@ shadowing_binding_in := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
       d := deref(lower_ctx::decl_get(decls, i))
       if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl != 0 {
         mut binds := false
-        if proj and d.name_len == 0 { binds = projection_head_for(src, d.ret_ts, d.ret_tl, cs, cl).n != 0 }
+        if proj and d.name_len == 0 and mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) > r.rank { binds = projection_head_for(src, d.ret_ts, d.ret_tl, cs, cl).n != 0 }
         if not proj and d.name_len != 0 and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl) {
           binds = gref_split(src, d.ret_ts, d.ret_tl).qual
         }
@@ -1091,8 +1091,20 @@ binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : us
   mut hl := 0
   mut ts := 0
   mut tl := 0
-  mut i : usize = 0
-  while i < cnt {
+  ## The declarations of this name and the nameless projections, merged in declaration order: the last one
+  ## that binds the name wins.
+  nh := name_hash(src, ns, nl)
+  ph := name_hash(src, ns, 0)
+  mut nj := dni_lo(cnt, nh)
+  ne := dni_hi(cnt, nh)
+  mut pj := dni_lo(cnt, ph)
+  pe := dni_hi(cnt, ph)
+  while nj < ne or pj < pe {
+    mut i := cnt
+    if nj < ne { i = dni_at(cnt, nj) }
+    if pj < pe and dni_at(cnt, pj) < i { i = dni_at(cnt, pj) }
+    if nj < ne and dni_at(cnt, nj) == i { nj += 1 }
+    if pj < pe and dni_at(cnt, pj) == i { pj += 1 }
     d := deref(lower_ctx::decl_get(decls, i))
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl != 0
        and mod_seg_eq(src, d.mod_start, d.mod_len, cs, cl) {
@@ -1106,7 +1118,6 @@ binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : us
         }
       }
     }
-    i += 1
   }
   BindHead(s = hs, n = hl, ts = ts, tn = tl)
 }
@@ -1120,16 +1131,18 @@ binding_rhs_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usi
   z := CSpan(s = 0, n = 0)
   if nl == 0 or cl == 0 { return z }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
-    d := deref(lower_ctx::decl_get(decls, i))
+  th := name_hash(src, ns, nl)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    d := deref(lower_ctx::decl_get(decls, dni_at(cnt, j)))
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl != 0 and d.name_len != 0
        and mod_seg_eq(src, d.mod_start, d.mod_len, cs, cl)
        and lower_ctx::streq(src, d.name_start, d.name_len, ns, nl) {
       g := gref_split(src, d.ret_ts, d.ret_tl)
       if g.qual { return CSpan(s = d.ret_ts, n = d.ret_tl) }
     }
-    i += 1
+    j += 1
   }
   z
 }
@@ -35131,4 +35144,5 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     if sp_n != 0 { rt::rec_set(unchecked bitcast(ptr(mut u8), spanbase), 2 + (sp_n - 1) * 2, sb.len - sp_prev) }
     rt::rec_set(unchecked bitcast(ptr(mut u8), spanbase), 0, sp_n)
   }
+  drop_decl_name_index()
 }

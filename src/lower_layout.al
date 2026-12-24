@@ -795,8 +795,11 @@ pub qualified_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize
   mut rs := 0
   mut rn := 0
   mut ambiguous := false
-  mut i : usize = 0
-  while i < cnt {
+  th := _fnv_name(src, hs, hn)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
     d := deref(decl_get(decls, i))
     if d.kind == 0 and d.arity == 0 and streq(src, d.name_start, d.name_len, hs, hn) {
       ## #1751: the target is a recorded path (`ser := std::serialize`) or a single module name
@@ -813,7 +816,7 @@ pub qualified_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize
         else if not streq(src, rs, rn, ts, tn) { ambiguous = true }
       }
     }
-    i += 1
+    jc = jc + 1
   }
   if ambiguous { return LSpan(s = 0, n = 0) }
   LSpan(s = rs, n = rn)
@@ -907,6 +910,8 @@ _fnv_name := fn(src : ptr(u8), s : usize, n : usize) -> usize {
   }
   h
 }
+## The hash of a name's text as the index buckets it, for a cursor walk outside this module.
+pub lni_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize { _fnv_name(src, s, n) }
 lni_live := fn(decls : ptr(rt::Vec), cnt : usize) -> bool {
 LNI_B != 0 and LNI_N == cnt and LNI_D == unchecked bitcast(usize, deref(decls).data)
 }
@@ -930,7 +935,8 @@ if lni_live(decls, cnt) == false { return false }
 rt::rec_get(unchecked bitcast(ptr(mut u8), LNH), i) != th
 }
 ## Build `LNH` + the `LNI` buckets over `decls`. Called from `lower::decl_index::build_decl_name_hash` (once per
-## `emit_program`, after lambda lifting finalizes `decls`) so both indexes cover the same decl vector.
+## `emit_program`, after lambda lifting finalizes `decls`) so both indexes cover the same decl vector, and
+## from `sema::check_program` for the check alone.
 pub build_layout_name_index := fn(decls : ptr(rt::Vec), src : ptr(u8), in out mar : rt::Arena) {
   cnt := rt::vec_len(deref(decls))
   base := rt::bump(mar, cnt * 8 + 8)
@@ -977,6 +983,8 @@ LNI_NB = nb
 LNI_N = cnt
 LNI_D = unchecked bitcast(usize, deref(decls).data)
 }
+## Forget the index: every cursor covers all declarations again until the next build.
+pub drop_layout_name_index := fn() { LNI_B = 0 }
 
 ## ---- the shared RANKED selector ----------------------------------------------------------------
 ## The declaration of kind `k` (2 = struct, 3 = enum OR raw union) whose TYPE tail-name matches, as
@@ -5086,8 +5094,11 @@ pub type_name_known := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
       or t == "f32" or t == "f64" or t == "bool" or t == "char" or t == "str" { return true }
   cnt := rt::vec_len(deref(decls))
   nm := name_tail(src, s, n)
-  mut i : usize = 0
-  while i < cnt {
+  th := _fnv_name(src, s, n)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
     d := deref(decl_get(decls, i))
     ## kind 2 = struct, kind 3 = enum OR union (a union is a kind-3 decl too).
     if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, s, n) { return true }
@@ -5103,15 +5114,17 @@ pub type_name_known := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
       }
       if atl != 0 {
         at := name_tail(src, ats, atl)
-        mut j : usize = 0
-        while j < cnt {
-          td := deref(decl_get(decls, j))
+        ath := _fnv_name(src, at.s, at.n)
+        mut j := lni_lo(decls, cnt, ath)
+        je := lni_hi(decls, cnt, ath)
+        while j < je {
+          td := deref(decl_get(decls, lni_at(decls, cnt, j)))
           if (td.kind == 2 or td.kind == 3) and streq(src, td.name_start, td.name_len, at.s, at.n) { return true }
           j += 1
         }
       }
     }
-    i += 1
+    jc = jc + 1
   }
   false
 }
@@ -5886,23 +5899,27 @@ pub qualified_enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize,
   if qh.n == 0 { return enum_decl_of(decls, src, s, n) }
   nm := name_tail(src, s, n)
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
+  th := _fnv_name(src, nm.s, nm.n)
+  je := lni_hi(decls, cnt, th)
+  mut j := lni_lo(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
     d := deref(decl_get(decls, i))
     if d.kind == 3 and streq(src, d.name_start, d.name_len, nm.s, nm.n)
        and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { return i64(i) }
-    i += 1
+    j += 1
   }
   ## Preserve the language's existing one-level renamed-module form (`ser::SerError`). Direct module
   ## identity above has priority; only an otherwise-unresolved short head is expanded once.
   ah := qualified_module_alias(decls, src, qh.s, qh.n)
   if ah.n != 0 {
-    i = 0
-    while i < cnt {
+    j = lni_lo(decls, cnt, th)
+    while j < je {
+      i := lni_at(decls, cnt, j)
       d := deref(decl_get(decls, i))
       if d.kind == 3 and streq(src, d.name_start, d.name_len, nm.s, nm.n)
          and type_module_eq(src, d.mod_start, d.mod_len, ah.s, ah.n) { return i64(i) }
-      i += 1
+      j += 1
     }
   }
   -1
@@ -5926,21 +5943,25 @@ pub qualified_type_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   if qh.n == 0 { return -1 }
   nm := name_tail(src, s, n)
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
+  th := _fnv_name(src, nm.s, nm.n)
+  je := lni_hi(decls, cnt, th)
+  mut j := lni_lo(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
     d := deref(decl_get(decls, i))
     if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, nm.s, nm.n)
        and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { return i64(i) }
-    i += 1
+    j += 1
   }
   ah := qualified_module_alias(decls, src, qh.s, qh.n)
   if ah.n != 0 {
-    i = 0
-    while i < cnt {
+    j = lni_lo(decls, cnt, th)
+    while j < je {
+      i := lni_at(decls, cnt, j)
       d := deref(decl_get(decls, i))
       if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, nm.s, nm.n)
          and type_module_eq(src, d.mod_start, d.mod_len, ah.s, ah.n) { return i64(i) }
-      i += 1
+      j += 1
     }
   }
   -1
@@ -8351,8 +8372,11 @@ pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   cnt := rt::vec_len(deref(decls))
   mut best : i64 = -1
   mut hits : i64 = 0
-  mut i : usize = 0
-  while i < cnt {
+  th := _fnv_name(src, s, n)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
     d := deref(decl_get(decls, i))
     mut ok := false
     if d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and d.name_len == n {
@@ -8362,7 +8386,7 @@ pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
       }
     }
     if ok { hits = hits + 1 ; best = i64(i) }
-    i += 1
+    jc = jc + 1
   }
   if hits == 1 { return best }
   -1
@@ -8409,13 +8433,16 @@ const_int_shape := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : u
 const_name_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
   cnt := rt::vec_len(deref(decls))
   mut k : i64 = 0
-  mut i : usize = 0
-  while i < cnt {
+  th := _fnv_name(src, s, n)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
     d := deref(decl_get(decls, i))
     if d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and d.name_len == n {
       if streq(src, d.name_start, d.name_len, s, n) { k = k + 1 }
     }
-    i += 1
+    jc = jc + 1
   }
   k
 }
@@ -8494,13 +8521,16 @@ const_module_decl_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   mut res : usize = 0
   if n == 0 { return unchecked bitcast(ptr(Expr), res) }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
+  th := _fnv_name(src, s, n)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
     d := deref(decl_get(decls, i))
     if d.is_fn == false and d.kind == 0 and d.ret_tl == 0 and d.arity == 0
        and streq(src, d.name_start, d.name_len, s, n)
        and ast::local_is_mut(src, d.name_start) == false { res = unchecked bitcast(usize, d.value) }
-    i += 1
+    jc = jc + 1
   }
   unchecked bitcast(ptr(Expr), res)
 }
