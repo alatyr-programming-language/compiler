@@ -1,15 +1,15 @@
-## #2269: a type argument written with a module path of two segments (`std::io::File`) names that
+## #2269: a type argument written with a module path of two segments (`std::io::IoError`) names that
 ## module's type, in a parameter and in a result. The parent refused both signatures with a bare
-## "invalid": the name was cut after the first `::`, so `io::File` was looked up.
-##   * `opened`: a `Result` over two library types;
+## "invalid": the name was cut after the first `::`, so `io::IoError` was looked up.
+##   * `opened`: a `Result` over a library enum;
 ##   * `code`: the same type as a parameter;
 ##   * `some`: an `Option` over a library struct.
 ## expect: run 42
-opened := fn(fd : i32) -> Result(std::io::File, std::io::IoError) {
-  if fd < 0 { return Result(std::io::File, std::io::IoError).Err(std::io::IoError.NotFound) }
-  Result(std::io::File, std::io::IoError).Ok(std::io::File(fd = fd))
+opened := fn(fd : u64) -> Result(u64, std::io::IoError) {
+  if fd == 0 { return Result(u64, std::io::IoError).Err(std::io::IoError.NotFound) }
+  Result(u64, std::io::IoError).Ok(fd)
 }
-code := fn(r : Result(std::io::File, std::io::IoError)) -> i32 {
+code := fn(r : Result(u64, std::io::IoError)) -> u64 {
   match r {
     Ok(f) => { 1 }
     Err(e) => {
@@ -20,9 +20,9 @@ code := fn(r : Result(std::io::File, std::io::IoError)) -> i32 {
     }
   }
 }
-some := fn(o : Option(std::io::File)) -> i32 {
-  match o { Some(f) => { f.fd }; None => { 0 } }
+some := fn(o : Option(std::time::Timespec)) -> i64 {
+  match o { Some(t) => { t.nsec }; None => { 0 } }
 }
-main := fn() -> i32 {
-  code(opened(0 - 1)) + some(Option(std::io::File).Some(std::io::File(fd = 2)))
+main := fn() -> u64 {
+  code(opened(0)) + u64(some(Option(std::time::Timespec).Some(std::time::Timespec(sec = 1, nsec = 2))))
 }
