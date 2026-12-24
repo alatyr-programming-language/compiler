@@ -684,7 +684,7 @@ queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse,
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=306  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178, +1 #2102, +1 #1510, +2 #1438
+QUEUE_SELFTEST_EXPECTED=307  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178, +1 #2102, +1 #1510, +3 #1438
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1395,6 +1395,12 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   [ "$qrc" = 1 ] && [ "$(git rev-parse HEAD)" = "$qb" ] && [ -z "$(git status --porcelain --untracked-files=no)" ] &&
     printf '%s\n' "$QUEUE_MERGE_NOTE" | grep -q 'two rows for base g.al'
   _ck $? "composer-chose-between-two-rows-of-one-key(rc $qrc)"
+  # "Already up to date": HEAD is an earlier merge, here one still as union left it, and it stays.
+  git switch -q --detach k1; git merge -q --no-ff -m 'an earlier merge' k2 >/dev/null 2>&1; qb="$(git rev-parse HEAD)"
+  queue_merge_member k2 'merge #24: k2'; qrc=$?
+  [ "$qrc" = 0 ] && [ "$(git rev-parse HEAD)" = "$qb" ] && [ -z "$QUEUE_MERGE_NOTE" ] &&
+    [ "$(git show HEAD:scripts/known-deviations.tsv | grep -c '^base')" -gt 2 ]
+  _ck $? "composer-amended-an-earlier-merge-for-a-member-already-in-it(rc $qrc)"
   QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-refs/remotes/origin/main}"
   cd "$here" || return 1
   rm -rf "$qa"
@@ -2190,8 +2196,9 @@ $note" >/dev/null 2>&1 || return 2
 QUEUE_REGISTRIES='scripts/known-deviations.tsv scripts/container-matrix.deviations.tsv'
 queue_merge_registries() { # head-before-the-merge -> 0 (the merge amended when rows moved), else as above, HEAD put back
   local note rc
+  # "Already up to date" leaves HEAD at the previous merge, which is not this member's to amend.
   # shellcheck disable=SC2086
-  { git rev-parse -q --verify 'HEAD^2' >/dev/null && ! git diff --quiet 'HEAD^1...HEAD^2' -- $QUEUE_REGISTRIES; } || return 0
+  { git rev-parse -q --verify 'HEAD^2' >/dev/null && [ "$(git rev-parse 'HEAD^1')" = "$1" ] && ! git diff --quiet 'HEAD^1...HEAD^2' -- $QUEUE_REGISTRIES; } || return 0
   note="$(queue_base_land --normalize-registries 2>&1)"; rc=$?
   if [ "$rc" = 0 ] && [ -n "$note" ]; then
     git commit --quiet --amend --no-verify -m "$(git log -1 --format=%B)
