@@ -19807,7 +19807,9 @@ sema_place_prim := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
   match deref(e) {
     Expr::Var(vs, vn) => {
       ## `local_in`'s set keeps a block's locals after the block ends (#1003): two bindings of the name
-      ## that disagree leave the place unjudged.
+      ## that disagree leave the place unjudged, and so does a module-level value of that name, which the
+      ## name means again after the block.
+      if sema_named_count(decls, src, vs, vn) != 0 { return none }
       mut r := none
       for i in 0..nloc {
         l := lvec_at(locals, i)
@@ -19815,7 +19817,7 @@ sema_place_prim := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
           if ast::span_is_synthetic(l.ns) { return none }
           ann := local_type_span(src, l.ns, l.nl)
           h := sema_prim_head(src, ann.s, ann.n)
-          if h.n == 0 or (r.n != 0 and not streq(src, r.s, r.n, h.s, h.n)) { return none }
+          if h.n == 0 or (r.n != 0 and sema_prims_differ(src, r.s, r.n, h.s, h.n)) { return none }
           r = h
         }
       }
@@ -19846,7 +19848,7 @@ sema_place_arg_prim_bad := fn(e : ptr(Expr), pm : Param, decls : ptr(rt::Vec), u
   pt := sema_prim_head(src, pm.ts, pm.tl)
   if pt.n == 0 { return false }
   at := sema_place_prim(e, decls, upto, src, locals, nloc, a)
-  at.n != 0 and not streq(src, pt.s, pt.n, at.s, at.n)
+  at.n != 0 and sema_prims_differ(src, pt.s, pt.n, at.s, at.n)
 }
 
 ## Issue #1663 — the arguments of one resolved call against its callee's declared directions. Walks the

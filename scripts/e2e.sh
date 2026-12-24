@@ -8047,6 +8047,9 @@ run issue1700_matching_place_and_widening 42
 run_a64 issue1700_matching_place_and_widening 42
 run_rv64 issue1700_matching_place_and_widening 42
 run_wat issue1700_matching_place_and_widening 42
+run issue1700_global_place_after_block 42
+run_a64 issue1700_global_place_after_block 42
+run_rv64 issue1700_global_place_after_block 42
 ## Issue #429 (Types §7 / Stdlib appendix §3.6 / Memory §3.3) — `str` IS the slice `[u8]`, so an
 ## element store into a `str` place is refused whatever the BINDING says: the AND rule reads a
 ## dereference step's permission off the POINTEE, and the writable slice spelling is `[mut T]`.
