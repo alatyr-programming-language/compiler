@@ -3644,6 +3644,22 @@ fmt_test_has_all() { # name, want-exit, needle ...
   done
 }
 
+# The needles of `fmt_test_has_all` in the formatted text of a module, which has nothing to run.
+fmt_module_has_all() { # path-from-the-root, needle ...
+  name="$1"; shift
+  o1="$T/e2e_$(basename "$name").fmt1"
+  "$CC" fmt "$ROOT/$name" > "$o1" 2>/dev/null || { echo "FAIL $name(fmt-has): emit"; fail=1; return; }
+  for needle in "$@"; do
+    if grep -qxF "$needle" "$o1"; then echo "ok   $name(fmt-has): [$needle]"; else echo "FAIL $name(fmt-has): missing [$needle]"; fail=1; fi
+  done
+}
+
+# A declaration kept as its author wrote it is reported on standard error, and fmt still succeeds.
+fmt_note_has() { # name, needle
+  "$CC" fmt "$E2E_TEST/$1.al" 2>"$T/e2e_$1.fmtnote" >/dev/null || { echo "FAIL $1(fmt-note): emit"; fail=1; return; }
+  if grep -qF "$2" "$T/e2e_$1.fmtnote"; then echo "ok   $1(fmt-note): [$2]"; else echo "FAIL $1(fmt-note): missing [$2]"; fail=1; fi
+}
+
 # A construct fmt CANNOT represent faithfully must be REFUSED, not guessed at. Embed is intentionally
 # absent from the refusal table: its path span is now retained and the focused rows below assert the
 # emitted path, idempotence, and byte-exact execution.
@@ -9413,8 +9429,6 @@ fmt_test_has_all fmt_comptime_arm_template 42 "        comptime for v in typeinf
 fmt_test_has fmt_comptime_var_arm_stmt 42 "T.(v)(pb) => {"
 ## the OWN-LINE prefix attribute -- the form that became MEANINGFUL the same day fmt was last swept, and
 ## so was silently erased by it (the packed declaration changed from size 7 to the natural size 24).
-## Lockable now only because the fixture's two in-body notes
-## were hoisted into its header: fmt cannot retain an in-body comment, and fmt_test asserts fidelity.
 fmt_test attr_prefix_layout 42
 ## §5 fmt has NO fail-loud channel, so a WRONG RENDER IS A SILENT MISCOMPILE. The corpus check
 ## (run(fmt(x)) vs run(x) + idempotence over every test/*.al) found the formatter silently miscompiling
@@ -9490,7 +9504,7 @@ fmt_test_has fmt_trailing_comment 42 "And one more after a blank line"
 fmt_test fmt_comptime 42
 fmt_test comptime_if 42
 fmt_test fmt_comptime_match 42
-fmt_test_has comptime_match_bare 42 "Scalar => comptime match k"
+fmt_test_has comptime_match_bare 42 "Scalar(b, k) => comptime match k"
 ## P2-FMT-AST: statement-match comptime variant templates survive canonical emission; the arm-local
 ## reassignment needle locks `=` versus a second `:=`, while idempotence + exit 7 lock executable behavior.
 fmt_test_has fmt_comptime_match_template 7 "local = local + 1"
@@ -9595,7 +9609,8 @@ fmt_test_has_all fmt_wrap_chain_after_op 42 "xxxxxxxxxxxxxxxxxxxx := aaaaaaaaaaa
     "wwwwwwwwwwwwwwwwwwww := aaaaaaaaaaaaaaaaaaaa < bbbbbbbbbbbbbbbbbbbbbbbbb or"
 ## TOOL-29 (spec 1.13.0, #1988): an overflowing member chain, and one with an always multi-line link,
 ## break BEFORE each `.`, one link per continuation line; the formatted program must still run to 42.
-fmt_test_has_all fmt_wrap_member_chain 42 "    .id()" "    .val" "    .bump(fn(v : u64) -> u64 {"
+## The link's one argument is itself laid out on several lines, so the argument list is wrapped (TOOL-25).
+fmt_test_has_all fmt_wrap_member_chain 42 "    .id()" "    .val" "    .bump(" "      fn(v : u64) -> u64 {" "        return v + 2" "      }," "    )"
 ## Both spellings, so a fix cannot pass by always writing `mut`: the parser keeps only the POINTEE span
 ## for a sub-word bitcast target, so `mut` was absent from the AST and fmt wrote `ptr(u8)` for both —
 ## the same program today, a different SOURCE, and a build break the day pointer mutability is enforced.
@@ -9643,13 +9658,22 @@ run fmt_wrap_params_ret_reserve 42
 ## The existing chain fixture was registered as `run` only, so it could not see the rendering — it was
 ## classed NONIDEMPOTENT by the arbiter while the gate stayed green.
 fmt_test_has_all elseif_chain_value_form 42 "} else if "
-## NOT registered through `fmt_test_has_all`: `display_tuple` carries an INTERIOR comment
-## (`## expected: "(3, 4)" — 6 bytes.`) and fmt drops it, because the lexer emits no newline tokens and only
-## leading top-level `##` blocks survive — the corpus-wide interior-comment gap (272 of 1 357 fixtures
-## lose one), a reseed-class fix in
-## `src/lexer.al`/`src/lexrt.al`. Its tuple rendering is covered by `fmt_tuple` above and by
-## `scripts/fmt_corpus.sh`, whose ALLOW table records the residual instead of hiding it. Registering it here
-## would make the gate red for a defect we have decided not to fix yet, which is worse than either.
+## Tooling §4.3.4 — every comment is kept beside the code it documents, on its own line or trailing (#397).
+## `fmt_test` compares the number of `##` lines; the needles pin where each comment stands.
+fmt_test_has_all fmt_body_comments 42 "  ## above the first statement" "  if n == 0 { # beside the header" "    return 1 ## beside a return" "    # last in a block" "    # only a comment" "  mut i := n # beside a binding" "  while i > 100 { # beside a one-line block" "  sum := i + # beside an operator" '  s := "# {not a comment}" # after a string that holds one' "  ## last in the body" "  if sink(unchecked bitcast(usize, m)) != 18446744073709551615 {" "## after the last declaration"
+## TOOL-26 (#1554): the comment of a line laid out as several trails the first of them, and does not keep
+## on one line a construct that does not fit. One that fits stays, its comment one space after it.
+fmt_test_has_all fmt_comment_expands 42 "  y : u64 = match e { A => 1; B => 2 } # fits" "  z := match e { # wide" "    A => a_function_with_a_long_name(1111111111)" "    A => 1 # two arms on a line" "    B => 2" "    # above no arm" "  v := if y == 1 { # cond"
+## TOOL-25 (#1553): an element laid out on several lines wraps the list or chain around it, at any depth.
+fmt_test_has_all fmt_multiline_element 42 "  one := g(y, match e { A => 5; B => 6 })" "    g(" "      match e { A => a_function_with_a_long_name(11111111111); B => a_function_with_a_long_name(2) }," "  three := y +" "      A => a_function_with_a_long_name(1111111111111)"
+fmt_test_has_all fmt_bitnot 42 "  y := ~(0 - n)" "  if ~a & 0xFF != 0x0F {" "  if a ^ ~a != ~u64(0) {" "  if a ^ 18446744073709551615 != ~a {" "  if ~~a != a {"
+fmt_test_has_all fmt_written_forms 42 "    A | B => {" "    C | D => {" "    return" "  a := unchecked G + 0" "  b := unchecked { G }" "  c := unchecked (G + 0)"
+## #1395: `lt` lost its `Array` arm and its `_` patterns. A module, so nothing runs it; the text is what
+## `scripts/fmt_corpus.sh` compares for every module, and these are the arms that went missing.
+fmt_module_has_all lib/base/derive.al "    Enum(_) => {" "          _ => match b {" "            _ => { return true }" "    Array(_) => {"
+## A declaration fmt cannot rebuild is written as its author left it, and fmt says so.
+fmt_note_has import_reexport "is kept as written: fmt cannot rebuild its text at line"
+fmt_module_has_all test/import_reexport.al "module facade" "module import_reexport"
 fmt_test_has_all display_tuple_agg 42 "t : (Pt, u64) = (Pt(x = 1, y = 2), 9)"
 fmt_test_has_all tuple_lit_arg 42 "display((u64, u64, u64), (10, 20, 30), sb)"
 fmt_test_has_all tuple_nested_write 42 "mut t := (10, (99, 88))" "t.1.0 = 20" "t.1.1 = 12"

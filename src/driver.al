@@ -8086,19 +8086,18 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## EVERY cap below is a function of the INPUT SIZE, measured — not a constant that happens to fit
   ## the tree today. `alatyr fmt src/lower.al` (1 665 400 bytes) used to die with `rt: arena overflow
   ## (bump past cap)` because `tar` was a fixed 64 MiB while its consumers scale LINEARLY with the
-  ## source: `decls` reserves 8 bytes per input byte, `ev` 16, `comments` 8 — 32x the input before
+  ## source: `decls` reserves 8 bytes per input byte, `ev` 16 — 24x the input before
   ## the source buffer and the output buffer are counted at all. So the module most in need of
   ## formatting was the one module `fmt` could not format, and every future module would cross the
   ## same constant.
   ##
-  ## `tar`'s three vectors are kept at their OWN provable bounds, not at an estimate:
+  ## `tar`'s vectors are kept at their OWN provable bounds, not at an estimate:
   ##   `decls`    1 slot per input byte  (`dcap = nsz + 16`; a declaration costs >= 1 source byte)
   ##   `ev`       2 slots per `dcap`     (one (start,len) pair per enum decl, + the prelude seeds)
-  ##   `comments` 1 slot per input byte  (a `##` comment costs >= 2 bytes and pushes 2 slots)
   ##   `rt_toks`  1 slot per input byte  (`tcap = nsz + 16`; a token costs >= 1 source byte)
   ## They are kept AT those bounds on purpose. `rt::vec_push` does not check `cap` (rt.al: "no
-  ## growth - reserve cap"), so a cap below the provable bound is not a fail-loud - measured, an
-  ## 8-slot `comments` vector on a 20 KB input overran into the output buffer and died on a `ud2`
+  ## growth - reserve cap"), so a cap below the provable bound is not a fail-loud - measured, a
+  ## vector of 8 slots on a 20 KB input overran into the output buffer and died on a `ud2`
   ## bounds trap (SIGILL, exit 132) with NO diagnostic. Tightening them needs a bounds check in
   ## `vec_push` first.
   ##
@@ -8131,10 +8130,10 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   nsz := fmt_file_size(szar, path)
   ## the OUTPUT buffer and the SOURCE buffer, sized first because `tar` has to hold both.
   ## `bld` = the source + the module name appended after it + `sb_byte`'s 8-byte word-store slack.
-  ocap := fmt_cap_max(16777216, nsz * 2 + 65536)
+  ocap := fmt_cap_max(16777216, nsz * 4 + 65536)
   bcap := fmt_cap_max(16777216, nsz + path.len + 64)
   mut tar := rt::Arena(base = 0, off = 0, cap = 0)
-  ## decls(8x) + ev(16x) + comments(8x) + the parser's `Decl` records(32x reserved, ~9x measured on
+  ## decls(8x) + ev(16x) + the parser's `Decl` records(32x reserved, ~9x measured on
   ## the densest shape) + `bld` + `out`, + 4 MiB slack. `bcap`/`ocap` are the caps ACTUALLY passed to
   ## the two constructors below, not the derived bounds: they carry the old 16 MiB floor, and `tar`
   ## has to hold what is RESERVED, not what is needed.
@@ -8148,7 +8147,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## The module NAME for a parse diagnostic (`d_parse_diag` renders `in <module>` from a span into
   ## this same buffer, so the name has to live in it). Appended AFTER the source, deliberately: the
   ## source keeps offset 0, so `parser::set_module_base(0)`, `str_at(base, nread)`,
-  ## `fmt::scan_comments(base, nread, ..)` and `fmt::fmt_find_ident(base, nread, ..)` all still
+  ## `fmt::emit_fmt_program(.., nread)` and `fmt::fmt_find_ident(base, nread, ..)` all still
   ## address it from 0. The StrBuf never grows (rt.al: `cap` is reserved once), so `base` — captured
   ## on the next line — stays this address; the name costs a few bytes of a 16 MiB reservation. The
   ## PC's own `mod_s`/`mod_l` stay 0/0 on purpose: they are stamped onto every `Decl`, and fmt's
@@ -8221,12 +8220,8 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   parser::set_module_base(0)
   pr := parser::parse_program(pc, decls, tar)
   match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; d_parse_reject(pc, pek, 0, nread, fmns, fmnl, tar) } }
-  ## scan the source for `##` line comments (start,end pairs) so fmt can retain top-level leading
-  ## (doc) comments. Sized to the source length (a comment costs ≥ 2 bytes, so ≤ nread pairs).
-  mut comments := rt::Vec(data = rt::bump(tar, (nread + 16) * 8), len = 0, cap = nread + 16)
-  fmt::scan_comments(base, nread, ptr(comments))
   mut out := strbuf::strbuf(tar, ocap)
-  fmt::emit_fmt_program(ptr(decls), base, out, na, ptr(comments), nread)
+  fmt::emit_fmt_program(ptr(decls), base, out, na, nread)
   out
 }
 

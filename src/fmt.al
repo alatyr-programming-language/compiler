@@ -8,9 +8,11 @@
 ## access, `deref`/`ptr`, and a value-`if`. `:=` vs `=` is RECONSTRUCTED (the parser erases the token
 ## into a bare `Assign`) by `ast::assign_is_reassign` — the FIRST
 ## binding of a name in a fn body prints `:=`, a later one prints `=`; this canonical rule makes the
-## output IDEMPOTENT (`fmt(fmt(x)) == fmt(x)`). Anything outside the core (struct/enum decls, `match`,
-## aggregate literals, unsupported comptime forms) is FAIL-LOUD (`panic`) — never a silently-wrong
-## reformat.
+## output IDEMPOTENT (`fmt(fmt(x)) == fmt(x)`). A form it has no arm for is FAIL-LOUD (`panic`).
+##
+## The tree has no comments, and some forms leave no trace in it. So `fmt_weave` checks each rendered
+## declaration against the tokens of its source and puts the comments back; a declaration whose text the
+## render does not reproduce is written as its author left it, and reported on standard error.
 ##
 ## ADDITIVE: nothing in the self-build invokes `emit_fmt_program` (the self-build uses `build`, not
 ## `fmt`), so the x86_64 GAS the tree emits for itself is byte-identical and the TOOL-1 fixpoint
@@ -40,9 +42,11 @@ arg_any := ast::arg_any
 stmt_p := ast::stmt_p
 stmt_at := ast::stmt_at
 stmt_any := ast::stmt_any
+stmt_same := ast::stmt_same
 stmt_label_span := ast::stmt_label_span
 expr_label_span := ast::expr_label_span
 (push_str, push_int) := rt
+Hint := fmt_weave::Hint
 
 ## A typed pointer to a Decl node at absolute handle `h` (per-module `decl_at`, as in the backends).
 decl_at := fn(T : type, h : usize) -> ptr(T) { return unchecked bitcast(ptr(T), h) }
@@ -52,18 +56,6 @@ decl_at := fn(T : type, h : usize) -> ptr(T) { return unchecked bitcast(ptr(T), 
 node_ptr := fn(T : type, a : rt::Arena, h : usize) -> ptr(mut T) {
   base_int := unchecked bitcast(usize, a.base)
   return unchecked bitcast(ptr(mut T), base_int + h)
-}
-
-## Is the source range `[from, to)` entirely whitespace (space / tab / newline / CR)? Used to decide
-## whether a `##` comment sits DIRECTLY above a declaration (only blank space between).
-gap_is_blank := fn(src : ptr(u8), from : usize, to : usize) -> bool {
-  mut i := from
-  while i < to {
-    c := str_at((src + i), 1)
-    if c != " " and c != "\t" and c != "\n" and c != "\r" { return false }
-    i += 1
-  }
-  return true
 }
 
 ## The RAW byte length of a string literal's inner content, scanning `src` from `inner_start` (the byte
@@ -80,68 +72,6 @@ str_inner_raw_len := fn(src : ptr(u8), inner_start : usize) -> usize {
     else { i += 1 }
   }
   i - inner_start
-}
-
-## Scan source `[0, len)` for `## …` LINE comments and push each as a (start, end) pair into `out`
-## (end = the newline offset, so the text is `[start, end)`). String literals are skipped so a `##`
-## inside `"…"` is not mistaken for a comment. Comments come out in source order.
-pub scan_comments := fn(src : ptr(u8), len : usize, out : ptr(rt::Vec)) {
-  mut i : usize = 0
-  while i < len {
-    c := str_at((src + i), 1)
-    if c == "\"" {
-      i += 1
-      mut instr := true
-      while i < len and instr {
-        d := str_at((src + i), 1)
-        if d == "\\" { i = i + 2 } else if d == "\"" { instr = false ; i = i + 1 } else { i = i + 1 }
-      }
-    } else if c == "#" and str_at((src + i + 1), 1) == "#" {
-      mut j := i
-      while j < len and str_at((src + j), 1) != "\n" { j = j + 1 }
-      rt::vec_push(deref(out), i)
-      rt::vec_push(deref(out), j)
-      i = j
-    } else {
-      i += 1
-    }
-  }
-}
-
-## Emit the contiguous block of `##` comments sitting DIRECTLY above `name_start` (only blank space
-## between each comment and the next, and between the last comment and the decl). Preserves top-level
-## doc comments; a comment inside a previous decl's body is separated from `name_start` by that body's
-## `}` (non-blank), so it is NOT collected — never mis-placed. Idempotent: re-scanning the emitted
-## `## …\n<decl>` re-attaches the same block.
-emit_leading_comments := fn(src : ptr(u8), comments : ptr(rt::Vec), name_start : usize, in out sb : rt::StrBuf) {
-  n := rt::vec_len(deref(comments)) / 2
-  ## L = index of the comment directly above name_start (blank gap, nothing between), else none.
-  mut lastc := 0
-  mut have := false
-  mut i : usize = 0
-  while i < n {
-    ce := rt::vec_get(deref(comments), i * 2 + 1)
-    if ce <= name_start and gap_is_blank(src, ce, name_start) { lastc = i ; have = true }
-    i += 1
-  }
-  if have {
-    ## walk UP while each preceding comment is blank-separated from the current one — a stacked block.
-    mut startc := lastc
-    mut climbing := true
-    while startc > 0 and climbing {
-      prev_end := rt::vec_get(deref(comments), (startc - 1) * 2 + 1)
-      cur_start := rt::vec_get(deref(comments), startc * 2)
-      if gap_is_blank(src, prev_end, cur_start) { startc = startc - 1 } else { climbing = false }
-    }
-    mut k := startc
-    while k <= lastc {
-      cs := rt::vec_get(deref(comments), k * 2)
-      ce := rt::vec_get(deref(comments), k * 2 + 1)
-      push_str(sb, str_at((src + cs), ce - cs))
-      push_str(sb, "\n")
-      k += 1
-    }
-  }
 }
 
 ## Byte-span equality against `src` (per-module copy, as in the backends).
@@ -210,6 +140,7 @@ fmt_is_cmp_op := fn(op : u8) -> bool {
 ## The parenthesization precedence of an expression: a `Bin` node's operator precedence, or a HIGH
 ## sentinel (an atomic/postfix primary — a literal, var, call, field, index, … — never needs parens).
 fmt_expr_prec := fn(e : ptr(Expr)) -> i64 {
+  if fmt_is_bitnot(e) { return 90 }
   mut p : i64 = 100
   match deref(e) {
     Expr::Bin(op, l, r) => { p = fmt_op_prec(op) }
@@ -219,6 +150,16 @@ fmt_expr_prec := fn(e : ptr(Expr)) -> i64 {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   p
+}
+
+## Is `e` a written `~x`? The parser stores it as `x ^ <all ones>` with an operand that has no source
+## text, so `x ^ 18446744073709551615` as its author wrote it is not one (#2142). It is a prefix form:
+## tighter than every binary operator, looser than a postfix step.
+fmt_is_bitnot := fn(e : ptr(Expr)) -> bool {
+  if not fmt_is_bin(e) { return false }
+  if i64(fmt_bin_op(e)) != 36 { return false }
+  ones := fmt_bin_right(e)
+  fmt_is_no_tail(ones)
 }
 
 ## Is the fn's `value` slot the NO-TAIL sentinel (`Num(-1)`, per sema::expr_is_no_tail)? A fn whose
@@ -385,71 +326,26 @@ fmt_open_line_cols := fn(in out sb : rt::StrBuf, mark : usize) -> usize {
   fmt_sb_scalars(sb, ls, e)
 }
 
-## Did the render from `mark` BREAK A LINE — i.e. did a DESCENDANT wrap inside this construct's own
-## single-line trial? §4.3.3 puts the wrap at the OUTERMOST construct, so that descendant's decision
-## has to be thrown away with the trial and retaken at the deeper indent; and the signal is not
-## redundant with the width test, because a descendant that wraps SHORTENS the opening line (it now
-## ends at the descendant's `(`), hiding the overflow from any measurement.
-##
-## Three signatures, read off the text, because fmt has exactly three ways to end a line inside an
-## expression:
-##   `(\n` / `[\n`  a WRAPPED LIST — nothing else fmt emits opens a bracket and immediately breaks.
-##   `{\n`          a BRACED BODY: a `fn` VALUE (`Expr::Lambda`) or a `loop` expression, whose inner
-##                  statements then break lines of their own. Such a construct is inherently
-##                  multi-line, so its newlines are NOT a descendant's wrap and must not force one —
-##                  a region holding a `{\n` falls back to the opening-line width test alone.
-##   any other `\n` a broken BINARY-OPERATOR CHAIN (§4.3.3's second bullet). Its continuation begins
-##                  with the OPERATOR, so the newline has no fixed neighbour to key on; what makes it
-##                  identifiable is that, absent a braced body, no other construct puts one there.
-fmt_region_has_wrap := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
+## Did the render from `mark` BREAK A LINE? It did when a DESCENDANT wrapped inside this construct's
+## own single-line trial, and when an element is always multi-line — a `fn` value's body, a `loop`, a
+## `match` or value-`if` that is not one-line-eligible. Either way the construct itself wraps: §4.3.3
+## puts a wrap at the OUTERMOST construct, so the descendant's decision is thrown away with the trial
+## and retaken at the deeper indent, and a list or chain with an always multi-line element is itself
+## always multi-line (TOOL-25, TOOL-29). The signal is not redundant with the width test: a descendant
+## that breaks a line SHORTENS the opening line, hiding the overflow from any measurement.
+fmt_region_breaks := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
   mut i := mark
-  mut listwrap := false
-  mut blockopen := false
-  mut anynl := false
-  while i + 1 < sb.len {
-    b := bytes(str_at((sb.data + i), 1))[0]
-    if b == 10 { anynl = true }
-    if b == 40 or b == 91 or b == 123 {
-      if bytes(str_at((sb.data + i + 1), 1))[0] == 10 {
-        if b == 123 { blockopen = true } else { listwrap = true }
-      }
-    }
+  while i < sb.len {
+    if bytes(str_at((sb.data + i), 1))[0] == 10 { return true }
     i += 1
   }
-  if listwrap { return true }
-  if blockopen { return false }
-  anynl
+  false
 }
 
-## Does the buffer line containing `at` already carry a `##` COMMENT? §4.3.4: a trailing comment
-## SUPPRESSES re-wrapping of the line it trails, so a deliberately laid-out, commented line is never
-## reflowed. Two things this deliberately does not do. It does not consult the SOURCE line: comment
-## retention is still imperfect, and a comment dropped on the way out would suppress pass 1 and not
-## pass 2 — which is exactly a non-idempotent formatter — so the test is on the text fmt is WRITING.
-## And it does not count a `##` inside a string literal: the line always starts outside a literal (fmt
-## never emits one across a line break), so tracking the quote state makes the test exact rather than
-## merely conservative, and a `"## …"` literal no longer freezes its line's layout.
-fmt_line_has_comment := fn(in out sb : rt::StrBuf, at : usize) -> bool {
-  mut i := fmt_sb_line_start(sb, at)
-  mut instr := false
-  mut r := false
-  mut scanning := true
-  while scanning {
-    if i >= sb.len { scanning = false } else {
-      b := bytes(str_at((sb.data + i), 1))[0]
-      if b == 10 { scanning = false }
-      else if instr {
-        if b == 92 { i += 1 }
-        if b == 34 { instr = false }
-        i += 1
-      } else {
-        if b == 34 { instr = true }
-        if b == 35 { if i + 1 < sb.len { if bytes(str_at((sb.data + i + 1), 1))[0] == 35 { r = true ; scanning = false } } }
-        i += 1
-      }
-    }
-  }
-  r
+## Cut the buffer back to `mark`, for the wrapped render of the construct that began there.
+fmt_roll_back := fn(in out sb : rt::StrBuf, mark : usize) {
+  sb.len = mark
+  fmt_weave::rolled_back(mark)
 }
 
 ## The width of a `str` in UNICODE SCALAR VALUES (§4.3.3's unit) — the `fmt_sb_scalars` rule applied
@@ -468,25 +364,26 @@ fmt_str_scalars := fn(s : str) -> usize {
 
 ## The §4.3.3 verdict on the construct just rendered SINGLE-LINE into `[mark, sb.len)`: true — with the
 ## buffer already rolled back to `mark`, ready for the wrapped re-render — iff the opening line
-## overflows the 100-column soft maximum, or a descendant wrapped inside the trial and the wrap
-## therefore belongs out here. A `##` comment on that line suppresses it (§4.3.4).
+## overflows the 100-column soft maximum, the trial holds a line break (`fmt_region_breaks`), or a
+## comment stands inside the construct, which cannot then be one line. A comment that trails the one
+## source line holding the construct suppresses the wrap for width (§4.3.4), never the other two.
 ##
 ## `reserve` is the width, in scalars, of text the CALLER knows will still land on this line after the
 ## construct — the `-> R` of a signature, a wrapped list's mandatory trailing `,`. §4.3.3 caps the
 ## LINE, not the construct, and the construct's own verdict cannot see its successor: `add8 := @extern
 ## @abi(c) fn(a : i64, … h : i64)` measures 98 and stays single-line, then ` -> i64` makes the line
 ## 105. A reserve of 0 is the plain "nothing follows" case.
-fmt_wrap_needed_res := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize) -> bool {
-  if fmt_line_has_comment(sb, mark) { return false }
-  mut need := fmt_region_has_wrap(sb, mark)
-  if not need { if fmt_open_line_cols(sb, mark) + reserve > 100 { need = true } }
-  if not need { return false }
-  sb.len = mark
-  true
-}
-
-fmt_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
-  return fmt_wrap_needed_res(sb, mark, 0)
+fmt_wrap_needed_res := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize, src : ptr(u8)) -> bool {
+  mut need := fmt_region_breaks(sb, mark)
+  if not need {
+    match fmt_weave::hint(sb, mark, src) {
+      Hint.Inside => { need = true }
+      Hint.Trails => {}
+      Hint.Nothing => { need = fmt_open_line_cols(sb, mark) + reserve > 100 }
+    }
+  }
+  if need { fmt_roll_back(sb, mark) }
+  need
 }
 
 ## The WRAPPED spelling of a plain `Arg` list: one element per line at `ind + 2` columns, each with a
@@ -541,7 +438,7 @@ fmt_emit_arg_list := fn(head : Option(ptr(mut Arg)), open : str, close : str, in
   }
   push_str(sb, close)
   if arg_any(head) {
-    if fmt_wrap_needed_res(sb, mark, reserve) {
+    if fmt_wrap_needed_res(sb, mark, reserve, src) {
       push_str(sb, open)
       fmt_emit_arg_list_multi(head, close, ind, sb, src, a, decls)
     }
@@ -647,7 +544,7 @@ fmt_is_ident_byte := fn(b : usize) -> bool {
   return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 }
 
-## Is `b` a blank byte (space / tab / LF / CR)? The one-byte form of `gap_is_blank`, for the
+## Is `b` a blank byte (space / tab / LF / CR)? For the
 ## backward source scans that recover a marker sitting just before a known name span.
 fmt_is_blank_byte := fn(b : usize) -> bool {
   return b == 32 or b == 9 or b == 10 or b == 13
@@ -918,6 +815,53 @@ fmt_expr_left_off := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
       | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   r
+}
+
+## Is `e` the value the parser supplies for a `return` written without one: a number with no source span?
+fmt_is_absent_value := fn(e : ptr(Expr)) -> bool {
+  mut r := false
+  match deref(e) {
+    Expr::Num(v, s, n) => { r = v == 0 - 1 and n == 0 }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  r
+}
+
+## The offset past the last byte before `p` that is not a space, a tab or a line break.
+fmt_text_end_before := fn(src : ptr(u8), p : usize) -> usize {
+  mut q := p
+  while q > 0 {
+    if not fmt_is_blank_byte(bytes(str_at((src + q - 1), 1))[0]) { break }
+    q -= 1
+  }
+  q
+}
+
+## Does the word `unchecked` end at `q`?
+fmt_unchecked_ends_at := fn(src : ptr(u8), q : usize) -> bool {
+  if q < 9 { return false }
+  if str_at((src + q - 9), 9) != "unchecked" { return false }
+  if q == 9 { return true }
+  not fmt_is_ident_byte(bytes(str_at((src + q - 10), 1))[0])
+}
+
+## How the operand of an `unchecked` is delimited in the source.
+UncheckedForm := enum { Bare, Braced, Grouped }
+
+## The written form of `unchecked <inner>`, read back from the operand's first token. An operand whose
+## first token is unknown is grouped, which is correct for every operand.
+fmt_unchecked_form := fn(inner : ptr(Expr), src : ptr(u8)) -> UncheckedForm {
+  left := fmt_expr_left_off(inner, src)
+  if left == 0 { return UncheckedForm.Grouped }
+  q := fmt_text_end_before(src, left)
+  if fmt_unchecked_ends_at(src, q) { return UncheckedForm.Bare }
+  if q == 0 { return UncheckedForm.Grouped }
+  if bytes(str_at((src + q - 1), 1))[0] != 123 { return UncheckedForm.Grouped }
+  if fmt_unchecked_ends_at(src, fmt_text_end_before(src, q - 1)) { return UncheckedForm.Braced }
+  UncheckedForm.Grouped
 }
 
 ## The offset of the bracket that OPENS this aggregate literal — a `(` for a TUPLE, a `[` for an
@@ -1480,7 +1424,7 @@ emit_fmt_expr_res := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a 
   if fmt_chain_dots(e, src) >= 2 {
     cmark := sb.len
     emit_fmt_expr_core(e, sb, src, a, decls, reserve)
-    if fmt_chain_wrap_needed(sb, cmark, reserve) { fmt_emit_chain_broken(e, sb, src, a, decls, reserve) }
+    if fmt_chain_wrap_needed(sb, cmark, reserve, src) { fmt_emit_chain_broken(e, sb, src, a, decls, reserve) }
   } else {
     emit_fmt_expr_core(e, sb, src, a, decls, reserve)
   }
@@ -1561,23 +1505,25 @@ fmt_chain_dots := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
 }
 
 ## The §4.3.3 verdict on a member chain just rendered single-line into `[mark, sb.len)`: break it when
-## its opening line overflows, or when the trial holds ANY line break. A line break there is either a
-## descendant's wrap, which belongs out here (§4.3.3: the outermost construct wraps first), or an
-## always multi-line receiver or link — a `fn` value's body, a wrapped `match` — which makes the chain
-## break whatever the width (TOOL-29); `fmt_region_has_wrap` deliberately ignores the second kind, so
-## it is not used. A `##` comment on the line suppresses it (§4.3.4). Rolls the buffer back to `mark`
-## when it returns true, like `fmt_wrap_needed`.
-fmt_chain_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize) -> bool {
-  if fmt_line_has_comment(sb, mark) { return false }
+## its opening line overflows, when the trial holds a line break — a descendant's wrap, or an always
+## multi-line receiver or link (TOOL-29) — and when a comment stands between its first and its last
+## token (TOOL-33). A comment after its last token neither suppresses the wrap nor is measured. Rolls
+## the buffer back to `mark` when it returns true, like `fmt_wrap_needed_res`.
+fmt_chain_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize, src : ptr(u8)) -> bool {
   mut need := fmt_open_line_cols(sb, mark) + reserve > 100
-  mut i := mark
-  while not need and i < sb.len {
-    if bytes(str_at((sb.data + i), 1))[0] == 10 { need = true }
-    i += 1
+  if not need { need = fmt_region_breaks(sb, mark) }
+  if not need { need = fmt_comment_inside(sb, mark, src) }
+  if need { fmt_roll_back(sb, mark) }
+  need
+}
+
+## Does a comment stand inside the construct rendered on one line at `[mark, sb.len)`?
+fmt_comment_inside := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> bool {
+  match fmt_weave::hint(sb, mark, src) {
+    Hint.Inside => { true }
+    Hint.Trails => { false }
+    Hint.Nothing => { false }
   }
-  if not need { return false }
-  sb.len = mark
-  true
 }
 
 ## Begin a member-chain link's continuation line at `ind` columns.
@@ -1865,6 +1811,13 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         if wrap_neg { emit_fmt_expr_res(r, sb, src, a, decls, 1) }
         if not wrap_neg { emit_fmt_expr(r, sb, src, a, decls) }
         if wrap_neg { push_str(sb, ")") }
+      } else if fmt_is_bitnot(e) {
+        push_str(sb, "~")
+        wrap_not := fmt_expr_prec(l) < 90
+        if wrap_not { push_str(sb, "(") }
+        if wrap_not { emit_fmt_expr_res(l, sb, src, a, decls, 1) }
+        if not wrap_not { emit_fmt_expr(l, sb, src, a, decls) }
+        if wrap_not { push_str(sb, ")") }
       } else {
         ## Re-insert grouping parens the parser erased: a LEFT child of strictly-lower precedence (or
         ## equal precedence under a non-associative comparison parent) and a RIGHT child of lower-OR-
@@ -1894,7 +1847,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         if wrap_r { push_str(sb, ")") }
         ## The chain is the outermost wrappable construct in this expression. Its verdict must include
         ## the caller's still-pending suffix, not just the text that the chain itself emitted.
-        if fmt_wrap_needed_res(sb, bmark, reserve) { fmt_emit_bin_chain(e, bind, sb, src, a, decls) }
+        if fmt_wrap_needed_res(sb, bmark, reserve, src) { fmt_emit_bin_chain(e, bind, sb, src, a, decls) }
       }
     }
     ## Every postfix step goes through the one postfix renderer, single-line here (`brk` false); the
@@ -1935,7 +1888,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       imark := sb.len
       iind := fmt_sb_indent(sb)
       fmt_emit_if_expr(c, t, f, false, iind, sb, src, a, decls)
-      if not fmt_oneline_kept(sb, imark) {
+      if not fmt_oneline_kept(sb, imark, src) {
         fmt_emit_if_expr(c, t, f, true, iind, sb, src, a, decls)
       }
     }
@@ -1952,7 +1905,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         push_str(sb, " { ")
         emit_fmt_arms(arms_head, sb, src, a, decls)
         push_str(sb, " }")
-        keep = fmt_oneline_kept(sb, mm)
+        keep = fmt_oneline_kept(sb, mm, src)
       }
       if not keep {
         push_str(sb, "match ")
@@ -1996,7 +1949,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         dmark := sb.len
         dind := fmt_sb_indent(sb)
         fmt_emit_declfields(ah, fh, dind, false, sb, src, a, decls)
-        if fmt_wrap_needed_res(sb, dmark, reserve) { fmt_emit_declfields(ah, fh, dind, true, sb, src, a, decls) }
+        if fmt_wrap_needed_res(sb, dmark, reserve, src) { fmt_emit_declfields(ah, fh, dind, true, sb, src, a, decls) }
       } else {
         ## SOURCE-SCAN: render the head VERBATIM from its (qualifier-widened) start up to the field
         ## `(`, so a qualifier (`rt::`) AND any generic type-arg group (`(u8)`) round-trip faithfully;
@@ -2018,7 +1971,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         smark := sb.len
         sind := fmt_sb_indent(sb)
         fmt_emit_scanfields(ah, fopen, sind, false, sb, src, a, decls)
-        if fmt_wrap_needed_res(sb, smark, reserve) { fmt_emit_scanfields(ah, fopen, sind, true, sb, src, a, decls) }
+        if fmt_wrap_needed_res(sb, smark, reserve, src) { fmt_emit_scanfields(ah, fopen, sind, true, sb, src, a, decls) }
       }
     }
     Expr::ArrayLit(al_n, al_e) => {
@@ -2042,18 +1995,27 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         ## re-parses as `(unchecked a) + 1` — the addition is back INSIDE the checked mode and
         ## `u64 MAX + 1` traps (`unchecked_add_ovf` ran 0 -> SIGILL 132). `unchecked (a + 1)` keeps the
         ## scope and re-parses to the same tree, so the render stays idempotent.
-        ## ALWAYS parenthesized. `unchecked` is a `p_factor` PREFIX whose operand is the POSTFIX
-        ## expression (#410), so it does not reach past a BINARY operator: `unchecked { lo - hi }`
-        ## re-emitted bare became `(unchecked lo) - hi` (the subtraction back in CHECKED mode —
-        ## SIGILL 132). The postfix half is no longer a hazard — `unchecked x.u` re-parses as
-        ## `unchecked (x.u)` since #410 — but parens round the whole operand still cost nothing, are
-        ## correct for every operand shape, and re-parse to the same tree, so the render stays
-        ## idempotent for both.
-        push_str(sb, "unchecked (")
-        ## The inner expression is followed by this closing `)`, then by the caller's suffix. The old
-        ## zero-reserve call therefore missed exactly the mandatory list comma in a wrapped field.
-        emit_fmt_expr_res(inner, sb, src, a, decls, reserve + 1)
-        push_str(sb, ")")
+        ## The delimiters are the ones the author wrote (`fmt_unchecked_form`): `unchecked x.u` and
+        ## `unchecked (x.u)` are one tree since #410, and so is `unchecked { x.u }`.
+        ##
+        ## The inner expression is followed by the closing delimiter, then by the caller's suffix; the
+        ## reserve counts both.
+        match fmt_unchecked_form(inner, src) {
+          UncheckedForm::Bare => {
+            push_str(sb, "unchecked ")
+            emit_fmt_expr_res(inner, sb, src, a, decls, reserve)
+          }
+          UncheckedForm::Braced => {
+            push_str(sb, "unchecked { ")
+            emit_fmt_expr_res(inner, sb, src, a, decls, reserve + 2)
+            push_str(sb, " }")
+          }
+          UncheckedForm::Grouped => {
+            push_str(sb, "unchecked (")
+            emit_fmt_expr_res(inner, sb, src, a, decls, reserve + 1)
+            push_str(sb, ")")
+          }
+        }
       }
     }
     ## `1.5` — a float literal, rendered from its verbatim source span (the lexer preserves the text).
@@ -2063,6 +2025,8 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
     ## FN-6 — an inline function VALUE `fn(sig) { body }` (fmt does not lift, so it sees `Lambda`, not
     ## `FnRef`). Rendered like a fn definition's signature + braced body.
     Expr::Lambda(fnpos, ph, rts, rtl, bh, val) => {
+      ## The body is one level deeper than the line the `fn` stands on, and its `}` is level with it.
+      level := fmt_sb_indent(sb) / 2
       push_str(sb, "fn")
       ## The `-> R {` that follows the list is on the SAME line, so it belongs to the list's width
       ## verdict (§4.3.3 caps the line): 4 for `" -> "`, the return type's own scalars, 2 for `" {"`.
@@ -2075,12 +2039,13 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       }
       push_str(sb, " {\n")
       tpl := fmt_type_param(ph, src, a)
-      emit_fmt_stmts(bh, bh, sb, src, a, 1, decls, tpl)
+      emit_fmt_stmts(bh, bh, sb, src, a, level + 1, decls, tpl)
       if not fmt_is_no_tail(val) {
-        emit_indent(sb, 1)
+        emit_indent(sb, level + 1)
         emit_fmt_expr(val, sb, src, a, decls)
         push_str(sb, "\n")
       }
+      emit_indent(sb, level)
       push_str(sb, "}")
     }
     Expr::Bitcast(inner, pts, ptl) => {
@@ -2356,19 +2321,15 @@ fmt_arms_have_template := fn(arms_head : Option(ptr(mut Arm))) -> bool {
 ## The §4.3.3 verdict on a ONE-LINE-ELIGIBLE value-`if` or `match` just rendered in its one-line form
 ## into `[mark, sb.len)` (TOOL-23, TOOL-24): it stays iff it is still one line — no descendant broke a
 ## line, which an always multi-line descendant (a `fn` value's body, a `match` that is not eligible)
-## always does — and that line fits in 100 columns. Otherwise the buffer is rolled back to `mark` for the
-## wrapped form and the answer is false. Unlike `fmt_wrap_needed`, a `##` on the line does not suppress
-## the wrap: a trailing comment neither keeps such a construct on one line nor is measured (§4.3.4).
-fmt_oneline_kept := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
-  mut i := mark
-  mut nl := false
-  while i < sb.len {
-    if bytes(str_at((sb.data + i), 1))[0] == 10 { nl = true }
-    i += 1
-  }
-  if not nl { if fmt_open_line_cols(sb, mark) <= 100 { return true } }
-  sb.len = mark
-  false
+## always does — that line fits in 100 columns, and no comment stands between its first and last token.
+## Otherwise the buffer is rolled back to `mark` for the wrapped form and the answer is false. A
+## trailing comment neither keeps such a construct on one line nor is measured (§4.3.4).
+fmt_oneline_kept := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> bool {
+  mut keep := fmt_open_line_cols(sb, mark) <= 100
+  if keep { keep = not fmt_region_breaks(sb, mark) }
+  if keep { keep = not fmt_comment_inside(sb, mark, src) }
+  if not keep { fmt_roll_back(sb, mark) }
+  keep
 }
 
 ## Pretty-print a value-match arm list in its ONE-LINE form (Tooling §4.3.3, TOOL-23):
@@ -2679,6 +2640,15 @@ emit_fmt_bare_comptime_match := fn(s : ptr(mut Stmt), in out sb : rt::StrBuf, sr
   push_str(sb, "}\n")
 }
 
+## The payload pattern of a `comptime match` kind arm, `(_)` or `(b, k)`: the parser steps over it and
+## the arm keeps only the kind's name, so it is copied from the source.
+fmt_emit_kind_payload := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8)) {
+  open := am.vs + am.vl
+  if str_at((src + open), 1) != "(" { return }
+  end := skip_balanced_group(src, open)
+  if end > open { push_str(sb, str_at((src + open), end - open)) }
+}
+
 emit_fmt_comptime_arms := fn(arms_head : Option(ptr(mut Arm)), scrut : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), indent : usize, tparam : str) {
   if not fmt_comptime_match_arms_supported(scrut, src) { panic("selfhost: fmt — non-braced comptime match arm not modelled") }
   mut arm : Option(ptr(mut Arm)) = arms_head
@@ -2691,7 +2661,7 @@ emit_fmt_comptime_arms := fn(arms_head : Option(ptr(mut Arm)), scrut : ptr(Expr)
         if am.wild == 1 { push_str(sb, "_") }
         if am.wild == 0 {
           push_str(sb, str_at((src + am.vs), am.vl))
-          emit_fmt_binds(am.binds_head, sb, src)
+          fmt_emit_kind_payload(am, sb, src)
         }
         ## An empty `{}` arm has the same null statement-list pointer as a malformed/unsupported bare arm,
         ## but the source-shape pass above has already proved every outer `=>` is either braced or the
@@ -2782,6 +2752,79 @@ fmt_emit_stmt_arm_pattern := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8),
   }
 }
 
+## Where the pattern of a statement-match arm starts, when the node records it: a variant pattern.
+fmt_stmt_arm_pat_start := fn(am : Arm, src : ptr(u8)) -> usize {
+  if am.wild != 0 { return 0 }
+  if am.vl == 0 { return 0 }
+  fmt_variant_pat_start(src, am.vs, am.vl)
+}
+
+## Is `b` a further alternative of the OR-pattern `a` begins? The parser gives each alternative its own
+## arm and all of them one body; two empty bodies are told apart by the `|` written before `b`.
+fmt_same_stmt_arm := fn(a : Arm, b : Arm, src : ptr(u8)) -> bool {
+  if a.wild == 2 or b.wild == 2 { return false }
+  if stmt_any(a.body_stmts) and stmt_any(b.body_stmts) { return stmt_same(a.body_stmts, b.body_stmts) }
+  if stmt_any(a.body_stmts) or stmt_any(b.body_stmts) { return false }
+  ps := fmt_stmt_arm_pat_start(b, src)
+  if ps == 0 { return false }
+  q := fmt_text_end_before(src, ps)
+  if q == 0 { return false }
+  bytes(str_at((src + q - 1), 1))[0] == 124
+}
+
+## The arm after the whole OR-pattern that begins with `am`.
+fmt_stmt_arm_next := fn(am : Arm, src : ptr(u8)) -> Option(ptr(mut Arm)) {
+  mut g : Option(ptr(mut Arm)) = am.next
+  loop {
+    match g {
+      Some(gq) => {
+        gm := deref(arm_p(gq))
+        if not fmt_same_stmt_arm(am, gm, src) { break }
+        g = gm.next
+      }
+      None => { break }
+    }
+  }
+  g
+}
+
+## The alternatives after the first one of an OR-pattern, on the arm's line.
+fmt_emit_stmt_alts := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  mut g : Option(ptr(mut Arm)) = am.next
+  loop {
+    match g {
+      Some(gq) => {
+        gm := deref(arm_p(gq))
+        if not fmt_same_stmt_arm(am, gm, src) { break }
+        push_str(sb, " | ")
+        fmt_emit_stmt_arm_pattern(gm, sb, src, a, decls)
+        g = gm.next
+      }
+      None => { break }
+    }
+  }
+}
+
+## The same alternatives broken before each `|`, one level (`indent`) deeper than the arm (Tooling
+## §4.3.3, TOOL-23).
+fmt_emit_stmt_alts_wrapped := fn(am : Arm, indent : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  mut g : Option(ptr(mut Arm)) = am.next
+  loop {
+    match g {
+      Some(gq) => {
+        gm := deref(arm_p(gq))
+        if not fmt_same_stmt_arm(am, gm, src) { break }
+        push_str(sb, "\n")
+        emit_indent(sb, indent)
+        push_str(sb, "| ")
+        fmt_emit_stmt_arm_pattern(gm, sb, src, a, decls)
+        g = gm.next
+      }
+      None => { break }
+    }
+  }
+}
+
 ## Pretty-print a STATEMENT-match's arm list (each body a braced statement block). The PATTERN follows
 ## the value-match form (variant `V(b0, …)` / integer literal / `_`); the body renders multi-line and
 ## indented (like `emit_fmt_comptime_arms`). A str-literal pattern (`wild == 4`) renders `"…"`; comptime
@@ -2813,13 +2856,21 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
           push_str(sb, "}\n")
         } else {
         emit_indent(sb, indent + 1)
+        pmark := sb.len
         fmt_emit_stmt_arm_pattern(am, sb, src, a, decls)
+        pfirst := sb.len
+        fmt_emit_stmt_alts(am, sb, src, a, decls)
+        ## the line also holds ` => {`
+        if fmt_open_line_cols(sb, pmark) + 5 > 100 {
+          fmt_roll_back(sb, pfirst)
+          fmt_emit_stmt_alts_wrapped(am, indent + 2, sb, src, a, decls)
+        }
         push_str(sb, " => {\n")
         emit_fmt_stmts(am.body_stmts, body_head, sb, src, a, indent + 2, decls, tparam)
         emit_indent(sb, indent + 1)
         push_str(sb, "}\n")
         }
-        arm = am.next
+        arm = fmt_stmt_arm_next(am, src)
       }
       None => { break }
     }
@@ -3243,6 +3294,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
   loop {
     match s {
       Some(sq) => {
+        fmt_weave::checkpoint(sb, src)
         indent := ind0 + extra
         stmt := deref(stmt_p(Stmt, sq))
         match stmt {
@@ -3301,8 +3353,11 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
           }
           Stmt::Return(rv, nx) => {
             emit_indent(sb, indent)
-            push_str(sb, "return ")
-            emit_fmt_expr(rv, sb, src, a, decls)
+            push_str(sb, "return")
+            if not fmt_is_absent_value(rv) {
+              push_str(sb, " ")
+              emit_fmt_expr(rv, sb, src, a, decls)
+            }
             push_str(sb, "\n")
             s = nx
           }
@@ -3426,6 +3481,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
                     cam := deref(arm_p(cq))
                     if not mfirst { push_str(sb, "; ") }
                     fmt_emit_stmt_arm_pattern(cam, sb, src, a, decls)
+                    fmt_emit_stmt_alts(cam, sb, src, a, decls)
                     push_str(sb, " => { ")
                     cex := fmt_stmt_arm_expr(cam, src)
                     match cex {
@@ -3434,13 +3490,13 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
                     }
                     push_str(sb, " }")
                     mfirst = false
-                    carm = cam.next
+                    carm = fmt_stmt_arm_next(cam, src)
                   }
                   None => { break }
                 }
               }
               push_str(sb, " }")
-              if fmt_oneline_kept(sb, mark) { push_str(sb, "\n"); done = true }
+              if fmt_oneline_kept(sb, mark, src) { push_str(sb, "\n"); done = true }
             }
             if not done {
               push_str(sb, "match ")
@@ -3821,7 +3877,7 @@ emit_fmt_params := fn(params_head : Option(ptr(mut Param)), reserve : usize, in 
   ind := fmt_sb_indent(sb)
   fmt_emit_params_body(params_head, ind, false, sb, src, a)
   if param_any(params_head) {
-    if fmt_wrap_needed_res(sb, mark, reserve) { fmt_emit_params_body(params_head, ind, true, sb, src, a) }
+    if fmt_wrap_needed_res(sb, mark, reserve, src) { fmt_emit_params_body(params_head, ind, true, sb, src, a) }
   }
   return
 }
@@ -4926,29 +4982,45 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
   panic("selfhost: fmt — unsupported declaration kind")
 }
 
-## Pretty-print a whole program: every top-level decl, blank line between.
-## Pretty-print a whole program: each top-level decl preceded by its retained leading (`##`) comment
-## block (from `comments`, a source-order (start,end) pair list — pass an empty Vec to drop comments),
-## with a blank line between decls. `src_len` is the length of `src`: it is the anchor for the
-## TRAILING flush below, so a comment that belongs to no declaration still reaches the output.
-pub emit_fmt_program := fn(decls : ptr(rt::Vec), src : ptr(u8), in out sb : rt::StrBuf, a : rt::Arena, comments : ptr(rt::Vec), src_len : usize) {
+## Pretty-print a whole program: every top-level declaration with the comments above it, a blank line
+## between two declarations. `src_len` is the length of `src`.
+##
+## The file is cut into one region per declaration, end to end (`fmt_weave`): each declaration is
+## rendered from the AST, then held against its region, which puts the region's comments back or, when
+## the render does not say what the region says, keeps the region as written. Should two declarations
+## not stand in source order, the rest of the file is one region, kept as written.
+pub emit_fmt_program := fn(decls : ptr(rt::Vec), src : ptr(u8), in out sb : rt::StrBuf, a : rt::Arena, src_len : usize) {
   cnt := rt::vec_len(deref(decls))
+  mut lo : usize = 0
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_at(Decl, rt::vec_get(deref(decls), i)))
-    emit_leading_comments(src, comments, fmt_decl_anchor(src, d.name_start), sb)
+    mut hi := src_len
+    if i + 1 < cnt { hi = fmt_region_start(decls, i + 1, src) }
+    if hi <= fmt_region_start(decls, i, src) {
+      fmt_weave::verbatim(sb, src, lo, src_len)
+      return
+    }
+    end := fmt_weave::begin(src, lo, hi, sb.len)
     emit_fmt_decl(d, sb, src, a, decls)
+    fmt_weave::finish(sb, src, lo, end)
+    lo = end
     if i + 1 < cnt { push_str(sb, "\n") }
     i += 1
   }
-  ## #1178 — the TAIL. Every comment above is emitted because some declaration is BELOW it and
-  ## `emit_leading_comments` anchors on that declaration's name; a comment after the LAST top-level
-  ## declaration has no declaration below it, so no anchor ever reached it and `fmt` DELETED it —
-  ## against Tooling §4.3.4, where comments are "preserved verbatim" and "`fmt` never deletes,
-  ## merges, or rewrites the content of a comment". Anchoring at `src_len` reaches exactly that tail
-  ## and nothing else: the helper takes the comment directly above the anchor with only blank between
-  ## and climbs while the gap stays blank, so a comment with any code after it has a non-blank gap to
-  ## EOF and is NOT re-emitted here (the comment above the last decl keeps being emitted by its own
-  ## anchor above). A file of comments and no declarations, whose loop never ran, is flushed too.
-  emit_leading_comments(src, comments, src_len, sb)
+  ## What follows the last declaration has none to go with: comments only, or, in a file with no
+  ## declaration, whatever the file holds.
+  if cnt == 0 {
+    fmt_weave::verbatim(sb, src, 0, src_len)
+    return
+  }
+  fmt_weave::comments_only(sb, src, lo, src_len)
+}
+
+## Where the region of declaration `i` ends the one before it: the start of its syntax. A destructuring
+## import `(A, B) := m` has no name span; its recorded source span starts the declaration.
+fmt_region_start := fn(decls : ptr(rt::Vec), i : usize, src : ptr(u8)) -> usize {
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), i)))
+  if d.name_len == 0 and d.ret_tl != 0 { return d.ret_ts }
+  fmt_decl_anchor(src, d.name_start)
 }
