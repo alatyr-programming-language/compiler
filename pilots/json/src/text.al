@@ -304,7 +304,7 @@ hex_digit := fn(in p : Parser) -> Result(u32, Error) {
 ## The four hex digits after `\u`; the cursor is on the first digit.
 read_hex4 := fn(in out p : Parser) -> Result(u32, Error) {
   mut v : u32 = 0
-  for _ in 0..4 {
+  for i in 0..4 {
     v = v * 16 + hex_digit(p)?
     p.pos += 1
   }

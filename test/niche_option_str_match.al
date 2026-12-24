@@ -10,7 +10,7 @@ main := fn() -> u64 {
   text := "ok"
   some : Option(ptr(str)) = Option(ptr(str)).Some(ptr(text))
   expr_len := match some {
-    Option::Some(p) => deref(p).len,
+    Option::Some(p) => deref(p).len
     Option::None => 0
   }
   if expr_len != 2 { return 11 }

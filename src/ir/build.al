@@ -968,7 +968,7 @@ ib_canon := fn(v : i64, k : IbKS) -> i64 {
 ib_bx_var := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usize, n : usize) -> Option(VRegId) {
   ## A name whose span IS a module value's own name span was resolved by the front half (`m::NAME`,
   ## `driver::d_qual_var`): it is that value, never a local spelled the same.
-  idv : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
+  idv : Option(u64) = ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)
   match idv { Some(x) => { return ib_bx_global_at(bp, a, e, usize(x)) }; None => {} }
   found : IbBind = ib_lookup(bp, s, n)
   match found {
@@ -1012,15 +1012,18 @@ ib_bx_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), r : VR
 ## name is ambiguous.
 ib_global_decl := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
   bv : IbB = deref(bp)
-  idn : Option(u64) = ib_decl_named_at(bv.decls, s, n, false)
+  idn : Option(u64) = ib_decl_named_at(bv.decls, bv.src, s, n, false)
   match idn { Some(x) => { return idn }; None => {} }
   cnt := rt::vec_len(deref(bv.decls))
   mut own : Option(u64) = Option(u64).None
   mut any : Option(u64) = Option(u64).None
   mut nown : usize = 0
   mut nany : usize = 0
-  mut i : usize = 0
-  while i < cnt {
+  th := lower_layout::lni_hash(bv.src, s, n)
+  mut jc := lower_layout::lni_lo(bv.decls, cnt, th)
+  jce := lower_layout::lni_hi(bv.decls, cnt, th)
+  while jc < jce {
+    i := lower_layout::lni_at(bv.decls, cnt, jc)
     d : Decl = deref(ib_decl_ptr(bv.decls, i))
     if not d.is_fn and d.name_len == n and streq(bv.src, d.name_start, d.name_len, s, n) {
       nany = nany + 1
@@ -1030,7 +1033,7 @@ ib_global_decl := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
         own = Option(u64).Some(u64(i))
       }
     }
-    i = i + 1
+    jc = jc + 1
   }
   ## AMBIGUITY REFUSES, and it is the span that is ambiguous, not the name. `Expr::Var` keeps only
   ## the LAST segment of a qualified path (`parser.al:2163` "retain the LAST segment as the Var span"),
@@ -1067,16 +1070,23 @@ ib_bx_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : u
   }
   ib_no(bp, e, NyWhy.NwOutside)
 }
+## Whether module value `d` is a one-word scalar cell its symbol names: a literal's, or (#1960) a brand
+## constructor's over a literal, which only x86_64 lays down (the other selectors refuse its `addr @G`).
+ib_global_cell := fn(bp : ptr(mut IbB), d : Decl) -> bool {
+  lower_layout::global_has_scalar_cell(d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d)
+}
 ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize) -> Option(VRegId) {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   mutable := ast::local_is_mut(src, d.name_start)
   ## A mutable module scalar is a place (slice 3b): read from its one-word cell, never folded.
-  if (mutable and not lower_layout::global_has_scalar_cell(d)) or ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) {
+  if (mutable and not ib_global_cell(bp, d)) or ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) {
     return ib_no(bp, e, NyWhy.NwOutside)
   }
   k := ib_ty(bp, e)?
-  lit : Option(i64) = ib_num_value(d.value)
+  mut lit : Option(i64) = ib_num_value(d.value)
+  ## #1960: a brand constructor over a literal is that literal's word.
+  match lower_layout::brand_ctor_value(ib_b_decls(bp), src, d.value) { Some(bv) => { lit = ib_num_value(bv) }; None => {} }
   match lit {
     Some(v) => { if not mutable { d := ib_konst(bp, a, k, ib_canon(v, k)); return Option(VRegId).Some(d) } }
     None => {}
@@ -2186,12 +2196,15 @@ ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGe
 ## Whether a non-generic function or syscall declaration anywhere is named `[s, s+n)`.
 ib_has_nongen_namesake := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
+  th := lower_layout::lni_hash(src, s, n)
+  mut jc := lower_layout::lni_lo(decls, cnt, th)
+  jce := lower_layout::lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lower_layout::lni_at(decls, cnt, jc)
     d : Decl = deref(ib_decl_ptr(decls, i))
     named := d.name_len == n and streq(src, d.name_start, d.name_len, s, n)
     if named and not d.is_generic and (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) { return true }
-    i = i + 1
+    jc = jc + 1
   }
   false
 }
@@ -2579,7 +2592,7 @@ ib_by_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -
 ## own is passed:
 ## - a local in a frame object (`ib_scan_place_args` put it there; `ib_mem_local` keeps its word canonical);
 ## - a scalar `out` / `in out` parameter passed on: the caller's address it already holds;
-## - a mutable module scalar's one-word cell (`global_has_scalar_cell`);
+## - a mutable module scalar's one-word cell (`ib_global_cell`);
 ## - a one-word field of a WORD-tier struct place, every field of which is an 8-byte slot (`ib_place_of`);
 ## - a one-word element of a word array (`ib_arr_place`, stride 8); the index is evaluated and checked here.
 ## Anything else answers None and the call is refused (`ECallArgMode`): a narrow field or element (the
@@ -2591,7 +2604,7 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
   match deref(ae) {
     Expr::Var(s, n) => {
       ## As `ib_bx_var` resolves a name: a module value's own name span, else a local, else a global.
-      mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
+      mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)
       match gd {
         Some(x) => {}
         None => {
@@ -2615,7 +2628,7 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
           di := usize(x)
           src := ib_b_src(bp)
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-          if ast::local_is_mut(src, d.name_start) and lower_layout::global_has_scalar_cell(d) and not ast::binding_is_comptime(src, d.name_start) {
+          if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) and not ast::binding_is_comptime(src, d.name_start) {
             r = Option(VRegId).Some(ib_global_addr(bp, a, di, d))
           }
         }
@@ -2706,13 +2719,18 @@ ib_num_value := fn(e : ptr(Expr)) -> Option(i64) {
 ib_decl_ptr := fn(decls : ptr(rt::Vec), i : usize) -> ptr(Decl) { unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), i)) }
 ## The declaration whose own name span is exactly `[s, s+n)` — a function when `want_fn`, else a value —
 ## the identity a call or a name carries once the front half resolved it (`driver::d_qual_expr`).
-ib_decl_named_at := fn(decls : ptr(rt::Vec), s : usize, n : usize, want_fn : bool) -> Option(u64) {
+ib_decl_named_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, want_fn : bool) -> Option(u64) {
+  if n == 0 { return Option(u64).None }
   cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
+  ## The same span is the same text, so the declaration sits in that text's bucket of the name index.
+  th := lower_layout::lni_hash(src, s, n)
+  mut j := lower_layout::lni_lo(decls, cnt, th)
+  je := lower_layout::lni_hi(decls, cnt, th)
+  while j < je {
+    i := lower_layout::lni_at(decls, cnt, j)
     d : Decl = deref(ib_decl_ptr(decls, i))
-    if d.name_start == s and d.name_len == n and n != 0 and d.is_fn == want_fn { return Option(u64).Some(u64(i)) }
-    i = i + 1
+    if d.name_start == s and d.name_len == n and d.is_fn == want_fn { return Option(u64).Some(u64(i)) }
+    j = j + 1
   }
   Option(u64).None
 }
@@ -2730,7 +2748,7 @@ IbCallee := enum { CeFn(u64), CeGen(u64), CeNo(Construct) }
 ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> IbCallee {
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
-  idc : Option(u64) = ib_decl_named_at(decls, cs, cl, true)
+  idc : Option(u64) = ib_decl_named_at(decls, src, cs, cl, true)
   match idc {
     Some(x) => {
       dx : Decl = deref(ib_decl_ptr(decls, usize(x)))
@@ -2743,14 +2761,17 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   mut found : Option(u64) = Option(u64).None
   mut gfound : u64 = 0
   mut hits : usize = 0
-  mut i : usize = 0
-  while i < cnt {
+  th := lower_layout::lni_hash(src, cs, cl)
+  mut j := lower_layout::lni_lo(decls, cnt, th)
+  je := lower_layout::lni_hi(decls, cnt, th)
+  while j < je {
+    i := lower_layout::lni_at(decls, cnt, j)
     d : Decl = deref(ib_decl_ptr(decls, i))
     if d.is_fn and d.name_len == cl and streq(src, d.name_start, d.name_len, cs, cl) {
       hits = hits + 1
       if d.is_generic { gfound = u64(i) } else { found = Option(u64).Some(u64(i)) }
     }
-    i = i + 1
+    j = j + 1
   }
   if hits > 1 { return ib_callee_bare(bp, a, cs, cl) }
   if hits == 1 {
@@ -2867,14 +2888,17 @@ ib_callee_none_why := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> Construct
   if ib_span_is_qualified(src, cs, cl) { return Construct.ECallQualified }
   if cs != 0 and str_at((src + cs - 1), 1) == "." { return Construct.ECallMethod }
   cnt := rt::vec_len(deref(bv.decls))
-  mut j : usize = 0
-  while j < cnt {
+  th := lower_layout::lni_hash(src, cs, cl)
+  mut nj := lower_layout::lni_lo(bv.decls, cnt, th)
+  nje := lower_layout::lni_hi(bv.decls, cnt, th)
+  while nj < nje {
+    j := lower_layout::lni_at(bv.decls, cnt, nj)
     dj : Decl = deref(ib_decl_ptr(bv.decls, j))
     if not dj.is_fn and dj.name_len == cl and streq(src, dj.name_start, dj.name_len, cs, cl) {
       if dj.kind == lower_layout::DECL_KIND_VALUE { return Construct.ECallFnValue }
       return Construct.ECallTypeName
     }
-    j = j + 1
+    nj = nj + 1
   }
   Construct.ECallUnresolved
 }
@@ -3235,7 +3259,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       }
       ## #1639: a `mut` struct global the IR addresses as a place names its struct.
       ## #1837: or an immutable one initialized by a literal, which the IR builds where it is read.
-      if ib_names_global(bp, s, n) { return ib_global_struct(bp, a, ib_decl_named_at(ib_b_decls(bp), s, n, false), IbGRead.GrWhole) }
+      if ib_names_global(bp, s, n) { return ib_global_struct(bp, a, ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false), IbGRead.GrWhole) }
       b : IbBind = ib_lookup(bp, s, n)
       match b {
         BdAgg(fr, sd, ts, tn) => { return ib_agg_bound(bp, a, sd, ts, tn) }
@@ -3573,7 +3597,7 @@ ib_refuse_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), w : 
 }
 ## Does the name `[s, s+n)` resolve to a module value by span identity (`m::NAME` after the front half)?
 ib_names_global := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
-  g : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
+  g : Option(u64) = ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)
   match g { Some(x) => { true }; None => { false } }
 }
 ## #1960: the module value a name reads whole when it is a `mut` global of a niche-folded type
@@ -3582,7 +3606,7 @@ ib_names_global := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
 ## local binding of the name shadows every global; else the module value by name (`ib_global_decl`,
 ## which refuses an ambiguous one).
 ib_folded_global := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
-  mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
+  mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)
   match gd {
     Some(x) => {}
     None => {
@@ -3704,7 +3728,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
             None => {}
           }
           ## #1837: an immutable struct global read whole — its literal built into a fresh object.
-          mut lgd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), s, n, false)
+          mut lgd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)
           match lgd { Some(lx) => {}; None => { lgd = ib_global_decl(bp, s, n) } }
           lso : Option(IbSt) = ib_global_struct(bp, a, lgd, IbGRead.GrLit)
           match lso {
@@ -5416,7 +5440,7 @@ ib_type_span_full := fn(src : ptr(u8), ts : usize, tn : usize) -> IbSpan {
 ## or a module-global `mut` struct (`ib_global_place`). Resolved in `ib_bx_var`'s order: a span that IS a
 ## module value's own name span is that value; else a local binding; else the module value by name.
 ib_place_name := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbPlace) {
-  if ib_names_global(bp, s, n) { return ib_global_place(bp, a, ib_decl_named_at(ib_b_decls(bp), s, n, false)) }
+  if ib_names_global(bp, s, n) { return ib_global_place(bp, a, ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)) }
   bd : IbBind = ib_lookup(bp, s, n)
   match bd {
     BdAgg(fr, sd, ts, tn) => { return Option(IbPlace).Some(IbPlace(bk = OpndK.OkFrame, bv = i64(usize(fr)), di = sd, s = ts, n = tn, off = 0)) }
@@ -8621,9 +8645,12 @@ ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
       di := usize(x)
       src := ib_b_src(bp)
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-      if ast::local_is_mut(src, d.name_start) and lower_layout::global_has_scalar_cell(d) {
+      if lower_layout::global_has_folded_ptr_cell(d, src) { ib_store_folded_global(bp, a, h, di, d, v); return }
+      if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) {
         lts := ast::local_type_span(src, d.name_start, d.name_len)
-        mut ko : Option(IbKS) = ib_name_ks(src, lts.s, lts.n)
+        ## `ib_field_ks`: a brand or alias over a kernel integer is that integer, a float brand is refused.
+        mut ko : Option(IbKS) = Option(IbKS).None
+        if lts.n != 0 { ko = ib_field_ks(ib_b_decls(bp), src, lts.s, lts.n) }
         ## When the declaration has no type annotation (`mut X := 0`), `local_type_span` returns an
         ## empty span and `ib_name_ks` gives None.  Fall back to the declaration's initializer expression,
         ## which `global_has_scalar_cell` already constrains to Num or BoolLit.
@@ -8636,6 +8663,33 @@ ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
       ib_refuse_assign(bp, h, Construct.SAssignGlobal)
     }
     None => { ib_refuse_assign(bp, h, Construct.SAssignUnbound) }
+  }
+}
+## #1960: `G = v` of a `mut` global of a niche-folded type (`ib_folded_global`), the write beside
+## `ib_folded_global_read`: `v` is built as an object of the annotated type, then its ONE word (Types
+## §6.2) is copied to `addr @G`. The value is complete before the store, so `G = next(G)` reads the old one.
+ib_store_folded_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), di : usize, d : Decl, v : ptr(Expr)) {
+  lts := ast::local_type_span(ib_b_src(bp), d.name_start, d.name_len)
+  sto : Option(IbSt) = ib_agg_named(bp, a, lts.s, lts.n)
+  match sto {
+    Some(st) => {
+      if st.size != 8 { ib_refuse_assign(bp, h, Construct.SAssignGlobal); return }
+      vo : Option(IbObj) = ib_agg(bp, a, v, st)
+      match vo {
+        Some(o) => {
+          pa := ib_global_addr(bp, a, di, d)
+          mut it := inst0(Op.OpCopy)
+          opa := o_vreg(pa)
+          ofr := o_frame(o.fr)
+          set_a(it, opa)
+          set_b(it, ofr)
+          it.n = st.size
+          i := emit(ib_b_f(bp), a, it)
+        }
+        None => {}
+      }
+    }
+    None => { ib_refuse_assign(bp, h, Construct.SAssignGlobal) }
   }
 }
 ib_store_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, d : Decl, k : IbKS, v : ptr(Expr)) {
@@ -8684,11 +8738,14 @@ ib_layout_q_of := fn(nm : str) -> Option(LayoutQ) {
 ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
   bv : IbB = deref(bp)
   cnt := rt::vec_len(deref(bv.decls))
-  mut i : usize = 0
-  while i < cnt {
+  th := lower_layout::lni_hash(bv.src, cs, cl)
+  mut jc := lower_layout::lni_lo(bv.decls, cnt, th)
+  jce := lower_layout::lni_hi(bv.decls, cnt, th)
+  while jc < jce {
+    i := lower_layout::lni_at(bv.decls, cnt, jc)
     d : Decl = deref(ib_decl_ptr(bv.decls, i))
     if d.is_fn and d.name_len == cl and streq(bv.src, d.name_start, d.name_len, cs, cl) { return true }
-    i = i + 1
+    jc = jc + 1
   }
   false
 }
@@ -8852,15 +8909,18 @@ ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in o
     if ib_span_is_fixed_array(src, s, n) { return IbAggRet.ArNo(Construct.CSigResultArray) }
     return IbAggRet.ArNo(Construct.CSigResultView)
   }
-  ## Slice 4b: an enum result is returned in up to eight result registers, tag first — the legacy
-  ## emitters' register enum-return convention (measured: aarch64 x0..x7, riscv64 a0..a7).
+  ## Slice 4b: an enum result is its layout's words, tag first. No ceiling, as for a struct's (#1813,
+  ## `ib_agg_ret_struct`): each selector maps the words onto its target's convention or declines. The
+  ## twins return up to eight in registers (measured: aarch64 x0..x7, riscv64 a0..a7) and decline more,
+  ## wasm too; x86_64 returns seven in registers and more through legacy's hidden pointer
+  ## (`sx_sret_words`).
   eo : Option(IbSt) = ib_enum_named_in(decls, src, a, s, n, fc)
   match eo {
     Some(est) => {
       ## `ib_enum_named_in` answers a size of one word per tag and widest-variant component, or the
       ## one folded word, so `ew` is never 0; the `== 0` only keeps the bound the convention always had.
       ew := est.size / 8
-      if ew == 0 or ew > 8 { return IbAggRet.ArNo(Construct.CSigResultWide) }
+      if ew == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
       return IbAggRet.ArWords(ew)
     }
     None => {
@@ -8931,7 +8991,7 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   ## The register-return set is aarch64 x0..x7 and riscv64 a0..a7 (`sa_agg_ret` / `sr_agg_ret`: `if
   ## w == 0 or w > 8`), whose selectors decline a wider struct until its sret convention is measured;
   ## x86_64's legacy register set holds seven (`fn_returns_struct`, `sx_agg_ret`), and from eight words
-  ## its selector takes legacy's hidden-pointer convention (`sx_sret`). An enum keeps its ceiling above.
+  ## its selector takes legacy's hidden-pointer convention (`sx_sret`).
   if nf == 0 { return IbAggRet.ArNo(Construct.CSigResultEmpty) }
   if lower_layout::struct_words(decls, src, s, n, a) != cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
   if lower_layout::layout_type_size_bytes(decls, src, s, n, a) != 8 * cw { return IbAggRet.ArNo(Construct.CSigResultSlots) }
@@ -10084,14 +10144,17 @@ ib_enum_name_unique := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   cnt := rt::vec_len(deref(decls))
   mut hits : usize = 0
   mut ok := true
-  mut k : usize = 0
-  while k < cnt {
+  th := lower_layout::lni_hash(src, ts, tn)
+  mut jc := lower_layout::lni_lo(decls, cnt, th)
+  jce := lower_layout::lni_hi(decls, cnt, th)
+  while jc < jce {
+    k := lower_layout::lni_at(decls, cnt, jc)
     d : Decl = deref(ib_decl_ptr(decls, k))
     if d.name_len == tn and streq(src, d.name_start, d.name_len, ts, tn) {
       if d.kind == lower_layout::DECL_KIND_ENUM { hits = hits + 1 }
       if d.kind == lower_layout::DECL_KIND_STRUCT { ok = false }
     }
-    k = k + 1
+    jc = jc + 1
   }
   ok and hits == 1
 }

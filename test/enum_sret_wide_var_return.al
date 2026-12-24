@@ -25,9 +25,9 @@ main := fn() -> u64 {
   v := mkvar()
   w := mklit()
   z := mkreg()
-  s := match v { W::Big(a, b, c, d, e, f, g) => a + g, W::Small(x) => 0 }   ## 8
-  t := match w { W::Big(a, b, c, d, e, f, g) => a + g, W::Small(x) => 0 }   ## 25
-  u := match z { R::Six(a, b, c, d, e, f) => a + f, R::None => 0 }          ## 3
+  s := match v { W::Big(a, b, c, d, e, f, g) => a + g; W::Small(x) => 0 }   ## 8
+  t := match w { W::Big(a, b, c, d, e, f, g) => a + g; W::Small(x) => 0 }   ## 25
+  u := match z { R::Six(a, b, c, d, e, f) => a + f; R::None => 0 }          ## 3
   s + t + u                                                                  ## 36
 }
 ## expect: run 36

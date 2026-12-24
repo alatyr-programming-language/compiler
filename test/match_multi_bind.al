@@ -19,7 +19,7 @@ main := fn() -> u64 {
     Third(z) => { z + 30 }
   }                                  ## 6 + 30 = 36
   e := Opt.Some(6)
-  ev := match e { Some(w) => w, None => 0 }   ## 6 — expression-match payload bind
+  ev := match e { Some(w) => w; None => 0 }   ## 6 — expression-match payload bind
   a + ev                             ## 36 + 6 = 42
 }
 ## expect: run 42

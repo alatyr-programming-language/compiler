@@ -16,7 +16,7 @@ Holder := struct { t : Tag }
 bound_local := fn(v : Tag) -> u64 {
   h := Holder(t = v)
   x := h.t
-  match x { Red => 11, Green => 22, Blue => 33, _ => 91 }
+  match x { Red => 11; Green => 22; Blue => 33; _ => 91 }
 }
 
 main := fn() -> u64 {

@@ -81,14 +81,14 @@ chk_a := fn(v : u64, z0 : u64, o0 : u64) -> u64 {
 ## the issue's own shape: the enum is the WHOLE struct, so nothing but the payload can be wrong
 call_solo := fn() -> u64 {
   s := Solo(p = mkb())
-  match s.p { A(v) => 52, B(v, w) => chk_b(v, w, 53, 54, 55, 56), _ => 57 }
+  match s.p { A(v) => 52; B(v, w) => chk_b(v, w, 53, 54, 55, 56); _ => 57 }
 }
 
 ## the same feed with a field AFTER the enum field — a store that reports the wrong width mis-aligns it
 call_b := fn() -> u64 {
   b := Boxed(p = mkb(), n = 9)
   if b.n != 9 { return 61 }
-  match b.p { A(v) => 62, B(v, w) => chk_b(v, w, 63, 64, 65, 66), _ => 67 }
+  match b.p { A(v) => 62; B(v, w) => chk_b(v, w, 63, 64, 65, 66); _ => 67 }
 }
 
 ## the OTHER variant of the same enum, ONE payload word — a fix that hardwired one variant's width, or
@@ -96,7 +96,7 @@ call_b := fn() -> u64 {
 call_a := fn() -> u64 {
   b := Boxed(p = mka(), n = 8)
   if b.n != 8 { return 71 }
-  match b.p { A(v) => chk_a(v, 73, 74), B(v, w) => 72, _ => 75 }
+  match b.p { A(v) => chk_a(v, 73, 74); B(v, w) => 72; _ => 75 }
 }
 
 ## a field BEFORE and a field AFTER the enum field: a wrong width mis-aligns everything after it, and a
@@ -105,7 +105,7 @@ lead_call := fn() -> u64 {
   l := Lead(lead = 4, p = mkb(), n = 9)
   if l.lead != 4 { return 81 }
   if l.n != 9 { return 82 }
-  match l.p { A(v) => 83, B(v, w) => chk_b(v, w, 84, 85, 86, 87), _ => 88 }
+  match l.p { A(v) => 83; B(v, w) => chk_b(v, w, 84, 85, 86, 87); _ => 88 }
 }
 
 ## CONTROL — a PAYLOAD-FREE enum from the same shape is ONE word and already answered correctly on all
@@ -115,7 +115,7 @@ lead_call := fn() -> u64 {
 holder_call := fn() -> u64 {
   h := Holder(t = green(), n = 7)
   if h.n != 7 { return 91 }
-  match h.t { Red => 92, Green => 0, _ => 93 }
+  match h.t { Red => 92; Green => 0; _ => 93 }
 }
 
 ## CONTROL — the documented workaround: bind the call's result to a LOCAL, then build the struct from
@@ -124,7 +124,7 @@ bound_local := fn() -> u64 {
   e := mkb()
   b := Boxed(p = e, n = 9)
   if b.n != 9 { return 101 }
-  match b.p { A(v) => 102, B(v, w) => chk_b(v, w, 103, 104, 105, 106), _ => 107 }
+  match b.p { A(v) => 102; B(v, w) => chk_b(v, w, 103, 104, 105, 106); _ => 107 }
 }
 
 ## the same feed one level DOWN, inside a NESTED struct literal, where both writers recurse. Only the

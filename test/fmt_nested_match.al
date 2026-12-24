@@ -7,13 +7,13 @@ main := fn() -> u64 {
   c := Color.Green
   d := 2
   v : u64 = match c {
-    Red => 1,
-    Green => match d { 0 => 5, 1 => 6, _ => 7 },
-    Blue => 3,
+    Red => 1
+    Green => match d { 0 => 5; 1 => 6; _ => 7 }
+    Blue => 3
   }
   w : u64 = match d {
-    0 => 10,
-    _ => match c { Red => 20, _ => 30 },
+    0 => 10
+    _ => match c { Red => 20; _ => 30 }
   }
   return v + w
 }

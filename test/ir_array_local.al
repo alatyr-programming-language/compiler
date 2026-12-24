@@ -11,7 +11,7 @@
 sum := fn() -> u64 {
   mut a : [u64; 4] = [10, 20, 30, 40]
   mut s : u64 = 0
-  for i in 0..4 { s = s + a[i] }
+  for i in 0..usize(4) { s = s + a[i] }
   a[3] = 2
   s + a[3] - 100
 }

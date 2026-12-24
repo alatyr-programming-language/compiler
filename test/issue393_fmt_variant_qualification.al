@@ -48,7 +48,7 @@ classify := fn(in out a : Arena, size : usize, align : usize) -> u64 {
 }
 
 weight := fn(t : Tag) -> u64 {
-  match t { Tag::Red => 1, Tag.Green => 2, Blue => 4 }
+  match t { Tag::Red => 1; Tag.Green => 2; Blue => 4 }
 }
 
 pair := fn(t : Tag) -> u64 {

@@ -153,4 +153,18 @@ pub build_decl_name_hash := fn(decls : ptr(rt::Vec), src : ptr(u8), in out mar :
   DCV_N = k
   ## the sibling index in `lower_layout` (own hash + arrays; the import edge only runs this way)
   lower_layout::build_layout_name_index(decls, src, mar)
+  ## and sema's, which the IR builder asks for the types of the expressions it lowers
+  sema::build_sema_dnh(decls, src, mar)
+}
+## Forget the three indexes: called where an emission or an `ir` report ends, so that none of them can
+## answer for the declarations of a later compile in the same process.
+pub drop_decl_name_index := fn() {
+  DNH = 0
+  DNH_N = 0
+  DIC = 0
+  DNI_B = 0
+  DNI_N = 0
+  DCV_L = 0
+  lower_layout::drop_layout_name_index()
+  sema::drop_sema_name_index()
 }

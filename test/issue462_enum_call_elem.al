@@ -49,7 +49,7 @@ elem_write := fn() -> u64 {
   t := xs[1]
   if b.n != 9 { return 31 }
   if t.n != 2 { return 38 }
-  match b.p { A(v) => 32, B(v, w) => chk_b(v, w, 33, 34, 35, 36), _ => 37 }
+  match b.p { A(v) => 32; B(v, w) => chk_b(v, w, 33, 34, 35, 36); _ => 37 }
 }
 
 main := fn() -> u64 {

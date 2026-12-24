@@ -20,7 +20,7 @@ main := fn() -> u64 {
   b := name_len(E.Numbered(30))                   ## 30
   ## expression-position match binding a str payload
   e := E.Named("hi")
-  c := match e { Named(s) => s.len, Numbered(k) => k, Anon => 0 }   ## 2
+  c := match e { Named(s) => s.len; Numbered(k) => k; Anon => 0 }   ## 2
   d := name_len(E.Anon)                           ## 0
   a + b + c + d + 5                               ## 5 + 30 + 2 + 0 + 5 = 42
 }
