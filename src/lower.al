@@ -934,16 +934,22 @@ pub qual_callee_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
   ma.n != 0 and mod_head_rank(src, d.mod_start, d.mod_len, ma.s, ma.n, ms, ml) >= 0
 }
 ## #1772 — whether the declaration `ri` that `resolve_callee_idx` gave the BARE callee `[cs, cs+cl)`,
-## written in module `[ms, ms+ml)`, is the one that module's own scope binds the name to (Modules §5,
-## Declarations §6.2): a function the module declares itself, or the declaration its import binding names
-## (`f := M::g`, `(f, g) := M`; Modules §4.1, §4.1.1 — `binding_callee_idx`). The resolver's later steps,
-## the ancestor ranking and the first-declared fallback, answer a name the module does not bind with
-## another module's function; a caller that must not guess refuses on `false`.
+## written in module `[ms, ms+ml)`, is the one the name is bound to there (Modules §3, §5, Declarations
+## §6): a function the module declares itself, or the declaration its import binding names (`f := M::g`,
+## `(f, g) := M`; Modules §4.1, §4.1.1 — `binding_callee_idx`), or, when it binds the name neither way, the
+## one its nearest binding ancestor declares or imports (MOD-16, #2292). The resolver gives a nearer import
+## its precedence over an ancestor's declaration (`shadowing_binding_mod`), so an answer on the chain is the
+## nearest one. Its last step, the first-declared fallback, answers a name nothing in scope binds with an
+## unrelated module's function; a caller that must not guess refuses on `false`.
 pub bare_callee_own := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
   if ri < 0 { return false }
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
-  if mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return true }
-  binding_callee_idx(decls, src, cs, cl, ms, ml) == ri
+  if mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) >= 0 { return true }
+  nb : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, 0 - 1)
+  match nb {
+    Some(bm) => { binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) == ri }
+    None => { false }
+  }
 }
 ## The module a one-segment alias `m := M` declared in module `[cs, cl)` gives the name `[ns, nl)`: the
 ## span of `M` when it is a bare name, else 0/0. The parser records such an alias as an ordinary kind-0

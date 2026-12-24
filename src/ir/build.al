@@ -2828,10 +2828,10 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
 ## (Modules §5, Declarations §6.2), and an overload set is bindings in ONE scope (Functions §1.4), so
 ## `streq` declared in five modules is five unrelated functions: the call means the one the calling
 ## module's own scope binds — its own declaration, or the declaration its import binding names
-## (`f := M::f`, `(f, g) := M`; Modules §4.1, §4.1.1). The function is the one x86's call emission binds
-## the name to (`lower::resolve_callee_idx`, as for a qualified callee), taken only when
-## `lower::bare_callee_own` confirms that the calling module binds it: the resolver's later steps answer
-## a name the module does not bind with an ancestor's or the first-declared function, which is a guess
+## (`f := M::f`, `(f, g) := M`; Modules §4.1, §4.1.1) — else the one its nearest ancestor binds (§3,
+## #2292). The function is the one x86's call emission binds the name to (`lower::resolve_callee_idx`, as
+## for a qualified callee), taken only when `lower::bare_callee_own` confirms that binding: the resolver's
+## last step answers a name nothing in scope binds with the first-declared function, which is a guess
 ## here, refused as `ECallUnbound`. A method (UFCS) form (#1366) and a name the function itself binds (a
 ## local or parameter shadows the module's, Declarations §6.1) are refused by their own causes.
 ib_callee_bare := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> IbCallee {
