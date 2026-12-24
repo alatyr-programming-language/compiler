@@ -1290,17 +1290,20 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   queue_bootstrap_recover "$s/wt" >/dev/null 2>&1
   [ "$(git -C "$s/wt" rev-parse HEAD)" = "$(git -C "$s/wt" rev-parse refs/remotes/origin/main)" ]
   _ck $? a-tag-named-origin/main-was-read-instead-of-the-remote-tracking-ref
-  # The unprovable main (#1510): recorded and commented once, alerted at every pass, gone when main moves.
+  # The unprovable main (#1510): its first refusal only recorded, the second commented once, alerted at every pass, gone when main moves.
   ( cd "$s/wt" && QDIR="$s/q" && mkdir -p "$QDIR"; m="$(git rev-parse refs/remotes/origin/main)"
     comment() { echo "comment #$1 $2" >> "$s/c"; }
     o="$(printf '  REFUSE: main'"'"'s merge x merges no PR head\n*** LAND REFUSED (provenance of main) — nothing was merged ***')"
     [ -z "$(queue_base_alert)" ] || exit 1
+    queue_base_alert_set 6 "$o" > "$s/a0"; [ ! -e "$s/c" ] && [ -z "$(queue_base_alert)" ] || exit 5
     queue_base_alert_set 7 "$o" > "$s/a1"; queue_base_alert_set 8 "$o" > "$s/a2"
     [ "$(grep -c "NOTHING CAN LAND — main's tip $m" "$s/a1")" = 1 ] && [ ! -s "$s/a2" ] &&
       [ "$(grep -c '^comment #7 ' "$s/c")" = 1 ] && ! grep -q '^comment #8 ' "$s/c" || exit 2
     queue_base_alert | grep -q 'REFUSE: main.s merge x merges no PR head' || exit 3
-    git update-ref refs/remotes/origin/main "$m~1"; [ -z "$(queue_base_alert)" ] && [ ! -e "$QDIR/base-refused" ] || exit 4 )
-  _ck $? "unprovable-main-was-not-alerted-once-per-tip-and-every-pass(step $?)"
+    git update-ref refs/remotes/origin/main "$m~1"; [ -z "$(queue_base_alert)" ] && [ ! -e "$QDIR/base-refused" ] || exit 4
+    queue_base_alert_set 9 "$o" > /dev/null; queue_base_alert_clear; queue_base_alert_set 9 "$o" > /dev/null
+    [ -z "$(queue_base_alert)" ] && ! grep -q '^comment #9 ' "$s/c" || exit 6 )
+  _ck $? "unprovable-main-was-not-alerted-on-its-second-refusal-once-per-tip-and-every-pass(step $?)"
   rm -rf "$s"
   # ---- the batch composer's append-only settle (#1390) ------------------------------------------
   # Two members that both append at one anchor of scripts/e2e.sh settle through land.sh's
@@ -3725,11 +3728,18 @@ queue_solo_runner() { # pr
 
 ## A main that land.sh's PHASE 1b cannot prove (#1510) refuses every PR at the screen, and that is no PR's
 ## fault: nothing is labelled, so on 2026-11-07 every pass ended in the same few log lines and main stood
-## still until someone read them. The first pass that sees it records main's tip, comments once on the PR
-## it was screening, and every later pass opens with the alert until main moves.
+## still until someone read them. A refusal can also pass by itself: on 2026-12-19 the queue's own landing
+## 1104ba2e was refused seven minutes after its push and accepted by the next pass. So the first refusal of
+## a tip is only recorded; the second one alerts, comments once on the PR it was screening, and every later
+## pass opens with the alert until main moves or a screen passes provenance.
 queue_base_alert_set() { # pr screen-output
   local m; m="$(git rev-parse refs/remotes/origin/main)" || return 0
   [ "$(head -n 1 "$QDIR/base-refused" 2>/dev/null)" = "$m" ] && return 0
+  if [ "$(cat "$QDIR/base-refused-once" 2>/dev/null)" != "$m" ]; then
+    echo "$m" > "$QDIR/base-refused-once"
+    say "main's tip $m has no proved provenance yet; a second refusal of it alerts (#1510)"
+    return 0
+  fi
   { echo "$m"; printf '%s\n' "$2" | grep 'REFUSE:' | sed 's/^ *//'; } > "$QDIR/base-refused"
   comment "$1" "**Merge queue: stopped, and not by this PR.** main's tip \`$m\` has no proved provenance, so \`land.sh\` refuses to build on it and nothing lands until that is settled by hand (alatyr-integrate, Provenance; #1510):
 
@@ -3738,6 +3748,7 @@ $(tail -n +2 "$QDIR/base-refused")
 \`\`\`"
   queue_base_alert
 }
+queue_base_alert_clear() { rm -f "$QDIR/base-refused" "$QDIR/base-refused-once"; }
 queue_base_alert() { # the first lines of a pass; a record of another tip is spent
   local m; [ -f "$QDIR/base-refused" ] || return 0
   m="$(git rev-parse refs/remotes/origin/main)" || return 0
@@ -3863,6 +3874,7 @@ $(printf '%s\n' "$out" | tail -n 25)
       printf '%s\n' "$out" | grep -q '^\*\*\* LAND REFUSED (provenance of main)' && queue_base_alert_set "$pr" "$out"
       return 0
     fi
+    queue_base_alert_clear   # this screen passed provenance
     HEAD[$pr]="$head"
     LINK[$pr]="$(queue_relation_link "$body")"
     if [ "$(printf '%s\n' "$out" | sed -n 's/^land-screen: .* link=\(.*\)$/\1/p')" != "${LINK[$pr]}" ]; then
