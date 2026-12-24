@@ -2354,8 +2354,9 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
 ## The instance a call of generic `di` with arguments `ah` names: the written type arguments at the
 ## positions of its first three `: type` parameters (`ib_tps`), each substituting that parameter's name.
 ib_call_inst := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, ah : Option(ptr(mut Arg))) -> IbGenSub {
-  src := ib_b_src(bp)
-  decls := ib_b_decls(bp)
+  ib_written_inst(ib_b_decls(bp), ib_b_src(bp), di, ah, a)
+}
+ib_written_inst := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, ah : Option(ptr(mut Arg)), in out a : rt::Arena) -> IbGenSub {
   d : Decl = deref(ib_decl_ptr(decls, di))
   tp : IbTps = ib_tps(decls, src, di, a)
   mut t := IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
@@ -5162,9 +5163,11 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
       bn := lower_layout::base_type_name(src, full.s, full.n)
       ## A struct component must be one the layout writes word by word (`layout_struct_is_word_stored`):
       ## the only child whose image every backend constructs alike. Or a struct of one integer narrower
-      ## than a word (#2268, `ib_struct_one_narrow`): its slot is that one integer's word.
+      ## than a word (#2268, `ib_struct_one_narrow`): its slot is that one integer's word. Or an instance of
+      ## a generic struct that is whole words (`ib_struct_inst_words`).
       if lower_layout::struct_decl_of(decls, src, bn.s, bn.n) >= 0 {
-        if not lower_layout::layout_struct_is_word_stored(decls, src, full.s, full.n, a) and not ib_struct_one_narrow(decls, src, a, full.s, full.n) { return Option(IbCompAgg).None }
+        if not lower_layout::layout_struct_is_word_stored(decls, src, full.s, full.n, a) and not ib_struct_one_narrow(decls, src, a, full.s, full.n)
+          and not ib_struct_inst_words(decls, src, a, full.s, full.n) { return Option(IbCompAgg).None }
       } else if lower_layout::qualified_enum_decl_of(decls, src, bn.s, bn.n) < 0 { return Option(IbCompAgg).None }
       words := lower_layout::agg_words(decls, src, full.s, full.n, a)
       el := lower_layout::enum_layout(decls, src, st.s, st.n, a)
@@ -5238,6 +5241,14 @@ ib_str_comp_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), f
     }
     None => { false }
   }
+}
+## Whether `[s, s+n)` applies a generic struct whose instance is whole one-word scalars (`Handle(u8)`,
+## `ib_struct_inst_size`): it crosses calls as those words, as a plain struct of them does.
+ib_struct_inst_words := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
+  bn := lower_layout::base_type_name(src, s, n)
+  if bn.n >= n { return false }
+  di := lower_layout::struct_decl_of(decls, src, bn.s, bn.n)
+  di >= 0 and ib_struct_inst_size(decls, src, a, usize(di), s, n) != 0
 }
 ## #2268: is `[s, s+n)` a struct of exactly ONE field, a kernel integer narrower than a word, with no
 ## layout attribute (`std::io::File` is `struct { fd : i32 }`)? Its §6.1 image is that integer's bytes
@@ -11619,7 +11630,7 @@ ib_spells_ptr := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ib_inst_targ_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   if n == 0 { return false }
   ko : Option(IbKS) = ib_name_ks(src, s, n)
-  match ko { Some(k) => { not ib_type_is_float(decls, src, s, n) }; None => { ib_targ_agg(decls, src, s, n) } }
+  match ko { Some(k) => { not ib_type_is_float(decls, src, s, n) }; None => { ib_targ_agg(decls, src, s, n) or ib_targ_app(decls, src, s, n) } }
 }
 ## Slice 3: whether the written type argument `[s, s+n)` is a bare, possibly qualified, name (no type
 ## application, array, tuple or view) of a non-generic struct or enum. The declaration is resolved from the
@@ -11642,6 +11653,32 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
     return not ed.is_generic
   }
   false
+}
+## Slice 10: whether the written type argument `[s, s+n)` applies a generic struct or enum to types that
+## mean the same in every module (`Handle(u8)`): the base and every argument are the only type of their
+## name, or a built-in scalar, or such an application again. A niche-folded one stays out, as in slice 4.
+ib_targ_app := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  bn := lower_layout::base_type_name(src, s, n)
+  if bn.n == 0 or bn.n >= n or not ib_type_name_unique(decls, src, bn.s, bn.n) { return false }
+  mut di := lower_layout::enum_decl_of(decls, src, bn.s, bn.n)
+  if di < 0 { di = lower_layout::struct_decl_of(decls, src, bn.s, bn.n) }
+  if di < 0 { return false }
+  d : Decl = deref(ib_decl_ptr(decls, usize(di)))
+  if not d.is_generic or lower_layout::is_niche_folded(src, s, n) { return false }
+  mut k : usize = 0
+  loop {
+    x := lower_layout::typearg_at(src, bn.s, bn.n, k)
+    if x.n == 0 { break }
+    if not ib_targ_everywhere(decls, src, x.s, x.n) { return false }
+    k = k + 1
+  }
+  k > 0
+}
+## Whether the type argument `[s, s+n)` is a type that means the same in every module.
+ib_targ_everywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if ib_targ_scalar(src, s, n) { return true }
+  if ib_targ_agg(decls, src, s, n) { return ib_type_name_unique(decls, src, s, n) }
+  ib_targ_app(decls, src, s, n)
 }
 ## Slice 3: the written argument an instance's signature spelling `[s0, s0+n0)` stands for, when the
 ## spelling is exactly one of `g`'s type parameters and that argument is a struct or enum name
@@ -11668,7 +11705,7 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
   wo : Option(IbSpan) = ib_tparam_arg(src, g, s0, n0)
   match wo {
     Some(w) => {
-      if ib_targ_agg(decls, src, w.s, w.n) { return wo }
+      if ib_targ_agg(decls, src, w.s, w.n) or ib_targ_app(decls, src, w.s, w.n) { return wo }
       return Option(IbSpan).None
     }
     None => {}
@@ -11717,7 +11754,7 @@ ib_syn_spelling := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s : usi
       po : Option(IbSpan) = ib_tparam_arg(src, g, s + i, j - i)
       match po {
         Some(pw) => {
-          if not ib_targ_scalar(src, pw.s, pw.n) and not (ib_targ_agg(decls, src, pw.s, pw.n) and ib_type_name_unique(decls, src, pw.s, pw.n)) { return Option(IbSpan).None }
+          if not ib_targ_everywhere(decls, src, pw.s, pw.n) { return Option(IbSpan).None }
           k1 := rt::push_str(sb, str_at((src + pw.s), pw.n))
           wn = wn + pw.n
         }
@@ -11817,6 +11854,23 @@ pub inst_sig_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrT
   rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
   match rao { Some(ra) => { d.ret_ts = ra.s; d.ret_tl = ra.n }; None => {} }
   d
+}
+## Slice 10: the result type of a call of generic `gi` that writes every type argument, with those arguments
+## put in (`allocate(u8, …)` answers `Result(Handle(u8), AllocError)`), for mono's collector: a receiver of
+## that type then names the same instance the builder's call does. `None` when the call leaves an argument
+## out or the result does not mean the same in every module (`ib_inst_agg_arg`).
+pub call_ret_spelled := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, na : usize, ah : Option(ptr(mut Arg)), in out a : rt::Arena) -> Option(lower_ctx::CSpan) {
+  d : Decl = deref(ib_decl_ptr(decls, gi))
+  if not d.is_generic or d.ret_tl == 0 or na != d.arity { return Option(lower_ctx::CSpan).None }
+  ntp := lower::tparam_count(decls, i64(gi), src, a)
+  if ntp == 0 or ntp > 3 { return Option(lower_ctx::CSpan).None }
+  g : IbGenSub = ib_written_inst(decls, src, gi, ah, a)
+  if g.t.tl == 0 { return Option(lower_ctx::CSpan).None }
+  rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
+  match rao {
+    Some(ra) => { Option(lower_ctx::CSpan).Some(lower_ctx::CSpan(s = ra.s, n = ra.n)) }
+    None => { Option(lower_ctx::CSpan).None }
+  }
 }
 ## The written argument of the type parameter of `g` the spelling `[s, s+n)` is exactly, if it is one.
 ib_tparam_arg := fn(src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> Option(IbSpan) {

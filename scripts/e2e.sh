@@ -7158,6 +7158,53 @@ EOF
   run_x86_trap ir_view_of_str_oob 132
 }
 
+issue2315_expect_struct_held_test() {
+  local d="$T/issue2315_expect_struct_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2315_expect_struct_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2315_expect_struct.al" <<'EOF'
+## #2315 / Control Flow §3: `expect`, `unwrap` and `unwrap_or` at a struct of one word, of two, and at an
+## instance of a generic one, on a call and on a local. x86_64 answered 0 for a one-word struct.
+## expect: run 42
+E1 := enum { Bad }
+H1 := struct { idx : usize }
+H2 := struct { idx : usize, gen : usize }
+G := fn(T : type) -> type { return struct { idx : usize } }
+
+one := fn(n : usize) -> Result(H1, E1) {
+  if n == 0 { return Result(H1, E1).Err(E1.Bad) }
+  Result(H1, E1).Ok(H1(idx = n))
+}
+two := fn(n : usize) -> Result(H2, E1) { Result(H2, E1).Ok(H2(idx = n, gen = 7)) }
+inst := fn(n : usize) -> Result(G(u8), E1) { Result(G(u8), E1).Ok(G(u8)(idx = n)) }
+opt := fn(n : usize) -> Option(H1) { if n == 0 { return Option(H1).None }; Option(H1).Some(H1(idx = n)) }
+
+main := fn() -> u8 {
+  a := one(42).expect("one")
+  if a.idx != 42 { return 1 }
+  r := one(9)
+  b := r.unwrap()
+  if b.idx != 9 { return 2 }
+  c := two(5).expect("two")
+  if c.idx != 5 or c.gen != 7 { return 3 }
+  d := inst(11).unwrap()
+  if d.idx != 11 { return 4 }
+  e := one(0).unwrap_or(H1(idx = 3))
+  if e.idx != 3 { return 5 }
+  o0 := opt(8)
+  o := o0.expect("opt")
+  if o.idx != 8 { return 6 }
+  p0 := opt(0)
+  p := p0.unwrap_or(H1(idx = 13))
+  if p.idx != 13 { return 7 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2315_expect_struct 42
+  check_ir_took issue2315_expect_struct one two inst opt main
+}
+
 ## The same imm32 boundary on the shared-IR selector (`alatyr x86-ir`, #1073). The legacy assertions above
 ## never read this path, so they stay green whatever it emits. The boundary helpers must be ones the selector
 ## TOOK (a `# ir: selected` marker before their label): a helper the selector declines is emitted the legacy
@@ -11321,6 +11368,9 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
+## #2315: `expect`, `unwrap` and `unwrap_or` at a struct result; an `Err` still ends the program.
+issue2315_expect_struct_held_test
+run issue2315_expect_panic 1
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

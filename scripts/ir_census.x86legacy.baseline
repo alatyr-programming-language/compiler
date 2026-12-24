@@ -309,8 +309,14 @@
 # a `str` or a generic enum field; the compiler's sources are typed where two types disagreed. Measured on
 # omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96):
 # src 253 -> 98, lib 935 -> 935, corpus 1944 -> 1916, pilots 115 -> 110, refused 321 -> 320.
-src=98
-lib=935
-corpus=1916
-pilots=110
+#
+# #1994, #2304 and #2315, a stack of eight on the one above: the IR builder builds instances over enum
+# arguments, `out` and `in out` parameters, type applications, pointers and omitted type arguments, a tail
+# `match` or `if` that answers an aggregate, and views of `str`. Measured with this change's own compiler on
+# an x86_64 Linux virtual machine (`scripts/ir_census.sh --targets --part targets --jobs 4`),
+# on #2432: @CEN@
+src=241
+lib=872
+corpus=1904
+pilots=103
 refused=320

@@ -1622,6 +1622,12 @@ does a declaration other than the one mono's collector binds. That collector now
 itself a call (`find(k).unwrap()`), so the instance is in its list. A `str` or slice parameter that names
 no type parameter arrives as a plain function's view parameter does (`ib_view_param`).
 
+**Slice 10 (type arguments that are applications).** A type argument may apply a generic struct or enum
+(`Result(Handle(u8), AllocError)`): the base and every argument must be the only type of their name or a
+built-in scalar, so the spelling means the same in every module (`ib_targ_app`). mono's collector puts the
+written type arguments into a callee's result type (`ir::inst_call_ret`), so `allocate(a, u8, …).expect(…)`
+names the instance at `Handle(u8)`; it named one at `Handle(T)`, which no call asks for.
+
 The remaining instances follow by measured share: a body that names a type parameter alone, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
