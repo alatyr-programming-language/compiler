@@ -42,7 +42,14 @@
 # `package.al`'s 0.2.16 is the compiler's own version and never moves with the pin (CHANGELOG.md,
 # "Versioning policy").
 #
+# THE SECOND QUESTION, `--deviations` (#1644). Overview §6 has a target revision publish its known
+# deviations. A pin move binds rules the tree does not meet yet, each an open issue labelled
+# `spec-<major>.<minor>.<patch>`, and the 1.9.0 move left some out of the published list
+# (scripts/known-deviations.issues.tsv). So a PR that moves the constant is refused at scripts/land.sh
+# PHASE 2 unless every such open issue has a row there. The issue list is an input: this script asks no one.
+#
 # Usage:  bash scripts/spec_pin_check.sh [<root>]
+#         bash scripts/spec_pin_check.sh --deviations <table> <open issues: `<number><TAB><label>,<label>…`>
 # Exit:   0 = every site agrees;  1 = a site disagrees (it is named, with both numbers);
 #         2 = the check could not be performed (no constant, or two of them — a check that cannot say
 #             which number is the pin must not report agreement).
@@ -215,6 +222,30 @@ pin_check() { # root
   return 0
 }
 
+
+## `spec-next` is not a release, so it binds nothing yet and is not asked for. An empty issue list is a
+## failed query, never "nothing is open".
+pin_deviations_check() { # table issues -> 0 every one listed, 1 some are not (named), 2 no answer
+  local missing n
+  [ -s "$1" ] || { echo "spec pin: FAIL — no known-deviations issue table at '$1'" >&2; return 2; }
+  [ -s "$2" ] || { echo "spec pin: FAIL — the open-issue list is empty, so what the pin leaves unmet is unknown (not a pass)" >&2; return 2; }
+  missing="$(awk -F'\t' 'NR == FNR { if ($0 !~ /^#/) L[$1] = 1; next }
+    ("," $2 ",") ~ /,spec-[0-9]+\.[0-9]+\.[0-9]+,/ && !($1 in L) { printf " #%s", $1 }' "$1" "$2")"
+  if [ -n "$missing" ]; then
+    echo "spec pin: FAIL — open issue(s) of a released revision's rules with no row in the known-deviations table:$missing." >&2
+    echo "  A pin move publishes what the tree does not meet yet (Overview §6): add one line each to" >&2
+    echo "  scripts/known-deviations.issues.tsv (issue, rule, observable difference, rows|none) (#1644)." >&2
+    return 1
+  fi
+  n="$(awk -F'\t' '("," $2 ",") ~ /,spec-[0-9]+\.[0-9]+\.[0-9]+,/' "$2" | grep -c .)"
+  echo "spec pin: deviations OK — all $n open issue(s) labelled spec-<release> are in the known-deviations table."
+}
+
+if [ "${1:-}" = --deviations ]; then
+  [ "$#" = 3 ] || { echo "spec pin: use --deviations <table> <issues>" >&2; exit 2; }
+  pin_deviations_check "$2" "$3"
+  exit $?
+fi
 
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 pin_check "$ROOT"

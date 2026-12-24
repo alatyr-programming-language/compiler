@@ -190,8 +190,24 @@ main() {
   sp_repo "$st/noseedpin" && grep -v 'spec-pin:' "$st/agree/seed/VERSION" > "$st/noseedpin/seed/VERSION"
   sp_case seed-note-absent "$st/noseedpin" 0 "sites=4" "seed/VERSION(no 'spec-pin:' line" || bad=1
 
+  ## 14 — `--deviations` (#1644): every open issue labelled with a released revision has a table row.
+  ##      The control first, with the decoys that are not asked for: `spec-next`, no spec label, a comment.
+  printf '# 12\tnot a row\n10\tOP-1\td\tnone\n11\tOP-2\td\trows\n' > "$st/dv.tsv"
+  printf '10\tarea:sema,spec-1.1.0\n11\tspec-1.0.0\n13\tspec-next\n14\tarea:cli\n' > "$st/dv-ok"
+  dv_case() { # label want-rc needle issues
+    local out rc; out="$(bash "$CHECK" --deviations "$st/dv.tsv" "$4" 2>&1)"; rc=$?
+    [ "$rc" = "$2" ] && [ -z "${out##*"$3"*}" ] && [ -n "$out" ] && return 0
+    echo "*** spec pin: case '$1' gave rc $rc, wanted $2 with '$3': $out ***" >&2; return 1
+  }
+  dv_case deviations-listed 0 "all 2 open issue(s)" "$st/dv-ok" || bad=1
+  ## 15 — the plant: a rule pinned with its open issue left out, named only in a comment line.
+  { cat "$st/dv-ok"; printf '12\tspec-1.1.0,area:lower\n'; } > "$st/dv-miss"
+  dv_case deviation-unlisted 1 "table: #12." "$st/dv-miss" || bad=1
+  ## 16 — a failed query answers nothing: refused (2), never read as "no open issue".
+  : > "$st/dv-none"; dv_case deviations-no-answer 2 "list is empty" "$st/dv-none" || bad=1
+
   if [ "$bad" = 0 ]; then
-    echo "spec pin: gate-of-the-gate OK — 13 planted trees (4 controls green, 6 disagreements named, 3 refusals)"
+    echo "spec pin: gate-of-the-gate OK — 13 planted trees (4 controls green, 6 disagreements named, 3 refusals), 3 planted deviation lists"
   else
     echo "*** spec pin: gate-of-the-gate FAILED — the pin decider is not doing what it claims ***" >&2
   fi

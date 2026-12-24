@@ -3215,6 +3215,15 @@ if git cat-file -e "$HEAD_SHA:scripts/known-deviations.issues.tsv" 2>/dev/null; 
   pr_deviation_issues_open_check "$(land_deviation_added_lines "$BASE" "$HEAD_SHA")" "$DEV_OPEN" || shape_fail=1
   PR_TEXT="$(gh pr view "$PR" -R "$REPO" --json body,title --jq '.title + "\n" + .body' 2>/dev/null || true)"
   pr_deviation_issues_closed_by_pr_check "$DEV_TABLE" "$PR_TEXT" || shape_fail=1
+  ## A pin move publishes what it leaves unmet (#1644): the decider and its plants are spec_pin_check's.
+  if printf '%s\n' "$CHANGED" | grep -qx 'src/spec_revision\.al'; then
+    DEV_D="$(mktemp -d)" && printf '%s\n' "$DEV_TABLE" > "$DEV_D/table" || shape_fail=1
+    gh issue list -R "$REPO" --state open --limit 5000 --json number,labels \
+      --jq '.[] | "\(.number)\t\([.labels[].name] | join(","))"' > "$DEV_D/issues" 2>/dev/null || : > "$DEV_D/issues"
+    bash scripts/spec_pin_check.sh --deviations "$DEV_D/table" "$DEV_D/issues" 2>&1 | sed 's/^/  /'
+    [ "${PIPESTATUS[0]}" = 0 ] || { echo "  REFUSE: the pin moves without its known deviations (#1644)"; shape_fail=1; }
+    rm -rf "$DEV_D"
+  fi
 fi
 pr_seed_version_append_only_check "$CHANGED" "${dels:-0}" || shape_fail=1
 for oracle in scripts/corpus.manifest scripts/idiom.baseline scripts/needle.baseline; do
