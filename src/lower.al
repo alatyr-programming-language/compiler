@@ -3579,15 +3579,21 @@ SLOT_RUN_LOOP : u8 = 253
 SLOT_RUN_BLOCK : u8 = 249
 SLOT_RUN_MARK : u8 = 250
 SLOT_RUN_SPENT : u8 = 252
+## Has any block been marked? A block's run starts as a mark, so until then `slot_run_of` has nothing to find,
+## and it is asked for every statement list: an inlined body's table is long and is emitted many times.
+mut SLOT_RUN_ANY : bool = false
 ## #2246 — record a collected statement list as `kind`: its first statement `head`, the run `[lo, hi)` of its slot
 ## entries, and `bad`, the offset of a local there that would share a slot with an outer one (0: none).
 bind_slot_run := fn(in out cts : SVec, head : ptr(mut Stmt), lo : usize, hi : usize, bad : usize, kind : u8) {
   if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
+  if kind == SLOT_RUN_MARK { SLOT_RUN_ANY = true }
   ## unchecked-ok: the statement's address is the list's identity; a `SlotEntry` word holds no pointer
   svec_push(cts, SlotEntry(ns = unchecked bitcast(usize, head), nl = 0, off = bad, sns = lo, snl = hi, ek = kind, estride = 0, eek = 0, is_ref = false))
 }
-## The record of kind `kind` for the statement list that starts at `head`, or -1.
+## The record of kind `kind` (`SLOT_RUN_MARK` or `SLOT_RUN_BLOCK`) for the statement list that starts at `head`,
+## or -1.
 slot_run_of := fn(cts : ptr(SVec), head : ptr(mut Stmt), kind : u8) -> i64 {
+  if not SLOT_RUN_ANY { return -1 }
   ## unchecked-ok: the address `bind_slot_run` recorded, compared and never read through
   at := unchecked bitcast(usize, head)
   for i in 0..ctslots_len(cts) {
