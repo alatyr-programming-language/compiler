@@ -27,12 +27,14 @@ Verdicts, one line per cell: `OK`, `WRONG <check>`, `TRAP 132`, `CRASH <rc>`, `R
            a defect, never a trap (#1277)
   REFUSED  the compiler did not build the program (a located rejection or a compiler failure)
 
-The gate (x86_64): every WRONG, CRASH and REFUSED cell needs a row in the deviations list naming an
-open issue, and every row must still reproduce (same cell, same verdict), so the fix that makes a cell
-pass deletes its row. A TRAP is a recorded outcome, never a failure on its own: a checked bounds
-failure is the specified answer of some cells (an out-of-range index).
+The gate (x86_64): a cell answers what the generator says it does, which is OK unless SPECIFIED_TRAPS
+names it, and then TRAP. Any other verdict, a TRAP included, needs a row in the deviations list naming
+an open issue, and every row must still reproduce (same cell, same verdict), so the fix that makes a
+cell answer as specified deletes its row. A trap nobody specified is a cell that never compared what it
+stored: unheld, a crash that became a trap would lose its row and read as fixed (#1415).
 """
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,12 +42,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVIATIONS = os.path.join(HERE, "container-matrix.deviations.tsv")
-# The exit status of the language's trap on x86_64: `ud2` raises SIGILL (4), and the shell's and
-# subprocess's convention is 128 + the signal. Every other way to stop is a CRASH (#1277).
-TRAP_RC = 128 + 4
+# The language's trap on x86_64: `ud2` raises SIGILL, shown as 128 + the signal, the shell's convention.
+# Every other way to stop is a CRASH (#1277), an `exit(132)` included (#1615). Known limit: ANY SIGILL reads
+# as TRAP, a jump into bytes that are no instruction as well as `ud2`; the signal does not say which.
+TRAP_SIGNAL = signal.SIGILL
 # The containers #1124 names (lib/alloc). `map` and `strmap` are monomorphic (u64 values) and the string
 # builders take the shapes they push, so those cover only their own shapes.
 CONTAINERS = ("vec", "deque", "hashmap", "map", "omap", "oset", "strmap", "string", "strbuf")
+# The cells whose specified answer is the trap: `container.operation.shape`. None today: every cell stores
+# known values and compares what it reads back (#1415).
+SPECIFIED_TRAPS = frozenset()
 N = 20  # elements stored per cell: more than every container's initial capacity, so the cells grow
 
 PRELUDE = """\
@@ -180,6 +186,16 @@ ORDER = {
 }
 for _sh in SHAPES:
     SHAPES[_sh]["ordered"] = _sh in ORDER
+# How many distinct values `val(0..N)` gives, and a value none of them equals: a keyed container of the
+# ordered shapes holds exactly the first and not the second (#1616). `char` and `str` cycle through four.
+# The program reads the absent value through `gone()`, as it reads the stored ones through `val(k)`:
+# `char(n)` written in a function that also passes a function value (`lt`) does not link (#1244), and
+# these cells test the container.
+def distinct(sh):
+    return 4 if sh in ("char", "str") else N
+
+def absent(sh):
+    return {"char": "char(98)", "str": '"beta"'}.get(sh, "val(50)")
 
 
 def shape_src(sh, ordered=False):
@@ -190,7 +206,8 @@ def shape_src(sh, ordered=False):
     lt = ""
     if ordered and sh in ORDER:
         o = ORDER[sh]
-        lt = f"lt := fn(x : {ty}, y : {ty}) -> bool {o if o.startswith('{') else '{ ' + o + ' }'}\n"
+        lt = (f"lt := fn(x : {ty}, y : {ty}) -> bool {o if o.startswith('{') else '{ ' + o + ' }'}\n"
+              + f"gone := fn() -> {ty} {{ {absent(sh)} }}\n")
     return (s["decls"]
             + f"val := fn(k : u64) -> {ty} {body}\n"
             + f"same := fn(x : {ty}, y : {ty}) -> bool {{ {s['same']} }}\n" + lt)
@@ -536,7 +553,7 @@ op("omap", "value", f"""\
     Option::None => {{}}
   }}
 """)
-op("omap", "key", f"""\
+op("omap", "key", lambda sh: f"""\
   mut m := om::omap(T, u64, ptr(ar), 2)
   mut i : u64 = 0
   while i < {N} {{
@@ -553,6 +570,8 @@ op("omap", "key", f"""\
     if not om::omap_contains(T, u64, ptr(m), val(i), lt) {{ return 12 }}
     i += 1
   }}
+  if om::omap_len(T, u64, ptr(m)) != {distinct(sh)} {{ return 15 }}
+  if om::omap_contains(T, u64, ptr(m), gone(), lt) {{ return 16 }}
   ks := om::omap_keys(T, u64, ptr(m))
   if ks.len != om::omap_len(T, u64, ptr(m)) {{ return 13 }}
   mut j : u64 = 1
@@ -566,7 +585,7 @@ op("omap", "key", f"""\
 
 # The ordered set (#1278): every value inserted is contained, a repeat is not added, and the slice is
 # strictly rising.
-op("oset", "insert_contains", f"""\
+op("oset", "insert_contains", lambda sh: f"""\
   mut s := os::oset(T, ptr(ar), 2)
   mut i : u64 = 0
   while i < {N} {{
@@ -579,6 +598,8 @@ op("oset", "insert_contains", f"""\
     i += 1
   }}
   n := os::oset_len(T, ptr(s))
+  if n != {distinct(sh)} {{ return 14 }}
+  if os::oset_contains(T, ptr(s), gone(), lt) {{ return 15 }}
   d := os::oset_insert(T, s, val(0), lt)
   if os::oset_len(T, ptr(s)) != n {{ return 11 }}
   xs := os::oset_as_slice(T, ptr(s))
@@ -777,15 +798,18 @@ def run_cell(cc, cid, src, timeout=20):
         rc = r.returncode
     except subprocess.TimeoutExpired:
         return cid, "CRASH timeout"
-    if rc < 0:
-        rc = 128 - rc
+    return cid, verdict(rc)
+
+def verdict(rc):
+    """The verdict of a run, from subprocess's returncode: a signal is negative there, so a program that
+    exits 128 + n is told apart from one the signal n stopped (#1615)."""
     if rc == 42:
-        return cid, "OK"
+        return "OK"
     if 10 <= rc <= 99:
-        return cid, f"WRONG {rc}"
-    if rc == TRAP_RC:
-        return cid, f"TRAP {rc}"
-    return cid, f"CRASH {rc}"
+        return f"WRONG {rc}"
+    if rc == -TRAP_SIGNAL:
+        return f"TRAP {128 + TRAP_SIGNAL}"
+    return f"CRASH {128 - rc if rc < 0 else rc}"
 
 
 def run(cc, d, jobs):
@@ -813,9 +837,10 @@ def load_deviations(path):
             if len(parts) != 4 or not parts[3].startswith("#") or not parts[3][1:].isdigit():
                 raise SystemExit(f"{path}:{ln}: want `backend<TAB>cell<TAB>verdict<TAB>#issue`, got {line!r}")
             be, cid, verdict, issue = parts
-            if not (verdict == "REFUSED" or (verdict.startswith("WRONG ") and verdict[6:].isdigit())
+            if not (verdict in ("REFUSED", f"TRAP {128 + TRAP_SIGNAL}")
+                    or (verdict.startswith("WRONG ") and verdict[6:].isdigit())
                     or (verdict.startswith("CRASH ") and (verdict[6:].isdigit() or verdict[6:] == "timeout"))):
-                raise SystemExit(f"{path}:{ln}: the verdict is `WRONG <code>`, `CRASH <rc>` or `REFUSED`, "
+                raise SystemExit(f"{path}:{ln}: the verdict is `WRONG <code>`, `CRASH <rc>`, `TRAP 132` or `REFUSED`, "
                                  f"got {verdict!r}")
             if (be, cid) in rows:
                 raise SystemExit(f"{path}:{ln}: duplicate row for {be} {cid}")
@@ -823,26 +848,23 @@ def load_deviations(path):
     return rows
 
 
-# The verdicts the gate holds: each needs a row under an open issue. A TRAP and an OK are not held.
-HELD = ("WRONG", "CRASH", "REFUSED")
-HELD_WITH_CODE = ("WRONG", "CRASH")
+HELD_WITH_CODE = ("WRONG", "CRASH", "TRAP")
 
 
 def key(v):
-    """What a row holds of a verdict: `WRONG <code>`, `CRASH <rc>` or `REFUSED`. A refusal's message is
-    for the reader and is not held: it carries absolute paths (the linker's) and changes with unrelated
+    """What a row holds of a verdict: `WRONG <code>`, `CRASH <rc>`, `TRAP 132` or `REFUSED`. A refusal's
+    message is for the reader and is not held: it carries absolute paths (the linker's) and changes with unrelated
     wording."""
     parts = v.split()
     return " ".join(parts[:2]) if parts[0] in HELD_WITH_CODE else parts[0]
 
 
-def hold(res, rows, backend="x86_64"):
+def hold(res, rows, backend="x86_64", traps=SPECIFIED_TRAPS):
     """The gate's rule. Returns the failure lines (empty = green)."""
     bad = []
     for cid, v in sorted(res.items()):
-        kind = v.split()[0]
         row = rows.get((backend, cid))
-        if kind in HELD:
+        if v.split()[0] != ("TRAP" if cid in traps else "OK"):
             if row is None:
                 bad.append(f"UNLISTED {cid}: {v} (file it, then add `{backend}\t{cid}\t{key(v)}\t#N`)")
             elif row[0] != key(v):
@@ -889,7 +911,13 @@ def self_test(cc, d, jobs):
     expect("a listed cell with another verdict fails",
            any(b.startswith("CHANGED") for b in hold({"vec.at.u8": "WRONG 11"}, rows)))
     expect("a row naming no cell fails", any(b.startswith("UNKNOWN") for b in hold({}, rows)))
-    expect("TRAP and OK pass unlisted", hold({"a": "TRAP 132", "b": "OK"}, {}) == [])
+    expect("OK passes unlisted", hold({"b": "OK"}, {}) == [])
+    # A trap is held like any other verdict that is not the specified one (#1415).
+    expect("an unlisted TRAP fails", any(b.startswith("UNLISTED") for b in hold({"a": "TRAP 132"}, {})))
+    expect("a listed TRAP passes", hold({"a": "TRAP 132"}, {("x86_64", "a"): ("TRAP 132", "#1")}) == [])
+    expect("a specified TRAP passes unlisted", hold({"a": "TRAP 132"}, {}, traps={"a"}) == [])
+    expect("a specified TRAP that answers OK fails",
+           any(b.startswith("UNLISTED") for b in hold({"a": "OK"}, {}, traps={"a"})))
     # A crash is a defect, never the specified trap (#1277): an OK cell that starts to segfault, time out
     # or exit with no check code must turn the gate red unless a row lists it under an open issue.
     expect("an unlisted CRASH (a segfault) fails",
@@ -897,8 +925,8 @@ def self_test(cc, d, jobs):
     expect("an unlisted CRASH (a timeout) fails",
            any(b.startswith("UNLISTED") for b in hold({"vec.at.u8": "CRASH timeout"}, {})))
     expect("a listed CRASH passes", hold({"vec.at.u8": "CRASH 139"}, {("x86_64", "vec.at.u8"): ("CRASH 139", "#1")}) == [])
-    expect("a listed CRASH that now traps is STALE (the fix deletes its row)",
-           any(b.startswith("STALE") for b in hold({"vec.at.u8": "TRAP 132"},
+    expect("a listed CRASH that now traps is CHANGED: its row stays, as TRAP 132 (#1415)",
+           any(b.startswith("CHANGED") for b in hold({"vec.at.u8": "TRAP 132"},
                                                      {("x86_64", "vec.at.u8"): ("CRASH 139", "#1")})))
 
     # 2. The runner end to end: a planted program that stores a value and reads back another must come
@@ -914,6 +942,8 @@ def self_test(cc, d, jobs):
         # A checked overflow on a value the compiler cannot fold: the specified trap (`ud2`).
         "plant.trap": PRELUDE + "inc := fn(x : u8) -> u8 { x + 1 }\nmain := fn() -> u64 {\n"
                       "  if inc(u8(255)) == 0 { return 10 }\n  42\n}\n",
+        # An exit code that only looks like the trap's (#1615): no signal stopped it, so it is a CRASH.
+        "plant.exit132": PRELUDE + "main := fn() -> u64 { 132 }\n",
     }
     got = {}
     for cid, src in plants.items():
@@ -929,6 +959,9 @@ def self_test(cc, d, jobs):
     expect(f"planted segfault is CRASH 139, not a trap (got {got['plant.crash']})", got["plant.crash"] == "CRASH 139")
     expect("the planted segfault fails the gate", hold({"plant.crash": got["plant.crash"]}, {}) != [])
     expect(f"planted checked overflow is TRAP 132 (got {got['plant.trap']})", got["plant.trap"] == "TRAP 132")
+    expect("the planted trap fails the gate unlisted", hold({"plant.trap": got["plant.trap"]}, {}) != [])
+    expect(f"planted exit(132) is CRASH 132, not a trap (got {got['plant.exit132']})",
+           got["plant.exit132"] == "CRASH 132")
 
     # 3. Every container #1124 names has cells (#1278): one dropped from the generator fails here, not
     #    silently as a smaller matrix.
@@ -938,6 +971,7 @@ def self_test(cc, d, jobs):
 
     # 4. The committed list parses and every row names a generated cell.
     names = {cid for cid, *_ in cells()}
+    expect("every specified trap names a generated cell", not SPECIFIED_TRAPS - names)
     rows = load_deviations(DEVIATIONS)
     unknown = [cid for (_, cid) in rows if cid not in names]
     expect(f"every deviations row names a generated cell ({len(rows)} rows)", not unknown)
