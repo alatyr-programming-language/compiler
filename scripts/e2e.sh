@@ -7391,7 +7391,7 @@ AL
   mkdir -p "$d/nested_f64"
   cat > "$d/nested_f64/nested_f64.al" <<'AL'
 ## #2246, Control Flow §6, Declarations §6.1: a local declared in a block inside a value loop's body, beside
-## one of its name in a block before the loop, in an earlier `for` and `loop`, or of another type outside. The
+## one of its name in a block before the loop, in an earlier `for` and `loop`, or outside and used there too. The
 ## `f64` makes x86_64 lower each function from the syntax tree.
 
 P := struct { a : u64, b : u64 }
@@ -7414,7 +7414,7 @@ ifs := fn(z : f64) -> u64 {
   loop { d : u64 = 5 ; i += d ; break }
   x : u64 = loop {
     if i == 10 { d : u64 = 30 ; i += d } else { d : u64 = 3 ; i += d }
-    if i == 40 { d := mk(i) ; break d.a + d.b }
+    if i == 40 { e := mk(i) ; break e.a + e.b }
     break 9
   }
   if w == 1.0 { return x }
@@ -7432,10 +7432,25 @@ kept := fn(z : f64) -> u64 {
   if w == 1.0 { return x + d }
   1
 }
+used := fn(z : f64) -> u64 {
+  w : f64 = z
+  d : u64 = 5
+  mut i : u64 = 0
+  x : u64 = loop {
+    i += d
+    while i < 10 { d : u64 = 1 ; i += d }
+    if d == 5 { d : f64 = 0.5 ; if d == 0.5 { i += 1 } }
+    match i { 11 => { d := mk(20) ; i += d.a + d.b } _ => { return 9 } }
+    break i + d
+  }
+  if w == 1.0 { return x + d - 1 }
+  1
+}
 main := fn() -> u64 {
   if blocks(1.0) != 42 { return 1 }
   if ifs(1.0) != 42 { return 2 }
   if kept(1.0) != 42 { return 3 }
+  if used(1.0) != 42 { return 4 }
   42
 }
 AL

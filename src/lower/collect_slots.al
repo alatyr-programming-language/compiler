@@ -203,6 +203,10 @@ loop_word_type := fn(v : ptr(Expr), src : ptr(u8), ns : usize, nl : usize, decls
 ## (`bind_value_loop`), which costs no frame word; the emitter opens that run for the body
 ## (`value_loop_slots`).
 pub collect_loop_body := fn(slots : ptr(SVec), body : ptr(mut Stmt), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+  collect_own_run(slots, body, SLOT_RUN_LOOP, src, decls, a, synth, sub, ctslots)
+}
+## `collect_loop_body` for the statement list `body`, recorded as `kind`.
+collect_own_run := fn(slots : ptr(SVec), body : ptr(mut Stmt), kind : u8, src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
   lo := svec_len(slots)
   mut hid := SVec(base = 0, len = 0, cap = 0, arena = deref(slots).arena)
   svec_new(hid, deref(slots).arena, 8)
@@ -219,13 +223,14 @@ pub collect_loop_body := fn(slots : ptr(SVec), body : ptr(mut Stmt), src : ptr(u
   }
   hi := svec_len(slots)
   for k in lo..hi { hide_slot(slots, k) }
-  bind_value_loop(deref(ctslots), body, lo, hi, bad)
+  bind_slot_run(deref(ctslots), body, lo, hi, bad, kind)
 }
 
 ## Put the slot of an outer local out of reach of the value-loop body `body` for each name declared there, in a
-## nested block (`inner`) too: `hid` keeps the name's length and its entry. Returns the first declaration whose
-## name the body also uses for the outer local, or whose name is a compile-time one, else 0: those two need a
-## slot map of their own inside the body.
+## nested block (`inner`) too: `hid` keeps the name's length and its entry. Where the body also uses the outer
+## local, the nested block that declares the name gets a run of its own (`mark_block`) and the slot stays.
+## Returns the first declaration that needs the outer local in its own list, whose name is a compile-time one or
+## a `for` variable's the body also uses, else 0.
 loop_locals_hide := fn(head : Option(ptr(mut Stmt)), inner : bool, body : ptr(mut Stmt), slots : ptr(SVec), hid : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
   mut s : Option(ptr(mut Stmt)) = head
   mut bad : usize = 0
@@ -236,7 +241,12 @@ loop_locals_hide := fn(head : Option(ptr(mut Stmt)), inner : bool, body : ptr(mu
         match deref(sq) {
           Stmt::Assign(ns, nl, _v, _nx) => {
             if not assign_is_reassign(src, ns, nl) {
-              r = loop_local_hide(ns, nl, body, slots, hid, src)
+              if inner and stmts_use_name(Option.Some(body), src, ns, nl) {
+                ## without a slot of the name yet, a use of it is a constant's or a later local's
+                if slot_of(slots, src, ns, nl) >= 0 { mark_block(ctslots, head) }
+              } else {
+                r = loop_local_hide(ns, nl, body, slots, hid, src)
+              }
               ## a compile-time name has no slot to set aside
               if not inner and comptime_slot_is(ctslots, src, ns, nl, ns) { r = ns }
             }
@@ -274,6 +284,13 @@ loop_locals_hide := fn(head : Option(ptr(mut Stmt)), inner : bool, body : ptr(mu
     }
   }
   bad
+}
+## Mark the statement list `head` for a run of its own: `collect_slots` collects it so when it gets there.
+mark_block := fn(cts : ptr(SVec), head : Option(ptr(mut Stmt))) {
+  match head {
+    Some(hq) => { if slot_run_of(cts, hq, SLOT_RUN_MARK) < 0 { bind_slot_run(deref(cts), hq, 0, 0, 0, SLOT_RUN_MARK) } }
+    None => {}
+  }
 }
 arms_locals_hide := fn(head : Option(ptr(mut Arm)), body : ptr(mut Stmt), slots : ptr(SVec), hid : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
   mut arm : Option(ptr(mut Arm)) = head
@@ -322,7 +339,7 @@ open_payloads := fn(cts : ptr(SVec), head : Option(ptr(mut Bind))) {
 close_payloads := fn(cts : ptr(SVec), from : usize) {
   for k in from..svec_len(cts) {
     mut e := deref(slot_at(cts, k))
-    if e.ek == 251 { e.ek = 252 ; slot_put(cts, k, e) }
+    if e.ek == 251 { e.ek = SLOT_RUN_SPENT ; slot_put(cts, k, e) }
   }
 }
 payload_named := fn(cts : ptr(SVec), src : ptr(u8), s : usize, n : usize) -> bool {
@@ -614,6 +631,17 @@ collect_arg_slots := fn(slots : ptr(SVec), head : Option(ptr(mut Arg)), src : pt
 }
 
 pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+  match head {
+    Some(hq) => {
+      m := slot_run_of(ctslots, hq, SLOT_RUN_MARK)
+      if m >= 0 {
+        slot_run_become(ctslots, usize(m), SLOT_RUN_SPENT)
+        collect_own_run(ptr(slots), hq, SLOT_RUN_BLOCK, src, decls, a, synth, sub, ctslots)
+        return
+      }
+    }
+    None => {}
+  }
   mut s : Option(ptr(mut Stmt)) = head
   loop {
     match s {

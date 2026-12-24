@@ -3573,12 +3573,33 @@ bind_comptime_shadow := fn(in out cts : SVec, s : usize, n : usize) {
   svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = 0, snl = 0, ek = 254, estride = 0, eek = 0, is_ref = false))
 }
 
-## #2246 — record a value loop's collected body: its first statement `head`, the run `[lo, hi)` of its slot
+## #2246 — what a slot-run record in the comptime table (`ek`) is of: a value loop's body, or a block nested in
+## one that has a run of its own; `MARK` is such a block not collected yet, `SPENT` no run any more.
+SLOT_RUN_LOOP : u8 = 253
+SLOT_RUN_BLOCK : u8 = 249
+SLOT_RUN_MARK : u8 = 250
+SLOT_RUN_SPENT : u8 = 252
+## #2246 — record a collected statement list as `kind`: its first statement `head`, the run `[lo, hi)` of its slot
 ## entries, and `bad`, the offset of a local there that would share a slot with an outer one (0: none).
-bind_value_loop := fn(in out cts : SVec, head : ptr(mut Stmt), lo : usize, hi : usize, bad : usize) {
+bind_slot_run := fn(in out cts : SVec, head : ptr(mut Stmt), lo : usize, hi : usize, bad : usize, kind : u8) {
   if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
-  ## unchecked-ok: the statement's address is the loop's identity; a `SlotEntry` word holds no pointer
-  svec_push(cts, SlotEntry(ns = unchecked bitcast(usize, head), nl = 0, off = bad, sns = lo, snl = hi, ek = 253, estride = 0, eek = 0, is_ref = false))
+  ## unchecked-ok: the statement's address is the list's identity; a `SlotEntry` word holds no pointer
+  svec_push(cts, SlotEntry(ns = unchecked bitcast(usize, head), nl = 0, off = bad, sns = lo, snl = hi, ek = kind, estride = 0, eek = 0, is_ref = false))
+}
+## The record of kind `kind` for the statement list that starts at `head`, or -1.
+slot_run_of := fn(cts : ptr(SVec), head : ptr(mut Stmt), kind : u8) -> i64 {
+  ## unchecked-ok: the address `bind_slot_run` recorded, compared and never read through
+  at := unchecked bitcast(usize, head)
+  for i in 0..ctslots_len(cts) {
+    e := deref(svec_at(SlotEntry, cts, i))
+    if e.ek == kind and e.ns == at { return i64(i) }
+  }
+  0 - 1
+}
+slot_run_become := fn(cts : ptr(SVec), i : usize, kind : u8) {
+  mut e := deref(slot_at(cts, i))
+  e.ek = kind
+  slot_put(cts, i, e)
 }
 ## #2193 — the consumer of `e` stores its one word into a place, or compares it, and never reads it by
 ## address: a value loop delivered there may leave a one-word struct or enum. Its record says so (`is_ref`).
@@ -3588,11 +3609,11 @@ take_loop_word := fn(cts : ptr(SVec), e : ptr(Expr)) {
     Expr::Loop(b) => {
       match b {
         Some(bq) => {
-          ## unchecked-ok: the address `bind_value_loop` recorded, compared and never read through
+          ## unchecked-ok: the address `bind_slot_run` recorded, compared and never read through
           at := unchecked bitcast(usize, bq)
           for i in 0..ctslots_len(cts) {
             mut r := deref(slot_at(cts, i))
-            if r.ek == 253 and r.ns == at { r.is_ref = true ; slot_put(cts, i, r) }
+            if r.ek == SLOT_RUN_LOOP and r.ns == at { r.is_ref = true ; slot_put(cts, i, r) }
           }
         }
         None => {}
@@ -3650,7 +3671,7 @@ gives_loop := fn(e : ptr(Expr)) -> bool {
 rebase_value_loops := fn(cts : ptr(SVec), from : usize, ls : ptr(SVec), seeds : usize, base : usize) {
   for i in from..ctslots_len(cts) {
     mut e := deref(slot_at(cts, i))
-    if e.ek == 253 {
+    if e.ek == SLOT_RUN_LOOP or e.ek == SLOT_RUN_BLOCK {
       e.sns = base + named_slots(ls, seeds, e.sns)
       e.snl = base + named_slots(ls, seeds, e.snl)
       slot_put(cts, i, e)
@@ -3667,7 +3688,7 @@ forget_value_loops := fn(cts : ptr(SVec), from : usize) {
   mut i := from
   while i < ctslots_len(cts) {
     mut e := deref(slot_at(cts, i))
-    if e.ek == 253 { e.ek = 252 ; slot_put(cts, i, e) }
+    if e.ek == SLOT_RUN_LOOP or e.ek == SLOT_RUN_BLOCK { e.ek = SLOT_RUN_SPENT ; slot_put(cts, i, e) }
     i += 1
   }
 }
@@ -6374,15 +6395,15 @@ break_value_is_place := fn(e : ptr(Expr)) -> bool {
       | Expr::Loop => { false }
   }
 }
-## The entry `bind_value_loop` left for this value loop's body, or `None` when it was not collected.
+## The entry `bind_slot_run` left for this value loop's body, or `None` when it was not collected.
 value_loop_entry := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx)) -> Option(u64) {
   match body {
     Some(bq) => {
       mut i : usize = 0
       while i < ctslots_len(cx.ctslots) {
         en := deref(svec_at(SlotEntry, cx.ctslots, i))
-        ## unchecked-ok: the address `bind_value_loop` recorded, compared and never read through
-        if en.ek == 253 and en.ns == unchecked bitcast(usize, bq) { return Option(u64).Some(u64(i)) }
+        ## unchecked-ok: the address `bind_slot_run` recorded, compared and never read through
+        if en.ek == SLOT_RUN_LOOP and en.ns == unchecked bitcast(usize, bq) { return Option(u64).Some(u64(i)) }
         i += 1
       }
     }
@@ -6447,31 +6468,33 @@ refuse_value_loop_local := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx)) {
   }
   if at == 0 { return }
   lower_show_src_line(cx.src, at)
-  panic("selfhost: the local on the source line above is declared in the body of a loop used as a value, in an inlined function, where it has no frame slot yet (#2246, Control Flow §6); declare it outside the loop")
+  panic("selfhost: the local on the source line above is declared in the body of a loop used as a value, in an inlined function, where it has no frame slot yet (#2330, Control Flow §6); declare it outside the loop")
 }
 ## The statements of a value loop's body, over that body's own slots (#2246).
 emit_value_loop_body := fn(body : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
   le : Option(u64) = value_loop_entry(body, cx)
   match le {
-    Some(li) => {
-      en := deref(svec_at(SlotEntry, cx.ctslots, usize(li)))
-      if en.off != 0 {
-        lower_show_src_line(cx.src, en.off)
-        panic("selfhost: the local on the source line above, in the body of a loop used as a value, has the name of an outer local that body also uses, or takes its type from the payload of the `match` arm the loop is in, and this backend has no frame slot of its own for it yet (#2246, Control Flow §6); rename it, or annotate it")
-      }
-      outer := cx.slots
-      mut own := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
-      svec_new(own, cx.mar, svec_len(outer) + 8)
-      value_loop_slots(ptr(own), outer, cx.src, en.sns, en.snl)
-      cx.slots = ptr(own)
-      emit_stmts(body, sb, cx, nl)
-      cx.slots = outer
-    }
+    Some(li) => { emit_own_run(usize(li), body, sb, cx, nl) }
     None => {
       refuse_value_loop_local(body, cx)
       emit_stmts(body, sb, cx, nl)
     }
   }
+}
+## The statement list `body` over the slots of its run, the record `ri` of the comptime table.
+emit_own_run := fn(ri : usize, body : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
+  en := deref(svec_at(SlotEntry, cx.ctslots, ri))
+  if en.off != 0 {
+    lower_show_src_line(cx.src, en.off)
+    panic("selfhost: the local on the source line above, in the body of a loop used as a value, has the name of an outer local that body also uses, or takes its type from the payload of the `match` arm the loop is in, and this backend has no frame slot of its own for it yet (#2330, Control Flow §6); rename it, or annotate it")
+  }
+  outer := cx.slots
+  mut own := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
+  svec_new(own, cx.mar, svec_len(outer) + 8)
+  value_loop_slots(ptr(own), outer, cx.src, en.sns, en.snl)
+  cx.slots = ptr(own)
+  emit_stmts(body, sb, cx, nl)
+  cx.slots = outer
 }
 ## True IFF `e` is a call to a GENERIC fn whose result the routing cannot type here (#1397 types the
 ## `-> T` shape), so a comparison of it against a multi-word aggregate is refused rather than compared
@@ -29815,6 +29838,19 @@ emit_st_comp_for := fn(cst : ptr(mut Stmt), cvs : usize, cvl : usize, cisvar : u
 
 
 emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
+  ## #2246 — a block with slots of its own is emitted over them; its record is set aside meanwhile.
+  match head {
+    Some(hq) => {
+      ri := slot_run_of(cx.ctslots, hq, SLOT_RUN_BLOCK)
+      if ri >= 0 {
+        slot_run_become(cx.ctslots, usize(ri), SLOT_RUN_SPENT)
+        emit_own_run(usize(ri), head, sb, cx, nl)
+        slot_run_become(cx.ctslots, usize(ri), SLOT_RUN_BLOCK)
+        return
+      }
+    }
+    None => {}
+  }
   a := arena_of(cx)
   ## DEFER (§9.3): only if this block carries a `defer` marker do we track exit-ordering (gate: defer-free
   ## code — all of `src/`+`lib/` — pays nothing beyond this cheap prescan). `defer_exit_seen` becomes true
