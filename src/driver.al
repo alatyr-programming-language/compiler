@@ -4005,6 +4005,7 @@ d_publish_lib_modules := fn(pv : rt::Vec, mod_start : rt::Vec, mod_len : rt::Vec
   ## own `src/alloc__vec.al` is `alloc__vec` too, Modules §6.6).
   amb := d_module_spans(pv, mod_start, mod_len, tar, true)
   kst := lower::set_stdlib_modules(amb.base, amb.n)
+  lower_layout::set_module_origins(amb.base, amb.n, lib.base, lib.n)
 }
 
 ## A `(mod_start, mod_len)` word-pair table in `tar`: `base` and its word count `n`.
@@ -6163,7 +6164,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## are sound). PASS 1 runs with a NULL table (→ the parser's old always-fire behavior; enum DECLS
   ## parse fine regardless, and only enum-ctor USES are affected, which don't change collection).
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
   mut nstr := 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
@@ -6193,7 +6194,9 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   d_collect_enum_table(decls, base, ev)
   collect_struct_table(decls, base, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
+  mut pbv := rt::Vec(data = rt::bump(tar, rt::vec_len(decls) * 24 + 8), len = 0, cap = rt::vec_len(decls) * 3)
+  lower_layout::collect_program_bitcast(ptr(decls), base, pbv)   ## #1718
+  parser::set_prog_bitcast(ptr(pbv))
   mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
@@ -7514,10 +7517,14 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
+  ## #2285 — where each module's file is, for the calls spelled like an intrinsic
+  tmods := d_module_spans(pv, mod_start, mod_len, tar, false)
+  amods := d_module_spans(pv, mod_start, mod_len, tar, true)
+  lower_layout::set_module_origins(amods.base, amods.n, tmods.base, tmods.n)
   dcap := strbuf::buf_len(bld) + 16
   mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
   mut nstr := 0
   ## --- PASS 1: parse with a NULL enum table to discover enum-type names (results discarded) ---
@@ -7546,7 +7553,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   d_collect_enum_table(decls, base, ev)
   collect_struct_table(decls, base, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
+  mut pbv := rt::Vec(data = rt::bump(tar, rt::vec_len(decls) * 24 + 8), len = 0, cap = rt::vec_len(decls) * 3)
+  lower_layout::collect_program_bitcast(ptr(decls), base, pbv)   ## #1718
+  parser::set_prog_bitcast(ptr(pbv))
   mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
@@ -8315,7 +8324,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## `check_files` must publish it before PASS 2; otherwise `check` accepts unknown named fields and
   ## disagrees with build, which already rejects them in its equivalent two-pass path.
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
   mut nstr := 0
   mut perr := false
@@ -8393,7 +8402,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   d_collect_enum_table(decls, base, ev)
   collect_struct_table(decls, base, sv)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
+  mut pbv := rt::Vec(data = rt::bump(tar, rt::vec_len(decls) * 24 + 8), len = 0, cap = rt::vec_len(decls) * 3)
+  lower_layout::collect_program_bitcast(ptr(decls), base, pbv)   ## #1718
+  parser::set_prog_bitcast(ptr(pbv))
   mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
@@ -8767,7 +8778,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   ## Keep the single-file check entry in sync with check_files: struct construction is parsed by name
   ## only when PASS 2 has the declaration-order table from PASS 1.
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
   ## PASS 1 (null enum table) — discover the enum-type names. The same two-pass shape `check_files`
   ## and `compile_files` run, and for the same reason: with a NULL table every `recv.method(args)`
@@ -8788,7 +8799,9 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       d_collect_enum_table(decls, base, ev)
       collect_struct_table(decls, base, sv)
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-      parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
+      mut pbv := rt::Vec(data = rt::bump(tar, rt::vec_len(decls) * 24 + 8), len = 0, cap = rt::vec_len(decls) * 3)
+      lower_layout::collect_program_bitcast(ptr(decls), base, pbv)   ## #1718
+      parser::set_prog_bitcast(ptr(pbv))
       mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
       collect_alias_table(decls, av)
       parser::set_alias_tbl(ptr(av))

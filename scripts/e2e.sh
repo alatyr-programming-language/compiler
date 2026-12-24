@@ -7039,7 +7039,7 @@ pub sum := fn(x : f64, y : f64) -> f64 { x + y }
 pub join := fn(x : u8, y : u8) -> u8 { x + y }
 AL
   cat > "$d/plain/src/main.al" <<'AL'
-## The root: aliases with the names of built-ins, called with arguments the declared functions take.
+## Module `main`: aliases with the names of built-ins, called with arguments the declared functions take.
 shl := m::add
 rotr := m::add
 size := m::scale
@@ -7060,7 +7060,7 @@ main := fn() -> u64 {
 AL
   cat > "$d/views/package.al" <<'AL'
 ## Issue #2285 / Declarations §6.1 (FN-15), Modules §4.1 (MOD-4) — the aliases of issue2285_alias_over_intrinsic
-## over functions that take a `str`, declared in a module that is not the root. The built-ins of
+## over functions that take a `str`, declared in module `sub`. The built-ins of
 ## these names answer something else: `str_eq` is true for equal texts, `byte_at` gives 97 and `forget` nothing.
 app := Package(
   version = "0.1.0",
@@ -7085,7 +7085,7 @@ pub at := fn(s : str, i : u64) -> u64 { s.len + i }
 pub keep := fn(x : u64) -> u64 { x + 1 }
 AL
   cat > "$d/views/src/main.al" <<'AL'
-## The root.
+## The entry module.
 main := fn() -> u64 { sub::here() }
 AL
   cat > "$d/views/src/sub.al" <<'AL'
@@ -7099,7 +7099,53 @@ pub here := fn() -> u64 {
   byte_at("abc", 37) + forget(1)
 }
 AL
-  for n in plain views; do
+  ## #2285: the other ways to spell such an alias, and what an alias of the root does not reach. `_aob_pkg` writes
+  ## package <name> with module `m` (functions), `m::i` (a nested one), <main> and <extra lines of package.al>.
+  _aob_pkg() { # name, extra package.al lines, src/m.al tail, src/main.al, src/a.al
+    mkdir -p "$d/$1/src/m"
+    { grep -v '^##' "$d/plain/package.al"; printf '%s\n' "$2"; } > "$d/$1/package.al"
+    { cat "$d/plain/src/m.al"; printf '%s\n' "$3"; } > "$d/$1/src/m.al"
+    printf '%s\n' 'pub f := fn(x : u64, y : u64) -> u64 { x + y }' 'pub shl := fn(x : u64, y : u64) -> u64 { x + y }' \
+      'pub rotl := fn(x : u64, y : u64) -> u64 { x + y }' 'pub own := fn() -> u64 { rotl(40, 2) }' > "$d/$1/src/m/i.al"
+    printf '%s\n' "$4" > "$d/$1/src/main.al"
+    [ -z "${5:-}" ] || printf '%s\n' "$5" > "$d/$1/src/a.al"
+  }
+  ## a nested module path, under another name and under the function's own; a path written inside the parent
+  ## module; a function declared in the nested module and called there
+  _aob_pkg nested "" 'rotr := i::f
+pub inner := fn() -> u64 { rotr(40, 2) }' 'shr := m::i::f
+shl := m::i::shl
+main := fn() -> u64 {
+  if shr(40, 2) != 42 { return 1 }
+  if shl(40, 2) != 42 { return 2 }
+  if m::inner() != 42 { return 3 }
+  m::i::own()
+}'
+  ## `bitcast := m::add` is module `a`'s own: `main` keeps the prelude's
+  _aob_pkg scoped "" "" 'conv := fn(T : type, x : T) -> u64 { unchecked bitcast(T, x) }
+main := fn() -> u64 {
+  v : u64 = 2
+  a::k() + conv(u64, v)
+}' 'bitcast := m::add
+pub k := fn() -> u64 { bitcast(38, 2) }'
+  ## the root module (`package.al`) names its aliases for the package's modules, not for the library's
+  ## text: `alloc::vec` keeps the prelude's `size` and `align`. A call through such an alias is not linked yet,
+  ## under any name, so the program makes none.
+  _aob_pkg root 'shl := m::add
+align := m::weigh
+size := m::scale' "" 'main := fn() -> u64 {
+  a::one() + 2
+}' 'sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+pub one := fn() -> u64 {
+  neg1 : isize = 0 - 1
+  r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, neg1), 0)
+  bp := unchecked bitcast(ptr(mut bits8), bitcast(usize, r))
+  mut ar := arena_over(bp, 65536)
+  mut v := alloc::vec::new(u64, ptr(ar))
+  alloc::vec::push(u64, v, 40).expect("push")
+  alloc::vec::at(u64, ptr(v), 0)
+}'
+  for n in plain views nested scoped root; do
     if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
       echo "FAIL alias_over_builtin: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
     fi
@@ -7107,22 +7153,34 @@ AL
     if _e2e_runtime_failure "alias_over_builtin $n" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n(x86_64) got $got want 42"; bad=1; }
   done
-  ## `views` traps on the twins: they have no `str` literal argument (#1184)
+  ## an alias of a re-export (Modules §4.3) is not linked under any name yet; it must not run the built-in
+  _aob_pkg reexport "" 'pub g := add' 'shl := m::g
+main := fn() -> u64 { shl(40, 2) }'
+  if "$CC" -o "$d/reexport.out" "$d/reexport/package.al" >/dev/null 2>&1; then
+    _e2e_exec "$d/reexport.out" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: reexport(x86_64) built and got $got, due 42 or a failed build"; bad=1; }
+  fi
+  ## `views` traps on the twins: they have no `str` literal argument (#1184). `root` is not here: the twins do not
+  ## compile the declarations of `package.al` at all (#2346). Nor is `scoped`: its generic `conv` traps there alone.
   _aob_gas() { # verb, tool prefix, qemu
     command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
-    "$CC" "$1" "$d/plain/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
-      "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL alias_over_builtin: plain($1) emit/as/ld"; bad=1; return 0; }
-    _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
-    [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: plain($1) got $got want 42"; bad=1; }
+    for n in plain nested; do
+      "$CC" "$1" "$d/$n/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
+        "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL alias_over_builtin: $n($1) emit/as/ld"; bad=1; continue; }
+      _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
+      [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n($1) got $got want 42"; bad=1; }
+    done
   }
   _aob_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
   _aob_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
-  unset -f _aob_gas
+  unset -f _aob_gas _aob_pkg
   if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
-    if "$CC" wat "$d/plain/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
-      _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
-      [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: plain(wat) got $got want 42"; bad=1; }
-    else echo "FAIL alias_over_builtin: plain(wat) emit/wat2wasm"; bad=1; fi
+    for n in plain nested; do
+      if "$CC" wat "$d/$n/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
+        _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
+        [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n(wat) got $got want 42"; bad=1; }
+      else echo "FAIL alias_over_builtin: $n(wat) emit/wat2wasm"; bad=1; fi
+    done
   fi
   if [ "$bad" = 0 ]; then echo "ok   alias_over_builtin: aliases of functions win over the built-ins of their names"; else fail=1; fi
 }
