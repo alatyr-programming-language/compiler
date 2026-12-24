@@ -766,13 +766,16 @@ green. It is full-gate only; an inert-prose candidate uses the manual merge, ind
 classification, docs-only gate, snapshot comparison, and leased push in this procedure.
 
 **Provenance (PHASE 1b).** land.sh refuses to build on a `main` whose tip did not come through a pull
-request. It asks GitHub for the tip's PR. It also accepts a short tail of the commits this procedure
+request. It asks GitHub for the tip's PR: the tip merges that PR's head, or, for a PR merged by
+fast-forward, GitHub records the tip itself as its merge commit (#2017). It also accepts a short tail of the commits this procedure
 appends after a PR merge: a one-file oracle commit, an `xbackend_diff.baseline` commit, and a reseed
 (`seed/alatyr` plus its companions). A PR merge that carries a `Baselines-follow:` section (#2074, §4)
 must move the baselines by exactly the gate lines it quotes (`follow_merge_ok`), or the walk refuses
 it. Anything else is a direct push that no gate saw. Find out what
 it is. If it is acceptable, acknowledge it for one run with `ALATYR_LAND_ACCEPT_BASE=<that sha>
 scripts/land.sh <pr>`, and say so in the landing report. A GitHub API failure is a refusal, not a pass.
+Such a main stops the queue too: it comments once on the PR it was screening, and every pass opens with
+`*** ALERT (#1510)` in `queue.log` until main moves.
 
 If any reseed or oracle commit was added after the initial merge, refresh the object to publish only
 after the final green gate:

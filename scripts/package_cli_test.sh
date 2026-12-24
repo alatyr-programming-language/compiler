@@ -3249,6 +3249,9 @@ run_pkg_exit issue1753_method_recv_scoped issue1753-method-recv-scoped 42
 # module: `pick(mk())` is judged against the root's own `pick(u64)` and refused. #1755's first head
 # (e43bebee) counted `zed::pick` into an overload set, skipped the check and answered 206.
 run_pkg_check_build_located issue1746_bare_call_foreign_module_reject 4 main "type mismatch"
+# Issue #1657 control, Modules §4.1 — a type projected, or named through a `pub T := a::T` alias, is one
+# argument of a generic instance, beside an unrelated `other::T`: the one error is the real one after it.
+run_pkg_check_build_located issue1657_after_reexported_argument_reject 4 main "type mismatch"
 # #1915 review / #1920 — a bare call through `f := other::h`, a binding that renames a GENERIC function
 # and shadows the ancestor's own `f`, is refused at the call by `check` and `build` alike. #1915's head
 # cbc4e1a5 accepted it in `check` and the build failed at the linker (undefined `other__h`, rc 14).

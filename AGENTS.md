@@ -80,9 +80,9 @@ typed form is possible; if the typed form fails, file the defect and name it in 
 
 - The unit: triage → write-up → one worker target → PR → local merge and authoritative gate → push the
   exact gated object. One unit is one PR; no merge button; an approval is not a landing.
-- One line-initial relation marker per PR: `Closes #N` when it completes the issue, `Refs #N` for a
-  bounded slice, which records its residual scope. A PR stays within its issue's scope, and a selected
-  issue needs a complete write-up first (the lane's preflight writes a missing one).
+- One line-initial relation marker per PR: `Closes #N` when it completes the issue, `Refs #N` for a slice
+  that records its residual scope; title and commits close no other issue (#1750). A PR stays in its
+  issue's scope; a selected issue first needs a complete write-up (the lane's preflight writes it).
 - Independent PRs may be gated **once** as one object, licensed by `0 CHANGED` on the joined corpus
   against per-PR predictions made in advance and re-derived on the merged object. Screen first: no
   oracle in any candidate, pairwise `git merge-tree`, and only additive, non-overlapping conflicts
