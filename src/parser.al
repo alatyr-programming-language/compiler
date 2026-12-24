@@ -1251,9 +1251,33 @@ LitArm := struct {
 }
 lanode := fn(a : ptr(mut rt::Arena), val : LitArm) -> ptr(mut LitArm) {
   idx := node_alloc(deref(a), 80)
-  p := node_ptr(LitArm, deref(a), idx)
+  ## `node_ptr` does this, but it is generic, and the shared IR cannot build its instance yet.
+  ## unchecked-ok: the arena's typed-node seam: an offset from its base read as the node allocated there
+  p : ptr(mut LitArm) = unchecked bitcast(ptr(mut LitArm), bitcast(usize, deref(a).base) + idx)
   deref(p) = val
   p
+}
+## Link `nx` after `h`. The node is stored whole, as `set_arm_next` stores an `Arm`.
+set_lit_next := fn(h : ptr(mut LitArm), nx : ptr(mut LitArm)) {
+  o := deref(h)
+  deref(h) = LitArm(arm = o.arm, pat = o.pat, body = o.body, end = o.end, alt = o.alt, lits = o.lits, next = Option.Some(nx))
+}
+## Record the body `[body, end)` of an alternative, once it is read, and whether others share it.
+set_lit_body := fn(h : ptr(mut LitArm), body : usize, end : usize, alt : bool) {
+  o := deref(h)
+  deref(h) = LitArm(arm = o.arm, pat = o.pat, body = body, end = end, alt = alt, lits = o.lits, next = o.next)
+}
+## Link a binding of the rewritten arm, stored whole too.
+set_bind_next := fn(h : ptr(mut Bind), nx : ptr(mut Bind)) {
+  o := deref(h)
+  deref(h) = Bind(ns = o.ns, nl = o.nl, next = Option.Some(nx))
+}
+## Is the text of `[s, s+n)` the word `w`?
+span_text_is := fn(src : ptr(u8), s : usize, n : usize, w : str) -> bool { str_at((src + s), n) == w }
+## Do the spans `[s, s+n)` and `[s2, s2+n2)` spell one name?
+span_same := fn(src : ptr(u8), s : usize, n : usize, s2 : usize, n2 : usize) -> bool {
+  if n != n2 { return false }
+  str_at((src + s), n) == str_at((src + s2), n2)
 }
 ## An arm body in either position: an expression, or a statement list.
 LitBody := struct { e : ptr(Expr), s : Option(ptr(mut Stmt)) }
@@ -1265,10 +1289,9 @@ LitVar := struct { vs : usize, vl : usize, names : Option(ptr(mut Bind)), total 
 PayLit := enum { PlName, PlTrue, PlFalse, PlOther }
 ## What the payload argument written at `[s, s+n)` is: a name (or `_`), `true`, `false`, another literal.
 pay_lit_of := fn(pc : PC, s : usize, n : usize) -> PayLit {
-  t := str_at((pc.src + s), n)
-  if str_eq(t, "true") { return PayLit.PlTrue }
-  if str_eq(t, "false") { return PayLit.PlFalse }
-  c := bytes(t)[0]
+  if span_text_is(pc.src, s, n, "true") { return PayLit.PlTrue }
+  if span_text_is(pc.src, s, n, "false") { return PayLit.PlFalse }
+  c := bytes(str_at((pc.src + s), 1))[0]
   ## a digit, `-`, `'` or `"` opens a literal; a name opens with none of them (Grammar §2.2, §2.4)
   if (c >= 48 and c <= 57) or c == 45 or c == 39 or c == 34 { return PayLit.PlOther }
   PayLit.PlName
@@ -1339,7 +1362,7 @@ toks_name := fn(pc : PC, from : usize, to : usize, ns : usize, nl : usize) -> bo
     t := tok_at(pc, i)
     ## kind-literal-ok: a name token not after `.` (22) or `::` (7); lexer integers (#1910)
     if t.kind == 1 and tok_at(pc, i - 1).kind != 22 and tok_at(pc, i - 1).kind != 7 {
-      if str_eq(str_at((pc.src + t.start), t.len), str_at((pc.src + ns), nl)) { return true }
+      if span_same(pc.src, t.start, t.len, ns, nl) { return true }
     }
     i += 1
   }
@@ -1352,7 +1375,7 @@ toks_lambda := fn(pc : PC, from : usize, to : usize) -> bool {
   while i < to {
     t := tok_at(pc, i)
     ## kind-literal-ok: 2 is a keyword token; lexer integers (#1910)
-    if t.kind == 2 and str_eq(str_at((pc.src + t.start), t.len), "fn") { return true }
+    if t.kind == 2 and span_text_is(pc.src, t.start, t.len, "fn") { return true }
     i += 1
   }
   false
@@ -1360,7 +1383,7 @@ toks_lambda := fn(pc : PC, from : usize, to : usize) -> bool {
 
 ## Does alternative `am` name the variant spelled `[vs, vs+vl)`?
 lit_same_variant := fn(pc : PC, am : Arm, vs : usize, vl : usize) -> bool {
-  am.vl != 0 and str_eq(str_at((pc.src + am.vs), am.vl), str_at((pc.src + vs), vl))
+  am.vl != 0 and span_same(pc.src, am.vs, am.vl, vs, vl)
 }
 ## The first alternative from `r` on that a value of the variant can take: one naming it, or a `_`.
 lit_next := fn(pc : PC, r : Option(ptr(mut LitArm)), vs : usize, vl : usize) -> Option(ptr(mut LitArm)) {
@@ -1368,9 +1391,10 @@ lit_next := fn(pc : PC, r : Option(ptr(mut LitArm)), vs : usize, vl : usize) -> 
   loop {
     match c {
       Some(q) => {
-        am := deref(arm_p(deref(q).arm))
+        la := deref(q)
+        am := deref(arm_p(la.arm))
         if am.vl == 0 or lit_same_variant(pc, am, vs, vl) { return c }
-        c = deref(q).next
+        c = la.next
       }
       None => { break }
     }
@@ -1430,6 +1454,19 @@ lit_total := fn(pc : PC, head : Option(ptr(mut LitArm)), vs : usize, vl : usize,
   false
 }
 
+## A name for payload component `k` that no arm binds, `__pay<vs>_<k>`: written into the arena, its span
+## rebased onto `src` as `synth_ident_span` does.
+pay_name := fn(a : ptr(mut rt::Arena), src : ptr(u8), vs : usize, k : usize) -> ptr(mut Bind) {
+  mut sb := rt::strbuf(deref(a), 64)
+  z1 := rt::push_str(sb, "__pay")
+  z2 := rt::push_int(sb, i64(vs))
+  z3 := rt::push_str(sb, "_")
+  z4 := rt::push_int(sb, i64(k))
+  ## unchecked-ok: the rebase seam of a synthesized name, as `synth_ident_span`
+  ss := unchecked (bitcast(usize, rt::strbuf_base(sb)) - bitcast(usize, src))
+  bnode(a, Bind(ns = ss, nl = rt::buf_len(sb), next = Option.None))
+}
+
 ## The one name payload component `k` of the variant is bound to in the rewritten arm.
 lit_bind := fn(in out pc : PC, head : Option(ptr(mut LitArm)), vs : usize, vl : usize, k : usize, sofar : Option(ptr(mut Bind))) -> ptr(mut Bind) {
   mut ns : usize = 0
@@ -1440,15 +1477,16 @@ lit_bind := fn(in out pc : PC, head : Option(ptr(mut LitArm)), vs : usize, vl : 
   loop {
     match r {
       Some(q) => {
-        am := deref(arm_p(deref(q).arm))
+        la := deref(q)
+        am := deref(arm_p(la.arm))
         match lit_arg(am, k) {
           Some(b) => {
             bs := ast::bnd_ns(b)
             bl := ast::bnd_nl(b)
             if pay_is_lit(pay_lit_of(pc, bs, bl)) { tested = true }
-            else if str_eq(str_at((pc.src + bs), bl), "_") { ws = bs }
+            else if span_text_is(pc.src, bs, bl, "_") { ws = bs }
             else {
-              if nl != 0 and not str_eq(str_at((pc.src + bs), bl), str_at((pc.src + ns), nl)) {
+              if nl != 0 and not span_same(pc.src, bs, bl, ns, nl) {
                 zd := reject_at(pc, "selfhost: beside a LITERAL sub-pattern, the arms of one variant must bind a payload component under one name (compiler limitation, #2051); rename this binding", bs)
               }
               ns = bs
@@ -1457,21 +1495,14 @@ lit_bind := fn(in out pc : PC, head : Option(ptr(mut LitArm)), vs : usize, vl : 
           }
           None => {}
         }
-        r = lit_next(pc, deref(q).next, vs, vl)
+        r = lit_next(pc, la.next, vs, vl)
       }
       None => { break }
     }
   }
   if nl == 0 {
     if not tested { return bnode(pc.arena, Bind(ns = ws, nl = 1, next = Option.None)) }
-    mut sb := rt::strbuf(deref(pc.arena), 64)
-    z1 := rt::push_str(sb, "__pay")
-    z2 := rt::push_int(sb, i64(vs))
-    z3 := rt::push_str(sb, "_")
-    z4 := rt::push_int(sb, i64(k))
-    ## unchecked-ok: the rebase seam of a synthesized name, as `synth_ident_span`
-    ss := unchecked (bitcast(usize, rt::strbuf_base(sb)) - bitcast(usize, pc.src))
-    return bnode(pc.arena, Bind(ns = ss, nl = rt::buf_len(sb), next = Option.None))
+    return pay_name(pc.arena, pc.src, vs, k)
   }
   ## The name is now in scope in every arm of the chain: an arm that does not bind it must not read an
   ## outer binding of the same name, and no other component may carry it.
@@ -1479,7 +1510,7 @@ lit_bind := fn(in out pc : PC, head : Option(ptr(mut LitArm)), vs : usize, vl : 
   loop {
     match o {
       Some(oq) => {
-        if str_eq(str_at((pc.src + ast::bnd_ns(oq)), ast::bnd_nl(oq)), str_at((pc.src + ns), nl)) {
+        if span_same(pc.src, ast::bnd_ns(oq), ast::bnd_nl(oq), ns, nl) {
           zo := reject_at(pc, "selfhost: beside a LITERAL sub-pattern, the arms of one variant must bind a payload component under one name (compiler limitation, #2051); this name binds two components", ns)
         }
         o = ast::bnd_next(oq)
@@ -1495,7 +1526,7 @@ lit_bind := fn(in out pc : PC, head : Option(ptr(mut LitArm)), vs : usize, vl : 
         am := deref(arm_p(la.arm))
         mut binds := false
         match lit_arg(am, k) {
-          Some(b) => { binds = str_eq(str_at((pc.src + ast::bnd_ns(b)), ast::bnd_nl(b)), str_at((pc.src + ns), nl)) }
+          Some(b) => { binds = span_same(pc.src, ast::bnd_ns(b), ast::bnd_nl(b), ns, nl) }
           None => {}
         }
         if not binds and toks_name(pc, la.body, la.end, ns, nl) {
@@ -1606,11 +1637,12 @@ lit_group := fn(in out pc : PC, head : Option(ptr(mut LitArm)), am : Arm, stmts 
   loop {
     match r {
       Some(q) => {
-        rm := deref(arm_p(deref(q).arm))
+        la := deref(q)
+        rm := deref(arm_p(la.arm))
         if rm.vl != 0 and bind_count(rm.binds_head) != n {
           za := reject_at(pc, "selfhost: the arms of one variant list different numbers of payload components (Type System §9.4)", rm.vs)
         }
-        r = lit_next(pc, deref(q).next, am.vs, am.vl)
+        r = lit_next(pc, la.next, am.vs, am.vl)
       }
       None => { break }
     }
@@ -1620,7 +1652,7 @@ lit_group := fn(in out pc : PC, head : Option(ptr(mut LitArm)), am : Arm, stmts 
   mut k : usize = 0
   while k < n {
     b := lit_bind(pc, head, am.vs, am.vl, k, nh)
-    match nt { Some(t) => { deref(t).next = Option.Some(b) }; None => { nh = Option.Some(b) } }
+    match nt { Some(t) => { set_bind_next(t, b) }; None => { nh = Option.Some(b) } }
     nt = Option.Some(b)
     k += 1
   }
@@ -1648,7 +1680,7 @@ lit_arms := fn(in out pc : PC, stmts : bool) -> Option(ptr(mut LitArm)) {
       if deref(arm_p(arm)).wild == 3 and P_PAYLIT != l0 {   ## kind-literal-ok: `Arm.wild` 3 is the comptime `T.(v)` pattern (ast.al)
         zv := reject_at(pc, "selfhost: a LITERAL sub-pattern under a comptime variant pattern `T.(v)` is not supported (compiler limitation, #2051)", tok_at(pc, pi).start)
       }
-      match tail { Some(t) => { deref(t).next = Option.Some(ln) }; None => { head = Option.Some(ln) } }
+      match tail { Some(t) => { set_lit_next(t, ln) }; None => { head = Option.Some(ln) } }
       tail = Option.Some(ln)
       if alts == 0 { first = Option.Some(ln) }
       alts += 1
@@ -1663,12 +1695,11 @@ lit_arms := fn(in out pc : PC, stmts : bool) -> Option(ptr(mut LitArm)) {
     loop {
       match g {
         Some(q) => {
-          deref(q).body = bi
-          deref(q).end = be
-          deref(q).alt = alts > 1
-          set_arm_body(pc.arena, deref(q).arm, bd.e, false)
-          set_arm_body_stmts(pc.arena, deref(q).arm, bd.s)
-          g = deref(q).next
+          la := deref(q)
+          set_lit_body(q, bi, be, alts > 1)
+          set_arm_body(pc.arena, la.arm, bd.e, false)
+          set_arm_body_stmts(pc.arena, la.arm, bd.s)
+          g = la.next
         }
         None => { break }
       }
@@ -1684,8 +1715,9 @@ lit_variant_tests := fn(pc : PC, head : Option(ptr(mut LitArm)), vs : usize, vl 
   loop {
     match r {
       Some(q) => {
-        if deref(q).lits != 0 { return true }
-        r = lit_next(pc, deref(q).next, vs, vl)
+        la := deref(q)
+        if la.lits != 0 { return true }
+        r = lit_next(pc, la.next, vs, vl)
       }
       None => { break }
     }
