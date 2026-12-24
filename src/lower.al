@@ -6658,7 +6658,11 @@ global_init_value := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> i
       if op == 19 { res = unchecked (lv / rv) }
       if op == 29 { res = unchecked (lv % rv) }
     }
-    Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+    ## #1960: `B(v)` of a brand is `v`'s word (Types §4.4); any other call has no static word here.
+    Expr::Call(cs, cl, n, ah) => {
+      match lower_layout::brand_ctor_value(decls, src, e) { Some(v) => { res = global_init_value(v, decls, src) }; None => {} }
+    }
+    Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
@@ -31110,7 +31114,7 @@ ra_env_init := fn(a : rt::Arena) {
 mut IRV_S : [usize; 64] = [0; 64]
 mut IRV_L : [usize; 64] = [0; 64]
 mut IRV_V : [usize; 64] = [0; 64]
-mut IRV_N := 0        ## recorded named vregs
+mut IRV_N : usize = 0        ## recorded named vregs
 mut IRV_NEXT : usize = 0    ## next fresh vreg id (named + temps)
 mut IRL_N : usize = 0      ## next fresh IR-internal label id (< 16)
 
@@ -31122,7 +31126,7 @@ mut IRC_CS : [usize; 32] = [0; 32]   ## callee-name span start
 mut IRC_CL : [usize; 32] = [0; 32]   ## callee-name span length
 mut IRC_MS : [usize; 32] = [0; 32]   ## enclosing module span start (caller's module)
 mut IRC_ML : [usize; 32] = [0; 32]   ## enclosing module span length
-mut IRC_N := 0                        ## recorded calls (< 32)
+mut IRC_N : usize = 0                ## recorded calls (< 32)
 ## An argument-lowering STACK: each `ir_lower_call` lowers its args to operands (nested calls resolve
 ## fully + pop before an outer call records its own args), then moves them into the SysV arg registers.
 ## A stack (not a flat per-call array) so a nested call `f(a, g(b), c)` never clobbers the outer call's
@@ -31139,7 +31143,7 @@ mut IRCA_TOP : usize = 0
 ## slot and PUSHES the scalar result), then `popq %rax` delivers it — exactly the call-return staging, so
 ## the following `mov <vreg>, %rax` copies it into the result vreg.
 mut IRBR_E : [usize; 16] = [0; 16]
-mut IRBR_N := 0
+mut IRBR_N : usize = 0
 
 ## COMMIT 6d — per-fn STATEMENT-BARRIER side-table. A STATEMENT the scalar-leaf IR does NOT model (this
 ## commit: an inline SCALAR array local's array-literal INIT `ys := [10,20,3,9]`) is emitted through the
@@ -31149,7 +31153,7 @@ mut IRBR_N := 0
 ## ArrayLit value expr's `ptr(Expr)` (a raw pointer can't fit an i64 operand) and the array's BASE slot.
 mut IRSB_E : [usize; 8] = [0; 8]   ## the ArrayLit value expr ptr
 mut IRSB_B : [i64; 8]   = [0; 8]   ## the array local's base slot (off)
-mut IRSB_N := 0
+mut IRSB_N : usize = 0
 
 ## Vec-LOCAL increment — per-fn GENERAL STATEMENT-BARRIER side-table. A Vec-build statement the scalar-leaf
 ## IR does NOT model (`v := alloc::vec::with_capacity(…)`, a `v.push(x)` ExprStmt, the `mmap`/`arena_over`
@@ -31160,7 +31164,7 @@ mut IRSB_N := 0
 ## STRICTLY gated: barriers are admitted ONLY in a fn that also has a register-allocated `for x in <Vec local>`
 ## (so NO fmt/display/print/general fn is ever admitted — see `is_scalar_leaf_shape`'s final Vec-shape gate).
 mut IRGSB_P : [Option(ptr(mut Stmt)); 16] = [Option.None; 16]   ## the barriered Stmt pointer
-mut IRGSB_N := 0
+mut IRGSB_N : usize = 0
 
 
 
@@ -31176,7 +31180,7 @@ mut IRGSB_N := 0
 ## emitted stores → sound vs the 64-inst cap).
 mut IRRD_S : [usize; 32] = [0; 32]
 mut IRRD_L : [usize; 32] = [0; 32]
-mut IRRD_N := 0
+mut IRRD_N : usize = 0
 mut IRRD_OK : bool = true
 
 ## The IR-emit driver: build the IR for `d`'s body, allocate, and render the whole fn (label, prologue,
@@ -31469,7 +31473,7 @@ mut IRSP_S : [usize; 8] = [0; 8]
 mut IRSP_L : [usize; 8] = [0; 8]
 mut IRSP_TS : [usize; 8] = [0; 8]
 mut IRSP_TL : [usize; 8] = [0; 8]
-mut IRSP_N := 0
+mut IRSP_N : usize = 0
 mut IRP_NBARR : usize = 0
 mut IRP_MARP : usize = 0
 
@@ -31482,7 +31486,7 @@ mut IRP_MARP : usize = 0
 mut IRSL_S : [usize; 4] = [0; 4]
 mut IRSL_L : [usize; 4] = [0; 4]
 mut IRSL_PIDX : [usize; 4] = [0; 4]
-mut IRSL_N := 0
+mut IRSL_N : usize = 0
 
 ## ARRAY-LOCAL (COMMIT 6d): an inline SCALAR array local (`ys : [<native-scalar>; N] = [<consts>]`) admitted
 ## for ITERATION via `for x in ys`. It is FRAME-RESIDENT: its array-literal init routes to the STATEMENT
@@ -31490,18 +31494,18 @@ mut IRSL_N := 0
 ## admitted as a bare Var (only the `for` iterable arm consumes it); `ys[i]` indexing / `.len()` stay text.
 mut IRARR_S : [usize; 4] = [0; 4]
 mut IRARR_L : [usize; 4] = [0; 4]
-mut IRARR_N := 0
+mut IRARR_N : usize = 0
 ## Vec-LOCAL: a `Vec(T)` LOCAL admitted for ITERATION via `for x in v`. It is FRAME-RESIDENT (built by the
 ## general text barriers); the vec-for lowering reads base = arena.base + idx and len from its frame words.
 mut IRVEC_S : [usize; 4] = [0; 4]
 mut IRVEC_L : [usize; 4] = [0; 4]
-mut IRVEC_N := 0
+mut IRVEC_N : usize = 0
 ## FRAME-LOCAL set: every general-barrier ASSIGN target (`r`/`ar`/`v` — the Vec-build chain). Such a local is
 ## frame-resident, so a MODELED expr must NOT read it as a vreg (it would read a stale frame slot). Vec locals
 ## live in IRVEC; both sets are checked by ir_check_expr's Var reject.
 mut IRFR_S : [usize; 8] = [0; 8]
 mut IRFR_L : [usize; 8] = [0; 8]
-mut IRFR_N := 0
+mut IRFR_N : usize = 0
 
 ## #794: save (`save`) or restore the five CALLEE-SAVED registers (rbx, r12..r15, in `ir_csreg_id`
 ## order) to or from the text frame's save slots `base .. base+4`. All return paths of a text fn reach
@@ -34164,6 +34168,17 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)
+}
+## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
+## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
+## defines the latter's trampoline under that same label and reads its parameters where any callee does
+## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
+## definition stays with `emit_syscall_fn`, so the selector never defines one.
+x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
+    return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  }
+  x86_plain_label(decls, src, d)
 }
 ## IR-40 (#1786): whether the instance of generic declaration `gi` at the written type arguments is
 ## one `emit_program` defines under `emit_generic_label`, so its label is reachable: mono's list holds

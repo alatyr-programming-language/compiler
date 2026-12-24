@@ -322,7 +322,8 @@ pub run := fn(in out a : Arena, path_cstr : usize, argv : usize, envp : usize) -
   ## exit), so this read never blocks: 8 bytes = the child could not be exec'd, EOF = it ran.
   nr := sys_read(0, rfd, eb, 8)
   cr := sys_close(3, rfd)
-  if nr == 8 { return Spawned(kind = 1, code = i64(deref(ep))) }
+  ## The word is the bit pattern of a NEGATIVE errno: `i64(…)` checks the value and traps on it.
+  if nr == 8 { return Spawned(kind = 1, code = bitcast(isize, deref(ep))) }
   if w < 0 { return Spawned(kind = 3, code = w) }
   return Spawned(kind = 0, code = i64(deref(sw)))
 }

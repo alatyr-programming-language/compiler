@@ -60,7 +60,7 @@ mut RA_O1K : [usize; 64] = [0; 64]
 mut RA_O1V : [i64; 64]   = [0; 64]
 mut RA_O2K : [usize; 64] = [0; 64]   ## third operand (the scaled-load INDEX); kind None(0) for every other op
 mut RA_O2V : [i64; 64]   = [0; 64]
-mut RA_N := 0
+mut RA_N : usize = 0
 
 ## Rewritten output stream (`RA_OUT_N` live entries) — every VReg replaced by a Phys or a spill temp
 ## (with reload/store inserted around a spilled operand). No VReg kind survives here (`ra_verify_no_vreg`).
@@ -75,9 +75,9 @@ mut RA_OUT_N : usize = 0
 
 ## ===== Allocator config (per run) ====================================================================
 mut RA_ALLOC  : [usize; 32] = [0; 32]   ## allocatable physical reg ids, in preference order
-mut RA_NALLOC := 0
+mut RA_NALLOC : usize = 0
 mut RA_CALLER : [usize; 32] = [0; 32]   ## caller-saved reg ids (clobbered by a `call`)
-mut RA_NCALLER := 0
+mut RA_NCALLER : usize = 0
 mut RA_ST0 := 10                        ## two reserved spill reload temps (default r10, r11)
 mut RA_ST1 := 11
 
@@ -105,12 +105,12 @@ mut SPILL  : [i64; 32] = [0; 32]          ## vreg -> spill slot index (-1 = not 
 mut RA_SPILL_SLOTS : usize = 0
 
 mut ORDER   : [usize; 32] = [0; 32]       ## vregs in linear-scan order (by interval start)
-mut ORDER_N := 0
+mut ORDER_N : usize = 0
 mut RA_BLK  : [usize; 16] = [0; 16]       ## scratch: physicals blocked for the current interval
 
 ## successors of the current instruction (backward-liveness CFG edges)
-mut RA_S0 := 0
-mut RA_S1 := 0
+mut RA_S0 : usize = 0
+mut RA_S1 : usize = 0
 mut RA_SC := 0
 
 ## ra_rw_operand OUT registers (a rewritten operand + its reload/store obligations)
@@ -220,7 +220,7 @@ ra_reset := fn() {
   RA_N = 0
   RA_OUT_N = 0
   RA_SPILL_SLOTS = 0
-  mut v := 0
+  mut v : usize = 0
   while v < 32 {
     ASSIGN[v] = -1
     SPILL[v] = -1
@@ -229,7 +229,7 @@ ra_reset := fn() {
     IV_LAST[v] = -1
     v = v + 1
   }
-  mut l := 0
+  mut l : usize = 0
   while l < 16 { LABELIDX[l] = -1; l = l + 1 }
 }
 
@@ -339,7 +339,7 @@ ra_note := fn(v : usize, at : usize) {
 ## where `ra_reset` already zeroed these). ASSIGN/SPILL are re-set by `ra_linscan` for present vregs; clearing
 ## them too keeps a renamed-away vreg from carrying a stale assignment into `ra_rewrite`.
 ra_intervals := fn(n : usize) {
-  mut rv := 0
+  mut rv : usize = 0
   while rv < 32 {
     IV_PRESENT[rv] = 0
     IV_FIRST[rv] = 0
@@ -382,7 +382,7 @@ ra_build_busy := fn(n : usize) {
     ## rax:rdx pin. The count was moved into %rcx by a preceding `mov %rcx, count` (a pre-colored write).
     if op == 19 or op == 20 or op == 21 { m = m | usize(1).shl(2) }
     if op == 6 {
-      mut c := 0
+      mut c : usize = 0
       while c < RA_NCALLER { m = m | usize(1).shl(RA_CALLER[c]); c = c + 1 }
     }
     ## BARRIER (op 14): the spliced text snippet may touch ANY register, so mark every physical BUSY over
@@ -412,12 +412,12 @@ ra_overlaps := fn(x : usize, y : usize) -> bool {
 ra_linscan := fn(n : usize) {
   ## Collect present vregs (ascending id) then selection-sort by interval start — deterministic order.
   ORDER_N = 0
-  mut v := 0
+  mut v : usize = 0
   while v < 32 {
     if IV_PRESENT[v] == 1 { ORDER[ORDER_N] = v; ORDER_N = ORDER_N + 1 }
     v = v + 1
   }
-  mut i := 0
+  mut i : usize = 0
   while i < ORDER_N {
     mut mn := i
     mut j := i + 1
@@ -431,21 +431,21 @@ ra_linscan := fn(n : usize) {
   ## Assign each interval a free allocatable physical (not busy anywhere in [first,last], not already held
   ## by an overlapping interval) or a fresh spill slot.
   RA_SPILL_SLOTS = 0
-  mut k := 0
+  mut k : usize = 0
   while k < ORDER_N {
     vv := ORDER[k]
-    mut r := 0
+    mut r : usize = 0
     while r < 16 { RA_BLK[r] = 0; r = r + 1 }
     ## pre-colored / clobber busy across the interval
     mut at := usize(IV_FIRST[vv])
     lastc := usize(IV_LAST[vv])
     while at <= lastc {
-      mut rr := 0
+      mut rr : usize = 0
       while rr < 16 { if ra_bit(BUSY[at], rr) == 1 { RA_BLK[rr] = 1 } ; rr = rr + 1 }
       at = at + 1
     }
     ## physicals held by already-assigned overlapping intervals
-    mut k2 := 0
+    mut k2 : usize = 0
     while k2 < k {
       jv := ORDER[k2]
       if ASSIGN[jv] >= 0 {
@@ -455,7 +455,7 @@ ra_linscan := fn(n : usize) {
     }
     ## pick the first free allocatable, else spill
     mut picked := -1
-    mut ai := 0
+    mut ai : usize = 0
     while ai < RA_NALLOC and picked < 0 {
       cand := RA_ALLOC[ai]
       if RA_BLK[cand] == 0 { picked = i64(cand) }
