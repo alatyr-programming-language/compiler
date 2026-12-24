@@ -3022,7 +3022,10 @@ resolve_ty := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec), nc
   while di < ncnt {
     d := deref(decl_get(decls, di))
     if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, bn.s, bn.n) {
-      tr := sema_span_rank(src, d.mod_start, d.mod_len, nmod)
+      mut tr := sema_span_rank(src, d.mod_start, d.mod_len, nmod)
+      ## the prelude's own type before an unrelated module's, unless the name is imported from there
+      if tr < 0 and lower_layout::type_prelude_answers(src, bn.s, d.mod_start, d.mod_len)
+         and nmod.found and not sema_binding_resolves(decls, src, bn.s, bn.n, nmod.s, nmod.n, 2, 3) { tr = 0 }
       if tr >= tbest {
         tbest = tr
         if d.kind == 2 { r = Ty(kind = TyKind.TyStruct, ns = d.name_start, nl = d.name_len) }
@@ -7279,8 +7282,8 @@ sema_call_fn_scan_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl :
 ## `all`, every fn of that name in any module. A module's scope holds its own declarations (§5), and a
 ## module nested in it sees them too (§3); a same-named fn of a sibling or child module is reached only
 ## by a path. So the call names the fns of the module the lower binds it in (`lower::callee_decl_ranked`):
-## the caller's own module (with the lower's last-segment lib leniency, `sema_mod_head_matches`), else the
-## nearest ancestor that declares the name. UFCS is the same call (`w.get()` is `get(w)`, MOD-3), keyed on
+## the caller's own module, else the nearest ancestor that declares the name, else the lower's last-segment
+## lib leniency (`sema_mod_head_matches`), which is no §3 scope and so ranks below the root. UFCS is the same call (`w.get()` is `get(w)`, MOD-3), keyed on
 ## the receiver as the first argument. Before this, a root `get(u64)` and a module's `get(W)` counted as
 ## one overload set, sema left the arguments unchecked, and the lower bound the root's `get(u64)` to a
 ## `W` receiver: 241 on x86_64, a trap on the twins, depending on which module sorted first.
@@ -7309,8 +7312,9 @@ sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : 
     if SDNH == 0 or i >= SDNH_N or rt::rec_get(unchecked bitcast(ptr(mut u8), SDNH), i) == th {
       d := deref(decl_get(decls, i))
       if d.kind == lower_layout::DECL_KIND_FN and streq(src, d.name_start, d.name_len, ns, nl) {
-        mut rk : i64 = sema_mod_anc_rank(src, d.mod_start, d.mod_len, wm.s, wm.n)
-        if sema_mod_head_matches(src, d.mod_start, d.mod_len, wm.s, wm.n) { rk = i64(wm.n) + 1 }
+        ## the chain's ranks moved up by one, so that 0 is the leniency's: `lower::callee_mod_rank`
+        mut rk : i64 = sema_mod_anc_rank(src, d.mod_start, d.mod_len, wm.s, wm.n) + 1
+        if rk == 0 and not sema_mod_head_matches(src, d.mod_start, d.mod_len, wm.s, wm.n) { rk = 0 - 1 }
         if rk > best {
           best = rk
           hits = 0
@@ -7322,14 +7326,15 @@ sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : 
       }
     }
   }
-  if best < 0 { return SemaBareCall(fns = all, via = direct) }
   ## #1915 / Declarations §6.1 — a binding of the name in the calling module, or in an ancestor nearer
   ## than the declaring one, shadows that declaration, as `lower::shadowing_binding_mod` binds it.
-  bg := sema_shadowing_binding(decls, src, ns, nl, wm.s, wm.n, best)
+  chain := if best > 0 { best - 1 } else { 0 - 1 }
+  bg := sema_shadowing_binding(decls, src, ns, nl, wm.s, wm.n, chain)
   if bg.qual {
     bf := sema_call_fn_scan_qual(decls, src, bg.ns, bg.nl, bg.ms, bg.ml)
     return SemaBareCall(fns = bf, via = bg)
   }
+  if best < 0 { return SemaBareCall(fns = all, via = direct) }
   SemaBareCall(fns = SemaCallFns(hits = hits, last = last), via = direct)
 }
 ## #1915 — whether some module binds the name `[ns, nl)` by a named alias (`f := M::g`). Its hash
@@ -9555,10 +9560,18 @@ match_scrut_enum_ty := fn(sc : ptr(Expr), decls : ptr(rt::Vec), upto : usize, sr
 enum_coverage_gap := fn(head : Option(ptr(mut Arm)), decls : ptr(rt::Vec), src : ptr(u8), ens : usize, enl : usize) -> bool {
   ncnt := rt::vec_len(deref(decls))
   mut edi : i64 = 0 - 1
+  ## Two enums of one name: the span a `Ty` carries is its declaration's own, which names it outright;
+  ## any other span is ranked from the module that writes it (Modules §3).
+  wm := sema_span_module(decls, src, ens)
+  mut best : i64 = 0 - 1
   mut di := sni_first(decls, src, ens, enl)
   while di < ncnt {
     d := deref(decl_get(decls, di))
-    if d.kind == 3 and streq(src, d.name_start, d.name_len, ens, enl) { edi = i64(di) }
+    if d.kind == 3 and streq(src, d.name_start, d.name_len, ens, enl) {
+      mut r := sema_span_rank(src, d.mod_start, d.mod_len, wm)
+      if d.name_start == ens { r = i64(1099511627776) }
+      if r >= best { best = r; edi = i64(di) }
+    }
     di = sni_next(decls, di)
   }
   if edi < 0 { return false }

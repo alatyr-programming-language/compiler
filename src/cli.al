@@ -4828,6 +4828,9 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## `u128` (bi==8) alongside the base closure (like `Option`/`Result` via `needs_alloc`).
   ## Dormant for the self-host build (`src/` mentions `u128` only in comments) → fixpoint-neutral.
   mut needs_u128 := false
+  ## `assert` and `min`/`max`/`clamp`: `lib/base/assert.al` and `lib/base/cmp.al` alone.
+  mut needs_assert := false
+  mut needs_cmp := false
   ## A bare `uint(` INSTANTIATION (TYP-10, `uint(192)` / `uint(256)`) pulls the SAME module — it is
   ## where the prelude `uint` type-function lives. `has_uint_decl` vetoes the trigger when the file
   ## declares its OWN `uint := …` type-function (the slice-A/B machinery tests do): injecting then
@@ -4925,7 +4928,11 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
         if amb_word_at(src, i, n, "Arena") { needs_arena = true }
         if amb_lit_at(src, i, n, "Arena :=") { has_arena_decl = true }
         if amb_word_at(src, i, n, "arena_over") or amb_word_at(src, i, n, "AllocError") { needs_alloc = true }
-        if amb_word_at(src, i, n, "assert") or amb_word_at(src, i, n, "min") or amb_word_at(src, i, n, "max") or amb_word_at(src, i, n, "clamp") { needs_alloc = true }
+        ## Common words, often a local's or a field's name. Each asks for its own module, which rests on no
+        ## other: the whole closure would bring in library code written against the shipped `Option` and
+        ## `Result`, beside a program that declares its own.
+        if amb_word_at(src, i, n, "assert") { needs_assert = true }
+        if amb_word_at(src, i, n, "min") or amb_word_at(src, i, n, "max") or amb_word_at(src, i, n, "clamp") { needs_cmp = true }
         ## `u128` and a bare `uint(` (TYP-10) live in one module; a local `uint :=` vetoes the second.
         if amb_word_at(src, i, n, "u128") { needs_u128 = true }
         if amb_lit_at(src, i, n, "uint(") { needs_uint = true }
@@ -5093,9 +5100,9 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       }
     }
   }
-  ## A user-defined Result/Option owns that type name for the whole package. Veto only the corresponding
-  ## ambient trigger/module; this preserves custom prelude definitions even when another module caused
-  ## the global ambient result to become non-empty (for example a qualified std import).
+  ## A program that declares its own `Result`, `Option` or `Arena` does not ask for the prelude by that word.
+  ## When something else asks for the closure, the shipped type comes with it all the same: the library's
+  ## own code is written against it, and each name resolves from the module that writes it (Modules §3).
   if has_result_decl { needs_result = false }
   if needs_result { needs_alloc = true }
   if is_pkg and has_option_decl { needs_option = false }
@@ -5119,23 +5126,11 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## emit only when instantiated, so an io-only program injects the prelude with zero dead calls.
   ## Gated on a non-empty result → the self-host build (no std/alloc refs) injects nothing, so the
   ## TOOL-1 fixpoint is unaffected.
-  ## DERIVE-ONLY fast path: a single-file program whose ONLY prelude need is `derive` (a struct/enum
-  ## decl, no std/alloc/u128 reference) injects JUST `lib/base/derive.al` and returns — the heavy base
-  ## closure (assert…num) is not pulled for a program that merely compares aggregates. A program that
-  ## ALSO needs the closure (Option/Result/alloc/u128) falls through, where the closure loop injects
-  ## derive (bi==7) alongside the rest. Self-host: `needs_derive` is is_pkg-gated false → never taken.
-  if needs_derive and result.len == 0 and needs_alloc == false and needs_u128 == false {
-    mut dbuf := rt::strbuf(a, libdir.len + 32)
-    d0 := rt::push_str(dbuf, libdir)
-    d1 := rt::push_str(dbuf, "/base/derive.al")
-    dpath := str_at(dbuf.data, dbuf.len)
-    if path_exists(a, dpath) and line_in_set(seen, dpath) == false {
-      dr := rt::push_str(result, dpath)
-      drn := rt::push_byte(result, 10)
-    }
-    return str_at(result.data, result.len)
-  }
-  if result.len == 0 and needs_alloc == false and needs_u128 == false { return str_at(result.data, 0) }
+  ## A module that rests on no other (`assert`, `cmp`, `derive`) is injected alone when nothing asks for the
+  ## closure: a program that merely compares aggregates, or calls `max`, does not pull the rest.
+  ## Self-host: `needs_derive` is is_pkg-gated false and nothing else fires → nothing is injected.
+  closure := result.len != 0 or needs_alloc or needs_u128
+  if not (closure or needs_derive or needs_assert or needs_cmp) { return str_at(result.data, 0) }
   mut pre := rt::strbuf(a, 1048576)
   ## The base closure {assert, result, option, alloc, slice, cmp, num, derive} + the `u128`/`uint(N)`
   ## prelude recipe (Types §7 / TYP-10, `lib/base/u128.al`). bi==8 = `u128`; a program
@@ -5176,9 +5171,10 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
     bpath := str_at(nb.data, nb.len)
     ## Skip a base module already injected explicitly via a `base::<mod>::` reference (the `base`
     ## root, rl==4) — it is already in `result`/`seen`; re-adding it here would DUPLICATE the module.
-    mut skip_base := false
-    if bi == 1 and has_result_decl { skip_base = true }
-    if bi == 2 and has_option_decl { skip_base = true }
+    mut skip_base := not closure
+    if bi == 0 and needs_assert { skip_base = false }
+    if bi == 5 and needs_cmp { skip_base = false }
+    if bi == 7 and needs_derive { skip_base = false }
     if skip_base == false and path_exists(a, bpath) and line_in_set(seen, bpath) == false {
       kp := rt::push_str(pre, bpath)
       kpn := rt::push_byte(pre, 10)

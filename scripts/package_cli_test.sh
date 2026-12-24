@@ -996,6 +996,52 @@ main := fn() -> i32 { o := Option(i32).Unknown; match o { Some(v) => { v }; None
 main := fn() -> i32 { ar := Arena(live = true, n = 42); if ar.live { ar.n } else { 1 } }'
   check_prelude_package own-Slice-variant 'Cut := enum { Slice(i32, i32), Whole }
 main := fn() -> i32 { c := Cut.Slice(40, 2); match c { Slice(a, b) => { a + b }; Whole => { 1 } } }'
+  # A program's own `Option` or `Result` beside a word that loads a prelude module. `max` and `clamp` are a
+  # local and a field here; the last rows need the library's own `Option` as well, in one program.
+  own_opt='Option := fn(T : type) -> type { enum { Some(T), None, Unknown } }'
+  arms='{ Some(v) => { v }; None => { 1 }; Unknown => { 2 } }'
+  check_prelude_package own-Option-max-local "$own_opt
+main := fn() -> i32 { max := 3; o := Option(i32).Some(39); match o { Some(v) => { v + max }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Result-clamp-field 'Result := fn(T : type, E : type) -> type { enum { Ok(T), Err(E), Maybe } }
+R := struct { clamp : i32 }
+main := fn() -> i32 { r := R(clamp = 40); o := Result(i32, i32).Ok(2); match o { Ok(v) => { v + r.clamp }; Err(e) => { e }; Maybe => { 1 } } }'
+  check_prelude_package own-Option-assert-max "$own_opt
+main := fn() -> i32 { o := Option(i32).Some(2); assert(1 == 1); match o { Some(v) => { max(i32, v, 42) }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Option-char "$own_opt
+main := fn() -> i32 { c : char = 'a'; o := Option(i32).Some(42); if c != 'a' { return 7 }; match o $arms }"
+  check_prelude_package own-Option-u128-local "$own_opt
+main := fn() -> i32 { u128 := 2; o := Option(i32).Some(40); match o { Some(v) => { v + u128 }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Option-Slice "$own_opt
+main := fn() -> i32 { mut a := [u64(1), 2, 3]; s := Slice(u64)(ptr = ptr(a[0]), len = 3); o := Option(i32).Some(39); match o { Some(v) => { v + i32(s.len) }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Option-library-Option "$own_opt
+main := fn() -> i32 { r := Result(i32, i32).Ok(42); k := base::option::unwrap_or(i32, base::result::ok(i32, i32, r), 7); o := Option(i32).Unknown; match o { Some(v) => { v }; None => { 1 }; Unknown => { k } } }"
+  check_prelude_package own-Option-in-a-module 'main := fn() -> i32 { r := Result(i32, i32).Ok(1); o := Option(i32).Some(2); match o { Some(v) => { lib::run() + v }; None => { 1 } } }' \
+    lib "$own_opt
+pub run := fn() -> i32 { max := 1; o := Option(i32).Some(39); match o { Some(v) => { v + max }; None => { 1 }; Unknown => { 2 } } }"
+  # The root's own enum, matched in the root: the arms were compared with the library's `AllocError`.
+  check_prelude_package own-AllocError-in-the-root 'main := fn() -> i32 { code(1) }' zed 'pub z := 1' 'AllocError := enum { Full, Bad(i32) }
+code := fn(n : i32) -> i32 { e := AllocError.Bad(41 + n); match e { Full => { 0 }; Bad(k) => { k } } }'
+}
+
+# Modules §3, §5; Declarations §6.1 — a bare name is what the calling module, or its nearest ancestor,
+# declares or binds, whatever the prelude declares. `main`, `cmp`, `slice` and `option` are modules
+# under the root here; the last three share the last segment of a library module's name, which is no scope.
+run_package_prelude_nearest() {
+  for f in max min; do
+    check_prelude_package "root-$f" "main := fn() -> i32 { a : i32 = 1; b : i32 = 77; $f(a, b) }" zed 'pub z := 1' "$f := fn(a : i32, b : i32) -> i32 { 42 }"
+  done
+  check_prelude_package root-clamp 'main := fn() -> i32 { a : i32 = 1; clamp(a, a, a) }' zed 'pub z := 1' 'clamp := fn(a : i32, b : i32, c : i32) -> i32 { 42 }'
+  check_prelude_package root-sort 'main := fn() -> i32 { o := Option(i32).Some(1); a : i32 = 41; match o { Some(v) => { sort(a, v) }; None => { 1 } } }' zed 'pub z := 1' 'sort := fn(a : i32, b : i32) -> i32 { a + b }'
+  check_prelude_package root-binds-max 'main := fn() -> i32 { a : i32 = 1; max(a, a) }' zed 'pub max := fn(a : i32, b : i32) -> i32 { 42 }' 'max := zed::max'
+  check_prelude_package root-generic-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { max(i32, 1, 77) }' 'max := fn(T : type, a : T, b : T) -> T { 42 }'
+  check_prelude_package root-concrete-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { a : i32 = 1; max(a, a) }' 'max := fn(a : i32, b : i32) -> i32 { 42 }'
+  check_prelude_package root-binding-from-cmp 'main := fn() -> i32 { cmp::run() }
+pub top := fn(a : i32, b : i32) -> i32 { 42 }' cmp 'pub run := fn() -> i32 { a : i32 = 1; max(a, a) }' 'max := main::top'
+  check_prelude_package root-generic-from-option 'main := fn() -> i32 { o := Option(i32).Some(1); option::run() }' option 'pub run := fn() -> i32 { unwrap_or(i32, 1, 42) }' 'unwrap_or := fn(T : type, a : T, b : T) -> T { b }'
+  check_prelude_package root-generic-from-slice 'main := fn() -> i32 { o := Option(i32).Some(1); slice::run() }' slice 'pub run := fn() -> i32 { sort(i32, 42) }' 'sort := fn(T : type, a : T) -> T { a }'
+  check_prelude_package root-Arena-from-alloc 'main := fn() -> i32 { o := Option(i32).Some(1); alloc::run() }' alloc 'pub run := fn() -> i32 { a := Arena(n = 42, live = true); if a.live { a.n } else { 1 } }' 'Arena := struct { n : i32, live : bool }'
+  # The controls: the prelude's own function where nothing on the chain declares the name.
+  check_prelude_package prelude-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { max(i32, 1, 42) }'
 }
 
 # #1775 — a user module `char` in a program that also loads `base::char`, by a path or by the `char` type
@@ -3123,6 +3169,7 @@ run_dep_config_diag
 run_manifest_structural_config
 run_package_prelude
 run_package_prelude_owned
+run_package_prelude_nearest
 run_package_module_named_char
 run_package_base_visibility
 run_dep_cycle_diag

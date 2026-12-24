@@ -12946,6 +12946,10 @@ run issue642_min_alone 42
 run issue642_max_alone 42
 run issue642_clamp_alone 42
 build_reject_has issue642_prefix_no_prelude "unbound name at line 12 in issue642_prefix_no_prelude"
+## issue #2266 — a program's own `Option`: a word that names a prelude function loads that function's module
+## alone, and the library's own `Option` stays the library's.
+run issue2266_own_option_prelude_word 42
+run issue2266_own_option_library_option 42
 ## issue #1244 — `char(n)` and `bitsN(x)` in a function that also handles a function value: the parent called
 ## `<module>__char` / `<module>__bits8` and stopped at the linker. The last two rows hold the two checks.
 run issue1244_char_fn_value 42

@@ -6,5 +6,12 @@
   prelude name in the program. A private function named by its path as a value
   (`f := base::slice::sift_down`) is now refused by visibility (Modules §3), as a call of it is; it passed
   `check` and failed at the linker.
-- **A user module named like a library module calls its own functions** (#1775, Modules §3, §5). In a program
-  that loads `base::char`, a bare `to_upper` inside a user module `char` ran the library's function.
+- **A bare name is the program's own before the library's** (#1775, #2266, Modules §3, §5). In a program that
+  loads the prelude, a submodule's call of the root's own `max(a, b)` or `sort(a, b)` named the library's
+  generic function and stopped inside the compiler, and a user module named like a library module (`char`,
+  `cmp`, `slice`, `option`) ran the library's function instead of its own or its parent's, with a wrong value.
+  A type the root declares (`Arena`) is found from such a module too.
+- **A program may declare its own `Option`, `Result` or `AllocError` beside the prelude's.** The rest of the
+  prelude did not check without its own `Option` (`invalid at line 42 in base__result`), a library function
+  that returns the library's `Option` was read with the program's variants, and a `match` over the root's own
+  `AllocError` was compared with the library's.
