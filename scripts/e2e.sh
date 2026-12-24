@@ -1116,7 +1116,7 @@ EOF
   ## or a struct laid out one word per field (IR-37: narrow fields too, `word`, and a narrow field written
   ## through the pointer, `fieldw`), is built. The parent refused it as a bare `expr Deref`. Every other
   ## cause names its own refusal: a byte-layout or `@packed` struct (`tier`, `packed`), an enum the
-  ## builder does not lay out (a `str` component), a scalar narrower than a word. IR-38 (#1786): a pointer
+  ## builder does not lay out (a floating-point component), a scalar narrower than a word. IR-38 (#1786): a pointer
   ## with no spelled type (a payload binding) takes the pointee sema recorded for the `deref` node, so
   ## `recorded` is built. IR-39 (#1786): a struct with an enum field of scalar components (`nested`) is
   ## built; a sub-word scalar inside a nested struct (`nestn`), an enum field whose payload is an
@@ -1125,7 +1125,7 @@ EOF
   local dw="$T/ir_deref_why.al"
   cat > "$dw" <<'EOF'
 P := struct { a : u64, b : [u8; 2] }
-U := enum { A(str), B }
+U := enum { A(f64), B }
 Q := enum { A, B(u64) }
 tier := fn(p : ptr(P)) -> u64 {
   v : P = deref(p)
@@ -6321,6 +6321,32 @@ ir_cross() { # name, want, fn...
   if [ "$got" = "$want" ]; then echo "ok   $name(ir-cross): $* on legacy, the rest from the IR: $got"; else echo "FAIL $name(ir-cross $*): got $got want $want"; fail=1; fi
 }
 
+## #2288: a struct payload an arm binds is a copy (Memory §5.9): an arm that assigns the matched variable does
+## not change it. The legacy emitter bound the variable's own storage, so the two emitters answer apart; the
+## program is therefore generated here and is not a corpus fixture (the IR differential counts those).
+ir_payload_copy_test() {
+  local d="$T/ir_payload_copy"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_payload_copy: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Pt := struct { x : u64, y : u64 }' \
+    'R := enum { RWords(u64), RPt(Pt), RNone }' \
+    'snap := fn() -> u64 {' \
+    '  mut r : R = R.RPt(Pt(x = 4, y = 1))' \
+    '  match r {' \
+    '    RPt(p) => { r = R.RPt(Pt(x = 9, y = 9)) ; return p.x * 10 + p.y }' \
+    '    RWords | RNone => { return 0 }' \
+    '  }' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  if snap() != 41 { return 1 }' \
+    '  42' \
+    '}' > "$d/ir_payload_copy.al"
+  local E2E_TEST="$d"
+  run ir_payload_copy 42
+  check_ir_took ir_payload_copy snap main
+}
+
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
 ## the annotated local. The source is generated in this row's private scratch directory, so this is a
 ## build-only regression with no corpus fixture and no oracle delta. The diagnostic is a legacy #752
@@ -10570,6 +10596,13 @@ check_ir_took ir_enum_struct_narrow mk_o mk_f wrap_f ferr rd_o rd_f relay relay_
 ir_cross ir_enum_struct_narrow 42 mk_o mk_f ferr mk_b wrap_f
 ir_cross ir_enum_struct_narrow 42 rd_o rd_f relay relay_err
 ir_cross ir_enum_struct_narrow 42 main
+## #2288: a `str` payload (Types §7), and a struct or enum payload of a non-generic enum.
+run ir_enum_wide_payload 42
+check_ir_took ir_enum_wide_payload next name_of len_of is_one sname sval mk kval rval once main
+ir_cross ir_enum_wide_payload 42 name_of sname mk
+ir_cross ir_enum_wide_payload 42 len_of is_one sval kval rval
+ir_cross ir_enum_wide_payload 42 main
+ir_payload_copy_test
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

@@ -4416,7 +4416,9 @@ ib_enum_named_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena
                 Some(ag) => {
                   ## #1723: a folded `Option(ptr(T))` taken as an aggregate component is still one the
                   ## twins' legacy emitters lay out differently (`ir::fn_folded_comp`).
-                  if lower_layout::is_niche_folded(src, ag.s, ag.n) { fc = true }
+                  ## #2288: so is a `str` one, and any aggregate component of a NON-generic enum: their
+                  ## images are measured against x86_64's legacy emitter only.
+                  if lower_layout::is_niche_folded(src, ag.s, ag.n) or ib_spells_str(src, ag.s, ag.n) or not d.is_generic { fc = true }
                   vw = vw + ag.size / 8
                 }
                 None => {
@@ -4587,17 +4589,19 @@ ib_variant_comp_span_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt
   }
   Option(IbSpan).Some(IbSpan(s = ts, n = tl))
 }
-## ── aggregate payload components of a generic enum instance (#1033 step 2) ──
+## ── aggregate payload components of an enum (#1033 step 2, #2288) ──
 ##
 ## `Option(S)`, `Result(u64, E)`, `Option(Result(u64, E))`: the variant's ONE component is a struct or
 ## an enum, held in place in the payload as a SUB-OBJECT. Where it sits and how many bytes it takes are
 ## the layout's answers, never the builder's (Types §6.2): the payload offset `lower_layout::enum_layout`
 ## gives, and the words `lower_layout::agg_words` sizes the component by — the count `enum_inst_words`
-## sizes the instance's payload with. Only a generic enum's instance takes this shape: a non-generic
-## enum's payload is sized by `enum_max_arity_of_decl`, which does not size every component the way
-## `agg_words` does, so it stays refused (`CSigResultEnum`). A component of a several-component variant
-## (the layout gives each one word), a view or `str` component, and a type the layout does not resolve
-## to a struct or an enum are not this shape either.
+## sizes the instance's payload with. A NON-generic enum's payload is sized by `enum_max_arity_of_decl`,
+## which may size a component differently (a qualified type name, an array); such an enum is refused by
+## `ib_enum_named_in`, whose words must equal the layout's, and by the containment test below (#2288).
+## A `str` component is its two-word `{ptr, len}` pair (Types §7); it is no sub-object with fields, so
+## `ib_variant_str` answers for it, never `ib_variant_sub`. A component of a several-component variant
+## (the layout gives each one word), any other view, and a type the layout does not resolve to a struct
+## or an enum are not this shape.
 
 ## An aggregate component's place in the payload and its type span (flat, for the seed, #912).
 IbCompAgg := struct { off : usize, s : usize, n : usize, size : usize }
@@ -4605,11 +4609,16 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
   fd := deref(ast::fld_p(vq))
   if fd.arity != 1 or i != 0 { return Option(IbCompAgg).None }
   d : Decl = deref(ib_decl_ptr(decls, st.di))
-  if not d.is_generic or lower_layout::is_niche_folded(src, st.s, st.n) { return Option(IbCompAgg).None }
+  if lower_layout::is_niche_folded(src, st.s, st.n) { return Option(IbCompAgg).None }
   spo : Option(IbSpan) = ib_variant_comp_span_in(decls, src, a, st, vq, 0)
   match spo {
     Some(sp) => {
       full : IbSpan = ib_type_span_full(src, sp.s, sp.n)
+      if ib_spells_str(src, full.s, full.n) {
+        sel := lower_layout::enum_layout(decls, src, st.s, st.n, a)
+        if sel.is_union or sel.payload_offset + 16 > sel.size { return Option(IbCompAgg).None }
+        return Option(IbCompAgg).Some(IbCompAgg(off = sel.payload_offset, s = full.s, n = full.n, size = 16))
+      }
       if lower_layout::is_view_type(src, full.s, full.n) or lower_layout::view_elem_span(src, full.s, full.n).n != 0 { return Option(IbCompAgg).None }
       bn := lower_layout::base_type_name(src, full.s, full.n)
       ## A struct component must be one the layout writes word by word (`layout_struct_is_word_stored`):
@@ -4626,6 +4635,33 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
     None => {}
   }
   Option(IbCompAgg).None
+}
+## #2288: the byte offset of component `i` of variant `vq` of enum `st` when it is a `str`: the
+## `{ptr, len}` pair of Types §7, held in the payload's two words.
+ib_variant_str := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut FieldDecl), i : usize) -> Option(u64) {
+  bv : IbB = deref(bp)
+  ago : Option(IbCompAgg) = ib_variant_agg_in(bv.decls, bv.src, a, st, vq, i)
+  match ago {
+    Some(ag) => { if ib_spells_str(bv.src, ag.s, ag.n) { return Option(u64).Some(u64(ag.off)) } }
+    None => {}
+  }
+  Option(u64).None
+}
+## The `str` value `e` stored as the payload pair at byte `off` of object `fr` (`ib_variant_str`).
+ib_str_comp_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fr : FrameId, off : usize) -> bool {
+  wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(ib_str_el()))
+  match wo {
+    Some(w) => {
+      dst := ib_frame_at(bp, a, fr, off)
+      mut ci := inst0(Op.OpCopy)
+      set_a(ci, dst)
+      set_b(ci, o_frame(w.fr))
+      ci.n = 16
+      k := emit(ib_b_f(bp), a, ci)
+      true
+    }
+    None => { false }
+  }
 }
 ## #2268: is `[s, s+n)` a struct of exactly ONE field, a kernel integer narrower than a word, with no
 ## layout attribute (`std::io::File` is `struct { fd : i32 }`)? Its §6.1 image is that integer's bytes
@@ -4832,13 +4868,20 @@ ib_enum_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s
               None => {
                 ## #1723: a folded `Option(ptr(T))` component is built in its one-word slot like any `Option`
                 ## value (`ib_agg_into`): its literal in place, any other value copied in.
+                ## #2288: or a `str`, its `{ptr, len}` pair.
                 fo : Option(IbSt) = ib_variant_comp_folded(bp, a, st, vq, i)
                 match fo {
                   Some(fst) => {
                     cf : IbFld = ib_comp_fld(i, IbKS(ty = Kty.KPtr, sg = Sgn.SgNone))
                     if not ib_agg_into(bp, a, ga.e, fst, fr, boff + usize(cf.off)) { return false }
                   }
-                  None => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
+                  None => {
+                    po : Option(u64) = ib_variant_str(bp, a, st, vq, i)
+                    match po {
+                      Some(x) => { if not ib_str_comp_into(bp, a, ga.e, fr, boff + usize(x)) { return false } }
+                      None => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
+                    }
+                  }
                 }
               }
             }
@@ -5015,7 +5058,19 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
                         ib_store_field(bp, a, cfr2, ib_folded_comp_fld(), w)
                         ib_bind_agg(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), cfr2, fst)
                       }
-                      None => { return false }
+                      None => {
+                        ## #2288: a `str` component is bound as a `str` local over its own copy of the pair.
+                        po : Option(u64) = ib_variant_str(bp, a, st, vq, i)
+                        match po {
+                          Some(x) => {
+                            vfr := ib_new_obj(bp, a, ib_view_st())
+                            vpay := ib_frame_at(bp, a, fr, usize(x))
+                            ib_copy_into(bp, a, vfr, vpay, 16)
+                            ib_bind_str(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), vfr)
+                          }
+                          None => { return false }
+                        }
+                      }
                     }
                   }
                 }
