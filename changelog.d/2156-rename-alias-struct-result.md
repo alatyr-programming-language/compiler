@@ -1,4 +1,6 @@
-- **A call through an alias that renames a function returns that function's struct** (#2156, Modules §4.1).
-  With `mk2 := m::mk`, `v := mk2()` read a struct result as a scalar on x86_64 and gave wrong fields or a
-  crash. The shared IR now follows the alias to the function its path names. An alias of the module's own
-  function (`z := loc`) is followed too: `z(4).b` read 0, and `v := z(4)` did not link.
+- **A call through an alias of a function is the call of that function** (#2156, Modules §4.1). With
+  `mk2 := m::mk`, `v := mk2()` read a struct result as a scalar and gave wrong fields or a crash; with
+  `z := loc`, `z(4).b` read 0 and `v := z(4)` did not link. The checker now writes the function's path into
+  the call, so every backend sees `m::mk()`. A local of the alias's name hides it only until its block ends
+  (Declarations §6.1). Two calls are refused with their line: one whose function a local hides, and one
+  with named arguments.

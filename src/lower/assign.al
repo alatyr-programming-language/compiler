@@ -2560,10 +2560,13 @@ const_shadow_declinable := fn(e : ptr(Expr)) -> bool {
     ## A `str` view (two words) and a struct block (its own field words): the same size as the shadowing
     ## binding of the same type, which is what makes declining safe here.
     Expr::StrLit | Expr::StructLit => { ok = true }
+    ## `const_rhs` answers a name for an alias of a function (`z := loc`): a code address, one word. A local
+    ## `z` read in its place stored the function's address (#2156).
+    Expr::Var => { ok = true }
     ## The scalars were answered by `const_scalar_lit` above; an array needs `.data` storage and an enum's
     ## width comes from its variant, so both stay on the old path; the rest `const_rhs` never produces.
     Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::ArrayLit | Expr::EnumLit
-      | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::AddrOf | Expr::Deref | Expr::Field | Expr::Index | Expr::Try
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}

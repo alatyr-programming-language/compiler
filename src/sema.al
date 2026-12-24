@@ -10877,6 +10877,7 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
         sema_vty_var(e, locals, nloc, src, decls)
         sema_spell_record(e, t, locals, nloc, decls, src, a)
         sema_pack_note(e, decls, src)
+        sema_erase_fn_alias(e, decls, src, locals, nloc, a)
         ## Types §4.2/§4.3/§4.5 — one operator's integer operands share a signedness: signed<->unsigned
         ## is a NUMERIC conversion, always explicit, and no operator takes an `iN` and a `uM`.
         mx : Option(u64) = sema_mixed_signedness(e, a)
@@ -10888,6 +10889,77 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     }
   }
   r
+}
+## The right-hand side of a renaming function alias of the module that writes `[s, s+n)` (`z := loc`,
+## `mk2 := m::mk`; Modules §4.1), 0/0 when the name is none. An alias that keeps the function's name
+## (`mk := m::mk`) is left to the resolvers, which find the function by that name.
+sema_fn_alias_path := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> VSpan {
+  none := VSpan(s = 0, n = 0)
+  if sema_gref_split(src, s, n).qual { return none }
+  wm := sema_span_module(decls, src, s)
+  if not wm.found { return none }
+  cnt := rt::vec_len(deref(decls))
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, s, n) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, wm.s, wm.n) {
+      if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or local_is_mut(src, d.name_start) { return none }
+      mut p := VSpan(s = d.ret_ts, n = d.ret_tl)
+      ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+      if p.n == 0 and unchecked bitcast(usize, d.value) != 0 { p = expr_var_span(d.value) }
+      g := sema_gref_split(src, p.s, p.n)
+      if p.n == 0 or streq(src, g.ns, g.nl, s, n) { return none }
+      di : Option(u64) = sema_rec_decl(decls, src, p.s, p.n, true)
+      match di { Some(x) => { return p }; None => { return none } }
+    }
+    i = sni_next(decls, i)
+  }
+  none
+}
+## Modules §4.1 — an alias is erased: a checked call `z(x)` through `z := loc` becomes `loc(x)` in the tree,
+## so every emitter reads the function's own result type and layout (#2156). A local of the alias's name in
+## scope is what the call names instead (Declarations §6.1); in `x.z()` a field `z` of `x` is. Two calls are
+## refused, since the emitters would read a wrong value: one where a local hides the FUNCTION's name, which
+## the erased call would then mean, and one with named arguments, which parses as a struct literal of `z`.
+sema_erase_fn_alias := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      if cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) { return }
+      if sema_after_dot(src, cs) {
+        match ah {
+          Some(q) => {
+            fsp : ir::TySpell = sema_spell_field(sema_spell_norm(sema_sty_spell_get(deref(arg_p(q)).e), decls, src), cs, cl, decls, src, a)
+            if sema_spell_known(fsp) { return }
+          }
+          None => {}
+        }
+      } else {
+        own : Option(u64) = sema_vty_local_ns(locals, nloc, src, cs, cl)
+        match own { Some(l) => { return }; None => {} }
+      }
+      p := sema_fn_alias_path(decls, src, cs, cl)
+      if p.n == 0 { return }
+      hid : Option(u64) = sema_vty_local_ns(locals, nloc, src, p.s, p.n)
+      match hid {
+        Some(l) => { sema_alias_call_reject(src, cs, "selfhost: this call goes through an alias of a function whose own name a local hides here: not supported yet (compiler limitation, #2156) - rename the local") }
+        None => {}
+      }
+      deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Call(p.s, p.n, na, ah)
+    }
+    Expr::StructLit(ss, sl, nf, fh) => {
+      if sl == 0 or ast::span_is_synthetic(ss) { return }
+      p := sema_fn_alias_path(decls, src, ss, sl)
+      if p.n != 0 { sema_alias_call_reject(src, ss, "selfhost: named arguments in a call through an alias of a function: not supported yet (compiler limitation, #2156) - call the function by its own name, or pass the arguments by position") }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+}
+sema_alias_call_reject := fn(src : ptr(u8), at : usize, msg : str) {
+  lower_layout::ll_show_src_line(src, at)
+  panic(msg)
 }
 ## docs/ir.md §3.8 item 9 — the location of a binary operator whose two operands sema recorded as
 ## integers of opposite signedness (its left operand's), `None` when there is none. A literal-only
@@ -11158,13 +11230,14 @@ sema_vty_int_name := fn(t : ir::VTy) -> str {
 }
 ## Is `op` a boolean operator (`and`, `or`, `not`)?
 sema_vty_op_is_boolean := fn(op : u8) -> bool { op == 40 or op == 41 or op == 42 }
-## The declaration offset of the innermost local named `[s, s+n)`, when one is in scope.
+## The declaration offset of the innermost local named `[s, s+n)`, when one is in scope: a local whose block
+## has ended is not (Declarations §6.1), so the name means the module's again (#2156).
 sema_vty_local_ns := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> Option(u64) {
   mut found : Option(u64) = Option(u64).None
   mut i : usize = 0
   while i < nloc {
     l := lvec_at(locals, i)
-    if streq(src, l.ns, l.nl, s, n) { found = Option(u64).Some(u64(l.ns)) }
+    if not l.closed and streq(src, l.ns, l.nl, s, n) { found = Option(u64).Some(u64(l.ns)) }
     i += 1
   }
   found

@@ -952,28 +952,23 @@ pub bare_callee_own := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
 ## A second reader of the alias shape `sema::sema_rec_head_alias_in` reads (the review of PR #1748): #1756
 ## moves the alias reading into `lower_layout`, one reader that sema's call resolver and this lower share,
 ## and deletes this copy.
-pub plain_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> CSpan {
+plain_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> CSpan {
   z := CSpan(s = 0, n = 0)
   if nl == 0 or cl == 0 { return z }
   cnt := rt::vec_len(deref(decls))
-  th := name_hash(src, ns, nl)
-  mut k := dni_lo(cnt, th)
-  ke := dni_hi(cnt, th)
-  while k < ke {
-    i := dni_at(cnt, k)
-    k += 1
-    if dnh_skip(cnt, i, th) == false {
-      d := deref(lower_ctx::decl_get(decls, i))
-      if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0
-         and mod_seg_eq(src, d.mod_start, d.mod_len, cs, cl)
-         and lower_ctx::streq(src, d.name_start, d.name_len, ns, nl) and local_is_mut(src, d.name_start) == false {
-        ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
-        if unchecked bitcast(usize, d.value) != 0 {
-          vs := lower_ctx::var_name_span(d.value)
-          if vs.n != 0 { return vs }
-        }
+  mut i : usize = 0
+  while i < cnt {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0
+       and mod_seg_eq(src, d.mod_start, d.mod_len, cs, cl)
+       and lower_ctx::streq(src, d.name_start, d.name_len, ns, nl) {
+      ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+      if unchecked bitcast(usize, d.value) != 0 {
+        vs := lower_ctx::var_name_span(d.value)
+        if vs.n != 0 { return vs }
       }
     }
+    i += 1
   }
   z
 }
@@ -3005,6 +3000,15 @@ const_rhs := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ptr(Expr)
     if unchecked bitcast(usize, mcv) != 0 { return mcv }
   }
   v
+}
+## The value a binding at `use_s` is sized by. `const_rhs` answers a name only for an alias of a function
+## (`z := loc`); with a local `z` in scope the name is that local, whatever its size, and the store
+## (`lower::assign::const_rhs_unshadowed`) copies it (#2156). Every other constant is sized as before.
+const_rhs_sized := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), slots : ptr(SVec), ctslots : ptr(SVec), use_s : usize) -> ptr(Expr) {
+  r := const_rhs(v, decls, src)
+  vn := var_name_span(v)
+  if vn.n != 0 and var_name_span(r).n != 0 and name_shadowed(slots, ctslots, src, vn.s, vn.n, use_s) { return v }
+  r
 }
 ## The VALUE expr of field `[fs, fl)` of a module-level CONST STRUCT named by `base` (`ORIGIN.x`
 ## where `ORIGIN := Pt(x = …, y = …)`), else null. The const's `StructLit` args are in field
@@ -33281,12 +33285,7 @@ mark_calls_expr := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), src : ptr
         ## the defining function even though emit_mangled_call now routes the call there. Keep the
         ## historical mark_name over-approximation for ordinary calls and unresolved/intrinsic names.
         bi := binding_callee_idx(decls, src, nm.s, nm.n, _mark_ms, _mark_ml)
-        if bi >= 0 { rb_set(rb, usize(bi), 1) } else {
-          mark_name(rb, decls, src, nm.s, nm.n)
-          ## `z := loc` names a function of its own module (#2156): the call goes to `loc`.
-          oa := plain_module_alias(decls, src, nm.s, nm.n, _mark_ms, _mark_ml)
-          if oa.n != 0 { mark_name(rb, decls, src, oa.s, oa.n) }
-        }
+        if bi >= 0 { rb_set(rb, usize(bi), 1) } else { mark_name(rb, decls, src, nm.s, nm.n) }
       }
       ## USER CONVERSION-CONSTRUCTOR `T(v)` (Types §4.6 / TYP-6): the callee `T` names no fn, so
       ## `mark_name` marked nothing — but an in-scope `@convert fn(…) -> T` is the real callee. Mark it

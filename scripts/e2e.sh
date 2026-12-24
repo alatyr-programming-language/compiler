@@ -9268,6 +9268,14 @@ root_package_test issue1734_alias_callee_agg_result_check "T _start" "T main__ma
 ## carries the call's name, and x86_64 read the struct result as a scalar. The twins answer it through the
 ## corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue2156_rename_alias_agg_result "T _start" "T main__main" "T m__mk" "T m__wide" "T m__weigh"
+## The alias's name after a same-named local whose block ended (Declarations §6.1), on every backend; the
+## callers the shared IR refuses are in `str_ret_call_field`. Two calls stay refused, never answered.
+run issue2156_alias_after_local 42
+run_a64 issue2156_alias_after_local 42
+run_rv64 issue2156_alias_after_local 42
+run_wat issue2156_alias_after_local 42
+build_reject_has issue2156_alias_target_hidden_neg "a function whose own name a local hides here"
+build_reject_has issue2156_alias_named_arg_neg "named arguments in a call through an alias of a function"
 ## #1739: an import alias beside a qualified call to the same module; the twins answer it through
 ## the corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue1739_alias_call_beside_qualified "T _start" "T main__main" "T m__mk" "T m__two"
