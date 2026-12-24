@@ -13911,6 +13911,16 @@ run_wat wat_labeled_value_break 25
 run_wat wat_labeled_value_break_aggregate 134
 run_wat wat_labeled_value_break_ptr_bitcast 134
 run_wat wat_labeled_value_break_global_bitcast 134
+## #2193, #2049: what is used only in a `break` value, in the body of a value loop, or in the place of a
+## field store is emitted. The parent failed each at the linker; a defaulted argument in a value loop's
+## body was dropped instead (2 for 40).
+run issue2193_break_value_call 42
+run_a64 issue2193_break_value_call 42
+run_rv64 issue2193_break_value_call 42
+run_wat issue2193_break_value_call 42
+run issue2193_loop_value_body 42
+run_wat issue2193_loop_value_body 42
+run issue2193_loop_value_literals 42
 run_wat wat_commented_bitcast 134
 run_wat wat_target_comment_bitcast 134
 run_wat wat_inline_comment_bitcast 134

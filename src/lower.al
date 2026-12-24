@@ -5997,6 +5997,17 @@ agg_value_call_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
   if cr.n == 0 { return 0 }
   agg_ty_span_words(cr.s, cr.n, decls, src, a)
 }
+## #2193, #2245 — a value loop leaves ONE word at its done-label. A `break` value that is a string literal
+## or a call returning a struct, enum or `str` of more words is refused with its source line, never cut to
+## the first word: what such a value names is emitted since #2193, so no linker error stops the program.
+refuse_wide_break_value := fn(value : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) {
+  mut at : usize = 0
+  if str_lit_info(value).is_s { at = str_lit_info(value).ss }
+  else if str_ret_call(value, cx.decls, cx.src, a) or agg_value_call_words(value, cx.decls, cx.src, a) > 1 { at = call_callee_span(value).s }
+  if at == 0 { return }
+  lower_show_src_line(cx.src, at)
+  panic("selfhost: the `break` value on the source line above is wider than one word, which a loop used as a value does not carry yet (#2245, Control Flow §7.2)")
+}
 ## True IFF `e` is a call to a GENERIC fn whose result the routing cannot type here (#1397 types the
 ## `-> T` shape), so a comparison of it against a multi-word aggregate is refused rather than compared
 ## by word 0 (#1394).
@@ -9635,8 +9646,9 @@ match_depth_expr := fn(e : ptr(Expr), a : rt::Arena, decls : ptr(rt::Vec), src :
     Expr::Try(inner) => { m = match_depth_expr(inner, a, decls, src, cw) }
     Expr::Unchecked(inner) => { m = match_depth_expr(inner, a, decls, src, cw) }
     Expr::Bitcast(inner, _bcs, _bcl) => { m = match_depth_expr(inner, a, decls, src, cw) }
+    Expr::Loop(body) => { m = match_depth_stmts(body, a, decls, src, cw) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::Slice
-      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+      | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
   m
 }
@@ -9654,11 +9666,11 @@ match_depth_stmts := fn(head : Option(ptr(mut Stmt)), a : rt::Arena, decls : ptr
           Stmt::Loop(b, nx) => { m = imax(m, match_depth_stmts(b, a, decls, src, cw)); s = nx }
           Stmt::Unchecked(b, nx) => { m = imax(m, match_depth_stmts(b, a, decls, src, cw)); s = nx }
           Stmt::AllocWith(ae, b, nx) => { m = imax(m, match_depth_stmts(b, a, decls, src, cw)); s = nx }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { m = imax(m, match_depth_expr(bv, a, decls, src, cw)) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => { m = imax(m, match_depth_expr(e, a, decls, src, cw)); s = nx }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { m = imax(m, match_depth_expr(fv, a, decls, src, cw)); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, match_depth_expr(fpv, a, decls, src, cw)); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, imax(match_depth_expr(pl, a, decls, src, cw), match_depth_expr(fpv, a, decls, src, cw))); s = nx }
           Stmt::Return(rv, nx) => { m = imax(m, match_depth_expr(rv, a, decls, src, cw)); s = nx }
           Stmt::DerefAssign(pe, val, nx) => { m = imax(m, imax(match_depth_expr(pe, a, decls, src, cw), match_depth_expr(val, a, decls, src, cw))); s = nx }
           Stmt::IndexAssign(ib, ii, iv, nx) => { m = imax(m, imax(match_depth_expr(ib, a, decls, src, cw), imax(match_depth_expr(ii, a, decls, src, cw), match_depth_expr(iv, a, decls, src, cw)))); s = nx }
@@ -10073,8 +10085,9 @@ inline_frame_need_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8),
     Expr::Try(inner) => { m = inline_frame_need_expr(inner, decls, src, ms, ml, slots, a, mar) }
     Expr::Unchecked(inner) => { m = inline_frame_need_expr(inner, decls, src, ms, ml, slots, a, mar) }
     Expr::Bitcast(inner, _bcs, _bcl) => { m = inline_frame_need_expr(inner, decls, src, ms, ml, slots, a, mar) }
+    Expr::Loop(body) => { m = inline_frame_need_stmts(body, decls, src, ms, ml, slots, a, mar) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::Slice
-      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+      | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
   m
 }
@@ -10095,7 +10108,7 @@ inline_frame_need_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec)
           Stmt::AllocWith(ae, b, nx) => { m = imax(m, inline_frame_need_stmts(b, decls, src, ms, ml, slots, a, mar)); s = nx }
           Stmt::If(c, th, el, nx) => { m = imax(m, imax(inline_frame_need_expr(c, decls, src, ms, ml, slots, a, mar), imax(inline_frame_need_stmts(th, decls, src, ms, ml, slots, a, mar), inline_frame_need_stmts(el, decls, src, ms, ml, slots, a, mar)))); s = nx }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { m = imax(m, inline_frame_need_expr(fv, decls, src, ms, ml, slots, a, mar)); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, inline_frame_need_expr(fpv, decls, src, ms, ml, slots, a, mar)); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, imax(inline_frame_need_expr(pl, decls, src, ms, ml, slots, a, mar), inline_frame_need_expr(fpv, decls, src, ms, ml, slots, a, mar))); s = nx }
           Stmt::DerefAssign(pe, val, nx) => { m = imax(m, imax(inline_frame_need_expr(pe, decls, src, ms, ml, slots, a, mar), inline_frame_need_expr(val, decls, src, ms, ml, slots, a, mar))); s = nx }
           Stmt::IndexAssign(ib, ii, iv, nx) => { m = imax(m, imax(inline_frame_need_expr(ib, decls, src, ms, ml, slots, a, mar), imax(inline_frame_need_expr(ii, decls, src, ms, ml, slots, a, mar), inline_frame_need_expr(iv, decls, src, ms, ml, slots, a, mar)))); s = nx }
           Stmt::IndexFieldAssign(fia, fii, ifs, ifl, fiv, nx) => { m = imax(m, imax(inline_frame_need_expr(fia, decls, src, ms, ml, slots, a, mar), imax(inline_frame_need_expr(fii, decls, src, ms, ml, slots, a, mar), inline_frame_need_expr(fiv, decls, src, ms, ml, slots, a, mar)))); s = nx }
@@ -10106,7 +10119,7 @@ inline_frame_need_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec)
             loop { match arm { Some(armq) => { am := deref(arm_p(armq)); m = imax(m, inline_frame_need_expr(am.body, decls, src, ms, ml, slots, a, mar)); m = imax(m, inline_frame_need_stmts(am.body_stmts, decls, src, ms, ml, slots, a, mar)); arm = am.next }; None => { break } } }
             s = nx
           }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { m = imax(m, inline_frame_need_expr(bv, decls, src, ms, ml, slots, a, mar)) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::CompIf(ccond, cthen, celse, nx) => { m = imax(m, imax(inline_frame_need_stmts(cthen, decls, src, ms, ml, slots, a, mar), inline_frame_need_stmts(celse, decls, src, ms, ml, slots, a, mar))); s = nx }
           Stmt::CompFor(cvs, cvl, civ, cb, nx) => { m = imax(m, inline_frame_need_stmts(cb, decls, src, ms, ml, slots, a, mar)); s = nx }
@@ -29515,6 +29528,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
             }
             if unchecked bitcast(usize, value) != 0 {
               if tisexpr == 0 { panic("selfhost: `break <expr>` targets a non-value loop (loop-expression value only from a loop consumed for a value, Control Flow §7.2)") }
+              refuse_wide_break_value(value, cx, a)
               emit_gas(value, sb, cx, a, nl)   ## leave the loop-expression value on the stack at the done-label
             }
             ## DEFER (§9.3): a `break` leaves the TARGET loop, so drain that loop's body-frame defers before
@@ -33351,7 +33365,7 @@ mark_calls_stmts := fn(head : Option(ptr(mut Stmt)), rb : usize, decls : ptr(rt:
             mark_calls_stmts(b, rb, decls, src, a)
             s = nx
           }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { mark_calls_expr(bv, rb, decls, src, a) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => {
             mark_variadic_print_deps(e, rb, decls, src, a)
@@ -33359,7 +33373,11 @@ mark_calls_stmts := fn(head : Option(ptr(mut Stmt)), rb : usize, decls : ptr(rt:
             s = nx
           }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { mark_calls_expr(fv, rb, decls, src, a); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { mark_calls_expr(fpv, rb, decls, src, a); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => {
+            mark_calls_expr(pl, rb, decls, src, a)
+            mark_calls_expr(fpv, rb, decls, src, a)
+            s = nx
+          }
           Stmt::Return(rv, nx) => { mark_calls_expr(rv, rb, decls, src, a); s = nx }
           Stmt::If(c, th, el, nx) => {
             mark_calls_expr(c, rb, decls, src, a)
@@ -33816,8 +33834,9 @@ fill_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
     Expr::Unchecked(inner) => { fill_expr(inner, decls, src, ms, ml, mar) }
     Expr::Bitcast(inner, _bcs, _bcl) => { fill_expr(inner, decls, src, ms, ml, mar) }
     Expr::CompField(base, ix) => { fill_expr(base, decls, src, ms, ml, mar); fill_expr(ix, decls, src, ms, ml, mar) }
+    Expr::Loop(body) => { fill_stmts(body, decls, src, ms, ml, mar) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::Lambda
-      | Expr::FnRef | Expr::Loop => {}
+      | Expr::FnRef => {}
   }
 }
 ## Walk statement list `head`, filling defaults on every `Call` within. Twin of `scan_str_arg_stmts`.
@@ -33832,8 +33851,8 @@ fill_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), src : ptr(u
           Stmt::While(c, b, nx) => { fill_expr(c, decls, src, ms, ml, mar); fill_stmts(b, decls, src, ms, ml, mar); s = nx }
           Stmt::Loop(b, nx) => { fill_stmts(b, decls, src, ms, ml, mar); s = nx }
           Stmt::Unchecked(b, nx) => { fill_stmts(b, decls, src, ms, ml, mar); s = nx }
-          Stmt::AllocWith(ae, b, nx) => { fill_stmts(b, decls, src, ms, ml, mar); s = nx }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::AllocWith(ae, b, nx) => { fill_expr(ae, decls, src, ms, ml, mar); fill_stmts(b, decls, src, ms, ml, mar); s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { fill_expr(bv, decls, src, ms, ml, mar) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => { fill_expr(e, decls, src, ms, ml, mar); s = nx }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { fill_expr(fv, decls, src, ms, ml, mar); s = nx }
