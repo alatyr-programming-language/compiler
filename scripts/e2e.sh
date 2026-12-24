@@ -14833,13 +14833,12 @@ run_a64 issue2088_store_global_order 32
 run_rv64 issue2088_store_global_order 32
 run_wat issue2088_store_global_order 32
 ## #2051 / Grammar §3.5, Control Flow §5.2–§5.4 — a literal sub-pattern in a variant payload is tested.
-## NON-VACUOUS: at the parent `Some("ab")` takes every `Some`, so the string fixture exits 2; the other is
-## a parse failure at its OR-pattern, and the two rejects answer `unbound name` instead of their message.
+## NON-VACUOUS: at the parent the first fixture is a parse failure at its OR-pattern, and the two rejects
+## answer `unbound name` instead of their message. A string literal is tested in `enum_str_payload`.
 run issue2051_payload_literal 42
 run_a64 issue2051_payload_literal 42
 run_rv64 issue2051_payload_literal 42
 run_wat issue2051_payload_literal 42
-run issue2051_payload_str 42
 check_build_located issue2051_not_exhaustive_neg 6 "this \`match\` is NOT EXHAUSTIVE"
 check_build_located issue2051_binding_name_neg 9 "must bind a payload component under one name"
 
