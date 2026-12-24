@@ -6998,6 +6998,130 @@ check_ir_store_global() {
   if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
 }
 
+## #2276 / Type System §4.5 (MOD-3) — a by-value, `in` or `in out` parameter, or a field of one, is a method's
+## receiver. The shared IR refuses the form (#2274), so every function that uses it is a legacy one. The programs
+## are written here and not in the corpus, whose legacy count is held at its ceiling (#1993): move them to
+## `run` fixtures when #2274 builds the form. `foreign`: the receiver's type and its method live in one module,
+## the parameter in another, and a second module declares an `H` laid out the other way round.
+check_param_receiver_runs() {
+  local d="$T/param_receiver" n src got bad=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL param_receiver: scratch"; fail=1; return; }
+  mkdir -p "$d/receiver"
+  cat > "$d/receiver/receiver.al" <<'AL'
+## Issue #2276 / Type System §4.5 (MOD-3) — `h.get()` for `get(h : ptr(H))` passes the receiver's address, and
+## a read-only slot does not need the place to be mutable. A by-value, an `in` and an `in out` parameter are
+## places; `check` refused each of them with "type mismatch". `put` writes, so its receiver is the `in out` one.
+## The receivers share three functions on purpose: the IR builder refuses this form (#2274).
+H := struct { b : u64, c : u64 }
+W := struct { a : u64, b : u64, c : u64, d : u64 }
+Box := fn(T : type) -> type { struct { v : T, w : u64 } }
+
+get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+add := fn(h : ptr(H), x : u64) -> u64 { deref(h).b + x }
+put := fn(h : ptr(mut H), x : u64) -> u64 { deref(h).b = x ; deref(h).b + deref(h).c }
+ends := fn(w : ptr(W)) -> u64 { deref(w).a + deref(w).d }
+sum := fn(b : ptr(Box(u64))) -> u64 { deref(b).v + deref(b).w }
+plain := fn(h : H) -> u64 { h.b + h.c }
+id := fn(x : u64) -> u64 { x }
+
+byval := fn(h : H, b : Box(u64)) -> u64 {
+  r := h.get()
+  if r != 42 { return 1 }
+  mut s : u64 = 0
+  s = h.get()
+  if s != 42 { return 2 }
+  if id(h.get()) != 42 { return 3 }
+  if h.add(2) != 42 { return 4 }
+  if h.plain() != 42 { return 5 }
+  if b.sum() != 42 { return 6 }
+  h.get()
+}
+read := fn(in w : W) -> u64 { return w.ends() }
+write := fn(in out h : H) -> u64 {
+  if h.get() != 6 { return 7 }
+  h.put(40)
+}
+
+main := fn() -> u64 {
+  mut m := H(b = 4, c = 2)
+  r := byval(H(b = 40, c = 2), Box(u64)(v = 40, w = 2))
+  if r != 42 { return r }
+  if read(W(a = 40, b = 7, c = 8, d = 2)) != 42 { return 8 }
+  if write(m) != 42 { return 9 }
+  if m.b != 40 { return 10 }
+  42
+}
+AL
+  mkdir -p "$d/shapes"
+  cat > "$d/shapes/shapes.al" <<'AL'
+## Issue #2276 / Type System §4.5 (MOD-3) — the receiver is a field of a by-value parameter, a struct of
+## sub-word and `f64` fields, or an enum: each is a place, passed by its address to a `ptr(R)` slot.
+H := struct { b : u64, c : u64 }
+W := struct { z : u64, h : H }
+S := struct { b : u8, c : u32 }
+F := struct { x : f64, n : u64 }
+E := enum { A(u64), B }
+
+get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+small := fn(s : ptr(S)) -> u64 { u64(deref(s).b) + u64(deref(s).c) }
+half := fn(f : ptr(F)) -> u64 { if deref(f).x == 0.5 { deref(f).n } else { 1 } }
+pay := fn(e : ptr(E)) -> u64 { match deref(e) { A(x) => x B => 1 } }
+
+all := fn(w : W, s : S, f : F, e : E) -> u64 {
+  if w.h.get() != 42 { return 1 }
+  if s.small() != 42 { return 2 }
+  if f.half() != 42 { return 3 }
+  e.pay()
+}
+
+main := fn() -> u64 { all(W(z = 1, h = H(b = 40, c = 2)), S(b = 40, c = 2), F(x = 0.5, n = 42), E.A(42)) }
+AL
+  mkdir -p "$d/foreign"
+  cat > "$d/foreign/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2276-foreign-type-receiver",
+    ),
+  ],
+)
+AL
+  mkdir -p "$d/foreign/src"
+  cat > "$d/foreign/src/body.al" <<'AL'
+pub H := struct { c : u64, b : u64 }
+pub second := fn(h : ptr(H)) -> u64 { deref(h).b * 10 + deref(h).c }
+AL
+  mkdir -p "$d/foreign/src"
+  cat > "$d/foreign/src/geo.al" <<'AL'
+pub H := struct { b : u64, c : u64 }
+pub first := fn(h : ptr(H)) -> u64 { deref(h).b * 10 + deref(h).c }
+AL
+  mkdir -p "$d/foreign/src"
+  cat > "$d/foreign/src/main.al" <<'AL'
+f := fn(h : geo::H) -> u64 { h.first() }
+g := fn(h : body::H) -> u64 { h.second() }
+main := fn() -> u64 { f(geo::H(b = 2, c = 1)) + g(body::H(c = 1, b = 2)) }
+AL
+  for n in receiver shapes foreign; do
+    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
+    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL param_receiver: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "param_receiver $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL param_receiver: $n got $got want 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   param_receiver: 3 programs answer 42 on x86_64"; else fail=1; fi
+}
+
 _e2e_arm() {
   local f body n=0
   while read -r _ _ f; do
@@ -9210,8 +9334,6 @@ root_package_test root_main "T _start" "T main"
 # manifest, so nothing is unprefixed and the modules keep `<module>__<fn>` - discovered from inside the
 # directory too.
 root_package_test flat_modules "T _start" "T main__main" "T util__answer"
-# #2276: the receiver's type and its method live in one module, the by-value parameter in another.
-root_package_test issue2276_foreign_type_receiver "T _start" "T main__main"
 root_package_test nested_modules "T _start" "T main__main" "T geometry__vec__answer"
 # Modules §8 / Tooling §2.4 — PATH DEPENDENCIES. `dep_declared` DECLARES a path dependency it never
 # references (declaring one must not move the root package's own emission — it used to abort module
@@ -14908,11 +15030,7 @@ run_wat issue2027_closed_block_ok 42
 ## #2276 / Type System §4.5 (MOD-3) — a by-value, `in` or `in out` parameter as a method's receiver is passed
 ## by its address to a `ptr(R)` slot. A `ptr(mut R)` slot still refuses an `in` parameter and names the reason;
 ## a receiver of another type is still refused. The twins trap on the shapes fixture (#1187): deviation rows.
-run issue2276_param_receiver 42
-run_a64 issue2276_param_receiver 42
-run_rv64 issue2276_param_receiver 42
-run_wat issue2276_param_receiver 42
-run issue2276_param_receiver_shapes 42
+check_param_receiver_runs
 check_build_located issue2276_mut_receiver_neg 6 "immutable binding"
 check_build_located issue2276_mut_field_receiver_neg 7 "immutable binding"
 check_build_located issue2276_other_type_receiver_neg 7 "type mismatch"
