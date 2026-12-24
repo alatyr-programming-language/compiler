@@ -1585,26 +1585,29 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
     }
     None => {}
   }
-  ## `panic(msg)` — the divergent builtin recognised by name. When the argument is a string literal
-  ## the builder emits inline write(2)+exit(1) syscalls, matching the legacy emitter (line 22764).
-  ## Otherwise the function is refused (the legacy emitter handles it).
+  ## `panic(msg)` — the divergent builtin recognised by name (`ib_bx_panic`).
   if nm == "panic" { return ib_bx_panic(bp, a, e, na, ah) }
+  ## #2240: the built-in `str_eq(x, y)` is `x == y` of two `str` views (Stdlib appendix §3.6): one content
+  ## comparison, `ib_bx_str_eq`. A `str_eq` the program declares is a call to it (`nm`, #1434).
+  if nm == "str_eq" and na == 2 {
+    x0 := deref(arg_at(ah, "argument list ended early"))
+    x1 := deref(arg_at(x0.next, "argument list ended early"))
+    qv : Option(VRegId) = ib_bx_str_eq(bp, a, e, AstBin.BEq, x0.e, x1.e)
+    return ib_call_out(qv)
+  }
   ib_call_user(bp, a, e, cs, cl, na, ah)
 }
 ib_call_out := fn(v : Option(VRegId)) -> CallOut {
   match v { Some(x) => { CallOut.CoValue(x) }; None => { CallOut.CoRefused } }
 }
-## `panic(msg)`: when the argument is a string literal, the builder emits the runtime abort inline
-## as two system calls — `write(2, ptr, len)` to stderr, then `exit(1)` — matching the legacy
-## emitter (line 22764). The literal's decoded bytes enter the program's literal table (`prog_lit`
-## -> `OpAddrSym`), and the length is a constant; the two calls are `OpSyscall` instructions the
-## x86_64 isel translates via `sx_syscall`. When the argument is not a string literal or the
-## literal's bytes cannot be decoded (`ib_strlit_addr` returns `None`), the function is REFUSED so
-## the legacy emitter handles it — the legacy path emits write(2)+exit(1) with the runtime message.
-## A string-literal panic is divergent: `term` is set, and `ib_bx_callv` returns `CoVoid` with the
-## value dead (D2, line 764).
+## `panic(msg)` (Stdlib appendix §1.1: `panic(in msg : str) -> Never`, hosted = stderr + exit): two system
+## calls, `write(2, ptr, len)` then `exit(1)`, as the legacy emitter makes. A literal's decoded bytes enter
+## the program's literal table (`prog_lit` -> `OpAddrSym`) and its length is a constant (`ib_strlit_addr`
+## refuses a literal whose bytes cannot be decoded). #2240: any other message is a `str` value, whose
+## pointer and length are read from its view (`ib_str_words`); one that is no `str` the builder
+## makes is refused, and the legacy emitter prints it (#1949). The call diverges: `term` is set, and
+## `ib_bx_callv` returns `CoVoid` with the value dead (D2).
 ib_bx_panic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
-  ## Try the string-literal path: the common `panic("message")` form.
   if na == 1 {
     match ah {
       Some(ap) => {
@@ -1613,58 +1616,57 @@ ib_bx_panic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : u
         match deref(ae) {
           Expr::StrLit(ss, sl, lbl, ps, pn) => {
             po : Option(VRegId) = ib_strlit_addr(bp, a, ss, sl, lbl)
-            match po {
-              Some(pa) => {
-                f := ib_b_f(bp)
-                ## `write(2, ptr, len)`: syscall 1 on x86_64 (rax=1, rdi=2, rsi=ptr, rdx=len).
-                nr_w := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
-                fd := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 2)
-                ln := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(sl))
-                mut wt := inst0(Op.OpSyscall)
-                set_a(wt, o_vreg(nr_w))
-                s0 := pool_push(f, a, usize(fd))
-                wt.pool = s0
-                s1 := pool_push(f, a, usize(pa))
-                s2 := pool_push(f, a, usize(ln))
-                wt.n = 3
-                i1 := emit(f, a, wt)
-                ## `exit(1)`: syscall 60 on x86_64 (rax=60, rdi=1).
-                nr_e := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 60)
-                ec := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
-                mut et := inst0(Op.OpSyscall)
-                set_a(et, o_vreg(nr_e))
-                s3 := pool_push(f, a, usize(ec))
-                et.pool = s3
-                et.n = 1
-                i2 := emit(f, a, et)
-                ## The exit syscall never returns, but the verifier needs a terminator to
-                ## close the sequence (V7). An OpTrap after the exit is dead code.
-                mut tt := inst0(Op.OpTrap)
-                tt.tk = TrapKind.TkPanic
-                set_span(tt, ib_span_of(bp, e))
-                i3 := emit(f, a, tt)
-                ib_b_set_term(bp, true)
-                return CallOut.CoVoid
-              }
-              None => {}
-            }
+            match po { Some(pa) => { return ib_panic_abort(bp, a, e, pa, Option(VRegId).None, sl) }; None => {} }
           }
           Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
             | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index
             | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-            | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Call => {}
+            | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Call => {
+            wo : Option(IbStrW) = ib_str_words(bp, a, e, ae, Option(IbVEl).Some(ib_str_el()))
+            match wo { Some(w) => { return ib_panic_abort(bp, a, e, w.p, Option(VRegId).Some(w.n), 0) }; None => { return CallOut.CoRefused } }
+          }
         }
       }
       None => {}
     }
   }
-  ## Fallback: a non-literal panic argument whose message the builder cannot embed. The function is
-  ## REFUSED so that the legacy emitter handles it — the legacy path emits write(2, ptr, len)+exit(1)
-  ## with the runtime message, which the IR cannot reproduce without knowing the pointer and length at
-  ## build time. Without this refusal the isel would emit ud2, losing the diagnostic and crashing
-  ## with SIGILL instead of printing the message (#1949).
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallBuiltin)
   CallOut.CoRefused
+}
+## The abort of `panic`: `write(2, pa, len)`, then `exit(1)`. The length is `lno`, or the constant `sl` of a
+## literal message.
+ib_panic_abort := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pa : VRegId, lno : Option(VRegId), sl : usize) -> CallOut {
+  f := ib_b_f(bp)
+  ## `write(2, ptr, len)`: syscall 1 on x86_64 (rax=1, rdi=2, rsi=ptr, rdx=len).
+  nr_w := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
+  fd := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 2)
+  mut ln : VRegId = fd
+  match lno { Some(l) => { ln = l }; None => { ln = ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(sl)) } }
+  mut wt := inst0(Op.OpSyscall)
+  set_a(wt, o_vreg(nr_w))
+  s0 := pool_push(f, a, usize(fd))
+  wt.pool = s0
+  s1 := pool_push(f, a, usize(pa))
+  s2 := pool_push(f, a, usize(ln))
+  wt.n = 3
+  i1 := emit(f, a, wt)
+  ## `exit(1)`: syscall 60 on x86_64 (rax=60, rdi=1).
+  nr_e := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 60)
+  ec := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
+  mut et := inst0(Op.OpSyscall)
+  set_a(et, o_vreg(nr_e))
+  s3 := pool_push(f, a, usize(ec))
+  et.pool = s3
+  et.n = 1
+  i2 := emit(f, a, et)
+  ## The exit syscall never returns, but the verifier needs a terminator to
+  ## close the sequence (V7). An OpTrap after the exit is dead code.
+  mut tt := inst0(Op.OpTrap)
+  tt.tk = TrapKind.TkPanic
+  set_span(tt, ib_span_of(bp, e))
+  i3 := emit(f, a, tt)
+  ib_b_set_term(bp, true)
+  CallOut.CoVoid
 }
 
 ## `B(v)` for a brand `B` with an in-scope `@convert` to it: Types §4.6 dispatch step (2) — "An in-scope
@@ -3296,6 +3298,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
         plo : Option(IbPlace) = ib_place_of(bp, a, e)
         match plo { Some(pl) => { return ib_agg_bound(bp, a, pl.di, pl.s, pl.n) }; None => {} }
       }
+      if ib_place_derefs(fb) { return ib_deref_field_type(bp, a, fb, ffs, ffl) }
     }
     ## #1723: `deref(p)` — the pointee its operand's declaration spells, else the one sema recorded (IR-38).
     Expr::Deref(pe) => { return ib_deref_agg_type(bp, a, e, pe) }
@@ -3759,7 +3762,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
     }
     Expr::Field(fb, ffs, ffl) => {
       ## Slice 3n: a sub-object read whole — copied out of its place into a fresh object.
-      if ib_place_pure(fb) {
+      if ib_place_pure(fb) or ib_place_derefs(fb) {
         plo : Option(IbPlace) = ib_place_of(bp, a, e)
         match plo {
           Some(pl) => {
@@ -3773,7 +3776,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
             k := emit(ib_b_f(bp), a, it)
             return Option(IbObj).Some(IbObj(fr = cfr, fresh = true))
           }
-          None => {}
+          None => { if ib_b_failed(bp) { return Option(IbObj).None } }
         }
       }
     }
@@ -3825,6 +3828,18 @@ ib_place_pure := fn(b : ptr(Expr)) -> bool {
     Expr::Field(fb, fs, fl) => { ib_place_pure(fb) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## #2238: is the place expression `b` rooted at a `deref`, through field steps only (`deref(q)`,
+## `deref(q).a`)? Its type is asked without emitting (`ib_deref_field_type`); resolving it evaluates the
+## pointer, so the place is resolved once.
+ib_place_derefs := fn(b : ptr(Expr)) -> bool {
+  match deref(b) {
+    Expr::Deref(pe) => { true }
+    Expr::Field(fb, fs, fl) => { ib_place_derefs(fb) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
@@ -5549,8 +5564,65 @@ ib_global_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64))
   }
   Option(IbPlace).None
 }
+## #2238: the struct type `deref(pe)` (`de` the `deref` node) is a place of: its pointee
+## (`ib_deref_pointee_of`), when a place through a pointer may reach it (`ib_struct_ptr_ok`). Asking
+## emits nothing.
+ib_deref_place_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe : ptr(Expr)) -> Option(IbSt) {
+  po : Option(IbSpan) = ib_deref_pointee_of(bp, a, de, pe)
+  match po {
+    Some(ps) => {
+      sto : Option(IbSt) = ib_struct_named(bp, a, ps.s, ps.n)
+      match sto { Some(st) => { if ib_struct_ptr_ok(bp, a, st) { return sto } }; None => {} }
+    }
+    None => {}
+  }
+  Option(IbSt).None
+}
+## #2238: the place `deref(pe)` denotes (Memory §1.6 "Dereference") when `pe` is a value-expression: the
+## pointer is evaluated once, here, and only after its type is known to be a place's, so a `None` answer
+## has emitted nothing unless the build has failed.
+ib_deref_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe : ptr(Expr)) -> Option(IbPlace) {
+  sto : Option(IbSt) = ib_deref_place_type(bp, a, de, pe)
+  match sto {
+    Some(st) => {
+      pvo : Option(VRegId) = ib_bx(bp, a, pe)
+      match pvo {
+        Some(pv) => {
+          if kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) {
+            return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(pv)), di = st.di, s = st.s, n = st.n, off = 0))
+          }
+          ib_refuse_expr(bp, de, NyWhy.NwDisagree)
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbPlace).None
+}
+## #2238: the sub-object type of field `[fs, fs+fl)` of `b`, for a base rooted at a `deref`
+## (`ib_place_derefs`): `deref(q).next`, `deref(q).a.b`. Asking emits nothing.
+ib_deref_field_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), fs : usize, fl : usize) -> Option(IbSt) {
+  mut bo : Option(IbSt) = Option(IbSt).None
+  match deref(b) {
+    Expr::Deref(pe) => { bo = ib_deref_place_type(bp, a, b, pe) }
+    Expr::Field(fb, ffs, ffl) => { bo = ib_deref_field_type(bp, a, fb, ffs, ffl) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  match bo {
+    Some(st) => {
+      sbo : Option(IbSub) = ib_field_agg(bp, a, st, fs, fl)
+      match sbo { Some(sb) => { return Option(IbSt).Some(ib_sub_st(sb)) }; None => {} }
+    }
+    None => {}
+  }
+  Option(IbSt).None
+}
 ## The place a field base expression denotes: a name (`s.f`, `p.f` through a pointer) or `deref(p)` of
-## a pointer name (`deref(p).f`).
+## a pointer (`deref(p).f`), a name or a value-expression (`ib_deref_place`).
 ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbPlace) {
   match deref(b) {
     Expr::Var(s, n) => { return ib_place_name(bp, a, s, n) }
@@ -5572,10 +5644,11 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
             BdNone => {}
           }
         }
-        Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-          | Expr::Loop => {}
+        ## #2238: the pointer is a value-expression (`deref(v.arena)`, `deref(next(q))`), built here once.
+        Expr::Field | Expr::Call | Expr::Deref | Expr::Unchecked | Expr::Bitcast => { return ib_deref_place(bp, a, b, pe) }
+        Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+          | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -6070,12 +6143,13 @@ ib_ptr_name_at := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(IbPtrAt)
   Option(IbPtrAt).None
 }
 ## #1863: `p.f`, `deref(p).f` and `deref(g(…)).f` — a scalar field of a struct behind a pointer, where
-## `ib_place_of` took no place. Two causes are lifted:
+## `ib_place_of` took no place. Three causes are lifted:
 ##   (a) the struct is not laid out whole through a pointer (`ib_struct_named` or `ib_struct_ptr_why`
 ##       refuses it: an array of non-word elements, an unproven aggregate child), but the field is in
 ##       its WORD PREFIX (`ib_prefix_field`);
 ##   (c) the pointer is the result of a direct call whose declared result is `ptr(S)`: the call is
 ##       built once, then the field is read under the same rules as through a pointer name.
+##   (d) the struct is BYTE-tier: the field at its §6.1 offset (`ib_byte_ptr_field`).
 ## The prefix rule is proved against x86_64's legacy layout (`lower_layout::field_byte_place`), as
 ## IR-39's image is, so the function is marked `fn_agg_field` and the twins keep it legacy.
 ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
@@ -6118,6 +6192,10 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
   mut whole : bool = false
   match fo { Some(f0) => { whole = true }; None => {} }
   if not whole {
+    fo = ib_byte_ptr_field(bp, a, sto, fs, fl)
+    match fo { Some(f2) => { whole = true; fn_set_byte_param(ib_b_f(bp)) }; None => {} }
+  }
+  if not whole {
     fo = ib_prefix_field(bp, a, pa.s, pa.n, fs, fl)
     match fo { Some(f1) => { fn_set_agg_field(ib_b_f(bp)) }; None => {} }
   }
@@ -6136,6 +6214,18 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
     None => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
+}
+## #2237: scalar field `[fs, fs+fl)` of a BYTE-tier struct behind a pointer: its Types §6.1 offset and
+## its own width (`lower_layout::field_byte_place`), the offset and width x86_64's legacy `p.f` and
+## `deref(p).f` read (measured in #1790). Only the READ is built: x86_64's legacy `p.f = v` writes at the
+## word offset (#1790), so a store stays refused (`ib_struct_ptr_why`). The twins trap at such a read and
+## do not always hold that image, so the function is marked `fn_byte_param` and they keep it legacy.
+ib_byte_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, sto : Option(IbSt), fs : usize, fl : usize) -> Option(IbFld) {
+  match sto {
+    Some(st) => { if ib_deref_byte_whole(bp, a, st) { return ib_field(bp, a, st, fs, fl) } }
+    None => {}
+  }
+  Option(IbFld).None
 }
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
@@ -8370,7 +8460,22 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         ## (Functions §4.1, #1632): refused.
         BdArrRef(qv, qn, qes, qel) => {}
         BdVal(v, vts, vtn) => {}
-        BdRef(rv, rsd, rts, rtn) => {}
+        ## #2239: `ptr(p)` of an `out` / `in out` struct parameter — the caller's place (Functions §2.1),
+        ## whose address the parameter arrived as. An `in` one whose address is taken is a local
+        ## (`ib_agg_param`), so it is `BdAgg` above.
+        BdRef(rv, rsd, rts, rtn) => {
+          rso : Option(IbSt) = ib_struct_bound(bp, a, rsd, rts, rtn)
+          match rso {
+            Some(rst) => {
+              if ib_struct_word(bp, a, rst) {
+                rk := ib_ty(bp, e)?
+                if not kty_is_ptr(rk.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+                return Option(VRegId).Some(rv)
+              }
+            }
+            None => {}
+          }
+        }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
         BdNone => {}
@@ -9755,8 +9860,8 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
             ## §3.7) — the convention every legacy emitter already uses for a struct argument (measured:
             ## x86_64 `leaq`, aarch64/riscv64 the object's address in the argument register, wasm its
             ## linear-memory address), so a legacy caller and an IR-built callee agree. Only the WORD tier
-            ## (the layout every legacy reader shares, Q4), an immutable parameter, and one whose address
-            ## is not taken (the value is the caller's memory, read through the pointer).
+            ## (the layout every legacy reader shares, Q4). One whose address is taken is copied into a
+            ## local first (#2239, `ib_agg_param`).
             ## Slice 4b: an enum parameter likewise — every legacy emitter passes an enum by the address of
             ## its {tag, payload…} words (measured), the layout `ib_enum_named` builds.
             ## #1026: an `out` / `in out` aggregate parameter denotes the CALLER's place by reference
@@ -10309,7 +10414,10 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
   match sto {
     Some(st) => {
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
-      if ib_is_taken(bp, pm.ns, pm.nl) { return Option(Construct).Some(Construct.CSigParamTaken) }
+      taken := ib_is_taken(bp, pm.ns, pm.nl)
+      ## `ptr(p)` of an enum or BYTE-tier parameter is not built, nor of an enum or BYTE-tier local
+      ## (`ib_bx_addr_of`).
+      if taken and (ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st)) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
         if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
           ib_byte_param(bp, a, pm, st)
@@ -10319,6 +10427,17 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
         match wo { Some(wc) => { return wo }; None => {} }
       }
       rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
+      ## #2239: an `in` parameter whose address is taken is a value of the callee's own (Functions §4.1),
+      ## so it is copied into a local object, whose address `ptr(p)` is: a legacy caller may pass its
+      ## own local's address (#1637), which the callee must not hand on. An `out` / `in out` one denotes
+      ## the caller's place (§2.1), so `ptr(p)` is the address that arrived (`ib_bx_addr_of`).
+      if taken and not ast::param_by_place(pm) {
+        fr := ib_new_obj(bp, a, st)
+        orv := o_vreg(rv)
+        ib_copy_into(bp, a, fr, orv, st.size)
+        ib_bind_agg(bp, a, pm.ns, pm.nl, fr, st)
+        return Option(Construct).None
+      }
       ib_bind_ref(bp, a, pm.ns, pm.nl, rv, st)
     }
     None => { return Option(Construct).Some(Construct.CSigParamUnresolved) }

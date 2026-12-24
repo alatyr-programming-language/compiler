@@ -264,7 +264,28 @@
 # the count above, with the 16 legacy functions of that stack's new fixtures in it (main without this stack
 # reads 2064); src, lib and refused stay at the counts above. The left-over acknowledgement of #2057 is
 # gone: it accepted any corpus excess, whatever its cause.
-src=518
+#
+# #2237 (epic #1992): the IR builder builds a scalar field of a BYTE-tier struct (Types §6.1,
+# `SlotEntry`) read through a pointer. Measured on omen with this change's own compiler
+# (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on #2048 part B: src 521 ->
+# 508, corpus 2038 -> 2038; lib and refused do not move.
+#
+# #2238 (epic #1992): the IR builder builds `deref(<pointer expression>)` as a place (`deref(v.arena)`),
+# and `src/cli.al` passes `usize` counters to `in out usize`. Measured on omen with this change's own
+# compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on #2237: src 508
+# -> 469, corpus 2038 -> 2028; lib and refused do not move.
+#
+# #2239 (epic #1992): the IR builder builds the address of a WORD-tier struct parameter. Measured on
+# omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd
+# 96), stacked on #2238: src 469 -> 447, corpus 2028 -> 2019; lib and refused do not move.
+#
+# #2240 (epic #1992): the IR builder builds `panic(msg)` of a runtime `str` and the built-in `str_eq(a,
+# b)`. Measured on omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets
+# --jobs 4`, fd 96), stacked on #2239: src 447 -> 422, corpus 2019 -> 2017; lib and refused do not move.
+#
+# The merge of main e987e97c into that stack: main without it reads src=519, and the merge, with #2249,
+# #2252, #2258, #2270 and #2277 beside it, src 420 (same command, --jobs 5); the others do not move.
+src=420
 lib=941
-corpus=2037
+corpus=2017
 refused=321

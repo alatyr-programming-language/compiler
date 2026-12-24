@@ -5699,10 +5699,10 @@ EOF
   else
     echo "FAIL native_test_runner(report): missing failing description, rc=$report_rc, output=$report"; fail=1
   fi
-  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure"*) false ;; *) true ;; esac; then
-    echo "ok   native_test_runner(fail-fast): default stops launching after first failure"
+  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure: ok"*) true ;; *) false ;; esac; then
+    echo "ok   native_test_runner(isolation): a failing test does not prevent a later one (#1145)"
   else
-    echo "FAIL native_test_runner(fail-fast): default reported a later test, rc=$report_rc, output=$report"; fail=1
+    echo "FAIL native_test_runner(isolation): the later test is not reported, rc=$report_rc, output=$report"; fail=1
   fi
   report_file="$T/native_test_runner.keep_going.out"
   _e2e_exec_capture_combined "$report_file" "$CC" test -k "$p"; report_rc=$?
@@ -10420,6 +10420,23 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+run ir_byte_ptr_field 42
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
+run ir_deref_expr_place 42
+check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
+## #2239: `ptr(p)` of an aggregate parameter; aarch64 and riscv64 answered 1 and wasm trapped before.
+run ir_param_addr 42
+run_a64 ir_param_addr 42
+run_rv64 ir_param_addr 42
+run_wat ir_param_addr 42
+check_ir_took ir_param_addr len_of grow push rd both main
+## #2240: the built-in `str_eq(a, b)`, and `panic(msg)` of a runtime `str` (Stdlib appendix §1.1, §3.6).
+run ir_str_eq_call 42
+check_ir_took ir_str_eq_call at kw either pick cnt main
+run ir_panic_str 1
+check_ir_took ir_panic_str at main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
