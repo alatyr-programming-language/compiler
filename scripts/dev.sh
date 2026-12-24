@@ -6,9 +6,27 @@
 #
 # Usage (inside `nix develop`):  bash scripts/dev.sh [test_name ...]
 #   test_name    a `test/<name>.al` to compile + run (repeatable); its exit code is printed.
+#   --self-test  the build verdict, against a planted compiler that never returns (#1166).
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT" || exit 1
 ulimit -c 0
+
+## The build's verdict. The GAS it counts is the one the build left beside the binary. The compiler is not
+## run again for it (#1166): `$CC package.al` compiled the whole package a second time, after the build
+## was over and with nothing printed, and was killed as a hang.
+dev_verdict() { # compiler
+  if [ -f "$1.s" ]; then echo "build OK — $(wc -l < "$1.s" | tr -d ' ') GAS lines"
+  else echo "build OK — no GAS beside $1"; fi
+}
+if [ "${1:-}" = --verdict ]; then dev_verdict "$2"; exit 0; fi
+## --self-test: the verdict beside a planted compiler that never returns, stdin closed, under a timeout.
+if [ "${1:-}" = --self-test ]; then
+  d="$(mktemp -d)" || exit 1; trap 'rm -rf "$d"' EXIT
+  printf '#!/bin/sh\nexec sleep 60\n' > "$d/alatyr"; chmod +x "$d/alatyr"; printf 'a\nb\nc\n' > "$d/alatyr.s"
+  got="$(timeout 10 bash "$ROOT/scripts/dev.sh" --verdict "$d/alatyr" < /dev/null)"; got="$?:$got"
+  [ "$got" = "0:build OK — 3 GAS lines" ] || { echo "FAIL dev self-test: the verdict waits for the compiler, or miscounts: got [$got]"; exit 1; }
+  echo "ok   dev self-test: the verdict reads the GAS of the build and never runs the compiler again (#1166)"; exit 0
+fi
 
 # Logs and per-test binaries live in this checkout's own target/, never a fixed path under the shared
 # temp directory — the same rule scripts/full.sh follows and states. A fixed shared path is used by
@@ -36,7 +54,7 @@ else
   [ -x "$CC" ] || { echo "FAIL: seed created neither target/debug/alatyr nor legacy target/alatyr"; exit 1; }
   echo "bootstrap transition: dev used legacy target/alatyr; fixpoint remains the reseed decision"
 fi
-echo "build OK — $("$CC" package.al 2>/dev/null | wc -l) GAS lines"
+dev_verdict "$CC"
 
 fail=0
 for t in "$@"; do
