@@ -23,8 +23,8 @@ arg_any := ast::arg_any
 ## Do two source spans denote the same name (content equality), mirroring nameres/sema.
 ## (Duplicated from `lower.al` — a 4-line leaf so the module is self-contained; cross-module
 ## constant churn is avoided.)
-## docs/ir.md §3.8.5 — the signedness census hook (`ir::sign_row`), reachable from `lower` and its
-## children, beside `lower`'s own child module `leaf_ir` (`src/lower/leaf_ir.al`).
+## docs/ir.md §3.8.5 — the signedness census hook (`ir::sign_row`), under one name `lower` and its
+## children share.
 pub ir_sign_row := fn(who : str, op : u8, l : ptr(Expr), r : ptr(Expr), src : ptr(u8), signed : bool) { ir::sign_row(who, op, l, r, src, signed) }
 pub ir_sign_open := fn() -> bool { ir::sign_open() }
 ## docs/ir-slice-1.md §8.3 (e3) — x86's legacy signedness queries read sema's record in the current
@@ -6919,6 +6919,47 @@ qm_resolve := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, p 
   }
 }
 
+## The module of the tree that the path `[hs, hs+hl)` before a `::` names where it is spelled: the innermost
+## enclosing scope that binds its first segment answers, the package root last (Declarations §5, MOD-16;
+## #1916). `None` when that scope binds no module of the tree (a type, an intrinsic namespace, a library
+## path) or no table is published. The one resolver of a head for check and for lowering.
+pub head_module_at := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize) -> Option(ModSpan) {
+  none := Option(ModSpan).None
+  if hl == 0 { return none }
+  sm := spelling_module_at(src, hs)
+  match sm {
+    Some(m) => {
+      q := qm_resolve(decls, src, m.s, m.l, LSpan(s = hs, n = hl), 0)
+      match q {
+        QualMod::Module(a, b) => { return Option(ModSpan).Some(ModSpan(s = a, l = b)) }
+        QualMod::Text(a, b) => { return none }
+        QualMod::Unbound => { return none }
+        QualMod::Unresolved => { return none }
+      }
+    }
+    None => { return none }
+  }
+}
+
+## Whether the module `[ms, ms+ml)` itself binds the name `[ns, ns+nl)`: by a declaration of any kind, an
+## alias, or a listed projection (Modules §4.1, §4.1.1).
+pub module_binds := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, ns : usize, nl : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, ns, nl)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    if not lni_skip(decls, cnt, i, th) {
+      d := deref(decl_get(decls, i))
+      if streq(src, d.name_start, d.name_len, ns, nl) and qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) { return true }
+    }
+  }
+  lh := qm_listed_head_in(decls, src, ms, ml, LSpan(s = ns, n = nl))
+  match lh { Some(h) => { return true }; None => { return false } }
+}
+
 qm_found := fn(f : Option(QualMod)) -> bool {
   match f {
     Some(q) => { return true }
@@ -8510,10 +8551,14 @@ pub set_const_ref_module := fn(ms : usize, ml : usize) { CRM_S = ms ; CRM_L = ml
 ## the shared IR builder's `ib_global_decl` among them, must stay selectable.
 pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nm : ModSpan, on : bool) -> i64 {
   if n == 0 { return -1 }
-  hd := type_path_head(src, s, n)
+  mut hd := type_path_head(src, s, n)
   ms := nm.s
   ml := nm.l
   if hd.n == 0 and on == false { return -1 }
+  if hd.n != 0 {
+    hm := head_module_at(decls, src, hd.s, hd.n)
+    match hm { Some(m) => { hd = LSpan(s = m.s, n = m.l) }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   mut best : i64 = -1
   mut hits : i64 = 0

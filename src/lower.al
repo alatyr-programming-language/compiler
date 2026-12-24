@@ -890,6 +890,18 @@ callee_decl_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
 ## symbol for the alias spelling. An unqualified alias (`strbuf := rt`) keeps the historical unique-name
 ## fallback because binding_head_span has no qualified RHS to expand.
 callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, caller_s : usize, caller_l : usize) -> i64 {
+  ## #1916: a head that names a module of the tree from where it is spelled names that module's own
+  ## declaration or binding, never a same-named module of another scope (Declarations §5, MOD-16).
+  hm := lower_layout::head_module_at(decls, src, ms, ml)
+  match hm {
+    Some(m) => {
+      own := callee_in_module(decls, src, cs, cl, m.s, m.l)
+      if own >= 0 { return own }
+      rex := binding_callee_idx(decls, src, cs, cl, m.s, m.l)
+      if rex >= 0 { return rex }
+    }
+    None => {}
+  }
   h := qual_call_head(decls, src, ms, ml, caller_s, caller_l)
   hs := h.s
   hl := h.n
@@ -899,6 +911,23 @@ callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
   ## alias to its defining declaration; this is the same binding path used by bare imported calls.
   bi := binding_callee_idx(decls, src, cs, cl, hs, hl)
   bi
+}
+## The first function named `[cs, cs+cl)` that the module `[ms, ms+ml)` itself declares, else -1.
+callee_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, cs, cl)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    k := dni_at(cnt, j)
+    j += 1
+    if not dnh_skip(cnt, k, th) {
+      d := deref(lower_ctx::decl_get(decls, k))
+      if (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl)
+         and mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return i64(k) }
+    }
+  }
+  0 - 1
 }
 ## The module path a qualified call's spelled HEAD `[ms, ms+ml)`, written in module `[caller_s, caller_l)`,
 ## stands for: a one-segment module alias (`gc := geo::child`) expanded to its RHS path, else the head as
@@ -927,8 +956,10 @@ pub qual_callee_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
   if ri < 0 { return false }
   cp := driver::d_colon_pos(src, cs, cl)
   if cp < 0 { return false }
-  h := qual_call_head(decls, src, cs, usize(cp), ms, ml)
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
+  hm := lower_layout::head_module_at(decls, src, cs, usize(cp))
+  match hm { Some(m) => { if mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) { return true } }; None => {} }
+  h := qual_call_head(decls, src, cs, usize(cp), ms, ml)
   if mod_head_rank(src, d.mod_start, d.mod_len, h.s, h.n, ms, ml) >= 0 { return true }
   ma := plain_module_alias(decls, src, h.s, h.n, ms, ml)
   ma.n != 0 and mod_head_rank(src, d.mod_start, d.mod_len, ma.s, ma.n, ms, ml) >= 0
