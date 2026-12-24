@@ -1,4 +1,4 @@
-50
+51
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -283,5 +283,13 @@
 # and answers the fixture's `## expect: run 42`; legacy x86's emit_fn still refuses the declaration
 # initializer. The IR track takes no legacy-x86 fixes (#980):
 #     test/ir_try_agg_payload.al                         legacy build 1   default run 42   (#2183)
+#
+# It was 50 and it is 51 because #2061's fixture is new (gate run 51457562791 on
+# b27f0abf6e10cbee5006b614d4de491891dcdb61, part ir-checks, the only new row). The fixture's range starts
+# at the constant expression `1 - 2 + 3` in a `usize` context (CF-13, CT-14). The default builds it from
+# the shared IR and answers the fixture's `## expect: run 42`; legacy x86's emit_fn computes the
+# expression at run time as unsigned checked operations and traps on `1 - 2`, the defect of #1800. The
+# IR track takes no legacy-x86 fixes (#980):
+#     test/cf13_range_const_expr_bound.al                legacy run 132   default run 42   (#2061)
 #
 # Lowering the number means fixing a row, not editing this file.
