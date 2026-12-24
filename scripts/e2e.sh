@@ -7347,13 +7347,22 @@ check_located reject_enum_disc_pin_overflow 3
 build_reject repr_enum_bad
 ## §8: the same @repr representability rejection now carries a SOURCE LOCATION — sema mirrors
 ## `lower::validate_repr` faithfully (same `lower_layout` primitives: enum_repr_ty / repr_ty_is_integer /
-## repr_ty_capacity), so `check` (which never ran `validate_repr`) now REJECTS AND LOCATES a bad @repr at
+## repr_ty_max), so `check` (which never ran `validate_repr`) now REJECTS AND LOCATES a bad @repr at
 ## the enum decl, not a bare undefined/unlocated abort. `@repr(str)` (non-integer) → line 4 of repr_enum_bad.
 check_located repr_enum_bad 4
 ## §8: the NARROW-tag arm of the same representability check — an @repr(i8) enum with 129 variants
-## exceeds i8's 128-value capacity (repr_ty_capacity), so the tag can't encode every discriminant. Located
+## exceeds i8's 127 maximum (repr_ty_max), so the tag can't encode every discriminant. Located
 ## at the enum decl (line 7). Faithful sema mirror of validate_repr's variant-count > capacity branch.
 check_located repr_narrow_reject_located 7
+## Types §6.2, §8: a pinned discriminant is judged by its VALUE, not by the variant count, and a variant
+## numbered past 2^64-1 has no tag type at all. A valid pin may use all 64 bits, on every backend.
+run enum_disc_pin_high 42
+run_a64 enum_disc_pin_high 42
+run_rv64 enum_disc_pin_high 42
+run_wat enum_disc_pin_high 42
+check_located reject_repr_pin_too_wide 4
+run enum_repr_guard_false 42
+check_located reject_enum_disc_run_past_64 4
 ## §8 a layout attribute misplaced AFTER the `:` (`v : @offset(0) u32`) is a fail-loud parse error — the
 ## canonical surface is the PREFIX `@offset(0) v : u32`. Formerly silently dropped (a wrong-layout
 ## miscompile); now the build must be rejected (the forbidden alternative is a silent miscompile).
@@ -8039,6 +8048,20 @@ check_build_located reject_issue1663_ptr_mut_in_array_elem 8 "check: immutable b
 check_build_located reject_issue1663_ptr_mut_immutable_global 8 "check: immutable binding"
 check_build_located reject_dyn_over_ptr_mut_immutable 10 "check: immutable binding"
 run_x86 accept_issue1663_ptr_mut_mutable 70
+## #1700 (Functions §2.3): an `out` / `in out` argument is a place of the matching type; widening yields a
+## value. The parent accepted all five; the narrower local and element trapped, the field place crashed.
+check_build_located reject_issue1700_in_out_narrower_place 9 "type mismatch"
+check_build_located reject_issue1700_out_narrower_place 8 "type mismatch"
+check_build_located reject_issue1700_in_out_signedness 7 "type mismatch"
+check_build_located reject_issue1700_in_out_field_place 8 "type mismatch"
+check_build_located reject_issue1700_in_out_element_place 7 "type mismatch"
+run issue1700_matching_place_and_widening 42
+run_a64 issue1700_matching_place_and_widening 42
+run_rv64 issue1700_matching_place_and_widening 42
+run_wat issue1700_matching_place_and_widening 42
+run issue1700_global_place_after_block 42
+run_a64 issue1700_global_place_after_block 42
+run_rv64 issue1700_global_place_after_block 42
 ## Issue #429 (Types §7 / Stdlib appendix §3.6 / Memory §3.3) — `str` IS the slice `[u8]`, so an
 ## element store into a `str` place is refused whatever the BINDING says: the AND rule reads a
 ## dereference step's permission off the POINTEE, and the writable slice spelling is `[mut T]`.
@@ -10400,6 +10423,23 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+run ir_byte_ptr_field 42
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
+run ir_deref_expr_place 42
+check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
+## #2239: `ptr(p)` of an aggregate parameter; aarch64 and riscv64 answered 1 and wasm trapped before.
+run ir_param_addr 42
+run_a64 ir_param_addr 42
+run_rv64 ir_param_addr 42
+run_wat ir_param_addr 42
+check_ir_took ir_param_addr len_of grow push rd both main
+## #2240: the built-in `str_eq(a, b)`, and `panic(msg)` of a runtime `str` (Stdlib appendix §1.1, §3.6).
+run ir_str_eq_call 42
+check_ir_took ir_str_eq_call at kw either pick cnt main
+run ir_panic_str 1
+check_ir_took ir_panic_str at main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
@@ -12846,6 +12886,18 @@ run lone_underscore_discard 42
 run_a64 lone_underscore_discard 42
 run_rv64 lone_underscore_discard 42
 run_wat lone_underscore_discard 42
+## #1657 (Declarations §3.1, Types §4.1): a value of one generic instance does not initialize a binding
+## annotated with another. The parent accepted all five and ran them (the narrower one to 44, from 300).
+check_build_located reject_issue1657_option_other_brand 9 "type mismatch"
+check_build_located reject_issue1657_option_narrower 7 "type mismatch"
+check_build_located reject_issue1657_result_error_type 9 "type mismatch"
+check_build_located reject_issue1657_user_generic_nested 8 "type mismatch"
+check_build_located reject_issue1657_variant_of_other_instance 5 "type mismatch"
+run issue1657_same_instance_accepted 42
+run_a64 issue1657_same_instance_accepted 42
+run_rv64 issue1657_same_instance_accepted 42
+run_wat issue1657_same_instance_accepted 42
+check_build_located reject_issue1657_after_unsettled_sources 27 "type mismatch"
 ## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
 ## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
 ## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.

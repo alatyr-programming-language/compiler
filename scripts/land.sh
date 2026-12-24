@@ -310,6 +310,40 @@ pr_deviation_issues_closed_by_pr_check() { # table-text pr-text -> 0 clean, 1 RE
   return 1
 }
 
+## GitHub closes an issue from a COMMIT message as readily as from the PR body, and with no word boundary
+## before the keyword: a commit saying `Closes #1705` under a body saying `Refs #1705` closed it, and so
+## did the title "fixtures for the fail-closed #1719 refusal" (#1750). So the title and every landed
+## commit message are read whole, line breaks as spaces, and a keyword for an issue the PR body does not
+## itself close is refused. The body's own markers keep the word boundary, as in the check above.
+## A stacked PR carries the commits of the PRs under it, and each of those closes its own issue: the
+## caller then passes their bodies too (land_stack_bodies).
+CLOSING_KW_RE='(close[sd]?|fix(e[sd])?|resolve[sd]?)([[:space:]]*:[[:space:]]*|[[:space:]]+)((https://github\.com/)?alatyr-programming-language/compiler(/issues/|/pull/|#)|#)[0-9]+'
+pr_commit_closing_check() { # object message pr-body -> 0 clean, 1 REFUSE
+  local hits closing n k bad=0
+  hits="$(printf '%s\n' "$2" | tr '\n' ' ' | grep -oiE "$CLOSING_KW_RE")"
+  [ -n "$hits" ] || return 0
+  closing="$(printf '%s\n' "$3" | grep -oiE "(^|[^[:alnum:]_-])$CLOSING_KW_RE" | grep -oE '[0-9]+$' | sort -u)"
+  while IFS= read -r k; do
+    n="${k##*[!0-9]}"
+    printf '%s\n' "$closing" | grep -qx "$n" && continue
+    echo "  REFUSE: $1 says \"$k\", so landing it closes #$n, which the PR body does not close (#1750)."
+    echo "          Reword it (\`Refs #$n\`), or make the body's marker close #$n if the PR completes it."
+    bad=1
+  done <<< "$hits"
+  return "$bad"
+}
+
+## The bodies of the PRs that GitHub associates with <commit> and that <head> contains whole: their head
+## is <head> or an ancestor of it. A PR stacked ABOVE <head> is not one: its content does not land here.
+land_stack_bodies() { # commit head -> bodies on stdout; 1 GitHub did not answer
+  local rows h b
+  rows="$(gh api "repos/$REPO/commits/$1/pulls" --jq '.[] | [.head.sha, ((.body // "") | @base64)] | @tsv' 2>/dev/null)" || return 1
+  while IFS=$'\t' read -r h b; do
+    [ -n "$h" ] && git merge-base --is-ancestor "$h" "$2" 2>/dev/null || continue
+    printf '%s' "$b" | base64 -d; echo
+  done <<< "$rows"
+}
+
 ## The deviation table as it will stand on main once the PR lands: the one at a clean merge of <head> into
 ## <base>, else (a conflict, or no table in the merge) the head's own (#2064). The head alone is not it: a
 ## PR branched before main closed an issue and dropped its line still carries that line, which the merge
@@ -805,6 +839,7 @@ LAND_TAIL_RETIRE_RE='^(scripts/seed_forms\.tsv|scripts/seed_forms/[a-z0-9_]+\.al
 ## and `fl_shape_ok` holds each file to its own direction (a floor never down, a ceiling never up).
 LAND_TAIL_FLOORS_RE='^(scripts/ir_census\.src\.baseline|scripts/ir_census\.targets\.baseline|scripts/ir_census\.x86legacy\.baseline)$'
 main_provenance_step() { # parent-count pr-merged(yes|no|-) changed-paths commit
+  [ "$2" = landed ] && return 0
   if [ "$1" -ge 2 ]; then
     [ "$2" = yes ] && return 0
     echo "  REFUSE: main's merge $4 merges a head that is not the head of any PR merged into main."
@@ -832,6 +867,24 @@ main_provenance_step() { # parent-count pr-merged(yes|no|-) changed-paths commit
   echo "          Land it through a PR, or, if the owner accepts it as it is, re-run with"
   echo "          ALATYR_LAND_ACCEPT_BASE=<origin/main's full sha> to acknowledge it for this one landing."
   return 1
+}
+## Is <commit> ITSELF what GitHub records as the merge commit of a PR merged into main (#2017)? A PR merged
+## by fast-forward is: no commit merges its head, the head is main's tip and is recorded as the merge
+## commit, so the walk above read #1989's d205e80b as a direct push and stopped the queue. Input: the PRs
+## GitHub associates with the commit, one per line: merged-at, base branch, merge commit, TAB-separated.
+main_provenance_landed() { # commit pr-rows -> 0 landed as a PR, 1 not
+  [ -n "$1" ] && printf '%s\n' "$2" | awk -F'\t' -v c="$1" '$1 != "" && $2 == "main" && $3 == c { f = 1 } END { exit !f }'
+}
+## The PR a merge names in its subject (`merge #N: ...`). When a PR landed inside another one, GitHub's
+## commits/<head>/pulls answers with either of them, one per call and at random (#2290), so a list without
+## the head's own PR proves nothing: PR N itself is then asked. The number only picks the PR to ask; what
+## proves the merge is GitHub's record of that PR, checked by main_provenance_pr_ok.
+main_provenance_subject_pr() { # subject -> N on stdout; 1 the subject names none
+  local n; n="$(printf '%s\n' "$1" | sed -n '1s/^merge #\([1-9][0-9]*\): .*$/\1/p')"
+  [ -n "$n" ] && printf '%s\n' "$n"
+}
+main_provenance_pr_ok() { # second-parent "merged-at TAB base-branch TAB head" -> 0 that PR merged it, 1 not
+  [ -n "$1" ] && printf '%s\n' "$2" | awk -F'\t' -v h="$1" 'NR == 1 && $1 != "" && $2 == "main" && $3 == h { f = 1 } END { exit !f }'
 }
 ## Is a return-4 commit a retirement in fact? Input: its `git diff-tree --name-status -r` lines and the
 ## +/- lines of its scripts/seed_forms.tsv diff. It modifies the registry, deletes at least one planted
@@ -1689,7 +1742,7 @@ oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=290  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177
+LAND_SELFTEST_EXPECTED=320  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2154,7 +2207,70 @@ Not a bullet.
   attribution_trailer_check 'commit indented' "$(printf '%s\n%s' 'fix(x): y' '   Co-Authored-By: X <x@y>')" >/dev/null 2>&1
   [ $? = 1 ]; _ck $? attribution-allowed-an-indented-trailer
 
+  # ---- 6b · the author and committer of a landed commit are the owner's (#1333). The constants are
+  # replaced by planted ones, so no address is spelled here; the real ones are proved to be digests.
+  [ "${#OWNER_EMAIL_SHA256}" = 64 ] && [ "${#WEB_COMMITTER_EMAIL_SHA256}" = 64 ]; _ck $? identity-constants-are-no-sha256
+  local id_o="$OWNER_EMAIL_SHA256" id_w="$WEB_COMMITTER_EMAIL_SHA256"
+  OWNER_EMAIL_SHA256="$(email_sha256 owner@example.invalid)"; WEB_COMMITTER_EMAIL_SHA256="$(email_sha256 web@example.invalid)"
+  commit_identity_check c Owner@example.invalid owner@example.invalid >/dev/null; _ck $? identity-refused-the-owner
+  commit_identity_check c owner@example.invalid web@example.invalid >/dev/null; _ck $? identity-refused-a-web-commit-of-the-owner
+  out="$(commit_identity_check 'commit deadbeef' rv@local owner@example.invalid)"; [ $? = 1 ]; _ck $? identity-allowed-a-foreign-author
+  case "$out" in *rv@local*) _ck 1 identity-printed-the-address ;; *'commit deadbeef has a foreign author address'*) _ck 0 x ;;
+                 *) _ck 1 identity-did-not-name-the-commit-and-field ;; esac
+  commit_identity_check c owner@example.invalid rv@local >/dev/null; [ $? = 1 ]; _ck $? identity-allowed-a-foreign-committer
+  commit_identity_check c web@example.invalid web@example.invalid >/dev/null; [ $? = 1 ]; _ck $? identity-allowed-the-web-address-as-author
+  commit_identity_check c '' '' >/dev/null; [ $? = 1 ]; _ck $? identity-allowed-an-empty-address
+  OWNER_EMAIL_SHA256="$id_o"; WEB_COMMITTER_EMAIL_SHA256="$id_w"
+
+  # ---- 6c · a commit message closes no issue the PR body only references (#1750). ----------
+  out="$(pr_commit_closing_check 'commit deadbeef' "$(printf 'fix(x): y\n\nWhy.\n\nCloses #1705')" 'Refs #1705')"
+  [ $? = 1 ]; _ck $? closing-keyword-allowed-under-a-Refs-body
+  case "$out" in *'commit deadbeef'*'#1705'*) _ck 0 x ;; *) _ck 1 closing-keyword-refusal-did-not-name-commit-and-issue ;; esac
+  pr_commit_closing_check c "$(printf 'fix(x): y\n\nCloses #1705')" "$(printf 'Text.\n\nCloses #1705')" >/dev/null
+  _ck $? closing-keyword-refused-under-a-Closes-body
+  pr_commit_closing_check c 'test(sema): fixtures for the fail-closed #1719 refusal' 'Refs #1719' >/dev/null
+  [ $? = 1 ]; _ck $? closing-keyword-inside-a-hyphenated-word-allowed
+  pr_commit_closing_check c 'fix: x' 'Refs #1719, a fail-closed #1719 refusal' >/dev/null &&
+    ! pr_commit_closing_check c 'closes #1719' 'Refs #1719, a fail-closed #1719 refusal' >/dev/null
+  _ck $? a-hyphenated-word-in-the-body-read-as-its-closing-marker
+  pr_commit_closing_check c "$(printf 'fix(x): y\n\nThis fixes\n#12 at last')" 'Closes #13' >/dev/null
+  [ $? = 1 ]; _ck $? closing-keyword-across-a-line-break-or-for-another-issue-allowed
+  pr_commit_closing_check c 'fix: Resolves: alatyr-programming-language/compiler#12' 'Refs #12' >/dev/null
+  [ $? = 1 ]; _ck $? closing-keyword-with-the-repository-name-allowed
+  pr_commit_closing_check c "$(printf 'fix(x): y (#12)\n\nFixed as #12 asks. Refs #12')" 'Refs #12' >/dev/null
+  _ck $? a-plain-mention-was-read-as-a-closing-keyword
+
+  # A stack: the PR under this one closes its own issue in its own commit; a PR above it lends nothing.
+  local sg="$st/stack" sc
+  git init -q "$sg" && for sc in a b c; do
+    GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t \
+      git -C "$sg" -c commit.gpgsign=false commit -q --no-verify --allow-empty -m "$sc" && git -C "$sg" tag "$sc"
+  done
+  out="$( cd "$sg" && REPO=x/y
+    gh() { printf '%s\t%s\n' "$(git rev-parse a)" "$(printf 'Closes #1' | base64)" \
+             "$(git rev-parse c)" "$(printf 'Closes #3' | base64)"; }
+    land_stack_bodies a b | tr '\n' '|' )"
+  [ "$out" = 'Closes #1|' ]; _ck $? "stack-bodies-are-not-those-of-the-PRs-under-the-head($out)"
+  pr_commit_closing_check c 'Closes #1' "$(printf 'Refs #2\nCloses #1')" >/dev/null; _ck $? closing-keyword-of-a-stacked-member-refused
+  ( cd "$sg" && gh() { return 1; }; land_stack_bodies a b ) >/dev/null 2>&1; [ $? = 1 ]; _ck $? an-unanswered-stack-query-read-as-no-bodies
+
   # ---- 7 · provenance of origin/main's tip. ------------------------------------------------
+  # A PR merged by fast-forward (#2017): GitHub records the tip itself as the merge commit.
+  local ff=d205e80bb4a3054301d00e69ff1b94d85836eb24 fr='2026-12-04T07:16:41Z' ft=$'\t'
+  main_provenance_landed "$ff" "$fr${ft}main$ft$ff" && main_provenance_step 1 landed src/x.al ff >/dev/null
+  _ck $? provenance-refused-a-fast-forwarded-PR
+  main_provenance_landed "$ff" "${ft}main$ft$ff"; [ $? = 1 ]; _ck $? provenance-took-an-open-PR-as-landed
+  main_provenance_landed "$ff" "$fr${ft}side$ft$ff"; [ $? = 1 ]; _ck $? provenance-took-a-PR-merged-into-another-branch
+  main_provenance_landed "$ff" "$fr${ft}main${ft}deadbeef"; [ $? = 1 ]; _ck $? provenance-took-a-commit-inside-a-PR-as-its-merge
+  main_provenance_landed "$ff" ''; [ $? = 1 ]; _ck $? provenance-took-a-commit-of-no-PR-as-landed
+  # GitHub named another PR that contains the merged head (#2290): the PR of the subject is asked.
+  [ "$(main_provenance_subject_pr 'merge #2232: lane/irC-2048')" = 2232 ]; _ck $? provenance-read-no-PR-from-a-merge-subject
+  ! main_provenance_subject_pr 'merge: main into lane/x (#7)' >/dev/null && ! main_provenance_subject_pr '' >/dev/null
+  _ck $? provenance-read-a-PR-from-a-subject-that-names-none
+  main_provenance_pr_ok 5d1af55e "$fr${ft}main${ft}5d1af55e"; _ck $? provenance-refused-the-PR-of-the-subject
+  main_provenance_pr_ok 5d1af55e "$fr${ft}main${ft}fd94249c"; [ $? = 1 ]; _ck $? provenance-took-a-PR-with-another-head
+  main_provenance_pr_ok 5d1af55e "${ft}main${ft}5d1af55e"; [ $? = 1 ]; _ck $? provenance-took-an-unmerged-PR-of-the-subject
+  main_provenance_pr_ok 5d1af55e "$fr${ft}side${ft}5d1af55e"; [ $? = 1 ]; _ck $? provenance-took-a-PR-of-the-subject-merged-elsewhere
   main_provenance_step 2 yes '' m1 >/dev/null 2>&1; _ck $? provenance-refused-a-PR-merge
   main_provenance_step 2 no '' m2 >/dev/null 2>&1; [ $? = 1 ]; _ck $? provenance-allowed-a-merge-of-no-PR
   out="$(main_provenance_step 1 - docs/ir-slice-3.md 3381d25 2>&1)"
@@ -2925,7 +3041,7 @@ PR_REF="refs/remotes/pr/$PR"
 land_fetch_pr_ref origin "$PR" "$PR_REF" \
   || die "fetch failed: could not update $PR_REF from origin refs/pull/$PR/head (or origin main)"
 git rev-parse --verify -q "$PR_REF" >/dev/null || die "no selected PR head on origin"
-BASE="$(git rev-parse origin/main)"
+BASE="$(git rev-parse refs/remotes/origin/main)"
 HEAD_SHA="$(git rev-parse "$PR_REF")"
 [ "$HEAD_SHA" = "$HEAD_OID" ] || die "selected PR head changed while fetching"
 ## The merge queue (#1127) names the head its reviewer approved; any other object is not this landing's.
@@ -2956,17 +3072,30 @@ while :; do
       2>/dev/null)" || die "could not ask GitHub which PR merged $prov_p2; provenance unknown, refusing"
     case "$prov_count" in ''|*[!0-9]*) die "unreadable PR association for $prov_p2; refusing" ;; esac
     [ "$prov_count" -ge 1 ] && prov_v=yes || prov_v=no
+    if [ "$prov_v" = no ] && prov_n2="$(main_provenance_subject_pr "$(git log -1 --format=%s "$prov_c")")"; then
+      prov_rows="$(gh api "repos/$REPO/pulls/$prov_n2" --jq '[.merged_at // "", .base.ref, .head.sha] | @tsv' 2>/dev/null)" ||
+        die "could not ask GitHub about #$prov_n2, which $prov_c names; provenance unknown, refusing"
+      if main_provenance_pr_ok "$prov_p2" "$prov_rows"; then prov_v=yes; fi
+    fi
   else
     prov_files="$(git diff-tree --no-commit-id --name-only -r "$prov_c")"
   fi
-  main_provenance_step "$prov_np" "$prov_v" "$prov_files" "$(git rev-parse --short "$prov_c")"; prov_rc=$?
+  prov_out="$(main_provenance_step "$prov_np" "$prov_v" "$prov_files" "$(git rev-parse --short "$prov_c")")"; prov_rc=$?
+  if [ "$prov_rc" = 1 ]; then
+    prov_rows="$(gh api "repos/$REPO/commits/$prov_c/pulls" \
+      --jq '.[] | [.merged_at // "", .base.ref, .merge_commit_sha // ""] | @tsv' 2>/dev/null)" ||
+      die "could not ask GitHub which PR landed $prov_c; provenance unknown, refusing"
+    if main_provenance_landed "$prov_c" "$prov_rows"; then prov_v=landed; prov_rc=0; prov_out=; fi
+  fi
+  [ -z "$prov_out" ] || printf '%s\n' "$prov_out"
   if [ "$prov_rc" = 4 ]; then
     seed_retirement_commit_ok "$prov_c" && prov_rc=3 || prov_rc=1
   elif [ "$prov_rc" = 5 ]; then
     ir_floors_commit_ok "$prov_c" && prov_rc=3 || prov_rc=1
   fi
   case "$prov_rc" in
-    0) echo "  $(git rev-parse --short "$prov_c") merges a PR head GitHub records as merged into main"
+    0) if [ "$prov_v" = landed ]; then echo "  $(git rev-parse --short "$prov_c") is itself the merge commit GitHub records for a PR merged into main (#2017)"
+       else echo "  $(git rev-parse --short "$prov_c") merges a PR head GitHub records as merged into main"; fi
        ## #2074: a merge that carries the previous landing's follow moves the baselines by exactly
        ## the gate lines it quotes, and no member moved them.
        follow_merge_ok "$prov_c"; prov_fm=$?
@@ -3007,12 +3136,20 @@ CHANGED="$(git diff --name-only "$BASE...$HEAD_SHA")"
 PR_BODY="$(gh pr view "$PR" -R "$REPO" --json body --jq .body 2>/dev/null)" || die "could not read the selected PR body"
 message_shape_check "PR #$PR body" "$PR_BODY" || shape_fail=1
 attribution_trailer_check "PR #$PR body" "$PR_BODY" || shape_fail=1
+PR_TITLE="$(gh pr view "$PR" -R "$REPO" --json title --jq .title 2>/dev/null)" && [ -n "$PR_TITLE" ] ||
+  die "could not read the selected PR title"
+pr_commit_closing_check "the title of PR #$PR" "$PR_TITLE" "$PR_BODY" || shape_fail=1
 for c in $(git rev-list "$BASE..$HEAD_SHA"); do
   COMMIT_OBJECT="$(git cat-file commit "$c")" || die "could not read commit $c"
   COMMIT_MESSAGE="${COMMIT_OBJECT#*$'\n\n'}"
   COMMIT_BODY="${COMMIT_MESSAGE#*$'\n\n'}"
   message_shape_check "commit $c" "$COMMIT_BODY" || shape_fail=1
   attribution_trailer_check "commit $c" "$COMMIT_MESSAGE" || shape_fail=1
+  if ! CLOSING_OUT="$(pr_commit_closing_check "commit $c" "$COMMIT_MESSAGE" "$PR_BODY")"; then
+    STACK_BODIES="$(land_stack_bodies "$c" "$HEAD_SHA")" || die "could not ask GitHub which PRs hold commit $c"
+    pr_commit_closing_check "commit $c" "$COMMIT_MESSAGE" "$PR_BODY"$'\n'"$STACK_BODIES" || shape_fail=1
+  fi
+  commit_identity_check "commit $c" "$(git show -s --format=%ae "$c")" "$(git show -s --format=%ce "$c")" || shape_fail=1
 done
 # A feature PR and an oracle regeneration are separate review objects. Checking each oracle commit in
 # isolation is not enough: a PR can otherwise hide a feature change beside an oracle-only commit, and

@@ -87,7 +87,7 @@ truncation_error := fn(in out a : rt::Arena, path_cstr : usize, cap : usize) {
 ## with a short read uses this; the callers that must also FAIL (the process environment, which is
 ## handed to execve) call `read_proc_lim` and act on the flag themselves.
 pub read_proc := fn(in out a : rt::Arena, path_cstr : usize, cap : usize) -> str {
-  mut tr := 0
+  mut tr : usize = 0
   s := read_proc_lim(a, path_cstr, cap, tr)
   if tr != 0 { truncation_error(a, path_cstr, cap) }
   return s
@@ -586,7 +586,7 @@ pub link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usize,
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the emitted assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -628,7 +628,7 @@ assemble_object := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usi
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the library assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -648,7 +648,7 @@ build_static_archive := fn(in out a : rt::Arena, out : str, gbase : usize, glen 
   obj := cat2(a, out, ".o")
   ao := assemble_object(a, obj, gbase, glen)
   if ao != 0 { return ao }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -670,7 +670,7 @@ build_shared_library := fn(in out a : rt::Arena, out : str, gbase : usize, glen 
   obj := cat2(a, out, ".o")
   ao := assemble_object(a, obj, gbase, glen)
   if ao != 0 { return ao }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -959,7 +959,7 @@ link_exe_split := fn(in out a : rt::Arena, out : str, paths : str, gbase : usize
   ## ld argv, per-span `.s`/`.o` name buffers), kept off the shared `a` where the span table + GAS live.
   mut sc := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(sc, 16777216)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(sc, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(sc, environ)
@@ -4450,7 +4450,7 @@ build_and_run := fn(in out a : rt::Arena, outp : str, keep_artifacts : bool, gba
     ak += 1
   }
   wword(av + ak * 8, 0)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4480,7 +4480,7 @@ cross_link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usiz
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the emitted cross-target assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4502,7 +4502,7 @@ cross_link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usiz
 }
 
 cross_run_exe := fn(in out a : rt::Arena, out : str, backend : usize) -> usize {
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4605,7 +4605,7 @@ run_all_manifest_targets := fn(in out a : rt::Arena, pkg_al : str, cmd : str, n 
     return 19
   }
   exe_c := cstr(a, exe)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)

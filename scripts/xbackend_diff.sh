@@ -486,6 +486,16 @@ wat_site_info() { # k < in.wat — prints "comment TAB function" for the k-th si
       print "$c\t$f\n"; last }' "$1"
 }
 
+## The base when none is passed: the merge base with origin/main, by its FULL name (#2102), because the
+## short one resolves a pushed tag of that name first; else with the local main; else empty.
+xb_resolve_base() { # checkout -> commit on stdout, the ref it was measured against on stderr
+  local r
+  for r in refs/remotes/origin/main refs/heads/main; do
+    git -C "$1" merge-base "$r" HEAD 2>/dev/null && { echo "xbackend diff: the base is the merge base with $r" >&2; return 0; }
+  done
+  return 0
+}
+
 ## The split, as a function so the self-test can drive it without a corpus walk.
 ## Echoes four numbers: existing-paths existing-rows new-paths new-rows.
 ## `N/A-TARGET`, `HW-DEFINED` and `RAW-ESCAPE` leave the queue entirely (they are documented
@@ -999,6 +1009,13 @@ if [ "$MODE" = selftest ]; then
      "$(xb_rows() { return 1; }; o="$(xb_x86fix_base "$XF_C" "$T/xfm" "$XB" 2>/dev/null)"; echo "rc=$? [$o]")" "rc=2 []"
   rm -f "$XB/test/fx.al"
   ok "x86fix: no fixture at the base holds nothing" "$(xf "${FIXED_ROWS[@]}")" ""
+  ## A pushed tag named origin/main, at HEAD here, is never the base (#2102).
+  mkdir -p "$T/tagbase" && ( cd "$T/tagbase" && git init -q && git config user.email xb@example.invalid && git config user.name xb &&
+    git config commit.gpgsign false && git commit -q --no-verify --allow-empty -m base &&
+    git update-ref refs/remotes/origin/main HEAD && git commit -q --no-verify --allow-empty -m head && git tag origin/main ) >/dev/null 2>&1
+  ok "base: a tag named origin/main is not read, and the ref is named" \
+     "$(xb_resolve_base "$T/tagbase" 2>&1 | tr '\n' ' ')" \
+     "$(git -C "$T/tagbase" rev-parse HEAD~1) xbackend diff: the base is the merge base with refs/remotes/origin/main "
   if [ "$fails" = 0 ]; then echo "xbackend_diff self-test: $ran/$ran ok"; exit 0; fi
   echo "xbackend_diff self-test: $fails of $ran check(s) FAILED — this script's output proves nothing"
   exit 3
@@ -1107,8 +1124,7 @@ else
   ## split works from a bare `--ratchet` with nothing passed. On main itself the merge base IS the
   ## head, the diff is empty, and nothing counts as new — which is right: main has no pending
   ## additions, so every row there is on the line.
-  BASE_REV="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null \
-           || git -C "$ROOT" merge-base main HEAD 2>/dev/null || true)"
+  BASE_REV="$(xb_resolve_base "$ROOT")"
   [ -n "$BASE_REV" ] && NEWPATHS="$(git -C "$ROOT" diff --diff-filter=A --name-only "$BASE_REV"...HEAD -- 'test/*.al' 2>/dev/null)"
 fi
 ## Which existing paths does an x86_64 fix newly disagree on, with every twin row a listed trap or

@@ -74,7 +74,7 @@ run_help_version() {
   # cheap pre-build stage instead of going red here with a diagnostic that never names a version.
   # The revision is a TARGET, not conformance (compiler#1000; spec 9438d00, Overview §6 and TOOL-21):
   # the line says so and names where the known deviations are published (#1126 S3).
-  printf 'alatyr 0.8.23, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
+  printf 'alatyr 0.8.24, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
   version_ok=1
   for arg in --version -V version; do
     (cd "$tmp" && "$CC" "$arg") >"$out" 2>"$err"
@@ -3762,10 +3762,26 @@ run_pkg_exit issue1753_method_recv_scoped issue1753-method-recv-scoped 42
 # module: `pick(mk())` is judged against the root's own `pick(u64)` and refused. #1755's first head
 # (e43bebee) counted `zed::pick` into an overload set, skipped the check and answered 206.
 run_pkg_check_build_located issue1746_bare_call_foreign_module_reject 4 main "type mismatch"
+# Issue #1657 control, Modules §4.1 — a type projected, or named through a `pub T := a::T` alias, is one
+# argument of a generic instance, beside an unrelated `other::T`: the one error is the real one after it.
+run_pkg_check_build_located issue1657_after_reexported_argument_reject 4 main "type mismatch"
+# #1700 (Functions §2.3, Types §4.1): the struct of a field place is found by its declaration. Two modules
+# declare `S` with other field types; a lookup by name judged the control by the other one's field.
+run_pkg_exit issue1700_same_named_struct issue1700-same-named-struct 42
+run_pkg_check_build_located issue1700_same_named_struct_reject 7 main "type mismatch"
 # #1915 review / #1920 — a bare call through `f := other::h`, a binding that renames a GENERIC function
 # and shadows the ancestor's own `f`, is refused at the call by `check` and `build` alike. #1915's head
 # cbc4e1a5 accepted it in `check` and the build failed at the linker (undefined `other__h`, rc 14).
 run_pkg_check_build_located issue1915_renamed_generic_alias_reject 2 geo__child "a call through \`f\`, an alias that renames a generic function (\`f := M::g\`, Modules §4.1), is not supported yet, #1920 — call the generic function by its own name or path"
+# Issue #1922 / Modules §5, Declarations §6.2 — a listed projection binds each name in its own module, so a
+# declaration, or another projection, of one of them there is a second binding. The parent accepted both
+# reject packages. The control's two `twice` differ in signature, an overload set.
+run_pkg_check_build_located issue1922_decl_beside_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1922_projection_beside_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1922_decl_beside_alias_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1777_alias_then_projection_reject 2 main "duplicate name"
+run_pkg_check_build_located issue1777_projection_then_alias_reject 2 main "duplicate name"
+run_pkg_exit issue1922_projection_overload issue1922-projection-overload 42
 
 run_tool15_manifest_handle
 
