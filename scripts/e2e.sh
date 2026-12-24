@@ -11224,6 +11224,9 @@ run ir_inst_ptr_app 42
 check_ir_took ir_inst_ptr_app in_arena main put__i64 second__i64 take__i64
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
+## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
+run ir_tail_match_struct 42
+check_ir_took ir_tail_match_struct three pick held name main
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

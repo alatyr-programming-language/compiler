@@ -5377,7 +5377,7 @@ ib_arms_ok := fn(bp : ptr(mut IbB), scr : ptr(Expr), arms : Option(ptr(mut Arm))
       Some(gq) => {
         arm := deref(ast::arm_p(gq))
         if arm.wild != 0 and arm.wild != 1 and arm.wild != 5 and arm.wild != 6 { ib_refuse_expr(bp, scr, NyWhy.NwOutside); return false }
-        if md == 2 and stmt_any(arm.body_stmts) { ib_refuse_expr(bp, scr, NyWhy.NwOutside); return false }
+        if md >= 2 and stmt_any(arm.body_stmts) { ib_refuse_expr(bp, scr, NyWhy.NwOutside); return false }
         n = n + 1
         g = arm.next
       }
@@ -5540,7 +5540,7 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
   }
 }
 ## One arm's body in a scope of its own: its bindings, then its statements (`md` 0), its statements in
-## tail position (1), or its value moved into `res` (2).
+## tail position (1), its value moved into `res` (2), or its value returned as the function's result (3).
 ib_arm_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arm : Arm, md : u8, res : Option(VRegId), rk : IbKS, eo : Option(IbSt), fro : Option(FrameId)) {
   mark := ib_scope_mark(bp)
   match eo {
@@ -5563,6 +5563,7 @@ ib_arm_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arm 
         None => {}
       }
     }
+    if md == 3 { ib_ret_expr(bp, a, arm.body) }
     if md == 1 { ib_bs_tail(bp, a, arm.body_stmts) }
     if md == 0 { ib_bs(bp, a, arm.body_stmts) }
   }
@@ -9968,6 +9969,7 @@ ib_bs_tail_block := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : Option(ptr(m
 ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   bv : IbB = deref(bp)
   if bv.rn != 0 {
+    if ib_ret_branches(bp, a, e) { return }
     ## #1622: a view result — the pair built in (or held by) a frame object, whose address `ret` carries.
     rvo : Option(IbVEl) = ib_view_type_elem(bv.decls, bv.src, a, bv.rs, bv.rn)
     match rvo {
@@ -10011,6 +10013,45 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   rk := IbKS(ty = fn_ret_ty(ib_b_f(bp)), sg = fn_ret_sg(ib_b_f(bp)))
   vo : Option(VRegId) = ib_value_at(bp, a, e, rk)
   match vo { Some(v) => { ib_ret_value(bp, a, v, e) }; None => {} }
+}
+## #2315: an aggregate or view result that is the value of a `match` or an `if`, or a branch of one that
+## diverges (`panic(…)`). Such a value has no vreg to meet in, so each branch returns its own (Control
+## Flow §3: the value is the taken branch's), as the same `match` written as the last statement does.
+## Answers false, with nothing built, for any other expression.
+ib_ret_branches := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Match(scr, arms) => { ib_match(bp, a, scr, arms, 3, Option(VRegId).None, ib_bool_ks()); return true }
+    Expr::If(c, t, x) => { ib_ret_if(bp, a, c, t, x); return true }
+    Expr::Call(cs, cl, na, ah) => {
+      if lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl) != "panic" { return false }
+      co : CallOut = ib_bx_panic(bp, a, e, na, ah)
+      return true
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  false
+}
+## `if c { t } else { x }` as an aggregate or view result: each branch returns its own value.
+ib_ret_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : ptr(Expr), x : ptr(Expr)) {
+  co : Option(VRegId) = ib_bool_operand(bp, a, c)
+  match co {
+    Some(cv) => {
+      ib_open_if(bp, a, cv)
+      ib_b_set_term(bp, false)
+      ib_ret_expr(bp, a, t)
+      if ib_b_failed(bp) { return }
+      ib_plain(bp, a, Op.OpElse)
+      ib_b_set_term(bp, false)
+      ib_ret_expr(bp, a, x)
+      if ib_b_failed(bp) { return }
+      ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, true)
+    }
+    None => {}
+  }
 }
 ## What the result convention says of an aggregate result type `[s, s+n)`: the word count it is
 ## returned in (a view, an enum, or a WORD-tier struct of one to eight word scalars, the register set),
