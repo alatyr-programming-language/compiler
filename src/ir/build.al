@@ -2683,7 +2683,11 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
       ## #1728: a float argument would leave in an integer register, where a legacy callee does not
       ## look for it; the callee's float parameter is refused on the IR side (`CSigParamFloat`).
       if ib_param_may_be_float(ib_b_decls(bp), ib_b_src(bp), cd, pm) { ib_refuse_expr(bp, ae, NyWhy.NwOutside); return Option(VRegId).None }
-      if pm.pmode == 0 { return ib_value_at(bp, a, ae, want) }
+      if pm.pmode == 0 {
+        ro : Option(VRegId) = ib_recv_ref(bp, a, e, pm, ae, want)
+        match ro { Some(rv) => { return ro }; None => { if ib_b_failed(bp) { return ro } } }
+        return ib_value_at(bp, a, ae, want)
+      }
       ## #1626: a fixed-array parameter takes an address, the callee's convention (`ib_build_one`).
       ## #1632: which one is the parameter's direction (Functions §4.1, docs/ir.md §3.7). An `out` /
       ## `in out` one takes the caller's place itself: the array local, parameter or field. An `in`
@@ -2786,6 +2790,51 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
   ## the convention does not pass — its type, or its mode (an `in` array, a `...T` rest).
   if ast::param_by_place(pm) or ast::param_array_by_place(pm) { return ib_no_call(bp, e, Construct.ECallArgMode) }
   ib_no_call(bp, e, Construct.ECallArgType)
+}
+## #2274: a method's receiver `r.m(…)` where `m` takes `ptr([mut] R)` and `r` is a value `R` is passed by
+## the address of its own place (Types §4.5, auto-ref), so the method's writes reach the caller. None when
+## `ae` is no receiver, the parameter is no pointer to an aggregate, or `ae` names no place of type `R`: a
+## pointer receiver is the exact match and goes as the value it is. A layout the legacy readers of the
+## pointee do not share is no such place either (`ptr(r)` has the same limit, `ib_bx_addr_of`).
+ib_recv_ref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pm : Param, ae : ptr(Expr), want : IbKS) -> Option(VRegId) {
+  none := Option(VRegId).None
+  if not kty_is_ptr(want.ty) or not ib_is_receiver(ib_b_src(bp), e, ae) { return none }
+  po : Option(IbSpan) = ib_pointee(bp, pm.ts, pm.tl)
+  match po {
+    Some(ps) => {
+      sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
+      match sto {
+        Some(st) => {
+          if not ib_st_is_enum(bp, st) and not ib_struct_word(bp, a, st) { return none }
+          plo : Option(IbPlace) = ib_by_place_arg(bp, a, ae)
+          match plo {
+            Some(pl) => { if pl.di == st.di { return Option(VRegId).Some(ib_place_ptr(bp, a, pl)) } }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  none
+}
+## Is `ae` the receiver of the method call `e`, spelled `ae.m(…)`? The parser keeps the call as `m(ae, …)`
+## with the callee's own span, which a `.` precedes only in the method spelling.
+ib_is_receiver := fn(src : ptr(u8), e : ptr(Expr), ae : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+      match ah {
+        Some(hq) => { hd := deref(arg_p(hq)); hd.e == ae }
+        None => { false }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
 }
 ## The place an `out` / `in out` aggregate argument `ae` names: a struct or enum local, a by-reference
 ## parameter passed on, `deref(q)`, or a field of one of those. A bare POINTER name is not a place of the
