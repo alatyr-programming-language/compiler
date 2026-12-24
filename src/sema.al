@@ -6783,13 +6783,71 @@ sema_dec_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : us
   }
   false
 }
-sema_array_ann_var_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
-  if ann_n == 0 or str_at((src + ann_s), 1) != "[" { return false }
+## The bare name `p` of a `deref(p)`, else an empty span.
+expr_deref_var_span := fn(e : ptr(Expr)) -> VSpan {
+  match deref(e) {
+    Expr::Deref(inner) => { expr_var_span(inner) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { VSpan(s = 0, n = 0) }
+  }
+}
+## Memory §1.2, Types §6.4 — the array type `deref(p)` reads, for a pointer local or parameter `p` whose
+## written type is `ptr([T; N])` or `ptr(mut [T; N])`. The local record keeps a pointee's NAME only, so
+## the array spelling is read back from the annotation after the binding's own name. An inferred
+## `p := ptr(a)`, or any other pointee, has none here and is not judged.
+sema_deref_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> Option(VSpan) {
+  vs := expr_deref_var_span(v)
+  if vs.n == 0 { return Option(VSpan).None }
+  mut at : usize = 0
+  for i in 0..nloc {
+    l := lvec_at(locals, i)
+    if streq(src, l.ns, l.nl, vs.s, vs.n) { at = l.ns + l.nl }
+  }
+  if at == 0 { return Option(VSpan).None }
+  p := sema_skip_blank(src, at)
+  if str_at((src + p), 1) != ":" { return Option(VSpan).None }
+  q := sema_skip_blank(src, p + 1)
+  if str_at((src + q), 4) != "ptr(" { return Option(VSpan).None }
+  mut t := sema_skip_blank(src, q + 4)
+  if str_at((src + t), 4) == "mut " { t = sema_skip_blank(src, t + 4) }
+  if str_at((src + t), 1) != "[" { return Option(VSpan).None }
+  mut e := t
+  mut depth : usize = 0
+  loop {
+    c := str_at((src + e), 1)
+    if c == "" or c == "\n" { return Option(VSpan).None }
+    e += 1
+    if c == "[" { depth += 1 }
+    if c == "]" {
+      depth -= 1
+      if depth == 0 { break }
+    }
+  }
+  Option(VSpan).Some(VSpan(s = t, n = e - t))
+}
+sema_skip_blank := fn(src : ptr(u8), from : usize) -> usize {
+  mut p := from
+  while str_at((src + p), 1) == " " { p += 1 }
+  p
+}
+## The fixed-array type a value certainly has: the recorded type of a local, or what `deref(p)` reads.
+sema_value_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> Option(VSpan) {
   vs := expr_var_span(v)
-  if vs.n == 0 { return false }
+  if vs.n == 0 { return sema_deref_array_span(v, src, locals, nloc) }
   lk := local_lookup(locals, nloc, src, vs.s, vs.n)
-  if not lk.found or lk.poison or lk.ty.nl == 0 or str_at((src + lk.ty.ns), 1) != "[" { return false }
-  sema_arr_surely_differ(src, ann_s, ann_n, lk.ty.ns, lk.ty.nl)
+  if not lk.found or lk.poison or lk.ty.nl == 0 or str_at((src + lk.ty.ns), 1) != "[" { return Option(VSpan).None }
+  Option(VSpan).Some(VSpan(s = lk.ty.ns, n = lk.ty.nl))
+}
+## Issue #1871 / Declarations §3.1 — a value of one array type does not initialize, or assign to, a
+## place of another. `[ts, ts+tn)` is the place's type.
+sema_array_value_bad := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nloc : usize, ts : usize, tn : usize) -> bool {
+  if tn == 0 or str_at((src + ts), 1) != "[" { return false }
+  match sema_value_array_span(v, src, locals, nloc) {
+    Some(vt) => { sema_arr_surely_differ(src, ts, tn, vt.s, vt.n) }
+    None => { false }
+  }
 }
 ## Whether two type spans are CERTAINLY different types: fixed arrays whose literal lengths differ or
 ## whose elements certainly differ (recursively), or two different primitive scalar names. Any other
@@ -17363,6 +17421,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           xt := Ty(kind = xtag, ns = raw.ty.ns, nl = raw.ty.nl)
           ptrint_probe_site("REASSIGN", "reassign", true, tv.kind, xt.kind, ns, src)
           if not kind_compat(xt.kind, tv.kind) { mark_failed(locals, mismatch_err(ns, 0)) }
+          if sema_array_value_bad(v, src, locals, cnt, raw.ty.ns, raw.ty.nl) { mark_failed(locals, mismatch_err(ns, 0)) }
           ## Issue #299 — a `=` write to an existing local is the same value sink as its `:=` binding:
           ## `mut a : A = A(1) ; a = b` must not launder a sibling brand through the slot. `tag_compat`
           ## above cannot see it (every tag 8 is compatible with every other), and the recorded local
@@ -17423,7 +17482,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           ## emit-to-stdout backend reject the same direct-call/inferred-local wrapper forms before
           ## lowering can consume the payload-sized slot.
           if sema_wrapper_payload_binding_bad(v, decls, upto, src, locals, cnt, ann.s, ann.n) { bad_decl = true }
-          if sema_array_ann_var_bad(v, decls, src, locals, cnt, ann.s, ann.n) { bad_decl = true }
+          if sema_array_value_bad(v, src, locals, cnt, ann.s, ann.n) { bad_decl = true }
           ## Declarations §3.1 assignability, on the RELIABLE literal tag (`ann_lit_incompatible`) —
           ## `tv.tag` above is 0 for a literal whose `check_expr` arm does not dispatch, so the
           ## annotation constrained nothing. Located at the binding's own name span.
