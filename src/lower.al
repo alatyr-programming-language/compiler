@@ -18554,6 +18554,53 @@ recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs
   best
 }
 
+## #2336 — `recv_redirect_generic` for a receiver whose type `recv_full_pre` cannot name but
+## `ufcs_recv_targ` reads (a struct a generic call returned: `v := vec::new(u64, a)`, then `v.free()`).
+## Asked by the collect pass only, for the implicit form (one argument per value parameter). When the
+## receiver is not of the chosen generic's own receiver type, the same-name generic whose it is takes
+## the call; when neither can be told, the choice stands.
+recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, e : ptr(Expr), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
+  if gi < 0 or recv_reads_as(decls, src, gi, nargs, e, penv, a) { return gi }
+  gd := deref(lower_ctx::decl_get(decls, usize(gi)))
+  cnt := rt::vec_len(deref(decls))
+  mut best := gi
+  for i in 0..cnt {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if d.kind == 1 and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len) {
+      if recv_reads_as(decls, src, i64(i), nargs, e, penv, a) { best = i64(i) }
+    }
+  }
+  best
+}
+## Whether generic `gi`, called with its type arguments left out, takes receiver `e`: its first value
+## parameter `X(…)`, or `ptr(X(…))` by auto-ref (#987), has the head of `e`'s type.
+recv_reads_as := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, e : ptr(Expr), penv : Option(ptr(mut Param)), a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, usize(gi)))
+  if d.arity != nargs + tparam_count(decls, gi, src, a) { return false }
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
+        else {
+          mut hs := pm.ts
+          mut hn := pm.tl
+          match ufcs_ref_pointee(src, pm.ts, pm.tl) { Some(x) => { hs = x.s; hn = x.n }; None => {} }
+          ut : UfcsTarg = ufcs_recv_targ(e, 0, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, hs, hn, decls, src, a)
+          match ut {
+            UfcsTarg::Read(us, un) => { return true }
+            UfcsTarg::OtherHead => { return false }
+            UfcsTarg::Unread => { return false }
+          }
+        }
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
 ## ---------------------------------------------------------------------------------------------
 ## GENERIC OVERLOAD SETS (#472). A module may declare several GENERIC fns under one name, kept
 ## apart by their VALUE parameters (`alloc::hashmap`'s map entry point `iter(K, V, ptr(HashMap),
