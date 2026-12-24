@@ -10400,6 +10400,9 @@ check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back ste
 ## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
 run ir_byte_ptr_field 42
 check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
+run ir_deref_expr_place 42
+check_ir_took ir_deref_expr_place take tfield tinout nx tcall step next1 next2 sum val main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

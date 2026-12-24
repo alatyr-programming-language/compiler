@@ -3296,6 +3296,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
         plo : Option(IbPlace) = ib_place_of(bp, a, e)
         match plo { Some(pl) => { return ib_agg_bound(bp, a, pl.di, pl.s, pl.n) }; None => {} }
       }
+      if ib_place_derefs(fb) { return ib_deref_field_type(bp, a, fb, ffs, ffl) }
     }
     ## #1723: `deref(p)` — the pointee its operand's declaration spells, else the one sema recorded (IR-38).
     Expr::Deref(pe) => { return ib_deref_agg_type(bp, a, e, pe) }
@@ -3759,7 +3760,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
     }
     Expr::Field(fb, ffs, ffl) => {
       ## Slice 3n: a sub-object read whole — copied out of its place into a fresh object.
-      if ib_place_pure(fb) {
+      if ib_place_pure(fb) or ib_place_derefs(fb) {
         plo : Option(IbPlace) = ib_place_of(bp, a, e)
         match plo {
           Some(pl) => {
@@ -3773,7 +3774,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
             k := emit(ib_b_f(bp), a, it)
             return Option(IbObj).Some(IbObj(fr = cfr, fresh = true))
           }
-          None => {}
+          None => { if ib_b_failed(bp) { return Option(IbObj).None } }
         }
       }
     }
@@ -3825,6 +3826,18 @@ ib_place_pure := fn(b : ptr(Expr)) -> bool {
     Expr::Field(fb, fs, fl) => { ib_place_pure(fb) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## #2238: is the place expression `b` rooted at a `deref`, through field steps only (`deref(q)`,
+## `deref(q).a`)? Its type is asked without emitting (`ib_deref_field_type`); resolving it evaluates the
+## pointer, so the place is resolved once.
+ib_place_derefs := fn(b : ptr(Expr)) -> bool {
+  match deref(b) {
+    Expr::Deref(pe) => { true }
+    Expr::Field(fb, fs, fl) => { ib_place_derefs(fb) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
@@ -5549,8 +5562,65 @@ ib_global_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64))
   }
   Option(IbPlace).None
 }
+## #2238: the struct type `deref(pe)` (`de` the `deref` node) is a place of: its pointee
+## (`ib_deref_pointee_of`), when a place through a pointer may reach it (`ib_struct_ptr_ok`). Asking
+## emits nothing.
+ib_deref_place_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe : ptr(Expr)) -> Option(IbSt) {
+  po : Option(IbSpan) = ib_deref_pointee_of(bp, a, de, pe)
+  match po {
+    Some(ps) => {
+      sto : Option(IbSt) = ib_struct_named(bp, a, ps.s, ps.n)
+      match sto { Some(st) => { if ib_struct_ptr_ok(bp, a, st) { return sto } }; None => {} }
+    }
+    None => {}
+  }
+  Option(IbSt).None
+}
+## #2238: the place `deref(pe)` denotes (Memory §1.6 "Dereference") when `pe` is a value-expression: the
+## pointer is evaluated once, here, and only after its type is known to be a place's, so a `None` answer
+## has emitted nothing unless the build has failed.
+ib_deref_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe : ptr(Expr)) -> Option(IbPlace) {
+  sto : Option(IbSt) = ib_deref_place_type(bp, a, de, pe)
+  match sto {
+    Some(st) => {
+      pvo : Option(VRegId) = ib_bx(bp, a, pe)
+      match pvo {
+        Some(pv) => {
+          if kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) {
+            return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(pv)), di = st.di, s = st.s, n = st.n, off = 0))
+          }
+          ib_refuse_expr(bp, de, NyWhy.NwDisagree)
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbPlace).None
+}
+## #2238: the sub-object type of field `[fs, fs+fl)` of `b`, for a base rooted at a `deref`
+## (`ib_place_derefs`): `deref(q).next`, `deref(q).a.b`. Asking emits nothing.
+ib_deref_field_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), fs : usize, fl : usize) -> Option(IbSt) {
+  mut bo : Option(IbSt) = Option(IbSt).None
+  match deref(b) {
+    Expr::Deref(pe) => { bo = ib_deref_place_type(bp, a, b, pe) }
+    Expr::Field(fb, ffs, ffl) => { bo = ib_deref_field_type(bp, a, fb, ffs, ffl) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  match bo {
+    Some(st) => {
+      sbo : Option(IbSub) = ib_field_agg(bp, a, st, fs, fl)
+      match sbo { Some(sb) => { return Option(IbSt).Some(ib_sub_st(sb)) }; None => {} }
+    }
+    None => {}
+  }
+  Option(IbSt).None
+}
 ## The place a field base expression denotes: a name (`s.f`, `p.f` through a pointer) or `deref(p)` of
-## a pointer name (`deref(p).f`).
+## a pointer (`deref(p).f`), a name or a value-expression (`ib_deref_place`).
 ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbPlace) {
   match deref(b) {
     Expr::Var(s, n) => { return ib_place_name(bp, a, s, n) }
@@ -5572,10 +5642,11 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
             BdNone => {}
           }
         }
-        Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-          | Expr::Loop => {}
+        ## #2238: the pointer is a value-expression (`deref(v.arena)`, `deref(next(q))`), built here once.
+        Expr::Field | Expr::Call | Expr::Deref | Expr::Unchecked | Expr::Bitcast => { return ib_deref_place(bp, a, b, pe) }
+        Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+          | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
       }
     }
     Expr::Call(cs, cl, na, ah) => {

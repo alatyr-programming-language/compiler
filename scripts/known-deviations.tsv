@@ -114,7 +114,6 @@ aarch64	test/defer_try.al	run/133	#1198
 aarch64	test/defer_value_order.al	run/133	#1198
 aarch64	test/deque_of_str_roundtrip.al	run/133	#1200
 aarch64	test/deque_ops.al	run/133	#1200
-aarch64	test/deref_deref_field.al	run/133	#1188
 aarch64	test/deref_field.al	run/133	#1188
 aarch64	test/deref_nested_field.al	run/133	#1188
 aarch64	test/deref_nested_field_write.al	run/133	#1188
@@ -229,6 +228,7 @@ aarch64	test/ir_byte_struct_cross.al	run/133	#1191
 aarch64	test/ir_bytes_view.al	run/133	#1861
 aarch64	test/ir_deref_agg_call.al	run/133	#1727
 aarch64	test/ir_deref_agg_read.al	run/133	#1188
+aarch64	test/ir_deref_expr_place.al	run/133	#1188
 aarch64	test/ir_deref_folded_comp.al	run/133	#1724
 aarch64	test/ir_enum_wide_result.al	run/133	#1191
 aarch64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
@@ -355,7 +355,6 @@ aarch64	test/issue554_deref_ptr_local_aggregate_field_reject.al	run/133	#1187
 aarch64	test/issue554_deref_ptr_local_narrow_signed.al	run/133	#1187
 aarch64	test/issue554_deref_ptr_local_packed.al	run/133	#1187
 aarch64	test/issue554_deref_ptr_local_union_reject.al	run/133	#1187
-aarch64	test/issue554_deref_ptr_struct_local_field.al	run/133	#1187
 aarch64	test/issue557_exhaustive_six_shapes.al	run/133	#577
 aarch64	test/issue557_or_pattern_six_shapes.al	run/133	#577
 aarch64	test/issue557_wildcard_six_shapes.al	run/133	#577
@@ -773,7 +772,6 @@ riscv64	test/defer_try.al	run/133	#1198
 riscv64	test/defer_value_order.al	run/133	#1198
 riscv64	test/deque_of_str_roundtrip.al	run/133	#1200
 riscv64	test/deque_ops.al	run/133	#1200
-riscv64	test/deref_deref_field.al	run/133	#1188
 riscv64	test/deref_field.al	run/133	#1188
 riscv64	test/deref_nested_field.al	run/133	#1188
 riscv64	test/deref_nested_field_write.al	run/133	#1188
@@ -887,6 +885,7 @@ riscv64	test/ir_byte_struct_cross.al	run/133	#1191
 riscv64	test/ir_bytes_view.al	run/133	#1861
 riscv64	test/ir_deref_agg_call.al	run/133	#1727
 riscv64	test/ir_deref_agg_read.al	run/133	#1188
+riscv64	test/ir_deref_expr_place.al	run/133	#1188
 riscv64	test/ir_deref_folded_comp.al	run/133	#1724
 riscv64	test/ir_enum_wide_result.al	run/133	#1191
 riscv64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
@@ -1015,7 +1014,6 @@ riscv64	test/issue554_deref_ptr_local_aggregate_field_reject.al	run/133	#1187
 riscv64	test/issue554_deref_ptr_local_narrow_signed.al	run/133	#1187
 riscv64	test/issue554_deref_ptr_local_packed.al	run/133	#1187
 riscv64	test/issue554_deref_ptr_local_union_reject.al	run/133	#1187
-riscv64	test/issue554_deref_ptr_struct_local_field.al	run/133	#1187
 riscv64	test/issue557_exhaustive_six_shapes.al	run/133	#577
 riscv64	test/issue557_or_pattern_six_shapes.al	run/133	#577
 riscv64	test/issue557_wildcard_six_shapes.al	run/133	#577
@@ -1429,7 +1427,6 @@ wasm	test/deep_arr_field_roots.al	run/134	#1194
 wasm	test/deep_field_agg_if.al	run/134	#1187
 wasm	test/deque_of_str_roundtrip.al	run/134	#1186
 wasm	test/deque_ops.al	run/134	#1186
-wasm	test/deref_deref_field.al	run/134	#1188
 wasm	test/deref_nested_field.al	run/134	#1188
 wasm	test/deref_nested_field_write.al	run/134	#1188
 wasm	test/deref_view_pointee.al	run/134	#1186
@@ -1548,6 +1545,7 @@ wasm	test/ir_byte_ptr_field.al	run/134	#1188
 wasm	test/ir_byte_struct_cross.al	run/134	#1191
 wasm	test/ir_bytes_view.al	run/134	#1861
 wasm	test/ir_deref_agg_read.al	run/134	#1188
+wasm	test/ir_deref_expr_place.al	run/134	#1188
 wasm	test/ir_deref_folded_comp.al	run/134	#1724
 wasm	test/ir_enum_sret.al	run/134	#1187
 wasm	test/ir_enum_wide_result.al	run/134	#1191
@@ -1677,7 +1675,6 @@ wasm	test/issue554_deref_ptr_local_aggregate_field_reject.al	run/134	#1187
 wasm	test/issue554_deref_ptr_local_narrow_signed.al	run/134	#1187
 wasm	test/issue554_deref_ptr_local_packed.al	run/134	#1187
 wasm	test/issue554_deref_ptr_local_union_reject.al	run/134	#1187
-wasm	test/issue554_deref_ptr_struct_local_field.al	run/134	#1187
 wasm	test/issue557_exhaustive_six_shapes.al	run/134	#1188
 wasm	test/issue557_or_pattern_six_shapes.al	run/134	#1188
 wasm	test/issue557_wildcard_six_shapes.al	run/134	#1188

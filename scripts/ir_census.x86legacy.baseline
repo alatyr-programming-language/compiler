@@ -269,7 +269,12 @@
 # `SlotEntry`) read through a pointer. Measured on omen with this change's own compiler
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on #2048 part B: src 521 ->
 # 508, corpus 2038 -> 2038; lib and refused do not move.
-src=508
+#
+# #2238 (epic #1992): the IR builder builds `deref(<pointer expression>)` as a place (`deref(v.arena)`),
+# and `src/cli.al` passes `usize` counters to `in out usize`. Measured on omen with this change's own
+# compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on #2237: src 508
+# -> 469, corpus 2038 -> 2028; lib and refused do not move.
+src=469
 lib=941
-corpus=2038
+corpus=2028
 refused=321
