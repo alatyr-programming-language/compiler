@@ -992,8 +992,9 @@ pub drop_layout_name_index := fn() { LNI_B = 0 }
 ## once for every type-shaped query so struct, enum, union, alias, brand and `@require` cannot
 ## disagree with one another:
 ##
-##   (1) a QUALIFIED spelling names its module outright (Modules §2) — nominal identity beats every
-##       rank, and it is what keeps `rt::Arena` off `base::alloc`'s same-named struct;
+##   (1) a QUALIFIED spelling names its module outright (Modules §2), its head resolved scope by scope
+##       from the spelling module (`qualified_decl_near`, #2216), then read as a whole path —
+##       nominal identity beats every rank, and it is what keeps `rt::Arena` off `base::alloc`'s same-named struct;
 ##   (2) the §3 chain — this module, then its ancestors NEAREST-first (`type_mod_rank_in`), which
 ##       includes the own-module / last-segment lib-path head match above the chain;
 ##   (3) no naming module published (an early pass) OR the name has exactly ONE declaration in the
@@ -1033,6 +1034,10 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
         if lower_attrs::decl_is_pub(src, d.name_start) { anypub = true }
       }
     }
+  }
+  if qh.n != 0 {
+    hi := qualified_decl_near(decls, src, s, nm, qh, u8(k), u8(k))
+    if hi >= 0 { return hi }
   }
   if qi >= 0 { return qi }
   ## (1b) #1751 — a qualified head that is a module ALIAS (`g := geo`, then `g::S`) names the aliased
@@ -5893,6 +5898,57 @@ pub try_success_disc := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
   res
 }
 
+## The declaration `nm` of a kind in `[klo, khi]` (`DECL_KIND_*`) in the module the path head `qh` names
+## where it is spelled at `s`, else -1. The head resolves scope by scope outwards (`qm_resolve`): in
+## `geo::os`, `kinds::Er` is the alias `kinds` of `geo::os` if there is one, else the `Er` of its child
+## `kinds`, else of `geo::kinds`, the package root last (Modules §3; Declarations §5, #2216). No cache.
+qualified_decl_near := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, nm : LSpan, qh : LSpan, klo : u8, khi : u8) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, nm.s, nm.n)
+  jce := lni_hi(decls, cnt, th)
+  ## The scope walk reads the module tree at every step, so it runs only when it can choose: with one
+  ## candidate, declared in the module `qh` spells in full, every order of the scopes answers it.
+  mut hits : usize = 0
+  mut whole : i64 = -1
+  mut jc := lni_lo(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    d := deref(decl_get(decls, i))
+    if d.kind >= klo and d.kind <= khi and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      hits += 1
+      if type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { whole = i64(i) }
+    }
+  }
+  if hits == 0 or hits == 1 and whole >= 0 { return whole }
+  nmod := type_naming_at(src, s)
+  mut q := QualMod.Unbound
+  match nmod {
+    Some(m) => { q = qm_resolve(decls, src, m.s, m.l, qh, 0) }
+    None => {}
+  }
+  mut ms : usize = 0
+  mut ml : usize = 0
+  mut path := false
+  match q {
+    QualMod::Module(a, b) => { ms = a; ml = b }
+    QualMod::Text(a, b) => { ms = a; ml = b; path = true }
+    QualMod::Unbound => { return 0 - 1 }
+    QualMod::Unresolved => { return 0 - 1 }
+  }
+  jc = lni_lo(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    d := deref(decl_get(decls, i))
+    if d.kind >= klo and d.kind <= khi and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if path and type_module_eq(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+      if not path and qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+    }
+  }
+  0 - 1
+}
+
 ## Module-exact enum lookup for a qualified generic TYPE ARGUMENT. This is intentionally separate
 ## from the legacy tail-only `enum_decl_of`: changing every qualified annotation in the self-host
 ## tree is a broader namespace migration. The generic substitution path calls this helper only for
@@ -5902,6 +5958,8 @@ pub qualified_enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize,
   qh := type_path_head(src, s, n)
   if qh.n == 0 { return enum_decl_of(decls, src, s, n) }
   nm := name_tail(src, s, n)
+  hi := qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_ENUM, DECL_KIND_ENUM)
+  if hi >= 0 { return hi }
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, nm.s, nm.n)
   je := lni_hi(decls, cnt, th)
@@ -5946,6 +6004,8 @@ pub qualified_type_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   qh := type_path_head(src, s, n)
   if qh.n == 0 { return -1 }
   nm := name_tail(src, s, n)
+  hi := qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_STRUCT, DECL_KIND_ENUM)
+  if hi >= 0 { return hi }
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, nm.s, nm.n)
   je := lni_hi(decls, cnt, th)
