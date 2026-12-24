@@ -3059,7 +3059,7 @@ fmt_emit_if_head := fn(c : ptr(Expr), ind : usize, in out sb : rt::StrBuf, src :
   emit_fmt_expr(c, sb, src, a, decls)
   push_str(sb, " {")
   if fmt_if_cond_chainable(c) and fmt_open_line_cols(sb, hm) > 100 {
-    sb.len = hm
+    fmt_roll_back(sb, hm)
     push_str(sb, "if ")
     fmt_emit_bin_chain(c, ind, sb, src, a, decls)
     push_str(sb, " {")

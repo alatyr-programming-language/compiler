@@ -258,6 +258,7 @@ walk := fn(in out c : Walk, src : ptr(u8), out : ptr(u8), oend : usize, mark : u
   loop {
     while c.i < NTOK {
       if tab_get(c.i, 2) == 0 { break }
+      tab_set(c.i, 3, 0)
       c.i += 1
     }
     o := tok_start(out, c.o, oend)
@@ -274,6 +275,7 @@ walk := fn(in out c : Walk, src : ptr(u8), out : ptr(u8), oend : usize, mark : u
       c.i += 1
       c.o = oe
     } else if src_may_skip(c, src, out, o, oend) {
+      tab_set(c.i, 3, 0)
       c.i += 1
     } else if out_may_skip(c, src, out, o, oend) {
       c.o = oe
@@ -354,7 +356,9 @@ pub Hint := enum { Nothing, Inside, Trails }
 
 ## A comment inside the construct, between its first and its last token, makes one line impossible
 ## (TOOL-33; a one-line-eligible construct, §4.3.3). A comment that trails the one source line holding
-## the whole construct suppresses its re-wrapping (§4.3.4).
+## the whole construct suppresses its re-wrapping (§4.3.4), if the comment will stand on the construct's
+## output line. When that source line is laid out as several, the comment goes to the first of them
+## (TOOL-26), and a construct on a later one is wrapped by width: the next pass reads it without a comment.
 pub hint := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> Hint {
   if NCOM == 0 { return Hint.Nothing }
   mut c := Walk(i = CK_I, o = CK_O, first = NTOK, last = 0)
@@ -368,11 +372,27 @@ pub hint := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> Hint {
     if cs > from {
       if cs < to { return Hint.Inside }
       if has_newline(src, from, cs) { return Hint.Nothing }
-      return Hint.Trails
+      if on_first_line(src, sb.data + OUT0, c, mark - OUT0) { return Hint.Trails }
+      return Hint.Nothing
     }
     k += 1
   }
   Hint.Nothing
+}
+
+## Does the construct that starts at the render offset `mark` stand on the output line of the first token
+## of its source line? `c` is the finished walk over it.
+on_first_line := fn(src : ptr(u8), out : ptr(u8), c : Walk, mark : usize) -> bool {
+  at := rendered_at(src_line_first(src, c.first), c.last + 1)
+  if at == 0 or at > mark { return true }
+  not has_newline(out, at - 1, mark)
+}
+
+## The first source token of the line that holds token `i`.
+src_line_first := fn(src : ptr(u8), i : usize) -> usize {
+  mut f := i
+  while not src_breaks(src, f) { f -= 1 }
+  f
 }
 
 ## The render has reached the start of a statement: later walks begin here.
@@ -512,9 +532,7 @@ weave_comment := fn(in out w : Weft, in out sb : rt::StrBuf, src : ptr(u8), out 
     push_str(sb, "\n")
     return true
   }
-  mut f := t - 1
-  while not src_breaks(src, f) { f -= 1 }
-  first := rendered_at(f, t)
+  first := rendered_at(src_line_first(src, t - 1), t)
   if first == 0 { return false }
   le := line_end(out, first - 1, oend)
   if no < le { return weave_block(w, sb, src, out, k, no) }

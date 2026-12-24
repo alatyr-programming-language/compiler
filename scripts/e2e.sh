@@ -3866,6 +3866,83 @@ arena_init_mmap_failure_test() {
   fi
 }
 
+# A trailing comment moves to the first output line of the line fmt expands (Tooling §4.3.4, TOOL-26), and
+# every construct is laid out as if the comment already stood there. When it is not, the first pass leaves a
+# line too wide that lost its comment, and the second pass wraps it. The input is every pair of a place whose
+# line fmt expands, or may, and a construct in that place, one declaration per pair, so a failure
+# names its pair. A declaration kept as written would prove nothing: fmt must report none.
+fmt_moved_comment_test() { # least number of pairs
+  local fd="$T/e2e_fmtmoved" src o1 o2 n bad
+  rm -rf "$fd"; mkdir -p "$fd"
+  src="$fd/moved.al"; o1="$fd/pass1.al"; o2="$fd/pass2.al"
+  awk '
+    function lit(s, r,   p) { while ((p = index(s, "@")) > 0) s = substr(s, 1, p - 1) r substr(s, p + 1); return s }
+    BEGIN {
+      a = "a_function_with_a_long_name(1111111111)"; b = "a_function_with_a_long_name(22222222222222)"
+      w[++nw] = "lf(" a ", " b ", 33333333333333)"
+      w[++nw] = a " - " b " + 22223333333291 - 11111"
+      w[++nw] = "p.id().bump(" a ").bump(" b ").val"
+      w[++nw] = "p.add(" a ", " b ", 3333333333333)"
+      w[++nw] = "sum([" a ", " b ", 33333333333333])"
+      w[++nw] = "sp(P(x = " a ", y = " b ", z = 3333333333))"
+      w[++nw] = "match e { A => " a "; B => " b " }"
+      w[++nw] = "if c { " a " } else { " b " }"
+      w[++nw] = "lf(lf(" a ", " b ", 3333333333), 4, 5)"
+      w[++nw] = "ap(fn(v : u64) -> u64 { v + 1 }, " a ", " b ")"
+      w[++nw] = "lf(1, 2)"
+    }
+    { gsub(/\\n/, "\n"); at[++np] = $0 }
+    END {
+      print "E := enum { A, B }"
+      for (i = 1; i <= np; i++) for (k = 1; k <= nw; k++) {
+        s = at[i]; sub(/#$/, "# c" i "_" k, s); sub(/#\n/, "# c" i "_" k "\n", s)
+        printf "\nf%d_%d := fn(e : E, c : bool, p : P) -> u64 %s\n", i, k, lit(s, w[k])
+      }
+    }' > "$src" <<'PLACES'
+{ @ } #
+{ return @ } #
+{\n if c { y = @ } #\n 0 }
+{\n if c { return @ } #\n 0 }
+{\n if c { y = 1 } else { y = @ } #\n 0 }
+{\n if c { if c { y = @ } } #\n 0 }
+{\n while c { y = @ } #\n 0 }
+{\n for i in 0..3 { y = @ } #\n 0 }
+{\n loop { y = @; break } #\n 0 }
+{\n defer { y = @ } #\n 0 }
+{\n y = 1; y = @ #\n 0 }
+{\n y = @; y = 1 #\n 0 }
+{\n y = @ #\n 0 }
+{\n return @ #\n }
+{\n y = ap(fn(v : u64) -> u64 { v + 1 }, @) #\n 0 }
+{\n y = ap(fn(v : u64) -> u64 { v + @ }, 1) #\n 0 }
+{\n g := fn(v : u64) -> u64 { v + @ } #\n 0 }
+{\n match e { A => { y = @ }; B => { y = 2 } } #\n 0 }
+{\n match e {\n A => { y = 1 }; B => { y = @ } #\n }\n 0 }
+{\n y = match e { A => @; B => 2 } #\n 0 }
+{\n y = match e {\n A => 1; B => @ #\n }\n 0 }
+{\n y = lf(1, match e { A => @; B => 2 }) #\n 0 }
+{\n y = if c { @ } else { 2 } #\n 0 }
+{\n y = if @ > 1 { 1 } else { 2 } #\n 0 }
+{\n if @ > 1 { y = 1 } #\n 0 }
+{\n y = 1 +\n @ #\n 0 }
+{\n y = lf(1,\n 2) + @ #\n 0 }
+{\n y = p.id().bump(@).val #\n 0 }
+PLACES
+  n=$(grep -c '# c' "$src")
+  if [ "$n" -lt "$1" ]; then echo "FAIL fmt_moved_comment: generated $n pairs, wanted >= $1"; fail=1; return; fi
+  "$CC" fmt "$src" > "$o1" 2>"$fd/err" || { echo "FAIL fmt_moved_comment: emit [$(head -c 160 "$fd/err")]"; fail=1; return; }
+  [ ! -s "$fd/err" ] || { echo "FAIL fmt_moved_comment: kept as written [$(head -1 "$fd/err")]"; fail=1; return; }
+  "$CC" fmt "$o1" > "$o2" 2>/dev/null || { echo "FAIL fmt_moved_comment: re-emit"; fail=1; return; }
+  if ! cmp -s "$o1" "$o2"; then
+    bad=$(awk 'FNR == 1 { f++ } /^f[0-9_]+ := / { d = $1 } f == 1 { a[d] = a[d] $0 "\n" } f == 2 { b[d] = b[d] $0 "\n" }
+      END { for (d in a) if (a[d] != b[d]) print d }' "$o1" "$o2" | sort -V | tr '\n' ' ')
+    echo "FAIL fmt_moved_comment: NOT idempotent: $bad"; fail=1; return
+  fi
+  bad=$(grep -oE '# c[0-9_]+$' "$o1" | sort | uniq -c | awk '$1 == 1' | grep -c .)
+  [ "$bad" = "$n" ] || { echo "FAIL fmt_moved_comment: $bad of $n comments kept"; fail=1; return; }
+  echo "ok   fmt_moved_comment: $n pairs, idempotent, every comment kept"
+}
+
 fmt_package_test() {
   pd="$T/e2e_fmtpkg"
   rm -rf "$pd"; mkdir -p "$pd/src/nested"
@@ -9664,6 +9741,9 @@ fmt_test_has_all fmt_body_comments 42 "  ## above the first statement" "  if n =
 ## TOOL-26 (#1554): the comment of a line laid out as several trails the first of them, and does not keep
 ## on one line a construct that does not fit. One that fits stays, its comment one space after it.
 fmt_test_has_all fmt_comment_expands 42 "  y : u64 = match e { A => 1; B => 2 } # fits" "  z := match e { # wide" "    A => a_function_with_a_long_name(1111111111)" "    A => 1 # two arms on a line" "    B => 2" "    # above no arm" "  v := if y == 1 { # cond"
+## The construct such a comment leaves behind on a later line is wrapped by width at once; the one that
+## stays beside the comment is not. `fmt_moved_comment_test` covers the places one by one.
+fmt_test_has_all fmt_comment_moves 42 "tail := fn() -> u64 { # tail" "  if c { # block" "    y = sub(" "  y += 1 # second" "  y += sub(" "  y += match e { # arm" "      long_name_of_a_function(4444444444444444444)," "5555555555555555554)) # stays"
 ## TOOL-25 (#1553): an element laid out on several lines wraps the list or chain around it, at any depth.
 fmt_test_has_all fmt_multiline_element 42 "  one := g(y, match e { A => 5; B => 6 })" "    g(" "      match e { A => a_function_with_a_long_name(11111111111); B => a_function_with_a_long_name(2) }," "  three := y +" "      A => a_function_with_a_long_name(1111111111111)"
 fmt_test_has_all fmt_bitnot 42 "  y := ~(0 - n)" "  if ~a & 0xFF != 0x0F {" "  if a ^ ~a != ~u64(0) {" "  if a ^ 18446744073709551615 != ~a {" "  if ~~a != a {"
@@ -9684,6 +9764,7 @@ fmt_test_has_all comptime_typeinfo_n 34 "cnt((u64, u64, u64, u64))"
 # imported module (bare + generic-instance + qualified head), instead of fail-loud.
 fmt_crossmod_test
 fmt_package_test
+fmt_moved_comment_test 300
 flush_status_test
 arena_init_mmap_failure_test
 fmt_large_input_test 1200000 42
