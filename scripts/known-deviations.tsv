@@ -323,6 +323,7 @@ aarch64	test/issue1981_slot_controls.al	run/133	#1191
 aarch64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
 aarch64	test/issue2193_loop_value_body.al	run/133	#1202
 aarch64	test/issue2193_loop_value_literals.al	run/133	#1202
+aarch64	test/issue2193_loop_value_scalars.al	run/133	#1202
 aarch64	test/issue263_slice_narrow_field_write.al	run/133	#263
 aarch64	test/issue345_ptr_target_spacing.al	run/133	#550
 aarch64	test/issue349_arena_bad_alignment.al	run/133	#1199
@@ -984,6 +985,7 @@ riscv64	test/issue1981_slot_controls.al	run/133	#1191
 riscv64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
 riscv64	test/issue2193_loop_value_body.al	run/133	#1202
 riscv64	test/issue2193_loop_value_literals.al	run/133	#1202
+riscv64	test/issue2193_loop_value_scalars.al	run/133	#1202
 riscv64	test/issue263_slice_narrow_field_write.al	run/133	#263
 riscv64	test/issue345_ptr_target_spacing.al	run/133	#550
 riscv64	test/issue349_arena_bad_alignment.al	run/133	#1199
@@ -1644,6 +1646,7 @@ wasm	test/issue1914_named_alloc.al	run/134	#1186
 wasm	test/issue1979_ambient_type_controls.al	run/134	#1190
 wasm	test/issue1981_local_enum_named_like_generic.al	run/134	#1186
 wasm	test/issue2193_loop_value_literals.al	run/134	#1184
+wasm	test/issue2193_loop_value_scalars.al	run/134	#1188
 wasm	test/issue2217_nested_enum_payload.al	run/134	#1190
 wasm	test/issue2229_generic_enum_payload_width.al	run/134	#1190
 wasm	test/issue263_slice_narrow_field_write.al	run/134	#263

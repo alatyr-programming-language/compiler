@@ -70,7 +70,7 @@ ecallee_is := ast::ecallee_is
 (fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
 ## The FRAME-SLOT COLLECTOR (`src/lower/collect_slots.al`) — a CHILD module under MOD-12, imported by
 ## BARE NAME so its 43 call sites are unchanged and the boundary stays `@inline`-transparent.
-(collect_slots) := collect_slots
+(collect_slots, collect_value_slots) := collect_slots
 ## ENUM SCRUTINEE RESOLUTION + `match` LOWERING (`src/lower/enum_match.al`) — a CHILD module under
 ## MOD-12. `DInfo`/`FEScrut` went with it; `ScrutInfo` stays HERE because `emit_gas` constructs one.
 (deref_var_info, scrut_enum_info, materialize_ref_enum, try_global_enum_scrut, try_field_enum_scrut, try_index_enum_scrut, try_arrelem_field_enum_scrut, set_arm_next, expand_variant_arms, emit_repr_tag_load, emit_repr_tag_store, emit_enum_match) := enum_match
@@ -3568,6 +3568,13 @@ bind_comptime_shadow := fn(in out cts : SVec, s : usize, n : usize) {
   svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = 0, snl = 0, ek = 254, estride = 0, eek = 0, is_ref = false))
 }
 
+## #2246 — record that the body of a value loop, whose first statement is `head`, had its locals collected.
+bind_value_loop := fn(in out cts : SVec, head : ptr(mut Stmt)) {
+  if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
+  ## unchecked-ok: the statement's address is the loop's identity; a `SlotEntry` word holds no pointer
+  svec_push(cts, SlotEntry(ns = unchecked bitcast(usize, head), nl = 0, off = 0, sns = 0, snl = 0, ek = 253, estride = 0, eek = 0, is_ref = false))
+}
+
 ## The INDEX of the frame-slot entry a name is bound to (last match wins), or `None` when the name is
 ## not a local or a parameter of the function being lowered — a module global, a module constant, a
 ## function. This is THE name-to-frame-slot scan; `entry_of` below is its sentinel adapter. A caller
@@ -5997,16 +6004,255 @@ agg_value_call_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
   if cr.n == 0 { return 0 }
   agg_ty_span_words(cr.s, cr.n, decls, src, a)
 }
-## #2193, #2245 — a value loop leaves ONE word at its done-label. A `break` value that is a string literal
-## or a call returning a struct, enum or `str` of more words is refused with its source line, never cut to
-## the first word: what such a value names is emitted since #2193, so no linker error stops the program.
+## #2193, #2245 — a value loop leaves ONE word at its done-label. How a `break` value fits in it: whole;
+## not at all; or not known. An aggregate of one word fits only when it is copied out of a place: the
+## consumer of a constructor's or a call's one-word result reads it by address (0 for 42, measured).
+BreakFit := enum { BfOne, BfWide, BfOpen }
+## A `break` value that does not fit is refused with its source line, by its TYPE and not its shape, never
+## cut to the first word. What a `break` value names is emitted since #2193, so no linker error stops such a
+## program any more; that is also why a value whose type is not known here is refused when it holds a call.
 refuse_wide_break_value := fn(value : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) {
-  mut at : usize = 0
-  if str_lit_info(value).is_s { at = str_lit_info(value).ss }
-  else if str_ret_call(value, cx.decls, cx.src, a) or agg_value_call_words(value, cx.decls, cx.src, a) > 1 { at = call_callee_span(value).s }
-  if at == 0 { return }
-  lower_show_src_line(cx.src, at)
-  panic("selfhost: the `break` value on the source line above is wider than one word, which a loop used as a value does not carry yet (#2245, Control Flow §7.2)")
+  match deref(value) {
+    ## each arm of a value `if` / `match` is a `break` value of its own
+    Expr::If(c, th, el) => { refuse_wide_break_value(th, cx, a); refuse_wide_break_value(el, cx, a); return }
+    Expr::Match(sc, head) => {
+      mut arm : Option(ptr(mut Arm)) = head
+      loop {
+        match arm {
+          Some(armq) => {
+            am := deref(arm_p(armq))
+            if ir::expr_present(am.body) { refuse_wide_break_value(am.body, cx, a) }
+            arm = am.next
+          }
+          None => { break }
+        }
+      }
+      return
+    }
+    Expr::Unchecked(inner) => { refuse_wide_break_value(inner, cx, a); return }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  f : BreakFit = break_value_fit(value, break_value_is_place(value), cx, a)
+  match f {
+    BfOne => { return }
+    BfWide | BfOpen => {}
+  }
+  sp : Option(u64) = ir::expr_span(value)
+  match sp { Some(s) => { lower_show_src_line(cx.src, usize(s)) }; None => {} }
+  panic("selfhost: the `break` value on the source line above is not one word, or its type is not known here, and a loop used as a value carries only one word yet (#2245, Control Flow §7.2)")
+}
+## #2245 — a value loop where a struct, enum, tuple or `str` is delivered (`return loop { break mk(x) }`).
+## Those emitters have no loop: the body was dropped and the answer was zero. Refused at the line
+## of the first `break` value.
+refuse_aggregate_loop := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx)) {
+  at : Option(u64) = break_value_at(body)
+  match at { Some(s) => { lower_show_src_line(cx.src, usize(s)) }; None => {} }
+  panic("selfhost: the loop on the source line above gives a value of more than one word, or one its consumer reads by address, which a loop used as a value does not carry yet (#2245, Control Flow §7.2)")
+}
+## The position of the first `break` value in a loop body, looking into its `if` statements.
+break_value_at := fn(body : Option(ptr(mut Stmt))) -> Option(u64) {
+  mut s : Option(ptr(mut Stmt)) = body
+  mut r : Option(u64) = Option.None
+  loop {
+    match s {
+      Some(sq) => {
+        match deref(sq) {
+          Stmt::Break(bv, _bd, _nx) => { if ir::expr_present(bv) { return ir::expr_span(bv) } }
+          Stmt::If(_c, th, el, _nx) => {
+            r = break_value_at(th)
+            match r { Some(_v) => { return r }; None => {} }
+            r = break_value_at(el)
+            match r { Some(_v) => { return r }; None => {} }
+          }
+          Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::Match | Stmt::For
+            | Stmt::Loop | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+            | Stmt::CompForRange | Stmt::CompMatch | Stmt::FieldPathAssign | Stmt::DerefAssign
+            | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::Unchecked | Stmt::AllocWith => {}
+        }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  r
+}
+## `pl`: the value is a place, whose bits are copied out as before #2193; a call's or a constructor's are not.
+break_value_fit := fn(e : ptr(Expr), pl : bool, cx : ptr(LCtx), a : rt::Arena) -> BreakFit {
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::AddrOf | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast => { return BreakFit.BfOne }
+    ## a nested value loop's own `break` values are asked when its body is emitted
+    Expr::Loop => { return BreakFit.BfOne }
+    Expr::StrLit | Expr::StructLit | Expr::ArrayLit | Expr::Slice => { return BreakFit.BfWide }
+    Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field | Expr::EnumLit | Expr::Deref
+      | Expr::Index | Expr::Try | Expr::CompField | Expr::Unchecked => {}
+  }
+  if str_ret_call(e, cx.decls, cx.src, a) or agg_value_call_words(e, cx.decls, cx.src, a) > 1 { return BreakFit.BfWide }
+  vt : ir::VTy = ir::sty_get_cur(e)
+  match vt.cls {
+    VcInt | VcLit | VcBool | VcPtr | VcFloat => { return BreakFit.BfOne }
+    VcAgg | VcAbsent | VcUnknown => {}
+  }
+  ## a local's or parameter's slot records its shape: 4 a `str`, 5 an array or a view, 2 and 3 an aggregate
+  ## of the recorded type, any other one word
+  vn := var_name_span(e)
+  if vn.n != 0 {
+    le : Option(u64) = local_entry(cx.slots, cx.src, vn.s, vn.n)
+    match le {
+      Some(li) => {
+        en := deref(svec_at(SlotEntry, cx.slots, usize(li)))
+        if en.ek == 4 or en.ek == 5 { return BreakFit.BfWide }
+        if en.ek != 2 and en.ek != 3 { return BreakFit.BfOne }
+        if en.snl == 0 { return BreakFit.BfWide }
+        return break_type_fit(en.sns, en.snl, pl, cx, a)
+      }
+      None => {}
+    }
+  }
+  sp : ir::TySpell = ir::sty_spell_get_cur(e)
+  if ir::spell_ptr_layer(sp) or ir::spell_u8(sp) or ir::spell_i64(sp) { return BreakFit.BfOne }
+  if ir::spell_bytes_view(sp) or sp.layers != 0 { return BreakFit.BfWide }
+  if sp.n == 0 { return break_untyped_fit(e, pl, cx, a) }
+  break_type_fit(sp.s, sp.n, pl, cx, a)
+}
+## `break_value_fit` for a value the checker left untyped, as it does what names a local of a value loop's
+## body: the frame slot it is read from settles it, or nothing does.
+break_untyped_fit := fn(e : ptr(Expr), pl : bool, cx : ptr(LCtx), a : rt::Arena) -> BreakFit {
+  match deref(e) {
+    ## an operator over a user type is a call, so each operand has to be a scalar
+    Expr::Bin(_op, l, r) => {
+      lf : BreakFit = break_value_fit(l, false, cx, a)
+      rf : BreakFit = break_value_fit(r, false, cx, a)
+      match lf { BfOne => {}; BfWide | BfOpen => { return BreakFit.BfOpen } }
+      match rf { BfOne => {}; BfWide | BfOpen => { return BreakFit.BfOpen } }
+      return BreakFit.BfOne
+    }
+    Expr::Field(b, fs, fl) => {
+      ek := break_base_ek(b, cx)
+      fname := str_at((cx.src + fs), fl)
+      ## a view's two words
+      if (ek == 4 or ek == 5) and (fname == "len" or fname == "ptr") { return BreakFit.BfOne }
+      ft := field_place_type_span(e, cx.slots, cx.decls, cx.src, a)
+      if ft.n != 0 { return break_type_fit(ft.s, ft.n, pl, cx, a) }
+      return BreakFit.BfOpen
+    }
+    Expr::Index(b, _i) => {
+      if break_base_ek(b, cx) == 5 {
+        vn := var_name_span(b)
+        en := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+        if en.eek == 0 or en.eek == 9 or is_byte_array_eek(en.eek) { return BreakFit.BfOne }
+        return BreakFit.BfWide
+      }
+      bt := field_place_type_span(b, cx.slots, cx.decls, cx.src, a)
+      es := array_elem_span(cx.src, bt.s, bt.n)
+      if es.n != 0 { return break_type_fit(es.s, es.n, pl, cx, a) }
+      return BreakFit.BfOpen
+    }
+    ## a global, or a parameter of an inlined body
+    Expr::Var => { if pl { return BreakFit.BfOne } ; return BreakFit.BfOpen }
+    Expr::Num | Expr::BoolLit | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { return BreakFit.BfOpen }
+  }
+}
+## The shape the frame slot of the local `b` records, 0 when `b` is not a local's name.
+break_base_ek := fn(b : ptr(Expr), cx : ptr(LCtx)) -> u8 {
+  vn := var_name_span(b)
+  if vn.n == 0 { return 0 }
+  le : Option(u64) = local_entry(cx.slots, cx.src, vn.s, vn.n)
+  match le {
+    Some(li) => {
+      en := deref(svec_at(SlotEntry, cx.slots, usize(li)))
+      return en.ek
+    }
+    None => { return 0 }
+  }
+}
+## `break_value_fit` for the type text `[s0, s0+n0)`, read in the enclosing instance.
+break_type_fit := fn(s0 : usize, n0 : usize, place : bool, cx : ptr(LCtx), a : rt::Arena) -> BreakFit {
+  u := inst_tparam_cx(s0, n0, cx)
+  t := targ_unalias(cx.decls, cx.src, u.s, u.n)
+  h := str_at((cx.src + t.s), 1)
+  if h == "[" or h == "(" { return BreakFit.BfWide }
+  if is_niche_folded(cx.src, t.s, t.n) { if place { return BreakFit.BfOne } ; return BreakFit.BfWide }
+  b := base_type_name(cx.src, t.s, t.n)
+  bt := str_at((cx.src + b.s), b.n)
+  if bt == "ptr" or bt == "fn" { return BreakFit.BfOne }
+  if bt == "str" or bt == "Slice" or is_union_decl(cx.decls, cx.src, b.s, b.n) { return BreakFit.BfWide }
+  if enum_decl_of(cx.decls, cx.src, b.s, b.n) >= 0 {
+    if place and agg_ty_span_words(t.s, t.n, cx.decls, cx.src, a) == 1 { return BreakFit.BfOne }
+    return BreakFit.BfWide
+  }
+  if struct_decl_of(cx.decls, cx.src, b.s, b.n) >= 0 {
+    if place and struct_words(cx.decls, cx.src, t.s, t.n, a) == 1 { return BreakFit.BfOne }
+    return BreakFit.BfWide
+  }
+  bu := lower_layout::brand_underlying(cx.decls, cx.src, b.s, b.n)
+  if bu.n != 0 { return break_type_fit(bu.s, bu.n, place, cx, a) }
+  if lower_layout::ty_is_scalar(b.s, b.n, cx.decls, cx.src) { return BreakFit.BfOne }
+  if place { return BreakFit.BfOne }
+  BreakFit.BfOpen
+}
+## A name, or a field, element or pointee read out of one, with no call in it.
+break_value_is_place := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var => { true }
+    Expr::Field(b, fs, fl) => { break_value_is_place(b) }
+    Expr::Index(b, i) => { break_value_is_place(b) and (break_value_is_place(i) or expr_is_numlit(i)) }
+    Expr::Deref(p) => { break_value_is_place(p) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## Did `collect_value_slots` enter this value loop's body?
+value_loop_collected := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx)) -> bool {
+  match body {
+    Some(bq) => {
+      mut i : usize = 0
+      while i < ctslots_len(cx.ctslots) {
+        en := deref(svec_at(SlotEntry, cx.ctslots, i))
+        ## unchecked-ok: the address `bind_value_loop` recorded, compared and never read through
+        if en.ek == 253 and en.ns == unchecked bitcast(usize, bq) { return true }
+        i += 1
+      }
+      false
+    }
+    None => { true }
+  }
+}
+## #2246 — `collect_slots` enters the body of a value loop that is a statement's whole value or the function's.
+## A local in one it does not reach has no frame slot, and its store lands on another's, so it is refused at
+## the local. The body is collected over the function's own slots: whatever is added is a local without one.
+refuse_value_loop_local := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx)) {
+  if value_loop_collected(body, cx) { return }
+  mut ls := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
+  svec_new(ls, cx.mar, 8)
+  mut i : usize = 0
+  own := svec_len(cx.slots)
+  while i < own {
+    svec_push(ls, deref(svec_at(SlotEntry, cx.slots, i)))
+    i += 1
+  }
+  mut cts := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
+  svec_new(cts, cx.mar, 8)
+  sub := cx_subst(cx)
+  collect_slots(ls, body, cx.src, cx.decls, deref(cx.mar), cx.mar, ptr(sub), ptr(cts))
+  if svec_len(ptr(ls)) == own { return }
+  while i < svec_len(ptr(ls)) {
+    en := deref(svec_at(SlotEntry, ptr(ls), i))
+    if en.nl != 0 {
+      lower_show_src_line(cx.src, en.ns)
+      i = svec_len(ptr(ls))
+    }
+    i += 1
+  }
+  panic("selfhost: the local on the source line above is declared in the body of a loop used inside a larger expression, where it has no frame slot yet (#2246, Control Flow §6); bind the loop to a name first")
 }
 ## True IFF `e` is a call to a GENERIC fn whose result the routing cannot type here (#1397 types the
 ## `-> T` shape), so a comparison of it against a multi-word aggregate is refused rather than compared
@@ -8133,10 +8379,11 @@ emit_str_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a
   match deref(e) {
     Expr::Unchecked(inner) => { emit_str_pair(inner, sb, cx, a, nl); return }
     Expr::Bitcast(inner, bs, bn) => { emit_str_pair(inner, sb, cx, a, nl); return }
+    Expr::Loop(b) => { refuse_aggregate_loop(b, cx) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
       | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
-      | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+      | Expr::Lambda | Expr::FnRef => {}
   }
   ## `f.name`/`var.name` — the comptime field/variant NAME (a compile-time `str`): its bytes live at
   ## `.Lfld<offset>` (emitted in .rodata, keyed on the field/variant decl's name offset). Push the pair.
@@ -12471,12 +12718,12 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::StructLit | Expr::AddrOf
       | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
-      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => {
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {
       ## any other expression in enum position is not part of the supported grammar — emit a
       ## null enum (disc 0, payload 0) so the output still assembles.
       push_str(sb, "  movq $0, %rax\n  movq $0, %rdx\n")
     }
+    Expr::Loop(b) => { refuse_aggregate_loop(b, cx) }
   }
 }
 
@@ -13637,7 +13884,8 @@ emit_struct_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit | Expr::AddrOf
       | Expr::StrLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { push_str(sb, "  movq $0, %rax\n  movq $0, %rdx\n") }
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { push_str(sb, "  movq $0, %rax\n  movq $0, %rdx\n") }
+    Expr::Loop(b) => { refuse_aggregate_loop(b, cx) }
   }
 }
 
@@ -21897,6 +22145,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         defer_frame_push(cx)
         loop_set_next_dframe(cx, cx.defer_frame[cx.defer_sp - 1])
       }
+      refuse_value_loop_local(b, cx)
       loop_push(cx, i64(ldone), i64(ltop), 1)   ## value-bearing frame
       emit_stmts(b, sb, cx, nl)
       loop_pop(cx)
@@ -31723,6 +31972,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   }
   mut fn_sub := Subst(gps = gps, gpl = gpl, its = its, itl = itl, gps2 = gps2, gpl2 = gpl2, its2 = its2, itl2 = itl2, gps3 = gps3, gpl3 = gpl3, its3 = its3, itl3 = itl3)
   collect_slots(slots, d.body_stmts, p.src, p.decls, deref(p.mar), p.mar, ptr(fn_sub), ptr(ct_slots))
+  collect_value_slots(slots, d.value, p.src, p.decls, deref(p.mar), p.mar, ptr(fn_sub), ptr(ct_slots))
   ## MIXED-KIND tuple component layout (§4): record per-component type + cumulative offset for any
   ## mixed tuple LOCAL, so a `t.N.field` read uses element N's OWN type/offset (not the uniform first).
   ## Empty for fns with no mixed tuple → the read falls to the uniform path (byte-identical, neutral).

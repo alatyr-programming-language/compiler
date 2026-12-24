@@ -166,6 +166,28 @@ ann_named_type := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec)
   CSpan(s = u.s, n = u.n)
 }
 
+## #2246 — the locals of a value loop's body. A value loop that is the whole value of a statement
+## (`x := loop { … }`, `return loop { … }`) has its body walked like a statement loop's, so each local there
+## owns a slot. The body is recorded in the comptime table (`nl = 0`, so no name finds it), which costs no
+## frame word. One nested deeper, as a call argument, is not reached: `refuse_value_loop_local` refuses its
+## locals.
+pub collect_value_slots := fn(in out slots : SVec, e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+  match deref(e) {
+    Expr::Loop(b) => {
+      match b {
+        Some(bq) => { bind_value_loop(deref(ctslots), bq) }
+        None => {}
+      }
+      collect_slots(slots, b, src, decls, a, synth, sub, ctslots)
+    }
+    Expr::Unchecked(inner) => { collect_value_slots(slots, inner, src, decls, a, synth, sub, ctslots) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+  }
+}
+
 pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
   mut s : Option(ptr(mut Stmt)) = head
   loop {
@@ -174,6 +196,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
         st := deref(stmt_p(Stmt, sq))
         match st {
           Stmt::Assign(ns, nl, v, nx) => {
+            collect_value_slots(slots, v, src, decls, a, synth, sub, ctslots)
             ## A scalar `comptime` binding is erased after semantic validation. Record its value in the
             ## separate compile-time table and deliberately skip the ordinary frame-slot classifiers.
             if local_is_comptime(src, ns) {
@@ -892,14 +915,15 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
             collect_slots(slots, b, src, decls, a, synth, sub, ctslots)
             s = nx
           }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { collect_value_slots(slots, bv, src, decls, a, synth, sub, ctslots) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           ## A bare expression statement (a call evaluated for effect, result discarded) introduces
           ## no new local — no slot is reserved.
-          Stmt::ExprStmt(e, nx) => { s = nx }
+          Stmt::ExprStmt(e, nx) => { collect_value_slots(slots, e, src, decls, a, synth, sub, ctslots); s = nx }
           ## A struct field mutation `var.field = e` introduces no new local — the base var was
           ## already bound (as a struct local) by an earlier `Assign`, so no slot is reserved.
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => {
+            collect_value_slots(slots, fv, src, decls, a, synth, sub, ctslots)
             s = nx
           }
           ## A nested-field store `o.i.v = e` introduces no new local (base + value are read, not bound).
@@ -908,6 +932,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
           }
           ## An early `return e` introduces no new local (the value expr is read, not bound).
           Stmt::Return(rv, nx) => {
+            collect_value_slots(slots, rv, src, decls, a, synth, sub, ctslots)
             s = nx
           }
           ## A `deref(p) = v` store introduces no new local (the pointer + value are read).
