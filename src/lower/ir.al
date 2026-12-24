@@ -47,7 +47,7 @@ fn_is_naked := lower_asm::fn_is_naked
 IROperand := struct { k : usize, v : i64 }
 ## The vreg for a Var name (assign a fresh one on first sight — a stable per-fn identity).
 pub ir_var_vreg := fn(cx : ptr(LCtx), s : usize, n : usize) -> usize {
-  mut i := 0
+  mut i : usize = 0
   while i < IRV_N {
     if lower_ctx::streq(cx.src, IRV_S[i], IRV_L[i], s, n) { return IRV_V[i] }
     i += 1
@@ -608,7 +608,7 @@ ir_find_accum := fn(cx : ptr(LCtx), fns : usize, fnl : usize, fb : Option(ptr(mu
               IRRD_OK = true
               ir_rd_expr(cx.src, v)                                  ## collect the RHS read set
               mut reads := false
-              mut k := 0
+              mut k : usize = 0
               while k < IRRD_N { if lower_ctx::streq(cx.src, IRRD_S[k], IRRD_L[k], ns, nl) { reads = true } ; k += 1 }
               if reads {
                 off := slot_of(cx.slots, cx.src, ns, nl)
@@ -632,7 +632,7 @@ ir_find_accum := fn(cx : ptr(LCtx), fns : usize, fnl : usize, fb : Option(ptr(mu
     }
   }
   if count == 1 {
-    mut i := 0
+    mut i : usize = 0
     while i < IRV_N { if lower_ctx::streq(cx.src, IRV_S[i], IRV_L[i], acc_s, acc_l) { return i64(i) } ; i += 1 }
     0 - 1
   } else { 0 - 1 }
@@ -669,10 +669,10 @@ ir_lower_vec_for := fn(fns : usize, fnl : usize, flo : ptr(Expr), fb : Option(pt
   mut accV : usize = 0
   mut sumVr : usize = 0
   if accIdx >= 0 {
-    sumVr = IRV_V[accIdx]
+    sumVr = IRV_V[usize(accIdx)]
     accV = ir_fresh_vreg()
     regalloc::ra_ir_emit(0, 3, i64(accV), 3, i64(sumVr))         ## mov accV, sumVr  (accumulator → loop reg)
-    IRV_V[accIdx] = accV                                         ## body reads/writes the accumulator via accV
+    IRV_V[usize(accIdx)] = accV                                         ## body reads/writes the accumulator via accV
   }
   lg := ir_fresh_label()
   ld := ir_fresh_label()
@@ -686,7 +686,7 @@ ir_lower_vec_for := fn(fns : usize, fnl : usize, flo : ptr(Expr), fb : Option(pt
   regalloc::ra_ir_emit(8, 4, i64(lg), 0, 0)                     ## jmp lg
   regalloc::ra_ir_emit(10, 4, i64(ld), 0, 0)                     ## done:
   if accIdx >= 0 {
-    IRV_V[accIdx] = sumVr                                        ## restore the accumulator's original binding
+    IRV_V[usize(accIdx)] = sumVr                                        ## restore the accumulator's original binding
     regalloc::ra_ir_emit(0, 3, i64(sumVr), 3, i64(accV))         ## mov sumVr, accV  (final sum → modeled vreg)
   }
 }
@@ -781,7 +781,7 @@ ir_emit_gbarrier := fn(sp : ptr(mut Stmt)) {
 }
 ## add a DISTINCT read var span (dedup keeps the sync count tight); overflow → give up (reject the fn).
 ir_rd_add := fn(src : ptr(u8), s : usize, n : usize) {
-  mut i := 0
+  mut i : usize = 0
   while i < IRRD_N { if lower_ctx::streq(src, IRRD_S[i], IRRD_L[i], s, n) { return } ; i += 1 }
   if IRRD_N < 32 { IRRD_S[IRRD_N] = s; IRRD_L[IRRD_N] = n; IRRD_N = IRRD_N + 1 } else { IRRD_OK = false }
 }
@@ -852,7 +852,7 @@ ir_collect_barrier_reads := fn(src : ptr(u8), sp : ptr(mut Stmt)) {
 ## not-yet-lowered local). Unlike `ir_var_vreg` this NEVER creates one, so a sync only fires for a var the
 ## modeled path has genuinely register-allocated.
 ir_var_vreg_lookup := fn(cx : ptr(LCtx), s : usize, n : usize) -> i64 {
-  mut i := 0
+  mut i : usize = 0
   while i < IRV_N { if lower_ctx::streq(cx.src, IRV_S[i], IRV_L[i], s, n) { return i64(IRV_V[i]) } ; i += 1 }
   0 - 1
 }
@@ -861,7 +861,7 @@ ir_var_vreg_lookup := fn(cx : ptr(LCtx), s : usize, n : usize) -> i64 {
 ## is not in IRV → never synced. The store reads the vreg (kept live to here) and writes the reserved slot.
 ir_sync_before_barrier := fn(cx : ptr(LCtx), sp : ptr(mut Stmt)) {
   ir_collect_barrier_reads(cx.src, sp)
-  mut i := 0
+  mut i : usize = 0
   while i < IRRD_N {
     vr := ir_var_vreg_lookup(cx, IRRD_S[i], IRRD_L[i])
     if vr >= 0 {
@@ -886,7 +886,7 @@ ir_gbarrier := fn(sp : ptr(mut Stmt), cx : ptr(LCtx)) {
 ir_count_barrier_syncs := fn(src : ptr(u8), decls : ptr(rt::Vec), sp : ptr(mut Stmt)) {
   ir_collect_barrier_reads(src, sp)
   if not IRRD_OK { IRP_OK = false }
-  mut i := 0
+  mut i : usize = 0
   while i < IRRD_N {
     modeled := ir_bound_has(src, IRRD_S[i], IRRD_L[i]) and (not ir_name_is_global(decls, src, IRRD_S[i], IRRD_L[i])) and ir_sp_idx(src, IRRD_S[i], IRRD_L[i]) < 0 and ir_slice_param_idx(src, IRRD_S[i], IRRD_L[i]) < 0 and ir_array_local_idx(src, IRRD_S[i], IRRD_L[i]) < 0 and ir_vec_local_idx(src, IRRD_S[i], IRRD_L[i]) < 0 and ir_fr_idx(src, IRRD_S[i], IRRD_L[i]) < 0
     if modeled { IRP_NSYNC = IRP_NSYNC + 1 }
@@ -1241,7 +1241,7 @@ pub ir_render := fn(in out sb : strbuf::StrBuf, raprefix : usize, lepi : usize, 
 }
 ## The PARAM index of an admitted slice-param name `[s, n)` (-1 = not a slice param).
 ir_slice_param_idx := fn(src : ptr(u8), s : usize, n : usize) -> i64 {
-  mut i := 0
+  mut i : usize = 0
   while i < IRSL_N {
     if lower_ctx::streq(src, IRSL_S[i], IRSL_L[i], s, n) { return i64(IRSL_PIDX[i]) }
     i += 1
@@ -1256,7 +1256,7 @@ ir_slice_param_byte := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 }
 ## The index of an admitted array-local name `[s, n)` (-1 = not an admitted array local).
 ir_array_local_idx := fn(src : ptr(u8), s : usize, n : usize) -> i64 {
-  mut i := 0
+  mut i : usize = 0
   while i < IRARR_N {
     if lower_ctx::streq(src, IRARR_S[i], IRARR_L[i], s, n) { return i64(i) }
     i += 1
@@ -1264,7 +1264,7 @@ ir_array_local_idx := fn(src : ptr(u8), s : usize, n : usize) -> i64 {
   0 - 1
 }
 ir_vec_local_idx := fn(src : ptr(u8), s : usize, n : usize) -> i64 {
-  mut i := 0
+  mut i : usize = 0
   while i < IRVEC_N {
     if lower_ctx::streq(src, IRVEC_S[i], IRVEC_L[i], s, n) { return i64(i) }
     i += 1
@@ -1272,7 +1272,7 @@ ir_vec_local_idx := fn(src : ptr(u8), s : usize, n : usize) -> i64 {
   0 - 1
 }
 ir_fr_idx := fn(src : ptr(u8), s : usize, n : usize) -> i64 {
-  mut i := 0
+  mut i : usize = 0
   while i < IRFR_N {
     if lower_ctx::streq(src, IRFR_S[i], IRFR_L[i], s, n) { return i64(i) }
     i += 1
@@ -1357,7 +1357,7 @@ pub index_plain_scalar_struct := fn(src : ptr(u8), decls : ptr(rt::Vec), ts : us
 }
 ## The index of struct-param name `[bs, bn)` in the admitted set (-1 = not a struct param).
 ir_sp_idx := fn(src : ptr(u8), bs : usize, bn : usize) -> i64 {
-  mut i := 0
+  mut i : usize = 0
   while i < IRSP_N {
     if lower_ctx::streq(src, IRSP_S[i], IRSP_L[i], bs, bn) { return i64(i) }
     i += 1

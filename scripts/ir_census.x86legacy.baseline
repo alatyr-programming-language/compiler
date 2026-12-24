@@ -143,9 +143,9 @@
 # lib=961 corpus=2234 refused=321) with this change's own Stage1 self-build (`scripts/ir_census.sh
 # --targets --jobs 8`, fd 96): corpus 2234 -> 2235; src, lib and refused do not move. The five reject
 # fixtures are refused at check and define no function.
-## corpus-legacy-ok: #2057 — typ20_two_step_forms.al's `main` builds `p := ptr(x)` (address-of a stack
-##   local) and a two-step bitcast through `usize`, which the IR builder cannot lay out, so `main`
-##   lowers via the legacy emit_fn (#x86fn legacy unbuilt). The reject fixtures define no function. +1.
+# The one new legacy program: typ20_two_step_forms.al's `main` builds `p := ptr(x)` (address-of a stack
+# local) and a two-step bitcast through `usize`, which the IR builder cannot lay out, so `main`
+# lowers via the legacy emit_fn (#x86fn legacy unbuilt). The reject fixtures define no function. +1.
 #
 # #2061 (CF-13): refuses a `for` range whose two bounds have no common type (a signed and an unsigned
 # bound). Measured on omen against committed main `3d534f8e`, whose committed corpus ceiling still
@@ -229,7 +229,42 @@
 # src, lib and refused stay at their values below. The three new programs are measured too, and their
 # functions are counted by the same census. No corpus manifest delta is needed: each fixture states
 # `## expect:` and does not print.
-src=657
-lib=945
-corpus=2065
+#
+# #2191 (epic #1992), syscall callees: the x86 selector calls a bodyless `@abi(syscall)` declaration (ABI §5)
+# at its bare label, where `emit_syscall_fn` defines the trampoline and reads its parameters as any
+# callee does; it refused every caller of one. Measured on omen with this change's own Stage1
+# (`scripts/ir_census.sh --targets --part targets --jobs 6`, fd 96) on main `306d504e`: src 657 -> 625
+# (selector 50 -> 18), lib 945 -> 941, corpus 2082 -> 2072; refused does not move. The new fixture
+# test/ir_syscall_call.al is measured too: its `put`, `anon`, `drop` and `bad` are IR-selected, its `main` is legacy.
+#
+# #2192 (epic #1992), enum results of eight words or more: the x86 selector returns and receives them through
+# legacy's hidden result pointer (`sx_sret_words`), as it already did a struct. Measured on omen with this
+# change's own Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 6`, fd 96), stacked on #2191:
+# src 625 -> 591 (selector 18 -> 1, unbuilt 583 -> 566), corpus 2072 -> 2047; lib and refused do not move.
+# One corpus program (test/frontend_tables_program_labels.al) timed out in that loaded walk; run alone it
+# emits 21 functions, none legacy. corpus -25 is -28 over the existing programs and +3 for
+# test/ir_enum_sret.al, whose `lmk`, `lwide` and `lrd` hold a float local on purpose.
+#
+# #1960 (epic #1992), one-word module cells: the IR builder reads, writes and addresses a `mut` global of a
+# brand built from a literal (`rt::WTab(0)`), and stores to a `mut Option(ptr(T))` global. Measured on
+# omen with this change's own Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 6`, fd 96),
+# stacked on #2192: src 591 -> 553 (unbuilt 566 -> 528; its own `ib_store_folded_global` is one of them,
+# as its neighbours that match an `Option(IbSt)` are), corpus 2047 -> 2046; lib and refused do not move.
+# corpus -1 is -4 over the existing programs and +3 for test/ir_global_word_cells.al: `gv` and `hv` hold a
+# float local on purpose, and `main` is unbuilt.
+#
+# #2048 part B (epic #1992), index counters: 32 `src/` functions counted an array index with `mut i := 0`, a
+# signed native integer (Types §9.1), and the IR builder never reads a signed index as an address. The
+# counters and the module globals they are compared with are `usize` now (OP-12). Measured on omen with
+# this change's own Stage1 (`scripts/ir_census.sh --targets --part targets --jobs 6`, fd 96), stacked on
+# #1960: src 553 -> 521 (unbuilt 528 -> 496); lib, corpus and refused do not move.
+#
+# This stack merged with #2224's (#2217, #2212, #2214, #2216, #2229): measured on omen on the merge itself
+# (`scripts/ir_census.sh --targets --part targets --jobs 6`): corpus 2046 -> 2038 against
+# the count above, with the 16 legacy functions of that stack's new fixtures in it (main without this stack
+# reads 2064); src, lib and refused stay at the counts above. The left-over acknowledgement of #2057 is
+# gone: it accepted any corpus excess, whatever its cause.
+src=519
+lib=941
+corpus=2038
 refused=321
