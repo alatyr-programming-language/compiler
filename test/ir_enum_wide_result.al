@@ -1,11 +1,11 @@
 ## #1992: an enum result of three to seven words crosses between IR-built and legacy functions on x86_64
 ## in legacy's register convention (`fn_returns_enum`: the tag in %rax, payload word `i` in the `i + 1`th
 ## of %rdx, %rcx, %r8, %r9, %r10, %r11), in each direction. `lk`, `lm` and `lw` hold a float local, which
-## keeps them on the legacy emitter; every other function but `mk_7` is IR-built. Payloads: a struct of
+## keeps them on the legacy emitter; every other function is IR-built. Payloads: a struct of
 ## two enums (the `Option(IbKS)` shape of the compiler's own IR builder), a three-word struct, a
 ## two-component variant, a six-word struct (seven words, the most the registers take), and an
-## eight-word enum, which legacy returns through the hidden result pointer: `mk_7` stays legacy, and
-## only the legacy `lw` calls it. aarch64, riscv64 and wasm leave these functions to their legacy emitters,
+## eight-word enum, which crosses through the hidden result pointer (#2192): `mk_7` is IR-built, and
+## the legacy `lw` calls it. aarch64, riscv64 and wasm leave these functions to their legacy emitters,
 ## which build no aggregate payload value and trap: listed under #1191 in scripts/known-deviations.tsv.
 Kd := enum { KA, KB, KC }
 Sg := enum { SN, SS, SU }
@@ -32,7 +32,7 @@ mk_t := fn(v : u64) -> Two {
 }
 ## seven words
 mk_6 := fn(v : u64) -> Option(P6) { Option(P6).Some(P6(a = v, b = v + 1, c = v + 2, d = v + 3, e = v + 4, f = v + 5)) }
-## eight words: legacy's enum result pointer, which the selector does not take
+## eight words: the hidden result pointer, which the selector takes since #2192
 mk_7 := fn(v : u64) -> Option(P7) { Option(P7).Some(P7(a = v, b = v, c = v, d = v, e = v, f = v, g = v + 1)) }
 ## forwards a wide enum result unchanged
 fwd_p := fn(v : u64) -> Option(P3) { mk_p(v + 100) }

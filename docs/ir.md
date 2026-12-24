@@ -193,7 +193,7 @@ Read from the code and cross-checked against the TRAP sites above. **S** support
 | comparisons, signedness | S | P | P | P | three different "unknown" defaults (#766) |
 | `and` / `or` short-circuit | S | **W** | **W** | **W** | both sides always evaluated — #777, found while measuring |
 | floats | P | P | P | P | `f64 % f64` answers a wrong value on all four — #778; wasm treats `f32` as `f64` |
-| locals, globals, consts | S | S | S | P | one slot per *name* for the whole function on the twins (shadowing shares it); a global struct's niche-folded `Option(ptr)` field is laid at one word, as it is read (#869) |
+| locals, globals, consts | S | S | S | P | one slot per *name* for the whole function on the twins (shadowing shares it); a global struct's niche-folded `Option(ptr)` field is laid at one word, as it is read (#869); a `mut` global of a brand built from a literal, and a store to a `mut` `Option(ptr(T))` global, are x86_64 only (#1960) |
 | `if` / `while` / `loop` / range `for` | S | S | S | S | |
 | `for`-in over an iterable | S | P | P | P | |
 | `break` / `continue`, labeled, with a value | S | P | P | P | |
@@ -777,8 +777,8 @@ IR signature onto registers or wasm params:
   **1022 refusals** in the family `signature: aggregate result wider than two words`. The golden
   `ig_notyet`, which pinned the refusal, moved with it. That family was one label for every reason
   the builder answered "no word count" (#1033), and only one of them was width: `ib_agg_ret` now names
-  each cause as its own `CSigResult*` construct. A struct result is refused (since #1813 not for its
-  width: only an enum is still refused as wider than eight words) with no fields, byte-layout, generic,
+  each cause as its own `CSigResult*` construct. A struct result is refused (not for its width, a
+  struct since #1813 and an enum since #2192) with no fields, byte-layout, generic,
   or by the first field the convention cannot take: a fixed array, a sub-word scalar, a brand or alias
   of a scalar (the field test reads scalar names only), a float, or a type that is no scalar at all (a
   struct, an enum, a view). Any other result is refused as what it is: a view the builder cannot type, a
@@ -803,13 +803,12 @@ IR signature onto registers or wasm params:
   where legacy x86_64 returns through the hidden `%rdi` pointer while aarch64 and riscv64 still return
   eight words in registers. An enum result takes the same seven registers on x86_64 (#1992: legacy
   `fn_returns_enum` returns the tag in `%rax` and the payload words in `%rdx`, `%rcx`, … in order,
-  the IR's enum words); one of eight words or more is legacy's enum sret
-  (`fn_returns_enum_sret`), which `sx_agg_max_words` keeps declining;
-- a struct result **wider than eight words** (#1813) is built like any other: the IR result is the
+  the IR's enum words); from eight words on it takes the sret convention below (#2192);
+- a struct or enum result **wider than eight words** (#1813, #2192) is built like any other: the IR result is the
   address of its words, `ret_words` their count, and the call's result lands in a caller frame object.
   The hidden pointer is the selector's, never an IR parameter, because the targets disagree on where
-  sret starts. x86_64 takes legacy's convention (`fn_returns_sret`, a struct of eight words or more:
-  `sx_sret`): the caller passes the frame object's address in `%rdi`, five arguments from `%rsi` on
+  sret starts. x86_64 takes legacy's convention (a struct or an enum of eight words or more, `sx_sret_words`:
+  `fn_returns_sret`, `fn_returns_enum_sret`; an enum's tag is word 0, its payload the words after it): the caller passes the frame object's address in `%rdi`, five arguments from `%rsi` on
   and the rest on the stack, the sixth at the lowest address (#2125 slice 3, ABI appendix §3.2: the
   address is the first integer argument); the callee saves `%rdi` below its frame objects, copies the
   result's words through it at `ret` and returns it in `%rax`. aarch64 (`x8`, `a64_ret_struct_words`),
