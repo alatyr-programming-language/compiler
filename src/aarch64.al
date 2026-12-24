@@ -67,7 +67,6 @@ field_type_is_float := lower_layout::field_type_is_float
 mut A64_TEST_MODE : bool = false
 mut A64_TEST_FILTER_P : usize = 0
 mut A64_TEST_FILTER_N : usize = 0
-mut A64_TEST_KEEP : bool = false
 mut A64_TEST_DECL_INDEX : usize = 0
 pub set_cross_test_mode := fn(mode : usize) -> i64 {
   A64_TEST_MODE = mode != 0
@@ -76,10 +75,6 @@ pub set_cross_test_mode := fn(mode : usize) -> i64 {
 pub set_cross_test_filter := fn(p : usize, n : usize) -> i64 {
   A64_TEST_FILTER_P = p
   A64_TEST_FILTER_N = n
-  return 0
-}
-pub set_cross_test_options := fn(keep : usize) -> i64 {
-  A64_TEST_KEEP = keep != 0
   return 0
 }
 ## MOD §6.3/§7.2 — the source-scan symbol helpers shared with the x86_64 lower: `@export("sym")` alias
@@ -9461,103 +9456,6 @@ emit_a64_float_data := fn(list : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
   }
 }
 
-## TOOL-5 — substring filter over the source-level test description. This mirrors the native runner's
-## selection rule but keeps the cross backend independent of the x86 driver emitter.
-a64_test_selected := fn(src : ptr(u8), start : usize, len : usize) -> bool {
-  if A64_TEST_FILTER_N == 0 { return true }
-  desc := str_at((src + start), len)
-  needle := str_at(unchecked bitcast(ptr(u8), A64_TEST_FILTER_P), A64_TEST_FILTER_N)
-  if needle.len > desc.len { return false }
-  mut i : usize = 0
-  while i + needle.len <= desc.len {
-    if str_at(unchecked bitcast(usize, desc.ptr) + i, needle.len) == needle { return true }
-    i += 1
-  }
-  false
-}
-
-a64_test_is_result := fn(src : ptr(u8), d : Decl) -> bool {
-  if d.ret_tl < 6 { return false }
-  str_at((src + d.ret_ts), 6) == "Result"
-}
-
-a64_emit_test_desc := fn(in out sb : rt::StrBuf, src : ptr(u8), start : usize, len : usize, idx : usize) {
-  push_str(sb, ".La64testdesc") ; push_int(sb, i64(idx)) ; push_str(sb, ":\n  .byte ")
-  if len == 0 { push_str(sb, "0\n") } else {
-    mut i : usize = 0
-    while i < len {
-      if i != 0 { push_str(sb, ", ") }
-      push_int(sb, i64(bytes(str_at((src + start), len))[i]))
-      i += 1
-    }
-    push_byte(sb, 10)
-  }
-}
-
-a64_emit_test_report := fn(in out sb : rt::StrBuf, idx : usize, dlen : usize, kind : usize) {
-  push_str(sb, "  mov x0, #1\n  adrp x1, .La64testprefix\n  add x1, x1, :lo12:.La64testprefix\n  mov x2, #5\n  mov x8, #64\n  svc #0\n  mov x0, #1\n  adrp x1, .La64testdesc")
-  push_int(sb, i64(idx))
-  push_str(sb, "\n  add x1, x1, :lo12:.La64testdesc") ; push_int(sb, i64(idx))
-  push_str(sb, "\n  mov x2, #") ; push_int(sb, i64(dlen))
-  push_str(sb, "\n  mov x8, #64\n  svc #0\n  mov x0, #1\n  adrp x1, .La64test")
-  if kind == 0 { push_str(sb, "ok") }
-  if kind == 1 { push_str(sb, "soft") }
-  if kind == 2 { push_str(sb, "trap") }
-  push_str(sb, "\n  add x1, x1, :lo12:.La64test")
-  if kind == 0 { push_str(sb, "ok") }
-  if kind == 1 { push_str(sb, "soft") }
-  if kind == 2 { push_str(sb, "trap") }
-  push_str(sb, "\n  mov x2, #")
-  if kind == 0 { push_int(sb, 5) }
-  if kind != 0 { push_int(sb, 14) }
-  push_str(sb, "\n  mov x8, #64\n  svc #0\n")
-}
-
-## A small sequential runner for AArch64 Linux. Each test still gets its own child, so a trap cannot
-## abort later tests; `-k` controls whether a normal failure stops launching new children. The runner is
-## intentionally emitted here, beside the ABI it speaks, rather than translating the x86 register code.
-a64_emit_test_runner := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
-  push_str(sb, ".section .rodata\n.La64testprefix: .byte 116, 101, 115, 116, 32\n.La64testok: .byte 58, 32, 111, 107, 10\n.La64testsoft: .byte 58, 32, 70, 65, 73, 76, 32, 40, 115, 111, 102, 116, 41, 10\n.La64testtrap: .byte 58, 32, 70, 65, 73, 76, 32, 40, 116, 114, 97, 112, 41, 10\n")
-  cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.kind == 5 and a64_test_selected(src, d.name_start, d.name_len) { a64_emit_test_desc(sb, src, d.name_start, d.name_len, i) }
-    i += 1
-  }
-  push_str(sb, ".text\n.global _start\n_start:\n  mov x19, #0\n")
-  i = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.kind == 5 and a64_test_selected(src, d.name_start, d.name_len) {
-      push_str(sb, "  mov x0, #17\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x4, #0\n  mov x8, #220\n  svc #0\n  cbz x0, .La64child") ; push_int(sb, i64(i)) ; push_str(sb, "\n  cmp x0, #0\n  b.lt .La64forkfail") ; push_int(sb, i64(i)) ; push_str(sb, "\n  mov x20, x0\n  sub sp, sp, #16\n  mov x0, x20\n  mov x1, sp\n  mov x2, #0\n  mov x3, #0\n  mov x8, #260\n  svc #0\n  cmp x0, #0\n  b.lt .La64waitfail") ; push_int(sb, i64(i)) ; push_str(sb, "\n  ldr x2, [sp]\n  add sp, sp, #16\n  and x3, x2, #127\n  cbnz x3, .La64trap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      if a64_test_is_result(src, d) {
-        push_str(sb, "  lsr x3, x2, #8\n  and x3, x3, #255\n  cbnz x3, .La64soft") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      }
-      a64_emit_test_report(sb, i, d.name_len, 0)
-      push_str(sb, "  b .La64next") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".La64soft") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-      a64_emit_test_report(sb, i, d.name_len, 1)
-      push_str(sb, "  add x19, x19, #1\n")
-      if not A64_TEST_KEEP { push_str(sb, "  b .La64done\n") } else { push_str(sb, "  b .La64next") ; push_int(sb, i64(i)) ; push_str(sb, "\n") }
-      push_str(sb, ".La64trap") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-      a64_emit_test_report(sb, i, d.name_len, 2)
-      push_str(sb, "  add x19, x19, #1\n")
-      if not A64_TEST_KEEP { push_str(sb, "  b .La64done\n") } else { push_str(sb, "  b .La64next") ; push_int(sb, i64(i)) ; push_str(sb, "\n") }
-      push_str(sb, ".La64forkfail") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  b .La64trap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".La64waitfail") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  add sp, sp, #16\n  b .La64trap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".La64child") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  bl __test") ; push_int(sb, i64(i))
-      if a64_test_is_result(src, d) {
-        push_str(sb, "\n  cmp x0, #0\n  b.eq .La64childok") ; push_int(sb, i64(i)) ; push_str(sb, "\n  mov x0, #1\n  b .La64childexit") ; push_int(sb, i64(i)) ; push_str(sb, "\n.La64childok") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  mov x0, #0\n")
-      } else { push_str(sb, "\n  mov x0, #0\n") }
-      push_str(sb, ".La64childexit") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  mov x8, #93\n  svc #0\n")
-      push_str(sb, ".La64next") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-    }
-    i += 1
-  }
-  push_str(sb, ".La64done:\n  mov x0, x19\n  mov x8, #93\n  svc #0\n")
-}
-
 pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), src_n : usize, a0 : rt::Arena) {
   ## `a` advances past the fixed-array parameter plan's tables (`a64_isel_plan`), when it reserves any.
   mut a := a0
@@ -9577,7 +9475,9 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   ## #1641's review: which fixed-array parameter functions stay legacy (`a64_isel_plan`).
   a64_isel_plan(decls, sb, src, a)
   cnt := rt::vec_len(deref(decls))
-  if A64_TEST_MODE { a64_emit_test_runner(decls, sb, src, a) }
+  ## unchecked-ok: the description filter's address, as the driver published it (TOOL-5).
+  test_filter := str_at(unchecked bitcast(ptr(u8), A64_TEST_FILTER_P), A64_TEST_FILTER_N)
+  if A64_TEST_MODE { testrun::emit_test_runner(sb, testrun::TestArch.Aarch64, decls, src, test_filter, 1) }
   if not A64_TEST_MODE {
     push_str(sb, ".text\n.global _start\n_start:\n  bl ")
     mut entry_found := false
@@ -9609,7 +9509,7 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_get(decls, i))
-    if d.kind == 1 or (A64_TEST_MODE and d.kind == 5 and a64_test_selected(src, d.name_start, d.name_len)) {
+    if d.kind == 1 or (A64_TEST_MODE and d.kind == 5 and testrun::test_selected(src, d.name_start, d.name_len, test_filter)) {
       if d.kind == 5 { A64_TEST_DECL_INDEX = i }
       ## IR slice 1c: a function the shared IR builds and verifies is emitted by the selector
       ## (`src/aarch64/isel.al`); every other one keeps its legacy emission (owner decision D7).
