@@ -206,38 +206,8 @@ pub collect_loop_body := fn(slots : ptr(SVec), body : ptr(mut Stmt), src : ptr(u
   lo := svec_len(slots)
   mut hid := SVec(base = 0, len = 0, cap = 0, arena = deref(slots).arena)
   svec_new(hid, deref(slots).arena, 8)
-  mut bad : usize = 0
-  mut s : Option(ptr(mut Stmt)) = Option.Some(body)
-  loop {
-    match s {
-      Some(sq) => {
-        match deref(sq) {
-          Stmt::Assign(ns, nl, _v, _nx) => {
-            if not assign_is_reassign(src, ns, nl) {
-              if slot_of(slots, src, ns, nl) >= 0 {
-                k := entry_of(slots, src, ns, nl)
-                if loop_name_used_early(body, src, ns, nl) and bad == 0 { bad = ns }
-                mut he := deref(svec_at(SlotEntry, slots, k))
-                he.off = k
-                svec_push(hid, he)
-                if ast::binding_is_comptime(src, ns) and bad == 0 { bad = ns }
-                hide_slot(slots, k)
-              }
-              ## a compile-time name has no slot to set aside
-              if comptime_slot_is(ctslots, src, ns, nl, ns) and bad == 0 { bad = ns }
-            }
-          }
-          Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
-            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
-            | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
-            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
-        }
-        s = stmt_next(sq)
-      }
-      None => { break }
-    }
-  }
-  if bad == 0 { bad = nested_shadow(Option.Some(body), false, slots, ctslots, src) }
+  mut bad := loop_locals_hide(Option.Some(body), false, body, slots, ptr(hid), ctslots, src)
+  if bad == 0 { bad = payload_local(Option.Some(body), ctslots, src) }
   collect_slots(deref(slots), Option.Some(body), src, decls, a, synth, sub, ctslots)
   mut i : usize = 0
   while i < svec_len(ptr(hid)) {
@@ -252,31 +222,84 @@ pub collect_loop_body := fn(slots : ptr(SVec), body : ptr(mut Stmt), src : ptr(u
   bind_value_loop(deref(ctslots), body, lo, hi, bad)
 }
 
-## Does the value-loop body `body` use the name `[ns, ns+nl)` before the declaration of it there has taken
-## effect? Such a use means the outer local, which the body's slots hide.
-loop_name_used_early := fn(body : ptr(mut Stmt), src : ptr(u8), ns : usize, nl : usize) -> bool {
-  mut s : Option(ptr(mut Stmt)) = Option.Some(body)
+## Put the slot of an outer local out of reach of the value-loop body `body` for each name declared there, in a
+## nested block (`inner`) too: `hid` keeps the name's length and its entry. Returns the first declaration whose
+## name the body also uses for the outer local, or whose name is a compile-time one, else 0: those two need a
+## slot map of their own inside the body.
+loop_locals_hide := fn(head : Option(ptr(mut Stmt)), inner : bool, body : ptr(mut Stmt), slots : ptr(SVec), hid : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
+  mut s : Option(ptr(mut Stmt)) = head
+  mut bad : usize = 0
   loop {
     match s {
       Some(sq) => {
+        mut r : usize = 0
         match deref(sq) {
-          Stmt::Assign(ds, dl, v, _nx) => {
-            if expr_uses_name(v, src, ns, nl) { return true }
-            if lower_ctx::streq(src, ds, dl, ns, nl) { return assign_is_reassign(src, ds, dl) }
+          Stmt::Assign(ns, nl, _v, _nx) => {
+            if not assign_is_reassign(src, ns, nl) {
+              r = loop_local_hide(ns, nl, body, slots, hid, src)
+              ## a compile-time name has no slot to set aside
+              if not inner and comptime_slot_is(ctslots, src, ns, nl, ns) { r = ns }
+            }
           }
-          Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
-            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
-            | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
-            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {
-            if stmt_uses_name(sq, src, ns, nl) { return true }
+          Stmt::While(_c, b, _nx) => { r = loop_locals_hide(b, true, body, slots, hid, ctslots, src) }
+          Stmt::Loop(b, _nx) => { r = loop_locals_hide(b, true, body, slots, hid, ctslots, src) }
+          Stmt::Unchecked(b, _nx) => { r = loop_locals_hide(b, true, body, slots, hid, ctslots, src) }
+          Stmt::AllocWith(_e, b, _nx) => { r = loop_locals_hide(b, true, body, slots, hid, ctslots, src) }
+          Stmt::CompFor(_vs, _vl, _iv, b, _nx) => { r = loop_locals_hide(b, true, body, slots, hid, ctslots, src) }
+          Stmt::CompForRange(_vs, _vl, _lo, _hi, b, _nx) => { r = loop_locals_hide(b, true, body, slots, hid, ctslots, src) }
+          Stmt::For(vs, vl, _lo, _hi, b, _nx) => {
+            r = loop_local_hide(vs, vl, body, slots, hid, src)
+            rb := loop_locals_hide(b, true, body, slots, hid, ctslots, src)
+            if r == 0 { r = rb }
           }
+          Stmt::If(_c, th, el, _nx) => {
+            r = loop_locals_hide(th, true, body, slots, hid, ctslots, src)
+            re := loop_locals_hide(el, true, body, slots, hid, ctslots, src)
+            if r == 0 { r = re }
+          }
+          Stmt::CompIf(_c, th, el, _nx) => {
+            r = loop_locals_hide(th, true, body, slots, hid, ctslots, src)
+            re := loop_locals_hide(el, true, body, slots, hid, ctslots, src)
+            if r == 0 { r = re }
+          }
+          Stmt::Match(_sc, ah, _nx) => { r = arms_locals_hide(ah, body, slots, hid, ctslots, src) }
+          Stmt::CompMatch(_sc, ah, _nx) => { r = arms_locals_hide(ah, body, slots, hid, ctslots, src) }
+          Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+            | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::ExprStmt => {}
         }
+        if bad == 0 { bad = r }
         s = stmt_next(sq)
       }
       None => { break }
     }
   }
-  false
+  bad
+}
+arms_locals_hide := fn(head : Option(ptr(mut Arm)), body : ptr(mut Stmt), slots : ptr(SVec), hid : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
+  mut arm : Option(ptr(mut Arm)) = head
+  mut bad : usize = 0
+  loop {
+    match arm {
+      Some(aq) => {
+        am := deref(arm_p(aq))
+        r := loop_locals_hide(am.body_stmts, true, body, slots, hid, ctslots, src)
+        if bad == 0 { bad = r }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  bad
+}
+loop_local_hide := fn(ns : usize, nl : usize, body : ptr(mut Stmt), slots : ptr(SVec), hid : ptr(SVec), src : ptr(u8)) -> usize {
+  if slot_of(slots, src, ns, nl) < 0 { return 0 }
+  k := entry_of(slots, src, ns, nl)
+  mut he := deref(svec_at(SlotEntry, slots, k))
+  he.off = k
+  svec_push(deref(hid), he)
+  hide_slot(slots, k)
+  if ast::binding_is_comptime(src, ns) or stmts_use_name(Option.Some(body), src, ns, nl) { return ns }
+  0
 }
 
 ## The payload names of the value `match` arms around a value loop. An arm's payload has its slot only while
@@ -344,10 +367,8 @@ arms_first_bind := fn(head : Option(ptr(mut Arm))) -> usize {
   0
 }
 
-## The first local declared in a block NESTED in a value-loop body whose name already has a slot, else 0.
-## The two would share it, and the body would write the outer local. Also the first local that hangs on a
-## payload, at any depth. `inner`: the list is a nested block.
-nested_shadow := fn(head : Option(ptr(mut Stmt)), inner : bool, slots : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
+## The first local of a value-loop body, at any depth, that hangs on a payload (`local_hangs_on_payload`), else 0.
+payload_local := fn(head : Option(ptr(mut Stmt)), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
   mut s : Option(ptr(mut Stmt)) = head
   mut r : usize = 0
   loop {
@@ -356,32 +377,30 @@ nested_shadow := fn(head : Option(ptr(mut Stmt)), inner : bool, slots : ptr(SVec
         match deref(sq) {
           Stmt::Assign(ns, nl, v, _nx) => {
             if local_hangs_on_payload(ctslots, src, ns, nl, v) { return ns }
-            if inner and not assign_is_reassign(src, ns, nl) and slot_of(slots, src, ns, nl) >= 0 { return ns }
           }
-          Stmt::While(_c, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
-          Stmt::Loop(b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
-          Stmt::Unchecked(b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
-          Stmt::AllocWith(_e, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
-          Stmt::CompFor(_vs, _vl, _iv, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
-          Stmt::CompForRange(_vs, _vl, _lo, _hi, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
+          Stmt::While(_c, b, _nx) => { r = payload_local(b, ctslots, src) }
+          Stmt::Loop(b, _nx) => { r = payload_local(b, ctslots, src) }
+          Stmt::Unchecked(b, _nx) => { r = payload_local(b, ctslots, src) }
+          Stmt::AllocWith(_e, b, _nx) => { r = payload_local(b, ctslots, src) }
+          Stmt::CompFor(_vs, _vl, _iv, b, _nx) => { r = payload_local(b, ctslots, src) }
+          Stmt::CompForRange(_vs, _vl, _lo, _hi, b, _nx) => { r = payload_local(b, ctslots, src) }
           Stmt::For(vs, vl, lo, _hi, b, _nx) => {
             if uses_payload(ctslots, src, lo) or payload_named(ctslots, src, vs, vl) { return vs }
-            if slot_of(slots, src, vs, vl) >= 0 { return vs }
-            r = nested_shadow(b, true, slots, ctslots, src)
+            r = payload_local(b, ctslots, src)
           }
           Stmt::If(_c, th, el, _nx) => {
-            r = nested_shadow(th, true, slots, ctslots, src)
-            if r == 0 { r = nested_shadow(el, true, slots, ctslots, src) }
+            r = payload_local(th, ctslots, src)
+            if r == 0 { r = payload_local(el, ctslots, src) }
           }
           Stmt::CompIf(_c, th, el, _nx) => {
-            r = nested_shadow(th, true, slots, ctslots, src)
-            if r == 0 { r = nested_shadow(el, true, slots, ctslots, src) }
+            r = payload_local(th, ctslots, src)
+            if r == 0 { r = payload_local(el, ctslots, src) }
           }
           Stmt::Match(sc, ah, _nx) => {
             if uses_payload(ctslots, src, sc) { r = arms_first_bind(ah) }
-            if r == 0 { r = arms_shadow(ah, slots, ctslots, src) }
+            if r == 0 { r = arms_payload_local(ah, ctslots, src) }
           }
-          Stmt::CompMatch(_sc, ah, _nx) => { r = arms_shadow(ah, slots, ctslots, src) }
+          Stmt::CompMatch(_sc, ah, _nx) => { r = arms_payload_local(ah, ctslots, src) }
           Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
             | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::ExprStmt => {}
         }
@@ -393,13 +412,13 @@ nested_shadow := fn(head : Option(ptr(mut Stmt)), inner : bool, slots : ptr(SVec
   }
   0
 }
-arms_shadow := fn(head : Option(ptr(mut Arm)), slots : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
+arms_payload_local := fn(head : Option(ptr(mut Arm)), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
   mut arm : Option(ptr(mut Arm)) = head
   loop {
     match arm {
       Some(aq) => {
         am := deref(arm_p(aq))
-        r := nested_shadow(am.body_stmts, true, slots, ctslots, src)
+        r := payload_local(am.body_stmts, ctslots, src)
         if r != 0 { return r }
         arm = am.next
       }
@@ -409,8 +428,9 @@ arms_shadow := fn(head : Option(ptr(mut Arm)), slots : ptr(SVec), ctslots : ptr(
   0
 }
 
-## Is the name `[ns, ns+nl)` read or written anywhere in `e`, in the statement `sq` (without its successors),
-## in a statement list, an argument list or an arm list?
+## Does `e`, the statement `sq` (without its successors), a statement list, an argument list or an arm list read
+## or write the local `[ns, ns+nl)` of an enclosing block? A list's own declaration of the name ends the outer
+## one's reach there (Declarations §6.1), once its value is evaluated.
 expr_uses_name := fn(e : ptr(Expr), src : ptr(u8), ns : usize, nl : usize) -> bool {
   if not ir::expr_present(e) { return false }
   match deref(e) {
@@ -444,7 +464,10 @@ stmt_uses_name := fn(sq : ptr(mut Stmt), src : ptr(u8), ns : usize, nl : usize) 
     Stmt::Return(v, _nx) => { expr_uses_name(v, src, ns, nl) }
     Stmt::If(c, t, f, _nx) => { expr_uses_name(c, src, ns, nl) or stmts_use_name(t, src, ns, nl) or stmts_use_name(f, src, ns, nl) }
     Stmt::Match(sc, ah, _nx) => { expr_uses_name(sc, src, ns, nl) or arms_use_name(ah, src, ns, nl) }
-    Stmt::For(_vs, _vl, l, h, b, _nx) => { expr_uses_name(l, src, ns, nl) or expr_uses_name(h, src, ns, nl) or stmts_use_name(b, src, ns, nl) }
+    Stmt::For(vs, vl, l, h, b, _nx) => {
+      if expr_uses_name(l, src, ns, nl) or expr_uses_name(h, src, ns, nl) { return true }
+      not lower_ctx::streq(src, vs, vl, ns, nl) and stmts_use_name(b, src, ns, nl)
+    }
     Stmt::DerefAssign(p, v, _nx) => { expr_uses_name(p, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
     Stmt::IndexAssign(b, i, v, _nx) => { expr_uses_name(b, src, ns, nl) or expr_uses_name(i, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
     Stmt::IndexFieldAssign(b, i, _fs, _fl, v, _nx) => { expr_uses_name(b, src, ns, nl) or expr_uses_name(i, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
@@ -465,7 +488,21 @@ stmts_use_name := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl
   mut s : Option(ptr(mut Stmt)) = head
   loop {
     match s {
-      Some(sq) => { if stmt_uses_name(sq, src, ns, nl) { return true } ; s = stmt_next(sq) }
+      Some(sq) => {
+        match deref(sq) {
+          Stmt::Assign(ds, dl, v, _nx) => {
+            if expr_uses_name(v, src, ns, nl) { return true }
+            if lower_ctx::streq(src, ds, dl, ns, nl) { return assign_is_reassign(src, ds, dl) }
+          }
+          Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+            | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {
+            if stmt_uses_name(sq, src, ns, nl) { return true }
+          }
+        }
+        s = stmt_next(sq)
+      }
       None => { break }
     }
   }

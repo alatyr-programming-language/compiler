@@ -3645,8 +3645,24 @@ gives_loop := fn(e : ptr(Expr)) -> bool {
       | Expr::Bitcast => { false }
   }
 }
-## Drop the records past `from`: an inlined body's slots are laid out anew, so the runs named there are not
-## its own, and `refuse_value_loop_local` answers for its value loops.
+## The records past `from` name runs of `ls`, the slots an inlined body was collected into. Its named entries
+## past the first `seeds` are aliased, in order, into the caller's map from index `base` on: the runs follow.
+rebase_value_loops := fn(cts : ptr(SVec), from : usize, ls : ptr(SVec), seeds : usize, base : usize) {
+  for i in from..ctslots_len(cts) {
+    mut e := deref(slot_at(cts, i))
+    if e.ek == 253 {
+      e.sns = base + named_slots(ls, seeds, e.sns)
+      e.snl = base + named_slots(ls, seeds, e.snl)
+      slot_put(cts, i, e)
+    }
+  }
+}
+named_slots := fn(ls : ptr(SVec), lo : usize, hi : usize) -> usize {
+  mut n : usize = 0
+  for k in lo..hi { if deref(svec_at(SlotEntry, ls, k)).nl != 0 { n += 1 } }
+  n
+}
+## Drop the records past `from`: they are of an inlined body that has been emitted, whose aliases go with it.
 forget_value_loops := fn(cts : ptr(SVec), from : usize) {
   mut i := from
   while i < ctslots_len(cts) {
@@ -6441,7 +6457,7 @@ emit_value_loop_body := fn(body : Option(ptr(mut Stmt)), in out sb : strbuf::Str
       en := deref(svec_at(SlotEntry, cx.ctslots, usize(li)))
       if en.off != 0 {
         lower_show_src_line(cx.src, en.off)
-        panic("selfhost: the local on the source line above, in the body of a loop used as a value, has the name of an outer local that body also uses, or is declared in a block inside it, or takes its type from the payload of the `match` arm the loop is in, and this backend has no frame slot of its own for it yet (#2246, Control Flow §6); rename it, or annotate it")
+        panic("selfhost: the local on the source line above, in the body of a loop used as a value, has the name of an outer local that body also uses, or takes its type from the payload of the `match` arm the loop is in, and this backend has no frame slot of its own for it yet (#2246, Control Flow §6); rename it, or annotate it")
       }
       outer := cx.slots
       mut own := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
@@ -21261,7 +21277,7 @@ emit_inline_body := fn(inl_ci : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx),
     lsub := Subst(gps = 0, gpl = 0, its = 0, itl = 0, gps2 = 0, gpl2 = 0, its2 = 0, itl2 = 0, gps3 = 0, gpl3 = 0, its3 = 0, itl3 = 0)
     loops := ctslots_len(cx.ctslots)
     collect_slots(ls, icd.body_stmts, cx.src, cx.decls, deref(cx.mar), cx.mar, ptr(lsub), cx.ctslots)
-    forget_value_loops(cx.ctslots, loops)
+    rebase_value_loops(cx.ctslots, loops, ptr(ls), lseed, svec_len(cx.slots))
     lcnt := svec_len(ptr(ls)) - lseed
     mut li : usize = 0
     mut lcum : usize = 0
@@ -21321,6 +21337,7 @@ emit_inline_body := fn(inl_ci : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx),
     emit_stmts(icd.body_stmts, sb, cx, nl)
     ## #1664: the body's FINAL EXPRESSION is the call's value — emit it (see `emit_inline_tail_value`).
     emit_inline_tail_value(icd.value, icd.ret_ts, icd.ret_tl, cstruct, cfloat, sb, cx, a, nl)
+    forget_value_loops(cx.ctslots, loops)
     cx.epi = ov_epi
     cx.ret_float = ov_rf
     cx.ret_enum = ov_re
@@ -21645,7 +21662,7 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
     lsub := Subst(gps = 0, gpl = 0, its = 0, itl = 0, gps2 = 0, gpl2 = 0, its2 = 0, itl2 = 0, gps3 = 0, gpl3 = 0, its3 = 0, itl3 = 0)
     loops := ctslots_len(cx.ctslots)
     collect_slots(ls, icd.body_stmts, cx.src, cx.decls, deref(cx.mar), cx.mar, ptr(lsub), cx.ctslots)
-    forget_value_loops(cx.ctslots, loops)
+    rebase_value_loops(cx.ctslots, loops, ptr(ls), 0, svec_len(cx.slots))
     lcnt := svec_len(ptr(ls))
     mut li : usize = 0
     while li < lcnt {
@@ -21677,6 +21694,7 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
     emit_stmts(icd.body_stmts, sb, cx, nl)
     ## #1664: the body's FINAL EXPRESSION is the call's value — emit it (see `emit_inline_tail_value`).
     emit_inline_tail_value(icd.value, icd.ret_ts, icd.ret_tl, cstruct, cfloat, sb, cx, a, nl)
+    forget_value_loops(cx.ctslots, loops)
     cx.epi = ov_epi
     cx.ret_float = ov_rf
     cx.ret_enum = ov_re

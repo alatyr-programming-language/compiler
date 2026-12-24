@@ -7030,12 +7030,14 @@ ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   if [ "$bad" = 0 ]; then echo "ok   loop value refused: 8 wide loop values are refused at their line"; else fail=1; fi
 }
 
-## #2193, #2245, #2246 — value loops in functions the shared IR does not build: a call through a function value,
-## a one-field struct narrower than a word, an `f64` local. x86_64 lowers them through the legacy emitter, so
-## the programs are written here and not in the corpus, whose legacy count is held at its ceiling (#1993).
-## Move each to a `run` fixture when the shared IR builds it.
+## #2193, #2245, #2246 — value loops one of the two x86_64 emitters does not lower, written here and not in the
+## corpus. The shared IR does not build a call through a function value, a one-field struct narrower than a word
+## or an `f64` local, and the corpus' legacy count is held at its ceiling (#1993). The legacy emitter refuses an
+## aggregate out of a value loop (#2245) and some shadowing locals (#2246), which `ir_diff` counts as
+## disagreements. Move each to a `run` fixture when both build it. The last column of the table names the
+## backends that answer; a twin that is not there traps.
 check_loop_value_runs() {
-  local d="$T/loop_value_runs" n src got bad=0
+  local d="$T/loop_value_runs" n src got want backends b out ran=0 bad=0
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL loop_value_runs: scratch"; fail=1; return; }
   mkdir -p "$d/fnval"
   cat > "$d/fnval/fnval.al" <<'AL'
@@ -7170,16 +7172,359 @@ main := fn() -> u64 {
   both(2)
 }
 AL
-  for n in fnval narrow locals_f64 enum_compared; do
-    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
-    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
-      echo "FAIL loop_value_runs: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
-    fi
-    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
-    if _e2e_runtime_failure "loop_value_runs $n" "$got"; then return; fi
-    [ "$got" = 42 ] || { echo "FAIL loop_value_runs: $n got $got want 42"; bad=1; }
-  done
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 4 programs answer 42 on x86_64"; else fail=1; fi
+  mkdir -p "$d/aggregates"
+  cat > "$d/aggregates/aggregates.al" <<'AL'
+## #2245, Control Flow §7.2: a `break` value of any type is the value loop's value whole: a struct from a
+## call, a local, an element, a value `if` and an `unchecked`; an enum with and without a payload; a `str`
+## literal, chosen by an `if`. A returned loop gives a struct and an enum. Before, most failed at the
+## linker, and the returned ones answered 0 and 1.
+
+P := struct { a : u64, b : u64 }
+E := enum { A, B }
+One := struct { n : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }
+one := fn(x : u64) -> One { One(n = x) }
+ret_p := fn(x : u64) -> P { return loop { break mk(x) } }
+ret_e := fn(x : u64) -> E { return loop { break me(x) } }
+main := fn() -> u64 {
+  p : P = loop { break mk(40) }
+  if p.a + p.b != 42 { return 1 }
+  k : u64 = 1
+  q : P = loop { break if k == 1 { mk(30) } else { mk(1) } }
+  if q.a + q.b != 32 { return 2 }
+  r : P = loop { break unchecked mk(50) }
+  if r.a + r.b != 52 { return 3 }
+  t : P = loop {
+    ps : [P; 2] = [P(a = 1, b = 1), P(a = 20, b = 3)]
+    break ps[1]
+  }
+  if t.a + t.b != 23 { return 4 }
+  u := ret_p(7)
+  if u.a + u.b != 9 { return 5 }
+  o : One = loop { break one(6) }
+  if o.n != 6 { return 6 }
+  s : str = loop { break "abcdef" }
+  if s.len != 6 { return 7 }
+  v : str = loop { break if k == 2 { "abcdef" } else { "de" } }
+  if v.len != 2 { return 8 }
+  e : Option(u64) = loop { break Option(u64).Some(9) }
+  w : u64 = match e { Some(x) => x None => 0 }
+  if w != 9 { return 9 }
+  z := loop { break E.B }
+  zc : u64 = match z { A => 1 B => 0 }
+  if zc != 0 { return 10 }
+  match ret_e(2) { A => { 11 } B => { 42 } }
+}
+AL
+  mkdir -p "$d/instance"
+  cat > "$d/instance/instance.al" <<'AL'
+## #2245, Control Flow §7.2: the `break` value of a value loop is a struct from a generic instance, and a
+## struct of two `u32` fields. The parent failed each at the linker.
+
+P := struct { a : u64, b : u64 }
+W := struct { a : u32, b : u32 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+mw := fn(x : u32) -> W { W(a = x, b = 1) }
+same := fn(T : type, v : T) -> T { v }
+main := fn() -> u64 {
+  p : P = loop { break same(P, mk(29)) }
+  w : W = loop { break mw(10) }
+  p.a + p.b + u64(w.a) + u64(w.b)
+}
+AL
+  mkdir -p "$d/one_word"
+  cat > "$d/one_word/one_word.al" <<'AL'
+## #2245, Control Flow §7.2: a struct of one word leaves a value loop whole wherever the loop stands: a
+## binding with and without its type, an assignment, a call argument, a returned value,
+## a field, a struct literal and an enum payload. A copy, a pointer and a call then read it.
+
+One := struct { n : u64 }
+W := struct { z : u64, o : One }
+one := fn(x : u64) -> One { One(n = x) }
+use := fn(q : One) -> u64 { q.n }
+far := fn(q : ptr(One)) -> u64 { deref(q).n }
+ret := fn(x : u64) -> One { return loop { break one(x) } }
+main := fn() -> u64 {
+  a : One = loop { break one(1) }
+  b := loop { break one(2) }
+  mut c : One = one(90)
+  c = loop { break one(3) }
+  d := c
+  e := ret(4)
+  if use(a) != 1 or far(ptr(b)) != 2 or d.n != 3 or e.n != 4 { return 1 }
+  mut w := W(z = 1, o = One(n = 0))
+  w.o = loop { break one(6) }
+  if w.z != 1 or w.o.n != 6 { return 2 }
+  v := W(z = 7, o = loop { break one(8) })
+  if v.z != 7 or v.o.n != 8 { return 3 }
+  use(loop { break one(41) }) + a.n
+}
+AL
+  mkdir -p "$d/locals"
+  cat > "$d/locals/locals.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: the body of a value loop is a block, so a local it declares has
+## its own storage and type, and one of the same name outside keeps both. The name is that of an outer
+## local, a parameter, a constant or a later local; the type is the same, a `str` or a struct; the
+## inner one is read from the outer one, declared in a nested loop, or left by a `for`.
+
+P := struct { a : u64, b : u64 }
+K : u64 = 2
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+par := fn(k : u64) -> u64 {
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  x + k
+}
+early := fn() -> u64 {
+  k : u64 = 2
+  x : u64 = loop {
+    k := k + 38
+    break k
+  }
+  x + k
+}
+later := fn() -> u64 {
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  k : u64 = 2
+  x + k
+}
+nested := fn() -> u64 {
+  k : u64 = 5
+  x : u64 = loop {
+    k : u64 = loop {
+      k : u64 = 7
+      break k + 1
+    }
+    break k * 2
+  }
+  x + k + 21
+}
+other_type := fn() -> u64 {
+  k : str = "ab"
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  x + k.len
+}
+other_struct := fn() -> u64 {
+  p : u64 = 2
+  x : u64 = loop {
+    p := mk(38)
+    break p.a + p.b
+  }
+  x + p
+}
+constant := fn() -> u64 {
+  x : u64 = loop {
+    K : u64 = 40
+    break K
+  }
+  x + K
+}
+two_types := fn() -> u64 {
+  a : u64 = loop {
+    k : u64 = 20
+    break k
+  }
+  b : str = loop {
+    k : str = "abcdef"
+    break k
+  }
+  a + b.len + 16
+}
+in_for := fn() -> u64 {
+  i : u64 = 2
+  x : u64 = loop {
+    mut t : u64 = 30
+    for i in 0..5 { t += u64(i) }
+    break t
+  }
+  x + i
+}
+in_if := fn() -> u64 {
+  k : u64 = 2
+  x : u64 = loop {
+    if k == 2 {
+      k : u64 = 40
+      break k
+    }
+    break 9
+  }
+  x + k
+}
+main := fn() -> u64 {
+  if par(2) != 42 { return 1 }
+  if early() != 42 { return 2 }
+  if later() != 42 { return 3 }
+  if nested() != 42 { return 4 }
+  if other_type() != 42 { return 5 }
+  if other_struct() != 42 { return 6 }
+  if constant() != 42 { return 7 }
+  if two_types() != 42 { return 8 }
+  if in_for() != 42 { return 9 }
+  if in_if() != 42 { return 10 }
+  42
+}
+AL
+  mkdir -p "$d/labelled"
+  cat > "$d/labelled/labelled.al" <<'AL'
+## Issue #44, #2245, Control Flow §7.2: a labelled `break outer <expr>` carries a struct out of a nested loop,
+## and the value loop has it whole. WAT trapped here while its scalar loop block was the only form, and
+## x86_64 refused the program.
+Pt := struct { x : u64, y : u64 }
+
+main := fn() -> u64 {
+  x := @label(outer) loop {
+    loop { break outer Pt(x = 40, y = 2) }
+    break Pt(x = 0, y = 0)
+  }
+  x.x
+}
+AL
+  mkdir -p "$d/nested_f64"
+  cat > "$d/nested_f64/nested_f64.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: a local declared in a block inside a value loop's body, beside
+## one of its name in a block before the loop, in an earlier `for` and `loop`, or of another type outside. The
+## `f64` makes x86_64 lower each function from the syntax tree.
+
+P := struct { a : u64, b : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+blocks := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  while i < 10 { d : u64 = 1 ; i += d }
+  x : u64 = loop {
+    while i < 40 { d : u64 = 1 ; i += d }
+    break i + 2
+  }
+  if w == 1.0 { return x }
+  1
+}
+ifs := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  if i == 0 { d : u64 = 5 ; i += d }
+  loop { d : u64 = 5 ; i += d ; break }
+  x : u64 = loop {
+    if i == 10 { d : u64 = 30 ; i += d } else { d : u64 = 3 ; i += d }
+    if i == 40 { d := mk(i) ; break d.a + d.b }
+    break 9
+  }
+  if w == 1.0 { return x }
+  1
+}
+kept := fn(z : f64) -> u64 {
+  w : f64 = z
+  d : u64 = 2
+  mut i : u64 = 0
+  for k in 0..10 { i += u64(k) - u64(k) }
+  x : u64 = loop {
+    for k in 0..4 { d : str = "abcdefghij" ; i += d.len }
+    break i
+  }
+  if w == 1.0 { return x + d }
+  1
+}
+main := fn() -> u64 {
+  if blocks(1.0) != 42 { return 1 }
+  if ifs(1.0) != 42 { return 2 }
+  if kept(1.0) != 42 { return 3 }
+  42
+}
+AL
+  mkdir -p "$d/inlined"
+  cat > "$d/inlined/inlined.al" <<'AL'
+## #2246: the locals of a value loop in an inlined function, inlined twice, beside the caller's of their names.
+
+@inline
+f := fn(x : u64) -> u64 {
+  mut i : u64 = 0
+  while i < 10 { d : u64 = 1 ; i += d }
+  y : u64 = loop {
+    k : u64 = x
+    while i < 20 { d : u64 = 1 ; i += d }
+    break k + i
+  }
+  return y - i
+}
+main := fn() -> u64 {
+  z : f64 = 1.0
+  k : u64 = 1
+  d : u64 = 1
+  r := f(15) + f(25)
+  if z == 1.0 { return r + k + d }
+  1
+}
+AL
+  mkdir -p "$d/literals_f64"
+  cat > "$d/literals_f64/literals_f64.al" <<'AL'
+## #2193: a string literal that stands only in a `break` value or in the body of a value loop, in a function
+## the shared IR does not build: each was an undefined reference at link.
+
+size := fn(a : str, b : str) -> u64 { u64(a.len) * 10 + u64(b.len) }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  mut acc : u64 = 1
+  x : u64 = loop { break size("abc", "de") }
+  y : u64 = loop {
+    acc += size("", "abcd")
+    break acc
+  }
+  if z == 1.0 { return x + y + 5 }
+  1
+}
+AL
+  while read -r n want backends; do
+    src="$d/$n/$n.al"
+    for b in $backends; do
+      out="$d/$n.$b"
+      case "$b" in
+        x86) "$CC" -o "$out" "$src" >/dev/null 2>"$d/$n.err" ;;
+        a64) command -v qemu-aarch64 >/dev/null 2>&1 || continue
+          "$CC" aarch64 "$src" > "$out.s" 2>"$d/$n.err" && aarch64-unknown-linux-gnu-as "$out.s" -o "$out.o" 2>>"$d/$n.err" \
+            && aarch64-unknown-linux-gnu-ld "$out.o" -o "$out" 2>>"$d/$n.err" ;;
+        rv64) command -v qemu-riscv64 >/dev/null 2>&1 || continue
+          "$CC" riscv64 "$src" > "$out.s" 2>"$d/$n.err" && riscv64-unknown-linux-gnu-as "$out.s" -o "$out.o" 2>>"$d/$n.err" \
+            && riscv64-unknown-linux-gnu-ld "$out.o" -o "$out" 2>>"$d/$n.err" ;;
+        wasm) command -v wasmtime >/dev/null 2>&1 || continue
+          "$CC" wat "$src" > "$out.wat" 2>"$d/$n.err" && wat2wasm "$out.wat" -o "$out" 2>>"$d/$n.err" ;;
+      esac
+      if [ "$?" != 0 ] || [ ! -s "$out" ]; then
+        echo "FAIL loop_value_runs: $n does not build on $b"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+      fi
+      case "$b" in
+        x86) _e2e_exec "$out" >/dev/null 2>&1 ;;
+        a64) _e2e_exec qemu-aarch64 "$out" >/dev/null 2>&1 ;;
+        rv64) _e2e_exec qemu-riscv64 "$out" >/dev/null 2>&1 ;;
+        wasm) _e2e_exec wasmtime "$out" >/dev/null 2>&1 ;;
+      esac
+      got=$?
+      if _e2e_runtime_failure "loop_value_runs $n($b)" "$got"; then return; fi
+      [ "$got" = "$want" ] || { echo "FAIL loop_value_runs: $n($b) got $got want $want"; bad=1; }
+      ran=$((ran+1))
+    done
+  done <<'ROWS'
+fnval 42 x86
+narrow 42 x86
+locals_f64 42 x86
+enum_compared 42 x86
+aggregates 42 x86 a64 rv64 wasm
+instance 42 x86
+one_word 42 x86 a64 rv64 wasm
+locals 42 x86 a64 rv64 wasm
+labelled 40 x86 a64 rv64 wasm
+nested_f64 42 x86
+inlined 42 x86
+literals_f64 42 x86
+ROWS
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 12 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -14116,7 +14461,6 @@ run_wat wasm_value_match_local_decl 42
 run_wat cross_match_local 42
 run_wat wat_loop_expr_value 42
 run_wat wat_labeled_value_break 25
-run_wat wat_labeled_value_break_aggregate 40
 run_wat wat_labeled_value_break_ptr_bitcast 134
 run_wat wat_labeled_value_break_global_bitcast 134
 ## #2193, #2049: what is used only in a `break` value, in the body of a value loop, or in the place of a
@@ -14135,22 +14479,6 @@ run_a64 issue2193_loop_value_scalars 42
 run_rv64 issue2193_loop_value_scalars 42
 run_wat issue2193_loop_value_scalars 42
 check_loop_value_runs
-run wat_labeled_value_break_aggregate 40
-run_a64 wat_labeled_value_break_aggregate 40
-run_rv64 wat_labeled_value_break_aggregate 40
-run issue2245_loop_value_aggregates 42
-run_a64 issue2245_loop_value_aggregates 42
-run_rv64 issue2245_loop_value_aggregates 42
-run_wat issue2245_loop_value_aggregates 42
-run issue2245_loop_value_aggregates_instance 42
-run issue2245_loop_value_one_word 42
-run_a64 issue2245_loop_value_one_word 42
-run_rv64 issue2245_loop_value_one_word 42
-run_wat issue2245_loop_value_one_word 42
-run issue2246_loop_value_locals 42
-run_a64 issue2246_loop_value_locals 42
-run_rv64 issue2246_loop_value_locals 42
-run_wat issue2246_loop_value_locals 42
 run issue2246_loop_value_operand 42
 check_loop_value_refused
 run_wat wat_commented_bitcast 134
