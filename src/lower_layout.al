@@ -7937,6 +7937,17 @@ pub enum_inst_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   mx
 }
 
+## The PAYLOAD words a value of the enum type named at `[s, n]` occupies on the backends that lay it
+## out in machine words: the instance's own count (`enum_inst_words`), which reads the type arguments
+## that follow the head, so `Result(u64, E)` counts the words of `E` and not the one word of its
+## parameter (#2217). Never less than the declaration's count, which is all a bare head can answer.
+pub enum_payload_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> usize {
+  iw := enum_inst_words(decls, src, s, n, a)
+  dw := enum_max_arity(decls, src, s, n, a)
+  if iw > dw { return iw }
+  dw
+}
+
 ## The (substituted) TYPE-name span of the FIRST payload of variant `[vs, vn)` of the enum whose
 ## head span is `[es, en)`; `{0,0}` for a nullary variant / unknown. For a GENERIC enum a payload
 ## of a type-PARAM (`Ok(T)`) resolves to the instance's corresponding type-arg (`Ty`, via

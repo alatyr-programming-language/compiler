@@ -43,7 +43,7 @@ stmt_any := ast::stmt_any
 ## The shared-IR instruction selector, a child module (`src/aarch64/isel.al`).
 (a64_isel_try, a64_isel_plan, a64_cc_code, A64Cmp) := isel
 (layout_kind, layout_kind_is_packed, layout_kind_is_byte, struct_decl_of, struct_words, field_word_offset, field_words, standard_field_byte_offset, layout_field_offset_bytes, layout_elem_stride_bytes, array_elem_word_reservation, array_lit_byte_elem, std_array_elem_byte_tier, std_struct_is_byte_writable, std_struct_is_word_granular, standard_type_byte_size, scalar_byte_size, std_struct_has_direct_byte_layout, std_struct_has_byte_layout, std_struct_is_u8_pair, std_struct_is_native_u8_pair, packed_field_byte_offset, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, require_no_byte_layout_array_elem) := lower_layout
-(enum_decl_of, variant_index, enum_max_arity, enum_inst_words) := lower_layout
+(enum_decl_of, variant_index, enum_payload_words, enum_inst_words, agg_words) := lower_layout
 (typearg_at, base_type_name) := lower_layout
 compfor_iter_arg := lower_layout::compfor_iter_arg
 (ann_tok_stop, scalar_name_is_signed, scalar_name_is_unsigned, scalar_name_is_float, scalar_name_narrow, scalar_name_is_int_conv, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, bitcast_target_is_pointer, deref_bitcast_pointee_bytes, deref_bitcast_pointee_signed) := lower_layout
@@ -918,7 +918,7 @@ a64_slice_param_agg_stride := fn(params_head : Option(ptr(mut Param)), src : ptr
   mut r := 0
   if es.n != 0 {
     if struct_decl_of(decls, src, es.s, es.n) >= 0 { require_no_byte_layout_array_elem(decls, src, es.s, es.n, a) ; r = i64(struct_words(decls, src, es.s, es.n, a)) }
-    if enum_decl_of(decls, src, es.s, es.n) >= 0 { r = 1 + i64(enum_max_arity(decls, src, es.s, es.n, a)) }
+    if enum_decl_of(decls, src, es.s, es.n) >= 0 { r = 1 + i64(enum_payload_words(decls, src, es.s, es.n, a)) }
   }
   r
 }
@@ -1063,7 +1063,7 @@ a64_ret_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## convention (a64_ret_enum_words / A64_RET_ENUM); a wider one is delivered through x8 like a wide struct.
 a64_ret_enum_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> i64 {
   if enum_decl_of(decls, src, s, n) < 0 { return 0 }
-  w := 1 + i64(enum_max_arity(decls, src, s, n, a))
+  w := 1 + i64(enum_payload_words(decls, src, s, n, a))
   if w > 8 { return w }
   0
 }
@@ -1493,7 +1493,7 @@ a64_std_store_struct_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrB
 ## EnumLit shape accessors are shared through lower_ctx; enum resolution remains backend-local.
 ## The enum-type name (start / len) of the LOCAL `[ns,nl]` — from its first `:=` whose value is an
 ## EnumLit; 0/0 if not an enum local.
-a64_local_enum_ns := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> usize {
+a64_direct_enum_ns := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> usize {
   mut s : Option(ptr(mut Stmt)) = head
   mut rs : usize = 0
   mut done := false
@@ -1539,7 +1539,7 @@ a64_local_enum_ns := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize,
   }
   rs
 }
-a64_local_enum_nl := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> usize {
+a64_direct_enum_nl := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> usize {
   mut s : Option(ptr(mut Stmt)) = head
   mut rn : usize = 0
   mut done := false
@@ -1583,6 +1583,49 @@ a64_local_enum_nl := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize,
     }
   }
   rn
+}
+
+## The local whose binding gives `[ns, nl]` its enum type: itself, or for a copy `q := p` of another
+## local the end of that chain (#2217). A copy had no enum type here, so it was passed by its first
+## word where the callee expects an address, and a `match` on it trapped. Only a name's FIRST binding is
+## followed, and at most 32 of them, so an assignment cycle (`t := a; a = b; b = t`) ends.
+a64_enum_copy_root := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> CSpan {
+  mut cs := ns
+  mut cn := nl
+  mut hops := 0
+  mut go := a64_direct_enum_nl(head, src, cs, cn, a) == 0
+  while go and hops < 32 {
+    go = false
+    match a64_first_handle(head, cs, cn, src, a) {
+      Some(sq) => {
+        match deref(stmt_p(Stmt, sq)) {
+          Stmt::Assign(ans, anl, v, nx) => {
+            vn := ex_var_nl(v)
+            if vn != 0 {
+              cs = ex_var_ns(v)
+              cn = vn
+              go = a64_direct_enum_nl(head, src, cs, cn, a) == 0
+            }
+          }
+          Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+            | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+        }
+      }
+      None => {}
+    }
+    hops = hops + 1
+  }
+  CSpan(s = cs, n = cn)
+}
+a64_local_enum_ns := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> usize {
+  r := a64_enum_copy_root(head, src, ns, nl, a)
+  a64_direct_enum_ns(head, src, r.s, r.n, a)
+}
+a64_local_enum_nl := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> usize {
+  r := a64_enum_copy_root(head, src, ns, nl, a)
+  a64_direct_enum_nl(head, src, r.s, r.n, a)
 }
 
 ## The enum-type name (start / len) of an enum-typed PARAM `[ns,nl]` — its `: T` annotation where T names
@@ -1752,7 +1795,7 @@ a64_alit_stride := fn(v : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr(r
         if std_array_elem_byte_tier(decls, src, expr_struct_lit_ns(e0), expr_struct_lit_nl(e0), a) { w = i64(array_elem_word_reservation(decls, src, expr_struct_lit_ns(e0), expr_struct_lit_nl(e0), a)) }
         if not std_array_elem_byte_tier(decls, src, expr_struct_lit_ns(e0), expr_struct_lit_nl(e0), a) { require_no_byte_layout_array_elem(decls, src, expr_struct_lit_ns(e0), expr_struct_lit_nl(e0), a) ; w = i64(struct_words(decls, src, expr_struct_lit_ns(e0), expr_struct_lit_nl(e0), a)) }
       }
-      if expr_is_enum_lit(e0) { w = 1 + i64(enum_max_arity(decls, src, expr_enum_lit_ns(e0), expr_enum_lit_nl(e0), a)) }
+      if expr_is_enum_lit(e0) { w = 1 + i64(enum_payload_words(decls, src, expr_enum_lit_ns(e0), expr_enum_lit_nl(e0), a)) }
     }
     None => {}
   }
@@ -2223,7 +2266,7 @@ a64_val_words := fn(v : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr(rt:
   if expr_is_struct_lit(v) { w = i64(struct_words(decls, src, expr_struct_lit_ns(v), expr_struct_lit_nl(v), a)) }
   ## enum instance = 1 discriminant word + enum_max_arity payload words (enum_inst_words returns only
   ## the PAYLOAD words for a non-generic enum — it omits the discriminant — so add 1).
-  if expr_is_enum_lit(v) { w = 1 + i64(enum_max_arity(decls, src, expr_enum_lit_ns(v), expr_enum_lit_nl(v), a)) }
+  if expr_is_enum_lit(v) { w = 1 + i64(enum_payload_words(decls, src, expr_enum_lit_ns(v), expr_enum_lit_nl(v), a)) }
   if ex_is_array_lit(v) { w = a64_alit_nel(v) * a64_alit_stride(v, src, a, decls) }
   ## a range-slice binds a 2-word {ptr, len} view.
   if ex_is_slice(v) { w = 2 }
@@ -2237,12 +2280,12 @@ a64_val_words := fn(v : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr(rt:
     lsn := a64_local_struct_nl(a64_body(), src, vwns, vwnl, a)
     if lsn != 0 { w = i64(struct_words(decls, src, a64_local_struct_ns(a64_body(), src, vwns, vwnl, a), lsn, a)) }
     len := a64_local_enum_nl(a64_body(), src, vwns, vwnl, a)
-    if lsn == 0 and len != 0 { w = 1 + i64(enum_max_arity(decls, src, a64_local_enum_ns(a64_body(), src, vwns, vwnl, a), len, a)) }
+    if lsn == 0 and len != 0 { w = 1 + i64(enum_payload_words(decls, src, a64_local_enum_ns(a64_body(), src, vwns, vwnl, a), len, a)) }
     ## a snapshot of a module GLOBAL aggregate (`p := GLOBAL`): size p as the global's struct/enum width.
     gss := a64_global_agg_struct_span(decls, src, vwns, vwnl)
     if lsn == 0 and len == 0 and gss.n != 0 { w = i64(struct_words(decls, src, gss.s, gss.n, a)) }
     ges := a64_global_agg_enum_span(decls, src, vwns, vwnl)
-    if lsn == 0 and len == 0 and gss.n == 0 and ges.n != 0 { w = 1 + i64(enum_max_arity(decls, src, ges.s, ges.n, a)) }
+    if lsn == 0 and len == 0 and gss.n == 0 and ges.n != 0 { w = 1 + i64(enum_payload_words(decls, src, ges.s, ges.n, a)) }
   }
   ## `x := xs[i]` — a whole-ELEMENT copy out of an array of scalar-only structs is sized as the ELEMENT
   ## struct's words (a scalar 1-word reservation would let the copy overrun into the next local).
@@ -2261,11 +2304,11 @@ a64_val_words := fn(v : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr(rt:
   if srsw.n != 0 { w = i64(struct_words(decls, src, srsw.s, srsw.n, a)) }
   ## a local bound to an enum-RETURNING CALL (`m := id(…)`) is sized as the enum's full width (§8 piece 3).
   crew := a64_call_ret_enum_span(v, decls, src, a)
-  if crew.n != 0 { w = 1 + i64(enum_max_arity(decls, src, crew.s, crew.n, a)) }
+  if crew.n != 0 { w = 1 + i64(enum_payload_words(decls, src, crew.s, crew.n, a)) }
   ## a local bound to a WIDE-enum-RETURNING CALL (`m := mk()`, > 8 words, x8 SRET) is sized as the enum's
   ## full width so the callee's write through x8 (and later `match` reads) land inside the frame.
   cresw := a64_call_ret_enum_sret_span(v, decls, src, a)
-  if cresw.n != 0 { w = 1 + i64(enum_max_arity(decls, src, cresw.s, cresw.n, a)) }
+  if cresw.n != 0 { w = 1 + i64(enum_payload_words(decls, src, cresw.s, cresw.n, a)) }
   ## A standard-byte aggregate FIELD (for example `copy := o.inner`) is a live sub-place, not a
   ## scalar word. Its byte offset is handled by the copy arm, but the destination still needs the
   ## inner aggregate's full word width reserved in this inline-frame backend.
@@ -2555,7 +2598,7 @@ a64_aggval_words_e := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : pt
   match deref(e) {
     Expr::Bin(op, l, r) => { c = a64_aggval_words_e(l, src, a, decls) + a64_aggval_words_e(r, src, a, decls) }
     Expr::If(cc, t, f) => { c = a64_aggval_words_e(cc, src, a, decls) + a64_aggval_words_e(t, src, a, decls) + a64_aggval_words_e(f, src, a, decls) }
-    Expr::Call(cs, cl, n, ah) => { mut g : Option(ptr(mut Arg)) = ah ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; if expr_is_struct_lit(ga.e) { c = c + i64(struct_words(decls, src, expr_struct_lit_ns(ga.e), expr_struct_lit_nl(ga.e), a)) } ; if expr_is_enum_lit(ga.e) { c = c + 1 + i64(enum_max_arity(decls, src, expr_enum_lit_ns(ga.e), expr_enum_lit_nl(ga.e), a)) } ; crc := a64_call_ret_struct_span(ga.e, decls, src, a) ; if crc.n != 0 { c = c + i64(struct_words(decls, src, crc.s, crc.n, a)) } ; cre := a64_call_ret_enum_span(ga.e, decls, src, a) ; if cre.n != 0 { c = c + 1 + i64(enum_max_arity(decls, src, cre.s, cre.n, a)) } ; srr := a64_call_ret_sret_span(ga.e, decls, src, a) ; if srr.n != 0 { c = c + i64(struct_words(decls, src, srr.s, srr.n, a)) } ; ers := a64_call_ret_enum_sret_span(ga.e, decls, src, a) ; if ers.n != 0 { c = c + 1 + i64(enum_max_arity(decls, src, ers.s, ers.n, a)) } ; c = c + a64_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
+    Expr::Call(cs, cl, n, ah) => { mut g : Option(ptr(mut Arg)) = ah ; loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; if expr_is_struct_lit(ga.e) { c = c + i64(struct_words(decls, src, expr_struct_lit_ns(ga.e), expr_struct_lit_nl(ga.e), a)) } ; if expr_is_enum_lit(ga.e) { c = c + 1 + i64(enum_payload_words(decls, src, expr_enum_lit_ns(ga.e), expr_enum_lit_nl(ga.e), a)) } ; crc := a64_call_ret_struct_span(ga.e, decls, src, a) ; if crc.n != 0 { c = c + i64(struct_words(decls, src, crc.s, crc.n, a)) } ; cre := a64_call_ret_enum_span(ga.e, decls, src, a) ; if cre.n != 0 { c = c + 1 + i64(enum_payload_words(decls, src, cre.s, cre.n, a)) } ; srr := a64_call_ret_sret_span(ga.e, decls, src, a) ; if srr.n != 0 { c = c + i64(struct_words(decls, src, srr.s, srr.n, a)) } ; ers := a64_call_ret_enum_sret_span(ga.e, decls, src, a) ; if ers.n != 0 { c = c + 1 + i64(enum_payload_words(decls, src, ers.s, ers.n, a)) } ; c = c + a64_aggval_words_e(ga.e, src, a, decls) ; g = ga.next }; None => { break } } } }
     ## #2028: a SCALAR field read straight off a WIDE (SRET) struct-returning CALL — `mk(k).j` — has no
     ## destination local to point the callee's x8 at, so the field arm materializes the whole result into an
     ## A64_AGG block and loads the field from it (emit_a64_expr's Field arm). It reserves its words HERE,
@@ -2583,7 +2626,7 @@ a64_discard_sret_words := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena, decls 
   srr := a64_call_ret_sret_span(e, decls, src, a)
   if srr.n != 0 { return i64(struct_words(decls, src, srr.s, srr.n, a)) }
   ers := a64_call_ret_enum_sret_span(e, decls, src, a)
-  if ers.n != 0 { return 1 + i64(enum_max_arity(decls, src, ers.s, ers.n, a)) }
+  if ers.n != 0 { return 1 + i64(enum_payload_words(decls, src, ers.s, ers.n, a)) }
   0
 }
 a64_aggval_words := fn(list : Option(ptr(mut Stmt)), src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) -> i64 {
@@ -2646,7 +2689,7 @@ a64_param_enum_tmp_words := fn(params_head : Option(ptr(mut Param)), src : ptr(u
         }
         if etl != 0 {
           if enum_decl_of(decls, src, ets, etl) >= 0 {
-            w := 1 + i64(enum_max_arity(decls, src, ets, etl, a))
+            w := 1 + i64(enum_payload_words(decls, src, ets, etl, a))
             if w > mx { mx = w }
           }
         }
@@ -2715,7 +2758,7 @@ a64_match_index_enum_words := fn(scrut : ptr(Expr), src : ptr(u8), a : rt::Arena
     if es.n != 0 { r = a64_slice_param_agg_stride(a64_params(), src, ex_var_ns(ib), ex_var_nl(ib), a, a64_decls()) }
   }
   pel := a64_param_enum_nl(a64_params(), src, ex_var_ns(scrut), ex_var_nl(scrut), a64_decls())
-  if pel != 0 { pw := 1 + i64(enum_max_arity(a64_decls(), src, a64_param_enum_ns(a64_params(), src, ex_var_ns(scrut), ex_var_nl(scrut), a64_decls()), pel, a)) ; if pw > r { r = pw } }
+  if pel != 0 { pw := 1 + i64(enum_payload_words(a64_decls(), src, a64_param_enum_ns(a64_params(), src, ex_var_ns(scrut), ex_var_nl(scrut), a64_decls()), pel, a)) ; if pw > r { r = pw } }
   r
 }
 
@@ -4344,7 +4387,7 @@ a64_call_ret_enum_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8),
           }
         }
         if ebn != 0 and enum_decl_of(decls, src, ebs, ebn) >= 0 {
-          w := 1 + i64(enum_max_arity(decls, src, ebs, ebn, a))
+          w := 1 + i64(enum_payload_words(decls, src, ebs, ebn, a))
           if w >= 1 and w <= 8 { rs = ebs ; rn = ebn }
         }
       }
@@ -4643,7 +4686,7 @@ a64_is_unit_enum_local := fn(e : ptr(Expr), body_head : Option(ptr(mut Stmt)), s
   if di < 0 { return false }
   d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
   if d.is_generic { return false }
-  enum_max_arity(decls, src, es, en, a) == 0
+  enum_payload_words(decls, src, es, en, a) == 0
 }
 
 ## Is `e` a bare PLACE whose x0 word is an aggregate BASE ADDRESS (a struct/array/slice PARAM, whose
@@ -5833,7 +5876,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       }
       if paramok {
         pensM := a64_param_enum_ns(params_head, src, sns, snl, decls)
-        wM := 1 + i64(enum_max_arity(decls, src, pensM, penlM, a))
+        wM := 1 + i64(enum_payload_words(decls, src, pensM, penlM, a))
         mtmpM := a64_match_tmp_offset()
         push_str(sb, "  ldr x2, [x29, #") ; push_int(sb, 16 + pidxM * 8) ; push_str(sb, "]\n")
         mut km := 0
@@ -6460,7 +6503,7 @@ a64_store_enum_place_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf,
       }
       return ulw
     }
-    lw := 1 + i64(enum_max_arity(decls, src, lens, lenl, a))
+    lw := 1 + i64(enum_payload_words(decls, src, lens, lenl, a))
     if loff < 0 or lw < 2 { return 0 }
     mut k := 0
     while k < lw {
@@ -6486,7 +6529,7 @@ a64_store_enum_place_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf,
     }
     return upw
   }
-  pw := 1 + i64(enum_max_arity(decls, src, pens, penl, a))
+  pw := 1 + i64(enum_payload_words(decls, src, pens, penl, a))
   push_str(sb, "  ldr x2, [x29, #") ; push_int(sb, 16 + pidx * 8) ; push_str(sb, "]\n")
   mut j := 0
   while j < pw {
@@ -6518,7 +6561,7 @@ a64_store_enum_place_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrB
       }
       return ulw
     }
-    lw := 1 + i64(enum_max_arity(decls, src, lens, lenl, a))
+    lw := 1 + i64(enum_payload_words(decls, src, lens, lenl, a))
     if loff < 0 or lw < 2 { return 0 }
     mut k := 0
     while k < lw {
@@ -6542,7 +6585,7 @@ a64_store_enum_place_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrB
     }
     return upw
   }
-  pw := 1 + i64(enum_max_arity(decls, src, pens, penl, a))
+  pw := 1 + i64(enum_payload_words(decls, src, pens, penl, a))
   push_str(sb, "  ldr x2, [x29, #") ; push_int(sb, 16 + pidx * 8) ; push_str(sb, "]\n")
   mut j := 0
   while j < pw {
@@ -6580,7 +6623,7 @@ a64_store_enum_call_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf, 
     }
     return ucw
   }
-  cw := 1 + i64(enum_max_arity(decls, src, cre.s, cre.n, a))
+  cw := 1 + i64(enum_payload_words(decls, src, cre.s, cre.n, a))
   ## A PAYLOAD-FREE enum call is ONE word, which the scalar fallback below already stores correctly
   ## (`Holder(t = green())` answered right on both backends before this change). Decline it, exactly as
   ## `a64_store_enum_place_at` declines a one-word enum LOCAL, so the emitted text stays byte-identical
@@ -6614,7 +6657,7 @@ a64_store_enum_call_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBu
     }
     return ucw
   }
-  cw := 1 + i64(enum_max_arity(decls, src, cre.s, cre.n, a))
+  cw := 1 + i64(enum_payload_words(decls, src, cre.s, cre.n, a))
   ## A PAYLOAD-FREE enum call is ONE word, which the scalar fallback below already stores correctly
   ## (`Holder(t = green())` answered right on both backends before this change). Decline it, exactly as
   ## `a64_store_enum_place_at` declines a one-word enum LOCAL, so the emitted text stays byte-identical
@@ -6628,6 +6671,54 @@ a64_store_enum_call_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBu
     k = k + 1
   }
   cw
+}
+
+## The words of the struct value `pe` names — a register-returned call, a local, a by-reference
+## parameter — or 0 when it names none (#2217).
+a64_struct_value_words := fn(pe : ptr(Expr), src : ptr(u8), a : rt::Arena, params_head : Option(ptr(mut Param)), body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec)) -> i64 {
+  crs := a64_call_ret_struct_span(pe, decls, src, a)
+  if crs.n != 0 { return i64(struct_words(decls, src, crs.s, crs.n, a)) }
+  vns := ex_var_ns(pe)
+  vnl := ex_var_nl(pe)
+  if vnl == 0 { return 0 }
+  snl := a64_local_struct_nl(body_head, src, vns, vnl, a)
+  if snl != 0 { return i64(struct_words(decls, src, a64_local_struct_ns(body_head, src, vns, vnl, a), snl, a)) }
+  psnl := a64_param_struct_nl(params_head, src, vns, vnl, a, decls)
+  if psnl != 0 and param_find(params_head, src, vns, vnl, a) >= 0 {
+    return i64(struct_words(decls, src, a64_param_struct_ns(params_head, src, vns, vnl, a, decls), psnl, a))
+  }
+  0
+}
+
+## #2217 — `pe` is a struct CALL, local or by-reference parameter of 2 to 8 words: delivered into the
+## result registers by the struct-return routine and stored in FULL into the frame at `off`. Answers the words
+## written, 0 when `pe` is no such value, so every other shape keeps its one-word store.
+a64_store_struct_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) -> i64 {
+  w := a64_struct_value_words(pe, src, a, params_head, body_head, decls)
+  if w < 2 or w > 8 { return 0 }
+  emit_a64_struct_value(pe, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+  mut k := 0
+  while k < w {
+    push_str(sb, "  str x") ; push_int(sb, k) ; push_str(sb, ", [x29, #") ; push_int(sb, off + k * 8) ; push_str(sb, "]\n")
+    k = k + 1
+  }
+  w
+}
+
+## #2217 — `pe` is a struct CALL, local or by-reference parameter of 2 to 8 words: delivered into the
+## result registers by the struct-return routine and stored in FULL behind the base at the top of the stack. Answers the words
+## written, 0 when `pe` is no such value, so every other shape keeps its one-word store.
+a64_store_struct_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) -> i64 {
+  w := a64_struct_value_words(pe, src, a, params_head, body_head, decls)
+  if w < 2 or w > 8 { return 0 }
+  emit_a64_struct_value(pe, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+  push_str(sb, "  ldr x9, [sp]\n")
+  mut k := 0
+  while k < w {
+    push_str(sb, "  str x") ; push_int(sb, k) ; push_str(sb, ", [x9, #") ; push_int(sb, off + k * 8) ; push_str(sb, "]\n")
+    k = k + 1
+  }
+  w
 }
 
 ## Store ONE enum/struct payload VALUE `pe` into the frame at byte offset `off`, returning the WORDS it
@@ -6703,7 +6794,7 @@ emit_a64_store_payload_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBu
         None => { break }
       }
     }
-    return 1 + i64(enum_max_arity(decls, src, pens, penl, a))
+    return 1 + i64(enum_payload_words(decls, src, pens, penl, a))
   }
   ## An ARRAY literal (a `[E; N]` FIELD's value, e.g. `S(pad = 9, arr = [10, 20, 30])`): write each
   ## element at its RUNNING byte offset through the same writer, so a STRUCT/enum element lands in full
@@ -6772,6 +6863,8 @@ emit_a64_store_payload_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBu
   ## ISSUE #462: an enum-returning CALL arrives in the RETURN REGISTERS, also in FULL.
   ecw := a64_store_enum_call_at(pe, off, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
   if ecw != 0 { return ecw }
+  scw := a64_store_struct_at(pe, off, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+  if scw != 0 { return scw }
   emit_a64_expr(pe, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
   push_str(sb, "  str x0, [x29, #") ; push_int(sb, off) ; push_str(sb, "]\n")
   return 1
@@ -6840,7 +6933,7 @@ emit_a64_store_payload_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::St
         None => { break }
       }
     }
-    return 1 + i64(enum_max_arity(decls, src, pens, penl, a))
+    return 1 + i64(enum_payload_words(decls, src, pens, penl, a))
   }
   if ex_is_array_lit(pe) {
     mut ag : Option(ptr(mut Arg)) = ex_array_lit_ehead(pe)
@@ -6870,6 +6963,8 @@ emit_a64_store_payload_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::St
   ## ISSUE #462: the pointer-relative twin of the same enum-returning-CALL rule.
   ecw := a64_store_enum_call_atptr(pe, off, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
   if ecw != 0 { return ecw }
+  scw := a64_store_struct_atptr(pe, off, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+  if scw != 0 { return scw }
   emit_a64_expr(pe, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
   push_str(sb, "  ldr x1, [sp]\n  str x0, [x1, #") ; push_int(sb, off) ; push_str(sb, "]\n")
   return 1
@@ -6879,7 +6974,7 @@ emit_a64_enumval_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena,
   ens := expr_enum_lit_ns(e)
   enl := expr_enum_lit_nl(e)
   vidx := variant_index(decls, src, ens, enl, expr_enum_variant_ns(e), expr_enum_variant_nl(e), a)
-  words := 1 + i64(enum_max_arity(decls, src, ens, enl, a))
+  words := 1 + i64(enum_payload_words(decls, src, ens, enl, a))
   ok := vidx >= 0 and (A64_AGG + words * 8) <= A64_AGG_LIM
   if ok {
     blk := A64_AGG
@@ -7083,7 +7178,7 @@ emit_a64_sret_store := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, 
   ## A64_SRET_SLOT). Two shapes: `return v` where v is an enum LOCAL (word-copy its slots), and `return E.V(…)`
   ## where the literal is materialized into the A64_ENUM_SRET_BLK scratch first, then word-copied through x9.
   if enum_decl_of(decls, src, A64_RET_SRET_NS, A64_RET_SRET_NL) >= 0 {
-    ew := 1 + i64(enum_max_arity(decls, src, A64_RET_SRET_NS, A64_RET_SRET_NL, a))
+    ew := 1 + i64(enum_payload_words(decls, src, A64_RET_SRET_NS, A64_RET_SRET_NL, a))
     ## `return v` — v is an enum LOCAL (incl. one bound to a wide-enum call): word-copy its frame slots.
     if nl != 0 {
       lenl := a64_local_enum_nl(body_head, src, ns, nl, a)
@@ -7206,6 +7301,46 @@ emit_a64_sret_store := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, 
   if not done { push_str(sb, "  brk #0 // unsupported wide-struct (SRET) return value\n") }
 }
 
+## The payload argument `ga` of the enum literal `e` being RETURNED, delivered and pushed word by word
+## (#2217). The words answered are what the caller pops, so an aggregate payload — an enum, a struct —
+## travels in full; pushing its first word alone handed the caller a discriminant with nothing behind it.
+## Its type is read through the function's RETURN type (`A64_RET_ENUM_*`), which carries the type
+## arguments even where the literal names the bare generic. A `str` payload has no register delivery
+## here and is a LOUD trap, as it already is in `emit_a64_store_payload_at`.
+emit_a64_enum_payload := fn(e : ptr(Expr), ga : Arg, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) -> i64 {
+  rns := A64_RET_ENUM_NS
+  rnl := A64_RET_ENUM_NL
+  mut one := true
+  match ex_enum_lit_args(e) {
+    Some(hq) => { hd := deref(arg_p(hq)) ; match hd.next { Some(_nq) => { one = false }; None => {} } }
+    None => {}
+  }
+  mut w := 1
+  if one and not lower_layout::is_union_decl(decls, src, rns, rnl) {
+    pty := variant_payload_type(decls, src, rns, rnl, expr_enum_variant_ns(e), expr_enum_variant_nl(e), a)
+    pbn := base_type_name(src, pty.s, pty.n)
+    if pty.n != 0 and not lower_layout::is_union_decl(decls, src, pbn.s, pbn.n) { w = i64(agg_words(decls, src, pty.s, pty.n, a)) }
+    if w > 1 and enum_decl_of(decls, src, pbn.s, pbn.n) >= 0 {
+      A64_RET_ENUM_NS = pbn.s
+      A64_RET_ENUM_NL = pbn.n
+      emit_a64_enum_value(ga.e, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+      A64_RET_ENUM_NS = rns
+      A64_RET_ENUM_NL = rnl
+    } else if w > 1 and struct_decl_of(decls, src, pbn.s, pbn.n) >= 0 {
+      emit_a64_struct_value(ga.e, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+    } else if w > 1 {
+      push_str(sb, "  brk #0 // unsupported multi-word enum payload in a return value\n")
+    }
+  }
+  if w == 1 { emit_a64_expr(ga.e, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base) }
+  mut j := 0
+  while j < w {
+    push_str(sb, "  str x") ; push_int(sb, j) ; push_str(sb, ", [sp, #-16]!\n")
+    j = j + 1
+  }
+  w
+}
+
 ## Deliver an ENUM VALUE `e` into the return registers word 0 = disc, word k+1 = payload → x_k (§8 piece 3
 ## register enum-return convention). Handles an EnumLit (push disc + each payload, pop reverse into x_k),
 ## a tail enum-returning CALL (callee already delivered), and an enum Var LOCAL / by-reference PARAM (read
@@ -7221,9 +7356,7 @@ emit_a64_enum_value := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, 
       match g {
         Some(gq) => {
           ga := deref(arg_p(gq))
-          emit_a64_expr(ga.e, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-          push_str(sb, "  str x0, [sp, #-16]!\n")
-          k = k + 1
+          k = k + emit_a64_enum_payload(e, ga, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
           g = ga.next
         }
         None => { break }
@@ -7249,7 +7382,7 @@ emit_a64_enum_value := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, 
     lenl := a64_local_enum_nl(body_head, src, ns, nl, a)
     loff := a64_local_off(body_head, src, ns, nl, pcount, a, decls)
     if lenl != 0 and loff >= 0 {
-      w := 1 + i64(enum_max_arity(decls, src, lens, lenl, a))
+      w := 1 + i64(enum_payload_words(decls, src, lens, lenl, a))
       mut k := 0
       while k < w { push_str(sb, "  ldr x") ; push_int(sb, k) ; push_str(sb, ", [x29, #") ; push_int(sb, loff + k * 8) ; push_str(sb, "]\n") ; k = k + 1 }
       done = true
@@ -7259,7 +7392,7 @@ emit_a64_enum_value := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, 
       penl := a64_param_enum_nl(params_head, src, ns, nl, decls)
       if pidx >= 0 and penl != 0 {
         pens := a64_param_enum_ns(params_head, src, ns, nl, decls)
-        w := 1 + i64(enum_max_arity(decls, src, pens, penl, a))
+        w := 1 + i64(enum_payload_words(decls, src, pens, penl, a))
         push_str(sb, "  ldr x9, [x29, #") ; push_int(sb, 16 + pidx * 8) ; push_str(sb, "]\n")
         mut k := 0
         while k < w { push_str(sb, "  ldr x") ; push_int(sb, k) ; push_str(sb, ", [x9, #") ; push_int(sb, k * 8) ; push_str(sb, "]\n") ; k = k + 1 }
@@ -7294,7 +7427,7 @@ emit_a64_callret_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena,
 ## x0..x_(w-1); store them into the block (full enum width), then pass its address by reference.
 emit_a64_enumret_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
   cre := a64_call_ret_enum_span(e, decls, src, a)
-  words := 1 + i64(enum_max_arity(decls, src, cre.s, cre.n, a))
+  words := 1 + i64(enum_payload_words(decls, src, cre.s, cre.n, a))
   ok := cre.n != 0 and (A64_AGG + words * 8) <= A64_AGG_LIM
   if ok {
     blk := A64_AGG
@@ -7359,7 +7492,7 @@ emit_a64_discarded := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, s
 ## x8 hand-off + by-reference pass. Same latent raw-SIGSEGV shape, closed the same way.
 emit_a64_enumsret_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
   ers := a64_call_ret_enum_sret_span(e, decls, src, a)
-  words := 1 + i64(enum_max_arity(decls, src, ers.s, ers.n, a))
+  words := 1 + i64(enum_payload_words(decls, src, ers.s, ers.n, a))
   ok := ers.n != 0 and (A64_AGG + words * 8) <= A64_AGG_LIM
   if ok {
     blk := A64_AGG
@@ -7475,7 +7608,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
               csl := a64_local_struct_nl(body_head, src, vcns, vcnl, a)
               if csl != 0 { copyw = i64(struct_words(decls, src, a64_local_struct_ns(body_head, src, vcns, vcnl, a), csl, a)) }
               cel := a64_local_enum_nl(body_head, src, vcns, vcnl, a)
-              if copyw == 0 and cel != 0 { copyw = 1 + i64(enum_max_arity(decls, src, a64_local_enum_ns(body_head, src, vcns, vcnl, a), cel, a)) }
+              if copyw == 0 and cel != 0 { copyw = 1 + i64(enum_payload_words(decls, src, a64_local_enum_ns(body_head, src, vcns, vcnl, a), cel, a)) }
               if copyw > 0 { soff = a64_local_off(body_head, src, vcns, vcnl, pcount, a, decls) }
             }
             ## A standard-byte aggregate FIELD copy (`copy := o.inner`) starts at a byte offset inside the
@@ -7533,7 +7666,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
               gss := a64_global_agg_struct_span(decls, src, vcns, vcnl)
               if gss.n != 0 { gcopyw = i64(struct_words(decls, src, gss.s, gss.n, a)) }
               ges := a64_global_agg_enum_span(decls, src, vcns, vcnl)
-              if gcopyw == 0 and ges.n != 0 { gcopyw = 1 + i64(enum_max_arity(decls, src, ges.s, ges.n, a)) }
+              if gcopyw == 0 and ges.n != 0 { gcopyw = 1 + i64(enum_payload_words(decls, src, ges.s, ges.n, a)) }
             }
             isgcopy := gcopyw > 0
             ## a local bound to a struct-RETURNING CALL `p := mk()` (§8 piece 2): the callee delivers word k in
@@ -7708,7 +7841,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             ## enum-returning-call bind: emit the call (delivers word 0 = disc, word k+1 = payload), store the
             ## full enum width into m's slots.
             if iscre {
-              crew := 1 + i64(enum_max_arity(decls, src, cre.s, cre.n, a))
+              crew := 1 + i64(enum_payload_words(decls, src, cre.s, cre.n, a))
               if poff >= 0 {
                 emit_a64_expr(v, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
                 mut k := 0
@@ -8434,7 +8567,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             }
             if paramok {
               pensM := a64_param_enum_ns(params_head, src, sns, snl, decls)
-              wM := 1 + i64(enum_max_arity(decls, src, pensM, penlM, a))
+              wM := 1 + i64(enum_payload_words(decls, src, pensM, penlM, a))
               mtmpM := a64_match_tmp_offset()
               push_str(sb, "  ldr x2, [x29, #") ; push_int(sb, 16 + pidxM * 8) ; push_str(sb, "]\n")
               mut km := 0
@@ -9068,7 +9201,7 @@ emit_a64_fn := fn(d : Decl, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8)
   A64_RET_ENUM_NS = 0
   A64_RET_ENUM_NL = 0
   if rsbn.n != 0 and enum_decl_of(decls, src, rsbn.s, rsbn.n) >= 0 {
-    rew := 1 + i64(enum_max_arity(decls, src, rsbn.s, rsbn.n, a))
+    rew := 1 + i64(enum_payload_words(decls, src, rsbn.s, rsbn.n, a))
     if rew >= 1 and rew <= 8 { A64_RET_ENUM_NS = rsbn.s ; A64_RET_ENUM_NL = rsbn.n }
   }
   mut standard_byte_abi_fence := false
