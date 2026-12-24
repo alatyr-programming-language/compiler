@@ -1049,6 +1049,29 @@ pub top := fn(a : i32, b : i32) -> i32 { 42 }' cmp 'pub run := fn() -> i32 { a :
   check_prelude_package prelude-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { max(i32, 1, 42) }'
 }
 
+# Declarations §6.1 — a module binds one of two functions that two other modules declare under one name with
+# different signatures. The call's parameters and its result are the bound function's, whichever of the
+# two modules sorts first; `usr` declares nothing of the name, and neither does the root.
+run_package_binds_one_of_two() {
+  for m in one:two two:one; do
+    tmp=$(mktemp -d "$ROOT/target/package-prelude.XXXXXX")
+    write_prelude_package "$tmp" 'main := fn() -> i32 { usr::run(41) }'
+    printf 'pub pick := fn(a : i32, m : str) -> i32 { a + i32(m.len) }\n' >"$tmp/src/${m%:*}.al"
+    printf 'pub pick := fn(m : str, i : usize) -> usize { i }\n' >"$tmp/src/${m#*:}.al"
+    printf 'pick := %s::pick\npub run := fn(x : i32) -> i32 { pick(x, "m") }\n' "${m%:*}" >"$tmp/src/usr.al"
+    (cd "$tmp" && "$CC" run package.al) >"$tmp/out" 2>"$tmp/err"
+    prc=$?
+    if [ "$prc" = 42 ]; then
+      echo "ok   package-binds-one-of-two($m): 42"
+    else
+      echo "FAIL package-binds-one-of-two($m): rc=$prc"
+      cat "$tmp/err"
+      fail=1
+    fi
+    rm -rf "$tmp"
+  done
+}
+
 # #1775 — a user module `char` in a program that also loads `base::char`, by a path or by the `char` type
 # alone. A bare call in it names its own function, then its parent's (Modules §3, §5), never the library's:
 # base `to_upper(97)` is 65 and base `is_digit(65)` is false. The parent of `char` is the package root, whose
@@ -3175,6 +3198,7 @@ run_manifest_structural_config
 run_package_prelude
 run_package_prelude_owned
 run_package_prelude_nearest
+run_package_binds_one_of_two
 run_package_module_named_char
 run_package_base_visibility
 run_dep_cycle_diag

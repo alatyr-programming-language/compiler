@@ -8974,8 +8974,22 @@ ct_return_guard_err := fn(head : Option(ptr(mut Stmt)), rts : usize, rtl : usize
 }
 
 ## The declared return `Ty` of the top-level fn named [s, s+n) (a kind-1 decl), if any; unknown
-## otherwise. Used to type-check a `Call`'s result.
+## otherwise. Used to type-check a `Call`'s result. A bare name asks `sema_call_fn_decl` first: when the
+## call names one fn (`f := M::f`, Declarations §6.1), its result is that fn's, never the result of the
+## last `f` some other module declares (#2266).
 callee_ret_ty := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize) -> Ty {
+  if n != 0 and lower_layout::type_path_head(src, s, n).n == 0 {
+    one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
+    match one {
+      Some(oi) => {
+        if oi < upto {
+          od := deref(decl_get(decls, oi))
+          return resolve_ty(src, od.ret_ts, od.ret_tl, decls, upto)
+        }
+      }
+      None => {}
+    }
+  }
   mut r := Ty(kind = TyKind.TyUnknown, ns = 0, nl = 0)
   cnt := rt::vec_len(deref(decls))
   th := sema_name_hash(src, s, n)
@@ -11472,7 +11486,10 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
   ## one fn declaration, it is the callee — no name scan or arity filter is needed, and same-named
   ## functions of other modules do not cause ambiguity. This is the same span-identity test the builder
   ## uses (ib_bx_var, ib_decl_named_at) and the syscall path uses (sema_vty_syscall).
-  nc := callee_fn_name_count(decls, src, cs, cl)
+  ## A call that names one fn takes that fn's parameters (`sema_call_fn_scan`), not those of the first
+  ## same-named fn of another module (#2266).
+  sc := sema_call_fn_scan(decls, src, cs, cl)
+  nc := sc.hits
   mut hit : usize = 0
   mut found : usize = 0
   mut found_by_span := false
@@ -11485,12 +11502,18 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
       found_by_span = true
       break
     }
-    if d.is_fn and name_matches(src, d.name_start, d.name_len, cs, cl) and (nc == 1 or (d.kind == lower_layout::DECL_KIND_FN and sema_vty_arity_fits(d, na, src))) {
+    if d.is_fn and name_matches(src, d.name_start, d.name_len, cs, cl) and nc != 1 and d.kind == lower_layout::DECL_KIND_FN and sema_vty_arity_fits(d, na, src) {
       hit += 1
       found = i
-      if nc == 1 { break }
     }
     i = sni_next(decls, i)
+  }
+  if nc == 1 and not found_by_span {
+    one : Option(usize) = sc.last
+    match one {
+      Some(oi) => { hit = 1; found = oi }
+      None => {}
+    }
   }
   if hit == 1 and (found_by_span or nc != 0) {
     fd := deref(decl_get(decls, found))
