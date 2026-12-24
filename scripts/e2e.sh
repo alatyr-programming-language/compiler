@@ -1458,8 +1458,8 @@ check_ir_dev_verb() {
 # (`overflow`, `bounds`, … §3.6), so `xbackend_diff.sh --sites` attributes a trap row on every backend
 # instead of borrowing aarch64's cause for riscv64's bare `ebreak`. Reads existing fixtures only.
 check_trap_names() {
-  local src="$E2E_TEST/agg_from_branch_arg.al" out="$T/trap_names" rc
-  [ -f "$src" ] || { echo "MISS agg_from_branch_arg: no $src"; fail=1; return; }
+  local src="$E2E_TEST/global_nested_struct_write.al" out="$T/trap_names" rc
+  [ -f "$src" ] || { echo "MISS global_nested_struct_write: no $src"; fail=1; return; }
   "$CC" aarch64 "$src" > "$out.a64" 2>/dev/null
   "$CC" riscv64 "$src" > "$out.rv" 2>/dev/null
   "$CC" wat "$E2E_TEST/accept_ann_str_binding.al" > "$out.wat" 2>/dev/null
@@ -6347,6 +6347,31 @@ ir_payload_copy_test() {
   check_ir_took ir_payload_copy snap main
 }
 
+## #2289: a struct `if` with a parameter as a branch declares a copy of it (Memory §5.9). The legacy emitter's
+## program ended with a segmentation fault, so this one is generated here and is not a corpus fixture (the IR
+## differential counts those).
+ir_if_param_branch_test() {
+  local d="$T/ir_if_param_branch"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_if_param_branch: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Pt := struct { x : u64, y : u64 }' \
+    'area := fn(p : Pt) -> u64 { p.x * p.y }' \
+    'keep := fn(p : Pt, c : bool) -> u64 {' \
+    '  mut q := if c { p } else { Pt(x = 1, y = 1) }' \
+    '  q.x = 9' \
+    '  area(q) + p.x' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  if keep(Pt(x = 2, y = 3), true) != 29 { return 1 }' \
+    '  if keep(Pt(x = 2, y = 3), false) != 11 { return 2 }' \
+    '  42' \
+    '}' > "$d/ir_if_param_branch.al"
+  local E2E_TEST="$d"
+  run ir_if_param_branch 42
+  check_ir_took ir_if_param_branch area keep main
+}
+
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
 ## the annotated local. The source is generated in this row's private scratch directory, so this is a
 ## build-only regression with no corpus fixture and no oracle delta. The diagnostic is a legacy #752
@@ -10603,6 +10628,12 @@ ir_cross ir_enum_wide_payload 42 name_of sname mk
 ir_cross ir_enum_wide_payload 42 len_of is_one sval kval rval
 ir_cross ir_enum_wide_payload 42 main
 ir_payload_copy_test
+## #2289: an `if` expression without a value, and one typed by its position (Control Flow §4).
+run ir_if_expr_forms 42
+check_ir_took ir_if_expr_forms note sel both arg pt opt some main
+run ir_if_str 42
+check_ir_took ir_if_str guard word wlen main
+ir_if_param_branch_test
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

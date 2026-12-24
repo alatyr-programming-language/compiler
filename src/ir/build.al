@@ -1438,6 +1438,10 @@ ib_bx_bits := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : Ast
 ## A value `if`: one result vreg, assigned in each arm.
 ib_bx_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), c : ptr(Expr), t : ptr(Expr), x : ptr(Expr)) -> Option(VRegId) {
   k := ib_ty(bp, e)?
+  ib_bx_if_at(bp, a, c, t, x, k)
+}
+## The same at type `k`: the `if`'s own recorded type, or the one its position gives it (`ib_value_at`).
+ib_bx_if_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : ptr(Expr), x : ptr(Expr), k : IbKS) -> Option(VRegId) {
   res := ib_fresh(bp, a, k)
   cv := ib_bool_operand(bp, a, c)?
   ib_open_if(bp, a, cv)
@@ -3307,7 +3311,12 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       gpo : Option(IbAgAt) = ib_agarr_place(bp, a, gb)
       match gpo { Some(gp) => { return Option(IbSt).Some(ib_agat_el(gp)) }; None => {} }
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match
+    ## #2289: an `if`'s branches have one type; the first branch that names it answers.
+    Expr::If(ic, it, ix) => {
+      ito : Option(IbSt) = ib_agg_type_of(bp, a, it)
+      match ito { Some(st) => { return ito }; None => { return ib_agg_type_of(bp, a, ix) } }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
@@ -3648,6 +3657,8 @@ ib_folded_global_read := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Exp
 ## The aggregate value `e` of struct type `st`, in memory. Sema must have recorded `e` as an aggregate.
 ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) -> Option(IbObj) {
   if ib_b_failed(bp) { return Option(IbObj).None }
+  ifo : Option(IbIfE) = ib_if_parts(e)
+  match ifo { Some(ip) => { return ib_agg_if(bp, a, ip, st) }; None => {} }
   t : VTy = sty_get_cur(e)
   if not ib_vty_is_agg(t) {
     mut w : NyWhy = ib_vty_why(t)
@@ -7273,13 +7284,14 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
       match vo { Some(v) => { true }; None => { false } }
     }
     Expr::StrLit(ss, sl, lbl, ps, pn) => { true }
+    Expr::If(ic, it, ix) => { ib_is_view_expr(bp, a, it) or ib_is_view_expr(bp, a, ix) }
     Expr::StructLit(ls, ll, lnf, lfh) => {
       lo : Option(IbVEl) = ib_view_lit_el(bp, a, ls, ll, lnf)
       match lo { Some(l) => { true }; None => { false } }
     }
     ## IR-36: `unchecked str_at(p, n)` — the view its operand is.
     Expr::Unchecked(inner) => { ib_is_view_expr(bp, a, inner) }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Field
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => { false }
@@ -7407,6 +7419,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
     }
     Expr::StrLit(ss, sl, lbl, ps, pn) => { got = ib_view_strlit(bp, a, ss, sl, lbl) }
     Expr::StructLit(ls, ll, lnf, lfh) => { got = ib_view_lit(bp, a, e, ls, ll, lnf, lfh) }
+    Expr::If(ic, it, ix) => { got = ib_view_if(bp, a, IbIfE(c = ic, t = it, x = ix), want) }
     ## IR-36: `unchecked <view>` (`unchecked str_at(p, n)`) — its operand's view, built inside the
     ## `unchecked` region, as `ib_bx` builds a scalar operand.
     Expr::Unchecked(inner) => {
@@ -7418,7 +7431,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_b_set_unch(bp, ou)
       ib_plain(bp, a, Op.OpEnd)
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Field
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
@@ -9539,10 +9552,35 @@ ib_bs_continue := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
 ib_bs_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+    ## #2289: in statement position the branches may be value-less (Control Flow §4): each is a statement.
+    Expr::If(c, t, x) => {
+      ko : Option(IbKS) = ib_vty_ks(sty_get_cur(e))
+      match ko { Some(k) => { v : Option(VRegId) = ib_bx(bp, a, e) }; None => { ib_bs_if_expr(bp, a, c, t, x) } }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { v : Option(VRegId) = ib_bx(bp, a, e) }
+  }
+}
+
+## `if c { t } else { x }` with no value: each branch is built as a statement.
+ib_bs_if_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : ptr(Expr), x : ptr(Expr)) {
+  co : Option(VRegId) = ib_bool_operand(bp, a, c)
+  match co {
+    Some(cv) => {
+      ib_open_if(bp, a, cv)
+      ib_b_set_term(bp, false)
+      ib_bs_expr(bp, a, t)
+      tt := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpElse)
+      ib_b_set_term(bp, false)
+      ib_bs_expr(bp, a, x)
+      et := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, tt and et)
+    }
+    None => {}
   }
 }
 
@@ -9657,8 +9695,86 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
       None => {}
     }
   }
+  ## #2289: an `if` sema recorded no type for takes its position's (Control Flow §4: its branches have one
+  ## compatible type, the one the position reads). Each branch is built at `k`, and a value that is not
+  ## one of `k` is refused there (`ib_coerce`).
+  if not kty_eq(k.ty, Kty.KNone) and ib_vty_untyped(t) {
+    io : Option(IbIfE) = ib_if_parts(e)
+    match io { Some(p) => { return ib_bx_if_at(bp, a, p.c, p.t, p.x, k) }; None => {} }
+  }
   v := ib_bx(bp, a, e)?
   ib_coerce(bp, a, v, k, e)
+}
+## Did sema leave an expression's type unrecorded, or record only that it is a literal no context typed?
+ib_vty_untyped := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c {
+    VcAbsent | VcUnknown | VcLit => { true }
+    VcInt | VcBool | VcPtr | VcFloat | VcAgg => { false }
+  }
+}
+## The parts of an `if` EXPRESSION, whose branches are one expression each; `None` for any other.
+IbIfE := struct { c : ptr(Expr), t : ptr(Expr), x : ptr(Expr) }
+ib_if_parts := fn(e : ptr(Expr)) -> Option(IbIfE) {
+  match deref(e) {
+    Expr::If(c, t, x) => { Option(IbIfE).Some(IbIfE(c = c, t = t, x = x)) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { Option(IbIfE).None }
+  }
+}
+## #2289: an `if` expression whose value is a struct or an enum of type `st` (Control Flow §4): one
+## zeroed object, filled by the branch taken (`ib_agg_into`). A branch that does not answer such a value,
+## a diverging one included, is refused where it stands.
+ib_agg_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, st : IbSt) -> Option(IbObj) {
+  fr := ib_new_obj(bp, a, st)
+  ib_zero_obj(bp, a, fr, st.size)
+  cv := ib_bool_operand(bp, a, p.c)
+  match cv {
+    Some(c) => {
+      ib_open_if(bp, a, c)
+      if not ib_agg_into(bp, a, p.t, st, fr, 0) { return Option(IbObj).None }
+      ib_plain(bp, a, Op.OpElse)
+      if not ib_agg_into(bp, a, p.x, st, fr, 0) { return Option(IbObj).None }
+      ib_plain(bp, a, Op.OpEnd)
+      return Option(IbObj).Some(IbObj(fr = fr, fresh = true))
+    }
+    None => {}
+  }
+  Option(IbObj).None
+}
+## #2289: an `if` expression whose value is a view (Types §7): one `{ptr, len}` object, filled by the
+## branch taken. Both branches must be views of one element layout.
+ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Option(IbVEl)) -> Option(IbVObj) {
+  fr := ib_new_obj(bp, a, ib_view_st())
+  ib_zero_obj(bp, a, fr, 16)
+  cv := ib_bool_operand(bp, a, p.c)
+  match cv {
+    Some(c) => {
+      ib_open_if(bp, a, c)
+      wt : Option(IbVObj) = ib_view_value(bp, a, p.t, want)
+      match wt {
+        Some(v1) => {
+          ib_copy_obj(bp, a, fr, v1.fr, 16)
+          ib_plain(bp, a, Op.OpElse)
+          el := ib_vobj_el(v1)
+          wx : Option(IbVObj) = ib_view_value(bp, a, p.x, Option(IbVEl).Some(el))
+          match wx {
+            Some(v2) => {
+              ib_copy_obj(bp, a, fr, v2.fr, 16)
+              ib_plain(bp, a, Op.OpEnd)
+              return Option(IbVObj).Some(ib_vobj(fr, true, el))
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbVObj).None
 }
 
 ib_bs_return := fn(bp : ptr(mut IbB), in out a : rt::Arena, rv : ptr(Expr)) {

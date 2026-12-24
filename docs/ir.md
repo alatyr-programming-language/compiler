@@ -892,7 +892,7 @@ unannotated initializer of no aggregate type the builder lays out — split by t
 call result, a name, a field, element or pointee, a struct or enum literal, a `?`, an `if` / `match`).
 An initializer that is a call to no resolvable function takes the callee's own `call: …` cause
 (`ib_callee`), as `ib_agg_call_why` does. A label never holds a comma: the census reads the label up to
-the first `, `. The golden `ig_asgwhy` pins four of them, and the built store.
+the first `, `. The golden `ig_asgwhy` pins two of them, and the built stores.
 
 The alias refusal stands in for #1637. Every legacy caller passes an `in` aggregate argument as its own
 place, not as a copy. So with `inc := fn(in out p : P, x : P)`, a legacy `inc(s, s)` would let the
