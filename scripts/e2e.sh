@@ -6998,6 +6998,92 @@ check_ir_store_global() {
   if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
 }
 
+## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
+## declare `P` twice, the excluded one first; `k` has a `P` of its own.
+## NON-VACUOUS: on `1f8b9616` the program answers 5 on x86_64.
+check_guarded_types_in_modules() {
+  local d="$T/guarded_types_in_modules" got bad=0
+  rm -rf "$d"; mkdir -p "$d/src" || { echo "FAIL guarded_types_in_modules: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "guarded-types",
+    ),
+  ],
+)
+AL
+  cat > "$d/src/m.al" <<'AL'
+pub P := struct { b : u64, a : u64 } when target.arch != Arch.x86_64
+pub P := struct { a : u64, b : u64 } when target.arch == Arch.x86_64
+Order := enum { A = 7, B = 8 } when target.arch != Arch.x86_64
+Order := enum { A = 1, B = 2 } when target.arch == Arch.x86_64
+
+ord := fn(x : Order) -> u64 { match x { Order::A => { 0 } Order::B => { 1 } } }
+pub last := fn() -> u64 { ord(Order.B) }
+read := fn(p : ptr(P)) -> u64 { deref(p).b * 10 + deref(p).a }
+pub wide := fn() -> u64 { size(P) }
+pub sum := fn() -> u64 {
+  mut p := P(a = 2, b = 4)
+  read(ptr(p))
+}
+AL
+  cat > "$d/src/k.al" <<'AL'
+pub P := struct { b : u8, a : u8 }
+
+pub narrow := fn() -> u64 { size(P) }
+pub both := fn() -> u64 {
+  p := P(a = 33, b = 9)
+  u64(p.a) + u64(p.b)
+}
+AL
+  cat > "$d/src/main.al" <<'AL'
+P := struct { b : u8, a : u8 } when target.arch != Arch.x86_64
+P := struct { a : u64, x : u64, b : u64 } when target.arch == Arch.x86_64
+
+main := fn() -> u64 {
+  if m::last() != 1 { return 1 }
+  if m::wide() != 16 { return 4 }
+  if m::sum() != 42 { return 5 }
+  if k::narrow() != 2 { return 2 }
+  if size(P) != 24 and size(P) != 2 { return 3 }
+  k::both()
+}
+AL
+  if ! "$CC" -o "$d/out" "$d/package.al" >/dev/null 2>"$d/err"; then
+    echo "FAIL guarded_types_in_modules: does not build on x86_64"; head -4 "$d/err" | sed 's/^/     /'; bad=1
+  else
+    _e2e_exec "$d/out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "guarded_types_in_modules" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: x86_64 got $got want 42"; bad=1; }
+  fi
+  _gtm_gas() { # verb, tool prefix, qemu
+    command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
+    "$CC" "$1" "$d/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
+      "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL guarded_types_in_modules: $1 emit/as/ld"; bad=1; return 0; }
+    _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: $1 got $got want 42"; bad=1; }
+  }
+  _gtm_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
+  _gtm_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
+  unset -f _gtm_gas
+  if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+    if "$CC" wat "$d/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
+      _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
+      [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: wat got $got want 42"; bad=1; }
+    else echo "FAIL guarded_types_in_modules: wat emit/wat2wasm"; bad=1; fi
+  fi
+  if [ "$bad" = 0 ]; then echo "ok   guarded_types_in_modules: the active declaration of each module"; else fail=1; fi
+}
+
 _e2e_arm() {
   local f body n=0
   while read -r _ _ f; do
@@ -7359,6 +7445,15 @@ run_rv64 enum_disc_pin_high 42
 run_wat enum_disc_pin_high 42
 check_located reject_repr_pin_too_wide 4
 run enum_repr_guard_false 42
+## #2280 / Comptime §9.2: of two declarations of one type under complementary guards the excluded one is absent,
+## first or last: its tags, layout and `@repr` are taken nowhere.
+run issue2280_guarded_types 42
+run_a64 issue2280_guarded_types 42
+run_rv64 issue2280_guarded_types 42
+run_wat issue2280_guarded_types 42
+check_located reject_issue2280_repr_excluded_first 4
+check_located reject_issue2280_repr_excluded_last 2
+check_guarded_types_in_modules
 check_located reject_enum_disc_run_past_64 4
 ## §8 a layout attribute misplaced AFTER the `:` (`v : @offset(0) u32`) is a fail-loud parse error — the
 ## canonical surface is the PREFIX `@offset(0) v : u32`. Formerly silently dropped (a wrong-layout
