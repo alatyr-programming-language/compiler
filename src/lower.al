@@ -18424,7 +18424,10 @@ self_param_base := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, a : rt::Are
       Some(pq) => {
         pm := deref(param_p(pq))
         if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
-        else { return base_type_name(src, pm.ts, pm.tl) }
+        else {
+          b := base_type_name(src, pm.ts, pm.tl)
+          return CSpan(s = b.s, n = b.n)
+        }
       }
       None => { break }
     }
@@ -30550,21 +30553,6 @@ pub PCtx := struct {
 ## type span `T` (a word-sized element → stride 1, eek 0; a struct/enum element → its stride).
 ## A scalar/pointer/enum param binds an ordinary one-word scalar slot (`bind_slot`). The pointer
 ## itself is one word spilled from the argument register like any scalar (no new ABI work).
-## The BASE type-name span of a type annotation — strips a generic type-argument application
-## `Name(args)` → `Name` (returns the head ident up to the first `(`). A generic-struct/enum param
-## `q : Box(T)` (or its instance-substituted `Box(u64)`) must resolve its DECL + fields by the bare
-## `Box` (`struct_decl_of`/`field_word_offset` streq the WHOLE span, so `Box(T)` matched no decl →
-## the field offset came back -1 → a malformed `--8(%rax)`). A paren-free name (`Quad`, `str`, `ptr`)
-## is returned unchanged, so non-generic params are byte-identical.
-base_type_name := fn(src : ptr(u8), ts : usize, tl : usize) -> CSpan {
-  mut i : usize = 0
-  while i < tl {
-    if str_at((src + ts + i), 1) == "(" { return CSpan(s = ts, n = i) }
-    i += 1
-  }
-  CSpan(s = ts, n = tl)
-}
-
 ## Bind parameter `pm` and mark every slot entry it created as a parameter (`SlotEntry.is_param`,
 ## #1182): the one place a parameter's slot is made is the one place that knows it is a parameter.
 bind_param := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), gps : usize, gpl : usize, its : usize, itl : usize, gps2 : usize, gpl2 : usize, its2 : usize, itl2 : usize, gps3 : usize, gpl3 : usize, its3 : usize, itl3 : usize) {
@@ -32490,7 +32478,10 @@ param_type_of := fn(ns : usize, nl : usize, penv : Option(ptr(mut Param)), src :
     match pc {
       Some(pcq) => {
         pm := deref(param_p(pcq))
-        if lower_ctx::streq(src, pm.ns, pm.nl, ns, nl) { return base_type_name(src, pm.ts, pm.tl) }
+        if lower_ctx::streq(src, pm.ns, pm.nl, ns, nl) {
+          b := base_type_name(src, pm.ts, pm.tl)
+          return CSpan(s = b.s, n = b.n)
+        }
         pc = pm.next
       }
       None => { break }

@@ -3256,6 +3256,12 @@ run_pkg_check_build_located issue1657_after_reexported_argument_reject 4 main "t
 # and shadows the ancestor's own `f`, is refused at the call by `check` and `build` alike. #1915's head
 # cbc4e1a5 accepted it in `check` and the build failed at the linker (undefined `other__h`, rc 14).
 run_pkg_check_build_located issue1915_renamed_generic_alias_reject 2 geo__child "a call through \`f\`, an alias that renames a generic function (\`f := M::g\`, Modules §4.1), is not supported yet, #1920 — call the generic function by its own name or path"
+# Issue #1922 / Modules §5, Declarations §6.2 — a listed projection binds each name in its own module, so a
+# declaration, or another projection, of one of them there is a second binding. The parent accepted both
+# reject packages. The control's two `twice` differ in signature, an overload set.
+run_pkg_check_build_located issue1922_decl_beside_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1922_projection_beside_projection_reject 3 main "duplicate name"
+run_pkg_exit issue1922_projection_overload issue1922-projection-overload 42
 
 run_tool15_manifest_handle
 
