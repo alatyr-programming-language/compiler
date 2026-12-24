@@ -6980,6 +6980,114 @@ check_ir_index() {
   done
   if [ "$bad" = 0 ]; then echo "ok   ir #1865 index: G[i] and bytes(x)[i] built; G[i] selected on the twins"; else fail=1; fi
 }
+## #455, #568, #1745, Modules §3, Functions §1.4 — a qualified call to an overloaded function reaches the member
+## its arguments select. The parent emitted the set's first member only, and each program failed at link. The
+## shared IR refuses a call into an overload set, so the programs are written here and not in the corpus, whose
+## legacy count is held at its ceiling (#1993). Move each to a `run` fixture when the shared IR builds it.
+check_qualified_overload_runs() {
+  local d="$T/qualified_overload" n src got bad=0
+  rm -rf "$d"; mkdir -p "$d/widths" "$d/split" "$d/module/src" || { echo "FAIL qualified overload: scratch"; fail=1; return; }
+  cat > "$d/widths/widths.al" <<'AL'
+## Issue #568 / Modules §3, Functions §1.4 — a qualified call to an overloaded function names the member
+## its arguments select, and that member is emitted. The parent emitted the first member (`u8`) only, so
+## every other width was called and never defined: a link error.
+##
+## No bare `wrapping_add` here: a bare call emits the whole set and would hide the defect.
+main := fn() -> u64 {
+  mut bad : u64 = 0
+  if base::num::wrapping_add(u8(40), u8(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u16(40), u16(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u32(40), u32(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u64(18446744073709551610), u64(16)) != 10 { bad += 1 }
+  if base::num::wrapping_add(i8(40), i8(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i16(40), i16(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i32(40), i32(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i64(40), i64(2)) != 42 { bad += 1 }
+  42 + bad
+}
+AL
+  cat > "$d/split/split.al" <<'AL'
+## Issue #455 / Modules §3, Functions §1.4 — `iter` and `next` are overloaded over `CharIter` and
+## `SplitIter`. Written with their module path over a `SplitIter`, both were called and never defined
+## (`undefined reference to base__str__next__SplitIter`).
+main := fn() -> u8 {
+  s := "ab,cde,f"
+  mut it := base::str::iter(base::str::split(s, u8(44)))
+  mut n : usize = 0
+  mut go := true
+  while go {
+    match base::str::next(it) {
+      Some(p) => { n = n * 10 + len(p) }
+      None => { go = false }
+    }
+  }
+  if n == 231 { 42 } else { 1 }
+}
+AL
+  ## #1745: the set is declared in another module of the package, and no bare call reaches it.
+  cat > "$d/module/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "module",
+    ),
+  ],
+)
+AL
+  printf 'pub pick := fn(x : u64) -> u64 { x + 1 }\npub pick := fn(x : u8) -> u64 { u64(x) }\n' > "$d/module/src/m.al"
+  printf 'main := fn() -> u64 { m::pick(u64(40)) + m::pick(u8(1)) }\n' > "$d/module/src/main.al"
+  ## The argument's name is bound twice with different types. The walk may not trust either type: it once
+  ## read the last annotated one, dropped the member the call names, and the program failed at link.
+  mkdir -p "$d/shadow" "$d/scoped/src"
+  cat > "$d/shadow/shadow.al" <<'AL'
+step := fn(first : bool) -> u64 {
+  if first {
+    d := u8(21)
+    return u64(base::num::wrapping_add(d, d))
+  }
+  d : u16 = 300
+  u64(d)
+}
+main := fn() -> u64 { step(true) }
+AL
+  sed 's/"module"/"scoped"/' "$d/module/package.al" > "$d/scoped/package.al"
+  printf 'pub pick := fn(x : u64) -> u64 { x + 1 }\npub pick := fn(x : u8) -> u64 { u64(x) }\n' > "$d/scoped/src/m.al"
+  cat > "$d/scoped/src/main.al" <<'AL'
+f := fn(c : bool) -> u64 {
+  if c {
+    x := u64(41)
+    return m::pick(x)
+  } else {
+    x : u8 = 3
+    return u64(x)
+  }
+  0
+}
+main := fn() -> u64 { f(true) }
+AL
+  for n in widths split module shadow scoped; do
+    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
+    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL qualified overload: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified overload $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified overload: $n got $got want 42"; bad=1; }
+    _e2e_exec "$CC" run "$src" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified overload $n (alatyr run)" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified overload: alatyr run $n got $got want 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   qualified overload: 5 programs answer 42 on x86_64, built and run"; else fail=1; fi
+}
+
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
 ## parent refused `put` and `main` at `stmt IndexAssign`; x86_64 still declines `addr @G` of an array, so
 ## the twins' selection is what shows the IR's store runs.
@@ -10471,6 +10579,7 @@ check_ir_took ir_brand_fields mk sum bump main
 ## returned as the image's words, passed as the address of a caller-owned image.
 check_ir_took ir_byte_struct_cross mk id pass fwd mp main
 check_ir_store_global
+check_qualified_overload_runs
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
 ## #2055 (MEM-17): `p + n` / `p - n` count bytes for any pointee, built as `gep p, n, 1`; the value rides

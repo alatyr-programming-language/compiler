@@ -33073,7 +33073,7 @@ mark_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl 
 ## test-only `main::sys_mmap` because both declarations share the tail. Qualified calls already carry
 ## their module head in the source span, so use the same segment-aware matcher as lowering and only
 ## fall back to the basename scan when the head cannot be resolved (aliases/unknown imports).
-mark_qualified_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
+mark_qualified_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ah : Option(ptr(mut Arg))) -> bool {
   cp := driver::d_colon_pos(src, cs, cl)
   if cp < 0 { return false }
   hl := usize(cp)
@@ -33082,8 +33082,40 @@ mark_qualified_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), cs : 
   if tl == 0 { return false }
   idx := callee_decl_idx_qual(decls, src, ts, tl, cs, hl, _mark_ms, _mark_ml)
   if idx < 0 { return false }
-  rb_set(rb, usize(idx), 1)
+  mark_overload_set(rb, decls, src, usize(idx), ah)
   true
+}
+## Mark the members of declaration `i`'s overload set (Functions §1.4) that a call with the arguments `ah`
+## can select. The call site names the selected member's symbol, so a member left out is called and never
+## defined (#455, #568, #1745), and one kept for nothing is emitted for nothing: the arguments whose types
+## the walk can read rule members out (`driver::d_ovl_accepts`), and the whole set stays when they rule out
+## every one. A declaration that is no set is marked by itself.
+mark_overload_set := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), i : usize, ah : Option(ptr(mut Arg))) {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2 { rb_set(rb, i, 1); return }
+  if _op_walk_active or not mark_overload_members(rb, decls, src, d, ah, false) {
+    zma := mark_overload_members(rb, decls, src, d, ah, true)
+  }
+}
+## Mark the members of `d`'s set that can take `ah`, or `all` of them; was there one?
+mark_overload_members := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, ah : Option(ptr(mut Arg)), all : bool) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, d.name_start, d.name_len)
+  mut any := false
+  mut k := dni_lo(cnt, th)
+  ke := dni_hi(cnt, th)
+  while k < ke {
+    j := dni_at(cnt, k)
+    if not dnh_skip(cnt, j, th) {
+      o := deref(lower_ctx::decl_get(decls, j))
+      ## kind-literal-ok: a function's decl kinds, as in mark_name
+      if (o.kind == 1 or o.kind == 4) and lower_ctx::streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and lower_ctx::streq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len) {
+        if all or driver::d_ovl_accepts(o, ah, true, src) { rb_set(rb, j, 1); any = true }
+      }
+    }
+    k += 1
+  }
+  any
 }
 ## Mark every kind-1 fn whose name is the literal `nm` reachable — for the `{}`-template `print`
 ## desugar, whose emitted callees (`io::print`, `print_one_int`) are not present in the AST for the
@@ -33226,7 +33258,7 @@ mark_calls_expr := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), src : ptr
         ## (Inert inside `mark_op_body_helpers`, which re-walks another declaration's body without
         ## re-publishing its module — it would blame the wrong one.)
         if _op_walk_active == false { vis_check_qual(decls, src, cs, cl, _mark_ms, _mark_ml, 1, 4, "function") }
-        if mark_qualified_name(rb, decls, src, cs, cl) == false {
+        if mark_qualified_name(rb, decls, src, cs, cl, args_head) == false {
           nm := callee_name_span(src, cs, cl)
           mark_name(rb, decls, src, nm.s, nm.n)
         }
@@ -34622,6 +34654,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           ## u64` emitted `call geo__ok1` while DCE had marked the decoy's `aother__bad1` → an
           ## undefined reference at link. This is the type-side twin of `mark_name`'s §3 rank.
           lower_layout::set_type_ref_module(d.mod_start, d.mod_len, ROOT_MOD_S, ROOT_MOD_L)
+          driver::d_ovl_enter(d)
           mark_calls_stmts(d.body_stmts, rb, decls, src, a)
           if d.ret_tl == 0 { mark_variadic_print_deps(d.value, rb, decls, src, a) }
           mark_calls_expr(d.value, rb, decls, src, a)
