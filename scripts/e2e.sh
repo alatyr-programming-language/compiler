@@ -12839,6 +12839,7 @@ run issue1657_same_instance_accepted 42
 run_a64 issue1657_same_instance_accepted 42
 run_rv64 issue1657_same_instance_accepted 42
 run_wat issue1657_same_instance_accepted 42
+check_build_located reject_issue1657_after_unsettled_sources 27 "type mismatch"
 ## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
 ## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
 ## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
