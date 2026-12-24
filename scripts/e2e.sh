@@ -7233,6 +7233,79 @@ EOF
   legacy_reject_has try_multiword_value "multi-word Ok payload"
 }
 
+ir_ptr_narrow_store_held_test() {
+  local d="$T/ir_ptr_narrow_store_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_ptr_narrow_store_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_ptr_narrow_store.al" <<'EOF'
+## #549 (Memory §1.6 "Store"): `deref(p) = v` through a pointer to a type narrower than a word writes that
+## type's bytes and no others. The legacy x86_64 emitter writes a whole word, so the neighbours of the byte
+## were lost; the shared IR refused the store. The targets are an array element, a struct field and a part
+## of a word, each with neighbours to check, and a local, which a legacy caller reads back as a whole word.
+S := struct { h : [u8; 2], a : u8, b : u8, c : u16, d : u16, e : u32, f : u32 }
+w8 := fn(p : ptr(mut u8), v : u8) { deref(p) = v }
+w16 := fn(p : ptr(mut u16), v : u16) { deref(p) = v }
+w32 := fn(p : ptr(mut u32), v : u32) { deref(p) = v }
+wb := fn(p : ptr(mut bool), v : bool) { deref(p) = v }
+part := fn() -> u64 {
+  mut w : u64 = 0x1111111111111111
+  w8(unchecked bitcast(ptr(mut u8), ptr(mut w)), 0x22)
+  if w != 0x1111111111111122 { return 1 }
+  w16(unchecked bitcast(ptr(mut u16), ptr(mut w)), 0x3333)
+  if w != 0x1111111111113333 { return 2 }
+  w32(unchecked bitcast(ptr(mut u32), ptr(mut w)), 0x44444444)
+  if w != 0x1111111144444444 { return 3 }
+  0
+}
+elem := fn() -> u64 {
+  mut b : [u8; 4] = [1, 2, 3, 4]
+  w8(ptr(mut b[1]), 9)
+  if b[0] != 1 or b[1] != 9 or b[2] != 3 or b[3] != 4 { return 1 }
+  0
+}
+field := fn() -> u64 {
+  mut s := S(h = [1, 2], a = 3, b = 4, c = 5, d = 6, e = 7, f = 8)
+  w8(ptr(mut s.a), 90)
+  w16(ptr(mut s.c), 900)
+  w32(ptr(mut s.e), 90000)
+  if s.a != 90 or s.b != 4 { return 1 }
+  if s.c != 900 or s.d != 6 { return 2 }
+  if s.e != 90000 or s.f != 8 { return 3 }
+  0
+}
+local := fn(x : u64) -> u64 {
+  mut a : u8 = 200
+  w8(ptr(mut a), 5)
+  if u64(a) != 5 { return 1 }
+  mut c : u16 = 60000
+  w16(ptr(mut c), 7)
+  if u64(c) != 7 { return 2 }
+  mut d : u32 = 4000000000
+  w32(ptr(mut d), 9)
+  if u64(d) != 9 { return 3 }
+  mut t : bool = false
+  wb(ptr(mut t), true)
+  if not t { return 4 }
+  mut u : u8 = unchecked u8(x)
+  w8(ptr(mut u), 6)
+  if u64(u) != 6 { return 5 }
+  0
+}
+main := fn() -> u64 {
+  if part() != 0 { return part() }
+  if elem() != 0 { return 10 + elem() }
+  if field() != 0 { return 20 + field() }
+  if local(60001) != 0 { return 30 + local(60001) }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_ptr_narrow_store 42
+  check_ir_took ir_ptr_narrow_store w8 w16 w32 wb part main
+  ir_cross ir_ptr_narrow_store 42 local elem field
+}
+
 issue2315_expect_struct_held_test() {
   local d="$T/issue2315_expect_struct_held_test"
   rm -rf "$d"
@@ -11448,6 +11521,9 @@ run issue2315_expect_panic 1
 ## #1863 shape (d): a field of the success payload of `f(…)?`.
 ir_try_field_held_test
 try_multiword_value_held_test
+## #549: a store through a pointer to an unsigned type or `bool` narrower than a word, then with the
+## owners of its targets left on the legacy emitter.
+ir_ptr_narrow_store_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

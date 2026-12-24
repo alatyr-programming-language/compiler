@@ -6206,9 +6206,9 @@ ib_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner
 ## other) — and, since IR-37, for the WORD tier with narrow scalar fields, one word each
 ## (`ib_struct_ptr_why`); a BYTE-tier, `@packed` or nested struct is `NotYet` there. A struct local's
 ## own fields (slice 3a) never cross, so any tier 3a builds is fine there.
-## Likewise a scalar written through `deref(p)`, or an address-taken scalar local, must be an 8-byte
-## kernel type: a narrower store through a pointer would leave the upper bytes of a word a legacy
-## reader loads whole. A scalar READ through `deref(p)` may be narrower (#1995, `ib_bx_deref`).
+## Likewise an address-taken scalar local must be an 8-byte kernel type. A scalar READ through `deref(p)`
+## may be narrower (#1995, `ib_bx_deref`), and so may a STORE that leaves right the word a legacy reader
+## loads whole (#549, `ib_ks_store_narrow`).
 
 ## A place: its base operand's kind and payload, and the struct type there. Flat — the base is not an
 ## `Opnd` field — because an `Option` of a struct holding a struct crashes the frozen seed's build (the
@@ -9638,8 +9638,8 @@ ib_word_fld := fn(k : IbKS) -> IbFld { IbFld(off = ByteOff(0), ty = k.ty, sg = k
 
 ## `deref(p)` of a scalar: a `load` at sema's type of the read. A narrower one (#1995) is a `load` of
 ## the place's low bytes at that width: every target is little-endian, and every legacy writer through a
-## pointer leaves the value in those bytes, whether it stores them alone or the canonical word. Only a
-## STORE through a pointer stays one word (`ib_bs_deref_assign`, the "places" band).
+## pointer leaves the value in those bytes, whether it stores them alone or the canonical word. The
+## STORE is `ib_bs_deref_assign`, the "places" band.
 ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr)) -> Option(VRegId) {
   pv := ib_bx(bp, a, pe)?
   if not kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) { return ib_no(bp, e, NyWhy.NwDisagree) }
@@ -9653,11 +9653,18 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
   lv := ib_load_at(bp, a, opv, ib_word_fld(k))
   Option(VRegId).Some(lv)
 }
+## A kernel integer or `bool` narrower than a word that a STORE through a pointer may write at its own width
+## (#549). The bytes above it stay as they are. A legacy reader of a narrow local loads its whole word, which
+## is right while those bytes are zero, as they are for an unsigned value and a `bool`. Above a signed one they
+## repeat the old sign, so that store is refused.
+ib_ks_store_narrow := fn(k : IbKS) -> bool {
+  if not ib_ks_narrow_int(k) { return false }
+  match k.sg { SgU | SgNone => { true }; SgS => { false } }
+}
 ## `deref(p) = v` (OP-13, Memory §1.6 "Store"; #2056): the place first — the pointer operand `pe`, any
 ## operand whose pointee is spelled or recorded (`ib_store_pointee`: a pointer name, a call, a field, a
 ## `bitcast`, under `unchecked`) — then the value, then the store. So `deref(pl()) = rv()` runs `pl`
-## before `rv`. A one-word kernel scalar pointee is a `store` of the word (a narrower one stays refused:
-## a store through a pointer stays one word, `ib_bx_deref`). An aggregate pointee a place through a
+## before `rv`. A kernel scalar pointee is a `store` at its own width (`ib_ks_store_narrow`). An aggregate pointee a place through a
 ## pointer may be — an enum, or a struct `ib_struct_ptr_ok` admits, the rule a whole `deref(p)` read
 ## takes (`ib_deref_agg_type`) — is built in its own object first, since it may read the pointee
 ## (`deref(p) = P(a = p.b, b = p.a)`, #952), then copied into the place.
@@ -9668,7 +9675,7 @@ ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
       ko : Option(IbKS) = ib_name_ks(ib_b_src(bp), ps.s, ps.n)
       match ko {
         Some(k) => {
-          if ib_ks_word(k) {
+          if ib_ks_word(k) or ib_ks_store_narrow(k) {
             pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
             match pvo {
               Some(pv) => {
