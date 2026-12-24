@@ -1609,8 +1609,17 @@ value (`ib_ret_branches`), as the same `match` written as the last statement doe
 (`panic(…)`) returns none. `base`'s `unwrap`, `expect` and `unwrap_or` have this shape, so their instances
 at a struct leave the legacy emitter, whose arm for a one-word struct moves no word at all.
 
-The remaining instances follow by measured share: `str` as an argument, a body that names a type parameter alone,
-and overload sets. The twins select instance bodies only where that does not lower their counts (epic
+**Slice 9 (type arguments left out, and view parameters).** A call that leaves out its type arguments
+(Functions §2.4), as a method (`o.unwrap()`) or not (`unwrap(o)`), is written out in full first
+(`ib_omitted`) and then built as any generic call. The type arguments are read off the first value
+argument: its parameter is declared `G(T, …)` and the argument is an instance of the same `G`. Every
+generic of the name with the right number of parameters is tried, and exactly one must match, so the
+receiver's type tells `Option`'s `unwrap` from `Result`'s. None or two matches keep the old refusal, and so
+does a declaration other than the one mono's collector binds. That collector now types a receiver that is
+itself a call (`find(k).unwrap()`), so the instance is in its list. A `str` or slice parameter that names
+no type parameter arrives as a plain function's view parameter does (`ib_view_param`).
+
+The remaining instances follow by measured share: a body that names a type parameter alone, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
 takes an `rt::Arena` and returns `ptr(mut T)`, and only slice 8 builds that. Since then every instance the

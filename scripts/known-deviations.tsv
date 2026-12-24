@@ -244,6 +244,7 @@ aarch64	test/ir_inst_ptr_app.al	run/133	#1193
 aarch64	test/ir_inst_type_app.al	run/139	#2294
 aarch64	test/ir_lit_store.al	run/133	#1188
 aarch64	test/ir_padded_param.al	run/133	#1188
+aarch64	test/ir_method_two_modules.al	run/133	#1193
 aarch64	test/ir_panic_str.al	run/133	#1184
 aarch64	test/ir_stack_params.al	run/133	#1727
 aarch64	test/ir_str_at_view_eq.al	run/133	#1188
@@ -396,7 +397,6 @@ aarch64	test/issue805_exhaustive_controls.al	run/133	#577
 aarch64	test/issue913_struct_lit_nested_field.al	run/133	#577
 aarch64	test/issue926_const_chain_ok.al	run/133	#1189
 aarch64	test/issue986_expect_call_receiver.al	run/133	#1200
-aarch64	test/issue986_expect_multiword_value_reject.al	run/133	#1200
 aarch64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
 aarch64	test/issue987_vec_index_ops.al	run/133	#1200
 aarch64	test/issue987_vec_str_enum_result.al	run/133	#1200
@@ -918,6 +918,7 @@ riscv64	test/ir_inst_ptr_app.al	run/133	#1193
 riscv64	test/ir_inst_type_app.al	run/139	#2294
 riscv64	test/ir_lit_store.al	run/133	#1188
 riscv64	test/ir_padded_param.al	run/133	#1188
+riscv64	test/ir_method_two_modules.al	run/133	#1193
 riscv64	test/ir_panic_str.al	run/133	#1184
 riscv64	test/ir_ptr_agree.al	run/133	#1187
 riscv64	test/ir_stack_params.al	run/133	#1727
@@ -1072,7 +1073,6 @@ riscv64	test/issue805_exhaustive_controls.al	run/133	#577
 riscv64	test/issue913_struct_lit_nested_field.al	run/133	#577
 riscv64	test/issue926_const_chain_ok.al	run/133	#1189
 riscv64	test/issue986_expect_call_receiver.al	run/133	#1200
-riscv64	test/issue986_expect_multiword_value_reject.al	run/133	#1200
 riscv64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
 riscv64	test/issue987_vec_index_ops.al	run/133	#1200
 riscv64	test/issue987_vec_str_enum_result.al	run/133	#1200
@@ -1597,6 +1597,7 @@ wasm	test/ir_inst_ptr_app.al	run/134	#1193
 wasm	test/ir_inst_type_app.al	run/134	#2294
 wasm	test/ir_lit_store.al	run/134	#1188
 wasm	test/ir_padded_param.al	run/134	#1188
+wasm	test/ir_method_two_modules.al	run/134	#1193
 wasm	test/ir_panic_str.al	run/134	#1184
 wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187
@@ -1751,7 +1752,6 @@ wasm	test/issue805_exhaustive_controls.al	run/134	#1190
 wasm	test/issue913_struct_lit_nested_field.al	run/134	#1190
 wasm	test/issue926_const_chain_ok.al	run/134	#1204
 wasm	test/issue986_expect_call_receiver.al	run/134	#1200
-wasm	test/issue986_expect_multiword_value_reject.al	run/134	#1200
 wasm	test/issue987_user_generic_ufcs_not_completed.al	run/134	#1654
 wasm	test/issue987_vec_index_ops.al	run/134	#1186
 wasm	test/issue987_vec_str_enum_result.al	run/134	#1186
