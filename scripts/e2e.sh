@@ -6275,6 +6275,14 @@ check_ra_imm64_widen() {
 ## The named functions of a fixture must be ones the shared-IR x86 selector TOOK (`alatyr x86-ir`, a
 ## `# ir: selected` marker before the label). A `run` row alone cannot tell: when the builder declines a
 ## shape, the legacy emitter answers the same value and the row stays green (#1033, #1726).
+## The marker belongs to the NEXT function label, whosever it is. Clearing it only at the fixture's own
+## labels let a selected `std` instance lend its marker to a legacy fixture function emitted after it, and
+## the row stayed green (#2032). So every label but a local `.L` one spends it.
+_ir_selected_names() { # asm-file prefix -> the selected functions whose label starts with PREFIX, without it
+  awk -v p="$2" '/^# ir: selected from the shared IR$/ { s = 1; next }
+    /^[^[:space:]#.][^[:space:]]*:$/ || /^\.[^L][^[:space:]]*:$/ {
+      if (s && index($0, p) == 1) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$1" | tr '\n' ' '
+}
 check_ir_took() { # name, fn...
   local name="$1" src asm sel f
   shift
@@ -6282,7 +6290,7 @@ check_ir_took() { # name, fn...
   [ -f "$src" ] || { echo "MISS $name: no $src"; fail=1; return; }
   asm="$T/e2e_${name}_took.s"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-took): emit"; fail=1; return; }
-  sel="$(awk -v p="${name}__" '/^# ir: selected from the shared IR$/ { s = 1; next } index($0, p) == 1 && /:$/ { if (s) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" "${name}__")"
   for f in "$@"; do
     case " $sel" in *" $f "*) ;; *) echo "FAIL $name(ir-took): $f not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   done
@@ -6326,7 +6334,7 @@ check_ra_imm64_widen_ir() {
   out="$T/e2e_ra_imm64_widen_ir.out"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL ra_imm64_widen(x86-ir): emit"; fail=1; return; }
   local sel
-  sel="$(awk '/^# ir: selected from the shared IR$/ { s = 1; next } /^ra_imm64_widen__[a-z]+:$/ { if (s) print substr($0, 17, length($0) - 17); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" ra_imm64_widen__)"
   case " $sel" in *" bfit "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bfit not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   case " $sel" in *" bneg "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bneg not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   if grep -Eq '^[[:space:]]*(addq|subq|imulq|andq|orq|xorq|cmpq) \$(4294967296|4294967295|2147483648),' "$asm"; then
@@ -6998,6 +7006,92 @@ check_ir_store_global() {
   if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
 }
 
+## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
+## declare `P` twice, the excluded one first; `k` has a `P` of its own.
+## NON-VACUOUS: on `1f8b9616` the program answers 5 on x86_64.
+check_guarded_types_in_modules() {
+  local d="$T/guarded_types_in_modules" got bad=0
+  rm -rf "$d"; mkdir -p "$d/src" || { echo "FAIL guarded_types_in_modules: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "guarded-types",
+    ),
+  ],
+)
+AL
+  cat > "$d/src/m.al" <<'AL'
+pub P := struct { b : u64, a : u64 } when target.arch != Arch.x86_64
+pub P := struct { a : u64, b : u64 } when target.arch == Arch.x86_64
+Order := enum { A = 7, B = 8 } when target.arch != Arch.x86_64
+Order := enum { A = 1, B = 2 } when target.arch == Arch.x86_64
+
+ord := fn(x : Order) -> u64 { match x { Order::A => { 0 } Order::B => { 1 } } }
+pub last := fn() -> u64 { ord(Order.B) }
+read := fn(p : ptr(P)) -> u64 { deref(p).b * 10 + deref(p).a }
+pub wide := fn() -> u64 { size(P) }
+pub sum := fn() -> u64 {
+  mut p := P(a = 2, b = 4)
+  read(ptr(p))
+}
+AL
+  cat > "$d/src/k.al" <<'AL'
+pub P := struct { b : u8, a : u8 }
+
+pub narrow := fn() -> u64 { size(P) }
+pub both := fn() -> u64 {
+  p := P(a = 33, b = 9)
+  u64(p.a) + u64(p.b)
+}
+AL
+  cat > "$d/src/main.al" <<'AL'
+P := struct { b : u8, a : u8 } when target.arch != Arch.x86_64
+P := struct { a : u64, x : u64, b : u64 } when target.arch == Arch.x86_64
+
+main := fn() -> u64 {
+  if m::last() != 1 { return 1 }
+  if m::wide() != 16 { return 4 }
+  if m::sum() != 42 { return 5 }
+  if k::narrow() != 2 { return 2 }
+  if size(P) != 24 and size(P) != 2 { return 3 }
+  k::both()
+}
+AL
+  if ! "$CC" -o "$d/out" "$d/package.al" >/dev/null 2>"$d/err"; then
+    echo "FAIL guarded_types_in_modules: does not build on x86_64"; head -4 "$d/err" | sed 's/^/     /'; bad=1
+  else
+    _e2e_exec "$d/out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "guarded_types_in_modules" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: x86_64 got $got want 42"; bad=1; }
+  fi
+  _gtm_gas() { # verb, tool prefix, qemu
+    command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
+    "$CC" "$1" "$d/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
+      "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL guarded_types_in_modules: $1 emit/as/ld"; bad=1; return 0; }
+    _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: $1 got $got want 42"; bad=1; }
+  }
+  _gtm_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
+  _gtm_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
+  unset -f _gtm_gas
+  if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+    if "$CC" wat "$d/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
+      _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
+      [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: wat got $got want 42"; bad=1; }
+    else echo "FAIL guarded_types_in_modules: wat emit/wat2wasm"; bad=1; fi
+  fi
+  if [ "$bad" = 0 ]; then echo "ok   guarded_types_in_modules: the active declaration of each module"; else fail=1; fi
+}
+
 ## #2276 / Type System §4.5 (MOD-3) — a by-value, `in` or `in out` parameter, or a field of one, is a method's
 ## receiver. The shared IR refuses the form (#2274), so every function that uses it is a legacy one. The programs
 ## are written here and not in the corpus, whose legacy count is held at its ceiling (#1993): move them to
@@ -7540,6 +7634,15 @@ run_rv64 enum_disc_pin_high 42
 run_wat enum_disc_pin_high 42
 check_located reject_repr_pin_too_wide 4
 run enum_repr_guard_false 42
+## #2280 / Comptime §9.2: of two declarations of one type under complementary guards the excluded one is absent,
+## first or last: its tags, layout and `@repr` are taken nowhere.
+run issue2280_guarded_types 42
+run_a64 issue2280_guarded_types 42
+run_rv64 issue2280_guarded_types 42
+run_wat issue2280_guarded_types 42
+check_located reject_issue2280_repr_excluded_first 4
+check_located reject_issue2280_repr_excluded_last 2
+check_guarded_types_in_modules
 check_located reject_enum_disc_run_past_64 4
 ## §8 a layout attribute misplaced AFTER the `:` (`v : @offset(0) u32`) is a fail-loud parse error — the
 ## canonical surface is the PREFIX `@offset(0) v : u32`. Formerly silently dropped (a wrong-layout
@@ -15282,6 +15385,16 @@ _e2e_selftest() {
   _st fail does_not_build      run gate_no_compile 42
   # 4. a fixture that is ABSENT is a failure (MISS), not a silent pass.
   _st fail absent_fixture      run gate_no_such_fixture 42
+  # 4a. #2032: `check_ir_took` credits the marker to the next label only. Planted, through a compiler that
+  #     prints fixed text: a legacy fixture function right after a selected library one must fail the row;
+  #     the same text with the fixture's own marker, a local label in between, must pass.
+  printf '#!/bin/sh\ncat "%s/${0##*/}.s"\n' "$d" > "$d/took_lent"; cp "$d/took_lent" "$d/took_own"; chmod +x "$d/took_lent" "$d/took_own"
+  printf '# ir: selected from the shared IR\nbase__lib__h:\n  ret\ngate_ok__f:\n  ret\n' > "$d/took_lent.s"
+  printf 'base__lib__h:\n  ret\n# ir: selected from the shared IR\n.L7:\ngate_ok__f:\n  ret\n' > "$d/took_own.s"
+  _took() { local CC="$1"; check_ir_took gate_ok f; }
+  _st fail ir_took_lent_marker _took "$d/took_lent"
+  grep -q 'f not selected from the IR' "$d/last.out" || { echo "FAIL e2e_selftest(ir_took_lent_marker): failed for another reason"; bad=1; }
+  _st ok   ir_took_own_marker  _took "$d/took_own"
   # 5. a hanging child is a located FAIL row, and the self-test itself returns.
   _st fail runtime_timeout     _e2e_runtime_timeout_probe
   if grep -qF 'FAIL e2e_timeout_probe: runtime timeout after 0.1s' "$d/last.out"; then
