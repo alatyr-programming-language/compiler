@@ -5466,6 +5466,24 @@ emit_byte_array_lit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : pt
   push_str(sb, "  pushq %rax\n")
 }
 
+## #1345 — is the argument `e` a `deref` of a COMPUTED pointer (`f(deref(at(p, i)))`) for a struct or enum
+## parameter? Such a parameter, a folded `Option(ptr(T))` included, takes the ADDRESS of the value, which
+## is the pointer itself. The pointee's type is not written at the argument, so the parameter's declared
+## type answers; `deref_ptr_agg_arg` answers for a pointer held in a variable or a field.
+deref_computed_agg_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, cx : ptr(LCtx)) -> bool {
+  inner : ptr(Expr) = deref_inner(e)
+  if inner == e { return false }
+  match deref(inner) {
+    Expr::Call | Expr::Bitcast | Expr::Unchecked => { }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Loop => { return false }
+  }
+  pt := callee_param_ty_span(cx.decls, cidx, pidx)
+  struct_decl_of(cx.decls, cx.src, pt.s, pt.n) >= 0 or enum_decl_of(cx.decls, cx.src, pt.s, pt.n) >= 0
+}
+
 ## The ONE per-parameter argument dispatch of `emit_call_args`, for its stack-arg and register-arg
 ## loops alike: an out-scalar parameter takes the argument's address, a folded `Option(ptr(T))`
 ## parameter a staged word, a byte-packed array parameter a staged byte block (#795), and every other
@@ -5479,6 +5497,8 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in 
     emit_folded_arg(e, sb, cx, a, nl)
   } else if array_lit_info(e).is_a and cx.agg_tmp >= 0 and is_byte_array_eek(callee_byte_array_param_eek(cidx, pidx, cx)) {
     emit_byte_array_lit_arg(e, sb, cx, a, nl)
+  } else if deref_computed_agg_arg(e, cidx, pidx, cx) {
+    emit_gas(deref_inner(e), sb, cx, a, nl)
   } else {
     emit_arg(e, sb, cx, a, nl, tmp_off)
   }

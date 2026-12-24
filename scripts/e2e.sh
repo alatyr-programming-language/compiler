@@ -6936,6 +6936,56 @@ check_ir_bitcast_ptr() {
   if [ "$bad" = 0 ]; then echo "ok   ir #980 ptr<->integer bitcast: built under a grant and selected on four backends, erased or kept (#1781); narrow, unequal, float and ungranted shapes are never built"; else fail=1; fi
 }
 
+## #1345, Memory §4.3 — a struct or enum passed by value straight from `deref(<call>)`, in functions the shared IR
+## refuses for a packed field. x86_64's legacy emitter lowers them, so the program is written here and not in the
+## corpus, whose legacy count is held at its ceiling (#1993). The parent died with SIGSEGV (139).
+check_deref_call_arg() {
+  local d="$T/deref_call_arg" got
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL deref call argument: scratch"; fail=1; return; }
+  cat > "$d/deref_arg.al" <<'AL'
+## Issue #1345 / Memory §4.3 — a struct or enum passed by value straight from `deref(<call>)`. The packed
+## fields of `D` keep these functions off the shared IR, so x86_64's own emitter lowers the argument: it
+## passed the first word of the value where the callee takes its address, and the program died (139).
+D := struct { ns : u64, isf : bool, k : u8, tl : u64 }
+E := enum { A(u64), B }
+at := fn(p : ptr(D), i : u64) -> ptr(D) { p }
+en := fn(p : ptr(E)) -> ptr(E) { p }
+op := fn(p : ptr(Option(ptr(u64)))) -> ptr(Option(ptr(u64))) { p }
+sum := fn(n : u64, d : D) -> u64 { if d.isf { n + d.ns + d.tl + u64(d.k) } else { 0 } }
+val := fn(e : E) -> u64 {
+  match e {
+    E::A(v) => v
+    E::B => 7
+  }
+}
+rd := fn(o : Option(ptr(u64)), d : D) -> u64 {
+  match o {
+    Some(p) => deref(p) + d.tl
+    None => 0
+  }
+}
+main := fn() -> u64 {
+  t := D(ns = 30, isf = true, k = 2, tl = 4)
+  b : u8 = 1
+  e := E.A(5)
+  mut r : u64 = 0
+  if b == 1 { r = sum(1, deref(at(ptr(t), 1))) }
+  if sum(1, deref(unchecked bitcast(ptr(D), at(ptr(t), 0)))) != 37 { return 1 }
+  n : u64 = 9
+  o : Option(ptr(u64)) = Option(ptr(u64)).Some(ptr(n))
+  if rd(deref(op(ptr(o))), t) != 13 { return 2 }
+  r + val(deref(en(ptr(e))))
+}
+AL
+  if ! "$CC" -o "$d/out" "$d/deref_arg.al" >/dev/null 2>"$d/err"; then
+    echo "FAIL deref call argument: does not build on x86_64"; head -4 "$d/err" | sed 's/^/     /'; fail=1; return
+  fi
+  _e2e_exec "$d/out" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "deref call argument" "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   deref call argument: 42 on x86_64"
+  else echo "FAIL deref call argument: got $got want 42"; fail=1; fi
+}
+
 ## #1865: two `expr Index` shapes the builder now builds, each a checked read (Types §6.4). A runtime
 ## index into a module-global word array, `G[i]` (`ir_index_global_rt`), is `bound i, N` + `gep` from
 ## `addr @G`; the twins select it. x86_64 declines `addr @G` of an array (`sx_addr` takes only a scalar
@@ -13206,6 +13256,7 @@ run_wat ir_option_ptr_local_twin 42
 run_x86 reject_enum_match_generic_deref 42
 run_x86 ir_deref_agg_call 42
 run_wat ir_deref_agg_call 42
+check_deref_call_arg
 run_x86 ir_deref_agg_read 42
 run_x86 ir_deref_folded_comp 42
 # #1837 — an immutable struct global passed by value (Functions §2.1, §4.1): the parent died with 139.
