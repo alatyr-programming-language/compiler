@@ -6297,6 +6297,30 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
+## read by the other. The scratch copy gives each of them a float local, which the shared IR refuses; a
+## named function that is selected from the IR all the same fails the row, for it would cross nothing.
+ir_cross() { # name, want, fn...
+  local name="$1" want="$2" d="$T/ir_cross" f src out sel got
+  shift 2
+  mkdir -p "$d" || { echo "FAIL $name(ir-cross): scratch"; fail=1; return; }
+  src="$d/$name.al"; out="$d/$name.out"
+  awk -v names="$*" '
+    BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy : f64 = 0.5\n "); done++ }
+    { print }
+    END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
+  "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
+  [ -n "$sel" ] || { echo "FAIL $name(ir-cross): nothing selected from the IR"; fail=1; return; }
+  for f in "$@"; do
+    case " $sel" in *" $f "*) echo "FAIL $name(ir-cross): $f is still selected from the IR"; fail=1; return ;; esac
+  done
+  "$CC" -o "$out" "$src" >/dev/null 2>&1 || { echo "FAIL $name(ir-cross $*): compile/link"; fail=1; return; }
+  _e2e_exec "$out" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "$name(ir-cross $*)" "$got"; then return; fi
+  if [ "$got" = "$want" ]; then echo "ok   $name(ir-cross): $* on legacy, the rest from the IR: $got"; else echo "FAIL $name(ir-cross $*): got $got want $want"; fail=1; fi
+}
+
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
 ## the annotated local. The source is generated in this row's private scratch directory, so this is a
 ## build-only regression with no corpus fixture and no oracle delta. The diagnostic is a legacy #752
@@ -10540,6 +10564,12 @@ run ir_str_eq_call 42
 check_ir_took ir_str_eq_call at kw either pick cnt main
 run ir_panic_str 1
 check_ir_took ir_panic_str at main
+## #2268: an enum whose struct payload has fields narrower than a word (Types §6.1, §6.2).
+run ir_enum_struct_narrow 42
+check_ir_took ir_enum_struct_narrow mk_o mk_f wrap_f ferr rd_o rd_f relay relay_err mk_b main
+ir_cross ir_enum_struct_narrow 42 mk_o mk_f ferr mk_b wrap_f
+ir_cross ir_enum_struct_narrow 42 rd_o rd_f relay relay_err
+ir_cross ir_enum_struct_narrow 42 main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

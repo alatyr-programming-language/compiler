@@ -4613,9 +4613,10 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
       if lower_layout::is_view_type(src, full.s, full.n) or lower_layout::view_elem_span(src, full.s, full.n).n != 0 { return Option(IbCompAgg).None }
       bn := lower_layout::base_type_name(src, full.s, full.n)
       ## A struct component must be one the layout writes word by word (`layout_struct_is_word_stored`):
-      ## the only child whose image every backend constructs alike.
+      ## the only child whose image every backend constructs alike. Or a struct of one integer narrower
+      ## than a word (#2268, `ib_struct_one_narrow`): its slot is that one integer's word.
       if lower_layout::struct_decl_of(decls, src, bn.s, bn.n) >= 0 {
-        if not lower_layout::layout_struct_is_word_stored(decls, src, full.s, full.n, a) { return Option(IbCompAgg).None }
+        if not lower_layout::layout_struct_is_word_stored(decls, src, full.s, full.n, a) and not ib_struct_one_narrow(decls, src, a, full.s, full.n) { return Option(IbCompAgg).None }
       } else if lower_layout::qualified_enum_decl_of(decls, src, bn.s, bn.n) < 0 { return Option(IbCompAgg).None }
       words := lower_layout::agg_words(decls, src, full.s, full.n, a)
       el := lower_layout::enum_layout(decls, src, st.s, st.n, a)
@@ -4626,9 +4627,64 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
   }
   Option(IbCompAgg).None
 }
+## #2268: is `[s, s+n)` a struct of exactly ONE field, a kernel integer narrower than a word, with no
+## layout attribute (`std::io::File` is `struct { fd : i32 }`)? Its §6.1 image is that integer's bytes
+## at offset 0 (Types §6.1), and as an enum's payload it takes one whole word (`agg_words`), which a
+## legacy reader loads whole: so the builder writes the word canonical (`ib_sub_canon`).
+ib_struct_one_narrow := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
+  sdi := lower_layout::struct_decl_of(decls, src, s, n)
+  if sdi < 0 { return false }
+  d : Decl = deref(ib_decl_ptr(decls, usize(sdi)))
+  if d.is_generic or lower_layout::layout_kind_is_packed(lower_layout::layout_kind(decls, src, s, n, a)) { return false }
+  match d.fields_head {
+    Some(fq) => {
+      fd := deref(ast::fld_p(fq))
+      match fd.next { Some(nx) => { return false }; None => {} }
+      if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) { return false }
+      if lower_layout::field_offset_attr(src, fd.ns) >= 0 or lower_layout::field_endian_attr(src, fd.ns) >= 0 { return false }
+      ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
+      match ko {
+        Some(k) => {
+          return kty_is_narrow(k.ty) and u64(lower_layout::layout_type_size_bytes(decls, src, s, n, a)) == kty_bytes(k.ty)
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  false
+}
+## #2268: may the padded struct `sub` be an enum's payload of `size` bytes? Yes when a struct RESULT of
+## that type crosses a call as exactly those words, each field in a word of its own
+## (`ib_agg_ret_struct`), or when it is one narrow integer (`ib_struct_one_narrow`). A struct whose
+## fields share a word is not: a canonical word at one field would overwrite the next.
+ib_sub_slots := fn(bp : ptr(mut IbB), in out a : rt::Arena, sub : IbSt, size : usize) -> bool {
+  bv : IbB = deref(bp)
+  if ib_struct_one_narrow(bv.decls, bv.src, a, sub.s, sub.n) { return size == 8 }
+  if lower_layout::layout_kind_is_byte(lower_layout::layout_kind(bv.decls, bv.src, sub.s, sub.n, a)) { return false }
+  mut fc := false
+  ro : IbAggRet = ib_agg_ret_struct(bv.decls, bv.src, sub.s, sub.n, a, fc)
+  match ro {
+    ArWords(w) => {
+      ib_note_folded(bp, fc)
+      8 * w == size
+    }
+    ArNo(c) => { false }
+  }
+}
+## #2268: the struct payload `sb` just written into object `fr` at byte `off`, its narrow fields rewritten
+## as the canonical words a legacy reader loads whole (`ib_ret_canon`; Types §6.2 leaves the bytes above
+## a narrow value as padding). A payload with no narrow field, or an enum one, needs nothing.
+ib_sub_canon := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, sb : IbSub, off : usize) {
+  sst := ib_sub_st(sb)
+  if ib_st_is_enum(bp, sst) or ib_struct_word(bp, a, sst) { return }
+  ib_ret_canon(bp, a, fr, sst, off)
+}
 ## The aggregate component as a sub-object the builder lays out (`ib_agg_named`): it must fit the words
 ## the layout gives it, and a struct must be in the WORD tier — the layout every legacy reader shares
 ## (Q4) — because the enum crosses calls whole and its payload's fields are read and written in place.
+## #2268: or a struct with narrow fields, each the one value of its word (`ib_sub_slots`), written
+## canonical (`ib_sub_canon`).
 ib_variant_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut FieldDecl), i : usize) -> Option(IbSub) {
   bv : IbB = deref(bp)
   ago : Option(IbCompAgg) = ib_variant_agg_in(bv.decls, bv.src, a, st, vq, i)
@@ -4638,7 +4694,7 @@ ib_variant_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : pt
       match so {
         Some(sub) => {
           if sub.size > ag.size { return Option(IbSub).None }
-          if not ib_st_is_enum(bp, sub) and not ib_struct_word(bp, a, sub) { return Option(IbSub).None }
+          if not ib_st_is_enum(bp, sub) and not ib_struct_word(bp, a, sub) and not ib_sub_slots(bp, a, sub, ag.size) { return Option(IbSub).None }
           ib_note_folded(bp, lower_layout::is_niche_folded(bv.src, ag.s, ag.n))
           return Option(IbSub).Some(IbSub(off = ag.off, di = sub.di, s = sub.s, n = sub.n, size = sub.size))
         }
@@ -4769,7 +4825,10 @@ ib_enum_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s
             ## An aggregate component (`ib_variant_sub`) is built in place, at its payload offset.
             sbo : Option(IbSub) = ib_variant_sub(bp, a, st, vq, i)
             match sbo {
-              Some(sb) => { if not ib_agg_into(bp, a, ga.e, ib_sub_st(sb), fr, boff + sb.off) { return false } }
+              Some(sb) => {
+                if not ib_agg_into(bp, a, ga.e, ib_sub_st(sb), fr, boff + sb.off) { return false }
+                ib_sub_canon(bp, a, fr, sb, boff + sb.off)
+              }
               None => {
                 ## #1723: a folded `Option(ptr(T))` component is built in its one-word slot like any `Option`
                 ## value (`ib_agg_into`): its literal in place, any other value copied in.
@@ -5316,7 +5375,9 @@ ib_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner
             match rso {
               Some(rs) => {
                 if not ib_sub_same_type(bp, es, rs) { return ib_no_obj(bp, e, NyWhy.NwOutside) }
-                eb = es.size
+                ## The payload's whole words: a narrow error struct (#2268) is canonical in the operand,
+                ## and the bytes above it are copied with it.
+                eb = (es.size + 7) / 8 * 8
                 eoff = es.off
                 roff = rs.off
               }
