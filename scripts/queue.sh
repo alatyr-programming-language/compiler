@@ -684,7 +684,7 @@ queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse,
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=302  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178
+QUEUE_SELFTEST_EXPECTED=304  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178, +1 #2102, +1 #1510
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1261,7 +1261,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     printf 'base\n' > "$s/wt/f.txt" && git -C "$s/wt" add f.txt && git -C "$s/wt" commit -q -m base &&
     git -C "$s/wt" push -q origin HEAD:refs/heads/main && git -C "$s/wt" fetch -q origin
   [ "$(git -C "$s/wt" rev-parse --abbrev-ref HEAD)" = main ] &&
-    [ "$(git -C "$s/wt" rev-parse --verify origin/main)" = "$(git -C "$s/wt" rev-parse HEAD)" ]
+    [ "$(git -C "$s/wt" rev-parse --verify refs/remotes/origin/main)" = "$(git -C "$s/wt" rev-parse HEAD)" ]
   _ck $? bootstrap-case-had-no-main-to-recover-to
   queue_bootstrap_recover "$s/wt" >/dev/null 2>&1; _ck $? bootstrap-refused-a-clean-checkout
   # A compose that conflicts mid-merge: MERGE_HEAD stays, and `git switch` refuses to move.
@@ -1274,17 +1274,33 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   git -C "$s/wt" checkout -q -B main "$(git -C "$s/other" rev-parse HEAD~1)" 2>/dev/null ||
     git -C "$s/wt" checkout -q main
   git -C "$s/wt" fetch -q origin
-  git -C "$s/wt" merge --no-ff --no-commit origin/main >/dev/null 2>&1
+  git -C "$s/wt" merge --no-ff --no-commit refs/remotes/origin/main >/dev/null 2>&1
   [ -e "$(git -C "$s/wt" rev-parse --absolute-git-dir)/MERGE_HEAD" ]; _ck $? bootstrap-case-left-no-merge-state-to-recover
-  ! git -C "$s/wt" switch -q --detach origin/main 2>/dev/null; _ck $? bootstrap-case-switched-while-a-merge-was-in-flight
+  ! git -C "$s/wt" switch -q --detach refs/remotes/origin/main 2>/dev/null; _ck $? bootstrap-case-switched-while-a-merge-was-in-flight
   queue_bootstrap_recover "$s/wt" >/dev/null 2>&1; _ck $? bootstrap-did-not-recover-a-conflicted-merge
-  [ "$(git -C "$s/wt" rev-parse HEAD)" = "$(git -C "$s/wt" rev-parse origin/main)" ]
+  [ "$(git -C "$s/wt" rev-parse HEAD)" = "$(git -C "$s/wt" rev-parse refs/remotes/origin/main)" ]
   _ck $? bootstrap-recovered-to-the-wrong-object
   [ ! -e "$(git -C "$s/wt" rev-parse --absolute-git-dir)/MERGE_HEAD" ]; _ck $? bootstrap-left-MERGE_HEAD-behind
   # Tracked dirt is reset, and said out loud while it goes.
   printf 'dirt\n' > "$s/wt/f.txt"
   queue_bootstrap_recover "$s/wt" >/dev/null 2>&1; _ck $? bootstrap-refused-dirt-it-can-clean
   [ "$(cat "$s/wt/f.txt")" = "main moved" ]; _ck $? bootstrap-kept-dirty-tracked-content
+  # A pushed tag named origin/main outranks the remote-tracking ref as a short name (#2102): it is never read.
+  git -C "$s/wt" tag origin/main refs/remotes/origin/main~1
+  queue_bootstrap_recover "$s/wt" >/dev/null 2>&1
+  [ "$(git -C "$s/wt" rev-parse HEAD)" = "$(git -C "$s/wt" rev-parse refs/remotes/origin/main)" ]
+  _ck $? a-tag-named-origin/main-was-read-instead-of-the-remote-tracking-ref
+  # The unprovable main (#1510): recorded and commented once, alerted at every pass, gone when main moves.
+  ( cd "$s/wt" && QDIR="$s/q" && mkdir -p "$QDIR"; m="$(git rev-parse refs/remotes/origin/main)"
+    comment() { echo "comment #$1 $2" >> "$s/c"; }
+    o="$(printf '  REFUSE: main'"'"'s merge x merges no PR head\n*** LAND REFUSED (provenance of main) — nothing was merged ***')"
+    [ -z "$(queue_base_alert)" ] || exit 1
+    queue_base_alert_set 7 "$o" > "$s/a1"; queue_base_alert_set 8 "$o" > "$s/a2"
+    [ "$(grep -c "NOTHING CAN LAND — main's tip $m" "$s/a1")" = 1 ] && [ ! -s "$s/a2" ] &&
+      [ "$(grep -c '^comment #7 ' "$s/c")" = 1 ] && ! grep -q '^comment #8 ' "$s/c" || exit 2
+    queue_base_alert | grep -q 'REFUSE: main.s merge x merges no PR head' || exit 3
+    git update-ref refs/remotes/origin/main "$m~1"; [ -z "$(queue_base_alert)" ] && [ ! -e "$QDIR/base-refused" ] || exit 4 )
+  _ck $? "unprovable-main-was-not-alerted-once-per-tip-and-every-pass(step $?)"
   rm -rf "$s"
   # ---- the batch composer's append-only settle (#1390) ------------------------------------------
   # Two members that both append at one anchor of scripts/e2e.sh settle through land.sh's
@@ -1358,7 +1374,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
       [ -z "$(git status --porcelain --untracked-files=no)" ]
     _ck $? "composer-settled-a-conflict-that-$pb"
   done
-  QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-origin/main}"
+  QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-refs/remotes/origin/main}"
   cd "$here" || return 1
   rm -rf "$qa"
   # ---- the pending follow (#2074) ------------------------------------------------------------------
@@ -1909,7 +1925,7 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
   unset -f queue_promotion_prepare_run queue_promotion_commit_run queue_promotion_gate comment relabel queue_main_now \
     queue_promotion_pr_state pr_comment_lines _held _held2 _expired _acc _pre _bad_at; unset 'LINK[7]' 'BRANCH[7]' 'HEAD[8]' 'LINK[8]' 'BRANCH[8]'
   unset -f queue_publish queue_accept queue_follow_run _pub; unset 'HEAD[7]' PF_C PF_P PF_R
-  QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-origin/main}"; PF_DIR="$pfd"; DRY="$pdry"
+  QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-refs/remotes/origin/main}"; PF_DIR="$pfd"; DRY="$pdry"
   BUILT="$pbu" BUILT_BASE="$pbb" BUILT_FOR="$pbf" GATE_LOG="$pgl"
   cd "$here" || return 1
   rm -rf "$pt"
@@ -2017,7 +2033,7 @@ esac
 STUB
   git init -q --bare "$s2/o.git" && git remote add origin "$s2/o.git" && cp "$s2/land-stub" scripts/land.sh &&
     git add scripts/land.sh && git commit -q -m 'chore: stub' -m body && git push -q origin HEAD:refs/heads/main && git fetch -q origin &&
-    sB="$(git rev-parse origin/main)" && sx="$(_q2c "$sB" scripts/corpus.expected-delta "$s2/delta")" &&
+    sB="$(git rev-parse refs/remotes/origin/main)" && sx="$(_q2c "$sB" scripts/corpus.expected-delta "$s2/delta")" &&
     sM="$(git commit-tree "$sx^{tree}" -p "$sB" -p "$sF" -m 'merge #7: planted')" ||
     { cd "$here"; echo "queue self-test: cannot build the #2149 origin" >&2; return 1; }
   _scs() { # case -> $s2/ql
@@ -2105,7 +2121,7 @@ HEAD=(); LINK=(); BRANCH=()   # indexed by PR number
 ## re-exec. It removes the copy itself on exit; the rm here covers a run that never got that far.
 ## Prints land.sh's sentences for the merge message. 0 settled, 1 refused (the merge is untouched),
 ## 2 could not run.
-QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-origin/main}"
+QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-refs/remotes/origin/main}"
 queue_land_sh() { # path...
   queue_base_land --settle-append-only "$@"
 }
@@ -2156,7 +2172,7 @@ queue_compose_onto_main() { # PR...
   local base pr msg rc
   COMPOSE_OBJS=()
   git fetch --quiet origin main || return 2
-  base="$(git rev-parse origin/main)"; COMPOSE_BASE="$base"
+  base="$(git rev-parse refs/remotes/origin/main)"; COMPOSE_BASE="$base"
   git switch --quiet --detach "$base" || return 2
   QUEUE_LAND_REF="$base"     # the base's copy of land.sh settles, never a batch's (#1390)
   for pr in "$@"; do
@@ -2250,7 +2266,7 @@ $([ "${QUEUE_FOLLOW_DEFERRED:-0}" = 1 ] && echo "- baselines follow: the IR floo
 $(git log --first-parent --format=%B "$base..$obj" 2>/dev/null | grep -m1 '^Baselines-follow: ' | sed 's/^Baselines-follow: \([0-9a-f]\{12\}\)[0-9a-f]*.*$/- baselines follow: this object carries the follow of `\1` in its first merge commit, gated with it (#2074)/')
 $([ -n "${QUEUE_ORACLE:-}" ] && echo "- predicted oracle: \`$QUEUE_ORACLE\` commits the runner's own \`corpus.manifest\` (artifact \`gate-$QUEUE_GATED\`) on the gated merge, made by the base's \`land.sh --oracle-follow\` and checked again by the queue (#2149)")
 $([ -n "${PROMOTION_SENTENCE:-}" ] && echo "- seed promotion (#2074): \`$PM_OBJ\` promotes the seed $PM_OLD -> $PM_NEW (PATCH) on the merge \`$PM_GATED\`, which said RESEED OWED; gated with it. The integrator's reading of the normalized seed delta: $PROMOTION_SENTENCE")
-- check: \`git merge-base --is-ancestor $obj origin/main\`
+- check: \`git merge-base --is-ancestor $obj refs/remotes/origin/main\`
 ${LINK[$pr]:+- issue: ${LINK[$pr]}}"
     relabel "$pr" "" queue
     relabel "$pr" "" in-progress
@@ -2613,12 +2629,12 @@ queue_pending_idle() {
   queue_pending_due "$PF_AT" "$(date +%s)" "$QUEUE_FOLLOW_IDLE" || return 0
   [ "$(queue_follow_gate_move "$PF_DIR/lines")" != '0 0' ] || return 0
   git fetch --quiet origin main || return 0
-  carrier="$(queue_pending_carrier "$PF_GATED" "$(git rev-parse origin/main)")"
+  carrier="$(queue_pending_carrier "$PF_GATED" "$(git rev-parse refs/remotes/origin/main)")"
   if [ -n "$carrier" ]; then
     say "main already carries the follow of $PF_GATED, in $carrier; the record is cleared"
     queue_pending_clear; return 0
   fi
-  queue_pending_publish "$(git rev-parse origin/main)" "its xbackend move waited over $((QUEUE_FOLLOW_IDLE / 3600)) h with nothing queued"
+  queue_pending_publish "$(git rev-parse refs/remotes/origin/main)" "its xbackend move waited over $((QUEUE_FOLLOW_IDLE / 3600)) h with nothing queued"
   return 0
 }
 ## Prints the object to publish: BUILT (no coverage, or DRY=screen, which gated nothing) or its checked
@@ -2861,7 +2877,7 @@ queue_stack_cleanup() {
   find "$QDIR" -maxdepth 1 -name 'stack-*' -mtime +30 -exec rm -rf {} + 2>/dev/null
   return 0
 }
-queue_main_now() { git fetch --quiet origin main && git rev-parse origin/main; }
+queue_main_now() { git fetch --quiet origin main && git rev-parse refs/remotes/origin/main; }
 ## Land stack K: the members it holds, its own object and log, and the base it was composed on.
 queue_stack_select() { # K
   BUILT="${STACK[$1 - 1]}"; BUILT_BASE="$STACK_BASE"; GATE_LOG="${STACK_LOGS[$1 - 1]}"
@@ -3409,7 +3425,7 @@ queue_compose_screen() { # PR...
   local base pr mt rc
   COMPOSED=""
   git fetch --quiet origin main || return 0
-  base="$(git rev-parse origin/main)"
+  base="$(git rev-parse refs/remotes/origin/main)"
   git switch --quiet --detach "$base" || return 0
   QUEUE_LAND_REF="$base"     # the base's copy of land.sh settles, never a batch's (#1390)
   for pr in "$@"; do
@@ -3499,7 +3515,7 @@ queue_solo() { # pr -> 0 done (landed, failed or dropped), 2 the pass ends
   BUILT_BASE="$(sed -n 's/^  base=\([0-9a-f]\{40\}\)$/\1/p' "$log")"
   BUILT="$(sed -n 's/^  merged as \([0-9a-f]\{40\}\)$/\1/p' "$log")"
   out="$(queue_solo_outcome "$log")"
-  git switch --quiet --detach origin/main 2>/dev/null
+  git switch --quiet --detach refs/remotes/origin/main 2>/dev/null
   case "$out" in
     green\ *)
       obj="${out#green }"
@@ -3524,7 +3540,7 @@ queue_solo() { # pr -> 0 done (landed, failed or dropped), 2 the pass ends
       ## land.sh could not make its merge carry the pending follow: the fault path publishes it as a
       ## commit of its own, and the next pass lands the PR alone on the main that made.
       say "#$pr: land.sh refused to carry the pending follow of $PF_GATED in its merge"
-      queue_pending_publish "$(git rev-parse origin/main)" "the solo landing of #$pr could not carry it" || return 2
+      queue_pending_publish "$(git rev-parse refs/remotes/origin/main)" "the solo landing of #$pr could not carry it" || return 2
       return 2 ;;
     red) queue_strike_clear "$QDIR" "$pr=${HEAD[$pr]}"; queue_fail "$pr" ;;
     reseed) queue_strike_clear "$QDIR" "$pr=${HEAD[$pr]}"; BUILT_FOR="$pr"
@@ -3542,12 +3558,12 @@ queue_solo_carry() {
   local carrier
   SOLO_CARRY=""
   queue_pending_get || return 0
-  if ! git merge-base --is-ancestor "$PF_GATED" origin/main 2>/dev/null; then
+  if ! git merge-base --is-ancestor "$PF_GATED" refs/remotes/origin/main 2>/dev/null; then
     say "main does not contain the gated $PF_GATED: its follow has no object to apply to; cleared"; queue_pending_clear
-  elif carrier="$(queue_pending_carrier "$PF_GATED" "$(git rev-parse origin/main)")" && [ -n "$carrier" ]; then
+  elif carrier="$(queue_pending_carrier "$PF_GATED" "$(git rev-parse refs/remotes/origin/main)")" && [ -n "$carrier" ]; then
     say "main already carries the follow of $PF_GATED, in $carrier; the record is cleared"; queue_pending_clear
   else
-    queue_pending_lines_on "$PF_GATED" "$(git rev-parse origin/main)" "$PF_DIR/lines" > /dev/null
+    queue_pending_lines_on "$PF_GATED" "$(git rev-parse refs/remotes/origin/main)" "$PF_DIR/lines" > /dev/null
     if [ $? = 2 ]; then
       say "HAND OVER: the pending follow of $PF_GATED moves the xbackend line, and main changed that line after it; the record is KEPT ($PF_DIR) and this pass ends (#2079)"
       return 2
@@ -3635,7 +3651,7 @@ queue_oracle_commit_ok() { # merge oracle manifest base head
 queue_solo_compose() { # pr
   local pr="$1" log="$QDIR/compose-$1-$(date -u +%Y%m%dT%H%M%S).log" out m b carry
   COMPOSE_OBJS=(); COMPOSE_BASE=""; QUEUE_FOLLOW_CARRIED=""; QUEUE_FOLLOW_CARRIED_IN=""
-  git fetch --quiet origin main && git switch --quiet --detach origin/main ||
+  git fetch --quiet origin main && git switch --quiet --detach refs/remotes/origin/main ||
     { say "could not fetch main before composing #$pr; this pass ends"; return 2; }
   queue_solo_carry || return 2
   carry="$SOLO_CARRY"
@@ -3648,9 +3664,9 @@ queue_solo_compose() { # pr
     composed\ *) read -r _ m b <<< "$out" ;;
     follow)
       say "#$pr: land.sh refused to carry the pending follow of $PF_GATED in its merge"
-      git switch --quiet --detach origin/main 2>/dev/null
-      queue_pending_publish "$(git rev-parse origin/main)" "the solo compose of #$pr could not carry it"; return 2 ;;
-    *) git switch --quiet --detach origin/main 2>/dev/null
+      git switch --quiet --detach refs/remotes/origin/main 2>/dev/null
+      queue_pending_publish "$(git rev-parse refs/remotes/origin/main)" "the solo compose of #$pr could not carry it"; return 2 ;;
+    *) git switch --quiet --detach refs/remotes/origin/main 2>/dev/null
        queue_solo_settle "$pr" "$out" "$log" "land.sh $pr --compose"; return 2 ;;
   esac
   [ "$(git rev-parse HEAD)" = "$m" ] && git diff --quiet && git diff --cached --quiet ||
@@ -3707,6 +3723,30 @@ queue_solo_runner() { # pr
   QUEUE_GATED=""; QUEUE_ORACLE=""
 }
 
+## A main that land.sh's PHASE 1b cannot prove (#1510) refuses every PR at the screen, and that is no PR's
+## fault: nothing is labelled, so on 2026-11-07 every pass ended in the same few log lines and main stood
+## still until someone read them. The first pass that sees it records main's tip, comments once on the PR
+## it was screening, and every later pass opens with the alert until main moves.
+queue_base_alert_set() { # pr screen-output
+  local m; m="$(git rev-parse refs/remotes/origin/main)" || return 0
+  [ "$(head -n 1 "$QDIR/base-refused" 2>/dev/null)" = "$m" ] && return 0
+  { echo "$m"; printf '%s\n' "$2" | grep 'REFUSE:' | sed 's/^ *//'; } > "$QDIR/base-refused"
+  comment "$1" "**Merge queue: stopped, and not by this PR.** main's tip \`$m\` has no proved provenance, so \`land.sh\` refuses to build on it and nothing lands until that is settled by hand (alatyr-integrate, Provenance; #1510):
+
+\`\`\`
+$(tail -n +2 "$QDIR/base-refused")
+\`\`\`"
+  queue_base_alert
+}
+queue_base_alert() { # the first lines of a pass; a record of another tip is spent
+  local m; [ -f "$QDIR/base-refused" ] || return 0
+  m="$(git rev-parse refs/remotes/origin/main)" || return 0
+  [ "$(head -n 1 "$QDIR/base-refused")" = "$m" ] || { rm -f "$QDIR/base-refused"; return 0; }
+  say "*** ALERT (#1510): NOTHING CAN LAND — main's tip $m has no proved provenance. Read what it is; if it"
+  say "*** ALERT (#1510): is acceptable, land one PR by hand with ALATYR_LAND_ACCEPT_BASE=$m scripts/land.sh <pr>"
+  tail -n +2 "$QDIR/base-refused" | sed 's/^/queue:   /'
+}
+
 ## Recover the queue checkout to `origin/main` before a pass (#1423). A compose that conflicts mid-merge
 ## leaves `MERGE_HEAD` in `.worktrees/queue`; `git switch` refuses to move while a merge is in flight, so
 ## every later pass died at bootstrap with rc 128 and the queue sat silent for two hours. The checkout is
@@ -3717,7 +3757,7 @@ queue_solo_runner() { # pr
 queue_bootstrap_recover() { # [dir]
   local d="${1:-$ROOT}" g target dirty was=""
   g="$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)" || { say "queue: no git checkout at $d"; return 1; }
-  target="$(git -C "$d" rev-parse --verify origin/main 2>/dev/null)" ||
+  target="$(git -C "$d" rev-parse --verify refs/remotes/origin/main 2>/dev/null)" ||
     { say "queue: no origin/main to stand on in $d"; return 1; }
   if [ -e "$g/MERGE_HEAD" ] || [ -e "$g/rebase-merge" ] || [ -e "$g/rebase-apply" ] ||
      [ -e "$g/CHERRY_PICK_HEAD" ] || [ -e "$g/BISECT_LOG" ]; then
@@ -3729,7 +3769,7 @@ queue_bootstrap_recover() { # [dir]
     git -C "$d" bisect reset >/dev/null 2>&1 || true
   fi
   if [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" != "$target" ]; then
-    say "queue: #1423 — the checkout stood at $(git -C "$d" rev-parse HEAD), not origin/main $target; detaching"
+    say "queue: #1423 — the checkout stood at $(git -C "$d" rev-parse HEAD), not refs/remotes/origin/main $target; detaching"
     git -C "$d" switch -q --detach "$target" 2>/dev/null || {
       dirty="$(git -C "$d" status --porcelain --untracked-files=no | head -n 5)"
       say "queue: #1423 — switch refused; hard-resetting to $target, discarding: $(echo "$dirty" | tr '\n' ' ')"
@@ -3764,9 +3804,10 @@ queue_once() {
   case "$QUEUE_RESEED_WAIT" in ''|*[!0-9]*) die "ALATYR_QUEUE_RESEED_WAIT is a number of seconds, not '$QUEUE_RESEED_WAIT'" ;; esac
   QUEUE_RESEED_WAIT=$((10#$QUEUE_RESEED_WAIT))
   queue_bootstrap_recover || die "the queue checkout cannot be cleaned to origin/main (#1423) — see above"
+  queue_base_alert
   ## #2074: a held promotion is first in line; while it is held, nothing else lands — for at most
   ## ALATYR_QUEUE_PROMOTION_HOLD, after which it is dropped and the pass goes on (#2103).
-  if queue_promotion_tend; then git switch --quiet --detach origin/main 2>/dev/null; return 0; fi
+  if queue_promotion_tend; then git switch --quiet --detach refs/remotes/origin/main 2>/dev/null; return 0; fi
   local prs pr head marker out why solo batch=() shead rc base draft labels body
   local all wpr waiting=() wlist="" olist="" wage
   all="$(queue_queued_prs)" || { say "could not list the queue on GitHub; this pass ends"; return 0; }
@@ -3785,7 +3826,7 @@ queue_once() {
   done < <(queue_reseed_waiting)
   # shellcheck disable=SC2086
   prs="$(queue_reseed_order "$wlist" "$olist" $all | head -n "$QUEUE_MAX")"
-  [ -n "$prs" ] || { say "queue empty"; queue_pending_idle; git switch --quiet --detach origin/main 2>/dev/null; return 0; }
+  [ -n "$prs" ] || { say "queue empty"; queue_pending_idle; git switch --quiet --detach refs/remotes/origin/main 2>/dev/null; return 0; }
   say "queued: $(echo $prs)"
   for pr in $prs; do
     head="$(pr_field "$pr" headRefOid .headRefOid)" && [ -n "$head" ] &&
@@ -3819,6 +3860,7 @@ $(printf '%s\n' "$out" | tail -n 25)
       fi
       say "the screen of #$pr stopped for a reason that is not the PR's; this pass ends:"
       printf '%s\n' "$out" | tail -n 8
+      printf '%s\n' "$out" | grep -q '^\*\*\* LAND REFUSED (provenance of main)' && queue_base_alert_set "$pr" "$out"
       return 0
     fi
     HEAD[$pr]="$head"
@@ -3834,7 +3876,7 @@ $(printf '%s\n' "$out" | tail -n 25)
     ## hand landing before anything is composed, so it never jams the members stacked with it.
     git fetch --quiet origin main "+refs/pull/$pr/head:refs/remotes/pr/$pr" ||
       { say "could not fetch #$pr; this pass ends"; return 0; }
-    queue_workflow_screen "$pr" origin/main
+    queue_workflow_screen "$pr" refs/remotes/origin/main
     case $? in
       0) ;;
       1) continue ;;
@@ -3855,14 +3897,14 @@ $(printf '%s\n' "$out" | tail -n 25)
       [ "${#batch[@]}" = 0 ] || continue   # a solo PR waits until it is first in line
       if [ "$RUNNER" = github ] && [ "$QUEUE_SOLO_ON" = runner ]; then queue_solo_runner "$pr"   # #2149
       else queue_solo "$pr"; fi
-      git switch --quiet --detach origin/main 2>/dev/null; return 0
+      git switch --quiet --detach refs/remotes/origin/main 2>/dev/null; return 0
     fi
     batch+=("$pr")
   done
   ## #2167: nothing else landable: the waiting members' promotion starts — on their recorded gate when
   ## main is still its base, else composed onto main and gated again as a batch.
   if [ "${#batch[@]}" = 0 ] && [ "${#waiting[@]}" -gt 0 ]; then
-    if queue_reseed_resume "${waiting[@]}"; then git switch --quiet --detach origin/main 2>/dev/null; return 0; fi
+    if queue_reseed_resume "${waiting[@]}"; then git switch --quiet --detach refs/remotes/origin/main 2>/dev/null; return 0; fi
     batch=("${waiting[@]}")
   elif [ "${#waiting[@]}" -gt 0 ]; then
     say "$(prs_h "${waiting[@]}") wait for their RESEED OWED promotion while $(prs_h "${batch[@]}") can land (#2167)"
@@ -3874,7 +3916,7 @@ $(printf '%s\n' "$out" | tail -n 25)
     elif [ "$RUNNER" = github ]; then queue_stack_drive $COMPOSED   # #1571
     else queue_drive $COMPOSED; fi
   fi
-  git switch --quiet --detach origin/main 2>/dev/null
+  git switch --quiet --detach refs/remotes/origin/main 2>/dev/null
   return 0
 }
 
@@ -3978,7 +4020,7 @@ Type=oneshot
 WorkingDirectory=$wt
 Environment=PATH=/run/current-system/sw/bin:/etc/profiles/per-user/%u/bin:%h/.nix-profile/bin
 Environment=QUEUE_LOCK_HELD=1
-ExecStart=/run/current-system/sw/bin/flock -n -o $wt/target/queue/lock /run/current-system/sw/bin/bash -c 'exec >> target/queue/queue.log 2>&1; if [ -e "$(git rev-parse --absolute-git-dir)/MERGE_HEAD" ]; then echo "queue: #1423 — an unfinished merge was left here at $(git rev-parse HEAD); aborting before the pass"; git merge --abort 2>/dev/null || git merge --quit 2>/dev/null || true; fi; git fetch -q origin main && { git switch -q --detach origin/main || { echo "queue: #1423 — switch refused, hard-resetting to $(git rev-parse origin/main)"; git reset --hard -q origin/main || { echo "queue: bootstrap FAILED — the checkout cannot reach origin/main"; exit 1; }; }; } && git show origin/main:scripts/queue.sh > target/queue/queue-run.sh && nix build --inputs-from . nixpkgs#gh -o target/queue/gh-tool && PATH="\$\$PWD/target/queue/gh-tool/bin:\$\$PATH" exec bash target/queue/queue-run.sh --once || { echo "queue: bootstrap failed (rc \$\$?)"; exit 1; }'
+ExecStart=/run/current-system/sw/bin/flock -n -o $wt/target/queue/lock /run/current-system/sw/bin/bash -c 'exec >> target/queue/queue.log 2>&1; if [ -e "$(git rev-parse --absolute-git-dir)/MERGE_HEAD" ]; then echo "queue: #1423 — an unfinished merge was left here at $(git rev-parse HEAD); aborting before the pass"; git merge --abort 2>/dev/null || git merge --quit 2>/dev/null || true; fi; git fetch -q origin main && { git switch -q --detach refs/remotes/origin/main || { echo "queue: #1423 — switch refused, hard-resetting to $(git rev-parse refs/remotes/origin/main)"; git reset --hard -q refs/remotes/origin/main || { echo "queue: bootstrap FAILED — the checkout cannot reach refs/remotes/origin/main"; exit 1; }; }; } && git show refs/remotes/origin/main:scripts/queue.sh > target/queue/queue-run.sh && nix build --inputs-from . nixpkgs#gh -o target/queue/gh-tool && PATH="\$\$PWD/target/queue/gh-tool/bin:\$\$PATH" exec bash target/queue/queue-run.sh --once || { echo "queue: bootstrap failed (rc \$\$?)"; exit 1; }'
 TimeoutStartSec=infinity
 EOF
   cat > "$unit/alatyr-queue.timer" <<EOF

@@ -83,6 +83,8 @@ typed form is possible; if the typed form fails, file the defect and name it in 
 - One line-initial relation marker per PR: `Closes #N` when it completes the issue, `Refs #N` for a
   bounded slice, which records its residual scope. A PR stays within its issue's scope, and a selected
   issue needs a complete write-up first (the lane's preflight writes a missing one).
+  GitHub reads commit messages too, with no word boundary ("fail-closed #N" closes #N), so `land.sh`
+  refuses a commit or title that closes an issue the body does not (#1750).
 - Independent PRs may be gated **once** as one object, licensed by `0 CHANGED` on the joined corpus
   against per-PR predictions made in advance and re-derived on the merged object. Screen first: no
   oracle in any candidate, pairwise `git merge-tree`, and only additive, non-overlapping conflicts

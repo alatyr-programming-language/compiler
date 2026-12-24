@@ -40,7 +40,7 @@
 #
 # ## Usage (inside `nix develop`, on omen for the timing target of <= 600 s)
 #
-#   bash scripts/pre_gate.sh [<base>]   base defaults to `git merge-base HEAD origin/main`
+#   bash scripts/pre_gate.sh [<base>]   base defaults to `git merge-base HEAD refs/remotes/origin/main`
 #   bash scripts/pre_gate.sh --plan [<base>]   print the plan and run nothing
 #   bash scripts/pre_gate.sh --self-test       the planner, on planted change sets
 #   bash scripts/pre_gate.sh --stage1          Stage1 into target/debug/alatyr, from the cache or the seed
@@ -343,7 +343,7 @@ esac
 cd "$ROOT" || exit 2
 base="${1:-}"
 if [ -z "$base" ]; then
-  base="$(git merge-base HEAD origin/main 2>/dev/null)" || { echo "pre-gate: no merge-base with origin/main; pass <base>"; exit 2; }
+  base="$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null)" || { echo "pre-gate: no merge-base with refs/remotes/origin/main; pass <base>"; exit 2; }
 fi
 git rev-parse --verify --quiet "$base^{commit}" >/dev/null || { echo "pre-gate: base '$base' does not resolve"; exit 2; }
 

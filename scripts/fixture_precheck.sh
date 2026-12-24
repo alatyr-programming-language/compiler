@@ -24,7 +24,7 @@
 #
 # ## Usage (inside `nix develop`; the observation needs the cross tools and a compiler)
 #
-#   bash scripts/fixture_precheck.sh [<base>]   base defaults to `git merge-base origin/main HEAD`
+#   bash scripts/fixture_precheck.sh [<base>]   base defaults to `git merge-base refs/remotes/origin/main HEAD`
 #   bash scripts/fixture_precheck.sh --select <base>   print the selection and run nothing (pre_gate.sh)
 #   bash scripts/fixture_precheck.sh --self-test   the selection and the verdict, on planted fixtures
 #
@@ -185,8 +185,8 @@ case "${1:-}" in
 esac
 base="${1:-}"
 if [ -z "$base" ]; then
-  base="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null || git -C "$ROOT" merge-base main HEAD 2>/dev/null)" ||
-    { echo "fixture precheck: no merge-base with origin/main or main; pass <base>"; exit 2; }
+  base="$(git -C "$ROOT" merge-base refs/remotes/origin/main HEAD 2>/dev/null || git -C "$ROOT" merge-base main HEAD 2>/dev/null)" ||
+    { echo "fixture precheck: no merge-base with refs/remotes/origin/main or main; pass <base>"; exit 2; }
 fi
 git -C "$ROOT" rev-parse --verify --quiet "$base^{commit}" > /dev/null || { echo "fixture precheck: base '$base' does not resolve"; exit 2; }
 fp_run "$base"
