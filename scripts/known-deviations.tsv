@@ -245,6 +245,7 @@ aarch64	test/ir_stack_params.al	run/133	#1727
 aarch64	test/ir_str_at_view_eq.al	run/133	#1188
 aarch64	test/ir_str_eq_call.al	run/133	#1184
 aarch64	test/ir_str_param_cross.al	run/133	#1184
+aarch64	test/ir_tail_match_struct.al	run/133	#1190
 aarch64	test/ir_try_agg_payload.al	run/133	#1202
 aarch64	test/issue1065_het_eq_declared.al	run/133	#1192
 aarch64	test/issue1065_het_eq_undeclared.al	run/133	#1065
@@ -622,7 +623,6 @@ aarch64	test/struct_lit_agg_field.al	run/133	#1191
 aarch64	test/struct_match_field.al	run/133	#1187
 aarch64	test/subword_ptr_deref.al	run/133	#550
 aarch64	test/syn12_line_start_bracket.al	run/133	#1191
-aarch64	test/tail_enum_match.al	run/133	#1191
 aarch64	test/thread_join_many.al	run/133	#1189
 aarch64	test/thread_spawn.al	run/133	#1200
 aarch64	test/tuple_array_eq.al	run/133	#1192
@@ -919,6 +919,7 @@ riscv64	test/ir_stack_params.al	run/133	#1727
 riscv64	test/ir_str_at_view_eq.al	run/133	#1188
 riscv64	test/ir_str_eq_call.al	run/133	#1184
 riscv64	test/ir_str_param_cross.al	run/133	#1184
+riscv64	test/ir_tail_match_struct.al	run/133	#1190
 riscv64	test/ir_try_agg_payload.al	run/133	#1202
 riscv64	test/issue1065_het_eq_declared.al	run/133	#1192
 riscv64	test/issue1065_het_eq_undeclared.al	run/133	#1065
@@ -1296,7 +1297,6 @@ riscv64	test/struct_lit_agg_field.al	run/133	#1191
 riscv64	test/struct_match_field.al	run/133	#1187
 riscv64	test/subword_ptr_deref.al	run/133	#550
 riscv64	test/syn12_line_start_bracket.al	run/133	#1191
-riscv64	test/tail_enum_match.al	run/133	#1191
 riscv64	test/thread_join_many.al	run/133	#1189
 riscv64	test/thread_spawn.al	run/133	#1200
 riscv64	test/tuple_array_eq.al	run/133	#1192
@@ -1598,6 +1598,7 @@ wasm	test/ir_str_at_view_eq.al	run/134	#1188
 wasm	test/ir_str_eq_call.al	run/134	#1184
 wasm	test/ir_str_param_cross.al	run/134	#1184
 wasm	test/ir_syscall_call.al	run/134	#1186
+wasm	test/ir_tail_match_struct.al	run/134	#1190
 wasm	test/ir_try_agg_payload.al	run/134	#1202
 wasm	test/issue1065_het_eq_declared.al	run/134	#1192
 wasm	test/issue1065_het_eq_undeclared.al	run/134	#1065

@@ -1580,6 +1580,12 @@ mode, because the unchecked instance of a function that reads it is never asked 
 function that reads it stays refused: a call inside `unchecked` needs its unchecked instance (#364), and the
 twins, which have one copy, would answer such a call from the checked one.
 
+**A tail `match` or `if` whose value is an aggregate (#2315).** A struct, enum or view has no vreg for the
+branches to meet in, so when such a `match` or `if` is the function's result each branch returns its own
+value (`ib_ret_branches`), as the same `match` written as the last statement does. A branch that diverges
+(`panic(…)`) returns none. `base`'s `unwrap`, `expect` and `unwrap_or` have this shape, so their instances
+at a struct leave the legacy emitter, whose arm for a one-word struct moves no word at all.
+
 The remaining instances follow by measured share: `str` as an argument, a body that names a type parameter alone,
 and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
