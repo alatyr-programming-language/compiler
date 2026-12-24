@@ -9248,6 +9248,10 @@ root_package_test qualified_fn_alias "T _start" "T main__main" "T lower__b__run"
 ## field (the checker's half), or a qualified path (the control), on the check, run and build paths.
 root_package_test issue1734_alias_callee_agg_result "T _start" "T main__main" "T m__mk" "T m__weigh"
 root_package_test issue1734_alias_callee_agg_result_check "T _start" "T main__main" "T m__mk" "T m__weigh"
+## #2156 / Modules §4.1 — an alias that RENAMES a struct-returning function (`mk2 := m::mk`): no function
+## carries the call's name, and x86_64 read the struct result as a scalar. The twins answer it through the
+## corpus walk (`package.al`'s `## expect: run 42`).
+root_package_test issue2156_rename_alias_agg_result "T _start" "T main__main" "T m__mk" "T m__wide" "T m__weigh"
 ## #1739: an import alias beside a qualified call to the same module; the twins answer it through
 ## the corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue1739_alias_call_beside_qualified "T _start" "T main__main" "T m__mk" "T m__two"

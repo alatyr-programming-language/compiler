@@ -2772,6 +2772,13 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   }
   qo : Option(IbCallee) = ib_callee_qual(bp, a, cs, cl)
   match qo { Some(q) => { return q }; None => {} }
+  ## No function carries the name: it can still be a renaming alias of one (`mk2 := m::mk`, Modules §4.1),
+  ## which is erased and calls the function its path names (#2156). A generic target needs an instance, and
+  ## the collector finds instances by the call's own name, so it stays refused.
+  if not ib_span_is_qualified(src, cs, cl) {
+    al : IbCallee = ib_callee_bare(bp, a, cs, cl)
+    match al { CeFn(x) => { return IbCallee.CeFn(x) }; CeGen(g) => {}; CeNo(c) => {} }
+  }
   IbCallee.CeNo(ib_callee_none_why(bp, cs, cl))
 }
 ## Whether the callee span `[cs, cs+cl)` is a module path (`m::f`, `a::b::f`).
