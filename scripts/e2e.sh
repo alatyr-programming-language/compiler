@@ -9210,6 +9210,8 @@ root_package_test root_main "T _start" "T main"
 # manifest, so nothing is unprefixed and the modules keep `<module>__<fn>` - discovered from inside the
 # directory too.
 root_package_test flat_modules "T _start" "T main__main" "T util__answer"
+# #2276: the receiver's type and its method live in one module, the by-value parameter in another.
+root_package_test issue2276_foreign_type_receiver "T _start" "T main__main"
 root_package_test nested_modules "T _start" "T main__main" "T geometry__vec__answer"
 # Modules §8 / Tooling §2.4 — PATH DEPENDENCIES. `dep_declared` DECLARES a path dependency it never
 # references (declaring one must not move the root package's own emission — it used to abort module
@@ -14875,6 +14877,19 @@ run issue2027_closed_block_ok 42
 run_a64 issue2027_closed_block_ok 42
 run_rv64 issue2027_closed_block_ok 42
 run_wat issue2027_closed_block_ok 42
+
+## #2276 / Type System §4.5 (MOD-3) — a by-value, `in` or `in out` parameter as a method's receiver is passed
+## by its address to a `ptr(R)` slot. A `ptr(mut R)` slot still refuses an `in` parameter and names the reason;
+## a receiver of another type is still refused. The twins trap on the shapes fixture (#1187): deviation rows.
+run issue2276_param_receiver 42
+run_a64 issue2276_param_receiver 42
+run_rv64 issue2276_param_receiver 42
+run_wat issue2276_param_receiver 42
+run issue2276_param_receiver_shapes 42
+check_build_located issue2276_mut_receiver_neg 6 "immutable binding"
+check_build_located issue2276_mut_field_receiver_neg 7 "immutable binding"
+check_build_located issue2276_other_type_receiver_neg 7 "type mismatch"
+check_build_located issue2276_other_instance_receiver_neg 6 "type mismatch"
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.

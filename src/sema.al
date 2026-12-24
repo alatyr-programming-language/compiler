@@ -3725,6 +3725,52 @@ callee_arg_param_ty := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s :
 ## into a STRUCT parameter is the place representation the pointer ABI passes, and the checker and
 ## lower accept it by design. One predicate for every argument compare that meets it (#726).
 sema_arg_place_ptr_seam := fn(at : Ty, pt : Ty) -> bool { kind_is_ptr(at.kind) and kind_is_struct(pt.kind) }
+## #2276 / Types §4.5 (MOD-3, auto-ref) — how argument `pidx` of the call `[cs, cs+cl)` reaches its slot:
+## the receiver `r` of `r.f(…)`, a place of type `R`, fills a first slot `ptr(R)` by its own address, whatever
+## its mutability; a `ptr(mut R)` slot needs a mutable place, and `RrImmutable` carries the root that is not.
+## `RrNone` for every other argument: the operand and slot types decide it as they stand.
+RecvRef := enum { RrNone, RrByAddress, RrImmutable(usize) }
+sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> RecvRef {
+  if pidx != 0 or cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) or sema_direct_named_call(src, cs, cl) { return RecvRef.RrNone }
+  root := sema_place_root_var(e)
+  if root.n == 0 { return RecvRef.RrNone }
+  pm : Option(ptr(mut Param)) = sema_call_param(decls, src, cs, cl, 0)
+  match pm {
+    Some(pq) => {
+      slot : ir::TySpell = sema_spell_param(deref(param_p(pq)), src)
+      if not sema_spell_text(slot) { return RecvRef.RrNone }
+      bn := base_type_name(src, slot.s, slot.n)
+      if str_at((src + bn.s), bn.n) != "ptr" { return RecvRef.RrNone }
+      want : ir::TySpell = sema_spell_pointee(slot, decls, src)
+      have : ir::TySpell = sema_spell_norm(sema_spell_child(e, locals, nloc, decls, src, a), decls, src)
+      if not sema_spell_same_type(have, want, decls, src) { return RecvRef.RrNone }
+      ta := typearg_at(src, bn.s, bn.n, 0)
+      writes := sema_spell_unmut(ta.s, ta.n, src).n != ta.n
+      if writes and sema_write_mutability(decls, src, locals, nloc, root) != 0 { return RecvRef.RrImmutable(root.s) }
+      return RecvRef.RrByAddress
+    }
+    None => {}
+  }
+  RecvRef.RrNone
+}
+## Do two written types name the same declaration with the same type arguments? Each name is resolved from
+## where it is written, so two modules' types of one name differ.
+sema_spell_same_type := fn(x : ir::TySpell, y : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  if not sema_spell_text(x) or not sema_spell_text(y) { return false }
+  xb := base_type_name(src, x.s, x.n)
+  yb := base_type_name(src, y.s, y.n)
+  xd : Option(usize) = sema_alloc_type_decl(decls, src, xb.s, xb.n)
+  yd : Option(usize) = sema_alloc_type_decl(decls, src, yb.s, yb.n)
+  mut same := false
+  match xd {
+    Some(xi) => { match yd { Some(yi) => { same = xi == yi }; None => {} } }
+    None => {}
+  }
+  if not same { return false }
+  xt := xb.s + xb.n
+  yt := yb.s + yb.n
+  sema_type_text_same(src, xt, x.s + x.n - xt, yt, y.s + y.n - yt)
+}
 ## #1913 / Functions §5.5 (FN-16) — which binding a call with `nargs` POSITIONAL arguments has, for a
 ## callee `d` with ONE allocator parameter `a` (the `ptr(… Arena)` parameter, the one spelling the
 ## driver's splice recognises), neither generic nor variadic. The written reading binds the i-th
@@ -10476,9 +10522,16 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
                     ## literal arm gives this compare a known tag it never had). `s_of` has no span for a
                     ## literal argument, so it is located at the call, where the unbound report put it.
                     if not kind_compat(av.kind, pt.kind) and not sema_arg_place_ptr_seam(av, pt) {
-                      mut asp := s_of(ga.e, a)
-                      if asp == 0 and not ast::span_is_synthetic(cs) { asp = cs }
-                      mark_failed(locals, mismatch_err(asp, 0))
+                      rr : RecvRef = sema_recv_ref(ga.e, cs, cl, ai, decls, src, a, locals, nloc)
+                      match rr {
+                        RrByAddress => {}
+                        RrImmutable(rs) => { mark_failed(locals, immutable_err(rs)) }
+                        RrNone => {
+                          mut asp := s_of(ga.e, a)
+                          if asp == 0 and not ast::span_is_synthetic(cs) { asp = cs }
+                          mark_failed(locals, mismatch_err(asp, 0))
+                        }
+                      }
                     }
                   }
                   Result::Err(e0) => { bad = true }
@@ -14073,10 +14126,17 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
                 if not ty_compat(ta, pt, src) and not sema_arg_place_ptr_seam(ta, pt) {
                   ## located at the call when the argument has no span (a literal), as the compare in
                   ## `expr_has_unbound` locates it
-                  if not bad {
-                    bad = true
-                    bad_span = s_of(ga.e, a)
-                    if bad_span == 0 and not ast::span_is_synthetic(qcs) { bad_span = qcs }
+                  rr : RecvRef = sema_recv_ref(ga.e, qcs, qcl, pidx, decls, src, a, locals, nloc)
+                  match rr {
+                    RrByAddress => {}
+                    RrImmutable(rs) => { return Result(Ty, CheckErr).Err(immutable_err(rs)) }
+                    RrNone => {
+                      if not bad {
+                        bad = true
+                        bad_span = s_of(ga.e, a)
+                        if bad_span == 0 and not ast::span_is_synthetic(qcs) { bad_span = qcs }
+                      }
+                    }
                   }
                 }
               }
