@@ -16,5 +16,6 @@ main := fn() -> u64 {
   bp := unchecked bitcast(ptr(mut bits8), bitcast(usize, r))
   mut ar := arena_over(bp, 65536)
   mut sb := make_buffer(ptr(ar))
+  alloc::strbuf::strbuf_free(sb)
   return tail() + 2
 }
