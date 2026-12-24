@@ -7344,13 +7344,21 @@ check_located reject_enum_disc_pin_overflow 3
 build_reject repr_enum_bad
 ## §8: the same @repr representability rejection now carries a SOURCE LOCATION — sema mirrors
 ## `lower::validate_repr` faithfully (same `lower_layout` primitives: enum_repr_ty / repr_ty_is_integer /
-## repr_ty_capacity), so `check` (which never ran `validate_repr`) now REJECTS AND LOCATES a bad @repr at
+## repr_ty_max), so `check` (which never ran `validate_repr`) now REJECTS AND LOCATES a bad @repr at
 ## the enum decl, not a bare undefined/unlocated abort. `@repr(str)` (non-integer) → line 4 of repr_enum_bad.
 check_located repr_enum_bad 4
 ## §8: the NARROW-tag arm of the same representability check — an @repr(i8) enum with 129 variants
-## exceeds i8's 128-value capacity (repr_ty_capacity), so the tag can't encode every discriminant. Located
+## exceeds i8's 127 maximum (repr_ty_max), so the tag can't encode every discriminant. Located
 ## at the enum decl (line 7). Faithful sema mirror of validate_repr's variant-count > capacity branch.
 check_located repr_narrow_reject_located 7
+## Types §6.2, §8: a pinned discriminant is judged by its VALUE, not by the variant count, and a variant
+## numbered past 2^64-1 has no tag type at all. A valid pin may use all 64 bits, on every backend.
+run enum_disc_pin_high 42
+run_a64 enum_disc_pin_high 42
+run_rv64 enum_disc_pin_high 42
+run_wat enum_disc_pin_high 42
+check_located reject_repr_pin_too_wide 4
+check_located reject_enum_disc_run_past_64 4
 ## §8 a layout attribute misplaced AFTER the `:` (`v : @offset(0) u32`) is a fail-loud parse error — the
 ## canonical surface is the PREFIX `@offset(0) v : u32`. Formerly silently dropped (a wrong-layout
 ## miscompile); now the build must be rejected (the forbidden alternative is a silent miscompile).

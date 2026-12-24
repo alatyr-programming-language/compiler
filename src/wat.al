@@ -58,7 +58,7 @@ local_is_comptime := ast::binding_is_comptime
 ## The shared-IR instruction selector, a child module (`src/wat/isel.al`).
 (wat_isel_try, wat_isel_plan) := isel
 (layout_kind, layout_kind_is_packed, layout_kind_is_byte, struct_decl_of, struct_words, field_word_offset, field_words, standard_field_byte_offset, layout_field_offset_bytes, layout_elem_stride_bytes, array_elem_word_reservation, array_lit_byte_elem, std_array_elem_byte_tier, std_struct_is_byte_writable, std_struct_is_word_granular, standard_type_byte_size, scalar_byte_size, std_struct_has_direct_byte_layout, std_struct_has_byte_layout, std_struct_is_u8_pair, std_struct_is_native_u8_pair, packed_field_byte_offset, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, require_no_byte_layout_array_elem) := lower_layout
-(enum_decl_of, variant_index, enum_max_arity, enum_inst_words) := lower_layout
+(enum_decl_of, variant_index, variant_known, enum_max_arity, enum_inst_words) := lower_layout
 variant_payload_type := lower_layout::variant_payload_type
 (typearg_at, base_type_name) := lower_layout
 (ann_tok_stop, scalar_name_is_signed, scalar_name_is_unsigned, scalar_name_is_float, scalar_name_narrow, scalar_name_is_int_conv, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n) := lower_layout
@@ -4440,7 +4440,7 @@ emit_wat_match_arms := fn(arm : Option(ptr(mut Arm)), es : usize, en : usize, si
         wat_bind_pop(am.binds_head)
       } else {
         vidx := variant_index(decls, src, es, en, am.vs, am.vl, a)
-        if vidx < 0 {
+        if variant_known(decls, src, es, en, am.vs, am.vl, a) == false {
           ## FAIL-LOUD: an unresolved variant (a comptime-variant TEMPLATE arm whose placeholder name
           ## didn't resolve, or an enum-span mismatch) — emit `(unreachable)`, NEVER a `-1` comparison
           ## arm that can never match and lets control fall through to a wrong value (silent miscompile).
@@ -5960,7 +5960,7 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
     Expr::EnumLit(es, en, vs, vn, nf, ah) => {
       ## an enum literal in expression position: construct {disc, payload…} via $__tmp, yield base.
       vidx := variant_index(decls, src, es, en, vs, vn, a)
-      if vidx >= 0 {
+      if variant_known(decls, src, es, en, vs, vn, a) {
         sz := 1 + enum_max_arity(decls, src, es, en, a)
         push_str(sb, "(block (result i64) (global.set $__tmp (global.get $__sp)) (global.set $__sp (i64.add (global.get $__sp) (i64.const ")
         push_int(sb, i64(sz) * 8)
@@ -6657,7 +6657,7 @@ emit_wat_stmt_match := fn(arm : Option(ptr(mut Arm)), es : usize, en : usize, si
         }
       } else {
         vidx := variant_index(decls, src, es, en, am.vs, am.vl, a)
-        if vidx < 0 {
+        if variant_known(decls, src, es, en, am.vs, am.vl, a) == false {
           ## FAIL-LOUD: an unresolved variant (comptime-variant TEMPLATE arm whose placeholder didn't
           ## resolve, or an enum-span mismatch) — trap, NEVER a `-1` arm that never matches and falls
           ## through to the source tail `return` (a silent miscompile — the reverted-attempt bug).

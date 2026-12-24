@@ -790,11 +790,12 @@ ra_fold_const_shift := fn(n : usize) -> usize {
     count_mov := RA_OP[i + 1] == 0 and RA_O0K[i + 1] == 2 and RA_O0V[i + 1] == 2 and RA_O1K[i + 1] == 1
     shift := (RA_OP[i + 2] == 19 or RA_OP[i + 2] == 20) and RA_O0K[i + 2] == 3 and RA_O0V[i + 2] == RA_O0V[i]
     if first and count_mov and shift {
-      mut value := usize(RA_O1V[i])
-      count := usize(RA_O1V[i + 1]) & 63
+      ## An immediate is a 64-bit pattern: `usize(v)` keeps the VALUE and traps on a negative one (Types §4.4).
+      mut value : usize = bitcast(usize, RA_O1V[i])
+      count : usize = bitcast(usize, RA_O1V[i + 1]) & 63
       if RA_OP[i + 2] == 19 { value = unchecked { value.shl(count) } }
       else { value = unchecked { value.shr(count) } }
-      RA_O1V[i] = i64(value)
+      RA_O1V[i] = bitcast(i64, value)
       mut j := i + 1
       while j + 2 < left {
         RA_OP[j] = RA_OP[j + 2]
@@ -1038,13 +1039,17 @@ pub selftest := fn(in out a : rt::Arena) -> usize {
   fails = fails + ra_report(sb, "fold_unchecked_scalar_arithmetic_keep_checked_guard", ok8)
 
   ## Case 9 — unchecked immediate logical shifts fold around the implicit %rcx count move; signed SAR and
-  ## checked shift guards are intentionally covered by the source-level regressions, not this fold.
+  ## checked shift guards are intentionally covered by the source-level regressions, not this fold. The last
+  ## two pairs fold INTO bit 63 (`1 << 63`) and out of a negative immediate (`-1 >> 63`).
   ra_reset(); ra_alloc_reset(); ra_caller_std()
   ra_emit(0, 3, 0, 1, 17); ra_emit(0, 2, 2, 1, 1); ra_emit(19, 3, 0, 0, 0)
   ra_emit(0, 3, 1, 1, 17); ra_emit(0, 2, 2, 1, 1); ra_emit(20, 3, 1, 0, 0)
+  ra_emit(0, 3, 2, 1, 1); ra_emit(0, 2, 2, 1, 63); ra_emit(19, 3, 2, 0, 0)
+  ra_emit(0, 3, 3, 1, 0 - 1); ra_emit(0, 2, 2, 1, 63); ra_emit(20, 3, 3, 0, 0)
   mut shift_n := RA_N
   ra_fold_const_shift(shift_n)
-  ok9 := RA_N == 2 and RA_OP[0] == 0 and RA_O1V[0] == 34 and RA_OP[1] == 0 and RA_O1V[1] == 8
+  mut ok9 := RA_N == 4 and RA_OP[0] == 0 and RA_O1V[0] == 34 and RA_OP[1] == 0 and RA_O1V[1] == 8
+  ok9 = ok9 and RA_OP[2] == 0 and RA_O1V[2] == 0 - 9223372036854775807 - 1 and RA_OP[3] == 0 and RA_O1V[3] == 1
   fails = fails + ra_report(sb, "fold_unchecked_logical_shift_immediates", ok9)
 
   ## Case 10 — the imm32 widening. x86-64's ALU/compare immediate field is 32 bits SIGN-EXTENDED, so an
