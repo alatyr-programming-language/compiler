@@ -264,7 +264,7 @@
 # the count above, with the 16 legacy functions of that stack's new fixtures in it (main without this stack
 # reads 2064); src, lib and refused stay at the counts above. The left-over acknowledgement of #2057 is
 # gone: it accepted any corpus excess, whatever its cause.
-src=521
+src=519
 lib=941
 corpus=2038
 refused=321
