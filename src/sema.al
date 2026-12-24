@@ -85,10 +85,16 @@ pub CheckErr := usize
 ## it, so with no extent published nothing is dropped and every location this channel renders today is
 ## preserved byte-for-byte. `src/` and `lib/` contain no `@alloc` and no `defer`, so no synthesized span
 ## exists while the compiler compiles itself and this is fixpoint-neutral.
+## #2156 — an erased alias call names the function by the alias declaration's own text, so a refusal of that call
+## is located at the call the user wrote (`sema_erase_fn_alias` records the last pair).
 diag_span := fn(s : usize) -> usize {
   if ast::span_is_synthetic(s) { return 0 }
+  if s != 0 and s == SEMA_ERASED_NAME { return SEMA_ERASED_CALL }
   s
 }
+## The offset of the function name the last erased alias call was given, and that call's own offset.
+mut SEMA_ERASED_NAME : usize = 0
+mut SEMA_ERASED_CALL : usize = 0
 unbound_err := fn(s : usize, n : usize) -> CheckErr { 1 + diag_span(s) * 4 }
 mismatch_err := fn(s : usize, n : usize) -> CheckErr { 2 + diag_span(s) * 4 }
 ## A LOCATED error of no specific kind (kind 0 → the driver renders "invalid at line N"): used for a
@@ -10867,6 +10873,14 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     SEMA_CALLEE_AT = ncs.s
     return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
   }
+  ## Before the check, so the call is judged as the direct call it is.
+  if ir::sty_on() {
+    if ncs.n != 0 and sema_after_dot(src, ncs.s) and sema_fn_alias_path(decls, src, ncs.s, ncs.n).n != 0 {
+      ## the erasure of `x.z()` asks for the type of `x`
+      match expr_call_args_head(e) { Some(q) => { xt := check_expr(deref(arg_p(q)).e, decls, upto, src, a, locals, nloc)? }; None => {} }
+    }
+    sema_erase_fn_alias(e, decls, src, locals, nloc, a)
+  }
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
   if ir::sty_on() {
     match r {
@@ -10877,7 +10891,6 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
         sema_vty_var(e, locals, nloc, src, decls)
         sema_spell_record(e, t, locals, nloc, decls, src, a)
         sema_pack_note(e, decls, src)
-        sema_erase_fn_alias(e, decls, src, locals, nloc, a)
         ## Types §4.2/§4.3/§4.5 — one operator's integer operands share a signedness: signed<->unsigned
         ## is a NUMERIC conversion, always explicit, and no operator takes an `iN` and a `uM`.
         mx : Option(u64) = sema_mixed_signedness(e, a)
@@ -10892,7 +10905,8 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
 }
 ## The right-hand side of a renaming function alias of the module that writes `[s, s+n)` (`z := loc`,
 ## `mk2 := m::mk`; Modules §4.1), 0/0 when the name is none. An alias that keeps the function's name
-## (`mk := m::mk`) is left to the resolvers, which find the function by that name.
+## (`mk := m::mk`) is left to the resolvers, which find the function by that name, and an alias of a generic
+## function to `sema_call_renames_generic`, which refuses the call (#1920).
 sema_fn_alias_path := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> VSpan {
   none := VSpan(s = 0, n = 0)
   if sema_gref_split(src, s, n).qual { return none }
@@ -10910,13 +10924,14 @@ sema_fn_alias_path := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
       g := sema_gref_split(src, p.s, p.n)
       if p.n == 0 or streq(src, g.ns, g.nl, s, n) { return none }
       di : Option(u64) = sema_rec_decl(decls, src, p.s, p.n, true)
-      match di { Some(x) => { return p }; None => { return none } }
+      match di { Some(x) => { if deref(decl_get(decls, usize(x))).is_generic { return none } }; None => { return none } }
+      return p
     }
     i = sni_next(decls, i)
   }
   none
 }
-## Modules §4.1 — an alias is erased: a checked call `z(x)` through `z := loc` becomes `loc(x)` in the tree,
+## Modules §4.1 — an alias is erased: a call `z(x)` through `z := loc` becomes `loc(x)` in the tree,
 ## so every emitter reads the function's own result type and layout (#2156). A local of the alias's name in
 ## scope is what the call names instead (Declarations §6.1); in `x.z()` a field `z` of `x` is. Two calls are
 ## refused, since the emitters would read a wrong value: one where a local hides the FUNCTION's name, which
@@ -10944,6 +10959,8 @@ sema_erase_fn_alias := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), lo
         Some(l) => { sema_alias_call_reject(src, cs, "selfhost: this call goes through an alias of a function whose own name a local hides here: not supported yet (compiler limitation, #2156) - rename the local") }
         None => {}
       }
+      SEMA_ERASED_NAME = p.s
+      SEMA_ERASED_CALL = cs
       deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Call(p.s, p.n, na, ah)  ## unchecked-ok: the call is rewritten in place; the walk hands every node over as a read-only `ptr(Expr)`
     }
     Expr::StructLit(ss, sl, nf, fh) => {
