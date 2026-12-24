@@ -14838,11 +14838,21 @@ run issue719_generic_enum_direct_arg 42
 run_a64 issue719_generic_enum_direct_arg 42
 run_rv64 issue719_generic_enum_direct_arg 42
 run_wat issue719_generic_enum_direct_arg 42
+## #719: the same with a multi-word payload.
+run issue719_multiword_enum_direct_arg 42
+run_a64 issue719_multiword_enum_direct_arg 42
+run_rv64 issue719_multiword_enum_direct_arg 42
+run_wat issue719_multiword_enum_direct_arg 42
 ## #855: an enum literal as a match scrutinee.
 run issue855_enum_literal_match 42
 run_a64 issue855_enum_literal_match 42
 run_rv64 issue855_enum_literal_match 42
 run_wat issue855_enum_literal_match 42
+## #1478: a field of an element of an array built by calls.
+run issue1478_call_built_array_elements 12
+run_a64 issue1478_call_built_array_elements 12
+run_rv64 issue1478_call_built_array_elements 12
+run_wat issue1478_call_built_array_elements 12
 ## #2088: a module-global element store evaluates its index before its value.
 run issue2088_store_global_order 32
 run_a64 issue2088_store_global_order 32
