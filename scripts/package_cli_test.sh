@@ -985,6 +985,10 @@ main := fn() -> i32 { f(AllocError.OutOfMemory) }'
   check_prelude_package min 'main := fn() -> i32 { min(i32, 42, 77) }'
   check_prelude_package max 'main := fn() -> i32 { max(i32, 42, 7) }'
   check_prelude_package clamp 'main := fn() -> i32 { clamp(i32, 99, 1, 42) }'
+  # The word stands in `package.al`, the root module, and in no other file.
+  for w in 'max(i32, 1, 42)' 'match Option(i32).Some(42) { Some(v) => { v }; None => { 1 } }' 'match Result(i32, i32).Ok(42) { Ok(v) => { v }; Err(e) => { e } }'; do
+    check_prelude_package "root-file-${w%%(*}" 'main := fn() -> i32 { code() }' zed 'pub z := 1' "code := fn() -> i32 { $w }"
+  done
 }
 
 # The controls: a package that declares its own `Option` or `Arena` keeps it, and an enum's own variant
@@ -1018,9 +1022,10 @@ main := fn() -> i32 { r := Result(i32, i32).Ok(42); k := base::option::unwrap_or
   check_prelude_package own-Option-in-a-module 'main := fn() -> i32 { r := Result(i32, i32).Ok(1); o := Option(i32).Some(2); match o { Some(v) => { lib::run() + v }; None => { 1 } } }' \
     lib "$own_opt
 pub run := fn() -> i32 { max := 1; o := Option(i32).Some(39); match o { Some(v) => { v + max }; None => { 1 }; Unknown => { 2 } } }"
-  # The root's own enum, matched in the root: the arms were compared with the library's `AllocError`.
+  # The root's own enum, matched in the root while the prelude is loaded: the arms were compared with the
+  # library's `AllocError`.
   check_prelude_package own-AllocError-in-the-root 'main := fn() -> i32 { code(1) }' zed 'pub z := 1' 'AllocError := enum { Full, Bad(i32) }
-code := fn(n : i32) -> i32 { e := AllocError.Bad(41 + n); match e { Full => { 0 }; Bad(k) => { k } } }'
+code := fn(n : i32) -> i32 { r := Result(i32, i32).Ok(1); e := AllocError.Bad(41 + n); match e { Full => { 0 }; Bad(k) => { k } } }'
 }
 
 # Modules §3, §5; Declarations §6.1 — a bare name is what the calling module, or its nearest ancestor,

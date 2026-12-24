@@ -4857,6 +4857,8 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
     slen := rt::vec_get(sq, qi + 1)
     qi += 2
     is_lib := entry_idx >= user_q_end
+    ## a package's last user source is its `package.al` (the caller appends it)
+    is_root_file := is_pkg and entry_idx + 2 == user_q_end
     src := str_at(sptr, slen)
     n := slen
     mut i : usize = 0
@@ -5074,7 +5076,10 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
           ## and base-tier (bare names), so the qualified scan misses them. `src/` writes neither outside
           ## comments and strings → the TOOL-1 fixpoint is unaffected.
           wants_char := pv == "char"
-          if pv == "exit" or wants_char {
+          ## An `exit` in `package.al` is the driver's to answer (`driver::d_manifest_root_process`), with
+          ## `process.al` alone: from here it would bring the whole closure, into the compiler's own build
+          ## too, whose `package.al` calls it.
+          if (pv == "exit" and not is_root_file) or wants_char {
             mut ej := pe
             while ej < n and (bytes(src)[ej] == 32 or bytes(src)[ej] == 9) { ej = ej + 1 }
             if wants_char or (ej < n and bytes(src)[ej] == 40) {     ## `exit` needs the call's `(`
@@ -6342,7 +6347,14 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if mode == 3 { kset := driver::set_target_kind(manifest_target_kind_code(ckind)) }
   }
   if mode == 3 and not is_pkg { kset0 := driver::set_target_kind(0) }
-  apaths := ambient_paths(a, paths, ldir, is_pkg)
+  ## A package's root module is `package.al`, which the module list leaves out and the driver adds
+  ## (`driver::d_manifest_path`). What its declarations use must be loaded like any other module's (#2266).
+  mut scan_paths := paths
+  if is_pkg {
+    with_nl := cat2(a, paths, "\n")
+    scan_paths = cat2(a, with_nl, pkg_arg)
+  }
+  apaths := ambient_paths(a, scan_paths, ldir, is_pkg)
   if apaths.len > 0 { paths = cat2(a, apaths, paths) }
   if is_pkg and (mode == 2 or mode == 3 or mode == 12) {
     ## Package `run` and `check` select profiles by the same CLI/default rules as build/test. `run`
