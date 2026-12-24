@@ -8175,6 +8175,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## reorder table — fmt must preserve field order as written, so structs_tbl stays null.
   mut ev := rt::Vec(data = rt::bump(tar, dcap * 16), len = 0, cap = dcap * 2)
   pass1_decl_mark := tar.off
+  parser::set_keep_patterns(true)   ## #2051: fmt reprints `Some(1)` as written, not its rewrite
   mut pc1 := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
@@ -8227,6 +8228,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   fmt::scan_comments(base, nread, ptr(comments))
   mut out := strbuf::strbuf(tar, ocap)
   fmt::emit_fmt_program(ptr(decls), base, out, na, ptr(comments), nread)
+  parser::set_keep_patterns(false)
   out
 }
 
