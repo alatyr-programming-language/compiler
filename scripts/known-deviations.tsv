@@ -1624,7 +1624,7 @@ wasm	test/issue1684_out_u8_elem_last.al	run/134	#1692
 wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692
 wasm	test/issue169_native_byte_abi_unsupported.al	run/134	#1191
 wasm	test/issue169_wasm_nested_return.al	run/134	#1191
-wasm	test/issue1700_global_place_after_block.al	run/134	#1502
+wasm	test/issue1700_global_place_after_block.al	run/134	#1692
 wasm	test/issue171_global_const_str.al	run/134	#1200
 wasm	test/issue1746_shadow_callee_earlier.al	run/134	#1189
 wasm	test/issue1746_shadow_callee_later.al	run/134	#1189
@@ -1766,7 +1766,7 @@ wasm	test/package/ir38_deref_foreign_amb/package.al	run/134	#1797
 wasm	test/package/ir40_generic_cross_module/package.al	run/134	#41
 wasm	test/package/issue1673_root_const_vs_sibling/package.al	run/2	#1673
 wasm	test/package/issue1673_root_const_vs_sibling/src/main.al	run/2	#1673
-wasm	test/package/issue1700_same_named_struct/package.al	run/134	#1692
+wasm	test/package/issue1700_same_named_struct/package.al	run/134	#1188
 wasm	test/package/issue1734_alias_callee_agg_result/src/main.al	run/134	#1741
 wasm	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/134	#1741
 wasm	test/package/issue1744_qualified_collision_ir/package.al	run/134	#41

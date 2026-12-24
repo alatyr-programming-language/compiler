@@ -2,9 +2,8 @@
 ## #1700 control: a place of the parameter's own type binds `in out` and `out`; a by-value argument still
 ## widens (Types §4.3); a name bound twice at two types is judged by neither binding alone. `usize` and
 ## `isize` name `u64` and `i64` here (Types §7), so each binds the other's parameter, for a local, a field
-## and an element. The rule is `check`'s, so `judged` only has to be accepted and built: what a field place
-## and a name after its shadow's block evaluate to is held by `issue1696_field_place_arg` and
-## `issue1867_if_block_shadow`.
+## and an element. The rule is `check`'s, so `judged` only has to be accepted and built;
+## `issue1696_field_place_arg` runs a field place, `issue1867_if_block_shadow` a name after its shadow.
 
 add := fn(in out x : u64, by : u64) { x = x + by }
 bump := fn(in out x : usize) { x = x + 1 }
@@ -20,6 +19,7 @@ judged := fn(b : u32) -> u8 {
   }
   mut s := S(n = 20)
   add(s.n, 2)
+  add(a, 15)
   u8(a + s.n)
 }
 main := fn() -> u8 {

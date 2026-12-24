@@ -823,12 +823,12 @@ pub qualified_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize
 }
 
 ## PERF: a direct-mapped name-text → decl-index CACHE for the struct/enum decl lookups (the profile's
-## hottest scans — O(n_decls) per call, called O(n_fields·n_accesses) times during emit). 512 buckets,
+## hottest scans — O(n_decls) per call, called O(n_fields·n_accesses) times during emit). 1024 buckets,
 ## keyed by the NAME TEXT (a cheap length+first+last-byte hash; a full streq confirms on hit, so a
 ## collision just rescans). `src` and the naming module remain in each entry; a declaration-vector
 ## backing address/count switch invalidates both tables before lookup, so a fresh compile or a pruned
 ## vector cannot read a stale index. Byte-neutral
-## (returns the same index the linear scan would). Uses mut-global ARRAYS (`[0; 512]` repeat-init —
+## (returns the same index the linear scan would). Uses mut-global ARRAYS (`[0; 1024]` repeat-init —
 ## verified to work; no-init/containers do not). Bucket empty ⇔ stored name-len 0 (a real name has n>0).
 _NCB := 512
 pub _name_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize {
@@ -889,7 +889,7 @@ layout_cache_use := fn(decls : ptr(rt::Vec), cnt : usize) {
   _layout_cache_dc = cnt
 }
 
-## PERF (name→decl INDEX, perf 2026-08-15): the 512-bucket caches above answer a REPEATED lookup O(1),
+## PERF (name→decl INDEX, perf 2026-08-15): the type-lookup caches above answer a REPEATED lookup O(1),
 ## but every distinct name still pays one full O(decls) scan — and `brand_underlying` / `alias_rhs` /
 ## `require_pred` have no cache at all (`brand_underlying` alone was 4.1% of self-build flat time, plus
 ## its share of `decl_get`/`vec_get`). `LNI` is this module's own copy of the lower's `DNI`: a bucketed
@@ -908,7 +908,7 @@ mut LNI_L : usize = 0
 mut LNI_NB : usize = 0
 mut LNI_N : usize = 0
 mut LNI_D : usize = 0
-## FNV-1a of the name text — the STRONG hash the index buckets on (the 512-bucket caches above keep
+## FNV-1a of the name text — the STRONG hash the index buckets on (the type-lookup caches above keep
 ## their own cheap length+first+last-byte hash, which is far too weak to bucket a whole decl table).
 _fnv_name := fn(src : ptr(u8), s : usize, n : usize) -> usize {
   w := str_at((src + s), n)
