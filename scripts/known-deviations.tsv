@@ -326,6 +326,7 @@ aarch64	test/issue2193_loop_value_body.al	run/133	#1202
 aarch64	test/issue2193_loop_value_fnval.al	run/133	#1189
 aarch64	test/issue2193_loop_value_literals.al	run/133	#1202
 aarch64	test/issue2245_loop_value_aggregates_instance.al	run/133	#1202
+aarch64	test/issue2245_loop_value_narrow.al	run/133	#1202
 aarch64	test/issue2246_loop_value_locals_f64.al	run/133	#1202
 aarch64	test/issue2246_loop_value_operand.al	run/133	#1202
 aarch64	test/issue263_slice_narrow_field_write.al	run/133	#263
@@ -992,6 +993,7 @@ riscv64	test/issue2193_loop_value_body.al	run/133	#1202
 riscv64	test/issue2193_loop_value_fnval.al	run/133	#1189
 riscv64	test/issue2193_loop_value_literals.al	run/133	#1202
 riscv64	test/issue2245_loop_value_aggregates_instance.al	run/133	#1202
+riscv64	test/issue2245_loop_value_narrow.al	run/133	#1202
 riscv64	test/issue2246_loop_value_locals_f64.al	run/133	#1202
 riscv64	test/issue2246_loop_value_operand.al	run/133	#1202
 riscv64	test/issue263_slice_narrow_field_write.al	run/133	#263
@@ -1661,6 +1663,7 @@ wasm	test/issue2193_loop_value_literals.al	run/134	#1184
 wasm	test/issue2217_nested_enum_payload.al	run/134	#1190
 wasm	test/issue2229_generic_enum_payload_width.al	run/134	#1190
 wasm	test/issue2245_loop_value_aggregates_instance.al	run/134	#1187
+wasm	test/issue2245_loop_value_narrow.al	run/134	#1187
 wasm	test/issue2246_loop_value_locals_f64.al	run/134	#1189
 wasm	test/issue2246_loop_value_operand.al	run/134	#1189
 wasm	test/issue263_slice_narrow_field_write.al	run/134	#263

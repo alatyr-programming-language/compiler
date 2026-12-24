@@ -7019,7 +7019,9 @@ me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }'
   _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
   _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
   _lv float_beside 'main := fn() -> u64 { z : f64 = 1.0 ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
-  for n in struct_match str_field local_str_field enum_compared slice count_first_elem float_beside; do
+  _lv field_of_loop 'main := fn() -> u64 { u64((loop { break ms(1) }).s.len) }'
+  _lv str_field_store 'main := fn() -> u64 { z : f64 = 1.0 ; mut t := S(n = 1, s = "a") ; t.s = loop { break "abcd" } ; if z == 1.0 { return t.s.len } ; 1 }'
+  for n in struct_match str_field local_str_field enum_compared slice count_first_elem float_beside field_of_loop str_field_store; do
     ## the refused construct stands on line 7, the first after the shared declarations; the refusal shows it
     line="$(sed -n 7p "$d/$n.al")"
     "$CC" -o "$d/$n.out" "$d/$n.al" >/dev/null 2>"$d/$n.err"; got=$?
@@ -7028,7 +7030,7 @@ me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }'
     fi
   done
   unset -f _lv
-  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 7 wide loop values are refused at their line"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 9 wide loop values are refused at their line"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -13983,6 +13985,11 @@ run_a64 issue2245_loop_value_aggregates 42
 run_rv64 issue2245_loop_value_aggregates 42
 run_wat issue2245_loop_value_aggregates 42
 run issue2245_loop_value_aggregates_instance 42
+run issue2245_loop_value_one_word 42
+run_a64 issue2245_loop_value_one_word 42
+run_rv64 issue2245_loop_value_one_word 42
+run_wat issue2245_loop_value_one_word 42
+run issue2245_loop_value_narrow 42
 run issue2246_loop_value_locals 42
 run_a64 issue2246_loop_value_locals 42
 run_rv64 issue2246_loop_value_locals 42
