@@ -15,6 +15,8 @@
 #   after the alatyr-integrate §2 review. Only the integrator enqueues (alatyr-integrate, alatyr-lane);
 #   every panel posts as the same GitHub account, so the marker records WHICH object was reviewed, not
 #   who reviewed it. A PR whose head moved past its marker is dropped with a comment, never gated.
+#   One whose head moves while its gate or promotion runs is dropped the same way right before the push
+#   (#2172): nothing is pushed, and the members gated with it stay queued.
 # - A pass (`--once`) takes up to ALATYR_QUEUE_MAX (4) queued PRs in PR-number order. Each must target
 #   `main`, be ready (not draft, no `hold`), carry exactly one line-initial relation marker, and pass
 #   `land.sh N --screen` (preconditions, provenance, PR shape; forks refused) on its reviewed head.
@@ -684,7 +686,7 @@ queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse,
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=304  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178, +1 #2102, +1 #1510
+QUEUE_SELFTEST_EXPECTED=309  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178, +1 #2102, +1 #1510, +5 #2172
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -697,6 +699,8 @@ queue_self_test() {
   local qqp_def qrd_def qsd_def   # likewise, for #2167's driver rows
   qqp_def="$(declare -f queue_queued_prs)"; qrd_def="$(declare -f queue_reseed_defer)"; qsd_def="$(declare -f queue_stack_defer)"
   _ck() { k=$((k+1)); [ "$1" = 0 ] || bad="$bad $2"; }
+  local qhn_def; qhn_def="$(declare -f queue_heads_now)"   # every head stands still but in #2172's rows
+  queue_heads_now() { local p; for p in "$@"; do printf '%s\trefs/pull/%s/head\n' "${HEAD[$p]:-}" "$p"; done; }
   local a=1111111111111111111111111111111111111111 b=2222222222222222222222222222222222222222
   t="$(printf 'OWNER\treview ok\nOWNER\tqueue-head: %s\nMEMBER\tqueue-head: %s\nCONTRIBUTOR\tqueue-head: %s' "$a" "$b" "$a")"
   [ "$(queue_marker_head "$t")" = "$b" ]; _ck $? marker-did-not-take-the-last-trusted-head
@@ -1658,6 +1662,38 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     [ -z "$(git ls-remote origin 'refs/queue/*' 2>/dev/null)" ]
   _ck $? "xbackend-follow-was-not-deferred-or-something-but-main-was-published($(cat "$pt/ql"))"
   queue_publish() { echo "publish:$1" >> "$pt/ql"; }
+  # #2172: the head is read again right before the push, here from a real remote's refs/pull/N/head.
+  # Planted: a member that moved between its gate and the push, one at its reviewed head beside it, a
+  # head that cannot be read, and the solo path.
+  _hm() { # head-7 head-8 -> rc of queue_land 7 8 on the green gated object; $pt/ql holds what happened
+    git update-ref refs/pull/7/head "$1"; git update-ref -d refs/pull/8/head
+    [ -z "$2" ] || git update-ref refs/pull/8/head "$2"
+    queue_pending_clear; : > "$pt/ql"
+    ( eval "$qhn_def"; HEAD[7]="$pg"; HEAD[8]="$pg"; BUILT="$pg"; BUILT_BASE="$pg"; BUILT_FOR="7 8"; GATE_LOG="$pt/gate.log"
+      queue_follow_run() { echo 'xbackend-follow: none'; }; refused() { :; }; say() { :; }
+      comment() { echo "comment:$1" >> "$pt/ql"; }; relabel() { echo "relabel:$1:+$2:-$3" >> "$pt/ql"; }
+      ${3:-queue_land 7 8} ) >/dev/null 2>&1
+  }
+  _hm "$pg" "$pg"; rc=$?; [ "$rc" = 0 ] && [ "$(cat "$pt/ql")" = "publish:$pg" ]
+  _ck $? "unmoved-heads-were-not-landed(rc=$rc $(tr '\n' ' ' < "$pt/ql"))"
+  _hm "$(git rev-parse moved)" "$pg"; rc=$?; [ "$rc" = 1 ] && [ "$(tr '\n' ' ' < "$pt/ql")" = "comment:7 relabel:7:+:-queue " ]
+  _ck $? "landed-over-a-head-that-moved-during-the-gate-or-dropped-its-neighbour(rc=$rc $(tr '\n' ' ' < "$pt/ql"))"
+  _hm "$(git rev-parse moved)" ""; rc=$?; [ "$rc" = 1 ] && [ ! -s "$pt/ql" ]
+  _ck $? "an-unreadable-head-was-landed-or-blamed(rc=$rc $(tr '\n' ' ' < "$pt/ql"))"
+  # The old behaviour planted back, a queue that never reads the heads again, is red on the same rows.
+  _blind() { queue_heads_held() { :; }; queue_land 7 8; }
+  _hm "$(git rev-parse moved)" "$pg" _blind; grep -q '^publish:' "$pt/ql"
+  _ck $? planted-blind-push-did-not-land-the-moved-head
+  # The solo landing on omen: its one push is behind the same check.
+  _solo_moved() {
+    QDIR="$pt/q"; HEAD[7]="$(git rev-parse member)"; wait_for_box() { :; }; queue_solo_carry() { SOLO_CARRY=""; }
+    printf '#!/bin/sh\necho "  base=%s"\necho "  merged as %s"\necho "*** GATE GREEN on the merged tree — %s is landable ***"\n' \
+      "$pg" "$(git rev-parse merged)" "$(git rev-parse merged)" > scripts/land.sh
+    queue_solo_follow_ok() { :; }; queue_solo 7
+  }
+  _hm "$(git rev-parse moved)" "$pg" _solo_moved; rc=$?; [ "$rc" = 2 ] && [ "$(tr '\n' ' ' < "$pt/ql")" = "comment:7 relabel:7:+:-queue " ]
+  _ck $? "solo-landed-over-a-moved-head(rc=$rc $(tr '\n' ' ' < "$pt/ql"))"
+  rm -f scripts/land.sh; git switch -q --detach gated; unset -f _hm _blind _solo_moved; queue_pending_clear
   # The idle fallback: past the idle time with main still at the gated object, a follow that moves the
   # xbackend line is published as the old follow commit; one of floors and ceilings alone waits (#2074).
   GATE_LOG="$pt/gate-x.log"; queue_pending_record "$pg" "$pt/gate-x.log" 7; : > "$pt/ql"
@@ -2283,6 +2319,34 @@ ${LINK[$pr]:+- issue: ${LINK[$pr]}}"
   done
 }
 
+## #2172: a gate and a promotion take from 20 minutes to hours, and the lease on main says nothing of a
+## member's branch: a head pushed meanwhile was landed over at the older object, and the acceptance then
+## named the PR landed. So each member's head is read again right before the push. One that moved: nothing
+## is pushed, that member leaves the queue as it would at the marker check, and the others stay queued and
+## are composed again without it. A head that cannot be read pushes nothing either and blames no one.
+queue_heads_now() { # PR... -> `<sha><TAB>refs/pull/N/head` lines
+  local pr refs=()
+  for pr in "$@"; do refs+=("refs/pull/$pr/head"); done
+  git ls-remote origin "${refs[@]}"
+}
+queue_heads_held() { # PR... -> 0 every head is the reviewed one, 1 not (nothing may be pushed)
+  local now pr h moved=0
+  now="$(queue_heads_now "$@")" || { say "could not read the heads of $(prs_h "$@") before the push; nothing pushed, this pass ends"; return 1; }
+  for pr in "$@"; do
+    h="$(printf '%s\n' "$now" | awk -v r="refs/pull/$pr/head" '$2 == r { print $1 }')"
+    [ "${#h}" = 40 ] || { say "could not read the head of #$pr before the push; nothing pushed, this pass ends"; return 1; }
+  done
+  for pr in "$@"; do
+    h="$(printf '%s\n' "$now" | awk -v r="refs/pull/$pr/head" '$2 == r { print $1 }')"
+    queue_head_ok "${HEAD[$pr]:-}" "$h" && continue
+    moved=1
+    refused "$pr" push "$h" "dropped: the head moved past the reviewed ${HEAD[$pr]:-none} during the gate"
+    comment "$pr" "**Merge queue: dropped before the push.** The head moved from the reviewed \`${HEAD[$pr]:-none}\` to \`$h\` while its gate or promotion ran, so the gated object does not hold this PR's current change and was not pushed (#2172). Review the current head and re-enqueue (\`scripts/queue.sh --enqueue $pr=<reviewed sha>\`)."
+    relabel "$pr" "" queue
+  done
+  [ "$moved" = 0 ] || { say "a member of $(prs_h "$@") moved during the gate; nothing pushed, the others stay queued (#2172)"; return 1; }
+}
+
 queue_publish() { # object base -> 0 pushed, 1 not
   if [ "$DRY" != 0 ]; then say "(dry) would push $1 over $2"; return 0; fi
   # shellcheck disable=SC2046
@@ -2700,6 +2764,7 @@ queue_land() { # PR... — publish exactly BUILT, or BUILT plus its one-file xba
     say "the follow of $BUILT is pending: it rides in the next merge (#2074, #2079)"
   fi
   [ "$obj" != "$BUILT" ] && say "xbackend baseline commit $obj on the gated $BUILT"
+  queue_heads_held "$@" || return 1   # #2172: last, so no more than the push itself follows the read
   queue_publish "$obj" "$BUILT_BASE" || return 1
   [ "$carried" = 1 ] && queue_pending_clear
   [ "$QUEUE_FOLLOW_DEFERRED" = 1 ] && queue_pending_record "$BUILT" "$GATE_LOG" "$@"
@@ -3530,6 +3595,7 @@ queue_solo() { # pr -> 0 done (landed, failed or dropped), 2 the pass ends
         say "#$pr: the green object $obj does not carry the pending follow, or its own deferred follow is not recorded on it; nothing pushed, this pass ends"
         return 2
       fi
+      queue_heads_held "$pr" || return 2   # #2172
       queue_publish "$obj" "$BUILT_BASE" || return 2
       [ -n "$carry" ] && queue_pending_clear
       if [ -s "$sd/gated" ]; then

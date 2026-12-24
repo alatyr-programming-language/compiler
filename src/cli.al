@@ -87,7 +87,7 @@ truncation_error := fn(in out a : rt::Arena, path_cstr : usize, cap : usize) {
 ## with a short read uses this; the callers that must also FAIL (the process environment, which is
 ## handed to execve) call `read_proc_lim` and act on the flag themselves.
 pub read_proc := fn(in out a : rt::Arena, path_cstr : usize, cap : usize) -> str {
-  mut tr := 0
+  mut tr : usize = 0
   s := read_proc_lim(a, path_cstr, cap, tr)
   if tr != 0 { truncation_error(a, path_cstr, cap) }
   return s
@@ -586,7 +586,7 @@ pub link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usize,
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the emitted assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -628,7 +628,7 @@ assemble_object := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usi
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the library assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -648,7 +648,7 @@ build_static_archive := fn(in out a : rt::Arena, out : str, gbase : usize, glen 
   obj := cat2(a, out, ".o")
   ao := assemble_object(a, obj, gbase, glen)
   if ao != 0 { return ao }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -670,7 +670,7 @@ build_shared_library := fn(in out a : rt::Arena, out : str, gbase : usize, glen 
   obj := cat2(a, out, ".o")
   ao := assemble_object(a, obj, gbase, glen)
   if ao != 0 { return ao }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -959,7 +959,7 @@ link_exe_split := fn(in out a : rt::Arena, out : str, paths : str, gbase : usize
   ## ld argv, per-span `.s`/`.o` name buffers), kept off the shared `a` where the span table + GAS live.
   mut sc := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(sc, 16777216)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(sc, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(sc, environ)
@@ -4271,7 +4271,7 @@ cli_command_help := fn(in out a : rt::Arena, v : CliVerb) -> usize {
   extra := match v {
     CvBuild => { "  -o <path>            write the artifact to exactly <path> (before the file list)\n  --target all         build every Target\n  --plan               also write the build plan\n  -v, --verbose        report the resolved modules and artifact\n  -q, --quiet          omit the build summary\n" }
     CvPlan => { "  --target all         plan every Target\n" }
-    CvTest => { "  -j <n>, -j<n>        run up to <n> tests at once (before the package)\n  -k                   keep going after a failing test (before the package)\n" }
+    CvTest => { "  -j <n>, -j<n>        run up to <n> tests at once (before the package)\n  -k                   accepted: every test runs, whether or not another fails (before the package)\n" }
     CvRun => { "  -- <args>...         pass the remaining arguments to the program\n" }
     CvCheck => { "  -o <path>            accepted as by build; check writes no artifact\n" }
     CvNew | CvFmt => { "" }
@@ -4358,7 +4358,7 @@ build_and_run := fn(in out a : rt::Arena, outp : str, keep_artifacts : bool, gba
     ak += 1
   }
   wword(av + ak * 8, 0)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4388,7 +4388,7 @@ cross_link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usiz
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the emitted cross-target assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4410,7 +4410,7 @@ cross_link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usiz
 }
 
 cross_run_exe := fn(in out a : rt::Arena, out : str, backend : usize) -> usize {
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4513,7 +4513,7 @@ run_all_manifest_targets := fn(in out a : rt::Arena, pkg_al : str, cmd : str, n 
     return 19
   }
   exe_c := cstr(a, exe)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4643,13 +4643,6 @@ test_gas_has_desc := fn(gas : str) -> bool {
     i += 1
   }
   return false
-}
-
-## Cross-target runners use backend-specific local labels, but the zero-test decision is the same
-## CLI contract as the host runner. Keep this probe at the surface rather than teaching the backends
-## about command-line diagnostics.
-cross_test_gas_has_desc := fn(gas : str) -> bool {
-  return str_contains(gas, ".La64testdesc") or str_contains(gas, ".Lrvtestdesc")
 }
 
 ## Report the successful empty test selection on stdout. The wording is intentionally concise and
@@ -5309,6 +5302,29 @@ cli_unknown_arg_diag := fn(in out a : rt::Arena, arg : str) -> usize {
   return 40
 }
 
+## `--target <name>` beside a bare file list, whose synthesized package has no named target.
+cli_bare_target_diag := fn(in out a : rt::Arena, name : str) -> usize {
+  mut b := rt::strbuf(a, name.len + 160)
+  k0 := rt::push_str(b, "--target `")
+  k1 := rt::push_str(b, name)
+  k2 := rt::push_str(b, "` names no target: a bare file list has one, unnamed, for the host; name targets in a package.al")
+  msg := str_at(b.data, b.len)
+  cli_config_diag(a, msg)
+}
+
+## A verb that emits or formats ONE source file, given another argument after it (TOOL-14): it would read
+## the first and say nothing about the rest.
+cli_extra_arg_diag := fn(in out a : rt::Arena, verb : str, arg : str) -> usize {
+  mut b := rt::strbuf(a, verb.len + arg.len + 64)
+  k0 := rt::push_byte(b, 96)
+  k1 := rt::push_str(b, verb)
+  k2 := rt::push_str(b, "` takes one source file, not also `")
+  k3 := rt::push_str(b, arg)
+  k4 := rt::push_byte(b, 96)
+  msg := str_at(b.data, b.len)
+  cli_config_diag(a, msg)
+}
+
 ## The input facts collected while scanning package-command options. They stay scalar/string facts at
 ## the run_cli boundary, avoiding a temporary record whose copyback would be fragile in the self-host
 ## lower. The manifest path is published as pointer/length facts into the command-line arena.
@@ -5777,7 +5793,8 @@ mut CLI_TWIN_PKG : usize = 0
 
 ## `cmd` without its `i`-th NUL-terminated argument.
 cli_drop_arg := fn(in out a : rt::Arena, cmd : str, i : usize) -> str {
-  mut b := rt::strbuf(a, cmd.len + 1)
+  ## `rt::sb_byte` writes a whole word at a time, so the copy needs eight bytes past its last one.
+  mut b := rt::strbuf(a, cmd.len + 8)
   mut idx : usize = 0
   mut k : usize = 0
   while k < cmd.len {
@@ -5829,7 +5846,6 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   mut oi := 0
   mut fi : usize = 1
   mut test_jobs := 1
-  mut test_keep_going := false
   if n == 1 { return cli_help(a, 2, 40) }
   ## TOOL-21 — `alatyr help <command>` and `alatyr <command> … --help` answer that command's usage
   ## before any operand is read, so `new --help` creates nothing and `build -h` discovers no manifest.
@@ -5883,6 +5899,11 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   if (mode == 7 or mode == 8 or mode == 9) and n >= 3 {
     tpk := arg_at(cmd, fi)
     if ends_with(tpk, "package.al") and path_exists(a, tpk) { CLI_TWIN_PKG = mode - 6 ; mode = 1 }
+  }
+  if (mode == 7 or mode == 8 or mode == 9 or mode == 10) and n > fi + 1 {
+    one_verb := arg_at(cmd, 1)
+    extra := arg_at(cmd, fi + 1)
+    return cli_extra_arg_diag(a, one_verb, extra)
   }
   if mode == 4 {
     ## scaffold a new package directory — takes a NAME, not a file list; no compilation.
@@ -6043,7 +6064,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     mut scanning_test_opts := true
     while scanning_test_opts and fi < n {
       ta := arg_at(cmd, fi)
-      if ta == "-k" { test_keep_going = true; fi = fi + 1 }
+      ## `-k` (keep going) asks for what every run does: each test runs whatever the others did (Tooling §4.1).
+      if ta == "-k" { fi = fi + 1 }
       else if ta == "-j" {
         if fi + 1 >= n { return test_jobs_diag(a, "missing job count") }
         tv := parse_uint_arg(arg_at(cmd, fi + 1))
@@ -6088,21 +6110,32 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   if mode == 2 or mode == 3 or mode == 5 or mode == 6 or mode == 12 {
     if fi > path_n { return no_input_diag(a, arg_at(cmd, 1)) }
   }
-  ## TOOL-5: `alatyr test <paths...> [substring]` treats a final non-source argument as a test
-  ## description filter. The filter is forwarded as raw pointer/length facts at the cli→driver
-  ## boundary, avoiding aggregate-string copyback loss in the lean lower.
+  ## Tooling §4.1: `alatyr test [<substring>]`. The one operand that is not a `.al` path is the description
+  ## filter, wherever it stands; it is dropped from the argument list, so no walker below reads it as a
+  ## source file, and an option's value is not mistaken for it. A second such operand is a diagnostic. The
+  ## filter is forwarded as raw pointer/length facts at the cli→driver boundary.
   mut test_filter_p := 0
   mut test_filter_n := 0
-  if mode == 5 and n - fi >= 2 {
-    last := arg_at(cmd, n - 1)
-    if ends_with(last, ".al") == false {
-      test_filter_p = unchecked bitcast(usize, last.ptr)
-      test_filter_n = last.len
-      path_n = n - 1
+  if mode == 5 {
+    mut ti := fi
+    while ti < n {
+      tx := arg_at(cmd, ti)
+      w := cli_option_span(tx)
+      if w != 0 { ti = cli_option_next(ti, w, n) }
+      else if ends_with(tx, ".al") or (tx.len > 0 and bytes(tx)[0] == 45) { ti += 1 }
+      else {
+        if test_filter_n != 0 { return cli_unknown_arg_diag(a, tx) }
+        ## unchecked-ok: the argument's address, published to the driver as a scalar.
+        test_filter_p = unchecked bitcast(usize, tx.ptr)
+        test_filter_n = tx.len
+        cmd = cli_drop_arg(a, cmd, ti)
+        n = n - 1
+      }
     }
+    path_n = n
   }
   ## Only `run` has a program-argv tail; keep profile parsing on the original argument bound for
-  ## other commands (including `test`'s final description filter).
+  ## other commands.
   mut profile_n := n
   if mode == 2 { profile_n = path_n }
   mut pkg_arg := ""
@@ -6167,6 +6200,12 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
       is_pkg = true
     }
   }
+  ## Tooling §4 / TOOL-3: a bare file list synthesizes a package with ONE target, unnamed, for the host. No
+  ## name can select it, so a named `--target` is a Config diagnostic; `all` is that one target.
+  if not is_pkg and CLI_TARGET_SELECT_COUNT != 0 and not CLI_TARGET_SELECT_ALL {
+    named := str_at(CLI_TARGET_SELECT_P, CLI_TARGET_SELECT_N)
+    return cli_bare_target_diag(a, named)
+  }
   if CLI_BUILD_PLAN and not is_pkg { return cli_config_diag(a, "--plan requires a package manifest") }
   selected_profile = cli_profile(a, cmd, profile_n, pkg_arg)
   mut lim_ceiling := ""
@@ -6219,9 +6258,6 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     }
     if MANIFEST_CONFIG_BAD { return 1 }
     if manifest_source_empty_reject(a, pkg_arg) != 0 { return 1 }
-  }
-  if mode == 12 and not is_pkg and CLI_TARGET_SELECT_COUNT != 0 {
-    return cli_config_diag(a, "--target requires a package manifest")
   }
   if mode == 12 and not is_pkg {
     pbrc := plan_bare_inputs_reject(a, cmd, fi, path_n)
@@ -6440,9 +6476,9 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     mut cross_filter_p := test_filter_p
     mut cross_filter_n := test_filter_n
     kcf0 := driver::set_cross_test_filter(cross_filter_p, cross_filter_n)
-    kto := driver::set_test_options(test_jobs, test_keep_going)
+    kto := driver::set_test_jobs(test_jobs)
     mut cross_test := false
-    mut tsb := driver::compile_files_test_with_options(paths, a, test_keep_going, lim_ceiling)
+    mut tsb := driver::compile_files_test_with_options(paths, a, lim_ceiling)
     ## The x86 test runner selects from the shared IR too since the slice-9 flip (#980), so a function
     ## the verifier refused is the same located internal error as on the build surface below.
     if lower::x86_ir_select_on() and ir::verify_failures() != 0 { return 70 }
@@ -6451,12 +6487,11 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
       ## emitters, not a second semantic implementation; reject before assembling anything.
       crc := driver::check_files(paths, a, lim_ceiling)
       if crc != 0 { return crc }
-      tsb = driver::compile_files_cross_test(paths, a, target_backend, test_keep_going, lim_ceiling)
+      tsb = driver::compile_files_cross_test(paths, a, target_backend, lim_ceiling)
       cross_test = true
     }
     tgas := str_at(unchecked bitcast(usize, tsb.data), tsb.len)
-    mut has_tests := test_gas_has_desc(tgas)
-    if cross_test { has_tests = cross_test_gas_has_desc(tgas) }
+    has_tests := test_gas_has_desc(tgas)
     mut test_out := ""
     mut keep_test_artifact := false
     if is_pkg {

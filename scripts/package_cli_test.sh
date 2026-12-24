@@ -74,7 +74,7 @@ run_help_version() {
   # cheap pre-build stage instead of going red here with a diagnostic that never names a version.
   # The revision is a TARGET, not conformance (compiler#1000; spec 9438d00, Overview §6 and TOOL-21):
   # the line says so and names where the known deviations are published (#1126 S3).
-  printf 'alatyr 0.8.23, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
+  printf 'alatyr 0.8.24, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
   version_ok=1
   for arg in --version -V version; do
     (cd "$tmp" && "$CC" "$arg") >"$out" 2>"$err"
@@ -200,6 +200,246 @@ run_zero_tests() {
     fail=1
   fi
   rm -f "$out" "$err" "$want"
+  rm -rf "$tmp"
+}
+
+# Tooling §4.1 — the REPORT (#1145). Every test runs whatever the others did; a failure's line carries its
+# detail (the `Err` message, a trapping test's standard error); a summary counts both outcomes; the exit
+# status is the number of failures. The whole report is compared, so a detail on the wrong line, a missing
+# newline or a test that did not run cannot pass. `-k` and `-j` must not change a byte of it.
+write_report_tests() { # file
+  cat >"$1" <<'EOF'
+@test("first passes") fn() {
+  if 1 + 1 != 2 { panic("math") }
+}
+@test("second fails softly") fn() -> Result(usize, str) {
+  Result(usize, str).Err("soft failure message")
+}
+@test("third traps") fn() {
+  panic("hard failure message")
+}
+@test("fourth passes") fn() {
+  if 2 + 2 != 4 { panic("math") }
+}
+@test("fifth has an empty message") fn() -> Result(usize, str) {
+  Result(usize, str).Err("")
+}
+@test("sixth ends its message with a newline") fn() -> Result(usize, str) {
+  Result(usize, str).Err("two\nlines\n")
+}
+@test("seventh passes and writes to stderr") fn() -> Result(usize, str) {
+  std::io::eprint("a passing test's note\n")
+  Result(usize, str).Ok(0)
+}
+EOF
+}
+
+run_test_report() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/p/src"
+  printf 'app := Package(version = "0.1.0")\n' >"$tmp/p/package.al"
+  write_report_tests "$tmp/p/src/main.al"
+  cat >"$tmp/want" <<'EOF'
+test first passes: ok
+test second fails softly: FAIL (soft): soft failure message
+test third traps: FAIL (trap): hard failure message
+test fourth passes: ok
+test fifth has an empty message: FAIL (soft)
+test sixth ends its message with a newline: FAIL (soft): two
+lines
+test seventh passes and writes to stderr: ok
+alatyr test: 3 passed, 4 failed
+EOF
+  printf "a passing test's note\n" >"$tmp/want.err"
+  for opts in "" "-k" "-j4" "-j 2 -k"; do
+    (cd "$tmp/p" && "$CC" test $opts) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 4 ] && cmp -s "$tmp/out" "$tmp/want" && cmp -s "$tmp/err" "$tmp/want.err"; then
+      echo "ok   test_report: [test $opts] runs all seven, with each failure's detail and the summary"
+    else
+      echo "FAIL test_report: [test $opts] rc=$rc want 4, stderr=$(cat "$tmp/err"), report:"; diff "$tmp/want" "$tmp/out"; fail=1
+    fi
+  done
+  # Controls: an all-passing run says so and exits 0, through an appending file too; and 256 failures —
+  # a multiple of the exit status's range — still exit nonzero.
+  (cd "$tmp/p" && "$CC" test passes) >>"$tmp/pass.out" 2>/dev/null; rc=$?
+  if [ "$rc" = 0 ] && [ "$(tail -1 "$tmp/pass.out")" = "alatyr test: 3 passed, 0 failed" ]; then
+    echo "ok   test_report: a passing run ends in its summary and exits 0"
+  else
+    echo "FAIL test_report: passing run rc=$rc output=$(cat "$tmp/pass.out")"; fail=1
+  fi
+  i=0
+  while [ "$i" -lt 256 ]; do
+    printf '@test("t%s") fn() -> Result(usize, str) { Result(usize, str).Err("e%s") }\n' "$i" "$i"; i=$((i + 1))
+  done >"$tmp/p/src/main.al"
+  (cd "$tmp/p" && "$CC" test -j8) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 255 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 0 passed, 256 failed" ] \
+    && grep -qxF 'test t255: FAIL (soft): e255' "$tmp/out" && [ "$(grep -c '^test ' "$tmp/out")" = 256 ]; then
+    echo "ok   test_report: 256 failures exit 255, not 0"
+  else
+    echo "FAIL test_report: 256 failures rc=$rc want 255: $(tail -2 "$tmp/out")"; fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# The same runner on the two cross targets: every test runs, the summary counts, the status counts.
+# Their backends do not lower a `panic` message or a `str` payload, so only what the test itself wrote is
+# due as detail; QEMU's own line about a trapped child is not compared.
+run_cross_test_report() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/src"
+  cat >"$tmp/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0",
+  targets = [
+    Target(name = "a64", arch = Arch.aarch64, os = Os.linux, env = Env.gnu, container = Container.elf),
+    Target(name = "rv", arch = Arch.riscv64, os = Os.linux, env = Env.gnu, container = Container.elf),
+  ]
+)
+EOF
+  cat >"$tmp/src/main.al" <<'EOF'
+@test("one passes") fn() {
+  if 1 + 1 != 2 { panic("math") }
+}
+@test("two traps") fn() {
+  panic("stop")
+}
+@test("three passes") fn() -> Result(usize, str) {
+  return Result.Ok(0)
+}
+EOF
+  for t in a64 rv; do
+    (cd "$tmp" && "$CC" test --target "$t" package.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 1 ] && [ "$(sed -n 1p "$tmp/out")" = "test one passes: ok" ] \
+      && grep -q '^test two traps: FAIL (trap)' "$tmp/out" && grep -qx 'test three passes: ok' "$tmp/out" \
+      && [ "$(tail -1 "$tmp/out")" = "alatyr test: 2 passed, 1 failed" ]; then
+      echo "ok   cross_test_report($t): a trap does not stop the later test; summary and status count it"
+    else
+      echo "FAIL cross_test_report($t): rc=$rc want 1, output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  rm -rf "$tmp"
+}
+
+# Tooling §4.1 — `alatyr test [<substring>]` (#1144): the filter is the one operand that is not a `.al`
+# path. It needs no manifest path before it, and an option's value is not a filter.
+run_test_operands() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/src"
+  printf 'app := Package(version = "0.1.0", targets = [Target(name = "host")])\n' >"$tmp/package.al"
+  write_report_tests "$tmp/src/main.al"
+  printf 'test fourth passes: ok\nalatyr test: 1 passed, 0 failed\n' >"$tmp/want"
+  for args in "fourth" "package.al fourth" "fourth package.al" "--target host fourth" "--release fourth" \
+    "-j2 -k fourth" "--manifest package.al fourth" "our"; do
+    (cd "$tmp" && "$CC" test $args) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 0 ] && cmp -s "$tmp/out" "$tmp/want" && [ ! -s "$tmp/err" ]; then
+      echo "ok   test_operands: [test $args] runs the one matching test"
+    else
+      echo "FAIL test_operands: [test $args] rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  # An option's value that is not a `.al` path is not the filter: all seven run, four of them failing.
+  (cd "$tmp" && "$CC" test --target host) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 4 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 3 passed, 4 failed" ]; then
+    echo "ok   test_operands: [test --target host] selects the target, not a filter"
+  else
+    echo "FAIL test_operands: [test --target host] rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  # Nothing matches: the zero-test report. Two filters: a diagnostic naming the second.
+  (cd "$tmp" && "$CC" test nomatch) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 0 ] && [ "$(cat "$tmp/out")" = "alatyr test: 0 tests" ] && [ ! -s "$tmp/err" ]; then
+    echo "ok   test_operands: a filter that matches nothing reports 0 tests"
+  else
+    echo "FAIL test_operands: no match rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  (cd "$tmp" && "$CC" test fourth third) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 40 ] && [ ! -s "$tmp/out" ] && grep -qF 'config: unrecognised command or flag `third`' "$tmp/err"; then
+    echo "ok   test_operands: a second filter is a Config diagnostic naming it"
+  else
+    echo "FAIL test_operands: two filters rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# #572 — a bare file LIST collects the tests of every listed file, root and sibling. The failing test is
+# the load-bearing row: a collector that finds nothing cannot report a failure.
+run_bare_list_tests() {
+  tmp=$(mktemp -d)
+  cat >"$tmp/a.al" <<'EOF'
+@test("a passes") fn() { }
+main := fn() -> u64 { return 0 }
+EOF
+  cat >"$tmp/b.al" <<'EOF'
+@test("b fails") fn() -> Result(usize, str) { Result(usize, str).Err("from b") }
+@test("b passes") fn() { }
+EOF
+  for order in "a.al b.al" "b.al a.al"; do
+    (cd "$tmp" && "$CC" test $order) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 1 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 2 passed, 1 failed" ] \
+      && grep -qx 'test a passes: ok' "$tmp/out" && grep -qx 'test b passes: ok' "$tmp/out" \
+      && grep -qx 'test b fails: FAIL (soft): from b' "$tmp/out"; then
+      echo "ok   bare_list_tests: [test $order] runs the three tests of both files"
+    else
+      echo "FAIL bare_list_tests: [test $order] rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  (cd "$tmp" && "$CC" test a.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 0 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 1 passed, 0 failed" ]; then
+    echo "ok   bare_list_tests: one file runs its one test"
+  else
+    echo "FAIL bare_list_tests: one file rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# Tooling §4 / TOOL-3 — a bare file list has one target, unnamed, for the host (#571). A named `--target`
+# selects nothing there and is refused before anything is written; it was dropped, and the x86_64 artifact
+# reported as success. The controls read the artifact's own machine field (ELF `e_machine`, 62 = x86-64).
+elf_machine() { od -An -tu2 -j18 -N2 "$1" 2>/dev/null | tr -d ' '; }
+run_bare_list_target() {
+  tmp=$(mktemp -d)
+  printf 'main := fn() -> u64 { return b::answer() }\n' >"$tmp/a.al"
+  printf 'pub answer := fn() -> u64 { return 42 }\n' >"$tmp/b.al"
+  printf 'main := fn() -> u64 { return 42 }\n' >"$tmp/one.al"
+  tried=0; refused=0
+  for files in "a.al b.al" "one.al"; do
+    for name in aarch64 riscv64 wasm x86_64 nonesuch; do
+      for form in "build --target $name $files" "build $files --target $name" "run --target $name $files" \
+        "check --target $name $files" "test --target $name $files" "plan --target $name $files" \
+        "-o out.bin --target $name $files"; do
+        (cd "$tmp" && "$CC" $form) >"$tmp/out" 2>"$tmp/err"; rc=$?
+        tried=$((tried + 1))
+        if [ "$rc" = 40 ] && [ ! -s "$tmp/out" ] && [ ! -e "$tmp/target" ] && [ ! -e "$tmp/out.bin" ] \
+          && grep -qF "alatyr: config: --target \`$name\` names no target" "$tmp/err"; then
+          refused=$((refused + 1))
+        else
+          echo "FAIL bare_list_target: [$form] rc=$rc want 40, output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+          rm -rf "$tmp/target" "$tmp/out.bin"
+        fi
+      done
+    done
+  done
+  [ "$tried" = 70 ] && [ "$refused" = 70 ] && echo "ok   bare_list_target: a named --target is refused in all 70 invocations, nothing written"
+  for opts in "" "--target all"; do
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" build $opts a.al b.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    "$tmp/target/debug/a" >/dev/null 2>&1; got=$?
+    if [ "$rc" = 0 ] && [ "$got" = 42 ] && [ "$(elf_machine "$tmp/target/debug/a")" = 62 ]; then
+      echo "ok   bare_list_target: [build $opts a.al b.al] is the one host target"
+    else
+      echo "FAIL bare_list_target: [build $opts a.al b.al] rc=$rc exit=$got machine=$(elf_machine "$tmp/target/debug/a") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  # The single-file verbs read one file; a second argument was ignored just as silently.
+  for verb in wat aarch64 riscv64 fmt; do
+    (cd "$tmp" && "$CC" "$verb" one.al a.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    (cd "$tmp" && "$CC" "$verb" one.al) >"$tmp/out1" 2>/dev/null; rc1=$?
+    if [ "$rc" = 40 ] && [ ! -s "$tmp/out" ] && [ "$rc1" = 0 ] && [ -s "$tmp/out1" ] \
+      && grep -qF "config: \`$verb\` takes one source file, not also \`a.al\`" "$tmp/err"; then
+      echo "ok   bare_list_target: [$verb one.al a.al] names the argument it would have ignored"
+    else
+      echo "FAIL bare_list_target: [$verb one.al a.al] rc=$rc, one file rc=$rc1, stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
   rm -rf "$tmp"
 }
 
@@ -3208,6 +3448,11 @@ run_missing_entry_package_controls
 run_tool12_entry_resolution
 run_check_build_parity
 run_build_out_path
+run_test_report
+run_cross_test_report
+run_test_operands
+run_bare_list_tests
+run_bare_list_target
 run_test_entry_file tool7_entry_start "program with its own entry"
 run_test_entry_file tool7_entry_main_reached "a test reaches main"
 run_manifestless_cleanup
@@ -3442,10 +3687,23 @@ run_pkg_check_build_located issue1746_bare_call_foreign_module_reject 4 main "ty
 # Issue #1657 control, Modules §4.1 — a type projected, or named through a `pub T := a::T` alias, is one
 # argument of a generic instance, beside an unrelated `other::T`: the one error is the real one after it.
 run_pkg_check_build_located issue1657_after_reexported_argument_reject 4 main "type mismatch"
+# #1700 (Functions §2.3, Types §4.1): the struct of a field place is found by its declaration. Two modules
+# declare `S` with other field types; a lookup by name judged the control by the other one's field.
+run_pkg_exit issue1700_same_named_struct issue1700-same-named-struct 42
+run_pkg_check_build_located issue1700_same_named_struct_reject 7 main "type mismatch"
 # #1915 review / #1920 — a bare call through `f := other::h`, a binding that renames a GENERIC function
 # and shadows the ancestor's own `f`, is refused at the call by `check` and `build` alike. #1915's head
 # cbc4e1a5 accepted it in `check` and the build failed at the linker (undefined `other__h`, rc 14).
 run_pkg_check_build_located issue1915_renamed_generic_alias_reject 2 geo__child "a call through \`f\`, an alias that renames a generic function (\`f := M::g\`, Modules §4.1), is not supported yet, #1920 — call the generic function by its own name or path"
+# Issue #1922 / Modules §5, Declarations §6.2 — a listed projection binds each name in its own module, so a
+# declaration, or another projection, of one of them there is a second binding. The parent accepted both
+# reject packages. The control's two `twice` differ in signature, an overload set.
+run_pkg_check_build_located issue1922_decl_beside_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1922_projection_beside_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1922_decl_beside_alias_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1777_alias_then_projection_reject 2 main "duplicate name"
+run_pkg_check_build_located issue1777_projection_then_alias_reject 2 main "duplicate name"
+run_pkg_exit issue1922_projection_overload issue1922-projection-overload 42
 
 run_tool15_manifest_handle
 
