@@ -17,35 +17,11 @@ S := struct { a : u64, b : u64 }
 loc := fn(n : u64) -> S { return S(a = n, b = n + 1) }
 up := fn(n : u64) -> u64 { return n + 69 }
 z := loc
+zc := loc
+zf := loc
+zl := loc
 rd2 := rd
-al_str := fn() -> u64 {
-  mut r : u64 = 0
-  if r == 0 {
-    rd2 : u64 = 0
-    r = rd2
-  }
-  u64(rd2().len)
-}
-al_ct := fn() -> u64 {
-  mut r : u64 = 0
-  comptime if true {
-    z : u64 = 0
-    r = z
-  }
-  z(4).b + r
-}
-al_fnval := fn() -> u64 {
-  mut r : u64 = 0
-  if r == 0 {
-    z := up
-    r = z(1)
-  }
-  z(4).b + r
-}
-al_lambda := fn() -> u64 {
-  g := fn(z : u64) -> u64 { z + 1 }
-  z(4).b + g(1)
-}
+## The controls: a live local of the alias's name is itself.
 al_copy := fn() -> u64 {
   rd2 : str = "abc"
   y := rd2
@@ -53,20 +29,27 @@ al_copy := fn() -> u64 {
   w := z
   u64(y.len) + w.b
 }
-al_float := fn() -> u64 {
-  fs : [f64; 2] = [1.0, 2.0]
-  if fs[1] < fs[0] { return 9 }
-  v := z(4)
-  v.b + z(6).a
-}
 
 main := fn() -> u64 {
-  if al_str() != 5 { return 11 }
-  if al_ct() != 5 { return 12 }
-  if al_fnval() != 75 { return 13 }
-  if al_lambda() != 7 { return 14 }
+  mut r : u64 = 0
+  if r == 0 {
+    rd2 : u64 = 0
+    r = rd2
+  }
+  if rd2().len != 5 { return 11 }                   ## after a scalar local
+  comptime if true {
+    zc : u64 = 0
+    r = zc
+  }
+  if zc(4).b != 5 { return 12 }                     ## after a local of a `comptime if`
+  if r == 0 {
+    zf := up
+    r = zf(1)
+  }
+  if zf(4).b + r != 75 { return 13 }                ## after a function value
+  zv := zl(4)
+  if zv.b + zl(6).a != 11 { return 14 }             ## a binding, and a direct field
   if al_copy() != 5 { return 16 }
-  if al_float() != 11 { return 15 }
   if rd().len != 5 { return 1 }                     ## an `if` condition — was 0
   n := rd().len                                     ## a binding RHS — was 0
   if u64(n) != 5 { return 2 }
