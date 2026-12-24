@@ -14833,6 +14833,23 @@ run_a64 issue2088_store_global_order 32
 run_rv64 issue2088_store_global_order 32
 run_wat issue2088_store_global_order 32
 
+## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
+## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
+## ended the name means the module function again.
+check_build_located issue2027_block_callee_neg 8 "type mismatch"
+check_build_located issue2027_for_callee_neg 6 "type mismatch"
+check_build_located issue2027_expr_body_callee_neg 4 "type mismatch"
+check_build_located issue2027_f64_callee_neg 6 "type mismatch"
+check_build_located issue2027_loop_value_callee_neg 7 "type mismatch"
+check_build_located issue2027_loop_value_nested_callee_neg 7 "type mismatch"
+check_build_located issue2027_lambda_param_callee_neg 6 "type mismatch"
+check_build_located issue2027_comptime_if_callee_neg 7 "type mismatch"
+check_build_located issue2027_comptime_for_callee_neg 8 "type mismatch"
+run issue2027_closed_block_ok 42
+run_a64 issue2027_closed_block_ok 42
+run_rv64 issue2027_closed_block_ok 42
+run_wat issue2027_closed_block_ok 42
+
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.
 # ==================================================================================================
