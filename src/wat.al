@@ -3557,6 +3557,16 @@ wat_loop_push := fn(brk : i64, cont : i64, value : bool, scalar : bool, db : usi
 }
 wat_loop_pop := fn() { if WAT_LOOP_SP > 0 { WAT_LOOP_SP = WAT_LOOP_SP - 1 } }
 
+## Is `e` a call to a function that returns an enum?
+wat_enum_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  match deref(e) {
+    Expr::Call(cs, cl, _n, ah) => { callee_ret_enum(decls, src, cs, cl, ah, a, false).n != 0 }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
 ## A named value-break is in scope only when every intervening emitted loop is statement-only. A nested
 ## value loop has its own result block and remains an explicit residual even when the outer target is scalar.
 wat_loop_value_between := fn(target : usize) -> bool {
@@ -7783,6 +7793,8 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
             }
             else if unchecked bitcast(usize, bv) != 0 {
               if not WAT_BRK_VALUE { push_str(sb, "    (unreachable) (; break value outside WAT loop expression ;)\n") }
+              ## an enum's block address is not its value to a consumer that compares it (#2245)
+              else if wat_enum_call(bv, decls, src, a) { push_str(sb, "    (unreachable) (; break value is an enum call ;)\n") }
               else {
                 push_str(sb, "    ")
                 emit_wat_expr(bv, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)

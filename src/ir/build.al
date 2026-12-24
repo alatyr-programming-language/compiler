@@ -148,9 +148,11 @@ CallOut := enum { CoValue(VRegId), CoVoid, CoRefused, CoAgg(FrameId) }
 ## already transferred control (a `ret`/`br`/`trap`): a statement after one is unreachable and is
 ## dropped, because V7 refuses anything after a terminator. A refusal records the first construct that
 ## could not be built, why, and its span; every builder returns early once `failed` is set.
-## The loop stack is four parallel buffers: each loop's exit label, its continue label, whether it
-## carries a value (`lhasres`, 0/1) with that value's vreg (`lres`, read only when `lhasres` is 1), and
-## whether a `break` reached it (`lbroken`, 0/1: a loop no `break` leaves never falls through).
+## The loop stack is parallel buffers: each loop's exit label, its continue label, what its `break`s
+## deliver (`lkind`, an `IB_LRES_*` code: nothing, a scalar in the vreg `lres`, or an aggregate or a view
+## in the frame object `lres`, its declaration in `lsd` and its type name span in `lts`/`ltn`; `ib_loop_push`
+## writes them and `ib_loop_res` alone reads them back into `IbLoopRes`), and whether a `break` reached it
+## (`lbroken`, 0/1: a loop no `break` leaves never falls through).
 ## The binding table is parallel buffers too: each binding's name and what it is bound to, told apart
 ## by three small codes, 0 meaning "not this" — a scalar in a vreg (`bvregs`, with the type span it
 ## was declared with in `bts`/`btn`, 0/0 when it has none), a struct local (`bagg` 1: its frame object
@@ -171,7 +173,8 @@ IbB := struct {
   bnames : ptr(mut WBuf), blens : ptr(mut WBuf), bvregs : ptr(mut WBuf),
   bagg : ptr(mut WBuf), bmem : ptr(mut WBuf), barr : ptr(mut WBuf), bsd : ptr(mut WBuf), bts : ptr(mut WBuf), btn : ptr(mut WBuf),
   taken : ptr(mut WBuf), ptaken : ptr(mut WBuf),
-  lexit : ptr(mut WBuf), lcont : ptr(mut WBuf), lres : ptr(mut WBuf), lhasres : ptr(mut WBuf), lbroken : ptr(mut WBuf),
+  lexit : ptr(mut WBuf), lcont : ptr(mut WBuf), lbroken : ptr(mut WBuf),
+  lkind : ptr(mut WBuf), lres : ptr(mut WBuf), lsd : ptr(mut WBuf), lts : ptr(mut WBuf), ltn : ptr(mut WBuf),
   unch : bool, term : bool,
   failed : bool, fail_c : Construct, fail_w : NyWhy, fail_s : u64,
   span0 : u64,
@@ -624,15 +627,36 @@ ib_scope_drop := fn(bp : ptr(mut IbB), mark : usize) {
 
 ## ── the loop stack ──
 
-ib_loop_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, exit : LabelId, cont : LabelId, res : Option(VRegId)) {
+## What the `break`s of a loop deliver (Control Flow §7.2): nothing (a statement loop), a scalar into a
+## vreg, or — written whole by each `break` before it leaves — an aggregate into a frame object (its
+## declaration and type name span, as `BdAgg`), or a view's `{ptr, len}` pair into one (its element's
+## name span, as `BdView`; `LrStr` a `str`).
+IbLoopRes := enum { LrNone, LrVal(VRegId), LrAgg(FrameId, usize, usize, usize), LrView(FrameId, usize, usize), LrStr(FrameId) }
+IB_LRES_NONE : usize = 0
+IB_LRES_VAL : usize = 1
+IB_LRES_AGG : usize = 2
+IB_LRES_VIEW : usize = 3
+IB_LRES_STR : usize = 4
+ib_loop_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, exit : LabelId, cont : LabelId, res : IbLoopRes) {
   bv : IbB = deref(bp)
   k1 := wb_push(bv.lexit, a, usize(exit))
   k2 := wb_push(bv.lcont, a, usize(cont))
   k3 := wb_push(bv.lbroken, a, 0)
   match res {
-    Some(r) => { k4 := wb_push(bv.lres, a, usize(r)); k5 := wb_push(bv.lhasres, a, 1) }
-    None => { k6 := wb_push(bv.lres, a, 0); k7 := wb_push(bv.lhasres, a, 0) }
+    LrNone => { ib_loop_push_res(bp, a, IB_LRES_NONE, 0, 0, 0, 0) }
+    LrVal(r) => { ib_loop_push_res(bp, a, IB_LRES_VAL, usize(r), 0, 0, 0) }
+    LrAgg(fr, sd, ts, tn) => { ib_loop_push_res(bp, a, IB_LRES_AGG, usize(fr), sd, ts, tn) }
+    LrView(vf, es, en) => { ib_loop_push_res(bp, a, IB_LRES_VIEW, usize(vf), 0, es, en) }
+    LrStr(sf) => { ib_loop_push_res(bp, a, IB_LRES_STR, usize(sf), 0, 0, 0) }
   }
+}
+ib_loop_push_res := fn(bp : ptr(mut IbB), in out a : rt::Arena, kind : usize, r : usize, sd : usize, ts : usize, tn : usize) {
+  bv : IbB = deref(bp)
+  k1 := wb_push(bv.lkind, a, kind)
+  k2 := wb_push(bv.lres, a, r)
+  k3 := wb_push(bv.lsd, a, sd)
+  k4 := wb_push(bv.lts, a, ts)
+  k5 := wb_push(bv.ltn, a, tn)
 }
 ## Pop the innermost loop; answers whether a `break` left it.
 ib_loop_pop := fn(bp : ptr(mut IbB)) -> bool {
@@ -641,8 +665,11 @@ ib_loop_pop := fn(bp : ptr(mut IbB)) -> bool {
   broken := wb_get(bv.lbroken, n) == 1
   ib_wb_cut(bv.lexit, n)
   ib_wb_cut(bv.lcont, n)
+  ib_wb_cut(bv.lkind, n)
   ib_wb_cut(bv.lres, n)
-  ib_wb_cut(bv.lhasres, n)
+  ib_wb_cut(bv.lsd, n)
+  ib_wb_cut(bv.lts, n)
+  ib_wb_cut(bv.ltn, n)
   ib_wb_cut(bv.lbroken, n)
   broken
 }
@@ -653,11 +680,16 @@ ib_loop_at := fn(bp : ptr(mut IbB), depth : usize) -> Option(u64) {
   if depth >= n { return Option(u64).None }
   Option(u64).Some(u64(n - 1 - depth))
 }
-## The value vreg of loop `ix`, when it is a value loop.
-ib_loop_res := fn(bp : ptr(mut IbB), ix : usize) -> Option(VRegId) {
+## What the `break`s of loop `ix` deliver.
+ib_loop_res := fn(bp : ptr(mut IbB), ix : usize) -> IbLoopRes {
   bv : IbB = deref(bp)
-  if wb_get(bv.lhasres, ix) != 1 { return Option(VRegId).None }
-  Option(VRegId).Some(VRegId(wb_get(bv.lres, ix)))
+  k := wb_get(bv.lkind, ix)
+  r := wb_get(bv.lres, ix)
+  if k == IB_LRES_VAL { return IbLoopRes.LrVal(VRegId(r)) }
+  if k == IB_LRES_AGG { return IbLoopRes.LrAgg(FrameId(r), wb_get(bv.lsd, ix), wb_get(bv.lts, ix), wb_get(bv.ltn, ix)) }
+  if k == IB_LRES_VIEW { return IbLoopRes.LrView(FrameId(r), wb_get(bv.lts, ix), wb_get(bv.ltn, ix)) }
+  if k == IB_LRES_STR { return IbLoopRes.LrStr(FrameId(r)) }
+  IbLoopRes.LrNone
 }
 ib_loop_exit := fn(bp : ptr(mut IbB), ix : usize) -> LabelId { bv : IbB = deref(bp); LabelId(wb_get(bv.lexit, ix)) }
 ib_loop_cont := fn(bp : ptr(mut IbB), ix : usize) -> LabelId { bv : IbB = deref(bp); LabelId(wb_get(bv.lcont, ix)) }
@@ -1480,9 +1512,38 @@ ib_bx_if_branch := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), k 
 ib_bx_value_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), body : Option(ptr(mut Stmt))) -> Option(VRegId) {
   k := ib_ty(bp, e)?
   res := ib_fresh(bp, a, k)
-  ib_bs_loop(bp, a, body, Option(VRegId).Some(res))
+  ib_bs_loop(bp, a, body, IbLoopRes.LrVal(res))
   if ib_b_failed(bp) { return Option(VRegId).None }
   Option(VRegId).Some(res)
+}
+
+## #2245 — a value loop of an aggregate type `st` (Control Flow §7.2: the loop's value is the `break`'s, of
+## whatever type): each `break v` leaves `v` whole in one result object, which is the loop's value.
+ib_agg_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, body : Option(ptr(mut Stmt)), st : IbSt) -> FrameId {
+  fr := ib_new_obj(bp, a, st)
+  ib_bs_loop(bp, a, body, IbLoopRes.LrAgg(fr, st.di, st.s, st.n))
+  fr
+}
+## The aggregate type of the value loop `e`: the one sema recorded for its `break` values. Asking emits
+## nothing.
+ib_loop_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbSt) {
+  sp : TySpell = sty_spell_get_cur(e)
+  if not spell_is_text(sp) { return Option(IbSt).None }
+  ib_agg_named(bp, a, sp.s, sp.n)
+}
+## The element layout of the value loop `e` when its value is a view, by sema's record of its `break`
+## values; `None` for any other loop. Asking emits nothing.
+ib_loop_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbVEl) {
+  sp : TySpell = sty_spell_get_cur(e)
+  if spell_bytes_view(sp) { return Option(IbVEl).Some(ib_str_el()) }
+  if not spell_is_text(sp) { return Option(IbVEl).None }
+  ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, sp.s, sp.n)
+}
+## A value loop of a view type: each `break v` leaves `v`'s `{ptr, len}` pair in one result object.
+ib_view_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, body : Option(ptr(mut Stmt)), el : IbVEl) -> FrameId {
+  fr := ib_new_obj(bp, a, ib_view_st())
+  if el.utf8 { ib_bs_loop(bp, a, body, IbLoopRes.LrStr(fr)) } else { ib_bs_loop(bp, a, body, IbLoopRes.LrView(fr, el.es, el.en)) }
+  fr
 }
 
 ## `bitcast(T, x)` — the **reinterpret** class of Types §4.2 and §4.4: "same-size bit reinterpretation", bits
@@ -3299,7 +3360,9 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
-      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+    ## #2245 — a value loop has its `break` values' type.
+    Expr::Loop(lb) => { return ib_loop_agg_type(bp, a, e) }
   }
   Option(IbSt).None
 }
@@ -3791,7 +3854,12 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
-      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+    Expr::Loop(lb) => {
+      lf := ib_agg_loop(bp, a, lb, st)
+      if ib_b_failed(bp) { return Option(IbObj).None }
+      return Option(IbObj).Some(IbObj(fr = lf, fresh = true))
+    }
   }
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallAggPos)
   Option(IbObj).None
@@ -7068,8 +7136,11 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
     Expr::Unchecked(inner) => { ib_is_view_expr(bp, a, inner) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => { false }
+      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { false }
+    Expr::Loop(lb) => {
+      lo : Option(IbVEl) = ib_loop_view_el(bp, a, e)
+      match lo { Some(l) => { true }; None => { false } }
+    }
   }
 }
 
@@ -7207,8 +7278,16 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => {}
+      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+    Expr::Loop(lb) => {
+      mut elo : Option(IbVEl) = want
+      match want { Some(w) => {}; None => { elo = ib_loop_view_el(bp, a, e) } }
+      match elo {
+        ## a `[u8]` with no spelled element (`ib_bytes_el`) is not carried
+        Some(lel) => { if lel.utf8 or lel.en != 0 { got = Option(IbVObj).Some(ib_vobj(ib_view_loop(bp, a, lb, lel), true, lel)) } }
+        None => {}
+      }
+    }
   }
   if ib_b_failed(bp) { return Option(IbVObj).None }
   match got {
@@ -9239,7 +9318,7 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
     Stmt::Return(rv, nx) => { ib_bs_return(bp, a, rv) }
     Stmt::If(c, th, el, nx) => { ib_bs_if(bp, a, c, th, el) }
     Stmt::While(c, b, nx) => { ib_bs_while(bp, a, c, b) }
-    Stmt::Loop(b, nx) => { ib_bs_loop(bp, a, b, Option(VRegId).None) }
+    Stmt::Loop(b, nx) => { ib_bs_loop(bp, a, b, IbLoopRes.LrNone) }
     Stmt::For(fns, fnl, lo, hi, b, nx) => { ib_bs_for(bp, a, h, fns, fnl, lo, hi, b) }
     Stmt::Break(bv, bd, nx) => { ib_bs_break(bp, a, h, bv, bd) }
     Stmt::Continue(cd, nx) => { ib_bs_continue(bp, a, h, cd) }
@@ -9443,7 +9522,7 @@ ib_bs_while_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, cv : VRegId, lx : 
   ib_plain(bp, a, Op.OpElse)
   ib_br(bp, a, lx)
   ib_plain(bp, a, Op.OpEnd)
-  ib_loop_push(bp, a, lx, lt, Option(VRegId).None)
+  ib_loop_push(bp, a, lx, lt, IbLoopRes.LrNone)
   ib_b_set_term(bp, false)
   ib_bs_block(bp, a, body)
   broken := ib_loop_pop(bp)
@@ -9453,9 +9532,9 @@ ib_bs_while_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, cv : VRegId, lx : 
   ib_b_set_term(bp, false)
 }
 
-## `loop { body }` = `block X { loop T { body; br T } }`; a value loop carries its result vreg. A loop no
+## `loop { body }` = `block X { loop T { body; br T } }`; a value loop carries its result's place. A loop no
 ## `break` leaves never falls through, so what follows it is unreachable.
-ib_bs_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, body : Option(ptr(mut Stmt)), res : Option(VRegId)) {
+ib_bs_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, body : Option(ptr(mut Stmt)), res : IbLoopRes) {
   f := ib_b_f(bp)
   lx := new_label(f)
   lt := new_label(f)
@@ -9557,7 +9636,7 @@ ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
     }
     None => { ib_bind(bp, a, ns, nl, iv) }
   }
-  ib_loop_push(bp, a, lx, lc, Option(VRegId).None)
+  ib_loop_push(bp, a, lx, lc, IbLoopRes.LrNone)
   ib_b_set_term(bp, false)
   ib_bs_block(bp, a, body)
   broken := ib_loop_pop(bp)
@@ -9581,17 +9660,81 @@ ib_bs_break := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), bv
     None => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
   }
 }
+## A `break`'s view value, copied whole into the loop's result object `fr`.
+ib_bs_break_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, el : IbVEl, bv : ptr(Expr)) {
+  wo : Option(IbVObj) = ib_view_value(bp, a, bv, Option(IbVEl).Some(el))
+  match wo { Some(w) => { ib_copy_obj(bp, a, fr, w.fr, 16) }; None => {} }
+}
 ## `break` to loop `ix`: a value loop owes a value, any other loop none.
 ib_bs_break_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), bv : ptr(Expr), ix : usize) {
-  res : Option(VRegId) = ib_loop_res(bp, ix)
+  res : IbLoopRes = ib_loop_res(bp, ix)
+  mut owes := true
+  match res { LrNone => { owes = false }; LrVal | LrAgg | LrView | LrStr => {} }
+  if owes != expr_present(bv) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  ## `break if c { x } else { y }` of a value kept in an object is `if c { break x } else { break y }`: a
+  ## scalar `if` has its own join, an object is filled on the branch that is taken.
   match res {
-    Some(rd) => { if expr_present(bv) { ib_assign_to(bp, a, rd, bv) } else { ib_refuse_stmt(bp, h, NyWhy.NwOutside) } }
-    None => { if expr_present(bv) { ib_refuse_stmt(bp, h, NyWhy.NwOutside) } }
+    LrAgg | LrView | LrStr => {
+      match deref(bv) {
+        Expr::If(c, th, el) => { ib_bs_break_if(bp, a, h, c, th, el, ix); return }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::Call | Expr::StructLit
+          | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+          | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+          | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+      }
+    }
+    LrNone | LrVal => {}
+  }
+  match res {
+    LrNone => {}
+    LrVal(rd) => { ib_assign_to(bp, a, rd, bv) }
+    ## The value is built in its own object first: it may read the result an earlier turn left.
+    LrAgg(fr, sd, ts, tn) => {
+      match deref(bv) {
+        Expr::Unchecked(inner) => {
+          ou := ib_b_unch(bp)
+          it := inst0(Op.OpUnch)
+          k := emit(ib_b_f(bp), a, it)
+          ib_b_set_unch(bp, true)
+          ib_bs_agg_assign(bp, a, h, fr, sd, ts, tn, inner)
+          ib_b_set_unch(bp, ou)
+          ib_plain(bp, a, Op.OpEnd)
+        }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+          | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+          | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+          | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {
+          ib_bs_agg_assign(bp, a, h, fr, sd, ts, tn, bv)
+        }
+      }
+    }
+    LrView(vf, es, en) => {
+      elo : Option(IbVEl) = ib_view_elem(bp, a, es, en)
+      match elo { Some(el) => { ib_bs_break_view(bp, a, vf, el, bv) }; None => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) } }
+    }
+    LrStr(sf) => { ib_bs_break_view(bp, a, sf, ib_str_el(), bv) }
   }
   if ib_b_failed(bp) { return }
   ib_loop_mark_broken(bp, a, ix)
   ib_br(bp, a, ib_loop_exit(bp, ix))
   ib_b_set_term(bp, true)
+}
+
+ib_bs_break_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), c : ptr(Expr), th : ptr(Expr), el : ptr(Expr), ix : usize) {
+  co : Option(VRegId) = ib_bool_operand(bp, a, c)
+  match co {
+    Some(cv) => {
+      ib_open_if(bp, a, cv)
+      ib_b_set_term(bp, false)
+      ib_bs_break_to(bp, a, h, th, ix)
+      ib_plain(bp, a, Op.OpElse)
+      ib_b_set_term(bp, false)
+      ib_bs_break_to(bp, a, h, el, ix)
+      ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, true)
+    }
+    None => {}
+  }
 }
 
 ## ── functions ──
@@ -9749,7 +9892,8 @@ ib_b_new := fn(f : ptr(mut IrFn), p : IrProg, src : ptr(u8), decls : ptr(rt::Vec
       bnames = wb_new(a, 16), blens = wb_new(a, 16), bvregs = wb_new(a, 16),
       bagg = wb_new(a, 16), bmem = wb_new(a, 16), barr = wb_new(a, 16), bsd = wb_new(a, 16), bts = wb_new(a, 16), btn = wb_new(a, 16),
       taken = wb_new(a, 8), ptaken = wb_new(a, 8),
-      lexit = wb_new(a, 8), lcont = wb_new(a, 8), lres = wb_new(a, 8), lhasres = wb_new(a, 8), lbroken = wb_new(a, 8),
+      lexit = wb_new(a, 8), lcont = wb_new(a, 8), lbroken = wb_new(a, 8),
+      lkind = wb_new(a, 8), lres = wb_new(a, 8), lsd = wb_new(a, 8), lts = wb_new(a, 8), ltn = wb_new(a, 8),
       unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
       fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di)
 }

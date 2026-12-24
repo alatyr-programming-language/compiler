@@ -1,7 +1,8 @@
-- **What a program uses only in a `break` value, in the body of a value loop, or in the place of a field
-  store is emitted** (#2193, #2049). A function, a generic instance or a literal used only there failed the
-  build at the linker with no location, and a call in a value loop's body lost its defaulted argument. On
-  x86_64 a `break` value that is not one word is refused with its source line, by its type whatever its
-  shape, until a value loop carries it whole (#2245). A local declared in a value loop's body has its own
-  frame slot; one in a loop inside a larger expression is refused (#2246). Most such programs failed at the
-  linker or answered a wrong value.
+- **A loop used as a value gives its `break` value whole, and its body is a scope of its own** (#2193, #2245,
+  #2246, #2049). A struct, an enum or a `str` leaves the loop complete, from a call, a local, an element, a
+  value `if`, or a labelled `break` out of a nested loop. A local declared in the loop's body has its own
+  storage and type, even when a local, a parameter or a constant outside has its name. A function, a generic
+  instance or a literal used only in a `break` value, in the loop's body, or in the place of a field store is
+  emitted. Before, most such programs failed at the linker, and some answered a wrong value. What the shared
+  IR does not build yet (a value `match` of structs, a `str` field, a slice, a struct beside an `f64` local)
+  is refused at its line on x86_64.

@@ -6998,56 +6998,37 @@ check_ir_store_global() {
   if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
 }
 
-## #2245 / #2246 — programs valid by Control Flow §7.2 and §6 that x86_64 cannot lower yet: a `break` value
-## that is not one word, and a local in the body of a value loop inside a larger expression. Each is refused at its source line
-## by the value's type, never by its shape: before #2193 most stopped at the linker with no location, and
-## what a `break` value names is emitted since, so an unrefused one would run to a wrong value. They are
-## written here, not in the corpus: a valid program is no `reject` fixture. Each stops refusing when its
-## issue is fixed; move it to a `run 42` fixture then.
+## #2245 — programs valid by Control Flow §7.2 that x86_64 does not lower yet: a `break` value of more than
+## one word that the shared IR does not build. Each is refused at its source line by the value's type, never
+## by its shape: an unrefused one runs to a wrong value. They are written here, not in the corpus: a valid
+## program is no `reject` fixture. Each stops refusing when it is lowered; move it to a `run` fixture then.
 check_loop_value_refused() {
-  local d="$T/loop_value_refused" n want line got bad=0 pre
+  local d="$T/loop_value_refused" n want='#2245, Control Flow §7.2' line got bad=0 pre
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL loop value refused: scratch"; fail=1; return; }
   pre='P := struct { a : u64, b : u64 }
-W := struct { a : u32, b : u32 }
 S := struct { n : u64, s : str }
 E := enum { A, B }
 mk := fn(x : u64) -> P { P(a = x, b = 2) }
-mw := fn(x : u32) -> W { W(a = x, b = 1) }
 ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }
-me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }
-idg := fn(T : type, v : T) -> T { v }'
+me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }'
   _lv() { printf '%s\n%s\n' "$pre" "$2" > "$d/$1.al"; }
-  _lv str_lit 'main := fn() -> u64 { s : str = loop { break "abcdef" } ; s.len }'
-  _lv str_if 'main := fn() -> u64 { k : u64 = 1 ; s : str = loop { break if k == 1 { "abcdef" } else { "de" } } ; s.len }'
-  _lv struct_call 'main := fn() -> u64 { p : P = loop { break mk(40) } ; p.a + p.b }'
   _lv struct_match 'main := fn() -> u64 { k : u64 = 1 ; p : P = loop { break match k { 1 => mk(40) _ => mk(1) } } ; p.a + p.b }'
-  _lv struct_unchecked 'main := fn() -> u64 { p : P = loop { break unchecked mk(40) } ; p.a + p.b }'
-  _lv struct_generic 'main := fn() -> u64 { p : P = loop { break idg(P, mk(40)) } ; p.a + p.b }'
-  _lv struct_u32s 'main := fn() -> u64 { w : W = loop { break mw(40) } ; u64(w.a) + u64(w.b) }'
   _lv str_field 'main := fn() -> u64 { s : str = loop { break ms(1).s } ; s.len }'
-  _lv enum_call 'main := fn() -> u64 { e : E = loop { break me(2) } ; if e == E.B { return 42 } ; 1 }'
-  _lv enum_return 'g := fn(x : u64) -> E { return loop { break me(x) } }
-main := fn() -> u64 { match g(2) { A => { 1 } B => { 42 } } }'
-  _lv struct_return 'g := fn(x : u64) -> P { return loop { break mk(x) } }
-main := fn() -> u64 { p := g(40) ; p.a + p.b }'
-  _lv str_return 'g := fn() -> str { return loop { break "abcdef" } }
-main := fn() -> u64 { g().len }'
   _lv local_str_field 'main := fn() -> u64 { s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; s.len }'
-  _lv local_elem 'main := fn() -> u64 { p : P = loop { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; break t[0] } ; p.a + p.b }'
-  _lv body_arg 'main := fn() -> u64 { idg(u64, loop { a : u64 = idg(u64, 2) ; break a }) }'
-  _lv body_operand 'main := fn() -> u64 { x : u64 = 1 + loop { s : str = "abcdef" ; break idg(u64, s.len) } ; x }'
-  for n in str_lit str_if struct_call struct_match struct_unchecked struct_generic struct_u32s str_field \
-           enum_call enum_return struct_return str_return local_str_field local_elem body_arg body_operand; do
-    want='#2245, Control Flow §7.2'; case "$n" in body_*) want='#2246, Control Flow §6' ;; esac
-    ## the refused construct stands on line 10, the first after the shared declarations; the refusal shows it
-    line="$(sed -n 10p "$d/$n.al")"
+  _lv enum_compared 'main := fn() -> u64 { e : E = loop { break me(2) } ; if e == E.B { return 42 } ; 1 }'
+  _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
+  _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
+  _lv float_beside 'main := fn() -> u64 { z : f64 = 1.0 ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
+  for n in struct_match str_field local_str_field enum_compared slice count_first_elem float_beside; do
+    ## the refused construct stands on line 7, the first after the shared declarations; the refusal shows it
+    line="$(sed -n 7p "$d/$n.al")"
     "$CC" -o "$d/$n.out" "$d/$n.al" >/dev/null 2>"$d/$n.err"; got=$?
     if [ "$got" = 0 ] || [ -e "$d/$n.out" ] || ! grep -qF "$want" "$d/$n.err" || ! grep -qF "$line" "$d/$n.err"; then
       echo "FAIL loop value refused: $n rc=$got, want a refusal naming [$want] below [$line]"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1
     fi
   done
   unset -f _lv
-  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 16 wide or unslotted loop values are refused at their line"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 7 wide loop values are refused at their line"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -13960,7 +13941,7 @@ run_wat wasm_value_match_local_decl 42
 run_wat cross_match_local 42
 run_wat wat_loop_expr_value 42
 run_wat wat_labeled_value_break 25
-run_wat wat_labeled_value_break_aggregate 134
+run_wat wat_labeled_value_break_aggregate 40
 run_wat wat_labeled_value_break_ptr_bitcast 134
 run_wat wat_labeled_value_break_global_bitcast 134
 ## #2193, #2049: what is used only in a `break` value, in the body of a value loop, or in the place of a
@@ -13973,9 +13954,26 @@ run_wat issue2193_break_value_call 42
 run issue2193_loop_value_body 42
 run_wat issue2193_loop_value_body 42
 run issue2193_loop_value_literals 42
-## #2245: a one-word `break` value is carried whole whatever its shape; any other is refused at its line.
+## #2245, #2246: a value loop gives its `break` value whole, and its body's locals are its own.
 run issue2193_loop_value_scalars 42
-## #2246: a local declared in the body of a value loop owns a slot (80, 36 and SIGSEGV for 42 before).
+run_a64 issue2193_loop_value_scalars 42
+run_rv64 issue2193_loop_value_scalars 42
+run_wat issue2193_loop_value_scalars 42
+run issue2193_loop_value_fnval 42
+run wat_labeled_value_break_aggregate 40
+run_a64 wat_labeled_value_break_aggregate 40
+run_rv64 wat_labeled_value_break_aggregate 40
+run issue2245_loop_value_aggregates 42
+run_a64 issue2245_loop_value_aggregates 42
+run_rv64 issue2245_loop_value_aggregates 42
+run_wat issue2245_loop_value_aggregates 42
+run issue2245_loop_value_aggregates_instance 42
+run issue2246_loop_value_locals 42
+run_a64 issue2246_loop_value_locals 42
+run_rv64 issue2246_loop_value_locals 42
+run_wat issue2246_loop_value_locals 42
+run issue2246_loop_value_locals_f64 42
+run issue2246_loop_value_operand 42
 check_loop_value_refused
 run_wat wat_commented_bitcast 134
 run_wat wat_target_comment_bitcast 134

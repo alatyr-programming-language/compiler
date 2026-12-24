@@ -17,11 +17,12 @@
 ## sites are unchanged and the boundary stays `@inline`-transparent.
 arm_p := ast::arm_p
 stmt_p := ast::stmt_p
+stmt_next := ast::stmt_next
 local_type_span := ast::local_type_span
 local_is_uninit := ast::local_is_uninit
 assign_is_reassign := ast::assign_is_reassign
 local_is_comptime := ast::binding_is_comptime
-(Expr, Stmt, bnd_ns, bnd_nl, bnd_next, bind_count, bind_same) := ast
+(Bind, Expr, Stmt, bnd_ns, bnd_nl, bnd_next, bind_count, bind_same) := ast
 (SVec, CSpan, arg_expr_at, var_name_span) := lower_ctx
 (base_type_name, enum_decl_of, enum_elem_words, enum_inst_words, is_niche_folded, pointee_agg_kind, variant_bind_pointee, is_union_decl, struct_decl_of, struct_words, targ_unalias, union_words, variant_payload_type) := lower_layout
 ## SIBLING child, reached by an EXPLICIT qualified path (Modules §4). It was a bare name until the
@@ -166,25 +167,410 @@ ann_named_type := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec)
   CSpan(s = u.s, n = u.n)
 }
 
-## #2246 — the locals of a value loop's body. A value loop that is the whole value of a statement
-## (`x := loop { … }`, `return loop { … }`) has its body walked like a statement loop's, so each local there
-## owns a slot. The body is recorded in the comptime table (`nl = 0`, so no name finds it), which costs no
-## frame word. One nested deeper, as a call argument, is not reached: `refuse_value_loop_local` refuses its
-## locals.
-pub collect_value_slots := fn(in out slots : SVec, e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+## The type of the local `ns` a value loop initializes, when it is a struct or an enum of one word: its
+## annotation, else what the checker recorded for the loop; 0/0 for any other local. Without a slot of that
+## type a later copy or argument reads the local as a scalar.
+loop_word_type := fn(v : ptr(Expr), src : ptr(u8), ns : usize, nl : usize, decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst)) -> CSpan {
+  if not gives_loop(v) { return CSpan(s = 0, n = 0) }
+  at : ast::LocalTypeSpan = local_type_span(src, ns, nl)
+  mut ts := at.s
+  mut tn := at.n
+  if tn == 0 {
+    sp : ir::TySpell = ir::sty_spell_get_cur(v)
+    if not ir::spell_is_text(sp) { return CSpan(s = 0, n = 0) }
+    ts = sp.s
+    tn = sp.n
+  }
+  t := ann_named_type(src, ts, tn, decls, sub)
+  if is_niche_folded(src, t.s, t.n) { return CSpan(s = 0, n = 0) }
+  b := base_type_name(src, t.s, t.n)
+  if is_union_decl(decls, src, b.s, b.n) { return CSpan(s = 0, n = 0) }
+  if struct_decl_of(decls, src, b.s, b.n) >= 0 {
+    g := subst_inst_struct_span(t.s, t.n, decls, src, synth, sub)
+    mut rs := t.s
+    mut rn := t.n
+    if g.n != 0 { rs = g.s ; rn = g.n }
+    if struct_words(decls, src, rs, rn, a) == 1 { return CSpan(s = rs, n = rn) }
+    return CSpan(s = 0, n = 0)
+  }
+  if enum_decl_of(decls, src, b.s, b.n) >= 0 and enum_inst_words(decls, src, t.s, t.n, a) == 0 { return t }
+  CSpan(s = 0, n = 0)
+}
+## #2246 — the locals of a value loop's body (`x := loop { … }`, `f(loop { … })`). A `:=` there opens a new
+## name (Declarations §6.1), so each local gets a slot of its own even where the function has one of that
+## name: the entries it would find are out of reach while the body is collected, and the body's own are out of
+## reach everywhere else (`hide_slot`). The loop and its run of entries go into the comptime table
+## (`bind_value_loop`), which costs no frame word; the emitter opens that run for the body
+## (`value_loop_slots`).
+pub collect_loop_body := fn(slots : ptr(SVec), body : ptr(mut Stmt), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+  lo := svec_len(slots)
+  mut hid := SVec(base = 0, len = 0, cap = 0, arena = deref(slots).arena)
+  svec_new(hid, deref(slots).arena, 8)
+  mut bad : usize = 0
+  mut s : Option(ptr(mut Stmt)) = Option.Some(body)
+  loop {
+    match s {
+      Some(sq) => {
+        match deref(sq) {
+          Stmt::Assign(ns, nl, _v, _nx) => {
+            if not assign_is_reassign(src, ns, nl) {
+              if slot_of(slots, src, ns, nl) >= 0 {
+                k := entry_of(slots, src, ns, nl)
+                if loop_name_used_early(body, src, ns, nl) and bad == 0 { bad = ns }
+                mut he := deref(svec_at(SlotEntry, slots, k))
+                he.off = k
+                svec_push(hid, he)
+                if ast::binding_is_comptime(src, ns) and bad == 0 { bad = ns }
+                hide_slot(slots, k)
+              }
+              ## a compile-time name has no slot to set aside
+              if comptime_slot_is(ctslots, src, ns, nl, ns) and bad == 0 { bad = ns }
+            }
+          }
+          Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+            | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+        }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  if bad == 0 { bad = nested_shadow(Option.Some(body), false, slots, ctslots, src) }
+  collect_slots(deref(slots), Option.Some(body), src, decls, a, synth, sub, ctslots)
+  mut i : usize = 0
+  while i < svec_len(ptr(hid)) {
+    he := deref(svec_at(SlotEntry, ptr(hid), i))
+    deref(svec_at(SlotEntry, slots, he.off)).nl = he.nl
+    i += 1
+  }
+  hi := svec_len(slots)
+  for k in lo..hi { hide_slot(slots, k) }
+  bind_value_loop(deref(ctslots), body, lo, hi, bad)
+}
+
+## Does the value-loop body `body` use the name `[ns, ns+nl)` before the declaration of it there has taken
+## effect? Such a use means the outer local, which the body's slots hide.
+loop_name_used_early := fn(body : ptr(mut Stmt), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  mut s : Option(ptr(mut Stmt)) = Option.Some(body)
+  loop {
+    match s {
+      Some(sq) => {
+        match deref(sq) {
+          Stmt::Assign(ds, dl, v, _nx) => {
+            if expr_uses_name(v, src, ns, nl) { return true }
+            if lower_ctx::streq(src, ds, dl, ns, nl) { return assign_is_reassign(src, ds, dl) }
+          }
+          Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+            | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {
+            if stmt_uses_name(sq, src, ns, nl) { return true }
+          }
+        }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## The payload names of the value `match` arms around a value loop. An arm's payload has its slot only while
+## the arm is emitted, so a body's local whose own layout hangs on one cannot be sized here. They are kept in
+## the comptime table (`ek` 251, the name out of reach of its lookups) for as long as the arm is collected.
+open_payloads := fn(cts : ptr(SVec), head : Option(ptr(mut Bind))) {
+  if deref(cts).cap == 0 { svec_new(deref(cts), deref(cts).arena, 8) }
+  mut b : Option(ptr(mut Bind)) = head
+  loop {
+    match b {
+      Some(bq) => {
+        svec_push(deref(cts), SlotEntry(ns = bnd_ns(bq), nl = bnd_nl(bq), off = 0, sns = 0, snl = 0, ek = 251, estride = 0, eek = 0, is_ref = false))
+        hide_slot(cts, svec_len(cts) - 1)
+        b = bnd_next(bq)
+      }
+      None => { break }
+    }
+  }
+}
+close_payloads := fn(cts : ptr(SVec), from : usize) {
+  for k in from..svec_len(cts) {
+    e : ptr(mut SlotEntry) = slot_at(cts, k)
+    if deref(e).ek == 251 { deref(e).ek = 252 }
+  }
+}
+payload_named := fn(cts : ptr(SVec), src : ptr(u8), s : usize, n : usize) -> bool {
+  for k in 0..svec_len(cts) {
+    e := deref(svec_at(SlotEntry, cts, k))
+    if e.ek == 251 and lower_ctx::streq(src, e.ns, e.nl - SLOT_HIDDEN, s, n) { return true }
+  }
+  false
+}
+uses_payload := fn(cts : ptr(SVec), src : ptr(u8), e : ptr(Expr)) -> bool {
+  for k in 0..svec_len(cts) {
+    en := deref(svec_at(SlotEntry, cts, k))
+    if en.ek == 251 and expr_uses_name(e, src, en.ns, en.nl - SLOT_HIDDEN) { return true }
+  }
+  false
+}
+## Does the declaration `ns := v` in a value loop's body take a payload's name, or its layout from one? An
+## annotated local is sized by its annotation, and a `bool` or a whole-word integer takes one untyped word.
+local_hangs_on_payload := fn(cts : ptr(SVec), src : ptr(u8), ns : usize, nl : usize, v : ptr(Expr)) -> bool {
+  if assign_is_reassign(src, ns, nl) { return false }
+  if payload_named(cts, src, ns, nl) { return true }
+  if ast::decl_is_annotated(src, ns, nl) or not uses_payload(cts, src, v) { return false }
+  vt : ir::VTy = ir::sty_get_cur(v)
+  match vt.cls {
+    VcBool => { false }
+    VcInt => { vt.bytes != 8 }
+    VcLit | VcPtr | VcFloat | VcAgg | VcAbsent | VcUnknown => { true }
+  }
+}
+arms_first_bind := fn(head : Option(ptr(mut Arm))) -> usize {
+  mut arm : Option(ptr(mut Arm)) = head
+  loop {
+    match arm {
+      Some(aq) => {
+        am := deref(arm_p(aq))
+        match am.binds_head { Some(bq) => { return bnd_ns(bq) }; None => {} }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  0
+}
+
+## The first local declared in a block NESTED in a value-loop body whose name already has a slot, else 0.
+## The two would share it, and the body would write the outer local. Also the first local that hangs on a
+## payload, at any depth. `inner`: the list is a nested block.
+nested_shadow := fn(head : Option(ptr(mut Stmt)), inner : bool, slots : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
+  mut s : Option(ptr(mut Stmt)) = head
+  mut r : usize = 0
+  loop {
+    match s {
+      Some(sq) => {
+        match deref(sq) {
+          Stmt::Assign(ns, nl, v, _nx) => {
+            if local_hangs_on_payload(ctslots, src, ns, nl, v) { return ns }
+            if inner and not assign_is_reassign(src, ns, nl) and slot_of(slots, src, ns, nl) >= 0 { return ns }
+          }
+          Stmt::While(_c, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
+          Stmt::Loop(b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
+          Stmt::Unchecked(b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
+          Stmt::AllocWith(_e, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
+          Stmt::CompFor(_vs, _vl, _iv, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
+          Stmt::CompForRange(_vs, _vl, _lo, _hi, b, _nx) => { r = nested_shadow(b, true, slots, ctslots, src) }
+          Stmt::For(vs, vl, lo, _hi, b, _nx) => {
+            if uses_payload(ctslots, src, lo) or payload_named(ctslots, src, vs, vl) { return vs }
+            if slot_of(slots, src, vs, vl) >= 0 { return vs }
+            r = nested_shadow(b, true, slots, ctslots, src)
+          }
+          Stmt::If(_c, th, el, _nx) => {
+            r = nested_shadow(th, true, slots, ctslots, src)
+            if r == 0 { r = nested_shadow(el, true, slots, ctslots, src) }
+          }
+          Stmt::CompIf(_c, th, el, _nx) => {
+            r = nested_shadow(th, true, slots, ctslots, src)
+            if r == 0 { r = nested_shadow(el, true, slots, ctslots, src) }
+          }
+          Stmt::Match(sc, ah, _nx) => {
+            if uses_payload(ctslots, src, sc) { r = arms_first_bind(ah) }
+            if r == 0 { r = arms_shadow(ah, slots, ctslots, src) }
+          }
+          Stmt::CompMatch(_sc, ah, _nx) => { r = arms_shadow(ah, slots, ctslots, src) }
+          Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+            | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::ExprStmt => {}
+        }
+        if r != 0 { return r }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  0
+}
+arms_shadow := fn(head : Option(ptr(mut Arm)), slots : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
+  mut arm : Option(ptr(mut Arm)) = head
+  loop {
+    match arm {
+      Some(aq) => {
+        am := deref(arm_p(aq))
+        r := nested_shadow(am.body_stmts, true, slots, ctslots, src)
+        if r != 0 { return r }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  0
+}
+
+## Is the name `[ns, ns+nl)` read or written anywhere in `e`, in the statement `sq` (without its successors),
+## in a statement list, an argument list or an arm list?
+expr_uses_name := fn(e : ptr(Expr), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  if not ir::expr_present(e) { return false }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::FnRef => { false }
+    Expr::Var(s, n) => { lower_ctx::streq(src, s, n, ns, nl) }
+    Expr::Bin(_o, l, r) => { expr_uses_name(l, src, ns, nl) or expr_uses_name(r, src, ns, nl) }
+    Expr::If(c, t, f) => { expr_uses_name(c, src, ns, nl) or expr_uses_name(t, src, ns, nl) or expr_uses_name(f, src, ns, nl) }
+    Expr::Match(sc, ah) => { expr_uses_name(sc, src, ns, nl) or arms_use_name(ah, src, ns, nl) }
+    Expr::Call(cs, cl, _n, g) => { lower_ctx::streq(src, cs, cl, ns, nl) or args_use_name(g, src, ns, nl) }
+    Expr::StructLit(_s, _l, _n, g) => { args_use_name(g, src, ns, nl) }
+    Expr::Field(b, _fs, _fl) => { expr_uses_name(b, src, ns, nl) }
+    Expr::EnumLit(_es, _el, _vs, _vl, _n, g) => { args_use_name(g, src, ns, nl) }
+    Expr::AddrOf(p) => { expr_uses_name(p, src, ns, nl) }
+    Expr::Deref(p) => { expr_uses_name(p, src, ns, nl) }
+    Expr::ArrayLit(_n, g) => { args_use_name(g, src, ns, nl) }
+    Expr::Index(b, i) => { expr_uses_name(b, src, ns, nl) or expr_uses_name(i, src, ns, nl) }
+    Expr::Try(i) => { expr_uses_name(i, src, ns, nl) }
+    Expr::Slice(b, l, h) => { expr_uses_name(b, src, ns, nl) or expr_uses_name(l, src, ns, nl) or expr_uses_name(h, src, ns, nl) }
+    Expr::CompField(b, i) => { expr_uses_name(b, src, ns, nl) or expr_uses_name(i, src, ns, nl) }
+    Expr::Unchecked(i) => { expr_uses_name(i, src, ns, nl) }
+    Expr::Lambda(_p, _ph, _rs, _rl, b, v) => { stmts_use_name(b, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
+    Expr::Bitcast(i, _s, _n) => { expr_uses_name(i, src, ns, nl) }
+    Expr::Loop(b) => { stmts_use_name(b, src, ns, nl) }
+  }
+}
+stmt_uses_name := fn(sq : ptr(mut Stmt), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  match deref(sq) {
+    Stmt::Assign(s, n, v, _nx) => { lower_ctx::streq(src, s, n, ns, nl) or expr_uses_name(v, src, ns, nl) }
+    Stmt::While(c, b, _nx) => { expr_uses_name(c, src, ns, nl) or stmts_use_name(b, src, ns, nl) }
+    Stmt::FieldAssign(s, n, _fs, _fl, v, _nx) => { lower_ctx::streq(src, s, n, ns, nl) or expr_uses_name(v, src, ns, nl) }
+    Stmt::Return(v, _nx) => { expr_uses_name(v, src, ns, nl) }
+    Stmt::If(c, t, f, _nx) => { expr_uses_name(c, src, ns, nl) or stmts_use_name(t, src, ns, nl) or stmts_use_name(f, src, ns, nl) }
+    Stmt::Match(sc, ah, _nx) => { expr_uses_name(sc, src, ns, nl) or arms_use_name(ah, src, ns, nl) }
+    Stmt::For(_vs, _vl, l, h, b, _nx) => { expr_uses_name(l, src, ns, nl) or expr_uses_name(h, src, ns, nl) or stmts_use_name(b, src, ns, nl) }
+    Stmt::DerefAssign(p, v, _nx) => { expr_uses_name(p, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
+    Stmt::IndexAssign(b, i, v, _nx) => { expr_uses_name(b, src, ns, nl) or expr_uses_name(i, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
+    Stmt::IndexFieldAssign(b, i, _fs, _fl, v, _nx) => { expr_uses_name(b, src, ns, nl) or expr_uses_name(i, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
+    Stmt::FieldPathAssign(p, v, _nx) => { expr_uses_name(p, src, ns, nl) or expr_uses_name(v, src, ns, nl) }
+    Stmt::Loop(b, _nx) => { stmts_use_name(b, src, ns, nl) }
+    Stmt::Break(v, _d, _nx) => { expr_uses_name(v, src, ns, nl) }
+    Stmt::Continue => { false }
+    Stmt::ExprStmt(e, _nx) => { expr_uses_name(e, src, ns, nl) }
+    Stmt::CompIf(c, t, f, _nx) => { expr_uses_name(c, src, ns, nl) or stmts_use_name(t, src, ns, nl) or stmts_use_name(f, src, ns, nl) }
+    Stmt::CompFor(_vs, _vl, _iv, b, _nx) => { stmts_use_name(b, src, ns, nl) }
+    Stmt::CompMatch(sc, ah, _nx) => { expr_uses_name(sc, src, ns, nl) or arms_use_name(ah, src, ns, nl) }
+    Stmt::CompForRange(_vs, _vl, l, h, b, _nx) => { expr_uses_name(l, src, ns, nl) or expr_uses_name(h, src, ns, nl) or stmts_use_name(b, src, ns, nl) }
+    Stmt::Unchecked(b, _nx) => { stmts_use_name(b, src, ns, nl) }
+    Stmt::AllocWith(e, b, _nx) => { expr_uses_name(e, src, ns, nl) or stmts_use_name(b, src, ns, nl) }
+  }
+}
+stmts_use_name := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  mut s : Option(ptr(mut Stmt)) = head
+  loop {
+    match s {
+      Some(sq) => { if stmt_uses_name(sq, src, ns, nl) { return true } ; s = stmt_next(sq) }
+      None => { break }
+    }
+  }
+  false
+}
+args_use_name := fn(head : Option(ptr(mut Arg)), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => { ga := deref(arg_p(gq)); if expr_uses_name(ga.e, src, ns, nl) { return true } ; g = ga.next }
+      None => { break }
+    }
+  }
+  false
+}
+arms_use_name := fn(head : Option(ptr(mut Arm)), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  mut arm : Option(ptr(mut Arm)) = head
+  loop {
+    match arm {
+      Some(aq) => {
+        am := deref(arm_p(aq))
+        if expr_uses_name(am.body, src, ns, nl) or stmts_use_name(am.body_stmts, src, ns, nl) { return true }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## The value loops in the expression `e`, each body collected by `collect_loop_body`.
+pub collect_value_slots := fn(slots : ptr(SVec), e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+  if not ir::expr_present(e) { return }
   match deref(e) {
     Expr::Loop(b) => {
       match b {
-        Some(bq) => { bind_value_loop(deref(ctslots), bq) }
+        Some(bq) => { collect_loop_body(slots, bq, src, decls, a, synth, sub, ctslots) }
         None => {}
       }
-      collect_slots(slots, b, src, decls, a, synth, sub, ctslots)
     }
-    Expr::Unchecked(inner) => { collect_value_slots(slots, inner, src, decls, a, synth, sub, ctslots) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
-      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+    Expr::Unchecked(i) => { collect_value_slots(slots, i, src, decls, a, synth, sub, ctslots) }
+    Expr::Bitcast(i, _s, _n) => { collect_value_slots(slots, i, src, decls, a, synth, sub, ctslots) }
+    Expr::Try(i) => { collect_value_slots(slots, i, src, decls, a, synth, sub, ctslots) }
+    Expr::Deref(i) => { collect_value_slots(slots, i, src, decls, a, synth, sub, ctslots) }
+    Expr::AddrOf(i) => { collect_value_slots(slots, i, src, decls, a, synth, sub, ctslots) }
+    Expr::Field(i, _fs, _fl) => { collect_value_slots(slots, i, src, decls, a, synth, sub, ctslots) }
+    Expr::Bin(_o, l, r) => {
+      collect_value_slots(slots, l, src, decls, a, synth, sub, ctslots)
+      collect_value_slots(slots, r, src, decls, a, synth, sub, ctslots)
+    }
+    Expr::Index(l, r) => {
+      collect_value_slots(slots, l, src, decls, a, synth, sub, ctslots)
+      collect_value_slots(slots, r, src, decls, a, synth, sub, ctslots)
+    }
+    Expr::If(c, t, f) => {
+      collect_value_slots(slots, c, src, decls, a, synth, sub, ctslots)
+      collect_value_slots(slots, t, src, decls, a, synth, sub, ctslots)
+      collect_value_slots(slots, f, src, decls, a, synth, sub, ctslots)
+    }
+    Expr::Slice(b, l, h) => {
+      collect_value_slots(slots, b, src, decls, a, synth, sub, ctslots)
+      collect_value_slots(slots, l, src, decls, a, synth, sub, ctslots)
+      collect_value_slots(slots, h, src, decls, a, synth, sub, ctslots)
+    }
+    Expr::Match(sc, ah) => {
+      collect_value_slots(slots, sc, src, decls, a, synth, sub, ctslots)
+      mut arm : Option(ptr(mut Arm)) = ah
+      loop {
+        match arm {
+          Some(aq) => {
+            am := deref(arm_p(aq))
+            from := svec_len(ctslots)
+            open_payloads(ctslots, am.binds_head)
+            collect_value_slots(slots, am.body, src, decls, a, synth, sub, ctslots)
+            close_payloads(ctslots, from)
+            arm = am.next
+          }
+          None => { break }
+        }
+      }
+    }
+    Expr::Call(_s, _l, _n, g) => { collect_arg_slots(slots, g, src, decls, a, synth, sub, ctslots) }
+    Expr::StructLit(_s, _l, _n, g) => { collect_part_slots(slots, g, src, decls, a, synth, sub, ctslots) }
+    Expr::EnumLit(_es, _el, _vs, _vl, _n, g) => { collect_part_slots(slots, g, src, decls, a, synth, sub, ctslots) }
+    Expr::ArrayLit(_n, g) => { collect_part_slots(slots, g, src, decls, a, synth, sub, ctslots) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
+      | Expr::FnRef => {}
+  }
+}
+## The value loops in the parts of a literal. Each part is stored into a word of the literal's own.
+collect_part_slots := fn(slots : ptr(SVec), head : Option(ptr(mut Arg)), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+  collect_arg_slots(slots, head, src, decls, a, synth, sub, ctslots)
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => { ga := deref(arg_p(gq)); take_loop_word(ctslots, ga.e); g = ga.next }
+      None => { break }
+    }
+  }
+}
+collect_arg_slots := fn(slots : ptr(SVec), head : Option(ptr(mut Arg)), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst), ctslots : ptr(SVec)) {
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => { ga := deref(arg_p(gq)); collect_value_slots(slots, ga.e, src, decls, a, synth, sub, ctslots); g = ga.next }
+      None => { break }
+    }
   }
 }
 
@@ -196,7 +582,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
         st := deref(stmt_p(Stmt, sq))
         match st {
           Stmt::Assign(ns, nl, v, nx) => {
-            collect_value_slots(slots, v, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), v, src, decls, a, synth, sub, ctslots)
             ## A scalar `comptime` binding is erased after semantic validation. Record its value in the
             ## separate compile-time table and deliberately skip the ordinary frame-slot classifiers.
             if local_is_comptime(src, ns) {
@@ -284,7 +670,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## parameter (`b := Box(T)(v = x)`) resolves to the instantiation (`Box(P)`) — the raw
               ## `Box(T)` sizes the `v : T` field as ONE word, so the local reserved (and later read) a
               ## truncated aggregate. 0/0 → the raw span, byte-identical, for every other construction.
-              gsi := subst_inst_struct_span(si.ss, si.sl, decls, src, synth, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
+              gsi := subst_inst_struct_span(si.ss, si.sl, decls, src, synth, sub)
               mut sis := si.ss
               mut sin := si.sl
               if gsi.n != 0 { sis = gsi.s ; sin = gsi.n }
@@ -829,6 +1215,12 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## never match → neutral.
               brs := bin_operator_ret_struct(v, decls, src, ptr(slots), a)
               bind_struct_slot(slots, decls, src, ns, nl, brs.s, brs.n, struct_words(decls, src, brs.s, brs.n, a))
+            } else if loop_word_type(v, src, ns, nl, decls, a, synth, sub).n != 0 {
+              ## #2193 — `o := loop { … break mk() … }` of a one-word struct or enum: its own slot, so a later
+              ## copy or argument reads the aggregate.
+              lwt := loop_word_type(v, src, ns, nl, decls, a, synth, sub)
+              if struct_decl_of(decls, src, base_type_name(src, lwt.s, lwt.n).s, base_type_name(src, lwt.s, lwt.n).n) >= 0 { bind_struct_slot(slots, decls, src, ns, nl, lwt.s, lwt.n, 1) }
+              else { bind_enum_slot(slots, decls, src, ns, nl, lwt.s, lwt.n, 1) }
             } else {
               ## a `name := arr[i]` of an AGGREGATE-element array binds `name` as that aggregate
               ## (a whole-element READ into a struct/enum local); any other value is a scalar slot.
@@ -897,9 +1289,14 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
                 }
               }
             }
+            if slot_of(ptr(slots), src, ns, nl) >= 0 {
+              dk := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, ns, nl))).ek
+              if dk == 2 or dk == 3 { take_loop_word(ctslots, v) }
+            }
             s = nx
           }
           Stmt::While(c, b, nx) => {
+            collect_value_slots(ptr(slots), c, src, decls, a, synth, sub, ctslots)
             collect_slots(slots, b, src, decls, a, synth, sub, ctslots)
             s = nx
           }
@@ -912,52 +1309,68 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
             s = nx
           }
           Stmt::AllocWith(ae, b, nx) => {
+            collect_value_slots(ptr(slots), ae, src, decls, a, synth, sub, ctslots)
             collect_slots(slots, b, src, decls, a, synth, sub, ctslots)
             s = nx
           }
-          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { collect_value_slots(slots, bv, src, decls, a, synth, sub, ctslots) } ; s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { collect_value_slots(ptr(slots), bv, src, decls, a, synth, sub, ctslots) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           ## A bare expression statement (a call evaluated for effect, result discarded) introduces
           ## no new local — no slot is reserved.
-          Stmt::ExprStmt(e, nx) => { collect_value_slots(slots, e, src, decls, a, synth, sub, ctslots); s = nx }
+          Stmt::ExprStmt(e, nx) => { collect_value_slots(ptr(slots), e, src, decls, a, synth, sub, ctslots); s = nx }
           ## A struct field mutation `var.field = e` introduces no new local — the base var was
           ## already bound (as a struct local) by an earlier `Assign`, so no slot is reserved.
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => {
-            collect_value_slots(slots, fv, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), fv, src, decls, a, synth, sub, ctslots)
+            take_loop_word(ctslots, fv)
             s = nx
           }
           ## A nested-field store `o.i.v = e` introduces no new local (base + value are read, not bound).
           Stmt::FieldPathAssign(pl, fpv, nx) => {
+            collect_value_slots(ptr(slots), pl, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), fpv, src, decls, a, synth, sub, ctslots)
+            take_loop_word(ctslots, fpv)
             s = nx
           }
           ## An early `return e` introduces no new local (the value expr is read, not bound).
           Stmt::Return(rv, nx) => {
-            collect_value_slots(slots, rv, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), rv, src, decls, a, synth, sub, ctslots)
             s = nx
           }
           ## A `deref(p) = v` store introduces no new local (the pointer + value are read).
           Stmt::DerefAssign(ptr, val, nx) => {
+            collect_value_slots(ptr(slots), ptr, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), val, src, decls, a, synth, sub, ctslots)
+            take_loop_word(ctslots, val)
             s = nx
           }
           ## An `arr[i] = v` write introduces no new local — the array local was already bound (by
           ## an earlier `Assign` of an array literal), and the index + value are read, not bound.
           Stmt::IndexAssign(ib, ii, iv, nx) => {
+            collect_value_slots(ptr(slots), ib, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), ii, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), iv, src, decls, a, synth, sub, ctslots)
             s = nx
           }
           ## An `a[i].f = v` element-field write introduces no new local (the array local was bound
           ## by an earlier `Assign`; the index + value are read, not bound).
           Stmt::IndexFieldAssign(fia, fii, ifs, ifl, fiv, nx) => {
+            collect_value_slots(ptr(slots), fia, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), fii, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), fiv, src, decls, a, synth, sub, ctslots)
             s = nx
           }
           ## A statement-position `if` / `match`: recurse into the branch / arm body statement
           ## lists so any locals THEY introduce (an `Assign` inside a branch) get a frame slot.
           ## The branches share the function frame (no per-block scoping in this slice).
           Stmt::If(c, th, el, nx) => {
+            collect_value_slots(ptr(slots), c, src, decls, a, synth, sub, ctslots)
             collect_slots(slots, th, src, decls, a, synth, sub, ctslots)
             collect_slots(slots, el, src, decls, a, synth, sub, ctslots)
             s = nx
           }
           Stmt::Match(sc, ah, nx) => {
+            collect_value_slots(ptr(slots), sc, src, decls, a, synth, sub, ctslots)
             ## Resolve the scrutinee's enum type (a `Var` slot ek 3), then for each arm bind a SINGLE
             ## struct/enum-typed payload binding as a REAL aggregate slot (ek 2/3) with its resolved type — so a
             ## `j := <payload binding>` inside the arm infers the payload's aggregate type (var_agg_info reads ek
@@ -1067,6 +1480,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
           ## A `for i in lo .. hi { body }` introduces the loop variable `i` as a scalar local
           ## (its own frame slot), then recurses into the body for any locals THAT introduces.
           Stmt::For(fns, fnl, flo, fhi, fb, nx) => {
+            collect_value_slots(ptr(slots), flo, src, decls, a, synth, sub, ctslots)
+            collect_value_slots(ptr(slots), fhi, src, decls, a, synth, sub, ctslots)
             ## The loop var: an element of a FLOAT array (`ek==5, eek==9`) iterates as a float local
             ## (`ek==9`, the xmm path); otherwise a plain scalar slot. Only the iterable form (fhi==0)
             ## has a Var iterable to inspect; a range-`for`'s `flo` is the lo bound.
