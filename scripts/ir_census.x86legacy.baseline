@@ -278,7 +278,11 @@
 # #2239 (epic #1992): the IR builder builds the address of a WORD-tier struct parameter. Measured on
 # omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd
 # 96), stacked on #2238: src 469 -> 447, corpus 2028 -> 2019; lib and refused do not move.
-src=447
+#
+# #2240 (epic #1992): the IR builder builds `panic(msg)` of a runtime `str` and the built-in `str_eq(a,
+# b)`. Measured on omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets
+# --jobs 4`, fd 96), stacked on #2239: src 447 -> 422, corpus 2019 -> 2017; lib and refused do not move.
+src=422
 lib=941
-corpus=2019
+corpus=2017
 refused=321

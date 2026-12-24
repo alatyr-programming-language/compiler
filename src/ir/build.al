@@ -1585,26 +1585,29 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
     }
     None => {}
   }
-  ## `panic(msg)` — the divergent builtin recognised by name. When the argument is a string literal
-  ## the builder emits inline write(2)+exit(1) syscalls, matching the legacy emitter (line 22764).
-  ## Otherwise the function is refused (the legacy emitter handles it).
+  ## `panic(msg)` — the divergent builtin recognised by name (`ib_bx_panic`).
   if nm == "panic" { return ib_bx_panic(bp, a, e, na, ah) }
+  ## #2240: the built-in `str_eq(x, y)` is `x == y` of two `str` views (Stdlib appendix §3.6): one content
+  ## comparison, `ib_bx_str_eq`. A `str_eq` the program declares is a call to it (`nm`, #1434).
+  if nm == "str_eq" and na == 2 {
+    x0 := deref(arg_at(ah, "argument list ended early"))
+    x1 := deref(arg_at(x0.next, "argument list ended early"))
+    qv : Option(VRegId) = ib_bx_str_eq(bp, a, e, AstBin.BEq, x0.e, x1.e)
+    return ib_call_out(qv)
+  }
   ib_call_user(bp, a, e, cs, cl, na, ah)
 }
 ib_call_out := fn(v : Option(VRegId)) -> CallOut {
   match v { Some(x) => { CallOut.CoValue(x) }; None => { CallOut.CoRefused } }
 }
-## `panic(msg)`: when the argument is a string literal, the builder emits the runtime abort inline
-## as two system calls — `write(2, ptr, len)` to stderr, then `exit(1)` — matching the legacy
-## emitter (line 22764). The literal's decoded bytes enter the program's literal table (`prog_lit`
-## -> `OpAddrSym`), and the length is a constant; the two calls are `OpSyscall` instructions the
-## x86_64 isel translates via `sx_syscall`. When the argument is not a string literal or the
-## literal's bytes cannot be decoded (`ib_strlit_addr` returns `None`), the function is REFUSED so
-## the legacy emitter handles it — the legacy path emits write(2)+exit(1) with the runtime message.
-## A string-literal panic is divergent: `term` is set, and `ib_bx_callv` returns `CoVoid` with the
-## value dead (D2, line 764).
+## `panic(msg)` (Stdlib appendix §1.1: `panic(in msg : str) -> Never`, hosted = stderr + exit): two system
+## calls, `write(2, ptr, len)` then `exit(1)`, as the legacy emitter makes. A literal's decoded bytes enter
+## the program's literal table (`prog_lit` -> `OpAddrSym`) and its length is a constant (`ib_strlit_addr`
+## refuses a literal whose bytes cannot be decoded). #2240: any other message is a `str` value, whose
+## pointer and length are read from its view (`ib_str_words`); one that is no `str` the builder
+## makes is refused, and the legacy emitter prints it (#1949). The call diverges: `term` is set, and
+## `ib_bx_callv` returns `CoVoid` with the value dead (D2).
 ib_bx_panic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
-  ## Try the string-literal path: the common `panic("message")` form.
   if na == 1 {
     match ah {
       Some(ap) => {
@@ -1613,58 +1616,57 @@ ib_bx_panic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : u
         match deref(ae) {
           Expr::StrLit(ss, sl, lbl, ps, pn) => {
             po : Option(VRegId) = ib_strlit_addr(bp, a, ss, sl, lbl)
-            match po {
-              Some(pa) => {
-                f := ib_b_f(bp)
-                ## `write(2, ptr, len)`: syscall 1 on x86_64 (rax=1, rdi=2, rsi=ptr, rdx=len).
-                nr_w := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
-                fd := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 2)
-                ln := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(sl))
-                mut wt := inst0(Op.OpSyscall)
-                set_a(wt, o_vreg(nr_w))
-                s0 := pool_push(f, a, usize(fd))
-                wt.pool = s0
-                s1 := pool_push(f, a, usize(pa))
-                s2 := pool_push(f, a, usize(ln))
-                wt.n = 3
-                i1 := emit(f, a, wt)
-                ## `exit(1)`: syscall 60 on x86_64 (rax=60, rdi=1).
-                nr_e := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 60)
-                ec := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
-                mut et := inst0(Op.OpSyscall)
-                set_a(et, o_vreg(nr_e))
-                s3 := pool_push(f, a, usize(ec))
-                et.pool = s3
-                et.n = 1
-                i2 := emit(f, a, et)
-                ## The exit syscall never returns, but the verifier needs a terminator to
-                ## close the sequence (V7). An OpTrap after the exit is dead code.
-                mut tt := inst0(Op.OpTrap)
-                tt.tk = TrapKind.TkPanic
-                set_span(tt, ib_span_of(bp, e))
-                i3 := emit(f, a, tt)
-                ib_b_set_term(bp, true)
-                return CallOut.CoVoid
-              }
-              None => {}
-            }
+            match po { Some(pa) => { return ib_panic_abort(bp, a, e, pa, Option(VRegId).None, sl) }; None => {} }
           }
           Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
             | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index
             | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-            | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Call => {}
+            | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Call => {
+            wo : Option(IbStrW) = ib_str_words(bp, a, e, ae, Option(IbVEl).Some(ib_str_el()))
+            match wo { Some(w) => { return ib_panic_abort(bp, a, e, w.p, Option(VRegId).Some(w.n), 0) }; None => { return CallOut.CoRefused } }
+          }
         }
       }
       None => {}
     }
   }
-  ## Fallback: a non-literal panic argument whose message the builder cannot embed. The function is
-  ## REFUSED so that the legacy emitter handles it — the legacy path emits write(2, ptr, len)+exit(1)
-  ## with the runtime message, which the IR cannot reproduce without knowing the pointer and length at
-  ## build time. Without this refusal the isel would emit ud2, losing the diagnostic and crashing
-  ## with SIGILL instead of printing the message (#1949).
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallBuiltin)
   CallOut.CoRefused
+}
+## The abort of `panic`: `write(2, pa, len)`, then `exit(1)`. The length is `lno`, or the constant `sl` of a
+## literal message.
+ib_panic_abort := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pa : VRegId, lno : Option(VRegId), sl : usize) -> CallOut {
+  f := ib_b_f(bp)
+  ## `write(2, ptr, len)`: syscall 1 on x86_64 (rax=1, rdi=2, rsi=ptr, rdx=len).
+  nr_w := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
+  fd := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 2)
+  mut ln : VRegId = fd
+  match lno { Some(l) => { ln = l }; None => { ln = ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(sl)) } }
+  mut wt := inst0(Op.OpSyscall)
+  set_a(wt, o_vreg(nr_w))
+  s0 := pool_push(f, a, usize(fd))
+  wt.pool = s0
+  s1 := pool_push(f, a, usize(pa))
+  s2 := pool_push(f, a, usize(ln))
+  wt.n = 3
+  i1 := emit(f, a, wt)
+  ## `exit(1)`: syscall 60 on x86_64 (rax=60, rdi=1).
+  nr_e := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 60)
+  ec := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
+  mut et := inst0(Op.OpSyscall)
+  set_a(et, o_vreg(nr_e))
+  s3 := pool_push(f, a, usize(ec))
+  et.pool = s3
+  et.n = 1
+  i2 := emit(f, a, et)
+  ## The exit syscall never returns, but the verifier needs a terminator to
+  ## close the sequence (V7). An OpTrap after the exit is dead code.
+  mut tt := inst0(Op.OpTrap)
+  tt.tk = TrapKind.TkPanic
+  set_span(tt, ib_span_of(bp, e))
+  i3 := emit(f, a, tt)
+  ib_b_set_term(bp, true)
+  CallOut.CoVoid
 }
 
 ## `B(v)` for a brand `B` with an in-scope `@convert` to it: Types §4.6 dispatch step (2) — "An in-scope

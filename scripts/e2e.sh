@@ -10409,6 +10409,11 @@ run_a64 ir_param_addr 42
 run_rv64 ir_param_addr 42
 run_wat ir_param_addr 42
 check_ir_took ir_param_addr len_of grow push rd both main
+## #2240: the built-in `str_eq(a, b)`, and `panic(msg)` of a runtime `str` (Stdlib appendix §1.1, §3.6).
+run ir_str_eq_call 42
+check_ir_took ir_str_eq_call at kw either pick cnt main
+run ir_panic_str 1
+check_ir_took ir_panic_str at main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
