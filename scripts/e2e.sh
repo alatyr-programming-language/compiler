@@ -10397,6 +10397,9 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+run ir_byte_ptr_field 42
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

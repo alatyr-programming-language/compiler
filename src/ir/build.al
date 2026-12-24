@@ -6070,12 +6070,13 @@ ib_ptr_name_at := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(IbPtrAt)
   Option(IbPtrAt).None
 }
 ## #1863: `p.f`, `deref(p).f` and `deref(g(…)).f` — a scalar field of a struct behind a pointer, where
-## `ib_place_of` took no place. Two causes are lifted:
+## `ib_place_of` took no place. Three causes are lifted:
 ##   (a) the struct is not laid out whole through a pointer (`ib_struct_named` or `ib_struct_ptr_why`
 ##       refuses it: an array of non-word elements, an unproven aggregate child), but the field is in
 ##       its WORD PREFIX (`ib_prefix_field`);
 ##   (c) the pointer is the result of a direct call whose declared result is `ptr(S)`: the call is
 ##       built once, then the field is read under the same rules as through a pointer name.
+##   (d) the struct is BYTE-tier: the field at its §6.1 offset (`ib_byte_ptr_field`).
 ## The prefix rule is proved against x86_64's legacy layout (`lower_layout::field_byte_place`), as
 ## IR-39's image is, so the function is marked `fn_agg_field` and the twins keep it legacy.
 ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
@@ -6118,6 +6119,10 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
   mut whole : bool = false
   match fo { Some(f0) => { whole = true }; None => {} }
   if not whole {
+    fo = ib_byte_ptr_field(bp, a, sto, fs, fl)
+    match fo { Some(f2) => { whole = true; fn_set_byte_param(ib_b_f(bp)) }; None => {} }
+  }
+  if not whole {
     fo = ib_prefix_field(bp, a, pa.s, pa.n, fs, fl)
     match fo { Some(f1) => { fn_set_agg_field(ib_b_f(bp)) }; None => {} }
   }
@@ -6136,6 +6141,18 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
     None => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
+}
+## #2237: scalar field `[fs, fs+fl)` of a BYTE-tier struct behind a pointer: its Types §6.1 offset and
+## its own width (`lower_layout::field_byte_place`), the offset and width x86_64's legacy `p.f` and
+## `deref(p).f` read (measured in #1790). Only the READ is built: x86_64's legacy `p.f = v` writes at the
+## word offset (#1790), so a store stays refused (`ib_struct_ptr_why`). The twins trap at such a read and
+## do not always hold that image, so the function is marked `fn_byte_param` and they keep it legacy.
+ib_byte_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, sto : Option(IbSt), fs : usize, fl : usize) -> Option(IbFld) {
+  match sto {
+    Some(st) => { if ib_deref_byte_whole(bp, a, st) { return ib_field(bp, a, st, fs, fl) } }
+    None => {}
+  }
+  Option(IbFld).None
 }
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose

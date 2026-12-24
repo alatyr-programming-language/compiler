@@ -264,7 +264,12 @@
 # the count above, with the 16 legacy functions of that stack's new fixtures in it (main without this stack
 # reads 2064); src, lib and refused stay at the counts above. The left-over acknowledgement of #2057 is
 # gone: it accepted any corpus excess, whatever its cause.
-src=521
+#
+# #2237 (epic #1992): the IR builder builds a scalar field of a BYTE-tier struct (Types §6.1,
+# `SlotEntry`) read through a pointer. Measured on omen with this change's own compiler
+# (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on #2048 part B: src 521 ->
+# 508, corpus 2038 -> 2038; lib and refused do not move.
+src=508
 lib=941
 corpus=2038
 refused=321
