@@ -134,6 +134,63 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.23 — 2026-12-24
+
+- An executable with no default entry declaration is refused with a located Codegen diagnostic before
+  the assembler or linker runs, on `build` and `run`, and on the direct `wat`/`aarch64`/`riscv64` verbs
+  for a source file; those verbs do not check a package yet. The GAS dump and `-o` are checked too,
+  for a package only when its Target has the default entry; they still ignore a written one (#2205). The entry diagnostic names the
+  selected Target's `entry` field. A `@test` description, a value, or a declaration whose `when` guard
+  compares a `target` projection that is false never takes the entry from a callable `main`. For a
+  source file under the direct `wat` verb, the type check and the entry check treat `target.arch`, `os`,
+  `env`, `container`, `startup` and `subsystem` as equal to no variant (Manifest appendix §3.2, TOOL-12,
+  TOOL-27, #3).
+- On x86_64 a module global initialized by brand constructors, `mut G : Id = Id(5)` or
+  `G : [2]Id = [Id(1), Id(2)]`, now holds the values it is given; it read back as zero before (#674, #1960;
+  Types §4.4). PATCH.
+- **A comma after a `match` arm is refused** (#1528, #1298, Grammar §3.7, SYN-8), located at the comma,
+  after an expression arm, a block arm and the last arm alike. Separate arms with a newline or `;`.
+- **The lone `_` is no longer accepted as a name** (#1529, Grammar §2.2, SYN-9). Reading it, and using it
+  as a parameter, loop variable, typed binding, projection target, member or module-scope name, is a
+  located refusal. The discard `_ := expr` and the wildcard pattern are unchanged.
+- **A deferred action that has a value is refused** (#1530, Memory §5.8, SYN-10). `defer f()` over an `f`
+  that returns a value, and a `defer { … }` block that ends in one, were accepted and the value dropped
+  silently. Discard it explicitly: `defer { _ := f() }`.
+- A `bitcast` between a pointer and an integer, in either direction, is now refused with a located
+  diagnostic outside an `unchecked` grant (Memory §4.5); a grant covers the expression it is written on.
+  `unchecked bitcast(usize, p)` and `unchecked { … }` stay well-formed. Newly rejecting a program the spec
+  declares invalid is a PATCH.
+- An array value read through a pointer (`v : [u64; 2] = deref(p)` with `p : ptr([u64; 3])`), and an
+  array assigned with `=`, must have the array type of its place. Another length or element type is now
+  a type mismatch at check; it was accepted and ran with a different answer on each backend. (#1871)
+- **A call through a local that holds a number, `bool`, `char`, `str` or array is refused in every scope
+  the checker walks** (#2027, Declarations §5, §6.1). A `u64` named like a module function and bound in a block, a `for`, a value
+  `loop`, a lambda or a selected `comptime if` branch was called as that function, or crashed at run.
+- A `bitcast` between `f32` / `f64` and an `Option(ptr(T))` or a code pointer `fn(…)` is now refused with
+  a located diagnostic, in either direction (Types §4.4, TYP-20). Whether these count as pointer types is
+  undecided (spec#266), so the refusal says that. No program with a specified meaning is refused. PATCH.
+- A range iterated by `for` or `comptime for` now yields the common type of its two bounds in full
+  (Control Flow §6, CF-13). Refused with a located diagnostic: a brand bound beside a plain integer or
+  another brand; a constant bound whose value the other bound's type cannot hold (`-1..n` with
+  `n : usize`); and, in `comptime for`, a signed bound beside an unsigned one. Of two bounds of different
+  width the element type is the wider one, whichever side it is on; `u8..u32` gave `u8`, so arithmetic on
+  the loop variable could trap. PATCH.
+- **The compiler builds itself faster** (#2121). `sema`, the IR builder and `alatyr ir` find a name's
+  declarations through the name index instead of scanning every declaration of the program. The emitted
+  code does not change.
+- **A `when target.os` guard holds on every backend (#2212).** `aarch64`, `riscv64`, `wat` and `ir` kept both
+  alternatives of a declaration guarded by the operating system; they folded only `target.arch`.
+- **An `@extern` or `@abi(syscall)` declaration may have a result type like `ptr(T)` (#2214).** The parser took
+  its first token as the whole type and refused the rest.
+- **An enum named through a sibling module keeps its payload (#2216).** Inside a nested module, `kinds::Er`
+  means the nearest enclosing module's `kinds` (Modules §3); its payload was sized as no words and lost.
+- **aarch64 and riscv64: an enum or struct that is the payload of another enum keeps all its words**
+  (#2217, Overview §6). Returned from a function, copied, or passed as an argument, `Result(u64, E).Err(e)`
+  carried only the first word of `e`, so a `match` on it bound the discriminant (13 for 42).
+- **An enum whose payload is an instance of a generic enum is counted with its type arguments** (#2229,
+  Overview §6). `D := enum { Z, Y(Result(u64, E)) }` was sized as if `E` were one word, so a returned
+  `D.Y(…)` lost the innermost payload and the program read 0 in its place.
+
 ## 0.8.22 — 2026-12-21
 
 - A call elides its allocator parameter whenever FN-16's elided reading is the only viable one

@@ -608,7 +608,7 @@ mut RV_INST_TS2 : [usize; 512] = [0; 512]
 mut RV_INST_TL2 : [usize; 512] = [0; 512]
 mut RV_INST_TS3 : [usize; 512] = [0; 512]
 mut RV_INST_TL3 : [usize; 512] = [0; 512]
-mut RV_INST_N := 0
+mut RV_INST_N : usize = 0
 ## The emitted FLOAT-LITERAL pool for the current program: the source offsets whose
 ## `.Lflt<offset>: .double <text>` cell has ALREADY been written, `RV_FLT_N` live entries.
 ##
@@ -631,10 +631,10 @@ mut RV_INST_N := 0
 ## is exactly the status quo — both are loud, and the loud failure that keeps working programs working
 ## wins.
 mut RV_FLT_OFF : [usize; 1024] = [0; 1024]
-mut RV_FLT_N := 0
+mut RV_FLT_N : usize = 0
 ## True when `off` has NOT been emitted yet, recording it; false when this cell is already in the pool.
 rv_flt_first := fn(off : usize) -> bool {
-  mut i := 0
+  mut i : usize = 0
   mut found := false
   while i < RV_FLT_N {
     if RV_FLT_OFF[i] == off { found = true }
@@ -812,7 +812,7 @@ rv_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_hea
 ## Record instance (gi, ts, tl + the 2nd/3rd type-args from RV_TA_*2/*3) if new (dedup by gi + all
 ## type-arg text). Bounded by the array size.
 rv_inst_add := fn(src : ptr(u8), gi : usize, ts : usize, tl : usize) {
-  mut i := 0
+  mut i : usize = 0
   mut found := false
   while i < RV_INST_N {
     same0 := RV_INST_GI[i] == gi and streq(src, RV_INST_TS[i], RV_INST_TL[i], ts, tl)
@@ -1897,7 +1897,7 @@ emit_rv_print_template := fn(in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8
   raw := str_at((src + ss), sl * 4 + 16)
   firstarg := deref(arg_at(ah, "argument list ended early"))
   mut argp : Option(ptr(mut Arg)) = firstarg.next
-  mut k := 0
+  mut k : usize = 0
   mut dpos : usize = 0
   mut runstart : usize = 0
   while dpos < sl {
@@ -8617,7 +8617,7 @@ pub emit_rv_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : pt
   ## emit one monomorphized instance per RECORDED (generic-fn, type) pair, with the instance
   ## substitution active (RV_SUB_ITS/ITL); emit_rv_fn skips the leading type-param. The loop re-reads
   ## RV_INST_N so instances discovered while emitting an earlier instance are also emitted.
-  mut mi := 0
+  mut mi : usize = 0
   while mi < RV_INST_N {
     mgi := RV_INST_GI[mi]
     RV_SUB_ITS = RV_INST_TS[mi]
