@@ -150,7 +150,7 @@ retype_ptr_copy := fn(slots : ptr(SVec), src : ptr(u8), ns : usize, nl : usize, 
 ## must not leak to the rest of the function).
 unname_slot := fn(slots : ptr(SVec), k : usize) {
   ue := deref(svec_at(SlotEntry, slots, k))
-  deref(svec_at(SlotEntry, slots, k)) = SlotEntry(ns = 0, nl = 0, off = ue.off, sns = ue.sns, snl = ue.snl, ek = ue.ek, estride = ue.estride, eek = ue.eek, is_ref = ue.is_ref, tmod_s = ue.tmod_s, tmod_l = ue.tmod_l, pps = ue.pps, ppl = ue.ppl, is_param = ue.is_param)
+  slot_put(slots, k, SlotEntry(ns = 0, nl = 0, off = ue.off, sns = ue.sns, snl = ue.snl, ek = ue.ek, estride = ue.estride, eek = ue.eek, is_ref = ue.is_ref, tmod_s = ue.tmod_s, tmod_l = ue.tmod_l, pps = ue.pps, ppl = ue.ppl, is_param = ue.is_param))
 }
 
 ## #1827 — the type a local's annotation `[ts, ts+tl)` NAMES: a bare type parameter of the instance
@@ -242,7 +242,9 @@ pub collect_loop_body := fn(slots : ptr(SVec), body : ptr(mut Stmt), src : ptr(u
   mut i : usize = 0
   while i < svec_len(ptr(hid)) {
     he := deref(svec_at(SlotEntry, ptr(hid), i))
-    deref(svec_at(SlotEntry, slots, he.off)).nl = he.nl
+    mut en := deref(slot_at(slots, he.off))
+    en.nl = he.nl
+    slot_put(slots, he.off, en)
     i += 1
   }
   hi := svec_len(slots)
@@ -296,8 +298,8 @@ open_payloads := fn(cts : ptr(SVec), head : Option(ptr(mut Bind))) {
 }
 close_payloads := fn(cts : ptr(SVec), from : usize) {
   for k in from..svec_len(cts) {
-    e : ptr(mut SlotEntry) = slot_at(cts, k)
-    if deref(e).ek == 251 { deref(e).ek = 252 }
+    mut e := deref(slot_at(cts, k))
+    if e.ek == 251 { e.ek = 252 ; slot_put(cts, k, e) }
   }
 }
 payload_named := fn(cts : ptr(SVec), src : ptr(u8), s : usize, n : usize) -> bool {

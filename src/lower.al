@@ -261,6 +261,9 @@ svec_at := fn(T : type, v : ptr(SVec), i : usize) -> ptr(mut T) {
 svec_len := fn(v : ptr(SVec)) -> usize { return deref(v).len }
 ## `svec_at` of a `SlotEntry`, for a caller that writes one of its fields in place.
 slot_at := fn(v : ptr(SVec), i : usize) -> ptr(mut SlotEntry) { svec_at(SlotEntry, v, i) }
+## Write entry `i` back whole. The one store a changed copy of an entry goes through: the shared IR reads a
+## `SlotEntry` through a pointer but does not store one, so only this function stays on the old emitter.
+slot_put := fn(v : ptr(SVec), i : usize, en : SlotEntry) { deref(slot_at(v, i)) = en }
 ## Drop the vector back to `n` live elements (the scoped-reservation restore: save `len`, push
 ## temp slots for a sub-expression, truncate back). Backing storage is reclaimed in bulk with the
 ## arena; truncation just resets the cursor. Mirrors `alloc::vec::truncate`.
@@ -3588,8 +3591,8 @@ take_loop_word := fn(cts : ptr(SVec), e : ptr(Expr)) {
           ## unchecked-ok: the address `bind_value_loop` recorded, compared and never read through
           at := unchecked bitcast(usize, bq)
           for i in 0..ctslots_len(cts) {
-            r : ptr(mut SlotEntry) = slot_at(cts, i)
-            if deref(r).ek == 253 and deref(r).ns == at { deref(r).is_ref = true }
+            mut r := deref(slot_at(cts, i))
+            if r.ek == 253 and r.ns == at { r.is_ref = true ; slot_put(cts, i, r) }
           }
         }
         None => {}
@@ -3647,8 +3650,8 @@ gives_loop := fn(e : ptr(Expr)) -> bool {
 forget_value_loops := fn(cts : ptr(SVec), from : usize) {
   mut i := from
   while i < ctslots_len(cts) {
-    e : ptr(mut SlotEntry) = slot_at(cts, i)
-    if deref(e).ek == 253 { deref(e).ek = 252 }
+    mut e := deref(slot_at(cts, i))
+    if e.ek == 253 { e.ek = 252 ; slot_put(cts, i, e) }
     i += 1
   }
 }
@@ -3656,8 +3659,8 @@ forget_value_loops := fn(cts : ptr(SVec), from : usize) {
 ## entry of a loop inside a loop is hidden twice.
 SLOT_HIDDEN : usize = 1099511627776
 hide_slot := fn(slots : ptr(SVec), k : usize) {
-  e : ptr(mut SlotEntry) = slot_at(slots, k)
-  if deref(e).nl != 0 { deref(e).nl = deref(e).nl + SLOT_HIDDEN }
+  mut e := deref(slot_at(slots, k))
+  if e.nl != 0 { e.nl = e.nl + SLOT_HIDDEN ; slot_put(slots, k, e) }
 }
 ## The slot map a value loop's body `[lo, hi)` is emitted over: its own locals in reach again, and any other
 ## local of the same name out of it, whether declared before the loop or after.
@@ -3669,17 +3672,17 @@ value_loop_slots := fn(out : ptr(SVec), slots : ptr(SVec), src : ptr(u8), lo : u
     i += 1
   }
   for k in lo..hi {
-    e : ptr(mut SlotEntry) = slot_at(out, k)
-    if deref(e).nl != 0 { deref(e).nl = deref(e).nl - SLOT_HIDDEN }
+    mut e := deref(slot_at(out, k))
+    if e.nl != 0 { e.nl = e.nl - SLOT_HIDDEN ; slot_put(out, k, e) }
   }
   for k in lo..hi {
     en := deref(svec_at(SlotEntry, out, k))
     if en.nl != 0 and en.nl < SLOT_HIDDEN {
       mut j : usize = 0
       while j < svec_len(out) {
-        o : ptr(mut SlotEntry) = slot_at(out, j)
-        if (j < lo or j >= hi) and deref(o).nl == en.nl {
-          if lower_ctx::streq(src, deref(o).ns, en.nl, en.ns, en.nl) { hide_slot(out, j) }
+        o := deref(slot_at(out, j))
+        if (j < lo or j >= hi) and o.nl == en.nl {
+          if lower_ctx::streq(src, o.ns, en.nl, en.ns, en.nl) { hide_slot(out, j) }
         }
         j += 1
       }
@@ -10466,7 +10469,7 @@ bin_operator_ret_struct := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)
         obt := base_type_name(src, oa.s, oa.n)
         if lower_ctx::streq(src, rbn.s, rbn.n, obt.s, obt.n) { return CSpan(s = obt.s, n = obt.n) }
       }
-      if rbn.n != 0 and struct_decl_of(decls, src, rbn.s, rbn.n) >= 0 { return rbn }
+      if rbn.n != 0 and struct_decl_of(decls, src, rbn.s, rbn.n) >= 0 { return CSpan(s = rbn.s, n = rbn.n) }
       return CSpan(s = 0, n = 0)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
@@ -20074,7 +20077,8 @@ first_param_type_span := fn(d : Decl, a : rt::Arena, src : ptr(u8)) -> CSpan {
   match d.params_head {
     Some(p0q) => {
       p0 := deref(param_p(p0q))
-      base_type_name(src, p0.ts, p0.tl)
+      b := base_type_name(src, p0.ts, p0.tl)
+      CSpan(s = b.s, n = b.n)
     }
     None => { CSpan(s = 0, n = 0) }
   }

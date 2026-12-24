@@ -7007,30 +7007,179 @@ check_loop_value_refused() {
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL loop value refused: scratch"; fail=1; return; }
   pre='P := struct { a : u64, b : u64 }
 S := struct { n : u64, s : str }
-E := enum { A, B }
 mk := fn(x : u64) -> P { P(a = x, b = 2) }
-ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }
-me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }'
+ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   _lv() { printf '%s\n%s\n' "$pre" "$2" > "$d/$1.al"; }
   _lv struct_match 'main := fn() -> u64 { k : u64 = 1 ; p : P = loop { break match k { 1 => mk(40) _ => mk(1) } } ; p.a + p.b }'
   _lv str_field 'main := fn() -> u64 { s : str = loop { break ms(1).s } ; s.len }'
   _lv local_str_field 'main := fn() -> u64 { s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; s.len }'
-  _lv enum_compared 'main := fn() -> u64 { e : E = loop { break me(2) } ; if e == E.B { return 42 } ; 1 }'
   _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
   _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
   _lv float_beside 'main := fn() -> u64 { z : f64 = 1.0 ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
   _lv field_of_loop 'main := fn() -> u64 { u64((loop { break ms(1) }).s.len) }'
   _lv str_field_store 'main := fn() -> u64 { z : f64 = 1.0 ; mut t := S(n = 1, s = "a") ; t.s = loop { break "abcd" } ; if z == 1.0 { return t.s.len } ; 1 }'
-  for n in struct_match str_field local_str_field enum_compared slice count_first_elem float_beside field_of_loop str_field_store; do
-    ## the refused construct stands on line 7, the first after the shared declarations; the refusal shows it
-    line="$(sed -n 7p "$d/$n.al")"
+  for n in struct_match str_field local_str_field slice count_first_elem float_beside field_of_loop str_field_store; do
+    ## the refused construct stands on line 5, the first after the shared declarations; the refusal shows it
+    line="$(sed -n 5p "$d/$n.al")"
     "$CC" -o "$d/$n.out" "$d/$n.al" >/dev/null 2>"$d/$n.err"; got=$?
     if [ "$got" = 0 ] || [ -e "$d/$n.out" ] || ! grep -qF "$want" "$d/$n.err" || ! grep -qF "$line" "$d/$n.err"; then
       echo "FAIL loop value refused: $n rc=$got, want a refusal naming [$want] below [$line]"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1
     fi
   done
   unset -f _lv
-  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 9 wide loop values are refused at their line"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 8 wide loop values are refused at their line"; else fail=1; fi
+}
+
+## #2193, #2245, #2246 — value loops in functions the shared IR does not build: a call through a function value,
+## a one-field struct narrower than a word, an `f64` local. x86_64 lowers them through the legacy emitter, so
+## the programs are written here and not in the corpus, whose legacy count is held at its ceiling (#1993).
+## Move each to a `run` fixture when the shared IR builds it.
+check_loop_value_runs() {
+  local d="$T/loop_value_runs" n src got bad=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL loop_value_runs: scratch"; fail=1; return; }
+  mkdir -p "$d/fnval"
+  cat > "$d/fnval/fnval.al" <<'AL'
+## #2193, Control Flow §7.2, Functions §2.3: a `break` value that calls through a function value, whose result
+## is the one its `fn` type or its lambda declares: `u64`, `u8`, `bool` and `f64`, a named function bound to
+## a local, an operand, and an element of an array of functions.
+
+add2 := fn(x : u64) -> u64 { x + 2 }
+add3 := fn(x : u64) -> u64 { x + 3 }
+main := fn() -> u64 {
+  g := fn(x : u64) -> u64 { x + 2 }
+  a : u64 = loop { break g(40) }
+  if a != 42 { return 1 }
+  b : u64 = loop { break g(39) + 1 }
+  if b != 42 { return 2 }
+  h := add2
+  c : u64 = loop { break h(40) }
+  if c != 42 { return 3 }
+  small := fn(x : u64) -> u8 { u8(x + 2) }
+  d : u8 = loop { break small(40) }
+  if u64(d) != 42 { return 4 }
+  is40 := fn(x : u64) -> bool { x == 40 }
+  e : bool = loop { break is40(40) }
+  if not e { return 5 }
+  half := fn(x : f64) -> f64 { x + 0.5 }
+  f : f64 = loop { break half(1.5) }
+  if f != 2.0 { return 6 }
+  fs : [fn(u64) -> u64; 2] = [add3, add2]
+  i : u64 = loop { break fs[1](40) }
+  if i != 42 { return 7 }
+  42
+}
+AL
+  mkdir -p "$d/narrow"
+  cat > "$d/narrow/narrow.al" <<'AL'
+## #2245, Control Flow §7.2: a struct of one field narrower than a word, plain and from a generic instance,
+## leaves a value loop whole into a binding with and without its type, an assignment, a field and a
+## struct literal.
+
+One := struct { n : u32 }
+W := struct { z : u64, o : One }
+B := fn(T : type) -> type { struct { v : T } }
+one := fn(x : u32) -> One { One(n = x) }
+box := fn(T : type, v : T) -> B(T) { B(T)(v = v) }
+use := fn(q : One) -> u64 { u64(q.n) }
+main := fn() -> u64 {
+  a : One = loop { break one(1) }
+  mut c := loop { break one(2) }
+  c = loop { break one(3) }
+  g : B(u8) = loop { break box(u8, 4) }
+  h := loop { break box(u8, 5) }
+  if use(a) != 1 or use(c) != 3 or g.v != 4 or h.v != 5 { return 1 }
+  mut w := W(z = 1, o = one(0))
+  w.o = loop { break one(6) }
+  v := W(z = 7, o = loop { break one(8) })
+  if w.z != 1 or w.o.n != 6 or v.z != 7 or v.o.n != 8 { return 2 }
+  r := loop { break one(41) }
+  use(r) + use(a)
+}
+AL
+  mkdir -p "$d/locals_f64"
+  cat > "$d/locals_f64/locals_f64.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: the locals of a value loop's body in functions x86_64 lowers from
+## the syntax tree, as an `f64` local makes it do: each has its own slot and type beside an outer local of
+## its name.
+
+P := struct { a : u64, b : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+floating := fn() -> u64 {
+  x : f64 = loop {
+    a : f64 = 40.5
+    break a + 1.5
+  }
+  if x == 42.0 { return 42 }
+  1
+}
+shadowed := fn(z : f64) -> u64 {
+  w : f64 = z
+  k : u64 = 2
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  if w == 1.0 { return x + k }
+  1
+}
+retyped := fn(z : f64) -> u64 {
+  w : f64 = z
+  p : u64 = 2
+  x : u64 = loop {
+    p := mk(38)
+    break p.a + p.b
+  }
+  if w == 1.0 { return x + p }
+  1
+}
+two := fn(z : f64) -> u64 {
+  w : f64 = z
+  a : u64 = loop {
+    k : u64 = 20
+    break k
+  }
+  b : usize = loop {
+    k : str = "abcdef"
+    break k.len
+  }
+  if w == 1.0 { return a + u64(b) + 16 }
+  1
+}
+main := fn() -> u64 {
+  if floating() != 42 { return 1 }
+  if shadowed(1.0) != 42 { return 2 }
+  if retyped(1.0) != 42 { return 3 }
+  if two(1.0) != 42 { return 4 }
+  42
+}
+AL
+  mkdir -p "$d/enum_compared"
+  cat > "$d/enum_compared/enum_compared.al" <<'AL'
+## #2245, Control Flow §7.2: an enum out of a value loop, compared with `==` and `!=` against a variant, a call
+## and another loop's value, bound and straight off the loop.
+
+E := enum { A, B }
+me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }
+bound := fn(k : u64) -> u64 { e : E = loop { break me(k) } ; if e == E.B { return 42 } ; 1 }
+direct := fn(k : u64) -> u64 { if (loop { break me(k) }) == E.B { return 42 } ; 1 }
+other := fn(k : u64) -> u64 { mut e := E.A ; e = loop { break me(k) } ; if e != me(1) { return 42 } ; 1 }
+both := fn(k : u64) -> u64 { e := loop { v := me(k) ; break v } ; g := loop { break me(2) } ; if e == g { return 42 } ; 1 }
+main := fn() -> u64 {
+  if bound(1) != 1 or direct(1) != 1 or other(1) != 1 or both(1) != 1 { return 2 }
+  if bound(2) != 42 or direct(2) != 42 or other(2) != 42 { return 3 }
+  both(2)
+}
+AL
+  for n in fnval narrow locals_f64 enum_compared; do
+    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
+    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL loop_value_runs: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "loop_value_runs $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL loop_value_runs: $n got $got want 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 4 programs answer 42 on x86_64"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -13976,7 +14125,7 @@ run issue2193_loop_value_scalars 42
 run_a64 issue2193_loop_value_scalars 42
 run_rv64 issue2193_loop_value_scalars 42
 run_wat issue2193_loop_value_scalars 42
-run issue2193_loop_value_fnval 42
+check_loop_value_runs
 run wat_labeled_value_break_aggregate 40
 run_a64 wat_labeled_value_break_aggregate 40
 run_rv64 wat_labeled_value_break_aggregate 40
@@ -13989,12 +14138,10 @@ run issue2245_loop_value_one_word 42
 run_a64 issue2245_loop_value_one_word 42
 run_rv64 issue2245_loop_value_one_word 42
 run_wat issue2245_loop_value_one_word 42
-run issue2245_loop_value_narrow 42
 run issue2246_loop_value_locals 42
 run_a64 issue2246_loop_value_locals 42
 run_rv64 issue2246_loop_value_locals 42
 run_wat issue2246_loop_value_locals 42
-run issue2246_loop_value_locals_f64 42
 run issue2246_loop_value_operand 42
 check_loop_value_refused
 run_wat wat_commented_bitcast 134
