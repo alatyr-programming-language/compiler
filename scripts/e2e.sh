@@ -11186,6 +11186,9 @@ check_ir_took ir_inst_agg pick__u64__ir_inst_agg__S2 pick__u64__ir_inst_agg__E i
 check_ir_took ir_inst_enum_app first_or__u8 first_or__i32 first_or__i64 pass__u64 is_ok__u16__u8 ok_or__u16__u8 mk__i64 main
 ## #1994: the same signatures at struct arguments; `lge` stays legacy.
 ir_inst_enum_struct_held_test
+## #1994 slice 6: instances with an `out` / `in out` parameter, a scalar one and a struct one, and their calls.
+run ir_inst_by_place 42
+check_ir_took ir_inst_by_place places scalars passed_on again main advance_by__u32 tally__u8 trade_in__u64 trade_in__u8 store_to__u64
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

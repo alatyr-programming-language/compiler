@@ -2089,11 +2089,18 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
           Some(gq) => {
             av := deref(arg_p(gq))
             if k != i1 and k != i2 and k != i3 {
-              if pm.pmode != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
+              if pm.pmode != 0 and not ast::param_by_place(pm) or ast::param_is_array(pm) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
               wko : Option(IbKS) = ib_gen_ks(bp, d, g, pm.ts, pm.tl)
               match wko {
                 Some(want) => {
-                  vo : Option(VRegId) = ib_value_at(bp, a, av.e, want)
+                  mut vo : Option(VRegId) = Option(VRegId).None
+                  if pm.pmode == 0 { vo = ib_value_at(bp, a, av.e, want) } else {
+                    ## An `out` / `in out` scalar takes the caller's place, at the type the instance gives it.
+                    mut pt : Param = pm
+                    wo : Option(IbSpan) = ib_tparam_arg(src, g, pm.ts, pm.tl)
+                    match wo { Some(w) => { pt.ts = w.s; pt.tl = w.n }; None => {} }
+                    vo = ib_arg(bp, a, e, d, pt, av.e)
+                  }
                   match vo { Some(v) => { k1 := wb_push(args, a, usize(v)) }; None => { return CallOut.CoRefused } }
                 }
                 None => {
@@ -2108,7 +2115,13 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                       ao : Option(VRegId) = ib_arg(bp, a, e, d, ps, av.e)
                       match ao { Some(v) => { k2 := wb_push(args, a, usize(v)) }; None => { return CallOut.CoRefused } }
                     }
-                    None => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
+                    None => {
+                      ## A struct or enum that names no type parameter is the same in every instance: a plain
+                      ## function's argument (`ib_arg`), when its name means the same from the caller's module.
+                      if ib_names_tparam(src, g, pm.ts, pm.tl) or not ib_gen_ty_alike(bp, d, pm) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
+                      no : Option(VRegId) = ib_arg(bp, a, e, d, pm, av.e)
+                      match no { Some(v) => { k3 := wb_push(args, a, usize(v)) }; None => { return CallOut.CoRefused } }
+                    }
                   }
                 }
               }
@@ -2261,6 +2274,12 @@ ib_gen_names := fn(src : ptr(u8), d : Decl, i1 : usize, i2 : usize, i3 : usize, 
     }
   }
   g
+}
+## Does the type of parameter `pm` of generic `d` mean the same declaration from the caller's module?
+ib_gen_ty_alike := fn(bp : ptr(mut IbB), d : Decl, pm : Param) -> bool {
+  bv : IbB = deref(bp)
+  if d.mod_len == bv.mod_n and streq(bv.src, d.mod_start, d.mod_len, bv.mod_s, bv.mod_n) { return true }
+  lower_layout::type_span_resolves_alike(bv.decls, bv.src, pm.ts, pm.tl, d.mod_start, d.mod_len, 4)
 }
 ## The kernel type of the instance's spelling `[s, s+n)` from generic declaration `d`: a bare type
 ## parameter is its written argument (resolved here, where the call wrote it); a pointer is a pointer
@@ -9481,12 +9500,30 @@ ib_names_in := fn(src : ptr(u8), ws : ptr(mut WBuf), s : usize, n : usize) -> bo
   }
   false
 }
+## The declaration a call's scalar place arguments are judged by: a plain callee, or a generic one (#1994).
+ib_place_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(u64) {
+  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  match ce { CeFn(x) => { Option(u64).Some(x) }; CeGen(g) => { Option(u64).Some(g) }; CeNo(c) => { Option(u64).None } }
+}
+## Whether parameter `pm` of declaration `di` takes the place of a scalar argument. One spelled exactly as a
+## type parameter is judged at the type the call `ah` writes for it (#1994).
+ib_param_takes_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, ah : Option(ptr(mut Arg)), pm : Param) -> bool {
+  src := ib_b_src(bp)
+  decls := ib_b_decls(bp)
+  d : Decl = deref(ib_decl_ptr(decls, di))
+  if not d.is_generic or pm.pmode == 0 { return lower_layout::param_place_scalar(pm, src, decls) }
+  g : IbGenSub = ib_call_inst(bp, a, di, ah)
+  mut pt : Param = pm
+  wo : Option(IbSpan) = ib_tparam_arg(src, g, pm.ts, pm.tl)
+  match wo { Some(w) => { pt.ts = w.s; pt.tl = w.n }; None => {} }
+  lower_layout::param_place_scalar(pt, src, decls)
+}
 ## The names a call to `[cs, cs+cl)` passes, bare, to a scalar `out` / `in out` parameter: such a local's
 ## address is passed (`ib_scalar_place_arg`), so it lives in a frame object as an address-taken one does.
 ## The callee is resolved as the call resolves it (`ib_callee_decl`); one that does not resolve marks
 ## nothing, and the call is then refused before any argument is passed.
 ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, ah : Option(ptr(mut Arg))) {
-  dio : Option(u64) = ib_callee_decl(bp, a, cs, cl)
+  dio : Option(u64) = ib_place_callee(bp, a, cs, cl)
   match dio {
     Some(di) => {
       bv : IbB = deref(bp)
@@ -9500,7 +9537,7 @@ ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
             match pp {
               Some(pq) => {
                 pm := deref(param_p(pq))
-                if lower_layout::param_place_scalar(pm, bv.src, bv.decls) and not ast::param_is_array(pm) {
+                if ib_param_takes_place(bp, a, usize(di), ah, pm) and not ast::param_is_array(pm) {
                   match deref(ga.e) {
                     Expr::Var(s, n) => {
                       k1 := wb_push(bv.ptaken, a, s)
@@ -11131,12 +11168,23 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
       Some(pq) => {
         pm := deref(param_p(pq))
         if k != i1 and k != i2 and k != i3 {
-          ## Any non-plain mode is outside slice 1: `out`/`in out`, and a fixed array (`ast::param_is_array`),
-          ## whose `ts`/`tl` spell only its element and would read as a scalar here.
-          if pm.pmode != 0 { return BuildOut.Refused }
+          ## A fixed array (`ast::param_is_array`), whose `ts`/`tl` spell only its element and would read as
+          ## a scalar here, and a slice-variadic are outside the instances built so far. An `out` / `in out`
+          ## parameter takes a plain function's convention, at the type the instance gives it.
+          if pm.pmode != 0 and not ast::param_by_place(pm) or ast::param_is_array(pm) { return BuildOut.Refused }
           pto : Option(IbInstTy) = ib_inst_ty(decls, src, g, pm.ts, pm.tl)
           match pto {
             Some(pt) => {
+              if pm.pmode != 0 {
+                ## The caller's place by its address (`ib_build_one`, #1962).
+                if ib_is_taken(bp, pm.ns, pm.nl) { why.c = Construct.CSigParamTaken; return BuildOut.Refused }
+                rv := new_param(f, a, Kty.KPtr, Sgn.SgNone)
+                ib_bind_mem_ref(bp, a, pm.ns, pm.nl, rv, pm.ns)
+                fn_set_place_scalar(f)
+                k = k + 1
+                pp = pm.next
+                continue
+              }
               pv := new_param(f, a, pt.k.ty, pt.k.sg)
               if ib_is_taken(bp, pm.ns, pm.nl) {
                 if not ib_ks_word(pt.k) { why.c = Construct.EAddrOf; return BuildOut.Refused }
