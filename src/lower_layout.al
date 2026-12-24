@@ -6129,7 +6129,7 @@ pub enum_max_arity := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
           if struct_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
             pw = struct_words(decls, src, fd.ts, fd.tl, a)
           } else if enum_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
-            pw = 1 + enum_max_arity(decls, src, fd.ts, fd.tl, a)
+            pw = 1 + enum_inst_words(decls, src, fd.ts, fd.tl, a)
           } else if str_at((src + fd.ts), fd.tl) == "str" {
             pw = 2                                   ## a `str` payload is a 2-word {ptr, len}
           }
@@ -6161,7 +6161,7 @@ enum_max_arity_of_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, a 
           if struct_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
             pw = struct_words(decls, src, fd.ts, fd.tl, a)
           } else if enum_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
-            pw = 1 + enum_max_arity(decls, src, fd.ts, fd.tl, a)
+            pw = 1 + enum_inst_words(decls, src, fd.ts, fd.tl, a)
           } else if str_at((src + fd.ts), fd.tl) == "str" {
             pw = 2
           }
