@@ -992,8 +992,9 @@ pub drop_layout_name_index := fn() { LNI_B = 0 }
 ## once for every type-shaped query so struct, enum, union, alias, brand and `@require` cannot
 ## disagree with one another:
 ##
-##   (1) a QUALIFIED spelling names its module outright (Modules §2) — nominal identity beats every
-##       rank, and it is what keeps `rt::Arena` off `base::alloc`'s same-named struct;
+##   (1) a QUALIFIED spelling names its module outright (Modules §2), its head resolved scope by scope
+##       from the spelling module (`qualified_decl_near`, #2216), then read as a whole path —
+##       nominal identity beats every rank, and it is what keeps `rt::Arena` off `base::alloc`'s same-named struct;
 ##   (2) the §3 chain — this module, then its ancestors NEAREST-first (`type_mod_rank_in`), which
 ##       includes the own-module / last-segment lib-path head match above the chain;
 ##   (3) no naming module published (an early pass) OR the name has exactly ONE declaration in the
@@ -1033,6 +1034,10 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
         if lower_attrs::decl_is_pub(src, d.name_start) { anypub = true }
       }
     }
+  }
+  if qh.n != 0 {
+    hi := qualified_decl_near(decls, src, s, nm, qh, u8(k), u8(k))
+    if hi >= 0 { return hi }
   }
   if qi >= 0 { return qi }
   ## (1b) #1751 — a qualified head that is a module ALIAS (`g := geo`, then `g::S`) names the aliased
@@ -4925,11 +4930,13 @@ pub bind_list_index := fn(bind_head : Option(ptr(mut Bind)), src : ptr(u8), ns :
 ## three call sites instead of something buried in three copies of an evaluator.
 
 ## The `Arch.<name>` right-hand side of a guard comparison, or 0/0 when `e` is not one.
-pub arch_rhs_span := fn(e : ptr(Expr), src : ptr(u8)) -> LSpan {
+pub arch_rhs_span := fn(e : ptr(Expr), src : ptr(u8)) -> LSpan { facet_rhs_span(e, src, "Arch") }
+## The `<base>.<name>` right-hand side of a guard comparison (`Os.linux` for `base` `Os`), or 0/0.
+facet_rhs_span := fn(e : ptr(Expr), src : ptr(u8), base : str) -> LSpan {
   mut r := LSpan(s = 0, n = 0)
   match deref(e) {
     Expr::Field(b, fs, fl) => {
-      if ex_var_nl(b) != 0 and str_at((src + ex_var_ns(b)), ex_var_nl(b)) == "Arch" { r = LSpan(s = fs, n = fl) }
+      if ex_var_nl(b) != 0 and str_at((src + ex_var_ns(b)), ex_var_nl(b)) == base { r = LSpan(s = fs, n = fl) }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
@@ -4939,33 +4946,35 @@ pub arch_rhs_span := fn(e : ptr(Expr), src : ptr(u8)) -> LSpan {
   r
 }
 
-## Fold a `when` condition against the arch name `arch`: 1 = the decl is KEPT, 0 = guarded out,
-## -1 = not foldable (also "kept", by every caller's reading). Ops: 20 `==`, 28 `!=`, 42 `not`,
+## Fold a `when` condition against the arch name `arch` and the operating-system name `os` (Tooling §2.7,
+## #2212): 1 = the decl is KEPT, 0 = guarded out, -1 = not foldable (also "kept", by every caller's reading). Ops: 20 `==`, 28 `!=`, 42 `not`,
 ## 40 `and`, 41 `or`.
-pub arch_guard_fold := fn(cond : ptr(Expr), src : ptr(u8), arch : str) -> i64 {
+pub target_guard_fold := fn(cond : ptr(Expr), src : ptr(u8), arch : str, os : str) -> i64 {
   mut r := 0 - 1
   match deref(cond) {
     Expr::Bin(op, l, rr) => {
-      an := arch_rhs_span(rr, src)
+      mut an := arch_rhs_span(rr, src)
+      mut want := arch
+      if an.n == 0 { an = facet_rhs_span(rr, src, "Os"); want = os }
       if an.n != 0 {
-        eq := str_at((src + an.s), an.n) == arch
+        eq := str_at((src + an.s), an.n) == want
         if op == 20 { if eq { r = 1 } else { r = 0 } }
         if op == 28 { if eq { r = 0 } else { r = 1 } }
       }
       if an.n == 0 and op == 42 {
-        lv := arch_guard_fold(l, src, arch)
+        lv := target_guard_fold(l, src, arch, os)
         if lv == 1 { r = 0 }
         if lv == 0 { r = 1 }
       }
       if an.n == 0 and op == 40 {
-        lv := arch_guard_fold(l, src, arch)
-        rv := arch_guard_fold(rr, src, arch)
+        lv := target_guard_fold(l, src, arch, os)
+        rv := target_guard_fold(rr, src, arch, os)
         if lv == 0 or rv == 0 { r = 0 }
         if lv == 1 and rv == 1 { r = 1 }
       }
       if an.n == 0 and op == 41 {
-        lv := arch_guard_fold(l, src, arch)
-        rv := arch_guard_fold(rr, src, arch)
+        lv := target_guard_fold(l, src, arch, os)
+        rv := target_guard_fold(rr, src, arch, os)
         if lv == 1 or rv == 1 { r = 1 }
         if lv == 0 and rv == 0 { r = 0 }
       }
@@ -4978,16 +4987,16 @@ pub arch_guard_fold := fn(cond : ptr(Expr), src : ptr(u8), arch : str) -> i64 {
   r
 }
 
-## Apply every decl's `when` guard for the arch `arch`: a decl that folds to 0 is REWRITTEN in place
-## into an inert record (`name_len = 0`, no params, no body), which is how the backends make it
+## Apply every decl's `when` guard for the arch `arch` and the operating system `os`: a decl that folds
+## to 0 is REWRITTEN in place into an inert record (`name_len = 0`, no params, no body), which is how the backends make it
 ## invisible to name lookup without moving the vector.
-pub apply_when_guards := fn(decls : ptr(rt::Vec), src : ptr(u8), arch : str) {
+pub apply_when_guards := fn(decls : ptr(rt::Vec), src : ptr(u8), arch : str, os : str) {
   cnt := rt::vec_len(deref(decls))
   mut i : usize = 0
   while i < cnt {
     dg := deref(decl_get(decls, i))
     if unchecked bitcast(usize, dg.when_cond) != 0 {
-      if arch_guard_fold(dg.when_cond, src, arch) == 0 {
+      if target_guard_fold(dg.when_cond, src, arch, os) == 0 {
         gh := rt::vec_get(deref(decls), i)
         gdp : ptr(mut Decl) = unchecked bitcast(ptr(mut Decl), gh)
         deref(gdp) = Decl(name_start = dg.name_start, name_len = 0, value = dg.value,
@@ -5889,6 +5898,57 @@ pub try_success_disc := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
   res
 }
 
+## The declaration `nm` of a kind in `[klo, khi]` (`DECL_KIND_*`) in the module the path head `qh` names
+## where it is spelled at `s`, else -1. The head resolves scope by scope outwards (`qm_resolve`): in
+## `geo::os`, `kinds::Er` is the alias `kinds` of `geo::os` if there is one, else the `Er` of its child
+## `kinds`, else of `geo::kinds`, the package root last (Modules §3; Declarations §5, #2216). No cache.
+qualified_decl_near := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, nm : LSpan, qh : LSpan, klo : u8, khi : u8) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, nm.s, nm.n)
+  jce := lni_hi(decls, cnt, th)
+  ## The scope walk reads the module tree at every step, so it runs only when it can choose: with one
+  ## candidate, declared in the module `qh` spells in full, every order of the scopes answers it.
+  mut hits : usize = 0
+  mut whole : i64 = -1
+  mut jc := lni_lo(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    d := deref(decl_get(decls, i))
+    if d.kind >= klo and d.kind <= khi and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      hits += 1
+      if type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { whole = i64(i) }
+    }
+  }
+  if hits == 0 or hits == 1 and whole >= 0 { return whole }
+  nmod := type_naming_at(src, s)
+  mut q := QualMod.Unbound
+  match nmod {
+    Some(m) => { q = qm_resolve(decls, src, m.s, m.l, qh, 0) }
+    None => {}
+  }
+  mut ms : usize = 0
+  mut ml : usize = 0
+  mut path := false
+  match q {
+    QualMod::Module(a, b) => { ms = a; ml = b }
+    QualMod::Text(a, b) => { ms = a; ml = b; path = true }
+    QualMod::Unbound => { return 0 - 1 }
+    QualMod::Unresolved => { return 0 - 1 }
+  }
+  jc = lni_lo(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    d := deref(decl_get(decls, i))
+    if d.kind >= klo and d.kind <= khi and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if path and type_module_eq(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+      if not path and qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+    }
+  }
+  0 - 1
+}
+
 ## Module-exact enum lookup for a qualified generic TYPE ARGUMENT. This is intentionally separate
 ## from the legacy tail-only `enum_decl_of`: changing every qualified annotation in the self-host
 ## tree is a broader namespace migration. The generic substitution path calls this helper only for
@@ -5898,6 +5958,8 @@ pub qualified_enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize,
   qh := type_path_head(src, s, n)
   if qh.n == 0 { return enum_decl_of(decls, src, s, n) }
   nm := name_tail(src, s, n)
+  hi := qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_ENUM, DECL_KIND_ENUM)
+  if hi >= 0 { return hi }
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, nm.s, nm.n)
   je := lni_hi(decls, cnt, th)
@@ -5942,6 +6004,8 @@ pub qualified_type_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   qh := type_path_head(src, s, n)
   if qh.n == 0 { return -1 }
   nm := name_tail(src, s, n)
+  hi := qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_STRUCT, DECL_KIND_ENUM)
+  if hi >= 0 { return hi }
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, nm.s, nm.n)
   je := lni_hi(decls, cnt, th)
@@ -6129,7 +6193,7 @@ pub enum_max_arity := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
           if struct_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
             pw = struct_words(decls, src, fd.ts, fd.tl, a)
           } else if enum_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
-            pw = 1 + enum_max_arity(decls, src, fd.ts, fd.tl, a)
+            pw = 1 + enum_inst_words(decls, src, fd.ts, fd.tl, a)
           } else if str_at((src + fd.ts), fd.tl) == "str" {
             pw = 2                                   ## a `str` payload is a 2-word {ptr, len}
           }
@@ -6161,7 +6225,7 @@ enum_max_arity_of_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, a 
           if struct_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
             pw = struct_words(decls, src, fd.ts, fd.tl, a)
           } else if enum_decl_of(decls, src, fd.ts, fd.tl) >= 0 {
-            pw = 1 + enum_max_arity(decls, src, fd.ts, fd.tl, a)
+            pw = 1 + enum_inst_words(decls, src, fd.ts, fd.tl, a)
           } else if str_at((src + fd.ts), fd.tl) == "str" {
             pw = 2
           }
@@ -7935,6 +7999,17 @@ pub enum_inst_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
     }
   }
   mx
+}
+
+## The PAYLOAD words a value of the enum type named at `[s, n]` occupies on the backends that lay it
+## out in machine words: the instance's own count (`enum_inst_words`), which reads the type arguments
+## that follow the head, so `Result(u64, E)` counts the words of `E` and not the one word of its
+## parameter (#2217). Never less than the declaration's count, which is all a bare head can answer.
+pub enum_payload_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> usize {
+  iw := enum_inst_words(decls, src, s, n, a)
+  dw := enum_max_arity(decls, src, s, n, a)
+  if iw > dw { return iw }
+  dw
 }
 
 ## The (substituted) TYPE-name span of the FIRST payload of variant `[vs, vn)` of the enum whose

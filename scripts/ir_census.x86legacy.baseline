@@ -231,5 +231,5 @@
 # `## expect:` and does not print.
 src=657
 lib=945
-corpus=2065
+corpus=2064
 refused=321

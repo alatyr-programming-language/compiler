@@ -710,6 +710,17 @@ pub target_arch_name := fn() -> str {
   "<none>"
 }
 
+## The published `target.os` as the `Os` variant name, the same inverse for the `Os` rows (#2212).
+pub target_os_name := fn() -> str {
+  if TARGET_OS == 0 { return "linux" }
+  if TARGET_OS == 1 { return "android" }
+  if TARGET_OS == 2 { return "windows" }
+  if TARGET_OS == 3 { return "macos" }
+  if TARGET_OS == 4 { return "freebsd" }
+  if TARGET_OS == 5 { return "none" }
+  "<none>"
+}
+
 target_model_current_code := fn(facet : str) -> usize {
   if facet == "arch" { return TARGET_ARCH }
   if facet == "os" { return TARGET_OS }
