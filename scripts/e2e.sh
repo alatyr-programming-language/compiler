@@ -7478,6 +7478,37 @@ main := fn() -> u64 {
   1
 }
 AL
+  mkdir -p "$d/store_place"
+  cat > "$d/store_place/store_place.al" <<'AL'
+## #2049, Memory §4.3, Grammar §3.3: the place of a field store is an expression, so what is used only in it is
+## emitted: a function, a generic instance and a string literal. Each was an undefined reference at link.
+## #2193: a value loop's body and its `break` value get their omitted default argument too.
+Box := struct { v : u64, w : u64 }
+mut seen : u64 = 0
+at := fn(p : ptr(mut Box)) -> ptr(mut Box) { seen = seen + 1 ; return p }
+idp := fn(T : type, p : ptr(mut T)) -> ptr(mut T) { return p }
+add := fn(a : u64, b : u64 = 10) -> u64 { a + b }
+named := fn(p : ptr(mut Box), n : str) -> ptr(mut Box) { seen = seen + u64(n.len) ; return p }
+main := fn() -> u64 {
+  mut b := Box(v = 0, w = 0)
+  mut p := ptr(mut b)
+  deref(at(p)).v = 5
+  if b.v != 5 or seen != 1 { return 1 }
+  deref(idp(Box, p)).w = 6
+  if b.w != 6 { return 2 }
+  deref(named(p, "abc")).v = 7
+  if b.v != 7 or seen != 4 { return 3 }
+  mut w : u64 = 0
+  z : u64 = loop {
+    w = add(0)
+    break w
+  }
+  if z != 10 { return 4 }
+  t : u64 = loop { break add(1) }
+  if t != 11 { return 5 }
+  42
+}
+AL
   mkdir -p "$d/literals_f64"
   cat > "$d/literals_f64/literals_f64.al" <<'AL'
 ## #2193: a string literal that stands only in a `break` value or in the body of a value loop, in a function
@@ -7538,8 +7569,9 @@ labelled 40 x86 a64 rv64 wasm
 nested_f64 42 x86
 inlined 42 x86
 literals_f64 42 x86
+store_place 42 x86
 ROWS
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 12 programs answer on their backends ($ran runs)"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 13 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 _e2e_arm() {
