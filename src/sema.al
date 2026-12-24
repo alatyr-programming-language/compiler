@@ -6875,8 +6875,19 @@ sema_arr_surely_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, 
     eb := targ_arr_elem(src, bs, bn)
     return sema_arr_surely_differ(src, ea.s, ea.n, eb.s, eb.n)
   }
-  if sema_prim_name(src, as, an) and sema_prim_name(src, bs, bn) { return str_at((src + as), an) != str_at((src + bs), bn) }
+  if sema_prim_name(src, as, an) and sema_prim_name(src, bs, bn) { return sema_prims_differ(src, as, an, bs, bn) }
   false
+}
+## Whether two primitive names (`sema_prim_name`) name two types. Types §7: `usize` and `isize` are
+## aliases of the target's `uint(word_bits)` / `sint(word_bits)`, and every target here has 64-bit words,
+## so `usize` is `u64` and `isize` is `i64`. Every check that tells two primitives apart asks this.
+sema_prims_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : usize) -> bool {
+  sema_prim_canon(str_at((src + as), an)) != sema_prim_canon(str_at((src + bs), bn))
+}
+sema_prim_canon := fn(w : str) -> str {
+  if w == "usize" { return "u64" }
+  if w == "isize" { return "i64" }
+  w
 }
 
 sema_wrapper_payload_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
@@ -6885,6 +6896,235 @@ sema_wrapper_payload_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto
   if not kind_is_wrapper(wt.kind) { return false }
   lv := deref(locals)
   sema_wrapper_value_type_concrete(decls, upto, src, ann_s, ann_n, lv.mod_s, lv.mod_l)
+}
+
+## Issue #1657 / Declarations §3.1, Types §4.1 — what a type argument certainly is: a primitive (its own
+## name), `Option`/`Result` with no declaration in reach, a pointer, a comptime number, or a declared struct,
+## enum, union or brand (its declaration). A type parameter, an alias, a tuple, an array, a function type or
+## an unresolved name is open: never judged. So is a name whose declaration is not settled for certain
+## (`sema_type_decl_certain`).
+SemaTargCls := enum { StOpen, StPrim, StWrap, StPtr, StNum, StDecl(usize) }
+sema_targ_cls := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> SemaTargCls {
+  bn := base_type_name(src, s, n)
+  if bn.n == 0 { return SemaTargCls.StOpen }
+  if sema_dec_digits(src, bn.s, bn.n) { return SemaTargCls.StNum }
+  ## Types §7: `uint(64)` is `u64` and `uint(192)` a struct, so the head alone settles nothing.
+  if str_at((src + bn.s), bn.n) == "uint" or str_at((src + bn.s), bn.n) == "sint" { return SemaTargCls.StOpen }
+  di := lower_layout::targ_decl(decls, src, bn.s, bn.n)
+  if di < 0 {
+    if sema_prim_name(src, bn.s, bn.n) or str_at((src + bn.s), bn.n) == "str" {
+      ## a program's own `u8 := …` that no branch above follows hides the primitive
+      if str_at((src + bn.s), bn.n) != "bool" and str_at((src + bn.s), bn.n) != "f64" and sema_named_count(decls, src, bn.s, bn.n) != 0 { return SemaTargCls.StOpen }
+      return SemaTargCls.StPrim
+    }
+    if str_at((src + bn.s), bn.n) == "ptr" { return SemaTargCls.StPtr }
+    if str_at((src + bn.s), bn.n) == "Option" or str_at((src + bn.s), bn.n) == "Result" { return SemaTargCls.StWrap }
+    return SemaTargCls.StOpen
+  }
+  d := deref(decl_get(decls, usize(di)))
+  if not sema_type_decl_certain(decls, src, bn.s, bn.n, d) { return SemaTargCls.StOpen }
+  if d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM { return SemaTargCls.StDecl(usize(di)) }
+  if sema_brand_is_decl(src, d.name_start, d.name_len) { return SemaTargCls.StDecl(usize(di)) }
+  SemaTargCls.StOpen
+}
+## How many declarations of the program carry the name `[s, s+n)`, in any module and of any kind.
+sema_named_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> usize {
+  cnt := rt::vec_len(deref(decls))
+  mut hits : usize = 0
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, s, n) { hits += 1 }
+    i = sni_next(decls, i)
+  }
+  hits
+}
+## Whether the type name `[s, s+n)` certainly denotes `d`, the declaration `targ_decl` ranked first for it.
+## That ranking does not follow a projection (`(T) := a`) or a re-export (`pub T := a::T`), so with several
+## declarations of the name an unrelated module's one can answer. Certain: the only declaration of the name,
+## or a bare name whose one declaration in the module that spells it is `d`.
+sema_type_decl_certain := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, d : Decl) -> bool {
+  if sema_named_count(decls, src, d.name_start, d.name_len) == 1 { return true }
+  if sema_colon_pos(src, s, n) >= 0 { return false }
+  sm : Option(lower_layout::ModSpan) = lower_layout::spelling_module_at(src, s)
+  match sm {
+    Some(m) => {
+      if not sema_mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) { return false }
+      return sema_named_count_in(decls, src, s, n, m.s, m.l) == 1
+    }
+    None => {}
+  }
+  false
+}
+## `sema_named_count` within the module `[ms, ms+ml)`.
+sema_named_count_in := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ms : usize, ml : usize) -> usize {
+  cnt := rt::vec_len(deref(decls))
+  mut hits : usize = 0
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, s, n) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { hits += 1 }
+    i = sni_next(decls, i)
+  }
+  hits
+}
+## Whether the types `[xs, xs+xn)` and `[ys, ys+yn)` are CERTAINLY different: two classes, two primitives,
+## two numbers, two declarations, or one declaration (or pointer) whose arguments certainly differ (`F(A)`
+## and `F(B)` are distinct, Types §4.1). Each name is resolved from the module that spells it. A pointer's
+## `mut` is not judged.
+sema_types_surely_differ := fn(decls : ptr(rt::Vec), src : ptr(u8), xs : usize, xn : usize, ys : usize, yn : usize, depth : usize) -> bool {
+  if xn == 0 or yn == 0 or depth > 6 { return false }
+  xc : SemaTargCls = sema_targ_cls(decls, src, xs, xn)
+  yc : SemaTargCls = sema_targ_cls(decls, src, ys, yn)
+  xb := base_type_name(src, xs, xn)
+  yb := base_type_name(src, ys, yn)
+  match xc {
+    StOpen => { return false }
+    StPrim => {
+      match yc {
+        StOpen => { return false }
+        StPrim => { return sema_prims_differ(src, xb.s, xb.n, yb.s, yb.n) }
+        StWrap | StPtr | StNum | StDecl => { return true }
+      }
+    }
+    StWrap => {
+      match yc {
+        StOpen | StDecl => { return false }
+        StWrap => { if str_at((src + xb.s), xb.n) != str_at((src + yb.s), yb.n) { return true } }
+        StPrim | StPtr | StNum => { return true }
+      }
+    }
+    StNum => {
+      match yc {
+        StOpen => { return false }
+        StNum => { return sema_dec_differ(src, xb.s, xb.n, yb.s, yb.n) }
+        StPrim | StWrap | StPtr | StDecl => { return true }
+      }
+    }
+    StPtr => {
+      match yc {
+        StOpen => { return false }
+        StPtr => {}
+        StPrim | StWrap | StNum | StDecl => { return true }
+      }
+    }
+    StDecl(xd) => {
+      match yc {
+        StOpen | StWrap => { return false }
+        StDecl(yd) => { if xd != yd { return true } }
+        StPrim | StPtr | StNum => { return true }
+      }
+    }
+  }
+  mut i : usize = 0
+  loop {
+    xa := typearg_at(src, xb.s, xb.n, i)
+    ya := typearg_at(src, yb.s, yb.n, i)
+    if xa.n == 0 or ya.n == 0 { break }
+    xm := sema_spell_unmut(xa.s, xa.n, src)
+    ym := sema_spell_unmut(ya.s, ya.n, src)
+    if sema_types_surely_differ(decls, src, xm.s, xm.n, ym.s, ym.n, depth + 1) { return true }
+    i += 1
+  }
+  false
+}
+## The type of `v` as its source spells it: a direct call's declared result, a local's or parameter's own
+## annotation (or the wrapper type its initializing call recorded), or the type a variant is taken from
+## (`Option(u8).Some(1)`). Every other value has none here. Trailing text after the type is harmless: the
+## readers above take the head and its parenthesized arguments.
+sema_value_type_text := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> VSpan {
+  none := VSpan(s = 0, n = 0)
+  cs := expr_call_callee_span(v)
+  if cs.n != 0 {
+    if ecallee_is(cs.s) or ast::span_is_synthetic(cs.s) or not sema_direct_named_call(src, cs.s, cs.n) { return none }
+    if sema_colon_pos(src, cs.s, cs.n) < 0 and nloc != 0 and local_in(locals, nloc, src, cs.s, cs.n) { return none }
+    sp : ir::TySpell = sema_spell_call(v, cs.s, cs.n, expr_call_arity(v), decls, src)
+    if not sema_spell_text(sp) or sema_spell_mentions_env(sp, decls, src) { return none }
+    return VSpan(s = sp.s, n = sp.n)
+  }
+  vs := expr_var_span(v)
+  if vs.n != 0 {
+    mut at : usize = 0
+    mut seen : usize = 0
+    for i in 0..nloc {
+      l := lvec_at(locals, i)
+      if streq(src, l.ns, l.nl, vs.s, vs.n) {
+        seen += 1
+        at = i
+      }
+    }
+    ## An ended block's local stays in the set (#1003): with two of one name, which one is meant is not known.
+    ## Nor is it with a module-level value of that name: after the block the name means that value again.
+    if seen != 1 or sema_named_count(decls, src, vs.s, vs.n) != 0 { return none }
+    b := lvec_at(locals, at)
+    if ast::span_is_synthetic(b.ns) { return none }
+    ann := local_type_span(src, b.ns, b.nl)
+    if ann.n != 0 { return VSpan(s = ann.s, n = ann.n) }
+    lk := local_lookup(locals, nloc, src, vs.s, vs.n)
+    if kind_is_wrapper(lk.ty.kind) { return VSpan(s = lk.ty.ns, n = lk.ty.nl) }
+    return none
+  }
+  match deref(v) {
+    Expr::EnumLit(es, el, evs, evl, np, ph) => { return VSpan(s = es, n = el) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  none
+}
+## Whether some function the call `[cs, cs+cn)` may mean returns the type `[as, as+an)`, as far as is
+## known. A name with several functions is an overload set (Functions §1.4), chosen by argument types that
+## the record of the call's type does not weigh, so each of its functions is asked: the ones of the written
+## name in any module, and through an alias the ones of the name the alias leads to.
+sema_overload_may_return := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cn : usize, na : usize, as : usize, an : usize) -> bool {
+  mut ts := cs
+  mut tn := cn
+  cp := sema_colon_pos(src, cs, cn)
+  if cp >= 0 { ts = cs + usize(cp) + 2; tn = cn - usize(cp) - 2 }
+  if sema_overload_named_may_return(decls, src, ts, tn, as, an) { return true }
+  SEMA_REC_NA = na + 1
+  di := sema_rec_decl(decls, src, cs, cn, true)
+  SEMA_REC_NA = 0
+  match di {
+    Some(i) => {
+      d := deref(decl_get(decls, usize(i)))
+      if not streq(src, d.name_start, d.name_len, ts, tn) { return sema_overload_named_may_return(decls, src, d.name_start, d.name_len, as, an) }
+    }
+    None => {}
+  }
+  false
+}
+sema_overload_named_may_return := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, as : usize, an : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  mut fns : usize = 0
+  mut may := false
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) and streq(src, d.name_start, d.name_len, s, n) and not guard_is_false(d, src) {
+      fns += 1
+      if d.is_generic or not sema_types_surely_differ(decls, src, as, an, d.ret_ts, d.ret_tl, 0) { may = true }
+    }
+    i = sni_next(decls, i)
+  }
+  ## a single function was judged by the caller, with the call's own type arguments
+  fns > 1 and may
+}
+## Issue #1657 / Declarations §3.1 — a value of one generic instance does not initialize a binding annotated
+## with another: `o : Option(F) = mk()` with `mk() -> Option(B)`. Both sides must be written with type
+## arguments; everything not certainly different is left to the checks beside the caller.
+sema_instance_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
+  if ann_n == 0 { return false }
+  ab := base_type_name(src, ann_s, ann_n)
+  if ab.n == 0 or typearg_at(src, ab.s, ab.n, 0).n == 0 { return false }
+  vt := sema_value_type_text(v, decls, src, locals, nloc)
+  if vt.n == 0 { return false }
+  vb := base_type_name(src, vt.s, vt.n)
+  if vb.n == 0 or typearg_at(src, vb.s, vb.n, 0).n == 0 { return false }
+  if not sema_types_surely_differ(decls, src, ann_s, ann_n, vt.s, vt.n, 0) { return false }
+  cs := expr_call_callee_span(v)
+  cs.n == 0 or not sema_overload_may_return(decls, src, cs.s, cs.n, expr_call_arity(v), ann_s, ann_n)
 }
 
 ## Return the semantic mismatch for a direct wrapper call entering a concrete return sink. Keep the
@@ -17582,6 +17822,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           ## `tv.tag` above is 0 for a literal whose `check_expr` arm does not dispatch, so the
           ## annotation constrained nothing. Located at the binding's own name span.
           if ann.n != 0 and ann_lit_incompatible(lit_dtag, lbv_lit_tag(v)) { bad_decl = true }
+          ## Issue #1657 — another instance of a generic type (`Option(B)` for `Option(F)`).
+          if sema_instance_binding_bad(v, decls, src, locals, cnt, ann.s, ann.n) { bad_decl = true }
           ## TYP-13: a float-spelled literal is never an integer initializer, while an integer
           ## literal in f32/f64 context must be exactly representable in that format.
           if ann.n != 0 and float_lit_into_integer_bad(src, lit_ts, lit_tl, v) { bad_decl = true }
@@ -20868,7 +21110,7 @@ sema_guard_pred_resolve := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
 ## positionally to the call args `ah`, each first resolved through the caller instance's `tp`), then recurse
 ## `sema_guard_fold_inst`. Byte-mirror of `lower::guard_pred_call_fold`; the `SGuardTP` is built as THIS fn's
 ## OWN top-level local (the lean-lower aggregate-local frame-home rule the lower's helper also observes).
-sema_guard_pred_call_fold := fn(be : ptr(Expr), ph : Option(ptr(mut Param)), ah : Option(ptr(mut Arm)), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> i64 {
+sema_guard_pred_call_fold := fn(be : ptr(Expr), ph : Option(ptr(mut Param)), ah : Option(ptr(mut Arg)), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> i64 {
   mut i1s := 0
   mut i1l := 0
   mut t1s := 0

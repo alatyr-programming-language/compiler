@@ -12860,6 +12860,18 @@ run lone_underscore_discard 42
 run_a64 lone_underscore_discard 42
 run_rv64 lone_underscore_discard 42
 run_wat lone_underscore_discard 42
+## #1657 (Declarations §3.1, Types §4.1): a value of one generic instance does not initialize a binding
+## annotated with another. The parent accepted all five and ran them (the narrower one to 44, from 300).
+check_build_located reject_issue1657_option_other_brand 9 "type mismatch"
+check_build_located reject_issue1657_option_narrower 7 "type mismatch"
+check_build_located reject_issue1657_result_error_type 9 "type mismatch"
+check_build_located reject_issue1657_user_generic_nested 8 "type mismatch"
+check_build_located reject_issue1657_variant_of_other_instance 5 "type mismatch"
+run issue1657_same_instance_accepted 42
+run_a64 issue1657_same_instance_accepted 42
+run_rv64 issue1657_same_instance_accepted 42
+run_wat issue1657_same_instance_accepted 42
+check_build_located reject_issue1657_after_unsettled_sources 27 "type mismatch"
 ## #1979 (MEM-15, Functions §5.5): an elided `ptr(mut Arena)` filled from a `std::os::OsArena` ambient
 ## built and ran to 42 on the parent; it is now refused at the call, naming both types. The controls,
 ## an `Arena` ambient in each spelling and an explicit argument, keep answering 42.
