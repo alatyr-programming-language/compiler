@@ -6658,7 +6658,11 @@ global_init_value := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> i
       if op == 19 { res = unchecked (lv / rv) }
       if op == 29 { res = unchecked (lv % rv) }
     }
-    Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+    ## #1960: `B(v)` of a brand is `v`'s word (Types §4.4); any other call has no static word here.
+    Expr::Call(cs, cl, n, ah) => {
+      match lower_layout::brand_ctor_value(decls, src, e) { Some(v) => { res = global_init_value(v, decls, src) }; None => {} }
+    }
+    Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
@@ -12996,7 +13000,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     if gv_i < nargs {
       gv_e := arg_expr_at(args_head, gv_i, a)
       mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-      if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+      if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
       if gv_ty.n != 0 {
         gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
         gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
@@ -18573,19 +18577,21 @@ generic_value_arg_idx := fn(args_head : Option(ptr(mut Arg)), decls : ptr(rt::Ve
   leading_type_arg_count(args_head, decls, src, a)
 }
 
-## A struct LITERAL's static type span — its constructor NAME `S` (the `(` sits past `cl`), the same
-## fact `expr_type_span`'s `StructLit` arm reads on the emit side. 0/0 for every other expression.
+## The type a constructor expression names: `S` of a struct literal `S(…)` (the `(` sits past `cl`), `E` of
+## an enum literal `E.V(…)` (#2134: an untyped `E.One(7)` left a generic overload set to its last member).
+## 0/0 for every other expression.
 ## Split out so the mono PRE-PASS and the EMIT pass type a generic call's first value argument
 ## through the SAME ladder (#472): the receiver pair `recv_full_pre`/`recv_full_emit` plus this. A
 ## shape one pass can type and the other cannot is not a harmless miss — it makes the recorded
 ## instance and the emitted call name different symbols, which was measured while building this fix
 ## as `undefined reference to repA__pick__u64__type_A` (the emit side read a struct literal that the
 ## pre-pass's Var-only resolver declined).
-struct_lit_type_span := fn(e : ptr(Expr)) -> CSpan {
+ctor_type_span := fn(e : ptr(Expr)) -> CSpan {
   match deref(e) {
     Expr::StructLit(cs, cl, nf, fhead) => { return CSpan(s = cs, n = cl) }
+    Expr::EnumLit(es, el, vs, vl, np, phead) => { return CSpan(s = es, n = el) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CSpan(s = 0, n = 0) }
   }
@@ -18610,7 +18616,8 @@ generic_sig_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs 
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
   if generic_overload_set_count(decls, src, gd.name_start, gd.name_len, gd.mod_start, gd.mod_len) < 2 { return gi }
   csb := self_param_base(decls, src, gi, a)
-  if lower_ctx::streq(src, csb.s, csb.n, vbs, vbl) { return gi }
+  vb := CSpan(s = vbs, n = vbl)
+  if overload_type_eq(src, csb, vb) { return gi }
   cnt := rt::vec_len(deref(decls))
   mut best := gi
   for i in 0..cnt {
@@ -18619,7 +18626,7 @@ generic_sig_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs 
        and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len)
        and lower_ctx::streq(src, d.mod_start, d.mod_len, gd.mod_start, gd.mod_len) {
       psb := self_param_base(decls, src, i64(i), a)
-      if psb.n != 0 and lower_ctx::streq(src, psb.s, psb.n, vbs, vbl) {
+      if psb.n != 0 and overload_type_eq(src, psb, vb) {
         ntpc := tparam_count(decls, i64(i), src, a)
         if d.arity == nargs or (ltac == 0 and d.arity >= ntpc and d.arity - ntpc == nargs) { best = i64(i) }
       }
@@ -20170,6 +20177,20 @@ norm_type_eq := fn(src : ptr(u8), s0 : usize, n0 : usize, s1 : usize, n1 : usize
   norm_type_str(src, s0, n0) == norm_type_str(src, s1, n1)
 }
 
+## Do two type heads name one type? By their text, else through the aliases of each (Declarations §1.3:
+## `F := E` makes `F` the type `E`), so `F.One(7)` selects the member declared with `e : E` (#2134).
+overload_type_eq := fn(src : ptr(u8), x : CSpan, y : CSpan) -> bool {
+  if norm_type_eq(src, x.s, x.n, y.s, y.n) { return true }
+  ux := mono_targ_unalias(src, x.s, x.n)
+  uy := mono_targ_unalias(src, y.s, y.n)
+  bx := base_type_name(src, ux.s, ux.n)
+  by := base_type_name(src, uy.s, uy.n)
+  if norm_type_eq(src, bx.s, bx.n, by.s, by.n) { return true }
+  ## `m::E` and `E` are one type when they name one declaration
+  dx := mono_targ_decl(src, bx.s, bx.n)
+  dx >= 0 and dx == mono_targ_decl(src, by.s, by.n)
+}
+
 ## Emit a decl's FULL per-signature suffix `__<t0>_<t1>_…` (each parameter's normalized base type).
 ## Both the definition and the resolved CALL emit this for the SAME decl, so overloads differing in
 ## ANY parameter position get distinct, matching labels (§1 item 3). `a` is the arena holding the
@@ -20209,7 +20230,8 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
 }
 
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
-## (`expr_type_span`) must equal the corresponding parameter's normalized base type; an argument
+## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
+## normalized base type; an argument
 ## whose type is not inferable (a bare literal) matches any parameter (a wildcard). Parameters live
 ## in `deref(cx.mar)`; the Arg nodes live in the emit arena `a`.
 overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> bool {
@@ -20223,10 +20245,11 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
           Some(gq) => {
             pm := deref(param_p(pq))
             an := deref(arg_p(gq))
-            at := expr_type_span(an.e, cx)
+            mut at := expr_type_span(an.e, cx)
+            if at.n == 0 { at = ctor_type_span(an.e) }
             if at.n != 0 {
               pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not norm_type_eq(cx.src, at.s, at.n, pb.s, pb.n) { return false }
+              if not overload_type_eq(cx.src, at, pb) { return false }
             } else if arg_is_num_literal(an.e) {
               ## a bare integer/bool literal defaults to an integer type — it can only match an integer
               ## scalar parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the
@@ -22917,7 +22940,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         if gv_i < nargs {
           gv_e := arg_expr_at(args_head, gv_i, a)
           mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-          if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+          if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
           if gv_ty.n != 0 {
             gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
             gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
@@ -31110,7 +31133,7 @@ ra_env_init := fn(a : rt::Arena) {
 mut IRV_S : [usize; 64] = [0; 64]
 mut IRV_L : [usize; 64] = [0; 64]
 mut IRV_V : [usize; 64] = [0; 64]
-mut IRV_N := 0        ## recorded named vregs
+mut IRV_N : usize = 0        ## recorded named vregs
 mut IRV_NEXT : usize = 0    ## next fresh vreg id (named + temps)
 mut IRL_N : usize = 0      ## next fresh IR-internal label id (< 16)
 
@@ -31122,7 +31145,7 @@ mut IRC_CS : [usize; 32] = [0; 32]   ## callee-name span start
 mut IRC_CL : [usize; 32] = [0; 32]   ## callee-name span length
 mut IRC_MS : [usize; 32] = [0; 32]   ## enclosing module span start (caller's module)
 mut IRC_ML : [usize; 32] = [0; 32]   ## enclosing module span length
-mut IRC_N := 0                        ## recorded calls (< 32)
+mut IRC_N : usize = 0                ## recorded calls (< 32)
 ## An argument-lowering STACK: each `ir_lower_call` lowers its args to operands (nested calls resolve
 ## fully + pop before an outer call records its own args), then moves them into the SysV arg registers.
 ## A stack (not a flat per-call array) so a nested call `f(a, g(b), c)` never clobbers the outer call's
@@ -31139,7 +31162,7 @@ mut IRCA_TOP : usize = 0
 ## slot and PUSHES the scalar result), then `popq %rax` delivers it — exactly the call-return staging, so
 ## the following `mov <vreg>, %rax` copies it into the result vreg.
 mut IRBR_E : [usize; 16] = [0; 16]
-mut IRBR_N := 0
+mut IRBR_N : usize = 0
 
 ## COMMIT 6d — per-fn STATEMENT-BARRIER side-table. A STATEMENT the scalar-leaf IR does NOT model (this
 ## commit: an inline SCALAR array local's array-literal INIT `ys := [10,20,3,9]`) is emitted through the
@@ -31149,7 +31172,7 @@ mut IRBR_N := 0
 ## ArrayLit value expr's `ptr(Expr)` (a raw pointer can't fit an i64 operand) and the array's BASE slot.
 mut IRSB_E : [usize; 8] = [0; 8]   ## the ArrayLit value expr ptr
 mut IRSB_B : [i64; 8]   = [0; 8]   ## the array local's base slot (off)
-mut IRSB_N := 0
+mut IRSB_N : usize = 0
 
 ## Vec-LOCAL increment — per-fn GENERAL STATEMENT-BARRIER side-table. A Vec-build statement the scalar-leaf
 ## IR does NOT model (`v := alloc::vec::with_capacity(…)`, a `v.push(x)` ExprStmt, the `mmap`/`arena_over`
@@ -31160,7 +31183,7 @@ mut IRSB_N := 0
 ## STRICTLY gated: barriers are admitted ONLY in a fn that also has a register-allocated `for x in <Vec local>`
 ## (so NO fmt/display/print/general fn is ever admitted — see `is_scalar_leaf_shape`'s final Vec-shape gate).
 mut IRGSB_P : [Option(ptr(mut Stmt)); 16] = [Option.None; 16]   ## the barriered Stmt pointer
-mut IRGSB_N := 0
+mut IRGSB_N : usize = 0
 
 
 
@@ -31176,7 +31199,7 @@ mut IRGSB_N := 0
 ## emitted stores → sound vs the 64-inst cap).
 mut IRRD_S : [usize; 32] = [0; 32]
 mut IRRD_L : [usize; 32] = [0; 32]
-mut IRRD_N := 0
+mut IRRD_N : usize = 0
 mut IRRD_OK : bool = true
 
 ## The IR-emit driver: build the IR for `d`'s body, allocate, and render the whole fn (label, prologue,
@@ -31469,7 +31492,7 @@ mut IRSP_S : [usize; 8] = [0; 8]
 mut IRSP_L : [usize; 8] = [0; 8]
 mut IRSP_TS : [usize; 8] = [0; 8]
 mut IRSP_TL : [usize; 8] = [0; 8]
-mut IRSP_N := 0
+mut IRSP_N : usize = 0
 mut IRP_NBARR : usize = 0
 mut IRP_MARP : usize = 0
 
@@ -31482,7 +31505,7 @@ mut IRP_MARP : usize = 0
 mut IRSL_S : [usize; 4] = [0; 4]
 mut IRSL_L : [usize; 4] = [0; 4]
 mut IRSL_PIDX : [usize; 4] = [0; 4]
-mut IRSL_N := 0
+mut IRSL_N : usize = 0
 
 ## ARRAY-LOCAL (COMMIT 6d): an inline SCALAR array local (`ys : [<native-scalar>; N] = [<consts>]`) admitted
 ## for ITERATION via `for x in ys`. It is FRAME-RESIDENT: its array-literal init routes to the STATEMENT
@@ -31490,18 +31513,18 @@ mut IRSL_N := 0
 ## admitted as a bare Var (only the `for` iterable arm consumes it); `ys[i]` indexing / `.len()` stay text.
 mut IRARR_S : [usize; 4] = [0; 4]
 mut IRARR_L : [usize; 4] = [0; 4]
-mut IRARR_N := 0
+mut IRARR_N : usize = 0
 ## Vec-LOCAL: a `Vec(T)` LOCAL admitted for ITERATION via `for x in v`. It is FRAME-RESIDENT (built by the
 ## general text barriers); the vec-for lowering reads base = arena.base + idx and len from its frame words.
 mut IRVEC_S : [usize; 4] = [0; 4]
 mut IRVEC_L : [usize; 4] = [0; 4]
-mut IRVEC_N := 0
+mut IRVEC_N : usize = 0
 ## FRAME-LOCAL set: every general-barrier ASSIGN target (`r`/`ar`/`v` — the Vec-build chain). Such a local is
 ## frame-resident, so a MODELED expr must NOT read it as a vreg (it would read a stale frame slot). Vec locals
 ## live in IRVEC; both sets are checked by ir_check_expr's Var reject.
 mut IRFR_S : [usize; 8] = [0; 8]
 mut IRFR_L : [usize; 8] = [0; 8]
-mut IRFR_N := 0
+mut IRFR_N : usize = 0
 
 ## #794: save (`save`) or restore the five CALLEE-SAVED registers (rbx, r12..r15, in `ir_csreg_id`
 ## order) to or from the text frame's save slots `base .. base+4`. All return paths of a text fn reach
@@ -34164,6 +34187,17 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)
+}
+## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
+## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
+## defines the latter's trampoline under that same label and reads its parameters where any callee does
+## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
+## definition stays with `emit_syscall_fn`, so the selector never defines one.
+x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
+    return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  }
+  x86_plain_label(decls, src, d)
 }
 ## IR-40 (#1786): whether the instance of generic declaration `gi` at the written type arguments is
 ## one `emit_program` defines under `emit_generic_label`, so its label is reachable: mono's list holds

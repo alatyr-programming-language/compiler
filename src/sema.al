@@ -4933,7 +4933,9 @@ field_ty := fn(d : Decl, src : ptr(u8), fs : usize, fl : usize, decls : ptr(rt::
 
 ## A name in scope while checking a fn body: a parameter or a local statement binding, with
 ## its synthesized type (so a `Var` reference resolves the name AND its `Ty`).
-pub Local := struct { ns : usize, nl : usize, tag : u8, prov : u8, tns : usize, tnl : usize }
+## `closed` — the block that bound this entry has ended, so no later name means it (Declarations §6.1,
+## #2027). `check_stmts` keeps the entry, because `cnt` and every index into the vector must hold.
+pub Local := struct { ns : usize, nl : usize, tag : u8, prov : u8, tns : usize, tnl : usize, closed : bool }
 
 ## Issue #583 slice 7a — what the local named [s, s+n) among the first `upto` locals records, with its
 ## tag byte's three meanings pulled apart. The byte used to come back raw, so one `Ty` carried the type,
@@ -5110,7 +5112,8 @@ local_in := fn(locals : ptr(LVec), upto : usize, src : ptr(u8), s : usize, n : u
 ## of a name, so a block entry `[base, cnt)` that re-binds a name bound before the block (`[0, base)`)
 ## kept answering for it after the block: the immutable inner `v` refused `v = 42` (#1867), and a loop
 ## variable kept its range type (#1848). Each such entry now takes the enclosing entry's value in place,
-## so the enclosing binding answers again and `cnt` and every index stay as they were.
+## so the enclosing binding answers again and `cnt` and every index stay as they were. An entry whose name
+## nothing before the block binds is marked `closed` (#2027).
 sema_unshadow_after_block := fn(locals : ptr(LVec), src : ptr(u8), base : usize, cnt : usize) {
   mut i : usize = base
   while i < cnt {
@@ -5122,7 +5125,11 @@ sema_unshadow_after_block := fn(locals : ptr(LVec), src : ptr(u8), base : usize,
     }
     match outer {
       Some(oj) => { deref(lvec_slot(locals, i)) = lvec_at(locals, usize(oj)) }
-      None => {}
+      None => {
+        mut done := l
+        done.closed = true
+        deref(lvec_slot(locals, i)) = done
+      }
     }
     i += 1
   }
@@ -6868,8 +6875,19 @@ sema_arr_surely_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, 
     eb := targ_arr_elem(src, bs, bn)
     return sema_arr_surely_differ(src, ea.s, ea.n, eb.s, eb.n)
   }
-  if sema_prim_name(src, as, an) and sema_prim_name(src, bs, bn) { return str_at((src + as), an) != str_at((src + bs), bn) }
+  if sema_prim_name(src, as, an) and sema_prim_name(src, bs, bn) { return sema_prims_differ(src, as, an, bs, bn) }
   false
+}
+## Whether two primitive names (`sema_prim_name`) name two types. Types §7: `usize` and `isize` are
+## aliases of the target's `uint(word_bits)` / `sint(word_bits)`, and every target here has 64-bit words,
+## so `usize` is `u64` and `isize` is `i64`. Every check that tells two primitives apart asks this.
+sema_prims_differ := fn(src : ptr(u8), as : usize, an : usize, bs : usize, bn : usize) -> bool {
+  sema_prim_canon(str_at((src + as), an)) != sema_prim_canon(str_at((src + bs), bn))
+}
+sema_prim_canon := fn(w : str) -> str {
+  if w == "usize" { return "u64" }
+  if w == "isize" { return "i64" }
+  w
 }
 
 sema_wrapper_payload_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
@@ -6878,6 +6896,235 @@ sema_wrapper_payload_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto
   if not kind_is_wrapper(wt.kind) { return false }
   lv := deref(locals)
   sema_wrapper_value_type_concrete(decls, upto, src, ann_s, ann_n, lv.mod_s, lv.mod_l)
+}
+
+## Issue #1657 / Declarations §3.1, Types §4.1 — what a type argument certainly is: a primitive (its own
+## name), `Option`/`Result` with no declaration in reach, a pointer, a comptime number, or a declared struct,
+## enum, union or brand (its declaration). A type parameter, an alias, a tuple, an array, a function type or
+## an unresolved name is open: never judged. So is a name whose declaration is not settled for certain
+## (`sema_type_decl_certain`).
+SemaTargCls := enum { StOpen, StPrim, StWrap, StPtr, StNum, StDecl(usize) }
+sema_targ_cls := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> SemaTargCls {
+  bn := base_type_name(src, s, n)
+  if bn.n == 0 { return SemaTargCls.StOpen }
+  if sema_dec_digits(src, bn.s, bn.n) { return SemaTargCls.StNum }
+  ## Types §7: `uint(64)` is `u64` and `uint(192)` a struct, so the head alone settles nothing.
+  if str_at((src + bn.s), bn.n) == "uint" or str_at((src + bn.s), bn.n) == "sint" { return SemaTargCls.StOpen }
+  di := lower_layout::targ_decl(decls, src, bn.s, bn.n)
+  if di < 0 {
+    if sema_prim_name(src, bn.s, bn.n) or str_at((src + bn.s), bn.n) == "str" {
+      ## a program's own `u8 := …` that no branch above follows hides the primitive
+      if str_at((src + bn.s), bn.n) != "bool" and str_at((src + bn.s), bn.n) != "f64" and sema_named_count(decls, src, bn.s, bn.n) != 0 { return SemaTargCls.StOpen }
+      return SemaTargCls.StPrim
+    }
+    if str_at((src + bn.s), bn.n) == "ptr" { return SemaTargCls.StPtr }
+    if str_at((src + bn.s), bn.n) == "Option" or str_at((src + bn.s), bn.n) == "Result" { return SemaTargCls.StWrap }
+    return SemaTargCls.StOpen
+  }
+  d := deref(decl_get(decls, usize(di)))
+  if not sema_type_decl_certain(decls, src, bn.s, bn.n, d) { return SemaTargCls.StOpen }
+  if d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM { return SemaTargCls.StDecl(usize(di)) }
+  if sema_brand_is_decl(src, d.name_start, d.name_len) { return SemaTargCls.StDecl(usize(di)) }
+  SemaTargCls.StOpen
+}
+## How many declarations of the program carry the name `[s, s+n)`, in any module and of any kind.
+sema_named_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> usize {
+  cnt := rt::vec_len(deref(decls))
+  mut hits : usize = 0
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, s, n) { hits += 1 }
+    i = sni_next(decls, i)
+  }
+  hits
+}
+## Whether the type name `[s, s+n)` certainly denotes `d`, the declaration `targ_decl` ranked first for it.
+## That ranking does not follow a projection (`(T) := a`) or a re-export (`pub T := a::T`), so with several
+## declarations of the name an unrelated module's one can answer. Certain: the only declaration of the name,
+## or a bare name whose one declaration in the module that spells it is `d`.
+sema_type_decl_certain := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, d : Decl) -> bool {
+  if sema_named_count(decls, src, d.name_start, d.name_len) == 1 { return true }
+  if sema_colon_pos(src, s, n) >= 0 { return false }
+  sm : Option(lower_layout::ModSpan) = lower_layout::spelling_module_at(src, s)
+  match sm {
+    Some(m) => {
+      if not sema_mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) { return false }
+      return sema_named_count_in(decls, src, s, n, m.s, m.l) == 1
+    }
+    None => {}
+  }
+  false
+}
+## `sema_named_count` within the module `[ms, ms+ml)`.
+sema_named_count_in := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ms : usize, ml : usize) -> usize {
+  cnt := rt::vec_len(deref(decls))
+  mut hits : usize = 0
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, s, n) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { hits += 1 }
+    i = sni_next(decls, i)
+  }
+  hits
+}
+## Whether the types `[xs, xs+xn)` and `[ys, ys+yn)` are CERTAINLY different: two classes, two primitives,
+## two numbers, two declarations, or one declaration (or pointer) whose arguments certainly differ (`F(A)`
+## and `F(B)` are distinct, Types §4.1). Each name is resolved from the module that spells it. A pointer's
+## `mut` is not judged.
+sema_types_surely_differ := fn(decls : ptr(rt::Vec), src : ptr(u8), xs : usize, xn : usize, ys : usize, yn : usize, depth : usize) -> bool {
+  if xn == 0 or yn == 0 or depth > 6 { return false }
+  xc : SemaTargCls = sema_targ_cls(decls, src, xs, xn)
+  yc : SemaTargCls = sema_targ_cls(decls, src, ys, yn)
+  xb := base_type_name(src, xs, xn)
+  yb := base_type_name(src, ys, yn)
+  match xc {
+    StOpen => { return false }
+    StPrim => {
+      match yc {
+        StOpen => { return false }
+        StPrim => { return sema_prims_differ(src, xb.s, xb.n, yb.s, yb.n) }
+        StWrap | StPtr | StNum | StDecl => { return true }
+      }
+    }
+    StWrap => {
+      match yc {
+        StOpen | StDecl => { return false }
+        StWrap => { if str_at((src + xb.s), xb.n) != str_at((src + yb.s), yb.n) { return true } }
+        StPrim | StPtr | StNum => { return true }
+      }
+    }
+    StNum => {
+      match yc {
+        StOpen => { return false }
+        StNum => { return sema_dec_differ(src, xb.s, xb.n, yb.s, yb.n) }
+        StPrim | StWrap | StPtr | StDecl => { return true }
+      }
+    }
+    StPtr => {
+      match yc {
+        StOpen => { return false }
+        StPtr => {}
+        StPrim | StWrap | StNum | StDecl => { return true }
+      }
+    }
+    StDecl(xd) => {
+      match yc {
+        StOpen | StWrap => { return false }
+        StDecl(yd) => { if xd != yd { return true } }
+        StPrim | StPtr | StNum => { return true }
+      }
+    }
+  }
+  mut i : usize = 0
+  loop {
+    xa := typearg_at(src, xb.s, xb.n, i)
+    ya := typearg_at(src, yb.s, yb.n, i)
+    if xa.n == 0 or ya.n == 0 { break }
+    xm := sema_spell_unmut(xa.s, xa.n, src)
+    ym := sema_spell_unmut(ya.s, ya.n, src)
+    if sema_types_surely_differ(decls, src, xm.s, xm.n, ym.s, ym.n, depth + 1) { return true }
+    i += 1
+  }
+  false
+}
+## The type of `v` as its source spells it: a direct call's declared result, a local's or parameter's own
+## annotation (or the wrapper type its initializing call recorded), or the type a variant is taken from
+## (`Option(u8).Some(1)`). Every other value has none here. Trailing text after the type is harmless: the
+## readers above take the head and its parenthesized arguments.
+sema_value_type_text := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> VSpan {
+  none := VSpan(s = 0, n = 0)
+  cs := expr_call_callee_span(v)
+  if cs.n != 0 {
+    if ecallee_is(cs.s) or ast::span_is_synthetic(cs.s) or not sema_direct_named_call(src, cs.s, cs.n) { return none }
+    if sema_colon_pos(src, cs.s, cs.n) < 0 and nloc != 0 and local_in(locals, nloc, src, cs.s, cs.n) { return none }
+    sp : ir::TySpell = sema_spell_call(v, cs.s, cs.n, expr_call_arity(v), decls, src)
+    if not sema_spell_text(sp) or sema_spell_mentions_env(sp, decls, src) { return none }
+    return VSpan(s = sp.s, n = sp.n)
+  }
+  vs := expr_var_span(v)
+  if vs.n != 0 {
+    mut at : usize = 0
+    mut seen : usize = 0
+    for i in 0..nloc {
+      l := lvec_at(locals, i)
+      if streq(src, l.ns, l.nl, vs.s, vs.n) {
+        seen += 1
+        at = i
+      }
+    }
+    ## An ended block's local stays in the set (#1003): with two of one name, which one is meant is not known.
+    ## Nor is it with a module-level value of that name: after the block the name means that value again.
+    if seen != 1 or sema_named_count(decls, src, vs.s, vs.n) != 0 { return none }
+    b := lvec_at(locals, at)
+    if ast::span_is_synthetic(b.ns) { return none }
+    ann := local_type_span(src, b.ns, b.nl)
+    if ann.n != 0 { return VSpan(s = ann.s, n = ann.n) }
+    lk := local_lookup(locals, nloc, src, vs.s, vs.n)
+    if kind_is_wrapper(lk.ty.kind) { return VSpan(s = lk.ty.ns, n = lk.ty.nl) }
+    return none
+  }
+  match deref(v) {
+    Expr::EnumLit(es, el, evs, evl, np, ph) => { return VSpan(s = es, n = el) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  none
+}
+## Whether some function the call `[cs, cs+cn)` may mean returns the type `[as, as+an)`, as far as is
+## known. A name with several functions is an overload set (Functions §1.4), chosen by argument types that
+## the record of the call's type does not weigh, so each of its functions is asked: the ones of the written
+## name in any module, and through an alias the ones of the name the alias leads to.
+sema_overload_may_return := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cn : usize, na : usize, as : usize, an : usize) -> bool {
+  mut ts := cs
+  mut tn := cn
+  cp := sema_colon_pos(src, cs, cn)
+  if cp >= 0 { ts = cs + usize(cp) + 2; tn = cn - usize(cp) - 2 }
+  if sema_overload_named_may_return(decls, src, ts, tn, as, an) { return true }
+  SEMA_REC_NA = na + 1
+  di := sema_rec_decl(decls, src, cs, cn, true)
+  SEMA_REC_NA = 0
+  match di {
+    Some(i) => {
+      d := deref(decl_get(decls, usize(i)))
+      if not streq(src, d.name_start, d.name_len, ts, tn) { return sema_overload_named_may_return(decls, src, d.name_start, d.name_len, as, an) }
+    }
+    None => {}
+  }
+  false
+}
+sema_overload_named_may_return := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, as : usize, an : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  mut fns : usize = 0
+  mut may := false
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) and streq(src, d.name_start, d.name_len, s, n) and not guard_is_false(d, src) {
+      fns += 1
+      if d.is_generic or not sema_types_surely_differ(decls, src, as, an, d.ret_ts, d.ret_tl, 0) { may = true }
+    }
+    i = sni_next(decls, i)
+  }
+  ## a single function was judged by the caller, with the call's own type arguments
+  fns > 1 and may
+}
+## Issue #1657 / Declarations §3.1 — a value of one generic instance does not initialize a binding annotated
+## with another: `o : Option(F) = mk()` with `mk() -> Option(B)`. Both sides must be written with type
+## arguments; everything not certainly different is left to the checks beside the caller.
+sema_instance_binding_bad := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, ann_s : usize, ann_n : usize) -> bool {
+  if ann_n == 0 { return false }
+  ab := base_type_name(src, ann_s, ann_n)
+  if ab.n == 0 or typearg_at(src, ab.s, ab.n, 0).n == 0 { return false }
+  vt := sema_value_type_text(v, decls, src, locals, nloc)
+  if vt.n == 0 { return false }
+  vb := base_type_name(src, vt.s, vt.n)
+  if vb.n == 0 or typearg_at(src, vb.s, vb.n, 0).n == 0 { return false }
+  if not sema_types_surely_differ(decls, src, ann_s, ann_n, vt.s, vt.n, 0) { return false }
+  cs := expr_call_callee_span(v)
+  cs.n == 0 or not sema_overload_may_return(decls, src, cs.s, cs.n, expr_call_arity(v), ann_s, ann_n)
 }
 
 ## Return the semantic mismatch for a direct wrapper call entering a concrete return sink. Keep the
@@ -9612,7 +9859,7 @@ comptime_expr_kind := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
 ## Recover the local record for a name.  `local_lookup` intentionally returns only a `LocalTy`; the comptime
 ## classifier also needs the declaration span to distinguish a comptime local from a runtime local.
 local_at := fn(locals : ptr(LVec), upto : usize, src : ptr(u8), s : usize, n : usize) -> Local {
-  mut result := Local(ns = 0, nl = 0, tag = 255, prov = 0, tns = 0, tnl = 0)
+  mut result := Local(ns = 0, nl = 0, tag = 255, prov = 0, tns = 0, tnl = 0, closed = false)
   mut i : usize = 0
   while i < upto {
     l := lvec_at(locals, i)
@@ -10389,7 +10636,7 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
                   bnnl := bnd_nl(bdq)
                   ## a payload binding shadows any earlier local of its name (Declarations §6.1): the innermost
                   ## entry is the one lookups and the records keyed by its offset must find
-                  lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0))
+                  lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
                   nl2 += 1
                   bd = bnd_next(bdq)
                 }
@@ -10578,68 +10825,54 @@ sema_after_dot := fn(src : ptr(u8), s : usize) -> bool {
   while p > 0 and (str_at((src + p - 1), 1) == " " or str_at((src + p - 1), 1) == "\n") { p -= 1 }
   p > 0 and str_at((src + p - 1), 1) == "."
 }
-## Issue #1762 — the function whose body `check_stmts` is judging (its body head and parameter count),
-## set as each function's check begins and left set through its tail expression (a later
-## function's check overwrites it; another body's offsets never match). `check` keeps a nested block's locals until the function ends,
-## so the fence below judges only a local that is surely in scope at any later point of that body: a
-## parameter, or a binding of the body's own top-level statement list. A binding inside a nested block,
-## loop, match arm or lambda is not judged.
-mut SEMA_FN_BODY : usize = 0
-mut SEMA_FN_ARITY : usize = 0
-sema_local_in_scope_at := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize, a : ptr(mut rt::Arena)) -> bool {
-  mut idx : usize = 0
-  mut found := false
-  mut i : usize = 0
-  while i < nloc {
+## The offset of a callee the fence in `check_expr` refused, 0 for none. A body that is walked for its
+## records only (`sema_ct_record`: a lambda's, a selected `comptime if` branch's, a `comptime for`'s) drops
+## what the walk refuses, so its caller clears this before the walk and refuses after it (#2027).
+mut SEMA_CALLEE_AT : usize = 0
+## #1762, #2027 / Declarations §5, §6.1 — does the callee name `[s, s+n)` mean a local that holds a plain
+## value? The innermost entry of the name decides, unless its block has ended. A local that holds a
+## function value is one scalar word to the type records (Functions §1.5) and is called through, so its
+## provenance clears it. A binding `check` leaves untyped (a pattern's, a lambda parameter, a comptime
+## loop variable) is judged by the type spelling recorded for it.
+sema_callee_is_value := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> bool {
+  lk := local_lookup(locals, nloc, src, s, n)
+  if not lk.found or lk.poison { return false }
+  mut i := nloc
+  while i > 0 {
+    i -= 1
     l := lvec_at(locals, i)
-    if streq(src, l.ns, l.nl, s, n) { idx = i; found = true }
-    i += 1
-  }
-  if not found or SEMA_FN_BODY == 0 { return false }
-  ## A binding that holds a function value (a lifted lambda, a function's name) is one scalar word to
-  ## the type records (Functions §1.5), and a call through it is the call it names.
-  if lvec_at(locals, idx).prov == prov_fn_value() { return false }
-  if idx < SEMA_FN_ARITY { return true }
-  dns := lvec_at(locals, idx).ns
-  ## 0 is what `sema_stmt_bind_ns` answers for a statement that binds nothing, so a record at offset 0
-  ## is not judged, nor one whose offset does not spell the name.
-  if dns == 0 or dns >= s or not streq(src, dns, n, s, n) { return false }
-  mut h := SEMA_FN_BODY
-  while h != 0 {
-    if sema_stmt_bind_ns(h) == dns { return true }
-    h = stmt_next_at(h, a)
+    if streq(src, l.ns, l.nl, s, n) {
+      if l.closed or l.prov == prov_fn_value() { return false }
+      k := lk.ty.kind
+      if kind_is_int(k) or kind_is_bool(k) or kind_is_str(k) or kind_is_array(k) { return true }
+      return kind_is_unknown(k) and sema_spells_scalar(sema_sty_bind_spell_get(l.ns), src)
+    }
   }
   false
 }
-## The name offset a top-level `Stmt::Assign` binds, or 0 for any other statement.
-sema_stmt_bind_ns := fn(h : usize) -> usize {
-  st := deref(stmt_p(Stmt, h))
-  match st {
-    Stmt::Assign(ns, nl, v, nx) => { ns }
-    Stmt::While | Stmt::FieldAssign | Stmt::FieldPathAssign | Stmt::Return | Stmt::If | Stmt::Match
-      | Stmt::For | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::Loop
-      | Stmt::Unchecked | Stmt::AllocWith | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf
-      | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => { 0 }
-  }
+## Is `sp` the spelling of a scalar type or of `str`?
+sema_spells_scalar := fn(sp : ir::TySpell, src : ptr(u8)) -> bool {
+  if not sema_spell_text(sp) { return false }
+  t := str_at((src + sp.s), sp.n)
+  t == "u64" or t == "i64" or t == "usize" or t == "isize" or t == "u32" or t == "i32" or t == "u16" or t == "i16"
+    or t == "u8" or t == "i8" or t == "bool" or t == "char" or t == "f64" or t == "f32" or t == "str"
 }
 pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
   ## Issue #1762 — Declarations §5/§6.1: a local shadows a module function of its name, so a call
-  ## through a local whose declared type is a plain value (integer, bool, `str`, array) names a value
-  ## that is not callable. It used to call the module function, or compiled with no callee at all.
+  ## through a local that holds a plain value names a value that is not callable. It used to call the
+  ## module function, or compiled with no callee at all.
   ncs := expr_call_callee_span(e)
-  if ncs.n != 0 and nloc != 0 and not ecallee_is(ncs.s) and not sema_after_dot(src, ncs.s) {
-    nlk := local_lookup(locals, nloc, src, ncs.s, ncs.n)
-    k := nlk.ty.kind
-    if nlk.found and not nlk.poison and (kind_is_int(k) or kind_is_bool(k) or kind_is_str(k) or kind_is_array(k))
-      and sema_local_in_scope_at(locals, nloc, src, ncs.s, ncs.n, a) {
-      return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
-    }
+  if ncs.n != 0 and nloc != 0 and not ecallee_is(ncs.s) and not sema_after_dot(src, ncs.s)
+    and sema_callee_is_value(locals, nloc, src, ncs.s, ncs.n) {
+    SEMA_CALLEE_AT = ncs.s
+    return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
   }
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
   if ir::sty_on() {
     match r {
       Result::Ok(t) => {
-        sema_lambda_record(e, decls, upto, src, a, locals, nloc)
+        lbad := sema_lambda_record(e, decls, upto, src, a, locals, nloc)
+        if lbad != 0 { return Result(Ty, CheckErr).Err(mismatch_err(lbad, 0)) }
         sema_vty_record(e, t, decls, src)
         sema_vty_var(e, locals, nloc, src, decls)
         sema_spell_record(e, t, locals, nloc, decls, src, a)
@@ -10963,7 +11196,8 @@ sema_vty_var := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, src : ptr(u8
 ## record the lifted declaration's capture parameter reads.
 mut SEMA_LAMBDA_BASE : usize = 0
 mut SEMA_LAMBDA_ON : bool = false
-sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) {
+## Answers the offset of a call through a value local in the body (`SEMA_CALLEE_AT`), 0 for none.
+sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> usize {
   match deref(e) {
     Expr::Lambda(lpos, lph, lrts, lrtl, lbh, lval) => {
       was_on := SEMA_LAMBDA_ON
@@ -10976,7 +11210,7 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
         match lp {
           Some(lpq) => {
             lpm : Param = deref(param_p(lpq))
-            lvec_push(deref(locals), Local(ns = lpm.ns, nl = lpm.nl, tag = 0, prov = 0, tns = 0, tnl = 0))
+            lvec_push(deref(locals), Local(ns = lpm.ns, nl = lpm.nl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
             sema_spell_bind(lpm.ns, sema_spell_param(lpm, src), decls, src)
             cnt += 1
             lp = lpm.next
@@ -10985,6 +11219,7 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
         }
       }
       mut da := da_new(a, 16)
+      SEMA_CALLEE_AT = 0
       ## null-ok: Expr::Lambda — an expression-bodied lambda carries a null statement list (ast.al).
       if unchecked bitcast(usize, lbh) != 0 { sema_ct_record(CtWalk.WkBody(lbh, ptr(da)), CtVar.CvNone, 0, 0, Option(u64).Some(u64(lpos)), decls, upto, src, a, locals, cnt) }
       ## null-ok: Expr::Lambda — a statement-bodied lambda may carry no value expression (ast.al).
@@ -10992,15 +11227,18 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
       lvec_truncate(deref(locals), nloc)
       SEMA_LAMBDA_ON = was_on
       SEMA_LAMBDA_BASE = was_base
+      SEMA_CALLEE_AT
     }
     ## a value `loop`'s body, which `check_expr` types only through its `break` values (#888)
     Expr::Loop(lb) => {
       mut lda := da_new(a, 16)
+      SEMA_CALLEE_AT = 0
       sema_ct_record(CtWalk.WkBody(lb, ptr(lda)), CtVar.CvNone, 0, 0, ir::expr_span(e), decls, upto, src, a, locals, nloc)
+      SEMA_CALLEE_AT
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast => {}
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast => { 0 }
   }
 }
 ## A use `[s, s+n)` inside a lambda body that resolves to the enclosing local declared at `dns` (no
@@ -11048,6 +11286,9 @@ sema_expr_is_num := fn(e : ptr(Expr)) -> bool {
       | Expr::Loop => { false }
   }
 }
+## While set, a walk writes no type record: it only judges (`Stmt::Break` in `check_stmts`, #2027).
+mut SEMA_STY_MUTE : bool = false
+
 ## Record `e`'s value type from the `Ty` `check_expr` answered, and remember it as a census site.
 ## docs/ir-slice-1.md §8.3–§8.4 (e2, e4) — the record-table accessors, context-aware. Each writes or
 ## reads in the CURRENT record context (`ir::rec_*`, a stack): during the ordinary (generic) pass no
@@ -11056,13 +11297,13 @@ sema_expr_is_num := fn(e : ptr(Expr)) -> bool {
 ## (`(node, Some(id), None)`); inside an unrolled `comptime for` iteration the walk has pushed the
 ## iteration as well (`(node, inst, Some(path))`). This is what keeps the per-instance and
 ## per-iteration walks from threading a context through the whole check walk.
-sema_sty_put := fn(e : ptr(Expr), t : ir::VTy) { ir::sty_put_cur(e, t) }
+sema_sty_put := fn(e : ptr(Expr), t : ir::VTy) { if not SEMA_STY_MUTE { ir::sty_put_cur(e, t) } }
 sema_sty_get := fn(e : ptr(Expr)) -> ir::VTy { ir::sty_get_cur(e) }
-sema_sty_bind_put := fn(ns : usize, t : ir::VTy) { ir::sty_bind_put_cur(ns, t) }
+sema_sty_bind_put := fn(ns : usize, t : ir::VTy) { if not SEMA_STY_MUTE { ir::sty_bind_put_cur(ns, t) } }
 sema_sty_bind_get := fn(ns : usize) -> ir::VTy { ir::sty_bind_get_cur(ns) }
-sema_sty_spell_put := fn(e : ptr(Expr), t : ir::TySpell) { ir::sty_spell_put_cur(e, t) }
+sema_sty_spell_put := fn(e : ptr(Expr), t : ir::TySpell) { if not SEMA_STY_MUTE { ir::sty_spell_put_cur(e, t) } }
 sema_sty_spell_get := fn(e : ptr(Expr)) -> ir::TySpell { ir::sty_spell_get_cur(e) }
-sema_sty_bind_spell_put := fn(ns : usize, t : ir::TySpell) { ir::sty_bind_spell_put_cur(ns, t) }
+sema_sty_bind_spell_put := fn(ns : usize, t : ir::TySpell) { if not SEMA_STY_MUTE { ir::sty_bind_spell_put_cur(ns, t) } }
 sema_sty_bind_spell_get := fn(ns : usize) -> ir::TySpell { ir::sty_bind_spell_get_cur(ns) }
 ## Record `e`'s value type from the `Ty` `check_expr` answered, and remember it as a census site.
 sema_vty_record := fn(e : ptr(Expr), t : Ty, decls : ptr(rt::Vec), src : ptr(u8)) {
@@ -13425,6 +13666,7 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       old_failed0 = deref(deref(locals).failed)
       old_fspan0 = deref(deref(locals).fspan)
     }
+    old_callee0 := SEMA_CALLEE_AT
     mut qok0 := true
     if expr_has_unbound(qarg0.e, decls, upto, src, a, locals, nloc) { qok0 = false }
     if qok0 and qnm0 == "compiles" {
@@ -13436,6 +13678,7 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
         }
       }
     }
+    SEMA_CALLEE_AT = old_callee0
     if qstate0 {
       ## A sticky diagnostic produced inside the attempt is the query result `false`, even when the
       ## bootstrap-safe `Result(Ty, CheckErr)` carrier returned `Ok` and reported the failure only through
@@ -13987,7 +14230,7 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
                   bnnl := bnd_nl(bdq)
                   ## a payload binding shadows any earlier local of its name (Declarations §6.1): the innermost
                   ## entry is the one lookups and the records keyed by its offset must find
-                  lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0))
+                  lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
                   nl2 += 1
                   bd = bnd_next(bdq)
                 }
@@ -16105,7 +16348,7 @@ expr_unbound_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src :
                   bnnl0 := bnd_nl(bd0q)
                   ## a payload binding shadows any earlier local of its name (Declarations §6.1): the innermost
                   ## entry is the one lookups and the records keyed by its offset must find
-                  lvec_push(deref(locals), Local(ns = bnns0, nl = bnnl0, tag = 0, prov = 0, tns = 0, tnl = 0))
+                  lvec_push(deref(locals), Local(ns = bnns0, nl = bnnl0, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
                   nl2m += 1
                   bd0 = bnd_next(bd0q)
                 }
@@ -16899,11 +17142,11 @@ sema_ct_record := fn(w : CtWalk, vk : CtVar, vs : usize, vl : usize, at : Option
       if sema_ct_value_refused(lo, decls, upto, src, a, locals, n) { refused = true }
       if sema_ct_value_refused(hi, decls, upto, src, a, locals, n) { refused = true }
       sema_sty_bind_put(vs, sema_vty_range(lo, hi))
-      lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = tag_of_kind(TyKind.TyInt), prov = 0, tns = 0, tnl = 0))
+      lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = tag_of_kind(TyKind.TyInt), prov = 0, tns = 0, tnl = 0, closed = false))
       n += 1
     }
     CvUntyped => {
-      lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = tag_of_kind(TyKind.TyUnknown), prov = 0, tns = 0, tnl = 0))
+      lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = tag_of_kind(TyKind.TyUnknown), prov = 0, tns = 0, tnl = 0, closed = false))
       n += 1
     }
   }
@@ -17395,7 +17638,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           if kind_is_unknown(dt0.kind) { return Result(usize, CheckErr).Err(located_err(ns)) }
           mut bt0 : u8 = tag_of_kind(dt0.kind)
           if local_is_mut(src, ns) { bt0 = tag_with_mut(bt0) }
-          lvec_push(deref(locals), Local(ns = ns, nl = nl, tag = bt0, prov = 0, tns = dt0.ns, tnl = dt0.nl))
+          lvec_push(deref(locals), Local(ns = ns, nl = nl, tag = bt0, prov = 0, tns = dt0.ns, tnl = dt0.nl, closed = false))
           if ir::sty_on() { sema_spell_bind(ns, sema_spell_decl(ann0.s, ann0.n, src), decls, src) }
           da_push_root(da, ns, nl)
           if kind_is_array(dt0.kind) { da_seed_array(deref(da), src, ns, nl, dt0) }
@@ -17579,6 +17822,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           ## `tv.tag` above is 0 for a literal whose `check_expr` arm does not dispatch, so the
           ## annotation constrained nothing. Located at the binding's own name span.
           if ann.n != 0 and ann_lit_incompatible(lit_dtag, lbv_lit_tag(v)) { bad_decl = true }
+          ## Issue #1657 — another instance of a generic type (`Option(B)` for `Option(F)`).
+          if sema_instance_binding_bad(v, decls, src, locals, cnt, ann.s, ann.n) { bad_decl = true }
           ## TYP-13: a float-spelled literal is never an integer initializer, while an integer
           ## literal in f32/f64 context must be exactly representable in that format.
           if ann.n != 0 and float_lit_into_integer_bad(src, lit_ts, lit_tl, v) { bad_decl = true }
@@ -17829,7 +18074,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           }
           mut bind_byte := tag_of_kind(bind_tag)
           if local_is_mut(src, ns) { bind_byte = tag_with_mut(bind_byte) }
-          lvec_push(deref(locals), Local(ns = ns, nl = nl, tag = bind_byte, prov = bind_prov, tns = bind_ns, tnl = bind_nl))
+          lvec_push(deref(locals), Local(ns = ns, nl = nl, tag = bind_byte, prov = bind_prov, tns = bind_ns, tnl = bind_nl, closed = false))
           cnt += 1
         }
         da_remove_root(deref(da), src, ns, nl)
@@ -18092,6 +18337,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         ## materialized when the function actually contains an uninitialized place.
         if deref(da).len == 0 and hdr_len(unchecked bitcast(ptr(FVec), da_fvec(da))) == 0 and hdr_len(unchecked bitcast(ptr(FVec), da_pvec(da))) == 0 and hdr_len(unchecked bitcast(ptr(FVec), da_avec(da))) == 0 and hdr_len(unchecked bitcast(ptr(FVec), da_navec(da))) == 0 and hdr_len(unchecked bitcast(ptr(FVec), da_napvec(da))) == 0 {
           cnt = check_stmts(th, decls, upto, src, a, locals, cnt, da)?
+          sema_unshadow_after_block(locals, src, if_base, cnt)   ## the `else` branch sees none of these (#2027)
           cnt = check_stmts(el, decls, upto, src, a, locals, cnt, da)?
         } else {
           ## Each arm starts from the same incoming unreadied set. A write in only one arm must not
@@ -18105,7 +18351,9 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           then_cnt := check_stmts(th, decls, upto, src, a, locals, cnt, da)?
           then_da := da_copy(da)
           da_assign(deref(da), incoming_da)
-          else_cnt := check_stmts(el, decls, upto, src, a, locals, cnt, da)?
+          ## `else` binds after the entries `then` left, so its count starts there; it sees none of them
+          sema_unshadow_after_block(locals, src, if_base, then_cnt)
+          else_cnt := check_stmts(el, decls, upto, src, a, locals, then_cnt, da)?
           if then_div and not else_div {
           } else {
             else_da := da_copy(da)
@@ -18118,7 +18366,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
               da_assign(deref(da), da2)
             }
           }
-          if then_cnt > else_cnt { cnt = then_cnt } else { cnt = else_cnt }
+          cnt = else_cnt
         }
         sema_unshadow_after_block(locals, src, if_base, cnt)
         cur = nx
@@ -18147,7 +18395,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
                     bnnl := bnd_nl(bdq)
                     ## a payload binding shadows any earlier local of its name (Declarations §6.1): the innermost
                     ## entry is the one lookups and the records keyed by its offset must find
-                    lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0))
+                    lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
                     cnt += 1
                     bd = bnd_next(bdq)
                   }
@@ -18368,7 +18616,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         ## `local_lookup` and the records (`sema_vty_var`, keyed by this `fns`) must find.
         vbyte := tag_of_kind(vtag)
         for_base := cnt
-        lvec_push(deref(locals), Local(ns = fns, nl = fnl, tag = vbyte, prov = 0, tns = 0, tnl = 0))
+        lvec_push(deref(locals), Local(ns = fns, nl = fnl, tag = vbyte, prov = 0, tns = 0, tnl = 0, closed = false))
         cnt += 1
         cnt = check_stmts(fb, decls, upto, src, a, locals, cnt, da)?
         sema_unshadow_after_block(locals, src, for_base, cnt)
@@ -18407,6 +18655,18 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
       Stmt::Break(_bv, _bd, nx) => {
         egab0 := sema_enum_global_array_value_bad(_bv, decls, upto, src, locals, cnt, a, false)
         if egab0 != 0 { return Result(usize, CheckErr).Err(enum_global_array_err(egab0)) }
+        ## The value's callees are judged in the scope of the body it stands in (#2027): the break-value pass
+        ## reads it outside that scope, so a name the body binds meant an outer declaration there. That pass
+        ## alone types the value, so this walk writes no record.
+        ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
+        if unchecked bitcast(usize, _bv) != 0 {
+          SEMA_CALLEE_AT = 0
+          was_mute := SEMA_STY_MUTE
+          SEMA_STY_MUTE = true
+          sema_ct_record(CtWalk.WkValue(_bv), CtVar.CvNone, 0, 0, ir::expr_span(_bv), decls, upto, src, a, locals, cnt)
+          SEMA_STY_MUTE = was_mute
+          if SEMA_CALLEE_AT != 0 { return Result(usize, CheckErr).Err(mismatch_err(SEMA_CALLEE_AT, 0)) }
+        }
         cur = nx
       }
       Stmt::Continue(_cd, nx) => { cur = nx }
@@ -18450,9 +18710,13 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         ## docs/ir.md §3.8 item 7 — the condition's records (a comptime `bool` expression, checked in
         ## every case: Phase A, §9.1), then the branch sema can select, both when it cannot.
         sema_ct_record(CtWalk.WkValue(cc), CtVar.CvNone, 0, 0, ir::expr_span(cc), decls, upto, src, a, locals, cnt)
-        ctsel := guard_fold(cc, src)
+        ctsel := sema_comptime_if_sel(cc, src)
+        SEMA_CALLEE_AT = 0
         if ctsel != 0 { sema_ct_record(CtWalk.WkBody(cthen, da), CtVar.CvNone, 0, 0, ir::expr_span(cc), decls, upto, src, a, locals, cnt) }
         if ctsel != 1 { sema_ct_record(CtWalk.WkBody(celse, da), CtVar.CvNone, 0, 0, ir::expr_span(cc), decls, upto, src, a, locals, cnt) }
+        ## Phase B (Comptime §9.2) — only a branch sema selects is judged
+        if (ctsel == 0 or ctsel == 1) and SEMA_CALLEE_AT != 0 { return Result(usize, CheckErr).Err(mismatch_err(SEMA_CALLEE_AT, 0)) }
+        SEMA_CALLEE_AT = 0
         cur = nx
       }
       Stmt::CompFor(cvs, cvl, civ, cb, nx) => {
@@ -18463,9 +18727,11 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         egcf := sema_enum_global_array_value_bad_stmts(cb, decls, upto, src, locals, cnt, a)
         if egcf != 0 { return Result(usize, CheckErr).Err(enum_global_array_err(egcf)) }
         ## docs/ir.md §3.8 item 7 — one walk of the body, the member variable untyped.
+        SEMA_CALLEE_AT = 0
         sema_ct_record(CtWalk.WkBody(cb, da), CtVar.CvUntyped, cvs, cvl, Option(u64).Some(u64(cvs)), decls, upto, src, a, locals, cnt)
         ## docs/ir-slice-1.md §8.4 (e4) — and once per member, in that iteration's record context
         sema_ct_members(curq, cvs, cvl, civ, cb, da, decls, upto, src, a, locals, cnt)
+        if SEMA_CALLEE_AT != 0 { return Result(usize, CheckErr).Err(mismatch_err(SEMA_CALLEE_AT, 0)) }
         cur = nx
       }
       Stmt::CompForRange(rvs, rvl, rlo, rhi, rb, nx) => {
@@ -18483,6 +18749,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         if egcr != 0 { return Result(usize, CheckErr).Err(enum_global_array_err(egcr)) }
         ## docs/ir.md §3.8 item 7 — one walk of the body: a range binds its variable as a range `for`
         ## does; a pack (`comptime for v in rest`, a null `hi`) leaves the element untyped.
+        SEMA_CALLEE_AT = 0
         ## null-ok: Stmt::CompForRange — the pack form carries a null `hi` (ast.al; not an Option).
         if unchecked bitcast(usize, rhi) != 0 {
           sema_ct_record(CtWalk.WkBody(rb, da), CtVar.CvRange(rlo, rhi), rvs, rvl, Option(u64).Some(u64(rvs)), decls, upto, src, a, locals, cnt)
@@ -18495,6 +18762,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           ## docs/ir-slice-1.md §8.4 (e4) — inside a pack expansion, once per element, in its own context
           sema_ct_pack(curq, rvs, rvl, rb, da, decls, upto, src, a, locals, cnt)
         }
+        if SEMA_CALLEE_AT != 0 { return Result(usize, CheckErr).Err(mismatch_err(SEMA_CALLEE_AT, 0)) }
         cur = nx
       }
       Stmt::CompMatch(cmsc, cmah, nx) => {
@@ -18515,7 +18783,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
                     bnlc := bnd_nl(bdcq)
                     ## a payload binding shadows any earlier local of its name (Declarations §6.1): the innermost
                     ## entry is the one lookups and the records keyed by its offset must find
-                    lvec_push(deref(locals), Local(ns = bnsc, nl = bnlc, tag = 0, prov = 0, tns = 0, tnl = 0))
+                    lvec_push(deref(locals), Local(ns = bnsc, nl = bnlc, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
                     arm_cntc += 1
                     bdc = bnd_next(bdcq)
                   }
@@ -18535,6 +18803,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           }
         }
         if egcm != 0 { return Result(usize, CheckErr).Err(enum_global_array_err(egcm)) }
+        SEMA_CALLEE_AT = 0   ## which arm is selected is not known here, so none is judged
         cur = nx
       }
     }
@@ -19855,7 +20124,7 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
         ## Issue #1464 — a parameter DECLARED with a function type holds a function value (Functions
         ## §1.5: "passed"), so `h.a` on `h : fn() -> u64` is refused like `g.a` on `g := f`.
         if pprov == 0 and sema_ty_span_is_fn(src, pm.ts, pm.tl) { pprov = prov_fn_value() }
-        lvec_push(locals, Local(ns = pm.ns, nl = pm.nl, tag = pbyte, prov = pprov, tns = pt.ns, tnl = pt.nl))
+        lvec_push(locals, Local(ns = pm.ns, nl = pm.nl, tag = pbyte, prov = pprov, tns = pt.ns, tnl = pt.nl, closed = false))
         ## docs/ir.md §3.8 item 8 — a parameter's declared type, read by each use of it.
         if ir::sty_on() { sema_spell_bind(pm.ns, sema_spell_param(pm, src), decls, src) }
         pp = pm.next
@@ -19926,9 +20195,6 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
   ## the declared return type's tag — threaded into `check_stmts` so EVERY early `return <e>`
   ## (including in if/while/match branches) is checked against it, not just the tail expr.
   mut da := da_new(a, 16)
-  ## unchecked-ok: the body head kept as the usize statement handle `stmt_next_at` walks
-  match d.body_stmts { Some(bq) => { SEMA_FN_BODY = unchecked bitcast(usize, bq) }; None => { SEMA_FN_BODY = 0 } }
-  SEMA_FN_ARITY = d.arity
   rs := check_stmts(d.body_stmts, decls, upto, src, a, ptr(locals), d.arity, ptr(da))
   match rs {
     Result::Ok(n) => { nloc = n }
@@ -20085,16 +20351,7 @@ check_decl := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a 
   SEMA_VTY_RET_N = d.ret_tl
   SEMA_DECL_PARAMS = d.params_head
   SEMA_DECL_IDX = upto
-  ## Issue #1762 — a lambda body is checked here too, in the middle of its enclosing function's check;
-  ## keep that function's `SEMA_FN_BODY` / `SEMA_FN_ARITY` once the nested check returns.
-  if d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_TEST {
-    sv_body := SEMA_FN_BODY
-    sv_arity := SEMA_FN_ARITY
-    fr := check_fn(d, decls, upto, src, a)
-    SEMA_FN_BODY = sv_body
-    SEMA_FN_ARITY = sv_arity
-    return fr
-  }
+  if d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_TEST { return check_fn(d, decls, upto, src, a) }
   ## A `@test` body (Tooling §TOOL-5: an anonymous `fn()` the test runner calls) is code like any fn
   ## body and is checked as one. It used to be skipped, so its expressions had no recorded type and
   ## its type errors surfaced only as a wrong run (found by IR slice 1 step e3: x86's signedness
@@ -20400,6 +20657,17 @@ guard_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return -1 }
+  }
+}
+## Which branch a `comptime if` selects (Comptime §9.2), as `guard_fold` answers it, with a condition that
+## is a `bool` literal answered too: 1 = then, 0 = else, -1 = not known here.
+sema_comptime_if_sel := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
+  match deref(cond) {
+    Expr::BoolLit(v) => { if v != 0 { 1 } else { 0 } }
+    Expr::Num | Expr::Bin | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { guard_fold(cond, src) }
   }
 }
 ## True iff decl `d` carries a `when`-guard that folds FALSE for the published target model — the spec's
@@ -20842,7 +21110,7 @@ sema_guard_pred_resolve := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
 ## positionally to the call args `ah`, each first resolved through the caller instance's `tp`), then recurse
 ## `sema_guard_fold_inst`. Byte-mirror of `lower::guard_pred_call_fold`; the `SGuardTP` is built as THIS fn's
 ## OWN top-level local (the lean-lower aggregate-local frame-home rule the lower's helper also observes).
-sema_guard_pred_call_fold := fn(be : ptr(Expr), ph : Option(ptr(mut Param)), ah : Option(ptr(mut Arm)), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> i64 {
+sema_guard_pred_call_fold := fn(be : ptr(Expr), ph : Option(ptr(mut Param)), ah : Option(ptr(mut Arg)), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> i64 {
   mut i1s := 0
   mut i1l := 0
   mut t1s := 0
@@ -23209,7 +23477,7 @@ sema_vis_declared := fn(decls : ptr(rt::Vec), src : ptr(u8)) -> usize {
 ## it performs no type checking and therefore does not reopen the library trust boundary.
 sema_collect_name := fn(locals : ptr(LVec), src : ptr(u8), s : usize, n : usize) {
   if n != 0 and not local_in(locals, deref(locals).len, src, s, n) {
-    lvec_push(deref(locals), Local(ns = s, nl = n, tag = 0, prov = 0, tns = 0, tnl = 0))
+    lvec_push(deref(locals), Local(ns = s, nl = n, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
   }
 }
 
@@ -23526,7 +23794,7 @@ sema_lambda_push_params := fn(h : Option(ptr(mut Param)), locals : ptr(LVec), nl
       Some(lpq) => {
         pm := deref(param_p(lpq))
         if not local_in(locals, cnt, src, pm.ns, pm.nl) {
-          lvec_push(deref(locals), Local(ns = pm.ns, nl = pm.nl, tag = 0, prov = 0, tns = 0, tnl = 0))
+          lvec_push(deref(locals), Local(ns = pm.ns, nl = pm.nl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
           cnt += 1
         }
         lp = pm.next
@@ -23569,7 +23837,7 @@ sema_enum_global_array_value_bad := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto
                 bnnl := bnd_nl(bdq)
                 ## a payload binding shadows any earlier local of its name (Declarations §6.1): the innermost
                 ## entry is the one lookups and the records keyed by its offset must find
-                lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0))
+                lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
                 arm_cnt += 1
                 bd = bnd_next(bdq)
               }
@@ -23684,7 +23952,7 @@ sema_enum_global_array_value_bad_stmts := fn(head : Option(ptr(mut Stmt)), decls
         allow := not assign_is_reassign(src, ns, nl) and ann.n == 0
         bad = sema_enum_global_array_value_bad(v, decls, upto, src, locals, cnt, a, allow)
         if bad == 0 and not assign_is_reassign(src, ns, nl) and not local_in(locals, cnt, src, ns, nl) {
-          lvec_push(deref(locals), Local(ns = ns, nl = nl, tag = 0, prov = 0, tns = 0, tnl = 0))
+          lvec_push(deref(locals), Local(ns = ns, nl = nl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
           cnt += 1
         }
       }
@@ -23710,7 +23978,7 @@ sema_enum_global_array_value_bad_stmts := fn(head : Option(ptr(mut Stmt)), decls
                     bnnl := bnd_nl(bdq)
                     ## a payload binding shadows any earlier local of its name (Declarations §6.1): the innermost
                     ## entry is the one lookups and the records keyed by its offset must find
-                    lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0))
+                    lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false))
                     arm_cnt += 1
                     bd = bnd_next(bdq)
                   }
@@ -23731,7 +23999,7 @@ sema_enum_global_array_value_bad_stmts := fn(head : Option(ptr(mut Stmt)), decls
         if bad == 0 and unchecked bitcast(usize, hi) != 0 { bad = sema_enum_global_array_value_bad(hi, decls, upto, src, locals, cnt, a, false) }
         if bad == 0 {
           loop_base := cnt
-          if not local_in(locals, cnt, src, fns, fnl) { lvec_push(deref(locals), Local(ns = fns, nl = fnl, tag = 0, prov = 0, tns = 0, tnl = 0)); cnt += 1 }
+          if not local_in(locals, cnt, src, fns, fnl) { lvec_push(deref(locals), Local(ns = fns, nl = fnl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false)); cnt += 1 }
           bad = sema_enum_global_array_value_bad_stmts(b, decls, upto, src, locals, cnt, a)
           lvec_truncate(deref(locals), loop_base)
           cnt = loop_base
@@ -23753,7 +24021,7 @@ sema_enum_global_array_value_bad_stmts := fn(head : Option(ptr(mut Stmt)), decls
       Stmt::CompIf(c, th, el, nx) => { bad = sema_enum_global_array_value_bad(c, decls, upto, src, locals, cnt, a, false); if bad == 0 { bad = sema_enum_global_array_value_bad_stmts(th, decls, upto, src, locals, cnt, a) }; if bad == 0 { bad = sema_enum_global_array_value_bad_stmts(el, decls, upto, src, locals, cnt, a) } }
       Stmt::CompFor(vs, vl, iv, b, nx) => {
         base := cnt
-        if not local_in(locals, cnt, src, vs, vl) { lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = 0, prov = 0, tns = 0, tnl = 0)); cnt += 1 }
+        if not local_in(locals, cnt, src, vs, vl) { lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false)); cnt += 1 }
         bad = sema_enum_global_array_value_bad_stmts(b, decls, upto, src, locals, cnt, a)
         lvec_truncate(deref(locals), base)
         cnt = base
@@ -23763,7 +24031,7 @@ sema_enum_global_array_value_bad_stmts := fn(head : Option(ptr(mut Stmt)), decls
         if bad == 0 { bad = sema_enum_global_array_value_bad(hi, decls, upto, src, locals, cnt, a, false) }
         if bad == 0 {
           base := cnt
-          if not local_in(locals, cnt, src, vs, vl) { lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = 0, prov = 0, tns = 0, tnl = 0)); cnt += 1 }
+          if not local_in(locals, cnt, src, vs, vl) { lvec_push(deref(locals), Local(ns = vs, nl = vl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false)); cnt += 1 }
           bad = sema_enum_global_array_value_bad_stmts(b, decls, upto, src, locals, cnt, a)
           lvec_truncate(deref(locals), base)
           cnt = base
@@ -23785,7 +24053,7 @@ sema_enum_global_array_value_bad_stmts := fn(head : Option(ptr(mut Stmt)), decls
                   Some(bdq) => {
                     bnns := bnd_ns(bdq)
                     bnnl := bnd_nl(bdq)
-                    if not local_in(locals, arm_cnt, src, bnns, bnnl) { lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0)); arm_cnt += 1 }
+                    if not local_in(locals, arm_cnt, src, bnns, bnnl) { lvec_push(deref(locals), Local(ns = bnns, nl = bnnl, tag = 0, prov = 0, tns = 0, tnl = 0, closed = false)); arm_cnt += 1 }
                     bd = bnd_next(bdq)
                   }
                   None => { break }
