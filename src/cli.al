@@ -1863,7 +1863,8 @@ manifest_machine_arg := fn(s : str, wanted : str) -> str {
     if name.len != 0 {
       if name == wanted {
         eq := manifest_skip_trivia(arg, name.len, arg.len)
-        return manifest_trim(arg, eq + 1, arg.len)
+        value := manifest_skip_trivia(arg, eq + 1, arg.len)
+        return str_at(arg.ptr + value, arg.len - value)
       }
     } else if manifest_machine_component(variant, i) == wanted { return arg }
     i += 1
@@ -1882,6 +1883,11 @@ manifest_machine_args_reject := fn(in out a : rt::Arena, pkg_al : str, variant :
   while i < 4 {
     arg := manifest_machine_arg_at(s, i)
     name := manifest_arg_name(arg)
+    if arg == "," {
+      lead := cat2(a, "config: ", owner)
+      manifest_machine_error(a, pkg_al, cat2(a, lead, " has an empty argument"), off)
+      return true
+    }
     if name.len != 0 {
       named += 1
       mut known := false
@@ -1921,7 +1927,8 @@ manifest_machine_args_reject := fn(in out a : rt::Arena, pkg_al : str, variant :
   false
 }
 
-## The text of one Machine constructor argument, by position; "" past the last.
+## The text of one Machine constructor argument, by position, without the comments around it; "" past the
+## last, and "," for a slot left empty before a comma, which is no argument.
 manifest_machine_arg_at := fn(s : str, wanted : usize) -> str {
   base := s.ptr
   mut open := s.len
@@ -1933,6 +1940,7 @@ manifest_machine_arg_at := fn(s : str, wanted : usize) -> str {
   if open == s.len { return str_at(base, 0) }
   mut p := open + 1
   mut start := manifest_skip_trivia(s, p, s.len)
+  mut last := start                      ## one past the argument's last byte that is no space or comment
   mut depth := 0
   mut index : usize = 0
   mut done := false
@@ -1942,22 +1950,24 @@ manifest_machine_arg_at := fn(s : str, wanted : usize) -> str {
     if p == s.len { delimiter = true }
     else {
       c := bytes(s)[p]
-      if c == 35 { p = manifest_skip_trivia(s, p, s.len) }
-      else if c == 34 { p = manifest_skip_string(s, p, s.len) }
-      else if c == 40 { depth += 1 ; p += 1 }
+      if c == 35 or manifest_space(c) { p = manifest_skip_trivia(s, p, s.len) }
+      else if c == 34 { p = manifest_skip_string(s, p, s.len) ; last = p }
+      else if c == 40 { depth += 1 ; p += 1 ; last = p }
       else if c == 41 {
-        if depth > 0 { depth -= 1 ; p += 1 }
+        if depth > 0 { depth -= 1 ; p += 1 ; last = p }
         else { delimiter = true ; closing = true }
       }
       else if c == 44 and depth == 0 { delimiter = true }
-      else { p += 1 }
+      else { p += 1 ; last = p }
     }
     if delimiter {
-      seg := manifest_trim(s, start, p)
-      if index == wanted { return seg }
+      if index == wanted {
+        if last == start and p < s.len and not closing { return str_at(base + p, 1) }
+        return str_at(base + start, last - start)
+      }
       index += 1
       if closing or p == s.len { done = true }
-      else { p += 1 ; start = manifest_skip_trivia(s, p, s.len) }
+      else { p += 1 ; start = manifest_skip_trivia(s, p, s.len) ; last = start }
     }
   }
   str_at(base, 0)
@@ -3387,6 +3397,12 @@ manifest_output_reject := fn(in out a : rt::Arena, pkg_al : str) {
     if bytes(value)[i] == 47 or bytes(value)[i] == 92 { bad = true }
     i += 1
   }
+  ## Manifest §3.2: `Kind.source` has no artifact, so there is nothing for an `output` to name.
+  if manifest_target_kind(a, pkg_al) == "source" {
+    MANIFEST_CONFIG_BAD = true
+    manifest_located_error(a, "config: Target.output names no artifact: Target.kind = Kind.source has none", pkg_al, "output")
+    return
+  }
   if bad {
     MANIFEST_CONFIG_BAD = true
     manifest_located_error(a, "config: Target.output must be a non-empty file name without path separators", pkg_al, "output")
@@ -3828,37 +3844,36 @@ manifest_package_binding := fn(in out a : rt::Arena, pkg_al : str) -> str {
   mc := cstr(a, pkg_al)
   mtext := read_proc(a, mc, 262144)
   base := mtext.ptr
+  ## The last identifier read, and whether a `:=` followed it; comments may stand between the tokens.
+  mut name_s : usize = 0
+  mut name_n : usize = 0
+  mut bound := false
   mut i : usize = 0
   while i < mtext.len {
     c := bytes(mtext)[i]
     if c == 35 {
       i = manifest_skip_trivia(mtext, i, mtext.len)
-    } else if c == 34 {
-      i = manifest_skip_string(mtext, i, mtext.len)
+    } else if manifest_space(c) {
+      i += 1
     } else if amb_idc(c) {
       s := i
       e := manifest_ident_end(mtext, i, mtext.len)
       word := str_at(base + s, e - s)
       q := manifest_skip_trivia(mtext, e, mtext.len)
-      if word == "Package" and q < mtext.len and bytes(mtext)[q] == 40 {
-        mut op := s
-        while op > 0 and manifest_space(bytes(mtext)[op - 1]) { op -= 1 }
-        if op > 0 and bytes(mtext)[op - 1] == 61 {
-          op -= 1
-          while op > 0 and manifest_space(bytes(mtext)[op - 1]) { op -= 1 }
-          if op > 0 and bytes(mtext)[op - 1] == 58 {
-            op -= 1
-            mut name_end := op
-            while name_end > 0 and manifest_space(bytes(mtext)[name_end - 1]) { name_end -= 1 }
-            mut name_start := name_end
-            while name_start > 0 and amb_idc(bytes(mtext)[name_start - 1]) { name_start -= 1 }
-            if name_start < name_end { return str_at(base + name_start, name_end - name_start) }
-          }
-        }
+      if bound and word == "Package" and q < mtext.len and bytes(mtext)[q] == 40 {
+        return str_at(base + name_s, name_n)
       }
+      name_s = s
+      name_n = e - s
+      bound = false
       i = e
+    } else if c == 58 and name_n != 0 and i + 1 < mtext.len and bytes(mtext)[i + 1] == 61 {
+      bound = true
+      i += 2
     } else {
-      i += 1
+      name_n = 0
+      bound = false
+      if c == 34 { i = manifest_skip_string(mtext, i, mtext.len) } else { i += 1 }
     }
   }
   str_at(base, 0)
@@ -6639,7 +6654,10 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   if mode == 2 {
     mut run_out := ""
     mut keep_run_artifact := false
-    if is_pkg {
+    ## A `static_lib` or `object` package's `output` is its library. What `run` links to execute the entry is
+    ## not that artifact, so it goes to a temporary file as for a bare file list; left under the library's
+    ## name, the next `build` handed the executable to `ar`.
+    if is_pkg and manifest_target_kind(a, pkg_arg) == "executable" {
       rep := pkg_arg
       run_name := manifest_plan_artifact_name(a, rep)
       run_out = manifest_target_artifact(a, rep, run_name, selected_profile)

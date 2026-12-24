@@ -6200,6 +6200,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls used for emit) ---
@@ -7531,6 +7532,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls the backend emits) ---
@@ -7972,6 +7974,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   tokar.off = 0
   mut rt_toks2 := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
@@ -8378,6 +8381,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table — the AST `sema` actually checks ---
@@ -8773,6 +8777,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       na.off = 0
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
       ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+      ast::arg_name_reset()   ## and every recorded argument name (#1142)
       decls.len = 0
       mut toks2 := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
       ze2 := lexrt::lex_rt(src, 0, toks2, tar)

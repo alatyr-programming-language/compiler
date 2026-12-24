@@ -1341,7 +1341,7 @@ run_check_build_parity() {
     printf 'main := fn() -> u64 { return 42 }\n' > "$tmp/$1/src/main.al"
     printf 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",\n  %s\n' "$2" > "$tmp/$1/package.al"
   }
-  mkcase kind_source "$(tgt 'kind = Kind.source, ')"
+  mkcase kind_source 'targets = [Target(kind = Kind.source)])'   # no artifact, so no `output` (Manifest §3.2)
   mkcase kind_bogus  "$(tgt 'kind = Kind.no_such_kind, ')"
   mkcase dep_git "dependencies = [Dependency(name = \"g\", source = DepSource.Git(\"https://example.invalid/g.git\", GitRef.Commit(\"0123456789abcdef0123456789abcdef01234567\")))],
   $(tgt '')"
@@ -1669,7 +1669,72 @@ Machine.Linux(arch = Arch.x86_64, arch = Arch.x86_64)|Machine.Linux is given mor
 Machine.Linux(Arch.x86_64, env = Env.gnu)|Machine.Linux mixes named and positional arguments
 Machine.Linux(env = Env.gnu)|Machine variant requires an Arch argument
 Machine.Macos(Arch.aarch64, Startup.raw, Startup.raw)|Machine.Macos has too many arguments
+Machine.Linux(arch = Arch.x86_64, env = Env.gnu, startup = Startup.raw,, bogus = 1)|Machine.Linux has an empty argument
+Machine.Linux(Arch.x86_64,, Startup.raw)|Machine.Linux has an empty argument
 EOF
+  # A comment inside the constructor, and between the binding and its value, is not part of either.
+  cat >"$tmp/package.al" <<'EOF'
+app := ## the package
+  Package(version = "0.1.0",
+  targets = [Target(machine = Machine.Linux( ## the host
+    startup = ## no libc
+      Startup.raw, ## after a comma
+    arch = Arch.x86_64 ## last, no comma
+  ))],
+)
+EOF
+  rm -rf "$tmp/target"
+  (cd "$tmp" && "$CC" build --quiet) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  "$tmp/target/debug/app" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ "$got" = 42 ]; then
+    echo "ok   machine_named: comments around a component and before Package( are skipped"
+  else
+    echo "FAIL machine_named: commented manifest rc=$rc exit=$got files=[$(ls "$tmp/target/debug" 2>/dev/null | tr '\n' ' ')] $(cat "$tmp/err")"; fail=1
+  fi
+  # `fmt` keeps the names and the order they were written in, on one line and wrapped, and what it writes
+  # still checks and formats to itself. The positional form keeps having none.
+  while IFS='|' read -r ctor printed; do
+    mk "$ctor"
+    (cd "$tmp" && "$CC" check) >/dev/null 2>"$tmp/err.before"; before=$?
+    "$CC" fmt "$tmp/package.al" >"$tmp/f1" 2>"$tmp/err"; rc=$?
+    cp "$tmp/f1" "$tmp/package.al"
+    (cd "$tmp" && "$CC" check) >/dev/null 2>"$tmp/err.after"; after=$?
+    "$CC" fmt "$tmp/package.al" >"$tmp/f2" 2>>"$tmp/err"; rc2=$?
+    if [ "$before$rc$after$rc2" = 0000 ] && tr -s ' \n' ' ' <"$tmp/f1" | grep -qF "$printed" && cmp -s "$tmp/f1" "$tmp/f2"; then
+      echo "ok   machine_named: fmt keeps $ctor"
+    else
+      echo "FAIL machine_named: fmt $ctor: check $before, fmt $rc, check after $after, fmt again $rc2: $(cat "$tmp/f1" "$tmp/err" "$tmp/err.after")"; fail=1
+    fi
+  done <<'EOF'
+Machine.Linux(arch = Arch.x86_64, startup = Startup.raw)|Machine.Linux(arch = Arch.x86_64, startup = Startup.raw)
+Machine.Linux(env=Env.gnu, arch=Arch.x86_64)|Machine.Linux(env = Env.gnu, arch = Arch.x86_64)
+Machine.Linux(Arch.x86_64, Env.gnu)|Machine.Linux(Arch.x86_64, Env.gnu)
+Machine.Windows(startup = Startup.raw, subsystem = Subsystem.windows, arch = Arch.x86_64), kind = Kind.source|Machine.Windows( startup = Startup.raw, subsystem = Subsystem.windows, arch = Arch.x86_64, )
+EOF
+  # Only the manifest's `Package` value names components: a `Machine` of the program's own is an ordinary
+  # receiver, in a module and in the root file beside the manifest, and a name there would be dropped.
+  mk "Machine.Linux(arch = Arch.x86_64)"
+  cp "$tmp/package.al" "$tmp/manifest"
+  scale='scale := fn(m : u64, k : u64) -> u64 { return m * k }\nseven := fn() -> u64 {\n  Machine : u64 = 6\n  return Machine.scale(%s7)\n}\n'
+  for at in module root; do
+    for name in "" "typo = "; do
+      cp "$tmp/manifest" "$tmp/package.al"
+      if [ "$at" = module ]; then
+        printf "${scale}main := fn() -> u64 { return seven() }\n" "$name" >"$tmp/src/main.al"
+      else
+        printf "$scale" "$name" >>"$tmp/package.al"
+        printf 'main := fn() -> u64 { return 42 }\n' >"$tmp/src/main.al"
+      fi
+      (cd "$tmp" && "$CC" run) >"$tmp/out" 2>"$tmp/err"; rc=$?
+      if [ -z "$name" ] && [ "$rc" = 42 ]; then
+        echo "ok   machine_named: a value named Machine in the $at takes a method call"
+      elif [ -n "$name" ] && [ "$rc" != 42 ] && grep -qF 'takes its arguments by position; `name = value` is not supported here' "$tmp/err"; then
+        echo "ok   machine_named: a value named Machine in the $at refuses a named argument"
+      else
+        echo "FAIL machine_named: Machine.scale(${name}7) in the $at rc=$rc $(cat "$tmp/err")"; fail=1
+      fi
+    done
+  done
   unset -f mk
   rm -rf "$tmp"
 }
@@ -1704,6 +1769,20 @@ app :=|, targets = [Target(kind = Kind.shared_lib)]|libapp.so
 app :=|, targets = [Target(kind = Kind.object)]|app.o
 app :=|, targets = [Target(output = "named.bin")]|named.bin
 EOF
+  # `run` of a library links its entry into a temporary file: the library's own name keeps the library, so
+  # the next `build` archives into it and not into an executable.
+  for row in "static_lib libapp.a" "object app.o"; do
+    printf 'app := Package(version = "0.1.0", targets = [Target(kind = Kind.%s)])\n' "${row%% *}" >"$tmp/package.al"
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" run) >"$tmp/out" 2>"$tmp/err"; ran=$?
+    left=$(ls "$tmp/target/debug" 2>/dev/null | tr '\n' ' ')
+    (cd "$tmp" && "$CC" build --quiet) >"$tmp/out" 2>>"$tmp/err"; rc=$?
+    if [ "$ran" = 42 ] && [ -z "$left" ] && [ "$rc" = 0 ] && [ -e "$tmp/target/debug/${row#* }" ]; then
+      echo "ok   default_output: run of a ${row%% *} leaves ${row#* } to build"
+    else
+      echo "FAIL default_output: run of a ${row%% *} rc=$ran left=[$left] build rc=$rc $(cat "$tmp/err")"; fail=1
+    fi
+  done
   rm -rf "$tmp"
 }
 
@@ -1732,6 +1811,18 @@ run_source_dependency() {
       echo "FAIL source_dependency: $cmd rc=$rc want 40: $(cat "$tmp/err")"; fail=1
     fi
   done
+  # Manifest §3.2: a source package has no artifact, so an `output` names nothing.
+  cp "$tmp/lib/package.al" "$tmp/lib.manifest"
+  printf 'lib := Package(version = "0.1.0", targets = [Target(kind = Kind.source, output = "x")])\n' >"$tmp/lib/package.al"
+  for cmd in check test build; do
+    (cd "$tmp/lib" && "$CC" "$cmd") >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" != 0 ] && [ ! -e "$tmp/lib/target" ] && grep -qF 'config: Target.output names no artifact: Target.kind = Kind.source has none at line 1' "$tmp/err"; then
+      echo "ok   source_dependency: $cmd refuses an output under Kind.source"
+    else
+      echo "FAIL source_dependency: $cmd with an output rc=$rc: $(cat "$tmp/err")"; fail=1
+    fi
+  done
+  cp "$tmp/lib.manifest" "$tmp/lib/package.al"
   (cd "$tmp/use" && "$CC" build --quiet) >"$tmp/out" 2>"$tmp/err"; rc=$?
   "$tmp/use/target/debug/use" >/dev/null 2>&1; got=$?
   (cd "$tmp/use" && "$CC" run) >/dev/null 2>"$tmp/rerr"; ran=$?
