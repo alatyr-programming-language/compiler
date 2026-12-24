@@ -285,7 +285,13 @@
 #
 # The merge of main e987e97c into that stack: main without it reads src=519, and the merge, with #2249,
 # #2252, #2258, #2270 and #2277 beside it, src 420 (same command, --jobs 5); the others do not move.
+#
+# #2013: the pilots' `@test` bodies and what they reach are a set of their own, `pilots`, so no ceiling above
+# moves. Measured on omen on main `ec0ef069` with its own Stage1, `alatyr test` of pilots/json, wc and
+# pipeline read by the census's own `x86_collect` and `x86_report`: 136 functions, 21 IR-selected, 115 legacy
+# (instance=43 unbuilt=41 selector=16 test=11 narrow-view=4).
 src=420
 lib=941
-corpus=2017
+corpus=2016
+pilots=115
 refused=321
