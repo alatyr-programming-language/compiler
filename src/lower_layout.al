@@ -844,6 +844,9 @@ pub _name_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize {
 ## per call, O(n_fields x n_accesses) calls per emit), and a linear rescan per query would be a real
 ## regression on the ~3.5 s `check`. Within one function the naming module is constant, so the hit
 ## rate is unchanged; only a module SWITCH invalidates the entries of names declared elsewhere.
+## KEYED BY WHETHER A LOWERING MODULE IS PUBLISHED (`_on`, #1700). Without one (sema's `check`)
+## `type_decl_ranked` gives a provisional answer for a name several modules declare: it does not follow a
+## projection `(S) := a`. Handed to the lowerer, that answer named another module's `S`.
 mut _sdc_s : [usize; 512] = [0; 512]
 mut _sdc_n : [usize; 512] = [0; 512]
 mut _sdc_src : [usize; 512] = [0; 512]
@@ -851,6 +854,7 @@ mut _sdc_i : [i64; 512] = [0; 512]
 mut _sdc_ms : [usize; 512] = [0; 512]
 mut _sdc_ml : [usize; 512] = [0; 512]
 mut _sdc_ctx : [bool; 512] = [false; 512]
+mut _sdc_on : [bool; 512] = [false; 512]
 mut _edc_s : [usize; 512] = [0; 512]
 mut _edc_n : [usize; 512] = [0; 512]
 mut _edc_src : [usize; 512] = [0; 512]
@@ -858,6 +862,7 @@ mut _edc_i : [i64; 512] = [0; 512]
 mut _edc_ms : [usize; 512] = [0; 512]
 mut _edc_ml : [usize; 512] = [0; 512]
 mut _edc_ctx : [bool; 512] = [false; 512]
+mut _edc_on : [bool; 512] = [false; 512]
 
 ## The two direct-mapped memo tables above answer different kinds, but both answers are indices into
 ## ONE declaration vector. A vector replacement therefore invalidates BOTH tables as one generation;
@@ -1293,7 +1298,7 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   layout_cache_use(decls, cnt)
   ## #1734: the cache is keyed by the naming module of THIS span, which is what the answer depends on.
   nmod := type_naming_at(src, s)
-  if _sdc_n[h] == n and _sdc_src[h] == src and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
+  if _sdc_n[h] == n and _sdc_on[h] == TRM_SET and _sdc_src[h] == src and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
      and streq(src, _sdc_s[h], _sdc_n[h], s, n) and same_path_head(src, _sdc_s[h], _sdc_n[h], s, n) { return _sdc_i[h] }
   nm := name_tail(src, s, n)
   sqh := type_path_head(src, s, n)
@@ -1332,7 +1337,7 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   }
   ## no direct struct of this name, but the name is a type alias -> resolve its RHS (tail name).
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 2, "struct") }
-  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = src; _sdc_i[h] = res
+  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = src; _sdc_i[h] = res; _sdc_on[h] = TRM_SET
   match nmod {
     Some(m) => { _sdc_ms[h] = m.s; _sdc_ml[h] = m.l; _sdc_ctx[h] = true }
     None => { _sdc_ms[h] = 0; _sdc_ml[h] = 0; _sdc_ctx[h] = false }
@@ -5815,7 +5820,7 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   layout_cache_use(decls, cnt)
   ## #1734: keyed by the naming module of THIS span, as `struct_decl_of` is.
   nmod := type_naming_at(src, s)
-  if _edc_n[h] == n and _edc_src[h] == src and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
+  if _edc_n[h] == n and _edc_on[h] == TRM_SET and _edc_src[h] == src and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
      and streq(src, _edc_s[h], _edc_n[h], s, n) and same_path_head(src, _edc_s[h], _edc_n[h], s, n) { return _edc_i[h] }
   nm := name_tail(src, s, n)
   eqh := type_path_head(src, s, n)
@@ -5846,7 +5851,7 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   ## Follow exactly one type-alias hop. The resolved declaration is still the nominal target;
   ## generic callers recover the full RHS through alias_rhs below.
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 3, "enum or union") }
-  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = src; _edc_i[h] = res
+  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = src; _edc_i[h] = res; _edc_on[h] = TRM_SET
   match nmod {
     Some(m) => { _edc_ms[h] = m.s; _edc_ml[h] = m.l; _edc_ctx[h] = true }
     None => { _edc_ms[h] = 0; _edc_ml[h] = 0; _edc_ctx[h] = false }
