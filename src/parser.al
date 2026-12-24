@@ -1670,9 +1670,20 @@ relex_default := fn(in out pc : PC, ds : usize, dl : usize) -> ptr(Expr) {
   e
 }
 
-## `P_IN_PACKAGE` holds while the fields of a `Package(…)` literal are read: the manifest's value, the one
-## place a `Machine` constructor names its components (`p_field`). Such a literal anywhere else is refused
-## by sema (Tooling §2.7), so no program reaches code generation through it.
+## Where the head of the package manifest's own `Package(…)` value stands in the shared source buffer, or
+## nothing when the compile has no manifest. The driver, which finds that binding and takes it out of the
+## program, publishes it before each parse. `Package` is a name an ordinary program may use for its own
+## function, so the spelling alone does not say that a value is the manifest's (Manifest appendix §3).
+pub ManifestValue := struct { known : bool, at : usize }
+mut P_MANIFEST_VALUE : ManifestValue = ManifestValue(known = false, at = 0)
+pub set_manifest_value := fn(known : bool, at : usize) {
+  P_MANIFEST_VALUE.known = known
+  P_MANIFEST_VALUE.at = at
+}
+
+## `P_IN_PACKAGE` holds while the fields of that one value are read: the only place a `Machine` constructor
+## names its components (`p_field`). The value never reaches code generation, so a recorded name cannot
+## be dropped from a program.
 mut P_IN_PACKAGE : bool = false
 
 ## A struct literal's `field = expr` list, the cursor just past its `(`, built into the `StructLit` with
@@ -1687,7 +1698,7 @@ p_struct_lit := fn(in out pc : PC, hs : usize, hn : usize, rec : i64) -> ptr(mut
   mut fihead : Option(ptr(mut FInit)) = Option.None
   mut fitail : Option(ptr(mut FInit)) = Option.None
   outer_package := P_IN_PACKAGE
-  if str_eq(str_at(pc.src + hs, hn), "Package") { P_IN_PACKAGE = true }
+  if P_MANIFEST_VALUE.known and P_MANIFEST_VALUE.at == hs { P_IN_PACKAGE = true }
   while cur(pc).kind != 11 and cur(pc).kind != 0 {
     fnm := cur(pc)                ## the field NAME token (span used to resolve its decl index)
     pc.idx = pc.idx + 1           ## field name

@@ -1735,6 +1735,34 @@ EOF
       fi
     done
   done
+  # `Package` is a name a program may give its own function. A call of it is no manifest, in a module or in
+  # the root file beside the manifest: the names in it reached the program and were dropped (`c - b` ran as
+  # `b - c`). The positional call runs, so each refusal below is about the name.
+  own='sub3 := fn(m : u64, b : u64, c : u64) -> u64 { return m + b - c }\nPackage := fn(x : u64) -> u64 { return x }\n'
+  while IFS='|' read -r decl pos named; do
+    for at in module root; do
+      for call in "$pos" "$named"; do
+        cp "$tmp/manifest" "$tmp/package.al"
+        if [ "$at" = module ]; then
+          printf "$own"'%b\ngo := fn() -> u64 {\n%s\n}\nmain := fn() -> u64 { return go() }\n' "$decl" "$call" >"$tmp/src/main.al"
+        else
+          printf "$own"'%b\ngo := fn() -> u64 {\n%s\n}\n' "$decl" "$call" >>"$tmp/package.al"
+          printf 'main := fn() -> u64 { return go() }\n' >"$tmp/src/main.al"
+        fi
+        (cd "$tmp" && "$CC" run) >"$tmp/out" 2>"$tmp/err"; rc=$?
+        if [ "$call" = "$pos" ] && [ "$rc" = 42 ]; then
+          echo "ok   machine_named: a program's own Package in the $at: $call is 42"
+        elif [ "$call" = "$named" ] && [ "$rc" = 1 ] && grep -qF 'takes its arguments by position; `name = value` is not supported here' "$tmp/err"; then
+          echo "ok   machine_named: a program's own Package in the $at: $call is refused"
+        else
+          echo "FAIL machine_named: a program's own Package in the $at: $call rc=$rc $(cat "$tmp/err")"; fail=1
+        fi
+      done
+    done
+  done <<'EOF'
+|Machine : u64 = 40; return Package(x = Machine.sub3(3, 1))|Machine : u64 = 40; return Package(x = Machine.sub3(c = 1, b = 3))
+Machine := enum { L(u64, u64) }\npick := fn(m : Machine) -> u64 { match m { L(a, b) => { return a - b } } }|return Package(x = pick(Machine.L(43, 1)))|return Package(x = pick(Machine.L(second = 1, first = 43)))
+EOF
   unset -f mk
   rm -rf "$tmp"
 }

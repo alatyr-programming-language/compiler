@@ -4102,6 +4102,8 @@ mut MANIFEST_HAS : bool = false
 mut MANIFEST_BIND_P : usize = 0
 mut MANIFEST_BIND_N : usize = 0
 mut MANIFEST_BIND_S : usize = 0
+## The `Package` head of the binding's value, in the shared buffer.
+mut MANIFEST_VALUE_S : usize = 0
 mut MANIFEST_BIND_PUB : bool = false
 mut MANIFEST_VERSION_S : usize = 0
 mut MANIFEST_VERSION_N : usize = 0
@@ -4174,6 +4176,7 @@ d_manifest_scan := fn(s : str, soff : usize) {
   MANIFEST_BIND_P = base + ns
   MANIFEST_BIND_N = nl
   MANIFEST_BIND_S = soff + ns
+  MANIFEST_VALUE_S = soff + p
   mut i := p + 7
   while i + 7 <= s.len {
     mut ok := true
@@ -6165,6 +6168,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr := 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
   k = 0
@@ -7495,6 +7499,17 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
   dcap := strbuf::buf_len(bld) + 16
   mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
+  ## A twin compile reads the root file with its manifest in place; the check that ran before it (`check_files`)
+  ## read the same binding as the manifest.
+  parser::set_manifest_value(false, 0)
+  k = 0
+  while k < n {
+    if d_is_root_path(rt::svec_str_get(pv, k)) {
+      d_manifest_scan(str_at(base + rt::vec_get(src_off, k), rt::vec_get(src_len, k)), rt::vec_get(src_off, k))
+      parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
+    }
+    k += 1
+  }
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
@@ -7925,6 +7940,8 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
+  d_manifest_scan(str_at(base, nread), 0)
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   lower_layout::clear_spelling_modules()  ## #1734: one module, the published one names every type
   tcap := nread + 16
   mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
@@ -8298,6 +8315,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr := 0
   mut perr := false
   mut perr_span := 0
@@ -8751,6 +8769,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(false, 0)
   ## PASS 1 (null enum table) — discover the enum-type names. The same two-pass shape `check_files`
   ## and `compile_files` run, and for the same reason: with a NULL table every `recv.method(args)`
   ## parses as an `EnumLit` (parser.al `is_ctor`), and sema's call-level checks are keyed on

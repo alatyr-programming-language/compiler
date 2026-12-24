@@ -7282,6 +7282,7 @@ run issue469_agg_ctor_compare 42
 build_reject_has reject_enum_ctor_ordering "ordering (< > <= >=) over a payload-carrying ENUM is not yet supported"
 ## #1142 — a named argument of a variant constructor is refused at its name (the `=` was read as a `(`).
 build_reject_has reject_variant_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_variant_named_arg, at line 6"
+build_reject_has reject_package_fn_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_package_fn_named_arg, at line 8"
 build_reject_has reject_agg_ctor_type_mismatch "requires both operands to name the SAME struct/enum type"
 ## WHOLE-VALUE assignment to a mutable bare-STR global (`S = "…"`): the bare str-global READ path is
 ## itself broken (`.len` reads 0), so no correct observable result exists — the lower FAILS LOUD rather

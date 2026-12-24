@@ -2,7 +2,7 @@
   Arch.x86_64, startup = Startup.raw)`, in any order, a component left out keeping its default. A name the
   variant does not have, a name given twice, an empty argument and a mix of the two forms are refused, and
   `alatyr fmt` keeps the names. Outside the manifest a named argument is refused, also for a value named
-  `Machine`.
+  `Machine` and inside a call of the program's own function `Package`.
 - **An artifact without `output` is named after the manifest binding** (#1143, TOOL-11): `app := Package(…)`
   builds `target/debug/app`, `libapp.a`, `libapp.so` or `app.o` by kind, and `app.test`; it was `a.out`.
 - **`build` and `run` on a `Kind.source` package point at `alatyr check`** and exit 40 (#1147, Tooling §2.2);
