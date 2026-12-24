@@ -10644,6 +10644,12 @@ ir_inst_enum_struct_held_test
 ## #1994 slice 6: instances with an `out` / `in out` parameter, a scalar one and a struct one, and their calls.
 run ir_inst_by_place 42
 check_ir_took ir_inst_by_place places scalars passed_on again main advance_by__u32 tally__u8 trade_in__u64 trade_in__u8 store_to__u64
+## #1994 slice 7: instances that apply a generic to a type parameter in the signature and in the body.
+run ir_inst_type_app 42
+check_ir_took ir_inst_type_app taken refused flipped main slot_of__u32 slot_of__ir_inst_type_app__P read_slot__u32 flip__u8__u64
+## A `Slice(u32)` keeps to the legacy emitter on both sides of a call of an instance: its elements are four
+## bytes apart on one path and a word on the other, and an IR-built `main` here answered 2.
+run slice_generic_u32_write 42
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

@@ -1563,8 +1563,17 @@ aggregate parameter that names no type parameter is a plain function's parameter
 IR-built caller passes it as such, when its name resolves alike from the caller's module. Assigning a
 whole struct into an `in out T` stays refused (#1637).
 
-The remaining instances follow by measured share: `str` and type applications as arguments, a body that spells `T`
-(it needs the spelling substituted, from sema's spelling records), and overload sets. The twins select instance bodies only where that does not lower their counts (epic
+**Slice 7 (type applications in the body).** A body that spells a type parameter inside a type is no longer
+refused as a whole. Every type spelling the builder lays out goes through `ib_sp` first: it answers the
+spelling with each type parameter replaced by its written argument, under slice 4's rules for the
+argument, and remembers it for the instance, so one spelling is written once. Where the replacement is
+not taken, the type is not laid out and the instance is refused at that node. The same holds when a type
+is declared under a type parameter's name, because the spelling may then be another declaration's. Slice
+4's rule for a signature takes a generic struct too, and one made of one-word scalars (`Handle(T)`) is
+returned as its words. A body that names a type parameter alone, as a value or as a callee, stays refused.
+
+The remaining instances follow by measured share: `str` as an argument, a body that names a type parameter alone,
+and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR: slice 1 owes none, since the self-build's one scalar instance, `parser__node_ptr__u8`,
 takes an `rt::Arena` and returns `ptr(mut T)` and stays refused (`CInstSig`); the frozen seed and Stage1
