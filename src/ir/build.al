@@ -1850,10 +1850,188 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
   ce : IbCallee = ib_callee(bp, a, cs, cl)
   match ce {
     CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }
-    CeGen(g) => { return ib_call_generic(bp, a, e, cs, cl, usize(g), na, ah) }
-    CeNo(c) => { ib_refuse_call(bp, e, NyWhy.NwOutside, c) }
+    CeGen(g) => {
+      fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
+      match fo { Some(fc) => { return ib_call_full(bp, a, e, cs, cl, fc) }; None => {} }
+      return ib_call_generic(bp, a, e, cs, cl, usize(g), na, ah)
+    }
+    CeNo(c) => {
+      mo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
+      match mo { Some(mc) => { return ib_call_full(bp, a, e, cs, cl, mc) }; None => {} }
+      ib_refuse_call(bp, e, NyWhy.NwOutside, c)
+    }
   }
   CallOut.CoRefused
+}
+## A call to a generic with its type arguments left out (Functions §2.4), written out in full: the
+## declaration it names, and the argument list with each inferred type argument at its parameter's place.
+IbFull := struct { di : usize, na : usize, ah : ptr(mut Arg) }
+ib_call_full := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, fc : IbFull) -> CallOut {
+  ib_call_generic(bp, a, e, cs, cl, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah))
+}
+## The full form of the call `[cs, cs+cl)(ah)` when it leaves out every type argument of a generic and the
+## first value argument's type decides them all: that parameter is declared `G(T, …)` and the argument is an
+## instance of the same `G`. A method form (`o.unwrap()`) is the same call (Modules §2). Every generic of that
+## name with the right number of parameters is tried, and exactly one must match the argument's type; none,
+## or two, is `None` and the call is refused as before. A name the function binds itself is no such call.
+ib_omitted := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbFull) {
+  none := Option(IbFull).None
+  if na == 0 { return none }
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  if ib_name_local(bp, cs, cl) and (cs == 0 or str_at((src + cs - 1), 1) != ".") { return none }
+  bn : IbSpan = ib_last_segment(src, cs, cl)
+  cnt := rt::vec_len(deref(decls))
+  th := lower_layout::lni_hash(src, bn.s, bn.n)
+  je := lower_layout::lni_hi(decls, cnt, th)
+  hd := deref(arg_at(ah, "argument list ended early"))
+  mut rs := IbSpan(s = 0, n = 0)
+  mut asked := false
+  mut hits : usize = 0
+  mut hit : usize = 0
+  mut t := IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
+  mut j := lower_layout::lni_lo(decls, cnt, th)
+  while j < je {
+    i := lower_layout::lni_at(decls, cnt, j)
+    d : Decl = deref(ib_decl_ptr(decls, i))
+    if d.is_fn and d.is_generic and d.name_len == bn.n and streq(src, d.name_start, d.name_len, bn.s, bn.n) and d.arity > na {
+      ntp := lower::tparam_count(decls, i64(i), src, a)
+      if ntp <= 3 and d.arity == na + ntp {
+        ## The argument's type is asked once, and only for a call some generic could answer.
+        if not asked {
+          asked = true
+          sto : Option(IbSt) = ib_agg_type_of(bp, a, hd.e)
+          match sto { Some(st) => { rs = ib_type_span_full(src, st.s, st.n) }; None => { return none } }
+        }
+        ti : IrTArgs = ib_infer_targs(decls, src, i, rs, a)
+        if ti.tl != 0 {
+          hits = hits + 1
+          hit = i
+          t = ti
+        }
+      }
+    }
+    j = j + 1
+  }
+  if hits != 1 { return none }
+  Option(IbFull).Some(ib_full_args(decls, src, hit, t, ah, a))
+}
+## The last `::` segment of a callee's span.
+ib_last_segment := fn(src : ptr(u8), s : usize, n : usize) -> IbSpan {
+  mut ts := s
+  mut tn := n
+  mut i : usize = 0
+  while i + 1 < n {
+    if str_at((src + s + i), 2) == "::" {
+      ts = s + i + 2
+      tn = n - i - 2
+    }
+    i = i + 1
+  }
+  IbSpan(s = ts, n = tn)
+}
+## The type arguments of generic `gi` that make its first value parameter's type the instance `[rs]`: the
+## parameter is spelled `G(…)` over a type `G` declared once in the program, `rs` is an instance of that `G`,
+## each type parameter among the parameter's arguments takes the argument at its place (the same one each
+## time), and any other argument is spelled the same. `tl` is 0 when the types do not match so, or a type
+## parameter is left without an argument.
+ib_infer_targs := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, rs : IbSpan, in out a : rt::Arena) -> IrTArgs {
+  no := IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
+  mut t := no
+  d : Decl = deref(ib_decl_ptr(decls, gi))
+  tp : IbTps = ib_tps(decls, src, gi, a)
+  g : IbGenSub = ib_gen_names(src, d, tp.i1, tp.i2, tp.i3, no)
+  ps : IbSpan = ib_first_value_type(src, d, tp)
+  if ps.n == 0 { return no }
+  pb := lower_layout::base_type_name(src, ps.s, ps.n)
+  rb := lower_layout::base_type_name(src, rs.s, rs.n)
+  if pb.n == ps.n or rb.n == rs.n { return no }
+  pl : IbSpan = ib_last_segment(src, pb.s, pb.n)
+  rl : IbSpan = ib_last_segment(src, rb.s, rb.n)
+  if not streq(src, pl.s, pl.n, rl.s, rl.n) or not ib_type_name_unique(decls, src, pl.s, pl.n) { return no }
+  mut k : usize = 0
+  loop {
+    pa := lower_layout::typearg_at(src, pb.s, pb.n, k)
+    ra := lower_layout::typearg_at(src, rb.s, rb.n, k)
+    if pa.n == 0 or ra.n == 0 {
+      if pa.n != 0 or ra.n != 0 { return no }
+      break
+    }
+    if streq(src, pa.s, pa.n, g.ns, g.nl) {
+      if t.tl != 0 and not streq(src, t.ts, t.tl, ra.s, ra.n) { return no }
+      t.ts = ra.s
+      t.tl = ra.n
+    } else if g.nl2 != 0 and streq(src, pa.s, pa.n, g.ns2, g.nl2) {
+      if t.tl2 != 0 and not streq(src, t.ts2, t.tl2, ra.s, ra.n) { return no }
+      t.ts2 = ra.s
+      t.tl2 = ra.n
+    } else if g.nl3 != 0 and streq(src, pa.s, pa.n, g.ns3, g.nl3) {
+      if t.tl3 != 0 and not streq(src, t.ts3, t.tl3, ra.s, ra.n) { return no }
+      t.ts3 = ra.s
+      t.tl3 = ra.n
+    } else {
+      if not streq(src, pa.s, pa.n, ra.s, ra.n) { return no }
+    }
+    k = k + 1
+  }
+  if t.tl == 0 or (tp.n >= 2 and t.tl2 == 0) or (tp.n >= 3 and t.tl3 == 0) { return no }
+  t
+}
+## The declared type of generic `d`'s first parameter that is no type parameter, as it is spelled.
+ib_first_value_type := fn(src : ptr(u8), d : Decl, tp : IbTps) -> IbSpan {
+  mut pp := d.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if k != tp.i1 and k != tp.i2 and k != tp.i3 { return ib_type_span_full(src, pm.ts, pm.tl) }
+        k = k + 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  IbSpan(s = 0, n = 0)
+}
+## The argument list `ah` of a call to generic `gi` with the type arguments `t` put in at their parameters'
+## places. The value arguments are the call's own expressions, so each is still evaluated once, in order.
+ib_full_args := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, ah : Option(ptr(mut Arg)), in out a : rt::Arena) -> IbFull {
+  d : Decl = deref(ib_decl_ptr(decls, gi))
+  tp : IbTps = ib_tps(decls, src, gi, a)
+  ## Built from the last argument back, as a list of `Arg` needs its tail first.
+  mut rest : Option(ptr(mut Arg)) = Option(ptr(mut Arg)).None
+  mut k : usize = d.arity
+  while k > 0 {
+    k = k - 1
+    mut x : ptr(Expr) = ib_arg_expr(ah, 0)
+    if k == tp.i1 { x = parser::newnode(ptr(a), Expr.Var(t.ts, t.tl)) }
+    else if k == tp.i2 { x = parser::newnode(ptr(a), Expr.Var(t.ts2, t.tl2)) }
+    else if k == tp.i3 { x = parser::newnode(ptr(a), Expr.Var(t.ts3, t.tl3)) }
+    else { x = ib_arg_expr(ah, ib_value_pos(k, tp)) }
+    rest = Option(ptr(mut Arg)).Some(parser::gnode(ptr(a), Arg(e = x, next = rest)))
+  }
+  IbFull(di = gi, na = d.arity, ah = arg_at(rest, "argument list ended early"))
+}
+## The position among the value arguments of parameter `k`, which is no type parameter.
+ib_value_pos := fn(k : usize, tp : IbTps) -> usize {
+  mut v := k
+  if tp.i1 < k { v = v - 1 }
+  if tp.n >= 2 and tp.i2 < k { v = v - 1 }
+  if tp.n >= 3 and tp.i3 < k { v = v - 1 }
+  v
+}
+## The expression of argument `i`.
+ib_arg_expr := fn(ah : Option(ptr(mut Arg)), i : usize) -> ptr(Expr) {
+  mut q := arg_at(ah, "argument list ended early")
+  mut k : usize = 0
+  while k < i {
+    x := deref(arg_p(q))
+    q = arg_at(x.next, "argument list ended early")
+    k = k + 1
+  }
+  z := deref(arg_p(q))
+  z.e
 }
 ## Whether every type in `d`'s signature means, from the module being built, the declaration it means in
 ## `d`'s own module (`lower_layout::type_span_resolves_alike`, four levels of type arguments deep).
@@ -3325,9 +3503,12 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
           if d.ret_tl != 0 { return ib_agg_named(bp, a, d.ret_ts, d.ret_tl) }
         }
-        CeGen(g) => { return ib_gen_call_agg_type(bp, a, usize(g), na, ah) }
+        CeGen(g) => {}
         CeNo(c) => {}
       }
+      fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
+      match fo { Some(fc) => { return ib_gen_call_agg_type(bp, a, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah)) }; None => {} }
+      match ce { CeGen(g2) => { return ib_gen_call_agg_type(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
     }
     ## Slice 4a: an enum literal names its enum; a generic one names no instance, so only an annotation types it.
     Expr::EnumLit(es, el, vs, vl, np, ph) => { return ib_enum_named(bp, a, es, el) }
@@ -10510,11 +10691,11 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
                   ## member of a generic overload set in the corpus takes one: the value parameters are
                   ## what tells the members apart (#472). A fixed array (`ast::param_is_array`, whose
                   ## spelling is only its element) and anything spelling a type parameter stay refused.
-                  ## A view (`str`, `[]T`) is not this shape either: `ib_build_one` binds it apart.
+                  ## A view (`str`, `[]T`) arrives as a plain function's view parameter does (`ib_view_param`).
                   if ast::param_is_array(pm) or ib_names_tparam(src, g, pm.ts, pm.tl) { return BuildOut.Refused }
                   pvw : Option(IbVEl) = ib_view_type_elem(decls, src, a, pm.ts, pm.tl)
-                  match pvw { Some(vw) => { return BuildOut.Refused }; None => {} }
-                  pno : Option(Construct) = ib_agg_param(bp, a, pm)
+                  mut pno : Option(Construct) = Option(Construct).None
+                  match pvw { Some(vw) => { pno = ib_view_param(bp, a, pm, vw) }; None => { pno = ib_agg_param(bp, a, pm) } }
                   match pno { Some(pc) => { why.c = pc; return BuildOut.Refused }; None => {} }
                 }
               }

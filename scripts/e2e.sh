@@ -6534,6 +6534,65 @@ EOF
   check_ir_took ir_inst_enum_struct ge ga rf ra main fail__ir_inst_enum_struct__F fail__ir_inst_enum_struct__A wrap__ir_inst_enum_struct__F wrap__ir_inst_enum_struct__A rw wrap__ir_inst_enum_struct__W
 }
 
+ir_omitted_targs_held_test() {
+  local d="$T/ir_omitted_targs_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_omitted_targs_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_omitted_targs.al" <<'EOF'
+## A generic call that leaves out its type arguments (Functions §2.4), in the shared IR: the type arguments
+## are read off the first value argument's type, for a method on a call result, on a local and in the prefix
+## spelling, over one, two and a struct type argument.
+Pair := struct { a : u64, b : u64 }
+Got := fn(T : type, E : type) -> type { return enum { Good(T), Bad(E) } }
+May := fn(T : type) -> type { return enum { Has(T), Not } }
+keep := fn(T : type, E : type, self : Got(T, E), other : T) -> T {
+  match self { Good(v) => v; Bad(e) => other }
+}
+or_else := fn(T : type, self : May(T), other : T) -> T {
+  match self { Has(v) => { return v }; Not => { return other } }
+}
+code := fn(T : type, E : type, self : Got(T, E), base : E) -> E {
+  match self { Good(v) => base; Bad(e) => e }
+}
+try_div := fn(x : u64, y : u64) -> Got(u64, u8) {
+  if y == 0 { return Got.Bad(7) }
+  Got.Good(x / y)
+}
+swap := fn(p : Pair) -> May(Pair) { May.Has(Pair(a = p.b, b = p.a)) }
+main := fn() -> u64 {
+  a := try_div(60, 3).keep(1)            ## 20
+  r := try_div(1, 0)
+  b := keep(r, 5)                        ## 5
+  c := u64(r.code(1))                    ## 7
+  q := swap(Pair(a = 4, b = 6)).or_else(Pair(a = 0, b = 0))
+  a + b + c + q.a + q.b                  ## 20 + 5 + 7 + 6 + 4
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_omitted_targs 42
+  check_ir_took ir_omitted_targs main keep__u64__u8 code__u64__u8 or_else__ir_omitted_targs__Pair
+}
+
+## #986: the value of `<call>.expect(m)` over a two-word struct, passed straight as an argument. The shared
+## IR builds it (#1994); the legacy emitter delivers one word there and refuses instead.
+issue986_expect_value_arg_held_test() {
+  local d="$T/issue986_expect_value_arg_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue986_expect_value_arg_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue986_expect_value_arg.al" <<'EOF'
+S := struct { a : u64, b : u64 }
+mk := fn() -> Result(S, u64) { return Result(S, u64).Ok(S(a = 1, b = 41)) }
+sum := fn(s : S) -> u64 { return s.a + s.b }
+main := fn() -> u64 {
+  return sum(mk().expect("s"))
+}
+EOF
+  local E2E_TEST="$d"
+  run issue986_expect_value_arg 42
+  legacy_reject_has issue986_expect_value_arg "only one word would arrive (#986)"
+}
+
 ## The same imm32 boundary on the shared-IR selector (`alatyr x86-ir`, #1073). The legacy assertions above
 ## never read this path, so they stay green whatever it emits. The boundary helpers must be ones the selector
 ## TOOK (a `# ir: selected` marker before their label): a helper the selector declines is emitted the legacy
@@ -10677,6 +10736,11 @@ check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
 run ir_tail_match_struct 42
 check_ir_took ir_tail_match_struct three pick held name main
+## #1994 slice 9: generic calls that leave out their type arguments, as methods and as prefix calls, and a
+## method two library modules declare.
+ir_omitted_targs_held_test
+run ir_method_two_modules 42
+check_ir_took ir_method_two_modules half third main
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
@@ -15059,10 +15123,7 @@ run issue1209_deref_bitcast_field_inline 42
 ## `x := <call>.expect(m)` kept only word 0. NON-VACUOUS: on the parent `55fa477` (x86_64) the fixture
 ## exits 1 — `some42().expect("v")` panicked on `Some(42)`.
 run issue986_expect_call_receiver 42
-## #986 — the value of `<call>.expect(m)` over a two-word struct, passed straight as an argument, is
-## refused instead of delivering one word. NON-VACUOUS: on the parent `55fa477` (x86_64) it built rc 0
-## and the program died with SIGSEGV (rc 139).
-build_reject_has issue986_expect_multiword_value_reject "only one word would arrive (#986)"
+issue986_expect_value_arg_held_test
 ## #988 — `v.push(x)` on a `Vec(u32)` infers `T` from the receiver; below two words the instance was
 ## tagged by the receiver's NAME and `size(T)` inside it fell to 8 bytes, so every UFCS push on a
 ## sub-word `Vec` stored with an 8-byte stride. NON-VACUOUS: on the parent with the #395 fix (x86_64)

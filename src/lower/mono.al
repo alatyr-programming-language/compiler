@@ -421,10 +421,11 @@ pub recv_full_emit := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a :
 }
 ## The ONE receiver lookup behind `recv_full_pre` and `recv_full_emit`: a receiver Var's FULL declared
 ## type span, from the statement list `head` (`block_decl_type`, a flat scan) or else from `params`.
-## 0/0 when unresolvable.
+## A receiver that is itself a call returning an enum (`find(k).unwrap()`) has the type a binding of that call
+## would have. 0/0 when unresolvable.
 pub recv_full_in := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   vn := var_name_span(e)
-  if vn.n == 0 { return CSpan(s = 0, n = 0) }
+  if vn.n == 0 { return call_rhs_concrete_enum_span(e, decls, src, a) }
   mut ts := 0
   mut tl := 0
   if stmt_any(head) {
