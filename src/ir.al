@@ -3232,6 +3232,11 @@ pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi 
 pub inst_result_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena) -> Decl {
   inst_sig_decl(decls, src, gi, t, a)
 }
+## #1994 slice 10: the result type of a call of generic `gi` with its written type arguments put in
+## (`build`'s `call_ret_spelled`), for mono's collector.
+pub inst_call_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, na : usize, ah : Option(ptr(mut Arg)), in out a : rt::Arena) -> Option(lower_ctx::CSpan) {
+  call_ret_spelled(decls, src, gi, na, ah, a)
+}
 ## A built function the verifier accepts goes to the selector; a verifier refusal is a located internal
 ## error on stderr (docs/ir.md §5) and the function stays legacy, as does a refused one.
 sel_verified := fn(p : IrProg, src : ptr(u8), d : Decl, out : BuildOut, in out a : rt::Arena) -> SelIn {

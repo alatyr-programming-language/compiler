@@ -298,8 +298,14 @@
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), on main `a307dab5`: src 420 -> 269,
 # corpus 2016 -> 1945; lib and refused do not move. Three of the 1945 are the brand callers of
 # `issue2292_ancestor_callee_ir`, which the builder must not build as calls to the ancestor's function.
-src=269
-lib=941
-corpus=1945
-pilots=115
-refused=321
+#
+# #1994, #2304 and #2315, a stack of eight on the one above: the IR builder builds instances over enum
+# arguments, `out` and `in out` parameters, type applications, pointers and omitted type arguments, a tail
+# `match` or `if` that answers an aggregate, and views of `str`. Measured with this change's own compiler on
+# an x86_64 Linux virtual machine (`scripts/ir_census.sh --targets --part targets --jobs 4`),
+# on main `9ea480ac`: src 269 -> 239, lib 941 -> 873, corpus 1945 -> 1884, pilots 115 -> 103, refused 321 -> 320.
+src=239
+lib=873
+corpus=1884
+pilots=103
+refused=320
