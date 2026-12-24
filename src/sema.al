@@ -10817,25 +10817,111 @@ sema_result_sign_err := fn(rts : usize, rtl : usize, rv : ptr(Expr), fallback : 
   signedness_result_err(at)
 }
 
-## Control Flow §6 (CF-13, spec 1.15.0) — a range `lo..hi` iterated by `for` yields its ELEMENT TYPE,
-## the common type of its two bounds: a literal bound takes the other's, two literal bounds take the
-## native signed default. Two bounds WITH NO COMMON TYPE make the range ill-formed; the signed/unsigned
-## pair is the one the recorded value types see — the range operator's two operands, one signed and one
-## unsigned, and a signed<->unsigned conversion is always explicit (Types §4.3, only widening is
-## implicit). `0` when the bounds agree or either is not an integer of its own: a literal bound is no
-## integer of its own and takes the other's type (Types §2.3; `sema_vty_range` has already pushed it, so
-## it reads as the shared type here), and `vty_is_int` is false for a still-literal leaf. Located at the
-## lower bound's first written offset, so the refusal points into the source.
-sema_range_bounds_sign_err := fn(lo : ptr(Expr), hi : ptr(Expr), a : ptr(mut rt::Arena)) -> CheckErr {
-  if not ir::sty_on() { return 0 }
-  lt : ir::VTy = sema_sty_get(lo)
-  ht : ir::VTy = sema_sty_get(hi)
-  if not ir::vty_is_int(lt) or not ir::vty_is_int(ht) { return 0 }
-  if ir::vty_same_sign(lt, ht) { return 0 }
+## Control Flow §6 (CF-13, spec 1.15.0) — a range `lo..hi` iterated by `for` or `comptime for` yields its
+## ELEMENT TYPE, the common type of its two bounds: a literal bound takes the other's, two literal bounds
+## take the native signed default, and of two typed bounds one must widen to the other. This is the one
+## refusal of a range that has none, for both loops; `0` when it is well-formed or not decided here (a
+## bound whose type the checker does not know, a generic's own parameter). It runs after both bounds are
+## checked and `sema_vty_range` has given a literal bound the other's type. Three ways to be ill-formed:
+## - two integers of opposite signedness (a signed<->unsigned conversion is always explicit, Types §4.3);
+## - a brand and another type, a different brand or a plain integer (Types §4.2: brand crossings are
+##   explicit). The brand judgement is #299's own; an arithmetic result has no name there, so it is left;
+## - a constant bound not representable in the type it takes (Types §9.1), `-1..n` with `n : usize`.
+sema_range_bounds_err := fn(lo : ptr(Expr), hi : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> CheckErr {
   mut at : usize = s_of(lo, a)
   sp : Option(u64) = ir::expr_span(lo)
   match sp { Some(x) => { at = usize(x) }; None => {} }
+  bl := sema_range_bound_ty(lo, decls, upto, src, locals, nloc, a)
+  bh := sema_range_bound_ty(hi, decls, upto, src, locals, nloc, a)
+  be := sema_brand_ty_sink_err(bl, bh, at, decls, upto, src)
+  if be != 0 { return be }
+  if not ir::sty_on() { return 0 }
+  lt : ir::VTy = sema_sty_get(lo)
+  ht : ir::VTy = sema_sty_get(hi)
+  le := sema_range_const_err(lo, ht, at, src)
+  if le != 0 { return le }
+  he := sema_range_const_err(hi, lt, at, src)
+  if he != 0 { return he }
+  if not ir::vty_is_int(lt) or not ir::vty_is_int(ht) or ir::vty_same_sign(lt, ht) { return 0 }
   signedness_conversion_err(at)
+}
+## A range bound's type for the brand judgement: what #299's value sinks read, else, for a name, the type
+## its binding was inferred to have (`hi := Id(3)`), which those sinks do not read. Unknown otherwise.
+sema_range_bound_ty := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> Ty {
+  t := sema_brand_value_ty(e, decls, upto, src, locals, nloc, a)
+  if kind_is_brand(t.kind) or t.nl != 0 or expr_var_span(e).n == 0 or not ir::sty_on() { return t }
+  sp : ir::TySpell = sema_sty_spell_get(e)
+  if not sema_spell_text(sp) or sema_brand_is_prelude(src, sp.s, sp.n) { return t }
+  if sema_brand_underlying(decls, upto, src, sp.s, sp.n).n != 0 { return Ty(kind = TyKind.TyBrand, ns = sp.s, nl = sp.n) }
+  if sema_builtin_integer_cast_name(str_at((src + sp.s), sp.n)) { return Ty(kind = TyKind.TyInt, ns = sp.s, nl = sp.n) }
+  t
+}
+## One constant bound `e` of a range against the type `t` its other bound gives it (CF-13; Types §9.1).
+## `0` when `e` is no constant expression or `t` no integer. The expression is evaluated over exact
+## integers and only its result is checked (Comptime §1.1, CT-14): `(1 - 2 + 3)..n` is well-formed at
+## `n : usize`, `(0 - 1)..n` is not. A refusal is located at the bound, else at `at`.
+sema_range_const_err := fn(e : ptr(Expr), t : ir::VTy, at : usize, src : ptr(u8)) -> CheckErr {
+  if not ir::vty_is_int(t) { return 0 }
+  w := sema_vty_int_name(t)
+  mut bad := false
+  if expr_is_num_lit(e) {
+    v := expr_num_lit_val(e)
+    if lit_num_written_neg(e, src) { bad = num_lit_neg_out_of_range(w, v) } else { bad = num_lit_out_of_range(w, v) }
+  } else {
+    xv : Option(i64) = sema_const_exact(e, src)
+    match xv {
+      Some(v) => { if v < 0 { bad = num_lit_neg_out_of_range(w, v) } else { bad = num_lit_out_of_range(w, v) } }
+      None => {}
+    }
+  }
+  if not bad { return 0 }
+  mut sp := ct_span(e)
+  if sp == 0 { sp = at }
+  mismatch_err(sp, 0)
+}
+## The exact value of an integer constant expression of literals under `+`, `-` and `*`, `unchecked`
+## changing nothing (Comptime §1.1, CT-14). `None` for any other form, and when a literal or a step does
+## not fit `i64`, where this evaluator could not be exact: such a bound is not judged (#1536).
+sema_const_exact := fn(e : ptr(Expr), src : ptr(u8)) -> Option(i64) {
+  match deref(e) {
+    Expr::Num(v, s, n) => {
+      if (v < 0) != lit_num_written_neg(e, src) and v != 0 { return Option(i64).None }
+      Option(i64).Some(v)
+    }
+    Expr::Unchecked(x) => { sema_const_exact(x, src) }
+    Expr::Bin(op, l, r) => {
+      if op != 16 and op != 17 and op != 18 { return Option(i64).None }
+      lo : Option(i64) = sema_const_exact(l, src)
+      ro : Option(i64) = sema_const_exact(r, src)
+      match lo {
+        Some(lv) => {
+          match ro {
+            Some(rv) => {
+              if ct_arith_ovf(op, lv, rv, "i64") { return Option(i64).None }
+              if op == 16 { return Option(i64).Some(lv + rv) }
+              if op == 17 { return Option(i64).Some(lv - rv) }
+              Option(i64).Some(lv * rv)
+            }
+            None => { Option(i64).None }
+          }
+        }
+        None => { Option(i64).None }
+      }
+    }
+    Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { Option(i64).None }
+  }
+}
+## The kernel name of an integer record, as the literal-range judgements spell it.
+sema_vty_int_name := fn(t : ir::VTy) -> str {
+  signed := ir::vty_same_sign(t, ir::vty_s(8))
+  if t.bytes == 1 { if signed { return "i8" } return "u8" }
+  if t.bytes == 2 { if signed { return "i16" } return "u16" }
+  if t.bytes == 4 { if signed { return "i32" } return "u32" }
+  if signed { return "i64" }
+  "u64"
 }
 ## Is `op` a boolean operator (`and`, `or`, `not`)?
 sema_vty_op_is_boolean := fn(op : u8) -> bool { op == 40 or op == 41 or op == 42 }
@@ -11580,7 +11666,13 @@ sema_vty_join := fn(th : ptr(Expr), el : ptr(Expr)) -> ir::VTy {
 ## unannotated binding of a literal does.
 sema_vty_range := fn(lo : ptr(Expr), hi : ptr(Expr)) -> ir::VTy {
   rj : ir::VTy = sema_vty_join(lo, hi)
-  if not ir::vty_is_lit(rj) { return rj }
+  if not ir::vty_is_lit(rj) {
+    ## Control Flow §6 (CF-13) — of two typed bounds, one widens to the other: the element type is the
+    ## WIDER one, whichever bound it is. (Bounds of opposite signedness are refused, not joined.)
+    ht : ir::VTy = sema_vty_child(hi)
+    if ir::vty_is_int(rj) and ir::vty_is_int(ht) and ir::vty_same_sign(rj, ht) and ht.bytes > rj.bytes { return ht }
+    return rj
+  }
   sema_vty_push(lo, ir::vty_s(8))
   sema_vty_push(hi, ir::vty_s(8))
   ir::vty_s(8)
@@ -18255,14 +18347,10 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           thi := check_expr_da(fhi, decls, upto, src, a, locals, cnt, da)?
           if not kind_is_unknown(tlo.kind) and not kind_is_int(tlo.kind) { return Result(usize, CheckErr).Err(mismatch_err(s_of(flo, a), 0)) }
           if not kind_is_unknown(thi.kind) and not kind_is_int(thi.kind) { return Result(usize, CheckErr).Err(mismatch_err(s_of(fhi, a), 0)) }
-          ## docs/ir-slice-1.md §2 — the two bounds have one type: a literal bound takes the other's.
-          ## Control Flow §6 (CF-13) — the range operator's two operands are its bounds; two NON-literal
-          ## bounds of opposite signedness have no common type, so the range is ill-formed.
-          if ir::sty_on() {
-            sema_sty_bind_put(fns, sema_vty_range(flo, fhi))
-            rbe := sema_range_bounds_sign_err(flo, fhi, a)
-            if rbe != 0 { return Result(usize, CheckErr).Err(rbe) }
-          }
+          ## docs/ir-slice-1.md §2 — the loop variable has the bounds' common type (CF-13).
+          if ir::sty_on() { sema_sty_bind_put(fns, sema_vty_range(flo, fhi)) }
+          rbe := sema_range_bounds_err(flo, fhi, decls, upto, src, a, locals, cnt)
+          if rbe != 0 { return Result(usize, CheckErr).Err(rbe) }
           vtag = TyKind.TyInt
         } else {
           tf := check_expr_da(flo, decls, upto, src, a, locals, cnt, da)?
@@ -18396,7 +18484,12 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         ## docs/ir.md §3.8 item 7 — one walk of the body: a range binds its variable as a range `for`
         ## does; a pack (`comptime for v in rest`, a null `hi`) leaves the element untyped.
         ## null-ok: Stmt::CompForRange — the pack form carries a null `hi` (ast.al; not an Option).
-        if unchecked bitcast(usize, rhi) != 0 { sema_ct_record(CtWalk.WkBody(rb, da), CtVar.CvRange(rlo, rhi), rvs, rvl, Option(u64).Some(u64(rvs)), decls, upto, src, a, locals, cnt) }
+        if unchecked bitcast(usize, rhi) != 0 {
+          sema_ct_record(CtWalk.WkBody(rb, da), CtVar.CvRange(rlo, rhi), rvs, rvl, Option(u64).Some(u64(rvs)), decls, upto, src, a, locals, cnt)
+          ## Control Flow §6 (CF-13) — the walk above gave both bounds their records; the rule is the range `for`'s.
+          crbe := sema_range_bounds_err(rlo, rhi, decls, upto, src, a, locals, cnt)
+          if crbe != 0 { return Result(usize, CheckErr).Err(crbe) }
+        }
         else {
           sema_ct_record(CtWalk.WkBody(rb, da), CtVar.CvUntyped, rvs, rvl, Option(u64).Some(u64(rvs)), decls, upto, src, a, locals, cnt)
           ## docs/ir-slice-1.md §8.4 (e4) — inside a pack expansion, once per element, in its own context

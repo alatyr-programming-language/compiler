@@ -4,7 +4,7 @@ E := enum { A(u64), B }
 
 sum := fn(s : Slice(E)) -> u64 {
   mut acc : u64 = 0
-  for i in 0..2 {
+  for i in 0..usize(2) {
     match s[i] {
       E::A(x) => { acc = acc + x }
       E::B => {}
