@@ -12215,6 +12215,26 @@ sema_vty_spell := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> 
   if ir::vty_known(vt) { return vt }
   sema_vty_kind(resolve_kind(src, sp.s, sp.n, decls, rt::vec_len(deref(decls))))
 }
+## The function a same-module alias `z := loc` names (Modules §4.1: an alias is erased), for a name no fn
+## carries. One step only: an alias of an alias is refused where it is declared. A `mut` binding is a value.
+sema_rec_fn_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, wm : SpanMod) -> Option(u64) {
+  cnt := rt::vec_len(deref(decls))
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl == 0
+       and streq(src, d.name_start, d.name_len, s, n) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, wm.s, wm.n) {
+      ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+      if local_is_mut(src, d.name_start) or unchecked bitcast(usize, d.value) == 0 { return Option(u64).None }
+      rv := expr_var_span(d.value)
+      if rv.n == 0 { return Option(u64).None }
+      return sema_rec_pick(decls, src, rv.s, rv.n, 0, 0, false, wm, true)
+    }
+    i = sni_next(decls, i)
+  }
+  Option(u64).None
+}
+
 ## The one declaration a name `[s, s+n)` written at `s` denotes, of the kind a call or a value read
 ## wants (`want_fn`: a fn; else a module-level value binding). A qualified name is matched by its module
 ## head (the segment match `sema_vis_pair` applies; a root alias `strbuf := rt` or a path alias
@@ -12235,6 +12255,10 @@ sema_rec_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, w
     None => {}
   }
   if not wm.found { return Option(u64).None }
+  if want_fn {
+    al : Option(u64) = sema_rec_fn_alias(decls, src, s, n, wm)
+    match al { Some(ai) => { return al }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   ## the declarations of this name and the nameless projections, merged in declaration order
   mut nn := sni_first(decls, src, s, n)

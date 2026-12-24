@@ -2778,6 +2778,17 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   if not ib_span_is_qualified(src, cs, cl) {
     al : IbCallee = ib_callee_bare(bp, a, cs, cl)
     match al { CeFn(x) => { return IbCallee.CeFn(x) }; CeGen(g) => {}; CeNo(c) => {} }
+    ## An alias of the calling module's OWN function (`z := loc`, Declarations §1.3), one step: sema refuses
+    ## an alias of an alias. A `mut` binding is a variable, not an alias, and a name the function itself
+    ## binds shadows the module's.
+    if not ib_name_local(bp, cs, cl) {
+      bv : IbB = deref(bp)
+      t := lower::plain_module_alias(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+      if t.n != 0 {
+        sm : IbCallee = ib_callee_bare(bp, a, t.s, t.n)
+        match sm { CeFn(x) => { return IbCallee.CeFn(x) }; CeGen(g) => {}; CeNo(c) => {} }
+      }
+    }
   }
   IbCallee.CeNo(ib_callee_none_why(bp, cs, cl))
 }

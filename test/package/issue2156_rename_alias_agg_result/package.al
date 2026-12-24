@@ -2,6 +2,7 @@
 ## the call `m::mk()`, and its struct result has the layout `m::mk` declares, in two words (`S`) and in
 ## three (`W`). The result is read off a bound local and off the call itself, and passed on by value to
 ## another renamed function. Answers 10 + 1 + 21 + (2 * 3 * 4 - 24) + 10 = 42.
+## `z := own` names a function of its own module; its terms, 4 + 7 + 8 - 19, add 0.
 ##
 ## Before the fix x86_64 crashed (139): the shared IR refused the caller ("callee is a value rather than
 ## a function declaration") and the legacy emitter read the struct result as a scalar. aarch64, riscv64
