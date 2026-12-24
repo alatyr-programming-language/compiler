@@ -1543,8 +1543,9 @@ which needs no generic struct:
   would not do: `sx_call` asks for the result spelling through a copy of its arena and goes on
   allocating from the original;
 - it is answered only when every type parameter it names is bound to a built-in scalar name, not a
-  pointer and not a float. A built-in name means the same in every module, and a pointer argument
-  could make the instance niche-folded, which is left where it was. The enum must be the only enum and
+  pointer and not a float, or to a non-generic struct or enum that is the only type of its name among
+  the declarations (`ib_type_name_unique`). Either means the same in every module, and a pointer
+  argument could make the instance niche-folded, which is left where it was. The enum must be the only enum and
   the only type of its name among the declarations, so any module that resolves the spelling, a
   selector's included, reaches the same declaration. The self-build declares a second `Option`
   (`ast::Option`), so none of its instances move and this slice owes no promotion;

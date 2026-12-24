@@ -10365,18 +10365,15 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
 ## only when
 ## - every type parameter it names is bound to a built-in scalar name, not a pointer and not a float
 ##   (`ib_targ_scalar`): such a name means the same in every module, as slice 1 says of its arguments;
+##   or to a non-generic struct or enum (`ib_targ_agg`) that is the only type of its name among the
+##   declarations, which means the same in every module too;
 ## - the base names a generic enum, the only enum and the only type of that name among the declarations
-##   (`ib_enum_name_unique`), so every module that resolves it, a selector's included, reaches the same
+##   (`ib_type_name_unique`), so every module that resolves it, a selector's included, reaches the same
 ##   declaration; and the whole spelling resolves alike from the published module and from module
 ##   `[ms, ms+ml)`, where the generic writes it (`lower_layout::type_span_resolves_alike`, the call side's
 ##   check);
 ## - the instance is not niche-folded: a folded `Option(ptr(…))` stays where it was.
 ## `None` otherwise, and the instance or the call stays refused.
-##
-## The synthesis stays inside this function rather than a helper of its own: x86_64's selector takes an
-## enum result of at most two words (`lower::isel`'s `sx_agg_max_words`), so any function answering or
-## receiving this three-word `Option(IbSpan)` (`ib_tparam_arg`'s too) is emitted by the legacy `emit_fn`
-## until it does, and a helper would be one more such function (#1992).
 ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : usize, ml : usize, s0 : usize, n0 : usize, in out a : rt::Arena) -> Option(IbSpan) {
   wo : Option(IbSpan) = ib_tparam_arg(src, g, s0, n0)
   match wo {
@@ -10411,7 +10408,7 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
       po : Option(IbSpan) = ib_tparam_arg(src, g, s + i, j - i)
       match po {
         Some(pw) => {
-          if not ib_targ_scalar(src, pw.s, pw.n) { return Option(IbSpan).None }
+          if not ib_targ_scalar(src, pw.s, pw.n) and not (ib_targ_agg(decls, src, pw.s, pw.n) and ib_type_name_unique(decls, src, pw.s, pw.n)) { return Option(IbSpan).None }
           k1 := rt::push_str(sb, str_at((src + pw.s), pw.n))
           wn = wn + pw.n
         }
@@ -10435,7 +10432,7 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
   ## unchecked-ok: #1994 — modular difference of two addresses into the process-lifetime IB_SYN arena, as `parser::synth_hof_name` rebases its name; every consumer wraps it back with `src + s`.
   ws := unchecked (wabs1 - sabs)
   wbn := lower_layout::base_type_name(src, ws, wn)
-  if not ib_enum_name_unique(decls, src, wbn.s, wbn.n) { return Option(IbSpan).None }
+  if not ib_type_name_unique(decls, src, wbn.s, wbn.n) { return Option(IbSpan).None }
   edi := lower_layout::enum_decl_of(decls, src, wbn.s, wbn.n)
   if edi < 0 { return Option(IbSpan).None }
   ed : Decl = deref(ib_decl_ptr(decls, usize(edi)))
@@ -10481,8 +10478,8 @@ ib_targ_scalar := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   match c { VcInt | VcBool => { true }; VcAbsent | VcUnknown | VcLit | VcPtr | VcFloat | VcAgg => { false } }
 }
 ## Slice 4: whether the bare type name `[s, s+n)` (its last `::` segment) is declared exactly once among
-## `decls`, and as an enum: no second enum and no struct of that name anywhere.
-ib_enum_name_unique := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+## `decls`, as a struct or as an enum.
+ib_type_name_unique := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   mut ts := s
   mut tn := n
   mut i : usize = 0
@@ -10492,7 +10489,6 @@ ib_enum_name_unique := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   }
   cnt := rt::vec_len(deref(decls))
   mut hits : usize = 0
-  mut ok := true
   th := lower_layout::lni_hash(src, ts, tn)
   mut jc := lower_layout::lni_lo(decls, cnt, th)
   jce := lower_layout::lni_hi(decls, cnt, th)
@@ -10500,12 +10496,11 @@ ib_enum_name_unique := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
     k := lower_layout::lni_at(decls, cnt, jc)
     d : Decl = deref(ib_decl_ptr(decls, k))
     if d.name_len == tn and streq(src, d.name_start, d.name_len, ts, tn) {
-      if d.kind == lower_layout::DECL_KIND_ENUM { hits = hits + 1 }
-      if d.kind == lower_layout::DECL_KIND_STRUCT { ok = false }
+      if d.kind == lower_layout::DECL_KIND_ENUM or d.kind == lower_layout::DECL_KIND_STRUCT { hits = hits + 1 }
     }
     jc = jc + 1
   }
-  ok and hits == 1
+  hits == 1
 }
 ## Slice 3: generic declaration `gi` as its instance at `t` presents its result to a target's selector: a
 ## result spelled exactly as a type parameter whose argument is a struct or enum (`ib_inst_agg_arg`) is

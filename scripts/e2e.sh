@@ -6450,6 +6450,69 @@ ir_try_agg_payload_mismatch_test() {
   build_reject_has nested_option_mismatch "multi-word Ok payload"
 }
 
+## The programs below are held here and not in test/: the legacy x86_64 emitter answers them wrongly or
+## refuses them, and scripts/ir_diff.sh compares every program of test/ on both emitters.
+ir_inst_enum_struct_held_test() {
+  local d="$T/ir_inst_enum_struct_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_inst_enum_struct_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_inst_enum_struct.al" <<'EOF'
+## #1994: a generic instance whose signature applies a generic enum to its type parameters (`Option(T)`,
+## `Result(T, E)`) is built by the shared IR when a type argument is a struct or enum that is the only type
+## of its name, besides the scalar names of `test/ir_inst_enum_app.al` (docs/ir.md §7.2, slice 4).
+##   * `fail(F)`, `fail(A)`: a `Result(T, E1)` whose success type is a struct, built as an error;
+##   * `wrap(F)`, `wrap(A)`: `Option(T).Some(v)` over a one-field `i32` struct and a two-word one, the
+##     latter an enum result of three words;
+##   * the results are passed straight on as arguments. On the parent `wrap(A, …)` passed to `ra` lost a
+##     field (#2264): this program answered 5;
+##   * `wrap(W)` over a six-word struct answers seven words, the widest enum the x86_64 result registers
+##     carry; eight and more is test/issue1324_inst_app_wide.al;
+##   * `lge` holds a float local, so it stays legacy and reads an IR-built instance's result.
+## Each check answers its own code; 42 when all hold.
+## expect: run 42
+E1 := enum { Nope, Other(i32) }
+F := struct { fd : i32 }
+A := struct { fd : usize, x : i64 }
+W := struct { a : i64, b : i64, c : i64, d : i64, e : i64, f : i64 }
+fail := fn(T : type, e : i32) -> Result(T, E1) {
+  if e == 0 { return Result(T, E1).Err(E1.Nope) }
+  Result(T, E1).Err(E1.Other(e))
+}
+wrap := fn(T : type, v : T) -> Option(T) { Option(T).Some(v) }
+ge := fn(r : Result(F, E1)) -> i32 {
+  match r { Ok(f) => { f.fd }; Err(e) => { match e { Nope => { 1 }; Other(c) => { c } } } }
+}
+lge := fn(r : Result(F, E1)) -> i32 {
+  x : f64 = 1.0
+  match r { Ok(f) => { f.fd }; Err(e) => { match e { Nope => { 1 }; Other(c) => { c } } } }
+}
+ga := fn(r : Result(A, E1)) -> i64 {
+  match r { Ok(f) => { f.x }; Err(e) => { match e { Nope => { 1 }; Other(c) => { i64(c) } } } }
+}
+rf := fn(o : Option(F)) -> i32 { match o { Some(f) => { f.fd }; None => { 0 } } }
+ra := fn(o : Option(A)) -> i64 { match o { Some(f) => { f.x + i64(f.fd) }; None => { 0 } } }
+rw := fn(o : Option(W)) -> i64 {
+  match o { Some(w) => { w.a + 10 * w.b + 100 * w.c + 1000 * w.d + 10000 * w.e + 100000 * w.f }; None => { 0 } }
+}
+main := fn() -> i32 {
+  if ge(fail(F, -7)) != -7 { return 1 }
+  if ge(fail(F, 0)) != 1 { return 2 }
+  if lge(fail(F, -7)) != -7 { return 3 }
+  if rf(wrap(F, F(fd = -4))) != -4 { return 4 }
+  if ra(wrap(A, A(fd = 5, x = -9))) != -4 { return 5 }
+  if ga(fail(A, -8)) != -8 { return 6 }
+  w := W(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6)
+  if rw(wrap(W, w)) != 654321 { return 7 }
+  ow := wrap(W, w)
+  if rw(ow) != 654321 { return 8 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_inst_enum_struct 42
+  check_ir_took ir_inst_enum_struct ge ga rf ra main fail__ir_inst_enum_struct__F fail__ir_inst_enum_struct__A wrap__ir_inst_enum_struct__F wrap__ir_inst_enum_struct__A rw wrap__ir_inst_enum_struct__W
+}
+
 ## The same imm32 boundary on the shared-IR selector (`alatyr x86-ir`, #1073). The legacy assertions above
 ## never read this path, so they stay green whatever it emits. The boundary helpers must be ones the selector
 ## TOOK (a `# ir: selected` marker before their label): a helper the selector declines is emitted the legacy
@@ -10576,6 +10639,8 @@ check_ir_took ir_inst_agg pick__u64__ir_inst_agg__S2 pick__u64__ir_inst_agg__E i
 ## #1994 slice 4: instances whose signature applies a generic enum to scalar type arguments
 ## (`Option(T)`, `Result(T, E)`), called from IR-built `main`; `mkv` and `via` stay legacy.
 check_ir_took ir_inst_enum_app first_or__u8 first_or__i32 first_or__i64 pass__u64 is_ok__u16__u8 ok_or__u16__u8 mk__i64 main
+## #1994: the same signatures at struct arguments; `lge` stays legacy.
+ir_inst_enum_struct_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

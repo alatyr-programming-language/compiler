@@ -647,8 +647,10 @@ sx_retreg := fn(k : usize) -> str {
 ## eight words or more is legacy's enum sret, the struct one's convention),
 ## and two for a view, its `{ptr, len}` pair. `rs`/`rn` is the result's type span.
 sx_agg_max_words := fn(x : SxX, rs : usize, rn : usize) -> usize {
-  if rn != 0 and struct_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
-  if rn != 0 and enum_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
+  ## An instance's result is spelled with its type arguments (`Option(S)`): the declaration is its head's.
+  bn := lower_layout::base_type_name(x.src, rs, rn)
+  if rn != 0 and struct_decl_of(x.decls, x.src, bn.s, bn.n) >= 0 { return 7 }
+  if rn != 0 and enum_decl_of(x.decls, x.src, bn.s, bn.n) >= 0 { return 7 }
   2
 }
 ## The register that holds the address of an aggregate result's `w` words while they move: %rcx for
