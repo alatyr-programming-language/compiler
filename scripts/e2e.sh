@@ -6275,6 +6275,14 @@ check_ra_imm64_widen() {
 ## The named functions of a fixture must be ones the shared-IR x86 selector TOOK (`alatyr x86-ir`, a
 ## `# ir: selected` marker before the label). A `run` row alone cannot tell: when the builder declines a
 ## shape, the legacy emitter answers the same value and the row stays green (#1033, #1726).
+## The marker belongs to the NEXT function label, whosever it is. Clearing it only at the fixture's own
+## labels let a selected `std` instance lend its marker to a legacy fixture function emitted after it, and
+## the row stayed green (#2032). So every label but a local `.L` one spends it.
+_ir_selected_names() { # asm-file prefix -> the selected functions whose label starts with PREFIX, without it
+  awk -v p="$2" '/^# ir: selected from the shared IR$/ { s = 1; next }
+    /^[^[:space:]#.][^[:space:]]*:$/ || /^\.[^L][^[:space:]]*:$/ {
+      if (s && index($0, p) == 1) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$1" | tr '\n' ' '
+}
 check_ir_took() { # name, fn...
   local name="$1" src asm sel f
   shift
@@ -6282,7 +6290,7 @@ check_ir_took() { # name, fn...
   [ -f "$src" ] || { echo "MISS $name: no $src"; fail=1; return; }
   asm="$T/e2e_${name}_took.s"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-took): emit"; fail=1; return; }
-  sel="$(awk -v p="${name}__" '/^# ir: selected from the shared IR$/ { s = 1; next } index($0, p) == 1 && /:$/ { if (s) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" "${name}__")"
   for f in "$@"; do
     case " $sel" in *" $f "*) ;; *) echo "FAIL $name(ir-took): $f not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   done
@@ -6326,7 +6334,7 @@ check_ra_imm64_widen_ir() {
   out="$T/e2e_ra_imm64_widen_ir.out"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL ra_imm64_widen(x86-ir): emit"; fail=1; return; }
   local sel
-  sel="$(awk '/^# ir: selected from the shared IR$/ { s = 1; next } /^ra_imm64_widen__[a-z]+:$/ { if (s) print substr($0, 17, length($0) - 17); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" ra_imm64_widen__)"
   case " $sel" in *" bfit "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bfit not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   case " $sel" in *" bneg "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bneg not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   if grep -Eq '^[[:space:]]*(addq|subq|imulq|andq|orq|xorq|cmpq) \$(4294967296|4294967295|2147483648),' "$asm"; then
@@ -15184,6 +15192,16 @@ _e2e_selftest() {
   _st fail does_not_build      run gate_no_compile 42
   # 4. a fixture that is ABSENT is a failure (MISS), not a silent pass.
   _st fail absent_fixture      run gate_no_such_fixture 42
+  # 4a. #2032: `check_ir_took` credits the marker to the next label only. Planted, through a compiler that
+  #     prints fixed text: a legacy fixture function right after a selected library one must fail the row;
+  #     the same text with the fixture's own marker, a local label in between, must pass.
+  printf '#!/bin/sh\ncat "%s/${0##*/}.s"\n' "$d" > "$d/took_lent"; cp "$d/took_lent" "$d/took_own"; chmod +x "$d/took_lent" "$d/took_own"
+  printf '# ir: selected from the shared IR\nbase__lib__h:\n  ret\ngate_ok__f:\n  ret\n' > "$d/took_lent.s"
+  printf 'base__lib__h:\n  ret\n# ir: selected from the shared IR\n.L7:\ngate_ok__f:\n  ret\n' > "$d/took_own.s"
+  _took() { local CC="$1"; check_ir_took gate_ok f; }
+  _st fail ir_took_lent_marker _took "$d/took_lent"
+  grep -q 'f not selected from the IR' "$d/last.out" || { echo "FAIL e2e_selftest(ir_took_lent_marker): failed for another reason"; bad=1; }
+  _st ok   ir_took_own_marker  _took "$d/took_own"
   # 5. a hanging child is a located FAIL row, and the self-test itself returns.
   _st fail runtime_timeout     _e2e_runtime_timeout_probe
   if grep -qF 'FAIL e2e_timeout_probe: runtime timeout after 0.1s' "$d/last.out"; then
