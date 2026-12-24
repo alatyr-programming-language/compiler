@@ -6,47 +6,48 @@
 ## `return match` keep their existing paths (emit_gas has a Match arm). Exercises a struct via
 ## `return match`, a tuple via `return match`, and a tuple via a TRAILING match (no `return`).
 Pair := struct { a : u64, b : u64 }
-pick_s := fn(n : u64) -> Pair { return match n { 0 => Pair(a = 1, b = 1); _ => Pair(a = 30, b = 2) } }
-pick_t := fn(n : u64) -> (u64, u64) { return match n { 0 => (1, 1); _ => (6, 2) } }
-pick_tr := fn(n : u64) -> (u64, u64) { match n { 0 => (0, 0); _ => (1, 1) } }
-name := fn(n : u64) -> str { return match n { 0 => "zero"; _ => "other" } }   ## str via return-match
-Opt := enum { Some(u64), None }
-wrap := fn(n : u64) -> Opt { return match n { 0 => Opt.None; _ => Opt.Some(4) } }   ## enum via return-match
-## #2051 — a `match` with a payload literal is the function's result through the branches of a tail `if` and
-## the arms of a returned `match` as well: refused at first, as if the function used the value itself.
-in_if := fn(o : Option(u64), c : bool) -> Pair {
-  if c {
+## #2051 — a `match` with a payload literal is the function's result through the branches of a tail `if`
+## (`pick_s`) and the arms of a returned `match` (`name`) as well: refused at first, as if the function used
+## the value itself.
+pick_s := fn(n : u64, o : Option(u64)) -> Pair {
+  if n < 10 { return match n { 0 => Pair(a = 1, b = 1); _ => Pair(a = 30, b = 2) } }
+  if n == 10 {
     match o { Some(1) => Pair(a = 10, b = 11); Some(2) => Pair(a = 20, b = 21); _ => Pair(a = 30, b = 31) }
   } else {
     Pair(a = 40, b = 41)
   }
 }
-in_arm := fn(o : Option(u64), c : Option(u64)) -> str {
-  return match c {
-    None => "a"
-    Some(7) => match o { Some(1) => "bb"; _ => "ccc" }
-    _ => "dddd"
+pick_t := fn(n : u64) -> (u64, u64) { return match n { 0 => (1, 1); _ => (6, 2) } }
+pick_tr := fn(n : u64) -> (u64, u64) { match n { 0 => (0, 0); _ => (1, 1) } }
+name := fn(n : u64, o : Option(u64)) -> str {   ## str via return-match
+  return match n {
+    0 => "zero"
+    7 => match o { Some(1) => "bb"; _ => "ccc" }
+    _ => "other"
   }
 }
-bad := fn(p : Pair, want : u64) -> u64 { if p.a == want and p.b == want + 1 { 0 } else { 1 } }
-off := fn(got : u64, want : u64) -> u64 { if got == want { 0 } else { 1 } }
-nested := fn() -> u64 {
+Opt := enum { Some(u64), None }
+wrap := fn(n : u64) -> Opt { return match n { 0 => Opt.None; _ => Opt.Some(4) } }   ## enum via return-match
+main := fn() -> u64 {
   one := Option(u64).Some(1)
   two := Option(u64).Some(2)
-  sev := Option(u64).Some(7)
   non := Option(u64).None
-  mut e : u64 = bad(in_if(one, true), 10) + bad(in_if(two, true), 20) + bad(in_if(sev, true), 30)
-  e += bad(in_if(non, true), 30) + bad(in_if(one, false), 40)
-  e += off(in_arm(one, non).len, 1) + off(in_arm(one, sev).len, 2) + off(in_arm(two, sev).len, 3)
-  e += off(in_arm(non, sev).len, 3) + off(in_arm(one, one).len, 4)
-  e
-}
-main := fn() -> u64 {
-  if nested() != 0 { return 90 + nested() }
-  s := pick_s(5)            ## Pair(30, 2)
+  p1 := pick_s(10, one)
+  p2 := pick_s(10, two)
+  p3 := pick_s(10, non)
+  p4 := pick_s(11, one)
+  if p1.a != 10 or p1.b != 11 { return 91 }
+  if p2.a != 20 or p2.b != 21 { return 92 }
+  if p3.a != 30 or p3.b != 31 { return 93 }
+  if p4.a != 40 or p4.b != 41 { return 94 }
+  n1 := name(7, one)
+  n2 := name(7, two)
+  n3 := name(7, non)
+  if n1.len != 2 or n2.len != 3 or n3.len != 3 { return 95 }
+  s := pick_s(5, non)       ## Pair(30, 2)
   t := pick_t(5)            ## (6, 2)
   r := pick_tr(5)           ## (1, 1)
-  nm := name(5)             ## "other" (len 5)
+  nm := name(5, non)        ## "other" (len 5)
   e := wrap(5)              ## Opt.Some(4)
   ev := match e { Opt::Some(x) => x; Opt::None => 0 }   ## 4
   s.a + s.b + t.0 + t.1 + r.0 + r.1 + nm.len - 5 + ev - 4   ## 32 + 8 + 2 + 5 - 5 + 4 - 4 = 42
