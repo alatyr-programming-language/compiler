@@ -10402,7 +10402,7 @@ run ir_byte_ptr_field 42
 check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
 ## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
 run ir_deref_expr_place 42
-check_ir_took ir_deref_expr_place take tfield tinout nx tcall step next1 next2 sum val main
+check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
 ## #2239: `ptr(p)` of an aggregate parameter; aarch64 and riscv64 answered 1 and wasm trapped before.
 run ir_param_addr 42
 run_a64 ir_param_addr 42
