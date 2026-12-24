@@ -354,6 +354,9 @@ trim_end := fn(p : ptr(u8), s : usize, end : usize) -> usize {
 ## What the comments say about the construct rendered on one line at `[mark, sb.len)`.
 pub Hint := enum { Nothing, Inside, Trails }
 
+## Where the render of the region starts in the output buffer `data`.
+render_start := fn(data : ptr(u8)) -> ptr(u8) { data + OUT0 }
+
 ## A comment inside the construct, between its first and its last token, makes one line impossible
 ## (TOOL-33; a one-line-eligible construct, §4.3.3). A comment that trails the one source line holding
 ## the whole construct suppresses its re-wrapping (§4.3.4), if the comment will stand on the construct's
@@ -362,7 +365,7 @@ pub Hint := enum { Nothing, Inside, Trails }
 pub hint := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> Hint {
   if NCOM == 0 { return Hint.Nothing }
   mut c := Walk(i = CK_I, o = CK_O, first = NTOK, last = 0)
-  if not walk(c, src, sb.data + OUT0, sb.len - OUT0, mark - OUT0) { return Hint.Nothing }
+  if not walk(c, src, render_start(sb.data), sb.len - OUT0, mark - OUT0) { return Hint.Nothing }
   if c.first >= NTOK { return Hint.Nothing }
   from := tab_get(c.first, 0)
   to := tab_get(c.last, 1)
@@ -372,7 +375,7 @@ pub hint := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> Hint {
     if cs > from {
       if cs < to { return Hint.Inside }
       if has_newline(src, from, cs) { return Hint.Nothing }
-      if on_first_line(src, sb.data + OUT0, c, mark - OUT0) { return Hint.Trails }
+      if on_first_line(src, render_start(sb.data), c, mark - OUT0) { return Hint.Trails }
       return Hint.Nothing
     }
     k += 1
@@ -399,7 +402,7 @@ src_line_first := fn(src : ptr(u8), i : usize) -> usize {
 pub checkpoint := fn(in out sb : rt::StrBuf, src : ptr(u8)) {
   if NCOM == 0 { return }
   mut c := Walk(i = CK_I, o = CK_O, first = NTOK, last = 0)
-  if walk(c, src, sb.data + OUT0, sb.len - OUT0, 0) {
+  if walk(c, src, render_start(sb.data), sb.len - OUT0, 0) {
     CK_I = c.i
     CK_O = c.o
   }
@@ -625,7 +628,7 @@ weave := fn(in out sb : rt::StrBuf, src : ptr(u8), out : ptr(u8), oend : usize) 
 
 ## The region's render stands at `[OUT0, sb.len)`: give it its comments, or replace it by the source text.
 pub finish := fn(in out sb : rt::StrBuf, src : ptr(u8), lo : usize, end : usize) {
-  out : ptr(u8) = sb.data + OUT0
+  out := render_start(sb.data)
   oend := sb.len - OUT0
   mut c := Walk(i = 0, o = 0, first = 0, last = 0)
   mut i : usize = 0
