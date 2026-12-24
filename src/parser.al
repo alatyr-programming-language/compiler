@@ -2870,6 +2870,17 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
         mut phead : Option(ptr(mut Arg)) = Option.None
         mut ptail : Option(ptr(mut Arg)) = Option.None
         while cur(pc).kind != 11 and cur(pc).kind != 0 {
+          ## `name = value`. The manifest's `Machine` is the one variant constructor that names its
+          ## components (Types §9.3); `cli.al` reads them from the manifest's text, so the name is stepped
+          ## over here. No other variant can declare a named component yet and a method call takes no named
+          ## argument, so there a name is refused: `=` used to be read as the `(` of a parenthesized value,
+          ## which took the constructor's own `)` with it (#1142).
+          if cur(pc).kind == 1 and tok_at(pc, pc.idx + 1).kind == 21 {   ## kind-literal-ok: ident, '='
+            if enums_known(pc) and (is_enum_name(pc, en.s, en.n) or not str_eq(str_at(pc.src + en.s, en.n), "Machine")) {
+              zna := reject_at(pc, "selfhost: a variant constructor or method call takes its arguments by position; `name = value` is not supported here", cur(pc).start)
+            }
+            pc.idx = pc.idx + 2
+          }
           pe := p_or(pc)
           pnew := gnode(pc.arena, Arg(e = pe, next = Option.None))
           match ptail {
