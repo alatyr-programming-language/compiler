@@ -9238,7 +9238,7 @@ root_package_test issue514_overflow_pkg "T _start" "T main__main" "T base__num__
 ## array alias, which is not followed, is identified by its declaration. The generic ignores its type's
 ## layout, so the answer is 42 either way; the twelve symbols are the assertion (the parent defined six,
 ## `m__tag__P` … `m__tag__V`).
-root_package_test issue1808_alias_call_instance "T main__main" "T m__tag__m__Box_u8" "T m__tag__m__Box_u64" "T m__tag__ptr_main__Node" "T m__tag__ptr_m__Node" "T m__tag__uint_8" "T m__tag__uint_64" "T m__tag__m__Box_main__Node" "T m__tag__m__Box_m__Node" "T m__tag__main__U" "T m__tag__m__U" "T m__tag__main__V" "T m__tag__m__V"
+root_package_test issue1808_alias_call_instance "T main__main" "T m__tag__m__Box_u8" "T m__tag__m__Box_u64" "T m__tag__ptr_main__Node" "T m__tag__ptr_m__Node" "T m__tag__base__u128__uint_8" "T m__tag__base__u128__uint_64" "T m__tag__m__Box_main__Node" "T m__tag__m__Box_m__Node" "T m__tag__main__U" "T m__tag__m__U" "T m__tag__main__V" "T m__tag__m__V"
 ## Modules §3 + MOD-12 — a module global crossing a module boundary. A descendant may name an ancestor's
 ## global bare (`pub` or not); anyone may name a `pub` one through a path; a SIBLING's non-`pub` global is
 ## a located reject. Before this, a bare ancestor read silently returned 0, `TAB[2] = 30` from a submodule
@@ -12879,6 +12879,7 @@ run ambient_alloc_deref_field 42
 ## cannot be an un-injected module masquerading as a visibility refusal.
 check_build_located reject_base_private_split_byte 13 "check: invalid"
 check_build_located reject_base_private_sift_down 12 "check: invalid"
+check_build_located reject_base_private_sift_down_value 7 "check: invalid"
 check_build_located reject_base_private_buf_push 19 "check: invalid"
 check_build_located reject_base_private_alloc_into 26 "check: invalid"
 ## Issue #403 — the BARE spelling of the same rule, which `pub` did not reach at all until now: the
@@ -12929,14 +12930,28 @@ build_reject_has issue762_prelude_shadow_reject "type mismatch"
 ## `cli::ambient_paths` checked the LEADING word boundary; the result- and option-type triggers had no
 ## TRAILING one, so an identifier that merely BEGINS with the scanned word fired them. These two rows
 ## are the consequence stated as a program: a dead top-level binding, declared and never read, decided
-## whether a file that uses only `assert` and `min` — two prelude names with no trigger of their own —
-## compiled at all. On the parent BOTH files build and run 42; with the trailing boundary they are
+## whether a file that uses only `sort` — a prelude name with no trigger of its own — compiled at all.
+## Before the fix BOTH files built and ran 42; with the trailing boundary they are
 ## refused, located on the first name that cannot resolve, exactly like the same file without the
 ## binding. The needles carry the line number because a bare non-zero exit is also what a crash gives.
 ## The refusal itself is residual item 1 surfacing honestly (injection is a text scan), not a new
 ## limit: `run bare_option_result 42` above is the direction that must not move, and does not.
 build_reject_has issue393_result_prefix_no_prelude "unbound name at line 24 in issue393_result_prefix_no_prelude"
 build_reject_has issue393_option_prefix_no_prelude "unbound name at line 25 in issue393_option_prefix_no_prelude"
+## issue #642 — `assert`, `min`, `max` and `clamp` are base-prelude names (Stdlib §1) and had no trigger,
+## so each file below was refused as an unbound name on every backend. The last row is the control: names
+## that only contain one of the words (`minimum`, `admin`, `clamped`) still pull nothing.
+run issue642_assert_alone 42
+run issue642_min_alone 42
+run issue642_max_alone 42
+run issue642_clamp_alone 42
+build_reject_has issue642_prefix_no_prelude "unbound name at line 12 in issue642_prefix_no_prelude"
+## issue #1244 — `char(n)` and `bitsN(x)` in a function that also handles a function value: the parent called
+## `<module>__char` / `<module>__bits8` and stopped at the linker. The last two rows hold the two checks.
+run issue1244_char_fn_value 42
+run issue1244_bits_fn_value 42
+run_x86 issue1244_bits8_fn_value_traps 132
+run_x86 issue1244_char_surrogate_fn_value 1
 ## field read taken DIRECTLY off a pointer-returning call `f(x).field` — was a silent 0 (fell to pushq $0);
 ## now materializes the returned pointer then loads the field. Multi-word/unresolvable leaf fails loud. = 106.
 run callfield_ptr_ret 106

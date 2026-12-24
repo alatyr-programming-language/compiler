@@ -260,6 +260,8 @@ aarch64	test/issue1230_ufcs_receiver_unread_reject.al	run/133	#1200
 aarch64	test/issue1238_vec_slice_range_narrow_elem.al	run/133	#1288
 aarch64	test/issue1243_call_elem_array.al	run/133	#1187
 aarch64	test/issue1243_call_elem_wide.al	run/133	#1187
+aarch64	test/issue1244_bits_fn_value.al	run/133	#1189
+aarch64	test/issue1244_char_fn_value.al	run/133	#1189
 aarch64	test/issue1247_vec_set_str_binop_arg.al	run/133	#1184
 aarch64	test/issue1254_deque_subword_call_deref.al	run/133	#1200
 aarch64	test/issue1254_deque_subword_slot.al	run/133	#1200
@@ -360,6 +362,9 @@ aarch64	test/issue557_or_pattern_six_shapes.al	run/133	#577
 aarch64	test/issue557_wildcard_six_shapes.al	run/133	#577
 aarch64	test/issue567_wasm_overload_pair.al	run/133	#1200
 aarch64	test/issue598_shadowed_str_struct_const.al	run/133	#1184
+aarch64	test/issue642_clamp_alone.al	run/133	#1200
+aarch64	test/issue642_max_alone.al	run/133	#1200
+aarch64	test/issue642_min_alone.al	run/133	#1200
 aarch64	test/issue660_exhaustive_generic.al	run/133	#577
 aarch64	test/issue693_union_member_control.al	run/133	#1187
 aarch64	test/issue703_scalar_owner_controls.al	run/133	#1188
@@ -918,6 +923,8 @@ riscv64	test/issue1230_ufcs_receiver_unread_reject.al	run/133	#1200
 riscv64	test/issue1238_vec_slice_range_narrow_elem.al	run/133	#1288
 riscv64	test/issue1243_call_elem_array.al	run/133	#1187
 riscv64	test/issue1243_call_elem_wide.al	run/133	#1187
+riscv64	test/issue1244_bits_fn_value.al	run/133	#1189
+riscv64	test/issue1244_char_fn_value.al	run/133	#1189
 riscv64	test/issue1247_vec_set_str_binop_arg.al	run/133	#1184
 riscv64	test/issue1254_deque_subword_call_deref.al	run/133	#1200
 riscv64	test/issue1254_deque_subword_slot.al	run/133	#1200
@@ -1019,6 +1026,9 @@ riscv64	test/issue557_or_pattern_six_shapes.al	run/133	#577
 riscv64	test/issue557_wildcard_six_shapes.al	run/133	#577
 riscv64	test/issue567_wasm_overload_pair.al	run/133	#1200
 riscv64	test/issue598_shadowed_str_struct_const.al	run/133	#1184
+riscv64	test/issue642_clamp_alone.al	run/133	#1200
+riscv64	test/issue642_max_alone.al	run/133	#1200
+riscv64	test/issue642_min_alone.al	run/133	#1200
 riscv64	test/issue660_exhaustive_generic.al	run/133	#577
 riscv64	test/issue693_union_member_control.al	run/133	#1187
 riscv64	test/issue703_scalar_owner_controls.al	run/133	#1188
@@ -1579,6 +1589,8 @@ wasm	test/issue1230_ufcs_receiver_unread_reject.al	run/134	#1186
 wasm	test/issue1238_vec_slice_range_narrow_elem.al	run/134	#1288
 wasm	test/issue1243_call_elem_array.al	run/134	#1187
 wasm	test/issue1243_call_elem_wide.al	run/134	#1187
+wasm	test/issue1244_bits_fn_value.al	run/134	#1189
+wasm	test/issue1244_char_fn_value.al	run/134	#1189
 wasm	test/issue1247_vec_set_str_binop_arg.al	run/134	#1184
 wasm	test/issue1254_deque_subword_call_deref.al	run/134	#1186
 wasm	test/issue1254_deque_subword_slot.al	run/134	#1186
@@ -1679,6 +1691,9 @@ wasm	test/issue557_exhaustive_six_shapes.al	run/134	#1188
 wasm	test/issue557_or_pattern_six_shapes.al	run/134	#1188
 wasm	test/issue557_wildcard_six_shapes.al	run/134	#1188
 wasm	test/issue598_shadowed_str_struct_const.al	run/134	#1184
+wasm	test/issue642_clamp_alone.al	run/134	#1200
+wasm	test/issue642_max_alone.al	run/134	#1200
+wasm	test/issue642_min_alone.al	run/134	#1200
 wasm	test/issue693_union_member_control.al	run/134	#1187
 wasm	test/issue703_scalar_owner_controls.al	run/134	#1188
 wasm	test/issue703_vty_owner_controls.al	run/134	#1184

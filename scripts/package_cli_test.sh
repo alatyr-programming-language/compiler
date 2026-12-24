@@ -931,6 +931,116 @@ EOF
   rm -rf "$tmp"
 }
 
+# usage: write_prelude_package <dir> <main source>   a one-target package around one module
+write_prelude_package() {
+  mkdir -p "$1/src"
+  cat >"$1/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0",
+  targets = [
+    Target(
+      name = "app",
+      machine = Machine.Linux(Arch.x86_64, Env.gnu, Startup.raw),
+      kind = Kind.executable,
+      output = "app"
+    ),
+  ]
+)
+EOF
+  printf '%s\n' "$2" >"$1/src/main.al"
+}
+
+# usage: check_prelude_package <name> <main source> [<module> <its source> [<root source>]]   runs to 42
+check_prelude_package() {
+  tmp=$(mktemp -d "$ROOT/target/package-prelude.XXXXXX")
+  write_prelude_package "$tmp" "$2"
+  if [ $# -ge 4 ]; then printf '%s\n' "$4" >"$tmp/src/$3.al"; fi
+  if [ $# -ge 5 ]; then printf '%s\n' "$5" >>"$tmp/package.al"; fi
+  (cd "$tmp" && "$CC" run package.al) >"$tmp/out" 2>"$tmp/err"
+  prc=$?
+  if [ "$prc" = 42 ]; then
+    echo "ok   package-prelude($1): 42"
+  else
+    echo "FAIL package-prelude($1): rc=$prc"
+    cat "$tmp/err"
+    fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# #2266, #642 — Stdlib §1: the base tier is available everywhere, unqualified. Each package below names
+# one base-prelude item and nothing else that would load the prelude.
+run_package_prelude() {
+  check_prelude_package Option 'main := fn() -> i32 { o := Option(i32).Some(42); match o { Some(v) => { v }; None => { 1 } } }'
+  check_prelude_package u128 'main := fn() -> i32 { a := u128(words = [40, 0]); b := u128(words = [2, 0]); c := a + b; if c == u128(words = [42, 0]) { 42 } else { 1 } }'
+  check_prelude_package uint 'main := fn() -> i32 { a := uint(192)(words = [40, 0, 0]); b := uint(192)(words = [2, 0, 0]); c := a + b; if c == uint(192)(words = [42, 0, 0]) { 42 } else { 1 } }'
+  check_prelude_package Slice 'H := struct { v : Slice(u64), k : i32 }
+main := fn() -> i32 { mut a := [u64(1), 2, 3]; h := H(v = Slice(u64)(ptr = ptr(a[0]), len = 3), k = 39); if h.v.len == 3 { h.k + 3 } else { 1 } }'
+  check_prelude_package arena_over 'main := fn() -> i32 { mut buf : [bits8; 64] = [0; 64]; ar := arena_over(ptr(mut buf[0]), 64); if ar.cap == 64 { 42 } else { 1 } }'
+  check_prelude_package Arena 'cap_of := fn(ar : Arena) -> usize { ar.cap }
+main := fn() -> i32 { mut buf : [bits8; 64] = [0; 64]; if cap_of(Arena(base = ptr(mut buf[0]), cap = 64, off = 0)) == 64 { 42 } else { 1 } }'
+  check_prelude_package AllocError 'f := fn(e : AllocError) -> i32 { match e { OutOfMemory => { 42 }; BadAlignment => { 1 }; SizeTooLarge => { 2 } } }
+main := fn() -> i32 { f(AllocError.OutOfMemory) }'
+  check_prelude_package assert 'main := fn() -> i32 { mut n := 41; n = n + 1; assert(n == 42); n }'
+  check_prelude_package min 'main := fn() -> i32 { min(i32, 42, 77) }'
+  check_prelude_package max 'main := fn() -> i32 { max(i32, 42, 7) }'
+  check_prelude_package clamp 'main := fn() -> i32 { clamp(i32, 99, 1, 42) }'
+}
+
+# The controls: a package that declares its own `Option` or `Arena` keeps it, and an enum's own variant
+# `Slice` is not the prelude's type.
+run_package_prelude_owned() {
+  check_prelude_package own-Option 'Option := fn(T : type) -> type { enum { Some(T), None, Unknown } }
+main := fn() -> i32 { o := Option(i32).Unknown; match o { Some(v) => { v }; None => { 1 }; Unknown => { 42 } } }'
+  check_prelude_package own-Arena 'Arena := struct { live : bool, n : i32 }
+main := fn() -> i32 { ar := Arena(live = true, n = 42); if ar.live { ar.n } else { 1 } }'
+  check_prelude_package own-Slice-variant 'Cut := enum { Slice(i32, i32), Whole }
+main := fn() -> i32 { c := Cut.Slice(40, 2); match c { Slice(a, b) => { a + b }; Whole => { 1 } } }'
+}
+
+# #1775 — a user module `char` in a program that also loads `base::char`, by a path or by the `char` type
+# alone. A bare call in it names its own function, then its parent's (Modules §3, §5), never the library's:
+# base `to_upper(97)` is 65 and base `is_digit(65)` is false. The parent of `char` is the package root, whose
+# code stands in `package.al`. The last row is a generic beside `base::slice::sort`.
+run_package_module_named_char() {
+  own='pub to_upper := fn(c : u8) -> u8 { c - 55 }
+pub run := fn() -> i32 { i32(to_upper(97)) }'
+  check_prelude_package char-by-path 'main := fn() -> i32 { if base::char::to_upper(97) != 65 { return 1 }; char::run() }' char "$own"
+  check_prelude_package char-by-type "main := fn() -> i32 { c : char = 'a'; if u32(c) != 97 { return 1 }; char::run() }" char "$own"
+  check_prelude_package char-parent 'main := fn() -> i32 { if base::char::to_upper(97) != 65 { return 1 }; char::run() }' \
+    char 'pub run := fn() -> i32 { if is_digit(65) { 42 } else { 7 } }' 'is_digit := fn(c : u8) -> bool { c == 65 }'
+  check_prelude_package slice-generic 'main := fn() -> i32 { mut a : [i32; 3] = [3, 42, 2]; base::slice::sort(i32, a[0..3]); if a[2] != 42 { return 1 }; slice::run() }' \
+    slice 'sort := fn(T : type, s : Slice(T)) -> T { s[0] }
+pub run := fn() -> i32 { a : [i32; 2] = [42, 7]; sort(i32, a[0..2]) }'
+}
+
+# #535 — `lib/base/slice.al` from a package: its public functions resolve by path, and a private one is
+# refused by visibility (Modules §3) both called and named as a value.
+run_package_base_visibility() {
+  check_prelude_package base-slice-sort 'main := fn() -> i32 { mut a : [i32; 3] = [3, 42, 2]; base::slice::sort(i32, a[0..3]); a[2] }'
+  tmp=$(mktemp -d "$ROOT/target/package-visibility.XXXXXX")
+  for form in 'base::slice::sift_down(i32, a[0..3], 3, 0)' 'f := base::slice::sift_down' 'f := helper::secret'; do
+    rm -rf "$tmp/p"
+    write_prelude_package "$tmp/p" "main := fn() -> i32 {
+  mut a : [i32; 3] = [3, 42, 2]
+  base::slice::sort(i32, a[0..3])
+  $form
+  42
+}"
+    printf 'secret := fn() -> i32 { 42 }\npub open := fn() -> i32 { secret() }\n' >"$tmp/p/src/helper.al"
+    (cd "$tmp/p" && "$CC" check package.al) >"$tmp/out" 2>"$tmp/err"
+    vrc=$?
+    if [ "$vrc" = 1 ] && grep -qF 'check: invalid at line 4 in main' "$tmp/err"; then
+      echo "ok   package-visibility($form): refused"
+    else
+      echo "FAIL package-visibility($form): rc=$vrc"
+      cat "$tmp/err"
+      fail=1
+    fi
+  done
+  rm -rf "$tmp"
+}
+
 # MOD-11 (Modules §8, Tooling §2.4) — THE DEPENDENCY GRAPH IS ACYCLIC. A chain that returns to a
 # package already on it is a Config diagnostic PRINTING THE CLOSING CHAIN of sources, never a silently
 # deduplicated edge: a package is compiled against its dependencies' finished interfaces, so a cycle
@@ -3011,6 +3121,10 @@ run_path_dep dep_declared main__main
 run_path_dep dep_alias_use d__math__answer
 run_dep_config_diag
 run_manifest_structural_config
+run_package_prelude
+run_package_prelude_owned
+run_package_module_named_char
+run_package_base_visibility
 run_dep_cycle_diag
 run_dep_spelling_identity
 run_missing_entry_diag

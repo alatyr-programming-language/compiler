@@ -4682,6 +4682,31 @@ amb_lit_at := fn(src : str, i : usize, n : usize, lit : str) -> bool {
   return ok
 }
 
+## The word `lit` alone at `src[i..]`: the caller has checked the byte before it, this checks the byte
+## after it, so `min` is found in `min(u64, a, b)` and not in `minimum`.
+amb_word_at := fn(src : str, i : usize, n : usize, lit : str) -> bool {
+  amb_lit_at(src, i, n, lit) and (i + lit.len >= n or amb_idc(bytes(src)[i + lit.len]) == false)
+}
+
+## `Slice(…)` with exactly one argument at `src[i..]`: the only shape the prelude's type function
+## takes (Stdlib §3.5). An enum's own variant `Slice(base, lo, hi)`, declared or matched, is not it.
+amb_slice_type_at := fn(src : str, i : usize, n : usize) -> bool {
+  if not amb_lit_at(src, i, n, "Slice(") { return false }
+  mut depth : usize = 0
+  mut j := i + 5
+  while j < n {
+    c := bytes(src)[j]
+    if c == 40 { depth += 1 }
+    if c == 41 {
+      depth -= 1
+      if depth == 0 { return true }
+    }
+    if c == 44 and depth == 1 { return false }
+    j += 1
+  }
+  false
+}
+
 ## Locate the compiler's shipped `lib/` directory by reading `/proc/self/exe` (a kernel symlink to
 ## the running binary) → its directory → `/../lib` (the dev/install layout `<root>/{target,bin}/exe`
 ## + `<root>/lib`). Returns 0-len on failure; callers then skip injection (per-file existence is also
@@ -4783,6 +4808,10 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   mut needs_result := false
   mut has_result_decl := false
   mut has_option_decl := false
+  ## The same for `Option` and `Arena`: a package that declares its own vetoes only that trigger.
+  mut needs_option := false
+  mut needs_arena := false
+  mut has_arena_decl := false
   ## `needs_derive` — a SINGLE-FILE program that declares a `struct`/`enum` may compare two aggregate
   ## values with a bare `==`/`!=`/`<`/… operator, which the lower routes to `base::derive::eq`/`lt`
   ## (§2.6). Those derives are referenced by NO textual `::` path (the routing synthesizes the call), so
@@ -4794,8 +4823,8 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   mut needs_derive := false
   ## `u128` (Types §7 wider-than-native integer; now the TYP-10 `u128 ≡ uint(128)` alias)
   ## is an ambient PRELUDE library type (`lib/base/u128.al` — the generalized `uint(N)` recipe),
-  ## referenced by BARE name in a single-file user program — the 3-segment scan misses it. A bare
-  ## `u128` (word-boundary, `is_pkg == false`) forces the base-prelude block below, which lists
+  ## referenced by BARE name in a user program — the 3-segment scan misses it. A bare
+  ## `u128` (word-boundary) forces the base-prelude block below, which lists
   ## `u128` (bi==8) alongside the base closure (like `Option`/`Result` via `needs_alloc`).
   ## Dormant for the self-host build (`src/` mentions `u128` only in comments) → fixpoint-neutral.
   mut needs_u128 := false
@@ -4807,14 +4836,14 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   mut has_uint_decl := false
   ## A bare `Slice(` INSTANTIATION (Stdlib §3.5 / appendix 160 — `Slice` is a LIBRARY pair, a
   ## `struct { ptr, len }` type-function in `lib/base/slice.al`, not a layout primitive) is reached
-  ## by BARE name in a single-file user program, exactly like `Option`/`Result`/`u128` — and the
+  ## by BARE name in a user program, exactly like `Option`/`Result`/`u128` — and the
   ## 3-segment `alloc::`/`std::` scan misses it. WITHOUT this trigger a program whose ONLY prelude
   ## need was `Slice` compiled with NO `Slice` declaration in scope, so `field_words` sized a
   ## `v : Slice(u64)` struct field as ONE word: `v.len` read 0 and every later field overlapped —
   ## a SILENT MISCOMPILE that the very same program with any `Option` mention got right.
   ## `has_slice_decl` vetoes the trigger when the file declares its OWN `Slice := …` type-function
   ## (test/generic_struct_field.al, test/struct_lit_agg_field.al do): injecting then would duplicate
-  ## the decl. Gated `is_pkg == false` like the others → the self-host manifest build never sets it.
+  ## the decl. `src/` spells `Slice(` only as an enum variant of three operands, which does not count.
   mut needs_slice := false
   mut has_slice_decl := false
   ## drain the scan queue (it grows as transitive refs are discovered)
@@ -4833,8 +4862,8 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       ## `@alloc(…)` in a USER source → force the base prelude (see `needs_alloc` above). An independent
       ## check (the `@` is not a `##`/`"`/ident lead, so the chain below no-ops on it); only sets a flag.
       if is_lib == false and c == 64 and amb_lit_at(src, i + 1, n, "alloc") { needs_alloc = true }
-      ## A bare `Result` reference in any package user source forces the base prelude. Unlike the other
-      ## legacy single-file triggers below, this must not be gated on `is_pkg`: a non-root package module
+      ## A bare `Result` reference in any package user source forces the base prelude. It
+      ## must not be gated on `is_pkg`: a non-root package module
       ## may construct `Result` even when the package root has no std/alloc reference. A user declaration
       ## is recorded before the post-scan veto, so forward references and the self-host's own Result stay
       ## declaration-owned rather than pulling a duplicate shipped module.
@@ -4868,8 +4897,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       ##   * the whole trigger sat under `is_pkg == false`, so NO bare overflow op resolved in a
       ##     manifest build, for any of the four prefixes. §6.3 makes the family "available EVERYWHERE
       ##     (no grant)" and a package module is a user program, so the gate is dropped here; it stays
-      ##     on the single-file-only triggers below, which cover declarations (`Option`, `Slice :=`,
-      ##     `uint :=`, `struct`/`enum`) that a manifest build already owns. Measured safe for the
+      ##     on the `struct`/`enum` trigger below alone. Measured safe for the
       ##     TOOL-1 input set: NO `src/` source carries any of the four prefixes at a TOKEN BOUNDARY —
       ##     every occurrence is inside a `##` comment, inside a string literal, or in the interior of
       ##     a longer identifier (`unchecked_mode`, `rv_unchecked_init_unsigned`), and the comment and
@@ -4881,39 +4909,34 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       if is_lib == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
         if amb_lit_at(src, i, n, "wrapping_") or amb_lit_at(src, i, n, "saturating_") or amb_lit_at(src, i, n, "checked_") or amb_lit_at(src, i, n, "overflowing_") { needs_alloc = true }
       }
-      ## The remaining bare prelude triggers retain their single-file gate. A manifest build is the
-      ## self-host path today and already owns its allocator/option/aggregate declarations; widening
-      ## those triggers here would make this focused Result fix silently change the TOOL-1 input set.
-      if is_lib == false and is_pkg == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
-        ## bare `Option` at a word boundary on both sides — see the `Result` trigger above for the
-        ## measurement that closed the trailing half of it.
-        if amb_lit_at(src, i, n, "Option") and (i + 6 >= n or amb_idc(bytes(src)[i + 6]) == false) { needs_alloc = true }
-        ## bare `u128` at a word boundary (trailing char not an ident char) → the ambient prelude type.
-        if amb_lit_at(src, i, n, "u128") and (i + 4 >= n or amb_idc(bytes(src)[i + 4]) == false) { needs_u128 = true }
-        ## bare `uint(` (TYP-10) → the same prelude module; a local `uint :=` decl vetoes it (above).
+      ## The other base-prelude names (Stdlib §1: the base tier is injected unqualified, "auto-available
+      ## everywhere"). Each is found as a whole word in a package as in a single file (#2266): a package
+      ## that never spelled `Result` had no `Option`, `u128`, `uint(N)`, `Slice(T)` or arena.
+      ## `assert`, `min`, `max` and `clamp` had no trigger at all, so another word in the file decided
+      ## whether they resolved (#642).
+      ##
+      ## The compiler's own package writes `Option`, `Arena` and `Slice(` too. It owns the first two, so
+      ## a package that declares one vetoes that trigger after the scan, as `Result` does above; its
+      ## `Slice(b, lo, hi)` is an enum variant, which `amb_slice_type_at` leaves out. It writes none of
+      ## the others outside comments and strings. A single file keeps its old rule for its own
+      ## `Option`/`Arena`: they win over the injected ones (test/issue393_prelude_user_shadow.al).
+      if is_lib == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
+        if amb_word_at(src, i, n, "Option") { needs_option = true }
+        if amb_word_at(src, i, n, "Arena") { needs_arena = true }
+        if amb_lit_at(src, i, n, "Arena :=") { has_arena_decl = true }
+        if amb_word_at(src, i, n, "arena_over") or amb_word_at(src, i, n, "AllocError") { needs_alloc = true }
+        if amb_word_at(src, i, n, "assert") or amb_word_at(src, i, n, "min") or amb_word_at(src, i, n, "max") or amb_word_at(src, i, n, "clamp") { needs_alloc = true }
+        ## `u128` and a bare `uint(` (TYP-10) live in one module; a local `uint :=` vetoes the second.
+        if amb_word_at(src, i, n, "u128") { needs_u128 = true }
         if amb_lit_at(src, i, n, "uint(") { needs_uint = true }
         if amb_lit_at(src, i, n, "uint :=") { has_uint_decl = true }
-        ## bare `Slice(` (Stdlib §3.5) → the base prelude that carries `lib/base/slice.al`; a local
-        ## `Slice :=` decl vetoes it (above).
-        if amb_lit_at(src, i, n, "Slice(") { needs_slice = true }
+        ## a bare `Slice(T)` (Stdlib §3.5) → `lib/base/slice.al`; a local `Slice :=` vetoes it.
+        if amb_slice_type_at(src, i, n) { needs_slice = true }
         if amb_lit_at(src, i, n, "Slice :=") { has_slice_decl = true }
-        ## The bare BASE-ALLOCATOR SURFACE — the arena type `Arena`, its constructor `arena_over`
-        ## and the allocator error enum `AllocError` (`lib/base/alloc.al`, in the same base closure
-        ## `needs_alloc` pulls). They are reached by BARE name, exactly like `Option`/`Slice(`/`u128`,
-        ## so the 3-segment scan misses them. Until now the only trigger that covered this surface was
-        ## the textual result-type name, and Control Flow §5.2 makes the BARE variant spelling
-        ## (`Ok(h)`, `OutOfMemory`) as legal as the qualified one — so a program that spells its match
-        ## patterns bare can carry no occurrence of that word at all, get no prelude, and have
-        ## `Arena`/`allocate`/`AllocError` rejected as unbound: a valid program refused because of how
-        ## its patterns were spelled, and a rewrite of the source (issue #393: `alatyr fmt`) could flip
-        ## it silently. Word-boundary-checked, so a user's `ArenaPool`/`AllocErrorKind` does not
-        ## trigger. A file that declares its OWN `Arena`/`arena_over`/`AllocError` needs no veto flag:
-        ## a user declaration already wins over the injected one (proved by
-        ## test/issue393_prelude_user_shadow.al, which declares all three and is unaffected by the
-        ## injection this trigger now performs).
-        if amb_lit_at(src, i, n, "Arena") and (i + 5 >= n or amb_idc(bytes(src)[i + 5]) == false) { needs_alloc = true }
-        if amb_lit_at(src, i, n, "arena_over") and (i + 10 >= n or amb_idc(bytes(src)[i + 10]) == false) { needs_alloc = true }
-        if amb_lit_at(src, i, n, "AllocError") and (i + 10 >= n or amb_idc(bytes(src)[i + 10]) == false) { needs_alloc = true }
+      }
+      ## The derive trigger keeps its single-file gate: every package declares a `struct` or an `enum`,
+      ## the compiler's own first of all, so the word alone does not say that a comparison needs it.
+      if is_lib == false and is_pkg == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
         ## a `struct`/`enum` DECLARATION (word boundary) → the aggregate types that a bare aggregate
         ## comparison can lower to `base::derive::eq`/`lt` — inject `derive` (harmless when uncalled).
         if amb_lit_at(src, i, n, "struct") and (i + 6 >= n or amb_idc(bytes(src)[i + 6]) == false) { needs_derive = true }
@@ -5035,19 +5058,22 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
               }
             }
           }
-          ## BARE-PRELUDE trigger for `exit(code)` — the base process control (`lib/base/process.al`:
-          ## `exit(code) -> Never`, a raw `exit_group` syscall). A freestanding program's `_start` calls
-          ## it to terminate; it is base-tier (bare name), so the qualified scan misses it — inject
-          ## `base/process.al` when a bare `exit(` call appears in USER source. Self-contained (no `::`
-          ## deps). Dormant for `src/` (its only `exit(` occurrences are in comments → skipped) → the
-          ## TOOL-1 fixpoint is unaffected.
-          if pv == "exit" {
+          ## BARE-PRELUDE trigger for the two base modules outside the closure below. `exit(code)` — the
+          ## base process control (`lib/base/process.al`: `exit(code) -> Never`, a raw `exit_group`
+          ## syscall), called by a freestanding `_start` — is asked for by a bare CALL. `char`
+          ## (`lib/base/char.al`: the brand and its checked conversion `to_char`, Stdlib appendix §3.2) is
+          ## asked for by the name alone: without the module `char(n)` had no conversion to run and
+          ## became a call of `<module>__char`, which the linker refused (#1244). Both are self-contained
+          ## and base-tier (bare names), so the qualified scan misses them. `src/` writes neither outside
+          ## comments and strings → the TOOL-1 fixpoint is unaffected.
+          wants_char := pv == "char"
+          if pv == "exit" or wants_char {
             mut ej := pe
             while ej < n and (bytes(src)[ej] == 32 or bytes(src)[ej] == 9) { ej = ej + 1 }
-            if ej < n and bytes(src)[ej] == 40 {                     ## a call — `(` follows
+            if wants_char or (ej < n and bytes(src)[ej] == 40) {     ## `exit` needs the call's `(`
               mut ebuf := rt::strbuf(a, libdir.len + 32)
               eb0 := rt::push_str(ebuf, libdir)
-              eb1 := rt::push_str(ebuf, "/base/process.al")
+              if wants_char { ebc := rt::push_str(ebuf, "/base/char.al") } else { eb1 := rt::push_str(ebuf, "/base/process.al") }
               proc_path := str_at(ebuf.data, ebuf.len)
               if line_in_set(seen, proc_path) == false {
                 epp := rt::push_str(seen, proc_path)
@@ -5072,6 +5098,9 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## the global ambient result to become non-empty (for example a qualified std import).
   if has_result_decl { needs_result = false }
   if needs_result { needs_alloc = true }
+  if is_pkg and has_option_decl { needs_option = false }
+  if is_pkg and has_arena_decl { needs_arena = false }
+  if needs_option or needs_arena { needs_alloc = true }
   ## TYP-10: fold the `uint(` trigger into `needs_u128` (same module), vetoed by a local `uint` decl.
   if has_uint_decl { needs_uint = false }
   if needs_uint { needs_u128 = true }

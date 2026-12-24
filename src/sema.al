@@ -24089,6 +24089,10 @@ sema_vis_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usi
   ## the module/global facts, so recover them before the structural match below.
   ev0 := expr_var_span(e)
   if ev0.n != 0 {
+    ## #535 — a private function NAMED BY ITS PATH as a value (`f := base::slice::sift_down`) is the
+    ## same §3 use as a call of it. Asked before the local test, which compares the last segment only.
+    qv0 := sema_vis_qual(decls, src, ev0.s, ev0.n, cs, cl, 1, 4)
+    if qv0 != 0 { return qv0 }
     if nloc != 0 and local_in(locals, nloc, src, ev0.s, ev0.n) { return 0 }
     tv0 := sema_type_ambiguous(decls, src, ev0.s, ev0.n, cs, cl)
     if tv0 != 0 { return tv0 }
@@ -24130,6 +24134,8 @@ sema_vis_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usi
   }
   match deref(e) {
     Expr::Var(s, n) => {
+      qv := sema_vis_qual(decls, src, s, n, cs, cl, 1, 4)
+      if qv != 0 { return qv }
       if nloc != 0 and local_in(locals, nloc, src, s, n) { return 0 }
       tv := sema_type_ambiguous(decls, src, s, n, cs, cl)
       if tv != 0 { return tv }

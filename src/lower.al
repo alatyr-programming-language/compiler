@@ -861,9 +861,10 @@ mut DCV_N : usize = 0
 ## ancestors share a rank: "the best rank" names exactly one module, and the first candidate at that
 ## rank is the same first-wins-within-a-module rule the own-module short-circuit already applied.
 ##
-## PRESERVED DELIBERATELY: the `mod_head_matches` short-circuit, including its LAST-SEGMENT lib-path
-## leniency (a caller in module `strbuf` reaching `alloc__strbuf`'s copy). The whole compiler leans on
-## that leniency for `m := path` bindings; narrowing it is its own decision, not this one's.
+## PRESERVED DELIBERATELY: the LAST-SEGMENT lib-path leniency of `mod_head_matches` (a caller in module
+## `strbuf` reaching `alloc__strbuf`'s copy). The whole compiler leans on it for `m := path` bindings;
+## narrowing it is its own decision. It ranks BELOW the chain: a user module `char` that calls its own
+## `to_upper`, or its parent's, must not run `base::char::to_upper`, which is declared first (#1775).
 ##
 ## When NO candidate is nameable the historical fallback stands — but only for a name that is UNIQUE
 ## in the program, which is the sound case it was written for (a listed member projection
@@ -984,6 +985,7 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
     if qi >= 0 { return qi }
   }
   mut found := -1
+  mut lib := 0 - 1        ## the first candidate whose module only ENDS in the caller's module name
   mut hits := 0
   mut best := 0 - 1
   mut besti := 0 - 1
@@ -994,7 +996,8 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
     if DNH == 0 or DNH_N != cnt or rt::rec_get(unchecked bitcast(ptr(mut u8), DNH), i) == th {
       d := deref(lower_ctx::decl_get(decls, i))
       if (d.kind == 1 or d.kind == 4) and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl) {
-        if bare and mod_head_matches(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+        if bare and mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+        if bare and lib < 0 and mod_head_matches(src, d.mod_start, d.mod_len, ms, ml) { lib = i64(i) }
         hits += 1
         if found < 0 { found = i64(i) }
         if bare {
@@ -1013,6 +1016,7 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
       None => { return besti }
     }
   }
+  if lib >= 0 { return lib }
   if bare and hits > 1 {
     ## §4.1.1 — the calling module may have SAID which module it means (`(f, g) := M`, `f := M::f`).
     ## Only consulted here, so a name that resolves on the ancestor chain or is unique in the program
@@ -18265,14 +18269,18 @@ leading_type_arg_count := fn(args_head : Option(ptr(mut Arg)), decls : ptr(rt::V
 }
 
 ## The rank of a candidate declaration's module `[as_, al)` as seen from the naming module
-## `[ms, ml)`. `mod_head_matches` (the caller's OWN module, or the LAST-SEGMENT lib-path leniency)
-## sits ABOVE the whole ancestor chain: ranks are module-path LENGTHS, so `ml + 1` outranks every
-## ancestor. Below it the §3 chain, nearest-first, via `mod_anc_rank_from`. -1 = §3 makes the module
+## `[ms, ml)`. The caller's OWN module sits ABOVE the whole ancestor chain: ranks are module-path
+## LENGTHS, so `ml + 1` outranks every ancestor. Below it the §3 chain, nearest-first, via
+## `mod_anc_rank_from`. The LAST-SEGMENT lib-path leniency of `mod_head_matches` comes last (#1775); it
+## shares rank 0 with the root, where the last declared candidate wins and library modules are declared
+## before the root. -1 = §3 makes the module
 ## unnameable from here (a sibling, a descendant, an unrelated module). One helper so the plain-call
 ## and the GENERIC-call resolvers order candidates by exactly the same rule.
 callee_mod_rank := fn(src : ptr(u8), as_ : usize, al : usize, ms : usize, ml : usize) -> i64 {
-  if mod_head_matches(src, as_, al, ms, ml) { return i64(ml) + 1 }
-  mod_anc_rank_from(src, as_, al, ms, ml)
+  if mod_seg_eq(src, as_, al, ms, ml) { return i64(ml) + 1 }
+  r := mod_anc_rank_from(src, as_, al, ms, ml)
+  if r < 0 and mod_head_matches(src, as_, al, ms, ml) { return 0 }
+  r
 }
 
 ## Find a generic kind-1 fn `Decl` whose name matches the callee's bare fn name; -1 if none /
@@ -19002,6 +19010,16 @@ conv_kind := fn(name : str) -> i64 {
   if name == "usize" or name == "isize" or name == "u8" or name == "u16" or name == "u32" or name == "u64" or name == "i8" or name == "i16" or name == "i32" or name == "i64" { return 0 }
   return -1
 }
+## The conversion a kernel block name `bitsN(x)` performs (Types §2, §4.2): the value into N bits, which is
+## `uN(x)`, as the shared IR builds it; every other name is its own conversion. Without it `bits8(98)`
+## was a call of `<module>__bits8`, which the linker refused (#1244).
+conv_callee_name := fn(name : str) -> str {
+  if name == "bits8" { return "u8" }
+  if name == "bits16" { return "u16" }
+  if name == "bits32" { return "u32" }
+  if name == "bits64" { return "u64" }
+  name
+}
 ## Is a to-integer conversion `name(x)` NARROWING — a sub-native width (u8/u16/u32/i8/i16/i32)? The
 ## native widths (u64/i64/usize/isize) are word-wide, so their conversion is identity.
 is_narrowing_conv := fn(name : str) -> bool {
@@ -19703,7 +19721,8 @@ expr_type_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
       ## A scalar CONVERSION `T(x)` (int/float) has the STATIC result type `T` — its callee name IS
       ## the type. This is the first strand of scalar type tracking: it lets `is_signed_expr` classify
       ## `i64(x)` / `u64(x)` correctly (Verification §, the signedness prerequisite).
-      if conv_kind(str_at((cx.src + cs), cl)) >= 0 { return CSpan(s = cs, n = cl) }
+      cvn := conv_callee_name(str_at((cx.src + cs), cl))
+      if conv_kind(cvn) >= 0 { return CSpan(s = cs, n = cl) }
       ## #1397 — a generic `-> T` call at a multi-word struct/enum has the type its type argument names,
       ## not the callee's own `T`: the derive call a comparison routes it to infers its `T` from here.
       gcr := agg_gen_call_ret_span(e, cx.decls, cx.src, deref(cx.mar))
@@ -22296,10 +22315,14 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## the generic call lowering (the parser no longer swallows these). Lower the single argument,
       ## then: int→float (`cvtsi2sd`), float→int (`cvttsd2si`, truncating), else IDENTITY (the bits
       ## already live in a 64-bit word — byte-identical to the former parse-time swallow).
-      mut ck := conv_kind(callee)
+      ## A float operand of `bitsN` is not this conversion: `f64` is a brand over `bits64`, so that site
+      ## crosses the brand and keeps the bit pattern (Types §4.2). It stays with the paths below.
+      mut conv_name := callee
+      if nargs == 1 and not is_float_expr(arg_expr_at(args_head, 0, a), cx) { conv_name = conv_callee_name(callee) }
+      mut ck := conv_kind(conv_name)
       ## The scalar type the conversion produces: `callee`, or a brand's underlying (resolved below).
       ## The float→int range check (#997) needs the type's NAME, not only its kind.
-      mut conv_target := callee
+      mut conv_target := conv_name
       ## A NOMINAL BRAND construction `Id(v)` (`Id := brand(U)`) — reinterpret `v` to the underlying
       ## `U`, i.e. the SAME conversion `U(v)` performs (identity for a bits/int underlying, the SSE
       ## path for a float underlying). Resolve the brand's underlying, then reuse the scalar-conversion
@@ -22410,15 +22433,20 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             src_bytes = if sbu.n != 0 { scalar_byte_size(cx.src, sbu.s, sbu.n) } else { scalar_byte_size(cx.src, sbn.s, sbn.n) }
           }
           sg := int_operand_sign(a0, octs, cx)
-          guard := cx.vchk and (not expr_is_numlit(a0)) and int_conv_needs_fit(callee, sg, src_bytes)
-          narrow := is_narrowing_conv(callee)
+          ## `bitsN(x)` of an N-bit integer crosses that integer's own brand: the bits stay as they are
+          ## (Types §4.2 brand row), a negative value included, so there is nothing to check.
+          mut block_bytes := bitcast_narrow_bytes(conv_name)
+          if block_bytes == 0 { block_bytes = 8 }
+          own_block := conv_name != callee and src_bytes == block_bytes
+          guard := cx.vchk and (not expr_is_numlit(a0)) and not own_block and int_conv_needs_fit(conv_name, sg, src_bytes)
+          narrow := is_narrowing_conv(conv_name)
           if guard or narrow {
             push_str(sb, "  popq %rax\n")
             if guard {
               src_u := match sg { IsUnsigned => { true }; IsSigned | IsUnknown => { false } }
-              emit_int_fit_guard(sb, callee, src_u)
+              emit_int_fit_guard(sb, conv_name, src_u)
             }
-            if narrow { emit_int_narrow_reg(sb, callee) }
+            if narrow { emit_int_narrow_reg(sb, conv_name) }
             push_str(sb, "  pushq %rax\n")
           }
         }
