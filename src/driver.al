@@ -41,6 +41,7 @@ arg_any := ast::arg_any
 stmt_p := ast::stmt_p
 stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
+WordKind := lexrt::WordKind
 ## Local aliases for the cross-module state types — a struct constructed through a
 ## fully-`::` qualified path does not lower in construction position (the documented
 ## codegen gap), so alias them and construct via the bare name. The lexer is now `lexrt`
@@ -3800,22 +3801,10 @@ pub push_module_name := fn(in out bld : strbuf::StrBuf, p : str, in out seps : r
 ## spec#192 (owner decision 2026-11-25; Modules §1 / MOD-17 once the pin moves, refused until then by
 ## the latent-gap rule) — a scanned source file or directory whose stem maps to a module path segment
 ## must have a stem that is an identifier (Grammar §2.2) and is not a keyword or a reserved word
-## (Grammar §2.3). The word list is §2.3's own: its keyword block (which includes `in`) and the reserved
-## `async` / `await`. The contextual-only `out`, `scoped` and `is` are ordinary identifiers outside their
-## positions; MOD-18 (Modules §1; pinned spec 1.15.0) makes a contextual-keyword stem ill-formed as
-## well, so they are refused by the rule with their own reason. This is not the lexer's `kw_kind` set, which answers a different
-## question (how a token is lexed) and omits `mod`, `abi`, `scoped`, `async` and `await`.
-StemWord := enum { StemPlain, StemKeyword, StemContextual }
-d_stem_word := fn(s : str) -> StemWord {
-  if s == "pub" or s == "mut" or s == "comptime" or s == "unchecked" or s == "when" { return StemWord.StemKeyword }
-  if s == "and" or s == "or" or s == "not" { return StemWord.StemKeyword }
-  if s == "if" or s == "else" or s == "match" or s == "loop" or s == "while" or s == "for" { return StemWord.StemKeyword }
-  if s == "in" or s == "break" or s == "continue" or s == "return" or s == "defer" { return StemWord.StemKeyword }
-  if s == "struct" or s == "enum" or s == "union" or s == "fn" or s == "type" or s == "mod" { return StemWord.StemKeyword }
-  if s == "abi" or s == "dyn" or s == "async" or s == "await" { return StemWord.StemKeyword }
-  if s == "out" or s == "scoped" or s == "is" { return StemWord.StemContextual }
-  StemWord.StemPlain
-}
+## (Grammar §2.3). The word list is §2.3's own (`lexrt::word_kind`): its keyword block (which includes
+## `in`) and the reserved `async` / `await`. The contextual-only `out`, `scoped` and `is` are ordinary
+## identifiers outside their positions; MOD-18 (Modules §1; pinned spec 1.15.0) makes a
+## contextual-keyword stem ill-formed as well, so they are refused by the rule with their own reason.
 
 ## Grammar §2.2 — `ident ::= ident-start { ident-cont }`, ASCII in v1, and the lone `_` is not one.
 d_stem_is_ident := fn(s : str) -> bool {
@@ -3878,13 +3867,14 @@ d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
     if j + 1 < m { end = rt::vec_get(seps, j) }
     s := str_at(nb + start, end - start)
     is_ident := d_stem_is_ident(s)
-    mut word := StemWord.StemPlain
-    if is_ident { word = d_stem_word(s) }
+    mut word := WordKind.Plain
+    if is_ident { word = lexrt::word_kind(s) }
     mut refused := is_ident == false
     match word {
-      StemWord::StemPlain => { refused = is_ident == false }
-      StemWord::StemKeyword => { refused = true }
-      StemWord::StemContextual => { refused = true }
+      WordKind::Plain => { refused = is_ident == false }
+      WordKind::Prefix => { refused = true }
+      WordKind::Keyword => { refused = true }
+      WordKind::Contextual => { refused = true }
     }
     if refused {
       ## Segment `j` of `m` is the path component `m - 1 - j` places before the last: the file's stem
@@ -3906,11 +3896,11 @@ d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
       }
       k2 := strbuf::push_str(out, s)
       match word {
-        StemWord::StemPlain => { k3 := strbuf::push_str(out, "`, which is not an identifier (Modules §1, spec#192)") }
-        StemWord::StemKeyword => {
+        WordKind::Plain => { k3 := strbuf::push_str(out, "`, which is not an identifier (Modules §1, spec#192)") }
+        WordKind::Prefix | WordKind::Keyword => {
           k3 := strbuf::push_str(out, "`, which is a keyword or a reserved word (Grammar §2.3), not an identifier (Modules §1, spec#192)")
         }
-        StemWord::StemContextual => {
+        WordKind::Contextual => {
           k3 := strbuf::push_str(out, "`, a contextual keyword (Grammar §2.3), which is not a legal module stem (Modules §1, MOD-18)")
         }
       }

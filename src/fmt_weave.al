@@ -17,6 +17,7 @@
 ## construct it has just laid out on one line (`hint`): a comment inside it makes one line impossible,
 ## and a comment trailing it suppresses its re-wrapping.
 (push_str, push_byte, push_int) := rt
+WordKind := lexrt::WordKind
 
 ## The word table of the region being formatted. Entry `e` has six words: the start and end of code
 ## token `e`, whether the render leaves token `e` out by rule, the render offset of token `e` plus one
@@ -35,8 +36,6 @@ tab_get := fn(e : usize, f : usize) -> usize { rt::wtab_get(rt::WTab(TAB), rt::w
 tab_set := fn(e : usize, f : usize, x : usize) { rt::wtab_set(rt::WTab(TAB), rt::wtab_at(e, 6, f), x) }
 
 byte_at := fn(p : ptr(u8), i : usize) -> u8 { bytes(str_at((p + i), 1))[0] }
-
-is_blank := fn(b : u8) -> bool { b == 32 or b == 9 or b == 10 or b == 13 }
 
 ## A byte of a name or number: a letter, a digit, `_`, or a byte of a multi-byte character.
 is_word := fn(b : u8) -> bool {
@@ -69,7 +68,7 @@ line_start := fn(p : ptr(u8), at : usize) -> usize {
 skip_blank := fn(p : ptr(u8), from : usize, end : usize) -> usize {
   mut i := from
   while i < end {
-    if not is_blank(byte_at(p, i)) { return i }
+    if not lexrt::is_space(byte_at(p, i)) { return i }
     i += 1
   }
   end
@@ -164,10 +163,12 @@ is_callee := fn(src : ptr(u8), i : usize) -> bool {
   b := src_byte(src, i)
   if b == 41 or b == 93 { return true }
   if not is_word(b) { return false }
-  t := src_text(src, i)
-  not (t == "return" or t == "if" or t == "while" or t == "match" or t == "in" or t == "is"
-    or t == "and" or t == "or" or t == "not" or t == "unchecked" or t == "comptime"
-    or t == "break" or t == "else" or t == "when" or t == "defer")
+  match lexrt::word_kind(src_text(src, i)) {
+    WordKind::Prefix => { false }
+    WordKind::Contextual => { src_text(src, i) != "is" }
+    WordKind::Keyword => { true }
+    WordKind::Plain => { true }
+  }
 }
 
 ## The walk over the source tokens and the render: the next source token, the render offset reached,
@@ -342,7 +343,7 @@ pub begin := fn(src : ptr(u8), lo : usize, hi : usize, out0 : usize) -> usize {
 trim_end := fn(p : ptr(u8), s : usize, end : usize) -> usize {
   mut e := end
   while e > s {
-    if not is_blank(byte_at(p, e - 1)) { return e }
+    if not lexrt::is_space(byte_at(p, e - 1)) { return e }
     e -= 1
   }
   e
