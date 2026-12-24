@@ -274,7 +274,11 @@
 # and `src/cli.al` passes `usize` counters to `in out usize`. Measured on omen with this change's own
 # compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on #2237: src 508
 # -> 469, corpus 2038 -> 2028; lib and refused do not move.
-src=469
+#
+# #2239 (epic #1992): the IR builder builds the address of a WORD-tier struct parameter. Measured on
+# omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd
+# 96), stacked on #2238: src 469 -> 447, corpus 2028 -> 2019; lib and refused do not move.
+src=447
 lib=941
-corpus=2028
+corpus=2019
 refused=321

@@ -8458,7 +8458,22 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         ## (Functions §4.1, #1632): refused.
         BdArrRef(qv, qn, qes, qel) => {}
         BdVal(v, vts, vtn) => {}
-        BdRef(rv, rsd, rts, rtn) => {}
+        ## #2239: `ptr(p)` of an `out` / `in out` struct parameter — the caller's place (Functions §2.1),
+        ## whose address the parameter arrived as. An `in` one whose address is taken is a local
+        ## (`ib_agg_param`), so it is `BdAgg` above.
+        BdRef(rv, rsd, rts, rtn) => {
+          rso : Option(IbSt) = ib_struct_bound(bp, a, rsd, rts, rtn)
+          match rso {
+            Some(rst) => {
+              if ib_struct_word(bp, a, rst) {
+                rk := ib_ty(bp, e)?
+                if not kty_is_ptr(rk.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+                return Option(VRegId).Some(rv)
+              }
+            }
+            None => {}
+          }
+        }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
         BdNone => {}
@@ -9843,8 +9858,8 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
             ## §3.7) — the convention every legacy emitter already uses for a struct argument (measured:
             ## x86_64 `leaq`, aarch64/riscv64 the object's address in the argument register, wasm its
             ## linear-memory address), so a legacy caller and an IR-built callee agree. Only the WORD tier
-            ## (the layout every legacy reader shares, Q4), an immutable parameter, and one whose address
-            ## is not taken (the value is the caller's memory, read through the pointer).
+            ## (the layout every legacy reader shares, Q4). One whose address is taken is copied into a
+            ## local first (#2239, `ib_agg_param`).
             ## Slice 4b: an enum parameter likewise — every legacy emitter passes an enum by the address of
             ## its {tag, payload…} words (measured), the layout `ib_enum_named` builds.
             ## #1026: an `out` / `in out` aggregate parameter denotes the CALLER's place by reference
@@ -10397,7 +10412,10 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
   match sto {
     Some(st) => {
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
-      if ib_is_taken(bp, pm.ns, pm.nl) { return Option(Construct).Some(Construct.CSigParamTaken) }
+      taken := ib_is_taken(bp, pm.ns, pm.nl)
+      ## `ptr(p)` of an enum or BYTE-tier parameter is not built, nor of an enum or BYTE-tier local
+      ## (`ib_bx_addr_of`).
+      if taken and (ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st)) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
         if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
           ib_byte_param(bp, a, pm, st)
@@ -10407,6 +10425,17 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
         match wo { Some(wc) => { return wo }; None => {} }
       }
       rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
+      ## #2239: an `in` parameter whose address is taken is a value of the callee's own (Functions §4.1),
+      ## so it is copied into a local object, whose address `ptr(p)` is: a legacy caller may pass its
+      ## own local's address (#1637), which the callee must not hand on. An `out` / `in out` one denotes
+      ## the caller's place (§2.1), so `ptr(p)` is the address that arrived (`ib_bx_addr_of`).
+      if taken and not ast::param_by_place(pm) {
+        fr := ib_new_obj(bp, a, st)
+        orv := o_vreg(rv)
+        ib_copy_into(bp, a, fr, orv, st.size)
+        ib_bind_agg(bp, a, pm.ns, pm.nl, fr, st)
+        return Option(Construct).None
+      }
       ib_bind_ref(bp, a, pm.ns, pm.nl, rv, st)
     }
     None => { return Option(Construct).Some(Construct.CSigParamUnresolved) }
