@@ -5699,10 +5699,10 @@ EOF
   else
     echo "FAIL native_test_runner(report): missing failing description, rc=$report_rc, output=$report"; fail=1
   fi
-  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure"*) false ;; *) true ;; esac; then
-    echo "ok   native_test_runner(fail-fast): default stops launching after first failure"
+  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure: ok"*) true ;; *) false ;; esac; then
+    echo "ok   native_test_runner(isolation): a failing test does not prevent a later one (#1145)"
   else
-    echo "FAIL native_test_runner(fail-fast): default reported a later test, rc=$report_rc, output=$report"; fail=1
+    echo "FAIL native_test_runner(isolation): the later test is not reported, rc=$report_rc, output=$report"; fail=1
   fi
   report_file="$T/native_test_runner.keep_going.out"
   _e2e_exec_capture_combined "$report_file" "$CC" test -k "$p"; report_rc=$?
