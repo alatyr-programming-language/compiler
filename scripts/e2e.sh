@@ -7346,6 +7346,101 @@ EOF
   run_x86_trap ir_range_slice_crossed 132
 }
 
+ir_enum_view_payload_held_test() {
+  local d="$T/ir_enum_view_payload_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_enum_view_payload_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_enum_view_payload.al" <<'EOF'
+## #2358 (Types §6.2, §7): an enum whose payload is a view other than `str`, `Option(Slice(u8))` and
+## `Result(Slice(u64), E)`. The payload is the view's `{ptr, len}` pair. The shared IR refused every function
+## that takes, returns, builds or matches such an enum. 42 when each check holds, with every function on the
+## IR and with a reader left on the legacy emitter.
+E := enum { Bad, Code(u64) }
+tail := fn(v : Slice(u8), n : usize) -> Option(Slice(u8)) {
+  if n > v.len { return Option(Slice(u8)).None }
+  Option(Slice(u8)).Some(v[n..v.len])
+}
+words := fn(v : Slice(u64), n : usize) -> Result(Slice(u64), E) {
+  if n > v.len { return Result(Slice(u64), E).Err(E.Code(u64(n))) }
+  w := v[0..n]
+  Result(Slice(u64), E).Ok(w)
+}
+sum := fn(o : Option(Slice(u8))) -> u64 {
+  match o {
+    Some(s) => {
+      mut t : u64 = 0
+      mut i : usize = 0
+      while i < s.len {
+        t = t + u64(s[i])
+        i = i + 1
+      }
+      t * 10 + u64(s.len)
+    }
+    None => { 7 }
+  }
+}
+wsum := fn(r : Result(Slice(u64), E)) -> u64 {
+  match r {
+    Ok(s) => { s[0] * 10 + s[s.len - 1] + u64(s.len) }
+    Err(e) => { match e { Bad => { 1 }; Code(c) => { 100 + c } } }
+  }
+}
+main := fn() -> u64 {
+  b : [u8; 4] = [1, 2, 3, 4]
+  w : [u64; 3] = [5, 6, 7]
+  if sum(tail(b[0..4], 1)) != 93 { return 1 }
+  if sum(tail(b[0..4], 5)) != 7 { return 2 }
+  o := tail(b[0..4], 3)
+  if sum(o) != 41 { return 3 }
+  if wsum(words(w[0..3], 2)) != 58 { return 4 }
+  if wsum(words(w[0..3], 9)) != 109 { return 5 }
+  r := words(w[0..3], 3)
+  if wsum(r) != 60 { return 6 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_enum_view_payload 42
+  check_ir_took ir_enum_view_payload words wsum main
+  ir_cross ir_enum_view_payload 42 wsum
+  ir_cross ir_enum_view_payload 42 tail
+  ir_cross ir_enum_view_payload 42 sum
+}
+
+## An instance that takes such an enum, by value or as its type argument, is emitted by the legacy path, so the
+## call must keep its caller there too: the two sides read the payload at different strides.
+ir_view_payload_inst_held_test() {
+  local d="$T/ir_view_payload_inst_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_payload_inst_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_payload_inst.al" <<'EOF'
+pick := fn(T : type, v : T, o : Option(Slice(u8))) -> u64 {
+  match o { Some(s) => { return u64(s[2]) + u64(v) }
+    None => { return 1 } }
+}
+own := fn(T : type, v : T, k : u64) -> u64 {
+  match v { Some(s) => { return u64(s[1]) + k }
+    None => { return 1 } }
+}
+by_type := fn() -> u64 {
+  a : [u8; 6] = [1, 2, 3, 4, 5, 6]
+  own(Option(Slice(u8)), Option(Slice(u8)).Some(a[0..6]), 20)
+}
+main := fn() -> u64 {
+  a : [u8; 6] = [1, 2, 3, 4, 5, 6]
+  pick(u64, 17, Option(Slice(u8)).Some(a[0..6])) + by_type()
+}
+EOF
+  local E2E_TEST="$d" sel
+  run ir_view_payload_inst 42
+  sel=" $("$CC" x86-ir "$d/ir_view_payload_inst.al" 2>/dev/null | ir_selected ir_view_payload_inst)"
+  case "$sel" in
+    *" main "*|*" by_type "*) echo "FAIL ir_view_payload_inst: an IR-built caller of a legacy instance that takes a narrow view:$sel"; fail=1 ;;
+    *) echo "ok   ir_view_payload_inst: callers of a legacy instance that takes a narrow view stay legacy" ;;
+  esac
+}
+
 issue2315_expect_struct_held_test() {
   local d="$T/issue2315_expect_struct_held_test"
   rm -rf "$d"
@@ -11559,6 +11654,10 @@ ir_view_of_str_oob_held_test
 ## legacy x86_64 emitter checks neither.
 ir_range_slice_above_held_test
 ir_range_slice_crossed_held_test
+## #2358: an enum whose payload is a view, then with a reader or the narrow side left on the legacy emitter.
+## `words` cannot cross so: legacy itself builds `Result(Slice(u64), E).Ok(w)` wrong.
+ir_enum_view_payload_held_test
+ir_view_payload_inst_held_test
 ## #2315: `expect`, `unwrap` and `unwrap_or` at a struct result; an `Err` still ends the program.
 issue2315_expect_struct_held_test
 run issue2315_expect_panic 1

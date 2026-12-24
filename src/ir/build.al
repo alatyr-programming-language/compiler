@@ -2284,6 +2284,9 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
             av := deref(arg_p(gq))
             if k != i1 and k != i2 and k != i3 {
               if pm.pmode != 0 and not ast::param_by_place(pm) or ast::param_is_array(pm) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
+              ## #2358: an instance that takes an enum holding a narrow view, by value or behind a pointer, is
+              ## emitted by the legacy path, so no such view goes to one (`ir::sig_has_narrow_view`).
+              if enum_holds_narrow_view(decls, src, pm.ts, pm.tl, 0) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
               wko : Option(IbKS) = ib_gen_ks(bp, d, g, pm.ts, pm.tl)
               match wko {
                 Some(want) => {
@@ -5022,9 +5025,9 @@ ib_enum_named_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena
                 Some(ag) => {
                   ## #1723: a folded `Option(ptr(T))` taken as an aggregate component is still one the
                   ## twins' legacy emitters lay out differently (`ir::fn_folded_comp`).
-                  ## #2288: so is a `str` one, and any aggregate component of a NON-generic enum: their
+                  ## #2288: so is a view one, and any aggregate component of a NON-generic enum: their
                   ## images are measured against x86_64's legacy emitter only.
-                  if lower_layout::is_niche_folded(src, ag.s, ag.n) or ib_spells_str(src, ag.s, ag.n) or not d.is_generic { fc = true }
+                  if lower_layout::is_niche_folded(src, ag.s, ag.n) or ib_view_pay(decls, src, a, ag.s, ag.n) or not d.is_generic { fc = true }
                   vw = vw + ag.size / 8
                 }
                 None => {
@@ -5204,9 +5207,9 @@ ib_variant_comp_span_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt
 ## sizes the instance's payload with. A NON-generic enum's payload is sized by `enum_max_arity_of_decl`,
 ## which may size a component differently (a qualified type name, an array); such an enum is refused by
 ## `ib_enum_named_in`, whose words must equal the layout's, and by the containment test below (#2288).
-## A `str` component is its two-word `{ptr, len}` pair (Types §7); it is no sub-object with fields, so
-## `ib_variant_str` answers for it, never `ib_variant_sub`. A component of a several-component variant
-## (the layout gives each one word), any other view, and a type the layout does not resolve to a struct
+## A `str` component is its two-word `{ptr, len}` pair (Types §7), and so is any other view the builder
+## lays out (#2358); it is no sub-object with fields, so `ib_variant_view` answers for it, never `ib_variant_sub`. A component of a several-component variant
+## (the layout gives each one word), a view of any other element, and a type the layout does not resolve to a struct
 ## or an enum are not this shape.
 
 ## An aggregate component's place in the payload and its type span (flat, for the seed, #912).
@@ -5220,7 +5223,10 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
   match spo {
     Some(sp) => {
       full : IbSpan = ib_type_span_full(src, sp.s, sp.n)
-      if ib_spells_str(src, full.s, full.n) {
+      if ib_view_pay(decls, src, a, full.s, full.n) {
+        ## A signature shows a narrow view only as a type argument (`ir::enum_holds_narrow_view`), so an enum
+        ## that spells one in its own declaration stays refused: it would cross to legacy code unseen.
+        if view_is_narrow(src, full.s, full.n) and not enum_holds_narrow_view(decls, src, st.s, st.n, 0) { return Option(IbCompAgg).None }
         sel := lower_layout::enum_layout(decls, src, st.s, st.n, a)
         if sel.is_union or sel.payload_offset + 16 > sel.size { return Option(IbCompAgg).None }
         return Option(IbCompAgg).Some(IbCompAgg(off = sel.payload_offset, s = full.s, n = full.n, size = 16))
@@ -5244,16 +5250,21 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
   }
   Option(IbCompAgg).None
 }
-## #2288: the byte offset of component `i` of variant `vq` of enum `st` when it is a `str`: the
-## `{ptr, len}` pair of Types §7, held in the payload's two words.
-ib_variant_str := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut FieldDecl), i : usize) -> Option(u64) {
+## #2288, #2358: whether the payload type `[s, s+n)` is a view the builder lays out: the `{ptr, len}` pair
+## of Types §7, held in the payload's two words.
+ib_view_pay := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
+  eo : Option(IbVEl) = ib_view_type_elem(decls, src, a, s, n)
+  match eo { Some(el) => { true }; None => { false } }
+}
+## Component `i` of variant `vq` of enum `st` when it is such a view: the place of its pair.
+ib_variant_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut FieldDecl), i : usize) -> Option(IbCompAgg) {
   bv : IbB = deref(bp)
   ago : Option(IbCompAgg) = ib_variant_agg_in(bv.decls, bv.src, a, st, vq, i)
   match ago {
-    Some(ag) => { if ib_spells_str(bv.src, ag.s, ag.n) { return Option(u64).Some(u64(ag.off)) } }
+    Some(ag) => { if ib_view_pay(bv.decls, bv.src, a, ag.s, ag.n) { return ago } }
     None => {}
   }
-  Option(u64).None
+  Option(IbCompAgg).None
 }
 ## #2001: the byte offset of field `[fs, fs+fl)` of struct `st` when it is a `str`, its `{ptr, len}` pair
 ## (Types §7) at the place the layout gives it. Asking emits nothing.
@@ -5292,9 +5303,18 @@ ib_local_str_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr),
   }
   Option(IbStrF).None
 }
-## The `str` value `e` stored as the payload pair at byte `off` of object `fr` (`ib_variant_str`).
+## The `str` value `e` stored as the pair at byte `off` of object `fr` (`ib_str_field`).
 ib_str_comp_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fr : FrameId, off : usize) -> bool {
-  wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(ib_str_el()))
+  ib_view_pair_into(bp, a, e, Option(IbVEl).Some(ib_str_el()), fr, off)
+}
+## The view value `e` stored as the payload pair `vw` (`ib_variant_view`) of an enum at byte `boff` of object `fr`.
+ib_view_comp_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), vw : IbCompAgg, fr : FrameId, boff : usize) -> bool {
+  eo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, vw.s, vw.n)
+  ib_view_pair_into(bp, a, e, eo, fr, boff + vw.off)
+}
+## The view value `e`, of elements `eo`, stored as a `{ptr, len}` pair at byte `off` of object `fr`.
+ib_view_pair_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), eo : Option(IbVEl), fr : FrameId, off : usize) -> bool {
+  wo : Option(IbVObj) = ib_view_value(bp, a, e, eo)
   match wo {
     Some(w) => {
       dst := ib_frame_at(bp, a, fr, off)
@@ -5381,6 +5401,7 @@ ib_variant_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : pt
   ago : Option(IbCompAgg) = ib_variant_agg_in(bv.decls, bv.src, a, st, vq, i)
   match ago {
     Some(ag) => {
+      if ib_view_pay(bv.decls, bv.src, a, ag.s, ag.n) { return Option(IbSub).None }
       so : Option(IbSt) = ib_agg_named(bp, a, ag.s, ag.n)
       match so {
         Some(sub) => {
@@ -5578,7 +5599,7 @@ ib_enum_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s
               None => {
                 ## #1723: a folded `Option(ptr(T))` component is built in its one-word slot like any `Option`
                 ## value (`ib_agg_into`): its literal in place, any other value copied in.
-                ## #2288: or a `str`, its `{ptr, len}` pair.
+                ## #2288: or a view, its `{ptr, len}` pair.
                 fo : Option(IbSt) = ib_variant_comp_folded(bp, a, st, vq, i)
                 match fo {
                   Some(fst) => {
@@ -5586,9 +5607,9 @@ ib_enum_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s
                     if not ib_agg_into(bp, a, ga.e, fst, fr, boff + usize(cf.off)) { return false }
                   }
                   None => {
-                    po : Option(u64) = ib_variant_str(bp, a, st, vq, i)
+                    po : Option(IbCompAgg) = ib_variant_view(bp, a, st, vq, i)
                     match po {
-                      Some(x) => { if not ib_str_comp_into(bp, a, ga.e, fr, boff + usize(x)) { return false } }
+                      Some(x) => { if not ib_view_comp_into(bp, a, ga.e, x, fr, boff) { return false } }
                       None => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
                     }
                   }
@@ -5769,14 +5790,15 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
                         ib_bind_agg(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), cfr2, fst)
                       }
                       None => {
-                        ## #2288: a `str` component is bound as a `str` local over its own copy of the pair.
-                        po : Option(u64) = ib_variant_str(bp, a, st, vq, i)
+                        ## #2288, #2358: a view component is bound as a view local over its own copy of the pair.
+                        po : Option(IbCompAgg) = ib_variant_view(bp, a, st, vq, i)
                         match po {
                           Some(x) => {
                             vfr := ib_new_obj(bp, a, ib_view_st())
-                            vpay := ib_frame_at(bp, a, fr, usize(x))
+                            vpay := ib_frame_at(bp, a, fr, x.off)
                             ib_copy_into(bp, a, vfr, vpay, 16)
-                            ib_bind_str(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), vfr)
+                            veo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, x.s, x.n)
+                            match veo { Some(vel) => { ib_bind_view_el(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), vfr, vel) }; None => { return false } }
                           }
                           None => { return false }
                         }
@@ -8203,9 +8225,13 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
       match xo { Some(x) => { true }; None => { false } }
     }
     Expr::Index(xb, xi) => { ib_view_has_pairs(bp, a, xb) }
+    Expr::Bitcast(inner, ts, tl) => {
+      bo : Option(IbVEl) = ib_view_bytes_el(bp, a, ts, tl)
+      match bo { Some(l) => { ib_is_view_expr(bp, a, inner) }; None => { false } }
+    }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Try
-      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef
       | Expr::Loop => { false }
   }
 }
@@ -8361,9 +8387,10 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_plain(bp, a, Op.OpEnd)
     }
     Expr::Index(xb, xi) => { if ib_view_has_pairs(bp, a, xb) { got = ib_view_str_elem(bp, a, e, xb, xi) } }
+    Expr::Bitcast(inner, ts, tl) => { got = ib_view_bitcast(bp, a, inner, ts, tl) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Try
-      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef
       | Expr::Loop => {}
   }
   if ib_b_failed(bp) { return Option(IbVObj).None }
@@ -8379,6 +8406,30 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
   }
   ib_refuse_expr(bp, e, NyWhy.NwOutside)
   Option(IbVObj).None
+}
+## `bitcast([ts, ts+tl), inner)` between a `str` and a view of bytes (Memory §4.5): the two hold one
+## `{ptr, len}` pair over the same bytes (Types §7), so the value is the operand's pair at the other
+## element layout. `None` for any other target or operand.
+ib_view_bitcast := fn(bp : ptr(mut IbB), in out a : rt::Arena, inner : ptr(Expr), ts : usize, tl : usize) -> Option(IbVObj) {
+  eo : Option(IbVEl) = ib_view_bytes_el(bp, a, ts, tl)
+  match eo {
+    Some(el) => {
+      if ib_is_view_expr(bp, a, inner) {
+        wo : Option(IbVObj) = ib_view_value(bp, a, inner, Option(IbVEl).None)
+        match wo { Some(w) => { if ib_vel_bytes(ib_vobj_el(w)) { return Option(IbVObj).Some(ib_vobj(w.fr, w.fresh, el)) } }; None => {} }
+      }
+    }
+    None => {}
+  }
+  Option(IbVObj).None
+}
+## Is the element an unsigned byte, a `str`'s or a `[u8]`'s?
+ib_vel_bytes := fn(x : IbVEl) -> bool { x.stride == 1 and kty_eq(x.ty, Kty.KI8) and sgn_eq(x.sg, Sgn.SgU) }
+## The element layout of the view type spelled `[ts, ts+tl)` when it is a `str` or a view of `u8`.
+ib_view_bytes_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl : usize) -> Option(IbVEl) {
+  eo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, ts, tl)
+  match eo { Some(el) => { if ib_vel_bytes(el) { return eo } }; None => {} }
+  Option(IbVEl).None
 }
 ## Does `b` name a view whose elements are pairs (a view of `str`)? Asking emits nothing.
 ib_view_has_pairs := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> bool {
@@ -11782,7 +11833,8 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
 }
 ## Slice 10: whether the written type argument `[s, s+n)` applies a generic struct or enum to types that
 ## mean the same in every module (`Handle(u8)`): the base and every argument are the only type of their
-## name, or a built-in scalar, or such an application again. A niche-folded one stays out, as in slice 4.
+## name, or a built-in scalar, or such an application again. A niche-folded one stays out, as in slice 4,
+## and so does an enum that holds a narrow view (#2358): its instances are emitted by the legacy path.
 ib_targ_app := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   bn := lower_layout::base_type_name(src, s, n)
   if bn.n == 0 or bn.n >= n or not ib_type_name_unique(decls, src, bn.s, bn.n) { return false }
@@ -11790,7 +11842,7 @@ ib_targ_app := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
   if di < 0 { di = lower_layout::struct_decl_of(decls, src, bn.s, bn.n) }
   if di < 0 { return false }
   d : Decl = deref(ib_decl_ptr(decls, usize(di)))
-  if not d.is_generic or lower_layout::is_niche_folded(src, s, n) { return false }
+  if not d.is_generic or lower_layout::is_niche_folded(src, s, n) or enum_holds_narrow_view(decls, src, s, n, 0) { return false }
   mut k : usize = 0
   loop {
     x := lower_layout::typearg_at(src, bn.s, bn.n, k)
@@ -11854,7 +11906,7 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
   if lower_layout::is_niche_folded(src, w.s, w.n) { return Option(IbSpan).None }
   ## `Slice(T)` at a narrow element: the instance is emitted by the legacy path, which steps its view by
   ## the word, and this side by the element (`view_is_narrow`).
-  if view_is_narrow(src, w.s, w.n) { return Option(IbSpan).None }
+  if view_is_narrow(src, w.s, w.n) or enum_holds_narrow_view(decls, src, w.s, w.n, 0) { return Option(IbSpan).None }
   if not lower_layout::type_span_resolves_alike(decls, src, w.s, w.n, ms, ml, 4) { return Option(IbSpan).None }
   Option(IbSpan).Some(w)
 }

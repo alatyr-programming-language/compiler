@@ -2460,6 +2460,30 @@ view_is_narrow := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
   el := lower_layout::view_elem_span(src, tw.s, tw.n)
   el.n != 0 and lower_layout::scalar_byte_size(src, el.s, el.n) != 8
 }
+## Whether `[ts, ts+tl)` is an instance of a generic enum that holds a narrow-element view by one of its type
+## arguments (`Option(Slice(u8))`, `Result(Option(Slice(u8)), E)`), or a pointer to one (#2358): the view in
+## the payload is read at an element stride like any other, so the rule below covers it.
+enum_holds_narrow_view := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, depth : usize) -> bool {
+  if tl == 0 or depth > 8 { return false }
+  tw := lower_layout::sig_type_span(src, ts, tl)
+  mut s := tw.s
+  mut n := tw.n
+  if n > 4 and str_at((src + s), 4) == "mut " { s = s + 4; n = n - 4 }
+  bn := lower_layout::base_type_name(src, s, n)
+  if bn.n == 3 and str_at((src + bn.s), 3) == "ptr" {
+    pt := lower_layout::typearg_at(src, bn.s, bn.n, 0)
+    return enum_holds_narrow_view(decls, src, pt.s, pt.n, depth + 1)
+  }
+  if lower_layout::enum_decl_of(decls, src, bn.s, bn.n) < 0 { return false }
+  mut k : usize = 0
+  loop {
+    ta := lower_layout::typearg_at(src, bn.s, bn.n, k)
+    if ta.n == 0 { return false }
+    if view_is_narrow(src, ta.s, ta.n) or enum_holds_narrow_view(decls, src, ta.s, ta.n, depth + 1) { return true }
+    k = k + 1
+  }
+  false
+}
 ## Whether `d`'s signature carries a narrow-element view (`view_is_narrow`) as a parameter or the result:
 ## a call across it would hand one side's element stride to the other. The aarch64, riscv64 and wasm
 ## selectors leave such a function, and a call to one, to the legacy emitter (#1622). x86_64 asks too:
@@ -2468,14 +2492,14 @@ view_is_narrow := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
 ## measured on #1651), so no such view crosses between an IR-built and a legacy-emitted function. The
 ## function keeps its legacy emission under its own label, and an IR-built copy of it, under a label only
 ## IR-built callers name, is emitted when the whole IR-built side closes (`lower::isel`'s `x86_isel_plan`).
-pub sig_has_narrow_view := fn(src : ptr(u8), d : Decl) -> bool {
-  if view_is_narrow(src, d.ret_ts, d.ret_tl) { return true }
+pub sig_has_narrow_view := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if view_is_narrow(src, d.ret_ts, d.ret_tl) or enum_holds_narrow_view(decls, src, d.ret_ts, d.ret_tl, 0) { return true }
   mut pp := d.params_head
   loop {
     match pp {
       Some(pq) => {
         pm := deref(ast::param_p(pq))
-        if view_is_narrow(src, pm.ts, pm.tl) { return true }
+        if view_is_narrow(src, pm.ts, pm.tl) or enum_holds_narrow_view(decls, src, pm.ts, pm.tl, 0) { return true }
         pp = pm.next
       }
       None => { break }
@@ -2553,7 +2577,7 @@ pub sig_pins_legacy := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool
 }
 ## `sig_pins_legacy`'s answer, with `d`'s own module published as the naming module.
 sig_pins_legacy_here := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  if sig_has_narrow_view(src, d) or type_is_str(src, d.ret_ts, d.ret_tl) { return true }
+  if sig_has_narrow_view(decls, src, d) or type_is_str(src, d.ret_ts, d.ret_tl) { return true }
   if span_is_folded_option(src, d.ret_ts, d.ret_tl) or span_is_enum_inst_agg(decls, src, d.ret_ts, d.ret_tl) { return true }
   mut pp := d.params_head
   loop {
