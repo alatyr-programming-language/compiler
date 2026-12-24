@@ -1238,39 +1238,8 @@ qual_head_pick := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize
 ## gives the name `[ns, nl)`, or 0/0 when the list does not contain it. The scan mirrors
 ## `vis_check_projection`'s, which reads the same span for the §3 check.
 projection_head_for := fn(src : ptr(u8), rs : usize, rl : usize, ns : usize, nl : usize) -> CSpan {
-  z := CSpan(s = 0, n = 0)
-  if rl < 4 { return z }
-  if str_at((src + rs), 1) != "(" { return z }
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return z }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return z }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return z }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return z }
-  mut q := rs + 1
-  mut hit := false
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and lower_layout::ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      if lower_ctx::streq(src, q, r - q, ns, nl) { hit = true }
-      q = r
-    }
-  }
-  if hit == false { return z }
-  CSpan(s = hs, n = hl)
+  h := ast::proj_head_of(src, rs, rl, ns, nl)
+  CSpan(s = h.s, n = h.n)
 }
 
 ## Is a BARE call to `[cs, cl)` from module `[ms, ml)` AMBIGUOUS — two or more same-named function
@@ -2461,39 +2430,21 @@ vis_check_reexport := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : u
 ## the same source-metadata recovery `decl_is_pub` and `local_is_mut` do. `cs/cl` is the projecting
 ## module; `is_pub` says whether the projection itself is a re-export (§4.3).
 vis_check_projection := fn(decls : ptr(rt::Vec), src : ptr(u8), rs : usize, rl : usize, cs : usize, cl : usize, is_pub : bool) {
-  if rl < 4 { return }
-  if str_at((src + rs), 1) != "(" { return }
-  ## locate the `)` that closes the name list, then the RHS path after `:=`
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return }
-  ## walk the comma-separated name list between `(` and `)`
-  mut q := rs + 1
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and lower_layout::ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 1, 4, "function")
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 2, 3, "type")
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 0, 0, "declaration")
-      if is_pub { vis_check_reexport(decls, src, hs, hl, q, r - q) }
-      q = r
+  pl : Option(ast::ProjList) = ast::proj_list(src, rs, rl)
+  match pl {
+    Some(l) => {
+      hs := l.hs
+      hl := l.he - l.hs
+      mut m := ast::proj_name_next(src, l.le, l.ls)
+      while m.n != 0 {
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 1, 4, "function")
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 2, 3, "type")
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 0, 0, "declaration")
+        if is_pub { vis_check_reexport(decls, src, hs, hl, m.s, m.n) }
+        m = ast::proj_name_next(src, l.le, m.s + m.n)
+      }
     }
+    None => {}
   }
 }
 
@@ -18428,7 +18379,10 @@ self_param_base := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, a : rt::Are
       Some(pq) => {
         pm := deref(param_p(pq))
         if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
-        else { return base_type_name(src, pm.ts, pm.tl) }
+        else {
+          b := base_type_name(src, pm.ts, pm.tl)
+          return CSpan(s = b.s, n = b.n)
+        }
       }
       None => { break }
     }
@@ -30573,21 +30527,6 @@ pub PCtx := struct {
 ## type span `T` (a word-sized element → stride 1, eek 0; a struct/enum element → its stride).
 ## A scalar/pointer/enum param binds an ordinary one-word scalar slot (`bind_slot`). The pointer
 ## itself is one word spilled from the argument register like any scalar (no new ABI work).
-## The BASE type-name span of a type annotation — strips a generic type-argument application
-## `Name(args)` → `Name` (returns the head ident up to the first `(`). A generic-struct/enum param
-## `q : Box(T)` (or its instance-substituted `Box(u64)`) must resolve its DECL + fields by the bare
-## `Box` (`struct_decl_of`/`field_word_offset` streq the WHOLE span, so `Box(T)` matched no decl →
-## the field offset came back -1 → a malformed `--8(%rax)`). A paren-free name (`Quad`, `str`, `ptr`)
-## is returned unchanged, so non-generic params are byte-identical.
-base_type_name := fn(src : ptr(u8), ts : usize, tl : usize) -> CSpan {
-  mut i : usize = 0
-  while i < tl {
-    if str_at((src + ts + i), 1) == "(" { return CSpan(s = ts, n = i) }
-    i += 1
-  }
-  CSpan(s = ts, n = tl)
-}
-
 ## Bind parameter `pm` and mark every slot entry it created as a parameter (`SlotEntry.is_param`,
 ## #1182): the one place a parameter's slot is made is the one place that knows it is a parameter.
 bind_param := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), gps : usize, gpl : usize, its : usize, itl : usize, gps2 : usize, gpl2 : usize, its2 : usize, itl2 : usize, gps3 : usize, gpl3 : usize, its3 : usize, itl3 : usize) {
@@ -32513,7 +32452,10 @@ param_type_of := fn(ns : usize, nl : usize, penv : Option(ptr(mut Param)), src :
     match pc {
       Some(pcq) => {
         pm := deref(param_p(pcq))
-        if lower_ctx::streq(src, pm.ns, pm.nl, ns, nl) { return base_type_name(src, pm.ts, pm.tl) }
+        if lower_ctx::streq(src, pm.ns, pm.nl, ns, nl) {
+          b := base_type_name(src, pm.ts, pm.tl)
+          return CSpan(s = b.s, n = b.n)
+        }
         pc = pm.next
       }
       None => { break }

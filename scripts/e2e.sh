@@ -8036,6 +8036,20 @@ check_build_located reject_issue1663_ptr_mut_in_array_elem 8 "check: immutable b
 check_build_located reject_issue1663_ptr_mut_immutable_global 8 "check: immutable binding"
 check_build_located reject_dyn_over_ptr_mut_immutable 10 "check: immutable binding"
 run_x86 accept_issue1663_ptr_mut_mutable 70
+## #1700 (Functions §2.3): an `out` / `in out` argument is a place of the matching type; widening yields a
+## value. The parent accepted all five; the narrower local and element trapped, the field place crashed.
+check_build_located reject_issue1700_in_out_narrower_place 9 "type mismatch"
+check_build_located reject_issue1700_out_narrower_place 8 "type mismatch"
+check_build_located reject_issue1700_in_out_signedness 7 "type mismatch"
+check_build_located reject_issue1700_in_out_field_place 8 "type mismatch"
+check_build_located reject_issue1700_in_out_element_place 7 "type mismatch"
+run issue1700_matching_place_and_widening 42
+run_a64 issue1700_matching_place_and_widening 42
+run_rv64 issue1700_matching_place_and_widening 42
+run_wat issue1700_matching_place_and_widening 42
+run issue1700_global_place_after_block 42
+run_a64 issue1700_global_place_after_block 42
+run_rv64 issue1700_global_place_after_block 42
 ## Issue #429 (Types §7 / Stdlib appendix §3.6 / Memory §3.3) — `str` IS the slice `[u8]`, so an
 ## element store into a `str` place is refused whatever the BINDING says: the AND rule reads a
 ## dereference step's permission off the POINTEE, and the writable slice spelling is `[mut T]`.

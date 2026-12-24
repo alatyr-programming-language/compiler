@@ -823,12 +823,12 @@ pub qualified_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize
 }
 
 ## PERF: a direct-mapped name-text → decl-index CACHE for the struct/enum decl lookups (the profile's
-## hottest scans — O(n_decls) per call, called O(n_fields·n_accesses) times during emit). 512 buckets,
+## hottest scans — O(n_decls) per call, called O(n_fields·n_accesses) times during emit). 1024 buckets,
 ## keyed by the NAME TEXT (a cheap length+first+last-byte hash; a full streq confirms on hit, so a
 ## collision just rescans). `src` and the naming module remain in each entry; a declaration-vector
 ## backing address/count switch invalidates both tables before lookup, so a fresh compile or a pruned
 ## vector cannot read a stale index. Byte-neutral
-## (returns the same index the linear scan would). Uses mut-global ARRAYS (`[0; 512]` repeat-init —
+## (returns the same index the linear scan would). Uses mut-global ARRAYS (`[0; 1024]` repeat-init —
 ## verified to work; no-init/containers do not). Bucket empty ⇔ stored name-len 0 (a real name has n>0).
 _NCB := 512
 pub _name_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize {
@@ -844,24 +844,34 @@ pub _name_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize {
 ## per call, O(n_fields x n_accesses) calls per emit), and a linear rescan per query would be a real
 ## regression on the ~3.5 s `check`. Within one function the naming module is constant, so the hit
 ## rate is unchanged; only a module SWITCH invalidates the entries of names declared elsewhere.
-mut _sdc_s : [usize; 512] = [0; 512]
-mut _sdc_n : [usize; 512] = [0; 512]
-mut _sdc_src : [usize; 512] = [0; 512]
-mut _sdc_i : [i64; 512] = [0; 512]
-mut _sdc_ms : [usize; 512] = [0; 512]
-mut _sdc_ml : [usize; 512] = [0; 512]
-mut _sdc_ctx : [bool; 512] = [false; 512]
-mut _edc_s : [usize; 512] = [0; 512]
-mut _edc_n : [usize; 512] = [0; 512]
-mut _edc_src : [usize; 512] = [0; 512]
-mut _edc_i : [i64; 512] = [0; 512]
-mut _edc_ms : [usize; 512] = [0; 512]
-mut _edc_ml : [usize; 512] = [0; 512]
-mut _edc_ctx : [bool; 512] = [false; 512]
+## SPLIT BY WHETHER A LOWERING MODULE IS PUBLISHED (#1700): the upper 512 buckets hold the answers given
+## with one (`layout_bucket`). Without one (sema's `check`) `type_decl_ranked` gives a provisional answer
+## for a name several modules declare: it does not follow a projection `(S) := a`. Handed to the lowerer,
+## that answer named another module's `S`.
+mut _sdc_s : [usize; 1024] = [0; 1024]
+mut _sdc_n : [usize; 1024] = [0; 1024]
+mut _sdc_src : [usize; 1024] = [0; 1024]
+mut _sdc_i : [i64; 1024] = [0; 1024]
+mut _sdc_ms : [usize; 1024] = [0; 1024]
+mut _sdc_ml : [usize; 1024] = [0; 1024]
+mut _sdc_ctx : [bool; 1024] = [false; 1024]
+mut _edc_s : [usize; 1024] = [0; 1024]
+mut _edc_n : [usize; 1024] = [0; 1024]
+mut _edc_src : [usize; 1024] = [0; 1024]
+mut _edc_i : [i64; 1024] = [0; 1024]
+mut _edc_ms : [usize; 1024] = [0; 1024]
+mut _edc_ml : [usize; 1024] = [0; 1024]
+mut _edc_ctx : [bool; 1024] = [false; 1024]
+## The bucket of a type name in the two tables above, in the half of the question being asked.
+layout_bucket := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  h := _name_hash(src, s, n)
+  if TRM_SET { return h + 512 }
+  h
+}
 
 ## The two direct-mapped memo tables above answer different kinds, but both answers are indices into
 ## ONE declaration vector. A vector replacement therefore invalidates BOTH tables as one generation;
-## clearing only the stored name lengths is enough to make every old bucket miss. The 512-word clear is
+## clearing only the stored name lengths is enough to make every old bucket miss. The 1024-word clear is
 ## paid once per vector switch, while repeated lookups on the same vector keep their O(1) hit path. This
 ## is deliberately one shared invalidation decision, not a second pair of per-entry vector-key tables.
 mut _layout_cache_d : usize = 0
@@ -870,7 +880,7 @@ layout_cache_use := fn(decls : ptr(rt::Vec), cnt : usize) {
   dkey := unchecked bitcast(usize, deref(decls).data)
   if _layout_cache_d == dkey and _layout_cache_dc == cnt { return }
   mut i : usize = 0
-  while i < 512 {
+  while i < 1024 {
     _sdc_n[i] = 0
     _edc_n[i] = 0
     i += 1
@@ -879,7 +889,7 @@ layout_cache_use := fn(decls : ptr(rt::Vec), cnt : usize) {
   _layout_cache_dc = cnt
 }
 
-## PERF (name→decl INDEX, perf 2026-08-15): the 512-bucket caches above answer a REPEATED lookup O(1),
+## PERF (name→decl INDEX, perf 2026-08-15): the type-lookup caches above answer a REPEATED lookup O(1),
 ## but every distinct name still pays one full O(decls) scan — and `brand_underlying` / `alias_rhs` /
 ## `require_pred` have no cache at all (`brand_underlying` alone was 4.1% of self-build flat time, plus
 ## its share of `decl_get`/`vec_get`). `LNI` is this module's own copy of the lower's `DNI`: a bucketed
@@ -898,7 +908,7 @@ mut LNI_L : usize = 0
 mut LNI_NB : usize = 0
 mut LNI_N : usize = 0
 mut LNI_D : usize = 0
-## FNV-1a of the name text — the STRONG hash the index buckets on (the 512-bucket caches above keep
+## FNV-1a of the name text — the STRONG hash the index buckets on (the type-lookup caches above keep
 ## their own cheap length+first+last-byte hash, which is far too weak to bucket a whole decl table).
 _fnv_name := fn(src : ptr(u8), s : usize, n : usize) -> usize {
   w := str_at((src + s), n)
@@ -1115,39 +1125,8 @@ pub ll_ident_byte := fn(src : ptr(u8), i : usize) -> bool {
 ## gives the name `[ns, nl)`, or 0/0 when the list does not contain it. The type twin of
 ## `lower::projection_head_for`, local here to keep the lower -> lower_layout edge acyclic.
 ll_projection_head_for := fn(src : ptr(u8), rs : usize, rl : usize, ns : usize, nl : usize) -> LSpan {
-  z := LSpan(s = 0, n = 0)
-  if rl < 4 { return z }
-  if str_at((src + rs), 1) != "(" { return z }
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return z }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return z }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return z }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return z }
-  mut q := rs + 1
-  mut hit := false
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      if streq(src, q, r - q, ns, nl) { hit = true }
-      q = r
-    }
-  }
-  if hit == false { return z }
-  LSpan(s = hs, n = hl)
+  h := ast::proj_head_of(src, rs, rl, ns, nl)
+  LSpan(s = h.s, n = h.n)
 }
 
 ## Modules §4.1/§4.1.1 — the declaration a BINDING in the PUBLISHED naming module gives the bare type
@@ -1288,7 +1267,7 @@ same_path_head := fn(src : ptr(u8), as_ : usize, an : usize, bs : usize, bn : us
 ## `type_decl_ranked` (Modules §3), so a SIBLING's same-named struct can no longer win by sorting
 ## last in declaration order.
 pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
-  h := _name_hash(src, s, n)
+  h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: the cache is keyed by the naming module of THIS span, which is what the answer depends on.
@@ -5840,7 +5819,7 @@ pub packed_struct_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
 ## an enum resolver that disagreed with the struct resolver about which module a name means would be
 ## a second, independent lottery (a raw `union` parses to a kind-3 decl too, so this covers it).
 pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
-  h := _name_hash(src, s, n)
+  h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: keyed by the naming module of THIS span, as `struct_decl_of` is.
