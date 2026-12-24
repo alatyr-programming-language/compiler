@@ -51,7 +51,7 @@ stmt_label_span := ast::stmt_label_span
 ## sema classifies an enum's `@repr(T)` tag exactly as the build's `validate_repr` does (same span
 ## extraction, same integer/capacity classification), so `check` and `build` agree byte-for-byte on
 ## which enum is rejected.
-(enum_repr_ty, repr_ty_is_integer, repr_ty_capacity) := lower_layout
+(enum_repr_ty, repr_ty_is_integer, repr_ty_max, enum_disc_exceeds) := lower_layout
 (targ_arr_elem, targ_arr_len) := lower_layout
 (ct_width, ct_signed, ct_fits, ct_min, ct_ult, ct_umulov, ct_smulov, ct_arith_ovf) := lower_layout
 ## #602 — "was this `Num` written with a leading `-`?" is decided ONCE, in `lower_layout`, because
@@ -22595,29 +22595,25 @@ sema_unknown_prefix_attr := fn(decls : ptr(rt::Vec), cnt : usize, src : ptr(u8),
 ## §8 `@repr(T)` LOCATED reject (spec Types §8) — a FAITHFUL sema mirror of `lower::validate_repr`
 ## (driver build path, currently a bare unlocated `panic`; `check` did not run it at all). An enum
 ## carrying `@repr(T)` must have T an INTEGER type (`uN`/`iN`/`usize`/`bitsN`) wide enough to encode
-## every discriminant (0..variant_count-1); otherwise the spec mandates a compile diagnostic. This
+## every discriminant, pinned or counted; otherwise the spec mandates a compile diagnostic. This
 ## classifies the tag via the SAME `lower_layout` primitives `validate_repr` uses — `enum_repr_ty`
-## (span extraction), `repr_ty_is_integer`, `repr_ty_capacity` — and counts variants by walking the SAME
+## (span extraction), `repr_ty_is_integer`, `repr_ty_max`, `enum_disc_exceeds` — over the SAME
 ## `fields_head` list, so sema rejects EXACTLY the enums the build's `validate_repr` panics on (never a
 ## lower-admitted enum). Returns a `CheckErr` LOCATED at the enum's name (kind 0 → "invalid at line N"),
-## or 0 when the enum has no `@repr` or its tag is valid. Neutral for the self-host build: no `@repr` in
-## `src/`+`lib/` → `enum_repr_ty` returns an empty span for every enum → always 0.
+## or 0 when its tag is valid. Neutral for the self-host build: no `@repr` in
+## `src/`+`lib/` → `enum_repr_ty` returns an empty span for every enum, and no pin → always 0.
 sema_repr_reject := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8)) -> usize {
   if d.kind != 3 { return 0 }
   ## Issue #16 / Types §6.2 — "Two variants resolving to the same value are ill-formed." This mirrors
   ## `lower::validate_repr`'s FIRST check, which sema had never mirrored: the `@repr` half below was
-  ## copied, the duplicate-discriminant half three lines above it was not. It must be tested BEFORE the
-  ## `rsp.n == 0` exit, because a duplicate pin is possible on an enum carrying no `@repr` at all —
+  ## copied, the duplicate-discriminant half three lines above it was not. It is tested on every
+  ## enum, because a duplicate pin is possible on an enum carrying no `@repr` at all —
   ## which is exactly the shape `test/enum_disc_dup.al` has.
-  if enum_dup_disc(src, d.fields_head) >= 0 { return enum_dup_disc_err(d.name_start) }
+  if enum_dup_disc(src, d.fields_head) { return enum_dup_disc_err(d.name_start) }
   rsp := enum_repr_ty(decls, src, d.name_start, d.name_len)
-  if rsp.n == 0 { return 0 }
-  if repr_ty_is_integer(src, rsp.s, rsp.n) == false { return located_err(d.name_start) }
-  mut f := d.fields_head
-  mut vc : usize = 0
-  loop { match f { Some(fq) => { fd := deref(fld_p(fq)); vc = vc + 1; f = fd.next }; None => { break } } }
-  cap := repr_ty_capacity(src, rsp.s, rsp.n)
-  if cap != 0 and vc > cap { return located_err(d.name_start) }
+  if rsp.n != 0 and repr_ty_is_integer(src, rsp.s, rsp.n) == false { return located_err(d.name_start) }
+  ## Without `@repr` the bound is 2^64-1, so only a variant numbered past it is refused here.
+  if enum_disc_exceeds(src, d.fields_head, repr_ty_max(src, rsp.s, rsp.n)) { return located_err(d.name_start) }
   0
 }
 

@@ -117,7 +117,7 @@ ecallee_is := ast::ecallee_is
 ## Name-imports for the decl-layout queries this back end leans on (the `lower_layout::` module
 ## is a 13-char qualifier repeated ~40× otherwise). Bare names read as the layout vocabulary
 ## they are; none clashes with a local definition.
-(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_capacity, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
+(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_max, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, enum_disc_exceeds, variant_known, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
 
 ## Shared foundation extracted to `lower_ctx` (§6 decomposition): the SlotEntry vector type + the generic
 ## arena node-pointer helper. Imported by name so the ~hundreds of `node_ptr(...)` call sites are unchanged.
@@ -15169,7 +15169,7 @@ deref_view_span_cx := fn(v : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
 ## declared payload decides once the variant resolves; an unresolved one keeps the binding-count answer.
 folded_arm_is_null := fn(am : Arm, decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, a : rt::Arena) -> bool {
   if bind_count(am.binds_head) == 0 { return true }
-  if variant_index(decls, src, es, en, am.vs, am.vl, a) < 0 { return false }
+  if variant_known(decls, src, es, en, am.vs, am.vl, a) == false { return false }
   variant_payload_type(decls, src, es, en, am.vs, am.vl, a).n == 0
 }
 
@@ -33983,34 +33983,31 @@ pub peephole_and_respan := fn(inb : ptr(strbuf::StrBuf), spanbase : usize, a : r
 }
 
 ## §8 `@repr(T)` representability CHECK (spec Types §8): every enum carrying `@repr(T)` must have T an
-## INTEGER type (`uN`/`iN`/`usize`/`bitsN`) able to represent every discriminant value (0..count-1);
+## INTEGER type (`uN`/`iN`/`usize`/`bitsN`) able to represent every discriminant value, pinned or counted;
 ## otherwise "a compile diagnostic" — fail-loud here at build time (the spec-mandated rejection). No
 ## `@repr` in the self-host corpus, so this never fires for the fixpoint build (neutral). Call before
-## `emit_program`. A non-integer T, or a narrow T too small for the variant count, aborts the build.
+## `emit_program`. A non-integer T, or a T too narrow for a discriminant, aborts the build, and so does
+## a variant numbered past 2^64-1 in any enum.
 pub validate_repr := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
-    if d.kind == 3 {
+    ## Comptime §9.2: the body of a declaration whose `when` is false is not checked.
+    excluded := ir::expr_present(d.when_cond) and decl_guard_fold(d.when_cond, src) == 0
+    if d.kind == 3 and not excluded {
       ## spec Types §6.2 — "Two variants resolving to the same value are ill-formed." A duplicate
       ## effective discriminant (a `= N` pin colliding with another pin or an auto-incremented value) is
       ## a compile diagnostic: fail LOUD here at build time rather than emit an ambiguous tag. An
       ## un-pinned enum resolves to `0,1,2,…` (all distinct) → no rejection → fixpoint-neutral.
-      if enum_dup_disc(src, d.fields_head) >= 0 {
+      if enum_dup_disc(src, d.fields_head) {
         panic("selfhost: two enum variants resolve to the same discriminant value (spec Types §6.2 — ill-formed)")
       }
       rsp := enum_repr_ty(decls, src, d.name_start, d.name_len)
-      if rsp.n != 0 {
-        if repr_ty_is_integer(src, rsp.s, rsp.n) == false {
-          panic("selfhost: @repr(T) tag type must be an integer type (uN / iN / usize / bitsN)")
-        }
-        mut f := d.fields_head
-        mut vc : usize = 0
-        loop { match f { Some(fq) => { fd := deref(fld_p(fq)); vc = vc + 1; f = fd.next }; None => { break } } }
-        cap := repr_ty_capacity(src, rsp.s, rsp.n)
-        if cap != 0 and vc > cap {
-          panic("selfhost: @repr(T) tag type is too narrow to represent the enum's discriminant count")
-        }
+      if rsp.n != 0 and repr_ty_is_integer(src, rsp.s, rsp.n) == false {
+        panic("selfhost: @repr(T) tag type must be an integer type (uN / iN / usize / bitsN)")
+      }
+      if enum_disc_exceeds(src, d.fields_head, repr_ty_max(src, rsp.s, rsp.n)) {
+        panic("selfhost: an enum discriminant is larger than its tag type represents (spec Types §8)")
       }
     }
   }
