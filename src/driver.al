@@ -4476,6 +4476,44 @@ d_manifest_module_decls := fn(pv : rt::Vec, name_start : rt::Vec, name_len : rt:
   }
 }
 
+## #2280 / Comptime §9.2 — a declaration whose `when` guard is false is absent, so it takes no part in name
+## resolution. One that stands beside an active declaration of its name in its module (a type, a constant or a
+## function per target) leaves the list here: before the parser's name tables are filled from PASS 1, and
+## before any pass looks a name up in PASS 2. A lookup before the emitter's own guard fold took the first of
+## the two, and its layout. An excluded declaration with no such companion stays for the checks that name it.
+## `wasm`: the text backend folds `target.arch` for no v1 architecture (`wat::wat_target_arch`).
+d_guard_false := fn(d : Decl, src : ptr(u8), wasm : bool) -> bool {
+  if not ir::expr_present(d.when_cond) { return false }
+  if wasm { return lower_layout::target_guard_fold(d.when_cond, src, wat::wat_target_arch(), lower::ctfold::target_os_name()) == 0 }
+  sema::guard_is_false(d, src)
+}
+d_has_active_twin := fn(decls : rt::Vec, i : usize, src : ptr(u8), wasm : bool) -> bool {
+  d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+  if d.kind == lower_layout::DECL_KIND_TEST { return false }   ## its name is a description
+  mut j : usize = 0
+  while j < rt::vec_len(decls) {
+    o := deref(decl_at(Decl, rt::vec_get(decls, j)))
+    if j != i and o.kind != lower_layout::DECL_KIND_TEST and d_mod_seg_eq(src, o.name_start, o.name_len, d.name_start, d.name_len)
+       and d_mod_seg_eq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len) and not d_guard_false(o, src, wasm) { return true }
+    j += 1
+  }
+  false
+}
+d_drop_excluded_twins := fn(in out decls : rt::Vec, src : ptr(u8), wasm : bool) {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d_guard_false(d, src, wasm) and d_has_active_twin(decls, i, src, wasm) {
+      mut j := i + 1
+      while j < rt::vec_len(decls) {
+        rt::rec_set(decls.data, j - 1, rt::vec_get(decls, j))
+        j += 1
+      }
+      decls.len = decls.len - 1
+    } else { i += 1 }
+  }
+}
+
 ## package.al is now parsed so its ordinary root declarations participate in sema.  Its first
 ## declaration is still configuration, not runtime/source code: remove only that exact parsed
 ## binding before adding the existing synthetic TOOL-15 declaration.  The synthetic declaration
@@ -6185,6 +6223,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     nstr = pc.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   ## collect kind-3 (enum-type) decl names into `ev`; then reset the AST arena + decls + nstr for pass 2
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
@@ -6222,6 +6261,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     k += 1
   }
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   d_lift_lambdas(decls, ptr(na), ptr(tar), base)
   d_desugar_iter_for(decls, ptr(na), base)
   d_desugar_index_ops(decls, ptr(na), base)
@@ -7517,6 +7557,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     nstr = pc.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, base, backend == 0)   ## #2280
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
   mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
@@ -7552,6 +7593,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     nstr = pc2.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, base, backend == 0)   ## #2280
   ## `docs/ir-slice-1.md` §1 (slice 1a): sema TYPES the tree the twins are about to emit. The shared
   ## IR's builder reads every expression's value type from sema's side table, which is keyed by node
   ## address, so the types must be recorded over THESE nodes, not over the separate parse
@@ -8360,6 +8402,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     zpd := d_parse_diag(base, perr_span, perr_tlen, perr_kind, perr_mb, perr_mns, perr_mnl, tar)
     return 9
   }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   ## collect the kind-3 (enum-type) decl names, then reset the AST arena + decls + nstr for PASS 2.
   ## The enum table only steers ctor-vs-UFCS node CHOICE on an already-accepted token sequence (both
   ## `is_ctor` branches build a node; neither can fail), so PASS 2 cannot introduce a parse error PASS 1
@@ -8404,6 +8447,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   }
   if perr { return 9 }
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   d_lift_lambdas(decls, ptr(na), ptr(tar), base)
   d_desugar_iter_for(decls, ptr(na), base)
   d_desugar_index_ops(decls, ptr(na), base)
@@ -8759,6 +8803,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   mut rc : usize = 0
   match pr {
     Result::Ok(n) => {
+      d_drop_excluded_twins(decls, base, false)   ## #2280
       ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
       ## `d_struct_table_words`) instead of reserved per source byte before it ran.
       mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
@@ -8784,6 +8829,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       pr2 := parser::parse_program(pc2, decls, tar)
       match pr2 {
         Result::Ok(n2) => {
+          d_drop_excluded_twins(decls, base, false)   ## #2280
           ## §5.5 / #1468 — the driver's allocator-elision pass, the for-loop desugaring and the
           ## index-op desugaring must run in single-file `check` as well as in multi-file `check_files`
           ## and in every build path: without them, `alloc::with` splicing, `for` lowering, index

@@ -74,7 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # `wildcard_arm_check.sh` measures against `git merge-base origin/main HEAD`, and the
+          # `wildcard_arm_check.sh` measures against `git merge-base refs/remotes/origin/main HEAD`, and the
           # corpus checks enumerate the git index, so the full history and `origin/main` are needed.
           fetch-depth: 0
 
@@ -97,7 +97,7 @@ jobs:
           set -o pipefail
           mkdir -p target
           rc=0
-          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  job: build"
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base refs/remotes/origin/main HEAD)  runner: $(nproc) cpu  job: build"
             nix develop -c bash scripts/full.sh --shared-build target/shared-build; } 2>&1 | tee target/build.log || rc=$?
           mkdir -p target/shared-build
           cp target/build.log target/shared-build/build.log
@@ -120,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # `wildcard_arm_check.sh` measures against `git merge-base origin/main HEAD`, and the
+          # `wildcard_arm_check.sh` measures against `git merge-base refs/remotes/origin/main HEAD`, and the
           # corpus checks enumerate the git index, so the full history and `origin/main` are needed.
           fetch-depth: 0
 
@@ -152,7 +152,7 @@ jobs:
           set -o pipefail
           mkdir -p parts
           rc=0
-          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base refs/remotes/origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
             nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log" || rc=$?
           if [ "$rc" = 3 ] && grep -qx -- "--- full part $ALATYR_FULL_PART: RESEED OWED ---" "parts/$ALATYR_FULL_PART.log"; then
             echo "::warning title=RESEED OWED::part $ALATYR_FULL_PART: seed != Stage1, Stage1 == Stage2; the verdict job decides the gate"
@@ -188,7 +188,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # `wildcard_arm_check.sh` measures against `git merge-base origin/main HEAD`, and the
+          # `wildcard_arm_check.sh` measures against `git merge-base refs/remotes/origin/main HEAD`, and the
           # corpus checks enumerate the git index, so the full history and `origin/main` are needed.
           fetch-depth: 0
 
@@ -228,7 +228,7 @@ jobs:
           set -o pipefail
           mkdir -p parts
           rc=0
-          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base refs/remotes/origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
             nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log" || rc=$?
           if [ "$rc" = 3 ] && grep -qx -- "--- full part $ALATYR_FULL_PART: RESEED OWED ---" "parts/$ALATYR_FULL_PART.log"; then
             echo "::warning title=RESEED OWED::part $ALATYR_FULL_PART: seed != Stage1, Stage1 == Stage2; the verdict job decides the gate"
@@ -302,7 +302,7 @@ jobs:
           ulimit -c 0
           set -o pipefail
           rc=0
-          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  e2e shard: ${{ matrix.shard }}"
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base refs/remotes/origin/main HEAD)  runner: $(nproc) cpu  e2e shard: ${{ matrix.shard }}"
             nix develop -c bash scripts/full.sh --e2e-shard "${{ matrix.shard }}" target/e2e-shard; } 2>&1 | tee target/e2e-shard.log || rc=$?
           mkdir -p target/e2e-shard
           cp target/e2e-shard.log target/e2e-shard/job.log
@@ -367,7 +367,7 @@ jobs:
           set -o pipefail
           mkdir -p parts target/e2e-shards
           rc=0
-          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
+          { echo "gate object: $(git rev-parse HEAD)  base: $(git merge-base refs/remotes/origin/main HEAD)  runner: $(nproc) cpu  part: $ALATYR_FULL_PART"
             nix develop -c bash scripts/full.sh --force-sweeps; } 2>&1 | tee "parts/$ALATYR_FULL_PART.log" || rc=$?
           exit "$rc"
 

@@ -50,12 +50,12 @@ scripts/corpus.expected-delta -merge
 # The KNOWN DEVIATIONS (#1126 S2) are `merge=union`, the opposite of the oracles above, and the
 # difference is what the gate checks. Each behaviour fix deletes its OWN rows, so independent fixes
 # touch disjoint lines and a union merge keeps both deletions. When two deletions sit in one hunk,
-# union keeps BOTH sides' lines: the rows come back. A manifest merged that way would be wrong and
-# pass, which is why the manifest is `-merge`. A deviation row that comes back is caught: it no longer
-# reproduces (STALE), and the restored lines are out of sort order. `fixture_expect.sh --gate` fails
-# on both, on the merged object, before it can land.
+# union keeps BOTH sides' lines: the rows come back, and additions lose their order. A manifest merged
+# that way would be wrong and pass, which is why the manifest is `-merge`. Here every landing merge
+# recomputes the rows as a sorted three-way set (`land_registry_merge` in scripts/land.sh, #1438). A
+# merge made by hand, in a branch, does not: `fixture_expect.sh --gate` fails it (STALE, sort order).
 scripts/known-deviations.tsv merge=union
 # The container matrix's deviations list (#1124): each fix deletes its own rows, so independent fixes
-# touch disjoint lines. A row that union merging restores no longer reproduces, and the gate fails it
-# as STALE on the merged object.
+# touch disjoint lines. Its rows are recomputed at a landing merge the same way (#1438); a row restored
+# by a merge made by hand no longer reproduces, and the gate fails it as STALE.
 scripts/container-matrix.deviations.tsv merge=union
