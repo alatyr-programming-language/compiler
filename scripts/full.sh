@@ -747,6 +747,11 @@ if [ "${1:-}" = "--self-test" ]; then
   bash "$ROOT/scripts/metrics.sh" --self-test
   _full_metrics_self_test_rc=$?
   [ "$_full_metrics_self_test_rc" = 0 ] || exit "$_full_metrics_self_test_rc"
+  # The lane skill's issue selector (#1219): it needs jq, which the dev shell did not provide, and nothing
+  # ran its cases, so the breakage was silent.
+  bash "$ROOT/.agents/skills/alatyr-lane/select_issue_test.sh" || exit 1
+  # The fast loop ends with its build's verdict and never compiles the package a second time (#1166).
+  bash "$ROOT/scripts/dev.sh" --self-test || exit 1
   exit $?
 fi
 

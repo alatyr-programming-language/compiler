@@ -21,7 +21,7 @@
 #     empties the section. A rewritten Unreleased bullet is an added line too: delete the old one and
 #     write the new text as a fragment.
 #
-# Base resolution, in order: `$1`, `$ALATYR_CHANGELOG_BASE`, `git merge-base origin/main HEAD`,
+# Base resolution, in order: `$1`, `$ALATYR_CHANGELOG_BASE`, `git merge-base refs/remotes/origin/main HEAD`,
 # `git merge-base main HEAD`. It needs no compiler and costs well under a second.
 #
 # Usage:  bash scripts/changelog_fragments.sh --check [<base-rev>]
@@ -104,7 +104,7 @@ check_tree() {
 resolve_base() {
   [ -n "${1:-}" ] && { git -C "$ROOT" rev-parse --verify -q "$1^{commit}"; return; }
   [ -n "${ALATYR_CHANGELOG_BASE:-}" ] && { git -C "$ROOT" rev-parse --verify -q "$ALATYR_CHANGELOG_BASE^{commit}"; return; }
-  git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null && return 0
+  git -C "$ROOT" merge-base refs/remotes/origin/main HEAD 2>/dev/null && return 0
   git -C "$ROOT" merge-base main HEAD 2>/dev/null
 }
 

@@ -191,8 +191,8 @@ SELECTOR_JQ='
             if ($body.kinds[0] == "refs") then
               if ($closing | length) != 0 then
                 {veto: (([$declared] + $closing) | unique),
-                 defect: "bounded relation to issue #" + ($declared | tostring) +
-                         " mixed with a closing reference to " + numbers_phrase($closing)}
+                 defect: ("bounded relation to issue #" + ($declared | tostring) +
+                         " mixed with a closing reference to " + numbers_phrase($closing))}
               else
                 {veto: [$declared], defect: null}
               end
@@ -200,15 +200,15 @@ SELECTOR_JQ='
               {veto: [$declared], defect: null}
             else
               {veto: (([$declared] + $closing) | unique),
-               defect: "body relation to issue #" + ($declared | tostring) +
-                       " disagrees with closingIssuesReferences (" + numbers_phrase($closing) + ")"}
+               defect: ("body relation to issue #" + ($declared | tostring) +
+                       " disagrees with closingIssuesReferences (" + numbers_phrase($closing) + ")")}
             end
           elif ($closing | length) == 1 then
             {veto: $closing, defect: null}
           elif ($closing | length) == 0 then
             {veto: [], defect: "no issue relation"}
           else
-            {veto: $closing, defect: "multiple closing issue relations (" + numbers_phrase($closing) + ")"}
+            {veto: $closing, defect: ("multiple closing issue relations (" + numbers_phrase($closing) + ")")}
           end
         ) as $relation |
         (any($label_names[]; . == "hold")) as $held |

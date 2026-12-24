@@ -53,7 +53,7 @@
 #                                bash scripts/strict_forms_check.sh --list [<root>]
 #                                bash scripts/strict_forms_check.sh --self-test            # no compiler
 #                                bash scripts/strict_forms_check.sh --typed-self-test [<compiler>]
-# Base resolution, in order: `$1`, `$ALATYR_STRICT_BASE`, `git merge-base origin/main HEAD`,
+# Base resolution, in order: `$1`, `$ALATYR_STRICT_BASE`, `git merge-base refs/remotes/origin/main HEAD`,
 # `git merge-base main HEAD`. `--typed` uses `$ALATYR` or `target/debug/alatyr` (full.sh's Stage2).
 # Exit 0 = no unacknowledged addition.  1 = an addition (named).  2 = the check could not be performed.
 set -u
@@ -279,7 +279,9 @@ sf_typed() { # base-rev
 sf_resolve_base() {
   if [ -n "${SF_BASE_ARG:-}" ]; then git -C "$ROOT" rev-parse --verify -q "${SF_BASE_ARG}^{commit}" && return 0; return 1; fi
   if [ -n "${ALATYR_STRICT_BASE:-}" ]; then git -C "$ROOT" rev-parse --verify -q "${ALATYR_STRICT_BASE}^{commit}" && return 0; return 1; fi
-  git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null && return 0
+  ## By its FULL name (#2102): the short origin/main resolves a tag of that name first.
+  git -C "$ROOT" merge-base refs/remotes/origin/main HEAD 2>/dev/null &&
+    { echo "strict forms: the base is the merge base with refs/remotes/origin/main" >&2; return 0; }
   git -C "$ROOT" merge-base main HEAD 2>/dev/null && return 0
   return 1
 }
@@ -517,7 +519,7 @@ git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
 BASE="$(sf_resolve_base)" || {
   echo "strict forms: FAIL — no base commit could be resolved. This check is a DELTA against the merge" >&2
   echo "  base and holds no committed baseline, so without a base there is nothing to compare. Tried:" >&2
-  echo "  the argument, \$ALATYR_STRICT_BASE, 'git merge-base origin/main HEAD', 'git merge-base main HEAD'." >&2
+  echo "  the argument, \$ALATYR_STRICT_BASE, 'git merge-base refs/remotes/origin/main HEAD', 'git merge-base main HEAD'." >&2
   exit 2
 }
 if [ "$TYPED" = 1 ]; then sf_typed "$BASE"; exit $?; fi
