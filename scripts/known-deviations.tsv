@@ -326,6 +326,7 @@ aarch64	test/issue2193_loop_value_body.al	run/133	#1202
 aarch64	test/issue2193_loop_value_literals.al	run/133	#1202
 aarch64	test/issue2245_loop_value_aggregates_instance.al	run/133	#1202
 aarch64	test/issue2246_loop_value_operand.al	run/133	#1202
+aarch64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 aarch64	test/issue263_slice_narrow_field_write.al	run/133	#263
 aarch64	test/issue345_ptr_target_spacing.al	run/133	#550
 aarch64	test/issue349_arena_bad_alignment.al	run/133	#1199
@@ -990,6 +991,7 @@ riscv64	test/issue2193_loop_value_body.al	run/133	#1202
 riscv64	test/issue2193_loop_value_literals.al	run/133	#1202
 riscv64	test/issue2245_loop_value_aggregates_instance.al	run/133	#1202
 riscv64	test/issue2246_loop_value_operand.al	run/133	#1202
+riscv64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 riscv64	test/issue263_slice_narrow_field_write.al	run/133	#263
 riscv64	test/issue345_ptr_target_spacing.al	run/133	#550
 riscv64	test/issue349_arena_bad_alignment.al	run/133	#1199
@@ -1658,6 +1660,7 @@ wasm	test/issue2229_generic_enum_payload_width.al	run/134	#1190
 wasm	test/issue2245_loop_value_aggregates_instance.al	run/134	#1187
 wasm	test/issue2246_loop_value_operand.al	run/134	#1189
 wasm	test/issue2269_lib_type_arg.al	run/134	#1190
+wasm	test/issue2286_clock_slot_bounds.al	run/134	#1199
 wasm	test/issue263_slice_narrow_field_write.al	run/134	#263
 wasm	test/issue345_ptr_target_spacing.al	run/134	#1186
 wasm	test/issue349_arena_bad_alignment.al	run/134	#1186
