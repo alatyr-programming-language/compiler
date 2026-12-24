@@ -1115,39 +1115,8 @@ pub ll_ident_byte := fn(src : ptr(u8), i : usize) -> bool {
 ## gives the name `[ns, nl)`, or 0/0 when the list does not contain it. The type twin of
 ## `lower::projection_head_for`, local here to keep the lower -> lower_layout edge acyclic.
 ll_projection_head_for := fn(src : ptr(u8), rs : usize, rl : usize, ns : usize, nl : usize) -> LSpan {
-  z := LSpan(s = 0, n = 0)
-  if rl < 4 { return z }
-  if str_at((src + rs), 1) != "(" { return z }
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return z }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return z }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return z }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return z }
-  mut q := rs + 1
-  mut hit := false
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      if streq(src, q, r - q, ns, nl) { hit = true }
-      q = r
-    }
-  }
-  if hit == false { return z }
-  LSpan(s = hs, n = hl)
+  h := ast::proj_head_of(src, rs, rl, ns, nl)
+  LSpan(s = h.s, n = h.n)
 }
 
 ## Modules §4.1/§4.1.1 — the declaration a BINDING in the PUBLISHED naming module gives the bare type

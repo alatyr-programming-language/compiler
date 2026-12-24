@@ -1238,39 +1238,8 @@ qual_head_pick := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize
 ## gives the name `[ns, nl)`, or 0/0 when the list does not contain it. The scan mirrors
 ## `vis_check_projection`'s, which reads the same span for the §3 check.
 projection_head_for := fn(src : ptr(u8), rs : usize, rl : usize, ns : usize, nl : usize) -> CSpan {
-  z := CSpan(s = 0, n = 0)
-  if rl < 4 { return z }
-  if str_at((src + rs), 1) != "(" { return z }
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return z }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return z }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return z }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return z }
-  mut q := rs + 1
-  mut hit := false
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and lower_layout::ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      if lower_ctx::streq(src, q, r - q, ns, nl) { hit = true }
-      q = r
-    }
-  }
-  if hit == false { return z }
-  CSpan(s = hs, n = hl)
+  h := ast::proj_head_of(src, rs, rl, ns, nl)
+  CSpan(s = h.s, n = h.n)
 }
 
 ## Is a BARE call to `[cs, cl)` from module `[ms, ml)` AMBIGUOUS — two or more same-named function
@@ -2461,39 +2430,21 @@ vis_check_reexport := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : u
 ## the same source-metadata recovery `decl_is_pub` and `local_is_mut` do. `cs/cl` is the projecting
 ## module; `is_pub` says whether the projection itself is a re-export (§4.3).
 vis_check_projection := fn(decls : ptr(rt::Vec), src : ptr(u8), rs : usize, rl : usize, cs : usize, cl : usize, is_pub : bool) {
-  if rl < 4 { return }
-  if str_at((src + rs), 1) != "(" { return }
-  ## locate the `)` that closes the name list, then the RHS path after `:=`
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return }
-  ## walk the comma-separated name list between `(` and `)`
-  mut q := rs + 1
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and lower_layout::ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 1, 4, "function")
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 2, 3, "type")
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 0, 0, "declaration")
-      if is_pub { vis_check_reexport(decls, src, hs, hl, q, r - q) }
-      q = r
+  pl : Option(ast::ProjList) = ast::proj_list(src, rs, rl)
+  match pl {
+    Some(l) => {
+      hs := l.hs
+      hl := l.he - l.hs
+      mut m := ast::proj_name_next(src, l.le, l.ls)
+      while m.n != 0 {
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 1, 4, "function")
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 2, 3, "type")
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 0, 0, "declaration")
+        if is_pub { vis_check_reexport(decls, src, hs, hl, m.s, m.n) }
+        m = ast::proj_name_next(src, l.le, m.s + m.n)
+      }
     }
+    None => {}
   }
 }
 

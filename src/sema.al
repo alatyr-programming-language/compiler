@@ -21377,58 +21377,83 @@ duplicate_decl := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8)
 ## 0 when there is none. Declarations are checked against each other by `duplicate_decl`.
 sema_projection_clash := fn(d : Decl, di : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> usize {
   if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or d.name_len != 0 or d.ret_tl == 0 { return 0 }
-  if str_at((src + d.ret_ts), 1) != "(" or guard_is_false(d, src) { return 0 }
-  cnt := rt::vec_len(deref(decls))
-  ende := d.ret_ts + d.ret_tl
-  mut q := d.ret_ts + 1
-  while q < ende and str_at((src + q), 1) != ")" {
-    mut r := q
-    while r < ende and sema_gref_ident_byte(src, r) { r += 1 }
-    if r == q { q += 1 }
-    else {
-      nl := r - q
-      g := sema_projection_head_for(src, d.ret_ts, d.ret_tl, q, nl)
-      if not g.qual { return 0 }
-      ## the same name earlier in this list
-      if sema_list_has_name(src, d.ret_ts + 1, q, q, nl) { return q }
-      mut i := sni_first(decls, src, q, nl)
-      while i < cnt {
-        o := deref(decl_get(decls, i))
-        if o.name_len != 0 and streq(src, o.name_start, o.name_len, q, nl) and streq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len)
-           and not guard_is_false(o, src) and not sema_projected_overload(o, g, decls, src, q, nl) {
-          if o.name_start > q { return o.name_start }
-          return q
-        }
-        i = sni_next(decls, i)
+  if guard_is_false(d, src) { return 0 }
+  pl : Option(ast::ProjList) = ast::proj_list(src, d.ret_ts, d.ret_tl)
+  match pl {
+    Some(l) => {
+      mut m := ast::proj_name_next(src, l.le, l.ls)
+      while m.n != 0 {
+        at := sema_projected_name_clash(d, di, l.ls, m.s, m.n, decls, src)
+        if at != 0 { return at }
+        m = ast::proj_name_next(src, l.le, m.s + m.n)
       }
-      mut j := sni_first(decls, src, 0, 0)
-      while j < di {
-        p := deref(decl_get(decls, j))
-        if p.is_fn == false and p.kind == lower_layout::DECL_KIND_VALUE and p.arity == 0 and p.name_len == 0 and p.ret_tl != 0
-           and streq(src, p.mod_start, p.mod_len, d.mod_start, d.mod_len) and not guard_is_false(p, src) {
-          pg := sema_projection_head_for(src, p.ret_ts, p.ret_tl, q, nl)
-          if pg.qual and not sema_projections_overload(pg, g, decls, src, q, nl) { return q }
-        }
-        j = sni_next(decls, j)
-      }
-      q = r
     }
+    None => {}
   }
   0
 }
-## Does the name list text `[s, e)` hold the name `[ns, ns+nl)`?
-sema_list_has_name := fn(src : ptr(u8), s : usize, e : usize, ns : usize, nl : usize) -> bool {
-  mut q := s
-  while q < e {
-    mut r := q
-    while r < e and sema_gref_ident_byte(src, r) { r += 1 }
-    if r == q { q += 1 }
-    else {
-      if streq(src, q, r - q, ns, nl) { return true }
-      q = r
-    }
+## `sema_projection_clash` for the one listed name `[q, q+nl)` of the list that starts at `ls`.
+sema_projected_name_clash := fn(d : Decl, di : usize, ls : usize, q : usize, nl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> usize {
+  cnt := rt::vec_len(deref(decls))
+  g := sema_projection_head_for(src, d.ret_ts, d.ret_tl, q, nl)
+  if not g.qual { return 0 }
+  ## the same name earlier in this list
+  mut m := ast::proj_name_next(src, q, ls)
+  while m.n != 0 {
+    if streq(src, m.s, m.n, q, nl) { return q }
+    m = ast::proj_name_next(src, q, m.s + m.n)
   }
-  false
+  mut i := sni_first(decls, src, q, nl)
+  while i < cnt {
+    o := deref(decl_get(decls, i))
+    if o.name_len != 0 and streq(src, o.name_start, o.name_len, q, nl) and streq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len)
+       and not guard_is_false(o, src) and not sema_projected_overload(i, g, decls, src, q, nl) {
+      if o.name_start > q { return o.name_start }
+      return q
+    }
+    i = sni_next(decls, i)
+  }
+  mut j := sni_first(decls, src, 0, 0)
+  while j < di {
+    p := deref(decl_get(decls, j))
+    if p.is_fn == false and p.kind == lower_layout::DECL_KIND_VALUE and p.arity == 0 and p.name_len == 0 and p.ret_tl != 0
+       and streq(src, p.mod_start, p.mod_len, d.mod_start, d.mod_len) and not guard_is_false(p, src) {
+      pg := sema_projection_head_for(src, p.ret_ts, p.ret_tl, q, nl)
+      if pg.qual and not sema_projections_overload(pg, g, decls, src, q, nl) { return q }
+    }
+    j = sni_next(decls, j)
+  }
+  0
+}
+## What a declaration binds, for the overload question: a function (its declaration), certainly something
+## else, or open. An alias of a function binds a function (MOD-4), so an alias is followed; one whose target
+## is not settled (an overload set, a further alias, an unresolved path) is open.
+SemaFnBind := enum { FbOther, FbOpen, FbFn(usize) }
+sema_fn_bind := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> SemaFnBind {
+  d := deref(decl_get(decls, i))
+  if d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL { return SemaFnBind.FbFn(i) }
+  if d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 { return SemaFnBind.FbOther }
+  ## `NAME : T = v` is a value binding whatever `v` is
+  if ast::decl_is_annotated(src, d.name_start, d.name_len) { return SemaFnBind.FbOther }
+  mut ts := d.ret_ts
+  mut tn := d.ret_tl
+  if tn == 0 {
+    ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+    if unchecked bitcast(usize, d.value) == 0 { return SemaFnBind.FbOpen }
+    if sema_out_arg_is_non_place(d.value) { return SemaFnBind.FbOther }
+    rv := expr_var_span(d.value)
+    ts = rv.s
+    tn = rv.n
+  }
+  if tn == 0 { return SemaFnBind.FbOpen }
+  di := sema_rec_decl(decls, src, ts, tn, true)
+  match di { Some(f) => { return SemaFnBind.FbFn(usize(f)) }; None => {} }
+  tc : SemaTargCls = sema_targ_cls(decls, src, ts, tn)
+  match tc {
+    StPrim | StDecl => { return SemaFnBind.FbOther }
+    StOpen | StWrap | StPtr | StNum => {}
+  }
+  SemaFnBind.FbOpen
 }
 ## Do two functions of different modules have the same parameter signature: as many parameters, each pair of
 ## one type? A name is resolved from the module that spells it (`lower_layout::targ_same`), because `T` in
@@ -21457,58 +21482,79 @@ sema_same_param_types := fn(x : Decl, y : Decl, decls : ptr(rt::Vec), src : ptr(
   }
   false
 }
-## Functions §1.4 (FN-7), the one exception of Declarations §6.2: a function `o` beside a projected member
+## Functions §1.4 (FN-7), the one exception of Declarations §6.2: a function beside a projected member
 ## `[ns, ns+nl)` of the module `g` names is an overload, not a clash, when that member is a function too and
-## no function of that name there has `o`'s parameter signature.
-sema_projected_overload := fn(o : Decl, g : SemaGRef, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> bool {
-  if not (o.kind == lower_layout::DECL_KIND_FN or o.kind == lower_layout::DECL_KIND_SYSCALL) { return false }
+## no function of that name there has the same parameter signature. `oi` is the declaration beside it. What
+## the member or the declaration binds is not always settled (`SemaFnBind`); then nothing is refused.
+sema_projected_overload := fn(oi : usize, g : SemaGRef, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  ob : SemaFnBind = sema_fn_bind(decls, src, oi)
+  mut ofn : Option(usize) = Option(usize).None
+  match ob {
+    FbOther => { return false }
+    FbFn(f) => { ofn = Option(usize).Some(f) }
+    FbOpen => {}
+  }
   ms := sema_projection_module(g, decls, src, ns, nl)
-  if ms.n == 0 { return false }
+  if ms.n == 0 { return true }
   cnt := rt::vec_len(deref(decls))
   mut i := sni_first(decls, src, ns, nl)
   while i < cnt {
     m := deref(decl_get(decls, i))
-    if (m.kind == lower_layout::DECL_KIND_FN or m.kind == lower_layout::DECL_KIND_SYSCALL) and streq(src, m.name_start, m.name_len, ns, nl)
-       and lower_layout::type_module_eq(src, m.mod_start, m.mod_len, ms.s, ms.n) and sema_same_param_types(m, o, decls, src) { return false }
+    if sema_member_of(m, src, ns, nl, ms) {
+      mb : SemaFnBind = sema_fn_bind(decls, src, i)
+      match mb {
+        FbOther => { return false }
+        FbFn(mf) => {
+          match ofn {
+            Some(of) => { if sema_same_param_types(deref(decl_get(decls, mf)), deref(decl_get(decls, of)), decls, src) { return false } }
+            None => {}
+          }
+        }
+        FbOpen => {}
+      }
+    }
     i = sni_next(decls, i)
   }
   true
 }
-## The same exception for two projections of one name: every function of the one member set against the other.
+## The same exception for two projections of one name: every member of the one set against the other.
 sema_projections_overload := fn(p : SemaGRef, g : SemaGRef, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> bool {
   ms := sema_projection_module(p, decls, src, ns, nl)
-  if ms.n == 0 { return false }
+  if ms.n == 0 { return true }
   cnt := rt::vec_len(deref(decls))
   mut i := sni_first(decls, src, ns, nl)
   while i < cnt {
     m := deref(decl_get(decls, i))
-    if (m.kind == lower_layout::DECL_KIND_FN or m.kind == lower_layout::DECL_KIND_SYSCALL) and streq(src, m.name_start, m.name_len, ns, nl)
-       and lower_layout::type_module_eq(src, m.mod_start, m.mod_len, ms.s, ms.n) and not sema_projected_overload(m, g, decls, src, ns, nl) { return false }
+    if sema_member_of(m, src, ns, nl, ms) and not sema_projected_overload(i, g, decls, src, ns, nl) { return false }
     i = sni_next(decls, i)
   }
   true
 }
-## Does the module `[ms, ms+mn)` spells declare a function `[ns, ns+nl)`?
-sema_module_has_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, ms : usize, mn : usize) -> bool {
+## Is `m` the member `[ns, ns+nl)` of the module `ms` spells, on this target?
+sema_member_of := fn(m : Decl, src : ptr(u8), ns : usize, nl : usize, ms : VSpan) -> bool {
+  streq(src, m.name_start, m.name_len, ns, nl) and lower_layout::type_module_eq(src, m.mod_start, m.mod_len, ms.s, ms.n) and not guard_is_false(m, src)
+}
+sema_module_has := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, ms : VSpan) -> bool {
   cnt := rt::vec_len(deref(decls))
   mut i := sni_first(decls, src, ns, nl)
   while i < cnt {
-    m := deref(decl_get(decls, i))
-    if (m.kind == lower_layout::DECL_KIND_FN or m.kind == lower_layout::DECL_KIND_SYSCALL) and streq(src, m.name_start, m.name_len, ns, nl)
-       and lower_layout::type_module_eq(src, m.mod_start, m.mod_len, ms, mn) { return true }
+    if sema_member_of(deref(decl_get(decls, i)), src, ns, nl, ms) { return true }
     i = sni_next(decls, i)
   }
   false
 }
-## The module a projection's head `g` names, when it declares a function `[ns, ns+nl)`: the head itself, or
-## the module one alias hop names (`sema_call_fn_scan_qual`'s rule). Empty when there is no such function.
+## The module a projection's head `g` names, when it declares `[ns, ns+nl)`: the head itself, or the module
+## one alias hop names (`sema_call_fn_scan_qual`'s rule). Empty when no declaration there has that name (the
+## module binds it by a projection of its own, or the head is not settled).
 sema_projection_module := fn(g : SemaGRef, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> VSpan {
   mut hl := g.ml
   if g.nl != 0 { hl = g.ns + g.nl - g.ms }
-  if sema_module_has_fn(decls, src, ns, nl, g.ms, hl) { return VSpan(s = g.ms, n = hl) }
+  hd := VSpan(s = g.ms, n = hl)
+  if sema_module_has(decls, src, ns, nl, hd) { return hd }
   ah := lower_layout::qualified_module_alias(decls, src, g.ms, hl)
-  if ah.n == 0 or not sema_module_has_fn(decls, src, ns, nl, ah.s, ah.n) { return VSpan(s = 0, n = 0) }
-  VSpan(s = ah.s, n = ah.n)
+  am := VSpan(s = ah.s, n = ah.n)
+  if am.n == 0 or not sema_module_has(decls, src, ns, nl, am) { return VSpan(s = 0, n = 0) }
+  am
 }
 
 ## Check a whole program: each decl may reference only earlier decls (a fn additionally sees its
@@ -23324,36 +23370,13 @@ sema_mod_head_matches := fn(src : ptr(u8), as_ : usize, al : usize, ms : usize, 
 ## Recover the module head selected by a listed projection for one member name.  This is only an
 ## ambiguity escape hatch: the declared-surface walk already validates each projection member.
 sema_projection_head_for := fn(src : ptr(u8), rs : usize, rl : usize, ns : usize, nl : usize) -> SemaGRef {
-  z := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
-  if rl < 4 or str_at((src + rs), 1) != "(" { return z }
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e += 1 }
-  if e >= ende { return z }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p += 1 }
-  if p >= ende { return z }
-  p += 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n" or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p += 1 }
-  if p >= ende { return z }
-  mut q := rs + 1
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == "," or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t" or str_at((src + q), 1) == "\r") { q += 1 }
-    mut r := q
-    while r < e and sema_gref_ident_byte(src, r) { r += 1 }
-    if r == q { q += 1 }
-    else {
-      if streq(src, q, r - q, ns, nl) {
-        g := sema_gref_split(src, p, ende - p)
-        if g.qual { return g }
-        ## A listed projection's RHS is itself a module head (`(PUB_C) := geo`), so a
-        ## single-segment head has no `::` for sema_gref_split to mark as qualified.
-        return SemaGRef(ms = p, ml = ende - p, ns = 0, nl = 0, qual = true)
-      }
-      q = r
-    }
-  }
-  z
+  h := ast::proj_head_of(src, rs, rl, ns, nl)
+  if h.n == 0 { return SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false) }
+  g := sema_gref_split(src, h.s, h.n)
+  if g.qual { return g }
+  ## A listed projection's RHS is itself a module head (`(PUB_C) := geo`), so a
+  ## single-segment head has no `::` for sema_gref_split to mark as qualified.
+  SemaGRef(ms = h.s, ml = h.n, ns = 0, nl = 0, qual = true)
 }
 
 ## A module-level alias or listed projection introduces a name in the projecting module.  The lower's
@@ -23566,35 +23589,24 @@ sema_vis_reexport := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : us
 
 ## Recover a listed projection `(a, b) := M` from the parser's verbatim RHS span.
 sema_vis_projection := fn(decls : ptr(rt::Vec), src : ptr(u8), rs : usize, rl : usize, cs : usize, cl : usize, is_pub : bool) -> usize {
-  if rl < 4 or str_at((src + rs), 1) != "(" { return 0 }
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e += 1 }
-  if e >= ende { return 0 }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p += 1 }
-  if p >= ende { return 0 }
-  p += 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n" or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p += 1 }
-  if p >= ende { return 0 }
-  hs := p
-  hl := ende - p
-  mut q := rs + 1
-  mut res : usize = 0
-  while q < e and res == 0 {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == "," or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t" or str_at((src + q), 1) == "\r") { q += 1 }
-    mut r := q
-    while r < e and sema_gref_ident_byte(src, r) { r += 1 }
-    if r == q { q += 1 }
-    else {
-      res = sema_vis_pair(decls, src, hs, hl, q, r - q, cs, cl, 1, 4)
-      if res == 0 { res = sema_vis_pair(decls, src, hs, hl, q, r - q, cs, cl, 2, 3) }
-      if res == 0 { res = sema_vis_pair(decls, src, hs, hl, q, r - q, cs, cl, 0, 0) }
-      if res == 0 and is_pub { res = sema_vis_reexport(decls, src, hs, hl, q, r - q) }
-      q = r
+  pl : Option(ast::ProjList) = ast::proj_list(src, rs, rl)
+  match pl {
+    Some(l) => {
+      hs := l.hs
+      hl := l.he - l.hs
+      mut m := ast::proj_name_next(src, l.le, l.ls)
+      while m.n != 0 {
+        mut res := sema_vis_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 1, 4)
+        if res == 0 { res = sema_vis_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 2, 3) }
+        if res == 0 { res = sema_vis_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 0, 0) }
+        if res == 0 and is_pub { res = sema_vis_reexport(decls, src, hs, hl, m.s, m.n) }
+        if res != 0 { return res }
+        m = ast::proj_name_next(src, l.le, m.s + m.n)
+      }
     }
+    None => {}
   }
-  res
+  0
 }
 
 ## Declared-surface half of Modules §3: signatures, aggregate fields, aliases, re-exports and listed
