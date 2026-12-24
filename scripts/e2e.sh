@@ -7066,6 +7066,8 @@ get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
 small := fn(s : ptr(S)) -> u64 { u64(deref(s).b) + u64(deref(s).c) }
 half := fn(f : ptr(F)) -> u64 { if deref(f).x == 0.5 { deref(f).n } else { 1 } }
 pay := fn(e : ptr(E)) -> u64 { match deref(e) { A(x) => x B => 1 } }
+put := fn(h : ptr(mut H), x : u64) { deref(h).b = x }
+last := fn(in out w : W) { w.h.put(10) }
 
 all := fn(w : W, s : S, f : F, e : E) -> u64 {
   if w.h.get() != 42 { return 1 }
@@ -7074,7 +7076,12 @@ all := fn(w : W, s : S, f : F, e : E) -> u64 {
   e.pay()
 }
 
-main := fn() -> u64 { all(W(z = 1, h = H(b = 40, c = 2)), S(b = 40, c = 2), F(x = 0.5, n = 42), E.A(42)) }
+main := fn() -> u64 {
+  mut w := W(z = 1, h = H(b = 4, c = 2))
+  last(w)
+  if w.h.b != 10 or w.z != 1 or w.h.c != 2 { return 4 }
+  all(W(z = 1, h = H(b = 40, c = 2)), S(b = 40, c = 2), F(x = 0.5, n = 42), E.A(42))
+}
 AL
   mkdir -p "$d/foreign"
   cat > "$d/foreign/package.al" <<'AL'
@@ -7110,7 +7117,34 @@ f := fn(h : geo::H) -> u64 { h.first() }
 g := fn(h : body::H) -> u64 { h.second() }
 main := fn() -> u64 { f(geo::H(b = 2, c = 1)) + g(body::H(c = 1, b = 2)) }
 AL
-  for n in receiver shapes foreign; do
+  mkdir -p "$d/last_call"
+  cat > "$d/last_call/last_call.al" <<'AL'
+## Issue #2276 / Functions §3.5: a method call that is the last statement of a function without a result runs
+## for its effect, whether the method gives a value or not, also in a branch (#2306) and under `unchecked`. wasm
+## dropped it with its write (6 for 42).
+H := struct { b : u64, c : u64 }
+put := fn(h : ptr(mut H), x : u64) { deref(h).b = x }
+add := fn(h : ptr(mut H), x : u64) -> u64 { deref(h).b = deref(h).b + x ; x }
+
+whole := fn(in out w : H) { w.put(10) }
+valued := fn(in out w : H) { w.add(10) }
+branch := fn(in out w : H) { if w.b == 20 { w.add(10) } }
+guarded := fn(in out w : H) { if w.b == 30 { w.put(37) } else { panic("no") } }
+nested := fn(in out w : H) { if w.b == 0 { w.put(1) } else { if w.b == 37 { w.put(37) } else { w.put(1) } } }
+wrapped := fn(in out w : H) { unchecked w.put(w.b + 1) }
+
+main := fn() -> u64 {
+  mut h := H(b = 4, c = 4)
+  whole(h)
+  valued(h)
+  branch(h)
+  guarded(h)
+  nested(h)
+  wrapped(h)
+  h.b + h.c
+}
+AL
+  for n in receiver shapes foreign last_call; do
     src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
     if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
       echo "FAIL param_receiver: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
@@ -7119,7 +7153,30 @@ AL
     if _e2e_runtime_failure "param_receiver $n" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL param_receiver: $n got $got want 42"; bad=1; }
   done
-  if [ "$bad" = 0 ]; then echo "ok   param_receiver: 3 programs answer 42 on x86_64"; else fail=1; fi
+  for n in receiver last_call; do
+    src="$d/$n/$n.al"
+    if command -v qemu-aarch64 >/dev/null 2>&1; then
+      "$CC" aarch64 "$src" > "$d/$n.s" 2>"$d/$n.err" && aarch64-unknown-linux-gnu-as "$d/$n.s" -o "$d/$n.o" 2>>"$d/$n.err" \
+        && aarch64-unknown-linux-gnu-ld "$d/$n.o" -o "$d/$n.a64" 2>>"$d/$n.err"
+      _e2e_exec qemu-aarch64 "$d/$n.a64" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "param_receiver $n(a64)" "$got"; then return; fi
+      [ "$got" = 42 ] || { echo "FAIL param_receiver: $n(a64) got $got want 42"; bad=1; }
+    fi
+    if command -v qemu-riscv64 >/dev/null 2>&1; then
+      "$CC" riscv64 "$src" > "$d/$n.s" 2>"$d/$n.err" && riscv64-unknown-linux-gnu-as "$d/$n.s" -o "$d/$n.o" 2>>"$d/$n.err" \
+        && riscv64-unknown-linux-gnu-ld "$d/$n.o" -o "$d/$n.rv64" 2>>"$d/$n.err"
+      _e2e_exec qemu-riscv64 "$d/$n.rv64" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "param_receiver $n(rv64)" "$got"; then return; fi
+      [ "$got" = 42 ] || { echo "FAIL param_receiver: $n(rv64) got $got want 42"; bad=1; }
+    fi
+    if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+      "$CC" wat "$src" > "$d/$n.wat" 2>"$d/$n.err" && wat2wasm "$d/$n.wat" -o "$d/$n.wasm" 2>>"$d/$n.err"
+      _e2e_exec wasmtime "$d/$n.wasm" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "param_receiver $n(wasm)" "$got"; then return; fi
+      [ "$got" = 42 ] || { echo "FAIL param_receiver: $n(wasm) got $got want 42"; bad=1; }
+    fi
+  done
+  if [ "$bad" = 0 ]; then echo "ok   param_receiver: 4 programs answer 42 on x86_64, 2 of them on the other three"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -15052,12 +15109,15 @@ run_wat issue2027_closed_block_ok 42
 
 ## #2276 / Type System §4.5 (MOD-3) — a by-value, `in` or `in out` parameter as a method's receiver is passed
 ## by its address to a `ptr(R)` slot. A `ptr(mut R)` slot still refuses an `in` parameter and names the reason;
-## a receiver of another type is still refused. The twins trap on the shapes fixture (#1187): deviation rows.
+## a receiver of another type or brand, one behind a read-only pointer and an `unchecked` one are still refused.
 check_param_receiver_runs
 check_build_located issue2276_mut_receiver_neg 6 "immutable binding"
 check_build_located issue2276_mut_field_receiver_neg 7 "immutable binding"
 check_build_located issue2276_other_type_receiver_neg 7 "type mismatch"
 check_build_located issue2276_other_instance_receiver_neg 6 "type mismatch"
+check_build_located issue2276_pointer_path_receiver_neg 6 "type mismatch"
+check_build_located issue2276_brand_receiver_neg 8 "type mismatch"
+check_build_located issue2276_unchecked_receiver_neg 6 "type mismatch"
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.

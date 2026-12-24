@@ -3728,11 +3728,12 @@ sema_arg_place_ptr_seam := fn(at : Ty, pt : Ty) -> bool { kind_is_ptr(at.kind) a
 ## #2276 / Types §4.5 (MOD-3, auto-ref) — how argument `pidx` of the call `[cs, cs+cl)` reaches its slot:
 ## the receiver `r` of `r.f(…)`, a place of type `R`, fills a first slot `ptr(R)` by its own address, whatever
 ## its mutability; a `ptr(mut R)` slot needs a mutable place, and `RrImmutable` carries the root that is not.
-## `RrNone` for every other argument: the operand and slot types decide it as they stand.
+## `RrNone` for every other argument: the operand and slot types decide it as they stand. That includes a
+## receiver behind a pointer (`w.p.h`), whose mutability is the pointer's and not the root's.
 RecvRef := enum { RrNone, RrByAddress, RrImmutable(usize) }
 sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> RecvRef {
   if pidx != 0 or cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) or sema_direct_named_call(src, cs, cl) { return RecvRef.RrNone }
-  root := sema_place_root_var(e)
+  root := sema_recv_root(e, decls, src, a, locals, nloc)
   if root.n == 0 { return RecvRef.RrNone }
   pm : Option(ptr(mut Param)) = sema_call_param(decls, src, cs, cl, 0)
   match pm {
@@ -3746,30 +3747,49 @@ sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls :
       if not sema_spell_same_type(have, want, decls, src) { return RecvRef.RrNone }
       ta := typearg_at(src, bn.s, bn.n, 0)
       writes := sema_spell_unmut(ta.s, ta.n, src).n != ta.n
-      if writes and sema_write_mutability(decls, src, locals, nloc, root) != 0 { return RecvRef.RrImmutable(root.s) }
+      if writes {
+        if sema_write_mutability(decls, src, locals, nloc, root) != 0 { return RecvRef.RrImmutable(root.s) }
+        ## a root whose mutability is not known (a pattern's binding) does not prove a mutable place
+        if local_in(locals, nloc, src, root.s, root.n) {
+          raw := local_lookup(locals, nloc, src, root.s, root.n)
+          if not raw.found or raw.poison or not raw.mutable { return RecvRef.RrNone }
+        }
+      }
       return RecvRef.RrByAddress
     }
     None => {}
   }
   RecvRef.RrNone
 }
+## The root variable of a receiver that is a variable or a chain of fields of structs held by value, else
+## `{0, 0}`: a pointer, an index or an `unchecked` on the way makes it another kind of place.
+sema_recv_root := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> VSpan {
+  match deref(e) {
+    Expr::Var(s, n) => { VSpan(s = s, n = n) }
+    Expr::Field(base, fs, fl) => {
+      sp : ir::TySpell = sema_spell_norm(sema_spell_child(base, locals, nloc, decls, src, a), decls, src)
+      if not sema_spell_text(sp) { return VSpan(s = 0, n = 0) }
+      bn := base_type_name(src, sp.s, sp.n)
+      sd : Option(usize) = sema_alloc_type_decl(decls, src, bn.s, bn.n)
+      match sd {
+        Some(i) => {
+          if deref(decl_get(decls, i)).kind == lower_layout::DECL_KIND_STRUCT { return sema_recv_root(base, decls, src, a, locals, nloc) }
+        }
+        None => {}
+      }
+      VSpan(s = 0, n = 0)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Slice
+      | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { VSpan(s = 0, n = 0) }
+  }
+}
 ## Do two written types name the same declaration with the same type arguments? Each name is resolved from
-## where it is written, so two modules' types of one name differ.
+## where it is written, so two modules' types of one name differ, and a brand is no other brand and not its base.
 sema_spell_same_type := fn(x : ir::TySpell, y : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
   if not sema_spell_text(x) or not sema_spell_text(y) { return false }
-  xb := base_type_name(src, x.s, x.n)
-  yb := base_type_name(src, y.s, y.n)
-  xd : Option(usize) = sema_alloc_type_decl(decls, src, xb.s, xb.n)
-  yd : Option(usize) = sema_alloc_type_decl(decls, src, yb.s, yb.n)
-  mut same := false
-  match xd {
-    Some(xi) => { match yd { Some(yi) => { same = xi == yi }; None => {} } }
-    None => {}
-  }
-  if not same { return false }
-  xt := xb.s + xb.n
-  yt := yb.s + yb.n
-  sema_type_text_same(src, xt, x.s + x.n - xt, yt, y.s + y.n - yt)
+  lower_layout::targ_same(decls, src, x.s, x.n, y.s, y.n)
 }
 ## #1913 / Functions §5.5 (FN-16) — which binding a call with `nargs` POSITIONAL arguments has, for a
 ## callee `d` with ONE allocator parameter `a` (the `ptr(… Arena)` parameter, the one spelling the

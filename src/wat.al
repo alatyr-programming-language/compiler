@@ -6404,10 +6404,42 @@ exprstmt_needs_drop := fn(e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a 
     Expr::Call(cs, cl, nargs, args_head) => { if callee_is_void(decls, src, cs, cl, a) { r = false } }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+    ## `unchecked f()` leaves on the stack what `f()` does
+    Expr::Unchecked(inner) => { r = exprstmt_needs_drop(inner, src, decls, a) }
+  }
+  r
+}
+## #2276, #2306 — evaluate `e`, an expression statement or the trailing expression of a no-result fn, for its
+## effect: a value is dropped, and an `if` is a statement `if`, since its branches may leave none.
+emit_wat_effect := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, fn_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
+  match deref(e) {
+    Expr::If(c, t, el) => {
+      push_str(sb, "    (if (i32.wrap_i64 ")
+      emit_wat_expr(c, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      push_str(sb, ") (then\n")
+      emit_wat_effect(t, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      push_str(sb, "    ) (else\n")
+      emit_wat_effect(el, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      push_str(sb, "    ))\n")
+      return
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
-  r
+  pi := print_call_info(e, src, a)
+  if pi.ok {
+    if has_hole(src, pi.ss, pi.sl, a) { emit_print_template(pi, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base) }
+    else { emit_print(sb, pi) }
+    return
+  }
+  push_str(sb, "    ")
+  emit_wat_expr(e, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+  if exprstmt_needs_drop(e, src, decls, a) { push_str(sb, " (drop)") }
+  push_str(sb, "\n")
 }
 
 
@@ -7150,10 +7182,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
                 push_str(sb, ")\n")
               }
             } else {
-              push_str(sb, "    ")
-              emit_wat_expr(e, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-              if exprstmt_needs_drop(e, src, decls, a) { push_str(sb, " (drop)") }
-              push_str(sb, "\n")
+              emit_wat_effect(e, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
             }
             if dstop { s = Option.None } else { s = dnext }
           }
@@ -8103,11 +8132,8 @@ emit_wat_body := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), void : bool,
   if void and not ex_is_no_tail(tail) {
     ## #2065 — a `print(…)` that ENDS a no-result fn is its trailing expression, not a statement; a void
     ## fn emitted no tail at all, so the print was silently dropped. Emit it as the statement arm does.
-    tpi := print_call_info(tail, src, a)
-    if tpi.ok {
-      if has_hole(src, tpi.ss, tpi.sl, a) { emit_print_template(tpi, sb, a, src, params_head, pcount, head, decls, Option.None, 0) }
-      else { emit_print(sb, tpi) }
-    }
+    ## #2276 — any other tail runs for its effect too: the last call of a no-result fn was dropped with its writes.
+    emit_wat_effect(tail, sb, a, src, params_head, pcount, head, decls, Option.None, 0)
   }
   if (not void) and (not has_ret) {
     if ex_is_no_tail(tail) {
