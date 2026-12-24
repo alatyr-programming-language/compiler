@@ -925,7 +925,10 @@ and `T` is an element type it lays out. Its `ptr` field may be `ptr(b[k])` for a
 `k` inside it and an element of the view's own type, signedness (`sgn_eq`) and stride — the same
 address `ib_view_range` makes for `b[k..]`; any other element or array address as a view literal's `ptr`
 is refused in `ib_view_lit_elem_ptr`, and `ptr(b[k])` anywhere else stays refused in `ib_bx_addr_of`
-(Q4). A struct with a direct `[u8|i8|bits8; N]` field is laid out in the byte tier
+(Q4). A view may have `str` elements (#2304): such an element layout
+has a stride of 16 and no kernel type, and an index or a `for` copies the `{ptr, len}` pair into an object of
+its own (`ib_view_str_elem`), behind the bound check of any view index. An array of `str` is not built, nor a
+store into such a view. A struct with a direct `[u8|i8|bits8; N]` field is laid out in the byte tier
 (`lower_layout::layout_kind`), and a `@packed` one byte by byte; the builder now lays out both as locals,
 with an array of 1-byte elements (`[bool; N]` too) at stride 1 (Types §6.4) and a
 struct child only when it is word-granular, so that its word and byte layouts coincide. A levered struct

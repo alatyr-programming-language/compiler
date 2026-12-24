@@ -254,6 +254,7 @@ aarch64	test/ir_str_param_cross.al	run/133	#1184
 aarch64	test/ir_struct_str_result.al	run/133	#1184
 aarch64	test/ir_tail_match_struct.al	run/133	#1190
 aarch64	test/ir_try_agg_payload.al	run/133	#1202
+aarch64	test/ir_view_of_str.al	run/133	#1184
 aarch64	test/issue1065_het_eq_declared.al	run/133	#1192
 aarch64	test/issue1065_het_eq_undeclared.al	run/133	#1065
 aarch64	test/issue1081_derive_ptr_key.al	link/1	#1187
@@ -582,7 +583,6 @@ aarch64	test/slice_range_return.al	run/133	#1191
 aarch64	test/slice_return_byvalue.al	run/133	#1187
 aarch64	test/slice_slice_param_index.al	run/133	#1191
 aarch64	test/slice_str_array_local.al	run/133	#1203
-aarch64	test/slice_str_read.al	run/133	#1184
 aarch64	test/slice_struct_elem_len.al	run/133	#1187
 aarch64	test/slice_struct_over_arena.al	run/133	#1200
 aarch64	test/slice_toolkit.al	run/133	#1200
@@ -929,6 +929,7 @@ riscv64	test/ir_str_param_cross.al	run/133	#1184
 riscv64	test/ir_struct_str_result.al	run/133	#1184
 riscv64	test/ir_tail_match_struct.al	run/133	#1190
 riscv64	test/ir_try_agg_payload.al	run/133	#1202
+riscv64	test/ir_view_of_str.al	run/133	#1184
 riscv64	test/issue1065_het_eq_declared.al	run/133	#1192
 riscv64	test/issue1065_het_eq_undeclared.al	run/133	#1065
 riscv64	test/issue1081_derive_ptr_key.al	link/1	#1187
@@ -1258,7 +1259,6 @@ riscv64	test/slice_range_return.al	run/133	#1191
 riscv64	test/slice_return_byvalue.al	run/133	#1187
 riscv64	test/slice_slice_param_index.al	run/133	#1191
 riscv64	test/slice_str_array_local.al	run/133	#1184
-riscv64	test/slice_str_read.al	run/133	#1184
 riscv64	test/slice_struct_elem_len.al	run/133	#1187
 riscv64	test/slice_struct_over_arena.al	run/133	#1200
 riscv64	test/slice_toolkit.al	run/133	#1200
@@ -1609,6 +1609,7 @@ wasm	test/ir_struct_str_result.al	run/134	#1184
 wasm	test/ir_syscall_call.al	run/134	#1186
 wasm	test/ir_tail_match_struct.al	run/134	#1190
 wasm	test/ir_try_agg_payload.al	run/134	#1202
+wasm	test/ir_view_of_str.al	run/134	#1184
 wasm	test/issue1065_het_eq_declared.al	run/134	#1192
 wasm	test/issue1065_het_eq_undeclared.al	run/134	#1065
 wasm	test/issue1081_derive_ptr_key.al	run/134	#1187
