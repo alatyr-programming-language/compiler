@@ -7170,7 +7170,38 @@ main := fn() -> u64 {
   both(2)
 }
 AL
-  for n in fnval narrow locals_f64 enum_compared; do
+  mkdir -p "$d/value_blocks_agg"
+  cat > "$d/value_blocks_agg/value_blocks_agg.al" <<'AL'
+## #1149, Control Flow §3: a value `match` whose branches are blocks of several statements and whose value is a
+## struct or a `str`. The shared IR builds it; the legacy emitter carries one word out of a loop (#2245).
+P := struct { a : u64, b : u64 }
+pick := fn(x : Option(u64)) -> P {
+  p := match x {
+    Some(c) => { P(a = c, b = 1) }
+    None => {
+      z : u64 = 1
+      P(a = z, b = z)
+    }
+  }
+  p
+}
+word := fn(x : Option(u64)) -> u64 {
+  s : str = match x {
+    Some(_) => "abc"
+    None => {
+      z := "defgh"
+      z
+    }
+  }
+  s.len
+}
+main := fn() -> u64 {
+  p := pick(Option(u64).Some(29))
+  q := pick(Option(u64).None)
+  p.a + p.b + q.a + q.b + word(Option(u64).Some(0)) + word(Option(u64).None) + 2
+}
+AL
+  for n in fnval narrow locals_f64 enum_compared value_blocks_agg; do
     src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
     if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
       echo "FAIL loop_value_runs: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
@@ -7179,7 +7210,7 @@ AL
     if _e2e_runtime_failure "loop_value_runs $n" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL loop_value_runs: $n got $got want 42"; bad=1; }
   done
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 4 programs answer 42 on x86_64"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 5 programs answer 42 on x86_64"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -14119,6 +14150,25 @@ run_wat wat_labeled_value_break 25
 run_wat wat_labeled_value_break_aggregate 40
 run_wat wat_labeled_value_break_ptr_bitcast 134
 run_wat wat_labeled_value_break_global_bitcast 134
+## #1149, #1141: a branch of a value `match` or `if` is a block of any length, and each arm chooses a block or
+## a bare expression for itself. The parent refused every one of these at a line below the construct.
+run issue1149_value_blocks 42
+run_a64 issue1149_value_blocks 42
+run_rv64 issue1149_value_blocks 42
+run_wat issue1149_value_blocks 42
+fmt_test issue1149_value_blocks 42
+run issue1149_diverging_block 42
+run_a64 issue1149_diverging_block 42
+run_rv64 issue1149_diverging_block 42
+run_wat issue1149_diverging_block 42
+fmt_test issue1149_diverging_block 42
+run issue1141_mixed_arm_match 42
+run_a64 issue1141_mixed_arm_match 42
+run_rv64 issue1141_mixed_arm_match 42
+run_wat issue1141_mixed_arm_match 42
+fmt_test issue1141_mixed_arm_match 42
+build_reject_has issue1149_block_without_value "is a VALUE but GIVES NONE"
+build_reject_has issue1149_value_if_without_else "must have an \`else\`"
 ## #2193, #2049: what is used only in a `break` value, in the body of a value loop, or in the place of a
 ## field store is emitted. The parent failed each at the linker; a defaulted argument in a value loop's
 ## body was dropped instead (2 for 40).

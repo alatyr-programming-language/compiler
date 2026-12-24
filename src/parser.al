@@ -683,7 +683,7 @@ expr_null := fn() -> ptr(Expr) { unchecked bitcast(ptr(Expr), 0) }
 ## depth (0 = innermost). The EMIT side (lower) mirrors this with its own loop-frame stack, so index
 ## arithmetic lines up. `P_PEND_*` carries a pending `@label(name)` from the attribute to the loop it
 ## precedes. Depth 0 (bare break/continue) is the pre-label lowering byte-for-byte (self-host = neutral).
-## The stack is an `rt` word table, two words (name start, name length) per frame, and it grows with the
+## The stack is an `rt` word table, three words (name start, name length, `LblFrame`) per frame, and it grows with the
 ## loop nesting (#801). It used to be 64 frames that SKIPPED a push past the 64th loop while every exit
 ## still popped, so below that depth a `break name` resolved against the wrong frames.
 mut P_LBL_BASE : rt::WTab = rt::WTab(0)
@@ -698,9 +698,10 @@ lbl_depth := fn(src : usize, s : usize, n : usize) -> i64 {
   mut i := P_LOOP_SP
   while i > 0 {
     i = i - 1
-    fs := rt::wtab_get(P_LBL_BASE, rt::wtab_at(i, 2, 0))
-    fl := rt::wtab_get(P_LBL_BASE, rt::wtab_at(i, 2, 1))
+    fs := rt::wtab_get(P_LBL_BASE, rt::wtab_at(i, 3, 0))
+    fl := rt::wtab_get(P_LBL_BASE, rt::wtab_at(i, 3, 1))
     if fl != 0 and str_eq(str_at(src + fs, fl), str_at(src + s, n)) {
+      lbl_cross(i + 1)
       return i64((P_LOOP_SP - 1) - i)
     }
   }
@@ -710,16 +711,61 @@ lbl_depth := fn(src : usize, s : usize, n : usize) -> i64 {
 lbl_push := fn() {
   mut lb := P_LBL_BASE
   mut lc := P_LBL_CAP
-  rt::wtab_reserve(lb, lc, rt::wtab_words(P_LOOP_SP, 2), rt::wtab_words(P_LOOP_SP + 1, 2))
+  rt::wtab_reserve(lb, lc, rt::wtab_words(P_LOOP_SP, 3), rt::wtab_words(P_LOOP_SP + 1, 3))
   P_LBL_BASE = lb
   P_LBL_CAP = lc
-  rt::wtab_set(P_LBL_BASE, rt::wtab_at(P_LOOP_SP, 2, 0), P_PEND_S)
-  rt::wtab_set(P_LBL_BASE, rt::wtab_at(P_LOOP_SP, 2, 1), P_PEND_L)
+  rt::wtab_set(P_LBL_BASE, rt::wtab_at(P_LOOP_SP, 3, 0), P_PEND_S)
+  rt::wtab_set(P_LBL_BASE, rt::wtab_at(P_LOOP_SP, 3, 1), P_PEND_L)
+  rt::wtab_set(P_LBL_BASE, rt::wtab_at(P_LOOP_SP, 3, 2), LBL_LOOP)
   P_LOOP_SP = P_LOOP_SP + 1
   P_PEND_S = 0
   P_PEND_L = 0
 }
 lbl_pop := fn() { if P_LOOP_SP > 0 { P_LOOP_SP = P_LOOP_SP - 1 } }
+## What a frame is: a loop the source wrote, or the frame of a value block (#1149), which becomes a loop
+## only when the block needs one (`p_vblock_loop`). The source cannot see a block's frame: an unlabeled
+## `break`/`continue` passes over it, and one that does marks it crossed, because its depth counts it.
+LBL_LOOP : usize = 0
+LBL_BLOCK : usize = 1
+LBL_CROSSED : usize = 2
+lbl_push_block := fn() {
+  at := P_LOOP_SP
+  lbl_push()
+  rt::wtab_set(P_LBL_BASE, rt::wtab_at(at, 3, 2), LBL_BLOCK)
+}
+## Pop a block's frame; true when a `break`/`continue` inside it targets a loop outside it.
+lbl_pop_block := fn() -> bool {
+  lbl_pop()
+  k := rt::wtab_get(P_LBL_BASE, rt::wtab_at(P_LOOP_SP, 3, 2))
+  k == LBL_CROSSED
+}
+## Mark every block frame from index `from` up as crossed.
+lbl_cross := fn(from : usize) {
+  mut i := from
+  while i < P_LOOP_SP {
+    if rt::wtab_get(P_LBL_BASE, rt::wtab_at(i, 3, 2)) != LBL_LOOP { rt::wtab_set(P_LBL_BASE, rt::wtab_at(i, 3, 2), LBL_CROSSED) }
+    i += 1
+  }
+}
+## The depth of the nearest loop the source wrote, for an unlabeled `break`/`continue` at `pos`. With no
+## frame at all the depth is 0 and sema refuses the statement; under block frames alone it is refused
+## here, because sema would take the block's loop for one the source wrote.
+lbl_near := fn(in out pc : PC, pos : usize) -> usize {
+  mut i := P_LOOP_SP
+  mut depth : usize = 0
+  while i > 0 {
+    i = i - 1
+    if rt::wtab_get(P_LBL_BASE, rt::wtab_at(i, 3, 2)) == LBL_LOOP {
+      lbl_cross(i + 1)
+      return depth
+    }
+    depth += 1
+  }
+  if P_LOOP_SP != 0 {
+    zlo := reject_at(pc, "selfhost: `break` / `continue` OUTSIDE A LOOP: the statement stands in a block no `loop`, `while` or `for` encloses (Control Flow §7)", pos)
+  }
+  0
+}
 
 ## #544 stage 1 — WHY THE `_` ARMS IN THIS CLONE BAND ARE SPELLED OUT, AND WHY TWO OF THEM ARE NOT.
 ## `clone_expr`'s catch-all is a LOCATED REFUSAL, not a default: the three forms it absorbs
@@ -1086,9 +1132,9 @@ set_arm_body := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), b : ptr(Expr), br :
   o := deref(arm_p(h))
   deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = b, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = o.body_stmts, hi = o.hi, braced = br)
 }
-set_arm_body_stmts := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), bs : Option(ptr(mut Stmt))) {
+set_arm_body_stmts := fn(a : ptr(mut rt::Arena), h : ptr(mut Arm), bs : Option(ptr(mut Stmt)), br : bool) {
   o := deref(arm_p(h))
-  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = bs, hi = o.hi, braced = o.braced)
+  deref(arm_p(h)) = Arm(wild = o.wild, lit = o.lit, body = o.body, next = o.next, vs = o.vs, vl = o.vl, binds_head = o.binds_head, body_stmts = bs, hi = o.hi, braced = br)
 }
 
 ## Read a scalar-literal pattern ENDPOINT under the cursor and advance past it (Control Flow §5.4):
@@ -1836,6 +1882,309 @@ unm_num_end := fn(e : ptr(Expr)) -> usize {
   }
   r
 }
+## ── value blocks (#1149, #1141) ──
+## A block is an expression whose value is its final expression (Grammar §3.1, Control Flow §3), and a
+## block whose final statement diverges has type `Never`. `{ e }` alone is `e`. Any other value block is
+## built as a loop that ends on its first turn: `{ s; e }` is `loop { s; break e }`, a value `if` or
+## `match` with such a branch is one loop around the statement form with a `break` closing each branch
+## that gives a value, and a diverging branch has no `break`. Every backend already carries a value
+## `loop` of any type, so no other pass has a second form to know. The node is marked
+## (`ast::block_mark`), so `fmt` writes the block back as it stood.
+##
+## One branch of a value `if` / `match`, or one block: a single expression `e` (`block` false), or the
+## statement list `stmts` its loop runs, closed by its own `break` unless it diverges.
+VBody := struct { e : ptr(mut Expr), stmts : Option(ptr(mut Stmt)), block : bool }
+
+## How the loop body `h` leaves the loop `depth` levels out: by no `break`, by one with no value, or by
+## one with a value.
+LoopExit := enum { LxNever, LxPlain, LxValue }
+lx_join := fn(x : LoopExit, y : LoopExit) -> LoopExit {
+  match x {
+    LxNever => { return y }
+    LxPlain => { match y { LxNever => { return x }; LxPlain => { return x }; LxValue => { return y } } }
+    LxValue => { return x }
+  }
+  x
+}
+p_loop_exit := fn(h : Option(ptr(mut Stmt)), depth : usize) -> LoopExit {
+  mut r : LoopExit = LoopExit.LxNever
+  mut s : Option(ptr(mut Stmt)) = h
+  loop {
+    match s {
+      Some(sq) => {
+        st := deref(stmt_p(Stmt, sq))
+        mut x : LoopExit = LoopExit.LxNever
+        match st {
+          Stmt::Break(bv, bd, nx) => {
+            ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
+            if bd == depth { x = if unchecked bitcast(usize, bv) != 0 { LoopExit.LxValue } else { LoopExit.LxPlain } }
+          }
+          Stmt::If(c, th, el, nx) => { xt : LoopExit = p_loop_exit(th, depth); xe : LoopExit = p_loop_exit(el, depth); x = lx_join(xt, xe) }
+          Stmt::Unchecked(b, nx) => { x = p_loop_exit(b, depth) }
+          Stmt::AllocWith(ae, b, nx) => { x = p_loop_exit(b, depth) }
+          Stmt::While(c, b, nx) => { x = p_loop_exit(b, depth + 1) }
+          Stmt::Loop(b, nx) => { x = p_loop_exit(b, depth + 1) }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => { x = p_loop_exit(b, depth + 1) }
+          Stmt::Match(sc, ah, nx) => { x = p_arms_exit(ah, depth) }
+          Stmt::CompMatch(sc, ah, nx) => { x = p_arms_exit(ah, depth) }
+          Stmt::CompIf(c, th, el, nx) => { xt : LoopExit = p_loop_exit(th, depth); xe : LoopExit = p_loop_exit(el, depth); x = lx_join(xt, xe) }
+          Stmt::CompFor(vs, vl, it, b, nx) => { x = p_loop_exit(b, depth) }
+          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { x = p_loop_exit(b, depth) }
+          Stmt::Assign | Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign
+            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Continue | Stmt::ExprStmt => {}
+        }
+        r = lx_join(r, x)
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  r
+}
+p_arms_exit := fn(ah : Option(ptr(mut Arm)), depth : usize) -> LoopExit {
+  mut r : LoopExit = LoopExit.LxNever
+  mut g : Option(ptr(mut Arm)) = ah
+  loop {
+    match g {
+      Some(gq) => {
+        am := deref(arm_p(gq))
+        x : LoopExit = p_loop_exit(am.body_stmts, depth)
+        r = lx_join(r, x)
+        g = am.next
+      }
+      None => { break }
+    }
+  }
+  r
+}
+lx_is_never := fn(x : LoopExit) -> bool { match x { LxNever => { true }; LxPlain | LxValue => { false } } }
+
+## The statement a DIVERGING expression is: a `loop` no `break` leaves has type `Never`, so nothing reads
+## a value from it. `None` for any other expression.
+p_never_stmt := fn(pc : PC, e : ptr(Expr)) -> Option(ptr(mut Stmt)) {
+  match deref(e) {
+    Expr::Loop(b) => {
+      x : LoopExit = p_loop_exit(b, 0)
+      if not lx_is_never(x) { return Option.None }
+      s := snode(pc.arena, Stmt.Loop(b, Option.None))
+      ls := expr_label_span(e)
+      stmt_label_mark(s, ls.s, ls.n)
+      ast::stmt_block_mark(s, ast::expr_block_kind(e))
+      return Option.Some(s)
+    }
+    Expr::Unchecked(inner) => {
+      so : Option(ptr(mut Stmt)) = p_never_stmt(pc, inner)
+      match so {
+        Some(i) => { u := snode(pc.arena, Stmt.Unchecked(Option.Some(i), Option.None)); return Option.Some(u) }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+  }
+  Option.None
+}
+## The branch the expression `e` is.
+vbody_of := fn(pc : PC, e : ptr(mut Expr)) -> VBody {
+  so : Option(ptr(mut Stmt)) = p_never_stmt(pc, e)
+  match so {
+    Some(s) => { return VBody(e = e, stmts = so, block = true) }
+    None => {}
+  }
+  VBody(e = e, stmts = Option.None, block = false)
+}
+p_vexpr := fn(in out pc : PC) -> VBody { e := p_or(pc); vbody_of(pc, e) }
+## The statements of branch `b`: a single expression is the `break` that yields it.
+vbody_stmts := fn(pc : PC, b : VBody) -> Option(ptr(mut Stmt)) {
+  if b.block { return b.stmts }
+  Option.Some(p_block_value(pc, b.e))
+}
+## The `break` that yields a value block's final expression.
+p_block_value := fn(pc : PC, e : ptr(Expr)) -> ptr(mut Stmt) {
+  s := snode(pc.arena, Stmt.Break(e, 0, Option.None))
+  ast::stmt_block_mark(s, ast::BLOCK_PLAIN)
+  s
+}
+p_vblock_loop := fn(pc : PC, h : Option(ptr(mut Stmt)), kind : usize) -> ptr(mut Expr) {
+  l := newnode(pc.arena, Expr.Loop(h))
+  ast::expr_block_mark(l, kind)
+  l
+}
+## A `{ … }` in value position, the cursor on its `{`.
+p_vblock := fn(in out pc : PC) -> ptr(mut Expr) {
+  lbl_push_block()
+  b : VBody = p_vbody(pc)
+  crossed := lbl_pop_block()
+  if not crossed and not b.block { return b.e }
+  p_vblock_loop(pc, vbody_stmts(pc, b), ast::BLOCK_PLAIN)
+}
+p_value_if := fn(pc : PC, c : ptr(Expr), t : VBody, f : VBody, crossed : bool) -> ptr(mut Expr) {
+  if not crossed and not t.block and not f.block { return newnode(pc.arena, Expr.If(c, t.e, f.e)) }
+  th : Option(ptr(mut Stmt)) = vbody_stmts(pc, t)
+  el : Option(ptr(mut Stmt)) = vbody_stmts(pc, f)
+  s := snode(pc.arena, Stmt.If(c, th, el, Option.None))
+  p_vblock_loop(pc, Option.Some(s), ast::BLOCK_BRANCHES)
+}
+## The arms of an OR-pattern share one body, so they share its statements too.
+p_value_match := fn(pc : PC, scrut : ptr(Expr), arms : Option(ptr(mut Arm)), blocks : bool) -> ptr(mut Expr) {
+  if not blocks { return newnode(pc.arena, Expr.Match(scrut, arms)) }
+  mut pbody := expr_null()
+  mut pstmts : Option(ptr(mut Stmt)) = Option.None
+  mut g : Option(ptr(mut Arm)) = arms
+  loop {
+    match g {
+      Some(gq) => {
+        am := deref(arm_p(gq))
+        if am.body != pbody {
+          pbody = am.body
+          pstmts = am.body_stmts
+          match am.body_stmts { Some(bs) => {}; None => { pstmts = Option.Some(p_block_value(pc, am.body)) } }
+        }
+        dummy := newnode(pc.arena, Expr.Num(0, 0, 0))
+        set_arm_body(pc.arena, gq, dummy, am.braced)
+        set_arm_body_stmts(pc.arena, gq, pstmts, am.braced)
+        g = am.next
+      }
+      None => { break }
+    }
+  }
+  s := snode(pc.arena, Stmt.Match(scrut, arms, Option.None))
+  p_vblock_loop(pc, Option.Some(s), ast::BLOCK_BRANCHES)
+}
+
+## The token after the first `{ … }` at or after token `i` that no `(` or `[` encloses.
+p_after_block := fn(pc : PC, i : usize) -> usize {
+  nt := ntoks(pc)
+  mut j := i
+  mut group : usize = 0
+  mut braces : usize = 0
+  while j < nt {
+    k := usize(tok_at(pc, j).kind)
+    ## kind-literal-ok: the bracket kinds `(` 10 `)` 11 `{` 12 `}` 13 `[` 14 `]` 15, as in p_factor
+    if k == 10 or k == 14 { group = group + 1 }
+    ## kind-literal-ok: as above
+    else if (k == 11 or k == 15) and group != 0 { group = group - 1 }
+    ## kind-literal-ok: as above
+    else if k == 12 and (group == 0 or braces != 0) { braces = braces + 1 }
+    ## kind-literal-ok: as above
+    else if k == 13 and braces != 0 {
+      braces = braces - 1
+      if braces == 0 { return j + 1 }
+    }
+    j += 1
+  }
+  nt
+}
+## Is the `if` / `match` / `loop` / `unchecked { … }` / block under the cursor the FINAL element of its
+## block, and so its value? An `if` is one only with a final `else`.
+p_tail_construct := fn(pc : PC) -> bool {
+  mut j := pc.idx
+  if tok_kw(pc, "if") {
+    j = p_after_block(pc, j)
+    mut total := false
+    while tok_kw_at(pc, j, "else") {
+      total = not tok_kw_at(pc, j + 1, "if")
+      j = p_after_block(pc, j + 1)
+    }
+    if not total { return false }
+  } else {
+    if cur(pc).kind == 33 { j = j + 5 }   ## kind-literal-ok: `@`, the head of `@label(name)`
+    ## kind-literal-ok: '{', the bracket kinds as in p_factor
+    if not (tok_kw_at(pc, j, "match") or tok_kw_at(pc, j, "loop") or tok_kw_at(pc, j, "unchecked") or tok_at(pc, j).kind == 12) { return false }
+    j = p_after_block(pc, j)
+  }
+  nt := ntoks(pc)
+  while j < nt and tok_at(pc, j).kind == 30 { j += 1 }   ## kind-literal-ok: ';'
+  j < nt and tok_at(pc, j).kind == 13                    ## kind-literal-ok: '}'
+}
+## Is an arm's body the block under the cursor? `{ a } + b` is an expression that begins with a block:
+## after an arm's block comes a separator, the end, or the next pattern.
+p_arm_block := fn(pc : PC) -> bool {
+  if cur(pc).kind != 12 { return false }   ## kind-literal-ok: '{'
+  j := p_after_block(pc, pc.idx)
+  if j >= ntoks(pc) { return true }
+  k := usize(tok_at(pc, j).kind)
+  if k == 2 { return tok_kw_at(pc, j, "comptime") }   ## kind-literal-ok: a keyword
+  ## kind-literal-ok: EOF ident int str `,` `}` `-` `;` char — the ends of an arm and the heads of a pattern
+  k == 0 or k == 1 or k == 3 or k == 4 or k == 9 or k == 13 or k == 17 or k == 30 or k == 41
+}
+
+## A braced value body, from its `{` through its `}`.
+p_vbody := fn(in out pc : PC) -> VBody {
+  pc.idx = pc.idx + 1                 ## '{'
+  P_DEFER_DEPTH = P_DEFER_DEPTH + 1
+  mut head : Option(ptr(mut Stmt)) = Option.None
+  mut tail : Option(ptr(mut Stmt)) = Option.None
+  mut val : Option(ptr(mut Expr)) = Option.None
+  while cur(pc).kind != 13 and cur(pc).kind != 0 {   ## kind-literal-ok: '}' and EOF
+    if cur(pc).kind == 30 { pc.idx = pc.idx + 1; continue }   ## kind-literal-ok: ';'
+    mut s : Option(ptr(mut Stmt)) = Option.None
+    if stmt_starts(pc) and not p_tail_construct(pc) {
+      s = Option.Some(p_stmt(pc))
+    } else {
+      e := p_or(pc)
+      while cur(pc).kind == 30 { pc.idx = pc.idx + 1 }        ## kind-literal-ok: ';'
+      if cur(pc).kind == 13 {                                 ## kind-literal-ok: '}'
+        s = p_never_stmt(pc, e)
+        match s { Some(ns) => {}; None => { val = Option.Some(e) } }
+      } else {
+        s = Option.Some(snode(pc.arena, Stmt.ExprStmt(e, Option.None)))
+      }
+    }
+    match s {
+      Some(sq) => {
+        match tail { Some(tl0) => { set_stmt_next(pc.arena, stmt_last(tl0), s) }; None => { head = s } }
+        tail = s
+      }
+      None => {}
+    }
+  }
+  P_DEFER_DEPTH = P_DEFER_DEPTH - 1
+  match val {
+    Some(v) => {
+      pc.idx = pc.idx + 1             ## '}'
+      match tail {
+        Some(tl1) => { set_stmt_next(pc.arena, stmt_last(tl1), Option.Some(p_block_value(pc, v))) }
+        None => { return VBody(e = v, stmts = Option.None, block = false) }
+      }
+    }
+    None => {
+      if cur(pc).kind == 0 {          ## kind-literal-ok: EOF
+        zeo := reject_eof(pc, "selfhost: the input ends inside a block that is a VALUE - its `}` is missing (a truncated file, a partial copy, or a bad merge)")
+      }
+      if not p_last_diverges(tail) {
+        znv := reject_here(pc, "selfhost: this block is a VALUE but GIVES NONE: a block's value is its final expression, and this one is empty or ends in a declaration, an assignment, a `defer`, a `while`, a `for`, or an `if` with no `else` (Grammar §3.1, Control Flow §3) - end the block with the value")
+      }
+      pc.idx = pc.idx + 1             ## '}'
+    }
+  }
+  dv := newnode(pc.arena, Expr.Num(0, 0, 0))
+  VBody(e = dv, stmts = head, block = true)
+}
+## Does the statement `t` (a block's last) never complete? (Control Flow §3)
+p_last_diverges := fn(t : Option(ptr(mut Stmt))) -> bool {
+  match t {
+    Some(tq) => {
+      lq := stmt_last(tq)
+      st := deref(stmt_p(Stmt, lq))
+      match st {
+        Stmt::Return | Stmt::Break | Stmt::Continue => { return true }
+        Stmt::Loop(b, nx) => { x : LoopExit = p_loop_exit(b, 0); return lx_is_never(x) }
+        Stmt::Unchecked(b, nx) => { return p_last_diverges(b) }
+        Stmt::AllocWith(ae, b, nx) => { return p_last_diverges(b) }
+        Stmt::If(c, th, el, nx) => { return p_last_diverges(th) and p_last_diverges(el) }
+        Stmt::Match | Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::For | Stmt::DerefAssign
+          | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::ExprStmt
+          | Stmt::CompIf | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => {}
+      }
+    }
+    None => {}
+  }
+  false
+}
+
 p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## THE ROOT OF THE BALANCED-TRUNCATION SEGVs. `p_factor` is the only place a VALUE is read, and
     ## none of its branches matches the EOF sentinel (kind 0), so the fall-through at the bottom
@@ -2097,9 +2446,11 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       if cur(pc).kind != 12 {
         zif := reject_here(pc, "selfhost: an `if` CONDITION must be followed by a braced branch `{ ... }` - the input ends or continues with something else, so the condition has no body (a truncated file, a partial copy, or a bad merge)")
       }
-      pc.idx = pc.idx + 1                 ## '{'
-      then := p_or(pc)
-      pc.idx = pc.idx + 1                 ## '}'
+      lbl_push_block()
+      then := p_vbody(pc)
+      if not tok_kw(pc, "else") {
+        zel := reject_here(pc, "selfhost: an `if` that is a VALUE must have an `else`: without one the `if` gives no value when its condition is false (Control Flow §4)")
+      }
       pc.idx = pc.idx + 1                 ## 'else'
       ## `else if …` in EXPRESSION position: the else BRANCH is itself an if-EXPRESSION, so recurse
       ## rather than demanding a `{`. Without this the three blind skips below consumed the `if` as
@@ -2111,12 +2462,13 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## else …` chain now parses on both paths.
       if tok_kw(pc, "if") {
         eif := p_factor(pc)
-        return newnode(pc.arena, Expr.If(cond, then, eif))
+        return p_value_if(pc, cond, then, vbody_of(pc, eif), lbl_pop_block())
       }
-      pc.idx = pc.idx + 1                 ## '{'
-      els := p_or(pc)
-      pc.idx = pc.idx + 1                 ## '}'
-      return newnode(pc.arena, Expr.If(cond, then, els))
+      if cur(pc).kind != 12 {   ## kind-literal-ok: '{', the bracket kinds as in p_factor
+        zeb := reject_here(pc, "selfhost: an `else` must be followed by a braced branch `{ ... }` or an `if` (Control Flow §4)")
+      }
+      els := p_vbody(pc)
+      return p_value_if(pc, cond, then, els, lbl_pop_block())
     }
     ## `match <cmp> { <int|_> => <cmp> ; … }` — arms in an arena-linked list (38 `=>`,
     ## 30 `;`, `_` wildcard ident). The form the self-host lexer's own dispatch uses.
@@ -2134,6 +2486,8 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       pc.idx = pc.idx + 1                 ## '{'
       mut armh : Option(ptr(mut Arm)) = Option.None
       mut armt : Option(ptr(mut Arm)) = Option.None
+      mut ablocks := false                ## an arm body needs the match's loop (`p_value_match`)
+      lbl_push_block()
       while cur(pc).kind != 13 and cur(pc).kind != 0 {
         mut w : u8 = 0
         mut lit := 0
@@ -2215,16 +2569,16 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           }
         }
         pc.idx = pc.idx + 1              ## '=>'
-        ## `=> { e }` vs `=> e`: `p_or` keeps only `e`, so record the brace for `fmt` (TOOL-23).
-        ## Both ends are checked, so `{ a } + b` (a block as the first operand) is not a braced body.
-        abopen := cur(pc).kind == 12     ## kind-literal-ok: '{', the bracket kinds as in p_factor
-        abody := p_or(pc)
-        abraced := abopen and tok_at(pc, pc.idx - 1).kind == 13   ## kind-literal-ok: '}', as above
+        ## `=> { e }` vs `=> e`: only `e` is kept, so record the brace for `fmt` (TOOL-23).
+        abraced := p_arm_block(pc)
+        abody := if abraced { p_vbody(pc) } else { p_vexpr(pc) }
+        if abody.block { ablocks = true }
         ## wire the shared body onto every alternative and splice the chain into the arm list, in order.
         mut g : Option(ptr(mut Arm)) = Option.Some(first)
         loop { match g { Some(gq) => {
           gm := deref(arm_p(gq))
-          set_arm_body(pc.arena, gq, abody, abraced)
+          set_arm_body(pc.arena, gq, abody.e, abraced)
+          if abody.block { set_arm_body_stmts(pc.arena, gq, abody.stmts, abraced) }
           match armt { Some(armt0) => { set_arm_next(pc.arena, armt0, gq) }; None => { armh = Option.Some(gq) } }
           armt = Option.Some(gq)
           g = gm.next
@@ -2233,7 +2587,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         }
       }
       pc.idx = pc.idx + 1                 ## '}'
-      return newnode(pc.arena, Expr.Match(scrut, armh))
+      return p_value_match(pc, scrut, armh, lbl_pop_block() or ablocks)
     }
     ## POINTER intrinsics `ptr(<place>)` / `deref(<ptr>)` — a `::`-path call whose
     ## head ident is `mem` and tail ident is `addr` or `val` (kinds: 1 ident, 7 `::`, 10 `(`,
@@ -2688,6 +3042,8 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       }
       return newnode(pc.arena, Expr.Var(t.start, t.len))
     }
+    ## a block in value position (`x := { s; e }`, an `unchecked { … }` region)
+    if cur(pc).kind == 12 { return p_vblock(pc) }   ## kind-literal-ok: '{', the bracket kinds as here
     ## '(' expr ')'  — a parenthesized expression, OR a TUPLE literal `(a, b, …)` (a `,` follows the
     ## first element). A tuple is an N-word aggregate, so it is built as an `ArrayLit` (the same node
     ## as `[a, b]`) and reuses the array machinery — element `N` is read by the `t.N` postfix
@@ -3648,7 +4004,82 @@ match_is_stmt_form := fn(pc : PC) -> bool {
   while i < nt and tok_at(pc, i).kind != 38 { i = i + 1 }
   ## i is at the first '=>' (or past end); a braced arm body (`{` after) is a statement match
   if i + 1 >= nt { return false }
-  tok_at(pc, i + 1).kind == 12
+  if tok_at(pc, i + 1).kind == 12 { return true }
+  ## A bare first arm does not settle it (#1141): in `match k { 0 => f(); _ => { n = 1 } }` a LATER arm's
+  ## block is a statement list. A later block of one expression leaves the match a value one.
+  arms_hold_stmts(pc, i)
+}
+## Does an arm at or after token `i`, up to the `}` that closes the arms, have a statement list as its
+## body, or a bare `match` / `if` that holds one? `P => match b { Q => { n = 1 }; _ => { } }` is a
+## statement arm written without braces.
+arms_hold_stmts := fn(pc : PC, i : usize) -> bool {
+  nt := ntoks(pc)
+  mut j := i
+  mut depth : usize = 0
+  while j < nt {
+    k := usize(tok_at(pc, j).kind)
+    if k == 38 and depth == 0 and construct_holds_stmts(pc, j + 1) { return true }   ## kind-literal-ok: '=>'
+    if k == 10 or k == 12 or k == 14 { depth = depth + 1 }         ## kind-literal-ok: '(' '{' '['
+    if k == 11 or k == 13 or k == 15 {                             ## kind-literal-ok: ')' '}' ']'
+      if depth == 0 { return false }
+      depth = depth - 1
+    }
+    j += 1
+  }
+  false
+}
+## Is the arm body at token `i` a statement: a block holding a statement list, or a `match` / `if` with a
+## branch that does, or an `if` without a final `else`?
+construct_holds_stmts := fn(pc : PC, i : usize) -> bool {
+  if tok_at(pc, i).kind == 12 { return block_is_stmt_list(pc, i) }   ## kind-literal-ok: '{'
+  if tok_kw_at(pc, i, "match") { return arms_hold_stmts(pc, p_open_brace(pc, i) + 1) }
+  if not tok_kw_at(pc, i, "if") { return false }
+  mut j := i
+  loop {
+    if block_is_stmt_list(pc, p_open_brace(pc, j)) { return true }
+    j = p_after_block(pc, j)
+    if not tok_kw_at(pc, j, "else") { return true }
+    if not tok_kw_at(pc, j + 1, "if") { return block_is_stmt_list(pc, j + 1) }
+    j += 1
+  }
+  false
+}
+## The first `{` at or after token `i` that no `(` or `[` encloses.
+p_open_brace := fn(pc : PC, i : usize) -> usize {
+  nt := ntoks(pc)
+  mut j := i
+  mut group : usize = 0
+  while j < nt {
+    k := usize(tok_at(pc, j).kind)
+    if k == 12 and group == 0 { return j }                         ## kind-literal-ok: '{'
+    if k == 10 or k == 14 { group = group + 1 }                    ## kind-literal-ok: '(' '['
+    if (k == 11 or k == 15) and group != 0 { group = group - 1 }   ## kind-literal-ok: ')' ']'
+    j += 1
+  }
+  nt
+}
+## Does the block whose `{` is token `i` hold a statement list rather than one expression: is it empty,
+## does a statement head open it, or do two elements stand side by side (the test `if_is_stmt_form` makes)?
+block_is_stmt_list := fn(pc : PC, i : usize) -> bool {
+  nt := ntoks(pc)
+  if stmt_starts_at(pc, i + 1) or tok_at(pc, i + 1).kind == 13 { return true }   ## kind-literal-ok: '}'
+  mut j := i + 1
+  mut depth : usize = 0
+  mut prev : usize = 0
+  while j < nt {
+    k := usize(tok_at(pc, j).kind)
+    if depth == 0 {
+      if k == 13 { return false }                                  ## kind-literal-ok: '}'
+      if k == 30 { return true }                                   ## kind-literal-ok: ';'
+      ## kind-literal-ok: a value ends (ident int str ')' ']') and the next one starts (ident kw int str)
+      if (prev == 1 or prev == 3 or prev == 4 or prev == 11 or prev == 15) and (k == 1 or k == 3 or k == 4 or (k == 2 and not tok_kw_at(pc, j, "and") and not tok_kw_at(pc, j, "or"))) { return true }
+    }
+    if k == 10 or k == 12 or k == 14 { depth = depth + 1 }         ## kind-literal-ok: '(' '{' '['
+    if (k == 11 or k == 13 or k == 15) and depth != 0 { depth = depth - 1 }   ## kind-literal-ok: ')' '}' ']'
+    prev = k
+    j += 1
+  }
+  false
 }
 
 ## A function-body statement (used inside a fn binding's `{ … }`): `while <cmp> { <stmts> }`,
@@ -4317,6 +4748,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## the target; otherwise it (and the rest) is the value expression. Depth 0 + no value = the classic
   ## bare `break` (byte-identical lowering).
   if tok_kw(pc, "break") {
+    bpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'break'
     mut bdepth : usize = 0
     mut break_label_s : usize = 0
@@ -4325,6 +4757,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       d := lbl_depth(unchecked bitcast(usize, pc.src), cur(pc).start, cur(pc).len)
       if d >= 0 { bdepth = usize(d); break_label_s = cur(pc).start; break_label_l = cur(pc).len; pc.idx = pc.idx + 1 }   ## consume the label name
     }
+    if break_label_l == 0 { bdepth = lbl_near(pc, bpos) }
     mut bval := expr_null()
     if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc) }
     bstmt := snode(pc.arena, Stmt.Break(bval, bdepth, Option.None))
@@ -4334,6 +4767,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## `continue [name]` — skip to the next iteration of the target loop (§7.1). `continue name` targets a
   ## labeled LOOP; a bare `continue` targets the nearest loop (depth 0). Carries no value (§7.2).
   if tok_kw(pc, "continue") {
+    cpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'continue'
     mut cdepth : usize = 0
     mut continue_label_s : usize = 0
@@ -4342,6 +4776,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       d := lbl_depth(unchecked bitcast(usize, pc.src), cur(pc).start, cur(pc).len)
       if d >= 0 { cdepth = usize(d); continue_label_s = cur(pc).start; continue_label_l = cur(pc).len; pc.idx = pc.idx + 1 }
     }
+    if continue_label_l == 0 { cdepth = lbl_near(pc, cpos) }
     cstmt := snode(pc.arena, Stmt.Continue(cdepth, Option.None))
     stmt_label_mark(cstmt, continue_label_s, continue_label_l)
     return cstmt
@@ -4490,14 +4925,26 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
         }
       }
       pc.idx = pc.idx + 1               ## '=>'
-      pc.idx = pc.idx + 1               ## '{'
-      sbody := p_stmts(pc)              ## arm body is a STATEMENT LIST
-      pc.idx = pc.idx + 1               ## '}'
+      ## arm body is a STATEMENT LIST in braces, or a bare expression, a list of that one element (#1141)
+      sbraced := cur(pc).kind == 12     ## kind-literal-ok: '{', the bracket kinds as in p_factor
+      mut sbody : Option(ptr(mut Stmt)) = Option.None
+      if sbraced {
+        pc.idx = pc.idx + 1             ## '{'
+        sbody = p_stmts(pc)
+        pc.idx = pc.idx + 1             ## '}'
+      } else {
+        if construct_holds_stmts(pc, pc.idx) {
+          sbody = Option.Some(p_stmt(pc))
+        } else {
+          sbe := p_or(pc)
+          sbody = Option.Some(snode(pc.arena, Stmt.ExprStmt(sbe, Option.None)))
+        }
+      }
       ## wire the shared statement body onto every alternative and splice the chain into the arm list.
       mut g : Option(ptr(mut Arm)) = Option.Some(first)
       loop { match g { Some(gq) => {
         gm := deref(arm_p(gq))
-        set_arm_body_stmts(pc.arena, gq, sbody)
+        set_arm_body_stmts(pc.arena, gq, sbody, sbraced)
         match armt { Some(armt0) => { set_arm_next(pc.arena, armt0, gq) }; None => { armh = Option.Some(gq) } }
         armt = Option.Some(gq)
         g = gm.next
