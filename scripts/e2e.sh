@@ -6193,6 +6193,30 @@ main := fn() -> u64 {
 EOF
   held_run_x86 issue1851_same_brand 42 "$d"
 }
+## #1851 — a type argument the program writes out is taken whole, however long and deep: 40 structs in a
+## nested `Pair(…)` are 1952 bytes and 39 levels. The parent compiles `so(ptr(T))` there and gives a wrong
+## `so(Box(T))`; a substitution that copied 512 bytes of it never ended.
+issue1851_long_argument_test() {
+  local d="$T/issue1851_long_argument" i s t=""
+  for ((i = 0; i < 40; i++)); do
+    printf -v s 'S%02d_a_rather_long_struct_name_for_width_x' "$i"
+    echo "$s := struct { a : u64 }"
+    if [ -z "$t" ]; then t="$s"; else t="Pair($t, $s)"; fi
+  done > "$d.al"
+  cat >> "$d.al" <<EOF
+Pair := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+Box := fn(A : type) -> type { struct { a : A, b : u64 } }
+so := fn(T : type) -> u64 { return u64(size(T)) }
+p := fn(T : type) -> u64 { return so(ptr(T)) }
+b := fn(T : type) -> u64 { return so(Box(T)) }
+main := fn() -> u64 {
+  if p($t) != 8 { return 1 }
+  if b($t) != 328 { return 2 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_long_argument 42 "$d.al"
+}
 ## #1851 — a generic that calls itself at an ever larger type is refused where it writes that type.
 issue1851_growing_argument_test() {
   local f="$T/issue1851_growing.al" out rc
@@ -10690,6 +10714,7 @@ issue2396_size_of_composed_type_test
 issue2396_unknown_argument_test
 issue1851_same_name_test
 issue1851_same_brand_test
+issue1851_long_argument_test
 issue1851_growing_argument_test
 issue1851_composed_type_argument_test
 issue2395_size_type_param_test
