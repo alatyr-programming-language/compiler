@@ -4168,6 +4168,63 @@ PROGRAMS
   fmt_comments_check fmt_planted_comment "$fd/planted.al" "$1" "$2"
 }
 
+# A source without a final newline is formatted like the same source with one, and once: the scans that
+# recover the text the AST does not hold read to the end of the line, and what the compiler keeps behind
+# the source must not be taken for a part of it.
+fmt_no_final_newline_test() {
+  local fd="$T/e2e_fmtnonl" decl n=0
+  rm -rf "$fd"; mkdir -p "$fd"
+  while IFS= read -r decl; do
+    n=$((n+1))
+    printf 'a := 1\n%s' "$decl" > "$fd/bare.al"
+    printf 'a := 1\n%s\n' "$decl" > "$fd/ended.al"
+    "$CC" fmt "$fd/bare.al" > "$fd/pass1.al" 2>"$fd/err" || { echo "FAIL fmt_no_final_newline: refused [$decl]"; fail=1; return; }
+    [ -s "$fd/err" ] && { echo "FAIL fmt_no_final_newline: [$decl]: $(head -1 "$fd/err")"; fail=1; return; }
+    "$CC" fmt "$fd/ended.al" > "$fd/want.al" 2>/dev/null || { echo "FAIL fmt_no_final_newline: refused with a newline [$decl]"; fail=1; return; }
+    cmp -s "$fd/pass1.al" "$fd/want.al" || { echo "FAIL fmt_no_final_newline: not the text the same source with a newline gets [$decl]"; fail=1; return; }
+    "$CC" fmt "$fd/pass1.al" > "$fd/pass2.al" 2>/dev/null
+    cmp -s "$fd/pass1.al" "$fd/pass2.al" || { echo "FAIL fmt_no_final_newline: NOT idempotent [$decl]"; fail=1; return; }
+  done <<'DECLS'
+m   :=   lib::sub
+N   :=   u32.require(is_nz)
+K   :=   100   when target.arch == Arch.x86_64
+K : u64   =   100   when true
+S   :=   struct { a : u64 }   when true
+E   :=   enum { A, B }   when true
+f   :=   fn() -> u64 { 1 }
+f   :=   @extern("x")   fn(a : u64) -> u64
+(a, b)   :=   rt
+DECLS
+  echo "ok   fmt_no_final_newline: $n declarations end a file without a newline as they do with one"
+}
+
+# A comment at the bottom of deep nesting makes every level around it multi-line. Each level is laid out
+# once: laid out in the one-line trial of each level above it as well, 18 nested calls took 12 s, and 40
+# would take years. The bound is far above the second the row needs.
+fmt_deep_comment_test() { # levels
+  local fd="$T/e2e_fmtdeep" kind
+  rm -rf "$fd"; mkdir -p "$fd"
+  for kind in call lambda if match group; do
+    awk -v n="$1" -v kind="$kind" 'BEGIN {
+      if (kind == "call") { a = "f("; b = ")" }
+      if (kind == "lambda") { a = "ap(fn(v : u64) -> u64 { "; b = " }, 1)" }
+      if (kind == "if") { a = "if c { "; b = " } else { 2 }" }
+      if (kind == "match") { a = "match e { A => "; b = "; B => 2 }" }
+      if (kind == "group") { a = "1 * (2 + "; b = ")" }
+      s = "main := fn() -> u64 {\n  x := "
+      for (i = 0; i < n; i++) s = s a
+      s = s "1 # deep\n"
+      for (i = 0; i < n; i++) s = s b
+      print s "\n  x\n}"
+    }' > "$fd/$kind.al"
+    timeout 60 "$CC" fmt "$fd/$kind.al" > "$fd/pass1.al" 2>"$fd/err" || { echo "FAIL fmt_deep_comment: $1 levels of $kind: rc=$? [$(head -c 200 "$fd/err")]"; fail=1; return; }
+    grep -q ' # deep$' "$fd/pass1.al" || { echo "FAIL fmt_deep_comment: $1 levels of $kind: the comment is lost"; fail=1; return; }
+    timeout 60 "$CC" fmt "$fd/pass1.al" > "$fd/pass2.al" 2>/dev/null
+    cmp -s "$fd/pass1.al" "$fd/pass2.al" || { echo "FAIL fmt_deep_comment: $1 levels of $kind: NOT idempotent"; fail=1; return; }
+  done
+  echo "ok   fmt_deep_comment: a comment under $1 levels of calls, fn values, ifs, matches and groups"
+}
+
 fmt_package_test() {
   pd="$T/e2e_fmtpkg"
   rm -rf "$pd"; mkdir -p "$pd/src/nested"
@@ -10291,6 +10348,8 @@ fmt_crossmod_test
 fmt_package_test
 fmt_moved_comment_test 300
 fmt_planted_comment_test 4000 450
+fmt_no_final_newline_test
+fmt_deep_comment_test 40
 flush_status_test
 arena_init_mmap_failure_test
 fmt_large_input_test 1200000 42

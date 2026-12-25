@@ -8014,6 +8014,10 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## on the next line — stays this address; the name costs a few bytes of a 16 MiB reservation. The
   ## PC's own `mod_s`/`mod_l` stay 0/0 on purpose: they are stamped onto every `Decl`, and fmt's
   ## OUTPUT must not change.
+  ##
+  ## A line break goes between the two: the scans that recover source text run to the end of a line, and
+  ## in a file without a final newline they would read the name as part of its last declaration.
+  strbuf::push_byte(bld, 10)
   fmns := strbuf::buf_len(bld)
   fscap := d_path_seps(path)
   mut fseps := rt::vec_cap(tar, fscap)

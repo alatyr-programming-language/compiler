@@ -394,6 +394,48 @@ fmt_str_scalars := fn(s : str) -> usize {
   n
 }
 
+## ---- One-line trials -----------------------------------------------------------------------------
+##
+## The render of a construct on one line is a TRIAL: its verdict (`fmt_wrap_needed_res`,
+## `fmt_chain_wrap_needed`, `fmt_oneline_kept`) keeps it or throws it away. A construct that must break a
+## line inside a trial decides that trial, and every trial around it, whatever follows. So it is not
+## laid out there: it dooms the trials, nothing more is rendered until the outermost one is thrown away,
+## and it is laid out once its own turn comes. Laid out in each trial, it would be rendered twice per
+## level of nesting, which is exponential in the depth.
+mut TRIALS : usize = 0
+mut DOOMED : bool = false
+
+fmt_trial_begin := fn() { TRIALS += 1 }
+
+## Must the trial that ends here be thrown away, `need` being its own verdict? Inside another trial the
+## answer is no: there is nothing to lay out yet, and the outer trial is doomed instead.
+fmt_trial_failed := fn(need : bool) -> bool {
+  TRIALS -= 1
+  if need { DOOMED = true }
+  if TRIALS > 0 or not DOOMED { return false }
+  DOOMED = false
+  true
+}
+
+## Does the layout of `e` itself, apart from its operands, hold a line break whatever the width? A `loop`,
+## a `fn` value whose body is not empty, and a `match` with a `comptime for` arm template (§4.3.3).
+fmt_always_breaks := fn(e : ptr(Expr)) -> bool {
+  mut r := false
+  match deref(e) {
+    Expr::Loop(lb) => { r = true }
+    Expr::Lambda(fnpos, ph, rts, rtl, bh, val) => {
+      r = not fmt_is_no_tail(val)
+      if stmt_any(bh) { r = true }
+    }
+    Expr::Match(scrut, arms_head) => { r = fmt_arms_have_template(arms_head) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::FnRef | Expr::Bitcast => {}
+  }
+  r
+}
+
 ## The §4.3.3 verdict on the construct just rendered SINGLE-LINE into `[mark, sb.len)`: true — with the
 ## buffer already rolled back to `mark`, ready for the wrapped re-render — iff the opening line
 ## overflows the 100-column soft maximum, the trial holds a line break (`fmt_region_breaks`), or a
@@ -406,7 +448,7 @@ fmt_str_scalars := fn(s : str) -> usize {
 ## @abi(c) fn(a : i64, … h : i64)` measures 98 and stays single-line, then ` -> i64` makes the line
 ## 105. A reserve of 0 is the plain "nothing follows" case.
 fmt_wrap_needed_res := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize, src : ptr(u8)) -> bool {
-  mut need := fmt_region_breaks(sb, mark)
+  mut need := DOOMED or fmt_region_breaks(sb, mark)
   if not need {
     match fmt_weave::hint(sb, mark, src) {
       Hint.Inside => { need = true }
@@ -414,8 +456,9 @@ fmt_wrap_needed_res := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize,
       Hint.Nothing => { need = fmt_open_line_cols(sb, mark) + reserve > 100 }
     }
   }
-  if need { fmt_roll_back(sb, mark) }
-  need
+  failed := fmt_trial_failed(need)
+  if failed { fmt_roll_back(sb, mark) }
+  failed
 }
 
 ## The `name = ` an argument was written with: a component of a manifest's `Machine` constructor
@@ -463,6 +506,7 @@ fmt_emit_arg_list_multi := fn(head : Option(ptr(mut Arg)), close : str, ind : us
 fmt_emit_arg_list := fn(head : Option(ptr(mut Arg)), open : str, close : str, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
   mark := sb.len
   ind := fmt_sb_indent(sb)
+  if arg_any(head) { fmt_trial_begin() }
   push_str(sb, open)
   mut g : Option(ptr(mut Arg)) = head
   mut first := true
@@ -1397,8 +1441,13 @@ emit_fmt_postfix_base := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(
 ## each `.` by `fmt_emit_chain_broken`. Every node of the chain's spine passes through here, so an
 ## inner node may decide first; the outermost one re-renders the whole spine, which discards that.
 emit_fmt_expr_res := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), reserve : usize) {
+  if TRIALS > 0 {
+    if fmt_always_breaks(e) { DOOMED = true }
+    if DOOMED { return }
+  }
   if fmt_chain_dots(e, src) >= 2 {
     cmark := sb.len
+    fmt_trial_begin()
     emit_fmt_expr_core(e, sb, src, a, decls, reserve)
     if fmt_chain_wrap_needed(sb, cmark, reserve, src) { fmt_emit_chain_broken(e, sb, src, a, decls, reserve) }
   } else {
@@ -1486,11 +1535,12 @@ fmt_chain_dots := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
 ## token (TOOL-33). A comment after its last token neither suppresses the wrap nor is measured. Rolls
 ## the buffer back to `mark` when it returns true, like `fmt_wrap_needed_res`.
 fmt_chain_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize, src : ptr(u8)) -> bool {
-  mut need := fmt_open_line_cols(sb, mark) + reserve > 100
+  mut need := DOOMED or fmt_open_line_cols(sb, mark) + reserve > 100
   if not need { need = fmt_region_breaks(sb, mark) }
   if not need { need = fmt_comment_inside(sb, mark, src) }
-  if need { fmt_roll_back(sb, mark) }
-  need
+  failed := fmt_trial_failed(need)
+  if failed { fmt_roll_back(sb, mark) }
+  failed
 }
 
 ## Does a comment stand inside the construct rendered on one line at `[mark, sb.len)`?
@@ -1809,6 +1859,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         rp := fmt_expr_prec(r)
         wrap_l := lp < pp or (lp == pp and pcmp)
         wrap_r := rp <= pp
+        fmt_trial_begin()
         if wrap_l { push_str(sb, "(") }
         emit_fmt_expr(l, sb, src, a, decls)
         if wrap_l { push_str(sb, ")") }
@@ -1863,6 +1914,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       ## the line fits (`fmt_oneline_kept`), and is otherwise laid out in the statement-`if` shape.
       imark := sb.len
       iind := fmt_sb_indent(sb)
+      fmt_trial_begin()
       fmt_emit_if_expr(c, t, f, false, iind, sb, src, a, decls)
       if not fmt_oneline_kept(sb, imark, src) {
         fmt_emit_if_expr(c, t, f, true, iind, sb, src, a, decls)
@@ -1876,6 +1928,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       mind := fmt_sb_indent(sb)
       mut keep := false
       if not fmt_arms_have_template(arms_head) {
+        fmt_trial_begin()
         push_str(sb, "match ")
         emit_fmt_expr(scrut, sb, src, a, decls)
         push_str(sb, " { ")
@@ -1924,6 +1977,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         ## §4.3.3 — a struct CONSTRUCTOR's fields are one of the four wrapping forms.
         dmark := sb.len
         dind := fmt_sb_indent(sb)
+        fmt_trial_begin()
         fmt_emit_declfields(ah, fh, dind, false, sb, src, a, decls)
         if fmt_wrap_needed_res(sb, dmark, reserve, src) { fmt_emit_declfields(ah, fh, dind, true, sb, src, a, decls) }
       } else {
@@ -1946,6 +2000,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         ## §4.3.3 — as the decl-based path above, on the source-scanned field names.
         smark := sb.len
         sind := fmt_sb_indent(sb)
+        fmt_trial_begin()
         fmt_emit_scanfields(ah, fopen, sind, false, sb, src, a, decls)
         if fmt_wrap_needed_res(sb, smark, reserve, src) { fmt_emit_scanfields(ah, fopen, sind, true, sb, src, a, decls) }
       }
@@ -2022,7 +2077,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         push_str(sb, "\n")
       }
       emit_indent(sb, level)
-      push_str(sb, "}")
+      push_close(sb, "}")
     }
     Expr::Bitcast(inner, pts, ptl) => {
       ## The parser stores the target type VERBATIM for every representation-significant cast: a bare
@@ -2300,11 +2355,12 @@ fmt_arms_have_template := fn(arms_head : Option(ptr(mut Arm))) -> bool {
 ## Otherwise the buffer is rolled back to `mark` for the wrapped form and the answer is false. A
 ## trailing comment neither keeps such a construct on one line nor is measured (§4.3.4).
 fmt_oneline_kept := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> bool {
-  mut keep := fmt_open_line_cols(sb, mark) <= 100
-  if keep { keep = not fmt_region_breaks(sb, mark) }
-  if keep { keep = not fmt_comment_inside(sb, mark, src) }
-  if not keep { fmt_roll_back(sb, mark) }
-  keep
+  mut need := DOOMED or fmt_open_line_cols(sb, mark) > 100
+  if not need { need = fmt_region_breaks(sb, mark) }
+  if not need { need = fmt_comment_inside(sb, mark, src) }
+  failed := fmt_trial_failed(need)
+  if failed { fmt_roll_back(sb, mark) }
+  not failed
 }
 
 ## Pretty-print a value-match arm list in its ONE-LINE form (Tooling §4.3.3, TOOL-23):
@@ -3397,6 +3453,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             }
             mut done := false
             if eligible {
+              fmt_trial_begin()
               push_str(sb, "match ")
               emit_fmt_expr(scrut, sb, src, a, decls)
               push_str(sb, " { ")
@@ -3802,6 +3859,7 @@ fmt_param_mode := fn(src : ptr(u8), ns : usize) -> usize {
 emit_fmt_params := fn(params_head : Option(ptr(mut Param)), reserve : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
   mark := sb.len
   ind := fmt_sb_indent(sb)
+  if param_any(params_head) { fmt_trial_begin() }
   fmt_emit_params_body(params_head, ind, false, sb, src, a)
   if param_any(params_head) {
     if fmt_wrap_needed_res(sb, mark, reserve, src) { fmt_emit_params_body(params_head, ind, true, sb, src, a) }
