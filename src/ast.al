@@ -334,7 +334,8 @@ pub assign_is_reassign := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
 
 ## Whether a local binding name is immediately preceded by the `mut` declaration marker. The
 ## parser intentionally erases this front-end-only token from `Stmt.Assign`; source spans keep it
-## recoverable without changing the bootstrap-sensitive statement layout.
+## recoverable without changing the bootstrap-sensitive statement layout. A name that ends in `mut`, as in
+## `x := is_mut` on the line above, is not the marker.
 pub local_is_mut := fn(src : ptr(u8), name_s : usize) -> bool {
   if name_s < 3 { return false }
   mut p := name_s
@@ -345,7 +346,8 @@ pub local_is_mut := fn(src : ptr(u8), name_s : usize) -> bool {
     else { scanning = false }
   }
   if p < 3 { return false }
-  (src + p - 3).str_at(3) == "mut"
+  if (src + p - 3).str_at(3) != "mut" { return false }
+  p == 3 or not proj_ident_byte(src, p - 4)
 }
 
 ## Whether a binding carries the `comptime` modifier. The parser deliberately keeps modifiers out of

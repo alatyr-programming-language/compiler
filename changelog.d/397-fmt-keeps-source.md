@@ -1,6 +1,9 @@
 - **`alatyr fmt` keeps every comment** (#397, Tooling §4.3.4): a comment inside a body stays above the line it
   documents, or one space after it. A trailing comment stays on the first line of a construct that is laid
-  out on several (#1554, TOOL-26).
+  out on several (#1554, TOOL-26), and on its own link of a member chain (TOOL-33). A second `fmt` changes
+  nothing.
+- **`alatyr fmt` writes an empty block as `{}`** (Tooling §4.3.2), no longer on two lines.
+- **A binding below a name that ends in `mut`** (`x := is_mut`) is no longer taken for a `mut` binding.
 - **`alatyr fmt` no longer writes a different program** (#1395, #654, #2142, Tooling §4.3): each formatted
   declaration is compared with its source. One that `fmt` cannot rebuild, such as a `module` line or some
   `comptime match` arms, is left as written and reported on standard error. An OR-pattern of a statement

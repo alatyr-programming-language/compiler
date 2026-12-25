@@ -3908,9 +3908,9 @@ arena_init_mmap_failure_test() {
 # line fmt expands, or may, and a construct in that place, one declaration per pair, so a failure
 # names its pair. A declaration kept as written would prove nothing: fmt must report none.
 fmt_moved_comment_test() { # least number of pairs
-  local fd="$T/e2e_fmtmoved" src o1 o2 n bad
+  local fd="$T/e2e_fmtmoved" src
   rm -rf "$fd"; mkdir -p "$fd"
-  src="$fd/moved.al"; o1="$fd/pass1.al"; o2="$fd/pass2.al"
+  src="$fd/moved.al"
   awk '
     function lit(s, r,   p) { while ((p = index(s, "@")) > 0) s = substr(s, 1, p - 1) r substr(s, p + 1); return s }
     BEGIN {
@@ -3964,19 +3964,193 @@ fmt_moved_comment_test() { # least number of pairs
 {\n y = lf(1,\n 2) + @ #\n 0 }
 {\n y = p.id().bump(@).val #\n 0 }
 PLACES
-  n=$(grep -c '# c' "$src")
-  if [ "$n" -lt "$1" ]; then echo "FAIL fmt_moved_comment: generated $n pairs, wanted >= $1"; fail=1; return; fi
-  "$CC" fmt "$src" > "$o1" 2>"$fd/err" || { echo "FAIL fmt_moved_comment: emit [$(head -c 160 "$fd/err")]"; fail=1; return; }
-  [ ! -s "$fd/err" ] || { echo "FAIL fmt_moved_comment: kept as written [$(head -1 "$fd/err")]"; fail=1; return; }
-  "$CC" fmt "$o1" > "$o2" 2>/dev/null || { echo "FAIL fmt_moved_comment: re-emit"; fail=1; return; }
+  fmt_comments_check fmt_moved_comment "$src" "$1" 0
+}
+
+# Four questions about the generated file $2, whose declarations are named `f<i>_<k>` and hold the comment
+# `# c<i>_<k>`: does `fmt` accept it, does a second `fmt` change nothing, is every comment there, in order,
+# and is every token? Separators and the brackets `fmt` may add or drop are left out of the last one.
+# $3 is the least number of comments, $4 the most declarations `fmt` may keep as written.
+fmt_comments_check() { # name, source file, least comments, most kept
+  local src="$2" fd o1 o2 n kept bad
+  fd=$(dirname "$src"); o1="$fd/pass1.al"; o2="$fd/pass2.al"
+  n=$(grep -cE '# c[0-9_]+$' "$src")
+  if [ "$n" -lt "$3" ]; then echo "FAIL $1: generated $n comments, wanted >= $3"; fail=1; return; fi
+  "$CC" fmt "$src" > "$o1" 2>"$fd/err" || { echo "FAIL $1: refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
+  kept=$(grep -c 'is kept as written' "$fd/err")
+  if [ "$kept" -gt "$4" ]; then echo "FAIL $1: $kept declarations kept as written, at most $4 may be [$(head -1 "$fd/err")]"; fail=1; return; fi
+  "$CC" fmt "$o1" > "$o2" 2>"$fd/err" || { echo "FAIL $1: its own output refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
   if ! cmp -s "$o1" "$o2"; then
-    bad=$(awk 'FNR == 1 { f++ } /^f[0-9_]+ := / { d = $1 } f == 1 { a[d] = a[d] $0 "\n" } f == 2 { b[d] = b[d] $0 "\n" }
-      END { for (d in a) if (a[d] != b[d]) print d }' "$o1" "$o2" | sort -V | tr '\n' ' ')
-    echo "FAIL fmt_moved_comment: NOT idempotent: $bad"; fail=1; return
+    bad=$(awk 'FNR == 1 { f++; d = "" } /^[^ }]/ { if (match($0, /f[0-9]+_[0-9]+/)) d = substr($0, RSTART, RLENGTH) }
+      f == 1 { a[d] = a[d] $0 "\n" } f == 2 { b[d] = b[d] $0 "\n" }
+      END { for (d in a) if (a[d] != b[d]) print d }' "$o1" "$o2" | sort -V | head -40 | tr '\n' ' ')
+    echo "FAIL $1: NOT idempotent: $bad"; fail=1; return
   fi
-  bad=$(grep -oE '# c[0-9_]+$' "$o1" | sort | uniq -c | awk '$1 == 1' | grep -c .)
-  [ "$bad" = "$n" ] || { echo "FAIL fmt_moved_comment: $bad of $n comments kept"; fail=1; return; }
-  echo "ok   fmt_moved_comment: $n pairs, idempotent, every comment kept"
+  bad=$(for f in "$src" "$o1"; do grep -oE '# c[0-9_]+$' "$f" > "$f.c"; done; diff "$src.c" "$o1.c" | sed -n 2p)
+  [ -z "$bad" ] || { echo "FAIL $1: comment lost, moved past another or doubled: [$bad]"; fail=1; return; }
+  bad=$(awk '
+    function code(s,   i, c, q, r) {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "") { r = r c; if (c == "\\") { i++; r = r substr(s, i, 1) } else if (c == q) q = ""; continue }
+        if (c == "#") break
+        if (c == "\"" || c == "\047") q = c
+        if (index(" ,;(){}", c) == 0) r = r c
+      }
+      return r
+    }
+    FNR == 1 { f++; d = "" }
+    /^[^ }]/ { if (match($0, /# c[0-9_]+$/)) last = substr($0, RSTART) }
+    { t[f] = t[f] code($0) }
+    END {
+      if (t[1] == t[2]) exit
+      for (i = 1; substr(t[1], i, 60) == substr(t[2], i, 60); i += 60) ;
+      while (substr(t[1], i, 1) == substr(t[2], i, 1)) i++
+      print substr(t[1], i > 40 ? i - 40 : 1, 80) " -> " substr(t[2], i > 40 ? i - 40 : 1, 80)
+    }' "$src" "$o1")
+  [ -z "$bad" ] || { echo "FAIL $1: tokens changed: [$bad]"; fail=1; return; }
+  echo "ok   $1: $n comments kept in their order, idempotent, tokens unchanged, $kept declarations kept as written"
+}
+
+# A comment at EVERY gap between two tokens of every construct, once trailing the token before the gap and
+# once on a line of its own, one declaration each. Where a comment goes is a rule (Tooling §4.3.4); that it
+# goes somewhere, that the second pass agrees, and that no scan of the source trips over it must hold at
+# every place, so the places are generated. A line of the list is one declaration, `$` its name; one that
+# starts with `>` is the body of a `fn`. `^` marks a gap where a line break is not well-formed.
+fmt_planted_comment_test() { # least number of comments, most declarations kept as written
+  local fd="$T/e2e_fmtplanted"
+  rm -rf "$fd"; mkdir -p "$fd"
+  awk '
+    function plant(before, after, own,   c) {
+      k++; c = "# c" np "_" k
+      gsub(/\$/, "f" np "_" k, before); gsub(/\$/, "f" np "_" k, after)
+      printf "%s%s%s\n%s\n\n", before, own ? "\n" : " ", c, after
+    }
+    { np++; k = 0; s = $0
+      if (sub(/^> /, "", s)) s = "$ := fn() { " s " }"
+      gsub(/\\n/, "\n", s)
+      done = ""; plant("", glue(s), 1)
+      while (s != "") {
+        if (!match(s, /^("(\\.|[^"\\])*"|\047[^\047]*\047|[A-Za-z0-9_$]+|:=|::|=>|->|==|!=|<=|>=|\+=|\.\.=|\.\.|.)/)) break
+        done = done substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+        shut = sub(/^\^/, "", s)
+        while (s ~ /^[ \n]/) { done = done substr(s, 1, 1); s = substr(s, 2) }
+        if (!shut) { plant(done, glue(s), 0); plant(done, glue(s), 1) }
+      }
+    }
+    function glue(s) { gsub(/\^/, "", s); return s }
+    ' > "$fd/planted.al" <<'PROGRAMS'
+$ := 1 + 2 * 3
+mut $ : u64 = 40
+comptime $ := 7
+pub $ := "a # b" 
+$ : (u64, u64) = (1, 2)
+$ := alloc::vec
+$ := flags::is_mut
+$^(T) := brand(u64)
+$ := @require(is_nz) u32
+$ := u32.require(is_nz)
+(a, b) := rt
+$ := 100 when target.arch == Arch.x86_64
+$ := struct { a : u64, mut b : ptr(mut u8), c : [u64; 2] }
+$^(T) := struct { a : T, b : [[u8; 2]; 3] }
+$ := @packed struct { @align(4) a : u32, b : u64 = 4 }
+$ := union { u64, u32 }
+$ := enum { A, B(u64), C(Option(ptr(mut u8)), u64) }
+$ := @repr(i32) enum { A = 5, B }
+$^(T) := enum { A, B^(T) }
+@export("x") $ := fn() -> u64 { 1 }
+$ := @extern("x") fn(a : u64) -> u64
+$ := @abi(syscall) fn(a : u64, b : ptr(u8)) -> isize
+$ := @inline fn(T : type, in out a : T, out b : u64, in c : u8) -> ptr(mut T) { a }
+@inline + := fn(comptime N : u64, a : uint(N)) -> uint(N) { a }
+pub $ := fn(a : fn(u64) -> u64, b : [u8; 4], c : u64 = 3) -> [u8] when match a { S(_) => true; _ => false } { x }
+$ := fn() {}
+$ := fn(a : u64) -> u64 when a.b == 3 { return a }
+@^test^(^"desc") $ := fn() -> Result(usize, str) { Result.Ok(1) }
+> x := a + b - c * d
+> x := (a + b) * -c
+> x := not (a and b) or ~c
+> x := a.b.c
+> x := p.id().add(1, 2)[3].v?
+> x := p.m(1)
+> x : u64 = xs[i + 1]
+> mut x :^ [u64; 3] = [1, 2, 3]
+> mut x^ : [u64; 3]
+> x := [a; 4]
+> x := (1, (2, 3))
+> x := t.1.0
+> x := xs^[a..b + 1]
+> x := lib::S^(a = 1, b = c + 2)
+> x := Slice(u8)^(ptr = p, len = f(n))
+> x := rt::Arena^(base = 0, off = S(a = 1))
+> x := Option.Some(1)
+> x := Tri(A, B).First(a)
+> x := unchecked bitcast(ptr(mut u8), p + 1)
+> x := unchecked { a + 1 }
+> x := unchecked (a + 1)
+> x := unchecked a
+> x := deref(ptr(mut y))
+> x := hex::encode(a, b)?
+> x := fs[0](10, 11)
+> x := v.(f)
+> x := 'a' + 1^.^5
+> x := "s # \" t"
+> x := if a > b { 1 } else if c { 2 } else { 3 }
+> x := match e { A => 1; B(v, w) => v; C | D => 3; _ => { 2 } }
+> x := match n { 1 => 2; 3^..5 => 4; 6..=7 => 8; _ => 9 }
+> x := match e { E::A => 1; E.B(v) => v }
+> x := fn(a : u64, b : u64) -> u64 { a + b }
+> x := ap(fn(v : u64) -> u64 { v + 1 }, 1)
+> x := loop { break 4 }
+> x := if a { f(); 1 } else { 2 }
+$ := fn() -> u64 { return a + b }
+> return
+> a = b
+> a += b * 2
+> a.b = c
+> a.b += c
+> a.b.c = d
+> a^[i] = b
+> a^[i + 1].b = c
+> t.1.0 = c
+> deref(p) = c + 1
+> f(a, b)
+> while a < b { a += 1 }
+> for i in 0^..n { f(i) }
+> for x in xs { f(x) }
+> @label(o) loop { break o }
+> @label(o) while a { continue o }
+> loop { continue; break }
+> if a > 1 { x = 1; y = 2 } else if b { x = 2 } else { x = 3 }
+> if a { x = 1 }
+> if e is Some(v) { x = v }
+> while e is Some(v) { x = v }
+> match e { A => { x = 1 }; B(v) => { x = v; y = 2 }; C | D => { x = 3 }; _ => {} }
+> match e { A => { f^() }; B => { g^() } }
+> defer f(a)
+> defer { f^(); g^() }
+> unchecked { a = b + 1 }
+> alloc::with(ar) { x := vec::new(u32) }
+$ := fn() {\n@alloc(ar) h := P^(x = 1, y = 2)\n}
+$ := fn(T : type) { comptime for f in typeinfo(T).fields { g(f) } }
+$ := fn(T : type) { comptime for f in typeinfo(T).variants { g(f) } }
+> comptime for i in 0..4 { g(i) }
+> comptime if a == b { g^() } else { h^() }
+$ := fn(T : type) { comptime match typeinfo^(T) { Struct(s) => { g^() }; _ => { h^() } } }
+$ := fn(T : type) -> bool { match a { comptime for v in typeinfo(T).variants { T.(v)(x) => { g(x) } } } }
+> x := p.id().add(match e { A => 1; B => 2 }).v
+> x := f(a, g(b, h(c + d)))
+> x := a == b and c != d or e <= f
+$ := fn(p : P) -> u64 { if p.v > 1 { return p.id().add(1).v }; p.v }
+$ := fn() -> u64 { a + b }
+$ := fn() -> u64 { p.id().add(1).v }
+> x := S^(a = 1, b = (a + 2) * 3)
+> x := y := 1
+$ := fn(a : V, b : V) -> V { a }
+> y := 1; x := lib::S^(x = ap(fn(v : u64) -> u64 { v + 1 }, 1), y = 40); s.x
+PROGRAMS
+  fmt_comments_check fmt_planted_comment "$fd/planted.al" "$1" "$2"
 }
 
 fmt_package_test() {
@@ -9930,6 +10104,7 @@ fmt_test_has_all comptime_typeinfo_n 34 "cnt((u64, u64, u64, u64))"
 fmt_crossmod_test
 fmt_package_test
 fmt_moved_comment_test 300
+fmt_planted_comment_test 4000 450
 flush_status_test
 arena_init_mmap_failure_test
 fmt_large_input_test 1200000 42

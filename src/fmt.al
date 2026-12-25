@@ -47,6 +47,7 @@ stmt_label_span := ast::stmt_label_span
 expr_label_span := ast::expr_label_span
 (push_str, push_int) := rt
 Hint := fmt_weave::Hint
+push_src := fmt_weave::push_src
 
 ## A typed pointer to a Decl node at absolute handle `h` (per-module `decl_at`, as in the backends).
 decl_at := fn(T : type, h : usize) -> ptr(T) { return unchecked bitcast(ptr(T), h) }
@@ -246,7 +247,7 @@ emit_indent := fn(in out sb : rt::StrBuf, n : usize) {
 emit_fmt_label := fn(label : LabelSpan, in out sb : rt::StrBuf, src : ptr(u8)) {
   if label.n != 0 {
     push_str(sb, "@label(")
-    push_str(sb, str_at((src + label.s), label.n))
+    push_src(sb, src, label.s, label.n)
     push_str(sb, ") ")
   }
 }
@@ -277,11 +278,29 @@ fmt_emit_spaces := fn(in out sb : rt::StrBuf, n : usize) {
   }
 }
 
+## The last answer of `fmt_sb_line_start`: the line that starts at `LINE_START` runs at least to
+## `LINE_SEEN`. A one-line trial of a long list is one long line, and each of its elements asks.
+mut LINE_START : usize = 0
+mut LINE_SEEN : usize = 0
+
 ## Byte offset of the start of the buffer line containing `at` (just past the preceding `\n`, or 0).
 fmt_sb_line_start := fn(in out sb : rt::StrBuf, at : usize) -> usize {
   mut i := at
-  while i > 0 and bytes(str_at((sb.data + i - 1), 1))[0] != 10 { i -= 1 }
+  while i > 0 and i != LINE_SEEN and bytes(str_at((sb.data + i - 1), 1))[0] != 10 { i -= 1 }
+  if i == LINE_SEEN { i = LINE_START }
+  if at >= LINE_SEEN {
+    LINE_START = i
+    LINE_SEEN = at
+  }
   i
+}
+
+## The text from `mark` on is gone, and with it what was known of its lines.
+fmt_forget_lines := fn(mark : usize) {
+  if LINE_SEEN > mark {
+    LINE_START = 0
+    LINE_SEEN = 0
+  }
 }
 
 ## The width of the buffer range `[from, to)` in UNICODE SCALAR VALUES — the unit §4.3.3 names, NOT
@@ -289,10 +308,12 @@ fmt_sb_line_start := fn(in out sb : rt::StrBuf, at : usize) -> usize {
 ## other byte starts exactly one. The corpus carries `—`, `§` and Cyrillic in comments and string
 ## literals, where a byte count runs 2-3x ahead of the column and would wrap lines well inside the
 ## margin (and, on the other side, report a wrapped line as still overflowing).
+##
+## Counting stops past the 100 columns of §4.3.3: how far a line overflows changes no layout.
 fmt_sb_scalars := fn(in out sb : rt::StrBuf, from : usize, to : usize) -> usize {
   mut i := from
   mut n : usize = 0
-  while i < to {
+  while i < to and n <= 100 {
     b := bytes(str_at((sb.data + i), 1))[0]
     if b < 128 or b > 191 { n += 1 }
     i += 1
@@ -345,7 +366,19 @@ fmt_region_breaks := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
 ## Cut the buffer back to `mark`, for the wrapped render of the construct that began there.
 fmt_roll_back := fn(in out sb : rt::StrBuf, mark : usize) {
   sb.len = mark
+  fmt_forget_lines(mark)
   fmt_weave::rolled_back(mark)
+}
+
+## Close a block with `close`, which starts with its `}`: on the `}`'s own line, already indented, or,
+## when nothing stands in the block, right after its `{` (§4.3.2).
+push_close := fn(in out sb : rt::StrBuf, close : str) {
+  mut end := sb.len
+  while end > 0 and lexrt::is_space(bytes(str_at((sb.data + end - 1), 1))[0]) { end -= 1 }
+  if end > 0 {
+    if bytes(str_at((sb.data + end - 1), 1))[0] == 123 { fmt_roll_back(sb, end) }       ## '{'
+  }
+  push_str(sb, close)
 }
 
 ## The width of a `str` in UNICODE SCALAR VALUES (§4.3.3's unit) — the `fmt_sb_scalars` rule applied
@@ -391,7 +424,7 @@ fmt_wrap_needed_res := fn(in out sb : rt::StrBuf, mark : usize, reserve : usize,
 fmt_emit_arg_name := fn(g : ptr(mut Arg), in out sb : rt::StrBuf, src : ptr(u8)) {
   nm := ast::arg_name_of(g)
   if nm.n == 0 { return }
-  push_str(sb, str_at((src + nm.s), nm.n))
+  push_src(sb, src, nm.s, nm.n)
   push_str(sb, " = ")
 }
 
@@ -474,7 +507,7 @@ fmt_emit_declfields := fn(head : Option(ptr(mut Arg)), fh : Option(ptr(mut Field
         fd := deref(fld_p(fld_at(f, "selfhost: fmt — struct literal has more args than fields")))
         if multi { fmt_emit_spaces(sb, ind + 2) }
         if not multi { if not first { push_str(sb, ", ") } }
-        push_str(sb, str_at((src + fd.ns), fd.nl))
+        push_src(sb, src, fd.ns, fd.nl)
         push_str(sb, " = ")
         if multi { emit_fmt_expr_res(ga.e, sb, src, a, decls, 1) }
         if not multi { emit_fmt_expr(ga.e, sb, src, a, decls) }
@@ -510,7 +543,7 @@ fmt_emit_scanfields := fn(head : Option(ptr(mut Arg)), fopen : usize, ind : usiz
         if ok == 0 { panic("selfhost: fmt — struct literal field name not found in source") }
         if multi { fmt_emit_spaces(sb, ind + 2) }
         if not multi { if not first { push_str(sb, ", ") } }
-        push_str(sb, str_at((src + fns), fnl))
+        push_src(sb, src, fns, fnl)
         push_str(sb, " = ")
         if multi { emit_fmt_expr_res(ga.e, sb, src, a, decls, 1) }
         if not multi { emit_fmt_expr(ga.e, sb, src, a, decls) }
@@ -561,9 +594,7 @@ fmt_is_blank_byte := fn(b : usize) -> bool {
   return b == 32 or b == 9 or b == 10 or b == 13
 }
 
-## Blanks permitted inside a qualified value-path separator. LF/CR are lexer whitespace too. The
-## backward recovery checks comment lines separately and refuses an ambiguous path rather than
-## silently dropping its head.
+## Blanks permitted inside a qualified value-path separator. LF/CR are lexer whitespace too.
 fmt_is_path_blank_byte := fn(b : usize) -> bool {
   return b == 32 or b == 9 or b == 10 or b == 13
 }
@@ -1037,46 +1068,8 @@ fmt_var_span := fn(e : ptr(Expr), out_s : ptr(mut usize), out_n : ptr(mut usize)
   r
 }
 
-## Classify the source line immediately before `end`: 0 = ordinary, 1 = comment, 2 = line comment
-## ending in `::`. A comment is whitespace to the lexer, but its words are not a path segment. Only
-## a trailing separator can be mistaken for the head of the next Var; prose containing `::` is fine.
-fmt_path_line_kind := fn(src : ptr(u8), end : usize) -> usize {
-  mut ls := end
-  while ls > 0 {
-    b := bytes(str_at((src + ls - 1), 1))[0]
-    if b == 10 or b == 13 { break }
-    ls -= 1
-  }
-  mut p := ls
-  mut comment_start := end
-  mut quote := 0
-  mut escaped := false
-  while p + 1 < end and comment_start == end {
-    b0 := bytes(str_at((src + p), 1))[0]
-    b1 := bytes(str_at((src + p + 1), 1))[0]
-    if quote != 0 {
-      if escaped { escaped = false }
-      else if b0 == 92 { escaped = true }
-      else if (quote == 1 and b0 == 34) or (quote == 2 and b0 == 39) { quote = 0 }
-      p += 1
-    } else if b0 == 34 { quote = 1; p += 1 }
-    else if b0 == 39 { quote = 2; p += 1 }
-    else if b0 == 35 and b1 == 35 { comment_start = p }
-    else { p += 1 }
-  }
-  if comment_start == end { return 0 }
-  mut tail := end
-  while tail > comment_start + 2 {
-    b := bytes(str_at((src + tail - 1), 1))[0]
-    if b == 32 or b == 9 { tail -= 1 } else { break }
-  }
-  if tail >= comment_start + 4 and str_at((src + tail - 2), 2) == "::" { return 2 }
-  1
-}
-
-## Is the separator at `sep` outside a string/char literal and before any line comment? A raw
-## backward scan can otherwise mistake the final `::` in `s := "text ::"` for a module separator
-## before the next Var. Keep this lexical fence local to the source-recovery workaround.
+## Is the separator at `sep` outside a string/char literal? A raw backward scan can otherwise mistake
+## the final `::` in `s := "text ::"` for a module separator before the next Var. Keep this lexical fence local to the source-recovery workaround.
 fmt_path_sep_is_real := fn(src : ptr(u8), sep : usize) -> bool {
   mut ls := sep
   while ls > 0 {
@@ -1087,8 +1080,7 @@ fmt_path_sep_is_real := fn(src : ptr(u8), sep : usize) -> bool {
   mut p := ls
   mut quote := 0
   mut escaped := false
-  mut real := true
-  while p < sep and real {
+  while p < sep {
     b := bytes(str_at((src + p), 1))[0]
     if quote != 0 {
       if escaped { escaped = false }
@@ -1096,73 +1088,37 @@ fmt_path_sep_is_real := fn(src : ptr(u8), sep : usize) -> bool {
       else if (quote == 1 and b == 34) or (quote == 2 and b == 39) { quote = 0 }
     } else if b == 34 { quote = 1 }
     else if b == 39 { quote = 2 }
-    else if b == 35 { real = false }
     p += 1
   }
-  real and quote == 0
+  quote == 0
 }
 
 ## Recover the SOURCE start of a qualified value path whose AST `Var` span kept only its tail.
 ## `p_factor` stores `hex::encode` as `Var(encode)`, so the formatter must use the same narrow
 ## source-backed recovery as lower's `gref_split` until the AST grows a path field. Blanks, including
-## line breaks, around `::` are part of the separator's accepted source spelling. If a comment or a
-## non-identifier head makes the span ambiguous, fail loud: a formatter must never invent or drop
-## source that changes the program.
+## line breaks, around `::` are part of the separator's accepted source spelling.
 fmt_var_path_start := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  mut start := s
   if n == 0 { return s }
-  mut cur_end := s
-  mut path_start := s
-  mut found := false
-  mut scanning := true
-  while scanning {
-    mut sep_end := cur_end
-    mut saw_comment := false
-    mut gap_scanning := true
-    while gap_scanning {
-      while sep_end > 0 and fmt_is_path_blank_byte(bytes(str_at((src + sep_end - 1), 1))[0]) { sep_end -= 1 }
-      line_kind := fmt_path_line_kind(src, sep_end)
-      if line_kind == 2 { panic("selfhost: fmt — qualified value path crosses a comment containing ::") }
-      if line_kind == 1 {
-        saw_comment = true
-        mut ls := sep_end
-        while ls > 0 {
-          b := bytes(str_at((src + ls - 1), 1))[0]
-          if b == 10 or b == 13 { break }
-          ls -= 1
-        }
-        sep_end = ls
-      } else {
-        gap_scanning = false
-      }
-    }
-    if sep_end < 2 or str_at((src + sep_end - 2), 2) != "::" {
-      scanning = false
-    } else if not fmt_path_sep_is_real(src, sep_end - 2) {
-      scanning = false
-    } else {
-      if saw_comment { panic("selfhost: fmt — qualified value path crosses a comment") }
-      mut head_end := sep_end - 2
-      while head_end > 0 and fmt_is_path_blank_byte(bytes(str_at((src + head_end - 1), 1))[0]) { head_end -= 1 }
-      head_line_kind := fmt_path_line_kind(src, head_end)
-      if head_line_kind != 0 { panic("selfhost: fmt — qualified value path head is in a comment") }
-      mut head_start := head_end
-      while head_start > 0 and fmt_is_ident_byte(bytes(str_at((src + head_start - 1), 1))[0]) { head_start -= 1 }
-      if head_start == head_end { panic("selfhost: fmt — qualified value path head is not an identifier") }
-      mut q := head_start
-      while q < s {
-        b := bytes(str_at((src + q), 1))[0]
-        if b == 10 or b == 13 {
-          panic("selfhost: fmt — multiline qualified value path is not safely renderable")
-        }
-        q += 1
-      }
-      path_start = head_start
-      found = true
-      cur_end = head_start
-    }
+  loop {
+    sep_end := fmt_path_blanks_before(src, start)
+    if sep_end < 2 { break }
+    if str_at((src + sep_end - 2), 2) != "::" { break }
+    if not fmt_path_sep_is_real(src, sep_end - 2) { break }
+    head_end := fmt_path_blanks_before(src, sep_end - 2)
+    mut head := head_end
+    while head > 0 and fmt_is_ident_byte(bytes(str_at((src + head - 1), 1))[0]) { head -= 1 }
+    if head == head_end { break }
+    start = head
   }
-  if found { return path_start }
-  s
+  start
+}
+
+## `at` moved back over the blanks and line breaks before it.
+fmt_path_blanks_before := fn(src : ptr(u8), at : usize) -> usize {
+  mut p := at
+  while p > 0 and fmt_is_path_blank_byte(bytes(str_at((src + p - 1), 1))[0]) { p -= 1 }
+  p
 }
 
 ## The BASE of an `Index` node (`fs` in `fs[0]`), 0 for anything else — a SINGLE-match probe (same
@@ -1410,7 +1366,7 @@ emit_fmt_base := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a :
   mut vn : usize = 0
   isv := fmt_var_span(base, ptr(vs), ptr(vn))
   clen := fmt_dropped_call_len(base, src)
-  if isv and clen != 0 { push_str(sb, str_at((src + vs), clen)) } else { emit_fmt_expr(base, sb, src, a, decls) }
+  if isv and clen != 0 { push_src(sb, src, vs, clen) } else { emit_fmt_expr(base, sb, src, a, decls) }
 }
 
 ## Emit a postfix base through `emit_fmt_base`, adding the grouping parens an `Unchecked` base needs
@@ -1592,7 +1548,7 @@ fmt_emit_postfix := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a :
     Expr::Field(base, fs, fl) => {
       fmt_emit_postfix_recv(base, sb, src, a, decls, brk)
       fmt_postfix_dot(sb, brk, ind)
-      push_str(sb, str_at((src + fs), fl))
+      push_src(sb, src, fs, fl)
     }
     Expr::Index(base, idx) => {
       ## `t.N` (a tuple component) and `xs[N]` (an array element) are the SAME node — see
@@ -1647,9 +1603,9 @@ fmt_emit_postfix := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a :
       } else if fmt_call_is_dot(cs, nn, ah, src) {
         fmt_emit_dot_recv(fmt_arg0_expr(ah), sb, src, a, decls, brk)
         fmt_postfix_dot(sb, brk, ind)
-        push_str(sb, str_at((src + cs), cl))
+        push_src(sb, src, cs, cl)
       } else {
-        push_str(sb, str_at((src + cs), cl))
+        push_src(sb, src, cs, cl)
       }
       args = true
     }
@@ -1659,7 +1615,7 @@ fmt_emit_postfix := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a :
       ## then the link `.V`.
       fmt_emit_enum_head(es, el, sb, src)
       fmt_postfix_dot(sb, brk, ind)
-      push_str(sb, str_at((src + vs), vl))
+      push_src(sb, src, vs, vl)
       args = arg_any(ph)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
@@ -1744,10 +1700,10 @@ fmt_arg_rest := fn(ah : Option(ptr(mut Arg))) -> Option(ptr(mut Arg)) {
 ## verbatim: the only thing that can directly follow an enum-name span here is that group — a payload
 ## `(…)` comes after the `.V`, never after `E`.
 fmt_emit_enum_head := fn(es : usize, el : usize, in out sb : rt::StrBuf, src : ptr(u8)) {
-  push_str(sb, str_at((src + es), el))
+  push_src(sb, src, es, el)
   if bytes(str_at((src + es + el), 1))[0] == 40 {                                  ## '('
     gl := skip_balanced_group(src, es + el)
-    if gl != 0 { push_str(sb, str_at((src + es + el), gl - (es + el))) }
+    if gl != 0 { push_src(sb, src, es + el, gl - (es + el)) }
   }
 }
 
@@ -1759,7 +1715,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
     ## render it UNSIGNED, the way it was written. See `fmt_push_uint`.
     Expr::Num(v, raw_s, raw_n) => {
       if raw_n != 0 {
-        push_str(sb, str_at((src + raw_s), raw_n))
+        push_src(sb, src, raw_s, raw_n)
       } else {
         if v < 0 { fmt_push_uint(sb, unchecked bitcast(usize, v)) }
         else { push_int(sb, v) }
@@ -1768,7 +1724,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
     Expr::BoolLit(v) => { if v == 0 { push_str(sb, "false") } else { push_str(sb, "true") } }
     Expr::Var(s, n) => {
       vstart := fmt_var_path_start(src, s, n)
-      push_str(sb, str_at((src + vstart), s + n - vstart))
+      fmt_weave::push_path(sb, src, vstart, s + n - vstart)
     }
     Expr::StrLit(s, n, lbl, path_s, path_n) => {
       ## `embed("path")` (Comptime §2.4) rides the `StrLit` node, but its payload is the FILE'S BYTES
@@ -1780,7 +1736,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       if lbl % 1000000 >= 500000 {
         if path_n == 0 { panic("selfhost: fmt — embed(\"…\") has no retained path span") }
         push_str(sb, "embed(\"")
-        push_str(sb, str_at((src + path_s), path_n))
+        push_src(sb, src, path_s, path_n)
         push_str(sb, "\")")
         return
       }
@@ -1790,7 +1746,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       ## VERBATIM to round-trip, so it renders the RAW inner span (scanned from the open quote to the
       ## matching close, honoring `\"`), NOT the decoded `n`. Escape-free literals scan to the same span.
       push_str(sb, "\"")
-      push_str(sb, str_at((src + s), str_inner_raw_len(src, s)))
+      push_src(sb, src, s, str_inner_raw_len(src, s))
       push_str(sb, "\"")
     }
     Expr::Bin(op, l, r) => {
@@ -1955,7 +1911,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       if fld_any(fh) {
         ## FIELD-NAME recovery keys on the BASE name (a generic instance `Slice(u64)` is declared as
         ## `Slice`); the full instance span is still what was rendered above, so the name round-trips.
-        push_str(sb, str_at((src + ss), sl))
+        push_src(sb, src, ss, sl)
         ## §4.3.3 — a struct CONSTRUCTOR's fields are one of the four wrapping forms.
         dmark := sb.len
         dind := fmt_sb_indent(sb)
@@ -1977,7 +1933,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         }
         fopen := sfopen
         if fopen == 0 { panic("selfhost: fmt — struct literal field-list not found in source") }
-        push_str(sb, str_at((src + hs), fopen - hs))
+        push_src(sb, src, hs, fopen - hs)
         ## §4.3.3 — as the decl-based path above, on the source-scanned field names.
         smark := sb.len
         sind := fmt_sb_indent(sb)
@@ -2031,7 +1987,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
     }
     ## `1.5` — a float literal, rendered from its verbatim source span (the lexer preserves the text).
     Expr::FloatLit(fs, fl) => {
-      push_str(sb, str_at((src + fs), fl))
+      push_src(sb, src, fs, fl)
     }
     ## FN-6 — an inline function VALUE `fn(sig) { body }` (fmt does not lift, so it sees `Lambda`, not
     ## `FnRef`). Rendered like a fn definition's signature + braced body.
@@ -2046,7 +2002,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       emit_fmt_params(ph, lres, sb, src, a)
       if rtl != 0 {
         push_str(sb, " -> ")
-        push_str(sb, str_at((src + rts), fmt_fnty_len(src, rts, rtl)))
+        push_src(sb, src, rts, fmt_fnty_len(src, rts, rtl))
       }
       push_str(sb, " {\n")
       tpl := fmt_type_param(ph, src, a)
@@ -2082,7 +2038,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
         te := skip_balanced_group(src, pts + ptl)
         if te > pts + ptl { tl2 = te - pts }
       }
-      push_str(sb, str_at((src + pts), tl2))
+      push_src(sb, src, pts, tl2)
       push_str(sb, ", ")
       emit_fmt_expr(inner, sb, src, a, decls)
       push_str(sb, ")")
@@ -2117,7 +2073,7 @@ emit_fmt_binds := fn(binds_head : Option(ptr(mut Bind)), in out sb : rt::StrBuf,
     match b {
       Some(bq) => {
         if not bfirst { push_str(sb, ", ") }
-        push_str(sb, str_at((src + bnd_ns(bq)), bnd_nl(bq)))
+        push_src(sb, src, bnd_ns(bq), bnd_nl(bq))
         bfirst = false
         b = bnd_next(bq)
       }
@@ -2231,7 +2187,6 @@ fmt_variant_pat_start := fn(src : ptr(u8), vs : usize, vl : usize) -> usize {
   if bytes(str_at((src + p - 1), 1))[0] != 46 { return fmt_var_path_start(src, vs, vl) }
   dot := p - 1
   if not fmt_path_sep_is_real(src, dot) { return fmt_var_path_start(src, vs, vl) }
-  if fmt_path_line_kind(src, dot) != 0 { return fmt_var_path_start(src, vs, vl) }
   mut q := dot
   while q > 0 and (bytes(str_at((src + q - 1), 1))[0] == 32 or bytes(str_at((src + q - 1), 1))[0] == 9) { q -= 1 }
   he := q
@@ -2249,9 +2204,9 @@ fmt_emit_template_header := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8), 
   if itn == 0 { panic("selfhost: fmt — comptime match-arm template header not found in source") }
   deref(out_iopen) = iopen
   push_str(sb, "comptime for ")
-  push_str(sb, str_at((src + am.vs), am.vl))
+  push_src(sb, src, am.vs, am.vl)
   push_str(sb, " in ")
-  push_str(sb, str_at((src + its), itn))
+  push_src(sb, src, its, itn)
   push_str(sb, " {")
 }
 
@@ -2259,9 +2214,9 @@ fmt_emit_template_pattern := fn(am : Arm, iopen : usize, in out sb : rt::StrBuf,
   mut hds : usize = 0
   hdn := fmt_comptmpl_head(src, iopen, ptr(hds))
   if hdn == 0 { panic("selfhost: fmt — comptime match-arm template pattern head not found in source") }
-  push_str(sb, str_at((src + hds), hdn))
+  push_src(sb, src, hds, hdn)
   push_str(sb, ".(")
-  push_str(sb, str_at((src + am.vs), am.vl))
+  push_src(sb, src, am.vs, am.vl)
   push_str(sb, ")")
   emit_fmt_binds(am.binds_head, sb, src)
 }
@@ -2277,9 +2232,9 @@ fmt_emit_value_arm_pattern := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8)
     mut dhs : usize = 0
     dhn := fmt_dotvar_head(src, am.vs, ptr(dhs))
     if dhn == 0 { panic("selfhost: fmt — comptime-variant match pattern head not found in source") }
-    push_str(sb, str_at((src + dhs), dhn))
+    push_src(sb, src, dhs, dhn)
     push_str(sb, ".(")
-    push_str(sb, str_at((src + am.vs), am.vl))
+    push_src(sb, src, am.vs, am.vl)
     push_str(sb, ")")
     emit_fmt_binds(am.binds_head, sb, src)
   }
@@ -2295,7 +2250,7 @@ fmt_emit_value_arm_pattern := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8)
       ## the AUTHOR's spelling, qualifier and all (`fmt_variant_pat_start`) — re-emitting only the
       ## variant's own span deleted a `Result::` / `AllocError.` prefix and broke the program.
       vps := fmt_variant_pat_start(src, am.vs, am.vl)
-      push_str(sb, str_at((src + vps), am.vs + am.vl - vps))
+      push_src(sb, src, vps, am.vs + am.vl - vps)
       emit_fmt_binds(am.binds_head, sb, src)
     } else {
       push_int(sb, am.lit)
@@ -2394,7 +2349,7 @@ fmt_emit_arm_body_wrapped := fn(am : Arm, indent : usize, in out sb : rt::StrBuf
     emit_fmt_expr(am.body, sb, src, a, decls)
     push_str(sb, "\n")
     fmt_emit_spaces(sb, indent + 2)
-    push_str(sb, "}\n")
+    push_close(sb, "}\n")
     return
   }
   emit_fmt_expr(am.body, sb, src, a, decls)
@@ -2441,7 +2396,7 @@ emit_fmt_arms_multi := fn(arms_head : Option(ptr(mut Arm)), indent : usize, in o
                 }
               }
               if fmt_open_line_cols(sb, arm_mark) > 100 {
-                sb.len = arm_mark
+                fmt_roll_back(sb, arm_mark)
                 fmt_emit_value_arm_pattern(am, sb, src, a, decls)
                 g = am.next
                 loop {
@@ -2469,7 +2424,7 @@ emit_fmt_arms_multi := fn(arms_head : Option(ptr(mut Arm)), indent : usize, in o
           emit_fmt_expr_res(am.body, sb, src, a, decls, 1)
           push_str(sb, "\n")
           fmt_emit_spaces(sb, indent + 2)
-          push_str(sb, "}\n")
+          push_close(sb, "}\n")
         } else {
           push_str(sb, " => ")
           if stmt_any(am.body_stmts) { panic("selfhost: fmt — braced match arm not modelled") }
@@ -2617,8 +2572,6 @@ fmt_comptime_match_arms_supported := fn(scrut : ptr(Expr), src : ptr(u8)) -> boo
         else if c == q { p += 1 ; quoted = false }
         else { p += 1 }
       }
-    } else if b == 35 and bytes(str_at((src + p + 1), 1))[0] == 35 {
-      while bytes(str_at((src + p), 1))[0] != 0 and bytes(str_at((src + p), 1))[0] != 10 { p += 1 }
     } else if b == 123 { depth += 1 ; p += 1 }
     else if b == 125 { depth -= 1 ; p += 1 }
     else if depth == 1 and b == 61 and bytes(str_at((src + p + 1), 1))[0] == 62 {
@@ -2648,7 +2601,7 @@ emit_fmt_bare_comptime_match := fn(s : ptr(mut Stmt), in out sb : rt::StrBuf, sr
   push_str(sb, " {\n")
   emit_fmt_comptime_arms(arms, scrut, sb, src, a, decls, indent + 1, tparam)
   emit_indent(sb, indent)
-  push_str(sb, "}\n")
+  push_close(sb, "}\n")
 }
 
 ## The payload pattern of a `comptime match` kind arm, `(_)` or `(b, k)`: the parser steps over it and
@@ -2657,7 +2610,7 @@ fmt_emit_kind_payload := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8)) {
   open := am.vs + am.vl
   if str_at((src + open), 1) != "(" { return }
   end := skip_balanced_group(src, open)
-  if end > open { push_str(sb, str_at((src + open), end - open)) }
+  if end > open { push_src(sb, src, open, end - open) }
 }
 
 emit_fmt_comptime_arms := fn(arms_head : Option(ptr(mut Arm)), scrut : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec), indent : usize, tparam : str) {
@@ -2671,7 +2624,7 @@ emit_fmt_comptime_arms := fn(arms_head : Option(ptr(mut Arm)), scrut : ptr(Expr)
         emit_indent(sb, indent)
         if am.wild == 1 { push_str(sb, "_") }
         if am.wild == 0 {
-          push_str(sb, str_at((src + am.vs), am.vl))
+          push_src(sb, src, am.vs, am.vl)
           fmt_emit_kind_payload(am, sb, src)
         }
         ## An empty `{}` arm has the same null statement-list pointer as a malformed/unsupported bare arm,
@@ -2681,7 +2634,7 @@ emit_fmt_comptime_arms := fn(arms_head : Option(ptr(mut Arm)), scrut : ptr(Expr)
         if not stmt_any(am.body_stmts) {
           push_str(sb, " => {\n")
           emit_indent(sb, indent)
-          push_str(sb, "}\n")
+          push_close(sb, "}\n")
         } else if fmt_compmatch_stmt_is_bare(stmt_at(am.body_stmts, "fmt: empty comptime arm body"), src) {
           push_str(sb, " => ")
           emit_fmt_bare_comptime_match(stmt_at(am.body_stmts, "fmt: empty comptime arm body"), sb, src, a, decls, indent, tparam)
@@ -2689,7 +2642,7 @@ emit_fmt_comptime_arms := fn(arms_head : Option(ptr(mut Arm)), scrut : ptr(Expr)
           push_str(sb, " => {\n")
           emit_fmt_stmts(am.body_stmts, am.body_stmts, sb, src, a, indent + 1, decls, tparam)
           emit_indent(sb, indent)
-          push_str(sb, "}\n")
+          push_close(sb, "}\n")
         }
         arm = am.next
       }
@@ -2755,7 +2708,7 @@ fmt_emit_stmt_arm_pattern := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8),
       ## the statement-match twin of the value-match qualifier recovery above: a `match` whose arms
       ## are braced blocks renders here, and it de-qualified `Result::Ok` exactly the same way.
       svps := fmt_variant_pat_start(src, am.vs, am.vl)
-      push_str(sb, str_at((src + svps), am.vs + am.vl - svps))
+      push_src(sb, src, svps, am.vs + am.vl - svps)
       emit_fmt_binds(am.binds_head, sb, src)
     } else {
       push_int(sb, am.lit)
@@ -2849,22 +2802,22 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
         if am.wild == 2 {
           emit_indent(sb, indent + 1)
           push_str(sb, "comptime for ")
-          push_str(sb, str_at((src + am.vs), am.vl))
+          push_src(sb, src, am.vs, am.vl)
           push_str(sb, " in typeinfo(")
           push_str(sb, tparam)
           push_str(sb, ").variants {\n")
           emit_indent(sb, indent + 2)
           push_str(sb, tparam)
           push_str(sb, ".(")
-          push_str(sb, str_at((src + am.vs), am.vl))
+          push_src(sb, src, am.vs, am.vl)
           push_str(sb, ")")
           emit_fmt_binds(am.binds_head, sb, src)
           push_str(sb, " => {\n")
           emit_fmt_stmts(am.body_stmts, body_head, sb, src, a, indent + 3, decls, tparam)
           emit_indent(sb, indent + 2)
-          push_str(sb, "}\n")
+          push_close(sb, "}\n")
           emit_indent(sb, indent + 1)
-          push_str(sb, "}\n")
+          push_close(sb, "}\n")
         } else {
         emit_indent(sb, indent + 1)
         pmark := sb.len
@@ -2879,7 +2832,7 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
         push_str(sb, " => {\n")
         emit_fmt_stmts(am.body_stmts, body_head, sb, src, a, indent + 2, decls, tparam)
         emit_indent(sb, indent + 1)
-        push_str(sb, "}\n")
+        push_close(sb, "}\n")
         }
         arm = fmt_stmt_arm_next(am, src)
       }
@@ -2952,9 +2905,8 @@ fmt_attr_run_reaches := fn(src : ptr(u8), p : usize, name_s : usize) -> bool {
 ## all (`ambient_alloc_attr` / `ambient_alloc_scalar` / `ambient_alloc_deref_field` /
 ## `callfield_ptr_ret` / `serialize_roundtrip` each built before a reformat and failed after it).
 ## There is no faithful way to re-render the desugared call as the surface form, so the statement is
-## copied VERBATIM from the `@` to the end of its own line (or to a top-level `;` / trailing `##`).
-## When it does NOT end there — an unbalanced bracket at end of line — fmt REFUSES loudly rather than
-## emit half a statement, because a wrong render here has no other way to announce itself.
+## copied VERBATIM from the `@` to the first line end outside its brackets, `;` or closing `}`. A
+## statement that goes on after that line does not match its source, and `fmt_weave` keeps it as written.
 ## Returns the verbatim length with `out_s` at the `@`; 0 when the binding carries no attribute.
 fmt_stmt_lead_attr := fn(src : ptr(u8), name_s : usize, out_s : ptr(mut usize)) -> usize {
   mut ls := name_s
@@ -2970,13 +2922,13 @@ fmt_stmt_lead_attr := fn(src : ptr(u8), name_s : usize, out_s : ptr(mut usize)) 
     i += 1
   }
   if s == 0 { return 0 }
-  ## the statement text: from the `@` to end of line / top-level `;` / trailing `##`, brackets balanced
+  ## the statement text: from the `@` to end of line / top-level `;` / the block's `}`, brackets balanced
   mut j := s
   mut depth : i64 = 0
   mut stop : usize = 0
   while stop == 0 {
     b := bytes(str_at((src + j), 1))[0]
-    if b == 0 or b == 10 { stop = j }
+    if b == 0 or (b == 10 and depth == 0) { stop = j }
     else if b == 34 {                                                          ## '"' — skip a string
       j += 1
       while bytes(str_at((src + j), 1))[0] != 34 and bytes(str_at((src + j), 1))[0] != 0 {
@@ -2986,12 +2938,11 @@ fmt_stmt_lead_attr := fn(src : ptr(u8), name_s : usize, out_s : ptr(mut usize)) 
       j += 1
     }
     else if b == 40 or b == 91 or b == 123 { depth += 1 ; j += 1 }              ## '(' '[' '{'
+    else if (b == 41 or b == 93 or b == 125) and depth == 0 { stop = j }        ## the block's `}`
     else if b == 41 or b == 93 or b == 125 { depth -= 1 ; j += 1 }              ## ')' ']' '}'
     else if b == 59 and depth == 0 { stop = j }                                 ## ';'
-    else if b == 35 and depth == 0 { stop = j }                                 ## '#' — trailing comment
     else { j += 1 }
   }
-  if depth != 0 { panic("selfhost: fmt — a `@…` statement attribute whose statement does not end on its own line (cannot be rendered faithfully)") }
   mut en := stop
   while en > s and (bytes(str_at((src + en - 1), 1))[0] == 32 or bytes(str_at((src + en - 1), 1))[0] == 9 or bytes(str_at((src + en - 1), 1))[0] == 13) { en -= 1 }
   if en <= s { return 0 }
@@ -3045,7 +2996,7 @@ fmt_emit_if_expr := fn(c : ptr(Expr), t : ptr(Expr), f : ptr(Expr), multi : bool
     return
   }
   if multi {
-    push_str(sb, "} else {\n")
+    push_close(sb, "} else {\n")
     fmt_emit_spaces(sb, ind + 2)
     emit_fmt_expr(f, sb, src, a, decls)
     push_str(sb, "\n")
@@ -3145,7 +3096,7 @@ emit_fmt_if_chain := fn(c0 : ptr(Expr), th0 : Option(ptr(mut Stmt)), el0 : Optio
         nested : Option(ptr(mut Stmt)) = fmt_stmt_lone_if(el)
         match nested {
           Some(nq) => {
-            push_str(sb, "} else if ")
+            push_close(sb, "} else if ")
             more = true
             nst := deref(stmt_p(Stmt, nq))
             match nst {
@@ -3161,14 +3112,14 @@ emit_fmt_if_chain := fn(c0 : ptr(Expr), th0 : Option(ptr(mut Stmt)), el0 : Optio
             }
           }
           None => {
-            push_str(sb, "} else {\n")
+            push_close(sb, "} else {\n")
             emit_fmt_stmts(el, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
           }
         }
       }
-      None => { push_str(sb, "}\n") }
+      None => { push_close(sb, "}\n") }
     }
   }
   return
@@ -3305,7 +3256,6 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
   loop {
     match s {
       Some(sq) => {
-        fmt_weave::checkpoint(sb, src)
         indent := ind0 + extra
         stmt := deref(stmt_p(Stmt, sq))
         match stmt {
@@ -3334,11 +3284,11 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             mut sas : usize = 0
             sal := fmt_stmt_lead_attr(src, ans, ptr(sas))
             plain := sal == 0
-            if sal != 0 { push_str(sb, str_at((src + sas), sal)) }
+            if sal != 0 { push_src(sb, src, sas, sal) }
             seen := assign_is_reassign(src, ans, anl)
             if plain and (not seen) and binding_is_comptime(src, ans) { push_str(sb, "comptime ") }
             if plain and (not seen) and local_is_mut(src, ans) { push_str(sb, "mut ") }
-            if plain { push_str(sb, str_at((src + ans), anl)) }
+            if plain { push_src(sb, src, ans, anl) }
             lts := local_type_span(src, ans, anl)
             uninit := (not seen) and lts.n != 0 and local_is_uninit(src, ans, anl)
             ## Restore the written compound spelling (`x += 1`, `x &= 58`) instead of the desugared
@@ -3354,8 +3304,8 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             compound := unchecked bitcast(usize, crhs) != 0
             if plain and seen and (not compound) { push_str(sb, " = ") }
             if plain and seen and compound { push_str(sb, " "); push_str(sb, cop); push_str(sb, "= ") }
-            if plain and (not seen) and lts.n != 0 and (not uninit) { push_str(sb, " : "); push_str(sb, str_at((src + lts.s), lts.n)); push_str(sb, " = ") }
-            if plain and uninit { push_str(sb, " : "); push_str(sb, str_at((src + lts.s), lts.n)) }
+            if plain and (not seen) and lts.n != 0 and (not uninit) { push_str(sb, " : "); push_src(sb, src, lts.s, lts.n); push_str(sb, " = ") }
+            if plain and uninit { push_str(sb, " : "); push_src(sb, src, lts.s, lts.n) }
             if plain and (not seen) and lts.n == 0 { push_str(sb, " := ") }
             if plain and (not uninit) and (not compound) { emit_fmt_expr(v, sb, src, a, decls) }
             if plain and (not uninit) and compound { emit_fmt_expr(crhs, sb, src, a, decls) }
@@ -3403,7 +3353,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
                 if extra == 0 { panic("selfhost: fmt — a `__deferblkend` marker with no open `defer {` (compiler invariant)") }
                 extra = extra - 1
                 emit_indent(sb, ind0 + extra)
-                push_str(sb, "}\n")
+                push_close(sb, "}\n")
               }
               if unchecked bitcast(usize, dact) == 0 and isblk == false and isend == false {
                 emit_indent(sb, indent)
@@ -3415,9 +3365,9 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
           }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => {
             emit_indent(sb, indent)
-            push_str(sb, str_at((src + bns), bnl))
+            push_src(sb, src, bns, bnl)
             push_str(sb, ".")
-            push_str(sb, str_at((src + fns), fnl))
+            push_src(sb, src, fns, fnl)
             ## FieldAssign carries the parser's desugared `Bin(field, rhs)` value, just like a local
             ## Assign. Recover the authored operator from the FIELD name span so `s.v op= e` stays a
             ## single-evaluation compound place rather than becoming `s.v = s.v op e`.
@@ -3445,7 +3395,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, " {\n")
             emit_fmt_stmts(b, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
           Stmt::If(c, th, el, nx) => {
@@ -3515,7 +3465,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
               push_str(sb, " {\n")
               emit_fmt_stmt_match_arms(arms_head, body_head, sb, src, a, decls, indent, tparam)
               emit_indent(sb, indent)
-              push_str(sb, "}\n")
+              push_close(sb, "}\n")
             }
             s = nx
           }
@@ -3526,7 +3476,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, " {\n")
             emit_fmt_comptime_arms(cmah, cmsc, sb, src, a, decls, indent + 1, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
           Stmt::CompIf(cc, cthen, celse, nx) => {
@@ -3536,11 +3486,11 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, " {\n")
             emit_fmt_stmts(cthen, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            if not stmt_any(celse) { push_str(sb, "}\n") } else {
-              push_str(sb, "} else {\n")
+            if not stmt_any(celse) { push_close(sb, "}\n") } else {
+              push_close(sb, "} else {\n")
               emit_fmt_stmts(celse, body_head, sb, src, a, indent + 1, decls, tparam)
               emit_indent(sb, indent)
-              push_str(sb, "}\n")
+              push_close(sb, "}\n")
             }
             s = nx
           }
@@ -3555,22 +3505,22 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             if ctl == 0 and tparam == "" { panic("selfhost: fmt — comptime for whose `typeinfo(...)` argument cannot be recovered and with no type-param in scope") }
             emit_indent(sb, indent)
             push_str(sb, "comptime for ")
-            push_str(sb, str_at((src + cvs), cvl))
+            push_src(sb, src, cvs, cvl)
             push_str(sb, " in typeinfo(")
-            if ctl != 0 { push_str(sb, str_at((src + cts), ctl)) }
+            if ctl != 0 { push_src(sb, src, cts, ctl) }
             if ctl == 0 { push_str(sb, tparam) }
             push_str(sb, ")")
             if is_variants == 1 { push_str(sb, ".variants") } else { push_str(sb, ".fields") }
             push_str(sb, " {\n")
             emit_fmt_stmts(cbody, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
           Stmt::CompForRange(rvs, rvl, rlo, rhi, rbody, nx) => {
             emit_indent(sb, indent)
             push_str(sb, "comptime for ")
-            push_str(sb, str_at((src + rvs), rvl))
+            push_src(sb, src, rvs, rvl)
             push_str(sb, " in ")
             emit_fmt_expr(rlo, sb, src, a, decls)
             ## a NULL hi is the pack-mode marker (`comptime for v in <pack>`, Functions §7.1) — no `.. hi`.
@@ -3581,14 +3531,14 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, " {\n")
             emit_fmt_stmts(rbody, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
           Stmt::For(fns, fnl, flo, fhi, fb, nx) => {
             emit_indent(sb, indent)
             emit_fmt_label(stmt_label_span(sq), sb, src)
             push_str(sb, "for ")
-            push_str(sb, str_at((src + fns), fnl))
+            push_src(sb, src, fns, fnl)
             push_str(sb, " in ")
             emit_fmt_expr(flo, sb, src, a, decls)
             ## RANGE form `for i in lo .. hi` has a non-null `hi`; the ITERABLE form `for x in <slice>` has
@@ -3600,7 +3550,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, " {\n")
             emit_fmt_stmts(fb, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
           Stmt::DerefAssign(dp, dv, nx) => {
@@ -3648,7 +3598,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
               emit_fmt_expr(fii, sb, src, a, decls)
               push_str(sb, "].")
             }
-            push_str(sb, str_at((src + ifs), ifl))
+            push_src(sb, src, ifs, ifl)
             push_str(sb, " = ")
             emit_fmt_expr(fiv, sb, src, a, decls)
             push_str(sb, "\n")
@@ -3670,7 +3620,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, "loop {\n")
             emit_fmt_stmts(lb, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
           Stmt::Break(bv, _bd, nx) => {
@@ -3680,7 +3630,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             bvu := unchecked bitcast(usize, bv)
             if label.n != 0 {
               push_str(sb, " ")
-              push_str(sb, str_at((src + label.s), label.n))
+              push_src(sb, src, label.s, label.n)
             }
             if bvu != 0 {
               push_str(sb, " ")
@@ -3695,7 +3645,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             label := stmt_label_span(sq)
             if label.n != 0 {
               push_str(sb, " ")
-              push_str(sb, str_at((src + label.s), label.n))
+              push_src(sb, src, label.s, label.n)
             }
             push_str(sb, "\n")
             s = nx
@@ -3705,7 +3655,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, "unchecked {\n")
             emit_fmt_stmts(ub, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
           Stmt::AllocWith(ae, awb, nx) => {
@@ -3715,7 +3665,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             push_str(sb, ") {\n")
             emit_fmt_stmts(awb, body_head, sb, src, a, indent + 1, decls, tparam)
             emit_indent(sb, indent)
-            push_str(sb, "}\n")
+            push_close(sb, "}\n")
             s = nx
           }
         }
@@ -3912,17 +3862,17 @@ fmt_emit_params_body := fn(params_head : Option(ptr(mut Param)), ind : usize, mu
         if md == 1 { push_str(sb, "in ") }
         if md == 2 { push_str(sb, "out ") }
         if md == 3 { push_str(sb, "in out ") }
-        push_str(sb, str_at((src + pm.ns), pm.nl))
+        push_src(sb, src, pm.ns, pm.nl)
         mut tys : usize = 0
         mut tyn : usize = 0
         scanned := fmt_param_type_span(src, pm.ns, pm.nl, ptr(tys), ptr(tyn))
         if scanned {
           push_str(sb, " : ")
-          push_str(sb, str_at((src + tys), tyn))
+          push_src(sb, src, tys, tyn)
         }
         if (not scanned) and pm.tl != 0 {
           push_str(sb, " : ")
-          push_str(sb, str_at((src + pm.ts), fmt_fnty_len(src, pm.ts, pm.tl)))
+          push_src(sb, src, pm.ts, fmt_fnty_len(src, pm.ts, pm.tl))
         }
         ## FAIL-LOUD when the parsed list disagrees with the written one: this parameter's type text
         ## SWALLOWS the next parameter's name. That happens for a `dyn fn(u64) -> u64` parameter, which the
@@ -4018,7 +3968,7 @@ emit_fmt_generic_header := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8)) {
   if d.is_generic {
     mut hopen : usize = 0
     hlen := enum_payload_len(src, d.name_start + d.name_len, ptr(hopen))
-    if hlen != 0 { push_str(sb, str_at((src + hopen), hlen)) }
+    if hlen != 0 { push_src(sb, src, hopen, hlen) }
   }
 }
 
@@ -4101,8 +4051,7 @@ fmt_value_when_tail := fn(src : ptr(u8), from : usize, out_s : ptr(mut usize)) -
         p += 1
       }
       p += 1
-    } else if b == 35 { hunting = false }                                             ## '#' — a trailing comment
-    else {
+    } else {
       if str_at((src + p), 4) == "when" {
         pb := bytes(str_at((src + p - 1), 1))[0]
         nb := bytes(str_at((src + p + 4), 1))[0]
@@ -4112,7 +4061,7 @@ fmt_value_when_tail := fn(src : ptr(u8), from : usize, out_s : ptr(mut usize)) -
   }
   if ws == 0 { return 0 }
   mut e := ws
-  while bytes(str_at((src + e), 1))[0] != 10 and bytes(str_at((src + e), 1))[0] != 0 and bytes(str_at((src + e), 1))[0] != 35 { e += 1 }
+  while bytes(str_at((src + e), 1))[0] != 10 and bytes(str_at((src + e), 1))[0] != 0 { e += 1 }
   while e > ws and (bytes(str_at((src + e - 1), 1))[0] == 32 or bytes(str_at((src + e - 1), 1))[0] == 9 or bytes(str_at((src + e - 1), 1))[0] == 13) { e -= 1 }
   if e <= ws { return 0 }
   deref(out_s) = ws
@@ -4130,7 +4079,7 @@ fmt_trailing_when := fn(src : ptr(u8), from : usize, out_s : ptr(mut usize)) -> 
   nb := bytes(str_at((src + p + 4), 1))[0]
   if nb != 32 and nb != 9 { return 0 }
   mut e := p
-  while bytes(str_at((src + e), 1))[0] != 10 and bytes(str_at((src + e), 1))[0] != 0 and bytes(str_at((src + e), 1))[0] != 35 { e += 1 }
+  while bytes(str_at((src + e), 1))[0] != 10 and bytes(str_at((src + e), 1))[0] != 0 { e += 1 }
   while e > p and (bytes(str_at((src + e - 1), 1))[0] == 32 or bytes(str_at((src + e - 1), 1))[0] == 9 or bytes(str_at((src + e - 1), 1))[0] == 13) { e -= 1 }
   if e <= p { return 0 }
   deref(out_s) = p
@@ -4155,7 +4104,7 @@ fmt_rhs_to_eol := fn(src : ptr(u8), from : usize, out_s : ptr(mut usize)) -> usi
   mut c := bytes(str_at((src + p), 1))[0]
   while c == 32 or c == 9 { p += 1 ; c = bytes(str_at((src + p), 1))[0] }
   mut e := p
-  while bytes(str_at((src + e), 1))[0] != 10 and bytes(str_at((src + e), 1))[0] != 0 and bytes(str_at((src + e), 1))[0] != 35 { e += 1 }
+  while bytes(str_at((src + e), 1))[0] != 10 and bytes(str_at((src + e), 1))[0] != 0 { e += 1 }
   while e > p and (bytes(str_at((src + e - 1), 1))[0] == 32 or bytes(str_at((src + e - 1), 1))[0] == 9 or bytes(str_at((src + e - 1), 1))[0] == 13) { e -= 1 }
   if e <= p { return 0 }
   deref(out_s) = p
@@ -4276,12 +4225,7 @@ fmt_agg_head := fn(src : ptr(u8), from : usize, out_hs : ptr(mut usize), out_ope
   he - hs
 }
 
-## The length of the balanced `{ … }` aggregate body opening at `open`, else 0. A dedicated scanner
-## rather than `skip_balanced_group` because an aggregate body carries `##` COMMENTS, and the shared
-## scanner treats `'` as a char-literal opener: an apostrophe in a comment (`## byte 8 (start of w) =
-## w's MSB`) swallowed the rest of the body, the scan returned 0, and the caller fell back to the
-## canonical rebuild — dropping the very `@offset`/`@endian` attributes it was there to preserve
-## (`endian_offset_struct` ran 42 -> 2). Comments are skipped to end-of-line; strings are skipped
+## The length of the balanced `{ … }` aggregate body opening at `open`, else 0. Strings are skipped
 ## honoring `\`; a member list holds no char literals, so `'` is an ordinary byte here.
 fmt_agg_body_len := fn(src : ptr(u8), open : usize) -> usize {
   mut i := open
@@ -4291,9 +4235,7 @@ fmt_agg_body_len := fn(src : ptr(u8), open : usize) -> usize {
   while scanning {
     b := bytes(str_at((src + i), 1))[0]
     if b == 0 { scanning = false }                                          ## EOF (malformed)
-    else if b == 35 {                                                       ## '#' — comment to EOL
-      while bytes(str_at((src + i), 1))[0] != 10 and bytes(str_at((src + i), 1))[0] != 0 { i += 1 }
-    } else if b == 34 {                                                     ## '"' — string literal
+    else if b == 34 {                                                     ## '"' — string literal
       i += 1
       while bytes(str_at((src + i), 1))[0] != 34 and bytes(str_at((src + i), 1))[0] != 0 {
         if bytes(str_at((src + i), 1))[0] == 92 { i += 1 }
@@ -4336,10 +4278,10 @@ fmt_agg_body_is_plain := fn(src : ptr(u8), open : usize, blen : usize) -> bool {
   mut r := true
   while i < open + blen {
     b := bytes(str_at((src + i), 1))[0]
-    if b == 64 or b == 61 or b == 35 { r = false }                                  ## '@' '=' '#'
+    if b == 64 or b == 61 { r = false }                                             ## '@' '='
     i += 1
   }
-  r
+  r and not fmt_weave::holds_comment(open, open + blen)
 }
 
 ## Does a plain aggregate body contain a nested fixed-array type (`[[T; N]; M]`)? The parser's
@@ -4445,9 +4387,9 @@ fmt_emit_struct_nested_fields := fn(src : ptr(u8), open : usize, blen : usize, i
       if te <= ts { return false }
       push_str(sb, "  ")
       if is_mut { push_str(sb, "mut ") }
-      push_str(sb, str_at((src + ns), nl))
+      push_src(sb, src, ns, nl)
       push_str(sb, " : ")
-      push_str(sb, str_at((src + ts), te - ts))
+      push_src(sb, src, ts, te - ts)
       push_str(sb, ",\n")
       count += 1
       if b == 125 { done = true }                                                ## closing '}'
@@ -4470,16 +4412,16 @@ emit_fmt_struct := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::A
     if fmt_head_is_agg(src, hs, hlen) == false {
       vlen := fmt_agg_body_len(src, open)
       if vlen != 0 {
-        push_str(sb, str_at((src + d.name_start), (open + vlen) - d.name_start))
+        push_src(sb, src, d.name_start, (open + vlen) - d.name_start)
         push_str(sb, "\n")
         return
       }
     }
   }
-  push_str(sb, str_at((src + d.name_start), d.name_len))
+  push_src(sb, src, d.name_start, d.name_len)
   emit_fmt_generic_header(d, sb, src)
   push_str(sb, " := ")
-  if hlen == 0 { push_str(sb, "struct") } else { push_str(sb, str_at((src + hs), hlen)) }
+  if hlen == 0 { push_str(sb, "struct") } else { push_src(sb, src, hs, hlen) }
   mut blen : usize = 0
   if hlen != 0 { blen = fmt_agg_body_len(src, open) }
   ## a `when <predicate>` decl guard written after the closing brace (CT-5).
@@ -4488,8 +4430,8 @@ emit_fmt_struct := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::A
   if blen != 0 { wtl = fmt_trailing_when(src, open + blen, ptr(wts)) }
   if blen != 0 and (fmt_agg_body_is_plain(src, open, blen) == false) {
     push_str(sb, " ")
-    push_str(sb, str_at((src + open), blen))
-    if wtl != 0 { push_str(sb, " ") ; push_str(sb, str_at((src + wts), wtl)) }
+    push_src(sb, src, open, blen)
+    if wtl != 0 { push_str(sb, " ") ; push_src(sb, src, wts, wtl) }
     push_str(sb, "\n")
     return
   }
@@ -4512,9 +4454,9 @@ emit_fmt_struct := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::A
           ## the field's own `mut` marker — source-recovered, see `fmt_field_is_mut` (dropping it changes
           ## what a `typeinfo(T).fields` derive computes, i.e. what the program returns).
           if fmt_field_is_mut(src, fd.ns) { push_str(sb, "mut ") }
-          push_str(sb, str_at((src + fd.ns), fd.nl))
+          push_src(sb, src, fd.ns, fd.nl)
           push_str(sb, " : ")
-          push_str(sb, str_at((src + fd.ts), fd.tl))
+          push_src(sb, src, fd.ts, fd.tl)
           push_str(sb, ",\n")
           f = fd.next
         }
@@ -4523,7 +4465,7 @@ emit_fmt_struct := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::A
     }
   }
   push_str(sb, "}")
-  if wtl != 0 { push_str(sb, " ") ; push_str(sb, str_at((src + wts), wtl)) }
+  if wtl != 0 { push_str(sb, " ") ; push_src(sb, src, wts, wtl) }
   push_str(sb, "\n")
 }
 
@@ -4578,17 +4520,17 @@ emit_fmt_enum := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
     if fmt_head_is_agg(src, hs, hlen) == false {
       vlen := fmt_agg_body_len(src, open)
       if vlen != 0 {
-        push_str(sb, str_at((src + d.name_start), (open + vlen) - d.name_start))
+        push_src(sb, src, d.name_start, (open + vlen) - d.name_start)
         push_str(sb, "\n")
         return
       }
     }
   }
-  push_str(sb, str_at((src + d.name_start), d.name_len))
+  push_src(sb, src, d.name_start, d.name_len)
   ## GENERIC enum `Name(T) := enum { … }` — keep its `(T)` type-parameter header (source-scan recovery).
   emit_fmt_generic_header(d, sb, src)
   push_str(sb, " := ")
-  if hlen == 0 { push_str(sb, "enum") } else { push_str(sb, str_at((src + hs), hlen)) }
+  if hlen == 0 { push_str(sb, "enum") } else { push_src(sb, src, hs, hlen) }
   mut blen : usize = 0
   if hlen != 0 { blen = fmt_agg_body_len(src, open) }
   ## a `when <predicate>` decl guard written after the closing brace (CT-5).
@@ -4600,8 +4542,8 @@ emit_fmt_enum := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
   ## such a body verbatim.
   if blen != 0 and (fmt_agg_body_is_plain(src, open, blen) == false) {
     push_str(sb, " ")
-    push_str(sb, str_at((src + open), blen))
-    if wtl != 0 { push_str(sb, " ") ; push_str(sb, str_at((src + wts), wtl)) }
+    push_src(sb, src, open, blen)
+    if wtl != 0 { push_str(sb, " ") ; push_src(sb, src, wts, wtl) }
     push_str(sb, "\n")
     return
   }
@@ -4612,7 +4554,7 @@ emit_fmt_enum := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
       Some(fq) => {
         fd := deref(fld_p(fq))
         push_str(sb, "  ")
-        push_str(sb, str_at((src + fd.ns), fd.nl))
+        push_src(sb, src, fd.ns, fd.nl)
         if fd.arity > 0 {
           ## A payloaded variant — the FieldDecl kept only the arity and the first payload's HEAD token
           ## (`Option` of `Option(ptr(mut N))`, #856), so render the whole `( … )` payload group verbatim
@@ -4621,7 +4563,7 @@ emit_fmt_enum := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
           mut popen : usize = 0
           plen := enum_payload_len(src, fd.ns, ptr(popen))
           if plen == 0 { panic("selfhost: fmt — enum variant payload not found in source") }
-          push_str(sb, str_at((src + popen), plen))
+          push_src(sb, src, popen, plen)
         }
         push_str(sb, ",\n")
         f = fd.next
@@ -4630,7 +4572,7 @@ emit_fmt_enum := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
     }
   }
   push_str(sb, "}")
-  if wtl != 0 { push_str(sb, " ") ; push_str(sb, str_at((src + wts), wtl)) }
+  if wtl != 0 { push_str(sb, " ") ; push_src(sb, src, wts, wtl) }
   push_str(sb, "\n")
 }
 
@@ -4657,12 +4599,12 @@ fmt_type_param := fn(params_head : Option(ptr(mut Param)), src : ptr(u8), a : rt
 
 ## `Name := fn(params) -> R { body }`.
 emit_fmt_fn := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
-  push_str(sb, str_at((src + d.name_start), d.name_len))
+  push_src(sb, src, d.name_start, d.name_len)
   push_str(sb, " := ")
   ## `@abi(naked)` / `@convert` / `@inline` — recovered verbatim (see `fmt_decl_attr_prefix`).
   mut aps : usize = 0
   apl := fmt_decl_attr_prefix(src, d.name_start + d.name_len, ptr(aps))
-  if apl != 0 { push_str(sb, str_at((src + aps), apl)) ; push_str(sb, " ") }
+  if apl != 0 { push_src(sb, src, aps, apl) ; push_str(sb, " ") }
   push_str(sb, "fn")
   ## `-> R` lands on this same line; count it into the list's verdict (§4.3.3 caps the LINE).
   mut fres : usize = 0
@@ -4674,7 +4616,7 @@ emit_fmt_fn := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena
     ## `fmt_fnty_len`: a fn-VALUE return type is recorded as the bare `fn` token (FN-6); every other
     ## type comes back with its recorded length unchanged.
     rl := fmt_fnty_len(src, d.ret_ts, d.ret_tl)
-    push_str(sb, str_at((src + d.ret_ts), rl))
+    push_src(sb, src, d.ret_ts, rl)
     after_ret = d.ret_ts + rl
   }
   ## A BODYLESS declaration — `consumer := @extern("shared_impl") fn() -> u64` (Modules §6.3): the
@@ -4716,7 +4658,7 @@ emit_fmt_fn := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena
         mut we := wend
         while we > k and (bytes(str_at((src + we - 1), 1))[0] == 32 or bytes(str_at((src + we - 1), 1))[0] == 9 or bytes(str_at((src + we - 1), 1))[0] == 10 or bytes(str_at((src + we - 1), 1))[0] == 13) { we -= 1 }
         push_str(sb, " ")
-        push_str(sb, str_at((src + k), we - k))
+        push_src(sb, src, k, we - k)
         c = 123
       }
     }
@@ -4732,7 +4674,7 @@ emit_fmt_fn := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena
     emit_fmt_expr(d.value, sb, src, a, decls)
     push_str(sb, "\n")
   }
-  push_str(sb, "}\n")
+  push_close(sb, "}\n")
 }
 
 ## Pretty-print a top-level VALUE binding (kind 0): a constant `name := <value>` or a mutable global
@@ -4745,7 +4687,7 @@ emit_fmt_fn := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena
 emit_fmt_value := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
   if binding_is_comptime(src, d.name_start) { push_str(sb, "comptime ") }
   else if ast::local_is_mut(src, d.name_start) { push_str(sb, "mut ") }
-  push_str(sb, str_at((src + d.name_start), d.name_len))
+  push_src(sb, src, d.name_start, d.name_len)
   ## Recover a `: <type>` annotation the parser erased (a kind-0 decl keeps `ret_tl == 0` even when
   ## typed), by source-scanning after the name — so `X : u64 = 40` round-trips faithfully instead of
   ## being demoted to `X := 40` (which would also drop an `iN` signedness annotation). An inferred
@@ -4783,7 +4725,7 @@ emit_fmt_value := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Ar
   }
   if has_ty {
     push_str(sb, " : ")
-    push_str(sb, str_at((src + tstart), tend - tstart))
+    push_src(sb, src, tstart, tend - tstart)
     push_str(sb, " = ")
   } else {
     push_str(sb, " := ")
@@ -4792,7 +4734,7 @@ emit_fmt_value := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Ar
   ## a `when <predicate>` binding guard (CT-5) — recovered verbatim, see `fmt_value_when_tail`.
   mut wts : usize = 0
   wtl := fmt_value_when_tail(src, d.name_start + d.name_len, ptr(wts))
-  if wtl != 0 { push_str(sb, " ") ; push_str(sb, str_at((src + wts), wtl)) }
+  if wtl != 0 { push_str(sb, " ") ; push_src(sb, src, wts, wtl) }
   push_str(sb, "\n")
 }
 
@@ -4913,7 +4855,7 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
   if isreal {
     mut lps : usize = 0
     lpl := fmt_decl_lead_attr(src, d.name_start, ptr(lps))
-    if lpl != 0 { push_str(sb, str_at((src + lps), lpl)) ; push_str(sb, " ") }
+    if lpl != 0 { push_src(sb, src, lps, lpl) ; push_str(sb, " ") }
   }
   if isreal and fmt_is_pub(src, d.name_start) { push_str(sb, "pub ") }
   if d.is_fn and d.kind == 1 { emit_fmt_fn(d, sb, src, a, decls) ; return }
@@ -4924,14 +4866,14 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
     ## ABI). Kind 4 is always the `syscall` selector (`@abi(naked)` parses as an ordinary kind-1 fn
     ## with a body). No body / no braces — just the signature. `emit_fmt_params` reconstructs the
     ## `(name : T, …)` list; the return type rides `ret_ts/ret_tl` like an ordinary fn.
-    push_str(sb, str_at((src + d.name_start), d.name_len))
+    push_src(sb, src, d.name_start, d.name_len)
     push_str(sb, " := @abi(syscall) fn")
     mut sres : usize = 0
     if d.ret_tl != 0 { sres = 4 + fmt_str_scalars(str_at((src + d.ret_ts), fmt_fnty_len(src, d.ret_ts, d.ret_tl))) }
     emit_fmt_params(d.params_head, sres, sb, src, a)
     if d.ret_tl != 0 {
       push_str(sb, " -> ")
-      push_str(sb, str_at((src + d.ret_ts), fmt_fnty_len(src, d.ret_ts, d.ret_tl)))
+      push_src(sb, src, d.ret_ts, fmt_fnty_len(src, d.ret_ts, d.ret_tl))
     }
     push_str(sb, "\n")
     return
@@ -4948,7 +4890,7 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
     if fmt_test_decl_start(src, d.name_start, ptr(ts)) {
       te := fmt_decl_body_end(src, ts)
       if te != 0 {
-        push_str(sb, str_at((src + ts), te - ts))
+        push_src(sb, src, ts, te - ts)
         push_str(sb, "\n")
         return
       }
@@ -4960,7 +4902,7 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
     ## not yet attach to this decl: its `name_start` points at the first limit name INSIDE `@limits(`, so
     ## the comment→decl gap is non-blank — a follow-up; the directive text itself round-trips.)
     push_str(sb, "@limits(")
-    push_str(sb, str_at((src + d.ret_ts), d.ret_tl))
+    push_src(sb, src, d.ret_ts, d.ret_tl)
     push_str(sb, ")\n")
     return
   }
@@ -4968,7 +4910,7 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
   ## the parser retained the VERBATIM source span in `ret_ts/ret_tl` (name_len == 0 distinguishes it from
   ## a named module/type alias `name := path`, which the branch below renders). Emit it verbatim.
   if d.kind == 0 and d.arity != 99 and d.name_len == 0 and d.ret_tl != 0 {
-    push_str(sb, str_at((src + d.ret_ts), d.ret_tl))
+    push_src(sb, src, d.ret_ts, d.ret_tl)
     push_str(sb, "\n")
     return
   }
@@ -4978,7 +4920,7 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
     ## Modules § — no `use`). The parser records the RHS qualified path span in `ret_ts/ret_tl` and
     ## a `Num(0)` placeholder value; the path round-trips verbatim. Distinguished from a plain value
     ## binding (`ret_tl == 0`) and the `@limits` marker (`arity == 99`).
-    push_str(sb, str_at((src + d.name_start), d.name_len))
+    push_src(sb, src, d.name_start, d.name_len)
     push_str(sb, " := ")
     ## The AST keeps only a bare PATH span, but the source line can hold more: a `@require(pred)`
     ## prefix or its UFCS spelling `u32.require(pred)` (Types §8.1 — dropped, the validity contract
@@ -4986,7 +4928,7 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
     ## recorded span only when the `:=` is not on the name's line.
     mut rhs : usize = 0
     rl := fmt_rhs_to_eol(src, d.name_start + d.name_len, ptr(rhs))
-    if rl != 0 { push_str(sb, str_at((src + rhs), rl)) } else { push_str(sb, str_at((src + d.ret_ts), d.ret_tl)) }
+    if rl != 0 { push_src(sb, src, rhs, rl) } else { push_src(sb, src, d.ret_ts, d.ret_tl) }
     push_str(sb, "\n")
     return
   }
@@ -4994,13 +4936,15 @@ emit_fmt_decl := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Are
 }
 
 ## Pretty-print a whole program: every top-level declaration with the comments above it, a blank line
-## between two declarations. `src_len` is the length of `src`.
+## between two declarations. `src_len` is the length of `src`, whose comments are gone afterwards.
 ##
 ## The file is cut into one region per declaration, end to end (`fmt_weave`): each declaration is
 ## rendered from the AST, then held against its region, which puts the region's comments back or, when
-## the render does not say what the region says, keeps the region as written. Should two declarations
+## the render does not say what the region says, keeps the region as written, or asks for the render again
+## because a comment moved. Should two declarations
 ## not stand in source order, the rest of the file is one region, kept as written.
 pub emit_fmt_program := fn(decls : ptr(rt::Vec), src : ptr(u8), in out sb : rt::StrBuf, a : rt::Arena, src_len : usize) {
+  text := fmt_weave::hide_comments(src, src_len)
   cnt := rt::vec_len(deref(decls))
   mut lo : usize = 0
   mut i : usize = 0
@@ -5009,12 +4953,15 @@ pub emit_fmt_program := fn(decls : ptr(rt::Vec), src : ptr(u8), in out sb : rt::
     mut hi := src_len
     if i + 1 < cnt { hi = fmt_region_start(decls, i + 1, src) }
     if hi <= fmt_region_start(decls, i, src) {
-      fmt_weave::verbatim(sb, src, lo, src_len)
+      fmt_weave::verbatim(sb, text, lo, src_len)
       return
     }
-    end := fmt_weave::begin(src, lo, hi, sb.len)
-    emit_fmt_decl(d, sb, src, a, decls)
-    fmt_weave::finish(sb, src, lo, end)
+    end := fmt_weave::begin(text, lo, hi, sb.len)
+    loop {
+      fmt_forget_lines(0)
+      emit_fmt_decl(d, sb, src, a, decls)
+      if fmt_weave::finish(sb, text, lo, end) { break }
+    }
     lo = end
     if i + 1 < cnt { push_str(sb, "\n") }
     i += 1
@@ -5022,10 +4969,10 @@ pub emit_fmt_program := fn(decls : ptr(rt::Vec), src : ptr(u8), in out sb : rt::
   ## What follows the last declaration has none to go with: comments only, or, in a file with no
   ## declaration, whatever the file holds.
   if cnt == 0 {
-    fmt_weave::verbatim(sb, src, 0, src_len)
+    fmt_weave::verbatim(sb, text, 0, src_len)
     return
   }
-  fmt_weave::comments_only(sb, src, lo, src_len)
+  fmt_weave::comments_only(sb, text, lo, src_len)
 }
 
 ## Where the region of declaration `i` ends the one before it: the start of its syntax. A destructuring
