@@ -117,7 +117,7 @@ ecallee_is := ast::ecallee_is
 ## Name-imports for the decl-layout queries this back end leans on (the `lower_layout::` module
 ## is a 13-char qualifier repeated ~40× otherwise). Bare names read as the layout vocabulary
 ## they are; none clashes with a local definition.
-(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_max, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, enum_disc_exceeds, variant_known, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
+(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, scalar_type_name, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_max, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, enum_disc_exceeds, variant_known, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
 
 ## Shared foundation extracted to `lower_ctx` (§6 decomposition): the SlotEntry vector type + the generic
 ## arena node-pointer helper. Imported by name so the ~hundreds of `node_ptr(...)` call sites are unchanged.
@@ -1960,6 +1960,12 @@ variadic_hole_type_span := fn(e : ptr(Expr), block_head : Option(ptr(mut Stmt)),
       }
     }
     Expr::Call(cs, cl, nargs, ah) => {
+      ## `u64(x)` names its own type (#2418); so does `Celsius(x)` of a brand, spelled by the brand's
+      ## declaration, whose text no operand follows.
+      if scalar_type_name(str_at((src + cs), cl)) { return CSpan(s = cs, n = cl) }
+      ## A brand over anything but a number stays refused (`hole_brand_no_render`).
+      bs := hole_brand_span(e, decls, src)
+      if bs.n != 0 and not hole_brand_no_render(decls, src, bs.s, bs.n) { return bs }
       rt := call_ret_ty_span(e, decls, src, a)
       if rt.n != 0 { return rt }
     }
@@ -1969,6 +1975,154 @@ variadic_hole_type_span := fn(e : ptr(Expr), block_head : Option(ptr(mut Stmt)),
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   CSpan(s = 0, n = 0)
+}
+## The type of the hole `e` when it is a name, by the binding that occurrence sees (`ufcs_scope_body`, #1230) in
+## the fn body `body` with tail `tail` and parameters `params`: a parameter's, a local's annotation, or what the
+## local is bound to (#2418). Both passes ask it, the mono pre-pass for the instance and the emitter for the call:
+## a slot is keyed by name, so its type is that of the first binding. An element of such a name's fixed array has
+## the array's element type, and a field its declared type when that is a builtin scalar or `str`: the field of a
+## generic struct is declared by a type parameter, which names no instance. An `f32` field stays out: its load
+## widens nothing, so it would print `0.0`.
+variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if depth > 8 { return none }
+  match deref(e) {
+    Expr::StructLit(ls, ln, nf, fh) => { return CSpan(s = ls, n = ln) }
+    Expr::Index(base, idx) => {
+      ## A fixed-array parameter is stored as its element type (`ast::param_is_array`), a local as `[T; N]`.
+      bn := var_name_span(base)
+      if bn.n != 0 and not ast::span_is_synthetic(bn.s) and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
+        fbb : Option(UfcsBind) = ufcs_scope_body(body, tail, bn.s, bn.n, src)
+        if ufcs_is_outer(fbb) { return param_type_of(bn.s, bn.n, params, src, a) }
+      }
+      at := variadic_hole_place_span(base, body, tail, params, decls, src, a, depth + 1)
+      return array_elem_span(src, at.s, at.n)
+    }
+    Expr::Field(base, fs, fl) => {
+      bt := variadic_hole_place_span(base, body, tail, params, decls, src, a, depth + 1)
+      if bt.n == 0 { return none }
+      ft := field_type_span(decls, src, bt.s, bt.n, fs, fl, a)
+      if ft.n == 0 { return none }
+      fty := str_at((src + ft.s), ft.n)
+      if fty == "str" or fty == "bool" or fty == "char" or (scalar_type_name(fty) and fty != "f32") { return ft }
+      return none
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  vn := var_name_span(e)
+  if vn.n == 0 or ast::span_is_synthetic(vn.s) { return none }
+  fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
+  match fb {
+    Some(b) => {
+      match b {
+        UfcsBind::Outer => {
+          ## A whole array parameter is not its element.
+          if fixed_array_param_len(vn.s, vn.n, params, src) != 0 { return none }
+          return recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a)
+        }
+        UfcsBind::Typed(ts, tn) => { return CSpan(s = ts, n = tn) }
+        UfcsBind::Init(v) => {
+          vt := variadic_hole_place_span(v, body, tail, params, decls, src, a, depth + 1)
+          if vt.n != 0 { return vt }
+          bs := hole_brand_span(v, decls, src)
+          if bs.n != 0 { return bs }
+          return variadic_hole_type_span(v, Option(ptr(mut Stmt)).None, decls, src, a)
+        }
+        UfcsBind::Unread => { return none }
+      }
+    }
+    None => {}
+  }
+  none
+}
+## Is the binding a name of the enclosing scope: a parameter or a global?
+ufcs_is_outer := fn(b : Option(UfcsBind)) -> bool {
+  match b {
+    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Unread => { false } } }
+    None => { false }
+  }
+}
+## What a hole's type is made of: the builtin or declaration under its aliases and brands, and whether a brand
+## was peeled on the way. A builtin ends the walk: `base` declares `f32`, `f64`, `bool` and `char` as brands over
+## their bits, and the renderer goes by the builtin, whether a program writes its name or the library's path.
+HoleBase := struct { s : usize, n : usize, branded : bool }
+hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> HoleBase {
+  mut cs := ts
+  mut cn := tn
+  mut branded := false
+  mut k := 0
+  while k < 8 and cn != 0 {
+    u := mono_targ_unalias(src, cs, cn)
+    lb := hole_lib_builtin(decls, src, u.s, u.n)
+    cs = lb.s
+    cn = lb.n
+    b := brand_underlying(decls, src, cs, cn)
+    if b.n == 0 or hole_builtin_name(str_at((src + cs), cn)) { k = 8 }
+    else {
+      cs = b.s
+      cn = b.n
+      branded = true
+      k = k + 1
+    }
+  }
+  HoleBase(s = cs, n = cn, branded = branded)
+}
+## The builtin's own name where the type `[s, s+n)` is `base`'s declaration of one (`base::char::char`), else the
+## span itself.
+hole_lib_builtin := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> CSpan {
+  di := mono_targ_decl(src, s, n)
+  if di >= 0 {
+    d := deref(lower_ctx::decl_get(decls, usize(di)))
+    m := str_at((src + d.mod_start), d.mod_len)
+    if (m == "base__num" or m == "base__char" or m == "base__bool") and hole_builtin_name(str_at((src + d.name_start), d.name_len)) {
+      return CSpan(s = d.name_start, n = d.name_len)
+    }
+  }
+  CSpan(s = s, n = n)
+}
+hole_builtin_name := fn(nm : str) -> bool { scalar_type_name(nm) or nm == "bool" or nm == "char" or nm == "str" }
+## The brand a conversion `Celsius(x)` names, spelled by its declaration, when it stands over a builtin; else none.
+hole_brand_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
+  cp := call_parts(e)
+  if cp.cl == 0 { return CSpan(s = 0, n = 0) }
+  ub := hole_type_base(decls, src, cp.cs, cp.cl)
+  if ub.branded and hole_builtin_name(str_at((src + ub.s), ub.n)) {
+    bdi := mono_targ_decl(src, cp.cs, cp.cl)
+    if bdi >= 0 {
+      bd := deref(lower_ctx::decl_get(decls, usize(bdi)))
+      return CSpan(s = bd.name_start, n = bd.name_len)
+    }
+  }
+  CSpan(s = 0, n = 0)
+}
+## A brand over `str`, `char` or `bool` has no renderer: `print_one` of the brand reads its word as a number, an
+## address for `str` (#2418).
+hole_brand_no_render := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
+  if tn == 0 { return false }
+  b := hole_type_base(decls, src, ts, tn)
+  if not b.branded { return false }
+  nm := str_at((src + b.s), b.n)
+  nm == "str" or nm == "char" or nm == "bool"
+}
+## Is the type one machine word a slot holds the same way whatever its name: an integer, `bool`, `char`, or a
+## brand over one?
+hole_type_is_word := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
+  b := hole_type_base(decls, src, ts, tn)
+  nm := str_at((src + b.s), b.n)
+  nm == "bool" or nm == "char" or (scalar_type_name(nm) and nm != "f32" and nm != "f64")
+}
+## Does the text name one type wherever it stands: a builtin, or a declaration without parameters? A type
+## parameter does not, nor does a generic head whose arguments a slot may have dropped.
+hole_type_is_fixed := fn(src : ptr(u8), ts : usize, tn : usize) -> bool {
+  u := mono_targ_unalias(src, ts, tn)
+  nm := str_at((src + u.s), u.n)
+  if scalar_type_name(nm) or nm == "bool" or nm == "char" or nm == "str" { return true }
+  di := mono_targ_decl(src, u.s, u.n)
+  if di < 0 { return false }
+  not deref(lower_ctx::decl_get(mono_decls(), usize(di))).is_generic
 }
 
 ## Expand a `{}`-template variadic `print` call (Functions §7.1) into a SEQUENCE of `io::print(<run>)`
@@ -2050,6 +2204,29 @@ emit_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(
         if ty.n == 0 and svn.n != 0 and is_scalar_hole == false {
           ltb := block_decl_type(block_head, svn.s, svn.n, cx.src, cx.decls, a)
           if ltb.n != 0 { ty = CSpan(s = ltb.s, n = ltb.n) }
+        }
+        ## The binding this occurrence sees decides (#2418). The slot answers for the first binding of the name,
+        ## so `w := u8(v)` in one match arm typed the `w := i16(v)` of the next. Two word types share the slot's
+        ## word, and the seen one renders it; any other pair is stored differently, and is refused.
+        seen := variadic_hole_place_span(argx, EMIT_BODY, EMIT_TAIL, EMIT_PARAMS, cx.decls, cx.src, deref(cx.mar), 0)
+        if seen.n != 0 and hole_type_is_fixed(cx.src, seen.s, seen.n) {
+          seen_word := hole_type_is_word(cx.decls, cx.src, seen.s, seen.n)
+          mut clash := false
+          if is_str_hole or is_float_hole { clash = seen_word }
+          else if ty.n != 0 and hole_type_is_fixed(cx.src, ty.s, ty.n) and not inst_targ_eq(cx.src, ty.s, ty.n, seen.s, seen.n) {
+            if svn.n != 0 and seen_word and hole_type_is_word(cx.decls, cx.src, ty.s, ty.n) { ty = seen }
+            else { clash = true }
+          }
+          if clash {
+            coff := comptime_cond_src_off(argx)
+            if coff != 0 { lower_show_src_line(cx.src, coff) }
+            panic("selfhost: a `{}`-template `print` hole names a binding whose type is stored differently from an earlier binding of the same name in this function (the source line above). One frame slot serves both, so the text would be wrong. Rename one of the two.")
+          }
+        }
+        if not is_str_hole and (hole_brand_no_render(cx.decls, cx.src, ty.s, ty.n) or hole_brand_no_render(cx.decls, cx.src, seen.s, seen.n)) {
+          boff := comptime_cond_src_off(argx)
+          if boff != 0 { lower_show_src_line(cx.src, boff) }
+          panic("selfhost: a `{}`-template `print` hole holds a brand over `str`, `char` or `bool` (the source line above), which matched no renderer: its word would print as a number. Print the underlying value.")
         }
         if is_str_hole {
           ## a str hole (literal or a `: str` var) → write its bytes verbatim via `io::print` (the
@@ -10881,6 +11058,20 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
   base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
   ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
   CSpan(s = unchecked (base_abs + 2 - bitcast(usize, src)), n = sb.len - 2)
+}
+## Whether the type text `[s, s+n)` names a type parameter of the enclosing instance whose argument is not
+## known (an empty span: `emit_call` recovered none for a nested tuple or an array). A layout query over
+## such a text must be refused: `T` left as text is laid out as one machine word.
+names_unknown_tparam := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  mut i : usize = 0
+  while i < n {
+    w := type_text_word(cx.src, s + i, n - i)
+    if cx.gp_l != 0 and cx.it_l == 0 and lower_ctx::streq(cx.src, s + i, w, cx.gp_s, cx.gp_l) { return true }
+    if cx.gp2_l != 0 and cx.it2_l == 0 and lower_ctx::streq(cx.src, s + i, w, cx.gp2_s, cx.gp2_l) { return true }
+    if cx.gp3_l != 0 and cx.it3_l == 0 and lower_ctx::streq(cx.src, s + i, w, cx.gp3_s, cx.gp3_l) { return true }
+    i = i + w
+  }
+  false
 }
 ## The type argument `[s, s+n)` a call writes, over the enclosing instance's arguments. A type parameter whose own
 ## argument is not known (`emit_call` recovers no text for a nested tuple or an array) cannot be passed on.
@@ -22811,9 +23002,13 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ts = gis.s
           tl = gis.n
         }
-        if cx.gp_l != 0 and lower_ctx::streq(cx.src, ts, tl, cx.gp_s, cx.gp_l) { ts = cx.it_s; tl = cx.it_l }
-        else if cx.gp2_l != 0 and lower_ctx::streq(cx.src, ts, tl, cx.gp2_s, cx.gp2_l) { ts = cx.it2_s; tl = cx.it2_l }
-        else if cx.gp3_l != 0 and lower_ctx::streq(cx.src, ts, tl, cx.gp3_s, cx.gp3_l) { ts = cx.it3_s; tl = cx.it3_l }
+        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`). The operand is asked for an
+        ## unknown parameter as written: an argument may be a type the caller names like the parameter.
+        unk := names_unknown_tparam(cx, ts, tl)
+        tyq := subst_targ_span(cx.src, ts, tl, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+        ts = tyq.s
+        tl = tyq.n
+        if unk { tl = 0 }
         ## FAIL LOUD on an operand whose type could not be resolved to a name. This used to fall through
         ## `{0,0}` → `scalar_byte_size(0, 0)` → 8, i.e. `size(<anything unrecognized>)` silently answered
         ## "one machine word" — the single most dangerous line in the layout surface (I11: a trap is
@@ -22928,9 +23123,18 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ats = agis.s
           atl = agis.n
         }
-        if cx.gp_l != 0 and lower_ctx::streq(cx.src, ats, atl, cx.gp_s, cx.gp_l) { ats = cx.it_s; atl = cx.it_l }
-        else if cx.gp2_l != 0 and lower_ctx::streq(cx.src, ats, atl, cx.gp2_s, cx.gp2_l) { ats = cx.it2_s; atl = cx.it2_l }
-        else if cx.gp3_l != 0 and lower_ctx::streq(cx.src, ats, atl, cx.gp3_s, cx.gp3_l) { ats = cx.it3_s; atl = cx.it3_l }
+        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`), asked as written as in `size`
+        aunk := names_unknown_tparam(cx, ats, atl)
+        tya := subst_targ_span(cx.src, ats, atl, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+        ats = tya.s
+        atl = tya.n
+        ## A bare parameter without a known argument is `align` of an unnamed type, as before; inside a composed
+        ## type it would be laid out as one word, so that is refused as `size` refuses it.
+        if aunk {
+          if lower_layout::ll_ident_byte(cx.src, ats + atl - 1) == false { panic("selfhost: align(...) cannot resolve its operand's type — a type parameter inside it has no known argument here; name the type") }
+          ats = 0
+          atl = 0
+        }
         ## default word-model alignment is 8 (every value laid out at 8-byte offsets). §8 levers RAISE it:
         ## a struct-level `@align(N)` pins it to N; a `@packed` struct's alignment is the max of its fields'
         ## `@align(N)` (1 for a plain packed struct). Gated → a non-attributed type still emits 8.
@@ -34551,7 +34755,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       COLLECT_MOD_S = d.mod_start
       COLLECT_MOD_L = d.mod_len
       collect_insts_stmts(d.body_stmts, insts, decls, src, a, d.params_head)
-      if d.ret_tl == 0 { collect_variadic_print_call(d.value, d.body_stmts, insts, decls, src, a) }
+      if d.ret_tl == 0 { collect_variadic_print_call(d.value, d.body_stmts, insts, decls, src, a, d.params_head) }
       collect_insts_expr(d.value, insts, decls, src, a, d.params_head)
       COLLECT_BODY = Option.None
       COLLECT_FN_BODY = Option.None
@@ -34627,7 +34831,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       COLLECT_MOD_S = gd.mod_start
       COLLECT_MOD_L = gd.mod_len
       collect_insts_stmts(gd.body_stmts, tmp, decls, src, a, gd.params_head)
-      if gd.ret_tl == 0 { collect_variadic_print_call(gd.value, gd.body_stmts, tmp, decls, src, a) }
+      if gd.ret_tl == 0 { collect_variadic_print_call(gd.value, gd.body_stmts, tmp, decls, src, a, gd.params_head) }
       collect_insts_expr(gd.value, tmp, decls, src, a, gd.params_head)
       COLLECT_BODY = Option.None
       COLLECT_FN_BODY = Option.None
