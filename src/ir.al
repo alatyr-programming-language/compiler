@@ -16,7 +16,7 @@
 ##     signedness-dependent op spells it; V4 checks the two agree. There is no "unknown" default.
 ##   * Control flow is STRUCTURED (§3.5): `block`/`loop`/`if`/`unchecked` regions are opened by an op
 ##     and closed by `end`; `br L` leaves `block L` or restarts `loop L`.
-##   * Storage is ARENA-BACKED and GROWS (no fixed capacities, unlike `src/lower/ir.al`'s 64/32/16):
+##   * Storage is ARENA-BACKED and GROWS (no fixed capacities, unlike `src/lower/leaf_ir.al`'s 64/32/16):
 ##     every list is a `WBuf` that doubles into a fresh block of the arena it is handed.
 ##
 ## Strict forms (`.agents/skills/alatyr-lane/strict_forms.md`): kinds are enums decided by exhaustive
