@@ -5751,6 +5751,65 @@ EOF
   if [ "$got" = 42 ]; then echo "ok   issue1916_const_heads: 42"; else echo "FAIL issue1916_const_heads: got $got want 42"; fail=1; fi
 }
 
+## #2336 / Functions §1.4 (FN-7): a method call reaches the function of its receiver's type, also when the
+## receiver is a local that a generic call returned and another module declares a generic of the same name
+## after the right one (`alloc::deque`, `alloc::vec` and `base::alloc` each declare `free`). Parent e2e1f620:
+## the link failed, "undefined reference to `alloc__vec__free__u64'". `written` is a control, 42 there too:
+## `v.pk(u8, 5)` writes the type argument, so the collected instance is `b::pk`, not the receiver's `z::pk`.
+## Rows and not fixtures: the shared IR does not build their `main` yet (#1994).
+issue2336_receiver_namesake_test() {
+  local d="$T/issue2336_receiver_namesake_test" got
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue2336_receiver_namesake: scratch"; fail=1; return; }
+  cat > "$d/one.al" <<'EOF'
+vec := alloc::vec
+deque := alloc::deque
+main := fn() -> u64 {
+  mut m := std::os::arena(65536).expect("arena")
+  mut ar := m.region()
+  mut v := vec::new(u64, ptr(ar))
+  x := v.push(40)
+  mut d := deque::deque(u64, ptr(ar), 4)
+  y := d.push_back(2)
+  n := vec::at(u64, ptr(v), 0) + deque::dq_len(u64, ptr(d))
+  f := v.free()
+  g := d.free()
+  h := base::alloc::allocate(ar, u8, 8, 8)
+  return n + 1
+}
+EOF
+  if ( cd "$d" && "$CC" one.al > one.s ) 2>/dev/null && as "$d/one.s" -o "$d/one.o" && ld "$d/one.o" -o "$d/one" 2>/dev/null; then
+    _e2e_exec "$d/one" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure issue2336_receiver_namesake "$got"; then return; fi
+  else got=build; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_receiver_namesake: 42"; else echo "FAIL issue2336_receiver_namesake: got $got want 42"; fail=1; fi
+  cat > "$d/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  cat > "$d/src/b.al" <<'EOF'
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub pk := fn(b : Box(u64), T : type, x : T) -> u64 { return b.v + 34 + u64(x) }
+EOF
+  cat > "$d/src/z.al" <<'EOF'
+pub Bag := fn(T : type) -> type { struct { a : T, b : T } }
+pub mk := fn(T : type, x : T) -> Bag(T) { return Bag(T)(a = x, b = x) }
+pub pk := fn(T : type, b : b::Box(T), p : u64, q : u64) -> u64 { return 1 }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+main := fn() -> u64 {
+  v := b::mk(u64, 3)
+  h := z::mk(u64, 1)
+  return v.pk(u8, 5)
+}
+EOF
+  ( cd "$d" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL issue2336_written_type_arg: build"; fail=1; return; }
+  _e2e_exec "$d/target/debug/prog" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure issue2336_written_type_arg "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_written_type_arg: 42"; else echo "FAIL issue2336_written_type_arg: got $got want 42"; fail=1; fi
+}
+
 build_profile_flags_test() {
   # (1) fold bool flags + bare integer value
   pd="$T/e2e_pflags"; rm -rf "$pd"; mkdir -p "$pd/src"
@@ -6151,6 +6210,61 @@ limit_scope_multi() {
   [ -f "$a" ] && [ -f "$b" ] || { echo "MISS limit_scope_multi: sources"; fail=1; return; }
   "$CC" check "$a" "$b" >/dev/null 2>&1; got=$?
   if [ "$got" = 0 ]; then echo "ok   limit_scope_multi: per-file (B not restricted by A no_comptime)"; else echo "FAIL limit_scope_multi: check rc=$got want 0"; fail=1; fi
+}
+
+## Programs held here and not in test/: the shared IR does not build all their functions yet, and a corpus
+## fixture would raise the ceiling of functions on the legacy x86_64 emitter (epic #1992). Build the program
+## file <path>, or the package directory <path>, run it, and compare its exit code with <want>.
+held_run_x86() { # name, want, path
+  local got bin="$3/target/debug/prog"
+  if [ -d "$3" ]; then
+    cat > "$3/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+    ( cd "$3" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL $1: build"; fail=1; return; }
+  else
+    bin="$3.bin"
+    "$CC" "$3" > "$3.s" 2>/dev/null && as "$3.s" -o "$3.o" && ld "$3.o" -o "$bin" 2>/dev/null || { echo "FAIL $1: build"; fail=1; return; }
+  fi
+  _e2e_exec "$bin" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "$1" "$got"; then return; fi
+  if [ "$got" = "$2" ]; then echo "ok   $1: $got"; else echo "FAIL $1: got $got want $2"; fail=1; fi
+}
+
+## Issue #2395 — in a package, `size(T)`, `align(T)`, `T.size()` and `typeinfo(T)` on the enclosing
+## function's own type parameter are type queries (Comptime §3.2, Memory §4.3). The package walk that
+## refuses an undeclared name there took the parameter for one and refused every such generic; the same
+## text as a single file passed. An undeclared name is still refused (`scripts/e2e.sh`, issue 11).
+issue2395_size_type_param_test() {
+  local d="$T/issue2395_size_type_param_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue2395_size_type_param: scratch"; fail=1; return; }
+  cat > "$d/src/main.al" <<'EOF'
+Three := struct { a : u64, b : u64, c : u64 }
+here := fn(T : type) -> usize { return size(T) }
+main := fn() -> u64 {
+  if q::width(Three) != 24 { return 1 }
+  if q::method(u16) != 2 { return 2 }
+  if q::edge(u32) != 4 { return 3 }
+  if q::second(u64, Three) != 16 { return 4 }
+  if q::fields(Three) != 3 { return 5 }
+  if here(u8) != 1 { return 6 }
+  return 42
+}
+EOF
+  cat > "$d/src/q.al" <<'EOF'
+pub width := fn(T : type) -> usize { return size(T) }
+pub method := fn(T : type) -> usize { T.size() }
+pub edge := fn(T : type) -> usize { n := align(T); return n }
+pub second := fn(T : type, U : type) -> usize { size(U) - size(T) }
+pub fields := fn(T : type) -> usize {
+  mut n : usize = 0
+  comptime for f in typeinfo(T).fields { n = n + 1 }
+  return n
+}
+EOF
+  held_run_x86 issue2395_size_type_param 42 "$d"
 }
 
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
@@ -9685,6 +9799,7 @@ single_file_start_test
 manifest_limits_ceiling_test
 manifest_limits_qualified_package_test
 issue1916_const_heads_held_test
+issue2336_receiver_namesake_test
 build_profile_flags_test
 # a SINGLE-FILE package: package.al is the whole program - the entry, a helper fn and a mutable
 # global are all ROOT-LEVEL and therefore unprefixed.
@@ -10578,6 +10693,7 @@ run named_args 42
 build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
+issue2395_size_type_param_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42
 run_x86 raw_asm_exit 42

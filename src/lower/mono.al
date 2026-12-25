@@ -527,7 +527,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if rcv_full_pp.n != 0 {
           rcb := base_type_name(src, rcv_full_pp.s, rcv_full_pp.n)
           gi = recv_redirect_generic(decls, src, gi, nargs, rcb.s, rcb.n, a)
-        }
+        } else { gi = recv_read_redirect(decls, src, gi, cs, cl, nargs, args_head, penv, a) }
       }
       ## GENERIC OVERLOAD SET (#472) — MIRROR the emit side exactly, so the instance this pre-pass
       ## records is the one the emitted call names. The receiver redirect above reads arg 0, which

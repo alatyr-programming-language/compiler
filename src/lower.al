@@ -18742,6 +18742,89 @@ recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs
   best
 }
 
+## #2336 — `recv_redirect_generic` for the collect pass, for a receiver whose type `recv_full_pre` cannot name
+## but `ufcs_recv_targ` reads (a struct a generic call returned: `v := vec::new(u64, a)`, then `v.free()`). The
+## emit pass knows the type of such a local and moves the call by it, so the instance collected here has to be
+## the moved one. A callee with a written path, and a name that a scope the call sees binds, stay at `gi`: the
+## name decides there (Declarations §6.1), and where the emit pass moves such a call too (#2413), an
+## instance collected for it would make a wrong call link. So does a call that some function of the name fits
+## with its type arguments written (`v.pk(u8, 5)`): the emit pass keeps that one. And the result's binding is
+## sized by `ret_call_target`, which cannot name this receiver either, so the call moves only between functions
+## that return one and the same scalar.
+recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, cl : usize, nargs : usize, args_head : Option(ptr(mut Arg)), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
+  if gi < 0 or recv_name_bound(decls, src, cs, cl) { return gi }
+  e := arg_expr_at(args_head, 0, a)
+  if recv_reads_as(decls, src, gi, nargs, e, penv, a) { return gi }
+  gd := deref(lower_ctx::decl_get(decls, usize(gi)))
+  cnt := rt::vec_len(deref(decls))
+  mut best := gi
+  for i in 0..cnt {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if d.kind == lower_layout::DECL_KIND_FN and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len) {
+      if d.arity == nargs { return gi }
+      if recv_reads_as(decls, src, i64(i), nargs, e, penv, a) { best = i64(i) }
+    }
+  }
+  if best == gi or not ret_same_scalar(decls, src, best, ret_call_target(decls, src, cs, cl, nargs, args_head, a)) { return gi }
+  best
+}
+## Whether functions `x` and `y` both return the builtin scalar of one name.
+ret_same_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> bool {
+  if x < 0 or y < 0 { return false }
+  dx := deref(lower_ctx::decl_get(decls, usize(x)))
+  dy := deref(lower_ctx::decl_get(decls, usize(y)))
+  if dx.ret_tl == 0 or not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
+  nm := str_at((src + dx.ret_ts), dx.ret_tl)
+  lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "bool" or nm == "char"
+}
+## Whether the callee `[cs, cs+cl)` is written with a path, or is a bare name that the collected body's module
+## or an ancestor of it declares or imports (Declarations §6.1).
+recv_name_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
+  if driver::d_colon_pos(src, cs, cl) >= 0 { return true }
+  ms := COLLECT_MOD_S
+  ml := COLLECT_MOD_L
+  if bare_callee_own(decls, src, cs, cl, ms, ml, resolve_callee_idx(decls, src, cs, cl, ms, ml)) { return true }
+  recv_import_callee(decls, src, cs, cl, ms, ml) >= 0 or callee_name_shadowed(decls, src, cs, cl, ms, ml, 0 - 1)
+}
+## The function the nearest import of the bare name `[cs, cs+cl)` on the chain of module `[ms, ms+ml)` names, an
+## ancestor's import too, which `resolve_callee_idx` does not ask when no module of the chain declares the
+## name. -1: none.
+recv_import_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  b : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, 0 - 1)
+  match b {
+    Some(bm) => { binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) }
+    None => { 0 - 1 }
+  }
+}
+## Whether generic `gi`, called with its type arguments left out, takes receiver `e`: its first value
+## parameter `X(…)`, or `ptr(X(…))` by auto-ref (#987), has the head of `e`'s type.
+recv_reads_as := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, e : ptr(Expr), penv : Option(ptr(mut Param)), a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, usize(gi)))
+  if d.arity != nargs + tparam_count(decls, gi, src, a) { return false }
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
+        else {
+          mut hs := pm.ts
+          mut hn := pm.tl
+          match ufcs_ref_pointee(src, pm.ts, pm.tl) { Some(x) => { hs = x.s; hn = x.n }; None => {} }
+          ut : UfcsTarg = ufcs_recv_targ(e, 0, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, hs, hn, decls, src, a)
+          match ut {
+            UfcsTarg::Read(us, un) => { return true }
+            UfcsTarg::OtherHead => { return false }
+            UfcsTarg::Unread => { return false }
+          }
+        }
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
 ## ---------------------------------------------------------------------------------------------
 ## GENERIC OVERLOAD SETS (#472). A module may declare several GENERIC fns under one name, kept
 ## apart by their VALUE parameters (`alloc::hashmap`'s map entry point `iter(K, V, ptr(HashMap),
