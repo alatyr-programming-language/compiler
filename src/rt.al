@@ -56,6 +56,13 @@ pub Vec := struct { data : ptr(mut u8), len : usize, cap : usize }
 
 pub vec_len := fn(v : Vec) -> usize { return v.len }
 
+## An empty vector with room for `n` elements, its block reserved in `a`.
+pub vec_cap := fn(in out a : Arena, n : usize) -> Vec {
+  ## unchecked-ok: `bump` returns the address of a fresh block of `n` words in `a`.
+  d := unchecked bitcast(ptr(mut u8), bump(a, n * 8))
+  Vec(data = d, len = 0, cap = n)
+}
+
 ## Append a usize element at the next slot; returns the new length (no growth — reserve cap).
 pub vec_push := fn(in out v : Vec, x : usize) -> usize {
   ## A Vec is deliberately fixed-capacity: every caller reserves its element block before the first push.
@@ -81,6 +88,12 @@ pub vec_get := fn(v : Vec, i : usize) -> usize {
 ## how the passes store/read aggregates without a generic `Vec(T)` or typed `get(T, …)`: the
 ## record lives in the arena, a `usize` handle (its base address) goes into a `Vec`, and the
 ## fields are word-addressed here. All word ops — exactly what the self-host lower emits.
+
+## The base address of the record whose handle is `h`: `bump` answers it as a word, and a `Vec` keeps it so.
+pub rec_at := fn(h : usize) -> ptr(mut u8) {
+  ## unchecked-ok: a record's handle is the address `bump` gave it.
+  unchecked bitcast(ptr(mut u8), h)
+}
 
 ## Write word `i` of the record based at `addr` (a typed `ptr(mut u8)` — `addr + i*8` is stride-1
 ## pointer arithmetic, unchecked BY TYPE; the base handle is still a usize address at the call sites).
@@ -178,12 +191,13 @@ pub svec_str_push := fn(in out v : Vec, in out a : Arena, s : str) -> usize {
     v.cap = nc
   }
   h := bump(a, 16)
-  rec_set(h, 0, unchecked bitcast(usize, s.ptr))
-  rec_set(h, 1, s.len)
+  hp := rec_at(h)
+  rec_set(hp, 0, unchecked bitcast(usize, s.ptr))
+  rec_set(hp, 1, s.len)
   return vec_push(v, h)
 }
 pub svec_str_get := fn(v : Vec, i : usize) -> str {
-  h := vec_get(v, i)
+  h := rec_at(vec_get(v, i))
   return str_at(rec_get(h, 0), rec_get(h, 1))
 }
 
@@ -337,6 +351,12 @@ pub run := fn(in out a : Arena, path_cstr : usize, argv : usize, envp : usize) -
 ## param through the emit recursion; a scalar out-param now writes back to the
 ## caller, so the counter accumulates across `emit_fn` calls without living on the buffer.)
 pub StrBuf := struct { data : ptr(mut u8), len : usize, cap : usize }
+
+## The address of the buffer's bytes as the word a system call takes.
+pub sb_addr := fn(b : StrBuf) -> usize {
+  ## unchecked-ok: the syscall ABI passes a buffer as an integer word; `data` is the buffer's own block.
+  unchecked bitcast(usize, b.data)
+}
 
 ## Append one byte `b` (its low 8 bits); returns the new length. A word store writes the byte
 ## plus 7 trailing zeros that the next append overwrites, so the buffer must keep ≥ 8 bytes of

@@ -2,10 +2,13 @@
 # The feature PR declares the transitions it causes; the gate requires the fresh manifest to differ
 # from the committed one by EXACTLY these rows, and scripts/land.sh then commits that fresh manifest as
 # the oracle. Inert once the committed manifest is no longer base_sha256. Regenerate, never hand-edit.
-#   OUTPUT-CHANGED     1 pair(s)  [ wasm 1 ]
+#   REMOVED            4 pair(s)  [ x86_64 1 aarch64 1 riscv64 1 wasm 1 ]
 format=alatyr-corpus-delta-v1
-base_sha256=25834b86b88ccbad74f5acb8b03376d777171d0386a002a2278f08a54ab9eb8b
-result_sha256=9aebb5e74379e650fd213988e3f0ef450c34a2bdeed862bb0dab6d46d224f083
-pairs=1
+base_sha256=985339ec1134dff51f850f95a8f83ce8c3f4760c4d715d8f50756e6a449f8041
+result_sha256=ca410c8d063173ac0090a34e8c6e97d63cf8f1a7a19fcc080d5f462fb6055668
+pairs=4
 columns=class<TAB>backend<TAB>path<TAB>before<TAB>after
-OUTPUT-CHANGED	wasm	test/fmt_qualified_return.al	run/134/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/bb3a922d2069596225b16a095a63f9d3f9ad52d294303a8eebc64c260d4a5276	run/134/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/6317b984b63e0cefb611a0c14332b97a3307ce2241ab481648fb0c16ece9fc17
+REMOVED	aarch64	test/deref_store_branch_reject.al	run/133/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/eaf0528b31c430624b5c4620c9c17389b9f5e75572ddcd4411c932db63e52e76	-
+REMOVED	riscv64	test/deref_store_branch_reject.al	run/133/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	-
+REMOVED	wasm	test/deref_store_branch_reject.al	run/134/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/8bdeed9556e71768de164da08dc706483456ed5a320c881ba7ac6e5c25c00deb	-
+REMOVED	x86_64	test/deref_store_branch_reject.al	compile/1/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/5ed4529bbf5bd0af3109ad18ef489c7b0827c30c24873c845ee72454f4b1eb45	-

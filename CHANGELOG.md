@@ -134,6 +134,53 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.26 — 2026-12-25
+
+- **A `::` path starts from the innermost scope that binds its first name (#1916).** Inside a module, its
+  child and sibling modules are named directly in a call, a type and an integer constant: `child::run()`,
+  `vec::P`, `vec::N`. A nearer module wins over a top-level one of the same name in a call; aarch64, riscv64
+  and wasm silently took the top-level one (#1752), and now trap where two functions of one name would share a
+  label (#41). The call's arguments are checked against the function it calls. Being in scope does not widen
+  visibility: a private function behind such a head is refused with a message that says so. Generic calls,
+  `str` and `bool` constants and constant initializers beside a top-level module of the same name still read
+  the top-level one.
+- On x86_64 `deref(f(x)).a = v` now evaluates `f(x)` before `v` (Memory §1.6, OP-13); the value ran first
+  before. A function named only in such a place is now emitted; the link failed on it before (#2391). PATCH.
+
+## 0.8.25 — 2026-12-25
+
+- **A `Machine` variant takes its arguments by name** (#1142, Manifest appendix §3.1): `Machine.Linux(arch =
+  Arch.x86_64, startup = Startup.raw)`, in any order, a component left out keeping its default. A name the
+  variant does not have, a name given twice, an empty argument and a mix of the two forms are refused, and
+  `alatyr fmt` keeps the names. Outside the manifest a named argument is refused, also for a value named
+  `Machine` and inside a call of the program's own function `Package`.
+- **An artifact without `output` is named after the manifest binding** (#1143, TOOL-11): `app := Package(…)`
+  builds `target/debug/app`, `libapp.a`, `libapp.so` or `app.o` by kind, and `app.test`; it was `a.out`.
+- **`build` and `run` on a `Kind.source` package point at `alatyr check`** and exit 40 (#1147, Tooling §2.2);
+  the refusal exited 42, a value a program may return. `alatyr test` now runs the tests of a `Kind.source`
+  or `Kind.shared_lib` package. An `output` under `Kind.source` is refused (Manifest appendix §3.2).
+- **`run` on a `Kind.static_lib` or `Kind.object` package keeps the library's file**: the executable it runs
+  goes to a temporary file; it used to be left under the library's name, where the next `build` failed.
+- **A type declared twice under complementary `when` guards has the layout of its active declaration** (#2280,
+  Comptime §9.2). With the excluded declaration first, a field read through a pointer used that declaration's
+  offsets on every backend, a constructor refused a field only the active one has, and `check` judged the pins by the
+  excluded `@repr`: it refused a valid pin or accepted one that does not fit. An excluded declaration
+  beside an active one of its name in the same module now leaves the program before any name is looked up, in `check`
+  and on every backend.
+- **`panic` writes its message on aarch64 and riscv64** (#2287, Stdlib §4) and exits 1, in a function the
+  shared IR builds. It made x86_64's system calls there, so the message was lost and the program ended in a
+  trap. In a function the legacy emitters still build, a generic instance or a `@test` body among them, it
+  traps without the message as before.
+- On x86_64 a struct payload bound by a `match` arm of a non-generic enum is now a copy (Memory §5.9): an
+  arm that assigns a new value to the matched variable no longer changes the payload it bound (#2288).
+  PATCH.
+- On x86_64 a local declared from a struct `if` expression with a parameter as one branch,
+  `mut q := if c { p } else { Pt(x = 1, y = 1) }`, now holds a copy of the value (Memory §5.9); the program
+  ended with a segmentation fault before (#2289). PATCH.
+- **A deferred action no longer changes the result of its function on x86_64** (#2360, Memory §5.8). A
+  struct, enum, tuple, `Option` or `Result` of three to seven words is returned in registers that the deferred
+  call overwrote, so the caller read wrong values.
+
 ## 0.8.24 — 2026-12-24
 
 - **`alatyr test` runs every test, prints each failure's message and ends with a summary** (#1145, Tooling

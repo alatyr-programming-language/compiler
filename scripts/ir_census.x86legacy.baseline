@@ -290,8 +290,27 @@
 # moves. Measured on omen on main `ec0ef069` with its own Stage1, `alatyr test` of pilots/json, wc and
 # pipeline read by the census's own `x86_collect` and `x86_report`: 136 functions, 21 IR-selected, 115 legacy
 # (instance=43 unbuilt=41 selector=16 test=11 narrow-view=4).
-src=420
-lib=941
-corpus=2016
-pilots=115
-refused=321
+#
+# #2293 (epic #1992), for the stack #2268, #2288, #2289, #2292 and #2293: the IR builder builds an enum
+# whose struct payload has narrow fields, a `str` payload and an aggregate payload of a non-generic enum,
+# an `if` without a value or typed by its position, a bare call to a function an ancestor module binds, and
+# a literal store at the type of its place. Measured on omen with this change's own compiler
+# (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), on main `a307dab5`: src 420 -> 269,
+# corpus 2016 -> 1945; lib and refused do not move. Three of the 1945 are the brand callers of
+# `issue2292_ancestor_callee_ir`, which the builder must not build as calls to the ancestor's function.
+#
+# #2401 (epic #1992): five children of `lower` import `decl_at`, which they called by a name nothing on their
+# module path declares, so the IR builder refused the call. Measured on #2370, which reads 268
+# (`alatyr x86-ir package.al`, fd 96 rows): src 268 -> 253; the other sets do not hold these functions.
+#
+# #2400 (epic #1992), for the stack #2391, #2392, #2393, #2394, #2001 and #2400: the IR builder builds a
+# store through a pointer expression, the ordering of two `str` views, `bool` and folded cells of module and
+# pointed-at arrays, calls of more than sixteen arguments, padded struct parameters, and a result struct with
+# a `str` or a generic enum field; the compiler's sources are typed where two types disagreed. Measured on
+# omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96):
+# src 253 -> 98, lib 935 -> 935, corpus 1944 -> 1916, pilots 115 -> 110, refused 321 -> 320.
+src=98
+lib=935
+corpus=1916
+pilots=110
+refused=320

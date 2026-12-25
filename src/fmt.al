@@ -489,6 +489,15 @@ fmt_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
   return fmt_wrap_needed_res(sb, mark, 0)
 }
 
+## The `name = ` an argument was written with: a component of a manifest's `Machine` constructor
+## (Manifest appendix §3.1). Nothing for a positional argument.
+fmt_emit_arg_name := fn(g : ptr(mut Arg), in out sb : rt::StrBuf, src : ptr(u8)) {
+  nm := ast::arg_name_of(g)
+  if nm.n == 0 { return }
+  push_str(sb, str_at((src + nm.s), nm.n))
+  push_str(sb, " = ")
+}
+
 ## The WRAPPED spelling of a plain `Arg` list: one element per line at `ind + 2` columns, each with a
 ## trailing comma (canonical for a wrapped list, §4.3.3 — a single-line list has none), then `close`
 ## back at `ind`. A separate function on purpose: the self-host lower miscompiles an `Arg` read bound
@@ -505,6 +514,7 @@ fmt_emit_arg_list_multi := fn(head : Option(ptr(mut Arg)), close : str, ind : us
       Some(gq) => {
         ga := deref(arg_p(gq))
         fmt_emit_spaces(sb, ind + 2)
+        fmt_emit_arg_name(gq, sb, src)
         emit_fmt_expr_res(ga.e, sb, src, a, decls, 1)
         push_str(sb, ",\n")
         g = ga.next
@@ -532,6 +542,7 @@ fmt_emit_arg_list := fn(head : Option(ptr(mut Arg)), open : str, close : str, in
       Some(gq) => {
         ga := deref(arg_p(gq))
         if not first { push_str(sb, ", ") }
+        fmt_emit_arg_name(gq, sb, src)
         emit_fmt_expr(ga.e, sb, src, a, decls)
         first = false
         g = ga.next
@@ -834,11 +845,12 @@ fmt_structlit_names_ok := fn(src : ptr(u8), fopen : usize, ah : Option(ptr(mut A
 ## work here, because a `u64` holding a high-bit value compares SIGNED under the current lower (see
 ## `18446744073709551615 < 10` is true today), which is also what makes this whole path
 ## necessary. Unsigned `/` and `%` are correct, so the split is exact.
-fmt_push_uint := fn(in out sb : rt::StrBuf, n : usize) {
+fmt_push_uint := fn(in out sb : rt::StrBuf, n : usize) -> usize {
   hi := n / 10
   lo := n % 10
   d1 := push_int(sb, i64(hi))
   d2 := push_int(sb, i64(lo))
+  return d1 + d2
 }
 
 ## Locate the first occurrence of `w` (`wl` bytes) as a WHOLE identifier in `[0, len)` — neither
@@ -1455,7 +1467,8 @@ emit_fmt_base := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a :
   mut vn : usize = 0
   isv := fmt_var_span(base, ptr(vs), ptr(vn))
   clen := fmt_dropped_call_len(base, src)
-  if isv and clen != 0 { push_str(sb, str_at((src + vs), clen)) } else { emit_fmt_expr(base, sb, src, a, decls) }
+  if isv and clen != 0 { push_str(sb, str_at((src + vs), clen)); return }
+  emit_fmt_expr(base, sb, src, a, decls)
 }
 
 ## Emit a postfix base through `emit_fmt_base`, adding the grouping parens an `Unchecked` base needs
@@ -2824,49 +2837,6 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
       None => { break }
     }
   }
-}
-
-## Has the name `[ns, ns+nl)` been the target of an Assign STRICTLY BEFORE stmt handle `upto` in the
-## list `head`? Drives the `:=` (first binding) vs `=` (reassignment) reconstruction — the parser
-## erases the token, so fmt derives it canonically. Value-returning scan (no mutable set).
-fmt_name_seen_before := fn(head : Option(ptr(mut Stmt)), upto : usize, ns : usize, nl : usize, src : ptr(u8), a : rt::Arena) -> bool {
-  mut s : Option(ptr(mut Stmt)) = head
-  mut seen := false
-  loop {
-    match s {
-      Some(sq) => {
-        if not (s != upto) { break }
-        stmt := deref(stmt_p(Stmt, sq))
-        match stmt {
-          Stmt::Assign(ans, anl, v, nx) => { if streq(src, ans, anl, ns, nl) { seen = true } ; s = nx }
-          Stmt::While(c, b, nx) => { s = nx }
-          Stmt::If(c, th, el, nx) => { s = nx }
-          Stmt::Return(rv, nx) => { s = nx }
-          Stmt::ExprStmt(ex, nx) => { s = nx }
-          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { s = nx }
-          Stmt::Match(msc, mah, mnx) => { s = mnx }
-          Stmt::CompForRange(rvs, rvl, rlo, rhi, rb, nx) => { s = nx }
-          Stmt::CompIf(cc, cth, cel, nx) => { s = nx }
-          Stmt::CompMatch(cmsc, cmah, nx) => { s = nx }
-          Stmt::CompFor(cvs, cvl, iv, cb, nx) => { s = nx }
-          ## control-flow / place-write statements bind no NEW top-level name — walk PAST them (follow `nx`)
-          ## rather than halting the scan, so a binding AFTER one is still seen (correct `:=`/`=` choice).
-          Stmt::For(fns, fnl, flo, fhi, fb, nx) => { s = nx }
-          Stmt::DerefAssign(dp, dv, nx) => { s = nx }
-          Stmt::IndexAssign(ib, ii, iv, nx) => { s = nx }
-          Stmt::IndexFieldAssign(fia, fii, ifs, ifl, fiv, nx) => { s = nx }
-          Stmt::FieldPathAssign(pl, pv, nx) => { s = nx }
-          Stmt::Loop(lb, nx) => { s = nx }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
-          Stmt::Continue(_cd, nx) => { s = nx }
-          Stmt::Unchecked(ub, nx) => { s = nx }
-          Stmt::AllocWith(ae, awb, nx) => { s = nx }
-        }
-      }
-      None => { break }
-    }
-  }
-  seen
 }
 
 ## Does the `@…` run starting at `p` belong to the local binding whose name starts at `name_s` — i.e.
