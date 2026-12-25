@@ -12,4 +12,4 @@ main := fn() -> u64 {
   f := alloc::deque::free(v)
   return 42
 }
-## expect: reject "the type argument of this method call cannot be inferred from its receiver"
+## expect: reject "the function this call names takes a value of another type as its first argument"
