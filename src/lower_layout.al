@@ -4395,6 +4395,36 @@ pub zero_left_guard_skip := fn(op : i64, l : ptr(Expr), signed : bool) -> bool {
 ## an `Expr` and the result is a field of ONE variant, with the documented default when the shape
 ## does not match (0 / a null pointer / false) rather than a trap: every caller tests the default.
 
+## #2031: does `e`, an argument of a call, read the local named by the span — the local itself, or a field
+## or an element of it? The twins pass such an aggregate by its own address.
+arg_reads_local := fn(e : ptr(Expr), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  match deref(e) {
+    Expr::Var(vs, vl) => { streq(src, vs, vl, ns, nl) }
+    Expr::Field(base, _fs, _fl) => { arg_reads_local(base, src, ns, nl) }
+    Expr::Index(base, _idx) => { arg_reads_local(base, src, ns, nl) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## #2031: does the call `v` take the local named by the span as an argument (`w = f(w)`)? A wide result
+## written straight into `w` would overwrite the words the callee still reads, so the twins stage it.
+pub call_reads_local := fn(v : ptr(Expr), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  mut g : Option(ptr(mut Arg)) = ex_call_argh(v)
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if arg_reads_local(ga.e, src, ns, nl) { return true }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
 pub ex_var_ns := fn(e : ptr(Expr)) -> usize {
   mut r : usize = 0
   match deref(e) { Expr::Var(vs, vn) => { r = vs } Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {} }

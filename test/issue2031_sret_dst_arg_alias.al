@@ -4,7 +4,8 @@
 ## own result being written). Both functions hold a float local, which kept them on the legacy x86_64
 ## emitter until the shared IR built one (#1992). That emitter handed `w`'s address to the callee as the hidden result pointer and as the
 ## argument, so the callee read words it had already overwritten: x86_64 answered 9. It now refuses
-## the shape, located; the shared IR builds both functions, and answers 42.
+## the shape, located; the shared IR builds both functions, and answers 42. The aarch64 and riscv64 emitters
+## answered 9 too; they write such a result into a scratch block and copy it to `w` after the call.
 W := struct {
   a : u64,
   b : u64,
