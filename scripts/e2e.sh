@@ -11286,6 +11286,15 @@ $abi_c_drive" 'struct S { long a, b[2]; }; extern void al_f(struct S *); long dr
 ## evaluates it into a read-only one.
 run_x86 ir_const_word 42
 check_ir_took ir_const_word chain wrap quot narrow wrapped query main
+## #1992: a `-> T` result of eight words or more crosses the hidden result pointer, between two IR-built
+## functions and between the emitters in both directions.
+run ir_inst_sret 42
+check_ir_took ir_inst_sret seven__ir_inst_sret__W7 mk__ir_inst_sret__W8 same__ir_inst_sret__W8 spill__ir_inst_sret__W8 main
+ir_cross ir_inst_sret 42 main
+ir_cross ir_inst_sret 42 seven mk same spill
+check_ir_took gen_sret_wide_return main
+check_ir_took sret_discard_generic main
+check_ir_took rv64_sret_call_paths direct sink main
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz

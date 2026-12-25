@@ -743,6 +743,29 @@ sx_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena
   if fn_returns_enum_sret(d, decls, src, a) { return Option(usize).Some(1 + enum_type_payload_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   Option(usize).None
 }
+## #1992: the words an INSTANCE returns through the hidden pointer; `gd` is its generic declaration and
+## `d` the same with the instance's result (`ir::inst_result_decl`). `emit_fn` and the legacy call site
+## (`gen_ret_sret_span`) take the pointer for `-> T` of the FIRST type parameter at a struct of eight words
+## or more. An enum at `-> T` crosses no such pointer there (#1324), so it has none here, and neither does a
+## wide result of a later type parameter. The builder builds no instance with another aggregate result yet.
+sx_inst_sret := fn(decls : ptr(rt::Vec), src : ptr(u8), gd : Decl, d : Decl, a : rt::Arena) -> Option(usize) {
+  if not fn_returns_sret(d, decls, src, a) { return Option(usize).None }
+  mut pp := gd.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(ast::param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" {
+          if lower_ctx::streq(src, gd.ret_ts, gd.ret_tl, pm.ns, pm.nl) { return sx_sret_words(decls, src, d, a) }
+          return Option(usize).None
+        }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  Option(usize).None
+}
 ## The argument register of argument `j` of a call, one register later when the hidden result pointer
 ## takes %rdi (`h`).
 sx_argreg_h := fn(j : usize, h : bool) -> Option(SxR) {
@@ -829,9 +852,13 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
       nvw := not inst and ir::sig_has_narrow_view(x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
-      ## #1813: an instance's `-> T` result is not a plain aggregate to legacy's sret (#1324), so it
-      ## keeps the register ceiling below.
-      srt := not inst and sx_sret(x, cd, a)
+      ## #1813: an instance has its own rule (`sx_inst_sret`): a wide enum at `-> T` keeps the register
+      ## ceiling below (#1324).
+      mut srt := false
+      if inst {
+        gd : Decl = deref(lower_ctx::decl_get(x.decls, usize(ci)))
+        match sx_inst_sret(x.decls, x.src, gd, cd, a) { Some(w) => { srt = true }; None => {} }
+      } else { srt = sx_sret(x, cd, a) }
       ## #2125 slices 2 and 3: past the register ones (six, five under the hidden result pointer,
       ## `sx_reg_cap`), arguments are pushed (`sx_push_stack_args`).
       cap := sx_reg_cap(srt)
@@ -1370,11 +1397,17 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true) { return false }
   mut ia := a
   ## #1994 slice 3: a `-> T` result at a struct or enum argument is selected at that argument's
-  ## convention. Legacy defines and calls an instance without the hidden result pointer whatever its
-  ## result (#1324, as `sx_call` keeps), so an instance whose result would take one stays legacy.
+  ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
+  ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
   if ir::sig_has_narrow_view(src, d) { return false }
-  match sx_sret_words(decls, src, d, ia) { Some(w) => { return false }; None => {} }
+  match sx_sret_words(decls, src, d, ia) {
+    Some(w) => {
+      gd : Decl = deref(lower_ctx::decl_get(decls, gi))
+      match sx_inst_sret(decls, src, gd, d, ia) { Some(v) => {}; None => { return false } }
+    }
+    None => {}
+  }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
   x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
