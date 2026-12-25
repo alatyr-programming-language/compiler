@@ -33445,7 +33445,12 @@ mark_calls_stmts := fn(head : Option(ptr(mut Stmt)), rb : usize, decls : ptr(rt:
             s = nx
           }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { mark_calls_expr(fv, rb, decls, src, a); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { mark_calls_expr(fpv, rb, decls, src, a); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => {
+            ## the place may hold a call too: `deref(f(x)).a.b = v`
+            mark_calls_expr(pl, rb, decls, src, a)
+            mark_calls_expr(fpv, rb, decls, src, a)
+            s = nx
+          }
           Stmt::Return(rv, nx) => { mark_calls_expr(rv, rb, decls, src, a); s = nx }
           Stmt::If(c, th, el, nx) => {
             mark_calls_expr(c, rb, decls, src, a)
