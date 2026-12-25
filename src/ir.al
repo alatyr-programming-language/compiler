@@ -4611,6 +4611,8 @@ pub sign_open := fn() -> bool {
 pub sign_op_followed := fn(op : u8) -> bool { op == 19 or op == 29 or op == 24 or op == 25 or op == 26 or op == 27 }
 ## Is `op` `+` or `-`, the two operators pointer arithmetic is written with (Memory §4.5, MEM-17)?
 pub op_is_additive := fn(op : u8) -> bool { op == 16 or op == 17 }
+## Is `op` the remainder `%`?
+pub op_is_rem := fn(op : u8) -> bool { op == 29 }
 ## The start of the line holding offset `off`.
 line_start := fn(src : ptr(u8), off : usize) -> usize {
   mut p := off

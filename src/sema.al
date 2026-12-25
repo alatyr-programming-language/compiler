@@ -524,6 +524,16 @@ pub ptr_float_cast_msg := fn(raw : usize) -> str {
   if raw % 4 == 1 { return "a `bitcast` between an `Option(ptr(T))` or a CODE POINTER and a FLOATING-POINT type is refused: whether these count as pointer types under Types §4.4 (TYP-20) is undecided (spec#266) - cross in two steps through `usize`: `bitcast(f64, unchecked bitcast(usize, p))`" }
   "a `bitcast` between a POINTER and a FLOATING-POINT type is ill-formed, in either direction and inside `unchecked` too (Types §4.4, TYP-20) - cross in two steps through `usize`: `bitcast(f64, unchecked bitcast(usize, p))`, `unchecked bitcast(ptr(T), bitcast(usize, x))`"
 }
+## #778 / Concurrency §7.8, OP-11 — a `%` with an `f32` or `f64` operand, on either side: ill-formed in
+## run-time code, in a constant expression and inside `unchecked`. Placed above PTR_FLOAT_CAST_DIAG_MARKER
+## and below SCALAR_FIELD_ACCESS_DIAG_MARKER, so only the bitcast window's upper bound moves and every
+## other decoded CheckErr range stays byte-identical.
+FLOAT_REM_DIAG_MARKER : usize = 6902937500000000000
+float_rem_err := fn(s : usize) -> CheckErr { FLOAT_REM_DIAG_MARKER + diag_span(s) * 4 }
+## Its message, one wording for the `check` and the build renderers.
+pub float_rem_msg := fn() -> str {
+  "`%` with a FLOATING-POINT operand is ill-formed: `f32` and `f64` have no remainder operator, inside `unchecked` too (Concurrency §7.8, OP-11) - convert the operands to an integer type, or write out the remainder you mean"
+}
 enum_field_access_err := fn(s : usize) -> CheckErr { ENUM_FIELD_ACCESS_DIAG_MARKER + diag_span(s) * 4 }
 ## Issue #703 / Types §6.1 — a FIELD ACCESS whose OWNER is a plain SCALAR (`sema_scalar_owner_field_err`).
 ## Placed above SEAM_CMP_GRANT_DIAG_MARKER and below the CT window, so only the seam window's upper bound
@@ -10911,6 +10921,8 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
         match mx { Some(at) => { return Result(Ty, CheckErr).Err(signedness_conversion_err(usize(at))) }; None => {} }
         pae := sema_ptr_arith_err(e, a)
         if pae != 0 { return Result(Ty, CheckErr).Err(pae) }
+        fre := sema_float_rem_err(e, a)
+        if fre != 0 { return Result(Ty, CheckErr).Err(fre) }
       }
       Result::Err(x) => {}
     }
@@ -11053,6 +11065,25 @@ sema_ptr_arith_err := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> CheckErr {
       rt0 : ir::VTy = sema_sty_get(r)
       if ir::vty_is_int(rt0) and ir::vty_same_sign(rt0, ir::vty_s(8)) { return ptr_arith_err(s_of(r, a), PtrArithShape.PaSigned) }
       0
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { 0 }
+  }
+}
+## #778 / Concurrency §7.8, OP-11 — the refusal of a `%` one of whose operands is a floating-point value,
+## `0` when `e` is none. `x %= y` arrives as `x = x % y` and is refused by the same test.
+sema_float_rem_err := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> CheckErr {
+  match deref(e) {
+    Expr::Bin(op, l, r) => {
+      if not ir::op_is_rem(op) { return 0 }
+      if not sema_vty_is_float(sema_sty_get(l)) and not sema_vty_is_float(sema_sty_get(r)) { return 0 }
+      ## located at the operator's leftmost written offset, as `sema_mixed_signedness` locates it
+      mut at : usize = s_of(l, a)
+      sp : Option(u64) = ir::expr_span(e)
+      match sp { Some(x) => { at = usize(x) }; None => {} }
+      float_rem_err(at)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
