@@ -863,10 +863,17 @@ whose words it has made canonical (`ib_ret_canon`).
 
 Two more rules hold at every crossing. A scalar payload component is written as the whole word of its
 slot, sign-extended when the component is a narrow signed integer (`ib_store_comp`, #1726). The bytes
-above it are padding to Types §6.2, but the legacy readers load the slot whole. A float parameter is a
-class no selector models: the legacy emitters pass it in a float register, and the selectors take every
-parameter from an integer one. So a function with one is refused (`CSigParamFloat`), and so is an
-IR-built call that would pass a float argument (#1728).
+above it are padding to Types §6.2, but the legacy readers load the slot whole.
+
+A by-value float crosses a call the way x86_64's legacy emitter passes it (#1728, #1992). A parameter
+declared as `f64` or `f32` takes the next of `%xmm0`.., counted apart from the integer registers, and a
+result declared so comes back in `%xmm0`. A float under another spelling (a brand, an alias, a type
+parameter bound to it) takes the integer register of its position. The legacy emitter carries an `f32`
+as the `f64` of the same value, so the selector widens an `f32` as it leaves a function and narrows it
+as it arrives (`sx_fout`, `sx_arrived`): exact both ways, except that a signalling NaN is quieted. That
+form goes when `emit_fn` does. The three twin selectors decline a function that holds any float
+(`ir::fn_has_float`). A float `out` / `in out` parameter, and one whose address is taken, are places in
+memory and stay refused (`CSigParamFloat`).
 
 Inside a function a float is a value like any other (#1992, the first step of slice 8): an `f32` or
 `f64` vreg holds the value's encoding at its own width, `fconst` carries the bits of a literal, and
@@ -875,8 +882,7 @@ Inside a function a float is a value like any other (#1992, the first step of sl
 through the host, the assembler or an `f64` in between. `-x` is `fneg`, the sign bit flipped, because
 `0.0 - x` loses the sign of a zero. The x86_64 selector keeps an `f32` in the low half of its slot with
 zeros above and computes with the `ss` / `sd` instructions; the three twin selectors decline a function
-with a float op, which stays on their legacy path. A float in a signature or in memory is refused until
-its own step.
+with a float op, which stays on their legacy path. A float in memory is refused until its own step.
 
 `itof` rounds an integer once, ties to even, at the float's own format: a `u64` above 2^63 is halved with its
 low bit kept before the signed hardware conversion and doubled after it. `ftoi` rounds toward zero and traps
@@ -1046,7 +1052,7 @@ target's legacy emitter defines the instance. The builder takes the call only wh
 the call's own text: every type parameter is passed (an inferred one is `call: generic callee whose
 type arguments are inferred rather than written`), and each argument is a written type, not a name the
 caller binds. At most three type parameters are allowed. With the type parameters replaced, every value
-parameter and the result must be a kernel scalar or a pointer passed by value, and not a float; any
+parameter and the result must be a kernel scalar or a pointer passed by value; any
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
 is not an extern, `@inline`, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
 The legacy instance pass must bind the call to the same declaration (`lower::generic_decl_of`), and no
@@ -1533,11 +1539,11 @@ substituting, beyond the signature:
   (`Some(2) =>`), which the compiler takes for any `Some` (#2051). **Slice 2** binds the ordinal
   instead, and lifts the hold. Four or more stay refused at the call (`gen_tparam_count_supported`,
   #476);
-- every written type argument is a kernel scalar or pointer named by its built-in name. A float, a
+- every written type argument is a kernel scalar or pointer named by its built-in name. A
   brand or an alias is refused (`CInstTArg`), because a built-in name means the same thing in every
   module;
 - each value parameter and the result is either exactly a type parameter, or a spelling with no type
-  parameter in it. Either way it must be an `in`-mode kernel scalar that is not a float
+  parameter in it. Either way it must be an `in`-mode kernel scalar
   (`CInstSig`). `ptr(T)` and `Option(T)` are outside this slice;
 - the body spells no type parameter. It holds no lambda, comptime field, comptime statement or
   `alloc::with` either (`CInstSpell`). `ib_inst_spells` walks every statement and expression variant,

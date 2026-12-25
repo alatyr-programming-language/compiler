@@ -17,7 +17,7 @@
 ## agrees — with `# trap <kind> <file>:<line>:<col>`.
 ##
 ## The convention is the legacy x86 one for the scalar class (`docs/ir-slice-1.md` §3): arguments in
-## %rdi, %rsi, %rdx, %rcx, %r8, %r9, the result in %rax, the legacy mangled label (`emit_mangled_def`),
+## %rdi, %rsi, %rdx, %rcx, %r8, %r9 (a float in %xmm0.., `sx_arg`), the result in %rax (a float in %xmm0), the legacy mangled label (`emit_mangled_def`),
 ## so an IR-built and a legacy-emitted function call each other. Both ends of a call re-canonicalize a
 ## narrow value from its IR type (a parameter at entry, a result after the `call`), because a legacy
 ## peer does not promise it.
@@ -53,6 +53,8 @@ sx_u := fn(in out sb : rt::StrBuf, n : usize) { k := rt::push_int(sb, i64(n)) }
 ## The registers this selector names, and their spellings at each width it reads or writes. Only
 ## caller-saved registers: the scratch pair, %rdx (`idivq`/`mulq`), and the argument registers.
 SxR := enum { XrAx, XrCx, XrDx, XrDi, XrSi, XrR8, XrR9 }
+## The SSE registers a float crosses a call in: argument register `i`, or the scratch one.
+SxF := enum { FxArg(usize), FxTmp }
 sx_rq := fn(r : SxR) -> str {
   match r { XrAx => { "%rax" }; XrCx => { "%rcx" }; XrDx => { "%rdx" }; XrDi => { "%rdi" }; XrSi => { "%rsi" }; XrR8 => { "%r8" }; XrR9 => { "%r9" } }
 }
@@ -957,8 +959,115 @@ sx_push_stack_args := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrIns
   while j > cap {
     j = j - 1
     av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
-    sx_put(sb, "  pushq "); sx_int(sb, sx_off(av)); sx_put(sb, "(%rbp)\n")
+    if ir::kty_eq(ir::vreg_ty(x.f, usize(av)), ir::Kty.KF32) {
+      sx_iout(sb, x, av, SxR.XrAx)
+      sx_put(sb, "  pushq %rax\n")
+    } else {
+      sx_put(sb, "  pushq "); sx_int(sb, sx_off(av)); sx_put(sb, "(%rbp)\n")
+    }
   }
+}
+## ── a float across a call (docs/ir.md §3.7) ──
+## The legacy convention, which both ends keep while `emit_fn` exists (#1992). A by-value parameter
+## declared as `f64` or `f32` travels in %xmm0.., counted apart from the integer registers and not moved
+## by a hidden result pointer; a result declared so comes back in %xmm0 (`param_is_float_sse`,
+## `fn_returns_float`: the DECLARED spelling). A float under any other spelling (a brand, an alias, a type
+## parameter bound to a float) takes the integer register of its position. Whether an argument is passed
+## on the stack depends on its position alone (`sx_reg_cap`). The legacy emitter carries an `f32` as the
+## `f64` of the same value, so an `f32` is widened as it leaves and narrowed as it arrives. Both steps are
+## exact; a signalling NaN is quieted.
+
+## Whether value parameter `i` of `cd`, its erased type parameters not counted, travels in an SSE register.
+sx_param_sse := fn(x : SxX, cd : Decl, i : usize) -> bool {
+  mut pp := cd.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        is_ty := str_at((x.src + pm.ts), pm.tl) == "type"
+        if not is_ty {
+          if k == i { return param_is_float_sse(pm, x.src) }
+          k = k + 1
+        }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## How many of `cd`'s value parameters before `i` travel in SSE registers.
+sx_sse_before := fn(x : SxX, cd : Decl, i : usize) -> usize {
+  mut n : usize = 0
+  mut k : usize = 0
+  while k < i {
+    if sx_param_sse(x, cd, k) { n = n + 1 }
+    k = k + 1
+  }
+  n
+}
+## Load vreg `v` into `reg` (an SSE register) in the form that crosses a call: an `f32` widened.
+sx_fout := fn(in out sb : rt::StrBuf, x : SxX, v : SxSlot, reg : SxF) {
+  f32 := ir::kty_eq(ir::vreg_ty(x.f, usize(v)), ir::Kty.KF32)
+  if f32 { sx_put(sb, "  cvtss2sd ") } else { sx_put(sb, "  movsd ") }
+  sx_int(sb, sx_off(v))
+  sx_put(sb, "(%rbp), ")
+  match reg { FxArg(i) => { emit_xmmreg(sb, i) }; FxTmp => { sx_put(sb, "%xmm15") } }
+  sx_put(sb, "\n")
+}
+## Load vreg `v` into the integer register `r` in the form that crosses a call. %xmm15 carries no argument.
+sx_iout := fn(in out sb : rt::StrBuf, x : SxX, v : SxSlot, r : SxR) {
+  if ir::kty_eq(ir::vreg_ty(x.f, usize(v)), ir::Kty.KF32) {
+    sx_fout(sb, x, v, SxF.FxTmp)
+    sx_put(sb, "  movq %xmm15, ")
+    sx_put(sb, sx_rq(r))
+    sx_put(sb, "\n")
+    return
+  }
+  sx_ldv(sb, r, v)
+}
+## The value in slot `v` arrived from a call's other end: narrow an `f32`, canonicalize a narrow integer.
+sx_arrived := fn(in out sb : rt::StrBuf, x : SxX, v : SxSlot) -> bool {
+  if ir::kty_eq(ir::vreg_ty(x.f, usize(v)), ir::Kty.KF32) {
+    sx_put(sb, "  cvtsd2ss ")
+    sx_int(sb, sx_off(v))
+    sx_put(sb, "(%rbp), %xmm15\n  movd %xmm15, %eax\n")
+    sx_stv(sb, SxR.XrAx, v)
+    return true
+  }
+  sx_canon_slot(sb, x, v)
+}
+## Put register argument `j` of a call of `cd`, vreg `v`, where the callee reads it.
+sx_arg := fn(in out sb : rt::StrBuf, x : SxX, cd : Decl, j : usize, srt : bool, v : SxSlot) -> bool {
+  nf := sx_sse_before(x, cd, j)
+  if sx_param_sse(x, cd, j) {
+    sx_fout(sb, x, v, SxF.FxArg(nf))
+    return true
+  }
+  ro : Option(SxR) = sx_argreg_h(j - nf, srt)
+  match ro { Some(r) => { sx_iout(sb, x, v, r); true }; None => { false } }
+}
+## Store parameter `i` of `d` from where the caller put it into its slot, as it arrived (`sx_arrived`).
+sx_param_spill := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, i : usize, srt : bool) -> bool {
+  if i >= sx_reg_cap(srt) {
+    ## #2125 slices 1 and 3: a parameter past the register ones arrived on the stack, which starts
+    ## one parameter earlier under the hidden result pointer (`sx_stack_param_off`).
+    sx_put(sb, "  movq "); sx_int(sb, sx_stack_param_off(i, srt)); sx_put(sb, "(%rbp), %rax\n")
+    sx_stv(sb, SxR.XrAx, sx_slot(i))
+    return true
+  }
+  nf := sx_sse_before(x, d, i)
+  if sx_param_sse(x, d, i) {
+    sx_put(sb, "  movq ")
+    emit_xmmreg(sb, nf)
+    sx_put(sb, ", ")
+    sx_int(sb, sx_off(sx_slot(i)))
+    sx_put(sb, "(%rbp)\n")
+    return true
+  }
+  ro : Option(SxR) = sx_argreg_h(i - nf, srt)
+  match ro { Some(r) => { sx_stv(sb, r, sx_slot(i)); true }; None => { false } }
 }
 sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt::Arena) -> bool {
   n := ir::i_n(ip)
@@ -1006,8 +1115,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       mut j : usize = 0
       while j < n and j < cap {
         av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
-        ro : Option(SxR) = sx_argreg_h(j, srt)
-        match ro { Some(r) => { sx_ldv(sb, r, av) }; None => { return false } }
+        if not sx_arg(sb, x, cd, j, srt, av) { return false }
         j = j + 1
       }
       if srt { if not sx_sret_res(sb, x, ip, cd, a) { return false } }
@@ -1027,8 +1135,9 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       dv : Option(SxSlot) = sx_dst(ip)
       match dv {
         Some(d) => {
+          if fn_returns_float(cd, x.src) { sx_put(sb, "  movq %xmm0, %rax\n") }
           sx_stv(sb, SxR.XrAx, d)
-          return sx_canon_slot(sb, x, d)
+          return sx_arrived(sb, x, d)
         }
         None => {}
       }
@@ -1414,7 +1523,10 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
       }
       if not agg {
         match ir::i_ak(ip) {
-          OkVReg => { sx_ldv(sb, SxR.XrAx, sx_slot(usize(ir::i_av(ip)))) }
+          OkVReg => {
+            rv := sx_slot(usize(ir::i_av(ip)))
+            if fn_returns_float(d, x.src) { sx_fout(sb, x, rv, SxF.FxArg(0)) } else { sx_iout(sb, x, rv, SxR.XrAx) }
+          }
           OkNone => {}
           OkImm | OkFrame | OkSym | OkFn | OkLabel | OkLit => { return false }
         }
@@ -1539,21 +1651,12 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
     None => {}
   }
   while pi < np {
-    ro : Option(SxR) = sx_argreg_h(pi, srt)
-    match ro {
-      Some(r) => { sx_stv(sb, r, sx_slot(pi)) }
-      None => {
-        ## #2125 slices 1 and 3: a parameter past the register ones arrived on the stack, which starts
-        ## one parameter earlier under the hidden result pointer (`sx_stack_param_off`).
-        sx_put(sb, "  movq "); sx_int(sb, sx_stack_param_off(pi, srt)); sx_put(sb, "(%rbp), %rax\n")
-        sx_stv(sb, SxR.XrAx, sx_slot(pi))
-      }
-    }
+    if not sx_param_spill(sb, x, d, pi, srt) { return false }
     pi = pi + 1
   }
   pi = 0
   while pi < np {
-    if not sx_canon_slot(sb, x, sx_slot(pi)) { return false }
+    if not sx_arrived(sb, x, sx_slot(pi)) { return false }
     pi = pi + 1
   }
   ni := ir::fn_ninst(x.f)
