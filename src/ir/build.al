@@ -1885,14 +1885,17 @@ ib_sig_resolves_here := fn(bp : ptr(mut IbB), d : Decl) -> bool {
   }
   true
 }
+## The most value arguments the builder passes in one call.
+IB_MAX_ARGS : usize = 32
 ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   ## Only an Alatyr function with a body is called through the Alatyr convention; a syscall or an extern
-  ## is slice 2's `syscall` / `call_c`. More than 16 value arguments are outside the builder's subset;
-  ## each selector has its own limit (x86_64: 6 register args; stack passing is a later slice).
+  ## is slice 2's `syscall` / `call_c`. More than `IB_MAX_ARGS` value arguments are outside the builder's
+  ## subset; each selector has its own limit (x86_64 passes the words past its registers on the stack,
+  ## #2125; aarch64 and riscv64 decline a call past their registers, and the twin stays legacy).
   if d.arity != na { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if na > 16 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if na > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
@@ -2038,7 +2041,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     return CallOut.CoRefused
   }
   if na != d.arity { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericImplicit); return CallOut.CoRefused }
-  if na - ntp > 16 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if na - ntp > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   ## The instance a target defines is the one its legacy instance pass collected, and that pass binds a
   ## bare generic call by the LAST declaration of the name (`lower::generic_decl_of`), not by the calling
   ## module's scope. Where the two disagree (`decl_at` declared in five modules) the instance of `di` may
@@ -3334,6 +3337,8 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
     Expr::Index(gb, gix) => {
       gpo : Option(IbAgAt) = ib_agarr_place(bp, a, gb)
       match gpo { Some(gp) => { return Option(IbSt).Some(ib_agat_el(gp)) }; None => {} }
+      fco : Option(IbFcAt) = ib_fcells(bp, a, gb)
+      match fco { Some(fc) => { return Option(IbSt).Some(ib_fcat_el(fc)) }; None => {} }
     }
     ## #2289: an `if`'s branches have one type; the first branch that names it answers.
     Expr::If(ic, it, ix) => {
@@ -5858,7 +5863,8 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
             None => {}
           }
         }
-        None => {}
+        ## `p.inner` through a pointer name to a struct not laid out whole: an aggregate in its word prefix.
+        None => { return ib_prefix_agg(bp, a, lower_layout::ex_var_ns(fb), lower_layout::ex_var_nl(fb), ffs, ffl) }
       }
     }
     ## #1705: `xs[i]` of an aggregate-element array local — the element, a place (Memory §1.6). The index
@@ -6149,6 +6155,23 @@ ib_bs_prefix_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, bns : usize, b
           vo : Option(VRegId) = ib_value_ctx(bp, a, fv, IbKS(ty = fld.ty, sg = fld.sg))
           match vo { Some(v) => { ib_store_slot(bp, a, o_vreg(pa.v), fld, v) }; None => {} }
           return true
+        }
+        None => {}
+      }
+      ## An aggregate field of the prefix: the value built in its own object (it may read the field), then
+      ## copied into its place.
+      apo : Option(IbPlace) = ib_prefix_agg(bp, a, bns, bnl, fns, fnl)
+      match apo {
+        Some(apl) => {
+          asto : Option(IbSt) = ib_agg_bound(bp, a, apl.di, apl.s, apl.n)
+          match asto {
+            Some(st) => {
+              oo : Option(IbObj) = ib_agg(bp, a, fv, st)
+              match oo { Some(o) => { ib_copy_to_place(bp, a, apl, o.fr, st.size) }; None => {} }
+              return true
+            }
+            None => {}
+          }
         }
         None => {}
       }
@@ -6456,13 +6479,87 @@ ib_byte_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, sto : Option(Ib
 ## through any pointer (`ib_struct_ptr_why`, IR-37).
 ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fs : usize, fl : usize) -> Option(IbFld) {
   bv : IbB = deref(bp)
+  xo : Option(IbPfx) = ib_prefix_at(bp, a, s, n, fs, fl)
+  match xo {
+    Some(x) => {
+      ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, x.ts, x.tl)
+      match ko {
+        Some(k) => { if x.ws == 1 { return Option(IbFld).Some(IbFld(off = ByteOff(8 * x.w), ty = k.ty, sg = k.sg, be = false)) } }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbFld).None
+}
+## A fixed-array field `[fs, fs+fl)` of 8-byte kernel scalars in the word prefix (above) of the struct
+## named `[s, s+n)`, reached through the pointer `v`: element `i` at byte `8 * (w + i)`. The function is
+## marked `fn_agg_field`, as for a scalar field of the prefix.
+ib_prefix_arr := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : VRegId, s : usize, n : usize, fs : usize, fl : usize) -> Option(IbArrAt) {
+  xo : Option(IbPfx) = ib_prefix_at(bp, a, s, n, fs, fl)
+  match xo {
+    Some(x) => {
+      ro : Option(IbArr) = ib_arr_of(bp, a, x.ts, x.tl, true)
+      match ro {
+        Some(r) => {
+          if x.ws == r.n {
+            fn_set_agg_field(ib_b_f(bp))
+            return Option(IbArrAt).Some(ib_arr_at_base(o_vreg(v), ByteOff(8 * x.w), r))
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbArrAt).None
+}
+## The place of an aggregate field `[fs, fs+fl)` in the word prefix (above) of the struct the pointer name
+## `[s, s+n)` points at, when the image rule proves the field itself (`ib_agg_child_why`): a niche-folded
+## `Option(ptr(T))`, an enum of scalar components, a word-image struct. Emits nothing; the function is
+## marked `fn_agg_field`, as for a scalar field of the prefix.
+ib_prefix_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fs : usize, fl : usize) -> Option(IbPlace) {
+  if n == 0 { return Option(IbPlace).None }
+  pao : Option(IbPtrAt) = ib_ptr_name_at(bp, s, n)
+  match pao {
+    Some(pa) => {
+      xo : Option(IbPfx) = ib_prefix_at(bp, a, pa.s, pa.n, fs, fl)
+      match xo {
+        Some(x) => {
+          mut w : usize = 0
+          co : Option(Construct) = ib_agg_child_why(bp, a, x.ts, x.tl, false, w)
+          match co { Some(cc) => { return Option(IbPlace).None }; None => {} }
+          fsp : IbSpan = ib_type_span_full(ib_b_src(bp), x.ts, x.tl)
+          so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
+          match so {
+            Some(st) => {
+              fn_set_agg_field(ib_b_f(bp))
+              return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(pa.v)), di = st.di, s = st.s, n = st.n, off = 8 * x.w))
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbPlace).None
+}
+## A field of a struct's word prefix: the words before it, its declared type span, and its word count as
+## the parser recorded it.
+IbPfx := struct { w : usize, ts : usize, tl : usize, ws : usize }
+## The walk of the word-prefix rule: field `[fs, fs+fl)` when every field before it is proved and it sits
+## at the word they leave. What the field itself is, the caller checks.
+ib_prefix_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fs : usize, fl : usize) -> Option(IbPfx) {
+  bv : IbB = deref(bp)
   sdi := lower_layout::struct_decl_of(bv.decls, bv.src, s, n)
-  if sdi < 0 { return Option(IbFld).None }
+  if sdi < 0 { return Option(IbPfx).None }
   d : Decl = deref(ib_decl_ptr(bv.decls, usize(sdi)))
-  if d.is_generic { return Option(IbFld).None }
+  if d.is_generic { return Option(IbPfx).None }
   lk := lower_layout::layout_kind(bv.decls, bv.src, s, n, a)
-  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) { return Option(IbFld).None }
-  if lower_layout::struct_align_attr(bv.decls, bv.src, s, n) >= 1 { return Option(IbFld).None }
+  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) { return Option(IbPfx).None }
+  if lower_layout::struct_align_attr(bv.decls, bv.src, s, n) >= 1 { return Option(IbPfx).None }
   mut f := d.fields_head
   mut w : usize = 0
   loop {
@@ -6470,29 +6567,23 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         if lower_layout::field_align_attr(bv.src, fd.ns) >= 0 or lower_layout::field_offset_attr(bv.src, fd.ns) >= 0
-          or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return Option(IbFld).None }
+          or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return Option(IbPfx).None }
         fp := lower_layout::field_byte_place(bv.decls, bv.src, s, n, fd.ns, fd.nl, a)
-        if not fp.addressable or fp.off != i64(8 * w) { return Option(IbFld).None }
-        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
+        if not fp.addressable or fp.off != i64(8 * w) { return Option(IbPfx).None }
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
-          match ko {
-            Some(k) => {
-              if fd.wsize != 1 { return Option(IbFld).None }
-              return Option(IbFld).Some(IbFld(off = ByteOff(8 * w), ty = k.ty, sg = k.sg, be = false))
-            }
-            None => { return Option(IbFld).None }
-          }
+          return Option(IbPfx).Some(IbPfx(w = w, ts = fd.ts, tl = fd.tl, ws = fd.wsize))
         }
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         match ko {
           Some(k) => {
-            if fd.wsize != 1 { return Option(IbFld).None }
+            if fd.wsize != 1 { return Option(IbPfx).None }
             w = w + 1
           }
           None => {
             ro : Option(IbArr) = ib_arr_of(bp, a, fd.ts, fd.tl, true)
             match ro {
               Some(r) => {
-                if fd.wsize != r.n { return Option(IbFld).None }
+                if fd.wsize != r.n { return Option(IbPfx).None }
                 w = w + r.n
               }
               ## An aggregate child the image rule proves (a niche-folded `Option(ptr(T))`, an enum of
@@ -6507,7 +6598,7 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
                   Some(nn) => { w = w + usize(nn) }
                   None => {
                     co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, false, w)
-                    match co { Some(cc) => { return Option(IbFld).None }; None => {} }
+                    match co { Some(cc) => { return Option(IbPfx).None }; None => {} }
                   }
                 }
               }
@@ -6519,7 +6610,7 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
       None => { break }
     }
   }
-  Option(IbFld).None
+  Option(IbPfx).None
 }
 ## The kernel type of a declared field type: a scalar name, or a brand or alias over one (`ib_type_ks`;
 ## `rt::WTab := brand(usize)` is one word), but never a float, which
@@ -6588,8 +6679,9 @@ ib_bx_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr),
   ## an array local, `ib_index_below`).
   if iok and (iv < 0 or iv >= cells) { return ib_no(bp, e, NyWhy.NwOutside) }
   k := ib_ty(bp, e)?
-  ## Only an 8-byte scalar element: the cell is one word, so the load's width must be it.
-  if not ib_ks_word(k) { return ib_no(bp, e, NyWhy.NwOutside) }
+  ## An 8-byte scalar element: the cell is one word, so the load's width must be it. Or a `bool`, whose cell
+  ## holds the whole word 0 or 1: its low byte (every target is little-endian).
+  if not ib_ks_word(k) and not kty_is_bool(k.ty) { return ib_no(bp, e, NyWhy.NwOutside) }
   ## The declared element type must agree with sema's record of this node — the same check
   ## `ib_bx_field` makes against the field's declared type.
   ek : Option(IbKS) = ib_global_cell_ks(bp, d)
@@ -6666,7 +6758,7 @@ ib_bs_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
       eko : Option(IbKS) = ib_global_cell_ks(bp, d)
       match eko {
         Some(ek) => {
-          if ib_ks_word(ek) {
+          if ib_ks_word(ek) or kty_is_bool(ek.ty) {
             ix0 : IbIx = ib_index_below(bp, a, cells, ix)
             match ix0 { IxRefused => { return true }; IxLit(i) => {}; IxVal(iv) => {} }
             vo : Option(VRegId) = ib_value_ctx(bp, a, v, ek)
@@ -6676,12 +6768,12 @@ ib_bs_index_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
                 match ix0 {
                   IxLit(i) => {
                     oga := o_vreg(ga)
-                    ib_store_at(bp, a, oga, IbFld(off = ByteOff(i * 8), ty = ek.ty, sg = ek.sg, be = false), vv)
+                    ib_store_slot(bp, a, oga, IbFld(off = ByteOff(i * 8), ty = ek.ty, sg = ek.sg, be = false), vv)
                   }
                   IxVal(iv) => {
                     q := ib_checked_gep(bp, a, ix, IbSeq.SqRef(ga, cells), iv, 8)
                     oq := o_vreg(q)
-                    ib_store_at(bp, a, oq, ib_word_fld(ek), vv)
+                    ib_store_slot(bp, a, oq, ib_word_fld(ek), vv)
                   }
                   IxRefused => {}
                 }
@@ -6973,7 +7065,11 @@ ib_arr_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Op
             BdView(wf, wes, wen) => {}
             BdStr(sf) => {}
             BdNone => {}
-            BdVal(v, vts, vtn) => {}
+            ## `p.xs[i]` through a pointer name: an array in the pointee's word prefix (`ib_prefix_arr`).
+            BdVal(v, vts, vtn) => {
+              pao : Option(IbPtrAt) = ib_ptr_name_at(bp, s, n)
+              match pao { Some(pa) => { return ib_prefix_arr(bp, a, pa.v, pa.s, pa.n, fs, fl) }; None => {} }
+            }
             BdMem(mf, mns) => {}
             BdMemRef(mrv, mrn) => {}
             BdArr(af, ats, atn) => {}
@@ -8076,7 +8172,9 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
       ## the caller's place (Functions §2.1), and the write goes through the pointer to it. An `in` one
       ## is an immutable binding sema refuses to write (Memory §3.4); should one reach here anyway, the
       ## write is refused rather than built into the copy.
-      if not opndk_is_frame(ap.bk) and not ib_arr_param_by_place(bp, b) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+      ## An array FIELD behind a `ptr` base was reached through a pointer (`ib_prefix_arr`): `p.xs[i] = v`
+      ## writes the pointee, which sema admits for a `ptr(mut T)` only.
+      if not opndk_is_frame(ap.bk) and lower_layout::ex_var_nl(b) != 0 and not ib_arr_param_by_place(bp, b) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
       x : IbIx = ib_arr_index(bp, a, ap, ix)
       match x { IxRefused => { return }; IxLit(i) => {}; IxVal(iv) => {} }
       vo : Option(VRegId) = ib_value_ctx(bp, a, v, ib_arr_at_ks(ap))
@@ -8095,6 +8193,7 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
     None => {}
   }
   if ib_bs_agarr_index_assign(bp, a, b, ix, v) { return }
+  if ib_bs_fcell_assign(bp, a, b, ix, v) { return }
   if ib_bs_index_global(bp, a, h, b, ix, v) { return }
   ib_refuse_stmt(bp, h, NyWhy.NwOutside)
 }
@@ -8348,7 +8447,133 @@ ib_agarr_index_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr
     }
     None => {}
   }
+  fco : Option(IbFcAt) = ib_fcells(bp, a, gb)
+  match fco {
+    Some(fc) => {
+      fx : IbIx = ib_index_below(bp, a, fc.n, gix)
+      return ib_fcell_elem(bp, a, e, fc, fx)
+    }
+    None => {}
+  }
   Option(IbPlace).None
+}
+## A run of niche-folded cells (`[Option(ptr(T)); N]`, one pointer word per element, Types §6.2) that is no
+## object of this function (epic #1992): a `mut` module global whose data the emitter lays down as one word per
+## element (`lower_layout::global_folded_array_cells`), or an array field in the word prefix of the struct
+## a pointer name points at (`ib_prefix_at`). `glob` tells the two apart: `v` is the global's declaration
+## index, or the pointer's vreg; element 0 is `off` bytes past it. Flat for the frozen seed (#912).
+IbFcAt := struct { glob : bool, v : usize, off : usize, n : usize, di : usize, s : usize, sn : usize }
+ib_fcat_el := fn(fc : IbFcAt) -> IbSt { IbSt(di = fc.di, s = fc.s, n = fc.sn, size = 8, align = 8) }
+## The folded cells the index base `b` names. Asking emits nothing and refuses nothing. The twins do not
+## lay such cells out as these words, so a function that reads them is marked for them.
+ib_fcells := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbFcAt) {
+  match deref(b) {
+    Expr::Var(s, n) => {
+      src := ib_b_src(bp)
+      mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), src, s, n, false)
+      ## `ib_folded_global`'s order: a local binding of the name shadows every global.
+      match gd {
+        Some(x0) => {}
+        None => {
+          bd : IbBind = ib_lookup(bp, s, n)
+          match bd {
+            BdNone => { gd = ib_global_decl(bp, s, n) }
+            BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => { return Option(IbFcAt).None }
+          }
+        }
+      }
+      match gd {
+        Some(x) => {
+          d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+          cells := lower_layout::global_folded_array_cells(d, src)
+          if cells <= 0 { return Option(IbFcAt).None }
+          lts := ast::local_type_span(src, d.name_start, d.name_len)
+          return ib_fcells_of(bp, a, true, usize(x), 0, usize(cells), lts.s, lts.n)
+        }
+        None => {}
+      }
+    }
+    Expr::Field(fb, fs, fl) => {
+      vs := lower_layout::ex_var_ns(fb)
+      vn := lower_layout::ex_var_nl(fb)
+      if vn == 0 { return Option(IbFcAt).None }
+      pao : Option(IbPtrAt) = ib_ptr_name_at(bp, vs, vn)
+      match pao {
+        Some(pa) => {
+          xo : Option(IbPfx) = ib_prefix_at(bp, a, pa.s, pa.n, fs, fl)
+          match xo {
+            Some(px) => {
+              no : Option(u64) = ib_folded_arr_len(bp, a, px.ts, px.tl)
+              match no {
+                Some(nn) => { return ib_fcells_of(bp, a, false, usize(pa.v), 8 * px.w, usize(nn), px.ts, px.tl) }
+                None => {}
+              }
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  Option(IbFcAt).None
+}
+## `n` folded cells of the array type spelled `[ts, ts+tn)`, when its declared length is `n` too.
+ib_fcells_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, glob : bool, v : usize, off : usize, n : usize, ts : usize, tn : usize) -> Option(IbFcAt) {
+  lo : Option(u64) = ib_folded_arr_len(bp, a, ts, tn)
+  match lo { Some(ln) => { if usize(ln) != n { return Option(IbFcAt).None } }; None => { return Option(IbFcAt).None } }
+  src := ib_b_src(bp)
+  es := lower_layout::arr_field_elem_span(src, ts, tn)
+  esp : IbSpan = ib_type_span_full(src, es.s, es.n)
+  so : Option(IbSt) = ib_agg_named(bp, a, esp.s, esp.n)
+  match so {
+    Some(st) => { return Option(IbFcAt).Some(IbFcAt(glob = glob, v = v, off = off, n = n, di = st.di, s = st.s, sn = st.n)) }
+    None => {}
+  }
+  Option(IbFcAt).None
+}
+## The place of cell `x` of `fc` (`at` locates the `bound` trap), as `ib_agarr_elem` for a local array.
+ib_fcell_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, at : ptr(Expr), fc : IbFcAt, x : IbIx) -> Option(IbPlace) {
+  match x { IxRefused => { return Option(IbPlace).None }; IxLit(i0) => {}; IxVal(v0) => {} }
+  fn_set_agg_field(ib_b_f(bp))
+  mut base : VRegId = VRegId(fc.v)
+  if fc.glob { base = ib_global_addr(bp, a, fc.v, deref(ib_decl_ptr(ib_b_decls(bp), fc.v))) }
+  match x {
+    IxLit(i) => {
+      return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(base)), di = fc.di, s = fc.s, n = fc.sn, off = fc.off + i * 8))
+    }
+    IxVal(iv) => {
+      q := ib_checked_gep(bp, a, at, IbSeq.SqRef(base, fc.n), iv, 8)
+      return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(q)), di = fc.di, s = fc.s, n = fc.sn, off = fc.off))
+    }
+    IxRefused => {}
+  }
+  Option(IbPlace).None
+}
+## `G[i] = v` / `p.xs[i] = v` of a folded cell, in `ib_bs_agarr_index_assign`'s order. Answers false when `b`
+## names no such cells (nothing emitted).
+ib_bs_fcell_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : ptr(Expr), v : ptr(Expr)) -> bool {
+  fco : Option(IbFcAt) = ib_fcells(bp, a, b)
+  match fco {
+    Some(fc) => {
+      x : IbIx = ib_index_below(bp, a, fc.n, ix)
+      match x { IxRefused => { return true }; IxLit(i) => {}; IxVal(iv) => {} }
+      oo : Option(IbObj) = ib_agg(bp, a, v, ib_fcat_el(fc))
+      match oo {
+        Some(o) => {
+          plo : Option(IbPlace) = ib_fcell_elem(bp, a, ix, fc, x)
+          match plo { Some(pl) => { ib_copy_to_place(bp, a, pl, o.fr, 8) }; None => {} }
+        }
+        None => {}
+      }
+      return true
+    }
+    None => {}
+  }
+  false
 }
 ## `copy <place>, $src, n` — a whole aggregate value stored at a place.
 ib_copy_to_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, pl : IbPlace, src : FrameId, n : usize) {

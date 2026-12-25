@@ -1231,7 +1231,7 @@ list_al_in_tree := fn(in out a : rt::Arena, root : str) -> str {
             bs := str_at(buf, m)
             mut pos : usize = 0
             while pos < m {
-              reclen := bytes(bs)[pos + 16] + bytes(bs)[pos + 17] * 256
+              reclen := usize(bytes(bs)[pos + 16]) + usize(bytes(bs)[pos + 17]) * 256
               if reclen == 0 { pos = m } else {
                 mut e := pos + 19
                 while e < m and bytes(bs)[e] != 0 { e += 1 }
@@ -4384,7 +4384,7 @@ cli_command_help := fn(in out a : rt::Arena, v : CliVerb) -> usize {
 ## directory at runtime (issue #1000). Both numbers are compile-time constants of the same kind: the two
 ## axes TOOL-21 names — what the tool is, and what it implements.
 cli_version := fn(in out a : rt::Arena, fd : usize) -> usize {
-  version := app.version
+  version : str = app.version
   spec := spec_revision::SPEC_REVISION
   devs := spec_revision::KNOWN_DEVIATIONS
   mut b := rt::strbuf(a, version.len + spec.len + devs.len + 80)
@@ -5401,10 +5401,10 @@ mut CLI_TARGET_DIR_N := 0
 mut CLI_OUT_COUNT := 0
 mut CLI_OUT_P := 0
 mut CLI_OUT_N := 0
-mut CLI_TARGET_SELECT_COUNT := 0
-mut CLI_TARGET_SELECT_P := 0
-mut CLI_TARGET_SELECT_N := 0
-mut CLI_TARGET_SELECT_ALL := false
+mut CLI_TARGET_SELECT_COUNT : usize = 0
+mut CLI_TARGET_SELECT_P : usize = 0
+mut CLI_TARGET_SELECT_N : usize = 0
+mut CLI_TARGET_SELECT_ALL : bool = false
 mut CLI_BUILD_PLAN := false
 mut CLI_QUIET := false
 mut CLI_VERBOSE := false

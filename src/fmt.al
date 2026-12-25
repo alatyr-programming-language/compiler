@@ -1466,7 +1466,8 @@ emit_fmt_base := fn(base : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a :
   mut vn : usize = 0
   isv := fmt_var_span(base, ptr(vs), ptr(vn))
   clen := fmt_dropped_call_len(base, src)
-  if isv and clen != 0 { push_str(sb, str_at((src + vs), clen)) } else { emit_fmt_expr(base, sb, src, a, decls) }
+  if isv and clen != 0 { push_str(sb, str_at((src + vs), clen)); return }
+  emit_fmt_expr(base, sb, src, a, decls)
 }
 
 ## Emit a postfix base through `emit_fmt_base`, adding the grouping parens an `Unchecked` base needs

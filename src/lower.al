@@ -10053,7 +10053,7 @@ bin_operator_ret_struct := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)
         obt := base_type_name(src, oa.s, oa.n)
         if lower_ctx::streq(src, rbn.s, rbn.n, obt.s, obt.n) { return CSpan(s = obt.s, n = obt.n) }
       }
-      if rbn.n != 0 and struct_decl_of(decls, src, rbn.s, rbn.n) >= 0 { return rbn }
+      if rbn.n != 0 and struct_decl_of(decls, src, rbn.s, rbn.n) >= 0 { return CSpan(s = rbn.s, n = rbn.n) }
       return CSpan(s = 0, n = 0)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
@@ -10987,7 +10987,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
         ta := typearg_at(src, bn.s, bn.n, k)
         if ta.n == 0 { go = false }
         else {
-          rta := ufcs_recv_slot_targ(ta, xs, xn, xbn, rent.sns, rent.snl, src)
+          rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, xbn, rent.sns, rent.snl, src)
           if rta.n != 0 and (ty_is_agg_span(decls, src, rta.s, rta.n) or slice_elem_w_known(src, rta.s, rta.n)) { anyp = true }
           k += 1
         }
@@ -11003,7 +11003,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
           if ta.n == 0 { go2 = false }
           else {
             if k2 > 0 { push_str(msb, ", ") }
-            rta := ufcs_recv_slot_targ(ta, xs, xn, xbn, rent.sns, rent.snl, src)
+            rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, xbn, rent.sns, rent.snl, src)
             if rta.n != 0 { push_str(msb, str_at((src + rta.s), rta.n)) }
             else { push_str(msb, str_at((src + ta.s), ta.n)) }
             k2 += 1
@@ -19660,7 +19660,8 @@ first_param_type_span := fn(d : Decl, a : rt::Arena, src : ptr(u8)) -> CSpan {
   match d.params_head {
     Some(p0q) => {
       p0 := deref(param_p(p0q))
-      base_type_name(src, p0.ts, p0.tl)
+      b := base_type_name(src, p0.ts, p0.tl)
+      CSpan(s = b.s, n = b.n)
     }
     None => { CSpan(s = 0, n = 0) }
   }
@@ -20251,7 +20252,7 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
             if at.n == 0 { at = ctor_type_span(an.e) }
             if at.n != 0 {
               pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not overload_type_eq(cx.src, at, pb) { return false }
+              if not overload_type_eq(cx.src, at, CSpan(s = pb.s, n = pb.n)) { return false }
             } else if arg_is_num_literal(an.e) {
               ## a bare integer/bool literal defaults to an integer type — it can only match an integer
               ## scalar parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the
@@ -25443,7 +25444,8 @@ array_lit_elem_words := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> i64 
 }
 array_lit_words := fn(v : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> usize {
   mut n : i64 = 0
-  mut g : Option(ptr(mut Arg)) = array_lit_info(v).ehead
+  ali := array_lit_info(v)
+  mut g : Option(ptr(mut Arg)) = ali.ehead
   loop {
     match g {
       Some(gq) => {

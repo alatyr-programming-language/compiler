@@ -74,7 +74,7 @@ tok_at := fn(pc : PC, i : usize) -> Token {
   ## parser loop already terminates on `kind == 0`, so a synthetic EOF here makes past-end peeks
   ## stop cleanly rather than crash.
   if i >= rt::vec_len(deref(pc.toks)) { return Token(kind = 0, start = 0, len = 0) }
-  h := rt::vec_get(deref(pc.toks), i)
+  h := rt::rec_at(rt::vec_get(deref(pc.toks), i))
   return Token(kind = unchecked u8(rt::rec_get(h, 0)), start = rt::rec_get(h, 1), len = rt::rec_get(h, 2))
 }
 ntoks := fn(pc : PC) -> usize { rt::vec_len(deref(pc.toks)) }

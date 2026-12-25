@@ -543,7 +543,7 @@ pub expand_variant_arms := fn(head : Option(ptr(mut Arm)), es : usize, el : usiz
         if am.wild == 2 {
           edi := enum_decl_of(cx.decls, cx.src, es, el)
           if edi >= 0 {
-            ed : Decl = deref(decl_at(Decl, rt::vec_get(deref(cx.decls), usize(edi))))
+            ed : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(edi))))
             mut fv := ed.fields_head
             loop {
               match fv {

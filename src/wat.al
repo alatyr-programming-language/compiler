@@ -2495,7 +2495,7 @@ mut WAT_CFVAR_L := 0
 ## expression/statement emitters, while a nested payload body can still refer to an outer scalar
 ## binding. Direct inner bindings retain shadowing precedence; saved outer lists provide lexical
 ## visibility after the inner lookup misses. The bounded depth is an explicit fail-loud boundary.
-mut WAT_BIND_DEPTH : i64 = 0
+mut WAT_BIND_DEPTH : usize = 0
 mut WAT_BIND_HEADS : [Option(ptr(mut Bind)); 32] = [Option.None; 32]
 mut WAT_BIND_BASES : [i64; 32] = [0; 32]
 mut WAT_BIND_UNSUPPORTED : [bool; 32] = [false; 32]
@@ -3496,7 +3496,7 @@ wat_deep_idx_scalar_ok := fn(base : ptr(Expr), body_head : Option(ptr(mut Stmt))
 ## The WASM verification mode (I11 / CG-6/CG-7), mirroring the x86_64 lower's `LCtx.vchk` and the
 ## native backends' `A64_CHK`/`RV_CHK`: `checked` by default, cleared inside an `unchecked` scope. Its
 ## own global because each backend runs its own emit (not routed through `lower.al`).
-mut WAT_CHK := true
+mut WAT_CHK : bool = true
 ## LOOP break/continue targets (per-fn, the WAT_CHK pattern — no threaded param). Each holds the WASM
 ## label id of the nearest enclosing loop: `break` → `(br $brk<WAT_BRK>)`, `continue` → `(br $cont<WAT_CONT>)`.
 ## Every loop names its outer `(block $brk<id>` (break = exit) and wraps its body in `(block $cont<id>`
@@ -4961,7 +4961,7 @@ emit_wat_store_union_at := fn(pe : ptr(Expr), bidx : i64, off : i64, in out sb :
     if not lower_layout::is_union_decl(decls, src, uen.s, uen.n) { return 0 }
     ulw := i64(lower_layout::union_words(decls, src, uen.s, uen.n, a))
     ug := ex_enum_lit_args(pe)
-    if ug == 0 {
+    if not arg_any(ug) {
       push_str(sb, "    (unreachable) (; a payload-free raw-union member has no field layout ;)\n")
       return ulw
     }
