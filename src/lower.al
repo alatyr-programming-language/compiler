@@ -2097,7 +2097,7 @@ hole_brand_no_render := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn :
 hole_type_is_word := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
   b := hole_type_base(decls, src, ts, tn)
   nm := str_at((src + b.s), b.n)
-  conv_kind(nm) == 0 or nm == "bool" or nm == "char"
+  nm == "bool" or nm == "char" or (scalar_type_name(nm) and nm != "f32" and nm != "f64")
 }
 ## Does the text name one type wherever it stands: a builtin, or a declaration without parameters? A type
 ## parameter does not, nor does a generic head whose arguments a slot may have dropped.
