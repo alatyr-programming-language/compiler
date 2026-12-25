@@ -30,6 +30,8 @@
 (fd_bits, fd_int_bits, fd_self_test) := fdec
 ## A module value of a float type (`src/ir/fglobal.al`): its format, its constant's bits, its data cell.
 (FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
+## Which types and signatures put an `f32` in memory (`src/ir/f32cell.al`), for the selectors.
+(f32_cells_plan, f32_in_type, f32_in_decl, sig_f32_cell, inst_f32_cell) := f32cell
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -539,6 +541,8 @@ pub IrFn := struct {
   ## IR-39 (#1786): the builder reached a struct with an array or aggregate field through a pointer or
   ## as a parameter (`fn_agg_field`).
   agg_field : bool,
+  ## #1992: the builder laid out a type that holds an `f32` (`fn_has_float`).
+  f32_cell : bool,
   ## #1962: the builder bound a scalar `out` / `in out` parameter to the caller's address
   ## (`fn_place_scalar`), or passed a scalar place's address to such a parameter of a callee
   ## (`ir__build::ib_scalar_place_arg`); the legacy wasm caller and callee pass the value instead (#1692).
@@ -729,7 +733,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, place_scalar = false, byte_param = false)
+             deref_whole = false, agg_field = false, f32_cell = false, place_scalar = false, byte_param = false)
   deref(f) = nf
   f
 }
@@ -746,6 +750,8 @@ pub fn_ret_sg := fn(f : ptr(mut IrFn)) -> Sgn { fv : IrFn = deref(f); fv.ret_sg 
 ## aarch64, riscv64 and wasm selectors select no float op, and their conventions for a float are not
 ## modelled, so they leave such a function to the legacy emitter.
 pub fn_has_float := fn(f : ptr(mut IrFn)) -> bool {
+  fv : IrFn = deref(f)
+  if fv.f32_cell { return true }
   if fn_has_ret(f) and kty_is_float(fn_ret_ty(f)) { return true }
   n := fn_nvregs(f)
   mut v : usize = 0
@@ -755,6 +761,8 @@ pub fn_has_float := fn(f : ptr(mut IrFn)) -> bool {
   }
   false
 }
+## Mark `f` as laying out an `f32` in memory, which no legacy emitter stores as the IR does (`f32cell`).
+pub fn_set_f32_cell := fn(f : ptr(mut IrFn)) { deref(f).f32_cell = true }
 pub fn_ret_words := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.ret_words }
 ## Mark `f`'s result an aggregate of `n` words (slice 3d); its `ret_ty` must be `ptr`.
 pub fn_set_ret_words := fn(f : ptr(mut IrFn), n : usize) { deref(f).ret_words = n }
@@ -2228,6 +2236,7 @@ pub report_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr
   mut nbad : usize = 0
   ## The fixed-array parameter plan (`ap_plan_begin`): its target-independent holds are reported beside a
   ## function's verdict; its per-target fixpoint needs a selector, so this verb does not run it.
+  f32_cells_plan(decls, src, ba)
   plan := ap_plan_init(decls, src, ba, offs, lens)
   mut i : usize = 0
   while i < cnt {
@@ -2797,6 +2806,7 @@ ap_occur := fn(decls : ptr(rt::Vec), w : ptr(mut WBuf), e : ptr(mut WBuf), ho : 
 ## Start the plan for one program (see the band comment). Answers whether any caller is left to try;
 ## the tables come from `a`, which the caller keeps past them.
 pub ap_plan_begin := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena) -> bool {
+  f32_cells_plan(decls, src, a)
   oso : Option(ptr(rt::Vec)) = IR_SM_OFFS
   lso : Option(ptr(rt::Vec)) = IR_SM_LENS
   match oso {

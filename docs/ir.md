@@ -305,7 +305,7 @@ IR signature onto registers or wasm params:
   each cause as its own `CSigResult*` construct. A struct result is refused (not for its width, a
   struct since #1813 and an enum since #2192) with no fields, byte-layout, generic,
   or by the first field the convention cannot take: a fixed array, a sub-word scalar, a brand or alias
-  of a scalar (the field test reads scalar names only), an `f32`, or a type that is no scalar at all (a
+  of a scalar (the field test reads scalar names only), or a type that is no scalar at all (a
   struct, an enum, a view). Any other result is refused as what it is: a view the builder cannot type, a
   fixed array (the parser records `[T; N]` by its `[` head), an enum or generic enum instance the
   register tier cannot lay out, a tuple, a scalar reached only through a type alias, a float, a function
@@ -397,8 +397,8 @@ parameter bound to it) takes the integer register of its position. The legacy em
 as the `f64` of the same value, so the selector widens an `f32` as it leaves a function and narrows it
 as it arrives (`sx_fout`, `sx_arrived`): exact both ways, except that a signalling NaN is quieted. That
 form goes when `emit_fn` does. The three twin selectors decline a function that holds any float
-(`ir::fn_has_float`). An `f32` `out` / `in out` parameter, and one whose address is taken, are places in
-memory and stay refused (`CSigParamFloat`).
+(`ir::fn_has_float`). An `f32` in memory never crosses to a legacy
+function (below).
 
 Inside a function a float is a value like any other (#1992, the first step of slice 8): an `f32` or
 `f64` vreg holds the value's encoding at its own width, `fconst` carries the bits of a literal, and
@@ -412,7 +412,16 @@ with a float op, which stays on their legacy path.
 In memory an `f64` is an eight-byte word like a `u64`: a struct field, an enum payload, an array or slice
 element, a local whose address is taken and an `f64` behind a pointer are all built, and both emitters
 agree on the bytes. A field in the other byte order (`@big_endian` on this target) is refused, since `bswap` is an integer
-op. An `f32` in memory is refused until its own step: the legacy emitter stores it as an `f64`.
+op.
+
+An `f32` in memory is the single itself: four bytes, stride 4 in an array (Types §6.1, §6.4). The legacy
+emitter stores the `f64` of the value there, eight bytes, so a place that holds an `f32` never crosses
+between an IR-built and a legacy function. `src/ir/f32cell.al` answers which signatures carry one (an
+`out` / `in out` `f32`, or an array, pointer, view or aggregate whose type mentions an `f32` through any
+declarations), and x86_64 treats such a function as one with a narrow-element view (#1622): legacy callers
+name its legacy emission, IR-built callers its IR-built copy, and an IR-built caller falls back when there
+is none. An instance of a generic function at such a type stays legacy, with its callers. The twins decline
+a function that lays an `f32` out (`ir::fn_has_float`).
 
 `itof` rounds an integer once, ties to even, at the float's own format: a `u64` above 2^63 is halved with its
 low bit kept before the signed hardware conversion and doubled after it. `ftoi` rounds toward zero and traps
