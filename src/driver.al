@@ -4018,11 +4018,11 @@ d_path_is_ambient_lib := fn(in out a : rt::Arena, p : str, stdlib_root : str) ->
 d_publish_lib_modules := fn(pv : rt::Vec, mod_start : rt::Vec, mod_len : rt::Vec, in out tar : rt::Arena) {
   lib := d_module_spans(pv, mod_start, mod_len, tar, false)
   ksl := sema::set_lib_modules(lib.base, lib.n)
-  ## #987 — and the AMBIENT stdlib's spans alone to lower, which asks whether a declaration IS the
+  ## #987 — and the AMBIENT stdlib's spans alone to lower_layout, which asks whether a declaration IS the
   ## standard library's module rather than whether its module mangles to the same text (a package's
   ## own `src/alloc__vec.al` is `alloc__vec` too, Modules §6.6).
   amb := d_module_spans(pv, mod_start, mod_len, tar, true)
-  kst := lower::set_stdlib_modules(amb.base, amb.n)
+  lower_layout::set_stdlib_modules(amb.base, amb.n)
 }
 
 ## A `(mod_start, mod_len)` word-pair table in `tar`: `base` and its word count `n`.
@@ -7783,6 +7783,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     mrn := lower::set_root_module(0, 0)
     parser::set_root_display(0, 0, 0, 0)
   }
+  amb := d_module_spans(pv, mod_start, mod_len, tar, true)
+  lower_layout::set_stdlib_modules(amb.base, amb.n)
   ## --- then all module SOURCES, read off disk into the shared buffer ---
   k = 0
   while k < n {

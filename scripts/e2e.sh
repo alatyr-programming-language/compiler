@@ -14882,6 +14882,7 @@ run ambient_alloc_deref_field 42
 ## cannot be an un-injected module masquerading as a visibility refusal.
 check_build_located reject_base_private_split_byte 13 "check: invalid"
 check_build_located reject_base_private_sift_down 12 "check: invalid"
+check_build_located reject_base_private_sift_down_value 7 "check: invalid"
 check_build_located reject_base_private_buf_push 19 "check: invalid"
 check_build_located reject_base_private_alloc_into 26 "check: invalid"
 ## Issue #403 — the BARE spelling of the same rule, which `pub` did not reach at all until now: the
@@ -14932,14 +14933,26 @@ build_reject_has issue762_prelude_shadow_reject "type mismatch"
 ## `cli::ambient_paths` checked the LEADING word boundary; the result- and option-type triggers had no
 ## TRAILING one, so an identifier that merely BEGINS with the scanned word fired them. These two rows
 ## are the consequence stated as a program: a dead top-level binding, declared and never read, decided
-## whether a file that uses only `assert` and `min` — two prelude names with no trigger of their own —
-## compiled at all. On the parent BOTH files build and run 42; with the trailing boundary they are
+## whether a file that uses only `sort` — a prelude name with no trigger of its own — compiled at all.
+## Before the fix BOTH files built and ran 42; with the trailing boundary they are
 ## refused, located on the first name that cannot resolve, exactly like the same file without the
 ## binding. The needles carry the line number because a bare non-zero exit is also what a crash gives.
 ## The refusal itself is residual item 1 surfacing honestly (injection is a text scan), not a new
 ## limit: `run bare_option_result 42` above is the direction that must not move, and does not.
 build_reject_has issue393_result_prefix_no_prelude "unbound name at line 24 in issue393_result_prefix_no_prelude"
 build_reject_has issue393_option_prefix_no_prelude "unbound name at line 25 in issue393_option_prefix_no_prelude"
+## issue #642 — `assert`, `min`, `max` and `clamp` are base-prelude names (Stdlib §1) and had no trigger,
+## so each file below was refused as an unbound name on every backend. The last row is the control: names
+## that only contain one of the words (`minimum`, `admin`, `clamped`) still pull nothing.
+run issue642_assert_alone 42
+run issue642_min_alone 42
+run issue642_max_alone 42
+run issue642_clamp_alone 42
+build_reject_has issue642_prefix_no_prelude "unbound name at line 12 in issue642_prefix_no_prelude"
+## issue #2266 — a program's own `Option`: a word that names a prelude function loads that function's module
+## alone, and the library's own `Option` stays the library's.
+run issue2266_own_option_prelude_word 42
+run issue2266_own_option_library_option 42
 ## field read taken DIRECTLY off a pointer-returning call `f(x).field` — was a silent 0 (fell to pushq $0);
 ## now materializes the returned pointer then loads the field. Multi-word/unresolvable leaf fails loud. = 106.
 run callfield_ptr_ret 106

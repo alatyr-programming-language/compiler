@@ -330,26 +330,10 @@ arena_base := fn(a : ptr(mut rt::Arena)) -> usize { return unchecked bitcast(usi
 mut ROOT_MOD_S : usize = 0
 mut ROOT_MOD_L : usize = 0
 pub set_root_module := fn(s : usize, l : usize) -> i64 { ROOT_MOD_S = s ; ROOT_MOD_L = l ; lower_layout::set_type_root(s, l) ; return 0 }
-## #987 — the AMBIENT stdlib's module name spans, published by `driver::d_publish_lib_modules` for the
-## files under the stdlib root the resolver loads from (`driver::d_path_is_ambient_lib`, the classifier
-## `check`'s trust shares): a `(mod_start, mod_len)` word-pair table of `n`
-## words. A declaration is the standard library's when its own pair is in it — an identity, not a
-## spelling, so a package's `src/alloc__vec.al` (also `alloc__vec`, Modules §6.6) is not. Unpublished
-## (`n == 0`) answers false: whatever asks it fails closed.
-mut STDLIB_MODS_P : usize = 0
-mut STDLIB_MODS_N : usize = 0
-pub set_stdlib_modules := fn(p : usize, n : usize) -> i64 { STDLIB_MODS_P = p ; STDLIB_MODS_N = n ; return 0 }
-## Is the module `[ms, ms+ml)` the ambient stdlib module mangled `name`?
+## Is the module `[ms, ms+ml)` the ambient stdlib module mangled `name`? By identity and not by spelling
+## (`lower_layout::module_in_stdlib`, #987).
 module_is_stdlib := fn(src : ptr(u8), ms : usize, ml : usize, name : str) -> bool {
-  if str_at((src + ms), ml) != name { return false }
-  ## unchecked-ok: the driver publishes the table as an arena address word, the shape of `sema_module_is_lib`'s
-  tbl := unchecked bitcast(ptr(mut u8), STDLIB_MODS_P)
-  mut i : usize = 0
-  while i + 1 < STDLIB_MODS_N {
-    if rt::rec_get(tbl, i) == ms and rt::rec_get(tbl, i + 1) == ml { return true }
-    i += 2
-  }
-  false
+  str_at((src + ms), ml) == name and lower_layout::module_in_stdlib(ms, ml)
 }
 ## The published root module span, for a consumer that publishes a naming module itself
 ## (`lower_layout::set_type_ref_module` from the shared IR builder, `ir::build`).
@@ -867,9 +851,10 @@ mut DCV_N : usize = 0
 ## ancestors share a rank: "the best rank" names exactly one module, and the first candidate at that
 ## rank is the same first-wins-within-a-module rule the own-module short-circuit already applied.
 ##
-## PRESERVED DELIBERATELY: the `mod_head_matches` short-circuit, including its LAST-SEGMENT lib-path
-## leniency (a caller in module `strbuf` reaching `alloc__strbuf`'s copy). The whole compiler leans on
-## that leniency for `m := path` bindings; narrowing it is its own decision, not this one's.
+## PRESERVED DELIBERATELY: the LAST-SEGMENT lib-path leniency of `mod_head_matches` (a caller in module
+## `strbuf` reaching `alloc__strbuf`'s copy). The whole compiler leans on it for `m := path` bindings;
+## narrowing it is its own decision. It ranks BELOW the chain: a user module `char` that calls its own
+## `to_upper`, or its parent's, must not run `base::char::to_upper`, which is declared first (#1775).
 ##
 ## When NO candidate is nameable the historical fallback stands — but only for a name that is UNIQUE
 ## in the program, which is the sound case it was written for (a listed member projection
@@ -911,6 +896,15 @@ callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
   h := qual_call_head(decls, src, ms, ml, caller_s, caller_l)
   hs := h.s
   hl := h.n
+  ## `g := util` then `g::assert(…)`: the head is that module (Modules §4.1). Without it the walk below takes
+  ## the first function of the name in any module, and the prelude is declared first.
+  if qual_head_pick(decls, src, cs, cl, cs, cl, hs, hl, caller_s, caller_l) < 0 {
+    ma := plain_module_alias(decls, src, hs, hl, caller_s, caller_l)
+    if ma.n != 0 {
+      ai := qual_head_pick(decls, src, cs, cl, cs, cl, ma.s, ma.n, caller_s, caller_l)
+      if ai >= 0 { return ai }
+    }
+  }
   idx := callee_decl_ranked(decls, src, cs, cl, hs, hl, false, caller_s, caller_l)
   if idx >= 0 { return idx }
   ## The module path may name a comptime re-export rather than a function declaration. Resolve that
@@ -1063,6 +1057,7 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
     if qi >= 0 { return qi }
   }
   mut found := -1
+  mut lib := 0 - 1        ## the first candidate whose module only ENDS in the caller's module name
   mut hits := 0
   mut best := 0 - 1
   mut besti := 0 - 1
@@ -1073,7 +1068,8 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
     if DNH == 0 or DNH_N != cnt or rt::rec_get(unchecked bitcast(ptr(mut u8), DNH), i) == th {
       d := deref(lower_ctx::decl_get(decls, i))
       if (d.kind == 1 or d.kind == 4) and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl) {
-        if bare and mod_head_matches(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+        if bare and mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return i64(i) }
+        if bare and lib < 0 and mod_head_matches(src, d.mod_start, d.mod_len, ms, ml) { lib = i64(i) }
         hits += 1
         if found < 0 { found = i64(i) }
         if bare {
@@ -1092,6 +1088,19 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
       None => { return besti }
     }
   }
+  ## No declaration on the chain: a binding on it still comes before the last-segment match and the guess,
+  ## also when the only declaration is one the caller cannot see (the prelude's `max` beside `max := util::biggest`).
+  if bare and hits > 0 and ml != 0 and not lower_layout::module_in_stdlib(ms, ml) {
+    sh : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, 0 - 1)
+    match sh {
+      Some(bm) => {
+        bx := binding_callee_idx(decls, src, cs, cl, bm.s, bm.n)
+        if bx >= 0 { return bx }
+      }
+      None => {}
+    }
+  }
+  if lib >= 0 { return lib }
   if bare and hits > 1 {
     ## §4.1.1 — the calling module may have SAID which module it means (`(f, g) := M`, `f := M::f`).
     ## Only consulted here, so a name that resolves on the ancestor chain or is unique in the program
@@ -19138,14 +19147,18 @@ leading_type_arg_count := fn(args_head : Option(ptr(mut Arg)), decls : ptr(rt::V
 }
 
 ## The rank of a candidate declaration's module `[as_, al)` as seen from the naming module
-## `[ms, ml)`. `mod_head_matches` (the caller's OWN module, or the LAST-SEGMENT lib-path leniency)
-## sits ABOVE the whole ancestor chain: ranks are module-path LENGTHS, so `ml + 1` outranks every
-## ancestor. Below it the §3 chain, nearest-first, via `mod_anc_rank_from`. -1 = §3 makes the module
-## unnameable from here (a sibling, a descendant, an unrelated module). One helper so the plain-call
-## and the GENERIC-call resolvers order candidates by exactly the same rule.
+## `[ms, ml)`: the §3 chain, nearest first, as `mod_anc_rank_from` orders it, moved up by one (the root is
+## 1, the caller's own module `ml + 1`), so that 0 is free for the LAST-SEGMENT lib-path leniency of
+## `mod_head_matches`. That leniency is not a §3 scope: a user module `cmp` is not `base::cmp`, and the
+## root's own `max` wins there over the library's (#1775). A package's root is no ancestor of a stdlib
+## module (`sema::sema_mod_anc_rank`), whose bare names never reach a program's. -1 = §3 makes the module
+## unnameable from here (a sibling, a descendant, an unrelated module). One helper so the plain-call and
+## the GENERIC-call resolvers order candidates by exactly the same rule.
 callee_mod_rank := fn(src : ptr(u8), as_ : usize, al : usize, ms : usize, ml : usize) -> i64 {
-  if mod_head_matches(src, as_, al, ms, ml) { return i64(ml) + 1 }
-  mod_anc_rank_from(src, as_, al, ms, ml)
+  r := mod_anc_rank_from(src, as_, al, ms, ml)
+  if r > 0 or (r == 0 and not lower_layout::module_in_stdlib(ms, ml)) { return r + 1 }
+  if mod_head_matches(src, as_, al, ms, ml) { return 0 }
+  -1
 }
 
 ## Find a generic kind-1 fn `Decl` whose name matches the callee's bare fn name; -1 if none /
@@ -19218,7 +19231,13 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
   ## program returned 22 instead of 42. `bestr < 0` means no candidate is nameable from here (an
   ## alias, a listed projection, a lib copy whose module is not recoverable here) — the historical
   ## last-match behavior then stands verbatim, which is the leniency the whole compiler leans on.
+  ## `bestc` — the same rank over the NON-generic fns that take this many arguments. One that is nearer
+  ## than every generic is what the call names (Modules §3, §5): a submodule calling the root's own
+  ## `max(a, b)` does not mean the prelude's `max(T, a, b)`. The own-module check above is that rule for
+  ## the calling module alone.
   mut bestr := 0 - 1
+  mut bestc := 0 - 1
+  lib_caller := lower_layout::module_in_stdlib(ms, ml)
   if segcmp == false {
     mut jr := dni_lo(cnt, th)
     jre := dni_hi(cnt, th)
@@ -19227,13 +19246,19 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
       jr += 1
       if DNH == 0 or DNH_N != cnt or rt::rec_get(unchecked bitcast(ptr(mut u8), DNH), i) == th {
         d := deref(lower_ctx::decl_get(decls, i))
-        if d.kind == 1 and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+        if d.kind == lower_layout::DECL_KIND_FN and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
           r := callee_mod_rank(src, d.mod_start, d.mod_len, ms, ml)
           if r > bestr { bestr = r }
+        }
+        if (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) and not d.is_generic and d.arity == nargs and ml != 0
+           and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+          r := callee_mod_rank(src, d.mod_start, d.mod_len, ms, ml)
+          if r > 0 and r > bestc { bestc = r }
         }
       }
     }
   }
+  near := if bestc > bestr { bestc } else { bestr }
   ## §4.1.1 — nothing on the ancestor chain, so honour what the calling module SAID it means
   ## (`(… node_ptr …) := lower_ctx`, `f := M::g`). Only consulted on the path that used to guess.
   mut bms := 0
@@ -19241,8 +19266,12 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
   ## #1915 / Declarations §6.1 — a binding on the caller's chain nearer than the declaring module
   ## shadows its generic, exactly as `callee_decl_ranked` reads a plain call: its head becomes the
   ## candidate filter. A renaming binding names another tail, which this by-name walk cannot take.
-  if segcmp == false and bestr >= 0 {
-    sh : Option(CSpan) = shadowing_binding_mod(decls, src, nm.s, nm.n, ms, ml, bestr)
+  ## A name no module of the chain declares may still be bound on it: the root's `max := other::max` is what a
+  ## submodule's `max` names, not the prelude's, which is on no chain.
+  if segcmp == false and (near >= 0 or (ml != 0 and not lib_caller)) {
+    ## bindings rank on the chain itself, which `callee_mod_rank` holds moved up by one
+    chain := if near > 0 { near - 1 } else { 0 - 1 }
+    sh : Option(CSpan) = shadowing_binding_mod(decls, src, nm.s, nm.n, ms, ml, chain)
     match sh {
       Some(bm) => {
         sb := binding_head_span(decls, src, nm.s, nm.n, bm.s, bm.n)
@@ -19251,7 +19280,7 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
         bml = sb.n
         bestr = 0 - 1
       }
-      None => {}
+      None => { if bestc > bestr { return 0 - 1 } }
     }
   }
   if segcmp == false and bestr < 0 and bml == 0 {
@@ -19962,6 +19991,33 @@ conv_kind := fn(name : str) -> i64 {
   if name == "usize" or name == "isize" or name == "u8" or name == "u16" or name == "u32" or name == "u64" or name == "i8" or name == "i16" or name == "i32" or name == "i64" { return 0 }
   return -1
 }
+## The unsigned type of a kernel block name's width; any other name is its own.
+block_conversion := fn(name : str) -> str {
+  if name == "bits8" { return "u8" }
+  if name == "bits16" { return "u16" }
+  if name == "bits32" { return "u32" }
+  if name == "bits64" { return "u64" }
+  name
+}
+## The conversion the callee `[cs, cs+cl)` performs. A kernel block name `bitsN(x)` (Types §2, §4.2) takes
+## the value into N bits, which is `uN(x)`, as the shared IR builds it; every other name is its own
+## conversion. Without it `bits8(98)` was a call of `<module>__bits8`, which the linker refused (#1244).
+## The names are not reserved: where a local, a parameter or a function in scope answers to one, the call is
+## that binding's; a function of the name in a module the call cannot name bare is not in scope.
+conv_callee_name := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> str {
+  name := str_at((cx.src + cs), cl)
+  conv := block_conversion(name)
+  if conv == name { return name }
+  match local_entry(cx.slots, cx.src, cs, cl) { Some(i) => { return name }; None => {} }
+  ri := resolve_callee_idx(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l)
+  if ri >= 0 {
+    d := deref(lower_ctx::decl_get(cx.decls, usize(ri)))
+    if callee_mod_rank(cx.src, d.mod_start, d.mod_len, cx.mod_s, cx.mod_l) > 0 { return name }
+    sh : Option(CSpan) = shadowing_binding_mod(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l, 0 - 1)
+    match sh { Some(bm) => { return name }; None => {} }
+  }
+  conv
+}
 ## Is a to-integer conversion `name(x)` NARROWING — a sub-native width (u8/u16/u32/i8/i16/i32)? The
 ## native widths (u64/i64/usize/isize) are word-wide, so their conversion is identity.
 is_narrowing_conv := fn(name : str) -> bool {
@@ -20664,7 +20720,9 @@ expr_type_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
       ## A scalar CONVERSION `T(x)` (int/float) has the STATIC result type `T` — its callee name IS
       ## the type. This is the first strand of scalar type tracking: it lets `is_signed_expr` classify
       ## `i64(x)` / `u64(x)` correctly (Verification §, the signedness prerequisite).
-      if conv_kind(str_at((cx.src + cs), cl)) >= 0 { return CSpan(s = cs, n = cl) }
+      cvn := conv_callee_name(cs, cl, cx)
+      ## kind-literal-ok: `conv_kind` answers -1 for no conversion, not a kind tag
+      if conv_kind(cvn) >= 0 { return CSpan(s = cs, n = cl) }
       ## #1397 — a generic `-> T` call at a multi-word struct/enum has the type its type argument names,
       ## not the callee's own `T`: the derive call a comparison routes it to infers its `T` from here.
       gcr := agg_gen_call_ret_span(e, cx.decls, cx.src, deref(cx.mar))
@@ -23383,10 +23441,14 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## the generic call lowering (the parser no longer swallows these). Lower the single argument,
       ## then: int→float (`cvtsi2sd`), float→int (`cvttsd2si`, truncating), else IDENTITY (the bits
       ## already live in a 64-bit word — byte-identical to the former parse-time swallow).
-      mut ck := conv_kind(callee)
+      ## A float operand of `bitsN` is not this conversion: `f64` is a brand over `bits64`, so that site
+      ## crosses the brand and keeps the bit pattern (Types §4.2). It stays with the paths below.
+      mut conv_name := callee
+      if nargs == 1 and not is_float_expr(arg_expr_at(args_head, 0, a), cx) { conv_name = conv_callee_name(cs, cl, cx) }
+      mut ck := conv_kind(conv_name)
       ## The scalar type the conversion produces: `callee`, or a brand's underlying (resolved below).
       ## The float→int range check (#997) needs the type's NAME, not only its kind.
-      mut conv_target := callee
+      mut conv_target := conv_name
       ## A NOMINAL BRAND construction `Id(v)` (`Id := brand(U)`) — reinterpret `v` to the underlying
       ## `U`, i.e. the SAME conversion `U(v)` performs (identity for a bits/int underlying, the SSE
       ## path for a float underlying). Resolve the brand's underlying, then reuse the scalar-conversion
@@ -23497,15 +23559,20 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             src_bytes = if sbu.n != 0 { scalar_byte_size(cx.src, sbu.s, sbu.n) } else { scalar_byte_size(cx.src, sbn.s, sbn.n) }
           }
           sg := int_operand_sign(a0, octs, cx)
-          guard := cx.vchk and (not expr_is_numlit(a0)) and int_conv_needs_fit(callee, sg, src_bytes)
-          narrow := is_narrowing_conv(callee)
+          ## `bitsN(x)` of an N-bit integer crosses that integer's own brand: the bits stay as they are
+          ## (Types §4.2 brand row), a negative value included, so there is nothing to check.
+          mut block_bytes := bitcast_narrow_bytes(conv_name)
+          if block_bytes == 0 { block_bytes = 8 }
+          own_block := conv_name != callee and src_bytes == block_bytes
+          guard := cx.vchk and (not expr_is_numlit(a0)) and not own_block and int_conv_needs_fit(conv_name, sg, src_bytes)
+          narrow := is_narrowing_conv(conv_name)
           if guard or narrow {
             push_str(sb, "  popq %rax\n")
             if guard {
               src_u := match sg { IsUnsigned => { true }; IsSigned | IsUnknown => { false } }
-              emit_int_fit_guard(sb, callee, src_u)
+              emit_int_fit_guard(sb, conv_name, src_u)
             }
-            if narrow { emit_int_narrow_reg(sb, callee) }
+            if narrow { emit_int_narrow_reg(sb, conv_name) }
             push_str(sb, "  pushq %rax\n")
           }
         }
@@ -34586,7 +34653,13 @@ mark_calls_expr := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), src : ptr
         ## the defining function even though emit_mangled_call now routes the call there. Keep the
         ## historical mark_name over-approximation for ordinary calls and unresolved/intrinsic names.
         bi := binding_callee_idx(decls, src, nm.s, nm.n, _mark_ms, _mark_ml)
-        if bi >= 0 { rb_set(rb, usize(bi), 1) } else { mark_name(rb, decls, src, nm.s, nm.n) }
+        if bi >= 0 { rb_set(rb, usize(bi), 1) } else {
+          mark_name(rb, decls, src, nm.s, nm.n)
+          ## An ancestor may hold the binding (`max := other::max` in the root, called from a module `cmp`),
+          ## which `mark_name` cannot see: it ranks declarations. Keep what the emitted call names.
+          ci := callee_decl_ranked(decls, src, nm.s, nm.n, _mark_ms, _mark_ml, true, _mark_ms, _mark_ml)
+          if ci >= 0 { rb_set(rb, usize(ci), 1) }
+        }
       }
       ## USER CONVERSION-CONSTRUCTOR `T(v)` (Types §4.6 / TYP-6): the callee `T` names no fn, so
       ## `mark_name` marked nothing — but an in-scope `@convert fn(…) -> T` is the real callee. Mark it
