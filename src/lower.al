@@ -34911,7 +34911,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## #1622: x86's narrow-view boundary (`x86_isel_plan`): which functions with a narrow-element view in
   ## their signature get an IR-built copy. Its table is reserved here, before `emit_hw`, for the same
   ## reason; a program with no such function (the self-host build) reserves nothing.
-  if X86_IR_SELECT { x86_isel_plan(decls, sb, src, mar) }
+  if X86_IR_SELECT { x86_isel_plan(decls, sb, src, mar, rb) }
   emit_hw := mar.off
   ## slice 1c-β span-table cursors: `sp_n` = spans recorded so far, `sp_prev` = the byte offset at which
   ## the CURRENT (not-yet-closed) span began. Each boundary closes the previous span (writes its len) and

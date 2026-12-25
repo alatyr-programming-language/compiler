@@ -6399,6 +6399,17 @@ ir_cross() { # name, want, fn...
   if [ "$got" = "$want" ]; then echo "ok   $name(ir-cross): $* on legacy, the rest from the IR: $got"; else echo "FAIL $name(ir-cross $*): got $got want $want"; fail=1; fi
 }
 
+## #1992: which bodies `ir_narrow_sole` is emitted with: the IR-built copy (`.irv`) of every function with a
+## narrow view, and the legacy one only of those a legacy function may call.
+ir_narrow_sole_test() {
+  local asm="$T/e2e_ir_narrow_sole_took.s" f bad=""
+  "$CC" x86-ir "$E2E_TEST/ir_narrow_sole.al" > "$asm" 2>/dev/null || { echo "FAIL ir_narrow_sole(labels): emit"; fail=1; return; }
+  for f in sum8 pick inner outer under both; do grep -q "^ir_narrow_sole__$f\.irv:\$" "$asm" || bad="$bad no-copy:$f"; done
+  for f in sum8 pick inner outer; do ! grep -q "^ir_narrow_sole__$f:\$" "$asm" || bad="$bad legacy:$f"; done
+  for f in under both; do grep -q "^ir_narrow_sole__$f:\$" "$asm" || bad="$bad no-legacy:$f"; done
+  if [ -z "$bad" ]; then echo "ok   ir_narrow_sole(labels): one body without a legacy caller, two beside one"; else echo "FAIL ir_narrow_sole(labels):$bad"; fail=1; fi
+}
+
 ## #2288: a struct payload an arm binds is a copy (Memory §5.9): an arm that assigns the matched variable does
 ## not change it. The legacy emitter bound the variable's own storage, so the two emitters answer apart; the
 ## program is therefore generated here and is not a corpus fixture (the IR differential counts those).
@@ -10698,6 +10709,10 @@ ir_cross ir_inst_sret 42 seven mk same spill
 check_ir_took gen_sret_wide_return main
 check_ir_took sret_discard_generic main
 check_ir_took rv64_sret_call_paths direct sink main
+## #1992: a function with a narrow view in its signature is emitted once, from the IR, when no legacy
+## function can call it; beside a legacy caller its legacy body stays.
+run ir_narrow_sole 42
+ir_narrow_sole_test
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz

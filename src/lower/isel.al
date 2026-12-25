@@ -1371,13 +1371,15 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
 ##
 ## A function whose signature holds a narrow-element view (`ir::sig_has_narrow_view`) always answers
 ## `XeNarrowView` here: its own label stays legacy for its legacy callers. When the plan admits it
-## (`x86_isel_plan`), its IR-built copy is written first, under `sx_nv_label`, for its IR-built callers.
+## (`x86_isel_plan`), its IR-built copy is written first, under `sx_nv_label`, for its IR-built callers. A
+## function without a legacy caller (`sx_sole_plan`) has only that copy and answers `XeIrNarrowCopy`.
 x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> X86Emit {
   d : Decl = deref(lower_ctx::decl_get(decls, di))
   if d.is_fn and ir::sig_has_narrow_view(src, d) {
     if sx_nv_in(di) {
       nvsel : X86Emit = sx_sel(decls, di, sb, src, a, SxLbl.SlNarrow)
       if not x86fn_selected(nvsel) { panic("selfhost: x86 isel — the plan admitted an IR-built copy (#1622) the selector then refused") }
+      if sx_sole_in(di) { return X86Emit.XeIrNarrowCopy }
       x86fn_row(X86Emit.XeIrNarrowCopy, src, d, "", "", "")
     }
     return X86Emit.XeNarrowView
@@ -1479,6 +1481,7 @@ pub x86fn_done := fn() { ir::x86fn_end() }
 ##   - a function whose signature holds one keeps its legacy emission under its own label, which every
 ##     legacy caller (and any foreign one) names, exactly as with the IR off;
 ##   - its IR-built copy is emitted under `sx_nv_label`, which only an IR-built caller names;
+##   - when no legacy function can call it, the copy is the only emission (`sx_sole_plan`, #1992);
 ##   - an IR-built caller of such a function is refused (it falls back to legacy) unless that copy
 ##     exists, so a view an IR-built function makes reaches only IR-built code.
 ## Which copies exist is a greatest fixpoint: start from every such function, drop each whose copy the
@@ -1505,10 +1508,11 @@ sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
 ## copy of `mar` above it and is rewound from `sb`.
-pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) {
+pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), rb : usize) {
   ## The fixed-array parameter boundary first (#1641's review): the copies below are tried against it.
   sx_ap_plan(decls, sb, src, mar)
   SX_NV = Option(ptr(mut ir::WBuf)).None
+  SX_SOLE = Option(ptr(mut ir::WBuf)).None
   cnt := rt::vec_len(deref(decls))
   mut any := false
   mut i : usize = 0
@@ -1549,6 +1553,74 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
       i = i + 1
     }
   }
+  sx_sole_plan(decls, sb, src, mar, w, rb)
+}
+
+## #1992: word `i` is 1 when declaration `i` is emitted only as its IR-built copy, because every function
+## that may call it is selected here too. No legacy body is written then. A greatest fixpoint like the
+## copies' own, over the callers the text and the tree show (`ir::ap_callers`): a caller whose signature
+## holds a narrow view counts when it is itself in the table, since its legacy emission calls legacy labels,
+## and one the program does not reach (`rb`) is not emitted at all.
+## A caller nobody saw would name a label that does not exist: the link fails, and no view crosses.
+mut SX_SOLE : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+sx_sole_in := fn(di : usize) -> bool {
+  match SX_SOLE { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
+}
+sx_sole_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), nv : ptr(mut ir::WBuf), rb : usize) {
+  cnt := ir::wb_len(nv)
+  mut m : rt::Arena = deref(mar)
+  w := ir::wb_new(m, cnt)
+  ## The answer for each caller tried: 0 not yet, 1 selected, 2 refused.
+  tried := ir::wb_new(m, cnt)
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    mut v := ir::wb_get(nv, i)
+    if v == 1 { if lower_attrs::decl_is_variadic(d, src, m) { v = 0 } }
+    k1 := ir::wb_push(w, m, v)
+    k2 := ir::wb_push(tried, m, 0)
+    i = i + 1
+  }
+  e := ir::wb_new(m, 16)
+  ir::ap_callers(decls, src, m, w, e)
+  mar.off = m.off
+  mut changed := true
+  while changed {
+    changed = false
+    mut k : usize = 0
+    while k < ir::wb_len(e) {
+      g := ir::wb_get(e, k)
+      c := ir::wb_get(e, k + 1)
+      if rb_get(rb, c) == 1 and ir::wb_get(w, g) == 1 and ir::wb_get(w, c) != 1 {
+        if ir::wb_get(tried, c) == 0 {
+          mut v : usize = 2
+          if sx_caller_ok(decls, c, sb, src, mar) { v = 1 }
+          q1 := ir::wb_set(tried, c, v)
+        }
+        if ir::wb_get(tried, c) == 2 {
+          q2 := ir::wb_set(w, g, 2)
+          changed = true
+        }
+      }
+      k = k + 2
+    }
+  }
+  SX_SOLE = Option(ptr(mut ir::WBuf)).Some(w)
+}
+
+## Whether `emit_program`'s loop will emit declaration `r` from the shared IR under its own label, and only
+## there, so that every call it makes comes from IR-built code (see `sx_ap_plan`). The trial is rewound.
+sx_caller_ok := fn(decls : ptr(rt::Vec), r : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, r))
+  if ir::sig_has_narrow_view(src, d) or lower_attrs::decl_is_variadic(d, src, deref(mar)) { return false }
+  if lower_attrs::fn_is_inline(src, d.name_start, d.name_len) { return false }
+  sa : rt::Arena = deref(mar)
+  fn0 := SX_FN
+  mark := sb.len
+  how : X86Emit = sx_sel(decls, r, sb, src, sa, SxLbl.SlPlain)
+  sb.len = mark
+  SX_FN = fn0
+  x86fn_selected(how)
 }
 
 ## The fixed-array parameter boundary on x86_64 (`ir::ap_plan_begin`, #1641's review): a function with a
@@ -1572,19 +1644,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
       ro : Option(usize) = ir::ap_next_trial(k)
       match ro {
         Some(r) => {
-          d : Decl = deref(lower_ctx::decl_get(decls, r))
-          mut ok := not ir::sig_has_narrow_view(src, d) and not lower_attrs::decl_is_variadic(d, src, deref(mar))
-            and not lower_attrs::fn_is_inline(src, d.name_start, d.name_len)
-          if ok {
-            sa : rt::Arena = deref(mar)
-            fn0 := SX_FN
-            mark := sb.len
-            how : X86Emit = sx_sel(decls, r, sb, src, sa, SxLbl.SlPlain)
-            ok = x86fn_selected(how)
-            sb.len = mark
-            SX_FN = fn0
-          }
-          ir::ap_trial_result(k, ok)
+          ir::ap_trial_result(k, sx_caller_ok(decls, r, sb, src, mar))
         }
         None => {}
       }
