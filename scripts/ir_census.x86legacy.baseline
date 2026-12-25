@@ -310,13 +310,14 @@
 # omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96):
 # src 253 -> 98, lib 935 -> 935, corpus 1944 -> 1916, pilots 115 -> 110, refused 321 -> 320.
 #
-# #1994, #2304 and #2315, a stack of eight on the one above: the IR builder builds instances over enum
-# arguments, `out` and `in out` parameters, type applications, pointers and omitted type arguments, a tail
-# `match` or `if` that answers an aggregate, and views of `str`. Measured with this change's own compiler on
-# an x86_64 Linux virtual machine (`scripts/ir_census.sh --targets --part targets --jobs 4`),
-# on #2432: @CEN@
-src=241
-lib=872
-corpus=1904
-pilots=103
-refused=320
+# #1994 and the issues its stack settles (#2274, #2282, #2304, #2315, #2358, #2359): the IR builder builds
+# generic instances over enum, applied, pointer, `str` and omitted type arguments, `@inline` ones at their
+# call sites, `comptime match`, `if` and `for`, views of `str`, range slices, enums that hold a view, narrow
+# stores and address-taken narrow locals. Measured with this change's own compiler on an x86_64 Linux virtual
+# machine (`scripts/ir_census.sh --targets --part targets --jobs 4`), with main 6fcefcbd and #2446, #2455 and
+# #2465 merged: src 98 -> 51, lib 935 -> 452, corpus 1916 -> 1714, pilots 110 -> 76, refused 320 -> 319.
+src=51
+lib=452
+corpus=1714
+pilots=76
+refused=319
