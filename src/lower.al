@@ -20387,13 +20387,19 @@ overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param, tp
   ## parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the `h(u64, u64)` overload
   ## over `h(u64, A)` / `h(u64, B)` (both structs), rather than being an ambiguous wildcard. A NON-literal
   ## uninferable arg stays a wildcard (match anything).
-  if arg_is_num_literal(e) { return sema::sema_int_overload_param(src, pb.s, pb.n) }
+  ## An integer literal is no `bool` and a `bool` literal is no integer (Types §9.1), and an alias stands for
+  ## its type: `f(6)` over `f(n : N, k : u64 = 3)`, `N := u64`, beside `f(b : bool)` is the first (#2156).
+  pu := mono_targ_unalias(src, pb.s, pb.n)
+  pl := base_type_name(src, pu.s, pu.n)
+  if arg_is_num_literal(e) {
+    return sema::sema_int_overload_param(src, pl.s, pl.n) and arg_is_bool_literal(e) == (str_at((src + pl.s), pl.n) == "bool")
+  }
   ## a bare float literal (`2.0`) mirrors the integer case: only a FLOAT scalar parameter, so `g(2.0)`
   ## selects `g(f64)` over `g(u64)` rather than matching both (an ambiguous call, a bare undefined label).
-  if arg_is_float_literal(e) { return sema::sema_float_overload_param(src, pb.s, pb.n) }
+  if arg_is_float_literal(e) { return sema::sema_float_overload_param(src, pl.s, pl.n) }
   ## a bare STRING literal binds only to a `str` parameter: as a wildcard it left `f("ok")` over
   ## `f(u64)` / `f(str)` ambiguous, a bare callee label that matches neither definition (Functions §1.4).
-  if str_lit_info(e).is_s { return str_at((src + pb.s), pb.n) == "str" }
+  if str_lit_info(e).is_s { return str_at((src + pl.s), pl.n) == "str" }
   true
 }
 
@@ -20436,6 +20442,16 @@ arg_is_num_literal := fn(e : ptr(Expr)) -> bool {
     Expr::Num(v, s, n) => { true }
     Expr::BoolLit(v) => { true }
     Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+
+arg_is_bool_literal := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::BoolLit(v) => { true }
+    Expr::Num | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }

@@ -6,3 +6,6 @@
   with their line: one whose function a local hides, and one with named arguments. A call
   through an alias or a path (`m::f(6)`) now takes the callee's default for an argument it leaves out; it
   read whatever the register held. An alias of a type is no longer taken for a function of that name.
+  Among overloads, an integer literal no longer selects a `bool` parameter, and a parameter whose type is an
+  alias takes a literal as the type itself does: `f(6)` over `f(b : bool)` and `f(n : u64, k : u64 = 3)`
+  answered the first and is 9 (Functions §1.4, §5.1).

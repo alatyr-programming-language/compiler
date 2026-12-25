@@ -9926,6 +9926,8 @@ build_reject_has issue2156_alias_missing_field_neg "unbound name at line 10"
 build_reject_has issue2156_alias_nested_line_neg "at line 9"
 root_package_test issue2156_alias_cross_module_default "T _start" "T main__main" "T m__f" "T m__nine"
 root_package_test issue2156_alias_of_type_not_fn "T _start" "T main__main"
+root_package_test issue2156_alias_overload_default "T _start" "T main__main"
+run issue2156_overload_set_default 42
 ## #1739: an import alias beside a qualified call to the same module; the twins answer it through
 ## the corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue1739_alias_call_beside_qualified "T _start" "T main__main" "T m__mk" "T m__two"
