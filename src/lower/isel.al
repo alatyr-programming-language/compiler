@@ -1180,9 +1180,9 @@ sx_c_idx := fn(x : SxX, d : Decl) -> Option(i64) {
   Option(i64).None
 }
 ## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature: its eightbytes
-## are integers. One holding a float stays with `emit_fn`, as the builder has no float yet, and so does the
-## two-`u8` struct, whose two bytes share one eightbyte. The words of a struct over sixteen bytes lie in
-## memory whatever they hold.
+## are integers. One holding a float stays with `emit_fn`, which has the SSE registers of this convention, and
+## so does the two-`u8` struct, whose two bytes share one eightbyte. The words of a struct over sixteen bytes
+## lie in memory whatever they hold, an `f32` apart (`ir::f32cell`).
 sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
   if struct_decl_of(x.decls, x.src, s, n) < 0 or lower_layout::std_struct_is_u8_pair(x.decls, x.src, s, n) { return false }
   w := struct_words(x.decls, x.src, s, n, a)
@@ -1199,6 +1199,7 @@ sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
 ## rest stay with `emit_fn`.
 sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, agg : bool, a : rt::Arena) -> bool {
   if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(d) { return false }
+  if callee_returns_float(x.decls, x.src, ci) or ir::f32cell::sig_f32_cell(x.decls, x.src, d) { return false }
   mut j : usize = 0
   while j < np {
     ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
@@ -1263,6 +1264,14 @@ sx_c_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : rt:
 sx_c_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, a : rt::Arena) -> bool {
   n := ir::i_n(ip)
   agg := ir::opndk_is_frame(ir::i_dk(ip))
+  ## A brand over a float is a float here and a word to `param_is_float_sse`.
+  dvo : Option(SxSlot) = sx_dst(ip)
+  match dvo { Some(v) => { if ir::kty_is_float(ir::vreg_ty(x.f, usize(v))) { return false } }; None => {} }
+  mut q : usize = 0
+  while q < n {
+    if ir::kty_is_float(ir::vreg_ty(x.f, usize(ir::pool_get(x.f, ir::i_pool(ip) + q)))) { return false }
+    q = q + 1
+  }
   if not x86_def_label(x.src, d) or not sx_c_takes(x, d, ci, n, agg, a) { return false }
   ## A struct result nobody receives has no address to pass.
   if not agg and d.ret_tl != 0 and struct_decl_of(x.decls, x.src, d.ret_ts, d.ret_tl) >= 0 { return false }
@@ -1640,6 +1649,13 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
     match cio {
       Some(ci) => {
         if not sx_c_takes(x, d, ci, np, ir::fn_ret_words(x.f) != 0, a) { return false }
+        ## As `sx_c_call`: a brand over a float is a float only here.
+        if ir::fn_has_ret(x.f) and ir::kty_is_float(ir::fn_ret_ty(x.f)) { return false }
+        mut q : usize = 0
+        while q < np {
+          if ir::kty_is_float(ir::vreg_ty(x.f, q)) { return false }
+          q = q + 1
+        }
         cw = sx_c_pool(x, ci, np, a, ch)
         cw = cw + cw % 2
       }

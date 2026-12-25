@@ -1122,6 +1122,8 @@ ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di
   g : FGlobal = fglobal_of(ib_b_decls(bp), src, d)
   if fglobal_is(g) { return ib_bx_float_global(bp, a, e, di, d, g) }
   k := ib_ty(bp, e)?
+  ## A float value `fglobal_of` does not evaluate (`Y : f64 = X`): its cell or word is not known to hold its bits.
+  if kty_is_float(k.ty) { return ib_no(bp, e, NyWhy.NwOutside) }
   mut lit : Option(i64) = ib_num_value(d.value)
   ## #1960: a brand constructor over a literal is that literal's word.
   match lower_layout::brand_ctor_value(ib_b_decls(bp), src, d.value) { Some(bv) => { lit = ib_num_value(bv) }; None => {} }
