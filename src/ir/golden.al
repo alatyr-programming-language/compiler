@@ -177,13 +177,13 @@ g_asgwhy_want := fn() -> str {
 }
 
 ## #1992: float locals, constants, `+ - * /`, the sign-flip `-x`, the widening of `f32` to `f64` and the
-## comparisons, each at the operands' own format. The two refusals: `%`, which has no float form
-## (Concurrency §7.8), and a quotient of integer literals at a float type, which the spec leaves open.
+## comparisons, each at the operands' own format. The refusal is a quotient of integer literals at a float
+## type, which the spec leaves open (spec#87).
 g_float_src := fn() -> str {
-  "sum := fn() -> bool { a := 0.1  b : f64 = 3  a + b * 2.0 < 1.0e3 }\nneg := fn(k : u64) -> bool { x : f32 = if k > 1 { 0x1.8p1 } else { -0.5 }  y : f64 = -x  y != x / 3.0 - 1 }\nrem := fn() -> bool { a := 7.5  a % 2.0 == 1.5 }\nhalf := fn() -> bool { a : f64 = 7 / 2  a > 3.0 }\n"
+  "sum := fn() -> bool { a := 0.1  b : f64 = 3  a + b * 2.0 < 1.0e3 }\nneg := fn(k : u64) -> bool { x : f32 = if k > 1 { 0x1.8p1 } else { -0.5 }  y : f64 = -x  y != x / 3.0 - 1 }\nhalf := fn() -> bool { a : f64 = 7 / 2  a > 3.0 }\n"
 }
 g_float_want := fn() -> str {
-  "fn ig_float::sum Built\nfn sum() -> bool {\n  %0 = fconst f64 4591870180066957722\n  %1 = mov f64 %0\n  %2 = fconst f64 4613937818241073152\n  %3 = mov f64 %2\n  %4 = fconst f64 4611686018427387904\n  %5 = fmul f64 %3, %4\n  %6 = fadd f64 %1, %5\n  %7 = fconst f64 4652007308841189376\n  %8 = fcmp.< f64 %6, %7\n  ret %8\n}\nfn ig_float::neg Built\nfn neg(%0 : i64 u) -> bool {\n  %2 = const.u i64 1\n  %3 = cmp.>.u i64 %0, %2\n  if %3 {\n    %4 = fconst f32 1077936128\n    %1 = mov f32 %4\n  } else {\n    %5 = fconst f32 1056964608\n    %6 = fneg f32 %5\n    %1 = mov f32 %6\n  }\n  %7 = mov f32 %1\n  %8 = fneg f32 %7\n  %9 = fext f64 <- f32 %8\n  %10 = mov f64 %9\n  %11 = fconst f32 1077936128\n  %12 = fdiv f32 %7, %11\n  %13 = fconst f32 1065353216\n  %14 = fsub f32 %12, %13\n  %15 = fext f64 <- f32 %14\n  %16 = fcmp.!= f64 %10, %15\n  ret %16\n}\nfn ig_float::rem NotYet(expr Bin, ig_float.al:3:33)\nfn ig_float::half NotYet(expr Bin, ig_float.al:4:34)\nir: functions=4 built=2 notyet=2 sema_gaps=0 verify_failed=0\n"
+  "fn ig_float::sum Built\nfn sum() -> bool {\n  %0 = fconst f64 4591870180066957722\n  %1 = mov f64 %0\n  %2 = fconst f64 4613937818241073152\n  %3 = mov f64 %2\n  %4 = fconst f64 4611686018427387904\n  %5 = fmul f64 %3, %4\n  %6 = fadd f64 %1, %5\n  %7 = fconst f64 4652007308841189376\n  %8 = fcmp.< f64 %6, %7\n  ret %8\n}\nfn ig_float::neg Built\nfn neg(%0 : i64 u) -> bool {\n  %2 = const.u i64 1\n  %3 = cmp.>.u i64 %0, %2\n  if %3 {\n    %4 = fconst f32 1077936128\n    %1 = mov f32 %4\n  } else {\n    %5 = fconst f32 1056964608\n    %6 = fneg f32 %5\n    %1 = mov f32 %6\n  }\n  %7 = mov f32 %1\n  %8 = fneg f32 %7\n  %9 = fext f64 <- f32 %8\n  %10 = mov f64 %9\n  %11 = fconst f32 1077936128\n  %12 = fdiv f32 %7, %11\n  %13 = fconst f32 1065353216\n  %14 = fsub f32 %12, %13\n  %15 = fext f64 <- f32 %14\n  %16 = fcmp.!= f64 %10, %15\n  ret %16\n}\nfn ig_float::half NotYet(expr Bin, ig_float.al:3:34)\nir: functions=3 built=2 notyet=1 sema_gaps=0 verify_failed=0\n"
 }
 
 ## ── the runner ──

@@ -1003,7 +1003,7 @@ can claim its share exactly.
 | **5** | brands and conversions | brand constructors with their `@require` checks, `@convert`, bitcast to aggregates | brand/conv **82 rows**; LOUD `convert_agg_user`, `convert_to_builtin` (2; they need slice 1's exit byte first) | – |
 | **6** | generics and comptime residue | nothing new in the IR — the front half already monomorphised and folded; the twins stop using their private mono/fold | comptime/generic **96 rows**; `for`-in **33 rows**; the generic part of the builtin-callee rows (`unwrap`, `map`, `sort`, `forget`, `len`, `bytes`); `fmt_comptime_match_template`, `fmt_comptime_arm_template`; the `when_guard_binding` traps | `a64_/rv_inst_add`, `*_comp_cond_fold`, `*_comp_range_bound`, wasm's mono |
 | **7** | fn values | `fnaddr`, `call_ind`, lifted-lambda values | fn values **26 rows**; catch-all `Lambda` share | – |
-| **8** | floats | `f32` kept as `f32`, conversions, float globals on wasm, `%` per #778's decision | floats **19 rows** | – |
+| **8** | floats | `f32` kept as `f32`, conversions, float globals on wasm, `%` refused by `check` (#778) | floats **19 rows** | – |
 | **9** | the x86 flip | x86 default emission moves to the IR family by family (7.4); `src/lower/leaf_ir.al`'s predicate and lowering are deleted, its allocator stays | the ACCEPTS rows whose refusal was x86-lowering-only (the refusals move into the builder or sema) | `src/lower.al`'s semantic core, then each twin's legacy emitter as its census reaches zero |
 
 The remaining families — `unresolved var` (61 rows) and the non-generic builtin callees (`movq`,
