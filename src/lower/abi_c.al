@@ -6,7 +6,7 @@
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
 ## and this file is a DESCENDANT of `lower`. Every UNQUALIFIED name it does not import — `streq`,
-## `decl_at`, `decl_get`, `callee_decl_idx`, `emit_expr`, `emit_arg`, `slot_of` — binds `lower.al`'s OWN
+## `decl_get`, `callee_decl_idx`, `emit_expr`, `emit_arg`, `slot_of` — binds `lower.al`'s OWN
 ## declaration through the ancestor chain (Modules §3), not an unrelated module's private duplicate.
 ##
 ## This band names NO module global; `ACDisp` is unique in the tree and used only here, so it travels
@@ -26,7 +26,7 @@ fld_p := ast::fld_p
 param_p := ast::param_p
 (Arg, Decl, Expr, Param) := ast
 (push_str, push_int) := strbuf
-(CSpan, LCtx, arg_expr_at) := lower_ctx
+(CSpan, LCtx, arg_expr_at, decl_at) := lower_ctx
 (decl_is_variadic, type_is_variadic_rest) := lower_attrs
 (enum_decl_of, enum_inst_words, std_struct_is_u8_pair, struct_decl_of, struct_words) := lower_layout
 
