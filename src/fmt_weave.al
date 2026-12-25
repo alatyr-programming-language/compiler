@@ -547,9 +547,14 @@ pub holds_comment := fn(from : usize, to : usize) -> bool {
   false
 }
 
-## Write the code tokens of the source `[at, at + n)`, a path, with nothing between them.
+## Write the path in the source `[at, at + n)`: as written when it stands on one line, blanks around a
+## `::` included, else its tokens with nothing between them.
 pub push_path := fn(in out sb : rt::StrBuf, src : ptr(u8), at : usize, n : usize) {
   end := at + n
+  if not has_newline(src, at, end) {
+    push_src(sb, src, at, n)
+    return
+  }
   mut i := tok_start(src, at, end)
   while i < end {
     e := tok_end(src, i, end)

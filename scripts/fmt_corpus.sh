@@ -1261,8 +1261,8 @@ spaced_value := fn() -> u64 {\
   echo "fmt package fixture=test/package/fn_value_qualified checked=2"
 
   # A line comment ending in `::` must not become the head of the next Var. This variant is
-  # sandbox-only: it keeps the corpus and all three oracles unchanged and accepts a deliberate
-  # fail-loud refusal for the ambiguous source.
+  # sandbox-only: it keeps the corpus and all three oracles unchanged. A refusal is still accepted;
+  # an output must hold the comment on its own line and `x` below it.
   PC="$W/package/fn_value_qualified_comment"
   rm -rf "$PC"
   cp -r "$ROOT/test/package/fn_value_qualified" "$PC"
@@ -1284,8 +1284,8 @@ spaced_value := fn() -> u64 {\
     # refusal. `fmt_step` has already reported the breach; make it fail rather than pass.
     if [ "$FMT_STEP_TIMEDOUT" = 1 ]; then fmt_step_blame ""
     else echo "PACKAGE-COMMENT-REFUSED test/package/fn_value_qualified"; fi
-  elif ! grep -qE '^  x$' "$PCO1" || grep -qF 'separator ::' "$PCO1"; then
-    fmt_step_blame "PACKAGE-COMMENT-PATH test/package/fn_value_qualified (comment altered next Var)"
+  elif ! grep -A1 -xF '  ## a comment ending in a path-looking separator ::' "$PCO1" | grep -qxF '  x'; then
+    fmt_step_blame "PACKAGE-COMMENT-PATH test/package/fn_value_qualified (comment lost, or it altered the next Var)"
   else
     cp "$PCO1" "$PC/src/main.al"
     if ! fmt_step cc "package/comment fmt (pass 2)" "$PC" "$PCO2" "$PCE" "$AL" fmt src/main.al; then
@@ -1353,8 +1353,9 @@ spaced_value := fn() -> u64 {\
       fi
     fi
   fi
-  # The lexer accepts multiline separators, but the current formatter/lowering boundary cannot
-  # safely render their reflowed form. It must refuse rather than silently change runtime behavior.
+  # A path written over several lines is the same path: `fmt` writes it on one line, a second `fmt`
+  # changes nothing, and the result builds and exits 42. The source itself is not run: the compiler
+  # builds a program that crashes from it (#2407).
   PML="$W/package/fn_value_qualified_multiline"
   rm -rf "$PML"
   cp -r "$ROOT/test/package/fn_value_qualified" "$PML"
@@ -1364,12 +1365,27 @@ spaced_value := fn() -> u64 {\
   encode, 40)' "$PML/src/main.al"
   PMLO="$W/o/fn_value_qualified.package.multiline.out"
   PMLE="$W/o/fn_value_qualified.package.multiline.err"
-  if ! fmt_step cc "package/multiline fmt" "$PML" "$PMLO" "$PMLE" "$AL" fmt src/main.al; then
-    # As above: a refusal is the accepted outcome here, so an unobserved child would pass. It must not.
-    if [ "$FMT_STEP_TIMEDOUT" = 1 ]; then fmt_step_blame ""
-    else echo "PACKAGE-MULTILINE-REFUSED test/package/fn_value_qualified"; fi
+  PMLO2="$W/o/fn_value_qualified.package.multiline.f2.out"
+  if ! fmt_step cc "package/multiline fmt (pass 1)" "$PML" "$PMLO" "$PMLE" "$AL" fmt src/main.al; then
+    fmt_step_blame "PACKAGE-MULTILINE-FMT-REFUSE test/package/fn_value_qualified"
+  elif ! grep -qxF '  indirect := apply(hex::encode, 40)' "$PMLO"; then
+    fmt_step_blame "PACKAGE-MULTILINE-PATH test/package/fn_value_qualified (path not on one line)"
   else
-    fmt_step_blame "PACKAGE-MULTILINE-SILENT test/package/fn_value_qualified (multiline path was rewritten)"
+    cp "$PMLO" "$PML/src/main.al"
+    if ! fmt_step cc "package/multiline fmt (pass 2)" "$PML" "$PMLO2" "$PMLE" "$AL" fmt src/main.al; then
+      fmt_step_blame "PACKAGE-MULTILINE-NONIDEMPOTENT test/package/fn_value_qualified (second fmt refused output)"
+    elif ! diff -q "$PMLO" "$PMLO2" >/dev/null 2>&1; then
+      fmt_step_blame "PACKAGE-MULTILINE-NONIDEMPOTENT test/package/fn_value_qualified"
+    elif ! fmt_step cc "package/multiline build (formatted)" "$PML" "$PMLO2" "$PMLE" "$AL" build package.al; then
+      fmt_step_blame "PACKAGE-MULTILINE-COMPILEFAIL test/package/fn_value_qualified (formatted)"
+    else
+      fmt_step run "package/multiline run" "$PML" "$PMLO2" /dev/null "$PML/target/debug/fn-value-qualified"; pmulti_rc=$FMT_RC
+      if [ "$pmulti_rc" != 42 ]; then
+        fmt_step_blame "PACKAGE-MULTILINE-BEHAVIOUR test/package/fn_value_qualified (exit $pmulti_rc want 42)"
+      else
+        echo "PACKAGE-MULTILINE-OK test/package/fn_value_qualified"
+      fi
+    fi
   fi
 
   echo "fmt package fixture=test/package/fn_value_qualified checked=5 ceiling-breaches=$FMT_STEP_REOBS recovered=$FMT_STEP_RECOVERED timed-out=$FMT_STEP_PERSISTED"
