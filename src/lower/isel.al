@@ -689,8 +689,8 @@ sx_store := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> boo
     KI8 | KBool => { mn = "  movb %cl, " }
     KI16 => { mn = "  movw %cx, " }
     KI32 => { mn = "  movl %ecx, " }
-    KI64 | KPtr => { mn = "  movq %rcx, " }
-    KF32 | KF64 | KNone => { return false }
+    KI64 | KPtr | KF64 => { mn = "  movq %rcx, " }
+    KF32 | KNone => { return false }
   }
   sx_put(sb, mn)
   sx_int(sb, off)
@@ -738,9 +738,10 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
     KI8 => { match sg { SgS => { mn = "  movsbq " }; SgU => { mn = "  movzbq " }; SgNone => { return false } } }
     KI16 => { match sg { SgS => { mn = "  movswq " }; SgU => { mn = "  movzwq " }; SgNone => { return false } } }
     KI32 => { match sg { SgS => { mn = "  movslq " }; SgU => { mn = "  movl "; dst = "%eax" }; SgNone => { return false } } }
-    KI64 | KPtr => { mn = "  movq " }
+    KI64 | KPtr | KF64 => { mn = "  movq " }
     KBool => { mn = "  movzbq " }
-    KF32 | KF64 | KNone => { return false }
+    ## The builder never loads one: legacy memory holds an `f32` as an `f64`.
+    KF32 | KNone => { return false }
   }
   sx_put(sb, mn)
   sx_int(sb, off)

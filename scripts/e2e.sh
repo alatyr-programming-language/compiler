@@ -1116,7 +1116,7 @@ EOF
   ## or a struct laid out one word per field (IR-37: narrow fields too, `word`, and a narrow field written
   ## through the pointer, `fieldw`), is built. The parent refused it as a bare `expr Deref`. Every other
   ## cause names its own refusal: a byte-layout or `@packed` struct (`tier`, `packed`), an enum the
-  ## builder does not lay out (a floating-point component), a scalar narrower than a word. IR-38 (#1786): a pointer
+  ## builder does not lay out (an array component), a scalar narrower than a word. IR-38 (#1786): a pointer
   ## with no spelled type (a payload binding) takes the pointee sema recorded for the `deref` node, so
   ## `recorded` is built. IR-39 (#1786): a struct with an enum field of scalar components (`nested`) is
   ## built; a sub-word scalar inside a nested struct (`nestn`), an enum field whose payload is an
@@ -1125,7 +1125,7 @@ EOF
   local dw="$T/ir_deref_why.al"
   cat > "$dw" <<'EOF'
 P := struct { a : u64, b : [u8; 2] }
-U := enum { A(f64), B }
+U := enum { A([u16; 3]), B }
 Q := enum { A, B(u64) }
 tier := fn(p : ptr(P)) -> u64 {
   v : P = deref(p)
@@ -10999,6 +10999,13 @@ run_x86 ir_float_call 42
 check_ir_took ir_float_call mix nine wide half same32 power less main
 run_x86 ir_float_cross 42
 check_ir_took ir_float_cross i_mix i_single i_bits i_stack i_calls
+## `f64` struct fields, payloads, elements and pointees.
+run_x86 unchecked_float_to_int 42
+check_ir_took unchecked_float_to_int elem main
+run_x86 ir_f64_mem 42
+check_ir_took ir_f64_mem mk dot area sum sum3 split through half main
+run_x86 ir_f64_mem_cross 42
+check_ir_took ir_f64_mem_cross i_mk i_dot i_tri i_sum i_half i_bump i_calls
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
 run ir_try 42
 run_a64 ir_try 42
