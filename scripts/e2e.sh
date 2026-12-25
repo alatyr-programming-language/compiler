@@ -1416,10 +1416,12 @@ check_ir_dev_verb() {
   # binds (Modules §4.1, §4.1.1, §5) — its own `twice`, the alias `step := a::step`, the projection
   # `(half, dec) := b`, and `b`'s own `twice` inside `b::useb`. A bare call into the module's own
   # overload set (`pick`) stays refused by that cause. On the parent each of the first three callers
-  # answered `several functions of that name (an overload set)`.
+  # answered `several functions of that name (an overload set)`. `lits` passes literals to such callees,
+  # each typed by the bound callee's parameter (#1774; it was `sema-gap literal`).
   local b1772="$E2E_TEST/package/issue1772_bare_callee_ir/src"
   "$CC" ir --modules "$b1772/main.al" "$b1772/a.al" "$b1772/b.al" > "$rep" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -qx 'fn main::mine Built' "$rep" && grep -qx 'fn main::imported Built' "$rep" \
+     && grep -qx 'fn main::lits Built' "$rep" \
      && grep -qx 'fn b::useb Built' "$rep" && grep -q '^fn main::over NotYet(call: several functions of that name' "$rep" \
      && grep -q 'verify_failed=0$' "$rep"; then
     echo "ok   ir --modules #1772 bare callee: own, aliased and projected names built, an own overload set refused"
@@ -10633,6 +10635,9 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
 check_ir_took ir37_ptr_byte_tier whole wk
+## #1862: a pointer-to-pointer `bitcast` is the operand's word. The value rides the fixture's `## expect:`
+## on all four backends; this row asserts the functions are the IR's on x86_64.
+check_ir_took ir_bitcast_ptr_ptr as_byte as_word as_rec same main
 ## A value `if` with a divergent (`panic`) branch, as a match arm's body, closes its region in the shared
 ## IR. The value rides the fixture's `## expect:`; this row asserts the functions are the IR's on x86_64
 ## (the parent failed the build: `IR verify V7` in `arm` and `tally`).
