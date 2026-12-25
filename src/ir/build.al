@@ -3350,6 +3350,8 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       match gpo { Some(gp) => { return Option(IbSt).Some(ib_agat_el(gp)) }; None => {} }
       fco : Option(IbFcAt) = ib_fcells(bp, a, gb)
       match fco { Some(fc) => { return Option(IbSt).Some(ib_fcat_el(fc)) }; None => {} }
+      tso : Option(IbTupSel) = ib_tup_sel(bp, a, gb, gix)
+      match tso { Some(sel) => { tc : IbTupC = sel.c; return ib_agg_named(bp, a, tc.s, tc.n) }; None => {} }
     }
     ## #2289: an `if`'s branches have one type; the first branch that names it answers.
     Expr::If(ic, it, ix) => {
@@ -4153,8 +4155,179 @@ ib_tuple_uniform := fn(src : ptr(u8), ts : usize) -> Option(IbTupU) {
   Option(IbTupU).Some(IbTupU(n = n, s = e0.s, sn = e0.n))
 }
 IbTupU := struct { n : usize, s : usize, sn : usize }
+## ── tuples of different component types (Epic #1992) ──
+##
+## Such a local is a FRAME OBJECT laid out as Types §6.1 says: the components in order, each at its natural
+## alignment, a struct or enum component at the size the builder gives it. The layout stays inside the
+## function: a tuple crosses no call and has no address taken here, so no legacy reader meets it. It is
+## bound as an aggregate whose declaration index is `IB_TUP_DI`, which no declaration has, so every site
+## that asks for its struct or enum answers "none" and refuses.
+IB_TUP_DI : usize = 4611686018427387904
+ib_bind_tup := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fr : FrameId, ts : usize) {
+  ib_bind_push(bp, a, s, n, usize(fr), 1, 0, 0, IB_TUP_DI, ts, 1)
+}
+## A tuple's component count and byte size.
+IbTupL := struct { n : usize, size : usize }
+## Component `k` of a tuple: its byte offset, its written type and, for a scalar one (`sc`), the kernel type.
+IbTupC := struct { off : usize, s : usize, n : usize, size : usize, sc : bool, ty : Kty, sg : Sgn }
+ib_tup_ks := fn(c : IbTupC) -> IbKS { IbKS(ty = c.ty, sg = c.sg) }
+## The type spelled `[s, s+n)` as a component placed at the first fitting offset from `from`; `None` for a
+## type the builder does not lay out (a float, an array, a `str`, a nested tuple).
+ib_tup_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, from : usize, s : usize, n : usize) -> Option(IbTupC) {
+  ko : Option(IbKS) = ib_field_ks(ib_b_decls(bp), ib_b_src(bp), s, n)
+  match ko {
+    Some(k) => {
+      w := usize(kty_bytes(k.ty))
+      return Option(IbTupC).Some(IbTupC(off = (from + w - 1) / w * w, s = s, n = n, size = w, sc = true, ty = k.ty, sg = k.sg))
+    }
+    None => {}
+  }
+  so : Option(IbSt) = ib_agg_named(bp, a, s, n)
+  match so {
+    Some(st) => {
+      if st.align > 8 { return Option(IbTupC).None }
+      return Option(IbTupC).Some(IbTupC(off = (from + 7) / 8 * 8, s = s, n = n, size = st.size, sc = false, ty = Kty.KNone, sg = Sgn.SgNone))
+    }
+    None => {}
+  }
+  Option(IbTupC).None
+}
+## Component `k` of the tuple type at `ts`.
+ib_tup_comp := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, k : usize) -> Option(IbTupC) {
+  mut off : usize = 0
+  mut i : usize = 0
+  loop {
+    c := lower_layout::typearg_at(ib_b_src(bp), ts, 0, i)
+    if c.n == 0 { break }
+    co : Option(IbTupC) = ib_tup_place(bp, a, off, c.s, c.n)
+    match co {
+      Some(cc) => { if i == k { return co }; off = cc.off + cc.size }
+      None => { break }
+    }
+    i = i + 1
+  }
+  Option(IbTupC).None
+}
+## The layout of the tuple type at `ts`, when the builder lays out every component.
+ib_tup_layout := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize) -> Option(IbTupL) {
+  mut n : usize = 0
+  loop {
+    c := lower_layout::typearg_at(ib_b_src(bp), ts, 0, n)
+    if c.n == 0 { break }
+    n = n + 1
+  }
+  if n < 2 { return Option(IbTupL).None }
+  lo : Option(IbTupC) = ib_tup_comp(bp, a, ts, n - 1)
+  match lo {
+    Some(l) => { Option(IbTupL).Some(IbTupL(n = n, size = (l.off + l.size + 7) / 8 * 8)) }
+    None => { Option(IbTupL).None }
+  }
+}
+## A tuple local: its object and where its type is written.
+IbTupAt := struct { fr : FrameId, ts : usize }
+ib_tup_local := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbTupAt) {
+  match deref(b) {
+    Expr::Var(s, n) => {
+      if ib_names_global(bp, s, n) { return Option(IbTupAt).None }
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdAgg(fr, sd, ts, tn) => { if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts)) } }
+        BdVal | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr | BdNone => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  Option(IbTupAt).None
+}
+## Component `ix` (always a literal) of the tuple local `b`, and that local's object.
+IbTupSel := struct { fr : FrameId, c : IbTupC }
+ib_tup_sel := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : ptr(Expr)) -> Option(IbTupSel) {
+  to : Option(IbTupAt) = ib_tup_local(bp, b)
+  match to {
+    Some(t) => {
+      mut k : usize = 0
+      match deref(ix) {
+        Expr::Num(v, s, n) => { if v < 0 { return Option(IbTupSel).None }; k = usize(v) }
+        Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+          | Expr::Loop => { return Option(IbTupSel).None }
+      }
+      co : Option(IbTupC) = ib_tup_comp(bp, a, t.ts, k)
+      match co { Some(c) => { return Option(IbTupSel).Some(IbTupSel(fr = t.fr, c = c)) }; None => {} }
+    }
+    None => {}
+  }
+  Option(IbTupSel).None
+}
+## The value `e` stored as component `c` of the tuple in object `fr`.
+ib_tup_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, c : IbTupC, e : ptr(Expr)) -> bool {
+  if c.sc {
+    vo : Option(VRegId) = ib_value_ctx(bp, a, e, ib_tup_ks(c))
+    match vo { Some(v) => { ib_store_at(bp, a, o_frame(fr), IbFld(off = ByteOff(c.off), ty = c.ty, sg = c.sg, be = false), v); return true }; None => { return false } }
+  }
+  so : Option(IbSt) = ib_agg_named(bp, a, c.s, c.n)
+  match so { Some(st) => { return ib_agg_into(bp, a, e, st, fr, c.off) }; None => {} }
+  ib_refuse_expr(bp, e, NyWhy.NwOutside)
+  false
+}
+## The tuple literal `(e0, e1, …)` built into a fresh object, zeroed first so no padding byte is undefined.
+ib_tup_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), ts : usize, l : IbTupL) -> Option(FrameId) {
+  match deref(v) {
+    Expr::ArrayLit(nel, eh) => {
+      if nel != l.n { ib_refuse_expr(bp, v, NyWhy.NwOutside); return Option(FrameId).None }
+      fr := new_frame(ib_b_f(bp), a, l.size, 8)
+      ib_zero_obj(bp, a, fr, l.size)
+      mut g : Option(ptr(mut Arg)) = eh
+      mut i : usize = 0
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            co : Option(IbTupC) = ib_tup_comp(bp, a, ts, i)
+            match co {
+              Some(c) => { if not ib_tup_store(bp, a, fr, c, ga.e) { return Option(FrameId).None } }
+              None => { ib_refuse_expr(bp, v, NyWhy.NwOutside); return Option(FrameId).None }
+            }
+            i = i + 1
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+      return Option(FrameId).Some(fr)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  ib_refuse_expr(bp, v, NyWhy.NwOutside)
+  Option(FrameId).None
+}
+## `t.N = v` of a scalar component of a tuple local; answers whether it is one. A struct or enum component
+## is not written here (#2417).
+ib_bs_tup_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : ptr(Expr), v : ptr(Expr)) -> bool {
+  so : Option(IbTupSel) = ib_tup_sel(bp, a, b, ix)
+  match so {
+    Some(sel) => {
+      c : IbTupC = sel.c
+      if c.sc { ok := ib_tup_store(bp, a, sel.fr, c, v); return true }
+    }
+    None => {}
+  }
+  false
+}
+## The place of a struct or enum component of type `st`, `off` bytes into the tuple in object `fr`.
+ib_tup_agg_place := fn(fr : FrameId, off : usize, st : IbSt) -> IbPlace {
+  IbPlace(bk = OpndK.OkFrame, bv = i64(usize(fr)), di = st.di, s = st.s, n = st.n, off = off)
+}
 ## `t : (T, T, …) = (e0, e1, …)` — a local of a tuple type whose components have one type, bound as the
-## array local it lies in storage as; `t.N` is that array's element `N`.
+## array local it lies in storage as; `t.N` is that array's element `N`. A tuple of
+## different component types is `ib_tup_layout`'s object.
 ib_bs_tuple_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, ts : usize, v : ptr(Expr)) {
   uo : Option(IbTupU) = ib_tuple_uniform(ib_b_src(bp), ts)
   match uo {
@@ -4181,6 +4354,17 @@ ib_bs_tuple_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt
             None => {}
           }
         }
+      }
+    }
+    None => {}
+  }
+  lo : Option(IbTupL) = ib_tup_layout(bp, a, ts)
+  match lo {
+    Some(l) => {
+      if lower_layout::ex_is_array_lit(v) {
+        fro : Option(FrameId) = ib_tup_lit(bp, a, v, ts, l)
+        match fro { Some(fr) => { ib_bind_tup(bp, a, ns, nl, fr, ts) }; None => {} }
+        return
       }
     }
     None => {}
@@ -7469,6 +7653,18 @@ ib_bx_index := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
   match vwo { Some(vw) => { return ib_bx_view_index(bp, a, e, vw, ix) }; None => {} }
   bao : Option(ptr(Expr)) = ib_bytes_arg(bp, b)
   match bao { Some(bx) => { return ib_bx_bytes_index(bp, a, e, bx, ix) }; None => {} }
+  tso : Option(IbTupSel) = ib_tup_sel(bp, a, b, ix)
+  match tso {
+    Some(sel) => {
+      c : IbTupC = sel.c
+      if not c.sc { return ib_no(bp, e, NyWhy.NwOutside) }
+      tk := ib_ty(bp, e)?
+      if not ib_ks_eq(tk, ib_tup_ks(c)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+      tv := ib_load_at(bp, a, o_frame(sel.fr), IbFld(off = ByteOff(c.off), ty = c.ty, sg = c.sg, be = false))
+      return Option(VRegId).Some(tv)
+    }
+    None => {}
+  }
   ib_bx_index_global(bp, a, e, b, ix)
 }
 ## The argument `x` of `bytes(x)` when `b` is the built-in `bytes` (the predicate every name-keyed site
@@ -8416,6 +8612,7 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
   }
   if ib_bs_agarr_index_assign(bp, a, b, ix, v) { return }
   if ib_bs_fcell_assign(bp, a, b, ix, v) { return }
+  if ib_bs_tup_assign(bp, a, b, ix, v) { return }
   if ib_bs_index_global(bp, a, h, b, ix, v) { return }
   ib_refuse_stmt(bp, h, NyWhy.NwOutside)
 }
@@ -8666,6 +8863,16 @@ ib_agarr_index_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr
     Some(gp) => {
       x : IbIx = ib_index_below(bp, a, gp.n, gix)
       return ib_agarr_elem(bp, a, e, gp, x)
+    }
+    None => {}
+  }
+  ## A struct or enum component of a tuple local.
+  tso : Option(IbTupSel) = ib_tup_sel(bp, a, gb, gix)
+  match tso {
+    Some(sel) => {
+      tc : IbTupC = sel.c
+      sto : Option(IbSt) = ib_agg_named(bp, a, tc.s, tc.n)
+      match sto { Some(st) => { return Option(IbPlace).Some(ib_tup_agg_place(sel.fr, tc.off, st)) }; None => {} }
     }
     None => {}
   }

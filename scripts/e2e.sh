@@ -11020,6 +11020,9 @@ run_rv64 ir_array_field 42
 ## built as array locals. The legacy emitter gives the same answers, so the selection is what is checked.
 run ir_tuple_uniform_local 42
 check_ir_took ir_tuple_uniform_local words narrow pairs main
+## Epic #1992: a local of a tuple type whose components have different types.
+run ir_tuple_mixed_local 42
+check_ir_took ir_tuple_mixed_local narrow nested tagged main
 run ir_literal_i64_local 42
 check_ir_took ir_literal_i64_local arr tup wr main
 ## IR slice 3d: an aggregate argument crosses a call as the ADDRESS of a caller-owned copy, the convention

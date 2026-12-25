@@ -270,7 +270,9 @@ Stacked on `c67cfa8`.
   is recorded as `i64` (`[1, 2, 3]`, Types §9.1) is an array of that type, which no text spells: its
   binding's element span is empty. A **tuple whose components have one type** (Types §6.1) lies in storage
   exactly as an array of that many elements, so `t : (T, T) = (a, b)` is bound as one and `t.N` is its
-  element `N`; a tuple of different component types is refused.
+  element `N`; a tuple of different component types is a frame object of its own (`ib_tup_layout`), each
+  component at its Types §6.1 offset. Both are built from a literal; copying a tuple, and writing a struct
+  or enum component of a mixed one, is refused (#2417).
 - **Outside**: global arrays beyond §7.1, slices and `str` as two-word aggregates (next PR), arrays of
   structs, nested arrays, `size(xs)`/`align(xs)` of an array.
 
