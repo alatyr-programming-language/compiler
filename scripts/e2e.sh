@@ -11198,6 +11198,10 @@ check_ir_took ir_inst_enum_app first_or__u8 first_or__i32 first_or__i64 pass__u6
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
+## #1992: the members of a NON-generic overload set are defined from the shared IR under the label the
+## legacy callers name (`emit_overload_def_suffix`); a call to one stays legacy (`ECallOverload`).
+run_x86 ir_overload_def 42
+check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool big__u64 big__u32
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
