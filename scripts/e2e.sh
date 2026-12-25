@@ -11539,6 +11539,8 @@ check_ir_took issue1665_array_param_copy_inferred rd own main
 ## #1995: `ptr(place)` of an element and a field.
 check_ir_took issue1995_ptr_elem_field elem byte_ parm inout glob shadow gfld arrf sel main
 check_ir_took issue1995_ptr_elem_oob rd main
+## #1660: a module global array as an array argument, copied for an `in` parameter.
+check_ir_took issue1660_array_global_arg own put sh main
 ## #2191: a call to an `@abi(syscall)` declaration, built from the shared IR on x86_64. wasm has no
 ## system calls and refuses the program (its row is in scripts/known-deviations.tsv).
 run ir_syscall_call 42

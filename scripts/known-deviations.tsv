@@ -169,7 +169,6 @@ aarch64	test/generic_fn_value.al	run/133	#1189
 aarch64	test/generic_ptr_struct_deref.al	run/133	#1188
 aarch64	test/generic_struct_field.al	run/133	#1187
 aarch64	test/global_annotated_struct.al	run/133	#1190
-aarch64	test/global_array_by_ref_arg.al	run/133	#1189
 aarch64	test/global_enum_array_disc_repr.al	run/133	#577
 aarch64	test/global_enum_array_rw.al	run/133	#577
 aarch64	test/global_enum_field_write.al	run/133	#1191
@@ -838,7 +837,6 @@ riscv64	test/generic_fn_value.al	run/133	#1189
 riscv64	test/generic_ptr_struct_deref.al	run/133	#1188
 riscv64	test/generic_struct_field.al	run/133	#1187
 riscv64	test/global_annotated_struct.al	run/133	#1190
-riscv64	test/global_array_by_ref_arg.al	run/133	#1189
 riscv64	test/global_enum_array_disc_repr.al	run/133	#577
 riscv64	test/global_enum_array_rw.al	run/133	#577
 riscv64	test/global_enum_field_write.al	run/133	#1191
@@ -1511,7 +1509,6 @@ wasm	test/generic_struct_return.al	run/134	#1191
 wasm	test/global_agg_arr_elem_matrix.al	run/134	#1187
 wasm	test/global_agg_struct_whole_assign.al	run/134	#1204
 wasm	test/global_annotated_struct.al	run/134	#1190
-wasm	test/global_array_by_ref_arg.al	run/134	#1204
 wasm	test/global_enum_array_disc_repr.al	run/134	#1190
 wasm	test/global_enum_array_rw.al	run/134	#1190
 wasm	test/global_enum_field_write.al	run/134	#1187

@@ -8503,6 +8503,10 @@ ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : I
     Expr::Var | Expr::Field => {
       apo : Option(IbArrAt) = ib_arr_place(bp, a, v)
       match apo { Some(ap) => { if ib_arr_same(ib_arr_layout(ap), r) { return apo } }; None => {} }
+      if ib_reads_global(bp, v) {
+        go : Option(IbArrAt) = ib_arr_global(bp, a, v, r)
+        match go { Some(gp) => { return go }; None => {} }
+      }
     }
     Expr::Deref(pe) => { return ib_arr_deref(bp, a, v, pe, r) }
     Expr::If(ic, it, ix) => { return ib_arr_if(bp, a, ic, it, ix, r) }
@@ -8526,6 +8530,25 @@ ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : I
       | Expr::Bitcast | Expr::Loop => {}
   }
   ib_refuse_expr(bp, v, NyWhy.NwOutside)
+  Option(IbArrAt).None
+}
+## Module global `v` as a value of array layout `r` (#1660): its static storage (Memory §2.3), one word per
+## element, when it has exactly `r`'s elements. `None` emits nothing.
+ib_arr_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : IbArr) -> Option(IbArrAt) {
+  gd : Option(u64) = ib_global_cells_decl(bp, v)
+  match gd {
+    Some(x) => {
+      di := usize(x)
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+      if not ib_global_addressable(bp, a, di) or usize(lower_layout::global_word_array_cells(d)) != r.n { return Option(IbArrAt).None }
+      if r.stride != 8 or not ib_ks_word(IbKS(ty = r.ty, sg = r.sg)) { return Option(IbArrAt).None }
+      eko : Option(IbKS) = ib_global_cell_ks(bp, d)
+      match eko { Some(ek) => { if not kty_eq(ek.ty, r.ty) { return Option(IbArrAt).None } }; None => {} }
+      ga := ib_global_addr(bp, a, di, d)
+      return Option(IbArrAt).Some(ib_arr_at_base(o_vreg(ga), ByteOff(0), r))
+    }
+    None => {}
+  }
   Option(IbArrAt).None
 }
 ## `deref(pe)` of a pointer to an array of layout `r` (Memory §4.3): the pointee, element `i` at `i * stride`

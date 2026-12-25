@@ -320,8 +320,17 @@
 # self-build list 97, and the census counts one more; gate run 51801962644 read src=98.
 # The review of this stack added the functions `total`, `last` and `octets` of test/ir_abi_c_view.al, which
 # take narrow views, and `kept` of test/ir_const_word.al, legacy on purpose: corpus 1851 -> 1855.
+#
+# #1995 (epic #1992), for its stack of five (#1706, #1819, #1660 and the comment scan of #1565): the IR
+# builder builds `ptr(G)` of a module global, `ptr()` of an element, a field and an array parameter, and a
+# fixed array read through a pointer, chosen by an arm or held by a module global. Measured on omen with
+# this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on
+# #2454: lib 862 -> 861, corpus 1855 -> 1830; src, pilots and refused do not move. The walk read 1829 with
+# test/uint256.al timed out on the loaded machine; run alone it has one legacy function. Four of the 1830 are
+# functions of test/issue1706_ptr_computed_constant.al and test/issue1995_ptr_bool_elem.al, whose `ptr()` the
+# builder does not build. No other corpus function moved to the legacy emitter.
 src=98
-lib=862
-corpus=1855
+lib=861
+corpus=1830
 pilots=93
 refused=320
