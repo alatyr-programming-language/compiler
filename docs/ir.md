@@ -403,6 +403,12 @@ zeros above and computes with the `ss` / `sd` instructions; the three twin selec
 with a float op, which stays on their legacy path. A float in a signature or in memory is refused until
 its own step.
 
+`itof` rounds an integer once, ties to even, at the float's own format: a `u64` above 2^63 is halved with its
+low bit kept before the signed hardware conversion and doubled after it. `ftoi` rounds toward zero and traps
+on NaN and out of range in checked code (Concurrency §7.7); inside `unchecked` the hardware answers. A
+`bitcast` between a float and an integer of its width is `bits`. `f32(x)` of an `f64` is refused: the
+specification answers an out-of-range one two ways (spec#287).
+
 A call the builder does not build is refused with the cause that stopped it, one `call: …` label per
 cause (#1733), so the census ranks them: the callee is generic, an overload set, a built-in, a value
 rather than a declaration, a qualified or method form left unresolved, a type's name, a `defer` marker

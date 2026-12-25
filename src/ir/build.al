@@ -352,6 +352,12 @@ ib_name_ks := fn(src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
   t : VTy = sema::sema_vty_scalar(src, s, n)
   ib_decl_vty_ks(t)
 }
+## The kernel type a conversion `T(v)` or `bitcast(T, v)` names by `[s, s+n)`, a float included: a
+## conversion's result is a value, not a place (`ib_decl_vty_ks`).
+ib_conv_ks := fn(src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
+  t : VTy = sema::sema_vty_scalar(src, s, n)
+  ib_vty_ks(t)
+}
 ## The kernel type of a declared type in a signature (slice 5a): a scalar name, or a brand / required
 ## type over one (`Id := brand(u64)`, `NonZero := @require(p) u64`), or a type alias to either
 ## (`CheckErr := usize`), which has its underlying type's exact representation (Types §4.4, §8.1;
@@ -1584,6 +1590,42 @@ ib_bx_farith := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : A
   i2 := e_bin(ib_b_f(bp), a, o, Mode.MdNone, Sgn.SgNone, k.ty, d, ol, orr)
   Option(VRegId).Some(d)
 }
+## `f32(x)` / `f64(x)` (Types §4.2, the widening and numeric classes): an integer of any width rounds once
+## to the nearest value of `to`, an `f32` widens exactly. An `f64` into `f32` is refused: Types §4.2's
+## narrowing traps out of range, Concurrency §7.4's overflow answers an infinity, and the specification
+## does not say which one the conversion is.
+ib_bx_to_float := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), to : IbKS, x : ptr(Expr)) -> Option(VRegId) {
+  lk : VTy = sty_get_cur(x)
+  if vty_is_lit(lk) { return ib_float_int(bp, a, x, to) }
+  xv := ib_bx(bp, a, x)?
+  from : IbKS = ib_vreg_ks(ib_b_f(bp), xv)
+  if kty_eq(from.ty, to.ty) { return Option(VRegId).Some(xv) }
+  if kty_eq(from.ty, Kty.KF32) { return ib_coerce(bp, a, xv, to, e) }
+  if not kty_is_int(from.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
+  d := ib_fresh(bp, a, to)
+  i := e_width(ib_b_f(bp), a, Op.OpIToF, from.sg, to.ty, from.ty, d, xv)
+  Option(VRegId).Some(d)
+}
+## The float `x` converted to the integer type `to` (Concurrency §7.7): toward zero, a NaN or a value out
+## of range trapping in checked code and hardware-defined under `unchecked`. `ftoi` answers 64 bits; a
+## narrower type takes the signed answer, which holds all of its values, and then the checked narrowing.
+ib_float_to_int := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), x : VRegId, to : IbKS) -> Option(VRegId) {
+  from : IbKS = ib_vreg_ks(ib_b_f(bp), x)
+  sp := ib_span_of(bp, e)
+  mut k : IbKS = ib_ks_i64(Sgn.SgS)
+  if kty_bytes(to.ty) == 8 { k = to }
+  d := ib_fresh(bp, a, k)
+  mut it := st_mk(Op.OpFToI, k.ty, k.sg, Mode.MdChk)
+  if ib_b_unch(bp) { it.md = Mode.MdHw } else { it.tk = TrapKind.TkNarrow }
+  it.from = from.ty
+  set_dst(it, d)
+  ox := o_vreg(x)
+  set_a(it, ox)
+  set_span(it, sp)
+  i := emit(ib_b_f(bp), a, it)
+  nw := ib_narrow_to(bp, a, d, to, TrapKind.TkNarrow, sp)
+  Option(VRegId).Some(nw)
+}
 ## A comparison of floats: `fcmp` at the operands' one format, unordered with a NaN (Concurrency §7.5).
 ib_bx_fcmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cc : Cc, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
   mut at := r
@@ -1675,7 +1717,7 @@ ib_bx_value_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b
 ## outside an `unchecked` grant, and a target the builder gives no kernel type stay refused, located at
 ## the `bitcast`.
 ib_bx_bitcast := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), ts : usize, tl : usize) -> Option(VRegId) {
-  to : Option(IbKS) = ib_name_ks(ib_b_src(bp), ts, tl)
+  to : Option(IbKS) = ib_conv_ks(ib_b_src(bp), ts, tl)
   match to { Some(tk) => {}; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
   xv := ib_bx(bp, a, inner)?
   k := ib_ty(bp, e)?
@@ -1703,6 +1745,13 @@ ib_bx_bitcast := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inne
   ## ptr-to-ptr: `bitcast(ptr(mut T), p)` — same representation, the cast is a type annotation with no
   ## code (ABI §6: all pointers are one register class).
   if kty_is_ptr(from.ty) and kty_is_ptr(k.ty) { return Option(VRegId).Some(xv) }
+  ## A float against an integer of its width: the bits unchanged (Types §4.4), whatever they encode.
+  if kty_is_float(from.ty) and kty_eq(from.ty, k.ty) { return Option(VRegId).Some(xv) }
+  if kty_is_float(from.ty) != kty_is_float(k.ty) and (kty_is_int(from.ty) or kty_is_int(k.ty)) {
+    fd := ib_fresh(bp, a, k)
+    i4 := e_width(ib_b_f(bp), a, Op.OpBits, k.sg, k.ty, from.ty, fd, xv)
+    return Option(VRegId).Some(fd)
+  }
   if not kty_is_int(from.ty) or not kty_is_int(k.ty) { return ib_no(bp, e, NyWhy.NwOutside) }
   rs := ib_ext_to(bp, a, xv, k)
   Option(VRegId).Some(rs)
@@ -1725,7 +1774,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
     cvs : Option(CallOut) = ib_call_brand_convert(bp, a, e, cs, cl, na, ah)
     match cvs { Some(co) => { return co }; None => {} }
   }
-  tk : Option(IbKS) = ib_name_ks(src, cs, cl)
+  tk : Option(IbKS) = ib_conv_ks(src, cs, cl)
   match tk {
     Some(to) => { cv : Option(VRegId) = ib_bx_conv(bp, a, e, to, na, ah); return ib_call_out(cv) }
     None => {}
@@ -1878,8 +1927,10 @@ ib_call_brand_convert := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Exp
 ## An integer is widened, or narrowed by `fit` (`narrow` trap) — `ext` inside `unchecked` (§4). A `bool`
 ## becomes 0 or 1.
 ib_bx_conv := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), to : IbKS, na : usize, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
-  if na != 1 or not kty_is_int(to.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
+  if na != 1 { return ib_no_call(bp, e, Construct.ECallCast) }
   a0 := deref(arg_at(ah, "argument list ended early"))
+  if kty_is_float(to.ty) { return ib_bx_to_float(bp, a, e, to, a0.e) }
+  if not kty_is_int(to.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
   lk : VTy = sty_get_cur(a0.e)
   if vty_is_lit(lk) {
     nv : Option(i64) = ib_num_value(a0.e)
@@ -1898,6 +1949,7 @@ ib_bx_conv := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), to : Ib
     ib_plain(bp, a, Op.OpEnd)
     return Option(VRegId).Some(res)
   }
+  if kty_is_float(from.ty) { return ib_float_to_int(bp, a, e, xv, to) }
   if not kty_is_int(from.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
   w := ib_ext_to(bp, a, xv, ib_ks_i64(from.sg))
   sp := ib_span_of(bp, e)

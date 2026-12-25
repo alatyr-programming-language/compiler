@@ -525,6 +525,66 @@ sx_fcvt := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
   sx_put(sb, sx_fmn(from, "  cvtsd2ss %xmm0, %xmm0\n", "  cvtss2sd %xmm0, %xmm0\n"))
   sx_fst(sb, ip, ir::i_ty(ip))
 }
+## `bits`: the operand's word, canonical at the destination: zeros above an `f32`, the extension of a narrow
+## integer (a narrow one arises only against an `f32`).
+sx_reinterpret := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if ir::kty_eq(ty, ir::Kty.KF32) {
+    if not sx_lda(sb, SxR.XrAx, ip) { return false }
+    sx_put(sb, "  movl %eax, %eax\n")
+    return sx_strax(sb, ip)
+  }
+  if ir::kty_is_narrow(ty) { return sx_ext(sb, x, ip) }
+  sx_move(sb, ip)
+}
+## `itof`: the canonical 64-bit word of the source converted at the destination's format, rounded once.
+## `cvtsi2sd` reads a signed word, so a `u64` at or above 2^63 is halved first with its lowest bit kept
+## sticky, which leaves the rounding what it was, and the result doubled.
+sx_itof := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if not sx_lda(sb, SxR.XrAx, ip) { return false }
+  cv := sx_fmn(ty, "  cvtsi2sdq %rax, %xmm0\n", "  cvtsi2ssq %rax, %xmm0\n")
+  wide := ir::kty_eq(ir::i_from(ip), ir::Kty.KI64) and ir::sgn_eq(ir::i_sg(ip), ir::Sgn.SgU)
+  if wide { sx_put(sb, "  testq %rax, %rax\n  js 1f\n") }
+  sx_put(sb, cv)
+  if wide {
+    sx_put(sb, "  jmp 2f\n1:\n  movq %rax, %rcx\n  shrq $1, %rax\n  andl $1, %ecx\n  orq %rcx, %rax\n")
+    sx_put(sb, cv)
+    sx_put(sb, sx_fmn(ty, "  addsd %xmm0, %xmm0\n2:\n", "  addss %xmm0, %xmm0\n2:\n"))
+  }
+  sx_fst(sb, ip, ty)
+}
+## `ftoi` to a 64-bit integer, toward zero. An `f32` widens first, exactly, so one pair of `f64` bounds
+## serves both formats. The checked form traps on a NaN and outside the range; a `u64` at or above 2^63
+## converts its distance above 2^63.
+sx_ftoi := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+  if not ir::kty_eq(ir::i_ty(ip), ir::Kty.KI64) { return false }
+  from : ir::Kty = ir::i_from(ip)
+  if not sx_fld(sb, "%xmm0", from, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  sx_put(sb, sx_fmn(from, "", "  cvtss2sd %xmm0, %xmm0\n"))
+  signed := ir::sgn_eq(ir::i_sg(ip), ir::Sgn.SgS)
+  if ir::mode_is_chk(ir::i_md(ip)) {
+    mut name := "u64"
+    if signed { name = "i64" }
+    b := lower_layout::f2i_bounds(name)
+    sx_f2i_bound(sb, b.lo)
+    sx_put(sb, "  ucomisd %xmm1, %xmm0\n")
+    ## `ja` is false for an unordered pair, so the first bound refuses a NaN as well.
+    sx_trap_unless(sb, x, "ja", ir::i_tk(ip), ip)
+    sx_f2i_bound(sb, b.hi)
+    sx_put(sb, "  ucomisd %xmm0, %xmm1\n")
+    sx_trap_unless(sb, x, "ja", ir::i_tk(ip), ip)
+  }
+  if signed { sx_put(sb, "  cvttsd2siq %xmm0, %rax\n"); return sx_strax(sb, ip) }
+  sx_f2i_bound(sb, "0x43e0000000000000")
+  sx_put(sb, "  ucomisd %xmm1, %xmm0\n  jae 1f\n  cvttsd2siq %xmm0, %rax\n  jmp 2f\n1:\n")
+  sx_put(sb, "  subsd %xmm1, %xmm0\n  cvttsd2siq %xmm0, %rax\n  btcq $63, %rax\n2:\n")
+  sx_strax(sb, ip)
+}
+## The `f64` with encoding `bits` into %xmm1.
+sx_f2i_bound := fn(in out sb : rt::StrBuf, bits : str) {
+  sx_put(sb, "  movabsq $"); sx_put(sb, bits); sx_put(sb, ", %rcx\n  movq %rcx, %xmm1\n")
+}
 ## `fneg`: the sign bit flipped, whatever the value (a zero or a NaN included).
 sx_fneg := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
   if not sx_lda(sb, SxR.XrAx, ip) { return false }
@@ -1065,6 +1125,8 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     OpFNeg => { sx_fneg(sb, ip) }
     OpFCmp => { sx_fcmp(sb, ip) }
     OpFExt | OpFDemote => { sx_fcvt(sb, ip) }
+    OpIToF => { sx_itof(sb, ip) }
+    OpFToI => { sx_ftoi(sb, x, ip) }
     OpAdd => { sx_arith(sb, x, ip, SxArith.XaAdd) }
     OpSub => { sx_arith(sb, x, ip, SxArith.XaSub) }
     OpMul => { sx_arith(sb, x, ip, SxArith.XaMul) }
@@ -1079,13 +1141,9 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     OpRotr => { sx_rot(sb, ip, SxRot.XrRotr) }
     OpExt => { sx_ext(sb, x, ip) }
     OpFit => { sx_fit(sb, x, ip) }
-    ## `bits` between a pointer and a register-width integer (Memory §4.5, ABI §6: one register class):
-    ## the word is unchanged, so the crossing is the move `Mov` already makes. A float on either side is
-    ## slice 8's and this selector emits no float instruction, so the function falls back.
-    OpBits => {
-      if ir::kty_is_float(ir::i_ty(ip)) or ir::kty_is_float(ir::i_from(ip)) { return false }
-      sx_move(sb, ip)
-    }
+    ## `bits` between a pointer or a float and an integer of its width (Memory §4.5, Types §4.4): the word
+    ## is unchanged but for the bits above a 32-bit value.
+    OpBits => { sx_reinterpret(sb, x, ip) }
     OpCmp => { sx_cmp(sb, x, ip) }
     OpAddrSym => { sx_addr(sb, x, ip) }
     OpLoad => { sx_load(sb, x, ip) }
@@ -1155,8 +1213,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     }
     OpSyscall => { sx_syscall(sb, x, ip) }
     OpFnAddr | OpNot | OpNeg | OpTrunc
-      | OpIToF | OpFToI | OpCallInd
-      | OpCallC | OpSwitch => { false }
+      | OpCallInd | OpCallC | OpSwitch => { false }
   }
 }
 
