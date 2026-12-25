@@ -796,8 +796,10 @@ IR signature onto registers or wasm params:
   it`), so a layout the words do not describe exactly is refused as `fields are not laid out word after
   word` rather than guessed. Still refused, each by its own label: a struct field that is not
   word-stored (`CSigResultChildLayout`: the legacy x86_64 writer packs a byte-tier child into one word
-  while its reader takes a word per field), an enum field that is generic, folded or holds an aggregate
-  (`CSigResultEnumField`), an array of arrays or of non-word elements, and the cases above. On x86_64
+  while its reader takes a word per field), an enum field that is folded or holds an aggregate
+  (`CSigResultEnumField`), an array of arrays or of non-word elements, and the cases above. A `str` field is its two words
+  `{ptr, len}` and a generic enum field of scalar components (`Option(usize)`) its tag and payload words
+  (#2001); both were measured on x86_64 only, so the twins keep such a function legacy. On x86_64
   the register set is the legacy one, `rax, rdx, rcx, r8, r9, r10, r11`: `sx_agg_ret` / `sx_agg_res`
   move one to seven words of a struct result, and from eight words on take the sret convention below,
   where legacy x86_64 returns through the hidden `%rdi` pointer while aarch64 and riscv64 still return
@@ -854,7 +856,10 @@ with such a struct is marked `ir::fn_agg_field`, and the three twin selectors le
 narrow scalar in such a struct is written by the IR at its own width into a zeroed word, which a legacy
 whole-word reader takes as canonical only when it is unsigned or a `bool`. So a crossing parameter
 refuses a signed one (`CSigParamNestedNarrow`), and any narrow scalar deeper than the top level is
-refused everywhere.
+refused everywhere. A struct of scalars alone, each in a word of its own and some narrower than it
+(`struct { bytes : u64, signed : bool }`, #2002), crosses under the same rule
+(`ib_struct_param_why`); by value, a signed narrow field is admitted too, because the caller passes a copy
+whose words it has made canonical (`ib_ret_canon`).
 
 Two more rules hold at every crossing. A scalar payload component is written as the whole word of its
 slot, sign-extended when the component is a narrow signed integer (`ib_store_comp`, #1726). The bytes
@@ -867,7 +872,7 @@ A call the builder does not build is refused with the cause that stopped it, one
 cause (#1733), so the census ranks them: the callee is generic, an overload set, a built-in, a value
 rather than a declaration, a qualified or method form left unresolved, a type's name, a `defer` marker
 (the parser's `__defer…` calls, a statement rather than a callee), or nothing; the
-argument count differs or exceeds eight; the callee is an extern; the result is neither a kernel scalar
+argument count differs or exceeds thirty-two (#2394); the callee is an extern; the result is neither a kernel scalar
 nor a register-returned aggregate, or is an aggregate of a type the builder does not lay out; an argument
 is not a place an `out` / `in out` parameter (scalar or array-shaped) needs, or goes to a parameter whose
 type or mode the convention does not pass (an `in` array and a `...T` rest are refused here); or the
@@ -927,6 +932,24 @@ struct child only when it is word-granular, so that its word and byte layouts co
 still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`, `ib_bx_addr_of`),
 except two whole copies of a BYTE-tier one: `deref(p)` read whole (#1998) and an immutable parameter, received
 as the address of the caller's §6.1 image and copied into a local (`ib_byte_param`, #2000).
+
+A store through a pointer expression takes its pointee from the declaration that spells it, else from the
+type sema recorded for the expression (`sema::sema_ptr_pointee`, #2391): `deref(f(x)) = v`, and a store
+through the pointer a `match` payload or an inferred local holds. The pointer is evaluated once, before the
+value (OP-13). A field or an aggregate field in the word prefix of a struct that is not laid out whole is
+stored in its own words (`ib_bs_deref_prefix_store`, `ib_prefix_agg`).
+A record that names a generic declaration names it by position in the list sema checked, which the driver
+edits afterwards; the builder reads it in the copy the driver kept (`sema::set_checked_decls`).
+
+`<`, `<=`, `>` and `>=` over two `str` views (#2392, Stdlib appendix §2.6) are a loop to the first byte that
+differs, then one unsigned comparison: of those two bytes, or of the lengths when one view is a prefix of
+the other (`ib_bx_str_order`). A view of another element type is refused.
+
+A `mut` module array of `bool` is read and written like one of words (#2393): each element is a word that
+holds 0 or 1. So is a `mut` module array of `Option(ptr(T))` whose elements all start as `Option.None`
+(`lower_layout::global_folded_array_cells`), and a word or folded array field in the word prefix of a struct
+behind a pointer (`ib_prefix_arr`, `ib_fcells`). x86_64 alone: the twins do not lay these elements out so,
+and a function that touches one is marked `ir::fn_agg_field`.
 
 A **qualified callee** (`m::f(…)`) that the front half did not rewrite to a declaration's name span is
 taken from the resolver x86's own call emission uses, `lower::resolve_callee_idx`, which is what
