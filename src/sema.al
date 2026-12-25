@@ -3739,12 +3739,15 @@ sema_arg_place_ptr_seam := fn(at : Ty, pt : Ty) -> bool { kind_is_ptr(at.kind) a
 ## the receiver `r` of `r.f(…)`, a place of type `R`, fills a first slot `ptr(R)` by its own address, whatever
 ## its mutability; a `ptr(mut R)` slot needs a mutable place, and `RrImmutable` carries the root that is not.
 ## `RrNone` for every other argument: the operand and slot types decide it as they stand. That includes a
-## receiver behind a pointer (`w.p.h`), whose mutability is the pointer's and not the root's.
+## receiver behind a pointer (`w.p.h`), whose mutability is the pointer's and not the root's; the argument of a
+## plain call, which stands after the callee's name; a call of a local that hides the function; and a receiver
+## the lowering does not pass by address (`sema_recv_passed`).
 RecvRef := enum { RrNone, RrByAddress, RrImmutable(usize) }
 sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> RecvRef {
   if pidx != 0 or cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) or sema_direct_named_call(src, cs, cl) { return RecvRef.RrNone }
+  if local_in(locals, nloc, src, cs, cl) { return RecvRef.RrNone }
   root := sema_recv_root(e, decls, src, a, locals, nloc)
-  if root.n == 0 { return RecvRef.RrNone }
+  if root.n == 0 or root.s >= cs { return RecvRef.RrNone }
   pm : Option(ptr(mut Param)) = sema_call_param(decls, src, cs, cl, 0)
   match pm {
     Some(pq) => {
@@ -3754,7 +3757,7 @@ sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls :
       if str_at((src + bn.s), bn.n) != "ptr" { return RecvRef.RrNone }
       want : ir::TySpell = sema_spell_pointee(slot, decls, src)
       have : ir::TySpell = sema_spell_norm(sema_spell_child(e, locals, nloc, decls, src, a), decls, src)
-      if not sema_spell_same_type(have, want, decls, src) { return RecvRef.RrNone }
+      if not sema_spell_same_type(have, want, decls, src) or not sema_recv_passed(e, have, decls, src) { return RecvRef.RrNone }
       ta := typearg_at(src, bn.s, bn.n, 0)
       writes := sema_spell_unmut(ta.s, ta.n, src).n != ta.n
       if writes {
@@ -3770,6 +3773,44 @@ sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls :
     None => {}
   }
   RecvRef.RrNone
+}
+## Does the lowering pass the receiver `e` of type `sp` by its address? It does for a variable that holds a struct
+## or an enum and for ONE field of a variable, if that field is a struct. A longer chain, an enum field, a union
+## and a scalar are valid receivers too (Types §4.5), but each came out as a wrong value or a crash on some
+## backend, so they stay refused (#2425).
+sema_recv_passed := fn(e : ptr(Expr), sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  mut bn := base_type_name(src, sp.s, sp.n)
+  ## a brand is held as its base
+  un := sema_brand_underlying(decls, rt::vec_len(deref(decls)), src, bn.s, bn.n)
+  if un.n != 0 { bn = base_type_name(src, un.s, un.n) }
+  mut is_struct := false
+  mut is_enum := false
+  td : Option(usize) = sema_alloc_type_decl(decls, src, bn.s, bn.n)
+  match td {
+    Some(i) => {
+      k := deref(decl_get(decls, i)).kind
+      is_struct = k == lower_layout::DECL_KIND_STRUCT
+      is_enum = k == lower_layout::DECL_KIND_ENUM and not is_union_decl(decls, src, bn.s, bn.n)
+    }
+    None => {}
+  }
+  match deref(e) {
+    Expr::Var(_s, _n) => { is_struct or is_enum }
+    Expr::Field(base, _fs, _fl) => { is_struct and sema_is_var(base) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Slice
+      | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+sema_is_var := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var(_s, _n) => { true }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Slice | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
 }
 ## The root variable of a receiver that is a variable or a chain of fields of structs held by value, else
 ## `{0, 0}`: a pointer, an index or an `unchecked` on the way makes it another kind of place.
