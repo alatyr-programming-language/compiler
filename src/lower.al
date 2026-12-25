@@ -2046,7 +2046,8 @@ ufcs_is_outer := fn(b : Option(UfcsBind)) -> bool {
   }
 }
 ## What a hole's type is made of: the builtin or declaration under its aliases and brands, and whether a brand
-## was peeled on the way.
+## was peeled on the way. A builtin name ends the walk: `base` declares `f32`, `f64`, `bool` and `char` as brands
+## over their bits, and the renderer goes by the builtin.
 HoleBase := struct { s : usize, n : usize, branded : bool }
 hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> HoleBase {
   mut cs := ts
@@ -2058,7 +2059,7 @@ hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize
     cs = u.s
     cn = u.n
     b := brand_underlying(decls, src, cs, cn)
-    if b.n == 0 { k = 8 }
+    if b.n == 0 or hole_builtin_name(str_at((src + cs), cn)) { k = 8 }
     else {
       cs = b.s
       cn = b.n
@@ -2068,13 +2069,13 @@ hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize
   }
   HoleBase(s = cs, n = cn, branded = branded)
 }
+hole_builtin_name := fn(nm : str) -> bool { scalar_type_name(nm) or nm == "bool" or nm == "char" or nm == "str" }
 ## The brand a conversion `Celsius(x)` names, spelled by its declaration, when it stands over a builtin; else none.
 hole_brand_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
   cp := call_parts(e)
   if cp.cl == 0 { return CSpan(s = 0, n = 0) }
   ub := hole_type_base(decls, src, cp.cs, cp.cl)
-  nm := str_at((src + ub.s), ub.n)
-  if ub.branded and (scalar_type_name(nm) or nm == "bool" or nm == "char" or nm == "str") {
+  if ub.branded and hole_builtin_name(str_at((src + ub.s), ub.n)) {
     bdi := mono_targ_decl(src, cp.cs, cp.cl)
     if bdi >= 0 {
       bd := deref(lower_ctx::decl_get(decls, usize(bdi)))

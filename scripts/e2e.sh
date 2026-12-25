@@ -4438,7 +4438,8 @@ root_package_test() { # dir, expected-symbols...
 ## #2418 — a `{}` hole is rendered by its static type (Functions §7.1), whatever declares it. `conv` holds a
 ## conversion, over a literal and over a name; `local` a local bound to one; `par` a parameter; `outer` a
 ## local of an outer block; `place` a narrow field of a local and of a parameter, and an element of an array
-## parameter, each of a type no other hole here has; `brand_hole` a conversion to a brand; `twice` a struct
+## parameter, each of a type no other hole here has; `brand_hole` conversions to brands over numbers, two of them
+## over floats, which `base` declares as brands over their bits; `twice` a struct
 ## local printed at two depths and as another function's parameter, one instance and one label; `arms` and
 ## `inner` a name bound twice at two types, each hole rendered by the binding it sees; `char` a function of
 ## that name, whose result is what it declares. `want` pins the text.
@@ -4476,8 +4477,11 @@ place := fn(p : P, q : [u16; 2]) {
   c := P(x = 5, y = -6)
   print("{} {} {}\n", c.y, p.x, q[1])
 }
+Half := brand(f64)
+Quarter := brand(f32)
 brand_hole := fn() {
   print("{}\n", Celsius(42))
+  print("{} {}\n", Half(1.5), Quarter(0.25))
 }
 S := struct { a : u8, b : u8 }
 shown := fn(s : S) {
@@ -4532,6 +4536,7 @@ EOF
 7
 -6 -1 4
 42
+1.5 0.25
 { a = 5, b = 6 }
 { a = 5, b = 6 }
 { a = 5, b = 6 }
@@ -4550,7 +4555,8 @@ EOF
 }
 ## #2418 — a brand over `str`, `char` or `bool` in a hole has no renderer: `print_one` of the brand would print
 ## the word as a number. The three conversions are controls (refused on the parent too); the parameter did not
-## link there, and the local printed the number. `clash` is a name bound to a `str` and then to a number: one
+## link there, and the local printed the number. The two `_lib` programs use `base::char`, whose module declares
+## `char` as a brand over its code: the peel must stop at `char` there too. `clash` is a name bound to a `str` and then to a number: one
 ## slot holds one of them, so the hole is refused too.
 issue2418_print_refused_holes_test() {
   local d="$T/issue2418_print_refused_holes_test" k body want
@@ -4567,6 +4573,8 @@ conv_char|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  print("
 conv_bool|matched no renderer|C := brand(bool)\nmain := fn() -> u64 {\n  print("{}", C(true))\n  42\n}\n
 param|matched no renderer|C := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
 local|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  c := C('x')\n  print("{}", c)\n  42\n}\n
+conv_char_lib|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  if base::char::is_digit('5') { print("{}", C('x')) }\n  42\n}\n
+param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  if base::char::is_digit('5') { f(C('x')) }\n  42\n}\n
 clash|stored differently|main := fn() -> u64 {\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
 EOF
 }
