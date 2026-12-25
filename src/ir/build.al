@@ -4137,6 +4137,56 @@ ib_struct_lit_args := fn(e : ptr(Expr)) -> Option(ptr(mut Arg)) {
   }
 }
 
+## The number of components of the tuple type at `ts` and the type each has, when all have the same one
+## (Types §6.1): such a tuple lies in storage exactly as an array of that many elements, each component
+## at its own index. A tuple of different component types answers `None`.
+ib_tuple_uniform := fn(src : ptr(u8), ts : usize) -> Option(IbTupU) {
+  e0 := lower_layout::typearg_at(src, ts, 0, 0)
+  mut n : usize = 1
+  loop {
+    c := lower_layout::typearg_at(src, ts, 0, n)
+    if c.n == 0 { break }
+    if c.n != e0.n or not streq(src, c.s, c.n, e0.s, e0.n) { return Option(IbTupU).None }
+    n = n + 1
+  }
+  if e0.n == 0 or n < 2 { return Option(IbTupU).None }
+  Option(IbTupU).Some(IbTupU(n = n, s = e0.s, sn = e0.n))
+}
+IbTupU := struct { n : usize, s : usize, sn : usize }
+## `t : (T, T, …) = (e0, e1, …)` — a local of a tuple type whose components have one type, bound as the
+## array local it lies in storage as; `t.N` is that array's element `N`.
+ib_bs_tuple_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, ts : usize, v : ptr(Expr)) {
+  uo : Option(IbTupU) = ib_tuple_uniform(ib_b_src(bp), ts)
+  match uo {
+    Some(u) => {
+      ro : Option(IbArr) = ib_arr_inf_of(bp, a, u.n, u.s, u.sn)
+      match ro {
+        Some(r) => {
+          if lower_layout::ex_is_array_lit(v) {
+            lo : Option(IbArrAt) = ib_arr_value(bp, a, v, r)
+            match lo { Some(l) => { ib_bind_arr_inf(bp, a, ns, nl, FrameId(usize(l.bv)), u.n, u.s, u.sn) }; None => {} }
+            return
+          }
+        }
+        None => {
+          go : Option(IbAgArr) = ib_agarr_of(bp, a, u.n, u.s, u.sn)
+          match go {
+            Some(gr) => {
+              if lower_layout::ex_is_array_lit(v) {
+                fo : Option(FrameId) = ib_agarr_value(bp, a, v, gr)
+                match fo { Some(f) => { ib_bind_arr_inf(bp, a, ns, nl, f, u.n, u.s, u.sn) }; None => {} }
+                return
+              }
+            }
+            None => {}
+          }
+        }
+      }
+    }
+    None => {}
+  }
+  ib_refuse_assign(bp, h, Construct.SAssignAggNamed)
+}
 ## `s := e` / `s : S = e` for a struct local: the struct type is the annotation's, else the one the
 ## initializer names. A fresh literal's object becomes the local's; any other value is copied into a
 ## fresh object of its own (a local never shares another's memory).
@@ -4146,6 +4196,7 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   ## Slice 3c: a fixed array local — annotated `[T; N]`, or `xs := ys` of an array local `ys`.
   if lts.n != 0 {
     if lower_layout::arr_field_elem_span(src, lts.s, lts.n).n != 0 { ib_bs_arr_decl(bp, a, h, ns, nl, lts.s, lts.n, v); return }
+    if str_at((src + lts.s), 1) == "(" { ib_bs_tuple_decl(bp, a, h, ns, nl, lts.s, v); return }
   } else {
     match deref(v) {
       Expr::Var(vs, vn) => {
@@ -4170,6 +4221,19 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
             }
           }
           None => {}
+        }
+        ## `xs := [1, 2, 3]`, `t := (1, 2)` — every element is the native signed integer (Types §9.1), which
+        ## no text spells: the binding's element span is empty.
+        if ib_arr_lit_i64(v) {
+          ilo : Option(IbArr) = ib_arr_inf_of(bp, a, nel, 0, 0)
+          match ilo {
+            Some(ir0) => {
+              iso : Option(IbArrAt) = ib_arr_value(bp, a, v, ir0)
+              match iso { Some(isp) => { ib_bind_arr_inf(bp, a, ns, nl, FrameId(usize(isp.bv)), nel, 0, 0) }; None => {} }
+              return
+            }
+            None => {}
+          }
         }
         ## #1705: `t := [P(…), P(…)]` — every element names one struct (or enum) the builder lays out.
         gso : Option(IbSpan) = ib_agarr_lit_elem(bp, a, v)
@@ -6975,9 +7039,36 @@ ib_arr_field_ty := fn(bp : ptr(mut IbB), in out a : rt::Arena, lev : bool, ts : 
 ## `[es, es+en)`, at its own stride (Types §6.4) — the same element rule as `ib_arr_of`.
 ib_arr_inf_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize, en : usize) -> Option(IbArr) {
   if n == 0 { return Option(IbArr).None }
+  ## An element no text spells is the native signed integer (`ib_arr_lit_i64`).
+  if en == 0 { return Option(IbArr).Some(IbArr(n = n, ty = Kty.KI64, sg = Sgn.SgS, stride = 8)) }
   elo : Option(IbVEl) = ib_view_elem(bp, a, es, en)
   match elo { Some(el) => { return Option(IbArr).Some(IbArr(n = n, ty = el.ty, sg = el.sg, stride = el.stride)) }; None => {} }
   Option(IbArr).None
+}
+## Is every element of the array or tuple literal `v` an `i64` by its own type?
+ib_arr_lit_i64 := fn(v : ptr(Expr)) -> bool {
+  match deref(v) {
+    Expr::ArrayLit(nel, eh) => {
+      mut g : Option(ptr(mut Arg)) = eh
+      mut cnt : usize = 0
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            ko : Option(IbKS) = ib_vty_ks(sty_get_cur(ga.e))
+            match ko { Some(k) => { if not ib_ks_eq(k, ib_ks_i64(Sgn.SgS)) { return false } }; None => { return false } }
+            cnt = cnt + 1
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+      cnt != 0 and cnt == nel
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
 }
 ## The element type an unannotated array literal `[T(x0), T(x1), …]` spells: `T`, the scalar every
 ## element converts to, when sema recorded each element at that type. Any other literal answers `None`
@@ -7040,7 +7131,7 @@ ib_arr_elem_span := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbSpan) {
   }
   bd : IbBind = ib_lookup(bp, vs, vn)
   match bd {
-    BdArrI(xf, xn, xes, xen) => { return Option(IbSpan).Some(IbSpan(s = xes, n = xen)) }
+    BdArrI(xf, xn, xes, xen) => { if xen != 0 { return Option(IbSpan).Some(IbSpan(s = xes, n = xen)) } }
     ## Not an array parameter's: a range view over one is not built (`ib_view_range`).
     BdArrRef(qv, qn, qes, qel) => {}
     BdArr(af, ats, atn) => {}

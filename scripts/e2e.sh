@@ -11016,6 +11016,12 @@ run_rv64 ir_array_local 42
 run ir_array_field 42
 run_a64 ir_array_field 42
 run_rv64 ir_array_field 42
+## Epic #1992: a tuple local whose components have one type, and an unannotated literal of `i64` elements, are
+## built as array locals. The legacy emitter gives the same answers, so the selection is what is checked.
+run ir_tuple_uniform_local 42
+check_ir_took ir_tuple_uniform_local words narrow pairs main
+run ir_literal_i64_local 42
+check_ir_took ir_literal_i64_local arr tup wr main
 ## IR slice 3d: an aggregate argument crosses a call as the ADDRESS of a caller-owned copy, the convention
 ## every legacy emitter already uses, so IR-built and legacy-emitted functions call each other in both
 ## directions (Q4, proved here). On the parent the register twins trapped (133) on this program; wasm

@@ -266,6 +266,11 @@ Stacked on `c67cfa8`.
   (`ib_arr_addr_agreed`). A legacy reader meets the pointee only through a whole `deref(p)` copy
   (#1809) or a raw pointer, and both read those two strides as Types §6.4 places them. The legacy copy
   of a 2- or 4-byte element is refused (#1559), so `ptr(xs)` of such an array stays refused.
+- *Later (#1992):* two more locals take the same frame object. An unannotated literal whose every element
+  is recorded as `i64` (`[1, 2, 3]`, Types §9.1) is an array of that type, which no text spells: its
+  binding's element span is empty. A **tuple whose components have one type** (Types §6.1) lies in storage
+  exactly as an array of that many elements, so `t : (T, T) = (a, b)` is bound as one and `t.N` is its
+  element `N`; a tuple of different component types is refused.
 - **Outside**: global arrays beyond §7.1, slices and `str` as two-word aggregates (next PR), arrays of
   structs, nested arrays, `size(xs)`/`align(xs)` of an array.
 
