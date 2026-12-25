@@ -1407,6 +1407,76 @@ pub run := fn() -> i32 { i32(to_upper(97)) }'
 pub run := fn() -> i32 { a : [i32; 2] = [42, 7]; sort(i32, a[0..2]) }'
 }
 
+# #1244 — `bitsN(x)` and `char(n)` in a function that also handles a function value: such a function is built
+# by the legacy x86_64 emitter, which resolved the conversion by its name, called `<module>__bits8` or
+# `<module>__char`, and stopped at the linker. Each program runs as a single file and as a package. The
+# range check of `bits8(300)` traps (Types §4.2); 0xD800 is a surrogate, which `char(n)` refuses through
+# `panic`, exit 1, and not yet through `trap()` (#1427). The programs stand here and not in `test/`: the
+# other backends trap on a function value (#1189), and the shared IR builds none.
+# usage: check_conv_fn_value <name> <exit code> <source>
+check_conv_fn_value() {
+  tmp=$(mktemp -d "$ROOT/target/package-prelude.XXXXXX")
+  write_prelude_package "$tmp" "$3"
+  for how in src/main.al package.al; do
+    (cd "$tmp" && "$CC" run "$how") >"$tmp/out" 2>"$tmp/err"
+    prc=$?
+    if [ "$prc" = "$2" ]; then
+      echo "ok   conv-fn-value($1, $how): $prc"
+    else
+      echo "FAIL conv-fn-value($1, $how): rc=$prc, expected $2"
+      cat "$tmp/err"
+      fail=1
+    fi
+  done
+  rm -rf "$tmp"
+}
+
+run_package_conv_fn_value() {
+  check_conv_fn_value bits 42 'eq8 := fn(b : bits8) -> bool { u8(b) == 98 }
+eq16 := fn(b : bits16) -> bool { u16(b) == 9800 }
+eq32 := fn(b : bits32) -> bool { u32(b) == 980000 }
+eq64 := fn(b : bits64) -> bool { u64(b) == 98 }
+main := fn() -> u64 {
+  mut n : u64 = 97
+  n = n + 1
+  f8 := eq8
+  f16 := eq16
+  f32v := eq32
+  f64v := eq64
+  if not f8(bits8(98)) { return 1 }
+  if not f8(bits8(n)) { return 2 }
+  if not f16(bits16(n * 100)) { return 3 }
+  if not f32v(bits32(n * 10000)) { return 4 }
+  if not f64v(bits64(n)) { return 5 }
+  42
+}'
+  check_conv_fn_value char 42 'holds := fn(c : char, f : fn(char) -> bool) -> bool { f(c) }
+is_b := fn(c : char) -> bool { u32(c) == 98 }
+main := fn() -> u64 {
+  mut n : u32 = 97
+  n = n + 1
+  if not holds(char(n), is_b) { return 1 }
+  if not holds(char(98), is_b) { return 2 }
+  if holds(char(n + 1), is_b) { return 3 }
+  f := is_b
+  if f(char(n)) { 42 } else { 4 }
+}'
+  check_conv_fn_value bits8-traps 132 'any8 := fn(b : bits8) -> bool { true }
+main := fn() -> u64 {
+  mut n : u64 = 299
+  n = n + 1
+  f := any8
+  if f(bits8(n)) { 7 } else { 8 }
+}'
+  check_conv_fn_value char-surrogate 1 'anyc := fn(c : char) -> bool { true }
+main := fn() -> u64 {
+  mut n : u32 = 55295
+  n = n + 1
+  f := anyc
+  if f(char(n)) { 7 } else { 8 }
+}'
+}
+
 # #535 — `lib/base/slice.al` from a package: its public functions resolve by path, and a private one is
 # refused by visibility (Modules §3) both called and named as a value.
 run_package_base_visibility() {
@@ -3785,6 +3855,7 @@ run_package_prelude_nearest
 run_package_own_words
 run_package_binds_one_of_two
 run_package_module_named_char
+run_package_conv_fn_value
 run_package_base_visibility
 run_dep_cycle_diag
 run_dep_spelling_identity

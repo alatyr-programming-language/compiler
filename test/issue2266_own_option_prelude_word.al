@@ -4,7 +4,7 @@
 Option := fn(T : type) -> type { enum { Some(T), None, Unknown } }
 R := struct { clamp : i32 }
 main := fn() -> i32 {
-  max := 3
+  max : i32 = 3
   r := R(clamp = 4)
   o := Option(i32).Some(35)
   match o {

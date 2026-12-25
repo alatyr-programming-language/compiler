@@ -13677,12 +13677,6 @@ build_reject_has issue642_prefix_no_prelude "unbound name at line 12 in issue642
 ## alone, and the library's own `Option` stays the library's.
 run issue2266_own_option_prelude_word 42
 run issue2266_own_option_library_option 42
-## issue #1244 — `char(n)` and `bitsN(x)` in a function that also handles a function value: the parent called
-## `<module>__char` / `<module>__bits8` and stopped at the linker. The last two rows hold the two checks.
-run issue1244_char_fn_value 42
-run issue1244_bits_fn_value 42
-run_x86 issue1244_bits8_fn_value_traps 132
-run_x86 issue1244_char_surrogate_fn_value 1
 ## field read taken DIRECTLY off a pointer-returning call `f(x).field` — was a silent 0 (fell to pushq $0);
 ## now materializes the returned pointer then loads the field. Multi-word/unresolvable leaf fails loud. = 106.
 run callfield_ptr_ret 106
