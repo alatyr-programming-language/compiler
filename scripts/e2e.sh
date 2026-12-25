@@ -6305,6 +6305,22 @@ EOF
       echo "FAIL issue2396_unknown_argument: $q rc $rc, want a refusal"; fail=1
     fi
   done
+  ## The operand is asked as the generic writes it: `U` is known here, and its argument is a struct the caller
+  ## names like the parameter `T`, whose own argument is not.
+  cat > "$f" <<'EOF'
+T := struct { a : u64, b : u64, c : u64 }
+Box := fn(X : type) -> type { struct { v : X, n : u64 } }
+second := fn(T : type, U : type) -> u64 { return u64(size(U)) }
+boxed := fn(T : type, U : type) -> u64 { return u64(size(Box(U))) }
+aligned := fn(T : type, U : type) -> u64 { return u64(align(Box(U))) }
+main := fn() -> u64 {
+  if second(((u64, u64), u64, u64), T) != 24 { return 1 }
+  if boxed(((u64, u64), u64, u64), T) != 32 { return 2 }
+  if aligned(((u64, u64), u64, u64), T) != 8 { return 3 }
+  42
+}
+EOF
+  held_run_x86 issue2396_known_argument_named_like_parameter 42 "$f"
 }
 
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST

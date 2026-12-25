@@ -22742,11 +22742,13 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ts = gis.s
           tl = gis.n
         }
-        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`)
+        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`). The operand is asked for an
+        ## unknown parameter as written: an argument may be a type the caller names like the parameter.
+        unk := names_unknown_tparam(cx, ts, tl)
         tyq := subst_targ_span(cx.src, ts, tl, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
         ts = tyq.s
         tl = tyq.n
-        if names_unknown_tparam(cx, ts, tl) { tl = 0 }
+        if unk { tl = 0 }
         ## FAIL LOUD on an operand whose type could not be resolved to a name. This used to fall through
         ## `{0,0}` → `scalar_byte_size(0, 0)` → 8, i.e. `size(<anything unrecognized>)` silently answered
         ## "one machine word" — the single most dangerous line in the layout surface (I11: a trap is
@@ -22861,13 +22863,14 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ats = agis.s
           atl = agis.n
         }
-        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`)
+        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`), asked as written as in `size`
+        aunk := names_unknown_tparam(cx, ats, atl)
         tya := subst_targ_span(cx.src, ats, atl, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
         ats = tya.s
         atl = tya.n
         ## A bare parameter without a known argument is `align` of an unnamed type, as before; inside a composed
         ## type it would be laid out as one word, so that is refused as `size` refuses it.
-        if names_unknown_tparam(cx, ats, atl) {
+        if aunk {
           if lower_layout::ll_ident_byte(cx.src, ats + atl - 1) == false { panic("selfhost: align(...) cannot resolve its operand's type — a type parameter inside it has no known argument here; name the type") }
           ats = 0
           atl = 0
