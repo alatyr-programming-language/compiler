@@ -5113,6 +5113,15 @@ dep_root_prefix := fn(p : str) -> usize {
   return hit
 }
 
+## The list `check_program` is about to read, for the records that name a declaration by its position in it
+## (`sema::set_checked_decls`): `decls` itself is edited after the check.
+d_checked_decls := fn(decls : rt::Vec, in out na : rt::Arena) -> rt::Vec {
+  n := rt::vec_len(decls)
+  mut r := rt::vec_cap(na, n)
+  for i in 0..n { rt::vec_push(r, rt::vec_get(decls, i)) }
+  r
+}
+
 ## Read the whole file at `path`, appending its bytes to `sb`; returns the number of bytes
 ## appended. Reads in 8 KiB chunks until EOF (`file_read` → `Ok(0)`). This is the source-input
 ## primitive a self-hosted compiler needs (the read counterpart of `std::io::write_file` that
@@ -6303,6 +6312,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## (§8.6): a per-instance refusal is reported on fd 97, not raised.
   io := lower::mono_insts_opt()
   match io { Some(iv) => { sema::set_insts(iv) }; None => {} }
+  checked := d_checked_decls(decls, na)
+  sema::set_checked_decls(ptr(checked))
   scode := sema::check_program(ptr(decls), base, ptr(na))
   if scode != 0 { d_sema_reject(scode, base, ptr(ftab), tar) }
   dlc := sema::enforce_declared_limits(ptr(decls), base, ptr(na))
@@ -7663,6 +7674,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## `app.version` (the manifest's module, absent from a raw list) cost every later module its records.
   ## The emitting backends keep the early return, so what they select from the IR does not move.
   wa0 := sema::set_walk_all(backend == 3)
+  checked := d_checked_decls(decls, na)
+  sema::set_checked_decls(ptr(checked))
   styped := sema::check_program(ptr(decls), base, ptr(na))
   wa1 := sema::set_walk_all(wa0)
   ## Match the ordinary compile paths: lift parsed local lambdas before any lowering-side

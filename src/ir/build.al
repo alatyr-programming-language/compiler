@@ -544,6 +544,21 @@ ib_bind := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v :
 ib_bind_typed := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v : VRegId, ts : usize, tn : usize) {
   ib_bind_push(bp, a, s, n, usize(v), 0, 0, 0, 0, ts, tn)
 }
+## Bind `[s, s+n)` to `v` when no annotation spells the binding's type: a pattern binding (`Some(p)`) or
+## `p := e`. A POINTER keeps the type sema recorded for the binding (`sty_bind_spell_get_cur`, D6), when
+## that text means the same declarations here (`ib_spell_here`), so a place through it (`deref(p).f`,
+## `deref(p) = v`) is the one an annotated `p : ptr(T)` gives. Any other value stays untyped.
+ib_bind_recorded := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v : VRegId) {
+  if kty_is_ptr(vreg_ty(ib_b_f(bp), usize(v))) {
+    rp : IbRecPt = ib_spell_here(bp, ir::sty_bind_spell_get_cur(s))
+    match rp {
+      RpType(rs) => { ib_bind_typed(bp, a, s, n, v, rs.s, rs.n); return }
+      RpForeign => {}
+      RpNone => {}
+    }
+  }
+  ib_bind(bp, a, s, n, v)
+}
 ## Bind `[s, s+n)` to the struct value whose address is in the `ptr` vreg `v` (an aggregate parameter,
 ## slice 3d), of struct type `st`.
 ib_bind_ref := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v : VRegId, st : IbSt) {
@@ -3513,12 +3528,16 @@ IbRecPt := enum { RpType(IbSpan), RpForeign, RpNone }
 ## A node with no record, or one in no module the file table names, is `RpNone`: never a guess (D6).
 ## Asking emits nothing.
 ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
-  bv : IbB = deref(bp)
   sp : TySpell = sty_spell_get_cur(de)
+  ib_spell_here(bp, sp)
+}
+## The type the recorded spelling `sp` names, as one the module being built may lay out (the rule above).
+ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
+  bv : IbB = deref(bp)
   f : SpellForm = sp.form
   match f { SfText => {}; SfBytesView | SfI64 | SfU8 => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
-  if sema::sema_spell_mentions_env(sp, bv.decls, bv.src) { return IbRecPt.RpNone }
+  if sema::sema_spell_unbound(sp, bv.src) { return IbRecPt.RpNone }
   wm : sema::SpanMod = sema::sema_span_module(bv.decls, bv.src, sp.s)
   if not wm.found { return IbRecPt.RpNone }
   if not lower_layout::type_span_resolves_alike(bv.decls, bv.src, sp.s, sp.n, wm.s, wm.n, 4) { return IbRecPt.RpForeign }
@@ -3531,6 +3550,23 @@ ib_deref_pointee_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr
   match po { Some(ps) => { return po }; None => {} }
   if ib_deref_foreign(bp, a, pe) { return Option(IbSpan).None }
   rp : IbRecPt = ib_deref_recorded(bp, de)
+  match rp {
+    RpType(rs) => { return Option(IbSpan).Some(rs) }
+    RpForeign => {}
+    RpNone => {}
+  }
+  Option(IbSpan).None
+}
+## The pointee a STORE through the pointer `pe` writes: the one its declaration spells
+## (`ib_deref_pointee`), else the one inside the type sema recorded for `pe` itself
+## (`sema::sema_ptr_pointee`) — a statement `deref(pe) = v` has no `deref` node to carry a record. Asking
+## emits nothing.
+ib_store_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) -> Option(IbSpan) {
+  po : Option(IbSpan) = ib_deref_pointee(bp, a, pe)
+  match po { Some(ps) => { return po }; None => {} }
+  if ib_deref_foreign(bp, a, pe) { return Option(IbSpan).None }
+  sp : TySpell = sema::sema_ptr_pointee(pe, ib_b_src(bp))
+  rp : IbRecPt = ib_spell_here(bp, sp)
   match rp {
     RpType(rs) => { return Option(IbSpan).Some(rs) }
     RpForeign => {}
@@ -5050,7 +5086,7 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
                 ## Folded: the bound payload IS the word at byte 0 (#1576 IR-19, Types §6.2).
                 if ib_st_is_folded(bp, st) { fld = ib_folded_comp_fld() }
                 v := ib_load_at(bp, a, ofr, fld)
-                ib_bind(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), v)
+                ib_bind_recorded(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), v)
               }
               None => {
                 ## An aggregate component (`ib_variant_sub`) is taken at the match as a scalar one is
@@ -5766,7 +5802,10 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
         Expr::Var(ps, pn) => {
           bd : IbBind = ib_lookup(bp, ps, pn)
           match bd {
-            BdVal(v, vts, vtn) => { return ib_place_name(bp, a, ps, pn) }
+            BdVal(v, vts, vtn) => {
+              npl : Option(IbPlace) = ib_place_name(bp, a, ps, pn)
+              match npl { Some(np) => { return npl }; None => { return ib_deref_place(bp, a, b, pe) } }
+            }
             BdAgg(fr, sd, ts, tn) => {}
             BdMem(mf, mns) => {}
             BdMemRef(mrv, mrn) => {}
@@ -5818,7 +5857,8 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
             None => {}
           }
         }
-        None => {}
+        ## `p.inner` through a pointer name to a struct not laid out whole: an aggregate in its word prefix.
+        None => { return ib_prefix_agg(bp, a, lower_layout::ex_var_ns(fb), lower_layout::ex_var_nl(fb), ffs, ffl) }
       }
     }
     ## #1705: `xs[i]` of an aggregate-element array local — the element, a place (Memory §1.6). The index
@@ -6112,6 +6152,23 @@ ib_bs_prefix_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, bns : usize, b
         }
         None => {}
       }
+      ## An aggregate field of the prefix: the value built in its own object (it may read the field), then
+      ## copied into its place.
+      apo : Option(IbPlace) = ib_prefix_agg(bp, a, bns, bnl, fns, fnl)
+      match apo {
+        Some(apl) => {
+          asto : Option(IbSt) = ib_agg_bound(bp, a, apl.di, apl.s, apl.n)
+          match asto {
+            Some(st) => {
+              oo : Option(IbObj) = ib_agg(bp, a, fv, st)
+              match oo { Some(o) => { ib_copy_to_place(bp, a, apl, o.fr, st.size) }; None => {} }
+              return true
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
     }
     None => {}
   }
@@ -6126,6 +6183,10 @@ ib_bs_field_path_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(m
       ## is built — not the order `xs[i] = v` takes. It is not built.
       if ib_place_has_index(b) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
       plo : Option(IbPlace) = ib_place_of(bp, a, b)
+      match plo {
+        Some(pl) => {}
+        None => { if ib_b_failed(bp) or ib_bs_deref_prefix_store(bp, a, h, b, fs, fl, pv) { return } }
+      }
       ib_bs_store_field(bp, a, h, plo, fs, fl, pv)
       return
     }
@@ -6135,6 +6196,42 @@ ib_bs_field_path_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(m
       | Expr::Loop => {}
   }
   ib_refuse_stmt(bp, h, NyWhy.NwOutside)
+}
+## `deref(pe).f = v` when no place reaches the pointee whole: the `ib_bs_prefix_store` rule for a pointer
+## expression, whose pointee is `ib_deref_pointee_of`. The pointer is evaluated first, once, then the
+## value, as through a place. Answers whether it handled the statement.
+ib_bs_deref_prefix_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), b : ptr(Expr), fs : usize, fl : usize, fv : ptr(Expr)) -> bool {
+  match deref(b) {
+    Expr::Deref(pe) => {
+      po : Option(IbSpan) = ib_deref_pointee_of(bp, a, b, pe)
+      match po {
+        Some(ps) => {
+          fo : Option(IbFld) = ib_prefix_field(bp, a, ps.s, ps.n, fs, fl)
+          match fo {
+            Some(fld) => {
+              pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
+              match pvo {
+                Some(pv) => {
+                  fn_set_agg_field(ib_b_f(bp))
+                  vo : Option(VRegId) = ib_value_ctx(bp, a, fv, IbKS(ty = fld.ty, sg = fld.sg))
+                  match vo { Some(v) => { ib_store_slot(bp, a, o_vreg(pv), fld, v) }; None => {} }
+                }
+                None => {}
+              }
+              return true
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  false
 }
 ib_bs_store_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), plo : Option(IbPlace), fs : usize, fl : usize, fv : ptr(Expr)) {
   match plo {
@@ -6376,13 +6473,65 @@ ib_byte_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, sto : Option(Ib
 ## through any pointer (`ib_struct_ptr_why`, IR-37).
 ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fs : usize, fl : usize) -> Option(IbFld) {
   bv : IbB = deref(bp)
+  xo : Option(IbPfx) = ib_prefix_at(bp, a, s, n, fs, fl)
+  match xo {
+    Some(x) => {
+      ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, x.ts, x.tl)
+      match ko {
+        Some(k) => { if x.ws == 1 { return Option(IbFld).Some(IbFld(off = ByteOff(8 * x.w), ty = k.ty, sg = k.sg, be = false)) } }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbFld).None
+}
+## The place of an aggregate field `[fs, fs+fl)` in the word prefix (above) of the struct the pointer name
+## `[s, s+n)` points at, when the image rule proves the field itself (`ib_agg_child_why`): a niche-folded
+## `Option(ptr(T))`, an enum of scalar components, a word-image struct. Emits nothing; the function is
+## marked `fn_agg_field`, as for a scalar field of the prefix.
+ib_prefix_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fs : usize, fl : usize) -> Option(IbPlace) {
+  if n == 0 { return Option(IbPlace).None }
+  pao : Option(IbPtrAt) = ib_ptr_name_at(bp, s, n)
+  match pao {
+    Some(pa) => {
+      xo : Option(IbPfx) = ib_prefix_at(bp, a, pa.s, pa.n, fs, fl)
+      match xo {
+        Some(x) => {
+          mut w : usize = 0
+          co : Option(Construct) = ib_agg_child_why(bp, a, x.ts, x.tl, false, w)
+          match co { Some(cc) => { return Option(IbPlace).None }; None => {} }
+          fsp : IbSpan = ib_type_span_full(ib_b_src(bp), x.ts, x.tl)
+          so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
+          match so {
+            Some(st) => {
+              fn_set_agg_field(ib_b_f(bp))
+              return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(pa.v)), di = st.di, s = st.s, n = st.n, off = 8 * x.w))
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbPlace).None
+}
+## A field of a struct's word prefix: the words before it, its declared type span, and its word count as
+## the parser recorded it.
+IbPfx := struct { w : usize, ts : usize, tl : usize, ws : usize }
+## The walk of the word-prefix rule: field `[fs, fs+fl)` when every field before it is proved and it sits
+## at the word they leave. What the field itself is, the caller checks.
+ib_prefix_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fs : usize, fl : usize) -> Option(IbPfx) {
+  bv : IbB = deref(bp)
   sdi := lower_layout::struct_decl_of(bv.decls, bv.src, s, n)
-  if sdi < 0 { return Option(IbFld).None }
+  if sdi < 0 { return Option(IbPfx).None }
   d : Decl = deref(ib_decl_ptr(bv.decls, usize(sdi)))
-  if d.is_generic { return Option(IbFld).None }
+  if d.is_generic { return Option(IbPfx).None }
   lk := lower_layout::layout_kind(bv.decls, bv.src, s, n, a)
-  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) { return Option(IbFld).None }
-  if lower_layout::struct_align_attr(bv.decls, bv.src, s, n) >= 1 { return Option(IbFld).None }
+  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) { return Option(IbPfx).None }
+  if lower_layout::struct_align_attr(bv.decls, bv.src, s, n) >= 1 { return Option(IbPfx).None }
   mut f := d.fields_head
   mut w : usize = 0
   loop {
@@ -6390,29 +6539,23 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
       Some(fq) => {
         fd := deref(ast::fld_p(fq))
         if lower_layout::field_align_attr(bv.src, fd.ns) >= 0 or lower_layout::field_offset_attr(bv.src, fd.ns) >= 0
-          or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return Option(IbFld).None }
+          or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0 { return Option(IbPfx).None }
         fp := lower_layout::field_byte_place(bv.decls, bv.src, s, n, fd.ns, fd.nl, a)
-        if not fp.addressable or fp.off != i64(8 * w) { return Option(IbFld).None }
-        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
+        if not fp.addressable or fp.off != i64(8 * w) { return Option(IbPfx).None }
         if fd.nl == fl and streq(bv.src, fd.ns, fd.nl, fs, fl) {
-          match ko {
-            Some(k) => {
-              if fd.wsize != 1 { return Option(IbFld).None }
-              return Option(IbFld).Some(IbFld(off = ByteOff(8 * w), ty = k.ty, sg = k.sg, be = false))
-            }
-            None => { return Option(IbFld).None }
-          }
+          return Option(IbPfx).Some(IbPfx(w = w, ts = fd.ts, tl = fd.tl, ws = fd.wsize))
         }
+        ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
         match ko {
           Some(k) => {
-            if fd.wsize != 1 { return Option(IbFld).None }
+            if fd.wsize != 1 { return Option(IbPfx).None }
             w = w + 1
           }
           None => {
             ro : Option(IbArr) = ib_arr_of(bp, a, fd.ts, fd.tl, true)
             match ro {
               Some(r) => {
-                if fd.wsize != r.n { return Option(IbFld).None }
+                if fd.wsize != r.n { return Option(IbPfx).None }
                 w = w + r.n
               }
               ## An aggregate child the image rule proves (a niche-folded `Option(ptr(T))`, an enum of
@@ -6427,7 +6570,7 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
                   Some(nn) => { w = w + usize(nn) }
                   None => {
                     co : Option(Construct) = ib_agg_child_why(bp, a, fd.ts, fd.tl, false, w)
-                    match co { Some(cc) => { return Option(IbFld).None }; None => {} }
+                    match co { Some(cc) => { return Option(IbPfx).None }; None => {} }
                   }
                 }
               }
@@ -6439,7 +6582,7 @@ ib_prefix_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
       None => { break }
     }
   }
-  Option(IbFld).None
+  Option(IbPfx).None
 }
 ## The kernel type of a declared field type: a scalar name, or a brand or alias over one (`ib_type_ks`;
 ## `rt::WTab := brand(usize)` is one word), but never a float, which
@@ -8494,7 +8637,7 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
   Option(VRegId).Some(lv)
 }
 ## `deref(p) = v` (OP-13, Memory §1.6 "Store"; #2056): the place first — the pointer operand `pe`, any
-## operand whose declaration spells its pointee (`ib_deref_pointee`: a pointer name, a call, a field, a
+## operand whose pointee is spelled or recorded (`ib_store_pointee`: a pointer name, a call, a field, a
 ## `bitcast`, under `unchecked`) — then the value, then the store. So `deref(pl()) = rv()` runs `pl`
 ## before `rv`. A one-word kernel scalar pointee is a `store` of the word (a narrower one stays refused:
 ## a store through a pointer stays one word, `ib_bx_deref`). An aggregate pointee a place through a
@@ -8502,7 +8645,7 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
 ## takes (`ib_deref_agg_type`) — is built in its own object first, since it may read the pointee
 ## (`deref(p) = P(a = p.b, b = p.a)`, #952), then copied into the place.
 ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), pe : ptr(Expr), dv : ptr(Expr)) {
-  po : Option(IbSpan) = ib_deref_pointee(bp, a, pe)
+  po : Option(IbSpan) = ib_store_pointee(bp, a, pe)
   match po {
     Some(ps) => {
       ko : Option(IbKS) = ib_name_ks(ib_b_src(bp), ps.s, ps.n)
@@ -8524,7 +8667,9 @@ ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
           sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
           match sto {
             Some(st) => {
-              if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) {
+              ## A BYTE-tier struct is its §6.1 image (Types §6.1): all `st.size` bytes of it move, as the
+              ## whole read `deref(p)` takes them (`ib_deref_agg_type`).
+              if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) {
                 pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
                 match pvo {
                   Some(pv) => {
@@ -9620,7 +9765,7 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
           return
         }
         lts := ast::local_type_span(src, ns, nl)
-        ib_bind_typed(bp, a, ns, nl, nv, lts.s, lts.n)
+        if lts.n == 0 { ib_bind_recorded(bp, a, ns, nl, nv) } else { ib_bind_typed(bp, a, ns, nl, nv, lts.s, lts.n) }
       }
       None => {}
     }

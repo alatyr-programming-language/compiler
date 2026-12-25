@@ -224,6 +224,7 @@ aarch64	test/ir_bytes_view.al	run/133	#1861
 aarch64	test/ir_deref_agg_call.al	run/133	#1727
 aarch64	test/ir_deref_agg_read.al	run/133	#1188
 aarch64	test/ir_deref_expr_place.al	run/133	#1188
+aarch64	test/ir_deref_expr_store.al	run/133	#1188
 aarch64	test/ir_deref_folded_comp.al	run/133	#1724
 aarch64	test/ir_enum_struct_narrow.al	run/133	#1202
 aarch64	test/ir_enum_wide_payload.al	run/133	#1184
@@ -887,6 +888,7 @@ riscv64	test/ir_bytes_view.al	run/133	#1861
 riscv64	test/ir_deref_agg_call.al	run/133	#1727
 riscv64	test/ir_deref_agg_read.al	run/133	#1188
 riscv64	test/ir_deref_expr_place.al	run/133	#1188
+riscv64	test/ir_deref_expr_store.al	run/133	#1188
 riscv64	test/ir_deref_folded_comp.al	run/133	#1724
 riscv64	test/ir_enum_struct_narrow.al	run/133	#1202
 riscv64	test/ir_enum_wide_payload.al	run/133	#1184
@@ -1553,6 +1555,7 @@ wasm	test/ir_byte_struct_cross.al	run/134	#1191
 wasm	test/ir_bytes_view.al	run/134	#1861
 wasm	test/ir_deref_agg_read.al	run/134	#1188
 wasm	test/ir_deref_expr_place.al	run/134	#1188
+wasm	test/ir_deref_expr_store.al	run/134	#1188
 wasm	test/ir_deref_folded_comp.al	run/134	#1724
 wasm	test/ir_enum_sret.al	run/134	#1187
 wasm	test/ir_enum_struct_narrow.al	run/134	#1202

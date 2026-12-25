@@ -928,6 +928,14 @@ still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResu
 except two whole copies of a BYTE-tier one: `deref(p)` read whole (#1998) and an immutable parameter, received
 as the address of the caller's §6.1 image and copied into a local (`ib_byte_param`, #2000).
 
+A store through a pointer expression takes its pointee from the declaration that spells it, else from the
+type sema recorded for the expression (`sema::sema_ptr_pointee`, #2391): `deref(f(x)) = v`, and a store
+through the pointer a `match` payload or an inferred local holds. The pointer is evaluated once, before the
+value (OP-13). A field or an aggregate field in the word prefix of a struct that is not laid out whole is
+stored in its own words (`ib_bs_deref_prefix_store`, `ib_prefix_agg`).
+A record that names a generic declaration names it by position in the list sema checked, which the driver
+edits afterwards; the builder reads it in the copy the driver kept (`sema::set_checked_decls`).
+
 A **qualified callee** (`m::f(…)`) that the front half did not rewrite to a declaration's name span is
 taken from the resolver x86's own call emission uses, `lower::resolve_callee_idx`, which is what
 `emit_mangled_call` binds the path to (#1744). That happens on x86, in the compiler's own build, in

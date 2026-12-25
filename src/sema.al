@@ -1016,6 +1016,11 @@ pub alloc_type_amb_s := fn() -> usize { SEMA_ALLOC_TY_AMB_S }
 ## `conv_kind` precedent), so the driver hands it the list. `None` until the driver sets it (the paths
 ## that do not run mono's collection leave it absent, and the per-instance walk is a no-op).
 mut SEMA_INSTS : Option(ptr(lower_layout::IVec)) = Option.None
+## The declarations of the last `check_program`, in the order it read them. A recorded spelling names its
+## generic declaration by position in that list (`ir::TySpell.ed`), and the driver may drop, append or prune
+## declarations before the IR builder reads the record, so the builder's own list does not answer for it.
+mut SEMA_CHECKED : Option(ptr(rt::Vec)) = Option.None
+pub set_checked_decls := fn(decls : ptr(rt::Vec)) { SEMA_CHECKED = Option(ptr(rt::Vec)).Some(decls) }
 pub set_insts := fn(v : ptr(lower_layout::IVec)) -> i64 {
   SEMA_INSTS = Option(ptr(lower_layout::IVec)).Some(v)
   0
@@ -12174,10 +12179,18 @@ sema_tparam_pos := fn(decls : ptr(rt::Vec), di : usize, src : ptr(u8), s : usize
 }
 ## Does `sp` mention a type parameter of the generic declaration it is read in (so only an instance's
 ## binding of it says what it is)?
-pub sema_spell_mentions_env := fn(sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+sema_spell_mentions_env := fn(sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
   if sp.ed == 0 or sp.n == 0 { return false }
   d := deref(decl_get(decls, sp.ed - 1))
   sema_spell_mentions_param(d.params_head, src, sp.s, sp.n, not d.is_fn)
+}
+## The same question for a record read after the check. With no list to read `sp.ed` in, the answer is yes.
+pub sema_spell_unbound := fn(sp : ir::TySpell, src : ptr(u8)) -> bool {
+  if sp.ed == 0 { return false }
+  match SEMA_CHECKED {
+    Some(dp) => { sema_spell_mentions_env(sp, dp, src) }
+    None => { true }
+  }
 }
 ## Is `sp`'s head a type parameter whose binding is not known here — one of the checked declaration's
 ## own (`ed == 0`: the instance's), or one of its generic declaration's the instance left unbound?
@@ -12958,6 +12971,14 @@ sema_spell_pointee := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8))
   ps := lower_layout::ptr_target_pointee_s(src, sp.s, sp.n)
   pn := lower_layout::ptr_target_pointee_n(src, sp.s, sp.n)
   sema_spell_norm(sema_spell_in(ps, pn, sp), decls, src)
+}
+## The type a store through the pointer `pe` writes: the pointee inside the spelling recorded for `pe`
+## (`sema_spell_record`). The IR builder asks it for `deref(pe) = v`, which has no `deref` node of its own.
+pub sema_ptr_pointee := fn(pe : ptr(Expr), src : ptr(u8)) -> ir::TySpell {
+  match SEMA_CHECKED {
+    Some(dp) => { sema_spell_pointee(ir::sty_spell_get_cur(pe), dp, src) }
+    None => { sema_spell_none() }
+  }
 }
 ## What an element read of a value of type `sp` reads: an array literal's element, `[T; N]`'s and
 ## `[T]`'s `T`, `Slice(T)`'s `T`, in `sp`'s scope.
