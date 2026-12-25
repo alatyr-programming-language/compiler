@@ -438,7 +438,8 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
         push_int(sb, i64((ent.off + 1) * 8))
         push_str(sb, "(%rbp), %rax\n  pushq %rax\n")
       } else {
-        slot := slot_of(cx.slots, cx.src, s, n)
+        ## a byte array's element 0 is a slot above its own word (`emit_index_addr`)
+        slot := if ent.ek == 5 and is_byte_array_eek(ent.eek) { i64(ent.off) - 1 } else { slot_of(cx.slots, cx.src, s, n) }
         push_str(sb, "  leaq -")
         push_int(sb, (slot + 1) * 8)
         push_str(sb, "(%rbp), %rax\n  pushq %rax\n")

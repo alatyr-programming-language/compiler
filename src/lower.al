@@ -15613,41 +15613,11 @@ deref_inst_enum_span_cx := fn(v : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
   enum_pointee_only(deref_dest_pointee_span(inner, cx), cx.decls, cx.src)
 }
 
-## The pointee of the PARAMETER `[s, s+n)` when it is a pointer to a sub-word integer,
-## `bool` or `char`, or 0/0. A parameter's
-## annotation ends at a `,` or at the list's `)`, where `local_type_span` reads on to the end of the line, so
-## `slot_ptr_pointee_span` finds no pointee there and a `deref` moved a whole word: it took the neighbours of
-## an element for its high bytes (Types §6.4).
-param_ptr_scalar_span := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
-  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, s, n)))
-  if lower_ctx::streq(cx.src, ent.ns, ent.nl, s, n) == false { return CSpan(s = 0, n = 0) }
-  if ent.ns > LOWER_SRC_N or ent.nl > LOWER_SRC_N - ent.ns { return CSpan(s = 0, n = 0) }
-  lts := local_type_span(cx.src, ent.ns, ent.nl)
-  if lts.n < 5 or str_at((cx.src + lts.s), 4) != "ptr(" { return CSpan(s = 0, n = 0) }
-  mut p := lts.s + 4
-  mut depth := 1
-  while depth > 0 and p < lts.s + lts.n {
-    c := str_at((cx.src + p), 1)
-    if c == "(" { depth += 1 }
-    if c == ")" { depth -= 1 }
-    p += 1
-  }
-  ## a closed pointer type with nothing after it is a local's, already read by its own rule
-  if depth != 0 or p == lts.s + lts.n { return CSpan(s = 0, n = 0) }
-  pt := ptr_ann_pointee(cx.src, lts.s, p - lts.s)
-  if pt.n == 0 { return pt }
-  rt := inst_tparam_cx(pt.s, pt.n, cx)
-  if rt.n == 0 or scalar_byte_size(cx.src, rt.s, rt.n) >= 8 or str_at((cx.src + rt.s), 1) == "f" { return CSpan(s = 0, n = 0) }
-  rt
-}
-## The width a store through the pointer `p` moves: the pointee's, but a whole word through a parameter
-## pointing at a signed scalar, whose slot in a caller of this emitter holds the sign copies too.
+## The width a store through the pointer `p` moves: that of the pointee sema recorded, else the one its spelling
+## shows.
 deref_store_bytes := fn(p : ptr(Expr), cx : ptr(LCtx)) -> usize {
-  vn := var_name_span(p)
-  if vn.n != 0 {
-    pt := param_ptr_scalar_span(cx, vn.s, vn.n)
-    if pt.n != 0 and str_at((cx.src + pt.s), 1) == "i" { return 8 }
-  }
+  w := lower_layout::vty_sub_word(sema::sema_ptr_pointee_vty(p, cx.src))
+  if w != 0 { return w }
   deref_pointee_bytes(p, cx)
 }
 
@@ -15671,9 +15641,7 @@ deref_pointee_bytes := fn(p : ptr(Expr), cx : ptr(LCtx)) -> usize {
     ## clobbered them (#395, #988).
     Expr::Var(vs, vn) => {
       pty := deref_dest_pointee_span(p, cx)
-      ppt := param_ptr_scalar_span(cx, vs, vn)
-      if ppt.n != 0 { w = scalar_byte_size(cx.src, ppt.s, ppt.n) }
-      else if pty.n != 0 { w = scalar_byte_size(cx.src, pty.s, pty.n) }
+      if pty.n != 0 { w = scalar_byte_size(cx.src, pty.s, pty.n) }
       else if byte_ptr_local(cx, vs, vn) { w = 1 }
     }
     ## `q := s.ptr; deref(q)` — the DATA pointer of a `str` / byte-element view is a `ptr(u8)`
@@ -15894,9 +15862,7 @@ deref_pointee_signed := fn(p : ptr(Expr), cx : ptr(LCtx)) -> bool {
     ## Through the generic instance, as `deref_pointee_bytes` resolves it, so the two always agree.
     Expr::Var(vs, vn) => {
       pty := deref_dest_pointee_span(p, cx)
-      ppt := param_ptr_scalar_span(cx, vs, vn)
-      if ppt.n != 0 { sg = str_at((cx.src + ppt.s), 1) == "i" }
-      else if pty.n != 0 { sg = str_at((cx.src + pty.s), 1) == "i" }
+      if pty.n != 0 { sg = str_at((cx.src + pty.s), 1) == "i" }
     }
     ## #1254 — through the call's declared return, as `deref_pointee_bytes` resolves it.
     Expr::Call(_cs, _cl, _na, _ah) => {
@@ -21780,6 +21746,14 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
 }
 
 pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  emit_gas_raw(e, sb, cx, a, nl)
+  ## the word of a signed sub-word place, extended again (`place_sext_bytes`)
+  xw := lower_layout::place_sext_bytes(e, cx.src)
+  if xw == 1 { push_str(sb, "  popq %rax\n  movsbq %al, %rax\n  pushq %rax\n") }
+  if xw == 2 { push_str(sb, "  popq %rax\n  movswq %ax, %rax\n  pushq %rax\n") }
+  if xw == 4 { push_str(sb, "  popq %rax\n  movslq %eax, %rax\n  pushq %rax\n") }
+}
+emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   match deref(e) {
     Expr::Num(v, s, n) => {
       push_str(sb, "  movq $")
@@ -24836,7 +24810,11 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## Narrow the load to the pointee width when it is a KNOWN sub-word scalar (`ptr(u8)` etc.,
       ## seen through the parser-preserved `Bitcast`); word-sized / unknown keeps the full `movq`.
       push_str(sb, "  popq %rax\n")
-      emit_deref_load(sb, deref_pointee_bytes(p, cx), deref_pointee_signed(p, cx))
+      drec : ir::VTy = sema::sema_deref_vty(e, p, cx.src)
+      drw := lower_layout::vty_sub_word(drec)
+      drg : ir::Sgn = drec.sg
+      if drw != 0 { emit_deref_load(sb, drw, ir::sgn_eq(drg, ir::Sgn.SgS)) }
+      else { emit_deref_load(sb, deref_pointee_bytes(p, cx), deref_pointee_signed(p, cx)) }
       push_str(sb, "  pushq %rax\n")
     }
     ## A preserved `bitcast` either carries a bare narrow scalar target or a pointer/aggregate target.

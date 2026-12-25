@@ -13203,6 +13203,27 @@ pub sema_ptr_pointee := fn(pe : ptr(Expr), src : ptr(u8)) -> ir::TySpell {
     None => { sema_spell_none() }
   }
 }
+## The value type of that pointee, through an alias of the pointer type too: what a legacy emitter's store
+## through `pe` must be as wide as.
+pub sema_ptr_pointee_vty := fn(pe : ptr(Expr), src : ptr(u8)) -> ir::VTy {
+  match SEMA_CHECKED {
+    Some(dp) => {
+      mut sp : ir::TySpell = sema_spell_norm(ir::sty_spell_get_cur(pe), dp, src)
+      if sema_spell_text(sp) and not ir::spell_ptr_layer(sp) {
+        at := sema_rec_alias_target(dp, src, sp.s, sp.n)
+        if at.n != 0 { sp = sema_spell_type(at.s, at.n, src) }
+      }
+      sema_vty_spell(sema_spell_pointee(sp, dp, src), dp, src)
+    }
+    None => { ir::vty_unknown() }
+  }
+}
+## The value type the load `de` = `deref(pe)` reads: its record, else the pointee of `pe`.
+pub sema_deref_vty := fn(de : ptr(Expr), pe : ptr(Expr), src : ptr(u8)) -> ir::VTy {
+  t : ir::VTy = ir::sty_get_cur(de)
+  if ir::vty_known(t) { return t }
+  sema_ptr_pointee_vty(pe, src)
+}
 ## What an element read of a value of type `sp` reads: an array literal's element, `[T; N]`'s and
 ## `[T]`'s `T`, `Slice(T)`'s `T`, in `sp`'s scope.
 sema_spell_elem := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {

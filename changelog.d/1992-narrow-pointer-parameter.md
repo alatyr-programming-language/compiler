@@ -1,3 +1,5 @@
-- **`deref` of a parameter of type `ptr(u8)`, `ptr(i8)` or `ptr(bool)` reads that one element** (#1992, Types
-  §6.4). In a function with a float local on x86_64, and in such functions on aarch64 and riscv64, it read a
-  whole word, so a pointer to an element of an array gave the element and its neighbours as one number.
+- **`deref` moves the width of the pointee, however the pointer was reached** (#549, #1992, Types §6.4). Where a
+  function holds a float local, and on aarch64 and riscv64, a load or store through a `ptr` to a type narrower
+  than a word moved a whole word unless the pointer was spelled in one of a few ways: through a parameter, a copy,
+  a field, another pointer or an alias it took the neighbours of an array element for its high bytes, or
+  overwrote them. The address of a local byte array in such a function on x86_64 also pointed one word too low.

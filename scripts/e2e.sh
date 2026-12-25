@@ -7752,7 +7752,8 @@ main := fn() -> u64 {
 EOF
   local E2E_TEST="$d" sel
   run ir_view_payload_inst 42
-  sel=" $("$CC" x86-ir "$d/ir_view_payload_inst.al" 2>/dev/null | ir_selected ir_view_payload_inst)"
+  "$CC" x86-ir "$d/ir_view_payload_inst.al" > "$d/ir_view_payload_inst.s" 2>/dev/null
+  sel=" $(_ir_selected_names "$d/ir_view_payload_inst.s" ir_view_payload_inst__)"
   case "$sel" in
     *" main "*|*" by_type "*) echo "FAIL ir_view_payload_inst: an IR-built caller of a legacy instance that takes a narrow view:$sel"; fail=1 ;;
     *) echo "ok   ir_view_payload_inst: callers of a legacy instance that takes a narrow view stay legacy" ;;
@@ -7907,6 +7908,820 @@ EOF
   local E2E_TEST="$d"
   run issue2371_nested_comptime_for 42
   check_ir_took issue2371_nested_comptime_for main pairs__issue2371_nested_comptime_for__In hidden__issue2371_nested_comptime_for__In
+}
+ir_inline_instance_no_call_held_test() {
+  if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
+    echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
+  fi
+}
+ir_call_namesake_arity_derived_held_test() {
+  "$CC" x86-ir "$E2E_TEST/ir_call_namesake_arity.al" > "$T/ir_call_namesake_arity.s" 2>/dev/null
+  case " $(_ir_selected_names "$T/ir_call_namesake_arity.s" base__derive__)" in
+    *" eq__ir_call_namesake_arity__Out "*) echo "ok   ir_call_namesake_arity(ir-took): the derived eq selected from the shared IR on x86_64" ;;
+    *) echo "FAIL ir_call_namesake_arity(ir-took): the derived eq not selected from the IR"; fail=1 ;;
+  esac
+}
+narrow_pointer_owners_held_test() {
+  local d="$T/narrow_pointer_owners_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_pointer_owners_held_test: scratch"; fail=1; return; }
+  cat > "$d/narrow_pointer_owners.al" <<'EOF'
+## Types §6.4: `q := [u8(1), u8(2)]` holds one byte per element whatever else its function does, and a reader the
+## legacy emitters build (it holds an `f64`) copies the pointer before it loads. Each `own_…` adds one construct
+## the shared IR came to build, so its array took that layout under a reader that moved a word.
+f := fn(r : ptr(u8), k : u8) -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  p := r
+  if deref(p) == k { 42 } else { 1 }
+}
+P := struct { a : u64, b : u64 }
+PN := struct { a : u64, b : u8 }
+E := enum { A, B(u64) }
+Er := enum { Bad, Odd(u64) }
+Box := fn(T : type) -> type { struct { a : T, b : T } }
+VE := enum { V(Slice(u64)), N }
+Lease := @owning struct { id : u64, n : u64 }
+opt := fn(x : u64) -> Option(u64) { if x == 0 { return Option(u64).None } ; Option(u64).Some(x) }
+res := fn(x : u64) -> Result(P, Er) { if x == 0 { return Result(P, Er).Err(Er.Bad) } ; Result(P, Er).Ok(P(a = x, b = 1)) }
+id := fn(T : type, v : T) -> T { v }
+idd := fn(T : type, v : T) -> T { id(T, v) }
+adv := fn(in out n : u64, T : type, t : T) -> T { n = n + 1 ; t }
+sto := fn(T : type, out r : T, v : T) { r = v }
+put := fn(T : type, p : ptr(mut T), v : T) { deref(p) = v }
+kind := fn(T : type, v : T) -> u64 { comptime match typeinfo(T) { Struct(fs) => { return 2 } ; _ => { return 3 } } }
+cnt := fn(T : type, v : T) -> u64 { mut r : u64 = 0 ; comptime for f in typeinfo(T).fields { r = r + 1 } ; r }
+@inline inl := fn(T : type, x : T) -> T { x }
+mk := fn(T : type, a : T, b : T) -> Box(T) { Box(T)(a = a, b = b) }
+fst := fn(T : type, p : ptr(Box(T))) -> T { p.a }
+chk := fn(T : type, v : T) -> Result(u64, Er) { Result(u64, Er).Ok(2) }
+tot := fn(xs : Slice(u64)) -> u64 { u64(xs.len) }
+rdb := fn(p : ptr(bool)) -> bool { deref(p) }
+wr16 := fn(p : ptr(mut i16)) { deref(p) = 2 }
+strs := fn(xs : Slice(str)) -> u64 { u64(xs.len) }
+ven := fn(v : VE) -> u64 { match v { V(s) => { return u64(s.len) } ; N => { return 0 } } }
+fv := fn(T : type, v : T) -> u64 { 2 }
+own_ctrl := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n : u64 = 2
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_forarr := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_forarr2 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 2] = [5, 6]
+  mut n : u64 = 0
+  for x in ys { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fview := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 2] = [5, 6]
+  mut n : u64 = 0
+  for x in ys[0 .. 2] { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fstruct := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [P; 2] = [P(a = 1, b = 1), P(a = 2, b = 2)]
+  mut n : u64 = 0
+  for x in ys { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupu := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := (2, 6)
+  n := u64(t.0)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t : (u8, u8) = (2, 6)
+  n := u64(t.0)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupm := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t : (u8, u64) = (1, 2)
+  n := t.1
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupm2 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := (u8(1), u64(2))
+  n := t.1
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_arrlit := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := [2, 6]
+  n := u64(t[0])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_neg := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := [3, 2 - 9]
+  n := if t[1] == -7 { u64(2) } else { u64(0) }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_constfold := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n : u64 = 3 - 8 + 7
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_unwrap := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := opt(2).unwrap()
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_unwrapv := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  o := opt(2)
+  n := o.unwrap()
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_expect := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := opt(2).expect("x")
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_expectP := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  p := res(2).expect("x")
+  n := p.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_matchres := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  r := res(2)
+  mut n : u64 = 0
+  match r { Ok(p) => { n = p.a } ; Err(e) => { n = 9 } }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_id := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := id(u64, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_idd := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := idd(u64, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_ids := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  p := id(P, P(a = 2, b = 3))
+  n := p.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_iddP := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  p := idd(P, P(a = 2, b = 3))
+  n := p.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_idu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := u64(id(u8, 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_idstr := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  s := id(str, "ab")
+  n := u64(s.len)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_adv := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 1
+  t := adv(n, u32, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_sto := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  sto(u64, n, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_put := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  put(u64, ptr(mut n), 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_putu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut m : u8 = 0
+  put(u8, ptr(mut m), 2)
+  n := u64(m)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_kind := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := kind(P, P(a = 1, b = 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cnt := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := cnt(P, P(a = 1, b = 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cfor := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  comptime for i in 0 .. 2 { n = n + 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cforty := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  comptime for f in typeinfo(P).fields { n = n + 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_inl := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := inl(u64, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_mk := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  b := mk(u64, 2, 3)
+  n := b.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_autoref2 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  b := Box(u64)(a = 2, b = 3)
+  n := fst(u64, ptr(b))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_chk := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  r := chk(u8, 3)
+  mut n : u64 = 0
+  match r { Ok(v) => { n = v } ; Err(e) => { n = 9 } }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_slice := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 3] = [1, 2, 3]
+  v := ys[0 .. 3]
+  n := tot(v[1 .. 3])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_slicert := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 3] = [1, 2, 3]
+  mut k : usize = 1
+  n := tot(ys[k .. 3])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_takenb := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut b := true
+  n := if rdb(ptr(b)) { u64(2) } else { u64(0) }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_taken16 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut b : i16 = 1
+  wr16(ptr(mut b))
+  n := u64(b)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_takenu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut b : u8 = 2
+  pb := ptr(mut b)
+  deref(pb) = 2
+  n := u64(b)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_strs := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  xs : [str; 2] = ["a", "b"]
+  n := strs(xs[0 .. 2])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_ven := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 2] = [1, 2]
+  n := ven(VE.V(ys[0 .. 2]))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_sizeE := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := u64(size(E)) / 8
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_alignE := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := u64(align(E)) / 4
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_forget := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  l := Lease(id = 1, n = 2)
+  n := l.n
+  forget(l)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_eq := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := if eq(P, P(a = 1, b = 2), P(a = 1, b = 2)) { u64(2) } else { u64(0) }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_vec := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut m := std::os::arena(65536).expect("arena")
+  mut ar := m.region()
+  mut v := alloc::vec::new(u32, ptr(ar))
+  r := v.push(2).expect("push")
+  n := u64(v.at(0))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cmpif := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  comptime if (match typeinfo(P) { Struct(_) => true ; _ => false }) { n = 2 } else { n = 3 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fvE := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(E, E.B(3))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fvR := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(Result(u64, Er), Result(u64, Er).Ok(3))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fvO := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(Option(u64), opt(3))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_nest := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(Box(u8), Box(u8)(a = 1, b = 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_try1 := fn() -> Result(u64, Er) {
+  q := [u8(1), u8(2)]
+  p := res(2)?
+  n := p.a
+  if n != 2 { return Result(u64, Er).Ok(2) }
+  Result(u64, Er).Ok(f(unchecked bitcast(ptr(u8), ptr(q)), u8(1)))
+}
+end_try1 := fn() -> u64 { match own_try1() { Ok(v) => { return v } ; Err(e) => { return 3 } } }
+own_try2 := fn() -> Result(u64, Er) {
+  q := [u8(1), u8(2)]
+  n := res(2)?.a
+  if n != 2 { return Result(u64, Er).Ok(2) }
+  Result(u64, Er).Ok(f(unchecked bitcast(ptr(u8), ptr(q)), u8(1)))
+}
+end_try2 := fn() -> u64 { match own_try2() { Ok(v) => { return v } ; Err(e) => { return 3 } } }
+own_try3 := fn() -> Result(u64, Er) {
+  q := [u8(1), u8(2)]
+  n := chk(u8, 1)?
+  if n != 2 { return Result(u64, Er).Ok(2) }
+  Result(u64, Er).Ok(f(unchecked bitcast(ptr(u8), ptr(q)), u8(1)))
+}
+end_try3 := fn() -> u64 { match own_try3() { Ok(v) => { return v } ; Err(e) => { return 3 } } }
+own_gen1 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen1 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen1(u64, 3)
+}
+own_gen2 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen2 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen2(P, P(a = 1, b = 2))
+}
+own_gen3 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen3 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen3(u8, 3)
+}
+own_gen4 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen4 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen4(Box(u64), Box(u64)(a = 1, b = 2))
+}
+own_gen5 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen5 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen5(E, E.B(3))
+}
+own_gen6 := fn(T : type, p : ptr(T)) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen6 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen6(P, ptr(w))
+}
+own_gen7 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen7 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen7(str, "ab")
+}
+own_gen8 := fn(T : type, v : Box(T)) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen8 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen8(u64, Box(u64)(a = 1, b = 2))
+}
+own_gen9 := fn(T : type, in out v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen9 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen9(P, w)
+}
+own_gen10 := fn(T : type, v : Option(T)) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen10 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen10(u64, opt(3))
+}
+@inline own_inl2 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_inl2 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_inl2(u64, 3)
+}
+main := fn() -> u64 {
+  if own_ctrl() != 42 { return 1 }
+  if own_forarr() != 42 { return 2 }
+  if own_forarr2() != 42 { return 3 }
+  if own_fview() != 42 { return 4 }
+  if own_fstruct() != 42 { return 5 }
+  if own_tupu() != 42 { return 6 }
+  if own_tupu8() != 42 { return 7 }
+  if own_tupm() != 42 { return 8 }
+  if own_tupm2() != 42 { return 9 }
+  if own_arrlit() != 42 { return 10 }
+  if own_neg() != 42 { return 11 }
+  if own_constfold() != 42 { return 12 }
+  if own_unwrap() != 42 { return 13 }
+  if own_unwrapv() != 42 { return 14 }
+  if own_expect() != 42 { return 15 }
+  if own_expectP() != 42 { return 16 }
+  if own_matchres() != 42 { return 17 }
+  if own_id() != 42 { return 18 }
+  if own_idd() != 42 { return 19 }
+  if own_ids() != 42 { return 20 }
+  if own_iddP() != 42 { return 21 }
+  if own_idu8() != 42 { return 22 }
+  if own_idstr() != 42 { return 23 }
+  if own_adv() != 42 { return 24 }
+  if own_sto() != 42 { return 25 }
+  if own_put() != 42 { return 26 }
+  if own_putu8() != 42 { return 27 }
+  if own_kind() != 42 { return 28 }
+  if own_cnt() != 42 { return 29 }
+  if own_cfor() != 42 { return 30 }
+  if own_cforty() != 42 { return 31 }
+  if own_inl() != 42 { return 32 }
+  if own_mk() != 42 { return 33 }
+  if own_autoref2() != 42 { return 34 }
+  if own_chk() != 42 { return 35 }
+  if own_slice() != 42 { return 36 }
+  if own_slicert() != 42 { return 37 }
+  if own_takenb() != 42 { return 38 }
+  if own_taken16() != 42 { return 39 }
+  if own_takenu8() != 42 { return 40 }
+  if own_strs() != 42 { return 41 }
+  if own_ven() != 42 { return 141 }
+  if own_sizeE() != 42 { return 142 }
+  if own_alignE() != 42 { return 143 }
+  if own_forget() != 42 { return 144 }
+  if own_eq() != 42 { return 145 }
+  if own_vec() != 42 { return 146 }
+  if own_cmpif() != 42 { return 147 }
+  if own_fvE() != 42 { return 148 }
+  if own_fvR() != 42 { return 149 }
+  if own_fvO() != 42 { return 150 }
+  if own_nest() != 42 { return 151 }
+  if end_try1() != 42 { return 152 }
+  if end_try2() != 42 { return 153 }
+  if end_try3() != 42 { return 154 }
+  if end_gen1() != 42 { return 155 }
+  if end_gen2() != 42 { return 156 }
+  if end_gen3() != 42 { return 157 }
+  if end_gen4() != 42 { return 158 }
+  if end_gen5() != 42 { return 159 }
+  if end_gen6() != 42 { return 160 }
+  if end_gen7() != 42 { return 161 }
+  if end_gen8() != 42 { return 162 }
+  if end_gen9() != 42 { return 163 }
+  if end_gen10() != 42 { return 164 }
+  if end_inl2() != 42 { return 165 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run narrow_pointer_owners 42
+}
+narrow_pointer_shapes_held_test() {
+  local d="$T/narrow_pointer_shapes_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_pointer_shapes_held_test: scratch"; fail=1; return; }
+  cat > "$d/narrow_pointer_shapes.al" <<'EOF'
+## Types §6.4, Memory §1.6: a load or store through a pointer moves the pointee's width, however the pointer
+## was reached. Every reader and writer here holds an `f64`, so the legacy emitters build it; `main`'s arrays
+## are laid out by the shared IR, one byte per element.
+A_u8 := u8
+B_u8 := ptr(u8)
+C_u8 := ptr(mut u8)
+H_u8 := struct { p : ptr(u8), n : u64 }
+M_u8 := struct { p : ptr(mut u8), n : u64 }
+same_u8 := fn(p : ptr(u8)) -> ptr(u8) { p }
+rd_copy_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p := r ; deref(p) == k }
+wr_copy_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p := r ; deref(p) = v }
+rd_note_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p : ptr(u8) = r ; deref(p) == k }
+wr_note_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p : ptr(mut u8) = r ; deref(p) = v }
+rd_field_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; s := H_u8(p = r, n = 1) ; deref(s.p) == k }
+wr_field_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; s := M_u8(p = r, n = 1) ; deref(s.p) = v }
+rd_twice_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; mut r2 := r ; pp : ptr(ptr(u8)) = ptr(r2) ; deref(deref(pp)) == k }
+wr_twice_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; mut r2 := r ; pp : ptr(mut ptr(mut u8)) = ptr(mut r2) ; deref(deref(pp)) = v }
+rd_alias_u8 := fn(r : ptr(A_u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_alias_u8 := fn(r : ptr(mut A_u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_whole_u8 := fn(r : B_u8, k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_whole_u8 := fn(r : C_u8, v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_spaces_u8 := fn(r : ptr( u8 ), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_spaces_u8 := fn(r : ptr( mut u8 ), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_call_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(same_u8(r)) == k }
+rd_some_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; o := Option(ptr(u8)).Some(r) ; match o { Some(p) => { return deref(p) == k }; None => {} } ; false }
+own_u8 := fn() -> u64 {
+  mut q := [u8(1), u8(2), u8(3)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 3 { return 1 }
+  p := unchecked bitcast(ptr(mut u8), ptr(mut q))
+  if not rd_copy_u8(p, 1) { return 2 }
+  if not rd_note_u8(p, 1) { return 3 }
+  if not rd_field_u8(p, 1) { return 4 }
+  if not rd_twice_u8(p, 1) { return 5 }
+  if not rd_alias_u8(p, 1) { return 6 }
+  if not rd_whole_u8(p, 1) { return 7 }
+  if not rd_spaces_u8(p, 1) { return 8 }
+  if not rd_call_u8(p, 1) { return 9 }
+  if not rd_some_u8(p, 1) { return 10 }
+  wr_copy_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 11 }
+  q[0] = 1
+  wr_note_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 12 }
+  q[0] = 1
+  wr_field_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 13 }
+  q[0] = 1
+  wr_twice_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 14 }
+  q[0] = 1
+  wr_alias_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 15 }
+  q[0] = 1
+  wr_whole_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 16 }
+  q[0] = 1
+  wr_spaces_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 17 }
+  q[0] = 1
+  0
+}
+A_i8 := i8
+B_i8 := ptr(i8)
+C_i8 := ptr(mut i8)
+H_i8 := struct { p : ptr(i8), n : u64 }
+M_i8 := struct { p : ptr(mut i8), n : u64 }
+same_i8 := fn(p : ptr(i8)) -> ptr(i8) { p }
+rd_copy_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p := r ; deref(p) == k }
+wr_copy_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p := r ; deref(p) = v }
+rd_note_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p : ptr(i8) = r ; deref(p) == k }
+wr_note_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p : ptr(mut i8) = r ; deref(p) = v }
+rd_field_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; s := H_i8(p = r, n = 1) ; deref(s.p) == k }
+wr_field_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; s := M_i8(p = r, n = 1) ; deref(s.p) = v }
+rd_twice_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; mut r2 := r ; pp : ptr(ptr(i8)) = ptr(r2) ; deref(deref(pp)) == k }
+wr_twice_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; mut r2 := r ; pp : ptr(mut ptr(mut i8)) = ptr(mut r2) ; deref(deref(pp)) = v }
+rd_alias_i8 := fn(r : ptr(A_i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_alias_i8 := fn(r : ptr(mut A_i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_whole_i8 := fn(r : B_i8, k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_whole_i8 := fn(r : C_i8, v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_spaces_i8 := fn(r : ptr( i8 ), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_spaces_i8 := fn(r : ptr( mut i8 ), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_call_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(same_i8(r)) == k }
+rd_some_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; o := Option(ptr(i8)).Some(r) ; match o { Some(p) => { return deref(p) == k }; None => {} } ; false }
+own_i8 := fn() -> u64 {
+  mut q := [i8(1), i8(2), i8(3)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 3 { return 1 }
+  p := unchecked bitcast(ptr(mut i8), ptr(mut q))
+  if not rd_copy_i8(p, 1) { return 2 }
+  if not rd_note_i8(p, 1) { return 3 }
+  if not rd_field_i8(p, 1) { return 4 }
+  if not rd_twice_i8(p, 1) { return 5 }
+  if not rd_alias_i8(p, 1) { return 6 }
+  if not rd_whole_i8(p, 1) { return 7 }
+  if not rd_spaces_i8(p, 1) { return 8 }
+  if not rd_call_i8(p, 1) { return 9 }
+  if not rd_some_i8(p, 1) { return 10 }
+  wr_copy_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 11 }
+  q[0] = 1
+  wr_note_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 12 }
+  q[0] = 1
+  wr_field_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 13 }
+  q[0] = 1
+  wr_twice_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 14 }
+  q[0] = 1
+  wr_alias_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 15 }
+  q[0] = 1
+  wr_whole_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 16 }
+  q[0] = 1
+  wr_spaces_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 17 }
+  q[0] = 1
+  0
+}
+main := fn() -> u64 {
+  if own_u8() != 0 { return own_u8() }
+  if own_i8() != 0 { return 50 + own_i8() }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run narrow_pointer_shapes 42
+}
+narrow_pointer_signed_held_test() {
+  local d="$T/narrow_pointer_signed_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_pointer_signed_held_test: scratch"; fail=1; return; }
+  cat > "$d/narrow_pointer_signed.al" <<'EOF'
+## Types §6.4, Memory §1.6 "Store": a store through a pointer to a signed type writes that type's bytes and no
+## others, and the place it wrote reads back as that value: in a comparison, as an argument, in a copy, through
+## `in out`, as a C argument and inside a larger value. Every function here holds an `f64`, so the legacy
+## emitters build it.
+S := struct { h : [u8; 2], a : u64, b : i16, c : u64 }
+R := struct { p : ptr(mut i8), n : u64 }
+w8 := fn(p : ptr(mut i8), v : i8) { z : f64 = 1.0; if z > 2.0 { return }; deref(p) = v }
+w16 := fn(p : ptr(mut i16), v : i16) { z : f64 = 1.0; if z > 2.0 { return }; q := p; deref(q) = v }
+w32 := fn(p : ptr(mut i32), v : i32) { z : f64 = 1.0; if z > 2.0 { return }; deref(p) = v }
+wr := fn(r : R, v : i8) { z : f64 = 1.0; if z > 2.0 { return }; deref(r.p) += v }
+wide := fn(x : i8) -> i64 { z : f64 = 1.0; if z > 2.0 { return 9 }; i64(x) }
+neg := fn(in out x : i32) { z : f64 = 1.0; if z > 2.0 { return }; x = 0 - x }
+some := fn(x : i8) -> Option(i8) { z : f64 = 1.0; if z > 2.0 { return Option(i8).None }; Option(i8).Some(x) }
+cw := @abi(c) fn(x : i32, y : i32) -> i64 { z : f64 = 1.0; if z > 2.0 { return 9 }; i64(x) + i64(y) }
+locals := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  mut x : i8 = 5
+  w8(ptr(mut x), -5)
+  if x != -5 { return 1 }
+  if x > 0 { return 2 }
+  if wide(x) != -5 { return 3 }
+  y := x
+  if i64(y) + 6 != 1 { return 4 }
+  match some(x) { Some(v) => { if v != -5 { return 5 } }; None => { return 6 } }
+  w8(ptr(mut x), 7)
+  if x != 7 or wide(x) != 7 { return 7 }
+  wr(R(p = ptr(mut x), n = 1), -9)
+  if x != -2 { return 8 }
+  mut c : i32 = 70000
+  w32(ptr(mut c), -70000)
+  if cw(c, 1) != -69999 { return 10 }
+  neg(c)
+  if c != 70000 { return 11 }
+  0
+}
+elems := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  mut q := [i16(1), i16(2), i16(3)]
+  w16(ptr(mut q[1]), -300)
+  if q[0] != 1 or q[1] != -300 or q[2] != 3 { return 1 }
+  r : [i16; 3] = q
+  if r[1] != -300 or i64(r[1]) + 301 != 1 { return 2 }
+  mut s := S(h = [1, 2], a = 7, b = 5, c = 9)
+  w16(ptr(mut s.b), -6)
+  if s.a != 7 or s.b != -6 or s.c != 9 { return 3 }
+  t := s
+  if t.b >= 0 { return 4 }
+  0
+}
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if locals() != 0 { return locals() }
+  if elems() != 0 { return 20 + elems() }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run narrow_pointer_signed 42
+}
+byte_array_address_held_test() {
+  local d="$T/byte_array_address_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL byte_array_address_held_test: scratch"; fail=1; return; }
+  cat > "$d/byte_array_address.al" <<'EOF'
+## Memory §4.3: the address of a local byte array in a function the legacy emitters build is that of its first
+## element.
+rd := fn(p : ptr(u8)) -> u8 { deref(p) }
+wr := fn(p : ptr(mut i8), v : i8) { z : f64 = 1.0; if z > 2.0 { return }; deref(p) = v }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  q : [u8; 3] = [5, 6, 7]
+  if rd(unchecked bitcast(ptr(u8), ptr(q))) != 5 { return 1 }
+  mut l : [i8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+  wr(unchecked bitcast(ptr(mut i8), ptr(mut l)), -5)
+  if l[0] != -5 or l[1] != 2 or l[8] != 9 { return 2 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run byte_array_address 42
 }
 comptime_for_nested_bound_held_test() {
   local d="$T/comptime_for_nested_bound_held_test"
@@ -12196,9 +13011,7 @@ check_ir_took ir_spelling_across_modules main
 ## #1994 slice 18: an `@inline` generic is substituted at its call sites, never called (Codegen 3.5 item 3).
 run ir_inline_instance 42
 check_ir_took ir_inline_instance main plain read__u64 read__u8
-if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
-  echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
-fi
+ir_inline_instance_no_call_held_test
 ## #1994 slice 17: a store through a pointer whose type only sema recorded, and `size`/`align` of an enum.
 run ir_store_recorded_pointee 42
 check_ir_took ir_store_recorded_pointee area last put__ir_store_recorded_pointee__Kind
@@ -12209,10 +13022,7 @@ comptime_for_nested_bound_held_test
 ## #1994 slice 15: a generic call beside a non-generic function of its name with another number of arguments.
 run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
-case " $("$CC" x86-ir "$E2E_TEST/ir_call_namesake_arity.al" 2>/dev/null | ir_selected base__derive)" in
-  *" eq__ir_call_namesake_arity__Out "*) echo "ok   ir_call_namesake_arity(ir-took): the derived eq selected from the shared IR on x86_64" ;;
-  *) echo "FAIL ir_call_namesake_arity(ir-took): the derived eq not selected from the IR"; fail=1 ;;
-esac
+ir_call_namesake_arity_derived_held_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
@@ -12244,6 +13054,13 @@ try_multiword_value_held_test
 ## #549: a store through a pointer to an unsigned type or `bool` narrower than a word, then with the
 ## owners of its targets left on the legacy emitter.
 ir_ptr_narrow_store_held_test
+## #549: a legacy load or store through a pointer moves the pointee's width by sema's record: under 66 owners the
+## IR builds, for every way to reach the pointer, for signed places (a control: also right before), and through
+## the address of a legacy byte array.
+narrow_pointer_owners_held_test
+narrow_pointer_shapes_held_test
+narrow_pointer_signed_held_test
+byte_array_address_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
