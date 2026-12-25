@@ -2825,17 +2825,7 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
     mut v : usize = 0
     if ap_cand(decls, src, d) {
       v = 1
-      ## An `@export`ed function has foreign callers; a name that is not an identifier (an operator glyph)
-      ## is called through a spelling the scan below does not see.
-      named := d.name_len > 0 and lower_layout::ll_ident_byte(src, d.name_start)
-      ## A synthesized name or a `@convert` is called where its name is not written (the band comment).
-      if lower::export_name(src, d.name_start, d.name_len).n != 0 or not named {
-        v = 2
-      } else if ap_synth_name(src, d.name_start, d.name_len) or lower::fn_is_convert(src, d.name_start, d.name_len) {
-        v = 2
-      } else {
-        q := wb_push(cands, a, i)
-      }
+      if ap_unseen(src, d) { v = 2 } else { q := wb_push(cands, a, i) }
     }
     k1 := wb_push(w, a, v)
     k2 := wb_push(m, a, 0)
@@ -2852,6 +2842,55 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
   ap_scan(decls, src, w, e, a, cands, offs, lens)
   ap_walk(decls, w, e, cands, src, a)
   wb_len(e) > 0
+}
+## Whether `d` may have a caller the scans below do not see. An `@export`ed function has foreign callers; a
+## name that is not an identifier (an operator glyph) is called through a spelling the text does not show;
+## a synthesized name or a `@convert` is called where its name is not written (the band comment).
+ap_unseen := fn(src : ptr(u8), d : Decl) -> bool {
+  if d.name_len == 0 or not lower_layout::ll_ident_byte(src, d.name_start) { return true }
+  lower::export_name(src, d.name_start, d.name_len).n != 0 or ap_synth_name(src, d.name_start, d.name_len)
+    or lower::fn_is_convert(src, d.name_start, d.name_len)
+}
+## #1992: the callers of the declarations `w` marks 1, for a plan of the selector's own: pairs (callee,
+## caller) in `e`, found as the plan above finds its own. A candidate with a caller no pair can name is set
+## to 2, and so is every candidate when there is no source map to find callers with.
+pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf), e : ptr(mut WBuf)) {
+  cands := wb_new(a, 8)
+  mut i : usize = 0
+  while i < wb_len(w) {
+    if wb_get(w, i) == 1 {
+      if ap_unseen(src, deref(lower_ctx::decl_get(decls, i))) { ap_hold(w, i) } else { q := wb_push(cands, a, i) }
+    }
+    i = i + 1
+  }
+  mut mapped := false
+  oso : Option(ptr(rt::Vec)) = IR_SM_OFFS
+  lso : Option(ptr(rt::Vec)) = IR_SM_LENS
+  match oso {
+    Some(offs) => {
+      match lso {
+        Some(lens) => {
+          mapped = true
+          ap_scan(decls, src, w, e, a, cands, offs, lens)
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  if not mapped {
+    i = 0
+    while i < wb_len(cands) {
+      ap_hold(w, wb_get(cands, i))
+      i = i + 1
+    }
+    return
+  }
+  ## `AP_TREE` reports on the plan above, not on this one.
+  tree : Option(ptr(mut WBuf)) = AP_TREE
+  AP_TREE = Option(ptr(mut WBuf)).None
+  ap_walk(decls, w, e, cands, src, a)
+  AP_TREE = tree
 }
 ## The end of the string or character literal that opens at `p` (Grammar §2.4), or `hi`: `lexrt::lex_rt`'s
 ## rule, a backslash taking the next byte with it.

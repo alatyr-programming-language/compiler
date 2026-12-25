@@ -5557,6 +5557,7 @@ tool17_target_kind_test() {
   obj="$p/target/debug/tool17-kind-object.o"
   objs="$obj.s"
   if [ "$rc" = 0 ] && [ -f "$obj" ] && nm "$obj" 2>/dev/null | grep -qE ' T api__probe$' \
+    && nm "$obj" 2>/dev/null | grep -qE ' T api__sum8$' \
     && grep -qF 'movq $20' "$objs" && grep -qF 'movq $22' "$objs" \
     && ! grep -qF 'movq $200' "$objs" && ! grep -qF 'movq $220' "$objs"; then
     echo "ok   tool17_target_kind: object ==/!= selected object branch"
@@ -5571,6 +5572,7 @@ tool17_target_kind_test() {
   lib="$p/target/debug/libtool17-kind.a"
   libs="$p/target/debug/libtool17-kind.a.o.s"
   if [ "$rc" = 0 ] && [ -f "$lib" ] && ar t "$lib" 2>/dev/null | grep -qF 'libtool17-kind.a.o' \
+    && nm "$lib" 2>/dev/null | grep -qE ' T api__sum8$' \
     && grep -qF 'movq $20' "$libs" && grep -qF 'movq $22' "$libs" \
     && ! grep -qF 'movq $200' "$libs" && ! grep -qF 'movq $220' "$libs"; then
     echo "ok   tool17_target_kind: static_lib ==/!= selected archive branch"
@@ -5604,6 +5606,7 @@ tool17_target_kind_test() {
   if [ "$rc" = 0 ] && [ -f "$lib" ] \
     && readelf -h "$lib" 2>/dev/null | grep -qE 'Type:[[:space:]]+DYN[[:space:]]+\(Shared object file\)' \
     && nm -D "$lib" 2>/dev/null | grep -qE ' T api__probe$' \
+    && nm -D "$lib" 2>/dev/null | grep -qE ' T api__sum8$' \
     && ! nm "$lib" 2>/dev/null | grep -qE ' [Tt] _start$'; then
     echo "ok   tool17_target_kind: shared_lib emits default .so with pub surface and no entry"
   else
@@ -6940,6 +6943,17 @@ ir_cross() { # name, want, fn...
   _e2e_exec "$out" >/dev/null 2>&1; got=$?
   if _e2e_runtime_failure "$name(ir-cross $*)" "$got"; then return; fi
   if [ "$got" = "$want" ]; then echo "ok   $name(ir-cross): $* on legacy, the rest from the IR: $got"; else echo "FAIL $name(ir-cross $*): got $got want $want"; fail=1; fi
+}
+
+## #1992: which bodies `ir_narrow_sole` is emitted with: the IR-built copy (`.irv`) of every function with a
+## narrow view, and the legacy one only of those a legacy function may call.
+ir_narrow_sole_test() {
+  local asm="$T/e2e_ir_narrow_sole_took.s" f bad=""
+  "$CC" x86-ir "$E2E_TEST/ir_narrow_sole.al" > "$asm" 2>/dev/null || { echo "FAIL ir_narrow_sole(labels): emit"; fail=1; return; }
+  for f in sum8 pick inner outer under both; do grep -q "^ir_narrow_sole__$f\.irv:\$" "$asm" || bad="$bad no-copy:$f"; done
+  for f in sum8 pick inner outer; do ! grep -q "^ir_narrow_sole__$f:\$" "$asm" || bad="$bad legacy:$f"; done
+  for f in under both; do grep -q "^ir_narrow_sole__$f:\$" "$asm" || bad="$bad no-legacy:$f"; done
+  if [ -z "$bad" ]; then echo "ok   ir_narrow_sole(labels): one body without a legacy caller, two beside one"; else echo "FAIL ir_narrow_sole(labels):$bad"; fail=1; fi
 }
 
 ## #2288: a struct payload an arm binds is a copy (Memory §5.9): an arm that assigns the matched variable does
@@ -11295,6 +11309,10 @@ ir_cross ir_inst_sret 42 seven mk same spill
 check_ir_took gen_sret_wide_return main
 check_ir_took sret_discard_generic main
 check_ir_took rv64_sret_call_paths direct sink main
+## #1992: a function with a narrow view in its signature is emitted once, from the IR, when no legacy
+## function can call it; beside a legacy caller its legacy body stays.
+run ir_narrow_sole 42
+ir_narrow_sole_test
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz

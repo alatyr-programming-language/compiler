@@ -1643,7 +1643,6 @@ wasm	test/issue1507_da_nested_elem_after_whole.al	run/134	#1194
 wasm	test/issue1514_word_array_range_slice.al	run/134	#1288
 wasm	test/issue1565_comment_names_callee.al	run/134	#1191
 wasm	test/issue1622_narrow_view_legacy_reslice.al	run/134	#1288
-wasm	test/issue1639_global_struct_place.al	run/134	#1692
 wasm	test/issue1654_generic_enum_field_return.al	run/134	#1654
 wasm	test/issue1684_out_u8_elem_last.al	run/134	#1692
 wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692

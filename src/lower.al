@@ -31426,6 +31426,10 @@ library_api_root := fn(src : ptr(u8), d : Decl) -> bool {
   decl_is_pub(src, d.name_start) or export_name(src, d.name_start, d.name_len).n != 0
 }
 
+## Whether `d` is an API root of the library being built (object, static or shared): foreign code may name
+## its label whatever the package itself calls, so its definition under that label always stays.
+library_root_held := fn(src : ptr(u8), d : Decl) -> bool { LIBRARY_MODE != 0 and library_api_root(src, d) }
+
 ## Whether a path-derived declaration symbol must be visible outside the current object. A split
 ## executable still needs every cross-module target global until the split linker grows explicit
 ## hidden-symbol plumbing; a library object/archive exports only the source-level public surface.
@@ -35374,7 +35378,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## #1622: x86's narrow-view boundary (`x86_isel_plan`): which functions with a narrow-element view in
   ## their signature get an IR-built copy. Its table is reserved here, before `emit_hw`, for the same
   ## reason; a program with no such function (the self-host build) reserves nothing.
-  if X86_IR_SELECT { x86_isel_plan(decls, sb, src, mar) }
+  if X86_IR_SELECT { x86_isel_plan(decls, sb, src, mar, rb) }
   emit_hw := mar.off
   ## slice 1c-β span-table cursors: `sp_n` = spans recorded so far, `sp_prev` = the byte offset at which
   ## the CURRENT (not-yet-closed) span began. Each boundary closes the previous span (writes its len) and
