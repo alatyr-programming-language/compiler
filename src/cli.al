@@ -4792,6 +4792,351 @@ amb_slice_type_at := fn(src : str, i : usize, n : usize) -> bool {
   false
 }
 
+## ---- Which base-prelude names does a program USE? (#2266, #642, #1244)
+##
+## The prelude is loaded by reading the program's text, so a word has to be judged before names are
+## resolved. A word is a use only where the program itself does not say what it is (Declarations §5,
+## §6.1), and the judgement errs one way: a use that is missed leaves the name unbound, a loud refusal and
+## what the program got before; a binding that is taken for a use would change a program that ran.
+##
+##   - A module-level binding, an enum variant or a module file of that name takes the word away from the
+##     whole program (`AmbUse.bound`).
+##   - Inside one module-level item, any binding of the word (a local, a parameter, a field, a loop, match,
+##     `is` or destructuring name) takes it away from that item.
+##   - A field access, a named argument, an assignment, an attribute and the tail of a path are no uses.
+##     The path names its module's own member (Modules §2). A method call is one only when the program
+##     has no field of that name.
+##   - A type that only stands in type positions (`s : Slice(u8)`) is a weak use: a package that wrote one
+##     and never made such a value ran without the prelude. It asks for the prelude only while the program
+##     binds none of the names the prelude declares.
+##
+## One bit per word; the overflow-policy families (`wrapping_…`) share one.
+AMB_OPTION : u64 = 1
+AMB_RESULT : u64 = 2
+AMB_ARENA : u64 = 4
+AMB_ALLOC_ERROR : u64 = 8
+AMB_ARENA_OVER : u64 = 16
+AMB_ASSERT : u64 = 32
+AMB_CMP : u64 = 64
+AMB_U128 : u64 = 512
+AMB_UINT : u64 = 1024
+AMB_SLICE : u64 = 2048
+AMB_CHAR : u64 = 4096
+AMB_PRINT : u64 = 8192
+AMB_POLICY : u64 = 32768
+AmbUse := struct { used : u64, weak : u64, bound : u64, methods : u64, fields : u64 }
+
+## The bit of a word, 0 for any other. `min`, `max` and `clamp` are three bits from `AMB_CMP` up, `print`
+## and `println` two from `AMB_PRINT` up: they are bound one by one and loaded together.
+amb_name_bit := fn(w : str) -> u64 {
+  if w == "Option" { return AMB_OPTION }
+  if w == "Result" { return AMB_RESULT }
+  if w == "Arena" { return AMB_ARENA }
+  if w == "AllocError" { return AMB_ALLOC_ERROR }
+  if w == "arena_over" { return AMB_ARENA_OVER }
+  if w == "assert" { return AMB_ASSERT }
+  if w == "min" { return AMB_CMP }
+  if w == "max" { return AMB_CMP * 2 }
+  if w == "clamp" { return AMB_CMP * 4 }
+  if w == "u128" { return AMB_U128 }
+  if w == "uint" { return AMB_UINT }
+  if w == "Slice" { return AMB_SLICE }
+  if w == "char" { return AMB_CHAR }
+  if w == "print" { return AMB_PRINT }
+  if w == "println" { return AMB_PRINT * 2 }
+  n := w.len
+  if amb_lit_at(w, 0, n, "wrapping_") or amb_lit_at(w, 0, n, "saturating_") or amb_lit_at(w, 0, n, "checked_") or amb_lit_at(w, 0, n, "overflowing_") { return AMB_POLICY }
+  0
+}
+## `a` without the bits of `b`.
+amb_without := fn(a : u64, b : u64) -> u64 { a ^ (a & b) }
+
+## The text of token `i`; empty at the end of the file.
+amb_tok := fn(toks : rt::Vec, i : usize, src : str) -> str {
+  h := unchecked bitcast(ptr(mut u8), rt::vec_get(toks, i))   ## unchecked-ok: `lexrt`'s token record handle
+  str_at(src.ptr + rt::rec_get(h, 1), rt::rec_get(h, 2))
+}
+## Where token `i` starts.
+amb_tok_at := fn(toks : rt::Vec, i : usize) -> usize {
+  h := unchecked bitcast(ptr(mut u8), rt::vec_get(toks, i))   ## unchecked-ok: `lexrt`'s token record handle
+  rt::rec_get(h, 1)
+}
+## Does a line end in `src[from..to]`?
+amb_line_ends := fn(src : str, from : usize, to : usize) -> bool {
+  mut i := from
+  while i < to {
+    if bytes(src)[i] == 10 { return true }
+    i += 1
+  }
+  false
+}
+
+## The token after the bracket that closes the one at token `i`; empty when `i` opens none.
+amb_after_args := fn(toks : rt::Vec, nt : usize, i : usize, src : str) -> str {
+  if amb_tok(toks, i, src) != "(" { return "" }
+  mut depth : usize = 0
+  mut j := i
+  while j < nt {
+    t := amb_tok(toks, j, src)
+    if t == "(" { depth += 1 }
+    if t == ")" {
+      depth -= 1
+      if depth == 0 { return amb_tok(toks, j + 1, src) }
+    }
+    j += 1
+  }
+  ""
+}
+
+## What an occurrence of a word that nothing around it binds says about the prelude.
+AmbHow := enum { AmbNoUse, AmbWeak, AmbStrong }
+## `prev` and `next` are the tokens beside the word, `after` the one behind its argument list, `lead` says that
+## it begins a line, `member` that it stands in a struct's body.
+amb_how := fn(bit : u64, src : str, at : usize, prev : str, next : str, after : str, lead : bool, member : bool) -> AmbHow {
+  if prev == "::" or prev == "@" or prev == "." { return AmbHow.AmbNoUse }
+  if next == "::" {                                            ## a type's variant; else a module's member
+    if bit <= AMB_ALLOC_ERROR { return AmbHow.AmbStrong }
+    return AmbHow.AmbNoUse
+  }
+  ## `max = 3` names an argument or stores into a place; `x : u128 = 5` is a type.
+  if next == "=" and (lead or prev == "(" or prev == "," or prev == "{" or prev == ";") { return AmbHow.AmbNoUse }
+  made := after == "(" or after == "." or after == "::"        ## `Slice(u8)(…)`, `Option(u64).Some(…)`
+  if bit == AMB_SLICE {
+    if not amb_slice_type_at(src, at, src.len) { return AmbHow.AmbNoUse }
+    if made { return AmbHow.AmbStrong }
+    return AmbHow.AmbWeak
+  }
+  ## A package was given a machine word for `uint(N)`, and for a field of type `u128`, wherever it never made
+  ## a value of the library's type; with the library's type such a program is refused.
+  if bit == AMB_UINT {
+    if made { return AmbHow.AmbStrong }
+    return AmbHow.AmbNoUse
+  }
+  if bit == AMB_U128 and member { return AmbHow.AmbNoUse }
+  if bit == AMB_CHAR or bit == AMB_PRINT or bit == AMB_PRINT * 2 {
+    if next == "(" { return AmbHow.AmbStrong }
+    return AmbHow.AmbNoUse
+  }
+  if bit <= AMB_ALLOC_ERROR and not made and next != "." and not (next == "(" and bit >= AMB_ARENA) { return AmbHow.AmbWeak }
+  AmbHow.AmbStrong
+}
+
+## Add what one source file uses, binds, calls as a method and declares as a field to `u`.
+amb_scan_names := fn(src : str, in out ar : rt::Arena, in out u : AmbUse) {
+  start := ar.off
+  tcap := src.len + 16
+  mut toks := rt::Vec(data = rt::bump(ar, tcap * 8), len = 0, cap = tcap)
+  nt := lexrt::lex_rt(src, 0, toks, ar)
+  mut used : u64 = u.used
+  mut weak : u64 = u.weak
+  mut bound : u64 = u.bound
+  mut methods : u64 = u.methods
+  mut fields : u64 = u.fields
+  mut item_used : u64 = 0          ## in the current module-level item
+  mut item_weak : u64 = 0
+  mut item_bound : u64 = 0
+  mut seg : u64 = 0                ## the words of the current statement or match arm so far
+  mut depth : usize = 0            ## brackets of all three kinds
+  mut seg_depth : usize = 0
+  mut enum_depth : usize = 0       ## the depth of the `enum` body the scan is in, 0 outside
+  mut enum_outer : usize = 0
+  mut enum_next := false
+  mut struct_depth : usize = 0     ## the same for the outermost `struct` body
+  mut struct_next := false
+  mut pattern := false             ## between `for` and `in`, or after `is`
+  mut prev := ""
+  mut prev_end : usize = 0
+  mut i : usize = 0
+  while i < nt {
+    t := amb_tok(toks, i, src)
+    at := amb_tok_at(toks, i)
+    next := amb_tok(toks, i + 1, src)
+    c : usize = bytes(t)[0]
+    lead := i == 0 or amb_line_ends(src, prev_end, at)
+    if lead and depth <= seg_depth and t != "=>" and t != "|" and t != ":=" and t != "when" {
+      seg = 0
+      seg_depth = depth
+    }
+    binds := next == ":=" or next == ":"
+    if depth == 0 and ((binds and t != ")") or (lead and (c == 40 or c == 64))) {   ## a new item: `f :=`, `(a, b) :=`, `@test`
+      used = used | amb_without(item_used, item_bound)
+      weak = weak | amb_without(item_weak, item_bound)
+      item_used = 0
+      item_weak = 0
+      item_bound = 0
+    }
+    if amb_idc(c) {
+      if t == "enum" { enum_next = true }
+      else if t == "struct" { struct_next = true }
+      else if t == "for" or t == "is" { pattern = true }
+      else if t == "in" { pattern = false }
+      else {
+        bit := amb_name_bit(t)
+        if bit != 0 {
+          seg = seg | bit
+          if binds {
+            if depth == 0 { bound = bound | bit } else {
+              item_bound = item_bound | bit
+              fields = fields | bit
+            }
+          } else if enum_depth != 0 and depth == enum_depth { bound = bound | bit }
+          else if pattern { item_bound = item_bound | bit }
+          else if prev == "." and next == "(" { methods = methods | bit }
+          else {
+            how := amb_how(bit, src, at, prev, next, amb_after_args(toks, nt, i + 1, src), lead, struct_depth != 0)
+            match how {
+              AmbStrong => { item_used = item_used | bit }
+              AmbWeak => { item_weak = item_weak | bit }
+              AmbNoUse => {}
+            }
+          }
+        }
+      }
+    }
+    else if c == 123 {                              ## `{`
+      depth += 1
+      if enum_next {
+        enum_outer = enum_depth
+        enum_depth = depth
+        enum_next = false
+      }
+      if struct_next and struct_depth == 0 { struct_depth = depth }
+      struct_next = false
+      pattern = false
+      seg = 0
+      seg_depth = depth
+    }
+    else if c == 125 {                              ## `}`
+      if enum_depth != 0 and depth == enum_depth {
+        enum_depth = enum_outer
+        enum_outer = 0
+      }
+      if depth == struct_depth { struct_depth = 0 }
+      if depth > 0 { depth -= 1 }
+      seg = 0
+      seg_depth = depth
+    }
+    else if c == 40 or c == 91 { depth += 1 }        ## `(` `[`
+    else if c == 41 or c == 93 {                    ## `)` `]`
+      if depth > 0 { depth -= 1 }
+      if t == ")" and next == ":=" {                ## `(a, b) := …` binds every name in the list
+        if depth == 0 { bound = bound | seg } else { item_bound = item_bound | seg }
+      }
+    }
+    else if c == 59 { seg = 0 }                     ## `;`
+    else if t == "=>" {                             ## what stands before it is a pattern
+      item_bound = item_bound | seg
+      seg = 0
+    }
+    prev = t
+    prev_end = at + t.len
+    i += 1
+  }
+  used = used | amb_without(item_used, item_bound)
+  weak = weak | amb_without(item_weak, item_bound)
+  u.used = used
+  u.weak = weak
+  u.bound = bound
+  u.methods = methods
+  u.fields = fields
+  ar.off = start
+}
+
+## The bit of the module a source file is (`src/Option.al` is the module `Option`), whose members are then
+## what `Option::…` names. Only a word followed by `::` can mean it.
+amb_module_bit := fn(path : str) -> u64 {
+  mut s : usize = 0
+  mut i : usize = 0
+  while i < path.len {
+    if bytes(path)[i] == 47 { s = i + 1 }
+    i += 1
+  }
+  if path.len < s + 3 { return 0 }
+  bit := amb_name_bit(str_at(path.ptr + s, path.len - s - 3))
+  if bit <= AMB_ALLOC_ERROR { return bit }
+  0
+}
+
+## Add the name of every module-level declaration of `src` to the line set `names`.
+amb_declared := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf) {
+  start := ar.off
+  tcap := src.len + 16
+  mut toks := rt::Vec(data = rt::bump(ar, tcap * 8), len = 0, cap = tcap)
+  nt := lexrt::lex_rt(src, 0, toks, ar)
+  mut depth : usize = 0
+  mut i : usize = 0
+  while i < nt {
+    t := amb_tok(toks, i, src)
+    if t == "(" or t == "[" or t == "{" { depth += 1 }
+    if (t == ")" or t == "]" or t == "}") and depth > 0 { depth -= 1 }
+    if depth == 0 and amb_idc(bytes(t)[0]) and amb_tok(toks, i + 1, src) == ":=" {
+      k0 := rt::push_str(names, t)
+      k1 := rt::push_byte(names, 10)
+    }
+    i += 1
+  }
+  ar.off = start
+}
+## Does `src` bind a name of the line set `names`: a declaration, local, parameter, listed projection, or a
+## name of a `for`, an `is` or a match arm's pattern? A struct's field may hold a function, and `r.sort(n)`
+## then calls it; one of a plain type cannot, and counts only with `fields`. Every name between the start of
+## an arm and its `=>` counts, also one that binds nothing.
+amb_binds_any := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf, fields : bool) -> bool {
+  start := ar.off
+  tcap := src.len + 16
+  mut toks := rt::Vec(data = rt::bump(ar, tcap * 8), len = 0, cap = tcap)
+  nt := lexrt::lex_rt(src, 0, toks, ar)
+  mut found := false
+  mut depth : usize = 0
+  mut struct_depth : usize = 0
+  mut struct_next := false
+  mut open : usize = 0            ## the last `(`
+  mut arm : usize = 0             ## past the last `{`, `}`, `;` or `=>`
+  mut pattern := false            ## after `for` or `is`
+  mut i : usize = 0
+  while i < nt and not found {
+    t := amb_tok(toks, i, src)
+    next := amb_tok(toks, i + 1, src)
+    if t == "struct" { struct_next = true }
+    if t == "{" {
+      depth += 1
+      if struct_next and struct_depth == 0 { struct_depth = depth }
+      struct_next = false
+    }
+    if t == "}" {
+      if depth == struct_depth { struct_depth = 0 }
+      if depth > 0 { depth -= 1 }
+    }
+    if t == "(" { open = i }
+    if t == "for" or t == "is" { pattern = true }
+    if t == "in" or t == "{" { pattern = false }
+    if pattern { found = line_in_set(names, t) }
+    if t == "=>" { found = amb_any_in(toks, arm, i, src, names) }
+    if t == "{" or t == "}" or t == ";" or t == "=>" { arm = i + 1 }
+    if not found and amb_idc(bytes(t)[0]) and (next == ":=" or next == ":") {
+      if fields or struct_depth == 0 or not amb_plain_type(amb_tok(toks, i + 2, src)) { found = line_in_set(names, t) }
+    }
+    if t == ")" and next == ":=" and amb_any_in(toks, open + 1, i, src, names) { found = true }
+    i += 1
+  }
+  ar.off = start
+  found
+}
+## Is `t`, the first token of a field's type, a scalar, a pointer or an array: no function to call?
+amb_plain_type := fn(t : str) -> bool {
+  t == "[" or t == "ptr" or t == "usize" or t == "isize" or t == "bool" or t == "str" or t == "char"
+    or t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "i8" or t == "i16" or t == "i32" or t == "i64"
+}
+## Is one of the tokens `[lo, hi)` in the line set `names`?
+amb_any_in := fn(toks : rt::Vec, lo : usize, hi : usize, src : str, in out names : rt::StrBuf) -> bool {
+  mut j := lo
+  while j < hi {
+    if line_in_set(names, amb_tok(toks, j, src)) { return true }
+    j += 1
+  }
+  false
+}
+
 ## Locate the compiler's shipped `lib/` directory by reading `/proc/self/exe` (a kernel symlink to
 ## the running binary) → its directory → `/../lib` (the dev/install layout `<root>/{target,bin}/exe`
 ## + `<root>/lib`). Returns 0-len on failure; callers then skip injection (per-file existence is also
@@ -4836,6 +5181,46 @@ path_exists := fn(in out a : rt::Arena, path : str) -> bool {
   return true
 }
 
+## Does a source file of the program bind a name that one of the base modules `mods`, a line each, declares at
+## its top level? `fields` counts a struct's field as well (`amb_binds_any`).
+amb_prelude_name_bound := fn(in out a : rt::Arena, user_paths : str, libdir : str, mods : str, fields : bool) -> bool {
+  mut names := rt::strbuf(a, 65536)
+  mut s : usize = 0
+  mut i : usize = 0
+  while i < mods.len {
+    if bytes(mods)[i] == 10 {
+      path := cat2(a, cat2(a, libdir, "/base/"), cat2(a, str_at(mods.ptr + s, i - s), ".al"))
+      if path_exists(a, path) { amb_declared(read_proc(a, cstr(a, path), 524288), a, names) }
+      s = i + 1
+    }
+    i += 1
+  }
+  mut found := false
+  s = 0
+  i = 0
+  while i < user_paths.len and not found {
+    if bytes(user_paths)[i] == 10 {
+      if i > s { found = amb_binds_any(read_proc(a, cstr(a, str_at(user_paths.ptr + s, i - s)), 524288), a, names, fields) }
+      s = i + 1
+    }
+    i += 1
+  }
+  if not found and i > s { found = amb_binds_any(read_proc(a, cstr(a, str_at(user_paths.ptr + s, i - s)), 524288), a, names, fields) }
+  found
+}
+
+## Load the shipped module file `path` once: record it in `result` and queue its text for the scan.
+amb_enqueue := fn(in out a : rt::Arena, in out sq : rt::Vec, in out seen : rt::StrBuf, in out result : rt::StrBuf, path : str) {
+  if line_in_set(seen, path) or path_exists(a, path) == false { return }
+  k0 := rt::push_str(seen, path)
+  k1 := rt::push_byte(seen, 10)
+  k2 := rt::push_str(result, path)
+  k3 := rt::push_byte(result, 10)
+  text := read_proc(a, cstr(a, path), 524288)
+  k4 := rt::vec_push(sq, unchecked bitcast(usize, text.ptr))   ## unchecked-ok: the queue holds (address, length) words
+  k5 := rt::vec_push(sq, text.len)
+}
+
 ## The newline-joined list of ambient `lib/` module files a program (transitively) references via a
 ## 3-segment `alloc::<sub>::…` / `std::<sub>::…` / `base::<sub>::…` path (the three lib tiers — `base`
 ## exposes the base modules that are NOT in the always-prepended prelude closure, e.g. `base::str`,
@@ -4860,12 +5245,16 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   mut sq := rt::Vec(data = rt::bump(a, 4096 * 8), len = 0, cap = 4096)
   ## seed with the user sources
   ub := user_paths.ptr
+  mut names := AmbUse(used = 0, weak = 0, bound = 0, methods = 0, fields = 0)
   mut up : usize = 0
   while up < user_paths.len {
     mut ue := up
     while ue < user_paths.len and bytes(user_paths)[ue] != 10 { ue = ue + 1 }
     if ue > up {
-      fsrc := read_proc(a, cstr(a, str_at(ub + up, ue - up)), 524288)
+      upath := str_at(ub + up, ue - up)
+      fsrc := read_proc(a, cstr(a, upath), 524288)
+      names.bound = names.bound | amb_module_bit(upath)
+      amb_scan_names(fsrc, a, names)
       pp := rt::vec_push(sq, unchecked bitcast(usize, fsrc.ptr))
       pl := rt::vec_push(sq, fsrc.len)
     }
@@ -4877,6 +5266,16 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## self-host inject-nothing invariant (fixpoint). (Harmless anyway — no `lib/*/rt.al` exists — but
   ## gated for clarity + safety.)
   user_q_end := rt::vec_len(sq)
+  ## What the program uses of the base prelude: a word nothing binds, or a method call no field answers.
+  uses : u64 = amb_without(names.used, names.bound) | amb_without(names.methods, names.bound | names.fields)
+  ## `char(n)` needs `lib/base/char.al`, the brand's checked conversion (Stdlib appendix §3.2); without the module
+  ## it became a call of `<module>__char` where a function value is in reach, which the linker refused (#1244).
+  ## Every other `char(n)` ran without the module, so a program that binds a name it declares keeps what it
+  ## had, and so does one with its own `Option`, which the module's `hex_value` names.
+  mut needs_char := false
+  if (uses & AMB_CHAR) != 0 and (names.bound & AMB_OPTION) == 0 { needs_char = not amb_prelude_name_bound(a, user_paths, libdir, "char\n", true) }
+  ## `print` in `package.al` needs `std/fmt.al`, as it does in any other module (the scan below).
+  if is_pkg and (uses & (AMB_PRINT * 3)) != 0 { amb_enqueue(a, sq, seen, result, cat2(a, libdir, "/std/fmt.al")) }
   ## `@alloc(…)` in USER source (Memory §2.4) needs the base allocator surface even with no
   ## explicit `alloc::`/`std::` reference. The parser desugars it to a bare `alloc_into(a, init)` call
   ## resting on the base prelude closure (assert/result/option/alloc/slice), so a bare `@alloc` must
@@ -4892,11 +5291,6 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## referenced. `is_lib == false` keeps injected stdlib declarations from becoming user overrides.
   mut needs_result := false
   mut has_result_decl := false
-  mut has_option_decl := false
-  ## The same for `Option` and `Arena`: a package that declares its own vetoes only that trigger.
-  mut needs_option := false
-  mut needs_arena := false
-  mut has_arena_decl := false
   ## `needs_derive` — a SINGLE-FILE program that declares a `struct`/`enum` may compare two aggregate
   ## values with a bare `==`/`!=`/`<`/… operator, which the lower routes to `base::derive::eq`/`lt`
   ## (§2.6). Those derives are referenced by NO textual `::` path (the routing synthesizes the call), so
@@ -4913,9 +5307,10 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## `u128` (bi==8) alongside the base closure (like `Option`/`Result` via `needs_alloc`).
   ## Dormant for the self-host build (`src/` mentions `u128` only in comments) → fixpoint-neutral.
   mut needs_u128 := false
-  ## `assert` and `min`/`max`/`clamp`: `lib/base/assert.al` and `lib/base/cmp.al` alone.
-  mut needs_assert := false
-  mut needs_cmp := false
+  ## `assert` and `min`/`max`/`clamp`: `lib/base/assert.al` and `lib/base/cmp.al` alone, which rest on no
+  ## other module.
+  needs_assert := (uses & AMB_ASSERT) != 0
+  needs_cmp := (uses & (AMB_CMP * 7)) != 0
   ## A bare `uint(` INSTANTIATION (TYP-10, `uint(192)` / `uint(256)`) pulls the SAME module — it is
   ## where the prelude `uint` type-function lives. `has_uint_decl` vetoes the trigger when the file
   ## declares its OWN `uint := …` type-function (the slice-A/B machinery tests do): injecting then
@@ -4970,9 +5365,10 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       ## reject fixtures that never reach this scan and contain neither word): 885 `Result` and 757
       ## `Option` hits already carried a trailing boundary, and ZERO fired only by prefix match — so no
       ## file in the tree changes the prelude it receives, and the TOOL-1 input set is untouched.
-      if is_lib == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
+      ## The root module of a package was never read here, and is judged by `names` alone: a word it binds
+      ## itself is no reason to load anything.
+      if is_lib == false and is_root_file == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
         if amb_lit_at(src, i, n, "Result :=") { has_result_decl = true }
-        if amb_lit_at(src, i, n, "Option :=") { has_option_decl = true }
         if amb_lit_at(src, i, n, "Result") and (i + 6 >= n or amb_idc(bytes(src)[i + 6]) == false) { needs_result = true }
       }
       ## The bare OVERFLOW-POLICY family (`wrapping_`/`saturating_`/`checked_`/`overflowing_`,
@@ -4996,36 +5392,21 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       ## The prefix match stays open-ended (no trailing boundary check), exactly like the three prefixes
       ## it joins: an identifier such as `checked_total` over-triggers and injects a prelude the program
       ## never calls, which DCE drops, whereas an under-trigger REJECTS A VALID PROGRAM.
-      if is_lib == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
+      if is_lib == false and is_root_file == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
         if amb_lit_at(src, i, n, "wrapping_") or amb_lit_at(src, i, n, "saturating_") or amb_lit_at(src, i, n, "checked_") or amb_lit_at(src, i, n, "overflowing_") { needs_alloc = true }
       }
-      ## The other base-prelude names (Stdlib §1: the base tier is injected unqualified, "auto-available
-      ## everywhere"). Each is found as a whole word in a package as in a single file (#2266): a package
-      ## that never spelled `Result` had no `Option`, `u128`, `uint(N)`, `Slice(T)` or arena.
-      ## `assert`, `min`, `max` and `clamp` had no trigger at all, so another word in the file decided
-      ## whether they resolved (#642).
-      ##
-      ## The compiler's own package writes `Option`, `Arena` and `Slice(` too. It owns the first two, so
-      ## a package that declares one vetoes that trigger after the scan, as `Result` does above; its
-      ## `Slice(b, lo, hi)` is an enum variant, which `amb_slice_type_at` leaves out. It writes none of
-      ## the others outside comments and strings. A single file keeps its old rule for its own
-      ## `Option`/`Arena`: they win over the injected ones (test/issue393_prelude_user_shadow.al).
-      if is_lib == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
-        if amb_word_at(src, i, n, "Option") { needs_option = true }
-        if amb_word_at(src, i, n, "Arena") { needs_arena = true }
-        if amb_lit_at(src, i, n, "Arena :=") { has_arena_decl = true }
+      ## A SINGLE FILE keeps its old triggers for the types and the arena: the bare word, bound or not. A
+      ## package asks `names` for them (below), as every program does for `assert`, `min`, `max`, `clamp` and
+      ## `char`, which had no trigger at all (#642, #1244).
+      if is_lib == false and is_pkg == false and (i == 0 or amb_idc(bytes(src)[i - 1]) == false) {
+        if amb_word_at(src, i, n, "Option") or amb_word_at(src, i, n, "Arena") { needs_alloc = true }
         if amb_word_at(src, i, n, "arena_over") or amb_word_at(src, i, n, "AllocError") { needs_alloc = true }
-        ## Common words, often a local's or a field's name. Each asks for its own module, which rests on no
-        ## other: the whole closure would bring in library code written against the shipped `Option` and
-        ## `Result`, beside a program that declares its own.
-        if amb_word_at(src, i, n, "assert") { needs_assert = true }
-        if amb_word_at(src, i, n, "min") or amb_word_at(src, i, n, "max") or amb_word_at(src, i, n, "clamp") { needs_cmp = true }
         ## `u128` and a bare `uint(` (TYP-10) live in one module; a local `uint :=` vetoes the second.
         if amb_word_at(src, i, n, "u128") { needs_u128 = true }
         if amb_lit_at(src, i, n, "uint(") { needs_uint = true }
         if amb_lit_at(src, i, n, "uint :=") { has_uint_decl = true }
-        ## a bare `Slice(T)` (Stdlib §3.5) → `lib/base/slice.al`; a local `Slice :=` vetoes it.
-        if amb_slice_type_at(src, i, n) { needs_slice = true }
+        ## a bare `Slice(…)` (Stdlib §3.5) → `lib/base/slice.al`; a local `Slice :=` vetoes it.
+        if amb_lit_at(src, i, n, "Slice(") { needs_slice = true }
         if amb_lit_at(src, i, n, "Slice :=") { has_slice_decl = true }
       }
       ## The derive trigger keeps its single-file gate: every package declares a `struct` or an `enum`,
@@ -5131,7 +5512,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
           mut pe := i
           while pe < n and amb_idc(bytes(src)[pe]) { pe = pe + 1 }
           pv := str_at(sptr + i, pe - i)
-          if pv == "print" or pv == "println" {
+          if is_root_file == false and (pv == "print" or pv == "println") {
             mut pj := pe
             while pj < n and (bytes(src)[pj] == 32 or bytes(src)[pj] == 9) { pj = pj + 1 }
             if pj < n and bytes(src)[pj] == 40 {                     ## a call — `(` follows
@@ -5152,25 +5533,20 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
               }
             }
           }
-          ## BARE-PRELUDE trigger for the two base modules outside the closure below. `exit(code)` — the
-          ## base process control (`lib/base/process.al`: `exit(code) -> Never`, a raw `exit_group`
-          ## syscall), called by a freestanding `_start` — is asked for by a bare CALL. `char`
-          ## (`lib/base/char.al`: the brand and its checked conversion `to_char`, Stdlib appendix §3.2) is
-          ## asked for by the name alone: without the module `char(n)` had no conversion to run and
-          ## became a call of `<module>__char`, which the linker refused (#1244). Both are self-contained
-          ## and base-tier (bare names), so the qualified scan misses them. `src/` writes neither outside
-          ## comments and strings → the TOOL-1 fixpoint is unaffected.
-          wants_char := pv == "char"
-          ## An `exit` in `package.al` is the driver's to answer (`driver::d_manifest_root_process`), with
-          ## `process.al` alone: from here it would bring the whole closure, into the compiler's own build
-          ## too, whose `package.al` calls it.
-          if (pv == "exit" and not is_root_file) or wants_char {
+          ## BARE-PRELUDE trigger for `exit(code)` — the base process control (`lib/base/process.al`:
+          ## `exit(code) -> Never`, a raw `exit_group` syscall). A freestanding program's `_start` calls
+          ## it to terminate; it is base-tier (bare name), so the qualified scan misses it — inject
+          ## `base/process.al` when a bare `exit(` call appears in USER source. Self-contained (no `::`
+          ## deps). Dormant for `src/` (its only `exit(` occurrences are in comments → skipped) → the
+          ## TOOL-1 fixpoint is unaffected. An `exit` in `package.al` is the driver's to answer
+          ## (`driver::d_manifest_root_process`), with `process.al` alone.
+          if pv == "exit" and is_root_file == false {
             mut ej := pe
             while ej < n and (bytes(src)[ej] == 32 or bytes(src)[ej] == 9) { ej = ej + 1 }
-            if wants_char or (ej < n and bytes(src)[ej] == 40) {     ## `exit` needs the call's `(`
+            if ej < n and bytes(src)[ej] == 40 {                     ## a call — `(` follows
               mut ebuf := rt::strbuf(a, libdir.len + 32)
               eb0 := rt::push_str(ebuf, libdir)
-              if wants_char { ebc := rt::push_str(ebuf, "/base/char.al") } else { eb1 := rt::push_str(ebuf, "/base/process.al") }
+              eb1 := rt::push_str(ebuf, "/base/process.al")
               proc_path := str_at(ebuf.data, ebuf.len)
               if line_in_set(seen, proc_path) == false {
                 epp := rt::push_str(seen, proc_path)
@@ -5190,14 +5566,19 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       }
     }
   }
-  ## A program that declares its own `Result`, `Option` or `Arena` does not ask for the prelude by that word.
-  ## When something else asks for the closure, the shipped type comes with it all the same: the library's
-  ## own code is written against it, and each name resolves from the module that writes it (Modules §3).
+  ## A program that declares its own `Result` does not ask for the prelude by that word. When something
+  ## else asks for the closure, the shipped type comes with it all the same: the library's own code is
+  ## written against it, and each name resolves from the module that writes it (Modules §3).
   if has_result_decl { needs_result = false }
   if needs_result { needs_alloc = true }
-  if is_pkg and has_option_decl { needs_option = false }
-  if is_pkg and has_arena_decl { needs_arena = false }
-  if needs_option or needs_arena { needs_alloc = true }
+  if is_pkg {
+    if (uses & (AMB_OPTION | AMB_RESULT | AMB_ARENA | AMB_ALLOC_ERROR | AMB_ARENA_OVER | AMB_SLICE | AMB_POLICY)) != 0 { needs_alloc = true }
+    if (uses & (AMB_U128 | AMB_UINT)) != 0 { needs_u128 = true }
+    ## Types that only stand in type positions: not if the program binds a name the prelude declares.
+    if not needs_alloc and not needs_u128 and amb_without(names.weak, names.bound) != 0 {
+      needs_alloc = not amb_prelude_name_bound(a, user_paths, libdir, "assert\nresult\noption\nalloc\nslice\ncmp\nnum\nderive\nu128\n", false)
+    }
+  }
   ## TYP-10: fold the `uint(` trigger into `needs_u128` (same module), vetoed by a local `uint` decl.
   if has_uint_decl { needs_uint = false }
   if needs_uint { needs_u128 = true }
@@ -5220,7 +5601,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## closure: a program that merely compares aggregates, or calls `max`, does not pull the rest.
   ## Self-host: `needs_derive` is is_pkg-gated false and nothing else fires → nothing is injected.
   closure := result.len != 0 or needs_alloc or needs_u128
-  if not (closure or needs_derive or needs_assert or needs_cmp) { return str_at(result.data, 0) }
+  if not (closure or needs_derive or needs_assert or needs_cmp or needs_char) { return str_at(result.data, 0) }
   mut pre := rt::strbuf(a, 1048576)
   ## The base closure {assert, result, option, alloc, slice, cmp, num, derive} + the `u128`/`uint(N)`
   ## prelude recipe (Types §7 / TYP-10, `lib/base/u128.al`). bi==8 = `u128`; a program
@@ -5270,6 +5651,11 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       kpn := rt::push_byte(pre, 10)
     }
     bi += 1
+  }
+  char_path := cat2(a, libdir, "/base/char.al")
+  if needs_char and path_exists(a, char_path) and line_in_set(seen, char_path) == false {
+    kc := rt::push_str(pre, char_path)
+    kcn := rt::push_byte(pre, 10)
   }
   kr := rt::push_str(pre, str_at(result.data, result.len))
   str_at(pre.data, pre.len)
