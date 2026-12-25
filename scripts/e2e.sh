@@ -6207,6 +6207,20 @@ main := fn() -> u64 {
 EOF
   held_run_x86 issue2411_constant_step 42 "$d/p.al"
 }
+
+## Epic #1992 — the address of a tuple of one-byte components, or of a `bool` array, read by a function of the
+## legacy emitter, which lays both out a word per element: the function that takes it is left to that emitter
+## too, so the reader does not take the neighbouring components for the high bytes of the first.
+issue1992_narrow_address_test() {
+  local d="$T/issue1992_narrow_address_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1992_narrow_address: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+rd := fn(r : ptr(u8)) -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if deref(r) != 1 { 1 } else { 42 }
+}
 rb := fn(r : ptr(bool)) -> u64 {
   z : f64 = 1.0
   if z > 2.0 { return 9 }
@@ -10668,6 +10682,7 @@ limit_scope_multi
 issue516_root_module_test
 issue2395_size_type_param_test
 issue2411_constant_step_test
+issue1992_narrow_address_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42
 run_x86 raw_asm_exit 42
