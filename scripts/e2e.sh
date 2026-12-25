@@ -8327,6 +8327,66 @@ main := fn() -> u64 {
   42
 }
 AL
+  mkdir -p "$d/nested_break" "$d/tail_arms"
+  cat > "$d/nested_break/nested_break.al" <<'AL'
+## #1149, Control Flow §7.2: a `break` inside a nested expression leaves the loop it names, so the block that
+## holds the loop has a value: labelled out of a value loop, in a call's argument, and in a branch.
+
+id := fn(x : u64) -> u64 { x }
+main := fn() -> u64 {
+  k := id(9)
+  a : u64 = if k == 9 { @label(o) loop {
+    v : u64 = loop { break o 42 }
+  } } else { 1 }
+  if a != 42 { return 1 }
+  b : u64 = match k { 9 => @label(o) loop { v : u64 = loop { break o 42 } } ; _ => 3 }
+  if b != 42 { return 2 }
+  c : u64 = if k == 9 { @label(o) loop { id(loop { break o 42 }) } } else { 3 }
+  if c != 42 { return 3 }
+  mut i : u64 = 0
+  d : u64 = if k == 9 { loop { v : u64 = if i == 3 { break 42 } else { i } ; i = i + 1 } } else { 1 }
+  d
+}
+AL
+  cat > "$d/tail_arms/tail_arms.al" <<'AL'
+## #1149, Control Flow §2.5: a `match` at the end of a function is its value also where the first arm is bare
+## and a later one leaves the function in every branch or holds a value loop. Grammar §2.6: a `-` on the line of
+## a block's `}` subtracts from its value.
+
+bare := fn(k : u64) -> u64 {
+  match k {
+    0 => 1
+    _ => if k > 3 { return 42 } else { return 2 }
+  }
+}
+braced := fn(k : u64) -> u64 {
+  match k {
+    0 => 1
+    _ => { if k > 3 { return 42 } else { return 2 } }
+  }
+}
+looped := fn(k : u64) -> u64 {
+  match k {
+    0 => 1
+    _ => { loop { break 42 } }
+  }
+}
+payload := fn(o : Option(u64)) -> u64 {
+  match o { Some(1) => 42 ; Some(v) => if v > 3 { return 9 } else { return 8 } ; None => 0 }
+}
+minus := fn(x : u64) -> u64 {
+  y : u64 = match x { 1 => { 50 } - 8 ; _ => 7 }
+  y
+}
+main := fn() -> u64 {
+  if bare(0) != 1 or bare(9) != 42 or bare(2) != 2 { return 1 }
+  if braced(0) != 1 or braced(9) != 42 { return 2 }
+  if looped(0) != 1 or looped(9) != 42 { return 3 }
+  if payload(Option(u64).Some(1)) != 42 or payload(Option(u64).Some(9)) != 9 or payload(Option(u64).None) != 0 { return 4 }
+  if minus(2) != 7 { return 5 }
+  minus(1)
+}
+AL
   while read -r n want backends; do
     src="$d/$n/$n.al"
     for b in $backends; do
@@ -8374,8 +8434,10 @@ store_place 42 x86
 defers 42 x86
 value_blocks_agg 42 x86
 payload_blocks 42 x86 a64 rv64 wasm
+nested_break 42 x86
+tail_arms 42 x86 wasm
 ROWS
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 17 programs answer on their backends ($ran runs)"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 19 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 ## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
