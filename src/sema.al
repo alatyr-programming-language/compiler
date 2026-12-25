@@ -4535,6 +4535,7 @@ pub drop_sema_name_index := fn() {
   SNI_N = 0
   SNX = 0
   SLIM_L = 0
+  CF_MEMO = 0
 }
 pub build_sema_dnh := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena) {
   cnt := rt::vec_len(deref(decls))
@@ -4630,6 +4631,15 @@ pub build_sema_dnh := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Are
     qi = qi + 1
   }
   QH_MEMO = qhc
+  ## The memo of `sema_call_fn_scan`, cold: a zero first word is no span.
+  cfm := rt::bump(a, 1024 * 4 * 8)
+  mut ci : usize = 0
+  while ci < 1024 * 4 {
+    ## unchecked-ok: the block just allocated
+    rt::rec_set(unchecked bitcast(ptr(mut u8), cfm), ci, 0)
+    ci += 1
+  }
+  CF_MEMO = cfm
 }
 ## True if a decl name `[dns,dnl)` matches a callee span `[cs,cn)` — either exactly, or as the TAIL
 ## after the last `::` (a qualified call `mod::sub::f` resolves to the decl named `f`, mirroring the
@@ -7253,14 +7263,42 @@ SemaCallFns := struct { hits : usize, last : Option(usize) }
 ## An UNQUALIFIED spelling names the fns of the module the lower binds it in (`sema_bare_call_scan`).
 sema_call_fn_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> SemaCallFns {
   if cl == 0 { return SemaCallFns(hits = 0, last = Option(usize).None) }
+  e := sema_cf_slot(cs)
+  if CF_MEMO != 0 and sni_word(CF_MEMO, e) == cs + 1 and sni_word(CF_MEMO, e + 1) == cl {
+    w := sni_word(CF_MEMO, e + 3)
+    if w == 0 { return SemaCallFns(hits = sni_word(CF_MEMO, e + 2), last = Option(usize).None) }
+    return SemaCallFns(hits = sni_word(CF_MEMO, e + 2), last = Option(usize).Some(w - 1))
+  }
   qh := lower_layout::type_path_head(src, cs, cl)
   nm := lower_layout::name_tail(src, cs, cl)
   if qh.n == 0 {
     r := sema_call_fn_scan_in(decls, src, nm.s, nm.n, false, 0, 0)
     bc := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r)
+    sema_cf_note(e, cs, cl, bc.fns.hits, bc.fns.last)
     return bc.fns
   }
-  sema_call_fn_scan_qual(decls, src, nm.s, nm.n, qh.s, qh.n)
+  q := sema_call_fn_scan_qual(decls, src, nm.s, nm.n, qh.s, qh.n)
+  sema_cf_note(e, cs, cl, q.hits, q.last)
+  q
+}
+## The memo of `sema_call_fn_scan`. The checks of one call (its arity, its arguments, its result type) ask
+## the same question about the same callee span, and a name several modules declare is answered by reading
+## the text of every listed projection on the chain. The answer depends on the span's place alone while
+## the declaration list stands, so the memo lives exactly as long as the name index: `build_sema_dnh`
+## makes it and `drop_sema_name_index` forgets it. Direct-mapped, 1024 entries of (span start + 1, span
+## length, hits, last + 1); a collision evicts, it never answers for another span.
+mut CF_MEMO : usize = 0
+sema_cf_slot := fn(cs : usize) -> usize { (cs & 1023) * 4 }
+sema_cf_note := fn(e : usize, cs : usize, cl : usize, hits : usize, last : Option(usize)) {
+  if CF_MEMO == 0 { return }
+  mut w : usize = 0
+  match last { Some(i) => { w = i + 1 }; None => {} }
+  ## unchecked-ok: the memo block `build_sema_dnh` allocated, kept as its address like the index tables
+  mb := unchecked bitcast(ptr(mut u8), CF_MEMO)
+  rt::rec_set(mb, e, cs + 1)
+  rt::rec_set(mb, e + 1, cl)
+  rt::rec_set(mb, e + 2, hits)
+  rt::rec_set(mb, e + 3, w)
 }
 ## #1915 / #1920 — is the direct call `[cs, cs+cl)` a bare call that reads, through a binding that
 ## RENAMES (`f := M::g`, Modules §4.1), a generic function? `sema_bare_call_scan` binds it to `M::g`
@@ -10039,13 +10077,6 @@ params_defaults_cover := fn(params_head : Option(ptr(mut Param)), arity : usize,
 ## variadic callee accepts any arg count after its fixed params; if the call supplies fewer than the fixed
 ## count, the omitted fixed tail must be covered by §5.1 defaults.
 call_arity_match := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize, nargs : usize, a : ptr(mut rt::Arena)) -> i64 {
-  ## The one fn the call names answers for itself, wherever it is declared: the prefix below may hold only
-  ## the prelude's `max` when the call means `max := util::max`.
-  one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
-  match one {
-    Some(oi) => { if decl_takes_nargs(deref(decl_get(decls, oi)), src, nargs, a) { return 1 } }
-    None => {}
-  }
   mut state := -1
   th := sema_tail_hash(src, s, n)
   cnt := rt::vec_len(deref(decls))
@@ -10062,6 +10093,14 @@ call_arity_match := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : us
         if decl_takes_nargs(d, src, nargs, a) { state = 1 }
       }
     }
+  }
+  if state == 1 { return state }
+  ## The one fn the call names answers for itself, wherever it is declared: the prefix above may hold only
+  ## the prelude's `max` when the call means `max := util::max`.
+  one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
+  match one {
+    Some(oi) => { if decl_takes_nargs(deref(decl_get(decls, oi)), src, nargs, a) { return 1 } }
+    None => {}
   }
   state
 }
