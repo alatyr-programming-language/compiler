@@ -226,9 +226,10 @@ pub float_lit_err := fn(s : str) -> usize {
 ## Append a token record `{kind, start, len}` to the arena and push its handle into `toks`.
 emit_tok := fn(in out toks : rt::Vec, in out ar : rt::Arena, kind : usize, start : usize, length : usize) -> usize {
   t := rt::bump(ar, 24)
-  rt::rec_set(t, 0, kind)
-  rt::rec_set(t, 1, start)
-  rt::rec_set(t, 2, length)
+  tp := rt::rec_at(t)
+  rt::rec_set(tp, 0, kind)
+  rt::rec_set(tp, 1, start)
+  rt::rec_set(tp, 2, length)
   return rt::vec_push(toks, t)
 }
 
