@@ -622,12 +622,15 @@ pub module_is_ambient := fn(src : ptr(u8), ms : usize, ml : usize) -> bool {
 }
 ## May a call written in module `nmod` mean a declaration of module `[ms, ms+ml)` that has a prelude name? The
 ## library's own declarations are the prelude's, which the intrinsic lowers. Text of the library names
-## nothing of the program, and text of a dependency nothing of the package that uses it (Modules §8).
+## nothing of the program, and text of a dependency nothing of the package that uses it (Modules §8). A
+## module that is neither the call's own nor an ancestor of it does not bind the name there, so the prelude's
+## function answers alone (Declarations §6.1): `shl` declared in `m` says nothing about `shl(10, 2)` in `main`.
 prelude_name_reaches := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSpan)) -> bool {
   if module_is_ambient(src, ms, ml) { return false }
   match nmod {
     Some(m) => {
       if module_is_ambient(src, m.s, m.l) { return false }
+      if type_mod_rank_from(src, ms, ml, m.s, m.l) < 0 { return false }
       not LIBM_SET or not module_pair_in(LIBM_TP, LIBM_TN, m.s, m.l) or module_pair_in(LIBM_TP, LIBM_TN, ms, ml)
     }
     None => { true }
@@ -4706,8 +4709,8 @@ pub decl_is_program_fn_named := fn(dp : ptr(Decl), src : ptr(u8), cs : usize, cl
 ## of one (`bitcast := m::f`, #2285). The driver collects them between its two parse passes, so the parser can
 ## leave a call of the program's `bitcast` an ordinary call (Declarations §6.1: the declaration joins the
 ## name's overload set; Grammar §2.3: `bitcast` is a prelude identifier, not a keyword). Per declaration
-## three words: the module's span, and 1 for an alias, which only its own module and the modules under
-## it name (`parses_program_bitcast`). `out` holds `3 * vec_len(decls)` words.
+## two words, the module's span: only that module and the modules under it name the declaration
+## (`parses_program_bitcast`). `out` holds `2 * vec_len(decls)` words.
 pub collect_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str, in out out : rt::Vec) {
   cnt := rt::vec_len(deref(decls))
   mut i : usize = 0
@@ -4715,33 +4718,26 @@ pub collect_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str, in o
     d := deref(decl_get(decls, i))
     if str_at((src + d.name_start), d.name_len) == nm and not module_is_ambient(src, d.mod_start, d.mod_len) {
       mut listed := d.kind == DECL_KIND_FN
-      mut alias : usize = 0
       if not listed and decl_may_alias(decls, src, i, d.name_start, d.name_len) {
         en : Option(usize) = fn_alias_end(decls, src, i)
-        match en { Some(_e) => { listed = true ; alias = 1 } None => {} }
+        match en { Some(_e) => { listed = true } None => {} }
       }
       if listed {
         rt::vec_push(out, d.mod_start)
         rt::vec_push(out, d.mod_len)
-        rt::vec_push(out, alias)
       }
     }
     i += 1
   }
 }
-## May `bitcast` in the text of module `[ms, ms+ml)` mean a declaration `collect_program_fn` listed? A
-## declared fn counts wherever it is, as `callee_is_program_fn` reads it; an alias counts by its scope.
+## May `bitcast` in the text of module `[ms, ms+ml)` mean a declaration `collect_program_fn` listed?
 pub parses_program_bitcast := fn(tbl : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize) -> bool {
   nmod := Option(ModSpan).Some(ModSpan(s = ms, l = ml))
   cnt := rt::vec_len(deref(tbl))
   mut i : usize = 0
-  while i + 2 < cnt {
-    bs := rt::vec_get(deref(tbl), i)
-    bl := rt::vec_get(deref(tbl), i + 1)
-    if prelude_name_reaches(src, bs, bl, nmod) {
-      if rt::vec_get(deref(tbl), i + 2) == 0 or type_mod_rank_from(src, bs, bl, ms, ml) >= 0 { return true }
-    }
-    i += 3
+  while i + 1 < cnt {
+    if prelude_name_reaches(src, rt::vec_get(deref(tbl), i), rt::vec_get(deref(tbl), i + 1), nmod) { return true }
+    i += 2
   }
   false
 }

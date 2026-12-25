@@ -7828,7 +7828,30 @@ pub one := fn() -> u64 {
   alloc::vec::push(u64, v, 40).expect("push")
   alloc::vec::at(u64, ptr(v), 0)
 }'
-  for n in plain views nested scoped root; do
+  ## a function binds its name in its own module and the modules under it only: `m`'s and `m::i`'s declarations say
+  ## nothing about the prelude's calls in `main` and in `a` (Declarations §6.1)
+  _aob_pkg unrelated "" 'pub shr := fn(x : u64, y : u64) -> u64 { x + y }
+pub size := fn(p : P) -> u64 { p.a }' 'main := fn() -> u64 {
+  if shl(10, 2) != 40 { return 1 }
+  if shr(80, 1) != 40 { return 2 }
+  if size(u64) != 8 { return 3 }
+  a::k()
+}' 'pub k := fn() -> u64 { rotl(10, 2) + 2 }'
+  _aob_pkg unrelated_x86 "" 'pub bitcast := fn(x : u64, y : u64) -> u64 { x + y }
+pub str_eq := fn(x : str, y : str) -> bool { false }
+pub expect := fn(p : P) -> u64 { p.a }
+pub len := fn(p : P) -> u64 { p.b }
+pub fence := fn(x : u64) -> u64 { x + 2 }' 'conv := fn(T : type, x : T) -> u64 { unchecked bitcast(T, x) }
+g := fn(x : u64) -> Result(u64, u64) { Result(u64, u64).Ok(x) }
+main := fn() -> u64 {
+  if not str_eq("a", "a") { return 1 }
+  r := [1, 2, 3]
+  if len(r) != 3 { return 2 }
+  fence(Ordering.seq_cst)
+  v : u64 = 2
+  g(40).expect("p") + conv(u64, v)
+}'
+  for n in plain views nested scoped root unrelated unrelated_x86; do
     if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
       echo "FAIL alias_over_builtin: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
     fi
@@ -7844,10 +7867,11 @@ main := fn() -> u64 { shl(40, 2) }'
     [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: reexport(x86_64) built and got $got, due 42 or a failed build"; bad=1; }
   fi
   ## `views` traps on the twins: they have no `str` literal argument (#1184). `root` is not here: the twins do not
-  ## compile the declarations of `package.al` at all (#2346). Nor is `scoped`: its generic `conv` traps there alone.
+  ## compile the declarations of `package.al` at all (#2346). Nor are
+  ## `scoped` and `unrelated_x86`: a generic `conv` and `expect` trap there alone.
   _aob_gas() { # verb, tool prefix, qemu
     command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
-    for n in plain nested; do
+    for n in plain nested unrelated; do
       "$CC" "$1" "$d/$n/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
         "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL alias_over_builtin: $n($1) emit/as/ld"; bad=1; continue; }
       _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
@@ -7858,7 +7882,7 @@ main := fn() -> u64 { shl(40, 2) }'
   _aob_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
   unset -f _aob_gas _aob_pkg
   if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
-    for n in plain nested; do
+    for n in plain nested unrelated; do
       if "$CC" wat "$d/$n/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
         _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
         [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n(wat) got $got want 42"; bad=1; }

@@ -6265,7 +6265,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 3)
+  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
   lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
   parser::set_prog_bitcast(ptr(pbv))
   mut av := rt::vec_cap(tar, d_alias_table_words(decls))
@@ -7659,7 +7659,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 3)
+  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
   lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
   parser::set_prog_bitcast(ptr(pbv))
   mut av := rt::vec_cap(tar, d_alias_table_words(decls))
@@ -8522,7 +8522,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 3)
+  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
   lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
   parser::set_prog_bitcast(ptr(pbv))
   mut av := rt::vec_cap(tar, d_alias_table_words(decls))
@@ -8925,7 +8925,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       d_collect_enum_table(decls, srcb, ev)
       collect_struct_table(decls, srcb, sv)
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-      mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 3)
+      mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
       lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
       parser::set_prog_bitcast(ptr(pbv))
       mut av := rt::vec_cap(tar, d_alias_table_words(decls))
