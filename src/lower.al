@@ -10556,7 +10556,7 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
         rcv = recv_full_emit(arg_expr_at(ah, 0, a), decls, src, a)
         if rcv.n != 0 {
           rcb := base_type_name(src, rcv.s, rcv.n)
-          ci = recv_redirect_generic(decls, src, ci, nargs, rcb.s, rcb.n, a)
+          ci = recv_redirect_generic(decls, src, ci, cs, cl, nargs, rcb.s, rcb.n, a)
         }
       }
       if ci >= 0 {
@@ -12987,7 +12987,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     ar_ty := expr_type_span(arg_expr_at(args_head, 0, a), cx)
     if ar_ty.n != 0 {
       ar_bt := base_type_name(cx.src, ar_ty.s, ar_ty.n)
-      gi = recv_redirect_generic(cx.decls, cx.src, gi, nargs, ar_bt.s, ar_bt.n, a)
+      gi = recv_redirect_generic(cx.decls, cx.src, gi, cs, cl, nargs, ar_bt.s, ar_bt.n, a)
     }
   }
   ## GENERIC OVERLOAD SET (#472): the redirect above reads arg 0, which for an EXPLICIT generic call
@@ -17020,7 +17020,7 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
     rcv := recv_full_emit(arg_expr_at(args_head, 0, a), decls, src, a)
     if rcv.n != 0 {
       rb := base_type_name(src, rcv.s, rcv.n)
-      fin = recv_redirect_generic(decls, src, fin, nargs, rb.s, rb.n, a)
+      fin = recv_redirect_generic(decls, src, fin, cs, cl, nargs, rb.s, rb.n, a)
     }
   }
   if fin >= 0 { return fin }
@@ -18526,17 +18526,21 @@ infer_map_targ3 := fn(decls : ptr(rt::Vec), src : ptr(u8), args_head : Option(pt
   }
   CSpan(s = rs, n = rn)
 }
-## Re-select a generic `gi` (resolved by name/arity/last-declared) to the same-name generic whose
-## `self` (first value param) base type matches the receiver's base type `rbs/rbl` — spec FN-7's
-## receiver-keyed UFCS/argument-type resolution. NEUTRAL by construction: fires ONLY when the
-## already-chosen decl's self type does NOT match the receiver yet another same-name candidate's does,
-## so every currently-correct call (incl. per-module duplicate generics whose self types are identical
-## — `node_ptr`/`decl_at`) is untouched. Fixes a bare/UFCS `Result` method (`r.unwrap()`) resolving to
-## the same-name `Option` method (which was simply the last-declared). Candidate arity must be viable
-## for the call: an exact arity match (explicit type args) OR the implicit-UFCS shape `arity - ntpc`.
-recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, rbs : usize, rbl : usize, a : rt::Arena) -> i64 {
+## The generic a call runs, given the one its name gave (`gi`) and the base type name of its receiver
+## `[rbs, rbs+rbl)`. The name comes first (`recv_scope`): when a scope the call sees binds it to a generic
+## that takes this many arguments, the receiver picks among that function's overloads only (`recv_in_scope`).
+## A name nothing in scope binds is found by the receiver (Functions §1.4, FN-7): `gi` when it is of the
+## receiver's type already, else the same-name generic of any module that is, else `gi`. That is how a
+## `Result` method (`r.unwrap()`) is not `Option`'s, which is the last declared.
+recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, cl : usize, nargs : usize, rbs : usize, rbl : usize, a : rt::Arena) -> i64 {
   if gi < 0 { return gi }
   if rbl == 0 { return gi }
+  sc := recv_scope(decls, src, cs, cl, nargs, a)
+  if sc.di >= 0 {
+    r := recv_in_scope(decls, src, sc, gi, nargs, rbs, rbl, Option(ptr(Expr)).None, Option(ptr(mut Param)).None, a)
+    recv_reject_other_type(decls, src, r, cs, rbs, rbl)
+    return r
+  }
   csb := self_param_base(decls, src, gi, a)
   if lower_ctx::streq(src, csb.s, csb.n, rbs, rbl) { return gi }
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
@@ -18553,6 +18557,253 @@ recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs
     }
   }
   best
+}
+## #2375 — the function `di` that a scope the call sees binds its name to: the calling module's own
+## declaration or import, else its nearest ancestor's (Declarations §6.1), or what the written module path
+## names, through an alias or a re-export too (Modules §4.1). `qual`: the call writes a path. -1: nothing in
+## scope binds the name, or no generic of that function's module takes `nargs` arguments with its type
+## arguments left out, the only form in which argument 0 is a receiver.
+RecvScope := struct { di : i64, qual : bool }
+recv_scope := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, nargs : usize, a : rt::Arena) -> RecvScope {
+  ## The calling module: the collected body's while mono collects, else the emitted one's.
+  mut ms := GLOBAL_REF_MOD_S
+  mut ml := GLOBAL_REF_MOD_L
+  if COLLECT_MOD_L != 0 { ms = COLLECT_MOD_S; ml = COLLECT_MOD_L }
+  q := driver::d_colon_pos(src, cs, cl)
+  mut di := resolve_callee_idx(decls, src, cs, cl, ms, ml)
+  if q < 0 {
+    if not bare_callee_own(decls, src, cs, cl, ms, ml, di) { di = recv_import_callee(decls, src, cs, cl, ms, ml) }
+    if not bare_callee_own(decls, src, cs, cl, ms, ml, di) { di = 0 - 1 }
+  }
+  else { di = recv_path_callee(decls, src, cs, cl, usize(q), ms, ml, di) }
+  if di >= 0 and not recv_scope_fits(decls, src, usize(di), nargs, a) { di = 0 - 1 }
+  RecvScope(di = di, qual = q >= 0)
+}
+## The function the nearest import of the bare name `[cs, cs+cl)` on the chain of module `[ms, ms+ml)` names, an
+## ancestor's import too, which `resolve_callee_idx` does not ask when no module of the chain declares the
+## name. -1: none.
+recv_import_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  b : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, 0 - 1)
+  match b {
+    Some(bm) => { binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) }
+    None => { 0 - 1 }
+  }
+}
+## The function the qualified callee `[cs, cs+cl)`, its path `hl` bytes long, names from module `[ms, ms+ml)`:
+## `ri`, which `resolve_callee_idx` gave, when the path's module declares it, else what the path is bound to in
+## that module or, nearest first, in an ancestor of it (Modules §3). -1: none, and `ri` was a guess.
+recv_path_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, hl : usize, ms : usize, ml : usize, ri : i64) -> i64 {
+  if qual_callee_in_head(decls, src, cs, cl, ms, ml, ri) { return ri }
+  mut n := ml
+  loop {
+    r := recv_path_bound(decls, src, cs, cl, hl, ms, n)
+    if r >= 0 { return r }
+    while n >= 2 and str_at((src + ms + n - 2), 2) != "__" and str_at((src + ms + n - 2), 2) != "::" { n -= 1 }
+    if n < 2 { return 0 - 1 }
+    n -= 2
+  }
+  0 - 1
+}
+## `recv_path_callee` for the bindings of one module `[ms, ms+ml)`: a path's module that binds the name itself
+## (`pub id := z::id`), or a path that is an alias of a module (`m := z`, `m := a::z`). -1: neither.
+recv_path_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, hl : usize, ms : usize, ml : usize) -> i64 {
+  ts := cs + hl + 2
+  tl := cl - hl - 2
+  h := qual_call_head(decls, src, cs, hl, ms, ml)
+  bi := binding_callee_idx(decls, src, ts, tl, h.s, h.n)
+  if bi >= 0 { return bi }
+  mut hs := h.s
+  mut hn := h.n
+  ma := plain_module_alias(decls, src, h.s, h.n, ms, ml)
+  if ma.n != 0 { hs = ma.s; hn = ma.n } else if h.s == cs { return 0 - 1 }
+  mi := qual_head_pick(decls, src, ts, tl, ts, tl, hs, hn, ms, ml)
+  if mi >= 0 { return mi }
+  binding_callee_idx(decls, src, ts, tl, hs, hn)
+}
+## Whether a generic of `di`'s name in its module takes `nargs` arguments with its type arguments left out.
+recv_scope_fits := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, nargs : usize, a : rt::Arena) -> bool {
+  b := deref(lower_ctx::decl_get(decls, di))
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, b.name_start, b.name_len)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if not dnh_skip(cnt, i, th) {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if recv_overload(decls, src, b, d, i, nargs, a) and lower_ctx::streq(src, d.mod_start, d.mod_len, b.mod_start, b.mod_len) { return true }
+    }
+  }
+  false
+}
+## Whether `d` (declaration `i`) is a generic of `b`'s name that takes `nargs` value arguments.
+recv_overload := fn(decls : ptr(rt::Vec), src : ptr(u8), b : Decl, d : Decl, i : usize, nargs : usize, a : rt::Arena) -> bool {
+  d.kind == lower_layout::DECL_KIND_FN and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, b.name_start, b.name_len)
+    and d.arity == nargs + tparam_count(decls, i64(i), src, a)
+}
+## The overload of the bound function `sc.di` that takes the receiver: one of its own module's, or, for a
+## name written without a path, one of the base prelude's, whose functions join the set (Declarations §6.1).
+## A first parameter of the receiver's type is preferred to a bare type parameter (`x : T`), which takes any
+## receiver, and that to one that takes neither; at one level the own module's comes before the prelude's,
+## then `gi`, then the last declared. The receiver is the base type name `[rbs, rbs+rbl)`, or `e` when that
+## is empty.
+recv_in_scope := fn(decls : ptr(rt::Vec), src : ptr(u8), sc : RecvScope, gi : i64, nargs : usize, rbs : usize, rbl : usize, e : Option(ptr(Expr)), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
+  b := deref(lower_ctx::decl_get(decls, usize(sc.di)))
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, b.name_start, b.name_len)
+  mut best := gi
+  mut bt : usize = 0
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if not dnh_skip(cnt, i, th) {
+      d := deref(lower_ctx::decl_get(decls, i))
+      own := lower_ctx::streq(src, d.mod_start, d.mod_len, b.mod_start, b.mod_len)
+      prelude := not sc.qual and d.mod_len >= 6 and str_at((src + d.mod_start), 6) == "base__"
+      if (own or prelude) and recv_overload(decls, src, b, d, i, nargs, a) {
+        mut t : usize = 0
+        if recv_is_self(decls, src, i64(i), nargs, rbs, rbl, e, penv, a) { t = 5 } else if recv_any_type(src, d) { t = 3 } else if own { t = 1 }
+        if t > 1 and own { t += 1 }
+        if t > bt or (t == bt and t != 0 and best != gi) { best = i64(i); bt = t }
+      }
+    }
+  }
+  best
+}
+## Whether generic `gi`'s first value parameter is of the receiver's type: by its base name, else read off `e`.
+recv_is_self := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, rbs : usize, rbl : usize, e : Option(ptr(Expr)), penv : Option(ptr(mut Param)), a : rt::Arena) -> bool {
+  if rbl != 0 {
+    sb := self_param_base(decls, src, gi, a)
+    return sb.n != 0 and lower_ctx::streq(src, sb.s, sb.n, rbs, rbl)
+  }
+  match e {
+    Some(x) => { recv_reads_as(decls, src, gi, nargs, x, penv, a) }
+    None => { false }
+  }
+}
+## The call at `cs` runs generic `gi` by its name alone, and the receiver is of another struct or enum than its
+## first parameter takes: refused, since the function would read one type's words as the other's (I11). Two
+## types of one name are not told apart here (#2379).
+recv_reject_other_type := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, rbs : usize, rbl : usize) {
+  d := deref(lower_ctx::decl_get(decls, usize(gi)))
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) != "type" {
+          mut hs := pm.ts
+          mut hn := pm.tl
+          match ufcs_ref_pointee(src, pm.ts, pm.tl) { Some(x) => { hs = x.s; hn = x.n }; None => {} }
+          want := recv_nominal_name(decls, src, hs, hn)
+          got := recv_nominal_name(decls, src, rbs, rbl)
+          if want.n != 0 and got.n != 0 and not lower_ctx::streq(src, want.s, want.n, got.s, got.n) {
+            lower_show_src_line(src, cs)
+            panic("selfhost: the function this call names takes a value of another type as its first argument (Declarations 6.1, Functions 1.4) - write the module of the function that is meant, or rename one of the two")
+          }
+          return
+        }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+}
+## The name of the struct or enum the type `[s, s+n)` is, an alias followed; 0/0 for any other type.
+recv_nominal_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> CSpan {
+  al := alias_rhs(decls, src, s, n)
+  h := base_type_name(src, al.s, al.n)
+  mut di := struct_decl_of(decls, src, h.s, h.n)
+  if di < 0 { di = enum_decl_of(decls, src, h.s, h.n) }
+  if di < 0 { return CSpan(s = 0, n = 0) }
+  d := deref(lower_ctx::decl_get(decls, usize(di)))
+  CSpan(s = d.name_start, n = d.name_len)
+}
+## Whether generic `d`'s first value parameter is typed by one of its type parameters alone.
+recv_any_type := fn(src : ptr(u8), d : Decl) -> bool {
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) != "type" { return decl_type_param_named(src, d, pm.ts, pm.tl) }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## Whether `[s, s+n)` is the name of one of generic `d`'s type parameters.
+decl_type_param_named := fn(src : ptr(u8), d : Decl, s : usize, n : usize) -> bool {
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" and lower_ctx::streq(src, pm.ns, pm.nl, s, n) { return true }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## #2336 — `recv_redirect_generic` for a receiver whose type `recv_full_pre` cannot name but
+## `ufcs_recv_targ` reads (a struct a generic call returned: `v := vec::new(u64, a)`, then `v.free()`).
+## Asked by the collect pass only. When `gi` takes exactly these arguments, argument 0 may be its type
+## argument (`g(u64, x)`), so only a receiver that is read moves the call to another overload.
+recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, cl : usize, nargs : usize, e : ptr(Expr), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
+  if gi < 0 { return gi }
+  sc := recv_scope(decls, src, cs, cl, nargs, a)
+  gd := deref(lower_ctx::decl_get(decls, usize(gi)))
+  if sc.di >= 0 {
+    r := recv_in_scope(decls, src, sc, gi, nargs, 0, 0, Option(ptr(Expr)).Some(e), penv, a)
+    if gd.arity == nargs and not recv_reads_as(decls, src, r, nargs, e, penv, a) { return gi }
+    return r
+  }
+  if recv_reads_as(decls, src, gi, nargs, e, penv, a) { return gi }
+  cnt := rt::vec_len(deref(decls))
+  mut best := gi
+  for i in 0..cnt {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if d.kind == 1 and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len) {
+      if recv_reads_as(decls, src, i64(i), nargs, e, penv, a) { best = i64(i) }
+    }
+  }
+  best
+}
+## Whether generic `gi`, called with its type arguments left out, takes receiver `e`: its first value
+## parameter `X(…)`, or `ptr(X(…))` by auto-ref (#987), has the head of `e`'s type.
+recv_reads_as := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, e : ptr(Expr), penv : Option(ptr(mut Param)), a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, usize(gi)))
+  if d.arity != nargs + tparam_count(decls, gi, src, a) { return false }
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
+        else {
+          mut hs := pm.ts
+          mut hn := pm.tl
+          match ufcs_ref_pointee(src, pm.ts, pm.tl) { Some(x) => { hs = x.s; hn = x.n }; None => {} }
+          ut : UfcsTarg = ufcs_recv_targ(e, 0, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, hs, hn, decls, src, a)
+          match ut {
+            UfcsTarg::Read(us, un) => { return true }
+            UfcsTarg::OtherHead => { return false }
+            UfcsTarg::Unread => { return false }
+          }
+        }
+      }
+      None => { break }
+    }
+  }
+  false
 }
 
 ## ---------------------------------------------------------------------------------------------
@@ -22930,7 +23181,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         r_ty := expr_type_span(arg_expr_at(args_head, 0, a), cx)
         if r_ty.n != 0 {
           r_bt := base_type_name(cx.src, r_ty.s, r_ty.n)
-          gi = recv_redirect_generic(cx.decls, cx.src, gi, nargs, r_bt.s, r_bt.n, a)
+          gi = recv_redirect_generic(cx.decls, cx.src, gi, cs, cl, nargs, r_bt.s, r_bt.n, a)
         }
       }
       ## GENERIC OVERLOAD SET (#472): the arg-0 redirect above cannot see an EXPLICIT generic call's
