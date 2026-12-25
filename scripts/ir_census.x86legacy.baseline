@@ -299,7 +299,7 @@
 # corpus 2016 -> 1945; lib and refused do not move. Three of the 1945 are the brand callers of
 # `issue2292_ancestor_callee_ir`, which the builder must not build as calls to the ancestor's function.
 src=268
-lib=941
-corpus=1945
+lib=935
+corpus=1944
 pilots=115
 refused=321
