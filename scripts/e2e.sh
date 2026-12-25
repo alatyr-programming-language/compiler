@@ -6131,6 +6131,117 @@ EOF
   held_run_x86 issue2395_size_type_param 42 "$d"
 }
 
+## #2411 / CT-14 — a constant expression is evaluated over exact integers and only its result is checked
+## against the type of the element it is stored into (Comptime §1.1). A step that does not fit that type
+## (`200 + 100` in a `u8`) must not trap: neither in the default emitter nor in the legacy one, which the
+## functions with an `f64` local reach.
+issue2411_constant_step_test() {
+  local d="$T/issue2411_constant_step_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2411_constant_step: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+mut G : [u8; 2] = [1, 2]
+lit := fn() -> u64 {
+  a : u8 = 9
+  t := [a, 200 + 100 - 258]
+  u64(t[1])
+}
+wide := fn() -> u64 {
+  a : i32 = 9
+  t := [a, 100000 * 100000 / 1000000000 + 32]
+  if t[1] != 42 { return 0 }
+  42
+}
+cell := fn() -> u64 {
+  G[1] = 200 + 100 - 258
+  u64(G[1])
+}
+view := fn() -> u64 {
+  mut xs : [u8; 2] = [1, 2]
+  s := xs[0..2]
+  s[1] = 200 + 100 - 258
+  u64(xs[1])
+}
+branch := fn(c : bool) -> u64 {
+  mut xs : [u8; 2] = [1, 2]
+  xs[1] = if c { 200 + 100 - 258 } else { 7 }
+  u64(xs[1])
+}
+low := fn() -> u64 {
+  mut xs : [u8; 2] = [1, 2]
+  xs[1] = 3 - 8 + 47
+  u64(xs[1])
+}
+store := fn() -> u64 {
+  z : f64 = 1.0
+  mut xs : [u8; 2] = [1, 2]
+  xs[1] = 200 + 100 - 258
+  if z > 2.0 { return 0 }
+  u64(xs[1])
+}
+part := fn() -> u64 {
+  z : f64 = 1.0
+  mut t : (u8, u8) = (1, 2)
+  t.0 = 200 + 100 - 258
+  if z > 2.0 { return 0 }
+  u64(t.0)
+}
+pair := fn() -> u64 {
+  z : f64 = 1.0
+  t : (u8, i64) = (200 + 100 - 258, 2)
+  if z > 2.0 { return 0 }
+  u64(t.0)
+}
+main := fn() -> u64 {
+  if lit() != 42 { return 1 }
+  if wide() != 42 { return 2 }
+  if cell() != 42 { return 3 }
+  if view() != 42 { return 4 }
+  if branch(true) != 42 { return 5 }
+  if low() != 42 { return 6 }
+  if store() != 42 { return 7 }
+  if part() != 42 { return 8 }
+  if pair() != 42 { return 9 }
+  return 42
+}
+EOF
+  held_run_x86 issue2411_constant_step 42 "$d/p.al"
+}
+rb := fn(r : ptr(bool)) -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if deref(r) { 1 } else { 42 }
+}
+bytes := fn() -> u64 {
+  q : (u8, u8) = (1, 2)
+  rd(unchecked bitcast(ptr(u8), ptr(q)))
+}
+signed := fn() -> u64 {
+  q : (i8, i8) = (1, 2)
+  rd(unchecked bitcast(ptr(u8), ptr(q)))
+}
+flags := fn() -> u64 {
+  q : (bool, bool) = (false, true)
+  rb(unchecked bitcast(ptr(bool), ptr(q)))
+}
+loop_flags := fn() -> u64 {
+  q : [bool; 2] = [false, true]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 2 { return 2 }
+  rb(unchecked bitcast(ptr(bool), ptr(q)))
+}
+main := fn() -> u64 {
+  if bytes() != 42 { return 1 }
+  if signed() != 42 { return 2 }
+  if flags() != 42 { return 3 }
+  if loop_flags() != 42 { return 4 }
+  return 42
+}
+EOF
+  held_run_x86 issue1992_narrow_address 42 "$d/p.al"
+}
+
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
 ## is not also a module by its own stem" (spec `b4e7979`, `spec/120-tooling.md:404`-`:408`; Manifest
@@ -10556,6 +10667,7 @@ build_reject_has reject_named_arg_unknown 'the named argument `c` matches no par
 limit_scope_multi
 issue516_root_module_test
 issue2395_size_type_param_test
+issue2411_constant_step_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42
 run_x86 raw_asm_exit 42

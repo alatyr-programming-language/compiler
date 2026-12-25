@@ -11996,9 +11996,68 @@ sema_vty_syscall_at := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt::V
   sema_vty_args_at(d, ah, decls, src)
   sema_vty_name(src, d.ret_ts, d.ret_tl, decls)
 }
+## Is `e` a constant expression whose value has the type `t` though a literal or a step inside it has not
+## (`200 + 100 - 258` as a `u8`)? It is evaluated over exact integers and only its result is checked (Comptime
+## §1.1, CT-14), so `t` must not become the type its operations are guarded at. The literal of a negated one is
+## no such step (`0 - 128` as an `i8`).
+sema_const_leaves := fn(e : ptr(Expr), t : ir::VTy) -> bool {
+  match deref(e) {
+    Expr::Bin(op, l, r) => {}
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { return false }
+  }
+  if not ir::vty_is_int(t) { return false }
+  w := sema_vty_int_name(t)
+  vo : Option(i64) = sema_const_step(e)
+  match vo {
+    Some(v) => { sema_const_in(w, v) and not sema_const_steps_in(e, w) }
+    None => { false }
+  }
+}
+## The exact value of the literal arithmetic `e` (`+ - * / %`): `None` for any other form, and when a step has
+## no value or none in `i64`.
+sema_const_step := fn(e : ptr(Expr)) -> Option(i64) {
+  match deref(e) {
+    ## a literal past `i64` reads negative here: not judged
+    Expr::Num(v, s, n) => { if v < 0 { Option(i64).None } else { Option(i64).Some(v) } }
+    Expr::Unchecked(x) => { sema_const_step(x) }
+    Expr::Bin(op, l, r) => {
+      lv := sema_const_step(l)?
+      rv := sema_const_step(r)?
+      lower_layout::ct_range_arith(op, lv, rv, Option(str).Some("i64"), true)
+    }
+    Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { Option(i64).None }
+  }
+}
+## Does every literal and step of the literal arithmetic `e` have a value of type `w`?
+sema_const_steps_in := fn(e : ptr(Expr), w : str) -> bool {
+  vo : Option(i64) = sema_const_step(e)
+  match vo { Some(v) => { if not sema_const_in(w, v) { return false } }; None => { return false } }
+  match deref(e) {
+    Expr::Unchecked(x) => { sema_const_steps_in(x, w) }
+    Expr::Bin(op, l, r) => {
+      if op == 17 and ct_is_zero_lit(l) and expr_is_num_lit(r) { return true }
+      sema_const_steps_in(l, w) and sema_const_steps_in(r, w)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { true }
+  }
+}
+## Is the exact integer `v` a value of type `w`?
+sema_const_in := fn(w : str, v : i64) -> bool {
+  if v < 0 { not num_lit_neg_out_of_range(w, v) } else { not num_lit_out_of_range(w, v) }
+}
 ## A context gives the literal-only expression `e` the type `t`: rewrite its record, and its literal
 ## parts' (an arithmetic operand, an `unchecked` body, a value `if`'s or `match`'s arms).
 sema_vty_push := fn(e : ptr(Expr), t : ir::VTy) {
+  if sema_const_leaves(e, t) { return }
   cur : ir::VTy = sema_sty_get(e)
   ## Stamp only a node that has NO type of its own (Types §2.3: a literal takes the context's). But
   ## DESCEND through a node that already has one: an `if`, `match`, `loop` or non-boolean `Bin` takes
