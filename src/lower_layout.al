@@ -3280,6 +3280,52 @@ pub deref_bitcast_pointee_signed := fn(p : ptr(Expr), head : Option(ptr(mut Stmt
   scalar_name_is_signed(src, ps, pn)
 }
 
+## The same width and sign for a `deref` LOAD, which also knows a PARAMETER's declared pointee: an array of
+## sub-word elements is laid out at their own width (Types §6.4), so a whole word took the neighbours of an
+## element for its high bytes. A store keeps the rule above.
+pub deref_load_bytes := fn(p : ptr(Expr), params : Option(ptr(mut Param)), head : Option(ptr(mut Stmt)), src : ptr(u8)) -> usize {
+  t := param_ptr_pointee_of(p, params, head, src)
+  if t.n == 0 { return deref_bitcast_pointee_bytes(p, head, src) }
+  scalar_byte_size(src, t.s, t.n)
+}
+pub deref_load_signed := fn(p : ptr(Expr), params : Option(ptr(mut Param)), head : Option(ptr(mut Stmt)), src : ptr(u8)) -> bool {
+  t := param_ptr_pointee_of(p, params, head, src)
+  if t.n == 0 { return deref_bitcast_pointee_signed(p, head, src) }
+  scalar_name_is_signed(src, t.s, t.n)
+}
+## The declared pointee of the pointer parameter `p` names, or 0/0: also when the body binds that name again, and
+## for an `f32` pointee, whose value these backends widen.
+param_ptr_pointee_of := fn(p : ptr(Expr), params : Option(ptr(mut Param)), head : Option(ptr(mut Stmt)), src : ptr(u8)) -> LSpan {
+  mut vs : usize = 0
+  mut vn : usize = 0
+  match deref(p) {
+    Expr::Var(s, n) => { vs = s ; vn = n }
+    Expr::Unchecked(x) => { return param_ptr_pointee_of(x, params, head, src) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  if vn == 0 { return LSpan(s = 0, n = 0) }
+  ## null-ok: local_assign_value answers a null Expr when the body has no such binding
+  if unchecked bitcast(usize, local_assign_value(head, src, vs, vn)) != 0 { return LSpan(s = 0, n = 0) }
+  mut g : Option(ptr(mut Param)) = params
+  loop {
+    match g {
+      Some(gq) => {
+        pm := deref(param_p(gq))
+        if str_at((src + pm.ns), pm.nl) == str_at((src + vs), vn) {
+          if pm.ppl == 0 or str_at((src + pm.ts), 3) != "ptr" or str_at((src + pm.pps), 1) == "f" { return LSpan(s = 0, n = 0) }
+          return LSpan(s = pm.pps, n = pm.ppl)
+        }
+        g = pm.next
+      }
+      None => { break }
+    }
+  }
+  LSpan(s = 0, n = 0)
+}
+
 ## ─── The ANNOTATION SOURCE SCAN, shared by every backend ───────────────────
 ##
 ## One scan, three questions. Given a position just past a NAME in the source (a local binding's

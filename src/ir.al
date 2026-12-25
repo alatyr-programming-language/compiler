@@ -1899,7 +1899,7 @@ pub Construct := enum {
   SAssignGlobal, SAssignUnbound, SAssignArrLit, SAssignAggNamed, SAssignAggInfer, SAssignAggBound,
   SAssignAgArr, SAssignUninit, SAssignViewElem, SAssignFloat, SAssignNoKernel, SAssignInitCall,
   SAssignInitName, SAssignInitPlace, SAssignInitLit, SAssignInitTry, SAssignInitBranch,
-  ENum, EBoolLit, EVar, EBin, EIf, EMatch, ECall, EStructLit, EField, EEnumLit, EAddrOf, EAddrNarrow, EDeref,
+  ENum, EBoolLit, EVar, EBin, EIf, EMatch, ECall, EStructLit, EField, EEnumLit, EAddrOf, EDeref,
   ## The `deref` family (#1723): `EDeref` stays the label of a refusal no cause was found for.
   EDerefPointee, EDerefUnlaid, EDerefTier, EDerefLevered, EDerefNested, EDerefNarrow, EDerefForeign,
   ## Address arithmetic (IR-36): `EBin` stays the label of a refusal no cause was found for.
@@ -1959,7 +1959,6 @@ pub construct_name := fn(c : Construct) -> str {
     ENum => { "expr Num" }; EBoolLit => { "expr BoolLit" }; EVar => { "expr Var" }; EBin => { "expr Bin" }
     EIf => { "expr If" }; EMatch => { "expr Match" }; ECall => { "expr Call" }; EStructLit => { "expr StructLit" }
     EField => { "expr Field" }; EEnumLit => { "expr EnumLit" }; EAddrOf => { "expr AddrOf" }
-    EAddrNarrow => { "expr AddrOf: a `bool` array, or a tuple of one-byte components, whose elements a legacy reader steps a word apart" }
     EDeref => { "expr Deref" }
     EDerefPointee => { "expr Deref: pointee type neither spelled by the operand's declaration nor recorded by sema" }
     EDerefUnlaid => { "expr Deref: pointee aggregate the builder does not lay out" }
