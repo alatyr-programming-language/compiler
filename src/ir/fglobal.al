@@ -18,9 +18,7 @@ pub fglobal_is_double := fn(g : FGlobal) -> bool { match g { FgDouble => { true 
 ## the constants above.
 pub fglobal_of := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> FGlobal {
   if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 { return FGlobal.FgNone }
-  ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
-  ## unchecked-ok: the pointer's word, compared with that null and nothing else.
-  if unchecked bitcast(usize, d.value) == 0 { return FGlobal.FgNone }
+  if not expr_present(d.value) { return FGlobal.FgNone }
   if not fg_shape(decls, src, d.value) { return FGlobal.FgNone }
   ann := ast::local_type_span(src, d.name_start, d.name_len)
   if ann.n != 0 { return fg_named(decls, src, ann.s, ann.n) }
