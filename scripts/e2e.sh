@@ -6072,6 +6072,90 @@ EOF
   held_run_x86 issue2395_size_type_param 42 "$d"
 }
 
+## #1851: a generic called inside another generic at a type argument BUILT from the outer parameter
+## (`size_of(Box(T))`, `Pair2(T, Box(U))`) is a different instance for each `T`. Before the
+## fix every instance of `boxed` called the one instance `size_of(Box(T))`, laid out as if `T` were a word:
+## `boxed(Two, …)` answered 25 for 33 on both x86_64 emitters.
+issue1851_composed_type_argument_test() {
+  local d="$T/issue1851_composed_type_argument_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1851_composed_type_argument: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+Pair2 := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+Short := Two
+
+size_of := fn(T : type) -> usize { return size(T) }
+
+boxed := fn(T : type, x : T) -> u64 {
+  b := Box(T)(v = x, n = 9)
+  return b.n + u64(size_of(Box(T)))
+}
+## The last word of a `U`, wherever the instance's layout puts it.
+last := fn(U : type, p : ptr(U)) -> u64 {
+  w := unchecked bitcast(ptr(u64), bitcast(usize, p) + size(U) - 8)
+  return deref(w)
+}
+tail := fn(T : type, x : T) -> u64 {
+  b := Box(T)(v = x, n = 42)
+  return last(Box(T), ptr(b))
+}
+## Two parameters, both inside one argument, and the swapped order beside it.
+two := fn(T : type, U : type) -> u64 { return u64(size_of(Pair2(T, Box(U)))) * 100 + u64(size_of(Pair2(Box(U), Box(U)))) }
+## Two generic calls deep: `Box(Box(T))` is built from an argument that is itself built.
+deep := fn(T : type) -> u64 { return outer(Box(T)) }
+outer := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+
+main := fn() -> u64 {
+  if boxed(Two, Two(a = 1, b = 2)) != 33 { return 1 }
+  if boxed(u64, 5) != 25 { return 2 }
+  if tail(Two, Two(a = 1, b = 2)) != 42 { return 3 }
+  if tail(u64, 7) != 42 { return 4 }
+  if two(u64, Two) != 3248 { return 5 }
+  if two(Two, u64) != 3232 { return 6 }
+  if deep(Two) != 32 { return 7 }
+  if deep(u64) != 24 { return 8 }
+  ## an alias is the type it names, in the composed argument as anywhere else
+  if boxed(Short, Short(a = 1, b = 2)) != 33 { return 9 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_composed_type_argument 42 "$d/p.al"
+}
+
+## Issue #1851 — a type argument built from the outer parameter, over two types that share a name. The root
+## and `m` each declare a `Node`, of 16 and 24 bytes, and `g::boxed` asks `size_of(Box(T))` at both. The
+## compiler spells `Box(Node)` itself, away from either module, so the spelling carries the declaring module:
+## without it both would be one instance and one of them would answer the other's size. `m::Alias` is
+## `m`'s `Node` by another name and shares its instance (Comptime §3.4).
+issue1851_same_name_test() {
+  local d="$T/issue1851_same_name_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue1851_same_name: scratch"; fail=1; return; }
+  cat > "$d/src/g.al" <<'EOF'
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+size_of := fn(T : type) -> usize { return size(T) }
+pub boxed := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+pub Node := struct { a : u64, b : u64, c : u64 }
+pub Alias := Node
+pub here := fn() -> u64 { return g::boxed(Node) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+Node := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  if g::boxed(Node) != 24 { return 1 }
+  if m::here() != 32 { return 2 }
+  if g::boxed(m::Node) != 32 { return 3 }
+  if g::boxed(m::Alias) != 32 { return 4 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_same_name 42 "$d"
+}
+
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
 ## is not also a module by its own stem" (spec `b4e7979`, `spec/120-tooling.md:404`-`:408`; Manifest
@@ -10495,6 +10579,8 @@ run named_args 42
 build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
+issue1851_same_name_test
+issue1851_composed_type_argument_test
 issue2395_size_type_param_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42

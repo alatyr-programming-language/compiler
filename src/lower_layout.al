@@ -7147,14 +7147,18 @@ pub targ_unalias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
 }
 
 ## The ONE struct or enum declaration whose name is the tail of the synthesized head `[s, s+n)`, else -1.
-## Two same-named declarations in different modules leave a synthesized head ambiguous: it keeps its text
-## identity, as before #1808 (the module that spelled it is not recoverable from the text).
+## Two same-named declarations in different modules are told apart by the module path the head carries
+## (`lower::push_targ_spelled` writes it, #1851); a bare head is ambiguous and keeps its text identity, as
+## before #1808 (the module that spelled it is not recoverable from the text).
 targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
   nm := name_tail(src, s, n)
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, nm.s, nm.n)
+  qh := type_path_head(src, s, n)
   mut hits := 0
   mut res := 0 - 1
+  mut qhits := 0
+  mut qres := 0 - 1
   mut j := lni_lo(decls, cnt, th)
   je := lni_hi(decls, cnt, th)
   while j < je {
@@ -7165,11 +7169,35 @@ targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
       if (d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM) and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         hits = hits + 1
         res = i64(i)
+        if qh.n != 0 and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) {
+          qhits = qhits + 1
+          qres = i64(i)
+        }
       }
     }
   }
   if hits == 1 { return res }
+  if qhits == 1 { return qres }
   0 - 1
+}
+
+## Whether more than one struct or enum declaration is called `[s, s+n)`: then a synthesized spelling must
+## carry the module, or `targ_decl_by_name` cannot tell which one it names (#1851).
+pub targ_name_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, s, n)
+  mut hits := 0
+  mut j := lni_lo(decls, cnt, th)
+  je := lni_hi(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
+    j = j + 1
+    if lni_skip(decls, cnt, i, th) == false {
+      d := deref(decl_get(decls, i))
+      if (d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM) and streq(src, d.name_start, d.name_len, s, n) { hits = hits + 1 }
+    }
+  }
+  hits > 1
 }
 
 ## Whether two type texts are equal once blanks are dropped, except one blank between two identifier
