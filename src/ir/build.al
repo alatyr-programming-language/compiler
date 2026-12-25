@@ -3038,8 +3038,11 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : us
                 ## field's place (`ib_field_agg`); not inside a `@packed` struct.
                 if packed { return Option(IbSt).None }
                 fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
-                so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
-                match so { Some(sub) => {}; None => { return Option(IbSt).None } }
+                ## #2001: a `str` field is its `{ptr, len}` pair at the field's place (`ib_str_field`).
+                if not ib_spells_str(bv.src, fsp.s, fsp.n) or lev {
+                  so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
+                  match so { Some(sub) => {}; None => { return Option(IbSt).None } }
+                }
                 ## #1758: inside a BYTE-tier struct the field's slot is the child's §6.1 size, while the
                 ## builder lays a WORD-tier child out a word per field: the two coincide only for a
                 ## WORD-GRANULAR struct child (`lower_layout::std_struct_is_word_granular`, CLAYOUT S3),
@@ -3983,7 +3986,14 @@ ib_agg_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st
                     sbo : Option(IbSub) = ib_field_agg(bp, a, st, fd.ns, fd.nl)
                     match sbo {
                       Some(sb) => { if not ib_agg_into(bp, a, ga.e, ib_sub_st(sb), fr, boff + sb.off) { return false } }
-                      None => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
+                      None => {
+                        ## #2001: a `str` field, its pair stored at its place.
+                        yo : Option(u64) = ib_str_field(bp, a, st, fd.ns, fd.nl)
+                        match yo {
+                          Some(yf) => { if not ib_str_comp_into(bp, a, ga.e, fr, boff + usize(yf)) { return false } }
+                          None => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
+                        }
+                      }
                     }
                   }
                 }
@@ -4716,6 +4726,43 @@ ib_variant_str := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : pt
   }
   Option(u64).None
 }
+## #2001: the byte offset of field `[fs, fs+fl)` of struct `st` when it is a `str`, its `{ptr, len}` pair
+## (Types §7) at the place the layout gives it. Asking emits nothing.
+ib_str_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, fl : usize) -> Option(u64) {
+  sp : Option(IbSpan) = ib_field_decl_type_span(bp, st.s, st.n, fs, fl)
+  match sp {
+    Some(ft) => {
+      if not ib_spells_str(ib_b_src(bp), ft.s, ft.n) { return Option(u64).None }
+      fp := lower_layout::field_byte_place(ib_b_decls(bp), ib_b_src(bp), st.s, st.n, fs, fl, a)
+      if not fp.addressable or fp.off < 0 or usize(fp.off) + 16 > st.size { return Option(u64).None }
+      return Option(u64).Some(u64(fp.off))
+    }
+    None => {}
+  }
+  Option(u64).None
+}
+## #2001: the `str` field `b.f` of a struct local held whole in a frame object. Asking emits nothing.
+IbStrF := struct { fr : FrameId, off : usize }
+ib_local_str_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), fs : usize, fl : usize) -> Option(IbStrF) {
+  vs := lower_layout::ex_var_ns(b)
+  vn := lower_layout::ex_var_nl(b)
+  if vn == 0 or ib_names_global(bp, vs, vn) { return Option(IbStrF).None }
+  bd : IbBind = ib_lookup(bp, vs, vn)
+  match bd {
+    BdAgg(fr, sd, ts, tn) => {
+      sto : Option(IbSt) = ib_struct_bound(bp, a, sd, ts, tn)
+      match sto {
+        Some(st) => {
+          yo : Option(u64) = ib_str_field(bp, a, st, fs, fl)
+          match yo { Some(yf) => { return Option(IbStrF).Some(IbStrF(fr = fr, off = usize(yf))) }; None => {} }
+        }
+        None => {}
+      }
+    }
+    BdNone | BdVal | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => {}
+  }
+  Option(IbStrF).None
+}
 ## The `str` value `e` stored as the payload pair at byte `off` of object `fr` (`ib_variant_str`).
 ib_str_comp_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fr : FrameId, off : usize) -> bool {
   wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(ib_str_el()))
@@ -4767,6 +4814,8 @@ ib_sub_slots := fn(bp : ptr(mut IbB), in out a : rt::Arena, sub : IbSt, size : u
   bv : IbB = deref(bp)
   if ib_struct_one_narrow(bv.decls, bv.src, a, sub.s, sub.n) { return size == 8 }
   if lower_layout::layout_kind_is_byte(lower_layout::layout_kind(bv.decls, bv.src, sub.s, sub.n, a)) { return false }
+  ## #2001: a `str` or a generic enum's instance is measured as a field of a RESULT, not of a payload.
+  if ib_ret_only_field(bv.decls, bv.src, a, sub.s, sub.n) { return false }
   mut fc := false
   ro : IbAggRet = ib_agg_ret_struct(bv.decls, bv.src, sub.s, sub.n, a, fc)
   match ro {
@@ -4809,6 +4858,33 @@ ib_variant_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : pt
     None => {}
   }
   Option(IbSub).None
+}
+## Has struct `[s, s+n)`, at any depth, a field only the result convention takes (`ib_ret_field_words`):
+## a `str`, or a generic enum's instance that is not niche-folded?
+ib_ret_only_field := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
+  di := lower_layout::struct_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d : Decl = deref(ib_decl_ptr(decls, usize(di)))
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        full : IbSpan = ib_type_span_full(src, fd.ts, fd.tl)
+        if ib_spells_str(src, full.s, full.n) { return true }
+        bn := lower_layout::base_type_name(src, full.s, full.n)
+        ei := lower_layout::enum_decl_of(decls, src, bn.s, bn.n)
+        if ei >= 0 and not lower_layout::is_niche_folded(src, full.s, full.n) {
+          ed : Decl = deref(ib_decl_ptr(decls, usize(ei)))
+          if ed.is_generic { return true }
+        }
+        if ib_ret_only_field(decls, src, a, full.s, full.n) { return true }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  false
 }
 ## Do two aggregate components name ONE type — one declaration, spelled alike (an instance's type
 ## arguments included), at one size? Two spellings of one type (`io::IoError`, `IoError`) answer false,
@@ -6331,6 +6407,11 @@ ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
   ## for #909.
   vwo : Option(IbView) = ib_view_place(bp, a, b)
   match vwo { Some(vw) => { return ib_bx_view_field(bp, a, e, vw, fs, fl) }; None => {} }
+  ## #2001: `r.name.len` over the `str` field of a struct local: the pair copied out, then its word.
+  if lower_layout::ex_is_field(b) and ib_is_view_expr(bp, a, b) {
+    wo : Option(IbVObj) = ib_view_value(bp, a, b, Option(IbVEl).Some(ib_str_el()))
+    match wo { Some(w) => { return ib_bx_view_field(bp, a, e, ib_view_at(w.fr, ib_vobj_el(w)), fs, fl) }; None => { return Option(VRegId).None } }
+  }
   apo : Option(IbArrAt) = ib_arr_place(bp, a, b)
   match apo {
     Some(ap) => {
@@ -7505,7 +7586,11 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
     }
     ## IR-36: `unchecked str_at(p, n)` — the view its operand is.
     Expr::Unchecked(inner) => { ib_is_view_expr(bp, a, inner) }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::Field
+    Expr::Field(fb, ffs, ffl) => {
+      xo : Option(IbStrF) = ib_local_str_field(bp, a, fb, ffs, ffl)
+      match xo { Some(x) => { true }; None => { false } }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => { false }
@@ -7633,6 +7718,22 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
     }
     Expr::StrLit(ss, sl, lbl, ps, pn) => { got = ib_view_strlit(bp, a, ss, sl, lbl) }
     Expr::StructLit(ls, ll, lnf, lfh) => { got = ib_view_lit(bp, a, e, ls, ll, lnf, lfh) }
+    ## #2001: the `str` field of a struct local, its pair copied out.
+    Expr::Field(fb, ffs, ffl) => {
+      xo : Option(IbStrF) = ib_local_str_field(bp, a, fb, ffs, ffl)
+      match xo {
+        Some(x) => {
+          vf := ib_new_obj(bp, a, ib_view_st())
+          mut ci := inst0(Op.OpCopy)
+          set_a(ci, o_frame(vf))
+          set_b(ci, ib_frame_at(bp, a, x.fr, x.off))
+          ci.n = 16
+          k := emit(ib_b_f(bp), a, ci)
+          got = Option(IbVObj).Some(ib_vobj(vf, true, ib_str_el()))
+        }
+        None => {}
+      }
+    }
     Expr::If(ic, it, ix) => { got = ib_view_if(bp, a, IbIfE(c = ic, t = it, x = ix), want) }
     ## IR-36: `unchecked <view>` (`unchecked str_at(p, n)`) — its operand's view, built inside the
     ## `unchecked` region, as `ib_bx` builds a scalar operand.
@@ -7645,7 +7746,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_b_set_unch(bp, ou)
       ib_plain(bp, a, Op.OpEnd)
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::Field
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
@@ -9702,6 +9803,8 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
     return IbAggRet.ArNo(Construct.CSigResultArrayField)
   }
   full : IbSpan = ib_type_span_full(src, fd.ts, fd.tl)
+  ## #2001: a `str` field is its `{ptr, len}` pair, two words (Types §7), measured on x86_64 only.
+  if ib_spells_str(src, full.s, full.n) { fc = true; return IbAggRet.ArWords(2) }
   sdi := lower_layout::struct_decl_of(decls, src, full.s, full.n)
   if sdi >= 0 {
     if not lower_layout::layout_struct_is_word_stored(decls, src, full.s, full.n, a) { return IbAggRet.ArNo(Construct.CSigResultChildLayout) }
@@ -9719,7 +9822,9 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
         return IbAggRet.ArWords(1)
       }
       ed : Decl = deref(ib_decl_ptr(decls, est.di))
-      if ed.is_generic { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
+      ## #2001: a generic instance of scalar components (`Option(usize)`) is its tag and payload words
+      ## too; the layout's word count is checked by the caller, the twins are not measured.
+      if ed.is_generic { fc = true }
       if est.size == 0 or est.size % 8 != 0 { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
       return IbAggRet.ArWords(est.size / 8)
     }

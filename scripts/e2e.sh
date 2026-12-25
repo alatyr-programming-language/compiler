@@ -10814,6 +10814,11 @@ run ir_padded_param 42
 check_ir_took ir_padded_param widens key neg to_legacy to_legacy_dom mark marked main
 ir_cross ir_padded_param 42 widens key neg mark
 ir_cross ir_padded_param 42 marked main
+## #2001: a struct result with a `str` or an `Option(usize)` field (Types §7, §6.2).
+run ir_struct_str_result 42
+check_ir_took ir_struct_str_result bounds row scan last_of wide low span named from_legacy main
+ir_cross ir_struct_str_result 42 bounds row scan
+ir_cross ir_struct_str_result 42 wide low span named
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

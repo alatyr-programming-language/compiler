@@ -247,6 +247,7 @@ aarch64	test/ir_str_at_view_eq.al	run/133	#1188
 aarch64	test/ir_str_eq_call.al	run/133	#1184
 aarch64	test/ir_str_order.al	run/133	#1184
 aarch64	test/ir_str_param_cross.al	run/133	#1184
+aarch64	test/ir_struct_str_result.al	run/133	#1184
 aarch64	test/ir_try_agg_payload.al	run/133	#1202
 aarch64	test/issue1065_het_eq_declared.al	run/133	#1192
 aarch64	test/issue1065_het_eq_undeclared.al	run/133	#1065
@@ -915,6 +916,7 @@ riscv64	test/ir_str_at_view_eq.al	run/133	#1188
 riscv64	test/ir_str_eq_call.al	run/133	#1184
 riscv64	test/ir_str_order.al	run/133	#1184
 riscv64	test/ir_str_param_cross.al	run/133	#1184
+riscv64	test/ir_struct_str_result.al	run/133	#1184
 riscv64	test/ir_try_agg_payload.al	run/133	#1202
 riscv64	test/issue1065_het_eq_declared.al	run/133	#1192
 riscv64	test/issue1065_het_eq_undeclared.al	run/133	#1065
@@ -1587,6 +1589,7 @@ wasm	test/ir_str_at_view_eq.al	run/134	#1188
 wasm	test/ir_str_eq_call.al	run/134	#1184
 wasm	test/ir_str_order.al	run/134	#1184
 wasm	test/ir_str_param_cross.al	run/134	#1184
+wasm	test/ir_struct_str_result.al	run/134	#1184
 wasm	test/ir_syscall_call.al	run/134	#1186
 wasm	test/ir_try_agg_payload.al	run/134	#1202
 wasm	test/issue1065_het_eq_declared.al	run/134	#1192

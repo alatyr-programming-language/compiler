@@ -796,8 +796,10 @@ IR signature onto registers or wasm params:
   it`), so a layout the words do not describe exactly is refused as `fields are not laid out word after
   word` rather than guessed. Still refused, each by its own label: a struct field that is not
   word-stored (`CSigResultChildLayout`: the legacy x86_64 writer packs a byte-tier child into one word
-  while its reader takes a word per field), an enum field that is generic, folded or holds an aggregate
-  (`CSigResultEnumField`), an array of arrays or of non-word elements, and the cases above. On x86_64
+  while its reader takes a word per field), an enum field that is folded or holds an aggregate
+  (`CSigResultEnumField`), an array of arrays or of non-word elements, and the cases above. A `str` field is its two words
+  `{ptr, len}` and a generic enum field of scalar components (`Option(usize)`) its tag and payload words
+  (#2001); both were measured on x86_64 only, so the twins keep such a function legacy. On x86_64
   the register set is the legacy one, `rax, rdx, rcx, r8, r9, r10, r11`: `sx_agg_ret` / `sx_agg_res`
   move one to seven words of a struct result, and from eight words on take the sret convention below,
   where legacy x86_64 returns through the hidden `%rdi` pointer while aarch64 and riscv64 still return
