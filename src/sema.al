@@ -650,6 +650,16 @@ call_fn19_variadic_err := fn(s : usize, ps : usize) -> CheckErr {
 ## their usize return channel; `sema_visibility_err` preserves it at their CheckErr boundaries.
 QUALIFIED_PRIVATE_CONST_DIAG_MARKER : usize = 6900000000000000000
 qualified_private_const_err := fn(s : usize) -> CheckErr { QUALIFIED_PRIVATE_CONST_DIAG_MARKER + diag_span(s) * 4 }
+## What the marker says: a private constant, or a private function called through a head the enclosing scope
+## binds (#1916), told apart by the call's `(` after the name.
+pub private_member_msg := fn(base : usize, s : usize) -> str {
+  ## unchecked-ok: `base` is the source buffer's address, as the callers that render a diagnostic hold it.
+  src := unchecked bitcast(ptr(u8), base)
+  mut e := s
+  while _sident1(src, e) { e += 1 }
+  if str_at((src + e), 1) == "(" { return "this module is in scope here, but the function is private to it (Modules §3): being in scope does not widen visibility — declare it `pub`" }
+  "qualified private constant is not visible from this module"
+}
 sema_visibility_err := fn(s : usize) -> CheckErr {
   if s >= QUALIFIED_PRIVATE_CONST_DIAG_MARKER { return s }
   located_err(s)
@@ -1006,6 +1016,11 @@ pub alloc_type_amb_s := fn() -> usize { SEMA_ALLOC_TY_AMB_S }
 ## `conv_kind` precedent), so the driver hands it the list. `None` until the driver sets it (the paths
 ## that do not run mono's collection leave it absent, and the per-instance walk is a no-op).
 mut SEMA_INSTS : Option(ptr(lower_layout::IVec)) = Option.None
+## The declarations of the last `check_program`, in the order it read them. A recorded spelling names its
+## generic declaration by position in that list (`ir::TySpell.ed`), and the driver may drop, append or prune
+## declarations before the IR builder reads the record, so the builder's own list does not answer for it.
+mut SEMA_CHECKED : Option(ptr(rt::Vec)) = Option.None
+pub set_checked_decls := fn(decls : ptr(rt::Vec)) { SEMA_CHECKED = Option(ptr(rt::Vec)).Some(decls) }
 pub set_insts := fn(v : ptr(lower_layout::IVec)) -> i64 {
   SEMA_INSTS = Option(ptr(lower_layout::IVec)).Some(v)
   0
@@ -2379,11 +2394,11 @@ da_remove_root := fn(in out da : DA, src : ptr(u8), s : usize, n : usize) {
     j += 1
   }
   da.len -= 1
-  fvec_remove_root(da_fvec_value(da), src, s, n)
-  pvec_remove_root(da_pvec_value(da), src, s, n)
-  avec_remove_root(da_avec_value(da), src, s, n)
-  navec_remove_root(da_navec_value(da), src, s, n)
-  napvec_remove_root(da_napvec_value(da), src, s, n)
+  fvec_remove_root(deref(da_fvec_value(da)), src, s, n)
+  pvec_remove_root(deref(da_pvec_value(da)), src, s, n)
+  avec_remove_root(deref(da_avec_value(da)), src, s, n)
+  navec_remove_root(deref(da_navec_value(da)), src, s, n)
+  napvec_remove_root(deref(da_napvec_value(da)), src, s, n)
 }
 ## The field-sensitive DA vectors (FVec/PVec/AVec/NAVec/NAPVec) all share the identical four-word
 ## `{ base, len, cap, arena }` header. Reading `.len`/`.base` DIRECTLY off a pointer-returning call
@@ -2414,7 +2429,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     r1 : ptr(usize) = unchecked bitcast(ptr(usize), fbs + i * 32 + 8)
     f0 : ptr(usize) = unchecked bitcast(ptr(usize), fbs + i * 32 + 16)
     f1 : ptr(usize) = unchecked bitcast(ptr(usize), fbs + i * 32 + 24)
-    fvec_push(da_fvec_value(dst), deref(r0), deref(r1), deref(f0), deref(f1))
+    fvec_push(deref(da_fvec_value(dst)), deref(r0), deref(r1), deref(f0), deref(f1))
     i += 1
   }
   php := unchecked bitcast(ptr(FVec), da_pvec_value(srcd))
@@ -2428,7 +2443,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     p3 : ptr(usize) = unchecked bitcast(ptr(usize), pbs + i * 48 + 24)
     p4 : ptr(usize) = unchecked bitcast(ptr(usize), pbs + i * 48 + 32)
     p5 : ptr(usize) = unchecked bitcast(ptr(usize), pbs + i * 48 + 40)
-    pvec_push(da_pvec_value(dst), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
+    pvec_push(deref(da_pvec_value(dst)), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
     i += 1
   }
   ahp := unchecked bitcast(ptr(FVec), da_avec_value(srcd))
@@ -2439,7 +2454,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     a0 : ptr(usize) = unchecked bitcast(ptr(usize), abs + i * 24)
     a1 : ptr(usize) = unchecked bitcast(ptr(usize), abs + i * 24 + 8)
     a2 : ptr(usize) = unchecked bitcast(ptr(usize), abs + i * 24 + 16)
-    avec_push(da_avec_value(dst), deref(a0), deref(a1), deref(a2))
+    avec_push(deref(da_avec_value(dst)), deref(a0), deref(a1), deref(a2))
     i += 1
   }
   nhp := unchecked bitcast(ptr(FVec), da_navec_value(srcd))
@@ -2452,7 +2467,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     n2 : ptr(usize) = unchecked bitcast(ptr(usize), nbs + i * 40 + 16)
     n3 : ptr(usize) = unchecked bitcast(ptr(usize), nbs + i * 40 + 24)
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), nbs + i * 40 + 32)
-    navec_push(da_navec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
+    navec_push(deref(da_navec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
     i += 1
   }
   qhp := unchecked bitcast(ptr(FVec), da_napvec_value(srcd))
@@ -2467,7 +2482,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), qbs + i * 56 + 32)
     n5 : ptr(usize) = unchecked bitcast(ptr(usize), qbs + i * 56 + 40)
     n6 : ptr(usize) = unchecked bitcast(ptr(usize), qbs + i * 56 + 48)
-    napvec_push(da_napvec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
+    napvec_push(deref(da_napvec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
     i += 1
   }
   dst
@@ -2499,7 +2514,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     r1 : ptr(usize) = unchecked bitcast(ptr(usize), lfbs + i * 32 + 8)
     f0 : ptr(usize) = unchecked bitcast(ptr(usize), lfbs + i * 32 + 16)
     f1 : ptr(usize) = unchecked bitcast(ptr(usize), lfbs + i * 32 + 24)
-    fvec_push(da_fvec_value(dst), deref(r0), deref(r1), deref(f0), deref(f1))
+    fvec_push(deref(da_fvec_value(dst)), deref(r0), deref(r1), deref(f0), deref(f1))
     i += 1
   }
   rfhp := unchecked bitcast(ptr(FVec), da_fvec_value(rv))
@@ -2511,7 +2526,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     r3 : ptr(usize) = unchecked bitcast(ptr(usize), rfbs + i * 32 + 8)
     f2 : ptr(usize) = unchecked bitcast(ptr(usize), rfbs + i * 32 + 16)
     f3 : ptr(usize) = unchecked bitcast(ptr(usize), rfbs + i * 32 + 24)
-    if not fvec_has(da_fvec_value(dst), src, deref(r2), deref(r3), deref(f2), deref(f3)) { fvec_push(da_fvec_value(dst), deref(r2), deref(r3), deref(f2), deref(f3)) }
+    if not fvec_has(da_fvec_value(dst), src, deref(r2), deref(r3), deref(f2), deref(f3)) { fvec_push(deref(da_fvec_value(dst)), deref(r2), deref(r3), deref(f2), deref(f3)) }
     i += 1
   }
   lphp := unchecked bitcast(ptr(FVec), da_pvec_value(lv))
@@ -2525,7 +2540,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     p3 : ptr(usize) = unchecked bitcast(ptr(usize), lpbs + i * 48 + 24)
     p4 : ptr(usize) = unchecked bitcast(ptr(usize), lpbs + i * 48 + 32)
     p5 : ptr(usize) = unchecked bitcast(ptr(usize), lpbs + i * 48 + 40)
-    pvec_push(da_pvec_value(dst), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
+    pvec_push(deref(da_pvec_value(dst)), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
     i += 1
   }
   rphp := unchecked bitcast(ptr(FVec), da_pvec_value(rv))
@@ -2539,7 +2554,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     q3 : ptr(usize) = unchecked bitcast(ptr(usize), rpbs + i * 48 + 24)
     q4 : ptr(usize) = unchecked bitcast(ptr(usize), rpbs + i * 48 + 32)
     q5 : ptr(usize) = unchecked bitcast(ptr(usize), rpbs + i * 48 + 40)
-    if not pvec_has(da_pvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) { pvec_push(da_pvec_value(dst), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) }
+    if not pvec_has(da_pvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) { pvec_push(deref(da_pvec_value(dst)), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) }
     i += 1
   }
   lahp := unchecked bitcast(ptr(FVec), da_avec_value(lv))
@@ -2550,7 +2565,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     a0 : ptr(usize) = unchecked bitcast(ptr(usize), labs + i * 24)
     a1 : ptr(usize) = unchecked bitcast(ptr(usize), labs + i * 24 + 8)
     a2 : ptr(usize) = unchecked bitcast(ptr(usize), labs + i * 24 + 16)
-    avec_push(da_avec_value(dst), deref(a0), deref(a1), deref(a2))
+    avec_push(deref(da_avec_value(dst)), deref(a0), deref(a1), deref(a2))
     i += 1
   }
   rahp := unchecked bitcast(ptr(FVec), da_avec_value(rv))
@@ -2561,7 +2576,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     b0 : ptr(usize) = unchecked bitcast(ptr(usize), rabs + i * 24)
     b1 : ptr(usize) = unchecked bitcast(ptr(usize), rabs + i * 24 + 8)
     b2 : ptr(usize) = unchecked bitcast(ptr(usize), rabs + i * 24 + 16)
-    if not avec_has(da_avec_value(dst), src, deref(b0), deref(b1), deref(b2)) { avec_push(da_avec_value(dst), deref(b0), deref(b1), deref(b2)) }
+    if not avec_has(da_avec_value(dst), src, deref(b0), deref(b1), deref(b2)) { avec_push(deref(da_avec_value(dst)), deref(b0), deref(b1), deref(b2)) }
     i += 1
   }
   lnhp := unchecked bitcast(ptr(FVec), da_navec_value(lv))
@@ -2574,7 +2589,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     n2 : ptr(usize) = unchecked bitcast(ptr(usize), lnbs + i * 40 + 16)
     n3 : ptr(usize) = unchecked bitcast(ptr(usize), lnbs + i * 40 + 24)
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), lnbs + i * 40 + 32)
-    navec_push(da_navec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
+    navec_push(deref(da_navec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
     i += 1
   }
   rnhp := unchecked bitcast(ptr(FVec), da_navec_value(rv))
@@ -2587,7 +2602,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     q2 : ptr(usize) = unchecked bitcast(ptr(usize), rnbs + i * 40 + 16)
     q3 : ptr(usize) = unchecked bitcast(ptr(usize), rnbs + i * 40 + 24)
     q4 : ptr(usize) = unchecked bitcast(ptr(usize), rnbs + i * 40 + 32)
-    if not navec_has(da_navec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) { navec_push(da_navec_value(dst), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) }
+    if not navec_has(da_navec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) { navec_push(deref(da_navec_value(dst)), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) }
     i += 1
   }
   lqhp := unchecked bitcast(ptr(FVec), da_napvec_value(lv))
@@ -2602,7 +2617,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), lqbs + i * 56 + 32)
     n5 : ptr(usize) = unchecked bitcast(ptr(usize), lqbs + i * 56 + 40)
     n6 : ptr(usize) = unchecked bitcast(ptr(usize), lqbs + i * 56 + 48)
-    napvec_push(da_napvec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
+    napvec_push(deref(da_napvec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
     i += 1
   }
   rqhp := unchecked bitcast(ptr(FVec), da_napvec_value(rv))
@@ -2617,7 +2632,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     q4 : ptr(usize) = unchecked bitcast(ptr(usize), rqbs + i * 56 + 32)
     q5 : ptr(usize) = unchecked bitcast(ptr(usize), rqbs + i * 56 + 40)
     q6 : ptr(usize) = unchecked bitcast(ptr(usize), rqbs + i * 56 + 48)
-    if not napvec_has(da_napvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) { napvec_push(da_napvec_value(dst), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) }
+    if not napvec_has(da_napvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) { napvec_push(deref(da_napvec_value(dst)), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) }
     i += 1
   }
   dst
@@ -6163,9 +6178,9 @@ sema_two_word_tuple_literal := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
     Expr::ArrayLit(nel, eh) => {
       if nel != 2 or not arg_any(eh) { return false }
       e0 := deref(arg_at(eh, "argument list ended early"))
-      if e0.next == 0 { return false }
+      if not arg_any(e0.next) { return false }
       e1 := deref(arg_at(e0.next, "argument list ended early"))
-      if e1.next != 0 { return false }
+      if arg_any(e1.next) { return false }
       s0 := sema_num_literal_start(e0.e)
       s1 := sema_num_literal_start(e1.e)
       if s0 == 0 or s1 == 0 { return false }
@@ -6549,6 +6564,8 @@ sema_direct_call_decl_idx := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8
     if head_n == 0 or head_n + 2 >= cn { return 0 - 1 }
     tail_s = cs + head_n + 2
     tail_n = cn - head_n - 2
+    hm : Option(VSpan) = sema_head_module(decls, src, cs, head_n)
+    match hm { Some(m) => { head_s = m.s; head_n = m.n }; None => {} }
   }
   mut chosen : i64 = 0 - 1
   mut hits := 0
@@ -7244,7 +7261,11 @@ sema_call_renames_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize,
 }
 ## The fns `head::name` names: `name` in the module `[hs, hs+hl)` spells, or in the module one alias hop
 ## names. A qualified call and a binding's target (`f := M::g`, #1915) read a path the same way.
+## A head that names a module of the tree from where it is spelled (#1916) is answered by that module alone, so
+## the call's arguments are judged against the function it calls and not a same-named one of another scope.
 sema_call_fn_scan_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, hs : usize, hl : usize) -> SemaCallFns {
+  hm : Option(VSpan) = sema_head_module(decls, src, hs, hl)
+  match hm { Some(m) => { return sema_call_fn_scan_in(decls, src, ns, nl, true, m.s, m.n) }; None => {} }
   r := sema_call_fn_scan_in(decls, src, ns, nl, true, hs, hl)
   if r.hits != 0 { return r }
   ah := lower_layout::qualified_module_alias(decls, src, hs, hl)
@@ -8095,7 +8116,7 @@ sema_direct_slice_field_elem_ty := fn(base : ptr(Expr), decls : ptr(rt::Vec), up
   mut target := ann
   mut bn := base_type_name(src, target.s, target.n)
   if bn.n != 0 and str_at((src + bn.s), bn.n) != "Slice" {
-    alias := sema_direct_type_alias_span(decls, upto, src, bn)
+    alias := sema_direct_type_alias_span(decls, upto, src, VSpan(s = bn.s, n = bn.n))
     if alias.n != 0 {
       target = alias
       bn = base_type_name(src, target.s, target.n)
@@ -8120,7 +8141,7 @@ da_seed_fields := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : p
         match f {
           Some(fq) => {
             fd := deref(fld_p(fq))
-            fvec_push(da_fvec_value(da), rs, rn, fd.ns, fd.nl)
+            fvec_push(deref(da_fvec_value(da)), rs, rn, fd.ns, fd.nl)
             f = fd.next
           }
           None => { break }
@@ -8140,7 +8161,7 @@ da_seed_array := fn(in out da : DA, src : ptr(u8), rs : usize, rn : usize, ty : 
   da_remove_root(da, src, rs, rn)
   mut i : i64 = 0
   while i < n {
-    avec_push(da_avec_value(da), rs, rn, usize(i))
+    avec_push(deref(da_avec_value(da)), rs, rn, usize(i))
     i += 1
   }
 }
@@ -8152,9 +8173,9 @@ da_assign_array := fn(in out da : DA, src : ptr(u8), rs : usize, rn : usize, ix 
   if not kind_is_array(tag) or ix < 0 { return }
   n := array_type_count(src, ty.ns, ty.nl)
   if n < 0 or ix >= n { return }
-  avec_remove(da_avec_value(da), src, rs, rn, usize(ix))
-  navec_remove_index(da_navec_value(da), src, rs, rn, usize(ix))
-  napvec_remove_index(da_napvec_value(da), src, rs, rn, 0, 0, usize(ix))
+  avec_remove(deref(da_avec_value(da)), src, rs, rn, usize(ix))
+  navec_remove_index(deref(da_navec_value(da)), src, rs, rn, usize(ix))
+  napvec_remove_index(deref(da_napvec_value(da)), src, rs, rn, 0, 0, usize(ix))
 }
 
 ## A constant-index `root[index].field = value` on a local fixed array of simple structs initializes only
@@ -8168,7 +8189,7 @@ da_assign_array_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, 
   etag := et.kind
   if not kind_is_struct(etag) or et.nl == 0 { return }
   if da_has_array(ptr(da), src, rs, rn, usize(ix)) {
-    avec_remove(da_avec_value(da), src, rs, rn, usize(ix))
+    avec_remove(deref(da_avec_value(da)), src, rs, rn, usize(ix))
     di := type_decl_index(decls, upto, src, et.ns, et.nl)
     if di != 0 {
       d := deref(decl_get(decls, di - 1))
@@ -8177,7 +8198,7 @@ da_assign_array_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, 
         match f {
           Some(fq) => {
             fd := deref(fld_p(fq))
-            navec_push(da_navec_value(da), rs, rn, fd.ns, fd.nl, usize(ix))
+            navec_push(deref(da_navec_value(da)), rs, rn, fd.ns, fd.nl, usize(ix))
             f = fd.next
           }
           None => { break }
@@ -8185,8 +8206,8 @@ da_assign_array_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, 
       }
     }
   }
-  navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
-  napvec_remove_index(da_napvec_value(da), src, rs, rn, fs, fln, usize(ix))
+  navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
+  napvec_remove_index(deref(da_napvec_value(da)), src, rs, rn, fs, fln, usize(ix))
 }
 
 ## A constant-index `root.array[index].field = value` on an array field of a local struct. The first
@@ -8209,7 +8230,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
   etag := et.kind
   if not kind_is_struct(etag) or et.nl == 0 { return }
   if da_has_field(ptr(da), src, rs, rn, fs, fln) {
-    fvec_remove(da_fvec_value(da), src, rs, rn, fs, fln)
+    fvec_remove(deref(da_fvec_value(da)), src, rs, rn, fs, fln)
     di := type_decl_index(decls, upto, src, et.ns, et.nl)
     if di != 0 {
       d := deref(decl_get(decls, di - 1))
@@ -8220,7 +8241,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
           match ff {
             Some(ffq) => {
               fd := deref(fld_p(ffq))
-              napvec_push(da_napvec_value(da), rs, rn, fs, fln, fd.ns, fd.nl, usize(j))
+              napvec_push(deref(da_napvec_value(da)), rs, rn, fs, fln, fd.ns, fd.nl, usize(j))
               ff = fd.next
             }
             None => { break }
@@ -8231,7 +8252,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
     }
   }
   if navec_has(da_navec_value(da), src, rs, rn, fs, fln, usize(ix)) {
-    navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
+    navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
     di2 := type_decl_index(decls, upto, src, et.ns, et.nl)
     if di2 != 0 {
       d2 := deref(decl_get(decls, di2 - 1))
@@ -8240,7 +8261,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
         match ff2 {
           Some(ff2q) => {
             fd2 := deref(fld_p(ff2q))
-            napvec_push(da_napvec_value(da), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
+            napvec_push(deref(da_napvec_value(da)), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
             ff2 = fd2.next
           }
           None => { break }
@@ -8248,7 +8269,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
       }
     }
   }
-  napvec_remove(da_napvec_value(da), src, rs, rn, fs, fln, ss, sln, usize(ix))
+  napvec_remove(deref(da_napvec_value(da)), src, rs, rn, fs, fln, ss, sln, usize(ix))
 }
 
 ## A constant-index `root[index].field.leaf = value` on a local fixed array of structs.
@@ -8263,7 +8284,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
   etag := et.kind
   if not kind_is_struct(etag) or et.nl == 0 { return }
   if da_has_array(ptr(da), src, rs, rn, usize(ix)) {
-    avec_remove(da_avec_value(da), src, rs, rn, usize(ix))
+    avec_remove(deref(da_avec_value(da)), src, rs, rn, usize(ix))
     di := type_decl_index(decls, upto, src, et.ns, et.nl)
     if di != 0 {
       d := deref(decl_get(decls, di - 1))
@@ -8272,7 +8293,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
         match f {
           Some(fq) => {
             fd := deref(fld_p(fq))
-            navec_push(da_navec_value(da), rs, rn, fd.ns, fd.nl, usize(ix))
+            navec_push(deref(da_navec_value(da)), rs, rn, fd.ns, fd.nl, usize(ix))
             f = fd.next
           }
           None => { break }
@@ -8285,7 +8306,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
   ftag := ft.kind
   if not kind_is_struct(ftag) or ft.nl == 0 { return }
   if da_has_nested_array(ptr(da), src, rs, rn, fs, fln, usize(ix)) {
-    navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
+    navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
     di2 := type_decl_index(decls, upto, src, ft.ns, ft.nl)
     if di2 != 0 {
       d2 := deref(decl_get(decls, di2 - 1))
@@ -8294,7 +8315,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
         match ff {
           Some(ffq) => {
             fd2 := deref(fld_p(ffq))
-            napvec_push(da_napvec_value(da), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
+            napvec_push(deref(da_napvec_value(da)), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
             ff = fd2.next
           }
           None => { break }
@@ -8302,7 +8323,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
       }
     }
   }
-  napvec_remove(da_napvec_value(da), src, rs, rn, fs, fln, ss, sln, usize(ix))
+  napvec_remove(deref(da_napvec_value(da)), src, rs, rn, fs, fln, ss, sln, usize(ix))
 }
 
 ## A constant-index write to `root.field[index]` initializes exactly one element of a fixed-array field.
@@ -8322,17 +8343,17 @@ da_assign_nested_array := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize,
     if kind_is_array(ftag) {
       n := array_type_count(src, ft.ns, ft.nl)
       if n >= 0 and n <= 256 and ix < n {
-        fvec_remove(da_fvec_value(da), src, rs, rn, fs, fln)
+        fvec_remove(deref(da_fvec_value(da)), src, rs, rn, fs, fln)
         mut j : i64 = 0
         while j < n {
-          navec_push(da_navec_value(da), rs, rn, fs, fln, usize(j))
+          navec_push(deref(da_navec_value(da)), rs, rn, fs, fln, usize(j))
           j += 1
         }
       }
     }
   }
-  navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
-  napvec_remove_index(da_napvec_value(da), src, rs, rn, fs, fln, usize(ix))
+  navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
+  napvec_remove_index(deref(da_napvec_value(da)), src, rs, rn, fs, fln, usize(ix))
 }
 
 ## A direct `p.f = value` initializes only `f`. On the first field write, replace the whole-place marker with
@@ -8343,10 +8364,10 @@ da_assign_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : 
     da_remove_root(da, src, rs, rn)
     da_seed_fields(da, decls, upto, src, rs, rn, ty)
   }
-  fvec_remove(da_fvec_value(da), src, rs, rn, fs, fln)
-  pvec_remove_prefix(da_pvec_value(da), src, rs, rn, fs, fln)
-  navec_remove_field(da_navec_value(da), src, rs, rn, fs, fln)
-  napvec_remove_field(da_napvec_value(da), src, rs, rn, fs, fln)
+  fvec_remove(deref(da_fvec_value(da)), src, rs, rn, fs, fln)
+  pvec_remove_prefix(deref(da_pvec_value(da)), src, rs, rn, fs, fln)
+  navec_remove_field(deref(da_navec_value(da)), src, rs, rn, fs, fln)
+  napvec_remove_field(deref(da_napvec_value(da)), src, rs, rn, fs, fln)
 }
 
 ## Initialize a bounded nested path `root.first.second`. The first aggregate field is expanded into child
@@ -8363,7 +8384,7 @@ da_assign_path := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : p
     fsp := sema_field_ann_span(decls, upto, src, ty.ns, ty.nl, np.fs, np.fl, unchecked bitcast(ptr(mut rt::Arena), da.arena))
     ft := resolve_ty(src, fsp.s, fsp.n, decls, upto)
     ftag := ft.kind
-    fvec_remove(da_fvec_value(da), src, np.rs, np.rn, np.fs, np.fl)
+    fvec_remove(deref(da_fvec_value(da)), src, np.rs, np.rn, np.fs, np.fl)
     if kind_is_struct(ftag) and ft.nl != 0 {
       di := type_decl_index(decls, upto, src, ft.ns, ft.nl)
       if di != 0 {
@@ -8373,7 +8394,7 @@ da_assign_path := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : p
           match f {
             Some(fq) => {
               fd := deref(fld_p(fq))
-              pvec_push(da_pvec_value(da), np.rs, np.rn, np.fs, np.fl, fd.ns, fd.nl)
+              pvec_push(deref(da_pvec_value(da)), np.rs, np.rn, np.fs, np.fl, fd.ns, fd.nl)
               f = fd.next
             }
             None => { break }
@@ -8382,7 +8403,7 @@ da_assign_path := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : p
       }
     }
   }
-  pvec_remove(da_pvec_value(da), src, np.rs, np.rn, np.fs, np.fl, np.ss, np.sl)
+  pvec_remove(deref(da_pvec_value(da)), src, np.rs, np.rn, np.fs, np.fl, np.ss, np.sl)
 }
 ## The declared TYPE-annotation span of a module-level value binding named [s,n); {0,0} if absent — the
 ## global-reassign sink (`G = <agg>`). Recovers the `: T` from source (globals carry no dedicated type
@@ -9994,7 +10015,14 @@ call_arity_match := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : us
 ## a callee may be defined LATER (use-before-decl is legal). Any decl kind counts (a bare `Point(…)`
 ## tuple-constructor names a TYPE) — maximally permissive so the undefined-callee diagnostic below
 ## never wrong-rejects a forward reference or a constructor call.
+## A head that names a module of the tree is answered by that module alone (#1916): `x::f` inside `a` is
+## `a::x`'s `f`, and the `f` of another `x` does not declare it (Declarations §5, MOD-16).
 callee_declared_anywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  g := sema_gref_split(src, s, n)
+  if g.qual and g.nl != 0 {
+    hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+    match hm { Some(m) => { return lower_layout::module_binds(decls, src, m.s, m.n, g.ns, g.nl) }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   th := sema_tail_hash(src, s, n)
   mut jc := sni_lo(cnt, th)
@@ -11226,8 +11254,7 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
       }
       mut da := da_new(a, 16)
       SEMA_CALLEE_AT = 0
-      ## null-ok: Expr::Lambda — an expression-bodied lambda carries a null statement list (ast.al).
-      if unchecked bitcast(usize, lbh) != 0 { sema_ct_record(CtWalk.WkBody(lbh, ptr(da)), CtVar.CvNone, 0, 0, Option(u64).Some(u64(lpos)), decls, upto, src, a, locals, cnt) }
+      if stmt_any(lbh) { sema_ct_record(CtWalk.WkBody(lbh, ptr(da)), CtVar.CvNone, 0, 0, Option(u64).Some(u64(lpos)), decls, upto, src, a, locals, cnt) }
       ## null-ok: Expr::Lambda — a statement-bodied lambda may carry no value expression (ast.al).
       if unchecked bitcast(usize, lval) != 0 { sema_ct_record(CtWalk.WkValue(lval), CtVar.CvNone, 0, 0, Option(u64).Some(u64(lpos)), decls, upto, src, a, locals, cnt) }
       lvec_truncate(deref(locals), nloc)
@@ -12165,10 +12192,18 @@ sema_tparam_pos := fn(decls : ptr(rt::Vec), di : usize, src : ptr(u8), s : usize
 }
 ## Does `sp` mention a type parameter of the generic declaration it is read in (so only an instance's
 ## binding of it says what it is)?
-pub sema_spell_mentions_env := fn(sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+sema_spell_mentions_env := fn(sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
   if sp.ed == 0 or sp.n == 0 { return false }
   d := deref(decl_get(decls, sp.ed - 1))
   sema_spell_mentions_param(d.params_head, src, sp.s, sp.n, not d.is_fn)
+}
+## The same question for a record read after the check. With no list to read `sp.ed` in, the answer is yes.
+pub sema_spell_unbound := fn(sp : ir::TySpell, src : ptr(u8)) -> bool {
+  if sp.ed == 0 { return false }
+  match SEMA_CHECKED {
+    Some(dp) => { sema_spell_mentions_env(sp, dp, src) }
+    None => { true }
+  }
 }
 ## Is `sp`'s head a type parameter whose binding is not known here — one of the checked declaration's
 ## own (`ed == 0`: the instance's), or one of its generic declaration's the instance left unbound?
@@ -12615,8 +12650,10 @@ sema_rec_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), hs0 : usize, hl0 : usiz
   mut hl := hl0
   ## the writing module's own alias of the head shadows a module of that name (`strbuf := rt`)
   own : ir::TySpell = sema_rec_head_alias_in(decls, src, hs, hl, wm)
-  if own.n != 0 { hs = own.s; hl = own.n }
-  else if not sema_head_is_module(decls, src, hs, hl) {
+  hm : Option(VSpan) = if own.n == 0 { sema_head_module(decls, src, hs, hl) } else { Option(VSpan).Some(VSpan(s = own.s, n = own.n)) }
+  mut scoped := false
+  match hm { Some(m) => { hs = m.s; hl = m.n; scoped = true }; None => {} }
+  if not scoped and not sema_head_is_module(decls, src, hs, hl) {
     al := sema_rec_head_alias(decls, src, hs, hl)
     hs = al.s
     hl = al.n
@@ -12831,6 +12868,26 @@ sema_spell_field := fn(bs : ir::TySpell, fs : usize, fl : usize, decls : ptr(rt:
   }
   sema_spell_none()
 }
+## The module the head `[hs, hs+hl)` names from the scope it is spelled in (`lower_layout::head_module_at`):
+## a child, a sibling or the module itself is in scope bare (Declarations §5, MOD-16; #1916). `None`: the
+## head names no module of the tree there, and the caller's own rules for aliases and types answer.
+sema_head_module := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize) -> Option(VSpan) {
+  m := lower_layout::head_module_at(decls, src, hs, hl)
+  match m {
+    Some(sp) => { Option(VSpan).Some(VSpan(s = sp.s, n = sp.l)) }
+    None => { Option(VSpan).None }
+  }
+}
+## Whether the head of the qualified name `[s, s+n)` names a module of the tree by less than its full path.
+sema_head_relative := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  g := sema_gref_split(src, s, n)
+  if not g.qual { return false }
+  hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+  match hm {
+    Some(m) => { not sema_mod_seg_eq(src, m.s, m.n, g.ms, g.ml) }
+    None => { false }
+  }
+}
 ## The module a qualified name's head names — `ir` in `ir::InstId`, followed through the writing
 ## module's own alias or a root/path alias one hop, as a qualified call's head is. `None` for a bare
 ## name or a head that names no module. The one reading of a qualified TYPE name's head.
@@ -12840,6 +12897,8 @@ sema_qual_type_head := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   wm := sema_span_module(decls, src, s)
   own : ir::TySpell = sema_rec_head_alias_in(decls, src, g.ms, g.ml, wm)
   if own.n != 0 { return Option(VSpan).Some(VSpan(s = own.s, n = own.n)) }
+  hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+  match hm { Some(m) => { return hm }; None => {} }
   if sema_head_is_module(decls, src, g.ms, g.ml) { return Option(VSpan).Some(VSpan(s = g.ms, n = g.ml)) }
   al := sema_rec_head_alias(decls, src, g.ms, g.ml)
   if al.n == 0 { return Option(VSpan).None }
@@ -12925,6 +12984,14 @@ sema_spell_pointee := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8))
   ps := lower_layout::ptr_target_pointee_s(src, sp.s, sp.n)
   pn := lower_layout::ptr_target_pointee_n(src, sp.s, sp.n)
   sema_spell_norm(sema_spell_in(ps, pn, sp), decls, src)
+}
+## The type a store through the pointer `pe` writes: the pointee inside the spelling recorded for `pe`
+## (`sema_spell_record`). The IR builder asks it for `deref(pe) = v`, which has no `deref` node of its own.
+pub sema_ptr_pointee := fn(pe : ptr(Expr), src : ptr(u8)) -> ir::TySpell {
+  match SEMA_CHECKED {
+    Some(dp) => { sema_spell_pointee(ir::sty_spell_get_cur(pe), dp, src) }
+    None => { sema_spell_none() }
+  }
 }
 ## What an element read of a value of type `sp` reads: an array literal's element, `[T; N]`'s and
 ## `[T]`'s `T`, `Slice(T)`'s `T`, in `sp`'s scope.
@@ -17018,9 +17085,15 @@ sema_lambda_binds_arms := fn(head : Option(ptr(mut Arm)), src : ptr(u8), xs : us
         if not (not hit) { break }
         am := deref(arm_p(armq))
         mut bd := am.binds_head
-        while bd != 0 and not hit {
-          if streq(src, bnd_ns(bd), bnd_nl(bd), xs, xl) { hit = true }
-          bd = bnd_next(bd)
+        loop {
+          match bd {
+            Some(bq) => {
+              if hit { break }
+              if streq(src, bnd_ns(bq), bnd_nl(bq), xs, xl) { hit = true }
+              bd = bnd_next(bq)
+            }
+            None => { break }
+          }
         }
         if not hit { hit = sema_lambda_binds_stmts(am.body_stmts, src, xs, xl, a) }
         arm = am.next
@@ -17785,7 +17858,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         ## nullary user-enum values. The lower erases such bindings, so reject a runtime-dependent or
         ## otherwise unsupported initializer before it can be mistaken for a normal local slot.
         if not assign_is_reassign(src, ns, nl) and binding_is_comptime(src, ns) {
-          if kind_is_unknown(comptime_binding_kind(v, decls, upto, src, locals, cnt, ann)) { mark_failed(locals, mismatch_err(ns, 0)) }
+          if kind_is_unknown(comptime_binding_kind(v, decls, upto, src, locals, cnt, VSpan(s = ann.s, n = ann.n))) { mark_failed(locals, mismatch_err(ns, 0)) }
         }
         ## FN-11 (Functions §1.6) — a `dyn fn(T…)->R` value is the type-erased two-word {code, env} fat
         ## pair, and the ONLY construction form the spec admits is `dyn_over(ptr(mut <store>))` over a
@@ -18905,33 +18978,6 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
   Result(usize, CheckErr).Ok(cnt)
 }
 
-stmt_next_at := fn(h : usize, a : ptr(mut rt::Arena)) -> usize {
-  st := deref(stmt_p(Stmt, h))
-  match st {
-    Stmt::Assign(ns, nl, v, nx) => { nx }
-    Stmt::While(c, b, nx) => { nx }
-    Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { nx }
-    Stmt::FieldPathAssign(pl, fpv, nx) => { nx }
-    Stmt::Return(rv, nx) => { nx }
-    Stmt::If(c, th, el, nx) => { nx }
-    Stmt::Match(sc, ah, nx) => { nx }
-    Stmt::For(ns, nl, lo, hi, b, nx) => { nx }
-    Stmt::DerefAssign(p, v, nx) => { nx }
-    Stmt::IndexAssign(b, i, v, nx) => { nx }
-    Stmt::IndexFieldAssign(b, i, fs, fl, v, nx) => { nx }
-    Stmt::Loop(b, nx) => { nx }
-    Stmt::Unchecked(b, nx) => { nx }
-    Stmt::AllocWith(ae, b, nx) => { nx }
-    Stmt::Break(_bv, _bd, nx) => { nx }
-    Stmt::Continue(_cd, nx) => { nx }
-    Stmt::ExprStmt(e, nx) => { nx }
-    Stmt::CompIf(c, th, el, nx) => { nx }
-    Stmt::CompFor(vs, vl, iv, b, nx) => { nx }
-    Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { nx }
-    Stmt::CompMatch(sc, ah, nx) => { nx }
-  }
-}
-
 expr_is_no_tail := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Num(v, s, n) => { v == 0 - 1 and n == 0 }
@@ -19315,7 +19361,7 @@ stmts_return_end := fn(last : ptr(mut Stmt), a : ptr(mut rt::Arena)) -> bool {
     ## A fn whose whole body is a returning `comptime if` (`pick`/`other` in comptime_if) needs this.
     Stmt::CompIf(c, th, el, nx) => { stmt_any(el) and stmts_return(th, a) and stmts_return(el, a) }
     Stmt::Match(sc, ah, nx) => {
-      if ah == 0 { false }
+      if not ast::arm_any(ah) { false }
       else {
         mut all := true
         mut arm : Option(ptr(mut Arm)) = ah
@@ -19336,7 +19382,7 @@ stmts_return_end := fn(last : ptr(mut Stmt), a : ptr(mut rt::Arena)) -> bool {
     ## folded one returns — so a fn whose body is a returning `comptime match` (comptime_match_bare)
     ## satisfies the missing-return check. Same all-arms-return shape as the runtime `Match`.
     Stmt::CompMatch(sc, ah, nx) => {
-      if ah == 0 { false }
+      if not ast::arm_any(ah) { false }
       else {
         mut all := true
         mut arm : Option(ptr(mut Arm)) = ah
@@ -19399,7 +19445,7 @@ stmts_tail_value_end := fn(last : ptr(mut Stmt), a : ptr(mut rt::Arena)) -> bool
   match end {
     Stmt::ExprStmt(e, nx) => { true }
     Stmt::Match(sc, ah, nx) => {
-      if ah == 0 { false }
+      if not ast::arm_any(ah) { false }
       else {
         mut all := true
         mut arm : Option(ptr(mut Arm)) = ah
@@ -20684,7 +20730,7 @@ check_decl := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a 
     ## prevents a runtime call or aggregate from being treated as an erasable module constant merely
     ## because the source carries the `comptime` modifier.
     if binding_is_comptime(src, d.name_start) {
-      if kind_is_unknown(comptime_binding_kind(d.value, decls, upto, src, ptr(none), 0, gts)) { mark_failed(ptr(none), mismatch_err(d.name_start, 0)) }
+      if kind_is_unknown(comptime_binding_kind(d.value, decls, upto, src, ptr(none), 0, VSpan(s = gts.s, n = gts.n))) { mark_failed(ptr(none), mismatch_err(d.name_start, 0)) }
     }
     fv := 0
     match rv {
@@ -23406,6 +23452,10 @@ sema_qual_head_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) 
   if h.n == 0 { return }
   QH_SEEN = QH_SEEN + 1
   if qh_memo_kinds(decls, src, h.s, h.n) != 0 { return }
+  ## A bare child, sibling or own module name answers only from the scope that spells it, so it is asked
+  ## per site and never memoized by the head's text.
+  hm : Option(VSpan) = sema_head_module(decls, src, h.s, h.n)
+  match hm { Some(m) => { return }; None => {} }
   QH_UNRESOLVED = QH_UNRESOLVED + 1
   if QH_FIRST_N == 0 { QH_FIRST_S = h.s ; QH_FIRST_N = h.n }
   qh_probe_row(src, h.s, h.n, cs.s)
@@ -23520,6 +23570,12 @@ sema_vis_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, c
   if n == 0 { return 0 }
   g := sema_gref_split(src, s, n)
   if g.qual == false { return 0 }
+  ## Being in scope does not widen visibility (MOD-16): the member is checked in the module the head names.
+  hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+  match hm {
+    Some(m) => { return sema_vis_pair(decls, src, m.s, m.n, g.ns, g.nl, cs, cl, k1, k2) }
+    None => {}
+  }
   sema_vis_pair(decls, src, g.ms, g.ml, g.ns, g.nl, cs, cl, k1, k2)
 }
 
@@ -24045,6 +24101,12 @@ sema_global_ref_bad := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   g := sema_gref_split(src, s, n)
   if g.nl == 0 { return 0 }
   if not g.qual and sema_bound_name_in_module(decls, src, g.ns, g.nl, cs, cl) { return 0 }
+  mut hs := g.ms
+  mut hl := g.ml
+  if g.qual {
+    hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+    match hm { Some(m) => { hs = m.s; hl = m.n }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   mut any := false
   mut exact := false
@@ -24055,7 +24117,7 @@ sema_global_ref_bad := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
     if sema_is_global_decl(d, src) and streq(src, d.name_start, d.name_len, g.ns, g.nl) {
       any = true
       if g.qual {
-        if sema_mod_seg_eq(src, d.mod_start, d.mod_len, g.ms, g.ml) {
+        if sema_mod_seg_eq(src, d.mod_start, d.mod_len, hs, hl) {
           exact = true
           if sema_decl_visible_from(src, d, cs, cl) == false {
             if not local_is_mut(src, d.name_start) { return qualified_private_const_err(g.ns) }
@@ -24518,6 +24580,7 @@ sema_vis_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usi
   if ec0.n != 0 {
     if sema_is_direct_jmp(e, src) { return 0 }
     mut cr0 := sema_vis_qual(decls, src, ec0.s, ec0.n, cs, cl, 1, 4)
+    if cr0 != 0 and sema_head_relative(decls, src, ec0.s, ec0.n) { return qualified_private_const_err(cr0) }
     if cr0 == 0 { cr0 = sema_vis_qual(decls, src, ec0.s, ec0.n, cs, cl, 2, 3) }
     if cr0 == 0 and (nloc == 0 or not local_in(locals, nloc, src, ec0.s, ec0.n)) {
       cr0 = sema_callee_ambiguous(decls, src, ec0.s, ec0.n, cs, cl)

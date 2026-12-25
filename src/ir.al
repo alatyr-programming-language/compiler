@@ -16,7 +16,7 @@
 ##     signedness-dependent op spells it; V4 checks the two agree. There is no "unknown" default.
 ##   * Control flow is STRUCTURED (§3.5): `block`/`loop`/`if`/`unchecked` regions are opened by an op
 ##     and closed by `end`; `br L` leaves `block L` or restarts `loop L`.
-##   * Storage is ARENA-BACKED and GROWS (no fixed capacities, unlike `src/lower/ir.al`'s 64/32/16):
+##   * Storage is ARENA-BACKED and GROWS (no fixed capacities, unlike `src/lower/leaf_ir.al`'s 64/32/16):
 ##     every list is a `WBuf` that doubles into a fresh block of the arena it is handed.
 ##
 ## Strict forms (`.agents/skills/alatyr-lane/strict_forms.md`): kinds are enums decided by exhaustive
@@ -1986,7 +1986,7 @@ pub construct_name := fn(c : Construct) -> str {
     ECallTypeName => { "call: callee names a type" }
     ECallUnresolved => { "call: callee resolves to no declaration" }
     ECallArity => { "call: argument count differs from the callee's parameter count" }
-    ECallManyArgs => { "call: more than sixteen arguments" }
+    ECallManyArgs => { "call: more than thirty-two arguments" }
     ECallExtern => { "call: extern callee (slice 2's call_c)" }
     ECallResult => { "call: callee result is neither a kernel scalar nor a register-returned aggregate" }
     ECallResultAgg => { "call: aggregate result of a type the builder does not lay out" }

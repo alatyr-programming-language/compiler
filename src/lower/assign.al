@@ -4,7 +4,7 @@
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
 ## and this file is a DESCENDANT of `lower`. That is what lets every UNQUALIFIED name below that this
-## file does not import (`emit_expr`, `streq`, `decl_at`, `array_elem_span`, `struct_lit_info`,
+## file does not import (`emit_expr`, `streq`, `array_elem_span`, `struct_lit_info`,
 ## `slot_of`, …) bind `lower.al`'s OWN copy through the ancestor chain (Modules §3, privacy flows
 ## DOWN) instead of an unrelated module's same-named private duplicate.
 ##
@@ -27,7 +27,7 @@ fld_p := ast::fld_p
 fld_at := ast::fld_at
 (Decl, Expr, FieldDecl, local_is_uninit, local_type_span) := ast
 (push_str, push_int) := strbuf
-(CSpan, LCtx, arg_expr_at, num_lit_value, var_name_span) := lower_ctx
+(CSpan, LCtx, arg_expr_at, decl_at, num_lit_value, var_name_span) := lower_ctx
 (eff_field_wsize, enum_decl_of, enum_elem_words, enum_inst_words, field_align_attr, field_byte_size, field_endian_attr, field_offset_attr, field_word_offset, field_words, is_niche_folded, is_packed, is_packed_aggregate, is_union_decl, is_view_type, layout_copy_nsteps, layout_copy_step, layout_kind, layout_kind_is_byte, layout_struct_is_word_stored, packed_field_byte_offset, packed_field_endian, packed_struct_bytes, round_up_to, scalar_byte_size, standard_field_byte_offset, standard_struct_bytes, std_array_elem_byte_tier, std_copy_image_bytes, std_copy_kind, std_struct_has_direct_byte_layout, std_struct_is_byte_writable, std_struct_is_word_granular, struct_decl_of, struct_words, subst_field_ty, variant_index) := lower_layout
 ## SIBLING children, reached by an EXPLICIT qualified path (Modules §4) — never by a bare name. Each
 ## of these was a bare name while the arms lived in `src/lower.al` and the ancestor chain answered;
@@ -349,7 +349,7 @@ pub emit_packed_assign := fn(ss : usize, sl : usize, fhead : Option(ptr(mut Arg)
   mut fd : Option(ptr(mut FieldDecl)) = Option.None
   if di >= 0 {
     ddh := rt::vec_get(deref(cx.decls), usize(di))
-    ddd : Decl = deref(decl_at(Decl, ddh))
+    ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
     fd = ddd.fields_head
   }
   mut g : Option(ptr(mut Arg)) = fhead
@@ -481,7 +481,7 @@ emit_standard_assign := fn(ss : usize, sl : usize, fhead : Option(ptr(mut Arg)),
   di := struct_decl_of(cx.decls, cx.src, ss, sl)
   if di < 0 { panic("selfhost: standard-layout struct construction has no declaration") }
   ddh := rt::vec_get(deref(cx.decls), usize(di))
-  ddd : Decl = deref(decl_at(Decl, ddh))
+  ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
   mut fd := ddd.fields_head
   mut g : Option(ptr(mut Arg)) = fhead
   loop {
@@ -597,7 +597,7 @@ emit_standard_scalar_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in ou
   di := struct_decl_of(cx.decls, cx.src, dts.s, dts.n)
   if di < 0 { return false }
   ddh := rt::vec_get(deref(cx.decls), usize(di))
-  ddd : Decl = deref(decl_at(Decl, ddh))
+  ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
   ## Keep this first consumer deliberately scalar-only. The predicate above also admits recursively
   ## byte-writable children and byte arrays; those need a pointer-relative recursive writer, whereas
   ## this path is only repairing the direct `Decl`/`Param`/`SlotEntry`-shaped aggregate store.
@@ -782,7 +782,7 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
       mut fd : Option(ptr(mut FieldDecl)) = Option.None
       if di >= 0 {
         ddh := rt::vec_get(deref(cx.decls), usize(di))
-        ddd : Decl = deref(decl_at(Decl, ddh))
+        ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
         fd = ddd.fields_head
       }
       mut g : Option(ptr(mut Arg)) = fhead
@@ -1285,7 +1285,7 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     dsl := struct_lit_info(val)
     mut dfd : Option(ptr(mut FieldDecl)) = Option.None
     ddi := struct_decl_of(cx.decls, cx.src, dsl.ss, dsl.sl)
-    if ddi >= 0 { dfd = (deref(decl_at(Decl, rt::vec_get(deref(cx.decls), usize(ddi))))).fields_head }
+    if ddi >= 0 { dfd = (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(ddi))))).fields_head }
     loop {
       match g {
         Some(gq) => {

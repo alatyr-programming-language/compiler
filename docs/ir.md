@@ -20,7 +20,7 @@ The compiler has four emitters, and each one re-implements the language's semant
 
 | emitter | lines | code model | what it reads |
 |---|---:|---|---|
-| x86_64 — `src/lower.al` + `src/lower/*` (+ `src/regalloc.al`) | 28 840 + 12 253 + 1 171 | text stack machine, plus a register-allocated fast path for scalar leaves (`src/lower/ir.al`) | the AST and the source text; sema gives it a verdict only |
+| x86_64 — `src/lower.al` + `src/lower/*` (+ `src/regalloc.al`) | 28 840 + 12 253 + 1 171 | text stack machine, plus a register-allocated fast path for scalar leaves (`src/lower/leaf_ir.al`) | the AST and the source text; sema gives it a verdict only |
 | aarch64 — `src/aarch64.al` | 9 214 | stack machine, every value in `x0` | the AST and the source text |
 | riscv64 — `src/riscv64.al` | 8 235 | stack machine, every value in `a0`; ~70% of its non-comment lines are aarch64's after renaming `a64_`→`rv_` | the AST and the source text |
 | wasm — `src/wat.al` | 8 373 | every value an `i64` local; aggregates bump-allocated in linear memory, never reclaimed | the AST and the source text |
@@ -275,7 +275,7 @@ Each row is one decision the language makes once and the compiler makes four tim
 | width and signedness of an expression | `expr_type_span`, `is_signed_expr`, `is_unsigned_expr`, `infer_local_scalar_type` | `a64_/rv_operand_signed_dep`, `_operand_unsigned`, `_operand_narrow` | `wat_operand_signed_dep`, `wat_bin_init_signed` | #764, #765, #766, #707 |
 | signed vs unsigned compare | `is_unsigned_cmp` | `a64_/rv_cmp_unsigned` | `wat_cmp_unsigned` | #766 |
 | narrowing after narrow arithmetic | `emit_int_narrow_reg`, `emit_shift_narrow_result` | `a64_/rv_emit_narrow`, `_emit_narrow_trap` (no shift-narrow step) | `wat_narrow_pre/post`, `wat_narrow_trap_check` | `unchecked_narrow_shift_wrap`, MISSING-TRAP |
-| checked guard formulae and the `unchecked` scope | `emit_gas` Bin arm, `emit_routed_int_guard`, **and again** `src/lower/ir.al:260-362` | `emit_a64_arith`, `A64_CHK` / `RV_CHK` | `WAT_CHK`, formulae copied from `lib/base/num.al` | |
+| checked guard formulae and the `unchecked` scope | `emit_gas` Bin arm, `emit_routed_int_guard`, **and again** `src/lower/leaf_ir.al:260-362` | `emit_a64_arith`, `A64_CHK` / `RV_CHK` | `WAT_CHK`, formulae copied from `lib/base/num.al` | |
 | short-circuit `and`/`or` | branches (`src/lower.al` ~16807) | eager `and`/`orr` | eager | #777 |
 | slot assignment | `collect_slots` (per binding) | `a64_/rv_local_scan` (per **name**) | `local_slot_scan` (per name) | shadowing shares a slot on the twins |
 | monomorphisation | `lower/mono.al` + worklist in `emit_program` | `a64_/rv_inst_add` (≤3 type params, 512 entries) | wasm's own (≤3 leading type params) | `generic call: unresolved type-arg` |
@@ -429,7 +429,7 @@ definition and diffed against its twins (prefix-normalised), not read off this t
   x86's `ptr_scan_has`/`ptr_scan_ws` (`lower.al:12514`, `:12519`), and the bound comes from
   `ast::src_extent()` rather than a per-target global. So the lift is: add the variadic branch to
   `lower_ctx::slice_elem_span`, delete x86's copy and its two helpers, repoint the four shared callers that
-  already reach into the emitter (`lower/place.al:237`, `:1230`, `lower/ir.al:1231`, `:1790`) — and land
+  already reach into the emitter (`lower/place.al:237`, `:1230`, `lower/leaf_ir.al:1231`, `:1790`) — and land
   the six fixtures' reclassification in the same PR, since a fixture that asserts a trap while the backend
   now answers 42 is the gate going red for the right reason.
 - **#1108 does not block any of this.** Re-measured on the main build from a clean directory (the earlier
@@ -561,7 +561,7 @@ The first private copy was actually deleted and **built natively on x86_64**, no
   (`EXIT=0`, Stage1 6 110 088 B).
 - **How the consumers were found, since the diagnostic was useless:** the GAS of a build with
   the copy still present showed `call lower__decl_get` **17** times while `lower.al` source had
-  no bare calls left; the enclosing labels were `lower__ir__…`, `lower__fnval__…`,
+  no bare calls left; the enclosing labels were `lower__leaf_ir__…`, `lower__fnval__…`,
   `lower__mono__…` — child modules of `lower`. GAS, not the error message, located the dependency.
 - **Defect filed for the diagnostic (see the issue linked below).** `check` reported neither the
   missing symbol nor the file that referenced it, and its line number is **not source-relative**:
@@ -583,9 +583,9 @@ The first private copy was actually deleted and **built natively on x86_64**, no
   and both errors would have survived any review that read the source and a GAS diff summary
   without compiling.
 
-### 2.5 What `src/lower/ir.al` models, and what it bypasses
+### 2.5 What `src/lower/leaf_ir.al` models, and what it bypasses
 
-`src/lower/ir.al` (1 789 lines) with `src/regalloc.al` is an **x86-only machine IR**, not a semantic
+`src/lower/leaf_ir.al` (1 789 lines) with `src/regalloc.al` is an **x86-only machine IR**, not a semantic
 one:
 
 - **Representation.** Parallel fixed-size arrays of at most 64 instructions, 32 virtual registers and 16
@@ -796,8 +796,10 @@ IR signature onto registers or wasm params:
   it`), so a layout the words do not describe exactly is refused as `fields are not laid out word after
   word` rather than guessed. Still refused, each by its own label: a struct field that is not
   word-stored (`CSigResultChildLayout`: the legacy x86_64 writer packs a byte-tier child into one word
-  while its reader takes a word per field), an enum field that is generic, folded or holds an aggregate
-  (`CSigResultEnumField`), an array of arrays or of non-word elements, and the cases above. On x86_64
+  while its reader takes a word per field), an enum field that is folded or holds an aggregate
+  (`CSigResultEnumField`), an array of arrays or of non-word elements, and the cases above. A `str` field is its two words
+  `{ptr, len}` and a generic enum field of scalar components (`Option(usize)`) its tag and payload words
+  (#2001); both were measured on x86_64 only, so the twins keep such a function legacy. On x86_64
   the register set is the legacy one, `rax, rdx, rcx, r8, r9, r10, r11`: `sx_agg_ret` / `sx_agg_res`
   move one to seven words of a struct result, and from eight words on take the sret convention below,
   where legacy x86_64 returns through the hidden `%rdi` pointer while aarch64 and riscv64 still return
@@ -854,7 +856,10 @@ with such a struct is marked `ir::fn_agg_field`, and the three twin selectors le
 narrow scalar in such a struct is written by the IR at its own width into a zeroed word, which a legacy
 whole-word reader takes as canonical only when it is unsigned or a `bool`. So a crossing parameter
 refuses a signed one (`CSigParamNestedNarrow`), and any narrow scalar deeper than the top level is
-refused everywhere.
+refused everywhere. A struct of scalars alone, each in a word of its own and some narrower than it
+(`struct { bytes : u64, signed : bool }`, #2002), crosses under the same rule
+(`ib_struct_param_why`); by value, a signed narrow field is admitted too, because the caller passes a copy
+whose words it has made canonical (`ib_ret_canon`).
 
 Two more rules hold at every crossing. A scalar payload component is written as the whole word of its
 slot, sign-extended when the component is a narrow signed integer (`ib_store_comp`, #1726). The bytes
@@ -867,7 +872,7 @@ A call the builder does not build is refused with the cause that stopped it, one
 cause (#1733), so the census ranks them: the callee is generic, an overload set, a built-in, a value
 rather than a declaration, a qualified or method form left unresolved, a type's name, a `defer` marker
 (the parser's `__defer…` calls, a statement rather than a callee), or nothing; the
-argument count differs or exceeds eight; the callee is an extern; the result is neither a kernel scalar
+argument count differs or exceeds thirty-two (#2394); the callee is an extern; the result is neither a kernel scalar
 nor a register-returned aggregate, or is an aggregate of a type the builder does not lay out; an argument
 is not a place an `out` / `in out` parameter (scalar or array-shaped) needs, or goes to a parameter whose
 type or mode the convention does not pass (an `in` array and a `...T` rest are refused here); or the
@@ -927,6 +932,24 @@ struct child only when it is word-granular, so that its word and byte layouts co
 still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`, `ib_bx_addr_of`),
 except two whole copies of a BYTE-tier one: `deref(p)` read whole (#1998) and an immutable parameter, received
 as the address of the caller's §6.1 image and copied into a local (`ib_byte_param`, #2000).
+
+A store through a pointer expression takes its pointee from the declaration that spells it, else from the
+type sema recorded for the expression (`sema::sema_ptr_pointee`, #2391): `deref(f(x)) = v`, and a store
+through the pointer a `match` payload or an inferred local holds. The pointer is evaluated once, before the
+value (OP-13). A field or an aggregate field in the word prefix of a struct that is not laid out whole is
+stored in its own words (`ib_bs_deref_prefix_store`, `ib_prefix_agg`).
+A record that names a generic declaration names it by position in the list sema checked, which the driver
+edits afterwards; the builder reads it in the copy the driver kept (`sema::set_checked_decls`).
+
+`<`, `<=`, `>` and `>=` over two `str` views (#2392, Stdlib appendix §2.6) are a loop to the first byte that
+differs, then one unsigned comparison: of those two bytes, or of the lengths when one view is a prefix of
+the other (`ib_bx_str_order`). A view of another element type is refused.
+
+A `mut` module array of `bool` is read and written like one of words (#2393): each element is a word that
+holds 0 or 1. So is a `mut` module array of `Option(ptr(T))` whose elements all start as `Option.None`
+(`lower_layout::global_folded_array_cells`), and a word or folded array field in the word prefix of a struct
+behind a pointer (`ib_prefix_arr`, `ib_fcells`). x86_64 alone: the twins do not lay these elements out so,
+and a function that touches one is marked `ir::fn_agg_field`.
 
 A **qualified callee** (`m::f(…)`) that the front half did not rewrite to a declaration's name span is
 taken from the resolver x86's own call emission uses, `lower::resolve_callee_idx`, which is what
@@ -1395,7 +1418,7 @@ selector instead of one more emitter.
    program that runs today keeps running; no slice turns a twin's run into a compile refusal.
 2. **Fallback granularity.** Per *function* in slice 1 (simplest, and measurable as "functions built
    through the IR" per target). From slice 3 on, where function-level coverage would stall on mixed
-   bodies, per *statement* through barriers in the style of `src/lower/ir.al`: the selector stores live
+   bodies, per *statement* through barriers in the style of `src/lower/leaf_ir.al`: the selector stores live
    vregs back to the legacy emitter's name-keyed frame slots, lets the legacy emitter print one
    statement, and resumes.
 3. **x86_64's default emission does not move until the flip (7.4)** — with one exception, slice 1's
@@ -1440,7 +1463,7 @@ can claim its share exactly.
 | **6** | generics and comptime residue | nothing new in the IR — the front half already monomorphised and folded; the twins stop using their private mono/fold | comptime/generic **96 rows**; `for`-in **33 rows**; the generic part of the builtin-callee rows (`unwrap`, `map`, `sort`, `forget`, `len`, `bytes`); `fmt_comptime_match_template`, `fmt_comptime_arm_template`; the `when_guard_binding` traps | `a64_/rv_inst_add`, `*_comp_cond_fold`, `*_comp_range_bound`, wasm's mono |
 | **7** | fn values | `fnaddr`, `call_ind`, lifted-lambda values | fn values **26 rows**; catch-all `Lambda` share | – |
 | **8** | floats | `f32` kept as `f32`, conversions, float globals on wasm, `%` per #778's decision | floats **19 rows** | – |
-| **9** | the x86 flip | x86 default emission moves to the IR family by family (7.4); `src/lower/ir.al`'s predicate and lowering are deleted, its allocator stays | the ACCEPTS rows whose refusal was x86-lowering-only (the refusals move into the builder or sema) | `src/lower.al`'s semantic core, then each twin's legacy emitter as its census reaches zero |
+| **9** | the x86 flip | x86 default emission moves to the IR family by family (7.4); `src/lower/leaf_ir.al`'s predicate and lowering are deleted, its allocator stays | the ACCEPTS rows whose refusal was x86-lowering-only (the refusals move into the builder or sema) | `src/lower.al`'s semantic core, then each twin's legacy emitter as its census reaches zero |
 
 The remaining families — `unresolved var` (61 rows) and the non-generic builtin callees (`movq`,
 `checked_add`, `wrapping_add`) — are attributed by slice 0's census before any slice claims them; the

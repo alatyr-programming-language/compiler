@@ -5591,6 +5591,89 @@ tool17_prelude_visibility_test() {
   rm -rf "$root"/*/target
 }
 
+## #1916, #1752 (Declarations §5, MOD-16): a constant behind a relative `::` head is the one of the innermost
+## scope that binds the head. `x` is declared at the root and under `a`, so inside `a` the name `x::N` is
+## `a::x::N` (30), and `y::K` (2) has no rival; `main` reads the root's `x::N` (10). Held here and not in
+## test/: the legacy x86_64 emitter refuses the constants, and scripts/ir_diff.sh compares every program of
+## test/ on both emitters.
+issue1916_const_heads_held_test() {
+  local d="$T/issue1916_const_heads_held_test" got
+  rm -rf "$d"
+  mkdir -p "$d/src/a" || { echo "FAIL issue1916_const_heads: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  printf 'pub N : u64 = 10\n' > "$d/src/x.al"
+  printf 'pub N : u64 = 30\n' > "$d/src/a/x.al"
+  printf 'pub K : u64 = 2\n' > "$d/src/a/y.al"
+  printf 'pub go := fn() -> u64 { x::N + y::K }\n' > "$d/src/a.al"
+  printf 'main := fn() -> u64 { a::go() + x::N }\n' > "$d/src/main.al"
+  ( cd "$d" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL issue1916_const_heads: build"; fail=1; return; }
+  _e2e_exec "$d/target/debug/prog" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure issue1916_const_heads "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   issue1916_const_heads: 42"; else echo "FAIL issue1916_const_heads: got $got want 42"; fail=1; fi
+}
+
+## #2336 / Functions §1.4 (FN-7): a method call reaches the function of its receiver's type, also when the
+## receiver is a local that a generic call returned and another module declares a generic of the same name
+## after the right one (`alloc::deque`, `alloc::vec` and `base::alloc` each declare `free`). Parent e2e1f620:
+## the link failed, "undefined reference to `alloc__vec__free__u64'". `written` is a control, 42 there too:
+## `v.pk(u8, 5)` writes the type argument, so the collected instance is `b::pk`, not the receiver's `z::pk`.
+## Rows and not fixtures: the shared IR does not build their `main` yet (#1994).
+issue2336_receiver_namesake_test() {
+  local d="$T/issue2336_receiver_namesake_test" got
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue2336_receiver_namesake: scratch"; fail=1; return; }
+  cat > "$d/one.al" <<'EOF'
+vec := alloc::vec
+deque := alloc::deque
+main := fn() -> u64 {
+  mut m := std::os::arena(65536).expect("arena")
+  mut ar := m.region()
+  mut v := vec::new(u64, ptr(ar))
+  x := v.push(40)
+  mut d := deque::deque(u64, ptr(ar), 4)
+  y := d.push_back(2)
+  n := vec::at(u64, ptr(v), 0) + deque::dq_len(u64, ptr(d))
+  f := v.free()
+  g := d.free()
+  h := base::alloc::allocate(ar, u8, 8, 8)
+  return n + 1
+}
+EOF
+  if ( cd "$d" && "$CC" one.al > one.s ) 2>/dev/null && as "$d/one.s" -o "$d/one.o" && ld "$d/one.o" -o "$d/one" 2>/dev/null; then
+    _e2e_exec "$d/one" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure issue2336_receiver_namesake "$got"; then return; fi
+  else got=build; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_receiver_namesake: 42"; else echo "FAIL issue2336_receiver_namesake: got $got want 42"; fail=1; fi
+  cat > "$d/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  cat > "$d/src/b.al" <<'EOF'
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub pk := fn(b : Box(u64), T : type, x : T) -> u64 { return b.v + 34 + u64(x) }
+EOF
+  cat > "$d/src/z.al" <<'EOF'
+pub Bag := fn(T : type) -> type { struct { a : T, b : T } }
+pub mk := fn(T : type, x : T) -> Bag(T) { return Bag(T)(a = x, b = x) }
+pub pk := fn(T : type, b : b::Box(T), p : u64, q : u64) -> u64 { return 1 }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+main := fn() -> u64 {
+  v := b::mk(u64, 3)
+  h := z::mk(u64, 1)
+  return v.pk(u8, 5)
+}
+EOF
+  ( cd "$d" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL issue2336_written_type_arg: build"; fail=1; return; }
+  _e2e_exec "$d/target/debug/prog" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure issue2336_written_type_arg "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_written_type_arg: 42"; else echo "FAIL issue2336_written_type_arg: got $got want 42"; fail=1; fi
+}
+
 build_profile_flags_test() {
   # (1) fold bool flags + bare integer value
   pd="$T/e2e_pflags"; rm -rf "$pd"; mkdir -p "$pd/src"
@@ -6421,6 +6504,80 @@ ir_if_param_branch_test() {
   local E2E_TEST="$d"
   run ir_if_param_branch 42
   check_ir_took ir_if_param_branch area keep main
+}
+
+## #2391: `deref(f(x)).a = v` evaluates the pointer once, before the value (OP-13), stores a negative value and
+## a narrow field in place, and `f` is emitted though nothing else names it. The legacy emitter runs the value
+## first and traps on the negative one, so the program is generated here and is not a corpus fixture.
+ir_deref_call_store_test() {
+  local d="$T/ir_deref_call_store"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deref_call_store: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Log := struct { n : u64 }' \
+    'Cell := struct { v : i64, k : u8, w : i64 }' \
+    'Big := struct { a : i64, link : Option(ptr(mut Log)), b : u8, ok : bool, tail : str }' \
+    'bump := fn(l : ptr(mut Log), by : u64) -> i64 { l.n = l.n * 10 + by; i64(by) }' \
+    'pick := fn(l : ptr(mut Log), c : ptr(mut Cell)) -> ptr(mut Cell) { t := bump(l, 1); c }' \
+    'id := fn(b : ptr(mut Big)) -> ptr(mut Big) { b }' \
+    'order := fn(l : ptr(mut Log), c : ptr(mut Cell)) { deref(pick(l, c)).v = bump(l, 2) - 9 }' \
+    'narrow := fn(l : ptr(mut Log), c : ptr(mut Cell)) { deref(pick(l, c)).k = u8(bump(l, 3) + 250) }' \
+    'big := fn(b : ptr(mut Big)) { deref(id(b)).a = 0 - 7; deref(id(b)).b = 255; deref(id(b)).ok = true }' \
+    'main := fn() -> i64 {' \
+    '  mut l := Log(n = 0)' \
+    '  mut c := Cell(v = 10, k = 1, w = 5)' \
+    '  order(ptr(mut l), ptr(mut c))' \
+    '  if l.n != 12 or c.v != 0 - 7 or c.k != 1 or c.w != 5 { return 1 }' \
+    '  narrow(ptr(mut l), ptr(mut c))' \
+    '  if l.n != 1213 or c.k != 253 or c.v != 0 - 7 or c.w != 5 { return 2 }' \
+    '  mut b := Big(a = 1, link = Option.None, b = 3, ok = false, tail = "tail")' \
+    '  big(ptr(mut b))' \
+    '  if b.a != 0 - 7 or b.b != 255 or not b.ok or b.tail != "tail" { return 3 }' \
+    '  42' \
+    '}' > "$d/ir_deref_call_store.al"
+  local E2E_TEST="$d"
+  run ir_deref_call_store 42
+  check_ir_took ir_deref_call_store bump pick id order narrow big
+}
+
+## #2391: a whole struct stored through a pointer from an `if` branch,
+## `deref(p) = if c { Rec(…) } else { Rec(…) }`. The shared IR stores the branch's struct whole. The legacy
+## emitter keeps its located reject (its scalar store path would move word 0 only), so the program is
+## generated here and is not a corpus fixture.
+ir_deref_branch_store_test() {
+  local d="$T/ir_deref_branch_store"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deref_branch_store: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Rec := struct { a : i64, b : u64, c : i64 }' \
+    'by_if := fn(p : ptr(mut Rec), up : bool) { deref(p) = if up { Rec(a = 0 - 3, b = 40, c = 5) } else { Rec(a = 1, b = 2, c = 0 - 9) } }' \
+    'main := fn() -> i64 {' \
+    '  mut r := Rec(a = 11, b = 12, c = 13)' \
+    '  by_if(ptr(mut r), true)' \
+    '  if r.a != 0 - 3 or r.b != 40 or r.c != 5 { return 1 }' \
+    '  by_if(ptr(mut r), false)' \
+    '  if r.a != 1 or r.b != 2 or r.c != 0 - 9 { return 2 }' \
+    '  42' \
+    '}' > "$d/ir_deref_branch_store.al"
+  local E2E_TEST="$d"
+  run ir_deref_branch_store 42
+  check_ir_took ir_deref_branch_store by_if main
+  legacy_reject_has ir_deref_branch_store "whole-STRUCT store through a pointer"
+}
+
+## #2393: a local array of a module array's name shadows it. The legacy emitter reads the global through the
+## local's slot, so the program is generated here and is not a corpus fixture.
+ir_cells_shadow_test() {
+  local d="$T/ir_cells_shadow"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_cells_shadow: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'mut FLAG : [bool; 4] = [true; 4]' \
+    'shadow := fn() -> bool { FLAG : [bool; 2] = [true, false]; FLAG[1] }' \
+    'main := fn() -> i64 { if shadow() { 1 } else if not FLAG[1] { 2 } else { 42 } }' > "$d/ir_cells_shadow.al"
+  local E2E_TEST="$d"
+  run ir_cells_shadow 42
+  check_ir_took ir_cells_shadow shadow main
 }
 
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
@@ -8169,11 +8326,6 @@ check_reject reject_global_struct_call_init_nonlit_assign
 emit_reject_has wat reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has aarch64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
-## WHOLE-STRUCT store through a pointer from an if/match BRANCH (`deref(p) = if … { Rec(…) } …`) into a
-## MULTI-WORD pointee: a branch value is not a struct-lit / var / pointee-deref (the multi-word source
-## paths), so it fell to the scalar store path and dropped words — the lower FAILS LOUD. (Bind the branch
-## to a local first, then `deref(p) = t`.)
-build_reject_has deref_store_branch_reject "whole-STRUCT store through a pointer"
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
@@ -10187,6 +10339,8 @@ interface_summary_test
 single_file_start_test
 manifest_limits_ceiling_test
 manifest_limits_qualified_package_test
+issue1916_const_heads_held_test
+issue2336_receiver_namesake_test
 build_profile_flags_test
 # a SINGLE-FILE package: package.al is the whole program - the entry, a helper fn and a mutable
 # global are all ROOT-LEVEL and therefore unprefixed.
@@ -11365,6 +11519,9 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
 check_ir_took ir37_ptr_byte_tier whole wk
+## #1862: a pointer-to-pointer `bitcast` is the operand's word. The value rides the fixture's `## expect:`
+## on all four backends; this row asserts the functions are the IR's on x86_64.
+check_ir_took ir_bitcast_ptr_ptr as_byte as_word as_rec same main
 ## A value `if` with a divergent (`panic`) branch, as a match arm's body, closes its region in the shared
 ## IR. The value rides the fixture's `## expect:`; this row asserts the functions are the IR's on x86_64
 ## (the parent failed the build: `IR verify V7` in `arm` and `tally`).
@@ -11423,6 +11580,37 @@ ir_if_param_branch_test
 ## #2293: a store of a literal sema records no type for takes the type of its place (Types §6.5).
 run ir_lit_store 42
 check_ir_took ir_lit_store fld nar cell glob none main
+## #2391: `deref(<pointer expression>) = v` and `.f = v` through one (Memory §1.6, OP-13).
+run ir_deref_expr_store 42
+check_ir_took ir_deref_expr_store bump pick same whole payload infer score twice id big slot reslot link_v
+ir_cross ir_deref_expr_store 42 whole payload infer
+ir_cross ir_deref_expr_store 42 pick same slot score link_v
+ir_deref_call_store_test
+ir_deref_branch_store_test
+## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
+run ir_str_order 42
+check_ir_took ir_str_order lt le gt ge all ident pick main
+## #2393: an element of a module array of `bool` or `Option(ptr(T))`, and of an array field behind a pointer.
+run ir_global_bool_cells 42
+check_ir_took ir_global_bool_cells set get bits push value cget chead
+ir_cross ir_global_bool_cells 42 set push
+ir_cross ir_global_bool_cells 42 get bits value cget chead
+ir_cells_shadow_test
+## #2394: a call of more than sixteen arguments (Functions §4).
+run ir_call_many_args 42
+check_ir_took ir_call_many_args mix last17 last18 both run main
+ir_cross ir_call_many_args 42 last17 last18
+ir_cross ir_call_many_args 42 both run
+## #2002, #2394: a struct parameter with fields narrower than their words (Types §6.1).
+run ir_padded_param 42
+check_ir_took ir_padded_param widens key neg to_legacy to_legacy_dom mark marked main
+ir_cross ir_padded_param 42 widens key neg mark
+ir_cross ir_padded_param 42 marked main
+## #2001: a struct result with a `str` or an `Option(usize)` field (Types §7, §6.2).
+run ir_struct_str_result 42
+check_ir_took ir_struct_str_result bounds row scan last_of wide low span named from_legacy main
+ir_cross ir_struct_str_result 42 bounds row scan
+ir_cross ir_struct_str_result 42 wide low span named
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

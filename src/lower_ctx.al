@@ -1015,7 +1015,7 @@ pub LCtx := struct {
   ## ENCLOSING list, so an un-rebounded walk would re-emit the rest of the function).
   ## Carried HERE (was the module global `IR_EMIT_STOP`) because the writers sit in the `ir` and
   ## `deferloop` bands and the reader in `stmt`: it is the one global that would otherwise keep
-  ## `lower/ir.al` — the cleanest 1 956-line band in the file, with 62 globals nobody else touches —
+  ## `lower/leaf_ir.al` — the cleanest 1 956-line band in the file, with 62 globals nobody else touches —
   ## from being extractable.
   ir_stop : Option(ptr(mut Stmt)),
   ## FN-6 — the float-ARGUMENT mask of the INDIRECT call whose arguments are about to be lowered
