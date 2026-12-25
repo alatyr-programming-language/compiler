@@ -5176,8 +5176,10 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       isglob := a64_is_global(decls, src, ins, inl, a)
       mut voff := a64_local_off(body_head, src, ins, inl, pcount, a, decls)
       if pidx >= 0 { voff = 16 + pidx * 8 }
-      useframe := inl != 0 and (not isagg) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
-      useglob := inl != 0 and (not isagg) and (not useframe) and isglob
+      ## a struct parameter's slot holds the struct's address: that address, not the slot's, is `ptr(h)` (#553)
+      byref := pidx >= 0 and (not isagg) and a64_param_struct_nl(params_head, src, ins, inl, a, decls) != 0
+      useframe := inl != 0 and (not isagg) and (not byref) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
+      useglob := inl != 0 and (not isagg) and (not byref) and (not useframe) and isglob
       mut usewordagg := false
       if isstruct and voff >= 0 {
         lts := a64_local_struct_ns(body_head, src, ins, inl, a)
@@ -5187,9 +5189,10 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           usewordagg = true
         }
       }
+      if byref { push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, voff) ; push_str(sb, "]\n") }
       if useframe { push_str(sb, "  add x0, x29, #") ; push_int(sb, voff) ; push_str(sb, "\n") }
       if useglob { push_str(sb, "  adrp x0, ") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n  add x0, x0, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n") }
-      if (not deepaddr) and (not useframe) and (not useglob) and (not usewordagg) { push_str(sb, "  brk #0 // unsupported addr-of\n") }
+      if (not deepaddr) and (not byref) and (not useframe) and (not useglob) and (not usewordagg) { push_str(sb, "  brk #0 // unsupported addr-of\n") }
     }
     ## `deref(<scalar ptr>)` — LOAD one word through the pointer. The pointer value (a frame slot holding
     ## an address, or `ptr(x)` inline) → x0, then `ldr x0, [x0]`. SCALAR only: a struct-through-pointer

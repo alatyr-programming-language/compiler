@@ -8883,6 +8883,278 @@ AL
   if [ "$bad" = 0 ]; then echo "ok   guarded_types_in_modules: the active declaration of each module"; else fail=1; fi
 }
 
+## #2276 / Type System §4.5 (MOD-3) — a by-value, `in` or `in out` parameter, or a field of one, is a method's
+## receiver. The shared IR refuses the form (#2274), so every function that uses it is a legacy one. The programs
+## are written here and not in the corpus, whose legacy count is held at its ceiling (#1993): move them to
+## `run` fixtures when #2274 builds the form. `foreign`: the receiver's type and its method live in one module,
+## the parameter in another, and a second module declares an `H` laid out the other way round.
+check_param_receiver_runs() {
+  local d="$T/param_receiver" n src got bad=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL param_receiver: scratch"; fail=1; return; }
+  mkdir -p "$d/receiver"
+  cat > "$d/receiver/receiver.al" <<'AL'
+## Issue #2276 / Type System §4.5 (MOD-3) — `h.get()` for `get(h : ptr(H))` passes the receiver's address, and
+## a read-only slot does not need the place to be mutable. A by-value, an `in` and an `in out` parameter are
+## places; `check` refused each of them with "type mismatch". `put` writes, so its receiver is the `in out` one.
+## The receivers share three functions on purpose: the IR builder refuses this form (#2274).
+H := struct { b : u64, c : u64 }
+W := struct { a : u64, b : u64, c : u64, d : u64 }
+Box := fn(T : type) -> type { struct { v : T, w : u64 } }
+
+get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+add := fn(h : ptr(H), x : u64) -> u64 { deref(h).b + x }
+put := fn(h : ptr(mut H), x : u64) -> u64 { deref(h).b = x ; deref(h).b + deref(h).c }
+ends := fn(w : ptr(W)) -> u64 { deref(w).a + deref(w).d }
+sum := fn(b : ptr(Box(u64))) -> u64 { deref(b).v + deref(b).w }
+plain := fn(h : H) -> u64 { h.b + h.c }
+id := fn(x : u64) -> u64 { x }
+
+byval := fn(h : H, b : Box(u64)) -> u64 {
+  r := h.get()
+  if r != 42 { return 1 }
+  mut s : u64 = 0
+  s = h.get()
+  if s != 42 { return 2 }
+  if id(h.get()) != 42 { return 3 }
+  if h.add(2) != 42 { return 4 }
+  if h.plain() != 42 { return 5 }
+  if b.sum() != 42 { return 6 }
+  h.get()
+}
+read := fn(in w : W) -> u64 { return w.ends() }
+write := fn(in out h : H) -> u64 {
+  if h.get() != 6 { return 7 }
+  h.put(40)
+}
+
+main := fn() -> u64 {
+  mut m := H(b = 4, c = 2)
+  r := byval(H(b = 40, c = 2), Box(u64)(v = 40, w = 2))
+  if r != 42 { return r }
+  if read(W(a = 40, b = 7, c = 8, d = 2)) != 42 { return 8 }
+  if write(m) != 42 { return 9 }
+  if m.b != 40 { return 10 }
+  42
+}
+AL
+  mkdir -p "$d/shapes"
+  cat > "$d/shapes/shapes.al" <<'AL'
+## Issue #2276 / Type System §4.5 (MOD-3) — the receiver is a field of a by-value parameter, a struct of
+## sub-word and `f64` fields, or an enum: each is a place, passed by its address to a `ptr(R)` slot.
+H := struct { b : u64, c : u64 }
+W := struct { z : u64, h : H }
+S := struct { b : u8, c : u32 }
+F := struct { x : f64, n : u64 }
+E := enum { A(u64), B }
+
+get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+small := fn(s : ptr(S)) -> u64 { u64(deref(s).b) + u64(deref(s).c) }
+half := fn(f : ptr(F)) -> u64 { if deref(f).x == 0.5 { deref(f).n } else { 1 } }
+pay := fn(e : ptr(E)) -> u64 { match deref(e) { A(x) => x B => 1 } }
+put := fn(h : ptr(mut H), x : u64) { deref(h).b = x }
+last := fn(in out w : W) { w.h.put(10) }
+
+all := fn(w : W, s : S, f : F, e : E) -> u64 {
+  if w.h.get() != 42 { return 1 }
+  if s.small() != 42 { return 2 }
+  if f.half() != 42 { return 3 }
+  e.pay()
+}
+
+main := fn() -> u64 {
+  mut w := W(z = 1, h = H(b = 4, c = 2))
+  last(w)
+  if w.h.b != 10 or w.z != 1 or w.h.c != 2 { return 4 }
+  all(W(z = 1, h = H(b = 40, c = 2)), S(b = 40, c = 2), F(x = 0.5, n = 42), E.A(42))
+}
+AL
+  mkdir -p "$d/foreign"
+  cat > "$d/foreign/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2276-foreign-type-receiver",
+    ),
+  ],
+)
+AL
+  mkdir -p "$d/foreign/src"
+  cat > "$d/foreign/src/body.al" <<'AL'
+pub H := struct { c : u64, b : u64 }
+pub second := fn(h : ptr(H)) -> u64 { deref(h).b * 10 + deref(h).c }
+AL
+  mkdir -p "$d/foreign/src"
+  cat > "$d/foreign/src/geo.al" <<'AL'
+pub H := struct { b : u64, c : u64 }
+pub first := fn(h : ptr(H)) -> u64 { deref(h).b * 10 + deref(h).c }
+AL
+  mkdir -p "$d/foreign/src"
+  cat > "$d/foreign/src/main.al" <<'AL'
+f := fn(h : geo::H) -> u64 { h.first() }
+g := fn(h : body::H) -> u64 { h.second() }
+main := fn() -> u64 { f(geo::H(b = 2, c = 1)) + g(body::H(c = 1, b = 2)) }
+AL
+  mkdir -p "$d/last_call"
+  cat > "$d/last_call/last_call.al" <<'AL'
+## Issue #2276 / Functions §3.5: a method call that is the last statement of a function without a result runs
+## for its effect, whether the method gives a value or not, also in a branch (#2306) and under `unchecked`. wasm
+## dropped it with its write (6 for 42).
+H := struct { b : u64, c : u64 }
+put := fn(h : ptr(mut H), x : u64) { deref(h).b = x }
+add := fn(h : ptr(mut H), x : u64) -> u64 { deref(h).b = deref(h).b + x ; x }
+
+whole := fn(in out w : H) { w.put(10) }
+valued := fn(in out w : H) { _ := w.add(10) }
+branch := fn(in out w : H) { if w.b == 20 { _ := w.add(10) } }
+guarded := fn(in out w : H) { if w.b == 30 { w.put(37) } else { panic("no") } }
+nested := fn(in out w : H) { if w.b == 0 { w.put(1) } else { if w.b == 37 { w.put(37) } else { w.put(1) } } }
+wrapped := fn(in out w : H) { unchecked w.put(w.b + 1) }
+
+main := fn() -> u64 {
+  mut h := H(b = 4, c = 4)
+  whole(h)
+  valued(h)
+  branch(h)
+  guarded(h)
+  nested(h)
+  wrapped(h)
+  h.b + h.c
+}
+AL
+  mkdir -p "$d/beside"
+  cat > "$d/beside/beside.al" <<'AL'
+## Issues #2276, #553 / Memory §5.3: a written `ptr(h)` of a by-reference struct parameter is the struct's
+## address, also beside a receiver of the same function. aarch64 and riscv64 gave the address of the slot.
+H := struct { b : u64, c : u64 }
+get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+set := fn(h : ptr(mut H), x : u64) { deref(h).b = x }
+two := fn(x : ptr(H), h : ptr(H)) -> u64 { deref(x).b + deref(h).c }
+
+mixed := fn(h : H) -> u64 { h.two(ptr(h)) }
+after := fn(h : H) -> u64 { a := h.get() ; b := get(ptr(h)) ; if a == 42 { b } else { 1 } }
+float := fn(h : H, z : f64) -> u64 { if z == 1.0 { get(ptr(h)) } else { 1 } }
+inout := fn(in out h : H) -> u64 { h.set(40) ; get(ptr(h)) }
+
+main := fn() -> u64 {
+  mut m := H(b = 1, c = 2)
+  if mixed(H(b = 40, c = 2)) != 42 { return 1 }
+  if after(H(b = 40, c = 2)) != 42 { return 2 }
+  if float(H(b = 40, c = 2), 1.0) != 42 { return 3 }
+  inout(m)
+}
+AL
+  mkdir -p "$d/tails"
+  cat > "$d/tails/tails.al" <<'AL'
+## Issues #2276, #2311 / Control Flow §5.3: a `match` or an `unchecked if` that ends a function without a result,
+## and a `match` statement whose arms are calls without one. wasm lost their writes or gave an invalid module.
+E := enum { A(u64), B }
+mut N : u64 = 0
+log := fn(x : u64) { N = N + x }
+
+arms := fn(e : E) { match e { A(x) => log(x) B => log(3) } }
+guard := fn() { unchecked if N == 10 { log(6) } else { log(100) } }
+stated := fn(e : E) -> u64 {
+  match e { A(_) => log(4) B => log(26) }
+  N
+}
+
+main := fn() -> u64 {
+  arms(E.A(7)) ; arms(E.B)
+  guard()
+  stated(E.B)
+}
+AL
+  mkdir -p "$d/number"
+  cat > "$d/number/number.al" <<'AL'
+## Issues #2276, #2311: the last expression is a `match` on a number, or a local lambda's call. wasm lost the
+## write of the first and gave an invalid module for the second; aarch64 and riscv64 trap on both.
+mut N : u64 = 0
+log := fn(x : u64) { N = N + x }
+number := fn(k : u64) { match k { 1 => log(4) _ => log(5) } }
+lambda := fn() { l := fn(x : u64) { N = N + x } ; l(33) }
+main := fn() -> u64 { number(1) ; number(2) ; lambda() ; N }
+AL
+  for n in receiver shapes foreign last_call beside tails number; do
+    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
+    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL param_receiver: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "param_receiver $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL param_receiver: $n got $got want 42"; bad=1; }
+  done
+  for n in receiver last_call beside tails number; do
+    src="$d/$n/$n.al"
+    if [ "$n" != number ] && command -v qemu-aarch64 >/dev/null 2>&1; then
+      "$CC" aarch64 "$src" > "$d/$n.s" 2>"$d/$n.err" && aarch64-unknown-linux-gnu-as "$d/$n.s" -o "$d/$n.o" 2>>"$d/$n.err" \
+        && aarch64-unknown-linux-gnu-ld "$d/$n.o" -o "$d/$n.a64" 2>>"$d/$n.err"
+      _e2e_exec qemu-aarch64 "$d/$n.a64" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "param_receiver $n(a64)" "$got"; then return; fi
+      [ "$got" = 42 ] || { echo "FAIL param_receiver: $n(a64) got $got want 42"; bad=1; }
+    fi
+    if [ "$n" != number ] && command -v qemu-riscv64 >/dev/null 2>&1; then
+      "$CC" riscv64 "$src" > "$d/$n.s" 2>"$d/$n.err" && riscv64-unknown-linux-gnu-as "$d/$n.s" -o "$d/$n.o" 2>>"$d/$n.err" \
+        && riscv64-unknown-linux-gnu-ld "$d/$n.o" -o "$d/$n.rv64" 2>>"$d/$n.err"
+      _e2e_exec qemu-riscv64 "$d/$n.rv64" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "param_receiver $n(rv64)" "$got"; then return; fi
+      [ "$got" = 42 ] || { echo "FAIL param_receiver: $n(rv64) got $got want 42"; bad=1; }
+    fi
+    ## wasm has no written `ptr(place)`: `beside` traps there
+    if [ "$n" != beside ] && command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+      "$CC" wat "$src" > "$d/$n.wat" 2>"$d/$n.err" && wat2wasm "$d/$n.wat" -o "$d/$n.wasm" 2>>"$d/$n.err"
+      _e2e_exec wasmtime "$d/$n.wasm" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "param_receiver $n(wasm)" "$got"; then return; fi
+      [ "$got" = 42 ] || { echo "FAIL param_receiver: $n(wasm) got $got want 42"; bad=1; }
+    fi
+  done
+  ## What stays with the ordinary compare: receivers the lowering does not pass by address (#2425), a local that
+  ## hides the method or has its name elsewhere in the function, and a plain call after a text that ends in a dot. Each ran, and most answered wrong.
+  local head='H := struct { b : u64, c : u64 }
+W := struct { z : u64, h : H }
+X := struct { q : u64, w : W }
+C := enum { R, G }
+S := struct { z : u64, c : C }
+I := struct { v : u64 }
+J := struct { z : u64, i : I }
+get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+one := fn(i : ptr(I)) -> u64 { deref(i).v }
+flag := fn(x : ptr(bool)) -> u64 { if deref(x) { 42 } else { 1 } }
+hue := fn(x : ptr(C)) -> u64 { match deref(x) { R => 1 G => 42 } }
+main := fn() -> u64 { 42 }'
+  while IFS='|' read -r n src; do
+    printf '%s\n%b\n' "$head" "$src" > "$d/no_$n.al"
+    "$CC" check "$d/no_$n.al" >"$d/$n.err" 2>&1; got=$?
+    if _e2e_runtime_failure "param_receiver no_$n" "$got"; then return; fi
+    if [ "$got" = 0 ] || ! grep -q 'type mismatch' "$d/$n.err"; then
+      echo "FAIL param_receiver: no_$n is not refused as a type mismatch (exit $got)"; bad=1
+    fi
+  done <<'AL'
+chain|f := fn(x : X) -> u64 { x.w.h.get() }
+enum_field|f := fn(s : S) -> u64 { s.c.hue() }
+bool_local|f := fn() -> u64 { n : bool = true ; n.flag() }
+bool_param|f := fn(n : bool) -> u64 { n.flag() }
+hidden|f := fn(h : H) -> u64 { get := fn(x : u64) -> u64 { x } ; h.get() }
+hidden_param|f := fn(h : H, get : fn(u64) -> u64) -> u64 { h.get() }
+own_name|f := fn(h : H) -> u64 { get := h.get() ; get }
+later_name|f := fn(h : H) -> u64 { r := h.get() ; get := r ; get }
+inner_name|f := fn(h : H) -> u64 { r := h.get() ; if r == 1 { get : u64 = 3 ; return get } ; r }
+loop_name|f := fn(h : H) -> u64 { r := h.get() ; x : u64 = loop { get : u64 = 3 ; break get } ; r + x }
+arm_name|f := fn(h : H) -> u64 { r := h.get() ; mut q : u64 = 0 ; match r { 42 => { get := r ; q = get } ; _ => {} } ; q }
+word_field|f := fn(j : J) -> u64 { j.i.one() }
+comment|f := fn(h : H) -> u64 {\n  # end of note.\n  get(h)\n}
+range|f := fn(h : H) -> u64 { mut s : u64 = 0 ; for i in 0..get(h) { s = i } ; s }
+AL
+  if [ "$bad" = 0 ]; then echo "ok   param_receiver: 7 programs answer 42 on x86_64, 5 of them on the other targets that lower them, 14 receivers refused"; else fail=1; fi
+}
+
 _e2e_arm() {
   local f body n=0
   while read -r _ _ f; do
@@ -16952,6 +17224,18 @@ run issue2027_closed_block_ok 42
 run_a64 issue2027_closed_block_ok 42
 run_rv64 issue2027_closed_block_ok 42
 run_wat issue2027_closed_block_ok 42
+
+## #2276 / Type System §4.5 (MOD-3) — a by-value, `in` or `in out` parameter as a method's receiver is passed
+## by its address to a `ptr(R)` slot. A `ptr(mut R)` slot still refuses an `in` parameter and names the reason;
+## a receiver of another type or brand, one behind a read-only pointer and an `unchecked` one are still refused.
+check_param_receiver_runs
+check_build_located issue2276_mut_receiver_neg 6 "immutable binding"
+check_build_located issue2276_mut_field_receiver_neg 7 "immutable binding"
+check_build_located issue2276_other_type_receiver_neg 7 "type mismatch"
+check_build_located issue2276_other_instance_receiver_neg 6 "type mismatch"
+check_build_located issue2276_pointer_path_receiver_neg 6 "type mismatch"
+check_build_located issue2276_brand_receiver_neg 8 "type mismatch"
+check_build_located issue2276_unchecked_receiver_neg 6 "type mismatch"
 
 # ==================================================================================================
 # THE DRIVER, part 2 — self-test, schedule, execute, report.
