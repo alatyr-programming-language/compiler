@@ -8748,6 +8748,165 @@ main := fn() -> u64 {
   42
 }
 AL
+  mkdir -p "$d/value_blocks_agg"
+  cat > "$d/value_blocks_agg/value_blocks_agg.al" <<'AL'
+## #1149, Control Flow §3: a value `match` whose branches are blocks of several statements and whose value is a
+## struct or a `str`. The shared IR builds it; the legacy emitter carries one word out of a loop (#2245).
+P := struct { a : u64, b : u64 }
+pick := fn(x : Option(u64)) -> P {
+  p := match x {
+    Some(c) => { P(a = c, b = 1) }
+    None => {
+      z : u64 = 1
+      P(a = z, b = z)
+    }
+  }
+  p
+}
+word := fn(x : Option(u64)) -> u64 {
+  s : str = match x {
+    Some(_) => "abc"
+    None => {
+      z := "defgh"
+      z
+    }
+  }
+  s.len
+}
+tested := fn(x : Option(u64)) -> P {
+  p := match x {
+    Some(1) => {
+      t : u64 = 5
+      P(a = t, b = 1)
+    }
+    _ => P(a = 1, b = 1)
+  }
+  p
+}
+main := fn() -> u64 {
+  r := tested(Option(u64).Some(1))
+  t := tested(Option(u64).Some(2))
+  if r.a + r.b != 6 or t.a + t.b != 2 { return 1 }
+  p := pick(Option(u64).Some(29))
+  q := pick(Option(u64).None)
+  p.a + p.b + q.a + q.b + word(Option(u64).Some(0)) + word(Option(u64).None) + 2
+}
+AL
+  mkdir -p "$d/payload_blocks"
+  cat > "$d/payload_blocks/payload_blocks.al" <<'AL'
+## #1149 with #2051: a literal sub-pattern beside arms that are blocks. A value `match` whose arm holds several
+## statements, returns, or leaves the loop around it, and a statement `match` with a bare arm.
+pick := fn(o : Option(u64)) -> u64 {
+  y := match o {
+    Some(1) => {
+      z : u64 = 10
+      z + 1
+    }
+    Some(2) | Some(3) => { return 7 }
+    Some(v) => v * 2
+    None => { 0 }
+  }
+  y + 1
+}
+looped := fn(n : u64) -> u64 {
+  mut s : u64 = 0
+  mut i : u64 = 0
+  while i < n {
+    i += 1
+    o := Option(u64).Some(i)
+    k := match o {
+      Some(3) => { continue }
+      Some(6) => { break }
+      Some(v) => {
+        q := v * 2
+        q
+      }
+      None => 100
+    }
+    s += k
+  }
+  s
+}
+mut G : u64 = 0
+bump := fn(x : u64) { G = G + x }
+stated := fn(o : Option(u64)) {
+  match o {
+    Some(1) => bump(1)
+    Some(v) => { G = G + v }
+    None => { G = G + 9 }
+  }
+}
+main := fn() -> u64 {
+  if pick(Option(u64).Some(1)) != 12 { return 1 }
+  if pick(Option(u64).Some(3)) != 7 { return 2 }
+  if pick(Option(u64).Some(5)) != 11 { return 3 }
+  if pick(Option(u64).None) != 1 { return 4 }
+  if looped(9) != 24 { return 5 }
+  stated(Option(u64).Some(1)) ; stated(Option(u64).Some(30)) ; stated(Option(u64).None)
+  if G != 40 { return 6 }
+  42
+}
+AL
+  mkdir -p "$d/nested_break" "$d/tail_arms"
+  cat > "$d/nested_break/nested_break.al" <<'AL'
+## #1149, Control Flow §7.2: a `break` inside a nested expression leaves the loop it names, so the block that
+## holds the loop has a value: labelled out of a value loop, in a call's argument, and in a branch.
+
+id := fn(x : u64) -> u64 { x }
+main := fn() -> u64 {
+  k := id(9)
+  a : u64 = if k == 9 { @label(o) loop {
+    v : u64 = loop { break o 42 }
+  } } else { 1 }
+  if a != 42 { return 1 }
+  b : u64 = match k { 9 => @label(o) loop { v : u64 = loop { break o 42 } } ; _ => 3 }
+  if b != 42 { return 2 }
+  c : u64 = if k == 9 { @label(o) loop { id(loop { break o 42 }) } } else { 3 }
+  if c != 42 { return 3 }
+  mut i : u64 = 0
+  d : u64 = if k == 9 { loop { v : u64 = if i == 3 { break 42 } else { i } ; i = i + 1 } } else { 1 }
+  d
+}
+AL
+  cat > "$d/tail_arms/tail_arms.al" <<'AL'
+## #1149, Control Flow §2.5: a `match` at the end of a function is its value also where the first arm is bare
+## and a later one leaves the function in every branch or holds a value loop. Grammar §2.6: a `-` on the line of
+## a block's `}` subtracts from its value.
+
+bare := fn(k : u64) -> u64 {
+  match k {
+    0 => 1
+    _ => if k > 3 { return 42 } else { return 2 }
+  }
+}
+braced := fn(k : u64) -> u64 {
+  match k {
+    0 => 1
+    _ => { if k > 3 { return 42 } else { return 2 } }
+  }
+}
+looped := fn(k : u64) -> u64 {
+  match k {
+    0 => 1
+    _ => { loop { break 42 } }
+  }
+}
+payload := fn(o : Option(u64)) -> u64 {
+  match o { Some(1) => 42 ; Some(v) => if v > 3 { return 9 } else { return 8 } ; None => 0 }
+}
+minus := fn(x : u64) -> u64 {
+  y : u64 = match x { 1 => { 50 } - 8 ; _ => 7 }
+  y
+}
+main := fn() -> u64 {
+  if bare(0) != 1 or bare(9) != 42 or bare(2) != 2 { return 1 }
+  if braced(0) != 1 or braced(9) != 42 { return 2 }
+  if looped(0) != 1 or looped(9) != 42 { return 3 }
+  if payload(Option(u64).Some(1)) != 42 or payload(Option(u64).Some(9)) != 9 or payload(Option(u64).None) != 0 { return 4 }
+  if minus(2) != 7 { return 5 }
+  minus(1)
+}
+AL
   while read -r n want backends; do
     src="$d/$n/$n.al"
     for b in $backends; do
@@ -8793,8 +8952,12 @@ literals_f64 42 x86
 field_str 42 x86 a64 rv64 wasm
 store_place 42 x86
 defers 42 x86
+value_blocks_agg 42 x86
+payload_blocks 42 x86 a64 rv64 wasm
+nested_break 42 x86
+tail_arms 42 x86 wasm
 ROWS
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 15 programs answer on their backends ($ran runs)"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 19 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 ## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
@@ -16199,6 +16362,25 @@ run_wat wat_loop_expr_value 42
 run_wat wat_labeled_value_break 25
 run_wat wat_labeled_value_break_ptr_bitcast 134
 run_wat wat_labeled_value_break_global_bitcast 134
+## #1149, #1141: a branch of a value `match` or `if` is a block of any length, and each arm chooses a block or
+## a bare expression for itself. The parent refused every one of these at a line below the construct.
+run issue1149_value_blocks 42
+run_a64 issue1149_value_blocks 42
+run_rv64 issue1149_value_blocks 42
+run_wat issue1149_value_blocks 42
+fmt_test issue1149_value_blocks 42
+run issue1149_diverging_block 42
+run_a64 issue1149_diverging_block 42
+run_rv64 issue1149_diverging_block 42
+run_wat issue1149_diverging_block 42
+fmt_test issue1149_diverging_block 42
+run issue1141_mixed_arm_match 42
+run_a64 issue1141_mixed_arm_match 42
+run_rv64 issue1141_mixed_arm_match 42
+run_wat issue1141_mixed_arm_match 42
+fmt_test issue1141_mixed_arm_match 42
+build_reject_has issue1149_block_without_value "is a VALUE but GIVES NONE"
+build_reject_has issue1149_value_if_without_else "must have an \`else\`"
 ## #2193, #2049: what is used only in a `break` value, in the body of a value loop, or in the place of a
 ## field store is emitted. The parent failed each at the linker; a defaulted argument in a value loop's
 ## body was dropped instead (2 for 40).
