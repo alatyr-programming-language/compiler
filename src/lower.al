@@ -22656,9 +22656,10 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ts = gis.s
           tl = gis.n
         }
-        if cx.gp_l != 0 and lower_ctx::streq(cx.src, ts, tl, cx.gp_s, cx.gp_l) { ts = cx.it_s; tl = cx.it_l }
-        else if cx.gp2_l != 0 and lower_ctx::streq(cx.src, ts, tl, cx.gp2_s, cx.gp2_l) { ts = cx.it2_s; tl = cx.it2_l }
-        else if cx.gp3_l != 0 and lower_ctx::streq(cx.src, ts, tl, cx.gp3_s, cx.gp3_l) { ts = cx.it3_s; tl = cx.it3_l }
+        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`)
+        tyq := subst_targ_span(cx.src, ts, tl, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+        ts = tyq.s
+        tl = tyq.n
         ## FAIL LOUD on an operand whose type could not be resolved to a name. This used to fall through
         ## `{0,0}` → `scalar_byte_size(0, 0)` → 8, i.e. `size(<anything unrecognized>)` silently answered
         ## "one machine word" — the single most dangerous line in the layout surface (I11: a trap is
@@ -22773,9 +22774,10 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ats = agis.s
           atl = agis.n
         }
-        if cx.gp_l != 0 and lower_ctx::streq(cx.src, ats, atl, cx.gp_s, cx.gp_l) { ats = cx.it_s; atl = cx.it_l }
-        else if cx.gp2_l != 0 and lower_ctx::streq(cx.src, ats, atl, cx.gp2_s, cx.gp2_l) { ats = cx.it2_s; atl = cx.it2_l }
-        else if cx.gp3_l != 0 and lower_ctx::streq(cx.src, ats, atl, cx.gp3_s, cx.gp3_l) { ats = cx.it3_s; atl = cx.it3_l }
+        ## the enclosing instance's arguments, inside a composed type too (`Box(T)`)
+        tya := subst_targ_span(cx.src, ats, atl, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+        ats = tya.s
+        atl = tya.n
         ## default word-model alignment is 8 (every value laid out at 8-byte offsets). §8 levers RAISE it:
         ## a struct-level `@align(N)` pins it to N; a `@packed` struct's alignment is the max of its fields'
         ## `@align(N)` (1 for a plain packed struct). Gated → a non-attributed type still emits 8.
