@@ -6221,7 +6221,7 @@ ib_struct_word_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> 
   if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) {
     return Option(Construct).Some(Construct.CSigParamLevered)
   }
-  ## A struct that holds an `f32` never crosses to a legacy function (`ir::sig_f32_cell`): both sides copy
+  ## A struct that holds an `f32` never crosses to a legacy function (`ir::f32cell::sig_f32_cell`): both sides copy
   ## its `size` bytes, so neither padding nor a nested field's image is anyone else's to agree on.
   if f32_in_type(bv.src, st.s, st.n) { return Option(Construct).None }
   ## IR-39 (#1786): an array or nested-aggregate field crosses when every child is in the WORD-tier image

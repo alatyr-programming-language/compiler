@@ -663,7 +663,7 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
         or sx_float_cell(x, g)
       ## A module value whose type mentions an `f32` is laid out by the legacy data emitter, a word each;
       ## only a plain `f32` cell is read as that.
-      if ir::f32_in_decl(x.src, g) and not sx_float_cell(x, g) { return false }
+      if ir::f32cell::f32_in_decl(x.src, g) and not sx_float_cell(x, g) { return false }
       if not has_cell or not global_needs_storage(x.src, g) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
@@ -1110,7 +1110,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
-      if inst and ir::inst_f32_cell(x.decls, x.src, cd, t) { return false }
+      if inst and ir::f32cell::inst_f32_cell(x.decls, x.src, cd, t) { return false }
       nvw := not inst and sx_own_copy(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
       ## #1813: an instance has its own rule (`sx_inst_sret`): a wide enum at `-> T` keeps the register
@@ -1721,7 +1721,7 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  if ir::sig_has_narrow_view(src, d) or ir::inst_f32_cell(decls, src, d, t) { return false }
+  if ir::sig_has_narrow_view(src, d) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
@@ -1817,7 +1817,7 @@ sx_nv_in := fn(di : usize) -> bool {
 ## Does a call to `d` need an IR-built callee: its signature holds a narrow-element view, or carries a place
 ## that holds an `f32` (#1992), which the legacy emitter stores as the `f64` of its value (`ir::f32cell`)?
 sx_own_copy := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  ir::sig_has_narrow_view(src, d) or ir::sig_f32_cell(decls, src, d)
+  ir::sig_has_narrow_view(src, d) or ir::f32cell::sig_f32_cell(decls, src, d)
 }
 ## The label of a function's IR-built copy: its mangled label and `.irv`, a suffix no Alatyr name spells.
 sx_nv_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
