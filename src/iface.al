@@ -408,7 +408,7 @@ iface_emit_fn := fn(in out b : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), 
         h = iface_hash_uint(h, usize(param_is_comptime(src, pm.ns)))
         h = iface_hash_span(h, src, pm.ts, pm.tl)
         h = iface_hash_span(h, src, pm.pps, pm.ppl)
-        if pm.next == 0 {
+        if not ast::param_any(pm.next) {
           variadic = type_is_variadic_rest(src, pm.ts, pm.tl)
           slice_variadic = pm.pmode == 3
         }

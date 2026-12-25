@@ -349,7 +349,7 @@ pub emit_packed_assign := fn(ss : usize, sl : usize, fhead : Option(ptr(mut Arg)
   mut fd : Option(ptr(mut FieldDecl)) = Option.None
   if di >= 0 {
     ddh := rt::vec_get(deref(cx.decls), usize(di))
-    ddd : Decl = deref(decl_at(Decl, ddh))
+    ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
     fd = ddd.fields_head
   }
   mut g : Option(ptr(mut Arg)) = fhead
@@ -481,7 +481,7 @@ emit_standard_assign := fn(ss : usize, sl : usize, fhead : Option(ptr(mut Arg)),
   di := struct_decl_of(cx.decls, cx.src, ss, sl)
   if di < 0 { panic("selfhost: standard-layout struct construction has no declaration") }
   ddh := rt::vec_get(deref(cx.decls), usize(di))
-  ddd : Decl = deref(decl_at(Decl, ddh))
+  ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
   mut fd := ddd.fields_head
   mut g : Option(ptr(mut Arg)) = fhead
   loop {
@@ -597,7 +597,7 @@ emit_standard_scalar_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in ou
   di := struct_decl_of(cx.decls, cx.src, dts.s, dts.n)
   if di < 0 { return false }
   ddh := rt::vec_get(deref(cx.decls), usize(di))
-  ddd : Decl = deref(decl_at(Decl, ddh))
+  ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
   ## Keep this first consumer deliberately scalar-only. The predicate above also admits recursively
   ## byte-writable children and byte arrays; those need a pointer-relative recursive writer, whereas
   ## this path is only repairing the direct `Decl`/`Param`/`SlotEntry`-shaped aggregate store.
@@ -782,7 +782,7 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
       mut fd : Option(ptr(mut FieldDecl)) = Option.None
       if di >= 0 {
         ddh := rt::vec_get(deref(cx.decls), usize(di))
-        ddd : Decl = deref(decl_at(Decl, ddh))
+        ddd : Decl = deref(lower_ctx::decl_at(Decl, ddh))
         fd = ddd.fields_head
       }
       mut g : Option(ptr(mut Arg)) = fhead
@@ -1285,7 +1285,7 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     dsl := struct_lit_info(val)
     mut dfd : Option(ptr(mut FieldDecl)) = Option.None
     ddi := struct_decl_of(cx.decls, cx.src, dsl.ss, dsl.sl)
-    if ddi >= 0 { dfd = (deref(decl_at(Decl, rt::vec_get(deref(cx.decls), usize(ddi))))).fields_head }
+    if ddi >= 0 { dfd = (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(ddi))))).fields_head }
     loop {
       match g {
         Some(gq) => {
