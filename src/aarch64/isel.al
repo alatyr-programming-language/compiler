@@ -365,14 +365,13 @@ sa_cmp := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
   }
 }
 ## The declaration a symbol operand names.
-sa_sym_decl := fn(x : SaX, ip : ptr(mut ir::IrInst)) -> Option(Decl) {
+sa_sym_decl := fn(x : SaX, ip : ptr(mut ir::IrInst)) -> Option(ptr(Decl)) {
   match ir::i_ak(ip) {
     OkSym => {
       di := ir::sym_decl(x.p, ir::SymId(usize(ir::i_av(ip))))
-      d : Decl = deref(lower_ctx::decl_get(x.decls, di))
-      Option(Decl).Some(d)
+      Option(ptr(Decl)).Some(lower_ctx::decl_get(x.decls, di))
     }
-    OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { Option(Decl).None }
+    OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { Option(ptr(Decl)).None }
   }
 }
 ## `addr @g` of a module scalar: the address of the `.quad` cell `emit_a64_program` gives it, under
@@ -390,9 +389,10 @@ sa_addr := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
     sa_put(sb, "\n")
     return sa_st11(sb, ip)
   }
-  gdo : Option(Decl) = sa_sym_decl(x, ip)
+  gdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
   match gdo {
-    Some(g) => {
+    Some(gq) => {
+      g : Decl = deref(gq)
       ## Slice 3c: a global whose data cells the emitter lays out as a run of one-word cells
       ## (`global_word_array_cells`) is addressable too — `addr @G` names the FIRST cell, and the
       ## `load`/`store` below adds `i * 8`. The gate is the same proof as for a scalar cell: the
@@ -534,9 +534,10 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
   ## definition and its legacy call site, and records the instance only at a legacy call site, so naming
   ## it here would be a second copy of that mangling (#1804).
   if ir::opnd_is_inst_sym(x.p, ir::i_ak(ip), ir::i_av(ip)) { return false }
-  cdo : Option(Decl) = sa_sym_decl(x, ip)
+  cdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
   match cdo {
-    Some(cd) => {
+    Some(cdq) => {
+      cd : Decl = deref(cdq)
       if not cd.is_fn or cd.name_len == 0 { return false }
       ## A view result (legacy returns its address, the IR its two words) or a narrow-element view (legacy
       ## steps it by the word) or a `str` (legacy builds none) or a niche-folded option (legacy passes

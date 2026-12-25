@@ -334,14 +334,13 @@ sr_cmp := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
   sr_st2(sb, ip)
 }
 ## The declaration a symbol operand names.
-sr_sym_decl := fn(x : SrX, ip : ptr(mut ir::IrInst)) -> Option(Decl) {
+sr_sym_decl := fn(x : SrX, ip : ptr(mut ir::IrInst)) -> Option(ptr(Decl)) {
   match ir::i_ak(ip) {
     OkSym => {
       di := ir::sym_decl(x.p, ir::SymId(usize(ir::i_av(ip))))
-      d : Decl = deref(lower_ctx::decl_get(x.decls, di))
-      Option(Decl).Some(d)
+      Option(ptr(Decl)).Some(lower_ctx::decl_get(x.decls, di))
     }
-    OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { Option(Decl).None }
+    OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { Option(ptr(Decl)).None }
   }
 }
 ## `addr @g` of a module scalar: `la` of the `.quad` cell `emit_rv_program` gives it (its bare name).
@@ -355,9 +354,10 @@ sr_addr := fn(in out sb : rt::StrBuf, x : SrX, ip : ptr(mut ir::IrInst)) -> bool
     sr_put(sb, "\n")
     return sr_st2(sb, ip)
   }
-  gdo : Option(Decl) = sr_sym_decl(x, ip)
+  gdo : Option(ptr(Decl)) = sr_sym_decl(x, ip)
   match gdo {
-    Some(g) => {
+    Some(gq) => {
+      g : Decl = deref(gq)
       ## Slice 3c: see `aarch64::isel::sa_addr` — a global laid out as a run of one-word cells is
       ## addressable; `la t2, G` names its first cell and the access below adds `i * 8`.
       ## #1639: so is a struct global laid out one word per field (`global_word_struct_cells`).
@@ -542,9 +542,10 @@ sr_call := fn(in out sb : rt::StrBuf, x : SrX, ip : ptr(mut ir::IrInst)) -> bool
   if n > 8 { return false }
   ## IR-40 (#1786): a generic instance is declined, as on aarch64 (`sa_call`, #1804).
   if ir::opnd_is_inst_sym(x.p, ir::i_ak(ip), ir::i_av(ip)) { return false }
-  cdo : Option(Decl) = sr_sym_decl(x, ip)
+  cdo : Option(ptr(Decl)) = sr_sym_decl(x, ip)
   match cdo {
-    Some(cd) => {
+    Some(cdq) => {
+      cd : Decl = deref(cdq)
       if not cd.is_fn or cd.name_len == 0 { return false }
       ## A view result (legacy returns its address, the IR its two words) or a narrow-element view (legacy
       ## steps it by the word) or a `str` (legacy builds none) or a niche-folded option (legacy passes

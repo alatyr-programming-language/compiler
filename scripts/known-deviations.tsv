@@ -150,7 +150,6 @@ aarch64	test/fold_capture_multisite.al	run/133	#1196
 aarch64	test/for_aggregate_body_local.al	run/133	#1201
 aarch64	test/for_in_global_array.al	run/133	#1201
 aarch64	test/for_in_global_struct_array.al	run/133	#1201
-aarch64	test/for_over_nonvar.al	run/133	#1201
 aarch64	test/for_over_slice.al	run/133	#1200
 aarch64	test/for_over_vec.al	run/133	#1200
 aarch64	test/for_slice_call_agg.al	run/133	#1201
@@ -596,7 +595,6 @@ aarch64	test/str_array_elem_store.al	run/133	#1203
 aarch64	test/str_array_elem_vars.al	run/133	#1184
 aarch64	test/str_byte_ops.al	run/133	#1184
 aarch64	test/str_case.al	run/133	#1184
-aarch64	test/str_elem_mutable_places.al	run/133	#1184
 aarch64	test/str_field_eq.al	run/133	#1203
 aarch64	test/str_field_struct.al	run/133	#1203
 aarch64	test/str_field_value.al	run/133	#1184
@@ -604,7 +602,6 @@ aarch64	test/str_join.al	run/133	#1184
 aarch64	test/str_literal_index.al	run/133	#1194
 aarch64	test/str_match.al	run/133	#1184
 aarch64	test/str_match_if_local.al	run/133	#1190
-aarch64	test/str_ordering_lexicographic.al	run/133	#1184
 aarch64	test/str_ret_call_arg.al	run/133	#1184
 aarch64	test/str_ret_call_field.al	run/133	#1187
 aarch64	test/str_rsearch.al	run/133	#1184
@@ -819,7 +816,6 @@ riscv64	test/fold_capture_multisite.al	run/133	#1196
 riscv64	test/for_aggregate_body_local.al	run/133	#1201
 riscv64	test/for_in_global_array.al	run/133	#1201
 riscv64	test/for_in_global_struct_array.al	run/133	#1201
-riscv64	test/for_over_nonvar.al	run/133	#1201
 riscv64	test/for_over_slice.al	run/133	#1200
 riscv64	test/for_over_vec.al	run/133	#1200
 riscv64	test/for_slice_call_agg.al	run/133	#1201
@@ -1265,7 +1261,6 @@ riscv64	test/str_array_elem_store.al	run/133	#1184
 riscv64	test/str_array_elem_vars.al	run/133	#1184
 riscv64	test/str_byte_ops.al	run/133	#1184
 riscv64	test/str_case.al	run/133	#1184
-riscv64	test/str_elem_mutable_places.al	run/133	#1184
 riscv64	test/str_field_eq.al	run/133	#1203
 riscv64	test/str_field_struct.al	run/133	#1203
 riscv64	test/str_field_value.al	run/133	#1184
@@ -1273,7 +1268,6 @@ riscv64	test/str_join.al	run/133	#1184
 riscv64	test/str_literal_index.al	run/133	#1194
 riscv64	test/str_match.al	run/133	#1184
 riscv64	test/str_match_if_local.al	run/133	#1190
-riscv64	test/str_ordering_lexicographic.al	run/133	#1184
 riscv64	test/str_ret_call_arg.al	run/133	#1184
 riscv64	test/str_ret_call_field.al	run/133	#1187
 riscv64	test/str_rsearch.al	run/133	#1184
@@ -1409,7 +1403,6 @@ wasm	test/bare_slice_field.al	run/134	#1187
 wasm	test/bitcast_agg2word.al	run/134	#1205
 wasm	test/bitcast_agg2word_unchecked.al	run/134	#1205
 wasm	test/bitcast_ptr_struct.al	run/134	#1186
-wasm	test/bitcast_ptr_struct_deref.al	run/134	#1188
 wasm	test/byref_nested_field.al	run/134	#1187
 wasm	test/callfield_generic.al	run/134	#1187
 wasm	test/callfield_ptr_ret.al	run/134	#1186
@@ -1929,7 +1922,6 @@ wasm	test/str_array_elem_store.al	run/134	#1184
 wasm	test/str_array_elem_vars.al	run/134	#1184
 wasm	test/str_byte_ops.al	run/134	#1184
 wasm	test/str_case.al	run/134	#1184
-wasm	test/str_elem_mutable_places.al	run/134	#1187
 wasm	test/str_field_eq.al	run/134	#1184
 wasm	test/str_field_struct.al	run/134	#1184
 wasm	test/str_field_value.al	run/134	#1184
@@ -1937,7 +1929,6 @@ wasm	test/str_join.al	run/134	#1186
 wasm	test/str_literal_index.al	run/134	#1194
 wasm	test/str_match.al	run/134	#1184
 wasm	test/str_match_if_local.al	run/134	#1190
-wasm	test/str_ordering_lexicographic.al	run/134	#1184
 wasm	test/str_ret_call_arg.al	run/134	#1184
 wasm	test/str_ret_call_field.al	run/134	#1187
 wasm	test/str_rsearch.al	run/134	#1184

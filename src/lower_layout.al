@@ -58,7 +58,7 @@ pub ir_arith_narrow := fn(be : ptr(Expr)) -> Option(str) {
   t : ir::VTy = ir::sty_get_cur(be)
   if not ir::vty_is_int(t) { return Option(str).None }
   g : ir::Sgn = t.sg
-  sg := match g { SgS => { true }; SgU | SgNone => { false } }
+  sg := ir::sgn_eq(g, ir::Sgn.SgS)
   if sg and t.bytes == 1 { return Option(str).Some("i8") }
   if sg and t.bytes == 2 { return Option(str).Some("i16") }
   if sg and t.bytes == 4 { return Option(str).Some("i32") }
@@ -1208,7 +1208,7 @@ type_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     j = j + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if d.kind == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
         if r > best { best = r }
@@ -7620,7 +7620,7 @@ pub ct_bound_w := fn(e : ptr(Expr)) -> Option(str) {
   t : ir::VTy = ir::sty_get_cur(e)
   if not ir::vty_is_int(t) { return Option(str).None }
   g : ir::Sgn = t.sg
-  sg := match g { SgS => { true }; SgU | SgNone => { false } }
+  sg := ir::sgn_eq(g, ir::Sgn.SgS)
   if sg and t.bytes == 1 { return Option(str).Some("i8") }
   if sg and t.bytes == 2 { return Option(str).Some("i16") }
   if sg and t.bytes == 4 { return Option(str).Some("i32") }

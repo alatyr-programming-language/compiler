@@ -486,14 +486,13 @@ sx_sym_di := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(u64) {
   }
 }
 ## The declaration a symbol operand names.
-sx_sym_decl := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(Decl) {
+sx_sym_decl := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(ptr(Decl)) {
   dio : Option(u64) = sx_sym_di(x, ip)
   match dio {
     Some(di) => {
-      d : Decl = deref(lower_ctx::decl_get(x.decls, usize(di)))
-      Option(Decl).Some(d)
+      Option(ptr(Decl)).Some(lower_ctx::decl_get(x.decls, usize(di)))
     }
-    None => { Option(Decl).None }
+    None => { Option(ptr(Decl)).None }
   }
 }
 ## `addr @g` of a module scalar: the address of the `.data` cell `emit_program` gives it, under the
@@ -509,9 +508,10 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
     sx_put(sb, "(%rip), %rax\n")
     return sx_strax(sb, ip)
   }
-  gdo : Option(Decl) = sx_sym_decl(x, ip)
+  gdo : Option(ptr(Decl)) = sx_sym_decl(x, ip)
   match gdo {
-    Some(g) => {
+    Some(gq) => {
+      g : Decl = deref(gq)
       ## #1960: a folded `Option(ptr(T))` global is one word at its label too (the data emitter's `global_folded_span` arm).
       ## #1639: a struct global laid out as a run of one-word cells (`global_word_struct_cells`) is
       ## addressable too: `addr @G` names its first cell, and a field access adds the field's `8 * i`.
