@@ -1677,6 +1677,10 @@ once, before the body. The caller is refused when a parameter is not a scalar or
 body returns or uses `?` anywhere but in its last statement, and when a checked operation would land inside the
 caller's `unchecked` region (V10). This builds `Vec`'s element operations, which read through `vec_base`.
 
+**Slice 19 (a spelling read across modules).** `ib_push_bare` drops the `::` qualifiers of a type argument it puts
+into a synthesized spelling: `io::IoError` in `Result(OsArena, io::IoError)` is written in `std::os` and read where
+the caller stands. The bare name is the only type of that name (`ib_targ_everywhere`), so it is the same type.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,

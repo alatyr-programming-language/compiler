@@ -12869,8 +12869,7 @@ ib_syn_spelling := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s : usi
       match po {
         Some(pw) => {
           if not ib_targ_everywhere(decls, src, pw.s, pw.n) { return Option(IbSpan).None }
-          k1 := rt::push_str(sb, str_at((src + pw.s), pw.n))
-          wn = wn + pw.n
+          wn = wn + ib_push_bare(sb, src, pw.s, pw.n)
         }
         None => {
           k2 := rt::push_str(sb, str_at((src + s + i), j - i))
@@ -12902,6 +12901,24 @@ mut IB_SYN_ON : bool = false
 mut IB_SYN_BASE : usize = 0
 mut IB_SYN_OFF : usize = 0
 IB_SYN_CAP : usize = 67108864
+## Append the type `[s, s+n)` with each name's `::` qualifier left out, and answer the bytes written. A
+## qualifier is read from the module that wrote it (`io::IoError` in `std::os`), and the synthesized spelling
+## is read from another. Every name in it is the only type of that name (`ib_targ_everywhere`), so the bare
+## one is the same type.
+ib_push_bare := fn(in out sb : rt::StrBuf, src : ptr(u8), s : usize, n : usize) -> usize {
+  mut wn : usize = 0
+  mut i : usize = 0
+  while i < n {
+    mut j := i
+    while j < n and lower_layout::ll_ident_byte(src, s + j) { j = j + 1 }
+    if j > i and j + 1 < n and str_at((src + s + j), 2) == "::" { i = j + 2; continue }
+    if j == i { j = i + 1 }
+    k := rt::push_str(sb, str_at((src + s + i), j - i))
+    wn = wn + (j - i)
+    i = j
+  }
+  wn
+}
 ib_syn_strbuf := fn(a : rt::Arena, cap : usize) -> rt::StrBuf {
   ## `a` is only the shape `arena_init` fills; nothing is reserved from it.
   mut sa := a
