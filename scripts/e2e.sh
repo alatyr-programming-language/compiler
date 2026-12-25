@@ -6165,12 +6165,14 @@ issue1851_same_brand_test() {
 Box := fn(T : type) -> type { struct { v : T, n : u64 } }
 size_of := fn(T : type) -> usize { return size(T) }
 pub boxed := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+pub bare := fn(T : type) -> u64 { return u64(size_of(T)) }
 EOF
   cat > "$d/src/k.al" <<'EOF'
 pub Id := brand(u64)
 pub Key := brand(u32)
 pub go := fn() -> u64 { return g::boxed(Id) }
 pub key := fn() -> u64 { return g::boxed(Key) }
+pub bare := fn() -> bool { return g::bare(Key) == u64(size(Key)) }
 EOF
   cat > "$d/src/m.al" <<'EOF'
 Two := struct { a : u64, b : u64 }
@@ -6185,6 +6187,7 @@ main := fn() -> u64 {
   if m::go() != 24 { return 2 }
   if k::key() != 16 { return 3 }
   if m::key() != 32 { return 4 }
+  if not k::bare() { return 5 }
   return 42
 }
 EOF
