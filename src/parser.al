@@ -6970,7 +6970,7 @@ pub parse_program := fn(in out pc : PC, in out out_decls : rt::Vec, in out da : 
       mn := cur(pc); pc.idx = pc.idx + 1  ## module name
       pc.mod_s = mn.start
       pc.mod_l = mn.len
-      lower_layout::note_module_line(mn.start)
+      lower_layout::note_module_line(pc.src, mn.start, mn.len)
     } else {
       h := parse_decl(pc, da)?
       np := rt::vec_push(out_decls, h)

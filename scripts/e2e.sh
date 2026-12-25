@@ -1608,7 +1608,7 @@ check_twin_package() {
   local d="$T/twin_pkg" name got
   mkdir -p "$d"
   for name in nested_modules dep_alias_use issue1839_projection_over_alias issue1839_relative_head \
-    issue1839_alias_no_value; do
+    issue1839_alias_no_value issue1839_module_line_scope issue1839_module_line_outer issue1839_brand_reexport; do
     local pkg="$E2E_TEST/package/$name/package.al"
     [ -f "$pkg" ] || { echo "MISS twin_package: no $pkg"; fail=1; continue; }
     if command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
@@ -9639,6 +9639,10 @@ root_package_test issue1839_qualified_alias_literal "T main__main" "T n__own"
 root_package_test issue1839_projection_over_alias "T main__main" "T geo__c__rd" "T geo__own"
 root_package_test issue1839_relative_head "T main__main" "T a__f" "T geo__c__near"
 root_package_test issue1839_alias_no_value "T main__main" "T m__f"
+root_package_test issue1839_module_line_scope "T main__main" "T m__own"
+root_package_test issue1839_module_line_outer "T main__main" "T m__leaf" "T inner__rd"
+root_package_test issue1839_brand_reexport "T main__main" "T k__own"
+root_package_test issue1839_brand_reexport_path "T main__main" "T main__rd"
 issue11_signature_type_name_test
 issue11_package_type_name_test
 ## Modules §§4.1/4.1.1 — a one-element listed projection after a bare module alias must remain a

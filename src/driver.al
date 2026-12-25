@@ -7213,10 +7213,8 @@ d_kept_name_clash := fn(decls : rt::Vec, src : ptr(u8), keep : usize) -> bool {
         while j < cnt {
           if rt::rec_get(kb, j) != 0 {
             dj := deref(decl_at(Decl, rt::vec_get(decls, j)))
-            if dj.name_len == di.name_len and d_emits_bare_label(dj, decls, src) {
-              if str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
-                if d_ovl_wat_separable(di, dj, src) == false { return true }
-              }
+            if dj.name_len == di.name_len and str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
+              if d_emits_bare_label(dj, decls, src) and d_ovl_wat_separable(di, dj, src) == false { return true }
             }
           }
           j += 1

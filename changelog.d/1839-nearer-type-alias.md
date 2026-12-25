@@ -5,3 +5,5 @@
   written order, so `b` read 9. The name of a projection
   (`(Node) := n`, Modules §4.1.1) and a head written from the module (`x::Node` in `a` is `a::x::Node`,
   Declarations §5) are resolved the same way, and a field an alias literal leaves out takes its default.
+  A brand re-exported under a new name (`Key := n::Id`) works as the brand it names. Below a `module <name>`
+  line a type name is looked up in that line's module, then in the file's.
