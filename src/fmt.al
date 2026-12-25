@@ -2838,49 +2838,6 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
   }
 }
 
-## Has the name `[ns, ns+nl)` been the target of an Assign STRICTLY BEFORE stmt handle `upto` in the
-## list `head`? Drives the `:=` (first binding) vs `=` (reassignment) reconstruction — the parser
-## erases the token, so fmt derives it canonically. Value-returning scan (no mutable set).
-fmt_name_seen_before := fn(head : Option(ptr(mut Stmt)), upto : usize, ns : usize, nl : usize, src : ptr(u8), a : rt::Arena) -> bool {
-  mut s : Option(ptr(mut Stmt)) = head
-  mut seen := false
-  loop {
-    match s {
-      Some(sq) => {
-        if not (s != upto) { break }
-        stmt := deref(stmt_p(Stmt, sq))
-        match stmt {
-          Stmt::Assign(ans, anl, v, nx) => { if streq(src, ans, anl, ns, nl) { seen = true } ; s = nx }
-          Stmt::While(c, b, nx) => { s = nx }
-          Stmt::If(c, th, el, nx) => { s = nx }
-          Stmt::Return(rv, nx) => { s = nx }
-          Stmt::ExprStmt(ex, nx) => { s = nx }
-          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { s = nx }
-          Stmt::Match(msc, mah, mnx) => { s = mnx }
-          Stmt::CompForRange(rvs, rvl, rlo, rhi, rb, nx) => { s = nx }
-          Stmt::CompIf(cc, cth, cel, nx) => { s = nx }
-          Stmt::CompMatch(cmsc, cmah, nx) => { s = nx }
-          Stmt::CompFor(cvs, cvl, iv, cb, nx) => { s = nx }
-          ## control-flow / place-write statements bind no NEW top-level name — walk PAST them (follow `nx`)
-          ## rather than halting the scan, so a binding AFTER one is still seen (correct `:=`/`=` choice).
-          Stmt::For(fns, fnl, flo, fhi, fb, nx) => { s = nx }
-          Stmt::DerefAssign(dp, dv, nx) => { s = nx }
-          Stmt::IndexAssign(ib, ii, iv, nx) => { s = nx }
-          Stmt::IndexFieldAssign(fia, fii, ifs, ifl, fiv, nx) => { s = nx }
-          Stmt::FieldPathAssign(pl, pv, nx) => { s = nx }
-          Stmt::Loop(lb, nx) => { s = nx }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
-          Stmt::Continue(_cd, nx) => { s = nx }
-          Stmt::Unchecked(ub, nx) => { s = nx }
-          Stmt::AllocWith(ae, awb, nx) => { s = nx }
-        }
-      }
-      None => { break }
-    }
-  }
-  seen
-}
-
 ## Does the `@…` run starting at `p` belong to the local binding whose name starts at `name_s` — i.e.
 ## does it end exactly at the name, or at the `mut` marker immediately before it?
 fmt_attr_run_reaches := fn(src : ptr(u8), p : usize, name_s : usize) -> bool {

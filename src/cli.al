@@ -6559,7 +6559,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if cross_test {
       rc = build_and_run_cross(a, test_out, keep_test_artifact, rt::sb_addr(tsb), tsb.len, target_backend)
     } else {
-      rc = build_and_run(a, test_out, keep_test_artifact, tsb.data, tsb.len, paths, "_start", 0, "", 0, 0)
+      rc = build_and_run(a, test_out, keep_test_artifact, rt::sb_addr(tsb), tsb.len, paths, "_start", 0, "", 0, 0)
     }
     if rc == 0 and has_tests == false {
       test_zero_diag()

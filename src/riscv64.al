@@ -5978,7 +5978,7 @@ emit_rv_store_payload_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  ebreak # a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -6109,7 +6109,7 @@ emit_rv_store_payload_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::Str
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  ebreak # a multi-payload raw-union member has no field layout\n")
         return ulw
       }

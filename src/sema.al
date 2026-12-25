@@ -2380,10 +2380,10 @@ da_remove_root := fn(in out da : DA, src : ptr(u8), s : usize, n : usize) {
   }
   da.len -= 1
   fvec_remove_root(deref(da_fvec_value(da)), src, s, n)
-  pvec_remove_root(da_pvec_value(da), src, s, n)
+  pvec_remove_root(deref(da_pvec_value(da)), src, s, n)
   avec_remove_root(deref(da_avec_value(da)), src, s, n)
-  navec_remove_root(da_navec_value(da), src, s, n)
-  napvec_remove_root(da_napvec_value(da), src, s, n)
+  navec_remove_root(deref(da_navec_value(da)), src, s, n)
+  napvec_remove_root(deref(da_napvec_value(da)), src, s, n)
 }
 ## The field-sensitive DA vectors (FVec/PVec/AVec/NAVec/NAPVec) all share the identical four-word
 ## `{ base, len, cap, arena }` header. Reading `.len`/`.base` DIRECTLY off a pointer-returning call
@@ -2428,7 +2428,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     p3 : ptr(usize) = unchecked bitcast(ptr(usize), pbs + i * 48 + 24)
     p4 : ptr(usize) = unchecked bitcast(ptr(usize), pbs + i * 48 + 32)
     p5 : ptr(usize) = unchecked bitcast(ptr(usize), pbs + i * 48 + 40)
-    pvec_push(da_pvec_value(dst), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
+    pvec_push(deref(da_pvec_value(dst)), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
     i += 1
   }
   ahp := unchecked bitcast(ptr(FVec), da_avec_value(srcd))
@@ -2452,7 +2452,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     n2 : ptr(usize) = unchecked bitcast(ptr(usize), nbs + i * 40 + 16)
     n3 : ptr(usize) = unchecked bitcast(ptr(usize), nbs + i * 40 + 24)
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), nbs + i * 40 + 32)
-    navec_push(da_navec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
+    navec_push(deref(da_navec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
     i += 1
   }
   qhp := unchecked bitcast(ptr(FVec), da_napvec_value(srcd))
@@ -2467,7 +2467,7 @@ da_copy := fn(sda : ptr(DA)) -> DA {
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), qbs + i * 56 + 32)
     n5 : ptr(usize) = unchecked bitcast(ptr(usize), qbs + i * 56 + 40)
     n6 : ptr(usize) = unchecked bitcast(ptr(usize), qbs + i * 56 + 48)
-    napvec_push(da_napvec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
+    napvec_push(deref(da_napvec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
     i += 1
   }
   dst
@@ -2511,7 +2511,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     r3 : ptr(usize) = unchecked bitcast(ptr(usize), rfbs + i * 32 + 8)
     f2 : ptr(usize) = unchecked bitcast(ptr(usize), rfbs + i * 32 + 16)
     f3 : ptr(usize) = unchecked bitcast(ptr(usize), rfbs + i * 32 + 24)
-    if not fvec_has(deref(da_fvec_value(dst)), src, deref(r2), deref(r3), deref(f2), deref(f3)) { fvec_push(deref(da_fvec_value(dst)), deref(r2), deref(r3), deref(f2), deref(f3)) }
+    if not fvec_has(da_fvec_value(dst), src, deref(r2), deref(r3), deref(f2), deref(f3)) { fvec_push(deref(da_fvec_value(dst)), deref(r2), deref(r3), deref(f2), deref(f3)) }
     i += 1
   }
   lphp := unchecked bitcast(ptr(FVec), da_pvec_value(lv))
@@ -2525,7 +2525,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     p3 : ptr(usize) = unchecked bitcast(ptr(usize), lpbs + i * 48 + 24)
     p4 : ptr(usize) = unchecked bitcast(ptr(usize), lpbs + i * 48 + 32)
     p5 : ptr(usize) = unchecked bitcast(ptr(usize), lpbs + i * 48 + 40)
-    pvec_push(da_pvec_value(dst), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
+    pvec_push(deref(da_pvec_value(dst)), deref(p0), deref(p1), deref(p2), deref(p3), deref(p4), deref(p5))
     i += 1
   }
   rphp := unchecked bitcast(ptr(FVec), da_pvec_value(rv))
@@ -2539,7 +2539,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     q3 : ptr(usize) = unchecked bitcast(ptr(usize), rpbs + i * 48 + 24)
     q4 : ptr(usize) = unchecked bitcast(ptr(usize), rpbs + i * 48 + 32)
     q5 : ptr(usize) = unchecked bitcast(ptr(usize), rpbs + i * 48 + 40)
-    if not pvec_has(da_pvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) { pvec_push(da_pvec_value(dst), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) }
+    if not pvec_has(da_pvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) { pvec_push(deref(da_pvec_value(dst)), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5)) }
     i += 1
   }
   lahp := unchecked bitcast(ptr(FVec), da_avec_value(lv))
@@ -2561,7 +2561,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     b0 : ptr(usize) = unchecked bitcast(ptr(usize), rabs + i * 24)
     b1 : ptr(usize) = unchecked bitcast(ptr(usize), rabs + i * 24 + 8)
     b2 : ptr(usize) = unchecked bitcast(ptr(usize), rabs + i * 24 + 16)
-    if not avec_has(deref(da_avec_value(dst)), src, deref(b0), deref(b1), deref(b2)) { avec_push(deref(da_avec_value(dst)), deref(b0), deref(b1), deref(b2)) }
+    if not avec_has(da_avec_value(dst), src, deref(b0), deref(b1), deref(b2)) { avec_push(deref(da_avec_value(dst)), deref(b0), deref(b1), deref(b2)) }
     i += 1
   }
   lnhp := unchecked bitcast(ptr(FVec), da_navec_value(lv))
@@ -2574,7 +2574,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     n2 : ptr(usize) = unchecked bitcast(ptr(usize), lnbs + i * 40 + 16)
     n3 : ptr(usize) = unchecked bitcast(ptr(usize), lnbs + i * 40 + 24)
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), lnbs + i * 40 + 32)
-    navec_push(da_navec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
+    navec_push(deref(da_navec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4))
     i += 1
   }
   rnhp := unchecked bitcast(ptr(FVec), da_navec_value(rv))
@@ -2587,7 +2587,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     q2 : ptr(usize) = unchecked bitcast(ptr(usize), rnbs + i * 40 + 16)
     q3 : ptr(usize) = unchecked bitcast(ptr(usize), rnbs + i * 40 + 24)
     q4 : ptr(usize) = unchecked bitcast(ptr(usize), rnbs + i * 40 + 32)
-    if not navec_has(da_navec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) { navec_push(da_navec_value(dst), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) }
+    if not navec_has(da_navec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) { navec_push(deref(da_navec_value(dst)), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4)) }
     i += 1
   }
   lqhp := unchecked bitcast(ptr(FVec), da_napvec_value(lv))
@@ -2602,7 +2602,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     n4 : ptr(usize) = unchecked bitcast(ptr(usize), lqbs + i * 56 + 32)
     n5 : ptr(usize) = unchecked bitcast(ptr(usize), lqbs + i * 56 + 40)
     n6 : ptr(usize) = unchecked bitcast(ptr(usize), lqbs + i * 56 + 48)
-    napvec_push(da_napvec_value(dst), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
+    napvec_push(deref(da_napvec_value(dst)), deref(n0), deref(n1), deref(n2), deref(n3), deref(n4), deref(n5), deref(n6))
     i += 1
   }
   rqhp := unchecked bitcast(ptr(FVec), da_napvec_value(rv))
@@ -2617,7 +2617,7 @@ da_union_src := fn(left : ptr(DA), right : ptr(DA), src : ptr(u8)) -> DA {
     q4 : ptr(usize) = unchecked bitcast(ptr(usize), rqbs + i * 56 + 32)
     q5 : ptr(usize) = unchecked bitcast(ptr(usize), rqbs + i * 56 + 40)
     q6 : ptr(usize) = unchecked bitcast(ptr(usize), rqbs + i * 56 + 48)
-    if not napvec_has(da_napvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) { napvec_push(da_napvec_value(dst), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) }
+    if not napvec_has(da_napvec_value(dst), src, deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) { napvec_push(deref(da_napvec_value(dst)), deref(q0), deref(q1), deref(q2), deref(q3), deref(q4), deref(q5), deref(q6)) }
     i += 1
   }
   dst
@@ -8095,7 +8095,7 @@ sema_direct_slice_field_elem_ty := fn(base : ptr(Expr), decls : ptr(rt::Vec), up
   mut target := ann
   mut bn := base_type_name(src, target.s, target.n)
   if bn.n != 0 and str_at((src + bn.s), bn.n) != "Slice" {
-    alias := sema_direct_type_alias_span(decls, upto, src, bn)
+    alias := sema_direct_type_alias_span(decls, upto, src, VSpan(s = bn.s, n = bn.n))
     if alias.n != 0 {
       target = alias
       bn = base_type_name(src, target.s, target.n)
@@ -8153,8 +8153,8 @@ da_assign_array := fn(in out da : DA, src : ptr(u8), rs : usize, rn : usize, ix 
   n := array_type_count(src, ty.ns, ty.nl)
   if n < 0 or ix >= n { return }
   avec_remove(deref(da_avec_value(da)), src, rs, rn, usize(ix))
-  navec_remove_index(da_navec_value(da), src, rs, rn, usize(ix))
-  napvec_remove_index(da_napvec_value(da), src, rs, rn, 0, 0, usize(ix))
+  navec_remove_index(deref(da_navec_value(da)), src, rs, rn, usize(ix))
+  napvec_remove_index(deref(da_napvec_value(da)), src, rs, rn, 0, 0, usize(ix))
 }
 
 ## A constant-index `root[index].field = value` on a local fixed array of simple structs initializes only
@@ -8177,7 +8177,7 @@ da_assign_array_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, 
         match f {
           Some(fq) => {
             fd := deref(fld_p(fq))
-            navec_push(da_navec_value(da), rs, rn, fd.ns, fd.nl, usize(ix))
+            navec_push(deref(da_navec_value(da)), rs, rn, fd.ns, fd.nl, usize(ix))
             f = fd.next
           }
           None => { break }
@@ -8185,8 +8185,8 @@ da_assign_array_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, 
       }
     }
   }
-  navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
-  napvec_remove_index(da_napvec_value(da), src, rs, rn, fs, fln, usize(ix))
+  navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
+  napvec_remove_index(deref(da_napvec_value(da)), src, rs, rn, fs, fln, usize(ix))
 }
 
 ## A constant-index `root.array[index].field = value` on an array field of a local struct. The first
@@ -8220,7 +8220,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
           match ff {
             Some(ffq) => {
               fd := deref(fld_p(ffq))
-              napvec_push(da_napvec_value(da), rs, rn, fs, fln, fd.ns, fd.nl, usize(j))
+              napvec_push(deref(da_napvec_value(da)), rs, rn, fs, fln, fd.ns, fd.nl, usize(j))
               ff = fd.next
             }
             None => { break }
@@ -8231,7 +8231,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
     }
   }
   if navec_has(da_navec_value(da), src, rs, rn, fs, fln, usize(ix)) {
-    navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
+    navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
     di2 := type_decl_index(decls, upto, src, et.ns, et.nl)
     if di2 != 0 {
       d2 := deref(decl_get(decls, di2 - 1))
@@ -8240,7 +8240,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
         match ff2 {
           Some(ff2q) => {
             fd2 := deref(fld_p(ff2q))
-            napvec_push(da_napvec_value(da), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
+            napvec_push(deref(da_napvec_value(da)), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
             ff2 = fd2.next
           }
           None => { break }
@@ -8248,7 +8248,7 @@ da_assign_array_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : 
       }
     }
   }
-  napvec_remove(da_napvec_value(da), src, rs, rn, fs, fln, ss, sln, usize(ix))
+  napvec_remove(deref(da_napvec_value(da)), src, rs, rn, fs, fln, ss, sln, usize(ix))
 }
 
 ## A constant-index `root[index].field.leaf = value` on a local fixed array of structs.
@@ -8272,7 +8272,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
         match f {
           Some(fq) => {
             fd := deref(fld_p(fq))
-            navec_push(da_navec_value(da), rs, rn, fd.ns, fd.nl, usize(ix))
+            navec_push(deref(da_navec_value(da)), rs, rn, fd.ns, fd.nl, usize(ix))
             f = fd.next
           }
           None => { break }
@@ -8285,7 +8285,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
   ftag := ft.kind
   if not kind_is_struct(ftag) or ft.nl == 0 { return }
   if da_has_nested_array(ptr(da), src, rs, rn, fs, fln, usize(ix)) {
-    navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
+    navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
     di2 := type_decl_index(decls, upto, src, ft.ns, ft.nl)
     if di2 != 0 {
       d2 := deref(decl_get(decls, di2 - 1))
@@ -8294,7 +8294,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
         match ff {
           Some(ffq) => {
             fd2 := deref(fld_p(ffq))
-            napvec_push(da_napvec_value(da), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
+            napvec_push(deref(da_napvec_value(da)), rs, rn, fs, fln, fd2.ns, fd2.nl, usize(ix))
             ff = fd2.next
           }
           None => { break }
@@ -8302,7 +8302,7 @@ da_assign_array_elem_nested_field := fn(in out da : DA, decls : ptr(rt::Vec), up
       }
     }
   }
-  napvec_remove(da_napvec_value(da), src, rs, rn, fs, fln, ss, sln, usize(ix))
+  napvec_remove(deref(da_napvec_value(da)), src, rs, rn, fs, fln, ss, sln, usize(ix))
 }
 
 ## A constant-index write to `root.field[index]` initializes exactly one element of a fixed-array field.
@@ -8325,14 +8325,14 @@ da_assign_nested_array := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize,
         fvec_remove(deref(da_fvec_value(da)), src, rs, rn, fs, fln)
         mut j : i64 = 0
         while j < n {
-          navec_push(da_navec_value(da), rs, rn, fs, fln, usize(j))
+          navec_push(deref(da_navec_value(da)), rs, rn, fs, fln, usize(j))
           j += 1
         }
       }
     }
   }
-  navec_remove(da_navec_value(da), src, rs, rn, fs, fln, usize(ix))
-  napvec_remove_index(da_napvec_value(da), src, rs, rn, fs, fln, usize(ix))
+  navec_remove(deref(da_navec_value(da)), src, rs, rn, fs, fln, usize(ix))
+  napvec_remove_index(deref(da_napvec_value(da)), src, rs, rn, fs, fln, usize(ix))
 }
 
 ## A direct `p.f = value` initializes only `f`. On the first field write, replace the whole-place marker with
@@ -8344,9 +8344,9 @@ da_assign_field := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : 
     da_seed_fields(da, decls, upto, src, rs, rn, ty)
   }
   fvec_remove(deref(da_fvec_value(da)), src, rs, rn, fs, fln)
-  pvec_remove_prefix(da_pvec_value(da), src, rs, rn, fs, fln)
-  navec_remove_field(da_navec_value(da), src, rs, rn, fs, fln)
-  napvec_remove_field(da_napvec_value(da), src, rs, rn, fs, fln)
+  pvec_remove_prefix(deref(da_pvec_value(da)), src, rs, rn, fs, fln)
+  navec_remove_field(deref(da_navec_value(da)), src, rs, rn, fs, fln)
+  napvec_remove_field(deref(da_napvec_value(da)), src, rs, rn, fs, fln)
 }
 
 ## Initialize a bounded nested path `root.first.second`. The first aggregate field is expanded into child
@@ -8373,7 +8373,7 @@ da_assign_path := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : p
           match f {
             Some(fq) => {
               fd := deref(fld_p(fq))
-              pvec_push(da_pvec_value(da), np.rs, np.rn, np.fs, np.fl, fd.ns, fd.nl)
+              pvec_push(deref(da_pvec_value(da)), np.rs, np.rn, np.fs, np.fl, fd.ns, fd.nl)
               f = fd.next
             }
             None => { break }
@@ -8382,7 +8382,7 @@ da_assign_path := fn(in out da : DA, decls : ptr(rt::Vec), upto : usize, src : p
       }
     }
   }
-  pvec_remove(da_pvec_value(da), src, np.rs, np.rn, np.fs, np.fl, np.ss, np.sl)
+  pvec_remove(deref(da_pvec_value(da)), src, np.rs, np.rn, np.fs, np.fl, np.ss, np.sl)
 }
 ## The declared TYPE-annotation span of a module-level value binding named [s,n); {0,0} if absent — the
 ## global-reassign sink (`G = <agg>`). Recovers the `: T` from source (globals carry no dedicated type
@@ -17708,7 +17708,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         ## nullary user-enum values. The lower erases such bindings, so reject a runtime-dependent or
         ## otherwise unsupported initializer before it can be mistaken for a normal local slot.
         if not assign_is_reassign(src, ns, nl) and binding_is_comptime(src, ns) {
-          if kind_is_unknown(comptime_binding_kind(v, decls, upto, src, locals, cnt, ann)) { mark_failed(locals, mismatch_err(ns, 0)) }
+          if kind_is_unknown(comptime_binding_kind(v, decls, upto, src, locals, cnt, VSpan(s = ann.s, n = ann.n))) { mark_failed(locals, mismatch_err(ns, 0)) }
         }
         ## FN-11 (Functions §1.6) — a `dyn fn(T…)->R` value is the type-erased two-word {code, env} fat
         ## pair, and the ONLY construction form the spec admits is `dyn_over(ptr(mut <store>))` over a
@@ -18819,33 +18819,6 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
     }
   }
   Result(usize, CheckErr).Ok(cnt)
-}
-
-stmt_next_at := fn(h : usize, a : ptr(mut rt::Arena)) -> usize {
-  st := deref(stmt_p(Stmt, h))
-  match st {
-    Stmt::Assign(ns, nl, v, nx) => { nx }
-    Stmt::While(c, b, nx) => { nx }
-    Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { nx }
-    Stmt::FieldPathAssign(pl, fpv, nx) => { nx }
-    Stmt::Return(rv, nx) => { nx }
-    Stmt::If(c, th, el, nx) => { nx }
-    Stmt::Match(sc, ah, nx) => { nx }
-    Stmt::For(ns, nl, lo, hi, b, nx) => { nx }
-    Stmt::DerefAssign(p, v, nx) => { nx }
-    Stmt::IndexAssign(b, i, v, nx) => { nx }
-    Stmt::IndexFieldAssign(b, i, fs, fl, v, nx) => { nx }
-    Stmt::Loop(b, nx) => { nx }
-    Stmt::Unchecked(b, nx) => { nx }
-    Stmt::AllocWith(ae, b, nx) => { nx }
-    Stmt::Break(_bv, _bd, nx) => { nx }
-    Stmt::Continue(_cd, nx) => { nx }
-    Stmt::ExprStmt(e, nx) => { nx }
-    Stmt::CompIf(c, th, el, nx) => { nx }
-    Stmt::CompFor(vs, vl, iv, b, nx) => { nx }
-    Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { nx }
-    Stmt::CompMatch(sc, ah, nx) => { nx }
-  }
 }
 
 expr_is_no_tail := fn(e : ptr(Expr)) -> bool {
@@ -20600,7 +20573,7 @@ check_decl := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a 
     ## prevents a runtime call or aggregate from being treated as an erasable module constant merely
     ## because the source carries the `comptime` modifier.
     if binding_is_comptime(src, d.name_start) {
-      if kind_is_unknown(comptime_binding_kind(d.value, decls, upto, src, ptr(none), 0, gts)) { mark_failed(ptr(none), mismatch_err(d.name_start, 0)) }
+      if kind_is_unknown(comptime_binding_kind(d.value, decls, upto, src, ptr(none), 0, VSpan(s = gts.s, n = gts.n))) { mark_failed(ptr(none), mismatch_err(d.name_start, 0)) }
     }
     fv := 0
     match rv {

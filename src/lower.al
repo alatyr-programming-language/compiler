@@ -10987,7 +10987,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
         ta := typearg_at(src, bn.s, bn.n, k)
         if ta.n == 0 { go = false }
         else {
-          rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, xbn, rent.sns, rent.snl, src)
+          rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
           if rta.n != 0 and (ty_is_agg_span(decls, src, rta.s, rta.n) or slice_elem_w_known(src, rta.s, rta.n)) { anyp = true }
           k += 1
         }
@@ -11003,7 +11003,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
           if ta.n == 0 { go2 = false }
           else {
             if k2 > 0 { push_str(msb, ", ") }
-            rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, xbn, rent.sns, rent.snl, src)
+            rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
             if rta.n != 0 { push_str(msb, str_at((src + rta.s), rta.n)) }
             else { push_str(msb, str_at((src + ta.s), ta.n)) }
             k2 += 1

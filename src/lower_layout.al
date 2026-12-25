@@ -58,7 +58,7 @@ pub ir_arith_narrow := fn(be : ptr(Expr)) -> Option(str) {
   t : ir::VTy = ir::sty_get_cur(be)
   if not ir::vty_is_int(t) { return Option(str).None }
   g : ir::Sgn = t.sg
-  sg : bool = match g { SgS => { true }; SgU | SgNone => { false } }
+  sg : bool = match g { ir::Sgn::SgS => { true }; ir::Sgn::SgU | ir::Sgn::SgNone => { false } }
   if sg and t.bytes == 1 { return Option(str).Some("i8") }
   if sg and t.bytes == 2 { return Option(str).Some("i16") }
   if sg and t.bytes == 4 { return Option(str).Some("i32") }
@@ -7579,7 +7579,7 @@ pub ct_bound_w := fn(e : ptr(Expr)) -> Option(str) {
   t : ir::VTy = ir::sty_get_cur(e)
   if not ir::vty_is_int(t) { return Option(str).None }
   g : ir::Sgn = t.sg
-  sg : bool = match g { SgS => { true }; SgU | SgNone => { false } }
+  sg : bool = match g { ir::Sgn::SgS => { true }; ir::Sgn::SgU | ir::Sgn::SgNone => { false } }
   if sg and t.bytes == 1 { return Option(str).Some("i8") }
   if sg and t.bytes == 2 { return Option(str).Some("i16") }
   if sg and t.bytes == 4 { return Option(str).Some("i32") }

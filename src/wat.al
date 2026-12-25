@@ -4966,7 +4966,7 @@ emit_wat_store_union_at := fn(pe : ptr(Expr), bidx : i64, off : i64, in out sb :
       return ulw
     }
     uga := deref(arg_at(ug, "argument list ended early"))
-    if uga.next != 0 {
+    if arg_any(uga.next) {
       push_str(sb, "    (unreachable) (; a multi-payload raw-union member has no field layout ;)\n")
       return ulw
     }

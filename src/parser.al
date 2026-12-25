@@ -122,7 +122,7 @@ hex_digit := fn(c : u8) -> usize {
 ## simple escapes decode to their one-byte values and `\xHH` decodes to the specified byte. The
 ## validator rejects overlong encodings, surrogates, truncated sequences, and invalid continuation
 ## bytes, so `"\\xff"` is a compile error instead of a str carrying invalid UTF-8.
-scan_string := fn(base : usize, n : usize) -> StringScan {
+scan_string := fn(base : ptr(u8), n : usize) -> StringScan {
   mut i : usize = 0
   mut out := 0
   mut need := 0

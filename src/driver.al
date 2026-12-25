@@ -3436,7 +3436,7 @@ pub compile := fn(src : str, in out a : Arena) -> strbuf::StrBuf {
   ze := lexrt::lex_rt(src, 0, toks, tar)
 
   ## --- parse: rt tokens -> rt Decl-handle Vec (decls in `tar`, AST nodes in `na`) ---
-  mut pc := PC(toks = ptr(toks), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut pc := PC(toks = ptr(toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
   mut decls := rt::vec_cap(tar, tcap)
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
@@ -3524,7 +3524,7 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   ## #1808: an in-memory module's name is given whole, one segment of the tree: no separators.
-  mut seps := rt::Vec(data = rt::bump(tar, 8), len = 0, cap = 1)
+  mut seps := rt::vec_cap(tar, 1)
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(name_start), ptr(name_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734
   sa_off := la + lb               ## source A begins after the two names
   sb_off := la + lb + lsa         ## source B begins after source A
@@ -3538,7 +3538,7 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   mut rt_toksa := rt::vec_cap(tar, acap)
   za := lexrt::lex_rt(str_at(base + sa_off, lsa), sa_off, rt_toksa, tar)
   mut decls := rt::vec_cap(tar, dcap)
-  mut pca := PC(toks = ptr(rt_toksa), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = la, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut pca := PC(toks = ptr(rt_toksa), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = la, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -3550,7 +3550,7 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   ## globally unique (otherwise both would start at 0 and collide if each had a literal).
   mut rt_toksb := rt::vec_cap(tar, bcap)
   zb := lexrt::lex_rt(str_at(base + sb_off, lsb), sb_off, rt_toksb, tar)
-  mut pcb := PC(toks = ptr(rt_toksb), src = base, idx = 0, arena = ptr(na), nstr = pca.nstr, mod_s = la, mod_l = lb, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut pcb := PC(toks = ptr(rt_toksb), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = pca.nstr, mod_s = la, mod_l = lb, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -3619,7 +3619,7 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   ## #1808: an in-memory module's name is given whole, one segment of the tree: no separators.
-  mut seps := rt::Vec(data = rt::bump(tar, 8), len = 0, cap = 1)
+  mut seps := rt::vec_cap(tar, 1)
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(name_start), ptr(name_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734
   ## --- lex + parse each module's region into ONE rt Decl-handle Vec, threading nstr (all token
   ## records + the shared decls handle Vec + records live in `tar`, created above). ---
@@ -3635,7 +3635,7 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
     tcap := slen + 16
     mut rt_toks := rt::vec_cap(tar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(name_start, k), mod_l = rt::vec_get(name_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(name_start, k), mod_l = rt::vec_get(name_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -6217,7 +6217,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     tokar.off = 0
     mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -6255,7 +6255,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     tokar.off = 0                              ## reuse `tokar` for THIS module's tokens (prev module's are dead)
     mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -7254,7 +7254,7 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
   if clash {
     ## fall back to the entry module alone (no rewriting ran, so every qualified callee still hits
     ## the backend's undefined-callee trap exactly as it did before the ambient closure existed).
-    mut ud := rt::Vec(data = rt::bump(deref(tar), cnt * 8 + 8), len = 0, cap = cnt + 1)
+    mut ud := rt::vec_cap(deref(tar), cnt + 1)
     i = 0
     while i < cnt {
       h := rt::vec_get(decls, i)
@@ -7267,7 +7267,7 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
   D_QUAL_RW = 1
   d_qual_sweep(decls, na, src, kb)
   D_QUAL_RW = 0
-  mut pd := rt::Vec(data = rt::bump(deref(tar), cnt * 8 + 8), len = 0, cap = cnt + 1)
+  mut pd := rt::vec_cap(deref(tar), cnt + 1)
   i = 0
   while i < cnt {
     if rt::rec_get(kb, i) != 0 { rt::vec_push(pd, rt::vec_get(decls, i)) }
@@ -7563,7 +7563,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     tokar.off = 0
     mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -7600,7 +7600,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     tokar.off = 0
     mut rt_toks2 := rt::vec_cap(tokar, tcap)
     zt2 := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks2, tokar)
-    mut pc2 := PC(toks = ptr(rt_toks2), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
+    mut pc2 := PC(toks = ptr(rt_toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -7996,9 +7996,9 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## `f(args)`). A non-null table makes the parser defer to `is_enum_name` (parser.al is_generic_enum_
   ## ctor / enums_known). Same two-pass shape as compile_file_wat, but WITHOUT the struct-literal
   ## reorder table — fmt must preserve field order as written, so structs_tbl stays null.
-  mut ev := rt::Vec(data = rt::bump(tar, dcap * 16), len = 0, cap = dcap * 2)
+  mut ev := rt::vec_cap(tar, dcap * 2)
   pass1_decl_mark := tar.off
-  mut pc1 := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut pc1 := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8038,7 +8038,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   tokar.off = 0
   mut rt_toks2 := rt::vec_cap(tokar, tcap)
   zt2 := lexrt::lex_rt(str_at(base, nread), 0, rt_toks2, tokar)
-  mut pc := PC(toks = ptr(rt_toks2), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
+  mut pc := PC(toks = ptr(rt_toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8194,7 +8194,8 @@ d_parse_diag_pc := fn(pc : PC, ekind : i64, modbase : usize, modlen : usize, mns
   } else if modlen > 0 {
     span = modbase + modlen - 1
   }
-  return d_parse_diag(pc.src, span, tlen, ekind, modbase, mns, mnl, a)
+  ## unchecked-ok: the source address crosses to the raw stderr writer as an integer word.
+  return d_parse_diag(unchecked bitcast(usize, pc.src), span, tlen, ekind, modbase, mns, mnl, a)
 }
 
 ## The ABORTING form, for the ten `parse_program` call sites that have NO error-return channel —
@@ -8384,7 +8385,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     tokar.off = 0
     mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8454,7 +8455,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     tokar.off = 0
     mut rt_toks2 := rt::vec_cap(tokar, tcap)
     zt2 := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks2, tokar)
-    mut pc2 := PC(toks = ptr(rt_toks2), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
+    mut pc2 := PC(toks = ptr(rt_toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8806,7 +8807,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   tcap := src.len + 16
   mut toks := rt::vec_cap(tar, tcap)
   ze := lexrt::lex_rt(src, 0, toks, tar)
-  mut pc := PC(toks = ptr(toks), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut pc := PC(toks = ptr(toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
   mut decls := rt::vec_cap(tar, tcap)
   ## Keep the single-file check entry in sync with check_files: struct construction is parsed by name
   ## only when PASS 2 has the declaration-order table from PASS 1.
@@ -8845,7 +8846,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       decls.len = 0
       mut toks2 := rt::vec_cap(tar, tcap)
       ze2 := lexrt::lex_rt(src, 0, toks2, tar)
-      mut pc2 := PC(toks = ptr(toks2), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
+      mut pc2 := PC(toks = ptr(toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
       ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
       ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
       ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
