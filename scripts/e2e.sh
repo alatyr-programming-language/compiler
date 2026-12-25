@@ -4156,7 +4156,7 @@ EOF
   ( cd "$pd" && "$CC" check package.al ) >/dev/null 2>&1 || { echo "FAIL single_file_start: check"; fail=1; return; }
   ( cd "$pd" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL single_file_start: build"; fail=1; return; }
   stdout="$T/e2e_single_start.stdout"
-  _e2e_exec_capture "$stdout" "$pd/target/debug/a.out" 2>/dev/null; rc=$?
+  _e2e_exec_capture "$stdout" "$pd/target/debug/app" 2>/dev/null; rc=$?
   out="$(<"$stdout")"
   if _e2e_runtime_failure "single_file_start(artifact)" "$rc"; then return; fi
   if [ "$rc" != 0 ] || [ "$out" != "Hello, world!" ]; then
@@ -5103,8 +5103,8 @@ tool11_output_validation_test() {
     fi
   done
   ( cd "$d/control" && "$CC" build package.al >/dev/null 2>"$T/tool11-control.err" ); rc=$?
-  if [ "$rc" = 0 ] && [ -x "$d/control/target/debug/a.out" ]; then
-    _e2e_exec "$d/control/target/debug/a.out" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ -x "$d/control/target/debug/app" ]; then
+    _e2e_exec "$d/control/target/debug/app" >/dev/null 2>&1; got=$?
     if _e2e_runtime_failure "tool11_output_validation/omitted" "$got"; then return; fi
     if [ "$got" = 42 ]; then echo "ok   tool11_output_validation/omitted: default output accepted"; else echo "FAIL tool11_output_validation/omitted: artifact=$got"; fail=1; fi
   else
@@ -5151,11 +5151,11 @@ tool13_path_validation_test() {
   fi
   p="$d/default_src"
   ( cd "$p" && "$CC" build package.al >/dev/null 2>"$T/tool13-default.err" ); rc=$?
-  if [ "$rc" = 0 ] && [ -x "$p/target/debug/a.out" ]; then
-    _e2e_exec "$p/target/debug/a.out" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ -x "$p/target/debug/app" ]; then
+    _e2e_exec "$p/target/debug/app" >/dev/null 2>&1; got=$?
     if _e2e_runtime_failure "tool13_path_validation/default" "$got"; then return; fi
     if [ "$got" = 42 ]; then echo "ok   tool13_path_validation/default: omitted source_dir uses src layout"; else echo "FAIL tool13_path_validation/default: artifact=$got"; fail=1; fi
-    if nm "$p/target/debug/a.out" 2>/dev/null | grep -qE ' T tool13_outside_default_probe$'; then
+    if nm "$p/target/debug/app" 2>/dev/null | grep -qE ' T tool13_outside_default_probe$'; then
       echo "FAIL tool13_path_validation/default: root-level outside module was discovered"; fail=1
     else
       echo "ok   tool13_path_validation/default: root-level module excluded from src layout"
@@ -5272,8 +5272,8 @@ multi_target_layout_test() {
 }
 
 ## TOOL-17 / Tooling §4 — a source target is a valid input to `check`: configuration, parsing and
-## semantics are validated without an artifact-producing kind. The same manifest remains a located
-## unsupported-kind reject for `build`; keep the two package fixtures separate so a target left by one
+## semantics are validated without an artifact-producing kind. The same manifest is a located Config
+## diagnostic for `build` (§2.2), which points at `check`; keep the two package fixtures separate so a target left by one
 ## command cannot make the other assertion vacuous.
 tool17_source_check_test() {
   root="$(_fixture_tree package)/tool17_source_check"
@@ -5291,8 +5291,8 @@ tool17_source_check_test() {
   rm -rf "$p/target"
   ( cd "$p" && "$CC" build package.al ) >/dev/null 2>"$T/tool17_source_check.negative.err"
   rc=$?
-  if [ "$rc" = 42 ] && [ ! -e "$p/target" ] \
-    && grep -qF 'config: Target.kind = Kind.source is not implemented yet at line 10 in package.al' "$T/tool17_source_check.negative.err"; then
+  if [ "$rc" = 40 ] && [ ! -e "$p/target" ] \
+    && grep -qF 'config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check` at line 10 in package.al' "$T/tool17_source_check.negative.err"; then
     echo "ok   tool17_source_check: build keeps located Kind.source reject"
   else
     echo "FAIL tool17_source_check: build rc=$rc target=$(test -e "$p/target" && echo yes || echo no) diagnostic=$(cat "$T/tool17_source_check.negative.err" 2>/dev/null)"
@@ -5360,8 +5360,8 @@ tool17_target_kind_test() {
   fi
   ( cd "$p" && "$CC" build package.al ) >/dev/null 2>"$T/tool17_target_kind.source.build.err"
   rc=$?
-  if [ "$rc" = 42 ] && [ ! -e "$p/target" ] \
-    && grep -qF 'config: Target.kind = Kind.source is not implemented yet at line 10 in package.al' "$T/tool17_target_kind.source.build.err"; then
+  if [ "$rc" = 40 ] && [ ! -e "$p/target" ] \
+    && grep -qF 'config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check` at line 10 in package.al' "$T/tool17_target_kind.source.build.err"; then
     echo "ok   tool17_target_kind: source build keeps located reject"
   else
     echo "FAIL tool17_target_kind: source build rc=$rc diagnostic=$(cat "$T/tool17_target_kind.source.build.err" 2>/dev/null)"; fail=1
@@ -7374,6 +7374,9 @@ run issue469_agg_ctor_compare 42
 # monomorphized on one `T` and the instance is registered from the left operand (parent: EQUAL, 51,
 # two unrelated types comparing `$0` against `$0`).
 build_reject_has reject_enum_ctor_ordering "ordering (< > <= >=) over a payload-carrying ENUM is not yet supported"
+## #1142 — a named argument of a variant constructor is refused at its name (the `=` was read as a `(`).
+build_reject_has reject_variant_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_variant_named_arg, at line 6"
+build_reject_has reject_package_fn_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_package_fn_named_arg, at line 8"
 build_reject_has reject_agg_ctor_type_mismatch "requires both operands to name the SAME struct/enum type"
 ## WHOLE-VALUE assignment to a mutable bare-STR global (`S = "…"`): the bare str-global READ path is
 ## itself broken (`.len` reads 0), so no correct observable result exists — the lower FAILS LOUD rather
