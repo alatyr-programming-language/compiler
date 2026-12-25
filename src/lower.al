@@ -117,7 +117,7 @@ ecallee_is := ast::ecallee_is
 ## Name-imports for the decl-layout queries this back end leans on (the `lower_layout::` module
 ## is a 13-char qualifier repeated ~40× otherwise). Bare names read as the layout vocabulary
 ## they are; none clashes with a local definition.
-(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_capacity, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
+(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_max, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, enum_disc_exceeds, variant_known, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
 
 ## Shared foundation extracted to `lower_ctx` (§6 decomposition): the SlotEntry vector type + the generic
 ## arena node-pointer helper. Imported by name so the ~hundreds of `node_ptr(...)` call sites are unchanged.
@@ -934,16 +934,58 @@ pub qual_callee_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
   ma.n != 0 and mod_head_rank(src, d.mod_start, d.mod_len, ma.s, ma.n, ms, ml) >= 0
 }
 ## #1772 — whether the declaration `ri` that `resolve_callee_idx` gave the BARE callee `[cs, cs+cl)`,
-## written in module `[ms, ms+ml)`, is the one that module's own scope binds the name to (Modules §5,
-## Declarations §6.2): a function the module declares itself, or the declaration its import binding names
-## (`f := M::g`, `(f, g) := M`; Modules §4.1, §4.1.1 — `binding_callee_idx`). The resolver's later steps,
-## the ancestor ranking and the first-declared fallback, answer a name the module does not bind with
-## another module's function; a caller that must not guess refuses on `false`.
+## written in module `[ms, ms+ml)`, is the one the name is bound to there (Modules §3, §5, Declarations
+## §6): a function the module declares itself, or the declaration its import binding names (`f := M::g`,
+## `(f, g) := M`; Modules §4.1, §4.1.1 — `binding_callee_idx`), or, when it binds the name neither way, the
+## one its nearest binding ancestor declares or imports (MOD-16, #2292). The resolver gives a nearer import
+## its precedence over an ancestor's declaration (`shadowing_binding_mod`), but ranks functions only: a
+## nearer binding of another kind makes the answer `false` (`callee_shadowed`). Its last step, the
+## first-declared fallback, answers a name nothing in scope binds with an unrelated module's function; a
+## caller that must not guess refuses on `false`.
 pub bare_callee_own := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
   if ri < 0 { return false }
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
-  if mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return true }
-  binding_callee_idx(decls, src, cs, cl, ms, ml) == ri
+  at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
+  at >= 0 and not callee_name_shadowed(decls, src, cs, cl, ms, ml, at)
+}
+## The rank, on the chain of the calling module `[ms, ms+ml)`, of the module that binds the bare name
+## `[cs, cl)` to the function `ri` (`d`): the nearest import that names it, else its own module. -1: none.
+callee_bind_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64, d : Decl) -> i64 {
+  at := mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml)
+  nb : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, at)
+  match nb {
+    Some(bm) => { if binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) == ri { return mod_anc_rank_from(src, bm.s, bm.n, ms, ml) } }
+    None => {}
+  }
+  at
+}
+## #2292 — whether the bare name `[cs, cl)`, written in module `[ms, ms+ml)`, is bound to something other
+## than the function `ri`, which a module on the chain binds it to: a nearer module gives it to a type, a
+## brand, a value or another alias. `false` also when nothing on the chain binds it to `ri`. A listed
+## projection of a type or a value is not seen (`callee_name_shadowed` reads names, and it has none).
+pub callee_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
+  if ri < 0 { return false }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
+  at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
+  at >= 0 and callee_name_shadowed(decls, src, cs, cl, ms, ml, at)
+}
+## Whether a module on the chain nearer than rank `at` binds `[cs, cl)` to anything but a function. That
+## binding shadows a function bound at rank `at` (Declarations §6.1).
+callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, cs, cl)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if dnh_skip(cnt, i, th) == false {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if d.kind != lower_layout::DECL_KIND_FN and d.kind != lower_layout::DECL_KIND_SYSCALL and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl)
+         and mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) > at { return true }
+    }
+  }
+  false
 }
 ## The module a one-segment alias `m := M` declared in module `[cs, cl)` gives the name `[ns, nl)`: the
 ## span of `M` when it is a bare name, else 0/0. The parser records such an alias as an ordinary kind-0
@@ -1238,39 +1280,8 @@ qual_head_pick := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize
 ## gives the name `[ns, nl)`, or 0/0 when the list does not contain it. The scan mirrors
 ## `vis_check_projection`'s, which reads the same span for the §3 check.
 projection_head_for := fn(src : ptr(u8), rs : usize, rl : usize, ns : usize, nl : usize) -> CSpan {
-  z := CSpan(s = 0, n = 0)
-  if rl < 4 { return z }
-  if str_at((src + rs), 1) != "(" { return z }
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return z }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return z }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return z }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return z }
-  mut q := rs + 1
-  mut hit := false
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and lower_layout::ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      if lower_ctx::streq(src, q, r - q, ns, nl) { hit = true }
-      q = r
-    }
-  }
-  if hit == false { return z }
-  CSpan(s = hs, n = hl)
+  h := ast::proj_head_of(src, rs, rl, ns, nl)
+  CSpan(s = h.s, n = h.n)
 }
 
 ## Is a BARE call to `[cs, cl)` from module `[ms, ml)` AMBIGUOUS — two or more same-named function
@@ -2461,39 +2472,21 @@ vis_check_reexport := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : u
 ## the same source-metadata recovery `decl_is_pub` and `local_is_mut` do. `cs/cl` is the projecting
 ## module; `is_pub` says whether the projection itself is a re-export (§4.3).
 vis_check_projection := fn(decls : ptr(rt::Vec), src : ptr(u8), rs : usize, rl : usize, cs : usize, cl : usize, is_pub : bool) {
-  if rl < 4 { return }
-  if str_at((src + rs), 1) != "(" { return }
-  ## locate the `)` that closes the name list, then the RHS path after `:=`
-  mut e := rs + 1
-  ende := rs + rl
-  while e < ende and str_at((src + e), 1) != ")" { e = e + 1 }
-  if e >= ende { return }
-  mut p := e + 1
-  while p < ende and str_at((src + p), 1) != "=" { p = p + 1 }
-  if p >= ende { return }
-  p = p + 1
-  while p < ende and (str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n"
-                      or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r") { p = p + 1 }
-  if p >= ende { return }
-  hs := p
-  hl := ende - p
-  if hl == 0 { return }
-  ## walk the comma-separated name list between `(` and `)`
-  mut q := rs + 1
-  while q < e {
-    while q < e and (str_at((src + q), 1) == " " or str_at((src + q), 1) == ","
-                     or str_at((src + q), 1) == "\n" or str_at((src + q), 1) == "\t"
-                     or str_at((src + q), 1) == "\r") { q = q + 1 }
-    mut r := q
-    while r < e and lower_layout::ll_ident_byte(src, r) { r = r + 1 }
-    if r == q { q = q + 1 }
-    else {
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 1, 4, "function")
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 2, 3, "type")
-      vis_check_pair(decls, src, hs, hl, q, r - q, cs, cl, 0, 0, "declaration")
-      if is_pub { vis_check_reexport(decls, src, hs, hl, q, r - q) }
-      q = r
+  pl : Option(ast::ProjList) = ast::proj_list(src, rs, rl)
+  match pl {
+    Some(l) => {
+      hs := l.hs
+      hl := l.he - l.hs
+      mut m := ast::proj_name_next(src, l.le, l.ls)
+      while m.n != 0 {
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 1, 4, "function")
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 2, 3, "type")
+        vis_check_pair(decls, src, hs, hl, m.s, m.n, cs, cl, 0, 0, "declaration")
+        if is_pub { vis_check_reexport(decls, src, hs, hl, m.s, m.n) }
+        m = ast::proj_name_next(src, l.le, m.s + m.n)
+      }
     }
+    None => {}
   }
 }
 
@@ -2554,13 +2547,15 @@ vis_check_program := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
 }
 
 module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ptr(Expr) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, s, n)
   ## #1567 — a QUALIFIED reference (`m::X`, Modules §2) is never answered from, nor stored in, the cache:
   ## its key is the name text and the active module, which a bare `X` in the same module shares, so the
   ## two read each other's declaration (`X : u64 = m::X + 1` chased its own initializer until the stack
   ## overflowed).
   gqual := gref_split(src, s, n).qual
-  if not gqual and _mcv_n[h] == n and _mcv_src[h] == src and _mcv_ctx[h] == GLOBAL_REF_MOD_SET
+  if not gqual and _mcv_n[h] == n and _mcv_src[h] == srcw and _mcv_ctx[h] == GLOBAL_REF_MOD_SET
      and _mcv_ml[h] == GLOBAL_REF_MOD_L
      and lower_ctx::streq(src, _mcv_ms[h], _mcv_ml[h], GLOBAL_REF_MOD_S, GLOBAL_REF_MOD_L)
      and lower_ctx::streq(src, _mcv_s[h], _mcv_n[h], s, n) { return unchecked bitcast(ptr(Expr), _mcv_r[h]) }
@@ -2585,7 +2580,7 @@ module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     j += 1
   }
   if n != 0 and not gqual {
-    _mcv_s[h] = s; _mcv_n[h] = n; _mcv_src[h] = src; _mcv_r[h] = res
+    _mcv_s[h] = s; _mcv_n[h] = n; _mcv_src[h] = srcw; _mcv_r[h] = res
     _mcv_ms[h] = GLOBAL_REF_MOD_S; _mcv_ml[h] = GLOBAL_REF_MOD_L; _mcv_ctx[h] = GLOBAL_REF_MOD_SET
   }
   unchecked bitcast(ptr(Expr), res)
@@ -2595,9 +2590,11 @@ module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## stays ISOLATED in this frame — the caller then reads `struct_lit_info` in its own frame, matching the
 ## proven `const_struct_field` shape and avoiding the deep-stack fragility of returning a span directly).
 mut_global_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ptr(Expr) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, s, n)
   gqual := gref_split(src, s, n).qual   ## #1567: a qualified reference bypasses the cache, as in `module_const_value`
-  if not gqual and _mgv_n[h] == n and _mgv_src[h] == src and _mgv_ctx[h] == GLOBAL_REF_MOD_SET
+  if not gqual and _mgv_n[h] == n and _mgv_src[h] == srcw and _mgv_ctx[h] == GLOBAL_REF_MOD_SET
      and _mgv_ml[h] == GLOBAL_REF_MOD_L
      and lower_ctx::streq(src, _mgv_ms[h], _mgv_ml[h], GLOBAL_REF_MOD_S, GLOBAL_REF_MOD_L)
      and lower_ctx::streq(src, _mgv_s[h], _mgv_n[h], s, n) { return unchecked bitcast(ptr(Expr), _mgv_r[h]) }
@@ -2620,7 +2617,7 @@ mut_global_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     j += 1
   }
   if n != 0 and not gqual {
-    _mgv_s[h] = s; _mgv_n[h] = n; _mgv_src[h] = src; _mgv_r[h] = res
+    _mgv_s[h] = s; _mgv_n[h] = n; _mgv_src[h] = srcw; _mgv_r[h] = res
     _mgv_ms[h] = GLOBAL_REF_MOD_S; _mgv_ml[h] = GLOBAL_REF_MOD_L; _mgv_ctx[h] = GLOBAL_REF_MOD_SET
   }
   unchecked bitcast(ptr(Expr), res)
@@ -3818,7 +3815,7 @@ require_agg_type := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), s
   mut differs := false
   ## A struct under an enum's name (or the reverse) is always the collision: one resolves members by
   ## FIELD offset and the other by VARIANT discriminant, so no member agreement can make them one type.
-  if ent.ek != ek { differs = true }
+  if usize(ent.ek) != ek { differs = true }
   od := agg_decl_of_span(decls, src, ent.ek, ent.sns, ent.snl)
   nd := agg_decl_of_span(decls, src, ek, ts, tl)
   if agg_members_agree(decls, src, od, nd) == false { differs = true }
@@ -11704,6 +11701,7 @@ emit_xmmreg := fn(in out sb : strbuf::StrBuf, i : usize) {
 ## (the established convention), words 3-6 ride the caller-saved %r8/%r9/%r10/%r11 — safe because
 ## the deliver (at the callee's return) and the receive (right after the `call`) are adjacent with
 ## no intervening clobber. Emitted directly (not a `str` return — see `emit_argreg`).
+RETREG_COUNT : usize = 7   ## how many registers `emit_retreg` names
 emit_retreg := fn(in out sb : strbuf::StrBuf, k : usize) {
   match k {
     0 => { push_str(sb, "%rax") }
@@ -13000,7 +12998,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     if gv_i < nargs {
       gv_e := arg_expr_at(args_head, gv_i, a)
       mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-      if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+      if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
       if gv_ty.n != 0 {
         gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
         gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
@@ -15218,7 +15216,7 @@ deref_view_span_cx := fn(v : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
 ## declared payload decides once the variant resolves; an unresolved one keeps the binding-count answer.
 folded_arm_is_null := fn(am : Arm, decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, a : rt::Arena) -> bool {
   if bind_count(am.binds_head) == 0 { return true }
-  if variant_index(decls, src, es, en, am.vs, am.vl, a) < 0 { return false }
+  if variant_known(decls, src, es, en, am.vs, am.vl, a) == false { return false }
   variant_payload_type(decls, src, es, en, am.vs, am.vl, a).n == 0
 }
 
@@ -18428,7 +18426,10 @@ self_param_base := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, a : rt::Are
       Some(pq) => {
         pm := deref(param_p(pq))
         if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
-        else { return base_type_name(src, pm.ts, pm.tl) }
+        else {
+          b := base_type_name(src, pm.ts, pm.tl)
+          return CSpan(s = b.s, n = b.n)
+        }
       }
       None => { break }
     }
@@ -18483,7 +18484,8 @@ implicit_targ_from_recv := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, rec
             }
             if pos >= 0 {
               rbn := base_type_name(src, recv_ts, recv_tl)
-              return typearg_at(src, rbn.s, rbn.n, usize(pos))
+              rta := typearg_at(src, rbn.s, rbn.n, usize(pos))
+              return CSpan(s = rta.s, n = rta.n)
             }
           }
           p = pm.next
@@ -18577,19 +18579,21 @@ generic_value_arg_idx := fn(args_head : Option(ptr(mut Arg)), decls : ptr(rt::Ve
   leading_type_arg_count(args_head, decls, src, a)
 }
 
-## A struct LITERAL's static type span — its constructor NAME `S` (the `(` sits past `cl`), the same
-## fact `expr_type_span`'s `StructLit` arm reads on the emit side. 0/0 for every other expression.
+## The type a constructor expression names: `S` of a struct literal `S(…)` (the `(` sits past `cl`), `E` of
+## an enum literal `E.V(…)` (#2134: an untyped `E.One(7)` left a generic overload set to its last member).
+## 0/0 for every other expression.
 ## Split out so the mono PRE-PASS and the EMIT pass type a generic call's first value argument
 ## through the SAME ladder (#472): the receiver pair `recv_full_pre`/`recv_full_emit` plus this. A
 ## shape one pass can type and the other cannot is not a harmless miss — it makes the recorded
 ## instance and the emitted call name different symbols, which was measured while building this fix
 ## as `undefined reference to repA__pick__u64__type_A` (the emit side read a struct literal that the
 ## pre-pass's Var-only resolver declined).
-struct_lit_type_span := fn(e : ptr(Expr)) -> CSpan {
+ctor_type_span := fn(e : ptr(Expr)) -> CSpan {
   match deref(e) {
     Expr::StructLit(cs, cl, nf, fhead) => { return CSpan(s = cs, n = cl) }
+    Expr::EnumLit(es, el, vs, vl, np, phead) => { return CSpan(s = es, n = el) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CSpan(s = 0, n = 0) }
   }
@@ -18614,7 +18618,8 @@ generic_sig_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs 
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
   if generic_overload_set_count(decls, src, gd.name_start, gd.name_len, gd.mod_start, gd.mod_len) < 2 { return gi }
   csb := self_param_base(decls, src, gi, a)
-  if lower_ctx::streq(src, csb.s, csb.n, vbs, vbl) { return gi }
+  vb := CSpan(s = vbs, n = vbl)
+  if overload_type_eq(src, csb, vb) { return gi }
   cnt := rt::vec_len(deref(decls))
   mut best := gi
   for i in 0..cnt {
@@ -18623,7 +18628,7 @@ generic_sig_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs 
        and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len)
        and lower_ctx::streq(src, d.mod_start, d.mod_len, gd.mod_start, gd.mod_len) {
       psb := self_param_base(decls, src, i64(i), a)
-      if psb.n != 0 and lower_ctx::streq(src, psb.s, psb.n, vbs, vbl) {
+      if psb.n != 0 and overload_type_eq(src, psb, vb) {
         ntpc := tparam_count(decls, i64(i), src, a)
         if d.arity == nargs or (ltac == 0 and d.arity >= ntpc and d.arity - ntpc == nargs) { best = i64(i) }
       }
@@ -19430,7 +19435,7 @@ index_signedness_type_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
         si := slot_of(cx.slots, cx.src, bv.s, bv.n)
         if si >= 0 {
           ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
-          if ent.ek == 5 { lt = local_type_span(cx.src, ent.ns, ent.nl) }
+          if ent.ek == 5 { lts := local_type_span(cx.src, ent.ns, ent.nl); lt = CSpan(s = lts.s, n = lts.n) }
         }
       } else {
         ## A declared array FIELD has no SlotEntry of its own: recover the field's
@@ -20174,6 +20179,20 @@ norm_type_eq := fn(src : ptr(u8), s0 : usize, n0 : usize, s1 : usize, n1 : usize
   norm_type_str(src, s0, n0) == norm_type_str(src, s1, n1)
 }
 
+## Do two type heads name one type? By their text, else through the aliases of each (Declarations §1.3:
+## `F := E` makes `F` the type `E`), so `F.One(7)` selects the member declared with `e : E` (#2134).
+overload_type_eq := fn(src : ptr(u8), x : CSpan, y : CSpan) -> bool {
+  if norm_type_eq(src, x.s, x.n, y.s, y.n) { return true }
+  ux := mono_targ_unalias(src, x.s, x.n)
+  uy := mono_targ_unalias(src, y.s, y.n)
+  bx := base_type_name(src, ux.s, ux.n)
+  by := base_type_name(src, uy.s, uy.n)
+  if norm_type_eq(src, bx.s, bx.n, by.s, by.n) { return true }
+  ## `m::E` and `E` are one type when they name one declaration
+  dx := mono_targ_decl(src, bx.s, bx.n)
+  dx >= 0 and dx == mono_targ_decl(src, by.s, by.n)
+}
+
 ## Emit a decl's FULL per-signature suffix `__<t0>_<t1>_…` (each parameter's normalized base type).
 ## Both the definition and the resolved CALL emit this for the SAME decl, so overloads differing in
 ## ANY parameter position get distinct, matching labels (§1 item 3). `a` is the arena holding the
@@ -20213,7 +20232,8 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
 }
 
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
-## (`expr_type_span`) must equal the corresponding parameter's normalized base type; an argument
+## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
+## normalized base type; an argument
 ## whose type is not inferable (a bare literal) matches any parameter (a wildcard). Parameters live
 ## in `deref(cx.mar)`; the Arg nodes live in the emit arena `a`.
 overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> bool {
@@ -20227,10 +20247,11 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
           Some(gq) => {
             pm := deref(param_p(pq))
             an := deref(arg_p(gq))
-            at := expr_type_span(an.e, cx)
+            mut at := expr_type_span(an.e, cx)
+            if at.n == 0 { at = ctor_type_span(an.e) }
             if at.n != 0 {
               pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not norm_type_eq(cx.src, at.s, at.n, pb.s, pb.n) { return false }
+              if not overload_type_eq(cx.src, at, pb) { return false }
             } else if arg_is_num_literal(an.e) {
               ## a bare integer/bool literal defaults to an integer type — it can only match an integer
               ## scalar parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the
@@ -22921,7 +22942,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         if gv_i < nargs {
           gv_e := arg_expr_at(args_head, gv_i, a)
           mut gv_ty := recv_full_emit(gv_e, cx.decls, cx.src, a)
-          if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+          if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
           if gv_ty.n != 0 {
             gv_bt := base_type_name(cx.src, gv_ty.s, gv_ty.n)
             gi = generic_sig_redirect(cx.decls, cx.src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
@@ -30554,21 +30575,6 @@ pub PCtx := struct {
 ## type span `T` (a word-sized element → stride 1, eek 0; a struct/enum element → its stride).
 ## A scalar/pointer/enum param binds an ordinary one-word scalar slot (`bind_slot`). The pointer
 ## itself is one word spilled from the argument register like any scalar (no new ABI work).
-## The BASE type-name span of a type annotation — strips a generic type-argument application
-## `Name(args)` → `Name` (returns the head ident up to the first `(`). A generic-struct/enum param
-## `q : Box(T)` (or its instance-substituted `Box(u64)`) must resolve its DECL + fields by the bare
-## `Box` (`struct_decl_of`/`field_word_offset` streq the WHOLE span, so `Box(T)` matched no decl →
-## the field offset came back -1 → a malformed `--8(%rax)`). A paren-free name (`Quad`, `str`, `ptr`)
-## is returned unchanged, so non-generic params are byte-identical.
-base_type_name := fn(src : ptr(u8), ts : usize, tl : usize) -> CSpan {
-  mut i : usize = 0
-  while i < tl {
-    if str_at((src + ts + i), 1) == "(" { return CSpan(s = ts, n = i) }
-    i += 1
-  }
-  CSpan(s = ts, n = tl)
-}
-
 ## Bind parameter `pm` and mark every slot entry it created as a parameter (`SlotEntry.is_param`,
 ## #1182): the one place a parameter's slot is made is the one place that knows it is a parameter.
 bind_param := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), gps : usize, gpl : usize, its : usize, itl : usize, gps2 : usize, gpl2 : usize, its2 : usize, itl2 : usize, gps3 : usize, gpl3 : usize, its3 : usize, itl3 : usize) {
@@ -32494,7 +32500,10 @@ param_type_of := fn(ns : usize, nl : usize, penv : Option(ptr(mut Param)), src :
     match pc {
       Some(pcq) => {
         pm := deref(param_p(pcq))
-        if lower_ctx::streq(src, pm.ns, pm.nl, ns, nl) { return base_type_name(src, pm.ts, pm.tl) }
+        if lower_ctx::streq(src, pm.ns, pm.nl, ns, nl) {
+          b := base_type_name(src, pm.ts, pm.tl)
+          return CSpan(s = b.s, n = b.n)
+        }
         pc = pm.next
       }
       None => { break }
@@ -32992,12 +33001,18 @@ stmt_may_early_exit := fn(h : ptr(mut Stmt), src : ptr(u8), a : rt::Arena) -> bo
 ## ledger — it decrements `cx.defer_n` as it emits and ends with `cx.defer_n == boundary` — so a
 ## block-defer's own statements (emitted via `emit_stmts`) see a consistent ledger. A call to the chain
 ## emits NOTHING when the block owed nothing (`cx.defer_n <= boundary`). The cleanup actions are calls
-## that clobber the return registers, so the delivered result (%rax, and %rdx for a 2-register aggregate/
-## str return; the float return's bits also live in %rax here) is saved across them (2 pushes keep 16-byte
-## stack alignment).
+## that clobber the return registers, and a `defer` MUST NOT change the computed result (Memory §5.8), so
+## EVERY register a result can travel in (`emit_retreg` 0..6; a float's bits and a hidden result pointer
+## are in %rax here) is saved across them. %rsp is then aligned to 16 and its old value kept on top: a
+## `break x` has pushed its value and a `?` may leave operands behind, so the residue is not known here.
 emit_defer_chain := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize, boundary : usize) {
   if cx.defer_n <= boundary { return }
-  push_str(sb, "  pushq %rax\n  pushq %rdx\n")
+  for k in 0..RETREG_COUNT {
+    push_str(sb, "  pushq ")
+    emit_retreg(sb, k)
+    push_str(sb, "\n")
+  }
+  push_str(sb, "  movq %rsp, %rax\n  andq $-16, %rsp\n  pushq %rax\n  pushq %rax\n")
   while cx.defer_n > boundary {
     cx.defer_n = cx.defer_n - 1
     j := cx.defer_n
@@ -33017,7 +33032,12 @@ emit_defer_chain := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena
       push_str(sb, "  popq %rax\n")       ## discard it (a defer's result is ignored, Memory §5.8)
     }
   }
-  push_str(sb, "  popq %rdx\n  popq %rax\n")
+  push_str(sb, "  popq %rax\n  movq %rax, %rsp\n")
+  for k in 0..RETREG_COUNT {
+    push_str(sb, "  popq ")
+    emit_retreg(sb, RETREG_COUNT - 1 - k)
+    push_str(sb, "\n")
+  }
   if cx.ret_float { push_str(sb, "  movq %rax, %xmm0\n") }
 }
 
@@ -33063,8 +33083,10 @@ mut _mn_ml : [usize; 512] = [0; 512]
 mut _mark_ms : usize = 0
 mut _mark_ml : usize = 0
 mark_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, ns, nl)
-  if _mn_n[h] == nl and _mn_src[h] == src and _mn_ms[h] == _mark_ms and _mn_ml[h] == _mark_ml and lower_ctx::streq(src, _mn_s[h], _mn_n[h], ns, nl) { return }
+  if _mn_n[h] == nl and _mn_src[h] == srcw and _mn_ms[h] == _mark_ms and _mn_ml[h] == _mark_ml and lower_ctx::streq(src, _mn_s[h], _mn_n[h], ns, nl) { return }
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, ns, nl)
   ## When the caller module contains a same-named declaration, that is the resolved bare call. Check
@@ -33105,7 +33127,7 @@ mark_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl 
     }
     k += 1
   }
-  if nl != 0 { _mn_s[h] = ns; _mn_n[h] = nl; _mn_src[h] = src; _mn_ms[h] = _mark_ms; _mn_ml[h] = _mark_ml }
+  if nl != 0 { _mn_s[h] = ns; _mn_n[h] = nl; _mn_src[h] = srcw; _mn_ms[h] = _mark_ms; _mn_ml[h] = _mark_ml }
 }
 ## Mark a qualified callee against its defining module and tail name. The ordinary `mark_name` path
 ## intentionally over-approximates bare calls, but applying it to `std::os::sys_mmap` also marks a
@@ -34022,34 +34044,31 @@ pub peephole_and_respan := fn(inb : ptr(strbuf::StrBuf), spanbase : usize, a : r
 }
 
 ## §8 `@repr(T)` representability CHECK (spec Types §8): every enum carrying `@repr(T)` must have T an
-## INTEGER type (`uN`/`iN`/`usize`/`bitsN`) able to represent every discriminant value (0..count-1);
+## INTEGER type (`uN`/`iN`/`usize`/`bitsN`) able to represent every discriminant value, pinned or counted;
 ## otherwise "a compile diagnostic" — fail-loud here at build time (the spec-mandated rejection). No
 ## `@repr` in the self-host corpus, so this never fires for the fixpoint build (neutral). Call before
-## `emit_program`. A non-integer T, or a narrow T too small for the variant count, aborts the build.
+## `emit_program`. A non-integer T, or a T too narrow for a discriminant, aborts the build, and so does
+## a variant numbered past 2^64-1 in any enum.
 pub validate_repr := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
-    if d.kind == 3 {
+    ## Comptime §9.2: the body of a declaration whose `when` is false is not checked.
+    excluded := ir::expr_present(d.when_cond) and decl_guard_fold(d.when_cond, src) == 0
+    if d.kind == 3 and not excluded {
       ## spec Types §6.2 — "Two variants resolving to the same value are ill-formed." A duplicate
       ## effective discriminant (a `= N` pin colliding with another pin or an auto-incremented value) is
       ## a compile diagnostic: fail LOUD here at build time rather than emit an ambiguous tag. An
       ## un-pinned enum resolves to `0,1,2,…` (all distinct) → no rejection → fixpoint-neutral.
-      if enum_dup_disc(src, d.fields_head) >= 0 {
+      if enum_dup_disc(src, d.fields_head) {
         panic("selfhost: two enum variants resolve to the same discriminant value (spec Types §6.2 — ill-formed)")
       }
       rsp := enum_repr_ty(decls, src, d.name_start, d.name_len)
-      if rsp.n != 0 {
-        if repr_ty_is_integer(src, rsp.s, rsp.n) == false {
-          panic("selfhost: @repr(T) tag type must be an integer type (uN / iN / usize / bitsN)")
-        }
-        mut f := d.fields_head
-        mut vc : usize = 0
-        loop { match f { Some(fq) => { fd := deref(fld_p(fq)); vc = vc + 1; f = fd.next }; None => { break } } }
-        cap := repr_ty_capacity(src, rsp.s, rsp.n)
-        if cap != 0 and vc > cap {
-          panic("selfhost: @repr(T) tag type is too narrow to represent the enum's discriminant count")
-        }
+      if rsp.n != 0 and repr_ty_is_integer(src, rsp.s, rsp.n) == false {
+        panic("selfhost: @repr(T) tag type must be an integer type (uN / iN / usize / bitsN)")
+      }
+      if enum_disc_exceeds(src, d.fields_head, repr_ty_max(src, rsp.s, rsp.n)) {
+        panic("selfhost: an enum discriminant is larger than its tag type represents (spec Types §8)")
       }
     }
   }
@@ -34532,7 +34551,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## float offsets ≤ the token count ≤ that cap, so `rt::vec_push` never overflows. For `src/`+`lib/`
   ## every float offset is unique → nothing is deduped → the GAS is byte-identical (fixpoint-neutral).
   scap := deref(decls).cap + 16
-  mut seen := rt::Vec(data = rt::bump(deref(mar), scap * 8), len = 0, cap = scap)
+  mut seen := rt::vec_cap(deref(mar), scap)
   ## TOOL-6 slice 1b-ii (per-module BLOCK reorg): the `.rodata` STRING-literal emission is MOVED down into
   ## the merged per-module loop (each module's `.rodata` strings now sit immediately before that same
   ## module's `.text` fn defs, forming ONE contiguous rodata+text block per module — the exact physical

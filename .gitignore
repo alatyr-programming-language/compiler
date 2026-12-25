@@ -8,6 +8,8 @@ test/**/target/
 a.out
 b.out
 /.direnv/
+# Python's bytecode cache, per interpreter version
+__pycache__/
 
 # qemu core dumps from the aarch64 sweep (brk fail-loud → SIGTRAP)
 *.core

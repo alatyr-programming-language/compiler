@@ -38,3 +38,31 @@ attribution_trailer_check() { # object message
   printf '%s\n' "$hit" | sed 's/^/            /'
   return 1
 }
+
+## IDENTITY (#1333). The trailer rule covers the message; this covers the commit object. A session once
+## wrote another user.name and user.email into the shared .git/config, and every commit made after it
+## carried that identity into four open PRs, one of them already in a batch gate. The accepted addresses
+## are held as sha256 of the lower-cased address, so this public file spells none of them.
+##   OWNER_EMAIL_SHA256           author and committer of every commit here
+##   WEB_COMMITTER_EMAIL_SHA256   GitHub's own committer address, on a commit made with its web buttons;
+##                                its author must still be the owner
+OWNER_EMAIL_SHA256=57deab41e5a1f9d803dc477bebc0b555945afb72b8850cee7b011162d7ab5543
+WEB_COMMITTER_EMAIL_SHA256=3c205d8fc749f72977b9331e3179773c315bb1f4860c366de2abe9ec9337730b
+email_sha256() { # address -> the sha256 of its lower-cased form
+  printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z' |
+    { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -d' ' -f1
+}
+## Returns 0 to allow, 1 to refuse. Reads only its arguments. The refusal is posted in public by the
+## queue, so it names the commit and the field, never the address.
+commit_identity_check() { # object author-email committer-email
+  local bad="" c
+  [ "$(email_sha256 "$2")" = "$OWNER_EMAIL_SHA256" ] || bad="author"
+  c="$(email_sha256 "$3")"
+  [ "$c" = "$OWNER_EMAIL_SHA256" ] || [ "$c" = "$WEB_COMMITTER_EMAIL_SHA256" ] || bad="${bad:+$bad and }committer"
+  [ -z "$bad" ] && return 0
+  printf "  REFUSE: %s has a foreign %s address: every commit here is authored and committed under the\n" "$1" "$bad"
+  printf "          owner's identity (#1333). Read it with git show -s --format=fuller, fix user.name and\n"
+  printf "          user.email (git config --show-origin user.email), and re-make the commit with\n"
+  printf "          git commit --amend --reset-author, or git rebase --exec with it for several.\n"
+  return 1
+}

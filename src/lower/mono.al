@@ -534,7 +534,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if gv_i < nargs {
           gv_e := arg_expr_at(args_head, gv_i, a)
           mut gv_ty := recv_full_pre(gv_e, decls, src, penv, a)
-          if gv_ty.n == 0 { gv_ty = struct_lit_type_span(gv_e) }
+          if gv_ty.n == 0 { gv_ty = ctor_type_span(gv_e) }
           if gv_ty.n != 0 {
             gv_bt := base_type_name(src, gv_ty.s, gv_ty.n)
             gi = generic_sig_redirect(decls, src, gi, nargs, gv_i, gv_bt.s, gv_bt.n, a)
@@ -561,7 +561,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if ntpc >= 3 { ta3 = type_arg_full_at(args_head, tparam_idx3(decls, gi, src, a), decls, src, a) ; if is_fn_name(decls, src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) } }
         ## IMPLICIT type-arg (`hash(key)` — T omitted): the call passes only value args. Infer T from
         ## the value arg's declared type in the enclosing params; the worklist substitutes K→concrete.
-        gdc := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
+        gdc : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
         if ntpc == 1 and gdc.arity != 0 and nargs == gdc.arity - ntpc {
           it := infer_implicit_pre(gi, args_head, penv, decls, src, a)
           if it.n != 0 { ta = it }

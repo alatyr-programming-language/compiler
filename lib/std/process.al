@@ -166,7 +166,7 @@ pub run := fn(path : str, args : Slice(str), a : ptr(mut Arena)) -> isize {
   ## In the PARENT: wait4(pid, &status, 0, 0), decode the exit code. The status
   ## output word lives in the arena (taking `ptr` of a bare scalar local is
   ## not a place; the arena slot is, via its raw address — the established idiom).
-  rs := allocate(deref(a), usize, 1, 8)
+  rs := allocate(deref(a), usize, size(usize), align(usize))
   mut sidx : usize = 0
   match rs {
     Result::Ok(h) => { sidx = h.idx }

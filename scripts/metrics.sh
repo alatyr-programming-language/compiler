@@ -214,15 +214,15 @@ composition_verdict() {
 ## over the real table, each planted once, #2106/#2105) — and judge them.
 composition_intact() {
   local dev pin fp miss="" f table
-  if table="$(git show origin/main:scripts/known-deviations.tsv 2>/dev/null)"; then
+  if table="$(git show refs/remotes/origin/main:scripts/known-deviations.tsv 2>/dev/null)"; then
     dev="$(printf '%s\n' "$table" | awk -F'\t' '!/^#/ && NF >= 4 { n++ } END { print n+0 }')"
   else
     dev=""
   fi
-  pin="$(git show origin/main:src/spec_revision.al 2>/dev/null | sed -n 's/.*SPEC_REVISION *:= *"\([0-9][0-9.]*\)".*/\1/p' | head -1)"
+  pin="$(git show refs/remotes/origin/main:src/spec_revision.al 2>/dev/null | sed -n 's/.*SPEC_REVISION *:= *"\([0-9][0-9.]*\)".*/\1/p' | head -1)"
   fp="$(bash "$ROOT/scripts/full_parts.sh" --self-test 2>&1 | sed -n 's/^full parts self-test: \([0-9]*\) checks, 0 failed$/\1/p')"
   for f in ir_census.x86legacy.baseline ir_census.targets.baseline ir_census.src.baseline; do
-    git cat-file -e "origin/main:scripts/$f" 2>/dev/null || miss="$miss scripts/$f"
+    git cat-file -e "refs/remotes/origin/main:scripts/$f" 2>/dev/null || miss="$miss scripts/$f"
   done
   composition_verdict "$dev" "$pin" "$fp" "$miss"
 }
@@ -381,10 +381,10 @@ self_test() {
     o="$(
       git() {
         case "$*" in
-          "show origin/main:scripts/known-deviations.tsv") cat "$d/known-deviations.tsv" ;;
-          "show origin/main:scripts/container-matrix.deviations.tsv") cat "$d/container-matrix.deviations.tsv" ;;
-          "show origin/main:src/spec_revision.al") printf '%s\n' 'pub SPEC_REVISION := "1.15.0"' ;;
-          "cat-file -e origin/main:scripts/"*) return 0 ;;
+          "show refs/remotes/origin/main:scripts/known-deviations.tsv") cat "$d/known-deviations.tsv" ;;
+          "show refs/remotes/origin/main:scripts/container-matrix.deviations.tsv") cat "$d/container-matrix.deviations.tsv" ;;
+          "show refs/remotes/origin/main:src/spec_revision.al") printf '%s\n' 'pub SPEC_REVISION := "1.15.0"' ;;
+          "cat-file -e refs/remotes/origin/main:scripts/"*) return 0 ;;
           *) return 1 ;;
         esac
       }
@@ -424,7 +424,7 @@ trap 'rm -rf "$W"' EXIT
 if [ "$FETCH" = 1 ]; then
   git fetch -q origin main || { echo "metrics.sh: git fetch origin main failed (use --no-fetch to report on the local ref)" >&2; exit 2; }
 fi
-MAIN="$(git rev-parse --short origin/main)" || exit 2
+MAIN="$(git rev-parse --short refs/remotes/origin/main)" || exit 2
 
 ## ---- issues ---------------------------------------------------------------------------------------
 ISSUE_LIMIT=10000
@@ -446,7 +446,7 @@ week_from="$(jq -rn --argjson days "$DAYS" 'now - $days * 86400 | strftime("%Y-%
 today="$(jq -rn 'now | strftime("%Y-%m-%d %H:%M UTC")')"
 
 ## ---- landings and lead time ---------------------------------------------------------------------
-git log --first-parent --since="$DAYS days ago" --format='%H %P' origin/main > "$W/fp" || exit 2
+git log --first-parent --since="$DAYS days ago" --format='%H %P' refs/remotes/origin/main > "$W/fp" || exit 2
 land_n="$(wc -l < "$W/fp" | tr -d ' ')"
 merge_n="$(awk 'NF > 2' "$W/fp" | wc -l | tr -d ' ')"
 since_day="$(jq -rn --argjson days "$DAYS" '(now - $days * 86400) | strftime("%Y-%m-%d")')"
@@ -501,7 +501,7 @@ gate_line="$(gh run list -R "$REPO" --workflow gate.yml -L 60 \
 ## ---- landing tails (#2070 criterion 3) -------------------------------------------------------------
 ## "baselines follow" commits: first-parent commits of the window that land.sh/queue.sh publish beside a
 ## gated object (`chore(gates): baselines follow the landing of #N`, and its older spellings).
-git log --first-parent --since="$DAYS days ago" --format='%s' origin/main > "$W/fp_subj" || exit 2
+git log --first-parent --since="$DAYS days ago" --format='%s' refs/remotes/origin/main > "$W/fp_subj" || exit 2
 follow_n="$(follow_count < "$W/fp_subj")"
 ## Open items labelled reseed-owed, and how long each has carried the label (from its timeline, the last
 ## time the label was added): the criterion is none older than one day.
@@ -589,17 +589,17 @@ fi
 ## not committed, and this script must not build anything to get it; so the row states what IS committed
 ## on main and names where the verdict is printed.
 cm_file="scripts/container-matrix.deviations.tsv"
-if git cat-file -e "origin/main:$cm_file" 2>/dev/null; then
-  cm_rows="$(git show "origin/main:$cm_file" | grep -vc '^#')"
-  cm_wrong="$(git show "origin/main:$cm_file" | grep -v '^#' | awk -F'\t' '$1 == "x86_64" && $3 ~ /^WRONG/' | wc -l | tr -d ' ')"
-  cm_refused="$(git show "origin/main:$cm_file" | grep -v '^#' | awk -F'\t' '$3 == "REFUSED"' | wc -l | tr -d ' ')"
-  cm_issues="$(git show "origin/main:$cm_file" | grep -v '^#' | awk -F'\t' '{print $4}' | sort | uniq -c | sort -rn | awk '{printf "%s(%s) ", $2, $1}')"
+if git cat-file -e "refs/remotes/origin/main:$cm_file" 2>/dev/null; then
+  cm_rows="$(git show "refs/remotes/origin/main:$cm_file" | grep -vc '^#')"
+  cm_wrong="$(git show "refs/remotes/origin/main:$cm_file" | grep -v '^#' | awk -F'\t' '$1 == "x86_64" && $3 ~ /^WRONG/' | wc -l | tr -d ' ')"
+  cm_refused="$(git show "refs/remotes/origin/main:$cm_file" | grep -v '^#' | awk -F'\t' '$3 == "REFUSED"' | wc -l | tr -d ' ')"
+  cm_issues="$(git show "refs/remotes/origin/main:$cm_file" | grep -v '^#' | awk -F'\t' '{print $4}' | sort | uniq -c | sort -rn | awk '{printf "%s(%s) ", $2, $1}')"
   cm_line="$cm_wrong x86_64 WRONG held by $cm_rows committed deviation rows ($cm_refused REFUSED, over ${cm_issues% }); the per-cell verdict is printed by the full gate as \`container matrix: cells=… WRONG=…\` and is not committed"
 else
   cm_line="n/a — $cm_file is not on main (#1124)"
 fi
-pl_pkgs="$(git ls-tree --name-only origin/main pilots/ 2>/dev/null | tr '\n' ' ')"
-pl_n="$(git ls-tree --name-only origin/main pilots/ 2>/dev/null | grep -c '/')"
+pl_pkgs="$(git ls-tree --name-only refs/remotes/origin/main pilots/ 2>/dev/null | tr '\n' ' ')"
+pl_n="$(git ls-tree --name-only refs/remotes/origin/main pilots/ 2>/dev/null | grep -c '/')"
 if [ "$pl_n" -gt 0 ]; then
   pl_line="$pl_n packages on main (${pl_pkgs% }); the verdict is printed by the full gate as \`pilots: libraries=… failed=…\` and is not committed"
 else
@@ -609,7 +609,7 @@ fi
 ## ---- seed promotion cadence (#1129) ------------------------------------------------------------------
 ## scripts/promote.sh owns the decision; this report is what asks it every week. The owed count comes from
 ## the issue list above and the last promotion from origin/main, so the answer is about main, not this tree.
-seed_last="$(git log -1 --format=%cs origin/main -- seed/alatyr)"
+seed_last="$(git log -1 --format=%cs refs/remotes/origin/main -- seed/alatyr)"
 # `lab` counts ISSUES. A reseed can also be owed by a PR — one whose fix changes code the compiler
 # itself contains, so the frozen seed no longer reproduces it — and #1290 carries `reseed-owed` exactly
 # that way. Counting issues only, the cadence answered "not due" while a landing-ready PR owed it.

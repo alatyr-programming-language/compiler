@@ -489,6 +489,15 @@ fmt_wrap_needed := fn(in out sb : rt::StrBuf, mark : usize) -> bool {
   return fmt_wrap_needed_res(sb, mark, 0)
 }
 
+## The `name = ` an argument was written with: a component of a manifest's `Machine` constructor
+## (Manifest appendix §3.1). Nothing for a positional argument.
+fmt_emit_arg_name := fn(g : ptr(mut Arg), in out sb : rt::StrBuf, src : ptr(u8)) {
+  nm := ast::arg_name_of(g)
+  if nm.n == 0 { return }
+  push_str(sb, str_at((src + nm.s), nm.n))
+  push_str(sb, " = ")
+}
+
 ## The WRAPPED spelling of a plain `Arg` list: one element per line at `ind + 2` columns, each with a
 ## trailing comma (canonical for a wrapped list, §4.3.3 — a single-line list has none), then `close`
 ## back at `ind`. A separate function on purpose: the self-host lower miscompiles an `Arg` read bound
@@ -505,6 +514,7 @@ fmt_emit_arg_list_multi := fn(head : Option(ptr(mut Arg)), close : str, ind : us
       Some(gq) => {
         ga := deref(arg_p(gq))
         fmt_emit_spaces(sb, ind + 2)
+        fmt_emit_arg_name(gq, sb, src)
         emit_fmt_expr_res(ga.e, sb, src, a, decls, 1)
         push_str(sb, ",\n")
         g = ga.next
@@ -532,6 +542,7 @@ fmt_emit_arg_list := fn(head : Option(ptr(mut Arg)), open : str, close : str, in
       Some(gq) => {
         ga := deref(arg_p(gq))
         if not first { push_str(sb, ", ") }
+        fmt_emit_arg_name(gq, sb, src)
         emit_fmt_expr(ga.e, sb, src, a, decls)
         first = false
         g = ga.next

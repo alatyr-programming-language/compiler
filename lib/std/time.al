@@ -16,7 +16,7 @@ pub Timespec := struct { sec : i64, nsec : i64 }
 ## timespec as "unavailable"); on Linux/x86_64 `clock_gettime` for a supported clock does not fail.
 read_clock := fn(a : ptr(mut Arena), clk : usize) -> Timespec {
   ## a 2-word (16-byte) arena slot for the {sec, nsec} the kernel writes.
-  rs := allocate(deref(a), i64, 2, 8)
+  rs := allocate(deref(a), i64, 2 * size(i64), align(i64))
   mut tidx : usize = 0
   match rs {
     Result::Ok(h) => { tidx = h.idx }
