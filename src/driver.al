@@ -6665,6 +6665,8 @@ pub d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
   n += d_bind_count_stmts(D_QUAL_BODY, vs, vl, src)
   n
 }
+## Does the function being walked have a parameter of the name `[vs, vs+vl)`?
+pub d_ovl_is_param := fn(vs : usize, vl : usize, src : ptr(u8)) -> bool { d_bind_count_params(D_QUAL_PH, vs, vl, src) != 0 }
 d_bind_count_params := fn(head : Option(ptr(mut Param)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
   mut n : usize = 0
   mut p := head
@@ -6725,6 +6727,7 @@ d_bind_count_arms := fn(head : Option(ptr(mut Arm)), value : bool, vs : usize, v
 d_bind_count_expr := fn(e : ptr(Expr), vs : usize, vl : usize, src : ptr(u8)) -> usize {
   mut n : usize = 0
   ## unchecked-ok: the tree holds a null for an absent expression (a bare `break`, a `for` over an iterable).
+  ## null-ok: the same null Expr links ast.al documents; every Expr walker of this file guards them so.
   if unchecked bitcast(usize, e) == 0 { return n }
   match deref(e) {
     Expr::Bin(op, l, r) => { n += d_bind_count_expr(l, vs, vl, src); n += d_bind_count_expr(r, vs, vl, src) }
@@ -6812,6 +6815,7 @@ pub d_ovl_walk_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   vs := d_var_span(e)
   if vs.n == 0 { return d_conv_type(e, src) }
   if d_ovl_bind_count(vs.s, vs.n, src) != 1 { return CSpan(s = 0, n = 0) }
+  ## unchecked-ok: `D_QUAL_NA` holds the node arena's address as a word, as `d_ovl_pick` reads it.
   d_ovl_arg_type(e, unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA), src)
 }
 ## The type a conversion to a built-in scalar names (`u8(x)` → `u8`); 0/0 for any other expression.
@@ -6828,10 +6832,10 @@ d_conv_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   }
   CSpan(s = 0, n = 0)
 }
-## Publish the function whose body is about to be walked, for `d_ovl_arg_type`.
-pub d_ovl_enter := fn(d : Decl) {
-  D_QUAL_PH = d.params_head
-  D_QUAL_BODY = d.body_stmts
+## Publish the parameters and the body of the function about to be walked, for `d_ovl_arg_type`.
+pub d_ovl_enter := fn(ph : Option(ptr(mut Param)), body : Option(ptr(mut Stmt))) {
+  D_QUAL_PH = ph
+  D_QUAL_BODY = body
 }
 
 ## Refine a (module, name)-resolved callee index `di` (1-based) to the overload whose PARAMETER

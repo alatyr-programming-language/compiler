@@ -20262,11 +20262,120 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
   emit_sig_suffix(sb, src, d, a)
 }
 
+## Does the type at `t` name, through its aliases, a built-in type or a declaration? A type parameter, an
+## array, a tuple and an unresolved name do not.
+overload_type_known := fn(src : ptr(u8), t : CSpan) -> bool {
+  if t.n == 0 { return false }
+  u := mono_targ_unalias(src, t.s, t.n)
+  b := base_type_name(src, u.s, u.n)
+  if b.n == 0 { return false }
+  nm := str_at((src + b.s), b.n)
+  if nm == "ptr" or nm == "str" or nm == "bool" or nm == "char" or nm == "f32" or nm == "f64" { return true }
+  lower_layout::scalar_name_is_int_conv(nm) or mono_targ_decl(src, b.s, b.n) >= 0
+}
+
+## Does sema's record of the argument `e` (docs/ir.md §3.8: `ir::sty_spell_get_cur`, `ir::sty_get_cur`) say
+## that `e` has the type `pb` names? The spelling answers when it names a type, else the value class.
+## `CaUnknown` for a number or string literal, for a record without a type, and where the class cannot tell two
+## types apart (a brand and its representation, two aggregates). With `tpar` the type is a type parameter of
+## the calling function, which may share its name with a declaration, so the record says nothing.
+overload_rec_accepts := fn(src : ptr(u8), e : ptr(Expr), pb : CSpan, tpar : bool) -> ConvAccept {
+  match deref(e) {
+    Expr::Num | Expr::FloatLit | Expr::StrLit => { return ConvAccept.CaUnknown }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice
+      | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  if tpar or not overload_type_known(src, pb) { return ConvAccept.CaUnknown }
+  u := mono_targ_unalias(src, pb.s, pb.n)
+  ub := base_type_name(src, u.s, u.n)
+  pt := str_at((src + ub.s), ub.n)
+  sp : ir::TySpell = ir::sty_spell_get_cur(e)
+  if sp.layers == 0 and sp.ed == 0 {
+    f : ir::SpellForm = sp.form
+    match f {
+      SfText => {
+        at := base_type_name(src, sp.s, sp.n)
+        if sp.n != 0 and overload_type_known(src, at) { return convert_acc(overload_type_eq(src, at, pb)) }
+      }
+      SfBytesView => { return convert_acc(pt == "str") }
+      SfI64 | SfU8 => {}
+    }
+  }
+  vt : ir::VTy = ir::sty_get_cur(e)
+  pv : ir::VTy = sema::sema_vty_scalar(src, ub.s, ub.n)
+  c : ir::VCls = vt.cls
+  pc : ir::VCls = pv.cls
+  match c {
+    VcInt => {
+      match pc {
+        VcInt => {
+          if pv.bytes != vt.bytes or not ir::vty_same_sign(pv, vt) { return ConvAccept.CaNo }
+          return ConvAccept.CaUnknown
+        }
+        VcUnknown => { return overload_brand_open(src, ub) }
+        VcAbsent | VcLit | VcBool | VcPtr | VcFloat | VcAgg => { return ConvAccept.CaNo }
+      }
+    }
+    VcBool => {
+      match pc {
+        VcBool => { return ConvAccept.CaYes }
+        VcUnknown => { return overload_brand_open(src, ub) }
+        VcAbsent | VcLit | VcInt | VcPtr | VcFloat | VcAgg => { return ConvAccept.CaNo }
+      }
+    }
+    VcFloat => {
+      match pc {
+        VcFloat => { return convert_acc(pv.bytes == vt.bytes) }
+        VcUnknown => { return overload_brand_open(src, ub) }
+        VcAbsent | VcLit | VcInt | VcBool | VcPtr | VcAgg => { return ConvAccept.CaNo }
+      }
+    }
+    VcPtr => {
+      match pc {
+        VcPtr => { return ConvAccept.CaYes }
+        VcUnknown => { return overload_brand_open(src, ub) }
+        VcAbsent | VcLit | VcInt | VcBool | VcFloat | VcAgg => { return ConvAccept.CaNo }
+      }
+    }
+    VcAgg => {
+      match pc {
+        VcUnknown => { return ConvAccept.CaUnknown }
+        VcAbsent | VcLit | VcInt | VcBool | VcPtr | VcFloat | VcAgg => { return ConvAccept.CaNo }
+      }
+    }
+    VcAbsent | VcUnknown | VcLit => {}
+  }
+  ConvAccept.CaUnknown
+}
+## A value sema recorded as a scalar or a pointer, against the declared type `t` that is no kernel scalar:
+## a struct, an enum or `str` cannot hold it; a brand or a required type may.
+overload_brand_open := fn(src : ptr(u8), t : CSpan) -> ConvAccept {
+  if str_at((src + t.s), t.n) == "str" { return ConvAccept.CaNo }
+  match MONO_DECLS {
+    Some(dp) => {
+      if struct_decl_of(dp, src, t.s, t.n) >= 0 or enum_decl_of(dp, src, t.s, t.n) >= 0 { return ConvAccept.CaNo }
+    }
+    None => {}
+  }
+  ConvAccept.CaUnknown
+}
+
 ## Can the argument `e`, whose type is `at` (0/0 when it cannot be told), bind to the parameter `pm`? The one
 ## comparison of an argument with an overload member's parameter: the call site asks it to select the member it
 ## calls, and the reachability walk to keep the members the call site may select (`walk_overload_accepts`).
-overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param) -> bool {
+##
+## Sema's record of the argument answers first: it is typed in the argument's own scope, so a name another
+## block binds with another type does not mislead it (#2364). `at` answers where the record names no type.
+## With `loose`, a record that excludes the member is passed over and `at` answers: the callers ask that only
+## when no member fits otherwise.
+overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param, tpar : bool, loose : bool) -> bool {
   pb := base_type_name(src, pm.ts, pm.tl)
+  match overload_rec_accepts(src, e, pb, tpar) {
+    CaYes => { return true }
+    CaNo => { if not loose { return false } }
+    CaUnknown => {}
+  }
   if at.n != 0 { return overload_type_eq(src, at, pb) }
   ## a bare integer/bool literal defaults to an integer type — it can only match an integer scalar
   ## parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the `h(u64, u64)` overload
@@ -20287,7 +20396,7 @@ overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param) ->
 ## normalized base type; an argument
 ## whose type is not inferable (a bare literal) matches any parameter (a wildcard). Parameters live
 ## in `deref(cx.mar)`; the Arg nodes live in the emit arena `a`.
-overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> bool {
+overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena, loose : bool) -> bool {
   mut p := d.params_head
   mut g : Option(ptr(mut Arg)) = args_head
   loop {
@@ -20300,7 +20409,9 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
             an := deref(arg_p(gq))
             mut at := expr_type_span(an.e, cx)
             if at.n == 0 { at = ctor_type_span(an.e) }
-            if not overload_arg_fits(cx.src, an.e, at, pm) { return false }
+            sp : ir::TySpell = ir::sty_spell_get_cur(an.e)
+            st := inst_tparam_cx(sp.s, sp.n, cx)
+            if not overload_arg_fits(cx.src, an.e, at, pm, st.s != sp.s, loose) { return false }
             p = pm.next
             g = an.next
           }
@@ -20345,19 +20456,27 @@ arg_is_float_literal := fn(e : ptr(Expr)) -> bool {
 ## non-generic, arity == nargs) whose parameter types match every inferable argument (§1 item 3).
 ## Returns -1 when none or more than one candidate matches (ambiguous → no distinguishing suffix).
 overload_resolve_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, ms : usize, ml : usize, nargs : usize, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> i64 {
+  r := overload_resolve_pass(decls, src, ns, nl, ms, ml, nargs, args_head, cx, a, false)
+  if r.n == 0 { return overload_one(overload_resolve_pass(decls, src, ns, nl, ms, ml, nargs, args_head, cx, a, true)) }
+  overload_one(r)
+}
+## How many members of a set can take a call's arguments, and the last of them.
+OvlPick := struct { n : usize, i : usize }
+## The one member of the pick, else -1.
+overload_one := fn(in r : OvlPick) -> i64 { if r.n == 1 { i64(r.i) } else { -1 } }
+overload_resolve_pass := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, ms : usize, ml : usize, nargs : usize, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena, loose : bool) -> OvlPick {
   cnt := rt::vec_len(deref(decls))
-  mut found := 0 - 1
-  mut nfound := 0
+  mut found : usize = 0
+  mut nfound : usize = 0
   mut i : usize = 0
   while i < cnt {
     d := deref(lower_ctx::decl_get(decls, i))
     if (d.kind == 1 or d.kind == 4) and d.is_generic == false and d.arity == nargs and lower_ctx::streq(src, d.name_start, d.name_len, ns, nl) and lower_ctx::streq(src, d.mod_start, d.mod_len, ms, ml) {
-      if overload_args_match(d, args_head, cx, a) { found = i64(i); nfound = nfound + 1 }
+      if overload_args_match(d, args_head, cx, a, loose) { found = i; nfound += 1 }
     }
     i += 1
   }
-  if nfound == 1 { return found }
-  0 - 1
+  OvlPick(n = nfound, i = found)
 }
 
 ## Is `name` a recognised x86_64 instruction-intrinsic mnemonic (`x86_64.<mnem>`.3 / §80)?
@@ -33173,21 +33292,87 @@ mark_qualified_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), cs : 
 }
 ## Mark the members of declaration `i`'s overload set (Functions §1.4) that a call with the arguments `ah`
 ## can select. The call site names the selected member's symbol, so a member left out is called and never
-## defined (#455, #568, #1745), and one kept for nothing is emitted for nothing: `walk_overload_accepts`
-## rules members out, and the whole set stays when it rules out every one. A declaration that is no set is
-## marked by itself.
+## defined (#455, #568, #1745), and one kept for nothing is emitted for nothing: `overload_walk_pick` rules
+## members out, and the whole set stays when it rules out every one. A declaration that is no set is marked
+## by itself. So is one whose call the walk cannot settle (`overload_call_open`): there the call site may
+## name a wrong member, and a link error is better than its value.
 mark_overload_set := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), i : usize, ah : Option(ptr(mut Arg))) {
   d := deref(lower_ctx::decl_get(decls, i))
   if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2 { rb_set(rb, i, 1); return }
-  if _op_walk_active or not mark_overload_members(rb, decls, src, d, ah, false) {
-    zma := mark_overload_members(rb, decls, src, d, ah, true)
+  if _op_walk_active { mark_overload_members(rb, decls, src, d, ah, OvlPass.OpAll); return }
+  if overload_call_open(decls, src, d, ah) { rb_set(rb, i, 1); return }
+  if overload_walk_pick(decls, src, d, ah, OvlPass.OpStrict, false).n != 0 { mark_overload_members(rb, decls, src, d, ah, OvlPass.OpStrict); return }
+  if overload_walk_pick(decls, src, d, ah, OvlPass.OpLoose, false).n != 0 { mark_overload_members(rb, decls, src, d, ah, OvlPass.OpLoose); return }
+  mark_overload_members(rb, decls, src, d, ah, OvlPass.OpAll)
+}
+## The passes over a set, as the call site makes them (`overload_resolve_idx`): what sema recorded excludes a
+## member, then it does not; `OpAll` takes every member.
+OvlPass := enum { OpStrict, OpLoose, OpAll }
+## Is the member a call with the arguments `ah` selects left open by what the walk knows? Yes when a member
+## that fits still has parameters the call omits: `fill_call` completes the call whose member is certain, so
+## this one is not. Yes also when an argument is a name bound more than once and sema recorded no type for it,
+## or a name of a local and of a module-level value: the local's type and value outlive its block there (#432),
+## so the call site may read another binding's (#2364).
+overload_call_open := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, ah : Option(ptr(mut Arg))) -> bool {
+  mut nargs : usize = 0
+  mut g : Option(ptr(mut Arg)) = ah
+  loop {
+    match g {
+      Some(gq) => {
+        an := deref(arg_p(gq))
+        nargs += 1
+        vs := driver::d_var_span(an.e)
+        if vs.n != 0 {
+          nb := driver::d_ovl_bind_count(vs.s, vs.n, src)
+          if nb > 1 and not ir::vty_known(ir::sty_get_cur(an.e)) { return true }
+          if nb != 0 and not driver::d_ovl_is_param(vs.s, vs.n, src) and walk_module_value(decls, src, vs) { return true }
+        }
+        g = an.next
+      }
+      None => { break }
+    }
   }
+  r := overload_walk_pick(decls, src, d, ah, OvlPass.OpStrict, true)
+  r.n != 0 and overload_walk_pick(decls, src, d, ah, OvlPass.OpStrict, false).n != r.n
+}
+## The members of `d`'s set that can take the arguments `ah` in the pass `ps`; with `short`, also a member
+## whose parameters past `ah` all have defaults (Functions §5.1).
+overload_walk_pick := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, ah : Option(ptr(mut Arg)), ps : OvlPass, short : bool) -> OvlPick {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, d.name_start, d.name_len)
+  mut n : usize = 0
+  mut last : usize = 0
+  mut k := dni_lo(cnt, th)
+  ke := dni_hi(cnt, th)
+  while k < ke {
+    j := dni_at(cnt, k)
+    if overload_member(decls, src, d, j) and walk_overload_accepts(deref(lower_ctx::decl_get(decls, j)), ah, decls, src, ps, short) {
+      n += 1
+      last = j
+    }
+    k += 1
+  }
+  OvlPick(n = n, i = last)
+}
+## Is declaration `j` a function of `d`'s name and module?
+overload_member := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, j : usize) -> bool {
+  o := deref(lower_ctx::decl_get(decls, j))
+  ## kind-literal-ok: a function's decl kinds, as in mark_name
+  (o.kind == 1 or o.kind == 4) and lower_ctx::streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and lower_ctx::streq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len)
 }
 ## Could the call site select member `d` for the arguments `ah`? It asks the same comparison
 ## (`overload_arg_fits`), but knows more types than the walk, which has no `LCtx`. So a member goes only when
-## the count differs, a literal cannot bind, or both types are known to be two; anything the walk cannot tell
-## keeps the member.
-walk_overload_accepts := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+## the count differs, a literal cannot bind, sema recorded another type, or both types are known to be two;
+## anything the walk cannot tell keeps the member. With `short`, parameters past `ah` may be missing when
+## each has a default.
+walk_overload_accepts := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), ps : OvlPass, short : bool) -> bool {
+  mut loose := false
+  match ps {
+    OpStrict => {}
+    OpLoose => { loose = true }
+    OpAll => { return true }
+  }
+  if d.is_generic { return false }
   mut p := d.params_head
   mut g : Option(ptr(mut Arg)) = ah
   mut ok := true
@@ -33199,12 +33384,17 @@ walk_overload_accepts := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt:
           Some(gq) => {
             an := deref(arg_p(gq))
             at := walk_arg_type(an.e, decls, src)
-            if not overload_arg_fits(src, an.e, at, pm) {
+            sp : ir::TySpell = ir::sty_spell_get_cur(an.e)
+            tpar := sp.n != 0 and driver::d_ovl_bind_count(sp.s, sp.n, src) != 0
+            if not overload_arg_fits(src, an.e, at, pm, tpar, loose) {
               if at.n == 0 or (walk_type_known(src, at) and walk_type_known(src, CSpan(s = pm.ts, n = pm.tl))) { ok = false }
             }
             g = an.next
           }
-          None => { ok = false; break }
+          None => {
+            filled := short and ast::param_has_default(pm, src)
+            if not filled { ok = false }
+          }
         }
         p = pm.next
       }
@@ -33219,49 +33409,40 @@ walk_overload_accepts := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt:
 ## binding's scope is the module-level one. 0/0 otherwise.
 walk_arg_type := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
   vs := driver::d_var_span(e)
-  if vs.n != 0 {
-    cnt := rt::vec_len(deref(decls))
-    th := name_hash(src, vs.s, vs.n)
-    mut k := dni_lo(cnt, th)
-    ke := dni_hi(cnt, th)
-    while k < ke {
-      o := deref(lower_ctx::decl_get(decls, dni_at(cnt, k)))
-      if o.kind == 0 and lower_ctx::streq(src, o.name_start, o.name_len, vs.s, vs.n) { return CSpan(s = 0, n = 0) }
-      k += 1
-    }
-  }
+  if vs.n != 0 and walk_module_value(decls, src, vs) { return CSpan(s = 0, n = 0) }
   t := driver::d_ovl_walk_type(e, src)
   CSpan(s = t.s, n = t.n)
 }
-## Does the type at `t` name, through its aliases, a built-in type or a declaration? A type parameter of the
-## function being walked, an array, a tuple and an unresolved name do not.
-walk_type_known := fn(src : ptr(u8), t : CSpan) -> bool {
-  if driver::d_ovl_bind_count(t.s, t.n, src) != 0 { return false }
-  u := mono_targ_unalias(src, t.s, t.n)
-  b := base_type_name(src, u.s, u.n)
-  nm := str_at((src + b.s), b.n)
-  if nm == "ptr" or nm == "str" or nm == "bool" or nm == "char" or nm == "f32" or nm == "f64" { return true }
-  lower_layout::scalar_name_is_int_conv(nm) or mono_targ_decl(src, b.s, b.n) >= 0
+## Does a module-level value have the name at `vs`?
+walk_module_value := fn(decls : ptr(rt::Vec), src : ptr(u8), vs : CSpan) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, vs.s, vs.n)
+  mut k := dni_lo(cnt, th)
+  ke := dni_hi(cnt, th)
+  while k < ke {
+    o := deref(lower_ctx::decl_get(decls, dni_at(cnt, k)))
+    ## kind-literal-ok: a value's decl kind, as in mark_name
+    if o.kind == 0 and lower_ctx::streq(src, o.name_start, o.name_len, vs.s, vs.n) { return true }
+    k += 1
+  }
+  false
 }
-## Mark the members of `d`'s set that can take `ah`, or `all` of them; was there one?
-mark_overload_members := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, ah : Option(ptr(mut Arg)), all : bool) -> bool {
+## `overload_type_known`, for a type the walked function spells: a name the function itself binds, a type
+## parameter among them, is not known.
+walk_type_known := fn(src : ptr(u8), t : CSpan) -> bool {
+  driver::d_ovl_bind_count(t.s, t.n, src) == 0 and overload_type_known(src, t)
+}
+## Mark the members of `d`'s set that can take `ah` in the pass `ps`.
+mark_overload_members := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, ah : Option(ptr(mut Arg)), ps : OvlPass) {
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, d.name_start, d.name_len)
-  mut any := false
   mut k := dni_lo(cnt, th)
   ke := dni_hi(cnt, th)
   while k < ke {
     j := dni_at(cnt, k)
-    if not dnh_skip(cnt, j, th) {
-      o := deref(lower_ctx::decl_get(decls, j))
-      ## kind-literal-ok: a function's decl kinds, as in mark_name
-      if (o.kind == 1 or o.kind == 4) and lower_ctx::streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and lower_ctx::streq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len) {
-        if all or walk_overload_accepts(o, ah, decls, src) { rb_set(rb, j, 1); any = true }
-      }
-    }
+    if overload_member(decls, src, d, j) and walk_overload_accepts(deref(lower_ctx::decl_get(decls, j)), ah, decls, src, ps, false) { rb_set(rb, j, 1) }
     k += 1
   }
-  any
 }
 ## Mark every kind-1 fn whose name is the literal `nm` reachable — for the `{}`-template `print`
 ## desugar, whose emitted callees (`io::print`, `print_one_int`) are not present in the AST for the
@@ -33676,6 +33857,70 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
+## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
+## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
+## function name is resolved in the module of the function being lowered.
+default_closed := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { true }
+    Expr::Bin(op, l, r) => { default_closed(l, src) and default_closed(r, src) }
+    Expr::Unchecked(inner) => { default_closed(inner, src) }
+    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, src) }
+    Expr::Call(cs, cl, na, ah) => { lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) and default_args_closed(ah, src) }
+    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, src) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, src) }
+    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, src) }
+    Expr::Var | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
+      | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
+  }
+}
+default_args_closed := fn(head : Option(ptr(mut Arg)), src : ptr(u8)) -> bool {
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if not default_closed(ga.e, src) { return false }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+## Refuse the call `[cs, cs+cl)` into another module, which omits the parameter `pm` whose default reads a
+## name of that module: written into the calling function the name would mean another declaration.
+reject_default_scope := fn(src : ptr(u8), cs : usize, cl : usize, pm : Param) {
+  lower_show_src_line(src, cs)
+  lower_layout::ll_show_str("selfhost: the call `")
+  lower_layout::ll_show_span(src, cs, cl)
+  lower_layout::ll_show_str("` on the source line above omits the parameter `")
+  lower_layout::ll_show_span(src, pm.ns, pm.nl)
+  lower_layout::ll_show_str("`.\n")
+  panic("selfhost: a default that reads a name of its own module is not supported in a call through a module path yet (Functions §5.1) - write the argument at the call")
+}
+## The declaration whose defaults complete the call `[cs, cs+cl)` with the arguments `ah`, written in module
+## `[ms, ms+ml)`, or -1: the one the name denotes, bare or through a module path (#2399). In an overload set
+## (Functions §1.4) it is the one member that takes the arguments, omitted defaults included. When types do
+## not settle that, a bare call keeps the first member, and a qualified call is left as written, for
+## `mark_overload_set` to keep from linking.
+fill_callee_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), ms : usize, ml : usize) -> i64 {
+  cp := driver::d_colon_pos(src, cs, cl)
+  mut idx : i64 = -1
+  if cp < 0 { idx = callee_decl_idx(decls, src, cs, cl, ms, ml) }
+  else {
+    hl := usize(cp)
+    if cl > hl + 2 { idx = callee_decl_idx_qual(decls, src, cs + hl + 2, cl - hl - 2, cs, hl, ms, ml) }
+    if not qual_callee_in_head(decls, src, cs, cl, ms, ml, idx) { return -1 }
+  }
+  if idx < 0 { return idx }
+  d := deref(lower_ctx::decl_get(decls, usize(idx)))
+  if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2 { return idx }
+  r := overload_walk_pick(decls, src, d, ah, OvlPass.OpStrict, true)
+  if r.n == 1 { return i64(r.i) }
+  if cp < 0 { idx } else { -1 }
+}
+
 ## §5.1 PARAMETER-DEFAULT filling (FN-5). A call that omits a callee's trailing DEFAULTED params is
 ## completed HERE, before any emission, by appending the default expressions as extra arguments — so
 ## every downstream pass (the `.rodata` str scan, the temp-pool reservations, arg counting, emit) sees
@@ -33691,7 +33936,7 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
 fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
   match deref(e) {
     Expr::Call(cs, cl, nargs, ahead) => {
-      idx := callee_decl_idx(decls, src, cs, cl, ms, ml)
+      idx := fill_callee_idx(decls, src, cs, cl, ahead, ms, ml)
       if idx >= 0 {
         cd := deref(lower_ctx::decl_get(decls, usize(idx)))
         vf := decl_is_variadic(cd, src, deref(mar))
@@ -33721,6 +33966,7 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
                   defp := unchecked bitcast(ptr(Expr), pm.pps)
+                  if driver::d_colon_pos(src, cs, cl) >= 0 and not default_closed(defp, src) { reject_default_scope(src, cs, cl, pm) }
                   h := mk_arg(deref(mar), Arg(e = defp, next = Option.None))
                   match tail {
                     Some(tl0) => {
@@ -34065,9 +34311,12 @@ fill_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), src : ptr(u
 ## `pub` so the non-x86_64 backend drivers (which have their own emit, not `emit_program`) can run the
 ## same filler after parse — parameter defaults are then uniform across all four backends.
 pub fill_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) {
+  ## `fill_callee_idx` types a call's arguments through the declarations and the function being walked
+  MONO_DECLS = Option(ptr(rt::Vec)).Some(decls)
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_get(decls, i))
+    driver::d_ovl_enter(d.params_head, d.body_stmts)
     if d.kind == 1 or d.kind == 5 {
       FILL_FN_BODY = d.body_stmts
       FILL_FN_TAIL = Option(ptr(Expr)).Some(d.value)
@@ -34081,6 +34330,7 @@ pub fill_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Ar
       if unchecked bitcast(usize, d.value) != 0 { fill_expr(d.value, decls, src, d.mod_start, d.mod_len, mar) }
     }
   }
+  driver::d_ovl_enter(Option.None, Option.None)
 }
 
 ## PERF (generated-code quality): a peephole over the final GAS collapsing the stack-machine's pervasive
@@ -34800,7 +35050,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           ## u64` emitted `call geo__ok1` while DCE had marked the decoy's `aother__bad1` → an
           ## undefined reference at link. This is the type-side twin of `mark_name`'s §3 rank.
           lower_layout::set_type_ref_module(d.mod_start, d.mod_len, ROOT_MOD_S, ROOT_MOD_L)
-          driver::d_ovl_enter(d)
+          driver::d_ovl_enter(d.params_head, d.body_stmts)
           mark_calls_stmts(d.body_stmts, rb, decls, src, a)
           if d.ret_tl == 0 { mark_variadic_print_deps(d.value, rb, decls, src, a) }
           mark_calls_expr(d.value, rb, decls, src, a)

@@ -7335,6 +7335,95 @@ AL
   if [ "$bad" = 0 ]; then echo "ok   qualified overload: 13 programs answer 42 on x86_64, built and run"; else fail=1; fi
 }
 
+## Issues #2364, #2399 / Functions §1.4, §5.1 — a call through a module path takes the omitted defaults of the
+## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
+## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
+## block binds with another type selected that type's member. Each program is a package of two modules, due 42,
+## built and run. The last three may not answer a value: a default that reads a name of its own module (the
+## caller's `W` would take its place) is refused, a call two members fit is not linked, and neither is one whose
+## argument names a module-level value and a local of another block, which outlives its block there (#432).
+check_qualified_defaults_run() {
+  local d="$T/qualified_defaults" n got bad=0 count=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL qualified defaults: scratch"; fail=1; return; }
+  local dflt='pub show := fn(on : bool, width : u64 = 40) -> u64 { width + 2 }'
+  local plain='pub show := fn(n : u64) -> u64 { 7 }'
+  local wide='pub pick := fn(x : u64) -> u64 { x + 1 }' narrow='pub pick := fn(x : u8) -> u64 { 7 }'
+  local s='pub S := struct { v : u64 }' byptr='pub pick := fn(p : ptr(S)) -> u64 { deref(p).v + 1 }' byval='pub pick := fn(x : S) -> u64 { 7 }'
+  _qd_program() { # name, the text of m.al, the text of main.al
+    mkdir -p "$d/$1/src"
+    printf 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target", targets = [\n  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, kind = Kind.executable, output = "%s")])\n' "$1" > "$d/$1/package.al"
+    printf '%s\n' "$2" > "$d/$1/src/m.al"; printf '%s\n' "$3" > "$d/$1/src/main.al"
+  }
+  local cmp='main := fn() -> u64 { a : u64 = 3 ; m::show(a == 3) }'
+  _qd_program default_first "$dflt"$'\n'"$plain" "$cmp"
+  _qd_program default_last "$plain"$'\n'"$dflt" "$cmp"
+  _qd_program default_no_set "$dflt" "$cmp"
+  _qd_program default_local "$dflt"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; b := a == 3 ; m::show(b) }'
+  _qd_program default_str "${dflt/on : bool/on : str}"$'\n'"$plain" 'main := fn() -> u64 { s := "ab" ; m::show(s) }'
+  _qd_program default_float "${dflt/on : bool/on : f64}"$'\n'"$plain" 'main := fn() -> u64 { x : f64 = 1.5 ; m::show(x) }'
+  _qd_program default_byte "${dflt/on : bool/on : u8}"$'\n'"$plain" 'main := fn() -> u64 { x : u8 = 5 ; m::show(x + 1) }'
+  local block='f := fn(c : bool) -> u64 {
+  if c {
+    x : u8 = 3
+    return u64(x)
+  } else {
+    x : u64 = 41
+    return m::pick(x)
+  }
+  0
+}
+main := fn() -> u64 { f(false) }'
+  _qd_program shadow_wide_first "$wide"$'\n'"$narrow" "$block"
+  _qd_program shadow_narrow_first "$narrow"$'\n'"$wide" "$block"
+  _qd_program shadow_param "$wide"$'\n'"$narrow" 'f := fn(x : u8, c : bool) -> u64 {
+  if c {
+    x : u64 = 41
+    return m::pick(x)
+  }
+  u64(x)
+}
+main := fn() -> u64 { f(3, true) }'
+  _qd_program shadow_global "$wide"$'\n'"$narrow" 'x : u64 = 41
+f := fn(c : bool) -> u64 {
+  if c {
+    x : u8 = 3
+    return u64(x)
+  }
+  m::pick(x)
+}
+main := fn() -> u64 { f(false) }'
+  local addr='main := fn() -> u64 { x := m::S(v = 41) ; p := ptr(x) ; m::pick(p) }'
+  _qd_program pointer_first "$s"$'\n'"$byptr"$'\n'"$byval" "$addr"
+  _qd_program pointer_last "$s"$'\n'"$byval"$'\n'"$byptr" "$addr"
+  for n in default_first default_last default_no_set default_local default_str default_float default_byte \
+      shadow_wide_first shadow_narrow_first shadow_param pointer_first pointer_last; do
+    count=$((count+1))
+    if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL qualified defaults: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n got $got want 42"; bad=1; }
+    _e2e_exec "$CC" run "$d/$n/package.al" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n (alatyr run)" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: alatyr run $n got $got want 42"; bad=1; }
+  done
+  _qd_program default_name $'W : u64 = 40\n'"${dflt/= 40/= W}"$'\n'"$plain" $'W : u64 = 5\n'"$cmp"
+  if "$CC" -o "$d/default_name.out" "$d/default_name/package.al" >/dev/null 2>"$d/default_name.err"; then
+    echo "FAIL qualified defaults: default_name builds; its default would read the caller's W"; bad=1
+  elif ! grep -qF 'a default that reads a name of its own module is not supported' "$d/default_name.err"; then
+    echo "FAIL qualified defaults: default_name is refused without its diagnostic"; head -4 "$d/default_name.err" | sed 's/^/     /'; bad=1
+  fi
+  _qd_program two_fit "${dflt/on : bool/on : u64}"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; m::show(a) }'
+  if "$CC" -o "$d/two_fit.out" "$d/two_fit/package.al" >/dev/null 2>&1; then echo "FAIL qualified defaults: two_fit builds, and two members fit its call"; bad=1; fi
+  if "$CC" -o "$d/shadow_global.out" "$d/shadow_global/package.al" >/dev/null 2>&1; then
+    _e2e_exec "$d/shadow_global.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults shadow_global" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: shadow_global builds and answers $got, not 42"; bad=1; }
+  fi
+  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 3 answer no wrong value"; else fail=1; fi
+}
+
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
 ## parent refused `put` and `main` at `stmt IndexAssign`; x86_64 still declines `addr @G` of an array, so
 ## the twins' selection is what shows the IR's store runs.
@@ -10831,6 +10920,7 @@ check_ir_took ir_brand_fields mk sum bump main
 check_ir_took ir_byte_struct_cross mk id pass fwd mp main
 check_ir_store_global
 check_qualified_overload_runs
+check_qualified_defaults_run
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
 ## #2055 (MEM-17): `p + n` / `p - n` count bytes for any pointee, built as `gep p, n, 1`; the value rides
