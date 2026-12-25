@@ -11257,6 +11257,8 @@ run ir_abi_c_call 42
 check_ir_took ir_abi_c_call words narrow pair wide result nested foreign
 run ir_abi_c_view 42
 check_ir_took ir_abi_c_view views place
+run ir_inst_enum_result 42
+check_ir_took ir_inst_enum_result pick read three seven from_legacy
 check_ir_took naked_add main
 ## #1992 (the review of #2449): a store through a scalar place of an `@abi(c)` definition is a whole word. A C
 ## caller's `unsigned *` names four bytes, so such a definition stays with `emit_fn`, which traps on the checked
