@@ -120,7 +120,10 @@ declared() {
 
 # verdict <declared> <x86_phase> <x86_exit> <ir_phase> <ir_exit> — who is wrong, given what the program
 # declares. A path answers a declared exit only by RUNNING to it: a build that fails with the same
-# number does not, and neither does a build that timed out.
+# number does not, and neither does a build that timed out. `accept` and `reject` state no exit, so they
+# settle a row only where the IR side ended in an ordinary way (`ordinary`): a compiler that crashed did
+# not refuse the program, and a program that hung or died by a signal is not shown to be right.
+ordinary() { [ "$1" -lt 124 ] 2>/dev/null; }
 verdict() {
   local o="$1" xp="$2" xe="$3" ip="$4" ie="$5"
   case "$o" in
@@ -130,11 +133,11 @@ verdict() {
       elif [ "$ip" = build ] && [ "$xp" = run ]; then echo IR-REFUSES
       else echo UNEXPLAINED; fi ;;
     must-reject)
-      if [ "$ip" = build ] && [ "$xp" = run ]; then echo LEGACY-WRONG
+      if [ "$ip" = build ] && [ "$xp" = run ] && ordinary "$ie"; then echo LEGACY-WRONG
       elif [ "$ip" = run ]; then echo IR-WRONG
       else echo UNEXPLAINED; fi ;;
     accept)
-      if [ "$xp" = build ] && [ "$ip" = run ]; then echo LEGACY-WRONG
+      if [ "$xp" = build ] && [ "$ip" = run ] && ordinary "$ie"; then echo LEGACY-WRONG
       elif [ "$ip" = build ] && [ "$xp" = run ]; then echo IR-WRONG
       else echo UNEXPLAINED; fi ;;
     exit:*)
@@ -263,6 +266,8 @@ if [ "$SELFTEST" = 1 ]; then
   printf 'main := fn() -> u64 { exit(8) }\n## expect: run 1\n' > "$T/oracle/e_one.al"
   printf 'main := fn() -> u64 { exit(9) }\n## expect: run 9\n## expect(x86_64): run 7\n' > "$T/oracle/e_scope.al"
   printf 'main := fn() -> u64 { exit(9) }\n## expect run 42\n' > "$T/oracle/e_bad.al"
+  printf 'main := fn() -> u64 { exit(9) }\n## expect: run 42\n## expect run 42\n' > "$T/oracle/e_bad_valid.al"
+  printf '## Expected exit: 42\nmain := fn() -> u64 { exit(9) }\n## expect run 42\n' > "$T/oracle/e_bad_old.al"
   row test/agree.al 0 2 run 42 "$A" run 42 "$A"
   row test/p_exit.al 0 1 run 42 "$A" run 132 "$A"
   row test/p_stdout.al 0 1 run 42 "$A" run 42 "$B"
@@ -293,10 +298,18 @@ if [ "$SELFTEST" = 1 ]; then
   vd expect-reject-legacy-runs e_rej.al LEGACY-WRONG run 42 build 1
   vd expect-reject-ir-timeout e_rej.al UNEXPLAINED run 42 build_timeout 124
   vd expect-accept-legacy-build e_acc.al LEGACY-WRONG build 1 run 3
+  vd expect-reject-both-refuse e_rej.al UNEXPLAINED build 1 build 2
+  vd expect-reject-ir-compiler-crash e_rej.al UNEXPLAINED run 42 build 139
+  vd expect-accept-ir-refuses e_acc.al IR-WRONG run 3 build 1
+  vd expect-accept-both-refuse e_acc.al UNEXPLAINED build 1 build 2
+  vd expect-accept-ir-crash e_acc.al UNEXPLAINED build 1 run 139
+  vd expect-accept-ir-hang e_acc.al UNEXPLAINED build 1 run 124
   vd expect-accept-values e_acc.al UNEXPLAINED run 2 run 3
   vd expect-failed-build-is-no-answer e_one.al IR-WRONG run 1 build 1
   vd expect-scoped-line-wins e_scope.al LEGACY-WRONG run 9 run 7
   vd expect-malformed-states-nothing e_bad.al UNEXPLAINED run 1 run 42
+  vd expect-malformed-beside-valid e_bad_valid.al UNEXPLAINED run 1 run 42
+  vd expect-malformed-beside-older-header e_bad_old.al UNEXPLAINED run 1 run 42
   chk() { # name needle
     if printf '%s\n' "$out" | grep -qF -- "$2"; then echo "ok   ir_diff self-test $1"
     else echo "FAIL ir_diff self-test $1 (needle '$2')"; st_fail=$((st_fail + 1)); fi
@@ -312,6 +325,10 @@ if [ "$SELFTEST" = 1 ]; then
   row "$T/oracle/e_val.al" 0 1 run 1 "$A" run 42 "$A"
   if QUIET=0 analyse "$T" 2>&1 | grep -qE 'disagree=8 .*attributed=4 .* held=6$'; then echo "ok   ir_diff self-test a legacy-wrong row is counted and not held"
   else echo "FAIL ir_diff self-test a legacy-wrong row is counted and not held"; st_fail=$((st_fail + 1)); fi
+  row "$T/oracle/e_one.al" 0 1 run 2 "$A" run 3 "$A"
+  row "$T/oracle/e_scope.al" 0 1 run 7 "$A" run 7 "$B"
+  if QUIET=0 analyse "$T" 2>&1 | grep -qE 'disagree=10 .*attributed=6 .* held=8$'; then echo "ok   ir_diff self-test both-wrong and stdout-only rows are held"
+  else echo "FAIL ir_diff self-test both-wrong and stdout-only rows are held"; st_fail=$((st_fail + 1)); fi
   chk unexplained-count "unexplained=4"
   chk vfail "    test/vfail.al"
   if printf '%s\n' "$out" | grep -qE 'DISAGREE .*test/(agree|noir|reject)\.al'; then
@@ -353,7 +370,7 @@ if [ "$SELFTEST" = 1 ]; then
   verbs post post 0 "x86-legacy -"
   verbs unknown refuse 2 ""
   [ "$st_fail" = 0 ] || printf '%s\n' "$out" | sed 's/^/     /'
-  echo "ir_diff self-test: 41 checks, $st_fail failed"
+  echo "ir_diff self-test: 50 checks, $st_fail failed"
   [ "$st_fail" = 0 ] || exit 1
   exit 0
 fi
