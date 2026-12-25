@@ -7094,6 +7094,141 @@ check_ir_bitcast_ptr() {
   if [ "$bad" = 0 ]; then echo "ok   ir #980 ptr<->integer bitcast: built under a grant and selected on four backends, erased or kept (#1781); narrow, unequal, float and ungranted shapes are never built"; else fail=1; fi
 }
 
+## #1345, Memory §4.3 — a struct or enum passed by value straight from `deref(<call>)`, in functions the shared IR
+## refuses for a packed field. x86_64's legacy emitter lowers them, so the program is written here and not in the
+## corpus, whose legacy count is held at its ceiling (#1993). The parent died with SIGSEGV (139).
+check_deref_call_arg() {
+  local d="$T/deref_call_arg" n got bad=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL deref call argument: scratch"; fail=1; return; }
+  cat > "$d/deref_arg.al" <<'AL'
+## Issue #1345 / Memory §4.3 — a struct or enum passed by value straight from `deref(<call>)`. The packed
+## fields of `D` keep these functions off the shared IR, so x86_64's own emitter lowers the argument: it
+## passed the first word of the value where the callee takes its address, and the program died (139).
+D := struct { ns : u64, isf : bool, k : u8, tl : u64 }
+E := enum { A(u64), B }
+at := fn(p : ptr(D), i : u64) -> ptr(D) { p }
+en := fn(p : ptr(E)) -> ptr(E) { p }
+op := fn(p : ptr(Option(ptr(u64)))) -> ptr(Option(ptr(u64))) { p }
+sum := fn(n : u64, d : D) -> u64 { if d.isf { n + d.ns + d.tl + u64(d.k) } else { 0 } }
+val := fn(e : E) -> u64 {
+  match e {
+    E::A(v) => v
+    E::B => 7
+  }
+}
+rd := fn(o : Option(ptr(u64)), d : D) -> u64 {
+  match o {
+    Some(p) => deref(p) + d.tl
+    None => 0
+  }
+}
+main := fn() -> u64 {
+  t := D(ns = 30, isf = true, k = 2, tl = 4)
+  b : u8 = 1
+  e := E.A(5)
+  mut r : u64 = 0
+  if b == 1 { r = sum(1, deref(at(ptr(t), 1))) }
+  if sum(1, deref(unchecked bitcast(ptr(D), at(ptr(t), 0)))) != 37 { return 1 }
+  n : u64 = 9
+  o : Option(ptr(u64)) = Option(ptr(u64)).Some(ptr(n))
+  if rd(deref(op(ptr(o))), t) != 13 { return 2 }
+  r + val(deref(en(ptr(e))))
+}
+AL
+  ## Functions §4.1: an `in` parameter is a value, so what the callee or a later argument writes through the
+  ## pointer does not reach it (§5.4: the arguments are evaluated left to right). Passing the pointee's own
+  ## address answers 111 for 42. An `in out` parameter still is the caller's place.
+  cat > "$d/deref_copy.al" <<'AL'
+D := struct { ns : u64, isf : bool, k : u8, tl : u64 }
+E := enum { A(u64), B }
+W := struct { a : u64, b : bool, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64, j : u64 }
+OP := Option(ptr(u64))
+am := fn(p : ptr(mut D)) -> ptr(D) { unchecked bitcast(ptr(D), p) }
+mm := fn(p : ptr(mut D)) -> ptr(mut D) { p }
+en := fn(p : ptr(E)) -> ptr(E) { p }
+ou := fn(p : ptr(Option(u64))) -> ptr(Option(u64)) { p }
+op := fn(p : ptr(OP)) -> ptr(OP) { p }
+nw := fn(v : u64) -> D { D(ns = v, isf = true, k = 2, tl = 4) }
+mu := fn(p : ptr(mut D), n : u64) -> u64 { p.ns = n ; 0 }
+callee := fn(d : D, p : ptr(mut D)) -> u64 { p.ns = 99 ; if d.isf { d.ns } else { 0 } }
+bump := fn(d : D, p : ptr(mut D)) -> u64 { p.ns = p.ns + 1 ; if d.isf { d.ns } else { 0 } }
+three := fn(a : D, x : u64, b : D, y : u64, c : D) -> u64 { if a.isf { a.ns + b.ns * 10 + c.ns * 100 + x + y } else { 0 } }
+stack := fn(a : D, x1 : u64, x2 : u64, x3 : u64, x4 : u64, x5 : u64, b : D, y : u64, c : D) -> u64 {
+  if a.isf { a.ns + b.ns * 10 + c.ns * 100 + x1 + x2 + x3 + x4 + x5 + y } else { 0 }
+}
+wide := fn(x : D, a : u64, b : u64, c : u64, d : u64, e : D, p : ptr(mut D)) -> W {
+  p.ns = 77
+  W(a = x.ns, b = x.isf, c = e.ns, d = a + b + c + d, e = 1, f = 1, g = 1, h = 1, i = 1, j = 2)
+}
+nest := fn(n : u64, d : D, m : u64, p : ptr(mut D)) -> u64 { p.ns = 70 ; if d.isf { n + d.ns * 10 + m * 100 } else { 0 } }
+fl := fn(x : f64, d : D, y : f64, p : ptr(mut D)) -> u64 { p.ns = 99 ; if d.isf { d.ns + u64(x) + u64(y) } else { 0 } }
+place := fn(in out d : D, n : u64) { d.ns = d.ns + n }
+val := fn(e : E, p : ptr(mut E), d : D) -> u64 {
+  deref(p) = E.B
+  if d.isf { match e { E::A(v) => v ; E::B => 7 } } else { 0 }
+}
+opt := fn(o : Option(u64), p : ptr(mut Option(u64)), d : D) -> u64 {
+  deref(p) = Option(u64).None
+  if d.isf { match o { Some(v) => v ; None => 1 } } else { 0 }
+}
+fold := fn(o : Option(ptr(u64)), p : ptr(mut Option(ptr(u64))), d : D) -> u64 {
+  deref(p) = Option(ptr(u64)).None
+  if d.isf { match o { Some(v) => deref(v) ; None => 5 } } else { 0 }
+}
+gen := fn(T : type, v : T, p : ptr(mut D)) -> T { p.ns = 99 ; v }
+main := fn() -> u64 {
+  mut t := nw(30)
+  p := ptr(mut t)
+  if callee(deref(am(p)), p) != 30 { return 1 }
+  t.ns = 31
+  if callee(unchecked deref(p), p) != 31 { return 2 }
+  t.ns = 1
+  if three(deref(am(p)), mu(p, 2), deref(am(p)), mu(p, 3), deref(am(p))) != 321 { return 3 }
+  t.ns = 1
+  if stack(deref(am(p)), 0, 0, 0, 0, mu(p, 2), deref(am(p)), mu(p, 3), deref(am(p))) != 321 { return 4 }
+  t.ns = 30
+  w := wide(deref(am(p)), 1, 1, 1, mu(p, 7), deref(am(p)), p)
+  if not w.b or w.a != 30 or w.c != 7 or w.d != 3 or w.j != 2 { return 5 }
+  t.ns = 0
+  mut s : u64 = 0
+  mut i : u64 = 0
+  while i < 5 { s += bump(deref(am(p)), p) ; i += 1 }
+  if s != 10 { return 6 }
+  if nest(bump(deref(am(p)), p), deref(am(p)), bump(deref(am(p)), p), p) != 665 { return 7 }
+  t.ns = 30
+  if fl(4.0, deref(am(p)), 8.0, p) != 42 { return 8 }
+  t.ns = 30
+  place(deref(mm(p)), 5)
+  if t.ns != 35 { return 9 }
+  mut e := E.A(10)
+  if val(deref(en(ptr(e))), ptr(mut e), t) != 10 { return 10 }
+  if val(deref(en(ptr(e))), ptr(mut e), t) != 7 { return 11 }
+  mut o : Option(u64) = Option(u64).Some(11)
+  if opt(deref(ou(ptr(o))), ptr(mut o), t) != 11 { return 12 }
+  if opt(deref(ou(ptr(o))), ptr(mut o), t) != 1 { return 13 }
+  n : u64 = 12
+  mut q : Option(ptr(u64)) = Option(ptr(u64)).Some(ptr(n))
+  if fold(deref(op(ptr(q))), ptr(mut q), t) != 12 { return 14 }
+  if fold(deref(op(ptr(q))), ptr(mut q), t) != 5 { return 15 }
+  r := gen(D, deref(am(p)), p)
+  if not r.isf or r.ns != 35 { return 16 }
+  t.ns = 36
+  g := gen(D, unchecked deref(p), p)
+  if not g.isf or g.ns != 36 { return 17 }
+  42
+}
+AL
+  for n in deref_arg deref_copy; do
+    if ! "$CC" -o "$d/$n.out" "$d/$n.al" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL deref call argument: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "deref call argument $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL deref call argument: $n got $got want 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   deref call argument: 2 programs answer 42 on x86_64"; else fail=1; fi
+}
+
 ## #1865: two `expr Index` shapes the builder now builds, each a checked read (Types §6.4). A runtime
 ## index into a module-global word array, `G[i]` (`ir_index_global_rt`), is `bound i, N` + `gep` from
 ## `addr @G`; the twins select it. x86_64 declines `addr @G` of an array (`sx_addr` takes only a scalar
@@ -13502,6 +13637,7 @@ run_wat ir_option_ptr_local_twin 42
 run_x86 reject_enum_match_generic_deref 42
 run_x86 ir_deref_agg_call 42
 run_wat ir_deref_agg_call 42
+check_deref_call_arg
 run_x86 ir_deref_agg_read 42
 run_x86 ir_deref_folded_comp 42
 # #1837 — an immutable struct global passed by value (Functions §2.1, §4.1): the parent died with 139.
