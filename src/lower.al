@@ -2863,6 +2863,68 @@ global_needs_storage := fn(src : ptr(u8), d : Decl) -> bool {
   if local_is_mut(src, d.name_start) { return true }
   array_lit_info(d.value).is_a or fixed_array_byte_eek(src, d.name_start, d.name_len) != 0
 }
+## Can `ptr(d)` name a cell of immutable global `d` that is otherwise inlined (no `global_needs_storage`)?
+## A scalar or a struct literal whose initializer is foldable words, laid down as a `mut` one's would be.
+pub global_has_ro_cell := fn(src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.ret_tl != 0 or d.arity != 0 or global_needs_storage(src, d) { return false }
+  lower_layout::ex_is_foldable_word(d.value) or lower_layout::global_word_struct_cells(d) > 0
+}
+## #1706: the read-only static storage (Memory §2.3) of such a global, laid down where an address of it is
+## first taken. The guard writes it once per assembly file, however many functions ask and whichever trial
+## emission was rewound; the weak hidden symbol makes the copies of a split build one address.
+## A computed constant (`Q : u64 = 1000 / 7`, `B := A + 1`) has its value at its declared type there
+## (`x86_const_value`). Answers false, with nothing emitted, for a global whose words are not certain.
+pub emit_ro_global_cell := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.ret_tl != 0 or d.arity != 0 or global_needs_storage(src, d) { return false }
+  mut word : Option(i64) = Option(i64).None
+  if lower_layout::global_word_struct_cells(d) <= 0 {
+    word = x86_const_value(decls, src, d, a, 0)
+    match word { Some(v) => {}; None => { if not global_has_ro_cell(src, d) { return false } } }
+  }
+  push_str(sb, ".ifndef ")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  secn := global_section_name(src, d.name_start)
+  if secn.n != 0 {
+    push_str(sb, "\n  .pushsection ")
+    push_str(sb, str_at((src + secn.s), secn.n))
+    push_str(sb, ",\"a\",@progbits\n  .balign 8\n  .weak ")
+  } else { push_str(sb, "\n  .pushsection .rodata\n  .balign 8\n  .weak ") }
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, "\n  .hidden ")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, "\n")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, ":\n")
+  match word {
+    Some(v) => {
+      ## Two halves, low first: `push_int` of the least i64 would negate it.
+      ## unchecked-ok: the word's bit pattern, read unsigned to split it; every i64 has one.
+      u := unchecked bitcast(usize, v)
+      push_str(sb, "  .long ")
+      push_int(sb, i64(u % 4294967296))
+      push_str(sb, ", ")
+      push_int(sb, i64(u / 4294967296))
+      push_str(sb, "\n")
+    }
+    None => { emit_global_data_cells(d.value, sb, decls, src, a) }
+  }
+  push_str(sb, "  .popsection\n.endif\n")
+  true
+}
+## Push the address of the immutable global `[s, n)` names, when it has such a cell or a constant array's
+## storage. Answers false, with nothing emitted, for any other name.
+pub emit_ro_global_addr := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  md := lower_layout::ModSpan(s = GLOBAL_REF_MOD_S, l = GLOBAL_REF_MOD_L)
+  di := lower_layout::const_ref_decl(decls, src, s, n, md, GLOBAL_REF_MOD_SET)
+  if di < 0 { return false }
+  d := deref(lower_ctx::decl_get(decls, usize(di)))
+  if local_is_mut(src, d.name_start) { return false }
+  if not global_needs_storage(src, d) and not emit_ro_global_cell(sb, decls, src, d, a) { return false }
+  push_str(sb, "  leaq ")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, "(%rip), %rax\n  pushq %rax\n")
+  true
+}
 ## True if expr `v` is a bare `Var` naming a MUTABLE STRUCT global (`p := STATE`). Returns a BOOL (not
 ## a span) so the deep-stack CSpan fragility never bites; the caller recovers the struct span in its own
 ## frame via `struct_lit_info(mut_global_value(...))`. Used to bind + word-copy a whole-struct snapshot.

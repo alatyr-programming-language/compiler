@@ -142,6 +142,17 @@ pub op_is_div := fn(o : Op) -> bool {
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
+## Does `o` read or write memory at its `a` operand, a `load` or a `store`?
+pub op_is_access := fn(o : Op) -> bool {
+  match o {
+    OpLoad | OpStore => { true }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
+      | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
+      | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpBSwap
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
+  }
+}
 mode_is_hw := fn(m : Mode) -> bool {
   match m { MdHw => { true }; MdWrap | MdChk | MdNone => { false } }
 }

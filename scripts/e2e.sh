@@ -8798,7 +8798,7 @@ run issue1495_local_shadow_const_struct_expr 99
 ## not move because checked sema already equates the binding's type with the constant's, so `collect_slots`
 ## needs no matching edit. The same guard now also covers `emit_arg`'s `str`-constant arm, so a shadowing name
 ## passed straight as a call argument (`return g(M)`) sends the inner value (cases 10-12). A shadowed ARRAY or
-## ENUM constant is still wrong and is #1565; case 9 is only the unshadowed array arrival. Twelve classified
+## ENUM constant was #1565 (its own fixtures); case 9 is only the unshadowed array arrival. Twelve classified
 ## cases, four of them controls.
 ## REGISTERED x86_64 ONLY: the `str` rows trap on all three twins in BOTH the shadowed and the unshadowed
 ## spelling (aarch64 133, riscv64 133, wasm 134), so a cross-backend row would fold a separate pre-existing
@@ -11388,6 +11388,19 @@ check_ir_took issue1812_ptr_byte_array_local main
 ## #1565: a comment naming a fixed-array parameter function is no caller of it, so the plan leaves it to the
 ## IR (the parent held `f`, `c` and `s` to the legacy emitter and answered 1).
 check_ir_took issue1565_comment_names_callee f c s main
+## #1995, #1706: `ptr(G)` of a module global, `addr @G`; an immutable one's read-only cell is laid down where
+## its address is taken. The values ride each fixture's `## expect:`; these rows assert x86_64 selects the
+## address-takers from the IR (the parent refused each at `expr AddrOf`, and one `ptr(G)` sent the function,
+## and #1550's, #1565's, #1645's, #1665's and #1696's shapes with it, to the legacy emitter).
+check_ir_took issue1706_ptr_immutable_global there main
+check_ir_took issue1706_ptr_immutable_global_word main
+check_ir_took issue1550_str_boundary_beside_ptr_global main
+check_ir_took issue1565_array_shadow_beside_ptr_global f c main
+check_ir_took issue1565_enum_shadow f main
+check_ir_took issue1645_place_field_write_beside_ptr_global put_struct put_enum main
+check_ir_took issue1665_array_param_copy_beside_ptr_global rd main
+check_ir_took issue1696_place_args_beside_ptr_global by_param by_ptr by_elem main
+check_ir_took issue1837_struct_global_arg_beside_ptr_global sum twice main
 ## #2191: a call to an `@abi(syscall)` declaration, built from the shared IR on x86_64. wasm has no
 ## system calls and refuses the program (its row is in scripts/known-deviations.tsv).
 run ir_syscall_call 42

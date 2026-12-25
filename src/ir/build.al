@@ -5757,8 +5757,9 @@ ib_place_name := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usiz
   Option(IbPlace).None
 }
 ## Which module struct values `ib_global_struct` answers for: a `mut` one the IR addresses as a place
-## (#1639), an immutable one the IR reads whole from its literal (#1837), or either.
-IbGRead := enum { GrPlace, GrLit, GrWhole }
+## (#1639), an immutable one the IR reads whole from its literal (#1837), or either; `GrAddr` asks for one,
+## `mut` or not, whose address `ptr(G)` gives (#1995), under the `mut` one's layout test.
+IbGRead := enum { GrPlace, GrLit, GrWhole, GrAddr }
 ## The struct type of module value `gd` read as `rd`. Anything else answers None and the function falls
 ## back (D7). Asking emits nothing. The type is the global's annotation, else its struct-literal
 ## initializer's.
@@ -5784,14 +5785,16 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
       if ast::binding_is_comptime(src, d.name_start) { return Option(IbSt).None }
       lts := ast::local_type_span(src, d.name_start, d.name_len)
-      if not ast::local_is_mut(src, d.name_start) {
-        match rd { GrPlace => { return Option(IbSt).None }; GrLit => {}; GrWhole => {} }
+      mut lit := not ast::local_is_mut(src, d.name_start)
+      match rd { GrAddr => { lit = false }; GrPlace | GrLit | GrWhole => {} }
+      if lit {
+        match rd { GrPlace => { return Option(IbSt).None }; GrLit | GrWhole | GrAddr => {} }
         if not expr_present(d.value) or not lower_ctx::expr_is_struct_lit(d.value) { return Option(IbSt).None }
         if lower_layout::global_word_struct_cells(d) <= 0 { return Option(IbSt).None }
         if lts.n != 0 { return ib_struct_named(bp, a, lts.s, lts.n) }
         return ib_struct_named(bp, a, lower_ctx::expr_struct_lit_ns(d.value), lower_ctx::expr_struct_lit_nl(d.value))
       }
-      match rd { GrLit => { return Option(IbSt).None }; GrPlace => {}; GrWhole => {} }
+      match rd { GrLit => { return Option(IbSt).None }; GrPlace | GrWhole | GrAddr => {} }
       mut ts : usize = lts.s
       mut tn : usize = lts.n
       if tn == 0 and expr_present(d.value) and lower_ctx::expr_is_struct_lit(d.value) {
@@ -9082,7 +9085,7 @@ ib_deref_assign_ptr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
 ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr)) -> Option(VRegId) {
   match deref(pl) {
     Expr::Var(s, n) => {
-      if ib_names_global(bp, s, n) { return ib_no(bp, e, NyWhy.NwOutside) }
+      if ib_names_global(bp, s, n) { return ib_addr_global(bp, a, e, s, n) }
       bd : IbBind = ib_lookup(bp, s, n)
       match bd {
         BdAgg(fr, sd, ts, tn) => {
@@ -9128,7 +9131,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
-        BdNone => {}
+        BdNone => { return ib_addr_global(bp, a, e, s, n) }
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
@@ -9137,6 +9140,68 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
       | Expr::Loop => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
+}
+## `ptr(G)` of a module global (#1995, #1706): `addr @G`, its static storage (Memory §2.3), so every
+## `ptr(G)` in the program is one address. Only a global whose data cells are the layout a reader through
+## the pointer uses is admitted; any other falls back (D7).
+ib_addr_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usize, n : usize) -> Option(VRegId) {
+  gd : Option(u64) = ib_global_decl(bp, s, n)
+  match gd {
+    Some(x) => {
+      di := usize(x)
+      if ib_global_addressable(bp, a, di) {
+        k := ib_ty(bp, e)?
+        if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+        d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+        ga := ib_global_addr(bp, a, di, d)
+        return Option(VRegId).Some(ga)
+      }
+    }
+    None => {}
+  }
+  ib_no(bp, e, NyWhy.NwOutside)
+}
+## Do module value `di`'s data cells hold its declared type at the layout a pointer to it is read by? A
+## scalar: one word, whose low bytes are a narrower value (`ib_bx_deref`). An array: one word per element,
+## so an 8-byte element only (Types §6.4). A struct: `ib_global_struct`'s word image. Asking emits nothing.
+ib_global_addressable := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize) -> bool {
+  src := ib_b_src(bp)
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+  if ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) { return false }
+  if lower_layout::global_word_array_cells(d) > 0 {
+    ## An array of integer literals with no annotation has the default integer element (Types §3.2), one word.
+    ## One of `bool` or `char` literals has a one-byte element, which its cells do not lay out.
+    lt := ast::local_type_span(src, d.name_start, d.name_len)
+    if lt.n == 0 { return ib_lit_is_int(expr_arr_elem0(d.value)) }
+    eko : Option(IbKS) = ib_global_cell_ks(bp, d)
+    match eko { Some(ek) => { return ib_ks_word(ek) }; None => { return false } }
+  }
+  if ib_global_cell(bp, d) {
+    ## x86_64 gives an immutable global one cell for the program only over a foldable word (`global_has_ro_cell`).
+    if not ast::local_is_mut(src, d.name_start) and not lower_layout::ex_is_foldable_word(d.value) { return false }
+    lts := ast::local_type_span(src, d.name_start, d.name_len)
+    if lts.n == 0 or lower_layout::global_has_brand_cell(ib_b_decls(bp), src, d) { return true }
+    ko : Option(IbKS) = ib_name_ks(src, lts.s, lts.n)
+    match ko { Some(k) => { return not kty_is_float(k.ty) }; None => { return false } }
+  }
+  sto : Option(IbSt) = ib_global_struct(bp, a, Option(u64).Some(u64(di)), IbGRead.GrAddr)
+  match sto { Some(st) => { true }; None => { false } }
+}
+## The first element of the array literal `v`, or `v` itself when it is none or is empty.
+expr_arr_elem0 := fn(v : ptr(Expr)) -> ptr(Expr) {
+  match lower_layout::ex_array_lit_ehead(v) { Some(gq) => { (deref(arg_p(gq))).e }; None => { v } }
+}
+## Is the literal word `e` an INTEGER one: an integer literal, or arithmetic over one? A `char` literal is a
+## `Num` without a source span (`parser::char_lit_val`).
+ib_lit_is_int := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(v, s, n) => { n != 0 }
+    Expr::Bin(op, l, r) => { ib_lit_is_int(l) or ib_lit_is_int(r) }
+    Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
 }
 ## May the address of an IR-laid-out array local `ro` leave the function (#1995, Q4)? Element `i` is at
 ## `base + i * stride` (Types §6.4). A legacy-emitted reader of the pointee meets it only through

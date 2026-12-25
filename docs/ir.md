@@ -200,6 +200,11 @@ selector ever infers signedness, and there is no "unknown" default to drift.
 - **Frame objects** (`$k`) are per-function memory with a size and alignment: aggregate locals,
   address-taken scalars, spill-proof temporaries, sret buffers. `addr $k` yields their address.
 - **Globals and rodata** are symbols with a layout; `addr @sym` yields their address.
+  `ptr(G)` (#1995) is `addr @G` when the global's data cells are the layout a reader through the pointer
+  uses: a scalar, an array of 8-byte elements, or a struct of one word per field. x86_64 inlines an
+  immutable scalar or struct, so its read-only cell (Memory §2.3) is laid down where its address is taken,
+  once per program (#1706). A wasm global has no memory address: the wasm selector takes only a `load` or
+  `store` straight at `addr @G` and declines any other use of it.
   A `str` literal's bytes are one more such symbol: the builder decodes the literal's escapes once into
   the program's literal table, and `addr @str<k>` names entry `k` (#1576). Each selector places those
   bytes read-only — x86_64, aarch64 and riscv64 in `.rodata` under a label of the selected function,

@@ -497,12 +497,15 @@ sx_sym_decl := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(ptr(Decl)) {
 }
 ## `addr @g` of a module scalar: the address of the `.data` cell `emit_program` gives it, under the
 ## legacy global naming (`emit_mangled_def`, as `emit_global_label` spells it). A symbol without such a
-## cell whose value is not a certain word is refused.
+## cell is refused.
 ##
 ## `addr @str<k>` of a `str` literal (#1576): the address of its bytes, which `sx_lits` emits after
 ## the function under `sx_lit_lbl`.
 ##
-## #1992: a constant without a cell is read from one the function writes for it (`sx_const_cell`).
+## #1706: an immutable scalar or struct global is inlined where it is read, so it has a cell only where its
+## address is taken: one read-only cell for the program (`emit_ro_global_cell`). #1992: a constant whose
+## initializer that cell cannot hold is read from one the function writes for itself (`sx_const_cell`); the
+## builder takes no `ptr()` of such a constant (`ib_global_addressable`), so no address of it is seen.
 sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usize, a : rt::Arena) -> bool {
   if ir::opndk_is_lit(ir::i_ak(ip)) {
     sx_put(sb, "  leaq ")
@@ -514,7 +517,9 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
   match gdo {
     Some(gq) => {
       g : Decl = deref(gq)
-      if g.kind == lower_layout::DECL_KIND_VALUE and not g.is_fn and not global_needs_storage(x.src, g) { return sx_const_cell(sb, x, ip, i, g, a) }
+      if g.kind == lower_layout::DECL_KIND_VALUE and not g.is_fn and not global_needs_storage(x.src, g) and not global_has_ro_cell(x.src, g) {
+        return sx_const_cell(sb, x, ip, i, g, a)
+      }
       ## #1960: a folded `Option(ptr(T))` global is one word at its label too (the data emitter's `global_folded_span` arm).
       ## #1639: a struct global laid out as a run of one-word cells (`global_word_struct_cells`) is
       ## addressable too: `addr @G` names its first cell, and a field access adds the field's `8 * i`.
@@ -524,7 +529,9 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
       has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
-      if not has_cell or not global_needs_storage(x.src, g) { return false }
+      ## A read-only cell also holds a computed word (`Q : u64 = 1000 / 7`), when its value is certain.
+      if not has_cell and (global_needs_storage(x.src, g) or not sx_const_known(x, g, a)) { return false }
+      if not global_needs_storage(x.src, g) and not emit_ro_global_cell(sb, x.decls, x.src, g, a) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
       sx_put(sb, "(%rip), %rax\n")
@@ -552,6 +559,11 @@ sx_const_cell := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i
     }
     None => { false }
   }
+}
+## Does the compiler know the word constant `g` holds?
+sx_const_known := fn(x : SxX, g : Decl, a : rt::Arena) -> bool {
+  vo : Option(i64) = x86_const_value(x.decls, x.src, g, a, 0)
+  match vo { Some(v) => { true }; None => { false } }
 }
 sx_const_lbl := fn(in out sb : rt::StrBuf, x : SxX, i : usize) { sx_put(sb, ".Lxir"); sx_u(sb, x.fid); sx_put(sb, "_c"); sx_u(sb, i) }
 ## An ADDRESS operand into `r`: a `ptr` vreg's value, or a frame object's address.
