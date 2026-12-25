@@ -705,7 +705,16 @@ sx_sret := fn(x : SxX, d : Decl, a : rt::Arena) -> bool {
 ## The words of `d`'s result as legacy counts them, when legacy returns it through the hidden pointer:
 ## a struct's (`fn_returns_sret`), or an enum's tag and widest payload (`fn_returns_enum_sret`). Both
 ## sides of a call hold the IR's own count to this one, so neither writes past the other's object.
+##
+## An `@abi(c)` definition returns every struct over sixteen bytes so (System V class MEMORY, FN-9), the
+## same pointer in %rdi and back in %rax; its narrower structs cross in registers (`sx_agg_ret`).
 sx_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> Option(usize) {
+  if sx_is_c(src, d) {
+    if struct_decl_of(decls, src, d.ret_ts, d.ret_tl) < 0 { return Option(usize).None }
+    w := struct_words(decls, src, d.ret_ts, d.ret_tl, a)
+    if w > 2 { return Option(usize).Some(w) }
+    return Option(usize).None
+  }
   if fn_returns_sret(d, decls, src, a) { return Option(usize).Some(struct_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   if fn_returns_enum_sret(d, decls, src, a) { return Option(usize).Some(1 + enum_type_payload_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   Option(usize).None
@@ -837,6 +846,101 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
     None => { false }
   }
 }
+## ── an `@abi(c)` definition (System V AMD64, FN-9; #1992) ──
+##
+## Its parameters arrive where a C caller puts them, not where the internal convention does: a struct of
+## up to sixteen bytes by value in the next registers, one to a word, a wider one by value in
+## the caller's stack area, and a scalar the registers no longer hold there too. `abi_c_arg_disp` is the
+## one place that decides it, for `emit_fn` and here. The body reads a struct parameter through its
+## address, so a struct from registers is stored below the frame first, and one from the stack is read
+## where it lies: that copy belongs to the callee.
+sx_is_c := fn(src : ptr(u8), d : Decl) -> bool {
+  d.name_len != 0 and not d.is_generic and callee_is_abi_c(src, d.name_start, d.name_len)
+}
+## The declaration index of the function being selected, which the `abi_c_*` queries take.
+sx_c_idx := fn(x : SxX, d : Decl) -> Option(i64) {
+  cnt := rt::vec_len(deref(x.decls))
+  mut i : usize = 0
+  while i < cnt {
+    if deref(lower_ctx::decl_get(x.decls, i)).name_start == d.name_start { return Option(i64).Some(i64(i)) }
+    i = i + 1
+  }
+  Option(i64).None
+}
+## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature: its eightbytes
+## are integers. One holding a float stays with `emit_fn`, as the builder has no float yet, and so does the
+## two-`u8` struct, whose two bytes share one eightbyte. The words of a struct over sixteen bytes lie in
+## memory whatever they hold.
+sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
+  if struct_decl_of(x.decls, x.src, s, n) < 0 or lower_layout::std_struct_is_u8_pair(x.decls, x.src, s, n) { return false }
+  w := struct_words(x.decls, x.src, s, n, a)
+  if w > 2 { return true }
+  mut e : usize = 0
+  while e < w {
+    if abi_c_eightbyte_is_sse(x.decls, x.src, a, s, n, e) { return false }
+    e = e + 1
+  }
+  true
+}
+## Whether this selector places every parameter and the result of `d`: scalars that are not floats, and the
+## structs `sx_c_struct` admits. A `str`, an enum and a `...` rest stay with `emit_fn`.
+sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, a : rt::Arena) -> bool {
+  if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(d) { return false }
+  mut j : usize = 0
+  while j < np {
+    ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) {
+      if not sx_c_struct(x, ts.s, ts.n, a) { return false }
+    } else if callee_param_is_float(x.decls, x.src, a, ci, j) { return false }
+    j = j + 1
+  }
+  ir::fn_ret_words(x.f) == 0 or sx_c_struct(x, d.ret_ts, d.ret_tl, a)
+}
+## The words of the structs that arrive in registers: the space `sx_c_params` stores them in.
+sx_c_pool := fn(x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize) -> usize {
+  mut w : usize = 0
+  mut j : usize = 0
+  while j < np {
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) and not abi_c_arg_disp(x.decls, x.src, a, ci, j, h).on_stack {
+      w = w + abi_c_param_words(x.decls, x.src, a, ci, j)
+    }
+    j = j + 1
+  }
+  w
+}
+## Every parameter into its slot (`sx_fn_body` canonicalizes a narrow one after this, which a C caller
+## leaves with undefined high bits). `h` is 1 under a hidden result pointer, `lo` the offset of the first
+## free word below the frame's own.
+sx_c_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize, lo : i64) {
+  mut at := lo
+  mut j : usize = 0
+  while j < np {
+    p := abi_c_arg_disp(x.decls, x.src, a, ci, j, h)
+    stk := 16 + 8 * i64(p.swoff)
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) {
+      mut from := stk
+      if not p.on_stack {
+        w := abi_c_param_words(x.decls, x.src, a, ci, j)
+        mut e : usize = 0
+        while e < w {
+          sx_put(sb, "  movq "); emit_argreg(sb, p.ibase + e); sx_put(sb, ", "); sx_int(sb, at + 8 * i64(e)); sx_put(sb, "(%rbp)\n")
+          e = e + 1
+        }
+        from = at
+        at = at + 8 * i64(w)
+      }
+      sx_put(sb, "  leaq "); sx_int(sb, from); sx_put(sb, "(%rbp), %rax\n")
+      sx_stv(sb, SxR.XrAx, sx_slot(j))
+    } else if p.on_stack {
+      sx_put(sb, "  movq "); sx_int(sb, stk); sx_put(sb, "(%rbp), %rax\n")
+      sx_stv(sb, SxR.XrAx, sx_slot(j))
+    } else {
+      sx_put(sb, "  movq "); emit_argreg(sb, p.ibase); sx_put(sb, ", "); sx_int(sb, sx_off(sx_slot(j))); sx_put(sb, "(%rbp)\n")
+    }
+    j = j + 1
+  }
+}
+
 ## The label a selected function is defined under. `SlPlain`: the legacy mangled label of a plain
 ## function. `SlNarrow`: the IR-built copy of a function whose signature holds a narrow-element view,
 ## under `sx_nv_label` (no export alias: a foreign caller reaches the legacy one). `SlInst`: the generic
@@ -1144,9 +1248,26 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena
 ## (`sx_fn`); `np` is the parameter count, read there too.
 sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, np : usize, frame : i64) -> bool {
   sx_put(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n")
-  if frame != 0 { sx_put(sb, "  subq $"); sx_int(sb, frame); sx_put(sb, ", %rsp\n") }
-  ## #1813: the hidden result pointer arrives in %rdi and the parameters from %rsi on (`sx_sret`).
   sro : Option(i64) = x.sret
+  ## An `@abi(c)` definition stores the structs it receives in registers below its frame.
+  mut cio : Option(i64) = Option(i64).None
+  mut cw : usize = 0
+  mut ch : usize = 0
+  match sro { Some(so) => { ch = 1 }; None => {} }
+  if sx_is_c(x.src, d) {
+    cio = sx_c_idx(x, d)
+    match cio {
+      Some(ci) => {
+        if not sx_c_takes(x, d, ci, np, a) { return false }
+        cw = sx_c_pool(x, ci, np, a, ch)
+        cw = cw + cw % 2
+      }
+      None => { return false }
+    }
+  }
+  full := frame + 8 * i64(cw)
+  if full != 0 { sx_put(sb, "  subq $"); sx_int(sb, full); sx_put(sb, ", %rsp\n") }
+  ## #1813: the hidden result pointer arrives in %rdi and the parameters from %rsi on (`sx_sret`).
   mut srt := false
   match sro {
     Some(so) => {
@@ -1156,6 +1277,10 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
     None => {}
   }
   mut pi : usize = 0
+  match cio {
+    Some(ci) => { sx_c_params(sb, x, ci, np, a, ch, 0 - full); pi = np }
+    None => {}
+  }
   while pi < np {
     ro : Option(SxR) = sx_argreg_h(pi, srt)
     match ro {

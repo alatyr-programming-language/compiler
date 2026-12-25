@@ -6354,9 +6354,12 @@ check_ra_imm64_widen() {
 ## labels let a selected `std` instance lend its marker to a legacy fixture function emitted after it, and
 ## the row stayed green (#2032). So every label but a local `.L` one spends it.
 _ir_selected_names() { # asm-file prefix -> the selected functions whose label starts with PREFIX, without it
+  ## An `@export`ed function has its foreign label before its own: the labels up to the first instruction are
+  ## all names of one function.
   awk -v p="$2" '/^# ir: selected from the shared IR$/ { s = 1; next }
     /^[^[:space:]#.][^[:space:]]*:$/ || /^\.[^L][^[:space:]]*:$/ {
-      if (s && index($0, p) == 1) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$1" | tr '\n' ' '
+      if (s && index($0, p) == 1) { print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }; next }
+    /^[[:space:]]/ { s = 0 }' "$1" | tr '\n' ' '
 }
 check_ir_took() { # name, fn...
   local name="$1" src asm sel f
@@ -10677,6 +10680,11 @@ check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__typ
 ## legacy callers name (`emit_overload_def_suffix`); a call to one stays legacy (`ECallOverload`).
 run_x86 ir_overload_def 42
 check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool big__u64 big__u32
+## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
+## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
+run ir_abi_c_def 42
+check_ir_took ir_abi_c_def eight narrow mix far one two three
+check_ir_took naked_add main
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz

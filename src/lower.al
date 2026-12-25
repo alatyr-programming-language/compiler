@@ -34218,27 +34218,36 @@ pub set_x86_ir_select := fn() { X86_IR_SELECT = true }
 pub clear_x86_ir_select := fn() { X86_IR_SELECT = false }
 pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 ## Whether `d`'s code is reached through its bare mangled label `<module>__<name>` under the legacy
-## internal convention — the x86 IR selector's question for a function it defines or calls, answered
-## here because its parts live in sibling modules: a function `x86_def_label` admits that is not an
-## overload-set member (its label carries a signature suffix).
+## internal convention — the x86 IR selector's question for a function it calls, answered here because
+## its parts live in sibling modules: a function `x86_def_label` admits that is not an overload-set
+## member (its label carries a signature suffix) and not `@abi(c)` (another convention).
 x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  x86_def_label(src, d) and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  x86_def_label(src, d) and not callee_is_abi_c(src, d.name_start, d.name_len)
+    and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
 }
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
-## function with a body, not `@abi(naked)` or `@abi(c)` (no convention, or another one). A call still asks
-## `x86_plain_label`: the IR carries no overload resolution (`ECallOverload`).
+## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
+## its parameters and result (`sx_c_params`). A call still asks `x86_plain_label`: the IR carries no
+## overload resolution (`ECallOverload`).
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
-  not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)
+  not fn_is_naked(src, d.name_start, d.name_len)
 }
 ## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
 ## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
 ## defines the latter's trampoline under that same label and reads its parameters where any callee does
 ## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
 ## definition stays with `emit_syscall_fn`, so the selector never defines one.
+##
+## An `@abi(naked)` function that declares parameters is called where an ordinary one is, as `emit_fn`
+## calls it. Functions §6.4 makes both the parameters and the call ill-formed; the front end does not
+## refuse them yet (#2403), and until it does the two emitters agree.
 x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_FN and d.name_len != 0 and fn_is_naked(src, d.name_start, d.name_len) {
+    return extern_symbol(src, d.name_start, d.name_len).n == 0 and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  }
   if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
     return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
   }
