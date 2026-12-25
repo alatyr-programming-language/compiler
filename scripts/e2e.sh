@@ -7441,6 +7441,37 @@ EOF
   esac
 }
 
+## #1212 — a DIRECT `match` on `alloc::vec::get` through a type alias of a three-word struct. The shared IR
+## builds it; the legacy x86_64 emitter refuses it at the call and names what it refuses, so the program is
+## held here: `scripts/ir_diff.sh` compares both emitters over `test/`.
+issue1212_alias_vec_get_direct_held_test() {
+  local d="$T/issue1212_alias_vec_get_direct_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1212_alias_vec_get_direct_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue1212_alias_vec_get_direct.al" <<'EOF'
+Thread := std::thread::Thread
+
+main := fn() -> u64 {
+  match std::os::arena(65536) {
+    Ok(osa) => {
+      mut ar := std::os::region(ptr(osa))
+      mut v := alloc::vec::with_capacity(Thread, ptr(mut ar), 4)
+      r0 := alloc::vec::push(Thread, v, Thread(ctid_addr = 1, stack_base = 2, stack_len = 3))
+      match alloc::vec::get(Thread, ptr(v), 0) {
+        Some(t) => { if u64(t.stack_len) != 3 { return 3 } }
+        None => { return 2 }
+      }
+      42
+    }
+    Err(_) => { 1 }
+  }
+}
+EOF
+  local E2E_TEST="$d"
+  run_x86 issue1212_alias_vec_get_direct 42
+  legacy_reject_has issue1212_alias_vec_get_direct "truncates the scrutinee to its first word"
+}
+
 issue2315_expect_struct_held_test() {
   local d="$T/issue2315_expect_struct_held_test"
   rm -rf "$d"
@@ -11639,6 +11670,9 @@ check_ir_took ir_inst_ptr_app in_arena main put__i64 second__i64 take__i64
 ## #1994 slice 11: an instance's call, and its `size`, at the instance's own type parameter.
 run ir_inst_own_targ 42
 check_ir_took ir_inst_own_targ main wrap__u8 wrap__i16 wrap__ir_inst_own_targ__S swap2__u8__u32 both__u8__u32 size_of__u32
+## #1994 slice 12: instances whose struct or enum result names no type parameter.
+run ir_inst_plain_result 42
+check_ir_took ir_inst_plain_result main check__u8 check__u16 check__u32 tally__u8 tally__u32
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
@@ -15196,13 +15230,13 @@ run option_map_ufcs_struct 42
 build_reject_has reject_map_ufcs_direct_struct "match recv.map(f)"
 ## #1212 — `Option(T).Some(deref(p))` of a multi-word struct (`vec::get` / `try_at` / `pop`, a pointer
 ## parameter, a local store) delivered word 0 alone. NON-VACUOUS: on the parent `992bd767` (x86_64) the
-## fixture returns 100. The direct `match vec::get(S, …)` stays refused, now naming what it refuses, and
+## fixture returns 100. The direct `match vec::get(S, …)` is refused by the legacy emitter, naming what it refuses, and
 ## a payload wider than six words is refused at its constructor; both located (generated programs).
 run issue1212_option_deref_struct 42
-## #1212 / Modules §4.1 — `vec::get` through a type alias of a three-word struct keeps every field; the
-## direct `match` is refused, naming a direct `match` on a generic call. NON-VACUOUS: 3 on `cdcecb5c`.
+## #1212 / Modules §4.1 — `vec::get` through a type alias of a three-word struct keeps every field,
+## bound to a local first or matched directly. NON-VACUOUS: the direct form answered 3 on `cdcecb5c`.
 run_x86 issue1212_alias_vec_get 42
-build_reject_has issue1212_alias_vec_get_direct_reject "truncates the scrutinee to its first word"
+issue1212_alias_vec_get_direct_held_test
 issue1212_located_refusals_test
 issue1809_deref_arr_refusals_test
 run unwrap_bound_generic_call 42

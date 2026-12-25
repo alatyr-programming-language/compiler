@@ -241,6 +241,7 @@ aarch64	test/ir_inst_agg.al	run/133	#1187
 aarch64	test/ir_inst_by_place.al	run/139	#2294
 aarch64	test/ir_inst_enum_app.al	run/139	#2124
 aarch64	test/ir_inst_own_targ.al	run/133	#1193
+aarch64	test/ir_inst_plain_result.al	run/133	#1193
 aarch64	test/ir_inst_ptr_app.al	run/133	#1193
 aarch64	test/ir_inst_type_app.al	run/139	#2294
 aarch64	test/ir_lit_store.al	run/133	#1188
@@ -266,7 +267,6 @@ aarch64	test/issue1182_for_array_param_agg.al	run/133	#1201
 aarch64	test/issue1209_deref_bitcast_ptr_fields.al	run/133	#1188
 aarch64	test/issue1209_deref_bitcast_struct.al	run/133	#1188
 aarch64	test/issue1212_alias_vec_get.al	run/133	#577
-aarch64	test/issue1212_alias_vec_get_direct_reject.al	run/133	#577
 aarch64	test/issue1212_option_deref_struct.al	run/133	#1188
 aarch64	test/issue1228_call_field_subword.al	run/133	#1187
 aarch64	test/issue1230_ufcs_receiver_binding.al	run/133	#1200
@@ -918,6 +918,7 @@ riscv64	test/ir_inst_agg.al	run/133	#1187
 riscv64	test/ir_inst_by_place.al	run/139	#2294
 riscv64	test/ir_inst_enum_app.al	run/139	#2124
 riscv64	test/ir_inst_own_targ.al	run/133	#1193
+riscv64	test/ir_inst_plain_result.al	run/133	#1193
 riscv64	test/ir_inst_ptr_app.al	run/133	#1193
 riscv64	test/ir_inst_type_app.al	run/139	#2294
 riscv64	test/ir_lit_store.al	run/133	#1188
@@ -944,7 +945,6 @@ riscv64	test/issue1182_for_array_param_agg.al	run/133	#1201
 riscv64	test/issue1209_deref_bitcast_ptr_fields.al	run/133	#1188
 riscv64	test/issue1209_deref_bitcast_struct.al	run/133	#1188
 riscv64	test/issue1212_alias_vec_get.al	run/133	#577
-riscv64	test/issue1212_alias_vec_get_direct_reject.al	run/133	#577
 riscv64	test/issue1212_option_deref_struct.al	run/133	#1188
 riscv64	test/issue1228_call_field_subword.al	run/133	#1187
 riscv64	test/issue1230_ufcs_receiver_binding.al	run/133	#1200
@@ -1600,6 +1600,7 @@ wasm	test/ir_inst_agg.al	run/134	#1187
 wasm	test/ir_inst_by_place.al	run/134	#2294
 wasm	test/ir_inst_enum_app.al	run/134	#2124
 wasm	test/ir_inst_own_targ.al	run/134	#1193
+wasm	test/ir_inst_plain_result.al	run/134	#1193
 wasm	test/ir_inst_ptr_app.al	run/134	#1193
 wasm	test/ir_inst_type_app.al	run/134	#2294
 wasm	test/ir_lit_store.al	run/134	#1188
@@ -1625,7 +1626,6 @@ wasm	test/issue1181_slice_elem_for.al	run/134	#1187
 wasm	test/issue1182_annotated_view_local.al	run/134	#1288
 wasm	test/issue1182_for_array_param_agg.al	run/134	#1201
 wasm	test/issue1212_alias_vec_get.al	run/134	#1190
-wasm	test/issue1212_alias_vec_get_direct_reject.al	run/134	#1190
 wasm	test/issue1212_option_deref_struct.al	run/134	#1188
 wasm	test/issue1228_call_field_subword.al	run/134	#1187
 wasm	test/issue1230_ufcs_receiver_binding.al	run/134	#1186

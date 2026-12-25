@@ -1632,6 +1632,10 @@ names the instance at `Handle(u8)`; it named one at `Handle(T)`, which no call a
 names the type `T` is bound to there (`ib_own_targ`), and `size(T)` and `align(T)` ask about it. A type
 argument that only contains the parameter (`inner(Option(T), v)`) is still refused.
 
+**Slice 12 (a result that names no type parameter).** An instance may return a struct or enum written
+without a type parameter (`Result(usize, AllocError)`), when its spelling means the same in every module
+(`ib_inst_ret_arg`). The caller and the instance ask the same function, so both read one layout.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,

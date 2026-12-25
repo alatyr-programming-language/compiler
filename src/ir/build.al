@@ -2429,7 +2429,7 @@ ib_gen_call_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, 
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   if d.ret_tl == 0 or na != d.arity { return Option(IbSt).None }
   g : IbGenSub = ib_call_inst(bp, a, di, ah)
-  rao : Option(IbSpan) = ib_inst_agg_arg(ib_b_decls(bp), ib_b_src(bp), g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
+  rao : Option(IbSpan) = ib_inst_ret_arg(ib_b_decls(bp), ib_b_src(bp), g, d, a)
   match rao { Some(ra) => { return ib_agg_named(bp, a, ra.s, ra.n) }; None => {} }
   Option(IbSt).None
 }
@@ -2439,7 +2439,7 @@ ib_gen_call_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, 
 ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGenSub) -> Option(IbSt) {
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
-  rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
+  rao : Option(IbSpan) = ib_inst_ret_arg(decls, src, g, d, a)
   match rao {
     Some(ra) => {
       mut rfc := false
@@ -11718,7 +11718,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
     match rso {
       Some(rt0) => { rk = rt0.k; has_ret = true }
       None => {
-        rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
+        rao : Option(IbSpan) = ib_inst_ret_arg(decls, src, g, d, a)
         ## A pointer is one word whatever it points at (`ib_gen_ks` answers the caller the same).
         if ib_spells_ptr(src, d.ret_ts, d.ret_tl) {
           has_ret = true
@@ -11935,6 +11935,14 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
   if view_is_narrow(src, w.s, w.n) or enum_holds_narrow_view(decls, src, w.s, w.n, 0) { return Option(IbSpan).None }
   if not lower_layout::type_span_resolves_alike(decls, src, w.s, w.n, ms, ml, 4) { return Option(IbSpan).None }
   Option(IbSpan).Some(w)
+}
+## The struct or enum instance `g` of generic `d` returns: `ib_inst_agg_arg`'s answer, or `d`'s result as
+## written when it names no type parameter and means the same in every module (`Result(usize, AllocError)`).
+ib_inst_ret_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, d : Decl, in out a : rt::Arena) -> Option(IbSpan) {
+  full : IbSpan = ib_type_span_full(src, d.ret_ts, d.ret_tl)
+  if ib_names_tparam(src, g, full.s, full.n) { return ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a) }
+  if ib_targ_scalar(src, full.s, full.n) or not ib_targ_everywhere(decls, src, full.s, full.n) { return Option(IbSpan).None }
+  Option(IbSpan).Some(full)
 }
 ## The spelling `[s, s+n)` with each type parameter of `g` in it replaced by its written argument, in the
 ## IB_SYN arena, as a span rebased on `src`. `None` when an argument it names is neither a built-in scalar
