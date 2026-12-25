@@ -19892,7 +19892,7 @@ is_mod_mut_global := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
 ## either separate spans or an expression, so recover one root Var for all bounded aggregate paths.
 ## Pointers/deref places deliberately return no root: their mutability contract is a separate pointer
 ## tier and must not be guessed by this local-binding fence.
-sema_place_root_var := fn(e : ptr(Expr)) -> VSpan {
+pub sema_place_root_var := fn(e : ptr(Expr)) -> VSpan {
   match deref(e) {
     Expr::Var(s, n) => { VSpan(s = s, n = n) }
     Expr::Field(base, fs, fl) => { sema_place_root_var(base) }

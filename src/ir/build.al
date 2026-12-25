@@ -9318,9 +9318,14 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
           xo : Option(IbArr) = ib_arr_inf_of(bp, a, xn, xes, xen)
           if ib_arr_addr_agreed(xo) { return ib_addr_frame(bp, a, e, xf) }
         }
-        ## `ptr(xs)` of an array parameter would be the caller's place, which an `in` array is not
-        ## (Functions §4.1, #1632): refused.
-        BdArrRef(qv, qn, qes, qel) => {}
+        ## `ptr(xs)` of an array parameter: the address it arrived as (8-byte elements only,
+        ## `ib_arr_param_of`). For `out` / `in out` that is the caller's place (Functions §2.1); an `in` one
+        ## is immutable, so the pointer is a `ptr(T)` and reads the memory `xs[i]` reads.
+        BdArrRef(qv, qn, qes, qel) => {
+          qk := ib_ty(bp, e)?
+          if not kty_is_ptr(qk.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+          return Option(VRegId).Some(qv)
+        }
         BdVal(v, vts, vtn) => {}
         ## #2239: `ptr(p)` of an `out` / `in out` struct parameter — the caller's place (Functions §2.1),
         ## whose address the parameter arrived as. An `in` one whose address is taken is a local
@@ -9343,10 +9348,145 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         BdNone => { return ib_addr_global(bp, a, e, s, n) }
       }
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+    Expr::Index(xb, xi) => { return ib_addr_elem(bp, a, e, pl, xb, xi) }
+    Expr::Field(fb, fs, fl) => { return ib_addr_field(bp, a, e, pl, fb, fs, fl) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
+  }
+  ib_no(bp, e, NyWhy.NwOutside)
+}
+## `ptr(xs[i])` (Memory §4.1): the place the load `xs[i]` reads, under the same bound check (Types §6.4) —
+## a scalar element of an array local, parameter or field, or of a module global's word array; or a whole
+## element that is a WORD-tier struct (#1705). The array's stride must be one every reader steps by
+## (`ib_elem_addr_agreed`), because a pointer to an element is also how a run of them is handed over.
+ib_addr_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr), xb : ptr(Expr), xi : ptr(Expr)) -> Option(VRegId) {
+  k := ib_ty(bp, e)?
+  if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+  if ib_reads_global(bp, xb) {
+    gd : Option(u64) = ib_global_cells_decl(bp, xb)
+    match gd { Some(x) => { return ib_addr_elem_global(bp, a, e, pl, usize(x), xi) }; None => {} }
+  }
+  apo : Option(IbArrAt) = ib_arr_place(bp, a, xb)
+  match apo {
+    Some(ap) => {
+      if not ib_elem_addr_agreed(ap) or (ap.stride != 8 and ib_addr_writes(bp, pl)) { return ib_no(bp, e, NyWhy.NwOutside) }
+      x : IbIx = ib_arr_index(bp, a, ap, xi)
+      eo : Option(IbElem) = ib_arr_elem(bp, a, pl, ap, x)
+      match eo {
+        Some(el) => { return Option(VRegId).Some(ib_place_ptr(bp, a, IbPlace(bk = el.bk, bv = el.bv, di = 0, s = 0, n = 0, off = usize(el.off)))) }
+        None => { return Option(VRegId).None }
+      }
+    }
+    None => {}
+  }
+  ib_addr_struct(bp, a, e, pl)
+}
+## May the address of place `pl` be written through: is it spelled `ptr(mut …)`? The AST drops the marker,
+## so it is read as `sema::sema_addr_of_mut_immutable_span` reads it; a place with no root name counts as
+## written. A store through a pointer still moves a whole word (#549), over the neighbours of a narrower
+## element, so `ptr(mut bs[i])` of one is refused until that store has the element's width.
+ib_addr_writes := fn(bp : ptr(mut IbB), pl : ptr(Expr)) -> bool {
+  root := sema::sema_place_root_var(pl)
+  if root.n == 0 or ast::span_is_synthetic(root.s) { return true }
+  ast::local_is_mut(ib_b_src(bp), root.s)
+}
+## Whether `b` is a name that denotes a module value here: its span is one's own, or no binding of this
+## function has the name (Modules §3, #1565).
+ib_reads_global := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> bool {
+  s := lower_layout::ex_var_ns(b)
+  n := lower_layout::ex_var_nl(b)
+  if n == 0 { return false }
+  if ib_names_global(bp, s, n) { return true }
+  bd : IbBind = ib_lookup(bp, s, n)
+  match bd {
+    BdNone => { true }
+    BdVal(v, vts, vtn) => { false }
+    BdAgg(fr, sd, ts, tn) => { false }
+    BdMem(mf, mns) => { false }
+    BdMemRef(mrv, mrn) => { false }
+    BdArr(af, ats, atn) => { false }
+    BdArrI(xf, xn, xes, xen) => { false }
+    BdArrRef(qv, qn, qes, qel) => { false }
+    BdRef(rv, rsd, rts, rtn) => { false }
+    BdView(wf, wes, wen) => { false }
+    BdStr(sf) => { false }
+  }
+}
+## `ptr(G[i])` of module global `di`, a word array: `addr @G`, `bound i, N` for a runtime index, `gep`.
+ib_addr_elem_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr), di : usize, xi : ptr(Expr)) -> Option(VRegId) {
+  if not ib_global_addressable(bp, a, di) { return ib_no(bp, e, NyWhy.NwOutside) }
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+  cells := usize(lower_layout::global_word_array_cells(d))
+  ix : IbIx = ib_index_below(bp, a, cells, xi)
+  match ix {
+    IxLit(i) => {
+      ga := ib_global_addr(bp, a, di, d)
+      return Option(VRegId).Some(ib_place_ptr(bp, a, IbPlace(bk = OpndK.OkVReg, bv = i64(usize(ga)), di = 0, s = 0, n = 0, off = i * 8)))
+    }
+    IxVal(iv) => {
+      gv := ib_global_addr(bp, a, di, d)
+      return Option(VRegId).Some(ib_checked_gep(bp, a, pl, IbSeq.SqRef(gv, cells), iv, 8))
+    }
+    IxRefused => {}
+  }
+  Option(VRegId).None
+}
+## `ptr(s.f)` (Memory §4.1): the place the load `s.f` reads, `s` any struct place (`ib_place_of`). A
+## scalar field must be one 8-byte word in the native order: a legacy reader takes a narrower one's whole
+## slot (#549), and no plain pointer reads the other byte order. An array field needs an agreed stride, a
+## struct field the WORD tier.
+ib_addr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr), fb : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
+  k := ib_ty(bp, e)?
+  if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+  apo : Option(IbArrAt) = ib_arr_place(bp, a, pl)
+  match apo {
+    Some(ap) => {
+      if not ib_elem_agreed(ap.stride, ap.ty) { return ib_no(bp, e, NyWhy.NwOutside) }
+      return Option(VRegId).Some(ib_place_ptr(bp, a, IbPlace(bk = ap.bk, bv = ap.bv, di = 0, s = 0, n = 0, off = usize(ap.off))))
+    }
+    None => {}
+  }
+  so : Option(IbPlace) = ib_place_of(bp, a, fb)
+  match so {
+    Some(sp) => {
+      sto : Option(IbSt) = ib_place_st(bp, a, sp)
+      match sto {
+        Some(st) => {
+          sbo : Option(IbSub) = ib_field_agg(bp, a, st, fs, fl)
+          match sbo {
+            Some(sb) => {
+              if not ib_struct_word(bp, a, ib_sub_st(sb)) { return ib_no(bp, e, NyWhy.NwOutside) }
+              return Option(VRegId).Some(ib_place_ptr(bp, a, IbPlace(bk = sp.bk, bv = sp.bv, di = sb.di, s = sb.s, n = sb.n, off = sp.off + sb.off)))
+            }
+            None => {}
+          }
+          fo : Option(IbFld) = ib_field(bp, a, st, fs, fl)
+          match fo {
+            Some(fd) => {
+              if fd.be or not ib_ks_word(IbKS(ty = fd.ty, sg = fd.sg)) { return ib_no(bp, e, NyWhy.NwOutside) }
+              return Option(VRegId).Some(ib_place_ptr(bp, a, IbPlace(bk = sp.bk, bv = sp.bv, di = sp.di, s = sp.s, n = sp.n, off = sp.off + usize(fd.off))))
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  ib_no(bp, e, NyWhy.NwOutside)
+}
+## The address of the WORD-tier struct at place `pl`, whose `ptr` node is `e`.
+ib_addr_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr)) -> Option(VRegId) {
+  po : Option(IbPlace) = ib_place_of(bp, a, pl)
+  match po {
+    Some(p) => {
+      sto : Option(IbSt) = ib_place_st(bp, a, p)
+      match sto { Some(st) => { if ib_struct_word(bp, a, st) { return Option(VRegId).Some(ib_place_ptr(bp, a, p)) } }; None => {} }
+    }
+    None => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
 }
@@ -9419,7 +9559,7 @@ ib_lit_is_int := fn(e : ptr(Expr)) -> bool {
 ## admitted, and any other array stays refused (the function falls back), never guessed.
 ib_arr_addr_agreed := fn(ro : Option(IbArr)) -> bool {
   match ro {
-    Some(r) => { r.stride == 1 or r.stride == 8 }
+    Some(r) => { ib_stride_agreed(r.stride) }
     None => { false }
   }
 }
@@ -9430,6 +9570,20 @@ ib_arr_read_agreed := fn(ro : Option(IbArr)) -> bool {
     Some(r) => { ib_arr_addr_agreed(ro) and not kty_is_bool(r.ty) }
     None => { false }
   }
+}
+## The element strides the emitters step an integer array by (`ib_arr_addr_agreed`).
+ib_stride_agreed := fn(stride : usize) -> bool { stride == 1 or stride == 8 }
+## The same for an array element or field whose address leaves, and for one read through a pointer: not of
+## `bool` (`ib_arr_read_agreed`).
+ib_elem_agreed := fn(stride : usize, ty : Kty) -> bool { ib_stride_agreed(stride) and not kty_is_bool(ty) }
+## May the address of ONE element leave: as `ib_elem_agreed`, and not a signed byte's, which a legacy
+## `deref(p)` does not extend by its sign.
+ib_elem_addr_agreed := fn(ap : IbArrAt) -> bool {
+  mut ok := ib_elem_agreed(ap.stride, ap.ty)
+  if ok and ap.stride == 1 {
+    match ap.sg { SgS => { ok = false }; SgU | SgNone => {} }
+  }
+  ok
 }
 ib_addr_frame := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fr : FrameId) -> Option(VRegId) {
   k := ib_ty(bp, e)?
@@ -10872,7 +11026,8 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
               apo : Option(IbArr) = ib_arr_param_of(bp, a, pm)
               match apo {
                 Some(ar) => {
-                  if ib_is_taken(bp, pm.ns, pm.nl) { why.c = Construct.CSigParamTaken; return BuildOut.Refused }
+                  ## `ptr(xs)` is the address `xs` arrives as (#1995), at a stride every reader agrees on.
+                  if ib_is_taken(bp, pm.ns, pm.nl) and not ib_stride_agreed(ar.stride) { why.c = Construct.CSigParamTaken; return BuildOut.Refused }
                   av := new_param(f, a, Kty.KPtr, Sgn.SgNone)
                   ib_bind_arr_ref(bp, a, pm.ns, pm.nl, av, ar.n, pm.ts, pm.tl)
                 }
