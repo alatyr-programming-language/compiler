@@ -262,7 +262,10 @@ sx_canon := fn(in out sb : rt::StrBuf, r : SxR, ty : ir::Kty, sg : ir::Sgn) -> b
     KI16 => { sx_narrow(sb, sg, "  movswq ", w, q, "  movzwl ", w, dw) }
     KI32 => { sx_narrow(sb, sg, "  movslq ", dw, q, "  movl ", dw, dw) }
     KI64 | KBool | KPtr => { true }
-    KF32 | KF64 | KNone => { false }
+    ## An `f64` is its word; an `f32` is its encoding in the low half and zeros above, as every op that
+    ## writes one leaves it.
+    KF32 | KF64 => { true }
+    KNone => { false }
   }
 }
 ## A narrow extension: `<sext> src, dst` for a signed type, `<zext> src, dst` (a 32-bit write clears
@@ -477,6 +480,77 @@ sx_cmp := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool 
     }
     None => { false }
   }
+}
+## ── floating point (docs/ir.md §7.2, slice 8) ──
+## A float vreg's slot holds the value's encoding: an `f64` in the whole word, an `f32` in the low half
+## with the upper half zero. Operations go through %xmm0 at the value's own format, so an `f32` is
+## rounded once, at `f32`. SSE keeps subnormals and rounds to nearest, ties to even (Concurrency §7).
+
+## Load the float vreg operand `(k, v)` of type `ty` into `reg`.
+sx_fld := fn(in out sb : rt::StrBuf, reg : str, ty : ir::Kty, k : ir::OpndK, v : i64) -> bool {
+  match k {
+    OkVReg => {
+      sx_put(sb, sx_fmn(ty, "  movsd ", "  movss "))
+      sx_int(sb, sx_off(sx_slot(usize(v))))
+      sx_put(sb, "(%rbp), ")
+      sx_put(sb, reg)
+      sx_put(sb, "\n")
+      true
+    }
+    OkNone | OkImm | OkFrame | OkSym | OkFn | OkLabel | OkLit => { false }
+  }
+}
+## The spelling for `ty`: `d` for `f64`, `s` for `f32`.
+sx_fmn := fn(ty : ir::Kty, d : str, s : str) -> str { if ir::kty_eq(ty, ir::Kty.KF32) { return s }; d }
+## Store %xmm0, a value of float type `ty`, into `ip`'s destination, an `f32` with its upper half zero.
+sx_fst := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst), ty : ir::Kty) -> bool {
+  sx_put(sb, sx_fmn(ty, "  movq %xmm0, %rax\n", "  movd %xmm0, %eax\n"))
+  sx_strax(sb, ip)
+}
+## `fadd`, `fsub`, `fmul`, `fdiv`: `mn` is the instruction without its format suffix.
+sx_fbin := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst), mn : str) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if not sx_fld(sb, "%xmm0", ty, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  if not sx_fld(sb, "%xmm1", ty, ir::i_bk(ip), ir::i_bv(ip)) { return false }
+  sx_put(sb, "  ")
+  sx_put(sb, mn)
+  sx_put(sb, sx_fmn(ty, "sd", "ss"))
+  sx_put(sb, " %xmm1, %xmm0\n")
+  sx_fst(sb, ip, ty)
+}
+## `fext` (exact) and `fdemote` (rounded to nearest, ties to even): from `ip`'s source format to its own.
+sx_fcvt := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  from : ir::Kty = ir::i_from(ip)
+  if not sx_fld(sb, "%xmm0", from, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  sx_put(sb, sx_fmn(from, "  cvtsd2ss %xmm0, %xmm0\n", "  cvtss2sd %xmm0, %xmm0\n"))
+  sx_fst(sb, ip, ir::i_ty(ip))
+}
+## `fneg`: the sign bit flipped, whatever the value (a zero or a NaN included).
+sx_fneg := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  if not sx_lda(sb, SxR.XrAx, ip) { return false }
+  sx_put(sb, sx_fmn(ir::i_ty(ip), "  btcq $63, %rax\n", "  btcl $31, %eax\n"))
+  sx_strax(sb, ip)
+}
+## `fcmp`: `ucomis` leaves CF, ZF and PF set for an unordered pair, so `>` and `>=` read `seta`/`setae`,
+## `<` and `<=` compare the operands the other way round, and the equalities ask PF too: with a NaN
+## every relation is false and `!=` true (Concurrency §7.5).
+sx_fcmp := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if not sx_fld(sb, "%xmm0", ty, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  if not sx_fld(sb, "%xmm1", ty, ir::i_bk(ip), ir::i_bv(ip)) { return false }
+  ab := sx_fmn(ty, "  ucomisd %xmm1, %xmm0\n", "  ucomiss %xmm1, %xmm0\n")
+  ba := sx_fmn(ty, "  ucomisd %xmm0, %xmm1\n", "  ucomiss %xmm0, %xmm1\n")
+  match ir::i_cc(ip) {
+    CcEq => { sx_put(sb, ab); sx_put(sb, "  sete %al\n  setnp %cl\n  andb %cl, %al\n") }
+    CcNe => { sx_put(sb, ab); sx_put(sb, "  setne %al\n  setp %cl\n  orb %cl, %al\n") }
+    CcGt => { sx_put(sb, ab); sx_put(sb, "  seta %al\n") }
+    CcGe => { sx_put(sb, ab); sx_put(sb, "  setae %al\n") }
+    CcLt => { sx_put(sb, ba); sx_put(sb, "  seta %al\n") }
+    CcLe => { sx_put(sb, ba); sx_put(sb, "  setae %al\n") }
+    CcNone => { return false }
+  }
+  sx_put(sb, "  movzbl %al, %eax\n")
+  sx_strax(sb, ip)
 }
 ## The index of the declaration a symbol operand names.
 sx_sym_di := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(u64) {
@@ -1204,7 +1278,14 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
   ip := ir::fn_inst(x.f, i)
   o : ir::Op = ir::i_op(ip)
   match o {
-    OpConst | OpMov => { sx_move(sb, ip) }
+    OpConst | OpFConst | OpMov => { sx_move(sb, ip) }
+    OpFAdd => { sx_fbin(sb, ip, "add") }
+    OpFSub => { sx_fbin(sb, ip, "sub") }
+    OpFMul => { sx_fbin(sb, ip, "mul") }
+    OpFDiv => { sx_fbin(sb, ip, "div") }
+    OpFNeg => { sx_fneg(sb, ip) }
+    OpFCmp => { sx_fcmp(sb, ip) }
+    OpFExt | OpFDemote => { sx_fcvt(sb, ip) }
     OpAdd => { sx_arith(sb, x, ip, SxArith.XaAdd) }
     OpSub => { sx_arith(sb, x, ip, SxArith.XaSub) }
     OpMul => { sx_arith(sb, x, ip, SxArith.XaMul) }
@@ -1294,8 +1375,8 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
       true
     }
     OpSyscall => { sx_syscall(sb, x, ip) }
-    OpFConst | OpFnAddr | OpNot | OpNeg | OpTrunc | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg
-      | OpIToF | OpFToI | OpFExt | OpFDemote | OpCallInd
+    OpFnAddr | OpNot | OpNeg | OpTrunc
+      | OpIToF | OpFToI | OpCallInd
       | OpCallC | OpSwitch => { false }
   }
 }

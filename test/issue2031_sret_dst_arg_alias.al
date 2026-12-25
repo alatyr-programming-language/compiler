@@ -1,10 +1,10 @@
 ## #2031: `w = lsw(w)`, where `lsw` returns a struct of eight words or more and permutes its argument.
 ## The result is the reversed value, so `w.i` is 1 after the call and the program answers 42
 ## (Functions §4.1: an `in` aggregate is passed by reference to a copy, so the callee cannot see its
-## own result being written). Both functions hold a float local, which keeps them on the legacy x86_64
-## emitter. That emitter handed `w`'s address to the callee as the hidden result pointer and as the
+## own result being written). Both functions hold a float local, which kept them on the legacy x86_64
+## emitter until the shared IR built one (#1992). That emitter handed `w`'s address to the callee as the hidden result pointer and as the
 ## argument, so the callee read words it had already overwritten: x86_64 answered 9. It now refuses
-## the shape, located, until the shared IR builds such functions (scripts/known-deviations.tsv).
+## the shape, located; the shared IR builds both functions, and answers 42.
 W := struct {
   a : u64,
   b : u64,
