@@ -6155,6 +6155,58 @@ main := fn() -> u64 {
 EOF
   held_run_x86 issue1851_same_name 42 "$d"
 }
+## #1851 — a brand, like a struct, is told apart by the module that declares it: two brands of one name, and
+## a brand beside another module's struct of its name.
+issue1851_same_brand_test() {
+  local d="$T/issue1851_same_brand_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue1851_same_brand: scratch"; fail=1; return; }
+  cat > "$d/src/g.al" <<'EOF'
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+size_of := fn(T : type) -> usize { return size(T) }
+pub boxed := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+EOF
+  cat > "$d/src/k.al" <<'EOF'
+pub Id := brand(u64)
+pub Key := brand(u32)
+pub go := fn() -> u64 { return g::boxed(Id) }
+pub key := fn() -> u64 { return g::boxed(Key) }
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+pub Id := brand(Two)
+pub Key := struct { a : u64, b : u64, c : u64 }
+pub go := fn() -> u64 { return g::boxed(Id) }
+pub key := fn() -> u64 { return g::boxed(Key) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+main := fn() -> u64 {
+  if k::go() != 16 { return 1 }
+  if m::go() != 24 { return 2 }
+  if k::key() != 16 { return 3 }
+  if m::key() != 32 { return 4 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_same_brand 42 "$d"
+}
+## #1851 — a generic that calls itself at an ever larger type is refused where it writes that type.
+issue1851_growing_argument_test() {
+  local f="$T/issue1851_growing.al" out rc
+  cat > "$f" <<'EOF'
+grow := fn(T : type, n : u64) -> u64 {
+  if n == 0 { return 0 }
+  return grow(ptr(T), n - 1)
+}
+main := fn() -> u64 { return grow(u64, 3) }
+EOF
+  out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -qF 'return grow(ptr(T), n - 1)' <<< "$out" && grep -qF 'has no finite set of instances' <<< "$out"; then
+    echo "ok   issue1851_growing_argument: refused where it is written"
+  else
+    echo "FAIL issue1851_growing_argument: rc $rc, want a located refusal"; fail=1
+  fi
+}
 
 ## #2396: `size` and `align` of a type BUILT from the enclosing function's parameter (`size(Box(T))`) ask about
 ## the instance's type. The fold substituted a bare `T` only, so `width(Two)` answered 16 for 24 on both
@@ -10613,6 +10665,8 @@ limit_scope_multi
 issue516_root_module_test
 issue2396_size_of_composed_type_test
 issue1851_same_name_test
+issue1851_same_brand_test
+issue1851_growing_argument_test
 issue1851_composed_type_argument_test
 issue2395_size_type_param_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
