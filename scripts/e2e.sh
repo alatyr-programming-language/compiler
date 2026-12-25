@@ -7937,6 +7937,7 @@ emit_reject_has aarch64 global_enum_array_value_pos_reject "ENUM-element ARRAY G
 emit_reject_has riscv64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 build_reject_has global_enum_array_call_rhs_reject "module-level ENUM-element array GLOBAL"
 build_reject_has global_enum_array_for_in_reject "for x in <ENUM-element ARRAY GLOBAL>"
+run_x86 float_hex_value 42
 run float_global 42
 run print_float_global 42
 run enum_global 42
