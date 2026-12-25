@@ -1557,6 +1557,9 @@ v10_inst := fn(ip : ptr(mut IrInst), unch : bool) -> bool {
   true
 }
 
+## Whether an instruction is a checked operation, which V10 keeps out of an `unchecked` region.
+pub inst_is_checked := fn(ip : ptr(mut IrInst)) -> bool { op_has_mode(i_op(ip)) and mode_is_chk(i_md(ip)) }
+
 ## Every per-instruction rule, in rule order. `unch` is whether the instruction sits in an `unchecked`
 ## region (V10 needs the structure, which `verify_fn` tracks).
 check_inst := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst), unch : bool) -> VRule {

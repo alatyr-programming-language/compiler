@@ -188,6 +188,9 @@ IbB := struct {
   ct : ptr(mut WBuf),
   ## The statements copied with those names written out: (copy, original) pairs (`ib_ct_stmt`).
   ctl : ptr(mut WBuf),
+  ## How many `@inline` instances this body is substituted inside (`ib_inline_inst`); 0 for the function
+  ## itself. A substituted body does not own the function's `ret`.
+  inl : usize,
 }
 
 ## Record reads, copy-then-read (#792: an enum or bool field read straight through `deref(p)` is wrong
@@ -2221,7 +2224,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
 ##   type parameter is a pointer whatever the argument (`ptr(T)`); any other spelling that names a type
 ##   parameter (`Option(T)`, `[T; 4]`) is refused, and so is a signature type of another module that
 ##   does not resolve alike from here (#1731's rule, as `ib_sig_resolves_here`);
-## - the callee is not a member of an overload set, an extern, `@inline`, or guarded by `when`.
+## - the callee is not a member of an overload set, an extern, or guarded by `when`; an `@inline` one is
+##   substituted (`ib_inline_inst`).
 ## The value arguments are passed in order with the type arguments left out, as the legacy caller erases
 ## them. The result is checked against sema's record of the call, which substitutes the instance's
 ## arguments (docs/ir.md §3.8 item 8).
@@ -2242,10 +2246,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
   ## takes as many arguments as the call writes, or when it stands beside the callee in one module, which
   ## a qualified call reads as the function meant (`lower::generic_decl_of`).
   if ib_nongen_namesake_fits(decls, src, d, Option(usize).Some(na)) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericLegacy); return CallOut.CoRefused }
-  if expr_present(d.when_cond) or lower_attrs::fn_is_inline(src, d.name_start, d.name_len) {
-    ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric)
-    return CallOut.CoRefused
-  }
+  if expr_present(d.when_cond) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   if na != d.arity { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericImplicit); return CallOut.CoRefused }
   if na - ntp > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   ## The instance a target defines is the one its legacy instance pass collected, and that pass binds a
@@ -2343,6 +2344,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
       None => { break }
     }
   }
+  if lower_attrs::fn_is_inline(src, d.name_start, d.name_len) { return ib_inline_inst(bp, a, e, di, g, args, res, agg) }
   f := ib_b_f(bp)
   mut it := inst0(Op.OpCall)
   dnm := str_at((src + d.name_start), d.name_len)
@@ -2376,6 +2378,167 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
   }
   i0 := emit(f, a, it)
   CallOut.CoVoid
+}
+## The most `@inline` instances substituted one inside another. The marker on a recursive function is
+## ill-formed (Codegen §3.5 item 3), so this only bounds a body the check let through.
+IB_INLINE_MAX : usize = 8
+## Codegen §3.5 item 3: the instance `g` of the `@inline` generic `di` is substituted at the call `e`, never
+## called. `args` holds the value arguments, built left to right at the parameters' types, so each is
+## evaluated once and before the body, as for a call; `res` / `agg` is the call's result, as a plain call's.
+##
+## The body is built into the caller's function by a builder state of its own (`ib_b_new`): its names, loops,
+## module and type parameters are the callee's, so it cannot see or shadow a local of the caller. Its
+## records are the instance's (`rec_enter_inst`). Refused, with the caller:
+## - a parameter that is not a kernel scalar or a pointer passed by value;
+## - a `return` or a `?` anywhere but as the last statement (`IbB.inl`): the caller's `ret` is not its own;
+## - a checked operation at a call site inside the caller's `unchecked` region: the body is checked there
+##   too, and the IR has no checked region inside an unchecked one (V10).
+ib_inline_inst := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, g0 : IbGenSub, args : ptr(mut WBuf), res : Option(IbKS), agg : Option(IbSt)) -> CallOut {
+  bv : IbB = deref(bp)
+  src := bv.src
+  decls := bv.decls
+  d : Decl = deref(ib_decl_ptr(decls, di))
+  g := g0
+  t := g.t
+  tp : IbTps = ib_tps(decls, src, di, a)
+  mut ok := bv.inl < IB_INLINE_MAX and ib_inst_targ_ok(decls, src, t.ts, t.tl)
+  if tp.n >= 2 and not ib_inst_targ_ok(decls, src, t.ts2, t.tl2) { ok = false }
+  if tp.n >= 3 and not ib_inst_targ_ok(decls, src, t.ts3, t.tl3) { ok = false }
+  if ok and (ib_inst_spells_stmts(src, g, d.body_stmts) or (expr_present(d.value) and ib_inst_spells(src, g, d.value))) { ok = false }
+  io : Option(usize) = lower::mono_inst_index(src, d.name_start, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+  mut ii : usize = 0
+  match io { Some(x) => { ii = x }; None => { ok = false } }
+  if not ok { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
+  mut cb : IbB = ib_b_new(bv.f, bv.p, src, decls, d, di, a)
+  cb.gen = Option(ptr(IbGenSub)).Some(ptr(g))
+  cb.inl = bv.inl + 1
+  cp := ptr(mut cb)
+  was_on := lower_layout::type_ref_mod_on()
+  was_s := lower_layout::type_ref_mod_s()
+  was_l := lower_layout::type_ref_mod_l()
+  lower_layout::set_type_ref_module(d.mod_start, d.mod_len, lower::root_mod_s(), lower::root_mod_l())
+  rec_enter_inst(InstId(ii))
+  i0 := fn_ninst(bv.f)
+  mut out : CallOut = CallOut.CoRefused
+  if ib_inline_bind(cp, a, d, tp, g, args) { out = ib_inline_run(cp, a, d, res, agg) }
+  rec_leave()
+  if was_on { lower_layout::set_type_ref_module(was_s, was_l, lower::root_mod_s(), lower::root_mod_l()) } else { lower_layout::clear_type_ref_module() }
+  fb : IbB = deref(cp)
+  if fb.failed { ib_refuse(bp, fb.fail_c, fb.fail_w, Option(u64).Some(fb.fail_s)); return CallOut.CoRefused }
+  match out { CoRefused => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric) }; CoValue(v) => {}; CoVoid => {}; CoAgg(fr) => {} }
+  if bv.unch and ib_has_checked_op(bv.f, i0) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
+  out
+}
+## Bind the value parameters of the substituted `d` to the argument vregs, at the types the instance gives
+## them, as `ib_build_inst` binds an instance's own. False when one is outside the convention.
+ib_inline_bind := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, tp : IbTps, g : IbGenSub, args : ptr(mut WBuf)) -> bool {
+  bv : IbB = deref(bp)
+  ib_scan_stmts(bp, a, d.body_stmts)
+  ib_scan_opt(bp, a, d.value)
+  mut pp := d.params_head
+  mut k : usize = 0
+  mut j : usize = 0
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if k != tp.i1 and k != tp.i2 and k != tp.i3 {
+          if pm.pmode != 0 or ast::param_is_array(pm) { return false }
+          pto : Option(IbInstTy) = ib_inst_ty(bv.decls, bv.src, g, pm.ts, pm.tl)
+          match pto {
+            Some(pt) => {
+              mut bs := IbSpan(s = pt.s, n = pt.n)
+              if ib_spells_ptr(bv.src, pm.ts, pm.tl) {
+                psp : Option(IbSpan) = ib_sp(bp, a, pm.ts, pm.tl)
+                match psp { Some(ps0) => { bs = ps0 }; None => { return false } }
+              }
+              pv := VRegId(wb_get(args, j))
+              if ib_is_taken(bp, pm.ns, pm.nl) {
+                if not ib_ks_word(pt.k) { return false }
+                ib_mem_local(bp, a, pm.ns, pm.nl, pm.ns, pv)
+              } else {
+                ib_bind_typed(bp, a, pm.ns, pm.nl, pv, bs.s, bs.n)
+              }
+            }
+            None => { return false }
+          }
+          j = j + 1
+        }
+        k = k + 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+## Build the body of the substituted `d` and answer its value: the statements, then its tail or the value of
+## a `return` written last.
+ib_inline_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, res : Option(IbKS), agg : Option(IbSt)) -> CallOut {
+  mut val : Option(ptr(Expr)) = Option(ptr(Expr)).None
+  if expr_present(d.value) and not lower_layout::ex_is_no_tail(d.value) { val = Option(ptr(Expr)).Some(d.value) }
+  mut h : Option(ptr(mut Stmt)) = d.body_stmts
+  loop {
+    match h {
+      Some(hq) => {
+        if ib_b_failed(bp) or ib_b_term(bp) { return CallOut.CoRefused }
+        nx := stmt_next(hq)
+        ro : Option(ptr(Expr)) = ib_return_value(hq)
+        mut last := false
+        match ro { Some(rv) => { if not stmt_any(nx) { val = ro; last = true } }; None => {} }
+        if not last { ib_bs_one(bp, a, hq) }
+        h = nx
+      }
+      None => { break }
+    }
+  }
+  if ib_b_failed(bp) or ib_b_term(bp) { return CallOut.CoRefused }
+  match val {
+    Some(be) => {
+      match res {
+        Some(kr) => {
+          vo : Option(VRegId) = ib_value_at(bp, a, be, kr)
+          match vo { Some(v) => { return CallOut.CoValue(v) }; None => { return CallOut.CoRefused } }
+        }
+        None => {}
+      }
+      match agg {
+        Some(st) => {
+          oo : Option(IbObj) = ib_agg(bp, a, be, st)
+          match oo { Some(o) => { return CallOut.CoAgg(o.fr) }; None => { return CallOut.CoRefused } }
+        }
+        None => {}
+      }
+      ib_bs_expr(bp, a, be)
+      if ib_b_failed(bp) or ib_b_term(bp) { return CallOut.CoRefused }
+      return CallOut.CoVoid
+    }
+    None => {}
+  }
+  match res { Some(kr) => { return CallOut.CoRefused }; None => {} }
+  match agg { Some(st) => { return CallOut.CoRefused }; None => {} }
+  CallOut.CoVoid
+}
+## The value the statement `h` returns, when it is a `return` with one.
+ib_return_value := fn(h : ptr(mut Stmt)) -> Option(ptr(Expr)) {
+  st := deref(stmt_p(Stmt, h))
+  match st {
+    Stmt::Return(rv, nx) => { if expr_present(rv) and not lower_layout::ex_is_no_tail(rv) { return Option(ptr(Expr)).Some(rv) } }
+    Stmt::Assign | Stmt::ExprStmt | Stmt::If | Stmt::While | Stmt::Loop | Stmt::For | Stmt::Break | Stmt::Continue
+      | Stmt::Unchecked | Stmt::FieldAssign | Stmt::DerefAssign | Stmt::FieldPathAssign | Stmt::IndexAssign
+      | Stmt::Match | Stmt::IndexFieldAssign | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
+      | Stmt::AllocWith => {}
+  }
+  Option(ptr(Expr)).None
+}
+## Whether an instruction of `f` from the `from`-th on is a checked operation (V10).
+ib_has_checked_op := fn(f : ptr(mut IrFn), from : usize) -> bool {
+  mut i := from
+  while i < fn_ninst(f) {
+    if inst_is_checked(fn_inst(f, i)) { return true }
+    i = i + 1
+  }
+  false
 }
 ## The instance a call of generic `di` with arguments `ah` names: the written type arguments at the
 ## positions of its first three `: type` parameters (`ib_tps`), each substituting that parameter's name.
@@ -6166,6 +6329,9 @@ ib_try_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : 
   Option(IbObj).None
 }
 ib_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), st : IbSt, rt : IbSt, tk : u8, k : IbKS, agg : bool, sq : ptr(mut FieldDecl), fq : ptr(mut FieldDecl), rq : ptr(mut FieldDecl)) -> Option(IbObj) {
+  ## `?` returns from the function that writes it, which a substituted body is not.
+  bv0 : IbB = deref(bp)
+  if bv0.inl != 0 { return ib_no_obj(bp, e, NyWhy.NwOutside) }
   so : Option(i64) = ib_variant_disc(bp, a, st, sq)
   ro : Option(i64) = ib_variant_disc(bp, a, rt, rq)
   mut sidx : i64 = 0
@@ -10424,6 +10590,7 @@ ib_bs_tail_block := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : Option(ptr(m
 ## carries; the selector returns its words in the result registers.
 ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   bv : IbB = deref(bp)
+  if bv.inl != 0 { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, expr_span(e)); return }
   if bv.rn != 0 {
     if ib_ret_branches(bp, a, e) { return }
     ## #1622: a view result — the pair built in (or held by) a frame object, whose address `ret` carries.
@@ -11946,6 +12113,8 @@ ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Opti
 
 ib_bs_return := fn(bp : ptr(mut IbB), in out a : rt::Arena, rv : ptr(Expr)) {
   f := ib_b_f(bp)
+  bv : IbB = deref(bp)
+  if bv.inl != 0 { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None); return }
   if expr_present(rv) and not lower_layout::ex_is_no_tail(rv) {
     ib_ret_expr(bp, a, rv)
     return
@@ -12350,7 +12519,7 @@ ib_b_new := fn(f : ptr(mut IrFn), p : IrProg, src : ptr(u8), decls : ptr(rt::Vec
       lexit = wb_new(a, 8), lcont = wb_new(a, 8), lres = wb_new(a, 8), lhasres = wb_new(a, 8), lbroken = wb_new(a, 8),
       unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
       fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di,
-      gen = Option(ptr(IbGenSub)).None, syn = wb_new(a, 8), ct = wb_new(a, 8), ctl = wb_new(a, 8))
+      gen = Option(ptr(IbGenSub)).None, syn = wb_new(a, 8), ct = wb_new(a, 8), ctl = wb_new(a, 8), inl = 0)
 }
 ## The body of `d` into `f`, its parameters already bound in `bp`: the statements, the tail and the
 ## return, then `f` joins `p`. Shared by a plain function (`ib_build_one`) and a generic instance

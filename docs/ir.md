@@ -1035,7 +1035,7 @@ type arguments are inferred rather than written`), and each argument is a writte
 caller binds. At most three type parameters are allowed. With the type parameters replaced, every value
 parameter and the result must be a kernel scalar or a pointer passed by value, and not a float; any
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
-is not an extern, `@inline`, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
+is not an extern, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
 The legacy instance pass must bind the call to the same declaration (`lower::generic_decl_of`), and no
 non-generic function anywhere may share the name, because the legacy emitter may route such a call to
 that namesake (`nongen_type_match`). Both of those refusals are `… binds to another declaration`.
@@ -1669,6 +1669,13 @@ than `IB_CT_COPIES` copies stays with the target's own emission, as does a bound
 **Slice 17 (the size of an enum).** `size(T)` and `align(T)` of an enum are its layout's. With the store at
 the pointee sema recorded (`slot := f(T, …)`, `deref(slot) = x`) an instance builds `alloc::deque`'s slot
 helpers.
+
+**Slice 18 (an `@inline` generic).** The instance is substituted at the call (Codegen §3.5 item 3), by
+`ib_inline_inst`: its body is built into the caller with a builder state of its own, so its names, module, type
+parameters and records are the instance's and no local of the caller is visible to it. Each argument is built
+once, before the body. The caller is refused when a parameter is not a scalar or a pointer by value, when the
+body returns or uses `?` anywhere but in its last statement, and when a checked operation would land inside the
+caller's `unchecked` region (V10). This builds `Vec`'s element operations, which read through `vec_base`.
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own

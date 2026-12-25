@@ -238,6 +238,7 @@ aarch64	test/ir_global_folded_read.al	run/133	#1191
 aarch64	test/ir_global_word_cells.al	run/133	#1189
 aarch64	test/ir_if_str.al	run/133	#1184
 aarch64	test/ir_index_bytes.al	run/133	#1194
+aarch64	test/ir_inline_instance.al	run/133	#1193
 aarch64	test/ir_inst_agg.al	run/133	#1187
 aarch64	test/ir_inst_by_place.al	run/139	#2294
 aarch64	test/ir_inst_comptime_for.al	run/133	#1193
@@ -919,6 +920,7 @@ riscv64	test/ir_global_folded_read.al	run/133	#1191
 riscv64	test/ir_global_word_cells.al	run/133	#1189
 riscv64	test/ir_if_str.al	run/133	#1184
 riscv64	test/ir_index_bytes.al	run/133	#1194
+riscv64	test/ir_inline_instance.al	run/133	#1193
 riscv64	test/ir_inst_agg.al	run/133	#1187
 riscv64	test/ir_inst_by_place.al	run/139	#2294
 riscv64	test/ir_inst_comptime_for.al	run/133	#1193
@@ -1604,6 +1606,7 @@ wasm	test/ir_global_folded_read.al	run/134	#1961
 wasm	test/ir_global_word_cells.al	run/134	#1197
 wasm	test/ir_if_str.al	run/134	#1184
 wasm	test/ir_index_bytes.al	run/134	#1194
+wasm	test/ir_inline_instance.al	run/134	#1193
 wasm	test/ir_inout_scalar_param.al	run/134	#1692
 wasm	test/ir_inst_agg.al	run/134	#1187
 wasm	test/ir_inst_by_place.al	run/134	#2294

@@ -11859,6 +11859,12 @@ check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir
 issue2373_member_name_held_test
 issue2371_nested_comptime_for_held_test
 comptime_for_member_kind_held_test
+## #1994 slice 18: an `@inline` generic is substituted at its call sites, never called (Codegen 3.5 item 3).
+run ir_inline_instance 42
+check_ir_took ir_inline_instance main plain read__u64 read__u8
+if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
+  echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
+fi
 ## #1994 slice 17: a store through a pointer whose type only sema recorded, and `size`/`align` of an enum.
 run ir_store_recorded_pointee 42
 check_ir_took ir_store_recorded_pointee area last put__ir_store_recorded_pointee__Kind

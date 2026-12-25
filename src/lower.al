@@ -34628,6 +34628,26 @@ x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : us
     None => { false }
   }
 }
+## The position in mono's list of the instance of the generic declared at `at` (its name's offset) with
+## the written type arguments, which is the identity sema recorded its body under (`sema_inst_walk`).
+## Asked by the declaration's offset, not its index: a twin's declarations are a pruned copy of the ones
+## the list counts, with other indexes over the same source.
+pub mono_inst_index := fn(src : ptr(u8), at : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize) -> Option(usize) {
+  match MONO_INSTS {
+    Some(hp) => {
+      n := ivec_len(hp)
+      mut i : usize = 0
+      while i < n {
+        e := ivec_at(hp, i)
+        d := deref(lower_ctx::decl_get(mono_decls(), e.gi))
+        if d.name_start == at and inst_targ_eq(src, e.ts, e.tl, ts, tl) and inst_targ_eq(src, e.ts2, e.tl2, ts2, tl2) and inst_targ_eq(src, e.ts3, e.tl3, ts3, tl3) { return Option(usize).Some(i) }
+        i = i + 1
+      }
+      Option(usize).None
+    }
+    None => { Option(usize).None }
+  }
+}
 ## Mono's instance list (docs/ir-slice-1.md §8.1, prerequisite e1 of option A, §7). The x86 GENERICS
 ## pre-pass, moved here unchanged out of `emit_program` so the driver can run it once after parsing and
 ## BEFORE `sema::check_program` (sema needs the list to check each generic body per instance, step e2).
