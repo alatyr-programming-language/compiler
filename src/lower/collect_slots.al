@@ -228,7 +228,8 @@ collect_own_run := fn(slots : ptr(SVec), body : ptr(mut Stmt), kind : u8, src : 
 
 ## Put the slot of an outer local out of reach of the value-loop body `body` for each name declared there, in a
 ## nested block (`inner`) too: `hid` keeps the name's length and its entry. Where the body also uses the outer
-## local, the nested block that declares the name gets a run of its own (`mark_block`) and the slot stays.
+## local, the nested block that declares the name gets a run of its own (`mark_block`) and the slot stays. So
+## does a nested block that declares a name the body's own list declares: they are two locals.
 ## Returns the first declaration that needs the outer local in its own list, whose name is a compile-time one or
 ## a `for` variable's the body also uses, else 0.
 loop_locals_hide := fn(head : Option(ptr(mut Stmt)), inner : bool, body : ptr(mut Stmt), slots : ptr(SVec), hid : ptr(SVec), ctslots : ptr(SVec), src : ptr(u8)) -> usize {
@@ -241,7 +242,9 @@ loop_locals_hide := fn(head : Option(ptr(mut Stmt)), inner : bool, body : ptr(mu
         match deref(sq) {
           Stmt::Assign(ns, nl, _v, _nx) => {
             if not assign_is_reassign(src, ns, nl) {
-              if inner and stmts_use_name(Option.Some(body), src, ns, nl) {
+              if inner and list_declares(Option.Some(body), src, ns, nl) {
+                mark_block(ctslots, head)
+              } else if inner and stmts_use_name(Option.Some(body), src, ns, nl) {
                 ## without a slot of the name yet, a use of it is a constant's or a later local's
                 if slot_of(slots, src, ns, nl) >= 0 { mark_block(ctslots, head) }
               } else {
@@ -284,6 +287,28 @@ loop_locals_hide := fn(head : Option(ptr(mut Stmt)), inner : bool, body : ptr(mu
     }
   }
   bad
+}
+## Does the statement list `head` itself, not a block in it, declare a local of the name `[ns, ns+nl)`?
+list_declares := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  mut s : Option(ptr(mut Stmt)) = head
+  loop {
+    match s {
+      Some(sq) => {
+        match deref(sq) {
+          Stmt::Assign(ds, dl, _v, _nx) => {
+            if lower_ctx::streq(src, ds, dl, ns, nl) and not assign_is_reassign(src, ds, dl) { return true }
+          }
+          Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+            | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+        }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  false
 }
 ## Mark the statement list `head` for a run of its own: `collect_slots` collects it so when it gets there.
 mark_block := fn(cts : ptr(SVec), head : Option(ptr(mut Stmt))) {

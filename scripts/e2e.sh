@@ -7525,7 +7525,8 @@ AL
   mkdir -p "$d/nested_f64"
   cat > "$d/nested_f64/nested_f64.al" <<'AL'
 ## #2246, Control Flow §6, Declarations §6.1: a local declared in a block inside a value loop's body, beside
-## one of its name in a block before the loop, in an earlier `for` and `loop`, or outside and used there too. The
+## one of its name in a block before the loop, in an earlier `for` and `loop`, in the body itself, or outside
+## and used there too. The
 ## `f64` makes x86_64 lower each function from the syntax tree.
 
 P := struct { a : u64, b : u64 }
@@ -7580,11 +7581,25 @@ used := fn(z : f64) -> u64 {
   if w == 1.0 { return x + d - 1 }
   1
 }
+## A block that hides a local of the body itself.
+own := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  x : u64 = loop {
+    e : u64 = 30
+    if i == 0 { e : u64 = 5 ; i += e }
+    loop { e : u64 = 7 ; i += e ; break }
+    break e + i
+  }
+  if w == 1.0 { return x }
+  1
+}
 main := fn() -> u64 {
   if blocks(1.0) != 42 { return 1 }
   if ifs(1.0) != 42 { return 2 }
   if kept(1.0) != 42 { return 3 }
   if used(1.0) != 42 { return 4 }
+  if own(1.0) != 42 { return 5 }
   42
 }
 AL
@@ -7661,6 +7676,146 @@ main := fn() -> u64 {
   1
 }
 AL
+  mkdir -p "$d/defers"
+  cat > "$d/defers/defers.al" <<'AL'
+## #2246, Memory §5.8, Declarations §6.1: a deferred action uses the names in reach where its `defer` stands,
+## not those where the block is left: a local that hides an outer one, in each kind of block of a value loop,
+## and an outer local that a `break`, a `return` or a payload hides where it leaves. The program stays clear of
+## the prelude (`Option`), whose inline operators run a pending action early (#2362).
+## NON-VACUOUS: on `9ea480ac` the program answers 4.
+
+P := struct { a : u64, b : u64 }
+E := enum { Full(u64), Empty }
+mut SUM : u64 = 0
+add := fn(x : u64) { SUM = SUM + x }
+in_if := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    if d == 5 {
+      d : u64 = 40
+      defer add(d)
+    }
+    break 2
+  }
+  x
+}
+in_arm := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    match d {
+      5 => {
+        d : u64 = 40
+        defer add(d)
+      }
+      _ => { SUM = 1 }
+    }
+    break 2
+  }
+  x
+}
+in_for := fn() -> u64 {
+  d : u64 = 5
+  mut i : u64 = d
+  x : u64 = loop {
+    i += d
+    for k in 0..2 {
+      d : u64 = 20
+      defer add(d)
+    }
+    break 2
+  }
+  x
+}
+of_struct := fn() -> u64 {
+  d := P(a = 5, b = 1)
+  x : u64 = loop {
+    if d.a == 5 {
+      d := P(a = 30, b = 10)
+      defer add(d.a + d.b)
+    }
+    break 2
+  }
+  x
+}
+of_block := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    if d == 5 {
+      d : u64 = 40
+      defer {
+        e : u64 = d
+        add(e)
+      }
+    }
+    break 2
+  }
+  x
+}
+at_break := fn() -> u64 {
+  d : u64 = 5
+  mut i : u64 = 0
+  x : u64 = @label(o) loop {
+    e : u64 = 36
+    defer add(e)
+    i += d
+    loop {
+      e : u64 = 1
+      i += e
+      break o i
+    }
+    break 9
+  }
+  x
+}
+at_return := fn() -> u64 {
+  d : u64 = 40
+  if d == 40 {
+    defer add(d)
+    x : u64 = loop {
+      d : u64 = 2
+      if d == 2 { return d }
+      break 1
+    }
+    return x
+  }
+  9
+}
+at_payload := fn(o : E) -> u64 {
+  d : u64 = 40
+  loop {
+    defer add(d)
+    match o {
+      Full(d) => { return d }
+      Empty => { return 9 }
+    }
+  }
+  1
+}
+## A deferred expression that takes the ledger entry a deferred block has left.
+after_block := fn() -> u64 {
+  k : u64 = 1
+  if k == 1 { defer { add(1) } }
+  if k == 1 { defer add(39) }
+  2
+}
+total := fn(x : u64) -> u64 {
+  t := x + SUM
+  SUM = 0
+  t
+}
+main := fn() -> u64 {
+  if total(at_return()) != 42 { return 4 }
+  if total(in_if()) != 42 { return 1 }
+  if total(in_arm()) != 42 { return 2 }
+  if total(in_for()) != 42 { return 3 }
+  if total(of_struct()) != 42 { return 5 }
+  if total(of_block()) != 42 { return 6 }
+  if total(at_break()) != 42 { return 7 }
+  if total(at_payload(E.Full(2))) != 42 { return 8 }
+  if total(after_block()) != 42 { return 9 }
+  42
+}
+AL
   while read -r n want backends; do
     src="$d/$n/$n.al"
     for b in $backends; do
@@ -7704,8 +7859,9 @@ nested_f64 42 x86
 inlined 42 x86
 literals_f64 42 x86
 store_place 42 x86
+defers 42 x86
 ROWS
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 13 programs answer on their backends ($ran runs)"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 14 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 ## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
