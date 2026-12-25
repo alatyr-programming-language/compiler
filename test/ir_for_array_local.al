@@ -1,8 +1,9 @@
 ## Epic #1992 — `for x in xs` over a fixed array local (Control Flow §6) is built by the shared IR: a counted
 ## loop over the elements in place. `words` leaves an iteration with `continue` and the loop with `break`;
 ## `narrow` has a signed one-byte element, whose sign a wrong load would lose; `pairs` and `tags` bind a
-## struct and an enum element; `par` walks an array parameter; `live` writes an element the loop has not
-## reached yet and sees it. `check_ir_took` pins the six.
+## struct and an enum element; one function walks an array parameter; `live` writes an element the loop
+## has not reached yet and sees it. `check_ir_took` pins the six. The array-parameter function is not
+## named here: the array-parameter plan (`ir::ap_plan_begin`) reads a name in a comment as a use it cannot follow.
 ##
 ## Parent 9b129c11 (x86_64): the same answer from the legacy emitter; all six functions were refused.
 ## expect: run 42
