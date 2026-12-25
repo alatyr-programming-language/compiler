@@ -1116,7 +1116,7 @@ EOF
   ## or a struct laid out one word per field (IR-37: narrow fields too, `word`, and a narrow field written
   ## through the pointer, `fieldw`), is built. The parent refused it as a bare `expr Deref`. Every other
   ## cause names its own refusal: a byte-layout or `@packed` struct (`tier`, `packed`), an enum the
-  ## builder does not lay out (a `str` component), a scalar narrower than a word. IR-38 (#1786): a pointer
+  ## builder does not lay out (a floating-point component), a scalar narrower than a word. IR-38 (#1786): a pointer
   ## with no spelled type (a payload binding) takes the pointee sema recorded for the `deref` node, so
   ## `recorded` is built. IR-39 (#1786): a struct with an enum field of scalar components (`nested`) is
   ## built; a sub-word scalar inside a nested struct (`nestn`), an enum field whose payload is an
@@ -1125,7 +1125,7 @@ EOF
   local dw="$T/ir_deref_why.al"
   cat > "$dw" <<'EOF'
 P := struct { a : u64, b : [u8; 2] }
-U := enum { A(str), B }
+U := enum { A(f64), B }
 Q := enum { A, B(u64) }
 tier := fn(p : ptr(P)) -> u64 {
   v : P = deref(p)
@@ -1424,6 +1424,21 @@ check_ir_dev_verb() {
      && grep -q 'verify_failed=0$' "$rep"; then
     echo "ok   ir --modules #1772 bare callee: own, aliased and projected names built, an own overload set refused"
   else echo "FAIL ir --modules #1772 bare callee: rc=$rc"; grep -E '^fn (main|b)::' "$rep" | sed 's/^/     /'; fail=1; fi
+  # #2292: a name the calling module does not bind is its nearest ancestor's (Modules §3, MOD-16): declared
+  # there, two levels up, or imported by the ancestor. `other` declares each name too.
+  local b2292="$E2E_TEST/package/issue2292_ancestor_callee_ir/src" anc
+  "$CC" ir --modules "$b2292/main.al" "$b2292/geo.al" "$b2292/geo/child.al" "$b2292/geo/child/leaf.al" "$b2292/geo/tag.al" "$b2292/geo/tag/deep.al" "$b2292/lib.al" "$b2292/other.al" > "$rep" 2>/dev/null; rc=$?
+  ok=1
+  for anc in geo__child::by_near geo__child::by_own geo__child::by_imp geo__child__leaf::by_near geo__child__leaf::by_own geo__child__leaf::by_imp; do
+    grep -qx "fn $anc Built" "$rep" || ok=0
+  done
+  # A nearer brand of the name shadows the ancestor's function: such a call is never built as a call to it.
+  for anc in geo__tag::by_brand geo__tag::by_only geo__tag__deep::by_brand; do
+    grep -qF "fn $anc NotYet(call: bare name neither" "$rep" || ok=0
+  done
+  if [ "$rc" = 0 ] && [ "$ok" = 1 ] && grep -q 'verify_failed=0$' "$rep"; then
+    echo "ok   ir --modules #2292 ancestor callee: names an ancestor declares or imports are built"
+  else echo "FAIL ir --modules #2292 ancestor callee: rc=$rc"; grep '^fn ' "$rep" | sed 's/^/     /'; fail=1; fi
   # #1772, the shapes left out, asked of the builder directly (`ir --modules` does not stop at the
   # checker): a name the calling module `v` neither declares nor imports, which x86's resolver would
   # answer with another module's `helper`, and a parameter named like `u`'s own `helper` (it shadows
@@ -1436,7 +1451,7 @@ check_ir_dev_verb() {
   printf 'stray := fn(x : u64) -> u64 { helper(x) }\n' > "$w1772/v.al"
   "$CC" ir --modules "$w1772/u.al" "$w1772/v.al" "$w1772/p.al" "$w1772/q.al" > "$rep" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -qx 'fn u::user Built' "$rep" \
-     && grep -q '^fn v::stray NotYet(call: bare name the calling module neither declares nor imports' "$rep" \
+     && grep -q '^fn v::stray NotYet(call: bare name neither the calling module nor an ancestor declares or imports' "$rep" \
      && grep -q '^fn u::apply NotYet(call: callee is a value rather than a function declaration' "$rep"; then
     echo "ok   ir --modules #1772 bare callee: an unbound name and a shadowing parameter stay refused by name"
   else echo "FAIL ir --modules #1772 bare callee refusals: rc=$rc"; grep -E '^fn (u|v)::' "$rep" | sed 's/^/     /'; fail=1; fi
@@ -1458,8 +1473,8 @@ check_ir_dev_verb() {
 # (`overflow`, `bounds`, … §3.6), so `xbackend_diff.sh --sites` attributes a trap row on every backend
 # instead of borrowing aarch64's cause for riscv64's bare `ebreak`. Reads existing fixtures only.
 check_trap_names() {
-  local src="$E2E_TEST/agg_from_branch_arg.al" out="$T/trap_names" rc
-  [ -f "$src" ] || { echo "MISS agg_from_branch_arg: no $src"; fail=1; return; }
+  local src="$E2E_TEST/global_nested_struct_write.al" out="$T/trap_names" rc
+  [ -f "$src" ] || { echo "MISS global_nested_struct_write: no $src"; fail=1; return; }
   "$CC" aarch64 "$src" > "$out.a64" 2>/dev/null
   "$CC" riscv64 "$src" > "$out.rv" 2>/dev/null
   "$CC" wat "$E2E_TEST/accept_ann_str_binding.al" > "$out.wat" 2>/dev/null
@@ -6600,6 +6615,81 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
+## read by the other. The scratch copy gives each of them a float local, which the shared IR refuses; a
+## named function that is selected from the IR all the same fails the row, for it would cross nothing.
+ir_cross() { # name, want, fn...
+  local name="$1" want="$2" d="$T/ir_cross" f src out sel got
+  shift 2
+  mkdir -p "$d" || { echo "FAIL $name(ir-cross): scratch"; fail=1; return; }
+  src="$d/$name.al"; out="$d/$name.out"
+  awk -v names="$*" '
+    BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy : f64 = 0.5\n "); done++ }
+    { print }
+    END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
+  "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
+  [ -n "$sel" ] || { echo "FAIL $name(ir-cross): nothing selected from the IR"; fail=1; return; }
+  for f in "$@"; do
+    case " $sel" in *" $f "*) echo "FAIL $name(ir-cross): $f is still selected from the IR"; fail=1; return ;; esac
+  done
+  "$CC" -o "$out" "$src" >/dev/null 2>&1 || { echo "FAIL $name(ir-cross $*): compile/link"; fail=1; return; }
+  _e2e_exec "$out" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "$name(ir-cross $*)" "$got"; then return; fi
+  if [ "$got" = "$want" ]; then echo "ok   $name(ir-cross): $* on legacy, the rest from the IR: $got"; else echo "FAIL $name(ir-cross $*): got $got want $want"; fail=1; fi
+}
+
+## #2288: a struct payload an arm binds is a copy (Memory §5.9): an arm that assigns the matched variable does
+## not change it. The legacy emitter bound the variable's own storage, so the two emitters answer apart; the
+## program is therefore generated here and is not a corpus fixture (the IR differential counts those).
+ir_payload_copy_test() {
+  local d="$T/ir_payload_copy"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_payload_copy: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Pt := struct { x : u64, y : u64 }' \
+    'R := enum { RWords(u64), RPt(Pt), RNone }' \
+    'snap := fn() -> u64 {' \
+    '  mut r : R = R.RPt(Pt(x = 4, y = 1))' \
+    '  match r {' \
+    '    RPt(p) => { r = R.RPt(Pt(x = 9, y = 9)) ; return p.x * 10 + p.y }' \
+    '    RWords | RNone => { return 0 }' \
+    '  }' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  if snap() != 41 { return 1 }' \
+    '  42' \
+    '}' > "$d/ir_payload_copy.al"
+  local E2E_TEST="$d"
+  run ir_payload_copy 42
+  check_ir_took ir_payload_copy snap main
+}
+
+## #2289: a struct `if` with a parameter as a branch declares a copy of it (Memory §5.9). The legacy emitter's
+## program ended with a segmentation fault, so this one is generated here and is not a corpus fixture (the IR
+## differential counts those).
+ir_if_param_branch_test() {
+  local d="$T/ir_if_param_branch"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_if_param_branch: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Pt := struct { x : u64, y : u64 }' \
+    'area := fn(p : Pt) -> u64 { p.x * p.y }' \
+    'keep := fn(p : Pt, c : bool) -> u64 {' \
+    '  mut q := if c { p } else { Pt(x = 1, y = 1) }' \
+    '  q.x = 9' \
+    '  area(q) + p.x' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  if keep(Pt(x = 2, y = 3), true) != 29 { return 1 }' \
+    '  if keep(Pt(x = 2, y = 3), false) != 11 { return 2 }' \
+    '  42' \
+    '}' > "$d/ir_if_param_branch.al"
+  local E2E_TEST="$d"
+  run ir_if_param_branch 42
+  check_ir_took ir_if_param_branch area keep main
+}
+
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
 ## the annotated local. The source is generated in this row's private scratch directory, so this is a
 ## build-only regression with no corpus fixture and no oracle delta. The diagnostic is a legacy #752
@@ -10859,6 +10949,28 @@ run ir_str_eq_call 42
 check_ir_took ir_str_eq_call at kw either pick cnt main
 run ir_panic_str 1
 check_ir_took ir_panic_str at main
+## #2268: an enum whose struct payload has fields narrower than a word (Types §6.1, §6.2).
+run ir_enum_struct_narrow 42
+check_ir_took ir_enum_struct_narrow mk_o mk_f wrap_f ferr rd_o rd_f relay relay_err mk_b main
+ir_cross ir_enum_struct_narrow 42 mk_o mk_f ferr mk_b wrap_f
+ir_cross ir_enum_struct_narrow 42 rd_o rd_f relay relay_err
+ir_cross ir_enum_struct_narrow 42 main
+## #2288: a `str` payload (Types §7), and a struct or enum payload of a non-generic enum.
+run ir_enum_wide_payload 42
+check_ir_took ir_enum_wide_payload next name_of len_of is_one sname sval mk kval rval once main
+ir_cross ir_enum_wide_payload 42 name_of sname mk
+ir_cross ir_enum_wide_payload 42 len_of is_one sval kval rval
+ir_cross ir_enum_wide_payload 42 main
+ir_payload_copy_test
+## #2289: an `if` expression without a value, and one typed by its position (Control Flow §4).
+run ir_if_expr_forms 42
+check_ir_took ir_if_expr_forms note sel both arg pt opt some main
+run ir_if_str 42
+check_ir_took ir_if_str guard word wlen main
+ir_if_param_branch_test
+## #2293: a store of a literal sema records no type for takes the type of its place (Types §6.5).
+run ir_lit_store 42
+check_ir_took ir_lit_store fld nar cell glob none main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

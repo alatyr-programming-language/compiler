@@ -894,7 +894,7 @@ unannotated initializer of no aggregate type the builder lays out — split by t
 call result, a name, a field, element or pointee, a struct or enum literal, a `?`, an `if` / `match`).
 An initializer that is a call to no resolvable function takes the callee's own `call: …` cause
 (`ib_callee`), as `ib_agg_call_why` does. A label never holds a comma: the census reads the label up to
-the first `, `. The golden `ig_asgwhy` pins four of them, and the built store.
+the first `, `. The golden `ig_asgwhy` pins two of them, and the built stores.
 
 The alias refusal stands in for #1637. Every legacy caller passes an `in` aggregate argument as its own
 place, not as a copy. So with `inc := fn(in out p : P, x : P)`, a legacy `inc(s, s)` would let the
@@ -955,10 +955,13 @@ A **bare callee** (`f(…)`) that several modules declare is not an overload set
 overload set several bindings in **one** scope, and a module scope binds a name once (Modules §5,
 Declarations §6.2). The call means the function the calling module's own scope binds — its own
 declaration, or the declaration its import binding names (`f := M::f`, `(f, g) := M`; Modules §4.1,
-§4.1.1) (#1772). The builder takes it from the same resolver, `lower::resolve_callee_idx`, and only when
-`lower::bare_callee_own` confirms one of those two: the resolver's later steps (the ancestor ranking, the
-first-declared fallback) answer a name the module does not bind, and that answer is refused as `call:
-bare name the calling module neither declares nor imports`. A local or parameter of that name shadows
+§4.1.1) (#1772) — else the one its nearest ancestor binds the same way, for an ancestor's names are in
+scope unqualified (Modules §3, MOD-16) (#2292). The builder takes it from the same resolver,
+`lower::resolve_callee_idx`, and only when `lower::bare_callee_own` confirms that binding: the resolver's
+last step, the first-declared fallback, answers a name nothing in scope binds, and that answer is refused
+as `call: bare name neither the calling module nor an ancestor declares or imports`. A module nearer
+than the function's that binds the name to a type, a brand, a value or another alias shadows the function
+(Declarations §6.1), and the call is refused the same way; a listed projection of such a name is not seen yet. A local or parameter of that name shadows
 the module's function (Declarations §6.1) and is refused as a value callee. The three refusals above
 apply to the function the module binds as they do to a qualified callee: a call into the module's own
 overload set stays `several functions of that name (an overload set)`.

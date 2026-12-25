@@ -1784,8 +1784,8 @@ d_try_capture := fn(fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut
       ## VARS over ALL its statements + the trailing value. `unhandled` is set for a body construct not
       ## fully analyzed here (a `match` arm's binds); if so we DECLINE capture handling (the lambda
       ## lifts normally → sema rejects it if it truly captures — sound, just not-yet-supported).
-      mut caps := rt::Vec(data = rt::bump(deref(na), 32 * 8), len = 0, cap = 32)
-      mut locals := rt::Vec(data = rt::bump(deref(na), 32 * 8), len = 0, cap = 32)
+      mut caps := rt::vec_cap(deref(na), 32)
+      mut locals := rt::vec_cap(deref(na), 32)
       mut unhandled := false
       mut hardreject := false
       d_cap_locals(bh, na, ptr(locals), ptr(unhandled))
@@ -3853,7 +3853,7 @@ pub module_stem_refusal := fn(in out a : rt::Arena, paths : str) -> str {
 ## `module_stem_refusal` for one path `p`.
 d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
   scap := d_path_seps(p)
-  mut seps := rt::Vec(data = rt::bump(a, scap * 8), len = 0, cap = scap)
+  mut seps := rt::vec_cap(a, scap)
   mut bld := strbuf::strbuf(a, p.len * 2 + 256)
   push_module_name(bld, p, seps)
   ## unchecked-ok: a `str_at` view of one segment of the identity just built in `bld`.
@@ -4396,7 +4396,7 @@ d_manifest_pub_diag := fn(in out a : rt::Arena, manifest : str) {
   k1 := rt::fd_str(2, str_at(MANIFEST_BIND_P, MANIFEST_BIND_N))
   k2 := rt::fd_str(2, "' must be private; `pub` is not allowed on a Package handle in ")
   k3 := rt::fd_str(2, manifest)
-  return rt::fd_str(2, "\n")
+  k4 := rt::fd_str(2, "\n")
 }
 
 ## Render the Semantic duplicate without pretending the child file was an AST declaration.  Both
@@ -4411,7 +4411,7 @@ d_manifest_duplicate_diag := fn(in out a : rt::Arena, manifest : str) {
   k3 := rt::fd_str(2, manifest)
   k4 := rt::fd_str(2, " conflicts with child module ")
   k5 := rt::fd_str(2, str_at(MANIFEST_CHILD_P, MANIFEST_CHILD_N))
-  return rt::fd_str(2, "\n")
+  k6 := rt::fd_str(2, "\n")
 }
 
 ## Add the internal `Package { version : str }` type and one private const handle for a package-owned
@@ -5004,7 +5004,7 @@ d_manifest_set_sema_modules := fn(pv : rt::Vec, name_start : rt::Vec, name_len :
     return
   }
   cap := rt::vec_len(pv) * 2 + 2
-  mut owned := rt::Vec(data = rt::bump(tar, cap * 8), len = 0, cap = cap)
+  mut owned := rt::vec_cap(tar, cap)
   mut k : usize = 0
   while k < rt::vec_len(pv) {
     if d_manifest_owned_path(rt::svec_str_get(pv, k)) {
@@ -5138,7 +5138,7 @@ read_file_into := fn(in out sb : strbuf::StrBuf, in out scratch : rt::Arena, pat
     available := sb.cap - sb.len
     mut chunk : usize = 8192
     if available < chunk { chunk = available }
-    nr := rt::sys_read(0, ufd, sb.data + sb.len, chunk)   ## read(fd, sb.data+sb.len, min(8192, available))
+    nr := rt::sys_read(0, ufd, rt::sb_addr(sb) + sb.len, chunk)   ## read(fd, sb.data+sb.len, min(8192, available))
     if nr <= 0 {
       done = true
     } else {
@@ -7445,7 +7445,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   rt::arena_init(tokar, 536870912)
   ## scan the newline-joined path list into an rt `str`-vector for random access by module index
   pbase := paths.ptr
-  mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
+  mut pv := rt::vec_cap(tar, 256)
   mut si : usize = 0
   mut seg : usize = 0
   while si <= paths.len {
@@ -7461,10 +7461,10 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   }
   n := rt::vec_len(pv)
   mut bld := strbuf::strbuf(tar, 16777216)
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut mod_start := rt::vec_cap(tar, n)
+  mut mod_len := rt::vec_cap(tar, n)
   scap := d_sep_cap(pv)
   mut seps := rt::Vec(data = rt::bump(tar, scap * 8), len = 0, cap = scap)   ## #1808: the module tree
   mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
@@ -7965,7 +7965,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## OUTPUT must not change.
   fmns := strbuf::buf_len(bld)
   fscap := d_path_seps(path)
-  mut fseps := rt::Vec(data = rt::bump(tar, fscap * 8), len = 0, cap = fscap)
+  mut fseps := rt::vec_cap(tar, fscap)
   push_module_name(bld, path, fseps)
   fmnl := strbuf::buf_len(bld) - fmns
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
@@ -8206,7 +8206,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   mut tokar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(tokar, 536870912)
   pbase := paths.ptr
-  mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
+  mut pv := rt::vec_cap(tar, 256)
   ## Keep the anonymous root first so the existing final-module entry convention is unchanged.
   mut manifest := d_manifest_path(tar)
   mut direct_root_manifest := false
@@ -8245,10 +8245,10 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     }
   }
   mut bld := strbuf::strbuf(tar, 16777216)
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut mod_start := rt::vec_cap(tar, n)
+  mut mod_len := rt::vec_cap(tar, n)
   scap := d_sep_cap(pv)
   mut seps := rt::Vec(data = rt::bump(tar, scap * 8), len = 0, cap = scap)   ## #1808: the module tree
   mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
