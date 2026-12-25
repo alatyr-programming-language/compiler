@@ -5615,6 +5615,65 @@ EOF
   if [ "$got" = 42 ]; then echo "ok   issue1916_const_heads: 42"; else echo "FAIL issue1916_const_heads: got $got want 42"; fail=1; fi
 }
 
+## #2336 / Functions §1.4 (FN-7): a method call reaches the function of its receiver's type, also when the
+## receiver is a local that a generic call returned and another module declares a generic of the same name
+## after the right one (`alloc::deque`, `alloc::vec` and `base::alloc` each declare `free`). Parent e2e1f620:
+## the link failed, "undefined reference to `alloc__vec__free__u64'". `written` is a control, 42 there too:
+## `v.pk(u8, 5)` writes the type argument, so the collected instance is `b::pk`, not the receiver's `z::pk`.
+## Rows and not fixtures: the shared IR does not build their `main` yet (#1994).
+issue2336_receiver_namesake_test() {
+  local d="$T/issue2336_receiver_namesake_test" got
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue2336_receiver_namesake: scratch"; fail=1; return; }
+  cat > "$d/one.al" <<'EOF'
+vec := alloc::vec
+deque := alloc::deque
+main := fn() -> u64 {
+  mut m := std::os::arena(65536).expect("arena")
+  mut ar := m.region()
+  mut v := vec::new(u64, ptr(ar))
+  x := v.push(40)
+  mut d := deque::deque(u64, ptr(ar), 4)
+  y := d.push_back(2)
+  n := vec::at(u64, ptr(v), 0) + deque::dq_len(u64, ptr(d))
+  f := v.free()
+  g := d.free()
+  h := base::alloc::allocate(ar, u8, 8, 8)
+  return n + 1
+}
+EOF
+  if ( cd "$d" && "$CC" one.al > one.s ) 2>/dev/null && as "$d/one.s" -o "$d/one.o" && ld "$d/one.o" -o "$d/one" 2>/dev/null; then
+    _e2e_exec "$d/one" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure issue2336_receiver_namesake "$got"; then return; fi
+  else got=build; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_receiver_namesake: 42"; else echo "FAIL issue2336_receiver_namesake: got $got want 42"; fail=1; fi
+  cat > "$d/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  cat > "$d/src/b.al" <<'EOF'
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub pk := fn(b : Box(u64), T : type, x : T) -> u64 { return b.v + 34 + u64(x) }
+EOF
+  cat > "$d/src/z.al" <<'EOF'
+pub Bag := fn(T : type) -> type { struct { a : T, b : T } }
+pub mk := fn(T : type, x : T) -> Bag(T) { return Bag(T)(a = x, b = x) }
+pub pk := fn(T : type, b : b::Box(T), p : u64, q : u64) -> u64 { return 1 }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+main := fn() -> u64 {
+  v := b::mk(u64, 3)
+  h := z::mk(u64, 1)
+  return v.pk(u8, 5)
+}
+EOF
+  ( cd "$d" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL issue2336_written_type_arg: build"; fail=1; return; }
+  _e2e_exec "$d/target/debug/prog" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure issue2336_written_type_arg "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_written_type_arg: 42"; else echo "FAIL issue2336_written_type_arg: got $got want 42"; fail=1; fi
+}
+
 build_profile_flags_test() {
   # (1) fold bool flags + bare integer value
   pd="$T/e2e_pflags"; rm -rf "$pd"; mkdir -p "$pd/src"
@@ -9563,6 +9622,7 @@ single_file_start_test
 manifest_limits_ceiling_test
 manifest_limits_qualified_package_test
 issue1916_const_heads_held_test
+issue2336_receiver_namesake_test
 build_profile_flags_test
 # a SINGLE-FILE package: package.al is the whole program - the entry, a helper fn and a mutable
 # global are all ROOT-LEVEL and therefore unprefixed.
