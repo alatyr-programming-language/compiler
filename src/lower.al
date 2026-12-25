@@ -16629,6 +16629,8 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
       SfBytesView => { return convert_acc(pagg == false and pt == "str") }
       SfI64 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 8, signed = true), pi)) }
       SfU8 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 1, signed = false), pi)) }
+      ## a tuple literal: its class alone, below
+      SfTupleLit => {}
     }
   }
   ## No spelling: the value type alone. It cannot tell a brand from its representation, so an integer,

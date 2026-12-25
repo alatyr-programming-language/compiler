@@ -3552,7 +3552,7 @@ ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
 ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
   bv : IbB = deref(bp)
   f : SpellForm = sp.form
-  match f { SfText => {}; SfBytesView | SfI64 | SfU8 => { return IbRecPt.RpNone } }
+  match f { SfText => {}; SfBytesView | SfI64 | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
   if sema::sema_spell_unbound(sp, bv.src) { return IbRecPt.RpNone }
   wm : sema::SpanMod = sema::sema_span_module(bv.decls, bv.src, sp.s)

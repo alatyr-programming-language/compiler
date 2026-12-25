@@ -12047,6 +12047,33 @@ sema_vty_ctx := fn(e : ptr(Expr), s : usize, n : usize, decls : ptr(rt::Vec), sr
   if ir::vty_is_int(t) { sema_vty_push(e, t) }
   el := lower_layout::arr_field_elem_span(src, s, n)
   if el.n != 0 { sema_vty_elems_ctx(e, el.s, el.n, decls, src) }
+  if str_at((src + s), 1) == "(" { sema_vty_parts_ctx(e, s, decls, src) }
+}
+## Each component of the tuple literal `e` takes the type its position has in the tuple type at `s`
+## (Types §6.1) as its context.
+sema_vty_parts_ctx := fn(e : ptr(Expr), s : usize, decls : ptr(rt::Vec), src : ptr(u8)) {
+  match deref(e) {
+    Expr::ArrayLit(cnt, ah) => {
+      mut g : Option(ptr(mut Arg)) = ah
+      mut k : usize = 0
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            ta := typearg_at(src, s, 0, k)
+            if ta.n != 0 { sema_vty_ctx(ga.e, ta.s, ta.n, decls, src) }
+            k += 1
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
 }
 ## Each element of the array literal `e` takes the element type `[s, s+n)` as its context.
 sema_vty_elems_ctx := fn(e : ptr(Expr), s : usize, n : usize, decls : ptr(rt::Vec), src : ptr(u8)) {
@@ -12127,6 +12154,8 @@ sema_spell_bytes_view := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = 
 ## The native signed integer an unannotated literal defaults to (Types §9.1), which no text spells.
 sema_spell_u8 := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfU8, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None) }
 sema_spell_i64 := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfI64, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None) }
+## The type of the tuple literal `e`, whose components have types of their own.
+sema_spell_tuple_lit := fn(e : ptr(Expr)) -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfTupleLit, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).Some(e)) }
 ## The text `[s, s+n)` read in the scope `env` is read in: the same generic declaration and instance.
 sema_spell_in := fn(s : usize, n : usize, env : ir::TySpell) -> ir::TySpell {
   if n == 0 { return sema_spell_none() }
@@ -12149,6 +12178,88 @@ sema_spell_unwrap := fn(sp : ir::TySpell) -> ir::TySpell {
   ir::TySpell(s = sp.s, n = sp.n, form = sp.form, layers = sp.layers / 4, ed = sp.ed, he = sp.he, call = sp.call)
 }
 sema_spell_array_of := fn(el : ir::TySpell) -> ir::TySpell { sema_spell_wrap(el, 2) }
+## The elements of an unannotated `[1, 2, 3]` or `(1, 2, 3)` have no context from outside. An array's have one
+## type, so a literal-only one takes the first typed element's, and with no typed one the native signed
+## integer (Types §9.1); each component of a tuple is on its own.
+sema_vty_push_lits := fn(e : ptr(Expr), src : ptr(u8)) {
+  match deref(e) {
+    Expr::ArrayLit(cnt, ah) => {
+      mut t : ir::VTy = ir::vty_s(8)
+      mut g : Option(ptr(mut Arg)) = ah
+      if sema_arraylit_is_array(ah, src) {
+        loop {
+          match g {
+            Some(gq) => {
+              ga := deref(arg_p(gq))
+              et : ir::VTy = sema_sty_get(ga.e)
+              if ir::vty_known(et) { t = et; break }
+              g = ga.next
+            }
+            None => { break }
+          }
+        }
+      }
+      g = ah
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            if ir::vty_is_int(t) { sema_vty_push(ga.e, t) }
+            sema_vty_push_lits(ga.e, src)
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+}
+## The value stored by `b[i] = v` or `b.N = v` takes the type of that element or component as its context
+## (Declarations §3.4: the target place).
+sema_vty_elem_store_ctx := fn(b : ptr(Expr), i : ptr(Expr), v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) {
+  if not ir::sty_on() { return }
+  bsp : ir::TySpell = sema_sty_spell_get(b)
+  mut esp : ir::TySpell = sema_spell_tuple_part(bsp, i, decls, src)
+  if not sema_spell_known(esp) { esp = sema_spell_elem(bsp, decls, src) }
+  if not sema_spell_known(esp) { return }
+  t : ir::VTy = sema_vty_spell(esp, decls, src)
+  if ir::vty_is_int(t) { sema_vty_push(v, t) }
+}
+## The value type `e` has with no context: a literal-only one's is the native signed integer (Types §9.1).
+sema_vty_free := fn(e : ptr(Expr)) -> ir::VTy {
+  t : ir::VTy = sema_sty_get(e)
+  if ir::vty_is_lit(t) or not ir::vty_known(t) and expr_is_num_lit(e) { return ir::vty_s(8) }
+  t
+}
+## Do the elements of the literal at `head` have one type by their records? An array's do; a tuple's
+## components need not, and then the literal is no array of its first one's type.
+sema_elems_one_type := fn(head : Option(ptr(mut Arg)), src : ptr(u8)) -> bool {
+  if not arg_any(head) or sema_arraylit_is_array(head, src) { return true }
+  h0 := deref(arg_at(head, "argument list ended early"))
+  t0 : ir::VTy = sema_vty_free(h0.e)
+  sp0 : ir::TySpell = sema_sty_spell_get(h0.e)
+  mut g : Option(ptr(mut Arg)) = h0.next
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        t : ir::VTy = sema_vty_free(ga.e)
+        if not ir::vty_same(t, t0) { return false }
+        if not ir::vty_is_int(t) {
+          sp : ir::TySpell = sema_sty_spell_get(ga.e)
+          if not sema_spell_text(sp) or not sema_spell_text(sp0) or not streq(src, sp.s, sp.n, sp0.s, sp0.n) { return false }
+        }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
 ## The text after an optional leading `mut ` qualifier (a `ptr(mut T)` argument reads `mut T`).
 sema_spell_unmut := fn(s : usize, n : usize, src : ptr(u8)) -> VSpan {
   if n > 4 and str_at((src + s), 4) == "mut " {
@@ -12293,7 +12404,7 @@ sema_spell_norm := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) ->
   mut hops : usize = 0
   while sp.ed != 0 and sp.n != 0 and hops < 8 {
     f : ir::SpellForm = sp.form
-    match f { SfText => {}; SfBytesView | SfI64 | SfU8 => { return sp } }
+    match f { SfText => {}; SfBytesView | SfI64 | SfU8 | SfTupleLit => { return sp } }
     tp : Option(u64) = sema_tparam_pos(decls, sp.ed - 1, src, sp.s, sp.n)
     match tp {
       ## the binding sits inside the wrappers the parameter had
@@ -12464,7 +12575,7 @@ sema_spell_unify := fn(ts : usize, tn : usize, ps : usize, pn : usize, asp0 : ir
 ## Has sema resolved a type for the value at all (a declaration's text, or a builtin byte view)?
 sema_spell_known := fn(sp : ir::TySpell) -> bool {
   f : ir::SpellForm = sp.form
-  match f { SfText => { sp.n != 0 or sp.layers != 0 }; SfBytesView | SfI64 | SfU8 => { true } }
+  match f { SfText => { sp.n != 0 or sp.layers != 0 }; SfBytesView | SfI64 | SfU8 | SfTupleLit => { true } }
 }
 ## Is `sp` the bare text `t`?
 sema_spell_text_is := fn(sp : ir::TySpell, t : str, src : ptr(u8)) -> bool {
@@ -12473,7 +12584,7 @@ sema_spell_text_is := fn(sp : ir::TySpell, t : str, src : ptr(u8)) -> bool {
 ## Is `sp` a bare text spelling (no wrapper, not a builtin) that the text helpers can read?
 sema_spell_text := fn(sp : ir::TySpell) -> bool {
   f : ir::SpellForm = sp.form
-  match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfU8 => { false } }
+  match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfU8 | SfTupleLit => { false } }
 }
 ## A declared type's WHOLE spelling. The parser keeps only the head token of some annotations (a
 ## parameter's or a field's `ptr(mut T)` is recorded as `ptr`, a generic instance as `Vec`) and leaves
@@ -12562,7 +12673,7 @@ sema_spell_decl := fn(s : usize, n : usize, src : ptr(u8)) -> ir::TySpell {
 sema_vty_spell := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::VTy {
   sp : ir::TySpell = sema_spell_norm(sp0, decls, src)
   if ir::spell_ptr_layer(sp) { return ir::vty_ptr() }
-  if ir::spell_array(sp) or ir::spell_bytes_view(sp) { return ir::vty_agg() }
+  if ir::spell_array(sp) or ir::spell_bytes_view(sp) or ir::spell_tuple_lit(sp) { return ir::vty_agg() }
   if ir::spell_view_layer(sp) { return ir::vty_agg() }
   if ir::spell_i64(sp) { return ir::vty_s(8) }
   if ir::spell_u8(sp) { return ir::vty_u(1) }
@@ -12580,6 +12691,8 @@ sema_vty_spell := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> 
     }
     None => {}
   }
+  ## A tuple type of two components or more (Types §6.1).
+  if str_at((src + sp.s), 1) == "(" and typearg_at(src, sp.s, 0, 1).n != 0 { return ir::vty_agg() }
   if sema_spell_head_is_param(sp, decls, src) { return ir::vty_unknown() }
   vt : ir::VTy = sema_vty_name(src, sp.s, sp.n, decls)
   if ir::vty_known(vt) { return vt }
@@ -13042,7 +13155,7 @@ sema_spell_init := fn(e : ptr(Expr), src : ptr(u8)) -> ir::TySpell {
     }
     Expr::ArrayLit(an, ah) => {
       match ah {
-        Some(aq) => { a0 := deref(arg_p(aq)); sema_spell_array_of(sema_spell_init(a0.e, src)) }
+        Some(aq) => { a0 := deref(arg_p(aq)); if sema_elems_one_type(ah, src) { sema_spell_array_of(sema_spell_init(a0.e, src)) } else { sema_spell_tuple_lit(e) } }
         None => { sema_spell_none() }
       }
     }
@@ -13105,7 +13218,7 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     ## an array literal's elements have one type: the first one's
     Expr::ArrayLit(an, ah) => {
       match ah {
-        Some(aq) => { a0 := deref(arg_p(aq)); sema_spell_array_of(sema_sty_spell_get(a0.e)) }
+        Some(aq) => { a0 := deref(arg_p(aq)); if sema_elems_one_type(ah, src) { sema_spell_array_of(sema_sty_spell_get(a0.e)) } else { sema_spell_tuple_lit(e) } }
         None => { sema_spell_none() }
       }
     }
@@ -13155,9 +13268,47 @@ sema_spell_tuple_part := fn(sp0 : ir::TySpell, i : ptr(Expr), decls : ptr(rt::Ve
       | Expr::Loop => { sema_spell_none() }
   }
 }
-## Component `k` of a value of tuple type `sp` (none when `sp` is not a tuple spelled `( … )`).
+## Component `k` of the tuple literal `sp` spells (`SfTupleLit`): what that component was recorded with, and the
+## native signed integer for a literal-only one (Types §9.1).
+sema_spell_lit_part := fn(sp : ir::TySpell, k : usize, src : ptr(u8)) -> ir::TySpell {
+  match sp.call {
+    Some(e) => { sema_spell_lit_part_at(e, k, src) }
+    None => { sema_spell_none() }
+  }
+}
+sema_spell_lit_part_at := fn(e : ptr(Expr), k : usize, src : ptr(u8)) -> ir::TySpell {
+  match deref(e) {
+    Expr::ArrayLit(cnt, ah) => {
+      mut g : Option(ptr(mut Arg)) = ah
+      mut j : usize = 0
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            if j == k {
+              psp : ir::TySpell = sema_sty_spell_get(ga.e)
+              if sema_spell_known(psp) { return psp }
+              if ir::vty_same(sema_vty_free(ga.e), ir::vty_s(8)) { return sema_spell_i64() }
+              return sema_spell_init(ga.e, src)
+            }
+            j += 1
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+      sema_spell_none()
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { sema_spell_none() }
+  }
+}
+## Component `k` of a value of tuple type `sp` (none when `sp` is no tuple literal nor spelled `( … )`).
 sema_spell_tuple_at := fn(sp0 : ir::TySpell, k : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {
   sp : ir::TySpell = sema_spell_norm(sp0, decls, src)
+  if ir::spell_tuple_lit(sp) { return sema_spell_lit_part(sp, k, src) }
   if sp.n < 2 or not sema_spell_text(sp) or str_at((src + sp.s), 1) != "(" { return sema_spell_none() }
   ta := typearg_at(src, sp.s, 0, k)
   if ta.n == 0 { return sema_spell_none() }
@@ -17756,7 +17907,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         ## Types §9.1 — with NO context (an unannotated declaration), an integer literal takes the
         ## documented default, the target's native signed integer: `i64` on every target this compiler
         ## emits (x86_64, aarch64, riscv64, and wasm, whose kernel words are i64).
-        if ir::sty_on() and not assign_is_reassign(src, ns, nl) and ann.n == 0 { sema_vty_push(v, ir::vty_s(8)) }
+        if ir::sty_on() and not assign_is_reassign(src, ns, nl) and ann.n == 0 { sema_vty_push(v, ir::vty_s(8)); sema_vty_push_lits(v, src) }
         ## …and the binding's own type, read by each later use of the name (`sema_vty_var`).
         if ir::sty_on() and not assign_is_reassign(src, ns, nl) {
           mut bvt : ir::VTy = sema_sty_get(v)
@@ -18541,6 +18692,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         cii := check_expr_da(ii, decls, upto, src, a, locals, cnt, da)?
         if not kind_is_unknown(cii.kind) and not kind_is_int(cii.kind) { return Result(usize, CheckErr).Err(mismatch_err(s_of(ii, a), 0)) }
         civ := check_expr_da(iv, decls, upto, src, a, locals, cnt, da)?
+        sema_vty_elem_store_ctx(ib, ii, iv, decls, src)
         ## Issue #298 — `base[index] = value` is writable only when the base's root binding is
         ## mutable. The DA query preserves the language's single first assignment for an uninitialized
         ## local and recognizes the exact constant element where that state is tracked.
