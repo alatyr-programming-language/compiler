@@ -2585,10 +2585,11 @@ type_is_str := fn(src : ptr(u8), ts : usize, tl : usize) -> bool { tl == 3 and s
 ## pairing that existed before #1641, and is unchanged.
 ##
 ## "May call it" is decided from the source text, an over-approximation: every occurrence of the
-## function's name as an identifier in any source file belongs to the declaration whose name starts last
-## before it in that file, and that declaration is a caller. A function whose name occurs outside every
-## declaration, in a declaration that is not a plain non-generic function (a global, an import list, a
-## test, a generic whose instances are legacy-emitted), or that is `@export`ed, is held to legacy at once.
+## function's name as an identifier outside a comment in any source file belongs to the declaration
+## whose name starts last before it in that file, and that declaration is a caller. A function whose name
+## occurs outside every declaration, in a declaration that is not a plain non-generic function (a global,
+## an import list, a test, a generic whose instances are legacy-emitted), or that is `@export`ed, is held
+## to legacy at once.
 ##
 ## The text shows only calls the AUTHOR wrote. A call the compiler makes without the callee's name at the
 ## call site has no occurrence, so each such route holds its callee at once (#1641's second review, B1):
@@ -2852,7 +2853,28 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
   ap_walk(decls, w, e, cands, src, a)
   wb_len(e) > 0
 }
-## Every identifier occurrence of a candidate's name in the source files `offs`/`lens` (`ap_occur`).
+## The end of the string or character literal that opens at `p` (Grammar §2.4), or `hi`: `lexrt::lex_rt`'s
+## rule, a backslash taking the next byte with it.
+ap_lit_end := fn(src : ptr(u8), p : usize, hi : usize) -> usize {
+  close := str_at((src + p), 1)
+  mut q := p + 1
+  while q < hi {
+    c := str_at((src + q), 1)
+    if c == close { return q + 1 }
+    if c == "\\" { q = q + 2 } else { q = q + 1 }
+  }
+  hi
+}
+## The end of the line `p` is on: where a `#` comment stops (Grammar §2.5).
+ap_line_end := fn(src : ptr(u8), p : usize, hi : usize) -> usize {
+  mut q := p
+  while q < hi and str_at((src + q), 1) != "\n" { q = q + 1 }
+  q
+}
+## Every identifier occurrence of a candidate's name in the source files `offs`/`lens` (`ap_occur`), a
+## comment's words left out: they call nothing, and a name there once held the function to its legacy
+## emission (#1565). A literal's words still count, which only holds more; `lit` is the end of the last
+## one, so a `#` inside it opens no comment.
 ap_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), w : ptr(mut WBuf), e : ptr(mut WBuf), in out a : rt::Arena, cands : ptr(mut WBuf), offs : ptr(rt::Vec), lens : ptr(rt::Vec)) {
   nc := wb_len(cands)
   ## A name outside every source file is the driver's (a `__hoflam<N>` clone): its call site was renamed.
@@ -2871,8 +2893,15 @@ ap_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), w : ptr(mut WBuf), e : ptr(mu
     lo := rt::vec_get(deref(offs), f)
     hi := lo + rt::vec_get(deref(lens), f)
     mut p := lo
+    mut lit := lo
     while p < hi {
-      if lower_layout::ll_ident_byte(src, p) {
+      b := str_at((src + p), 1)
+      if p >= lit and b == "#" {
+        p = ap_line_end(src, p, hi)
+      } else if p >= lit and (b == "\"" or b == "'") {
+        lit = ap_lit_end(src, p, hi)
+        p = p + 1
+      } else if lower_layout::ll_ident_byte(src, p) {
         mut q := p
         while q < hi and lower_layout::ll_ident_byte(src, q) { q = q + 1 }
         mut c : usize = 0
