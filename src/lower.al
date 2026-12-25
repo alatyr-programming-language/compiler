@@ -10835,6 +10835,11 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
   if n == 0 { return CSpan(s = s, n = n) }
   whole := subst3_ty(src, s, n, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
   if whole.s != s { return whole }
+  ## A parameter whose own argument is not known stays unknown in the callee: its text `T` would be read there
+  ## as the name of a type, laid out as one word.
+  if gpl != 0 and itl == 0 and lower_ctx::streq(src, s, n, gps, gpl) { return CSpan(s = 0, n = 0) }
+  if gpl2 != 0 and itl2 == 0 and lower_ctx::streq(src, s, n, gps2, gpl2) { return CSpan(s = 0, n = 0) }
+  if gpl3 != 0 and itl3 == 0 and lower_ctx::streq(src, s, n, gps3, gpl3) { return CSpan(s = 0, n = 0) }
   mut names := false
   mut i : usize = 0
   while i < n and not names {
@@ -10876,6 +10881,16 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
   base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
   ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
   CSpan(s = unchecked (base_abs + 2 - bitcast(usize, src)), n = sb.len - 2)
+}
+## The type argument `[s, s+n)` a call writes, over the enclosing instance's arguments. A type parameter whose own
+## argument is not known (`emit_call` recovers no text for a nested tuple or an array) cannot be passed on.
+call_targ_span := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  t := subst_targ_span(cx.src, s, n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+  if n != 0 and t.n == 0 {
+    if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
+    panic("selfhost: this call passes on a type parameter whose own argument is a nested tuple or an array, which is not supported; name that type with a struct")
+  }
+  t
 }
 ## A generic that instantiates itself at an argument built from its own parameter (`f(Box(T))` inside `f`)
 ## has no finite set of instances, and each one is longer and nests deeper than the last. The two limits
@@ -13195,7 +13210,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
         ta = CSpan(s = cx.cf_ty_s, n = cx.cf_ty_l)
       }
     }
-    ta = subst_targ_span(cx.src, ta.s, ta.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+    ta = call_targ_span(cx, ta.s, ta.n)
     ntpc := tparam_count(cx.decls, gi, cx.src, a)
     ## #476 — REFUSE a callee above the three type arguments the monomorphization machinery carries
     ## (`lower_layout::gen_tparam_count_supported`, which also fences the three cross backends through
@@ -13212,7 +13227,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
       ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-      ta2 = subst_targ_span(cx.src, ta2.s, ta2.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+      ta2 = call_targ_span(cx, ta2.s, ta2.n)
     }
     mut ta3 := CSpan(s = 0, n = 0)
     mut tpi3 := -1
@@ -13220,7 +13235,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
       ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-      ta3 = subst_targ_span(cx.src, ta3.s, ta3.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+      ta3 = call_targ_span(cx, ta3.s, ta3.n)
     }
     ## IMPLICIT type-arg (`hash(key)`, T omitted): infer T from the value arg's type; erase nothing.
     gdd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
@@ -23142,7 +23157,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## The mono pre-pass performs the matching transitive collection so the `__<concrete>`
         ## instance is defined. (Fires only inside an instance with a type-param arg — src/ has no
         ## such nested call, so it never fires there → fixpoint-neutral.)
-        ta = subst_targ_span(cx.src, ta.s, ta.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+        ta = call_targ_span(cx, ta.s, ta.n)
         ## SECOND type-param (`map(T, U, …)`): read its type-arg + skip position; erase BOTH args.
         ## `skip2 = -1` for a single-type-param callee → byte-identical single-tag path.
         ntpc := tparam_count(cx.decls, gi, cx.src, a)
@@ -23161,7 +23176,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
           ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-          ta2 = subst_targ_span(cx.src, ta2.s, ta2.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+          ta2 = call_targ_span(cx, ta2.s, ta2.n)
         }
         ## THIRD type-param (`Result::map(T, E, U, …)`): its type-arg + skip; erase all three leading args.
         mut ta3 := CSpan(s = 0, n = 0)
@@ -23170,7 +23185,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
           ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-          ta3 = subst_targ_span(cx.src, ta3.s, ta3.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+          ta3 = call_targ_span(cx, ta3.s, ta3.n)
         }
         ## IMPLICIT payload type-arg (derive's enum `hash(p)`): a single-type-param generic called with
         ## the current arm's payload binding as its ONLY arg — the type-arg is IMPLICIT (the payload's
