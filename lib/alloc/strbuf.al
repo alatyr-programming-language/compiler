@@ -34,7 +34,7 @@ pub strbuf := fn(a : ptr(mut Arena), cap : usize) -> StrBuf {
 ## never stored (§5.3.1).
 pub strbuf_base := fn(s : ptr(StrBuf)) -> ptr(mut u8) {
   aa := deref(deref(s).arena)
-  p := alloc::get(u8, aa, Handle(u8)(idx = deref(s).idx))
+  p := base::alloc::get(u8, aa, Handle(u8)(idx = deref(s).idx))
   ## `get`'s result is scoped to the arena (§5.4) — returning it is a deliberate
   ## first-class escape (§5.6 rule 5, the trusted allocator layer): fabricate the raw
   ## pointer under `unchecked`. Validity rests on the arena outliving the buffer.
@@ -59,8 +59,8 @@ ensure := fn(in out s : StrBuf, extra : usize) -> Result(usize, AllocError) {
   ## with `?` and the handle index extracted in one step.
   nidx := allocate(deref(s.arena), u8, new_cap, 1)?.idx
   aa := deref(s.arena)
-  oldp := alloc::get(u8, aa, Handle(u8)(idx = s.idx))
-  newp := alloc::get(u8, aa, Handle(u8)(idx = nidx))
+  oldp := base::alloc::get(u8, aa, Handle(u8)(idx = s.idx))
+  newp := base::alloc::get(u8, aa, Handle(u8)(idx = nidx))
   old_int := unchecked bitcast(usize, oldp)
   new_int := unchecked bitcast(usize, newp)
   mut k : usize = 0
@@ -90,7 +90,7 @@ pub reserve := fn(in out s : StrBuf, additional : usize) -> Result(usize, AllocE
 pub push_byte := fn(in out s : StrBuf, b : u8) -> Result(usize, AllocError) {
   ensure(s, 1)?
   ab := deref(s.arena)
-  base := alloc::get(u8, ab, Handle(u8)(idx = s.idx))
+  base := base::alloc::get(u8, ab, Handle(u8)(idx = s.idx))
   base_int := unchecked bitcast(usize, base)
   elem := unchecked bitcast(ptr(mut u8), base_int + s.len)
   deref(elem) = b
