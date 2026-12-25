@@ -3350,6 +3350,8 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       match gpo { Some(gp) => { return Option(IbSt).Some(ib_agat_el(gp)) }; None => {} }
       fco : Option(IbFcAt) = ib_fcells(bp, a, gb)
       match fco { Some(fc) => { return Option(IbSt).Some(ib_fcat_el(fc)) }; None => {} }
+      tso : Option(IbTupSel) = ib_tup_sel(bp, a, gb, gix)
+      match tso { Some(sel) => { tc : IbTupC = sel.c; return ib_agg_named(bp, a, tc.s, tc.n) }; None => {} }
     }
     ## #2289: an `if`'s branches have one type; the first branch that names it answers.
     Expr::If(ic, it, ix) => {
@@ -3552,7 +3554,7 @@ ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
 ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
   bv : IbB = deref(bp)
   f : SpellForm = sp.form
-  match f { SfText => {}; SfBytesView | SfI64 | SfU8 => { return IbRecPt.RpNone } }
+  match f { SfText => {}; SfBytesView | SfI64 | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
   if sema::sema_spell_unbound(sp, bv.src) { return IbRecPt.RpNone }
   wm : sema::SpanMod = sema::sema_span_module(bv.decls, bv.src, sp.s)
@@ -4137,6 +4139,238 @@ ib_struct_lit_args := fn(e : ptr(Expr)) -> Option(ptr(mut Arg)) {
   }
 }
 
+## The number of components of the tuple type at `ts` and the type each has, when all have the same one
+## (Types §6.1): such a tuple lies in storage exactly as an array of that many elements, each component
+## at its own index. A tuple of different component types answers `None`.
+ib_tuple_uniform := fn(src : ptr(u8), ts : usize) -> Option(IbTupU) {
+  e0 := lower_layout::typearg_at(src, ts, 0, 0)
+  mut n : usize = 1
+  loop {
+    c := lower_layout::typearg_at(src, ts, 0, n)
+    if c.n == 0 { break }
+    if c.n != e0.n or not streq(src, c.s, c.n, e0.s, e0.n) { return Option(IbTupU).None }
+    n = n + 1
+  }
+  if e0.n == 0 or n < 2 { return Option(IbTupU).None }
+  Option(IbTupU).Some(IbTupU(n = n, s = e0.s, sn = e0.n))
+}
+IbTupU := struct { n : usize, s : usize, sn : usize }
+## ── tuples of different component types (Epic #1992) ──
+##
+## Such a local is a FRAME OBJECT laid out as Types §6.1 says: the components in order, each at its natural
+## alignment, a struct or enum component at the size the builder gives it. The layout stays inside the
+## function: a tuple crosses no call and has no address taken here, so no legacy reader meets it. It is
+## bound as an aggregate whose declaration index is `IB_TUP_DI`, which no declaration has, so every site
+## that asks for its struct or enum answers "none" and refuses.
+IB_TUP_DI : usize = 4611686018427387904
+ib_bind_tup := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fr : FrameId, ts : usize) {
+  ib_bind_push(bp, a, s, n, usize(fr), 1, 0, 0, IB_TUP_DI, ts, 1)
+}
+## A tuple's component count and byte size.
+IbTupL := struct { n : usize, size : usize }
+## Component `k` of a tuple: its byte offset, its written type and, for a scalar one (`sc`), the kernel type.
+IbTupC := struct { off : usize, s : usize, n : usize, size : usize, sc : bool, ty : Kty, sg : Sgn }
+ib_tup_ks := fn(c : IbTupC) -> IbKS { IbKS(ty = c.ty, sg = c.sg) }
+## The type spelled `[s, s+n)` as a component placed at the first fitting offset from `from`; `None` for a
+## type the builder does not lay out (a float, an array, a `str`, a nested tuple).
+ib_tup_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, from : usize, s : usize, n : usize) -> Option(IbTupC) {
+  ko : Option(IbKS) = ib_field_ks(ib_b_decls(bp), ib_b_src(bp), s, n)
+  match ko {
+    Some(k) => {
+      w := usize(kty_bytes(k.ty))
+      return Option(IbTupC).Some(IbTupC(off = (from + w - 1) / w * w, s = s, n = n, size = w, sc = true, ty = k.ty, sg = k.sg))
+    }
+    None => {}
+  }
+  so : Option(IbSt) = ib_agg_named(bp, a, s, n)
+  match so {
+    Some(st) => {
+      if st.align > 8 { return Option(IbTupC).None }
+      return Option(IbTupC).Some(IbTupC(off = (from + 7) / 8 * 8, s = s, n = n, size = st.size, sc = false, ty = Kty.KNone, sg = Sgn.SgNone))
+    }
+    None => {}
+  }
+  Option(IbTupC).None
+}
+## Component `k` of the tuple type at `ts`.
+ib_tup_comp := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, k : usize) -> Option(IbTupC) {
+  mut off : usize = 0
+  mut i : usize = 0
+  loop {
+    c := lower_layout::typearg_at(ib_b_src(bp), ts, 0, i)
+    if c.n == 0 { break }
+    co : Option(IbTupC) = ib_tup_place(bp, a, off, c.s, c.n)
+    match co {
+      Some(cc) => { if i == k { return co }; off = cc.off + cc.size }
+      None => { break }
+    }
+    i = i + 1
+  }
+  Option(IbTupC).None
+}
+## The layout of the tuple type at `ts`, when the builder lays out every component.
+ib_tup_layout := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize) -> Option(IbTupL) {
+  mut n : usize = 0
+  loop {
+    c := lower_layout::typearg_at(ib_b_src(bp), ts, 0, n)
+    if c.n == 0 { break }
+    n = n + 1
+  }
+  if n < 2 { return Option(IbTupL).None }
+  lo : Option(IbTupC) = ib_tup_comp(bp, a, ts, n - 1)
+  match lo {
+    Some(l) => { Option(IbTupL).Some(IbTupL(n = n, size = (l.off + l.size + 7) / 8 * 8)) }
+    None => { Option(IbTupL).None }
+  }
+}
+## A tuple local: its object and where its type is written.
+IbTupAt := struct { fr : FrameId, ts : usize }
+ib_tup_local := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbTupAt) {
+  match deref(b) {
+    Expr::Var(s, n) => {
+      if ib_names_global(bp, s, n) { return Option(IbTupAt).None }
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdAgg(fr, sd, ts, tn) => { if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts)) } }
+        BdVal | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr | BdNone => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  Option(IbTupAt).None
+}
+## Component `ix` (always a literal) of the tuple local `b`, and that local's object.
+IbTupSel := struct { fr : FrameId, c : IbTupC }
+ib_tup_sel := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : ptr(Expr)) -> Option(IbTupSel) {
+  to : Option(IbTupAt) = ib_tup_local(bp, b)
+  match to {
+    Some(t) => {
+      mut k : usize = 0
+      match deref(ix) {
+        Expr::Num(v, s, n) => { if v < 0 { return Option(IbTupSel).None }; k = usize(v) }
+        Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+          | Expr::Loop => { return Option(IbTupSel).None }
+      }
+      co : Option(IbTupC) = ib_tup_comp(bp, a, t.ts, k)
+      match co { Some(c) => { return Option(IbTupSel).Some(IbTupSel(fr = t.fr, c = c)) }; None => {} }
+    }
+    None => {}
+  }
+  Option(IbTupSel).None
+}
+## The value `e` stored as component `c` of the tuple in object `fr`.
+ib_tup_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, c : IbTupC, e : ptr(Expr)) -> bool {
+  if c.sc {
+    vo : Option(VRegId) = ib_value_ctx(bp, a, e, ib_tup_ks(c))
+    match vo { Some(v) => { ib_store_at(bp, a, o_frame(fr), IbFld(off = ByteOff(c.off), ty = c.ty, sg = c.sg, be = false), v); return true }; None => { return false } }
+  }
+  so : Option(IbSt) = ib_agg_named(bp, a, c.s, c.n)
+  match so { Some(st) => { return ib_agg_into(bp, a, e, st, fr, c.off) }; None => {} }
+  ib_refuse_expr(bp, e, NyWhy.NwOutside)
+  false
+}
+## The tuple literal `(e0, e1, …)` built into a fresh object, zeroed first so no padding byte is undefined.
+ib_tup_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), ts : usize, l : IbTupL) -> Option(FrameId) {
+  match deref(v) {
+    Expr::ArrayLit(nel, eh) => {
+      if nel != l.n { ib_refuse_expr(bp, v, NyWhy.NwOutside); return Option(FrameId).None }
+      fr := new_frame(ib_b_f(bp), a, l.size, 8)
+      ib_zero_obj(bp, a, fr, l.size)
+      mut g : Option(ptr(mut Arg)) = eh
+      mut i : usize = 0
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            co : Option(IbTupC) = ib_tup_comp(bp, a, ts, i)
+            match co {
+              Some(c) => { if not ib_tup_store(bp, a, fr, c, ga.e) { return Option(FrameId).None } }
+              None => { ib_refuse_expr(bp, v, NyWhy.NwOutside); return Option(FrameId).None }
+            }
+            i = i + 1
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+      return Option(FrameId).Some(fr)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  ib_refuse_expr(bp, v, NyWhy.NwOutside)
+  Option(FrameId).None
+}
+## `t.N = v` of a scalar component of a tuple local; answers whether it is one. A struct or enum component
+## is not written here (#2417).
+ib_bs_tup_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : ptr(Expr), v : ptr(Expr)) -> bool {
+  so : Option(IbTupSel) = ib_tup_sel(bp, a, b, ix)
+  match so {
+    Some(sel) => {
+      c : IbTupC = sel.c
+      if c.sc { ok := ib_tup_store(bp, a, sel.fr, c, v); return true }
+    }
+    None => {}
+  }
+  false
+}
+## The place of a struct or enum component of type `st`, `off` bytes into the tuple in object `fr`.
+ib_tup_agg_place := fn(fr : FrameId, off : usize, st : IbSt) -> IbPlace {
+  IbPlace(bk = OpndK.OkFrame, bv = i64(usize(fr)), di = st.di, s = st.s, n = st.n, off = off)
+}
+## `t : (T, T, …) = (e0, e1, …)` — a local of a tuple type whose components have one type, bound as the
+## array local it lies in storage as; `t.N` is that array's element `N`. A tuple of
+## different component types is `ib_tup_layout`'s object.
+ib_bs_tuple_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, ts : usize, v : ptr(Expr)) {
+  uo : Option(IbTupU) = ib_tuple_uniform(ib_b_src(bp), ts)
+  match uo {
+    Some(u) => {
+      ro : Option(IbArr) = ib_arr_inf_of(bp, a, u.n, u.s, u.sn)
+      match ro {
+        Some(r) => {
+          if lower_layout::ex_is_array_lit(v) {
+            lo : Option(IbArrAt) = ib_arr_value(bp, a, v, r)
+            match lo { Some(l) => { ib_bind_arr_inf(bp, a, ns, nl, FrameId(usize(l.bv)), u.n, u.s, u.sn) }; None => {} }
+            return
+          }
+        }
+        None => {
+          go : Option(IbAgArr) = ib_agarr_of(bp, a, u.n, u.s, u.sn)
+          match go {
+            Some(gr) => {
+              if lower_layout::ex_is_array_lit(v) {
+                fo : Option(FrameId) = ib_agarr_value(bp, a, v, gr)
+                match fo { Some(f) => { ib_bind_arr_inf(bp, a, ns, nl, f, u.n, u.s, u.sn) }; None => {} }
+                return
+              }
+            }
+            None => {}
+          }
+        }
+      }
+    }
+    None => {}
+  }
+  lo : Option(IbTupL) = ib_tup_layout(bp, a, ts)
+  match lo {
+    Some(l) => {
+      if lower_layout::ex_is_array_lit(v) {
+        fro : Option(FrameId) = ib_tup_lit(bp, a, v, ts, l)
+        match fro { Some(fr) => { ib_bind_tup(bp, a, ns, nl, fr, ts) }; None => {} }
+        return
+      }
+    }
+    None => {}
+  }
+  ib_refuse_assign(bp, h, Construct.SAssignAggNamed)
+}
 ## `s := e` / `s : S = e` for a struct local: the struct type is the annotation's, else the one the
 ## initializer names. A fresh literal's object becomes the local's; any other value is copied into a
 ## fresh object of its own (a local never shares another's memory).
@@ -4146,6 +4380,7 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   ## Slice 3c: a fixed array local — annotated `[T; N]`, or `xs := ys` of an array local `ys`.
   if lts.n != 0 {
     if lower_layout::arr_field_elem_span(src, lts.s, lts.n).n != 0 { ib_bs_arr_decl(bp, a, h, ns, nl, lts.s, lts.n, v); return }
+    if str_at((src + lts.s), 1) == "(" { ib_bs_tuple_decl(bp, a, h, ns, nl, lts.s, v); return }
   } else {
     match deref(v) {
       Expr::Var(vs, vn) => {
@@ -4170,6 +4405,19 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
             }
           }
           None => {}
+        }
+        ## `xs := [1, 2, 3]`, `t := (1, 2)` — every element is the native signed integer (Types §9.1), which
+        ## no text spells: the binding's element span is empty.
+        if ib_arr_lit_i64(v) {
+          ilo : Option(IbArr) = ib_arr_inf_of(bp, a, nel, 0, 0)
+          match ilo {
+            Some(ir0) => {
+              iso : Option(IbArrAt) = ib_arr_value(bp, a, v, ir0)
+              match iso { Some(isp) => { ib_bind_arr_inf(bp, a, ns, nl, FrameId(usize(isp.bv)), nel, 0, 0) }; None => {} }
+              return
+            }
+            None => {}
+          }
         }
         ## #1705: `t := [P(…), P(…)]` — every element names one struct (or enum) the builder lays out.
         gso : Option(IbSpan) = ib_agarr_lit_elem(bp, a, v)
@@ -6975,9 +7223,36 @@ ib_arr_field_ty := fn(bp : ptr(mut IbB), in out a : rt::Arena, lev : bool, ts : 
 ## `[es, es+en)`, at its own stride (Types §6.4) — the same element rule as `ib_arr_of`.
 ib_arr_inf_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize, en : usize) -> Option(IbArr) {
   if n == 0 { return Option(IbArr).None }
+  ## An element no text spells is the native signed integer (`ib_arr_lit_i64`).
+  if en == 0 { return Option(IbArr).Some(IbArr(n = n, ty = Kty.KI64, sg = Sgn.SgS, stride = 8)) }
   elo : Option(IbVEl) = ib_view_elem(bp, a, es, en)
   match elo { Some(el) => { return Option(IbArr).Some(IbArr(n = n, ty = el.ty, sg = el.sg, stride = el.stride)) }; None => {} }
   Option(IbArr).None
+}
+## Is every element of the array or tuple literal `v` an `i64` by its own type?
+ib_arr_lit_i64 := fn(v : ptr(Expr)) -> bool {
+  match deref(v) {
+    Expr::ArrayLit(nel, eh) => {
+      mut g : Option(ptr(mut Arg)) = eh
+      mut cnt : usize = 0
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            ko : Option(IbKS) = ib_vty_ks(sty_get_cur(ga.e))
+            match ko { Some(k) => { if not ib_ks_eq(k, ib_ks_i64(Sgn.SgS)) { return false } }; None => { return false } }
+            cnt = cnt + 1
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+      cnt != 0 and cnt == nel
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
 }
 ## The element type an unannotated array literal `[T(x0), T(x1), …]` spells: `T`, the scalar every
 ## element converts to, when sema recorded each element at that type. Any other literal answers `None`
@@ -7040,7 +7315,7 @@ ib_arr_elem_span := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbSpan) {
   }
   bd : IbBind = ib_lookup(bp, vs, vn)
   match bd {
-    BdArrI(xf, xn, xes, xen) => { return Option(IbSpan).Some(IbSpan(s = xes, n = xen)) }
+    BdArrI(xf, xn, xes, xen) => { if xen != 0 { return Option(IbSpan).Some(IbSpan(s = xes, n = xen)) } }
     ## Not an array parameter's: a range view over one is not built (`ib_view_range`).
     BdArrRef(qv, qn, qes, qel) => {}
     BdArr(af, ats, atn) => {}
@@ -7378,6 +7653,18 @@ ib_bx_index := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
   match vwo { Some(vw) => { return ib_bx_view_index(bp, a, e, vw, ix) }; None => {} }
   bao : Option(ptr(Expr)) = ib_bytes_arg(bp, b)
   match bao { Some(bx) => { return ib_bx_bytes_index(bp, a, e, bx, ix) }; None => {} }
+  tso : Option(IbTupSel) = ib_tup_sel(bp, a, b, ix)
+  match tso {
+    Some(sel) => {
+      c : IbTupC = sel.c
+      if not c.sc { return ib_no(bp, e, NyWhy.NwOutside) }
+      tk := ib_ty(bp, e)?
+      if not ib_ks_eq(tk, ib_tup_ks(c)) { return ib_no(bp, e, NyWhy.NwDisagree) }
+      tv := ib_load_at(bp, a, o_frame(sel.fr), IbFld(off = ByteOff(c.off), ty = c.ty, sg = c.sg, be = false))
+      return Option(VRegId).Some(tv)
+    }
+    None => {}
+  }
   ib_bx_index_global(bp, a, e, b, ix)
 }
 ## The argument `x` of `bytes(x)` when `b` is the built-in `bytes` (the predicate every name-keyed site
@@ -8325,6 +8612,7 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
   }
   if ib_bs_agarr_index_assign(bp, a, b, ix, v) { return }
   if ib_bs_fcell_assign(bp, a, b, ix, v) { return }
+  if ib_bs_tup_assign(bp, a, b, ix, v) { return }
   if ib_bs_index_global(bp, a, h, b, ix, v) { return }
   ib_refuse_stmt(bp, h, NyWhy.NwOutside)
 }
@@ -8575,6 +8863,16 @@ ib_agarr_index_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr
     Some(gp) => {
       x : IbIx = ib_index_below(bp, a, gp.n, gix)
       return ib_agarr_elem(bp, a, e, gp, x)
+    }
+    None => {}
+  }
+  ## A struct or enum component of a tuple local.
+  tso : Option(IbTupSel) = ib_tup_sel(bp, a, gb, gix)
+  match tso {
+    Some(sel) => {
+      tc : IbTupC = sel.c
+      sto : Option(IbSt) = ib_agg_named(bp, a, tc.s, tc.n)
+      match sto { Some(st) => { return Option(IbPlace).Some(ib_tup_agg_place(sel.fr, tc.off, st)) }; None => {} }
     }
     None => {}
   }
@@ -10384,7 +10682,7 @@ ib_bs_for := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns :
 ## The view is evaluated once, before the loop, into an object the body cannot re-point (a view local's
 ## re-pointing is refused). `i < n` holds at the read, so it owes no `bound`.
 ib_bs_for_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, it : ptr(Expr), body : Option(ptr(mut Stmt))) {
-  if not ib_is_view_expr(bp, a, it) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  if not ib_is_view_expr(bp, a, it) { ib_bs_for_arr(bp, a, h, ns, nl, it, body); return }
   wo : Option(IbVObj) = ib_view_value(bp, a, it, Option(IbVEl).None)
   ## A `for` over a `str` is not built: what it visits (bytes or code points) is not this slice's.
   match wo {
@@ -10393,20 +10691,64 @@ ib_bs_for_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   }
 }
 ib_bs_for_view_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, w : IbVObj, body : Option(ptr(mut Stmt))) {
-  ## The element binding's type is sema's record of `x`, which must be the view's element type.
-  xko : Option(IbKS) = ib_bind_ty(bp, h, ns)
-  match xko {
-    Some(xk) => { if not ib_ks_eq(xk, IbKS(ty = w.ty, sg = w.sg)) { ib_refuse_stmt(bp, h, NyWhy.NwDisagree); return } }
-    None => { return }
-  }
+  if not ib_for_el_ty(bp, h, ns, IbKS(ty = w.ty, sg = w.sg)) { return }
   pv := ib_load_field(bp, a, w.fr, ib_view_ptr_fld())
   nv := ib_load_field(bp, a, w.fr, ib_view_len_fld())
+  ib_bs_for_run(bp, a, ns, nl, nv, ib_for_el(pv, w.ty, w.sg, w.stride), body)
+}
+## Whether the element binding's type, sema's record of `x`, is the element type `k` of what the `for`
+## visits; refuses the statement when it is not.
+ib_for_el_ty := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), ns : usize, k : IbKS) -> bool {
+  xko : Option(IbKS) = ib_bind_ty(bp, h, ns)
+  match xko {
+    Some(xk) => { if ib_ks_eq(xk, k) { return true }; ib_refuse_stmt(bp, h, NyWhy.NwDisagree) }
+    None => {}
+  }
+  false
+}
+## The loop over the `n` elements `el` describes, from index 0.
+ib_bs_for_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, n : VRegId, el : IbForEl, body : Option(ptr(mut Stmt))) {
   k := ib_ks_i64(Sgn.SgU)
   zv := ib_konst(bp, a, k, 0)
   iv := ib_fresh(bp, a, k)
   ib_mov(bp, a, iv, zv)
-  el := IbForEl(p = pv, ty = w.ty, sg = w.sg, stride = w.stride)
-  ib_bs_for_on(bp, a, ns, nl, IbPair(l = iv, r = nv), body, Option(IbForEl).Some(el))
+  ib_bs_for_on(bp, a, ns, nl, IbPair(l = iv, r = n), body, Option(IbForEl).Some(el))
+}
+## `for x in xs` over a fixed array the builder lays out: a local, an array parameter, an array field.
+## The loop is the view's, from the array's own address and its comptime length. The array is not copied:
+## `iter` borrows its receiver (Control Flow §6; Stdlib appendix §2.4). `x` is a copy of the element, a
+## struct or enum one in one object the function reuses for every step.
+ib_bs_for_arr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, it : ptr(Expr), body : Option(ptr(mut Stmt))) {
+  apo : Option(IbArrAt) = ib_arr_place(bp, a, it)
+  match apo {
+    Some(ap) => {
+      if not ib_for_el_ty(bp, h, ns, ib_arr_at_ks(ap)) { return }
+      p := ib_arr_addr(bp, a, ap)
+      n := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(ap.n))
+      ib_bs_for_run(bp, a, ns, nl, n, ib_for_el(p, ap.ty, ap.sg, ap.stride), body)
+      return
+    }
+    None => {}
+  }
+  gpo : Option(IbAgAt) = ib_agarr_place(bp, a, it)
+  match gpo {
+    Some(gp) => {
+      st : IbSt = ib_agat_el(gp)
+      p := ib_addr_obj(bp, a, gp.fr)
+      n := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(gp.n))
+      mut el := ib_for_el(p, Kty.KNone, Sgn.SgNone, gp.stride)
+      el.fr = ib_new_obj(bp, a, st)
+      el.di = st.di
+      el.s = st.s
+      el.n = st.n
+      el.size = st.size
+      el.align = st.align
+      ib_bs_for_run(bp, a, ns, nl, n, el, body)
+      return
+    }
+    None => {}
+  }
+  ib_refuse_stmt(bp, h, NyWhy.NwOutside)
 }
 ## The induction variable, holding `lo`, and the end, holding `hi`, both at the binding's type.
 ib_for_bounds := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, lo : ptr(Expr), hi : ptr(Expr)) -> Option(IbPair) {
@@ -10423,10 +10765,15 @@ ib_for_bounds := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), 
   ib_mov(bp, a, endv, ev)
   Option(IbPair).Some(IbPair(l = iv, r = endv))
 }
-## The element a `for` over a view binds (#1622): element `i` of the run at `p`, `stride` bytes apart.
-IbForEl := struct { p : VRegId, ty : Kty, sg : Sgn, stride : usize }
+## The element a `for` over a view or an array binds (#1622): element `i` of the run at `p`, `stride` bytes
+## apart. A scalar one is loaded at `ty`; one of struct or enum type (`size != 0`, the type flat, #912) is
+## copied into the object `fr`.
+IbForEl := struct { p : VRegId, ty : Kty, sg : Sgn, stride : usize, fr : FrameId, di : usize, s : usize, n : usize, size : usize, align : usize }
+ib_for_el := fn(p : VRegId, ty : Kty, sg : Sgn, stride : usize) -> IbForEl {
+  IbForEl(p = p, ty = ty, sg = sg, stride = stride, fr = FrameId(0), di = 0, s = 0, n = 0, size = 0, align = 0)
+}
 ## The loop of a range `for` (`el` None: `ns` is bound to the induction variable) or of a `for` over a
-## view (`el`: `ns` is bound to the element the induction variable indexes).
+## view or an array (`el`: `ns` is bound to the element the induction variable indexes).
 ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, pr : IbPair, body : Option(ptr(mut Stmt)), el : Option(IbForEl)) {
   f := ib_b_f(bp)
   iv := pr.l
@@ -10449,8 +10796,13 @@ ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
     Some(fe) => {
       q := ib_gep(bp, a, fe.p, iv, fe.stride)
       oq := o_vreg(q)
-      xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
-      ib_bind(bp, a, ns, nl, xv)
+      if fe.size != 0 {
+        ib_copy_into(bp, a, fe.fr, oq, fe.size)
+        ib_bind_agg(bp, a, ns, nl, fe.fr, IbSt(di = fe.di, s = fe.s, n = fe.n, size = fe.size, align = fe.align))
+      } else {
+        xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
+        ib_bind(bp, a, ns, nl, xv)
+      }
     }
     None => { ib_bind(bp, a, ns, nl, iv) }
   }
