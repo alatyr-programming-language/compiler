@@ -10172,12 +10172,10 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         ## stride is one every reader agrees on (`ib_arr_addr_agreed`).
         BdArr(af, ats, atn) => {
           ro : Option(IbArr) = ib_arr_of(bp, a, ats, atn, false)
-          if ib_arr_addr_word(bp, pl, ro) { return ib_no_at(bp, e, Construct.EAddrNarrow) }
           if ib_arr_addr_agreed(ro) { return ib_addr_frame(bp, a, e, af) }
         }
         BdArrI(xf, xn, xes, xen) => {
           xo : Option(IbArr) = ib_arr_inf_of(bp, a, xn, xes, xen)
-          if ib_arr_addr_word(bp, pl, xo) { return ib_no_at(bp, e, Construct.EAddrNarrow) }
           if ib_arr_addr_agreed(xo) { return ib_addr_frame(bp, a, e, xf) }
         }
         ## `ptr(xs)` of an array parameter would be the caller's place, which an `in` array is not
@@ -10213,19 +10211,6 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
       | Expr::Loop => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
-}
-## Is local `x`, laid out as `ro`, a `bool` array or a tuple of one-byte components? The legacy emitter lays both
-## out a word per element, and its readers of a pointer into one read that word.
-ib_arr_addr_word := fn(bp : ptr(mut IbB), x : ptr(Expr), ro : Option(IbArr)) -> bool {
-  match ro {
-    Some(r) => {
-      if r.stride != 1 { return false }
-      if kty_is_bool(r.ty) { return true }
-      sp : TySpell = sty_spell_get_cur(x)
-      spell_tuple_lit(sp) or sp.layers == 0 and sp.n != 0 and str_at((ib_b_src(bp) + sp.s), 1) == "("
-    }
-    None => { false }
-  }
 }
 ## May the address of an IR-laid-out array local `ro` leave the function (#1995, Q4)? Element `i` is at
 ## `base + i * stride` (Types §6.4). A legacy-emitted reader of the pointee meets it only through

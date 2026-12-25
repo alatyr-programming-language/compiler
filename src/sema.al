@@ -12004,58 +12004,91 @@ sema_vty_syscall_at := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt::V
   sema_vty_args_at(d, ah, decls, src)
   sema_vty_name(src, d.ret_ts, d.ret_tl, decls)
 }
-## Is `e` a constant expression whose value has the type `t` though a literal or a step inside it has not
-## (`200 + 100 - 258` as a `u8`)? It is evaluated over exact integers and only its result is checked (Comptime
-## §1.1, CT-14), so `t` must not become the type its operations are guarded at. The literal of a negated one is
-## no such step (`0 - 128` as an `i8`).
-sema_const_leaves := fn(e : ptr(Expr), t : ir::VTy) -> bool {
+## The exact value of a literal arithmetic (`+ - * / %`), when it has one within `i64` (`known`), and whether
+## every literal and step in it is a value of the type it was judged at (`within`).
+ConstVal := struct { known : bool, v : i64, within : bool }
+sema_const_none := fn() -> ConstVal { ConstVal(known = false, v = 0, within = false) }
+## A context gives the constant expression `e` the type `t`, which its value has and a literal or a step
+## inside it has not (`200 + 100 - 258` as a `u8`, `3 - 8 + 47` as a `u64`): `e` becomes its value. It is
+## evaluated over exact integers and only its result is checked (Comptime §1.1, CT-14), so no type is right
+## for its operations. True when it did.
+sema_const_fold := fn(e : ptr(Expr), t : ir::VTy, cv : ConstVal) -> bool {
+  if not cv.known or cv.within or not sema_const_in(sema_vty_int_name(t), cv.v) { return false }
+  ## The tree is shared by the instances of a generic body, and each may give another type: only a value
+  ## that every type holds, or that a type without it guards as the negation it stays, is written there.
+  if (SEMA_CT_RECORDING or SEMA_INST_RECORDING) and cv.v > 127 { return true }
+  at := ct_span(e)
   match deref(e) {
-    Expr::Bin(op, l, r) => {}
+    Expr::Bin(op, l, r) => {
+      if cv.v < 0 {
+        ## unchecked-ok: the fold rewrites the literal it judged in place, as `?`'s answer is written
+        deref(unchecked bitcast(ptr(mut Expr), l)) = Expr.Num(0, 0, 0)
+        ## unchecked-ok: as above
+        deref(unchecked bitcast(ptr(mut Expr), r)) = Expr.Num(0 - cv.v, at, 0)
+        ## unchecked-ok: as above
+        deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Bin(17, l, r)
+        sema_vty_put_lit(l, t)
+        sema_vty_put_lit(r, t)
+      } else {
+        ## unchecked-ok: as above
+        deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Num(cv.v, at, 0)
+      }
+      sema_vty_put_lit(e, t)
+      true
+    }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { return false }
-  }
-  if not ir::vty_is_int(t) { return false }
-  w := sema_vty_int_name(t)
-  vo : Option(i64) = sema_const_step(e)
-  match vo {
-    Some(v) => { sema_const_in(w, v) and not sema_const_steps_in(e, w) }
-    None => { false }
+      | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-## The exact value of the literal arithmetic `e` (`+ - * / %`): `None` for any other form, and when a step has
-## no value or none in `i64`.
-sema_const_step := fn(e : ptr(Expr)) -> Option(i64) {
+## Every part of the literal arithmetic `e` takes the type `t`.
+sema_const_push := fn(e : ptr(Expr), t : ir::VTy) {
+  sema_vty_put_lit(e, t)
+  match deref(e) {
+    Expr::Bin(op, l, r) => { sema_const_push(l, t); sema_const_push(r, t) }
+    Expr::Unchecked(x) => { sema_const_push(x, t) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+}
+expr_is_bin := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Bin(op, l, r) => { true }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+sema_vty_put_lit := fn(e : ptr(Expr), t : ir::VTy) { if ir::vty_is_lit(sema_sty_get(e)) { sema_sty_put(e, t) } }
+## The value of `e` judged at the type named `w`, in one walk. The literal of a negated one is no step of its
+## own (`0 - 128` as an `i8`).
+sema_const_val := fn(e : ptr(Expr), w : str) -> ConstVal {
   match deref(e) {
     ## a literal past `i64` reads negative here: not judged
-    Expr::Num(v, s, n) => { if v < 0 { Option(i64).None } else { Option(i64).Some(v) } }
-    Expr::Unchecked(x) => { sema_const_step(x) }
+    Expr::Num(v, s, n) => { if v < 0 { sema_const_none() } else { ConstVal(known = true, v = v, within = sema_const_in(w, v)) } }
+    Expr::Unchecked(x) => { sema_const_val(x, w) }
     Expr::Bin(op, l, r) => {
-      lv := sema_const_step(l)?
-      rv := sema_const_step(r)?
-      lower_layout::ct_range_arith(op, lv, rv, Option(str).Some("i64"), true)
+      lv : ConstVal = sema_const_val(l, w)
+      if not lv.known { return sema_const_none() }
+      rv : ConstVal = sema_const_val(r, w)
+      if not rv.known { return sema_const_none() }
+      vo : Option(i64) = lower_layout::ct_range_arith(op, lv.v, rv.v, Option(str).Some("i64"), true)
+      match vo {
+        Some(v) => {
+          neg := op == 17 and ct_is_zero_lit(l) and expr_is_num_lit(r)
+          ConstVal(known = true, v = v, within = sema_const_in(w, v) and (neg or lv.within and rv.within))
+        }
+        None => { sema_const_none() }
+      }
     }
     Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { Option(i64).None }
-  }
-}
-## Does every literal and step of the literal arithmetic `e` have a value of type `w`?
-sema_const_steps_in := fn(e : ptr(Expr), w : str) -> bool {
-  vo : Option(i64) = sema_const_step(e)
-  match vo { Some(v) => { if not sema_const_in(w, v) { return false } }; None => { return false } }
-  match deref(e) {
-    Expr::Unchecked(x) => { sema_const_steps_in(x, w) }
-    Expr::Bin(op, l, r) => {
-      if op == 17 and ct_is_zero_lit(l) and expr_is_num_lit(r) { return true }
-      sema_const_steps_in(l, w) and sema_const_steps_in(r, w)
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
-      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { true }
+      | Expr::Bitcast | Expr::Loop => { sema_const_none() }
   }
 }
 ## Is the exact integer `v` a value of type `w`?
@@ -12065,7 +12098,11 @@ sema_const_in := fn(w : str, v : i64) -> bool {
 ## A context gives the literal-only expression `e` the type `t`: rewrite its record, and its literal
 ## parts' (an arithmetic operand, an `unchecked` body, a value `if`'s or `match`'s arms).
 sema_vty_push := fn(e : ptr(Expr), t : ir::VTy) {
-  if sema_const_leaves(e, t) { return }
+  if ir::vty_is_int(t) and expr_is_bin(e) {
+    cv : ConstVal = sema_const_val(e, sema_vty_int_name(t))
+    if sema_const_fold(e, t, cv) { return }
+    if cv.known { sema_const_push(e, t); return }
+  }
   cur : ir::VTy = sema_sty_get(e)
   ## Stamp only a node that has NO type of its own (Types §2.3: a literal takes the context's). But
   ## DESCEND through a node that already has one: an `if`, `match`, `loop` or non-boolean `Bin` takes

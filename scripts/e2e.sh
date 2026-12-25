@@ -6532,8 +6532,8 @@ EOF
 
 ## #2411 / CT-14 — a constant expression is evaluated over exact integers and only its result is checked
 ## against the type of the element it is stored into (Comptime §1.1). A step that does not fit that type
-## (`200 + 100` in a `u8`) must not trap: neither in the default emitter nor in the legacy one, which the
-## functions with an `f64` local reach.
+## (`200 + 100` in a `u8`, `3 - 8` in a `u64`) must not trap, and neither must a negative result; also in a
+## function the legacy emitter takes, as one with an `f64` local.
 issue2411_constant_step_test() {
   local d="$T/issue2411_constant_step_test"
   rm -rf "$d"
@@ -6616,15 +6616,73 @@ main := fn() -> u64 {
   ## the parent trapped in these two
   if field() != 42 { return 10 }
   if result() != 42 { return 11 }
+  if converted() != 42 { return 12 }
+  if negative() != 42 { return 13 }
+  if placed() != 42 { return 14 }
+  if element() != 42 { return 15 }
   return 42
+}
+converted := fn() -> u64 {
+  if u64(3 - 8 + 47) != 42 { return 1 }
+  if u8(3 - 8 + 47) != 42 { return 2 }
+  if usize(8 - 16 + 50) != 42 { return 3 }
+  x := i8(100 - 228)
+  if x != -128 { return 4 }
+  w : u16 = 60000 + 10000 - 69958
+  if w != 42 { return 5 }
+  big : i32 = 2147483647 + 1 - 2147483606
+  if big != 42 { return 6 }
+  42
+}
+negative := fn() -> u64 {
+  z : f64 = 1.0
+  y : i8 = 100 - 142
+  m : i8 = 100 - 228
+  if z > 2.0 or y != -42 or m != -128 { return 1 }
+  if back() != -42 { return 2 }
+  if not least(100 - 228) { return 3 }
+  42
+}
+back := fn() -> i8 {
+  z : f64 = 1.0
+  if z > 2.0 { return 0 }
+  100 - 142
+}
+least := fn(v : i8) -> bool {
+  z : f64 = 1.0
+  if z > 2.0 { return false }
+  v == 100 - 228
+}
+S := struct { v : i8 }
+placed := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 1 }
+  s := S(v = 100 - 228)
+  if s.v != -128 { return 2 }
+  mut m : i8 = 0
+  m = 100 - 142
+  if m != -42 { return 3 }
+  m += 100 - 142 + 50
+  if m != -34 { return 4 }
+  xs : [i8; 2] = [1, 100 - 228]
+  if xs[1] != -128 { return 5 }
+  b : i8 = if z < 2.0 { 100 - 142 } else { 7 }
+  if b != -42 { return 6 }
+  42
+}
+element := fn() -> u64 {
+  a : i8 = 9
+  t := [a, 100 - 142]
+  if t[1] == -42 { 42 } else { 1 }
 }
 EOF
   held_run_x86 issue2411_constant_step 42 "$d/p.al"
 }
 
-## Epic #1992 — the address of a tuple of one-byte components, or of a `bool` array, read by a function of the
-## legacy emitter, which lays both out a word per element: the function that takes it is left to that emitter
-## too, so the reader does not take the neighbouring components for the high bytes of the first.
+## Epic #1992 / Types §6.4 — a pointer into an array or a tuple of one-byte elements, handed to a function of
+## the legacy emitter: `deref` of a parameter moves the pointee's width, so the reader does not take the
+## neighbours of an element for its high bytes, and the owner keeps the layout of its type. A `bool` array is
+## stepped by one byte through its address.
 issue1992_narrow_address_test() {
   local d="$T/issue1992_narrow_address_test"
   rm -rf "$d"
@@ -6659,11 +6717,59 @@ loop_flags := fn() -> u64 {
   if n != 2 { return 2 }
   rb(unchecked bitcast(ptr(bool), ptr(q)))
 }
+ri := fn(r : ptr(i8), k : i8) -> bool {
+  z : f64 = 1.0
+  if z > 2.0 { return false }
+  deref(r) == k
+}
+wr := fn(n : u64, r : ptr(mut u8), v : u8) {
+  z : f64 = 1.0
+  if z > 2.0 or n == 0 { return }
+  deref(r) = v
+}
+loop_bytes := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 2 { return 2 }
+  rd(unchecked bitcast(ptr(u8), ptr(q)))
+}
+loop_signed := fn() -> u64 {
+  q := [i8(-1), i8(2)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  s : i8 = -7
+  if n != 2 or not ri(ptr(s), -7) { return 2 }
+  if ri(unchecked bitcast(ptr(i8), ptr(q)), -1) { 42 } else { 1 }
+}
+written := fn() -> u64 {
+  mut q := [u8(1), u8(2), u8(3)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  wr(n, unchecked bitcast(ptr(mut u8), ptr(mut q)), 37)
+  u64(q[0]) + u64(q[1]) + u64(q[2])
+}
+stepped := fn() -> u64 {
+  q : [bool; 8] = [true; 8]
+  h := unchecked bitcast(usize, ptr(q))
+  mut c : u64 = 34
+  mut i : usize = 0
+  while i < 8 {
+    r : ptr(bool) = unchecked bitcast(ptr(bool), h + i)
+    if deref(r) { c += 1 }
+    i += 1
+  }
+  c
+}
 main := fn() -> u64 {
   if bytes() != 42 { return 1 }
   if signed() != 42 { return 2 }
   if flags() != 42 { return 3 }
   if loop_flags() != 42 { return 4 }
+  if loop_bytes() != 42 { return 5 }
+  if loop_signed() != 42 { return 6 }
+  if written() != 42 { return 7 }
+  if stepped() != 42 { return 8 }
   return 42
 }
 EOF
