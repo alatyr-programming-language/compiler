@@ -173,6 +173,10 @@ trap_is_none := fn(t : TrapKind) -> bool {
     TkOverflow | TkDivZero | TkDivOverflow | TkShiftRange | TkNarrow | TkBounds | TkMatchNoArm | TkUnwrap | TkRequire | TkPanic => { false }
   }
 }
+## Whether this `syscall` is one of the two a `panic` makes: it carries the panic's trap kind. Its number
+## operand is x86_64's (`write` with three arguments, `exit` with one), so another target's selector supplies
+## its own; a `syscall` the program wrote carries no kind, and its number is the program's.
+pub i_panic_call := fn(ip : ptr(mut IrInst)) -> bool { not trap_is_none(i_tk(ip)) }
 pub vrule_name := fn(r : VRule) -> str {
   match r { V1 => { "V1" }; V2 => { "V2" }; V3 => { "V3" }; V4 => { "V4" }; V5 => { "V5" }; V6 => { "V6" }; V7 => { "V7" }; V8 => { "V8" }; V9 => { "V9" }; V10 => { "V10" }; VOk => { "ok" } }
 }
@@ -1997,7 +2001,7 @@ pub construct_name := fn(c : Construct) -> str {
     ECallAggPos => { "call: in aggregate position with no aggregate result the builder receives" }
     ECallDefer => { "call: defer marker (the deferred-exit drain is not built)" }
     ECallStrAtAddr => { "call: `str_at` at an integer address (an integer-to-pointer crossing)" }
-    ECallUnbound => { "call: bare name the calling module neither declares nor imports, declared in several modules" }
+    ECallUnbound => { "call: bare name neither the calling module nor an ancestor declares or imports, declared in several modules" }
     ECallPanic => { "call: panic(msg) — message text not carried through the IR; falls back to legacy" }
     ECallGenericImplicit => { "call: generic callee whose type arguments are inferred rather than written" }
     ECallGenericTArg => { "call: generic callee with a type argument that is not a written type" }
