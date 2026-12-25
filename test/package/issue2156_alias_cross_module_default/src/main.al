@@ -4,6 +4,7 @@
 ## leaves out, as the qualified call it stands for does.
 q := m::f
 z := m::nine
+v := m::w
 main := fn() -> u64 {
   x : u64 = 6
   if m::f(1, 50) != 51 { return 6 }
@@ -13,5 +14,7 @@ main := fn() -> u64 {
   if x.q() != 9 { return 2 }
   if z() != 9 { return 3 }
   if q(6, 1) != 7 { return 5 }
+  if v(7) != 42 { return 8 }
+  if m::w(7) != 42 { return 9 }
   42
 }
