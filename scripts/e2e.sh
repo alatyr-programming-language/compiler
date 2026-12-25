@@ -10685,6 +10685,10 @@ check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool
 run ir_abi_c_def 42
 check_ir_took ir_abi_c_def eight narrow mix far one two three
 check_ir_took naked_add main
+## #1992: a module constant with a computed initializer has no `.data` cell; the function that reads it
+## evaluates it into a read-only one.
+run_x86 ir_const_word 42
+check_ir_took ir_const_word chain wrap quot narrow query main
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz

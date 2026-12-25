@@ -32073,15 +32073,17 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## this branch never fires for the self-host build (byte-identical → the TOOL-1 fixpoint holds).
   if fn_is_naked(p.src, d.name_start, d.name_len) {
     push_str(sb, ":\n")
-    mut ncx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
-    ncx.fn_id = di
-    ncx.ctslots = ptr(ct_slots)
-    emit_stmts(d.body_stmts, sb, ptr(ncx), nl)
+    ncx := bare_lctx(d, p.src, p.decls, p.mar, ptr(slots), ptr(tup_layout))
+    deref(ncx).swidth = scr_w
+    deref(ncx).vinst = p.vinst
+    deref(ncx).fn_id = di
+    deref(ncx).ctslots = ptr(ct_slots)
+    emit_stmts(d.body_stmts, sb, ncx, nl)
     ## The body's LAST expression is the fn's trailing VALUE (`d.value`), not a body statement — for a
     ## naked fn that is the closing `ret()` / `syscall()`. Emit it as a raw instruction too (a non-raw
     ## trailing expr in a naked fn is undefined and emits nothing).
-    if is_raw_instr_call(d.value, p.src, deref(p.mar)) { emit_raw_instr(d.value, sb, ptr(ncx), deref(p.mar)) }
-    rt::wtab_free(ncx.loop_tab, ncx.loop_cap)
+    if is_raw_instr_call(d.value, p.src, deref(p.mar)) { emit_raw_instr(d.value, sb, ncx, deref(p.mar)) }
+    rt::wtab_free(deref(ncx).loop_tab, deref(ncx).loop_cap)
     return AggPoolFit.Held
   }
   push_str(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n  subq $")
@@ -34217,6 +34219,81 @@ mut X86_IR_SELECT : bool = true
 pub set_x86_ir_select := fn() { X86_IR_SELECT = true }
 pub clear_x86_ir_select := fn() { X86_IR_SELECT = false }
 pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
+## A context in `d`'s module with no frame, no enclosing instance and no loop: what a naked body's raw
+## instructions and a module constant's capability query read. It lives in the arena behind `mar`: a caller
+## that holds only its address can be built from the shared IR, which does not lay out an `LCtx` value.
+bare_lctx := fn(d : Decl, src : ptr(u8), decls : ptr(rt::Vec), mar : ptr(mut rt::Arena), slots : ptr(SVec), comps : ptr(SVec)) -> ptr(mut LCtx) {
+  ## unchecked-ok: a fresh arena block of `size(LCtx)` bytes is exactly one `LCtx` record.
+  cx : ptr(mut LCtx) = unchecked bitcast(ptr(mut LCtx), rt::bump(deref(mar), size(LCtx)))
+  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  deref(cx) = v
+  deref(cx).ctslots = comps
+  cx
+}
+## #1992: the word of a module constant that has no cell (`global_needs_storage`): `B := A + 1`,
+## `K : u64 = unchecked (…)`, `ok := compiles(f(1))`. `emit_fn` writes such a constant's initializer out
+## again at every read; the IR selector needs its value, for a read-only cell of its own
+## (`sx_const_cell`). `md` is the declaration whose module the names are read in: a constant's initializer
+## names its own module's bindings (Declarations §7.1). None for a shape whose value is not certain, and
+## the function then stays legacy.
+##
+## `+ - *` give the same low bits at every width and signedness, and an overflow outside `unchecked` was
+## refused at check (Comptime §2.6). `/ %` do not, so they are taken only over two values a checked
+## evaluation left non-negative (`un`: inside `unchecked`).
+x86_const_word := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, e : ptr(Expr), a : rt::Arena, un : bool, depth : usize) -> Option(i64) {
+  if depth > 64 { return Option(i64).None }
+  match deref(e) {
+    Expr::Num(v, s, n) => { Option(i64).Some(i64(v)) }
+    Expr::BoolLit(v) => { Option(i64).Some(i64(v)) }
+    Expr::Unchecked(inner) => { x86_const_word(decls, src, md, inner, a, true, depth + 1) }
+    Expr::Var(s, n) => {
+      di := lower_layout::const_ref_decl(decls, src, s, n, lower_layout::ModSpan(s = md.mod_start, l = md.mod_len), true)
+      if di < 0 { return Option(i64).None }
+      d : Decl = deref(lower_ctx::decl_get(decls, usize(di)))
+      if local_is_mut(src, d.name_start) or not ir::expr_present(d.value) { return Option(i64).None }
+      x86_const_word(decls, src, d, d.value, a, false, depth + 1)
+    }
+    Expr::Bin(op, l, r) => {
+      lv := x86_const_word(decls, src, md, l, a, un, depth + 1)?
+      rv := x86_const_word(decls, src, md, r, a, un, depth + 1)?
+      if op == 16 { return Option(i64).Some(unchecked (lv + rv)) } ## unchecked-ok: the word `emit_fn` would leave, wrapped.
+      if op == 17 { return Option(i64).Some(unchecked (lv - rv)) } ## unchecked-ok: as `+`.
+      if op == 18 { return Option(i64).Some(unchecked (lv * rv)) } ## unchecked-ok: as `+`.
+      if un or lv < 0 or rv <= 0 { return Option(i64).None }
+      if op == 19 { return Option(i64).Some(lv / rv) }
+      if op == 29 { return Option(i64).Some(lv % rv) }
+      Option(i64).None
+    }
+    Expr::Call(cs, cl, na, ah) => {
+      nm := lower_layout::intrinsic_callee(decls, src, cs, cl)
+      if na != 1 or (nm != "resolves" and nm != "compiles") { return Option(i64).None }
+      x86_const_query(decls, src, md, arg_expr_at(ah, 0, a), a, nm == "compiles")
+    }
+    Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
+      | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(i64).None }
+  }
+}
+## The bool word of `resolves(q)` / `compiles(q)` (Comptime §6.1) as a module constant of `md`'s module,
+## answered by the predicate `emit_fn` asks at a read (`comptime_query_expr_ok`).
+x86_const_query := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, q : ptr(Expr), a : rt::Arena, types : bool) -> Option(i64) {
+  if not ir::expr_present(q) { return Option(i64).None }
+  mut qa := a
+  mut slots := SVec(base = 0, len = 0, cap = 0, arena = ptr(mut qa))
+  svec_new(slots, ptr(mut qa), 4)
+  svec_push(slots, SlotEntry(ns = 0, nl = 0, off = 0, sns = 0, snl = 0, ek = 0, estride = 1, eek = 0, is_ref = false))
+  mut comps := SVec(base = 0, len = 0, cap = 0, arena = ptr(mut qa))
+  svec_new(comps, ptr(mut qa), 4)
+  cx := bare_lctx(md, src, decls, ptr(mut qa), ptr(slots), ptr(comps))
+  ps := GLOBAL_REF_MOD_S
+  pl := GLOBAL_REF_MOD_L
+  pd := GLOBAL_REF_DECLS
+  on := GLOBAL_REF_MOD_SET
+  set_global_ref_module(md.mod_start, md.mod_len, unchecked bitcast(usize, decls)) ## unchecked-ok: the module cache keys on the declaration list's address, a word.
+  ok := comptime_query_expr_ok(q, cx, qa, types)
+  if on { set_global_ref_module(ps, pl, pd) } else { GLOBAL_REF_MOD_SET = false }
+  if ok { Option(i64).Some(1) } else { Option(i64).Some(0) }
+}
 ## Whether `d`'s code is reached through its bare mangled label `<module>__<name>` under the legacy
 ## internal convention — the x86 IR selector's question for a function it calls, answered here because
 ## its parts live in sibling modules: a function `x86_def_label` admits that is not an overload-set
