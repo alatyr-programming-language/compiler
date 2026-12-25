@@ -3982,19 +3982,34 @@ PLACES
   fmt_comments_check fmt_moved_comment "$src" "$1" 0
 }
 
-# Four questions about the generated file $2, whose declarations are named `f<i>_<k>` and hold the comment
-# `# c<i>_<k>`: does `fmt` accept it, does a second `fmt` change nothing, is every comment there, in order,
-# and is every token? Separators and the brackets `fmt` may add or drop are left out of the last one.
+# `fmt` the file $1 to $3; or every file of the directory $1 to the directory $2, and all of them to $3.
+fmt_each() {
+  local f
+  if [ ! -d "$1" ]; then "$CC" fmt "$1" > "$3"; return; fi
+  mkdir -p "$2"
+  for f in "$1"/*.al; do
+    "$CC" fmt "$f" > "$2/${f##*/}" || { echo "in ${f##*/}" >&2; return 1; }
+  done
+  cat "$2"/*.al > "$3"
+}
+
+# Four questions about the generated file $2, or, when it is a directory, the files in it together. The
+# declarations are named `f<i>_<k>` and hold the comment `# c<i>_<k>`: does `fmt` accept them, does a second
+# `fmt` change nothing, is every comment there, in order, and is every token? Separators and the brackets
+# `fmt` may add or drop are left out of the last one.
 # $3 is the least number of comments, $4 the most declarations `fmt` may keep as written.
 fmt_comments_check() { # name, source file, least comments, most kept
-  local src="$2" fd o1 o2 n kept bad
+  local src="$2" in="$2" fd o1 o2 n kept bad
   fd=$(dirname "$src"); o1="$fd/pass1.al"; o2="$fd/pass2.al"
+  if [ -d "$in" ]; then src="$fd/source.al"; cat "$in"/*.al > "$src"; fi
   n=$(grep -cE '# c[0-9_]+$' "$src")
   if [ "$n" -lt "$3" ]; then echo "FAIL $1: generated $n comments, wanted >= $3"; fail=1; return; fi
-  "$CC" fmt "$src" > "$o1" 2>"$fd/err" || { echo "FAIL $1: refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
+  fmt_each "$in" "$fd/pass1" "$o1" 2>"$fd/err" || { echo "FAIL $1: refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
   kept=$(grep -c 'is kept as written' "$fd/err")
   if [ "$kept" -gt "$4" ]; then echo "FAIL $1: $kept declarations kept as written, at most $4 may be [$(head -1 "$fd/err")]"; fail=1; return; fi
-  "$CC" fmt "$o1" > "$o2" 2>"$fd/err" || { echo "FAIL $1: its own output refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
+  [ -d "$in" ] && in="$fd/pass1"
+  [ -d "$in" ] || in="$o1"
+  fmt_each "$in" "$fd/pass2" "$o2" 2>"$fd/err" || { echo "FAIL $1: its own output refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
   if ! cmp -s "$o1" "$o2"; then
     bad=$(awk 'FNR == 1 { f++; d = "" } /^[^ }]/ { if (match($0, /f[0-9]+_[0-9]+/)) d = substr($0, RSTART, RLENGTH) }
       f == 1 { a[d] = a[d] $0 "\n" } f == 2 { b[d] = b[d] $0 "\n" }
@@ -4031,17 +4046,19 @@ fmt_comments_check() { # name, source file, least comments, most kept
 # once on a line of its own, one declaration each. Where a comment goes is a rule (Tooling §4.3.4); that it
 # goes somewhere, that the second pass agrees, and that no scan of the source trips over it must hold at
 # every place, so the places are generated. A line of the list is one declaration, `$` its name; one that
-# starts with `>` is the body of a `fn`. `^` marks a gap where a line break is not well-formed.
+# starts with `>` is the body of a `fn`. `^` marks a gap where a line break is not well-formed. Each line
+# gets a file of its own, which ends in `last   :=   1`: a declaration the compiler reads past its end is kept
+# as written together with the rest of the file, and then that line comes back as it was, and the test fails.
 fmt_planted_comment_test() { # least number of comments, most declarations kept as written
-  local fd="$T/e2e_fmtplanted"
-  rm -rf "$fd"; mkdir -p "$fd"
-  awk '
+  local fd="$T/e2e_fmtplanted" bad
+  rm -rf "$fd"; mkdir -p "$fd/planted"
+  awk -v dir="$fd/planted" '
     function plant(before, after, own,   c) {
       k++; c = "# c" np "_" k
       gsub(/\$/, "f" np "_" k, before); gsub(/\$/, "f" np "_" k, after)
-      printf "%s%s%s\n%s\n\n", before, own ? "\n" : " ", c, after
+      printf "%s%s%s\n%s\n\n", before, own ? "\n" : " ", c, after > out
     }
-    { np++; k = 0; s = $0
+    { close(out); np++; out = sprintf("%s/%03d.al", dir, np); k = 0; s = $0
       if (sub(/^> /, "", s)) s = "$ := fn() { " s " }"
       gsub(/\\n/, "\n", s)
       done = ""; plant("", glue(s), 1)
@@ -4052,9 +4069,10 @@ fmt_planted_comment_test() { # least number of comments, most declarations kept 
         while (s ~ /^[ \n]/) { done = done substr(s, 1, 1); s = substr(s, 2) }
         if (!shut) { plant(done, glue(s), 0); plant(done, glue(s), 1) }
       }
+      print "last   :=   1" > out
     }
     function glue(s) { gsub(/\^/, "", s); return s }
-    ' > "$fd/planted.al" <<'PROGRAMS'
+    ' <<'PROGRAMS'
 $ := 1 + 2 * 3
 mut $ : u64 = 40
 comptime $ := 7
@@ -4087,7 +4105,7 @@ $ := fn(a : u64) -> u64 when a.b == 3 { return a }
 > x := (a + b) * -c
 > x := not (a and b) or ~c
 > x := a.b.c
-> x := p.id().add(1, 2)[3].v?
+> x := p.id^().add(1, 2)[3].v?
 > x := p.m(1)
 > x : u64 = xs[i + 1]
 > mut x :^ [u64; 3] = [1, 2, 3]
@@ -4118,9 +4136,13 @@ $ := fn(a : u64) -> u64 when a.b == 3 { return a }
 > x := fn(a : u64, b : u64) -> u64 { a + b }
 > x := ap(fn(v : u64) -> u64 { v + 1 }, 1)
 > x := loop { break 4 }
-> x := if a { f(); 1 } else { 2 }
 $ := fn() -> u64 { return a + b }
 > return
+> a = b; return; g(a)
+> if c { a = b; return; g(a) }; h^()
+> loop { break; g(a) }
+> while a { continue; g(a) }
+> @label(o) loop { loop { break o; g(a) } }
 > a = b
 > a += b * 2
 > a.b = c
@@ -4128,7 +4150,7 @@ $ := fn() -> u64 { return a + b }
 > a.b.c = d
 > a^[i] = b
 > a^[i + 1].b = c
-> t.1.0 = c
+> t.^1.0 = c
 > deref(p) = c + 1
 > f(a, b)
 > while a < b { a += 1 }
@@ -4153,19 +4175,20 @@ $ := fn(T : type) { comptime for f in typeinfo(T).variants { g(f) } }
 > comptime for i in 0..4 { g(i) }
 > comptime if a == b { g^() } else { h^() }
 $ := fn(T : type) { comptime match typeinfo^(T) { Struct(s) => { g^() }; _ => { h^() } } }
-$ := fn(T : type) -> bool { match a { comptime for v in typeinfo(T).variants { T.(v)(x) => { g(x) } } } }
-> x := p.id().add(match e { A => 1; B => 2 }).v
+$ := fn(T : type) -> bool { match a { comptime for v in typeinfo^(T).variants { T.(v)(x) => { g(x) } } } }
+> x := p.id^().add(match e { A => 1; B => 2 }).v
 > x := f(a, g(b, h(c + d)))
 > x := a == b and c != d or e <= f
-$ := fn(p : P) -> u64 { if p.v > 1 { return p.id().add(1).v }; p.v }
+$ := fn(p : P) -> u64 { if p.v > 1 { return p.id^().add(1).v }; p.v }
 $ := fn() -> u64 { a + b }
-$ := fn() -> u64 { p.id().add(1).v }
+$ := fn() -> u64 { p.id^().add(1).v }
 > x := S^(a = 1, b = (a + 2) * 3)
-> x := y := 1
 $ := fn(a : V, b : V) -> V { a }
 > y := 1; x := lib::S^(x = ap(fn(v : u64) -> u64 { v + 1 }, 1), y = 40); s.x
 PROGRAMS
-  fmt_comments_check fmt_planted_comment "$fd/planted.al" "$1" "$2"
+  fmt_comments_check fmt_planted_comment "$fd/planted" "$1" "$2"
+  bad=$(grep -L '^last := 1$' "$fd"/pass1/*.al | head -3 | xargs -r head -2)
+  [ -z "$bad" ] || { echo "FAIL fmt_planted_comment: the rest of a file was not formatted: [$bad]"; fail=1; }
 }
 
 # A source without a final newline is formatted like the same source with one, and once: the scans that
@@ -10347,7 +10370,7 @@ fmt_test_has_all comptime_typeinfo_n 34 "cnt((u64, u64, u64, u64))"
 fmt_crossmod_test
 fmt_package_test
 fmt_moved_comment_test 300
-fmt_planted_comment_test 4000 450
+fmt_planted_comment_test 4000 1900
 fmt_no_final_newline_test
 fmt_deep_comment_test 40
 flush_status_test

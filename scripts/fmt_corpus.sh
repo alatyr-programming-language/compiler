@@ -1261,8 +1261,8 @@ spaced_value := fn() -> u64 {\
   echo "fmt package fixture=test/package/fn_value_qualified checked=2"
 
   # A line comment ending in `::` must not become the head of the next Var. This variant is
-  # sandbox-only: it keeps the corpus and all three oracles unchanged. A refusal is still accepted;
-  # an output must hold the comment on its own line and `x` below it.
+  # sandbox-only: it keeps the corpus and all three oracles unchanged. The output must hold the
+  # comment on its own line and `x` below it.
   PC="$W/package/fn_value_qualified_comment"
   rm -rf "$PC"
   cp -r "$ROOT/test/package/fn_value_qualified" "$PC"
@@ -1279,11 +1279,7 @@ spaced_value := fn() -> u64 {\
   if ! fmt_step cc "package/comment build (baseline)" "$PC" "$PCB" "$PCE" "$AL" build package.al; then
     fmt_step_blame "PACKAGE-COMMENT-COMPILEFAIL test/package/fn_value_qualified"
   elif ! fmt_step cc "package/comment fmt (pass 1)" "$PC" "$PCO1" "$PCE" "$AL" fmt src/main.al; then
-    # A deliberate fail-loud refusal is this variant's accepted outcome — so a ceiling breach here is
-    # the FALSE GREEN, not a false red: nothing was observed and the arm would call it the expected
-    # refusal. `fmt_step` has already reported the breach; make it fail rather than pass.
-    if [ "$FMT_STEP_TIMEDOUT" = 1 ]; then fmt_step_blame ""
-    else echo "PACKAGE-COMMENT-REFUSED test/package/fn_value_qualified"; fi
+    fmt_step_blame "PACKAGE-COMMENT-REFUSED test/package/fn_value_qualified"
   elif ! grep -A1 -xF '  ## a comment ending in a path-looking separator ::' "$PCO1" | grep -qxF '  x'; then
     fmt_step_blame "PACKAGE-COMMENT-PATH test/package/fn_value_qualified (comment lost, or it altered the next Var)"
   else
