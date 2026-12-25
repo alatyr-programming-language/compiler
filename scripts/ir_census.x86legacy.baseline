@@ -303,7 +303,7 @@
 # module path declares, so the IR builder refused the call. Measured on #2370, which reads 268
 # (`alatyr x86-ir package.al`, fd 96 rows): src 268 -> 253; the other sets do not hold these functions.
 src=253
-lib=941
-corpus=1945
+lib=935
+corpus=1944
 pilots=115
 refused=321
