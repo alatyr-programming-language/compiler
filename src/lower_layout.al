@@ -1066,6 +1066,13 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
       ai := type_decl_in_module(decls, src, nm.s, nm.n, k, ah.s, ah.n)
       if ai >= 0 { return ai }
     }
+    ## #1851: a type argument the compiler spelled (`lower::push_targ_spelled`) carries the module that
+    ## declares it. When that module's own declaration is of another kind (a brand `k::Id` beside a struct
+    ## `m::Id`), the name is not the other module's type.
+    if not spelled_in_file(src, s) {
+      td := targ_decl_by_name(decls, src, s, n)
+      if td >= 0 and usize(deref(decl_get(decls, usize(td))).kind) != k { return 0 - 1 }
+    }
   }
   if besti >= 0 { return besti }
   ## No lowering module published (sema's `check`, an early pass): the historical answer, so the
@@ -6450,7 +6457,7 @@ pub targ_is_mut := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 }
 
 ## Whether offset `s` lies in a module's text in the published file table (`spelling_module_at`).
-spelled_in_file := fn(src : ptr(u8), s : usize) -> bool {
+pub spelled_in_file := fn(src : ptr(u8), s : usize) -> bool {
   sm := spelling_module_at(src, s)
   match sm {
     Some(m) => { return true }
@@ -7148,7 +7155,8 @@ pub targ_unalias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
 
 ## The ONE struct or enum declaration whose name is the tail of the synthesized head `[s, s+n)`, else -1.
 ## Two same-named declarations in different modules are told apart by the module path the head carries
-## (`lower::push_targ_spelled` writes it, #1851); a bare head is ambiguous and keeps its text identity, as
+## (`lower::push_targ_spelled` writes it, #1851), and so is a brand or an alias of that name, which
+## `targ_decl` identifies by its declaration too; a bare head is ambiguous and keeps its text identity, as
 ## before #1808 (the module that spelled it is not recoverable from the text).
 targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
   nm := name_tail(src, s, n)
@@ -7169,20 +7177,24 @@ targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
       if (d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM) and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         hits = hits + 1
         res = i64(i)
-        if qh.n != 0 and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) {
-          qhits = qhits + 1
-          qres = i64(i)
-        }
+      }
+      if qh.n != 0 and targ_may_name_type(d) and streq(src, d.name_start, d.name_len, nm.s, nm.n) and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) {
+        qhits = qhits + 1
+        qres = i64(i)
       }
     }
   }
-  if hits == 1 { return res }
   if qhits == 1 { return qres }
+  if hits == 1 { return res }
   0 - 1
 }
+## Can the declaration `d` name a type? A struct, an enum, or a value declaration: a brand and an alias are
+## recorded as one, and not every alias records its right-hand side (`targ_kind0_decl`), so a constant is
+## counted with them. That costs a module path in a spelling, never a wrong type.
+targ_may_name_type := fn(d : Decl) -> bool { d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM or d.kind == DECL_KIND_VALUE }
 
-## Whether more than one struct or enum declaration is called `[s, s+n)`: then a synthesized spelling must
-## carry the module, or `targ_decl_by_name` cannot tell which one it names (#1851).
+## Whether more than one declaration that can name a type is called `[s, s+n)`: then a synthesized spelling
+## must carry the module, or `targ_decl_by_name` cannot tell which one it names (#1851).
 pub targ_name_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, s, n)
@@ -7194,7 +7206,7 @@ pub targ_name_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
     j = j + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if (d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM) and streq(src, d.name_start, d.name_len, s, n) { hits = hits + 1 }
+      if targ_may_name_type(d) and streq(src, d.name_start, d.name_len, s, n) { hits = hits + 1 }
     }
   }
   hits > 1

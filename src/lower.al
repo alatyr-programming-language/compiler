@@ -10850,21 +10850,43 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
     ## A parameter's argument may be recorded as its head (`Option` of `Option(u64)`): copy its `(…)` too.
     if r.s != s + i {
       full := full_app_span(src, r.s, r.n)
-      push_targ_spelled(sb, src, full.s, full.n, 0)
+      push_targ_spelled(sb, src, full.s, full.n, 0, s)
     } else {
-      push_targ_spelled(sb, src, s + i, w, 0)
+      push_targ_spelled(sb, src, s + i, w, 0, s)
     }
     i = i + w
   }
+  reject_targ_growth(ptr(sb), src, s)
   ## unchecked-ok: the synthesized text's address read as an integer to rebase it on `src`
   base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
   ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
   CSpan(s = unchecked (base_abs + 2 - bitcast(usize, src)), n = sb.len - 2)
 }
-## The longest type argument `subst_targ_span` spells. A generic that instantiates itself at an argument
-## built from its own parameter (`f(Box(T))` inside `f`) has no finite set of instances; its spelling grows
-## with each one, so this bound is where such a program is refused.
-TARG_SPELL_CAP : usize = 512
+## The longest type argument `subst_targ_span` spells, and the deepest: a generic that instantiates itself
+## at an argument built from its own parameter (`f(Box(T))` inside `f`) has no finite set of instances, and
+## each one nests one level deeper than the last.
+TARG_SPELL_CAP : usize = 2048
+TARG_DEPTH_CAP : usize = 32
+## Refuse the type argument written at `at`: its spelling is longer than `TARG_SPELL_CAP`.
+reject_targ_spelling := fn(src : ptr(u8), at : usize) {
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument is longer than 2048 bytes once the type parameters of the enclosing generic function are replaced; name a part of it with a struct")
+}
+## Refuse the type argument written at `at` when its spelling `sb` nests deeper than `TARG_DEPTH_CAP`.
+reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
+  mut d : usize = 0
+  mut i : usize = 0
+  while i < deref(sb).len {
+    c := str_at((deref(sb).data + i), 1)
+    if c == "(" or c == "[" { d = d + 1 }
+    if (c == ")" or c == "]") and d != 0 { d = d - 1 }
+    if d > TARG_DEPTH_CAP {
+      if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+      panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
+    }
+    i = i + 1
+  }
+}
 ## The bytes of the next word of a type's text: a path (`a::b::T`, identifier bytes and `::`), else one byte.
 type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
   mut i : usize = 0
@@ -10874,12 +10896,13 @@ type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
 }
 ## Append the type text `[s, s+n)` so that it means the same away from the module that wrote it: a
 ## synthesized spelling names no module (`lower_layout::targ_decl`). An alias is spelled as the type it
-## names, and a name two modules declare carries the module of its declaration.
-push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n : usize, depth : usize) {
+## names, and a name two modules declare carries the module of its declaration. `at` is where the generic
+## body writes the argument, for the refusal.
+push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n : usize, depth : usize, at : usize) {
   mut i : usize = 0
   while i < n {
     w := type_text_word(src, s + i, n - i)
-    if sb.len + w > TARG_SPELL_CAP { panic("selfhost: a generic function's type argument grows past 512 bytes - a generic that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow") }
+    if sb.len + w > TARG_SPELL_CAP { reject_targ_spelling(src, at) }
     if not lower_layout::ll_ident_byte(src, s + i) {
       push_str(sb, str_at((src + s + i), w))
       i = i + w
@@ -10887,14 +10910,15 @@ push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n 
     }
     ua := mono_targ_unalias(src, s + i, w)
     if depth < 8 and (ua.s != s + i or ua.n != w) {
-      push_targ_spelled(sb, src, ua.s, ua.n, depth + 1)
+      push_targ_spelled(sb, src, ua.s, ua.n, depth + 1, at)
       i = i + w
       continue
     }
     di := mono_targ_decl(src, s + i, w)
     if di >= 0 {
       d := deref(lower_ctx::decl_get(mono_decls(), usize(di)))
-      if d.mod_len != 0 and sb.len + d.mod_len + d.name_len + 2 <= TARG_SPELL_CAP and lower_layout::targ_name_shared(mono_decls(), src, d.name_start, d.name_len) {
+      if d.mod_len != 0 and lower_layout::targ_name_shared(mono_decls(), src, d.name_start, d.name_len) {
+        if sb.len + d.mod_len + d.name_len + 2 > TARG_SPELL_CAP { reject_targ_spelling(src, at) }
         push_str(sb, str_at((src + d.mod_start), d.mod_len))
         push_str(sb, "::")
         push_str(sb, str_at((src + d.name_start), d.name_len))
