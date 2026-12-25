@@ -328,6 +328,7 @@ aarch64	test/issue1979_ambient_type_controls.al	run/133	#577
 aarch64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
 aarch64	test/issue1981_slot_controls.al	run/139	#2317
 aarch64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
+aarch64	test/issue2156_overload_set_default.al	assemble/1	#1206
 aarch64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 aarch64	test/issue263_slice_narrow_field_write.al	run/133	#263
 aarch64	test/issue345_ptr_target_spacing.al	run/133	#550
@@ -491,6 +492,7 @@ aarch64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1
 aarch64	test/package/issue1916_child_call_over_root/package.al	run/133	#1752
 aarch64	test/package/issue1916_inner_child_first/package.al	run/133	#1752
 aarch64	test/package/issue1922_projection_overload/package.al	run/133	#1191
+aarch64	test/package/issue2156_alias_overload_default/package.al	run/133	#1206
 aarch64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
 aarch64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 aarch64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
@@ -995,6 +997,7 @@ riscv64	test/issue1979_ambient_type_controls.al	run/133	#577
 riscv64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
 riscv64	test/issue1981_slot_controls.al	run/139	#2317
 riscv64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
+riscv64	test/issue2156_overload_set_default.al	assemble/1	#1206
 riscv64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 riscv64	test/issue263_slice_narrow_field_write.al	run/133	#263
 riscv64	test/issue345_ptr_target_spacing.al	run/133	#550
@@ -1160,6 +1163,7 @@ riscv64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1
 riscv64	test/package/issue1916_child_call_over_root/package.al	run/133	#1752
 riscv64	test/package/issue1916_inner_child_first/package.al	run/133	#1752
 riscv64	test/package/issue1922_projection_overload/package.al	run/133	#1191
+riscv64	test/package/issue2156_alias_overload_default/package.al	run/133	#1206
 riscv64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
 riscv64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 riscv64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
@@ -1664,6 +1668,7 @@ wasm	test/issue1913_alloc_elided.al	run/134	#1186
 wasm	test/issue1914_named_alloc.al	run/134	#1186
 wasm	test/issue1979_ambient_type_controls.al	run/134	#1190
 wasm	test/issue1981_local_enum_named_like_generic.al	run/134	#1186
+wasm	test/issue2156_overload_set_default.al	assemble/1	#1206
 wasm	test/issue2217_nested_enum_payload.al	run/134	#1190
 wasm	test/issue2229_generic_enum_payload_width.al	run/134	#1190
 wasm	test/issue2269_lib_type_arg.al	run/134	#1190
@@ -1822,6 +1827,7 @@ wasm	test/package/issue1915_projection_shadows_ancestor/package.al	run/134	#1193
 wasm	test/package/issue1916_child_call_over_root/package.al	run/134	#1752
 wasm	test/package/issue1916_inner_child_first/package.al	run/134	#1752
 wasm	test/package/issue1922_projection_overload/package.al	run/134	#1191
+wasm	test/package/issue2156_alias_overload_default/package.al	run/134	#1206
 wasm	test/package/issue2216_alias_enum/package.al	run/134	#1190
 wasm	test/package/issue2216_child_enum/package.al	run/134	#1190
 wasm	test/package/issue2269_nested_type_arg/package.al	run/134	#1190

@@ -11095,12 +11095,12 @@ sema_erase_fn_alias := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), lo
           None => {}
         }
       } else {
-        own : Option(u64) = sema_vty_local_ns(locals, nloc, src, cs, cl)
+        own : Option(u64) = sema_vty_open_local_ns(locals, nloc, src, cs, cl)
         match own { Some(l) => { return }; None => {} }
       }
       p := sema_fn_alias_path(decls, src, cs, cl)
       if p.n == 0 { return }
-      hid : Option(u64) = sema_vty_local_ns(locals, nloc, src, p.s, p.n)
+      hid : Option(u64) = sema_vty_open_local_ns(locals, nloc, src, p.s, p.n)
       match hid {
         Some(l) => { sema_alias_call_reject(src, cs, "selfhost: this call goes through an alias of a function whose own name a local hides here: not supported yet (compiler limitation, #2156) - rename the local") }
         None => {}
@@ -11392,14 +11392,22 @@ sema_vty_int_name := fn(t : ir::VTy) -> str {
 }
 ## Is `op` a boolean operator (`and`, `or`, `not`)?
 sema_vty_op_is_boolean := fn(op : u8) -> bool { op == 40 or op == 41 or op == 42 }
-## The declaration offset of the innermost local named `[s, s+n)`, when one is in scope: a local whose block
-## has ended is not (Declarations §6.1), so the name means the module's again (#2156).
+## The declaration offset of the innermost local named `[s, s+n)`, when one is in scope.
 sema_vty_local_ns := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> Option(u64) {
+  sema_vty_local_find(locals, nloc, src, s, n, true)
+}
+## `sema_vty_local_ns` without the locals whose block has ended: the name means the module's again there
+## (Declarations §6.1, #2156). The type record of a plain name does not ask it: the emitters still read the
+## ended local's slot (#432), and a record of the module's type would choose an overload that reads it.
+sema_vty_open_local_ns := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> Option(u64) {
+  sema_vty_local_find(locals, nloc, src, s, n, false)
+}
+sema_vty_local_find := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize, ended : bool) -> Option(u64) {
   mut found : Option(u64) = Option(u64).None
   mut i : usize = 0
   while i < nloc {
     l := lvec_at(locals, i)
-    if not l.closed and streq(src, l.ns, l.nl, s, n) { found = Option(u64).Some(u64(l.ns)) }
+    if (ended or not l.closed) and streq(src, l.ns, l.nl, s, n) { found = Option(u64).Some(u64(l.ns)) }
     i += 1
   }
   found
@@ -13295,7 +13303,7 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     }
     Expr::Call(cs, cl, na, ah) => {
       ## a call of a fn-typed local or parameter: the `-> R` of its `fn(…) -> R` type
-      lf : Option(u64) = sema_vty_local_ns(locals, nloc, src, cs, cl)
+      lf : Option(u64) = sema_vty_open_local_ns(locals, nloc, src, cs, cl)
       match lf {
         Some(lfn) => { sema_spell_fn_result(sema_sty_bind_spell_get(usize(lfn)), src) }
         None => {
