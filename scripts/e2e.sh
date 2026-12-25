@@ -16078,6 +16078,11 @@ check_ir_took ir_folded_cells_lit total fill main
 ir_cross ir_folded_cells_lit 42 total
 ir_cross ir_folded_cells_lit 42 fill
 ir_cross ir_folded_cells_lit 42 main
+## #2458: valid statement, range and constant forms, and a binding that shadows a prelude namespace.
+run ir_stmt_forms 42
+check_ir_took ir_stmt_forms note bump mix nest count upto lowest early set main
+run_x86 ir_prelude_name_shadow 42
+check_ir_took ir_prelude_name_shadow width first total local main
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
 ## `xs[k].f = side()` traps on `k` before `side()` runs. `G[i] = v` is `check_ir_store_global`.
 run op13_store_order 15

@@ -501,6 +501,10 @@ through the arm taken; the `str` or number field of an immutable module struct, 
 global whose value is an expression over literals is that folded value (`ib_lit_fold`), and a struct literal
 stores a run of `Option(ptr(T))` cells one pointer word each (`ib_cells_into`).
 
+An `if` expression in statement position is built as a statement whatever its branches' types are (#2458,
+Control Flow §4). The dot before a callee is a member dot only when it is not the second dot of a range
+(`0..f(n)`, `ib_after_dot`).
+
 A `mut` module array of `bool` is read and written like one of words (#2393): each element is a word that
 holds 0 or 1. So is a `mut` module array of `Option(ptr(T))` whose elements all start as `Option.None`
 (`lower_layout::global_folded_array_cells`), and a word or folded array field in the word prefix of a struct

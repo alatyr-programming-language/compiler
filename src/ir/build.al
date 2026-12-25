@@ -3425,7 +3425,7 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
     bv : IbB = deref(bp)
     mut only : u64 = gfound
     match found { Some(x) => { only = x }; None => {} }
-    if (cs == 0 or str_at((src + cs - 1), 1) != ".") and lower::callee_shadowed(decls, src, cs, cl, bv.mod_s, bv.mod_n, i64(only)) { return IbCallee.CeNo(Construct.ECallUnbound) }
+    if not ib_after_dot(src, cs) and lower::callee_shadowed(decls, src, cs, cl, bv.mod_s, bv.mod_n, i64(only)) { return IbCallee.CeNo(Construct.ECallUnbound) }
     match found { Some(x) => { return IbCallee.CeFn(x) }; None => { return IbCallee.CeGen(gfound) } }
   }
   qo : Option(IbCallee) = ib_callee_qual(bp, a, cs, cl)
@@ -3440,6 +3440,12 @@ ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
     i = i + 1
   }
   false
+}
+## Does a member dot stand right before `cs` (`x.f(…)`, a method form)? The second dot of a range
+## (`0..f(x)`, Grammar §3.4) is not one.
+ib_after_dot := fn(src : ptr(u8), cs : usize) -> bool {
+  if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+  cs < 2 or str_at((src + cs - 2), 1) != "."
 }
 ## A qualified callee `m::f` that the front half did not rewrite to a declaration's name span (x86, the
 ## self-build, `alatyr ir --modules`, and a twin build whose declaration set `driver::d_resolve_and_prune`
@@ -3464,7 +3470,7 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
   bv : IbB = deref(bp)
   src := bv.src
   if not ib_span_is_qualified(src, cs, cl) { return Option(IbCallee).None }
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return Option(IbCallee).None }
+  if ib_after_dot(src, cs) { return Option(IbCallee).None }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
   if not lower::qual_callee_in_head(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return Option(IbCallee).None }
   ib_callee_at(bp, a, ri)
@@ -3482,7 +3488,7 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
 ib_callee_bare := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> IbCallee {
   bv : IbB = deref(bp)
   src := bv.src
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return IbCallee.CeNo(Construct.ECallMethod) }
+  if ib_after_dot(src, cs) { return IbCallee.CeNo(Construct.ECallMethod) }
   if ib_name_local(bp, cs, cl) { return IbCallee.CeNo(Construct.ECallFnValue) }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
   if not lower::bare_callee_own(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return IbCallee.CeNo(Construct.ECallUnbound) }
@@ -3538,7 +3544,7 @@ ib_callee_none_why := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> Construct
   if ap_defer_marker(src, cs, cl) { return Construct.ECallDefer }
   if ib_name_local(bp, cs, cl) { return Construct.ECallFnValue }
   if ib_span_is_qualified(src, cs, cl) { return Construct.ECallQualified }
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return Construct.ECallMethod }
+  if ib_after_dot(src, cs) { return Construct.ECallMethod }
   cnt := rt::vec_len(deref(bv.decls))
   th := lower_layout::lni_hash(src, cs, cl)
   mut nj := lower_layout::lni_lo(bv.decls, cnt, th)
@@ -12910,11 +12916,10 @@ ib_bs_continue := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
 ib_bs_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) }
-    ## #2289: in statement position the branches may be value-less (Control Flow §4): each is a statement.
-    Expr::If(c, t, x) => {
-      ko : Option(IbKS) = ib_vty_ks(sty_get_cur(e))
-      match ko { Some(k) => { v : Option(VRegId) = ib_bx(bp, a, e) }; None => { ib_bs_if_expr(bp, a, c, t, x) } }
-    }
+    ## #2289: in statement position the branches may be value-less (Control Flow §4): each is a statement,
+    ## its value discarded. Sema may still record a type for the `if`: the one of the branch that has a
+    ## value (`if c { f() } else { g() }`, `g` with a result), so the record does not decide.
+    Expr::If(c, t, x) => { ib_bs_if_expr(bp, a, c, t, x) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
