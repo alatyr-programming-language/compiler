@@ -1846,7 +1846,7 @@ rv_iter_stride := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), e : ptr(Expr),
 ## The riscv64 verification mode (I11 / CG-6/CG-7), mirroring the x86_64 lower's `LCtx.vchk` and
 ## aarch64's `A64_CHK`: `checked` by default, cleared inside an `unchecked` scope. Its own global
 ## because the native backends run their own emit (not routed through `lower.al`).
-mut RV_CHK := true
+mut RV_CHK : bool = true
 ## LOOP break/continue targets (per-fn, the RV_CHK pattern — no threaded param). Each holds the label id
 ## of the nearest enclosing loop: `break` → `.Lbrk<RV_BRK>`, `continue` → `.Lcont<RV_CONT>`. Saved and
 ## restored around each loop body so nesting resolves to the innermost. Mirrors x86 `cx.brk`/`cx.cont`.
@@ -3877,7 +3877,7 @@ mut RV_ARM_VL := 0
 ## The active arm-binding stack. Recursive arm emission passes only the innermost Bind list to emitters,
 ## while a nested payload body can still refer to an outer binding. Direct inner bindings retain shadowing
 ## precedence; saved outer lists provide lexical visibility after the inner lookup misses.
-mut RV_BIND_DEPTH : i64 = 0
+mut RV_BIND_DEPTH : usize = 0
 mut RV_BIND_HEADS : [Option(ptr(mut Bind)); 32] = [Option.None; 32]
 mut RV_BIND_BASES : [i64; 32] = [0; 32]
 
@@ -5973,12 +5973,12 @@ emit_rv_store_payload_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  ebreak # a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  ebreak # a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -6104,12 +6104,12 @@ emit_rv_store_payload_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::Str
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  ebreak # a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  ebreak # a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -7015,7 +7015,7 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
             mut alitbyte := false
             if alitok {
               ag0 := ex_array_lit_ehead(v)
-              if ag0 != 0 {
+              if arg_any(ag0) {
                 albe := array_lit_byte_elem(decls, src, v, a)
                 if albe.n != 0 {
                   alitbyte = true
@@ -8048,7 +8048,8 @@ rv_emit_call_target := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : pt
   ## An `@extern`/`@export` symbol stays VERBATIM (Modules §6.3: the exact supplied foreign/linker name);
   ## a path-derived callee goes through the ONE symbol table, so an operator-glyph name never reaches GAS
   ## raw (#475) and this target cannot drift from the definition label in emit_rv_fn.
-  if en != 0 { push_str(sb, str_at((src + es), en)) } else { ir::put_symbol_name(sb, src, cs, cl) }
+  if en != 0 { push_str(sb, str_at((src + es), en)); return }
+  ir::put_symbol_name(sb, src, cs, cl)
 }
 emit_rv_fn := fn(d : Decl, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), decls : ptr(rt::Vec)) {
   ## an `@extern` fn (Modules §7.2) is a bodyless import — emit nothing (calls route to the external symbol).

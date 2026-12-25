@@ -6447,6 +6447,80 @@ ir_if_param_branch_test() {
   check_ir_took ir_if_param_branch area keep main
 }
 
+## #2391: `deref(f(x)).a = v` evaluates the pointer once, before the value (OP-13), stores a negative value and
+## a narrow field in place, and `f` is emitted though nothing else names it. The legacy emitter runs the value
+## first and traps on the negative one, so the program is generated here and is not a corpus fixture.
+ir_deref_call_store_test() {
+  local d="$T/ir_deref_call_store"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deref_call_store: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Log := struct { n : u64 }' \
+    'Cell := struct { v : i64, k : u8, w : i64 }' \
+    'Big := struct { a : i64, link : Option(ptr(mut Log)), b : u8, ok : bool, tail : str }' \
+    'bump := fn(l : ptr(mut Log), by : u64) -> i64 { l.n = l.n * 10 + by; i64(by) }' \
+    'pick := fn(l : ptr(mut Log), c : ptr(mut Cell)) -> ptr(mut Cell) { t := bump(l, 1); c }' \
+    'id := fn(b : ptr(mut Big)) -> ptr(mut Big) { b }' \
+    'order := fn(l : ptr(mut Log), c : ptr(mut Cell)) { deref(pick(l, c)).v = bump(l, 2) - 9 }' \
+    'narrow := fn(l : ptr(mut Log), c : ptr(mut Cell)) { deref(pick(l, c)).k = u8(bump(l, 3) + 250) }' \
+    'big := fn(b : ptr(mut Big)) { deref(id(b)).a = 0 - 7; deref(id(b)).b = 255; deref(id(b)).ok = true }' \
+    'main := fn() -> i64 {' \
+    '  mut l := Log(n = 0)' \
+    '  mut c := Cell(v = 10, k = 1, w = 5)' \
+    '  order(ptr(mut l), ptr(mut c))' \
+    '  if l.n != 12 or c.v != 0 - 7 or c.k != 1 or c.w != 5 { return 1 }' \
+    '  narrow(ptr(mut l), ptr(mut c))' \
+    '  if l.n != 1213 or c.k != 253 or c.v != 0 - 7 or c.w != 5 { return 2 }' \
+    '  mut b := Big(a = 1, link = Option.None, b = 3, ok = false, tail = "tail")' \
+    '  big(ptr(mut b))' \
+    '  if b.a != 0 - 7 or b.b != 255 or not b.ok or b.tail != "tail" { return 3 }' \
+    '  42' \
+    '}' > "$d/ir_deref_call_store.al"
+  local E2E_TEST="$d"
+  run ir_deref_call_store 42
+  check_ir_took ir_deref_call_store bump pick id order narrow big
+}
+
+## #2391: a whole struct stored through a pointer from an `if` branch,
+## `deref(p) = if c { Rec(…) } else { Rec(…) }`. The shared IR stores the branch's struct whole. The legacy
+## emitter keeps its located reject (its scalar store path would move word 0 only), so the program is
+## generated here and is not a corpus fixture.
+ir_deref_branch_store_test() {
+  local d="$T/ir_deref_branch_store"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deref_branch_store: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Rec := struct { a : i64, b : u64, c : i64 }' \
+    'by_if := fn(p : ptr(mut Rec), up : bool) { deref(p) = if up { Rec(a = 0 - 3, b = 40, c = 5) } else { Rec(a = 1, b = 2, c = 0 - 9) } }' \
+    'main := fn() -> i64 {' \
+    '  mut r := Rec(a = 11, b = 12, c = 13)' \
+    '  by_if(ptr(mut r), true)' \
+    '  if r.a != 0 - 3 or r.b != 40 or r.c != 5 { return 1 }' \
+    '  by_if(ptr(mut r), false)' \
+    '  if r.a != 1 or r.b != 2 or r.c != 0 - 9 { return 2 }' \
+    '  42' \
+    '}' > "$d/ir_deref_branch_store.al"
+  local E2E_TEST="$d"
+  run ir_deref_branch_store 42
+  check_ir_took ir_deref_branch_store by_if main
+  legacy_reject_has ir_deref_branch_store "whole-STRUCT store through a pointer"
+}
+
+## #2393: a local array of a module array's name shadows it. The legacy emitter reads the global through the
+## local's slot, so the program is generated here and is not a corpus fixture.
+ir_cells_shadow_test() {
+  local d="$T/ir_cells_shadow"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_cells_shadow: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'mut FLAG : [bool; 4] = [true; 4]' \
+    'shadow := fn() -> bool { FLAG : [bool; 2] = [true, false]; FLAG[1] }' \
+    'main := fn() -> i64 { if shadow() { 1 } else if not FLAG[1] { 2 } else { 42 } }' > "$d/ir_cells_shadow.al"
+  local E2E_TEST="$d"
+  run ir_cells_shadow 42
+  check_ir_took ir_cells_shadow shadow main
+}
+
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
 ## the annotated local. The source is generated in this row's private scratch directory, so this is a
 ## build-only regression with no corpus fixture and no oracle delta. The diagnostic is a legacy #752
@@ -7461,11 +7535,6 @@ check_reject reject_global_struct_call_init_nonlit_assign
 emit_reject_has wat reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has aarch64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
-## WHOLE-STRUCT store through a pointer from an if/match BRANCH (`deref(p) = if … { Rec(…) } …`) into a
-## MULTI-WORD pointee: a branch value is not a struct-lit / var / pointee-deref (the multi-word source
-## paths), so it fell to the scalar store path and dropped words — the lower FAILS LOUD. (Bind the branch
-## to a local first, then `deref(p) = t`.)
-build_reject_has deref_store_branch_reject "whole-STRUCT store through a pointer"
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
@@ -10738,6 +10807,37 @@ ir_if_param_branch_test
 ## #2293: a store of a literal sema records no type for takes the type of its place (Types §6.5).
 run ir_lit_store 42
 check_ir_took ir_lit_store fld nar cell glob none main
+## #2391: `deref(<pointer expression>) = v` and `.f = v` through one (Memory §1.6, OP-13).
+run ir_deref_expr_store 42
+check_ir_took ir_deref_expr_store bump pick same whole payload infer score twice id big slot reslot link_v
+ir_cross ir_deref_expr_store 42 whole payload infer
+ir_cross ir_deref_expr_store 42 pick same slot score link_v
+ir_deref_call_store_test
+ir_deref_branch_store_test
+## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
+run ir_str_order 42
+check_ir_took ir_str_order lt le gt ge all ident pick main
+## #2393: an element of a module array of `bool` or `Option(ptr(T))`, and of an array field behind a pointer.
+run ir_global_bool_cells 42
+check_ir_took ir_global_bool_cells set get bits push value cget chead
+ir_cross ir_global_bool_cells 42 set push
+ir_cross ir_global_bool_cells 42 get bits value cget chead
+ir_cells_shadow_test
+## #2394: a call of more than sixteen arguments (Functions §4).
+run ir_call_many_args 42
+check_ir_took ir_call_many_args mix last17 last18 both run main
+ir_cross ir_call_many_args 42 last17 last18
+ir_cross ir_call_many_args 42 both run
+## #2002, #2394: a struct parameter with fields narrower than their words (Types §6.1).
+run ir_padded_param 42
+check_ir_took ir_padded_param widens key neg to_legacy to_legacy_dom mark marked main
+ir_cross ir_padded_param 42 widens key neg mark
+ir_cross ir_padded_param 42 marked main
+## #2001: a struct result with a `str` or an `Option(usize)` field (Types §7, §6.2).
+run ir_struct_str_result 42
+check_ir_took ir_struct_str_result bounds row scan last_of wide low span named from_legacy main
+ir_cross ir_struct_str_result 42 bounds row scan
+ir_cross ir_struct_str_result 42 wide low span named
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

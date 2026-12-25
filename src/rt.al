@@ -89,6 +89,12 @@ pub vec_get := fn(v : Vec, i : usize) -> usize {
 ## record lives in the arena, a `usize` handle (its base address) goes into a `Vec`, and the
 ## fields are word-addressed here. All word ops — exactly what the self-host lower emits.
 
+## The base address of the record whose handle is `h`: `bump` answers it as a word, and a `Vec` keeps it so.
+pub rec_at := fn(h : usize) -> ptr(mut u8) {
+  ## unchecked-ok: a record's handle is the address `bump` gave it.
+  unchecked bitcast(ptr(mut u8), h)
+}
+
 ## Write word `i` of the record based at `addr` (a typed `ptr(mut u8)` — `addr + i*8` is stride-1
 ## pointer arithmetic, unchecked BY TYPE; the base handle is still a usize address at the call sites).
 pub rec_set := fn(addr : ptr(mut u8), i : usize, x : usize) {
@@ -185,12 +191,13 @@ pub svec_str_push := fn(in out v : Vec, in out a : Arena, s : str) -> usize {
     v.cap = nc
   }
   h := bump(a, 16)
-  rec_set(h, 0, unchecked bitcast(usize, s.ptr))
-  rec_set(h, 1, s.len)
+  hp := rec_at(h)
+  rec_set(hp, 0, unchecked bitcast(usize, s.ptr))
+  rec_set(hp, 1, s.len)
   return vec_push(v, h)
 }
 pub svec_str_get := fn(v : Vec, i : usize) -> str {
-  h := vec_get(v, i)
+  h := rec_at(vec_get(v, i))
   return str_at(rec_get(h, 0), rec_get(h, 1))
 }
 
