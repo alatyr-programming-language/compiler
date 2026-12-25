@@ -49,6 +49,9 @@
 #       hunk is a pure addition on both sides at one anchor; refuses every other path (CHANGELOG.md
 #       among them: entries are changelog.d fragments, #1566) and every other hunk, leaving the merge
 #       untouched for the caller to abort. Prints one sentence per settled path, for the merge message.
+#   scripts/land.sh --normalize-registries
+#       #1438: for the merge commit at HEAD, recompute the rows of the two `merge=union` registries both
+#       parents changed (land_registry_merge); stages them and prints one sentence each, for the queue.
 #   ALATYR_LAND_EXPECT_HEAD=<sha>  refuse unless the fetched PR head is exactly <sha> (the queue's
 #                                  reviewed head)
 #   scripts/land.sh --self-test          exercise the PR-shape, provenance and oracle-commit deciders
@@ -700,6 +703,57 @@ land_changelog_only_conflict() { # base pr
   [ -z "$(printf '%s\n' "$out" | grep -vx -e CHANGELOG.md -e "$DELTA_REL")" ]
 }
 
+## The registries `merge=union` merges (.gitattributes) are rows under one key, sorted and unique, and a
+## union keeps every line either side of a hunk holds: two PRs that delete neighbouring rows bring each
+## other's row back, two that add rows leave them out of order or twice, and `fixture_expect.sh --gate`
+## then turns a gate red that neither PR deserves (#1438). So the merge's rows are recomputed as the
+## three-way set they mean: (ours + theirs) - what ours deleted - what theirs deleted, LC_ALL=C sorted,
+## each once. The comment lines are the merge's own, first. Two different rows under one key (backend,
+## path) is a disagreement no set can settle: refused.
+LAND_REGISTRIES='scripts/known-deviations.tsv scripts/container-matrix.deviations.tsv'
+land_registry_rows() { # base ours theirs merged sum -> the normalized file; 1 a key with two rows (on stderr), 2 could not run
+  local d rc=0
+  d="$(mktemp -d)" || return 2
+  local b="$d/b" o="$d/o" t="$d/t" m="$d/m"
+  grep -v -e '^#' -e '^$' "$1" | LC_ALL=C sort -u > "$b"; grep -v -e '^#' -e '^$' "$2" | LC_ALL=C sort -u > "$o"
+  grep -v -e '^#' -e '^$' "$3" | LC_ALL=C sort -u > "$t"; grep -v -e '^#' -e '^$' "$4" > "$m"
+  { LC_ALL=C comm -23 "$b" "$o"; LC_ALL=C comm -23 "$b" "$t"; } | LC_ALL=C sort -u > "$d/gone"
+  LC_ALL=C sort -u "$o" "$t" | LC_ALL=C comm -23 - "$d/gone" > "$d/rows"
+  awk -F'\t' '($1 FS $2) in seen { print "  two rows for " $1 " " $2 ": `" seen[$1 FS $2] "` and `" $0 "`"; bad = 1 }
+    { seen[$1 FS $2] = $0 } END { exit bad }' "$d/rows" >&2 || rc=1
+  if [ "$rc" = 0 ]; then
+    grep -e '^#' -e '^$' "$4"; cat "$d/rows"
+    printf '%s row(s) one side deleted dropped, %s duplicate(s) dropped, %s row(s) in the file\n' \
+      "$(LC_ALL=C sort -u "$m" | LC_ALL=C comm -12 - "$d/gone" | grep -c .)" \
+      "$(LC_ALL=C sort "$m" | uniq -d | grep -c .)" "$(grep -c . "$d/rows")" > "$5"
+  fi
+  rm -rf "$d"; return "$rc"
+}
+## Applied to one merge: OURS and THEIRS are its parents, INDEX prefixes the merged copy (`:` for a merge
+## in progress, `HEAD:` for one just made). Stages each file it rewrites and prints one sentence for it.
+## A file only one side changed is that side's, untouched, so the gate still reads what a PR wrote.
+land_registry_merge() { # ours theirs index -> 0 (sentences for what moved), 1 refused, 2 could not run
+  local f d mb rc
+  mb="$(git merge-base "$1" "$2" 2>/dev/null)" || return 0
+  for f in $LAND_REGISTRIES; do
+    git cat-file -e "$mb:$f" 2>/dev/null && git cat-file -e "$1:$f" 2>/dev/null && git cat-file -e "$2:$f" 2>/dev/null &&
+      git cat-file -e "$3$f" 2>/dev/null || continue
+    git diff --quiet "$mb" "$1" -- "$f" && continue
+    git diff --quiet "$mb" "$2" -- "$f" && continue
+    d="$(git rev-parse --absolute-git-dir)/land-registry" && rm -rf "$d" && mkdir -p "$d" || return 2
+    git show "$mb:$f" > "$d/b" && git show "$1:$f" > "$d/o" && git show "$2:$f" > "$d/t" && git show "$3$f" > "$d/m" ||
+      { rm -rf "$d"; return 2; }
+    land_registry_rows "$d/b" "$d/o" "$d/t" "$d/m" "$d/sum" > "$d/out"; rc=$?
+    [ "$rc" != 1 ] || echo "  $f: the two sides disagree; settle it by hand" >&2
+    [ "$rc" = 0 ] || { rm -rf "$d"; return "$rc"; }
+    if ! cmp -s "$d/m" "$d/out"; then
+      cp "$d/out" "$f" && git add -- "$f" || { git checkout-index -fu -- "$f"; rm -rf "$d"; return 2; }   # as merged, so --abort works
+      printf '%s: rows normalized by scripts/land.sh (#1438) after the union merge: %s, sorted.\n' "$f" "$(cat "$d/sum")"
+    fi
+    rm -rf "$d"
+  done
+}
+
 ## PHASE 3's merge. Every delta PR edits the ONE file scripts/corpus.expected-delta, and .gitattributes
 ## marks it `-merge`, so after any delta PR lands, every other one conflicts on it, whatever else it
 ## does. <landing-delta> is the prediction this landing gates (the PR's own when it is live, its
@@ -708,11 +762,13 @@ land_changelog_only_conflict() { # base pr
 ## land_changelog_merge, or refused (#1312). Any other conflicted path aborts the merge, as before.
 ## Then, conflict or not, land_changelog_place moves a line the PR added under a release heading to
 ## `## Unreleased`, or refuses (#1319).
+## A registry both sides changed is normalized by land_registry_merge, or refused (#1438).
 ## <note> goes into the merge message whenever the delta was written, so the merge commit says why its
 ## delta differs from the PR's; each CHANGELOG sentence goes there whenever that file was settled or moved.
 ##   0  merged (HEAD is the merge commit)    1  a conflict this does not resolve (merge aborted)
+##   2  a registry could not be normalized: a failed command, not the PR's conflict (merge aborted)
 land_merge_pr() { # pr-ref subject link landing-delta|'' note
-  local ref="$1" subj="$2" link="$3" ld="$4" note="$5" unmerged wrote=0 msg p clnote='' plnote
+  local ref="$1" subj="$2" link="$3" ld="$4" note="$5" unmerged wrote=0 msg p clnote='' plnote rgnote rc
   if ! git merge --no-ff --no-commit --no-verify "$ref" >/dev/null 2>&1; then
     unmerged="$(git diff --name-only --diff-filter=U)"
     [ -n "$unmerged" ] || { git merge --abort 2>/dev/null; return 1; }
@@ -734,6 +790,12 @@ land_merge_pr() { # pr-ref subject link landing-delta|'' note
     echo "  CHANGELOG.md: the PR adds lines under a release heading in a shape scripts/land.sh does not move (above)"
     git merge --abort 2>/dev/null; return 1; }
   [ -z "$plnote" ] || printf '%s\n' "$plnote" | sed 's/^/  /'
+  if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+    rgnote="$(land_registry_merge HEAD MERGE_HEAD :)"; rc=$?
+    [ "$rc" != 1 ] || echo "  a registry both sides changed has two rows for one key (above)"
+    [ "$rc" = 0 ] || { git merge --abort 2>/dev/null; return "$rc"; }
+    [ -z "$rgnote" ] || printf '%s\n' "$rgnote" | sed 's/^/  /'
+  fi
   if [ -n "$ld" ] && { [ -n "$(git diff --name-only --diff-filter=U)" ] || ! cmp -s "$ld" "$DELTA_REL"; }; then
     cp "$ld" "$DELTA_REL" && git add -- "$DELTA_REL" || { git merge --abort 2>/dev/null; return 1; }
     wrote=1
@@ -748,6 +810,9 @@ $clnote"
   [ -n "$plnote" ] && msg="$msg
 
 $plnote"
+  [ -n "$rgnote" ] && msg="$msg
+
+$rgnote"
   [ -n "$link" ] && msg="$msg
 
 $link"
@@ -764,6 +829,17 @@ oracle_commit_paths_check() { # changed-paths-of-the-oracle-commit
   echo "          {scripts/corpus.manifest}, or the gate on its parent is not a verdict on it."
   return 1
 }
+
+## `--normalize-registries` (#1438): land_registry_merge for the merge commit at HEAD, run by the queue
+## from the BASE's copy right after it merged a member. Stages what it rewrote and prints its sentences,
+## for the caller to amend the merge with; 1 refuses, and nothing is staged for the file refused; 2 could
+## not run (no temporary directory, a failed `git add`), which is never the PR's conflict.
+if [ "${1:-}" = '--normalize-registries' ]; then
+  [ "$#" = 1 ] || die "use --normalize-registries"
+  git rev-parse -q --verify MERGE_HEAD >/dev/null && die "a merge is in progress; commit it first"
+  git rev-parse -q --verify 'HEAD^2' >/dev/null || die "HEAD is not a merge"
+  land_registry_merge 'HEAD^1' 'HEAD^2' HEAD:; exit $?
+fi
 
 ## `--settle-append-only <path>...` (#1390): a conflict settle for a merge the QUEUE has already
 ## started and stopped on a conflict. Every fixture PR appends its `run` rows at the end of the list in
@@ -874,6 +950,17 @@ main_provenance_step() { # parent-count pr-merged(yes|no|-) changed-paths commit
 ## GitHub associates with the commit, one per line: merged-at, base branch, merge commit, TAB-separated.
 main_provenance_landed() { # commit pr-rows -> 0 landed as a PR, 1 not
   [ -n "$1" ] && printf '%s\n' "$2" | awk -F'\t' -v c="$1" '$1 != "" && $2 == "main" && $3 == c { f = 1 } END { exit !f }'
+}
+## The PR a merge names in its subject (`merge #N: ...`). When a PR landed inside another one, GitHub's
+## commits/<head>/pulls answers with either of them, one per call and at random (#2290), so a list without
+## the head's own PR proves nothing: PR N itself is then asked. The number only picks the PR to ask; what
+## proves the merge is GitHub's record of that PR, checked by main_provenance_pr_ok.
+main_provenance_subject_pr() { # subject -> N on stdout; 1 the subject names none
+  local n; n="$(printf '%s\n' "$1" | sed -n '1s/^merge #\([1-9][0-9]*\): .*$/\1/p')"
+  [ -n "$n" ] && printf '%s\n' "$n"
+}
+main_provenance_pr_ok() { # second-parent "merged-at TAB base-branch TAB head" -> 0 that PR merged it, 1 not
+  [ -n "$1" ] && printf '%s\n' "$2" | awk -F'\t' -v h="$1" 'NR == 1 && $1 != "" && $2 == "main" && $3 == h { f = 1 } END { exit !f }'
 }
 ## Is a return-4 commit a retirement in fact? Input: its `git diff-tree --name-status -r` lines and the
 ## +/- lines of its scripts/seed_forms.tsv diff. It modifies the registry, deletes at least one planted
@@ -1731,7 +1818,7 @@ oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=314  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017
+LAND_SELFTEST_EXPECTED=331  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290, +11 #1438
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2139,6 +2226,55 @@ Not a bullet.
     land_changelog_misfiled up ug ) >/dev/null 2>&1
   _ck $? screen-batched-a-PR-whose-clean-changelog-merge-misfiles
 
+  # ---- 5b' · #1438: the union-merged registries are the three-way row set, sorted and unique. ----
+  local gr="$st/gr" kd=scripts/known-deviations.tsv
+  ( set -e; mkdir -p "$gr"; cd "$gr"; git init --quiet -b r0 .
+    git config user.name t; git config user.email t@t; git config commit.gpgsign false; git config core.hooksPath /dev/null
+    mkdir scripts; printf '%s merge=union\n' $LAND_REGISTRIES > .gitattributes
+    rows() { echo '# head'; for x in "$@"; do printf 'a\ttest/%s.al\trun/%s\t#1\n' "${x%%=*}" "${x#*=}"; done; }
+    rows b=1 c=1 d=1 e=1 > "$kd"; git add -A; git commit --quiet -m base
+    mk() { local n="$1"; shift; git switch --quiet -c "$n" r0; rows "$@" > "$kd"; git commit --quiet -am "$n"; }
+    mk od b=1 d=1 e=1; mk td b=1 c=1 e=1               # neighbouring deletions: union brings both back
+    mk oa b=1 c=1 d=1 e=1 g=1 z=1; mk ta b=1 c=1 d=1 e=1 f=1 g=1 h=1   # one anchor: disorder, a duplicate
+    mk ok2 b=1 c=2 d=1 e=1; mk tk3 b=1 c=3 d=1 e=1     # one key, two different rows
+    mk tb c=1 b=1 d=1 e=1 ) >/dev/null 2>&1               # a PR's own disorder, main unchanged
+  _ck $? selftest-could-not-build-the-registry-fixture
+  rgk() { git show "HEAD:$kd" | sed -n 's/^a.test.\([a-z]\)\.al.run.\([0-9]\).*/\1\2/p' | tr '\n' ' '; }
+  ( cd "$gr" && git switch --quiet --detach od && git merge --quiet --no-ff -m m td && [ "$(rgk)" != 'b1 e1 ' ] ) >/dev/null 2>&1
+  _ck $? the-planted-union-merge-shows-no-defect-to-fix
+  ( cd "$gr" && git switch --quiet --detach oa && git merge --quiet --no-ff -m m ta && k="$(rgk | tr ' ' '\n' | sed '/^$/d')" &&
+    [ "$(printf '%s\n' "$k" | sort | uniq -d)" = g1 ] && ! printf '%s\n' "$k" | LC_ALL=C sort -c ) >/dev/null 2>&1
+  _ck $? the-planted-union-merge-shows-no-duplicate-or-disorder
+  ( cd "$gr" && git switch --quiet --detach od && land_merge_pr td 'merge #1: td' 'Closes #9' '' '' && [ "$(rgk)" = 'b1 e1 ' ] &&
+    git show "HEAD:$kd" | head -n 1 | grep -qx '# head' && git log -1 --format=%B | grep -q "^$kd: rows normalized by scripts/land.sh (#1438)" &&
+    [ "$(git log -1 --format=%B | sed '/^$/d' | tail -n 1)" = 'Closes #9' ] ) >/dev/null 2>&1
+  _ck $? registry-merge-kept-a-row-one-side-deleted
+  ( cd "$gr" && git switch --quiet --detach oa && land_merge_pr ta 'merge #2: ta' '' '' '' && [ "$(rgk)" = 'b1 c1 d1 e1 f1 g1 h1 z1 ' ] ) >/dev/null 2>&1
+  _ck $? registry-merge-kept-a-duplicate-or-the-wrong-order
+  ( cd "$gr" && git switch --quiet --detach ok2 && b="$(git rev-parse HEAD)" && ! land_merge_pr tk3 'merge #3: tk3' '' '' '' &&
+    [ "$(git rev-parse HEAD)" = "$b" ] && [ -z "$(git status --porcelain --untracked-files=no)" ] ) >/dev/null 2>&1
+  _ck $? registry-merge-chose-between-two-rows-of-one-key
+  ( cd "$gr" && git switch --quiet --detach r0 && land_merge_pr tb 'merge #4: tb' '' '' '' && [ "$(rgk)" = 'c1 b1 d1 e1 ' ] &&
+    ! git log -1 --format=%B | grep -q '#1438' ) >/dev/null 2>&1
+  _ck $? registry-merge-rewrote-a-file-only-the-PR-changed
+  # The queue's route: the merge is a commit already, HEAD's parents are the sides.
+  ( cd "$gr" && git switch --quiet --detach od && git merge --quiet --no-ff -m m td && [ -n "$(land_registry_merge 'HEAD^1' 'HEAD^2' HEAD:)" ] &&
+    git commit --quiet --amend --no-edit && [ "$(rgk)" = 'b1 e1 ' ] && [ "$(git rev-parse HEAD^1 HEAD^2)" = "$(git rev-parse od td)" ] ) >/dev/null 2>&1
+  _ck $? registry-merge-missed-a-merge-already-committed
+  # A command that fails is 2, never the PR's disagreement (1): mktemp, mkdir and `git add` in turn.
+  ( cd "$gr" && git switch --quiet --detach od && git merge --quiet --no-ff -m m td || exit 1
+    mktemp() { return 1; }; land_registry_merge 'HEAD^1' 'HEAD^2' HEAD:; [ $? = 2 ] ) >/dev/null 2>&1
+  _ck $? registry-merge-called-a-failed-mktemp-a-disagreement
+  ( cd "$gr" && git switch --quiet --detach od && git merge --quiet --no-ff -m m td || exit 1
+    mkdir() { return 1; }; land_registry_merge 'HEAD^1' 'HEAD^2' HEAD:; [ $? = 2 ] ) >/dev/null 2>&1
+  _ck $? registry-merge-called-a-failed-mkdir-a-disagreement
+  ( cd "$gr" && git switch --quiet --detach od && b="$(git rev-parse HEAD)" || exit 1
+    git() { [ "$1" != add ] || return 1; command git "$@"; }
+    land_merge_pr td 'merge #5: td' '' '' ''; [ $? = 2 ] && [ "$(git rev-parse HEAD)" = "$b" ] &&
+      ! git rev-parse -q --verify MERGE_HEAD ) >/dev/null 2>&1
+  _ck $? registry-merge-called-a-failed-git-add-a-disagreement
+  unset -f rgk
+
   # ---- 5c · PHASE 3b: a rebased delta is walked alone before the full gate; a live one is not. ----
   land_prewalk_needed aaaa; _ck $? prewalk-skipped-for-a-rebased-delta
   land_prewalk_needed ''; [ $? = 1 ]; _ck $? prewalk-ran-for-a-delta-the-landing-did-not-rebase
@@ -2252,6 +2388,14 @@ Not a bullet.
   main_provenance_landed "$ff" "$fr${ft}side$ft$ff"; [ $? = 1 ]; _ck $? provenance-took-a-PR-merged-into-another-branch
   main_provenance_landed "$ff" "$fr${ft}main${ft}deadbeef"; [ $? = 1 ]; _ck $? provenance-took-a-commit-inside-a-PR-as-its-merge
   main_provenance_landed "$ff" ''; [ $? = 1 ]; _ck $? provenance-took-a-commit-of-no-PR-as-landed
+  # GitHub named another PR that contains the merged head (#2290): the PR of the subject is asked.
+  [ "$(main_provenance_subject_pr 'merge #2232: lane/irC-2048')" = 2232 ]; _ck $? provenance-read-no-PR-from-a-merge-subject
+  ! main_provenance_subject_pr 'merge: main into lane/x (#7)' >/dev/null && ! main_provenance_subject_pr '' >/dev/null
+  _ck $? provenance-read-a-PR-from-a-subject-that-names-none
+  main_provenance_pr_ok 5d1af55e "$fr${ft}main${ft}5d1af55e"; _ck $? provenance-refused-the-PR-of-the-subject
+  main_provenance_pr_ok 5d1af55e "$fr${ft}main${ft}fd94249c"; [ $? = 1 ]; _ck $? provenance-took-a-PR-with-another-head
+  main_provenance_pr_ok 5d1af55e "${ft}main${ft}5d1af55e"; [ $? = 1 ]; _ck $? provenance-took-an-unmerged-PR-of-the-subject
+  main_provenance_pr_ok 5d1af55e "$fr${ft}side${ft}5d1af55e"; [ $? = 1 ]; _ck $? provenance-took-a-PR-of-the-subject-merged-elsewhere
   main_provenance_step 2 yes '' m1 >/dev/null 2>&1; _ck $? provenance-refused-a-PR-merge
   main_provenance_step 2 no '' m2 >/dev/null 2>&1; [ $? = 1 ]; _ck $? provenance-allowed-a-merge-of-no-PR
   out="$(main_provenance_step 1 - docs/ir-slice-3.md 3381d25 2>&1)"
@@ -3053,6 +3197,11 @@ while :; do
       2>/dev/null)" || die "could not ask GitHub which PR merged $prov_p2; provenance unknown, refusing"
     case "$prov_count" in ''|*[!0-9]*) die "unreadable PR association for $prov_p2; refusing" ;; esac
     [ "$prov_count" -ge 1 ] && prov_v=yes || prov_v=no
+    if [ "$prov_v" = no ] && prov_n2="$(main_provenance_subject_pr "$(git log -1 --format=%s "$prov_c")")"; then
+      prov_rows="$(gh api "repos/$REPO/pulls/$prov_n2" --jq '[.merged_at // "", .base.ref, .head.sha] | @tsv' 2>/dev/null)" ||
+        die "could not ask GitHub about #$prov_n2, which $prov_c names; provenance unknown, refusing"
+      if main_provenance_pr_ok "$prov_p2" "$prov_rows"; then prov_v=yes; fi
+    fi
   else
     prov_files="$(git diff-tree --no-commit-id --name-only -r "$prov_c")"
   fi
@@ -3242,8 +3391,10 @@ DELTA_NOTE="$DELTA_REL: the PR's own prediction, taken over the copy on main."
 $(printf '%s' "$DELTA_REBASED_FROM" | cut -c1-12) onto $(printf '%s' "$BASE_MANIFEST_SHA" | cut -c1-12) by scripts/corpus_manifest.sh --rebase-delta (#1264).
 Its rows are the PR's verbatim; base_sha256 and result_sha256 are recomputed."
 land_merge_pr "$PR_REF" "merge #$PR: ${HEAD_LABEL:-pr-$PR}" "$ISSUE_LINK" "$LANDING_DELTA" "$DELTA_NOTE" || {
+  mrc=$?
   git merge --abort 2>/dev/null
   git switch --quiet - 2>/dev/null
+  [ "$mrc" != 2 ] || die "a registry could not be normalized (#1438): a command failed here; the PR is not at fault"
   verdict "LAND REFUSED (the merge conflicts) — ask for a rebase onto $BASE"
   exit 1
 }

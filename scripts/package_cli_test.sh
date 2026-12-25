@@ -74,7 +74,7 @@ run_help_version() {
   # cheap pre-build stage instead of going red here with a diagnostic that never names a version.
   # The revision is a TARGET, not conformance (compiler#1000; spec 9438d00, Overview §6 and TOOL-21):
   # the line says so and names where the known deviations are published (#1126 S3).
-  printf 'alatyr 0.8.23, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
+  printf 'alatyr 0.8.24, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
   version_ok=1
   for arg in --version -V version; do
     (cd "$tmp" && "$CC" "$arg") >"$out" 2>"$err"
@@ -200,6 +200,247 @@ run_zero_tests() {
     fail=1
   fi
   rm -f "$out" "$err" "$want"
+  rm -rf "$tmp"
+}
+
+# Tooling §4.1 — the REPORT (#1145). Every test runs whatever the others did; a failure's line carries its
+# detail (the `Err` message, a trapping test's standard error); a summary counts both outcomes; the exit
+# status is the number of failures. The whole report is compared, so a detail on the wrong line, a missing
+# newline or a test that did not run cannot pass. `-k` and `-j` must not change a byte of it.
+write_report_tests() { # file
+  cat >"$1" <<'EOF'
+@test("first passes") fn() {
+  if 1 + 1 != 2 { panic("math") }
+}
+@test("second fails softly") fn() -> Result(usize, str) {
+  Result(usize, str).Err("soft failure message")
+}
+@test("third traps") fn() {
+  panic("hard failure message")
+}
+@test("fourth passes") fn() {
+  if 2 + 2 != 4 { panic("math") }
+}
+@test("fifth has an empty message") fn() -> Result(usize, str) {
+  Result(usize, str).Err("")
+}
+@test("sixth ends its message with a newline") fn() -> Result(usize, str) {
+  Result(usize, str).Err("two\nlines\n")
+}
+@test("seventh passes and writes to stderr") fn() -> Result(usize, str) {
+  std::io::eprint("a passing test's note\n")
+  Result(usize, str).Ok(0)
+}
+EOF
+}
+
+run_test_report() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/p/src"
+  printf 'app := Package(version = "0.1.0")\n' >"$tmp/p/package.al"
+  write_report_tests "$tmp/p/src/main.al"
+  cat >"$tmp/want" <<'EOF'
+test first passes: ok
+test second fails softly: FAIL (soft): soft failure message
+test third traps: FAIL (trap): hard failure message
+test fourth passes: ok
+test fifth has an empty message: FAIL (soft)
+test sixth ends its message with a newline: FAIL (soft): two
+lines
+test seventh passes and writes to stderr: ok
+alatyr test: 3 passed, 4 failed
+EOF
+  printf "a passing test's note\n" >"$tmp/want.err"
+  for opts in "" "-k" "-j4" "-j 2 -k"; do
+    (cd "$tmp/p" && "$CC" test $opts) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 4 ] && cmp -s "$tmp/out" "$tmp/want" && cmp -s "$tmp/err" "$tmp/want.err"; then
+      echo "ok   test_report: [test $opts] runs all seven, with each failure's detail and the summary"
+    else
+      echo "FAIL test_report: [test $opts] rc=$rc want 4, stderr=$(cat "$tmp/err"), report:"; diff "$tmp/want" "$tmp/out"; fail=1
+    fi
+  done
+  # Controls: an all-passing run says so and exits 0, through an appending file too; and 256 failures —
+  # a multiple of the exit status's range — still exit nonzero.
+  (cd "$tmp/p" && "$CC" test passes) >>"$tmp/pass.out" 2>/dev/null; rc=$?
+  if [ "$rc" = 0 ] && [ "$(tail -1 "$tmp/pass.out")" = "alatyr test: 3 passed, 0 failed" ]; then
+    echo "ok   test_report: a passing run ends in its summary and exits 0"
+  else
+    echo "FAIL test_report: passing run rc=$rc output=$(cat "$tmp/pass.out")"; fail=1
+  fi
+  i=0
+  while [ "$i" -lt 256 ]; do
+    printf '@test("t%s") fn() -> Result(usize, str) { Result(usize, str).Err("e%s") }\n' "$i" "$i"; i=$((i + 1))
+  done >"$tmp/p/src/main.al"
+  (cd "$tmp/p" && "$CC" test -j8) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 255 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 0 passed, 256 failed" ] \
+    && grep -qxF 'test t255: FAIL (soft): e255' "$tmp/out" && [ "$(grep -c '^test ' "$tmp/out")" = 256 ]; then
+    echo "ok   test_report: 256 failures exit 255, not 0"
+  else
+    echo "FAIL test_report: 256 failures rc=$rc want 255: $(tail -2 "$tmp/out")"; fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# The same runner on the two cross targets: every test runs, the summary counts, the status counts.
+# Their legacy emitters, which build every test body, lower neither a `panic` message (#2287) nor a `str`
+# payload, so only what the test itself wrote is due as detail; QEMU's own line about a trapped child is not
+# compared.
+run_cross_test_report() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/src"
+  cat >"$tmp/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0",
+  targets = [
+    Target(name = "a64", arch = Arch.aarch64, os = Os.linux, env = Env.gnu, container = Container.elf),
+    Target(name = "rv", arch = Arch.riscv64, os = Os.linux, env = Env.gnu, container = Container.elf),
+  ]
+)
+EOF
+  cat >"$tmp/src/main.al" <<'EOF'
+@test("one passes") fn() {
+  if 1 + 1 != 2 { panic("math") }
+}
+@test("two traps") fn() {
+  panic("stop")
+}
+@test("three passes") fn() -> Result(usize, str) {
+  return Result.Ok(0)
+}
+EOF
+  for t in a64 rv; do
+    (cd "$tmp" && "$CC" test --target "$t" package.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 1 ] && [ "$(sed -n 1p "$tmp/out")" = "test one passes: ok" ] \
+      && grep -q '^test two traps: FAIL (trap)' "$tmp/out" && grep -qx 'test three passes: ok' "$tmp/out" \
+      && [ "$(tail -1 "$tmp/out")" = "alatyr test: 2 passed, 1 failed" ]; then
+      echo "ok   cross_test_report($t): a trap does not stop the later test; summary and status count it"
+    else
+      echo "FAIL cross_test_report($t): rc=$rc want 1, output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  rm -rf "$tmp"
+}
+
+# Tooling §4.1 — `alatyr test [<substring>]` (#1144): the filter is the one operand that is not a `.al`
+# path. It needs no manifest path before it, and an option's value is not a filter.
+run_test_operands() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/src"
+  printf 'app := Package(version = "0.1.0", targets = [Target(name = "host")])\n' >"$tmp/package.al"
+  write_report_tests "$tmp/src/main.al"
+  printf 'test fourth passes: ok\nalatyr test: 1 passed, 0 failed\n' >"$tmp/want"
+  for args in "fourth" "package.al fourth" "fourth package.al" "--target host fourth" "--release fourth" \
+    "-j2 -k fourth" "--manifest package.al fourth" "our"; do
+    (cd "$tmp" && "$CC" test $args) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 0 ] && cmp -s "$tmp/out" "$tmp/want" && [ ! -s "$tmp/err" ]; then
+      echo "ok   test_operands: [test $args] runs the one matching test"
+    else
+      echo "FAIL test_operands: [test $args] rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  # An option's value that is not a `.al` path is not the filter: all seven run, four of them failing.
+  (cd "$tmp" && "$CC" test --target host) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 4 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 3 passed, 4 failed" ]; then
+    echo "ok   test_operands: [test --target host] selects the target, not a filter"
+  else
+    echo "FAIL test_operands: [test --target host] rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  # Nothing matches: the zero-test report. Two filters: a diagnostic naming the second.
+  (cd "$tmp" && "$CC" test nomatch) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 0 ] && [ "$(cat "$tmp/out")" = "alatyr test: 0 tests" ] && [ ! -s "$tmp/err" ]; then
+    echo "ok   test_operands: a filter that matches nothing reports 0 tests"
+  else
+    echo "FAIL test_operands: no match rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  (cd "$tmp" && "$CC" test fourth third) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 40 ] && [ ! -s "$tmp/out" ] && grep -qF 'config: unrecognised command or flag `third`' "$tmp/err"; then
+    echo "ok   test_operands: a second filter is a Config diagnostic naming it"
+  else
+    echo "FAIL test_operands: two filters rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# #572 — a bare file LIST collects the tests of every listed file, root and sibling. The failing test is
+# the load-bearing row: a collector that finds nothing cannot report a failure.
+run_bare_list_tests() {
+  tmp=$(mktemp -d)
+  cat >"$tmp/a.al" <<'EOF'
+@test("a passes") fn() { }
+main := fn() -> u64 { return 0 }
+EOF
+  cat >"$tmp/b.al" <<'EOF'
+@test("b fails") fn() -> Result(usize, str) { Result(usize, str).Err("from b") }
+@test("b passes") fn() { }
+EOF
+  for order in "a.al b.al" "b.al a.al"; do
+    (cd "$tmp" && "$CC" test $order) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 1 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 2 passed, 1 failed" ] \
+      && grep -qx 'test a passes: ok' "$tmp/out" && grep -qx 'test b passes: ok' "$tmp/out" \
+      && grep -qx 'test b fails: FAIL (soft): from b' "$tmp/out"; then
+      echo "ok   bare_list_tests: [test $order] runs the three tests of both files"
+    else
+      echo "FAIL bare_list_tests: [test $order] rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  (cd "$tmp" && "$CC" test a.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" = 0 ] && [ "$(tail -1 "$tmp/out")" = "alatyr test: 1 passed, 0 failed" ]; then
+    echo "ok   bare_list_tests: one file runs its one test"
+  else
+    echo "FAIL bare_list_tests: one file rc=$rc output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# Tooling §4 / TOOL-3 — a bare file list has one target, unnamed, for the host (#571). A named `--target`
+# selects nothing there and is refused before anything is written; it was dropped, and the x86_64 artifact
+# reported as success. The controls read the artifact's own machine field (ELF `e_machine`, 62 = x86-64).
+elf_machine() { od -An -tu2 -j18 -N2 "$1" 2>/dev/null | tr -d ' '; }
+run_bare_list_target() {
+  tmp=$(mktemp -d)
+  printf 'main := fn() -> u64 { return b::answer() }\n' >"$tmp/a.al"
+  printf 'pub answer := fn() -> u64 { return 42 }\n' >"$tmp/b.al"
+  printf 'main := fn() -> u64 { return 42 }\n' >"$tmp/one.al"
+  tried=0; refused=0
+  for files in "a.al b.al" "one.al"; do
+    for name in aarch64 riscv64 wasm x86_64 nonesuch; do
+      for form in "build --target $name $files" "build $files --target $name" "run --target $name $files" \
+        "check --target $name $files" "test --target $name $files" "plan --target $name $files" \
+        "-o out.bin --target $name $files"; do
+        (cd "$tmp" && "$CC" $form) >"$tmp/out" 2>"$tmp/err"; rc=$?
+        tried=$((tried + 1))
+        if [ "$rc" = 40 ] && [ ! -s "$tmp/out" ] && [ ! -e "$tmp/target" ] && [ ! -e "$tmp/out.bin" ] \
+          && grep -qF "alatyr: config: --target \`$name\` names no target" "$tmp/err"; then
+          refused=$((refused + 1))
+        else
+          echo "FAIL bare_list_target: [$form] rc=$rc want 40, output=$(cat "$tmp/out") stderr=$(cat "$tmp/err")"; fail=1
+          rm -rf "$tmp/target" "$tmp/out.bin"
+        fi
+      done
+    done
+  done
+  [ "$tried" = 70 ] && [ "$refused" = 70 ] && echo "ok   bare_list_target: a named --target is refused in all 70 invocations, nothing written"
+  for opts in "" "--target all"; do
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" build $opts a.al b.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    "$tmp/target/debug/a" >/dev/null 2>&1; got=$?
+    if [ "$rc" = 0 ] && [ "$got" = 42 ] && [ "$(elf_machine "$tmp/target/debug/a")" = 62 ]; then
+      echo "ok   bare_list_target: [build $opts a.al b.al] is the one host target"
+    else
+      echo "FAIL bare_list_target: [build $opts a.al b.al] rc=$rc exit=$got machine=$(elf_machine "$tmp/target/debug/a") stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
+  # The single-file verbs read one file; a second argument was ignored just as silently.
+  for verb in wat aarch64 riscv64 fmt; do
+    (cd "$tmp" && "$CC" "$verb" one.al a.al) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    (cd "$tmp" && "$CC" "$verb" one.al) >"$tmp/out1" 2>/dev/null; rc1=$?
+    if [ "$rc" = 40 ] && [ ! -s "$tmp/out" ] && [ "$rc1" = 0 ] && [ -s "$tmp/out1" ] \
+      && grep -qF "config: \`$verb\` takes one source file, not also \`a.al\`" "$tmp/err"; then
+      echo "ok   bare_list_target: [$verb one.al a.al] names the argument it would have ignored"
+    else
+      echo "FAIL bare_list_target: [$verb one.al a.al] rc=$rc, one file rc=$rc1, stderr=$(cat "$tmp/err")"; fail=1
+    fi
+  done
   rm -rf "$tmp"
 }
 
@@ -1082,9 +1323,10 @@ $(dep c '../c')"
 }
 
 # Tooling §2.2 / §4 / §5 — `check` validates configuration, parsing and semantics without requiring an
-# artifact-producing target. `Kind.source` is therefore a deliberate exception to build/run/test
-# parity: `check` accepts it (rc 0, no artifact), while the artifact-producing commands keep the
-# located unsupported-kind reject (rc 42). Other unhonourable kinds remain rejected by every command.
+# artifact-producing target. `Kind.source` is therefore a deliberate exception to the parity: `check`
+# accepts it (rc 0, no artifact) and so does `test`, whose artifact is an executable of its own (§4.1),
+# while `build` and `run` have nothing to produce and point at `check` (rc 40, never a value a passing
+# program returns, #1147). Other unhonourable kinds remain rejected by every command.
 #
 # The assertion is deliberately a COMPARISON for the rejected shapes, not a table of expected strings:
 # the commands must agree on the exit code AND print the same located diagnostic, byte for byte. The
@@ -1100,7 +1342,7 @@ run_check_build_parity() {
     printf 'main := fn() -> u64 { return 42 }\n' > "$tmp/$1/src/main.al"
     printf 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",\n  %s\n' "$2" > "$tmp/$1/package.al"
   }
-  mkcase kind_source "$(tgt 'kind = Kind.source, ')"
+  mkcase kind_source 'targets = [Target(kind = Kind.source)])'   # no artifact, so no `output` (Manifest §3.2)
   mkcase kind_bogus  "$(tgt 'kind = Kind.no_such_kind, ')"
   mkcase dep_git "dependencies = [Dependency(name = \"g\", source = DepSource.Git(\"https://example.invalid/g.git\", GitRef.Commit(\"0123456789abcdef0123456789abcdef01234567\")))],
   $(tgt '')"
@@ -1120,11 +1362,11 @@ run_check_build_parity() {
     ( cd "$tmp/$case" && rm -rf target && "$CC" test package.al >/dev/null 2>"$terr" ); trc=$?
     if [ "$case" = kind_source ]; then
       if [ "$crc" = 0 ] && [ ! -s "$cerr" ] && [ "$cleft" = 0 ] \
-        && [ "$brc" = 42 ] && [ "$bleft" = 0 ] \
-        && [ "$rrc" = 42 ] && [ "$trc" = 42 ] \
-        && cmp -s "$berr" "$rerr" && cmp -s "$berr" "$terr" \
-        && grep -qF 'config: Target.kind = Kind.source is not implemented yet' "$berr"; then
-        echo "ok   check_build_parity(kind_source): check accepts source without target/, build/run/test keep located reject"
+        && [ "$brc" = 40 ] && [ "$bleft" = 0 ] \
+        && [ "$rrc" = 40 ] && [ "$trc" = 0 ] \
+        && cmp -s "$berr" "$rerr" \
+        && grep -qE 'config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check` at line [0-9]+ in ' "$berr"; then
+        echo "ok   check_build_parity(kind_source): check and test accept source, build/run point at check"
       else
         echo "FAIL check_build_parity(kind_source): check rc=$crc stderr=$(cat "$cerr") build=$brc run=$rrc test=$trc target(check=$cleft build=$bleft)"
         echo "     build: $(cat "$berr")"
@@ -1234,7 +1476,18 @@ EOF
     fail=1
   fi
 
-  for cmd in run test; do
+  # The test artifact is an executable whatever the package's kind (Tooling §4.1), under its own name.
+  rm -rf "$p/target"
+  (cd "$p" && "$CC" test package.al) >"$out" 2>"$err"
+  rc=$?
+  if [ "$rc" = 0 ] && [ -x "$p/target/debug/app.test" ] && [ ! -e "$p/target/debug/libapp.so" ]; then
+    echo "ok   tool36_shared_lib: test builds app.test, not the library"
+  else
+    echo "FAIL tool36_shared_lib: test rc=$rc stdout=$(cat "$out") stderr=$(cat "$err")"
+    fail=1
+  fi
+
+  for cmd in run; do
     rm -rf "$p/target"
     (cd "$p" && "$CC" "$cmd" package.al) >"$out" 2>"$err"
     rc=$?
@@ -1355,6 +1608,259 @@ run_test_entry_pkg() { # package dir, output artifact stem, entry symbol, report
     echo "FAIL test_entry($d): TOOL-10 test artifact/intermediates missing from target/"; fail=1
   fi
   rm -rf "$p/target"
+}
+
+# #1142 — Manifest appendix §3.1 / Types §9.3: a `Machine` constructor names its components. Every variant
+# takes them by name, in any order, a component left out keeping its default; the row reads the resolved
+# projections back from `plan` (they were refused, or would be read by position). `plan` accepts only
+# Linux, so the others are read through `check`, with a wrong value in the last place as the control that
+# the argument was read at all.
+run_machine_named() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/src"
+  printf 'main := fn() -> u64 { return 42 }\n' >"$tmp/src/main.al"
+  mk() { printf 'app := Package(version = "0.1.0",\n  targets = [Target(machine = %s)],\n)\n' "$1" >"$tmp/package.al"; rm -rf "$tmp/target"; }
+  for row in \
+    "gnu|Machine.Linux(arch = Arch.x86_64)" \
+    "musl|Machine.Linux(env = Env.musl, arch = Arch.x86_64)" \
+    "musl|Machine.Linux(startup = Startup.raw, env = Env.musl, arch = Arch.x86_64)" \
+    "gnu|Machine.Linux(startup=Startup.raw,arch=Arch.x86_64,)" \
+    "gnu|Machine.Linux(Arch.x86_64)" "musl|Machine.Linux(Arch.x86_64, Env.musl, Startup.raw)"; do
+    want=${row%%|*}; mk "${row#*|}"
+    (cd "$tmp" && "$CC" plan) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    got=$(awk -F'\t' '$1 == "meta" && $2 == "env" { print $3 }' "$tmp/target/debug/plan.tsv" 2>/dev/null)
+    (cd "$tmp" && "$CC" run) >/dev/null 2>"$tmp/err.run"; ran=$?
+    # `plan` names only GNU so far, and refuses musl by name: that message is its reading of `env`.
+    [ "$want" = musl ] && [ "$rc" = 1 ] && grep -q 'plan currently supports only the GNU environment' "$tmp/err" && { rc=0; got=musl; }
+    if [ "$rc" = 0 ] && [ "$got" = "$want" ] && [ "$ran" = 42 ]; then
+      echo "ok   machine_named: ${row#*|} is env $want and runs"
+    else
+      echo "FAIL machine_named: ${row#*|} plan rc=$rc env=$got want $want, run=$ran: $(cat "$tmp/err" "$tmp/err.run")"; fail=1
+    fi
+  done
+  for row in \
+    "Machine.Freebsd(startup = Startup.raw, arch = Arch.x86_64)|Machine.Freebsd(startup = Startup.x, arch = Arch.x86_64)|requires Startup.raw or Startup.libc" \
+    "Machine.Macos(startup = Startup.raw, arch = Arch.aarch64)|Machine.Macos(startup = Startup.x, arch = Arch.aarch64)|requires Startup.raw or Startup.libc" \
+    "Machine.Windows(startup = Startup.raw, arch = Arch.x86_64)|Machine.Windows(subsystem = Subsystem.x, arch = Arch.x86_64)|requires a valid Subsystem" \
+    "Machine.Android(api = 21, arch = Arch.aarch64)|Machine.Android(api = 20, arch = Arch.aarch64)|Android API must be at least 21" \
+    "Machine.Bare(env = Env.none, arch = Arch.riscv64)|Machine.Bare(env = Env.gnu, arch = Arch.riscv64)|Machine.Bare requires Env.none"; do
+    IFS='|' read -r good bad why <<<"$row"
+    mk "$good, kind = Kind.source"
+    (cd "$tmp" && "$CC" check) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    mk "$bad, kind = Kind.source"
+    (cd "$tmp" && "$CC" check) >"$tmp/out" 2>"$tmp/err.bad"; rcb=$?
+    if [ "$rc" = 0 ] && [ ! -s "$tmp/err" ] && [ "$rcb" != 0 ] && grep -qF "$why" "$tmp/err.bad"; then
+      echo "ok   machine_named: $good is read by name"
+    else
+      echo "FAIL machine_named: $good rc=$rc $(cat "$tmp/err"); $bad rc=$rcb $(cat "$tmp/err.bad")"; fail=1
+    fi
+  done
+  while IFS='|' read -r bad why; do
+    mk "$bad"
+    (cd "$tmp" && "$CC" build) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" != 0 ] && [ ! -e "$tmp/target" ] && grep -qE "config: $why at line 2 in " "$tmp/err"; then
+      echo "ok   machine_named: $bad is refused"
+    else
+      echo "FAIL machine_named: $bad rc=$rc want [$why]: $(cat "$tmp/err")"; fail=1
+    fi
+  done <<'EOF'
+Machine.Linux(arch = Arch.x86_64, subsystem = Subsystem.console)|Machine.Linux field subsystem
+Machine.Bare(arch = Arch.x86_64, startup = Startup.raw)|Machine.Bare field startup
+Machine.Linux(arch = Arch.x86_64, arch = Arch.x86_64)|Machine.Linux is given more than one arch
+Machine.Linux(Arch.x86_64, env = Env.gnu)|Machine.Linux mixes named and positional arguments
+Machine.Linux(env = Env.gnu)|Machine variant requires an Arch argument
+Machine.Macos(Arch.aarch64, Startup.raw, Startup.raw)|Machine.Macos has too many arguments
+Machine.Linux(arch = Arch.x86_64, env = Env.gnu, startup = Startup.raw,, bogus = 1)|Machine.Linux has an empty argument
+Machine.Linux(Arch.x86_64,, Startup.raw)|Machine.Linux has an empty argument
+EOF
+  # A comment inside the constructor, and between the binding and its value, is not part of either.
+  cat >"$tmp/package.al" <<'EOF'
+app := ## the package
+  Package(version = "0.1.0",
+  targets = [Target(machine = Machine.Linux( ## the host
+    startup = ## no libc
+      Startup.raw, ## after a comma
+    arch = Arch.x86_64 ## last, no comma
+  ))],
+)
+EOF
+  rm -rf "$tmp/target"
+  (cd "$tmp" && "$CC" build --quiet) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  "$tmp/target/debug/app" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ "$got" = 42 ]; then
+    echo "ok   machine_named: comments around a component and before Package( are skipped"
+  else
+    echo "FAIL machine_named: commented manifest rc=$rc exit=$got files=[$(ls "$tmp/target/debug" 2>/dev/null | tr '\n' ' ')] $(cat "$tmp/err")"; fail=1
+  fi
+  # `fmt` keeps the names and the order they were written in, on one line and wrapped, and what it writes
+  # still checks and formats to itself. The positional form keeps having none.
+  while IFS='|' read -r ctor printed; do
+    mk "$ctor"
+    (cd "$tmp" && "$CC" check) >/dev/null 2>"$tmp/err.before"; before=$?
+    "$CC" fmt "$tmp/package.al" >"$tmp/f1" 2>"$tmp/err"; rc=$?
+    cp "$tmp/f1" "$tmp/package.al"
+    (cd "$tmp" && "$CC" check) >/dev/null 2>"$tmp/err.after"; after=$?
+    "$CC" fmt "$tmp/package.al" >"$tmp/f2" 2>>"$tmp/err"; rc2=$?
+    if [ "$before$rc$after$rc2" = 0000 ] && tr -s ' \n' ' ' <"$tmp/f1" | grep -qF "$printed" && cmp -s "$tmp/f1" "$tmp/f2"; then
+      echo "ok   machine_named: fmt keeps $ctor"
+    else
+      echo "FAIL machine_named: fmt $ctor: check $before, fmt $rc, check after $after, fmt again $rc2: $(cat "$tmp/f1" "$tmp/err" "$tmp/err.after")"; fail=1
+    fi
+  done <<'EOF'
+Machine.Linux(arch = Arch.x86_64, startup = Startup.raw)|Machine.Linux(arch = Arch.x86_64, startup = Startup.raw)
+Machine.Linux(env=Env.gnu, arch=Arch.x86_64)|Machine.Linux(env = Env.gnu, arch = Arch.x86_64)
+Machine.Linux(Arch.x86_64, Env.gnu)|Machine.Linux(Arch.x86_64, Env.gnu)
+Machine.Windows(startup = Startup.raw, subsystem = Subsystem.windows, arch = Arch.x86_64), kind = Kind.source|Machine.Windows( startup = Startup.raw, subsystem = Subsystem.windows, arch = Arch.x86_64, )
+EOF
+  # Only the manifest's `Package` value names components: a `Machine` of the program's own is an ordinary
+  # receiver, in a module and in the root file beside the manifest, and a name there would be dropped.
+  mk "Machine.Linux(arch = Arch.x86_64)"
+  cp "$tmp/package.al" "$tmp/manifest"
+  scale='scale := fn(m : u64, k : u64) -> u64 { return m * k }\nseven := fn() -> u64 {\n  Machine : u64 = 6\n  return Machine.scale(%s7)\n}\n'
+  for at in module root; do
+    for name in "" "typo = "; do
+      cp "$tmp/manifest" "$tmp/package.al"
+      if [ "$at" = module ]; then
+        printf "${scale}main := fn() -> u64 { return seven() }\n" "$name" >"$tmp/src/main.al"
+      else
+        printf "$scale" "$name" >>"$tmp/package.al"
+        printf 'main := fn() -> u64 { return 42 }\n' >"$tmp/src/main.al"
+      fi
+      (cd "$tmp" && "$CC" run) >"$tmp/out" 2>"$tmp/err"; rc=$?
+      if [ -z "$name" ] && [ "$rc" = 42 ]; then
+        echo "ok   machine_named: a value named Machine in the $at takes a method call"
+      elif [ -n "$name" ] && [ "$rc" != 42 ] && grep -qF 'takes its arguments by position; `name = value` is not supported here' "$tmp/err"; then
+        echo "ok   machine_named: a value named Machine in the $at refuses a named argument"
+      else
+        echo "FAIL machine_named: Machine.scale(${name}7) in the $at rc=$rc $(cat "$tmp/err")"; fail=1
+      fi
+    done
+  done
+  # `Package` is a name a program may give its own function. A call of it is no manifest, in a module or in
+  # the root file beside the manifest: the names in it reached the program and were dropped (`c - b` ran as
+  # `b - c`). The positional call runs, so each refusal below is about the name.
+  own='sub3 := fn(m : u64, b : u64, c : u64) -> u64 { return m + b - c }\nPackage := fn(x : u64) -> u64 { return x }\n'
+  while IFS='|' read -r decl pos named; do
+    for at in module root; do
+      for call in "$pos" "$named"; do
+        cp "$tmp/manifest" "$tmp/package.al"
+        if [ "$at" = module ]; then
+          printf "$own"'%b\ngo := fn() -> u64 {\n%s\n}\nmain := fn() -> u64 { return go() }\n' "$decl" "$call" >"$tmp/src/main.al"
+        else
+          printf "$own"'%b\ngo := fn() -> u64 {\n%s\n}\n' "$decl" "$call" >>"$tmp/package.al"
+          printf 'main := fn() -> u64 { return go() }\n' >"$tmp/src/main.al"
+        fi
+        (cd "$tmp" && "$CC" run) >"$tmp/out" 2>"$tmp/err"; rc=$?
+        if [ "$call" = "$pos" ] && [ "$rc" = 42 ]; then
+          echo "ok   machine_named: a program's own Package in the $at: $call is 42"
+        elif [ "$call" = "$named" ] && [ "$rc" = 1 ] && grep -qF 'takes its arguments by position; `name = value` is not supported here' "$tmp/err"; then
+          echo "ok   machine_named: a program's own Package in the $at: $call is refused"
+        else
+          echo "FAIL machine_named: a program's own Package in the $at: $call rc=$rc $(cat "$tmp/err")"; fail=1
+        fi
+      done
+    done
+  done <<'EOF'
+|Machine : u64 = 40; return Package(x = Machine.sub3(3, 1))|Machine : u64 = 40; return Package(x = Machine.sub3(c = 1, b = 3))
+Machine := enum { L(u64, u64) }\npick := fn(m : Machine) -> u64 { match m { L(a, b) => { return a - b } } }|return Package(x = pick(Machine.L(43, 1)))|return Package(x = pick(Machine.L(second = 1, first = 43)))
+EOF
+  unset -f mk
+  rm -rf "$tmp"
+}
+
+# #1143 — TOOL-11 / Manifest §3.2: with no `output` the artifact is named after the manifest binding, with
+# the kind's affix; the test artifact is `<binding>.test` for every kind (Tooling §4.1). It was `a.out`.
+# The whole directory listing is compared, so an artifact left under the old name cannot hide.
+run_default_output_name() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/src"
+  printf 'pub answer := fn() -> u64 { return 42 }\nmain := fn() -> u64 { return answer() }\n@test("answers") fn() { if answer() != 42 { panic("no") } }\n' >"$tmp/src/main.al"
+  while IFS='|' read -r binding targets built; do
+    printf '%s Package(version = "0.1.0"%s)\n' "$binding" "$targets" >"$tmp/package.al"
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" build --quiet) >"$tmp/out" 2>"$tmp/err"; rc=$?
+    got=$(cd "$tmp/target/debug" 2>/dev/null && ls | grep -vE '\.s$|\.o\.s$' | grep -vxF "$built.o" | tr '\n' ' ')
+    (cd "$tmp" && "$CC" test) >"$tmp/tout" 2>"$tmp/terr"; trc=$?
+    want_test="${binding%% *}.test"
+    case $targets in *output*) want_test="$built.test" ;; esac
+    if [ "$rc" = 0 ] && [ "$got" = "$built " ] && [ "$trc" = 0 ] && [ -x "$tmp/target/debug/$want_test" ] \
+      && grep -qx 'test answers: ok' "$tmp/tout"; then
+      echo "ok   default_output: [$binding Package(…$targets)] builds $built, tests $want_test"
+    else
+      echo "FAIL default_output: [$binding$targets] rc=$rc files=[$got] want [$built]; test rc=$trc $(ls "$tmp/target/debug" 2>/dev/null | tr '\n' ' ') $(cat "$tmp/err" "$tmp/terr")"; fail=1
+    fi
+  done <<'EOF'
+app :=||app
+consumer  :=||consumer
+app :=|, targets = [Target()]|app
+app :=|, targets = [Target(kind = Kind.static_lib)]|libapp.a
+app :=|, targets = [Target(kind = Kind.shared_lib)]|libapp.so
+app :=|, targets = [Target(kind = Kind.object)]|app.o
+app :=|, targets = [Target(output = "named.bin")]|named.bin
+EOF
+  # `run` of a library links its entry into a temporary file: the library's own name keeps the library, so
+  # the next `build` archives into it and not into an executable.
+  for row in "static_lib libapp.a" "object app.o"; do
+    printf 'app := Package(version = "0.1.0", targets = [Target(kind = Kind.%s)])\n' "${row%% *}" >"$tmp/package.al"
+    rm -rf "$tmp/target"
+    (cd "$tmp" && "$CC" run) >"$tmp/out" 2>"$tmp/err"; ran=$?
+    left=$(ls "$tmp/target/debug" 2>/dev/null | tr '\n' ' ')
+    (cd "$tmp" && "$CC" build --quiet) >"$tmp/out" 2>>"$tmp/err"; rc=$?
+    if [ "$ran" = 42 ] && [ -z "$left" ] && [ "$rc" = 0 ] && [ -e "$tmp/target/debug/${row#* }" ]; then
+      echo "ok   default_output: run of a ${row%% *} leaves ${row#* } to build"
+    else
+      echo "FAIL default_output: run of a ${row%% *} rc=$ran left=[$left] build rc=$rc $(cat "$tmp/err")"; fail=1
+    fi
+  done
+  rm -rf "$tmp"
+}
+
+# #1147 — Tooling §2.2: `Kind.source` merges its sources into the consumer. `check` and `test` accept it,
+# `build`/`run` have no artifact and point at `check`, and a consumer with a path dependency on it runs.
+run_source_dependency() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/lib/src" "$tmp/use/src"
+  printf 'lib := Package(version = "0.1.0", targets = [Target(kind = Kind.source)])\n' >"$tmp/lib/package.al"
+  printf 'pub answer := fn() -> u64 { return 42 }\n@test("answers") fn() { if answer() != 42 { panic("no") } }\n' >"$tmp/lib/src/api.al"
+  printf 'use := Package(version = "0.1.0", dependencies = [Dependency(name = "lib", source = DepSource.Path("../lib"))])\n' >"$tmp/use/package.al"
+  printf 'main := fn() -> u64 { return lib::api::answer() }\n' >"$tmp/use/src/main.al"
+  (cd "$tmp/lib" && "$CC" check) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  (cd "$tmp/lib" && "$CC" test) >"$tmp/tout" 2>"$tmp/terr"; trc=$?
+  if [ "$rc" = 0 ] && [ ! -s "$tmp/err" ] && [ "$trc" = 0 ] && grep -qx 'test answers: ok' "$tmp/tout"; then
+    echo "ok   source_dependency: a source package checks and runs its tests"
+  else
+    echo "FAIL source_dependency: check rc=$rc $(cat "$tmp/err") test rc=$trc $(cat "$tmp/tout" "$tmp/terr")"; fail=1
+  fi
+  rm -rf "$tmp/lib/target"
+  for cmd in build run; do
+    (cd "$tmp/lib" && "$CC" "$cmd") >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" = 40 ] && [ ! -e "$tmp/lib/target" ] && grep -qF 'has no artifact to build or run; use `alatyr check`' "$tmp/err"; then
+      echo "ok   source_dependency: $cmd points at check, status 40"
+    else
+      echo "FAIL source_dependency: $cmd rc=$rc want 40: $(cat "$tmp/err")"; fail=1
+    fi
+  done
+  # Manifest §3.2: a source package has no artifact, so an `output` names nothing.
+  cp "$tmp/lib/package.al" "$tmp/lib.manifest"
+  printf 'lib := Package(version = "0.1.0", targets = [Target(kind = Kind.source, output = "x")])\n' >"$tmp/lib/package.al"
+  for cmd in check test build; do
+    (cd "$tmp/lib" && "$CC" "$cmd") >"$tmp/out" 2>"$tmp/err"; rc=$?
+    if [ "$rc" != 0 ] && [ ! -e "$tmp/lib/target" ] && grep -qF 'config: Target.output names no artifact: Target.kind = Kind.source has none at line 1' "$tmp/err"; then
+      echo "ok   source_dependency: $cmd refuses an output under Kind.source"
+    else
+      echo "FAIL source_dependency: $cmd with an output rc=$rc: $(cat "$tmp/err")"; fail=1
+    fi
+  done
+  cp "$tmp/lib.manifest" "$tmp/lib/package.al"
+  (cd "$tmp/use" && "$CC" build --quiet) >"$tmp/out" 2>"$tmp/err"; rc=$?
+  "$tmp/use/target/debug/use" >/dev/null 2>&1; got=$?
+  (cd "$tmp/use" && "$CC" run) >/dev/null 2>"$tmp/rerr"; ran=$?
+  if [ "$rc" = 0 ] && [ "$got" = 42 ] && [ "$ran" = 42 ] && [ ! -e "$tmp/lib/target" ]; then
+    echo "ok   source_dependency: a consumer builds and runs, and the library leaves no artifact"
+  else
+    echo "FAIL source_dependency: consumer build rc=$rc exit=$got run=$ran $(cat "$tmp/err" "$tmp/rerr")"; fail=1
+  fi
+  rm -rf "$tmp"
 }
 
 # The same rule for a BARE FILE-LIST `test`, which has no manifest and therefore the default entry
@@ -3018,6 +3524,14 @@ run_missing_entry_package_controls
 run_tool12_entry_resolution
 run_check_build_parity
 run_build_out_path
+run_test_report
+run_cross_test_report
+run_test_operands
+run_bare_list_tests
+run_bare_list_target
+run_machine_named
+run_default_output_name
+run_source_dependency
 run_test_entry_file tool7_entry_start "program with its own entry"
 run_test_entry_file tool7_entry_main_reached "a test reaches main"
 run_manifestless_cleanup
@@ -3252,10 +3766,23 @@ run_pkg_check_build_located issue1746_bare_call_foreign_module_reject 4 main "ty
 # Issue #1657 control, Modules §4.1 — a type projected, or named through a `pub T := a::T` alias, is one
 # argument of a generic instance, beside an unrelated `other::T`: the one error is the real one after it.
 run_pkg_check_build_located issue1657_after_reexported_argument_reject 4 main "type mismatch"
+# #1700 (Functions §2.3, Types §4.1): the struct of a field place is found by its declaration. Two modules
+# declare `S` with other field types; a lookup by name judged the control by the other one's field.
+run_pkg_exit issue1700_same_named_struct issue1700-same-named-struct 42
+run_pkg_check_build_located issue1700_same_named_struct_reject 7 main "type mismatch"
 # #1915 review / #1920 — a bare call through `f := other::h`, a binding that renames a GENERIC function
 # and shadows the ancestor's own `f`, is refused at the call by `check` and `build` alike. #1915's head
 # cbc4e1a5 accepted it in `check` and the build failed at the linker (undefined `other__h`, rc 14).
 run_pkg_check_build_located issue1915_renamed_generic_alias_reject 2 geo__child "a call through \`f\`, an alias that renames a generic function (\`f := M::g\`, Modules §4.1), is not supported yet, #1920 — call the generic function by its own name or path"
+# Issue #1922 / Modules §5, Declarations §6.2 — a listed projection binds each name in its own module, so a
+# declaration, or another projection, of one of them there is a second binding. The parent accepted both
+# reject packages. The control's two `twice` differ in signature, an overload set.
+run_pkg_check_build_located issue1922_decl_beside_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1922_projection_beside_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1922_decl_beside_alias_projection_reject 3 main "duplicate name"
+run_pkg_check_build_located issue1777_alias_then_projection_reject 2 main "duplicate name"
+run_pkg_check_build_located issue1777_projection_then_alias_reject 2 main "duplicate name"
+run_pkg_exit issue1922_projection_overload issue1922-projection-overload 42
 
 run_tool15_manifest_handle
 

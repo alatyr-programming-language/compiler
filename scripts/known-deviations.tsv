@@ -114,7 +114,6 @@ aarch64	test/defer_try.al	run/133	#1198
 aarch64	test/defer_value_order.al	run/133	#1198
 aarch64	test/deque_of_str_roundtrip.al	run/133	#1200
 aarch64	test/deque_ops.al	run/133	#1200
-aarch64	test/deref_deref_field.al	run/133	#1188
 aarch64	test/deref_field.al	run/133	#1188
 aarch64	test/deref_nested_field.al	run/133	#1188
 aarch64	test/deref_nested_field_write.al	run/133	#1188
@@ -224,10 +223,12 @@ aarch64	test/ir_array_param_legacy_copy.al	run/133	#1194
 aarch64	test/ir_array_param_synth_caller.al	run/133	#1194
 aarch64	test/ir_bare_callee_lib_clash.al	run/133	#41
 aarch64	test/ir_brand_fields.al	run/133	#1197
+aarch64	test/ir_byte_ptr_field.al	run/133	#1188
 aarch64	test/ir_byte_struct_cross.al	run/133	#1191
 aarch64	test/ir_bytes_view.al	run/133	#1861
 aarch64	test/ir_deref_agg_call.al	run/133	#1727
 aarch64	test/ir_deref_agg_read.al	run/133	#1188
+aarch64	test/ir_deref_expr_place.al	run/133	#1188
 aarch64	test/ir_deref_folded_comp.al	run/133	#1724
 aarch64	test/ir_enum_wide_result.al	run/133	#1191
 aarch64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
@@ -238,8 +239,10 @@ aarch64	test/ir_global_word_cells.al	run/133	#1189
 aarch64	test/ir_index_bytes.al	run/133	#1194
 aarch64	test/ir_inst_agg.al	run/133	#1187
 aarch64	test/ir_inst_enum_app.al	run/139	#2124
+aarch64	test/ir_panic_str.al	run/133	#1184
 aarch64	test/ir_stack_params.al	run/133	#1727
 aarch64	test/ir_str_at_view_eq.al	run/133	#1188
+aarch64	test/ir_str_eq_call.al	run/133	#1184
 aarch64	test/ir_str_param_cross.al	run/133	#1184
 aarch64	test/ir_try_agg_payload.al	run/133	#1202
 aarch64	test/issue1065_het_eq_declared.al	run/133	#1192
@@ -322,6 +325,7 @@ aarch64	test/issue1979_ambient_type_controls.al	run/133	#577
 aarch64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
 aarch64	test/issue1981_slot_controls.al	run/133	#1191
 aarch64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
+aarch64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 aarch64	test/issue263_slice_narrow_field_write.al	run/133	#263
 aarch64	test/issue345_ptr_target_spacing.al	run/133	#550
 aarch64	test/issue349_arena_bad_alignment.al	run/133	#1199
@@ -354,7 +358,6 @@ aarch64	test/issue554_deref_ptr_local_aggregate_field_reject.al	run/133	#1187
 aarch64	test/issue554_deref_ptr_local_narrow_signed.al	run/133	#1187
 aarch64	test/issue554_deref_ptr_local_packed.al	run/133	#1187
 aarch64	test/issue554_deref_ptr_local_union_reject.al	run/133	#1187
-aarch64	test/issue554_deref_ptr_struct_local_field.al	run/133	#1187
 aarch64	test/issue557_exhaustive_six_shapes.al	run/133	#577
 aarch64	test/issue557_or_pattern_six_shapes.al	run/133	#577
 aarch64	test/issue557_wildcard_six_shapes.al	run/133	#577
@@ -482,6 +485,7 @@ aarch64	test/package/issue1829_vec_index_same_named_elem/package.al	run/133	#119
 aarch64	test/package/issue1915_alias_shadows_ancestor/package.al	run/133	#1193
 aarch64	test/package/issue1915_generic_alias_shadows_ancestor/package.al	run/133	#1193
 aarch64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1193
+aarch64	test/package/issue1922_projection_overload/package.al	run/133	#1191
 aarch64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 aarch64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
 aarch64	test/package/issue972_stem_dir_reject/src/my-lib/inner.al	assemble/1	#972
@@ -772,7 +776,6 @@ riscv64	test/defer_try.al	run/133	#1198
 riscv64	test/defer_value_order.al	run/133	#1198
 riscv64	test/deque_of_str_roundtrip.al	run/133	#1200
 riscv64	test/deque_ops.al	run/133	#1200
-riscv64	test/deref_deref_field.al	run/133	#1188
 riscv64	test/deref_field.al	run/133	#1188
 riscv64	test/deref_nested_field.al	run/133	#1188
 riscv64	test/deref_nested_field_write.al	run/133	#1188
@@ -881,10 +884,12 @@ riscv64	test/ir_array_param_legacy_copy.al	run/133	#1194
 riscv64	test/ir_array_param_synth_caller.al	run/133	#1194
 riscv64	test/ir_bare_callee_lib_clash.al	run/133	#41
 riscv64	test/ir_brand_fields.al	run/133	#1197
+riscv64	test/ir_byte_ptr_field.al	run/133	#1188
 riscv64	test/ir_byte_struct_cross.al	run/133	#1191
 riscv64	test/ir_bytes_view.al	run/133	#1861
 riscv64	test/ir_deref_agg_call.al	run/133	#1727
 riscv64	test/ir_deref_agg_read.al	run/133	#1188
+riscv64	test/ir_deref_expr_place.al	run/133	#1188
 riscv64	test/ir_deref_folded_comp.al	run/133	#1724
 riscv64	test/ir_enum_wide_result.al	run/133	#1191
 riscv64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
@@ -895,9 +900,11 @@ riscv64	test/ir_global_word_cells.al	run/133	#1189
 riscv64	test/ir_index_bytes.al	run/133	#1194
 riscv64	test/ir_inst_agg.al	run/133	#1187
 riscv64	test/ir_inst_enum_app.al	run/139	#2124
+riscv64	test/ir_panic_str.al	run/133	#1184
 riscv64	test/ir_ptr_agree.al	run/133	#1187
 riscv64	test/ir_stack_params.al	run/133	#1727
 riscv64	test/ir_str_at_view_eq.al	run/133	#1188
+riscv64	test/ir_str_eq_call.al	run/133	#1184
 riscv64	test/ir_str_param_cross.al	run/133	#1184
 riscv64	test/ir_try_agg_payload.al	run/133	#1202
 riscv64	test/issue1065_het_eq_declared.al	run/133	#1192
@@ -981,6 +988,7 @@ riscv64	test/issue1979_ambient_type_controls.al	run/133	#577
 riscv64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
 riscv64	test/issue1981_slot_controls.al	run/133	#1191
 riscv64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
+riscv64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 riscv64	test/issue263_slice_narrow_field_write.al	run/133	#263
 riscv64	test/issue345_ptr_target_spacing.al	run/133	#550
 riscv64	test/issue349_arena_bad_alignment.al	run/133	#1199
@@ -1013,7 +1021,6 @@ riscv64	test/issue554_deref_ptr_local_aggregate_field_reject.al	run/133	#1187
 riscv64	test/issue554_deref_ptr_local_narrow_signed.al	run/133	#1187
 riscv64	test/issue554_deref_ptr_local_packed.al	run/133	#1187
 riscv64	test/issue554_deref_ptr_local_union_reject.al	run/133	#1187
-riscv64	test/issue554_deref_ptr_struct_local_field.al	run/133	#1187
 riscv64	test/issue557_exhaustive_six_shapes.al	run/133	#577
 riscv64	test/issue557_or_pattern_six_shapes.al	run/133	#577
 riscv64	test/issue557_wildcard_six_shapes.al	run/133	#577
@@ -1143,6 +1150,7 @@ riscv64	test/package/issue1829_vec_index_same_named_elem/package.al	run/133	#119
 riscv64	test/package/issue1915_alias_shadows_ancestor/package.al	run/133	#1193
 riscv64	test/package/issue1915_generic_alias_shadows_ancestor/package.al	run/133	#1193
 riscv64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1193
+riscv64	test/package/issue1922_projection_overload/package.al	run/133	#1191
 riscv64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 riscv64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
 riscv64	test/package/issue987_user_module_alloc__vec_not_completed/package.al	run/133	#1193
@@ -1427,7 +1435,6 @@ wasm	test/deep_arr_field_roots.al	run/134	#1194
 wasm	test/deep_field_agg_if.al	run/134	#1187
 wasm	test/deque_of_str_roundtrip.al	run/134	#1186
 wasm	test/deque_ops.al	run/134	#1186
-wasm	test/deref_deref_field.al	run/134	#1188
 wasm	test/deref_nested_field.al	run/134	#1188
 wasm	test/deref_nested_field_write.al	run/134	#1188
 wasm	test/deref_view_pointee.al	run/134	#1186
@@ -1542,9 +1549,11 @@ wasm	test/ir_array_param_legacy_copy.al	run/134	#1194
 wasm	test/ir_array_param_synth_caller.al	run/134	#1194
 wasm	test/ir_bare_callee_lib_clash.al	run/134	#41
 wasm	test/ir_brand_fields.al	run/134	#1197
+wasm	test/ir_byte_ptr_field.al	run/134	#1188
 wasm	test/ir_byte_struct_cross.al	run/134	#1191
 wasm	test/ir_bytes_view.al	run/134	#1861
 wasm	test/ir_deref_agg_read.al	run/134	#1188
+wasm	test/ir_deref_expr_place.al	run/134	#1188
 wasm	test/ir_deref_folded_comp.al	run/134	#1724
 wasm	test/ir_enum_sret.al	run/134	#1187
 wasm	test/ir_enum_wide_result.al	run/134	#1191
@@ -1557,9 +1566,11 @@ wasm	test/ir_index_bytes.al	run/134	#1194
 wasm	test/ir_inout_scalar_param.al	run/134	#1692
 wasm	test/ir_inst_agg.al	run/134	#1187
 wasm	test/ir_inst_enum_app.al	run/134	#2124
+wasm	test/ir_panic_str.al	run/134	#1184
 wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187
 wasm	test/ir_str_at_view_eq.al	run/134	#1188
+wasm	test/ir_str_eq_call.al	run/134	#1184
 wasm	test/ir_str_param_cross.al	run/134	#1184
 wasm	test/ir_syscall_call.al	run/134	#1186
 wasm	test/ir_try_agg_payload.al	run/134	#1202
@@ -1624,6 +1635,7 @@ wasm	test/issue1684_out_u8_elem_last.al	run/134	#1692
 wasm	test/issue1684_out_u8_elem_mid.al	run/134	#1692
 wasm	test/issue169_native_byte_abi_unsupported.al	run/134	#1191
 wasm	test/issue169_wasm_nested_return.al	run/134	#1191
+wasm	test/issue1700_global_place_after_block.al	run/134	#1692
 wasm	test/issue171_global_const_str.al	run/134	#1200
 wasm	test/issue1746_shadow_callee_earlier.al	run/134	#1189
 wasm	test/issue1746_shadow_callee_later.al	run/134	#1189
@@ -1643,6 +1655,9 @@ wasm	test/issue1979_ambient_type_controls.al	run/134	#1190
 wasm	test/issue1981_local_enum_named_like_generic.al	run/134	#1186
 wasm	test/issue2217_nested_enum_payload.al	run/134	#1190
 wasm	test/issue2229_generic_enum_payload_width.al	run/134	#1190
+wasm	test/issue2269_lib_type_arg.al	run/134	#1190
+wasm	test/issue2286_clock_slot_bounds.al	run/134	#1199
+wasm	test/issue2287_panic_targets.al	run/134	#1200
 wasm	test/issue263_slice_narrow_field_write.al	run/134	#263
 wasm	test/issue345_ptr_target_spacing.al	run/134	#1186
 wasm	test/issue349_arena_bad_alignment.al	run/134	#1186
@@ -1674,7 +1689,6 @@ wasm	test/issue554_deref_ptr_local_aggregate_field_reject.al	run/134	#1187
 wasm	test/issue554_deref_ptr_local_narrow_signed.al	run/134	#1187
 wasm	test/issue554_deref_ptr_local_packed.al	run/134	#1187
 wasm	test/issue554_deref_ptr_local_union_reject.al	run/134	#1187
-wasm	test/issue554_deref_ptr_struct_local_field.al	run/134	#1187
 wasm	test/issue557_exhaustive_six_shapes.al	run/134	#1188
 wasm	test/issue557_or_pattern_six_shapes.al	run/134	#1188
 wasm	test/issue557_wildcard_six_shapes.al	run/134	#1188
@@ -1765,6 +1779,7 @@ wasm	test/package/ir38_deref_foreign_amb/package.al	run/134	#1797
 wasm	test/package/ir40_generic_cross_module/package.al	run/134	#41
 wasm	test/package/issue1673_root_const_vs_sibling/package.al	run/2	#1673
 wasm	test/package/issue1673_root_const_vs_sibling/src/main.al	run/2	#1673
+wasm	test/package/issue1700_same_named_struct/package.al	run/134	#1188
 wasm	test/package/issue1734_alias_callee_agg_result/src/main.al	run/134	#1741
 wasm	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/134	#1741
 wasm	test/package/issue1744_qualified_collision_ir/package.al	run/134	#41
@@ -1793,8 +1808,10 @@ wasm	test/package/issue1829_vec_index_same_named_elem/package.al	run/134	#1193
 wasm	test/package/issue1915_alias_shadows_ancestor/package.al	run/134	#1193
 wasm	test/package/issue1915_generic_alias_shadows_ancestor/package.al	run/134	#1193
 wasm	test/package/issue1915_projection_shadows_ancestor/package.al	run/134	#1193
+wasm	test/package/issue1922_projection_overload/package.al	run/134	#1191
 wasm	test/package/issue2216_alias_enum/package.al	run/134	#1190
 wasm	test/package/issue2216_child_enum/package.al	run/134	#1190
+wasm	test/package/issue2269_nested_type_arg/package.al	run/134	#1190
 wasm	test/package/issue703_global_module_scope/package.al	run/134	#1187
 wasm	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
 wasm	test/package/issue987_user_module_alloc__vec_not_completed/package.al	run/134	#1193

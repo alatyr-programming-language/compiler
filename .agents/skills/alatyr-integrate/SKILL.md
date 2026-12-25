@@ -478,6 +478,18 @@ of their own after the landing. (Before #1648 no retirement was a tail kind, so 
 58ef649f stalled the queue until its base was acknowledged for one pass; it also rewrote two comments in
 `src/driver.al`, which this rule now refuses in the tail.)
 
+**A promotion stack is rebased, never merged with `main`** (#1510). When `main` moves before a stack of
+promotions lands, rebase the stack on the new tip and run `promote.sh prepare` again for each promotion
+(its seed must be built from the new base), then gate the new tip. Merging `main` into the stack leaves
+a tip whose second parent is a `main` commit, not a PR head: PHASE 1b (§4) refuses that base, and the
+queue stops on it with `*** ALERT (#1510)`. If such a merge has already been pushed, one hand landing
+under `ALATYR_LAND_ACCEPT_BASE=<that sha>` clears it; say so in the landing report.
+
+**A promotion pushed by hand owes the baselines follow too** (#1510). A landing through `land.sh` or the
+queue makes it; a bare `git push` does not, and the next gate goes red on the xbackend ratchet alone.
+Before that push, run `scripts/land.sh --baselines-follow <gated sha> <gate log> <PR>` (PHASE 6c, §4)
+and publish the commit it prints, if any, on the gated object.
+
 After the promotion lands on `main`, place an **annotated** tag `v<version>` on the promotion commit,
 with the digest as its message — one paragraph on what this generation does that the previous one did
 not, the three hashes, the promoted stage, the gate line and the spec revision. The template is in
@@ -679,8 +691,8 @@ holds what x86_64 still emits through `emit_fn` (`src=`, `lib=`, `corpus=`) as C
 below its ceiling passes with `x86 legacy ratchet: NOTE — <set> FELL A -> B; lower the ceiling when
 landing.` The same follow commit sets each fallen `<set>=A` to `B`; the gate's whole output must carry
 the one `x86 legacy gate: every set at or below its legacy ceiling (…)` line, or the follow is refused.
-`refused=` and every `#` line are never touched by it: `refused` moves by hand, with the prose that
-says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
+`refused=`, `pilots=` (the pilots' `@test` bodies and all they reach, #2013) and every `#` line are never
+touched by it: those two move by hand, `refused` with the prose that says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
 raises a number, or that touches any line but those three, so a ceiling goes up only in a reviewed PR.
 
 **In the queue, the follow rides in the next merge** (#2074, #2079). The queue pushes the gated

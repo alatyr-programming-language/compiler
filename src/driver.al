@@ -4092,6 +4092,8 @@ mut MANIFEST_HAS : bool = false
 mut MANIFEST_BIND_P : usize = 0
 mut MANIFEST_BIND_N : usize = 0
 mut MANIFEST_BIND_S : usize = 0
+## The `Package` head of the binding's value, in the shared buffer.
+mut MANIFEST_VALUE_S : usize = 0
 mut MANIFEST_BIND_PUB : bool = false
 mut MANIFEST_VERSION_S : usize = 0
 mut MANIFEST_VERSION_N : usize = 0
@@ -4164,6 +4166,7 @@ d_manifest_scan := fn(s : str, soff : usize) {
   MANIFEST_BIND_P = base + ns
   MANIFEST_BIND_N = nl
   MANIFEST_BIND_S = soff + ns
+  MANIFEST_VALUE_S = soff + p
   mut i := p + 7
   while i + 7 <= s.len {
     mut ok := true
@@ -4463,6 +4466,44 @@ d_manifest_module_decls := fn(pv : rt::Vec, name_start : rt::Vec, name_len : rt:
       rt::vec_push(decls, ahd)
     }
     k += 1
+  }
+}
+
+## #2280 / Comptime §9.2 — a declaration whose `when` guard is false is absent, so it takes no part in name
+## resolution. One that stands beside an active declaration of its name in its module (a type, a constant or a
+## function per target) leaves the list here: before the parser's name tables are filled from PASS 1, and
+## before any pass looks a name up in PASS 2. A lookup before the emitter's own guard fold took the first of
+## the two, and its layout. An excluded declaration with no such companion stays for the checks that name it.
+## `wasm`: the text backend folds `target.arch` for no v1 architecture (`wat::wat_target_arch`).
+d_guard_false := fn(d : Decl, src : ptr(u8), wasm : bool) -> bool {
+  if not ir::expr_present(d.when_cond) { return false }
+  if wasm { return lower_layout::target_guard_fold(d.when_cond, src, wat::wat_target_arch(), lower::ctfold::target_os_name()) == 0 }
+  sema::guard_is_false(d, src)
+}
+d_has_active_twin := fn(decls : rt::Vec, i : usize, src : ptr(u8), wasm : bool) -> bool {
+  d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+  if d.kind == lower_layout::DECL_KIND_TEST { return false }   ## its name is a description
+  mut j : usize = 0
+  while j < rt::vec_len(decls) {
+    o := deref(decl_at(Decl, rt::vec_get(decls, j)))
+    if j != i and o.kind != lower_layout::DECL_KIND_TEST and d_mod_seg_eq(src, o.name_start, o.name_len, d.name_start, d.name_len)
+       and d_mod_seg_eq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len) and not d_guard_false(o, src, wasm) { return true }
+    j += 1
+  }
+  false
+}
+d_drop_excluded_twins := fn(in out decls : rt::Vec, src : ptr(u8), wasm : bool) {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d_guard_false(d, src, wasm) and d_has_active_twin(decls, i, src, wasm) {
+      mut j := i + 1
+      while j < rt::vec_len(decls) {
+        rt::rec_set(decls.data, j - 1, rt::vec_get(decls, j))
+        j += 1
+      }
+      decls.len = decls.len - 1
+    } else { i += 1 }
   }
 }
 
@@ -5838,13 +5879,13 @@ d_check_limits_ceiling := fn(ceiling : str, decls : ptr(rt::Vec), src : ptr(u8))
 }
 
 pub compile_files := fn(paths : str, in out a : Arena, entry : str, ceiling : str, spanbase : usize) -> strbuf::StrBuf {
-  return compile_files_mode(paths, a, false, entry, ceiling, "", false, spanbase, false)
+  return compile_files_mode(paths, a, false, entry, ceiling, "", spanbase, false)
 }
 
 ## Library artifact variant of `compile_files`: retain only `pub`/`@export` API roots, omit executable
 ## wrappers and test declarations, and leave the resulting GAS ready for object/archive assembly.
 pub compile_files_library := fn(paths : str, in out a : Arena, ceiling : str) -> strbuf::StrBuf {
-  return compile_files_mode(paths, a, false, "", ceiling, "", false, 0, true)
+  return compile_files_mode(paths, a, false, "", ceiling, "", 0, true)
 }
 
 ## Select the package artifact's front-end roots while keeping the returned GAS shape identical for
@@ -5899,7 +5940,6 @@ mut D_RAW_PATHS : usize = 0
 mut D_TEST_MODE : usize = 0
 mut D_TEST_FILTER_P : usize = 0
 mut D_TEST_FILTER_N : usize = 0
-mut D_TEST_KEEP : usize = 0
 mut D_TEST_ENTRY_P : usize = 0
 mut D_TEST_ENTRY_N : usize = 0
 
@@ -5909,14 +5949,12 @@ pub set_cross_test_filter := fn(p : usize, n : usize) -> i64 {
   return 0
 }
 
-pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usize, keep_going : bool, ceiling : str) -> strbuf::StrBuf {
+pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usize, ceiling : str) -> strbuf::StrBuf {
   ## `test` already ran the canonical x86-shaped check before entering this path. The backend front end
   ## below must receive the package's complete newline-joined module list, not reinterpret that list as
   ## one filesystem path and silently fall back to only the final source file.
   D_RAW_PATHS = 1
   D_TEST_MODE = 1
-  D_TEST_KEEP = 0
-  if keep_going { D_TEST_KEEP = 1 }
   D_TEST_ENTRY_P = TEST_ENTRY_P
   D_TEST_ENTRY_N = TEST_ENTRY_N
   mut out := d_compile_file_multi(paths, backend)
@@ -5924,7 +5962,6 @@ pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usiz
   D_TEST_MODE = 0
   D_TEST_FILTER_P = 0
   D_TEST_FILTER_N = 0
-  D_TEST_KEEP = 0
   D_TEST_ENTRY_P = 0
   D_TEST_ENTRY_N = 0
   out
@@ -5935,7 +5972,6 @@ pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usiz
 mut TEST_FILTER_P : usize = 0
 mut TEST_FILTER_N : usize = 0
 mut TEST_JOBS : usize = 1
-mut TEST_KEEP_GOING : usize = 0
 ## TOOL-7 — the PACKAGE's entry symbol (`Target.entry`, default `_start`) for the current `test`
 ## invocation, forwarded as scalar (ptr, len) facts for the same reason as the filter. The test
 ## artifact EXCLUDES the declaration that emits it; empty means the default `_start`.
@@ -5951,18 +5987,13 @@ pub set_test_filter := fn(p : usize, n : usize) -> i64 {
   TEST_FILTER_N = n
   return 0
 }
-pub set_test_options := fn(jobs : usize, keep_going : bool) -> i64 {
+pub set_test_jobs := fn(jobs : usize) -> i64 {
   TEST_JOBS = jobs
-  TEST_KEEP_GOING = 0
-  if keep_going { TEST_KEEP_GOING = 1 }
   return 0
 }
 
-## The `test` path — emit a runner `_start` that calls every `@test` fn (kind 5) in turn and exits
-## with the FAILURE COUNT: a test returning `Result(usize, str)` is a pass on the `Ok` tag (0 in
-## %rax — the enum tag is word 0 of the register-returned Result), a fail otherwise; `%rbx`
-## (callee-saved, preserved across the calls) accumulates failures. (A `@test` should return
-## `Result(usize, str)`; a void test's %rax is undefined — TOOL-5 soft-fail form is the supported one.)
+## The `test` path — the artifact is `testrun`'s runner plus every `@test` fn (kind 5, emitted under
+## `__test<i>` by the lower), and its exit status is the number of failures (TOOL-5).
 ## TOOL-7 — in TEST mode the `entry` argument names the PACKAGE's entry symbol, which this artifact
 ## EXCLUDES (the runner supplies its own `_start`); in build mode the same argument names the entry the
 ## artifact links WITH. One notion, one parameter.
@@ -5975,73 +6006,20 @@ d_test_entry := fn() -> str {
 pub compile_files_test := fn(paths : str, in out a : Arena) -> strbuf::StrBuf {
   filter := str_at(unchecked bitcast(ptr(u8), TEST_FILTER_P), TEST_FILTER_N)
   pkg_entry := d_test_entry()
-  return compile_files_mode(paths, a, true, pkg_entry, "", filter, TEST_KEEP_GOING != 0, 0, false)
+  return compile_files_mode(paths, a, true, pkg_entry, "", filter, 0, false)
 }
 
 ## The `ceiling` is the manifest `limits` list (FND-11), forwarded so a TEST build honours the same ceiling
 ## `check`/`build`/`run` do. It was hard-coded empty here, so `alatyr test` compiled a package whose module
 ## declared a laxer `@limits` than the package allows — the one command whose job is to tell you the package
 ## is sound. Empty for a bare file list, exactly as before.
-pub compile_files_test_with_options := fn(paths : str, in out a : Arena, keep_going : bool, ceiling : str) -> strbuf::StrBuf {
+pub compile_files_test_with_options := fn(paths : str, in out a : Arena, ceiling : str) -> strbuf::StrBuf {
   filter := str_at(unchecked bitcast(ptr(u8), TEST_FILTER_P), TEST_FILTER_N)
   pkg_entry := d_test_entry()
-  return compile_files_mode(paths, a, true, pkg_entry, ceiling, filter, keep_going, 0, false)
+  return compile_files_mode(paths, a, true, pkg_entry, ceiling, filter, 0, false)
 }
 
-test_desc_matches := fn(base : usize, start : usize, len : usize, filter : str) -> bool {
-  if filter.len == 0 { return true }
-  if filter.len > len { return false }
-  mut i : usize = 0
-  while i + filter.len <= len {
-    if str_eq(str_at(base + start + i, filter.len), filter) { return true }
-    i += 1
-  }
-  return false
-}
-
-test_ret_is_result := fn(base : usize, start : usize, len : usize) -> bool {
-  if len < 6 { return false }
-  return str_at(base + start, 6) == "Result"
-}
-
-## Emit a test description as `.byte` data instead of `.ascii`, so quotes, backslashes, and arbitrary
-## UTF-8 bytes cannot corrupt the generated GAS string. The returned label is a raw byte span; the
-## runner writes exactly `len` bytes to stdout.
-emit_test_desc_data := fn(in out gas : strbuf::StrBuf, base : usize, start : usize, len : usize, ti : usize) {
-  strbuf::push_str(gas, ".Ltestdesc")
-  strbuf::push_int(gas, i64(ti))
-  strbuf::push_str(gas, ":\n  .byte ")
-  if len == 0 {
-    strbuf::push_str(gas, "0\n")
-  } else {
-    mut i : usize = 0
-    while i < len {
-      if i != 0 { strbuf::push_str(gas, ", ") }
-      strbuf::push_int(gas, i64(bytes(str_at(base + start, len))[i]))
-      i += 1
-    }
-    strbuf::push_byte(gas, 10)
-  }
-}
-
-## Emit one report line: `test <description>: ok`, `FAIL (soft)`, or `FAIL (trap)`. Raw sys_write calls
-## keep the runner independent of the stdlib and preserve the one-process-per-test execution model.
-## `kind`: 0 = pass, 1 = Result::Err soft failure, 2 = child trap / abnormal wait status.
-emit_test_report := fn(in out gas : strbuf::StrBuf, ti : usize, dlen : usize, kind : u8) {
-  strbuf::push_str(gas, "\n  movq $1, %rdi\n  leaq .Ltestprefix(%rip), %rsi\n  movq $5, %rdx\n  movq $1, %rax\n  syscall\n  movq $1, %rdi\n  leaq .Ltestdesc")
-  strbuf::push_int(gas, i64(ti))
-  strbuf::push_str(gas, "(%rip), %rsi\n  movq $")
-  strbuf::push_int(gas, i64(dlen))
-  strbuf::push_str(gas, ", %rdx\n  movq $1, %rax\n  syscall\n  movq $1, %rdi\n  leaq .Ltest")
-  if kind == 0 { strbuf::push_str(gas, "ok") }
-  else if kind == 1 { strbuf::push_str(gas, "soft") }
-  else { strbuf::push_str(gas, "trap") }
-  strbuf::push_str(gas, "(%rip), %rsi\n  movq $")
-  if kind == 0 { strbuf::push_str(gas, "5") } else { strbuf::push_str(gas, "14") }
-  strbuf::push_str(gas, ", %rdx\n  movq $1, %rax\n  syscall\n")
-}
-
-compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry : str, ceiling : str, filter : str, keep_going : bool, spanbase : usize, library_mode : bool) -> strbuf::StrBuf {
+compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry : str, ceiling : str, filter : str, spanbase : usize, library_mode : bool) -> strbuf::StrBuf {
   ## One rt arena backs the rt::StrBuf source-concat + output buffers AND the token/decl records
   ## (created first; mmap is lazy). This is the TOOL-1 self-compile path — the concatenated `.al`
   ## sources + the whole tree's emitted GAS are large, so size generously.
@@ -6218,6 +6196,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr := 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
   k = 0
@@ -6238,6 +6217,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     nstr = pc.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   ## collect kind-3 (enum-type) decl names into `ev`; then reset the AST arena + decls + nstr for pass 2
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
@@ -6253,6 +6233,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls used for emit) ---
@@ -6275,6 +6256,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     k += 1
   }
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   d_lift_lambdas(decls, ptr(na), ptr(tar), base)
   d_desugar_iter_for(decls, ptr(na), base)
   d_desugar_index_ops(decls, ptr(na), base)
@@ -6415,180 +6397,9 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## than a hardcoded `main__main`) makes a SINGLE-FILE build work: `<prog> foo.al` → `foo__main`.
   mut gas := strbuf::strbuf(tar, 67108864)
   if test_mode {
-    ## TEST runner: `_start` schedules each selected `@test` fn (kind 5, emitted under `__test<i>` by
-    ## the lower) in a separate child process. The parent keeps at most TEST_JOBS children alive, waits
-    ## for any child with wait4(-1), records each result by deterministic test ordinal, then prints the
-    ## reports in source order after the runnable set drains. Fail-fast (`-k` absent) stops LAUNCHING new
-    ## tests after the first observed failure but still waits for children already in flight, so no child
-    ## is abandoned and failure counting remains exact for all launched tests.
-    strbuf::push_str(gas, ".section .rodata\n.Ltestprefix: .byte 116, 101, 115, 116, 32\n.Ltestok: .byte 58, 32, 111, 107, 10\n.Ltestsoft: .byte 58, 32, 70, 65, 73, 76, 32, 40, 115, 111, 102, 116, 41, 10\n.Ltesttrap: .byte 58, 32, 70, 65, 73, 76, 32, 40, 116, 114, 97, 112, 41, 10\n")
-    ddata := rt::vec_len(decls)
-    mut selected_count := 0
-    mut dii : usize = 0
-    while dii < ddata {
-      dhh := rt::vec_get(decls, dii)
-      ddd := deref(decl_at(Decl, dhh))
-      if ddd.kind == 5 and test_desc_matches(base, ddd.name_start, ddd.name_len, filter) {
-        emit_test_desc_data(gas, base, ddd.name_start, ddd.name_len, dii)
-        selected_count += 1
-      }
-      dii += 1
-    }
-    frame_size := selected_count * 16 + 16
-    status_off := selected_count * 16
-    pid_off := selected_count * 8
-    mut jobs := TEST_JOBS
-    if jobs == 0 { jobs = 1 }
-    strbuf::push_str(gas, ".text\n.global _start\n_start:\n  xorq %rbx, %rbx\n  xorq %r13, %r13\n  xorq %r14, %r14\n  xorq %r15, %r15\n  subq $")
-    strbuf::push_int(gas, i64(frame_size))
-    strbuf::push_str(gas, ", %rsp\n  movq %rsp, %r12\n.Ltestfill:\n  cmpq $")
-    strbuf::push_int(gas, i64(selected_count))
-    strbuf::push_str(gas, ", %r13\n  jge .Ltestdrain\n  cmpq $0, %r15\n  jne .Ltestdrain\n  cmpq $")
-    strbuf::push_int(gas, i64(jobs))
-    strbuf::push_str(gas, ", %r14\n  jge .Ltestwait\n  jmp .Ltestdispatch\n.Ltestafterspawn:\n  incq %r13\n  incq %r14\n  jmp .Ltestfill\n.Ltestdrain:\n  cmpq $0, %r14\n  je .Ltestreports\n.Ltestwait:\n  movq $-1, %rdi\n  leaq ")
-    strbuf::push_int(gas, i64(status_off))
-    strbuf::push_str(gas, "(%r12), %rsi\n  xorq %rdx, %rdx\n  xorq %r10, %r10\n  movq $61, %rax\n  syscall\n  cmpq $0, %rax\n  jl .Ltestwaiterr\n  movq %rax, %r11\n  decq %r14\n  xorq %rcx, %rcx\n.Ltestfindpid:\n  cmpq %r13, %rcx\n  jge .Ltestfill\n  movq ")
-    strbuf::push_int(gas, i64(pid_off))
-    strbuf::push_str(gas, "(%r12,%rcx,8), %rax\n  cmpq %r11, %rax\n  je .Ltestfoundpid\n  incq %rcx\n  jmp .Ltestfindpid\n.Ltestfoundpid:\n  movq ")
-    strbuf::push_int(gas, i64(status_off))
-    strbuf::push_str(gas, "(%r12), %rax\n  testq $127, %rax\n  jne .Ltestwaittrap\n  shrq $8, %rax\n  andq $255, %rax\n  cmpq $0, %rax\n  je .Ltestwaitpass\n  jmp .Ltestclassnz\n.Ltestwaitpass:\n  movq $0, (%r12,%rcx,8)\n  jmp .Ltestfill\n.Ltestwaittrap:\n  movq $2, %rdx\n  jmp .Ltestwaitfail\n.Ltestwaitfail:\n  movq %rdx, (%r12,%rcx,8)\n  incq %rbx\n")
-    if keep_going { } else { strbuf::push_str(gas, "  movq $1, %r15\n") }
-    strbuf::push_str(gas, "  jmp .Ltestfill\n.Ltestwaiterr:\n  incq %rbx\n  xorq %r14, %r14\n  movq $1, %r15\n  jmp .Ltestreports\n.Ltestclassnz:\n")
-    dcnt := rt::vec_len(decls)
-    mut ti : usize = 0
-    mut ord := 0
-    while ti < dcnt {
-      hh := rt::vec_get(decls, ti)
-      dd := deref(decl_at(Decl, hh))
-      if dd.kind == 5 and test_desc_matches(base, dd.name_start, dd.name_len, filter) {
-        strbuf::push_str(gas, "  cmpq $")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ", %rcx\n  je .Ltestnz")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_byte(gas, 10)
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, "  movq $2, %rdx\n  jmp .Ltestwaitfail\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh2 := rt::vec_get(decls, ti)
-      dd2 := deref(decl_at(Decl, hh2))
-      if dd2.kind == 5 and test_desc_matches(base, dd2.name_start, dd2.name_len, filter) {
-        strbuf::push_str(gas, ".Ltestnz")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        if dd2.ret_tl != 0 and test_ret_is_result(base, dd2.ret_ts, dd2.ret_tl) { strbuf::push_str(gas, "  movq $1, %rdx\n") }
-        else { strbuf::push_str(gas, "  movq $2, %rdx\n") }
-        strbuf::push_str(gas, "  jmp .Ltestwaitfail\n")
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, ".Ltestdispatch:\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh3 := rt::vec_get(decls, ti)
-      dd3 := deref(decl_at(Decl, hh3))
-      if dd3.kind == 5 and test_desc_matches(base, dd3.name_start, dd3.name_len, filter) {
-        strbuf::push_str(gas, "  cmpq $")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ", %r13\n  je .Ltestspawn")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_byte(gas, 10)
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, "  jmp .Ltestdrain\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh4 := rt::vec_get(decls, ti)
-      dd4 := deref(decl_at(Decl, hh4))
-      if dd4.kind == 5 and test_desc_matches(base, dd4.name_start, dd4.name_len, filter) {
-        strbuf::push_str(gas, ".Ltestspawn")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n  movq $57, %rax\n  syscall\n  cmpq $0, %rax\n  je .Ltestchild")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  js .Ltestforkfail")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  movq %rax, ")
-        strbuf::push_int(gas, i64(pid_off + ord * 8))
-        strbuf::push_str(gas, "(%r12)\n  jmp .Ltestafterspawn\n.Ltestforkfail")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n  movq $2, ")
-        strbuf::push_int(gas, i64(ord * 8))
-        strbuf::push_str(gas, "(%r12)\n  incq %rbx\n")
-        if keep_going { } else { strbuf::push_str(gas, "  movq $1, %r15\n") }
-        strbuf::push_str(gas, "  incq %r13\n  jmp .Ltestfill\n.Ltestchild")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n  call __test")
-        strbuf::push_int(gas, i64(ti))
-        if dd4.ret_tl != 0 and test_ret_is_result(base, dd4.ret_ts, dd4.ret_tl) {
-          strbuf::push_str(gas, "\n  cmpq $0, %rax\n  je .Ltx")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, "\n  movq $1, %rdi\n  jmp .Lte")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, "\n.Ltx")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, ":\n  xorq %rdi, %rdi\n.Lte")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, ":\n  movq $60, %rax\n  syscall\n")
-        } else {
-          ## Void tests pass if the call returns normally. Any trap never reaches this exit.
-          strbuf::push_str(gas, "\n  xorq %rdi, %rdi\n  movq $60, %rax\n  syscall\n")
-        }
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, ".Ltestreports:\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh5 := rt::vec_get(decls, ti)
-      dd5 := deref(decl_at(Decl, hh5))
-      if dd5.kind == 5 and test_desc_matches(base, dd5.name_start, dd5.name_len, filter) {
-        strbuf::push_str(gas, "  cmpq $")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ", %r13\n  jle .Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  movq ")
-        strbuf::push_int(gas, i64(ord * 8))
-        strbuf::push_str(gas, "(%r12), %rax\n  cmpq $0, %rax\n  je .Ltestreportok")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  cmpq $1, %rax\n  je .Ltestreportsoft")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  jmp .Ltestreporttrap")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n.Ltestreportok")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        emit_test_report(gas, ti, dd5.name_len, 0)
-        strbuf::push_str(gas, "  jmp .Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n.Ltestreportsoft")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        emit_test_report(gas, ti, dd5.name_len, 1)
-        strbuf::push_str(gas, "  jmp .Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n.Ltestreporttrap")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        emit_test_report(gas, ti, dd5.name_len, 2)
-        strbuf::push_str(gas, ".Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, "  movq %rbx, %rdi\n  movq $60, %rax\n  syscall\n")
+    ## unchecked-ok: the concatenated source base, which this function keeps as an address.
+    test_src := unchecked bitcast(ptr(u8), base)
+    testrun::emit_test_runner(gas, testrun::TestArch.X86_64, ptr(decls), test_src, filter, TEST_JOBS)
   } else {
     ## A custom ordinary raw entry is a real process entry, not a normal callable function: the loader
     ## supplies no return address. Align the captured initial stack, call the selected body under the
@@ -7718,6 +7529,17 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
   dcap := strbuf::buf_len(bld) + 16
   mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
+  ## A twin compile reads the root file with its manifest in place; the check that ran before it (`check_files`)
+  ## read the same binding as the manifest.
+  parser::set_manifest_value(false, 0)
+  k = 0
+  while k < n {
+    if d_is_root_path(rt::svec_str_get(pv, k)) {
+      d_manifest_scan(str_at(base + rt::vec_get(src_off, k), rt::vec_get(src_len, k)), rt::vec_get(src_off, k))
+      parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
+    }
+    k += 1
+  }
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
@@ -7741,6 +7563,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     nstr = pc.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, base, backend == 0)   ## #2280
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
   mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
@@ -7755,6 +7578,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls the backend emits) ---
@@ -7776,6 +7600,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     nstr = pc2.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, base, backend == 0)   ## #2280
   ## `docs/ir-slice-1.md` §1 (slice 1a): sema TYPES the tree the twins are about to emit. The shared
   ## IR's builder reads every expression's value type from sema's side table, which is keyed by node
   ## address, so the types must be recorded over THESE nodes, not over the separate parse
@@ -7929,8 +7754,6 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     mut cross_filter_p := D_TEST_FILTER_P
     mut cross_filter_n := D_TEST_FILTER_N
     aarch64::set_cross_test_filter(cross_filter_p, cross_filter_n)
-    mut cross_keep := D_TEST_KEEP
-    aarch64::set_cross_test_options(cross_keep)
     aarch64::emit_a64_program(ptr(ed), out, base, strbuf::buf_len(bld), na)
   }
   if backend == 2 {
@@ -7939,8 +7762,6 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     mut rv_filter_p := D_TEST_FILTER_P
     mut rv_filter_n := D_TEST_FILTER_N
     riscv64::set_cross_test_filter(rv_filter_p, rv_filter_n)
-    mut rv_keep := D_TEST_KEEP
-    riscv64::set_cross_test_options(rv_keep)
     riscv64::emit_rv_program(ptr(ed), out, base, strbuf::buf_len(bld), na)
   }
   ## `docs/ir.md` slice 0a: the shared IR's builder over the same front half the twins run. It emits no
@@ -8150,6 +7971,8 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
+  d_manifest_scan(str_at(base, nread), 0)
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   lower_layout::clear_spelling_modules()  ## #1734: one module, the published one names every type
   tcap := nread + 16
   mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
@@ -8199,6 +8022,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   tokar.off = 0
   mut rt_toks2 := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
@@ -8518,6 +8342,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr := 0
   mut perr := false
   mut perr_span := 0
@@ -8583,6 +8408,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     zpd := d_parse_diag(base, perr_span, perr_tlen, perr_kind, perr_mb, perr_mns, perr_mnl, tar)
     return 9
   }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   ## collect the kind-3 (enum-type) decl names, then reset the AST arena + decls + nstr for PASS 2.
   ## The enum table only steers ctor-vs-UFCS node CHOICE on an already-accepted token sequence (both
   ## `is_ctor` branches build a node; neither can fail), so PASS 2 cannot introduce a parse error PASS 1
@@ -8601,6 +8427,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table — the AST `sema` actually checks ---
@@ -8627,6 +8454,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   }
   if perr { return 9 }
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
+  d_drop_excluded_twins(decls, base, false)   ## #2280
   d_lift_lambdas(decls, ptr(na), ptr(tar), base)
   d_desugar_iter_for(decls, ptr(na), base)
   d_desugar_index_ops(decls, ptr(na), base)
@@ -8970,6 +8798,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(false, 0)
   ## PASS 1 (null enum table) — discover the enum-type names. The same two-pass shape `check_files`
   ## and `compile_files` run, and for the same reason: with a NULL table every `recv.method(args)`
   ## parses as an `EnumLit` (parser.al `is_ctor`), and sema's call-level checks are keyed on
@@ -8982,6 +8811,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   mut rc : usize = 0
   match pr {
     Result::Ok(n) => {
+      d_drop_excluded_twins(decls, base, false)   ## #2280
       ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
       ## `d_struct_table_words`) instead of reserved per source byte before it ran.
       mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
@@ -8996,6 +8826,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       na.off = 0
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
       ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+      ast::arg_name_reset()   ## and every recorded argument name (#1142)
       decls.len = 0
       mut toks2 := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
       ze2 := lexrt::lex_rt(src, 0, toks2, tar)
@@ -9007,6 +8838,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       pr2 := parser::parse_program(pc2, decls, tar)
       match pr2 {
         Result::Ok(n2) => {
+          d_drop_excluded_twins(decls, base, false)   ## #2280
           ## §5.5 / #1468 — the driver's allocator-elision pass, the for-loop desugaring and the
           ## index-op desugaring must run in single-file `check` as well as in multi-file `check_files`
           ## and in every build path: without them, `alloc::with` splicing, `for` lowering, index

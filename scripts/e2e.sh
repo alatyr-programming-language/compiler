@@ -1735,6 +1735,42 @@ run_rv64() { # name, want
   if [ "$got" = "$2" ]; then echo "ok   $1(rv64): $got"; else echo "FAIL $1(rv64): got $got want $2"; fail=1; fi
 }
 
+# #2287: a program of `$E2E_TEST` that ends in a panic, on both cross targets: exit code 1, and exactly the
+# message on stderr. `run_a64` and `run_rv64` drop stderr, so a lost or cut message would pass them.
+run_twins_panic() { # name, want-stderr
+  local src="$E2E_TEST/$1.al" want="$2" t emu tri s o elf err got
+  [ -f "$src" ] || { echo "MISS $1: no $src"; fail=1; return; }
+  for t in aarch64 riscv64; do
+    tri="$t-unknown-linux-gnu"; emu="qemu-$t"
+    command -v "$tri-as" >/dev/null 2>&1 && command -v "$emu" >/dev/null 2>&1 || { echo "skip $1($t-panic): $t toolchain absent"; continue; }
+    s="$T/e2e_${t}_panic_$1.s"; o="$T/e2e_${t}_panic_$1.o"; elf="$T/e2e_${t}_panic_$1.elf"; err="$T/e2e_${t}_panic_$1.stderr"
+    "$CC" "$t" "$src" > "$s" 2>/dev/null || { echo "FAIL $1($t-panic): emit"; fail=1; continue; }
+    "$tri-as" "$s" -o "$o" 2>/dev/null || { echo "FAIL $1($t-panic): as"; fail=1; continue; }
+    "$tri-ld" "$o" -o "$elf" 2>/dev/null || { echo "FAIL $1($t-panic): ld"; fail=1; continue; }
+    _e2e_exec "$emu" "$elf" >/dev/null 2>"$err"; got=$?
+    if _e2e_runtime_failure "$1($t-panic)" "$got"; then continue; fi
+    if [ "$got" = 1 ] && [ "$(<"$err")" = "$want" ]; then echo "ok   $1($t-panic): message and exit 1"
+    else echo "FAIL $1($t-panic): exit $got stderr=[$(<"$err")] want 1/[$want]"; fail=1; fi
+  done
+}
+## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
+issue2287_panic_message_test() {
+  run_twins_panic issue2287_panic_targets 'no way on'
+  local d="$T/issue2287_panic_message_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2287_panic_message: scratch"; fail=1; return; }
+  cat > "$d/issue2287_panic_str.al" <<'EOF'
+main := fn() -> u64 {
+  mut m := "first"
+  m = "the second one"
+  panic(m)
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_twins_panic issue2287_panic_str 'the second one'
+}
+
 # §8.3 riscv64 print: run under qemu-riscv64, check BOTH stdout and exit code.
 run_rv64_out() { # name, want-out, want-exit
   command -v riscv64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-riscv64 >/dev/null 2>&1 || { echo "skip $1: riscv64 toolchain absent"; return; }
@@ -4249,7 +4285,7 @@ EOF
   ( cd "$pd" && "$CC" check package.al ) >/dev/null 2>&1 || { echo "FAIL single_file_start: check"; fail=1; return; }
   ( cd "$pd" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL single_file_start: build"; fail=1; return; }
   stdout="$T/e2e_single_start.stdout"
-  _e2e_exec_capture "$stdout" "$pd/target/debug/a.out" 2>/dev/null; rc=$?
+  _e2e_exec_capture "$stdout" "$pd/target/debug/app" 2>/dev/null; rc=$?
   out="$(<"$stdout")"
   if _e2e_runtime_failure "single_file_start(artifact)" "$rc"; then return; fi
   if [ "$rc" != 0 ] || [ "$out" != "Hello, world!" ]; then
@@ -5196,8 +5232,8 @@ tool11_output_validation_test() {
     fi
   done
   ( cd "$d/control" && "$CC" build package.al >/dev/null 2>"$T/tool11-control.err" ); rc=$?
-  if [ "$rc" = 0 ] && [ -x "$d/control/target/debug/a.out" ]; then
-    _e2e_exec "$d/control/target/debug/a.out" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ -x "$d/control/target/debug/app" ]; then
+    _e2e_exec "$d/control/target/debug/app" >/dev/null 2>&1; got=$?
     if _e2e_runtime_failure "tool11_output_validation/omitted" "$got"; then return; fi
     if [ "$got" = 42 ]; then echo "ok   tool11_output_validation/omitted: default output accepted"; else echo "FAIL tool11_output_validation/omitted: artifact=$got"; fail=1; fi
   else
@@ -5244,11 +5280,11 @@ tool13_path_validation_test() {
   fi
   p="$d/default_src"
   ( cd "$p" && "$CC" build package.al >/dev/null 2>"$T/tool13-default.err" ); rc=$?
-  if [ "$rc" = 0 ] && [ -x "$p/target/debug/a.out" ]; then
-    _e2e_exec "$p/target/debug/a.out" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ -x "$p/target/debug/app" ]; then
+    _e2e_exec "$p/target/debug/app" >/dev/null 2>&1; got=$?
     if _e2e_runtime_failure "tool13_path_validation/default" "$got"; then return; fi
     if [ "$got" = 42 ]; then echo "ok   tool13_path_validation/default: omitted source_dir uses src layout"; else echo "FAIL tool13_path_validation/default: artifact=$got"; fail=1; fi
-    if nm "$p/target/debug/a.out" 2>/dev/null | grep -qE ' T tool13_outside_default_probe$'; then
+    if nm "$p/target/debug/app" 2>/dev/null | grep -qE ' T tool13_outside_default_probe$'; then
       echo "FAIL tool13_path_validation/default: root-level outside module was discovered"; fail=1
     else
       echo "ok   tool13_path_validation/default: root-level module excluded from src layout"
@@ -5365,8 +5401,8 @@ multi_target_layout_test() {
 }
 
 ## TOOL-17 / Tooling §4 — a source target is a valid input to `check`: configuration, parsing and
-## semantics are validated without an artifact-producing kind. The same manifest remains a located
-## unsupported-kind reject for `build`; keep the two package fixtures separate so a target left by one
+## semantics are validated without an artifact-producing kind. The same manifest is a located Config
+## diagnostic for `build` (§2.2), which points at `check`; keep the two package fixtures separate so a target left by one
 ## command cannot make the other assertion vacuous.
 tool17_source_check_test() {
   root="$(_fixture_tree package)/tool17_source_check"
@@ -5384,8 +5420,8 @@ tool17_source_check_test() {
   rm -rf "$p/target"
   ( cd "$p" && "$CC" build package.al ) >/dev/null 2>"$T/tool17_source_check.negative.err"
   rc=$?
-  if [ "$rc" = 42 ] && [ ! -e "$p/target" ] \
-    && grep -qF 'config: Target.kind = Kind.source is not implemented yet at line 10 in package.al' "$T/tool17_source_check.negative.err"; then
+  if [ "$rc" = 40 ] && [ ! -e "$p/target" ] \
+    && grep -qF 'config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check` at line 10 in package.al' "$T/tool17_source_check.negative.err"; then
     echo "ok   tool17_source_check: build keeps located Kind.source reject"
   else
     echo "FAIL tool17_source_check: build rc=$rc target=$(test -e "$p/target" && echo yes || echo no) diagnostic=$(cat "$T/tool17_source_check.negative.err" 2>/dev/null)"
@@ -5453,8 +5489,8 @@ tool17_target_kind_test() {
   fi
   ( cd "$p" && "$CC" build package.al ) >/dev/null 2>"$T/tool17_target_kind.source.build.err"
   rc=$?
-  if [ "$rc" = 42 ] && [ ! -e "$p/target" ] \
-    && grep -qF 'config: Target.kind = Kind.source is not implemented yet at line 10 in package.al' "$T/tool17_target_kind.source.build.err"; then
+  if [ "$rc" = 40 ] && [ ! -e "$p/target" ] \
+    && grep -qF 'config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check` at line 10 in package.al' "$T/tool17_target_kind.source.build.err"; then
     echo "ok   tool17_target_kind: source build keeps located reject"
   else
     echo "FAIL tool17_target_kind: source build rc=$rc diagnostic=$(cat "$T/tool17_target_kind.source.build.err" 2>/dev/null)"; fail=1
@@ -5792,10 +5828,10 @@ EOF
   else
     echo "FAIL native_test_runner(report): missing failing description, rc=$report_rc, output=$report"; fail=1
   fi
-  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure"*) false ;; *) true ;; esac; then
-    echo "ok   native_test_runner(fail-fast): default stops launching after first failure"
+  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure: ok"*) true ;; *) false ;; esac; then
+    echo "ok   native_test_runner(isolation): a failing test does not prevent a later one (#1145)"
   else
-    echo "FAIL native_test_runner(fail-fast): default reported a later test, rc=$report_rc, output=$report"; fail=1
+    echo "FAIL native_test_runner(isolation): the later test is not reported, rc=$report_rc, output=$report"; fail=1
   fi
   report_file="$T/native_test_runner.keep_going.out"
   _e2e_exec_capture_combined "$report_file" "$CC" test -k "$p"; report_rc=$?
@@ -6368,6 +6404,14 @@ check_ra_imm64_widen() {
 ## The named functions of a fixture must be ones the shared-IR x86 selector TOOK (`alatyr x86-ir`, a
 ## `# ir: selected` marker before the label). A `run` row alone cannot tell: when the builder declines a
 ## shape, the legacy emitter answers the same value and the row stays green (#1033, #1726).
+## The marker belongs to the NEXT function label, whosever it is. Clearing it only at the fixture's own
+## labels let a selected `std` instance lend its marker to a legacy fixture function emitted after it, and
+## the row stayed green (#2032). So every label but a local `.L` one spends it.
+_ir_selected_names() { # asm-file prefix -> the selected functions whose label starts with PREFIX, without it
+  awk -v p="$2" '/^# ir: selected from the shared IR$/ { s = 1; next }
+    /^[^[:space:]#.][^[:space:]]*:$/ || /^\.[^L][^[:space:]]*:$/ {
+      if (s && index($0, p) == 1) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$1" | tr '\n' ' '
+}
 check_ir_took() { # name, fn...
   local name="$1" src asm sel f
   shift
@@ -6375,7 +6419,7 @@ check_ir_took() { # name, fn...
   [ -f "$src" ] || { echo "MISS $name: no $src"; fail=1; return; }
   asm="$T/e2e_${name}_took.s"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-took): emit"; fail=1; return; }
-  sel="$(awk -v p="${name}__" '/^# ir: selected from the shared IR$/ { s = 1; next } index($0, p) == 1 && /:$/ { if (s) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" "${name}__")"
   for f in "$@"; do
     case " $sel" in *" $f "*) ;; *) echo "FAIL $name(ir-took): $f not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   done
@@ -6419,7 +6463,7 @@ check_ra_imm64_widen_ir() {
   out="$T/e2e_ra_imm64_widen_ir.out"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL ra_imm64_widen(x86-ir): emit"; fail=1; return; }
   local sel
-  sel="$(awk '/^# ir: selected from the shared IR$/ { s = 1; next } /^ra_imm64_widen__[a-z]+:$/ { if (s) print substr($0, 17, length($0) - 17); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" ra_imm64_widen__)"
   case " $sel" in *" bfit "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bfit not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   case " $sel" in *" bneg "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bneg not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   if grep -Eq '^[[:space:]]*(addq|subq|imulq|andq|orq|xorq|cmpq) \$(4294967296|4294967295|2147483648),' "$asm"; then
@@ -7091,6 +7135,92 @@ check_ir_store_global() {
   if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
 }
 
+## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
+## declare `P` twice, the excluded one first; `k` has a `P` of its own.
+## NON-VACUOUS: on `1f8b9616` the program answers 5 on x86_64.
+check_guarded_types_in_modules() {
+  local d="$T/guarded_types_in_modules" got bad=0
+  rm -rf "$d"; mkdir -p "$d/src" || { echo "FAIL guarded_types_in_modules: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "guarded-types",
+    ),
+  ],
+)
+AL
+  cat > "$d/src/m.al" <<'AL'
+pub P := struct { b : u64, a : u64 } when target.arch != Arch.x86_64
+pub P := struct { a : u64, b : u64 } when target.arch == Arch.x86_64
+Order := enum { A = 7, B = 8 } when target.arch != Arch.x86_64
+Order := enum { A = 1, B = 2 } when target.arch == Arch.x86_64
+
+ord := fn(x : Order) -> u64 { match x { Order::A => { 0 } Order::B => { 1 } } }
+pub last := fn() -> u64 { ord(Order.B) }
+read := fn(p : ptr(P)) -> u64 { deref(p).b * 10 + deref(p).a }
+pub wide := fn() -> u64 { size(P) }
+pub sum := fn() -> u64 {
+  mut p := P(a = 2, b = 4)
+  read(ptr(p))
+}
+AL
+  cat > "$d/src/k.al" <<'AL'
+pub P := struct { b : u8, a : u8 }
+
+pub narrow := fn() -> u64 { size(P) }
+pub both := fn() -> u64 {
+  p := P(a = 33, b = 9)
+  u64(p.a) + u64(p.b)
+}
+AL
+  cat > "$d/src/main.al" <<'AL'
+P := struct { b : u8, a : u8 } when target.arch != Arch.x86_64
+P := struct { a : u64, x : u64, b : u64 } when target.arch == Arch.x86_64
+
+main := fn() -> u64 {
+  if m::last() != 1 { return 1 }
+  if m::wide() != 16 { return 4 }
+  if m::sum() != 42 { return 5 }
+  if k::narrow() != 2 { return 2 }
+  if size(P) != 24 and size(P) != 2 { return 3 }
+  k::both()
+}
+AL
+  if ! "$CC" -o "$d/out" "$d/package.al" >/dev/null 2>"$d/err"; then
+    echo "FAIL guarded_types_in_modules: does not build on x86_64"; head -4 "$d/err" | sed 's/^/     /'; bad=1
+  else
+    _e2e_exec "$d/out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "guarded_types_in_modules" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: x86_64 got $got want 42"; bad=1; }
+  fi
+  _gtm_gas() { # verb, tool prefix, qemu
+    command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
+    "$CC" "$1" "$d/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
+      "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL guarded_types_in_modules: $1 emit/as/ld"; bad=1; return 0; }
+    _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: $1 got $got want 42"; bad=1; }
+  }
+  _gtm_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
+  _gtm_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
+  unset -f _gtm_gas
+  if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+    if "$CC" wat "$d/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
+      _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
+      [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: wat got $got want 42"; bad=1; }
+    else echo "FAIL guarded_types_in_modules: wat emit/wat2wasm"; bad=1; fi
+  fi
+  if [ "$bad" = 0 ]; then echo "ok   guarded_types_in_modules: the active declaration of each module"; else fail=1; fi
+}
+
 _e2e_arm() {
   local f body n=0
   while read -r _ _ f; do
@@ -7373,6 +7503,9 @@ run issue469_agg_ctor_compare 42
 # monomorphized on one `T` and the instance is registered from the left operand (parent: EQUAL, 51,
 # two unrelated types comparing `$0` against `$0`).
 build_reject_has reject_enum_ctor_ordering "ordering (< > <= >=) over a payload-carrying ENUM is not yet supported"
+## #1142 — a named argument of a variant constructor is refused at its name (the `=` was read as a `(`).
+build_reject_has reject_variant_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_variant_named_arg, at line 6"
+build_reject_has reject_package_fn_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_package_fn_named_arg, at line 8"
 build_reject_has reject_agg_ctor_type_mismatch "requires both operands to name the SAME struct/enum type"
 ## WHOLE-VALUE assignment to a mutable bare-STR global (`S = "…"`): the bare str-global READ path is
 ## itself broken (`.len` reads 0), so no correct observable result exists — the lower FAILS LOUD rather
@@ -7437,13 +7570,31 @@ check_located reject_enum_disc_pin_overflow 3
 build_reject repr_enum_bad
 ## §8: the same @repr representability rejection now carries a SOURCE LOCATION — sema mirrors
 ## `lower::validate_repr` faithfully (same `lower_layout` primitives: enum_repr_ty / repr_ty_is_integer /
-## repr_ty_capacity), so `check` (which never ran `validate_repr`) now REJECTS AND LOCATES a bad @repr at
+## repr_ty_max), so `check` (which never ran `validate_repr`) now REJECTS AND LOCATES a bad @repr at
 ## the enum decl, not a bare undefined/unlocated abort. `@repr(str)` (non-integer) → line 4 of repr_enum_bad.
 check_located repr_enum_bad 4
 ## §8: the NARROW-tag arm of the same representability check — an @repr(i8) enum with 129 variants
-## exceeds i8's 128-value capacity (repr_ty_capacity), so the tag can't encode every discriminant. Located
+## exceeds i8's 127 maximum (repr_ty_max), so the tag can't encode every discriminant. Located
 ## at the enum decl (line 7). Faithful sema mirror of validate_repr's variant-count > capacity branch.
 check_located repr_narrow_reject_located 7
+## Types §6.2, §8: a pinned discriminant is judged by its VALUE, not by the variant count, and a variant
+## numbered past 2^64-1 has no tag type at all. A valid pin may use all 64 bits, on every backend.
+run enum_disc_pin_high 42
+run_a64 enum_disc_pin_high 42
+run_rv64 enum_disc_pin_high 42
+run_wat enum_disc_pin_high 42
+check_located reject_repr_pin_too_wide 4
+run enum_repr_guard_false 42
+## #2280 / Comptime §9.2: of two declarations of one type under complementary guards the excluded one is absent,
+## first or last: its tags, layout and `@repr` are taken nowhere.
+run issue2280_guarded_types 42
+run_a64 issue2280_guarded_types 42
+run_rv64 issue2280_guarded_types 42
+run_wat issue2280_guarded_types 42
+check_located reject_issue2280_repr_excluded_first 4
+check_located reject_issue2280_repr_excluded_last 2
+check_guarded_types_in_modules
+check_located reject_enum_disc_run_past_64 4
 ## §8 a layout attribute misplaced AFTER the `:` (`v : @offset(0) u32`) is a fail-loud parse error — the
 ## canonical surface is the PREFIX `@offset(0) v : u32`. Formerly silently dropped (a wrong-layout
 ## miscompile); now the build must be rejected (the forbidden alternative is a silent miscompile).
@@ -8129,6 +8280,20 @@ check_build_located reject_issue1663_ptr_mut_in_array_elem 8 "check: immutable b
 check_build_located reject_issue1663_ptr_mut_immutable_global 8 "check: immutable binding"
 check_build_located reject_dyn_over_ptr_mut_immutable 10 "check: immutable binding"
 run_x86 accept_issue1663_ptr_mut_mutable 70
+## #1700 (Functions §2.3): an `out` / `in out` argument is a place of the matching type; widening yields a
+## value. The parent accepted all five; the narrower local and element trapped, the field place crashed.
+check_build_located reject_issue1700_in_out_narrower_place 9 "type mismatch"
+check_build_located reject_issue1700_out_narrower_place 8 "type mismatch"
+check_build_located reject_issue1700_in_out_signedness 7 "type mismatch"
+check_build_located reject_issue1700_in_out_field_place 8 "type mismatch"
+check_build_located reject_issue1700_in_out_element_place 7 "type mismatch"
+run issue1700_matching_place_and_widening 42
+run_a64 issue1700_matching_place_and_widening 42
+run_rv64 issue1700_matching_place_and_widening 42
+run_wat issue1700_matching_place_and_widening 42
+run issue1700_global_place_after_block 42
+run_a64 issue1700_global_place_after_block 42
+run_rv64 issue1700_global_place_after_block 42
 ## Issue #429 (Types §7 / Stdlib appendix §3.6 / Memory §3.3) — `str` IS the slice `[u8]`, so an
 ## element store into a `str` place is refused whatever the BINDING says: the AND rule reads a
 ## dereference step's permission off the POINTEE, and the writable slice spelling is `[mut T]`.
@@ -10502,6 +10667,23 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+run ir_byte_ptr_field 42
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
+run ir_deref_expr_place 42
+check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
+## #2239: `ptr(p)` of an aggregate parameter; aarch64 and riscv64 answered 1 and wasm trapped before.
+run ir_param_addr 42
+run_a64 ir_param_addr 42
+run_rv64 ir_param_addr 42
+run_wat ir_param_addr 42
+check_ir_took ir_param_addr len_of grow push rd both main
+## #2240: the built-in `str_eq(a, b)`, and `panic(msg)` of a runtime `str` (Stdlib appendix §1.1, §3.6).
+run ir_str_eq_call 42
+check_ir_took ir_str_eq_call at kw either pick cnt main
+run ir_panic_str 1
+check_ir_took ir_panic_str at main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
@@ -14990,6 +15172,8 @@ run issue2088_store_global_order 32
 run_a64 issue2088_store_global_order 32
 run_rv64 issue2088_store_global_order 32
 run_wat issue2088_store_global_order 32
+## #2287: `panic` on the two cross targets, its message included.
+issue2287_panic_message_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
@@ -15154,6 +15338,16 @@ _e2e_selftest() {
   _st fail does_not_build      run gate_no_compile 42
   # 4. a fixture that is ABSENT is a failure (MISS), not a silent pass.
   _st fail absent_fixture      run gate_no_such_fixture 42
+  # 4a. #2032: `check_ir_took` credits the marker to the next label only. Planted, through a compiler that
+  #     prints fixed text: a legacy fixture function right after a selected library one must fail the row;
+  #     the same text with the fixture's own marker, a local label in between, must pass.
+  printf '#!/bin/sh\ncat "%s/${0##*/}.s"\n' "$d" > "$d/took_lent"; cp "$d/took_lent" "$d/took_own"; chmod +x "$d/took_lent" "$d/took_own"
+  printf '# ir: selected from the shared IR\nbase__lib__h:\n  ret\ngate_ok__f:\n  ret\n' > "$d/took_lent.s"
+  printf 'base__lib__h:\n  ret\n# ir: selected from the shared IR\n.L7:\ngate_ok__f:\n  ret\n' > "$d/took_own.s"
+  _took() { local CC="$1"; check_ir_took gate_ok f; }
+  _st fail ir_took_lent_marker _took "$d/took_lent"
+  grep -q 'f not selected from the IR' "$d/last.out" || { echo "FAIL e2e_selftest(ir_took_lent_marker): failed for another reason"; bad=1; }
+  _st ok   ir_took_own_marker  _took "$d/took_own"
   # 5. a hanging child is a located FAIL row, and the self-test itself returns.
   _st fail runtime_timeout     _e2e_runtime_timeout_probe
   if grep -qF 'FAIL e2e_timeout_probe: runtime timeout after 0.1s' "$d/last.out"; then

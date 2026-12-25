@@ -9,6 +9,5 @@ app := Package(
     container = Container.elf,
     kind = Kind.source,
     entry = "missing_entry",
-    output = "source-build",
   )],
 )
