@@ -4931,6 +4931,7 @@ amb_scan_names := fn(src : str, in out u : AmbUse) {
   tcap := src.len + 16
   mut ar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(ar, tcap * AMB_TOKEN_BYTES)
+  region := rt::bump(ar, 0)
   cells := rt::strbuf(ar, tcap * 8)
   mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
@@ -5046,7 +5047,7 @@ amb_scan_names := fn(src : str, in out u : AmbUse) {
   u.bound = bound
   u.methods = methods
   u.fields = fields
-  unmapped := rt::sys_munmap(11, usize(ar.base), ar.cap)
+  unmapped := rt::sys_munmap(11, region, ar.cap)
 }
 
 ## The bit of the module a source file is (`src/Option.al` is the module `Option`), whose members are then
@@ -5069,6 +5070,7 @@ amb_declared := fn(src : str, in out names : rt::StrBuf) {
   tcap := src.len + 16
   mut ar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(ar, tcap * AMB_TOKEN_BYTES)
+  region := rt::bump(ar, 0)
   cells := rt::strbuf(ar, tcap * 8)
   mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
@@ -5084,7 +5086,7 @@ amb_declared := fn(src : str, in out names : rt::StrBuf) {
     }
     i += 1
   }
-  unmapped := rt::sys_munmap(11, usize(ar.base), ar.cap)
+  unmapped := rt::sys_munmap(11, region, ar.cap)
 }
 ## Does `src` bind a name of the line set `names`: a declaration, local, parameter, listed projection, or a
 ## name of a `for`, an `is` or a match arm's pattern? A struct's field may hold a function, and `r.sort(n)`
@@ -5094,6 +5096,7 @@ amb_binds_any := fn(src : str, in out names : rt::StrBuf, fields : bool) -> bool
   tcap := src.len + 16
   mut ar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(ar, tcap * AMB_TOKEN_BYTES)
+  region := rt::bump(ar, 0)
   cells := rt::strbuf(ar, tcap * 8)
   mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
@@ -5130,7 +5133,7 @@ amb_binds_any := fn(src : str, in out names : rt::StrBuf, fields : bool) -> bool
     if t == ")" and next == ":=" and amb_any_in(toks, open + 1, i, src, names) { found = true }
     i += 1
   }
-  unmapped := rt::sys_munmap(11, usize(ar.base), ar.cap)
+  unmapped := rt::sys_munmap(11, region, ar.cap)
   found
 }
 ## Is `t`, the first token of a field's type, a scalar, a pointer or an array: no function to call?
