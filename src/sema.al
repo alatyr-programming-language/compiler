@@ -86,15 +86,48 @@ pub CheckErr := usize
 ## preserved byte-for-byte. `src/` and `lib/` contain no `@alloc` and no `defer`, so no synthesized span
 ## exists while the compiler compiles itself and this is fixpoint-neutral.
 ## #2156 — an erased alias call names the function by the alias declaration's own text, so a refusal of that call
-## is located at the call the user wrote (`sema_erase_fn_alias` records the last pair).
+## is located at the call the user wrote (`sema_erase_fn_alias` records the pairs, `sema_erased_enter` picks
+## the one of the call being checked).
 diag_span := fn(s : usize) -> usize {
   if ast::span_is_synthetic(s) { return 0 }
   if s != 0 and s == SEMA_ERASED_NAME { return SEMA_ERASED_CALL }
   s
 }
-## The offset of the function name the last erased alias call was given, and that call's own offset.
+## The offset of the function name the erased alias call being checked was given, and that call's own offset.
 mut SEMA_ERASED_NAME : usize = 0
 mut SEMA_ERASED_CALL : usize = 0
+## Every erased call: its node, the offset of the name it was given, and the offset the user wrote.
+mut SEMA_ERASED_BASE : rt::WTab = rt::WTab(0)
+mut SEMA_ERASED_CAP : rt::Words = rt::Words(0)
+mut SEMA_ERASED_N : usize = 0
+sema_erased_mark := fn(e : ptr(Expr), name_s : usize, call_s : usize) {
+  mut sb := SEMA_ERASED_BASE
+  mut sc := SEMA_ERASED_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SEMA_ERASED_N, 3), rt::wtab_words(SEMA_ERASED_N + 1, 3))
+  SEMA_ERASED_BASE = sb
+  SEMA_ERASED_CAP = sc
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 3, 0), unchecked bitcast(usize, e))  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 3, 1), name_s)
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 3, 2), call_s)
+  SEMA_ERASED_N += 1
+}
+## Is `e` a call an alias was erased from? Then a refusal at its name is located at the call as written, until
+## another erased call is entered.
+sema_erased_enter := fn(e : ptr(Expr)) -> bool {
+  if SEMA_ERASED_N == 0 { return false }
+  cs := expr_call_callee_span(e)
+  if cs.n == 0 { return false }
+  mut i := SEMA_ERASED_N
+  while i > 0 {
+    i -= 1
+    if rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 3, 0)) == unchecked bitcast(usize, e) and rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 3, 1)) == cs.s {  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
+      SEMA_ERASED_NAME = cs.s
+      SEMA_ERASED_CALL = rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 3, 2))
+      return true
+    }
+  }
+  false
+}
 unbound_err := fn(s : usize, n : usize) -> CheckErr { 1 + diag_span(s) * 4 }
 mismatch_err := fn(s : usize, n : usize) -> CheckErr { 2 + diag_span(s) * 4 }
 ## A LOCATED error of no specific kind (kind 0 → the driver renders "invalid at line N"): used for a
@@ -10904,7 +10937,22 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     }
     sema_erase_fn_alias(e, decls, src, locals, nloc, a)
   }
+  sema_erased_enter(e)
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
+  if SEMA_ERASED_N != 0 {
+    ## an argument that is an alias call left its own pair
+    sema_erased_enter(e)
+    ## The fences on a field's owner ran before the check, when the owner was still a call of the alias.
+    ow : Option(ptr(Expr)) = sema_field_owner(e)
+    match ow {
+      Some(o) => {
+        if sema_erased_enter(o) and expr_statement_has_unbound(e, decls, upto, src, a, locals, nloc) {
+          return Result(Ty, CheckErr).Err(unbound_code(e, decls, upto, src, a, locals, nloc))
+        }
+      }
+      None => {}
+    }
+  }
   if ir::sty_on() {
     match r {
       Result::Ok(t) => {
@@ -10926,6 +10974,65 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
   }
   r
 }
+## The value a field or a position is read from.
+sema_field_owner := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(e) {
+    Expr::Field(base, fs, fl) => { Option(ptr(Expr)).Some(base) }
+    Expr::Index(base, idx) => { Option(ptr(Expr)).Some(base) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { Option(ptr(Expr)).None }
+  }
+}
+## Does the bare name `[s, s+n)`, written in the module `wm`, name something other than a function there
+## (Declarations §5, Modules §3)? The nearest declaration or import of the name on the chain of `wm` decides,
+## so a function of that name in an unrelated module does not answer for a type of this one (#2156).
+sema_names_non_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, wm : SpanMod) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  mut nn := sni_first(decls, src, s, n)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
+  mut best : i64 = 0 - 1
+  mut other := false
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    mut binds := d.name_len != 0 and streq(src, d.name_start, d.name_len, s, n) and not guard_is_false(d, src)
+    mut fn_here := d.is_fn or d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL
+    mut via := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
+    if d.kind == lower_layout::DECL_KIND_VALUE and not d.is_fn and d.arity == 0 and d.ret_tl != 0 {
+      if d.name_len == 0 {
+        via = sema_projection_head_for(src, d.ret_ts, d.ret_tl, s, n)
+        binds = via.qual
+      } else if binds { via = sema_gref_split(src, d.ret_ts, d.ret_tl) }
+    }
+    if binds {
+      rk := lower_layout::type_mod_rank_from(src, d.mod_start, d.mod_len, wm.s, wm.n)
+      if rk >= 0 and rk >= best {
+        if via.qual {
+          mut hl := via.ml
+          mut ts := via.ns
+          mut tl := via.nl
+          ## a listed projection's right-hand side is the module path, and the name is the one it lists
+          if d.name_len == 0 {
+            if via.nl != 0 { hl = via.ns + via.nl - via.ms }
+            ts = s
+            tl = n
+          }
+          f : Option(u64) = sema_rec_qual(decls, src, via.ms, hl, ts, tl, wm, true)
+          match f { Some(x) => { fn_here = true }; None => {} }
+        }
+        if rk > best { other = false }
+        best = rk
+        if not fn_here { other = true }
+      }
+    }
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
+  }
+  other
+}
 ## The right-hand side of a renaming function alias of the module that writes `[s, s+n)` (`z := loc`,
 ## `mk2 := m::mk`; Modules §4.1), 0/0 when the name is none. An alias that keeps the function's name
 ## (`mk := m::mk`) is left to the resolvers, which find the function by that name, and an alias of a generic
@@ -10946,6 +11053,7 @@ sema_fn_alias_path := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
       if p.n == 0 and unchecked bitcast(usize, d.value) != 0 { p = expr_var_span(d.value) }
       g := sema_gref_split(src, p.s, p.n)
       if p.n == 0 or streq(src, g.ns, g.nl, s, n) { return none }
+      if not g.qual and sema_names_non_fn(decls, src, p.s, p.n, wm) { return none }
       di : Option(u64) = sema_rec_decl(decls, src, p.s, p.n, true)
       match di { Some(x) => { if deref(decl_get(decls, usize(x))).is_generic { return none } }; None => { return none } }
       return p
@@ -10982,8 +11090,7 @@ sema_erase_fn_alias := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), lo
         Some(l) => { sema_alias_call_reject(src, cs, "selfhost: this call goes through an alias of a function whose own name a local hides here: not supported yet (compiler limitation, #2156) - rename the local") }
         None => {}
       }
-      SEMA_ERASED_NAME = p.s
-      SEMA_ERASED_CALL = cs
+      sema_erased_mark(e, p.s, cs)
       deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Call(p.s, p.n, na, ah)  ## unchecked-ok: the call is rewritten in place; the walk hands every node over as a read-only `ptr(Expr)`
     }
     Expr::StructLit(ss, sl, nf, fh) => {
@@ -12673,7 +12780,7 @@ sema_rec_fn_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
       ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
       if local_is_mut(src, d.name_start) or unchecked bitcast(usize, d.value) == 0 { return Option(u64).None }
       rv := expr_var_span(d.value)
-      if rv.n == 0 { return Option(u64).None }
+      if rv.n == 0 or sema_names_non_fn(decls, src, rv.s, rv.n, wm) { return Option(u64).None }
       return sema_rec_pick(decls, src, rv.s, rv.n, 0, 0, false, wm, true)
     }
     i = sni_next(decls, i)

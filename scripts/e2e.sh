@@ -9559,6 +9559,10 @@ build_reject_has issue2156_alias_named_arg_neg "named arguments in a call throug
 build_reject_has issue2156_alias_result_type_neg "type mismatch at line 7"
 build_reject_has issue2156_alias_arity_neg "needs an argument (Functions §2.3, §5.1) at line 7"
 build_reject_has issue2156_alias_in_out_neg "immutable binding at line 7"
+build_reject_has issue2156_alias_missing_field_neg "unbound name at line 10"
+build_reject_has issue2156_alias_nested_line_neg "at line 9"
+root_package_test issue2156_alias_cross_module_default "T _start" "T main__main" "T m__f" "T m__nine"
+root_package_test issue2156_alias_of_type_not_fn "T _start" "T main__main"
 ## #1739: an import alias beside a qualified call to the same module; the twins answer it through
 ## the corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue1739_alias_call_beside_qualified "T _start" "T main__main" "T m__mk" "T m__two"

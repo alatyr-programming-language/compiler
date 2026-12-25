@@ -33599,6 +33599,24 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
+## Does another function of `cd`'s name in its module take exactly `nargs` arguments? Then the call names that
+## one, and `cd`'s defaults are not its own (Functions §5.1, §1.4).
+fill_overload_takes := fn(decls : ptr(rt::Vec), src : ptr(u8), cd : Decl, nargs : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, cd.name_start, cd.name_len)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    k := dni_at(cnt, j)
+    j += 1
+    if not dnh_skip(cnt, k, th) {
+      d := deref(lower_ctx::decl_get(decls, k))
+      if d.is_fn and not d.is_generic and d.arity == nargs and lower_ctx::streq(src, d.name_start, d.name_len, cd.name_start, cd.name_len)
+         and mod_seg_eq(src, d.mod_start, d.mod_len, cd.mod_start, cd.mod_len) { return true }
+    }
+  }
+  false
+}
 ## §5.1 PARAMETER-DEFAULT filling (FN-5). A call that omits a callee's trailing DEFAULTED params is
 ## completed HERE, before any emission, by appending the default expressions as extra arguments — so
 ## every downstream pass (the `.rodata` str scan, the temp-pool reservations, arg counting, emit) sees
@@ -33614,12 +33632,13 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
 fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
   match deref(e) {
     Expr::Call(cs, cl, nargs, ahead) => {
-      idx := callee_decl_idx(decls, src, cs, cl, ms, ml)
+      ## the function the emitters call: a qualified callee (`m::f(6)`) is resolved by its head (#2156)
+      idx := resolve_callee_idx(decls, src, cs, cl, ms, ml)
       if idx >= 0 {
         cd := deref(lower_ctx::decl_get(decls, usize(idx)))
         vf := decl_is_variadic(cd, src, deref(mar))
         fill_stop := if vf { cd.arity - 1 } else { cd.arity }
-        if cd.is_fn and fill_stop > nargs {
+        if cd.is_fn and fill_stop > nargs and not fill_overload_takes(decls, src, cd, nargs) {
           ## the tail of the existing arg list (0 when the call had no args) — new defaults link after it.
           mut newhead : Option(ptr(mut Arg)) = ahead
           mut tail : Option(ptr(mut Arg)) = ahead
