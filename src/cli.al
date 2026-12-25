@@ -4921,10 +4921,16 @@ amb_how := fn(bit : u64, src : str, at : usize, prev : str, next : str, after : 
   AmbHow.AmbStrong
 }
 
+## Address space one source byte needs in a word scan, at most one token each: the token's 24-byte record
+## (`lexrt::lex_rt`) and its cell in the token list. Every scan maps its own region and gives it back, so a
+## program's size is no limit here either (#814).
+AMB_TOKEN_BYTES : usize = 32
+
 ## Add what one source file uses, binds, calls as a method and declares as a field to `u`.
-amb_scan_names := fn(src : str, in out ar : rt::Arena, in out u : AmbUse) {
-  start := ar.off
+amb_scan_names := fn(src : str, in out u : AmbUse) {
   tcap := src.len + 16
+  mut ar := rt::Arena(base = 0, off = 0, cap = 0)
+  rt::arena_init(ar, tcap * AMB_TOKEN_BYTES)
   cells := rt::strbuf(ar, tcap * 8)
   mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
@@ -5040,7 +5046,7 @@ amb_scan_names := fn(src : str, in out ar : rt::Arena, in out u : AmbUse) {
   u.bound = bound
   u.methods = methods
   u.fields = fields
-  ar.off = start
+  unmapped := rt::sys_munmap(11, usize(ar.base), ar.cap)
 }
 
 ## The bit of the module a source file is (`src/Option.al` is the module `Option`), whose members are then
@@ -5059,9 +5065,10 @@ amb_module_bit := fn(path : str) -> u64 {
 }
 
 ## Add the name of every module-level declaration of `src` to the line set `names`.
-amb_declared := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf) {
-  start := ar.off
+amb_declared := fn(src : str, in out names : rt::StrBuf) {
   tcap := src.len + 16
+  mut ar := rt::Arena(base = 0, off = 0, cap = 0)
+  rt::arena_init(ar, tcap * AMB_TOKEN_BYTES)
   cells := rt::strbuf(ar, tcap * 8)
   mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
@@ -5077,15 +5084,16 @@ amb_declared := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf) 
     }
     i += 1
   }
-  ar.off = start
+  unmapped := rt::sys_munmap(11, usize(ar.base), ar.cap)
 }
 ## Does `src` bind a name of the line set `names`: a declaration, local, parameter, listed projection, or a
 ## name of a `for`, an `is` or a match arm's pattern? A struct's field may hold a function, and `r.sort(n)`
 ## then calls it; one of a plain type cannot, and counts only with `fields`. Every name between the start of
 ## an arm and its `=>` counts, also one that binds nothing.
-amb_binds_any := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf, fields : bool) -> bool {
-  start := ar.off
+amb_binds_any := fn(src : str, in out names : rt::StrBuf, fields : bool) -> bool {
   tcap := src.len + 16
+  mut ar := rt::Arena(base = 0, off = 0, cap = 0)
+  rt::arena_init(ar, tcap * AMB_TOKEN_BYTES)
   cells := rt::strbuf(ar, tcap * 8)
   mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
@@ -5122,7 +5130,7 @@ amb_binds_any := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf,
     if t == ")" and next == ":=" and amb_any_in(toks, open + 1, i, src, names) { found = true }
     i += 1
   }
-  ar.off = start
+  unmapped := rt::sys_munmap(11, usize(ar.base), ar.cap)
   found
 }
 ## Is `t`, the first token of a field's type, a scalar, a pointer or an array: no function to call?
@@ -5185,30 +5193,26 @@ path_exists := fn(in out a : rt::Arena, path : str) -> bool {
 }
 
 ## Does a source file of the program bind a name that one of the base modules `mods`, a line each, declares at
-## its top level? `fields` counts a struct's field as well (`amb_binds_any`).
-amb_prelude_name_bound := fn(in out a : rt::Arena, user_paths : str, libdir : str, mods : str, fields : bool) -> bool {
+## its top level? The program's texts are the first `user_end` words of the scan queue `sq`. `fields` counts a
+## struct's field as well (`amb_binds_any`).
+amb_prelude_name_bound := fn(in out a : rt::Arena, sq : rt::Vec, user_end : usize, libdir : str, mods : str, fields : bool) -> bool {
   mut names := rt::strbuf(a, 65536)
   mut s : usize = 0
   mut i : usize = 0
   while i < mods.len {
     if bytes(mods)[i] == 10 {
       path := cat2(a, cat2(a, libdir, "/base/"), cat2(a, str_at(mods.ptr + s, i - s), ".al"))
-      if path_exists(a, path) { amb_declared(read_proc(a, cstr(a, path), 524288), a, names) }
+      if path_exists(a, path) { amb_declared(read_proc(a, cstr(a, path), 524288), names) }
       s = i + 1
     }
     i += 1
   }
   mut found := false
-  s = 0
-  i = 0
-  while i < user_paths.len and not found {
-    if bytes(user_paths)[i] == 10 {
-      if i > s { found = amb_binds_any(read_proc(a, cstr(a, str_at(user_paths.ptr + s, i - s)), 524288), a, names, fields) }
-      s = i + 1
-    }
-    i += 1
+  mut q : usize = 0
+  while q < user_end and not found {
+    found = amb_binds_any(str_at(rt::vec_get(sq, q), rt::vec_get(sq, q + 1)), names, fields)
+    q += 2
   }
-  if not found and i > s { found = amb_binds_any(read_proc(a, cstr(a, str_at(user_paths.ptr + s, i - s)), 524288), a, names, fields) }
   found
 }
 
@@ -5257,7 +5261,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
       upath := str_at(ub + up, ue - up)
       fsrc := read_proc(a, cstr(a, upath), 524288)
       names.bound = names.bound | amb_module_bit(upath)
-      amb_scan_names(fsrc, a, names)
+      amb_scan_names(fsrc, names)
       pp := rt::vec_push(sq, unchecked bitcast(usize, fsrc.ptr))
       pl := rt::vec_push(sq, fsrc.len)
     }
@@ -5276,7 +5280,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   ## Every other `char(n)` ran without the module, so a program that binds a name it declares keeps what it
   ## had, and so does one with its own `Option`, which the module's `hex_value` names.
   mut needs_char := false
-  if (uses & AMB_CHAR) != 0 and (names.bound & AMB_OPTION) == 0 { needs_char = not amb_prelude_name_bound(a, user_paths, libdir, "char\n", true) }
+  if (uses & AMB_CHAR) != 0 and (names.bound & AMB_OPTION) == 0 { needs_char = not amb_prelude_name_bound(a, sq, user_q_end, libdir, "char\n", true) }
   ## `print` in `package.al` needs `std/fmt.al`, as it does in any other module (the scan below).
   if is_pkg and (uses & (AMB_PRINT * 3)) != 0 { amb_enqueue(a, sq, seen, result, cat2(a, libdir, "/std/fmt.al")) }
   ## `@alloc(…)` in USER source (Memory §2.4) needs the base allocator surface even with no
@@ -5579,7 +5583,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
     if (uses & (AMB_U128 | AMB_UINT)) != 0 { needs_u128 = true }
     ## Types that only stand in type positions: not if the program binds a name the prelude declares.
     if not needs_alloc and not needs_u128 and amb_without(names.weak, names.bound) != 0 {
-      needs_alloc = not amb_prelude_name_bound(a, user_paths, libdir, "assert\nresult\noption\nalloc\nslice\ncmp\nnum\nderive\nu128\n", false)
+      needs_alloc = not amb_prelude_name_bound(a, sq, user_q_end, libdir, "assert\nresult\noption\nalloc\nslice\ncmp\nnum\nderive\nu128\n", false)
     }
   }
   ## TYP-10: fold the `uint(` trigger into `needs_u128` (same module), vetoed by a local `uint` decl.
