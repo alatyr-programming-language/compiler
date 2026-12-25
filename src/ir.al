@@ -26,6 +26,8 @@
 (Arg, Arm, Decl, Expr, Param, Stmt) := ast
 ## The slice-1 builder, a child module (`src/ir/build.al`), imported by bare name.
 (build_one, BuildOut, BuildWhy, NyWhy, nywhy_is_gap, nywhy_name, ast_op_cc) := build
+## The bits of a floating-point literal (`src/ir/fdec.al`), for `.rodata`, and its cases for the self-test.
+(fd_bits, fd_self_test) := fdec
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -3668,8 +3670,12 @@ pub self_test := fn(in out ca : rt::Arena) -> usize {
   mut ngold : usize = 0
   gfails := golden_run(sb, a, ngold)
   fails = fails + gfails
+  ## The bits of floating-point literals, against exact values (`ir::fdec`).
+  mut nlit : usize = 0
+  lfails := fd_self_test(sb, a, nlit)
+  fails = fails + lfails
   put(sb, "ir self-test: ")
-  put_u(sb, st_plants() + 3 + ngold - fails)
+  put_u(sb, st_plants() + 3 + ngold + nlit - fails)
   put(sb, " passed, ")
   put_u(sb, fails)
   put(sb, " failed\n")
