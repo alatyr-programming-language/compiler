@@ -5,7 +5,7 @@
 ##
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
-## and this file is a DESCENDANT of `lower`. Everything it does not import — `streq`, `decl_at`,
+## and this file is a DESCENDANT of `lower`. Everything it does not import — `streq`,
 ## `decl_get`, `ret_call_target`, `generic_decl_of`, the `LocalTypeSpan` TYPE — binds `lower.al`'s OWN
 ## declaration through the ancestor chain (Modules §3 for values, TYPE-ANCESTOR for types).
 ##
@@ -28,7 +28,7 @@ stmt_next := ast::stmt_next
 local_type_span := ast::local_type_span
 (Arg, Decl, Expr, Param, Stmt) := ast
 param_any := ast::param_any
-(CSpan, arg_expr_at, var_name_span) := lower_ctx
+(CSpan, arg_expr_at, decl_at, var_name_span) := lower_ctx
 (base_type_name, enum_decl_of, enum_inst_words, struct_decl_of, struct_words, typearg_at) := lower_layout
 
 
@@ -561,7 +561,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if ntpc >= 3 { ta3 = type_arg_full_at(args_head, tparam_idx3(decls, gi, src, a), decls, src, a) ; if is_fn_name(decls, src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) } }
         ## IMPLICIT type-arg (`hash(key)` — T omitted): the call passes only value args. Infer T from
         ## the value arg's declared type in the enclosing params; the worklist substitutes K→concrete.
-        gdc := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
+        gdc : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
         if ntpc == 1 and gdc.arity != 0 and nargs == gdc.arity - ntpc {
           it := infer_implicit_pre(gi, args_head, penv, decls, src, a)
           if it.n != 0 { ta = it }

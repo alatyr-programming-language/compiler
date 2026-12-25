@@ -4,7 +4,7 @@
 ## result. The reverse direction proves a signed destination re-extends its low bit pattern.
 ## A narrow bitcast as the CONDITION ITSELF, inside a TAIL-VALUE fn. `is_scalar_leaf_shape` refuses a
 ## `return`-terminated body, so `main` alone can never make the compact IR walk a condition: measured
-## with a temporary `panic` in `src/lower/ir.al`'s `ir_check_cond` arm, no fixture reached it and this
+## with a temporary `panic` in `src/lower/leaf_ir.al`'s `ir_check_cond` arm, no fixture reached it and this
 ## shape does. The arm refuses narrow bitcasts so the text emitter owns the destination normalization;
 ## `ir_lower_cond`'s matching arm stays a defence-in-depth trap behind that refusal.
 narrow_cond := fn(b : bool) -> u64 {
@@ -57,7 +57,7 @@ main := fn() -> u64 {
 
   ## A narrow bitcast in CONDITION position rather than an initializer. Every assertion above sits on
   ## the right-hand side of a local binding, so the compact-IR CONDITION arms (`ir_check_cond` /
-  ## `ir_lower_cond` in `src/lower/ir.al`) were never reached by any fixture: their refusal of this
+  ## `ir_lower_cond` in `src/lower/leaf_ir.al`) were never reached by any fixture: their refusal of this
   ## shape was untested, and an IR path that silently erased the target here would have gone unseen.
   ## The first two lines put the cast inside the condition EXPRESSION; `narrow_cond` below makes the
   ## cast BE the condition inside a TAIL-VALUE fn, which is the only shape those arms actually see.

@@ -1662,13 +1662,29 @@ finit_next := fn(q : ptr(mut FInit)) -> Option(ptr(mut FInit)) { deref(finit_p(q
 ## construction; it cannot reference sibling instance fields), so a plain `p_or` parse resolves it.
 relex_default := fn(in out pc : PC, ds : usize, dl : usize) -> ptr(Expr) {
   tcap := dl + 16
-  mut dtoks := rt::Vec(data = rt::bump(deref(pc.arena), tcap * 8), len = 0, cap = tcap)
+  mut dtoks := rt::vec_cap(deref(pc.arena), tcap)
   zt := lexrt::lex_rt(str_at(pc.src + ds, dl), ds, dtoks, deref(pc.arena))
   mut dpc := PC(toks = ptr(dtoks), src = pc.src, idx = 0, arena = pc.arena, nstr = pc.nstr, mod_s = pc.mod_s, mod_l = pc.mod_l, enums = pc.enums)
   e := p_or(dpc)
   pc.nstr = dpc.nstr
   e
 }
+
+## Where the head of the package manifest's own `Package(…)` value stands in the shared source buffer, or
+## nothing when the compile has no manifest. The driver, which finds that binding and takes it out of the
+## program, publishes it before each parse. `Package` is a name an ordinary program may use for its own
+## function, so the spelling alone does not say that a value is the manifest's (Manifest appendix §3).
+pub ManifestValue := struct { known : bool, at : usize }
+mut P_MANIFEST_VALUE : ManifestValue = ManifestValue(known = false, at = 0)
+pub set_manifest_value := fn(known : bool, at : usize) {
+  P_MANIFEST_VALUE.known = known
+  P_MANIFEST_VALUE.at = at
+}
+
+## `P_IN_PACKAGE` holds while the fields of that one value are read: the only place a `Machine` constructor
+## names its components (`p_field`). The value never reaches code generation, so a recorded name cannot
+## be dropped from a program.
+mut P_IN_PACKAGE : bool = false
 
 ## A struct literal's `field = expr` list, the cursor just past its `(`, built into the `StructLit` with
 ## the head span `[hs, hs+hn)`: the values are REORDERED into the declaration order of the struct
@@ -1681,6 +1697,8 @@ relex_default := fn(in out pc : PC, ds : usize, dl : usize) -> ptr(Expr) {
 p_struct_lit := fn(in out pc : PC, hs : usize, hn : usize, rec : i64) -> ptr(mut Expr) {
   mut fihead : Option(ptr(mut FInit)) = Option.None
   mut fitail : Option(ptr(mut FInit)) = Option.None
+  outer_package := P_IN_PACKAGE
+  if P_MANIFEST_VALUE.known and P_MANIFEST_VALUE.at == hs { P_IN_PACKAGE = true }
   while cur(pc).kind != 11 and cur(pc).kind != 0 {
     fnm := cur(pc)                ## the field NAME token (span used to resolve its decl index)
     pc.idx = pc.idx + 1           ## field name
@@ -1691,6 +1709,7 @@ p_struct_lit := fn(in out pc : PC, hs : usize, hn : usize, rec : i64) -> ptr(mut
     fitail = Option.Some(finew)
     if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between fields
   }
+  P_IN_PACKAGE = outer_package
   pc.idx = pc.idx + 1             ## ')'
   ## Build the value `Arg` list in DECLARATION order. `fhead`/`ftail` are the emitted list; the
   ## inline link store mirrors the historical struct-ctor idiom exactly.
@@ -2870,8 +2889,22 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
         mut phead : Option(ptr(mut Arg)) = Option.None
         mut ptail : Option(ptr(mut Arg)) = Option.None
         while cur(pc).kind != 11 and cur(pc).kind != 0 {
+          ## `name = value`. The manifest's `Machine` is the one variant constructor that names its
+          ## components (Types §9.3); `cli.al` reads them from the manifest's text, so here the name is only
+          ## recorded for `fmt`. No other variant can declare a named component yet and a method call takes
+          ## no named argument, so there a name is refused: `=` used to be read as the `(` of a parenthesized
+          ## value, which took the constructor's own `)` with it (#1142).
+          mut aname := NSpan(s = 0, n = 0)
+          if cur(pc).kind == 1 and tok_at(pc, pc.idx + 1).kind == 21 {   ## kind-literal-ok: ident, '='
+            if not P_IN_PACKAGE or not str_eq(str_at(pc.src + en.s, en.n), "Machine") {
+              zna := reject_at(pc, "selfhost: a variant constructor or method call takes its arguments by position; `name = value` is not supported here", cur(pc).start)
+            }
+            aname = NSpan(s = cur(pc).start, n = cur(pc).len)
+            pc.idx = pc.idx + 2
+          }
           pe := p_or(pc)
           pnew := gnode(pc.arena, Arg(e = pe, next = Option.None))
+          if aname.n != 0 { ast::arg_name_mark(pnew, aname.s, aname.n) }
           match ptail {
             Some(ptail0) => {
               pp := arg_p(ptail0)
@@ -4967,7 +5000,7 @@ skip_group_end := fn(pc : PC, i0 : usize, open : usize, close : usize) -> usize 
   mut i := i0
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := usize(tok_at(pc, i).kind)
     if k == open { depth = depth + 1 }
     else if k == close {
       depth = depth - 1
@@ -4990,7 +5023,7 @@ place_scan_end := fn(pc : PC, i0 : usize) -> usize {
   if tok_at(pc, i0).kind != 1 { return 0 }
   mut i := i0
   t0 := tok_at(pc, i0)
-  is_deref := str_eq(str_at(pc.src + t0.start, t0.len), "deref")
+  is_deref : bool = str_eq(str_at(pc.src + t0.start, t0.len), "deref")
   mut rooted := false
   if is_deref {
     if tok_at(pc, i0 + 1).kind == 10 {

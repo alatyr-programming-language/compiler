@@ -1783,8 +1783,8 @@ d_try_capture := fn(fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut
       ## VARS over ALL its statements + the trailing value. `unhandled` is set for a body construct not
       ## fully analyzed here (a `match` arm's binds); if so we DECLINE capture handling (the lambda
       ## lifts normally → sema rejects it if it truly captures — sound, just not-yet-supported).
-      mut caps := rt::Vec(data = rt::bump(deref(na), 32 * 8), len = 0, cap = 32)
-      mut locals := rt::Vec(data = rt::bump(deref(na), 32 * 8), len = 0, cap = 32)
+      mut caps := rt::vec_cap(deref(na), 32)
+      mut locals := rt::vec_cap(deref(na), 32)
       mut unhandled := false
       mut hardreject := false
       d_cap_locals(bh, na, ptr(locals), ptr(unhandled))
@@ -3864,7 +3864,7 @@ pub module_stem_refusal := fn(in out a : rt::Arena, paths : str) -> str {
 ## `module_stem_refusal` for one path `p`.
 d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
   scap := d_path_seps(p)
-  mut seps := rt::Vec(data = rt::bump(a, scap * 8), len = 0, cap = scap)
+  mut seps := rt::vec_cap(a, scap)
   mut bld := strbuf::strbuf(a, p.len * 2 + 256)
   push_module_name(bld, p, seps)
   ## unchecked-ok: a `str_at` view of one segment of the identity just built in `bld`.
@@ -4102,6 +4102,8 @@ mut MANIFEST_HAS : bool = false
 mut MANIFEST_BIND_P : usize = 0
 mut MANIFEST_BIND_N : usize = 0
 mut MANIFEST_BIND_S : usize = 0
+## The `Package` head of the binding's value, in the shared buffer.
+mut MANIFEST_VALUE_S : usize = 0
 mut MANIFEST_BIND_PUB : bool = false
 mut MANIFEST_VERSION_S : usize = 0
 mut MANIFEST_VERSION_N : usize = 0
@@ -4174,6 +4176,7 @@ d_manifest_scan := fn(s : str, soff : usize) {
   MANIFEST_BIND_P = base + ns
   MANIFEST_BIND_N = nl
   MANIFEST_BIND_S = soff + ns
+  MANIFEST_VALUE_S = soff + p
   mut i := p + 7
   while i + 7 <= s.len {
     mut ok := true
@@ -4403,7 +4406,7 @@ d_manifest_pub_diag := fn(in out a : rt::Arena, manifest : str) {
   k1 := rt::fd_str(2, str_at(MANIFEST_BIND_P, MANIFEST_BIND_N))
   k2 := rt::fd_str(2, "' must be private; `pub` is not allowed on a Package handle in ")
   k3 := rt::fd_str(2, manifest)
-  return rt::fd_str(2, "\n")
+  k4 := rt::fd_str(2, "\n")
 }
 
 ## Render the Semantic duplicate without pretending the child file was an AST declaration.  Both
@@ -4418,7 +4421,7 @@ d_manifest_duplicate_diag := fn(in out a : rt::Arena, manifest : str) {
   k3 := rt::fd_str(2, manifest)
   k4 := rt::fd_str(2, " conflicts with child module ")
   k5 := rt::fd_str(2, str_at(MANIFEST_CHILD_P, MANIFEST_CHILD_N))
-  return rt::fd_str(2, "\n")
+  k6 := rt::fd_str(2, "\n")
 }
 
 ## Add the internal `Package { version : str }` type and one private const handle for a package-owned
@@ -5011,7 +5014,7 @@ d_manifest_set_sema_modules := fn(pv : rt::Vec, name_start : rt::Vec, name_len :
     return
   }
   cap := rt::vec_len(pv) * 2 + 2
-  mut owned := rt::Vec(data = rt::bump(tar, cap * 8), len = 0, cap = cap)
+  mut owned := rt::vec_cap(tar, cap)
   mut k : usize = 0
   while k < rt::vec_len(pv) {
     if d_manifest_owned_path(rt::svec_str_get(pv, k)) {
@@ -5145,7 +5148,7 @@ read_file_into := fn(in out sb : strbuf::StrBuf, in out scratch : rt::Arena, pat
     available := sb.cap - sb.len
     mut chunk : usize = 8192
     if available < chunk { chunk = available }
-    nr := rt::sys_read(0, ufd, sb.data + sb.len, chunk)   ## read(fd, sb.data+sb.len, min(8192, available))
+    nr := rt::sys_read(0, ufd, rt::sb_addr(sb) + sb.len, chunk)   ## read(fd, sb.data+sb.len, min(8192, available))
     if nr <= 0 {
       done = true
     } else {
@@ -5762,7 +5765,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
       wkeva6 := rt::fd_str(2, " supplied — Types §9.4 gives an omitted component no value (there is no implicit zero-initialization); supply every component the variant declares")
     }
     else if multidim_array { wkmda := rt::fd_str(2, "a local [[u8; 2]; 2] or [[u64; 2]; 2] is not supported yet (nested fixed-array lowering is not safe)") }
-    else if private_const { wkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
+    else if private_const { wkv := rt::fd_str(2, sema::private_member_msg(base, span)) }
     else if enum_field_access { wkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { wscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { wscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
@@ -6203,6 +6206,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr := 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
   k = 0
@@ -6239,6 +6243,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls used for emit) ---
@@ -6787,7 +6792,9 @@ d_ovl_wat_separable := fn(da : Decl, db : Decl, src : ptr(u8)) -> bool {
 }
 
 ## The decl index + 1 of the fn a QUALIFIED callee span `[cs,cl)` names, as seen from the module
-## `[ms,ml)` that contains the call — else 0. Three bounded forms resolve:
+## `[ms,ml)` that contains the call — else 0. The head's first segment is a name of the calling module's
+## scope, resolved outwards (`lower_layout::head_module_at`, MOD-16, #1916), as check and x86_64 resolve it.
+## A head that names no module of the tree there takes one of three bounded forms:
 ##   • FULL path (`alloc::vec::push`) — `d_find_fn_decl` already matches tail-name + mangled module head.
 ##   • module ALIAS (`mm := std::math` then `mm::sqrt`) — the single-segment head is looked up among the
 ##     CALLING module's own alias decls (parser: a module alias is a kind-0/arity-0 decl whose `ret`
@@ -6800,9 +6807,17 @@ d_ovl_wat_separable := fn(da : Decl, db : Decl, src : ptr(u8)) -> bool {
 d_qual_target := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   cp := d_colon_pos(src, cs, cl)
   if cp < 0 { return 0 }
-  direct := d_find_fn_decl(cs, cl, decls, src)
-  if direct != 0 { return d_ovl_pick(decls, src, direct) }
   hl := usize(cp)                    ## module-head length (source form)
+  mut dv := decls
+  mut hs1 : usize = 0
+  mut hn1 : usize = 0
+  mut scoped := false
+  hm := lower_layout::head_module_at(ptr(dv), src, cs, hl)
+  match hm { Some(m) => { hs1 = m.s; hn1 = m.l; scoped = true }; None => {} }
+  if not scoped {
+    direct := d_find_fn_decl(cs, cl, decls, src)
+    if direct != 0 { return d_ovl_pick(decls, src, direct) }
+  }
   ts := cs + hl + 2                  ## tail fn-name span (past the `::`)
   tl := cl - hl - 2
   if tl == 0 { return 0 }
@@ -6810,7 +6825,8 @@ d_qual_target := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
   mut ehs := 0
   mut ehn := 0
   mut i : usize = 0
-  if d_colon_pos(src, cs, hl) >= 0 {
+  if scoped { ehs = hs1 ; ehn = hn1 }
+  else if d_colon_pos(src, cs, hl) >= 0 {
     ## Exactly one facade re-export: `facade::math::floor` → RHS `std::math`.
     one := d_one_reexport_module(src, cs, hl, decls)
     if one.n == 0 { return 0 }
@@ -7051,7 +7067,12 @@ d_qual_head_before := fn(src : ptr(u8), vs : usize) -> CSpan {
 d_find_value_decl := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   hd := d_qual_head_before(src, vs)
   if hd.n == 0 or vl == 0 { return 0 }
-  hl := hd.n
+  mut hs := hd.s
+  mut hl := hd.n
+  ## The head is a name of the reading module's scope, resolved outwards (`lower_layout::head_module_at`).
+  mut dv := decls
+  hm := lower_layout::head_module_at(ptr(dv), src, hd.s, hd.n)
+  match hm { Some(m) => { hs = m.s; hl = m.l }; None => {} }
   ts := vs
   tl := vl
   cnt := rt::vec_len(decls)
@@ -7060,7 +7081,7 @@ d_find_value_decl := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8)) 
   while i < cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.name_len == tl {
-      if str_at((src + d.name_start), d.name_len) == str_at((src + ts), tl) and d_mod_seg_eq(src, d.mod_start, d.mod_len, hd.s, hl) { r = i + 1 }
+      if str_at((src + d.name_start), d.name_len) == str_at((src + ts), tl) and d_mod_seg_eq(src, d.mod_start, d.mod_len, hs, hl) { r = i + 1 }
     }
     i += 1
   }
@@ -7450,7 +7471,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   rt::arena_init(tokar, 536870912)
   ## scan the newline-joined path list into an rt `str`-vector for random access by module index
   pbase := paths.ptr
-  mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
+  mut pv := rt::vec_cap(tar, 256)
   mut si : usize = 0
   mut seg : usize = 0
   while si <= paths.len {
@@ -7466,10 +7487,10 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   }
   n := rt::vec_len(pv)
   mut bld := strbuf::strbuf(tar, 16777216)
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut mod_start := rt::vec_cap(tar, n)
+  mut mod_len := rt::vec_cap(tar, n)
   scap := d_sep_cap(pv)
   mut seps := rt::Vec(data = rt::bump(tar, scap * 8), len = 0, cap = scap)   ## #1808: the module tree
   mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
@@ -7534,6 +7555,17 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
   dcap := strbuf::buf_len(bld) + 16
   mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
+  ## A twin compile reads the root file with its manifest in place; the check that ran before it (`check_files`)
+  ## read the same binding as the manifest.
+  parser::set_manifest_value(false, 0)
+  k = 0
+  while k < n {
+    if d_is_root_path(rt::svec_str_get(pv, k)) {
+      d_manifest_scan(str_at(base + rt::vec_get(src_off, k), rt::vec_get(src_len, k)), rt::vec_get(src_off, k))
+      parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
+    }
+    k += 1
+  }
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
@@ -7572,6 +7604,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls the backend emits) ---
@@ -7959,12 +7992,14 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## OUTPUT must not change.
   fmns := strbuf::buf_len(bld)
   fscap := d_path_seps(path)
-  mut fseps := rt::Vec(data = rt::bump(tar, fscap * 8), len = 0, cap = fscap)
+  mut fseps := rt::vec_cap(tar, fscap)
   push_module_name(bld, path, fseps)
   fmnl := strbuf::buf_len(bld) - fmns
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
+  d_manifest_scan(str_at(base, nread), 0)
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   lower_layout::clear_spelling_modules()  ## #1734: one module, the published one names every type
   tcap := nread + 16
   mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
@@ -8014,6 +8049,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   tokar.off = 0
   mut rt_toks2 := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
@@ -8201,7 +8237,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   mut tokar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(tokar, 536870912)
   pbase := paths.ptr
-  mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
+  mut pv := rt::vec_cap(tar, 256)
   ## Keep the anonymous root first so the existing final-module entry convention is unchanged.
   mut manifest := d_manifest_path(tar)
   mut direct_root_manifest := false
@@ -8240,10 +8276,10 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     }
   }
   mut bld := strbuf::strbuf(tar, 16777216)
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut mod_start := rt::vec_cap(tar, n)
+  mut mod_len := rt::vec_cap(tar, n)
   scap := d_sep_cap(pv)
   mut seps := rt::Vec(data = rt::bump(tar, scap * 8), len = 0, cap = scap)   ## #1808: the module tree
   mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
@@ -8337,6 +8373,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr := 0
   mut perr := false
   mut perr_span := 0
@@ -8421,6 +8458,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table — the AST `sema` actually checks ---
@@ -8677,7 +8715,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
       dwkeva6 := rt::fd_str(2, " supplied — Types §9.4 gives an omitted component no value (there is no implicit zero-initialization); supply every component the variant declares")
     }
     else if multidim_array { dwkmda := rt::fd_str(2, "a local [[u8; 2]; 2] or [[u64; 2]; 2] is not supported yet (nested fixed-array lowering is not safe)") }
-    else if private_const { dwkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
+    else if private_const { dwkv := rt::fd_str(2, sema::private_member_msg(base, span)) }
     else if enum_field_access { dwkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { dwscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { dwscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
@@ -8791,6 +8829,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(false, 0)
   ## PASS 1 (null enum table) — discover the enum-type names. The same two-pass shape `check_files`
   ## and `compile_files` run, and for the same reason: with a NULL table every `recv.method(args)`
   ## parses as an `EnumLit` (parser.al `is_ctor`), and sema's call-level checks are keyed on
@@ -8818,6 +8857,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       na.off = 0
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
       ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+      ast::arg_name_reset()   ## and every recorded argument name (#1142)
       decls.len = 0
       mut toks2 := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
       ze2 := lexrt::lex_rt(src, 0, toks2, tar)

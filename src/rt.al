@@ -56,6 +56,13 @@ pub Vec := struct { data : ptr(mut u8), len : usize, cap : usize }
 
 pub vec_len := fn(v : Vec) -> usize { return v.len }
 
+## An empty vector with room for `n` elements, its block reserved in `a`.
+pub vec_cap := fn(in out a : Arena, n : usize) -> Vec {
+  ## unchecked-ok: `bump` returns the address of a fresh block of `n` words in `a`.
+  d := unchecked bitcast(ptr(mut u8), bump(a, n * 8))
+  Vec(data = d, len = 0, cap = n)
+}
+
 ## Append a usize element at the next slot; returns the new length (no growth — reserve cap).
 pub vec_push := fn(in out v : Vec, x : usize) -> usize {
   ## A Vec is deliberately fixed-capacity: every caller reserves its element block before the first push.
@@ -337,6 +344,12 @@ pub run := fn(in out a : Arena, path_cstr : usize, argv : usize, envp : usize) -
 ## param through the emit recursion; a scalar out-param now writes back to the
 ## caller, so the counter accumulates across `emit_fn` calls without living on the buffer.)
 pub StrBuf := struct { data : ptr(mut u8), len : usize, cap : usize }
+
+## The address of the buffer's bytes as the word a system call takes.
+pub sb_addr := fn(b : StrBuf) -> usize {
+  ## unchecked-ok: the syscall ABI passes a buffer as an integer word; `data` is the buffer's own block.
+  unchecked bitcast(usize, b.data)
+}
 
 ## Append one byte `b` (its low 8 bits); returns the new length. A word store writes the byte
 ## plus 7 trailing zeros that the next append overwrites, so the buffer must keep ≥ 8 bytes of

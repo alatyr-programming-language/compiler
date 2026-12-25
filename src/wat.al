@@ -77,6 +77,7 @@ field_type_is_float := lower_layout::field_type_is_float
 field_type_span := lower::field_type_span
 compfor_iter_arg := lower_layout::compfor_iter_arg
 fn_returns_tuple := lower::fn_returns_tuple
+tuple_typearg_span := lower::tuple_typearg_span
 tuple_words := lower::tuple_words
 refuse_deref_arr_copy := lower::refuse_deref_arr_copy
 (CSpan, decl_at, decl_get, node_ptr, streq, is_slice_local, arrty_nel, sub_arr_len, typeinfo_arg_span) := lower_ctx

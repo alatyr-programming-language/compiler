@@ -6,7 +6,7 @@
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
 ## and this file is a DESCENDANT of `lower`. Every UNQUALIFIED name below that this file does not
-## import — `streq`, `decl_at`, `entry_of`, `slot_of`, `svec_at`, `emit_expr`, and the TYPES
+## import — `streq`, `entry_of`, `slot_of`, `svec_at`, `emit_expr`, and the TYPES
 ## `SlotEntry` and `ScrutInfo` — binds `lower.al`'s OWN declaration through the ancestor chain
 ## (Modules §3 for values, TYPE-ANCESTOR for types).
 ##
@@ -26,7 +26,7 @@ arm_p := ast::arm_p
 fld_p := ast::fld_p
 (Arm, Decl, Expr, Stmt, bnd_ns, bnd_nl, bnd_next, bind_count, bind_same) := ast
 (push_str, push_int) := strbuf
-(CSpan, LCtx, num_lit_value, var_name_span) := lower_ctx
+(CSpan, LCtx, decl_at, num_lit_value, var_name_span) := lower_ctx
 (base_type_name, enum_decl_of, enum_inst_words, enum_repr_ty, field_byte_place, is_niche_folded, payload_folded_ty, pointee_agg_kind, layout_kind, layout_kind_is_byte, layout_kind_is_packed, repr_tag_code, struct_decl_of, struct_words, variant_bind_pointee, variant_index, variant_payload_type) := lower_layout
 ## SIBLING child, reached by an EXPLICIT qualified path (Modules §4). It was a bare name until the
 ## place band moved to `src/lower/place.al`; a bare child-to-child call would bind through the
@@ -543,7 +543,7 @@ pub expand_variant_arms := fn(head : Option(ptr(mut Arm)), es : usize, el : usiz
         if am.wild == 2 {
           edi := enum_decl_of(cx.decls, cx.src, es, el)
           if edi >= 0 {
-            ed := deref(decl_at(Decl, rt::vec_get(deref(cx.decls), usize(edi))))
+            ed : Decl = deref(decl_at(Decl, rt::vec_get(deref(cx.decls), usize(edi))))
             mut fv := ed.fields_head
             loop {
               match fv {

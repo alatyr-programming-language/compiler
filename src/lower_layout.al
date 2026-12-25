@@ -23,8 +23,8 @@ arg_any := ast::arg_any
 ## Do two source spans denote the same name (content equality), mirroring nameres/sema.
 ## (Duplicated from `lower.al` — a 4-line leaf so the module is self-contained; cross-module
 ## constant churn is avoided.)
-## docs/ir.md §3.8.5 — the signedness census hook (`ir::sign_row`), reachable from `lower` and its
-## children, where the name `ir` is `lower`'s own child module (`src/lower/ir.al`).
+## docs/ir.md §3.8.5 — the signedness census hook (`ir::sign_row`), under one name `lower` and its
+## children share.
 pub ir_sign_row := fn(who : str, op : u8, l : ptr(Expr), r : ptr(Expr), src : ptr(u8), signed : bool) { ir::sign_row(who, op, l, r, src, signed) }
 pub ir_sign_open := fn() -> bool { ir::sign_open() }
 ## docs/ir-slice-1.md §8.3 (e3) — x86's legacy signedness queries read sema's record in the current
@@ -1039,7 +1039,7 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         res = i64(i)
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
@@ -1112,7 +1112,7 @@ type_decl_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, ns, nl)
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, ns, nl)
          and type_mod_head_matches(src, d.mod_start, d.mod_len, hs, hl) { res = i64(i) }
     }
   }
@@ -1208,7 +1208,7 @@ type_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     j = j + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
         if r > best { best = r }
@@ -1271,12 +1271,14 @@ same_path_head := fn(src : ptr(u8), as_ : usize, an : usize, bs : usize, bn : us
 ## `type_decl_ranked` (Modules §3), so a SIBLING's same-named struct can no longer win by sorting
 ## last in declaration order.
 pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: the cache is keyed by the naming module of THIS span, which is what the answer depends on.
   nmod := type_naming_at(src, s)
-  if _sdc_n[h] == n and _sdc_src[h] == src and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
+  if _sdc_n[h] == n and _sdc_src[h] == srcw and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
      and streq(src, _sdc_s[h], _sdc_n[h], s, n) and same_path_head(src, _sdc_s[h], _sdc_n[h], s, n) { return _sdc_i[h] }
   nm := name_tail(src, s, n)
   sqh := type_path_head(src, s, n)
@@ -1315,7 +1317,7 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   }
   ## no direct struct of this name, but the name is a type alias -> resolve its RHS (tail name).
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 2, "struct") }
-  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = src; _sdc_i[h] = res
+  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = srcw; _sdc_i[h] = res
   match nmod {
     Some(m) => { _sdc_ms[h] = m.s; _sdc_ml[h] = m.l; _sdc_ctx[h] = true }
     None => { _sdc_ms[h] = 0; _sdc_ml[h] = 0; _sdc_ctx[h] = false }
@@ -4145,7 +4147,7 @@ pub ty_is_scalar := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u
 ##
 ## `decl_*` / `ex_*` / `arg_list_count` / `param_tuple_open_at` rather than the backends' own
 ## spellings: `tparam_count`, `param_tuple_open`, `expr_is_int_lit`, `expr_is_zero` and `argc` are
-## already declared in `lower`, `lower/mono`, `lower/ir`, `cli` or `lib/std/process`, and a second
+## already declared in `lower`, `lower/mono`, `lower/leaf_ir`, `cli` or `lib/std/process`, and a second
 ## declaration of one of those names would change what a BARE call elsewhere in the tree resolves
 ## against. `ex_is_index`/`ex_is_field` also avoid `parser`'s `expr_is_index`/`expr_is_field`.
 
@@ -5823,12 +5825,14 @@ pub packed_struct_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
 ## an enum resolver that disagreed with the struct resolver about which module a name means would be
 ## a second, independent lottery (a raw `union` parses to a kind-3 decl too, so this covers it).
 pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: keyed by the naming module of THIS span, as `struct_decl_of` is.
   nmod := type_naming_at(src, s)
-  if _edc_n[h] == n and _edc_src[h] == src and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
+  if _edc_n[h] == n and _edc_src[h] == srcw and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
      and streq(src, _edc_s[h], _edc_n[h], s, n) and same_path_head(src, _edc_s[h], _edc_n[h], s, n) { return _edc_i[h] }
   nm := name_tail(src, s, n)
   eqh := type_path_head(src, s, n)
@@ -5859,7 +5863,7 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   ## Follow exactly one type-alias hop. The resolved declaration is still the nominal target;
   ## generic callers recover the full RHS through alias_rhs below.
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 3, "enum or union") }
-  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = src; _edc_i[h] = res
+  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = srcw; _edc_i[h] = res
   match nmod {
     Some(m) => { _edc_ms[h] = m.s; _edc_ml[h] = m.l; _edc_ctx[h] = true }
     None => { _edc_ms[h] = 0; _edc_ml[h] = 0; _edc_ctx[h] = false }
@@ -6913,6 +6917,47 @@ qm_resolve := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, p 
     Some(q) => { return qm_navigate(decls, src, q, qm_rest(p, g), depth) }
     None => { return QualMod.Unbound }
   }
+}
+
+## The module of the tree that the path `[hs, hs+hl)` before a `::` names where it is spelled: the innermost
+## enclosing scope that binds its first segment answers, the package root last (Declarations §5, MOD-16;
+## #1916). `None` when that scope binds no module of the tree (a type, an intrinsic namespace, a library
+## path) or no table is published. The one resolver of a head for check and for lowering.
+pub head_module_at := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize) -> Option(ModSpan) {
+  none := Option(ModSpan).None
+  if hl == 0 { return none }
+  sm := spelling_module_at(src, hs)
+  match sm {
+    Some(m) => {
+      q := qm_resolve(decls, src, m.s, m.l, LSpan(s = hs, n = hl), 0)
+      match q {
+        QualMod::Module(a, b) => { return Option(ModSpan).Some(ModSpan(s = a, l = b)) }
+        QualMod::Text(a, b) => { return none }
+        QualMod::Unbound => { return none }
+        QualMod::Unresolved => { return none }
+      }
+    }
+    None => { return none }
+  }
+}
+
+## Whether the module `[ms, ms+ml)` itself binds the name `[ns, ns+nl)`: by a declaration of any kind, an
+## alias, or a listed projection (Modules §4.1, §4.1.1).
+pub module_binds := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, ns : usize, nl : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, ns, nl)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    if not lni_skip(decls, cnt, i, th) {
+      d := deref(decl_get(decls, i))
+      if streq(src, d.name_start, d.name_len, ns, nl) and qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) { return true }
+    }
+  }
+  lh := qm_listed_head_in(decls, src, ms, ml, LSpan(s = ns, n = nl))
+  match lh { Some(h) => { return true }; None => { return false } }
 }
 
 qm_found := fn(f : Option(QualMod)) -> bool {
@@ -8506,10 +8551,14 @@ pub set_const_ref_module := fn(ms : usize, ml : usize) { CRM_S = ms ; CRM_L = ml
 ## the shared IR builder's `ib_global_decl` among them, must stay selectable.
 pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nm : ModSpan, on : bool) -> i64 {
   if n == 0 { return -1 }
-  hd := type_path_head(src, s, n)
+  mut hd := type_path_head(src, s, n)
   ms := nm.s
   ml := nm.l
   if hd.n == 0 and on == false { return -1 }
+  if hd.n != 0 {
+    hm := head_module_at(decls, src, hd.s, hd.n)
+    match hm { Some(m) => { hd = LSpan(s = m.s, n = m.l) }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   mut best : i64 = -1
   mut hits : i64 = 0
