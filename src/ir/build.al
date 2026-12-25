@@ -1647,6 +1647,7 @@ ib_panic_abort := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pa 
   mut ln : VRegId = fd
   match lno { Some(l) => { ln = l }; None => { ln = ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(sl)) } }
   mut wt := inst0(Op.OpSyscall)
+  wt.tk = TrapKind.TkPanic
   set_a(wt, o_vreg(nr_w))
   s0 := pool_push(f, a, usize(fd))
   wt.pool = s0
@@ -1658,6 +1659,7 @@ ib_panic_abort := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pa 
   nr_e := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 60)
   ec := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), 1)
   mut et := inst0(Op.OpSyscall)
+  et.tk = TrapKind.TkPanic
   set_a(et, o_vreg(nr_e))
   s3 := pool_push(f, a, usize(ec))
   et.pool = s3

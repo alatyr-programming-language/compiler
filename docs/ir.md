@@ -821,7 +821,9 @@ IR signature onto registers or wasm params:
   eightbytes on x86_64, AAPCS64, the RISC-V psABI, wasm's flat params) — the one place a call's shape is
   legitimately per-target;
 - `syscall nr, args` is a single op; which trap instruction and registers it uses is per-target, and the
-  numbers are the library's concern (D3).
+  numbers are the library's concern (D3). The one exception is a `panic`'s `write` and `exit`, which the
+  builder makes itself: the two carry the trap kind `TkPanic`, their number operand is x86_64's, and another
+  target's selector supplies its own (#2287). A `syscall` the program wrote carries no trap kind.
 
 During the migration an IR-built function and a legacy-emitted function must be able to call each
 other, so each selector adopts **its target's existing convention** for every signature class it

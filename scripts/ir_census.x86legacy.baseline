@@ -296,9 +296,10 @@
 # an `if` without a value or typed by its position, a bare call to a function an ancestor module binds, and
 # a literal store at the type of its place. Measured on omen with this change's own compiler
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), on main `a307dab5`: src 420 -> 269,
-# corpus 2016 -> 1942; lib and refused do not move.
+# corpus 2016 -> 1945; lib and refused do not move. Three of the 1945 are the brand callers of
+# `issue2292_ancestor_callee_ir`, which the builder must not build as calls to the ancestor's function.
 src=269
 lib=941
-corpus=1942
+corpus=1945
 pilots=115
 refused=321

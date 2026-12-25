@@ -173,6 +173,10 @@ trap_is_none := fn(t : TrapKind) -> bool {
     TkOverflow | TkDivZero | TkDivOverflow | TkShiftRange | TkNarrow | TkBounds | TkMatchNoArm | TkUnwrap | TkRequire | TkPanic => { false }
   }
 }
+## Whether this `syscall` is one of the two a `panic` makes: it carries the panic's trap kind. Its number
+## operand is x86_64's (`write` with three arguments, `exit` with one), so another target's selector supplies
+## its own; a `syscall` the program wrote carries no kind, and its number is the program's.
+pub i_panic_call := fn(ip : ptr(mut IrInst)) -> bool { not trap_is_none(i_tk(ip)) }
 pub vrule_name := fn(r : VRule) -> str {
   match r { V1 => { "V1" }; V2 => { "V2" }; V3 => { "V3" }; V4 => { "V4" }; V5 => { "V5" }; V6 => { "V6" }; V7 => { "V7" }; V8 => { "V8" }; V9 => { "V9" }; V10 => { "V10" }; VOk => { "ok" } }
 }
