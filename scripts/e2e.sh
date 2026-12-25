@@ -7717,6 +7717,310 @@ check_ir_index() {
   done
   if [ "$bad" = 0 ]; then echo "ok   ir #1865 index: G[i] and bytes(x)[i] built; G[i] selected on the twins"; else fail=1; fi
 }
+## #455, #568, #1745, Modules §3, Functions §1.4 — a qualified call to an overloaded function reaches the member
+## its arguments select. The parent emitted the set's first member only, and each program failed at link. The
+## shared IR refuses a call into an overload set, so the programs are written here and not in the corpus, whose
+## legacy count is held at its ceiling (#1993). Move each to a `run` fixture when the shared IR builds it.
+check_qualified_overload_runs() {
+  local d="$T/qualified_overload" n src got bad=0
+  rm -rf "$d"; mkdir -p "$d/widths" "$d/split" "$d/module/src" || { echo "FAIL qualified overload: scratch"; fail=1; return; }
+  cat > "$d/widths/widths.al" <<'AL'
+## Issue #568 / Modules §3, Functions §1.4 — a qualified call to an overloaded function names the member
+## its arguments select, and that member is emitted. The parent emitted the first member (`u8`) only, so
+## every other width was called and never defined: a link error.
+##
+## No bare `wrapping_add` here: a bare call emits the whole set and would hide the defect.
+main := fn() -> u64 {
+  mut bad : u64 = 0
+  if base::num::wrapping_add(u8(40), u8(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u16(40), u16(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u32(40), u32(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u64(18446744073709551610), u64(16)) != 10 { bad += 1 }
+  if base::num::wrapping_add(i8(40), i8(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i16(40), i16(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i32(40), i32(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i64(40), i64(2)) != 42 { bad += 1 }
+  42 + bad
+}
+AL
+  cat > "$d/split/split.al" <<'AL'
+## Issue #455 / Modules §3, Functions §1.4 — `iter` and `next` are overloaded over `CharIter` and
+## `SplitIter`. Written with their module path over a `SplitIter`, both were called and never defined
+## (`undefined reference to base__str__next__SplitIter`).
+main := fn() -> u8 {
+  s := "ab,cde,f"
+  mut it := base::str::iter(base::str::split(s, u8(44)))
+  mut n : usize = 0
+  mut go := true
+  while go {
+    match base::str::next(it) {
+      Some(p) => { n = n * 10 + len(p) }
+      None => { go = false }
+    }
+  }
+  if n == 231 { 42 } else { 1 }
+}
+AL
+  ## #1745: the set is declared in another module of the package, and no bare call reaches it.
+  cat > "$d/module/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "module",
+    ),
+  ],
+)
+AL
+  printf 'pub pick := fn(x : u64) -> u64 { x + 1 }\npub pick := fn(x : u8) -> u64 { u64(x) }\n' > "$d/module/src/m.al"
+  printf 'main := fn() -> u64 { m::pick(u64(40)) + m::pick(u8(1)) }\n' > "$d/module/src/main.al"
+  ## The argument's name is bound twice with different types. The walk may not trust either type: it once
+  ## read the last annotated one, dropped the member the call names, and the program failed at link.
+  mkdir -p "$d/shadow" "$d/scoped/src"
+  cat > "$d/shadow/shadow.al" <<'AL'
+step := fn(first : bool) -> u64 {
+  if first {
+    d := u8(21)
+    return u64(base::num::wrapping_add(d, d))
+  }
+  d : u16 = 300
+  u64(d)
+}
+main := fn() -> u64 { step(true) }
+AL
+  sed 's/"module"/"scoped"/' "$d/module/package.al" > "$d/scoped/package.al"
+  printf 'pub pick := fn(x : u64) -> u64 { x + 1 }\npub pick := fn(x : u8) -> u64 { u64(x) }\n' > "$d/scoped/src/m.al"
+  cat > "$d/scoped/src/main.al" <<'AL'
+f := fn(c : bool) -> u64 {
+  if c {
+    x := u64(41)
+    return m::pick(x)
+  } else {
+    x : u8 = 3
+    return u64(x)
+  }
+  0
+}
+main := fn() -> u64 { f(true) }
+AL
+  ## One type under two names is one type for the selection, as at the call site: the walk once compared the
+  ## texts, dropped the member the call names, and programs that ran on main failed at link. A brand of the
+  ## same base stays another type.
+  ## the member's parameter is an alias
+  mkdir -p "$d/callee_alias/src"; sed 's/"module"/"callee_alias"/' "$d/module/package.al" > "$d/callee_alias/package.al"
+  cat > "$d/callee_alias/src/m.al" <<'AL'
+pub F := u64
+pub pick := fn(x : F) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/callee_alias/src/main.al" <<'AL'
+main := fn() -> u64 { a : u64 = 40 ; m::pick(a) + m::pick(u8(1)) }
+AL
+  ## the argument's type is an alias
+  mkdir -p "$d/caller_alias/src"; sed 's/"module"/"caller_alias"/' "$d/module/package.al" > "$d/caller_alias/package.al"
+  cat > "$d/caller_alias/src/m.al" <<'AL'
+pub pick := fn(x : u64) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/caller_alias/src/main.al" <<'AL'
+F := u64
+f := fn(a : F) -> u64 { m::pick(a) }
+main := fn() -> u64 { f(41) }
+AL
+  ## the alias is on a later parameter
+  mkdir -p "$d/later_param/src"; sed 's/"module"/"later_param"/' "$d/module/package.al" > "$d/later_param/package.al"
+  cat > "$d/later_param/src/m.al" <<'AL'
+pub F := u64
+pub pick := fn(k : u64, x : F) -> u64 { x + k }
+pub pick := fn(k : u64, x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/later_param/src/main.al" <<'AL'
+main := fn() -> u64 { a : u64 = 40 ; m::pick(u64(2), a) }
+AL
+  ## both sides alias a struct
+  mkdir -p "$d/struct_alias/src"; sed 's/"module"/"struct_alias"/' "$d/module/package.al" > "$d/struct_alias/package.al"
+  cat > "$d/struct_alias/src/m.al" <<'AL'
+pub S := struct { v : u64 }
+pub Q := struct { w : u64 }
+pub SA := S
+pub pick := fn(s : SA) -> u64 { s.v + 1 }
+pub pick := fn(q : Q) -> u64 { q.w }
+AL
+  cat > "$d/struct_alias/src/main.al" <<'AL'
+T := m::S
+f := fn(s : T) -> u64 { m::pick(s) }
+g := fn(q : m::Q) -> u64 { m::pick(q) }
+main := fn() -> u64 { f(m::S(v = 30)) + g(m::Q(w = 11)) }
+AL
+  ## an alias of an enum
+  mkdir -p "$d/enum_alias/src"; sed 's/"module"/"enum_alias"/' "$d/module/package.al" > "$d/enum_alias/package.al"
+  cat > "$d/enum_alias/src/m.al" <<'AL'
+pub E := enum { A(u64), B }
+pub G := enum { C, D }
+pub EA := E
+pub pick := fn(e : EA) -> u64 { match e { E::A(v) => v ; E::B => 0 } }
+pub pick := fn(g : G) -> u64 { 2 }
+AL
+  cat > "$d/enum_alias/src/main.al" <<'AL'
+main := fn() -> u64 { e : m::EA = m::E.A(40) ; g := m::G.C ; m::pick(e) + m::pick(g) }
+AL
+  ## a brand of the other member's type is a type of its own
+  mkdir -p "$d/brand_param/src"; sed 's/"module"/"brand_param"/' "$d/module/package.al" > "$d/brand_param/package.al"
+  cat > "$d/brand_param/src/m.al" <<'AL'
+pub Id := brand(u64)
+pub pick := fn(x : u64) -> u64 { 1 }
+pub pick := fn(x : Id) -> u64 { 41 }
+AL
+  cat > "$d/brand_param/src/main.al" <<'AL'
+f := fn(i : m::Id) -> u64 { m::pick(i) }
+g := fn(n : u64) -> u64 { m::pick(n) }
+main := fn() -> u64 { f(m::Id(5)) + g(3) }
+AL
+  ## the argument's type is a type parameter that shares a struct's name
+  mkdir -p "$d/type_param/src"; sed 's/"module"/"type_param"/' "$d/module/package.al" > "$d/type_param/package.al"
+  cat > "$d/type_param/src/m.al" <<'AL'
+pub pick := fn(x : u64) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/type_param/src/main.al" <<'AL'
+T := struct { q : u64 }
+f := fn(T : type, a : T) -> u64 { m::pick(a) }
+main := fn() -> u64 { f(u64, 40) + f(u8, 1) }
+AL
+  ## two modules declare a struct of one name
+  mkdir -p "$d/mixed_module/src"; sed 's/"module"/"mixed_module"/' "$d/module/package.al" > "$d/mixed_module/package.al"
+  cat > "$d/mixed_module/src/m.al" <<'AL'
+pub S := struct { v : u64 }
+pub pick := fn(s : S) -> u64 { s.v }
+pub pick := fn(n : u64) -> u64 { n }
+AL
+  cat > "$d/mixed_module/src/main.al" <<'AL'
+S := struct { z : u64 }
+SA := m::S
+main := fn() -> u64 { s : SA = m::S(v = 30) ; z := S(z = 5) ; m::pick(s) + m::pick(u64(7)) + z.z }
+AL
+  for n in widths split module shadow scoped callee_alias caller_alias later_param struct_alias enum_alias \
+      brand_param type_param mixed_module; do
+    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
+    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL qualified overload: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified overload $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified overload: $n got $got want 42"; bad=1; }
+    _e2e_exec "$CC" run "$src" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified overload $n (alatyr run)" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified overload: alatyr run $n got $got want 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   qualified overload: 13 programs answer 42 on x86_64, built and run"; else fail=1; fi
+}
+
+## Issues #2364, #2399 / Functions §1.4, §5.1 — a call through a module path takes the omitted defaults of the
+## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
+## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
+## block binds with another type selected that type's member. Each program is a package of two modules, due 42,
+## built and run. The last eight may not answer a wrong value: a default that reads a name of its own module (the
+## caller's `W` would take its place) is refused, a call two members fit is not linked, and neither is one whose
+## argument reads a module-level value that shares its name with a local of another block, which outlives its
+## block there (#432): bare, in an expression, or through a local.
+check_qualified_defaults_run() {
+  local d="$T/qualified_defaults" n got bad=0 count=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL qualified defaults: scratch"; fail=1; return; }
+  local dflt='pub show := fn(on : bool, width : u64 = 40) -> u64 { width + 2 }'
+  local plain='pub show := fn(n : u64) -> u64 { 7 }'
+  local wide='pub pick := fn(x : u64) -> u64 { x + 1 }' narrow='pub pick := fn(x : u8) -> u64 { 7 }'
+  local s='pub S := struct { v : u64 }' byptr='pub pick := fn(p : ptr(S)) -> u64 { deref(p).v + 1 }' byval='pub pick := fn(x : S) -> u64 { 7 }'
+  _qd_program() { # name, the text of m.al, the text of main.al
+    mkdir -p "$d/$1/src"
+    printf 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target", targets = [\n  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, kind = Kind.executable, output = "%s")])\n' "$1" > "$d/$1/package.al"
+    printf '%s\n' "$2" > "$d/$1/src/m.al"; printf '%s\n' "$3" > "$d/$1/src/main.al"
+  }
+  local cmp='main := fn() -> u64 { a : u64 = 3 ; m::show(a == 3) }'
+  _qd_program default_first "$dflt"$'\n'"$plain" "$cmp"
+  _qd_program default_last "$plain"$'\n'"$dflt" "$cmp"
+  _qd_program default_no_set "$dflt" "$cmp"
+  _qd_program default_local "$dflt"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; b := a == 3 ; m::show(b) }'
+  _qd_program default_str "${dflt/on : bool/on : str}"$'\n'"$plain" 'main := fn() -> u64 { s := "ab" ; m::show(s) }'
+  _qd_program default_float "${dflt/on : bool/on : f64}"$'\n'"$plain" 'main := fn() -> u64 { x : f64 = 1.5 ; m::show(x) }'
+  _qd_program default_byte "${dflt/on : bool/on : u8}"$'\n'"$plain" 'main := fn() -> u64 { x : u8 = 5 ; m::show(x + 1) }'
+  local block='f := fn(c : bool) -> u64 {
+  if c {
+    x : u8 = 3
+    return u64(x)
+  } else {
+    x : u64 = 41
+    return m::pick(x)
+  }
+  0
+}
+main := fn() -> u64 { f(false) }'
+  _qd_program shadow_wide_first "$wide"$'\n'"$narrow" "$block"
+  _qd_program shadow_narrow_first "$narrow"$'\n'"$wide" "$block"
+  _qd_program shadow_param "$wide"$'\n'"$narrow" 'f := fn(x : u8, c : bool) -> u64 {
+  if c {
+    x : u64 = 41
+    return m::pick(x)
+  }
+  u64(x)
+}
+main := fn() -> u64 { f(3, true) }'
+  local global='x : u64 = 41
+f := fn(c : bool) -> u64 {
+  if c {
+    x : u8 = 3
+    return u64(x)
+  }
+  m::pick(x)
+}
+main := fn() -> u64 { f(false) }'
+  local global_expr="${global/m::pick(x)/m::pick(x + 0)}"
+  _qd_program shadow_global "$wide"$'\n'"$narrow" "$global"
+  _qd_program shadow_global_expr "$wide"$'\n'"$narrow" "$global_expr"
+  _qd_program shadow_global_expr_last "$narrow"$'\n'"$wide" "$global_expr"
+  _qd_program shadow_global_local "$wide"$'\n'"$narrow" "${global/m::pick(x)/y := x + 0
+  m::pick(y)}"
+  _qd_program shadow_global_bare "$wide" "$wide"$'\n'"$narrow"$'\n'"${global_expr/m::pick/pick}"
+  _qd_program shadow_global_bare_last "$wide" "$narrow"$'\n'"$wide"$'\n'"${global_expr/m::pick/pick}"
+  local addr='main := fn() -> u64 { x := m::S(v = 41) ; p := ptr(x) ; m::pick(p) }'
+  _qd_program pointer_first "$s"$'\n'"$byptr"$'\n'"$byval" "$addr"
+  _qd_program pointer_last "$s"$'\n'"$byval"$'\n'"$byptr" "$addr"
+  for n in default_first default_last default_no_set default_local default_str default_float default_byte \
+      shadow_wide_first shadow_narrow_first shadow_param pointer_first pointer_last; do
+    count=$((count+1))
+    if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL qualified defaults: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n got $got want 42"; bad=1; }
+    _e2e_exec "$CC" run "$d/$n/package.al" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n (alatyr run)" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: alatyr run $n got $got want 42"; bad=1; }
+  done
+  _qd_program default_name $'W : u64 = 40\n'"${dflt/= 40/= W}"$'\n'"$plain" $'W : u64 = 5\n'"$cmp"
+  if "$CC" -o "$d/default_name.out" "$d/default_name/package.al" >/dev/null 2>"$d/default_name.err"; then
+    echo "FAIL qualified defaults: default_name builds; its default would read the caller's W"; bad=1
+  elif ! grep -qF 'a default that reads a name of its own module is not supported' "$d/default_name.err"; then
+    echo "FAIL qualified defaults: default_name is refused without its diagnostic"; head -4 "$d/default_name.err" | sed 's/^/     /'; bad=1
+  fi
+  _qd_program two_fit "${dflt/on : bool/on : u64}"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; m::show(a) }'
+  if "$CC" -o "$d/two_fit.out" "$d/two_fit/package.al" >/dev/null 2>&1; then echo "FAIL qualified defaults: two_fit builds, and two members fit its call"; bad=1; fi
+  for n in shadow_global shadow_global_expr shadow_global_expr_last shadow_global_local shadow_global_bare shadow_global_bare_last; do
+    "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>&1 || continue
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n builds and answers $got, not 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 8 answer no wrong value"; else fail=1; fi
+}
+
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
 ## parent refused `put` and `main` at `stmt IndexAssign`; x86_64 still declines `addr @G` of an array, so
 ## the twins' selection is what shows the IR's store runs.
@@ -11219,6 +11523,8 @@ check_ir_took ir_brand_fields mk sum bump main
 ## returned as the image's words, passed as the address of a caller-owned image.
 check_ir_took ir_byte_struct_cross mk id pass fwd mp main
 check_ir_store_global
+check_qualified_overload_runs
+check_qualified_defaults_run
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
 ## #2055 (MEM-17): `p + n` / `p - n` count bytes for any pointee, built as `gep p, n, 1`; the value rides
