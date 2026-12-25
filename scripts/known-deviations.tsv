@@ -111,9 +111,7 @@ aarch64	test/defer_lifo.al	run/133	#1198
 aarch64	test/defer_normal.al	run/133	#1198
 aarch64	test/defer_return.al	run/133	#1198
 aarch64	test/defer_try.al	run/133	#1198
-aarch64	test/defer_try_wide_error.al	run/133	#1198
 aarch64	test/defer_value_order.al	run/133	#1198
-aarch64	test/defer_wide_result.al	run/133	#1198
 aarch64	test/deque_of_str_roundtrip.al	run/133	#1200
 aarch64	test/deque_ops.al	run/133	#1200
 aarch64	test/deref_field.al	run/133	#1188
@@ -775,9 +773,7 @@ riscv64	test/defer_lifo.al	run/133	#1198
 riscv64	test/defer_normal.al	run/133	#1198
 riscv64	test/defer_return.al	run/133	#1198
 riscv64	test/defer_try.al	run/133	#1198
-riscv64	test/defer_try_wide_error.al	run/133	#1198
 riscv64	test/defer_value_order.al	run/133	#1198
-riscv64	test/defer_wide_result.al	run/133	#1198
 riscv64	test/deque_of_str_roundtrip.al	run/133	#1200
 riscv64	test/deque_ops.al	run/133	#1200
 riscv64	test/deref_field.al	run/133	#1188
@@ -1437,7 +1433,6 @@ wasm	test/deep_arr_field_agg_elem.al	run/134	#1194
 wasm	test/deep_arr_field_global.al	run/134	#1194
 wasm	test/deep_arr_field_roots.al	run/134	#1194
 wasm	test/deep_field_agg_if.al	run/134	#1187
-wasm	test/defer_try_wide_error.al	run/134	#1190
 wasm	test/deque_of_str_roundtrip.al	run/134	#1186
 wasm	test/deque_ops.al	run/134	#1186
 wasm	test/deref_nested_field.al	run/134	#1188
