@@ -1094,10 +1094,56 @@ ib_bx_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : u
   ib_no(bp, e, NyWhy.NwOutside)
 }
 ## Whether module value `d` is a one-word scalar cell its symbol names: a literal's, or (#1960) a brand
-## constructor's over a literal, which only x86_64 lays down (the other selectors refuse its `addr @G`).
+## constructor's over a literal, which only x86_64 lays down (the other selectors refuse its `addr @G`), or a
+## float constant's (`fglobal_of`), likewise.
 ib_global_cell := fn(bp : ptr(mut IbB), d : Decl) -> bool {
-  lower_layout::global_has_scalar_cell(d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d)
+  if lower_layout::global_has_scalar_cell(d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d) { return true }
+  g : FGlobal = fglobal_of(ib_b_decls(bp), ib_b_src(bp), d)
+  fglobal_is(g)
 }
+## A read of the module value `d` of a float type (`fglobal_of` answered `g`): an immutable one is its
+## constant, a `mut` one its cell's `f64`, narrowed for an `f32` (exact: the cell holds an `f32`'s value).
+ib_bx_float_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, d : Decl, g : FGlobal) -> Option(VRegId) {
+  double := fglobal_is_double(g)
+  k := ib_ty(bp, e)?
+  if not kty_is_float(k.ty) or kty_eq(k.ty, Kty.KF64) != double { return ib_no(bp, e, NyWhy.NwDisagree) }
+  if not ast::local_is_mut(ib_b_src(bp), d.name_start) {
+    bits : Option(i64) = fglobal_bits(a, ib_b_decls(bp), ib_b_src(bp), d.value, double)
+    return ib_fconst(bp, a, e, k, bits)
+  }
+  pa := ib_global_addr(bp, a, di, d)
+  w := ib_fresh(bp, a, ib_ks_f64())
+  ow := o_vreg(w)
+  opa := o_vreg(pa)
+  on := o_none()
+  i1 := e_mem(ib_b_f(bp), a, Op.OpLoad, Kty.KF64, Sgn.SgNone, ow, opa, 0, on)
+  if double { return Option(VRegId).Some(w) }
+  dv := ib_fresh(bp, a, k)
+  i2 := e_width(ib_b_f(bp), a, Op.OpFDemote, Sgn.SgNone, k.ty, Kty.KF64, dv, w)
+  Option(VRegId).Some(dv)
+}
+## `G = v` of such a `mut` value: the whole cell, an `f32` widened to the `f64` of its value.
+ib_store_float_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, d : Decl, g : FGlobal, v : ptr(Expr)) {
+  double := fglobal_is_double(g)
+  wk : IbKS = ib_ks_f64()
+  mut k : IbKS = wk
+  if not double { k = IbKS(ty = Kty.KF32, sg = Sgn.SgNone) }
+  vo : Option(VRegId) = ib_value_ctx(bp, a, v, k)
+  match vo {
+    Some(x) => {
+      mut w : VRegId = x
+      if not double {
+        w = ib_fresh(bp, a, wk)
+        i1 := e_width(ib_b_f(bp), a, Op.OpFExt, Sgn.SgNone, wk.ty, k.ty, w, x)
+      }
+      pa := ib_global_addr(bp, a, di, d)
+      opa := o_vreg(pa)
+      ib_store_at(bp, a, opa, ib_word_fld(wk), w)
+    }
+    None => {}
+  }
+}
+ib_ks_f64 := fn() -> IbKS { IbKS(ty = Kty.KF64, sg = Sgn.SgNone) }
 ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize) -> Option(VRegId) {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
@@ -1106,7 +1152,11 @@ ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di
   if (mutable and not ib_global_cell(bp, d)) or ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) {
     return ib_no(bp, e, NyWhy.NwOutside)
   }
+  g : FGlobal = fglobal_of(ib_b_decls(bp), src, d)
+  if fglobal_is(g) { return ib_bx_float_global(bp, a, e, di, d, g) }
   k := ib_ty(bp, e)?
+  ## A float value `fglobal_of` does not evaluate (`Y : f64 = X`): its cell or word is not known to hold its bits.
+  if kty_is_float(k.ty) { return ib_no(bp, e, NyWhy.NwOutside) }
   mut lit : Option(i64) = ib_num_value(d.value)
   ## #1960: a brand constructor over a literal is that literal's word.
   match lower_layout::brand_ctor_value(ib_b_decls(bp), src, d.value) { Some(bv) => { lit = ib_num_value(bv) }; None => {} }
@@ -9600,6 +9650,8 @@ ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
       src := ib_b_src(bp)
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
       if lower_layout::global_has_folded_ptr_cell(d, src) { ib_store_folded_global(bp, a, h, di, d, v); return }
+      fg : FGlobal = fglobal_of(ib_b_decls(bp), src, d)
+      if fglobal_is(fg) and ast::local_is_mut(src, d.name_start) { ib_store_float_global(bp, a, di, d, fg, v); return }
       if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) {
         lts := ast::local_type_span(src, d.name_start, d.name_len)
         ## `ib_field_ks`: a brand or alias over a kernel integer is that integer, and over an `f64` that float.
@@ -10412,6 +10464,11 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
     ffo : Option(i64) = ib_lit_fold_in(bp, e, true)
     match ffo { Some(fv) => { return ib_float_int(bp, a, e, k) }; None => {} }
   }
+  ## So is a name of a module constant, or of its struct's field, whose value is one (#574).
+  if kty_is_float(k.ty) and not vty_is_lit(t) {
+    cio : Option(i64) = ib_const_int(bp, e)
+    match cio { Some(ci) => { cbits : Option(i64) = fd_int_bits(a, ci, kty_eq(k.ty, Kty.KF64)); return ib_fconst(bp, a, e, k, cbits) }; None => {} }
+  }
   ## A literal `0` in a pointer position (Types §3.1: the null pointer constant). sema_vty_ctx does
   ## not push VcPtr (doing so exposes latent overload-resolution bugs as disagrees, #1954), so a null
   ## literal in a struct field, call argument, or annotated binding still carries VcLit; the builder
@@ -10436,6 +10493,90 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
   }
   v := ib_bx(bp, a, e)?
   ib_coerce(bp, a, v, k, e)
+}
+## The integer literal the immutable module value `K` (`e` is `K`) or its struct literal's field (`K.f`)
+## holds, else None. The name resolves as `ib_bx_var` resolves it: a local of that name shadows the module's.
+ib_const_int := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      gdo : Option(u64) = ib_const_decl(bp, s, n)
+      match gdo {
+        Some(x) => { d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x))); ib_num_value(d.value) }
+        None => { Option(i64).None }
+      }
+    }
+    Expr::Field(b, fs, fl) => { ib_const_int_field(bp, b, fs, fl) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { Option(i64).None }
+  }
+}
+## The immutable module value the name `[s, s+n)` reads, else None.
+ib_const_decl := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
+  mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)
+  match gd {
+    Some(x) => {}
+    None => {
+      b : IbBind = ib_lookup(bp, s, n)
+      match b {
+        BdNone => { gd = ib_global_decl(bp, s, n) }
+        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => {}
+      }
+    }
+  }
+  match gd {
+    Some(x) => {
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+      if ast::local_is_mut(ib_b_src(bp), d.name_start) or not expr_present(d.value) { return Option(u64).None }
+    }
+    None => {}
+  }
+  gd
+}
+## The integer literal field `[fs, fs+fl)` of the module struct constant `b` names holds, else None. A
+## struct literal's arguments stand in declaration order (`ib_agg_lit`), so the two lists are walked together.
+ib_const_int_field := fn(bp : ptr(mut IbB), b : ptr(Expr), fs : usize, fl : usize) -> Option(i64) {
+  mut gd : Option(u64) = Option(u64).None
+  match deref(b) {
+    Expr::Var(s, n) => { gd = ib_const_decl(bp, s, n) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  mut value : Option(i64) = Option(i64).None
+  match gd {
+    Some(x) => {
+      src := ib_b_src(bp)
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+      if not lower_ctx::expr_is_struct_lit(d.value) { return value }
+      sdi := lower_layout::struct_decl_of(ib_b_decls(bp), src, lower_ctx::expr_struct_lit_ns(d.value), lower_ctx::expr_struct_lit_nl(d.value))
+      if sdi < 0 { return value }
+      sd : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(sdi)))
+      mut f := sd.fields_head
+      mut g : Option(ptr(mut Arg)) = ib_struct_lit_args(d.value)
+      loop {
+        match f {
+          Some(fq) => {
+            fd := deref(ast::fld_p(fq))
+            match g {
+              Some(gq) => {
+                ga := deref(arg_p(gq))
+                if lower_ctx::streq(src, fd.ns, fd.nl, fs, fl) { value = ib_num_value(ga.e) }
+                g = ga.next
+              }
+              None => { break }
+            }
+            f = fd.next
+          }
+          None => { break }
+        }
+      }
+    }
+    None => {}
+  }
+  value
 }
 ## Did sema leave an expression's type unrecorded, or record only that it is a literal no context typed?
 ib_vty_untyped := fn(t : VTy) -> bool {

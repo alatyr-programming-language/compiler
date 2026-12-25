@@ -657,6 +657,7 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
       has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
+        or sx_float_cell(x, g)
       if not has_cell or not global_needs_storage(x.src, g) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
@@ -665,6 +666,11 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
     }
     None => { false }
   }
+}
+## Is `g` a float constant's module value, whose cell the data emitter writes as one `f64` word?
+sx_float_cell := fn(x : SxX, g : Decl) -> bool {
+  fg : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(x.decls, x.src, g)
+  ir::fglobal::fglobal_is(fg)
 }
 ## An ADDRESS operand into `r`: a `ptr` vreg's value, or a frame object's address.
 sx_base := fn(in out sb : rt::StrBuf, x : SxX, r : SxR, k : ir::OpndK, v : i64) -> bool {

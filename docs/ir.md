@@ -420,6 +420,12 @@ on NaN and out of range in checked code (Concurrency §7.7); inside `unchecked` 
 `bitcast` between a float and an integer of its width is `bits`. `f32(x)` of an `f64` is refused: the
 specification answers an out-of-range one two ways (spec#287).
 
+A module value of a float type is a constant whose bits `src/ir/fglobal.al` computes from the source text: a
+floating-point literal, an integer one the format holds, either negated, or a brand constructor over one. An
+immutable value is that constant where it is read. A `mut` one is a cell of one word holding an `f64`, for an
+`f32` too (`fext` before the store, `fdemote` after the load), which is what the legacy emitter reads and
+writes; x86_64's data emitter lays the word down from the same computation (`emit_float_global_cell`).
+
 A call the builder does not build is refused with the cause that stopped it, one `call: …` label per
 cause (#1733), so the census ranks them: the callee is generic, an overload set, a built-in, a value
 rather than a declaration, a qualified or method form left unresolved, a type's name, a `defer` marker
