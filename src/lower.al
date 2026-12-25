@@ -5466,29 +5466,146 @@ emit_byte_array_lit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : pt
   push_str(sb, "  pushq %rax\n")
 }
 
-## #1345 — is the argument `e` a `deref` of a COMPUTED pointer (`f(deref(at(p, i)))`) for a struct or enum
-## parameter? Such a parameter, a folded `Option(ptr(T))` included, takes the ADDRESS of the value, which
-## is the pointer itself. The pointee's type is not written at the argument, so the parameter's declared
-## type answers; `deref_ptr_agg_arg` answers for a pointer held in a variable or a field.
-deref_computed_agg_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, cx : ptr(LCtx)) -> bool {
-  inner : ptr(Expr) = deref_inner(e)
-  if inner == e { return false }
-  match deref(inner) {
-    Expr::Call | Expr::Bitcast | Expr::Unchecked => { }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
-      | Expr::FnRef | Expr::Loop => { return false }
+## #1345 — a call argument that reads a value through a COMPUTED pointer: `deref(<call>)`,
+## `deref(<bitcast>)`, or any `unchecked deref(p)`. `p` is the pointer expression, `unch` whether it is
+## evaluated in the unchecked mode. A plain `deref` of a variable or a field is `deref_ptr_agg_arg`'s.
+DerefArg := struct { p : ptr(Expr), unch : bool }
+deref_arg_parts := fn(e : ptr(Expr)) -> Option(DerefArg) {
+  mut q : ptr(Expr) = e
+  mut unch := false
+  match deref(e) {
+    Expr::Unchecked(i) => { q = i; unch = true }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
-  pt := callee_param_ty_span(cx.decls, cidx, pidx)
-  struct_decl_of(cx.decls, cx.src, pt.s, pt.n) >= 0 or enum_decl_of(cx.decls, cx.src, pt.s, pt.n) >= 0
+  inner : ptr(Expr) = deref_inner(q)
+  if inner == q { return Option(DerefArg).None }
+  match deref(inner) {
+    Expr::Call | Expr::Bitcast | Expr::Unchecked => {}
+    Expr::Var | Expr::Field => { if not unch { return Option(DerefArg).None } }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
+      | Expr::Loop => { return Option(DerefArg).None }
+  }
+  Option(DerefArg).Some(DerefArg(p = inner, unch = unch))
+}
+
+## Does every type argument of the type at `[s, s+n)` name a type that exists outside a generic body? A
+## bare type parameter does not, so an instance written with one (`Box(T)`) has no size here.
+type_args_known := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
+  bn := base_type_name(cx.src, s, n)
+  mut k : usize = 0
+  loop {
+    ta := typearg_at(cx.src, bn.s, bn.n, k)
+    if ta.n == 0 { break }
+    tb := base_type_name(cx.src, ta.s, ta.n)
+    nm := str_at((cx.src + tb.s), tb.n)
+    ## a pointer is one word whatever it points at
+    if nm != "ptr" and nm != "str" and nm != "bool" and nm != "char" and nm != "f32" and nm != "f64" and not lower_layout::scalar_name_is_int_conv(nm) {
+      if struct_decl_of(cx.decls, cx.src, tb.s, tb.n) < 0 and enum_decl_of(cx.decls, cx.src, tb.s, tb.n) < 0 { return false }
+      if not type_args_known(ta.s, ta.n, cx) { return false }
+    }
+    k += 1
+  }
+  true
+}
+
+## The words of a value of parameter `pidx` of the callee at `cidx`, when this call gives the parameter a
+## struct or enum type: the declared type, read in the callee's module, or the type argument the call
+## passes for a parameter declared `T`. A folded `Option(ptr(T))` is its one word. 0 for any other type and
+## for one whose size cannot be told here: a generic instance over a type parameter, or a generic callee
+## whose type arguments are inferred (`erased` false), where `pidx` does not count them.
+call_param_agg_words := fn(args_head : Option(ptr(mut Arg)), erased : bool, cidx : i64, pidx : usize, cx : ptr(LCtx), a : rt::Arena) -> usize {
+  if cidx < 0 { return 0 }
+  generic := tparam_count(cx.decls, cidx, cx.src, a) > 0
+  if generic and not erased { return 0 }
+  mut ty := callee_param_ty_span(cx.decls, cidx, pidx)
+  if generic {
+    pos := callee_param_pos(cx.decls, usize(cidx), cx.src, ty.s, ty.n, a)
+    if pos >= 0 {
+      ta := type_arg_full_at(args_head, usize(pos), cx.decls, cx.src, a)
+      ty = inst_tparam_cx(ta.s, ta.n, cx)
+      if ty.n == 0 or not type_args_known(ty.s, ty.n, cx) { return 0 }
+      return agg_type_words(ty, cx, a)
+    }
+    if not type_args_known(ty.s, ty.n, cx) { return 0 }
+  }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(cidx))))
+  sv := lower_layout::enter_decl_module(d.mod_start, d.mod_len)
+  w := agg_type_words(ty, cx, a)
+  lower_layout::leave_decl_module(sv)
+  w
+}
+agg_type_words := fn(ty : CSpan, cx : ptr(LCtx), a : rt::Arena) -> usize {
+  if ty.n == 0 { return 0 }
+  if is_niche_folded(cx.src, ty.s, ty.n) { return 1 }
+  bn := base_type_name(cx.src, ty.s, ty.n)
+  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { return struct_words(cx.decls, cx.src, ty.s, ty.n, a) }
+  if enum_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { return 1 + enum_type_payload_words(cx.decls, cx.src, ty.s, ty.n, a) }
+  0
+}
+
+## Is parameter `pidx` of the callee at `cidx` bound to the caller's place (`out` / `in out`)?
+callee_param_by_place := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> bool {
+  if cidx < 0 { return false }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  mut pp := d.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if k == pidx { return ast::param_by_place(pm) }
+        k += 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## Pass the struct or enum of `nw` words that `da` reads through its pointer. An `in out` parameter takes
+## the pointer itself, the caller's place. An `in` parameter is a value (Functions §4.1), so it takes the
+## address of a copy made here, when the argument is evaluated: neither a later argument nor the callee
+## writing through another pointer changes it.
+emit_deref_agg_arg := fn(da : DerefArg, by_place : bool, nw : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  ov := cx.vchk
+  if da.unch { cx.vchk = false }
+  emit_gas(da.p, sb, cx, a, nl)
+  cx.vchk = ov
+  if by_place { return }
+  push_str(sb, "  popq %r11\n")
+  base := agg_alloc_words(cx, nw)
+  for k in 0..nw {
+    push_str(sb, "  movq ")
+    push_int(sb, i64(k * 8))
+    push_str(sb, "(%r11), %rcx\n  movq %rcx, -")
+    push_frame_word(sb, usize(base), k)
+    push_str(sb, "(%rbp)\n")
+  }
+  bent := SlotEntry(ns = 0, nl = 0, off = usize(base), sns = 0, snl = 0, ek = 2, estride = 1, eek = 0, is_ref = false)
+  emit_agg_base_addr(bent, sb)
+  push_str(sb, "  pushq %rax\n")
+}
+
+## The words `emit_deref_agg_arg` passes for the argument `e`, or 0 when it is not such an argument.
+deref_agg_arg_words := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), erased : bool, cidx : i64, pidx : usize, cx : ptr(LCtx), a : rt::Arena) -> usize {
+  if cx.agg_tmp < 0 { return 0 }
+  match deref_arg_parts(e) {
+    Some(_d) => { call_param_agg_words(args_head, erased, cidx, pidx, cx, a) }
+    None => { 0 }
+  }
 }
 
 ## The ONE per-parameter argument dispatch of `emit_call_args`, for its stack-arg and register-arg
 ## loops alike: an out-scalar parameter takes the argument's address, a folded `Option(ptr(T))`
 ## parameter a staged word, a byte-packed array parameter a staged byte block (#795), and every other
 ## argument the shape-driven `emit_arg`.
-emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+emit_param_arg := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), erased : bool, cidx : i64, pidx : usize, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
   if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
@@ -5497,10 +5614,16 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in 
     emit_folded_arg(e, sb, cx, a, nl)
   } else if array_lit_info(e).is_a and cx.agg_tmp >= 0 and is_byte_array_eek(callee_byte_array_param_eek(cidx, pidx, cx)) {
     emit_byte_array_lit_arg(e, sb, cx, a, nl)
-  } else if deref_computed_agg_arg(e, cidx, pidx, cx) {
-    emit_gas(deref_inner(e), sb, cx, a, nl)
   } else {
-    emit_arg(e, sb, cx, a, nl, tmp_off)
+    dw := deref_agg_arg_words(e, args_head, erased, cidx, pidx, cx, a)
+    if dw > 0 {
+      match deref_arg_parts(e) {
+        Some(da) => { emit_deref_agg_arg(da, callee_param_by_place(cx.decls, cidx, pidx), dw, sb, cx, a, nl) }
+        None => {}
+      }
+    } else {
+      emit_arg(e, sb, cx, a, nl, tmp_off)
+    }
   }
 }
 
@@ -5667,6 +5790,20 @@ emit_out_scalar_arg := fn(e : ptr(Expr), byte_param : bool, in out sb : strbuf::
   }
 }
 
+## Does the call read any of its `nvals` value arguments through `emit_deref_agg_arg`?
+call_copies_deref_arg := fn(args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, nvals : usize, cidx : i64, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  for i in 0..nvals {
+    si := arg_src_idx(i, skip, skip2, skip3)
+    if deref_agg_arg_words(arg_expr_at(args_head, si, a), args_head, skip >= 0, cidx, si, cx, a) > 0 { return true }
+  }
+  false
+}
+push_staged_arg := fn(stage : i64, i : usize, in out sb : strbuf::StrBuf) {
+  push_str(sb, "  pushq -")
+  push_frame_word(sb, usize(stage), i)
+  push_str(sb, "(%rbp)\n")
+}
+
 emit_call_args := fn(args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, nvals : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
   a := arena_of(cx)
   ## AGGREGATE-VALUE args (§8, no silent miscompiles): each struct/enum/tuple LITERAL or struct-RETURNING
@@ -5699,17 +5836,35 @@ emit_call_args := fn(args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, 
   ## alignment pad (one word) when the stack-arg count is odd
   if align_pad_shift(nvals, sc_shift) != 0 { push_str(sb, "  subq $8, %rsp\n") }
   ## stack args (indices 6..nvals-1) pushed in REVERSE so arg7 lands at the lowest address
+  ##
+  ## #1345 — a call with stack arguments that copies one out of a pointer evaluates every argument first,
+  ## left to right (Functions §5.4), each into a word of the pool: the copy must see the writes of the
+  ## arguments before it and none of the later ones. Every other call keeps the order it had.
+  staged := nvals > reg_cap and call_copies_deref_arg(args_head, skip, skip2, skip3, nvals, cidx, cx, a)
+  mut stage : i64 = 0
+  if staged {
+    stage = agg_alloc_words(cx, nvals)
+    for i in 0..nvals {
+      si := arg_src_idx(i, skip, skip2, skip3)
+      emit_param_arg(arg_expr_at(args_head, si, a), args_head, skip >= 0, cidx, si, str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
+      push_str(sb, "  popq -")
+      push_frame_word(sb, usize(stage), i)
+      push_str(sb, "(%rbp)\n")
+    }
+  }
   mut k := nvals
   while k > reg_cap {
     k = k - 1
+    if staged { push_staged_arg(stage, k, sb); continue }
     ea := arg_expr_at(args_head, arg_src_idx(k, skip, skip2, skip3), a)
-    emit_param_arg(ea, cidx, arg_src_idx(k, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
+    emit_param_arg(ea, args_head, skip >= 0, cidx, arg_src_idx(k, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
   }
   ## register args (indices 0..min(nvals,6)-1): lower onto the stack, then pop in reverse
   nreg := if nvals > reg_cap { reg_cap } else { nvals }
   for i in 0..nreg {
+    if staged { push_staged_arg(stage, i, sb); continue }
     ra := arg_expr_at(args_head, arg_src_idx(i, skip, skip2, skip3), a)
-    emit_param_arg(ra, cidx, arg_src_idx(i, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
+    emit_param_arg(ra, args_head, skip >= 0, cidx, arg_src_idx(i, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
   }
   ## Pop the register args (in reverse — top of stack = the last arg) into their SysV registers.
   ## INTEGER-ONLY callees (the entire self-host source + any all-int call) take the byte-identical

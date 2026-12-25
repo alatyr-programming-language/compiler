@@ -285,7 +285,7 @@
 #     test/ir_try_agg_payload.al                         legacy build 1   default run 42   (#2183)
 #
 # It was 50 and it is 49 because #1345 is fixed (scripts/ir_diff.sh on e9c8fc66, native x86_64): legacy
-# x86 passes the address `deref(<call>)` reads through, so `test/ir_deref_agg_call.al` (above, legacy
+# x86 passes a copy of what `deref(<call>)` reads, so `test/ir_deref_agg_call.al` (above, legacy
 # run 139) answers 42 on both paths and left the list. No row joined it.
 #
 # Lowering the number means fixing a row, not editing this file.
