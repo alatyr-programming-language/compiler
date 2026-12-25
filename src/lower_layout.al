@@ -1108,7 +1108,7 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         res = i64(i)
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
@@ -1181,7 +1181,7 @@ type_decl_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, ns, nl)
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, ns, nl)
          and type_mod_head_matches(src, d.mod_start, d.mod_len, hs, hl) { res = i64(i) }
     }
   }
@@ -1277,7 +1277,7 @@ type_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     j = j + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
         if r > best { best = r }
@@ -1347,12 +1347,14 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   struct_decl_of_from(decls, src, s, n, 0)
 }
 struct_decl_of_from := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, depth : usize) -> i64 {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: the cache is keyed by the naming module of THIS span, which is what the answer depends on.
   nmod := type_naming_at(src, s)
-  if _sdc_n[h] == n and _sdc_src[h] == src and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
+  if _sdc_n[h] == n and _sdc_src[h] == srcw and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
      and streq(src, _sdc_s[h], _sdc_n[h], s, n) and same_path_head(src, _sdc_s[h], _sdc_n[h], s, n) { return _sdc_i[h] }
   nm := name_tail(src, s, n)
   sqh := type_path_head(src, s, n)
@@ -1400,7 +1402,7 @@ struct_decl_of_from := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   ## Otherwise an alias stands in only when no struct of the name exists: resolve its RHS (tail name).
   if alias_wins and depth < ALIAS_HOPS { res = struct_decl_of_from(decls, src, alias_ts, alias_tl, depth + 1) }
   else if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 2, "struct") }
-  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = src; _sdc_i[h] = res
+  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = srcw; _sdc_i[h] = res
   match nmod {
     Some(m) => { _sdc_ms[h] = m.s; _sdc_ml[h] = m.l; _sdc_ctx[h] = true }
     None => { _sdc_ms[h] = 0; _sdc_ml[h] = 0; _sdc_ctx[h] = false }
@@ -5913,12 +5915,14 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   enum_decl_of_from(decls, src, s, n, 0)
 }
 enum_decl_of_from := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, depth : usize) -> i64 {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: keyed by the naming module of THIS span, as `struct_decl_of` is.
   nmod := type_naming_at(src, s)
-  if _edc_n[h] == n and _edc_src[h] == src and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
+  if _edc_n[h] == n and _edc_src[h] == srcw and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
      and streq(src, _edc_s[h], _edc_n[h], s, n) and same_path_head(src, _edc_s[h], _edc_n[h], s, n) { return _edc_i[h] }
   nm := name_tail(src, s, n)
   eqh := type_path_head(src, s, n)
@@ -5958,7 +5962,7 @@ enum_decl_of_from := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   ## generic callers recover the full RHS through alias_rhs below.
   if alias_wins and depth < ALIAS_HOPS { res = enum_decl_of_from(decls, src, alias_ts, alias_tl, depth + 1) }
   else if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 3, "enum or union") }
-  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = src; _edc_i[h] = res
+  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = srcw; _edc_i[h] = res
   match nmod {
     Some(m) => { _edc_ms[h] = m.s; _edc_ml[h] = m.l; _edc_ctx[h] = true }
     None => { _edc_ms[h] = 0; _edc_ml[h] = 0; _edc_ctx[h] = false }
