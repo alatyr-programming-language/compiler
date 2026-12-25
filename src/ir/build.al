@@ -1863,15 +1863,56 @@ ib_sig_resolves_here := fn(bp : ptr(mut IbB), d : Decl) -> bool {
   }
   true
 }
+## What `call_c` carries of an `@extern` declaration: not generic, at most `call_c_max` parameters, each one
+## integer-class word passed by value (no float, aggregate or `out` parameter), and such a result or none. A
+## C variadic's rest (`args : ...`, Functions §7.3) has no type to judge here: each argument it takes is
+## judged at the call. The instruction keeps the declaration's types on its argument and result vregs, so a selector
+## applies its target's C ABI and decides who extends a narrow integer.
+ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_generic or d.arity > call_c_max() { return false }
+  if d.ret_tl != 0 and not ib_callc_ty_ok(decls, src, d.ret_ts, d.ret_tl) { return false }
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        rest := lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+        if not rest and (pm.pmode != 0 or not ib_callc_ty_ok(decls, src, pm.ts, pm.tl)) { return false }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+ib_callc_ty_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  ko : Option(IbKS) = ib_type_ks(decls, src, s, n)
+  match ko { Some(k) => { call_c_ty_ok(k.ty) }; None => { false } }
+}
+## Whether the call of the `@extern` declaration `d` is built. Only a program with no legacy function has a
+## selector for `call_c` today (`aarch64-ir`, #2208); another target turns it on here.
+ib_callc_on := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  ap_all_ir() and ib_callc_sig_ok(decls, src, d)
+}
+## An argument the rest of a C variadic takes: at its own type, and an untyped integer literal at the
+## target's native signed integer. Its slot is canonical, so C's default promotion to `int` is already done.
+ib_callc_rest_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -> Option(VRegId) {
+  mut k : IbKS = ib_ks_i64(Sgn.SgS)
+  if not vty_is_lit(sty_get_cur(ae)) { k = ib_ty(bp, ae)? }
+  if not call_c_ty_ok(k.ty) { return ib_no(bp, ae, NyWhy.NwOutside) }
+  ib_value_at(bp, a, ae, k)
+}
 ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-  ## Only an Alatyr function with a body is called through the Alatyr convention; a syscall or an extern
-  ## is slice 2's `syscall` / `call_c`. More than 16 value arguments are outside the builder's subset;
+  ## Only an Alatyr function with a body is called through the Alatyr convention; an extern is a `call_c`.
+  ## More than 16 value arguments are outside the builder's subset;
   ## each selector has its own limit (x86_64: 6 register args; stack passing is a later slice).
-  if d.arity != na { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if na > 16 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
-  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
+  ext := lower::extern_symbol(src, d.name_start, d.name_len).n != 0
+  va := ext and lower_attrs::decl_is_variadic(d, src, a)
+  if d.arity != na and not (va and na + 1 >= d.arity) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+  if na > 16 or va and na > call_c_max() { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if ext and not ib_callc_on(ib_b_decls(bp), src, d) {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
   }
@@ -1880,7 +1921,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ## another module whose signature names a struct or enum that does not mean the same declaration from
   ## here, or that is ambiguous from here, is not called from the IR: the caller stays legacy, rather
   ## than resolve another module's `Error` or reject a valid program as ambiguous (#1731's review, B1).
-  if not ib_sig_resolves_here(bp, d) {
+  ## A variadic's rest is no type to resolve, and `call_c` admits no struct or enum anywhere else.
+  if not va and not ib_sig_resolves_here(bp, d) {
     ib_refuse_expr(bp, e, NyWhy.NwOutside)
     return CallOut.CoRefused
   }
@@ -1918,9 +1960,12 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
         match pp {
           Some(pq) => {
             pm := deref(param_p(pq))
-            avo : Option(VRegId) = ib_arg(bp, a, e, d, pm, ga.e)
+            rest := va and lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+            mut avo : Option(VRegId) = Option(VRegId).None
+            if rest { avo = ib_callc_rest_arg(bp, a, ga.e) } else { avo = ib_arg(bp, a, e, d, pm, ga.e) }
             match avo { Some(av) => { k1 := wb_push(args, a, usize(av)) }; None => { return CallOut.CoRefused } }
-            pp = pm.next
+            ## The rest is the last parameter and takes every argument left.
+            if not rest { pp = pm.next }
           }
           None => { return CallOut.CoRefused }
         }
@@ -1942,7 +1987,9 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     }
   }
   f := ib_b_f(bp)
-  mut it := inst0(Op.OpCall)
+  mut op := Op.OpCall
+  if ext { op = Op.OpCallC }
+  mut it := inst0(op)
   dnm := str_at((src + d.name_start), d.name_len)
   sym := prog_sym(ib_b_p(bp), a, di, dnm.ptr, dnm.len)
   ocallee := o_sym(sym)
@@ -2006,7 +2053,8 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallOverload)
     return CallOut.CoRefused
   }
-  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern); return CallOut.CoRefused }
+  ## An instance has no C symbol: `ib_callc_sig_ok` refuses every generic extern.
+  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 and not ib_callc_on(decls, src, d) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern); return CallOut.CoRefused }
   ## The legacy emitter routes a generic call to a non-generic function of the same name when the
   ## arguments fit it (`lower::nongen_type_match`), a choice made from the argument's shape; the IR call
   ## would name the generic's instance instead. Any such namesake, in any module, refuses the call.
