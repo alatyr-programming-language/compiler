@@ -978,6 +978,13 @@ ib_canon := fn(v : i64, k : IbKS) -> i64 {
   i64(low)
 }
 
+## The canonical word of `v` at the value type `t`, for a selector that evaluates a constant itself. None
+## for a type that is not a kernel scalar.
+pub vty_canon := fn(v : i64, t : VTy) -> Option(i64) {
+  k := ib_vty_ks(t)?
+  Option(i64).Some(ib_canon(v, k))
+}
+
 ## A name: the innermost local binding, else a module constant or immutable global. Its type is sema's
 ## record of this use, and it must be the binding's own (both are sema's).
 ib_bx_var := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usize, n : usize) -> Option(VRegId) {

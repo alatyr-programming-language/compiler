@@ -4867,6 +4867,8 @@ pub vty_agg := fn() -> VTy { VTy(cls = VCls.VcAgg, bytes = 0, sg = Sgn.SgNone) }
 vcls_known := fn(c : VCls) -> bool {
   match c { VcInt | VcBool | VcPtr | VcFloat | VcAgg => { true }; VcAbsent | VcUnknown | VcLit => { false } }
 }
+## `v` in the canonical form of `t` (docs/ir.md §3.2), as the builder writes a literal (`build::vty_canon`).
+pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
 ## Is `t` a pointer record? Sema's MEM-17 typing and the builder's `p + n` ask it (#2055).

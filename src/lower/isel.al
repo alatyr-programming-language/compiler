@@ -497,11 +497,13 @@ sx_sym_decl := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(ptr(Decl)) {
 }
 ## `addr @g` of a module scalar: the address of the `.data` cell `emit_program` gives it, under the
 ## legacy global naming (`emit_mangled_def`, as `emit_global_label` spells it). A symbol without such a
-## cell — an immutable scalar the legacy emitter inlines — is refused.
+## cell whose value is not a certain word is refused.
 ##
 ## `addr @str<k>` of a `str` literal (#1576): the address of its bytes, which `sx_lits` emits after
 ## the function under `sx_lit_lbl`.
-sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+##
+## #1992: a constant without a cell is read from one the function writes for it (`sx_const_cell`).
+sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usize, a : rt::Arena) -> bool {
   if ir::opndk_is_lit(ir::i_ak(ip)) {
     sx_put(sb, "  leaq ")
     sx_lit_lbl(sb, x, usize(ir::i_av(ip)))
@@ -512,6 +514,7 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
   match gdo {
     Some(gq) => {
       g : Decl = deref(gq)
+      if g.kind == lower_layout::DECL_KIND_VALUE and not g.is_fn and not global_needs_storage(x.src, g) { return sx_const_cell(sb, x, ip, i, g, a) }
       ## #1960: a folded `Option(ptr(T))` global is one word at its label too (the data emitter's `global_folded_span` arm).
       ## #1639: a struct global laid out as a run of one-word cells (`global_word_struct_cells`) is
       ## addressable too: `addr @G` names its first cell, and a field access adds the field's `8 * i`.
@@ -530,6 +533,27 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
     None => { false }
   }
 }
+## `addr @g` of a module constant `emit_program` gives no cell: its value (`x86_const_value`) in `.rodata`,
+## under `.Lxir<fn>_c<i>` for the instruction `i` that names it. A narrow read takes the word's low bytes,
+## which are the value at that width.
+sx_const_cell := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usize, g : Decl, a : rt::Arena) -> bool {
+  vo : Option(i64) = x86_const_value(x.decls, x.src, g, a, 0)
+  match vo {
+    Some(v) => {
+      sx_put(sb, "  .pushsection .rodata\n  .balign 8\n")
+      sx_const_lbl(sb, x, i)
+      ## Two halves, low first: `sx_int` of the least i64 would negate it.
+      ## unchecked-ok: the word's bit pattern, read unsigned to split it; every i64 has one.
+      u := unchecked bitcast(usize, v)
+      sx_put(sb, ":\n  .long "); sx_u(sb, u % 4294967296); sx_put(sb, ", "); sx_u(sb, u / 4294967296); sx_put(sb, "\n  .popsection\n  leaq ")
+      sx_const_lbl(sb, x, i)
+      sx_put(sb, "(%rip), %rax\n")
+      sx_strax(sb, ip)
+    }
+    None => { false }
+  }
+}
+sx_const_lbl := fn(in out sb : rt::StrBuf, x : SxX, i : usize) { sx_put(sb, ".Lxir"); sx_u(sb, x.fid); sx_put(sb, "_c"); sx_u(sb, i) }
 ## An ADDRESS operand into `r`: a `ptr` vreg's value, or a frame object's address.
 sx_base := fn(in out sb : rt::StrBuf, x : SxX, r : SxR, k : ir::OpndK, v : i64) -> bool {
   match k {
@@ -1109,7 +1133,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
       sx_move(sb, ip)
     }
     OpCmp => { sx_cmp(sb, x, ip) }
-    OpAddrSym => { sx_addr(sb, x, ip) }
+    OpAddrSym => { sx_addr(sb, x, ip, i, a) }
     OpLoad => { sx_load(sb, x, ip) }
     OpStore => { sx_store(sb, x, ip) }
     OpAddrFrame => { sx_addr_frame(sb, x, ip) }

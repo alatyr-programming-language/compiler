@@ -220,6 +220,7 @@ aarch64	test/ir_brand_fields.al	run/133	#1197
 aarch64	test/ir_byte_ptr_field.al	run/133	#1188
 aarch64	test/ir_byte_struct_cross.al	run/133	#1191
 aarch64	test/ir_bytes_view.al	run/133	#1861
+aarch64	test/ir_const_word.al	run/133	#1189
 aarch64	test/ir_deref_agg_call.al	run/133	#1727
 aarch64	test/ir_deref_agg_read.al	run/133	#1188
 aarch64	test/ir_deref_expr_place.al	run/133	#1188
@@ -885,6 +886,7 @@ riscv64	test/ir_brand_fields.al	run/133	#1197
 riscv64	test/ir_byte_ptr_field.al	run/133	#1188
 riscv64	test/ir_byte_struct_cross.al	run/133	#1191
 riscv64	test/ir_bytes_view.al	run/133	#1861
+riscv64	test/ir_const_word.al	run/133	#1189
 riscv64	test/ir_deref_agg_call.al	run/133	#1727
 riscv64	test/ir_deref_agg_read.al	run/133	#1188
 riscv64	test/ir_deref_expr_place.al	run/133	#1188
@@ -1554,6 +1556,7 @@ wasm	test/ir_brand_fields.al	run/134	#1197
 wasm	test/ir_byte_ptr_field.al	run/134	#1188
 wasm	test/ir_byte_struct_cross.al	run/134	#1191
 wasm	test/ir_bytes_view.al	run/134	#1861
+wasm	test/ir_const_word.al	run/134	#1204
 wasm	test/ir_deref_agg_read.al	run/134	#1188
 wasm	test/ir_deref_expr_place.al	run/134	#1188
 wasm	test/ir_deref_expr_store.al	run/134	#1188

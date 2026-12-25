@@ -11282,6 +11282,10 @@ $abi_c_drive" 'struct S { unsigned a, b; }; extern void al_f(struct S *); long d
 check_abi_c_place struct_words "S := struct { mut a : u64, mut b : [i64; 2] }
 @export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b[1] = 3 }
 $abi_c_drive" 'struct S { long a, b[2]; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, {0, 0}}, {9, {9, 9}}}; al_f(t); return t[0].a == 1 && t[0].b[1] == 3 ? (t[1].a == 9 ? 42 : 100) : 1; }' 42
+## #1992: a module constant with a computed initializer has no `.data` cell; the function that reads it
+## evaluates it into a read-only one.
+run_x86 ir_const_word 42
+check_ir_took ir_const_word chain wrap quot narrow wrapped query main
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
