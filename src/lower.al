@@ -5466,31 +5466,26 @@ emit_byte_array_lit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : pt
   push_str(sb, "  pushq %rax\n")
 }
 
-## #1345 — a call argument that reads a value through a COMPUTED pointer: `deref(<call>)`,
-## `deref(<bitcast>)`, or any `unchecked deref(p)`. `p` is the pointer expression, `unch` whether it is
-## evaluated in the unchecked mode. A plain `deref` of a variable or a field is `deref_ptr_agg_arg`'s.
-DerefArg := struct { p : ptr(Expr), unch : bool }
-deref_arg_parts := fn(e : ptr(Expr)) -> Option(DerefArg) {
-  mut q : ptr(Expr) = e
+## #1345 — the pointer of a call argument that reads a value through a COMPUTED one: `deref(<call>)`,
+## `deref(<bitcast>)`, or any `unchecked deref(p)`, whose pointer is evaluated in the unchecked mode
+## (`is_unchecked_expr`). A plain `deref` of a variable or a field is `deref_ptr_agg_arg`'s.
+deref_arg_ptr := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
   mut unch := false
-  match deref(e) {
-    Expr::Unchecked(i) => { q = i; unch = true }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
-      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  mut q : ptr(Expr) = e
+  match unchecked_operand(e) {
+    Some(i) => { q = i; unch = true }
+    None => {}
   }
   inner : ptr(Expr) = deref_inner(q)
-  if inner == q { return Option(DerefArg).None }
+  if inner == q { return Option(ptr(Expr)).None }
   match deref(inner) {
-    Expr::Call | Expr::Bitcast | Expr::Unchecked => {}
-    Expr::Var | Expr::Field => { if not unch { return Option(DerefArg).None } }
+    Expr::Call | Expr::Bitcast | Expr::Unchecked => { return Option(ptr(Expr)).Some(inner) }
+    Expr::Var | Expr::Field => { if unch { return Option(ptr(Expr)).Some(inner) } }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
-      | Expr::Loop => { return Option(DerefArg).None }
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
   }
-  Option(DerefArg).Some(DerefArg(p = inner, unch = unch))
+  Option(ptr(Expr)).None
 }
 
 ## Does every type argument of the type at `[s, s+n)` name a type that exists outside a generic body? A
@@ -5568,14 +5563,14 @@ callee_param_by_place := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> b
   false
 }
 
-## Pass the struct or enum of `nw` words that `da` reads through its pointer. An `in out` parameter takes
-## the pointer itself, the caller's place. An `in` parameter is a value (Functions §4.1), so it takes the
-## address of a copy made here, when the argument is evaluated: neither a later argument nor the callee
-## writing through another pointer changes it.
-emit_deref_agg_arg := fn(da : DerefArg, by_place : bool, nw : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+## Pass the struct or enum of `nw` words read through the pointer `p`, which is evaluated unchecked when
+## `unch`. An `in out` parameter takes the pointer itself, the caller's place. An `in` parameter is a value
+## (Functions §4.1), so it takes the address of a copy made here, when the argument is evaluated: neither a
+## later argument nor the callee writing through another pointer changes it.
+emit_deref_agg_arg := fn(p : ptr(Expr), unch : bool, by_place : bool, nw : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   ov := cx.vchk
-  if da.unch { cx.vchk = false }
-  emit_gas(da.p, sb, cx, a, nl)
+  if unch { cx.vchk = false }
+  emit_gas(p, sb, cx, a, nl)
   cx.vchk = ov
   if by_place { return }
   push_str(sb, "  popq %r11\n")
@@ -5595,8 +5590,8 @@ emit_deref_agg_arg := fn(da : DerefArg, by_place : bool, nw : usize, in out sb :
 ## The words `emit_deref_agg_arg` passes for the argument `e`, or 0 when it is not such an argument.
 deref_agg_arg_words := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), erased : bool, cidx : i64, pidx : usize, cx : ptr(LCtx), a : rt::Arena) -> usize {
   if cx.agg_tmp < 0 { return 0 }
-  match deref_arg_parts(e) {
-    Some(_d) => { call_param_agg_words(args_head, erased, cidx, pidx, cx, a) }
+  match deref_arg_ptr(e) {
+    Some(_p) => { call_param_agg_words(args_head, erased, cidx, pidx, cx, a) }
     None => { 0 }
   }
 }
@@ -5617,8 +5612,8 @@ emit_param_arg := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), erased : b
   } else {
     dw := deref_agg_arg_words(e, args_head, erased, cidx, pidx, cx, a)
     if dw > 0 {
-      match deref_arg_parts(e) {
-        Some(da) => { emit_deref_agg_arg(da, callee_param_by_place(cx.decls, cidx, pidx), dw, sb, cx, a, nl) }
+      match deref_arg_ptr(e) {
+        Some(p) => { emit_deref_agg_arg(p, is_unchecked_expr(e), callee_param_by_place(cx.decls, cidx, pidx), dw, sb, cx, a, nl) }
         None => {}
       }
     } else {
