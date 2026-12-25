@@ -5765,7 +5765,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
       wkeva6 := rt::fd_str(2, " supplied — Types §9.4 gives an omitted component no value (there is no implicit zero-initialization); supply every component the variant declares")
     }
     else if multidim_array { wkmda := rt::fd_str(2, "a local [[u8; 2]; 2] or [[u64; 2]; 2] is not supported yet (nested fixed-array lowering is not safe)") }
-    else if private_const { wkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
+    else if private_const { wkv := rt::fd_str(2, sema::private_member_msg(base, span)) }
     else if enum_field_access { wkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { wscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { wscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
@@ -6792,7 +6792,9 @@ d_ovl_wat_separable := fn(da : Decl, db : Decl, src : ptr(u8)) -> bool {
 }
 
 ## The decl index + 1 of the fn a QUALIFIED callee span `[cs,cl)` names, as seen from the module
-## `[ms,ml)` that contains the call — else 0. Three bounded forms resolve:
+## `[ms,ml)` that contains the call — else 0. The head's first segment is a name of the calling module's
+## scope, resolved outwards (`lower_layout::head_module_at`, MOD-16, #1916), as check and x86_64 resolve it.
+## A head that names no module of the tree there takes one of three bounded forms:
 ##   • FULL path (`alloc::vec::push`) — `d_find_fn_decl` already matches tail-name + mangled module head.
 ##   • module ALIAS (`mm := std::math` then `mm::sqrt`) — the single-segment head is looked up among the
 ##     CALLING module's own alias decls (parser: a module alias is a kind-0/arity-0 decl whose `ret`
@@ -6805,9 +6807,17 @@ d_ovl_wat_separable := fn(da : Decl, db : Decl, src : ptr(u8)) -> bool {
 d_qual_target := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   cp := d_colon_pos(src, cs, cl)
   if cp < 0 { return 0 }
-  direct := d_find_fn_decl(cs, cl, decls, src)
-  if direct != 0 { return d_ovl_pick(decls, src, direct) }
   hl := usize(cp)                    ## module-head length (source form)
+  mut dv := decls
+  mut hs1 : usize = 0
+  mut hn1 : usize = 0
+  mut scoped := false
+  hm := lower_layout::head_module_at(ptr(dv), src, cs, hl)
+  match hm { Some(m) => { hs1 = m.s; hn1 = m.l; scoped = true }; None => {} }
+  if not scoped {
+    direct := d_find_fn_decl(cs, cl, decls, src)
+    if direct != 0 { return d_ovl_pick(decls, src, direct) }
+  }
   ts := cs + hl + 2                  ## tail fn-name span (past the `::`)
   tl := cl - hl - 2
   if tl == 0 { return 0 }
@@ -6815,7 +6825,8 @@ d_qual_target := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
   mut ehs := 0
   mut ehn := 0
   mut i : usize = 0
-  if d_colon_pos(src, cs, hl) >= 0 {
+  if scoped { ehs = hs1 ; ehn = hn1 }
+  else if d_colon_pos(src, cs, hl) >= 0 {
     ## Exactly one facade re-export: `facade::math::floor` → RHS `std::math`.
     one := d_one_reexport_module(src, cs, hl, decls)
     if one.n == 0 { return 0 }
@@ -7056,7 +7067,12 @@ d_qual_head_before := fn(src : ptr(u8), vs : usize) -> CSpan {
 d_find_value_decl := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   hd := d_qual_head_before(src, vs)
   if hd.n == 0 or vl == 0 { return 0 }
-  hl := hd.n
+  mut hs := hd.s
+  mut hl := hd.n
+  ## The head is a name of the reading module's scope, resolved outwards (`lower_layout::head_module_at`).
+  mut dv := decls
+  hm := lower_layout::head_module_at(ptr(dv), src, hd.s, hd.n)
+  match hm { Some(m) => { hs = m.s; hl = m.l }; None => {} }
   ts := vs
   tl := vl
   cnt := rt::vec_len(decls)
@@ -7065,7 +7081,7 @@ d_find_value_decl := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8)) 
   while i < cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.name_len == tl {
-      if str_at((src + d.name_start), d.name_len) == str_at((src + ts), tl) and d_mod_seg_eq(src, d.mod_start, d.mod_len, hd.s, hl) { r = i + 1 }
+      if str_at((src + d.name_start), d.name_len) == str_at((src + ts), tl) and d_mod_seg_eq(src, d.mod_start, d.mod_len, hs, hl) { r = i + 1 }
     }
     i += 1
   }
@@ -8701,7 +8717,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
       dwkeva6 := rt::fd_str(2, " supplied — Types §9.4 gives an omitted component no value (there is no implicit zero-initialization); supply every component the variant declares")
     }
     else if multidim_array { dwkmda := rt::fd_str(2, "a local [[u8; 2]; 2] or [[u64; 2]; 2] is not supported yet (nested fixed-array lowering is not safe)") }
-    else if private_const { dwkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
+    else if private_const { dwkv := rt::fd_str(2, sema::private_member_msg(base, span)) }
     else if enum_field_access { dwkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { dwscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { dwscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }

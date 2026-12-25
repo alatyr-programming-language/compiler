@@ -5591,6 +5591,30 @@ tool17_prelude_visibility_test() {
   rm -rf "$root"/*/target
 }
 
+## #1916, #1752 (Declarations §5, MOD-16): a constant behind a relative `::` head is the one of the innermost
+## scope that binds the head. `x` is declared at the root and under `a`, so inside `a` the name `x::N` is
+## `a::x::N` (30), and `y::K` (2) has no rival; `main` reads the root's `x::N` (10). Held here and not in
+## test/: the legacy x86_64 emitter refuses the constants, and scripts/ir_diff.sh compares every program of
+## test/ on both emitters.
+issue1916_const_heads_held_test() {
+  local d="$T/issue1916_const_heads_held_test" got
+  rm -rf "$d"
+  mkdir -p "$d/src/a" || { echo "FAIL issue1916_const_heads: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  printf 'pub N : u64 = 10\n' > "$d/src/x.al"
+  printf 'pub N : u64 = 30\n' > "$d/src/a/x.al"
+  printf 'pub K : u64 = 2\n' > "$d/src/a/y.al"
+  printf 'pub go := fn() -> u64 { x::N + y::K }\n' > "$d/src/a.al"
+  printf 'main := fn() -> u64 { a::go() + x::N }\n' > "$d/src/main.al"
+  ( cd "$d" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL issue1916_const_heads: build"; fail=1; return; }
+  _e2e_exec "$d/target/debug/prog" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure issue1916_const_heads "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   issue1916_const_heads: 42"; else echo "FAIL issue1916_const_heads: got $got want 42"; fail=1; fi
+}
+
 build_profile_flags_test() {
   # (1) fold bool flags + bare integer value
   pd="$T/e2e_pflags"; rm -rf "$pd"; mkdir -p "$pd/src"
@@ -9455,6 +9479,7 @@ interface_summary_test
 single_file_start_test
 manifest_limits_ceiling_test
 manifest_limits_qualified_package_test
+issue1916_const_heads_held_test
 build_profile_flags_test
 # a SINGLE-FILE package: package.al is the whole program - the entry, a helper fn and a mutable
 # global are all ROOT-LEVEL and therefore unprefixed.
@@ -10633,6 +10658,9 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
 check_ir_took ir37_ptr_byte_tier whole wk
+## #1862: a pointer-to-pointer `bitcast` is the operand's word. The value rides the fixture's `## expect:`
+## on all four backends; this row asserts the functions are the IR's on x86_64.
+check_ir_took ir_bitcast_ptr_ptr as_byte as_word as_rec same main
 ## A value `if` with a divergent (`panic`) branch, as a match arm's body, closes its region in the shared
 ## IR. The value rides the fixture's `## expect:`; this row asserts the functions are the IR's on x86_64
 ## (the parent failed the build: `IR verify V7` in `arm` and `tally`).
