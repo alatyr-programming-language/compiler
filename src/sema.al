@@ -10905,6 +10905,12 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     SEMA_CALLEE_AT = ncs.s
     return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
   }
+  ## #2193 — a value `loop`'s body is walked first: its `break` values' records are what the `break`-value
+  ## pass reads (`lbv_known_tag`).
+  if ir::sty_on() {
+    lpbad := sema_loop_record(e, decls, upto, src, a, locals, nloc)
+    if lpbad != 0 { return Result(Ty, CheckErr).Err(mismatch_err(lpbad, 0)) }
+  }
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
   if ir::sty_on() {
     match r {
@@ -11266,7 +11272,15 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
       SEMA_LAMBDA_BASE = was_base
       SEMA_CALLEE_AT
     }
-    ## a value `loop`'s body, which `check_expr` types only through its `break` values (#888)
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast | Expr::Loop => { 0 }
+  }
+}
+## A value `loop`'s body, which `check_expr` types only through its `break` values (#888). Answers what
+## `sema_lambda_record` does.
+sema_loop_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> usize {
+  match deref(e) {
     Expr::Loop(lb) => {
       mut lda := da_new(a, 16)
       SEMA_CALLEE_AT = 0
@@ -11275,7 +11289,7 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast => { 0 }
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { 0 }
   }
 }
 ## A use `[s, s+n)` inside a lambda body that resolves to the enclosing local declared at `dns` (no
@@ -13130,9 +13144,57 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::Bin(bop, bl, br) => { sema_spell_operator(bop, sema_spell_child(bl, locals, nloc, decls, src, a), decls, src) }
     ## `v.(f)` inside an iteration that binds `f` to a member (docs/ir-slice-1.md §8.4)
     Expr::CompField(cfb, cfi) => { sema_spell_compfield(cfb, cfi, locals, nloc, decls, src, a) }
+    ## a value `loop` has the type of the values its `break`s carry (Control Flow §7.2)
+    Expr::Loop(lb) => { sema_spell_breaks(lb, 0) }
     Expr::Num | Expr::BoolLit
-      | Expr::FloatLit | Expr::Lambda | Expr::FnRef | Expr::Loop => { sema_spell_none() }
+      | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { sema_spell_none() }
   }
+}
+## The first known spelling among the values of the `break`s that target the loop `depth` levels out of the
+## statement list `h` (`sema_vty_breaks`' walk, for the spelling).
+sema_spell_breaks := fn(h : Option(ptr(mut Stmt)), depth : usize) -> ir::TySpell {
+  mut s : Option(ptr(mut Stmt)) = h
+  loop {
+    match s {
+      Some(sq) => {
+        mut r : ir::TySpell = sema_spell_none()
+        match deref(stmt_p(Stmt, sq)) {
+          ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
+          Stmt::Break(bv, bd, nx) => { if bd == depth and unchecked bitcast(usize, bv) != 0 { r = sema_sty_spell_get(bv) } }
+          Stmt::If(c, th, el, nx) => {
+            r = sema_spell_breaks(th, depth)
+            if not sema_spell_known(r) { r = sema_spell_breaks(el, depth) }
+          }
+          Stmt::Match(sc, ah, nx) => {
+            mut arm : Option(ptr(mut Arm)) = ah
+            loop {
+              match arm {
+                Some(armq) => {
+                  if sema_spell_known(r) { break }
+                  am := deref(arm_p(armq))
+                  r = sema_spell_breaks(am.body_stmts, depth)
+                  arm = am.next
+                }
+                None => { break }
+              }
+            }
+          }
+          Stmt::Unchecked(b, nx) => { r = sema_spell_breaks(b, depth) }
+          Stmt::AllocWith(ae, b, nx) => { r = sema_spell_breaks(b, depth) }
+          Stmt::While(c, b, nx) => { r = sema_spell_breaks(b, depth + 1) }
+          Stmt::Loop(b, nx) => { r = sema_spell_breaks(b, depth + 1) }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => { r = sema_spell_breaks(b, depth + 1) }
+          Stmt::Assign | Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign
+            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf
+            | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange => {}
+        }
+        if sema_spell_known(r) { return r }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  sema_spell_none()
 }
 ## A value `match`'s spelling: the first arm value that has one (the checker agreed the arms' types).
 ## A child's spelling. The checker reads some bases without checking them as expressions (an indexed
@@ -15994,6 +16056,25 @@ sole_fn_ret_ty := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
   r
 }
 
+## The kind of a `break` value whose record `t` the loop body's walk made: its value type's, else the one its
+## recorded spelling names, else unknown (which imposes nothing on the other `break` values).
+lbv_record_tag := fn(e : ptr(Expr), t : ir::VTy, decls : ptr(rt::Vec), upto : usize, src : ptr(u8)) -> TyKind {
+  sp : ir::TySpell = sema_sty_spell_get(e)
+  if ir::spell_bytes_view(sp) { return TyKind.TyStr }
+  if ir::spell_ptr_layer(sp) { return TyKind.TyPtr }
+  if ir::spell_array(sp) { return TyKind.TyArray }
+  if sema_spell_text(sp) {
+    nt := resolve_ty(src, sp.s, sp.n, decls, upto)
+    if not kind_is_unknown(nt.kind) { return nt.kind }
+  }
+  c : ir::VCls = ir::vty_cls(t)
+  match c {
+    VcInt | VcLit => { TyKind.TyInt }
+    VcBool => { TyKind.TyBool }
+    VcPtr => { TyKind.TyPtr }
+    VcAbsent | VcUnknown | VcFloat | VcAgg => { TyKind.TyUnknown }
+  }
+}
 ## Infer a break value's known type when the literal-only fast path has no answer. The ordinary
 ## checker is reused with the completed function locals table, so Vars, calls, arithmetic, fields,
 ## and branch expressions participate without inventing a second type system. A checker error or an
@@ -16001,6 +16082,10 @@ sole_fn_ret_ty := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
 lbv_known_tag := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> TyKind {
   lit := lbv_lit_tag(e)
   if not kind_is_unknown(lit) { return lit }
+  ## #2193 — the body's own walk typed the value in its scope (Declarations §6.1), where a name the body
+  ## binds is not the outer local of that name: its answer is the value's, an unknown one included.
+  rvt : ir::VTy = sema_sty_get(e)
+  if not ir::vty_is_absent(rvt) { return lbv_record_tag(e, rvt, decls, upto, src) }
   ## The ordinary checker deliberately exposes only a conservative subset of local types through its
   ## `Var` arm. Break-value consistency needs the complete recorded binding type, however, and this
   ## direct lookup also preserves aggregate names that the Result payload truncates. Keep the lookup
@@ -16013,13 +16098,15 @@ lbv_known_tag := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr
     if kind_is_hidden_struct(tag) { tag = TyKind.TyStruct }
     if kind_is_hidden_enum(tag) { tag = TyKind.TyEnum }
     if raw.found and not raw.poison {
-      ## docs/ir-slice-1.md §2 — the break value is typed here and nowhere else (the ordinary checker
-      ## does not visit it), so its record is written here: a value `loop`'s type is read from it.
-      if ir::sty_on() { sema_vty_record(e, raw.ty, decls, src) }
       return tag
     }
   }
+  ## #2193 — `locals` is the loop's surroundings, not its body's scope: a name the body binds would be
+  ## read as the outer local of that name. This pass takes the verdict only; the value's record is made
+  ## by the body's own walk (`sema_lambda_record`, `check_stmts`' `Stmt::Break`).
+  was := ir::sty_pause()
   rv := check_expr(e, decls, upto, src, a, locals, nloc)
+  ir::sty_resume(was)
   match rv {
     Result::Ok(t) => { t.kind }
     Result::Err(_e) => { TyKind.TyUnknown }
@@ -18867,8 +18954,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         egab0 := sema_enum_global_array_value_bad(_bv, decls, upto, src, locals, cnt, a, false)
         if egab0 != 0 { return Result(usize, CheckErr).Err(enum_global_array_err(egab0)) }
         ## The value's callees are judged in the scope of the body it stands in (#2027): the break-value pass
-        ## reads it outside that scope, so a name the body binds meant an outer declaration there. That pass
-        ## alone types the value, so this walk writes no record.
+        ## reads it outside that scope, so a name the body binds meant an outer declaration there. The walk
+        ## below types the value, so this one writes no record.
         ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
         if unchecked bitcast(usize, _bv) != 0 {
           SEMA_CALLEE_AT = 0
@@ -18877,6 +18964,13 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           sema_ct_record(CtWalk.WkValue(_bv), CtVar.CvNone, 0, 0, ir::expr_span(_bv), decls, upto, src, a, locals, cnt)
           SEMA_STY_MUTE = was_mute
           if SEMA_CALLEE_AT != 0 { return Result(usize, CheckErr).Err(mismatch_err(SEMA_CALLEE_AT, 0)) }
+        }
+        ## #2193 — a `break` value is typed in the scope it stands in, the loop body's (Declarations
+        ## §6.1), and that record is what the value `loop`'s own type is read from (Control Flow §7.2).
+        ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
+        if ir::sty_on() and unchecked bitcast(usize, _bv) != 0 {
+          bvr := check_expr(_bv, decls, upto, src, a, locals, cnt)
+          match bvr { Result::Ok(bvt) => {}; Result::Err(bve) => { return Result(usize, CheckErr).Err(bve) } }
         }
         cur = nx
       }
