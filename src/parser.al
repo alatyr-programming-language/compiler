@@ -74,7 +74,7 @@ tok_at := fn(pc : PC, i : usize) -> Token {
   ## parser loop already terminates on `kind == 0`, so a synthetic EOF here makes past-end peeks
   ## stop cleanly rather than crash.
   if i >= rt::vec_len(deref(pc.toks)) { return Token(kind = 0, start = 0, len = 0) }
-  h := rt::vec_get(deref(pc.toks), i)
+  h := rt::rec_at(rt::vec_get(deref(pc.toks), i))
   return Token(kind = unchecked u8(rt::rec_get(h, 0)), start = rt::rec_get(h, 1), len = rt::rec_get(h, 2))
 }
 ntoks := fn(pc : PC) -> usize { rt::vec_len(deref(pc.toks)) }
@@ -122,7 +122,7 @@ hex_digit := fn(c : u8) -> usize {
 ## simple escapes decode to their one-byte values and `\xHH` decodes to the specified byte. The
 ## validator rejects overlong encodings, surrogates, truncated sequences, and invalid continuation
 ## bytes, so `"\\xff"` is a compile error instead of a str carrying invalid UTF-8.
-scan_string := fn(base : usize, n : usize) -> StringScan {
+scan_string := fn(base : ptr(u8), n : usize) -> StringScan {
   mut i : usize = 0
   mut out := 0
   mut need := 0
@@ -1201,7 +1201,7 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
     sinfo := scan_string(pc.src + wt.start + 1, sspan)
     if not sinfo.ok { reject_at(pc, "selfhost: string literal is not valid UTF-8 (including its escapes) — Grammar §2.4", wt.start) }
     slnode := newnode(pc.arena, Expr.StrLit(wt.start + 1, sinfo.len, slbl, 0, 0))
-    lit = i64(slnode)
+    lit = i64(unchecked bitcast(usize, slnode))   ## unchecked-ok: a string pattern keeps its literal node by address
     w = 4
     pc.idx = pc.idx + 1
   }

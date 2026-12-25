@@ -1231,7 +1231,7 @@ list_al_in_tree := fn(in out a : rt::Arena, root : str) -> str {
             bs := str_at(buf, m)
             mut pos : usize = 0
             while pos < m {
-              reclen := bytes(bs)[pos + 16] + bytes(bs)[pos + 17] * 256
+              reclen := usize(bytes(bs)[pos + 16]) + usize(bytes(bs)[pos + 17]) * 256
               if reclen == 0 { pos = m } else {
                 mut e := pos + 19
                 while e < m and bytes(bs)[e] != 0 { e += 1 }
@@ -4384,7 +4384,7 @@ cli_command_help := fn(in out a : rt::Arena, v : CliVerb) -> usize {
 ## directory at runtime (issue #1000). Both numbers are compile-time constants of the same kind: the two
 ## axes TOOL-21 names — what the tool is, and what it implements.
 cli_version := fn(in out a : rt::Arena, fd : usize) -> usize {
-  version := app.version
+  version : str = app.version
   spec := spec_revision::SPEC_REVISION
   devs := spec_revision::KNOWN_DEVIATIONS
   mut b := rt::strbuf(a, version.len + spec.len + devs.len + 80)
@@ -5401,10 +5401,10 @@ mut CLI_TARGET_DIR_N := 0
 mut CLI_OUT_COUNT := 0
 mut CLI_OUT_P := 0
 mut CLI_OUT_N := 0
-mut CLI_TARGET_SELECT_COUNT := 0
-mut CLI_TARGET_SELECT_P := 0
-mut CLI_TARGET_SELECT_N := 0
-mut CLI_TARGET_SELECT_ALL := false
+mut CLI_TARGET_SELECT_COUNT : usize = 0
+mut CLI_TARGET_SELECT_P : usize = 0
+mut CLI_TARGET_SELECT_N : usize = 0
+mut CLI_TARGET_SELECT_ALL : bool = false
 mut CLI_BUILD_PLAN := false
 mut CLI_QUIET := false
 mut CLI_VERBOSE := false
@@ -6559,7 +6559,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if cross_test {
       rc = build_and_run_cross(a, test_out, keep_test_artifact, rt::sb_addr(tsb), tsb.len, target_backend)
     } else {
-      rc = build_and_run(a, test_out, keep_test_artifact, tsb.data, tsb.len, paths, "_start", 0, "", 0, 0)
+      rc = build_and_run(a, test_out, keep_test_artifact, rt::sb_addr(tsb), tsb.len, paths, "_start", 0, "", 0, 0)
     }
     if rc == 0 and has_tests == false {
       test_zero_diag()
@@ -6663,7 +6663,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
       run_out = manifest_target_artifact(a, rep, run_name, selected_profile)
       keep_run_artifact = true
     }
-    return build_and_run(a, run_out, keep_run_artifact, sb.data, sb.len, paths, entry_sym, spb, cmd, run_arg_first, n)
+    return build_and_run(a, run_out, keep_run_artifact, rt::sb_addr(sb), sb.len, paths, entry_sym, spb, cmd, run_arg_first, n)
   }
   if mode == 6 {
     ## manifest-driven build: artifact at `<pkgdir>/<target_dir>/<output>` (the dir is created;
@@ -6692,9 +6692,9 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     }
     mut build_rc : usize = 0
     if artifact_kind == "object" or artifact_kind == "static_lib" or artifact_kind == "shared_lib" {
-      build_rc = emit_library_artifact(a, artifact_kind, outp, sb.data, sb.len, libnames, anyd, lflags)
+      build_rc = emit_library_artifact(a, artifact_kind, outp, rt::sb_addr(sb), sb.len, libnames, anyd, lflags)
     } else {
-      build_rc = link_exe_split(a, outp, paths, sb.data, sb.len, spb, entry_sym, libnames, anyd, lflags)
+      build_rc = link_exe_split(a, outp, paths, rt::sb_addr(sb), sb.len, spb, entry_sym, libnames, anyd, lflags)
     }
     if is_pkg and build_rc == 0 {
       if CLI_VERBOSE { manifest_build_verbose(mpath, selected_profile, outp, paths) }
@@ -6707,5 +6707,5 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     return build_rc
   }
   out := arg_at(cmd, oi)
-  return link_exe_split(a, out, paths, sb.data, sb.len, spb, "_start", "", false, "")
+  return link_exe_split(a, out, paths, rt::sb_addr(sb), sb.len, spb, "_start", "", false, "")
 }

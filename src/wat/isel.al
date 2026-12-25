@@ -341,14 +341,13 @@ sw_cmp := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
   }
 }
 ## The declaration a symbol operand names.
-sw_sym_decl := fn(x : SwX, ip : ptr(mut ir::IrInst)) -> Option(Decl) {
+sw_sym_decl := fn(x : SwX, ip : ptr(mut ir::IrInst)) -> Option(ptr(Decl)) {
   match ir::i_ak(ip) {
     OkSym => {
       di := ir::sym_decl(x.p, ir::SymId(usize(ir::i_av(ip))))
-      d : Decl = deref(lower_ctx::decl_get(x.decls, di))
-      Option(Decl).Some(d)
+      Option(ptr(Decl)).Some(lower_ctx::decl_get(x.decls, di))
     }
-    OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { Option(Decl).None }
+    OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { Option(ptr(Decl)).None }
   }
 }
 ## `addr @g` of a module scalar that has a wasm global: remembered, not emitted (see the header).
@@ -365,10 +364,11 @@ sw_addr := fn(in out sb : rt::StrBuf, x : SwX, in out a : rt::Arena, ip : ptr(mu
     sw_const(sb, str_data_off(ir::lit_label(x.p, k)))
     return sw_setd(sb, ip)
   }
-  gdo : Option(Decl) = sw_sym_decl(x, ip)
+  gdo : Option(ptr(Decl)) = sw_sym_decl(x, ip)
   dv : Option(usize) = sw_dst(ip)
   match gdo {
-    Some(g) => {
+    Some(gq) => {
+      g : Decl = deref(gq)
       has_global := lower_layout::global_has_scalar_cell(g)
       if not has_global {
         gbo : Option(usize) = sw_word_array_base(x, ip)
@@ -623,9 +623,10 @@ sw_call := fn(in out sb : rt::StrBuf, x : SwX, ip : ptr(mut ir::IrInst)) -> bool
   fdst := ir::opndk_is_frame(ir::i_dk(ip))
   ## IR-40 (#1786): a generic instance is declined, as on aarch64 (`sa_call`, #1804).
   if ir::opnd_is_inst_sym(x.p, ir::i_ak(ip), ir::i_av(ip)) { return false }
-  cdo : Option(Decl) = sw_sym_decl(x, ip)
+  cdo : Option(ptr(Decl)) = sw_sym_decl(x, ip)
   match cdo {
-    Some(cd) => {
+    Some(cdq) => {
+      cd : Decl = deref(cdq)
       if not cd.is_fn or cd.name_len == 0 or wat_ovl_is_marked(cd.name_start) { return false }
       ## A narrow-element view: the legacy emitter steps it by the word (#1622); a `str`: the legacy
       ## emitter builds none; a niche-folded option: this emitter reads an aggregate parameter's payload
@@ -904,7 +905,8 @@ sw_fn := fn(in out sb : rt::StrBuf, x : SwX, d : Decl, in out a : rt::Arena) -> 
 ## its own and no other literal's. A literal longer than its slab, or a label past the page, is refused.
 sw_lit_fits := fn(x : SwX, k : usize) -> bool {
   lbl := ir::lit_label(x.p, k)
-  lbl < 128 and ir::lit_bytes(x.p, k).len <= 256
+  lb := ir::lit_bytes(x.p, k)
+  lbl < 128 and lb.len <= 256
 }
 ## The function's `str` literals, each a `(data …)` segment of its bytes at `str_data_off` of its label.
 sw_lits := fn(in out sb : rt::StrBuf, x : SwX) {

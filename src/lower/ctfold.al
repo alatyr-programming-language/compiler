@@ -1369,7 +1369,7 @@ comptime_typeinfo_count := fn(ts : usize, tl : usize, cx : ptr(LCtx)) -> i64 {
   bnt := base_type_name(cx.src, ts, tl)
   sd := struct_decl_of(cx.decls, cx.src, bnt.s, bnt.n)
   if sd >= 0 {
-    sdd : Decl = deref(decl_at(Decl, rt::vec_get(deref(cx.decls), usize(sd))))
+    sdd : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(sd))))
     mut fc := 0
     mut f := sdd.fields_head
     loop { match f { Some(fq) => { fc = fc + 1 ; f = deref(fld_p(fq)).next }; None => { break } } }
@@ -1377,7 +1377,7 @@ comptime_typeinfo_count := fn(ts : usize, tl : usize, cx : ptr(LCtx)) -> i64 {
   }
   ed := enum_decl_of(cx.decls, cx.src, bnt.s, bnt.n)
   if ed >= 0 {
-    edd : Decl = deref(decl_at(Decl, rt::vec_get(deref(cx.decls), usize(ed))))
+    edd : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(ed))))
     mut vc := 0
     mut vf := edd.fields_head
     loop { match vf { Some(vfq) => { vc = vc + 1 ; vf = deref(fld_p(vfq)).next }; None => { break } } }
