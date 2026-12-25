@@ -780,7 +780,7 @@ IR signature onto registers or wasm params:
   each cause as its own `CSigResult*` construct. A struct result is refused (not for its width, a
   struct since #1813 and an enum since #2192) with no fields, byte-layout, generic,
   or by the first field the convention cannot take: a fixed array, a sub-word scalar, a brand or alias
-  of a scalar (the field test reads scalar names only), a float, or a type that is no scalar at all (a
+  of a scalar (the field test reads scalar names only), an `f32`, or a type that is no scalar at all (a
   struct, an enum, a view). Any other result is refused as what it is: a view the builder cannot type, a
   fixed array (the parser records `[T; N]` by its `[` head), an enum or generic enum instance the
   register tier cannot lay out, a tuple, a scalar reached only through a type alias, a float, a function
@@ -872,7 +872,7 @@ parameter bound to it) takes the integer register of its position. The legacy em
 as the `f64` of the same value, so the selector widens an `f32` as it leaves a function and narrows it
 as it arrives (`sx_fout`, `sx_arrived`): exact both ways, except that a signalling NaN is quieted. That
 form goes when `emit_fn` does. The three twin selectors decline a function that holds any float
-(`ir::fn_has_float`). A float `out` / `in out` parameter, and one whose address is taken, are places in
+(`ir::fn_has_float`). An `f32` `out` / `in out` parameter, and one whose address is taken, are places in
 memory and stay refused (`CSigParamFloat`).
 
 Inside a function a float is a value like any other (#1992, the first step of slice 8): an `f32` or
@@ -882,7 +882,12 @@ Inside a function a float is a value like any other (#1992, the first step of sl
 through the host, the assembler or an `f64` in between. `-x` is `fneg`, the sign bit flipped, because
 `0.0 - x` loses the sign of a zero. The x86_64 selector keeps an `f32` in the low half of its slot with
 zeros above and computes with the `ss` / `sd` instructions; the three twin selectors decline a function
-with a float op, which stays on their legacy path. A float in memory is refused until its own step.
+with a float op, which stays on their legacy path.
+
+In memory an `f64` is an eight-byte word like a `u64`: a struct field, an enum payload, an array or slice
+element, a local whose address is taken and an `f64` behind a pointer are all built, and both emitters
+agree on the bytes. A field in the other byte order (`@big_endian` on this target) is refused, since `bswap` is an integer
+op. An `f32` in memory is refused until its own step: the legacy emitter stores it as an `f64`.
 
 `itof` rounds an integer once, ties to even, at the float's own format: a `u64` above 2^63 is halved with its
 low bit kept before the signed hardware conversion and doubled after it. `ftoi` rounds toward zero and traps
@@ -1588,7 +1593,7 @@ which needs no generic struct:
   would not do: `sx_call` asks for the result spelling through a copy of its arena and goes on
   allocating from the original;
 - it is answered only when every type parameter it names is bound to a built-in scalar name, not a
-  pointer and not a float. A built-in name means the same in every module, and a pointer argument
+  pointer. A built-in name means the same in every module, and a pointer argument
   could make the instance niche-folded, which is left where it was. The enum must be the only enum and
   the only type of its name among the declarations, so any module that resolves the spelling, a
   selector's included, reaches the same declaration. The self-build declares a second `Option`
