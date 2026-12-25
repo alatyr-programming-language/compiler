@@ -6333,6 +6333,11 @@ pub agg_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a
   1
 }
 
+## Is `name` a builtin scalar type a conversion `name(x)` can name?
+pub scalar_type_name := fn(name : str) -> bool {
+  name == "u8" or name == "u16" or name == "u32" or name == "u64" or name == "usize" or name == "i8" or name == "i16"
+    or name == "i32" or name == "i64" or name == "isize" or name == "f32" or name == "f64" or name == "bool" or name == "char"
+}
 ## The `idx`-th (0-based) TOP-LEVEL type-argument span of a generic-type reference whose HEAD name
 ## span is `[hs, hs+hn)` — read by RE-PARSING the source text immediately after the head. A generic
 ## instance `Result(Ty, CheckErr)` keeps the head span `Result` (6 bytes); the `(Ty, CheckErr)` list
@@ -6340,7 +6345,11 @@ pub agg_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a
 ## `src[hs+hn]`: if `(`, it scans comma-separated args at paren depth 0 (a nested `G(A,B)` arg stays
 ## one top-level arg), trims surrounding spaces, and returns the `idx`-th. `{0,0}` if absent. This
 ## lets the lower recover an instantiation's type-args without new AST fields (Decl/SlotEntry growth).
+##
+## A builtin scalar takes no type arguments, so the `( … )` after one is the operand of a conversion:
+## the type of `u64(x)` is spelled by the callee name of that very call (#2418).
 pub typearg_at := fn(src : ptr(u8), hs : usize, hn : usize, idx : usize) -> LSpan {
+  if hn != 0 and scalar_type_name(str_at((src + hs), hn)) { return LSpan(s = 0, n = 0) }
   ## `hs` may be a REBASED handle for a comptime-synthesized generic head, so every `src + off` here is
   ## POINTER arithmetic — route through `rt::addr` (I11 / CG-8), not a checked integer `+`.
   mut p := (hs + hn)

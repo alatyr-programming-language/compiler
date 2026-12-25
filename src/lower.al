@@ -117,7 +117,7 @@ ecallee_is := ast::ecallee_is
 ## Name-imports for the decl-layout queries this back end leans on (the `lower_layout::` module
 ## is a 13-char qualifier repeated ~40× otherwise). Bare names read as the layout vocabulary
 ## they are; none clashes with a local definition.
-(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_max, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, enum_disc_exceeds, variant_known, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
+(struct_words, struct_decl_of, field_word_offset, field_words, enum_decl_of, enum_max_arity_all, variant_index, max_enum_arity_all, enum_inst_words, variant_payload_type, variant_payload_span, typearg_at, scalar_type_name, brand_underlying, name_tail, base_type_name, subst_field_ty, is_packed, scalar_byte_size, type_byte_size, type_byte_align, is_view_type, field_byte_size, is_packed_aggregate, packed_field_byte_offset, packed_struct_bytes, field_offset_attr, field_align_attr, field_endian_attr, packed_field_endian, round_up_to, packed_struct_align, struct_align_attr, enum_repr_ty, repr_tag_code, repr_ty_is_integer, repr_ty_max, is_niche_folded, is_bool_niche_pending, ct_arr_len, eff_field_wsize, ct_param_value, ct_bind_push, ct_bind_pop, ct_bind_depth, ct_bound_value, alias_rhs, enum_dup_disc, enum_disc_exceeds, variant_known, is_union_decl, union_words, union_member_ty, require_pred, array_type_lit, std_struct_has_byte_layout, std_struct_has_direct_byte_layout, layout_kind, layout_kind_is_packed, layout_kind_is_byte, standard_field_byte_offset, standard_struct_bytes, standard_struct_align, standard_type_byte_align, standard_type_byte_size, layout_type_size_bytes, layout_field_offset_bytes, layout_struct_is_word_stored, std_struct_is_byte_writable, std_struct_is_word_granular, std_struct_has_aggregate_field, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, layout_elem_stride_bytes, array_elem_word_reservation, std_array_elem_byte_tier, bitcast_target_is_narrow_scalar, bitcast_narrow_bytes, bitcast_narrow_is_signed, narrow_signed_min, ptr_target_pointee_s, ptr_target_pointee_n, pointee_agg_kind, variant_bind_pointee, payload_folded_ty, enum_elem_words, generic_overload_set_count, gen_tparam_count_supported, lit_arith_i64) := lower_layout
 
 ## Shared foundation extracted to `lower_ctx` (§6 decomposition): the SlotEntry vector type + the generic
 ## arena node-pointer helper. Imported by name so the ~hundreds of `node_ptr(...)` call sites are unchanged.
@@ -1960,6 +1960,16 @@ variadic_hole_type_span := fn(e : ptr(Expr), block_head : Option(ptr(mut Stmt)),
       }
     }
     Expr::Call(cs, cl, nargs, ah) => {
+      ## `u64(x)` names its own type (#2418); so does `Celsius(x)` of a brand, spelled by the brand's
+      ## declaration, whose text no operand follows.
+      if scalar_type_name(str_at((src + cs), cl)) { return CSpan(s = cs, n = cl) }
+      if brand_underlying(decls, src, cs, cl).n != 0 {
+        bdi := mono_targ_decl(src, cs, cl)
+        if bdi >= 0 {
+          bd := deref(lower_ctx::decl_get(decls, usize(bdi)))
+          return CSpan(s = bd.name_start, n = bd.name_len)
+        }
+      }
       rt := call_ret_ty_span(e, decls, src, a)
       if rt.n != 0 { return rt }
     }
@@ -1969,6 +1979,60 @@ variadic_hole_type_span := fn(e : ptr(Expr), block_head : Option(ptr(mut Stmt)),
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   CSpan(s = 0, n = 0)
+}
+## The type of the hole `e` when it is a name, by the binding that occurrence sees (`ufcs_scope_body`, #1230):
+## a parameter's, a local's annotation, or what the local is bound to (#2418). `block_decl_type` answers only for
+## a local of the `print`'s own statement list, and the mono pre-pass has no frame slots to ask. An element of
+## such a name's fixed array has the array's element type, and a field its declared type when that is a builtin
+## scalar or `str`: the field of a generic struct is declared by a type parameter, which names no instance.
+variadic_hole_place_span := fn(e : ptr(Expr), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if depth > 8 { return none }
+  match deref(e) {
+    Expr::StructLit(ls, ln, nf, fh) => { return type_lit_tag(decls, src, ls, ln) }
+    Expr::Index(base, idx) => {
+      at := variadic_hole_place_span(base, params, decls, src, a, depth + 1)
+      ## A fixed-array parameter is stored as its element type (`ast::param_is_array`), a local as `[T; N]`.
+      bn := var_name_span(base)
+      if at.n != 0 and bn.n != 0 and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
+        pt := param_type_of(bn.s, bn.n, params, src, a)
+        if pt.s == at.s { return at }
+      }
+      return array_elem_span(src, at.s, at.n)
+    }
+    Expr::Field(base, fs, fl) => {
+      bt := variadic_hole_place_span(base, params, decls, src, a, depth + 1)
+      if bt.n == 0 { return none }
+      ft := field_type_span(decls, src, bt.s, bt.n, fs, fl, a)
+      if ft.n == 0 { return none }
+      fty := str_at((src + ft.s), ft.n)
+      if fty == "str" or scalar_type_name(fty) { return ft }
+      return none
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  vn := var_name_span(e)
+  if vn.n == 0 or ast::span_is_synthetic(vn.s) { return none }
+  fb : Option(UfcsBind) = ufcs_scope_body(COLLECT_FN_BODY, COLLECT_FN_TAIL, vn.s, vn.n, src)
+  match fb {
+    Some(b) => {
+      match b {
+        UfcsBind::Outer => { return recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a) }
+        UfcsBind::Typed(ts, tn) => { return CSpan(s = ts, n = tn) }
+        UfcsBind::Init(v) => {
+          vt := variadic_hole_type_span(v, COLLECT_FN_BODY, decls, src, a)
+          if vt.n != 0 { return vt }
+          return variadic_hole_place_span(v, params, decls, src, a, depth + 1)
+        }
+        UfcsBind::Unread => { return none }
+      }
+    }
+    None => {}
+  }
+  none
 }
 
 ## Expand a `{}`-template variadic `print` call (Functions §7.1) into a SEQUENCE of `io::print(<run>)`
@@ -34330,7 +34394,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       COLLECT_MOD_S = d.mod_start
       COLLECT_MOD_L = d.mod_len
       collect_insts_stmts(d.body_stmts, insts, decls, src, a, d.params_head)
-      if d.ret_tl == 0 { collect_variadic_print_call(d.value, d.body_stmts, insts, decls, src, a) }
+      if d.ret_tl == 0 { collect_variadic_print_call(d.value, d.body_stmts, insts, decls, src, a, d.params_head) }
       collect_insts_expr(d.value, insts, decls, src, a, d.params_head)
       COLLECT_BODY = Option.None
       COLLECT_FN_BODY = Option.None
@@ -34406,7 +34470,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       COLLECT_MOD_S = gd.mod_start
       COLLECT_MOD_L = gd.mod_len
       collect_insts_stmts(gd.body_stmts, tmp, decls, src, a, gd.params_head)
-      if gd.ret_tl == 0 { collect_variadic_print_call(gd.value, gd.body_stmts, tmp, decls, src, a) }
+      if gd.ret_tl == 0 { collect_variadic_print_call(gd.value, gd.body_stmts, tmp, decls, src, a, gd.params_head) }
       collect_insts_expr(gd.value, tmp, decls, src, a, gd.params_head)
       COLLECT_BODY = Option.None
       COLLECT_FN_BODY = Option.None

@@ -166,18 +166,19 @@ pub block_decl_type := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize
 ## If `e` is a `{}`-template variadic `print` call, collect a `print_one(<argtype>)` per hole (the arg's
 ## type resolved from its declaration in the block `head`). Asked of an `ExprStmt` and of a no-result
 ## fn's trailing expression (#2065): the two places a `print` statement stands.
-pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
   if is_variadic_print_call(e, decls, src, 0, 0, a) {
     ecp := call_parts(e)
-    collect_variadic_print(ecp.ah, head, insts, decls, src, a)
+    collect_variadic_print(ecp.ah, head, insts, decls, src, a, penv)
   }
 }
 ## Collect the `print_one(<argtype>)` instances a `{}`-template variadic `print` call expands to.
 ## Resolve the same hole shapes as `emit_variadic_print`: plain Vars use their declaring Assign,
 ## indexed fixed-array reads use the declared element type, and calls use their declared return type.
+## A name the block does not declare is read by the binding it sees (`variadic_hole_place_span`).
 ## Keeping this and the emit-side fallback on one helper prevents an emitted `print_one__T` label from
 ## outrunning the mono pre-pass (the original failure for `xs[i]` and `f(xs[i])`).
-collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
   poi := decl_by_lit_name(decls, src, "print_one")
   if poi < 0 { return }
   fmt := arg_expr_at(args_head, 0, a)
@@ -204,6 +205,7 @@ collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Opti
             if lt.n != 0 { ty = CSpan(s = lt.s, n = lt.n) }
           }
         }
+        if ty.n == 0 { ty = variadic_hole_place_span(argx, penv, decls, src, a, 0) }
         if ty.n != 0 { add_inst(insts, src, usize(poi), ty.s, ty.n, 0, 0, 0, 0) }
         ai += 1
         i += 2
@@ -715,7 +717,7 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
           Stmt::Break(_bv, _bd, nx) => { s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => {
-            collect_variadic_print_call(e, head, insts, decls, src, a)
+            collect_variadic_print_call(e, head, insts, decls, src, a, penv)
             collect_insts_expr(e, insts, decls, src, a, penv)
             s = nx
           }
