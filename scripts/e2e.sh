@@ -1603,10 +1603,12 @@ check_sema_ct_records() {
 # itself as the program, so `_start` called a `main` nothing defined: link failure on aarch64/riscv64,
 # a wat2wasm refusal on wasm, for every package fixture (§2.2: 138 LINK + 70 ASSEMBLE rows). Both
 # packages exit 42 on x86_64; the second one reaches its code through a path dependency.
+# The #1839 packages pin what a type name means on the twins too.
 check_twin_package() {
   local d="$T/twin_pkg" name got
   mkdir -p "$d"
-  for name in nested_modules dep_alias_use; do
+  for name in nested_modules dep_alias_use issue1839_projection_over_alias issue1839_relative_head \
+    issue1839_alias_no_value; do
     local pkg="$E2E_TEST/package/$name/package.al"
     [ -f "$pkg" ] || { echo "MISS twin_package: no $pkg"; fail=1; continue; }
     if command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
@@ -9565,6 +9567,9 @@ run_rv64 issue1839_alias_literal_by_name 42
 run_wat issue1839_alias_literal_by_name 42
 root_package_test issue1839_root_alias_over_struct "T main__main" "T m__own" "T n__own_n"
 root_package_test issue1839_qualified_alias_literal "T main__main" "T n__own"
+root_package_test issue1839_projection_over_alias "T main__main" "T geo__c__rd" "T geo__own"
+root_package_test issue1839_relative_head "T main__main" "T a__f" "T geo__c__near"
+root_package_test issue1839_alias_no_value "T main__main" "T m__f"
 issue11_signature_type_name_test
 issue11_package_type_name_test
 ## Modules §§4.1/4.1.1 — a one-element listed projection after a bare module alias must remain a

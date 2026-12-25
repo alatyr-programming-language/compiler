@@ -460,7 +460,6 @@ aarch64	test/package/issue1734_alias_callee_agg_result/src/main.al	run/133	#1741
 aarch64	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/133	#1741
 aarch64	test/package/issue1744_qualified_collision_ir/package.al	run/133	#41
 aarch64	test/package/issue1744_qualified_overload_ir/package.al	run/133	#1206
-aarch64	test/package/issue1744_sig_alias_ir/package.al	run/133	#1187
 aarch64	test/package/issue1753_method_recv_scoped/package.al	run/133	#41
 aarch64	test/package/issue1772_bare_callee_ir/package.al	assemble/1	#1206
 aarch64	test/package/issue1808_alias_brand_instance/package.al	run/133	#1193
@@ -1127,7 +1126,6 @@ riscv64	test/package/issue1734_alias_callee_agg_result/src/main.al	run/133	#1741
 riscv64	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/133	#1741
 riscv64	test/package/issue1744_qualified_collision_ir/package.al	run/133	#41
 riscv64	test/package/issue1744_qualified_overload_ir/package.al	run/133	#1206
-riscv64	test/package/issue1744_sig_alias_ir/package.al	run/133	#1187
 riscv64	test/package/issue1753_method_recv_scoped/package.al	run/133	#41
 riscv64	test/package/issue1772_bare_callee_ir/package.al	assemble/1	#1206
 riscv64	test/package/issue1808_alias_brand_instance/package.al	run/133	#1193
@@ -1787,7 +1785,6 @@ wasm	test/package/issue1734_alias_callee_agg_result/src/main.al	run/134	#1741
 wasm	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/134	#1741
 wasm	test/package/issue1744_qualified_collision_ir/package.al	run/134	#41
 wasm	test/package/issue1744_qualified_overload_ir/package.al	run/134	#1206
-wasm	test/package/issue1744_sig_alias_ir/package.al	run/134	#1187
 wasm	test/package/issue1753_method_recv_scoped/package.al	run/134	#41
 wasm	test/package/issue1772_bare_callee_ir/package.al	assemble/1	#1206
 wasm	test/package/issue1808_alias_brand_instance/package.al	run/134	#1193
