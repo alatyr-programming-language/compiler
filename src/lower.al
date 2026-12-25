@@ -18619,7 +18619,7 @@ ret_same_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> 
   dy := deref(lower_ctx::decl_get(decls, usize(y)))
   if dx.ret_tl == 0 or not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
   nm := str_at((src + dx.ret_ts), dx.ret_tl)
-  conv_kind(nm) >= 0 or nm == "bool" or nm == "char"
+  lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "bool" or nm == "char"
 }
 ## Whether the callee `[cs, cs+cl)` is written with a path, or is a bare name that the collected body's module
 ## or an ancestor of it declares or imports (Declarations §6.1).
