@@ -3396,6 +3396,15 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
   }
 }
 
+## A fresh arena for what one lowering pass allocates for itself. The pass also gets `ptr(na)`, the arena of
+## the tree, and must not get `na` again as its own: that parameter is by value, a copy (Functions §4.1), so
+## the two would hand out the same bytes.
+pass_arena := fn() -> rt::Arena {
+  mut a := rt::Arena(base = 0, off = 0, cap = 0)
+  rt::arena_init(a, 536870912)
+  a
+}
+
 ## Compile `src` to a complete runnable x86_64 GAS program in a fresh `StrBuf` allocated
 ## from `a`. Lexes into a token `Vec`, parses into a `Decl` `Vec`, emits the selected process
 ## entry wrapper (default `_start`, or the bounded ordinary custom-entry wrapper) followed by
@@ -3465,8 +3474,10 @@ pub compile := fn(src : str, in out a : Arena) -> strbuf::StrBuf {
   }
   mut nl : usize = 0
   zdiag := lower::set_codegen_files(0, 0, 0, 0, 0)
-  lower::collect_program(ptr(decls), srcb, ptr(na), na)
-  lower::emit_program(ptr(decls), sb, srcb, src.len, ptr(na), na, nl, 0, false)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), sb, srcb, src.len, ptr(na), ea, nl, 0, false)
   sb = lower::peephole_gas(ptr(sb), tar)
 
   ## `tar` (tokens + decls + GAS buffer) and `na` (AST nodes) are freestanding mmap regions
@@ -3564,8 +3575,10 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   strbuf::push_str(gas, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
   mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), 2)
-  lower::collect_program(ptr(decls), srcb, ptr(na), na)
-  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), na, nl, 0, false)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), ea, nl, 0, false)
   gas = lower::peephole_gas(ptr(gas), tar)
   ## discharge the working containers (the buffer is freed AFTER emit, which read spans off it).
   ## The rt token arena `tar` is a freestanding mmap region reclaimed at process exit.
@@ -3656,8 +3669,10 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
   strbuf::push_str(gas, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
   mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), n)
-  lower::collect_program(ptr(decls), srcb, ptr(na), na)
-  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), na, nl, 0, false)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), ea, nl, 0, false)
   gas = lower::peephole_gas(ptr(gas), tar)
   ## The file-table vectors (name/src offsets) + buffers live in the rt arena `tar`, reclaimed in
   ## bulk at process exit — nothing to free per-vector.
@@ -6299,7 +6314,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## IR prerequisite e1 (docs/ir-slice-1.md §8.1): mono's instance set is collected once, here, after
   ## parsing and before sema (which will check each generic body per instance, e2); `emit_program`
   ## reads this list instead of collecting its own.
-  lower::collect_program(ptr(decls), srcb, ptr(na), na)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
   if lower::x86_ir_select_on() { ir::sty_enable() }
   ## IR prerequisite e2 (docs/ir-slice-1.md §8.3): hand the collected instance set to sema, which
   ## re-checks each generic body per instance so a generic body's node gets the type ITS instance has
@@ -6484,7 +6500,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), n)
   ## IR slice 1d: the x86 IR selector locates each trap it emits (`docs/ir.md` §3.6); inert under `x86-legacy`.
   ir::set_source_map(ptr(pv), ptr(src_off), ptr(src_len))
-  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), na, nl, spanbase, library_mode)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), ea, nl, spanbase, library_mode)
   ## TOOL-6 1c-γ: when a span buffer was supplied (the build path), peephole PER SPAN and rewrite the
   ## table to post-peephole offsets so `cli::link_exe` can split the final `.s` into per-module `.o`.
   ## The dump/test paths pass `spanbase == 0` → the plain whole-buffer peephole (byte-identical result).
@@ -8487,7 +8504,8 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): `check` runs sema too, so it collects the instance
   ## set and hands it over exactly as `build` does — otherwise the per-instance verdict would fire at
   ## build and be silent at check, the Tooling §2.2/§5 split FND-11 was filed for.
-  lower::collect_program(ptr(decls), srcb, ptr(na), na)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
   io := lower::mono_insts_opt()
   match io { Some(iv) => { sema::set_insts(iv) }; None => {} }
   mut r := sema::check_program(ptr(decls), srcb, ptr(na))
@@ -8873,7 +8891,8 @@ pub check := fn(src : str, in out a : Arena) -> usize {
           d_desugar_index_ops(decls, ptr(na), srcb)
           ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): collect and hand over the instance set, as
           ## `build` does, so `check` and `build` reach the same per-instance verdict.
-          lower::collect_program(ptr(decls), srcb, ptr(na), na)
+          ca := pass_arena()
+          lower::collect_program(ptr(decls), srcb, ptr(na), ca)
           io2 := lower::mono_insts_opt()
           match io2 { Some(iv) => { sema::set_insts(iv) }; None => {} }
           rc = sema::check_program(ptr(decls), srcb, ptr(na))

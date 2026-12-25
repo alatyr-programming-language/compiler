@@ -34502,7 +34502,7 @@ emit_unchecked_instances := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf,
 
 pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : ptr(u8), src_n : usize, mar : ptr(mut rt::Arena), a : rt::Arena, in out nl : usize, spanbase : usize, library_mode : bool) {
   ## #529 — the lowerers see identity-class bitcasts erased into their operands (`ast::bitcast_identity_erase`).
-  ast::bitcast_identity_erase(unchecked bitcast(usize, a.base), unchecked bitcast(usize, a.base) + a.off)
+  ast::bitcast_identity_erase(unchecked bitcast(usize, deref(mar).base), unchecked bitcast(usize, deref(mar).base) + deref(mar).off)
   LOWER_SRC_N = src_n
   ## COMMIT 3 (--ra default-on): probe the `ALATYR_RA=0` OFF escape hatch ONCE (intra-module write of
   ## RA_ON). Default → `emit_fn` register-allocates the scalar-leaf shape; `ALATYR_RA=0` forces the old
