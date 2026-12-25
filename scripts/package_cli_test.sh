@@ -1281,13 +1281,91 @@ run_package_prelude_nearest() {
   check_prelude_package root-binds-max 'main := fn() -> i32 { a : i32 = 1; max(a, a) }' zed 'pub max := fn(a : i32, b : i32) -> i32 { 42 }' 'max := zed::max'
   check_prelude_package root-generic-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { max(i32, 1, 77) }' 'max := fn(T : type, a : T, b : T) -> T { 42 }'
   check_prelude_package root-concrete-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { a : i32 = 1; max(a, a) }' 'max := fn(a : i32, b : i32) -> i32 { 42 }'
-  check_prelude_package root-binding-from-cmp 'main := fn() -> i32 { cmp::run() }
+  check_prelude_package root-binding-from-cmp 'main := fn() -> i32 { o := Option(i32).Some(1); cmp::run() }
 pub top := fn(a : i32, b : i32) -> i32 { 42 }' cmp 'pub run := fn() -> i32 { a : i32 = 1; max(a, a) }' 'max := main::top'
   check_prelude_package root-generic-from-option 'main := fn() -> i32 { o := Option(i32).Some(1); option::run() }' option 'pub run := fn() -> i32 { unwrap_or(i32, 1, 42) }' 'unwrap_or := fn(T : type, a : T, b : T) -> T { b }'
   check_prelude_package root-generic-from-slice 'main := fn() -> i32 { o := Option(i32).Some(1); slice::run() }' slice 'pub run := fn() -> i32 { sort(i32, 42) }' 'sort := fn(T : type, a : T) -> T { a }'
   check_prelude_package root-Arena-from-alloc 'main := fn() -> i32 { o := Option(i32).Some(1); alloc::run() }' alloc 'pub run := fn() -> i32 { a := Arena(n = 42, live = true); if a.live { a.n } else { 1 } }' 'Arena := struct { n : i32, live : bool }'
   # The controls: the prelude's own function where nothing on the chain declares the name.
   check_prelude_package prelude-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { max(i32, 1, 42) }'
+}
+
+# Declarations §6.1, Modules §2, §3, §5 — a word of the prelude is the program's own wherever the program
+# binds it, whether the prelude is loaded or not. `@` stands for the word in each template; every program
+# is valid and runs to 42 with the program's own binding. The loader line uses `Result`, so no template binds that word at the root.
+# usage: check_own_word <kind> <words> <main source> [<source of the module zed>]
+check_own_word() {
+  own_ldr='ldr := fn() -> i32 { r := Result(i32, i32).Ok(1); match r { Ok(v) => { v }; Err(e) => { e } } }'
+  for w in $2; do
+    own_main=$(printf '%s' "$3" | sed "s/@/$w/g")
+    own_zed=$(printf '%s' "${4:-pub z := 1}" | sed "s/@/$w/g")
+    check_prelude_package "own-word-$1-$w" "$own_main" zed "$own_zed"
+    check_prelude_package "own-word-$1-$w-loaded" "$own_ldr
+$own_main" zed "$own_zed"
+  done
+}
+
+run_package_own_words() {
+  two='pub two := fn() -> i32 { 2 }'
+  rec='pub @ := struct { k : i32 }'
+  sum='pub @ := enum { Aa(i32), Bb }'
+  inc='pub @ := fn(a : i32) -> i32 { a + 1 }'
+  arms='match e { Aa(v) => { v }; Bb => { 1 } }'
+  # A value: a local, a parameter, a pattern's binding, a field, a variant.
+  check_own_word match 'clamp max' 'E := enum { A(i32), B }
+main := fn() -> i32 { e := E.A(42); match e { A(@) => { @ }; B => { 1 } } }'
+  check_own_word param 'uint assert' 'f := fn(@ : i32) -> i32 { @ }
+main := fn() -> i32 { f(@ = 42) }'
+  check_own_word param-fn 'char bits8' 'f := fn(@ : fn(i32) -> i32, n : i32) -> i32 { @(n) }
+inc := fn(a : i32) -> i32 { a + 1 }
+main := fn() -> i32 { f(inc, 41) }'
+  check_own_word field 'Slice clamp' 'R := struct { @ : i32 }
+main := fn() -> i32 { r := R(@ = 42); r.@ }'
+  check_own_word variant 'Option Slice' 'E := enum { @(i32, i32), Zz }
+main := fn() -> i32 { e := E.@(40, 2); match e { @(v, w) => { v + w }; Zz => { 1 } } }'
+  # A function, called and by method, its own or through a binding and a listed projection.
+  check_own_word method 'max assert' '@ := fn(a : i32, b : i32) -> i32 { a - b }
+main := fn() -> i32 { n : i32 = 44; n.@(2) }'
+  check_own_word binding-method 'max min' '@ := zed::@
+main := fn() -> i32 { n : i32 = 41; n.@() }' "$inc"
+  check_own_word projection 'min clamp' '(@, two) := zed
+main := fn() -> i32 { n : i32 = 39; @(n) + two() }' "$inc
+$two"
+  # A type, its own or through a binding (renamed too) and a listed projection.
+  check_own_word struct 'Arena AllocError' '@ := struct { k : i32 }
+f := fn(v : @) -> i32 { v.k }
+main := fn() -> i32 { f(@(k = 42)) }'
+  check_own_word binding-struct 'Option AllocError' '@ := zed::@
+f := fn(v : @) -> i32 { v.k }
+main := fn() -> i32 { f(@(k = 42)) }' "$rec"
+  check_own_word binding-enum 'Option AllocError' "@ := zed::@
+main := fn() -> i32 { e : @ = @.Aa(42); $arms }" "$sum"
+  check_own_word renamed-enum 'Option AllocError' "@ := zed::Own
+main := fn() -> i32 { e := @.Aa(42); $arms }" 'pub Own := enum { Aa(i32), Bb }'
+  check_own_word projection-struct 'Option AllocError' '(@, two) := zed
+main := fn() -> i32 { v := @(k = 40); v.k + two() }' "$rec
+$two"
+  # A path names the module's own, whatever the prelude or the built-in conversion of the name is.
+  check_own_word path 'assert max char bits8' 'main := fn() -> i32 { n : i32 = 41; zed::@(n) }' "$inc"
+  check_own_word path-struct 'Option Arena' 'f := fn(v : zed::@) -> i32 { v.k }
+main := fn() -> i32 { f(zed::@(k = 42)) }' "$rec"
+  check_own_word path-enum 'Option Result' "main := fn() -> i32 { e := zed::@.Aa(42); $arms }" "$sum"
+  check_own_word module-binding 'assert arena_over' 'g := zed
+main := fn() -> i32 { g::@(41) }' "$inc"
+  # Without another prelude word only: with the prelude loaded these stop on an older fault, which the
+  # parent has too.
+  check_prelude_package own-word-match-u128 'E := enum { A(i32), B }
+main := fn() -> i32 { e := E.A(42); match e { A(u128) => { u128 }; B => { 1 } } }' zed 'pub z := 1'
+  check_prelude_package own-word-param-fn-max 'f := fn(max : fn(i32) -> i32, n : i32) -> i32 { max(n) }
+inc := fn(a : i32) -> i32 { a + 1 }
+main := fn() -> i32 { f(inc, 41) }' zed 'pub z := 1'
+  check_prelude_package own-word-binding-struct-Arena 'Arena := zed::Arena
+f := fn(v : Arena) -> i32 { v.k }
+main := fn() -> i32 { f(Arena(k = 42)) }' zed 'pub Arena := struct { k : i32 }'
+  # The converse: a sibling's `bits8` is not in scope in `main`, where the word is the conversion.
+  check_prelude_package own-word-sibling-bits8 'ap := fn(f : fn(i32) -> i32) -> i32 { k : u32 = 41; f(i32(u8(bits8(k)))) }
+inc := fn(a : i32) -> i32 { a + 1 }
+main := fn() -> i32 { ap(inc) }' zed 'pub bits8 := fn(a : u32) -> u32 { a + 7 }'
 }
 
 # Declarations §6.1 — a module binds one of two functions that two other modules declare under one name with
@@ -3704,6 +3782,7 @@ run_manifest_structural_config
 run_package_prelude
 run_package_prelude_owned
 run_package_prelude_nearest
+run_package_own_words
 run_package_binds_one_of_two
 run_package_module_named_char
 run_package_base_visibility
