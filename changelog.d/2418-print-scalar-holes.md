@@ -3,5 +3,5 @@
   field of a struct local or parameter (`f32` excepted), or an element of a parameter `[T; N]` of a narrow integer passed
   `check` and failed to link with an undefined `print_one__…`. A conversion to a brand over a number, which was refused,
   prints too. Where one name is bound twice in a function, the hole reads the binding it sees; if the two are stored
-  differently it is refused. A local of a brand over `str`, `char` or `bool` printed its word as a number and is now
-  refused.
+  differently it is refused. A local, a function's result or an array element of a brand over `str`, `char` or `bool`
+  printed its word as a number and is now refused.
