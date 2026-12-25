@@ -3745,8 +3745,9 @@ sema_arg_place_ptr_seam := fn(at : Ty, pt : Ty) -> bool { kind_is_ptr(at.kind) a
 ## its mutability; a `ptr(mut R)` slot needs a mutable place, and `RrImmutable` carries the root that is not.
 ## `RrNone` for every other argument: the operand and slot types decide it as they stand. That includes a
 ## receiver behind a pointer (`w.p.h`), whose mutability is the pointer's and not the root's; the argument of a
-## plain call, which stands after the callee's name; a call of a local that hides the function; and a receiver
-## the lowering does not pass by address (`sema_recv_passed`).
+## plain call, which stands after the callee's name; a call of a local that hides the function, or one in a
+## function that binds that name anywhere (`sema_decl_binds_name`); and a receiver the lowering does not pass by
+## address (`sema_recv_passed`).
 RecvRef := enum { RrNone, RrByAddress, RrImmutable(usize) }
 sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> RecvRef {
   if pidx != 0 or cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) or sema_direct_named_call(src, cs, cl) { return RecvRef.RrNone }
@@ -3762,7 +3763,8 @@ sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls :
       if str_at((src + bn.s), bn.n) != "ptr" { return RecvRef.RrNone }
       want : ir::TySpell = sema_spell_pointee(slot, decls, src)
       have : ir::TySpell = sema_spell_norm(sema_spell_child(e, locals, nloc, decls, src, a), decls, src)
-      if not sema_spell_same_type(have, want, decls, src) or not sema_recv_passed(e, have, decls, src) { return RecvRef.RrNone }
+      if not sema_spell_same_type(have, want, decls, src) or not sema_recv_passed(e, have, decls, src, a) { return RecvRef.RrNone }
+      if sema_decl_binds_name(decls, src, cs, cl, a) { return RecvRef.RrNone }
       ta := typearg_at(src, bn.s, bn.n, 0)
       writes := sema_spell_unmut(ta.s, ta.n, src).n != ta.n
       if writes {
@@ -3779,15 +3781,34 @@ sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls :
   }
   RecvRef.RrNone
 }
+## Does the declaration being checked bind the name `[s, s+n)` anywhere in its body, in scope at the call or not?
+## The x86_64 emitter looks a callee up among all the locals of the function, so `get := h.get()` called the slot
+## of `get` and crashed. A lambda's own locals count too, though they are another function's (#2425).
+sema_decl_binds_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : ptr(mut rt::Arena)) -> bool {
+  d := deref(decl_get(decls, SEMA_DECL_IDX))
+  mut fw := 0
+  mut fs := 0
+  mut names := lvec_new(a, 16, ptr(fw), ptr(fs), d.mod_start, d.mod_len)
+  sema_collect_stmts(d.body_stmts, ptr(names), src, a)
+  sema_collect_expr(d.value, ptr(names), src, a)
+  local_in(ptr(names), names.len, src, s, n)
+}
 ## Does the lowering pass the receiver `e` of type `sp` by its address? It does for a variable that holds a struct
-## or an enum and for ONE field of a variable, if that field is a struct. A longer chain, an enum field, a union
-## and a scalar are valid receivers too (Types §4.5), but each came out as a wrong value or a crash on some
-## backend, so they stay refused (#2425).
-sema_recv_passed := fn(e : ptr(Expr), sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+## or an enum and for ONE field of a variable, if that field is a struct of more than one word. A longer chain, a
+## one-word struct field (loaded as its value, not its address), an enum field, a union and a scalar are valid
+## receivers too (Types §4.5), but each came out as a wrong value or a crash on some backend, so they stay refused
+## (#2425).
+sema_recv_passed := fn(e : ptr(Expr), sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
   mut bn := base_type_name(src, sp.s, sp.n)
+  mut ts := sp.s
+  mut tn := sp.n
   ## a brand is held as its base
   un := sema_brand_underlying(decls, rt::vec_len(deref(decls)), src, bn.s, bn.n)
-  if un.n != 0 { bn = base_type_name(src, un.s, un.n) }
+  if un.n != 0 {
+    ts = un.s
+    tn = un.n
+    bn = base_type_name(src, un.s, un.n)
+  }
   mut is_struct := false
   mut is_enum := false
   td : Option(usize) = sema_alloc_type_decl(decls, src, bn.s, bn.n)
@@ -3801,12 +3822,19 @@ sema_recv_passed := fn(e : ptr(Expr), sp : ir::TySpell, decls : ptr(rt::Vec), sr
   }
   match deref(e) {
     Expr::Var(_s, _n) => { is_struct or is_enum }
-    Expr::Field(base, _fs, _fl) => { is_struct and sema_is_var(base) }
+    Expr::Field(base, _fs, _fl) => { is_struct and sema_is_var(base) and sema_struct_over_word(decls, src, ts, tn, a) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Slice
       | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { false }
   }
+}
+## Is the struct `[s, s+n)` more than one word? A word-tier struct around a byte-layout one has no size yet
+## (`struct_words` panics on it), and is answered as one that is not.
+sema_struct_over_word := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : ptr(mut rt::Arena)) -> bool {
+  k := layout_kind(decls, src, s, n, deref(a))
+  if not layout_kind_is_byte(k) and not is_packed(decls, src, s, n) and std_struct_has_byte_layout(decls, src, s, n, deref(a)) { return false }
+  struct_words(decls, src, s, n, deref(a)) > 1
 }
 sema_is_var := fn(e : ptr(Expr)) -> bool {
   match deref(e) {

@@ -7608,13 +7608,16 @@ AL
     fi
   done
   ## What stays with the ordinary compare: receivers the lowering does not pass by address (#2425), a local that
-  ## hides the method, and a plain call after a text that ends in a dot. Each ran, and most answered wrong.
+  ## hides the method or has its name elsewhere in the function, and a plain call after a text that ends in a dot. Each ran, and most answered wrong.
   local head='H := struct { b : u64, c : u64 }
 W := struct { z : u64, h : H }
 X := struct { q : u64, w : W }
 C := enum { R, G }
 S := struct { z : u64, c : C }
+I := struct { v : u64 }
+J := struct { z : u64, i : I }
 get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+one := fn(i : ptr(I)) -> u64 { deref(i).v }
 flag := fn(x : ptr(bool)) -> u64 { if deref(x) { 42 } else { 1 } }
 hue := fn(x : ptr(C)) -> u64 { match deref(x) { R => 1 G => 42 } }
 main := fn() -> u64 { 42 }'
@@ -7632,10 +7635,16 @@ bool_local|f := fn() -> u64 { n : bool = true ; n.flag() }
 bool_param|f := fn(n : bool) -> u64 { n.flag() }
 hidden|f := fn(h : H) -> u64 { get := fn(x : u64) -> u64 { x } ; h.get() }
 hidden_param|f := fn(h : H, get : fn(u64) -> u64) -> u64 { h.get() }
+own_name|f := fn(h : H) -> u64 { get := h.get() ; get }
+later_name|f := fn(h : H) -> u64 { r := h.get() ; get := r ; get }
+inner_name|f := fn(h : H) -> u64 { r := h.get() ; if r == 1 { get : u64 = 3 ; return get } ; r }
+loop_name|f := fn(h : H) -> u64 { r := h.get() ; x : u64 = loop { get : u64 = 3 ; break get } ; r + x }
+arm_name|f := fn(h : H) -> u64 { r := h.get() ; r + (match r { 1 => { get := r ; get } _ => 0 }) }
+word_field|f := fn(j : J) -> u64 { j.i.one() }
 comment|f := fn(h : H) -> u64 {\n  # end of note.\n  get(h)\n}
 range|f := fn(h : H) -> u64 { mut s : u64 = 0 ; for i in 0..get(h) { s = i } ; s }
 AL
-  if [ "$bad" = 0 ]; then echo "ok   param_receiver: 7 programs answer 42 on x86_64, 5 of them on the other targets that lower them, 8 receivers refused"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   param_receiver: 7 programs answer 42 on x86_64, 5 of them on the other targets that lower them, 14 receivers refused"; else fail=1; fi
 }
 
 _e2e_arm() {
