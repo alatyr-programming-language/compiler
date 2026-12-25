@@ -565,8 +565,16 @@ numeric_cond_err := fn(s : usize) -> CheckErr { NUMERIC_COND_DIAG_MARKER + diag_
 ## numeric-condition window's upper bound moves and every other decoded CheckErr range stays byte-identical.
 DEFER_VALUE_DIAG_MARKER : usize = 6905500000000000000
 defer_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 }
-## The message of a `defer_value_err` code: one wording for the `check` and the build renderers.
-pub defer_value_msg := fn() -> str {
+## #2051 — an expression `match` with payload literals whose aggregate value is not its function's result.
+## The second refusal of this class: a value the position it stands in cannot take.
+payload_test_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 + 1 }
+## #2051 — a payload literal in a variant of several components, one of them wider than a machine word.
+payload_test_wide_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_span(s) * 4 + 2 }
+## The message of a `defer_value_err`, `payload_test_value_err` or `payload_test_wide_err` code, `raw` being the code less the marker:
+## one wording for the `check` and the build renderers.
+pub defer_value_msg := fn(raw : usize) -> str {
+  if raw % 4 == 1 { return "a LITERAL sub-pattern of a variant payload in a `match` whose value is a `str`, a struct or another aggregate, or of a type not known here, and is used before the function returns it: not supported yet (compiler limitation, #2051) - put the `match` in a function that returns it, or bind the payload and compare it in statements" }
+  if raw % 4 == 2 { return "a LITERAL sub-pattern in a variant with several payload components, of which one is not known to be a scalar: not supported yet (compiler limitation, #2051) - give the variant one struct for its payload, or scalar components only" }
   "a deferred action that HAS A VALUE is ill-formed: nothing receives the value (Memory §5.8, SYN-10) - discard it explicitly, `defer { _ := f() }`"
 }
 ## Issue #1822 / Functions §2.3, §5.1 — a direct call that passes MORE arguments than its callee declares
@@ -10275,6 +10283,8 @@ sema_package_type_builtin_arg_bad := fn(e : ptr(Expr), decls : ptr(rt::Vec), src
   ev := expr_var_span(e)
   if ev.n == 0 { return 0 }
   if sema_gref_split(src, ev.s, ev.n).qual { return 0 }
+  ## A `T : type` parameter of the function whose body is walked is a type there (#2395).
+  if sema_tparam_named(SEMA_DECL_PARAMS, src, ev.s, ev.n) { return 0 }
   if not type_name_known(decls, src, ev.s, ev.n) { return ev.s }
   0
 }
@@ -14160,6 +14170,125 @@ sema_bin_operand_deferred := fn(t : Ty) -> bool {
 }
 ## Issue #716 — the per-variant arms of `check_expr`, over a pointer PARAMETER so the lowering
 ## types the scrutinee. Every variant is routed here (#726).
+## #2051 — the refusal of a `match` the parser marked (`ast::ARM_PAYLOAD_TEST`) unless its value, of the type
+## `t` its arms agree on, is known to be a scalar; 0 otherwise. The rewritten arm body is a value `if`, and
+## x86_64 lowers one that yields an aggregate wrongly unless the `match` is the function's result.
+sema_payload_test_value_err := fn(head : Option(ptr(mut Arm)), t : Ty) -> CheckErr {
+  mut at : usize = 0
+  mut scalar := kind_is_int(t.kind) or kind_is_bool(t.kind) or kind_is_ptr(t.kind)
+  mut r : Option(ptr(mut Arm)) = head
+  loop {
+    match r {
+      Some(q) => {
+        am := deref(arm_p(q))
+        if at == 0 and am.vl != 0 and am.wild == 0 and am.hi == ast::ARM_PAYLOAD_TEST { at = am.vs }   ## kind-literal-ok: `Arm.wild` 0 is a literal or variant pattern (ast.al)
+        if sema_scalar_leaf(am.body) { scalar = true }
+        r = am.next
+      }
+      None => { break }
+    }
+  }
+  if at == 0 or scalar { return 0 }
+  payload_test_value_err(at)
+}
+## #2051 — the refusal of an arm the parser rewrote from payload literals when its variant has several
+## components and one is not known to fit a machine word; 0 otherwise. The emitters take component `k` from
+## word `k` of the payload, so beside a `str` or a struct the literal is compared with another component (#2334).
+sema_payload_test_wide_err := fn(sc : ptr(Expr), am : Arm, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {
+  if am.vl == 0 or am.wild != 0 or am.hi == 0 { return 0 }   ## kind-literal-ok: `Arm.wild` 0 is a literal or variant pattern (ast.al)
+  nb := bind_count(am.binds_head)
+  if nb < 2 { return 0 }
+  scs : ir::TySpell = sema_sty_spell_get(sc)
+  mut k : usize = 0
+  while k < nb {
+    sp : ir::TySpell = sema_spell_norm(sema_spell_payload(scs, am.vs, am.vl, nb, k, decls, src, a), decls, src)
+    t : ir::VTy = sema_vty_spell(sp, decls, src)
+    if not sema_vty_one_word(t) or t.bytes > 8 { return payload_test_wide_err(am.vs) }
+    ## the value type above is read by name, and a brand or an alias of an unrelated module answers it
+    if sema_spell_text(sp) and not sema_scalar_in_scope(sp.s, sp.n, decls, src, 0) { return payload_test_wide_err(am.vs) }
+    k += 1
+  }
+  0
+}
+## Is the type spelled `[s, s+n)` a scalar in the scope that spells it (Declarations §5, Modules §3)? The nearest
+## declaration or import of the name decides: a struct or an enum is no scalar, and an alias, a brand or a
+## required type is what its own right-hand side is. A name nothing in scope declares is no known scalar.
+sema_scalar_in_scope := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : ptr(u8), hops : usize) -> bool {
+  if n == 0 or str_at((src + s), 1) == "[" or str_at((src + s), 1) == "(" { return false }
+  bn := base_type_name(src, s, n)
+  if bn.n == 0 { return false }
+  if ir::vty_known(sema_vty_scalar(src, bn.s, bn.n)) { return true }
+  g := sema_gref_split(src, bn.s, bn.n)
+  if g.qual {
+    hm : Option(VSpan) = sema_qual_type_head(decls, src, bn.s, bn.n)
+    match hm { Some(m) => { return sema_scalar_named(g.ns, g.nl, m, true, decls, src, hops) }; None => { return false } }
+  }
+  wm := sema_span_module(decls, src, bn.s)
+  if not wm.found { return false }
+  sema_scalar_named(bn.s, bn.n, VSpan(s = wm.s, n = wm.n), false, decls, src, hops)
+}
+## `sema_scalar_in_scope` for the name `[s, s+n)` looked up from the module `m`, in that module alone when `only`.
+sema_scalar_named := fn(s : usize, n : usize, m : VSpan, only : bool, decls : ptr(rt::Vec), src : ptr(u8), hops : usize) -> bool {
+  ## an alias of an alias is refused where it is declared; the bound only ends a cycle
+  if hops > 8 { return false }
+  cnt := rt::vec_len(deref(decls))
+  ## the declarations of this name and the nameless projections, merged in declaration order
+  mut nn := sni_first(decls, src, s, n)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
+  mut best : i64 = 0 - 1
+  mut at_best : usize = 0
+  mut bi : usize = 0
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    mut binds := d.name_len != 0 and streq(src, d.name_start, d.name_len, s, n) and not guard_is_false(d, src)
+    if d.name_len == 0 and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl != 0 {
+      binds = sema_projection_head_for(src, d.ret_ts, d.ret_tl, s, n).qual
+    }
+    if binds {
+      mut rk : i64 = lower_layout::type_mod_rank_from(src, d.mod_start, d.mod_len, m.s, m.n)
+      if only { rk = if sema_mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.n) { 0 } else { 0 - 1 } }
+      if rk > best {
+        best = rk
+        at_best = 0
+        bi = i
+      }
+      if rk >= 0 and rk == best { at_best += 1 }
+    }
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
+  }
+  if at_best != 1 { return false }
+  d := deref(decl_get(decls, bi))
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE { return false }
+  if d.name_len == 0 {
+    pg := sema_projection_head_for(src, d.ret_ts, d.ret_tl, s, n)
+    ## the projection's right-hand side is the module path: a lone head, or `a::b` split at its last `::`
+    ps := pg.ms
+    pl := if pg.nl == 0 { pg.ml } else { pg.ns + pg.nl - pg.ms }
+    hm : Option(VSpan) = sema_head_module(decls, src, ps, pl)
+    match hm { Some(h) => { return sema_scalar_named(s, n, h, true, decls, src, hops + 1) }; None => { return false } }
+  }
+  if d.ret_tl != 0 { return sema_scalar_in_scope(d.ret_ts, d.ret_tl, decls, src, hops + 1) }
+  sema_scalar_in_scope(d.alias_ts, d.alias_tl, decls, src, hops + 1)
+}
+## Is `e`, or a branch of the `if` it is, recorded as a scalar? All of them have one type (Control Flow §4.1).
+sema_scalar_leaf := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::If(_c, t, f) => { return sema_scalar_leaf(t) or sema_scalar_leaf(f) }
+    Expr::Num | Expr::BoolLit | Expr::FloatLit => { return true }
+    Expr::Var | Expr::Bin | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  sema_vty_one_word(sema_sty_get(e))
+}
+## Is `t` the record of a scalar value?
+sema_vty_one_word := fn(t : ir::VTy) -> bool {
+  c : ir::VCls = t.cls
+  match c { VcLit | VcInt | VcBool | VcPtr | VcFloat => { true }; VcAbsent | VcUnknown | VcAgg => { false } }
+}
 check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> Result(Ty, CheckErr) {
   match deref(e) {
     Expr::Num(v, s, n) => { Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyInt, ns = 0, nl = 0)) }
@@ -14308,6 +14437,11 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
                 None => { break }
               }
             }
+            ptwe := sema_payload_test_wide_err(scrut, am, decls, src, a)
+            if ptwe != 0 {
+              mark_failed(locals, ptwe)
+              return Result(Ty, CheckErr).Err(ptwe)
+            }
             sema_spell_arm_binds(scrut, am, decls, src, a)
             cb := check_expr(am.body, decls, upto, src, a, locals, nl2)?
             lvec_truncate(deref(locals), base)
@@ -14321,6 +14455,11 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
           }
           None => { break }
         }
+      }
+      ptve := sema_payload_test_value_err(head, acc)
+      if ptve != 0 {
+        mark_failed(locals, ptve)
+        return Result(Ty, CheckErr).Err(ptve)
       }
       Result(Ty, CheckErr).Ok(acc)
     }
@@ -18479,6 +18618,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
                   None => { break }
                 }
               }
+              ptwe := sema_payload_test_wide_err(sc, am, decls, src, a)
+              if ptwe != 0 { return Result(usize, CheckErr).Err(ptwe) }
               sema_spell_arm_binds(sc, am, decls, src, a)
               cnt = check_stmts(am.body_stmts, decls, upto, src, a, locals, cnt, da)?
               lvec_truncate(deref(locals), base)
@@ -23961,6 +24102,7 @@ sema_vis_all_bodies := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::A
     if is_lib_module(src, d.mod_start, d.mod_len)
        and (not sema_is_ambient_nested(src, d.mod_start, d.mod_len) or sema_module_in_package(src, d.mod_start, d.mod_len))
        and not guard_is_false(d, src) {
+      SEMA_DECL_PARAMS = d.params_head
       if d.kind == 1 or d.kind == 4 or d.kind == 5 {
         mut fw := 0
         mut fs := 0
