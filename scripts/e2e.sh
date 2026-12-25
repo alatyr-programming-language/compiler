@@ -10980,6 +10980,8 @@ run_x86 ir_float_core 42
 check_ir_took ir_float_core main
 run_x86 ir_float_local 42
 check_ir_took ir_float_local sums nans infs subs lits main
+run_x86 ir_float_conv 42
+check_ir_took ir_float_conv ints floats bits main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.

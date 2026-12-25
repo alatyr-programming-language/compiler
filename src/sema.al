@@ -12049,6 +12049,11 @@ sema_vty_call := fn(e : ptr(Expr), cs : usize, cl : usize, na : usize, ah : Opti
   r : ir::VTy = sema_vty_spell(sema_spell_call(e, cs, cl, na, decls, src), decls, src)
   sy : ir::VTy = sema_vty_syscall(cs, cl, ah, decls, src)
   if ir::vty_known(r) { return r }
+  ## #1992: a conversion `f64(v)` or `f32(v)` (no function named so) is a value of that type (Types §4.4).
+  if na == 1 and cl != 0 and callee_fn_name_count(decls, src, cs, cl) == 0 {
+    ft : ir::VTy = sema_vty_scalar(src, cs, cl)
+    if sema_vty_is_float(ft) { return ft }
+  }
   ## IR slice 5a: `B(v)` of a brand or required type (no function named `B`) is a value of `B`, whose
   ## value type is its underlying scalar's (`sema_vty_name`).
   if na == 1 and cl != 0 and lower_layout::brand_underlying(decls, src, cs, cl).n != 0 and callee_fn_name_count(decls, src, cs, cl) == 0 {
