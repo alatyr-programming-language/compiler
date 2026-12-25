@@ -1,5 +1,6 @@
 ## #1992, docs/ir.md §7.2 slice 8: `f32` and `f64` parameters and results in functions the shared IR builds.
-## Every function here is IR-built on x86_64. Each check returns its own code; 42 when all hold.
+## Every function here is IR-built on x86_64. Each check returns its own code; 42 when all hold. The bits of an
+## `f32` that crosses a call are checked in `ir_float_wrong_test`, scripts/e2e.sh (#2440).
 Wide := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
 
 ## Integers and floats are counted apart: `x` is the first float, `n` the first integer.
@@ -10,7 +11,7 @@ nine := fn(a : f64, b : u64, c : f32, d : f64, e : f32, f : u64, g : f32, h : u8
 }
 ## The hidden result pointer moves the integer registers, not the float ones.
 wide := fn(x : f64, n : u64, y : f32, m : u64, p : u64, q : u64, z : f32) -> Wide {
-  Wide(a = bitcast(u64, x), b = n, c = u64(bitcast(u32, y)), d = m, e = p, f = q, g = u64(bitcast(u32, z)), h = 8, i = 9)
+  Wide(a = bitcast(u64, x), b = n, c = u64(y * 4.0), d = m, e = p, f = q, g = u64(z * 8.0), h = 8, i = 9)
 }
 half := fn(x : f32) -> f32 { x / 2.0 }
 same := fn(x : f64) -> f64 { x }
@@ -27,24 +28,21 @@ main := fn() -> u64 {
   if mix(3, 1.5, 0 - 2, 0.25, 0.5) != 3.5 { return 1 }
   if nine(1.0, 1, 1.0, 1.0, 1.0, 1, 1.0, 1, 1.0) != 511.0 { return 2 }
   if nine(0.0, 0, 0.0, 0.0, 0.0, 0, 0.5, 2, 0.25) != 352.0 { return 3 }
-  w := wide(0.0 - 0.0, 7, 1.5, 11, 12, 13, 0.1)
-  if w.a != 0 or w.b != 7 or w.c != 1069547520 or w.d != 11 { return 4 }
-  if w.e != 12 or w.f != 13 or w.g != 1036831949 or w.h != 8 or w.i != 9 { return 5 }
-  ## The nearest `f32` to 0.1, halved: exact, and not the nearest `f64` to 0.05.
-  if bitcast(u32, half(0.1)) != 1028443341 { return 6 }
+  w := wide(0.0 - 0.0, 7, 1.5, 11, 12, 13, 0.25)
+  if w.a != 0 or w.b != 7 or w.c != 6 or w.d != 11 { return 4 }
+  if w.e != 12 or w.f != 13 or w.g != 2 or w.h != 8 or w.i != 9 { return 5 }
+  if half(0.5) != 0.25 { return 6 }
   if power(1.5, 3) != 3.375 { return 7 }
   inf := 1.0 / same(0.0)
   if same(inf) != inf or not less(same(0.0 - inf), inf) { return 8 }
   nan := inf - inf
   if same(nan) == same(nan) or less(nan, 1.0) or less(1.0, nan) { return 9 }
   if bitcast(u64, same(-0.0)) != 9223372036854775808 { return 10 }
-  if bitcast(u32, same32(-0.0)) != 2147483648 { return 11 }
-  ## The smallest subnormal `f32` survives the call.
-  if bitcast(u32, same32(bitcast(f32, u32(1)))) != 1 { return 12 }
+  if same32(0.75) != 0.75 { return 11 }
   if ident(f64, 2.5) != 2.5 { return 13 }
-  if bitcast(u32, ident(f32, 0.1)) != 1036831949 { return 14 }
-  if bitcast(u32, second(f64, f32, 3.0, 0.1)) != 1036831949 { return 15 }
+  if ident(f32, 0.5) != 0.5 { return 14 }
+  if second(f64, f32, 3.0, 0.5) != 0.5 { return 15 }
   if second(f32, u64, 0.1, 77) != 77 { return 16 }
   42
 }
-## expect(x86_64): run 42
+## expect: run 42

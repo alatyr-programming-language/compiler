@@ -1324,7 +1324,7 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 31 passed, 0 failed' "$out" \
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 47 passed, 0 failed' "$out" \
     && [ "$(grep -c '^ok   planted #' "$out")" = 14 ]; then
     echo "ok   ir --self-test: storage, verify, print, 14 planted violations each refused by its rule"
   else
@@ -6838,6 +6838,169 @@ issue324_nested_array_param_test() {
   run_x86 issue324_array_1d_control 42
 }
 
+## #1992, slice 8: float programs the shared IR answers right on x86_64 and every legacy emitter, so each
+## twin, answers wrongly without a word (#2440): an `f32` kept as an `f64`, `-x` of a zero, `u64` converted as
+## signed, a NaN from a `bitcast` equal to itself, an integer taken out of `unchecked (float)`. A fixture
+## in test/ would add those answers to the corpus of four targets, so the programs are generated here, for
+## x86_64 alone. They become fixtures when #2440 is fixed. `check_ir_took` holds each to the IR route.
+ir_float_wrong_test() {
+  local d="$T/ir_float_wrong"
+  local E2E_TEST="$d"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_float_wrong: scratch"; fail=1; return; }
+  cat > "$d/ir_float_core.al" <<'EOF'
+## #1992: the float values the legacy x86_64 path answers differently from Concurrency §7. It carries an
+## `f32` as an `f64`, so no `f32` operation rounds at `f32`; and it computes `-x` as `0 - x`, which is
+## +0.0 for `x` = +0.0. The shared IR operates at the operand's own format and negates by the sign bit.
+main := fn() -> u64 {
+  ## 2^24 + 1 is not an `f32`: the sum is a tie and rounds to the even 2^24, before anything reads it.
+  big : f32 = 16777216.0
+  one : f32 = 1.0
+  if big + one != big { return 1 }
+  if (big + one) - big != 0.0 { return 2 }
+  ## The quotient is rounded at `f32`, so its product with 3 is exactly 1.
+  third := one / 3.0
+  wide : f64 = third
+  if wide != 0.3333333432674408 { return 3 }
+  if wide == 0.3333333333333333 { return 4 }
+  ## An `f32` overflows at its own largest value.
+  top : f32 = 3.4028235e38
+  twice := top * 2.0
+  if twice / 2.0 == top { return 5 }
+  ## A literal just above the middle of 1 and its successor is rounded once: through `f64` it would be
+  ## the middle itself, and then the even 1.
+  up : f32 = 1.0000000596046447753906250000001
+  if up == 1.0 { return 6 }
+  ## `-x` flips the sign of a zero, which only a division shows.
+  z := 0.0
+  if 1.0 / -z > 0.0 { return 7 }
+  s : f32 = 0.0
+  if one / -s > 0.0 { return 8 }
+  if -z != z { return 9 }
+  ## `-(-x)` is `x`, and `0.0 - x` is the subtraction as written.
+  if 1.0 / -(-z) < 0.0 { return 10 }
+  if 1.0 / (0.0 - z) < 0.0 { return 11 }
+  42
+}
+EOF
+  cat > "$d/ir_float_bits.al" <<'EOF'
+## The bits of an `f32`, `u64` conversions above 2^63, NaN out of a `bitcast`, and float fields.
+Wide := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
+V := struct { x : f32, y : f32 }
+P := struct { x : f64, y : f64 }
+Nest := struct { p : P, k : u64, q : P }
+ints := fn(top : u64) -> u64 {
+  ## 2^64 - 1 is nearest to 2^64; 2^63 + 1025 is above the tie of 2^63 and 2^63 + 2048.
+  if f64(top) != 18446744073709551616.0 { return 1 }
+  if f64(top / 2 + 1026) != 9223372036854777856.0 { return 2 }
+  if f64(top / 2 + 1025) != 9223372036854775808.0 { return 3 }
+  ## 2^60 + 2^36 + 1 lies just above the tie of 2^60 and 2^60 + 2^37; as an `f64` it IS the tie.
+  t : u64 = 1152921573326323713
+  up : f32 = 1152921642045800448.0
+  if f32(t) != up { return 4 }
+  if f32(top) != 18446744073709551616.0 { return 5 }
+  w : u32 = 4294967295
+  if f32(w) != 4294967296.0 { return 6 }
+  0
+}
+bits := fn(x : u64) -> u64 {
+  h : f32 = -2.0
+  if bitcast(u32, h) != 3221225472 { return 11 }
+  i := bitcast(i32, h)
+  if i >= 0 or i64(i) != -1073741824 { return 12 }
+  if bitcast(f32, i) != h { return 13 }
+  n := bitcast(f64, x)
+  if n == n { return 14 }
+  big : f32 = 3.4028235e38
+  zero : f32 = 0.0
+  if big + big != big / zero { return 15 }
+  0
+}
+wide := fn(x : f64, n : u64, y : f32, m : u64, p : u64, q : u64, z : f32) -> Wide {
+  Wide(a = bitcast(u64, x), b = n, c = u64(bitcast(u32, y)), d = m, e = p, f = q, g = u64(bitcast(u32, z)), h = 8, i = 9)
+}
+half := fn(x : f32) -> f32 { x / 2.0 }
+same := fn(x : f32) -> f32 { x }
+ident := fn(T : type, x : T) -> T { x }
+second := fn(T : type, U : type, x : T, y : U) -> U { y }
+calls := fn() -> u64 {
+  w := wide(0.0, 7, 1.5, 11, 12, 13, 0.1)
+  if w.c != 1069547520 or w.g != 1036831949 or w.i != 9 { return 21 }
+  ## The nearest `f32` to 0.1, halved: exact, and not the nearest `f64` to 0.05.
+  if bitcast(u32, half(0.1)) != 1028443341 { return 22 }
+  if bitcast(u32, same(-0.0)) != 2147483648 { return 23 }
+  ## The smallest subnormal `f32` survives the call.
+  if bitcast(u32, same(bitcast(f32, u32(1)))) != 1 { return 24 }
+  if bitcast(u32, ident(f32, 0.1)) != 1036831949 { return 25 }
+  if bitcast(u32, second(f64, f32, 3.0, 0.1)) != 1036831949 { return 26 }
+  0
+}
+pair := fn(a : f32, b : f32) -> f32 {
+  mut v := V(x = a, y = b)
+  v.x = v.x + v.y
+  w := v
+  w.x * w.y
+}
+nest := fn(a : f64) -> f64 {
+  mut w := Nest(p = P(x = a, y = 2.0), k = 5, q = P(x = 8.0, y = 16.0))
+  w.q.y = w.p.x
+  if w.k != 5 { return 0.0 }
+  w.q.x + w.q.y
+}
+main := fn() -> u64 {
+  mut r := ints(18446744073709551615)
+  if r != 0 { return r }
+  r = bits(9221120237041090561)
+  if r != 0 { return r }
+  r = calls()
+  if r != 0 { return r }
+  if pair(1.5, 0.5) != 1.0 { return 31 }
+  if nest(1.5) != 9.5 { return 32 }
+  42
+}
+EOF
+  cat > "$d/unchecked_float_to_int.al" <<'EOF'
+## #1580: `unchecked (e)` changes which checks run, never the value of an in-range operation (CG-7), so the
+## integer converted from it is the value of `e`: a local, an arithmetic result, an array element.
+elem := fn(xs : [f64; 2], i : usize) -> u64 { u64(unchecked (xs[i])) }
+main := fn() -> u64 {
+  x : f64 = 7.0
+  h : f64 = 3.5
+  t : [f64; 2] = [1.0, 7.0]
+  mut i : usize = 0
+  i = i + 1
+  if u64(unchecked (x)) != 7 { return 1 }
+  if u64(unchecked (h + h)) != 7 { return 2 }
+  if u64(unchecked (t[i])) != 7 { return 3 }
+  if elem(t, i) != 7 { return 4 }
+  y : f64 = unchecked (t[i])
+  if u64(y) != 7 { return 5 }
+  42
+}
+EOF
+  cat > "$d/trap_f2i_f32_above.al" <<'EOF'
+## #1992 / Concurrency §7.7: an `f32` source is guarded at its own value. 4294967296.0 is the `f32`
+## nearest to `u32`'s largest value and one past it, so `u32(x)` traps; the `f32` just below converts.
+main := fn() -> u64 {
+  below : f32 = 4294967040.0
+  if u32(below) != 4294967040 { return 1 }
+  above : f32 = 4294967295.0
+  v := u32(above)
+  if v == 0 { return 2 }
+  3
+}
+EOF
+  run_x86 ir_float_core 42
+  check_ir_took ir_float_core main
+  run_x86 ir_float_bits 42
+  check_ir_took ir_float_bits ints bits wide half same calls pair nest main
+  ## #1580: `unchecked` changes which checks run, never the value of an in-range operation (CG-7).
+  run_x86 unchecked_float_to_int 42
+  check_ir_took unchecked_float_to_int elem main
+  run_x86 trap_f2i_f32_above 132
+  check_ir_took trap_f2i_f32_above main
+}
+
 ## Issue #1212 — two refusals of a VALID program, each located. Both are implementation limits, not
 ## spec claims: the direct `match` on a generic call is #1246, the result wider than seven words is
 ## #1324. So the programs are generated here and add no corpus fixture. A fixture would have to state
@@ -10976,8 +11139,7 @@ ir_cross issue1434_declared_str_eq_legacy 42 main
 ir_cross issue1664_inline_tail_value 42 main
 ir_cross issue1798_generic_field_deref 42 main
 ## #1992, slice 8: floating-point locals, literals, arithmetic and comparisons, built from the shared IR.
-run_x86 ir_float_core 42
-check_ir_took ir_float_core main
+ir_float_wrong_test
 run_x86 ir_float_local 42
 check_ir_took ir_float_local sums nans infs subs lits main
 run_x86 ir_float_conv 42
@@ -10991,8 +11153,6 @@ check_ir_took ir_float_call mix nine wide half same32 power less main
 run_x86 ir_float_cross 42
 check_ir_took ir_float_cross i_mix i_single i_bits i_stack i_calls
 ## `f64` struct fields, payloads, elements and pointees.
-run_x86 unchecked_float_to_int 42
-check_ir_took unchecked_float_to_int elem main
 run_x86 ir_f64_mem 42
 check_ir_took ir_f64_mem mk dot area sum sum3 split through half main
 run_x86 ir_f64_mem_cross 42
@@ -11003,7 +11163,7 @@ check_ir_took ir_float_global bump scale main
 ## An `f32` in memory, four bytes. A place that holds one never crosses to a legacy function, so each side
 ## of `ir_f32_mem_cross` has the callee it can read.
 run_x86 ir_f32_mem 42
-check_ir_took ir_f32_mem pair mk.irv grow.irv area.irv sum.irv split.irv through.irv half.irv okd.irv main
+check_ir_took ir_f32_mem mk.irv grow.irv area.irv sum.irv split.irv through.irv half.irv okd.irv main
 run_x86 ir_f32_mem_cross 42
 check_ir_took ir_f32_mem_cross i_calls
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
