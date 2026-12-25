@@ -1362,6 +1362,47 @@ pub neg_zero_is := fn(p : ptr(Expr)) -> bool {
 ## Forget every entry. Called wherever the driver rewinds the AST arena for a re-parse.
 pub neg_zero_reset := fn() { NEGZ_N = 0 }
 
+## ── NAMED COMPONENTS OF A MANIFEST `Machine` (#1142) ────────────────────────────────────────────────
+## `Machine.Linux(arch = Arch.x86_64)` in a manifest's `Package` value (Manifest appendix §3.1). `Arg`
+## holds a value and no name, so the parser records the name each such argument was written with here, by
+## the argument's address, and `fmt` writes it back; without it `fmt` would turn the constructor into the
+## positional form, which binds other components. Nothing else reads the record: `cli.al` reads the
+## manifest's text. Forgotten at every AST-arena rewind, as the set above is.
+## Three words per entry: the `Arg`'s address, the name's start and its length.
+pub ArgName := struct { s : usize, n : usize }
+mut ARGN_BASE : rt::WTab = rt::WTab(0)
+mut ARGN_CAP : rt::Words = rt::Words(0)
+mut ARGN_N : usize = 0
+
+## Record that the argument `p` was written `name = value`, the name at `[s, s+n)`.
+pub arg_name_mark := fn(p : ptr(mut Arg), s : usize, n : usize) {
+  mut nb := ARGN_BASE
+  mut nc := ARGN_CAP
+  rt::wtab_reserve(nb, nc, rt::wtab_words(ARGN_N, 3), rt::wtab_words(ARGN_N + 1, 3))
+  ARGN_BASE = nb
+  ARGN_CAP = nc
+  ## unchecked-ok: a node's address is the record's key; it is compared, never dereferenced from here.
+  rt::wtab_set(ARGN_BASE, rt::wtab_at(ARGN_N, 3, 0), unchecked bitcast(usize, p))
+  rt::wtab_set(ARGN_BASE, rt::wtab_at(ARGN_N, 3, 1), s)
+  rt::wtab_set(ARGN_BASE, rt::wtab_at(ARGN_N, 3, 2), n)
+  ARGN_N = ARGN_N + 1
+}
+## The name the argument `p` was written with; an empty span when it is positional.
+pub arg_name_of := fn(p : ptr(mut Arg)) -> ArgName {
+  ## unchecked-ok: the node's address is the record's key, as in `arg_name_mark`.
+  k := unchecked bitcast(usize, p)
+  mut i : usize = 0
+  while i < ARGN_N {
+    if rt::wtab_get(ARGN_BASE, rt::wtab_at(i, 3, 0)) == k {
+      return ArgName(s = rt::wtab_get(ARGN_BASE, rt::wtab_at(i, 3, 1)), n = rt::wtab_get(ARGN_BASE, rt::wtab_at(i, 3, 2)))
+    }
+    i = i + 1
+  }
+  ArgName(s = 0, n = 0)
+}
+## Forget every entry. Called wherever the driver rewinds the AST arena for a re-parse.
+pub arg_name_reset := fn() { ARGN_N = 0 }
+
 ## The operand of the `Bitcast` node at `p` whose target span is exactly `[s, s+n)`, if `p` is one.
 ## A standalone single-match helper: a `match deref(e)` in its own fn dispatches reliably under the
 ## seed, unlike an arm added to a big payload match.
