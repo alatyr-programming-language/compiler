@@ -316,8 +316,9 @@
 # function with a narrow view once when every caller of it is built from the IR. Measured with this change's
 # own compiler on the stack of #2400 (`scripts/ir_census.sh --targets --part targets`, a local machine under x86_64
 # emulation; `src` from the fd 96 rows of the compiler's self-build):
-# src 98 -> 97, lib 935 -> 862, corpus 1916 -> 1851, pilots 110 -> 93, refused 320 -> 320.
-src=97
+# lib 935 -> 862, corpus 1916 -> 1851, pilots 110 -> 93, refused 320 -> 320. src stays 98: the fd 96 rows of the
+# self-build list 97, and the census counts one more; gate run 51801962644 read src=98.
+src=98
 lib=862
 corpus=1851
 pilots=93
