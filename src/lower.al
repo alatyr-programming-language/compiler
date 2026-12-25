@@ -10779,8 +10779,9 @@ subst_slice_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
 ## intact in `src` right after it (the `typearg_at` seam). Extend the span across that BALANCED paren
 ## group so the text can be COPIED VERBATIM (`Option(u64)`) — a bare-head copy would truncate it to
 ## `Option` and lose the instantiation. Returns `[s, s+n)` unchanged when no `(` follows (a bare name,
-## and every span `typearg_at` already returns whole). Bounded so a malformed/unterminated group
-## cannot spin.
+## and every span `typearg_at` already returns whole). A group that does not close within `APP_SPAN_CAP`
+## bytes is refused, never cut short: a copy without its `)` sends the readers of the copy past its end.
+APP_SPAN_CAP : usize = 1048576
 full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   if n == 0 { return CSpan(s = s, n = n) }
   if str_at(((src + s) + n), 1) != "(" { return CSpan(s = s, n = n) }
@@ -10794,7 +10795,10 @@ full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
       if depth == 0 { go = false } else { depth = depth - 1 }
     }
     i += 1
-    if i > 512 { go = false }             ## bound: a malformed group never spins
+    if i > APP_SPAN_CAP {
+      if lower_layout::spelled_in_file(src, s) { lower_show_src_line(src, s) }
+      panic("selfhost: the type argument list of this type does not end within 1048576 bytes")
+    }
   }
   CSpan(s = s, n = i)
 }
@@ -10840,7 +10844,18 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
     i = i + w
   }
   if not names { return CSpan(s = s, n = n) }
-  mut sb := rt::strbuf(deref(synth), TARG_SPELL_CAP + 10)
+  targ_note_written(src, s, n)
+  i = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    if r.s != s + i {
+      full := full_app_span(src, r.s, r.n)
+      targ_note_written(src, full.s, full.n)
+    }
+    i = i + w
+  }
+  mut sb := rt::strbuf(deref(synth), targ_spell_cap() + 10)
   ## Two leading blanks: `lower_layout::type_path_head` reads the two bytes left of a span for a `::`.
   push_str(sb, "  ")
   i = 0
@@ -10862,30 +10877,48 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
   ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
   CSpan(s = unchecked (base_abs + 2 - bitcast(usize, src)), n = sb.len - 2)
 }
-## The longest type argument `subst_targ_span` spells, and the deepest: a generic that instantiates itself
-## at an argument built from its own parameter (`f(Box(T))` inside `f`) has no finite set of instances, and
-## each one nests one level deeper than the last.
+## A generic that instantiates itself at an argument built from its own parameter (`f(Box(T))` inside `f`)
+## has no finite set of instances, and each one is longer and nests deeper than the last. The two limits
+## below stop it. They are counted from the longest and the deepest type argument the SOURCE writes, so a
+## type a program spells out is never what they refuse.
 TARG_SPELL_CAP : usize = 2048
 TARG_DEPTH_CAP : usize = 32
-## Refuse the type argument written at `at`: its spelling is longer than `TARG_SPELL_CAP`.
-reject_targ_spelling := fn(src : ptr(u8), at : usize) {
-  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
-  panic("selfhost: this type argument is longer than 2048 bytes once the type parameters of the enclosing generic function are replaced; name a part of it with a struct")
+mut TARG_WRITTEN_LEN : usize = 0
+mut TARG_WRITTEN_DEPTH : usize = 0
+## Record the type argument `[s, s+n)` when a source file writes it.
+targ_note_written := fn(src : ptr(u8), s : usize, n : usize) {
+  if not lower_layout::spelled_in_file(src, s) { return }
+  if n > TARG_WRITTEN_LEN { TARG_WRITTEN_LEN = n }
+  d := targ_text_depth(src + s, n)
+  if d > TARG_WRITTEN_DEPTH { TARG_WRITTEN_DEPTH = d }
 }
-## Refuse the type argument written at `at` when its spelling `sb` nests deeper than `TARG_DEPTH_CAP`.
-reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
+## The longest type argument `subst_targ_span` spells.
+targ_spell_cap := fn() -> usize { TARG_SPELL_CAP + 8 * TARG_WRITTEN_LEN }
+## How deep the type text of `n` bytes at `t` nests its `(` and `[`.
+targ_text_depth := fn(t : ptr(u8), n : usize) -> usize {
   mut d : usize = 0
+  mut most : usize = 0
   mut i : usize = 0
-  while i < deref(sb).len {
-    c := str_at((deref(sb).data + i), 1)
+  while i < n {
+    c := str_at((t + i), 1)
     if c == "(" or c == "[" { d = d + 1 }
     if (c == ")" or c == "]") and d != 0 { d = d - 1 }
-    if d > TARG_DEPTH_CAP {
-      if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
-      panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
-    }
+    if d > most { most = d }
     i = i + 1
   }
+  most
+}
+## Refuse the type argument written at `at`: its spelling is longer than `targ_spell_cap`.
+reject_targ_spelling := fn(src : ptr(u8), at : usize) {
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument grows too long once the type parameters of the enclosing generic function are replaced: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow, or name a part of the type with a struct")
+}
+## Refuse the type argument written at `at` when its spelling `sb` nests more than `TARG_DEPTH_CAP` types
+## deeper than the deepest one the source writes.
+reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
+  if targ_text_depth(deref(sb).data, deref(sb).len) <= TARG_WRITTEN_DEPTH + TARG_DEPTH_CAP { return }
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
 }
 ## The bytes of the next word of a type's text: a path (`a::b::T`, identifier bytes and `::`), else one byte.
 type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
@@ -10902,7 +10935,7 @@ push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n 
   mut i : usize = 0
   while i < n {
     w := type_text_word(src, s + i, n - i)
-    if sb.len + w > TARG_SPELL_CAP { reject_targ_spelling(src, at) }
+    if sb.len + w > targ_spell_cap() { reject_targ_spelling(src, at) }
     if not lower_layout::ll_ident_byte(src, s + i) {
       push_str(sb, str_at((src + s + i), w))
       i = i + w
@@ -10918,7 +10951,7 @@ push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n 
     if di >= 0 {
       d := deref(lower_ctx::decl_get(mono_decls(), usize(di)))
       if d.mod_len != 0 and lower_layout::targ_name_shared(mono_decls(), src, d.name_start, d.name_len) {
-        if sb.len + d.mod_len + d.name_len + 2 > TARG_SPELL_CAP { reject_targ_spelling(src, at) }
+        if sb.len + d.mod_len + d.name_len + 2 > targ_spell_cap() { reject_targ_spelling(src, at) }
         push_str(sb, str_at((src + d.mod_start), d.mod_len))
         push_str(sb, "::")
         push_str(sb, str_at((src + d.name_start), d.name_len))
