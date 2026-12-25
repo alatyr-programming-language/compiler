@@ -1628,7 +1628,11 @@ built-in scalar, so the spelling means the same in every module (`ib_targ_app`).
 written type arguments into a callee's result type (`ir::inst_call_ret`), so `allocate(a, u8, …).expect(…)`
 names the instance at `Handle(u8)`; it named one at `Handle(T)`, which no call asks for.
 
-The remaining instances follow by measured share: a body that names a type parameter alone, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
+**Slice 11 (an instance's own type parameter as an argument).** `inner(T, v)` in the body of an instance
+names the type `T` is bound to there (`ib_own_targ`), and `size(T)` and `align(T)` ask about it. A type
+argument that only contains the parameter (`inner(Option(T), v)`) is still refused.
+
+The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
 takes an `rt::Arena` and returns `ptr(mut T)`, and only slice 8 builds that. Since then every instance the

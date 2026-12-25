@@ -2367,8 +2367,30 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
 }
 ## The instance a call of generic `di` with arguments `ah` names: the written type arguments at the
 ## positions of its first three `: type` parameters (`ib_tps`), each substituting that parameter's name.
+## In an instance, an argument that is one of its own type parameters (`inner(T, v)`) is what that parameter
+## is bound to; one that only names it (`inner(Option(T), v)`) is left empty, which refuses the call.
 ib_call_inst := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, ah : Option(ptr(mut Arg))) -> IbGenSub {
-  ib_written_inst(ib_b_decls(bp), ib_b_src(bp), di, ah, a)
+  mut c : IbGenSub = ib_written_inst(ib_b_decls(bp), ib_b_src(bp), di, ah, a)
+  bv : IbB = deref(bp)
+  match bv.gen {
+    Some(gp) => {
+      g : IbGenSub = deref(gp)
+      s1 : IbSpan = ib_own_targ(bv.src, g, c.t.ts, c.t.tl)
+      s2 : IbSpan = ib_own_targ(bv.src, g, c.t.ts2, c.t.tl2)
+      s3 : IbSpan = ib_own_targ(bv.src, g, c.t.ts3, c.t.tl3)
+      c.t = IrTArgs(ts = s1.s, tl = s1.n, ts2 = s2.s, tl2 = s2.n, ts3 = s3.s, tl3 = s3.n)
+    }
+    None => {}
+  }
+  c
+}
+## The type argument `[s, s+n)` written in the body of instance `g`, as the instance reads it: a type
+## parameter's own argument, itself when it names none, and the empty span for any other spelling.
+ib_own_targ := fn(src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> IbSpan {
+  po : Option(IbSpan) = ib_tparam_arg(src, g, s, n)
+  match po { Some(w) => { return w }; None => {} }
+  if n != 0 and ib_names_tparam(src, g, s, n) { return IbSpan(s = 0, n = 0) }
+  IbSpan(s = s, n = n)
 }
 ib_written_inst := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, ah : Option(ptr(mut Arg)), in out a : rt::Arena) -> IbGenSub {
   d : Decl = deref(ib_decl_ptr(decls, di))
@@ -10298,12 +10320,16 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
       match bd { BdNone => {}; BdRef(rv, rsd, rts, rtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdVal(v, vts, vtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdAgg(fr, sd, ts, tn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMem(mf, mns) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMemRef(mrv, mrn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArr(af, ats, atn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdView(wf, wes, wen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdStr(sf) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrI(xf, xn, xes, xen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrRef(qv, qn, qes, qel) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) } }
       src := ib_b_src(bp)
       mut bytes : usize = 0
-      ko : Option(IbKS) = ib_name_ks(src, s, n)
+      ## `size(T)` in an instance asks for the argument `T` is bound to (#1994).
+      wo : Option(IbSpan) = ib_sp(bp, a, s, n)
+      mut w := IbSpan(s = s, n = n)
+      match wo { Some(w0) => { w = w0 }; None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) } }
+      ko : Option(IbKS) = ib_name_ks(src, w.s, w.n)
       match ko {
         Some(k) => {
           match q {
-            LqSize => { bytes = lower_layout::type_byte_size(src, s, n) }
-            LqAlign => { bytes = lower_layout::type_byte_align(src, s, n) }
+            LqSize => { bytes = lower_layout::type_byte_size(src, w.s, w.n) }
+            LqAlign => { bytes = lower_layout::type_byte_align(src, w.s, w.n) }
           }
         }
         None => {
@@ -12157,10 +12183,30 @@ ib_inst_spells_args := fn(src : ptr(u8), g : IbGenSub, ah : Option(ptr(mut Arg))
   }
   false
 }
+## The same over a call's arguments, where a bare type parameter is a type argument: the call (`ib_call_inst`)
+## or the `size` / `align` query (`ib_bx_layout_q`) reads it as the instance does.
+ib_inst_spells_call_args := fn(src : ptr(u8), g : IbGenSub, ah : Option(ptr(mut Arg))) -> bool {
+  mut q : Option(ptr(mut Arg)) = ah
+  loop {
+    match q {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        vn := lower_ctx::var_name_span(ga.e)
+        own : Option(IbSpan) = ib_tparam_arg(src, g, vn.s, vn.n)
+        mut is_targ := false
+        match own { Some(w) => { is_targ = w.n != 0 }; None => {} }
+        if not is_targ and ib_inst_spells(src, g, ga.e) { return true }
+        q = ga.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
 ib_inst_spells := fn(src : ptr(u8), g : IbGenSub, e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Var(s, n) => { ib_names_tparam(src, g, s, n) }
-    Expr::Call(cs, cl, na, ah) => { ib_names_tparam(src, g, cs, cl) or ib_inst_spells_args(src, g, ah) }
+    Expr::Call(cs, cl, na, ah) => { ib_names_tparam(src, g, cs, cl) or ib_inst_spells_call_args(src, g, ah) }
     Expr::StructLit(ss, sl, nf, fh) => { ib_inst_spells_args(src, g, fh) }
     Expr::EnumLit(es, el, vs, vl, np, ph) => { ib_inst_spells_args(src, g, ph) }
     Expr::Bitcast(inner, ts, tl) => { ib_inst_spells(src, g, inner) }

@@ -11636,6 +11636,9 @@ run slice_generic_u32_write 42
 ## #1994 slice 8: instances over `ptr(mut T)`, a `bitcast` to it, and a body that reads `verify.checked`.
 run ir_inst_ptr_app 42
 check_ir_took ir_inst_ptr_app in_arena main put__i64 second__i64 take__i64
+## #1994 slice 11: an instance's call, and its `size`, at the instance's own type parameter.
+run ir_inst_own_targ 42
+check_ir_took ir_inst_own_targ main wrap__u8 wrap__i16 wrap__ir_inst_own_targ__S swap2__u8__u32 both__u8__u32 size_of__u32
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
