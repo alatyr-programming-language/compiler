@@ -4435,6 +4435,154 @@ root_package_test() { # dir, expected-symbols...
   done
 }
 
+## #2418 — a `{}` hole is rendered by its static type (Functions §7.1), whatever declares it. `conv` holds a
+## conversion, over a literal and over a name; `local` a local bound to one; `par` a parameter; `outer` a
+## local of an outer block; `place` a narrow field of a local and of a parameter, and an element of an array
+## parameter, each of a type no other hole here has; `brand_hole` conversions to brands over numbers, two of them
+## over floats, which `base` declares as brands over their bits; `twice` a struct
+## local printed at two depths and as another function's parameter, one instance and one label; `arms` and
+## `inner` a name bound twice at two types, each hole rendered by the binding it sees; `char` a function of
+## that name, whose result is what it declares. `want` pins the text.
+##
+## Parent a8634897 (x86_64): the first five did not link, an undefined `print_one__u64_1`, `_u8_200` or
+## `_u8`; `brand_hole` was refused, "matched no renderer"; `arms` and `inner` did not link either. `twice` and
+## `char` are controls: both printed right.
+## A row and not a fixture: the shared IR does not build a function that prints yet (#1992), and a fixture
+## would raise the ceiling of corpus functions on the legacy emitter by each of these.
+issue2418_print_scalar_holes_test() {
+  local d="$T/issue2418_print_scalar_holes_test" got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2418_print_scalar_holes: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+Celsius := brand(u64)
+conv := fn(k : u64) {
+  print("{} {} {} {}\n", u64(1), u8(200), i64(k), f64(2))
+}
+local := fn() {
+  a := u8(200)
+  b := i64(0 - 5)
+  print("{} {}\n", a, b)
+}
+par := fn(p : u8, q : i16) {
+  print("{} {}\n", p, q)
+}
+outer := fn() {
+  a : u32 = 7
+  for i in 0..2 {
+    if i == 1 { print("{}\n", a) }
+  }
+}
+P := struct { x : i8, y : i32 }
+place := fn(p : P, q : [u16; 2]) {
+  c := P(x = 5, y = -6)
+  print("{} {} {}\n", c.y, p.x, q[1])
+}
+Half := brand(f64)
+Quarter := brand(f32)
+brand_hole := fn() {
+  print("{}\n", Celsius(42))
+  print("{} {}\n", Half(1.5), Quarter(0.25))
+}
+S := struct { a : u8, b : u8 }
+shown := fn(s : S) {
+  print("{}\n", s)
+}
+twice := fn() {
+  s := S(a = 5, b = 6)
+  print("{}\n", s)
+  if s.a == 5 { print("{}\n", s) }
+  shown(s)
+}
+E := enum { A(u8), B(i16) }
+arms := fn(e : E) {
+  match e {
+    E::A(v) => {
+      w := u8(v)
+      print("{}\n", w)
+    }
+    E::B(v) => {
+      w := i16(v)
+      print("{}\n", w)
+    }
+  }
+}
+inner := fn(p : u8) {
+  print("{}\n", p)
+  if p == 3 {
+    p : i32 = -5
+    print("{}\n", p)
+  }
+}
+char := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 {
+  conv(3)
+  local()
+  par(9, -4)
+  outer()
+  place(P(x = -1, y = 2), [3, 4])
+  brand_hole()
+  twice()
+  arms(E.A(4))
+  arms(E.B(-4))
+  inner(3)
+  print("{}\n", char(5))
+  42
+}
+EOF
+  cat > "$d/want" <<'EOF'
+1 200 3 2.0
+200 -5
+9 -4
+7
+-6 -1 4
+42
+1.5 0.25
+{ a = 5, b = 6 }
+{ a = 5, b = 6 }
+{ a = 5, b = 6 }
+4
+-4
+3
+-5
+6
+EOF
+  ( cd "$d" && "$CC" p.al > p.s ) 2>/dev/null && as "$d/p.s" -o "$d/p.o" && ld "$d/p.o" -o "$d/p" 2>/dev/null \
+    || { echo "FAIL issue2418_print_scalar_holes: build"; fail=1; return; }
+  _e2e_exec "$d/p" > "$d/got" 2>/dev/null; got=$?
+  if _e2e_runtime_failure issue2418_print_scalar_holes "$got"; then return; fi
+  if [ "$got" = 42 ] && cmp -s "$d/want" "$d/got"; then echo "ok   issue2418_print_scalar_holes: 42 and its text"
+  else echo "FAIL issue2418_print_scalar_holes: got $got want 42, text $(tr '\n' '|' < "$d/got")"; fail=1; fi
+}
+## #2418 — a brand over `str`, `char` or `bool` in a hole has no renderer: `print_one` of the brand would print
+## the word as a number. The three conversions are controls (refused on the parent too); the parameter did not
+## link there, and the local printed the number. The two `_lib` programs use `base::char`, whose module declares
+## `char` as a brand over its code: the peel must stop at `char` there too. The three
+## `_alias` programs reach the library's declaration through an alias. `clash` is a name bound to a `str` and then to a number: one
+## slot holds one of them, so the hole is refused too.
+issue2418_print_refused_holes_test() {
+  local d="$T/issue2418_print_refused_holes_test" k body want
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2418_print_refused_holes: scratch"; fail=1; return; }
+  while IFS='|' read -r k want body; do
+    printf '%b' "$body" > "$d/$k.al"
+    if ( cd "$d" && "$CC" "$k.al" > "$k.s" ) 2> "$d/$k.err"; then echo "FAIL issue2418_print_refused_holes: $k was built"; fail=1
+    elif grep -qF "$want" "$d/$k.err"; then echo "ok   issue2418_print_refused_holes: $k refused"
+    else echo "FAIL issue2418_print_refused_holes: $k, no '$want'"; fail=1; fi
+  done <<'EOF'
+conv_str|matched no renderer|C := brand(str)\nmain := fn() -> u64 {\n  print("{}", C("hey"))\n  42\n}\n
+conv_char|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
+conv_bool|matched no renderer|C := brand(bool)\nmain := fn() -> u64 {\n  print("{}", C(true))\n  42\n}\n
+param|matched no renderer|C := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
+local|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  c := C('x')\n  print("{}", c)\n  42\n}\n
+conv_char_lib|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  if base::char::is_digit('5') { print("{}", C('x')) }\n  42\n}\n
+param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  if base::char::is_digit('5') { f(C('x')) }\n  42\n}\n
+conv_char_alias|matched no renderer|Ch := base::char::char\nC := brand(Ch)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
+param_char_alias|matched no renderer|char := base::char::char\nC := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C('x'))\n  42\n}\n
+param_bool_alias|matched no renderer|bool := base::bool::bool\nC := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
+clash|stored differently|main := fn() -> u64 {\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
+EOF
+}
+
 ## Issue #269 — a package-owned descendant of `std::os` may name the private OsArena through its
 ## ancestor, but a direct Result(OsArena, IoError) value must not enter that concrete return sink. Keep
 ## this package fixture separate from the flat corpus because only the nested module can express the
@@ -6314,6 +6462,74 @@ EOF
   fi
 }
 
+## #2396: `size` and `align` of a type BUILT from the enclosing function's parameter (`size(Box(T))`) ask about
+## the instance's type. The fold substituted a bare `T` only, so `width(Two)` answered 16 for 24 on both
+## x86_64 emitters: `T` inside `Box(T)` counted as one word.
+issue2396_size_of_composed_type_test() {
+  local d="$T/issue2396_size_of_composed_type_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2396_size_of_composed_type: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+Couple := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+
+width := fn(T : type) -> usize { return size(Box(T)) }
+both := fn(T : type, U : type) -> usize { return size(Couple(T, Box(U))) }
+choice := fn(T : type) -> usize { return size(Option(T)) }
+bare := fn(T : type) -> usize { return size(T) + align(T) }
+
+main := fn() -> u64 {
+  if width(Two) != 24 { return 1 }
+  if width(u64) != 16 { return 2 }
+  if both(u64, Two) != 32 { return 3 }
+  if both(Two, Two) != 40 { return 4 }
+  if choice(Two) != 24 { return 5 }
+  ## controls: a bare parameter was substituted before too
+  if bare(Two) != 24 { return 6 }
+  if width(Box(Two)) != 32 { return 7 }
+  return 42
+}
+EOF
+  held_run_x86 issue2396_size_of_composed_type 42 "$d/p.al"
+}
+## #2396 — `size(T)` where the instance's own argument is not known (a nested tuple, an array) stays a
+## refusal, bare and inside a composed type: `T` left as text would be laid out as one machine word.
+issue2396_unknown_argument_test() {
+  local f="$T/issue2396_unknown.al" q out rc
+  for q in 'k(((u64, u64), u64, u64))' 'k([(u64, u64); 2])' 'b(((u64, u64), u64, u64))' 'a(((u64, u64), u64, u64))'; do
+    cat > "$f" <<EOF
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+k := fn(T : type) -> u64 { return u64(size(T)) }
+b := fn(T : type) -> u64 { return u64(size(Box(T))) }
+a := fn(T : type) -> u64 { return u64(align(Box(T))) }
+main := fn() -> u64 { return $q }
+EOF
+    out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+    if [ "$rc" != 0 ] && grep -qF "cannot resolve its operand's type" <<< "$out"; then
+      echo "ok   issue2396_unknown_argument: $q refused"
+    else
+      echo "FAIL issue2396_unknown_argument: $q rc $rc, want a refusal"; fail=1
+    fi
+  done
+  ## The operand is asked as the generic writes it: `U` is known here, and its argument is a struct the caller
+  ## names like the parameter `T`, whose own argument is not.
+  cat > "$f" <<'EOF'
+T := struct { a : u64, b : u64, c : u64 }
+Box := fn(X : type) -> type { struct { v : X, n : u64 } }
+second := fn(T : type, U : type) -> u64 { return u64(size(U)) }
+boxed := fn(T : type, U : type) -> u64 { return u64(size(Box(U))) }
+aligned := fn(T : type, U : type) -> u64 { return u64(align(Box(U))) }
+main := fn() -> u64 {
+  if second(((u64, u64), u64, u64), T) != 24 { return 1 }
+  if boxed(((u64, u64), u64, u64), T) != 32 { return 2 }
+  if aligned(((u64, u64), u64, u64), T) != 8 { return 3 }
+  42
+}
+EOF
+  held_run_x86 issue2396_known_argument_named_like_parameter 42 "$f"
+}
+
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
 ## is not also a module by its own stem" (spec `b4e7979`, `spec/120-tooling.md:404`-`:408`; Manifest
@@ -7710,9 +7926,10 @@ AL
 ## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
 ## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
 ## block binds with another type selected that type's member. Each program is a package of two modules, due 42,
-## built and run. The last three may not answer a value: a default that reads a name of its own module (the
+## built and run. The last eight may not answer a wrong value: a default that reads a name of its own module (the
 ## caller's `W` would take its place) is refused, a call two members fit is not linked, and neither is one whose
-## argument names a module-level value and a local of another block, which outlives its block there (#432).
+## argument reads a module-level value that shares its name with a local of another block, which outlives its
+## block there (#432): bare, in an expression, or through a local.
 check_qualified_defaults_run() {
   local d="$T/qualified_defaults" n got bad=0 count=0
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL qualified defaults: scratch"; fail=1; return; }
@@ -7754,7 +7971,7 @@ main := fn() -> u64 { f(false) }'
   u64(x)
 }
 main := fn() -> u64 { f(3, true) }'
-  _qd_program shadow_global "$wide"$'\n'"$narrow" 'x : u64 = 41
+  local global='x : u64 = 41
 f := fn(c : bool) -> u64 {
   if c {
     x : u8 = 3
@@ -7763,6 +7980,14 @@ f := fn(c : bool) -> u64 {
   m::pick(x)
 }
 main := fn() -> u64 { f(false) }'
+  local global_expr="${global/m::pick(x)/m::pick(x + 0)}"
+  _qd_program shadow_global "$wide"$'\n'"$narrow" "$global"
+  _qd_program shadow_global_expr "$wide"$'\n'"$narrow" "$global_expr"
+  _qd_program shadow_global_expr_last "$narrow"$'\n'"$wide" "$global_expr"
+  _qd_program shadow_global_local "$wide"$'\n'"$narrow" "${global/m::pick(x)/y := x + 0
+  m::pick(y)}"
+  _qd_program shadow_global_bare "$wide" "$wide"$'\n'"$narrow"$'\n'"${global_expr/m::pick/pick}"
+  _qd_program shadow_global_bare_last "$wide" "$narrow"$'\n'"$wide"$'\n'"${global_expr/m::pick/pick}"
   local addr='main := fn() -> u64 { x := m::S(v = 41) ; p := ptr(x) ; m::pick(p) }'
   _qd_program pointer_first "$s"$'\n'"$byptr"$'\n'"$byval" "$addr"
   _qd_program pointer_last "$s"$'\n'"$byval"$'\n'"$byptr" "$addr"
@@ -7787,12 +8012,13 @@ main := fn() -> u64 { f(false) }'
   fi
   _qd_program two_fit "${dflt/on : bool/on : u64}"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; m::show(a) }'
   if "$CC" -o "$d/two_fit.out" "$d/two_fit/package.al" >/dev/null 2>&1; then echo "FAIL qualified defaults: two_fit builds, and two members fit its call"; bad=1; fi
-  if "$CC" -o "$d/shadow_global.out" "$d/shadow_global/package.al" >/dev/null 2>&1; then
-    _e2e_exec "$d/shadow_global.out" >/dev/null 2>&1; got=$?
-    if _e2e_runtime_failure "qualified defaults shadow_global" "$got"; then return; fi
-    [ "$got" = 42 ] || { echo "FAIL qualified defaults: shadow_global builds and answers $got, not 42"; bad=1; }
-  fi
-  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 3 answer no wrong value"; else fail=1; fi
+  for n in shadow_global shadow_global_expr shadow_global_expr_last shadow_global_local shadow_global_bare shadow_global_bare_last; do
+    "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>&1 || continue
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n builds and answers $got, not 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 8 answer no wrong value"; else fail=1; fi
 }
 
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
@@ -10296,6 +10522,8 @@ tool17_prelude_visibility_test
 issue363_chariter_public_test
 issue404_hashmap_public_test
 issue452_str_at_public_test
+issue2418_print_scalar_holes_test
+issue2418_print_refused_holes_test
 issue524_base_tier_public_test
 ext_test package_cli_test
 ## The toolchain-spawn regression (scripts/env_size_test.sh). An environment too large for one read used
@@ -11053,6 +11281,8 @@ run named_args 42
 build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
+issue2396_size_of_composed_type_test
+issue2396_unknown_argument_test
 issue1851_same_name_test
 issue1851_same_brand_test
 issue1851_long_argument_test

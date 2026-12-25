@@ -6617,6 +6617,7 @@ d_one_reexport_module := fn(src : ptr(u8), hs : usize, hl : usize, decls : rt::V
 ## these families) resolves to the same decl as before and emission stays byte-identical.
 mut D_QUAL_PH : Option(ptr(mut Param)) = Option.None        ## enclosing fn's `params_head`, while its body is walked
 mut D_QUAL_BODY : Option(ptr(mut Stmt)) = Option.None      ## enclosing fn's `body_stmts`, for the annotated-local lookup
+mut D_QUAL_TAIL : Option(ptr(Expr)) = Option.None      ## enclosing fn's tail value, while `d_ovl_enter` holds
 mut D_QUAL_NA : usize = 0        ## the node arena those statements live in
 mut D_QUAL_ARGS : Option(ptr(mut Arg)) = Option.None      ## the `Arg` list of the call currently being resolved
 
@@ -6691,14 +6692,41 @@ d_ovl_arg_type := fn(e : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) -> C
 
 ## How many times does the function being walked bind the name `[vs, vs+vl)`: as a parameter, a local, a
 ## loop variable or a match binding, at any depth? A name bound once has one type everywhere it is read; one
-## bound more often has the type its scope gives it, which this walk does not track.
+## bound more often has the type its scope gives it, which this walk does not track. The body is walked once
+## for a name: the answer is kept by the name's hash until the next `d_ovl_enter`.
 pub d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  h := lower_layout::_name_hash(src, vs, vl)
+  if D_BC_AT[h] == D_BC_NOW and streq(src, D_BC_S[h], D_BC_N[h], vs, vl) { return D_BC_CNT[h] }
   mut n : usize = d_bind_count_params(D_QUAL_PH, vs, vl, src)
-  n += d_bind_count_stmts(D_QUAL_BODY, vs, vl, src)
+  n += d_bind_count_body(vs, vl, src)
+  D_BC_S[h] = vs
+  D_BC_N[h] = vl
+  D_BC_CNT[h] = n
+  D_BC_AT[h] = D_BC_NOW
   n
 }
-## Does the function being walked have a parameter of the name `[vs, vs+vl)`?
-pub d_ovl_is_param := fn(vs : usize, vl : usize, src : ptr(u8)) -> bool { d_bind_count_params(D_QUAL_PH, vs, vl, src) != 0 }
+mut D_BC_S : [usize; 512] = [0; 512]
+mut D_BC_N : [usize; 512] = [0; 512]
+mut D_BC_CNT : [usize; 512] = [0; 512]
+mut D_BC_AT : [usize; 512] = [0; 512]      ## the `D_BC_NOW` the entry was written under
+mut D_BC_NOW : usize = 0                   ## the number of the `d_ovl_enter` in force, from 1
+d_bind_count_body := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = d_bind_count_stmts(D_QUAL_BODY, vs, vl, src)
+  match D_QUAL_TAIL { Some(tq) => { n += d_bind_count_expr(tq, vs, vl, src) }; None => {} }
+  n
+}
+## Does a local of the function being walked share its name with a module-level value? Its type and value
+## outlive its block there (#432), in sema's records and in the emitted code, so a read of the module-level
+## value may answer the local's, and so may a local initialized from it: no recorded type of the function
+## selects a member.
+pub d_ovl_shared_name := fn() -> bool { D_QUAL_SHARED }
+mut D_QUAL_SHARED : bool = false
+## Is the binding `[ns, ns+nl)` one `d_bind_count_*` counts: of the name `[vs, vs+vl)`, or, asked with an
+## empty name (`d_ovl_enter`), of any name a module-level value has and no parameter?
+d_bind_counts := fn(ns : usize, nl : usize, vs : usize, vl : usize, src : ptr(u8)) -> bool {
+  if vl != 0 { return streq(src, ns, nl, vs, vl) }
+  nl != 0 and lower::module_value_named(src, ns, nl) and d_bind_count_params(D_QUAL_PH, ns, nl, src) == 0
+}
 d_bind_count_params := fn(head : Option(ptr(mut Param)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
   mut n : usize = 0
   mut p := head
@@ -6741,7 +6769,7 @@ d_bind_count_arms := fn(head : Option(ptr(mut Arm)), value : bool, vs : usize, v
         loop {
           match b {
             Some(bq) => {
-              if streq(src, bnd_ns(bq), bnd_nl(bq), vs, vl) { n += 1 }
+              if d_bind_counts(bnd_ns(bq), bnd_nl(bq), vs, vl, src) { n += 1 }
               b = bnd_next(bq)
             }
             None => { break }
@@ -6793,13 +6821,13 @@ d_bind_count_stmts := fn(head : Option(ptr(mut Stmt)), vs : usize, vl : usize, s
         x := deref(stmt_p(Stmt, stq))
         match x {
           Stmt::Assign(ns, nl, v, nx) => {
-            if streq(src, ns, nl, vs, vl) and not ast::assign_is_reassign(src, ns, nl) { n += 1 }
+            if d_bind_counts(ns, nl, vs, vl, src) and not ast::assign_is_reassign(src, ns, nl) { n += 1 }
             n += d_bind_count_expr(v, vs, vl, src)
           }
           Stmt::If(c, th, el, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
           Stmt::While(c, b, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(b, vs, vl, src) }
           Stmt::For(ns, nl, lo, hi, b, nx) => {
-            if streq(src, ns, nl, vs, vl) { n += 1 }
+            if d_bind_counts(ns, nl, vs, vl, src) { n += 1 }
             n += d_bind_count_expr(lo, vs, vl, src)
             n += d_bind_count_expr(hi, vs, vl, src)
             n += d_bind_count_stmts(b, vs, vl, src)
@@ -6810,8 +6838,8 @@ d_bind_count_stmts := fn(head : Option(ptr(mut Stmt)), vs : usize, vl : usize, s
           Stmt::Match(sc, ah, nx) => { n += d_bind_count_expr(sc, vs, vl, src); n += d_bind_count_arms(ah, false, vs, vl, src) }
           Stmt::CompMatch(sc, ah, nx) => { n += d_bind_count_arms(ah, false, vs, vl, src) }
           Stmt::CompIf(c, th, el, nx) => { n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
-          Stmt::CompFor(ns, nl, iv, b, nx) => { if streq(src, ns, nl, vs, vl) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
-          Stmt::CompForRange(ns, nl, lo, hi, b, nx) => { if streq(src, ns, nl, vs, vl) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::CompFor(ns, nl, iv, b, nx) => { if d_bind_counts(ns, nl, vs, vl, src) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::CompForRange(ns, nl, lo, hi, b, nx) => { if d_bind_counts(ns, nl, vs, vl, src) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
           Stmt::ExprStmt(e, nx) => { n += d_bind_count_expr(e, vs, vl, src) }
           Stmt::Return(rv, nx) => { n += d_bind_count_expr(rv, vs, vl, src) }
           Stmt::DerefAssign(p, v, nx) => { n += d_bind_count_expr(p, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
@@ -6864,10 +6892,21 @@ d_conv_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   }
   CSpan(s = 0, n = 0)
 }
-## Publish the parameters and the body of the function about to be walked, for `d_ovl_arg_type`.
-pub d_ovl_enter := fn(ph : Option(ptr(mut Param)), body : Option(ptr(mut Stmt))) {
-  D_QUAL_PH = ph
-  D_QUAL_BODY = body
+## Publish the function about to be walked or emitted, its parameters, body and tail value, for
+## `d_ovl_arg_type`, `d_ovl_bind_count` and `d_ovl_shared_name`.
+pub d_ovl_enter := fn(d : Decl, src : ptr(u8)) {
+  D_QUAL_PH = d.params_head
+  D_QUAL_BODY = d.body_stmts
+  D_QUAL_TAIL = Option(ptr(Expr)).Some(d.value)
+  D_BC_NOW += 1
+  D_QUAL_SHARED = d_bind_count_body(0, 0, src) != 0
+}
+pub d_ovl_leave := fn() {
+  D_QUAL_PH = Option.None
+  D_QUAL_BODY = Option.None
+  D_QUAL_TAIL = Option.None
+  D_BC_NOW += 1
+  D_QUAL_SHARED = false
 }
 
 ## Refine a (module, name)-resolved callee index `di` (1-based) to the overload whose PARAMETER
