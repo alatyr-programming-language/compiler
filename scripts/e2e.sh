@@ -7590,6 +7590,38 @@ EOF
   run issue2371_nested_comptime_for 42
   check_ir_took issue2371_nested_comptime_for main pairs__issue2371_nested_comptime_for__In hidden__issue2371_nested_comptime_for__In
 }
+comptime_for_nested_bound_held_test() {
+  local d="$T/comptime_for_nested_bound_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL comptime_for_nested_bound_held_test: scratch"; fail=1; return; }
+  cat > "$d/comptime_for_nested_bound.al" <<'EOF'
+## Comptime §8.3, §9.1: the variable of a `comptime for` is a comptime value, so an inner range's bound may name
+## it. The legacy emitters refuse such a bound.
+steps := fn() -> i64 {
+  mut r : i64 = 0
+  comptime for i in 1 .. 4 {
+    comptime for j in 0 .. i { r = r + i * 10 + j }
+  }
+  r
+}
+odd := fn() -> u64 {
+  mut r : u64 = 0
+  comptime for i in 0 .. N {
+    comptime for i in i * 2 .. i * 2 + 1 { r = r * 10 + i }
+  }
+  r
+}
+N : u64 = 4
+main := fn() -> u64 {
+  if steps() != 144 { return 1 }
+  if odd() != 246 { return 2 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run comptime_for_nested_bound 42
+  check_ir_took comptime_for_nested_bound main steps odd
+}
 ## Comptime §5.3 — `typeinfo(f.type)` in a `comptime if` asks about the member the loop is at. The legacy
 ## emitters refuse the condition.
 comptime_for_member_kind_held_test() {
@@ -11827,6 +11859,10 @@ check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir
 issue2373_member_name_held_test
 issue2371_nested_comptime_for_held_test
 comptime_for_member_kind_held_test
+## #1994 slice 16: `comptime for` over a range, then with a bound that names the outer loop's variable.
+run ir_comptime_for_range 42
+check_ir_took ir_comptime_for_range main sum nest down first count__ir_comptime_for_range__P
+comptime_for_nested_bound_held_test
 ## #1994 slice 15: a generic call beside a non-generic function of its name with another number of arguments.
 run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main

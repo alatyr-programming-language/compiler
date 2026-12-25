@@ -10081,7 +10081,8 @@ ib_scan_stmt := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
     Stmt::Match(scr, arms, nx) => { ib_scan_expr(bp, a, scr); ib_scan_arms(bp, a, arms) }
     Stmt::IndexFieldAssign(fb, fix, ffs, ffl, fv, nx) => { ib_scan_expr(bp, a, fb); ib_scan_expr(bp, a, fix); ib_scan_expr(bp, a, fv) }
     ## Constructs the builder refuses before it reaches anything inside them (see the band comment).
-    Stmt::Continue | Stmt::CompForRange | Stmt::AllocWith => {}
+    Stmt::Continue | Stmt::AllocWith => {}
+    Stmt::CompForRange(rvs, rvl, rlo, rhi, rb, nx) => { ib_scan_stmts(bp, a, rb) }
     Stmt::CompFor(cvs, cvl, civ, cb, nx) => { ib_scan_stmts(bp, a, cb) }
     ## Which branch or arm a comptime statement selects is asked when it is built; every one is scanned.
     Stmt::CompIf(c, th, el, nx) => { ib_scan_stmts(bp, a, th); ib_scan_stmts(bp, a, el) }
@@ -10948,7 +10949,8 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
     Stmt::CompIf(c, th, el, nx) => { ib_bs_comp_if(bp, a, h, c, th, el, false) }
     Stmt::CompMatch(csc, carms, nx) => { ib_bs_comp_match(bp, a, h, csc, carms, false) }
     Stmt::CompFor(cvs, cvl, civ, cb, nx) => { ib_bs_comp_for(bp, a, h, cvs, cvl, civ, cb) }
-    Stmt::CompForRange | Stmt::AllocWith => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
+    Stmt::CompForRange(rvs, rvl, rlo, rhi, rb, nx) => { ib_bs_comp_range(bp, a, h, rvs, rvl, rlo, rhi, rb) }
+    Stmt::AllocWith => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
   }
 }
 
@@ -10963,9 +10965,10 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
 ## A selected arm's pattern names are comptime values, held in `ct` as (name, what it is, the type span it
 ## reads): the underlying type of a `Brand` is a type, the kind of a `Scalar` is asked by a nested
 ## `comptime match k`, and any other one has no use the builder follows. The variable of a `comptime for`
-## over a type's members is such a name too (`CtMember`), with the member's name span beside its type.
-IbCt := enum { CtType, CtKind, CtOpaque, CtMember }
-ib_ct_code := fn(c : IbCt) -> usize { match c { CtType => { 0 }; CtKind => { 1 }; CtOpaque => { 2 }; CtMember => { 3 } } }
+## over a type's members is such a name too (`CtMember`), with the member's name span beside its type, and
+## so is the variable of one over a range (`CtValue`), with its value's 64-bit pattern in the type's place.
+IbCt := enum { CtType, CtKind, CtOpaque, CtMember, CtValue }
+ib_ct_code := fn(c : IbCt) -> usize { match c { CtType => { 0 }; CtKind => { 1 }; CtOpaque => { 2 }; CtMember => { 3 }; CtValue => { 4 } } }
 IB_CT_WORDS : usize = 7
 ib_ct_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, c : IbCt, t : IbSpan, m : IbSpan) {
   bv : IbB = deref(bp)
@@ -11065,7 +11068,8 @@ ib_bs_selected := fn(bp : ptr(mut IbB), in out a : rt::Arena, b0 : Option(ptr(mu
   mut i : usize = 0
   while i < wb_len(bv.ct) {
     g := IbGenSub(ns = wb_get(bv.ct, i), nl = wb_get(bv.ct, i + 1), ns2 = 0, nl2 = 0, ns3 = 0, nl3 = 0, t = IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0))
-    if ib_inst_spells_stmts(bv.src, g, b) { ib_refuse(bp, Construct.SCompMatch, NyWhy.NwOutside, Option(u64).None); return }
+    ## A range's variable is bound to a value as well, so an ordinary use of it is built.
+    if wb_get(bv.ct, i + 2) != ib_ct_code(IbCt.CtValue) and ib_inst_spells_stmts(bv.src, g, b) { ib_refuse(bp, Construct.SCompMatch, NyWhy.NwOutside, Option(u64).None); return }
     i = i + IB_CT_WORDS
   }
   if tail { ib_bs_tail_block(bp, a, b) } else { ib_bs_block(bp, a, b) }
@@ -11265,6 +11269,148 @@ ib_bs_comp_for := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
       None => { break }
     }
   }
+}
+## The most copies a `comptime for` over a range is built as; a longer one stays with the target's own emission.
+IB_CT_COPIES : u64 = 1024
+## `comptime for i in lo .. hi` (Comptime §8.3): the body is built once per value, in a scope of its own, with
+## `i` bound to that value as a constant of its recorded type. So arithmetic on `i` keeps the checks a run-time
+## value has, and only a comptime use (a nested range's bound) reads the value itself. The bounds are the
+## emitters' shared fold (`lower_layout::comp_range_bound`) over the operands `ib_ct_bound` lets through. A
+## pack (no `hi`) is not built.
+ib_bs_comp_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), vs : usize, vl : usize, lo : ptr(Expr), hi : ptr(Expr), body : Option(ptr(mut Stmt))) {
+  if not expr_present(hi) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  x : Option(i64) = ib_ct_bound(bp, a, lo)
+  y : Option(i64) = ib_ct_bound(bp, a, hi)
+  if not lower_layout::opt_i64_is_some(x) or not lower_layout::opt_i64_is_some(y) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  first := lower_layout::opt_i64_or(x, 0)
+  cnt := lower_layout::ct_range_count(first, lower_layout::opt_i64_or(y, 0), lower_layout::ct_range_w(lo, hi))
+  if cnt == 0 { return }
+  if cnt > IB_CT_COPIES { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  ko : Option(IbKS) = ib_bind_ty(bp, h, vs)
+  match ko { Some(k) => { ib_bs_comp_copies(bp, a, vs, vl, k, first, cnt, body) }; None => {} }
+}
+ib_bs_comp_copies := fn(bp : ptr(mut IbB), in out a : rt::Arena, vs : usize, vl : usize, k : IbKS, first : i64, cnt : u64, body : Option(ptr(mut Stmt))) {
+  bv : IbB = deref(bp)
+  mark := wb_len(bv.ct)
+  mut v := first
+  mut i : u64 = 0
+  while i < cnt {
+    if ib_b_failed(bp) or ib_b_term(bp) { break }
+    sm := ib_scope_mark(bp)
+    ib_bind(bp, a, vs, vl, ib_konst(bp, a, k, ib_canon(v, k)))
+    ## unchecked-ok: the value's bit pattern, read back by `ib_ct_vals` alone.
+    ib_ct_push(bp, a, vs, vl, IbCt.CtValue, IbSpan(s = unchecked bitcast(usize, v), n = 0), IbSpan(s = 0, n = 0))
+    ib_bs_selected(bp, a, body, false)
+    ib_wb_cut(bv.ct, mark)
+    ib_scope_drop(bp, sm)
+    ## unchecked-ok: the next value's pattern; a `u64` range crossing 2^63 passes i64 MAX here.
+    v = unchecked (v + 1)
+    i = i + 1
+  }
+}
+## The value of a range's bound, when the shared fold reads each of its operands as sema does.
+ib_ct_bound := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(i64) {
+  if not ib_ct_bound_ok(bp, a, e, 0) { return Option(i64).None }
+  x := ib_ct_vals(bp, a, e)
+  bv : IbB = deref(bp)
+  mut g := IbGenSub(ns = 0, nl = 0, ns2 = 0, nl2 = 0, ns3 = 0, nl3 = 0, t = IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0))
+  match bv.gen { Some(gp) => { g = deref(gp) }; None => {} }
+  lower_layout::comp_range_bound(x, bv.decls, bv.src, g.ns, g.nl, g.t.ts, g.t.tl, g.ns2, g.nl2, g.t.ts2, g.t.tl2, g.ns3, g.nl3, g.t.ts3, g.t.tl3)
+}
+## Whether `e` is made of literals, enclosing range variables, module constants that are the only
+## declaration of their name, and the member count of a type `ib_ct_type` answers for. `hops` counts the
+## constants on the way to `e`.
+ib_ct_bound_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), hops : usize) -> bool {
+  match deref(e) {
+    Expr::Num => { true }
+    Expr::Unchecked(x) => { ib_ct_bound_ok(bp, a, x, hops) }
+    Expr::Bin(op, l, r) => { ib_ct_bound_ok(bp, a, l, hops) and ib_ct_bound_ok(bp, a, r, hops) }
+    Expr::Var(s, n) => {
+      if hops == 0 {
+        vo : Option(IbSpan) = ib_ct_find(bp, s, n, IbCt.CtValue)
+        match vo { Some(v) => { return true }; None => {} }
+      }
+      ib_ct_const_ok(bp, a, s, n, hops)
+    }
+    Expr::Field(b, fs, fl) => {
+      ## `typeinfo(X).n`, or `.len` of its member list.
+      x := lower::typeinfo_arg_name(ib_ct_owner(b), ib_b_src(bp), a)
+      if x.n == 0 { return false }
+      ## The fold reads the argument from the source, where a comptime name still stands.
+      bv : IbB = deref(bp)
+      mut i : usize = 0
+      while i < wb_len(bv.ct) {
+        if wb_get(bv.ct, i + 1) == x.n and streq(bv.src, wb_get(bv.ct, i), x.n, x.s, x.n) { return false }
+        i = i + IB_CT_WORDS
+      }
+      to : Option(IbSpan) = ib_ct_type(bp, IbSpan(s = x.s, n = x.n))
+      match to { Some(t) => { true }; None => { false } }
+    }
+    Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## `b` of a field `b.<name>`, else `e` itself.
+ib_ct_owner := fn(e : ptr(Expr)) -> ptr(Expr) {
+  match deref(e) {
+    Expr::Field(b, fs, fl) => { b }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StrLit | Expr::FloatLit | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Unchecked => { e }
+  }
+}
+## Whether `[s, s+n)` names one module constant, whose own value is such an expression too.
+ib_ct_const_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, hops : usize) -> bool {
+  if hops >= IB_CT_HOPS or ib_bound(bp, s, n) { return false }
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  mut at : Option(usize) = Option(usize).None
+  mut i : usize = 0
+  while i < rt::vec_len(deref(decls)) {
+    d : Decl = deref(ib_decl_ptr(decls, i))
+    if streq(src, d.name_start, d.name_len, s, n) {
+      match at { Some(j) => { return false }; None => {} }
+      at = Option(usize).Some(i)
+    }
+    i = i + 1
+  }
+  match at {
+    Some(j) => {
+      d : Decl = deref(ib_decl_ptr(decls, j))
+      if d.kind != lower_layout::DECL_KIND_VALUE or d.is_fn or not expr_present(d.value) { return false }
+      ib_ct_bound_ok(bp, a, d.value, hops + 1)
+    }
+    None => { false }
+  }
+}
+IB_CT_HOPS : usize = 16
+## Whether a local or a parameter is named `[s, s+n)` here.
+ib_bound := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
+  match ib_lookup(bp, s, n) {
+    BdNone => { false }
+    BdVal | BdAgg | BdMem | BdArr | BdRef | BdView | BdArrI | BdArrRef | BdStr | BdMemRef => { true }
+  }
+}
+## `e` with each enclosing range variable replaced by its value, for the fold alone.
+ib_ct_vals := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> ptr(Expr) {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      vo : Option(IbSpan) = ib_ct_find(bp, s, n, IbCt.CtValue)
+      ## unchecked-ok: the bit pattern `ib_bs_comp_copies` pushed.
+      match vo { Some(v) => { return ib_ct_node(a, e, Expr.Num(unchecked bitcast(i64, v.s), 0, 0)) }; None => {} }
+    }
+    Expr::Unchecked(x) => { y := ib_ct_vals(bp, a, x); if y != x { return ib_ct_node(a, e, Expr.Unchecked(y)) } }
+    Expr::Bin(op, l, r) => {
+      x := ib_ct_vals(bp, a, l)
+      y := ib_ct_vals(bp, a, r)
+      if x != l or y != r { return ib_ct_node(a, e, Expr.Bin(op, x, y)) }
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop | Expr::Field => {}
+  }
+  e
 }
 ## The statement the parser made for the loop `h`: `h`, or the one `ib_ct_sub_stmt` copied it from, whose
 ## address sema's records of its iterations are kept under.
@@ -12746,8 +12892,8 @@ ib_inst_spells_stmt := fn(src : ptr(u8), g : IbGenSub, h : ptr(mut Stmt)) -> boo
     Stmt::Match(scr, arms, nx) => { ib_inst_spells(src, g, scr) or ib_inst_spells_arms(src, g, arms) }
     Stmt::IndexFieldAssign(fb, fix, ffs, ffl, fv, nx) => { ib_inst_spells(src, g, fb) or ib_inst_spells(src, g, fix) or ib_inst_spells(src, g, fv) }
     ## The list a comptime statement selects is asked when it is built (`ib_bs_selected`).
-    Stmt::CompIf | Stmt::CompMatch | Stmt::CompFor => { false }
-    Stmt::CompForRange | Stmt::AllocWith => { true }
+    Stmt::CompIf | Stmt::CompMatch | Stmt::CompFor | Stmt::CompForRange => { false }
+    Stmt::AllocWith => { true }
   }
 }
 ib_inst_spells_arms := fn(src : ptr(u8), g : IbGenSub, arms : Option(ptr(mut Arm))) -> bool {
