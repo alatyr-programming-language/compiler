@@ -938,18 +938,53 @@ pub qual_callee_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
 ## §6): a function the module declares itself, or the declaration its import binding names (`f := M::g`,
 ## `(f, g) := M`; Modules §4.1, §4.1.1 — `binding_callee_idx`), or, when it binds the name neither way, the
 ## one its nearest binding ancestor declares or imports (MOD-16, #2292). The resolver gives a nearer import
-## its precedence over an ancestor's declaration (`shadowing_binding_mod`), so an answer on the chain is the
-## nearest one. Its last step, the first-declared fallback, answers a name nothing in scope binds with an
-## unrelated module's function; a caller that must not guess refuses on `false`.
+## its precedence over an ancestor's declaration (`shadowing_binding_mod`), but ranks functions only: a
+## nearer binding of another kind makes the answer `false` (`callee_shadowed`). Its last step, the
+## first-declared fallback, answers a name nothing in scope binds with an unrelated module's function; a
+## caller that must not guess refuses on `false`.
 pub bare_callee_own := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
   if ri < 0 { return false }
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
-  if mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) >= 0 { return true }
-  nb : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, 0 - 1)
+  at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
+  at >= 0 and not callee_name_shadowed(decls, src, cs, cl, ms, ml, at)
+}
+## The rank, on the chain of the calling module `[ms, ms+ml)`, of the module that binds the bare name
+## `[cs, cl)` to the function `ri` (`d`): the nearest import that names it, else its own module. -1: none.
+callee_bind_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64, d : Decl) -> i64 {
+  at := mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml)
+  nb : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, at)
   match nb {
-    Some(bm) => { binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) == ri }
-    None => { false }
+    Some(bm) => { if binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) == ri { return mod_anc_rank_from(src, bm.s, bm.n, ms, ml) } }
+    None => {}
   }
+  at
+}
+## #2292 — whether the bare name `[cs, cl)`, written in module `[ms, ms+ml)`, is bound to something other
+## than the function `ri`, which a module on the chain binds it to: a nearer module gives it to a type, a
+## brand, a value or another alias. `false` also when nothing on the chain binds it to `ri`.
+pub callee_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
+  if ri < 0 { return false }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
+  at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
+  at >= 0 and callee_name_shadowed(decls, src, cs, cl, ms, ml, at)
+}
+## Whether a module on the chain nearer than rank `at` binds `[cs, cl)` to anything but a function. That
+## binding shadows a function bound at rank `at` (Declarations §6.1).
+callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, cs, cl)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if dnh_skip(cnt, i, th) == false {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if d.kind != lower_layout::DECL_KIND_FN and d.kind != lower_layout::DECL_KIND_SYSCALL and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl)
+         and mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) > at { return true }
+    }
+  }
+  false
 }
 ## The module a one-segment alias `m := M` declared in module `[cs, cl)` gives the name `[ns, nl)`: the
 ## span of `M` when it is a bare name, else 0/0. The parser records such an alias as an ordinary kind-0

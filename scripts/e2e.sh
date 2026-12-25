@@ -1427,10 +1427,14 @@ check_ir_dev_verb() {
   # #2292: a name the calling module does not bind is its nearest ancestor's (Modules §3, MOD-16): declared
   # there, two levels up, or imported by the ancestor. `other` declares each name too.
   local b2292="$E2E_TEST/package/issue2292_ancestor_callee_ir/src" anc
-  "$CC" ir --modules "$b2292/main.al" "$b2292/geo.al" "$b2292/geo/child.al" "$b2292/geo/child/leaf.al" "$b2292/lib.al" "$b2292/other.al" > "$rep" 2>/dev/null; rc=$?
+  "$CC" ir --modules "$b2292/main.al" "$b2292/geo.al" "$b2292/geo/child.al" "$b2292/geo/child/leaf.al" "$b2292/geo/tag.al" "$b2292/geo/tag/deep.al" "$b2292/lib.al" "$b2292/other.al" > "$rep" 2>/dev/null; rc=$?
   ok=1
   for anc in geo__child::by_near geo__child::by_own geo__child::by_imp geo__child__leaf::by_near geo__child__leaf::by_own geo__child__leaf::by_imp; do
     grep -qx "fn $anc Built" "$rep" || ok=0
+  done
+  # A nearer brand of the name shadows the ancestor's function: such a call is never built as a call to it.
+  for anc in geo__tag::by_brand geo__tag::by_only geo__tag__deep::by_brand; do
+    grep -qF "fn $anc NotYet(call: bare name neither" "$rep" || ok=0
   done
   if [ "$rc" = 0 ] && [ "$ok" = 1 ] && grep -q 'verify_failed=0$' "$rep"; then
     echo "ok   ir --modules #2292 ancestor callee: names an ancestor declares or imports are built"

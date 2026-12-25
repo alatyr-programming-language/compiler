@@ -2781,6 +2781,12 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   }
   if hits > 1 { return ib_callee_bare(bp, a, cs, cl) }
   if hits == 1 {
+    ## #2292: the one function of that name is not what the name means where a nearer module binds it to
+    ## something else (Declarations §6.1). A method form names no module binding.
+    bv : IbB = deref(bp)
+    mut only : u64 = gfound
+    match found { Some(x) => { only = x }; None => {} }
+    if (cs == 0 or str_at((src + cs - 1), 1) != ".") and lower::callee_shadowed(decls, src, cs, cl, bv.mod_s, bv.mod_n, i64(only)) { return IbCallee.CeNo(Construct.ECallUnbound) }
     match found { Some(x) => { return IbCallee.CeFn(x) }; None => { return IbCallee.CeGen(gfound) } }
   }
   qo : Option(IbCallee) = ib_callee_qual(bp, a, cs, cl)
