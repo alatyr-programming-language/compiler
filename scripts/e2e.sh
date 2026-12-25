@@ -4556,7 +4556,8 @@ EOF
 ## #2418 — a brand over `str`, `char` or `bool` in a hole has no renderer: `print_one` of the brand would print
 ## the word as a number. The three conversions are controls (refused on the parent too); the parameter did not
 ## link there, and the local printed the number. The two `_lib` programs use `base::char`, whose module declares
-## `char` as a brand over its code: the peel must stop at `char` there too. `clash` is a name bound to a `str` and then to a number: one
+## `char` as a brand over its code: the peel must stop at `char` there too. The three
+## `_alias` programs reach the library's declaration through an alias. `clash` is a name bound to a `str` and then to a number: one
 ## slot holds one of them, so the hole is refused too.
 issue2418_print_refused_holes_test() {
   local d="$T/issue2418_print_refused_holes_test" k body want
@@ -4575,6 +4576,9 @@ param|matched no renderer|C := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n
 local|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  c := C('x')\n  print("{}", c)\n  42\n}\n
 conv_char_lib|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  if base::char::is_digit('5') { print("{}", C('x')) }\n  42\n}\n
 param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  if base::char::is_digit('5') { f(C('x')) }\n  42\n}\n
+conv_char_alias|matched no renderer|Ch := base::char::char\nC := brand(Ch)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
+param_char_alias|matched no renderer|char := base::char::char\nC := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C('x'))\n  42\n}\n
+param_bool_alias|matched no renderer|bool := base::bool::bool\nC := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
 clash|stored differently|main := fn() -> u64 {\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
 EOF
 }
