@@ -1666,6 +1666,10 @@ shared `lower_layout::comp_range_bound`, over literals, constants that are the o
 a member count and the variables of the enclosing ranges; the last the legacy emitters refuse. A range of more
 than `IB_CT_COPIES` copies stays with the target's own emission, as does a bound the fold cannot read.
 
+**Slice 17 (the size of an enum).** `size(T)` and `align(T)` of an enum are its layout's. With the store at
+the pointee sema recorded (`slot := f(T, …)`, `deref(slot) = x`) an instance builds `alloc::deque`'s slot
+helpers.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,

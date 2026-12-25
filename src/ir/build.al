@@ -10329,8 +10329,8 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
 }
 ## `size(T)` / `align(T)` of a type NAME: a kernel scalar by the target-independent scalar table
 ## (`lower_layout::type_byte_size` / `type_byte_align`, the answer x86_64's fold gives), or a struct
-## 3a lays out (its layout's size; a WORD-tier struct is 8-aligned). Any other operand — a value, an
-## enum, an array or view, a generic parameter — is outside 3a. The result is sema's record of the call.
+## 3a lays out (its layout's size; a WORD-tier struct is 8-aligned), or an enum the builder lays out
+## (#1994). Any other operand — a value, an array or view — is outside 3a. The result is sema's record of the call.
 ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q : LayoutQ, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   a0 := deref(arg_at(ah, "argument list ended early"))
   ae : ptr(Expr) = a0.e
@@ -10353,7 +10353,7 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
           }
         }
         None => {
-          sto : Option(IbSt) = ib_struct_named(bp, a, s, n)
+          sto : Option(IbSt) = ib_agg_named(bp, a, s, n)
           match sto {
             Some(st) => { match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } } }
             None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }

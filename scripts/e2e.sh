@@ -11859,6 +11859,9 @@ check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir
 issue2373_member_name_held_test
 issue2371_nested_comptime_for_held_test
 comptime_for_member_kind_held_test
+## #1994 slice 17: a store through a pointer whose type only sema recorded, and `size`/`align` of an enum.
+run ir_store_recorded_pointee 42
+check_ir_took ir_store_recorded_pointee area last put__ir_store_recorded_pointee__Kind
 ## #1994 slice 16: `comptime for` over a range, then with a bound that names the outer loop's variable.
 run ir_comptime_for_range 42
 check_ir_took ir_comptime_for_range main sum nest down first count__ir_comptime_for_range__P
