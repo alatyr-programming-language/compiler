@@ -3554,7 +3554,7 @@ ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
   f : SpellForm = sp.form
   match f { SfText => {}; SfBytesView | SfI64 | SfU8 => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
-  if sema::sema_spell_mentions_env(sp, bv.decls, bv.src) { return IbRecPt.RpNone }
+  if sema::sema_spell_unbound(sp, bv.src) { return IbRecPt.RpNone }
   wm : sema::SpanMod = sema::sema_span_module(bv.decls, bv.src, sp.s)
   if not wm.found { return IbRecPt.RpNone }
   if not lower_layout::type_span_resolves_alike(bv.decls, bv.src, sp.s, sp.n, wm.s, wm.n, 4) { return IbRecPt.RpForeign }
@@ -3582,7 +3582,7 @@ ib_store_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) 
   po : Option(IbSpan) = ib_deref_pointee(bp, a, pe)
   match po { Some(ps) => { return po }; None => {} }
   if ib_deref_foreign(bp, a, pe) { return Option(IbSpan).None }
-  sp : TySpell = sema::sema_ptr_pointee(pe, ib_b_decls(bp), ib_b_src(bp))
+  sp : TySpell = sema::sema_ptr_pointee(pe, ib_b_src(bp))
   rp : IbRecPt = ib_spell_here(bp, sp)
   match rp {
     RpType(rs) => { return Option(IbSpan).Some(rs) }
