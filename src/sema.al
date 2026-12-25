@@ -17765,9 +17765,10 @@ sema_stmts_end := fn(head : Option(ptr(mut Stmt)), stop : Option(ptr(mut Stmt)),
 ## One enclosing loop of the walked statement. `valued`: its value is used; `left`: a reachable `break`
 ## leaves it. A `break`'s depth counts these frames outward.
 ExitLoop := struct { valued : bool, left : bool, outer : Option(ptr(mut ExitLoop)) }
-## The walked body. `result`: it has a `-> T` result. `calls`: a call of a `Never` function ends the block
-## (which needs the names the body binds, `locals`); `panic` is one. `at`: the offset to name when an exit has none.
-ExitWalk := struct { decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, calls : bool, result : bool, at : usize, found : CheckErr }
+## The walked body. `result`: it has a `-> T` result. `locals`: the names the body binds, given when a call
+## that never returns ends the block (`panic`, or a `Never` function no local hides); `None` when no call
+## does. `at`: the offset to name when an exit has none.
+ExitWalk := struct { decls : ptr(rt::Vec), src : ptr(u8), locals : Option(ptr(LVec)), result : bool, at : usize, found : CheckErr }
 
 ## What a `defer` marker call is (`sema_defer_value_err` tells how the parser spells one): its action runs
 ## when the scope is left, so nothing in it ends the block it stands in.
@@ -17841,14 +17842,21 @@ exit_turns := fn(body : Option(ptr(mut Stmt)), outer : Option(ptr(mut ExitLoop))
 }
 ## Does the call `e` never return: `panic`, or a call of one function whose result is `Never`?
 exit_call := fn(e : ptr(Expr), w : ptr(mut ExitWalk)) -> bool {
-  cs := sema_call_decl_span(e, deref(w).src, deref(w).locals, deref(w).nloc)
-  if cs.n == 0 { return false }
-  if lower_layout::intrinsic_callee(deref(w).decls, deref(w).src, cs.s, cs.n) == "panic" { return true }
-  k := sema_call_end(e, deref(w).decls, deref(w).src, deref(w).locals, deref(w).nloc)
-  match k {
-    EndNever => { return true }
-    EndNone => { return false }
-    EndValue => { return false }
+  lo : Option(ptr(LVec)) = deref(w).locals
+  match lo {
+    Some(locals) => {
+      nloc := deref(locals).len
+      cs := sema_call_decl_span(e, deref(w).src, locals, nloc)
+      if cs.n == 0 { return false }
+      if lower_layout::intrinsic_callee(deref(w).decls, deref(w).src, cs.s, cs.n) == "panic" { return true }
+      k := sema_call_end(e, deref(w).decls, deref(w).src, locals, nloc)
+      match k {
+        EndNever => { return true }
+        EndNone => { return false }
+        EndValue => { return false }
+      }
+    }
+    None => { return false }
   }
 }
 exit_expr := fn(e : ptr(Expr), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
@@ -17873,7 +17881,7 @@ exit_expr := fn(e : ptr(Expr), used : bool, lp : Option(ptr(mut ExitLoop)), w : 
     }
     Expr::Call(_cs, _cl, _na, ah) => {
       if exit_args(ah, lp, w) { return true }
-      return deref(w).calls and exit_call(e, w)
+      return exit_call(e, w)
     }
     Expr::StructLit(_ss, _sl, _nf, ah) => { return exit_args(ah, lp, w) }
     Expr::EnumLit(_es, _el, _vs, _vl, _np, ah) => { return exit_args(ah, lp, w) }
@@ -18051,22 +18059,28 @@ exit_stmt := fn(q : ptr(mut Stmt), used : bool, lp : Option(ptr(mut ExitLoop)), 
     }
   }
 }
-## Walk declaration `d`: a module value, or the body of a function or test. `calls` as in `ExitWalk`.
-sema_exit_walk := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), calls : bool) -> CheckErr {
-  mut w := ExitWalk(decls = decls, src = src, locals = locals, nloc = deref(locals).len, calls = calls, result = d.ret_tl != 0, at = d.name_start, found = 0)
-  if d.kind == lower_layout::DECL_KIND_VALUE { _ := exit_expr(d.value, true, Option(ptr(mut ExitLoop)).None, ptr(w)) }
-  else { exit_body(d.body_stmts, d.value, ptr(w)) }
+## Walk declaration `d`: a module value, or the body of a function or test. `locals` as in `ExitWalk`.
+sema_exit_walk := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), locals : Option(ptr(LVec))) -> CheckErr {
+  has_result := d.ret_tl != 0
+  mut w := ExitWalk(decls = decls, src = src, locals = locals, result = has_result, at = d.name_start, found = 0)
+  if d.kind == lower_layout::DECL_KIND_VALUE {
+    none := Option(ptr(mut ExitLoop)).None
+    _ := exit_expr(d.value, true, none, ptr(w))
+  } else {
+    exit_body(d.body_stmts, d.value, ptr(w))
+  }
   w.found
 }
 ## The first bare exit of declaration `d` that leaves a value unwritten, as its diagnostic; 0 for none.
 ## The first walk takes no call as diverging, so an ordinary body resolves no callee; only a body it would
 ## refuse is walked again with the calls that never return resolved.
 sema_bare_exit_err := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {
+  no_names := Option(ptr(LVec)).None
+  strict := sema_exit_walk(d, decls, src, no_names)
+  if strict == 0 { return 0 }
   mut fw := 0
   mut fs := 0
   mut locals := lvec_new(a, 1, ptr(fw), ptr(fs), d.mod_start, d.mod_len)
-  strict := sema_exit_walk(d, decls, src, ptr(locals), false)
-  if strict == 0 { return 0 }
   mut pp := d.params_head
   loop {
     match pp {
@@ -18080,7 +18094,8 @@ sema_bare_exit_err := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(
   }
   sema_collect_stmts(d.body_stmts, ptr(locals), src, a)
   sema_collect_expr(d.value, ptr(locals), src, a)
-  sema_exit_walk(d, decls, src, ptr(locals), true)
+  names : Option(ptr(LVec)) = Option(ptr(LVec)).Some(ptr(locals))
+  sema_exit_walk(d, decls, src, names)
 }
 ## Every body of the program, those of nested package modules included, which `check_program_decl` trusts.
 sema_bare_exits := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {

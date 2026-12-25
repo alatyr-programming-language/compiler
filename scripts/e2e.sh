@@ -10872,6 +10872,7 @@ fmt_test_has_all bare_exit_ends_line 42 "  return" "    break" "    continue" " 
 # refused at its keyword (Functions §3.4, Control Flow §7.2, §7.3). It built and answered another value.
 run bare_exit_valid 42
 run_wat bare_exit_valid 42
+check_accept check_accept_bare_exit
 check_build_located reject_bare_return_line 4 "a BARE \`return\` in a body with a result"
 check_build_located reject_bare_return_semi 3 "a BARE \`return\` in a body with a result"
 check_build_located reject_bare_return_fn_value_line 5 "a BARE \`return\` in a body with a result"
