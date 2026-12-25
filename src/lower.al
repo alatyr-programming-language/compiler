@@ -10779,8 +10779,9 @@ subst_slice_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
 ## intact in `src` right after it (the `typearg_at` seam). Extend the span across that BALANCED paren
 ## group so the text can be COPIED VERBATIM (`Option(u64)`) — a bare-head copy would truncate it to
 ## `Option` and lose the instantiation. Returns `[s, s+n)` unchanged when no `(` follows (a bare name,
-## and every span `typearg_at` already returns whole). Bounded so a malformed/unterminated group
-## cannot spin.
+## and every span `typearg_at` already returns whole). A group that does not close within `APP_SPAN_CAP`
+## bytes is refused, never cut short: a copy without its `)` sends the readers of the copy past its end.
+APP_SPAN_CAP : usize = 1048576
 full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   if n == 0 { return CSpan(s = s, n = n) }
   if str_at(((src + s) + n), 1) != "(" { return CSpan(s = s, n = n) }
@@ -10794,7 +10795,10 @@ full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
       if depth == 0 { go = false } else { depth = depth - 1 }
     }
     i += 1
-    if i > 512 { go = false }             ## bound: a malformed group never spins
+    if i > APP_SPAN_CAP {
+      if lower_layout::spelled_in_file(src, s) { lower_show_src_line(src, s) }
+      panic("selfhost: the type argument list of this type does not end within 1048576 bytes")
+    }
   }
   CSpan(s = s, n = i)
 }
@@ -10819,6 +10823,160 @@ subst3_ty := fn(src : ptr(u8), s : usize, n : usize, gps : usize, gpl : usize, i
   if gpl2 != 0 and itl2 != 0 and lower_ctx::streq(src, s, n, gps2, gpl2) { return CSpan(s = its2, n = itl2) }
   if gpl3 != 0 and itl3 != 0 and lower_ctx::streq(src, s, n, gps3, gpl3) { return CSpan(s = its3, n = itl3) }
   CSpan(s = s, n = n)
+}
+
+## The type argument `[s, s+n)` a generic body writes, with the enclosing instance's type parameters
+## substituted (#1851). A bare parameter maps to the instance's own span (`subst3_ty`). A COMPOSED argument
+## that names one (`Box(T)`, `ptr(T)`, `[T; 4]`, `(T, u64)`) is spelled anew in `synth`: left as text, every
+## instance of the enclosing generic called the callee's one instance at `Box(T)`, laid out as if `T` were a
+## word. mono's transitive walk and the call sites that spell the instance's label both ask here, so the
+## label called is the label defined. An argument that names no parameter is returned unchanged.
+subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::Arena), gps : usize, gpl : usize, its : usize, itl : usize, gps2 : usize, gpl2 : usize, its2 : usize, itl2 : usize, gps3 : usize, gpl3 : usize, its3 : usize, itl3 : usize) -> CSpan {
+  if n == 0 { return CSpan(s = s, n = n) }
+  whole := subst3_ty(src, s, n, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+  if whole.s != s { return whole }
+  ## A parameter whose own argument is not known stays unknown in the callee: its text `T` would be read there
+  ## as the name of a type, laid out as one word.
+  if gpl != 0 and itl == 0 and lower_ctx::streq(src, s, n, gps, gpl) { return CSpan(s = 0, n = 0) }
+  if gpl2 != 0 and itl2 == 0 and lower_ctx::streq(src, s, n, gps2, gpl2) { return CSpan(s = 0, n = 0) }
+  if gpl3 != 0 and itl3 == 0 and lower_ctx::streq(src, s, n, gps3, gpl3) { return CSpan(s = 0, n = 0) }
+  mut names := false
+  mut i : usize = 0
+  while i < n and not names {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    if r.s != s + i { names = true }
+    i = i + w
+  }
+  if not names { return CSpan(s = s, n = n) }
+  targ_note_written(src, s, n)
+  i = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    if r.s != s + i {
+      full := full_app_span(src, r.s, r.n)
+      targ_note_written(src, full.s, full.n)
+    }
+    i = i + w
+  }
+  mut sb := rt::strbuf(deref(synth), targ_spell_cap() + 10)
+  ## Two leading blanks: `lower_layout::type_path_head` reads the two bytes left of a span for a `::`.
+  push_str(sb, "  ")
+  i = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    ## A parameter's argument may be recorded as its head (`Option` of `Option(u64)`): copy its `(…)` too.
+    if r.s != s + i {
+      full := full_app_span(src, r.s, r.n)
+      push_targ_spelled(sb, src, full.s, full.n, 0, s)
+    } else {
+      push_targ_spelled(sb, src, s + i, w, 0, s)
+    }
+    i = i + w
+  }
+  reject_targ_growth(ptr(sb), src, s)
+  ## unchecked-ok: the synthesized text's address read as an integer to rebase it on `src`
+  base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
+  ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
+  CSpan(s = unchecked (base_abs + 2 - bitcast(usize, src)), n = sb.len - 2)
+}
+## The type argument `[s, s+n)` a call writes, over the enclosing instance's arguments. A type parameter whose own
+## argument is not known (`emit_call` recovers no text for a nested tuple or an array) cannot be passed on.
+call_targ_span := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  t := subst_targ_span(cx.src, s, n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+  if n != 0 and t.n == 0 {
+    if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
+    panic("selfhost: this call passes on a type parameter whose own argument is a nested tuple or an array, which is not supported; name that type with a struct")
+  }
+  t
+}
+## A generic that instantiates itself at an argument built from its own parameter (`f(Box(T))` inside `f`)
+## has no finite set of instances, and each one is longer and nests deeper than the last. The two limits
+## below stop it. They are counted from the longest and the deepest type argument the SOURCE writes, so a
+## type a program spells out is never what they refuse.
+TARG_SPELL_CAP : usize = 2048
+TARG_DEPTH_CAP : usize = 32
+mut TARG_WRITTEN_LEN : usize = 0
+mut TARG_WRITTEN_DEPTH : usize = 0
+## Record the type argument `[s, s+n)` when a source file writes it.
+targ_note_written := fn(src : ptr(u8), s : usize, n : usize) {
+  if not lower_layout::spelled_in_file(src, s) { return }
+  if n > TARG_WRITTEN_LEN { TARG_WRITTEN_LEN = n }
+  d := targ_text_depth(src + s, n)
+  if d > TARG_WRITTEN_DEPTH { TARG_WRITTEN_DEPTH = d }
+}
+## The longest type argument `subst_targ_span` spells.
+targ_spell_cap := fn() -> usize { TARG_SPELL_CAP + 8 * TARG_WRITTEN_LEN }
+## How deep the type text of `n` bytes at `t` nests its `(` and `[`.
+targ_text_depth := fn(t : ptr(u8), n : usize) -> usize {
+  mut d : usize = 0
+  mut most : usize = 0
+  mut i : usize = 0
+  while i < n {
+    c := str_at((t + i), 1)
+    if c == "(" or c == "[" { d = d + 1 }
+    if (c == ")" or c == "]") and d != 0 { d = d - 1 }
+    if d > most { most = d }
+    i = i + 1
+  }
+  most
+}
+## Refuse the type argument written at `at`: its spelling is longer than `targ_spell_cap`.
+reject_targ_spelling := fn(src : ptr(u8), at : usize) {
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument grows too long once the type parameters of the enclosing generic function are replaced: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow, or name a part of the type with a struct")
+}
+## Refuse the type argument written at `at` when its spelling `sb` nests more than `TARG_DEPTH_CAP` types
+## deeper than the deepest one the source writes.
+reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
+  if targ_text_depth(deref(sb).data, deref(sb).len) <= TARG_WRITTEN_DEPTH + TARG_DEPTH_CAP { return }
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
+}
+## The bytes of the next word of a type's text: a path (`a::b::T`, identifier bytes and `::`), else one byte.
+type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  mut i : usize = 0
+  while i < n and (lower_layout::ll_ident_byte(src, s + i) or (i + 1 < n and str_at((src + s + i), 2) == "::") or (i > 0 and str_at((src + s + i - 1), 2) == "::")) { i = i + 1 }
+  if i == 0 { return 1 }
+  i
+}
+## Append the type text `[s, s+n)` so that it means the same away from the module that wrote it: a
+## synthesized spelling names no module (`lower_layout::targ_decl`). An alias is spelled as the type it
+## names, and a name two modules declare carries the module of its declaration. `at` is where the generic
+## body writes the argument, for the refusal.
+push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n : usize, depth : usize, at : usize) {
+  mut i : usize = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    if sb.len + w > targ_spell_cap() { reject_targ_spelling(src, at) }
+    if not lower_layout::ll_ident_byte(src, s + i) {
+      push_str(sb, str_at((src + s + i), w))
+      i = i + w
+      continue
+    }
+    ua := mono_targ_unalias(src, s + i, w)
+    if depth < 8 and (ua.s != s + i or ua.n != w) {
+      push_targ_spelled(sb, src, ua.s, ua.n, depth + 1, at)
+      i = i + w
+      continue
+    }
+    di := mono_targ_decl(src, s + i, w)
+    if di >= 0 {
+      d := deref(lower_ctx::decl_get(mono_decls(), usize(di)))
+      if d.mod_len != 0 and lower_layout::targ_name_shared(mono_decls(), src, d.name_start, d.name_len) {
+        if sb.len + d.mod_len + d.name_len + 2 > targ_spell_cap() { reject_targ_spelling(src, at) }
+        push_str(sb, str_at((src + d.mod_start), d.mod_len))
+        push_str(sb, "::")
+        push_str(sb, str_at((src + d.name_start), d.name_len))
+        i = i + w
+        continue
+      }
+    }
+    push_str(sb, str_at((src + s + i), w))
+    i = i + w
+  }
 }
 
 ## The STRUCT dual of `subst_param_enum_span`: given a generic-STRUCT APPLICATION span `[s, s+n)`
@@ -13052,13 +13210,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
         ta = CSpan(s = cx.cf_ty_s, n = cx.cf_ty_l)
       }
     }
-    if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp_s, cx.gp_l) {
-      ta = CSpan(s = cx.it_s, n = cx.it_l)
-    } else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp2_s, cx.gp2_l) {
-      ta = CSpan(s = cx.it2_s, n = cx.it2_l)
-    } else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp3_s, cx.gp3_l) {
-      ta = CSpan(s = cx.it3_s, n = cx.it3_l)
-    }
+    ta = call_targ_span(cx, ta.s, ta.n)
     ntpc := tparam_count(cx.decls, gi, cx.src, a)
     ## #476 — REFUSE a callee above the three type arguments the monomorphization machinery carries
     ## (`lower_layout::gen_tparam_count_supported`, which also fences the three cross backends through
@@ -13075,9 +13227,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
       ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-      if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp_s, cx.gp_l) { ta2 = CSpan(s = cx.it_s, n = cx.it_l) }
-      else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp2_s, cx.gp2_l) { ta2 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-      else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp3_s, cx.gp3_l) { ta2 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+      ta2 = call_targ_span(cx, ta2.s, ta2.n)
     }
     mut ta3 := CSpan(s = 0, n = 0)
     mut tpi3 := -1
@@ -13085,9 +13235,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
       ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-      if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp_s, cx.gp_l) { ta3 = CSpan(s = cx.it_s, n = cx.it_l) }
-      else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp2_s, cx.gp2_l) { ta3 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-      else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp3_s, cx.gp3_l) { ta3 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+      ta3 = call_targ_span(cx, ta3.s, ta3.n)
     }
     ## IMPLICIT type-arg (`hash(key)`, T omitted): infer T from the value arg's type; erase nothing.
     gdd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
@@ -18580,6 +18728,89 @@ recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs
   best
 }
 
+## #2336 — `recv_redirect_generic` for the collect pass, for a receiver whose type `recv_full_pre` cannot name
+## but `ufcs_recv_targ` reads (a struct a generic call returned: `v := vec::new(u64, a)`, then `v.free()`). The
+## emit pass knows the type of such a local and moves the call by it, so the instance collected here has to be
+## the moved one. A callee with a written path, and a name that a scope the call sees binds, stay at `gi`: the
+## name decides there (Declarations §6.1), and where the emit pass moves such a call too (#2413), an
+## instance collected for it would make a wrong call link. So does a call that some function of the name fits
+## with its type arguments written (`v.pk(u8, 5)`): the emit pass keeps that one. And the result's binding is
+## sized by `ret_call_target`, which cannot name this receiver either, so the call moves only between functions
+## that return one and the same scalar.
+recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, cl : usize, nargs : usize, args_head : Option(ptr(mut Arg)), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
+  if gi < 0 or recv_name_bound(decls, src, cs, cl) { return gi }
+  e := arg_expr_at(args_head, 0, a)
+  if recv_reads_as(decls, src, gi, nargs, e, penv, a) { return gi }
+  gd := deref(lower_ctx::decl_get(decls, usize(gi)))
+  cnt := rt::vec_len(deref(decls))
+  mut best := gi
+  for i in 0..cnt {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if d.kind == lower_layout::DECL_KIND_FN and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len) {
+      if d.arity == nargs { return gi }
+      if recv_reads_as(decls, src, i64(i), nargs, e, penv, a) { best = i64(i) }
+    }
+  }
+  if best == gi or not ret_same_scalar(decls, src, best, ret_call_target(decls, src, cs, cl, nargs, args_head, a)) { return gi }
+  best
+}
+## Whether functions `x` and `y` both return the builtin scalar of one name.
+ret_same_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> bool {
+  if x < 0 or y < 0 { return false }
+  dx := deref(lower_ctx::decl_get(decls, usize(x)))
+  dy := deref(lower_ctx::decl_get(decls, usize(y)))
+  if dx.ret_tl == 0 or not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
+  nm := str_at((src + dx.ret_ts), dx.ret_tl)
+  lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "bool" or nm == "char"
+}
+## Whether the callee `[cs, cs+cl)` is written with a path, or is a bare name that the collected body's module
+## or an ancestor of it declares or imports (Declarations §6.1).
+recv_name_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
+  if driver::d_colon_pos(src, cs, cl) >= 0 { return true }
+  ms := COLLECT_MOD_S
+  ml := COLLECT_MOD_L
+  if bare_callee_own(decls, src, cs, cl, ms, ml, resolve_callee_idx(decls, src, cs, cl, ms, ml)) { return true }
+  recv_import_callee(decls, src, cs, cl, ms, ml) >= 0 or callee_name_shadowed(decls, src, cs, cl, ms, ml, 0 - 1)
+}
+## The function the nearest import of the bare name `[cs, cs+cl)` on the chain of module `[ms, ms+ml)` names, an
+## ancestor's import too, which `resolve_callee_idx` does not ask when no module of the chain declares the
+## name. -1: none.
+recv_import_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  b : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, 0 - 1)
+  match b {
+    Some(bm) => { binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) }
+    None => { 0 - 1 }
+  }
+}
+## Whether generic `gi`, called with its type arguments left out, takes receiver `e`: its first value
+## parameter `X(…)`, or `ptr(X(…))` by auto-ref (#987), has the head of `e`'s type.
+recv_reads_as := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, e : ptr(Expr), penv : Option(ptr(mut Param)), a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, usize(gi)))
+  if d.arity != nargs + tparam_count(decls, gi, src, a) { return false }
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
+        else {
+          mut hs := pm.ts
+          mut hn := pm.tl
+          match ufcs_ref_pointee(src, pm.ts, pm.tl) { Some(x) => { hs = x.s; hn = x.n }; None => {} }
+          ut : UfcsTarg = ufcs_recv_targ(e, 0, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, hs, hn, decls, src, a)
+          match ut {
+            UfcsTarg::Read(us, un) => { return true }
+            UfcsTarg::OtherHead => { return false }
+            UfcsTarg::Unread => { return false }
+          }
+        }
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
 ## ---------------------------------------------------------------------------------------------
 ## GENERIC OVERLOAD SETS (#472). A module may declare several GENERIC fns under one name, kept
 ## apart by their VALUE parameters (`alloc::hashmap`'s map entry point `iter(K, V, ptr(HashMap),
@@ -23124,13 +23355,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## The mono pre-pass performs the matching transitive collection so the `__<concrete>`
         ## instance is defined. (Fires only inside an instance with a type-param arg — src/ has no
         ## such nested call, so it never fires there → fixpoint-neutral.)
-        if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp_s, cx.gp_l) {
-          ta = CSpan(s = cx.it_s, n = cx.it_l)
-        } else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp2_s, cx.gp2_l) {
-          ta = CSpan(s = cx.it2_s, n = cx.it2_l)
-        } else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp3_s, cx.gp3_l) {
-          ta = CSpan(s = cx.it3_s, n = cx.it3_l)
-        }
+        ta = call_targ_span(cx, ta.s, ta.n)
         ## SECOND type-param (`map(T, U, …)`): read its type-arg + skip position; erase BOTH args.
         ## `skip2 = -1` for a single-type-param callee → byte-identical single-tag path.
         ntpc := tparam_count(cx.decls, gi, cx.src, a)
@@ -23149,9 +23374,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
           ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-          if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp_s, cx.gp_l) { ta2 = CSpan(s = cx.it_s, n = cx.it_l) }
-          else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp2_s, cx.gp2_l) { ta2 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-          else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp3_s, cx.gp3_l) { ta2 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+          ta2 = call_targ_span(cx, ta2.s, ta2.n)
         }
         ## THIRD type-param (`Result::map(T, E, U, …)`): its type-arg + skip; erase all three leading args.
         mut ta3 := CSpan(s = 0, n = 0)
@@ -23160,9 +23383,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
           ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-          if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp_s, cx.gp_l) { ta3 = CSpan(s = cx.it_s, n = cx.it_l) }
-          else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp2_s, cx.gp2_l) { ta3 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-          else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp3_s, cx.gp3_l) { ta3 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+          ta3 = call_targ_span(cx, ta3.s, ta3.n)
         }
         ## IMPLICIT payload type-arg (derive's enum `hash(p)`): a single-type-param generic called with
         ## the current arm's payload binding as its ONLY arg — the type-arg is IMPLICIT (the payload's
@@ -34754,25 +34975,12 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       tn := ivec_len(ptr(tmp))
       for k in 0..tn {
         te := ivec_at(ptr(tmp), k)
-        ## substitute each nested type-arg lexeme against the enclosing params (T → ie.ts, U → ie.ts2,
-        ## W → ie.ts3). The `tp3` branches fire only for a 3-type-param generic (tp3nl != 0) → a
-        ## 1-/2-param generic is byte-identical (the original two-way substitution).
-        mut nts := te.ts
-        mut ntl := te.tl
-        if lower_ctx::streq(src, te.ts, te.tl, tp.ns, tp.nl) { nts = ie.ts; ntl = ie.tl }
-        else if tp2nl != 0 and lower_ctx::streq(src, te.ts, te.tl, tp2ns, tp2nl) { nts = ie.ts2; ntl = ie.tl2 }
-        else if tp3nl != 0 and lower_ctx::streq(src, te.ts, te.tl, tp3ns, tp3nl) { nts = ie.ts3; ntl = ie.tl3 }
-        mut nts2 := te.ts2
-        mut ntl2 := te.tl2
-        if tp2nl != 0 and lower_ctx::streq(src, te.ts2, te.tl2, tp2ns, tp2nl) { nts2 = ie.ts2; ntl2 = ie.tl2 }
-        else if lower_ctx::streq(src, te.ts2, te.tl2, tp.ns, tp.nl) { nts2 = ie.ts; ntl2 = ie.tl }
-        else if tp3nl != 0 and lower_ctx::streq(src, te.ts2, te.tl2, tp3ns, tp3nl) { nts2 = ie.ts3; ntl2 = ie.tl3 }
-        mut nts3 := te.ts3
-        mut ntl3 := te.tl3
-        if tp3nl != 0 and lower_ctx::streq(src, te.ts3, te.tl3, tp3ns, tp3nl) { nts3 = ie.ts3; ntl3 = ie.tl3 }
-        else if tp2nl != 0 and lower_ctx::streq(src, te.ts3, te.tl3, tp2ns, tp2nl) { nts3 = ie.ts2; ntl3 = ie.tl2 }
-        else if lower_ctx::streq(src, te.ts3, te.tl3, tp.ns, tp.nl) { nts3 = ie.ts; ntl3 = ie.tl }
-        add_inst(insts, src, te.gi, nts, ntl, nts2, ntl2, nts3, ntl3)
+        ## Each nested type argument over the enclosing instance's (T → ie.ts, U → ie.ts2, W → ie.ts3), inside
+        ## a composed argument too (`Box(T)`, #1851), exactly as the call sites spell the label they call.
+        n1 := subst_targ_span(src, te.ts, te.tl, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
+        n2 := subst_targ_span(src, te.ts2, te.tl2, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
+        n3 := subst_targ_span(src, te.ts3, te.tl3, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
+        add_inst(insts, src, te.gi, n1.s, n1.n, n2.s, n2.n, n3.s, n3.n)
       }
       ## COMPTIME-FOR (self-recursive derive): a generic fn whose body has `comptime for f in
       ## typeinfo(T).fields { … <gi>(f.type, …) }` (hash/eq/cmp) unrolls, inside instance `(gi, ie.ts)`,
