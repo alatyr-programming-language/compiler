@@ -1075,6 +1075,9 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     }
   }
   if besti >= 0 { return besti }
+  ## #1851: a brand the spelling module can name IS what the bare name means there (Modules §3), so the one
+  ## struct or enum of that name in a module it cannot name must not answer for it below.
+  if qh.n == 0 and brand_named_here(decls, src, s, n, nmod) { return 0 - 1 }
   ## No lowering module published (sema's `check`, an early pass): the historical answer, so the
   ## checker's own located diagnostic speaks rather than this layout reject. Ranking above still
   ## used the spelling module (#1734).
@@ -7187,6 +7190,12 @@ targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   if qhits == 1 { return qres }
   if hits == 1 { return res }
   0 - 1
+}
+## Whether the name `[s, s+n)`, spelled in module `nmod`, is a brand by the §3 chain (`targ_kind0_decl`).
+brand_named_here := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nmod : Option(ModSpan)) -> bool {
+  match nmod { Some(m) => {}; None => { return false } }
+  ki := targ_kind0_decl(decls, src, s, n)
+  ki >= 0 and deref(decl_get(decls, usize(ki))).arity == 1
 }
 ## Can the declaration `d` name a type? A struct, an enum, or a value declaration: a brand and an alias are
 ## recorded as one, and not every alias records its right-hand side (`targ_kind0_decl`), so a constant is
