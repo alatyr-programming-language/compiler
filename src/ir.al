@@ -26,8 +26,8 @@
 (Arg, Arm, Decl, Expr, Param, Stmt) := ast
 ## The slice-1 builder, a child module (`src/ir/build.al`), imported by bare name.
 (build_one, BuildOut, BuildWhy, NyWhy, nywhy_is_gap, nywhy_name, ast_op_cc) := build
-## The bits of a floating-point literal (`src/ir/fdec.al`), for `.rodata`, and its cases for the self-test.
-(fd_bits, fd_self_test) := fdec
+## The bits of a floating-point literal (`src/ir/fdec.al`), for the builder and `.rodata`, and its self-test cases.
+(fd_bits, fd_int_bits, fd_self_test) := fdec
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -3302,6 +3302,14 @@ e_const := fn(f : ptr(mut IrFn), in out a : rt::Arena, ty : Kty, sg : Sgn, d : V
   set_dst(it, d)
   ox1 := o_imm(x)
   set_a(it, ox1)
+  emit(f, a, it)
+}
+## `%d = fconst T bits`: `bits` is the value's encoding, an `f32`'s in the low word (docs/ir.md §3.4).
+e_fconst := fn(f : ptr(mut IrFn), in out a : rt::Arena, ty : Kty, d : VRegId, bits : i64) -> usize {
+  mut it := st_mk(Op.OpFConst, ty, Sgn.SgNone, Mode.MdNone)
+  set_dst(it, d)
+  ox := o_imm(bits)
+  set_a(it, ox)
   emit(f, a, it)
 }
 e_cmp := fn(f : ptr(mut IrFn), in out a : rt::Arena, c : Cc, sg : Sgn, ty : Kty, d : VRegId, x : Opnd, y : Opnd) -> usize {

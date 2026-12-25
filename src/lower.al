@@ -16638,7 +16638,8 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
   match c {
     VcInt => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = vt.bytes, signed = osg), pi)) }
     VcBool => { return convert_acc(pagg == false and pt == "bool") }
-    VcFloat => { return convert_acc(pagg == false and pf != 0 and vt.bytes <= pf) }
+    ## A floating-point literal takes either format (Types §9.1); a typed value only one it widens to.
+    VcFloat => { return convert_acc(pagg == false and pf != 0 and (vt.bytes <= pf or sema::sema_vty_float_lit(a0))) }
     VcAgg => {
       if pagg { return ConvAccept.CaYes }
       if pscalar { return ConvAccept.CaNo }

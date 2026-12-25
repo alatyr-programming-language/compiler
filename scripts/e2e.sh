@@ -963,11 +963,11 @@ check_large_source() {
 check_ir_build() {
   local out="$T/ir_golden.out" rep="$T/ir_build.out" rc g ok=1
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  for g in ig_arith ig_logic ig_flow ig_shift ig_call ig_litfold ig_sys ig_agg ig_place ig_aggret ig_aggwhy ig_notyet ig_callwhy ig_asgwhy; do
+  for g in ig_arith ig_logic ig_flow ig_shift ig_call ig_litfold ig_sys ig_agg ig_place ig_aggret ig_aggwhy ig_notyet ig_callwhy ig_asgwhy ig_float; do
     grep -q "^ok   golden $g: " "$out" || ok=0
   done
-  if [ "$rc" = 0 ] && [ "$ok" = 1 ] && [ "$(grep -c '^ok   golden ' "$out")" = 14 ]; then
-    echo "ok   ir golden builds: 14 programs built, verified and printed exactly as reviewed"
+  if [ "$rc" = 0 ] && [ "$ok" = 1 ] && [ "$(grep -c '^ok   golden ' "$out")" = 15 ]; then
+    echo "ok   ir golden builds: 15 programs built, verified and printed exactly as reviewed"
   else
     echo "FAIL ir golden builds: rc=$rc"; grep -E '^(FAIL|ok   golden)' "$out" | head -15 | sed 's/^/     /'; fail=1
   fi
@@ -8010,8 +8010,8 @@ run inline_call 42
 run inline_stmt_body 42
 ## #1664 — an `@inline` expansion emits the body's FINAL EXPRESSION, not the value its last
 ## STATEMENT left behind (Control Flow §3, Functions §3.3/§3.4). The first is the issue's program:
-## `main` holds an `f64`, which the shared IR refuses (`expr FloatLit`), so the legacy emitter expands
-## `mid` inside it — it answered 2 on every x86 route before the fix. The second is the control with an
+## `main` holds an `f64`, which kept it on the legacy emitter when this was fixed: that emitter expanded
+## `mid` inside it and answered 2 on every x86 route. The second is the control with an
 ## IR-built caller (`ib_inline_subst`, #1074), which already answered 42. The third chains two
 ## `@inline` bodies, spells one with `return`, and ends one in a nominal-struct expression.
 run issue1664_inline_tail_value 42
@@ -10984,6 +10984,11 @@ ir_cross issue1434_declared_str_at_legacy 42 main
 ir_cross issue1434_declared_str_eq_legacy 42 main
 ir_cross issue1664_inline_tail_value 42 main
 ir_cross issue1798_generic_field_deref 42 main
+## #1992, slice 8: floating-point locals, literals, arithmetic and comparisons, built from the shared IR.
+run_x86 ir_float_core 42
+check_ir_took ir_float_core main
+run_x86 ir_float_local 42
+check_ir_took ir_float_local sums nans infs subs lits main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.

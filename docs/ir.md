@@ -393,6 +393,16 @@ class no selector models: the legacy emitters pass it in a float register, and t
 parameter from an integer one. So a function with one is refused (`CSigParamFloat`), and so is an
 IR-built call that would pass a float argument (#1728).
 
+Inside a function a float is a value like any other (#1992, the first step of slice 8): an `f32` or
+`f64` vreg holds the value's encoding at its own width, `fconst` carries the bits of a literal, and
+`fadd fsub fmul fdiv fneg fcmp fext` operate at the operands' format, so an `f32` is rounded once, at
+`f32`. A literal's bits are computed from its text by exact integer arithmetic (`src/ir/fdec.al`), never
+through the host, the assembler or an `f64` in between. `-x` is `fneg`, the sign bit flipped, because
+`0.0 - x` loses the sign of a zero. The x86_64 selector keeps an `f32` in the low half of its slot with
+zeros above and computes with the `ss` / `sd` instructions; the three twin selectors decline a function
+with a float op, which stays on their legacy path. A float in a signature or in memory is refused until
+its own step.
+
 A call the builder does not build is refused with the cause that stopped it, one `call: …` label per
 cause (#1733), so the census ranks them: the callee is generic, an overload set, a built-in, a value
 rather than a declaration, a qualified or method form left unresolved, a type's name, a `defer` marker
@@ -419,7 +429,7 @@ caller's address) or that an `in` or by-value parameter of the same function may
 parameter; a re-pointed view or `str` local; an address-taken local
 narrower than a word; a module binding with no one-word scalar cell, or a name bound to nothing; and,
 for a declaration, an annotated aggregate type, an uninitialized local, an array literal, an array or a
-view of an element type the builder does not lay out, a floating-point or other non-kernel local, or an
+view of an element type the builder does not lay out, a non-kernel local, or an
 unannotated initializer of no aggregate type the builder lays out — split by the initializer's shape (a
 call result, a name, a field, element or pointee, a struct or enum literal, a `?`, an `if` / `match`).
 An initializer that is a call to no resolvable function takes the callee's own `call: …` cause

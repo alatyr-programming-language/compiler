@@ -282,7 +282,22 @@ ib_vty_ks := fn(t : VTy) -> Option(IbKS) {
     VcInt => { ib_int_ks(t.bytes, t.sg) }
     VcBool => { Option(IbKS).Some(IbKS(ty = Kty.KBool, sg = Sgn.SgNone)) }
     VcPtr => { Option(IbKS).Some(IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)) }
-    VcAbsent | VcUnknown | VcLit | VcFloat | VcAgg => { Option(IbKS).None }
+    VcFloat => {
+      if t.bytes == 4 { return Option(IbKS).Some(IbKS(ty = Kty.KF32, sg = Sgn.SgNone)) }
+      if t.bytes == 8 { return Option(IbKS).Some(IbKS(ty = Kty.KF64, sg = Sgn.SgNone)) }
+      Option(IbKS).None
+    }
+    VcAbsent | VcUnknown | VcLit | VcAgg => { Option(IbKS).None }
+  }
+}
+## The kernel type of a DECLARED type — a parameter, a result, a field, an element, a module binding, an
+## address-taken local — whose value type is `t`: `ib_vty_ks`, except a float, whose place in a signature
+## or in memory is not built yet (docs/ir.md slice 8). A float value itself, a local or an operand, is.
+ib_decl_vty_ks := fn(t : VTy) -> Option(IbKS) {
+  c : VCls = t.cls
+  match c {
+    VcFloat => { Option(IbKS).None }
+    VcInt | VcBool | VcPtr | VcAbsent | VcUnknown | VcLit | VcAgg => { ib_vty_ks(t) }
   }
 }
 ## Why a recorded value type gives no kernel type: a sema gap for the untyped classes, otherwise a type
@@ -335,7 +350,7 @@ ib_decl_ty := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), ns : usize) -> Option(IbK
 ## The kernel type a declared type NAME `[s, s+n)` denotes, by sema's one table of scalar names.
 ib_name_ks := fn(src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
   t : VTy = sema::sema_vty_scalar(src, s, n)
-  ib_vty_ks(t)
+  ib_decl_vty_ks(t)
 }
 ## The kernel type of a declared type in a signature (slice 5a): a scalar name, or a brand / required
 ## type over one (`Id := brand(u64)`, `NonZero := @require(p) u64`), or a type alias to either
@@ -355,7 +370,7 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
       ## Not a brand. A type alias (`CheckErr := usize`) whose target is a kernel scalar, or a
       ## brand chain over one, is resolved by `sema_vty_name` (#1864 part 4).
       vt : VTy = sema::sema_vty_name(src, s, n, decls)
-      return ib_vty_ks(vt)
+      return ib_decl_vty_ks(vt)
     }
     s = bu.s
     n = bu.n
@@ -462,6 +477,12 @@ ib_coerce := fn(bp : ptr(mut IbB), in out a : rt::Arena, x : VRegId, to : IbKS, 
     ## Same width, different sign: re-sign (the bits are identical at the same width).
     resigns := kty_eq(from.ty, to.ty)
     if widens or resigns { w := ib_ext_to(bp, a, x, to); return Option(VRegId).Some(w) }
+  }
+  ## `f32` into `f64` holds every value (Types §4.2, the widening class).
+  if kty_eq(from.ty, Kty.KF32) and kty_eq(to.ty, Kty.KF64) {
+    wd := ib_fresh(bp, a, to)
+    i := e_width(ib_b_f(bp), a, Op.OpFExt, Sgn.SgNone, to.ty, from.ty, wd, x)
+    return Option(VRegId).Some(wd)
   }
   ib_no(bp, at, NyWhy.NwDisagree)
 }
@@ -712,8 +733,9 @@ ib_bx := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(VR
     Expr::AddrOf(pl) => { return ib_bx_addr_of(bp, a, e, pl) }
     Expr::Match(scr, arms) => { return ib_bx_match(bp, a, e, scr, arms) }
     Expr::Try(inner) => { return ib_bx_try(bp, a, e, inner) }
+    Expr::FloatLit(s, n) => { return ib_bx_float_lit(bp, a, e, s, n) }
     Expr::StructLit | Expr::EnumLit | Expr::StrLit
-      | Expr::ArrayLit | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::ArrayLit | Expr::Slice | Expr::CompField | Expr::Lambda
       | Expr::FnRef => { ib_refuse_expr(bp, e, NyWhy.NwOutside) }
   }
   Option(VRegId).None
@@ -822,6 +844,7 @@ ib_bx_callv := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : u
 ## `ib_lit_fold` could not fold, or a bitwise one whose value its type cannot hold, `ib_bx_bits`).
 ib_bx_num := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v : i64) -> Option(VRegId) {
   k := ib_ty(bp, e)?
+  if kty_is_float(k.ty) { return ib_float_int(bp, a, e, k) }
   cv := ib_canon(v, k)
   if v >= 0 and cv != v { return ib_no(bp, e, NyWhy.NwLit) }
   d := ib_konst(bp, a, k, cv)
@@ -1188,6 +1211,7 @@ ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstB
   ## IR-36: an equality over views compares content, not words.
   if ib_bin_is_eqne(b) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_eq(bp, a, e, b, l, r) }
   if cc_is_ordering(cc) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_order(bp, a, e, cc, l, r) }
+  if ib_is_float(l) or ib_is_float(r) { return ib_bx_fcmp(bp, a, e, cc, l, r) }
   lt : VTy = sty_get_cur(l)
   rt2 : VTy = sty_get_cur(r)
   mut lv : VRegId = VRegId(0)
@@ -1334,6 +1358,7 @@ ib_bx_ptr_add := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : 
 ib_bx_arith := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
   ## IR-36: an operator over a pointer is address arithmetic, not an integer operation.
   if ib_is_ptr_arith(e) { return ib_bx_ptr_add(bp, a, e, b, l, r) }
+  if ib_is_float(e) { return ib_bx_farith(bp, a, e, b, l, r) }
   ## A literal-only `+ - *` is a comptime number (Types §2.3): its exact value takes the type the
   ## context gave the expression, never each literal's. `a : i8 = 0 - 128` is -128, although sema types
   ## the literal `128` at `i8` too, where it does not fit.
@@ -1448,6 +1473,133 @@ ib_bx_bits := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : Ast
   orr := o_vreg(pr.r)
   io : Op = ib_bin_op(b)
   i := e_bin(ib_b_f(bp), a, io, Mode.MdNone, Sgn.SgNone, k.ty, d, ol, orr)
+  Option(VRegId).Some(d)
+}
+
+## ── floating point (docs/ir.md §7.2, slice 8) ──
+## A float is a value of `f32` or `f64` in a vreg of that kernel type. Its operations are IEEE-754 at the
+## operands' own format, each rounded to nearest, ties to even, and none traps (Concurrency §7).
+
+## Did sema record `e` as a floating-point value?
+ib_is_float := fn(e : ptr(Expr)) -> bool {
+  t : VTy = sty_get_cur(e)
+  c : VCls = t.cls
+  match c { VcFloat => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => { false } }
+}
+## A constant of the float type `k` with encoding `bits`; `None`, refused at `e` as a literal its type
+## cannot hold, when there is none (Types §9.1).
+ib_fconst := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS, bits : Option(i64)) -> Option(VRegId) {
+  match bits {
+    Some(x) => {
+      d := ib_fresh(bp, a, k)
+      i := e_fconst(ib_b_f(bp), a, k.ty, d, x)
+      Option(VRegId).Some(d)
+    }
+    None => { ib_no(bp, e, NyWhy.NwLit) }
+  }
+}
+## A floating-point literal at the type sema recorded, rounded once from its text (`fdec`).
+ib_bx_float_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usize, n : usize) -> Option(VRegId) {
+  k := ib_ty(bp, e)?
+  if not kty_is_float(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+  bits : Option(i64) = fd_bits(a, str_at((ib_b_src(bp) + s), n), kty_eq(k.ty, Kty.KF64))
+  ib_fconst(bp, a, e, k, bits)
+}
+## An integer literal, or an expression of integer literals only, at the float type `k`: the integer's
+## exact value, which `k` must hold exactly (Types §9.1). Two answers the specification leaves open are
+## not built (Comptime §1.1, spec#87): a quotient or remainder (`7 / 2` is 3 or 3.5), and a zero written
+## with an operator (`-0` is +0.0 or -0.0).
+ib_float_int := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS) -> Option(VRegId) {
+  vo : Option(i64) = ib_lit_fold_in(bp, e, true)
+  match vo {
+    Some(v) => {
+      if ib_int_lit_divides(e) or (v == 0 and not ib_is_plain_zero(bp, e)) { return ib_no(bp, e, NyWhy.NwOutside) }
+      bits : Option(i64) = fd_int_bits(a, v, kty_eq(k.ty, Kty.KF64))
+      ib_fconst(bp, a, e, k, bits)
+    }
+    None => { ib_no(bp, e, NyWhy.NwLit) }
+  }
+}
+## Does the integer-literal expression `e` hold a `/` or a `%`?
+ib_int_lit_divides := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Bin(op, l, r) => {
+      bo : Option(AstBin) = ib_bin_of(op)
+      match bo { Some(b) => { if ib_bin_divides(b) { return true } }; None => {} }
+      ib_int_lit_divides(l) or ib_int_lit_divides(r)
+    }
+    Expr::Unchecked(inner) => { ib_int_lit_divides(inner) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## Is `e` a zero written as one literal with no `-`, or the zero the compiler wrote (it has no span)?
+ib_is_plain_zero := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(v, s, n) => { n == 0 or bytes(str_at((ib_b_src(bp) + s), 1))[0] != 45 }
+    Expr::Unchecked(inner) => { ib_is_plain_zero(bp, inner) }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## The IR op of a floating-point `+ - * /`; `None` for every other operator (`%` is defined on integers
+## only, Concurrency §7.8).
+ib_fbin_op := fn(b : AstBin) -> Option(Op) {
+  match b {
+    BAdd => { Option(Op).Some(Op.OpFAdd) }
+    BSub => { Option(Op).Some(Op.OpFSub) }
+    BMul => { Option(Op).Some(Op.OpFMul) }
+    BDiv => { Option(Op).Some(Op.OpFDiv) }
+    BRem | BBand | BBor | BBxor | BEq | BNe | BLt | BGt | BLe | BGe | BAnd | BOr | BNot => { Option(Op).None }
+  }
+}
+## `+ - * /` over floats, one IEEE operation at `e`'s format and no guard (Concurrency §7.4). `-x`, which
+## the parser writes `0 - x` with a marked zero (#1154), is the sign flip `fneg`: `0.0 - x` would answer
+## +0.0 for `x` = +0.0. An expression of literals is built as written too: Comptime §1.1 evaluates it one
+## operation at a time in the same format, so the run-time operations give its value.
+ib_bx_farith := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
+  k := ib_ty(bp, e)?
+  fo : Option(i64) = ib_lit_fold(bp, e)
+  match fo { Some(v) => { return ib_float_int(bp, a, e, k) }; None => {} }
+  oo : Option(Op) = ib_fbin_op(b)
+  mut o := Op.OpFSub
+  match oo { Some(x) => { o = x }; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
+  if ib_bin_is_sub(b) and ast::neg_zero_is(l) {
+    nv := ib_value_at(bp, a, r, k)?
+    nd := ib_fresh(bp, a, k)
+    ox := o_vreg(nv)
+    on := o_none()
+    i1 := e_bin(ib_b_f(bp), a, Op.OpFNeg, Mode.MdNone, Sgn.SgNone, k.ty, nd, ox, on)
+    return Option(VRegId).Some(nd)
+  }
+  lv := ib_value_at(bp, a, l, k)?
+  rv := ib_value_at(bp, a, r, k)?
+  d := ib_fresh(bp, a, k)
+  ol := o_vreg(lv)
+  orr := o_vreg(rv)
+  i2 := e_bin(ib_b_f(bp), a, o, Mode.MdNone, Sgn.SgNone, k.ty, d, ol, orr)
+  Option(VRegId).Some(d)
+}
+## A comparison of floats: `fcmp` at the operands' one format, unordered with a NaN (Concurrency §7.5).
+ib_bx_fcmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cc : Cc, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
+  mut at := r
+  if ib_is_float(l) { at = l }
+  k := ib_ty(bp, at)?
+  lv := ib_value_at(bp, a, l, k)?
+  rv := ib_value_at(bp, a, r, k)?
+  d := ib_fresh(bp, a, ib_bool_ks())
+  mut it := st_mk(Op.OpFCmp, k.ty, Sgn.SgNone, Mode.MdNone)
+  it.cc = cc
+  set_dst(it, d)
+  ol := o_vreg(lv)
+  orr := o_vreg(rv)
+  set_a(it, ol)
+  set_b(it, orr)
+  i := emit(ib_b_f(bp), a, it)
   Option(VRegId).Some(d)
 }
 
@@ -4602,7 +4754,7 @@ ib_variant_comp_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Are
   match spo {
     ## Its width and signedness are sema's answer for the type name (`sema_vty_name`): a scalar, or a
     ## brand, required type or alias over one (Types §5.4, §8.1), which has that scalar's representation.
-    Some(sp) => { return ib_vty_ks(sema::sema_vty_name(src, sp.s, sp.n, decls)) }
+    Some(sp) => { return ib_decl_vty_ks(sema::sema_vty_name(src, sp.s, sp.n, decls)) }
     None => {}
   }
   Option(IbKS).None
@@ -9330,7 +9482,7 @@ ib_mem_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize
 ## The kernel type of the address-taken local declared at `ns`: sema's record of the binding.
 ib_mem_ks := fn(ns : usize) -> Option(IbKS) {
   t : VTy = sty_bind_get_cur(ns)
-  ib_vty_ks(t)
+  ib_decl_vty_ks(t)
 }
 ## A read of a scalar in memory — an address-taken local (`base` its frame object) or a scalar `out` /
 ## `in out` parameter (`base` the `ptr` vreg holding the caller's address, #1962): a `load` at sema's type
@@ -10199,6 +10351,11 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
       }
       None => {}
     }
+  }
+  ## An integer literal in a floating-point position (Types §9.1).
+  if vty_is_lit(t) and kty_is_float(k.ty) {
+    ffo : Option(i64) = ib_lit_fold_in(bp, e, true)
+    match ffo { Some(fv) => { return ib_float_int(bp, a, e, k) }; None => {} }
   }
   ## A literal `0` in a pointer position (Types §3.1: the null pointer constant). sema_vty_ctx does
   ## not push VcPtr (doing so exposes latent overload-resolution bugs as disagrees, #1954), so a null
