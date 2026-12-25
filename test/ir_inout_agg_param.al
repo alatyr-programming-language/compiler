@@ -64,3 +64,4 @@ main := fn() -> u64 {
   ## 11 + 3 + 9 + 1 + 14 + 5 = 43, less (o.tag - 6) = 1
   s.x + s.y + o.inner.x + o.inner.y + u.x + u.y - (o.tag - 6)
 }
+## The `ir_cross` row in scripts/e2e.sh keeps the legacy side legacy once the shared IR builds a float local.

@@ -1498,16 +1498,17 @@ check_trap_names() {
 # writes nothing extra. On the parent compiler fd 97 receives nothing.
 # From IR slice 1c a function the shared IR builds is selected from its IR on the twins, where every
 # signedness is sema's and no emitter decides one by shape, so the legacy aarch64 emitter reports only
-# the functions it still emits. The probe's `main` keeps a FLOAT local (`w : f64`, slice 8's — outside
-# what the builder takes) so the builder refuses it and the legacy emitter's report stays exercised.
-# It was a fixed array until slice 3c and an enum local until slice 4a taught the builder each: the
+# the functions it still emits. The probe's `main` calls a slice variadic (`v(1, 2)`, outside what the
+# builder takes) so the builder refuses it and the legacy emitter's report stays exercised. It was a
+# fixed array until slice 3c, an enum local until slice 4a and a float local until slice 8: the
 # anchor must name a construct no landed slice builds, and moves to a later slice's construct when one
 # lands.
 check_sign_census() {
   local d="$T/sign_census" rc
   mkdir -p "$d"
-  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w : f64 = 1.0' '  a : i64 = f()' \
-    '  x : i64 = (0 - 7) % 9' '  q := a / 7' '  u : u64 = 5' '  if u < 3 { return 1 }' '  if x < 0 { return 42 }' '  7' '}' > "$d/p.al"
+  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w := v(1, 2)' '  a : i64 = f()' \
+    '  x : i64 = (0 - 7) % 9' '  q := a / 7' '  u : u64 = 5' '  if u < 3 { return 1 }' '  if x < 0 { return 42 }' '  7' '}' \
+    'v := fn(xs : ...u64) -> u64 { u64(xs.len()) }' > "$d/p.al"
   "$CC" "$d/p.al" > "$d/x86.s" 2>/dev/null 97> "$d/x86.rows"; rc=$?
   "$CC" aarch64 "$d/p.al" > /dev/null 2>/dev/null 97> "$d/a64.rows"
   "$CC" "$d/p.al" > "$d/x86_closed.s" 2>/dev/null
@@ -6435,7 +6436,8 @@ check_ir_took() { # name, fn...
 }
 
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
-## read by the other. The scratch copy gives each of them a float local, which the shared IR refuses; a
+## read by the other. The scratch copy gives each of them a call of a slice variadic, which the shared IR
+## refuses (a float local did, until slice 8 built one); a
 ## named function that is selected from the IR all the same fails the row, for it would cross nothing.
 ir_cross() { # name, want, fn...
   local name="$1" want="$2" d="$T/ir_cross" f src out sel got
@@ -6444,9 +6446,9 @@ ir_cross() { # name, want, fn...
   src="$d/$name.al"; out="$d/$name.out"
   awk -v names="$*" '
     BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
-    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy : f64 = 0.5\n "); done++ }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy := zz_count(1)\n "); done++ }
     { print }
-    END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
+    END { print "zz_count := fn(xs : ...u64) -> u64 { u64(xs.len()) }"; exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
   "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
   [ -n "$sel" ] || { echo "FAIL $name(ir-cross): nothing selected from the IR"; fail=1; return; }
   for f in "$@"; do
@@ -10936,6 +10938,43 @@ run op13_store_global_cells 42
 check_ir_took op13_store_order main
 run op13_store_index_check_first 132
 check_ir_took op13_store_index_check_first main
+## Values that cross between IR-built and legacy functions: each fixture with its legacy side named.
+ir_cross ir37_ptr_narrow_fields 42 lput lchk
+ir_cross ir40_generic_handle_cast 42 lrd
+ir_cross ir41_ret_as_arg 42 lmk7 lsum lchk
+ir_cross ir41_ret_eight_words 42 lmk lrd
+ir_cross ir41_ret_folded_field 42 lmk lmkq lrd
+ir_cross ir41_ret_narrow 42 lmk lrd
+ir_cross ir41_ret_nested 42 lmk lrd
+ir_cross ir_agg_arg 42 lg_take lg_call
+ir_cross ir_agg_ret 42 lg_mk lg_use
+ir_cross ir_brand_fields 42 lround
+ir_cross ir_byte_struct_cross 42 lmk lsum lget
+ir_cross ir_enum_cross 42 lg_take lg_mk3 lg_call
+ir_cross ir_enum_inst_cross 42 lg_find lg_sum lg_parse lg_twice lg_wrap lg_unwrap lg_flag lg_fcode lg_call
+ir_cross ir_enum_narrow_payload 42 lg_main
+ir_cross ir_enum_sret 42 lmk lwide lrd
+ir_cross ir_enum_wide_result 42 lk lm lw
+ir_cross ir_field_ptr_agg_prefix 42 main
+ir_cross ir_generic_struct_inst 42 lg_sum main
+ir_cross ir_global_mut 42 lstep lread
+ir_cross ir_global_word_array 42 lput lsum
+ir_cross ir_global_word_cells 42 gv hv
+ir_cross ir_inout_agg_param 42 legacy_bump legacy_caller
+ir_cross ir_ptr_agree 42 lput lget lbump
+ir_cross ir_sret_mixed 42 lmk lrd
+ir_cross ir_sret_stack_args 42 l7 lc
+ir_cross ir_stack_args 42 l9 lc
+ir_cross issue1434_declared_align_legacy 42 main
+ir_cross issue1434_declared_byte_at_legacy 42 main
+ir_cross issue1434_declared_bytes_legacy 42 main
+ir_cross issue1434_declared_forget_legacy 42 main
+ir_cross issue1434_declared_panic_legacy 42 main
+ir_cross issue1434_declared_size_legacy 42 main
+ir_cross issue1434_declared_str_at_legacy 42 main
+ir_cross issue1434_declared_str_eq_legacy 42 main
+ir_cross issue1664_inline_tail_value 42 main
+ir_cross issue1798_generic_field_deref 42 main
 ## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
 run_x86 ir_float_param 42
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
