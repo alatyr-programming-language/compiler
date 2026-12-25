@@ -10270,6 +10270,8 @@ fmt_test_has_all fmt_comment_moves 42 "tail := fn() -> u64 { # tail" "  if c { #
 ## TOOL-25 (#1553): an element laid out on several lines wraps the list or chain around it, at any depth.
 fmt_test_has_all fmt_multiline_element 42 "  one := g(y, match e { A => 5; B => 6 })" "    g(" "      match e { A => a_function_with_a_long_name(11111111111); B => a_function_with_a_long_name(2) }," "  three := y +" "      A => a_function_with_a_long_name(1111111111111)"
 fmt_test_has_all fmt_bitnot 42 "  y := ~(0 - n)" "  if ~a & 0xFF != 0x0F {" "  if a ^ ~a != ~u64(0) {" "  if a ^ 18446744073709551615 != ~a {" "  if ~~a != a {"
+run bare_exit_ends_line 42
+fmt_test_has_all bare_exit_ends_line 42 "  return" "    break" "    continue" "      break o"
 fmt_test_has_all fmt_written_forms 42 "    A | B => {" "    C | D => {" "    return" "  a := unchecked G + 0" "  b := unchecked { G }" "  c := unchecked (G + 0)"
 ## #1395: `lt` lost its `Array` arm and its `_` patterns. A module, so nothing runs it; the text is what
 ## `scripts/fmt_corpus.sh` compares for every module, and these are the arms that went missing.

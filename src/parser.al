@@ -4351,6 +4351,11 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## bare `break` (byte-identical lowering).
   if tok_kw(pc, "break") {
     pc.idx = pc.idx + 1                 ## 'break'
+    ## Grammar §2.6: a `break` that ends its line is complete, and the next line is another statement.
+    if tok_line_fresh(pc, pc.idx) {
+      no_val := expr_null()
+      return snode(pc.arena, Stmt.Break(no_val, 0, Option.None))
+    }
     mut bdepth : usize = 0
     mut break_label_s : usize = 0
     mut break_label_l : usize = 0
@@ -4359,7 +4364,9 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       if d >= 0 { bdepth = usize(d); break_label_s = cur(pc).start; break_label_l = cur(pc).len; pc.idx = pc.idx + 1 }   ## consume the label name
     }
     mut bval := expr_null()
-    if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc) }
+    if not tok_line_fresh(pc, pc.idx) {
+      if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc) }   ## kind-literal-ok: lexer token kinds have no named form
+    }
     bstmt := snode(pc.arena, Stmt.Break(bval, bdepth, Option.None))
     stmt_label_mark(bstmt, break_label_s, break_label_l)
     return bstmt
@@ -4368,6 +4375,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## labeled LOOP; a bare `continue` targets the nearest loop (depth 0). Carries no value (§7.2).
   if tok_kw(pc, "continue") {
     pc.idx = pc.idx + 1                 ## 'continue'
+    if tok_line_fresh(pc, pc.idx) { return snode(pc.arena, Stmt.Continue(0, Option.None)) }
     mut cdepth : usize = 0
     mut continue_label_s : usize = 0
     mut continue_label_l : usize = 0
@@ -4390,7 +4398,11 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## bare return as void — the old `Num(0)` was not recognised by `ex_is_no_tail` (which checks
     ## for value -1), so the IR builder tried to build it as a real value expression and failed
     ## with sema-gap literal on every void-returning function that used bare `return`.
-    if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 {
+    ## A `return` that ends its line is bare too (Grammar §2.6): no token that can begin a value
+    ## continues a line, so the next line is another statement.
+    mut bare := tok_line_fresh(pc, pc.idx)
+    if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 { bare = true }   ## kind-literal-ok: lexer token kinds have no named form
+    if bare {
       ## Bind the synthesized value node to a TEMP first — an inline `newnode(…)` nested as a
       ## constructor argument inside `Stmt.Return(…)` inside `snode(…)` mis-lowers (the nested
       ## multi-word `Expr.Num(…)` arg yields a stray handle, not the node pointer). Mirrors the
