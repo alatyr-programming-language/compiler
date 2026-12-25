@@ -3874,7 +3874,7 @@ slot_adopt_native_int_type := fn(in out slots : SVec, src : ptr(u8), s : usize, 
   tn := str_at((src + ts), tl)
   if tn != "i64" and tn != "isize" { return }
   ei := entry_of(ptr(slots), src, s, n)
-  e := svec_at(SlotEntry, ptr(slots), ei)
+  e : ptr(mut SlotEntry) = svec_at(SlotEntry, ptr(slots), ei)
   if lower_ctx::streq(src, deref(e).ns, deref(e).nl, s, n) == false { return }
   if deref(e).ek != 0 { return }
   if deref(e).sns != 0 or deref(e).snl != 0 { return }
@@ -5194,7 +5194,7 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
       bii := if_info(e)
       emit_val_if_to_local(bii.cond, bii.then_e, bii.else_e, boff, sb, cx, a, nl)
     }
-    mut bek := 2
+    mut bek : u8 = 2
     if mak.kind == 4 { bek = 4 }
     if mak.kind == 3 { bek = 3 }
     bent := SlotEntry(ns = 0, nl = 0, off = usize(boff), sns = 0, snl = 0, ek = bek, estride = 1, eek = 0, is_ref = false)
@@ -11554,46 +11554,40 @@ bind_uninit_slot := fn(in out slots : SVec, src : ptr(u8), s : usize, n : usize,
     beek := byte_type_eek(src, esp.s, esp.n)
     if esp.n != 0 and beek != 0 {
       bind_array_slot(slots, src, s, n, nel, AElem(eek = beek, ess = 0, esl = 0, stride = 1))
-    } else {
-      if nel != 0 and esp.n != 0 {
-        if struct_decl_of(decls, src, esp.s, esp.n) >= 0 {
-          ## §8 ARRAY-OF-@packed — the uninitialized declared-type path has no array literal for
-          ## `arr_elem_info` to inspect. Its fallback is word-strided, so reject the same deferred
-          ## byte-strided form here rather than reserving a word layout that silently miscompiles.
-          if is_packed(decls, src, esp.s, esp.n) { panic("selfhost: an array whose element is a @packed struct is not supported (byte-precise element stride + packed field offsets would need byte-granular array addressing, a deferred slice); rejected rather than silently miscompiled to a word-padded layout") }
-          bind_array_slot(slots, src, s, n, nel, AElem(eek = 2, ess = esp.s, esl = esp.n, stride = struct_words(decls, src, esp.s, esp.n, a)))
-        } else {
-          if is_niche_folded(src, esp.s, esp.n) or enum_decl_of(decls, src, esp.s, esp.n) >= 0 {
-            bind_array_slot(slots, src, s, n, nel, AElem(eek = 3, ess = esp.s, esl = esp.n, stride = enum_elem_words(decls, src, esp.s, esp.n, a)))
-          } else {
-            bind_slot_typed(slots, src, s, n, lts.s, lts.n)
-          }
-        }
-      } else {
-        bind_slot_typed(slots, src, s, n, lts.s, lts.n)
+      return
+    }
+    if nel != 0 and esp.n != 0 {
+      if struct_decl_of(decls, src, esp.s, esp.n) >= 0 {
+        ## §8 ARRAY-OF-@packed — the uninitialized declared-type path has no array literal for
+        ## `arr_elem_info` to inspect. Its fallback is word-strided, so reject the same deferred
+        ## byte-strided form here rather than reserving a word layout that silently miscompiles.
+        if is_packed(decls, src, esp.s, esp.n) { panic("selfhost: an array whose element is a @packed struct is not supported (byte-precise element stride + packed field offsets would need byte-granular array addressing, a deferred slice); rejected rather than silently miscompiled to a word-padded layout") }
+        bind_array_slot(slots, src, s, n, nel, AElem(eek = 2, ess = esp.s, esl = esp.n, stride = struct_words(decls, src, esp.s, esp.n, a)))
+        return
+      }
+      if is_niche_folded(src, esp.s, esp.n) or enum_decl_of(decls, src, esp.s, esp.n) >= 0 {
+        bind_array_slot(slots, src, s, n, nel, AElem(eek = 3, ess = esp.s, esl = esp.n, stride = enum_elem_words(decls, src, esp.s, esp.n, a)))
+        return
       }
     }
-  } else {
-    if struct_decl_of(decls, src, lts.s, lts.n) >= 0 {
-      bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, struct_words(decls, src, lts.s, lts.n, a))
-    } else {
-      if enum_decl_of(decls, src, lts.s, lts.n) >= 0 {
-        if is_union_decl(decls, src, lts.s, lts.n) {
-          bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, union_words(decls, src, lts.s, lts.n, a))
-        } else {
-          bind_enum_slot(slots, decls, src, s, n, lts.s, lts.n, 1 + enum_inst_words(decls, src, lts.s, lts.n, a))
-        }
-      } else {
-        if str_at((src + lts.s), lts.n) == "str" {
-          bind_str_slot(slots, src, s, n)
-        } else {
-          bind_slot_typed(slots, src, s, n, lts.s, lts.n)
-        }
-      }
-    }
+    bind_slot_typed(slots, src, s, n, lts.s, lts.n)
+    return
   }
+  if struct_decl_of(decls, src, lts.s, lts.n) >= 0 {
+    bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, struct_words(decls, src, lts.s, lts.n, a))
+    return
+  }
+  if enum_decl_of(decls, src, lts.s, lts.n) >= 0 {
+    if is_union_decl(decls, src, lts.s, lts.n) {
+      bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, union_words(decls, src, lts.s, lts.n, a))
+    } else {
+      bind_enum_slot(slots, decls, src, s, n, lts.s, lts.n, 1 + enum_inst_words(decls, src, lts.s, lts.n, a))
+    }
+    return
+  }
+  if str_at((src + lts.s), lts.n) == "str" { bind_str_slot(slots, src, s, n); return }
+  bind_slot_typed(slots, src, s, n, lts.s, lts.n)
 }
-
 
 ## Append a fresh ".L<n>" label name to `sb` (no newline, no colon) and return the next
 ## counter value. Callers use it both to define a label (`.L<n>:`) and to reference it in

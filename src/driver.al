@@ -3463,7 +3463,7 @@ pub compile := fn(src : str, in out a : Arena) -> strbuf::StrBuf {
   if d_has_start(decls, srcb) == false {
     strbuf::push_str(sb, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
   }
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(0, 0, 0, 0, 0)
   lower::collect_program(ptr(decls), srcb, ptr(na), na)
   lower::emit_program(ptr(decls), sb, srcb, src.len, ptr(na), na, nl, 0, false)
@@ -3562,7 +3562,7 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   ## --- emit the runnable program ---
   mut gas := strbuf::strbuf(tar, 4194304)
   strbuf::push_str(gas, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), 2)
   lower::collect_program(ptr(decls), srcb, ptr(na), na)
   lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), na, nl, 0, false)
@@ -3654,7 +3654,7 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
   ## --- emit the runnable program (bld stays alive: emit reads spans off its base) ---
   mut gas := strbuf::strbuf(tar, 16777216)
   strbuf::push_str(gas, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), n)
   lower::collect_program(ptr(decls), srcb, ptr(na), na)
   lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), na, nl, 0, false)
@@ -6235,13 +6235,13 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## collect kind-3 (enum-type) decl names into `ev`; then reset the AST arena + decls + nstr for pass 2
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-  mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
+  mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+  mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
@@ -6480,7 +6480,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## whole emit recursion (lower::emit_program → emit_fn → emit_gas/…), so labels never collide
   ## across functions. (Idiomatic form, exercising the scalar out-param ABI; was a `StrBuf.lbl`
   ## field workaround while scalar `in out` write-back was unimplemented.)
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), n)
   ## IR slice 1d: the x86 IR selector locates each trap it emits (`docs/ir.md` §3.6); inert under `x86-legacy`.
   ir::set_source_map(ptr(pv), ptr(src_off), ptr(src_len))
@@ -7581,13 +7581,13 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   d_drop_excluded_twins(decls, srcb, backend == 0)   ## #2280
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-  mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
+  mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+  mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
@@ -8053,7 +8053,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; d_parse_reject(pc, pek, 0, nread, fmns, fmnl, tar) } }
   ## scan the source for `##` line comments (start,end pairs) so fmt can retain top-level leading
   ## (doc) comments. Sized to the source length (a comment costs ≥ 2 bytes, so ≤ nread pairs).
-  mut comments := rt::Vec(data = rt::bump(tar, (nread + 16) * 8), len = 0, cap = nread + 16)
+  mut comments := rt::vec_cap(deref(tar), nread + 16)
   fmt::scan_comments(srcb, nread, ptr(comments))
   mut out := strbuf::strbuf(tar, ocap)
   fmt::emit_fmt_program(ptr(decls), srcb, out, na, ptr(comments), nread)
@@ -8438,13 +8438,13 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## did not already report — the reject above stays the single parse-diagnostic site.
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-  mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
+  mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+  mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
@@ -8838,13 +8838,13 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       d_drop_excluded_twins(decls, srcb, false)   ## #2280
       ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
       ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-      mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-      mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
+      mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
+      mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
       d_collect_enum_table(decls, srcb, ev)
       collect_struct_table(decls, srcb, sv)
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
       parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-      mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+      mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
       collect_alias_table(decls, av)
       parser::set_alias_tbl(ptr(av))
       na.off = 0
