@@ -6192,6 +6192,18 @@ pair := fn() -> u64 {
   if z > 2.0 { return 0 }
   u64(t.0)
 }
+Two := struct { a : u8, b : u8 }
+field := fn() -> u64 {
+  z : f64 = 1.0
+  s := Two(a = 1, b = 200 + 100 - 258)
+  if z > 2.0 { return 0 }
+  u64(s.b)
+}
+result := fn() -> u8 {
+  z : f64 = 1.0
+  if z > 2.0 { return 0 }
+  200 + 100 - 258
+}
 main := fn() -> u64 {
   if lit() != 42 { return 1 }
   if wide() != 42 { return 2 }
@@ -6202,6 +6214,9 @@ main := fn() -> u64 {
   if store() != 42 { return 7 }
   if part() != 42 { return 8 }
   if pair() != 42 { return 9 }
+  ## the parent trapped in these two
+  if field() != 42 { return 10 }
+  if result() != 42 { return 11 }
   return 42
 }
 EOF
