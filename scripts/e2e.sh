@@ -16064,6 +16064,20 @@ check_ir_took ir_byte_tier_place gset gget put adopt mod fwd taken main
 ir_cross ir_byte_tier_place 42 mod gset taken
 ir_cross ir_byte_tier_place 42 fwd gget
 ir_cross ir_byte_tier_place 42 main
+## #2457: a `str` from a `match`, a constant struct's field and an array of `str`; its index check; a run
+## of `Option(ptr(T))` cells in a struct literal. `verlen` is not crossed: legacy reads a length of 0.
+run_x86 ir_str_values 42
+check_ir_took ir_str_values cname clen ver verlen pick last help kname same main
+ir_cross ir_str_values 42 ver pick last
+ir_cross ir_str_values 42 kname
+ir_cross ir_str_values 42 main
+run_x86 ir_str_array_bound 132
+check_ir_took ir_str_array_bound pick main
+run_x86 ir_folded_cells_lit 42
+check_ir_took ir_folded_cells_lit total fill main
+ir_cross ir_folded_cells_lit 42 total
+ir_cross ir_folded_cells_lit 42 fill
+ir_cross ir_folded_cells_lit 42 main
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
 ## `xs[k].f = side()` traps on `k` before `side()` runs. `G[i] = v` is `check_ir_store_global`.
 run op13_store_order 15

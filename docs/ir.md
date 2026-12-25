@@ -494,6 +494,13 @@ edits afterwards; the builder reads it in the copy the driver kept (`sema::set_c
 differs, then one unsigned comparison: of those two bytes, or of the lengths when one view is a prefix of
 the other (`ib_bx_str_order`). A view of another element type is refused.
 
+Three more `str` values are built (#2457): a `match` with `str` arms (`ib_view_match`), which fills one pair
+through the arm taken; the `str` or number field of an immutable module struct, which is its literal
+(`ib_const_field`, Comptime §1.1), and so is an immutable `str` module value (`ib_const_str`); and an element of an unannotated local array of `str` literals (`BdStrs`),
+16-byte pairs under the array's index check. Such an array is not a value elsewhere. An immutable scalar
+global whose value is an expression over literals is that folded value (`ib_lit_fold`), and a struct literal
+stores a run of `Option(ptr(T))` cells one pointer word each (`ib_cells_into`).
+
 A `mut` module array of `bool` is read and written like one of words (#2393): each element is a word that
 holds 0 or 1. So is a `mut` module array of `Option(ptr(T))` whose elements all start as `Option.None`
 (`lower_layout::global_folded_array_cells`), and a word or folded array field in the word prefix of a struct
