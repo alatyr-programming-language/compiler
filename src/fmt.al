@@ -18,7 +18,6 @@
 ## `fmt`), so the x86_64 GAS the tree emits for itself is byte-identical and the TOOL-1 fixpoint
 ## (seed==Stage1==Stage2) is unaffected — like `wat.al`/`aarch64.al`/`riscv64.al`.
 (Arg, Arm, Bind, Decl, Expr, FieldDecl, LabelSpan, Param, Stmt, local_type_span, assign_is_reassign, binding_is_comptime) := ast
-local_is_mut := ast::local_is_mut
 ## Grammar §130 line 287 / OP-2 — the compound-assignment glyph the source wrote after a place's name
 ## span, or "" (see `ast.al`). The ONE table of the eight operators is shared through `ast`; fmt uses
 ## it to restore the erased spelling while `ast::assign_is_reassign` restores the assignment form.
@@ -586,6 +585,14 @@ fmt_struct_fields := fn(decls : ptr(rt::Vec), src : ptr(u8), ss : usize, sl : us
 ## Is `b` an ASCII identifier byte (`0-9`, `A-Z`, `a-z`, `_`)?
 fmt_is_ident_byte := fn(b : usize) -> bool {
   return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
+## Does the marker `mut` stand before the name at `s`? `ast::local_is_mut` also answers yes for the end of a
+## longer name, `x := is_mut` on the line above (#2420).
+fmt_is_mut := fn(src : ptr(u8), s : usize) -> bool {
+  if not ast::local_is_mut(src, s) { return false }
+  end := fmt_path_blanks_before(src, s)
+  end == 3 or not fmt_is_ident_byte(bytes(str_at((src + end - 4), 1))[0])
 }
 
 ## Is `b` a blank byte (space / tab / LF / CR)? For the
@@ -1842,7 +1849,7 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       ## historical rendering there; sema fails open on those same operands, so no verdict moves.
       mut ismut := false
       lo := fmt_expr_left_off(p, src)
-      if lo != 0 { if local_is_mut(src, lo) { ismut = true } }
+      if lo != 0 { if fmt_is_mut(src, lo) { ismut = true } }
       if ismut { push_str(sb, "ptr(mut ") }
       if not ismut { push_str(sb, "ptr(") }
       emit_fmt_expr(p, sb, src, a, decls)
@@ -3287,7 +3294,7 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
             if sal != 0 { push_src(sb, src, sas, sal) }
             seen := assign_is_reassign(src, ans, anl)
             if plain and (not seen) and binding_is_comptime(src, ans) { push_str(sb, "comptime ") }
-            if plain and (not seen) and local_is_mut(src, ans) { push_str(sb, "mut ") }
+            if plain and (not seen) and fmt_is_mut(src, ans) { push_str(sb, "mut ") }
             if plain { push_src(sb, src, ans, anl) }
             lts := local_type_span(src, ans, anl)
             uninit := (not seen) and lts.n != 0 and local_is_uninit(src, ans, anl)
@@ -4686,7 +4693,7 @@ emit_fmt_fn := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena
 ## (`arity == 99`) is handled elsewhere / fail-loud.
 emit_fmt_value := fn(d : Decl, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
   if binding_is_comptime(src, d.name_start) { push_str(sb, "comptime ") }
-  else if ast::local_is_mut(src, d.name_start) { push_str(sb, "mut ") }
+  else if fmt_is_mut(src, d.name_start) { push_str(sb, "mut ") }
   push_src(sb, src, d.name_start, d.name_len)
   ## Recover a `: <type>` annotation the parser erased (a kind-0 decl keeps `ret_tl == 0` even when
   ## typed), by source-scanning after the name — so `X : u64 = 40` round-trips faithfully instead of
@@ -4786,7 +4793,7 @@ fmt_decl_anchor := fn(src : ptr(u8), name_start : usize) -> usize {
     }
     anchor = q
   }
-  if local_is_mut(src, anchor) {
+  if fmt_is_mut(src, anchor) {
     mut q := anchor
     while q > 0 and (str_at((src + q - 1), 1) == " " or str_at((src + q - 1), 1) == "\n" or str_at((src + q - 1), 1) == "\t" or str_at((src + q - 1), 1) == "\r") { q = q - 1 }
     anchor = q - 3

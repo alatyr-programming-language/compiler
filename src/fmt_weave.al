@@ -189,10 +189,10 @@ is_callee := fn(src : ptr(u8), i : usize) -> bool {
 }
 
 ## The walk over the source tokens and the render: the next source token, the render offset reached, and
-## the first point where the walk went on without knowing (`src_drops_group`), `held` once there is one.
-Walk := struct { i : usize, o : usize, held : bool, held_i : usize, held_o : usize }
+## the first point where the walk went on without knowing (`src_drops_group`), `held_o` plus one (0: there is none).
+Walk := struct { i : usize, o : usize, held_i : usize, held_o : usize }
 
-walk_from := fn(i : usize, o : usize) -> Walk { Walk(i = i, o = o, held = false, held_i = 0, held_o = 0) }
+walk_from := fn(i : usize, o : usize) -> Walk { Walk(i = i, o = o, held_i = 0, held_o = 0) }
 
 ## Is source token `i` left out because the token that opens its pair was?
 left_out := fn(i : usize) -> bool {
@@ -259,10 +259,9 @@ src_drops_group := fn(in out c : Walk, src : ptr(u8), out : ptr(u8), o : usize, 
   if src_byte(src, after) == 59 { after += 1 }
   n := tok_start(out, out_partner(out, o, oend), oend)
   if n >= oend {
-    if not c.held {
-      c.held = true
+    if c.held_o == 0 {
       c.held_i = c.i
-      c.held_o = c.o
+      c.held_o = c.o + 1
     }
     return false
   }
@@ -412,9 +411,9 @@ pub hint := fn(in out sb : rt::StrBuf, mark : usize, src : ptr(u8)) -> Hint {
   same := walk(c, src, render_start(sb.data), sb.len - OUT0)
   WALK_I = c.i
   WALK_O = c.o
-  if c.held {
+  if c.held_o != 0 {
     WALK_I = c.held_i
-    WALK_O = c.held_o
+    WALK_O = c.held_o - 1
   }
   if not same { return Hint.Nothing }
   mut first := NTOK
