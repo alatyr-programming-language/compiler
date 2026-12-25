@@ -845,7 +845,10 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
           mut ca := a
           cd = ir::inst_result_decl(x.decls, x.src, usize(ci), w, ca)
         }
-        None => { if not x86_call_label(x.decls, x.src, cd) { return false } }
+        None => {
+          if sx_is_c(x.src, cd) { return sx_c_call(sb, x, ip, i64(ci), cd, a) }
+          if not x86_call_label(x.decls, x.src, cd) { return false }
+        }
       }
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.
@@ -897,9 +900,9 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
     None => { false }
   }
 }
-## ── an `@abi(c)` definition (System V AMD64, FN-9; #1992) ──
+## ── an `@abi(c)` definition and its call (System V AMD64, FN-9; #1992) ──
 ##
-## Its parameters arrive where a C caller puts them, not where the internal convention does: a struct of
+## The parameters arrive where a C caller puts them, not where the internal convention does: a struct of
 ## up to sixteen bytes by value in the next registers, one to a word, a wider one by value in
 ## the caller's stack area, and a scalar the registers no longer hold there too. `abi_c_arg_disp` is the
 ## one place that decides it, for `emit_fn` and here. The body reads a struct parameter through its
@@ -934,8 +937,9 @@ sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
   true
 }
 ## Whether this selector places every parameter and the result of `d`: scalars that are not floats, and the
-## structs `sx_c_struct` admits. A `str`, an enum and a `...` rest stay with `emit_fn`.
-sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, a : rt::Arena) -> bool {
+## structs `sx_c_struct` admits; `agg` says that the result is an aggregate. A `str`, an enum and a `...`
+## rest stay with `emit_fn`.
+sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, agg : bool, a : rt::Arena) -> bool {
   if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(d) { return false }
   if abi_c_has_alien_place(x.decls, x.src, d, a) { return false }
   mut j : usize = 0
@@ -946,7 +950,8 @@ sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, a : rt::Arena) -> bool
     } else if callee_param_is_float(x.decls, x.src, a, ci, j) { return false }
     j = j + 1
   }
-  ir::fn_ret_words(x.f) == 0 or sx_c_struct(x, d.ret_ts, d.ret_tl, a)
+  if agg { return sx_c_struct(x, d.ret_ts, d.ret_tl, a) }
+  true
 }
 ## The words of the structs that arrive in registers: the space `sx_c_params` stores them in.
 sx_c_pool := fn(x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize) -> usize {
@@ -990,6 +995,70 @@ sx_c_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : rt:
       sx_put(sb, "  movq "); emit_argreg(sb, p.ibase); sx_put(sb, ", "); sx_int(sb, sx_off(sx_slot(j))); sx_put(sb, "(%rbp)\n")
     }
     j = j + 1
+  }
+}
+## A call of an `@abi(c)` function with a body: every argument from its slot to the place
+## `abi_c_arg_disp` gives it. A struct argument's slot holds its address, and its words are copied, so the
+## callee's copy is its own. The words of the stack area are reserved at once, an even count of them, so
+## %rsp keeps its 16-byte boundary at the `call` (`sx_stack_words`). A struct result of one or two words
+## comes back in %rax:%rdx, a wider one through the hidden pointer; the high bits of a narrow scalar one
+## are undefined.
+##
+## A narrow-element view needs no check here (`ir::sig_has_narrow_view`): the callee is always `emit_fn`'s, which
+## reads a parameter `Slice(u16)` at the element's own stride (`xs[i]`, `for x in xs`), the stride of an array this
+## caller built. It is the legacy caller that lays the array out one word per element.
+sx_c_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, a : rt::Arena) -> bool {
+  n := ir::i_n(ip)
+  agg := ir::opndk_is_frame(ir::i_dk(ip))
+  if not x86_def_label(x.src, d) or not sx_c_takes(x, d, ci, n, agg, a) { return false }
+  ## A struct result nobody receives has no address to pass.
+  if not agg and d.ret_tl != 0 and struct_decl_of(x.decls, x.src, d.ret_ts, d.ret_tl) >= 0 { return false }
+  rw := if agg { struct_words(x.decls, x.src, d.ret_ts, d.ret_tl, a) } else { 0 }
+  if agg and ir::frame_bytes(x.f, usize(ir::i_dv(ip))) != 8 * rw { return false }
+  h : usize = if rw > 2 { 1 } else { 0 }
+  mut area : usize = 0
+  mut j : usize = 0
+  while j < n {
+    p := abi_c_arg_disp(x.decls, x.src, a, ci, j, h)
+    if p.on_stack { area = p.swoff + abi_c_param_words(x.decls, x.src, a, ci, j) }
+    j = j + 1
+  }
+  area = area + area % 2
+  if area != 0 { sx_put(sb, "  subq $"); sx_u(sb, area * 8); sx_put(sb, ", %rsp\n") }
+  j = 0
+  while j < n {
+    p := abi_c_arg_disp(x.decls, x.src, a, ci, j, h)
+    st := abi_c_param_is_agg(x.decls, x.src, ci, j)
+    w := if st { abi_c_param_words(x.decls, x.src, a, ci, j) } else { 1 }
+    sx_ldv(sb, SxR.XrAx, sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j)))
+    mut e : usize = 0
+    while e < w {
+      sx_put(sb, "  movq ")
+      if st { sx_u(sb, e * 8); sx_put(sb, "(%rax), ") } else { sx_put(sb, "%rax, ") }
+      if not p.on_stack { emit_argreg(sb, p.ibase + e) } else {
+        if st { sx_put(sb, "%r10\n  movq %r10, ") }
+        sx_u(sb, (p.swoff + e) * 8)
+        sx_put(sb, "(%rsp)")
+      }
+      sx_put(sb, "\n")
+      e = e + 1
+    }
+    j = j + 1
+  }
+  if h != 0 and not sx_base(sb, x, SxR.XrDi, ir::i_dk(ip), ir::i_dv(ip)) { return false }
+  sx_put(sb, "  call ")
+  emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  sx_put(sb, "\n")
+  if area != 0 { sx_put(sb, "  addq $"); sx_u(sb, area * 8); sx_put(sb, ", %rsp\n") }
+  if h != 0 { return true }
+  if agg { return sx_agg_res(sb, x, ip, d) }
+  dv : Option(SxSlot) = sx_dst(ip)
+  match dv {
+    Some(v) => {
+      sx_stv(sb, SxR.XrAx, v)
+      sx_canon_slot(sb, x, v)
+    }
+    None => { true }
   }
 }
 
@@ -1311,7 +1380,7 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
     match cio {
       Some(ci) => {
         ## The body's store of a scalar or enum place is a whole word, which a C caller's narrow one does not hold.
-        if abi_c_has_narrow_place(x.decls, x.src, d) or not sx_c_takes(x, d, ci, np, a) { return false }
+        if abi_c_has_narrow_place(x.decls, x.src, d) or not sx_c_takes(x, d, ci, np, ir::fn_ret_words(x.f) != 0, a) { return false }
         cw = sx_c_pool(x, ci, np, a, ch)
         cw = cw + cw % 2
       }
