@@ -959,7 +959,7 @@ scope unqualified (Modules §3, MOD-16) (#2292). The builder takes it from the s
 last step, the first-declared fallback, answers a name nothing in scope binds, and that answer is refused
 as `call: bare name neither the calling module nor an ancestor declares or imports`. A module nearer
 than the function's that binds the name to a type, a brand, a value or another alias shadows the function
-(Declarations §6.1), and the call is refused the same way. A local or parameter of that name shadows
+(Declarations §6.1), and the call is refused the same way; a listed projection of such a name is not seen yet. A local or parameter of that name shadows
 the module's function (Declarations §6.1) and is refused as a value callee. The three refusals above
 apply to the function the module binds as they do to a qualified callee: a call into the module's own
 overload set stays `several functions of that name (an overload set)`.

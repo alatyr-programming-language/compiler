@@ -2782,7 +2782,7 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   if hits > 1 { return ib_callee_bare(bp, a, cs, cl) }
   if hits == 1 {
     ## #2292: the one function of that name is not what the name means where a nearer module binds it to
-    ## something else (Declarations §6.1). A method form names no module binding.
+    ## something else (Declarations §6.1). The method form `x.f()` is not asked.
     bv : IbB = deref(bp)
     mut only : u64 = gfound
     match found { Some(x) => { only = x }; None => {} }

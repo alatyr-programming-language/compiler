@@ -961,7 +961,8 @@ callee_bind_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usi
 }
 ## #2292 — whether the bare name `[cs, cl)`, written in module `[ms, ms+ml)`, is bound to something other
 ## than the function `ri`, which a module on the chain binds it to: a nearer module gives it to a type, a
-## brand, a value or another alias. `false` also when nothing on the chain binds it to `ri`.
+## brand, a value or another alias. `false` also when nothing on the chain binds it to `ri`. A listed
+## projection of a type or a value is not seen (`callee_name_shadowed` reads names, and it has none).
 pub callee_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
   if ri < 0 { return false }
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
