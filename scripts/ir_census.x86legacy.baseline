@@ -298,7 +298,11 @@
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), on main `a307dab5`: src 420 -> 269,
 # corpus 2016 -> 1945; lib and refused do not move. Three of the 1945 are the brand callers of
 # `issue2292_ancestor_callee_ir`, which the builder must not build as calls to the ancestor's function.
-src=268
+#
+# #2401 (epic #1992): five children of `lower` import `decl_at`, which they called by a name nothing on their
+# module path declares, so the IR builder refused the call. Measured on #2370, which reads 268
+# (`alatyr x86-ir package.al`, fd 96 rows): src 268 -> 253; the other sets do not hold these functions.
+src=253
 lib=935
 corpus=1944
 pilots=115
