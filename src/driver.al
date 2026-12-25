@@ -1860,7 +1860,7 @@ expr_call_info := fn(e : ptr(Expr)) -> CallInfo {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CallInfo(is_call = false, cs = 0, cl = 0, nargs = 0, ah = Option.None) }
   }
 }
-d_var_span := fn(e : ptr(Expr)) -> CSpan {
+pub d_var_span := fn(e : ptr(Expr)) -> CSpan {
   match deref(e) {
     Expr::Var(s, n) => { CSpan(s = s, n = n) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
@@ -6689,6 +6689,147 @@ d_ovl_arg_type := fn(e : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) -> C
   d_ovl_local_type(D_QUAL_BODY, vs.s, vs.n, na, src)
 }
 
+## How many times does the function being walked bind the name `[vs, vs+vl)`: as a parameter, a local, a
+## loop variable or a match binding, at any depth? A name bound once has one type everywhere it is read; one
+## bound more often has the type its scope gives it, which this walk does not track.
+pub d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = d_bind_count_params(D_QUAL_PH, vs, vl, src)
+  n += d_bind_count_stmts(D_QUAL_BODY, vs, vl, src)
+  n
+}
+## Does the function being walked have a parameter of the name `[vs, vs+vl)`?
+pub d_ovl_is_param := fn(vs : usize, vl : usize, src : ptr(u8)) -> bool { d_bind_count_params(D_QUAL_PH, vs, vl, src) != 0 }
+d_bind_count_params := fn(head : Option(ptr(mut Param)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut p := head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if streq(src, pm.ns, pm.nl, vs, vl) { n += 1 }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  n
+}
+d_bind_count_args := fn(head : Option(ptr(mut Arg)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut g := head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        n += d_bind_count_expr(ga.e, vs, vl, src)
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  n
+}
+## The arms of a statement `match` carry only statements, an expression `match` also reads each `body`.
+d_bind_count_arms := fn(head : Option(ptr(mut Arm)), value : bool, vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut arm := head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        mut b := am.binds_head
+        loop {
+          match b {
+            Some(bq) => {
+              if streq(src, bnd_ns(bq), bnd_nl(bq), vs, vl) { n += 1 }
+              b = bnd_next(bq)
+            }
+            None => { break }
+          }
+        }
+        n += d_bind_count_stmts(am.body_stmts, vs, vl, src)
+        if value { n += d_bind_count_expr(am.body, vs, vl, src) }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  n
+}
+d_bind_count_expr := fn(e : ptr(Expr), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  ## unchecked-ok: the tree holds a null for an absent expression (a bare `break`, a `for` over an iterable).
+  ## null-ok: the same null Expr links ast.al documents; every Expr walker of this file guards them so.
+  if unchecked bitcast(usize, e) == 0 { return n }
+  match deref(e) {
+    Expr::Bin(op, l, r) => { n += d_bind_count_expr(l, vs, vl, src); n += d_bind_count_expr(r, vs, vl, src) }
+    Expr::If(c, t, f) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_expr(t, vs, vl, src); n += d_bind_count_expr(f, vs, vl, src) }
+    Expr::Match(sc, ah) => { n += d_bind_count_expr(sc, vs, vl, src); n += d_bind_count_arms(ah, true, vs, vl, src) }
+    Expr::Call(cs, cl, na, ah) => { n += d_bind_count_args(ah, vs, vl, src) }
+    Expr::StructLit(cs, cl, nf, fh) => { n += d_bind_count_args(fh, vs, vl, src) }
+    Expr::EnumLit(es, el, ns, nl, np, ph) => { n += d_bind_count_args(ph, vs, vl, src) }
+    Expr::ArrayLit(ne, eh) => { n += d_bind_count_args(eh, vs, vl, src) }
+    Expr::Field(b, fs, fl) => { n += d_bind_count_expr(b, vs, vl, src) }
+    Expr::AddrOf(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Deref(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Try(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Unchecked(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Bitcast(p, ts, tl) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Index(b, i) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(i, vs, vl, src) }
+    Expr::Slice(b, lo, hi) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(lo, vs, vl, src); n += d_bind_count_expr(hi, vs, vl, src) }
+    Expr::Loop(b) => { n += d_bind_count_stmts(b, vs, vl, src) }
+    ## A lambda is lifted to a declaration of its own before the walk, and a comptime field is unrolled.
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
+      | Expr::FnRef => {}
+  }
+  n
+}
+d_bind_count_stmts := fn(head : Option(ptr(mut Stmt)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut st : Option(ptr(mut Stmt)) = head
+  loop {
+    match st {
+      Some(stq) => {
+        x := deref(stmt_p(Stmt, stq))
+        match x {
+          Stmt::Assign(ns, nl, v, nx) => {
+            if streq(src, ns, nl, vs, vl) and not ast::assign_is_reassign(src, ns, nl) { n += 1 }
+            n += d_bind_count_expr(v, vs, vl, src)
+          }
+          Stmt::If(c, th, el, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
+          Stmt::While(c, b, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::For(ns, nl, lo, hi, b, nx) => {
+            if streq(src, ns, nl, vs, vl) { n += 1 }
+            n += d_bind_count_expr(lo, vs, vl, src)
+            n += d_bind_count_expr(hi, vs, vl, src)
+            n += d_bind_count_stmts(b, vs, vl, src)
+          }
+          Stmt::Loop(b, nx) => { n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::Unchecked(b, nx) => { n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::AllocWith(ae, b, nx) => { n += d_bind_count_expr(ae, vs, vl, src); n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::Match(sc, ah, nx) => { n += d_bind_count_expr(sc, vs, vl, src); n += d_bind_count_arms(ah, false, vs, vl, src) }
+          Stmt::CompMatch(sc, ah, nx) => { n += d_bind_count_arms(ah, false, vs, vl, src) }
+          Stmt::CompIf(c, th, el, nx) => { n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
+          Stmt::CompFor(ns, nl, iv, b, nx) => { if streq(src, ns, nl, vs, vl) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::CompForRange(ns, nl, lo, hi, b, nx) => { if streq(src, ns, nl, vs, vl) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::ExprStmt(e, nx) => { n += d_bind_count_expr(e, vs, vl, src) }
+          Stmt::Return(rv, nx) => { n += d_bind_count_expr(rv, vs, vl, src) }
+          Stmt::DerefAssign(p, v, nx) => { n += d_bind_count_expr(p, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::IndexAssign(b, i, v, nx) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(i, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::IndexFieldAssign(b, i, fs, fl, v, nx) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(i, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::FieldAssign(bs, bl, fs, fl, v, nx) => { n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::FieldPathAssign(pl, v, nx) => { n += d_bind_count_expr(pl, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::Break(bv, bd, nx) => { n += d_bind_count_expr(bv, vs, vl, src) }
+          Stmt::Continue => {}
+        }
+        st = stmt_next(stq)
+      }
+      None => { break }
+    }
+  }
+  n
+}
+
 ## Do decls `i` and the reference decl `cd` belong to the SAME overload set — same kind-1 fn name in
 ## the same module?
 d_ovl_same_set := fn(d : Decl, cd : Decl, src : ptr(u8)) -> bool {
@@ -6696,6 +6837,37 @@ d_ovl_same_set := fn(d : Decl, cd : Decl, src : ptr(u8)) -> bool {
   if d.name_len != cd.name_len { return false }
   if streq(src, d.name_start, d.name_len, cd.name_start, cd.name_len) == false { return false }
   d_mod_seg_eq(src, d.mod_start, d.mod_len, cd.mod_start, cd.mod_len)
+}
+
+## The type of argument `e` that the reachability walk can rely on: what a conversion `u8(…)` names, or the
+## declared type of a name the function binds once. 0/0 = unknown. (`d_ovl_arg_type` alone answers for the
+## twins, whose labels cannot tell two members of a set apart (#475): a sharper pick there would turn a
+## program that uses several into a label clash.)
+pub d_ovl_walk_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  vs := d_var_span(e)
+  if vs.n == 0 { return d_conv_type(e, src) }
+  if d_ovl_bind_count(vs.s, vs.n, src) != 1 { return CSpan(s = 0, n = 0) }
+  ## unchecked-ok: `D_QUAL_NA` holds the node arena's address as a word, as `d_ovl_pick` reads it.
+  d_ovl_arg_type(e, unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA), src)
+}
+## The type a conversion to a built-in scalar names (`u8(x)` → `u8`); 0/0 for any other expression.
+d_conv_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  match deref(e) {
+    Expr::Call(cs, cl, nargs, ah) => {
+      t := str_at((src + cs), cl)
+      if t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "usize" or t == "i8" or t == "i16" or t == "i32" or t == "i64" or t == "isize" or t == "f32" or t == "f64" or t == "char" or t == "bool" { return CSpan(s = cs, n = cl) }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  CSpan(s = 0, n = 0)
+}
+## Publish the parameters and the body of the function about to be walked, for `d_ovl_arg_type`.
+pub d_ovl_enter := fn(ph : Option(ptr(mut Param)), body : Option(ptr(mut Stmt))) {
+  D_QUAL_PH = ph
+  D_QUAL_BODY = body
 }
 
 ## Refine a (module, name)-resolved callee index `di` (1-based) to the overload whose PARAMETER
