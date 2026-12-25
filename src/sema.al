@@ -650,6 +650,16 @@ call_fn19_variadic_err := fn(s : usize, ps : usize) -> CheckErr {
 ## their usize return channel; `sema_visibility_err` preserves it at their CheckErr boundaries.
 QUALIFIED_PRIVATE_CONST_DIAG_MARKER : usize = 6900000000000000000
 qualified_private_const_err := fn(s : usize) -> CheckErr { QUALIFIED_PRIVATE_CONST_DIAG_MARKER + diag_span(s) * 4 }
+## What the marker says: a private constant, or a private function called through a head the enclosing scope
+## binds (#1916), told apart by the call's `(` after the name.
+pub private_member_msg := fn(base : usize, s : usize) -> str {
+  ## unchecked-ok: `base` is the source buffer's address, as the callers that render a diagnostic hold it.
+  src := unchecked bitcast(ptr(u8), base)
+  mut e := s
+  while _sident1(src, e) { e += 1 }
+  if str_at((src + e), 1) == "(" { return "this module is in scope here, but the function is private to it (Modules §3): being in scope does not widen visibility — declare it `pub`" }
+  "qualified private constant is not visible from this module"
+}
 sema_visibility_err := fn(s : usize) -> CheckErr {
   if s >= QUALIFIED_PRIVATE_CONST_DIAG_MARKER { return s }
   located_err(s)
@@ -6549,6 +6559,8 @@ sema_direct_call_decl_idx := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8
     if head_n == 0 or head_n + 2 >= cn { return 0 - 1 }
     tail_s = cs + head_n + 2
     tail_n = cn - head_n - 2
+    hm : Option(VSpan) = sema_head_module(decls, src, cs, head_n)
+    match hm { Some(m) => { head_s = m.s; head_n = m.n }; None => {} }
   }
   mut chosen : i64 = 0 - 1
   mut hits := 0
@@ -7244,7 +7256,11 @@ sema_call_renames_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize,
 }
 ## The fns `head::name` names: `name` in the module `[hs, hs+hl)` spells, or in the module one alias hop
 ## names. A qualified call and a binding's target (`f := M::g`, #1915) read a path the same way.
+## A head that names a module of the tree from where it is spelled (#1916) is answered by that module alone, so
+## the call's arguments are judged against the function it calls and not a same-named one of another scope.
 sema_call_fn_scan_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, hs : usize, hl : usize) -> SemaCallFns {
+  hm : Option(VSpan) = sema_head_module(decls, src, hs, hl)
+  match hm { Some(m) => { return sema_call_fn_scan_in(decls, src, ns, nl, true, m.s, m.n) }; None => {} }
   r := sema_call_fn_scan_in(decls, src, ns, nl, true, hs, hl)
   if r.hits != 0 { return r }
   ah := lower_layout::qualified_module_alias(decls, src, hs, hl)
@@ -9994,7 +10010,14 @@ call_arity_match := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : us
 ## a callee may be defined LATER (use-before-decl is legal). Any decl kind counts (a bare `Point(…)`
 ## tuple-constructor names a TYPE) — maximally permissive so the undefined-callee diagnostic below
 ## never wrong-rejects a forward reference or a constructor call.
+## A head that names a module of the tree is answered by that module alone (#1916): `x::f` inside `a` is
+## `a::x`'s `f`, and the `f` of another `x` does not declare it (Declarations §5, MOD-16).
 callee_declared_anywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  g := sema_gref_split(src, s, n)
+  if g.qual and g.nl != 0 {
+    hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+    match hm { Some(m) => { return lower_layout::module_binds(decls, src, m.s, m.n, g.ns, g.nl) }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   th := sema_tail_hash(src, s, n)
   mut jc := sni_lo(cnt, th)
@@ -12601,8 +12624,10 @@ sema_rec_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), hs0 : usize, hl0 : usiz
   mut hl := hl0
   ## the writing module's own alias of the head shadows a module of that name (`strbuf := rt`)
   own : ir::TySpell = sema_rec_head_alias_in(decls, src, hs, hl, wm)
-  if own.n != 0 { hs = own.s; hl = own.n }
-  else if not sema_head_is_module(decls, src, hs, hl) {
+  hm : Option(VSpan) = if own.n == 0 { sema_head_module(decls, src, hs, hl) } else { Option(VSpan).Some(VSpan(s = own.s, n = own.n)) }
+  mut scoped := false
+  match hm { Some(m) => { hs = m.s; hl = m.n; scoped = true }; None => {} }
+  if not scoped and not sema_head_is_module(decls, src, hs, hl) {
     al := sema_rec_head_alias(decls, src, hs, hl)
     hs = al.s
     hl = al.n
@@ -12817,6 +12842,26 @@ sema_spell_field := fn(bs : ir::TySpell, fs : usize, fl : usize, decls : ptr(rt:
   }
   sema_spell_none()
 }
+## The module the head `[hs, hs+hl)` names from the scope it is spelled in (`lower_layout::head_module_at`):
+## a child, a sibling or the module itself is in scope bare (Declarations §5, MOD-16; #1916). `None`: the
+## head names no module of the tree there, and the caller's own rules for aliases and types answer.
+sema_head_module := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize) -> Option(VSpan) {
+  m := lower_layout::head_module_at(decls, src, hs, hl)
+  match m {
+    Some(sp) => { Option(VSpan).Some(VSpan(s = sp.s, n = sp.l)) }
+    None => { Option(VSpan).None }
+  }
+}
+## Whether the head of the qualified name `[s, s+n)` names a module of the tree by less than its full path.
+sema_head_relative := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  g := sema_gref_split(src, s, n)
+  if not g.qual { return false }
+  hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+  match hm {
+    Some(m) => { not sema_mod_seg_eq(src, m.s, m.n, g.ms, g.ml) }
+    None => { false }
+  }
+}
 ## The module a qualified name's head names — `ir` in `ir::InstId`, followed through the writing
 ## module's own alias or a root/path alias one hop, as a qualified call's head is. `None` for a bare
 ## name or a head that names no module. The one reading of a qualified TYPE name's head.
@@ -12826,6 +12871,8 @@ sema_qual_type_head := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   wm := sema_span_module(decls, src, s)
   own : ir::TySpell = sema_rec_head_alias_in(decls, src, g.ms, g.ml, wm)
   if own.n != 0 { return Option(VSpan).Some(VSpan(s = own.s, n = own.n)) }
+  hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+  match hm { Some(m) => { return hm }; None => {} }
   if sema_head_is_module(decls, src, g.ms, g.ml) { return Option(VSpan).Some(VSpan(s = g.ms, n = g.ml)) }
   al := sema_rec_head_alias(decls, src, g.ms, g.ml)
   if al.n == 0 { return Option(VSpan).None }
@@ -23312,6 +23359,10 @@ sema_qual_head_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) 
   if h.n == 0 { return }
   QH_SEEN = QH_SEEN + 1
   if qh_memo_kinds(decls, src, h.s, h.n) != 0 { return }
+  ## A bare child, sibling or own module name answers only from the scope that spells it, so it is asked
+  ## per site and never memoized by the head's text.
+  hm : Option(VSpan) = sema_head_module(decls, src, h.s, h.n)
+  match hm { Some(m) => { return }; None => {} }
   QH_UNRESOLVED = QH_UNRESOLVED + 1
   if QH_FIRST_N == 0 { QH_FIRST_S = h.s ; QH_FIRST_N = h.n }
   qh_probe_row(src, h.s, h.n, cs.s)
@@ -23426,6 +23477,12 @@ sema_vis_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, c
   if n == 0 { return 0 }
   g := sema_gref_split(src, s, n)
   if g.qual == false { return 0 }
+  ## Being in scope does not widen visibility (MOD-16): the member is checked in the module the head names.
+  hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+  match hm {
+    Some(m) => { return sema_vis_pair(decls, src, m.s, m.n, g.ns, g.nl, cs, cl, k1, k2) }
+    None => {}
+  }
   sema_vis_pair(decls, src, g.ms, g.ml, g.ns, g.nl, cs, cl, k1, k2)
 }
 
@@ -23951,6 +24008,12 @@ sema_global_ref_bad := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
   g := sema_gref_split(src, s, n)
   if g.nl == 0 { return 0 }
   if not g.qual and sema_bound_name_in_module(decls, src, g.ns, g.nl, cs, cl) { return 0 }
+  mut hs := g.ms
+  mut hl := g.ml
+  if g.qual {
+    hm : Option(VSpan) = sema_head_module(decls, src, g.ms, g.ml)
+    match hm { Some(m) => { hs = m.s; hl = m.n }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   mut any := false
   mut exact := false
@@ -23961,7 +24024,7 @@ sema_global_ref_bad := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : us
     if sema_is_global_decl(d, src) and streq(src, d.name_start, d.name_len, g.ns, g.nl) {
       any = true
       if g.qual {
-        if sema_mod_seg_eq(src, d.mod_start, d.mod_len, g.ms, g.ml) {
+        if sema_mod_seg_eq(src, d.mod_start, d.mod_len, hs, hl) {
           exact = true
           if sema_decl_visible_from(src, d, cs, cl) == false {
             if not local_is_mut(src, d.name_start) { return qualified_private_const_err(g.ns) }
@@ -24424,6 +24487,7 @@ sema_vis_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usi
   if ec0.n != 0 {
     if sema_is_direct_jmp(e, src) { return 0 }
     mut cr0 := sema_vis_qual(decls, src, ec0.s, ec0.n, cs, cl, 1, 4)
+    if cr0 != 0 and sema_head_relative(decls, src, ec0.s, ec0.n) { return qualified_private_const_err(cr0) }
     if cr0 == 0 { cr0 = sema_vis_qual(decls, src, ec0.s, ec0.n, cs, cl, 2, 3) }
     if cr0 == 0 and (nloc == 0 or not local_in(locals, nloc, src, ec0.s, ec0.n)) {
       cr0 = sema_callee_ambiguous(decls, src, ec0.s, ec0.n, cs, cl)
