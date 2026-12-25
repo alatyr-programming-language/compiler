@@ -1662,7 +1662,7 @@ finit_next := fn(q : ptr(mut FInit)) -> Option(ptr(mut FInit)) { deref(finit_p(q
 ## construction; it cannot reference sibling instance fields), so a plain `p_or` parse resolves it.
 relex_default := fn(in out pc : PC, ds : usize, dl : usize) -> ptr(Expr) {
   tcap := dl + 16
-  mut dtoks := rt::Vec(data = rt::bump(deref(pc.arena), tcap * 8), len = 0, cap = tcap)
+  mut dtoks := rt::vec_cap(deref(pc.arena), tcap)
   zt := lexrt::lex_rt(str_at(pc.src + ds, dl), ds, dtoks, deref(pc.arena))
   mut dpc := PC(toks = ptr(dtoks), src = pc.src, idx = 0, arena = pc.arena, nstr = pc.nstr, mod_s = pc.mod_s, mod_l = pc.mod_l, enums = pc.enums)
   e := p_or(dpc)
@@ -5000,7 +5000,7 @@ skip_group_end := fn(pc : PC, i0 : usize, open : usize, close : usize) -> usize 
   mut i := i0
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := usize(tok_at(pc, i).kind)
     if k == open { depth = depth + 1 }
     else if k == close {
       depth = depth - 1
@@ -5023,7 +5023,7 @@ place_scan_end := fn(pc : PC, i0 : usize) -> usize {
   if tok_at(pc, i0).kind != 1 { return 0 }
   mut i := i0
   t0 := tok_at(pc, i0)
-  is_deref := str_eq(str_at(pc.src + t0.start, t0.len), "deref")
+  is_deref : bool = str_eq(str_at(pc.src + t0.start, t0.len), "deref")
   mut rooted := false
   if is_deref {
     if tok_at(pc, i0 + 1).kind == 10 {
