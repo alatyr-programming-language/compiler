@@ -1105,6 +1105,32 @@ pub expr_label_span := fn(p : ptr(Expr)) -> LabelSpan {
   label_lookup(unchecked bitcast(usize, p))
 }
 
+## Where each `break` without a value stands in the source: its node has neither a value nor a span, and a
+## refusal must name its line. Entries are two words (node, offset of the keyword) and are only appended.
+## The newest entry of a node answers, so a node address a later parse uses again keeps no old offset.
+mut BREAK_BASE : rt::WTab = rt::WTab(0)
+mut BREAK_CAP : rt::Words = rt::Words(0)
+mut BREAK_N : usize = 0
+pub bare_break_mark := fn(p : ptr(mut Stmt), at : usize) {
+  mut bb := BREAK_BASE
+  mut bc := BREAK_CAP
+  rt::wtab_reserve(bb, bc, rt::wtab_words(BREAK_N, 2), rt::wtab_words(BREAK_N + 1, 2))
+  BREAK_BASE = bb
+  BREAK_CAP = bc
+  rt::wtab_set(bb, rt::wtab_at(BREAK_N, 2, 0), unchecked bitcast(usize, p))   ## unchecked-ok: the node's address is its key
+  rt::wtab_set(bb, rt::wtab_at(BREAK_N, 2, 1), at)
+  BREAK_N += 1
+}
+pub bare_break_at := fn(p : ptr(mut Stmt)) -> Option(usize) {
+  key := unchecked bitcast(usize, p)   ## unchecked-ok: the node's address is its key
+  mut i := BREAK_N
+  while i > 0 {
+    i -= 1
+    if rt::wtab_get(BREAK_BASE, rt::wtab_at(i, 2, 0)) == key { return Option(usize).Some(rt::wtab_get(BREAK_BASE, rt::wtab_at(i, 2, 1))) }
+  }
+  Option(usize).None
+}
+
 ## ── FN-6 EXPRESSION-CALLEE SITE SET ────────────────────────────────────────────────────────────────
 ## `Expr::Call` carries its callee as a NAME SPAN, not an expression, and its arity is a self-host
 ## BOOTSTRAP INVARIANT (170 `Expr::Call(cs, cl, n, ah)` match arms across parser/sema/driver/lower and

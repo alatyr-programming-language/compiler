@@ -12,5 +12,8 @@
 - **A list or operator chain with an element laid out on several lines is wrapped** (#1553, TOOL-25), one
   element per line, and so is the list around it.
 - **A `return`, `break` or `continue` that ends its line ends its statement** (Grammar §2.6): the next line is
-  no longer read as its value or its label, which changed the program or refused it. A value written on the line
-  after `return` belongs on the line of the `return`.
+  no longer read as its value or its label, which changed the program or refused it.
+- **A bare `return` in a body with a result `-> T`, and a bare `break` out of a `loop` whose value is used, are
+  refused with the line of the keyword** (Functions §3.4, Control Flow §7.2, §7.3), also when written `return;`
+  or `break;`. Such a program built and answered a wrong value, or stopped with an internal error. Write the
+  value on the line of the `return` or `break`.

@@ -5370,6 +5370,9 @@ DIAG_NUMERIC_COND_MARKER : usize = 6905000000000000000
 ## worded once by `sema::defer_value_msg`. It sits between the numeric-condition class and the
 ## call-arity classes, so only the numeric-condition window's upper bound moves.
 DIAG_DEFER_VALUE_MARKER : usize = 6905500000000000000
+## Functions §3.4, Control Flow §3 — the sema-side BARE EXIT class (`sema::BARE_EXIT_DIAG_MARKER`), worded
+## once by `sema::bare_exit_msg`. Only the deferred-value window's upper bound moves.
+DIAG_BARE_EXIT_MARKER : usize = 6905700000000000000
 ## Issue #1822 / Functions §2.3, §5.1 — the sema-side CALL-BINDING classes: too many arguments
 ## (`sema::CALL_TOO_MANY_DIAG_MARKER`, the enum-variant-arity payload) and an unbound parameter
 ## (`sema::CALL_UNBOUND_PARAM_DIAG_MARKER`, `(call * SLOT + parameter name) * 4 + kind`, the kinds of
@@ -5607,7 +5610,8 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   const_cycle := code >= DIAG_CONST_CYCLE_MARKER and code < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := code >= DIAG_FNVAL_FIELD_ACCESS_MARKER and code < DIAG_NUMERIC_COND_MARKER
   numeric_cond := code >= DIAG_NUMERIC_COND_MARKER and code < DIAG_DEFER_VALUE_MARKER
-  defer_value := code >= DIAG_DEFER_VALUE_MARKER and code < DIAG_CALL_TOO_MANY_MARKER
+  defer_value := code >= DIAG_DEFER_VALUE_MARKER and code < DIAG_BARE_EXIT_MARKER
+  bare_exit := code >= DIAG_BARE_EXIT_MARKER and code < DIAG_CALL_TOO_MANY_MARKER
   call_binding := d_is_call_binding(code)
   multidim_array_field := code >= DIAG_MULTIDIM_ARRAY_FIELD_MARKER and code < DIAG_NESTED_ARRAY_PARAM_MARKER
   nested_array_param := code >= DIAG_NESTED_ARRAY_PARAM_MARKER and code < DIAG_BRAND_CONVERSION_MARKER
@@ -5700,6 +5704,9 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   } else if defer_value {
     raw = code - DIAG_DEFER_VALUE_MARKER
     span = raw / 4
+  } else if bare_exit {
+    raw = code - DIAG_BARE_EXIT_MARKER
+    span = raw / 4
   } else if call_binding {
     span = d_call_binding_span(code)
   } else if scalar_field_access {
@@ -5752,7 +5759,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   ## then the default `unbound_err(0,0)` == 1. The standard-byte tuple global fence is also a located
   ## CheckErr when its declaration starts at byte offset 0, so keep that dedicated class in the located
   ## branch. Other zero-span failures remain honest unlocated messages.
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or const_cycle or global_init_call or unknown_ctor or manifest_value {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value {
     if limit {
       wk0 := rt::fd_str(2, "@limits(")
       wk1 := rt::fd_str(2, limit_name(kind))
@@ -5791,6 +5798,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
     else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if bare_exit { wbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { wksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       wccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
@@ -8564,7 +8572,8 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   const_cycle := r >= DIAG_CONST_CYCLE_MARKER and r < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := r >= DIAG_FNVAL_FIELD_ACCESS_MARKER and r < DIAG_NUMERIC_COND_MARKER
   numeric_cond := r >= DIAG_NUMERIC_COND_MARKER and r < DIAG_DEFER_VALUE_MARKER
-  defer_value := r >= DIAG_DEFER_VALUE_MARKER and r < DIAG_CALL_TOO_MANY_MARKER
+  defer_value := r >= DIAG_DEFER_VALUE_MARKER and r < DIAG_BARE_EXIT_MARKER
+  bare_exit := r >= DIAG_BARE_EXIT_MARKER and r < DIAG_CALL_TOO_MANY_MARKER
   call_binding := d_is_call_binding(r)
   multidim_array_field := r >= DIAG_MULTIDIM_ARRAY_FIELD_MARKER and r < DIAG_NESTED_ARRAY_PARAM_MARKER
   nested_array_param := r >= DIAG_NESTED_ARRAY_PARAM_MARKER and r < DIAG_BRAND_CONVERSION_MARKER
@@ -8657,6 +8666,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   } else if defer_value {
     raw = r - DIAG_DEFER_VALUE_MARKER
     span = raw / 4
+  } else if bare_exit {
+    raw = r - DIAG_BARE_EXIT_MARKER
+    span = raw / 4
   } else if call_binding {
     span = d_call_binding_span(r)
   } else if scalar_field_access {
@@ -8710,7 +8722,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## standard-byte tuple global fence is also a located CheckErr when its declaration starts at byte
   ## offset 0, so keep that dedicated class in the located branch. Other zero-span failures remain
   ## honest unlocated messages (no misleading kind/line).
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
     if limit {
       if kind == DIAG_LINKER_SYMBOL_KIND { dwk0 := rt::fd_str(2, "duplicate linker symbol") }
       else {
@@ -8752,6 +8764,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
     else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if bare_exit { dwbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { dwksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       dwccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")

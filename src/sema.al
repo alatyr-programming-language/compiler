@@ -569,6 +569,17 @@ defer_value_err := fn(s : usize) -> CheckErr { DEFER_VALUE_DIAG_MARKER + diag_sp
 pub defer_value_msg := fn() -> str {
   "a deferred action that HAS A VALUE is ill-formed: nothing receives the value (Memory §5.8, SYN-10) - discard it explicitly, `defer { _ := f() }`"
 }
+## Functions §3.4, Control Flow §3, §7 — a bare `return` out of a `-> T` body and a bare `break` out of a
+## `loop` whose value is used (`sema_bare_exits`). The low two bits say which exit it is. Placed above
+## DEFER_VALUE_DIAG_MARKER, so only that window's upper bound moves.
+BARE_EXIT_DIAG_MARKER : usize = 6905700000000000000
+bare_return_err := fn(s : usize) -> CheckErr { BARE_EXIT_DIAG_MARKER + diag_span(s) * 4 }
+bare_break_err := fn(s : usize) -> CheckErr { BARE_EXIT_DIAG_MARKER + diag_span(s) * 4 + 1 }
+## The message of a bare-exit code whose payload (the code without its marker) is `raw`.
+pub bare_exit_msg := fn(raw : usize) -> str {
+  if raw % 4 == 0 { return "a BARE `return` in a body with a result `-> T`: the result is left unwritten (Functions §3.4, Control Flow §7.3) - write `return <value>`, the value beginning on the line of the `return`" }
+  "a BARE `break` out of a `loop` whose value is used: the loop is left without a value (Control Flow §3, §7.2) - write `break <value>`, the value beginning on the line of the `break`"
+}
 ## Issue #1822 / Functions §2.3, §5.1 — a direct call that passes MORE arguments than its callee declares
 ## parameters: the surplus binds no parameter. The payload is the enum-variant-arity layout, 1024-wide:
 ## the low 5 bits the SUPPLIED count, the next 5 the DECLARED count (each clamped to
@@ -17600,6 +17611,352 @@ sema_stmts_end := fn(head : Option(ptr(mut Stmt)), stop : Option(ptr(mut Stmt)),
   }
   EndKind.EndNone
 }
+## ── A BARE EXIT WHERE A VALUE IS NEEDED ──────────────────────────────────────────────────────────
+##
+## Functions §3.4, Control Flow §7.3: a function or `fn` value with a result `-> T` is left by `return expr`;
+## a bare `return` belongs to a function without a result or with named `out`s. Control Flow §3, §7.2: a
+## `loop` whose value is used takes it from its reachable `break value` exits, so a bare `break` out of it
+## leaves no value. Grammar §2.6 ends the statement at the line break, so a value written on the next line
+## is another statement. Both exits used to build and answer a word nobody wrote.
+##
+## Code after a diverging statement is unreachable (Control Flow §3) and is not judged, and neither is the
+## branch a `comptime if` does not select (Comptime §9.2). A `comptime` condition sema cannot fold, and every
+## arm of a `comptime match`, is judged: a refusal is loud, a value nobody wrote is not.
+
+## One enclosing loop of the walked statement. `valued`: its value is used; `left`: a reachable `break`
+## leaves it. A `break`'s depth counts these frames outward.
+ExitLoop := struct { valued : bool, left : bool, outer : Option(ptr(mut ExitLoop)) }
+## The walked body. `result`: it has a `-> T` result. `calls`: a call of a `Never` function ends the block
+## (which needs the names the body binds, `locals`); `panic` is one. `at`: the offset to name when an exit has none.
+ExitWalk := struct { decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, calls : bool, result : bool, at : usize, found : CheckErr }
+
+## What a `defer` marker call is (`sema_defer_value_err` tells how the parser spells one): its action runs
+## when the scope is left, so nothing in it ends the block it stands in.
+DeferMark := enum { DmNone, DmAction, DmOpen, DmClose }
+defer_mark := fn(e : ptr(Expr), src : ptr(u8)) -> DeferMark {
+  cs := expr_call_callee_span(e)
+  if cs.n == 0 { return DeferMark.DmNone }
+  nm := str_at((src + cs.s), cs.n)
+  if nm == "__defer" { return DeferMark.DmAction }
+  if nm == "__deferblk" { return DeferMark.DmOpen }
+  if nm == "__deferblkend" { return DeferMark.DmClose }
+  DeferMark.DmNone
+}
+
+## The `exit_*` walkers answer whether control never reaches the end of what they walk, and leave the first
+## refusal in `found`. `used`: the value of the walked construct is used.
+exit_args := fn(head : Option(ptr(mut Arg)), lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if exit_expr(ga.e, true, lp, w) { return true }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## The arms of a `match` whose value is `used`: control passes the `match` when it passes one arm.
+exit_arms := fn(head : Option(ptr(mut Arm)), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut ends := ast::arm_any(head)
+  mut arm : Option(ptr(mut Arm)) = head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        ## an arm that holds statements alone carries the parser's placeholder expression
+        tail := ir::expr_present(am.body) and not exit_placeholder(am.body)
+        mut ae := exit_stmts(am.body_stmts, used and not tail, lp, w)
+        if tail and not ae { ae = exit_expr(am.body, used, lp, w) }
+        if not ae { ends = false }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  ends
+}
+## Is `e` an expression the parser put where the source has none (a `Num` with no text)?
+exit_placeholder := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(_v, _s, n) => { return n == 0 }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return false }
+  }
+}
+## A `loop` body: control passes the loop only by a `break` out of it.
+exit_loop := fn(body : Option(ptr(mut Stmt)), valued : bool, outer : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut f := ExitLoop(valued = valued, left = false, outer = outer)
+  here : Option(ptr(mut ExitLoop)) = Option(ptr(mut ExitLoop)).Some(ptr(f))
+  _ := exit_stmts(body, false, here, w)
+  not f.left
+}
+## A `while` or `for` body: it may run no turn at all, so control always passes it.
+exit_turns := fn(body : Option(ptr(mut Stmt)), outer : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) {
+  _ := exit_loop(body, false, outer, w)
+}
+## Does the call `e` never return: `panic`, or a call of one function whose result is `Never`?
+exit_call := fn(e : ptr(Expr), w : ptr(mut ExitWalk)) -> bool {
+  cs := sema_call_decl_span(e, deref(w).src, deref(w).locals, deref(w).nloc)
+  if cs.n == 0 { return false }
+  if lower_layout::intrinsic_callee(deref(w).decls, deref(w).src, cs.s, cs.n) == "panic" { return true }
+  k := sema_call_end(e, deref(w).decls, deref(w).src, deref(w).locals, deref(w).nloc)
+  match k {
+    EndNever => { return true }
+    EndNone => { return false }
+    EndValue => { return false }
+  }
+}
+exit_expr := fn(e : ptr(Expr), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  if not ir::expr_present(e) { return false }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::FnRef => { return false }
+    ## the right operand of `and` / `or` may not run, so only the left one ends the block
+    Expr::Bin(_op, l, r) => {
+      if exit_expr(l, true, lp, w) { return true }
+      _ := exit_expr(r, true, lp, w)
+      return false
+    }
+    Expr::If(c, t, f) => {
+      if exit_expr(c, true, lp, w) { return true }
+      te := exit_expr(t, used, lp, w)
+      fe := exit_expr(f, used, lp, w)
+      return te and fe
+    }
+    Expr::Match(sc, ah) => {
+      if exit_expr(sc, true, lp, w) { return true }
+      return exit_arms(ah, used, lp, w)
+    }
+    Expr::Call(_cs, _cl, _na, ah) => {
+      if exit_args(ah, lp, w) { return true }
+      return deref(w).calls and exit_call(e, w)
+    }
+    Expr::StructLit(_ss, _sl, _nf, ah) => { return exit_args(ah, lp, w) }
+    Expr::EnumLit(_es, _el, _vs, _vl, _np, ah) => { return exit_args(ah, lp, w) }
+    Expr::ArrayLit(_ne, ah) => { return exit_args(ah, lp, w) }
+    Expr::Field(b, _fs, _fl) => { return exit_expr(b, true, lp, w) }
+    Expr::AddrOf(p) => { return exit_expr(p, true, lp, w) }
+    Expr::Deref(p) => { return exit_expr(p, true, lp, w) }
+    Expr::Try(p) => { return exit_expr(p, true, lp, w) }
+    Expr::Bitcast(p, _ts, _tl) => { return exit_expr(p, true, lp, w) }
+    Expr::Unchecked(p) => { return exit_expr(p, used, lp, w) }
+    Expr::Index(b, i) => {
+      if exit_expr(b, true, lp, w) { return true }
+      return exit_expr(i, true, lp, w)
+    }
+    Expr::CompField(b, i) => {
+      if exit_expr(b, true, lp, w) { return true }
+      return exit_expr(i, true, lp, w)
+    }
+    Expr::Slice(b, lo, hi) => {
+      if exit_expr(b, true, lp, w) { return true }
+      if exit_expr(lo, true, lp, w) { return true }
+      return exit_expr(hi, true, lp, w)
+    }
+    ## a `fn` value is a body of its own: its own result, and no loop of the function around it
+    Expr::Lambda(_at, _ph, _rs, rn, body, v) => {
+      outer_result := deref(w).result
+      deref(w).result = rn != 0
+      exit_body(body, v, w)
+      deref(w).result = outer_result
+      return false
+    }
+    Expr::Loop(b) => { return exit_loop(b, used, lp, w) }
+  }
+}
+## A function's or `fn` value's statements and the expression after them.
+exit_body := fn(body : Option(ptr(mut Stmt)), v : ptr(Expr), w : ptr(mut ExitWalk)) {
+  none := Option(ptr(mut ExitLoop)).None
+  tail := ir::expr_present(v) and not exit_placeholder(v)
+  result := deref(w).result
+  ends := exit_stmts(body, result and not tail, none, w)
+  if tail and not ends { _ := exit_expr(v, result, none, w) }
+}
+exit_stmts := fn(head : Option(ptr(mut Stmt)), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut cur : Option(ptr(mut Stmt)) = head
+  mut deferred := false
+  loop {
+    match cur {
+      Some(q) => {
+        if deref(w).found != 0 { break }
+        next : Option(ptr(mut Stmt)) = stmt_next(q)
+        mut ends := exit_stmt(q, used and not stmt_any(next), lp, w)
+        dm := stmt_defer_mark(q, deref(w).src)
+        match dm {
+          DmNone => {}
+          DmAction => { ends = false }
+          DmOpen => { deferred = true }
+          DmClose => { deferred = false }
+        }
+        if ends and not deferred { return true }
+        cur = next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+stmt_defer_mark := fn(q : ptr(mut Stmt), src : ptr(u8)) -> DeferMark {
+  st := deref(stmt_p(Stmt, q))
+  match st {
+    Stmt::ExprStmt(e, _nx) => { return defer_mark(e, src) }
+    Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop
+      | Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
+      | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => { return DeferMark.DmNone }
+  }
+}
+## The loop `depth` loops out from the innermost one.
+exit_target := fn(lp : Option(ptr(mut ExitLoop)), depth : usize) -> Option(ptr(mut ExitLoop)) {
+  mut f : Option(ptr(mut ExitLoop)) = lp
+  mut n := depth
+  while n > 0 {
+    match f { Some(fq) => { f = deref(fq).outer }; None => { return f } }
+    n -= 1
+  }
+  f
+}
+exit_break := fn(q : ptr(mut Stmt), v : ptr(Expr), depth : usize, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) {
+  if exit_expr(v, true, lp, w) { return }
+  target : Option(ptr(mut ExitLoop)) = exit_target(lp, depth)
+  match target {
+    Some(t) => {
+      deref(t).left = true
+      if deref(t).valued and not ir::expr_present(v) and deref(w).found == 0 {
+        mut at := deref(w).at
+        written : Option(usize) = ast::bare_break_at(q)
+        match written { Some(o) => { at = o }; None => {} }
+        deref(w).found = bare_break_err(at)
+      }
+    }
+    None => {}
+  }
+}
+exit_return := fn(v : ptr(Expr), lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) {
+  if not expr_is_no_tail(v) { _ := exit_expr(v, true, lp, w) }
+  else if deref(w).result and deref(w).found == 0 { deref(w).found = bare_return_err(sema_num_literal_start(v)) }
+}
+exit_stmt := fn(q : ptr(mut Stmt), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  st := deref(stmt_p(Stmt, q))
+  match st {
+    Stmt::Assign(_ns, _nl, v, _nx) => { return exit_expr(v, true, lp, w) }
+    Stmt::FieldAssign(_bs, _bl, _fs, _fl, v, _nx) => { return exit_expr(v, true, lp, w) }
+    Stmt::FieldPathAssign(p, v, _nx) => {
+      if exit_expr(p, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::DerefAssign(p, v, _nx) => {
+      if exit_expr(p, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::IndexAssign(b, i, v, _nx) => {
+      if exit_expr(b, true, lp, w) or exit_expr(i, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::IndexFieldAssign(b, i, _fs, _fl, v, _nx) => {
+      if exit_expr(b, true, lp, w) or exit_expr(i, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::Return(v, _nx) => { exit_return(v, lp, w); return true }
+    Stmt::Break(v, depth, _nx) => { exit_break(q, v, depth, lp, w); return true }
+    Stmt::Continue(_d, _nx) => { return true }
+    Stmt::ExprStmt(e, _nx) => { return exit_expr(e, used, lp, w) }
+    Stmt::If(c, th, el, _nx) => {
+      if exit_expr(c, true, lp, w) { return true }
+      te := exit_stmts(th, used, lp, w)
+      ee := exit_stmts(el, used, lp, w)
+      return te and ee
+    }
+    Stmt::Match(sc, ah, _nx) => {
+      if exit_expr(sc, true, lp, w) { return true }
+      return exit_arms(ah, used, lp, w)
+    }
+    Stmt::Loop(b, _nx) => { return exit_loop(b, used, lp, w) }
+    Stmt::While(c, b, _nx) => {
+      if exit_expr(c, true, lp, w) { return true }
+      exit_turns(b, lp, w)
+      return false
+    }
+    Stmt::For(_vs, _vl, lo, hi, b, _nx) => {
+      if exit_expr(lo, true, lp, w) or exit_expr(hi, true, lp, w) { return true }
+      exit_turns(b, lp, w)
+      return false
+    }
+    Stmt::Unchecked(b, _nx) => { return exit_stmts(b, used, lp, w) }
+    Stmt::AllocWith(al, b, _nx) => {
+      if exit_expr(al, true, lp, w) { return true }
+      return exit_stmts(b, used, lp, w)
+    }
+    Stmt::CompIf(c, th, el, _nx) => {
+      sel := sema_comptime_if_sel(c, deref(w).src)
+      if sel == 1 { return exit_stmts(th, used, lp, w) }
+      if sel == 0 { return exit_stmts(el, used, lp, w) }
+      te := exit_stmts(th, used, lp, w)
+      ee := exit_stmts(el, used, lp, w)
+      return te and ee
+    }
+    Stmt::CompMatch(_sc, ah, _nx) => { return exit_arms(ah, used, lp, w) }
+    ## the unrolled turns stand in the loop around them; there may be none, so control passes
+    Stmt::CompFor(_vs, _vl, _iv, b, _nx) => {
+      _ := exit_stmts(b, false, lp, w)
+      return false
+    }
+    Stmt::CompForRange(_vs, _vl, _lo, _hi, b, _nx) => {
+      _ := exit_stmts(b, false, lp, w)
+      return false
+    }
+  }
+}
+## Walk declaration `d`: a module value, or the body of a function or test. `calls` as in `ExitWalk`.
+sema_exit_walk := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), calls : bool) -> CheckErr {
+  mut w := ExitWalk(decls = decls, src = src, locals = locals, nloc = deref(locals).len, calls = calls, result = d.ret_tl != 0, at = d.name_start, found = 0)
+  if d.kind == lower_layout::DECL_KIND_VALUE { _ := exit_expr(d.value, true, Option(ptr(mut ExitLoop)).None, ptr(w)) }
+  else { exit_body(d.body_stmts, d.value, ptr(w)) }
+  w.found
+}
+## The first bare exit of declaration `d` that leaves a value unwritten, as its diagnostic; 0 for none.
+## The first walk takes no call as diverging, so an ordinary body resolves no callee; only a body it would
+## refuse is walked again with the calls that never return resolved.
+sema_bare_exit_err := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {
+  mut fw := 0
+  mut fs := 0
+  mut locals := lvec_new(a, 1, ptr(fw), ptr(fs), d.mod_start, d.mod_len)
+  strict := sema_exit_walk(d, decls, src, ptr(locals), false)
+  if strict == 0 { return 0 }
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        sema_collect_name(ptr(locals), src, pm.ns, pm.nl)
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  sema_collect_stmts(d.body_stmts, ptr(locals), src, a)
+  sema_collect_expr(d.value, ptr(locals), src, a)
+  sema_exit_walk(d, decls, src, ptr(locals), true)
+}
+## Every body of the program, those of nested package modules included, which `check_program_decl` trusts.
+sema_bare_exits := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {
+  cnt := rt::vec_len(deref(decls))
+  for i in 0..cnt {
+    d := deref(decl_get(decls, i))
+    body := d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_TEST or d.kind == lower_layout::DECL_KIND_VALUE
+    if body and not guard_is_false(d, src) {
+      e := sema_bare_exit_err(d, decls, src, a)
+      if e != 0 { return e }
+    }
+  }
+  0
+}
+
 ## The source offset a refusal of the value of statement `q` names: its own expression's, or the
 ## condition's / scrutinee's of an `if` / `match` that yields it; 0 when none has one.
 sema_stmt_value_span := fn(q : ptr(mut Stmt)) -> usize {
@@ -25080,6 +25437,11 @@ check_program_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Ar
   if vis1 != 0 {
     if not SEMA_WALK_ALL { return vis1 }
     if first == 0 { first = vis1 }
+  }
+  bx := sema_bare_exits(decls, src, a)
+  if bx != 0 {
+    if not SEMA_WALK_ALL { return bx }
+    if first == 0 { first = bx }
   }
   cnt := rt::vec_len(deref(decls))
   ## docs/ir.md §3.8 (#1028) — in the record walk (`set_walk_all`) a refusal does not end the walk: it

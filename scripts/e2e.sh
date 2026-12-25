@@ -10352,6 +10352,17 @@ fmt_test_has_all fmt_multiline_element 42 "  one := g(y, match e { A => 5; B => 
 fmt_test_has_all fmt_bitnot 42 "  y := ~(0 - n)" "  if ~a & 0xFF != 0x0F {" "  if a ^ ~a != ~u64(0) {" "  if a ^ 18446744073709551615 != ~a {" "  if ~~a != a {"
 run bare_exit_ends_line 42
 fmt_test_has_all bare_exit_ends_line 42 "  return" "    break" "    continue" "      break o"
+# So a value on the next line is not given, nor is one after `return;`: a bare exit where a value is needed is
+# refused at its keyword (Functions §3.4, Control Flow §7.2, §7.3). It built and answered another value.
+run bare_exit_valid 42
+run_wat bare_exit_valid 42
+check_build_located reject_bare_return_line 4 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_return_semi 3 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_return_fn_value_line 5 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_return_fn_value_semi 4 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_break_line 5 "a BARE \`break\` out of a \`loop\` whose value is used"
+check_build_located reject_bare_break_semi 6 "a BARE \`break\` out of a \`loop\` whose value is used"
+check_build_located reject_bare_break_label 7 "a BARE \`break\` out of a \`loop\` whose value is used"
 fmt_test_has_all fmt_written_forms 42 "    A | B => {" "    C | D => {" "    return" "  a := unchecked G + 0" "  b := unchecked { G }" "  c := unchecked (G + 0)"
 ## #1395: `lt` lost its `Array` arm and its `_` patterns. A module, so nothing runs it; the text is what
 ## `scripts/fmt_corpus.sh` compares for every module, and these are the arms that went missing.
@@ -10370,6 +10381,9 @@ fmt_test_has_all comptime_typeinfo_n 34 "cnt((u64, u64, u64, u64))"
 fmt_crossmod_test
 fmt_package_test
 fmt_moved_comment_test 300
+# 1900 counts five of the 112 programs whole. `fmt` keeps them as written even without a comment: the brand
+# (`$(T) := brand(u64)`), `(a + b) * -c`, `'a' + 1.5`, and `is Some(v)` as the condition of an `if` and of a
+# `while`. Their 155 comments show only that kept text is copied, not that a comment is put back.
 fmt_planted_comment_test 4000 1900
 fmt_no_final_newline_test
 fmt_deep_comment_test 40

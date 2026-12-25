@@ -815,7 +815,7 @@ clone_one_stmt := fn(a : ptr(mut rt::Arena), st : ptr(mut Stmt), ok : ptr(mut bo
     Stmt::For(fns, fnl, lo, hi, b, nx) => { mut clo := expr_null(); if unchecked bitcast(usize, lo) != 0 { clo = clone_expr(a, lo, ok) }; mut chi := expr_null(); if unchecked bitcast(usize, hi) != 0 { chi = clone_expr(a, hi, ok) }; cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.For(fns, fnl, clo, chi, cbs, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::Loop(b, nx) => { cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.Loop(cbs, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::Unchecked(b, nx) => { cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.Unchecked(cbs, Option.None)); r = Option.Some(nn) }
-    Stmt::Break(bv, bd, nx) => { mut cbv := expr_null(); if unchecked bitcast(usize, bv) != 0 { cbv = clone_expr(a, bv, ok) }; nn := snode(a, Stmt.Break(cbv, bd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
+    Stmt::Break(bv, bd, nx) => { mut cbv := expr_null(); if unchecked bitcast(usize, bv) != 0 { cbv = clone_expr(a, bv, ok) }; nn := snode(a, Stmt.Break(cbv, bd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n); at : Option(usize) = ast::bare_break_at(st); match at { Some(o) => { ast::bare_break_mark(nn, o) }; None => {} } }
     Stmt::Continue(cd, nx) => { nn := snode(a, Stmt.Continue(cd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::DerefAssign(p, v, nx) => { cp := clone_expr(a, p, ok); cv := clone_expr(a, v, ok); nn := snode(a, Stmt.DerefAssign(cp, cv, Option.None)); r = Option.Some(nn) }
     Stmt::IndexAssign(b, ix, v, nx) => { cb := clone_expr(a, b, ok); cix := clone_expr(a, ix, ok); cv := clone_expr(a, v, ok); nn := snode(a, Stmt.IndexAssign(cb, cix, cv, Option.None)); r = Option.Some(nn) }
@@ -4350,11 +4350,14 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## the target; otherwise it (and the rest) is the value expression. Depth 0 + no value = the classic
   ## bare `break` (byte-identical lowering).
   if tok_kw(pc, "break") {
+    break_at := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'break'
     ## Grammar §2.6: a `break` that ends its line is complete, and the next line is another statement.
     if tok_line_fresh(pc, pc.idx) {
       no_val := expr_null()
-      return snode(pc.arena, Stmt.Break(no_val, 0, Option.None))
+      bare_stmt := snode(pc.arena, Stmt.Break(no_val, 0, Option.None))
+      ast::bare_break_mark(bare_stmt, break_at)
+      return bare_stmt
     }
     mut bdepth : usize = 0
     mut break_label_s : usize = 0
@@ -4364,11 +4367,13 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       if d >= 0 { bdepth = usize(d); break_label_s = cur(pc).start; break_label_l = cur(pc).len; pc.idx = pc.idx + 1 }   ## consume the label name
     }
     mut bval := expr_null()
+    mut valued := false
     if not tok_line_fresh(pc, pc.idx) {
-      if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc) }   ## kind-literal-ok: lexer token kinds have no named form
+      if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc); valued = true }   ## kind-literal-ok: lexer token kinds have no named form
     }
     bstmt := snode(pc.arena, Stmt.Break(bval, bdepth, Option.None))
     stmt_label_mark(bstmt, break_label_s, break_label_l)
+    if not valued { ast::bare_break_mark(bstmt, break_at) }
     return bstmt
   }
   ## `continue [name]` — skip to the next iteration of the target loop (§7.1). `continue name` targets a
@@ -4389,6 +4394,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   }
   ## `return <cmp>` — an early return statement.
   if tok_kw(pc, "return") {
+    return_at := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'return'
     ## A BARE `return` (no value) — `if cond { return }` in a unit fn — is followed directly by
     ## the block close `}` (kind 13), a `;` separator (kind 30), or EOF. Without this guard the
@@ -4407,7 +4413,8 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       ## constructor argument inside `Stmt.Return(…)` inside `snode(…)` mis-lowers (the nested
       ## multi-word `Expr.Num(…)` arg yields a stray handle, not the node pointer). Mirrors the
       ## proven `dummy := newnode(…)` pattern in the match-arm handler.
-      z := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
+      ## The first span word holds the keyword's offset; the length 0 marks it as no written literal.
+      z := newnode(pc.arena, Expr.Num(0 - 1, return_at, 0))
       return snode(pc.arena, Stmt.Return(z, Option.None))
     }
     rv := p_or(pc)

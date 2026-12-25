@@ -516,11 +516,14 @@ pub hide_comments := fn(src : ptr(u8), n : usize) -> ptr(u8) {
   sb.data
 }
 
-## Overwrite the comment `[from, to)` of the source with spaces.
+## Overwrite the comment `[from, to)` of the source with spaces. The IR builder has no store of one byte
+## through a pointer, so each byte goes in with a word, as `rt::sb_byte` writes one: the space is the word's
+## low byte and the seven above it are put back. The source is a `StrBuf`, which keeps 8 bytes past its text.
 blank := fn(src : ptr(u8), from : usize, to : usize) {
   for i in from..to {
-    p : ptr(mut u8) = unchecked bitcast(ptr(mut u8), src + i)   ## unchecked-ok: a byte of the source buffer
-    deref(p) = 32
+    p : ptr(mut usize) = unchecked bitcast(ptr(mut usize), src + i)   ## unchecked-ok: a word of the source buffer
+    w := deref(p)
+    deref(p) = w - w % 256 + 32
   }
 }
 
