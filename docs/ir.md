@@ -473,10 +473,14 @@ its own (`ib_view_str_elem`), behind the bound check of any view index. An array
 store into such a view. A struct with a direct `[u8|i8|bits8; N]` field is laid out in the byte tier
 (`lower_layout::layout_kind`), and a `@packed` one byte by byte; the builder now lays out both as locals,
 with an array of 1-byte elements (`[bool; N]` too) at stride 1 (Types §6.4) and a
-struct child only when it is word-granular, so that its word and byte layouts coincide. A levered struct
-still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`, `ib_bx_addr_of`),
-except two whole copies of a BYTE-tier one: `deref(p)` read whole (#1998) and an immutable parameter, received
-as the address of the caller's §6.1 image and copied into a local (`ib_byte_param`, #2000).
+struct child only when it is word-granular, so that its word and byte layouts coincide. A `@packed`
+struct still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`,
+`ib_bx_addr_of`). A BYTE-tier one crosses wherever its §6.1 image does, on x86_64 alone (`ir::fn_byte_param`):
+`deref(p)` read whole (#1998); an immutable parameter, received as the address of the caller's image and
+copied into a local (`ib_byte_param`, #2000), and the argument of one; an `out` / `in out` parameter and
+`ptr(x)`, whose address is the caller's own place (`ib_byte_ref_ok`, #2456); and a module global. Each field
+is read and stored at its own offset and width, never as a whole word: its neighbours share the word.
+As a result it is still refused.
 
 A store through a pointer expression takes its pointee from the declaration that spells it, else from the
 type sema recorded for the expression (`sema::sema_ptr_pointee`, #2391): `deref(f(x)) = v`, and a store

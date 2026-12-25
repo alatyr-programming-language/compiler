@@ -3040,7 +3040,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         pso : Option(IbSt) = ib_agg_named(bp, a, pm.ts, pm.tl)
         match pso {
           Some(pst) => {
-            if ib_st_is_enum(bp, pst) or ib_struct_param_ok(bp, a, pst, IbNk.NkUnsigned) {
+            if ib_st_is_enum(bp, pst) or ib_byte_ref_ok(bp, a, pst) or ib_struct_param_ok(bp, a, pst, IbNk.NkUnsigned) {
               plo : Option(IbPlace) = ib_by_place_arg(bp, a, ae)
               match plo {
                 Some(pl) => { if pl.di == pst.di { return Option(VRegId).Some(ib_place_ptr(bp, a, pl)) } }
@@ -4214,7 +4214,7 @@ ib_deref_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr),
     Some(ps) => {
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
-        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) { return sto } }
+        Some(st) => { if ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st) or ib_struct_ptr_ok(bp, a, st) { return sto } }
         None => {}
       }
     }
@@ -4226,14 +4226,24 @@ ib_deref_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr),
 ## BYTE-tier struct (`lower_layout::layout_kind`) may: the read is a copy of its `size` bytes into a fresh
 ## object, and every offset the builder then reads the object at is `lower_layout::field_byte_place`, the
 ## §6.1 offset (Types §6.1) every legacy reader of such a pointee uses (`deref(p).f`), so the copy is the
-## legacy whole read (`movq` word by word into a §6.1 local) cut to the object. The object stays local:
-## a byte-tier struct still crosses no call (`ib_struct_word_why`), and a field through the pointer is
-## still refused (`ib_struct_ptr_why`), since x86_64's `p.f = v` writes the word offset (#1790). A
+## legacy whole read (`movq` word by word into a §6.1 local) cut to the object. A field through the
+## pointer is read and written at the same offsets (`ib_struct_ptr_why`). A
 ## `@packed` pointee stays refused (`EDerefLevered`): no legacy whole read of one was measured.
 ib_deref_byte_whole := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
   bv : IbB = deref(bp)
   lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
   lower_layout::layout_kind_is_byte(lk)
+}
+## Epic #1992: may BYTE-tier struct `st` cross a call BY PLACE — an `out` / `in out` parameter, or the
+## address `ptr(x)` of a local or of such a parameter? The callee reads and writes the caller's own place
+## (Functions §2.1, §2.3), whose bytes are the §6.1 image: measured on x86_64's legacy emitter, whose
+## caller passes the address of its local laid out at the `field_byte_place` offsets and whose callee
+## reads and writes the fields there, at their widths. The twins are not measured, so asking marks the
+## function `fn_byte_param` and their selectors keep it legacy, as for a by-value one (#2000).
+ib_byte_ref_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  if ib_st_is_enum(bp, st) or not ib_deref_byte_whole(bp, a, st) { return false }
+  fn_set_byte_param(ib_b_f(bp))
+  true
 }
 ## #1723: why `deref(pe)` read whole is not built — the construct a refusal names — or `EDeref` when it
 ## can be: neither spelled nor recorded (`EDerefPointee`), names no aggregate the builder lays out
@@ -6591,7 +6601,7 @@ ib_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner
 ## agreement is PROVED for the WORD tier with 8-byte scalar fields — every model places field `i`
 ## at byte `8 * i` and moves the whole word (`test/ir_ptr_agree.al` writes in each and reads in the
 ## other) — and, since IR-37, for the WORD tier with narrow scalar fields, one word each
-## (`ib_struct_ptr_why`); a BYTE-tier, `@packed` or nested struct is `NotYet` there. A struct local's
+## (`ib_struct_ptr_why`), and for the BYTE tier at the §6.1 offsets; a `@packed` struct is `NotYet` there. A struct local's
 ## own fields (slice 3a) never cross, so any tier 3a builds is fine there.
 ## Likewise an address-taken scalar local must be an 8-byte kernel type. A scalar READ through `deref(p)`
 ## may be narrower (#1995, `ib_bx_deref`), and so may a STORE that leaves right the word a legacy reader
@@ -6715,7 +6725,8 @@ IbGRead := enum { GrPlace, GrLit, GrWhole, GrAddr }
 ## (`global_word_struct_cells`), and legacy-emitted functions read and write them at those words. So only
 ## a struct whose layout IS that word image qualifies: the test a struct reached through a pointer passes
 ## (`ib_struct_ptr_ok`), with scalar fields only (a nested struct's image is not proved for the data
-## emitters), one cell per field.
+## emitters), one cell per field, each field in a word of its own (`ib_struct_word_slots`: a BYTE-tier
+## struct whose fields share a word is not the image the data emitters lay down).
 ##
 ## #1837, an IMMUTABLE struct global whose initializer is a struct literal of foldable words: x86_64 lays
 ## down no storage for it (`global_needs_storage`; the legacy emitter inlines its literal), so it is no
@@ -6751,7 +6762,7 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
       sto : Option(IbSt) = ib_struct_named(bp, a, ts, tn)
       match sto {
         Some(st) => {
-          if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
+          if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_word_slots(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
           if lower_layout::global_word_struct_cells(d) != i64(ib_struct_nfields(bp, st)) { return Option(IbSt).None }
           return sto
         }
@@ -6979,17 +6990,23 @@ ib_struct_word_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> 
 ## `6d3b6386` (`deref(p).f` and `p.f`, read and write, every integer width and `bool`): x86_64 and
 ## aarch64 move the field's whole word at byte `8 * i`, which is why a store through a pointer writes
 ## the canonical word (`ib_store_slot`); riscv64 and wasm trap at every such access, so nothing they
-## write can disagree. Refused, by name: a levered struct — BYTE tier or `@packed`, where x86_64's
-## `p.f = v` writes at the word offset while its reads take the §6.1 offset (#1790), and every twin
-## traps. IR-39 (#1786): a struct with an array or aggregate field is reached through a pointer when its
+## write can disagree. A BYTE-tier struct may too (epic #1992): its pointee is its §6.1 image, which
+## x86_64's legacy readers, both spellings, and its `deref(p).f = v` take at `field_byte_place`'s offset
+## and the field's width; the IR writes `p.f = v` there as well, where the spec puts the field, so a
+## store it builds does not have #1790 (the legacy one writes the word offset). The twins trap at such an
+## access, so the function is marked `fn_byte_param` and they keep it legacy. Refused, by name: a
+## `@packed` struct, of which no legacy access through a pointer was measured. IR-39 (#1786): a struct with an array or aggregate field is reached through a pointer when its
 ## image is proved (`ib_struct_image_why`), and refused under the cause that image names otherwise.
 ib_struct_ptr_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> Option(Construct) {
   wo : Option(Construct) = ib_struct_word_why(bp, a, st)
   match wo { None => { return wo }; Some(wc) => {} }
   bv : IbB = deref(bp)
   lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
-  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) {
-    return Option(Construct).Some(Construct.EDerefLevered)
+  if lower_layout::layout_kind_is_packed(lk) { return Option(Construct).Some(Construct.EDerefLevered) }
+  ## Epic #1992: a BYTE-tier struct, field by field at its Types §6.1 offset and width (above).
+  if lower_layout::layout_kind_is_byte(lk) {
+    fn_set_byte_param(ib_b_f(bp))
+    return Option(Construct).None
   }
   ## IR-39 (#1786): a struct with an array or aggregate field, when its WORD-tier image is proved
   ## (`ib_struct_image_why`); its own scalar fields may be narrower than their words, as above.
@@ -7315,7 +7332,10 @@ ib_bs_store_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
               match vo {
                 Some(v) => {
                   pb := ib_place_base(pl)
-                  if opndk_is_frame(pl.bk) { ib_store_at(bp, a, pb, ib_fld_plus(fld, pl.off), v) } else { ib_store_slot(bp, a, pb, ib_fld_plus(fld, pl.off), v) }
+                  ## A BYTE-tier field shares its word with its neighbours unless the layout gives every field
+                  ## one of its own, so there it is written at its own width (Types §6.1).
+                  own := opndk_is_frame(pl.bk) or (ib_deref_byte_whole(bp, a, st) and not ib_struct_word_slots(bp, a, st))
+                  if own { ib_store_at(bp, a, pb, ib_fld_plus(fld, pl.off), v) } else { ib_store_slot(bp, a, pb, ib_fld_plus(fld, pl.off), v) }
                 }
                 None => {}
               }
@@ -7471,13 +7491,12 @@ ib_ptr_name_at := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(IbPtrAt)
   Option(IbPtrAt).None
 }
 ## #1863: `p.f`, `deref(p).f` and `deref(g(…)).f` — a scalar field of a struct behind a pointer, where
-## `ib_place_of` took no place. Three causes are lifted:
+## `ib_place_of` took no place. Two causes are lifted:
 ##   (a) the struct is not laid out whole through a pointer (`ib_struct_named` or `ib_struct_ptr_why`
 ##       refuses it: an array of non-word elements, an unproven aggregate child), but the field is in
 ##       its WORD PREFIX (`ib_prefix_field`);
 ##   (c) the pointer is the result of a direct call whose declared result is `ptr(S)`: the call is
 ##       built once, then the field is read under the same rules as through a pointer name.
-##   (d) the struct is BYTE-tier: the field at its §6.1 offset (`ib_byte_ptr_field`).
 ## The prefix rule is proved against x86_64's legacy layout (`lower_layout::field_byte_place`), as
 ## IR-39's image is, so the function is marked `fn_agg_field` and the twins keep it legacy.
 ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
@@ -7520,10 +7539,6 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
   mut whole : bool = false
   match fo { Some(f0) => { whole = true }; None => {} }
   if not whole {
-    fo = ib_byte_ptr_field(bp, a, sto, fs, fl)
-    match fo { Some(f2) => { whole = true; fn_set_byte_param(ib_b_f(bp)) }; None => {} }
-  }
-  if not whole {
     fo = ib_prefix_field(bp, a, pa.s, pa.n, fs, fl)
     match fo { Some(f1) => { fn_set_agg_field(ib_b_f(bp)) }; None => {} }
   }
@@ -7542,18 +7557,6 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
     None => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
-}
-## #2237: scalar field `[fs, fs+fl)` of a BYTE-tier struct behind a pointer: its Types §6.1 offset and
-## its own width (`lower_layout::field_byte_place`), the offset and width x86_64's legacy `p.f` and
-## `deref(p).f` read (measured in #1790). Only the READ is built: x86_64's legacy `p.f = v` writes at the
-## word offset (#1790), so a store stays refused (`ib_struct_ptr_why`). The twins trap at such a read and
-## do not always hold that image, so the function is marked `fn_byte_param` and they keep it legacy.
-ib_byte_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, sto : Option(IbSt), fs : usize, fl : usize) -> Option(IbFld) {
-  match sto {
-    Some(st) => { if ib_deref_byte_whole(bp, a, st) { return ib_field(bp, a, st, fs, fl) } }
-    None => {}
-  }
-  Option(IbFld).None
 }
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
@@ -10449,7 +10452,7 @@ ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
             Some(st) => {
               ## A BYTE-tier struct is its §6.1 image (Types §6.1): all `st.size` bytes of it move, as the
               ## whole read `deref(p)` takes them (`ib_deref_agg_type`).
-              if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) {
+              if ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st) or ib_struct_ptr_ok(bp, a, st) {
                 pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
                 match pvo {
                   Some(pv) => {
@@ -10490,7 +10493,7 @@ ib_deref_assign_ptr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
   }
   Option(VRegId).None
 }
-## `ptr(x)`: the address of a local in memory — a WORD-tier struct local's object, an address-taken
+## `ptr(x)`: the address of a local in memory — a WORD- or BYTE-tier struct local's object, an address-taken
 ## scalar local's (`ib_scan_taken` made it one), or a whole array local's (#1995). Sema's record of the
 ## expression must be a pointer.
 ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr)) -> Option(VRegId) {
@@ -10502,7 +10505,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         BdAgg(fr, sd, ts, tn) => {
           sto : Option(IbSt) = ib_struct_bound(bp, a, sd, ts, tn)
           match sto {
-            Some(st) => { if ib_struct_word(bp, a, st) { return ib_addr_frame(bp, a, e, fr) } }
+            Some(st) => { if ib_byte_ref_ok(bp, a, st) or ib_struct_word(bp, a, st) { return ib_addr_frame(bp, a, e, fr) } }
             None => {}
           }
         }
@@ -10536,7 +10539,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
           rso : Option(IbSt) = ib_struct_bound(bp, a, rsd, rts, rtn)
           match rso {
             Some(rst) => {
-              if ib_struct_word(bp, a, rst) {
+              if ib_byte_ref_ok(bp, a, rst) or ib_struct_word(bp, a, rst) {
                 rk := ib_ty(bp, e)?
                 if not kty_is_ptr(rk.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
                 return Option(VRegId).Some(rv)
@@ -13924,9 +13927,8 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
     Some(st) => {
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
       taken := ib_is_taken(bp, pm.ns, pm.nl)
-      ## `ptr(p)` of an enum or BYTE-tier parameter is not built, nor of an enum or BYTE-tier local
-      ## (`ib_bx_addr_of`).
-      if taken and (ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st)) { return Option(Construct).Some(Construct.CSigParamTaken) }
+      ## `ptr(p)` of an enum parameter is not built, nor of an enum local (`ib_bx_addr_of`).
+      if taken and ib_st_is_enum(bp, st) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
         if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
           ib_byte_param(bp, a, pm, st)
@@ -13934,8 +13936,10 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
         }
         mut nk : IbNk = IbNk.NkAny
         if ast::param_by_place(pm) { nk = IbNk.NkUnsigned }
-        wo : Option(Construct) = ib_struct_param_why(bp, a, st, nk)
-        match wo { Some(wc) => { return wo }; None => {} }
+        if not (ast::param_by_place(pm) and ib_byte_ref_ok(bp, a, st)) {
+          wo : Option(Construct) = ib_struct_param_why(bp, a, st, nk)
+          match wo { Some(wc) => { return wo }; None => {} }
+        }
       }
       rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
       ## #2239: an `in` parameter whose address is taken is a value of the callee's own (Functions §4.1),
@@ -13962,7 +13966,8 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
 ## always pass it, so their selectors decline the function (`ir::fn_byte_param`). The image is copied
 ## into a local object of `st.size` (`layout_type_size_bytes`) bytes and bound as a local value, which
 ## the builder already reads at the §6.1 offsets (#1758), so the callee owns its value (Functions: by
-## value). An `out` / `in out` one, and a `@packed` one, keep their refusal (`ib_struct_word_why`).
+## value). An `out` / `in out` one is bound by reference (`ib_byte_ref_ok`); a `@packed` one keeps its
+## refusal (`ib_struct_word_why`).
 ib_byte_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, st : IbSt) {
   rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
   fr := ib_new_obj(bp, a, st)

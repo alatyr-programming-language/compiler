@@ -15931,7 +15931,7 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## #1998: `deref(p)` read whole of a BYTE-tier struct pointee (Types §6.1) — a copy of its §6.1 image; x86_64
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
-check_ir_took ir37_ptr_byte_tier whole wk
+check_ir_took ir37_ptr_byte_tier put chk whole wk main
 ## #1862: a pointer-to-pointer `bitcast` is the operand's word. The value rides the fixture's `## expect:`
 ## on all four backends; this row asserts the functions are the IR's on x86_64.
 check_ir_took ir_bitcast_ptr_ptr as_byte as_word as_rec same main
@@ -15981,9 +15981,10 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
-## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1).
 run ir_byte_ptr_field 42
-check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei main
+ir_cross ir_byte_ptr_field 42 main
 ## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
 run ir_deref_expr_place 42
 check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
@@ -16052,7 +16053,17 @@ check_ir_took ir_struct_str_result bounds row scan last_of wide low span named f
 ir_cross ir_struct_str_result 42 bounds row scan
 ir_cross ir_struct_str_result 42 wide low span named
 run_x86 ir_byte_tier_param 42
-check_ir_took ir_byte_tier_param get gk
+check_ir_took ir_byte_tier_param get gk fwd main
+ir_cross ir_byte_tier_param 42 main
+ir_cross ir_byte_tier_param 42 fwd
+ir_cross ir_byte_tier_param 42 get gk
+## #2456: a BYTE-tier struct reached by its place (Types §6.1, Functions §2.1). `put` and `adopt` are not
+## crossed: the legacy emitter stores `p.f = v` at the word offset (#1790).
+run_x86 ir_byte_tier_place 42
+check_ir_took ir_byte_tier_place gset gget put adopt mod fwd taken main
+ir_cross ir_byte_tier_place 42 mod gset taken
+ir_cross ir_byte_tier_place 42 fwd gget
+ir_cross ir_byte_tier_place 42 main
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
 ## `xs[k].f = side()` traps on `k` before `side()` runs. `G[i] = v` is `check_ir_store_global`.
 run op13_store_order 15
