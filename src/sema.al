@@ -14172,12 +14172,77 @@ sema_payload_test_wide_err := fn(sc : ptr(Expr), am : Arm, decls : ptr(rt::Vec),
   scs : ir::TySpell = sema_sty_spell_get(sc)
   mut k : usize = 0
   while k < nb {
-    sp : ir::TySpell = sema_spell_payload(scs, am.vs, am.vl, nb, k, decls, src, a)
+    sp : ir::TySpell = sema_spell_norm(sema_spell_payload(scs, am.vs, am.vl, nb, k, decls, src, a), decls, src)
     t : ir::VTy = sema_vty_spell(sp, decls, src)
     if not sema_vty_one_word(t) or t.bytes > 8 { return payload_test_wide_err(am.vs) }
+    ## the value type above is read by name, and a brand or an alias of an unrelated module answers it
+    if sema_spell_text(sp) and not sema_scalar_in_scope(sp.s, sp.n, decls, src, 0) { return payload_test_wide_err(am.vs) }
     k += 1
   }
   0
+}
+## Is the type spelled `[s, s+n)` a scalar in the scope that spells it (Declarations §5, Modules §3)? The nearest
+## declaration or import of the name decides: a struct or an enum is no scalar, and an alias, a brand or a
+## required type is what its own right-hand side is. A name nothing in scope declares is no known scalar.
+sema_scalar_in_scope := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : ptr(u8), hops : usize) -> bool {
+  if n == 0 or str_at((src + s), 1) == "[" or str_at((src + s), 1) == "(" { return false }
+  bn := base_type_name(src, s, n)
+  if bn.n == 0 { return false }
+  if ir::vty_known(sema_vty_scalar(src, bn.s, bn.n)) { return true }
+  g := sema_gref_split(src, bn.s, bn.n)
+  if g.qual {
+    hm : Option(VSpan) = sema_qual_type_head(decls, src, bn.s, bn.n)
+    match hm { Some(m) => { return sema_scalar_named(g.ns, g.nl, m, true, decls, src, hops) }; None => { return false } }
+  }
+  wm := sema_span_module(decls, src, bn.s)
+  if not wm.found { return false }
+  sema_scalar_named(bn.s, bn.n, VSpan(s = wm.s, n = wm.n), false, decls, src, hops)
+}
+## `sema_scalar_in_scope` for the name `[s, s+n)` looked up from the module `m`, in that module alone when `only`.
+sema_scalar_named := fn(s : usize, n : usize, m : VSpan, only : bool, decls : ptr(rt::Vec), src : ptr(u8), hops : usize) -> bool {
+  ## an alias of an alias is refused where it is declared; the bound only ends a cycle
+  if hops > 8 { return false }
+  cnt := rt::vec_len(deref(decls))
+  ## the declarations of this name and the nameless projections, merged in declaration order
+  mut nn := sni_first(decls, src, s, n)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
+  mut best : i64 = 0 - 1
+  mut at_best : usize = 0
+  mut bi : usize = 0
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    mut binds := d.name_len != 0 and streq(src, d.name_start, d.name_len, s, n) and not guard_is_false(d, src)
+    if d.name_len == 0 and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl != 0 {
+      binds = sema_projection_head_for(src, d.ret_ts, d.ret_tl, s, n).qual
+    }
+    if binds {
+      mut rk : i64 = lower_layout::type_mod_rank_from(src, d.mod_start, d.mod_len, m.s, m.n)
+      if only { rk = if sema_mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.n) { 0 } else { 0 - 1 } }
+      if rk > best {
+        best = rk
+        at_best = 0
+        bi = i
+      }
+      if rk >= 0 and rk == best { at_best += 1 }
+    }
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
+  }
+  if at_best != 1 { return false }
+  d := deref(decl_get(decls, bi))
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE { return false }
+  if d.name_len == 0 {
+    pg := sema_projection_head_for(src, d.ret_ts, d.ret_tl, s, n)
+    ## the projection's right-hand side is the module path: a lone head, or `a::b` split at its last `::`
+    ps := pg.ms
+    pl := if pg.nl == 0 { pg.ml } else { pg.ns + pg.nl - pg.ms }
+    hm : Option(VSpan) = sema_head_module(decls, src, ps, pl)
+    match hm { Some(h) => { return sema_scalar_named(s, n, h, true, decls, src, hops + 1) }; None => { return false } }
+  }
+  if d.ret_tl != 0 { return sema_scalar_in_scope(d.ret_ts, d.ret_tl, decls, src, hops + 1) }
+  sema_scalar_in_scope(d.alias_ts, d.alias_tl, decls, src, hops + 1)
 }
 ## Is `e`, or a branch of the `if` it is, recorded as a scalar? All of them have one type (Control Flow §4.1).
 sema_scalar_leaf := fn(e : ptr(Expr)) -> bool {
