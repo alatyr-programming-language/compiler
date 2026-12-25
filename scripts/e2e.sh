@@ -7710,9 +7710,10 @@ AL
 ## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
 ## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
 ## block binds with another type selected that type's member. Each program is a package of two modules, due 42,
-## built and run. The last three may not answer a value: a default that reads a name of its own module (the
+## built and run. The last eight may not answer a wrong value: a default that reads a name of its own module (the
 ## caller's `W` would take its place) is refused, a call two members fit is not linked, and neither is one whose
-## argument names a module-level value and a local of another block, which outlives its block there (#432).
+## argument reads a module-level value that shares its name with a local of another block, which outlives its
+## block there (#432): bare, in an expression, or through a local.
 check_qualified_defaults_run() {
   local d="$T/qualified_defaults" n got bad=0 count=0
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL qualified defaults: scratch"; fail=1; return; }
@@ -7754,7 +7755,7 @@ main := fn() -> u64 { f(false) }'
   u64(x)
 }
 main := fn() -> u64 { f(3, true) }'
-  _qd_program shadow_global "$wide"$'\n'"$narrow" 'x : u64 = 41
+  local global='x : u64 = 41
 f := fn(c : bool) -> u64 {
   if c {
     x : u8 = 3
@@ -7763,6 +7764,14 @@ f := fn(c : bool) -> u64 {
   m::pick(x)
 }
 main := fn() -> u64 { f(false) }'
+  local global_expr="${global/m::pick(x)/m::pick(x + 0)}"
+  _qd_program shadow_global "$wide"$'\n'"$narrow" "$global"
+  _qd_program shadow_global_expr "$wide"$'\n'"$narrow" "$global_expr"
+  _qd_program shadow_global_expr_last "$narrow"$'\n'"$wide" "$global_expr"
+  _qd_program shadow_global_local "$wide"$'\n'"$narrow" "${global/m::pick(x)/y := x + 0
+  m::pick(y)}"
+  _qd_program shadow_global_bare "$wide" "$wide"$'\n'"$narrow"$'\n'"${global_expr/m::pick/pick}"
+  _qd_program shadow_global_bare_last "$wide" "$narrow"$'\n'"$wide"$'\n'"${global_expr/m::pick/pick}"
   local addr='main := fn() -> u64 { x := m::S(v = 41) ; p := ptr(x) ; m::pick(p) }'
   _qd_program pointer_first "$s"$'\n'"$byptr"$'\n'"$byval" "$addr"
   _qd_program pointer_last "$s"$'\n'"$byval"$'\n'"$byptr" "$addr"
@@ -7787,12 +7796,13 @@ main := fn() -> u64 { f(false) }'
   fi
   _qd_program two_fit "${dflt/on : bool/on : u64}"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; m::show(a) }'
   if "$CC" -o "$d/two_fit.out" "$d/two_fit/package.al" >/dev/null 2>&1; then echo "FAIL qualified defaults: two_fit builds, and two members fit its call"; bad=1; fi
-  if "$CC" -o "$d/shadow_global.out" "$d/shadow_global/package.al" >/dev/null 2>&1; then
-    _e2e_exec "$d/shadow_global.out" >/dev/null 2>&1; got=$?
-    if _e2e_runtime_failure "qualified defaults shadow_global" "$got"; then return; fi
-    [ "$got" = 42 ] || { echo "FAIL qualified defaults: shadow_global builds and answers $got, not 42"; bad=1; }
-  fi
-  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 3 answer no wrong value"; else fail=1; fi
+  for n in shadow_global shadow_global_expr shadow_global_expr_last shadow_global_local shadow_global_bare shadow_global_bare_last; do
+    "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>&1 || continue
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n builds and answers $got, not 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 8 answer no wrong value"; else fail=1; fi
 }
 
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The

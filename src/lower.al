@@ -20503,7 +20503,8 @@ overload_type_known := fn(src : ptr(u8), t : CSpan) -> bool {
 ## Does sema's record of the argument `e` (docs/ir.md §3.8: `ir::sty_spell_get_cur`, `ir::sty_get_cur`) say
 ## that `e` has the type `pb` names? The spelling answers when it names a type, else the value class.
 ## `CaUnknown` for a number or string literal, for a record without a type, and where the class cannot tell two
-## types apart (a brand and its representation, two aggregates). With `tpar` the type is a type parameter of
+## types apart (a brand and its representation, two aggregates), or where the function's records may be of a
+## local that has ended (`driver::d_ovl_shared_name`). With `tpar` the type is a type parameter of
 ## the calling function, which may share its name with a declaration, so the record says nothing.
 overload_rec_accepts := fn(src : ptr(u8), e : ptr(Expr), pb : CSpan, tpar : bool) -> ConvAccept {
   match deref(e) {
@@ -20512,7 +20513,7 @@ overload_rec_accepts := fn(src : ptr(u8), e : ptr(Expr), pb : CSpan, tpar : bool
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice
       | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
-  if tpar or not overload_type_known(src, pb) { return ConvAccept.CaUnknown }
+  if tpar or driver::d_ovl_shared_name() or not overload_type_known(src, pb) { return ConvAccept.CaUnknown }
   u := mono_targ_unalias(src, pb.s, pb.n)
   ub := base_type_name(src, u.s, u.n)
   pt := str_at((src + ub.s), ub.n)
@@ -31927,6 +31928,7 @@ pub emit_fn := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx
   ## #1633: a whole `p = v` into an `out` / `in out` struct or enum parameter is refused, never dropped
   ## (before slot collection, whose width check used to refuse it only by accident).
   lower_layout::refuse_inout_agg_whole_assign(d, p.src, p.decls)
+  driver::d_ovl_enter(d, p.src)
   start := sb.len
   nl_start := nl
   first : AggPoolFit = emit_fn_pool(d, di, sb, p, nl, 0)
@@ -33530,22 +33532,16 @@ OvlPass := enum { OpStrict, OpLoose, OpAll }
 ## Is the member a call with the arguments `ah` selects left open by what the walk knows? Yes when a member
 ## that fits still has parameters the call omits: `fill_call` completes the call whose member is certain, so
 ## this one is not. Yes also when an argument is a name bound more than once and sema recorded no type for it,
-## or a name of a local and of a module-level value: the local's type and value outlive its block there (#432),
-## so the call site may read another binding's (#2364).
+## and in a function where the call site may read another binding's type (`driver::d_ovl_shared_name`, #2364).
 overload_call_open := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, ah : Option(ptr(mut Arg))) -> bool {
-  mut nargs : usize = 0
+  if driver::d_ovl_shared_name() { return true }
   mut g : Option(ptr(mut Arg)) = ah
   loop {
     match g {
       Some(gq) => {
         an := deref(arg_p(gq))
-        nargs += 1
         vs := driver::d_var_span(an.e)
-        if vs.n != 0 {
-          nb := driver::d_ovl_bind_count(vs.s, vs.n, src)
-          if nb > 1 and not ir::vty_known(ir::sty_get_cur(an.e)) { return true }
-          if nb != 0 and not driver::d_ovl_is_param(vs.s, vs.n, src) and walk_module_value(decls, src, vs) { return true }
-        }
+        if vs.n != 0 and not ir::vty_known(ir::sty_get_cur(an.e)) and driver::d_ovl_bind_count(vs.s, vs.n, src) > 1 { return true }
         g = an.next
       }
       None => { break }
@@ -33631,6 +33627,10 @@ walk_arg_type := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan
   if vs.n != 0 and walk_module_value(decls, src, vs) { return CSpan(s = 0, n = 0) }
   t := driver::d_ovl_walk_type(e, src)
   CSpan(s = t.s, n = t.n)
+}
+## `walk_module_value`, over the program being lowered.
+pub module_value_named := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  match MONO_DECLS { Some(dp) => { walk_module_value(dp, src, CSpan(s = s, n = n)) }; None => { false } }
 }
 ## Does a module-level value have the name at `vs`?
 walk_module_value := fn(decls : ptr(rt::Vec), src : ptr(u8), vs : CSpan) -> bool {
@@ -34540,8 +34540,8 @@ pub fill_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Ar
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_get(decls, i))
-    driver::d_ovl_enter(d.params_head, d.body_stmts)
     if d.kind == 1 or d.kind == 5 {
+      driver::d_ovl_enter(d, src)
       FILL_FN_BODY = d.body_stmts
       FILL_FN_TAIL = Option(ptr(Expr)).Some(d.value)
       FILL_FN_PARAMS = d.params_head
@@ -34551,10 +34551,11 @@ pub fill_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Ar
       FILL_FN_TAIL = Option.None
       FILL_FN_PARAMS = Option.None
     } else if d.kind == 0 {
+      driver::d_ovl_leave()
       if unchecked bitcast(usize, d.value) != 0 { fill_expr(d.value, decls, src, d.mod_start, d.mod_len, mar) }
     }
   }
-  driver::d_ovl_enter(Option.None, Option.None)
+  driver::d_ovl_leave()
 }
 
 ## PERF (generated-code quality): a peephole over the final GAS collapsing the stack-machine's pervasive
@@ -35261,7 +35262,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           ## u64` emitted `call geo__ok1` while DCE had marked the decoy's `aother__bad1` → an
           ## undefined reference at link. This is the type-side twin of `mark_name`'s §3 rank.
           lower_layout::set_type_ref_module(d.mod_start, d.mod_len, ROOT_MOD_S, ROOT_MOD_L)
-          driver::d_ovl_enter(d.params_head, d.body_stmts)
+          driver::d_ovl_enter(d, src)
           mark_calls_stmts(d.body_stmts, rb, decls, src, a)
           if d.ret_tl == 0 { mark_variadic_print_deps(d.value, rb, decls, src, a) }
           mark_calls_expr(d.value, rb, decls, src, a)
