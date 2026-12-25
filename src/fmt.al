@@ -2947,10 +2947,15 @@ fmt_emit_stmt_inline := fn(h : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, sr
   drop := indent * 2
   end := sb.len - 1
   mut i := at + drop
+  ## A word at a time, as `rt::sb_byte` stores: the buffer keeps 8 bytes of slack past `sb.len`, and a word is read
+  ## before the store that ends below it.
   while i < end {
-    dst : ptr(mut u8) = sb.data + (i - drop)
-    deref(dst) = bytes(str_at((sb.data + i), 1))[0]
-    i += 1
+    ## unchecked-ok: both addresses stay inside the buffer's own block.
+    from : ptr(mut usize) = unchecked bitcast(ptr(mut usize), sb.data + i)
+    ## unchecked-ok: see above.
+    to : ptr(mut usize) = unchecked bitcast(ptr(mut usize), sb.data + (i - drop))
+    deref(to) = deref(from)
+    i += 8
   }
   sb.len = end - drop
 }
