@@ -4925,7 +4925,8 @@ amb_how := fn(bit : u64, src : str, at : usize, prev : str, next : str, after : 
 amb_scan_names := fn(src : str, in out ar : rt::Arena, in out u : AmbUse) {
   start := ar.off
   tcap := src.len + 16
-  mut toks := rt::Vec(data = rt::bump(ar, tcap * 8), len = 0, cap = tcap)
+  cells := rt::strbuf(ar, tcap * 8)
+  mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
   mut used : u64 = u.used
   mut weak : u64 = u.weak
@@ -5061,7 +5062,8 @@ amb_module_bit := fn(path : str) -> u64 {
 amb_declared := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf) {
   start := ar.off
   tcap := src.len + 16
-  mut toks := rt::Vec(data = rt::bump(ar, tcap * 8), len = 0, cap = tcap)
+  cells := rt::strbuf(ar, tcap * 8)
+  mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
   mut depth : usize = 0
   mut i : usize = 0
@@ -5084,7 +5086,8 @@ amb_declared := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf) 
 amb_binds_any := fn(src : str, in out ar : rt::Arena, in out names : rt::StrBuf, fields : bool) -> bool {
   start := ar.off
   tcap := src.len + 16
-  mut toks := rt::Vec(data = rt::bump(ar, tcap * 8), len = 0, cap = tcap)
+  cells := rt::strbuf(ar, tcap * 8)
+  mut toks := rt::Vec(data = cells.data, len = 0, cap = tcap)
   nt := lexrt::lex_rt(src, 0, toks, ar)
   mut found := false
   mut depth : usize = 0

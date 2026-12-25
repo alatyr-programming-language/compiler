@@ -18986,6 +18986,14 @@ conv_kind := fn(name : str) -> i64 {
   if name == "usize" or name == "isize" or name == "u8" or name == "u16" or name == "u32" or name == "u64" or name == "i8" or name == "i16" or name == "i32" or name == "i64" { return 0 }
   return -1
 }
+## The unsigned type of a kernel block name's width; any other name is its own.
+block_conversion := fn(name : str) -> str {
+  if name == "bits8" { return "u8" }
+  if name == "bits16" { return "u16" }
+  if name == "bits32" { return "u32" }
+  if name == "bits64" { return "u64" }
+  name
+}
 ## The conversion the callee `[cs, cs+cl)` performs. A kernel block name `bitsN(x)` (Types §2, §4.2) takes
 ## the value into N bits, which is `uN(x)`, as the shared IR builds it; every other name is its own
 ## conversion. Without it `bits8(98)` was a call of `<module>__bits8`, which the linker refused (#1244).
@@ -18993,11 +19001,7 @@ conv_kind := fn(name : str) -> i64 {
 ## that binding's; a function of the name in a module the call cannot name bare is not in scope.
 conv_callee_name := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> str {
   name := str_at((cx.src + cs), cl)
-  mut conv := name
-  if name == "bits8" { conv = "u8" }
-  if name == "bits16" { conv = "u16" }
-  if name == "bits32" { conv = "u32" }
-  if name == "bits64" { conv = "u64" }
+  conv := block_conversion(name)
   if conv == name { return name }
   bound := match local_entry(cx.slots, cx.src, cs, cl) { Some(i) => { true }; None => { false } }
   if bound { return name }
