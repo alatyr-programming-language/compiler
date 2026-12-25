@@ -18866,7 +18866,8 @@ recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs
 ## instance collected for it would make a wrong call link. So does a call that some function of the name fits
 ## with its type arguments written (`v.pk(u8, 5)`): the emit pass keeps that one. And the result's binding is
 ## sized by `ret_call_target`, which cannot name this receiver either, so the call moves only between functions
-## that return one and the same scalar.
+## that return one and the same scalar, or from a function without a result to one that returns an integer: a
+## binding of either is one word (`v.free()` beside `base::alloc::free`).
 recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, cl : usize, nargs : usize, args_head : Option(ptr(mut Arg)), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
   if gi < 0 or recv_name_bound(decls, src, cs, cl) { return gi }
   e := arg_expr_at(args_head, 0, a)
@@ -18881,16 +18882,19 @@ recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usi
       if recv_reads_as(decls, src, i64(i), nargs, e, penv, a) { best = i64(i) }
     }
   }
-  if best == gi or not ret_same_scalar(decls, src, best, ret_call_target(decls, src, cs, cl, nargs, args_head, a)) { return gi }
+  if best == gi or not ret_binds_same(decls, src, best, ret_call_target(decls, src, cs, cl, nargs, args_head, a)) { return gi }
   best
 }
-## Whether functions `x` and `y` both return the builtin scalar of one name.
-ret_same_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> bool {
+## Whether a result of `x` fits a binding sized by `y`: both return the builtin scalar of one name, or `x`
+## returns an integer and `y` declares no result, which sizes the binding as one integer word.
+ret_binds_same := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> bool {
   if x < 0 or y < 0 { return false }
   dx := deref(lower_ctx::decl_get(decls, usize(x)))
   dy := deref(lower_ctx::decl_get(decls, usize(y)))
-  if dx.ret_tl == 0 or not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
+  if dx.ret_tl == 0 { return false }
   nm := str_at((src + dx.ret_ts), dx.ret_tl)
+  if dy.ret_tl == 0 { return lower_layout::scalar_name_is_int_conv(nm) }
+  if not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
   lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "bool" or nm == "char"
 }
 ## Whether the callee `[cs, cs+cl)` is written with a path, or is a bare name that the collected body's module
