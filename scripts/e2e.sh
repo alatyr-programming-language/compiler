@@ -8093,7 +8093,7 @@ own_name|f := fn(h : H) -> u64 { get := h.get() ; get }
 later_name|f := fn(h : H) -> u64 { r := h.get() ; get := r ; get }
 inner_name|f := fn(h : H) -> u64 { r := h.get() ; if r == 1 { get : u64 = 3 ; return get } ; r }
 loop_name|f := fn(h : H) -> u64 { r := h.get() ; x : u64 = loop { get : u64 = 3 ; break get } ; r + x }
-arm_name|f := fn(h : H) -> u64 { r := h.get() ; r + (match r { 1 => { get := r ; get } _ => 0 }) }
+arm_name|f := fn(h : H) -> u64 { r := h.get() ; mut q : u64 = 0 ; match r { 42 => { get := r ; q = get } ; _ => {} } ; q }
 word_field|f := fn(j : J) -> u64 { j.i.one() }
 comment|f := fn(h : H) -> u64 {\n  # end of note.\n  get(h)\n}
 range|f := fn(h : H) -> u64 { mut s : u64 = 0 ; for i in 0..get(h) { s = i } ; s }
