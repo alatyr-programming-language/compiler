@@ -369,14 +369,14 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
   mut n := n0
   mut depth : usize = 0
   while depth < 8 {
-    ko : Option(IbKS) = ib_name_ks(src, s, n)
+    ko : Option(IbKS) = ib_conv_ks(src, s, n)
     match ko { Some(k) => { return ko }; None => {} }
     bu := lower_layout::brand_underlying(decls, src, s, n)
     if bu.n == 0 {
       ## Not a brand. A type alias (`CheckErr := usize`) whose target is a kernel scalar, or a
       ## brand chain over one, is resolved by `sema_vty_name` (#1864 part 4).
       vt : VTy = sema::sema_vty_name(src, s, n, decls)
-      return ib_decl_vty_ks(vt)
+      return ib_vty_ks(vt)
     }
     s = bu.s
     n = bu.n
@@ -384,10 +384,8 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
   }
   Option(IbKS).None
 }
-## Whether a declared type is a float, or a brand chain over one (`Meters := brand(f64)`): the class
-## no selector passes in a register (#1728). The kernel type cannot tell, because the library declares
-## `f64 := brand(bits64)` and `ib_type_ks` follows that brand to a 64-bit word. So the question goes to
-## sema's scalar table at each name of the chain `ib_type_ks` walks.
+## Whether a declared type is a float, or a brand chain over one (`Meters := brand(f64)`): the question a
+## place in memory asks, which the builder does not lay out for a float yet (docs/ir.md slice 8).
 ib_type_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) -> bool {
   mut s := s0
   mut n := n0
@@ -411,8 +409,8 @@ ib_type_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usi
   }
   false
 }
-## Whether parameter `pm` of function `d` may hold a float (#1728), the refusal both ends of a crossing
-## ask: the callee's own build (`ib_build_one`, `CSigParamFloat`) and an IR-built call (`ib_arg`).
+## Whether parameter `pm` of function `d`, passed by reference, may be the place of a float, which both
+## ends of a call refuse: the callee's own build (`ib_build_one`, `CSigParamFloat`) and a call (`ib_arg`).
 ## `ib_type_is_float` reads the DECLARED span, which is the parameter's type only while `d` is not
 ## generic: in a generic function a `T` bound to `f64` names no float there (#1731's review, N4). A
 ## generic body is not built (`CGeneric`), and a call to an instance asks the SUBSTITUTED parameter type
@@ -2217,7 +2215,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
 ## - each written type argument is a type the call spells (`lower::type_arg_full_at`, the span the
 ##   legacy emitter mangles), not a local or parameter of the caller (`ECallGenericTArg`);
 ## - each value parameter and the result is, with the type parameters replaced by the written arguments,
-##   a kernel scalar or a pointer, passed by value and not a float (`ECallGenericSig`). A pointer to a
+##   a kernel scalar or a pointer, passed by value (`ECallGenericSig`). A pointer to a
 ##   type parameter is a pointer whatever the argument (`ptr(T)`); any other spelling that names a type
 ##   parameter (`Option(T)`, `[T; 4]`) is refused, and so is a signature type of another module that
 ##   does not resolve alike from here (#1731's rule, as `ib_sig_resolves_here`);
@@ -2469,7 +2467,7 @@ ib_gen_names := fn(src : ptr(u8), d : Decl, i1 : usize, i2 : usize, i3 : usize, 
 ## The kernel type of the instance's spelling `[s, s+n)` from generic declaration `d`: a bare type
 ## parameter is its written argument (resolved here, where the call wrote it); a pointer is a pointer
 ## whatever its pointee names; any other spelling must name no type parameter, and from another module
-## must resolve alike from here. A float is refused (#1728). `None` is outside the scalar convention.
+## must resolve alike from here. `None` is outside the scalar convention.
 ib_gen_ks := fn(bp : ptr(mut IbB), d : Decl, g : IbGenSub, s : usize, n : usize) -> Option(IbKS) {
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
@@ -2489,7 +2487,6 @@ ib_gen_ks := fn(bp : ptr(mut IbB), d : Decl, g : IbGenSub, s : usize, n : usize)
       }
     }
   }
-  if ib_type_is_float(decls, src, ws, wn) { return Option(IbKS).None }
   ib_type_ks(decls, src, ws, wn)
 }
 ## Whether the type spelling `[s, s+n)` names `[ns, ns+nl)` as a whole identifier.
@@ -2683,10 +2680,9 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
   pk : Option(IbKS) = ib_type_ks(ib_b_decls(bp), ib_b_src(bp), pm.ts, pm.tl)
   match pk {
     Some(want) => {
-      ## #1728: a float argument would leave in an integer register, where a legacy callee does not
-      ## look for it; the callee's float parameter is refused on the IR side (`CSigParamFloat`).
+      if pm.pmode == 0 and not cd.is_generic { return ib_value_at(bp, a, ae, want) }
+      ## A float passed by reference is a place, refused as the callee's parameter is (`CSigParamFloat`).
       if ib_param_may_be_float(ib_b_decls(bp), ib_b_src(bp), cd, pm) { ib_refuse_expr(bp, ae, NyWhy.NwOutside); return Option(VRegId).None }
-      if pm.pmode == 0 { return ib_value_at(bp, a, ae, want) }
       ## #1626: a fixed-array parameter takes an address, the callee's convention (`ib_build_one`).
       ## #1632: which one is the parameter's direction (Functions §4.1, docs/ir.md §3.7). An `out` /
       ## `in out` one takes the caller's place itself: the array local, parameter or field. An `in`
@@ -6928,8 +6924,8 @@ ib_prefix_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize
   Option(IbPfx).None
 }
 ## The kernel type of a declared field type: a scalar name, or a brand or alias over one (`ib_type_ks`;
-## `rt::WTab := brand(usize)` is one word), but never a float, which
-## `ib_type_ks` would answer as a 64-bit integer word (`ib_type_is_float`).
+## `rt::WTab := brand(usize)` is one word), but never a float
+## (`ib_type_is_float`), whose place in memory is not built yet.
 ib_field_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
   ## A scalar name answers at once; only another name pays for the declaration scans below.
   ko : Option(IbKS) = ib_name_ks(src, ts, tl)
@@ -10802,11 +10798,8 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
               fn_set_place_scalar(f)
             } else {
               if pm.pmode != 0 { why.c = Construct.CSigParamMode; return BuildOut.Refused }
-              ## #1728: the selectors take every parameter from an integer argument register — the legacy
-              ## convention for the scalar class (docs/ir.md §3.7) — and the legacy emitters pass a float
-              ## in a float register (x86_64 `%xmm0`), so a float parameter is a class that does not cross.
-              ## `kk` cannot say so: `f64` is `brand(bits64)` (`lib/base/num.al`), a 64-bit word here.
-              if ib_param_may_be_float(decls, src, d, pm) { why.c = Construct.CSigParamFloat; return BuildOut.Refused }
+              ## A float whose address is taken lives in memory, which slice 8 builds later (docs/ir.md).
+              if kty_is_float(kk.ty) and ib_is_taken(bp, pm.ns, pm.nl) { why.c = Construct.CSigParamFloat; return BuildOut.Refused }
               pv := new_param(f, a, kk.ty, kk.sg)
               if ib_is_taken(bp, pm.ns, pm.nl) {
                 if not ib_ks_word(kk) { why.c = Construct.EAddrOf; return BuildOut.Refused }
@@ -10903,11 +10896,11 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
 ## - it has one, two or three type parameters (slice 2 took two and three once sema bound each to its
 ##   own argument, #2005; four or more are refused before this, `gen_tparam_count_supported`);
 ## - every written type argument is a kernel scalar or a pointer spelled by its built-in name
-##   (`ib_name_ks`), not a float, not a brand or an alias (`CInstTArg`): such a name means the same in
+##   (`ib_conv_ks`), not a brand or an alias (`CInstTArg`): such a name means the same in
 ##   every module, so the instance's module reads it as the caller wrote it. Slice 3 also takes the
 ##   name of a non-generic struct or enum, resolved from the module that wrote it (`ib_targ_agg`);
 ## - each value parameter and the result is spelled either exactly as a type parameter (the written
-##   argument) or with no type parameter in it, by value, a kernel scalar, not a float (`CInstSig`);
+##   argument) or with no type parameter in it, by value, a kernel scalar (`CInstSig`);
 ##   since slice 3, one spelled exactly as a type parameter at a struct or enum argument is that
 ##   aggregate, in a plain function's convention (`ib_inst_agg_arg`);
 ## - the body spells no type parameter and holds no construct that carries a type spelling the
@@ -11042,16 +11035,16 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   ib_build_body(bp, a, p, f, d, has_ret, why)
 }
 ## Whether the written type argument `[s, s+n)` is one the builder takes: a kernel scalar or a pointer by
-## its built-in name, not a float (slice 1), or the name of a struct or enum (slice 3, `ib_targ_agg`).
+## its built-in name (slice 1), or the name of a struct or enum (slice 3, `ib_targ_agg`).
 ib_inst_targ_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   if n == 0 { return false }
-  ko : Option(IbKS) = ib_name_ks(src, s, n)
-  match ko { Some(k) => { not ib_type_is_float(decls, src, s, n) }; None => { ib_targ_agg(decls, src, s, n) } }
+  ko : Option(IbKS) = ib_conv_ks(src, s, n)
+  match ko { Some(k) => { true }; None => { ib_targ_agg(decls, src, s, n) } }
 }
 ## Slice 3: whether the written type argument `[s, s+n)` is a bare, possibly qualified, name (no type
 ## application, array, tuple or view) of a non-generic struct or enum. The declaration is resolved from the
 ## module that wrote the span (`lower_layout::type_naming_at`, #1734), not the generic's, so the instance
-## reads the type the caller named. A brand, an alias of a scalar and a float are not one.
+## reads the type the caller named. A brand and an alias of a scalar are not one.
 ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   mut i : usize = 0
   while i < n {
@@ -11248,7 +11241,7 @@ ib_tparam_arg := fn(src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> Option
 IbInstTy := struct { k : IbKS, s : usize, n : usize }
 ## The signature spelling `[s, s+n)` of generic `d` in the instance `g`: exactly a type parameter is
 ## its written argument; a spelling with no type parameter in it is itself; any other spelling
-## (`ptr(T)`, `Option(T)`) is outside slice 1. `None` also for a float or a non-scalar. The call side's
+## (`ptr(T)`, `Option(T)`) is outside slice 1. `None` also for a non-scalar. The call side's
 ## twin is `ib_gen_ks`, which also passes `ptr(T)` (a pointer whatever its pointee) and a spelling from
 ## another module: inside the instance a `ptr(T)` binding would carry an unsubstituted pointee spelling,
 ## and the body is built in the generic's own module, so slice 1 is stricter here by design.
@@ -11260,7 +11253,6 @@ ib_inst_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s : usize, n
     Some(w) => { ws = w.s; wn = w.n }
     None => { if ib_names_tparam(src, g, s, n) { return Option(IbInstTy).None } }
   }
-  if ib_type_is_float(decls, src, ws, wn) { return Option(IbInstTy).None }
   ko : Option(IbKS) = ib_type_ks(decls, src, ws, wn)
   match ko {
     Some(k) => { Option(IbInstTy).Some(IbInstTy(k = k, s = ws, n = wn)) }

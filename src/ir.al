@@ -740,6 +740,19 @@ pub fn_nparams := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.npar
 pub fn_has_ret := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.has_ret }
 pub fn_ret_ty := fn(f : ptr(mut IrFn)) -> Kty { fv : IrFn = deref(f); fv.ret_ty }
 pub fn_ret_sg := fn(f : ptr(mut IrFn)) -> Sgn { fv : IrFn = deref(f); fv.ret_sg }
+## Whether `f` holds a floating-point value, a parameter, a call's result and its own result included. The
+## aarch64, riscv64 and wasm selectors select no float op, and their conventions for a float are not
+## modelled, so they leave such a function to the legacy emitter.
+pub fn_has_float := fn(f : ptr(mut IrFn)) -> bool {
+  if fn_has_ret(f) and kty_is_float(fn_ret_ty(f)) { return true }
+  n := fn_nvregs(f)
+  mut v : usize = 0
+  while v < n {
+    if kty_is_float(vreg_ty(f, v)) { return true }
+    v = v + 1
+  }
+  false
+}
 pub fn_ret_words := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.ret_words }
 ## Mark `f`'s result an aggregate of `n` words (slice 3d); its `ret_ty` must be `ptr`.
 pub fn_set_ret_words := fn(f : ptr(mut IrFn), n : usize) { deref(f).ret_words = n }

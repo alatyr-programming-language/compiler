@@ -10991,8 +10991,14 @@ run_x86 ir_float_local 42
 check_ir_took ir_float_local sums nans infs subs lits main
 run_x86 ir_float_conv 42
 check_ir_took ir_float_conv ints floats bits main
-## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
+## #1728, #1992: floating-point parameters and results, in the registers the legacy emitter uses, so calls
+## between IR-built and legacy functions (`ir_float_cross`) agree in both directions.
 run_x86 ir_float_param 42
+check_ir_took ir_float_param f1 f2 f3 f4 main
+run_x86 ir_float_call 42
+check_ir_took ir_float_call mix nine wide half same32 power less main
+run_x86 ir_float_cross 42
+check_ir_took ir_float_cross i_mix i_single i_bits i_stack i_calls
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
 run ir_try 42
 run_a64 ir_try 42
