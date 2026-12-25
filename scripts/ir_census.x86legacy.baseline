@@ -290,7 +290,7 @@
 # moves. Measured on omen on main `ec0ef069` with its own Stage1, `alatyr test` of pilots/json, wc and
 # pipeline read by the census's own `x86_collect` and `x86_report`: 136 functions, 21 IR-selected, 115 legacy
 # (instance=43 unbuilt=41 selector=16 test=11 narrow-view=4).
-src=420
+src=419
 lib=941
 corpus=2016
 pilots=115
