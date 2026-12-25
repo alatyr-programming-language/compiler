@@ -6239,6 +6239,26 @@ main := fn() -> u64 {
 EOF
   held_run_x86 issue2396_size_of_composed_type 42 "$d/p.al"
 }
+## #2396 — `size(T)` where the instance's own argument is not known (a nested tuple, an array) stays a
+## refusal, bare and inside a composed type: `T` left as text would be laid out as one machine word.
+issue2396_unknown_argument_test() {
+  local f="$T/issue2396_unknown.al" q out rc
+  for q in 'k(((u64, u64), u64, u64))' 'k([(u64, u64); 2])' 'b(((u64, u64), u64, u64))' 'a(((u64, u64), u64, u64))'; do
+    cat > "$f" <<EOF
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+k := fn(T : type) -> u64 { return u64(size(T)) }
+b := fn(T : type) -> u64 { return u64(size(Box(T))) }
+a := fn(T : type) -> u64 { return u64(align(Box(T))) }
+main := fn() -> u64 { return $q }
+EOF
+    out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+    if [ "$rc" != 0 ] && grep -qF "cannot resolve its operand's type" <<< "$out"; then
+      echo "ok   issue2396_unknown_argument: $q refused"
+    else
+      echo "FAIL issue2396_unknown_argument: $q rc $rc, want a refusal"; fail=1
+    fi
+  done
+}
 
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
@@ -10664,6 +10684,7 @@ build_reject_has reject_named_arg_unknown 'the named argument `c` matches no par
 limit_scope_multi
 issue516_root_module_test
 issue2396_size_of_composed_type_test
+issue2396_unknown_argument_test
 issue1851_same_name_test
 issue1851_same_brand_test
 issue1851_growing_argument_test
