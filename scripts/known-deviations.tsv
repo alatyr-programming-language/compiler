@@ -1672,6 +1672,7 @@ wasm	test/issue2229_generic_enum_payload_width.al	run/134	#1190
 wasm	test/issue2266_own_option_library_option.al	run/134	#1200
 wasm	test/issue2269_lib_type_arg.al	run/134	#1190
 wasm	test/issue2286_clock_slot_bounds.al	run/134	#1199
+wasm	test/issue2287_panic_targets.al	run/134	#1200
 wasm	test/issue263_slice_narrow_field_write.al	run/134	#263
 wasm	test/issue345_ptr_target_spacing.al	run/134	#1186
 wasm	test/issue349_arena_bad_alignment.al	run/134	#1186
