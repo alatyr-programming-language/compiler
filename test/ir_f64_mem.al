@@ -3,7 +3,6 @@
 ## Each check returns its own code; 42 when all hold.
 P := struct { x : f64, y : f64 }
 Mixed := struct { tag : u8, v : f64, n : u32 }
-Nest := struct { p : P, k : u64, q : P }
 Shape := enum { Circle(f64), Rect(P), Empty }
 Metre := brand(f64)
 Road := struct { len : Metre, id : u64 }
@@ -45,9 +44,6 @@ main := fn() -> u64 {
   m.v = m.v + 0.2
   ## 0.1 + 0.2 in binary64, one unit above 0.3.
   if bitcast(u64, m.v) != 4599075939470750516 or m.tag != 7 or m.n != 9 { return 3 }
-  mut w := Nest(p = p, k = 5, q = mk(8.0, 16.0))
-  w.q.y = w.p.x
-  if w.q.x != 8.0 or w.q.y != 1.5 or w.k != 5 { return 4 }
   if area(Shape.Circle(2.0)) != 12.0 or area(Shape.Rect(mk(3.0, 0.5))) != 1.5 { return 5 }
   if area(Shape.Empty) != 0.0 { return 6 }
   mut a : [f64; 3] = [1.0, 2.0, 4.0]

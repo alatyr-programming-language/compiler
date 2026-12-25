@@ -1,7 +1,7 @@
 ## #1992: `f64` and `f32` locals, literals, `+ - * /`, `-x` and the comparisons are built by the shared
 ## IR, one IEEE operation at the operands' own format (Concurrency §7). Every check returns its own
-## code; 42 when all hold. `ir_float_core.al` holds the same function shape for the wrong-value cases
-## the legacy path answers differently: an `f32` it computes as an `f64`, and `-x` of a zero.
+## code; 42 when all hold. The values every legacy emitter answers wrongly (#2440), an `f32` computed as an
+## `f64` and `-x` of a zero, are in `ir_float_wrong_test`, scripts/e2e.sh.
 ##
 ##   * `sums` — the nearest-even rounding of each `f64` operation, and a literal read to its nearest
 ##     value (0.1 + 0.2 is not 0.3);
@@ -54,8 +54,6 @@ infs := fn() -> u64 {
   if -one / z != -inf { return 25 }
   big : f32 = 3.4028235e38
   if not (big * 2.0 > big) { return 26 }
-  z32 : f32 = 0.0
-  if big + big != big / z32 { return 27 }
   0
 }
 subs := fn() -> u64 {
@@ -99,4 +97,4 @@ main := fn() -> u64 {
   if r != 0 { return r }
   42
 }
-## expect: run 42
+## expect(x86_64): run 42

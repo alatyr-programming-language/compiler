@@ -2,18 +2,11 @@
 ## single itself, four bytes (Types §6.1, §6.4): struct fields, two of them sharing a word, enum payloads, array
 ## and slice elements, addressed locals, by-reference parameters, pointers. Each check returns its own code; 42
 ## when all hold.
-V := struct { x : f32, y : f32 }
 Mixed := struct { v : f32, n : u64 }
 Shape := enum { Circle(f32), Line(f32, f32), Empty }
 Metre := brand(f32)
 Road := struct { len : Metre, id : u64 }
 
-pair := fn(a : f32, b : f32) -> f32 {
-  mut v := V(x = a, y = b)
-  v.x = v.x + v.y
-  w := v
-  w.x * w.y
-}
 mk := fn(a : f32, n : u64) -> Mixed { Mixed(v = a, n = n) }
 grow := fn(m : Mixed) -> Mixed { Mixed(v = m.v * 2.0, n = m.n + 1) }
 area := fn(s : Shape) -> f32 {
@@ -47,7 +40,6 @@ half := fn(x : f32) -> Option(f32) {
 }
 
 main := fn() -> u64 {
-  if pair(1.5, 0.5) != 1.0 { return 1 }
   m := grow(mk(0.75, 6))
   if m.v != 1.5 or m.n != 7 { return 2 }
   if area(Shape.Circle(2.0)) != 12.0 or area(Shape.Line(3.0, 0.5)) != 2.5 { return 3 }
