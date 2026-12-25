@@ -6131,6 +6131,189 @@ EOF
   held_run_x86 issue2395_size_type_param 42 "$d"
 }
 
+## #1851: a generic called inside another generic at a type argument BUILT from the outer parameter
+## (`size_of(Box(T))`, `Pair2(T, Box(U))`) is a different instance for each `T`. Before the
+## fix every instance of `boxed` called the one instance `size_of(Box(T))`, laid out as if `T` were a word:
+## `boxed(Two, …)` answered 25 for 33 on both x86_64 emitters.
+issue1851_composed_type_argument_test() {
+  local d="$T/issue1851_composed_type_argument_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1851_composed_type_argument: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+Pair2 := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+Short := Two
+
+size_of := fn(T : type) -> usize { return size(T) }
+
+boxed := fn(T : type, x : T) -> u64 {
+  b := Box(T)(v = x, n = 9)
+  return b.n + u64(size_of(Box(T)))
+}
+## The last word of a `U`, wherever the instance's layout puts it.
+last := fn(U : type, p : ptr(U)) -> u64 {
+  w := unchecked bitcast(ptr(u64), bitcast(usize, p) + size(U) - 8)
+  return deref(w)
+}
+tail := fn(T : type, x : T) -> u64 {
+  b := Box(T)(v = x, n = 42)
+  return last(Box(T), ptr(b))
+}
+## Two parameters, both inside one argument, and the swapped order beside it.
+two := fn(T : type, U : type) -> u64 { return u64(size_of(Pair2(T, Box(U)))) * 100 + u64(size_of(Pair2(Box(U), Box(U)))) }
+## Two generic calls deep: `Box(Box(T))` is built from an argument that is itself built.
+deep := fn(T : type) -> u64 { return outer(Box(T)) }
+outer := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+
+main := fn() -> u64 {
+  if boxed(Two, Two(a = 1, b = 2)) != 33 { return 1 }
+  if boxed(u64, 5) != 25 { return 2 }
+  if tail(Two, Two(a = 1, b = 2)) != 42 { return 3 }
+  if tail(u64, 7) != 42 { return 4 }
+  if two(u64, Two) != 3248 { return 5 }
+  if two(Two, u64) != 3232 { return 6 }
+  if deep(Two) != 32 { return 7 }
+  if deep(u64) != 24 { return 8 }
+  ## an alias is the type it names, in the composed argument as anywhere else
+  if boxed(Short, Short(a = 1, b = 2)) != 33 { return 9 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_composed_type_argument 42 "$d/p.al"
+}
+
+## Issue #1851 — a type argument built from the outer parameter, over two types that share a name. The root
+## and `m` each declare a `Node`, of 16 and 24 bytes, and `g::boxed` asks `size_of(Box(T))` at both. The
+## compiler spells `Box(Node)` itself, away from either module, so the spelling carries the declaring module:
+## without it both would be one instance and one of them would answer the other's size. `m::Alias` is
+## `m`'s `Node` by another name and shares its instance (Comptime §3.4).
+issue1851_same_name_test() {
+  local d="$T/issue1851_same_name_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue1851_same_name: scratch"; fail=1; return; }
+  cat > "$d/src/g.al" <<'EOF'
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+size_of := fn(T : type) -> usize { return size(T) }
+pub boxed := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+pub Node := struct { a : u64, b : u64, c : u64 }
+pub Alias := Node
+pub here := fn() -> u64 { return g::boxed(Node) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+Node := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  if g::boxed(Node) != 24 { return 1 }
+  if m::here() != 32 { return 2 }
+  if g::boxed(m::Node) != 32 { return 3 }
+  if g::boxed(m::Alias) != 32 { return 4 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_same_name 42 "$d"
+}
+## #1851 — a brand, like a struct, is told apart by the module that declares it: two brands of one name, and
+## a brand beside another module's struct of its name.
+issue1851_same_brand_test() {
+  local d="$T/issue1851_same_brand_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue1851_same_brand: scratch"; fail=1; return; }
+  cat > "$d/src/g.al" <<'EOF'
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+size_of := fn(T : type) -> usize { return size(T) }
+pub boxed := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+pub bare := fn(T : type) -> u64 { return u64(size_of(T)) }
+EOF
+  cat > "$d/src/k.al" <<'EOF'
+pub Id := brand(u64)
+pub Key := brand(u32)
+pub go := fn() -> u64 { return g::boxed(Id) }
+pub key := fn() -> u64 { return g::boxed(Key) }
+pub bare := fn() -> bool { return g::bare(Key) == u64(size(Key)) }
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+pub Id := brand(Two)
+pub Key := struct { a : u64, b : u64, c : u64 }
+pub go := fn() -> u64 { return g::boxed(Id) }
+pub key := fn() -> u64 { return g::boxed(Key) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+main := fn() -> u64 {
+  if k::go() != 16 { return 1 }
+  if m::go() != 24 { return 2 }
+  if k::key() != 16 { return 3 }
+  if m::key() != 32 { return 4 }
+  if not k::bare() { return 5 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_same_brand 42 "$d"
+}
+## #1851 — a type argument the program writes out is taken whole, however long and deep: 40 structs in a
+## nested `Pair(…)` are 1952 bytes and 39 levels. The parent compiles `so(ptr(T))` there and gives a wrong
+## `so(Box(T))`; a substitution that copied 512 bytes of it never ended.
+issue1851_long_argument_test() {
+  local d="$T/issue1851_long_argument" i s t=""
+  for ((i = 0; i < 40; i++)); do
+    printf -v s 'S%02d_a_rather_long_struct_name_for_width_x' "$i"
+    echo "$s := struct { a : u64 }"
+    if [ -z "$t" ]; then t="$s"; else t="Pair($t, $s)"; fi
+  done > "$d.al"
+  cat >> "$d.al" <<EOF
+Pair := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+Box := fn(A : type) -> type { struct { a : A, b : u64 } }
+so := fn(T : type) -> u64 { return u64(size(T)) }
+p := fn(T : type) -> u64 { return so(ptr(T)) }
+b := fn(T : type) -> u64 { return so(Box(T)) }
+main := fn() -> u64 {
+  if p($t) != 8 { return 1 }
+  if b($t) != 328 { return 2 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_long_argument 42 "$d.al"
+}
+## #1851 — a nested tuple or an array given to a generic is not recovered as a type text, so passing that
+## parameter on to a second generic is refused at the call: its text `T` is no type the callee could be laid out
+## for. The parent ended in an undefined symbol at link.
+issue1851_unknown_argument_test() {
+  local f="$T/issue1851_unknown.al" q out rc
+  for q in 'mid(((u64, u64), u64, u64))' 'mid([(u64, u64); 2])' 'snd(u64, ((u64, u64), u64))'; do
+    cat > "$f" <<EOF
+in0 := fn(T : type) -> u64 { return u64(size(T)) }
+mid := fn(T : type) -> u64 { return in0(T) }
+snd := fn(T : type, U : type) -> u64 { return in0(U) }
+main := fn() -> u64 { return $q }
+EOF
+    out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+    if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -qF 'return in0(' <<< "$out" && grep -qF 'whose own argument is a nested tuple or an array' <<< "$out"; then
+      echo "ok   issue1851_unknown_argument: $q refused where it is passed on"
+    else
+      echo "FAIL issue1851_unknown_argument: $q rc $rc, want a located refusal"; fail=1
+    fi
+  done
+}
+## #1851 — a generic that calls itself at an ever larger type is refused where it writes that type.
+issue1851_growing_argument_test() {
+  local f="$T/issue1851_growing.al" out rc
+  cat > "$f" <<'EOF'
+grow := fn(T : type, n : u64) -> u64 {
+  if n == 0 { return 0 }
+  return grow(ptr(T), n - 1)
+}
+main := fn() -> u64 { return grow(u64, 3) }
+EOF
+  out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -qF 'return grow(ptr(T), n - 1)' <<< "$out" && grep -qF 'has no finite set of instances' <<< "$out"; then
+    echo "ok   issue1851_growing_argument: refused where it is written"
+  else
+    echo "FAIL issue1851_growing_argument: rc $rc, want a located refusal"; fail=1
+  fi
+}
+
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
 ## is not also a module by its own stem" (spec `b4e7979`, `spec/120-tooling.md:404`-`:408`; Manifest
@@ -10555,6 +10738,12 @@ run named_args 42
 build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
+issue1851_same_name_test
+issue1851_same_brand_test
+issue1851_long_argument_test
+issue1851_growing_argument_test
+issue1851_unknown_argument_test
+issue1851_composed_type_argument_test
 issue2395_size_type_param_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42
