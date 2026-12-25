@@ -6333,10 +6333,11 @@ pub agg_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a
   1
 }
 
-## Is `name` a builtin scalar type a conversion `name(x)` can name?
+## Is `name` a builtin scalar type a conversion `name(x)` can name (`lower::conv_kind`)? `bool` and `char` have
+## no conversion: `char(x)` calls a function of that name.
 pub scalar_type_name := fn(name : str) -> bool {
   name == "u8" or name == "u16" or name == "u32" or name == "u64" or name == "usize" or name == "i8" or name == "i16"
-    or name == "i32" or name == "i64" or name == "isize" or name == "f32" or name == "f64" or name == "bool" or name == "char"
+    or name == "i32" or name == "i64" or name == "isize" or name == "f32" or name == "f64"
 }
 ## The `idx`-th (0-based) TOP-LEVEL type-argument span of a generic-type reference whose HEAD name
 ## span is `[hs, hs+hn)` — read by RE-PARSING the source text immediately after the head. A generic
@@ -6346,7 +6347,7 @@ pub scalar_type_name := fn(name : str) -> bool {
 ## one top-level arg), trims surrounding spaces, and returns the `idx`-th. `{0,0}` if absent. This
 ## lets the lower recover an instantiation's type-args without new AST fields (Decl/SlotEntry growth).
 ##
-## A builtin scalar takes no type arguments, so the `( … )` after one is the operand of a conversion:
+## Such a scalar takes no type arguments, so the `( … )` after one is the operand of a conversion:
 ## the type of `u64(x)` is spelled by the callee name of that very call (#2418).
 pub typearg_at := fn(src : ptr(u8), hs : usize, hn : usize, idx : usize) -> LSpan {
   if hn != 0 and scalar_type_name(str_at((src + hs), hn)) { return LSpan(s = 0, n = 0) }
@@ -7320,6 +7321,10 @@ pub targ_same := fn(decls : ptr(rt::Vec), src : ptr(u8), a_s : usize, a_n : usiz
   db := targ_decl(decls, src, htb.s, htb.n)
   if da >= 0 or db >= 0 {
     if da != db { return false }
+    ## A struct or enum with no parameters has no arguments to compare: a `( … )` after its name is the field
+    ## list of a literal, `p := P(a = 5)`, whose head is the span of `p`'s inferred type (#2418).
+    dd := deref(decl_get(decls, usize(da)))
+    if (dd.kind == DECL_KIND_STRUCT or dd.kind == DECL_KIND_ENUM) and not dd.is_generic { return true }
   } else if not targ_text_eq(src, hta.s, hta.n, htb.s, htb.n) {
     return false
   }

@@ -175,7 +175,8 @@ pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)
 ## Collect the `print_one(<argtype>)` instances a `{}`-template variadic `print` call expands to.
 ## Resolve the same hole shapes as `emit_variadic_print`: plain Vars use their declaring Assign,
 ## indexed fixed-array reads use the declared element type, and calls use their declared return type.
-## A name the block does not declare is read by the binding it sees (`variadic_hole_place_span`).
+## A name also registers the type of the binding it sees (`variadic_hole_place_span`), which the emitter
+## prefers over the block's.
 ## Keeping this and the emit-side fallback on one helper prevents an emitted `print_one__T` label from
 ## outrunning the mono pre-pass (the original failure for `xs[i]` and `f(xs[i])`).
 collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
@@ -205,8 +206,9 @@ collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Opti
             if lt.n != 0 { ty = CSpan(s = lt.s, n = lt.n) }
           }
         }
-        if ty.n == 0 { ty = variadic_hole_place_span(argx, penv, decls, src, a, 0) }
         if ty.n != 0 { add_inst(insts, src, usize(poi), ty.s, ty.n, 0, 0, 0, 0) }
+        seen := variadic_hole_place_span(argx, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, decls, src, a, 0)
+        if seen.n != 0 { add_inst(insts, src, usize(poi), seen.s, seen.n, 0, 0, 0, 0) }
         ai += 1
         i += 2
         step = true

@@ -1963,13 +1963,9 @@ variadic_hole_type_span := fn(e : ptr(Expr), block_head : Option(ptr(mut Stmt)),
       ## `u64(x)` names its own type (#2418); so does `Celsius(x)` of a brand, spelled by the brand's
       ## declaration, whose text no operand follows.
       if scalar_type_name(str_at((src + cs), cl)) { return CSpan(s = cs, n = cl) }
-      if brand_underlying(decls, src, cs, cl).n != 0 {
-        bdi := mono_targ_decl(src, cs, cl)
-        if bdi >= 0 {
-          bd := deref(lower_ctx::decl_get(decls, usize(bdi)))
-          return CSpan(s = bd.name_start, n = bd.name_len)
-        }
-      }
+      ## A brand over anything but a number stays refused (`hole_brand_no_render`).
+      bs := hole_brand_span(e, decls, src)
+      if bs.n != 0 and not hole_brand_no_render(decls, src, bs.s, bs.n) { return bs }
       rt := call_ret_ty_span(e, decls, src, a)
       if rt.n != 0 { return rt }
     }
@@ -1980,33 +1976,35 @@ variadic_hole_type_span := fn(e : ptr(Expr), block_head : Option(ptr(mut Stmt)),
   }
   CSpan(s = 0, n = 0)
 }
-## The type of the hole `e` when it is a name, by the binding that occurrence sees (`ufcs_scope_body`, #1230):
-## a parameter's, a local's annotation, or what the local is bound to (#2418). `block_decl_type` answers only for
-## a local of the `print`'s own statement list, and the mono pre-pass has no frame slots to ask. An element of
-## such a name's fixed array has the array's element type, and a field its declared type when that is a builtin
-## scalar or `str`: the field of a generic struct is declared by a type parameter, which names no instance.
-variadic_hole_place_span := fn(e : ptr(Expr), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
+## The type of the hole `e` when it is a name, by the binding that occurrence sees (`ufcs_scope_body`, #1230) in
+## the fn body `body` with tail `tail` and parameters `params`: a parameter's, a local's annotation, or what the
+## local is bound to (#2418). Both passes ask it, the mono pre-pass for the instance and the emitter for the call:
+## a slot is keyed by name, so its type is that of the first binding. An element of such a name's fixed array has
+## the array's element type, and a field its declared type when that is a builtin scalar or `str`: the field of a
+## generic struct is declared by a type parameter, which names no instance. An `f32` field stays out: its load
+## widens nothing, so it would print `0.0`.
+variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
   none := CSpan(s = 0, n = 0)
   if depth > 8 { return none }
   match deref(e) {
-    Expr::StructLit(ls, ln, nf, fh) => { return type_lit_tag(decls, src, ls, ln) }
+    Expr::StructLit(ls, ln, nf, fh) => { return CSpan(s = ls, n = ln) }
     Expr::Index(base, idx) => {
-      at := variadic_hole_place_span(base, params, decls, src, a, depth + 1)
       ## A fixed-array parameter is stored as its element type (`ast::param_is_array`), a local as `[T; N]`.
       bn := var_name_span(base)
-      if at.n != 0 and bn.n != 0 and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
-        pt := param_type_of(bn.s, bn.n, params, src, a)
-        if pt.s == at.s { return at }
+      if bn.n != 0 and not ast::span_is_synthetic(bn.s) and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
+        fbb : Option(UfcsBind) = ufcs_scope_body(body, tail, bn.s, bn.n, src)
+        if ufcs_is_outer(fbb) { return param_type_of(bn.s, bn.n, params, src, a) }
       }
+      at := variadic_hole_place_span(base, body, tail, params, decls, src, a, depth + 1)
       return array_elem_span(src, at.s, at.n)
     }
     Expr::Field(base, fs, fl) => {
-      bt := variadic_hole_place_span(base, params, decls, src, a, depth + 1)
+      bt := variadic_hole_place_span(base, body, tail, params, decls, src, a, depth + 1)
       if bt.n == 0 { return none }
       ft := field_type_span(decls, src, bt.s, bt.n, fs, fl, a)
       if ft.n == 0 { return none }
       fty := str_at((src + ft.s), ft.n)
-      if fty == "str" or scalar_type_name(fty) { return ft }
+      if fty == "str" or fty == "bool" or fty == "char" or (scalar_type_name(fty) and fty != "f32") { return ft }
       return none
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
@@ -2016,16 +2014,22 @@ variadic_hole_place_span := fn(e : ptr(Expr), params : Option(ptr(mut Param)), d
   }
   vn := var_name_span(e)
   if vn.n == 0 or ast::span_is_synthetic(vn.s) { return none }
-  fb : Option(UfcsBind) = ufcs_scope_body(COLLECT_FN_BODY, COLLECT_FN_TAIL, vn.s, vn.n, src)
+  fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
   match fb {
     Some(b) => {
       match b {
-        UfcsBind::Outer => { return recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a) }
+        UfcsBind::Outer => {
+          ## A whole array parameter is not its element.
+          if fixed_array_param_len(vn.s, vn.n, params, src) != 0 { return none }
+          return recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a)
+        }
         UfcsBind::Typed(ts, tn) => { return CSpan(s = ts, n = tn) }
         UfcsBind::Init(v) => {
-          vt := variadic_hole_type_span(v, COLLECT_FN_BODY, decls, src, a)
+          vt := variadic_hole_place_span(v, body, tail, params, decls, src, a, depth + 1)
           if vt.n != 0 { return vt }
-          return variadic_hole_place_span(v, params, decls, src, a, depth + 1)
+          bs := hole_brand_span(v, decls, src)
+          if bs.n != 0 { return bs }
+          return variadic_hole_type_span(v, Option(ptr(mut Stmt)).None, decls, src, a)
         }
         UfcsBind::Unread => { return none }
       }
@@ -2033,6 +2037,77 @@ variadic_hole_place_span := fn(e : ptr(Expr), params : Option(ptr(mut Param)), d
     None => {}
   }
   none
+}
+## Is the binding a name of the enclosing scope: a parameter or a global?
+ufcs_is_outer := fn(b : Option(UfcsBind)) -> bool {
+  match b {
+    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Unread => { false } } }
+    None => { false }
+  }
+}
+## What a hole's type is made of: the builtin or declaration under its aliases and brands, and whether a brand
+## was peeled on the way.
+HoleBase := struct { s : usize, n : usize, branded : bool }
+hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> HoleBase {
+  mut cs := ts
+  mut cn := tn
+  mut branded := false
+  mut k := 0
+  while k < 8 and cn != 0 {
+    u := mono_targ_unalias(src, cs, cn)
+    cs = u.s
+    cn = u.n
+    b := brand_underlying(decls, src, cs, cn)
+    if b.n == 0 { k = 8 }
+    else {
+      cs = b.s
+      cn = b.n
+      branded = true
+      k = k + 1
+    }
+  }
+  HoleBase(s = cs, n = cn, branded = branded)
+}
+## The brand a conversion `Celsius(x)` names, spelled by its declaration, when it stands over a builtin; else none.
+hole_brand_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
+  cp := call_parts(e)
+  if cp.cl == 0 { return CSpan(s = 0, n = 0) }
+  ub := hole_type_base(decls, src, cp.cs, cp.cl)
+  nm := str_at((src + ub.s), ub.n)
+  if ub.branded and (scalar_type_name(nm) or nm == "bool" or nm == "char" or nm == "str") {
+    bdi := mono_targ_decl(src, cp.cs, cp.cl)
+    if bdi >= 0 {
+      bd := deref(lower_ctx::decl_get(decls, usize(bdi)))
+      return CSpan(s = bd.name_start, n = bd.name_len)
+    }
+  }
+  CSpan(s = 0, n = 0)
+}
+## A brand over `str`, `char` or `bool` has no renderer: `print_one` of the brand reads its word as a number, an
+## address for `str` (#2418).
+hole_brand_no_render := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
+  if tn == 0 { return false }
+  b := hole_type_base(decls, src, ts, tn)
+  if not b.branded { return false }
+  nm := str_at((src + b.s), b.n)
+  nm == "str" or nm == "char" or nm == "bool"
+}
+## Is the type one machine word a slot holds the same way whatever its name: an integer, `bool`, `char`, or a
+## brand over one?
+hole_type_is_word := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
+  b := hole_type_base(decls, src, ts, tn)
+  nm := str_at((src + b.s), b.n)
+  conv_kind(nm) == 0 or nm == "bool" or nm == "char"
+}
+## Does the text name one type wherever it stands: a builtin, or a declaration without parameters? A type
+## parameter does not, nor does a generic head whose arguments a slot may have dropped.
+hole_type_is_fixed := fn(src : ptr(u8), ts : usize, tn : usize) -> bool {
+  u := mono_targ_unalias(src, ts, tn)
+  nm := str_at((src + u.s), u.n)
+  if scalar_type_name(nm) or nm == "bool" or nm == "char" or nm == "str" { return true }
+  di := mono_targ_decl(src, u.s, u.n)
+  if di < 0 { return false }
+  not deref(lower_ctx::decl_get(mono_decls(), usize(di))).is_generic
 }
 
 ## Expand a `{}`-template variadic `print` call (Functions §7.1) into a SEQUENCE of `io::print(<run>)`
@@ -2114,6 +2189,29 @@ emit_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(
         if ty.n == 0 and svn.n != 0 and is_scalar_hole == false {
           ltb := block_decl_type(block_head, svn.s, svn.n, cx.src, cx.decls, a)
           if ltb.n != 0 { ty = CSpan(s = ltb.s, n = ltb.n) }
+        }
+        ## The binding this occurrence sees decides (#2418). The slot answers for the first binding of the name,
+        ## so `w := u8(v)` in one match arm typed the `w := i16(v)` of the next. Two word types share the slot's
+        ## word, and the seen one renders it; any other pair is stored differently, and is refused.
+        seen := variadic_hole_place_span(argx, EMIT_BODY, EMIT_TAIL, EMIT_PARAMS, cx.decls, cx.src, deref(cx.mar), 0)
+        if seen.n != 0 and hole_type_is_fixed(cx.src, seen.s, seen.n) {
+          seen_word := hole_type_is_word(cx.decls, cx.src, seen.s, seen.n)
+          mut clash := false
+          if is_str_hole or is_float_hole { clash = seen_word }
+          else if ty.n != 0 and hole_type_is_fixed(cx.src, ty.s, ty.n) and not inst_targ_eq(cx.src, ty.s, ty.n, seen.s, seen.n) {
+            if svn.n != 0 and seen_word and hole_type_is_word(cx.decls, cx.src, ty.s, ty.n) { ty = seen }
+            else { clash = true }
+          }
+          if clash {
+            coff := comptime_cond_src_off(argx)
+            if coff != 0 { lower_show_src_line(cx.src, coff) }
+            panic("selfhost: a `{}`-template `print` hole names a binding whose type is stored differently from an earlier binding of the same name in this function (the source line above). One frame slot serves both, so the text would be wrong. Rename one of the two.")
+          }
+        }
+        if not is_str_hole and (hole_brand_no_render(cx.decls, cx.src, ty.s, ty.n) or hole_brand_no_render(cx.decls, cx.src, seen.s, seen.n)) {
+          boff := comptime_cond_src_off(argx)
+          if boff != 0 { lower_show_src_line(cx.src, boff) }
+          panic("selfhost: a `{}`-template `print` hole holds a brand over `str`, `char` or `bool` (the source line above), which matched no renderer: its word would print as a number. Print the underlying value.")
         }
         if is_str_hole {
           ## a str hole (literal or a `: str` var) → write its bytes verbatim via `io::print` (the

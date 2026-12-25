@@ -1,4 +1,7 @@
-- **`print` renders a scalar whatever declares it** (#2418, Functions §7.1). A template hole holding a conversion
-  (`print("{}", u64(x))`), a local bound to one, a parameter of a type such as `u8`, a local of an outer block,
-  a field of such a type or an element of an array parameter passed `check` and failed to link with an undefined `print_one__…`. A conversion to a brand in the hole, which was
-  refused, prints too.
+- **`print` renders a conversion, a parameter and an outer local in a template hole** (#2418, Functions §7.1). A hole
+  holding `u64(x)`, a local bound to such a conversion, a parameter of a scalar type, a local of an outer block, a scalar
+  field of a struct local or parameter (`f32` excepted), or an element of a parameter `[T; N]` of a narrow integer passed
+  `check` and failed to link with an undefined `print_one__…`. A conversion to a brand over a number, which was refused,
+  prints too. Where one name is bound twice in a function, the hole reads the binding it sees; if the two are stored
+  differently it is refused. A local of a brand over `str`, `char` or `bool` printed its word as a number and is now
+  refused.
