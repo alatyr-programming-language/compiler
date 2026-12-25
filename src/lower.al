@@ -10941,8 +10941,9 @@ subst_slice_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
 ## intact in `src` right after it (the `typearg_at` seam). Extend the span across that BALANCED paren
 ## group so the text can be COPIED VERBATIM (`Option(u64)`) — a bare-head copy would truncate it to
 ## `Option` and lose the instantiation. Returns `[s, s+n)` unchanged when no `(` follows (a bare name,
-## and every span `typearg_at` already returns whole). Bounded so a malformed/unterminated group
-## cannot spin.
+## and every span `typearg_at` already returns whole). A group that does not close within `APP_SPAN_CAP`
+## bytes is refused, never cut short: a copy without its `)` sends the readers of the copy past its end.
+APP_SPAN_CAP : usize = 1048576
 full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   if n == 0 { return CSpan(s = s, n = n) }
   if str_at(((src + s) + n), 1) != "(" { return CSpan(s = s, n = n) }
@@ -10956,7 +10957,10 @@ full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
       if depth == 0 { go = false } else { depth = depth - 1 }
     }
     i += 1
-    if i > 512 { go = false }             ## bound: a malformed group never spins
+    if i > APP_SPAN_CAP {
+      if lower_layout::spelled_in_file(src, s) { lower_show_src_line(src, s) }
+      panic("selfhost: the type argument list of this type does not end within 1048576 bytes")
+    }
   }
   CSpan(s = s, n = i)
 }
@@ -10993,6 +10997,11 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
   if n == 0 { return CSpan(s = s, n = n) }
   whole := subst3_ty(src, s, n, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
   if whole.s != s { return whole }
+  ## A parameter whose own argument is not known stays unknown in the callee: its text `T` would be read there
+  ## as the name of a type, laid out as one word.
+  if gpl != 0 and itl == 0 and lower_ctx::streq(src, s, n, gps, gpl) { return CSpan(s = 0, n = 0) }
+  if gpl2 != 0 and itl2 == 0 and lower_ctx::streq(src, s, n, gps2, gpl2) { return CSpan(s = 0, n = 0) }
+  if gpl3 != 0 and itl3 == 0 and lower_ctx::streq(src, s, n, gps3, gpl3) { return CSpan(s = 0, n = 0) }
   mut names := false
   mut i : usize = 0
   while i < n and not names {
@@ -11002,7 +11011,18 @@ subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::A
     i = i + w
   }
   if not names { return CSpan(s = s, n = n) }
-  mut sb := rt::strbuf(deref(synth), TARG_SPELL_CAP + 10)
+  targ_note_written(src, s, n)
+  i = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    if r.s != s + i {
+      full := full_app_span(src, r.s, r.n)
+      targ_note_written(src, full.s, full.n)
+    }
+    i = i + w
+  }
+  mut sb := rt::strbuf(deref(synth), targ_spell_cap() + 10)
   ## Two leading blanks: `lower_layout::type_path_head` reads the two bytes left of a span for a `::`.
   push_str(sb, "  ")
   i = 0
@@ -11038,30 +11058,58 @@ names_unknown_tparam := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
   }
   false
 }
-## The longest type argument `subst_targ_span` spells, and the deepest: a generic that instantiates itself
-## at an argument built from its own parameter (`f(Box(T))` inside `f`) has no finite set of instances, and
-## each one nests one level deeper than the last.
+## The type argument `[s, s+n)` a call writes, over the enclosing instance's arguments. A type parameter whose own
+## argument is not known (`emit_call` recovers no text for a nested tuple or an array) cannot be passed on.
+call_targ_span := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  t := subst_targ_span(cx.src, s, n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+  if n != 0 and t.n == 0 {
+    if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
+    panic("selfhost: this call passes on a type parameter whose own argument is a nested tuple or an array, which is not supported; name that type with a struct")
+  }
+  t
+}
+## A generic that instantiates itself at an argument built from its own parameter (`f(Box(T))` inside `f`)
+## has no finite set of instances, and each one is longer and nests deeper than the last. The two limits
+## below stop it. They are counted from the longest and the deepest type argument the SOURCE writes, so a
+## type a program spells out is never what they refuse.
 TARG_SPELL_CAP : usize = 2048
 TARG_DEPTH_CAP : usize = 32
-## Refuse the type argument written at `at`: its spelling is longer than `TARG_SPELL_CAP`.
-reject_targ_spelling := fn(src : ptr(u8), at : usize) {
-  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
-  panic("selfhost: this type argument is longer than 2048 bytes once the type parameters of the enclosing generic function are replaced; name a part of it with a struct")
+mut TARG_WRITTEN_LEN : usize = 0
+mut TARG_WRITTEN_DEPTH : usize = 0
+## Record the type argument `[s, s+n)` when a source file writes it.
+targ_note_written := fn(src : ptr(u8), s : usize, n : usize) {
+  if not lower_layout::spelled_in_file(src, s) { return }
+  if n > TARG_WRITTEN_LEN { TARG_WRITTEN_LEN = n }
+  d := targ_text_depth(src + s, n)
+  if d > TARG_WRITTEN_DEPTH { TARG_WRITTEN_DEPTH = d }
 }
-## Refuse the type argument written at `at` when its spelling `sb` nests deeper than `TARG_DEPTH_CAP`.
-reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
+## The longest type argument `subst_targ_span` spells.
+targ_spell_cap := fn() -> usize { TARG_SPELL_CAP + 8 * TARG_WRITTEN_LEN }
+## How deep the type text of `n` bytes at `t` nests its `(` and `[`.
+targ_text_depth := fn(t : ptr(u8), n : usize) -> usize {
   mut d : usize = 0
+  mut most : usize = 0
   mut i : usize = 0
-  while i < deref(sb).len {
-    c := str_at((deref(sb).data + i), 1)
+  while i < n {
+    c := str_at((t + i), 1)
     if c == "(" or c == "[" { d = d + 1 }
     if (c == ")" or c == "]") and d != 0 { d = d - 1 }
-    if d > TARG_DEPTH_CAP {
-      if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
-      panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
-    }
+    if d > most { most = d }
     i = i + 1
   }
+  most
+}
+## Refuse the type argument written at `at`: its spelling is longer than `targ_spell_cap`.
+reject_targ_spelling := fn(src : ptr(u8), at : usize) {
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument grows too long once the type parameters of the enclosing generic function are replaced: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow, or name a part of the type with a struct")
+}
+## Refuse the type argument written at `at` when its spelling `sb` nests more than `TARG_DEPTH_CAP` types
+## deeper than the deepest one the source writes.
+reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
+  if targ_text_depth(deref(sb).data, deref(sb).len) <= TARG_WRITTEN_DEPTH + TARG_DEPTH_CAP { return }
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
 }
 ## The bytes of the next word of a type's text: a path (`a::b::T`, identifier bytes and `::`), else one byte.
 type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
@@ -11078,7 +11126,7 @@ push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n 
   mut i : usize = 0
   while i < n {
     w := type_text_word(src, s + i, n - i)
-    if sb.len + w > TARG_SPELL_CAP { reject_targ_spelling(src, at) }
+    if sb.len + w > targ_spell_cap() { reject_targ_spelling(src, at) }
     if not lower_layout::ll_ident_byte(src, s + i) {
       push_str(sb, str_at((src + s + i), w))
       i = i + w
@@ -11094,7 +11142,7 @@ push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n 
     if di >= 0 {
       d := deref(lower_ctx::decl_get(mono_decls(), usize(di)))
       if d.mod_len != 0 and lower_layout::targ_name_shared(mono_decls(), src, d.name_start, d.name_len) {
-        if sb.len + d.mod_len + d.name_len + 2 > TARG_SPELL_CAP { reject_targ_spelling(src, at) }
+        if sb.len + d.mod_len + d.name_len + 2 > targ_spell_cap() { reject_targ_spelling(src, at) }
         push_str(sb, str_at((src + d.mod_start), d.mod_len))
         push_str(sb, "::")
         push_str(sb, str_at((src + d.name_start), d.name_len))
@@ -13338,7 +13386,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
         ta = CSpan(s = cx.cf_ty_s, n = cx.cf_ty_l)
       }
     }
-    ta = subst_targ_span(cx.src, ta.s, ta.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+    ta = call_targ_span(cx, ta.s, ta.n)
     ntpc := tparam_count(cx.decls, gi, cx.src, a)
     ## #476 — REFUSE a callee above the three type arguments the monomorphization machinery carries
     ## (`lower_layout::gen_tparam_count_supported`, which also fences the three cross backends through
@@ -13355,7 +13403,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
       ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-      ta2 = subst_targ_span(cx.src, ta2.s, ta2.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+      ta2 = call_targ_span(cx, ta2.s, ta2.n)
     }
     mut ta3 := CSpan(s = 0, n = 0)
     mut tpi3 := -1
@@ -13363,7 +13411,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
       ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-      ta3 = subst_targ_span(cx.src, ta3.s, ta3.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+      ta3 = call_targ_span(cx, ta3.s, ta3.n)
     }
     ## IMPLICIT type-arg (`hash(key)`, T omitted): infer T from the value arg's type; erase nothing.
     gdd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
@@ -23384,7 +23432,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## The mono pre-pass performs the matching transitive collection so the `__<concrete>`
         ## instance is defined. (Fires only inside an instance with a type-param arg — src/ has no
         ## such nested call, so it never fires there → fixpoint-neutral.)
-        ta = subst_targ_span(cx.src, ta.s, ta.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+        ta = call_targ_span(cx, ta.s, ta.n)
         ## SECOND type-param (`map(T, U, …)`): read its type-arg + skip position; erase BOTH args.
         ## `skip2 = -1` for a single-type-param callee → byte-identical single-tag path.
         ntpc := tparam_count(cx.decls, gi, cx.src, a)
@@ -23403,7 +23451,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
           ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-          ta2 = subst_targ_span(cx.src, ta2.s, ta2.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+          ta2 = call_targ_span(cx, ta2.s, ta2.n)
         }
         ## THIRD type-param (`Result::map(T, E, U, …)`): its type-arg + skip; erase all three leading args.
         mut ta3 := CSpan(s = 0, n = 0)
@@ -23412,7 +23460,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
           ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-          ta3 = subst_targ_span(cx.src, ta3.s, ta3.n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+          ta3 = call_targ_span(cx, ta3.s, ta3.n)
         }
         ## IMPLICIT payload type-arg (derive's enum `hash(p)`): a single-type-param generic called with
         ## the current arm's payload binding as its ONLY arg — the type-arg is IMPLICIT (the payload's
