@@ -6017,6 +6017,61 @@ limit_scope_multi() {
   if [ "$got" = 0 ]; then echo "ok   limit_scope_multi: per-file (B not restricted by A no_comptime)"; else echo "FAIL limit_scope_multi: check rc=$got want 0"; fail=1; fi
 }
 
+## Programs held here and not in test/: the shared IR does not build all their functions yet, and a corpus
+## fixture would raise the ceiling of functions on the legacy x86_64 emitter (epic #1992). Build the program
+## file <path>, or the package directory <path>, run it, and compare its exit code with <want>.
+held_run_x86() { # name, want, path
+  local got bin="$3/target/debug/prog"
+  if [ -d "$3" ]; then
+    cat > "$3/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+    ( cd "$3" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL $1: build"; fail=1; return; }
+  else
+    bin="$3.bin"
+    "$CC" "$3" > "$3.s" 2>/dev/null && as "$3.s" -o "$3.o" && ld "$3.o" -o "$bin" 2>/dev/null || { echo "FAIL $1: build"; fail=1; return; }
+  fi
+  _e2e_exec "$bin" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "$1" "$got"; then return; fi
+  if [ "$got" = "$2" ]; then echo "ok   $1: $got"; else echo "FAIL $1: got $got want $2"; fail=1; fi
+}
+
+## Issue #2395 — in a package, `size(T)`, `align(T)`, `T.size()` and `typeinfo(T)` on the enclosing
+## function's own type parameter are type queries (Comptime §3.2, Memory §4.3). The package walk that
+## refuses an undeclared name there took the parameter for one and refused every such generic; the same
+## text as a single file passed. An undeclared name is still refused (`scripts/e2e.sh`, issue 11).
+issue2395_size_type_param_test() {
+  local d="$T/issue2395_size_type_param_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue2395_size_type_param: scratch"; fail=1; return; }
+  cat > "$d/src/main.al" <<'EOF'
+Three := struct { a : u64, b : u64, c : u64 }
+here := fn(T : type) -> usize { return size(T) }
+main := fn() -> u64 {
+  if q::width(Three) != 24 { return 1 }
+  if q::method(u16) != 2 { return 2 }
+  if q::edge(u32) != 4 { return 3 }
+  if q::second(u64, Three) != 16 { return 4 }
+  if q::fields(Three) != 3 { return 5 }
+  if here(u8) != 1 { return 6 }
+  return 42
+}
+EOF
+  cat > "$d/src/q.al" <<'EOF'
+pub width := fn(T : type) -> usize { return size(T) }
+pub method := fn(T : type) -> usize { T.size() }
+pub edge := fn(T : type) -> usize { n := align(T); return n }
+pub second := fn(T : type, U : type) -> usize { size(U) - size(T) }
+pub fields := fn(T : type) -> usize {
+  mut n : usize = 0
+  comptime for f in typeinfo(T).fields { n = n + 1 }
+  return n
+}
+EOF
+  held_run_x86 issue2395_size_type_param 42 "$d"
+}
+
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
 ## is not also a module by its own stem" (spec `b4e7979`, `spec/120-tooling.md:404`-`:408`; Manifest
@@ -10440,6 +10495,7 @@ run named_args 42
 build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
+issue2395_size_type_param_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42
 run_x86 raw_asm_exit 42

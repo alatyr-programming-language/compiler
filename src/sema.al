@@ -10268,6 +10268,8 @@ sema_package_type_builtin_arg_bad := fn(e : ptr(Expr), decls : ptr(rt::Vec), src
   ev := expr_var_span(e)
   if ev.n == 0 { return 0 }
   if sema_gref_split(src, ev.s, ev.n).qual { return 0 }
+  ## A `T : type` parameter of the function whose body is walked is a type there (#2395).
+  if sema_tparam_named(SEMA_DECL_PARAMS, src, ev.s, ev.n) { return 0 }
   if not type_name_known(decls, src, ev.s, ev.n) { return ev.s }
   0
 }
@@ -23954,6 +23956,7 @@ sema_vis_all_bodies := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::A
     if is_lib_module(src, d.mod_start, d.mod_len)
        and (not sema_is_ambient_nested(src, d.mod_start, d.mod_len) or sema_module_in_package(src, d.mod_start, d.mod_len))
        and not guard_is_false(d, src) {
+      SEMA_DECL_PARAMS = d.params_head
       if d.kind == 1 or d.kind == 4 or d.kind == 5 {
         mut fw := 0
         mut fs := 0
