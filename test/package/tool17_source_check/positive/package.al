@@ -8,6 +8,5 @@ app := Package(
     env = Env.gnu,
     container = Container.elf,
     kind = Kind.source,
-    output = "source-check",
   )],
 )

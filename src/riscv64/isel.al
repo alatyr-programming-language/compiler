@@ -570,9 +570,16 @@ sr_call := fn(in out sb : rt::StrBuf, x : SrX, ip : ptr(mut ir::IrInst)) -> bool
     None => { false }
   }
 }
+## The `write(2, msg, len)` and `exit(1)` of a `panic` (`ir::i_panic_call`), at RISC-V's own numbers, 64 and 93.
+sr_panic_call := fn(in out sb : rt::StrBuf, x : SrX, ip : ptr(mut ir::IrInst)) -> bool {
+  sr_args(sb, x, ip)
+  if ir::i_n(ip) == 1 { sr_put(sb, "  li a7, 93\n  ecall\n") } else { sr_put(sb, "  li a7, 64\n  ecall\n") }
+  true
+}
 ## `%r = syscall %nr(args…)` (ABI §5): the Linux RISC-V system-call convention — the number in a7, up to
 ## six arguments in a0..a5, `ecall`, the result in a0 (re-canonicalized from the destination's type).
 sr_syscall := fn(in out sb : rt::StrBuf, x : SrX, ip : ptr(mut ir::IrInst)) -> bool {
+  if ir::i_panic_call(ip) { return sr_panic_call(sb, x, ip) }
   n := ir::i_n(ip)
   if n > 6 { return false }
   if not sr_lda(sb, "a7", ip) { return false }

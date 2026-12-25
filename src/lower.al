@@ -11675,6 +11675,7 @@ emit_xmmreg := fn(in out sb : strbuf::StrBuf, i : usize) {
 ## (the established convention), words 3-6 ride the caller-saved %r8/%r9/%r10/%r11 — safe because
 ## the deliver (at the callee's return) and the receive (right after the `call`) are adjacent with
 ## no intervening clobber. Emitted directly (not a `str` return — see `emit_argreg`).
+RETREG_COUNT : usize = 7   ## how many registers `emit_retreg` names
 emit_retreg := fn(in out sb : strbuf::StrBuf, k : usize) {
   match k {
     0 => { push_str(sb, "%rax") }
@@ -32973,12 +32974,18 @@ stmt_may_early_exit := fn(h : ptr(mut Stmt), src : ptr(u8), a : rt::Arena) -> bo
 ## ledger — it decrements `cx.defer_n` as it emits and ends with `cx.defer_n == boundary` — so a
 ## block-defer's own statements (emitted via `emit_stmts`) see a consistent ledger. A call to the chain
 ## emits NOTHING when the block owed nothing (`cx.defer_n <= boundary`). The cleanup actions are calls
-## that clobber the return registers, so the delivered result (%rax, and %rdx for a 2-register aggregate/
-## str return; the float return's bits also live in %rax here) is saved across them (2 pushes keep 16-byte
-## stack alignment).
+## that clobber the return registers, and a `defer` MUST NOT change the computed result (Memory §5.8), so
+## EVERY register a result can travel in (`emit_retreg` 0..6; a float's bits and a hidden result pointer
+## are in %rax here) is saved across them. %rsp is then aligned to 16 and its old value kept on top: a
+## `break x` has pushed its value and a `?` may leave operands behind, so the residue is not known here.
 emit_defer_chain := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize, boundary : usize) {
   if cx.defer_n <= boundary { return }
-  push_str(sb, "  pushq %rax\n  pushq %rdx\n")
+  for k in 0..RETREG_COUNT {
+    push_str(sb, "  pushq ")
+    emit_retreg(sb, k)
+    push_str(sb, "\n")
+  }
+  push_str(sb, "  movq %rsp, %rax\n  andq $-16, %rsp\n  pushq %rax\n  pushq %rax\n")
   while cx.defer_n > boundary {
     cx.defer_n = cx.defer_n - 1
     j := cx.defer_n
@@ -32998,7 +33005,12 @@ emit_defer_chain := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena
       push_str(sb, "  popq %rax\n")       ## discard it (a defer's result is ignored, Memory §5.8)
     }
   }
-  push_str(sb, "  popq %rdx\n  popq %rax\n")
+  push_str(sb, "  popq %rax\n  movq %rax, %rsp\n")
+  for k in 0..RETREG_COUNT {
+    push_str(sb, "  popq ")
+    emit_retreg(sb, RETREG_COUNT - 1 - k)
+    push_str(sb, "\n")
+  }
   if cx.ret_float { push_str(sb, "  movq %rax, %xmm0\n") }
 }
 

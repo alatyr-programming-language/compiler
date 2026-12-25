@@ -609,10 +609,17 @@ sa_bswap := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
   if not sa_canon(sb, "x11", "w11", "x9", "w9", ty, ir::i_sg(ip)) { return false }
   sa_st11(sb, ip)
 }
+## The `write(2, msg, len)` and `exit(1)` of a `panic` (`ir::i_panic_call`), at AArch64's own numbers, 64 and 93.
+sa_panic_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
+  sa_args(sb, x, ip)
+  if ir::i_n(ip) == 1 { sa_put(sb, "  mov x8, #93\n  svc #0\n") } else { sa_put(sb, "  mov x8, #64\n  svc #0\n") }
+  true
+}
 ## `%r = syscall %nr(args…)` (ABI §5): the Linux AArch64 system-call convention — the number in x8,
 ## up to six arguments in x0..x5, `svc #0`, the result in x0 (re-canonicalized from the destination's
 ## type, as a call's is).
 sa_syscall := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
+  if ir::i_panic_call(ip) { return sa_panic_call(sb, x, ip) }
   n := ir::i_n(ip)
   if n > 6 { return false }
   if not sa_lda(sb, "x8", ip) { return false }
