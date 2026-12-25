@@ -856,7 +856,7 @@ mut A64_INST_TS2 : [usize; 512] = [0; 512]
 mut A64_INST_TL2 : [usize; 512] = [0; 512]
 mut A64_INST_TS3 : [usize; 512] = [0; 512]
 mut A64_INST_TL3 : [usize; 512] = [0; 512]
-mut A64_INST_N := 0
+mut A64_INST_N : usize = 0
 ## The emitted FLOAT-LITERAL pool for the current program: the source offsets whose
 ## `.Lflt<offset>: .double <text>` cell has ALREADY been written, `A64_FLT_N` live entries.
 ##
@@ -879,10 +879,10 @@ mut A64_INST_N := 0
 ## is exactly the status quo — both are loud, and the loud failure that keeps working programs working
 ## wins.
 mut A64_FLT_OFF : [usize; 1024] = [0; 1024]
-mut A64_FLT_N := 0
+mut A64_FLT_N : usize = 0
 ## True when `off` has NOT been emitted yet, recording it; false when this cell is already in the pool.
 a64_flt_first := fn(off : usize) -> bool {
-  mut i := 0
+  mut i : usize = 0
   mut found := false
   while i < A64_FLT_N {
     if A64_FLT_OFF[i] == off { found = true }
@@ -1972,7 +1972,7 @@ a64_array_nel := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl 
 ## by default, cleared inside an `unchecked` scope (the `Expr::Unchecked` arm saves/clears/restores it),
 ## so a bounds guard is present in checked code and comptime-absent under `unchecked`. A separate global
 ## because the native backends run their own emit (they do not route through `lower.al`).
-mut A64_CHK := true
+mut A64_CHK : bool = true
 ## FN-return float flag (§8 float ABI): set per-fn in emit_a64_fn to whether the fn returns f64/f32, read
 ## by emit_a64_epilogue to move the result bits x0 → d0 (the SysV float return register) before `ret`.
 ## A module global (the A64_CHK pattern) to avoid threading a param through emit_a64_stmts/match_arms.
@@ -2052,7 +2052,7 @@ mut A64_ARM_VL := 0
 ## The active arm-binding stack. emit_a64_match_arms passes only the innermost Bind list to recursive
 ## emitters, while a nested payload body can still refer to an outer binding. Keep each outer list and
 ## its frame base available for the Var resolver; direct inner bindings retain shadowing precedence.
-mut A64_BIND_DEPTH : i64 = 0
+mut A64_BIND_DEPTH : usize = 0
 mut A64_BIND_HEADS : [Option(ptr(mut Bind)); 32] = [Option.None; 32]
 mut A64_BIND_BASES : [i64; 32] = [0; 32]
 
@@ -2216,7 +2216,7 @@ emit_a64_print_template := fn(in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u
   raw := str_at((src + ss), sl * 4 + 16)
   firstarg := deref(arg_at(ah, "argument list ended early"))
   mut argp : Option(ptr(mut Arg)) = firstarg.next
-  mut k := 0
+  mut k : usize = 0
   mut dpos : usize = 0
   mut runstart : usize = 0
   while dpos < sl {
@@ -2950,7 +2950,7 @@ a64_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
 ## type-arg text). The 2nd/3rd spans are read from the resolver's OUT globals (set by the immediately
 ## preceding a64_resolve_typearg). Bounded by the array size.
 a64_inst_add := fn(src : ptr(u8), gi : usize, ts : usize, tl : usize) {
-  mut i := 0
+  mut i : usize = 0
   mut found := false
   while i < A64_INST_N {
     same0 := A64_INST_GI[i] == gi and streq(src, A64_INST_TS[i], A64_INST_TL[i], ts, tl)
@@ -6765,12 +6765,12 @@ emit_a64_store_payload_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBu
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  brk #0 // a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  brk #0 // a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -6904,12 +6904,12 @@ emit_a64_store_payload_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::St
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  brk #0 // a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  brk #0 // a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -7955,7 +7955,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             mut alitbyte := false
             if alitok {
               ag0 := ex_array_lit_ehead(v)
-              if ag0 != 0 {
+              if arg_any(ag0) {
                 albe := array_lit_byte_elem(decls, src, v, a)
                 if albe.n != 0 {
                   alitbyte = true
@@ -9526,7 +9526,7 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   ## emit one monomorphized instance per RECORDED (generic-fn, type) pair, with the instance
   ## substitution active (A64_SUB_ITS/ITL); `emit_a64_fn` skips the leading type-param. The loop
   ## re-reads `A64_INST_N` so instances discovered while emitting an earlier instance are also emitted.
-  mut mi := 0
+  mut mi : usize = 0
   while mi < A64_INST_N {
     mgi := A64_INST_GI[mi]
     A64_SUB_ITS = A64_INST_TS[mi]

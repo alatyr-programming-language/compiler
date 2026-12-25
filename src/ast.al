@@ -327,7 +327,8 @@ pub assign_is_reassign := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
   p := ast_skip_trivia(src, end, ns + nl)
   if ast_scan_has(src, end, p, ":") { return false }
-  if compound_assign_op_at(src, ns, nl).len != 0 { return true }
+  op := compound_assign_op_at(src, ns, nl)
+  if op.len != 0 { return true }
   if ast_scan_has(src, end, p, "=") and ast_scan_has(src, end, p + 1, "=") == false { return true }
   false
 }

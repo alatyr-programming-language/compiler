@@ -523,7 +523,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if rcv_full_pp.n != 0 {
           rcb := base_type_name(src, rcv_full_pp.s, rcv_full_pp.n)
           gi = recv_redirect_generic(decls, src, gi, nargs, rcb.s, rcb.n, a)
-        }
+        } else { gi = recv_read_redirect(decls, src, gi, cs, cl, nargs, args_head, penv, a) }
       }
       ## GENERIC OVERLOAD SET (#472) — MIRROR the emit side exactly, so the instance this pre-pass
       ## records is the one the emitted call names. The receiver redirect above reads arg 0, which
@@ -561,7 +561,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if ntpc >= 3 { ta3 = type_arg_full_at(args_head, tparam_idx3(decls, gi, src, a), decls, src, a) ; if is_fn_name(decls, src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) } }
         ## IMPLICIT type-arg (`hash(key)` — T omitted): the call passes only value args. Infer T from
         ## the value arg's declared type in the enclosing params; the worklist substitutes K→concrete.
-        gdc : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
+        gdc : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
         if ntpc == 1 and gdc.arity != 0 and nargs == gdc.arity - ntpc {
           it := infer_implicit_pre(gi, args_head, penv, decls, src, a)
           if it.n != 0 { ta = it }
