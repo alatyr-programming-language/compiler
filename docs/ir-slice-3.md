@@ -273,6 +273,10 @@ Stacked on `c67cfa8`.
   element `N`; a tuple of different component types is a frame object of its own (`ib_tup_layout`), each
   component at its Types §6.1 offset. Both are built from a literal; copying a tuple, and writing a struct
   or enum component of a mixed one, is refused (#2417).
+- **`for x in xs`** over an array the builder lays out (a local, an array parameter, an array field) is the
+  loop a view's `for` is, from the array's own address and its comptime length (`ib_bs_for_arr`). The array is
+  not copied, so a write to an element the loop has not reached is seen (Control Flow §6). `x` is the loaded
+  scalar, or a copy of a struct or enum element in one frame object.
 - **Outside**: global arrays beyond §7.1, slices and `str` as two-word aggregates (next PR), arrays of
   structs, nested arrays, `size(xs)`/`align(xs)` of an array.
 

@@ -232,6 +232,7 @@ aarch64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
 aarch64	test/ir_field_ptr_call.al	run/133	#1863
 aarch64	test/ir_field_ptr_prefix.al	run/133	#1863
 aarch64	test/ir_global_bool_cells.al	run/133	#1188
+aarch64	test/ir_for_array_local.al	run/133	#1201
 aarch64	test/ir_global_folded_read.al	run/133	#1191
 aarch64	test/ir_global_word_cells.al	run/133	#1189
 aarch64	test/ir_if_str.al	run/133	#1184
@@ -898,6 +899,7 @@ riscv64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
 riscv64	test/ir_field_ptr_call.al	run/133	#1863
 riscv64	test/ir_field_ptr_prefix.al	run/133	#1863
 riscv64	test/ir_global_bool_cells.al	run/133	#1188
+riscv64	test/ir_for_array_local.al	run/133	#1201
 riscv64	test/ir_global_folded_read.al	run/133	#1191
 riscv64	test/ir_global_word_cells.al	run/133	#1189
 riscv64	test/ir_if_str.al	run/133	#1184
@@ -1568,6 +1570,7 @@ wasm	test/ir_field_ptr_agg_prefix.al	run/134	#1188
 wasm	test/ir_field_ptr_call.al	run/134	#1863
 wasm	test/ir_field_ptr_prefix.al	run/134	#1863
 wasm	test/ir_global_bool_cells.al	run/134	#1188
+wasm	test/ir_for_array_local.al	run/134	#1201
 wasm	test/ir_global_folded_read.al	run/134	#1961
 wasm	test/ir_global_word_cells.al	run/134	#1197
 wasm	test/ir_if_str.al	run/134	#1184

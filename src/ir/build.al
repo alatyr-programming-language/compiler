@@ -10682,7 +10682,7 @@ ib_bs_for := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns :
 ## The view is evaluated once, before the loop, into an object the body cannot re-point (a view local's
 ## re-pointing is refused). `i < n` holds at the read, so it owes no `bound`.
 ib_bs_for_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, it : ptr(Expr), body : Option(ptr(mut Stmt))) {
-  if not ib_is_view_expr(bp, a, it) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  if not ib_is_view_expr(bp, a, it) { ib_bs_for_arr(bp, a, h, ns, nl, it, body); return }
   wo : Option(IbVObj) = ib_view_value(bp, a, it, Option(IbVEl).None)
   ## A `for` over a `str` is not built: what it visits (bytes or code points) is not this slice's.
   match wo {
@@ -10691,20 +10691,64 @@ ib_bs_for_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   }
 }
 ib_bs_for_view_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, w : IbVObj, body : Option(ptr(mut Stmt))) {
-  ## The element binding's type is sema's record of `x`, which must be the view's element type.
-  xko : Option(IbKS) = ib_bind_ty(bp, h, ns)
-  match xko {
-    Some(xk) => { if not ib_ks_eq(xk, IbKS(ty = w.ty, sg = w.sg)) { ib_refuse_stmt(bp, h, NyWhy.NwDisagree); return } }
-    None => { return }
-  }
+  if not ib_for_el_ty(bp, h, ns, IbKS(ty = w.ty, sg = w.sg)) { return }
   pv := ib_load_field(bp, a, w.fr, ib_view_ptr_fld())
   nv := ib_load_field(bp, a, w.fr, ib_view_len_fld())
+  ib_bs_for_run(bp, a, ns, nl, nv, ib_for_el(pv, w.ty, w.sg, w.stride), body)
+}
+## Whether the element binding's type, sema's record of `x`, is the element type `k` of what the `for`
+## visits; refuses the statement when it is not.
+ib_for_el_ty := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), ns : usize, k : IbKS) -> bool {
+  xko : Option(IbKS) = ib_bind_ty(bp, h, ns)
+  match xko {
+    Some(xk) => { if ib_ks_eq(xk, k) { return true }; ib_refuse_stmt(bp, h, NyWhy.NwDisagree) }
+    None => {}
+  }
+  false
+}
+## The loop over the `n` elements `el` describes, from index 0.
+ib_bs_for_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, n : VRegId, el : IbForEl, body : Option(ptr(mut Stmt))) {
   k := ib_ks_i64(Sgn.SgU)
   zv := ib_konst(bp, a, k, 0)
   iv := ib_fresh(bp, a, k)
   ib_mov(bp, a, iv, zv)
-  el := IbForEl(p = pv, ty = w.ty, sg = w.sg, stride = w.stride)
-  ib_bs_for_on(bp, a, ns, nl, IbPair(l = iv, r = nv), body, Option(IbForEl).Some(el))
+  ib_bs_for_on(bp, a, ns, nl, IbPair(l = iv, r = n), body, Option(IbForEl).Some(el))
+}
+## `for x in xs` over a fixed array the builder lays out: a local, an array parameter, an array field.
+## The loop is the view's, from the array's own address and its comptime length. The array is not copied:
+## `iter` borrows its receiver (Control Flow §6; Stdlib appendix §2.4). `x` is a copy of the element, a
+## struct or enum one in one object the function reuses for every step.
+ib_bs_for_arr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, it : ptr(Expr), body : Option(ptr(mut Stmt))) {
+  apo : Option(IbArrAt) = ib_arr_place(bp, a, it)
+  match apo {
+    Some(ap) => {
+      if not ib_for_el_ty(bp, h, ns, ib_arr_at_ks(ap)) { return }
+      p := ib_arr_addr(bp, a, ap)
+      n := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(ap.n))
+      ib_bs_for_run(bp, a, ns, nl, n, ib_for_el(p, ap.ty, ap.sg, ap.stride), body)
+      return
+    }
+    None => {}
+  }
+  gpo : Option(IbAgAt) = ib_agarr_place(bp, a, it)
+  match gpo {
+    Some(gp) => {
+      st : IbSt = ib_agat_el(gp)
+      p := ib_addr_obj(bp, a, gp.fr)
+      n := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(gp.n))
+      mut el := ib_for_el(p, Kty.KNone, Sgn.SgNone, gp.stride)
+      el.fr = ib_new_obj(bp, a, st)
+      el.di = st.di
+      el.s = st.s
+      el.n = st.n
+      el.size = st.size
+      el.align = st.align
+      ib_bs_for_run(bp, a, ns, nl, n, el, body)
+      return
+    }
+    None => {}
+  }
+  ib_refuse_stmt(bp, h, NyWhy.NwOutside)
 }
 ## The induction variable, holding `lo`, and the end, holding `hi`, both at the binding's type.
 ib_for_bounds := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, lo : ptr(Expr), hi : ptr(Expr)) -> Option(IbPair) {
@@ -10721,10 +10765,15 @@ ib_for_bounds := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), 
   ib_mov(bp, a, endv, ev)
   Option(IbPair).Some(IbPair(l = iv, r = endv))
 }
-## The element a `for` over a view binds (#1622): element `i` of the run at `p`, `stride` bytes apart.
-IbForEl := struct { p : VRegId, ty : Kty, sg : Sgn, stride : usize }
+## The element a `for` over a view or an array binds (#1622): element `i` of the run at `p`, `stride` bytes
+## apart. A scalar one is loaded at `ty`; one of struct or enum type (`size != 0`, the type flat, #912) is
+## copied into the object `fr`.
+IbForEl := struct { p : VRegId, ty : Kty, sg : Sgn, stride : usize, fr : FrameId, di : usize, s : usize, n : usize, size : usize, align : usize }
+ib_for_el := fn(p : VRegId, ty : Kty, sg : Sgn, stride : usize) -> IbForEl {
+  IbForEl(p = p, ty = ty, sg = sg, stride = stride, fr = FrameId(0), di = 0, s = 0, n = 0, size = 0, align = 0)
+}
 ## The loop of a range `for` (`el` None: `ns` is bound to the induction variable) or of a `for` over a
-## view (`el`: `ns` is bound to the element the induction variable indexes).
+## view or an array (`el`: `ns` is bound to the element the induction variable indexes).
 ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, pr : IbPair, body : Option(ptr(mut Stmt)), el : Option(IbForEl)) {
   f := ib_b_f(bp)
   iv := pr.l
@@ -10747,8 +10796,13 @@ ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
     Some(fe) => {
       q := ib_gep(bp, a, fe.p, iv, fe.stride)
       oq := o_vreg(q)
-      xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
-      ib_bind(bp, a, ns, nl, xv)
+      if fe.size != 0 {
+        ib_copy_into(bp, a, fe.fr, oq, fe.size)
+        ib_bind_agg(bp, a, ns, nl, fe.fr, IbSt(di = fe.di, s = fe.s, n = fe.n, size = fe.size, align = fe.align))
+      } else {
+        xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
+        ib_bind(bp, a, ns, nl, xv)
+      }
     }
     None => { ib_bind(bp, a, ns, nl, iv) }
   }
