@@ -940,6 +940,12 @@ edits afterwards; the builder reads it in the copy the driver kept (`sema::set_c
 differs, then one unsigned comparison: of those two bytes, or of the lengths when one view is a prefix of
 the other (`ib_bx_str_order`). A view of another element type is refused.
 
+A `mut` module array of `bool` is read and written like one of words (#2393): each element is a word that
+holds 0 or 1. So is a `mut` module array of `Option(ptr(T))` whose elements all start as `Option.None`
+(`lower_layout::global_folded_array_cells`), and a word or folded array field in the word prefix of a struct
+behind a pointer (`ib_prefix_arr`, `ib_fcells`). x86_64 alone: the twins do not lay these elements out so,
+and a function that touches one is marked `ir::fn_agg_field`.
+
 A **qualified callee** (`m::f(…)`) that the front half did not rewrite to a declaration's name span is
 taken from the resolver x86's own call emission uses, `lower::resolve_callee_idx`, which is what
 `emit_mangled_call` binds the path to (#1744). That happens on x86, in the compiler's own build, in

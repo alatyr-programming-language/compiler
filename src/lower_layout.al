@@ -4634,6 +4634,43 @@ pub global_word_array_cells := fn(d : Decl) -> i64 {
   if n == 0 { return 0 - 1 }
   i64(n)
 }
+## Is `e` the bare literal `Option.None`, the all-zero word of a niche-folded cell?
+ex_is_none_lit := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+  match deref(e) {
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { np == 0 and str_at((src + es), el) == "Option" and str_at((src + vs), vl) == "None" }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Does module declaration `d` own a RUN of niche-folded cells: a `mut` global declared
+## `[Option(ptr(T)); N]` whose every initializer element is `Option.None`? x86_64's data emitter writes one
+## `.quad 0` per element, and its legacy `G[i]` reads and stores the whole word at `G + 8 * i` (Types
+## §6.2: `None` is the all-zero word). Answers the number of cells, or -1. The twins do not lay the elements
+## out so, and only x86_64's selector addresses such a global.
+pub global_folded_array_cells := fn(d : Decl, src : ptr(u8)) -> i64 {
+  if d.is_fn or d.kind != DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 { return 0 - 1 }
+  if not ast::local_is_mut(src, d.name_start) or not ex_is_array_lit(d.value) { return 0 - 1 }
+  lt := ast::local_type_span(src, d.name_start, d.name_len)
+  if lt.n == 0 or array_type_has_array_element(src, lt.s, lt.n) { return 0 - 1 }
+  es := arr_field_elem_span(src, lt.s, lt.n)
+  if es.n == 0 or not is_niche_folded(src, es.s, es.n) { return 0 - 1 }
+  mut n : i64 = 0
+  mut ag : Option(ptr(mut Arg)) = ex_array_lit_ehead(d.value)
+  loop {
+    match ag {
+      Some(aq) => {
+        aa := deref(arg_p(aq))
+        if not ex_is_none_lit(aa.e, src) { return 0 - 1 }
+        n = n + 1
+        ag = aa.next
+      }
+      None => { break }
+    }
+  }
+  if n == 0 { return 0 - 1 }
+  n
+}
 ## #1639: does module declaration `d` own a RUN of one-word cells laid down by a struct literal — a
 ## struct global whose every field initializer is a foldable word (`ex_is_foldable_word`)? The data
 ## emitters walk the literal's fields in declaration order and write ONE `.quad` per such field

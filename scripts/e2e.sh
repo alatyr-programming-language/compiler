@@ -6506,6 +6506,21 @@ ir_deref_branch_store_test() {
   legacy_reject_has ir_deref_branch_store "whole-STRUCT store through a pointer"
 }
 
+## #2393: a local array of a module array's name shadows it. The legacy emitter reads the global through the
+## local's slot, so the program is generated here and is not a corpus fixture.
+ir_cells_shadow_test() {
+  local d="$T/ir_cells_shadow"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_cells_shadow: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'mut FLAG : [bool; 4] = [true; 4]' \
+    'shadow := fn() -> bool { FLAG : [bool; 2] = [true, false]; FLAG[1] }' \
+    'main := fn() -> i64 { if shadow() { 1 } else if not FLAG[1] { 2 } else { 42 } }' > "$d/ir_cells_shadow.al"
+  local E2E_TEST="$d"
+  run ir_cells_shadow 42
+  check_ir_took ir_cells_shadow shadow main
+}
+
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
 ## the annotated local. The source is generated in this row's private scratch directory, so this is a
 ## build-only regression with no corpus fixture and no oracle delta. The diagnostic is a legacy #752
@@ -10783,6 +10798,12 @@ ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42
 check_ir_took ir_str_order lt le gt ge all ident pick main
+## #2393: an element of a module array of `bool` or `Option(ptr(T))`, and of an array field behind a pointer.
+run ir_global_bool_cells 42
+check_ir_took ir_global_bool_cells set get bits push value cget chead
+ir_cross ir_global_bool_cells 42 set push
+ir_cross ir_global_bool_cells 42 get bits value cget chead
+ir_cells_shadow_test
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
