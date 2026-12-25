@@ -81,7 +81,7 @@ pub set_cross_test_filter := fn(p : usize, n : usize) -> i64 {
 ## + `@extern("sym")` external symbol (both recover the attribute from source, no Decl field). `CSpan`
 ## is their span-result type. Reused (not duplicated) so the aarch64/x86_64 symbol rules stay identical.
 (CSpan, decl_at, decl_get, node_ptr, streq, param_find, effective_param_count, is_slice_local, arrty_nel, sub_arr_len, ann_span, expr_is_struct_lit, expr_struct_lit_ns, expr_struct_lit_nl, expr_field_base, expr_field_name_s, expr_field_name_l, expr_is_enum_lit, expr_enum_lit_ns, expr_enum_lit_nl, expr_enum_variant_ns, expr_enum_variant_nl, expr_is_str_lit, expr_str_lit_ns, expr_str_lit_nl, expr_str_lit_label, expr_call_name_ns, expr_call_name_nl, typeinfo_arg_span) := lower_ctx
-(export_name, extern_symbol, field_type_span, fixed_array_byte_return_len, fixed_array_byte_return_len_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_typearg_span, tuple_words) := lower
+(deref_arr_arm, export_name, extern_symbol, field_type_span, fixed_array_byte_return_len, fixed_array_byte_return_len_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_typearg_span, tuple_words) := lower
 
 handle_id := fn(e : ptr(Expr)) -> i64 { i64(unchecked bitcast(usize, e)) }
 
@@ -7575,10 +7575,11 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
         st := deref(stmt_p(Stmt, sq))
         match st {
           Stmt::Assign(ns, nl, v, nx) => {
-            pn := deref_arr_ptr_name(v)  ## #1828 — `t := deref(p)` takes its array type from p's annotation
+            dv := deref_arr_arm(v)  ## #1855 — an array chosen by an arm is refused as a plain `deref(p)` is
+            pn := deref_arr_ptr_name(dv)  ## #1828 — `t := deref(p)` takes its array type from p's annotation
             mut pann := CSpan(s = 0, n = 0)
             if pn.n != 0 { pann = a64_local_ann_span(body_head, src, pn.s, pn.n, a) }
-            refuse_deref_arr_copy(v, src, ns, nl, a64_local_ann_span(body_head, src, ns, nl, a), pann)  ## #1809/#1811 — a whole fixed-array deref copy is refused here, located
+            refuse_deref_arr_copy(dv, src, ns, nl, a64_local_ann_span(body_head, src, ns, nl, a), pann)  ## #1809/#1811 — a whole fixed-array deref copy is refused here, located
             ## FLAT (no nesting): a StructLit constructs fields into p's slots; an EnumLit constructs
             ## {disc, payload…}; anything else is the scalar store (PARAM > GLOBAL > LOCAL). Guards
             ## (`isslit`/`iselit`/`useframe`) keep the paths disjoint.

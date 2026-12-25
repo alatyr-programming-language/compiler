@@ -7561,6 +7561,41 @@ deref_arr_len := fn(src : ptr(u8), ats : CSpan) -> Option(u64) {
 }
 
 
+## The `deref(…)` a twin would move ONE word of when it stores the value `v`: `v` itself, or the first such
+## arm of an `if` / `match` value, whose value is its arm's (Control Flow §4, §5; #1855). A twin asks
+## `refuse_deref_arr_copy` about the answer, so an array chosen by an arm is refused like a plain one. `v`
+## comes back unchanged when no arm holds one. The arms of one value have one type, so the first stands for all.
+pub deref_arr_arm := fn(v : ptr(Expr)) -> ptr(Expr) {
+  match deref(deref_arr_value(v)) {
+    Expr::If(c, t, x) => {
+      ta := deref_arr_arm(t)
+      if is_deref_value(ta) { return ta }
+      xa := deref_arr_arm(x)
+      if is_deref_value(xa) { return xa }
+      v
+    }
+    Expr::Match(scr, arms) => {
+      mut cur : Option(ptr(mut Arm)) = arms
+      loop {
+        match cur {
+          Some(aq) => {
+            arm := deref(arm_p(aq))
+            ba := deref_arr_arm(arm.body)
+            if is_deref_value(ba) { return ba }
+            cur = arm.next
+          }
+          None => { break }
+        }
+      }
+      v
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { v }
+  }
+}
+
 ## #1811 — aarch64, riscv64 and wasm do not copy a whole fixed array out of a pointer yet: aarch64
 ## reserved the block and moved ONE word into it, a wrong value masked only by an unrelated trap. Each
 ## twin asks this at every assignment it emits, passing its own answer for the target's declared type
@@ -7877,6 +7912,180 @@ reject_deref_arr_elem := fn(src : ptr(u8), ns : usize) {
 reject_deref_arr_len := fn(src : ptr(u8), ns : usize) {
   lower_show_src_line(src, ns)
   panic("selfhost: a fixed array copied out of a pointer (`v : [T; N] = deref(p)` or `v = deref(p)`) needs its length `N` written as an integer literal on this backend (#1809): a named constant or a constant expression is not evaluated by the copy yet (#1833); refused rather than copying a guessed element count")
+}
+
+## Is the value of `e` a fixed array, by the type sema recorded for the expression (docs/ir.md §3.8)?
+## `RaUnknown` when the record does not say. The record belongs to the binding the scope of `e` names; a frame entry is found
+## by the bare name and may be another binding of it, in a block that has closed or outside a `match` arm.
+RecArr := enum { RaArray, RaOther, RaUnknown }
+x86_rec_is_array := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> RecArr {
+  sp : ir::TySpell = ir::sty_spell_get_cur(e)
+  if ir::spell_array(sp) { return RecArr.RaArray }
+  if sp.layers != 0 { return RecArr.RaOther }
+  core := deref_arr_ann_core(src, CSpan(s = sp.s, n = sp.n))
+  if core.n >= 2 and str_at((src + core.s), 1) == "[" { return if lower_layout::arrty_semi(src, core.s, core.n) != 0 { RecArr.RaArray } else { RecArr.RaOther } }
+  vt : ir::VTy = ir::sty_get_cur(e)
+  c : ir::VCls = vt.cls
+  match c {
+    VcInt | VcBool | VcPtr | VcFloat | VcLit => { return RecArr.RaOther }
+    VcAgg => {
+      if sp.n != 0 and (struct_decl_of(decls, src, sp.s, sp.n) >= 0 or enum_decl_of(decls, src, sp.s, sp.n) >= 0) { return RecArr.RaOther }
+    }
+    VcAbsent | VcUnknown => {}
+  }
+  RecArr.RaUnknown
+}
+
+## x86_64's legacy emitter copies an array out of `deref(p)` only as the whole value of the assignment. As an
+## arm of an `if` / `match` (`deref_arr_arm`) it moved one word (40 for 42, #1855), so it is refused here, located;
+## the shared IR builds the arm, and only a function it does not build arrives here.
+x86_refuse_deref_arr_arm := fn(v : ptr(Expr), cx : ptr(LCtx), ns : usize, nl : usize) {
+  dv := deref_arr_arm(v)
+  if is_deref_value(v) or not is_deref_value(dv) { return }
+  rec : RecArr = x86_rec_is_array(deref_arr_value(dv), cx.decls, cx.src)
+  match rec {
+    RaOther => { return }
+    RaArray => {}
+    RaUnknown => {
+      dt := deref_arr_decl_type(dv, cx.src, ns, nl, x86_arr_decl_span(dv, cx.slots, cx.ctslots, cx.src, ns, nl), x86_deref_arr_pointee(dv, cx.slots, cx.src))
+      if not deref_arr_shape(dv, cx.src, dt) { return }
+    }
+  }
+  lower_show_src_line(cx.src, ns)
+  panic("selfhost: the x86_64 legacy emitter does not copy a fixed array out of a pointer as the arm of an `if` or `match` (`v = if c { deref(p) } else { … }`, #1855): refused rather than moving one word of it")
+}
+
+## The first arm of the `if` / `match` value `v` that is a place (`a`, `s.f`, `m[i]`, bare or under `unchecked`),
+## else None. A `v` that is no `if` / `match` has no arm.
+place_arm := fn(v : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(deref_arr_value(v)) {
+    Expr::If(c, t, x) => {
+      match place_arm_leaf(t) { Some(p) => { return Option(ptr(Expr)).Some(p) }; None => {} }
+      place_arm_leaf(x)
+    }
+    Expr::Match(scr, arms) => {
+      mut cur : Option(ptr(mut Arm)) = arms
+      loop {
+        match cur {
+          Some(aq) => {
+            arm := deref(arm_p(aq))
+            match place_arm_leaf(arm.body) { Some(p) => { return Option(ptr(Expr)).Some(p) }; None => {} }
+            cur = arm.next
+          }
+          None => { break }
+        }
+      }
+      Option(ptr(Expr)).None
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(ptr(Expr)).None }
+  }
+}
+## The arm body `b` of `place_arm`: itself when it is a place, else its own first place arm.
+place_arm_leaf := fn(b : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(deref_arr_value(b)) {
+    Expr::Var | Expr::Field | Expr::Index => { Option(ptr(Expr)).Some(b) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { place_arm(b) }
+  }
+}
+## Is the type text `[s, s + n)` a fixed array of more than one word-sized element? A slice view is no array.
+x86_wide_array_text := fn(src : ptr(u8), ts : CSpan) -> bool {
+  core := deref_arr_ann_core(src, ts)
+  if core.n < 2 or str_at((src + core.s), 1) != "[" or lower_layout::arrty_semi(src, core.s, core.n) == 0 { return false }
+  match deref_arr_len(src, core) { Some(k) => { k != 1 }; None => { true } }
+}
+## Does the declaration of the name `[s, n)` annotate such an array?
+x86_decl_is_wide_array := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  lt := local_type_span(src, s, n)
+  x86_wide_array_text(src, CSpan(s = lt.s, n = lt.n))
+}
+## Does the frame entry of the name `[s, n)` hold such an array: an array local, or a binding declared as one?
+x86_slot_is_wide_array := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  le : Option(u64) = local_entry(cx.slots, cx.src, s, n)
+  match le {
+    Some(i) => {
+      e := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      ## A scalar element's entry records the element count in `snl` (`SlotEntry`).
+      if e.ek == 5 and not e.is_ref { return e.eek != 0 or e.estride != 1 or e.sns != 0 or e.snl != 1 }
+      x86_decl_is_wide_array(cx.src, e.ns, e.nl)
+    }
+    None => { false }
+  }
+}
+## Is the name `[s, n)`, used at its own position, bound to such an array where nothing was recorded for it? The
+## frame entry answers when its binding is in scope there, else the declaration in effect; a binding neither
+## can read (a `match` arm's) counts as one, so the assignment is refused.
+x86_name_is_wide_array := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  if not x86_slot_is_wide_array(cx, s, n) { return false }
+  le : Option(u64) = local_entry(cx.slots, cx.src, s, n)
+  match le {
+    Some(i) => {
+      e := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      if e.ns >= s or binding_in_scope_at(cx.src, e.ns, n, s) { return true }
+      de : Option(u64) = x86_decl_in_effect(cx.src, cx.ctslots, e.ns, s, n)
+      match de {
+        Some(ds) => {
+          lt := local_type_span(cx.src, usize(ds), n)
+          lt.n == 0 or x86_wide_array_text(cx.src, CSpan(s = lt.s, n = lt.n))
+        }
+        None => { true }
+      }
+    }
+    None => { false }
+  }
+}
+## Is the array the place `p` names one word, which the emitter's one-word move copies whole? The recorded text
+## says so, or the frame entry of the declaration in effect.
+x86_place_is_one_word_array := fn(cx : ptr(LCtx), p : ptr(Expr)) -> bool {
+  sp : ir::TySpell = ir::sty_spell_get_cur(p)
+  if not ir::spell_array(sp) {
+    core := deref_arr_ann_core(cx.src, CSpan(s = sp.s, n = sp.n))
+    if x86_wide_array_text(cx.src, core) { return false }
+    es := lower_layout::arr_field_elem_span(cx.src, core.s, core.n)
+    t := str_at((cx.src + es.s), es.n)
+    if t == "u64" or t == "i64" or t == "usize" or t == "isize" { return true }
+  }
+  pv := var_name_span(p)
+  if pv.n == 0 { return false }
+  le : Option(u64) = local_entry(cx.slots, cx.src, pv.s, pv.n)
+  match le {
+    Some(i) => {
+      e := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      if e.ek != 5 or e.is_ref or e.is_param or e.ns >= pv.s or x86_slot_is_wide_array(cx, pv.s, pv.n) { return false }
+      de : Option(u64) = x86_decl_in_effect(cx.src, cx.ctslots, e.ns, pv.s, pv.n)
+      match de { Some(ds) => { usize(ds) == e.ns }; None => { false } }
+    }
+    None => { false }
+  }
+}
+## The same for an arm that names an array (`v = if c { a } else { ... }`, #1992): the emitter writes an array
+## literal's elements one by one but moves one word of a place (40 for 42), so the assignment is refused. Sema's
+## record of the arm says whether the value is an array; without one the target's own declaration does, or the
+## binding in scope under the target's or the arm's name.
+x86_refuse_place_arr_arm := fn(v : ptr(Expr), cx : ptr(LCtx), ns : usize, nl : usize) {
+  match place_arm(v) {
+    Some(pa) => {
+      p := deref_arr_value(pa)
+      rec : RecArr = x86_rec_is_array(p, cx.decls, cx.src)
+      match rec {
+        RaOther => { return }
+        RaArray => { if x86_place_is_one_word_array(cx, p) { return } }
+        RaUnknown => {
+          pv := var_name_span(p)
+          own := if assign_is_decl(cx.src, ns, nl) { x86_decl_is_wide_array(cx.src, ns, nl) } else { x86_name_is_wide_array(cx, ns, nl) }
+          if not own and (pv.n == 0 or not x86_name_is_wide_array(cx, pv.s, pv.n)) { return }
+        }
+      }
+      lower_show_src_line(cx.src, ns)
+      panic("selfhost: the x86_64 legacy emitter does not copy a fixed array named by the arm of an `if` or `match` (`v = if c { a } else { … }`, #1992): refused rather than moving one word of it")
+    }
+    None => {}
+  }
 }
 
 ## The branch test over `deref_arr_copy` for the binder's and the emitter's `else if` chains.

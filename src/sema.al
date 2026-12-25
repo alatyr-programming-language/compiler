@@ -13102,7 +13102,10 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::StrLit(ls, ln, lbl, lps, lpn) => { if lpn == 0 { sema_spell_bytes_view() } else { sema_spell_none() } }
     ## a sub-slice of a view is a view of the same element type
     Expr::Slice(sb, slo, shi) => {
-      bsp : ir::TySpell = sema_spell_norm(sema_spell_child(sb, locals, nloc, decls, src, a), decls, src)
+      mut bsp : ir::TySpell = sema_spell_norm(sema_spell_child(sb, locals, nloc, decls, src, a), decls, src)
+      ## `p[lo..hi]` through a pointer is `deref(p)[lo..hi]`: one auto-deref (Types §6.4, #1835)
+      psp : ir::TySpell = sema_spell_pointee(bsp, decls, src)
+      if sema_spell_known(psp) { bsp = sema_spell_norm(psp, decls, src) }
       if sema_spell_is_view(bsp, src) { bsp }
       else {
         ## a sub-slice of an array is a view of its element type

@@ -7401,7 +7401,9 @@ issue1212_located_refusals_test() {
 ## reassignment whose declaration in effect cannot be told apart from a same-named lambda parameter
 ## (#1844 tracks copying both), including one written on its own line of a parameter list. A
 ## `[u64; 2]` local that reuses the frame slot of an earlier, out-of-scope `[u8; 16]` of the same name is
-## refused too, rather than copied into a block laid out for the other array (#1847; it answered 2).
+## refused by the legacy emitter, rather than copied into a block laid out for the other array (#1847; it
+## answered 2). The shared IR gives each array its own object and builds the program (#1819), so
+## `shared_slot` is refused under `x86-legacy` and answers 42 by default.
 ## A declaration with a `#` comment between its name and its `:` is not read past the comment (#1859):
 ## a reassignment of it is refused (the parent's one-word store was right there, 42), and so is such a
 ## declaration of an array whose value is the `deref` (it reserved no array and moved one word: the
@@ -7596,12 +7598,57 @@ issue1809_deref_arr_refusals_test() {
     '  mut w : u64 = 1115412' \
     '  rd(unchecked bitcast(usize, ptr(w)))' \
     '}' > "$d/attr_byte_reassign.al"
-  for n in struct_elem narrow_reassign named_len named_len_reassign expr_len inferred_reassign inferred_reassign_idx decl_unknown decl_unknown_param_line decl_unknown_param_list shared_slot attr_byte_reassign; do
+  # #1855: an arm that is a whole array read through a pointer. The shared IR builds it; the legacy emitter refuses it.
+  printf '%s\n' \
+    'rd := fn(h : usize) -> u64 {' \
+    '  p : ptr([u64; 2]) = unchecked bitcast(ptr([u64; 2]), h)' \
+    '  mut v : [u64; 2] = [0, 0]' \
+    '  v = if h != 0 { deref(p) } else { [1, 1] }' \
+    '  v[0] + v[1]' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  mut arr : [u64; 2] = [40, 2]' \
+    '  rd(unchecked bitcast(usize, ptr(arr)))' \
+    '}' > "$d/arm_reassign.al"
+  # #1992: an arm that names an array, in a function the shared IR does not build (a float local). The legacy
+  # emitter moved one word of it, 40 for 42.
+  printf '%s\n' \
+    'f := fn(c : bool) -> u64 {' \
+    '  z : f64 = 1.5' \
+    '  a : [u64; 3] = [40, 1, 1]' \
+    '  mut b : [u64; 3] = [0; 3]' \
+    '  b = if c { a } else { [1, 2, 3] }' \
+    '  if z > 1.0 { b[0] + b[1] + b[2] } else { 0 }' \
+    '}' \
+    'main := fn() -> u64 { f(true) }' > "$d/arm_named.al"
+  # #1995: a `bool` array through a pointer. A global's cells and a legacy body's local hold one element per word, so
+  # no emitter copies the pointee at a stride both sides share.
+  printf '%s\n' \
+    'F := [false, true, true]' \
+    'main := fn() -> u64 {' \
+    '  p : ptr([bool; 3]) = ptr(F)' \
+    '  a : [bool; 3] = deref(p)' \
+    '  if not a[0] and a[1] { 42 } else { 1 }' \
+    '}' > "$d/bool_global.al"
+  printf '%s\n' \
+    'rd := fn(p : ptr([bool; 3])) -> u64 { ' \
+    '  a : [bool; 3] = deref(p)' \
+    '  if not a[0] and a[1] and not a[2] { 42 } else { 1 }' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  x : f64 = 1.0' \
+    '  a : [bool; 3] = [false, true, false]' \
+    '  if x > 2.0 { return 9 }' \
+    '  rd(ptr(a))' \
+    '}' > "$d/bool_local.al"
+  for n in bool_global bool_local struct_elem narrow_reassign named_len named_len_reassign expr_len inferred_reassign inferred_reassign_idx decl_unknown decl_unknown_param_line decl_unknown_param_list shared_slot attr_byte_reassign arm_reassign arm_named; do
     src="$d/$n.al"; out="$d/$n.out"; err="$d/$n.err"
-    "$CC" -o "$out" "$src" >/dev/null 2>"$err"; got=$?
+    if [ "$n" = shared_slot ] || [ "$n" = arm_reassign ]; then "$CC" x86-legacy -o "$out" "$src" >/dev/null 2>"$err"; got=$?
+    else "$CC" -o "$out" "$src" >/dev/null 2>"$err"; got=$?; fi
     if [ "$got" = 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build succeeded, want a located reject"; fail=1; continue; fi
     if [ -e "$out" ]; then echo "FAIL issue1809_deref_arr_refusals($n): rejected but left an output artifact"; fail=1; continue; fi
     case "$n" in
+      bool_global|bool_local) grep -qF 'a fixed array copied out of a pointer' "$err" && grep -qF 'a : [bool; 3] = deref(p)' "$err" ;;
       struct_elem) grep -qF 'a fixed array copied out of a pointer' "$err" && grep -qF 'v : [P; 2] = deref(p)' "$err" ;;
       narrow_reassign) grep -qF 'a fixed array copied out of a pointer' "$err" && grep -qF 'v = deref(p)' "$err" ;;
       named_len) grep -qF 'needs its length' "$err" && grep -qF 'v : [u64; K] = deref(p)' "$err" ;;
@@ -7612,19 +7659,101 @@ issue1809_deref_arr_refusals_test() {
       decl_unknown) grep -qF 'could not identify it with certainty' "$err" && grep -qF 'v = deref(p)' "$err" ;;
       decl_unknown_param_line|decl_unknown_param_list) grep -qF 'could not identify it with certainty' "$err" && grep -qF 'v = deref(p)' "$err" ;;
       attr_byte_reassign) grep -qF 'laid out at another element tier or length' "$err" && grep -qF 'z = deref(b)' "$err" ;;
+      arm_named) grep -qF 'a fixed array named by the arm of an `if` or `match`' "$err" && grep -qF 'b = if c { a }' "$err" ;;
+      arm_reassign) grep -qF 'as the arm of an `if` or `match`' "$err" && grep -qF 'v = if h != 0 { deref(p) }' "$err" ;;
       shared_slot) grep -qF 'shares its frame slot with an earlier array' "$err" && grep -qF 'v = deref(p)' "$err" ;;
     esac
     if [ $? = 0 ]; then echo "ok   issue1809_deref_arr_refusals($n): refused, located"
     else echo "FAIL issue1809_deref_arr_refusals($n): rc=$got but the reason or its source line is missing"; fail=1; fi
   done
-  # comment-before-colon cases now compile successfully (#1859 fix):
-  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr; do
+  # The aarch64 and riscv64 emitters copy no array out of a pointer (#1811): the arm that moved one word is refused.
+  for n in aarch64 riscv64; do
+    out="$d/arm_reassign.$n.out"; err="$d/arm_reassign.$n.err"
+    "$CC" "$n" "$d/arm_reassign.al" >"$out" 2>"$err"; got=$?
+    if [ "$got" != 0 ] && [ ! -s "$out" ] && grep -qF 'refused rather than moving one word of it' "$err" && grep -qF 'v = if h != 0 { deref(p) }' "$err"
+    then echo "ok   issue1809_deref_arr_refusals(arm_reassign, $n): refused, located"
+    else echo "FAIL issue1809_deref_arr_refusals(arm_reassign, $n): rc=$got, want a located reject and no output"; fail=1; fi
+  done
+  # comment-before-colon cases now compile successfully (#1859 fix), and the shared IR builds shared_slot and arm_reassign:
+  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr shared_slot arm_reassign; do
     src="$d/$n.al"; out="$d/$n.out"
     "$CC" -o "$out" "$src" >/dev/null 2>&1
-    if [ $? != 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build failed, want exit 42 after #1859 fix"; fail=1; continue; fi
+    if [ $? != 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build failed, want exit 42"; fail=1; continue; fi
     "$out"; got=$?
-    if [ "$got" = 42 ]; then echo "ok   issue1809_deref_arr_refusals($n): runs, exit 42 (#1859)"
+    if [ "$got" = 42 ]; then echo "ok   issue1809_deref_arr_refusals($n): runs, exit 42"
     else echo "FAIL issue1809_deref_arr_refusals($n): got $got, want 42"; fail=1; fi
+  done
+  # #1992: the arm's type is what the scope it stands in says. An array of the same name elsewhere in the function
+  # is another binding, whether the arm, the target or the pointer has its name.
+  printf '%s\n' \
+    'f := fn(o : Option(u64), x : f64) -> u64 {' \
+    '  a : [u64; 2] = [1, 2]' \
+    '  r := match o { Some(a) => { a }; None => { 0 } }' \
+    '  if x > 2.0 { a[0] } else { r }' \
+    '}' \
+    'main := fn() -> u64 { f(Option(u64).Some(42), 1.0) }' > "$d/same_name_arm.al"
+  printf '%s\n' \
+    'f := fn(y : u64, x : f64) -> u64 {' \
+    '  mut t : u64 = 0' \
+    '  if x > 2.0 {' \
+    '    r : [u64; 2] = [1, 2]' \
+    '    t = r[1]' \
+    '  } else {' \
+    '    r : u64 = if x > 0.5 { y } else { 0 }' \
+    '    t = r' \
+    '  }' \
+    '  t' \
+    '}' \
+    'main := fn() -> u64 { f(42, 1.0) }' > "$d/same_name_target.al"
+  printf '%s\n' \
+    'f := fn(x : f64, c : bool) -> u64 {' \
+    '  mut t : u64 = 0' \
+    '  if x > 2.0 {' \
+    '    q : [u64; 2] = [1, 2]' \
+    '    p : ptr([u64; 2]) = ptr(q)' \
+    '    v : [u64; 2] = deref(p)' \
+    '    t = v[1]' \
+    '  } else {' \
+    '    y : u64 = 42' \
+    '    p : ptr(u64) = ptr(y)' \
+    '    r := if c { deref(p) } else { 0 }' \
+    '    t = r' \
+    '  }' \
+    '  t' \
+    '}' \
+    'main := fn() -> u64 { f(1.0, true) }' > "$d/same_name_ptr.al"
+  # The other way round: a word pointer of the name in a closed block does not make the array arm a word.
+  printf '%s\n' \
+    'f := fn(x : f64, c : bool) -> u64 {' \
+    '  mut t : u64 = 0' \
+    '  if x > 2.0 {' \
+    '    y : u64 = 1' \
+    '    p : ptr(u64) = ptr(y)' \
+    '    t = deref(p)' \
+    '  } else {' \
+    '    q : [u64; 2] = [40, 2]' \
+    '    p : ptr([u64; 2]) = ptr(q)' \
+    '    mut r : [u64; 2] = [0, 0]' \
+    '    r = if c { deref(p) } else { [1, 1] }' \
+    '    t = r[0] + r[1]' \
+    '  }' \
+    '  t' \
+    '}' \
+    'main := fn() -> u64 { f(1.0, true) }' > "$d/array_ptr_after_word.al"
+  for n in same_name_arm same_name_target same_name_ptr; do
+    src="$d/$n.al"; out="$d/$n.out"
+    for got in "" x86-legacy; do
+      "$CC" $got -o "$out" "$src" >/dev/null 2>&1 || { echo "FAIL issue1809_deref_arr_refusals($n${got:+, $got}): build failed, want exit 42"; fail=1; continue; }
+      "$out"; if [ $? = 42 ]; then echo "ok   issue1809_deref_arr_refusals($n${got:+, $got}): runs, exit 42"
+      else echo "FAIL issue1809_deref_arr_refusals($n${got:+, $got}): want 42"; fail=1; fi
+    done
+  done
+  for got in "" x86-legacy; do
+    if "$CC" $got -o "$d/array_ptr_after_word.out" "$d/array_ptr_after_word.al" >/dev/null 2>"$d/array_ptr_after_word.err"; then
+      echo "FAIL issue1809_deref_arr_refusals(array_ptr_after_word${got:+, $got}): build succeeded, want a located reject"; fail=1
+    elif grep -qF 'a fixed array out of a pointer as the arm of an `if` or `match`' "$d/array_ptr_after_word.err" && grep -qF 'if c { deref(p) }' "$d/array_ptr_after_word.err"
+    then echo "ok   issue1809_deref_arr_refusals(array_ptr_after_word${got:+, $got}): refused, located"
+    else echo "FAIL issue1809_deref_arr_refusals(array_ptr_after_word${got:+, $got}): the reason or its source line is missing"; fail=1; fi
   done
 }
 
@@ -11401,6 +11530,12 @@ check_ir_took issue1645_place_field_write_beside_ptr_global put_struct put_enum 
 check_ir_took issue1665_array_param_copy_beside_ptr_global rd main
 check_ir_took issue1696_place_args_beside_ptr_global by_param by_ptr by_elem main
 check_ir_took issue1837_struct_global_arg_beside_ptr_global sum twice main
+## Whole fixed arrays (and structs under `unchecked`) read through a pointer, by fixture name the issue each closes.
+check_ir_took issue1819_array_deref_into_field store lit arg main
+check_ir_took issue1835_range_through_array_ptr main
+check_ir_took issue1855_array_arm_deref again decl arm main
+check_ir_took issue1856_unchecked_deref_copy decl again arr_ main
+check_ir_took issue1665_array_param_copy_inferred rd own main
 ## #2191: a call to an `@abi(syscall)` declaration, built from the shared IR on x86_64. wasm has no
 ## system calls and refuses the program (its row is in scripts/known-deviations.tsv).
 run ir_syscall_call 42

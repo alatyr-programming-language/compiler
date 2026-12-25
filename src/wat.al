@@ -79,6 +79,7 @@ compfor_iter_arg := lower_layout::compfor_iter_arg
 fn_returns_tuple := lower::fn_returns_tuple
 tuple_typearg_span := lower::tuple_typearg_span
 tuple_words := lower::tuple_words
+deref_arr_arm := lower::deref_arr_arm
 refuse_deref_arr_copy := lower::refuse_deref_arr_copy
 (CSpan, decl_at, decl_get, node_ptr, streq, is_slice_local, arrty_nel, sub_arr_len, typeinfo_arg_span) := lower_ctx
 ## The EXACT linker symbol of a `@export("name")` attribute attached to `[name_s, name_s+name_l)`
@@ -6734,10 +6735,11 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
         st := deref(stmt_p(Stmt, sq))
         match st {
           Stmt::Assign(ns, nl, v, nx) => {
-            pn := deref_arr_ptr_name(v)  ## #1828 — `t := deref(p)` takes its array type from p's annotation
+            dv := deref_arr_arm(v)  ## #1855 — an array chosen by an arm is refused as a plain `deref(p)` is
+            pn := deref_arr_ptr_name(dv)  ## #1828 — `t := deref(p)` takes its array type from p's annotation
             mut pann := CSpan(s = 0, n = 0)
             if pn.n != 0 { pann = wat_local_ann_span(fn_head, src, pn.s, pn.n, a) }
-            refuse_deref_arr_copy(v, src, ns, nl, wat_local_ann_span(fn_head, src, ns, nl, a), pann)  ## #1809/#1811 — a whole fixed-array deref copy is refused here, located
+            refuse_deref_arr_copy(dv, src, ns, nl, wat_local_ann_span(fn_head, src, ns, nl, a), pann)  ## #1809/#1811 — a whole fixed-array deref copy is refused here, located
             if local_is_comptime(src, ns) { s = nx }
             else {
             slit := expr_struct_name(v)

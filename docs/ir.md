@@ -205,6 +205,10 @@ selector ever infers signedness, and there is no "unknown" default to drift.
   immutable scalar or struct, so its read-only cell (Memory §2.3) is laid down where its address is taken,
   once per program (#1706). A wasm global has no memory address: the wasm selector takes only a `load` or
   `store` straight at `addr @G` and declines any other use of it.
+  A **fixed-array value** is a place and a layout: a name, a field, `deref(p)` (#1819), `unchecked v`
+  (#1856), or an `if` / `match` whose taken arm is copied into a fresh object (#1855). Whoever stores or
+  passes it copies all `N` elements. `p[lo..hi]` through a pointer to an array is a view of the pointee
+  (#1835, Types §6.4). Through a pointer only a 1- or 8-byte stride is built (`ib_arr_addr_agreed`).
   A `str` literal's bytes are one more such symbol: the builder decodes the literal's escapes once into
   the program's literal table, and `addr @str<k>` names entry `k` (#1576). Each selector places those
   bytes read-only — x86_64, aarch64 and riscv64 in `.rodata` under a label of the selected function,
