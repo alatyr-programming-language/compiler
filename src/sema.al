@@ -12912,6 +12912,11 @@ sema_spell_pointee := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8))
   pn := lower_layout::ptr_target_pointee_n(src, sp.s, sp.n)
   sema_spell_norm(sema_spell_in(ps, pn, sp), decls, src)
 }
+## The type a store through the pointer `pe` writes: the pointee inside the spelling recorded for `pe`
+## (`sema_spell_record`). The IR builder asks it for `deref(pe) = v`, which has no `deref` node of its own.
+pub sema_ptr_pointee := fn(pe : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {
+  sema_spell_pointee(ir::sty_spell_get_cur(pe), decls, src)
+}
 ## What an element read of a value of type `sp` reads: an array literal's element, `[T; N]`'s and
 ## `[T]`'s `T`, `Slice(T)`'s `T`, in `sp`'s scope.
 sema_spell_elem := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {

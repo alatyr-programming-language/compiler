@@ -544,6 +544,21 @@ ib_bind := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v :
 ib_bind_typed := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v : VRegId, ts : usize, tn : usize) {
   ib_bind_push(bp, a, s, n, usize(v), 0, 0, 0, 0, ts, tn)
 }
+## Bind `[s, s+n)` to `v` when no annotation spells the binding's type: a pattern binding (`Some(p)`) or
+## `p := e`. A POINTER keeps the type sema recorded for the binding (`sty_bind_spell_get_cur`, D6), when
+## that text means the same declarations here (`ib_spell_here`), so a place through it (`deref(p).f`,
+## `deref(p) = v`) is the one an annotated `p : ptr(T)` gives. Any other value stays untyped.
+ib_bind_recorded := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v : VRegId) {
+  if kty_is_ptr(vreg_ty(ib_b_f(bp), usize(v))) {
+    rp : IbRecPt = ib_spell_here(bp, ir::sty_bind_spell_get_cur(s))
+    match rp {
+      RpType(rs) => { ib_bind_typed(bp, a, s, n, v, rs.s, rs.n); return }
+      RpForeign => {}
+      RpNone => {}
+    }
+  }
+  ib_bind(bp, a, s, n, v)
+}
 ## Bind `[s, s+n)` to the struct value whose address is in the `ptr` vreg `v` (an aggregate parameter,
 ## slice 3d), of struct type `st`.
 ib_bind_ref := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v : VRegId, st : IbSt) {
@@ -1172,6 +1187,7 @@ ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstB
   cc : Cc = ib_bin_cc(b)
   ## IR-36: an equality over views compares content, not words.
   if ib_bin_is_eqne(b) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_eq(bp, a, e, b, l, r) }
+  if cc_is_ordering(cc) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_order(bp, a, e, cc, l, r) }
   lt : VTy = sty_get_cur(l)
   rt2 : VTy = sty_get_cur(r)
   mut lv : VRegId = VRegId(0)
@@ -3513,8 +3529,12 @@ IbRecPt := enum { RpType(IbSpan), RpForeign, RpNone }
 ## A node with no record, or one in no module the file table names, is `RpNone`: never a guess (D6).
 ## Asking emits nothing.
 ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
-  bv : IbB = deref(bp)
   sp : TySpell = sty_spell_get_cur(de)
+  ib_spell_here(bp, sp)
+}
+## The type the recorded spelling `sp` names, as one the module being built may lay out (the rule above).
+ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
+  bv : IbB = deref(bp)
   f : SpellForm = sp.form
   match f { SfText => {}; SfBytesView | SfI64 | SfU8 => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
@@ -3531,6 +3551,23 @@ ib_deref_pointee_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr
   match po { Some(ps) => { return po }; None => {} }
   if ib_deref_foreign(bp, a, pe) { return Option(IbSpan).None }
   rp : IbRecPt = ib_deref_recorded(bp, de)
+  match rp {
+    RpType(rs) => { return Option(IbSpan).Some(rs) }
+    RpForeign => {}
+    RpNone => {}
+  }
+  Option(IbSpan).None
+}
+## The pointee a STORE through the pointer `pe` writes: the one its declaration spells
+## (`ib_deref_pointee`), else the one inside the type sema recorded for `pe` itself
+## (`sema::sema_ptr_pointee`) — a statement `deref(pe) = v` has no `deref` node to carry a record. Asking
+## emits nothing.
+ib_store_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) -> Option(IbSpan) {
+  po : Option(IbSpan) = ib_deref_pointee(bp, a, pe)
+  match po { Some(ps) => { return po }; None => {} }
+  if ib_deref_foreign(bp, a, pe) { return Option(IbSpan).None }
+  sp : TySpell = sema::sema_ptr_pointee(pe, ib_b_decls(bp), ib_b_src(bp))
+  rp : IbRecPt = ib_spell_here(bp, sp)
   match rp {
     RpType(rs) => { return Option(IbSpan).Some(rs) }
     RpForeign => {}
@@ -5050,7 +5087,7 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
                 ## Folded: the bound payload IS the word at byte 0 (#1576 IR-19, Types §6.2).
                 if ib_st_is_folded(bp, st) { fld = ib_folded_comp_fld() }
                 v := ib_load_at(bp, a, ofr, fld)
-                ib_bind(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), v)
+                ib_bind_recorded(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), v)
               }
               None => {
                 ## An aggregate component (`ib_variant_sub`) is taken at the match as a scalar one is
@@ -5766,7 +5803,10 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
         Expr::Var(ps, pn) => {
           bd : IbBind = ib_lookup(bp, ps, pn)
           match bd {
-            BdVal(v, vts, vtn) => { return ib_place_name(bp, a, ps, pn) }
+            BdVal(v, vts, vtn) => {
+              npl : Option(IbPlace) = ib_place_name(bp, a, ps, pn)
+              match npl { Some(np) => { return npl }; None => { return ib_deref_place(bp, a, b, pe) } }
+            }
             BdAgg(fr, sd, ts, tn) => {}
             BdMem(mf, mns) => {}
             BdMemRef(mrv, mrn) => {}
@@ -6126,6 +6166,10 @@ ib_bs_field_path_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(m
       ## is built — not the order `xs[i] = v` takes. It is not built.
       if ib_place_has_index(b) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
       plo : Option(IbPlace) = ib_place_of(bp, a, b)
+      match plo {
+        Some(pl) => {}
+        None => { if ib_b_failed(bp) or ib_bs_deref_prefix_store(bp, a, h, b, fs, fl, pv) { return } }
+      }
       ib_bs_store_field(bp, a, h, plo, fs, fl, pv)
       return
     }
@@ -6135,6 +6179,42 @@ ib_bs_field_path_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(m
       | Expr::Loop => {}
   }
   ib_refuse_stmt(bp, h, NyWhy.NwOutside)
+}
+## `deref(pe).f = v` when no place reaches the pointee whole: the `ib_bs_prefix_store` rule for a pointer
+## expression, whose pointee is `ib_deref_pointee_of`. The pointer is evaluated first, once, then the
+## value, as through a place. Answers whether it handled the statement.
+ib_bs_deref_prefix_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), b : ptr(Expr), fs : usize, fl : usize, fv : ptr(Expr)) -> bool {
+  match deref(b) {
+    Expr::Deref(pe) => {
+      po : Option(IbSpan) = ib_deref_pointee_of(bp, a, b, pe)
+      match po {
+        Some(ps) => {
+          fo : Option(IbFld) = ib_prefix_field(bp, a, ps.s, ps.n, fs, fl)
+          match fo {
+            Some(fld) => {
+              pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
+              match pvo {
+                Some(pv) => {
+                  fn_set_agg_field(ib_b_f(bp))
+                  vo : Option(VRegId) = ib_value_ctx(bp, a, fv, IbKS(ty = fld.ty, sg = fld.sg))
+                  match vo { Some(v) => { ib_store_slot(bp, a, o_vreg(pv), fld, v) }; None => {} }
+                }
+                None => {}
+              }
+              return true
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  false
 }
 ib_bs_store_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), plo : Option(IbPlace), fs : usize, fl : usize, fv : ptr(Expr)) {
   match plo {
@@ -7698,6 +7778,67 @@ ib_bx_str_eq := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : A
   ib_plain(bp, a, Op.OpEnd)
   Option(VRegId).Some(neg)
 }
+## `a < b`, `<=`, `>`, `>=` of two `str` views (Stdlib appendix §2.6 `Ord`, §3.6): lexicographic over the
+## bytes, each compared unsigned; where one is a prefix of the other, the shorter is the lesser. Both
+## operands are evaluated, left then right, then the two words the predicate compares are chosen: the
+## lengths, unless a byte differs, and then those bytes:
+##   ca = la; cb = lb; i = 0
+##   block X { loop T { if i >= la { br X }; if i >= lb { br X }
+##     if load u8 [gep pa, i, 1] != load u8 [gep pb, i, 1] { ca = that; cb = that; br X }; i = i + 1; br T } }
+##   ca <cc> cb, unsigned
+## Both guards hold at each read, so the reads are in the views and `i + 1` cannot overflow (V10). A view
+## of anything but `str` is refused.
+ib_bx_str_order := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cc : Cc, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
+  lo : Option(IbStrW) = ib_str_words(bp, a, e, l, Option(IbVEl).None)
+  mut lw : IbStrW = IbStrW(p = VRegId(0), n = VRegId(0))
+  match lo { Some(x) => { lw = x }; None => { return Option(VRegId).None } }
+  ro : Option(IbStrW) = ib_str_words(bp, a, e, r, Option(IbVEl).Some(ib_str_el()))
+  mut rw : IbStrW = lw
+  match ro { Some(y) => { rw = y }; None => { return Option(VRegId).None } }
+  f := ib_b_f(bp)
+  u := ib_ks_i64(Sgn.SgU)
+  ca := ib_fresh(bp, a, u)
+  cb := ib_fresh(bp, a, u)
+  ib_mov(bp, a, ca, lw.n)
+  ib_mov(bp, a, cb, rw.n)
+  iv := ib_konst(bp, a, u, 0)
+  lx := new_label(f)
+  lt := new_label(f)
+  i1 := e_open(f, a, Op.OpBlock, lx)
+  i2 := e_open(f, a, Op.OpLoop, lt)
+  ib_str_order_guard(bp, a, iv, lw.n, lx)
+  ib_str_order_guard(bp, a, iv, rw.n, lx)
+  byte := IbFld(off = ByteOff(0), ty = Kty.KI8, sg = Sgn.SgU, be = false)
+  qa := ib_gep(bp, a, lw.p, iv, 1)
+  xa := ib_load_at(bp, a, o_vreg(qa), byte)
+  qb := ib_gep(bp, a, rw.p, iv, 1)
+  xb := ib_load_at(bp, a, o_vreg(qb), byte)
+  diff := ib_fresh(bp, a, ib_bool_ks())
+  i3 := e_cmp(f, a, Cc.CcNe, Sgn.SgNone, Kty.KI8, diff, o_vreg(xa), o_vreg(xb))
+  ib_open_if(bp, a, diff)
+  wa := ib_ext_to(bp, a, xa, u)
+  wb := ib_ext_to(bp, a, xb, u)
+  ib_mov(bp, a, ca, wa)
+  ib_mov(bp, a, cb, wb)
+  ib_br(bp, a, lx)
+  ib_plain(bp, a, Op.OpElse)
+  ib_plain(bp, a, Op.OpEnd)
+  step := ib_proven(bp, a, Op.OpAdd, u, iv, o_imm(1))
+  ib_mov(bp, a, iv, step)
+  ib_br(bp, a, lt)
+  ib_plain(bp, a, Op.OpEnd)
+  ib_plain(bp, a, Op.OpEnd)
+  res := ib_fresh(bp, a, ib_bool_ks())
+  i4 := e_cmp(f, a, cc, Sgn.SgU, Kty.KI64, res, o_vreg(ca), o_vreg(cb))
+  Option(VRegId).Some(res)
+}
+## `if i >= n { br X }` of the loop above.
+ib_str_order_guard := fn(bp : ptr(mut IbB), in out a : rt::Arena, iv : VRegId, n : VRegId, lx : LabelId) {
+  f := ib_b_f(bp)
+  done := ib_fresh(bp, a, ib_bool_ks())
+  i1 := e_cmp(f, a, Cc.CcGe, Sgn.SgU, Kty.KI64, done, o_vreg(iv), o_vreg(n))
+  i2 := e_br(f, a, Op.OpBrIf, o_vreg(done), lx)
+}
 ib_bin_is_eq := fn(b : AstBin) -> bool {
   match b {
     BEq => { true }
@@ -8494,7 +8635,7 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
   Option(VRegId).Some(lv)
 }
 ## `deref(p) = v` (OP-13, Memory §1.6 "Store"; #2056): the place first — the pointer operand `pe`, any
-## operand whose declaration spells its pointee (`ib_deref_pointee`: a pointer name, a call, a field, a
+## operand whose pointee is spelled or recorded (`ib_store_pointee`: a pointer name, a call, a field, a
 ## `bitcast`, under `unchecked`) — then the value, then the store. So `deref(pl()) = rv()` runs `pl`
 ## before `rv`. A one-word kernel scalar pointee is a `store` of the word (a narrower one stays refused:
 ## a store through a pointer stays one word, `ib_bx_deref`). An aggregate pointee a place through a
@@ -8502,7 +8643,7 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
 ## takes (`ib_deref_agg_type`) — is built in its own object first, since it may read the pointee
 ## (`deref(p) = P(a = p.b, b = p.a)`, #952), then copied into the place.
 ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), pe : ptr(Expr), dv : ptr(Expr)) {
-  po : Option(IbSpan) = ib_deref_pointee(bp, a, pe)
+  po : Option(IbSpan) = ib_store_pointee(bp, a, pe)
   match po {
     Some(ps) => {
       ko : Option(IbKS) = ib_name_ks(ib_b_src(bp), ps.s, ps.n)
@@ -9620,7 +9761,7 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
           return
         }
         lts := ast::local_type_span(src, ns, nl)
-        ib_bind_typed(bp, a, ns, nl, nv, lts.s, lts.n)
+        if lts.n == 0 { ib_bind_recorded(bp, a, ns, nl, nv) } else { ib_bind_typed(bp, a, ns, nl, nv, lts.s, lts.n) }
       }
       None => {}
     }
