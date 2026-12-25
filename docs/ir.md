@@ -1653,6 +1653,12 @@ sees an ordinary body, and a name still left in it refuses the function. Loops n
 keeps its member, where the legacy x86_64 emitter holds one at a time (#2371) and reads `f.name` as an empty
 `str` (#2373). Tuple components, array elements, ranges and packs are not built yet.
 
+**Slice 15 (a generic call beside a namesake).** A call that writes its type arguments is built when the
+non-generic functions of its name take another number of arguments and stand in other modules, which is all
+the legacy instance pass asks (`lower::nongen_type_match`, `lower::generic_decl_of`). It is what the derived
+`eq` needs beside `alloc::string::eq`. A call that leaves type arguments out is still refused beside any
+namesake.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,

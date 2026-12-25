@@ -11827,6 +11827,13 @@ check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir
 issue2373_member_name_held_test
 issue2371_nested_comptime_for_held_test
 comptime_for_member_kind_held_test
+## #1994 slice 15: a generic call beside a non-generic function of its name with another number of arguments.
+run ir_call_namesake_arity 42
+check_ir_took ir_call_namesake_arity main
+case " $("$CC" x86-ir "$E2E_TEST/ir_call_namesake_arity.al" 2>/dev/null | ir_selected base__derive)" in
+  *" eq__ir_call_namesake_arity__Out "*) echo "ok   ir_call_namesake_arity(ir-took): the derived eq selected from the shared IR on x86_64" ;;
+  *) echo "FAIL ir_call_namesake_arity(ir-took): the derived eq not selected from the IR"; fail=1 ;;
+esac
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.

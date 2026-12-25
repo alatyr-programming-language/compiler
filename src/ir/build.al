@@ -1899,6 +1899,11 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
 ## declaration it names, and the argument list with each inferred type argument at its parameter's place.
 IbFull := struct { di : usize, na : usize, ah : ptr(mut Arg) }
 ib_call_full := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, fc : IbFull) -> CallOut {
+  ## The legacy instance pass reads the call as written, where any function of the name may fit.
+  if ib_nongen_namesake_fits(ib_b_decls(bp), ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), fc.di)), Option(usize).None) {
+    ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericLegacy)
+    return CallOut.CoRefused
+  }
   ib_call_generic(bp, a, e, cs, cl, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah))
 }
 ## The full form of the call `[cs, cs+cl)(ah)` when it leaves out every type argument of a generic and the
@@ -2233,8 +2238,10 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
   if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern); return CallOut.CoRefused }
   ## The legacy emitter routes a generic call to a non-generic function of the same name when the
   ## arguments fit it (`lower::nongen_type_match`), a choice made from the argument's shape; the IR call
-  ## would name the generic's instance instead. Any such namesake, in any module, refuses the call.
-  if ib_has_nongen_namesake(decls, src, d.name_start, d.name_len) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericLegacy); return CallOut.CoRefused }
+  ## would name the generic's instance instead. Such a namesake, in any module, refuses the call when it
+  ## takes as many arguments as the call writes, or when it stands beside the callee in one module, which
+  ## a qualified call reads as the function meant (`lower::generic_decl_of`).
+  if ib_nongen_namesake_fits(decls, src, d, Option(usize).Some(na)) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericLegacy); return CallOut.CoRefused }
   if expr_present(d.when_cond) or lower_attrs::fn_is_inline(src, d.name_start, d.name_len) {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric)
     return CallOut.CoRefused
@@ -2456,17 +2463,21 @@ ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGe
   }
   Option(IbSt).None
 }
-## Whether a non-generic function or syscall declaration anywhere is named `[s, s+n)`.
-ib_has_nongen_namesake := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+## Whether a non-generic function or syscall declaration named like the generic `g` takes `na` arguments
+## (`None`: any number), or stands in the module of `g`.
+ib_nongen_namesake_fits := fn(decls : ptr(rt::Vec), src : ptr(u8), g : Decl, na : Option(usize)) -> bool {
   cnt := rt::vec_len(deref(decls))
-  th := lower_layout::lni_hash(src, s, n)
+  th := lower_layout::lni_hash(src, g.name_start, g.name_len)
   mut jc := lower_layout::lni_lo(decls, cnt, th)
   jce := lower_layout::lni_hi(decls, cnt, th)
   while jc < jce {
-    i := lower_layout::lni_at(decls, cnt, jc)
-    d : Decl = deref(ib_decl_ptr(decls, i))
-    named := d.name_len == n and streq(src, d.name_start, d.name_len, s, n)
-    if named and not d.is_generic and (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) { return true }
+    d : Decl = deref(ib_decl_ptr(decls, lower_layout::lni_at(decls, cnt, jc)))
+    named := streq(src, d.name_start, d.name_len, g.name_start, g.name_len)
+    if named and not d.is_generic and (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) {
+      mut fits := true
+      match na { Some(n) => { fits = d.arity == n }; None => {} }
+      if fits or streq(src, d.mod_start, d.mod_len, g.mod_start, g.mod_len) { return true }
+    }
     jc = jc + 1
   }
   false
