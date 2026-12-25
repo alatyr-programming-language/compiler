@@ -4714,16 +4714,16 @@ pub collect_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str, in o
   while i < cnt {
     d := deref(decl_get(decls, i))
     if str_at((src + d.name_start), d.name_len) == nm and not module_is_ambient(src, d.mod_start, d.mod_len) {
-      mut kind : usize = 2
-      if d.kind == DECL_KIND_FN { kind = 0 }
-      else if decl_may_alias(decls, src, i, d.name_start, d.name_len) {
+      mut listed := d.kind == DECL_KIND_FN
+      mut alias : usize = 0
+      if not listed and decl_may_alias(decls, src, i, d.name_start, d.name_len) {
         en : Option(usize) = fn_alias_end(decls, src, i)
-        match en { Some(_e) => { kind = 1 } None => {} }
+        match en { Some(_e) => { listed = true ; alias = 1 } None => {} }
       }
-      if kind != 2 {
+      if listed {
         rt::vec_push(out, d.mod_start)
         rt::vec_push(out, d.mod_len)
-        rt::vec_push(out, kind)
+        rt::vec_push(out, alias)
       }
     }
     i += 1
