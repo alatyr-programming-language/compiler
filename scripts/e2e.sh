@@ -15423,6 +15423,21 @@ run issue2088_store_global_order 32
 run_a64 issue2088_store_global_order 32
 run_rv64 issue2088_store_global_order 32
 run_wat issue2088_store_global_order 32
+## #2051 / Grammar §3.5, Control Flow §5.2–§5.4 — a literal sub-pattern in a variant payload is tested.
+## NON-VACUOUS: at the parent the first fixture is a parse failure at its OR-pattern, and the two rejects
+## answer `unbound name` instead of their message. A string literal is tested in `enum_str_payload`.
+run issue2051_payload_literal 42
+run_a64 issue2051_payload_literal 42
+run_rv64 issue2051_payload_literal 42
+run_wat issue2051_payload_literal 42
+check_build_located issue2051_not_exhaustive_neg 6 "no arm is seen to take the REMAINING payloads"
+check_build_located issue2051_dead_arm_neg 8 "this \`match\` arm can never run"
+check_build_located issue2051_aggregate_value_neg 7 "whose value is a \`str\`, a struct or another aggregate"
+check_build_located issue2051_result_next_line_neg 9 "whose value is a \`str\`, a struct or another aggregate"
+# The same match IS the function's result in a tail `if` branch and in an arm of a returned match:
+# accepted, in `return_match_agg` (its row above).
+check_build_located issue2051_wide_payload_neg 8 "in a variant with several payload components"
+check_build_located issue2051_binding_name_neg 10 "must bind a payload component under one name"
 ## #2287: `panic` on the two cross targets, its message included.
 issue2287_panic_message_test
 
