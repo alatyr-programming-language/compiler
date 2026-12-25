@@ -10697,6 +10697,8 @@ run ir_abi_c_def 42
 check_ir_took ir_abi_c_def eight narrow mix far one two three
 run ir_abi_c_call 42
 check_ir_took ir_abi_c_call words narrow pair wide result nested foreign
+run ir_inst_enum_result 42
+check_ir_took ir_inst_enum_result pick read three seven from_legacy
 check_ir_took naked_add main
 ## #1992: a module constant with a computed initializer has no `.data` cell; the function that reads it
 ## evaluates it into a read-only one.
