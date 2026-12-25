@@ -215,6 +215,7 @@ aarch64	test/ir_array_param_convert_caller.al	run/133	#1194
 aarch64	test/ir_array_param_legacy_caller.al	run/133	#1194
 aarch64	test/ir_array_param_legacy_copy.al	run/133	#1194
 aarch64	test/ir_array_param_synth_caller.al	run/133	#1194
+aarch64	test/ir_autoref_result_type.al	run/133	#1193
 aarch64	test/ir_bare_callee_lib_clash.al	run/133	#41
 aarch64	test/ir_brand_fields.al	run/133	#1197
 aarch64	test/ir_byte_ptr_field.al	run/133	#1188
@@ -899,6 +900,7 @@ riscv64	test/ir_array_param_convert_caller.al	run/133	#1194
 riscv64	test/ir_array_param_legacy_caller.al	run/133	#1194
 riscv64	test/ir_array_param_legacy_copy.al	run/133	#1194
 riscv64	test/ir_array_param_synth_caller.al	run/133	#1194
+riscv64	test/ir_autoref_result_type.al	run/133	#1193
 riscv64	test/ir_bare_callee_lib_clash.al	run/133	#41
 riscv64	test/ir_brand_fields.al	run/133	#1197
 riscv64	test/ir_byte_ptr_field.al	run/133	#1188
@@ -1587,6 +1589,7 @@ wasm	test/ir_array_param_convert_caller.al	run/134	#1194
 wasm	test/ir_array_param_legacy_caller.al	run/134	#1194
 wasm	test/ir_array_param_legacy_copy.al	run/134	#1194
 wasm	test/ir_array_param_synth_caller.al	run/134	#1194
+wasm	test/ir_autoref_result_type.al	run/134	#1193
 wasm	test/ir_bare_callee_lib_clash.al	run/134	#41
 wasm	test/ir_brand_fields.al	run/134	#1197
 wasm	test/ir_byte_ptr_field.al	run/134	#1188

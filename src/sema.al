@@ -12558,6 +12558,11 @@ sema_spell_unify := fn(ts : usize, tn : usize, ps : usize, pn : usize, asp0 : ir
   if not sema_spell_text(asp) { return sema_spell_none() }
   pb := base_type_name(src, ts, tn)
   ab := base_type_name(src, asp.s, asp.n)
+  if depth == 0 and not streq(src, pb.s, pb.n, ab.s, ab.n) {
+    ## a value receiver of a `ptr(X)` parameter is passed by its address (Functions §1.4): `X` against the value's type
+    rp := lower_layout::ptr_target_pointee_n(src, ts, tn)
+    if rp != 0 { return sema_spell_unify(lower_layout::ptr_target_pointee_s(src, ts, tn), rp, ps, pn, asp, decls, src, 1) }
+  }
   if pb.n == tn or ab.n == asp.n or not streq(src, pb.s, pb.n, ab.s, ab.n) { return sema_spell_none() }
   mut i : usize = 0
   while i < 8 {

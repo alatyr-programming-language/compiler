@@ -2304,7 +2304,12 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
               match wko {
                 Some(want) => {
                   mut vo : Option(VRegId) = Option(VRegId).None
-                  if pm.pmode == 0 { vo = ib_value_at(bp, a, av.e, want) } else {
+                  if pm.pmode == 0 {
+                    ## A method's value receiver of a `ptr(X)` parameter goes by the address of its place, at the
+                    ## type the instance gives `X` (`ib_recv_ref`).
+                    if wb_len(args) == 0 and ib_reads_as_receiver(src, cs, av.e) { vo = ib_recv_ref_at(bp, a, ib_inst_pointee(bp, a, g, d, pm), av.e, want) }
+                    match vo { Some(v0) => {}; None => { if ib_b_failed(bp) { return CallOut.CoRefused }; vo = ib_value_at(bp, a, av.e, want) } }
+                  } else {
                     ## An `out` / `in out` scalar takes the caller's place, at the type the instance gives it.
                     if ib_param_takes_place(bp, a, di, ah, pm) { vo = ib_scalar_place_arg(bp, a, av.e, want) }
                     match vo { Some(v0) => {}; None => { if not ib_b_failed(bp) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArgMode) }; return CallOut.CoRefused } }
@@ -3018,9 +3023,37 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
 ## pointer receiver is the exact match and goes as the value it is. A layout the legacy readers of the
 ## pointee do not share is no such place either (`ptr(r)` has the same limit, `ib_bx_addr_of`).
 ib_recv_ref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pm : Param, ae : ptr(Expr), want : IbKS) -> Option(VRegId) {
+  if not ib_is_receiver(ib_b_src(bp), e, ae) { return Option(VRegId).None }
+  ib_recv_ref_at(bp, a, ib_pointee(bp, pm.ts, pm.tl), ae, want)
+}
+## Is `ae`, the first value argument of the call whose name is at `cs`, written before a `.`? A call that
+## names its type arguments keeps its name where the source has it, after the `.`; sema gives a call that
+## omits them a name of its own, so there the receiver's own end is followed by the `.`.
+ib_reads_as_receiver := fn(src : ptr(u8), cs : usize, ae : ptr(Expr)) -> bool {
+  if cs != 0 and str_at((src + cs - 1), 1) == "." { return true }
+  match deref(ae) {
+    Expr::Var(s, n) => { str_at((src + s + n), 1) == "." }
+    Expr::Field(fb, fs, fl) => { str_at((src + fs + fl), 1) == "." }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## The pointee `X` of a generic's `ptr(X)` parameter `pm` of `d`, at the type arguments `g`; as written when it
+## names no type parameter and means the same in every module.
+ib_inst_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, g : IbGenSub, d : Decl, pm : Param) -> Option(IbSpan) {
+  none := Option(IbSpan).None
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  ps : IbSpan = ib_pointee(bp, pm.ts, pm.tl)?
+  if ib_names_tparam(src, g, ps.s, ps.n) { return ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, ps.s, ps.n, a) }
+  if not ib_targ_everywhere(decls, src, ps.s, ps.n) { return none }
+  Option(IbSpan).Some(ps)
+}
+## `ib_recv_ref` at the pointee `po` of the parameter.
+ib_recv_ref_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, po : Option(IbSpan), ae : ptr(Expr), want : IbKS) -> Option(VRegId) {
   none := Option(VRegId).None
-  if not kty_is_ptr(want.ty) or not ib_is_receiver(ib_b_src(bp), e, ae) { return none }
-  po : Option(IbSpan) = ib_pointee(bp, pm.ts, pm.tl)
+  if not kty_is_ptr(want.ty) { return none }
   match po {
     Some(ps) => {
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)

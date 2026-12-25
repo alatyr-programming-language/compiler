@@ -1688,6 +1688,12 @@ an instance: `deref(p)` and `deref(p) = v` at a `str` pointee copy the pair whol
 the address of its pair. The twins decline a function with any of the three (`ir::fn_deref_whole`). A declaration
 that spells the type parameter (`y : T = x`) still refuses the instance, whatever the argument.
 
+**Slice 21 (a value receiver of a generic `ptr(X)` parameter).** `v.at(0)` with `at(T, v : ptr(Vec(T)), i)` passes
+`v` by the address of its place (Functions §1.4), as for a plain function (#2274): the pointee is the one
+the instance gives `X` (`ib_inst_pointee`). Sema binds the type parameters from such a receiver
+(`sema_spell_unify`) and so records the type of the call's result, which arithmetic, a comparison and a local over
+the call need.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
