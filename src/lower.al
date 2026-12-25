@@ -97,7 +97,7 @@ ecallee_is := ast::ecallee_is
 ## BARE NAME. It is the C-ABI half of the audit's `abi` band; the rest stays here because `lower::fnval`
 ## already names `emit_call_args`/`nstack_args`/`align_pad`/the float classifiers, and a child-to-child
 ## call is a SIBLING reach Modules §3 gives no legal spelling.
-(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
+(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
 ## AGGREGATE PLACE RESOLUTION + ADDRESSING (`src/lower/place.al`) — a CHILD module under MOD-12,
 ## imported by BARE NAME so the ~120 call sites are unchanged and the boundary stays
 ## `@inline`-transparent. The seam was picked by CO-CHANGE: these are the functions the four
@@ -13515,6 +13515,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     ## self-host call reaches here → fixpoint byte-identical. (An `@abi(c)` fn is never overloaded, so
     ## no `emit_overload_suffix`.)
     if callee_decl_is_abi_c(cx.decls, cx.src, cx.call_cidx) {
+      abi_c_refuse_alien_place(cx.decls, cx.src, cx.call_cidx, a, cs)
       c_area := emit_abi_c_call_args(args_head, nargs, cx.call_cidx, sb, cx, nl)
       push_str(sb, "  call ")
       emit_mangled_call(sb, cx.src, cs, cl, cx.mod_s, cx.mod_l, cx.decls)
@@ -23619,6 +23620,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## Register-only (no stack cleanup / sret). Gated on `callee_decl_is_abi_c` → no self-host call
       ## reaches here → fixpoint byte-identical. (An `@abi(c)` fn is never overloaded → no suffix.)
       if callee_decl_is_abi_c(cx.decls, cx.src, cidx2) {
+        abi_c_refuse_alien_place(cx.decls, cx.src, cidx2, a, cs)
         c_area := emit_abi_c_call_args(args_head, nargs, cidx2, sb, cx, nl)
         push_str(sb, "  call ")
         emit_mangled_call(sb, cx.src, cs, cl, cx.mod_s, cx.mod_l, cx.decls)
@@ -32058,6 +32060,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## NON-generic decl (a generic `@abi(c)` fn is out of scope — deferred). `src/`+`lib/` declare no
   ## `@abi(c)` fn → `fn_abi_c` is always false there → every gate below stays byte-identical (fixpoint).
   fn_abi_c := d.name_len != 0 and d.is_generic == false and callee_is_abi_c(p.src, d.name_start, d.name_len)
+  if fn_abi_c { abi_c_refuse_alien_place(p.decls, p.src, i64(di), deref(p.mar), d.name_start) }
   ## Publish this fn's body + params so `recv_full_emit` can resolve a UFCS receiver's DECLARED type
   ## (with type-args) from the source — the slot keeps only the base name. Reset per fn; no nested
   ## `emit_fn` (inline expands in place), so a plain set/leave is safe.
@@ -34643,27 +34646,36 @@ pub set_x86_ir_select := fn() { X86_IR_SELECT = true }
 pub clear_x86_ir_select := fn() { X86_IR_SELECT = false }
 pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 ## Whether `d`'s code is reached through its bare mangled label `<module>__<name>` under the legacy
-## internal convention — the x86 IR selector's question for a function it defines or calls, answered
-## here because its parts live in sibling modules: a function `x86_def_label` admits that is not an
-## overload-set member (its label carries a signature suffix).
+## internal convention — the x86 IR selector's question for a function it calls, answered here because
+## its parts live in sibling modules: a function `x86_def_label` admits that is not an overload-set
+## member (its label carries a signature suffix) and not `@abi(c)` (another convention).
 x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  x86_def_label(src, d) and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  x86_def_label(src, d) and not callee_is_abi_c(src, d.name_start, d.name_len)
+    and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
 }
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
-## function with a body, not `@abi(naked)` or `@abi(c)` (no convention, or another one). A call still asks
-## `x86_plain_label`: the IR carries no overload resolution (`ECallOverload`).
+## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
+## its parameters and result (`sx_c_params`). A call still asks `x86_plain_label`: the IR carries no
+## overload resolution (`ECallOverload`).
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
-  not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)
+  not fn_is_naked(src, d.name_start, d.name_len)
 }
 ## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
 ## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
 ## defines the latter's trampoline under that same label and reads its parameters where any callee does
 ## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
 ## definition stays with `emit_syscall_fn`, so the selector never defines one.
+##
+## An `@abi(naked)` function that declares parameters is called where an ordinary one is, as `emit_fn`
+## calls it. Functions §6.4 makes both the parameters and the call ill-formed; the front end does not
+## refuse them yet (#2403), and until it does the two emitters agree.
 x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_FN and d.name_len != 0 and fn_is_naked(src, d.name_start, d.name_len) {
+    return extern_symbol(src, d.name_start, d.name_len).n == 0 and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  }
   if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
     return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
   }

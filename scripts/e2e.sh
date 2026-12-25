@@ -643,6 +643,36 @@ run_ffi() { # name, want
   if _e2e_runtime_failure "$1(ffi)" "$got"; then return; fi
   if [ "$got" = "$2" ]; then echo "ok   $1(ffi): $got"; else echo "FAIL $1(ffi): got $got want $2"; fail=1; fi
 }
+## An `in out` place of an `@abi(c)` definition, handed over by C with a neighbour after it (#2484): the
+## program answers 42 when the place is right and the neighbour is kept, 100 when the store ran over it.
+check_abi_c_narrow_place() { # type, C type, want...
+  local ty="$1" cty="$2" name="abi_c_place_$1" d="$T/e2e_abi_c_place_$1" got w; shift 2
+  command -v cc >/dev/null 2>&1 || { echo "skip $name: cc absent"; return; }
+  mkdir -p "$d"
+  printf '@export("al_inc") inc := @abi(c) fn(in out v : %s) { v = v + 1 }\ndrive := @extern @abi(c) fn() -> i64\nmain := fn() -> u64 { return u64(drive()) }\n' "$ty" > "$d/p.al"
+  printf 'extern void al_inc(%s *);\nstruct T { %s a, b; };\nlong drive(void) { struct T t = {41, 9}; al_inc(&t.a); return t.a == 42 ? (t.b == 9 ? 42 : 100 + t.b) : 1; }\n' "$cty" "$cty" > "$d/c.c"
+  "$CC" "$d/p.al" > "$d/p.s" 2>/dev/null && as "$d/p.s" -o "$d/p.o" >/dev/null 2>&1 && cc -fno-stack-protector -c -o "$d/c.o" "$d/c.c" >/dev/null 2>&1 \
+    && ld "$d/p.o" "$d/c.o" -o "$d/p.bin" >/dev/null 2>&1 || { echo "FAIL $name: build"; fail=1; return; }
+  "$d/p.bin" >/dev/null 2>&1; got=$?
+  for w in "$@"; do if [ "$got" = "$w" ]; then echo "ok   $name: $got"; return; fi; done
+  echo "FAIL $name: got $got, want one of: $*"; fail=1
+}
+## A place of another shape across `@abi(c)`: `want` is the exit code, or a text the refusal must hold, which
+## then must also show the source line of the function or the call. No answer of the program itself is taken for it.
+check_abi_c_place() { # name, Alatyr source, C source, want
+  local name="abi_c_place_$1" d="$T/e2e_abi_c_place_$1" got
+  command -v cc >/dev/null 2>&1 || { echo "skip $name: cc absent"; return; }
+  mkdir -p "$d"; printf '%s\n' "$2" > "$d/p.al"; printf '%s\n' "$3" > "$d/c.c"
+  if ! "$CC" "$d/p.al" > "$d/p.s" 2>"$d/p.err"; then
+    if grep -qF "$4" "$d/p.err" && grep -qE '^(@export.* )?f := |  f\(s\)' "$d/p.err"; then echo "ok   $name: refused, located"
+    else echo "FAIL $name: refused, want $4: $(head -c 300 "$d/p.err")"; fail=1; fi
+    return
+  fi
+  as "$d/p.s" -o "$d/p.o" >/dev/null 2>&1 && cc -fno-stack-protector -c -o "$d/c.o" "$d/c.c" >/dev/null 2>&1 \
+    && ld "$d/p.o" "$d/c.o" -o "$d/p.bin" >/dev/null 2>&1 || { echo "FAIL $name: build"; fail=1; return; }
+  "$d/p.bin" >/dev/null 2>&1; got=$?
+  if [ "$got" = "$4" ]; then echo "ok   $name: $got"; else echo "FAIL $name: got $got, want $4"; fail=1; fi
+}
 
 # MOD-9 (Modules §7.5 / Manifest appendix §3.5) — manifest-driven foreign-library LINKING via a
 # package's `libs`/`linker_flags`. `run_link`: a package that opts a library into DYNAMIC linking
@@ -6867,9 +6897,12 @@ check_ra_imm64_widen() {
 ## labels let a selected `std` instance lend its marker to a legacy fixture function emitted after it, and
 ## the row stayed green (#2032). So every label but a local `.L` one spends it.
 _ir_selected_names() { # asm-file prefix -> the selected functions whose label starts with PREFIX, without it
+  ## An `@export`ed function has its foreign label before its own: the labels up to the first instruction are
+  ## all names of one function.
   awk -v p="$2" '/^# ir: selected from the shared IR$/ { s = 1; next }
     /^[^[:space:]#.][^[:space:]]*:$/ || /^\.[^L][^[:space:]]*:$/ {
-      if (s && index($0, p) == 1) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$1" | tr '\n' ' '
+      if (s && index($0, p) == 1) { print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }; next }
+    /^[[:space:]]/ { s = 0 }' "$1" | tr '\n' ' '
 }
 check_ir_took() { # name, fn...
   local name="$1" src asm sel f
@@ -11202,6 +11235,53 @@ check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__typ
 ## legacy callers name (`emit_overload_def_suffix`); a call to one stays legacy (`ECallOverload`).
 run_x86 ir_overload_def 42
 check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool big__u64 big__u32
+## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
+## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
+run ir_abi_c_def 42
+check_ir_took ir_abi_c_def eight narrow mix far one two three set bump
+check_ir_took naked_add main
+## #1992 (the review of #2449): a store through a scalar place of an `@abi(c)` definition is a whole word. A C
+## caller's `unsigned *` names four bytes, so such a definition stays with `emit_fn`, which traps on the checked
+## `v + 1` here: the selector's body answered 100, the neighbour overwritten in silence. 42 is right too.
+## A word-wide place is selected and leaves its neighbour alone.
+check_abi_c_narrow_place u32 unsigned 42 132
+check_abi_c_narrow_place i32 int 42 132
+check_abi_c_narrow_place i64 long 42
+## An enum's tag is a word here (#2033) and four bytes or one in C, so its store ran over the neighbour (100, 1).
+## A struct place is the same address: it crosses only when every field lies where C puts it, in both directions.
+abi_c_drive='drive := @extern @abi(c) fn() -> i64
+main := fn() -> u64 { return u64(drive()) }'
+abi_c_enum='C := @repr(u32) enum { A, B }'
+check_abi_c_place enum_repr "$abi_c_enum
+@export(\"al_f\") f := @abi(c) fn(out p : C) { p = C.B }
+$abi_c_drive" 'extern void al_f(int *); long drive(void) { int t[2] = {0, 9}; al_f(t); return t[0] == 1 ? (t[1] == 9 ? 42 : 100) : 1; }' 'a whole-value assignment to an `out` / `in out` struct or enum parameter'
+check_abi_c_place enum_option_u8 "@export(\"al_f\") f := @abi(c) fn(out p : Option(u8)) { p = Option(u8).Some(7) }
+$abi_c_drive" 'extern void al_f(unsigned char *); long drive(void) { unsigned char t[32] = {0}; t[2] = 9; al_f(t); return t[1] == 7 ? (t[2] == 9 ? 42 : 100) : 1; }' 'a whole-value assignment to an `out` / `in out` struct or enum parameter'
+check_abi_c_place struct_enum_field "$abi_c_enum
+S := struct { mut c : C, mut n : u32 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.c = C.B }
+$abi_c_drive" 'extern void al_f(int *); long drive(void) { int t[4] = {0, 9, 9, 9}; al_f(t); return t[0] == 1 ? (t[1] == 9 ? 42 : 100) : 1; }' 'when its fields do not lie where C puts them'
+check_abi_c_place struct_nested_enum "$abi_c_enum
+N := struct { mut c : C }
+S := struct { mut a : u64, mut i : N, mut n : u32 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.n = 5 }
+$abi_c_drive" 'struct S { long a; int c; unsigned n; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, 1, 1}, {9, 9, 9}}; al_f(t); return t[0].n == 5 ? (t[1].a == 9 ? 42 : 100) : 1; }' 'when its fields do not lie where C puts them'
+check_abi_c_place struct_narrow_and_word "S := struct { mut a : u32, mut b : u32, mut m : u64 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b = 3; p.m = 7 }
+$abi_c_drive" 'struct S { unsigned a, b; long m; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, 0, 0}, {9, 9, 9}}; al_f(t); return t[0].b == 3 && t[0].m == 7 ? (t[1].a == 9 ? 42 : 100) : 1; }' 'when its fields do not lie where C puts them'
+check_abi_c_place call_narrow_and_word 'S := struct { mut a : u32, mut b : u32, mut m : u64 }
+f := @extern @abi(c) fn(in out p : S)
+main := fn() -> u64 {
+  mut s := S(a = 0, b = 0, m = 0)
+  f(s)
+  if s.a == 1 and s.b == 2 and s.m == 39 { 42 } else { 1 }
+}' 'struct S { unsigned a, b; long m; }; void f(struct S *p) { p->a = 1; p->b = 2; p->m = 39; }' 'when its fields do not lie where C puts them'
+check_abi_c_place struct_narrow "S := struct { mut a : u32, mut b : u32 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b = 3 }
+$abi_c_drive" 'struct S { unsigned a, b; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, 0}, {9, 9}}; al_f(t); return t[0].a == 1 && t[0].b == 3 ? (t[1].a == 9 ? 42 : 100) : 1; }' 42
+check_abi_c_place struct_words "S := struct { mut a : u64, mut b : [i64; 2] }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b[1] = 3 }
+$abi_c_drive" 'struct S { long a, b[2]; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, {0, 0}}, {9, {9, 9}}}; al_f(t); return t[0].a == 1 && t[0].b[1] == 3 ? (t[1].a == 9 ? 42 : 100) : 1; }' 42
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
