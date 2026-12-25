@@ -691,8 +691,8 @@ holds what x86_64 still emits through `emit_fn` (`src=`, `lib=`, `corpus=`) as C
 below its ceiling passes with `x86 legacy ratchet: NOTE — <set> FELL A -> B; lower the ceiling when
 landing.` The same follow commit sets each fallen `<set>=A` to `B`; the gate's whole output must carry
 the one `x86 legacy gate: every set at or below its legacy ceiling (…)` line, or the follow is refused.
-`refused=` and every `#` line are never touched by it: `refused` moves by hand, with the prose that
-says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
+`refused=`, `pilots=` (the pilots' `@test` bodies and all they reach, #2013) and every `#` line are never
+touched by it: those two move by hand, `refused` with the prose that says why each refusal is right. Both checkers and the provenance walk refuse a ceilings change that
 raises a number, or that touches any line but those three, so a ceiling goes up only in a reviewed PR.
 
 **In the queue, the follow rides in the next merge** (#2074, #2079). The queue pushes the gated

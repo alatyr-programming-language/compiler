@@ -686,7 +686,7 @@ queue_reseed_reuse_ok() { # main-now under "PR=HEAD..." "PR=HEAD..." -> 0 reuse,
 }
 
 ## The exact number of checks queue_self_test runs, compared with -ne like land.sh's.
-QUEUE_SELFTEST_EXPECTED=309  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178, +1 #2102, +1 #1510, +5 #2172
+QUEUE_SELFTEST_EXPECTED=312  # 49, +6 #1383, +7 #1386, +9 #1423, +2 #1526, +9 #1390, +38 #1571, +12 #1957, +4 #2044, +7 #2043, +20 #2074, +41 #2074 reseed, +5 #2093, +1 #2071, +5 #2079, +12 #2103, +10 #2115, +9 #2074 carry, +2 #2131, +2 #2143, +5 #2151, +3 #2164, +13 #2167, +26 #2149, +5 #2178, +1 #2102, +1 #1510, +5 #2172, +3 #1438
 queue_self_test() {
   local k=0 bad="" log t qland_def qprom_def qsprom_def qsgate_def
   qland_def="$(declare -f queue_land)"   # the driver rows below replace it with a fake; #2074's rows need it
@@ -1355,7 +1355,13 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
     git add -A; git commit -q -m p5
     git switch -q -c p6 main                              # an Unreleased bullet: off the list since #1566
     printf '# C\n\n## Unreleased\n\n- pr bullet\n\n## 0.1.0 — d\n\n- old\n' > CHANGELOG.md
-    git add -A; git commit -q -m p6 ) >/dev/null 2>&1
+    git add -A; git commit -q -m p6
+    kd() { echo '# rows'; for x in "$@"; do printf 'base\t%s.al\tsema/%s\t#1\n' "${x%%=*}" "${x#*=}"; done; }   # #1438
+    git switch -q -c k0 main; kd f=1 g=1 h=1 i=1 > scripts/known-deviations.tsv; git commit -q -am k0
+    git switch -q -c k1 k0; kd f=1 h=1 i=1 > scripts/known-deviations.tsv; git commit -q -am k1
+    git switch -q -c k2 k0; kd f=1 g=1 i=1 > scripts/known-deviations.tsv; git commit -q -am k2
+    git switch -q -c k3 k0; kd f=1 g=2 h=1 i=1 > scripts/known-deviations.tsv; git commit -q -am k3
+    git switch -q -c k4 k0; kd f=1 g=3 h=1 i=1 > scripts/known-deviations.tsv; git commit -q -am k4 ) >/dev/null 2>&1
   _ck $? selftest-could-not-build-the-append-only-fixture
   QUEUE_LAND_REF="$qhead"
   cd "$qa/qa" || return 1
@@ -1381,6 +1387,24 @@ Refs #2")" ]; _ck $? entry-took-a-PR-with-two-markers
       [ -z "$(git status --porcelain --untracked-files=no)" ]
     _ck $? "composer-settled-a-conflict-that-$pb"
   done
+  # #1438: two members deleting neighbouring rows merge clean and union brings both rows back.
+  git switch -q --detach k1; qb="$(git rev-parse HEAD)"
+  queue_merge_member k2 'merge #22: k2'; qrc=$?
+  [ "$qrc" = 0 ] && [ "$(git show HEAD:scripts/known-deviations.tsv | cut -f2 | tr '\n' ' ')" = '# rows f.al i.al ' ] &&
+    [ "$(git rev-parse HEAD^1)" = "$qb" ] && [ "$(git rev-parse HEAD^2)" = "$(git rev-parse k2)" ] &&
+    git log -1 --format=%B | grep -q '^scripts/known-deviations.tsv: rows normalized by scripts/land.sh (#1438)'
+  _ck $? "composer-kept-a-registry-row-a-member-deleted(rc $qrc)"
+  git switch -q --detach k3; qb="$(git rev-parse HEAD)"
+  queue_merge_member k4 'merge #23: k4'; qrc=$?
+  [ "$qrc" = 1 ] && [ "$(git rev-parse HEAD)" = "$qb" ] && [ -z "$(git status --porcelain --untracked-files=no)" ] &&
+    printf '%s\n' "$QUEUE_MERGE_NOTE" | grep -q 'two rows for base g.al'
+  _ck $? "composer-chose-between-two-rows-of-one-key(rc $qrc)"
+  # "Already up to date": HEAD is an earlier merge, here one still as union left it, and it stays.
+  git switch -q --detach k1; git merge -q --no-ff -m 'an earlier merge' k2 >/dev/null 2>&1; qb="$(git rev-parse HEAD)"
+  queue_merge_member k2 'merge #24: k2'; qrc=$?
+  [ "$qrc" = 0 ] && [ "$(git rev-parse HEAD)" = "$qb" ] && [ -z "$QUEUE_MERGE_NOTE" ] &&
+    [ "$(git show HEAD:scripts/known-deviations.tsv | grep -c '^base')" -gt 2 ]
+  _ck $? "composer-amended-an-earlier-merge-for-a-member-already-in-it(rc $qrc)"
   QUEUE_LAND_REF="${ALATYR_QUEUE_LAND_REF:-refs/remotes/origin/main}"
   cd "$here" || return 1
   rm -rf "$qa"
@@ -2183,14 +2207,17 @@ queue_base_land() { # land-args...
 ## whose every hunk has an empty diff3 base section — both sides inserted at one anchor, neither
 ## deleted nor rewrote a line — and refuses everything else. The queue decides nothing of its own here;
 ## it asks, and a refusal aborts the merge exactly as before.
-##   0 merged (QUEUE_MERGE_NOTE carries land.sh's sentences when it settled anything)
+## A merge git made then has the registries `merge=union` merges normalized by land.sh (#1438): a union
+## brings back a row one side deleted and keeps no order, which turned the batch's gate red for nobody's
+## fault. One key with two rows is a conflict like any other: HEAD goes back, and it is refused.
+##   0 merged (QUEUE_MERGE_NOTE carries land.sh's sentences when it settled or normalized anything)
 ##   1 a conflict the settle does not cover — back to the author, or wait for the next pass
 ##   2 git could not merge, or land.sh could not run — this pass ends
 QUEUE_MERGE_NOTE=""
 queue_merge_member() { # ref msg
-  local ref="$1" msg="$2" un=() p note rc
-  QUEUE_MERGE_NOTE=""
-  git merge --quiet --no-ff --no-verify -m "$msg" "$ref" >/dev/null 2>&1 && return 0
+  local ref="$1" msg="$2" un=() p note rc pre
+  QUEUE_MERGE_NOTE=""; pre="$(git rev-parse HEAD)" || return 2
+  git merge --quiet --no-ff --no-verify -m "$msg" "$ref" >/dev/null 2>&1 && { queue_merge_registries "$pre"; return; }
   while IFS= read -r p; do [ -n "$p" ] && un+=("$p"); done < <(git diff --name-only --diff-filter=U)
   { [ "${#un[@]}" -gt 0 ] && git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; } || return 2
   note="$(queue_land_sh "${un[@]}" 2>&1)"; rc=$?   # land.sh names the hunk it refused on stderr
@@ -2200,7 +2227,24 @@ queue_merge_member() { # ref msg
 
 $note" >/dev/null 2>&1 || return 2
   QUEUE_MERGE_NOTE="$note"
-  return 0
+  queue_merge_registries "$pre"
+}
+QUEUE_REGISTRIES='scripts/known-deviations.tsv scripts/container-matrix.deviations.tsv'
+queue_merge_registries() { # head-before-the-merge -> 0 (the merge amended when rows moved), else as above, HEAD put back
+  local note rc
+  # "Already up to date" leaves HEAD at the previous merge, which is not this member's to amend.
+  # shellcheck disable=SC2086
+  { git rev-parse -q --verify 'HEAD^2' >/dev/null && [ "$(git rev-parse 'HEAD^1')" = "$1" ] && ! git diff --quiet 'HEAD^1...HEAD^2' -- $QUEUE_REGISTRIES; } || return 0
+  note="$(queue_base_land --normalize-registries 2>&1)"; rc=$?
+  if [ "$rc" = 0 ] && [ -n "$note" ]; then
+    git commit --quiet --amend --no-verify -m "$(git log -1 --format=%B)
+
+$note" >/dev/null 2>&1 || rc=2
+  fi
+  [ -z "$note" ] || QUEUE_MERGE_NOTE="${QUEUE_MERGE_NOTE:+$QUEUE_MERGE_NOTE
+}$note"
+  [ "$rc" = 0 ] || git reset --quiet --hard "$1"
+  return "$rc"
 }
 
 ## Compose the members onto origin/main one merge at a time, each its reviewed head. Leaves the tree at
@@ -2229,7 +2273,7 @@ ${LINK[$pr]}"
       [ "$rc" = 1 ] && printf '%s\n' "$QUEUE_MERGE_NOTE" | sed 's/^/  /'
       return 2
     fi
-    [ -z "$QUEUE_MERGE_NOTE" ] || say "#$pr composed with an append-only conflict settled (#1390)"
+    [ -z "$QUEUE_MERGE_NOTE" ] || say "#$pr composed with a settle by land.sh (#1390, #1438)"
     ## #2074: the first merge, the one on origin/main, carries the previous landing's pending follow; one
     ## it cannot carry is published at once, and the members are composed again on the main that made.
     if [ "${#COMPOSE_OBJS[@]}" = 0 ]; then
@@ -3502,18 +3546,24 @@ queue_compose_screen() { # PR...
     if [ "$rc" = 0 ]; then
       COMPOSED="$COMPOSED $pr"
       [ -z "$QUEUE_MERGE_NOTE" ] ||
-        say "#$pr composes with an append-only conflict settled (#1390): $(printf '%s ' "$QUEUE_MERGE_NOTE" | tr -s '\n ' ' ')"
+        say "#$pr composes with a settle by land.sh (#1390, #1438): $(printf '%s ' "$QUEUE_MERGE_NOTE" | tr -s '\n ' ' ')"
       continue
     fi
     git merge --abort 2>/dev/null
     # rc 2 still asks merge-tree: a PR that conflicts with main goes back to its author even when the
     # settle could not run, as before #1390.
     git merge-tree --write-tree "$base" "refs/remotes/pr/$pr" >/dev/null 2>&1; mt=$?
+    # Two rows for one registry key is a conflict merge-tree cannot see (#1438); with main alone, the PR's.
+    [ "$mt" = 0 ] && [ "$rc" = 1 ] && [ -z "$COMPOSED" ] && mt=1
     case "$mt" in
       0) if [ "$rc" = 2 ]; then say "git could not compose #$pr onto the batch; it waits for the next pass"
          else say "#$pr conflicts with an earlier member of this batch in a shape the settle does not cover; it waits for the next pass"; fi ;;
       1) refused "$pr" compose "${HEAD[$pr]}" "conflicts with main $base"
-         comment "$pr" "**Merge queue: conflicts with main** on head \`${HEAD[$pr]}\`. Rebase onto \`$base\` and re-enqueue after review. The append-only settle (#1390) covers a conflict confined to \`scripts/e2e.sh\` where both sides only add lines at one anchor; this conflict is not that."
+         comment "$pr" "**Merge queue: conflicts with main** on head \`${HEAD[$pr]}\`. Rebase onto \`$base\` and re-enqueue after review. The append-only settle (#1390) covers a conflict confined to \`scripts/e2e.sh\` where both sides only add lines at one anchor; this conflict is not that.${QUEUE_MERGE_NOTE:+
+
+\`\`\`
+$QUEUE_MERGE_NOTE
+\`\`\`}"
          relabel "$pr" queue-failed queue ;;
       *) say "git merge-tree failed (rc $mt) on #$pr; it waits for the next pass" ;;
     esac
