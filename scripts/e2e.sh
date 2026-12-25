@@ -10695,6 +10695,8 @@ check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool
 ## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
 run ir_abi_c_def 42
 check_ir_took ir_abi_c_def eight narrow mix far one two three
+run ir_abi_c_call 42
+check_ir_took ir_abi_c_call words narrow pair wide result nested foreign
 check_ir_took naked_add main
 ## #1992: a module constant with a computed initializer has no `.data` cell; the function that reads it
 ## evaluates it into a read-only one.
