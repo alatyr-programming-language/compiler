@@ -6,7 +6,7 @@
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
 ## and this file is a DESCENDANT of `lower`. Every UNQUALIFIED name it does not import — `streq`,
-## `decl_at`, `decl_get`, `callee_decl_idx`, `emit_expr`, `emit_arg`, `slot_of` — binds `lower.al`'s OWN
+## `decl_get`, `callee_decl_idx`, `emit_expr`, `emit_arg`, `slot_of` — binds `lower.al`'s OWN
 ## declaration through the ancestor chain (Modules §3), not an unrelated module's private duplicate.
 ##
 ## This band names NO module global; `ACDisp` is unique in the tree and used only here, so it travels
@@ -26,7 +26,7 @@ fld_p := ast::fld_p
 param_p := ast::param_p
 (Arg, Decl, Expr, Param) := ast
 (push_str, push_int) := strbuf
-(CSpan, LCtx, arg_expr_at) := lower_ctx
+(CSpan, LCtx, arg_expr_at, decl_at) := lower_ctx
 (decl_is_variadic, type_is_variadic_rest) := lower_attrs
 (enum_decl_of, enum_inst_words, std_struct_is_u8_pair, struct_decl_of, struct_words) := lower_layout
 
@@ -72,7 +72,7 @@ pub callee_is_abi_c := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
 ## Does the callee at decl index `cidx` carry `@abi(c)`? false for an unknown callee (`cidx < 0`).
 pub callee_decl_is_abi_c := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64) -> bool {
   if cidx < 0 { return false }
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   callee_is_abi_c(src, d.name_start, d.name_len)
 }
 
@@ -91,7 +91,7 @@ abi_c_is_u8_pair := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
 ## miscompiled: a struct > 16 bytes (MEMORY, by-reference), an enum/str aggregate param. Mirrors the
 ## param walk in `callee_out_scalar`. 1 for an out-of-range index (defensive — never hit for a resolved call).
 pub abi_c_param_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64, pidx : usize) -> usize {
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   mut pp := d.params_head
   mut k : usize = 0
   mut res : usize = 1
@@ -127,7 +127,7 @@ pub abi_c_param_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, 
 ## The struct TYPE span of the `pidx`-th param of the `@abi(c)` callee at `cidx` (0/0 if that param is
 ## not a struct) — used to per-eightbyte CLASS the argument aggregate on the emit side.
 pub abi_c_param_tyspan := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, pidx : usize) -> CSpan {
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   mut pp := d.params_head
   mut k : usize = 0
   mut res := CSpan(s = 0, n = 0)
@@ -155,7 +155,7 @@ pub abi_c_param_tyspan := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, pi
 pub abi_c_eightbyte_is_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, ei : usize) -> bool {
   di := struct_decl_of(decls, src, s, n)
   if di < 0 { return false }
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
   ## The exact two-u8 seam is already one standard-byte word and therefore one INTEGER eightbyte;
   ## there is no per-field SSE decision to make on either caller or callee side.
   if abi_c_is_u8_pair(decls, src, s, n) { return false }
@@ -237,7 +237,7 @@ abi_c_arg_sse_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, ci
 ## its VALUE and pops straight into its register. Distinguishing the two is why the pop can't key on
 ## the eightbyte COUNT alone (a 1-eightbyte struct and a scalar both consume one register).
 pub abi_c_param_is_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, pidx : usize) -> bool {
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   mut pp := d.params_head
   mut k : usize = 0
   mut res := false
@@ -276,7 +276,7 @@ abi_c_param_is_mem := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cid
 ## returns the pointer in %rax. A ≤16-byte struct return (rax:rdx / xmm0:xmm1, increment 2) → false.
 callee_abi_c_ret_mem := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64) -> bool {
   if cidx < 0 { return false }
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   if d.ret_tl == 0 { return false }
   if struct_decl_of(decls, src, d.ret_ts, d.ret_tl) < 0 { return false }
   struct_words(decls, src, d.ret_ts, d.ret_tl, a) > 2
@@ -339,7 +339,7 @@ abi_c_sse_base := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : 
 ## declared param count minus 1 when the last param is a bare `...` C-variadic rest.
 abi_c_fixed_count := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64) -> usize {
   if cidx < 0 { return 0 }
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   mut pp := d.params_head
   mut k := 0
   mut last : Option(ptr(mut Param)) = Option.None
@@ -359,7 +359,7 @@ abi_c_fixed_count := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx
 callee_is_c_variadic := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64) -> bool {
   if cidx < 0 { return false }
   if callee_decl_is_abi_c(decls, src, cidx) == false { return false }
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   decl_is_variadic(d, src, a)
 }
 
@@ -733,7 +733,7 @@ pub emit_abi_c_call_args := fn(args_head : Option(ptr(mut Arg)), nvals : usize, 
 ## struct > 16 bytes (sret / hidden pointer) fails loud (deferred). Gated (only an `@abi(c)` callee).
 pub emit_abi_c_ret_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64, in out sb : strbuf::StrBuf) {
   if cidx < 0 { return }
-  d : Decl = deref(decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   if d.ret_tl == 0 { return }
   di := struct_decl_of(decls, src, d.ret_ts, d.ret_tl)
   if di < 0 { return }
