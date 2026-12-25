@@ -7834,9 +7834,9 @@ pub one := fn() -> u64 {
 pub size := fn(p : P) -> u64 { p.a }' 'main := fn() -> u64 {
   if shl(10, 2) != 40 { return 1 }
   if shr(80, 1) != 40 { return 2 }
-  if size(u64) != 8 { return 3 }
+  if rotl(10, 2) != 40 { return 3 }
   a::k()
-}' 'pub k := fn() -> u64 { rotl(10, 2) + 2 }'
+}' 'pub k := fn() -> u64 { size(u64) + 34 }'
   _aob_pkg unrelated_x86 "" 'pub bitcast := fn(x : u64, y : u64) -> u64 { x + y }
 pub str_eq := fn(x : str, y : str) -> bool { false }
 pub expect := fn(p : P) -> u64 { p.a }
