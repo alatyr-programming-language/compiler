@@ -30,7 +30,7 @@
 ##     child-to-child call would bind through the unique-declaration leniency and
 ##     `scripts/callee_module_check.sh` is SILENT on that: `lower_show_src_line` from
 ##     `lower::ctfold`. (`lower::ctfold` in turn borrows `field_place_parts` from here — a mutual
-##     sibling import, probed to resolve and run.) `lower::ir`'s `index_plain_scalar_struct` was a
+##     sibling import, probed to resolve and run.) `lower::leaf_ir`'s `index_plain_scalar_struct` was a
 ##     borrower until #1287's review widened the fixed-array-parameter bounds block to every element
 ##     kind, which no longer needs it.
 ##   * from the top-level modules `rt`, `ast`, `lower_ctx`, `lower_layout`, as the other children do.

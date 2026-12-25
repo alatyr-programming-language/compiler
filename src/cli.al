@@ -52,7 +52,7 @@ read_proc_lim := fn(in out a : rt::Arena, path_cstr : usize, cap : usize, in out
       np := rt::sys_read(0, ufd, probe, 8)
       if np > 0 { truncated = 1 }
     } else {
-      nr := rt::sys_read(0, ufd, sb.data + sb.len, chunk)
+      nr := rt::sys_read(0, ufd, rt::sb_addr(sb) + sb.len, chunk)
       if nr <= 0 { done = true } else { sb.len = sb.len + unchecked bitcast(usize, nr) }
     }
   }
@@ -87,7 +87,7 @@ truncation_error := fn(in out a : rt::Arena, path_cstr : usize, cap : usize) {
 ## with a short read uses this; the callers that must also FAIL (the process environment, which is
 ## handed to execve) call `read_proc_lim` and act on the flag themselves.
 pub read_proc := fn(in out a : rt::Arena, path_cstr : usize, cap : usize) -> str {
-  mut tr := 0
+  mut tr : usize = 0
   s := read_proc_lim(a, path_cstr, cap, tr)
   if tr != 0 { truncation_error(a, path_cstr, cap) }
   return s
@@ -586,7 +586,7 @@ pub link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usize,
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the emitted assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -628,7 +628,7 @@ assemble_object := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usi
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the library assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -648,7 +648,7 @@ build_static_archive := fn(in out a : rt::Arena, out : str, gbase : usize, glen 
   obj := cat2(a, out, ".o")
   ao := assemble_object(a, obj, gbase, glen)
   if ao != 0 { return ao }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -670,7 +670,7 @@ build_shared_library := fn(in out a : rt::Arena, out : str, gbase : usize, glen 
   obj := cat2(a, out, ".o")
   ao := assemble_object(a, obj, gbase, glen)
   if ao != 0 { return ao }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -908,7 +908,7 @@ emission_manifest := fn(in out a : rt::Arena, out : str, paths : str, gbase : us
     tool_error("alatyr: emission manifest has an unmapped module span")
     return 10
   }
-  w := rt::write_file(cstr(a, mp), b.data, b.len)
+  w := rt::write_file(cstr(a, mp), rt::sb_addr(b), b.len)
   if w != 0 {
     tool_error("alatyr: cannot write the emission manifest")
     return 10
@@ -959,7 +959,7 @@ link_exe_split := fn(in out a : rt::Arena, out : str, paths : str, gbase : usize
   ## ld argv, per-span `.s`/`.o` name buffers), kept off the shared `a` where the span table + GAS live.
   mut sc := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(sc, 16777216)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(sc, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(sc, environ)
@@ -1286,7 +1286,7 @@ fmt_package_files := fn(in out a : rt::Arena, paths : str) -> usize {
     if e > p {
       path := str_at(unchecked bitcast(usize, paths.ptr) + p, e - p)
       mut fsb := driver::compile_file_fmt(path, a)
-      wr := rt::write_file(cstr(a, path), fsb.data, fsb.len)
+      wr := rt::write_file(cstr(a, path), rt::sb_addr(fsb), fsb.len)
       if wr != 0 { return 41 }
     }
     p = e + 1
@@ -1828,10 +1828,108 @@ manifest_machine_variant := fn(s : str) -> str {
   str_at(base + p, e - p)
 }
 
-## One positional Machine constructor argument. The optional `name` path is reserved for future named
-## variant fields; the v1 language constructor grammar is positional, so this bounded unit validates
-## exactly the published `Machine.Variant(arch, …)` surface.
-manifest_machine_arg := fn(s : str, wanted : usize) -> str {
+## The components a `Machine` variant declares (Manifest appendix §3.1), by position; "" past the last.
+manifest_machine_component := fn(variant : str, index : usize) -> str {
+  if index == 0 { if variant == "Com" { return "" } return "arch" }
+  if index == 1 {
+    if variant == "Linux" or variant == "Bare" { return "env" }
+    if variant == "Windows" { return "subsystem" }
+    if variant == "Android" { return "api" }
+    if variant == "Freebsd" or variant == "Macos" { return "startup" }
+    return ""
+  }
+  if index == 2 and (variant == "Linux" or variant == "Windows" or variant == "Android") { return "startup" }
+  ""
+}
+
+## The name of a `<name> = <value>` constructor argument, "" when the argument is positional.
+manifest_arg_name := fn(arg : str) -> str {
+  e := manifest_ident_end(arg, 0, arg.len)
+  q := manifest_skip_trivia(arg, e, arg.len)
+  if e == 0 or q >= arg.len or bytes(arg)[q] != 61 { return str_at(arg.ptr, 0) }
+  if q + 1 < arg.len and bytes(arg)[q + 1] == 61 { return str_at(arg.ptr, 0) }
+  str_at(arg.ptr, e)
+}
+
+## The value a Machine constructor gives the component `wanted`, "" when it leaves it to its default.
+## The named form is the constructor's own (Types §9.3): each argument binds the component of its name, in
+## any order. The positional form older manifests use binds by position.
+manifest_machine_arg := fn(s : str, wanted : str) -> str {
+  variant := manifest_machine_variant(s)
+  mut i : usize = 0
+  while i < 4 {
+    arg := manifest_machine_arg_at(s, i)
+    name := manifest_arg_name(arg)
+    if name.len != 0 {
+      if name == wanted {
+        eq := manifest_skip_trivia(arg, name.len, arg.len)
+        value := manifest_skip_trivia(arg, eq + 1, arg.len)
+        return str_at(arg.ptr + value, arg.len - value)
+      }
+    } else if manifest_machine_component(variant, i) == wanted { return arg }
+    i += 1
+  }
+  str_at(s.ptr, 0)
+}
+
+## Refuse an argument list that does not fit the variant's components: a name it does not declare, a
+## component given twice, more arguments than components, or the two forms mixed. A variant has at most
+## three components, so a fourth argument is already one of these.
+manifest_machine_args_reject := fn(in out a : rt::Arena, pkg_al : str, variant : str, s : str, off : usize) -> bool {
+  owner := cat2(a, "Machine.", variant)
+  mut named : usize = 0
+  mut positional : usize = 0
+  mut i : usize = 0
+  while i < 4 {
+    arg := manifest_machine_arg_at(s, i)
+    name := manifest_arg_name(arg)
+    if arg == "," {
+      lead := cat2(a, "config: ", owner)
+      manifest_machine_error(a, pkg_al, cat2(a, lead, " has an empty argument"), off)
+      return true
+    }
+    if name.len != 0 {
+      named += 1
+      mut known := false
+      mut c : usize = 0
+      while c < 3 {
+        if manifest_machine_component(variant, c) == name { known = true }
+        c += 1
+      }
+      if not known { manifest_unknown_field_error(a, pkg_al, owner, name, off) ; return true }
+      mut j : usize = 0
+      while j < i {
+        earlier := manifest_machine_arg_at(s, j)
+        if manifest_arg_name(earlier) == name {
+          lead := cat2(a, "config: ", owner)
+          verb := cat2(a, lead, " is given more than one ")
+          manifest_machine_error(a, pkg_al, cat2(a, verb, name), off)
+          return true
+        }
+        j += 1
+      }
+    } else if arg.len != 0 {
+      positional += 1
+      component := manifest_machine_component(variant, i)
+      if component.len == 0 {
+        lead := cat2(a, "config: ", owner)
+        manifest_machine_error(a, pkg_al, cat2(a, lead, " has too many arguments"), off)
+        return true
+      }
+    }
+    i += 1
+  }
+  if named != 0 and positional != 0 {
+    lead := cat2(a, "config: ", owner)
+    manifest_machine_error(a, pkg_al, cat2(a, lead, " mixes named and positional arguments"), off)
+    return true
+  }
+  false
+}
+
+## The text of one Machine constructor argument, by position, without the comments around it; "" past the
+## last, and "," for a slot left empty before a comma, which is no argument.
+manifest_machine_arg_at := fn(s : str, wanted : usize) -> str {
   base := s.ptr
   mut open := s.len
   mut i : usize = 0
@@ -1842,6 +1940,7 @@ manifest_machine_arg := fn(s : str, wanted : usize) -> str {
   if open == s.len { return str_at(base, 0) }
   mut p := open + 1
   mut start := manifest_skip_trivia(s, p, s.len)
+  mut last := start                      ## one past the argument's last byte that is no space or comment
   mut depth := 0
   mut index : usize = 0
   mut done := false
@@ -1851,22 +1950,24 @@ manifest_machine_arg := fn(s : str, wanted : usize) -> str {
     if p == s.len { delimiter = true }
     else {
       c := bytes(s)[p]
-      if c == 35 { p = manifest_skip_trivia(s, p, s.len) }
-      else if c == 34 { p = manifest_skip_string(s, p, s.len) }
-      else if c == 40 { depth += 1 ; p += 1 }
+      if c == 35 or manifest_space(c) { p = manifest_skip_trivia(s, p, s.len) }
+      else if c == 34 { p = manifest_skip_string(s, p, s.len) ; last = p }
+      else if c == 40 { depth += 1 ; p += 1 ; last = p }
       else if c == 41 {
-        if depth > 0 { depth -= 1 ; p += 1 }
+        if depth > 0 { depth -= 1 ; p += 1 ; last = p }
         else { delimiter = true ; closing = true }
       }
       else if c == 44 and depth == 0 { delimiter = true }
-      else { p += 1 }
+      else { p += 1 ; last = p }
     }
     if delimiter {
-      seg := manifest_trim(s, start, p)
-      if index == wanted { return seg }
+      if index == wanted {
+        if last == start and p < s.len and not closing { return str_at(base + p, 1) }
+        return str_at(base + start, last - start)
+      }
       index += 1
       if closing or p == s.len { done = true }
-      else { p += 1 ; start = manifest_skip_trivia(s, p, s.len) }
+      else { p += 1 ; start = manifest_skip_trivia(s, p, s.len) ; last = start }
     }
   }
   str_at(base, 0)
@@ -2007,19 +2108,19 @@ manifest_machine_validate := fn(in out a : rt::Arena, pkg_al : str, expr : str, 
     manifest_machine_error(a, pkg_al, "config: Target.machine must name a supported Machine variant", off)
     return
   }
-  a0 := manifest_machine_arg(expr, 0)
-  a1 := manifest_machine_arg(expr, 1)
-  a2 := manifest_machine_arg(expr, 2)
-  a3 := manifest_machine_arg(expr, 3)
   if variant == "Com" {
     manifest_machine_error(a, pkg_al, "config: Machine.Com is outside this 64-bit target unit", off)
     return
   }
-  if a0.len == 0 {
+  if manifest_machine_args_reject(a, pkg_al, variant, expr, off) { return }
+  arch_v := manifest_machine_arg(expr, "arch")
+  env_v := manifest_machine_arg(expr, "env")
+  startup_v := manifest_machine_arg(expr, "startup")
+  if arch_v.len == 0 {
     manifest_machine_error(a, pkg_al, "config: Machine variant requires an Arch argument", off)
     return
   }
-  arch := manifest_arch_code(a0)
+  arch := manifest_arch_code(arch_v)
   if arch > 5 {
     manifest_machine_error(a, pkg_al, "config: Machine variant requires a valid Arch argument", off)
     return
@@ -2029,64 +2130,60 @@ manifest_machine_validate := fn(in out a : rt::Arena, pkg_al : str, expr : str, 
     return
   }
   if variant == "Linux" {
-    if a3.len != 0 { manifest_machine_error(a, pkg_al, "config: Machine.Linux has too many arguments", off) ; return }
     mut env := 0
-    if a1.len != 0 { env = manifest_env_code(a1) }
+    if env_v.len != 0 { env = manifest_env_code(env_v) }
     if not manifest_linux_env_supported(arch, env) {
       manifest_machine_error(a, pkg_al, "config: Machine.Linux has an unsupported Env for this Arch", off)
       return
     }
-    if a2.len != 0 and not manifest_startup_valid(a2) {
+    if startup_v.len != 0 and not manifest_startup_valid(startup_v) {
       manifest_machine_error(a, pkg_al, "config: Machine variant requires Startup.raw or Startup.libc", off)
     }
     return
   }
   if variant == "Freebsd" {
-    if a2.len != 0 { manifest_machine_error(a, pkg_al, "config: Machine.Freebsd has too many arguments", off) ; return }
-    if a1.len != 0 and not manifest_startup_valid(a1) {
+    if startup_v.len != 0 and not manifest_startup_valid(startup_v) {
       manifest_machine_error(a, pkg_al, "config: Machine variant requires Startup.raw or Startup.libc", off)
     }
     return
   }
   if variant == "Windows" {
-    if a3.len != 0 { manifest_machine_error(a, pkg_al, "config: Machine.Windows has too many arguments", off) ; return }
-    if a1.len != 0 and not manifest_subsystem_valid(a1) {
+    subsystem_v := manifest_machine_arg(expr, "subsystem")
+    if subsystem_v.len != 0 and not manifest_subsystem_valid(subsystem_v) {
       manifest_machine_error(a, pkg_al, "config: Machine.Windows requires a valid Subsystem", off)
       return
     }
-    if a2.len != 0 and not manifest_startup_valid(a2) {
+    if startup_v.len != 0 and not manifest_startup_valid(startup_v) {
       manifest_machine_error(a, pkg_al, "config: Machine variant requires Startup.raw or Startup.libc", off)
     }
     return
   }
   if variant == "Macos" {
-    if a2.len != 0 { manifest_machine_error(a, pkg_al, "config: Machine.Macos has too many arguments", off) ; return }
-    if a1.len != 0 and not manifest_startup_valid(a1) {
+    if startup_v.len != 0 and not manifest_startup_valid(startup_v) {
       manifest_machine_error(a, pkg_al, "config: Machine variant requires Startup.raw or Startup.libc", off)
     }
     return
   }
   if variant == "Android" {
-    if a3.len != 0 { manifest_machine_error(a, pkg_al, "config: Machine.Android has too many arguments", off) ; return }
-    if a1.len != 0 {
-      if manifest_decimal_u32_valid(a1) == false {
+    api_v := manifest_machine_arg(expr, "api")
+    if api_v.len != 0 {
+      if manifest_decimal_u32_valid(api_v) == false {
         manifest_machine_error(a, pkg_al, "config: Machine.Android api must be a u32", off)
         return
       }
-      api := manifest_decimal_u32(a1)
+      api := manifest_decimal_u32(api_v)
       if api < 21 {
         manifest_machine_error(a, pkg_al, "config: Android API must be at least 21", off)
         return
       }
     }
-    if a2.len != 0 and not manifest_startup_valid(a2) {
+    if startup_v.len != 0 and not manifest_startup_valid(startup_v) {
       manifest_machine_error(a, pkg_al, "config: Machine variant requires Startup.raw or Startup.libc", off)
     }
     return
   }
   if variant == "Bare" {
-    if a2.len != 0 { manifest_machine_error(a, pkg_al, "config: Machine.Bare has too many arguments", off) ; return }
-    if a1.len != 0 and manifest_env_code(a1) != 5 {
+    if env_v.len != 0 and manifest_env_code(env_v) != 5 {
       manifest_machine_error(a, pkg_al, "config: Machine.Bare requires Env.none", off)
     }
   }
@@ -2819,38 +2916,35 @@ manifest_target_model := fn(in out a : rt::Arena, pkg_al : str) {
   if manifest_target_field_value(rec, "machine") {
     machine := str_at(MANIFEST_FIELD_VALUE_S, MANIFEST_FIELD_VALUE_N)
     variant := manifest_machine_variant(machine)
-    CLI_TARGET_ARCH = manifest_arch_code(manifest_machine_arg(machine, 0))
+    CLI_TARGET_ARCH = manifest_arch_code(manifest_machine_arg(machine, "arch"))
+    env_v := manifest_machine_arg(machine, "env")
+    if manifest_machine_arg(machine, "startup") == "Startup.libc" { CLI_TARGET_STARTUP = 1 }
     if variant == "Linux" {
-      if manifest_machine_arg(machine, 1).len != 0 { CLI_TARGET_ENV = manifest_env_code(manifest_machine_arg(machine, 1)) }
-      if manifest_machine_arg(machine, 2) == "Startup.libc" { CLI_TARGET_STARTUP = 1 }
+      if env_v.len != 0 { CLI_TARGET_ENV = manifest_env_code(env_v) }
     }
     if variant == "Freebsd" {
       CLI_TARGET_OS = 4
-      if manifest_machine_arg(machine, 1) == "Startup.libc" { CLI_TARGET_STARTUP = 1 }
     }
     if variant == "Windows" {
       CLI_TARGET_OS = 2
       CLI_TARGET_ENV = 5
       CLI_TARGET_CONTAINER = 1
-      if manifest_machine_arg(machine, 1) == "Subsystem.windows" { CLI_TARGET_SUBSYSTEM = 1 }
-      if manifest_machine_arg(machine, 1) == "Subsystem.native" { CLI_TARGET_SUBSYSTEM = 2 }
-      if manifest_machine_arg(machine, 2) == "Startup.libc" { CLI_TARGET_STARTUP = 1 }
+      if manifest_machine_arg(machine, "subsystem") == "Subsystem.windows" { CLI_TARGET_SUBSYSTEM = 1 }
+      if manifest_machine_arg(machine, "subsystem") == "Subsystem.native" { CLI_TARGET_SUBSYSTEM = 2 }
     }
     if variant == "Macos" {
       CLI_TARGET_OS = 3
       CLI_TARGET_ENV = 5
       CLI_TARGET_CONTAINER = 2
-      if manifest_machine_arg(machine, 1) == "Startup.libc" { CLI_TARGET_STARTUP = 1 }
     }
     if variant == "Android" {
       CLI_TARGET_OS = 1
       CLI_TARGET_ENV = 4
-      if manifest_machine_arg(machine, 2) == "Startup.libc" { CLI_TARGET_STARTUP = 1 }
     }
     if variant == "Bare" {
       CLI_TARGET_OS = 5
       CLI_TARGET_ENV = 5
-      if manifest_machine_arg(machine, 1).len != 0 { CLI_TARGET_ENV = manifest_env_code(manifest_machine_arg(machine, 1)) }
+      if env_v.len != 0 { CLI_TARGET_ENV = manifest_env_code(env_v) }
     }
     return
   }
@@ -3303,6 +3397,12 @@ manifest_output_reject := fn(in out a : rt::Arena, pkg_al : str) {
     if bytes(value)[i] == 47 or bytes(value)[i] == 92 { bad = true }
     i += 1
   }
+  ## Manifest §3.2: `Kind.source` has no artifact, so there is nothing for an `output` to name.
+  if manifest_target_kind(a, pkg_al) == "source" {
+    MANIFEST_CONFIG_BAD = true
+    manifest_located_error(a, "config: Target.output names no artifact: Target.kind = Kind.source has none", pkg_al, "output")
+    return
+  }
   if bad {
     MANIFEST_CONFIG_BAD = true
     manifest_located_error(a, "config: Target.output must be a non-empty file name without path separators", pkg_al, "output")
@@ -3402,22 +3502,22 @@ manifest_path_reject := fn(in out a : rt::Arena, pkg_al : str) {
   }
 }
 
-## Tooling §2.2 / §5 — the selected target's `kind` decides what a command may produce. `shared_lib`
-## is implemented for the released build surface; `run` and `test` still fail closed because neither
-## command can execute a shared object. `check` validates the supported kind without producing an
-## artifact. Other unsupported kinds retain their located configuration failures.
+## Tooling §2.2 / §5 — the selected target's `kind` decides what a command may produce: `run` (2) cannot
+## execute a shared object, and `source` has no artifact to `build` (6) or `run`, so both point at `check`,
+## whose caller skips this for it. `test` (5) builds an executable of its own whatever the package's kind
+## (§4.1; TOOL-7).
 manifest_kind_reject := fn(in out a : rt::Arena, pkg_al : str, kind : str, mode : usize) -> usize {
   if kind == "invalid" {
     manifest_located_error(a, "config: the target's kind is invalid or unsupported", pkg_al, "kind")
     return 40
   }
-  if kind == "shared_lib" and (mode == 2 or mode == 5) {
+  if kind == "shared_lib" and mode == 2 {
     manifest_located_error(a, "config: Target.kind = Kind.shared_lib can only be built as a library", pkg_al, "kind")
     return 41
   }
-  if kind == "source" {
-    manifest_located_error(a, "config: Target.kind = Kind.source is not implemented yet", pkg_al, "kind")
-    return 42
+  if kind == "source" and mode != 5 {
+    manifest_located_error(a, "config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check`", pkg_al, "kind")
+    return 40
   }
   return 0
 }
@@ -3739,43 +3839,41 @@ manifest_has_package := fn(in out a : rt::Arena, pkg_al : str) -> bool {
 }
 
 ## The source binding immediately before the manifest's Package constructor is the artifact base when
-## Target.output is omitted (TOOL-11). Keep this scanner structural and local to the plan surface; the
-## existing build path retains its historical explicit-output default until its own naming slice.
+## Target.output is omitted (TOOL-11).
 manifest_package_binding := fn(in out a : rt::Arena, pkg_al : str) -> str {
   mc := cstr(a, pkg_al)
   mtext := read_proc(a, mc, 262144)
   base := mtext.ptr
+  ## The last identifier read, and whether a `:=` followed it; comments may stand between the tokens.
+  mut name_s : usize = 0
+  mut name_n : usize = 0
+  mut bound := false
   mut i : usize = 0
   while i < mtext.len {
     c := bytes(mtext)[i]
     if c == 35 {
       i = manifest_skip_trivia(mtext, i, mtext.len)
-    } else if c == 34 {
-      i = manifest_skip_string(mtext, i, mtext.len)
+    } else if manifest_space(c) {
+      i += 1
     } else if amb_idc(c) {
       s := i
       e := manifest_ident_end(mtext, i, mtext.len)
       word := str_at(base + s, e - s)
       q := manifest_skip_trivia(mtext, e, mtext.len)
-      if word == "Package" and q < mtext.len and bytes(mtext)[q] == 40 {
-        mut op := s
-        while op > 0 and manifest_space(bytes(mtext)[op - 1]) { op -= 1 }
-        if op > 0 and bytes(mtext)[op - 1] == 61 {
-          op -= 1
-          while op > 0 and manifest_space(bytes(mtext)[op - 1]) { op -= 1 }
-          if op > 0 and bytes(mtext)[op - 1] == 58 {
-            op -= 1
-            mut name_end := op
-            while name_end > 0 and manifest_space(bytes(mtext)[name_end - 1]) { name_end -= 1 }
-            mut name_start := name_end
-            while name_start > 0 and amb_idc(bytes(mtext)[name_start - 1]) { name_start -= 1 }
-            if name_start < name_end { return str_at(base + name_start, name_end - name_start) }
-          }
-        }
+      if bound and word == "Package" and q < mtext.len and bytes(mtext)[q] == 40 {
+        return str_at(base + name_s, name_n)
       }
+      name_s = s
+      name_n = e - s
+      bound = false
       i = e
+    } else if c == 58 and name_n != 0 and i + 1 < mtext.len and bytes(mtext)[i + 1] == 61 {
+      bound = true
+      i += 2
     } else {
-      i += 1
+      name_n = 0
+      bound = false
+      if c == 34 { i = manifest_skip_string(mtext, i, mtext.len) } else { i += 1 }
     }
   }
   str_at(base, 0)
@@ -3788,6 +3886,14 @@ manifest_plan_explicit_output := fn(in out a : rt::Arena, pkg_al : str) -> str {
   return mf_quoted(rec, usize(wi), 6)
 }
 
+## The base of an omitted `output` (TOOL-11): the Package binding's name, or the root file's stem when the
+## root module holds no Package value.
+manifest_artifact_base := fn(in out a : rt::Arena, pkg_al : str) -> str {
+  binding := manifest_package_binding(a, pkg_al)
+  if binding.len != 0 { return binding }
+  file_stem(pkg_al)
+}
+
 ## The v1 artifact filename derived from the manifest binding, Target.kind and the selected container.
 ## Explicit output is already validated by manifest_output_reject and is therefore returned verbatim.
 manifest_plan_artifact_name := fn(in out a : rt::Arena, pkg_al : str) -> str {
@@ -3795,9 +3901,7 @@ manifest_plan_artifact_name := fn(in out a : rt::Arena, pkg_al : str) -> str {
   if explicit.len > 0 { return explicit }
   kind := manifest_target_kind(a, pkg_al)
   if kind == "source" { return "" }
-  mut base := manifest_package_binding(a, pkg_al)
-  if base.len == 0 { base = file_stem(pkg_al) }
-  if base.len == 0 { base = "a.out" }
+  base := manifest_artifact_base(a, pkg_al)
   container := manifest_target_projection(a, pkg_al, "container")
   if kind == "executable" {
     if container == "pe" { return cat2(a, base, ".exe") }
@@ -3822,23 +3926,13 @@ manifest_plan_artifact_name := fn(in out a : rt::Arena, pkg_al : str) -> str {
   base
 }
 
-## The selected target's `output` artifact file name (Manifest appendix §3.1), or "a.out" when
-## absent. Zero-Package naming is deliberately kept separate in manifest_artifact_basename below.
-manifest_output := fn(in out a : rt::Arena, pkg_al : str) -> str {
-  rec := manifest_target_record(a, pkg_al)
-  wi := mf_find_word(rec, 0, "output")
-  if wi < 0 { return "a.out" }
-  v := mf_quoted(rec, usize(wi), 6)
-  if v.len == 0 { return "a.out" }
-  return v
-}
-
-manifest_artifact_basename := fn(in out a : rt::Arena, pkg_al : str) -> str {
-  if manifest_has_package(a, pkg_al) == false { return file_stem(pkg_al) }
-  if manifest_target_kind(a, pkg_al) == "shared_lib" and manifest_plan_explicit_output(a, pkg_al).len == 0 {
-    return manifest_plan_artifact_name(a, pkg_al)
-  }
-  return manifest_output(a, pkg_al)
+## The test artifact's name: `<base>.test`. It is an executable of its own whatever the package's `kind`
+## (Tooling §4.1; TOOL-7), so it takes the base without the kind's affix; a stated `output` is its base.
+manifest_test_artifact_name := fn(in out a : rt::Arena, pkg_al : str) -> str {
+  explicit := manifest_plan_explicit_output(a, pkg_al)
+  if explicit.len > 0 { return cat2(a, explicit, ".test") }
+  base := manifest_artifact_base(a, pkg_al)
+  cat2(a, base, ".test")
 }
 
 ## TOOL-13 / Manifest §4 — count the manifest's target records. The layout is a property of the
@@ -3917,15 +4011,13 @@ manifest_default_target_name := fn(in out a : rt::Arena, pkg_al : str) -> str {
 }
 
 ## Resolve and create the package artifact directory, then return the deterministic artifact path.
-## `suffix` distinguishes the test artifact (`<output>.test`) from the package's normal executable;
+## `name` is `manifest_plan_artifact_name`'s, or `manifest_test_artifact_name`'s for the test artifact;
 ## both retain the same `.s`/`.o` (and, when split emission is enabled, manifest/interface) convention.
 ## This is intentionally shared by `run`, `test` and manifest-driven `build`, so all package commands
 ## agree on the TOOL-10 location contract.
-manifest_target_artifact := fn(in out a : rt::Arena, pkg_al : str, suffix : str, profile : str) -> str {
+manifest_target_artifact := fn(in out a : rt::Arena, pkg_al : str, name : str, profile : str) -> str {
   mut tdir := manifest_target_dir(a, pkg_al)
   if CLI_TARGET_DIR_COUNT == 1 { tdir = str_at(CLI_TARGET_DIR_P, CLI_TARGET_DIR_N) }
-  outnm := manifest_artifact_basename(a, pkg_al)
-  name := cat2(a, outnm, suffix)
   pdir := dir_of(pkg_al)
   mut tpath := tdir
   if CLI_TARGET_DIR_COUNT != 1 and pdir.len != 0 {
@@ -4271,7 +4363,7 @@ cli_command_help := fn(in out a : rt::Arena, v : CliVerb) -> usize {
   extra := match v {
     CvBuild => { "  -o <path>            write the artifact to exactly <path> (before the file list)\n  --target all         build every Target\n  --plan               also write the build plan\n  -v, --verbose        report the resolved modules and artifact\n  -q, --quiet          omit the build summary\n" }
     CvPlan => { "  --target all         plan every Target\n" }
-    CvTest => { "  -j <n>, -j<n>        run up to <n> tests at once (before the package)\n  -k                   keep going after a failing test (before the package)\n" }
+    CvTest => { "  -j <n>, -j<n>        run up to <n> tests at once (before the package)\n  -k                   accepted: every test runs, whether or not another fails (before the package)\n" }
     CvRun => { "  -- <args>...         pass the remaining arguments to the program\n" }
     CvCheck => { "  -o <path>            accepted as by build; check writes no artifact\n" }
     CvNew | CvFmt => { "" }
@@ -4358,7 +4450,7 @@ build_and_run := fn(in out a : rt::Arena, outp : str, keep_artifacts : bool, gba
     ak += 1
   }
   wword(av + ak * 8, 0)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4388,7 +4480,7 @@ cross_link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usiz
   out_c := cstr(a, out)
   w := rt::write_file(outs_c, gbase, glen)
   if w != 0 { tool_error("alatyr: cannot write the emitted cross-target assembly"); return 10 }
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4410,7 +4502,7 @@ cross_link_exe := fn(in out a : rt::Arena, out : str, gbase : usize, glen : usiz
 }
 
 cross_run_exe := fn(in out a : rt::Arena, out : str, backend : usize) -> usize {
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4513,7 +4605,7 @@ run_all_manifest_targets := fn(in out a : rt::Arena, pkg_al : str, cmd : str, n 
     return 19
   }
   exe_c := cstr(a, exe)
-  mut etr := 0
+  mut etr : usize = 0
   environ := read_environ(a, etr)
   if etr != 0 { env_truncation_error(); return 21 }
   envp := build_envp(a, environ)
@@ -4614,14 +4706,14 @@ new_package := fn(in out a : rt::Arena, name : str) -> usize {
   h1 := rt::push_str(mb, "app := Package(version = \"0.1.0\", targets = [\n  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf,\n         entry = \"_start\", output = \"")
   h2 := rt::push_str(mb, name)
   h3 := rt::push_str(mb, "\"),\n])\n")
-  wp := rt::write_file(pkg_c, mb.data, mb.len)
+  wp := rt::write_file(pkg_c, rt::sb_addr(mb), mb.len)
   if wp != 0 { return 31 }
   ## <name>/src/main.al — the entry module. NO `_start` here: the self-host build emits its own.
   mainrel := cat2(a, name, "/src/main.al")
   main_c := cstr(a, mainrel)
   mut cb := rt::strbuf(a, 256)
   j1 := rt::push_str(cb, "main := fn() -> u64 {\n  n := std::io::print(\"Alatyr package ready\\n\")\n  return 0\n}\n")
-  wm := rt::write_file(main_c, cb.data, cb.len)
+  wm := rt::write_file(main_c, rt::sb_addr(cb), cb.len)
   if wm != 0 { return 32 }
   return 0
 }
@@ -4643,13 +4735,6 @@ test_gas_has_desc := fn(gas : str) -> bool {
     i += 1
   }
   return false
-}
-
-## Cross-target runners use backend-specific local labels, but the zero-test decision is the same
-## CLI contract as the host runner. Keep this probe at the surface rather than teaching the backends
-## about command-line diagnostics.
-cross_test_gas_has_desc := fn(gas : str) -> bool {
-  return str_contains(gas, ".La64testdesc") or str_contains(gas, ".Lrvtestdesc")
 }
 
 ## Report the successful empty test selection on stdout. The wording is intentionally concise and
@@ -4689,7 +4774,7 @@ amb_lit_at := fn(src : str, i : usize, n : usize, lit : str) -> bool {
 pub lib_dir := fn(in out a : rt::Arena) -> str {
   exe_c := cstr(a, "/proc/self/exe")
   mut buf := rt::strbuf(a, 8192)
-  r := rt::sys_readlink(89, exe_c, buf.data, 8000)
+  r := rt::sys_readlink(89, exe_c, rt::sb_addr(buf), 8000)
   if r <= 0 { return str_at(buf.data, 0) }
   rl := unchecked bitcast(usize, r)
   exe := str_at(buf.data, rl)
@@ -4711,7 +4796,7 @@ pub lib_dir := fn(in out a : rt::Arena) -> str {
 self_executable := fn(in out a : rt::Arena) -> str {
   exe_c := cstr(a, "/proc/self/exe")
   mut buf := rt::strbuf(a, 8192)
-  r := rt::sys_readlink(89, exe_c, buf.data, 8000)
+  r := rt::sys_readlink(89, exe_c, rt::sb_addr(buf), 8000)
   if r <= 0 { return str_at(buf.data, 0) }
   return str_at(buf.data, unchecked bitcast(usize, r))
 }
@@ -4747,7 +4832,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   if libdir.len == 0 { return str_at(result.data, 0) }
   mut seen := rt::strbuf(a, 262144)
   ## scan queue: parallel (ptr, len) words of each source already read into the arena.
-  mut sq := rt::Vec(data = rt::bump(a, 4096 * 8), len = 0, cap = 4096)
+  mut sq := rt::vec_cap(a, 4096)
   ## seed with the user sources
   ub := user_paths.ptr
   mut up : usize = 0
@@ -5201,7 +5286,7 @@ osplit_on := fn(in out a : rt::Arena) -> bool {
 cwd_dir := fn(in out a : rt::Arena) -> str {
   cc := cstr(a, "/proc/self/cwd")
   mut buf := rt::strbuf(a, 8192)
-  r := rt::sys_readlink(89, cc, buf.data, 8000)
+  r := rt::sys_readlink(89, cc, rt::sb_addr(buf), 8000)
   if r <= 0 { return "." }
   return str_at(buf.data, unchecked bitcast(usize, r))
 }
@@ -5277,6 +5362,29 @@ cli_unknown_arg_diag := fn(in out a : rt::Arena, arg : str) -> usize {
   kf := diag_flush(b, 2)
   if kf != 0 { return kf }
   return 40
+}
+
+## `--target <name>` beside a bare file list, whose synthesized package has no named target.
+cli_bare_target_diag := fn(in out a : rt::Arena, name : str) -> usize {
+  mut b := rt::strbuf(a, name.len + 160)
+  k0 := rt::push_str(b, "--target `")
+  k1 := rt::push_str(b, name)
+  k2 := rt::push_str(b, "` names no target: a bare file list has one, unnamed, for the host; name targets in a package.al")
+  msg := str_at(b.data, b.len)
+  cli_config_diag(a, msg)
+}
+
+## A verb that emits or formats ONE source file, given another argument after it (TOOL-14): it would read
+## the first and say nothing about the rest.
+cli_extra_arg_diag := fn(in out a : rt::Arena, verb : str, arg : str) -> usize {
+  mut b := rt::strbuf(a, verb.len + arg.len + 64)
+  k0 := rt::push_byte(b, 96)
+  k1 := rt::push_str(b, verb)
+  k2 := rt::push_str(b, "` takes one source file, not also `")
+  k3 := rt::push_str(b, arg)
+  k4 := rt::push_byte(b, 96)
+  msg := str_at(b.data, b.len)
+  cli_config_diag(a, msg)
 }
 
 ## The input facts collected while scanning package-command options. They stay scalar/string facts at
@@ -5610,7 +5718,7 @@ write_build_plan := fn(in out a : rt::Arena, pkg_al : str, root_file : str, is_p
     container = manifest_target_projection(a, pkg_al, "container")
     if manifest_any_dynamic(a, pkg_al) { hermetic = "no" }
     artifact_name = manifest_plan_artifact_name(a, pkg_al)
-    probe := manifest_target_artifact(a, pkg_al, "", profile)
+    probe := manifest_target_artifact(a, pkg_al, artifact_name, profile)
     pdir := dir_of(probe)
     ps := cat2(a, pdir, "/")
     plan_path = cat2(a, ps, "plan.tsv")
@@ -5667,7 +5775,7 @@ write_build_plan := fn(in out a : rt::Arena, pkg_al : str, root_file : str, is_p
       i = e + 1
     }
   }
-  w := rt::write_file(cstr(a, plan_path), plan.data, plan.len)
+  w := rt::write_file(cstr(a, plan_path), rt::sb_addr(plan), plan.len)
   if w != 0 { tool_error("alatyr: cannot write plan.tsv"); return 10 }
   0
 }
@@ -5747,7 +5855,8 @@ mut CLI_TWIN_PKG : usize = 0
 
 ## `cmd` without its `i`-th NUL-terminated argument.
 cli_drop_arg := fn(in out a : rt::Arena, cmd : str, i : usize) -> str {
-  mut b := rt::strbuf(a, cmd.len + 1)
+  ## `rt::sb_byte` writes a whole word at a time, so the copy needs eight bytes past its last one.
+  mut b := rt::strbuf(a, cmd.len + 8)
   mut idx : usize = 0
   mut k : usize = 0
   while k < cmd.len {
@@ -5799,7 +5908,6 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   mut oi := 0
   mut fi : usize = 1
   mut test_jobs := 1
-  mut test_keep_going := false
   if n == 1 { return cli_help(a, 2, 40) }
   ## TOOL-21 — `alatyr help <command>` and `alatyr <command> … --help` answer that command's usage
   ## before any operand is read, so `new --help` creates nothing and `build -h` discovers no manifest.
@@ -5853,6 +5961,11 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   if (mode == 7 or mode == 8 or mode == 9) and n >= 3 {
     tpk := arg_at(cmd, fi)
     if ends_with(tpk, "package.al") and path_exists(a, tpk) { CLI_TWIN_PKG = mode - 6 ; mode = 1 }
+  }
+  if (mode == 7 or mode == 8 or mode == 9 or mode == 10) and n > fi + 1 {
+    one_verb := arg_at(cmd, 1)
+    extra := arg_at(cmd, fi + 1)
+    return cli_extra_arg_diag(a, one_verb, extra)
   }
   if mode == 4 {
     ## scaffold a new package directory — takes a NAME, not a file list; no compilation.
@@ -6013,7 +6126,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     mut scanning_test_opts := true
     while scanning_test_opts and fi < n {
       ta := arg_at(cmd, fi)
-      if ta == "-k" { test_keep_going = true; fi = fi + 1 }
+      ## `-k` (keep going) asks for what every run does: each test runs whatever the others did (Tooling §4.1).
+      if ta == "-k" { fi = fi + 1 }
       else if ta == "-j" {
         if fi + 1 >= n { return test_jobs_diag(a, "missing job count") }
         tv := parse_uint_arg(arg_at(cmd, fi + 1))
@@ -6058,21 +6172,32 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   if mode == 2 or mode == 3 or mode == 5 or mode == 6 or mode == 12 {
     if fi > path_n { return no_input_diag(a, arg_at(cmd, 1)) }
   }
-  ## TOOL-5: `alatyr test <paths...> [substring]` treats a final non-source argument as a test
-  ## description filter. The filter is forwarded as raw pointer/length facts at the cli→driver
-  ## boundary, avoiding aggregate-string copyback loss in the lean lower.
+  ## Tooling §4.1: `alatyr test [<substring>]`. The one operand that is not a `.al` path is the description
+  ## filter, wherever it stands; it is dropped from the argument list, so no walker below reads it as a
+  ## source file, and an option's value is not mistaken for it. A second such operand is a diagnostic. The
+  ## filter is forwarded as raw pointer/length facts at the cli→driver boundary.
   mut test_filter_p := 0
   mut test_filter_n := 0
-  if mode == 5 and n - fi >= 2 {
-    last := arg_at(cmd, n - 1)
-    if ends_with(last, ".al") == false {
-      test_filter_p = unchecked bitcast(usize, last.ptr)
-      test_filter_n = last.len
-      path_n = n - 1
+  if mode == 5 {
+    mut ti := fi
+    while ti < n {
+      tx := arg_at(cmd, ti)
+      w := cli_option_span(tx)
+      if w != 0 { ti = cli_option_next(ti, w, n) }
+      else if ends_with(tx, ".al") or (tx.len > 0 and bytes(tx)[0] == 45) { ti += 1 }
+      else {
+        if test_filter_n != 0 { return cli_unknown_arg_diag(a, tx) }
+        ## unchecked-ok: the argument's address, published to the driver as a scalar.
+        test_filter_p = unchecked bitcast(usize, tx.ptr)
+        test_filter_n = tx.len
+        cmd = cli_drop_arg(a, cmd, ti)
+        n = n - 1
+      }
     }
+    path_n = n
   }
   ## Only `run` has a program-argv tail; keep profile parsing on the original argument bound for
-  ## other commands (including `test`'s final description filter).
+  ## other commands.
   mut profile_n := n
   if mode == 2 { profile_n = path_n }
   mut pkg_arg := ""
@@ -6137,6 +6262,12 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
       is_pkg = true
     }
   }
+  ## Tooling §4 / TOOL-3: a bare file list synthesizes a package with ONE target, unnamed, for the host. No
+  ## name can select it, so a named `--target` is a Config diagnostic; `all` is that one target.
+  if not is_pkg and CLI_TARGET_SELECT_COUNT != 0 and not CLI_TARGET_SELECT_ALL {
+    named := str_at(CLI_TARGET_SELECT_P, CLI_TARGET_SELECT_N)
+    return cli_bare_target_diag(a, named)
+  }
   if CLI_BUILD_PLAN and not is_pkg { return cli_config_diag(a, "--plan requires a package manifest") }
   selected_profile = cli_profile(a, cmd, profile_n, pkg_arg)
   mut lim_ceiling := ""
@@ -6189,9 +6320,6 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     }
     if MANIFEST_CONFIG_BAD { return 1 }
     if manifest_source_empty_reject(a, pkg_arg) != 0 { return 1 }
-  }
-  if mode == 12 and not is_pkg and CLI_TARGET_SELECT_COUNT != 0 {
-    return cli_config_diag(a, "--target requires a package manifest")
   }
   if mode == 12 and not is_pkg {
     pbrc := plan_bare_inputs_reject(a, cmd, fi, path_n)
@@ -6299,7 +6427,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   ## that are invalid configuration for the selected command. This stays AFTER dependency resolution,
   ## so the commands report a bad graph before a bad kind in the same order.
   ## `run` (2) and `test` (5) compile the package too, so they get the same predicate: a `Kind.shared_lib`
-  ## or `Kind.source` target cannot produce something to run or to test, and an unrecognized `Kind.…` is a
+  ## or `Kind.source` target cannot produce something to run, and an unrecognized `Kind.…` is a
   ## Config error whatever the verb. `build` (6) runs it at its own site below, where it also needs the
   ## resolved kind to pick the artifact shape.
   if is_pkg and (mode == 2 or mode == 3 or mode == 5) {
@@ -6403,9 +6531,9 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     mut cross_filter_p := test_filter_p
     mut cross_filter_n := test_filter_n
     kcf0 := driver::set_cross_test_filter(cross_filter_p, cross_filter_n)
-    kto := driver::set_test_options(test_jobs, test_keep_going)
+    kto := driver::set_test_jobs(test_jobs)
     mut cross_test := false
-    mut tsb := driver::compile_files_test_with_options(paths, a, test_keep_going, lim_ceiling)
+    mut tsb := driver::compile_files_test_with_options(paths, a, lim_ceiling)
     ## The x86 test runner selects from the shared IR too since the slice-9 flip (#980), so a function
     ## the verifier refused is the same located internal error as on the build surface below.
     if lower::x86_ir_select_on() and ir::verify_failures() != 0 { return 70 }
@@ -6414,22 +6542,22 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
       ## emitters, not a second semantic implementation; reject before assembling anything.
       crc := driver::check_files(paths, a, lim_ceiling)
       if crc != 0 { return crc }
-      tsb = driver::compile_files_cross_test(paths, a, target_backend, test_keep_going, lim_ceiling)
+      tsb = driver::compile_files_cross_test(paths, a, target_backend, lim_ceiling)
       cross_test = true
     }
     tgas := str_at(unchecked bitcast(usize, tsb.data), tsb.len)
-    mut has_tests := test_gas_has_desc(tgas)
-    if cross_test { has_tests = cross_test_gas_has_desc(tgas) }
+    has_tests := test_gas_has_desc(tgas)
     mut test_out := ""
     mut keep_test_artifact := false
     if is_pkg {
       tep := pkg_arg
-      test_out = manifest_target_artifact(a, tep, ".test", selected_profile)
+      test_name := manifest_test_artifact_name(a, tep)
+      test_out = manifest_target_artifact(a, tep, test_name, selected_profile)
       keep_test_artifact = true
     }
     mut rc : usize = 0
     if cross_test {
-      rc = build_and_run_cross(a, test_out, keep_test_artifact, tsb.data, tsb.len, target_backend)
+      rc = build_and_run_cross(a, test_out, keep_test_artifact, rt::sb_addr(tsb), tsb.len, target_backend)
     } else {
       rc = build_and_run(a, test_out, keep_test_artifact, tsb.data, tsb.len, paths, "_start", 0, "", 0, 0)
     }
@@ -6526,9 +6654,13 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
   if mode == 2 {
     mut run_out := ""
     mut keep_run_artifact := false
-    if is_pkg {
+    ## A `static_lib` or `object` package's `output` is its library. What `run` links to execute the entry is
+    ## not that artifact, so it goes to a temporary file as for a bare file list; left under the library's
+    ## name, the next `build` handed the executable to `ar`.
+    if is_pkg and manifest_target_kind(a, pkg_arg) == "executable" {
       rep := pkg_arg
-      run_out = manifest_target_artifact(a, rep, "", selected_profile)
+      run_name := manifest_plan_artifact_name(a, rep)
+      run_out = manifest_target_artifact(a, rep, run_name, selected_profile)
       keep_run_artifact = true
     }
     return build_and_run(a, run_out, keep_run_artifact, sb.data, sb.len, paths, entry_sym, spb, cmd, run_arg_first, n)
@@ -6539,7 +6671,10 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     mut mpath := pkg_arg
     mut outp := ""
     if CLI_OUT_COUNT != 0 { outp = str_at(CLI_OUT_P, CLI_OUT_N) }   ## #1975 — the path as named, no affix
-    else if is_pkg { outp = manifest_target_artifact(a, mpath, "", selected_profile) }
+    else if is_pkg {
+      build_name := manifest_plan_artifact_name(a, mpath)
+      outp = manifest_target_artifact(a, mpath, build_name, selected_profile)
+    }
     else {
       root_file := cli_first_input(cmd, fi, path_n)
       if root_file.len == 0 { return cli_config_diag(a, "the bare file list is empty") }

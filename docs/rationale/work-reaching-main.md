@@ -29,6 +29,10 @@ and `scripts/package_cli_test.sh` — and only where the two sides do not overla
 oracle commit per oracle **file** covers the whole batch, and one acceptance per PR carries the
 batch verdict so that each PR's record stands alone.
 
+**Why the title and the commits are read too (#1750).** GitHub closes an issue from a commit message as
+readily as from a PR body, and with no word boundary before the keyword: "fail-closed #N" closes #N. So
+`land.sh` refuses a title or a commit that closes an issue the PR body does not.
+
 Three boundaries bound batching, and each was measured rather than imagined. **A PR with intentional
 `CHANGED` rows is gated alone**: #548, #575 and #579 each moved existing rows deliberately, and
 batching one of them would have destroyed the `0 CHANGED` licence for every other PR in the object.

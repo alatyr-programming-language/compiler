@@ -140,6 +140,56 @@ pub ast_skip_trivia := fn(src : ptr(u8), end : usize, p0 : usize) -> usize {
   p
 }
 
+## A listed member projection `(a, b, …) := M`, read from its verbatim span `[s, s+n)`: the name list
+## `[ls, le)` between the parentheses and the module path `[hs, he)`. `None` when the span is not one. The
+## span keeps the source's comments, so a `)`, an `=` or a word inside one is skipped here and in
+## `proj_name_next`, the one reader of the list.
+pub ProjList := struct { ls : usize, le : usize, hs : usize, he : usize }
+pub proj_list := fn(src : ptr(u8), s : usize, n : usize) -> Option(ProjList) {
+  ende := s + n
+  if not ast_scan_has(src, ende, s, "(") { return Option(ProjList).None }
+  e := proj_scan_to(src, ende, s + 1, ")")
+  if e >= ende { return Option(ProjList).None }
+  q := proj_scan_to(src, ende, e + 1, "=")
+  if q >= ende { return Option(ProjList).None }
+  h := ast_skip_trivia(src, ende, q + 1)
+  if h >= ende { return Option(ProjList).None }
+  Option(ProjList).Some(ProjList(ls = s + 1, le = e, hs = h, he = ende))
+}
+## The first offset from `p0` outside a comment where `want` stands, else `end`.
+proj_scan_to := fn(src : ptr(u8), end : usize, p0 : usize, want : str) -> usize {
+  mut p := ast_skip_trivia(src, end, p0)
+  while p < end and not ast_scan_has(src, end, p, want) { p = ast_skip_trivia(src, end, p + 1) }
+  p
+}
+## The next name of a projection's list at or after `p`; an empty span at its end.
+pub proj_name_next := fn(src : ptr(u8), end : usize, p0 : usize) -> LocalTypeSpan {
+  mut p := ast_skip_trivia(src, end, p0)
+  while p < end and not proj_ident_byte(src, p) { p = ast_skip_trivia(src, end, p + 1) }
+  mut r := p
+  while r < end and proj_ident_byte(src, r) { r += 1 }
+  LocalTypeSpan(s = p, n = r - p)
+}
+proj_ident_byte := fn(src : ptr(u8), p : usize) -> bool {
+  b := bytes((src + p).str_at(1))[0]
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+## The module path the projection `[s, s+n)` gives the name `[ns, ns+nl)`; empty when its list lacks it.
+pub proj_head_of := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usize) -> LocalTypeSpan {
+  pl : Option(ProjList) = proj_list(src, s, n)
+  match pl {
+    Some(l) => {
+      mut m := proj_name_next(src, l.le, l.ls)
+      while m.n != 0 {
+        if (src + m.s).str_at(m.n) == (src + ns).str_at(nl) { return LocalTypeSpan(s = l.hs, n = l.he - l.hs) }
+        m = proj_name_next(src, l.le, m.s + m.n)
+      }
+    }
+    None => {}
+  }
+  LocalTypeSpan(s = 0, n = 0)
+}
+
 ## Recover a local binding's declared type from its name token in the closed source package without
 ## widening `Stmt.Assign`, whose payload shape is a bootstrap-sensitive self-host invariant. The
 ## grammar permits `:=`, `=`, or `: Type` / `: Type =` immediately after the name. A valid type
@@ -264,6 +314,13 @@ pub assign_is_decl := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
   p := ast_skip_trivia(src, end, ns + nl)
   ast_scan_has(src, end, p, ":")
+}
+
+## Whether a declaration's name `[ns, ns+nl)` carries a type annotation (`x : T = v`, not `x := v`).
+pub decl_is_annotated := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  end := AST_SRC_N
+  p := ast_skip_trivia(src, end, ns + nl)
+  ast_scan_has(src, end, p, ":") and not ast_scan_has(src, end, ast_skip_trivia(src, end, p + 1), "=")
 }
 
 pub assign_is_reassign := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
@@ -1304,6 +1361,47 @@ pub neg_zero_is := fn(p : ptr(Expr)) -> bool {
 }
 ## Forget every entry. Called wherever the driver rewinds the AST arena for a re-parse.
 pub neg_zero_reset := fn() { NEGZ_N = 0 }
+
+## ── NAMED COMPONENTS OF A MANIFEST `Machine` (#1142) ────────────────────────────────────────────────
+## `Machine.Linux(arch = Arch.x86_64)` in a manifest's `Package` value (Manifest appendix §3.1). `Arg`
+## holds a value and no name, so the parser records the name each such argument was written with here, by
+## the argument's address, and `fmt` writes it back; without it `fmt` would turn the constructor into the
+## positional form, which binds other components. Nothing else reads the record: `cli.al` reads the
+## manifest's text. Forgotten at every AST-arena rewind, as the set above is.
+## Three words per entry: the `Arg`'s address, the name's start and its length.
+pub ArgName := struct { s : usize, n : usize }
+mut ARGN_BASE : rt::WTab = rt::WTab(0)
+mut ARGN_CAP : rt::Words = rt::Words(0)
+mut ARGN_N : usize = 0
+
+## Record that the argument `p` was written `name = value`, the name at `[s, s+n)`.
+pub arg_name_mark := fn(p : ptr(mut Arg), s : usize, n : usize) {
+  mut nb := ARGN_BASE
+  mut nc := ARGN_CAP
+  rt::wtab_reserve(nb, nc, rt::wtab_words(ARGN_N, 3), rt::wtab_words(ARGN_N + 1, 3))
+  ARGN_BASE = nb
+  ARGN_CAP = nc
+  ## unchecked-ok: a node's address is the record's key; it is compared, never dereferenced from here.
+  rt::wtab_set(ARGN_BASE, rt::wtab_at(ARGN_N, 3, 0), unchecked bitcast(usize, p))
+  rt::wtab_set(ARGN_BASE, rt::wtab_at(ARGN_N, 3, 1), s)
+  rt::wtab_set(ARGN_BASE, rt::wtab_at(ARGN_N, 3, 2), n)
+  ARGN_N = ARGN_N + 1
+}
+## The name the argument `p` was written with; an empty span when it is positional.
+pub arg_name_of := fn(p : ptr(mut Arg)) -> ArgName {
+  ## unchecked-ok: the node's address is the record's key, as in `arg_name_mark`.
+  k := unchecked bitcast(usize, p)
+  mut i : usize = 0
+  while i < ARGN_N {
+    if rt::wtab_get(ARGN_BASE, rt::wtab_at(i, 3, 0)) == k {
+      return ArgName(s = rt::wtab_get(ARGN_BASE, rt::wtab_at(i, 3, 1)), n = rt::wtab_get(ARGN_BASE, rt::wtab_at(i, 3, 2)))
+    }
+    i = i + 1
+  }
+  ArgName(s = 0, n = 0)
+}
+## Forget every entry. Called wherever the driver rewinds the AST arena for a re-parse.
+pub arg_name_reset := fn() { ARGN_N = 0 }
 
 ## The operand of the `Bitcast` node at `p` whose target span is exactly `[s, s+n)`, if `p` is one.
 ## A standalone single-match helper: a `match deref(e)` in its own fn dispatches reliably under the
