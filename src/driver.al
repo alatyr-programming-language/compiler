@@ -3630,7 +3630,7 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
   ## buffer bytes; per-module tokens ≤ that module's `slen`. (+16 = EOF token + slack.)
   dcap := strbuf::buf_len(bld) + 16
   mut decls := rt::vec_cap(tar, dcap)
-  mut nstr := 0
+  mut nstr : usize = 0
   k = 0
   while k < n {
     soff := rt::vec_get(src_off, k)
@@ -6211,7 +6211,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
   parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
-  mut nstr := 0
+  mut nstr : usize = 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
   k = 0
   while k < n {
@@ -7558,7 +7558,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
-  mut nstr := 0
+  mut nstr : usize = 0
   ## --- PASS 1: parse with a NULL enum table to discover enum-type names (results discarded) ---
   k = 0
   while k < n {
@@ -8366,7 +8366,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
   parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
-  mut nstr := 0
+  mut nstr : usize = 0
   mut perr := false
   mut perr_span := 0
   mut perr_tlen := 0   ## byte length of the offending token (0 = EOF / no lexeme to quote)
