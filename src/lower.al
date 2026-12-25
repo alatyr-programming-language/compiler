@@ -2046,8 +2046,8 @@ ufcs_is_outer := fn(b : Option(UfcsBind)) -> bool {
   }
 }
 ## What a hole's type is made of: the builtin or declaration under its aliases and brands, and whether a brand
-## was peeled on the way. A builtin name ends the walk: `base` declares `f32`, `f64`, `bool` and `char` as brands
-## over their bits, and the renderer goes by the builtin.
+## was peeled on the way. A builtin ends the walk: `base` declares `f32`, `f64`, `bool` and `char` as brands over
+## their bits, and the renderer goes by the builtin, whether a program writes its name or the library's path.
 HoleBase := struct { s : usize, n : usize, branded : bool }
 hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> HoleBase {
   mut cs := ts
@@ -2056,8 +2056,9 @@ hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize
   mut k := 0
   while k < 8 and cn != 0 {
     u := mono_targ_unalias(src, cs, cn)
-    cs = u.s
-    cn = u.n
+    lb := hole_lib_builtin(decls, src, u.s, u.n)
+    cs = lb.s
+    cn = lb.n
     b := brand_underlying(decls, src, cs, cn)
     if b.n == 0 or hole_builtin_name(str_at((src + cs), cn)) { k = 8 }
     else {
@@ -2068,6 +2069,19 @@ hole_type_base := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize
     }
   }
   HoleBase(s = cs, n = cn, branded = branded)
+}
+## The builtin's own name where the type `[s, s+n)` is `base`'s declaration of one (`base::char::char`), else the
+## span itself.
+hole_lib_builtin := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> CSpan {
+  di := mono_targ_decl(src, s, n)
+  if di >= 0 {
+    d := deref(lower_ctx::decl_get(decls, usize(di)))
+    m := str_at((src + d.mod_start), d.mod_len)
+    if (m == "base__num" or m == "base__char" or m == "base__bool") and hole_builtin_name(str_at((src + d.name_start), d.name_len)) {
+      return CSpan(s = d.name_start, n = d.name_len)
+    }
+  }
+  CSpan(s = s, n = n)
 }
 hole_builtin_name := fn(nm : str) -> bool { scalar_type_name(nm) or nm == "bool" or nm == "char" or nm == "str" }
 ## The brand a conversion `Celsius(x)` names, spelled by its declaration, when it stands over a builtin; else none.
