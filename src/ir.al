@@ -30,8 +30,8 @@
 (fd_bits, fd_int_bits, fd_self_test) := fdec
 ## A module value of a float type (`src/ir/fglobal.al`): its format, its constant's bits, its data cell.
 (FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
-## Which types and signatures put an `f32` in memory (`src/ir/f32cell.al`), for the selectors.
-(f32_cells_plan, f32_in_type, f32_in_decl, sig_f32_cell, inst_f32_cell) := f32cell
+## Which types put an `f32` in memory (`src/ir/f32cell.al`); the selectors name that module themselves.
+(f32_cells_plan, f32_in_type) := f32cell
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p

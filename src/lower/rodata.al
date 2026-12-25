@@ -280,7 +280,7 @@ emit_rodata_expr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, src : ptr(u8),
           ## The assembler reads no hexadecimal float (#1342): its bits are computed here. The arena copy
           ## is scratch: only the bits outlive the call.
           mut scratch := a
-          bits : Option(i64) = ir::fd_bits(scratch, text, true)
+          bits : Option(i64) = ir::fdec::fd_bits(scratch, text, true)
           match bits {
             Some(w) => { push_str(sb, ": .quad ") ; push_int(sb, w) ; hexed = true }
             None => {}
