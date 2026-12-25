@@ -367,7 +367,11 @@ callee_is_c_variadic := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, c
 ## type, so it is classed by its own expression (`is_float_expr`): an f64/f32 value rides an XMM register,
 ## an integer/pointer value an integer register.
 vac_arg_is_float := fn(cx : ptr(LCtx), args_head : Option(ptr(mut Arg)), a : rt::Arena, k : usize) -> bool {
-  is_float_expr(arg_expr_at(args_head, k, a), cx)
+  e := arg_expr_at(args_head, k, a)
+  if is_float_expr(e, cx) { return true }
+  ## A float of a shape `is_float_expr` does not read would go to an integer register.
+  ir::float_as_int_refuse(e, cx.src)
+  false
 }
 
 ## Variadic-aware INTEGER-register eightbyte count of arg `k`: a fixed arg defers to `abi_c_arg_int_words`;

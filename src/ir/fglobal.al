@@ -78,7 +78,7 @@ pub fglobal_bits := fn(in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8)
   if not fg_shape(decls, src, e) { return Option(i64).None }
   match deref(e) {
     Expr::FloatLit(s, n) => { fd_bits(a, str_at((src + s), n), double) }
-    Expr::Num(v, s, n) => { fd_int_bits(a, v, double) }
+    Expr::Num(v, s, n) => { fd_num_bits(a, v, str_at((src + s), n), double) }
     Expr::Unchecked(inner) => { fglobal_bits(a, decls, src, inner, double) }
     Expr::Bin(op, l, r) => {
       ro : Option(i64) = fglobal_bits(a, decls, src, r, double)

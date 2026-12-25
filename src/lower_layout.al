@@ -32,6 +32,13 @@ pub ir_sign_open := fn() -> bool { ir::sign_open() }
 pub ir_val_signed := fn(e : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_signed(ir::val_sg_cur(e, src)) }
 pub ir_val_unsigned := fn(e : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_unsigned(ir::val_sg_cur(e, src)) }
 pub ir_pair_unsigned := fn(l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_unsigned(ir::pair_sg_cur(l, r, src)) }
+## No operand of the integer operation `be` over (`l`, `r`), nor its result, is a float (`ir::float_as_int_refuse`).
+pub ir_refuse_float_op := fn(be : ptr(Expr), l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) {
+  ## The right one first: `-x` is `0 - x`, and that zero has no source line.
+  ir::float_as_int_refuse(r, src)
+  ir::float_as_int_refuse(l, src)
+  ir::float_as_int_refuse(be, src)
+}
 pub ir_arith_signed := fn(be : ptr(Expr), l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_signed(ir::arith_sg_cur(be, l, r, src)) }
 ## #964 — the twins' entry point: the same record, `VsNotInt` where no record answers instead of the e3
 ## stop (see `ir::arith_sg_soft`). The caller keeps its shape verdict there.

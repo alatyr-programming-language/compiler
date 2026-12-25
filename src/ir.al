@@ -27,7 +27,7 @@
 ## The slice-1 builder, a child module (`src/ir/build.al`), imported by bare name.
 (build_one, BuildOut, BuildWhy, NyWhy, nywhy_is_gap, nywhy_name, ast_op_cc) := build
 ## The bits of a floating-point literal (`src/ir/fdec.al`), for the builder and `.rodata`, and its self-test cases.
-(fd_bits, fd_int_bits, fd_self_test) := fdec
+(fd_bits, fd_int_bits, fd_num_bits, fd_self_test) := fdec
 ## A module value of a float type (`src/ir/fglobal.al`): its format, its constant's bits, its data cell.
 (FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
 ## Which types put an `f32` in memory (`src/ir/f32cell.al`); the selectors name that module themselves.
@@ -4180,7 +4180,9 @@ pub sty_get_cur := fn(e : ptr(Expr)) -> VTy {
 ## signedness queries ask it instead of recognising the operand's shape (#764/#766/#608), so one
 ## decision answers every backend. An integer record carries its own signedness; a literal-only value no
 ## context typed is the native SIGNED integer (Types §9.1, Declarations §3.4 — the spec's rule, not a
-## default picked here); a bool/pointer/float/aggregate is not an integer. A node with no record, or one
+## default picked here); a bool/pointer/aggregate is not an integer. A float is not one either, and the
+## emitter that asks is about to emit an integer instruction for it: it stops, located (`float_as_int_stop`).
+## A node with no record, or one
 ## sema could not type, has NO answer: that is a sema gap to close at its root (D6), never a default, so
 ## asking for it stops the compilation and names the node.
 pub ValSg := enum { VsSigned, VsUnsigned, VsNotInt }
@@ -4192,10 +4194,10 @@ val_sg_of := fn(e : ptr(Expr), t : VTy, src : ptr(u8)) -> ValSg {
       match s { SgS => { return ValSg.VsSigned }; SgU => { return ValSg.VsUnsigned }; SgNone => {} }
     }
     VcLit => { return ValSg.VsSigned }
-    VcBool | VcPtr | VcFloat | VcAgg => { return ValSg.VsNotInt }
-    VcAbsent | VcUnknown => {}
+    VcBool | VcPtr | VcAgg => { return ValSg.VsNotInt }
+    VcFloat => { float_as_int_stop(e, src) }
+    VcAbsent | VcUnknown => { val_sg_gap(e, t, src) }
   }
-  val_sg_gap(e, t, src)
   ValSg.VsNotInt
 }
 ## The stop for a value no record answers, located at the node (the verifier's located-error form), so
@@ -4219,6 +4221,56 @@ val_sg_gap := fn(e : ptr(Expr), t : VTy, src : ptr(u8)) {
   ew := rt::sb_flush(eb, 2)
   if ew < 0 { panic("selfhost: ir — the e3 located error could not be written to stderr") }
   panic("selfhost: e3 — a signedness decision met a value with no sema record (a sema gap; docs/ir-slice-1.md §8.3)")
+}
+## The x86-legacy emitter recognises a float operand by its shape (`lower::is_float_expr`): a local, a
+## literal, a call, a field or an element of a local. Any other shape it would take for an integer and
+## compute on the bits. Each place that is about to asks here first: sema's record knows a float in every
+## shape, and one that got this far is refused at its source line, never computed.
+pub float_as_int_refuse := fn(e : ptr(Expr), src : ptr(u8)) {
+  t : VTy = sty_get_cur(e)
+  c : VCls = t.cls
+  match c {
+    VcFloat => { float_as_int_stop(e, src) }
+    VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => {}
+  }
+}
+##
+## The legacy copy of a function that has an IR-built one (`isel::SX_NV`) may have no caller at all. While
+## it is emitted the refusal is held in `FLOAT_COPY`, two words: where the first one is (the function's
+## name when the expression has no place), and whether there was one (1). `isel::x86_legacy_copies_end`
+## makes it when something still names the copy.
+mut FLOAT_COPY : Option(ptr(mut WBuf)) = Option(ptr(mut WBuf)).None
+## Hold the refusals of the legacy copy whose name is at `at` in the two words of `w`, until `float_copy_end`.
+pub float_copy_begin := fn(w : ptr(mut WBuf), at : usize) {
+  a := wb_set(w, 0, at)
+  b := wb_set(w, 1, 0)
+  FLOAT_COPY = Option(ptr(mut WBuf)).Some(w)
+}
+pub float_copy_end := fn() { FLOAT_COPY = Option(ptr(mut WBuf)).None }
+float_as_int_stop := fn(e : ptr(Expr), src : ptr(u8)) {
+  sp : Option(u64) = expr_span(e)
+  fc : Option(ptr(mut WBuf)) = FLOAT_COPY
+  match fc {
+    Some(w) => {
+      if wb_get(w, 1) == 0 {
+        match sp { Some(s) => { a := wb_set(w, 0, usize(s)) }; None => {} }
+        b := wb_set(w, 1, 1)
+      }
+      return
+    }
+    None => {}
+  }
+  match sp { Some(s) => { float_refuse_at(Option(usize).Some(usize(s)), src) }; None => { float_refuse_at(Option(usize).None, src) } }
+}
+## The refusal itself, at source offset `at`.
+pub float_refuse_at := fn(at : Option(usize), src : ptr(u8)) {
+  mut eb := sign_buf()
+  put(eb, "alatyr: the x86-legacy emitter does not read this expression as a floating-point value")
+  match at { Some(s) => { put(eb, " at "); put_src_loc(eb, src, s) }; None => {} }
+  put(eb, "\n")
+  ew := rt::sb_flush(eb, 2)
+  if ew < 0 { panic("selfhost: ir — the located refusal of a floating-point operand could not be written to stderr") }
+  panic("selfhost: a floating-point operand of this shape is not supported in a function the shared IR does not build; bind it to a local first (`x : f64 = …`)")
 }
 pub val_sg_cur := fn(e : ptr(Expr), src : ptr(u8)) -> ValSg { val_sg_of(e, sty_get_cur(e), src) }
 ## An operator over (`l`, `r`): the signedness of its first INTEGER operand (sema refuses an operator

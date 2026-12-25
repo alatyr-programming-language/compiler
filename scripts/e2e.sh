@@ -6879,6 +6879,111 @@ issue324_nested_array_param_test() {
   run_x86 issue324_array_1d_control 42
 }
 
+## #1992: an `f32` in memory is four bytes to the shared IR and an `f64` to the legacy emitter, so a type
+## that holds one never crosses between them, wherever its declaration breaks a line (Grammar §2.4: a
+## newline after `:=` does not end the line, and one before it continues it). `l_*` calls the slice-variadic
+## `count`, so it is legacy-emitted; `i_*` is IR-built, or legacy with every place it shares.
+ir_f32_decl_lines_test() {
+  local d="$T/ir_f32_decl_lines" k decl
+  local E2E_TEST="$d"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_f32_decl_lines: scratch"; fail=1; return; }
+  for k in struct_next comment_next brace_next name_next member_next alias_next tab_next; do
+    case "$k" in
+      struct_next) decl=$'M :=\n  struct { v : f32, n : u64 }' ;;
+      comment_next) decl=$'M := # the record (\n  struct { v : f32, n : u64 }' ;;
+      brace_next) decl=$'M := struct\n{ v : f32, n : u64 }' ;;
+      name_next) decl=$'M\n  := struct { v : f32, n : u64 }' ;;
+      member_next) decl=$'E :=\n\n  f32\nM := struct { v : E, n : u64 }' ;;
+      alias_next) decl=$'Base := struct { v : f32, n : u64 }\nM :=\n  Base' ;;
+      tab_next) decl=$'M\t:=\t\n\tstruct\t{ v\n : f32, n : u64 }' ;;
+    esac
+    printf '%s\n' "$decl" \
+      'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
+      'l_take := fn(m : M) -> f32 { if count(1) != 1 { return 0.0 }  m.v + 1.0 }' \
+      'l_give := fn(a : f32) -> M { M(v = a, n = count(1, 2)) }' \
+      'i_take := fn(a : f32) -> f32 { l_take(M(v = a, n = 3)) }' \
+      'i_give := fn(a : f32) -> M { M(v = a, n = 9) }' \
+      'i_read := fn(a : f32) -> f32 { m := l_give(a)  m.v }' \
+      'main := fn() -> u64 {' \
+      '  if i_take(4.0) != 5.0 { return 1 }' \
+      '  if i_read(2.5) != 2.5 { return 2 }' \
+      '  if l_take(i_give(1.5)) != 2.5 { return 3 }' \
+      '  if count(1) != 1 { return 4 }' \
+      '  m := i_give(0.5)' \
+      '  if m.v != 0.5 or m.n != 9 { return 5 }' \
+      '  42' \
+      '}' > "$d/ir_f32_decl_$k.al"
+    run_x86 "ir_f32_decl_$k" 42
+  done
+  cat > "$d/ir_f32_decl_enum_next.al" <<'EOF'
+F :=
+  enum { A
+    (f32), B }
+count := fn(xs : ...u64) -> u64 { u64(xs.len()) }
+l_s := fn(m : F) -> f32 { if count(1) != 1 { return 0.0 }  match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
+i_c := fn(a : f32) -> f32 { l_s(F.A(a)) }
+main := fn() -> u64 { if i_c(4.0) == 5.0 { return 42 }  1 }
+EOF
+  run_x86 ir_f32_decl_enum_next 42
+}
+
+## #1992: the legacy emitter reads a float operand in a few shapes only (`lower::is_float_expr`). Sema
+## records a float in every shape, so one the emitter does not read is refused at its line. Before, it
+## was computed as an integer over the bits: `9.0 - 3.0 > 2.0` was false.
+legacy_float_operand_test() {
+  local d="$T/legacy_float_operand" i=0 e
+  local E2E_TEST="$d"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL legacy_float_operand: scratch"; fail=1; return; }
+  while IFS= read -r e; do
+    i=$((i + 1))
+    printf '%s\n' \
+      'P := struct { x : f64, y : f64 }' \
+      'A := struct { s : u64, r : [f64; 3], p : P }' \
+      'probe := fn(a : A, ps : [P; 2], q : ptr(P), xs : Slice(P), i : usize, k : f64) -> u64 {' \
+      "  $e" \
+      '  1' \
+      '}' \
+      'main := fn() -> u64 {' \
+      '  p := P(x = 2.0, y = 9.0)' \
+      '  ps : [P; 2] = [p, P(x = 3.0, y = 4.0)]' \
+      '  probe(A(s = 1, r = [2.0, 3.0, 9.0], p = p), ps, ptr(p), ps[0..2], 1, 0.0)' \
+      '}' > "$d/legacy_float_$i.al"
+    legacy_reject_has "legacy_float_$i" "does not read this expression as a floating-point value at $d/legacy_float_$i.al:4:"
+  done <<'EOF'
+if a.r[2] - a.r[1] > a.r[0] { return 42 }
+if a.r[2] > a.r[1] { return 42 }
+if a.r[2] >= a.r[i] { return 42 }
+if a.r[2] == a.r[i] { return 42 }
+if a.r[2] != a.r[i] { return 42 }
+if a.r[2] + a.r[1] > k { return 42 }
+if a.r[2] * a.r[i] > k { return 42 }
+if a.r[2] / a.r[1] > k { return 42 }
+if a.p.y < a.p.x { return 42 }
+if ps[i].y - ps[0].x < ps[i].x { return 42 }
+if xs[i].y / xs[0].x < k { return 42 }
+if deref(q).y < deref(q).x { return 42 }
+if -a.r[1] < k { return 42 }
+return u64(a.r[2])
+return u64(deref(q).y)
+EOF
+  ## `area` has an IR-built copy and a legacy one, and the legacy one cannot read the payload `r`. With no
+  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `count` takes a slice-variadic,
+  ## so its caller `l_area` is legacy: there the operation is refused.
+  local shape='Shape := enum { Circle(f32), Empty }
+area := fn(s : Shape) -> f32 { match s { Circle(r) => { r * r * 3.0 }; Empty => { 0.0 } } }
+twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
+  printf '%s\n' "$shape" \
+    'main := fn() -> u64 { if twice(Shape.Circle(2.0)) == 24.0 { return 42 }  1 }' > "$d/legacy_float_copy_unused.al"
+  run_x86 legacy_float_copy_unused 42
+  printf '%s\n' "$shape" \
+    'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
+    'l_area := fn(s : Shape) -> u64 { if count(1) != 1 { return 2 }  if twice(s) == 24.0 { return 42 }  1 }' \
+    'main := fn() -> u64 { l_area(Shape.Circle(2.0)) }' > "$d/legacy_float_copy_used.al"
+  build_reject_has legacy_float_copy_used "does not read this expression as a floating-point value at $d/legacy_float_copy_used.al:2:"
+}
+
 ## #1992, slice 8: float programs the shared IR answers right on x86_64 and every legacy emitter, so each
 ## twin, answers wrongly without a word (#2440): an `f32` kept as an `f64`, `-x` of a zero, `u64` converted as
 ## signed, a NaN from a `bitcast` equal to itself, an integer taken out of `unchecked (float)`. A fixture
@@ -7031,6 +7136,23 @@ main := fn() -> u64 {
   3
 }
 EOF
+  cat > "$d/ir_float_global_big.al" <<'EOF'
+## #1992 / Types §9.1: an integer literal of 2^63 or more keeps its value as a float module value.
+K : f64 = 9223372036854775808
+N : f64 = -9223372036854775808
+S : f32 = 0x8000000000000000
+T : f64 = 18446744073709549568
+main := fn() -> u64 {
+  if K != 9223372036854775808.0 { return 1 }
+  if N != -9223372036854775808.0 or N > 0.0 { return 2 }
+  one : f32 = 9223372036854775808.0
+  if S != one { return 3 }
+  if T != 18446744073709549568.0 { return 4 }
+  42
+}
+EOF
+  run_x86 ir_float_global_big 42
+  check_ir_took ir_float_global_big main
   run_x86 ir_float_core 42
   check_ir_took ir_float_core main
   run_x86 ir_float_bits 42
@@ -11149,6 +11271,8 @@ ir_cross issue1664_inline_tail_value 42 main
 ir_cross issue1798_generic_field_deref 42 main
 ## #1992, slice 8: floating-point locals, literals, arithmetic and comparisons, built from the shared IR.
 ir_float_wrong_test
+ir_f32_decl_lines_test
+legacy_float_operand_test
 run_x86 ir_float_local 42
 check_ir_took ir_float_local sums nans infs subs lits main
 run_x86 ir_float_conv 42

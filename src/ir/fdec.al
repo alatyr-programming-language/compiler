@@ -224,9 +224,20 @@ pub fd_bits := fn(in out a : rt::Arena, s : str, double : bool) -> Option(i64) {
 ## The bits of the integer `v` at `f64` (`double`) or `f32`, when the format holds it exactly (Types
 ## §9.1: an integer literal in a floating-point context); `None` otherwise.
 pub fd_int_bits := fn(in out a : rt::Arena, v : i64, double : bool) -> Option(i64) {
-  f : FdFmt = fd_fmt(double)
   mut mag : u64 = 0
   if v < 0 { mag = u64(0 - (v + 1)) + 1 } else { mag = u64(v) }
+  fd_mag_bits(a, mag, v < 0, double)
+}
+## The same for the literal token `text` (empty when no source spells it), whose word is `v`: one of 2^63
+## or more has the top bit of the word, and is negative only when it is written with a `-`.
+pub fd_num_bits := fn(in out a : rt::Arena, v : i64, text : str, double : bool) -> Option(i64) {
+  if v >= 0 or text.len == 0 or bytes(text)[0] == 45 { return fd_int_bits(a, v, double) }
+  ## unchecked-ok: the word of a literal of 2^63 or more, read as the magnitude it spells.
+  mag : u64 = unchecked bitcast(u64, v)
+  fd_mag_bits(a, mag, false, double)
+}
+fd_mag_bits := fn(in out a : rt::Arena, mag : u64, neg : bool, double : bool) -> Option(i64) {
+  f : FdFmt = fd_fmt(double)
   mut low := mag
   while low != 0 and low % 2 == 0 { low = low / 2 }
   if low >= shl(u64(1), u64(f.p)) { return Option(i64).None }
@@ -238,7 +249,7 @@ pub fd_int_bits := fn(in out a : rt::Arena, v : i64, double : bool) -> Option(i6
   ro : Option(i64) = fd_round(num, den, a, f)
   match ro {
     Some(x) => {
-      if v >= 0 { return Option(i64).Some(x) }
+      if not neg { return Option(i64).Some(x) }
       if double { return Option(i64).Some(x + (0 - 9223372036854775807 - 1)) }
       Option(i64).Some(x + 2147483648)
     }

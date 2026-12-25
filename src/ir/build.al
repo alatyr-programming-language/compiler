@@ -870,6 +870,11 @@ ib_u64_pattern_lit := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
   }
   Option(i64).None
 }
+## The value of an integer literal node that `i64` holds; `None` for one above it, whose word reads negative.
+ib_num_signed := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
+  po : Option(i64) = ib_u64_pattern_lit(bp, e)
+  match po { Some(x) => { Option(i64).None }; None => { ib_num_value(e) } }
+}
 ## One exact arithmetic or bitwise step over `i64`, when the result fits; any other operator is not
 ## folded.
 IB_I64_MAX : i64 = 9223372036854775807
@@ -10475,7 +10480,7 @@ ib_const_int := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
     Expr::Var(s, n) => {
       gdo : Option(u64) = ib_const_decl(bp, s, n)
       match gdo {
-        Some(x) => { d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x))); ib_num_value(d.value) }
+        Some(x) => { d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x))); ib_num_signed(bp, d.value) }
         None => { Option(i64).None }
       }
     }
@@ -10537,7 +10542,7 @@ ib_const_int_field := fn(bp : ptr(mut IbB), b : ptr(Expr), fs : usize, fl : usiz
             match g {
               Some(gq) => {
                 ga := deref(arg_p(gq))
-                if lower_ctx::streq(src, fd.ns, fd.nl, fs, fl) { value = ib_num_value(ga.e) }
+                if lower_ctx::streq(src, fd.ns, fd.nl, fs, fl) { value = ib_num_signed(bp, ga.e) }
                 g = ga.next
               }
               None => { break }

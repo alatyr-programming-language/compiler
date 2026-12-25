@@ -418,10 +418,18 @@ An `f32` in memory is the single itself: four bytes, stride 4 in an array (Types
 emitter stores the `f64` of the value there, eight bytes, so a place that holds an `f32` never crosses
 between an IR-built and a legacy function. `src/ir/f32cell.al` answers which signatures carry one (an
 `out` / `in out` `f32`, or an array, pointer, view or aggregate whose type mentions an `f32` through any
-declarations), and x86_64 treats such a function as one with a narrow-element view (#1622): legacy callers
+declarations). It reads each declaration in its parsed form, so a line break inside one changes nothing.
+x86_64 treats such a function as one with a narrow-element view (#1622): legacy callers
 name its legacy emission, IR-built callers its IR-built copy, and an IR-built caller falls back when there
 is none. An instance of a generic function at such a type stays legacy, with its callers. The twins decline
 a function that lays an `f32` out (`ir::fn_has_float`).
+
+The legacy emitter reads a float operand in a few shapes only (`lower::is_float_expr`): a literal, a local, a
+call, a field or an element of a local. Sema records a float in every shape, so where the emitter is about to
+emit an integer operation or conversion for one it does not read, it stops with the source line
+(`ir::float_as_int_refuse`). The legacy copy of a function that also has an IR-built one (`isel::SX_NV`) may
+have no caller: such a copy is left out of the output, and the refusal is made only when code still names it
+(`isel::x86_legacy_copies_end`).
 
 `itof` rounds an integer once, ties to even, at the float's own format: a `u64` above 2^63 is halved with its
 low bit kept before the signed hardware conversion and doubled after it. `ftoi` rounds toward zero and traps

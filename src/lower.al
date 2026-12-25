@@ -86,7 +86,7 @@ ecallee_is := ast::ecallee_is
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).
-(x86_emit_path, x86_isel_try_inst, x86_isel_plan, X86Emit, x86fn_selected, x86fn_row, x86fn_done) := isel
+(x86_emit_path, x86_isel_try_inst, x86_isel_plan, X86Emit, x86fn_selected, x86fn_row, x86fn_done, x86_legacy_copy_begin, x86_legacy_copy_end, x86_legacy_copies_end) := isel
 ## COMPILE-TIME FOLDING (`src/lower/ctfold.al`) — a CHILD module under MOD-12. It is NOT called
 ## `comptime`: `comptime` is a KEYWORD, so `(…) := comptime` is a parse error, and a submodule named
 ## after it could never be imported by bare name (measured — see the file's header).
@@ -21854,6 +21854,8 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           panic("selfhost: a bare comparison over MULTI-WORD by-value struct/enum values needs base::derive::eq / lt in scope (compare via derive::eq(T,a,b) / lt, or ensure lib/base/derive.al is injected)")
         }
       }
+      ## The float arms above take the operands `is_float_expr` recognises; from here on they are integers.
+      lower_layout::ir_refuse_float_op(e, l, r, cx.src)
       emit_gas(l, sb, cx, a, nl)
       emit_gas(r, sb, cx, a, nl)
       push_str(sb, "  popq %rbx\n  popq %rax\n")
@@ -22513,6 +22515,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           panic("selfhost: a builtin conversion `T(v)` needs a scalar operand — a struct/enum/tuple operand requires a matching `@convert fn(U) -> T` (Types §4.6 / TYP-6)")
         }
         srcf := is_float_expr(a0, cx)
+        if not srcf and not expr_is_numlit(a0) { ir::float_as_int_refuse(a0, cx.src) }
         emit_gas(a0, sb, cx, a, nl)
         if ck == 1 and not srcf {
           push_str(sb, "  popq %rax\n  cvtsi2sd %rax, %xmm0\n  movq %xmm0, %rax\n  pushq %rax\n")
@@ -35202,7 +35205,12 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
         ## #1993: each definition's census row (fd 96; inert unless opened) names the path and the cause.
         how : X86Emit = x86_emit_path(decls, ti, sb, src, a, X86_IR_SELECT)
         x86fn_row(how, src, d, "", "", "")
-        if not x86fn_selected(how) { emit_fn(d, ti, sb, ptr(pcx), nl) }
+        if not x86fn_selected(how) {
+          leg_lo := sb.len
+          x86_legacy_copy_begin(ti, src, d, library_mode)
+          emit_fn(d, ti, sb, ptr(pcx), nl)
+          x86_legacy_copy_end(ti, sb, leg_lo)
+        }
       }
     }
     ## `@test` bodies belong only to the dedicated TOOL-5 artifact. Production executables and
@@ -35305,6 +35313,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## The UNCHECKED instances the emission above selected (Comptime §7.5, CT-11): inside the instances
   ## span, after every ordinary definition, so each recorded `@convert` already has its checked copy.
   emit_unchecked_instances(decls, sb, src, mar, nl, emit_hw)
+  x86_legacy_copies_end(decls, sb, src, library_mode)
   x86fn_done()
   ifree := 0
   ## slice 1c-β: close the final (instances) span at the end of the GAS and publish the span count.

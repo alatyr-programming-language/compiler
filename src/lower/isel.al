@@ -660,7 +660,7 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
         or sx_float_cell(x, g)
       ## A module value whose type mentions an `f32` is laid out by the legacy data emitter, a word each;
       ## only a plain `f32` cell is read as that.
-      if ir::f32cell::f32_in_decl(x.src, g) and not sx_float_cell(x, g) { return false }
+      if ir::f32cell::f32_in_decl(x.decls, x.src, g) and not sx_float_cell(x, g) { return false }
       if not has_cell or not global_needs_storage(x.src, g) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
@@ -1557,6 +1557,13 @@ pub x86fn_done := fn() { ir::x86fn_end() }
 ##
 ## Word `i` of the table is 1 when declaration `i` has an IR-built copy.
 mut SX_NV : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+## The legacy copies of the functions that have an IR-built one, by declaration: the span `[lo, hi)` of the
+## copy in the output (`hi` is 0 until it is emitted), whether it is dropped (1), and where the float
+## operation it was dropped for is; `held` is the two words `ir::float_copy_begin` fills. The legacy emitter cannot emit some float operations (`ir::float_as_int_refuse`),
+## and a copy that holds one is no error while no code names it: its text is blanked and
+## `x86_legacy_copies_end` refuses the operation when a name is left.
+SxLeg := struct { lo : ptr(mut ir::WBuf), hi : ptr(mut ir::WBuf), dropped : ptr(mut ir::WBuf), at : ptr(mut ir::WBuf), held : ptr(mut ir::WBuf) }
+mut SX_LEG : Option(ptr(mut SxLeg)) = Option(ptr(mut SxLeg)).None
 ## Whether declaration `di` has an IR-built copy.
 sx_nv_in := fn(di : usize) -> bool {
   match SX_NV { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
@@ -1584,6 +1591,7 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
   ## The fixed-array parameter boundary first (#1641's review): the copies below are tried against it.
   sx_ap_plan(decls, sb, src, mar)
   SX_NV = Option(ptr(mut ir::WBuf)).None
+  SX_LEG = Option(ptr(mut SxLeg)).None
   cnt := rt::vec_len(deref(decls))
   mut any := false
   mut i : usize = 0
@@ -1601,7 +1609,9 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
     k := ir::wb_push(w, m, v)
     i = i + 1
   }
+  leg := sx_leg_new(m, cnt)
   mar.off = m.off
+  SX_LEG = Option(ptr(mut SxLeg)).Some(leg)
   SX_NV = Option(ptr(mut ir::WBuf)).Some(w)
   mut changed := true
   while changed {
@@ -1624,6 +1634,163 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
       i = i + 1
     }
   }
+}
+
+## `cnt` zero words.
+sx_words0 := fn(in out m : rt::Arena, cnt : usize) -> ptr(mut ir::WBuf) {
+  w := ir::wb_new(m, cnt)
+  mut i : usize = 0
+  while i < cnt {
+    k := ir::wb_push(w, m, 0)
+    i = i + 1
+  }
+  w
+}
+sx_leg_new := fn(in out m : rt::Arena, cnt : usize) -> ptr(mut SxLeg) {
+  lo := sx_words0(m, cnt)
+  hi := sx_words0(m, cnt)
+  dropped := sx_words0(m, cnt)
+  at := sx_words0(m, cnt)
+  held := sx_words0(m, 2)
+  ## unchecked-ok: a fresh 40-byte arena block is exactly one `SxLeg` record of five pointers.
+  p : ptr(mut SxLeg) = unchecked bitcast(ptr(mut SxLeg), rt::bump(m, 40))
+  deref(p) = SxLeg(lo = lo, hi = hi, dropped = dropped, at = at, held = held)
+  p
+}
+## Whether the legacy emission of declaration `di` is a copy only this program's own code can name: the
+## function has an IR-built copy, and neither an `@export` alias nor a library's symbol shows it outside.
+sx_leg_private := fn(di : usize, src : ptr(u8), d : Decl, library : bool) -> bool {
+  sx_nv_in(di) and not library and not sx_is_entry(src, d) and export_name(src, d.name_start, d.name_len).n == 0
+}
+## Before `emit_fn` emits declaration `di`: hold the float refusals of a private legacy copy.
+pub x86_legacy_copy_begin := fn(di : usize, src : ptr(u8), d : Decl, library : bool) {
+  lg : Option(ptr(mut SxLeg)) = SX_LEG
+  match lg {
+    Some(g) => {
+      l : SxLeg = deref(g)
+      a := ir::wb_set(l.held, 1, 0)
+      if sx_leg_private(di, src, d, library) { ir::float_copy_begin(l.held, d.name_start) }
+    }
+    None => {}
+  }
+}
+## After it: record the copy's span `[lo, sb.len)`, and blank it if a refusal was held.
+pub x86_legacy_copy_end := fn(di : usize, in out sb : rt::StrBuf, lo : usize) {
+  ir::float_copy_end()
+  if not sx_nv_in(di) { return }
+  lg : Option(ptr(mut SxLeg)) = SX_LEG
+  match lg {
+    Some(g) => {
+      l : SxLeg = deref(g)
+      a := ir::wb_set(l.lo, di, lo)
+      b := ir::wb_set(l.hi, di, sb.len)
+      if ir::wb_get(l.held, 1) == 1 { sx_leg_drop(l, sb, di, ir::wb_get(l.held, 0)) }
+    }
+    None => {}
+  }
+}
+## Blank legacy copy `di`, which holds, or calls a copy that holds, the refused float operation at `at`.
+sx_leg_drop := fn(l : SxLeg, in out sb : rt::StrBuf, di : usize, at : usize) {
+  a := ir::wb_set(l.dropped, di, 1)
+  b := ir::wb_set(l.at, di, at)
+  mut i := ir::wb_get(l.lo, di)
+  hi := ir::wb_get(l.hi, di)
+  while i < hi {
+    rt::sb_blank(sb, i)
+    i = i + 1
+  }
+}
+## The legacy copy whose span holds output offset `pos`, unless it is dropped already or shown outside.
+sx_leg_at := fn(l : SxLeg, decls : ptr(rt::Vec), src : ptr(u8), pos : usize, library : bool) -> Option(usize) {
+  cnt := ir::wb_len(l.lo)
+  mut i : usize = 0
+  while i < cnt {
+    if pos >= ir::wb_get(l.lo, i) and pos < ir::wb_get(l.hi, i) {
+      d : Decl = deref(lower_ctx::decl_get(decls, i))
+      if sx_leg_private(i, src, d, library) { return Option(usize).Some(i) }
+      return Option(usize).None
+    }
+    i = i + 1
+  }
+  Option(usize).None
+}
+## A byte that continues an assembler symbol.
+sx_symbol_byte := fn(b : u8) -> bool {
+  (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 46 or b == 36
+}
+## The first place in `sb` from `from` on that names the symbol `sb[lab, lab + n)`: a whole symbol, on a line
+## with no quote before it (a string's own text names nothing). The search stops at `lab`.
+sx_named_at := fn(in out sb : rt::StrBuf, lab : usize, n : usize, from : usize) -> Option(usize) {
+  first := rt::sb_at(sb, lab)
+  mut quoted := false
+  mut i := from
+  while i + n <= lab {
+    b := rt::sb_at(sb, i)
+    if b == 10 { quoted = false }
+    if b == 34 { quoted = true }
+    if b == first and not quoted {
+      mut k : usize = 1
+      while k < n and rt::sb_at(sb, i + k) == rt::sb_at(sb, lab + k) { k = k + 1 }
+      mut whole := k == n
+      if whole and i != 0 and sx_symbol_byte(rt::sb_at(sb, i - 1)) { whole = false }
+      if whole and i + n < lab and sx_symbol_byte(rt::sb_at(sb, i + n)) { whole = false }
+      if whole { return Option(usize).Some(i) }
+    }
+    i = i + 1
+  }
+  Option(usize).None
+}
+## At the end of the program: every dropped legacy copy must have no name left. A name inside another
+## private legacy copy drops that one too, since it may have no caller either; a name anywhere else is
+## code that runs the refused operation, so the refusal is made there, at the operation.
+pub x86_legacy_copies_end := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), library : bool) {
+  lg : Option(ptr(mut SxLeg)) = SX_LEG
+  match lg {
+    Some(g) => {
+      l : SxLeg = deref(g)
+      cnt := ir::wb_len(l.lo)
+      mut more := true
+      while more {
+        more = false
+        mut i : usize = 0
+        while i < cnt {
+          if ir::wb_get(l.dropped, i) == 1 {
+            if sx_leg_unname(l, decls, sb, src, i, library) { more = true }
+          }
+          i = i + 1
+        }
+      }
+    }
+    None => {}
+  }
+}
+## Drop every private legacy copy that names dropped copy `di`; refuse at any other name. Answers whether
+## it dropped one. The label searched for is written after the output and rewound.
+sx_leg_unname := fn(l : SxLeg, decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), di : usize, library : bool) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, di))
+  at := ir::wb_get(l.at, di)
+  lab := sb.len
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  n := sb.len - lab
+  mut any := false
+  mut from : usize = 0
+  mut going := true
+  while going {
+    hit : Option(usize) = sx_named_at(sb, lab, n, from)
+    match hit {
+      Some(p) => {
+        own : Option(usize) = sx_leg_at(l, decls, src, p, library)
+        match own {
+          Some(o) => { sx_leg_drop(l, sb, o, at); any = true }
+          None => { ir::float_refuse_at(Option(usize).Some(at), src) }
+        }
+        from = p
+      }
+      None => { going = false }
+    }
+  }
+  sb.len = lab
+  any
 }
 
 ## The fixed-array parameter boundary on x86_64 (`ir::ap_plan_begin`, #1641's review): a function with a
