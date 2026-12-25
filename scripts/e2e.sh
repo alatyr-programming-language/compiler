@@ -11859,6 +11859,9 @@ check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir
 issue2373_member_name_held_test
 issue2371_nested_comptime_for_held_test
 comptime_for_member_kind_held_test
+## #1994 slice 22: a type argument that applies a type to the enclosing parameter (`Slot(T)`).
+run ir_nested_type_argument 42
+check_ir_took ir_nested_type_argument main make__u64 make__u16
 ## #1994 slice 21: a value receiver of a generic `ptr(X)` parameter goes by the address of its place.
 run ir_autoref_result_type 42
 check_ir_took ir_autoref_result_type main sum
