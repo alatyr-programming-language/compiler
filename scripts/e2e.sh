@@ -8699,6 +8699,169 @@ EOF
   local E2E_TEST="$d"
   run narrow_pointer_signed 42
 }
+## A type argument left out of a call on a call's result (`f(x).unwrap()`, Functions §2.4) is refused at the call where
+## neither path emits it whole: a payload of several words in a caller the legacy emitter builds, a payload type named
+## like a parameter of the method, and one that a second module declares too. `match` on the same call answers.
+omitted_targ_call_receiver_refused_held_test() {
+  local d="$T/omitted_targ_call_receiver_refused_held_test" q out rc
+  rm -rf "$d"
+  mkdir -p "$d/two/src" || { echo "FAIL omitted_targ_call_receiver_refused_held_test: scratch"; fail=1; return; }
+  for q in 'if gy(ow(3).unwrap()) != 4 { return 1 }' 'q := ow(3).unwrap()' 'q := ow(3).unwrap_or(W(x = 1, y = 2))' \
+    'q := oe(3).unwrap()' 'q := oe(3).unwrap_or(E.A)'; do
+    cat > "$d/one.al" <<EOF
+W := struct { x : i64, y : i64 }
+E := enum { A, B(u64) }
+ow := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k, y = 4)) }
+oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
+gy := fn(w : W) -> i64 { w.y }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  $q
+  42
+}
+EOF
+    out=$("$CC" x86-ir "$d/one.al" 2>&1 > /dev/null); rc=$?
+    _omitted_targ_refused "$q" "$q" "$rc" "$out"
+  done
+  cat > "$d/one.al" <<'EOF'
+E := enum { A, B(u64) }
+oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
+main := fn() -> u64 {
+  match oe(5).unwrap() { A => { return 1 }; B(n) => { if n != 5 { return 2 } } }
+  42
+}
+EOF
+  out=$("$CC" x86-ir "$d/one.al" 2>&1 > /dev/null); rc=$?
+  _omitted_targ_refused "a type named like a parameter" 'match oe(5).unwrap()' "$rc" "$out"
+  for q in 'w := wide(8).unwrap()' 'q := wide(8); w := q.unwrap()'; do
+    cat > "$d/one.al" <<EOF
+V := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64 }
+wide := fn(k : u64) -> Result(V, u8) { Result(V, u8).Ok(V(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = k)) }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  $q
+  if w.h != 8 { return 1 }
+  42
+}
+EOF
+    out=$("$CC" x86-ir "$d/one.al" 2>&1 > /dev/null); rc=$?
+    _omitted_targ_refused "$q" "$q" "$rc" "$out" "can't return a value of eight words or more here"
+  done
+  sed 's/"ambig-pub-single"/"prog"/' "$E2E_TEST/ambig_pub/single/package.al" > "$d/two/package.al"
+  cat > "$d/two/src/a.al" <<'EOF'
+pub W := struct { x : i64 }
+pub o := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k)) }
+EOF
+  cat > "$d/two/src/b.al" <<'EOF'
+pub W := struct { p : u8, q : u64 }
+pub z := fn(w : W) -> u64 { w.q }
+EOF
+  cat > "$d/two/src/main.al" <<'EOF'
+pub main := fn() -> u64 {
+  v := a::o(-4).unwrap()
+  if v.x != -4 { return 1 }
+  if b::z(b::W(p = 1, q = 7)) != 7 { return 2 }
+  42
+}
+EOF
+  out=$(cd "$d/two" && "$CC" build package.al 2>&1); rc=$?
+  _omitted_targ_refused "a type two modules declare" 'v := a::o(-4).unwrap()' "$rc" "$out"
+}
+_omitted_targ_refused() {
+  if [ "$3" != 0 ] && [ "$3" -lt 128 ] && grep -qF -- "$2" <<< "$4" && grep -qF -- "${5:-from this receiver, which is itself a call}" <<< "$4"; then
+    echo "ok   omitted_targ_call_receiver_refused: $1 refused at the call"
+  else
+    echo "FAIL omitted_targ_call_receiver_refused: $1 rc $3, want a located refusal"; fail=1
+  fi
+}
+## The controls of the row above, in a caller the legacy emitter builds.
+omitted_targ_call_receiver_held_test() {
+  local d="$T/omitted_targ_call_receiver_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL omitted_targ_call_receiver_held_test: scratch"; fail=1; return; }
+  cat > "$d/omitted_targ_call_receiver.al" <<'EOF'
+W := struct { x : i64, y : i64 }
+E := enum { A, B(u64) }
+ow := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k, y = 4)) }
+os := fn(k : i64) -> Result(i64, u8) { Result(i64, u8).Ok(k) }
+oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if not ow(3).is_ok() or ow(3).is_err() { return 1 }
+  if os(-3).unwrap() != -3 or os(-3).unwrap_or(4) != -3 { return 2 }
+  q := ow(3).ok()
+  match q { Some(v) => { if v.y != 4 { return 3 } }; None => { return 4 } }
+  match ow(3) { Ok(v) => { if v.y != 4 { return 5 } }; Err(_) => { return 6 } }
+  match oe(5) { Ok(v) => { match v { A => { return 7 }; B(n) => { if n != 5 { return 8 } } } }; Err(_) => { return 10 } }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 omitted_targ_call_receiver 42
+}
+## Control Flow §5: a `match` on an enum parameter, an array element or through a pointer to an enum reads the payload its type has.
+## The legacy emitter copies the value into a scratch block sized by the payloads the DECLARATIONS write, so an
+## instance at a wider struct ran down over the locals (`last` answered 9), or killed the compiler (`tag`).
+wide_enum_parameter_match_held_test() {
+  local d="$T/wide_enum_parameter_match_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL wide_enum_parameter_match_held_test: scratch"; fail=1; return; }
+  cat > "$d/wide_enum_parameter_match.al" <<'EOF'
+W := struct { a : u64, b : u64, c : u64, d : u64, e : u64 }
+V := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64 }
+tag := fn(self : Result(W, u8)) -> bool {
+  z : f64 = 1.0
+  match self { Ok(_) => z > 0.5; Err(_) => false }
+}
+last := fn(self : Result(W, u8)) -> u64 {
+  z : f64 = 1.0
+  a : u64 = 1; b : u64 = 2; c : u64 = 3; d : u64 = 4; e : u64 = 5; f : u64 = 6; g : u64 = 7
+  x := match self { Ok(v) => v.e; Err(_) => u64(1) }
+  if z > 2.0 or a != 1 or b != 2 or c != 3 or d != 4 or e != 5 or f != 6 or g != 7 { return 9 }
+  x
+}
+far := fn(p : ptr(Result(W, u8))) -> u64 {
+  z : f64 = 1.0
+  a : u64 = 1; b : u64 = 2; c : u64 = 3; d : u64 = 4; e : u64 = 5; f : u64 = 6; g : u64 = 7
+  x := match deref(p) { Ok(v) => v.e; Err(_) => u64(1) }
+  if z > 2.0 or a != 1 or b != 2 or c != 3 or d != 4 or e != 5 or f != 6 or g != 7 { return 9 }
+  x
+}
+at := fn(k : u64, i : usize) -> u64 {
+  z : f64 = 1.0
+  s : [Result(W, u8); 2] = [Result(W, u8).Err(3), Result(W, u8).Ok(W(a = 1, b = 2, c = 3, d = 4, e = k))]
+  a : u64 = 1; b : u64 = 2; c : u64 = 3; d : u64 = 4; e : u64 = 5; f : u64 = 6; g : u64 = 7
+  x := match s[i] { Ok(v) => v.e; Err(_) => u64(1) }
+  if z > 2.0 or a != 1 or b != 2 or c != 3 or d != 4 or e != 5 or f != 6 or g != 7 { return 9 }
+  x
+}
+rv := fn(T : type, v : T) -> Result(T, u8) { Result(T, u8).Ok(v) }
+wide := fn(k : u64) -> Result(V, u8) { Result(V, u8).Ok(V(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = k)) }
+main := fn() -> u64 {
+  if at(5, 1) != 5 or at(5, 0) != 1 { return 6 }
+  q := Result(W, u8).Ok(W(a = 1, b = 2, c = 3, d = 4, e = 5))
+  if not tag(q) { return 1 }
+  if last(q) != 5 { return 2 }
+  if far(ptr(q)) != 5 { return 3 }
+  r := wide(8)
+  if r.is_err() or not r.is_ok() { return 4 }
+  y := base::result::unwrap(V, u8, r)
+  if y.a != 1 or y.h != 8 { return 7 }
+  n := rv(W, W(a = 1, b = 2, c = 3, d = 4, e = 5))
+  if n.is_err() { return 8 }
+  w := q.unwrap()
+  if w.a != 1 or w.e != 5 { return 5 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 wide_enum_parameter_match 42
+}
 byte_array_address_held_test() {
   local d="$T/byte_array_address_held_test"
   rm -rf "$d"
@@ -13061,6 +13224,9 @@ narrow_pointer_owners_held_test
 narrow_pointer_shapes_held_test
 narrow_pointer_signed_held_test
 byte_array_address_held_test
+omitted_targ_call_receiver_refused_held_test
+omitted_targ_call_receiver_held_test
+wide_enum_parameter_match_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

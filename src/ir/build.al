@@ -1953,8 +1953,28 @@ ib_omitted := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize
     }
     j = j + 1
   }
-  if hits != 1 { return none }
+  if hits != 1 or not ib_targs_plain(decls, src, hit, t, a) { return none }
   Option(IbFull).Some(ib_full_args(decls, src, hit, t, ah, a))
+}
+## Whether each inferred argument in `t` still means the same inside generic `gi`: none spells the name of
+## one of its type parameters (a user type `E` given to `Result(T, E)`), and none names a struct or an enum
+## that two modules declare, which the generic's own module would resolve on its own.
+ib_targs_plain := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena) -> bool {
+  d : Decl = deref(ib_decl_ptr(decls, gi))
+  tp : IbTps = ib_tps(decls, src, gi, a)
+  g : IbGenSub = ib_gen_names(src, d, tp.i1, tp.i2, tp.i3, t)
+  ib_targ_plain(decls, src, g, t.ts, t.tl) and ib_targ_plain(decls, src, g, t.ts2, t.tl2) and ib_targ_plain(decls, src, g, t.ts3, t.tl3)
+}
+ib_targ_plain := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> bool {
+  if ib_names_tparam(src, g, s, n) { return false }
+  mut i : usize = 0
+  while i < n {
+    mut w : usize = 0
+    while i + w < n and lower_layout::ll_ident_byte(src, s + i + w) { w = w + 1 }
+    if w != 0 and ib_type_name_count(decls, src, s + i, w) > 1 { return false }
+    i = i + w + 1
+  }
+  true
 }
 ## The last `::` segment of a callee's span.
 ib_last_segment := fn(src : ptr(u8), s : usize, n : usize) -> IbSpan {

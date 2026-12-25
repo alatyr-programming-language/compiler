@@ -13467,6 +13467,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
         if e0.n == 0 { e0 = fu }
         if e1.n == 0 { e1 = fu }
         if e2.n == 0 { e2 = fu }
+        refuse_call_recv(cx, gi, arg_expr_at(args_head, 0, a), cs, e0, e1, e2)
         if ntpc == 2 and e0.n != 0 and e1.n != 0 {
           ta = e0
           ta2 = e1
@@ -16769,17 +16770,32 @@ match_call_scrut_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8),
 ## The match-scratch SHAPE of function `d`: how many levels (`match_depth_stmts`, at least 1) and the
 ## WORDS of each — `1 +` the widest enum declaration's payload (at least 2, the %rax/%rdx staging pair),
 ## widened to the widest enum a direct `match <call>` in this body stages (#771, collected by the same
-## depth walk). A body with no such call wider than the declarations keeps the old width and depth, so
+## depth walk) and, where the body matches at all, to the widest one a slot points at. A body with no such call wider than the declarations keeps the old width and depth, so
 ## its frame is unchanged. The text frame and the IR barrier frame both take their scratch from here.
 ScratchShape := struct { width : usize, levels : usize }
-fn_scratch_shape := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> ScratchShape {
+fn_scratch_shape := fn(d : Decl, slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> ScratchShape {
   mut cw : usize = 0
-  levels := imax(1, match_depth_stmts(d.body_stmts, a, decls, src, cw))
+  depth := match_depth_stmts(d.body_stmts, a, decls, src, cw)
   ## The trailing value is walked for the width it stages; its depth is not a level the frame counted
   ## before this change, and adding it here would move frames that stage nothing new.
-  tail_levels := match_depth_expr(d.value, a, decls, src, cw)
+  tail_depth := match_depth_expr(d.value, a, decls, src, cw)
+  if depth != 0 or tail_depth != 0 { cw = imax(cw, ref_enum_slot_words(slots, decls, src, a)) }
   width := imax(imax(2, 1 + max_enum_arity_all(decls, src, a)), cw)
-  ScratchShape(width = width, levels = levels)
+  ScratchShape(width = width, levels = imax(1, depth))
+}
+## The words of the widest enum a slot of the frame leads to: an enum parameter, a pointer to an enum, or an array
+## of enums. A `match` on one copies it whole into its scratch level (`materialize_ref_enum`,
+## `try_index_enum_scrut`), and an instance such as `Result(W, u8)` is wider than any payload a declaration
+## writes. 0 when there is none.
+ref_enum_slot_words := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+  mut w : usize = 0
+  for i in 0..svec_len(slots) {
+    e := deref(svec_at(SlotEntry, slots, i))
+    if e.snl != 0 and ((e.ek == 3 and e.is_ref) or e.ek == 6 or (e.ek == 5 and e.eek == 3)) and not is_niche_folded(src, e.sns, e.snl) {
+      w = imax(w, 1 + enum_inst_words(decls, src, e.sns, e.snl, a))
+    }
+  }
+  w
 }
 ## FAIL-LOUD GUARD for a DIRECT `match <call>` scrutinee (`match recv.map(f) { … }`) whose generic
 ## return enum's payload resolves to a MULTI-WORD type. The direct call-scrutinee staging sizes the
@@ -18809,6 +18825,54 @@ self_param_base := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, a : rt::Are
     }
   }
   CSpan(s = 0, n = 0)
+}
+## Refuse a call (written at `at`) of generic `gi` that omits its type arguments when `t0`, `t1`, `t2`, read from
+## the type of its receiver `r`, cannot be emitted here:
+## - the declared result is a type parameter whose argument takes eight words or more, and the caller passes no
+##   address to write it to (`w := q.unwrap()`);
+## and when `r` is itself a call (`f(x).unwrap()`):
+## - the declared result is a type parameter whose argument is a struct, an enum or `str`: this path moves
+##   one word of such a result (`Option(T)` from `.ok()` is returned whole);
+## - an argument is spelled with the name of a parameter of `gi` (a user type `E` given to `Result(T, E)`):
+##   the instance would read it as that parameter.
+refuse_call_recv := fn(cx : ptr(LCtx), gi : i64, r : ptr(Expr), at : usize, t0 : CSpan, t1 : CSpan, t2 : CSpan) {
+  on_call := var_name_span(r).n == 0
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
+  mut p := d.params_head
+  mut k : usize = 0
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((cx.src + pm.ts), pm.tl) == "type" {
+          t := if k == 0 { t0 } else if k == 1 { t1 } else { t2 }
+          whole := ty_is_agg_span(cx.decls, cx.src, t.s, t.n) and lower_ctx::streq(cx.src, d.ret_ts, d.ret_tl, pm.ns, pm.nl)
+          if whole and cx.sret_call < 0 and agg_ty_span_words(t.s, t.n, cx.decls, cx.src, deref(cx.mar)) >= 8 {
+            lower_show_src_line(cx.src, at)
+            panic("selfhost: a call of a generic function that leaves out its type arguments can't return a value of eight words or more here - write the type arguments (`base::result::unwrap(T, E, r)`) or use `match`")
+          }
+          named := type_text_names(cx.src, t0.s, t0.n, pm.ns, pm.nl) or type_text_names(cx.src, t1.s, t1.n, pm.ns, pm.nl) or type_text_names(cx.src, t2.s, t2.n, pm.ns, pm.nl)
+          if on_call and (whole or named) {
+            lower_show_src_line(cx.src, at)
+            panic("selfhost: a call of a generic function that leaves out its type arguments can't take them from this receiver, which is itself a call - take the result apart with `match f(x) { … }` instead")
+          }
+          k = k + 1
+        }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+}
+## Whether the type text `[s, s+n)` spells the name `[ns, ns+nl)` as a whole word.
+type_text_names := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usize) -> bool {
+  mut i : usize = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    if lower_ctx::streq(src, s + i, w, ns, nl) { return true }
+    i = i + w
+  }
+  false
 }
 ## Infer the concrete type-arg span for the `which`-th (0-based) type-param of an IMPLICIT-UFCS
 ## generic call from the RECEIVER's concrete type. `Result(u64, u64)` receiver + `self : Result(T, E)`
@@ -23529,6 +23593,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if rcv_ty.n != 0 {
             c0 := implicit_targ_from_recv(cx.decls, cx.src, gi, rcv_ty.s, rcv_ty.n, 0, a)
             c1 := implicit_targ_from_recv(cx.decls, cx.src, gi, rcv_ty.s, rcv_ty.n, 1, a)
+            refuse_call_recv(cx, gi, arg_expr_at(args_head, 0, a), cs, c0, c1, CSpan(s = 0, n = 0))
             if c0.n != 0 and c1.n != 0 {
               impl_pay = true
               ta = c0
@@ -31712,7 +31777,7 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
   mut ir_agg_w : usize = 0
   mut ir_swidth : usize = 2
   if IRP_NGBAR > 0 {
-    ir_shape := fn_scratch_shape(d, p.decls, p.src, deref(p.mar))
+    ir_shape := fn_scratch_shape(d, ptr(slots), p.decls, p.src, deref(p.mar))
     ir_swidth = ir_shape.width
     mdep := ir_shape.levels
     ir_tslot = i64(svec_len(ptr(slots)))
@@ -32286,7 +32351,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   mut lt := svec_len(ptr(slots))
   svec_push(slots, SlotEntry(ns = 0, nl = 0, off = lt, sns = 0, snl = 0, ek = 0, estride = 1, eek = 0, is_ref = false))
   lt = svec_len(ptr(slots))
-  shape := fn_scratch_shape(d, p.decls, p.src, deref(p.mar))
+  shape := fn_scratch_shape(d, ptr(slots), p.decls, p.src, deref(p.mar))
   scr_w := shape.width
   ## reserve `scr_w` words PER simultaneously-live match level (see LCtx.mdepth): a match nested `d`
   ## deep needs `d` scratch levels so an inner materialization never clobbers an outer scrutinee.
