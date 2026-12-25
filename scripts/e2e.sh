@@ -11000,6 +11000,12 @@ check_ir_took ir_f64_mem_cross i_mk i_dot i_tri i_sum i_half i_bump i_calls
 ## #2207: module values of a floating-point type, brands over one included.
 run_x86 ir_float_global 42
 check_ir_took ir_float_global bump scale main
+## An `f32` in memory, four bytes. A place that holds one never crosses to a legacy function, so each side
+## of `ir_f32_mem_cross` has the callee it can read.
+run_x86 ir_f32_mem 42
+check_ir_took ir_f32_mem pair mk.irv grow.irv area.irv sum.irv split.irv through.irv half.irv okd.irv main
+run_x86 ir_f32_mem_cross 42
+check_ir_took ir_f32_mem_cross i_calls
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
 run ir_try 42
 run_a64 ir_try 42

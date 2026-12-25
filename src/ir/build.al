@@ -290,16 +290,6 @@ ib_vty_ks := fn(t : VTy) -> Option(IbKS) {
     VcAbsent | VcUnknown | VcLit | VcAgg => { Option(IbKS).None }
   }
 }
-## The kernel type of a DECLARED type — a parameter, a result, a field, an element, a module binding, an
-## address-taken local — whose value type is `t`: `ib_vty_ks`, except an `f32`, whose place in memory is
-## not built yet (`ib_type_is_f32`). An `f32` value itself, a local or an operand, is.
-ib_decl_vty_ks := fn(t : VTy) -> Option(IbKS) {
-  c : VCls = t.cls
-  match c {
-    VcFloat => { if t.bytes == 8 { return ib_vty_ks(t) }; Option(IbKS).None }
-    VcInt | VcBool | VcPtr | VcAbsent | VcUnknown | VcLit | VcAgg => { ib_vty_ks(t) }
-  }
-}
 ## Why a recorded value type gives no kernel type: a sema gap for the untyped classes, otherwise a type
 ## the builder does not build yet (a float, an aggregate, an integer wider than 64 bits).
 ib_vty_why := fn(t : VTy) -> NyWhy {
@@ -350,12 +340,6 @@ ib_decl_ty := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), ns : usize) -> Option(IbK
 ## The kernel type a declared type NAME `[s, s+n)` denotes, by sema's one table of scalar names.
 ib_name_ks := fn(src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
   t : VTy = sema::sema_vty_scalar(src, s, n)
-  ib_decl_vty_ks(t)
-}
-## The kernel type a conversion `T(v)` or `bitcast(T, v)` names by `[s, s+n)`, a float included: a
-## conversion's result is a value, not a place (`ib_decl_vty_ks`).
-ib_conv_ks := fn(src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
-  t : VTy = sema::sema_vty_scalar(src, s, n)
   ib_vty_ks(t)
 }
 ## The kernel type of a declared type in a signature (slice 5a): a scalar name, or a brand / required
@@ -369,7 +353,7 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
   mut n := n0
   mut depth : usize = 0
   while depth < 8 {
-    ko : Option(IbKS) = ib_conv_ks(src, s, n)
+    ko : Option(IbKS) = ib_name_ks(src, s, n)
     match ko { Some(k) => { return ko }; None => {} }
     bu := lower_layout::brand_underlying(decls, src, s, n)
     if bu.n == 0 {
@@ -383,23 +367,6 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
     depth = depth + 1
   }
   Option(IbKS).None
-}
-## Whether a place of the declared type `[s, s+n)` is an `f32`'s, by any spelling (a brand, an alias). The
-## legacy emitters keep an `f32` in memory as the `f64` of its value, which the builder does not write yet.
-ib_type_is_f32 := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  ko : Option(IbKS) = ib_type_ks(decls, src, s, n)
-  match ko { Some(k) => { kty_eq(k.ty, Kty.KF32) }; None => { false } }
-}
-## Whether parameter `pm` of function `d`, passed by reference, may be the place of an `f32`, which both
-## ends of a call refuse: the callee's own build (`ib_build_one`, `CSigParamFloat`) and a call (`ib_arg`).
-## `ib_type_is_f32` reads the DECLARED span, which is the parameter's type only while `d` is not
-## generic: in a generic function a `T` bound to `f64` names no float there (#1731's review, N4). A
-## generic body is not built (`CGeneric`), and a call to an instance asks the SUBSTITUTED parameter type
-## itself (`ib_gen_ks`, IR-40), so a generic `d` answers true here, refused by name rather than read off
-## a type parameter.
-ib_param_may_be_f32 := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, pm : Param) -> bool {
-  if d.is_generic { return true }
-  ib_type_is_f32(decls, src, pm.ts, pm.tl)
 }
 ib_vreg_ks := fn(f : ptr(mut IrFn), v : VRegId) -> IbKS {
   t : Kty = vreg_ty(f, usize(v))
@@ -733,7 +700,7 @@ ib_bx := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(VR
 ## brand, or a predicate that is not one `U` parameter returning `bool`, stays `NotYet`.
 ib_bx_brand_ctor := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, us : usize, un : usize, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   bv : IbB = deref(bp)
-  uko : Option(IbKS) = ib_conv_ks(bv.src, us, un)
+  uko : Option(IbKS) = ib_name_ks(bv.src, us, un)
   mut uk : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   match uko { Some(k) => { uk = k }; None => { return ib_no_call(bp, e, Construct.ECallBrand) } }
   ke := ib_ty(bp, e)?
@@ -773,7 +740,7 @@ ib_require_gate := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ps
   match pdo {
     Some(pdi) => {
       d : Decl = deref(ib_decl_ptr(bv.decls, usize(pdi)))
-      rko : Option(IbKS) = ib_conv_ks(bv.src, d.ret_ts, d.ret_tl)
+      rko : Option(IbKS) = ib_name_ks(bv.src, d.ret_ts, d.ret_tl)
       mut rok := false
       match rko { Some(rk) => { rok = kty_is_bool(rk.ty) }; None => {} }
       if d.arity != 1 or not rok or lower::extern_symbol(bv.src, d.name_start, d.name_len).n != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallRequire); return false }
@@ -781,7 +748,7 @@ ib_require_gate := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ps
       match d.params_head {
         Some(pq) => {
           pm := deref(param_p(pq))
-          pko : Option(IbKS) = ib_conv_ks(bv.src, pm.ts, pm.tl)
+          pko : Option(IbKS) = ib_name_ks(bv.src, pm.ts, pm.tl)
           match pko { Some(pk) => { pok = pm.pmode == 0 and ib_ks_eq(pk, uk) }; None => {} }
         }
         None => {}
@@ -1744,7 +1711,7 @@ ib_bx_value_loop := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b
 ## outside an `unchecked` grant, and a target the builder gives no kernel type stay refused, located at
 ## the `bitcast`.
 ib_bx_bitcast := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner : ptr(Expr), ts : usize, tl : usize) -> Option(VRegId) {
-  to : Option(IbKS) = ib_conv_ks(ib_b_src(bp), ts, tl)
+  to : Option(IbKS) = ib_name_ks(ib_b_src(bp), ts, tl)
   match to { Some(tk) => {}; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
   xv := ib_bx(bp, a, inner)?
   k := ib_ty(bp, e)?
@@ -1801,7 +1768,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
     cvs : Option(CallOut) = ib_call_brand_convert(bp, a, e, cs, cl, na, ah)
     match cvs { Some(co) => { return co }; None => {} }
   }
-  tk : Option(IbKS) = ib_conv_ks(src, cs, cl)
+  tk : Option(IbKS) = ib_name_ks(src, cs, cl)
   match tk {
     Some(to) => { cv : Option(VRegId) = ib_bx_conv(bp, a, e, to, na, ah); return ib_call_out(cv) }
     None => {}
@@ -2710,8 +2677,9 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
   match pk {
     Some(want) => {
       if pm.pmode == 0 and not cd.is_generic { return ib_value_at(bp, a, ae, want) }
-      ## An `f32` passed by reference is a place, refused as the callee's parameter is (`CSigParamFloat`).
-      if ib_param_may_be_f32(ib_b_decls(bp), ib_b_src(bp), cd, pm) { ib_refuse_expr(bp, ae, NyWhy.NwOutside); return Option(VRegId).None }
+      ## A generic callee's parameter type names no scalar here (#1731's review, N4): a call to an instance
+      ## asks the substituted type itself (`ib_gen_ks`, IR-40).
+      if cd.is_generic { ib_refuse_expr(bp, ae, NyWhy.NwOutside); return Option(VRegId).None }
       ## #1626: a fixed-array parameter takes an address, the callee's convention (`ib_build_one`).
       ## #1632: which one is the parameter's direction (Functions §4.1, docs/ir.md §3.7). An `out` /
       ## `in out` one takes the caller's place itself: the array local, parameter or field. An `in`
@@ -2892,7 +2860,8 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
           di := usize(x)
           src := ib_b_src(bp)
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-          if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) and not ast::binding_is_comptime(src, d.name_start) {
+          ## The cell of an `f32` module value holds an `f64` (`fglobal`), so it is no `f32` place.
+          if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) and not ast::binding_is_comptime(src, d.name_start) and not kty_eq(want.ty, Kty.KF32) {
             r = Option(VRegId).Some(ib_global_addr(bp, a, di, d))
           }
         }
@@ -2900,7 +2869,7 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
       }
     }
     Expr::Field(fb, fs, fl) => {
-      if ib_ks_word(want) {
+      if ib_ks_cell(want) {
         plo : Option(IbPlace) = ib_place_of(bp, a, fb)
         match plo {
           Some(pl) => {
@@ -2930,11 +2899,11 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
       }
     }
     Expr::Index(xb, xi) => {
-      if ib_ks_word(want) {
+      if ib_ks_cell(want) {
         apo : Option(IbArrAt) = ib_arr_place(bp, a, xb)
         match apo {
           Some(ap) => {
-            if ap.stride == 8 and ib_ks_eq(ib_arr_at_ks(ap), want) {
+            if ap.stride == usize(kty_bytes(want.ty)) and ib_ks_eq(ib_arr_at_ks(ap), want) {
               x : IbIx = ib_arr_index(bp, a, ap, xi)
               eo : Option(IbElem) = ib_arr_elem(bp, a, ae, ap, x)
               match eo {
@@ -4851,7 +4820,7 @@ ib_variant_comp_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Are
   match spo {
     ## Its width and signedness are sema's answer for the type name (`sema_vty_name`): a scalar, or a
     ## brand, required type or alias over one (Types §5.4, §8.1), which has that scalar's representation.
-    Some(sp) => { return ib_decl_vty_ks(sema::sema_vty_name(src, sp.s, sp.n, decls)) }
+    Some(sp) => { return ib_vty_ks(sema::sema_vty_name(src, sp.s, sp.n, decls)) }
     None => {}
   }
   Option(IbKS).None
@@ -5192,6 +5161,7 @@ ib_agg_bound := fn(bp : ptr(mut IbB), in out a : rt::Arena, sd : usize, ts : usi
 }
 ## The aggregate type a declared type name `[s, s+n)` denotes: a struct, else an enum.
 ib_agg_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbSt) {
+  if f32_in_type(ib_b_src(bp), s, n) { fn_set_f32_cell(ib_b_f(bp)) }
   so : Option(IbSt) = ib_struct_named(bp, a, s, n)
   match so { Some(st) => { return so }; None => {} }
   ib_enum_named(bp, a, s, n)
@@ -6251,6 +6221,9 @@ ib_struct_word_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> 
   if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) {
     return Option(Construct).Some(Construct.CSigParamLevered)
   }
+  ## A struct that holds an `f32` never crosses to a legacy function (`ir::sig_f32_cell`): both sides copy
+  ## its `size` bytes, so neither padding nor a nested field's image is anyone else's to agree on.
+  if f32_in_type(bv.src, st.s, st.n) { return Option(Construct).None }
   ## IR-39 (#1786): an array or nested-aggregate field crosses when every child is in the WORD-tier image
   ## (`ib_struct_image_why`). A narrow field of an IR-built object is written at its own width into a word
   ## whose upper bytes are zero (the object was zeroed, or copied from a legacy canonical word), and a
@@ -6975,13 +6948,11 @@ ib_prefix_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize
   Option(IbPfx).None
 }
 ## The kernel type of a declared field type: a scalar name, or a brand or alias over one (`ib_type_ks`;
-## `rt::WTab := brand(usize)` is one word), but never an `f32`
-## (`ib_type_is_f32`), whose place in memory is not built yet.
+## `rt::WTab := brand(usize)` is one word).
 ib_field_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
   ## A scalar name answers at once; only another name pays for the declaration scans below.
   ko : Option(IbKS) = ib_name_ks(src, ts, tl)
   match ko { Some(k) => { return ko }; None => {} }
-  if ib_type_is_f32(decls, src, ts, tl) { return Option(IbKS).None }
   ib_type_ks(decls, src, ts, tl)
 }
 ## The `N` of an array FIELD `[Option(ptr(T)); N]` whose element is niche-folded to one pointer word
@@ -7201,6 +7172,7 @@ ib_arr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize,
   ## A kernel scalar's stride is its own width (Types §6.4); any other answer is a layout this builder
   ## does not model, so the array is refused rather than guessed.
   if stride != usize(kty_bytes(k.ty)) { return Option(IbArr).None }
+  if kty_eq(k.ty, Kty.KF32) { fn_set_f32_cell(ib_b_f(bp)) }
   Option(IbArr).Some(IbArr(n = n, ty = k.ty, sg = k.sg, stride = stride))
 }
 ## Is struct `st` LEVERED — `@packed`, or in the BYTE tier (`lower_layout::layout_kind`)? Such a struct
@@ -9222,6 +9194,9 @@ ib_bs_uninit_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
 
 ## A one-word kernel scalar (8 bytes): what a pointer or an address-taken local may move (see above).
 ib_ks_word := fn(k : IbKS) -> bool { kty_bytes(k.ty) == 8 }
+## A scalar whose place holds exactly the value: a word, or an `f32`'s four bytes. An `f32` place is never
+## shared with a legacy-emitted function (`f32cell`), so no reader expects a whole word there.
+ib_ks_cell := fn(k : IbKS) -> bool { ib_ks_word(k) or kty_eq(k.ty, Kty.KF32) }
 ## A kernel integer or `bool` narrower than a word: what a `deref(p)` READ may load at its own width.
 ib_ks_narrow_int := fn(k : IbKS) -> bool {
   match k.ty {
@@ -9240,7 +9215,7 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
   pv := ib_bx(bp, a, pe)?
   if not kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) { return ib_no(bp, e, NyWhy.NwDisagree) }
   k := ib_ty(bp, e)?
-  if not ib_ks_word(k) and not ib_ks_narrow_int(k) {
+  if not ib_ks_cell(k) and not ib_ks_narrow_int(k) {
     sp : Option(u64) = expr_span(e)
     ib_refuse(bp, Construct.EDerefNarrow, NyWhy.NwOutside, sp)
     return Option(VRegId).None
@@ -9264,7 +9239,7 @@ ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
       ko : Option(IbKS) = ib_name_ks(ib_b_src(bp), ps.s, ps.n)
       match ko {
         Some(k) => {
-          if ib_ks_word(k) {
+          if ib_ks_cell(k) {
             pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
             match pvo {
               Some(pv) => {
@@ -9584,7 +9559,7 @@ ib_mem_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize
 ## The kernel type of the address-taken local declared at `ns`: sema's record of the binding.
 ib_mem_ks := fn(ns : usize) -> Option(IbKS) {
   t : VTy = sty_bind_get_cur(ns)
-  ib_decl_vty_ks(t)
+  ib_vty_ks(t)
 }
 ## A read of a scalar in memory — an address-taken local (`base` its frame object) or a scalar `out` /
 ## `in out` parameter (`base` the `ptr` vreg holding the caller's address, #1962): a `load` at sema's type
@@ -9766,7 +9741,7 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
       match bd { BdNone => {}; BdRef(rv, rsd, rts, rtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdVal(v, vts, vtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdAgg(fr, sd, ts, tn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMem(mf, mns) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMemRef(mrv, mrn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArr(af, ats, atn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdView(wf, wes, wen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdStr(sf) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrI(xf, xn, xes, xen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrRef(qv, qn, qes, qel) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) } }
       src := ib_b_src(bp)
       mut bytes : usize = 0
-      ko : Option(IbKS) = ib_conv_ks(src, s, n)
+      ko : Option(IbKS) = ib_name_ks(src, s, n)
       match ko {
         Some(k) => {
           match q {
@@ -10004,8 +9979,8 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
 ## #1814: is struct `d` (spelled `[s, s+n)`) made only of kernel integer scalars, with some field not
 ## starting at the word its index names — two or more of them sharing a word? Such a struct is crossed as
 ## its §6.1 image's words (`ib_agg_ret_struct`) and never rewritten word by word (`ib_ret_canon`): a
-## whole-word store at one field's offset would overwrite the next. An `f32` field answers false, so it
-## keeps its own refusal.
+## whole-word store at one field's offset would overwrite the next. An `f32` field counts as one: a struct
+## that holds one crosses between IR-built functions only (`f32cell`).
 ib_byte_scalars_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, d : Decl, in out a : rt::Arena) -> bool {
   mut f := d.fields_head
   mut i : usize = 0
@@ -10042,13 +10017,6 @@ ib_byte_scalars_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n :
 ## The aarch64, riscv64 and wasm legacy emitters do not (#1724), so it sets `fc` (`ir::fn_folded_comp`)
 ## and their selectors keep every function on either side of the crossing legacy.
 ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDecl, in out a : rt::Arena, in out fc : bool) -> IbAggRet {
-  vt : VTy = sema::sema_vty_name(src, fd.ts, fd.tl, decls)
-  c : VCls = vt.cls
-  match c {
-    ## An `f64` is one word like any other; an `f32` is not built in memory yet (`ib_type_is_f32`).
-    VcFloat => { if vt.bytes != 8 { return IbAggRet.ArNo(Construct.CSigResultFloatField) } }
-    VcInt | VcBool | VcPtr | VcAbsent | VcUnknown | VcLit | VcAgg => {}
-  }
   ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
   match ko { Some(k) => { if fd.wsize == 1 and not ib_span_is_fixed_array(src, fd.ts, fd.tl) { return IbAggRet.ArWords(1) } }; None => {} }
   if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) {
@@ -10373,7 +10341,7 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
       Some(nv) => {
         if ib_is_taken(bp, ns, nl) {
           ## An address-taken local lives in memory; only a one-word scalar (see "places").
-          if not ib_ks_word(ib_vreg_ks(ib_b_f(bp), nv)) { ib_refuse_assign(bp, h, Construct.SAssignTakenNarrow); return }
+          if not ib_ks_cell(ib_vreg_ks(ib_b_f(bp), nv)) { ib_refuse_assign(bp, h, Construct.SAssignTakenNarrow); return }
           ib_mem_local(bp, a, ns, nl, ns, nv)
           return
         }
@@ -10456,6 +10424,12 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
       }
       None => {}
     }
+  }
+  ## A floating-point literal-only value takes the float type of its position (Types §9.1). Sema gave it the
+  ## default `f64` where it sees no context: a payload `Shape.Circle(2.0)`, a member at a type argument.
+  if kty_is_float(k.ty) and sema::sema_vty_float_lit(e) {
+    fb : u64 = if kty_eq(k.ty, Kty.KF64) { 8 } else { 4 }
+    sema::sema_vty_push(e, vty_float(fb))
   }
   ## An integer literal in a floating-point position (Types §9.1).
   if vty_is_lit(t) and kty_is_float(k.ty) {
@@ -10936,19 +10910,17 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
               ## each write a `store` through it when the source makes it, never a copy written back at
               ## exit, since another name may reach the same place meanwhile (Memory §5.7). The legacy wasm
               ## caller passes the value instead (#1692), so the function is marked and wasm keeps it
-              ## legacy (`fn_place_scalar`). Its address taken (`ptr(x)`) and an `f32` stay refused.
-              if ib_param_may_be_f32(decls, src, d, pm) { why.c = Construct.CSigParamFloat; return BuildOut.Refused }
+              ## legacy (`fn_place_scalar`). Its address taken (`ptr(x)`) stays refused.
+              ## An `f32` place never meets a legacy caller (`f32cell`).
               if ib_is_taken(bp, pm.ns, pm.nl) { why.c = Construct.CSigParamTaken; return BuildOut.Refused }
               rv := new_param(f, a, Kty.KPtr, Sgn.SgNone)
               ib_bind_mem_ref(bp, a, pm.ns, pm.nl, rv, pm.ns)
               fn_set_place_scalar(f)
             } else {
               if pm.pmode != 0 { why.c = Construct.CSigParamMode; return BuildOut.Refused }
-              ## An `f32` whose address is taken lives in memory (`ib_type_is_f32`).
-              if kty_eq(kk.ty, Kty.KF32) and ib_is_taken(bp, pm.ns, pm.nl) { why.c = Construct.CSigParamFloat; return BuildOut.Refused }
               pv := new_param(f, a, kk.ty, kk.sg)
               if ib_is_taken(bp, pm.ns, pm.nl) {
-                if not ib_ks_word(kk) { why.c = Construct.EAddrOf; return BuildOut.Refused }
+                if not ib_ks_cell(kk) { why.c = Construct.EAddrOf; return BuildOut.Refused }
                 ib_mem_local(bp, a, pm.ns, pm.nl, pm.ns, pv)
               } else {
                 ib_bind_typed(bp, a, pm.ns, pm.nl, pv, pm.ts, pm.tl)
@@ -11042,7 +11014,7 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
 ## - it has one, two or three type parameters (slice 2 took two and three once sema bound each to its
 ##   own argument, #2005; four or more are refused before this, `gen_tparam_count_supported`);
 ## - every written type argument is a kernel scalar or a pointer spelled by its built-in name
-##   (`ib_conv_ks`), not a brand or an alias (`CInstTArg`): such a name means the same in
+##   (`ib_name_ks`), not a brand or an alias (`CInstTArg`): such a name means the same in
 ##   every module, so the instance's module reads it as the caller wrote it. Slice 3 also takes the
 ##   name of a non-generic struct or enum, resolved from the module that wrote it (`ib_targ_agg`);
 ## - each value parameter and the result is spelled either exactly as a type parameter (the written
@@ -11135,7 +11107,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
             Some(pt) => {
               pv := new_param(f, a, pt.k.ty, pt.k.sg)
               if ib_is_taken(bp, pm.ns, pm.nl) {
-                if not ib_ks_word(pt.k) { why.c = Construct.EAddrOf; return BuildOut.Refused }
+                if not ib_ks_cell(pt.k) { why.c = Construct.EAddrOf; return BuildOut.Refused }
                 ib_mem_local(bp, a, pm.ns, pm.nl, pm.ns, pv)
               } else {
                 ib_bind_typed(bp, a, pm.ns, pm.nl, pv, pt.s, pt.n)
@@ -11184,7 +11156,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
 ## its built-in name (slice 1), or the name of a struct or enum (slice 3, `ib_targ_agg`).
 ib_inst_targ_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   if n == 0 { return false }
-  ko : Option(IbKS) = ib_conv_ks(src, s, n)
+  ko : Option(IbKS) = ib_name_ks(src, s, n)
   match ko { Some(k) => { true }; None => { ib_targ_agg(decls, src, s, n) } }
 }
 ## Slice 3: whether the written type argument `[s, s+n)` is a bare, possibly qualified, name (no type
@@ -11329,7 +11301,7 @@ ib_syn_strbuf := fn(a : rt::Arena, cap : usize) -> rt::StrBuf {
 }
 ## Slice 4: whether the written type argument `[s, s+n)` is a built-in integer, float or `bool` name, and
 ## not a pointer, so it can stand in a synthesized spelling read from any module. It asks sema's one table
-## of scalar names (`sema_vty_scalar`, the table `ib_name_ks` reads) for the class, as `ib_conv_ks`
+## of scalar names (`sema_vty_scalar`, the table `ib_name_ks` reads) for the class, as it
 ## does: a call answering `Option(IbKS)` keeps a function off x86_64's selector.
 ib_targ_scalar := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   t : VTy = sema::sema_vty_scalar(src, s, n)

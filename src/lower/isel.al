@@ -661,6 +661,9 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
         or sx_float_cell(x, g)
+      ## A module value whose type mentions an `f32` is laid out by the legacy data emitter, a word each;
+      ## only a plain `f32` cell is read as that.
+      if ir::f32_in_decl(x.src, g) and not sx_float_cell(x, g) { return false }
       if not has_cell or not global_needs_storage(x.src, g) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
@@ -719,9 +722,9 @@ sx_store := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> boo
   match ty {
     KI8 | KBool => { mn = "  movb %cl, " }
     KI16 => { mn = "  movw %cx, " }
-    KI32 => { mn = "  movl %ecx, " }
+    KI32 | KF32 => { mn = "  movl %ecx, " }
     KI64 | KPtr | KF64 => { mn = "  movq %rcx, " }
-    KF32 | KNone => { return false }
+    KNone => { return false }
   }
   sx_put(sb, mn)
   sx_int(sb, off)
@@ -771,8 +774,9 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
     KI32 => { match sg { SgS => { mn = "  movslq " }; SgU => { mn = "  movl "; dst = "%eax" }; SgNone => { return false } } }
     KI64 | KPtr | KF64 => { mn = "  movq " }
     KBool => { mn = "  movzbq " }
-    ## The builder never loads one: legacy memory holds an `f32` as an `f64`.
-    KF32 | KNone => { return false }
+    ## A single's four bytes, the slot's upper half zero, as every op leaves it.
+    KF32 => { mn = "  movl "; dst = "%eax" }
+    KNone => { return false }
   }
   sx_put(sb, mn)
   sx_int(sb, off)
@@ -1106,7 +1110,8 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
-      nvw := not inst and ir::sig_has_narrow_view(x.src, cd)
+      if inst and ir::inst_f32_cell(x.decls, x.src, cd, t) { return false }
+      nvw := not inst and sx_own_copy(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
       ## #1813: an instance has its own rule (`sx_inst_sret`): a wide enum at `-> T` keeps the register
       ## ceiling below (#1324).
@@ -1684,13 +1689,13 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
 ## every op. Answers `XeIr` when it did; otherwise nothing was written, the answer says why (#1993), and
 ## the caller emits the declaration the legacy way.
 ##
-## A function whose signature holds a narrow-element view (`ir::sig_has_narrow_view`) always answers
+## A function whose signature holds a narrow-element view or an `f32` in memory (`sx_own_copy`) always answers
 ## `XeNarrowView` here: its own label stays legacy for its legacy callers. When the plan admits it
 ## (`x86_isel_plan`), its IR-built copy is written first, under `sx_nv_label`, for its IR-built callers. A
 ## function without a legacy caller (`sx_sole_plan`) has only that copy and answers `XeIrNarrowCopy`.
 x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> X86Emit {
   d : Decl = deref(lower_ctx::decl_get(decls, di))
-  if d.is_fn and ir::sig_has_narrow_view(src, d) {
+  if d.is_fn and sx_own_copy(decls, src, d) {
     if sx_nv_in(di) {
       nvsel : X86Emit = sx_sel(decls, di, sb, src, a, SxLbl.SlNarrow)
       if not x86fn_selected(nvsel) { panic("selfhost: x86 isel — the plan admitted an IR-built copy (#1622) the selector then refused") }
@@ -1716,7 +1721,7 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  if ir::sig_has_narrow_view(src, d) { return false }
+  if ir::sig_has_narrow_view(src, d) or ir::inst_f32_cell(decls, src, d, t) { return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
@@ -1809,6 +1814,11 @@ mut SX_NV : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
 sx_nv_in := fn(di : usize) -> bool {
   match SX_NV { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
 }
+## Does a call to `d` need an IR-built callee: its signature holds a narrow-element view, or carries a place
+## that holds an `f32` (#1992), which the legacy emitter stores as the `f64` of its value (`ir::f32cell`)?
+sx_own_copy := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  ir::sig_has_narrow_view(src, d) or ir::sig_f32_cell(decls, src, d)
+}
 ## The label of a function's IR-built copy: its mangled label and `.irv`, a suffix no Alatyr name spells.
 sx_nv_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
   emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
@@ -1818,7 +1828,7 @@ sx_nv_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
 ## signature holds a narrow-element view.
 sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, i))
-  x86_plain_label(decls, src, d) and ir::sig_has_narrow_view(src, d)
+  x86_plain_label(decls, src, d) and sx_own_copy(decls, src, d)
 }
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
@@ -1927,7 +1937,7 @@ sx_sole_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
 ## there, so that every call it makes comes from IR-built code (see `sx_ap_plan`). The trial is rewound.
 sx_caller_ok := fn(decls : ptr(rt::Vec), r : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, r))
-  if ir::sig_has_narrow_view(src, d) or lower_attrs::decl_is_variadic(d, src, deref(mar)) { return false }
+  if sx_own_copy(decls, src, d) or lower_attrs::decl_is_variadic(d, src, deref(mar)) { return false }
   if lower_attrs::fn_is_inline(src, d.name_start, d.name_len) { return false }
   sa : rt::Arena = deref(mar)
   fn0 := SX_FN

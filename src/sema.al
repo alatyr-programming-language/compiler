@@ -12124,7 +12124,7 @@ sema_vty_syscall_at := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt::V
 }
 ## A context gives the literal-only expression `e` the type `t`: rewrite its record, and its literal
 ## parts' (an arithmetic operand, an `unchecked` body, a value `if`'s or `match`'s arms).
-sema_vty_push := fn(e : ptr(Expr), t : ir::VTy) {
+pub sema_vty_push := fn(e : ptr(Expr), t : ir::VTy) {
   cur : ir::VTy = sema_sty_get(e)
   ## Stamp only a node that has NO type of its own (Types §2.3: a literal takes the context's). But
   ## DESCEND through a node that already has one: an `if`, `match`, `loop` or non-boolean `Bin` takes
