@@ -484,6 +484,7 @@ aarch64	test/package/issue1808_split_segment_root_child/package.al	run/133	#1193
 aarch64	test/package/issue1808_underscore_in_module_name/package.al	run/133	#1193
 aarch64	test/package/issue1808_underscore_module_parent/package.al	run/133	#1193
 aarch64	test/package/issue1829_vec_index_same_named_elem/package.al	run/133	#1193
+aarch64	test/package/issue1839_brand_reexport_path/package.al	run/133	#1197
 aarch64	test/package/issue1915_alias_shadows_ancestor/package.al	run/133	#1193
 aarch64	test/package/issue1915_generic_alias_shadows_ancestor/package.al	run/133	#1193
 aarch64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1193
@@ -1152,6 +1153,7 @@ riscv64	test/package/issue1808_split_segment_root_child/package.al	run/133	#1193
 riscv64	test/package/issue1808_underscore_in_module_name/package.al	run/133	#1193
 riscv64	test/package/issue1808_underscore_module_parent/package.al	run/133	#1193
 riscv64	test/package/issue1829_vec_index_same_named_elem/package.al	run/133	#1193
+riscv64	test/package/issue1839_brand_reexport_path/package.al	run/133	#1197
 riscv64	test/package/issue1915_alias_shadows_ancestor/package.al	run/133	#1193
 riscv64	test/package/issue1915_generic_alias_shadows_ancestor/package.al	run/133	#1193
 riscv64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1193
@@ -1813,6 +1815,7 @@ wasm	test/package/issue1808_split_segment_root_child/package.al	run/134	#1193
 wasm	test/package/issue1808_underscore_in_module_name/package.al	run/134	#1193
 wasm	test/package/issue1808_underscore_module_parent/package.al	run/134	#1193
 wasm	test/package/issue1829_vec_index_same_named_elem/package.al	run/134	#1193
+wasm	test/package/issue1839_brand_reexport_path/package.al	run/134	#1197
 wasm	test/package/issue1915_alias_shadows_ancestor/package.al	run/134	#1193
 wasm	test/package/issue1915_generic_alias_shadows_ancestor/package.al	run/134	#1193
 wasm	test/package/issue1915_projection_shadows_ancestor/package.al	run/134	#1193
