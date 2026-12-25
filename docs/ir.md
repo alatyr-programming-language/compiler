@@ -1681,6 +1681,13 @@ caller's `unchecked` region (V10). This builds `Vec`'s element operations, which
 into a synthesized spelling: `io::IoError` in `Result(OsArena, io::IoError)` is written in `std::os` and read where
 the caller stands. The bare name is the only type of that name (`ib_targ_everywhere`), so it is the same type.
 
+**Slice 20 (`str` as a type argument).** An instance at `str` (`Vec(str)`'s operations) takes and returns the
+`{ptr, len}` pair a plain function's `str` parameter and result are (`ib_targ_str`). `size(T)` and `align(T)`
+answer 16 and 8. The body needs a `str` behind a pointer, so three forms are built in every function, not only in
+an instance: `deref(p)` and `deref(p) = v` at a `str` pointee copy the pair whole, and `ptr(s)` of a `str` local is
+the address of its pair. The twins decline a function with any of the three (`ir::fn_deref_whole`). A declaration
+that spells the type parameter (`y : T = x`) still refuses the instance, whatever the argument.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,

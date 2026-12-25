@@ -11859,6 +11859,9 @@ check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir
 issue2373_member_name_held_test
 issue2371_nested_comptime_for_held_test
 comptime_for_member_kind_held_test
+## #1994 slice 20: an instance at `str` is built like a plain function that takes and returns one.
+run ir_str_type_argument 42
+check_ir_took ir_str_type_argument main lens__str keep__str same__str
 ## #1994 slice 19: a type argument qualified in the callee's module is spelled bare in another.
 run ir_spelling_across_modules 42
 check_ir_took ir_spelling_across_modules main

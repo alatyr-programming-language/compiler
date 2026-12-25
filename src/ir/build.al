@@ -2504,6 +2504,11 @@ ib_inline_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, res : Opt
       }
       match agg {
         Some(st) => {
+          ## Slice 20: a `str` result (`ib_view_st` names no type), in an object the caller may keep.
+          if st.n == 0 {
+            wo : Option(IbVObj) = ib_view_owned(bp, a, be, Option(IbVEl).Some(ib_str_el()))
+            match wo { Some(w) => { return CallOut.CoAgg(w.fr) }; None => { return CallOut.CoRefused } }
+          }
           oo : Option(IbObj) = ib_agg(bp, a, be, st)
           match oo { Some(o) => { return CallOut.CoAgg(o.fr) }; None => { return CallOut.CoRefused } }
         }
@@ -2617,6 +2622,7 @@ ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGe
   rao : Option(IbSpan) = ib_inst_ret_arg(decls, src, g, d, a)
   match rao {
     Some(ra) => {
+      if ib_targ_str(decls, src, ra.s, ra.n) { return Option(IbSt).Some(ib_view_st()) }
       mut rfc := false
       aro : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, rfc)
       ib_note_folded(bp, rfc)
@@ -8390,17 +8396,51 @@ ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : 
   if el.utf8 { ib_bind_str(bp, a, ns, nl, fr) } else { ib_bind_view(bp, a, ns, nl, fr, el.es, el.en) }
 }
 
-## The element layout of the view callee `d` returns, when the builder builds that result.
-ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(IbVEl) {
-  ci : Option(u64) = ib_callee_decl(bp, a, cs, cl)
-  match ci {
-    Some(di) => {
+## The element layout of the view the call `[cs, cs+cl)(ah)` returns, when the builder builds that result: a
+## plain callee's declared one, or, since slice 20, the `str` a generic's instance returns.
+ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
+  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  match ce {
+    CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
       return ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, d.ret_ts, d.ret_tl)
     }
-    None => {}
+    CeGen(g) => {}
+    CeNo(c) => {}
   }
+  fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
+  match fo { Some(fc) => { return ib_gen_str_el(bp, a, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah)) }; None => {} }
+  match ce { CeGen(g2) => { return ib_gen_str_el(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
   Option(IbVEl).None
+}
+## A `str`'s element layout when the call of generic `di` returns one; asking emits nothing.
+ib_gen_str_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
+  if d.ret_tl == 0 or na != d.arity { return Option(IbVEl).None }
+  g : IbGenSub = ib_call_inst(bp, a, di, ah)
+  rao : Option(IbSpan) = ib_inst_ret_arg(ib_b_decls(bp), ib_b_src(bp), g, d, a)
+  match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) } }; None => {} }
+  Option(IbVEl).None
+}
+## Is `deref(pe)`, the expression `e`, a `str`? Asking emits nothing.
+ib_deref_is_str := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr)) -> bool {
+  po : Option(IbSpan) = ib_deref_pointee_of(bp, a, e, pe)
+  match po { Some(ps) => { ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ps.s, ps.n) }; None => { false } }
+}
+## Slice 20: `deref(pe)` of a `str` pointee, read whole into a fresh pair, as an aggregate one is (#1723).
+ib_view_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr)) -> Option(IbVObj) {
+  pvo : Option(VRegId) = ib_bx(bp, a, pe)
+  match pvo {
+    Some(pv) => {
+      if not kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) { ib_refuse_expr(bp, e, NyWhy.NwDisagree); return Option(IbVObj).None }
+      fr := ib_new_obj(bp, a, ib_view_st())
+      opv := o_vreg(pv)
+      ib_copy_into(bp, a, fr, opv, 16)
+      fn_set_deref_whole(ib_b_f(bp))
+      Option(IbVObj).Some(ib_vobj(fr, true, ib_str_el()))
+    }
+    None => { Option(IbVObj).None }
+  }
 }
 ## Is `e` a view by its form — a range slice, a name bound to a view, or a call whose callee's declared
 ## result is a view the builder builds — so the view paths own it? Asking emits nothing.
@@ -8413,7 +8453,7 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
     }
     Expr::Call(cs, cl, na, ah) => {
       if ib_is_str_at(bp, cs, cl) or ib_is_bytes(bp, cs, cl) { return true }
-      vo : Option(IbVEl) = ib_call_view_el(bp, a, cs, cl)
+      vo : Option(IbVEl) = ib_call_view_el(bp, a, cs, cl, na, ah)
       match vo { Some(v) => { true }; None => { false } }
     }
     Expr::StrLit(ss, sl, lbl, ps, pn) => { true }
@@ -8433,8 +8473,9 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
       bo : Option(IbVEl) = ib_view_bytes_el(bp, a, ts, tl)
       match bo { Some(l) => { ib_is_view_expr(bp, a, inner) }; None => { false } }
     }
+    Expr::Deref(pe) => { ib_deref_is_str(bp, a, e, pe) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Try
+      | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef
       | Expr::Loop => { false }
   }
@@ -8545,7 +8586,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
     }
     Expr::Call(cs, cl, na, ah) => {
       if ib_is_str_at(bp, cs, cl) { got = ib_view_str_at(bp, a, e, na, ah) } else if ib_is_bytes(bp, cs, cl) { got = ib_view_bytes(bp, a, e, na, ah) } else {
-        vo : Option(IbVEl) = ib_call_view_el(bp, a, cs, cl)
+        vo : Option(IbVEl) = ib_call_view_el(bp, a, cs, cl, na, ah)
         match vo {
           Some(vel) => {
             co : CallOut = ib_call(bp, a, e, cs, cl, na, ah)
@@ -8592,8 +8633,9 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
     }
     Expr::Index(xb, xi) => { if ib_view_has_pairs(bp, a, xb) { got = ib_view_str_elem(bp, a, e, xb, xi) } }
     Expr::Bitcast(inner, ts, tl) => { got = ib_view_bitcast(bp, a, inner, ts, tl) }
+    Expr::Deref(pe) => { if ib_deref_is_str(bp, a, e, pe) { got = ib_view_deref(bp, a, e, pe) } }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Try
+      | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef
       | Expr::Loop => {}
   }
@@ -9996,6 +10038,25 @@ ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
           }
         }
         None => {
+          ## Slice 20: a `str` pointee is the pair of words a `str` local is (Types §7).
+          if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ps.s, ps.n) {
+            spo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
+            match spo {
+              Some(sp) => {
+                swo : Option(IbVObj) = ib_view_value(bp, a, dv, Option(IbVEl).Some(ib_str_el()))
+                match swo {
+                  Some(sw) => {
+                    spl := IbPlace(bk = OpndK.OkVReg, bv = i64(usize(sp)), di = 0, s = 0, n = 0, off = 0)
+                    ib_copy_to_place(bp, a, spl, sw.fr, 16)
+                    fn_set_deref_whole(ib_b_f(bp))
+                  }
+                  None => {}
+                }
+              }
+              None => {}
+            }
+            return
+          }
           sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
           match sto {
             Some(st) => {
@@ -10093,7 +10154,9 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
           }
         }
         BdView(wf, wes, wen) => {}
-        BdStr(sf) => {}
+        ## Slice 20: a `str` local is its pair of words (Types §7), so its address is a `ptr(str)`. The twins
+        ## decline the function with a whole `str` pointee, as `ib_view_deref`'s does.
+        BdStr(sf) => { fn_set_deref_whole(ib_b_f(bp)); return ib_addr_frame(bp, a, e, sf) }
         BdNone => {}
       }
     }
@@ -10519,7 +10582,9 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
           }
         }
         None => {
-          sto : Option(IbSt) = ib_agg_named(bp, a, s, n)
+          mut sto : Option(IbSt) = Option(IbSt).None
+          ## Slice 20: a `str` is a pair of two words (Types §7).
+          if ib_targ_str(ib_b_decls(bp), src, w.s, w.n) { sto = Option(IbSt).Some(ib_view_st()) } else { sto = ib_agg_named(bp, a, s, n) }
           match sto {
             Some(st) => { match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } } }
             None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
@@ -12696,7 +12761,9 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
                   mut ps : Param = pm
                   ps.ts = pa.s
                   ps.tl = pa.n
-                  pco : Option(Construct) = ib_agg_param(bp, a, ps)
+                  ## Slice 20: at `str` it is the view a plain function's `str` parameter is.
+                  mut pco : Option(Construct) = Option(Construct).None
+                  if ib_targ_str(decls, src, pa.s, pa.n) { pco = ib_view_param(bp, a, ps, ib_str_el()) } else { pco = ib_agg_param(bp, a, ps) }
                   match pco { Some(pc) => { why.c = pc; return BuildOut.Refused }; None => {} }
                 }
                 None => {
@@ -12735,7 +12802,7 @@ ib_spells_ptr := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ib_inst_targ_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   if n == 0 { return false }
   ko : Option(IbKS) = ib_name_ks(src, s, n)
-  match ko { Some(k) => { not ib_type_is_float(decls, src, s, n) }; None => { ib_targ_agg(decls, src, s, n) or ib_targ_app(decls, src, s, n) } }
+  match ko { Some(k) => { not ib_type_is_float(decls, src, s, n) }; None => { ib_targ_agg(decls, src, s, n) or ib_targ_app(decls, src, s, n) or ib_targ_str(decls, src, s, n) } }
 }
 ## Slice 3: whether the written type argument `[s, s+n)` is a bare, possibly qualified, name (no type
 ## application, array, tuple or view) of a non-generic struct or enum. The declaration is resolved from the
@@ -12758,6 +12825,11 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
     return not ed.is_generic
   }
   false
+}
+## Slice 20: whether the written type argument `[s, s+n)` is the built-in `str`: a `{ptr, len}` pair of two
+## words, with the same layout and the same convention on both sides of a call to legacy code.
+ib_targ_str := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  ib_spells_str(src, s, n) and lower_layout::struct_decl_of(decls, src, s, n) < 0 and lower_layout::enum_decl_of(decls, src, s, n) < 0
 }
 ## Slice 10: whether the written type argument `[s, s+n)` applies a generic struct or enum to types that
 ## mean the same in every module (`Handle(u8)`): the base and every argument are the only type of their
@@ -12782,7 +12854,7 @@ ib_targ_app := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
 }
 ## Whether the type argument `[s, s+n)` is a type that means the same in every module.
 ib_targ_everywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  if ib_targ_scalar(src, s, n) { return true }
+  if ib_targ_scalar(src, s, n) or ib_targ_str(decls, src, s, n) { return true }
   if ib_targ_agg(decls, src, s, n) { return ib_type_name_unique(decls, src, s, n) }
   ib_targ_app(decls, src, s, n)
 }
@@ -12811,7 +12883,7 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
   wo : Option(IbSpan) = ib_tparam_arg(src, g, s0, n0)
   match wo {
     Some(w) => {
-      if ib_targ_agg(decls, src, w.s, w.n) or ib_targ_app(decls, src, w.s, w.n) { return wo }
+      if ib_targ_agg(decls, src, w.s, w.n) or ib_targ_app(decls, src, w.s, w.n) or ib_targ_str(decls, src, w.s, w.n) { return wo }
       return Option(IbSpan).None
     }
     None => {}

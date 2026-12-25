@@ -260,6 +260,7 @@ aarch64	test/ir_str_eq_call.al	run/133	#1184
 aarch64	test/ir_str_order.al	run/133	#1184
 aarch64	test/ir_str_param_cross.al	run/133	#1184
 aarch64	test/ir_struct_str_result.al	run/133	#1184
+aarch64	test/ir_str_type_argument.al	run/133	#1193
 aarch64	test/ir_tail_match_struct.al	run/133	#1190
 aarch64	test/ir_try_agg_payload.al	run/133	#1202
 aarch64	test/ir_view_of_str.al	run/133	#1184
@@ -944,6 +945,7 @@ riscv64	test/ir_str_eq_call.al	run/133	#1184
 riscv64	test/ir_str_order.al	run/133	#1184
 riscv64	test/ir_str_param_cross.al	run/133	#1184
 riscv64	test/ir_struct_str_result.al	run/133	#1184
+riscv64	test/ir_str_type_argument.al	run/133	#1193
 riscv64	test/ir_tail_match_struct.al	run/133	#1190
 riscv64	test/ir_try_agg_payload.al	run/133	#1202
 riscv64	test/ir_view_of_str.al	run/133	#1184
@@ -1632,6 +1634,7 @@ wasm	test/ir_str_eq_call.al	run/134	#1184
 wasm	test/ir_str_order.al	run/134	#1184
 wasm	test/ir_str_param_cross.al	run/134	#1184
 wasm	test/ir_struct_str_result.al	run/134	#1184
+wasm	test/ir_str_type_argument.al	run/134	#1193
 wasm	test/ir_syscall_call.al	run/134	#1186
 wasm	test/ir_tail_match_struct.al	run/134	#1190
 wasm	test/ir_try_agg_payload.al	run/134	#1202
