@@ -878,6 +878,15 @@ callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
   h := qual_call_head(decls, src, ms, ml, caller_s, caller_l)
   hs := h.s
   hl := h.n
+  ## `g := util` then `g::assert(…)`: the head is that module (Modules §4.1). Without it the walk below takes
+  ## the first function of the name in any module, and the prelude is declared first.
+  if qual_head_pick(decls, src, cs, cl, cs, cl, hs, hl, caller_s, caller_l) < 0 {
+    ma := plain_module_alias(decls, src, hs, hl, caller_s, caller_l)
+    if ma.n != 0 {
+      ai := qual_head_pick(decls, src, cs, cl, cs, cl, ma.s, ma.n, caller_s, caller_l)
+      if ai >= 0 { return ai }
+    }
+  }
   idx := callee_decl_ranked(decls, src, cs, cl, hs, hl, false, caller_s, caller_l)
   if idx >= 0 { return idx }
   ## The module path may name a comptime re-export rather than a function declaration. Resolve that
@@ -18316,11 +18325,11 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
       jr += 1
       if DNH == 0 or DNH_N != cnt or rt::rec_get(unchecked bitcast(ptr(mut u8), DNH), i) == th {
         d := deref(lower_ctx::decl_get(decls, i))
-        if d.kind == 1 and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+        if d.kind == lower_layout::DECL_KIND_FN and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
           r := callee_mod_rank(src, d.mod_start, d.mod_len, ms, ml)
           if r > bestr { bestr = r }
         }
-        if (d.kind == 1 or d.kind == 4) and not d.is_generic and d.arity == nargs and ml != 0
+        if (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) and not d.is_generic and d.arity == nargs and ml != 0
            and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
           r := callee_mod_rank(src, d.mod_start, d.mod_len, ms, ml)
           if r > 0 and r > bestc { bestc = r }
@@ -18977,15 +18986,29 @@ conv_kind := fn(name : str) -> i64 {
   if name == "usize" or name == "isize" or name == "u8" or name == "u16" or name == "u32" or name == "u64" or name == "i8" or name == "i16" or name == "i32" or name == "i64" { return 0 }
   return -1
 }
-## The conversion a kernel block name `bitsN(x)` performs (Types §2, §4.2): the value into N bits, which is
-## `uN(x)`, as the shared IR builds it; every other name is its own conversion. Without it `bits8(98)`
-## was a call of `<module>__bits8`, which the linker refused (#1244).
-conv_callee_name := fn(name : str) -> str {
-  if name == "bits8" { return "u8" }
-  if name == "bits16" { return "u16" }
-  if name == "bits32" { return "u32" }
-  if name == "bits64" { return "u64" }
-  name
+## The conversion the callee `[cs, cs+cl)` performs. A kernel block name `bitsN(x)` (Types §2, §4.2) takes
+## the value into N bits, which is `uN(x)`, as the shared IR builds it; every other name is its own
+## conversion. Without it `bits8(98)` was a call of `<module>__bits8`, which the linker refused (#1244).
+## The names are not reserved: where a local, a parameter or a function in scope answers to one, the call is
+## that binding's; a function of the name in a module the call cannot name bare is not in scope.
+conv_callee_name := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> str {
+  name := str_at((cx.src + cs), cl)
+  mut conv := name
+  if name == "bits8" { conv = "u8" }
+  if name == "bits16" { conv = "u16" }
+  if name == "bits32" { conv = "u32" }
+  if name == "bits64" { conv = "u64" }
+  if conv == name { return name }
+  bound := match local_entry(cx.slots, cx.src, cs, cl) { Some(i) => { true }; None => { false } }
+  if bound { return name }
+  ri := resolve_callee_idx(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l)
+  if ri >= 0 {
+    d := deref(lower_ctx::decl_get(cx.decls, usize(ri)))
+    if callee_mod_rank(cx.src, d.mod_start, d.mod_len, cx.mod_s, cx.mod_l) > 0 { return name }
+    sh : Option(CSpan) = shadowing_binding_mod(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l, 0 - 1)
+    match sh { Some(bm) => { return name }; None => {} }
+  }
+  conv
 }
 ## Is a to-integer conversion `name(x)` NARROWING — a sub-native width (u8/u16/u32/i8/i16/i32)? The
 ## native widths (u64/i64/usize/isize) are word-wide, so their conversion is identity.
@@ -19688,7 +19711,8 @@ expr_type_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
       ## A scalar CONVERSION `T(x)` (int/float) has the STATIC result type `T` — its callee name IS
       ## the type. This is the first strand of scalar type tracking: it lets `is_signed_expr` classify
       ## `i64(x)` / `u64(x)` correctly (Verification §, the signedness prerequisite).
-      cvn := conv_callee_name(str_at((cx.src + cs), cl))
+      cvn := conv_callee_name(cs, cl, cx)
+      ## kind-literal-ok: `conv_kind` answers -1 for no conversion, not a kind tag
       if conv_kind(cvn) >= 0 { return CSpan(s = cs, n = cl) }
       ## #1397 — a generic `-> T` call at a multi-word struct/enum has the type its type argument names,
       ## not the callee's own `T`: the derive call a comparison routes it to infers its `T` from here.
@@ -22285,7 +22309,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## A float operand of `bitsN` is not this conversion: `f64` is a brand over `bits64`, so that site
       ## crosses the brand and keeps the bit pattern (Types §4.2). It stays with the paths below.
       mut conv_name := callee
-      if nargs == 1 and not is_float_expr(arg_expr_at(args_head, 0, a), cx) { conv_name = conv_callee_name(callee) }
+      if nargs == 1 and not is_float_expr(arg_expr_at(args_head, 0, a), cx) { conv_name = conv_callee_name(cs, cl, cx) }
       mut ck := conv_kind(conv_name)
       ## The scalar type the conversion produces: `callee`, or a brand's underlying (resolved below).
       ## The float→int range check (#997) needs the type's NAME, not only its kind.

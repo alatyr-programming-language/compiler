@@ -1110,6 +1110,15 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     }
   }
   if besti >= 0 { return besti }
+  ## The name is the program's own type of ANOTHER kind, so no declaration of this kind answers it.
+  own : Option(usize) = own_over_prelude(decls, src, s, n)
+  match own {
+    Some(oi) => {
+      if deref(decl_get(decls, oi)).kind != k { return 0 - 1 }
+      return i64(oi)
+    }
+    None => {}
+  }
   ## No lowering module published (sema's `check`, an early pass): the historical answer, so the
   ## checker's own located diagnostic speaks rather than this layout reject. Ranking above still
   ## used the spelling module (#1734).
@@ -6008,6 +6017,105 @@ qualified_decl_near := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, nm : L
     }
   }
   0 - 1
+}
+
+## The program's own type or type alias that the name `[s, s+n)` means where it is written, when the base
+## prelude declares a type of that name too; `None` when the prelude does not, or when nothing of the
+## program's answers. A path means the module it names (Modules §2), a bare name the nearest declaration on
+## the writer's chain (Modules §3); the prelude comes after both, whatever KIND of type either is. A resolver
+## that looks for one kind would otherwise find no struct `Option` in `zed::Option` and take the prelude's
+## enum. An alias of another module's type (`Option := zed::Option`) is followed to it.
+pub own_over_prelude := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  own_over_prelude_in(decls, src, s, n, 0)
+}
+own_over_prelude_in := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, depth : usize) -> Option(usize) {
+  none := Option(usize).None
+  if STDLIB_MODS_N == 0 or n == 0 or depth > 4 or ast::span_is_synthetic(s) { return none }
+  cnt := rt::vec_len(deref(decls))
+  nm := name_tail(src, s, n)
+  th := _fnv_name(src, nm.s, nm.n)
+  jce := lni_hi(decls, cnt, th)
+  mut prelude_has := false
+  mut hits : usize = 0
+  mut jc := lni_lo(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc += 1
+    if not lni_skip(decls, cnt, i, th) {
+      d := deref(decl_get(decls, i))
+      if not d.is_fn and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+        if module_is_prelude(src, d.mod_start, d.mod_len) { prelude_has = true } else { hits += 1 }
+      }
+    }
+  }
+  if not prelude_has or hits == 0 { return none }
+  mut best : i64 = 0
+  mut found : Option(usize) = none
+  qh := type_path_head(src, s, n)
+  if qh.n != 0 {
+    mut qi := qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_STRUCT, DECL_KIND_ENUM)
+    if qi < 0 { qi = qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_VALUE, DECL_KIND_VALUE) }
+    if qi >= 0 { found = Option(usize).Some(usize(qi)) }
+  } else {
+    ## what the writing module itself binds the name to: `Option := zed::Option`, `(Option, …) := zed`
+    mut bi := binding_type_idx(decls, src, nm.s, nm.n, usize(DECL_KIND_STRUCT))
+    if bi < 0 { bi = binding_type_idx(decls, src, nm.s, nm.n, usize(DECL_KIND_ENUM)) }
+    if bi >= 0 {
+      bd := deref(decl_get(decls, usize(bi)))
+      if module_is_prelude(src, bd.mod_start, bd.mod_len) { return none }
+      return Option(usize).Some(usize(bi))
+    }
+    nmod := type_naming_at(src, s)
+    jc = lni_lo(decls, cnt, th)
+    while jc < jce {
+      i := lni_at(decls, cnt, jc)
+      jc += 1
+      if not lni_skip(decls, cnt, i, th) {
+        d := deref(decl_get(decls, i))
+        if not d.is_fn and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+          r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
+          if r > best {
+            best = r
+            found = Option(usize).Some(i)
+          }
+        }
+      }
+    }
+  }
+  match found {
+    Some(i) => {
+      d := deref(decl_get(decls, i))
+      if module_is_prelude(src, d.mod_start, d.mod_len) { return none }
+      if d.kind == DECL_KIND_VALUE and d.arity == 0 {
+        ## the alias's right-hand side: a plain name or path, or the head of a type application
+        mut rs := d.ret_ts
+        mut rl := d.ret_tl
+        if rl == 0 and d.alias_tl != 0 {
+          bh := base_type_name(src, d.alias_ts, d.alias_tl)
+          rs = bh.s
+          rl = bh.n
+        }
+        if rl != 0 {
+          to : Option(usize) = own_over_prelude_in(decls, src, rs, rl, depth + 1)
+          match to {
+            Some(ti) => { return to }
+            None => {}
+          }
+          ## a type the prelude has no name for, or the prelude's own under the program's name
+          rq := type_path_head(src, rs, rl)
+          if rq.n != 0 {
+            ti := qualified_decl_near(decls, src, rs, name_tail(src, rs, rl), rq, DECL_KIND_STRUCT, DECL_KIND_ENUM)
+            if ti < 0 { return none }
+            td := deref(decl_get(decls, usize(ti)))
+            if module_is_prelude(src, td.mod_start, td.mod_len) { return none }
+            return Option(usize).Some(usize(ti))
+          }
+        }
+      }
+      return found
+    }
+    None => { return none }
+  }
 }
 
 ## Module-exact enum lookup for a qualified generic TYPE ARGUMENT. This is intentionally separate

@@ -3018,10 +3018,26 @@ resolve_ty := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec), nc
   nmod := sema_span_module(decls, src, bn.s)
   mut tbest : i64 = -1
   mut abest : i64 = -1
+  ## The program's own type or alias of this name leaves the prelude's no say (`own_over_prelude`).
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, bn.s, bn.n)
+  mut has_own := false
+  match own {
+    Some(oi) => {
+      has_own = true
+      od := deref(decl_get(decls, oi))
+      if od.kind == lower_layout::DECL_KIND_STRUCT or od.kind == lower_layout::DECL_KIND_ENUM {
+        ## a declaration past the prefix is not known yet: unknown, never the prelude's instead
+        if oi >= ncnt { return r }
+        if od.kind == lower_layout::DECL_KIND_STRUCT { return Ty(kind = TyKind.TyStruct, ns = od.name_start, nl = od.name_len) }
+        return Ty(kind = TyKind.TyEnum, ns = od.name_start, nl = od.name_len)
+      }
+    }
+    None => {}
+  }
   mut di := sni_first(decls, src, bn.s, bn.n)
   while di < ncnt {
     d := deref(decl_get(decls, di))
-    if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, bn.s, bn.n) {
+    if not has_own and (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, bn.s, bn.n) {
       mut tr := sema_span_rank(src, d.mod_start, d.mod_len, nmod)
       ## the prelude's own type before an unrelated module's, unless the name is imported from there
       if tr < 0 and lower_layout::type_prelude_answers(src, bn.s, d.mod_start, d.mod_len)
@@ -4783,6 +4799,15 @@ callee_type_args_implicit := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8
 ## candidate on the writer's chain keeps the historical first-match answer unchanged.
 type_decl_index := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize) -> usize {
   cnt := rt::vec_len(deref(decls))
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, s, n)
+  match own {
+    Some(oi) => {
+      od := deref(decl_get(decls, oi))
+      if oi < upto and (od.kind == lower_layout::DECL_KIND_STRUCT or od.kind == lower_layout::DECL_KIND_ENUM) { return oi + 1 }
+      return 0
+    }
+    None => {}
+  }
   mut alias_ts := 0
   mut alias_tl := 0
   mut first : usize = 0
@@ -9659,16 +9684,29 @@ arms_all_plain := fn(head : Option(ptr(mut Arm))) -> bool {
   all_plain
 }
 
+## The declarations `[lo, hi)` a constructor head `[es, es+el)` is looked up in: the program's own one alone
+## (`own`) when the head means that and not the prelude's type of the name (`own_over_prelude`), wherever it
+## is declared; else the prefix `[0, upto)`, by name.
+SemaEnumWalk := struct { lo : usize, hi : usize, own : bool }
+sema_enum_walk := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), es : usize, el : usize) -> SemaEnumWalk {
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, es, el)
+  match own {
+    Some(oi) => { return SemaEnumWalk(lo = oi, hi = oi + 1, own = true) }
+    None => { return SemaEnumWalk(lo = 0, hi = upto, own = false) }
+  }
+}
+
 ## A known enum/union variant name must be present in the declaration's field list. An unresolved type
 ## stays fail-open: this helper is only a check for `E.Zzz` after `E` itself has resolved, so it never
 ## guesses about qualified/generic types that the current sema cannot identify.
 sema_enum_variant_known := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), es : usize, el : usize, vs : usize, vl : usize) -> bool {
   mut matched := false
   mut found := false
-  mut i : usize = 0
-  while i < upto {
+  w := sema_enum_walk(decls, upto, src, es, el)
+  mut i := w.lo
+  while i < w.hi {
     d := deref(decl_get(decls, i))
-    if d.kind == 3 and name_matches(src, d.name_start, d.name_len, es, el) {
+    if d.kind == 3 and (w.own or name_matches(src, d.name_start, d.name_len, es, el)) {
       matched = true
       mut f := d.fields_head
       loop {
@@ -9716,10 +9754,11 @@ sema_enum_variant_arity := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8),
   mut ts := 0
   mut tl := 0
   mut amb := false
-  mut i : usize = 0
-  while i < upto {
+  w := sema_enum_walk(decls, upto, src, es, el)
+  mut i := w.lo
+  while i < w.hi {
     d := deref(decl_get(decls, i))
-    if d.kind == 3 and name_matches(src, d.name_start, d.name_len, es, el) {
+    if d.kind == 3 and (w.own or name_matches(src, d.name_start, d.name_len, es, el)) {
       mut f := d.fields_head
       loop {
         match f {
@@ -9984,6 +10023,13 @@ params_defaults_cover := fn(params_head : Option(ptr(mut Param)), arity : usize,
 ## variadic callee accepts any arg count after its fixed params; if the call supplies fewer than the fixed
 ## count, the omitted fixed tail must be covered by §5.1 defaults.
 call_arity_match := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize, nargs : usize, a : ptr(mut rt::Arena)) -> i64 {
+  ## The one fn the call names answers for itself, wherever it is declared: the prefix below may hold only
+  ## the prelude's `max` when the call means `max := util::max`.
+  one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
+  match one {
+    Some(oi) => { if decl_takes_nargs(deref(decl_get(decls, oi)), src, nargs, a) { return 1 } }
+    None => {}
+  }
   mut state := -1
   th := sema_tail_hash(src, s, n)
   cnt := rt::vec_len(deref(decls))
@@ -9994,26 +10040,24 @@ call_arity_match := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : us
     i = sni_at(cnt, jc)
     jc = jc + 1
     if i < upto and (SDNH == 0 or i >= SDNH_N or rt::rec_get(unchecked bitcast(ptr(mut u8), SDNH), i) == th) {
-    d := deref(decl_get(decls, i))
-    if (d.kind == 1 or d.kind == 4) and name_matches(src, d.name_start, d.name_len, s, n) {
-      if state < 0 { state = 0 }
-      if decl_is_variadic(d, src) {
-        nf := d.arity - 1
-        if nargs >= nf { state = 1 }
-        if nargs < nf and params_defaults_cover_until(d.params_head, nf, src, nargs, a) { state = 1 }
-      } else if decl_is_slice_variadic(d) {
-        ## §7.2 slice variadic: any arg count >= the fixed-param count (the rest gathers into a `[T]`).
-        nfs := d.arity - 1
-        if nargs >= nfs { state = 1 }
-        if nargs < nfs and params_defaults_cover_until(d.params_head, nfs, src, nargs, a) { state = 1 }
-      } else {
-        if d.arity == nargs { state = 1 }
-        if nargs < d.arity and params_defaults_cover(d.params_head, d.arity, src, nargs, a) { state = 1 }
+      d := deref(decl_get(decls, i))
+      if (d.kind == 1 or d.kind == 4) and name_matches(src, d.name_start, d.name_len, s, n) {
+        if state < 0 { state = 0 }
+        if decl_takes_nargs(d, src, nargs, a) { state = 1 }
       }
-    }
     }
   }
   state
+}
+## Does the fn `d` take `nargs` positional arguments? A variadic one (comptime, or a §7.2 slice variadic
+## that gathers the rest into a `[T]`) takes any count from its fixed parameters on; a parameter left over
+## must have a §5.1 default.
+decl_takes_nargs := fn(d : Decl, src : ptr(u8), nargs : usize, a : ptr(mut rt::Arena)) -> bool {
+  if decl_is_variadic(d, src) or decl_is_slice_variadic(d) {
+    nf := d.arity - 1
+    return nargs >= nf or params_defaults_cover_until(d.params_head, nf, src, nargs, a)
+  }
+  d.arity == nargs or nargs < d.arity and params_defaults_cover(d.params_head, d.arity, src, nargs, a)
 }
 
 ## Is the callee `[s, s+n)` DECLARED anywhere in the program (a top-level fn/type/const/import, by
@@ -22805,7 +22849,16 @@ sema_signature_type_head_unknown := fn(ph : Option(ptr(mut Param)), decls : ptr(
 ## Issue #857 — is `[s, s+n)` the name of a (declared) TYPE FUNCTION: a generic struct/enum declaration, written
 ## either `Name(T) := struct {…}` or `Name := fn(T : type) -> type { return struct {…} }`? The parser
 ## desugars both to an `is_generic` decl that is not a fn (a generic FN is `is_generic` and `is_fn`).
+## A name that means the program's own declaration is judged by that one, not by the prelude's.
 sema_type_fn_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, s, n)
+  match own {
+    Some(oi) => {
+      od := deref(decl_get(decls, oi))
+      return od.is_generic and not od.is_fn
+    }
+    None => {}
+  }
   cnt := rt::vec_len(deref(decls))
   mut i := sni_first(decls, src, s, n)
   while i < cnt {
