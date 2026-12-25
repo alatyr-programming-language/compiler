@@ -199,6 +199,10 @@ opndk_is_fn := fn(k : OpndK) -> bool {
   match k { OkFn => { true }; OkNone | OkVReg | OkImm | OkFrame | OkSym | OkLabel | OkLit => { false } }
 }
 
+opndk_is_sym := fn(k : OpndK) -> bool {
+  match k { OkSym => { true }; OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { false } }
+}
+
 ## The textual mnemonic of an op.
 pub op_name := fn(o : Op) -> str {
   match o {
@@ -331,6 +335,17 @@ op_is_terminator := fn(o : Op) -> bool {
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
       | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBrIf | OpTrapIf => { false }
+  }
+}
+## The call of an `@extern` declaration, by the target's C ABI.
+op_is_call_c := fn(o : Op) -> bool {
+  match o {
+    OpCallC => { true }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
+      | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
+      | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpBlock
+      | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
 ## The region an opening op creates.
@@ -918,7 +933,7 @@ put_trap := fn(in out sb : rt::StrBuf, t : TrapKind) { s := trap_name(t); put(sb
 put_op := fn(in out sb : rt::StrBuf, o : Op) { s := op_name(o); put(sb, s) }
 put_fn_name := fn(in out sb : rt::StrBuf, f : ptr(mut IrFn)) { s := irfn_name(f); put(sb, s) }
 put_rule := fn(in out sb : rt::StrBuf, r : VRule) { s := vrule_name(r); put(sb, s) }
-put_construct := fn(in out sb : rt::StrBuf, c : Construct) { s := construct_name(c); put(sb, s) }
+pub put_construct := fn(in out sb : rt::StrBuf, c : Construct) { s := construct_name(c); put(sb, s) }
 put_indent := fn(in out sb : rt::StrBuf, depth : usize) {
   mut d : usize = 0
   while d <= depth { put(sb, "  "); d = d + 1 }
@@ -1505,8 +1520,25 @@ v8_args_are_vregs := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   }
   true
 }
+## The most arguments of a `call_c`: every target passes them in registers, or refuses the call.
+pub call_c_max := fn() -> usize { 8 }
+## Whether a value of type `t` may cross a `call_c`: one integer-class word.
+pub call_c_ty_ok := fn(t : Kty) -> bool { kty_is_int(t) or kty_is_bool(t) or kty_is_ptr(t) }
+## A `call_c` names a symbol, never an IR function (which has this compiler's convention, not C's), and its
+## argument and result vregs carry the declaration's own types, so a selector reads each width from them.
+v8_call_c := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
+  if not opndk_is_sym(i_ak(ip)) or i_n(ip) > call_c_max() { return false }
+  mut j : usize = 0
+  while j < i_n(ip) {
+    if not call_c_ty_ok(vreg_ty(f, call_arg(f, ip, j))) { return false }
+    j = j + 1
+  }
+  if no_dst(ip) { return true }
+  opndk_is_vreg(i_dk(ip)) and vreg_in(f, i_dv(ip)) and call_c_ty_ok(vreg_ty(f, usize(i_dv(ip))))
+}
 v8_call := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if not v8_args_are_vregs(f, ip) { return false }
+  if op_is_call_c(i_op(ip)) { return v8_call_c(f, ip) }
   if not opndk_is_fn(i_ak(ip)) { return true }
   ci := i_av(ip)
   if ci < 0 or usize(ci) >= prog_len(p) { return false }
@@ -2306,7 +2338,7 @@ ap_report_note := fn(in out sb : rt::StrBuf, src : ptr(u8), di : usize, d : Decl
 mut IR_VERIFY_FAILED : usize = 0
 pub verify_failures := fn() -> usize { IR_VERIFY_FAILED }
 ## `<module>::<name>` of a declaration, or `<name>` in the default module.
-put_qual_name := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
+pub put_qual_name := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
   if d.mod_len != 0 { mnm := str_at((src + d.mod_start), d.mod_len); put(sb, mnm); put(sb, "::") }
   fnm := str_at((src + d.name_start), d.name_len)
   put(sb, fnm)
@@ -2714,8 +2746,14 @@ pub place_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize) -> bool {
   if not AP_PLACE or not d.is_fn or not sig_has_place_scalar(decls, src, d) { return false }
   ap_held(decls, src, di, d)
 }
+## #2188: whether the program being emitted has no legacy function at all (`aarch64::irprog`). Both ends of
+## every call are then IR-built, so the plan has nothing to hold.
+mut AP_ALL_IR : bool = false
+pub ap_set_all_ir := fn(on : bool) { AP_ALL_IR = on }
+pub ap_all_ir := fn() -> bool { AP_ALL_IR }
 ## Whether the plan holds declaration `di` (with `d` its declaration) to its legacy emission.
 ap_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, d : Decl) -> bool {
+  if AP_ALL_IR { return false }
   if not ap_cand(decls, src, d) { return false }
   if not AP_ON { return true }
   match AP_ST { Some(w) => { wb_get(w, di) == 2 }; None => { true } }
@@ -3199,13 +3237,19 @@ pub ap_trial_result := fn(k : usize, ok : bool) {
 
 ## Build declaration `di` of `decls` and verify it, for a selector.
 pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena) -> SelIn {
+  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = 0)
+  select_input_why(p, decls, src, di, a, why)
+}
+## `select_input`, answering in `why` what the builder refused and where (#2188: a caller with no legacy
+## emitter behind it reports the refusal instead of falling back).
+pub select_input_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena, in out why : BuildWhy) -> SelIn {
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), di))
   d : Decl = deref(dp)
   if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
   if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
-  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  why.span = u64(d.name_start)
   ## #1781: the builder reads the tree sema typed, with each identity-class `bitcast` the emit entry
   ## erased put back for the build; the legacy lowerers read the erased one again after it.
   ast::bitcast_identity_unerase()
@@ -3217,10 +3261,15 @@ pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usi
 ## arguments `t`, built by `build_inst` (in the instance's record context) and verified as any function.
 ## The instance's label and convention are the selector's to check; `SiLegacy` keeps the legacy body.
 pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena) -> SelIn {
+  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = 0)
+  select_input_inst_why(p, decls, src, gi, ii, t, a, why)
+}
+## `select_input_inst`, answering in `why` what the builder refused and where, as `select_input_why`.
+pub select_input_inst_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena, in out why : BuildWhy) -> SelIn {
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), gi))
   d : Decl = deref(dp)
-  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  why.span = u64(d.name_start)
   ## #1781, as in `select_input`: the build reads the unerased tree, the legacy lowerers the erased one.
   ast::bitcast_identity_unerase()
   out : BuildOut = build_inst(p, decls, src, gi, ii, t, a, why)
@@ -3586,6 +3635,31 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
     ox56 := o_vreg(y)
     k2 := e_binc(f, a, Op.OpAdd, Sgn.SgS, Kty.KI64, r, ox55, ox56, TrapKind.TkOverflow, 5)
     k3 := e_plain(f, a, Op.OpEnd)
+  } else if which == 14 {
+    ## V8 — a `call_c` of an IR function, which has no C convention.
+    mut cc := inst0(Op.OpCallC)
+    set_dst(cc, r)
+    ox60 := o_fn(FnId(0))
+    set_a(cc, ox60)
+    cc.pool = pool_push(f, a, usize(x))
+    k1 := pool_push(f, a, usize(y))
+    cc.n = 2
+    k2 := emit(f, a, cc)
+  } else if which == 15 {
+    ## V8 — a `call_c` with a float argument, which the integer registers do not carry.
+    fv := new_vreg(f, a, Kty.KF64, Sgn.SgNone)
+    ox61 := o_none()
+    mut fc := inst0(Op.OpFConst)
+    fc.ty = Kty.KF64
+    set_dst(fc, fv)
+    k1 := emit(f, a, fc)
+    mut cf := inst0(Op.OpCallC)
+    set_dst(cf, r)
+    ox62 := o_sym(SymId(0))
+    set_a(cf, ox62)
+    cf.pool = pool_push(f, a, usize(fv))
+    cf.n = 1
+    k2 := emit(f, a, cf)
   } else {
     ## V10 — a `wrap` op outside any `unchecked` region, not proven.
     ox57 := o_vreg(x)
@@ -3606,11 +3680,11 @@ st_want := fn(which : usize) -> VRule {
   if which == 4 or which == 5 { return VRule.V5 }
   if which == 6 { return VRule.V6 }
   if which == 7 or which == 8 or which == 9 { return VRule.V7 }
-  if which == 10 { return VRule.V8 }
+  if which == 10 or which == 14 or which == 15 { return VRule.V8 }
   if which == 11 { return VRule.V9 }
   VRule.V10
 }
-st_plants := fn() -> usize { 14 }
+st_plants := fn() -> usize { 16 }
 
 st_line := fn(in out sb : rt::StrBuf, ok : bool, what : str) {
   if ok { put(sb, "ok   ") } else { put(sb, "FAIL ") }
