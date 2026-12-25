@@ -7303,7 +7303,7 @@ ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   _lv() { printf '%s\n%s\n' "$pre" "$2" > "$d/$1.al"; }
   _lv struct_match 'main := fn() -> u64 { k : u64 = 1 ; p : P = loop { break match k { 1 => mk(40) _ => mk(1) } } ; p.a + p.b }'
   _lv str_field 'main := fn() -> u64 { s : str = loop { break ms(1).s } ; s.len }'
-  _lv local_str_field 'main := fn() -> u64 { s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; s.len }'
+  _lv local_str_field 'main := fn() -> u64 { z : f64 = 1.0 ; s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; if z == 1.0 { return s.len } ; 1 }'
   _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
   _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
   _lv float_beside 'main := fn() -> u64 { z : f64 = 1.0 ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
@@ -7784,6 +7784,23 @@ main := fn() -> u64 {
   1
 }
 AL
+  mkdir -p "$d/field_str"
+  cat > "$d/field_str/field_str.al" <<'AL'
+## #2193, #2245, Control Flow §7.2: the `break` value is a `str` field of a local, declared in the loop or
+## outside it. The shared IR builds it; the legacy emitter refuses it (`local_str_field` above).
+S := struct { n : u64, s : str }
+main := fn() -> u64 {
+  a : str = loop {
+    t := S(n = 1, s = "abcdef")
+    break t.s
+  }
+  if a.len != 6 or bytes(a)[5] != u8(102) { return 1 }
+  u := S(n = 2, s = "xyz")
+  b : str = loop { break u.s }
+  if b.len != 3 or bytes(b)[0] != u8(120) { return 2 }
+  42
+}
+AL
   mkdir -p "$d/store_place"
   cat > "$d/store_place/store_place.al" <<'AL'
 ## #2049, Memory §4.3, Grammar §3.3: the place of a field store is an expression, so what is used only in it is
@@ -8015,10 +8032,11 @@ labelled 40 x86 a64 rv64 wasm
 nested_f64 42 x86
 inlined 42 x86
 literals_f64 42 x86
+field_str 42 x86 a64 rv64 wasm
 store_place 42 x86
 defers 42 x86
 ROWS
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 14 programs answer on their backends ($ran runs)"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 15 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 ## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
