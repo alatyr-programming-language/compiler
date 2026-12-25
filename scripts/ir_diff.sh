@@ -121,8 +121,9 @@ declared() {
 # verdict <declared> <x86_phase> <x86_exit> <ir_phase> <ir_exit> — who is wrong, given what the program
 # declares. A path answers a declared exit only by RUNNING to it: a build that fails with the same
 # number does not, and neither does a build that timed out. `accept` and `reject` state no exit, so they
-# settle a row only where the IR side ended in an ordinary way (`ordinary`): a compiler that crashed did
-# not refuse the program, and a program that hung or died by a signal is not shown to be right.
+# settle a row only where the IR side ended as they ask. Exit 1 is the compiler's located refusal; 13 and
+# 14 are a failed `as` and `ld`, and a crash is a signal, so none of those refused the program. A program
+# that hung or died by a signal (124 and above, `ordinary`) is not shown to be right.
 ordinary() { [ "$1" -lt 124 ] 2>/dev/null; }
 verdict() {
   local o="$1" xp="$2" xe="$3" ip="$4" ie="$5"
@@ -133,7 +134,7 @@ verdict() {
       elif [ "$ip" = build ] && [ "$xp" = run ]; then echo IR-REFUSES
       else echo UNEXPLAINED; fi ;;
     must-reject)
-      if [ "$ip" = build ] && [ "$xp" = run ] && ordinary "$ie"; then echo LEGACY-WRONG
+      if [ "$ip" = build ] && [ "$xp" = run ] && [ "$ie" = 1 ]; then echo LEGACY-WRONG
       elif [ "$ip" = run ]; then echo IR-WRONG
       else echo UNEXPLAINED; fi ;;
     accept)
@@ -300,6 +301,7 @@ if [ "$SELFTEST" = 1 ]; then
   vd expect-accept-legacy-build e_acc.al LEGACY-WRONG build 1 run 3
   vd expect-reject-both-refuse e_rej.al UNEXPLAINED build 1 build 2
   vd expect-reject-ir-compiler-crash e_rej.al UNEXPLAINED run 42 build 139
+  vd expect-reject-ir-assembler-failure e_rej.al UNEXPLAINED run 42 build 13
   vd expect-accept-ir-refuses e_acc.al IR-WRONG run 3 build 1
   vd expect-accept-both-refuse e_acc.al UNEXPLAINED build 1 build 2
   vd expect-accept-ir-crash e_acc.al UNEXPLAINED build 1 run 139
@@ -370,7 +372,7 @@ if [ "$SELFTEST" = 1 ]; then
   verbs post post 0 "x86-legacy -"
   verbs unknown refuse 2 ""
   [ "$st_fail" = 0 ] || printf '%s\n' "$out" | sed 's/^/     /'
-  echo "ir_diff self-test: 50 checks, $st_fail failed"
+  echo "ir_diff self-test: 51 checks, $st_fail failed"
   [ "$st_fail" = 0 ] || exit 1
   exit 0
 fi
