@@ -10016,6 +10016,18 @@ ib_ks_narrow_int := fn(k : IbKS) -> bool {
     KI64 | KPtr | KF32 | KF64 | KNone => { false }
   }
 }
+## May a scalar local of type `k` whose address is taken live in its one-word frame object? A word scalar
+## may. A narrow one is stored there as the canonical word (`ib_mem_local`) and read at its own width, so a
+## store through the pointer, at that width or as the whole word, is read back either way. A reader of the
+## WHOLE word is only a callee that takes the local as a scalar `out` / `in out` place (`place`, #1962): a
+## narrow store leaves an unsigned value or a `bool` canonical there, and may leave a signed one without
+## its sign, so a signed narrow local that is both is refused. `bitsN` and `f32` have no sign and are too.
+ib_ks_taken_ok := fn(k : IbKS, place : bool) -> bool {
+  if ib_ks_word(k) { return true }
+  if not ib_ks_narrow_int(k) { return false }
+  if kty_is_bool(k.ty) { return true }
+  match k.sg { SgU => { true }; SgS => { not place }; SgNone => { false } }
+}
 ## The place-free field of a whole scalar at an address: offset 0, type `k`.
 ib_word_fld := fn(k : IbKS) -> IbFld { IbFld(off = ByteOff(0), ty = k.ty, sg = k.sg, be = false) }
 
@@ -10444,8 +10456,7 @@ ib_bx_mem_read := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), bas
 ## `x = v` into a scalar in memory (`base` as for `ib_bx_mem_read`): a `store` of the place's whole word
 ## (`ib_store_slot`). A scalar `out` / `in out` parameter's place belongs to the caller, and every legacy
 ## reader of it loads the whole word (docs/ir.md §3.7), so a narrow integer is extended to it and a
-## `bool` stored into a zeroed one (#1962). An address-taken local is a word scalar (`SAssignTakenNarrow`,
-## `EAddrOf`), for which the store is the plain one.
+## `bool` stored into a zeroed one (#1962). An address-taken local is stored the same way.
 ib_bs_mem_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), base : Opnd, ns : usize, v : ptr(Expr)) {
   bk : Option(IbKS) = ib_mem_ks(ns)
   match bk {
@@ -12023,8 +12034,8 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     match nvo {
       Some(nv) => {
         if ib_is_taken(bp, ns, nl) {
-          ## An address-taken local lives in memory; only a one-word scalar (see "places").
-          if not ib_ks_word(ib_vreg_ks(ib_b_f(bp), nv)) { ib_refuse_assign(bp, h, Construct.SAssignTakenNarrow); return }
+          ## An address-taken local lives in memory, a word scalar or a narrow one (see "places").
+          if not ib_ks_taken_ok(ib_vreg_ks(ib_b_f(bp), nv), ib_is_place_taken(bp, ns, nl)) { ib_refuse_assign(bp, h, Construct.SAssignTakenNarrow); return }
           ib_mem_local(bp, a, ns, nl, ns, nv)
           return
         }
