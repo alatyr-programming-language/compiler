@@ -1114,7 +1114,7 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   own : Option(usize) = own_over_prelude(decls, src, s, n)
   match own {
     Some(oi) => {
-      if deref(decl_get(decls, oi)).kind != k { return 0 - 1 }
+      if usize(deref(decl_get(decls, oi)).kind) != k { return 0 - 1 }
       return i64(oi)
     }
     None => {}

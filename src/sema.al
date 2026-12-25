@@ -11553,10 +11553,9 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
   ## one fn declaration, it is the callee — no name scan or arity filter is needed, and same-named
   ## functions of other modules do not cause ambiguity. This is the same span-identity test the builder
   ## uses (ib_bx_var, ib_decl_named_at) and the syscall path uses (sema_vty_syscall).
-  ## A call that names one fn takes that fn's parameters (`sema_call_fn_scan`), not those of the first
+  ## A call that names one fn takes that fn's parameters (`sema_call_fn_decl`), not those of the first
   ## same-named fn of another module (#2266).
-  sc := sema_call_fn_scan(decls, src, cs, cl)
-  nc := sc.hits
+  nc := callee_fn_name_count(decls, src, cs, cl)
   mut hit : usize = 0
   mut found : usize = 0
   mut found_by_span := false
@@ -11576,7 +11575,7 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
     i = sni_next(decls, i)
   }
   if nc == 1 and not found_by_span {
-    one : Option(usize) = sc.last
+    one : Option(usize) = sema_call_fn_decl(decls, src, cs, cl)
     match one {
       Some(oi) => { hit = 1; found = oi }
       None => {}

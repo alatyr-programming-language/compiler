@@ -19081,8 +19081,7 @@ conv_callee_name := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> str {
   name := str_at((cx.src + cs), cl)
   conv := block_conversion(name)
   if conv == name { return name }
-  bound := match local_entry(cx.slots, cx.src, cs, cl) { Some(i) => { true }; None => { false } }
-  if bound { return name }
+  match local_entry(cx.slots, cx.src, cs, cl) { Some(i) => { return name }; None => {} }
   ri := resolve_callee_idx(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l)
   if ri >= 0 {
     d := deref(lower_ctx::decl_get(cx.decls, usize(ri)))
