@@ -7109,7 +7109,104 @@ f := fn(c : bool) -> u64 {
 }
 main := fn() -> u64 { f(true) }
 AL
-  for n in widths split module shadow scoped; do
+  ## One type under two names is one type for the selection, as at the call site: the walk once compared the
+  ## texts, dropped the member the call names, and programs that ran on main failed at link. A brand of the
+  ## same base stays another type.
+  ## the member's parameter is an alias
+  mkdir -p "$d/callee_alias/src"; sed 's/"module"/"callee_alias"/' "$d/module/package.al" > "$d/callee_alias/package.al"
+  cat > "$d/callee_alias/src/m.al" <<'AL'
+pub F := u64
+pub pick := fn(x : F) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/callee_alias/src/main.al" <<'AL'
+main := fn() -> u64 { a : u64 = 40 ; m::pick(a) + m::pick(u8(1)) }
+AL
+  ## the argument's type is an alias
+  mkdir -p "$d/caller_alias/src"; sed 's/"module"/"caller_alias"/' "$d/module/package.al" > "$d/caller_alias/package.al"
+  cat > "$d/caller_alias/src/m.al" <<'AL'
+pub pick := fn(x : u64) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/caller_alias/src/main.al" <<'AL'
+F := u64
+f := fn(a : F) -> u64 { m::pick(a) }
+main := fn() -> u64 { f(41) }
+AL
+  ## the alias is on a later parameter
+  mkdir -p "$d/later_param/src"; sed 's/"module"/"later_param"/' "$d/module/package.al" > "$d/later_param/package.al"
+  cat > "$d/later_param/src/m.al" <<'AL'
+pub F := u64
+pub pick := fn(k : u64, x : F) -> u64 { x + k }
+pub pick := fn(k : u64, x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/later_param/src/main.al" <<'AL'
+main := fn() -> u64 { a : u64 = 40 ; m::pick(u64(2), a) }
+AL
+  ## both sides alias a struct
+  mkdir -p "$d/struct_alias/src"; sed 's/"module"/"struct_alias"/' "$d/module/package.al" > "$d/struct_alias/package.al"
+  cat > "$d/struct_alias/src/m.al" <<'AL'
+pub S := struct { v : u64 }
+pub Q := struct { w : u64 }
+pub SA := S
+pub pick := fn(s : SA) -> u64 { s.v + 1 }
+pub pick := fn(q : Q) -> u64 { q.w }
+AL
+  cat > "$d/struct_alias/src/main.al" <<'AL'
+T := m::S
+f := fn(s : T) -> u64 { m::pick(s) }
+g := fn(q : m::Q) -> u64 { m::pick(q) }
+main := fn() -> u64 { f(m::S(v = 30)) + g(m::Q(w = 11)) }
+AL
+  ## an alias of an enum
+  mkdir -p "$d/enum_alias/src"; sed 's/"module"/"enum_alias"/' "$d/module/package.al" > "$d/enum_alias/package.al"
+  cat > "$d/enum_alias/src/m.al" <<'AL'
+pub E := enum { A(u64), B }
+pub G := enum { C, D }
+pub EA := E
+pub pick := fn(e : EA) -> u64 { match e { E::A(v) => v ; E::B => 0 } }
+pub pick := fn(g : G) -> u64 { 2 }
+AL
+  cat > "$d/enum_alias/src/main.al" <<'AL'
+main := fn() -> u64 { e : m::EA = m::E.A(40) ; g := m::G.C ; m::pick(e) + m::pick(g) }
+AL
+  ## a brand of the other member's type is a type of its own
+  mkdir -p "$d/brand_param/src"; sed 's/"module"/"brand_param"/' "$d/module/package.al" > "$d/brand_param/package.al"
+  cat > "$d/brand_param/src/m.al" <<'AL'
+pub Id := brand(u64)
+pub pick := fn(x : u64) -> u64 { 1 }
+pub pick := fn(x : Id) -> u64 { 41 }
+AL
+  cat > "$d/brand_param/src/main.al" <<'AL'
+f := fn(i : m::Id) -> u64 { m::pick(i) }
+g := fn(n : u64) -> u64 { m::pick(n) }
+main := fn() -> u64 { f(m::Id(5)) + g(3) }
+AL
+  ## the argument's type is a type parameter that shares a struct's name
+  mkdir -p "$d/type_param/src"; sed 's/"module"/"type_param"/' "$d/module/package.al" > "$d/type_param/package.al"
+  cat > "$d/type_param/src/m.al" <<'AL'
+pub pick := fn(x : u64) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/type_param/src/main.al" <<'AL'
+T := struct { q : u64 }
+f := fn(T : type, a : T) -> u64 { m::pick(a) }
+main := fn() -> u64 { f(u64, 40) + f(u8, 1) }
+AL
+  ## two modules declare a struct of one name
+  mkdir -p "$d/mixed_module/src"; sed 's/"module"/"mixed_module"/' "$d/module/package.al" > "$d/mixed_module/package.al"
+  cat > "$d/mixed_module/src/m.al" <<'AL'
+pub S := struct { v : u64 }
+pub pick := fn(s : S) -> u64 { s.v }
+pub pick := fn(n : u64) -> u64 { n }
+AL
+  cat > "$d/mixed_module/src/main.al" <<'AL'
+S := struct { z : u64 }
+SA := m::S
+main := fn() -> u64 { s : SA = m::S(v = 30) ; z := S(z = 5) ; m::pick(s) + m::pick(u64(7)) + z.z }
+AL
+  for n in widths split module shadow scoped callee_alias caller_alias later_param struct_alias enum_alias \
+      brand_param type_param mixed_module; do
     src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
     if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
       echo "FAIL qualified overload: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
@@ -7121,7 +7218,7 @@ AL
     if _e2e_runtime_failure "qualified overload $n (alatyr run)" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL qualified overload: alatyr run $n got $got want 42"; bad=1; }
   done
-  if [ "$bad" = 0 ]; then echo "ok   qualified overload: 5 programs answer 42 on x86_64, built and run"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   qualified overload: 13 programs answer 42 on x86_64, built and run"; else fail=1; fi
 }
 
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The

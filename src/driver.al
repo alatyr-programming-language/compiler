@@ -1860,7 +1860,7 @@ expr_call_info := fn(e : ptr(Expr)) -> CallInfo {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CallInfo(is_call = false, cs = 0, cl = 0, nargs = 0, ah = Option.None) }
   }
 }
-d_var_span := fn(e : ptr(Expr)) -> CSpan {
+pub d_var_span := fn(e : ptr(Expr)) -> CSpan {
   match deref(e) {
     Expr::Var(s, n) => { CSpan(s = s, n = n) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
@@ -6660,7 +6660,7 @@ d_ovl_arg_type := fn(e : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) -> C
 ## How many times does the function being walked bind the name `[vs, vs+vl)`: as a parameter, a local, a
 ## loop variable or a match binding, at any depth? A name bound once has one type everywhere it is read; one
 ## bound more often has the type its scope gives it, which this walk does not track.
-d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
+pub d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
   mut n : usize = d_bind_count_params(D_QUAL_PH, vs, vl, src)
   n += d_bind_count_stmts(D_QUAL_BODY, vs, vl, src)
   n
@@ -6804,41 +6804,15 @@ d_ovl_same_set := fn(d : Decl, cd : Decl, src : ptr(u8)) -> bool {
   d_mod_seg_eq(src, d.mod_start, d.mod_len, cd.mod_start, cd.mod_len)
 }
 
-## Could overload member `d` take the arguments `ah`: as many as it has parameters, none with a known type
-## that differs from its parameter's? `conv` also reads the type a conversion `u8(…)` names, and leaves a name
-## the function binds more than once untyped, since the call site types it by its scope. The twins ask
-## without it: their labels cannot tell two members of a set apart (#475), so a sharper pick would turn a
-## program that uses several into a label clash.
-pub d_ovl_accepts := fn(d : Decl, ah : Option(ptr(mut Arg)), conv : bool, src : ptr(u8)) -> bool {
-  na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
-  mut pp := d.params_head
-  mut gg : Option(ptr(mut Arg)) = ah
-  loop {
-    match pp {
-      Some(ppq) => {
-        pm := deref(param_p(ppq))
-        match gg {
-          Some(ggq) => {
-            ga := deref(arg_p(ggq))
-            mut at := d_ovl_arg_type(ga.e, na, src)
-            if conv {
-              av := d_var_span(ga.e)
-              if av.n != 0 and d_ovl_bind_count(av.s, av.n, src) > 1 { at = CSpan(s = 0, n = 0) }
-              if at.n == 0 { at = d_conv_type(ga.e, src) }
-            }
-            if at.n != 0 and pm.tl != 0 {
-              if d_ovl_norm_type(src, at.s, at.n) != d_ovl_norm_type(src, pm.ts, pm.tl) { return false }
-            }
-            gg = ga.next
-          }
-          None => { return false }
-        }
-        pp = pm.next
-      }
-      None => { break }
-    }
-  }
-  match gg { Some(_g) => { false }; None => { true } }
+## The type of argument `e` that the reachability walk can rely on: what a conversion `u8(…)` names, or the
+## declared type of a name the function binds once. 0/0 = unknown. (`d_ovl_arg_type` alone answers for the
+## twins, whose labels cannot tell two members of a set apart (#475): a sharper pick there would turn a
+## program that uses several into a label clash.)
+pub d_ovl_walk_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  vs := d_var_span(e)
+  if vs.n == 0 { return d_conv_type(e, src) }
+  if d_ovl_bind_count(vs.s, vs.n, src) != 1 { return CSpan(s = 0, n = 0) }
+  d_ovl_arg_type(e, unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA), src)
 }
 ## The type a conversion to a built-in scalar names (`u8(x)` → `u8`); 0/0 for any other expression.
 d_conv_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
@@ -6868,6 +6842,7 @@ d_ovl_pick := fn(decls : rt::Vec, src : ptr(u8), di : usize) -> usize {
   if di == 0 { return 0 }
   cd := deref(decl_at(Decl, rt::vec_get(decls, di - 1)))
   if cd.kind != 1 or cd.name_len == 0 { return di }
+  na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
   cnt := rt::vec_len(decls)
   mut nset := 0
   mut i : usize = 0
@@ -6877,13 +6852,43 @@ d_ovl_pick := fn(decls : rt::Vec, src : ptr(u8), di : usize) -> usize {
     i = i + 1
   }
   if nset < 2 { return di }
+  mut nargs := 0
+  mut g : Option(ptr(mut Arg)) = D_QUAL_ARGS
+  loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; nargs = nargs + 1 ; g = ga.next }; None => { break } } }
   mut hit : usize = 0
   mut nhit := 0
   i = 0
   while i < cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d_ovl_same_set(d, cd, src) {
-      ok := d_ovl_accepts(d, D_QUAL_ARGS, false, src)
+      mut np := 0
+      mut p := d.params_head
+      loop { match p { Some(pq) => { pm := deref(param_p(pq)) ; np = np + 1 ; p = pm.next }; None => { break } } }
+      mut ok := np == nargs
+      if ok {
+        mut pp := d.params_head
+        mut gg : Option(ptr(mut Arg)) = D_QUAL_ARGS
+        loop {
+          match pp {
+            Some(ppq) => {
+              match gg {
+                None => { break }
+                Some(ggq) => {
+                  pm2 := deref(param_p(ppq))
+                  ga2 := deref(arg_p(ggq))
+                  at := d_ovl_arg_type(ga2.e, na, src)
+                  if at.n != 0 and pm2.tl != 0 {
+                    if d_ovl_norm_type(src, at.s, at.n) != d_ovl_norm_type(src, pm2.ts, pm2.tl) { ok = false }
+                  }
+                  pp = pm2.next
+                  gg = ga2.next
+                }
+              }
+            }
+            None => { break }
+          }
+        }
+      }
       if ok { nhit = nhit + 1 ; hit = i + 1 }
     }
     i = i + 1

@@ -20184,6 +20184,26 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
   emit_sig_suffix(sb, src, d, a)
 }
 
+## Can the argument `e`, whose type is `at` (0/0 when it cannot be told), bind to the parameter `pm`? The one
+## comparison of an argument with an overload member's parameter: the call site asks it to select the member it
+## calls, and the reachability walk to keep the members the call site may select (`walk_overload_accepts`).
+overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param) -> bool {
+  pb := base_type_name(src, pm.ts, pm.tl)
+  if at.n != 0 { return overload_type_eq(src, at, pb) }
+  ## a bare integer/bool literal defaults to an integer type — it can only match an integer scalar
+  ## parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the `h(u64, u64)` overload
+  ## over `h(u64, A)` / `h(u64, B)` (both structs), rather than being an ambiguous wildcard. A NON-literal
+  ## uninferable arg stays a wildcard (match anything).
+  if arg_is_num_literal(e) { return sema::sema_int_overload_param(src, pb.s, pb.n) }
+  ## a bare float literal (`2.0`) mirrors the integer case: only a FLOAT scalar parameter, so `g(2.0)`
+  ## selects `g(f64)` over `g(u64)` rather than matching both (an ambiguous call, a bare undefined label).
+  if arg_is_float_literal(e) { return sema::sema_float_overload_param(src, pb.s, pb.n) }
+  ## a bare STRING literal binds only to a `str` parameter: as a wildcard it left `f("ok")` over
+  ## `f(u64)` / `f(str)` ambiguous, a bare callee label that matches neither definition (Functions §1.4).
+  if str_lit_info(e).is_s { return str_at((src + pb.s), pb.n) == "str" }
+  true
+}
+
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
 ## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
 ## normalized base type; an argument
@@ -20202,33 +20222,7 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
             an := deref(arg_p(gq))
             mut at := expr_type_span(an.e, cx)
             if at.n == 0 { at = ctor_type_span(an.e) }
-            if at.n != 0 {
-              pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not overload_type_eq(cx.src, at, pb) { return false }
-            } else if arg_is_num_literal(an.e) {
-              ## a bare integer/bool literal defaults to an integer type — it can only match an integer
-              ## scalar parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the
-              ## `h(u64, u64)` overload over `h(u64, A)` / `h(u64, B)` (both structs), rather than being an
-              ## ambiguous wildcard. A NON-literal uninferable arg stays a wildcard (match anything).
-              pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not sema::sema_int_overload_param(cx.src, pb.s, pb.n) { return false }
-            } else if arg_is_float_literal(an.e) {
-              ## a bare float literal (`2.0`) mirrors the integer case — it can only match a FLOAT scalar
-              ## parameter, so `g(2.0)` selects `g(f64)` over `g(u64)` rather than matching both (which left
-              ## the call ambiguous → no suffix → an undefined bare callee label at link).
-              pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not sema::sema_float_overload_param(cx.src, pb.s, pb.n) { return false }
-            } else if str_lit_info(an.e).is_s {
-              ## a bare STRING literal (`"ok"`) mirrors the integer/float cases: it carries no type span
-              ## (`expr_type_span` is 0/0 for a `StrLit`), so without this it matched EVERY parameter as a
-              ## wildcard — leaving `f("ok")` over the overload set `f(u64)` / `f(str)` AMBIGUOUS (two
-              ## candidates), which emits NO signature suffix and so a BARE callee label `<mod>__f` that
-              ## matches neither definition (`…__f__u64` / `…__f__str`) → an `undefined reference` at link
-              ## (Functions §1.4-A-5 per-signature overload mangling). A string literal can bind ONLY to a
-              ## `str` parameter, so restricting it here resolves the set to the `str` overload.
-              pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if str_at((cx.src + pb.s), pb.n) != "str" { return false }
-            }
+            if not overload_arg_fits(cx.src, an.e, at, pm) { return false }
             p = pm.next
             g = an.next
           }
@@ -33099,15 +33093,75 @@ mark_qualified_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), cs : 
 }
 ## Mark the members of declaration `i`'s overload set (Functions §1.4) that a call with the arguments `ah`
 ## can select. The call site names the selected member's symbol, so a member left out is called and never
-## defined (#455, #568, #1745), and one kept for nothing is emitted for nothing: the arguments whose types
-## the walk can read rule members out (`driver::d_ovl_accepts`), and the whole set stays when they rule out
-## every one. A declaration that is no set is marked by itself.
+## defined (#455, #568, #1745), and one kept for nothing is emitted for nothing: `walk_overload_accepts`
+## rules members out, and the whole set stays when it rules out every one. A declaration that is no set is
+## marked by itself.
 mark_overload_set := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), i : usize, ah : Option(ptr(mut Arg))) {
   d := deref(lower_ctx::decl_get(decls, i))
   if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2 { rb_set(rb, i, 1); return }
   if _op_walk_active or not mark_overload_members(rb, decls, src, d, ah, false) {
     zma := mark_overload_members(rb, decls, src, d, ah, true)
   }
+}
+## Could the call site select member `d` for the arguments `ah`? It asks the same comparison
+## (`overload_arg_fits`), but knows more types than the walk, which has no `LCtx`. So a member goes only when
+## the count differs, a literal cannot bind, or both types are known to be two; anything the walk cannot tell
+## keeps the member.
+walk_overload_accepts := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  mut p := d.params_head
+  mut g : Option(ptr(mut Arg)) = ah
+  mut ok := true
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        match g {
+          Some(gq) => {
+            an := deref(arg_p(gq))
+            at := walk_arg_type(an.e, decls, src)
+            if not overload_arg_fits(src, an.e, at, pm) {
+              if at.n == 0 or (walk_type_known(src, at) and walk_type_known(src, CSpan(s = pm.ts, n = pm.tl))) { ok = false }
+            }
+            g = an.next
+          }
+          None => { ok = false; break }
+        }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  match g { Some(_g) => { ok = false }; None => {} }
+  ok
+}
+## The type of argument `e` where the walk can read it: a conversion to a built-in scalar, or a name the
+## function binds once (`driver::d_ovl_walk_type`) and no module-level value shares, since a read outside that
+## binding's scope is the module-level one. 0/0 otherwise.
+walk_arg_type := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
+  vs := driver::d_var_span(e)
+  if vs.n != 0 {
+    cnt := rt::vec_len(deref(decls))
+    th := name_hash(src, vs.s, vs.n)
+    mut k := dni_lo(cnt, th)
+    ke := dni_hi(cnt, th)
+    while k < ke {
+      o := deref(lower_ctx::decl_get(decls, dni_at(cnt, k)))
+      if o.kind == 0 and lower_ctx::streq(src, o.name_start, o.name_len, vs.s, vs.n) { return CSpan(s = 0, n = 0) }
+      k += 1
+    }
+  }
+  t := driver::d_ovl_walk_type(e, src)
+  CSpan(s = t.s, n = t.n)
+}
+## Does the type at `t` name, through its aliases, a built-in type or a declaration? A type parameter of the
+## function being walked, an array, a tuple and an unresolved name do not.
+walk_type_known := fn(src : ptr(u8), t : CSpan) -> bool {
+  if driver::d_ovl_bind_count(t.s, t.n, src) != 0 { return false }
+  u := mono_targ_unalias(src, t.s, t.n)
+  b := base_type_name(src, u.s, u.n)
+  nm := str_at((src + b.s), b.n)
+  if nm == "ptr" or nm == "str" or nm == "bool" or nm == "char" or nm == "f32" or nm == "f64" { return true }
+  lower_layout::scalar_name_is_int_conv(nm) or mono_targ_decl(src, b.s, b.n) >= 0
 }
 ## Mark the members of `d`'s set that can take `ah`, or `all` of them; was there one?
 mark_overload_members := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, ah : Option(ptr(mut Arg)), all : bool) -> bool {
@@ -33122,7 +33176,7 @@ mark_overload_members := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), d :
       o := deref(lower_ctx::decl_get(decls, j))
       ## kind-literal-ok: a function's decl kinds, as in mark_name
       if (o.kind == 1 or o.kind == 4) and lower_ctx::streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and lower_ctx::streq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len) {
-        if all or driver::d_ovl_accepts(o, ah, true, src) { rb_set(rb, j, 1); any = true }
+        if all or walk_overload_accepts(o, ah, decls, src) { rb_set(rb, j, 1); any = true }
       }
     }
     k += 1
