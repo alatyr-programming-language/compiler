@@ -10997,6 +10997,9 @@ run_x86 ir_f64_mem 42
 check_ir_took ir_f64_mem mk dot area sum sum3 split through half main
 run_x86 ir_f64_mem_cross 42
 check_ir_took ir_f64_mem_cross i_mk i_dot i_tri i_sum i_half i_bump i_calls
+## #2207: module values of a floating-point type, brands over one included.
+run_x86 ir_float_global 42
+check_ir_took ir_float_global bump scale main
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
 run ir_try 42
 run_a64 ir_try 42

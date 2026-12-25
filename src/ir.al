@@ -28,6 +28,8 @@
 (build_one, BuildOut, BuildWhy, NyWhy, nywhy_is_gap, nywhy_name, ast_op_cc) := build
 ## The bits of a floating-point literal (`src/ir/fdec.al`), for the builder and `.rodata`, and its self-test cases.
 (fd_bits, fd_int_bits, fd_self_test) := fdec
+## A module value of a float type (`src/ir/fglobal.al`): its format, its constant's bits, its data cell.
+(FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p

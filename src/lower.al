@@ -6565,12 +6565,29 @@ float_lit_span := fn(e : ptr(Expr)) -> CSpan {
   }
   res
 }
-## True if `[s, n)` names a mutable FLOAT-valued global (`mut F := 3.14`) — its `Var` reads/arithmetic
-## take the float (xmm) path, and its `.data` cell is a `.double`.
+## The data cell of module value `d` when it is a float constant (`ir::fglobal::fglobal_of`, #1992, #2207): the bits
+## the shared IR computes from the source text, as one `.quad`. False, nothing written, for any other value.
+emit_float_global_cell := fn(d : Decl, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  g : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(decls, src, d)
+  if not ir::fglobal::fglobal_is(g) { return false }
+  mut ca := a
+  bo : Option(i64) = ir::fglobal::fglobal_cell(ca, decls, src, d.value, g)
+  match bo {
+    Some(x) => { push_str(sb, "  .quad "); push_int(sb, x); push_str(sb, "\n"); true }
+    None => { false }
+  }
+}
+## True if `[s, n)` names a mutable FLOAT-valued global (`mut F := 3.14`, `mut G : f64 = 3`) — its `Var`
+## reads/arithmetic take the float (xmm) path, and its `.data` cell holds an `f64`.
 is_mut_float_global := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   mgv := mut_global_value(decls, src, s, n)
   if unchecked bitcast(usize, mgv) == 0 { return false }
-  float_lit_span(mgv).n != 0
+  if float_lit_span(mgv).n != 0 { return true }
+  di := global_array_decl_idx(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(lower_ctx::decl_get(decls, usize(di)))
+  g : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(decls, src, d)
+  ir::fglobal::fglobal_is(g)
 }
 ## Is `e` an unconstrained INTEGER LITERAL (`Expr::Num`)? A `{}`-template `print` hole filled by a
 ## bare int literal renders via the non-generic `print_one_int` (its default type is `i64`, §7.1),
@@ -35254,9 +35271,10 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           ## `LABEL`/`LABEL+8`. Was MISSING → a str global fell to the scalar `else` and emitted one
           ## `.quad 0` (null ptr, no len word) → `.len` read 0 and `bytes(S)[i]` null-derefed (segfault).
           emit_global_data_cells(d.value, sb, decls, src, a)
+        } else if emit_float_global_cell(d, sb, decls, src, a) {
+          ## a FLOAT global — one word, the constant's `f64` bits.
         } else if float_lit_span(d.value).n != 0 {
-          ## a FLOAT global — an 8-byte `.double` holding the IEEE-754 bits (the assembler computes them
-          ## from the verbatim source text, as for a `.Lflt` float-literal cell). Read/written as bits.
+          ## a float literal its format does not hold: the assembler reads the source text.
           fls := float_lit_span(d.value)
           push_str(sb, "  .double ")
           push_str(sb, str_at((src + fls.s), fls.n))
