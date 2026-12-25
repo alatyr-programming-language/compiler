@@ -166,18 +166,20 @@ pub block_decl_type := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize
 ## If `e` is a `{}`-template variadic `print` call, collect a `print_one(<argtype>)` per hole (the arg's
 ## type resolved from its declaration in the block `head`). Asked of an `ExprStmt` and of a no-result
 ## fn's trailing expression (#2065): the two places a `print` statement stands.
-pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
   if is_variadic_print_call(e, decls, src, 0, 0, a) {
     ecp := call_parts(e)
-    collect_variadic_print(ecp.ah, head, insts, decls, src, a)
+    collect_variadic_print(ecp.ah, head, insts, decls, src, a, penv)
   }
 }
 ## Collect the `print_one(<argtype>)` instances a `{}`-template variadic `print` call expands to.
 ## Resolve the same hole shapes as `emit_variadic_print`: plain Vars use their declaring Assign,
 ## indexed fixed-array reads use the declared element type, and calls use their declared return type.
+## A name also registers the type of the binding it sees (`variadic_hole_place_span`), which the emitter
+## prefers over the block's.
 ## Keeping this and the emit-side fallback on one helper prevents an emitted `print_one__T` label from
 ## outrunning the mono pre-pass (the original failure for `xs[i]` and `f(xs[i])`).
-collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
   poi := decl_by_lit_name(decls, src, "print_one")
   if poi < 0 { return }
   fmt := arg_expr_at(args_head, 0, a)
@@ -205,6 +207,8 @@ collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Opti
           }
         }
         if ty.n != 0 { add_inst(insts, src, usize(poi), ty.s, ty.n, 0, 0, 0, 0) }
+        seen := variadic_hole_place_span(argx, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, decls, src, a, 0)
+        if seen.n != 0 { add_inst(insts, src, usize(poi), seen.s, seen.n, 0, 0, 0, 0) }
         ai += 1
         i += 2
         step = true
@@ -662,18 +666,18 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
       collect_insts_expr(hi, insts, decls, src, a, penv)
     }
     Expr::StrLit(ss, sl, lbl, _ps, _pn) => {}
-    ## The six `Expr` variants this collector visits NOTHING for, spelled out instead of left off the
+    ## A value loop's body is reached from here alone: no statement list holds it (#2193).
+    Expr::Loop(body) => { collect_insts_stmts(body, insts, decls, src, a, penv) }
+    ## The five `Expr` variants this collector visits NOTHING for, spelled out instead of left off the
     ## match (#544 stage 1 / #557): `BoolLit`, `FloatLit`, `CompField` and `FnRef` are leaves with no
-    ## sub-expression to walk, and `Loop` carries statements that `collect_insts_stmts` reaches on its
-    ## own. `Lambda` is the one that is NOT self-evidently empty — the driver's FN-6 lifting rewrites
+    ## sub-expression to walk. `Lambda` is the one that is NOT self-evidently empty — the driver's FN-6 lifting rewrites
     ## every `Expr::Lambda` to an `Expr::FnRef` plus a synthetic top-level Decl before this pass runs,
     ## so no `Lambda` node survives to be walked here; if that ever stops holding, a generic instance
     ## used only inside a lambda body would go unregistered. This walk is a COLLECTOR, not an emitter:
     ## a missed variant registers no instance rather than writing a wrong value, and unlike
-    ## `lower::rodata`'s sibling group arm (#668) none of these six is known to lose anything. Until
+    ## `lower::rodata`'s sibling group arm (#668) none of these five is known to lose anything. Until
     ## #655 this whole module was skipped by `check`, so the non-exhaustiveness was invisible.
-    Expr::BoolLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef
-      | Expr::Loop => {}
+    Expr::BoolLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
 }
 
@@ -706,21 +710,27 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
             ## unchecked/while) can resolve its type argument from those locals via `block_decl_type` (which is a
             ## FLAT scan of COLLECT_BODY). The fn-level COLLECT_BODY doesn't see them (they're nested). Restore
             ## after so siblings of the AllocWith keep the fn scope. src has no `alloc::with` → dormant → neutral.
+            ## The allocator expression is evaluated outside the body, so it is collected first.
+            collect_insts_expr(ae, insts, decls, src, a, penv)
             saved_cb := COLLECT_BODY
             COLLECT_BODY = b
             collect_insts_stmts(b, insts, decls, src, a, penv)
             COLLECT_BODY = saved_cb
             s = nx
           }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { collect_insts_expr(bv, insts, decls, src, a, penv) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => {
-            collect_variadic_print_call(e, head, insts, decls, src, a)
+            collect_variadic_print_call(e, head, insts, decls, src, a, penv)
             collect_insts_expr(e, insts, decls, src, a, penv)
             s = nx
           }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { collect_insts_expr(fv, insts, decls, src, a, penv); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { collect_insts_expr(fpv, insts, decls, src, a, penv); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => {
+            collect_insts_expr(pl, insts, decls, src, a, penv)
+            collect_insts_expr(fpv, insts, decls, src, a, penv)
+            s = nx
+          }
           Stmt::Return(rv, nx) => { collect_insts_expr(rv, insts, decls, src, a, penv); s = nx }
           Stmt::If(c, th, el, nx) => {
             collect_insts_expr(c, insts, decls, src, a, penv)

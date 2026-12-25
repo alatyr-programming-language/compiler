@@ -9,12 +9,12 @@ G := unchecked bitcast( ## target )
 )
 
 main := fn() -> u64 {
-  x : u64 = @label(outer) loop {
+  x := @label(outer) loop {
     loop {
       break outer (G + 0)
     }
     break 0
   }
-  x
+  unchecked bitcast(u64, x)
 }
 ## expect(wasm): trap

@@ -3744,7 +3744,13 @@ mut STY_RCAP : usize = 0
 
 ## Turn recording on. Idempotent.
 pub sty_enable := fn() { STY_ON = true }
-pub sty_on := fn() -> bool { STY_ON or sign_open() }
+pub sty_on := fn() -> bool { not STY_PAUSED and (STY_ON or sign_open()) }
+## #2193 — a walk that types an expression only for a verdict, outside the scope the expression stands in
+## (sema's `break`-value consistency pass), writes no record: the record is the scoped walk's to make.
+## `sty_pause` answers the state to hand back to `sty_resume`, so pauses nest.
+mut STY_PAUSED : bool = false
+pub sty_pause := fn() -> bool { was := STY_PAUSED; STY_PAUSED = true; was }
+pub sty_resume := fn(was : bool) { STY_PAUSED = was }
 pub sty_len := fn() -> usize { STY_N }
 
 ## A fresh zeroed anonymous mapping of `bytes` bytes (`mmap` answers zero-filled pages).
@@ -3876,6 +3882,7 @@ pub sty_bind_get := fn(ns : usize) -> VTy { sty_get_key(StySpace.SsBind, ns, 0, 
 pub sty_bind_put_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId), t : VTy) { sty_put_key(StySpace.SsBind, ns, sty_inst_word(inst), sty_iter_word(iter), t) }
 pub sty_bind_get_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId)) -> VTy { sty_get_key(StySpace.SsBind, ns, sty_inst_word(inst), sty_iter_word(iter)) }
 sty_put_key := fn(sp : StySpace, k : usize, iw : usize, tw : usize, t : VTy) {
+  if STY_PAUSED { return }
   if STY_N * 2 >= STY_CAP { sty_grow() }
   ## An existing record is overwritten in place, so a context that refines a literal reaches every
   ## reader of the node.
@@ -3972,6 +3979,8 @@ pub spell_bytes_view := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; matc
 pub spell_array := fn(sp : TySpell) -> bool { sp.layers % 4 == 2 }
 pub spell_ptr_layer := fn(sp : TySpell) -> bool { sp.layers % 4 == 1 }
 pub spell_view_layer := fn(sp : TySpell) -> bool { sp.layers % 4 == 3 }
+## Is `sp` a type written in the source, with no wrapper around it?
+pub spell_is_text := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfU8 => { false } } }
 ## Is `sp` the native signed integer of an unannotated literal (no wrapper)?
 pub spell_i64 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfI64 => { sp.layers == 0 }; SfText | SfBytesView | SfU8 => { false } } }
 pub spell_u8 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfU8 => { sp.layers == 0 }; SfText | SfBytesView | SfI64 => { false } } }
@@ -4002,6 +4011,7 @@ pub sty_bind_spell_get := fn(ns : usize) -> TySpell { sty_spell_get_key(StySpace
 pub sty_bind_spell_put_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId), t : TySpell) { sty_spell_put_key(StySpace.SsBindSpell, ns, sty_inst_word(inst), sty_iter_word(iter), t) }
 pub sty_bind_spell_get_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId)) -> TySpell { sty_spell_get_key(StySpace.SsBindSpell, ns, sty_inst_word(inst), sty_iter_word(iter)) }
 sty_spell_put_key := fn(sp : StySpace, k : usize, iw : usize, tw : usize, t : TySpell) {
+  if STY_PAUSED { return }
   if STY_N * 2 >= STY_CAP { sty_grow() }
   ex := sty_find(sp, k, iw, tw)
   match ex {
@@ -4873,6 +4883,11 @@ pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
 pub vty_is_ptr := fn(t : VTy) -> bool {
   c : VCls = t.cls
   match c { VcPtr => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcFloat | VcAgg => { false } }
+}
+## Did nothing record the node (as against a walk that typed it and answered `VcUnknown`)?
+pub vty_is_absent := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcAbsent => { true }; VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcFloat | VcAgg => { false } }
 }
 pub vty_is_lit := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_lit(c) }
 ## Do two integer records have one signedness?
