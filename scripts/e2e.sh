@@ -6314,6 +6314,74 @@ EOF
   fi
 }
 
+## #2396: `size` and `align` of a type BUILT from the enclosing function's parameter (`size(Box(T))`) ask about
+## the instance's type. The fold substituted a bare `T` only, so `width(Two)` answered 16 for 24 on both
+## x86_64 emitters: `T` inside `Box(T)` counted as one word.
+issue2396_size_of_composed_type_test() {
+  local d="$T/issue2396_size_of_composed_type_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2396_size_of_composed_type: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+Couple := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+
+width := fn(T : type) -> usize { return size(Box(T)) }
+both := fn(T : type, U : type) -> usize { return size(Couple(T, Box(U))) }
+choice := fn(T : type) -> usize { return size(Option(T)) }
+bare := fn(T : type) -> usize { return size(T) + align(T) }
+
+main := fn() -> u64 {
+  if width(Two) != 24 { return 1 }
+  if width(u64) != 16 { return 2 }
+  if both(u64, Two) != 32 { return 3 }
+  if both(Two, Two) != 40 { return 4 }
+  if choice(Two) != 24 { return 5 }
+  ## controls: a bare parameter was substituted before too
+  if bare(Two) != 24 { return 6 }
+  if width(Box(Two)) != 32 { return 7 }
+  return 42
+}
+EOF
+  held_run_x86 issue2396_size_of_composed_type 42 "$d/p.al"
+}
+## #2396 — `size(T)` where the instance's own argument is not known (a nested tuple, an array) stays a
+## refusal, bare and inside a composed type: `T` left as text would be laid out as one machine word.
+issue2396_unknown_argument_test() {
+  local f="$T/issue2396_unknown.al" q out rc
+  for q in 'k(((u64, u64), u64, u64))' 'k([(u64, u64); 2])' 'b(((u64, u64), u64, u64))' 'a(((u64, u64), u64, u64))'; do
+    cat > "$f" <<EOF
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+k := fn(T : type) -> u64 { return u64(size(T)) }
+b := fn(T : type) -> u64 { return u64(size(Box(T))) }
+a := fn(T : type) -> u64 { return u64(align(Box(T))) }
+main := fn() -> u64 { return $q }
+EOF
+    out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+    if [ "$rc" != 0 ] && grep -qF "cannot resolve its operand's type" <<< "$out"; then
+      echo "ok   issue2396_unknown_argument: $q refused"
+    else
+      echo "FAIL issue2396_unknown_argument: $q rc $rc, want a refusal"; fail=1
+    fi
+  done
+  ## The operand is asked as the generic writes it: `U` is known here, and its argument is a struct the caller
+  ## names like the parameter `T`, whose own argument is not.
+  cat > "$f" <<'EOF'
+T := struct { a : u64, b : u64, c : u64 }
+Box := fn(X : type) -> type { struct { v : X, n : u64 } }
+second := fn(T : type, U : type) -> u64 { return u64(size(U)) }
+boxed := fn(T : type, U : type) -> u64 { return u64(size(Box(U))) }
+aligned := fn(T : type, U : type) -> u64 { return u64(align(Box(U))) }
+main := fn() -> u64 {
+  if second(((u64, u64), u64, u64), T) != 24 { return 1 }
+  if boxed(((u64, u64), u64, u64), T) != 32 { return 2 }
+  if aligned(((u64, u64), u64, u64), T) != 8 { return 3 }
+  42
+}
+EOF
+  held_run_x86 issue2396_known_argument_named_like_parameter 42 "$f"
+}
+
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
 ## is not also a module by its own stem" (spec `b4e7979`, `spec/120-tooling.md:404`-`:408`; Manifest
@@ -10738,6 +10806,8 @@ run named_args 42
 build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
+issue2396_size_of_composed_type_test
+issue2396_unknown_argument_test
 issue1851_same_name_test
 issue1851_same_brand_test
 issue1851_long_argument_test
