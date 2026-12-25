@@ -1116,7 +1116,7 @@ EOF
   ## or a struct laid out one word per field (IR-37: narrow fields too, `word`, and a narrow field written
   ## through the pointer, `fieldw`), is built. The parent refused it as a bare `expr Deref`. Every other
   ## cause names its own refusal: a byte-layout or `@packed` struct (`tier`, `packed`), an enum the
-  ## builder does not lay out (a `str` component), a scalar narrower than a word. IR-38 (#1786): a pointer
+  ## builder does not lay out (a floating-point component), a scalar narrower than a word. IR-38 (#1786): a pointer
   ## with no spelled type (a payload binding) takes the pointee sema recorded for the `deref` node, so
   ## `recorded` is built. IR-39 (#1786): a struct with an enum field of scalar components (`nested`) is
   ## built; a sub-word scalar inside a nested struct (`nestn`), an enum field whose payload is an
@@ -1125,7 +1125,7 @@ EOF
   local dw="$T/ir_deref_why.al"
   cat > "$dw" <<'EOF'
 P := struct { a : u64, b : [u8; 2] }
-U := enum { A(str), B }
+U := enum { A(f64), B }
 Q := enum { A, B(u64) }
 tier := fn(p : ptr(P)) -> u64 {
   v : P = deref(p)
@@ -1424,6 +1424,21 @@ check_ir_dev_verb() {
      && grep -q 'verify_failed=0$' "$rep"; then
     echo "ok   ir --modules #1772 bare callee: own, aliased and projected names built, an own overload set refused"
   else echo "FAIL ir --modules #1772 bare callee: rc=$rc"; grep -E '^fn (main|b)::' "$rep" | sed 's/^/     /'; fail=1; fi
+  # #2292: a name the calling module does not bind is its nearest ancestor's (Modules §3, MOD-16): declared
+  # there, two levels up, or imported by the ancestor. `other` declares each name too.
+  local b2292="$E2E_TEST/package/issue2292_ancestor_callee_ir/src" anc
+  "$CC" ir --modules "$b2292/main.al" "$b2292/geo.al" "$b2292/geo/child.al" "$b2292/geo/child/leaf.al" "$b2292/geo/tag.al" "$b2292/geo/tag/deep.al" "$b2292/lib.al" "$b2292/other.al" > "$rep" 2>/dev/null; rc=$?
+  ok=1
+  for anc in geo__child::by_near geo__child::by_own geo__child::by_imp geo__child__leaf::by_near geo__child__leaf::by_own geo__child__leaf::by_imp; do
+    grep -qx "fn $anc Built" "$rep" || ok=0
+  done
+  # A nearer brand of the name shadows the ancestor's function: such a call is never built as a call to it.
+  for anc in geo__tag::by_brand geo__tag::by_only geo__tag__deep::by_brand; do
+    grep -qF "fn $anc NotYet(call: bare name neither" "$rep" || ok=0
+  done
+  if [ "$rc" = 0 ] && [ "$ok" = 1 ] && grep -q 'verify_failed=0$' "$rep"; then
+    echo "ok   ir --modules #2292 ancestor callee: names an ancestor declares or imports are built"
+  else echo "FAIL ir --modules #2292 ancestor callee: rc=$rc"; grep '^fn ' "$rep" | sed 's/^/     /'; fail=1; fi
   # #1772, the shapes left out, asked of the builder directly (`ir --modules` does not stop at the
   # checker): a name the calling module `v` neither declares nor imports, which x86's resolver would
   # answer with another module's `helper`, and a parameter named like `u`'s own `helper` (it shadows
@@ -1436,7 +1451,7 @@ check_ir_dev_verb() {
   printf 'stray := fn(x : u64) -> u64 { helper(x) }\n' > "$w1772/v.al"
   "$CC" ir --modules "$w1772/u.al" "$w1772/v.al" "$w1772/p.al" "$w1772/q.al" > "$rep" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -qx 'fn u::user Built' "$rep" \
-     && grep -q '^fn v::stray NotYet(call: bare name the calling module neither declares nor imports' "$rep" \
+     && grep -q '^fn v::stray NotYet(call: bare name neither the calling module nor an ancestor declares or imports' "$rep" \
      && grep -q '^fn u::apply NotYet(call: callee is a value rather than a function declaration' "$rep"; then
     echo "ok   ir --modules #1772 bare callee: an unbound name and a shadowing parameter stay refused by name"
   else echo "FAIL ir --modules #1772 bare callee refusals: rc=$rc"; grep -E '^fn (u|v)::' "$rep" | sed 's/^/     /'; fail=1; fi
@@ -1458,8 +1473,8 @@ check_ir_dev_verb() {
 # (`overflow`, `bounds`, … §3.6), so `xbackend_diff.sh --sites` attributes a trap row on every backend
 # instead of borrowing aarch64's cause for riscv64's bare `ebreak`. Reads existing fixtures only.
 check_trap_names() {
-  local src="$E2E_TEST/agg_from_branch_arg.al" out="$T/trap_names" rc
-  [ -f "$src" ] || { echo "MISS agg_from_branch_arg: no $src"; fail=1; return; }
+  local src="$E2E_TEST/global_nested_struct_write.al" out="$T/trap_names" rc
+  [ -f "$src" ] || { echo "MISS global_nested_struct_write: no $src"; fail=1; return; }
   "$CC" aarch64 "$src" > "$out.a64" 2>/dev/null
   "$CC" riscv64 "$src" > "$out.rv" 2>/dev/null
   "$CC" wat "$E2E_TEST/accept_ann_str_binding.al" > "$out.wat" 2>/dev/null
@@ -1733,6 +1748,42 @@ run_rv64() { # name, want
   got=$?
   if _e2e_runtime_failure "$1(rv64)" "$got"; then return; fi
   if [ "$got" = "$2" ]; then echo "ok   $1(rv64): $got"; else echo "FAIL $1(rv64): got $got want $2"; fail=1; fi
+}
+
+# #2287: a program of `$E2E_TEST` that ends in a panic, on both cross targets: exit code 1, and exactly the
+# message on stderr. `run_a64` and `run_rv64` drop stderr, so a lost or cut message would pass them.
+run_twins_panic() { # name, want-stderr
+  local src="$E2E_TEST/$1.al" want="$2" t emu tri s o elf err got
+  [ -f "$src" ] || { echo "MISS $1: no $src"; fail=1; return; }
+  for t in aarch64 riscv64; do
+    tri="$t-unknown-linux-gnu"; emu="qemu-$t"
+    command -v "$tri-as" >/dev/null 2>&1 && command -v "$emu" >/dev/null 2>&1 || { echo "skip $1($t-panic): $t toolchain absent"; continue; }
+    s="$T/e2e_${t}_panic_$1.s"; o="$T/e2e_${t}_panic_$1.o"; elf="$T/e2e_${t}_panic_$1.elf"; err="$T/e2e_${t}_panic_$1.stderr"
+    "$CC" "$t" "$src" > "$s" 2>/dev/null || { echo "FAIL $1($t-panic): emit"; fail=1; continue; }
+    "$tri-as" "$s" -o "$o" 2>/dev/null || { echo "FAIL $1($t-panic): as"; fail=1; continue; }
+    "$tri-ld" "$o" -o "$elf" 2>/dev/null || { echo "FAIL $1($t-panic): ld"; fail=1; continue; }
+    _e2e_exec "$emu" "$elf" >/dev/null 2>"$err"; got=$?
+    if _e2e_runtime_failure "$1($t-panic)" "$got"; then continue; fi
+    if [ "$got" = 1 ] && [ "$(<"$err")" = "$want" ]; then echo "ok   $1($t-panic): message and exit 1"
+    else echo "FAIL $1($t-panic): exit $got stderr=[$(<"$err")] want 1/[$want]"; fail=1; fi
+  done
+}
+## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
+issue2287_panic_message_test() {
+  run_twins_panic issue2287_panic_targets 'no way on'
+  local d="$T/issue2287_panic_message_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2287_panic_message: scratch"; fail=1; return; }
+  cat > "$d/issue2287_panic_str.al" <<'EOF'
+main := fn() -> u64 {
+  mut m := "first"
+  m = "the second one"
+  panic(m)
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_twins_panic issue2287_panic_str 'the second one'
 }
 
 # §8.3 riscv64 print: run under qemu-riscv64, check BOTH stdout and exit code.
@@ -4156,7 +4207,7 @@ EOF
   ( cd "$pd" && "$CC" check package.al ) >/dev/null 2>&1 || { echo "FAIL single_file_start: check"; fail=1; return; }
   ( cd "$pd" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL single_file_start: build"; fail=1; return; }
   stdout="$T/e2e_single_start.stdout"
-  _e2e_exec_capture "$stdout" "$pd/target/debug/a.out" 2>/dev/null; rc=$?
+  _e2e_exec_capture "$stdout" "$pd/target/debug/app" 2>/dev/null; rc=$?
   out="$(<"$stdout")"
   if _e2e_runtime_failure "single_file_start(artifact)" "$rc"; then return; fi
   if [ "$rc" != 0 ] || [ "$out" != "Hello, world!" ]; then
@@ -5103,8 +5154,8 @@ tool11_output_validation_test() {
     fi
   done
   ( cd "$d/control" && "$CC" build package.al >/dev/null 2>"$T/tool11-control.err" ); rc=$?
-  if [ "$rc" = 0 ] && [ -x "$d/control/target/debug/a.out" ]; then
-    _e2e_exec "$d/control/target/debug/a.out" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ -x "$d/control/target/debug/app" ]; then
+    _e2e_exec "$d/control/target/debug/app" >/dev/null 2>&1; got=$?
     if _e2e_runtime_failure "tool11_output_validation/omitted" "$got"; then return; fi
     if [ "$got" = 42 ]; then echo "ok   tool11_output_validation/omitted: default output accepted"; else echo "FAIL tool11_output_validation/omitted: artifact=$got"; fail=1; fi
   else
@@ -5151,11 +5202,11 @@ tool13_path_validation_test() {
   fi
   p="$d/default_src"
   ( cd "$p" && "$CC" build package.al >/dev/null 2>"$T/tool13-default.err" ); rc=$?
-  if [ "$rc" = 0 ] && [ -x "$p/target/debug/a.out" ]; then
-    _e2e_exec "$p/target/debug/a.out" >/dev/null 2>&1; got=$?
+  if [ "$rc" = 0 ] && [ -x "$p/target/debug/app" ]; then
+    _e2e_exec "$p/target/debug/app" >/dev/null 2>&1; got=$?
     if _e2e_runtime_failure "tool13_path_validation/default" "$got"; then return; fi
     if [ "$got" = 42 ]; then echo "ok   tool13_path_validation/default: omitted source_dir uses src layout"; else echo "FAIL tool13_path_validation/default: artifact=$got"; fail=1; fi
-    if nm "$p/target/debug/a.out" 2>/dev/null | grep -qE ' T tool13_outside_default_probe$'; then
+    if nm "$p/target/debug/app" 2>/dev/null | grep -qE ' T tool13_outside_default_probe$'; then
       echo "FAIL tool13_path_validation/default: root-level outside module was discovered"; fail=1
     else
       echo "ok   tool13_path_validation/default: root-level module excluded from src layout"
@@ -5272,8 +5323,8 @@ multi_target_layout_test() {
 }
 
 ## TOOL-17 / Tooling §4 — a source target is a valid input to `check`: configuration, parsing and
-## semantics are validated without an artifact-producing kind. The same manifest remains a located
-## unsupported-kind reject for `build`; keep the two package fixtures separate so a target left by one
+## semantics are validated without an artifact-producing kind. The same manifest is a located Config
+## diagnostic for `build` (§2.2), which points at `check`; keep the two package fixtures separate so a target left by one
 ## command cannot make the other assertion vacuous.
 tool17_source_check_test() {
   root="$(_fixture_tree package)/tool17_source_check"
@@ -5291,8 +5342,8 @@ tool17_source_check_test() {
   rm -rf "$p/target"
   ( cd "$p" && "$CC" build package.al ) >/dev/null 2>"$T/tool17_source_check.negative.err"
   rc=$?
-  if [ "$rc" = 42 ] && [ ! -e "$p/target" ] \
-    && grep -qF 'config: Target.kind = Kind.source is not implemented yet at line 10 in package.al' "$T/tool17_source_check.negative.err"; then
+  if [ "$rc" = 40 ] && [ ! -e "$p/target" ] \
+    && grep -qF 'config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check` at line 10 in package.al' "$T/tool17_source_check.negative.err"; then
     echo "ok   tool17_source_check: build keeps located Kind.source reject"
   else
     echo "FAIL tool17_source_check: build rc=$rc target=$(test -e "$p/target" && echo yes || echo no) diagnostic=$(cat "$T/tool17_source_check.negative.err" 2>/dev/null)"
@@ -5360,8 +5411,8 @@ tool17_target_kind_test() {
   fi
   ( cd "$p" && "$CC" build package.al ) >/dev/null 2>"$T/tool17_target_kind.source.build.err"
   rc=$?
-  if [ "$rc" = 42 ] && [ ! -e "$p/target" ] \
-    && grep -qF 'config: Target.kind = Kind.source is not implemented yet at line 10 in package.al' "$T/tool17_target_kind.source.build.err"; then
+  if [ "$rc" = 40 ] && [ ! -e "$p/target" ] \
+    && grep -qF 'config: Target.kind = Kind.source has no artifact to build or run; use `alatyr check` at line 10 in package.al' "$T/tool17_target_kind.source.build.err"; then
     echo "ok   tool17_target_kind: source build keeps located reject"
   else
     echo "FAIL tool17_target_kind: source build rc=$rc diagnostic=$(cat "$T/tool17_target_kind.source.build.err" 2>/dev/null)"; fail=1
@@ -5540,6 +5591,89 @@ tool17_prelude_visibility_test() {
   rm -rf "$root"/*/target
 }
 
+## #1916, #1752 (Declarations §5, MOD-16): a constant behind a relative `::` head is the one of the innermost
+## scope that binds the head. `x` is declared at the root and under `a`, so inside `a` the name `x::N` is
+## `a::x::N` (30), and `y::K` (2) has no rival; `main` reads the root's `x::N` (10). Held here and not in
+## test/: the legacy x86_64 emitter refuses the constants, and scripts/ir_diff.sh compares every program of
+## test/ on both emitters.
+issue1916_const_heads_held_test() {
+  local d="$T/issue1916_const_heads_held_test" got
+  rm -rf "$d"
+  mkdir -p "$d/src/a" || { echo "FAIL issue1916_const_heads: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  printf 'pub N : u64 = 10\n' > "$d/src/x.al"
+  printf 'pub N : u64 = 30\n' > "$d/src/a/x.al"
+  printf 'pub K : u64 = 2\n' > "$d/src/a/y.al"
+  printf 'pub go := fn() -> u64 { x::N + y::K }\n' > "$d/src/a.al"
+  printf 'main := fn() -> u64 { a::go() + x::N }\n' > "$d/src/main.al"
+  ( cd "$d" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL issue1916_const_heads: build"; fail=1; return; }
+  _e2e_exec "$d/target/debug/prog" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure issue1916_const_heads "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   issue1916_const_heads: 42"; else echo "FAIL issue1916_const_heads: got $got want 42"; fail=1; fi
+}
+
+## #2336 / Functions §1.4 (FN-7): a method call reaches the function of its receiver's type, also when the
+## receiver is a local that a generic call returned and another module declares a generic of the same name
+## after the right one (`alloc::deque`, `alloc::vec` and `base::alloc` each declare `free`). Parent e2e1f620:
+## the link failed, "undefined reference to `alloc__vec__free__u64'". `written` is a control, 42 there too:
+## `v.pk(u8, 5)` writes the type argument, so the collected instance is `b::pk`, not the receiver's `z::pk`.
+## Rows and not fixtures: the shared IR does not build their `main` yet (#1994).
+issue2336_receiver_namesake_test() {
+  local d="$T/issue2336_receiver_namesake_test" got
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue2336_receiver_namesake: scratch"; fail=1; return; }
+  cat > "$d/one.al" <<'EOF'
+vec := alloc::vec
+deque := alloc::deque
+main := fn() -> u64 {
+  mut m := std::os::arena(65536).expect("arena")
+  mut ar := m.region()
+  mut v := vec::new(u64, ptr(ar))
+  x := v.push(40)
+  mut d := deque::deque(u64, ptr(ar), 4)
+  y := d.push_back(2)
+  n := vec::at(u64, ptr(v), 0) + deque::dq_len(u64, ptr(d))
+  f := v.free()
+  g := d.free()
+  h := base::alloc::allocate(ar, u8, 8, 8)
+  return n + 1
+}
+EOF
+  if ( cd "$d" && "$CC" one.al > one.s ) 2>/dev/null && as "$d/one.s" -o "$d/one.o" && ld "$d/one.o" -o "$d/one" 2>/dev/null; then
+    _e2e_exec "$d/one" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure issue2336_receiver_namesake "$got"; then return; fi
+  else got=build; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_receiver_namesake: 42"; else echo "FAIL issue2336_receiver_namesake: got $got want 42"; fail=1; fi
+  cat > "$d/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  cat > "$d/src/b.al" <<'EOF'
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub pk := fn(b : Box(u64), T : type, x : T) -> u64 { return b.v + 34 + u64(x) }
+EOF
+  cat > "$d/src/z.al" <<'EOF'
+pub Bag := fn(T : type) -> type { struct { a : T, b : T } }
+pub mk := fn(T : type, x : T) -> Bag(T) { return Bag(T)(a = x, b = x) }
+pub pk := fn(T : type, b : b::Box(T), p : u64, q : u64) -> u64 { return 1 }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+main := fn() -> u64 {
+  v := b::mk(u64, 3)
+  h := z::mk(u64, 1)
+  return v.pk(u8, 5)
+}
+EOF
+  ( cd "$d" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL issue2336_written_type_arg: build"; fail=1; return; }
+  _e2e_exec "$d/target/debug/prog" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure issue2336_written_type_arg "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   issue2336_written_type_arg: 42"; else echo "FAIL issue2336_written_type_arg: got $got want 42"; fail=1; fi
+}
+
 build_profile_flags_test() {
   # (1) fold bool flags + bare integer value
   pd="$T/e2e_pflags"; rm -rf "$pd"; mkdir -p "$pd/src"
@@ -5699,10 +5833,10 @@ EOF
   else
     echo "FAIL native_test_runner(report): missing failing description, rc=$report_rc, output=$report"; fail=1
   fi
-  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure"*) false ;; *) true ;; esac; then
-    echo "ok   native_test_runner(fail-fast): default stops launching after first failure"
+  if [ "$report_rc" = 1 ] && case "$report" in *"test void after soft failure: ok"*) true ;; *) false ;; esac; then
+    echo "ok   native_test_runner(isolation): a failing test does not prevent a later one (#1145)"
   else
-    echo "FAIL native_test_runner(fail-fast): default reported a later test, rc=$report_rc, output=$report"; fail=1
+    echo "FAIL native_test_runner(isolation): the later test is not reported, rc=$report_rc, output=$report"; fail=1
   fi
   report_file="$T/native_test_runner.keep_going.out"
   _e2e_exec_capture_combined "$report_file" "$CC" test -k "$p"; report_rc=$?
@@ -5940,6 +6074,244 @@ limit_scope_multi() {
   [ -f "$a" ] && [ -f "$b" ] || { echo "MISS limit_scope_multi: sources"; fail=1; return; }
   "$CC" check "$a" "$b" >/dev/null 2>&1; got=$?
   if [ "$got" = 0 ]; then echo "ok   limit_scope_multi: per-file (B not restricted by A no_comptime)"; else echo "FAIL limit_scope_multi: check rc=$got want 0"; fail=1; fi
+}
+
+## Programs held here and not in test/: the shared IR does not build all their functions yet, and a corpus
+## fixture would raise the ceiling of functions on the legacy x86_64 emitter (epic #1992). Build the program
+## file <path>, or the package directory <path>, run it, and compare its exit code with <want>.
+held_run_x86() { # name, want, path
+  local got bin="$3/target/debug/prog"
+  if [ -d "$3" ]; then
+    cat > "$3/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+    ( cd "$3" && "$CC" build package.al ) >/dev/null 2>&1 || { echo "FAIL $1: build"; fail=1; return; }
+  else
+    bin="$3.bin"
+    "$CC" "$3" > "$3.s" 2>/dev/null && as "$3.s" -o "$3.o" && ld "$3.o" -o "$bin" 2>/dev/null || { echo "FAIL $1: build"; fail=1; return; }
+  fi
+  _e2e_exec "$bin" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "$1" "$got"; then return; fi
+  if [ "$got" = "$2" ]; then echo "ok   $1: $got"; else echo "FAIL $1: got $got want $2"; fail=1; fi
+}
+
+## Issue #2395 — in a package, `size(T)`, `align(T)`, `T.size()` and `typeinfo(T)` on the enclosing
+## function's own type parameter are type queries (Comptime §3.2, Memory §4.3). The package walk that
+## refuses an undeclared name there took the parameter for one and refused every such generic; the same
+## text as a single file passed. An undeclared name is still refused (`scripts/e2e.sh`, issue 11).
+issue2395_size_type_param_test() {
+  local d="$T/issue2395_size_type_param_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue2395_size_type_param: scratch"; fail=1; return; }
+  cat > "$d/src/main.al" <<'EOF'
+Three := struct { a : u64, b : u64, c : u64 }
+here := fn(T : type) -> usize { return size(T) }
+main := fn() -> u64 {
+  if q::width(Three) != 24 { return 1 }
+  if q::method(u16) != 2 { return 2 }
+  if q::edge(u32) != 4 { return 3 }
+  if q::second(u64, Three) != 16 { return 4 }
+  if q::fields(Three) != 3 { return 5 }
+  if here(u8) != 1 { return 6 }
+  return 42
+}
+EOF
+  cat > "$d/src/q.al" <<'EOF'
+pub width := fn(T : type) -> usize { return size(T) }
+pub method := fn(T : type) -> usize { T.size() }
+pub edge := fn(T : type) -> usize { n := align(T); return n }
+pub second := fn(T : type, U : type) -> usize { size(U) - size(T) }
+pub fields := fn(T : type) -> usize {
+  mut n : usize = 0
+  comptime for f in typeinfo(T).fields { n = n + 1 }
+  return n
+}
+EOF
+  held_run_x86 issue2395_size_type_param 42 "$d"
+}
+
+## #1851: a generic called inside another generic at a type argument BUILT from the outer parameter
+## (`size_of(Box(T))`, `Pair2(T, Box(U))`) is a different instance for each `T`. Before the
+## fix every instance of `boxed` called the one instance `size_of(Box(T))`, laid out as if `T` were a word:
+## `boxed(Two, …)` answered 25 for 33 on both x86_64 emitters.
+issue1851_composed_type_argument_test() {
+  local d="$T/issue1851_composed_type_argument_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1851_composed_type_argument: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+Pair2 := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+Short := Two
+
+size_of := fn(T : type) -> usize { return size(T) }
+
+boxed := fn(T : type, x : T) -> u64 {
+  b := Box(T)(v = x, n = 9)
+  return b.n + u64(size_of(Box(T)))
+}
+## The last word of a `U`, wherever the instance's layout puts it.
+last := fn(U : type, p : ptr(U)) -> u64 {
+  w := unchecked bitcast(ptr(u64), bitcast(usize, p) + size(U) - 8)
+  return deref(w)
+}
+tail := fn(T : type, x : T) -> u64 {
+  b := Box(T)(v = x, n = 42)
+  return last(Box(T), ptr(b))
+}
+## Two parameters, both inside one argument, and the swapped order beside it.
+two := fn(T : type, U : type) -> u64 { return u64(size_of(Pair2(T, Box(U)))) * 100 + u64(size_of(Pair2(Box(U), Box(U)))) }
+## Two generic calls deep: `Box(Box(T))` is built from an argument that is itself built.
+deep := fn(T : type) -> u64 { return outer(Box(T)) }
+outer := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+
+main := fn() -> u64 {
+  if boxed(Two, Two(a = 1, b = 2)) != 33 { return 1 }
+  if boxed(u64, 5) != 25 { return 2 }
+  if tail(Two, Two(a = 1, b = 2)) != 42 { return 3 }
+  if tail(u64, 7) != 42 { return 4 }
+  if two(u64, Two) != 3248 { return 5 }
+  if two(Two, u64) != 3232 { return 6 }
+  if deep(Two) != 32 { return 7 }
+  if deep(u64) != 24 { return 8 }
+  ## an alias is the type it names, in the composed argument as anywhere else
+  if boxed(Short, Short(a = 1, b = 2)) != 33 { return 9 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_composed_type_argument 42 "$d/p.al"
+}
+
+## Issue #1851 — a type argument built from the outer parameter, over two types that share a name. The root
+## and `m` each declare a `Node`, of 16 and 24 bytes, and `g::boxed` asks `size_of(Box(T))` at both. The
+## compiler spells `Box(Node)` itself, away from either module, so the spelling carries the declaring module:
+## without it both would be one instance and one of them would answer the other's size. `m::Alias` is
+## `m`'s `Node` by another name and shares its instance (Comptime §3.4).
+issue1851_same_name_test() {
+  local d="$T/issue1851_same_name_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue1851_same_name: scratch"; fail=1; return; }
+  cat > "$d/src/g.al" <<'EOF'
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+size_of := fn(T : type) -> usize { return size(T) }
+pub boxed := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+pub Node := struct { a : u64, b : u64, c : u64 }
+pub Alias := Node
+pub here := fn() -> u64 { return g::boxed(Node) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+Node := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  if g::boxed(Node) != 24 { return 1 }
+  if m::here() != 32 { return 2 }
+  if g::boxed(m::Node) != 32 { return 3 }
+  if g::boxed(m::Alias) != 32 { return 4 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_same_name 42 "$d"
+}
+## #1851 — a brand, like a struct, is told apart by the module that declares it: two brands of one name, and
+## a brand beside another module's struct of its name.
+issue1851_same_brand_test() {
+  local d="$T/issue1851_same_brand_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL issue1851_same_brand: scratch"; fail=1; return; }
+  cat > "$d/src/g.al" <<'EOF'
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+size_of := fn(T : type) -> usize { return size(T) }
+pub boxed := fn(T : type) -> u64 { return u64(size_of(Box(T))) }
+pub bare := fn(T : type) -> u64 { return u64(size_of(T)) }
+EOF
+  cat > "$d/src/k.al" <<'EOF'
+pub Id := brand(u64)
+pub Key := brand(u32)
+pub go := fn() -> u64 { return g::boxed(Id) }
+pub key := fn() -> u64 { return g::boxed(Key) }
+pub bare := fn() -> bool { return g::bare(Key) == u64(size(Key)) }
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+Two := struct { a : u64, b : u64 }
+pub Id := brand(Two)
+pub Key := struct { a : u64, b : u64, c : u64 }
+pub go := fn() -> u64 { return g::boxed(Id) }
+pub key := fn() -> u64 { return g::boxed(Key) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+main := fn() -> u64 {
+  if k::go() != 16 { return 1 }
+  if m::go() != 24 { return 2 }
+  if k::key() != 16 { return 3 }
+  if m::key() != 32 { return 4 }
+  if not k::bare() { return 5 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_same_brand 42 "$d"
+}
+## #1851 — a type argument the program writes out is taken whole, however long and deep: 40 structs in a
+## nested `Pair(…)` are 1952 bytes and 39 levels. The parent compiles `so(ptr(T))` there and gives a wrong
+## `so(Box(T))`; a substitution that copied 512 bytes of it never ended.
+issue1851_long_argument_test() {
+  local d="$T/issue1851_long_argument" i s t=""
+  for ((i = 0; i < 40; i++)); do
+    printf -v s 'S%02d_a_rather_long_struct_name_for_width_x' "$i"
+    echo "$s := struct { a : u64 }"
+    if [ -z "$t" ]; then t="$s"; else t="Pair($t, $s)"; fi
+  done > "$d.al"
+  cat >> "$d.al" <<EOF
+Pair := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+Box := fn(A : type) -> type { struct { a : A, b : u64 } }
+so := fn(T : type) -> u64 { return u64(size(T)) }
+p := fn(T : type) -> u64 { return so(ptr(T)) }
+b := fn(T : type) -> u64 { return so(Box(T)) }
+main := fn() -> u64 {
+  if p($t) != 8 { return 1 }
+  if b($t) != 328 { return 2 }
+  return 42
+}
+EOF
+  held_run_x86 issue1851_long_argument 42 "$d.al"
+}
+## #1851 — a nested tuple or an array given to a generic is not recovered as a type text, so passing that
+## parameter on to a second generic is refused at the call: its text `T` is no type the callee could be laid out
+## for. The parent ended in an undefined symbol at link.
+issue1851_unknown_argument_test() {
+  local f="$T/issue1851_unknown.al" q out rc
+  for q in 'mid(((u64, u64), u64, u64))' 'mid([(u64, u64); 2])' 'snd(u64, ((u64, u64), u64))'; do
+    cat > "$f" <<EOF
+in0 := fn(T : type) -> u64 { return u64(size(T)) }
+mid := fn(T : type) -> u64 { return in0(T) }
+snd := fn(T : type, U : type) -> u64 { return in0(U) }
+main := fn() -> u64 { return $q }
+EOF
+    out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+    if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -qF 'return in0(' <<< "$out" && grep -qF 'whose own argument is a nested tuple or an array' <<< "$out"; then
+      echo "ok   issue1851_unknown_argument: $q refused where it is passed on"
+    else
+      echo "FAIL issue1851_unknown_argument: $q rc $rc, want a located refusal"; fail=1
+    fi
+  done
+}
+## #1851 — a generic that calls itself at an ever larger type is refused where it writes that type.
+issue1851_growing_argument_test() {
+  local f="$T/issue1851_growing.al" out rc
+  cat > "$f" <<'EOF'
+grow := fn(T : type, n : u64) -> u64 {
+  if n == 0 { return 0 }
+  return grow(ptr(T), n - 1)
+}
+main := fn() -> u64 { return grow(u64, 3) }
+EOF
+  out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -qF 'return grow(ptr(T), n - 1)' <<< "$out" && grep -qF 'has no finite set of instances' <<< "$out"; then
+    echo "ok   issue1851_growing_argument: refused where it is written"
+  else
+    echo "FAIL issue1851_growing_argument: rc $rc, want a located refusal"; fail=1
+  fi
 }
 
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
@@ -6275,6 +6647,14 @@ check_ra_imm64_widen() {
 ## The named functions of a fixture must be ones the shared-IR x86 selector TOOK (`alatyr x86-ir`, a
 ## `# ir: selected` marker before the label). A `run` row alone cannot tell: when the builder declines a
 ## shape, the legacy emitter answers the same value and the row stays green (#1033, #1726).
+## The marker belongs to the NEXT function label, whosever it is. Clearing it only at the fixture's own
+## labels let a selected `std` instance lend its marker to a legacy fixture function emitted after it, and
+## the row stayed green (#2032). So every label but a local `.L` one spends it.
+_ir_selected_names() { # asm-file prefix -> the selected functions whose label starts with PREFIX, without it
+  awk -v p="$2" '/^# ir: selected from the shared IR$/ { s = 1; next }
+    /^[^[:space:]#.][^[:space:]]*:$/ || /^\.[^L][^[:space:]]*:$/ {
+      if (s && index($0, p) == 1) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$1" | tr '\n' ' '
+}
 check_ir_took() { # name, fn...
   local name="$1" src asm sel f
   shift
@@ -6282,11 +6662,160 @@ check_ir_took() { # name, fn...
   [ -f "$src" ] || { echo "MISS $name: no $src"; fail=1; return; }
   asm="$T/e2e_${name}_took.s"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-took): emit"; fail=1; return; }
-  sel="$(awk -v p="${name}__" '/^# ir: selected from the shared IR$/ { s = 1; next } index($0, p) == 1 && /:$/ { if (s) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" "${name}__")"
   for f in "$@"; do
     case " $sel" in *" $f "*) ;; *) echo "FAIL $name(ir-took): $f not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   done
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
+}
+
+## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
+## read by the other. The scratch copy gives each of them a float local, which the shared IR refuses; a
+## named function that is selected from the IR all the same fails the row, for it would cross nothing.
+ir_cross() { # name, want, fn...
+  local name="$1" want="$2" d="$T/ir_cross" f src out sel got
+  shift 2
+  mkdir -p "$d" || { echo "FAIL $name(ir-cross): scratch"; fail=1; return; }
+  src="$d/$name.al"; out="$d/$name.out"
+  awk -v names="$*" '
+    BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy : f64 = 0.5\n "); done++ }
+    { print }
+    END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
+  "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
+  [ -n "$sel" ] || { echo "FAIL $name(ir-cross): nothing selected from the IR"; fail=1; return; }
+  for f in "$@"; do
+    case " $sel" in *" $f "*) echo "FAIL $name(ir-cross): $f is still selected from the IR"; fail=1; return ;; esac
+  done
+  "$CC" -o "$out" "$src" >/dev/null 2>&1 || { echo "FAIL $name(ir-cross $*): compile/link"; fail=1; return; }
+  _e2e_exec "$out" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "$name(ir-cross $*)" "$got"; then return; fi
+  if [ "$got" = "$want" ]; then echo "ok   $name(ir-cross): $* on legacy, the rest from the IR: $got"; else echo "FAIL $name(ir-cross $*): got $got want $want"; fail=1; fi
+}
+
+## #2288: a struct payload an arm binds is a copy (Memory §5.9): an arm that assigns the matched variable does
+## not change it. The legacy emitter bound the variable's own storage, so the two emitters answer apart; the
+## program is therefore generated here and is not a corpus fixture (the IR differential counts those).
+ir_payload_copy_test() {
+  local d="$T/ir_payload_copy"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_payload_copy: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Pt := struct { x : u64, y : u64 }' \
+    'R := enum { RWords(u64), RPt(Pt), RNone }' \
+    'snap := fn() -> u64 {' \
+    '  mut r : R = R.RPt(Pt(x = 4, y = 1))' \
+    '  match r {' \
+    '    RPt(p) => { r = R.RPt(Pt(x = 9, y = 9)) ; return p.x * 10 + p.y }' \
+    '    RWords | RNone => { return 0 }' \
+    '  }' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  if snap() != 41 { return 1 }' \
+    '  42' \
+    '}' > "$d/ir_payload_copy.al"
+  local E2E_TEST="$d"
+  run ir_payload_copy 42
+  check_ir_took ir_payload_copy snap main
+}
+
+## #2289: a struct `if` with a parameter as a branch declares a copy of it (Memory §5.9). The legacy emitter's
+## program ended with a segmentation fault, so this one is generated here and is not a corpus fixture (the IR
+## differential counts those).
+ir_if_param_branch_test() {
+  local d="$T/ir_if_param_branch"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_if_param_branch: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Pt := struct { x : u64, y : u64 }' \
+    'area := fn(p : Pt) -> u64 { p.x * p.y }' \
+    'keep := fn(p : Pt, c : bool) -> u64 {' \
+    '  mut q := if c { p } else { Pt(x = 1, y = 1) }' \
+    '  q.x = 9' \
+    '  area(q) + p.x' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  if keep(Pt(x = 2, y = 3), true) != 29 { return 1 }' \
+    '  if keep(Pt(x = 2, y = 3), false) != 11 { return 2 }' \
+    '  42' \
+    '}' > "$d/ir_if_param_branch.al"
+  local E2E_TEST="$d"
+  run ir_if_param_branch 42
+  check_ir_took ir_if_param_branch area keep main
+}
+
+## #2391: `deref(f(x)).a = v` evaluates the pointer once, before the value (OP-13), stores a negative value and
+## a narrow field in place, and `f` is emitted though nothing else names it. The legacy emitter runs the value
+## first and traps on the negative one, so the program is generated here and is not a corpus fixture.
+ir_deref_call_store_test() {
+  local d="$T/ir_deref_call_store"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deref_call_store: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Log := struct { n : u64 }' \
+    'Cell := struct { v : i64, k : u8, w : i64 }' \
+    'Big := struct { a : i64, link : Option(ptr(mut Log)), b : u8, ok : bool, tail : str }' \
+    'bump := fn(l : ptr(mut Log), by : u64) -> i64 { l.n = l.n * 10 + by; i64(by) }' \
+    'pick := fn(l : ptr(mut Log), c : ptr(mut Cell)) -> ptr(mut Cell) { t := bump(l, 1); c }' \
+    'id := fn(b : ptr(mut Big)) -> ptr(mut Big) { b }' \
+    'order := fn(l : ptr(mut Log), c : ptr(mut Cell)) { deref(pick(l, c)).v = bump(l, 2) - 9 }' \
+    'narrow := fn(l : ptr(mut Log), c : ptr(mut Cell)) { deref(pick(l, c)).k = u8(bump(l, 3) + 250) }' \
+    'big := fn(b : ptr(mut Big)) { deref(id(b)).a = 0 - 7; deref(id(b)).b = 255; deref(id(b)).ok = true }' \
+    'main := fn() -> i64 {' \
+    '  mut l := Log(n = 0)' \
+    '  mut c := Cell(v = 10, k = 1, w = 5)' \
+    '  order(ptr(mut l), ptr(mut c))' \
+    '  if l.n != 12 or c.v != 0 - 7 or c.k != 1 or c.w != 5 { return 1 }' \
+    '  narrow(ptr(mut l), ptr(mut c))' \
+    '  if l.n != 1213 or c.k != 253 or c.v != 0 - 7 or c.w != 5 { return 2 }' \
+    '  mut b := Big(a = 1, link = Option.None, b = 3, ok = false, tail = "tail")' \
+    '  big(ptr(mut b))' \
+    '  if b.a != 0 - 7 or b.b != 255 or not b.ok or b.tail != "tail" { return 3 }' \
+    '  42' \
+    '}' > "$d/ir_deref_call_store.al"
+  local E2E_TEST="$d"
+  run ir_deref_call_store 42
+  check_ir_took ir_deref_call_store bump pick id order narrow big
+}
+
+## #2391: a whole struct stored through a pointer from an `if` branch,
+## `deref(p) = if c { Rec(…) } else { Rec(…) }`. The shared IR stores the branch's struct whole. The legacy
+## emitter keeps its located reject (its scalar store path would move word 0 only), so the program is
+## generated here and is not a corpus fixture.
+ir_deref_branch_store_test() {
+  local d="$T/ir_deref_branch_store"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deref_branch_store: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'Rec := struct { a : i64, b : u64, c : i64 }' \
+    'by_if := fn(p : ptr(mut Rec), up : bool) { deref(p) = if up { Rec(a = 0 - 3, b = 40, c = 5) } else { Rec(a = 1, b = 2, c = 0 - 9) } }' \
+    'main := fn() -> i64 {' \
+    '  mut r := Rec(a = 11, b = 12, c = 13)' \
+    '  by_if(ptr(mut r), true)' \
+    '  if r.a != 0 - 3 or r.b != 40 or r.c != 5 { return 1 }' \
+    '  by_if(ptr(mut r), false)' \
+    '  if r.a != 1 or r.b != 2 or r.c != 0 - 9 { return 2 }' \
+    '  42' \
+    '}' > "$d/ir_deref_branch_store.al"
+  local E2E_TEST="$d"
+  run ir_deref_branch_store 42
+  check_ir_took ir_deref_branch_store by_if main
+  legacy_reject_has ir_deref_branch_store "whole-STRUCT store through a pointer"
+}
+
+## #2393: a local array of a module array's name shadows it. The legacy emitter reads the global through the
+## local's slot, so the program is generated here and is not a corpus fixture.
+ir_cells_shadow_test() {
+  local d="$T/ir_cells_shadow"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_cells_shadow: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'mut FLAG : [bool; 4] = [true; 4]' \
+    'shadow := fn() -> bool { FLAG : [bool; 2] = [true, false]; FLAG[1] }' \
+    'main := fn() -> i64 { if shadow() { 1 } else if not FLAG[1] { 2 } else { 42 } }' > "$d/ir_cells_shadow.al"
+  local E2E_TEST="$d"
+  run ir_cells_shadow 42
+  check_ir_took ir_cells_shadow shadow main
 }
 
 ## #2183 / #1992 — a nested enum payload annotated with a different instance must not be copied into
@@ -6326,7 +6855,7 @@ check_ra_imm64_widen_ir() {
   out="$T/e2e_ra_imm64_widen_ir.out"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL ra_imm64_widen(x86-ir): emit"; fail=1; return; }
   local sel
-  sel="$(awk '/^# ir: selected from the shared IR$/ { s = 1; next } /^ra_imm64_widen__[a-z]+:$/ { if (s) print substr($0, 17, length($0) - 17); s = 0 }' "$asm" | tr '\n' ' ')"
+  sel="$(_ir_selected_names "$asm" ra_imm64_widen__)"
   case " $sel" in *" bfit "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bfit not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   case " $sel" in *" bneg "*) ;; *) echo "FAIL ra_imm64_widen(x86-ir): bneg not selected from the IR (selected: $sel)"; fail=1; return ;; esac
   if grep -Eq '^[[:space:]]*(addq|subq|imulq|andq|orq|xorq|cmpq) \$(4294967296|4294967295|2147483648),' "$asm"; then
@@ -7012,7 +7541,7 @@ ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   _lv() { printf '%s\n%s\n' "$pre" "$2" > "$d/$1.al"; }
   _lv struct_match 'main := fn() -> u64 { k : u64 = 1 ; p : P = loop { break match k { 1 => mk(40) _ => mk(1) } } ; p.a + p.b }'
   _lv str_field 'main := fn() -> u64 { s : str = loop { break ms(1).s } ; s.len }'
-  _lv local_str_field 'main := fn() -> u64 { s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; s.len }'
+  _lv local_str_field 'main := fn() -> u64 { z : f64 = 1.0 ; s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; if z == 1.0 { return s.len } ; 1 }'
   _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
   _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
   _lv float_beside 'main := fn() -> u64 { z : f64 = 1.0 ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
@@ -7030,12 +7559,14 @@ ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   if [ "$bad" = 0 ]; then echo "ok   loop value refused: 8 wide loop values are refused at their line"; else fail=1; fi
 }
 
-## #2193, #2245, #2246 — value loops in functions the shared IR does not build: a call through a function value,
-## a one-field struct narrower than a word, an `f64` local. x86_64 lowers them through the legacy emitter, so
-## the programs are written here and not in the corpus, whose legacy count is held at its ceiling (#1993).
-## Move each to a `run` fixture when the shared IR builds it.
+## #2193, #2245, #2246 — value loops one of the two x86_64 emitters does not lower, written here and not in the
+## corpus. The shared IR does not build a call through a function value, a one-field struct narrower than a word
+## or an `f64` local, and the corpus' legacy count is held at its ceiling (#1993). The legacy emitter refuses an
+## aggregate out of a value loop (#2245) and some shadowing locals (#2246), which `ir_diff` counts as
+## disagreements. Move each to a `run` fixture when both build it. The last column of the table names the
+## backends that answer; a twin that is not there traps.
 check_loop_value_runs() {
-  local d="$T/loop_value_runs" n src got bad=0
+  local d="$T/loop_value_runs" n src got want backends b out ran=0 bad=0
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL loop_value_runs: scratch"; fail=1; return; }
   mkdir -p "$d/fnval"
   cat > "$d/fnval/fnval.al" <<'AL'
@@ -7170,6 +7701,533 @@ main := fn() -> u64 {
   both(2)
 }
 AL
+  mkdir -p "$d/aggregates"
+  cat > "$d/aggregates/aggregates.al" <<'AL'
+## #2245, Control Flow §7.2: a `break` value of any type is the value loop's value whole: a struct from a
+## call, a local, an element, a value `if` and an `unchecked`; an enum with and without a payload; a `str`
+## literal, chosen by an `if`. A returned loop gives a struct and an enum. Before, most failed at the
+## linker, and the returned ones answered 0 and 1.
+
+P := struct { a : u64, b : u64 }
+E := enum { A, B }
+One := struct { n : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }
+one := fn(x : u64) -> One { One(n = x) }
+ret_p := fn(x : u64) -> P { return loop { break mk(x) } }
+ret_e := fn(x : u64) -> E { return loop { break me(x) } }
+main := fn() -> u64 {
+  p : P = loop { break mk(40) }
+  if p.a + p.b != 42 { return 1 }
+  k : u64 = 1
+  q : P = loop { break if k == 1 { mk(30) } else { mk(1) } }
+  if q.a + q.b != 32 { return 2 }
+  r : P = loop { break unchecked mk(50) }
+  if r.a + r.b != 52 { return 3 }
+  t : P = loop {
+    ps : [P; 2] = [P(a = 1, b = 1), P(a = 20, b = 3)]
+    break ps[1]
+  }
+  if t.a + t.b != 23 { return 4 }
+  u := ret_p(7)
+  if u.a + u.b != 9 { return 5 }
+  o : One = loop { break one(6) }
+  if o.n != 6 { return 6 }
+  s : str = loop { break "abcdef" }
+  if s.len != 6 { return 7 }
+  v : str = loop { break if k == 2 { "abcdef" } else { "de" } }
+  if v.len != 2 { return 8 }
+  e : Option(u64) = loop { break Option(u64).Some(9) }
+  w : u64 = match e { Some(x) => x None => 0 }
+  if w != 9 { return 9 }
+  z := loop { break E.B }
+  zc : u64 = match z { A => 1 B => 0 }
+  if zc != 0 { return 10 }
+  match ret_e(2) { A => { 11 } B => { 42 } }
+}
+AL
+  mkdir -p "$d/instance"
+  cat > "$d/instance/instance.al" <<'AL'
+## #2245, Control Flow §7.2: the `break` value of a value loop is a struct from a generic instance, and a
+## struct of two `u32` fields. The parent failed each at the linker.
+
+P := struct { a : u64, b : u64 }
+W := struct { a : u32, b : u32 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+mw := fn(x : u32) -> W { W(a = x, b = 1) }
+same := fn(T : type, v : T) -> T { v }
+main := fn() -> u64 {
+  p : P = loop { break same(P, mk(29)) }
+  w : W = loop { break mw(10) }
+  p.a + p.b + u64(w.a) + u64(w.b)
+}
+AL
+  mkdir -p "$d/one_word"
+  cat > "$d/one_word/one_word.al" <<'AL'
+## #2245, Control Flow §7.2: a struct of one word leaves a value loop whole wherever the loop stands: a
+## binding with and without its type, an assignment, a call argument, a returned value,
+## a field, a struct literal and an enum payload. A copy, a pointer and a call then read it.
+
+One := struct { n : u64 }
+W := struct { z : u64, o : One }
+one := fn(x : u64) -> One { One(n = x) }
+use := fn(q : One) -> u64 { q.n }
+far := fn(q : ptr(One)) -> u64 { deref(q).n }
+ret := fn(x : u64) -> One { return loop { break one(x) } }
+main := fn() -> u64 {
+  a : One = loop { break one(1) }
+  b := loop { break one(2) }
+  mut c : One = one(90)
+  c = loop { break one(3) }
+  d := c
+  e := ret(4)
+  if use(a) != 1 or far(ptr(b)) != 2 or d.n != 3 or e.n != 4 { return 1 }
+  mut w := W(z = 1, o = One(n = 0))
+  w.o = loop { break one(6) }
+  if w.z != 1 or w.o.n != 6 { return 2 }
+  v := W(z = 7, o = loop { break one(8) })
+  if v.z != 7 or v.o.n != 8 { return 3 }
+  use(loop { break one(41) }) + a.n
+}
+AL
+  mkdir -p "$d/locals"
+  cat > "$d/locals/locals.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: the body of a value loop is a block, so a local it declares has
+## its own storage and type, and one of the same name outside keeps both. The name is that of an outer
+## local, a parameter, a constant or a later local; the type is the same, a `str` or a struct; the
+## inner one is read from the outer one, declared in a nested loop, or left by a `for`.
+
+P := struct { a : u64, b : u64 }
+K : u64 = 2
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+par := fn(k : u64) -> u64 {
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  x + k
+}
+early := fn() -> u64 {
+  k : u64 = 2
+  x : u64 = loop {
+    k := k + 38
+    break k
+  }
+  x + k
+}
+later := fn() -> u64 {
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  k : u64 = 2
+  x + k
+}
+nested := fn() -> u64 {
+  k : u64 = 5
+  x : u64 = loop {
+    k : u64 = loop {
+      k : u64 = 7
+      break k + 1
+    }
+    break k * 2
+  }
+  x + k + 21
+}
+other_type := fn() -> u64 {
+  k : str = "ab"
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  x + k.len
+}
+other_struct := fn() -> u64 {
+  p : u64 = 2
+  x : u64 = loop {
+    p := mk(38)
+    break p.a + p.b
+  }
+  x + p
+}
+constant := fn() -> u64 {
+  x : u64 = loop {
+    K : u64 = 40
+    break K
+  }
+  x + K
+}
+two_types := fn() -> u64 {
+  a : u64 = loop {
+    k : u64 = 20
+    break k
+  }
+  b : str = loop {
+    k : str = "abcdef"
+    break k
+  }
+  a + b.len + 16
+}
+in_for := fn() -> u64 {
+  i : u64 = 2
+  x : u64 = loop {
+    mut t : u64 = 30
+    for i in 0..5 { t += u64(i) }
+    break t
+  }
+  x + i
+}
+in_if := fn() -> u64 {
+  k : u64 = 2
+  x : u64 = loop {
+    if k == 2 {
+      k : u64 = 40
+      break k
+    }
+    break 9
+  }
+  x + k
+}
+main := fn() -> u64 {
+  if par(2) != 42 { return 1 }
+  if early() != 42 { return 2 }
+  if later() != 42 { return 3 }
+  if nested() != 42 { return 4 }
+  if other_type() != 42 { return 5 }
+  if other_struct() != 42 { return 6 }
+  if constant() != 42 { return 7 }
+  if two_types() != 42 { return 8 }
+  if in_for() != 42 { return 9 }
+  if in_if() != 42 { return 10 }
+  42
+}
+AL
+  mkdir -p "$d/labelled"
+  cat > "$d/labelled/labelled.al" <<'AL'
+## Issue #44, #2245, Control Flow §7.2: a labelled `break outer <expr>` carries a struct out of a nested loop,
+## and the value loop has it whole. WAT trapped here while its scalar loop block was the only form, and
+## x86_64 refused the program.
+Pt := struct { x : u64, y : u64 }
+
+main := fn() -> u64 {
+  x := @label(outer) loop {
+    loop { break outer Pt(x = 40, y = 2) }
+    break Pt(x = 0, y = 0)
+  }
+  x.x
+}
+AL
+  mkdir -p "$d/nested_f64"
+  cat > "$d/nested_f64/nested_f64.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: a local declared in a block inside a value loop's body, beside
+## one of its name in a block before the loop, in an earlier `for` and `loop`, in the body itself, or outside
+## and used there too. The
+## `f64` makes x86_64 lower each function from the syntax tree.
+
+P := struct { a : u64, b : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+blocks := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  while i < 10 { d : u64 = 1 ; i += d }
+  x : u64 = loop {
+    while i < 40 { d : u64 = 1 ; i += d }
+    break i + 2
+  }
+  if w == 1.0 { return x }
+  1
+}
+ifs := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  if i == 0 { d : u64 = 5 ; i += d }
+  loop { d : u64 = 5 ; i += d ; break }
+  x : u64 = loop {
+    if i == 10 { d : u64 = 30 ; i += d } else { d : u64 = 3 ; i += d }
+    if i == 40 { e := mk(i) ; break e.a + e.b }
+    break 9
+  }
+  if w == 1.0 { return x }
+  1
+}
+kept := fn(z : f64) -> u64 {
+  w : f64 = z
+  d : u64 = 2
+  mut i : u64 = 0
+  for k in 0..10 { i += u64(k) - u64(k) }
+  x : u64 = loop {
+    for k in 0..4 { d : str = "abcdefghij" ; i += d.len }
+    break i
+  }
+  if w == 1.0 { return x + d }
+  1
+}
+used := fn(z : f64) -> u64 {
+  w : f64 = z
+  d : u64 = 5
+  mut i : u64 = 0
+  x : u64 = loop {
+    i += d
+    while i < 10 { d : u64 = 1 ; i += d }
+    if d == 5 { d : f64 = 0.5 ; if d == 0.5 { i += 1 } }
+    match i { 11 => { d := mk(20) ; i += d.a + d.b } _ => { return 9 } }
+    break i + d
+  }
+  if w == 1.0 { return x + d - 1 }
+  1
+}
+## A block that hides a local of the body itself.
+own := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  x : u64 = loop {
+    e : u64 = 30
+    if i == 0 { e : u64 = 5 ; i += e }
+    loop { e : u64 = 7 ; i += e ; break }
+    break e + i
+  }
+  if w == 1.0 { return x }
+  1
+}
+main := fn() -> u64 {
+  if blocks(1.0) != 42 { return 1 }
+  if ifs(1.0) != 42 { return 2 }
+  if kept(1.0) != 42 { return 3 }
+  if used(1.0) != 42 { return 4 }
+  if own(1.0) != 42 { return 5 }
+  42
+}
+AL
+  mkdir -p "$d/inlined"
+  cat > "$d/inlined/inlined.al" <<'AL'
+## #2246: the locals of a value loop in an inlined function, inlined twice, beside the caller's of their names.
+
+@inline
+f := fn(x : u64) -> u64 {
+  mut i : u64 = 0
+  while i < 10 { d : u64 = 1 ; i += d }
+  y : u64 = loop {
+    k : u64 = x
+    while i < 20 { d : u64 = 1 ; i += d }
+    break k + i
+  }
+  return y - i
+}
+main := fn() -> u64 {
+  z : f64 = 1.0
+  k : u64 = 1
+  d : u64 = 1
+  r := f(15) + f(25)
+  if z == 1.0 { return r + k + d }
+  1
+}
+AL
+  mkdir -p "$d/field_str"
+  cat > "$d/field_str/field_str.al" <<'AL'
+## #2193, #2245, Control Flow §7.2: the `break` value is a `str` field of a local, declared in the loop or
+## outside it. The shared IR builds it; the legacy emitter refuses it (`local_str_field` above).
+S := struct { n : u64, s : str }
+main := fn() -> u64 {
+  a : str = loop {
+    t := S(n = 1, s = "abcdef")
+    break t.s
+  }
+  if a.len != 6 or bytes(a)[5] != u8(102) { return 1 }
+  u := S(n = 2, s = "xyz")
+  b : str = loop { break u.s }
+  if b.len != 3 or bytes(b)[0] != u8(120) { return 2 }
+  42
+}
+AL
+  mkdir -p "$d/store_place"
+  cat > "$d/store_place/store_place.al" <<'AL'
+## #2049, Memory §4.3, Grammar §3.3: the place of a field store is an expression, so what is used only in it is
+## emitted: a function, a generic instance and a string literal. Each was an undefined reference at link.
+## #2193: a value loop's body and its `break` value get their omitted default argument too.
+Box := struct { v : u64, w : u64 }
+mut seen : u64 = 0
+at := fn(p : ptr(mut Box)) -> ptr(mut Box) { seen = seen + 1 ; return p }
+idp := fn(T : type, p : ptr(mut T)) -> ptr(mut T) { return p }
+add := fn(a : u64, b : u64 = 10) -> u64 { a + b }
+named := fn(p : ptr(mut Box), n : str) -> ptr(mut Box) { seen = seen + u64(n.len) ; return p }
+main := fn() -> u64 {
+  mut b := Box(v = 0, w = 0)
+  mut p := ptr(mut b)
+  deref(at(p)).v = 5
+  if b.v != 5 or seen != 1 { return 1 }
+  deref(idp(Box, p)).w = 6
+  if b.w != 6 { return 2 }
+  deref(named(p, "abc")).v = 7
+  if b.v != 7 or seen != 4 { return 3 }
+  mut w : u64 = 0
+  z : u64 = loop {
+    w = add(0)
+    break w
+  }
+  if z != 10 { return 4 }
+  t : u64 = loop { break add(1) }
+  if t != 11 { return 5 }
+  42
+}
+AL
+  mkdir -p "$d/literals_f64"
+  cat > "$d/literals_f64/literals_f64.al" <<'AL'
+## #2193: a string literal that stands only in a `break` value or in the body of a value loop, in a function
+## the shared IR does not build: each was an undefined reference at link.
+
+size := fn(a : str, b : str) -> u64 { u64(a.len) * 10 + u64(b.len) }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  mut acc : u64 = 1
+  x : u64 = loop { break size("abc", "de") }
+  y : u64 = loop {
+    acc += size("", "abcd")
+    break acc
+  }
+  if z == 1.0 { return x + y + 5 }
+  1
+}
+AL
+  mkdir -p "$d/defers"
+  cat > "$d/defers/defers.al" <<'AL'
+## #2246, Memory §5.8, Declarations §6.1: a deferred action uses the names in reach where its `defer` stands,
+## not those where the block is left: a local that hides an outer one, in each kind of block of a value loop,
+## and an outer local that a `break`, a `return` or a payload hides where it leaves. The program stays clear of
+## the prelude (`Option`), whose inline operators run a pending action early (#2362).
+## NON-VACUOUS: on `9ea480ac` the program answers 4.
+
+P := struct { a : u64, b : u64 }
+E := enum { Full(u64), Empty }
+mut SUM : u64 = 0
+add := fn(x : u64) { SUM = SUM + x }
+in_if := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    if d == 5 {
+      d : u64 = 40
+      defer add(d)
+    }
+    break 2
+  }
+  x
+}
+in_arm := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    match d {
+      5 => {
+        d : u64 = 40
+        defer add(d)
+      }
+      _ => { SUM = 1 }
+    }
+    break 2
+  }
+  x
+}
+in_for := fn() -> u64 {
+  d : u64 = 5
+  mut i : u64 = d
+  x : u64 = loop {
+    i += d
+    for k in 0..2 {
+      d : u64 = 20
+      defer add(d)
+    }
+    break 2
+  }
+  x
+}
+of_struct := fn() -> u64 {
+  d := P(a = 5, b = 1)
+  x : u64 = loop {
+    if d.a == 5 {
+      d := P(a = 30, b = 10)
+      defer add(d.a + d.b)
+    }
+    break 2
+  }
+  x
+}
+of_block := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    if d == 5 {
+      d : u64 = 40
+      defer {
+        e : u64 = d
+        add(e)
+      }
+    }
+    break 2
+  }
+  x
+}
+at_break := fn() -> u64 {
+  d : u64 = 5
+  mut i : u64 = 0
+  x : u64 = @label(o) loop {
+    e : u64 = 36
+    defer add(e)
+    i += d
+    loop {
+      e : u64 = 1
+      i += e
+      break o i
+    }
+    break 9
+  }
+  x
+}
+at_return := fn() -> u64 {
+  d : u64 = 40
+  if d == 40 {
+    defer add(d)
+    x : u64 = loop {
+      d : u64 = 2
+      if d == 2 { return d }
+      break 1
+    }
+    return x
+  }
+  9
+}
+at_payload := fn(o : E) -> u64 {
+  d : u64 = 40
+  loop {
+    defer add(d)
+    match o {
+      Full(d) => { return d }
+      Empty => { return 9 }
+    }
+  }
+  1
+}
+## A deferred expression that takes the ledger entry a deferred block has left.
+after_block := fn() -> u64 {
+  k : u64 = 1
+  if k == 1 { defer { add(1) } }
+  if k == 1 { defer add(39) }
+  2
+}
+total := fn(x : u64) -> u64 {
+  t := x + SUM
+  SUM = 0
+  t
+}
+main := fn() -> u64 {
+  if total(at_return()) != 42 { return 4 }
+  if total(in_if()) != 42 { return 1 }
+  if total(in_arm()) != 42 { return 2 }
+  if total(in_for()) != 42 { return 3 }
+  if total(of_struct()) != 42 { return 5 }
+  if total(of_block()) != 42 { return 6 }
+  if total(at_break()) != 42 { return 7 }
+  if total(at_payload(E.Full(2))) != 42 { return 8 }
+  if total(after_block()) != 42 { return 9 }
+  42
+}
+AL
   mkdir -p "$d/value_blocks_agg"
   cat > "$d/value_blocks_agg/value_blocks_agg.al" <<'AL'
 ## #1149, Control Flow §3: a value `match` whose branches are blocks of several statements and whose value is a
@@ -7195,22 +8253,215 @@ word := fn(x : Option(u64)) -> u64 {
   }
   s.len
 }
+tested := fn(x : Option(u64)) -> P {
+  p := match x {
+    Some(1) => {
+      t : u64 = 5
+      P(a = t, b = 1)
+    }
+    _ => P(a = 1, b = 1)
+  }
+  p
+}
 main := fn() -> u64 {
+  r := tested(Option(u64).Some(1))
+  t := tested(Option(u64).Some(2))
+  if r.a + r.b != 6 or t.a + t.b != 2 { return 1 }
   p := pick(Option(u64).Some(29))
   q := pick(Option(u64).None)
   p.a + p.b + q.a + q.b + word(Option(u64).Some(0)) + word(Option(u64).None) + 2
 }
 AL
-  for n in fnval narrow locals_f64 enum_compared value_blocks_agg; do
-    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
-    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
-      echo "FAIL loop_value_runs: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
-    fi
-    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
-    if _e2e_runtime_failure "loop_value_runs $n" "$got"; then return; fi
-    [ "$got" = 42 ] || { echo "FAIL loop_value_runs: $n got $got want 42"; bad=1; }
-  done
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 5 programs answer 42 on x86_64"; else fail=1; fi
+  mkdir -p "$d/payload_blocks"
+  cat > "$d/payload_blocks/payload_blocks.al" <<'AL'
+## #1149 with #2051: a literal sub-pattern beside arms that are blocks. A value `match` whose arm holds several
+## statements, returns, or leaves the loop around it, and a statement `match` with a bare arm.
+pick := fn(o : Option(u64)) -> u64 {
+  y := match o {
+    Some(1) => {
+      z : u64 = 10
+      z + 1
+    }
+    Some(2) | Some(3) => { return 7 }
+    Some(v) => v * 2
+    None => { 0 }
+  }
+  y + 1
+}
+looped := fn(n : u64) -> u64 {
+  mut s : u64 = 0
+  mut i : u64 = 0
+  while i < n {
+    i += 1
+    o := Option(u64).Some(i)
+    k := match o {
+      Some(3) => { continue }
+      Some(6) => { break }
+      Some(v) => {
+        q := v * 2
+        q
+      }
+      None => 100
+    }
+    s += k
+  }
+  s
+}
+mut G : u64 = 0
+bump := fn(x : u64) { G = G + x }
+stated := fn(o : Option(u64)) {
+  match o {
+    Some(1) => bump(1)
+    Some(v) => { G = G + v }
+    None => { G = G + 9 }
+  }
+}
+main := fn() -> u64 {
+  if pick(Option(u64).Some(1)) != 12 { return 1 }
+  if pick(Option(u64).Some(3)) != 7 { return 2 }
+  if pick(Option(u64).Some(5)) != 11 { return 3 }
+  if pick(Option(u64).None) != 1 { return 4 }
+  if looped(9) != 24 { return 5 }
+  stated(Option(u64).Some(1)) ; stated(Option(u64).Some(30)) ; stated(Option(u64).None)
+  if G != 40 { return 6 }
+  42
+}
+AL
+  while read -r n want backends; do
+    src="$d/$n/$n.al"
+    for b in $backends; do
+      out="$d/$n.$b"
+      case "$b" in
+        x86) "$CC" -o "$out" "$src" >/dev/null 2>"$d/$n.err" ;;
+        a64) command -v qemu-aarch64 >/dev/null 2>&1 || continue
+          "$CC" aarch64 "$src" > "$out.s" 2>"$d/$n.err" && aarch64-unknown-linux-gnu-as "$out.s" -o "$out.o" 2>>"$d/$n.err" \
+            && aarch64-unknown-linux-gnu-ld "$out.o" -o "$out" 2>>"$d/$n.err" ;;
+        rv64) command -v qemu-riscv64 >/dev/null 2>&1 || continue
+          "$CC" riscv64 "$src" > "$out.s" 2>"$d/$n.err" && riscv64-unknown-linux-gnu-as "$out.s" -o "$out.o" 2>>"$d/$n.err" \
+            && riscv64-unknown-linux-gnu-ld "$out.o" -o "$out" 2>>"$d/$n.err" ;;
+        wasm) command -v wasmtime >/dev/null 2>&1 || continue
+          "$CC" wat "$src" > "$out.wat" 2>"$d/$n.err" && wat2wasm "$out.wat" -o "$out" 2>>"$d/$n.err" ;;
+      esac
+      if [ "$?" != 0 ] || [ ! -s "$out" ]; then
+        echo "FAIL loop_value_runs: $n does not build on $b"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+      fi
+      case "$b" in
+        x86) _e2e_exec "$out" >/dev/null 2>&1 ;;
+        a64) _e2e_exec qemu-aarch64 "$out" >/dev/null 2>&1 ;;
+        rv64) _e2e_exec qemu-riscv64 "$out" >/dev/null 2>&1 ;;
+        wasm) _e2e_exec wasmtime "$out" >/dev/null 2>&1 ;;
+      esac
+      got=$?
+      if _e2e_runtime_failure "loop_value_runs $n($b)" "$got"; then return; fi
+      [ "$got" = "$want" ] || { echo "FAIL loop_value_runs: $n($b) got $got want $want"; bad=1; }
+      ran=$((ran+1))
+    done
+  done <<'ROWS'
+fnval 42 x86
+narrow 42 x86
+locals_f64 42 x86
+enum_compared 42 x86
+aggregates 42 x86 a64 rv64 wasm
+instance 42 x86
+one_word 42 x86 a64 rv64 wasm
+locals 42 x86 a64 rv64 wasm
+labelled 40 x86 a64 rv64 wasm
+nested_f64 42 x86
+inlined 42 x86
+literals_f64 42 x86
+field_str 42 x86 a64 rv64 wasm
+store_place 42 x86
+defers 42 x86
+value_blocks_agg 42 x86
+payload_blocks 42 x86 a64 rv64 wasm
+ROWS
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 17 programs answer on their backends ($ran runs)"; else fail=1; fi
+}
+
+## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
+## declare `P` twice, the excluded one first; `k` has a `P` of its own.
+## NON-VACUOUS: on `1f8b9616` the program answers 5 on x86_64.
+check_guarded_types_in_modules() {
+  local d="$T/guarded_types_in_modules" got bad=0
+  rm -rf "$d"; mkdir -p "$d/src" || { echo "FAIL guarded_types_in_modules: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "guarded-types",
+    ),
+  ],
+)
+AL
+  cat > "$d/src/m.al" <<'AL'
+pub P := struct { b : u64, a : u64 } when target.arch != Arch.x86_64
+pub P := struct { a : u64, b : u64 } when target.arch == Arch.x86_64
+Order := enum { A = 7, B = 8 } when target.arch != Arch.x86_64
+Order := enum { A = 1, B = 2 } when target.arch == Arch.x86_64
+
+ord := fn(x : Order) -> u64 { match x { Order::A => { 0 } Order::B => { 1 } } }
+pub last := fn() -> u64 { ord(Order.B) }
+read := fn(p : ptr(P)) -> u64 { deref(p).b * 10 + deref(p).a }
+pub wide := fn() -> u64 { size(P) }
+pub sum := fn() -> u64 {
+  mut p := P(a = 2, b = 4)
+  read(ptr(p))
+}
+AL
+  cat > "$d/src/k.al" <<'AL'
+pub P := struct { b : u8, a : u8 }
+
+pub narrow := fn() -> u64 { size(P) }
+pub both := fn() -> u64 {
+  p := P(a = 33, b = 9)
+  u64(p.a) + u64(p.b)
+}
+AL
+  cat > "$d/src/main.al" <<'AL'
+P := struct { b : u8, a : u8 } when target.arch != Arch.x86_64
+P := struct { a : u64, x : u64, b : u64 } when target.arch == Arch.x86_64
+
+main := fn() -> u64 {
+  if m::last() != 1 { return 1 }
+  if m::wide() != 16 { return 4 }
+  if m::sum() != 42 { return 5 }
+  if k::narrow() != 2 { return 2 }
+  if size(P) != 24 and size(P) != 2 { return 3 }
+  k::both()
+}
+AL
+  if ! "$CC" -o "$d/out" "$d/package.al" >/dev/null 2>"$d/err"; then
+    echo "FAIL guarded_types_in_modules: does not build on x86_64"; head -4 "$d/err" | sed 's/^/     /'; bad=1
+  else
+    _e2e_exec "$d/out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "guarded_types_in_modules" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: x86_64 got $got want 42"; bad=1; }
+  fi
+  _gtm_gas() { # verb, tool prefix, qemu
+    command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
+    "$CC" "$1" "$d/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
+      "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL guarded_types_in_modules: $1 emit/as/ld"; bad=1; return 0; }
+    _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: $1 got $got want 42"; bad=1; }
+  }
+  _gtm_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
+  _gtm_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
+  unset -f _gtm_gas
+  if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+    if "$CC" wat "$d/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
+      _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
+      [ "$got" = 42 ] || { echo "FAIL guarded_types_in_modules: wat got $got want 42"; bad=1; }
+    else echo "FAIL guarded_types_in_modules: wat emit/wat2wasm"; bad=1; fi
+  fi
+  if [ "$bad" = 0 ]; then echo "ok   guarded_types_in_modules: the active declaration of each module"; else fail=1; fi
 }
 
 _e2e_arm() {
@@ -7432,11 +8683,6 @@ check_reject reject_global_struct_call_init_nonlit_assign
 emit_reject_has wat reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has aarch64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
-## WHOLE-STRUCT store through a pointer from an if/match BRANCH (`deref(p) = if … { Rec(…) } …`) into a
-## MULTI-WORD pointee: a branch value is not a struct-lit / var / pointee-deref (the multi-word source
-## paths), so it fell to the scalar store path and dropped words — the lower FAILS LOUD. (Bind the branch
-## to a local first, then `deref(p) = t`.)
-build_reject_has deref_store_branch_reject "whole-STRUCT store through a pointer"
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
@@ -7495,6 +8741,9 @@ run issue469_agg_ctor_compare 42
 # monomorphized on one `T` and the instance is registered from the left operand (parent: EQUAL, 51,
 # two unrelated types comparing `$0` against `$0`).
 build_reject_has reject_enum_ctor_ordering "ordering (< > <= >=) over a payload-carrying ENUM is not yet supported"
+## #1142 — a named argument of a variant constructor is refused at its name (the `=` was read as a `(`).
+build_reject_has reject_variant_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_variant_named_arg, at line 6"
+build_reject_has reject_package_fn_named_arg "takes its arguments by position; \`name = value\` is not supported here [module reject_package_fn_named_arg, at line 8"
 build_reject_has reject_agg_ctor_type_mismatch "requires both operands to name the SAME struct/enum type"
 ## WHOLE-VALUE assignment to a mutable bare-STR global (`S = "…"`): the bare str-global READ path is
 ## itself broken (`.len` reads 0), so no correct observable result exists — the lower FAILS LOUD rather
@@ -7574,6 +8823,15 @@ run_rv64 enum_disc_pin_high 42
 run_wat enum_disc_pin_high 42
 check_located reject_repr_pin_too_wide 4
 run enum_repr_guard_false 42
+## #2280 / Comptime §9.2: of two declarations of one type under complementary guards the excluded one is absent,
+## first or last: its tags, layout and `@repr` are taken nowhere.
+run issue2280_guarded_types 42
+run_a64 issue2280_guarded_types 42
+run_rv64 issue2280_guarded_types 42
+run_wat issue2280_guarded_types 42
+check_located reject_issue2280_repr_excluded_first 4
+check_located reject_issue2280_repr_excluded_last 2
+check_guarded_types_in_modules
 check_located reject_enum_disc_run_past_64 4
 ## §8 a layout attribute misplaced AFTER the `:` (`v : @offset(0) u32`) is a fail-loud parse error — the
 ## canonical surface is the PREFIX `@offset(0) v : u32`. Formerly silently dropped (a wrong-layout
@@ -9438,6 +10696,8 @@ interface_summary_test
 single_file_start_test
 manifest_limits_ceiling_test
 manifest_limits_qualified_package_test
+issue1916_const_heads_held_test
+issue2336_receiver_namesake_test
 build_profile_flags_test
 # a SINGLE-FILE package: package.al is the whole program - the entry, a helper fn and a mutable
 # global are all ROOT-LEVEL and therefore unprefixed.
@@ -10329,6 +11589,13 @@ run named_args 42
 build_reject_has reject_named_arg_unknown 'the named argument `c` matches no parameter of the callee'
 limit_scope_multi
 issue516_root_module_test
+issue1851_same_name_test
+issue1851_same_brand_test
+issue1851_long_argument_test
+issue1851_growing_argument_test
+issue1851_unknown_argument_test
+issue1851_composed_type_argument_test
+issue2395_size_type_param_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42
 run_x86 raw_asm_exit 42
@@ -10616,6 +11883,9 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
 check_ir_took ir37_ptr_byte_tier whole wk
+## #1862: a pointer-to-pointer `bitcast` is the operand's word. The value rides the fixture's `## expect:`
+## on all four backends; this row asserts the functions are the IR's on x86_64.
+check_ir_took ir_bitcast_ptr_ptr as_byte as_word as_rec same main
 ## A value `if` with a divergent (`panic`) branch, as a match arm's body, closes its region in the shared
 ## IR. The value rides the fixture's `## expect:`; this row asserts the functions are the IR's on x86_64
 ## (the parent failed the build: `IR verify V7` in `arm` and `tally`).
@@ -10635,6 +11905,76 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+run ir_byte_ptr_field 42
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
+run ir_deref_expr_place 42
+check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
+## #2239: `ptr(p)` of an aggregate parameter; aarch64 and riscv64 answered 1 and wasm trapped before.
+run ir_param_addr 42
+run_a64 ir_param_addr 42
+run_rv64 ir_param_addr 42
+run_wat ir_param_addr 42
+check_ir_took ir_param_addr len_of grow push rd both main
+## #2240: the built-in `str_eq(a, b)`, and `panic(msg)` of a runtime `str` (Stdlib appendix §1.1, §3.6).
+run ir_str_eq_call 42
+check_ir_took ir_str_eq_call at kw either pick cnt main
+run ir_panic_str 1
+check_ir_took ir_panic_str at main
+## #2268: an enum whose struct payload has fields narrower than a word (Types §6.1, §6.2).
+run ir_enum_struct_narrow 42
+check_ir_took ir_enum_struct_narrow mk_o mk_f wrap_f ferr rd_o rd_f relay relay_err mk_b main
+ir_cross ir_enum_struct_narrow 42 mk_o mk_f ferr mk_b wrap_f
+ir_cross ir_enum_struct_narrow 42 rd_o rd_f relay relay_err
+ir_cross ir_enum_struct_narrow 42 main
+## #2288: a `str` payload (Types §7), and a struct or enum payload of a non-generic enum.
+run ir_enum_wide_payload 42
+check_ir_took ir_enum_wide_payload next name_of len_of is_one sname sval mk kval rval once main
+ir_cross ir_enum_wide_payload 42 name_of sname mk
+ir_cross ir_enum_wide_payload 42 len_of is_one sval kval rval
+ir_cross ir_enum_wide_payload 42 main
+ir_payload_copy_test
+## #2289: an `if` expression without a value, and one typed by its position (Control Flow §4).
+run ir_if_expr_forms 42
+check_ir_took ir_if_expr_forms note sel both arg pt opt some main
+run ir_if_str 42
+check_ir_took ir_if_str guard word wlen main
+ir_if_param_branch_test
+## #2293: a store of a literal sema records no type for takes the type of its place (Types §6.5).
+run ir_lit_store 42
+check_ir_took ir_lit_store fld nar cell glob none main
+## #2391: `deref(<pointer expression>) = v` and `.f = v` through one (Memory §1.6, OP-13).
+run ir_deref_expr_store 42
+check_ir_took ir_deref_expr_store bump pick same whole payload infer score twice id big slot reslot link_v
+ir_cross ir_deref_expr_store 42 whole payload infer
+ir_cross ir_deref_expr_store 42 pick same slot score link_v
+ir_deref_call_store_test
+ir_deref_branch_store_test
+## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
+run ir_str_order 42
+check_ir_took ir_str_order lt le gt ge all ident pick main
+## #2393: an element of a module array of `bool` or `Option(ptr(T))`, and of an array field behind a pointer.
+run ir_global_bool_cells 42
+check_ir_took ir_global_bool_cells set get bits push value cget chead
+ir_cross ir_global_bool_cells 42 set push
+ir_cross ir_global_bool_cells 42 get bits value cget chead
+ir_cells_shadow_test
+## #2394: a call of more than sixteen arguments (Functions §4).
+run ir_call_many_args 42
+check_ir_took ir_call_many_args mix last17 last18 both run main
+ir_cross ir_call_many_args 42 last17 last18
+ir_cross ir_call_many_args 42 both run
+## #2002, #2394: a struct parameter with fields narrower than their words (Types §6.1).
+run ir_padded_param 42
+check_ir_took ir_padded_param widens key neg to_legacy to_legacy_dom mark marked main
+ir_cross ir_padded_param 42 widens key neg mark
+ir_cross ir_padded_param 42 marked main
+## #2001: a struct result with a `str` or an `Option(usize)` field (Types §7, §6.2).
+run ir_struct_str_result 42
+check_ir_took ir_struct_str_result bounds row scan last_of wide low span named from_legacy main
+ir_cross ir_struct_str_result 42 bounds row scan
+ir_cross ir_struct_str_result 42 wide low span named
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
@@ -14147,7 +15487,6 @@ run_wat wasm_value_match_local_decl 42
 run_wat cross_match_local 42
 run_wat wat_loop_expr_value 42
 run_wat wat_labeled_value_break 25
-run_wat wat_labeled_value_break_aggregate 40
 run_wat wat_labeled_value_break_ptr_bitcast 134
 run_wat wat_labeled_value_break_global_bitcast 134
 ## #1149, #1141: a branch of a value `match` or `if` is a block of any length, and each arm chooses a block or
@@ -14185,22 +15524,6 @@ run_a64 issue2193_loop_value_scalars 42
 run_rv64 issue2193_loop_value_scalars 42
 run_wat issue2193_loop_value_scalars 42
 check_loop_value_runs
-run wat_labeled_value_break_aggregate 40
-run_a64 wat_labeled_value_break_aggregate 40
-run_rv64 wat_labeled_value_break_aggregate 40
-run issue2245_loop_value_aggregates 42
-run_a64 issue2245_loop_value_aggregates 42
-run_rv64 issue2245_loop_value_aggregates 42
-run_wat issue2245_loop_value_aggregates 42
-run issue2245_loop_value_aggregates_instance 42
-run issue2245_loop_value_one_word 42
-run_a64 issue2245_loop_value_one_word 42
-run_rv64 issue2245_loop_value_one_word 42
-run_wat issue2245_loop_value_one_word 42
-run issue2246_loop_value_locals 42
-run_a64 issue2246_loop_value_locals 42
-run_rv64 issue2246_loop_value_locals 42
-run_wat issue2246_loop_value_locals 42
 run issue2246_loop_value_operand 42
 check_loop_value_refused
 run_wat wat_commented_bitcast 134
@@ -15176,6 +16499,23 @@ run issue2088_store_global_order 32
 run_a64 issue2088_store_global_order 32
 run_rv64 issue2088_store_global_order 32
 run_wat issue2088_store_global_order 32
+## #2051 / Grammar §3.5, Control Flow §5.2–§5.4 — a literal sub-pattern in a variant payload is tested.
+## NON-VACUOUS: at the parent the first fixture is a parse failure at its OR-pattern, and the two rejects
+## answer `unbound name` instead of their message. A string literal is tested in `enum_str_payload`.
+run issue2051_payload_literal 42
+run_a64 issue2051_payload_literal 42
+run_rv64 issue2051_payload_literal 42
+run_wat issue2051_payload_literal 42
+check_build_located issue2051_not_exhaustive_neg 6 "no arm is seen to take the REMAINING payloads"
+check_build_located issue2051_dead_arm_neg 8 "this \`match\` arm can never run"
+check_build_located issue2051_aggregate_value_neg 7 "whose value is a \`str\`, a struct or another aggregate"
+check_build_located issue2051_result_next_line_neg 9 "whose value is a \`str\`, a struct or another aggregate"
+# The same match IS the function's result in a tail `if` branch and in an arm of a returned match:
+# accepted, in `return_match_agg` (its row above).
+check_build_located issue2051_wide_payload_neg 8 "in a variant with several payload components"
+check_build_located issue2051_binding_name_neg 10 "must bind a payload component under one name"
+## #2287: `panic` on the two cross targets, its message included.
+issue2287_panic_message_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
@@ -15340,6 +16680,16 @@ _e2e_selftest() {
   _st fail does_not_build      run gate_no_compile 42
   # 4. a fixture that is ABSENT is a failure (MISS), not a silent pass.
   _st fail absent_fixture      run gate_no_such_fixture 42
+  # 4a. #2032: `check_ir_took` credits the marker to the next label only. Planted, through a compiler that
+  #     prints fixed text: a legacy fixture function right after a selected library one must fail the row;
+  #     the same text with the fixture's own marker, a local label in between, must pass.
+  printf '#!/bin/sh\ncat "%s/${0##*/}.s"\n' "$d" > "$d/took_lent"; cp "$d/took_lent" "$d/took_own"; chmod +x "$d/took_lent" "$d/took_own"
+  printf '# ir: selected from the shared IR\nbase__lib__h:\n  ret\ngate_ok__f:\n  ret\n' > "$d/took_lent.s"
+  printf 'base__lib__h:\n  ret\n# ir: selected from the shared IR\n.L7:\ngate_ok__f:\n  ret\n' > "$d/took_own.s"
+  _took() { local CC="$1"; check_ir_took gate_ok f; }
+  _st fail ir_took_lent_marker _took "$d/took_lent"
+  grep -q 'f not selected from the IR' "$d/last.out" || { echo "FAIL e2e_selftest(ir_took_lent_marker): failed for another reason"; bad=1; }
+  _st ok   ir_took_own_marker  _took "$d/took_own"
   # 5. a hanging child is a located FAIL row, and the self-test itself returns.
   _st fail runtime_timeout     _e2e_runtime_timeout_probe
   if grep -qF 'FAIL e2e_timeout_probe: runtime timeout after 0.1s' "$d/last.out"; then

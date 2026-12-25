@@ -134,6 +134,102 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.26 — 2026-12-25
+
+- **A `::` path starts from the innermost scope that binds its first name (#1916).** Inside a module, its
+  child and sibling modules are named directly in a call, a type and an integer constant: `child::run()`,
+  `vec::P`, `vec::N`. A nearer module wins over a top-level one of the same name in a call; aarch64, riscv64
+  and wasm silently took the top-level one (#1752), and now trap where two functions of one name would share a
+  label (#41). The call's arguments are checked against the function it calls. Being in scope does not widen
+  visibility: a private function behind such a head is refused with a message that says so. Generic calls,
+  `str` and `bool` constants and constant initializers beside a top-level module of the same name still read
+  the top-level one.
+- On x86_64 `deref(f(x)).a = v` now evaluates `f(x)` before `v` (Memory §1.6, OP-13); the value ran first
+  before. A function named only in such a place is now emitted; the link failed on it before (#2391). PATCH.
+
+## 0.8.25 — 2026-12-25
+
+- **A `Machine` variant takes its arguments by name** (#1142, Manifest appendix §3.1): `Machine.Linux(arch =
+  Arch.x86_64, startup = Startup.raw)`, in any order, a component left out keeping its default. A name the
+  variant does not have, a name given twice, an empty argument and a mix of the two forms are refused, and
+  `alatyr fmt` keeps the names. Outside the manifest a named argument is refused, also for a value named
+  `Machine` and inside a call of the program's own function `Package`.
+- **An artifact without `output` is named after the manifest binding** (#1143, TOOL-11): `app := Package(…)`
+  builds `target/debug/app`, `libapp.a`, `libapp.so` or `app.o` by kind, and `app.test`; it was `a.out`.
+- **`build` and `run` on a `Kind.source` package point at `alatyr check`** and exit 40 (#1147, Tooling §2.2);
+  the refusal exited 42, a value a program may return. `alatyr test` now runs the tests of a `Kind.source`
+  or `Kind.shared_lib` package. An `output` under `Kind.source` is refused (Manifest appendix §3.2).
+- **`run` on a `Kind.static_lib` or `Kind.object` package keeps the library's file**: the executable it runs
+  goes to a temporary file; it used to be left under the library's name, where the next `build` failed.
+- **A type declared twice under complementary `when` guards has the layout of its active declaration** (#2280,
+  Comptime §9.2). With the excluded declaration first, a field read through a pointer used that declaration's
+  offsets on every backend, a constructor refused a field only the active one has, and `check` judged the pins by the
+  excluded `@repr`: it refused a valid pin or accepted one that does not fit. An excluded declaration
+  beside an active one of its name in the same module now leaves the program before any name is looked up, in `check`
+  and on every backend.
+- **`panic` writes its message on aarch64 and riscv64** (#2287, Stdlib §4) and exits 1, in a function the
+  shared IR builds. It made x86_64's system calls there, so the message was lost and the program ended in a
+  trap. In a function the legacy emitters still build, a generic instance or a `@test` body among them, it
+  traps without the message as before.
+- On x86_64 a struct payload bound by a `match` arm of a non-generic enum is now a copy (Memory §5.9): an
+  arm that assigns a new value to the matched variable no longer changes the payload it bound (#2288).
+  PATCH.
+- On x86_64 a local declared from a struct `if` expression with a parameter as one branch,
+  `mut q := if c { p } else { Pt(x = 1, y = 1) }`, now holds a copy of the value (Memory §5.9); the program
+  ended with a segmentation fault before (#2289). PATCH.
+- **A deferred action no longer changes the result of its function on x86_64** (#2360, Memory §5.8). A
+  struct, enum, tuple, `Option` or `Result` of three to seven words is returned in registers that the deferred
+  call overwrote, so the caller read wrong values.
+
+## 0.8.24 — 2026-12-24
+
+- **`alatyr test` runs every test, prints each failure's message and ends with a summary** (#1145, Tooling
+  §4.1): a failing test no longer stops the ones after it, an `Err` message or a trapping test's standard
+  error stands on that test's line, and `alatyr test: 2 passed, 2 failed` closes the report. `-k` is still
+  accepted and changes nothing.
+- **`alatyr test <substring>` works without a manifest path** (#1144): the filter is the one operand that
+  is not a `.al` file, and the value of an option such as `--target` is no longer taken for it.
+- **`--target <name>` beside a bare file list is refused** (#571, Tooling §4): such a list has one unnamed
+  target, for the host, and the option was ignored while an x86-64 artifact was reported as built.
+  `wat`, `aarch64`, `riscv64` and `fmt` refuse a second file instead of ignoring it.
+- **A binding annotated with one generic instance no longer takes a value of another** (#1657,
+  Declarations §3.1, Types §4.1). `o : Option(u8) = mk()` with `mk() -> Option(u64)` was accepted and ran
+  to a truncated value; it is now a `type mismatch` at the binding, for a direct call, a local and a variant.
+- **An `out` / `in out` argument must be a place of the parameter's own primitive type** (#1700,
+  Functions §2.3). A `u32` place given to `in out x : u64` was accepted and the callee wrote 8 bytes through
+  4; it is now a `type mismatch` at the argument, for a local, a field and an array element. A by-value
+  argument still widens.
+  A field place takes its type from the struct's own declaration, so another module's struct of the same
+  name does not decide it, and a program's own `u16 := u64` is `u64`.
+- **A name bound by a listed projection and again in the same module is refused** (#1922, Modules §5,
+  Declarations §6.2). `(f) := m` beside a declaration of `f`, or beside another projection of `f`, was
+  accepted and one binding won silently. The refusal is `duplicate name`, located at the second binding.
+  Two functions whose parameter signatures differ stay an overload set. An alias of
+  a function counts as that function.
+- **An overload set called with an enum literal picks the member that takes the enum** (#2134, Functions
+  §1.4, FN-7). `tag(u64, E.One(7))` ran the last-declared member of a generic set and gave a wrong value,
+  and `tag(E.One(7))` of a concrete set did not link.
+- On x86_64 `deref(<pointer expression>)`, such as `deref(v.arena)` or `deref(next(q))`, is a place an
+  `in out` argument or an aggregate field can name; `test/ir_deref_expr_place.al` crashed before (#2238;
+  Memory §1.6). PATCH.
+- `ptr(p)` of a struct parameter is the address of the caller's place for `out` and `in out`, and of the
+  callee's own value for `in`, on aarch64, riscv64 and wasm too: `test/ir_param_addr.al` answered 1 on the
+  first two and trapped on wasm (#2239; Functions §2.1, §4.1). PATCH.
+- **Two compiler crashes on valid programs are fixed** (#2262). An unchecked constant shift that sets
+  bit 63 (`unchecked shl(1, 63)`) builds on x86_64, and an enum discriminant pin may use all 64 bits,
+  up to 2^64-1, on every backend (Types §6.2).
+- **An enum discriminant its tag type cannot represent is refused with a location** (#2262, Types §8):
+  the check reads the values, not the number of variants, so `@repr(u8) enum { A = 1, B = 300 }` is no
+  longer accepted. An unpinned variant after a pin of 2^64-1 is refused too.
+- **A library type spelled by its full path is accepted in a signature (#2269).**
+  `-> Result(std::io::File, std::io::IoError)` was refused with a bare "invalid" unless both types were
+  imported. A result spelled `alloc::strbuf::StrBuf` is now also known as the owning type it is, so a
+  function that never releases it is refused, as through an import.
+- **`std::time` and `std::process` reserve the bytes they write** (#2286, Stdlib §5.1). Reading a clock
+  asked its arena for 2 bytes and wrote 16, and waiting for a child asked for 1 and wrote 8, so near the
+  end of an arena they overwrote what follows its buffer. A clock read that does not fit now answers the
+  zero timespec, and a wait that does not fit answers -1.
+
 ## 0.8.23 — 2026-12-24
 
 - An executable with no default entry declaration is refused with a located Codegen diagnostic before

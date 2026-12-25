@@ -78,11 +78,11 @@ ecallee_is := ast::ecallee_is
 ## went with it; `COLLECT_BODY`/`COLLECT_MOD_*`/`EMIT_BODY`/`EMIT_PARAMS` stay HERE and are read and
 ## WRITTEN from the child through the §3 ancestor chain.
 (block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts) := mono
-## The SCALAR-LEAF IR FAST PATH (`src/lower/ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
+## The SCALAR-LEAF IR FAST PATH (`src/lower/leaf_ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
 ## §3 ancestor chain; `emit_fn_ir` itself stays HERE too, because it calls the `collect_slots` CHILD and
 ## a child-to-child bare call is a SIBLING reach that Modules §3 gives no legal spelling.
-(is_scalar_leaf_shape, index_plain_scalar_struct, ir_var_vreg, ir_argreg_id, ir_csreg_id, ir_native_scalar, ir_phys_name, ir_lower_expr, ir_lower_stmts, ir_render, x86fn_legacy_entry) := ir
+(is_scalar_leaf_shape, index_plain_scalar_struct, ir_var_vreg, ir_argreg_id, ir_csreg_id, ir_native_scalar, ir_phys_name, ir_lower_expr, ir_lower_stmts, ir_render, x86fn_legacy_entry) := leaf_ir
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).
@@ -259,6 +259,7 @@ svec_at := fn(T : type, v : ptr(SVec), i : usize) -> ptr(mut T) {
   return unchecked bitcast(ptr(mut T), deref(v).base + i * svec_stride())
 }
 svec_len := fn(v : ptr(SVec)) -> usize { return deref(v).len }
+svec_base := fn(v : ptr(SVec)) -> usize { deref(v).base }
 ## `svec_at` of a `SlotEntry`, for a caller that writes one of its fields in place.
 slot_at := fn(v : ptr(SVec), i : usize) -> ptr(mut SlotEntry) { svec_at(SlotEntry, v, i) }
 ## Write entry `i` back whole. The one store a changed copy of an entry goes through: the shared IR reads a
@@ -895,6 +896,18 @@ callee_decl_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
 ## symbol for the alias spelling. An unqualified alias (`strbuf := rt`) keeps the historical unique-name
 ## fallback because binding_head_span has no qualified RHS to expand.
 callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, caller_s : usize, caller_l : usize) -> i64 {
+  ## #1916: a head that names a module of the tree from where it is spelled names that module's own
+  ## declaration or binding, never a same-named module of another scope (Declarations §5, MOD-16).
+  hm := lower_layout::head_module_at(decls, src, ms, ml)
+  match hm {
+    Some(m) => {
+      own := callee_in_module(decls, src, cs, cl, m.s, m.l)
+      if own >= 0 { return own }
+      rex := binding_callee_idx(decls, src, cs, cl, m.s, m.l)
+      if rex >= 0 { return rex }
+    }
+    None => {}
+  }
   h := qual_call_head(decls, src, ms, ml, caller_s, caller_l)
   hs := h.s
   hl := h.n
@@ -904,6 +917,23 @@ callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
   ## alias to its defining declaration; this is the same binding path used by bare imported calls.
   bi := binding_callee_idx(decls, src, cs, cl, hs, hl)
   bi
+}
+## The first function named `[cs, cs+cl)` that the module `[ms, ms+ml)` itself declares, else -1.
+callee_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, cs, cl)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    k := dni_at(cnt, j)
+    j += 1
+    if not dnh_skip(cnt, k, th) {
+      d := deref(lower_ctx::decl_get(decls, k))
+      if (d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL) and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl)
+         and mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return i64(k) }
+    }
+  }
+  0 - 1
 }
 ## The module path a qualified call's spelled HEAD `[ms, ms+ml)`, written in module `[caller_s, caller_l)`,
 ## stands for: a one-segment module alias (`gc := geo::child`) expanded to its RHS path, else the head as
@@ -932,23 +962,67 @@ pub qual_callee_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
   if ri < 0 { return false }
   cp := driver::d_colon_pos(src, cs, cl)
   if cp < 0 { return false }
-  h := qual_call_head(decls, src, cs, usize(cp), ms, ml)
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
+  hm := lower_layout::head_module_at(decls, src, cs, usize(cp))
+  match hm { Some(m) => { if mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) { return true } }; None => {} }
+  h := qual_call_head(decls, src, cs, usize(cp), ms, ml)
   if mod_head_rank(src, d.mod_start, d.mod_len, h.s, h.n, ms, ml) >= 0 { return true }
   ma := plain_module_alias(decls, src, h.s, h.n, ms, ml)
   ma.n != 0 and mod_head_rank(src, d.mod_start, d.mod_len, ma.s, ma.n, ms, ml) >= 0
 }
 ## #1772 — whether the declaration `ri` that `resolve_callee_idx` gave the BARE callee `[cs, cs+cl)`,
-## written in module `[ms, ms+ml)`, is the one that module's own scope binds the name to (Modules §5,
-## Declarations §6.2): a function the module declares itself, or the declaration its import binding names
-## (`f := M::g`, `(f, g) := M`; Modules §4.1, §4.1.1 — `binding_callee_idx`). The resolver's later steps,
-## the ancestor ranking and the first-declared fallback, answer a name the module does not bind with
-## another module's function; a caller that must not guess refuses on `false`.
+## written in module `[ms, ms+ml)`, is the one the name is bound to there (Modules §3, §5, Declarations
+## §6): a function the module declares itself, or the declaration its import binding names (`f := M::g`,
+## `(f, g) := M`; Modules §4.1, §4.1.1 — `binding_callee_idx`), or, when it binds the name neither way, the
+## one its nearest binding ancestor declares or imports (MOD-16, #2292). The resolver gives a nearer import
+## its precedence over an ancestor's declaration (`shadowing_binding_mod`), but ranks functions only: a
+## nearer binding of another kind makes the answer `false` (`callee_shadowed`). Its last step, the
+## first-declared fallback, answers a name nothing in scope binds with an unrelated module's function; a
+## caller that must not guess refuses on `false`.
 pub bare_callee_own := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
   if ri < 0 { return false }
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
-  if mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return true }
-  binding_callee_idx(decls, src, cs, cl, ms, ml) == ri
+  at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
+  at >= 0 and not callee_name_shadowed(decls, src, cs, cl, ms, ml, at)
+}
+## The rank, on the chain of the calling module `[ms, ms+ml)`, of the module that binds the bare name
+## `[cs, cl)` to the function `ri` (`d`): the nearest import that names it, else its own module. -1: none.
+callee_bind_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64, d : Decl) -> i64 {
+  at := mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml)
+  nb : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, at)
+  match nb {
+    Some(bm) => { if binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) == ri { return mod_anc_rank_from(src, bm.s, bm.n, ms, ml) } }
+    None => {}
+  }
+  at
+}
+## #2292 — whether the bare name `[cs, cl)`, written in module `[ms, ms+ml)`, is bound to something other
+## than the function `ri`, which a module on the chain binds it to: a nearer module gives it to a type, a
+## brand, a value or another alias. `false` also when nothing on the chain binds it to `ri`. A listed
+## projection of a type or a value is not seen (`callee_name_shadowed` reads names, and it has none).
+pub callee_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
+  if ri < 0 { return false }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
+  at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
+  at >= 0 and callee_name_shadowed(decls, src, cs, cl, ms, ml, at)
+}
+## Whether a module on the chain nearer than rank `at` binds `[cs, cl)` to anything but a function. That
+## binding shadows a function bound at rank `at` (Declarations §6.1).
+callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, cs, cl)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if dnh_skip(cnt, i, th) == false {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if d.kind != lower_layout::DECL_KIND_FN and d.kind != lower_layout::DECL_KIND_SYSCALL and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl)
+         and mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) > at { return true }
+    }
+  }
+  false
 }
 ## The module a one-segment alias `m := M` declared in module `[cs, cl)` gives the name `[ns, nl)`: the
 ## span of `M` when it is a bare name, else 0/0. The parser records such an alias as an ordinary kind-0
@@ -2510,13 +2584,15 @@ vis_check_program := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
 }
 
 module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ptr(Expr) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, s, n)
   ## #1567 — a QUALIFIED reference (`m::X`, Modules §2) is never answered from, nor stored in, the cache:
   ## its key is the name text and the active module, which a bare `X` in the same module shares, so the
   ## two read each other's declaration (`X : u64 = m::X + 1` chased its own initializer until the stack
   ## overflowed).
   gqual := gref_split(src, s, n).qual
-  if not gqual and _mcv_n[h] == n and _mcv_src[h] == src and _mcv_ctx[h] == GLOBAL_REF_MOD_SET
+  if not gqual and _mcv_n[h] == n and _mcv_src[h] == srcw and _mcv_ctx[h] == GLOBAL_REF_MOD_SET
      and _mcv_ml[h] == GLOBAL_REF_MOD_L
      and lower_ctx::streq(src, _mcv_ms[h], _mcv_ml[h], GLOBAL_REF_MOD_S, GLOBAL_REF_MOD_L)
      and lower_ctx::streq(src, _mcv_s[h], _mcv_n[h], s, n) { return unchecked bitcast(ptr(Expr), _mcv_r[h]) }
@@ -2541,7 +2617,7 @@ module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     j += 1
   }
   if n != 0 and not gqual {
-    _mcv_s[h] = s; _mcv_n[h] = n; _mcv_src[h] = src; _mcv_r[h] = res
+    _mcv_s[h] = s; _mcv_n[h] = n; _mcv_src[h] = srcw; _mcv_r[h] = res
     _mcv_ms[h] = GLOBAL_REF_MOD_S; _mcv_ml[h] = GLOBAL_REF_MOD_L; _mcv_ctx[h] = GLOBAL_REF_MOD_SET
   }
   unchecked bitcast(ptr(Expr), res)
@@ -2551,9 +2627,11 @@ module_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## stays ISOLATED in this frame — the caller then reads `struct_lit_info` in its own frame, matching the
 ## proven `const_struct_field` shape and avoiding the deep-stack fragility of returning a span directly).
 mut_global_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ptr(Expr) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, s, n)
   gqual := gref_split(src, s, n).qual   ## #1567: a qualified reference bypasses the cache, as in `module_const_value`
-  if not gqual and _mgv_n[h] == n and _mgv_src[h] == src and _mgv_ctx[h] == GLOBAL_REF_MOD_SET
+  if not gqual and _mgv_n[h] == n and _mgv_src[h] == srcw and _mgv_ctx[h] == GLOBAL_REF_MOD_SET
      and _mgv_ml[h] == GLOBAL_REF_MOD_L
      and lower_ctx::streq(src, _mgv_ms[h], _mgv_ml[h], GLOBAL_REF_MOD_S, GLOBAL_REF_MOD_L)
      and lower_ctx::streq(src, _mgv_s[h], _mgv_n[h], s, n) { return unchecked bitcast(ptr(Expr), _mgv_r[h]) }
@@ -2576,7 +2654,7 @@ mut_global_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     j += 1
   }
   if n != 0 and not gqual {
-    _mgv_s[h] = s; _mgv_n[h] = n; _mgv_src[h] = src; _mgv_r[h] = res
+    _mgv_s[h] = s; _mgv_n[h] = n; _mgv_src[h] = srcw; _mgv_r[h] = res
     _mgv_ms[h] = GLOBAL_REF_MOD_S; _mgv_ml[h] = GLOBAL_REF_MOD_L; _mgv_ctx[h] = GLOBAL_REF_MOD_SET
   }
   unchecked bitcast(ptr(Expr), res)
@@ -3573,12 +3651,39 @@ bind_comptime_shadow := fn(in out cts : SVec, s : usize, n : usize) {
   svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = 0, snl = 0, ek = 254, estride = 0, eek = 0, is_ref = false))
 }
 
-## #2246 — record a value loop's collected body: its first statement `head`, the run `[lo, hi)` of its slot
+## #2246 — what a slot-run record in the comptime table (`ek`) is of: a value loop's body, or a block nested in
+## one that has a run of its own; `MARK` is such a block not collected yet, `SPENT` no run any more.
+SLOT_RUN_LOOP : u8 = 253
+SLOT_RUN_BLOCK : u8 = 249
+SLOT_RUN_MARK : u8 = 250
+SLOT_RUN_SPENT : u8 = 252
+## Has any block been marked? A block's run starts as a mark, so until then `slot_run_of` has nothing to find,
+## and it is asked for every statement list: an inlined body's table is long and is emitted many times.
+mut SLOT_RUN_ANY : bool = false
+## #2246 — record a collected statement list as `kind`: its first statement `head`, the run `[lo, hi)` of its slot
 ## entries, and `bad`, the offset of a local there that would share a slot with an outer one (0: none).
-bind_value_loop := fn(in out cts : SVec, head : ptr(mut Stmt), lo : usize, hi : usize, bad : usize) {
+bind_slot_run := fn(in out cts : SVec, head : ptr(mut Stmt), lo : usize, hi : usize, bad : usize, kind : u8) {
   if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
-  ## unchecked-ok: the statement's address is the loop's identity; a `SlotEntry` word holds no pointer
-  svec_push(cts, SlotEntry(ns = unchecked bitcast(usize, head), nl = 0, off = bad, sns = lo, snl = hi, ek = 253, estride = 0, eek = 0, is_ref = false))
+  if kind == SLOT_RUN_MARK { SLOT_RUN_ANY = true }
+  ## unchecked-ok: the statement's address is the list's identity; a `SlotEntry` word holds no pointer
+  svec_push(cts, SlotEntry(ns = unchecked bitcast(usize, head), nl = 0, off = bad, sns = lo, snl = hi, ek = kind, estride = 0, eek = 0, is_ref = false))
+}
+## The record of kind `kind` (`SLOT_RUN_MARK` or `SLOT_RUN_BLOCK`) for the statement list that starts at `head`,
+## or -1.
+slot_run_of := fn(cts : ptr(SVec), head : ptr(mut Stmt), kind : u8) -> i64 {
+  if not SLOT_RUN_ANY { return -1 }
+  ## unchecked-ok: the address `bind_slot_run` recorded, compared and never read through
+  at := unchecked bitcast(usize, head)
+  for i in 0..ctslots_len(cts) {
+    e := deref(svec_at(SlotEntry, cts, i))
+    if e.ek == kind and e.ns == at { return i64(i) }
+  }
+  0 - 1
+}
+slot_run_become := fn(cts : ptr(SVec), i : usize, kind : u8) {
+  mut e := deref(slot_at(cts, i))
+  e.ek = kind
+  slot_put(cts, i, e)
 }
 ## #2193 — the consumer of `e` stores its one word into a place, or compares it, and never reads it by
 ## address: a value loop delivered there may leave a one-word struct or enum. Its record says so (`is_ref`).
@@ -3588,11 +3693,11 @@ take_loop_word := fn(cts : ptr(SVec), e : ptr(Expr)) {
     Expr::Loop(b) => {
       match b {
         Some(bq) => {
-          ## unchecked-ok: the address `bind_value_loop` recorded, compared and never read through
+          ## unchecked-ok: the address `bind_slot_run` recorded, compared and never read through
           at := unchecked bitcast(usize, bq)
           for i in 0..ctslots_len(cts) {
             mut r := deref(slot_at(cts, i))
-            if r.ek == 253 and r.ns == at { r.is_ref = true ; slot_put(cts, i, r) }
+            if r.ek == SLOT_RUN_LOOP and r.ns == at { r.is_ref = true ; slot_put(cts, i, r) }
           }
         }
         None => {}
@@ -3645,13 +3750,29 @@ gives_loop := fn(e : ptr(Expr)) -> bool {
       | Expr::Bitcast => { false }
   }
 }
-## Drop the records past `from`: an inlined body's slots are laid out anew, so the runs named there are not
-## its own, and `refuse_value_loop_local` answers for its value loops.
+## The records past `from` name runs of `ls`, the slots an inlined body was collected into. Its named entries
+## past the first `seeds` are aliased, in order, into the caller's map from index `base` on: the runs follow.
+rebase_value_loops := fn(cts : ptr(SVec), from : usize, ls : ptr(SVec), seeds : usize, base : usize) {
+  for i in from..ctslots_len(cts) {
+    mut e := deref(slot_at(cts, i))
+    if e.ek == SLOT_RUN_LOOP or e.ek == SLOT_RUN_BLOCK {
+      e.sns = base + named_slots(ls, seeds, e.sns)
+      e.snl = base + named_slots(ls, seeds, e.snl)
+      slot_put(cts, i, e)
+    }
+  }
+}
+named_slots := fn(ls : ptr(SVec), lo : usize, hi : usize) -> usize {
+  mut n : usize = 0
+  for k in lo..hi { if deref(svec_at(SlotEntry, ls, k)).nl != 0 { n += 1 } }
+  n
+}
+## Drop the records past `from`: they are of an inlined body that has been emitted, whose aliases go with it.
 forget_value_loops := fn(cts : ptr(SVec), from : usize) {
   mut i := from
   while i < ctslots_len(cts) {
     mut e := deref(slot_at(cts, i))
-    if e.ek == 253 { e.ek = 252 ; slot_put(cts, i, e) }
+    if e.ek == SLOT_RUN_LOOP or e.ek == SLOT_RUN_BLOCK { e.ek = SLOT_RUN_SPENT ; slot_put(cts, i, e) }
     i += 1
   }
 }
@@ -3891,7 +4012,7 @@ require_agg_type := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), s
   mut differs := false
   ## A struct under an enum's name (or the reverse) is always the collision: one resolves members by
   ## FIELD offset and the other by VARIANT discriminant, so no member agreement can make them one type.
-  if ent.ek != ek { differs = true }
+  if usize(ent.ek) != ek { differs = true }
   od := agg_decl_of_span(decls, src, ent.ek, ent.sns, ent.snl)
   nd := agg_decl_of_span(decls, src, ek, ts, tl)
   if agg_members_agree(decls, src, od, nd) == false { differs = true }
@@ -3950,7 +4071,7 @@ slot_adopt_native_int_type := fn(in out slots : SVec, src : ptr(u8), s : usize, 
   tn := str_at((src + ts), tl)
   if tn != "i64" and tn != "isize" { return }
   ei := entry_of(ptr(slots), src, s, n)
-  e := svec_at(SlotEntry, ptr(slots), ei)
+  e : ptr(mut SlotEntry) = svec_at(SlotEntry, ptr(slots), ei)
   if lower_ctx::streq(src, deref(e).ns, deref(e).nl, s, n) == false { return }
   if deref(e).ek != 0 { return }
   if deref(e).sns != 0 or deref(e).snl != 0 { return }
@@ -5270,7 +5391,7 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
       bii := if_info(e)
       emit_val_if_to_local(bii.cond, bii.then_e, bii.else_e, boff, sb, cx, a, nl)
     }
-    mut bek := 2
+    mut bek : u8 = 2
     if mak.kind == 4 { bek = 4 }
     if mak.kind == 3 { bek = 3 }
     bent := SlotEntry(ns = 0, nl = 0, off = usize(boff), sns = 0, snl = 0, ek = bek, estride = 1, eek = 0, is_ref = false)
@@ -6358,15 +6479,15 @@ break_value_is_place := fn(e : ptr(Expr)) -> bool {
       | Expr::Loop => { false }
   }
 }
-## The entry `bind_value_loop` left for this value loop's body, or `None` when it was not collected.
+## The entry `bind_slot_run` left for this value loop's body, or `None` when it was not collected.
 value_loop_entry := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx)) -> Option(u64) {
   match body {
     Some(bq) => {
       mut i : usize = 0
       while i < ctslots_len(cx.ctslots) {
         en := deref(svec_at(SlotEntry, cx.ctslots, i))
-        ## unchecked-ok: the address `bind_value_loop` recorded, compared and never read through
-        if en.ek == 253 and en.ns == unchecked bitcast(usize, bq) { return Option(u64).Some(u64(i)) }
+        ## unchecked-ok: the address `bind_slot_run` recorded, compared and never read through
+        if en.ek == SLOT_RUN_LOOP and en.ns == unchecked bitcast(usize, bq) { return Option(u64).Some(u64(i)) }
         i += 1
       }
     }
@@ -6431,31 +6552,33 @@ refuse_value_loop_local := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx)) {
   }
   if at == 0 { return }
   lower_show_src_line(cx.src, at)
-  panic("selfhost: the local on the source line above is declared in the body of a loop used as a value, in an inlined function, where it has no frame slot yet (#2246, Control Flow §6); declare it outside the loop")
+  panic("selfhost: the local on the source line above is declared in the body of a loop used as a value, in an inlined function, where it has no frame slot yet (#2330, Control Flow §6); declare it outside the loop")
 }
 ## The statements of a value loop's body, over that body's own slots (#2246).
 emit_value_loop_body := fn(body : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
   le : Option(u64) = value_loop_entry(body, cx)
   match le {
-    Some(li) => {
-      en := deref(svec_at(SlotEntry, cx.ctslots, usize(li)))
-      if en.off != 0 {
-        lower_show_src_line(cx.src, en.off)
-        panic("selfhost: the local on the source line above, in the body of a loop used as a value, has the name of an outer local that body also uses, or is declared in a block inside it, or takes its type from the payload of the `match` arm the loop is in, and this backend has no frame slot of its own for it yet (#2246, Control Flow §6); rename it, or annotate it")
-      }
-      outer := cx.slots
-      mut own := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
-      svec_new(own, cx.mar, svec_len(outer) + 8)
-      value_loop_slots(ptr(own), outer, cx.src, en.sns, en.snl)
-      cx.slots = ptr(own)
-      emit_stmts(body, sb, cx, nl)
-      cx.slots = outer
-    }
+    Some(li) => { emit_own_run(usize(li), body, sb, cx, nl) }
     None => {
       refuse_value_loop_local(body, cx)
       emit_stmts(body, sb, cx, nl)
     }
   }
+}
+## The statement list `body` over the slots of its run, the record `ri` of the comptime table.
+emit_own_run := fn(ri : usize, body : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
+  en := deref(svec_at(SlotEntry, cx.ctslots, ri))
+  if en.off != 0 {
+    lower_show_src_line(cx.src, en.off)
+    panic("selfhost: the local on the source line above, in the body of a loop used as a value, has the name of an outer local, or of a `match` payload, that body also uses, or takes its type from the payload of the `match` arm the loop is in, and this backend has no frame slot of its own for it yet (#2330, Control Flow §6); rename it, or annotate it")
+  }
+  outer := cx.slots
+  mut own := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
+  svec_new(own, cx.mar, svec_len(outer) + 8)
+  value_loop_slots(ptr(own), outer, cx.src, en.sns, en.snl)
+  cx.slots = ptr(own)
+  emit_stmts(body, sb, cx, nl)
+  cx.slots = outer
 }
 ## True IFF `e` is a call to a GENERIC fn whose result the routing cannot type here (#1397 types the
 ## `-> T` shape), so a comparison of it against a multi-word aggregate is refused rather than compared
@@ -11165,8 +11288,9 @@ subst_slice_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
 ## intact in `src` right after it (the `typearg_at` seam). Extend the span across that BALANCED paren
 ## group so the text can be COPIED VERBATIM (`Option(u64)`) — a bare-head copy would truncate it to
 ## `Option` and lose the instantiation. Returns `[s, s+n)` unchanged when no `(` follows (a bare name,
-## and every span `typearg_at` already returns whole). Bounded so a malformed/unterminated group
-## cannot spin.
+## and every span `typearg_at` already returns whole). A group that does not close within `APP_SPAN_CAP`
+## bytes is refused, never cut short: a copy without its `)` sends the readers of the copy past its end.
+APP_SPAN_CAP : usize = 1048576
 full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   if n == 0 { return CSpan(s = s, n = n) }
   if str_at(((src + s) + n), 1) != "(" { return CSpan(s = s, n = n) }
@@ -11180,7 +11304,10 @@ full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
       if depth == 0 { go = false } else { depth = depth - 1 }
     }
     i += 1
-    if i > 512 { go = false }             ## bound: a malformed group never spins
+    if i > APP_SPAN_CAP {
+      if lower_layout::spelled_in_file(src, s) { lower_show_src_line(src, s) }
+      panic("selfhost: the type argument list of this type does not end within 1048576 bytes")
+    }
   }
   CSpan(s = s, n = i)
 }
@@ -11205,6 +11332,160 @@ subst3_ty := fn(src : ptr(u8), s : usize, n : usize, gps : usize, gpl : usize, i
   if gpl2 != 0 and itl2 != 0 and lower_ctx::streq(src, s, n, gps2, gpl2) { return CSpan(s = its2, n = itl2) }
   if gpl3 != 0 and itl3 != 0 and lower_ctx::streq(src, s, n, gps3, gpl3) { return CSpan(s = its3, n = itl3) }
   CSpan(s = s, n = n)
+}
+
+## The type argument `[s, s+n)` a generic body writes, with the enclosing instance's type parameters
+## substituted (#1851). A bare parameter maps to the instance's own span (`subst3_ty`). A COMPOSED argument
+## that names one (`Box(T)`, `ptr(T)`, `[T; 4]`, `(T, u64)`) is spelled anew in `synth`: left as text, every
+## instance of the enclosing generic called the callee's one instance at `Box(T)`, laid out as if `T` were a
+## word. mono's transitive walk and the call sites that spell the instance's label both ask here, so the
+## label called is the label defined. An argument that names no parameter is returned unchanged.
+subst_targ_span := fn(src : ptr(u8), s : usize, n : usize, synth : ptr(mut rt::Arena), gps : usize, gpl : usize, its : usize, itl : usize, gps2 : usize, gpl2 : usize, its2 : usize, itl2 : usize, gps3 : usize, gpl3 : usize, its3 : usize, itl3 : usize) -> CSpan {
+  if n == 0 { return CSpan(s = s, n = n) }
+  whole := subst3_ty(src, s, n, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+  if whole.s != s { return whole }
+  ## A parameter whose own argument is not known stays unknown in the callee: its text `T` would be read there
+  ## as the name of a type, laid out as one word.
+  if gpl != 0 and itl == 0 and lower_ctx::streq(src, s, n, gps, gpl) { return CSpan(s = 0, n = 0) }
+  if gpl2 != 0 and itl2 == 0 and lower_ctx::streq(src, s, n, gps2, gpl2) { return CSpan(s = 0, n = 0) }
+  if gpl3 != 0 and itl3 == 0 and lower_ctx::streq(src, s, n, gps3, gpl3) { return CSpan(s = 0, n = 0) }
+  mut names := false
+  mut i : usize = 0
+  while i < n and not names {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    if r.s != s + i { names = true }
+    i = i + w
+  }
+  if not names { return CSpan(s = s, n = n) }
+  targ_note_written(src, s, n)
+  i = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    if r.s != s + i {
+      full := full_app_span(src, r.s, r.n)
+      targ_note_written(src, full.s, full.n)
+    }
+    i = i + w
+  }
+  mut sb := rt::strbuf(deref(synth), targ_spell_cap() + 10)
+  ## Two leading blanks: `lower_layout::type_path_head` reads the two bytes left of a span for a `::`.
+  push_str(sb, "  ")
+  i = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    r := subst3_ty(src, s + i, w, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
+    ## A parameter's argument may be recorded as its head (`Option` of `Option(u64)`): copy its `(…)` too.
+    if r.s != s + i {
+      full := full_app_span(src, r.s, r.n)
+      push_targ_spelled(sb, src, full.s, full.n, 0, s)
+    } else {
+      push_targ_spelled(sb, src, s + i, w, 0, s)
+    }
+    i = i + w
+  }
+  reject_targ_growth(ptr(sb), src, s)
+  ## unchecked-ok: the synthesized text's address read as an integer to rebase it on `src`
+  base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
+  ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
+  CSpan(s = unchecked (base_abs + 2 - bitcast(usize, src)), n = sb.len - 2)
+}
+## The type argument `[s, s+n)` a call writes, over the enclosing instance's arguments. A type parameter whose own
+## argument is not known (`emit_call` recovers no text for a nested tuple or an array) cannot be passed on.
+call_targ_span := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  t := subst_targ_span(cx.src, s, n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
+  if n != 0 and t.n == 0 {
+    if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
+    panic("selfhost: this call passes on a type parameter whose own argument is a nested tuple or an array, which is not supported; name that type with a struct")
+  }
+  t
+}
+## A generic that instantiates itself at an argument built from its own parameter (`f(Box(T))` inside `f`)
+## has no finite set of instances, and each one is longer and nests deeper than the last. The two limits
+## below stop it. They are counted from the longest and the deepest type argument the SOURCE writes, so a
+## type a program spells out is never what they refuse.
+TARG_SPELL_CAP : usize = 2048
+TARG_DEPTH_CAP : usize = 32
+mut TARG_WRITTEN_LEN : usize = 0
+mut TARG_WRITTEN_DEPTH : usize = 0
+## Record the type argument `[s, s+n)` when a source file writes it.
+targ_note_written := fn(src : ptr(u8), s : usize, n : usize) {
+  if not lower_layout::spelled_in_file(src, s) { return }
+  if n > TARG_WRITTEN_LEN { TARG_WRITTEN_LEN = n }
+  d := targ_text_depth(src + s, n)
+  if d > TARG_WRITTEN_DEPTH { TARG_WRITTEN_DEPTH = d }
+}
+## The longest type argument `subst_targ_span` spells.
+targ_spell_cap := fn() -> usize { TARG_SPELL_CAP + 8 * TARG_WRITTEN_LEN }
+## How deep the type text of `n` bytes at `t` nests its `(` and `[`.
+targ_text_depth := fn(t : ptr(u8), n : usize) -> usize {
+  mut d : usize = 0
+  mut most : usize = 0
+  mut i : usize = 0
+  while i < n {
+    c := str_at((t + i), 1)
+    if c == "(" or c == "[" { d = d + 1 }
+    if (c == ")" or c == "]") and d != 0 { d = d - 1 }
+    if d > most { most = d }
+    i = i + 1
+  }
+  most
+}
+## Refuse the type argument written at `at`: its spelling is longer than `targ_spell_cap`.
+reject_targ_spelling := fn(src : ptr(u8), at : usize) {
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument grows too long once the type parameters of the enclosing generic function are replaced: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow, or name a part of the type with a struct")
+}
+## Refuse the type argument written at `at` when its spelling `sb` nests more than `TARG_DEPTH_CAP` types
+## deeper than the deepest one the source writes.
+reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
+  if targ_text_depth(deref(sb).data, deref(sb).len) <= TARG_WRITTEN_DEPTH + TARG_DEPTH_CAP { return }
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
+}
+## The bytes of the next word of a type's text: a path (`a::b::T`, identifier bytes and `::`), else one byte.
+type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  mut i : usize = 0
+  while i < n and (lower_layout::ll_ident_byte(src, s + i) or (i + 1 < n and str_at((src + s + i), 2) == "::") or (i > 0 and str_at((src + s + i - 1), 2) == "::")) { i = i + 1 }
+  if i == 0 { return 1 }
+  i
+}
+## Append the type text `[s, s+n)` so that it means the same away from the module that wrote it: a
+## synthesized spelling names no module (`lower_layout::targ_decl`). An alias is spelled as the type it
+## names, and a name two modules declare carries the module of its declaration. `at` is where the generic
+## body writes the argument, for the refusal.
+push_targ_spelled := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize, n : usize, depth : usize, at : usize) {
+  mut i : usize = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    if sb.len + w > targ_spell_cap() { reject_targ_spelling(src, at) }
+    if not lower_layout::ll_ident_byte(src, s + i) {
+      push_str(sb, str_at((src + s + i), w))
+      i = i + w
+      continue
+    }
+    ua := mono_targ_unalias(src, s + i, w)
+    if depth < 8 and (ua.s != s + i or ua.n != w) {
+      push_targ_spelled(sb, src, ua.s, ua.n, depth + 1, at)
+      i = i + w
+      continue
+    }
+    di := mono_targ_decl(src, s + i, w)
+    if di >= 0 {
+      d := deref(lower_ctx::decl_get(mono_decls(), usize(di)))
+      if d.mod_len != 0 and lower_layout::targ_name_shared(mono_decls(), src, d.name_start, d.name_len) {
+        if sb.len + d.mod_len + d.name_len + 2 > targ_spell_cap() { reject_targ_spelling(src, at) }
+        push_str(sb, str_at((src + d.mod_start), d.mod_len))
+        push_str(sb, "::")
+        push_str(sb, str_at((src + d.name_start), d.name_len))
+        i = i + w
+        continue
+      }
+    }
+    push_str(sb, str_at((src + s + i), w))
+    i = i + w
+  }
 }
 
 ## The STRUCT dual of `subst_param_enum_span`: given a generic-STRUCT APPLICATION span `[s, s+n)`
@@ -11404,7 +11685,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
         ta := typearg_at(src, bn.s, bn.n, k)
         if ta.n == 0 { go = false }
         else {
-          rta := ufcs_recv_slot_targ(ta, xs, xn, xbn, rent.sns, rent.snl, src)
+          rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
           if rta.n != 0 and (ty_is_agg_span(decls, src, rta.s, rta.n) or slice_elem_w_known(src, rta.s, rta.n)) { anyp = true }
           k += 1
         }
@@ -11420,7 +11701,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
           if ta.n == 0 { go2 = false }
           else {
             if k2 > 0 { push_str(msb, ", ") }
-            rta := ufcs_recv_slot_targ(ta, xs, xn, xbn, rent.sns, rent.snl, src)
+            rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
             if rta.n != 0 { push_str(msb, str_at((src + rta.s), rta.n)) }
             else { push_str(msb, str_at((src + ta.s), ta.n)) }
             k2 += 1
@@ -11972,46 +12253,40 @@ bind_uninit_slot := fn(in out slots : SVec, src : ptr(u8), s : usize, n : usize,
     beek := byte_type_eek(src, esp.s, esp.n)
     if esp.n != 0 and beek != 0 {
       bind_array_slot(slots, src, s, n, nel, AElem(eek = beek, ess = 0, esl = 0, stride = 1))
-    } else {
-      if nel != 0 and esp.n != 0 {
-        if struct_decl_of(decls, src, esp.s, esp.n) >= 0 {
-          ## §8 ARRAY-OF-@packed — the uninitialized declared-type path has no array literal for
-          ## `arr_elem_info` to inspect. Its fallback is word-strided, so reject the same deferred
-          ## byte-strided form here rather than reserving a word layout that silently miscompiles.
-          if is_packed(decls, src, esp.s, esp.n) { panic("selfhost: an array whose element is a @packed struct is not supported (byte-precise element stride + packed field offsets would need byte-granular array addressing, a deferred slice); rejected rather than silently miscompiled to a word-padded layout") }
-          bind_array_slot(slots, src, s, n, nel, AElem(eek = 2, ess = esp.s, esl = esp.n, stride = struct_words(decls, src, esp.s, esp.n, a)))
-        } else {
-          if is_niche_folded(src, esp.s, esp.n) or enum_decl_of(decls, src, esp.s, esp.n) >= 0 {
-            bind_array_slot(slots, src, s, n, nel, AElem(eek = 3, ess = esp.s, esl = esp.n, stride = enum_elem_words(decls, src, esp.s, esp.n, a)))
-          } else {
-            bind_slot_typed(slots, src, s, n, lts.s, lts.n)
-          }
-        }
-      } else {
-        bind_slot_typed(slots, src, s, n, lts.s, lts.n)
+      return
+    }
+    if nel != 0 and esp.n != 0 {
+      if struct_decl_of(decls, src, esp.s, esp.n) >= 0 {
+        ## §8 ARRAY-OF-@packed — the uninitialized declared-type path has no array literal for
+        ## `arr_elem_info` to inspect. Its fallback is word-strided, so reject the same deferred
+        ## byte-strided form here rather than reserving a word layout that silently miscompiles.
+        if is_packed(decls, src, esp.s, esp.n) { panic("selfhost: an array whose element is a @packed struct is not supported (byte-precise element stride + packed field offsets would need byte-granular array addressing, a deferred slice); rejected rather than silently miscompiled to a word-padded layout") }
+        bind_array_slot(slots, src, s, n, nel, AElem(eek = 2, ess = esp.s, esl = esp.n, stride = struct_words(decls, src, esp.s, esp.n, a)))
+        return
+      }
+      if is_niche_folded(src, esp.s, esp.n) or enum_decl_of(decls, src, esp.s, esp.n) >= 0 {
+        bind_array_slot(slots, src, s, n, nel, AElem(eek = 3, ess = esp.s, esl = esp.n, stride = enum_elem_words(decls, src, esp.s, esp.n, a)))
+        return
       }
     }
-  } else {
-    if struct_decl_of(decls, src, lts.s, lts.n) >= 0 {
-      bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, struct_words(decls, src, lts.s, lts.n, a))
-    } else {
-      if enum_decl_of(decls, src, lts.s, lts.n) >= 0 {
-        if is_union_decl(decls, src, lts.s, lts.n) {
-          bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, union_words(decls, src, lts.s, lts.n, a))
-        } else {
-          bind_enum_slot(slots, decls, src, s, n, lts.s, lts.n, 1 + enum_inst_words(decls, src, lts.s, lts.n, a))
-        }
-      } else {
-        if str_at((src + lts.s), lts.n) == "str" {
-          bind_str_slot(slots, src, s, n)
-        } else {
-          bind_slot_typed(slots, src, s, n, lts.s, lts.n)
-        }
-      }
-    }
+    bind_slot_typed(slots, src, s, n, lts.s, lts.n)
+    return
   }
+  if struct_decl_of(decls, src, lts.s, lts.n) >= 0 {
+    bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, struct_words(decls, src, lts.s, lts.n, a))
+    return
+  }
+  if enum_decl_of(decls, src, lts.s, lts.n) >= 0 {
+    if is_union_decl(decls, src, lts.s, lts.n) {
+      bind_struct_slot(slots, decls, src, s, n, lts.s, lts.n, union_words(decls, src, lts.s, lts.n, a))
+    } else {
+      bind_enum_slot(slots, decls, src, s, n, lts.s, lts.n, 1 + enum_inst_words(decls, src, lts.s, lts.n, a))
+    }
+    return
+  }
+  if str_at((src + lts.s), lts.n) == "str" { bind_str_slot(slots, src, s, n); return }
+  bind_slot_typed(slots, src, s, n, lts.s, lts.n)
 }
-
 
 ## Append a fresh ".L<n>" label name to `sb` (no newline, no colon) and return the next
 ## counter value. Callers use it both to define a label (`.L<n>:`) and to reference it in
@@ -12119,6 +12394,7 @@ emit_xmmreg := fn(in out sb : strbuf::StrBuf, i : usize) {
 ## (the established convention), words 3-6 ride the caller-saved %r8/%r9/%r10/%r11 — safe because
 ## the deliver (at the callee's return) and the receive (right after the `call`) are adjacent with
 ## no intervening clobber. Emitted directly (not a `str` return — see `emit_argreg`).
+RETREG_COUNT : usize = 7   ## how many registers `emit_retreg` names
 emit_retreg := fn(in out sb : strbuf::StrBuf, k : usize) {
   match k {
     0 => { push_str(sb, "%rax") }
@@ -13444,13 +13720,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
         ta = CSpan(s = cx.cf_ty_s, n = cx.cf_ty_l)
       }
     }
-    if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp_s, cx.gp_l) {
-      ta = CSpan(s = cx.it_s, n = cx.it_l)
-    } else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp2_s, cx.gp2_l) {
-      ta = CSpan(s = cx.it2_s, n = cx.it2_l)
-    } else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp3_s, cx.gp3_l) {
-      ta = CSpan(s = cx.it3_s, n = cx.it3_l)
-    }
+    ta = call_targ_span(cx, ta.s, ta.n)
     ntpc := tparam_count(cx.decls, gi, cx.src, a)
     ## #476 — REFUSE a callee above the three type arguments the monomorphization machinery carries
     ## (`lower_layout::gen_tparam_count_supported`, which also fences the three cross backends through
@@ -13467,9 +13737,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
       ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-      if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp_s, cx.gp_l) { ta2 = CSpan(s = cx.it_s, n = cx.it_l) }
-      else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp2_s, cx.gp2_l) { ta2 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-      else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp3_s, cx.gp3_l) { ta2 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+      ta2 = call_targ_span(cx, ta2.s, ta2.n)
     }
     mut ta3 := CSpan(s = 0, n = 0)
     mut tpi3 := -1
@@ -13477,9 +13745,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
       ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
       if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-      if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp_s, cx.gp_l) { ta3 = CSpan(s = cx.it_s, n = cx.it_l) }
-      else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp2_s, cx.gp2_l) { ta3 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-      else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp3_s, cx.gp3_l) { ta3 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+      ta3 = call_targ_span(cx, ta3.s, ta3.n)
     }
     ## IMPLICIT type-arg (`hash(key)`, T omitted): infer T from the value arg's type; erase nothing.
     gdd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
@@ -17027,7 +17293,7 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
   ## No spelling: the value type alone. It cannot tell a brand from its representation, so an integer,
   ## `bool` or float value meets only a kernel parameter of that class.
   g : ir::Sgn = vt.sg
-  osg := match g { SgS => { true }; SgU | SgNone => { false } }
+  osg := ir::sgn_eq(g, ir::Sgn.SgS)
   match c {
     VcInt => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = vt.bytes, signed = osg), pi)) }
     VcBool => { return convert_acc(pagg == false and pt == "bool") }
@@ -18902,7 +19168,8 @@ implicit_targ_from_recv := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, rec
             }
             if pos >= 0 {
               rbn := base_type_name(src, recv_ts, recv_tl)
-              return typearg_at(src, rbn.s, rbn.n, usize(pos))
+              rta := typearg_at(src, rbn.s, rbn.n, usize(pos))
+              return CSpan(s = rta.s, n = rta.n)
             }
           }
           p = pm.next
@@ -18970,6 +19237,89 @@ recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs
     }
   }
   best
+}
+
+## #2336 — `recv_redirect_generic` for the collect pass, for a receiver whose type `recv_full_pre` cannot name
+## but `ufcs_recv_targ` reads (a struct a generic call returned: `v := vec::new(u64, a)`, then `v.free()`). The
+## emit pass knows the type of such a local and moves the call by it, so the instance collected here has to be
+## the moved one. A callee with a written path, and a name that a scope the call sees binds, stay at `gi`: the
+## name decides there (Declarations §6.1), and where the emit pass moves such a call too (#2413), an
+## instance collected for it would make a wrong call link. So does a call that some function of the name fits
+## with its type arguments written (`v.pk(u8, 5)`): the emit pass keeps that one. And the result's binding is
+## sized by `ret_call_target`, which cannot name this receiver either, so the call moves only between functions
+## that return one and the same scalar.
+recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, cl : usize, nargs : usize, args_head : Option(ptr(mut Arg)), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
+  if gi < 0 or recv_name_bound(decls, src, cs, cl) { return gi }
+  e := arg_expr_at(args_head, 0, a)
+  if recv_reads_as(decls, src, gi, nargs, e, penv, a) { return gi }
+  gd := deref(lower_ctx::decl_get(decls, usize(gi)))
+  cnt := rt::vec_len(deref(decls))
+  mut best := gi
+  for i in 0..cnt {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if d.kind == lower_layout::DECL_KIND_FN and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len) {
+      if d.arity == nargs { return gi }
+      if recv_reads_as(decls, src, i64(i), nargs, e, penv, a) { best = i64(i) }
+    }
+  }
+  if best == gi or not ret_same_scalar(decls, src, best, ret_call_target(decls, src, cs, cl, nargs, args_head, a)) { return gi }
+  best
+}
+## Whether functions `x` and `y` both return the builtin scalar of one name.
+ret_same_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> bool {
+  if x < 0 or y < 0 { return false }
+  dx := deref(lower_ctx::decl_get(decls, usize(x)))
+  dy := deref(lower_ctx::decl_get(decls, usize(y)))
+  if dx.ret_tl == 0 or not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
+  nm := str_at((src + dx.ret_ts), dx.ret_tl)
+  lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "bool" or nm == "char"
+}
+## Whether the callee `[cs, cs+cl)` is written with a path, or is a bare name that the collected body's module
+## or an ancestor of it declares or imports (Declarations §6.1).
+recv_name_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
+  if driver::d_colon_pos(src, cs, cl) >= 0 { return true }
+  ms := COLLECT_MOD_S
+  ml := COLLECT_MOD_L
+  if bare_callee_own(decls, src, cs, cl, ms, ml, resolve_callee_idx(decls, src, cs, cl, ms, ml)) { return true }
+  recv_import_callee(decls, src, cs, cl, ms, ml) >= 0 or callee_name_shadowed(decls, src, cs, cl, ms, ml, 0 - 1)
+}
+## The function the nearest import of the bare name `[cs, cs+cl)` on the chain of module `[ms, ms+ml)` names, an
+## ancestor's import too, which `resolve_callee_idx` does not ask when no module of the chain declares the
+## name. -1: none.
+recv_import_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  b : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, 0 - 1)
+  match b {
+    Some(bm) => { binding_callee_idx(decls, src, cs, cl, bm.s, bm.n) }
+    None => { 0 - 1 }
+  }
+}
+## Whether generic `gi`, called with its type arguments left out, takes receiver `e`: its first value
+## parameter `X(…)`, or `ptr(X(…))` by auto-ref (#987), has the head of `e`'s type.
+recv_reads_as := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, e : ptr(Expr), penv : Option(ptr(mut Param)), a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, usize(gi)))
+  if d.arity != nargs + tparam_count(decls, gi, src, a) { return false }
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" { p = pm.next }
+        else {
+          mut hs := pm.ts
+          mut hn := pm.tl
+          match ufcs_ref_pointee(src, pm.ts, pm.tl) { Some(x) => { hs = x.s; hn = x.n }; None => {} }
+          ut : UfcsTarg = ufcs_recv_targ(e, 0, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, hs, hn, decls, src, a)
+          match ut {
+            UfcsTarg::Read(us, un) => { return true }
+            UfcsTarg::OtherHead => { return false }
+            UfcsTarg::Unread => { return false }
+          }
+        }
+      }
+      None => { break }
+    }
+  }
+  false
 }
 
 ## ---------------------------------------------------------------------------------------------
@@ -19852,7 +20202,7 @@ index_signedness_type_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
         si := slot_of(cx.slots, cx.src, bv.s, bv.n)
         if si >= 0 {
           ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
-          if ent.ek == 5 { lt = local_type_span(cx.src, ent.ns, ent.nl) }
+          if ent.ek == 5 { lts := local_type_span(cx.src, ent.ns, ent.nl); lt = CSpan(s = lts.s, n = lts.n) }
         }
       } else {
         ## A declared array FIELD has no SlotEntry of its own: recover the field's
@@ -20669,7 +21019,7 @@ overload_args_match := fn(d : Decl, args_head : Option(ptr(mut Arg)), cx : ptr(L
             if at.n == 0 { at = ctor_type_span(an.e) }
             if at.n != 0 {
               pb := base_type_name(cx.src, pm.ts, pm.tl)
-              if not overload_type_eq(cx.src, at, pb) { return false }
+              if not overload_type_eq(cx.src, at, CSpan(s = pb.s, n = pb.n)) { return false }
             } else if arg_is_num_literal(an.e) {
               ## a bare integer/bool literal defaults to an integer type — it can only match an integer
               ## scalar parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the
@@ -21261,7 +21611,7 @@ emit_inline_body := fn(inl_ci : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx),
     lsub := Subst(gps = 0, gpl = 0, its = 0, itl = 0, gps2 = 0, gpl2 = 0, its2 = 0, itl2 = 0, gps3 = 0, gpl3 = 0, its3 = 0, itl3 = 0)
     loops := ctslots_len(cx.ctslots)
     collect_slots(ls, icd.body_stmts, cx.src, cx.decls, deref(cx.mar), cx.mar, ptr(lsub), cx.ctslots)
-    forget_value_loops(cx.ctslots, loops)
+    rebase_value_loops(cx.ctslots, loops, ptr(ls), lseed, svec_len(cx.slots))
     lcnt := svec_len(ptr(ls)) - lseed
     mut li : usize = 0
     mut lcum : usize = 0
@@ -21321,6 +21671,7 @@ emit_inline_body := fn(inl_ci : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx),
     emit_stmts(icd.body_stmts, sb, cx, nl)
     ## #1664: the body's FINAL EXPRESSION is the call's value — emit it (see `emit_inline_tail_value`).
     emit_inline_tail_value(icd.value, icd.ret_ts, icd.ret_tl, cstruct, cfloat, sb, cx, a, nl)
+    forget_value_loops(cx.ctslots, loops)
     cx.epi = ov_epi
     cx.ret_float = ov_rf
     cx.ret_enum = ov_re
@@ -21645,7 +21996,7 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
     lsub := Subst(gps = 0, gpl = 0, its = 0, itl = 0, gps2 = 0, gpl2 = 0, its2 = 0, itl2 = 0, gps3 = 0, gpl3 = 0, its3 = 0, itl3 = 0)
     loops := ctslots_len(cx.ctslots)
     collect_slots(ls, icd.body_stmts, cx.src, cx.decls, deref(cx.mar), cx.mar, ptr(lsub), cx.ctslots)
-    forget_value_loops(cx.ctslots, loops)
+    rebase_value_loops(cx.ctslots, loops, ptr(ls), 0, svec_len(cx.slots))
     lcnt := svec_len(ptr(ls))
     mut li : usize = 0
     while li < lcnt {
@@ -21677,6 +22028,7 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
     emit_stmts(icd.body_stmts, sb, cx, nl)
     ## #1664: the body's FINAL EXPRESSION is the call's value — emit it (see `emit_inline_tail_value`).
     emit_inline_tail_value(icd.value, icd.ret_ts, icd.ret_tl, cstruct, cfloat, sb, cx, a, nl)
+    forget_value_loops(cx.ctslots, loops)
     cx.epi = ov_epi
     cx.ret_float = ov_rf
     cx.ret_enum = ov_re
@@ -23409,13 +23761,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## The mono pre-pass performs the matching transitive collection so the `__<concrete>`
         ## instance is defined. (Fires only inside an instance with a type-param arg — src/ has no
         ## such nested call, so it never fires there → fixpoint-neutral.)
-        if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp_s, cx.gp_l) {
-          ta = CSpan(s = cx.it_s, n = cx.it_l)
-        } else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp2_s, cx.gp2_l) {
-          ta = CSpan(s = cx.it2_s, n = cx.it2_l)
-        } else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta.s, ta.n, cx.gp3_s, cx.gp3_l) {
-          ta = CSpan(s = cx.it3_s, n = cx.it3_l)
-        }
+        ta = call_targ_span(cx, ta.s, ta.n)
         ## SECOND type-param (`map(T, U, …)`): read its type-arg + skip position; erase BOTH args.
         ## `skip2 = -1` for a single-type-param callee → byte-identical single-tag path.
         ntpc := tparam_count(cx.decls, gi, cx.src, a)
@@ -23434,9 +23780,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
           ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
-          if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp_s, cx.gp_l) { ta2 = CSpan(s = cx.it_s, n = cx.it_l) }
-          else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp2_s, cx.gp2_l) { ta2 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-          else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta2.s, ta2.n, cx.gp3_s, cx.gp3_l) { ta2 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+          ta2 = call_targ_span(cx, ta2.s, ta2.n)
         }
         ## THIRD type-param (`Result::map(T, E, U, …)`): its type-arg + skip; erase all three leading args.
         mut ta3 := CSpan(s = 0, n = 0)
@@ -23445,9 +23789,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
           ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
           if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
-          if cx.gp_l != 0 and cx.it_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp_s, cx.gp_l) { ta3 = CSpan(s = cx.it_s, n = cx.it_l) }
-          else if cx.gp2_l != 0 and cx.it2_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp2_s, cx.gp2_l) { ta3 = CSpan(s = cx.it2_s, n = cx.it2_l) }
-          else if cx.gp3_l != 0 and cx.it3_l != 0 and lower_ctx::streq(cx.src, ta3.s, ta3.n, cx.gp3_s, cx.gp3_l) { ta3 = CSpan(s = cx.it3_s, n = cx.it3_l) }
+          ta3 = call_targ_span(cx, ta3.s, ta3.n)
         }
         ## IMPLICIT payload type-arg (derive's enum `hash(p)`): a single-type-param generic called with
         ## the current arm's payload binding as its ONLY arg — the type-arg is IMPLICIT (the payload's
@@ -25871,7 +26213,8 @@ array_lit_elem_words := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> i64 
 }
 array_lit_words := fn(v : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> usize {
   mut n : i64 = 0
-  mut g : Option(ptr(mut Arg)) = array_lit_info(v).ehead
+  ali := array_lit_info(v)
+  mut g : Option(ptr(mut Arg)) = ali.ehead
   loop {
     match g {
       Some(gq) => {
@@ -29417,6 +29760,21 @@ defer_frame_push := fn(cx : ptr(LCtx)) {
   cx.defer_frame[cx.defer_sp] = cx.defer_n
   cx.defer_sp = cx.defer_sp + 1
 }
+## #2246 — the action written last into the ledger joins it, with the names in reach where the `defer` stands.
+defer_register := fn(cx : ptr(LCtx)) {
+  cx.defer_map[cx.defer_n] = svec_base(cx.slots)
+  cx.defer_map_len[cx.defer_n] = svec_len(cx.slots)
+  cx.defer_n = cx.defer_n + 1
+}
+## The slot map action `j` of the ledger is lowered over: the entries in reach at its `defer`, copied, because
+## what the lowering adds must not land on an entry of the map in use where the action runs.
+defer_slots := fn(out : ptr(SVec), cx : ptr(LCtx), j : usize) {
+  at := SVec(base = cx.defer_map[j], len = cx.defer_map_len[j], cap = cx.defer_map_len[j], arena = cx.mar)
+  for i in 0..at.len {
+    en := deref(svec_at(SlotEntry, ptr(at), i))
+    svec_push(deref(out), en)
+  }
+}
 defer_frame_pop := fn(cx : ptr(LCtx)) { if cx.defer_sp > 0 { cx.defer_sp = cx.defer_sp - 1 } }
 ## The `Stmt::Match` arm of `emit_stmts`, moved out verbatim (Step 4.1). Statement-position dispatch;
 ## the caller keeps `s = nx`. Touches no module global.
@@ -29797,6 +30155,19 @@ emit_st_comp_for := fn(cst : ptr(mut Stmt), cvs : usize, cvl : usize, cisvar : u
 
 
 emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
+  ## #2246 — a block with slots of its own is emitted over them; its record is set aside meanwhile.
+  match head {
+    Some(hq) => {
+      ri := slot_run_of(cx.ctslots, hq, SLOT_RUN_BLOCK)
+      if ri >= 0 {
+        slot_run_become(cx.ctslots, usize(ri), SLOT_RUN_SPENT)
+        emit_own_run(usize(ri), head, sb, cx, nl)
+        slot_run_become(cx.ctslots, usize(ri), SLOT_RUN_BLOCK)
+        return
+      }
+    }
+    None => {}
+  }
   a := arena_of(cx)
   ## DEFER (§9.3): only if this block carries a `defer` marker do we track exit-ordering (gate: defer-free
   ## code — all of `src/`+`lib/` — pays nothing beyond this cheap prescan). `defer_exit_seen` becomes true
@@ -29818,7 +30189,8 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           if defer_exit_seen { panic("selfhost: defer — a `defer` that follows an early-exit path (return/?/branch) is not yet modelled; place defers before any early exit (fail-loud rather than run a mis-registered cleanup)") }
           if cx.defer_n >= 128 { panic("selfhost: defer — more than 128 defers in one function is unsupported") }
           cx.defer_inner[cx.defer_n] = dfi
-          cx.defer_n = cx.defer_n + 1
+          cx.defer_blk[cx.defer_n] = 0
+          defer_register(cx)
           s = stmt_next(sq)
           continue
         }
@@ -29832,7 +30204,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           if cx.defer_n >= 128 { panic("selfhost: defer — more than 128 defers in one function is unsupported") }
           cx.defer_blk_head[cx.defer_n] = dbi
           cx.defer_blk[cx.defer_n] = 1
-          cx.defer_n = cx.defer_n + 1
+          defer_register(cx)
           e := defer_blk_end_h(dbq, cx.src, a)
           s = stmt_next(e)
           continue
@@ -31695,7 +32067,7 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
       ir_inl_tmp = i64(ib) + i64(inl_reserve) - 1
     }
   }
-  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
   cxv.fn_id = di
   cxv.ctslots = ptr(ir_cts)
   cx := ptr(cxv)
@@ -32474,7 +32846,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## this branch never fires for the self-host build (byte-identical → the TOOL-1 fixpoint holds).
   if fn_is_naked(p.src, d.name_start, d.name_len) {
     push_str(sb, ":\n")
-    mut ncx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+    mut ncx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
     ncx.fn_id = di
     ncx.ctslots = ptr(ct_slots)
     emit_stmts(d.body_stmts, sb, ptr(ncx), nl)
@@ -32747,7 +33119,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## push/drain ops are skipped and the emitted tree gas stays byte-identical (the TOOL-1 fixpoint is
   ## neutral). `defer_sp` starts at 0: the fn body has NO frame, only nested blocks push.
   d_has_defer := stmts_have_defer(d.body_stmts, p.src, deref(p.mar))
-  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
   cx.fn_id = di
   cx.ctslots = ptr(ct_slots)
   emit_stmts(d.body_stmts, sb, ptr(cx), nl)
@@ -33436,16 +33808,28 @@ stmt_may_early_exit := fn(h : ptr(mut Stmt), src : ptr(u8), a : rt::Arena) -> bo
 ## still owes). LIFO: the highest-index (most recently registered) runs first. THE CHAIN CONSUMES the
 ## ledger — it decrements `cx.defer_n` as it emits and ends with `cx.defer_n == boundary` — so a
 ## block-defer's own statements (emitted via `emit_stmts`) see a consistent ledger. A call to the chain
-## emits NOTHING when the block owed nothing (`cx.defer_n <= boundary`). The cleanup actions are calls
-## that clobber the return registers, so the delivered result (%rax, and %rdx for a 2-register aggregate/
-## str return; the float return's bits also live in %rax here) is saved across them (2 pushes keep 16-byte
-## stack alignment).
+## emits NOTHING when the block owed nothing (`cx.defer_n <= boundary`). An action is lowered over the names in
+## reach at its `defer` (`defer_slots`), not over those where it runs. The cleanup actions are calls
+## that clobber the return registers, and a `defer` MUST NOT change the computed result (Memory §5.8), so
+## EVERY register a result can travel in (`emit_retreg` 0..6; a float's bits and a hidden result pointer
+## are in %rax here) is saved across them. %rsp is then aligned to 16 and its old value kept on top: a
+## `break x` has pushed its value and a `?` may leave operands behind, so the residue is not known here.
 emit_defer_chain := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize, boundary : usize) {
   if cx.defer_n <= boundary { return }
-  push_str(sb, "  pushq %rax\n  pushq %rdx\n")
+  for k in 0..RETREG_COUNT {
+    push_str(sb, "  pushq ")
+    emit_retreg(sb, k)
+    push_str(sb, "\n")
+  }
+  push_str(sb, "  movq %rsp, %rax\n  andq $-16, %rsp\n  pushq %rax\n  pushq %rax\n")
   while cx.defer_n > boundary {
     cx.defer_n = cx.defer_n - 1
     j := cx.defer_n
+    outer := cx.slots
+    mut own := SVec(base = 0, len = 0, cap = 0, arena = cx.mar)
+    svec_new(own, cx.mar, cx.defer_map_len[j] + 8)
+    defer_slots(ptr(own), cx, j)
+    cx.slots = ptr(own)
     if cx.defer_blk[j] == 1 {
       hd := cx.defer_blk_head[j]
       ## Run the block's statements AS A UNIT, stopping at its `__deferblkend` marker (`cx.ir_stop`):
@@ -33461,8 +33845,14 @@ emit_defer_chain := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena
       emit_gas(inner, sb, cx, a, nl)      ## the cleanup action leaves one value on the stack
       push_str(sb, "  popq %rax\n")       ## discard it (a defer's result is ignored, Memory §5.8)
     }
+    cx.slots = outer
   }
-  push_str(sb, "  popq %rdx\n  popq %rax\n")
+  push_str(sb, "  popq %rax\n  movq %rax, %rsp\n")
+  for k in 0..RETREG_COUNT {
+    push_str(sb, "  popq ")
+    emit_retreg(sb, RETREG_COUNT - 1 - k)
+    push_str(sb, "\n")
+  }
   if cx.ret_float { push_str(sb, "  movq %rax, %xmm0\n") }
 }
 
@@ -33508,8 +33898,10 @@ mut _mn_ml : [usize; 512] = [0; 512]
 mut _mark_ms : usize = 0
 mut _mark_ml : usize = 0
 mark_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := lower_layout::_name_hash(src, ns, nl)
-  if _mn_n[h] == nl and _mn_src[h] == src and _mn_ms[h] == _mark_ms and _mn_ml[h] == _mark_ml and lower_ctx::streq(src, _mn_s[h], _mn_n[h], ns, nl) { return }
+  if _mn_n[h] == nl and _mn_src[h] == srcw and _mn_ms[h] == _mark_ms and _mn_ml[h] == _mark_ml and lower_ctx::streq(src, _mn_s[h], _mn_n[h], ns, nl) { return }
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, ns, nl)
   ## When the caller module contains a same-named declaration, that is the resolved bare call. Check
@@ -33550,7 +33942,7 @@ mark_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl 
     }
     k += 1
   }
-  if nl != 0 { _mn_s[h] = ns; _mn_n[h] = nl; _mn_src[h] = src; _mn_ms[h] = _mark_ms; _mn_ml[h] = _mark_ml }
+  if nl != 0 { _mn_s[h] = ns; _mn_n[h] = nl; _mn_src[h] = srcw; _mn_ms[h] = _mark_ms; _mn_ml[h] = _mark_ml }
 }
 ## Mark a qualified callee against its defining module and tail name. The ordinary `mark_name` path
 ## intentionally over-approximates bare calls, but applying it to `std::os::sys_mmap` also marks a
@@ -33867,6 +34259,7 @@ mark_calls_stmts := fn(head : Option(ptr(mut Stmt)), rb : usize, decls : ptr(rt:
           }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { mark_calls_expr(fv, rb, decls, src, a); s = nx }
           Stmt::FieldPathAssign(pl, fpv, nx) => {
+            ## the place may hold a call too: `deref(f(x)).a.b = v`
             mark_calls_expr(pl, rb, decls, src, a)
             mark_calls_expr(fpv, rb, decls, src, a)
             s = nx
@@ -34812,25 +35205,12 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       tn := ivec_len(ptr(tmp))
       for k in 0..tn {
         te := ivec_at(ptr(tmp), k)
-        ## substitute each nested type-arg lexeme against the enclosing params (T → ie.ts, U → ie.ts2,
-        ## W → ie.ts3). The `tp3` branches fire only for a 3-type-param generic (tp3nl != 0) → a
-        ## 1-/2-param generic is byte-identical (the original two-way substitution).
-        mut nts := te.ts
-        mut ntl := te.tl
-        if lower_ctx::streq(src, te.ts, te.tl, tp.ns, tp.nl) { nts = ie.ts; ntl = ie.tl }
-        else if tp2nl != 0 and lower_ctx::streq(src, te.ts, te.tl, tp2ns, tp2nl) { nts = ie.ts2; ntl = ie.tl2 }
-        else if tp3nl != 0 and lower_ctx::streq(src, te.ts, te.tl, tp3ns, tp3nl) { nts = ie.ts3; ntl = ie.tl3 }
-        mut nts2 := te.ts2
-        mut ntl2 := te.tl2
-        if tp2nl != 0 and lower_ctx::streq(src, te.ts2, te.tl2, tp2ns, tp2nl) { nts2 = ie.ts2; ntl2 = ie.tl2 }
-        else if lower_ctx::streq(src, te.ts2, te.tl2, tp.ns, tp.nl) { nts2 = ie.ts; ntl2 = ie.tl }
-        else if tp3nl != 0 and lower_ctx::streq(src, te.ts2, te.tl2, tp3ns, tp3nl) { nts2 = ie.ts3; ntl2 = ie.tl3 }
-        mut nts3 := te.ts3
-        mut ntl3 := te.tl3
-        if tp3nl != 0 and lower_ctx::streq(src, te.ts3, te.tl3, tp3ns, tp3nl) { nts3 = ie.ts3; ntl3 = ie.tl3 }
-        else if tp2nl != 0 and lower_ctx::streq(src, te.ts3, te.tl3, tp2ns, tp2nl) { nts3 = ie.ts2; ntl3 = ie.tl2 }
-        else if lower_ctx::streq(src, te.ts3, te.tl3, tp.ns, tp.nl) { nts3 = ie.ts; ntl3 = ie.tl }
-        add_inst(insts, src, te.gi, nts, ntl, nts2, ntl2, nts3, ntl3)
+        ## Each nested type argument over the enclosing instance's (T → ie.ts, U → ie.ts2, W → ie.ts3), inside
+        ## a composed argument too (`Box(T)`, #1851), exactly as the call sites spell the label they call.
+        n1 := subst_targ_span(src, te.ts, te.tl, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
+        n2 := subst_targ_span(src, te.ts2, te.tl2, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
+        n3 := subst_targ_span(src, te.ts3, te.tl3, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
+        add_inst(insts, src, te.gi, n1.s, n1.n, n2.s, n2.n, n3.s, n3.n)
       }
       ## COMPTIME-FOR (self-recursive derive): a generic fn whose body has `comptime for f in
       ## typeinfo(T).fields { … <gi>(f.type, …) }` (hash/eq/cmp) unrolls, inside instance `(gi, ie.ts)`,
@@ -34929,7 +35309,7 @@ emit_unchecked_instances := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf,
 
 pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : ptr(u8), src_n : usize, mar : ptr(mut rt::Arena), a : rt::Arena, in out nl : usize, spanbase : usize, library_mode : bool) {
   ## #529 — the lowerers see identity-class bitcasts erased into their operands (`ast::bitcast_identity_erase`).
-  ast::bitcast_identity_erase(unchecked bitcast(usize, a.base), unchecked bitcast(usize, a.base) + a.off)
+  ast::bitcast_identity_erase(unchecked bitcast(usize, deref(mar).base), unchecked bitcast(usize, deref(mar).base) + deref(mar).off)
   LOWER_SRC_N = src_n
   ## COMMIT 3 (--ra default-on): probe the `ALATYR_RA=0` OFF escape hatch ONCE (intra-module write of
   ## RA_ON). Default → `emit_fn` register-allocates the scalar-leaf shape; `ALATYR_RA=0` forces the old
@@ -34979,7 +35359,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## float offsets ≤ the token count ≤ that cap, so `rt::vec_push` never overflows. For `src/`+`lib/`
   ## every float offset is unique → nothing is deduped → the GAS is byte-identical (fixpoint-neutral).
   scap := deref(decls).cap + 16
-  mut seen := rt::Vec(data = rt::bump(deref(mar), scap * 8), len = 0, cap = scap)
+  mut seen := rt::vec_cap(deref(mar), scap)
   ## TOOL-6 slice 1b-ii (per-module BLOCK reorg): the `.rodata` STRING-literal emission is MOVED down into
   ## the merged per-module loop (each module's `.rodata` strings now sit immediately before that same
   ## module's `.text` fn defs, forming ONE contiguous rodata+text block per module — the exact physical

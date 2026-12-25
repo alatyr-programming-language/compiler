@@ -961,7 +961,9 @@ pub LCtx := struct {
   ## function being emitted, in REGISTRATION order: each `__defer(<expr>)` marker stores the inner
   ## expr handle in `defer_inner[j]`; each `__deferblk()` block marker stores the block-head `Stmt`
   ## handle there and sets `defer_blk[j]` (so the block's statements run together at that LIFO
-  ## position). `defer_n` is the count. `defer_frame` is the per-BLOCK frame stack — each entry is
+  ## position). `defer_map[j]`/`defer_map_len[j]` are the base and length of the slot map in force there:
+  ## the action runs elsewhere, but it means the names in reach where it is written. `defer_n` is the
+  ## count. `defer_frame` is the per-BLOCK frame stack — each entry is
   ## the `defer_n` at that block's entry, i.e. its drain BOUNDARY — and `defer_sp` its depth.
   ## `defer_active` (does ANY statement of this fn, at any depth, carry a `defer` marker) gates
   ## EVERY frame push/drain/`loop_dframe` write, so a defer-free fn pays nothing and emits no frame
@@ -979,6 +981,7 @@ pub LCtx := struct {
   defer_active : bool,
   defer_n : usize, defer_sp : usize,
   defer_inner : [usize; 128], defer_blk : [usize; 128], defer_blk_head : [Option(ptr(mut Stmt)); 128],
+  defer_map : [usize; 128], defer_map_len : [usize; 128],
   defer_frame : [usize; 64],
   ## LOOP-TARGET STACK (Control Flow §7.1) — one frame per lexically-enclosing loop of the function
   ## being emitted, mirroring the parser's `P_LOOP_*` label stack so a `break`/`continue` DEPTH
@@ -1012,7 +1015,7 @@ pub LCtx := struct {
   ## ENCLOSING list, so an un-rebounded walk would re-emit the rest of the function).
   ## Carried HERE (was the module global `IR_EMIT_STOP`) because the writers sit in the `ir` and
   ## `deferloop` bands and the reader in `stmt`: it is the one global that would otherwise keep
-  ## `lower/ir.al` — the cleanest 1 956-line band in the file, with 62 globals nobody else touches —
+  ## `lower/leaf_ir.al` — the cleanest 1 956-line band in the file, with 62 globals nobody else touches —
   ## from being extractable.
   ir_stop : Option(ptr(mut Stmt)),
   ## FN-6 — the float-ARGUMENT mask of the INDIRECT call whose arguments are about to be lowered

@@ -44,7 +44,10 @@
 # This script never gates on a FINDING: it exits 0 whenever it could take the differential, whatever
 # it found. Each disagreement is a triage item — an IR or selector bug, a legacy x86 bug the IR
 # answers per the specification, or a spec-silent question — and the triage's conclusions are not
-# this script's to hold. What it must do is prove it can see one: `--self-test` feeds the analysis
+# this script's to hold. The one conclusion it draws itself is `held=`: the disagreements that the
+# program's own statement does NOT settle against the legacy emitter. `scripts/full.sh` ratchets that
+# number (`scripts/ir_diff.baseline`), so a row where the IR gives the stated answer and `emit_fn` does
+# not is printed and not held, and every other row is. What it must do is prove it can see one: `--self-test` feeds the analysis
 # planted collections (no compiler), and a planted disagreement of each class must be reported with
 # its path, a planted agreement must not be.
 #
@@ -92,9 +95,36 @@ ulimit -c 0
 # existed ir_diff never read it: every disagreement was "unexplained" even when the file named the culprit.
 . "$(dirname "${BASH_SOURCE[0]}")/fixture_oracle.sh"
 
-# verdict <oracle> <x86_phase> <x86_exit> <ir_phase> <ir_exit> — who is wrong, given what the program
-# declares. A refusal the emitter documents and the IR path does not need is a STOPGAP, not a defect;
-# an exit that contradicts the declared one IS the defect, and it is named after the path that has it.
+# declared <file> — the outcome the program states for x86_64. The `## expect:` directive comes first
+# (`expect_scan`; its x86_64 line before the unscoped one), then the older header shapes (`oracle`):
+#   exit:<N>      `run N`, or `trap`, which is exit 132 on x86_64; also `## Expected exit: N`
+#   must-reject   `reject`: the specification refuses the program
+#   accept        a valid program with no run result claimed
+#   reject        `## build_reject`, the older marker
+#   none          states nothing, or states it in a line that does not parse
+declared() {
+  local out
+  [ -f "$1" ] || { echo none; return; }
+  out="$(expect_scan "$1" | awk -F'\t' '
+    $2 == "!" { bad = 1 } $2 == "x86_64" { own = $3 } $2 == "*" { all = $3 }
+    END { print (bad ? "malformed" : own != "" ? own : all) }')"
+  case "$out" in
+    run:*) echo "exit:${out#run:}" ;;
+    trap) echo "exit:132" ;;
+    reject) echo must-reject ;;
+    accept) echo accept ;;
+    malformed) echo none ;;
+    *) oracle "$1" ;;
+  esac
+}
+
+# verdict <declared> <x86_phase> <x86_exit> <ir_phase> <ir_exit> — who is wrong, given what the program
+# declares. A path answers a declared exit only by RUNNING to it: a build that fails with the same
+# number does not, and neither does a build that timed out. `accept` and `reject` state no exit, so they
+# settle a row only where the IR side ended as they ask. Exit 1 is the compiler's located refusal; 13 and
+# 14 are a failed `as` and `ld`, and a crash is a signal, so none of those refused the program. A program
+# that hung or died by a signal (124 and above, `ordinary`) is not shown to be right.
+ordinary() { [ "$1" -lt 124 ] 2>/dev/null; }
 verdict() {
   local o="$1" xp="$2" xe="$3" ip="$4" ie="$5"
   case "$o" in
@@ -103,14 +133,24 @@ verdict() {
       elif [ "$xp" = build ] && [ "$ip" = build ]; then echo BOTH-REFUSE
       elif [ "$ip" = build ] && [ "$xp" = run ]; then echo IR-REFUSES
       else echo UNEXPLAINED; fi ;;
+    must-reject)
+      if [ "$ip" = build ] && [ "$xp" = run ] && [ "$ie" = 1 ]; then echo LEGACY-WRONG
+      elif [ "$ip" = run ]; then echo IR-WRONG
+      else echo UNEXPLAINED; fi ;;
+    accept)
+      if [ "$xp" = build ] && [ "$ip" = run ] && ordinary "$ie"; then echo LEGACY-WRONG
+      elif [ "$ip" = build ] && [ "$xp" = run ]; then echo IR-WRONG
+      else echo UNEXPLAINED; fi ;;
     exit:*)
-      local want=${o#exit:}
-      # the path whose exit CONTRADICTS the declared one is the wrong one — read it that way round, as
-      # the first draft of this did not: xe matching the declaration says nothing is wrong with x86.
-      if [ "$xe" != "$want" ] && [ "$ie" = "$want" ]; then echo LEGACY-WRONG
-      elif [ "$ie" != "$want" ] && [ "$xe" = "$want" ]; then echo IR-WRONG
-      elif [ "$xe" != "$want" ] && [ "$ie" != "$want" ]; then echo BOTH-WRONG
-      else echo STDOUT-ONLY; fi ;;
+      local want=${o#exit:} xok=0 iok=0
+      [ "$xp" = run ] && [ "$xe" = "$want" ] && xok=1
+      [ "$ip" = run ] && [ "$ie" = "$want" ] && iok=1
+      case "$xok$iok" in
+        01) echo LEGACY-WRONG ;;
+        10) echo IR-WRONG ;;
+        00) echo BOTH-WRONG ;;
+        *) echo STDOUT-ONLY ;;
+      esac ;;
     *) echo UNEXPLAINED ;;
   esac
 }
@@ -159,7 +199,7 @@ verbs_for() {
 analyse() {
   local W="$1" path drc nsel xp xe xs ip ie is
   local n=0 withir=0 agree=0 dis=0 dbuild=0 dexit=0 dstdout=0 noir=0 refused=0 vfail=0 dfail=0 nfn=0
-  local unexp=0 attrib=0
+  local unexp=0 attrib=0 held=0
   : > "$W/disagree"; : > "$W/vfail"; : > "$W/dfail"; : > "$W/unexplained"
   for r in "$W"/rows/*; do
     [ -f "$r" ] || continue
@@ -179,17 +219,19 @@ analyse() {
     dis=$((dis + 1))
     case "$cls" in build) dbuild=$((dbuild + 1)) ;; exit) dexit=$((dexit + 1)) ;; stdout) dstdout=$((dstdout + 1)) ;; esac
     local o v
-    o=$(oracle "$path"); v=$(verdict "$o" "$xp" "$xe" "$ip" "$ie")
+    o=$(declared "$path"); v=$(verdict "$o" "$xp" "$xe" "$ip" "$ie")
     if [ "$v" = UNEXPLAINED ]; then unexp=$((unexp + 1)); echo "$path" >> "$W/unexplained"; else attrib=$((attrib + 1)); fi
+    # held: everything but a row the program's own statement settles against the legacy emitter
+    [ "$v" = LEGACY-WRONG ] || held=$((held + 1))
     printf '  DISAGREE %-6s %-18s %s  (ir fns %s)  legacy: %s %s %.12s  ir: %s %s %.12s\n' \
       "$cls" "$v" "$path" "$nsel" "$xp" "$xe" "$xs" "$ip" "$ie" "$is" >> "$W/disagree"
   done
-  echo "ir diff: programs=$n with-ir=$withir ir-fns=$nfn agree=$agree disagree=$dis (build=$dbuild exit=$dexit stdout=$dstdout) attributed=$attrib unexplained=$unexp no-ir=$noir refused-by-check=$refused verify-failed=$vfail dump-failed=$dfail"
+  echo "ir diff: programs=$n with-ir=$withir ir-fns=$nfn agree=$agree disagree=$dis (build=$dbuild exit=$dexit stdout=$dstdout) attributed=$attrib unexplained=$unexp no-ir=$noir refused-by-check=$refused verify-failed=$vfail dump-failed=$dfail held=$held"
   if [ -s "$W/disagree" ]; then sort -k3 "$W/disagree"; fi
   if [ -s "$W/unexplained" ]; then
     echo "  UNEXPLAINED: these disagree and their own header declares no expected outcome, so nothing in"
-    echo "  the repository says which path is wrong. Declare it in the file's header (## build_reject or"
-    echo "  ## Expected exit: N), or fix the path that is wrong — scripts/corroboration.sh <file> asks"
+    echo "  the repository says which path is wrong. Declare it in the file (## expect: run N, trap, accept"
+    echo "  or reject), or fix the path that is wrong — scripts/corroboration.sh <file> asks"
     echo "  the other three backends, whose agreement is the oracle:"
     sed 's/^/    /' "$W/unexplained"
   fi
@@ -214,6 +256,19 @@ if [ "$SELFTEST" = 1 ]; then
   printf '## build_reject — must FAIL LOUD.\nmain := fn() -> u64 { exit(2) }\n' > "$T/oracle/rejectdecl.al"
   printf '## Expected exit: 42\nmain := fn() -> u64 { exit(42) }\n' > "$T/oracle/irwrong.al"
   printf '## a regression with no declared outcome\nmain := fn() -> u64 { exit(3) }\n' > "$T/oracle/silent.al"
+  # the `## expect:` directive, by the same rule: the legacy path wrong by value, by a failed build and
+  # by accepting what must be refused; the IR wrong by value, by accepting it, and by refusing a valid
+  # program; a failed build whose exit equals the stated status; a scoped line over the unscoped one;
+  # and a malformed line, which states nothing
+  printf 'main := fn() -> u64 { exit(4) }\n## expect: run 42\n' > "$T/oracle/e_val.al"
+  printf 'main := fn() -> u64 { exit(5) }\n## expect: trap\n' > "$T/oracle/e_trap.al"
+  printf 'main := fn() -> u64 { exit(6) }\n## expect: reject "at line 1"\n' > "$T/oracle/e_rej.al"
+  printf 'main := fn() -> u64 { exit(7) }\n## expect: accept\n' > "$T/oracle/e_acc.al"
+  printf 'main := fn() -> u64 { exit(8) }\n## expect: run 1\n' > "$T/oracle/e_one.al"
+  printf 'main := fn() -> u64 { exit(9) }\n## expect: run 9\n## expect(x86_64): run 7\n' > "$T/oracle/e_scope.al"
+  printf 'main := fn() -> u64 { exit(9) }\n## expect run 42\n' > "$T/oracle/e_bad.al"
+  printf 'main := fn() -> u64 { exit(9) }\n## expect: run 42\n## expect run 42\n' > "$T/oracle/e_bad_valid.al"
+  printf '## Expected exit: 42\nmain := fn() -> u64 { exit(9) }\n## expect run 42\n' > "$T/oracle/e_bad_old.al"
   row test/agree.al 0 2 run 42 "$A" run 42 "$A"
   row test/p_exit.al 0 1 run 42 "$A" run 132 "$A"
   row test/p_stdout.al 0 1 run 42 "$A" run 42 "$B"
@@ -228,11 +283,40 @@ if [ "$SELFTEST" = 1 ]; then
   row "$T/oracle/irwrong.al" 0 1 run 42 "$A" run 7 "$A"
   row "$T/oracle/silent.al" 0 1 run 42 "$A" run 7 "$A"
   out="$(QUIET=0 analyse "$T" 2>&1)"
+  vd() { # name file want-verdict x86-phase x86-exit ir-phase ir-exit
+    local got; got="$(verdict "$(declared "$T/oracle/$2")" "$4" "$5" "$6" "$7")"
+    if [ "$got" = "$3" ]; then echo "ok   ir_diff self-test verdict $1"
+    else echo "FAIL ir_diff self-test verdict $1 (got '$got', want '$3')"; st_fail=$((st_fail + 1)); fi
+  }
+  vd expect-legacy-value e_val.al LEGACY-WRONG run 1 run 42
+  vd expect-legacy-build e_val.al LEGACY-WRONG build 1 run 42
+  vd expect-ir-value e_val.al IR-WRONG run 42 run 1
+  vd expect-ir-build e_val.al IR-WRONG run 42 build 1
+  vd expect-both-wrong e_val.al BOTH-WRONG run 1 run 2
+  vd expect-stdout-only e_val.al STDOUT-ONLY run 42 run 42
+  vd expect-trap e_trap.al LEGACY-WRONG run 255 run 132
+  vd expect-reject-ir-runs e_rej.al IR-WRONG build 1 run 42
+  vd expect-reject-legacy-runs e_rej.al LEGACY-WRONG run 42 build 1
+  vd expect-reject-ir-timeout e_rej.al UNEXPLAINED run 42 build_timeout 124
+  vd expect-accept-legacy-build e_acc.al LEGACY-WRONG build 1 run 3
+  vd expect-reject-both-refuse e_rej.al UNEXPLAINED build 1 build 2
+  vd expect-reject-ir-compiler-crash e_rej.al UNEXPLAINED run 42 build 139
+  vd expect-reject-ir-assembler-failure e_rej.al UNEXPLAINED run 42 build 13
+  vd expect-accept-ir-refuses e_acc.al IR-WRONG run 3 build 1
+  vd expect-accept-both-refuse e_acc.al UNEXPLAINED build 1 build 2
+  vd expect-accept-ir-crash e_acc.al UNEXPLAINED build 1 run 139
+  vd expect-accept-ir-hang e_acc.al UNEXPLAINED build 1 run 124
+  vd expect-accept-values e_acc.al UNEXPLAINED run 2 run 3
+  vd expect-failed-build-is-no-answer e_one.al IR-WRONG run 1 build 1
+  vd expect-scoped-line-wins e_scope.al LEGACY-WRONG run 9 run 7
+  vd expect-malformed-states-nothing e_bad.al UNEXPLAINED run 1 run 42
+  vd expect-malformed-beside-valid e_bad_valid.al UNEXPLAINED run 1 run 42
+  vd expect-malformed-beside-older-header e_bad_old.al UNEXPLAINED run 1 run 42
   chk() { # name needle
     if printf '%s\n' "$out" | grep -qF -- "$2"; then echo "ok   ir_diff self-test $1"
     else echo "FAIL ir_diff self-test $1 (needle '$2')"; st_fail=$((st_fail + 1)); fi
   }
-  chk summary "ir diff: programs=11 with-ir=8 ir-fns=11 agree=1 disagree=7 (build=2 exit=4 stdout=1) attributed=3 unexplained=4 no-ir=1 refused-by-check=1 verify-failed=1 dump-failed=0"
+  chk summary "ir diff: programs=11 with-ir=8 ir-fns=11 agree=1 disagree=7 (build=2 exit=4 stdout=1) attributed=3 unexplained=4 no-ir=1 refused-by-check=1 verify-failed=1 dump-failed=0 held=6"
   chk exit "DISAGREE exit   UNEXPLAINED"
   chk stdout "DISAGREE stdout UNEXPLAINED"
   chk build "DISAGREE build  UNEXPLAINED"
@@ -240,6 +324,13 @@ if [ "$SELFTEST" = 1 ]; then
   chk stopgap "DISAGREE build  STOPGAP-IR-RUNS"
   chk ir-wrong "DISAGREE exit   IR-WRONG"
   chk unexplained-lists-only-silent "    $T/oracle/silent.al"
+  row "$T/oracle/e_val.al" 0 1 run 1 "$A" run 42 "$A"
+  if QUIET=0 analyse "$T" 2>&1 | grep -qE 'disagree=8 .*attributed=4 .* held=6$'; then echo "ok   ir_diff self-test a legacy-wrong row is counted and not held"
+  else echo "FAIL ir_diff self-test a legacy-wrong row is counted and not held"; st_fail=$((st_fail + 1)); fi
+  row "$T/oracle/e_one.al" 0 1 run 2 "$A" run 3 "$A"
+  row "$T/oracle/e_scope.al" 0 1 run 7 "$A" run 7 "$B"
+  if QUIET=0 analyse "$T" 2>&1 | grep -qE 'disagree=10 .*attributed=6 .* held=8$'; then echo "ok   ir_diff self-test both-wrong and stdout-only rows are held"
+  else echo "FAIL ir_diff self-test both-wrong and stdout-only rows are held"; st_fail=$((st_fail + 1)); fi
   chk unexplained-count "unexplained=4"
   chk vfail "    test/vfail.al"
   if printf '%s\n' "$out" | grep -qE 'DISAGREE .*test/(agree|noir|reject)\.al'; then
@@ -281,7 +372,7 @@ if [ "$SELFTEST" = 1 ]; then
   verbs post post 0 "x86-legacy -"
   verbs unknown refuse 2 ""
   [ "$st_fail" = 0 ] || printf '%s\n' "$out" | sed 's/^/     /'
-  echo "ir_diff self-test: 25 checks, $st_fail failed"
+  echo "ir_diff self-test: 51 checks, $st_fail failed"
   [ "$st_fail" = 0 ] || exit 1
   exit 0
 fi

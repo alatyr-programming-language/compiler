@@ -67,7 +67,6 @@ field_type_is_float := lower_layout::field_type_is_float
 mut A64_TEST_MODE : bool = false
 mut A64_TEST_FILTER_P : usize = 0
 mut A64_TEST_FILTER_N : usize = 0
-mut A64_TEST_KEEP : bool = false
 mut A64_TEST_DECL_INDEX : usize = 0
 pub set_cross_test_mode := fn(mode : usize) -> i64 {
   A64_TEST_MODE = mode != 0
@@ -78,15 +77,11 @@ pub set_cross_test_filter := fn(p : usize, n : usize) -> i64 {
   A64_TEST_FILTER_N = n
   return 0
 }
-pub set_cross_test_options := fn(keep : usize) -> i64 {
-  A64_TEST_KEEP = keep != 0
-  return 0
-}
 ## MOD §6.3/§7.2 — the source-scan symbol helpers shared with the x86_64 lower: `@export("sym")` alias
 ## + `@extern("sym")` external symbol (both recover the attribute from source, no Decl field). `CSpan`
 ## is their span-result type. Reused (not duplicated) so the aarch64/x86_64 symbol rules stay identical.
 (CSpan, decl_at, decl_get, node_ptr, streq, param_find, effective_param_count, is_slice_local, arrty_nel, sub_arr_len, ann_span, expr_is_struct_lit, expr_struct_lit_ns, expr_struct_lit_nl, expr_field_base, expr_field_name_s, expr_field_name_l, expr_is_enum_lit, expr_enum_lit_ns, expr_enum_lit_nl, expr_enum_variant_ns, expr_enum_variant_nl, expr_is_str_lit, expr_str_lit_ns, expr_str_lit_nl, expr_str_lit_label, expr_call_name_ns, expr_call_name_nl, typeinfo_arg_span) := lower_ctx
-(export_name, extern_symbol, field_type_span, fixed_array_byte_return_len, fixed_array_byte_return_len_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_words) := lower
+(export_name, extern_symbol, field_type_span, fixed_array_byte_return_len, fixed_array_byte_return_len_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_typearg_span, tuple_words) := lower
 
 handle_id := fn(e : ptr(Expr)) -> i64 { i64(unchecked bitcast(usize, e)) }
 
@@ -861,7 +856,7 @@ mut A64_INST_TS2 : [usize; 512] = [0; 512]
 mut A64_INST_TL2 : [usize; 512] = [0; 512]
 mut A64_INST_TS3 : [usize; 512] = [0; 512]
 mut A64_INST_TL3 : [usize; 512] = [0; 512]
-mut A64_INST_N := 0
+mut A64_INST_N : usize = 0
 ## The emitted FLOAT-LITERAL pool for the current program: the source offsets whose
 ## `.Lflt<offset>: .double <text>` cell has ALREADY been written, `A64_FLT_N` live entries.
 ##
@@ -884,10 +879,10 @@ mut A64_INST_N := 0
 ## is exactly the status quo — both are loud, and the loud failure that keeps working programs working
 ## wins.
 mut A64_FLT_OFF : [usize; 1024] = [0; 1024]
-mut A64_FLT_N := 0
+mut A64_FLT_N : usize = 0
 ## True when `off` has NOT been emitted yet, recording it; false when this cell is already in the pool.
 a64_flt_first := fn(off : usize) -> bool {
-  mut i := 0
+  mut i : usize = 0
   mut found := false
   while i < A64_FLT_N {
     if A64_FLT_OFF[i] == off { found = true }
@@ -1977,7 +1972,7 @@ a64_array_nel := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, nl 
 ## by default, cleared inside an `unchecked` scope (the `Expr::Unchecked` arm saves/clears/restores it),
 ## so a bounds guard is present in checked code and comptime-absent under `unchecked`. A separate global
 ## because the native backends run their own emit (they do not route through `lower.al`).
-mut A64_CHK := true
+mut A64_CHK : bool = true
 ## FN-return float flag (§8 float ABI): set per-fn in emit_a64_fn to whether the fn returns f64/f32, read
 ## by emit_a64_epilogue to move the result bits x0 → d0 (the SysV float return register) before `ret`.
 ## A module global (the A64_CHK pattern) to avoid threading a param through emit_a64_stmts/match_arms.
@@ -2057,7 +2052,7 @@ mut A64_ARM_VL := 0
 ## The active arm-binding stack. emit_a64_match_arms passes only the innermost Bind list to recursive
 ## emitters, while a nested payload body can still refer to an outer binding. Keep each outer list and
 ## its frame base available for the Var resolver; direct inner bindings retain shadowing precedence.
-mut A64_BIND_DEPTH : i64 = 0
+mut A64_BIND_DEPTH : usize = 0
 mut A64_BIND_HEADS : [Option(ptr(mut Bind)); 32] = [Option.None; 32]
 mut A64_BIND_BASES : [i64; 32] = [0; 32]
 
@@ -2221,7 +2216,7 @@ emit_a64_print_template := fn(in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u
   raw := str_at((src + ss), sl * 4 + 16)
   firstarg := deref(arg_at(ah, "argument list ended early"))
   mut argp : Option(ptr(mut Arg)) = firstarg.next
-  mut k := 0
+  mut k : usize = 0
   mut dpos : usize = 0
   mut runstart : usize = 0
   while dpos < sl {
@@ -2955,7 +2950,7 @@ a64_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
 ## type-arg text). The 2nd/3rd spans are read from the resolver's OUT globals (set by the immediately
 ## preceding a64_resolve_typearg). Bounded by the array size.
 a64_inst_add := fn(src : ptr(u8), gi : usize, ts : usize, tl : usize) {
-  mut i := 0
+  mut i : usize = 0
   mut found := false
   while i < A64_INST_N {
     same0 := A64_INST_GI[i] == gi and streq(src, A64_INST_TS[i], A64_INST_TL[i], ts, tl)
@@ -6767,12 +6762,12 @@ emit_a64_store_payload_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBu
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  brk #0 // a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  brk #0 // a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -6906,12 +6901,12 @@ emit_a64_store_payload_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::St
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  brk #0 // a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  brk #0 // a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -7957,7 +7952,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             mut alitbyte := false
             if alitok {
               ag0 := ex_array_lit_ehead(v)
-              if ag0 != 0 {
+              if arg_any(ag0) {
                 albe := array_lit_byte_elem(decls, src, v, a)
                 if albe.n != 0 {
                   alitbyte = true
@@ -9461,103 +9456,6 @@ emit_a64_float_data := fn(list : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
   }
 }
 
-## TOOL-5 — substring filter over the source-level test description. This mirrors the native runner's
-## selection rule but keeps the cross backend independent of the x86 driver emitter.
-a64_test_selected := fn(src : ptr(u8), start : usize, len : usize) -> bool {
-  if A64_TEST_FILTER_N == 0 { return true }
-  desc := str_at((src + start), len)
-  needle := str_at(unchecked bitcast(ptr(u8), A64_TEST_FILTER_P), A64_TEST_FILTER_N)
-  if needle.len > desc.len { return false }
-  mut i : usize = 0
-  while i + needle.len <= desc.len {
-    if str_at(unchecked bitcast(usize, desc.ptr) + i, needle.len) == needle { return true }
-    i += 1
-  }
-  false
-}
-
-a64_test_is_result := fn(src : ptr(u8), d : Decl) -> bool {
-  if d.ret_tl < 6 { return false }
-  str_at((src + d.ret_ts), 6) == "Result"
-}
-
-a64_emit_test_desc := fn(in out sb : rt::StrBuf, src : ptr(u8), start : usize, len : usize, idx : usize) {
-  push_str(sb, ".La64testdesc") ; push_int(sb, i64(idx)) ; push_str(sb, ":\n  .byte ")
-  if len == 0 { push_str(sb, "0\n") } else {
-    mut i : usize = 0
-    while i < len {
-      if i != 0 { push_str(sb, ", ") }
-      push_int(sb, i64(bytes(str_at((src + start), len))[i]))
-      i += 1
-    }
-    push_byte(sb, 10)
-  }
-}
-
-a64_emit_test_report := fn(in out sb : rt::StrBuf, idx : usize, dlen : usize, kind : usize) {
-  push_str(sb, "  mov x0, #1\n  adrp x1, .La64testprefix\n  add x1, x1, :lo12:.La64testprefix\n  mov x2, #5\n  mov x8, #64\n  svc #0\n  mov x0, #1\n  adrp x1, .La64testdesc")
-  push_int(sb, i64(idx))
-  push_str(sb, "\n  add x1, x1, :lo12:.La64testdesc") ; push_int(sb, i64(idx))
-  push_str(sb, "\n  mov x2, #") ; push_int(sb, i64(dlen))
-  push_str(sb, "\n  mov x8, #64\n  svc #0\n  mov x0, #1\n  adrp x1, .La64test")
-  if kind == 0 { push_str(sb, "ok") }
-  if kind == 1 { push_str(sb, "soft") }
-  if kind == 2 { push_str(sb, "trap") }
-  push_str(sb, "\n  add x1, x1, :lo12:.La64test")
-  if kind == 0 { push_str(sb, "ok") }
-  if kind == 1 { push_str(sb, "soft") }
-  if kind == 2 { push_str(sb, "trap") }
-  push_str(sb, "\n  mov x2, #")
-  if kind == 0 { push_int(sb, 5) }
-  if kind != 0 { push_int(sb, 14) }
-  push_str(sb, "\n  mov x8, #64\n  svc #0\n")
-}
-
-## A small sequential runner for AArch64 Linux. Each test still gets its own child, so a trap cannot
-## abort later tests; `-k` controls whether a normal failure stops launching new children. The runner is
-## intentionally emitted here, beside the ABI it speaks, rather than translating the x86 register code.
-a64_emit_test_runner := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
-  push_str(sb, ".section .rodata\n.La64testprefix: .byte 116, 101, 115, 116, 32\n.La64testok: .byte 58, 32, 111, 107, 10\n.La64testsoft: .byte 58, 32, 70, 65, 73, 76, 32, 40, 115, 111, 102, 116, 41, 10\n.La64testtrap: .byte 58, 32, 70, 65, 73, 76, 32, 40, 116, 114, 97, 112, 41, 10\n")
-  cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.kind == 5 and a64_test_selected(src, d.name_start, d.name_len) { a64_emit_test_desc(sb, src, d.name_start, d.name_len, i) }
-    i += 1
-  }
-  push_str(sb, ".text\n.global _start\n_start:\n  mov x19, #0\n")
-  i = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.kind == 5 and a64_test_selected(src, d.name_start, d.name_len) {
-      push_str(sb, "  mov x0, #17\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x4, #0\n  mov x8, #220\n  svc #0\n  cbz x0, .La64child") ; push_int(sb, i64(i)) ; push_str(sb, "\n  cmp x0, #0\n  b.lt .La64forkfail") ; push_int(sb, i64(i)) ; push_str(sb, "\n  mov x20, x0\n  sub sp, sp, #16\n  mov x0, x20\n  mov x1, sp\n  mov x2, #0\n  mov x3, #0\n  mov x8, #260\n  svc #0\n  cmp x0, #0\n  b.lt .La64waitfail") ; push_int(sb, i64(i)) ; push_str(sb, "\n  ldr x2, [sp]\n  add sp, sp, #16\n  and x3, x2, #127\n  cbnz x3, .La64trap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      if a64_test_is_result(src, d) {
-        push_str(sb, "  lsr x3, x2, #8\n  and x3, x3, #255\n  cbnz x3, .La64soft") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      }
-      a64_emit_test_report(sb, i, d.name_len, 0)
-      push_str(sb, "  b .La64next") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".La64soft") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-      a64_emit_test_report(sb, i, d.name_len, 1)
-      push_str(sb, "  add x19, x19, #1\n")
-      if not A64_TEST_KEEP { push_str(sb, "  b .La64done\n") } else { push_str(sb, "  b .La64next") ; push_int(sb, i64(i)) ; push_str(sb, "\n") }
-      push_str(sb, ".La64trap") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-      a64_emit_test_report(sb, i, d.name_len, 2)
-      push_str(sb, "  add x19, x19, #1\n")
-      if not A64_TEST_KEEP { push_str(sb, "  b .La64done\n") } else { push_str(sb, "  b .La64next") ; push_int(sb, i64(i)) ; push_str(sb, "\n") }
-      push_str(sb, ".La64forkfail") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  b .La64trap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".La64waitfail") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  add sp, sp, #16\n  b .La64trap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".La64child") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  bl __test") ; push_int(sb, i64(i))
-      if a64_test_is_result(src, d) {
-        push_str(sb, "\n  cmp x0, #0\n  b.eq .La64childok") ; push_int(sb, i64(i)) ; push_str(sb, "\n  mov x0, #1\n  b .La64childexit") ; push_int(sb, i64(i)) ; push_str(sb, "\n.La64childok") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  mov x0, #0\n")
-      } else { push_str(sb, "\n  mov x0, #0\n") }
-      push_str(sb, ".La64childexit") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  mov x8, #93\n  svc #0\n")
-      push_str(sb, ".La64next") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-    }
-    i += 1
-  }
-  push_str(sb, ".La64done:\n  mov x0, x19\n  mov x8, #93\n  svc #0\n")
-}
-
 pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), src_n : usize, a0 : rt::Arena) {
   ## `a` advances past the fixed-array parameter plan's tables (`a64_isel_plan`), when it reserves any.
   mut a := a0
@@ -9577,7 +9475,9 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   ## #1641's review: which fixed-array parameter functions stay legacy (`a64_isel_plan`).
   a64_isel_plan(decls, sb, src, a)
   cnt := rt::vec_len(deref(decls))
-  if A64_TEST_MODE { a64_emit_test_runner(decls, sb, src, a) }
+  ## unchecked-ok: the description filter's address, as the driver published it (TOOL-5).
+  test_filter := str_at(unchecked bitcast(ptr(u8), A64_TEST_FILTER_P), A64_TEST_FILTER_N)
+  if A64_TEST_MODE { testrun::emit_test_runner(sb, testrun::TestArch.Aarch64, decls, src, test_filter, 1) }
   if not A64_TEST_MODE {
     push_str(sb, ".text\n.global _start\n_start:\n  bl ")
     mut entry_found := false
@@ -9609,7 +9509,7 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_get(decls, i))
-    if d.kind == 1 or (A64_TEST_MODE and d.kind == 5 and a64_test_selected(src, d.name_start, d.name_len)) {
+    if d.kind == 1 or (A64_TEST_MODE and d.kind == 5 and testrun::test_selected(src, d.name_start, d.name_len, test_filter)) {
       if d.kind == 5 { A64_TEST_DECL_INDEX = i }
       ## IR slice 1c: a function the shared IR builds and verifies is emitted by the selector
       ## (`src/aarch64/isel.al`); every other one keeps its legacy emission (owner decision D7).
@@ -9623,7 +9523,7 @@ pub emit_a64_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   ## emit one monomorphized instance per RECORDED (generic-fn, type) pair, with the instance
   ## substitution active (A64_SUB_ITS/ITL); `emit_a64_fn` skips the leading type-param. The loop
   ## re-reads `A64_INST_N` so instances discovered while emitting an earlier instance are also emitted.
-  mut mi := 0
+  mut mi : usize = 0
   while mi < A64_INST_N {
     mgi := A64_INST_GI[mi]
     A64_SUB_ITS = A64_INST_TS[mi]

@@ -23,8 +23,8 @@ arg_any := ast::arg_any
 ## Do two source spans denote the same name (content equality), mirroring nameres/sema.
 ## (Duplicated from `lower.al` — a 4-line leaf so the module is self-contained; cross-module
 ## constant churn is avoided.)
-## docs/ir.md §3.8.5 — the signedness census hook (`ir::sign_row`), reachable from `lower` and its
-## children, where the name `ir` is `lower`'s own child module (`src/lower/ir.al`).
+## docs/ir.md §3.8.5 — the signedness census hook (`ir::sign_row`), under one name `lower` and its
+## children share.
 pub ir_sign_row := fn(who : str, op : u8, l : ptr(Expr), r : ptr(Expr), src : ptr(u8), signed : bool) { ir::sign_row(who, op, l, r, src, signed) }
 pub ir_sign_open := fn() -> bool { ir::sign_open() }
 ## docs/ir-slice-1.md §8.3 (e3) — x86's legacy signedness queries read sema's record in the current
@@ -58,7 +58,7 @@ pub ir_arith_narrow := fn(be : ptr(Expr)) -> Option(str) {
   t : ir::VTy = ir::sty_get_cur(be)
   if not ir::vty_is_int(t) { return Option(str).None }
   g : ir::Sgn = t.sg
-  sg := match g { SgS => { true }; SgU | SgNone => { false } }
+  sg := ir::sgn_eq(g, ir::Sgn.SgS)
   if sg and t.bytes == 1 { return Option(str).Some("i8") }
   if sg and t.bytes == 2 { return Option(str).Some("i16") }
   if sg and t.bytes == 4 { return Option(str).Some("i32") }
@@ -1039,7 +1039,7 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
         res = i64(i)
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
@@ -1066,8 +1066,18 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
       ai := type_decl_in_module(decls, src, nm.s, nm.n, k, ah.s, ah.n)
       if ai >= 0 { return ai }
     }
+    ## #1851: a type argument the compiler spelled (`lower::push_targ_spelled`) carries the module that
+    ## declares it. When that module's own declaration is of another kind (a brand `k::Id` beside a struct
+    ## `m::Id`), the name is not the other module's type.
+    if not spelled_in_file(src, s) {
+      td := targ_decl_by_name(decls, src, s, n)
+      if td >= 0 and usize(deref(decl_get(decls, usize(td))).kind) != k { return 0 - 1 }
+    }
   }
   if besti >= 0 { return besti }
+  ## #1851: a brand the spelling module can name IS what the bare name means there (Modules §3), so the one
+  ## struct or enum of that name in a module it cannot name must not answer for it below.
+  if qh.n == 0 and brand_named_here(decls, src, s, n, nmod) { return 0 - 1 }
   ## No lowering module published (sema's `check`, an early pass): the historical answer, so the
   ## checker's own located diagnostic speaks rather than this layout reject. Ranking above still
   ## used the spelling module (#1734).
@@ -1112,7 +1122,7 @@ type_decl_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
     jc = jc + 1
     if lni_skip(decls, cnt, i, th) == false {
       d := deref(decl_get(decls, i))
-      if d.kind == k and streq(src, d.name_start, d.name_len, ns, nl)
+      if usize(d.kind) == k and streq(src, d.name_start, d.name_len, ns, nl)
          and type_mod_head_matches(src, d.mod_start, d.mod_len, hs, hl) { res = i64(i) }
     }
   }
@@ -1271,12 +1281,14 @@ same_path_head := fn(src : ptr(u8), as_ : usize, an : usize, bs : usize, bn : us
 ## `type_decl_ranked` (Modules §3), so a SIBLING's same-named struct can no longer win by sorting
 ## last in declaration order.
 pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: the cache is keyed by the naming module of THIS span, which is what the answer depends on.
   nmod := type_naming_at(src, s)
-  if _sdc_n[h] == n and _sdc_src[h] == src and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
+  if _sdc_n[h] == n and _sdc_src[h] == srcw and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
      and streq(src, _sdc_s[h], _sdc_n[h], s, n) and same_path_head(src, _sdc_s[h], _sdc_n[h], s, n) { return _sdc_i[h] }
   nm := name_tail(src, s, n)
   sqh := type_path_head(src, s, n)
@@ -1315,7 +1327,7 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   }
   ## no direct struct of this name, but the name is a type alias -> resolve its RHS (tail name).
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 2, "struct") }
-  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = src; _sdc_i[h] = res
+  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = srcw; _sdc_i[h] = res
   match nmod {
     Some(m) => { _sdc_ms[h] = m.s; _sdc_ml[h] = m.l; _sdc_ctx[h] = true }
     None => { _sdc_ms[h] = 0; _sdc_ml[h] = 0; _sdc_ctx[h] = false }
@@ -4145,7 +4157,7 @@ pub ty_is_scalar := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u
 ##
 ## `decl_*` / `ex_*` / `arg_list_count` / `param_tuple_open_at` rather than the backends' own
 ## spellings: `tparam_count`, `param_tuple_open`, `expr_is_int_lit`, `expr_is_zero` and `argc` are
-## already declared in `lower`, `lower/mono`, `lower/ir`, `cli` or `lib/std/process`, and a second
+## already declared in `lower`, `lower/mono`, `lower/leaf_ir`, `cli` or `lib/std/process`, and a second
 ## declaration of one of those names would change what a BARE call elsewhere in the tree resolves
 ## against. `ex_is_index`/`ex_is_field` also avoid `parser`'s `expr_is_index`/`expr_is_field`.
 
@@ -4631,6 +4643,43 @@ pub global_word_array_cells := fn(d : Decl) -> i64 {
   }
   if n == 0 { return 0 - 1 }
   i64(n)
+}
+## Is `e` the bare literal `Option.None`, the all-zero word of a niche-folded cell?
+ex_is_none_lit := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+  match deref(e) {
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { np == 0 and str_at((src + es), el) == "Option" and str_at((src + vs), vl) == "None" }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Does module declaration `d` own a RUN of niche-folded cells: a `mut` global declared
+## `[Option(ptr(T)); N]` whose every initializer element is `Option.None`? x86_64's data emitter writes one
+## `.quad 0` per element, and its legacy `G[i]` reads and stores the whole word at `G + 8 * i` (Types
+## §6.2: `None` is the all-zero word). Answers the number of cells, or -1. The twins do not lay the elements
+## out so, and only x86_64's selector addresses such a global.
+pub global_folded_array_cells := fn(d : Decl, src : ptr(u8)) -> i64 {
+  if d.is_fn or d.kind != DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 { return 0 - 1 }
+  if not ast::local_is_mut(src, d.name_start) or not ex_is_array_lit(d.value) { return 0 - 1 }
+  lt := ast::local_type_span(src, d.name_start, d.name_len)
+  if lt.n == 0 or array_type_has_array_element(src, lt.s, lt.n) { return 0 - 1 }
+  es := arr_field_elem_span(src, lt.s, lt.n)
+  if es.n == 0 or not is_niche_folded(src, es.s, es.n) { return 0 - 1 }
+  mut n : i64 = 0
+  mut ag : Option(ptr(mut Arg)) = ex_array_lit_ehead(d.value)
+  loop {
+    match ag {
+      Some(aq) => {
+        aa := deref(arg_p(aq))
+        if not ex_is_none_lit(aa.e, src) { return 0 - 1 }
+        n = n + 1
+        ag = aa.next
+      }
+      None => { break }
+    }
+  }
+  if n == 0 { return 0 - 1 }
+  n
 }
 ## #1639: does module declaration `d` own a RUN of one-word cells laid down by a struct literal — a
 ## struct global whose every field initializer is a foldable word (`ex_is_foldable_word`)? The data
@@ -5823,12 +5872,14 @@ pub packed_struct_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
 ## an enum resolver that disagreed with the struct resolver about which module a name means would be
 ## a second, independent lottery (a raw `union` parses to a kind-3 decl too, so this covers it).
 pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  ## unchecked-ok: the cache keys on the source's address, compared and stored as a word.
+  srcw := unchecked bitcast(usize, src)
   h := layout_bucket(src, s, n)
   cnt := rt::vec_len(deref(decls))
   layout_cache_use(decls, cnt)
   ## #1734: keyed by the naming module of THIS span, as `struct_decl_of` is.
   nmod := type_naming_at(src, s)
-  if _edc_n[h] == n and _edc_src[h] == src and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
+  if _edc_n[h] == n and _edc_src[h] == srcw and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
      and streq(src, _edc_s[h], _edc_n[h], s, n) and same_path_head(src, _edc_s[h], _edc_n[h], s, n) { return _edc_i[h] }
   nm := name_tail(src, s, n)
   eqh := type_path_head(src, s, n)
@@ -5859,7 +5910,7 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   ## Follow exactly one type-alias hop. The resolved declaration is still the nominal target;
   ## generic callers recover the full RHS through alias_rhs below.
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 3, "enum or union") }
-  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = src; _edc_i[h] = res
+  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = srcw; _edc_i[h] = res
   match nmod {
     Some(m) => { _edc_ms[h] = m.s; _edc_ml[h] = m.l; _edc_ctx[h] = true }
     None => { _edc_ms[h] = 0; _edc_ml[h] = 0; _edc_ctx[h] = false }
@@ -6409,7 +6460,7 @@ pub targ_is_mut := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 }
 
 ## Whether offset `s` lies in a module's text in the published file table (`spelling_module_at`).
-spelled_in_file := fn(src : ptr(u8), s : usize) -> bool {
+pub spelled_in_file := fn(src : ptr(u8), s : usize) -> bool {
   sm := spelling_module_at(src, s)
   match sm {
     Some(m) => { return true }
@@ -6915,6 +6966,47 @@ qm_resolve := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, p 
   }
 }
 
+## The module of the tree that the path `[hs, hs+hl)` before a `::` names where it is spelled: the innermost
+## enclosing scope that binds its first segment answers, the package root last (Declarations §5, MOD-16;
+## #1916). `None` when that scope binds no module of the tree (a type, an intrinsic namespace, a library
+## path) or no table is published. The one resolver of a head for check and for lowering.
+pub head_module_at := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize) -> Option(ModSpan) {
+  none := Option(ModSpan).None
+  if hl == 0 { return none }
+  sm := spelling_module_at(src, hs)
+  match sm {
+    Some(m) => {
+      q := qm_resolve(decls, src, m.s, m.l, LSpan(s = hs, n = hl), 0)
+      match q {
+        QualMod::Module(a, b) => { return Option(ModSpan).Some(ModSpan(s = a, l = b)) }
+        QualMod::Text(a, b) => { return none }
+        QualMod::Unbound => { return none }
+        QualMod::Unresolved => { return none }
+      }
+    }
+    None => { return none }
+  }
+}
+
+## Whether the module `[ms, ms+ml)` itself binds the name `[ns, ns+nl)`: by a declaration of any kind, an
+## alias, or a listed projection (Modules §4.1, §4.1.1).
+pub module_binds := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, ns : usize, nl : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, ns, nl)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    if not lni_skip(decls, cnt, i, th) {
+      d := deref(decl_get(decls, i))
+      if streq(src, d.name_start, d.name_len, ns, nl) and qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) { return true }
+    }
+  }
+  lh := qm_listed_head_in(decls, src, ms, ml, LSpan(s = ns, n = nl))
+  match lh { Some(h) => { return true }; None => { return false } }
+}
+
 qm_found := fn(f : Option(QualMod)) -> bool {
   match f {
     Some(q) => { return true }
@@ -7065,14 +7157,19 @@ pub targ_unalias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
 }
 
 ## The ONE struct or enum declaration whose name is the tail of the synthesized head `[s, s+n)`, else -1.
-## Two same-named declarations in different modules leave a synthesized head ambiguous: it keeps its text
-## identity, as before #1808 (the module that spelled it is not recoverable from the text).
+## Two same-named declarations in different modules are told apart by the module path the head carries
+## (`lower::push_targ_spelled` writes it, #1851), and so is a brand or an alias of that name, which
+## `targ_decl` identifies by its declaration too; a bare head is ambiguous and keeps its text identity, as
+## before #1808 (the module that spelled it is not recoverable from the text).
 targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
   nm := name_tail(src, s, n)
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, nm.s, nm.n)
+  qh := type_path_head(src, s, n)
   mut hits := 0
   mut res := 0 - 1
+  mut qhits := 0
+  mut qres := 0 - 1
   mut j := lni_lo(decls, cnt, th)
   je := lni_hi(decls, cnt, th)
   while j < je {
@@ -7084,10 +7181,44 @@ targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
         hits = hits + 1
         res = i64(i)
       }
+      if qh.n != 0 and targ_may_name_type(d) and streq(src, d.name_start, d.name_len, nm.s, nm.n) and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) {
+        qhits = qhits + 1
+        qres = i64(i)
+      }
     }
   }
+  if qhits == 1 { return qres }
   if hits == 1 { return res }
   0 - 1
+}
+## Whether the name `[s, s+n)`, spelled in module `nmod`, is a brand by the §3 chain (`targ_kind0_decl`).
+brand_named_here := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nmod : Option(ModSpan)) -> bool {
+  match nmod { Some(m) => {}; None => { return false } }
+  ki := targ_kind0_decl(decls, src, s, n)
+  ki >= 0 and deref(decl_get(decls, usize(ki))).arity == 1
+}
+## Can the declaration `d` name a type? A struct, an enum, or a value declaration: a brand and an alias are
+## recorded as one, and not every alias records its right-hand side (`targ_kind0_decl`), so a constant is
+## counted with them. That costs a module path in a spelling, never a wrong type.
+targ_may_name_type := fn(d : Decl) -> bool { d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM or d.kind == DECL_KIND_VALUE }
+
+## Whether more than one declaration that can name a type is called `[s, s+n)`: then a synthesized spelling
+## must carry the module, or `targ_decl_by_name` cannot tell which one it names (#1851).
+pub targ_name_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, s, n)
+  mut hits := 0
+  mut j := lni_lo(decls, cnt, th)
+  je := lni_hi(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
+    j = j + 1
+    if lni_skip(decls, cnt, i, th) == false {
+      d := deref(decl_get(decls, i))
+      if targ_may_name_type(d) and streq(src, d.name_start, d.name_len, s, n) { hits = hits + 1 }
+    }
+  }
+  hits > 1
 }
 
 ## Whether two type texts are equal once blanks are dropped, except one blank between two identifier
@@ -7538,7 +7669,7 @@ pub ct_bound_w := fn(e : ptr(Expr)) -> Option(str) {
   t : ir::VTy = ir::sty_get_cur(e)
   if not ir::vty_is_int(t) { return Option(str).None }
   g : ir::Sgn = t.sg
-  sg := match g { SgS => { true }; SgU | SgNone => { false } }
+  sg := ir::sgn_eq(g, ir::Sgn.SgS)
   if sg and t.bytes == 1 { return Option(str).Some("i8") }
   if sg and t.bytes == 2 { return Option(str).Some("i16") }
   if sg and t.bytes == 4 { return Option(str).Some("i32") }
@@ -8506,10 +8637,14 @@ pub set_const_ref_module := fn(ms : usize, ml : usize) { CRM_S = ms ; CRM_L = ml
 ## the shared IR builder's `ib_global_decl` among them, must stay selectable.
 pub const_ref_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nm : ModSpan, on : bool) -> i64 {
   if n == 0 { return -1 }
-  hd := type_path_head(src, s, n)
+  mut hd := type_path_head(src, s, n)
   ms := nm.s
   ml := nm.l
   if hd.n == 0 and on == false { return -1 }
+  if hd.n != 0 {
+    hm := head_module_at(decls, src, hd.s, hd.n)
+    match hm { Some(m) => { hd = LSpan(s = m.s, n = m.l) }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   mut best : i64 = -1
   mut hits : i64 = 0

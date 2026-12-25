@@ -1783,8 +1783,8 @@ d_try_capture := fn(fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut
       ## VARS over ALL its statements + the trailing value. `unhandled` is set for a body construct not
       ## fully analyzed here (a `match` arm's binds); if so we DECLINE capture handling (the lambda
       ## lifts normally → sema rejects it if it truly captures — sound, just not-yet-supported).
-      mut caps := rt::Vec(data = rt::bump(deref(na), 32 * 8), len = 0, cap = 32)
-      mut locals := rt::Vec(data = rt::bump(deref(na), 32 * 8), len = 0, cap = 32)
+      mut caps := rt::vec_cap(deref(na), 32)
+      mut locals := rt::vec_cap(deref(na), 32)
       mut unhandled := false
       mut hardreject := false
       d_cap_locals(bh, na, ptr(locals), ptr(unhandled))
@@ -3396,6 +3396,15 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
   }
 }
 
+## A fresh arena for what one lowering pass allocates for itself. The pass also gets `ptr(na)`, the arena of
+## the tree, and must not get `na` again as its own: that parameter is by value, a copy (Functions §4.1), so
+## the two would hand out the same bytes.
+pass_arena := fn() -> rt::Arena {
+  mut a := rt::Arena(base = 0, off = 0, cap = 0)
+  rt::arena_init(a, 536870912)
+  a
+}
+
 ## Compile `src` to a complete runnable x86_64 GAS program in a fresh `StrBuf` allocated
 ## from `a`. Lexes into a token `Vec`, parses into a `Decl` `Vec`, emits the selected process
 ## entry wrapper (default `_start`, or the bounded ordinary custom-entry wrapper) followed by
@@ -3405,6 +3414,7 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
 ## + free.
 pub compile := fn(src : str, in out a : Arena) -> strbuf::StrBuf {
   base := unchecked bitcast(usize, src.ptr)
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent BEFORE the lexer runs, so the shared `ast` source-recovery helpers
   ## (assignment form, compound operator, declared type, no-initializer form) and `parser`'s twin scan
   ## to the real end of the source rather than a fixed window past a name span. Zero admits no
@@ -3432,12 +3442,12 @@ pub compile := fn(src : str, in out a : Arena) -> strbuf::StrBuf {
   ## count ≤ the token count, so `bs.len + 16` (the `+16` covers the trailing EOF token + slack) is
   ## a guaranteed-sufficient cap for both — the same input-sized reservation the StrBuf output uses.
   tcap := src.len + 16
-  mut toks := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
+  mut toks := rt::vec_cap(tar, tcap)
   ze := lexrt::lex_rt(src, 0, toks, tar)
 
   ## --- parse: rt tokens -> rt Decl-handle Vec (decls in `tar`, AST nodes in `na`) ---
-  mut pc := PC(toks = ptr(toks), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
-  mut decls := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
+  mut pc := PC(toks = ptr(toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut decls := rt::vec_cap(tar, tcap)
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -3453,19 +3463,21 @@ pub compile := fn(src : str, in out a : Arena) -> strbuf::StrBuf {
   ## result into the Linux `exit` syscall (number 60, code in `%rdi`). The entry's MANGLED
   ## label is `main__main` (the `main` fn in the `main` module — or in the implicit default
   ## module, which lower maps to the `main` prefix), so a single-source program still works.
-  d_lift_lambdas(decls, ptr(na), ptr(tar), base)
-  d_desugar_iter_for(decls, ptr(na), base)
-  d_desugar_index_ops(decls, ptr(na), base)
+  d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+  d_desugar_iter_for(decls, ptr(na), srcb)
+  d_desugar_index_ops(decls, ptr(na), srcb)
   mut sb := strbuf::strbuf(tar, 4194304)
   ## Synthesize the `_start` → `main` wrapper ONLY when the program does not define its own `_start`
   ## (else the lower emits the user's `_start` as the ELF entry — a synthesized one would duplicate it).
-  if d_has_start(decls, base) == false {
+  if d_has_start(decls, srcb) == false {
     strbuf::push_str(sb, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
   }
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(0, 0, 0, 0, 0)
-  lower::collect_program(ptr(decls), base, ptr(na), na)
-  lower::emit_program(ptr(decls), sb, base, src.len, ptr(na), na, nl, 0, false)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), sb, srcb, src.len, ptr(na), ea, nl, 0, false)
   sb = lower::peephole_gas(ptr(sb), tar)
 
   ## `tar` (tokens + decls + GAS buffer) and `na` (AST nodes) are freestanding mmap regions
@@ -3500,10 +3512,10 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   ## Keep the same source table as the file-backed path so lower diagnostics remain file-relative
   ## even when this in-memory two-module entry is used by an embedding caller.
   mut bld := strbuf::strbuf(tar, 1048576)
-  mut name_start := rt::Vec(data = rt::bump(tar, 2 * 8), len = 0, cap = 2)
-  mut name_len := rt::Vec(data = rt::bump(tar, 2 * 8), len = 0, cap = 2)
-  mut src_off := rt::Vec(data = rt::bump(tar, 2 * 8), len = 0, cap = 2)
-  mut src_len := rt::Vec(data = rt::bump(tar, 2 * 8), len = 0, cap = 2)
+  mut name_start := rt::vec_cap(tar, 2)
+  mut name_len := rt::vec_cap(tar, 2)
+  mut src_off := rt::vec_cap(tar, 2)
+  mut src_len := rt::vec_cap(tar, 2)
   la : usize = 2                  ## len("m0")
   lb : usize = 4                  ## len("main")
   lsa := sa.len
@@ -3521,10 +3533,11 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   rt::vec_push(src_len, lsb)
   strbuf::push_str(bld, sb_src)
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   ## #1808: an in-memory module's name is given whole, one segment of the tree: no separators.
-  mut seps := rt::Vec(data = rt::bump(tar, 8), len = 0, cap = 1)
+  mut seps := rt::vec_cap(tar, 1)
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(name_start), ptr(name_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734
   sa_off := la + lb               ## source A begins after the two names
   sb_off := la + lb + lsa         ## source B begins after source A
@@ -3535,10 +3548,10 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   acap := lsa + 16
   bcap := lsb + 16
   dcap := lsa + lsb + 16
-  mut rt_toksa := rt::Vec(data = rt::bump(tar, acap * 8), len = 0, cap = acap)
+  mut rt_toksa := rt::vec_cap(tar, acap)
   za := lexrt::lex_rt(str_at(base + sa_off, lsa), sa_off, rt_toksa, tar)
-  mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
-  mut pca := PC(toks = ptr(rt_toksa), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = la, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut decls := rt::vec_cap(tar, dcap)
+  mut pca := PC(toks = ptr(rt_toksa), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = la, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -3548,9 +3561,9 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   ## --- module B: lex its region [sb_off, sb_off+lsb), parse with module-name span (la, lb).
   ## Thread the string-literal label counter (`nstr`) so the two modules' `.Lstr` labels are
   ## globally unique (otherwise both would start at 0 and collide if each had a literal).
-  mut rt_toksb := rt::Vec(data = rt::bump(tar, bcap * 8), len = 0, cap = bcap)
+  mut rt_toksb := rt::vec_cap(tar, bcap)
   zb := lexrt::lex_rt(str_at(base + sb_off, lsb), sb_off, rt_toksb, tar)
-  mut pcb := PC(toks = ptr(rt_toksb), src = base, idx = 0, arena = ptr(na), nstr = pca.nstr, mod_s = la, mod_l = lb, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut pcb := PC(toks = ptr(rt_toksb), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = pca.nstr, mod_s = la, mod_l = lb, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -3560,10 +3573,12 @@ pub compile_pair := fn(sa : str, sb_src : str, in out a : Arena) -> strbuf::StrB
   ## --- emit the runnable program ---
   mut gas := strbuf::strbuf(tar, 4194304)
   strbuf::push_str(gas, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), 2)
-  lower::collect_program(ptr(decls), base, ptr(na), na)
-  lower::emit_program(ptr(decls), gas, base, strbuf::buf_len(bld), ptr(na), na, nl, 0, false)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), ea, nl, 0, false)
   gas = lower::peephole_gas(ptr(gas), tar)
   ## discharge the working containers (the buffer is freed AFTER emit, which read spans off it).
   ## The rt token arena `tar` is a freestanding mmap region reclaimed at process exit.
@@ -3593,10 +3608,10 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
   rt::arena_init(na, 134217728)
   mut bld := strbuf::strbuf(tar, 8388608)
   ## per-module layout bookkeeping, recorded as the name/source bytes are appended
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut src_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut src_off := rt::vec_cap(tar, n)
+  mut src_len := rt::vec_cap(tar, n)
   ## --- append all module NAMES first (so each name span precedes the source bytes) ---
   mut k : usize = 0
   while k < n {
@@ -3616,26 +3631,27 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
     k += 1
   }
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   ## #1808: an in-memory module's name is given whole, one segment of the tree: no separators.
-  mut seps := rt::Vec(data = rt::bump(tar, 8), len = 0, cap = 1)
+  mut seps := rt::vec_cap(tar, 1)
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(name_start), ptr(name_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734
   ## --- lex + parse each module's region into ONE rt Decl-handle Vec, threading nstr (all token
   ## records + the shared decls handle Vec + records live in `tar`, created above). ---
   ## Caps reserved from source size (rt::vec_push does not grow): decls ≤ total tokens ≤ total
   ## buffer bytes; per-module tokens ≤ that module's `slen`. (+16 = EOF token + slack.)
   dcap := strbuf::buf_len(bld) + 16
-  mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
-  mut nstr := 0
+  mut decls := rt::vec_cap(tar, dcap)
+  mut nstr : usize = 0
   k = 0
   while k < n {
     soff := rt::vec_get(src_off, k)
     slen := rt::vec_get(src_len, k)
     tcap := slen + 16
-    mut rt_toks := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
+    mut rt_toks := rt::vec_cap(tar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(name_start, k), mod_l = rt::vec_get(name_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(name_start, k), mod_l = rt::vec_get(name_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -3645,16 +3661,18 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
     nstr = pc.nstr
     k += 1
   }
-  d_lift_lambdas(decls, ptr(na), ptr(tar), base)
-  d_desugar_iter_for(decls, ptr(na), base)
-  d_desugar_index_ops(decls, ptr(na), base)
+  d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+  d_desugar_iter_for(decls, ptr(na), srcb)
+  d_desugar_index_ops(decls, ptr(na), srcb)
   ## --- emit the runnable program (bld stays alive: emit reads spans off its base) ---
   mut gas := strbuf::strbuf(tar, 16777216)
   strbuf::push_str(gas, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), n)
-  lower::collect_program(ptr(decls), base, ptr(na), na)
-  lower::emit_program(ptr(decls), gas, base, strbuf::buf_len(bld), ptr(na), na, nl, 0, false)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), ea, nl, 0, false)
   gas = lower::peephole_gas(ptr(gas), tar)
   ## The file-table vectors (name/src offsets) + buffers live in the rt arena `tar`, reclaimed in
   ## bulk at process exit — nothing to free per-vector.
@@ -3864,7 +3882,7 @@ pub module_stem_refusal := fn(in out a : rt::Arena, paths : str) -> str {
 ## `module_stem_refusal` for one path `p`.
 d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
   scap := d_path_seps(p)
-  mut seps := rt::Vec(data = rt::bump(a, scap * 8), len = 0, cap = scap)
+  mut seps := rt::vec_cap(a, scap)
   mut bld := strbuf::strbuf(a, p.len * 2 + 256)
   push_module_name(bld, p, seps)
   ## unchecked-ok: a `str_at` view of one segment of the identity just built in `bld`.
@@ -4102,6 +4120,8 @@ mut MANIFEST_HAS : bool = false
 mut MANIFEST_BIND_P : usize = 0
 mut MANIFEST_BIND_N : usize = 0
 mut MANIFEST_BIND_S : usize = 0
+## The `Package` head of the binding's value, in the shared buffer.
+mut MANIFEST_VALUE_S : usize = 0
 mut MANIFEST_BIND_PUB : bool = false
 mut MANIFEST_VERSION_S : usize = 0
 mut MANIFEST_VERSION_N : usize = 0
@@ -4174,6 +4194,7 @@ d_manifest_scan := fn(s : str, soff : usize) {
   MANIFEST_BIND_P = base + ns
   MANIFEST_BIND_N = nl
   MANIFEST_BIND_S = soff + ns
+  MANIFEST_VALUE_S = soff + p
   mut i := p + 7
   while i + 7 <= s.len {
     mut ok := true
@@ -4403,7 +4424,7 @@ d_manifest_pub_diag := fn(in out a : rt::Arena, manifest : str) {
   k1 := rt::fd_str(2, str_at(MANIFEST_BIND_P, MANIFEST_BIND_N))
   k2 := rt::fd_str(2, "' must be private; `pub` is not allowed on a Package handle in ")
   k3 := rt::fd_str(2, manifest)
-  return rt::fd_str(2, "\n")
+  k4 := rt::fd_str(2, "\n")
 }
 
 ## Render the Semantic duplicate without pretending the child file was an AST declaration.  Both
@@ -4418,7 +4439,7 @@ d_manifest_duplicate_diag := fn(in out a : rt::Arena, manifest : str) {
   k3 := rt::fd_str(2, manifest)
   k4 := rt::fd_str(2, " conflicts with child module ")
   k5 := rt::fd_str(2, str_at(MANIFEST_CHILD_P, MANIFEST_CHILD_N))
-  return rt::fd_str(2, "\n")
+  k6 := rt::fd_str(2, "\n")
 }
 
 ## Add the internal `Package { version : str }` type and one private const handle for a package-owned
@@ -4473,6 +4494,44 @@ d_manifest_module_decls := fn(pv : rt::Vec, name_start : rt::Vec, name_len : rt:
       rt::vec_push(decls, ahd)
     }
     k += 1
+  }
+}
+
+## #2280 / Comptime §9.2 — a declaration whose `when` guard is false is absent, so it takes no part in name
+## resolution. One that stands beside an active declaration of its name in its module (a type, a constant or a
+## function per target) leaves the list here: before the parser's name tables are filled from PASS 1, and
+## before any pass looks a name up in PASS 2. A lookup before the emitter's own guard fold took the first of
+## the two, and its layout. An excluded declaration with no such companion stays for the checks that name it.
+## `wasm`: the text backend folds `target.arch` for no v1 architecture (`wat::wat_target_arch`).
+d_guard_false := fn(d : Decl, src : ptr(u8), wasm : bool) -> bool {
+  if not ir::expr_present(d.when_cond) { return false }
+  if wasm { return lower_layout::target_guard_fold(d.when_cond, src, wat::wat_target_arch(), lower::ctfold::target_os_name()) == 0 }
+  sema::guard_is_false(d, src)
+}
+d_has_active_twin := fn(decls : rt::Vec, i : usize, src : ptr(u8), wasm : bool) -> bool {
+  d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+  if d.kind == lower_layout::DECL_KIND_TEST { return false }   ## its name is a description
+  mut j : usize = 0
+  while j < rt::vec_len(decls) {
+    o := deref(decl_at(Decl, rt::vec_get(decls, j)))
+    if j != i and o.kind != lower_layout::DECL_KIND_TEST and d_mod_seg_eq(src, o.name_start, o.name_len, d.name_start, d.name_len)
+       and d_mod_seg_eq(src, o.mod_start, o.mod_len, d.mod_start, d.mod_len) and not d_guard_false(o, src, wasm) { return true }
+    j += 1
+  }
+  false
+}
+d_drop_excluded_twins := fn(in out decls : rt::Vec, src : ptr(u8), wasm : bool) {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d_guard_false(d, src, wasm) and d_has_active_twin(decls, i, src, wasm) {
+      mut j := i + 1
+      while j < rt::vec_len(decls) {
+        rt::rec_set(decls.data, j - 1, rt::vec_get(decls, j))
+        j += 1
+      }
+      decls.len = decls.len - 1
+    } else { i += 1 }
   }
 }
 
@@ -4973,7 +5032,7 @@ d_manifest_set_sema_modules := fn(pv : rt::Vec, name_start : rt::Vec, name_len :
     return
   }
   cap := rt::vec_len(pv) * 2 + 2
-  mut owned := rt::Vec(data = rt::bump(tar, cap * 8), len = 0, cap = cap)
+  mut owned := rt::vec_cap(tar, cap)
   mut k : usize = 0
   while k < rt::vec_len(pv) {
     if d_manifest_owned_path(rt::svec_str_get(pv, k)) {
@@ -5072,6 +5131,15 @@ dep_root_prefix := fn(p : str) -> usize {
   return hit
 }
 
+## The list `check_program` is about to read, for the records that name a declaration by its position in it
+## (`sema::set_checked_decls`): `decls` itself is edited after the check.
+d_checked_decls := fn(decls : rt::Vec, in out na : rt::Arena) -> rt::Vec {
+  n := rt::vec_len(decls)
+  mut r := rt::vec_cap(na, n)
+  for i in 0..n { rt::vec_push(r, rt::vec_get(decls, i)) }
+  r
+}
+
 ## Read the whole file at `path`, appending its bytes to `sb`; returns the number of bytes
 ## appended. Reads in 8 KiB chunks until EOF (`file_read` → `Ok(0)`). This is the source-input
 ## primitive a self-hosted compiler needs (the read counterpart of `std::io::write_file` that
@@ -5107,7 +5175,7 @@ read_file_into := fn(in out sb : strbuf::StrBuf, in out scratch : rt::Arena, pat
     available := sb.cap - sb.len
     mut chunk : usize = 8192
     if available < chunk { chunk = available }
-    nr := rt::sys_read(0, ufd, sb.data + sb.len, chunk)   ## read(fd, sb.data+sb.len, min(8192, available))
+    nr := rt::sys_read(0, ufd, rt::sb_addr(sb) + sb.len, chunk)   ## read(fd, sb.data+sb.len, min(8192, available))
     if nr <= 0 {
       done = true
     } else {
@@ -5309,7 +5377,7 @@ DIAG_FNVAL_FIELD_ACCESS_MARKER : usize = 6904500000000000000
 ## clears the values already allocated to #1461, #1465 and #1469 and stays below `DIAG_CT_MARKER`.
 DIAG_NUMERIC_COND_MARKER : usize = 6905000000000000000
 ## #1530 / Memory §5.8 (SYN-10) — the sema-side DEFERRED VALUE class (`sema::DEFER_VALUE_DIAG_MARKER`),
-## worded once by `sema::defer_value_msg`. It sits between the numeric-condition class and the
+## worded once by `sema::defer_value_msg` (with the second refusal of the class, #2051). It sits between the numeric-condition class and the
 ## call-arity classes, so only the numeric-condition window's upper bound moves.
 DIAG_DEFER_VALUE_MARKER : usize = 6905500000000000000
 ## Issue #1822 / Functions §2.3, §5.1 — the sema-side CALL-BINDING classes: too many arguments
@@ -5724,7 +5792,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
       wkeva6 := rt::fd_str(2, " supplied — Types §9.4 gives an omitted component no value (there is no implicit zero-initialization); supply every component the variant declares")
     }
     else if multidim_array { wkmda := rt::fd_str(2, "a local [[u8; 2]; 2] or [[u64; 2]; 2] is not supported yet (nested fixed-array lowering is not safe)") }
-    else if private_const { wkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
+    else if private_const { wkv := rt::fd_str(2, sema::private_member_msg(base, span)) }
     else if enum_field_access { wkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { wscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { wscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
@@ -5732,7 +5800,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if fnval_field_access { wkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
-    else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
     else if scalar_field_access { wksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       wccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
@@ -5848,13 +5916,13 @@ d_check_limits_ceiling := fn(ceiling : str, decls : ptr(rt::Vec), src : ptr(u8))
 }
 
 pub compile_files := fn(paths : str, in out a : Arena, entry : str, ceiling : str, spanbase : usize) -> strbuf::StrBuf {
-  return compile_files_mode(paths, a, false, entry, ceiling, "", false, spanbase, false)
+  return compile_files_mode(paths, a, false, entry, ceiling, "", spanbase, false)
 }
 
 ## Library artifact variant of `compile_files`: retain only `pub`/`@export` API roots, omit executable
 ## wrappers and test declarations, and leave the resulting GAS ready for object/archive assembly.
 pub compile_files_library := fn(paths : str, in out a : Arena, ceiling : str) -> strbuf::StrBuf {
-  return compile_files_mode(paths, a, false, "", ceiling, "", false, 0, true)
+  return compile_files_mode(paths, a, false, "", ceiling, "", 0, true)
 }
 
 ## Select the package artifact's front-end roots while keeping the returned GAS shape identical for
@@ -5909,7 +5977,6 @@ mut D_RAW_PATHS : usize = 0
 mut D_TEST_MODE : usize = 0
 mut D_TEST_FILTER_P : usize = 0
 mut D_TEST_FILTER_N : usize = 0
-mut D_TEST_KEEP : usize = 0
 mut D_TEST_ENTRY_P : usize = 0
 mut D_TEST_ENTRY_N : usize = 0
 
@@ -5919,14 +5986,12 @@ pub set_cross_test_filter := fn(p : usize, n : usize) -> i64 {
   return 0
 }
 
-pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usize, keep_going : bool, ceiling : str) -> strbuf::StrBuf {
+pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usize, ceiling : str) -> strbuf::StrBuf {
   ## `test` already ran the canonical x86-shaped check before entering this path. The backend front end
   ## below must receive the package's complete newline-joined module list, not reinterpret that list as
   ## one filesystem path and silently fall back to only the final source file.
   D_RAW_PATHS = 1
   D_TEST_MODE = 1
-  D_TEST_KEEP = 0
-  if keep_going { D_TEST_KEEP = 1 }
   D_TEST_ENTRY_P = TEST_ENTRY_P
   D_TEST_ENTRY_N = TEST_ENTRY_N
   mut out := d_compile_file_multi(paths, backend)
@@ -5934,7 +5999,6 @@ pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usiz
   D_TEST_MODE = 0
   D_TEST_FILTER_P = 0
   D_TEST_FILTER_N = 0
-  D_TEST_KEEP = 0
   D_TEST_ENTRY_P = 0
   D_TEST_ENTRY_N = 0
   out
@@ -5945,7 +6009,6 @@ pub compile_files_cross_test := fn(paths : str, in out a : Arena, backend : usiz
 mut TEST_FILTER_P : usize = 0
 mut TEST_FILTER_N : usize = 0
 mut TEST_JOBS : usize = 1
-mut TEST_KEEP_GOING : usize = 0
 ## TOOL-7 — the PACKAGE's entry symbol (`Target.entry`, default `_start`) for the current `test`
 ## invocation, forwarded as scalar (ptr, len) facts for the same reason as the filter. The test
 ## artifact EXCLUDES the declaration that emits it; empty means the default `_start`.
@@ -5961,18 +6024,13 @@ pub set_test_filter := fn(p : usize, n : usize) -> i64 {
   TEST_FILTER_N = n
   return 0
 }
-pub set_test_options := fn(jobs : usize, keep_going : bool) -> i64 {
+pub set_test_jobs := fn(jobs : usize) -> i64 {
   TEST_JOBS = jobs
-  TEST_KEEP_GOING = 0
-  if keep_going { TEST_KEEP_GOING = 1 }
   return 0
 }
 
-## The `test` path — emit a runner `_start` that calls every `@test` fn (kind 5) in turn and exits
-## with the FAILURE COUNT: a test returning `Result(usize, str)` is a pass on the `Ok` tag (0 in
-## %rax — the enum tag is word 0 of the register-returned Result), a fail otherwise; `%rbx`
-## (callee-saved, preserved across the calls) accumulates failures. (A `@test` should return
-## `Result(usize, str)`; a void test's %rax is undefined — TOOL-5 soft-fail form is the supported one.)
+## The `test` path — the artifact is `testrun`'s runner plus every `@test` fn (kind 5, emitted under
+## `__test<i>` by the lower), and its exit status is the number of failures (TOOL-5).
 ## TOOL-7 — in TEST mode the `entry` argument names the PACKAGE's entry symbol, which this artifact
 ## EXCLUDES (the runner supplies its own `_start`); in build mode the same argument names the entry the
 ## artifact links WITH. One notion, one parameter.
@@ -5985,73 +6043,20 @@ d_test_entry := fn() -> str {
 pub compile_files_test := fn(paths : str, in out a : Arena) -> strbuf::StrBuf {
   filter := str_at(unchecked bitcast(ptr(u8), TEST_FILTER_P), TEST_FILTER_N)
   pkg_entry := d_test_entry()
-  return compile_files_mode(paths, a, true, pkg_entry, "", filter, TEST_KEEP_GOING != 0, 0, false)
+  return compile_files_mode(paths, a, true, pkg_entry, "", filter, 0, false)
 }
 
 ## The `ceiling` is the manifest `limits` list (FND-11), forwarded so a TEST build honours the same ceiling
 ## `check`/`build`/`run` do. It was hard-coded empty here, so `alatyr test` compiled a package whose module
 ## declared a laxer `@limits` than the package allows — the one command whose job is to tell you the package
 ## is sound. Empty for a bare file list, exactly as before.
-pub compile_files_test_with_options := fn(paths : str, in out a : Arena, keep_going : bool, ceiling : str) -> strbuf::StrBuf {
+pub compile_files_test_with_options := fn(paths : str, in out a : Arena, ceiling : str) -> strbuf::StrBuf {
   filter := str_at(unchecked bitcast(ptr(u8), TEST_FILTER_P), TEST_FILTER_N)
   pkg_entry := d_test_entry()
-  return compile_files_mode(paths, a, true, pkg_entry, ceiling, filter, keep_going, 0, false)
+  return compile_files_mode(paths, a, true, pkg_entry, ceiling, filter, 0, false)
 }
 
-test_desc_matches := fn(base : usize, start : usize, len : usize, filter : str) -> bool {
-  if filter.len == 0 { return true }
-  if filter.len > len { return false }
-  mut i : usize = 0
-  while i + filter.len <= len {
-    if str_eq(str_at(base + start + i, filter.len), filter) { return true }
-    i += 1
-  }
-  return false
-}
-
-test_ret_is_result := fn(base : usize, start : usize, len : usize) -> bool {
-  if len < 6 { return false }
-  return str_at(base + start, 6) == "Result"
-}
-
-## Emit a test description as `.byte` data instead of `.ascii`, so quotes, backslashes, and arbitrary
-## UTF-8 bytes cannot corrupt the generated GAS string. The returned label is a raw byte span; the
-## runner writes exactly `len` bytes to stdout.
-emit_test_desc_data := fn(in out gas : strbuf::StrBuf, base : usize, start : usize, len : usize, ti : usize) {
-  strbuf::push_str(gas, ".Ltestdesc")
-  strbuf::push_int(gas, i64(ti))
-  strbuf::push_str(gas, ":\n  .byte ")
-  if len == 0 {
-    strbuf::push_str(gas, "0\n")
-  } else {
-    mut i : usize = 0
-    while i < len {
-      if i != 0 { strbuf::push_str(gas, ", ") }
-      strbuf::push_int(gas, i64(bytes(str_at(base + start, len))[i]))
-      i += 1
-    }
-    strbuf::push_byte(gas, 10)
-  }
-}
-
-## Emit one report line: `test <description>: ok`, `FAIL (soft)`, or `FAIL (trap)`. Raw sys_write calls
-## keep the runner independent of the stdlib and preserve the one-process-per-test execution model.
-## `kind`: 0 = pass, 1 = Result::Err soft failure, 2 = child trap / abnormal wait status.
-emit_test_report := fn(in out gas : strbuf::StrBuf, ti : usize, dlen : usize, kind : u8) {
-  strbuf::push_str(gas, "\n  movq $1, %rdi\n  leaq .Ltestprefix(%rip), %rsi\n  movq $5, %rdx\n  movq $1, %rax\n  syscall\n  movq $1, %rdi\n  leaq .Ltestdesc")
-  strbuf::push_int(gas, i64(ti))
-  strbuf::push_str(gas, "(%rip), %rsi\n  movq $")
-  strbuf::push_int(gas, i64(dlen))
-  strbuf::push_str(gas, ", %rdx\n  movq $1, %rax\n  syscall\n  movq $1, %rdi\n  leaq .Ltest")
-  if kind == 0 { strbuf::push_str(gas, "ok") }
-  else if kind == 1 { strbuf::push_str(gas, "soft") }
-  else { strbuf::push_str(gas, "trap") }
-  strbuf::push_str(gas, "(%rip), %rsi\n  movq $")
-  if kind == 0 { strbuf::push_str(gas, "5") } else { strbuf::push_str(gas, "14") }
-  strbuf::push_str(gas, ", %rdx\n  movq $1, %rax\n  syscall\n")
-}
-
-compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry : str, ceiling : str, filter : str, keep_going : bool, spanbase : usize, library_mode : bool) -> strbuf::StrBuf {
+compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry : str, ceiling : str, filter : str, spanbase : usize, library_mode : bool) -> strbuf::StrBuf {
   ## One rt arena backs the rt::StrBuf source-concat + output buffers AND the token/decl records
   ## (created first; mmap is lazy). This is the TOOL-1 self-compile path — the concatenated `.al`
   ## sources + the whole tree's emitted GAS are large, so size generously.
@@ -6085,7 +6090,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## compile). Scan it into an rt `str`-vector `pv` (2-word {ptr,len} records) for random access by
   ## module index, exactly as the old `Vec(str)` param provided. Empty segments are skipped.
   pbase := paths.ptr
-  mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
+  mut pv := rt::vec_cap(tar, 256)
   ## Put the anonymous package root FIRST.  The final module in `pv` remains the package entry
   ## module, as required by the existing build/link convention.
   manifest := d_manifest_path(tar)
@@ -6113,14 +6118,14 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   }
   n := rt::vec_len(pv)
   mut bld := strbuf::strbuf(tar, 16777216)
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut mod_start := rt::vec_cap(tar, n)
+  mut mod_len := rt::vec_cap(tar, n)
   scap := d_sep_cap(pv)
-  mut seps := rt::Vec(data = rt::bump(tar, scap * 8), len = 0, cap = scap)   ## #1808: the module tree
-  mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut src_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut seps := rt::vec_cap(tar, scap)   ## #1808: the module tree
+  mut src_off := rt::vec_cap(tar, n)
+  mut src_len := rt::vec_cap(tar, n)
   ## --- append all module NAMES (filename stems) first ---
   ## `root_k` = the index of the package-ROOT module (`package.al`) if one is being compiled, else
   ## `n` (the "none" sentinel). Manifest §6 / Modules §6.1: that module is ANONYMOUS and its
@@ -6179,6 +6184,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     manifest_len = rt::vec_get(src_len, root_k)
   }
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
@@ -6219,7 +6225,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## Caps reserved from source size (rt::vec_push does not grow): decls ≤ total tokens ≤ total
   ## buffer bytes; per-file tokens ≤ that file's `slen`. (+16 = EOF token + slack.)
   dcap := strbuf::buf_len(bld) + n * 8 + 64
-  mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
+  mut decls := rt::vec_cap(tar, dcap)
   ## The enum-type-NAME table (packed (name_start, name_len) pairs, spans into `base`) — filled in
   ## PASS 1 and consulted in PASS 2 so the generic-enum-ctor rewrite fires only for real enum types
   ## (module order is getdents, so all modules must be parsed before the enum-ctor-vs-UFCS decisions
@@ -6228,7 +6234,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
-  mut nstr := 0
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
+  mut nstr : usize = 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
   k = 0
   while k < n {
@@ -6236,9 +6243,9 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     slen := rt::vec_get(src_len, k)
     tcap := slen + 16
     tokar.off = 0
-    mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+    mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -6248,21 +6255,23 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     nstr = pc.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, srcb, false)   ## #2280
   ## collect kind-3 (enum-type) decl names into `ev`; then reset the AST arena + decls + nstr for pass 2
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-  mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
-  d_collect_enum_table(decls, base, ev)
-  collect_struct_table(decls, base, sv)         ## by-name struct-literal reorder table (TYP-8)
+  mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
+  d_collect_enum_table(decls, srcb, ev)
+  collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
-  mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
+  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls used for emit) ---
@@ -6272,9 +6281,9 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     slen := rt::vec_get(src_len, k)
     tcap := slen + 16
     tokar.off = 0                              ## reuse `tokar` for THIS module's tokens (prev module's are dead)
-    mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+    mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -6285,15 +6294,16 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     k += 1
   }
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
-  d_lift_lambdas(decls, ptr(na), ptr(tar), base)
-  d_desugar_iter_for(decls, ptr(na), base)
-  d_desugar_index_ops(decls, ptr(na), base)
+  d_drop_excluded_twins(decls, srcb, false)   ## #2280
+  d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+  d_desugar_iter_for(decls, ptr(na), srcb)
+  d_desugar_index_ops(decls, ptr(na), srcb)
   d_manifest_module_decls(pv, name_start, name_len, decls, na, tar, nstr)
-  d_manifest_rewrite_decls(decls, pv, name_start, name_len, base, nstr, ptr(na))
+  d_manifest_rewrite_decls(decls, pv, name_start, name_len, srcb, nstr, ptr(na))
   ## TOOL-6 — lower groups the final declaration vector, including manifest/synthetic declarations, by
   ## module-name run. Publish that exact run-to-file mapping before any emission so the split linker and
   ## its manifest can name every span independently of the original CLI path order.
-  emission_paths := d_emission_paths(decls, pv, mod_start, mod_len, base, tar)
+  emission_paths := d_emission_paths(decls, pv, mod_start, mod_len, srcb, tar)
   EMISSION_PATHS_P = unchecked bitcast(usize, emission_paths.ptr)
   EMISSION_PATHS_N = emission_paths.len
   d_manifest_set_sema_modules(pv, name_start, name_len, tar)
@@ -6313,7 +6323,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## IR prerequisite e1 (docs/ir-slice-1.md §8.1): mono's instance set is collected once, here, after
   ## parsing and before sema (which will check each generic body per instance, e2); `emit_program`
   ## reads this list instead of collecting its own.
-  lower::collect_program(ptr(decls), base, ptr(na), na)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
   if lower::x86_ir_select_on() { ir::sty_enable() }
   ## IR prerequisite e2 (docs/ir-slice-1.md §8.3): hand the collected instance set to sema, which
   ## re-checks each generic body per instance so a generic body's node gets the type ITS instance has
@@ -6321,19 +6332,21 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## (§8.6): a per-instance refusal is reported on fd 97, not raised.
   io := lower::mono_insts_opt()
   match io { Some(iv) => { sema::set_insts(iv) }; None => {} }
-  scode := sema::check_program(ptr(decls), base, ptr(na))
+  checked := d_checked_decls(decls, na)
+  sema::set_checked_decls(ptr(checked))
+  scode := sema::check_program(ptr(decls), srcb, ptr(na))
   if scode != 0 { d_sema_reject(scode, base, ptr(ftab), tar) }
-  dlc := sema::enforce_declared_limits(ptr(decls), base, ptr(na))
+  dlc := sema::enforce_declared_limits(ptr(decls), srcb, ptr(na))
   if dlc != 0 { d_limit_reject(dlc, "a module violates its declared @limits / @export contract", base, ptr(ftab), tar) }
-  cc := d_check_limits_ceiling(ceiling, ptr(decls), base)
+  cc := d_check_limits_ceiling(ceiling, ptr(decls), srcb)
   if cc != 0 { d_limit_reject(cc, "a file's @limits is laxer than the manifest limits ceiling", base, ptr(ftab), tar) }
-  ec := sema::enforce_ceiling(ptr(decls), base, ptr(na), ceiling)
+  ec := sema::enforce_ceiling(ptr(decls), srcb, ptr(na), ceiling)
   if ec != 0 { d_limit_reject(ec, "a module violates a manifest limits ceiling restriction", base, ptr(ftab), tar) }
-  linker := d_check_linker_symbols(ptr(decls), base)
+  linker := d_check_linker_symbols(ptr(decls), srcb)
   if linker.n != 0 { d_limit_reject(DIAG_LIMIT_MARKER + linker.s * 8 + DIAG_LINKER_SYMBOL_KIND, "duplicate linker symbol", base, ptr(ftab), tar) }
   ## Modules §6.1 — a root-level (unprefixed) declaration must not collide with a submodule's mangled
   ## symbol. Never fires without a package-root module in the compile list → dormant for the self-build.
-  rsc := d_root_symbol_clash(ptr(decls), base)
+  rsc := d_root_symbol_clash(ptr(decls), srcb)
   if rsc != 0 { d_limit_reject(rsc, "a root-level declaration collides with a module's mangled symbol", base, ptr(ftab), tar) }
   ## Tooling §4 / Modules §6.1, §6.3 — a non-default package entry is a declaration PATH, not an
   ## arbitrary string handed to the linker. Resolve it against exactly the consuming package's
@@ -6342,22 +6355,22 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## assembler/linker invocation. `_start` retains the established synthesized-wrapper compatibility
   ## path used by the self-host package and by default-entry programs.
   if MANIFEST_HAS and not library_mode and entry != "_start" {
-    entry_span := d_manifest_entry_span(base, manifest_off, manifest_len)
-    entry_count := d_package_entry_count(decls, base, entry, pv, name_start, name_len)
+    entry_span := d_manifest_entry_span(srcb, manifest_off, manifest_len)
+    entry_count := d_package_entry_count(decls, srcb, entry, pv, name_start, name_len)
     if entry_count != 1 { d_limit_reject(entry_span.s * 4, "codegen: package entry does not resolve to exactly one package declaration", base, ptr(ftab), tar) }
-    resolved := d_package_entry_symbol(decls, base, entry, pv, name_start, name_len, tar)
+    resolved := d_package_entry_symbol(decls, srcb, entry, pv, name_start, name_len, tar)
     ENTRY_SYMBOL_P = unchecked bitcast(usize, resolved.ptr)
     ENTRY_SYMBOL_N = resolved.len
     entry_body = resolved
     entry_symbol = resolved
-    entry_index := d_package_entry_index(decls, base, entry, pv, name_start, name_len)
+    entry_index := d_package_entry_index(decls, srcb, entry, pv, name_start, name_len)
     selected := deref(decl_at(Decl, rt::vec_get(decls, usize(entry_index))))
     lower::set_entry_decl(selected.mod_start, selected.mod_len, selected.name_start, selected.name_len)
-    if lower::entry_is_naked(base, selected.name_start, selected.name_len) == false {
+    if lower::entry_is_naked(srcb, selected.name_start, selected.name_len) == false {
       if selected.is_generic or selected.arity != 0 {
         d_limit_reject(entry_span.s * 4, "codegen: ordinary raw package entry must have no parameters", base, ptr(ftab), tar)
       }
-      result_kind := d_entry_result_kind(base, selected)
+      result_kind := d_entry_result_kind(srcb, selected)
       if result_kind < 0 {
         d_limit_reject(entry_span.s * 4, "codegen: ordinary raw package entry must return i32 or have no result", base, ptr(ftab), tar)
       }
@@ -6365,11 +6378,11 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
       ## is emitted under `resolved` and `ENTRY_SYMBOL_*` stays exactly what the resolution produced.
       ## The body therefore needs a different symbol: an exact `@export` already gives the declaration a
       ## second, §6.1-derived one, so the body keeps that; otherwise the body moves to the reserved name.
-      sx := d_export_name(base, selected.name_start, selected.name_len)
+      sx := d_export_name(srcb, selected.name_start, selected.name_len)
       if sx.n != 0 {
-        entry_body = d_entry_body_symbol(base, selected, tar)
+        entry_body = d_entry_body_symbol(srcb, selected, tar)
       } else {
-        if d_entry_wrapper_symbol_taken(decls, base, entry_body_symbol) {
+        if d_entry_wrapper_symbol_taken(decls, srcb, entry_body_symbol) {
           d_limit_reject(entry_span.s * 4, "codegen: reserved raw package entry body symbol is already declared", base, ptr(ftab), tar)
         }
         entry_body = entry_body_symbol
@@ -6381,16 +6394,16 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   }
   ## §8 `@repr(T)` representability: reject a non-integer / too-narrow enum tag type (spec Types §8)
   ## fail-loud before emission. No `@repr` in the corpus → never fires for the self-host build.
-  lower::validate_repr(ptr(decls), base)
+  lower::validate_repr(ptr(decls), srcb)
   ## Tooling §4 / Manifest §3.2 — the synthesized default `main` entry is a declaration path too.
   ## Resolve it after the existing semantic/codegen checks but before any backend emission. Custom
   ## entries, libraries/objects, and test runners keep their own entry contracts. The root fallback
   ## covers a lone bare file, whose root rule is still bounded to multi-file lists; the published file
   ## table lets the shared Codegen renderer locate even a root source at buffer offset zero.
   if D_OWES_DEFAULT_ENTRY and not test_mode and not library_mode and entry == "_start" {
-    entry_mod := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, "x86_64")
-    if d_default_entry_missing(decls, base, entry_mod, n) {
-      d_default_entry_reject(base, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), manifest_off, manifest_len, MANIFEST_HAS, tar)
+    entry_mod := d_entry_module_index(decls, srcb, n, root_k, mod_start, mod_len, "x86_64")
+    if d_default_entry_missing(decls, srcb, entry_mod, n) {
+      d_default_entry_reject(srcb, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), manifest_off, manifest_len, MANIFEST_HAS, tar)
     }
   }
   ## TOOL-7 — the artifact `alatyr test` builds is a SEPARATE artifact whose entry point is the RUNNER's,
@@ -6410,7 +6423,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
     while ei < dcnt_e {
       dh := rt::vec_get(decls, ei)
       de := deref(decl_at(Decl, dh))
-      if d_emits_entry(base, de, entry) == false {
+      if d_emits_entry(srcb, de, entry) == false {
         rt::rec_set(decls.data, kept, dh)
         kept += 1
       }
@@ -6425,180 +6438,9 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## than a hardcoded `main__main`) makes a SINGLE-FILE build work: `<prog> foo.al` → `foo__main`.
   mut gas := strbuf::strbuf(tar, 67108864)
   if test_mode {
-    ## TEST runner: `_start` schedules each selected `@test` fn (kind 5, emitted under `__test<i>` by
-    ## the lower) in a separate child process. The parent keeps at most TEST_JOBS children alive, waits
-    ## for any child with wait4(-1), records each result by deterministic test ordinal, then prints the
-    ## reports in source order after the runnable set drains. Fail-fast (`-k` absent) stops LAUNCHING new
-    ## tests after the first observed failure but still waits for children already in flight, so no child
-    ## is abandoned and failure counting remains exact for all launched tests.
-    strbuf::push_str(gas, ".section .rodata\n.Ltestprefix: .byte 116, 101, 115, 116, 32\n.Ltestok: .byte 58, 32, 111, 107, 10\n.Ltestsoft: .byte 58, 32, 70, 65, 73, 76, 32, 40, 115, 111, 102, 116, 41, 10\n.Ltesttrap: .byte 58, 32, 70, 65, 73, 76, 32, 40, 116, 114, 97, 112, 41, 10\n")
-    ddata := rt::vec_len(decls)
-    mut selected_count := 0
-    mut dii : usize = 0
-    while dii < ddata {
-      dhh := rt::vec_get(decls, dii)
-      ddd := deref(decl_at(Decl, dhh))
-      if ddd.kind == 5 and test_desc_matches(base, ddd.name_start, ddd.name_len, filter) {
-        emit_test_desc_data(gas, base, ddd.name_start, ddd.name_len, dii)
-        selected_count += 1
-      }
-      dii += 1
-    }
-    frame_size := selected_count * 16 + 16
-    status_off := selected_count * 16
-    pid_off := selected_count * 8
-    mut jobs := TEST_JOBS
-    if jobs == 0 { jobs = 1 }
-    strbuf::push_str(gas, ".text\n.global _start\n_start:\n  xorq %rbx, %rbx\n  xorq %r13, %r13\n  xorq %r14, %r14\n  xorq %r15, %r15\n  subq $")
-    strbuf::push_int(gas, i64(frame_size))
-    strbuf::push_str(gas, ", %rsp\n  movq %rsp, %r12\n.Ltestfill:\n  cmpq $")
-    strbuf::push_int(gas, i64(selected_count))
-    strbuf::push_str(gas, ", %r13\n  jge .Ltestdrain\n  cmpq $0, %r15\n  jne .Ltestdrain\n  cmpq $")
-    strbuf::push_int(gas, i64(jobs))
-    strbuf::push_str(gas, ", %r14\n  jge .Ltestwait\n  jmp .Ltestdispatch\n.Ltestafterspawn:\n  incq %r13\n  incq %r14\n  jmp .Ltestfill\n.Ltestdrain:\n  cmpq $0, %r14\n  je .Ltestreports\n.Ltestwait:\n  movq $-1, %rdi\n  leaq ")
-    strbuf::push_int(gas, i64(status_off))
-    strbuf::push_str(gas, "(%r12), %rsi\n  xorq %rdx, %rdx\n  xorq %r10, %r10\n  movq $61, %rax\n  syscall\n  cmpq $0, %rax\n  jl .Ltestwaiterr\n  movq %rax, %r11\n  decq %r14\n  xorq %rcx, %rcx\n.Ltestfindpid:\n  cmpq %r13, %rcx\n  jge .Ltestfill\n  movq ")
-    strbuf::push_int(gas, i64(pid_off))
-    strbuf::push_str(gas, "(%r12,%rcx,8), %rax\n  cmpq %r11, %rax\n  je .Ltestfoundpid\n  incq %rcx\n  jmp .Ltestfindpid\n.Ltestfoundpid:\n  movq ")
-    strbuf::push_int(gas, i64(status_off))
-    strbuf::push_str(gas, "(%r12), %rax\n  testq $127, %rax\n  jne .Ltestwaittrap\n  shrq $8, %rax\n  andq $255, %rax\n  cmpq $0, %rax\n  je .Ltestwaitpass\n  jmp .Ltestclassnz\n.Ltestwaitpass:\n  movq $0, (%r12,%rcx,8)\n  jmp .Ltestfill\n.Ltestwaittrap:\n  movq $2, %rdx\n  jmp .Ltestwaitfail\n.Ltestwaitfail:\n  movq %rdx, (%r12,%rcx,8)\n  incq %rbx\n")
-    if keep_going { } else { strbuf::push_str(gas, "  movq $1, %r15\n") }
-    strbuf::push_str(gas, "  jmp .Ltestfill\n.Ltestwaiterr:\n  incq %rbx\n  xorq %r14, %r14\n  movq $1, %r15\n  jmp .Ltestreports\n.Ltestclassnz:\n")
-    dcnt := rt::vec_len(decls)
-    mut ti : usize = 0
-    mut ord := 0
-    while ti < dcnt {
-      hh := rt::vec_get(decls, ti)
-      dd := deref(decl_at(Decl, hh))
-      if dd.kind == 5 and test_desc_matches(base, dd.name_start, dd.name_len, filter) {
-        strbuf::push_str(gas, "  cmpq $")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ", %rcx\n  je .Ltestnz")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_byte(gas, 10)
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, "  movq $2, %rdx\n  jmp .Ltestwaitfail\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh2 := rt::vec_get(decls, ti)
-      dd2 := deref(decl_at(Decl, hh2))
-      if dd2.kind == 5 and test_desc_matches(base, dd2.name_start, dd2.name_len, filter) {
-        strbuf::push_str(gas, ".Ltestnz")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        if dd2.ret_tl != 0 and test_ret_is_result(base, dd2.ret_ts, dd2.ret_tl) { strbuf::push_str(gas, "  movq $1, %rdx\n") }
-        else { strbuf::push_str(gas, "  movq $2, %rdx\n") }
-        strbuf::push_str(gas, "  jmp .Ltestwaitfail\n")
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, ".Ltestdispatch:\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh3 := rt::vec_get(decls, ti)
-      dd3 := deref(decl_at(Decl, hh3))
-      if dd3.kind == 5 and test_desc_matches(base, dd3.name_start, dd3.name_len, filter) {
-        strbuf::push_str(gas, "  cmpq $")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ", %r13\n  je .Ltestspawn")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_byte(gas, 10)
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, "  jmp .Ltestdrain\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh4 := rt::vec_get(decls, ti)
-      dd4 := deref(decl_at(Decl, hh4))
-      if dd4.kind == 5 and test_desc_matches(base, dd4.name_start, dd4.name_len, filter) {
-        strbuf::push_str(gas, ".Ltestspawn")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n  movq $57, %rax\n  syscall\n  cmpq $0, %rax\n  je .Ltestchild")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  js .Ltestforkfail")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  movq %rax, ")
-        strbuf::push_int(gas, i64(pid_off + ord * 8))
-        strbuf::push_str(gas, "(%r12)\n  jmp .Ltestafterspawn\n.Ltestforkfail")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n  movq $2, ")
-        strbuf::push_int(gas, i64(ord * 8))
-        strbuf::push_str(gas, "(%r12)\n  incq %rbx\n")
-        if keep_going { } else { strbuf::push_str(gas, "  movq $1, %r15\n") }
-        strbuf::push_str(gas, "  incq %r13\n  jmp .Ltestfill\n.Ltestchild")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n  call __test")
-        strbuf::push_int(gas, i64(ti))
-        if dd4.ret_tl != 0 and test_ret_is_result(base, dd4.ret_ts, dd4.ret_tl) {
-          strbuf::push_str(gas, "\n  cmpq $0, %rax\n  je .Ltx")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, "\n  movq $1, %rdi\n  jmp .Lte")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, "\n.Ltx")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, ":\n  xorq %rdi, %rdi\n.Lte")
-          strbuf::push_int(gas, i64(ord))
-          strbuf::push_str(gas, ":\n  movq $60, %rax\n  syscall\n")
-        } else {
-          ## Void tests pass if the call returns normally. Any trap never reaches this exit.
-          strbuf::push_str(gas, "\n  xorq %rdi, %rdi\n  movq $60, %rax\n  syscall\n")
-        }
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, ".Ltestreports:\n")
-    ti = 0
-    ord = 0
-    while ti < dcnt {
-      hh5 := rt::vec_get(decls, ti)
-      dd5 := deref(decl_at(Decl, hh5))
-      if dd5.kind == 5 and test_desc_matches(base, dd5.name_start, dd5.name_len, filter) {
-        strbuf::push_str(gas, "  cmpq $")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ", %r13\n  jle .Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  movq ")
-        strbuf::push_int(gas, i64(ord * 8))
-        strbuf::push_str(gas, "(%r12), %rax\n  cmpq $0, %rax\n  je .Ltestreportok")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  cmpq $1, %rax\n  je .Ltestreportsoft")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n  jmp .Ltestreporttrap")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n.Ltestreportok")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        emit_test_report(gas, ti, dd5.name_len, 0)
-        strbuf::push_str(gas, "  jmp .Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n.Ltestreportsoft")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        emit_test_report(gas, ti, dd5.name_len, 1)
-        strbuf::push_str(gas, "  jmp .Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, "\n.Ltestreporttrap")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        emit_test_report(gas, ti, dd5.name_len, 2)
-        strbuf::push_str(gas, ".Ltestreportnext")
-        strbuf::push_int(gas, i64(ord))
-        strbuf::push_str(gas, ":\n")
-        ord += 1
-      }
-      ti += 1
-    }
-    strbuf::push_str(gas, "  movq %rbx, %rdi\n  movq $60, %rax\n  syscall\n")
+    ## unchecked-ok: the concatenated source base, which this function keeps as an address.
+    test_src := unchecked bitcast(ptr(u8), base)
+    testrun::emit_test_runner(gas, testrun::TestArch.X86_64, ptr(decls), test_src, filter, TEST_JOBS)
   } else {
     ## A custom ordinary raw entry is a real process entry, not a normal callable function: the loader
     ## supplies no return address. Align the captured initial stack, call the selected body under the
@@ -6617,7 +6459,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
       if entry_body_has_result { strbuf::push_str(gas, "\n  movq %rax, %rdi\n") }
       else { strbuf::push_str(gas, "\n  xorq %rdi, %rdi\n") }
       strbuf::push_str(gas, "  movq $60, %rax\n  syscall\n")
-    } else if entry == "_start" and library_mode == false and d_has_start(decls, base) == false {
+    } else if entry == "_start" and library_mode == false and d_has_start(decls, srcb) == false {
       ## Compatibility wrapper for the DEFAULT ELF entry. For `_start`, preserve the existing
       ## `<module>__main` wrapper when the program has not defined its own `_start`; the self-host build
       ## depends on that compatibility path because `package.al` is a manifest, not a compiled module.
@@ -6630,7 +6472,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
       if n > 0 {
         ## The check above accepted this program under the same selection. No module answers only when an
         ## invalid `_start` form was accepted as present; that program keeps the last-module call.
-        mut wrap_k := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, "x86_64")
+        mut wrap_k := d_entry_module_index(decls, srcb, n, root_k, mod_start, mod_len, "x86_64")
         if wrap_k >= n { wrap_k = n - 1 }
         es := rt::vec_get(mod_start, wrap_k)
         el := rt::vec_get(mod_len, wrap_k)
@@ -6643,7 +6485,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
           strbuf::push_str(gas, em)
           strbuf::push_str(gas, "__")
         }
-        main_has_result = d_default_main_has_result(decls, base, es, el)
+        main_has_result = d_default_main_has_result(decls, srcb, es, el)
       } else {
         strbuf::push_str(gas, "main__")
       }
@@ -6658,18 +6500,19 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## substrate for the future interface-aware emit cache.
   if spanbase != 0 {
     mut ib := strbuf::strbuf(tar, 16777216)
-    ir := ifc::emit_interface_summary(ptr(decls), base, ptr(ib), tar)
+    ir := ifc::emit_interface_summary(ptr(decls), srcb, ptr(ib), tar)
     if ir != 0 { panic("selfhost: interface summary failed") }
   }
   ## the GLOBAL label counter for one program emission — a scalar `in out` threaded through the
   ## whole emit recursion (lower::emit_program → emit_fn → emit_gas/…), so labels never collide
   ## across functions. (Idiomatic form, exercising the scalar out-param ABI; was a `StrBuf.lbl`
   ## field workaround while scalar `in out` write-back was unimplemented.)
-  mut nl := 0
+  mut nl : usize = 0
   zdiag := lower::set_codegen_files(unchecked bitcast(usize, ptr(name_start)), unchecked bitcast(usize, ptr(name_len)), unchecked bitcast(usize, ptr(src_off)), unchecked bitcast(usize, ptr(src_len)), n)
   ## IR slice 1d: the x86 IR selector locates each trap it emits (`docs/ir.md` §3.6); inert under `x86-legacy`.
   ir::set_source_map(ptr(pv), ptr(src_off), ptr(src_len))
-  lower::emit_program(ptr(decls), gas, base, strbuf::buf_len(bld), ptr(na), na, nl, spanbase, library_mode)
+  ea := pass_arena()
+  lower::emit_program(ptr(decls), gas, srcb, strbuf::buf_len(bld), ptr(na), ea, nl, spanbase, library_mode)
   ## TOOL-6 1c-γ: when a span buffer was supplied (the build path), peephole PER SPAN and rewrite the
   ## table to post-peephole offsets so `cli::link_exe` can split the final `.s` into per-module `.o`.
   ## The dump/test paths pass `spanbase == 0` → the plain whole-buffer peephole (byte-identical result).
@@ -6981,7 +6824,9 @@ d_ovl_wat_separable := fn(da : Decl, db : Decl, src : ptr(u8)) -> bool {
 }
 
 ## The decl index + 1 of the fn a QUALIFIED callee span `[cs,cl)` names, as seen from the module
-## `[ms,ml)` that contains the call — else 0. Three bounded forms resolve:
+## `[ms,ml)` that contains the call — else 0. The head's first segment is a name of the calling module's
+## scope, resolved outwards (`lower_layout::head_module_at`, MOD-16, #1916), as check and x86_64 resolve it.
+## A head that names no module of the tree there takes one of three bounded forms:
 ##   • FULL path (`alloc::vec::push`) — `d_find_fn_decl` already matches tail-name + mangled module head.
 ##   • module ALIAS (`mm := std::math` then `mm::sqrt`) — the single-segment head is looked up among the
 ##     CALLING module's own alias decls (parser: a module alias is a kind-0/arity-0 decl whose `ret`
@@ -6994,9 +6839,17 @@ d_ovl_wat_separable := fn(da : Decl, db : Decl, src : ptr(u8)) -> bool {
 d_qual_target := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   cp := d_colon_pos(src, cs, cl)
   if cp < 0 { return 0 }
-  direct := d_find_fn_decl(cs, cl, decls, src)
-  if direct != 0 { return d_ovl_pick(decls, src, direct) }
   hl := usize(cp)                    ## module-head length (source form)
+  mut dv := decls
+  mut hs1 : usize = 0
+  mut hn1 : usize = 0
+  mut scoped := false
+  hm := lower_layout::head_module_at(ptr(dv), src, cs, hl)
+  match hm { Some(m) => { hs1 = m.s; hn1 = m.l; scoped = true }; None => {} }
+  if not scoped {
+    direct := d_find_fn_decl(cs, cl, decls, src)
+    if direct != 0 { return d_ovl_pick(decls, src, direct) }
+  }
   ts := cs + hl + 2                  ## tail fn-name span (past the `::`)
   tl := cl - hl - 2
   if tl == 0 { return 0 }
@@ -7004,7 +6857,8 @@ d_qual_target := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
   mut ehs := 0
   mut ehn := 0
   mut i : usize = 0
-  if d_colon_pos(src, cs, hl) >= 0 {
+  if scoped { ehs = hs1 ; ehn = hn1 }
+  else if d_colon_pos(src, cs, hl) >= 0 {
     ## Exactly one facade re-export: `facade::math::floor` → RHS `std::math`.
     one := d_one_reexport_module(src, cs, hl, decls)
     if one.n == 0 { return 0 }
@@ -7245,7 +7099,12 @@ d_qual_head_before := fn(src : ptr(u8), vs : usize) -> CSpan {
 d_find_value_decl := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   hd := d_qual_head_before(src, vs)
   if hd.n == 0 or vl == 0 { return 0 }
-  hl := hd.n
+  mut hs := hd.s
+  mut hl := hd.n
+  ## The head is a name of the reading module's scope, resolved outwards (`lower_layout::head_module_at`).
+  mut dv := decls
+  hm := lower_layout::head_module_at(ptr(dv), src, hd.s, hd.n)
+  match hm { Some(m) => { hs = m.s; hl = m.l }; None => {} }
   ts := vs
   tl := vl
   cnt := rt::vec_len(decls)
@@ -7254,7 +7113,7 @@ d_find_value_decl := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8)) 
   while i < cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.name_len == tl {
-      if str_at((src + d.name_start), d.name_len) == str_at((src + ts), tl) and d_mod_seg_eq(src, d.mod_start, d.mod_len, hd.s, hl) { r = i + 1 }
+      if str_at((src + d.name_start), d.name_len) == str_at((src + ts), tl) and d_mod_seg_eq(src, d.mod_start, d.mod_len, hs, hl) { r = i + 1 }
     }
     i += 1
   }
@@ -7421,14 +7280,14 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    mut seed := 0
+    mut seed : usize = 0
     if d_mod_seg_eq(src, d.mod_start, d.mod_len, ems, eml) { seed = 1 }
     ## a decl that emits no label of its own (struct / enum / alias / type decl) only informs layout,
     ## so the whole injected set is kept. (Dropping the GENERIC ones was tried and is WRONG: PASS 1
     ## already recorded their names in the parser's enum table, so `Option.Some(20)` still parses as an
     ## EnumLit and, with the decl gone, lowers with discriminant -1.)
     if d_emits_bare_label(d) == false { seed = 1 }
-    rt::rec_set(kb, i, seed)
+    rt::rec_set(rt::rec_at(kb), i, seed)
     i += 1
   }
   D_QUAL_RW = 0
@@ -7443,7 +7302,7 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
   if clash {
     ## fall back to the entry module alone (no rewriting ran, so every qualified callee still hits
     ## the backend's undefined-callee trap exactly as it did before the ambient closure existed).
-    mut ud := rt::Vec(data = rt::bump(deref(tar), cnt * 8 + 8), len = 0, cap = cnt + 1)
+    mut ud := rt::vec_cap(deref(tar), cnt + 1)
     i = 0
     while i < cnt {
       h := rt::vec_get(decls, i)
@@ -7456,10 +7315,10 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
   D_QUAL_RW = 1
   d_qual_sweep(decls, na, src, kb)
   D_QUAL_RW = 0
-  mut pd := rt::Vec(data = rt::bump(deref(tar), cnt * 8 + 8), len = 0, cap = cnt + 1)
+  mut pd := rt::vec_cap(deref(tar), cnt + 1)
   i = 0
   while i < cnt {
-    if rt::rec_get(kb, i) != 0 { rt::vec_push(pd, rt::vec_get(decls, i)) }
+    if rt::rec_get(rt::rec_at(kb), i) != 0 { rt::vec_push(pd, rt::vec_get(decls, i)) }
     i += 1
   }
   pd
@@ -7644,7 +7503,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   rt::arena_init(tokar, 536870912)
   ## scan the newline-joined path list into an rt `str`-vector for random access by module index
   pbase := paths.ptr
-  mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
+  mut pv := rt::vec_cap(tar, 256)
   mut si : usize = 0
   mut seg : usize = 0
   while si <= paths.len {
@@ -7660,14 +7519,14 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   }
   n := rt::vec_len(pv)
   mut bld := strbuf::strbuf(tar, 16777216)
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut mod_start := rt::vec_cap(tar, n)
+  mut mod_len := rt::vec_cap(tar, n)
   scap := d_sep_cap(pv)
-  mut seps := rt::Vec(data = rt::bump(tar, scap * 8), len = 0, cap = scap)   ## #1808: the module tree
-  mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut src_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut seps := rt::vec_cap(tar, scap)   ## #1808: the module tree
+  mut src_off := rt::vec_cap(tar, n)
+  mut src_len := rt::vec_cap(tar, n)
   ## --- module NAMES (filename stems, or a `/lib/` path's mangled name `std__math`) ---
   ## The same Tooling §4 root rule the x86 front end applies (#516), so the three non-x86 backends
   ## agree with x86_64 about which declarations are root-level — all three mangle through
@@ -7723,15 +7582,27 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     k += 1
   }
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
   dcap := strbuf::buf_len(bld) + 16
-  mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
+  mut decls := rt::vec_cap(tar, dcap)
+  ## A twin compile reads the root file with its manifest in place; the check that ran before it (`check_files`)
+  ## read the same binding as the manifest.
+  parser::set_manifest_value(false, 0)
+  k = 0
+  while k < n {
+    if d_is_root_path(rt::svec_str_get(pv, k)) {
+      d_manifest_scan(str_at(base + rt::vec_get(src_off, k), rt::vec_get(src_len, k)), rt::vec_get(src_off, k))
+      parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
+    }
+    k += 1
+  }
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
-  mut nstr := 0
+  mut nstr : usize = 0
   ## --- PASS 1: parse with a NULL enum table to discover enum-type names (results discarded) ---
   k = 0
   while k < n {
@@ -7739,9 +7610,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     slen := rt::vec_get(src_len, k)
     tcap := slen + 16
     tokar.off = 0
-    mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+    mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -7751,20 +7622,22 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     nstr = pc.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, srcb, backend == 0)   ## #2280
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-  mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
-  d_collect_enum_table(decls, base, ev)
-  collect_struct_table(decls, base, sv)         ## by-name struct-literal reorder table (TYP-8)
+  mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
+  d_collect_enum_table(decls, srcb, ev)
+  collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
-  mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
+  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table (the AST/decls the backend emits) ---
@@ -7774,9 +7647,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     slen := rt::vec_get(src_len, k)
     tcap := slen + 16
     tokar.off = 0
-    mut rt_toks2 := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+    mut rt_toks2 := rt::vec_cap(tokar, tcap)
     zt2 := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks2, tokar)
-    mut pc2 := PC(toks = ptr(rt_toks2), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
+    mut pc2 := PC(toks = ptr(rt_toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -7786,6 +7659,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     nstr = pc2.nstr
     k += 1
   }
+  d_drop_excluded_twins(decls, srcb, backend == 0)   ## #2280
   ## `docs/ir-slice-1.md` §1 (slice 1a): sema TYPES the tree the twins are about to emit. The shared
   ## IR's builder reads every expression's value type from sema's side table, which is keyed by node
   ## address, so the types must be recorded over THESE nodes, not over the separate parse
@@ -7822,21 +7696,23 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## `app.version` (the manifest's module, absent from a raw list) cost every later module its records.
   ## The emitting backends keep the early return, so what they select from the IR does not move.
   wa0 := sema::set_walk_all(backend == 3)
-  styped := sema::check_program(ptr(decls), base, ptr(na))
+  checked := d_checked_decls(decls, na)
+  sema::set_checked_decls(ptr(checked))
+  styped := sema::check_program(ptr(decls), srcb, ptr(na))
   wa1 := sema::set_walk_all(wa0)
   ## Match the ordinary compile paths: lift parsed local lambdas before any lowering-side
   ## normalization or backend emission. This multi-file path previously passed Expr::Lambda
   ## through unchanged, while compile/compile_program/compile_files_mode all lift exactly once.
-  d_lift_lambdas(decls, ptr(na), ptr(tar), base)
-  d_desugar_iter_for(decls, ptr(na), base)
-  d_desugar_index_ops(decls, ptr(na), base)
+  d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+  d_desugar_iter_for(decls, ptr(na), srcb)
+  d_desugar_index_ops(decls, ptr(na), srcb)
   ## §5.1 fill omitted trailing parameter-defaults (same filler the x86_64 emit runs) so defaults are
   ## uniform across backends. No-op for a program with no defaults.
-  lower::fill_program(ptr(decls), base, ptr(na))
+  lower::fill_program(ptr(decls), srcb, ptr(na))
   ## #683 — user conversions (`T(v)` through a `@convert fn(U) -> T`) are renamed to the @convert's
   ## own callee here, BEFORE the prune below walks callees by name, so the three twins emit them as
   ## ordinary calls. See `d_desugar_convert`.
-  if backend == 0 or backend == 1 or backend == 2 or backend == 3 { d_desugar_convert(decls, ptr(na), base) }
+  if backend == 0 or backend == 1 or backend == 2 or backend == 3 { d_desugar_convert(decls, ptr(na), srcb) }
   ## IR slice 2a (`docs/ir-slice-2.md`): the `when` guards fold for THIS target before the prune
   ## (Comptime §7.1), so a declaration gated on another architecture is already absent when reachability
   ## and the duplicate-label guard below look at the decls. A per-target table (`std::sysno`, owner
@@ -7844,17 +7720,17 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## The `ir` verb (backend 3) folds for the target it reports for, as the emitters do: without it a
   ## qualified read of a two-row name (`std::sysno::MMAP`) was neither rewritten nor kept by the prune,
   ## and an alternative the target drops was still built and still tied with its partner (#1577).
-  if backend == 0 { lower_layout::apply_when_guards(ptr(decls), base, wat::wat_target_arch(), lower::ctfold::target_os_name()) }
-  if backend == 1 or backend == 2 or backend == 3 { lower_layout::apply_when_guards(ptr(decls), base, lower::ctfold::target_arch_name(), lower::ctfold::target_os_name()) }
+  if backend == 0 { lower_layout::apply_when_guards(ptr(decls), srcb, wat::wat_target_arch(), lower::ctfold::target_os_name()) }
+  if backend == 1 or backend == 2 or backend == 3 { lower_layout::apply_when_guards(ptr(decls), srcb, lower::ctfold::target_arch_name(), lower::ctfold::target_os_name()) }
   ## The three emit-to-stdout verbs use this same front end. Check only their ordinary executable
   ## emission: a package twin is not checked here (#3 residual: its missing entry still reaches the
   ## linker), cross-tests and raw module lists have runner/raw inspection contracts, and backend 3 is IR inspection rather than code emission.
   if D_RAW_PATHS == 0 and D_PKG_ENTRY == 0 and D_TEST_MODE == 0 and D_IR_ALL == 0 and backend != 3 {
     mut entry_backend := "gas"
     if backend == 0 { entry_backend = "wat" }
-    entry_mod := d_entry_module_index(decls, base, n, root_k, mod_start, mod_len, entry_backend)
-    if d_default_entry_missing(decls, base, entry_mod, n) {
-      d_default_entry_reject(base, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), 0, 0, false, tar)
+    entry_mod := d_entry_module_index(decls, srcb, n, root_k, mod_start, mod_len, entry_backend)
+    if d_default_entry_missing(decls, srcb, entry_mod, n) {
+      d_default_entry_reject(srcb, root_k, n, ptr(src_off), ptr(src_len), ptr(name_start), ptr(name_len), 0, 0, false, tar)
     }
   }
   ## Resolve `mod::fn` / `alias::fn` callees to the target decl's BARE name and prune the injected
@@ -7886,14 +7762,14 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     ## Not on a RAW module list (a package, a cross-target test): `d_ambient_paths` hands a raw list back
     ## unchanged, so the retry would rebuild the very same program and recurse without end (measured:
     ## `alatyr wat` on a package whose entry compares aggregates never returned).
-    if backend == 0 and D_RAW_PATHS == 0 { watagg = d_entry_aggcmp(decls, ptr(na), base, ems, eml) }
+    if backend == 0 and D_RAW_PATHS == 0 { watagg = d_entry_aggcmp(decls, ptr(na), srcb, ems, eml) }
     if watagg {
       D_NOLIB = 1
       rsb := d_compile_file_multi(path, backend)
       D_NOLIB = 0
       return rsb
     }
-    ed = d_resolve_and_prune(decls, ptr(na), base, ems, eml, ptr(tar))
+    ed = d_resolve_and_prune(decls, ptr(na), srcb, ems, eml, ptr(tar))
   }
   ## TOOL-7 — every non-x86 artifact supplies its own entry: raw backend emission has a synthetic
   ## `_start` wrapper, while cross-target test artifacts have their runner. Exclude the package entry in
@@ -7910,7 +7786,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     while ei < ecnt {
       eh := rt::vec_get(ed, ei)
       ee := deref(decl_at(Decl, eh))
-      if d_emits_entry(base, ee, cross_entry) == false {
+      if d_emits_entry(srcb, ee, cross_entry) == false {
         rt::rec_set(ed.data, ekept, eh)
         ekept += 1
       }
@@ -7930,18 +7806,16 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ast::set_src_extent(strbuf::buf_len(bld))
   ## The name index the x86_64 emission resolves names through: the `ir` report runs the same builder over
   ## the same declarations, and without it every lookup scanned the whole program.
-  if backend == 3 { lower::build_decl_name_hash(ptr(ed), base, tar) }
+  if backend == 3 { lower::build_decl_name_hash(ptr(ed), srcb, tar) }
   mut out := strbuf::strbuf(tar, 67108864)
-  if backend == 0 { wat::emit_wat_program(ptr(ed), out, base, strbuf::buf_len(bld), na) }
+  if backend == 0 { wat::emit_wat_program(ptr(ed), out, srcb, strbuf::buf_len(bld), na) }
   if backend == 1 {
     mut cross_test_mode := D_TEST_MODE
     aarch64::set_cross_test_mode(cross_test_mode)
     mut cross_filter_p := D_TEST_FILTER_P
     mut cross_filter_n := D_TEST_FILTER_N
     aarch64::set_cross_test_filter(cross_filter_p, cross_filter_n)
-    mut cross_keep := D_TEST_KEEP
-    aarch64::set_cross_test_options(cross_keep)
-    aarch64::emit_a64_program(ptr(ed), out, base, strbuf::buf_len(bld), na)
+    aarch64::emit_a64_program(ptr(ed), out, srcb, strbuf::buf_len(bld), na)
   }
   if backend == 2 {
     mut rv_test_mode := D_TEST_MODE
@@ -7949,14 +7823,12 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     mut rv_filter_p := D_TEST_FILTER_P
     mut rv_filter_n := D_TEST_FILTER_N
     riscv64::set_cross_test_filter(rv_filter_p, rv_filter_n)
-    mut rv_keep := D_TEST_KEEP
-    riscv64::set_cross_test_options(rv_keep)
-    riscv64::emit_rv_program(ptr(ed), out, base, strbuf::buf_len(bld), na)
+    riscv64::emit_rv_program(ptr(ed), out, srcb, strbuf::buf_len(bld), na)
   }
   ## `docs/ir.md` slice 0a: the shared IR's builder over the same front half the twins run. It emits no
   ## code — it reports, per function, what the builder answered (`ir::report_program`).
   if backend == 3 {
-    kir := ir::report_program(ptr(ed), out, base, ptr(pv), ptr(src_off), ptr(src_len), tar)
+    kir := ir::report_program(ptr(ed), out, srcb, ptr(pv), ptr(src_off), ptr(src_len), tar)
     lower::drop_decl_name_index()
   }
   out
@@ -8155,27 +8027,31 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## OUTPUT must not change.
   fmns := strbuf::buf_len(bld)
   fscap := d_path_seps(path)
-  mut fseps := rt::Vec(data = rt::bump(tar, fscap * 8), len = 0, cap = fscap)
+  mut fseps := rt::vec_cap(tar, fscap)
   push_module_name(bld, path, fseps)
   fmnl := strbuf::buf_len(bld) - fmns
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
+  d_manifest_scan(str_at(base, nread), 0)
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   lower_layout::clear_spelling_modules()  ## #1734: one module, the published one names every type
   tcap := nread + 16
-  mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+  mut rt_toks := rt::vec_cap(tokar, tcap)
   zt := lexrt::lex_rt(str_at(base, nread), 0, rt_toks, tokar)
   dcap := nread + 16
-  mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
+  mut decls := rt::vec_cap(tar, dcap)
   ## PASS 1 (null enum table) — discover enum-type names so PASS 2 can tell a real generic-enum ctor
   ## `E(T).V(..)` from a plain call-then-member `f(args).member`. Without the table `is_generic_enum_
   ## ctor` always assumes the ctor shape and DROPS the call args (fmt then re-emits `E(T).V` losing
   ## `f(args)`). A non-null table makes the parser defer to `is_enum_name` (parser.al is_generic_enum_
   ## ctor / enums_known). Same two-pass shape as compile_file_wat, but WITHOUT the struct-literal
   ## reorder table — fmt must preserve field order as written, so structs_tbl stays null.
-  mut ev := rt::Vec(data = rt::bump(tar, dcap * 16), len = 0, cap = dcap * 2)
+  mut ev := rt::vec_cap(tar, dcap * 2)
   pass1_decl_mark := tar.off
-  mut pc1 := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  parser::set_keep_patterns(true)   ## #2051: fmt reprints `Some(1)` as written, not its rewrite
+  mut pc1 := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8198,10 +8074,10 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## names, taken from the first whole-identifier occurrence in this file's own text — the table
   ## matches by TEXT through a span into `src`, so an entry has to point at real source bytes.
   mut prs : usize = 0
-  if fmt::fmt_find_ident(base, nread, "Result", 6, ptr(prs)) != 0 { rt::vec_push(ev, prs); rt::vec_push(ev, 6) }
+  if fmt::fmt_find_ident(srcb, nread, "Result", 6, ptr(prs)) != 0 { rt::vec_push(ev, prs); rt::vec_push(ev, 6) }
   mut pos : usize = 0
-  if fmt::fmt_find_ident(base, nread, "Option", 6, ptr(pos)) != 0 { rt::vec_push(ev, pos); rt::vec_push(ev, 6) }
-  collect_enum_aliases(decls, base, ev)
+  if fmt::fmt_find_ident(srcb, nread, "Option", 6, ptr(pos)) != 0 { rt::vec_push(ev, pos); rt::vec_push(ev, 6) }
+  collect_enum_aliases(decls, srcb, ev)
   ## `decls.data`, `ev`, the source buffer, and their contents all precede this mark. PASS 1 appends
   ## only Decl records to `tar`; after enum names and aliases have been copied into `ev`, those records
   ## are dead. Rewind exactly that contiguous tail before PASS 2, preserving every earlier allocation.
@@ -8210,11 +8086,12 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   tokar.off = 0
-  mut rt_toks2 := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+  mut rt_toks2 := rt::vec_cap(tokar, tcap)
   zt2 := lexrt::lex_rt(str_at(base, nread), 0, rt_toks2, tokar)
-  mut pc := PC(toks = ptr(rt_toks2), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
+  mut pc := PC(toks = ptr(rt_toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
   ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8223,10 +8100,11 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; d_parse_reject(pc, pek, 0, nread, fmns, fmnl, tar) } }
   ## scan the source for `##` line comments (start,end pairs) so fmt can retain top-level leading
   ## (doc) comments. Sized to the source length (a comment costs ≥ 2 bytes, so ≤ nread pairs).
-  mut comments := rt::Vec(data = rt::bump(tar, (nread + 16) * 8), len = 0, cap = nread + 16)
-  fmt::scan_comments(base, nread, ptr(comments))
+  mut comments := rt::vec_cap(tar, nread + 16)
+  fmt::scan_comments(srcb, nread, ptr(comments))
   mut out := strbuf::strbuf(tar, ocap)
-  fmt::emit_fmt_program(ptr(decls), base, out, na, ptr(comments), nread)
+  fmt::emit_fmt_program(ptr(decls), srcb, out, na, ptr(comments), nread)
+  parser::set_keep_patterns(false)
   out
 }
 
@@ -8370,7 +8248,8 @@ d_parse_diag_pc := fn(pc : PC, ekind : i64, modbase : usize, modlen : usize, mns
   } else if modlen > 0 {
     span = modbase + modlen - 1
   }
-  return d_parse_diag(pc.src, span, tlen, ekind, modbase, mns, mnl, a)
+  ## unchecked-ok: the source address crosses to the raw stderr writer as an integer word.
+  return d_parse_diag(unchecked bitcast(usize, pc.src), span, tlen, ekind, modbase, mns, mnl, a)
 }
 
 ## The ABORTING form, for the ten `parse_program` call sites that have NO error-return channel —
@@ -8397,7 +8276,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   mut tokar := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(tokar, 536870912)
   pbase := paths.ptr
-  mut pv := rt::Vec(data = rt::bump(tar, 256 * 8), len = 0, cap = 256)
+  mut pv := rt::vec_cap(tar, 256)
   ## Keep the anonymous root first so the existing final-module entry convention is unchanged.
   mut manifest := d_manifest_path(tar)
   mut direct_root_manifest := false
@@ -8436,14 +8315,14 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     }
   }
   mut bld := strbuf::strbuf(tar, 16777216)
-  mut name_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut name_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_start := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut mod_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut name_start := rt::vec_cap(tar, n)
+  mut name_len := rt::vec_cap(tar, n)
+  mut mod_start := rt::vec_cap(tar, n)
+  mut mod_len := rt::vec_cap(tar, n)
   scap := d_sep_cap(pv)
-  mut seps := rt::Vec(data = rt::bump(tar, scap * 8), len = 0, cap = scap)   ## #1808: the module tree
-  mut src_off := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
-  mut src_len := rt::Vec(data = rt::bump(tar, n * 8), len = 0, cap = n)
+  mut seps := rt::vec_cap(tar, scap)   ## #1808: the module tree
+  mut src_off := rt::vec_cap(tar, n)
+  mut src_len := rt::vec_cap(tar, n)
   mut root_k := n
   mut k : usize = 0
   while k < n {
@@ -8493,6 +8372,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     manifest_len = rt::vec_get(src_len, root_k)
   }
   base := unchecked bitcast(usize, strbuf::strbuf_base(bld))
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
@@ -8526,14 +8406,15 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## from. Unconditional, so a table published by an earlier check in this process cannot leak in.
   d_publish_lib_modules(pv, mod_start, mod_len, tar)
   dcap := strbuf::buf_len(bld) + n * 8 + 64
-  mut decls := rt::Vec(data = rt::bump(tar, dcap * 8), len = 0, cap = dcap)
+  mut decls := rt::vec_cap(tar, dcap)
   ## The parser's by-name struct-construction table is a PASS-1 product, just like the enum-name table.
   ## `check_files` must publish it before PASS 2; otherwise `check` accepts unknown named fields and
   ## disagrees with build, which already rejects them in its equivalent two-pass path.
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
-  mut nstr := 0
+  parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
+  mut nstr : usize = 0
   mut perr := false
   mut perr_span := 0
   mut perr_tlen := 0   ## byte length of the offending token (0 = EOF / no lexeme to quote)
@@ -8557,9 +8438,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     slen := rt::vec_get(src_len, k)
     tcap := slen + 16
     tokar.off = 0
-    mut rt_toks := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+    mut rt_toks := rt::vec_cap(tokar, tcap)
     zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
-    mut pc := PC(toks = ptr(rt_toks), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
+    mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8598,24 +8479,26 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     zpd := d_parse_diag(base, perr_span, perr_tlen, perr_kind, perr_mb, perr_mns, perr_mnl, tar)
     return 9
   }
+  d_drop_excluded_twins(decls, srcb, false)   ## #2280
   ## collect the kind-3 (enum-type) decl names, then reset the AST arena + decls + nstr for PASS 2.
   ## The enum table only steers ctor-vs-UFCS node CHOICE on an already-accepted token sequence (both
   ## `is_ctor` branches build a node; neither can fail), so PASS 2 cannot introduce a parse error PASS 1
   ## did not already report — the reject above stays the single parse-diagnostic site.
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-  mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
-  d_collect_enum_table(decls, base, ev)
-  collect_struct_table(decls, base, sv)
+  mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
+  d_collect_enum_table(decls, srcb, ev)
+  collect_struct_table(decls, srcb, sv)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
-  mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
+  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+  ast::arg_name_reset()   ## and every recorded argument name (#1142)
   decls.len = 0
   nstr = 0
   ## --- PASS 2: re-parse with the enum-name table — the AST `sema` actually checks ---
@@ -8625,9 +8508,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     slen := rt::vec_get(src_len, k)
     tcap := slen + 16
     tokar.off = 0
-    mut rt_toks2 := rt::Vec(data = rt::bump(tokar, tcap * 8), len = 0, cap = tcap)
+    mut rt_toks2 := rt::vec_cap(tokar, tcap)
     zt2 := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks2, tokar)
-    mut pc2 := PC(toks = ptr(rt_toks2), src = base, idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
+    mut pc2 := PC(toks = ptr(rt_toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -8642,19 +8525,21 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   }
   if perr { return 9 }
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
-  d_lift_lambdas(decls, ptr(na), ptr(tar), base)
-  d_desugar_iter_for(decls, ptr(na), base)
-  d_desugar_index_ops(decls, ptr(na), base)
+  d_drop_excluded_twins(decls, srcb, false)   ## #2280
+  d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+  d_desugar_iter_for(decls, ptr(na), srcb)
+  d_desugar_index_ops(decls, ptr(na), srcb)
   d_manifest_module_decls(pv, name_start, name_len, decls, na, tar, nstr)
-  d_manifest_rewrite_decls(decls, pv, name_start, name_len, base, nstr, ptr(na))
+  d_manifest_rewrite_decls(decls, pv, name_start, name_len, srcb, nstr, ptr(na))
   d_manifest_set_sema_modules(pv, name_start, name_len, tar)
   ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): `check` runs sema too, so it collects the instance
   ## set and hands it over exactly as `build` does — otherwise the per-instance verdict would fire at
   ## build and be silent at check, the Tooling §2.2/§5 split FND-11 was filed for.
-  lower::collect_program(ptr(decls), base, ptr(na), na)
+  ca := pass_arena()
+  lower::collect_program(ptr(decls), srcb, ptr(na), ca)
   io := lower::mono_insts_opt()
   match io { Some(iv) => { sema::set_insts(iv) }; None => {} }
-  mut r := sema::check_program(ptr(decls), base, ptr(na))
+  mut r := sema::check_program(ptr(decls), srcb, ptr(na))
   ## #2121 — a twin compile may follow in this process over another declaration list, and lower's index
   ## judges itself live by count alone: it ends with the check it was collected for.
   lower::drop_decl_name_index()
@@ -8664,10 +8549,10 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## under a `[no_alloc]` ceiling passed `check` and was rejected by `build` — the split Tooling §2.2/§5
   ## forbids. Same predicate, same `DIAG_LIMIT_MARKER` code shape, and in the SAME order as
   ## `compile_files_mode`, so both commands report the same failure first.
-  if r == 0 { r = d_check_limits_ceiling(ceiling, ptr(decls), base) }
-  if r == 0 { r = sema::enforce_ceiling(ptr(decls), base, ptr(na), ceiling) }
+  if r == 0 { r = d_check_limits_ceiling(ceiling, ptr(decls), srcb) }
+  if r == 0 { r = sema::enforce_ceiling(ptr(decls), srcb, ptr(na), ceiling) }
   if r == 0 {
-    linker := d_check_linker_symbols(ptr(decls), base)
+    linker := d_check_linker_symbols(ptr(decls), srcb)
     if linker.n != 0 { r = DIAG_LIMIT_MARKER + linker.s * 8 + DIAG_LINKER_SYMBOL_KIND }
   }
   if r == 0 { return 0 }
@@ -8871,7 +8756,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
       dwkeva6 := rt::fd_str(2, " supplied — Types §9.4 gives an omitted component no value (there is no implicit zero-initialization); supply every component the variant declares")
     }
     else if multidim_array { dwkmda := rt::fd_str(2, "a local [[u8; 2]; 2] or [[u64; 2]; 2] is not supported yet (nested fixed-array lowering is not safe)") }
-    else if private_const { dwkv := rt::fd_str(2, "qualified private constant is not visible from this module") }
+    else if private_const { dwkv := rt::fd_str(2, sema::private_member_msg(base, span)) }
     else if enum_field_access { dwkefa := rt::fd_str(2, "a FIELD ACCESS on an ENUM value: an enum value is a discriminant plus ONE variant's payload and has no fields at all (Types §6.2/§9.4) — reach the payload through `match` and its binding patterns, not through a field name") }
     else if seam_cmp_grant { dwscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { dwscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
@@ -8879,7 +8764,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if fnval_field_access { dwkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
-    else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
     else if scalar_field_access { dwksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       dwccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
@@ -8968,6 +8853,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
 ## prove the tree ACCEPTS a well-typed program and REJECTS an ill-typed one.
 pub check := fn(src : str, in out a : Arena) -> usize {
   base := unchecked bitcast(usize, src.ptr)
+  srcb : ptr(u8) = rt::rec_at(base)
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(src.len)
   lower_layout::clear_spelling_modules()  ## #1734: one module, the published one names every type
@@ -8976,15 +8862,16 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   mut na := rt::Arena(base = 0, off = 0, cap = 0)
   rt::arena_init(na, 16777216)
   tcap := src.len + 16
-  mut toks := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
+  mut toks := rt::vec_cap(tar, tcap)
   ze := lexrt::lex_rt(src, 0, toks, tar)
-  mut pc := PC(toks = ptr(toks), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
-  mut decls := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
+  mut pc := PC(toks = ptr(toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
+  mut decls := rt::vec_cap(tar, tcap)
   ## Keep the single-file check entry in sync with check_files: struct construction is parsed by name
   ## only when PASS 2 has the declaration-order table from PASS 1.
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
   parser::clear_alias_tbl()
+  parser::set_manifest_value(false, 0)
   ## PASS 1 (null enum table) — discover the enum-type names. The same two-pass shape `check_files`
   ## and `compile_files` run, and for the same reason: with a NULL table every `recv.method(args)`
   ## parses as an `EnumLit` (parser.al `is_ctor`), and sema's call-level checks are keyed on
@@ -8997,24 +8884,26 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   mut rc : usize = 0
   match pr {
     Result::Ok(n) => {
+      d_drop_excluded_twins(decls, srcb, false)   ## #2280
       ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
       ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-      mut ev := rt::Vec(data = rt::bump(tar, d_enum_table_words(decls, 0) * 8), len = 0, cap = d_enum_table_words(decls, 0))
-      mut sv := rt::Vec(data = rt::bump(tar, d_struct_table_words(decls) * 8), len = 0, cap = d_struct_table_words(decls))
-      d_collect_enum_table(decls, base, ev)
-      collect_struct_table(decls, base, sv)
+      mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+      mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
+      d_collect_enum_table(decls, srcb, ev)
+      collect_struct_table(decls, srcb, sv)
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-      parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), base, "bitcast"))   ## #1718
-      mut av := rt::Vec(data = rt::bump(tar, d_alias_table_words(decls) * 8), len = 0, cap = d_alias_table_words(decls))
+      parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
+      mut av := rt::vec_cap(tar, d_alias_table_words(decls))
       collect_alias_table(decls, av)
       parser::set_alias_tbl(ptr(av))
       na.off = 0
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
       ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
+      ast::arg_name_reset()   ## and every recorded argument name (#1142)
       decls.len = 0
-      mut toks2 := rt::Vec(data = rt::bump(tar, tcap * 8), len = 0, cap = tcap)
+      mut toks2 := rt::vec_cap(tar, tcap)
       ze2 := lexrt::lex_rt(src, 0, toks2, tar)
-      mut pc2 := PC(toks = ptr(toks2), src = base, idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
+      mut pc2 := PC(toks = ptr(toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = ptr(ev))
       ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
       ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
       ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
@@ -9022,20 +8911,22 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       pr2 := parser::parse_program(pc2, decls, tar)
       match pr2 {
         Result::Ok(n2) => {
+          d_drop_excluded_twins(decls, srcb, false)   ## #2280
           ## §5.5 / #1468 — the driver's allocator-elision pass, the for-loop desugaring and the
           ## index-op desugaring must run in single-file `check` as well as in multi-file `check_files`
           ## and in every build path: without them, `alloc::with` splicing, `for` lowering, index
           ## assignment lowering and step-2 ambient injection do not happen, and sema rejects
           ## well-formed programs. `check_files` calls the same three at line 8189.
-          d_lift_lambdas(decls, ptr(na), ptr(tar), base)
-          d_desugar_iter_for(decls, ptr(na), base)
-          d_desugar_index_ops(decls, ptr(na), base)
+          d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+          d_desugar_iter_for(decls, ptr(na), srcb)
+          d_desugar_index_ops(decls, ptr(na), srcb)
           ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): collect and hand over the instance set, as
           ## `build` does, so `check` and `build` reach the same per-instance verdict.
-          lower::collect_program(ptr(decls), base, ptr(na), na)
+          ca := pass_arena()
+          lower::collect_program(ptr(decls), srcb, ptr(na), ca)
           io2 := lower::mono_insts_opt()
           match io2 { Some(iv) => { sema::set_insts(iv) }; None => {} }
-          rc = sema::check_program(ptr(decls), base, ptr(na))
+          rc = sema::check_program(ptr(decls), srcb, ptr(na))
           lower::drop_decl_name_index()   ## as in check_files (#2121)
         }
         Result::Err(e2) => { pek2 := d_perr_kind(e2) ; zp2 := d_parse_diag_pc(pc2, pek2, 0, src.len, 0, 0, tar) ; rc = 9 }

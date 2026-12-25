@@ -55,7 +55,7 @@ variant_payload_type := lower_layout::variant_payload_type
 ## MOD §6.3/§7.2 — the source-scan symbol helpers shared with the x86_64 lower (see aarch64.al): the
 ## `@export("sym")` alias + `@extern("sym")` external symbol, reused so the symbol rules stay identical.
 (CSpan, decl_at, decl_get, node_ptr, streq, param_find, effective_param_count, is_slice_local, arrty_nel, sub_arr_len, ann_span, expr_is_struct_lit, expr_struct_lit_ns, expr_struct_lit_nl, expr_field_base, expr_field_name_s, expr_field_name_l, expr_is_enum_lit, expr_enum_lit_ns, expr_enum_lit_nl, expr_enum_variant_ns, expr_enum_variant_nl, expr_is_str_lit, expr_str_lit_ns, expr_str_lit_nl, expr_str_lit_label, expr_call_name_ns, expr_call_name_nl, typeinfo_arg_span) := lower_ctx
-(export_name, extern_symbol, field_type_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_words) := lower
+(export_name, extern_symbol, field_type_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_typearg_span, tuple_words) := lower
 compfor_iter_arg := lower_layout::compfor_iter_arg
 
 ## TOOL-5 cross-target mode. See the AArch64 twin for the boundary rationale; only scalar facts cross
@@ -63,7 +63,6 @@ compfor_iter_arg := lower_layout::compfor_iter_arg
 mut RV_TEST_MODE : bool = false
 mut RV_TEST_FILTER_P : usize = 0
 mut RV_TEST_FILTER_N : usize = 0
-mut RV_TEST_KEEP : bool = false
 mut RV_TEST_DECL_INDEX : usize = 0
 pub set_cross_test_mode := fn(mode : usize) -> i64 {
   RV_TEST_MODE = mode != 0
@@ -72,10 +71,6 @@ pub set_cross_test_mode := fn(mode : usize) -> i64 {
 pub set_cross_test_filter := fn(p : usize, n : usize) -> i64 {
   RV_TEST_FILTER_P = p
   RV_TEST_FILTER_N = n
-  return 0
-}
-pub set_cross_test_options := fn(keep : usize) -> i64 {
-  RV_TEST_KEEP = keep != 0
   return 0
 }
 
@@ -1851,7 +1846,7 @@ rv_iter_stride := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), e : ptr(Expr),
 ## The riscv64 verification mode (I11 / CG-6/CG-7), mirroring the x86_64 lower's `LCtx.vchk` and
 ## aarch64's `A64_CHK`: `checked` by default, cleared inside an `unchecked` scope. Its own global
 ## because the native backends run their own emit (not routed through `lower.al`).
-mut RV_CHK := true
+mut RV_CHK : bool = true
 ## LOOP break/continue targets (per-fn, the RV_CHK pattern — no threaded param). Each holds the label id
 ## of the nearest enclosing loop: `break` → `.Lbrk<RV_BRK>`, `continue` → `.Lcont<RV_CONT>`. Saved and
 ## restored around each loop body so nesting resolves to the innermost. Mirrors x86 `cx.brk`/`cx.cont`.
@@ -3882,7 +3877,7 @@ mut RV_ARM_VL := 0
 ## The active arm-binding stack. Recursive arm emission passes only the innermost Bind list to emitters,
 ## while a nested payload body can still refer to an outer binding. Direct inner bindings retain shadowing
 ## precedence; saved outer lists provide lexical visibility after the inner lookup misses.
-mut RV_BIND_DEPTH : i64 = 0
+mut RV_BIND_DEPTH : usize = 0
 mut RV_BIND_HEADS : [Option(ptr(mut Bind)); 32] = [Option.None; 32]
 mut RV_BIND_BASES : [i64; 32] = [0; 32]
 
@@ -5978,12 +5973,12 @@ emit_rv_store_payload_at := fn(pe : ptr(Expr), off : i64, in out sb : rt::StrBuf
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  ebreak # a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  ebreak # a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -6109,12 +6104,12 @@ emit_rv_store_payload_atptr := fn(pe : ptr(Expr), off : i64, in out sb : rt::Str
     if lower_layout::is_union_decl(decls, src, pens, penl) {
       ulw := i64(lower_layout::union_words(decls, src, pens, penl, a))
       ug := ex_enum_lit_args(pe)
-      if ug == 0 {
+      if not arg_any(ug) {
         push_str(sb, "  ebreak # a payload-free raw-union member has no field layout\n")
         return ulw
       }
       uga := deref(arg_at(ug, "argument list ended early"))
-      if uga.next != 0 {
+      if arg_any(uga.next) {
         push_str(sb, "  ebreak # a multi-payload raw-union member has no field layout\n")
         return ulw
       }
@@ -7020,7 +7015,7 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
             mut alitbyte := false
             if alitok {
               ag0 := ex_array_lit_ehead(v)
-              if ag0 != 0 {
+              if arg_any(ag0) {
                 albe := array_lit_byte_elem(decls, src, v, a)
                 if albe.n != 0 {
                   alitbyte = true
@@ -8053,7 +8048,8 @@ rv_emit_call_target := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : pt
   ## An `@extern`/`@export` symbol stays VERBATIM (Modules §6.3: the exact supplied foreign/linker name);
   ## a path-derived callee goes through the ONE symbol table, so an operator-glyph name never reaches GAS
   ## raw (#475) and this target cannot drift from the definition label in emit_rv_fn.
-  if en != 0 { push_str(sb, str_at((src + es), en)) } else { ir::put_symbol_name(sb, src, cs, cl) }
+  if en != 0 { push_str(sb, str_at((src + es), en)); return }
+  ir::put_symbol_name(sb, src, cs, cl)
 }
 emit_rv_fn := fn(d : Decl, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), decls : ptr(rt::Vec)) {
   ## an `@extern` fn (Modules §7.2) is a bodyless import — emit nothing (calls route to the external symbol).
@@ -8464,95 +8460,6 @@ emit_rv_float_data := fn(list : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, s
   }
 }
 
-## TOOL-5 — the cross-target test filter and the scalar Result return convention mirror the AArch64
-## runner. Each selected test is emitted with the original declaration index as its synthetic label.
-rv_test_selected := fn(src : ptr(u8), start : usize, len : usize) -> bool {
-  if RV_TEST_FILTER_N == 0 { return true }
-  desc := str_at((src + start), len)
-  needle := str_at(unchecked bitcast(ptr(u8), RV_TEST_FILTER_P), RV_TEST_FILTER_N)
-  if needle.len > desc.len { return false }
-  mut i : usize = 0
-  while i + needle.len <= desc.len {
-    if str_at(unchecked bitcast(usize, desc.ptr) + i, needle.len) == needle { return true }
-    i += 1
-  }
-  false
-}
-
-rv_test_is_result := fn(src : ptr(u8), d : Decl) -> bool {
-  if d.ret_tl < 6 { return false }
-  str_at((src + d.ret_ts), 6) == "Result"
-}
-
-rv_emit_test_desc := fn(in out sb : rt::StrBuf, src : ptr(u8), start : usize, len : usize, idx : usize) {
-  push_str(sb, ".Lrvtestdesc") ; push_int(sb, i64(idx)) ; push_str(sb, ":\n  .byte ")
-  if len == 0 { push_str(sb, "0\n") } else {
-    mut i : usize = 0
-    while i < len {
-      if i != 0 { push_str(sb, ", ") }
-      push_int(sb, i64(bytes(str_at((src + start), len))[i]))
-      i += 1
-    }
-    push_byte(sb, 10)
-  }
-}
-
-rv_emit_test_report := fn(in out sb : rt::StrBuf, idx : usize, dlen : usize, kind : usize) {
-  push_str(sb, "  li a0, 1\n  la a1, .Lrvtestprefix\n  li a2, 5\n  li a7, 64\n  ecall\n  li a0, 1\n  la a1, .Lrvtestdesc") ; push_int(sb, i64(idx))
-  push_str(sb, "\n  li a2, ") ; push_int(sb, i64(dlen)) ; push_str(sb, "\n  li a7, 64\n  ecall\n  li a0, 1\n  la a1, .Lrvtest")
-  if kind == 0 { push_str(sb, "ok") }
-  if kind == 1 { push_str(sb, "soft") }
-  if kind == 2 { push_str(sb, "trap") }
-  push_str(sb, "\n  li a2, ")
-  if kind == 0 { push_int(sb, i64(5)) }
-  if kind != 0 { push_int(sb, i64(14)) }
-  push_str(sb, "\n  li a7, 64\n  ecall\n")
-}
-
-## A sequential RV64 Linux runner. `clone(SIGCHLD)` supplies the same one-child isolation contract as
-## the native runner; wait4 status is decoded before the next test is launched.
-rv_emit_test_runner := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
-  push_str(sb, ".section .rodata\n.Lrvtestprefix: .byte 116, 101, 115, 116, 32\n.Lrvtestok: .byte 58, 32, 111, 107, 10\n.Lrvtestsoft: .byte 58, 32, 70, 65, 73, 76, 32, 40, 115, 111, 102, 116, 41, 10\n.Lrvtesttrap: .byte 58, 32, 70, 65, 73, 76, 32, 40, 116, 114, 97, 112, 41, 10\n")
-  cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.kind == 5 and rv_test_selected(src, d.name_start, d.name_len) { rv_emit_test_desc(sb, src, d.name_start, d.name_len, i) }
-    i += 1
-  }
-  push_str(sb, ".text\n.global _start\n_start:\n  li s2, 0\n")
-  i = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.kind == 5 and rv_test_selected(src, d.name_start, d.name_len) {
-      push_str(sb, "  li a0, 17\n  li a1, 0\n  li a2, 0\n  li a3, 0\n  li a4, 0\n  li a7, 220\n  ecall\n  beqz a0, .Lrvchild") ; push_int(sb, i64(i)) ; push_str(sb, "\n  bltz a0, .Lrvforkfail") ; push_int(sb, i64(i)) ; push_str(sb, "\n  mv s3, a0\n  addi sp, sp, -16\n  mv a0, s3\n  mv a1, sp\n  li a2, 0\n  li a3, 0\n  li a7, 260\n  ecall\n  bltz a0, .Lrvwaitfail") ; push_int(sb, i64(i)) ; push_str(sb, "\n  ld t0, 0(sp)\n  addi sp, sp, 16\n  andi t1, t0, 127\n  bnez t1, .Lrvtrap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      if rv_test_is_result(src, d) {
-        push_str(sb, "  srli t1, t0, 8\n  andi t1, t1, 255\n  bnez t1, .Lrvsoft") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      }
-      rv_emit_test_report(sb, i, d.name_len, 0)
-      push_str(sb, "  j .Lrvnext") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".Lrvsoft") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-      rv_emit_test_report(sb, i, d.name_len, 1)
-      push_str(sb, "  addi s2, s2, 1\n")
-      if not RV_TEST_KEEP { push_str(sb, "  j .Lrvdone\n") } else { push_str(sb, "  j .Lrvnext") ; push_int(sb, i64(i)) ; push_str(sb, "\n") }
-      push_str(sb, ".Lrvtrap") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-      rv_emit_test_report(sb, i, d.name_len, 2)
-      push_str(sb, "  addi s2, s2, 1\n")
-      if not RV_TEST_KEEP { push_str(sb, "  j .Lrvdone\n") } else { push_str(sb, "  j .Lrvnext") ; push_int(sb, i64(i)) ; push_str(sb, "\n") }
-      push_str(sb, ".Lrvforkfail") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  j .Lrvtrap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".Lrvwaitfail") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  addi sp, sp, 16\n  j .Lrvtrap") ; push_int(sb, i64(i)) ; push_str(sb, "\n")
-      push_str(sb, ".Lrvchild") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  call __test") ; push_int(sb, i64(i))
-      if rv_test_is_result(src, d) {
-        push_str(sb, "\n  beqz a0, .Lrvchildok") ; push_int(sb, i64(i)) ; push_str(sb, "\n  li a0, 1\n  j .Lrvchildexit") ; push_int(sb, i64(i)) ; push_str(sb, "\n.Lrvchildok") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  li a0, 0\n")
-      } else { push_str(sb, "\n  li a0, 0\n") }
-      push_str(sb, ".Lrvchildexit") ; push_int(sb, i64(i)) ; push_str(sb, ":\n  li a7, 93\n  ecall\n")
-      push_str(sb, ".Lrvnext") ; push_int(sb, i64(i)) ; push_str(sb, ":\n")
-    }
-    i += 1
-  }
-  push_str(sb, ".Lrvdone:\n  mv a0, s2\n  li a7, 93\n  ecall\n")
-}
-
 ## Emit a complete runnable RV64 GAS program: `_start` (call main, exit(a0)) + every fn + `.data`.
 pub emit_rv_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), src_n : usize, a0 : rt::Arena) {
   ## `a` advances past the fixed-array parameter plan's tables (`rv_isel_plan`), when it reserves any.
@@ -8579,7 +8486,9 @@ pub emit_rv_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : pt
   ## The linker RELAXES a nearby `la sym` into gp-relative `addi rd, gp, off`; without gp set that
   ## dereferences garbage and segfaults (module_const's HEIGHT read). The `.option norelax` around the
   ## gp-load is mandatory — otherwise the linker relaxes the gp setup itself into nonsense.
-  if RV_TEST_MODE { rv_emit_test_runner(decls, sb, src, a) }
+  ## unchecked-ok: the description filter's address, as the driver published it (TOOL-5).
+  test_filter := str_at(unchecked bitcast(ptr(u8), RV_TEST_FILTER_P), RV_TEST_FILTER_N)
+  if RV_TEST_MODE { testrun::emit_test_runner(sb, testrun::TestArch.Riscv64, decls, src, test_filter, 1) }
   cnt := rt::vec_len(deref(decls))
   if not RV_TEST_MODE {
     push_str(sb, ".text\n.global _start\n_start:\n.option push\n.option norelax\n  la gp, __global_pointer$\n.option pop\n  call main\n")
@@ -8604,7 +8513,7 @@ pub emit_rv_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : pt
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_get(decls, i))
-    if d.kind == 1 or (RV_TEST_MODE and d.kind == 5 and rv_test_selected(src, d.name_start, d.name_len)) {
+    if d.kind == 1 or (RV_TEST_MODE and d.kind == 5 and testrun::test_selected(src, d.name_start, d.name_len, test_filter)) {
       if d.kind == 5 { RV_TEST_DECL_INDEX = i }
       ## IR slice 1c: a function the shared IR builds and verifies is emitted by the selector
       ## (`src/riscv64/isel.al`); every other one keeps its legacy emission (owner decision D7).

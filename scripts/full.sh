@@ -1620,12 +1620,13 @@ fi
 # and `x86-legacy` after it; ir_diff.sh asks the compiler which, and refuses a side that is not what
 # its name says — and the two exits and stdouts are compared. Each
 # disagreement is a triage item (an IR bug, or a legacy x86 bug the IR answers per the specification —
-# #872's narrowing, the signedness family), so a single row does not set `fail`; the COUNT of them is
+# #872's narrowing, the signedness family), so a single row does not set `fail`. The COUNT of
+# rows that the program's own `## expect:` does not settle against the legacy emitter (`held=`) is
 # ratcheted below by scripts/ir_diff.baseline, and growth does. A broken self-test, an unreadable run, or a proof line that walked no
 # program with a selected function does: "found nothing" must be told apart from "compared nothing".
 fi
 if full_part_runs ir-diff; then
-echo "### IR DIFF (x86 IR selector vs legacy emitter: the disagree count is RATCHETED by scripts/ir_diff.baseline) ###"
+echo "### IR DIFF (x86 IR selector vs legacy emitter: the held count is RATCHETED by scripts/ir_diff.baseline) ###"
 IRD_LOG="$LOGDIR/full_ir_diff.log"
 bash scripts/ir_diff.sh --self-test > "$IRD_LOG" 2>&1
 ird_st_rc=$?
@@ -1663,15 +1664,18 @@ fi
 # "reporting only" is how five disagreements between the two x86 paths stayed invisible for a cycle:
 # the numbers were printed, the gate was green, and nothing named them. The findings stay non-gating
 # as a differential (a wrong value is xbackend_diff's to gate), but the COUNT of programs where the
-# two paths disagree is now held, so it cannot grow and every row still in it stays named here.
+# two paths disagree is held, so it cannot grow and every row still in it stays named here. A row where
+# the IR gives the answer the program states and `emit_fn` does not is outside the count: it says the
+# emitter #1992 deletes is wrong, and holding it made each new fixture of such a defect raise the number
+# (50 by 2026-12-25), which left room for an IR defect to take the place of a row that went away.
 IRD_BASE="$ROOT/scripts/ir_diff.baseline"
-ird_now="$(sed -nE 's/^ir diff: .*disagree=([0-9]+) .*/\1/p' "$IRD_LOG" | tail -1)"
+ird_now="$(sed -nE 's/^ir diff: .* held=([0-9]+)$/\1/p' "$IRD_LOG" | tail -1)"
 if [ -z "$ird_now" ]; then
-  echo "  ir_diff printed no disagree= count to hold: the differential did not complete."
+  echo "  ir_diff printed no held= count: the differential did not complete."
   fail=1
 elif [ ! -f "$IRD_BASE" ]; then
-  echo "  no scripts/ir_diff.baseline: the disagree count is unheld. Record it with"
-  echo "    bash scripts/ir_diff.sh --quiet --jobs ${ALATYR_IR_JOBS:-8} | sed -nE 's/^ir diff: .*disagree=([0-9]+) .*/\1/p' | tail -1 > scripts/ir_diff.baseline"
+  echo "  no scripts/ir_diff.baseline: the held count is unheld. Record it with"
+  echo "    bash scripts/ir_diff.sh --quiet --jobs ${ALATYR_IR_JOBS:-8} | sed -nE 's/^ir diff: .* held=([0-9]+)$/\1/p' | tail -1 > scripts/ir_diff.baseline"
   echo "  after naming each program the count covers, or set it by hand to what is explained."
   fail=1
 else
@@ -1682,14 +1686,14 @@ else
     echo "  scripts/ir_diff.baseline holds no number."
     fail=1
   elif [ "$ird_now" -gt "$ird_base" ]; then
-    echo "  IR DIFF REGRESSION: disagree=$ird_now, baseline $ird_base. The two x86 paths diverge on"
+    echo "  IR DIFF REGRESSION: held=$ird_now, baseline $ird_base. The two x86 paths diverge on"
     echo "  more programs than the recorded, explained set; each new row is a defect in the shared IR"
     echo "  path or in the emitter, and neither is fixed by raising the baseline."
-    grep -E "^  DISAGREE " "$IRD_LOG" | head -10 | sed 's/^/    /'
+    grep -E "^  DISAGREE " "$IRD_LOG" | grep -v ' LEGACY-WRONG ' | head -10 | sed 's/^/    /'
     fail=1
   else
-    echo "  disagree=$ird_now held at or below baseline $ird_base; the rows it covers:"
-    grep -E "^  DISAGREE " "$IRD_LOG" | sed 's/^/    /'
+    echo "  held=$ird_now at or below baseline $ird_base; the rows it covers:"
+    grep -E "^  DISAGREE " "$IRD_LOG" | grep -v ' LEGACY-WRONG ' | sed 's/^/    /'
   fi
 fi
 
