@@ -1066,8 +1066,18 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
       ai := type_decl_in_module(decls, src, nm.s, nm.n, k, ah.s, ah.n)
       if ai >= 0 { return ai }
     }
+    ## #1851: a type argument the compiler spelled (`lower::push_targ_spelled`) carries the module that
+    ## declares it. When that module's own declaration is of another kind (a brand `k::Id` beside a struct
+    ## `m::Id`), the name is not the other module's type.
+    if not spelled_in_file(src, s) {
+      td := targ_decl_by_name(decls, src, s, n)
+      if td >= 0 and usize(deref(decl_get(decls, usize(td))).kind) != k { return 0 - 1 }
+    }
   }
   if besti >= 0 { return besti }
+  ## #1851: a brand the spelling module can name IS what the bare name means there (Modules §3), so the one
+  ## struct or enum of that name in a module it cannot name must not answer for it below.
+  if qh.n == 0 and brand_named_here(decls, src, s, n, nmod) { return 0 - 1 }
   ## No lowering module published (sema's `check`, an early pass): the historical answer, so the
   ## checker's own located diagnostic speaks rather than this layout reject. Ranking above still
   ## used the spelling module (#1734).
@@ -6333,6 +6343,12 @@ pub agg_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a
   1
 }
 
+## Is `name` a builtin scalar type a conversion `name(x)` can name (`lower::conv_kind`)? `bool` and `char` have
+## no conversion: `char(x)` calls a function of that name.
+pub scalar_type_name := fn(name : str) -> bool {
+  name == "u8" or name == "u16" or name == "u32" or name == "u64" or name == "usize" or name == "i8" or name == "i16"
+    or name == "i32" or name == "i64" or name == "isize" or name == "f32" or name == "f64"
+}
 ## The `idx`-th (0-based) TOP-LEVEL type-argument span of a generic-type reference whose HEAD name
 ## span is `[hs, hs+hn)` — read by RE-PARSING the source text immediately after the head. A generic
 ## instance `Result(Ty, CheckErr)` keeps the head span `Result` (6 bytes); the `(Ty, CheckErr)` list
@@ -6340,7 +6356,11 @@ pub agg_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a
 ## `src[hs+hn]`: if `(`, it scans comma-separated args at paren depth 0 (a nested `G(A,B)` arg stays
 ## one top-level arg), trims surrounding spaces, and returns the `idx`-th. `{0,0}` if absent. This
 ## lets the lower recover an instantiation's type-args without new AST fields (Decl/SlotEntry growth).
+##
+## Such a scalar takes no type arguments, so the `( … )` after one is the operand of a conversion:
+## the type of `u64(x)` is spelled by the callee name of that very call (#2418).
 pub typearg_at := fn(src : ptr(u8), hs : usize, hn : usize, idx : usize) -> LSpan {
+  if hn != 0 and scalar_type_name(str_at((src + hs), hn)) { return LSpan(s = 0, n = 0) }
   ## `hs` may be a REBASED handle for a comptime-synthesized generic head, so every `src + off` here is
   ## POINTER arithmetic — route through `rt::addr` (I11 / CG-8), not a checked integer `+`.
   mut p := (hs + hn)
@@ -6450,7 +6470,7 @@ pub targ_is_mut := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 }
 
 ## Whether offset `s` lies in a module's text in the published file table (`spelling_module_at`).
-spelled_in_file := fn(src : ptr(u8), s : usize) -> bool {
+pub spelled_in_file := fn(src : ptr(u8), s : usize) -> bool {
   sm := spelling_module_at(src, s)
   match sm {
     Some(m) => { return true }
@@ -7147,14 +7167,19 @@ pub targ_unalias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
 }
 
 ## The ONE struct or enum declaration whose name is the tail of the synthesized head `[s, s+n)`, else -1.
-## Two same-named declarations in different modules leave a synthesized head ambiguous: it keeps its text
-## identity, as before #1808 (the module that spelled it is not recoverable from the text).
+## Two same-named declarations in different modules are told apart by the module path the head carries
+## (`lower::push_targ_spelled` writes it, #1851), and so is a brand or an alias of that name, which
+## `targ_decl` identifies by its declaration too; a bare head is ambiguous and keeps its text identity, as
+## before #1808 (the module that spelled it is not recoverable from the text).
 targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
   nm := name_tail(src, s, n)
   cnt := rt::vec_len(deref(decls))
   th := _fnv_name(src, nm.s, nm.n)
+  qh := type_path_head(src, s, n)
   mut hits := 0
   mut res := 0 - 1
+  mut qhits := 0
+  mut qres := 0 - 1
   mut j := lni_lo(decls, cnt, th)
   je := lni_hi(decls, cnt, th)
   while j < je {
@@ -7166,10 +7191,44 @@ targ_decl_by_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
         hits = hits + 1
         res = i64(i)
       }
+      if qh.n != 0 and targ_may_name_type(d) and streq(src, d.name_start, d.name_len, nm.s, nm.n) and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) {
+        qhits = qhits + 1
+        qres = i64(i)
+      }
     }
   }
+  if qhits == 1 { return qres }
   if hits == 1 { return res }
   0 - 1
+}
+## Whether the name `[s, s+n)`, spelled in module `nmod`, is a brand by the §3 chain (`targ_kind0_decl`).
+brand_named_here := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, nmod : Option(ModSpan)) -> bool {
+  match nmod { Some(m) => {}; None => { return false } }
+  ki := targ_kind0_decl(decls, src, s, n)
+  ki >= 0 and deref(decl_get(decls, usize(ki))).arity == 1
+}
+## Can the declaration `d` name a type? A struct, an enum, or a value declaration: a brand and an alias are
+## recorded as one, and not every alias records its right-hand side (`targ_kind0_decl`), so a constant is
+## counted with them. That costs a module path in a spelling, never a wrong type.
+targ_may_name_type := fn(d : Decl) -> bool { d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM or d.kind == DECL_KIND_VALUE }
+
+## Whether more than one declaration that can name a type is called `[s, s+n)`: then a synthesized spelling
+## must carry the module, or `targ_decl_by_name` cannot tell which one it names (#1851).
+pub targ_name_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, s, n)
+  mut hits := 0
+  mut j := lni_lo(decls, cnt, th)
+  je := lni_hi(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
+    j = j + 1
+    if lni_skip(decls, cnt, i, th) == false {
+      d := deref(decl_get(decls, i))
+      if targ_may_name_type(d) and streq(src, d.name_start, d.name_len, s, n) { hits = hits + 1 }
+    }
+  }
+  hits > 1
 }
 
 ## Whether two type texts are equal once blanks are dropped, except one blank between two identifier
@@ -7311,6 +7370,10 @@ pub targ_same := fn(decls : ptr(rt::Vec), src : ptr(u8), a_s : usize, a_n : usiz
   db := targ_decl(decls, src, htb.s, htb.n)
   if da >= 0 or db >= 0 {
     if da != db { return false }
+    ## A struct or enum with no parameters has no arguments to compare: a `( … )` after its name is the field
+    ## list of a literal, `p := P(a = 5)`, whose head is the span of `p`'s inferred type (#2418).
+    dd := deref(decl_get(decls, usize(da)))
+    if (dd.kind == DECL_KIND_STRUCT or dd.kind == DECL_KIND_ENUM) and not dd.is_generic { return true }
   } else if not targ_text_eq(src, hta.s, hta.n, htb.s, htb.n) {
     return false
   }

@@ -5367,7 +5367,7 @@ DIAG_FNVAL_FIELD_ACCESS_MARKER : usize = 6904500000000000000
 ## clears the values already allocated to #1461, #1465 and #1469 and stays below `DIAG_CT_MARKER`.
 DIAG_NUMERIC_COND_MARKER : usize = 6905000000000000000
 ## #1530 / Memory §5.8 (SYN-10) — the sema-side DEFERRED VALUE class (`sema::DEFER_VALUE_DIAG_MARKER`),
-## worded once by `sema::defer_value_msg`. It sits between the numeric-condition class and the
+## worded once by `sema::defer_value_msg` (with the second refusal of the class, #2051). It sits between the numeric-condition class and the
 ## call-arity classes, so only the numeric-condition window's upper bound moves.
 DIAG_DEFER_VALUE_MARKER : usize = 6905500000000000000
 ## Functions §3.4, Control Flow §3 — the sema-side BARE EXIT class (`sema::BARE_EXIT_DIAG_MARKER`), worded
@@ -5797,7 +5797,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if fnval_field_access { wkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
-    else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
     else if bare_exit { wbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { wksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
@@ -8051,6 +8051,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## reorder table — fmt must preserve field order as written, so structs_tbl stays null.
   mut ev := rt::vec_cap(tar, dcap * 2)
   pass1_decl_mark := tar.off
+  parser::set_keep_patterns(true)   ## #2051: fmt reprints `Some(1)` as written, not its rewrite
   mut pc1 := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = 0, mod_s = 0, mod_l = 0, enums = unchecked bitcast(ptr(rt::Vec), 0))
   ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
   ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
@@ -8100,6 +8101,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; d_parse_reject(pc, pek, 0, nread, fmns, fmnl, tar) } }
   mut out := strbuf::strbuf(tar, ocap)
   fmt::emit_fmt_program(ptr(decls), srcb, out, na, nread)
+  parser::set_keep_patterns(false)
   out
 }
 
@@ -8763,7 +8765,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if fnval_field_access { dwkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
-    else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg()) }
+    else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
     else if bare_exit { dwbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { dwksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {

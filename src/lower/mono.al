@@ -166,18 +166,20 @@ pub block_decl_type := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize
 ## If `e` is a `{}`-template variadic `print` call, collect a `print_one(<argtype>)` per hole (the arg's
 ## type resolved from its declaration in the block `head`). Asked of an `ExprStmt` and of a no-result
 ## fn's trailing expression (#2065): the two places a `print` statement stands.
-pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+pub collect_variadic_print_call := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
   if is_variadic_print_call(e, decls, src, 0, 0, a) {
     ecp := call_parts(e)
-    collect_variadic_print(ecp.ah, head, insts, decls, src, a)
+    collect_variadic_print(ecp.ah, head, insts, decls, src, a, penv)
   }
 }
 ## Collect the `print_one(<argtype>)` instances a `{}`-template variadic `print` call expands to.
 ## Resolve the same hole shapes as `emit_variadic_print`: plain Vars use their declaring Assign,
 ## indexed fixed-array reads use the declared element type, and calls use their declared return type.
+## A name also registers the type of the binding it sees (`variadic_hole_place_span`), which the emitter
+## prefers over the block's.
 ## Keeping this and the emit-side fallback on one helper prevents an emitted `print_one__T` label from
 ## outrunning the mono pre-pass (the original failure for `xs[i]` and `f(xs[i])`).
-collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
   poi := decl_by_lit_name(decls, src, "print_one")
   if poi < 0 { return }
   fmt := arg_expr_at(args_head, 0, a)
@@ -205,6 +207,8 @@ collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Opti
           }
         }
         if ty.n != 0 { add_inst(insts, src, usize(poi), ty.s, ty.n, 0, 0, 0, 0) }
+        seen := variadic_hole_place_span(argx, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, decls, src, a, 0)
+        if seen.n != 0 { add_inst(insts, src, usize(poi), seen.s, seen.n, 0, 0, 0, 0) }
         ai += 1
         i += 2
         step = true
@@ -523,7 +527,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if rcv_full_pp.n != 0 {
           rcb := base_type_name(src, rcv_full_pp.s, rcv_full_pp.n)
           gi = recv_redirect_generic(decls, src, gi, nargs, rcb.s, rcb.n, a)
-        }
+        } else { gi = recv_read_redirect(decls, src, gi, cs, cl, nargs, args_head, penv, a) }
       }
       ## GENERIC OVERLOAD SET (#472) — MIRROR the emit side exactly, so the instance this pre-pass
       ## records is the one the emitted call names. The receiver redirect above reads arg 0, which
@@ -715,7 +719,7 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
           Stmt::Break(_bv, _bd, nx) => { s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => {
-            collect_variadic_print_call(e, head, insts, decls, src, a)
+            collect_variadic_print_call(e, head, insts, decls, src, a, penv)
             collect_insts_expr(e, insts, decls, src, a, penv)
             s = nx
           }
