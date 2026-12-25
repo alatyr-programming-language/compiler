@@ -134,6 +134,19 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.26 — 2026-12-25
+
+- **A `::` path starts from the innermost scope that binds its first name (#1916).** Inside a module, its
+  child and sibling modules are named directly in a call, a type and an integer constant: `child::run()`,
+  `vec::P`, `vec::N`. A nearer module wins over a top-level one of the same name in a call; aarch64, riscv64
+  and wasm silently took the top-level one (#1752), and now trap where two functions of one name would share a
+  label (#41). The call's arguments are checked against the function it calls. Being in scope does not widen
+  visibility: a private function behind such a head is refused with a message that says so. Generic calls,
+  `str` and `bool` constants and constant initializers beside a top-level module of the same name still read
+  the top-level one.
+- On x86_64 `deref(f(x)).a = v` now evaluates `f(x)` before `v` (Memory §1.6, OP-13); the value ran first
+  before. A function named only in such a place is now emitted; the link failed on it before (#2391). PATCH.
+
 ## 0.8.25 — 2026-12-25
 
 - **A `Machine` variant takes its arguments by name** (#1142, Manifest appendix §3.1): `Machine.Linux(arch =
