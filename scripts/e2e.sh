@@ -18905,10 +18905,16 @@ run_x86 ir_option_ptr_try 42
 # #1497 / Declarations §5+§6.1 — after the block that declared a local `C` closes, `C.k` is the module
 # constant's field again. `lower::slot_declared_before` asked only whether the slot was declared EARLIER,
 # not whether its block was still open, so the read took the dead local's slot. Fails on the parent
-# (#1502's tip) with 5 (case 1, class 1: the dead local's 50 where 7 is due). x86_64 only: aarch64,
-# riscv64 and wasm trap on the block-local declaration (#1502's fail-loud stub; wasm's own #1496 trap
-# follows it), known deviations.
-run_x86 issue1497_block_scoped_shadow_const 99
+# (#1502's tip) with 5 (case 1, class 1: the dead local's 50 where 7 is due). aarch64 and riscv64
+# answer since #2457, which folds the constant's field; wasm traps on case 13 (#1505), a known deviation.
+run issue1497_block_scoped_shadow_const 99
+run_a64 issue1497_block_scoped_shadow_const 99
+run_rv64 issue1497_block_scoped_shadow_const 99
+## #1505: an enum literal argument with a struct payload. wasm traps on the payload's field read (known
+## deviation); it answered the initial value of `r` before.
+run issue1505_enum_literal_struct_payload 42
+run_a64 issue1505_enum_literal_struct_payload 42
+run_rv64 issue1505_enum_literal_struct_payload 42
 run alloc_with_elision 42
 ## MEM-5 nested lexical allocator scope: omitted `with_capacity` follows inner ambient, then restores
 ## outer ambient; an explicit `ptr(outer)` remains explicit even inside the nested scope.
@@ -20292,6 +20298,9 @@ run issue966_enum_payload_literal_ctx 2
 ## literal's element type, a type parameter's argument, a union member's type, and the native signed
 ## default in a `print` hole. Each was an unsigned subtraction that borrowed and trapped.
 run accept_literal_ctx_module_const 42
+run_a64 accept_literal_ctx_module_const 42
+run_rv64 accept_literal_ctx_module_const 42
+run_wat accept_literal_ctx_module_const 42
 run accept_literal_ctx_conversion 42
 run_a64 accept_literal_ctx_conversion 42
 run_rv64 accept_literal_ctx_conversion 42

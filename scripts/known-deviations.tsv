@@ -255,8 +255,8 @@ aarch64	test/ir_method_two_modules.al	run/133	#1193
 aarch64	test/ir_nested_type_argument.al	run/133	#1193
 aarch64	test/ir_padded_param.al	run/133	#1188
 aarch64	test/ir_panic_str.al	run/133	#1184
-aarch64	test/ir_spelling_across_modules.al	run/133	#1193
 aarch64	test/ir_prelude_name_shadow.al	run/133	#1184
+aarch64	test/ir_spelling_across_modules.al	run/133	#1193
 aarch64	test/ir_stack_params.al	run/133	#1727
 aarch64	test/ir_store_recorded_pointee.al	run/133	#1193
 aarch64	test/ir_str_at_view_eq.al	run/133	#1188
@@ -322,7 +322,6 @@ aarch64	test/issue1406_declared_sub_slice_ret.al	run/133	#1191
 aarch64	test/issue1421_for_direct_slice_call_narrow.al	run/133	#1200
 aarch64	test/issue1464_fnval_typed_controls.al	run/133	#1196
 aarch64	test/issue1464_owner_kind_controls.al	run/133	#1489
-aarch64	test/issue1497_block_scoped_shadow_const.al	run/133	#1502
 aarch64	test/issue1514_word_array_range_slice.al	run/133	#1288
 aarch64	test/issue1565_comment_names_callee.al	run/133	#1191
 aarch64	test/issue1622_narrow_view_legacy_reslice.al	run/133	#1288
@@ -406,8 +405,6 @@ aarch64	test/issue642_min_alone.al	run/133	#1200
 aarch64	test/issue660_exhaustive_generic.al	run/133	#577
 aarch64	test/issue693_union_member_control.al	run/133	#1187
 aarch64	test/issue703_scalar_owner_controls.al	run/133	#1188
-aarch64	test/issue703_vty_owner_controls.al	run/133	#1184
-aarch64	test/issue716_const_str_field_alias.al	run/133	#1187
 aarch64	test/issue716_const_str_field_local.al	run/133	#1187
 aarch64	test/issue752_try_multiword_payload.al	run/133	#1202
 aarch64	test/issue771_result_call_match_neighbour.al	run/133	#1190
@@ -1014,7 +1011,6 @@ riscv64	test/issue1406_declared_sub_slice_ret.al	run/133	#1191
 riscv64	test/issue1421_for_direct_slice_call_narrow.al	run/133	#1200
 riscv64	test/issue1464_fnval_typed_controls.al	run/133	#1196
 riscv64	test/issue1464_owner_kind_controls.al	run/133	#1489
-riscv64	test/issue1497_block_scoped_shadow_const.al	run/133	#1502
 riscv64	test/issue1507_da_nested_elem_after_whole.al	run/133	#1194
 riscv64	test/issue1514_word_array_range_slice.al	run/133	#1288
 riscv64	test/issue1565_comment_names_callee.al	run/133	#1191
@@ -1099,8 +1095,6 @@ riscv64	test/issue642_min_alone.al	run/133	#1200
 riscv64	test/issue660_exhaustive_generic.al	run/133	#577
 riscv64	test/issue693_union_member_control.al	run/133	#1187
 riscv64	test/issue703_scalar_owner_controls.al	run/133	#1188
-riscv64	test/issue703_vty_owner_controls.al	run/133	#1184
-riscv64	test/issue716_const_str_field_alias.al	run/133	#1187
 riscv64	test/issue716_const_str_field_local.al	run/133	#1187
 riscv64	test/issue752_try_multiword_payload.al	run/133	#1202
 riscv64	test/issue771_result_call_match_neighbour.al	run/133	#1190
@@ -1708,7 +1702,8 @@ wasm	test/issue1406_declared_sub_slice_ret.al	run/134	#1191
 wasm	test/issue1421_for_direct_slice_call_narrow.al	run/134	#1200
 wasm	test/issue1464_fnval_typed_controls.al	run/134	#1196
 wasm	test/issue1464_owner_kind_controls.al	run/134	#1489
-wasm	test/issue1497_block_scoped_shadow_const.al	run/134	#1502
+wasm	test/issue1497_block_scoped_shadow_const.al	run/134	#1505
+wasm	test/issue1505_enum_literal_struct_payload.al	run/134	#1505
 wasm	test/issue1507_da_nested_elem_after_whole.al	run/134	#1194
 wasm	test/issue1514_word_array_range_slice.al	run/134	#1288
 wasm	test/issue1565_array_shadow_beside_ptr_global.al	run/134	#1188
@@ -1795,8 +1790,6 @@ wasm	test/issue642_max_alone.al	run/134	#1200
 wasm	test/issue642_min_alone.al	run/134	#1200
 wasm	test/issue693_union_member_control.al	run/134	#1187
 wasm	test/issue703_scalar_owner_controls.al	run/134	#1188
-wasm	test/issue703_vty_owner_controls.al	run/134	#1184
-wasm	test/issue716_const_str_field_alias.al	run/134	#1187
 wasm	test/issue716_const_str_field_local.al	run/134	#1187
 wasm	test/issue752_try_multiword_payload.al	run/134	#1202
 wasm	test/issue771_result_call_match_neighbour.al	run/134	#1190
