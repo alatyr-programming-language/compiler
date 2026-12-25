@@ -52,7 +52,7 @@ read_proc_lim := fn(in out a : rt::Arena, path_cstr : usize, cap : usize, in out
       np := rt::sys_read(0, ufd, probe, 8)
       if np > 0 { truncated = 1 }
     } else {
-      nr := rt::sys_read(0, ufd, sb.data + sb.len, chunk)
+      nr := rt::sys_read(0, ufd, rt::sb_addr(sb) + sb.len, chunk)
       if nr <= 0 { done = true } else { sb.len = sb.len + unchecked bitcast(usize, nr) }
     }
   }
@@ -908,7 +908,7 @@ emission_manifest := fn(in out a : rt::Arena, out : str, paths : str, gbase : us
     tool_error("alatyr: emission manifest has an unmapped module span")
     return 10
   }
-  w := rt::write_file(cstr(a, mp), b.data, b.len)
+  w := rt::write_file(cstr(a, mp), rt::sb_addr(b), b.len)
   if w != 0 {
     tool_error("alatyr: cannot write the emission manifest")
     return 10
@@ -1286,7 +1286,7 @@ fmt_package_files := fn(in out a : rt::Arena, paths : str) -> usize {
     if e > p {
       path := str_at(unchecked bitcast(usize, paths.ptr) + p, e - p)
       mut fsb := driver::compile_file_fmt(path, a)
-      wr := rt::write_file(cstr(a, path), fsb.data, fsb.len)
+      wr := rt::write_file(cstr(a, path), rt::sb_addr(fsb), fsb.len)
       if wr != 0 { return 41 }
     }
     p = e + 1
@@ -4706,14 +4706,14 @@ new_package := fn(in out a : rt::Arena, name : str) -> usize {
   h1 := rt::push_str(mb, "app := Package(version = \"0.1.0\", targets = [\n  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf,\n         entry = \"_start\", output = \"")
   h2 := rt::push_str(mb, name)
   h3 := rt::push_str(mb, "\"),\n])\n")
-  wp := rt::write_file(pkg_c, mb.data, mb.len)
+  wp := rt::write_file(pkg_c, rt::sb_addr(mb), mb.len)
   if wp != 0 { return 31 }
   ## <name>/src/main.al — the entry module. NO `_start` here: the self-host build emits its own.
   mainrel := cat2(a, name, "/src/main.al")
   main_c := cstr(a, mainrel)
   mut cb := rt::strbuf(a, 256)
   j1 := rt::push_str(cb, "main := fn() -> u64 {\n  n := std::io::print(\"Alatyr package ready\\n\")\n  return 0\n}\n")
-  wm := rt::write_file(main_c, cb.data, cb.len)
+  wm := rt::write_file(main_c, rt::sb_addr(cb), cb.len)
   if wm != 0 { return 32 }
   return 0
 }
@@ -5147,7 +5147,7 @@ amb_any_in := fn(toks : rt::Vec, lo : usize, hi : usize, src : str, in out names
 pub lib_dir := fn(in out a : rt::Arena) -> str {
   exe_c := cstr(a, "/proc/self/exe")
   mut buf := rt::strbuf(a, 8192)
-  r := rt::sys_readlink(89, exe_c, buf.data, 8000)
+  r := rt::sys_readlink(89, exe_c, rt::sb_addr(buf), 8000)
   if r <= 0 { return str_at(buf.data, 0) }
   rl := unchecked bitcast(usize, r)
   exe := str_at(buf.data, rl)
@@ -5169,7 +5169,7 @@ pub lib_dir := fn(in out a : rt::Arena) -> str {
 self_executable := fn(in out a : rt::Arena) -> str {
   exe_c := cstr(a, "/proc/self/exe")
   mut buf := rt::strbuf(a, 8192)
-  r := rt::sys_readlink(89, exe_c, buf.data, 8000)
+  r := rt::sys_readlink(89, exe_c, rt::sb_addr(buf), 8000)
   if r <= 0 { return str_at(buf.data, 0) }
   return str_at(buf.data, unchecked bitcast(usize, r))
 }
@@ -5245,7 +5245,7 @@ pub ambient_paths := fn(in out a : rt::Arena, user_paths : str, libdir : str, is
   if libdir.len == 0 { return str_at(result.data, 0) }
   mut seen := rt::strbuf(a, 262144)
   ## scan queue: parallel (ptr, len) words of each source already read into the arena.
-  mut sq := rt::Vec(data = rt::bump(a, 4096 * 8), len = 0, cap = 4096)
+  mut sq := rt::vec_cap(a, 4096)
   ## seed with the user sources
   ub := user_paths.ptr
   mut names := AmbUse(used = 0, weak = 0, bound = 0, methods = 0, fields = 0)
@@ -5705,7 +5705,7 @@ osplit_on := fn(in out a : rt::Arena) -> bool {
 cwd_dir := fn(in out a : rt::Arena) -> str {
   cc := cstr(a, "/proc/self/cwd")
   mut buf := rt::strbuf(a, 8192)
-  r := rt::sys_readlink(89, cc, buf.data, 8000)
+  r := rt::sys_readlink(89, cc, rt::sb_addr(buf), 8000)
   if r <= 0 { return "." }
   return str_at(buf.data, unchecked bitcast(usize, r))
 }
@@ -6194,7 +6194,7 @@ write_build_plan := fn(in out a : rt::Arena, pkg_al : str, root_file : str, is_p
       i = e + 1
     }
   }
-  w := rt::write_file(cstr(a, plan_path), plan.data, plan.len)
+  w := rt::write_file(cstr(a, plan_path), rt::sb_addr(plan), plan.len)
   if w != 0 { tool_error("alatyr: cannot write plan.tsv"); return 10 }
   0
 }
@@ -6983,7 +6983,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     }
     mut rc : usize = 0
     if cross_test {
-      rc = build_and_run_cross(a, test_out, keep_test_artifact, tsb.data, tsb.len, target_backend)
+      rc = build_and_run_cross(a, test_out, keep_test_artifact, rt::sb_addr(tsb), tsb.len, target_backend)
     } else {
       rc = build_and_run(a, test_out, keep_test_artifact, tsb.data, tsb.len, paths, "_start", 0, "", 0, 0)
     }
