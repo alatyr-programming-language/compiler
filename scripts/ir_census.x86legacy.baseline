@@ -309,8 +309,14 @@
 # a `str` or a generic enum field; the compiler's sources are typed where two types disagreed. Measured on
 # omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96):
 # src 253 -> 98, lib 935 -> 935, corpus 1944 -> 1916, pilots 115 -> 110, refused 321 -> 320.
+#
+# #1992 slice 8, for the stack that builds `f32` and `f64`: locals, literals, arithmetic, conversions, parameters,
+# results, module values and places in memory. Measured on omen with this change's own compiler
+# (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), on main `7a32b837`: lib 935 -> 910,
+# corpus 1916 -> 1790, pilots 110 -> 108, refused 320 -> 319; src does not move. Four of the corpus programs the
+# twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
 src=98
-lib=935
-corpus=1916
-pilots=110
-refused=320
+lib=910
+corpus=1790
+pilots=108
+refused=319
