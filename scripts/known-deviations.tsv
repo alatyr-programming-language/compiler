@@ -234,7 +234,6 @@ aarch64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
 aarch64	test/ir_field_ptr_call.al	run/133	#1863
 aarch64	test/ir_field_ptr_prefix.al	run/133	#1863
 aarch64	test/ir_global_bool_cells.al	run/133	#1188
-aarch64	test/ir_for_array_local.al	run/133	#1201
 aarch64	test/ir_global_folded_read.al	run/133	#1191
 aarch64	test/ir_global_word_cells.al	run/133	#1189
 aarch64	test/ir_if_str.al	run/133	#1184
@@ -639,11 +638,8 @@ aarch64	test/syn12_line_start_bracket.al	run/133	#1191
 aarch64	test/thread_join_many.al	run/133	#1189
 aarch64	test/thread_spawn.al	run/133	#1200
 aarch64	test/tuple_array_eq.al	run/133	#1192
-aarch64	test/tuple_enum_component.al	run/133	#1190
 aarch64	test/tuple_enum_later.al	run/133	#1190
-aarch64	test/tuple_mixed_kind.al	run/133	#1187
 aarch64	test/tuple_mixed_size.al	run/133	#713
-aarch64	test/tuple_mixed_value.al	run/133	#1187
 aarch64	test/tuple_nested_index.al	run/133	#1194
 aarch64	test/tuple_nested_index_legacy.al	run/133	#1194
 aarch64	test/tuple_param_mixed.al	run/133	#1194
@@ -920,7 +916,6 @@ riscv64	test/ir_field_ptr_agg_prefix.al	run/133	#1188
 riscv64	test/ir_field_ptr_call.al	run/133	#1863
 riscv64	test/ir_field_ptr_prefix.al	run/133	#1863
 riscv64	test/ir_global_bool_cells.al	run/133	#1188
-riscv64	test/ir_for_array_local.al	run/133	#1201
 riscv64	test/ir_global_folded_read.al	run/133	#1191
 riscv64	test/ir_global_word_cells.al	run/133	#1189
 riscv64	test/ir_if_str.al	run/133	#1184
@@ -1326,11 +1321,8 @@ riscv64	test/syn12_line_start_bracket.al	run/133	#1191
 riscv64	test/thread_join_many.al	run/133	#1189
 riscv64	test/thread_spawn.al	run/133	#1200
 riscv64	test/tuple_array_eq.al	run/133	#1192
-riscv64	test/tuple_enum_component.al	run/133	#1190
 riscv64	test/tuple_enum_later.al	run/133	#1190
-riscv64	test/tuple_mixed_kind.al	run/133	#1187
 riscv64	test/tuple_mixed_size.al	run/133	#713
-riscv64	test/tuple_mixed_value.al	run/133	#1187
 riscv64	test/tuple_nested_index.al	run/133	#1191
 riscv64	test/tuple_nested_index_legacy.al	run/133	#1191
 riscv64	test/tuple_param_mixed.al	run/133	#1194
@@ -1610,7 +1602,6 @@ wasm	test/ir_field_ptr_agg_prefix.al	run/134	#1188
 wasm	test/ir_field_ptr_call.al	run/134	#1863
 wasm	test/ir_field_ptr_prefix.al	run/134	#1863
 wasm	test/ir_global_bool_cells.al	run/134	#1188
-wasm	test/ir_for_array_local.al	run/134	#1201
 wasm	test/ir_global_folded_read.al	run/134	#1961
 wasm	test/ir_global_word_cells.al	run/134	#1197
 wasm	test/ir_if_str.al	run/134	#1184
@@ -2010,11 +2001,8 @@ wasm	test/syn12_line_start_bracket.al	run/134	#1191
 wasm	test/thread_join_many.al	run/134	#1189
 wasm	test/thread_spawn.al	run/134	#1200
 wasm	test/tuple_array_eq.al	run/134	#1192
-wasm	test/tuple_enum_component.al	run/134	#1190
 wasm	test/tuple_enum_later.al	run/134	#1190
-wasm	test/tuple_mixed_kind.al	run/134	#1187
 wasm	test/tuple_mixed_size.al	run/134	#713
-wasm	test/tuple_mixed_value.al	run/134	#1187
 wasm	test/tuple_nested_index.al	run/134	#1191
 wasm	test/tuple_nested_index_legacy.al	run/134	#1191
 wasm	test/tuple_param_mixed.al	run/134	#1194
@@ -2049,7 +2037,6 @@ wasm	test/union_struct_member.al	run/134	#1187
 wasm	test/unwrap_bound_generic_call.al	run/134	#1200
 wasm	test/unwrap_struct_payload.al	run/134	#1200
 wasm	test/unwrap_ufcs_struct.al	run/134	#1200
-wasm	test/value_expr_assign_place_accept.al	run/134	#1187
 wasm	test/variadic_accum.al	run/134	#1123
 wasm	test/variadic_max.al	run/134	#1193
 wasm	test/variadic_param_default.al	assemble/1	#1123
