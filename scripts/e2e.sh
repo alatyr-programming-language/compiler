@@ -4435,6 +4435,142 @@ root_package_test() { # dir, expected-symbols...
   done
 }
 
+## #2418 — a `{}` hole is rendered by its static type (Functions §7.1), whatever declares it. `conv` holds a
+## conversion, over a literal and over a name; `local` a local bound to one; `par` a parameter; `outer` a
+## local of an outer block; `place` a narrow field of a local and of a parameter, and an element of an array
+## parameter, each of a type no other hole here has; `brand_hole` a conversion to a brand; `twice` a struct
+## local printed at two depths and as another function's parameter, one instance and one label; `arms` and
+## `inner` a name bound twice at two types, each hole rendered by the binding it sees; `char` a function of
+## that name, whose result is what it declares. `want` pins the text.
+##
+## Parent a8634897 (x86_64): the first five did not link, an undefined `print_one__u64_1`, `_u8_200` or
+## `_u8`; `brand_hole` was refused, "matched no renderer"; `arms` and `inner` did not link either. `twice` and
+## `char` are controls: both printed right.
+## A row and not a fixture: the shared IR does not build a function that prints yet (#1992), and a fixture
+## would raise the ceiling of corpus functions on the legacy emitter by each of these.
+issue2418_print_scalar_holes_test() {
+  local d="$T/issue2418_print_scalar_holes_test" got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2418_print_scalar_holes: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+Celsius := brand(u64)
+conv := fn(k : u64) {
+  print("{} {} {} {}\n", u64(1), u8(200), i64(k), f64(2))
+}
+local := fn() {
+  a := u8(200)
+  b := i64(0 - 5)
+  print("{} {}\n", a, b)
+}
+par := fn(p : u8, q : i16) {
+  print("{} {}\n", p, q)
+}
+outer := fn() {
+  a : u32 = 7
+  for i in 0..2 {
+    if i == 1 { print("{}\n", a) }
+  }
+}
+P := struct { x : i8, y : i32 }
+place := fn(p : P, q : [u16; 2]) {
+  c := P(x = 5, y = -6)
+  print("{} {} {}\n", c.y, p.x, q[1])
+}
+brand_hole := fn() {
+  print("{}\n", Celsius(42))
+}
+S := struct { a : u8, b : u8 }
+shown := fn(s : S) {
+  print("{}\n", s)
+}
+twice := fn() {
+  s := S(a = 5, b = 6)
+  print("{}\n", s)
+  if s.a == 5 { print("{}\n", s) }
+  shown(s)
+}
+E := enum { A(u8), B(i16) }
+arms := fn(e : E) {
+  match e {
+    E::A(v) => {
+      w := u8(v)
+      print("{}\n", w)
+    }
+    E::B(v) => {
+      w := i16(v)
+      print("{}\n", w)
+    }
+  }
+}
+inner := fn(p : u8) {
+  print("{}\n", p)
+  if p == 3 {
+    p : i32 = -5
+    print("{}\n", p)
+  }
+}
+char := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 {
+  conv(3)
+  local()
+  par(9, -4)
+  outer()
+  place(P(x = -1, y = 2), [3, 4])
+  brand_hole()
+  twice()
+  arms(E.A(4))
+  arms(E.B(-4))
+  inner(3)
+  print("{}\n", char(5))
+  42
+}
+EOF
+  cat > "$d/want" <<'EOF'
+1 200 3 2.0
+200 -5
+9 -4
+7
+-6 -1 4
+42
+{ a = 5, b = 6 }
+{ a = 5, b = 6 }
+{ a = 5, b = 6 }
+4
+-4
+3
+-5
+6
+EOF
+  ( cd "$d" && "$CC" p.al > p.s ) 2>/dev/null && as "$d/p.s" -o "$d/p.o" && ld "$d/p.o" -o "$d/p" 2>/dev/null \
+    || { echo "FAIL issue2418_print_scalar_holes: build"; fail=1; return; }
+  _e2e_exec "$d/p" > "$d/got" 2>/dev/null; got=$?
+  if _e2e_runtime_failure issue2418_print_scalar_holes "$got"; then return; fi
+  if [ "$got" = 42 ] && cmp -s "$d/want" "$d/got"; then echo "ok   issue2418_print_scalar_holes: 42 and its text"
+  else echo "FAIL issue2418_print_scalar_holes: got $got want 42, text $(tr '\n' '|' < "$d/got")"; fail=1; fi
+}
+## #2418 — a brand over `str`, `char` or `bool` in a hole has no renderer: `print_one` of the brand would print
+## the word as a number. The three conversions are controls (refused on the parent too); the parameter did not
+## link there, and the local printed the number. `clash` is a name bound to a `str` and then to a number: one
+## slot holds one of them, so the hole is refused too.
+issue2418_print_refused_holes_test() {
+  local d="$T/issue2418_print_refused_holes_test" k body want
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2418_print_refused_holes: scratch"; fail=1; return; }
+  while IFS='|' read -r k want body; do
+    printf '%b' "$body" > "$d/$k.al"
+    if ( cd "$d" && "$CC" "$k.al" > "$k.s" ) 2> "$d/$k.err"; then echo "FAIL issue2418_print_refused_holes: $k was built"; fail=1
+    elif grep -qF "$want" "$d/$k.err"; then echo "ok   issue2418_print_refused_holes: $k refused"
+    else echo "FAIL issue2418_print_refused_holes: $k, no '$want'"; fail=1; fi
+  done <<'EOF'
+conv_str|matched no renderer|C := brand(str)\nmain := fn() -> u64 {\n  print("{}", C("hey"))\n  42\n}\n
+conv_char|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
+conv_bool|matched no renderer|C := brand(bool)\nmain := fn() -> u64 {\n  print("{}", C(true))\n  42\n}\n
+param|matched no renderer|C := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
+local|matched no renderer|C := brand(char)\nmain := fn() -> u64 {\n  c := C('x')\n  print("{}", c)\n  42\n}\n
+clash|stored differently|main := fn() -> u64 {\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
+EOF
+}
+
 ## Issue #269 — a package-owned descendant of `std::os` may name the private OsArena through its
 ## ancestor, but a direct Result(OsArena, IoError) value must not enter that concrete return sink. Keep
 ## this package fixture separate from the flat corpus because only the nested module can express the
@@ -9989,6 +10125,8 @@ tool17_prelude_visibility_test
 issue363_chariter_public_test
 issue404_hashmap_public_test
 issue452_str_at_public_test
+issue2418_print_scalar_holes_test
+issue2418_print_refused_holes_test
 issue524_base_tier_public_test
 ext_test package_cli_test
 ## The toolchain-spawn regression (scripts/env_size_test.sh). An environment too large for one read used
