@@ -6235,13 +6235,13 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## collect kind-3 (enum-type) decl names into `ev`; then reset the AST arena + decls + nstr for pass 2
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
-  mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
+  mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
+  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
@@ -7581,13 +7581,13 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   d_drop_excluded_twins(decls, srcb, backend == 0)   ## #2280
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
-  mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
+  mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
+  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
@@ -8053,7 +8053,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; d_parse_reject(pc, pek, 0, nread, fmns, fmnl, tar) } }
   ## scan the source for `##` line comments (start,end pairs) so fmt can retain top-level leading
   ## (doc) comments. Sized to the source length (a comment costs ≥ 2 bytes, so ≤ nread pairs).
-  mut comments := rt::vec_cap(deref(tar), nread + 16)
+  mut comments := rt::vec_cap(tar, nread + 16)
   fmt::scan_comments(srcb, nread, ptr(comments))
   mut out := strbuf::strbuf(tar, ocap)
   fmt::emit_fmt_program(ptr(decls), srcb, out, na, ptr(comments), nread)
@@ -8438,13 +8438,13 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## did not already report — the reject above stays the single parse-diagnostic site.
   ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
   ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-  mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
-  mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
+  mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+  mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
+  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
   collect_alias_table(decls, av)
   parser::set_alias_tbl(ptr(av))
   na.off = 0
@@ -8838,13 +8838,13 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       d_drop_excluded_twins(decls, srcb, false)   ## #2280
       ## Issue #814 — the PASS-1 tables, sized from what PASS 1 produced (`d_enum_table_words`,
       ## `d_struct_table_words`) instead of reserved per source byte before it ran.
-      mut ev := rt::vec_cap(deref(tar), d_enum_table_words(decls, 0))
-      mut sv := rt::vec_cap(deref(tar), d_struct_table_words(decls))
+      mut ev := rt::vec_cap(tar, d_enum_table_words(decls, 0))
+      mut sv := rt::vec_cap(tar, d_struct_table_words(decls))
       d_collect_enum_table(decls, srcb, ev)
       collect_struct_table(decls, srcb, sv)
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
       parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-      mut av := rt::vec_cap(deref(tar), d_alias_table_words(decls))
+      mut av := rt::vec_cap(tar, d_alias_table_words(decls))
       collect_alias_table(decls, av)
       parser::set_alias_tbl(ptr(av))
       na.off = 0
