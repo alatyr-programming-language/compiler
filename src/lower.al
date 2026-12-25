@@ -20257,6 +20257,16 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
   emit_sig_suffix(sb, src, d, a)
 }
 
+## The suffix a NON-generic definition's label carries: its full parameter signature when it is a member
+## of an overload set, nothing otherwise. Both emitters of a definition ask here (`emit_fn` and the IR
+## selector's `sx_fn_plain_label`), so a member has one label whichever of them writes its body. A lifted
+## lambda (empty name) is never suffixed.
+emit_overload_def_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) {
+  if d.is_generic or d.name_len == 0 { return }
+  if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2 { return }
+  emit_sig_suffix(sb, src, d, a)
+}
+
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
 ## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
 ## normalized base type; an argument
@@ -32047,9 +32057,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
       ## already unique by `fn`-offset, and the call side (`Expr::FnRef`) emits the bare mangled name with
       ## NO suffix. Two lambdas would otherwise look like a 2-member overload set (both empty-named) and get
       ## a signature suffix on the DEFINITION only, breaking the link. Never suffix an empty-named fn.
-      if d.is_generic == false and d.name_len != 0 and overload_set_count(p.decls, p.src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 {
-        emit_sig_suffix(sb, p.src, d, deref(p.mar))
-      }
+      emit_overload_def_suffix(sb, p.decls, p.src, d, deref(p.mar))
     }
     ## An UNCHECKED instance (Comptime §7.5, CT-11) is a second definition of the same fn: its label
     ## is the ordinary one plus `emit_unchecked_instance_suffix`, which `emit_convert_callee_label`
@@ -34211,13 +34219,18 @@ pub clear_x86_ir_select := fn() { X86_IR_SELECT = false }
 pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 ## Whether `d`'s code is reached through its bare mangled label `<module>__<name>` under the legacy
 ## internal convention — the x86 IR selector's question for a function it defines or calls, answered
-## here because its parts live in sibling modules: an ordinary named non-generic function, not an
-## overload-set member (its label carries a signature suffix), not `@abi(naked)` or `@abi(c)` (no
-## convention, or another one), not a bodyless extern.
+## here because its parts live in sibling modules: a function `x86_def_label` admits that is not an
+## overload-set member (its label carries a signature suffix).
 x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  x86_def_label(src, d) and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+}
+## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
+## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
+## function with a body, not `@abi(naked)` or `@abi(c)` (no convention, or another one). A call still asks
+## `x86_plain_label`: the IR carries no overload resolution (`ECallOverload`).
+x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
-  if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)
 }
 ## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function

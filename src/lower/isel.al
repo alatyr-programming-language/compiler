@@ -615,7 +615,7 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
 }
 ## A direct call: the arguments in the six argument registers, `call` the callee's legacy label, the
 ## result from %rax, re-canonicalized from the destination's type. A callee whose label the legacy
-## emitter spells with a suffix or an alias is refused (`sx_plain_label`).
+## emitter spells with a suffix is refused (`x86_call_label`).
 ## `%d = bswap T %a` (slice 3e, `@endian(big)`): the low `T`-width bytes reversed (`bswapq`, `bswapl`,
 ## `rolw $8`; one byte is itself), then canonical at `T`.
 sx_bswap := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
@@ -837,10 +837,6 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
     None => { false }
   }
 }
-## Whether `d`'s code is reached through its bare mangled label under the legacy internal convention
-## (`x86_plain_label`, in the parent: its parts live in sibling modules this file cannot name).
-sx_plain_label := fn(x : SxX, d : Decl) -> bool { x86_plain_label(x.decls, x.src, d) }
-
 ## The label a selected function is defined under. `SlPlain`: the legacy mangled label of a plain
 ## function. `SlNarrow`: the IR-built copy of a function whose signature holds a narrow-element view,
 ## under `sx_nv_label` (no export alias: a foreign caller reaches the legacy one). `SlInst`: the generic
@@ -856,7 +852,9 @@ sx_no_targs := fn() -> ir::IrTArgs { ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 
 sx_label_ok := fn(x : SxX, d : Decl, lk : SxLbl) -> bool {
   match lk {
     SlInst => { export_name(x.src, d.name_start, d.name_len).n == 0 }
-    SlPlain | SlNarrow => { sx_plain_label(x, d) }
+    ## #1992: a member of an overload set too, under its suffixed label (`emit_overload_def_suffix`).
+    SlPlain => { x86_def_label(x.src, d) }
+    SlNarrow => { x86_plain_label(x.decls, x.src, d) }
   }
 }
 
@@ -1115,14 +1113,14 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk 
       emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
       emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
     }
-    SlPlain => { sx_fn_plain_label(sb, x, d) }
+    SlPlain => { sx_fn_plain_label(sb, x, d, a) }
   }
   sx_fn_body(sb, x, d, a, np, frame)
 }
 
 ## The labels `emit_fn` writes for a plain function: an `@export` alias, `.globl` where the legacy
-## emitter makes it global, the mangled label.
-sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl) {
+## emitter makes it global, the mangled label, and a member of an overload set's signature suffix.
+sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena) {
   exn := export_name(x.src, d.name_start, d.name_len)
   if exn.n != 0 and entry_export_moved(d.mod_start, d.mod_len, d.name_start, d.name_len) == false {
     sx_put(sb, ".global ")
@@ -1134,9 +1132,11 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl) {
   if mangled_symbol_is_global(x.src, d) {
     sx_put(sb, ".globl ")
     emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+    emit_overload_def_suffix(sb, x.decls, x.src, d, a)
     sx_put(sb, "\n")
   }
   emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  emit_overload_def_suffix(sb, x.decls, x.src, d, a)
 }
 
 ## The function after its label: frame, parameters, instructions, the shared return and its literals.
