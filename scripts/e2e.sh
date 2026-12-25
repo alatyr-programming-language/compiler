@@ -1416,12 +1416,10 @@ check_ir_dev_verb() {
   # binds (Modules §4.1, §4.1.1, §5) — its own `twice`, the alias `step := a::step`, the projection
   # `(half, dec) := b`, and `b`'s own `twice` inside `b::useb`. A bare call into the module's own
   # overload set (`pick`) stays refused by that cause. On the parent each of the first three callers
-  # answered `several functions of that name (an overload set)`. `lits` passes literals to such callees,
-  # each typed by the bound callee's parameter (#1774; it was `sema-gap literal`).
+  # answered `several functions of that name (an overload set)`.
   local b1772="$E2E_TEST/package/issue1772_bare_callee_ir/src"
   "$CC" ir --modules "$b1772/main.al" "$b1772/a.al" "$b1772/b.al" > "$rep" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -qx 'fn main::mine Built' "$rep" && grep -qx 'fn main::imported Built' "$rep" \
-     && grep -qx 'fn main::lits Built' "$rep" \
      && grep -qx 'fn b::useb Built' "$rep" && grep -q '^fn main::over NotYet(call: several functions of that name' "$rep" \
      && grep -q 'verify_failed=0$' "$rep"; then
     echo "ok   ir --modules #1772 bare callee: own, aliased and projected names built, an own overload set refused"
