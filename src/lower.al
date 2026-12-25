@@ -7924,12 +7924,19 @@ fixed_arr_copy_len := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8), ns : u
 ## reassignment form moved one word into the array's block too. A SILENT WRONG VALUE (I11).
 ##
 ## THE one answer the slot binder (`collect_slots`) and the emitter (`emit_st_assign`) both take, so the
-## words reserved and the elements moved cannot disagree: `Some` when the value is a `deref(…)` and the
+## words reserved and the elements moved cannot disagree: not `DacNone` when the value is a `deref(…)` and the
 ## target's declared type `ats` is `[T; N]` with a literal `N`, carrying the element count, the pointee
 ## element size and the frame element kind (`eek` 0 = a word per element, or the byte-packed tier of
 ## `fixed_array_byte_eek`). A byte or word integer `T` is the element this copy takes; any other `T` in
 ## that shape is refused here, at the assignment (`reject_deref_arr_elem`), rather than copied wrong.
-DerefArrCopy := struct { nel : usize, esz : usize, eek : u8 }
+DerefArrCopy := enum {
+  DacNone,              ## not this copy's shape
+  DacBytes(usize, u8),  ## that many 1-byte elements, into the byte-packed frame tier of that `eek`
+  DacWords(usize),      ## that many 8-byte elements, a frame word each
+}
+## The element count of `dac`, and the frame element kind its array entry must have.
+dac_nel := fn(dac : DerefArrCopy) -> usize { match dac { DacNone => { 0 }; DacBytes(n, k) => { n }; DacWords(n) => { n } } }
+dac_eek := fn(dac : DerefArrCopy) -> u8 { match dac { DacNone | DacWords => { 0 }; DacBytes(n, k) => { k } } }
 
 ## The declared type of the assignment target `ns..ns+nl` as the copy reads it: the binding's own `: T`
 ## when it has one, else `decl` (the caller's answer for the target's declaration, {0,0} when it has none).
@@ -8370,7 +8377,7 @@ x86_deref_arr_slot_fits := fn(slots : ptr(SVec), src : ptr(u8), ns : usize, nl :
   match le {
     Some(i) => {
       e := deref(svec_at(SlotEntry, slots, usize(i)))
-      if e.ek == 5 and e.eek == dac.eek and e.snl == dac.nel { return }
+      if e.ek == 5 and e.eek == dac_eek(dac) and e.snl == dac_nel(dac) { return }
     }
     None => {}
   }
@@ -8399,9 +8406,9 @@ reject_deref_arr_inferred := fn(src : ptr(u8), ns : usize) {
   panic("selfhost: a fixed array copied out of a pointer into a local declared without a type (`v = deref(p)` over `v := …`) is not supported on this backend yet (#1844): declare it `v : [T; N] = …` with a literal `N`; refused rather than moving one word of the array")
 }
 
-deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats0 : CSpan) -> Option(DerefArrCopy) {
+deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats0 : CSpan) -> DerefArrCopy {
   if is_deref_value(v) and deref_arr_attr_unread(src, ats0) { reject_deref_arr_attr(src, ns) }
-  if not deref_arr_shape(v, src, ats0) { return Option(DerefArrCopy).None }
+  if not deref_arr_shape(v, src, ats0) { return DerefArrCopy.DacNone }
   ats := deref_arr_ann_core(src, ats0)
   lo := deref_arr_len(src, ats)
   mut nel : usize = 0
@@ -8411,13 +8418,13 @@ deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats0 : CSpan) -> 
   }
   es := array_elem_span(src, ats.s, ats.n)
   beek := byte_type_eek(src, es.s, es.n)
-  if beek != 0 { return Option(DerefArrCopy).Some(DerefArrCopy(nel = nel, esz = 1, eek = beek)) }
+  if beek != 0 { return DerefArrCopy.DacBytes(nel, beek) }
   t := str_at((src + es.s), es.n)
   if t == "u64" or t == "i64" or t == "usize" or t == "isize" {
-    return Option(DerefArrCopy).Some(DerefArrCopy(nel = nel, esz = 8, eek = 0))
+    return DerefArrCopy.DacWords(nel)
   }
   reject_deref_arr_elem(src, ns)
-  Option(DerefArrCopy).None
+  DerefArrCopy.DacNone
 }
 
 ## The located refusal of `deref_arr_copy` for an element type it does not take. A 2- or 4-byte integer
@@ -8614,8 +8621,8 @@ x86_refuse_place_arr_arm := fn(v : ptr(Expr), cx : ptr(LCtx), ns : usize, nl : u
 ## The branch test over `deref_arr_copy` for the binder's and the emitter's `else if` chains.
 is_deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats : CSpan) -> bool {
   match deref_arr_copy(v, src, ns, ats) {
-    Some(d) => { true }
-    None => { false }
+    DacBytes | DacWords => { true }
+    DacNone => { false }
   }
 }
 
@@ -32862,10 +32869,8 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
       ir_inl_tmp = i64(ib) + i64(inl_reserve) - 1
     }
   }
-  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
-  cxv.fn_id = di
-  cxv.ctslots = ptr(ir_cts)
-  cx := ptr(cxv)
+  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ir_cts))
+  cx : ptr(mut LCtx) = ptr(cxv)
   IRV_N = 0
   IRV_NEXT = 0
   IRL_N = 0
@@ -33916,9 +33921,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## push/drain ops are skipped and the emitted tree gas stays byte-identical (the TOOL-1 fixpoint is
   ## neutral). `defer_sp` starts at 0: the fn body has NO frame, only nested blocks push.
   d_has_defer := stmts_have_defer(d.body_stmts, p.src, deref(p.mar))
-  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
-  cx.fn_id = di
-  cx.ctslots = ptr(ct_slots)
+  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ct_slots))
   emit_stmts(d.body_stmts, sb, ptr(cx), nl)
   ## Trailing return: an enum- or 2-word-struct-returning fn materializes the value into
   ## %rax/%rdx (no stack push); a scalar fn lowers the value onto the stack and pops it into %rax.

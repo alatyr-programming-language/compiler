@@ -7540,9 +7540,10 @@ sema_call_fn_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : us
   nm := lower_layout::name_tail(src, cs, cl)
   if qh.n == 0 {
     r := sema_call_fn_scan_in(decls, src, nm.s, nm.n, false, 0, 0)
-    bc := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r)
-    sema_cf_note(e, cs, cl, bc.fns.hits, bc.fns.last)
-    return bc.fns
+    mut via := sema_gref_direct()
+    bf := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r, via)
+    sema_cf_note(e, cs, cl, bf.hits, bf.last)
+    return bf
   }
   q := sema_call_fn_scan_qual(decls, src, nm.s, nm.n, qh.s, qh.n)
   sema_cf_note(e, cs, cl, q.hits, q.last)
@@ -7578,10 +7579,12 @@ sema_call_renames_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize,
   if qh.n != 0 { return false }
   nm := lower_layout::name_tail(src, cs, cl)
   r := sema_call_fn_scan_in(decls, src, nm.s, nm.n, false, 0, 0)
-  bc := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r)
-  if not bc.via.qual or streq(src, bc.via.ns, bc.via.nl, nm.s, nm.n) { return false }
+  mut via := sema_gref_direct()
+  fns : SemaCallFns = sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r, via)
+  if not via.qual or streq(src, via.ns, via.nl, nm.s, nm.n) { return false }
   mut gen := false
-  match bc.fns.last {
+  last : Option(usize) = fns.last
+  match last {
     Some(i) => { gen = deref(decl_get(decls, i)).is_generic }
     None => {}
   }
@@ -7635,14 +7638,13 @@ sema_call_fn_scan_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl :
 ## `W` receiver: 241 on x86_64, a trap on the twins, depending on which module sorted first.
 ## No candidate on the caller's chain, or a caller the span cannot place, keeps `all`, the historical
 ## name rule. A single candidate needs no ranking, which keeps the module walk off the common path,
-## unless a module aliases the name (`f := M::g` may shadow the one `f`, #1915). `via` is the binding
-## the call reads its fns through, `qual` false when it names declarations directly.
-SemaBareCall := struct { fns : SemaCallFns, via : SemaGRef }
-sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : usize, nl : usize, all : SemaCallFns) -> SemaBareCall {
-  direct := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
-  if all.hits < 2 and not (all.hits == 1 and sema_name_aliased(decls, src, ns, nl)) { return SemaBareCall(fns = all, via = direct) }
+## unless a module aliases the name (`f := M::g` may shadow the one `f`, #1915). `via`, which the
+## caller passes as `sema_gref_direct()`, becomes the binding the call reads its fns through.
+sema_gref_direct := fn() -> SemaGRef { SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false) }
+sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : usize, nl : usize, all : SemaCallFns, in out via : SemaGRef) -> SemaCallFns {
+  if all.hits < 2 and not (all.hits == 1 and sema_name_aliased(decls, src, ns, nl)) { return all }
   wm := sema_span_module(decls, src, cs)
-  if not wm.found { return SemaBareCall(fns = all, via = direct) }
+  if not wm.found { return all }
   mut best : i64 = 0 - 1
   mut hits : usize = 0
   mut last : Option(usize) = Option(usize).None
@@ -7678,10 +7680,15 @@ sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : 
   bg := sema_shadowing_binding(decls, src, ns, nl, wm.s, wm.n, chain)
   if bg.qual {
     bf := sema_call_fn_scan_qual(decls, src, bg.ns, bg.nl, bg.ms, bg.ml)
-    return SemaBareCall(fns = bf, via = bg)
+    via.ms = bg.ms
+    via.ml = bg.ml
+    via.ns = bg.ns
+    via.nl = bg.nl
+    via.qual = bg.qual
+    return bf
   }
-  if best < 0 { return SemaBareCall(fns = all, via = direct) }
-  SemaBareCall(fns = SemaCallFns(hits = hits, last = last), via = direct)
+  if best < 0 { return all }
+  SemaCallFns(hits = hits, last = last)
 }
 ## #1915 — whether some module binds the name `[ns, nl)` by a named alias (`f := M::g`). Its hash
 ## bucket only.
@@ -14693,8 +14700,8 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     ## docs/ir.md §3.8 item 7 — a records walk of comptime-shaped code answers the query but leaves
     ## the tree as lower will see it: lower answers it per iteration and per instance.
     if SEMA_CT_RECORDING { }
-    else if qok0 { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(true) }
-    else { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(false) }
+    else if qok0 { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(1) }
+    else { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(0) }
     return Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyBool, ns = 0, nl = 0))
   }
   ## Resolve a LOCAL `Var`'s type BEFORE the big `match deref(e)` below — that match uses the bound-deref
@@ -25470,22 +25477,22 @@ sema_vis_all_bodies := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::A
         mut pp := d.params_head
         loop { match pp { Some(ppq) => { pm := deref(param_p(ppq)); sema_collect_name(ptr(locals), src, pm.ns, pm.nl); pp = pm.next }; None => { break } } }
         sema_collect_stmts(d.body_stmts, ptr(locals), src, a)
-        vr0 := sema_vis_stmts(d.body_stmts, decls, src, d.mod_start, d.mod_len, ptr(locals), deref(locals).len, a)
+        vr0 := sema_vis_stmts(d.body_stmts, decls, src, d.mod_start, d.mod_len, ptr(locals), locals.len, a)
         if vr0 != 0 { return sema_visibility_err(vr0) }
         ## Package-owned nested modules normally share the `__` spelling used by ambient library
         ## modules, so the ordinary checker intentionally skips them here. They still need this
         ## narrow direct wrapper-sink fence: the source-only locals table is sufficient because the
         ## return query resolves only direct calls and the owning module, not inferred local types.
         if sema_module_in_package(src, d.mod_start, d.mod_len) {
-          wret0 := sema_wrapper_payload_returns_err(d.body_stmts, d.ret_ts, d.ret_tl, decls, cnt, src, ptr(locals), deref(locals).len, a)
+          wret0 := sema_wrapper_payload_returns_err(d.body_stmts, d.ret_ts, d.ret_tl, decls, cnt, src, ptr(locals), locals.len, a)
           if wret0 != 0 { return wret0 }
           if d.kind == 1 and not expr_is_no_tail(d.value) {
-            wtail0 := sema_wrapper_payload_sink_err(d.value, decls, cnt, src, ptr(locals), deref(locals).len, d.ret_ts, d.ret_tl, a)
+            wtail0 := sema_wrapper_payload_sink_err(d.value, decls, cnt, src, ptr(locals), locals.len, d.ret_ts, d.ret_tl, a)
             if wtail0 != 0 { return wtail0 }
           }
         }
         if unchecked bitcast(usize, d.value) != 0 {
-          vr1 := sema_vis_expr(d.value, decls, src, d.mod_start, d.mod_len, ptr(locals), deref(locals).len, a)
+          vr1 := sema_vis_expr(d.value, decls, src, d.mod_start, d.mod_len, ptr(locals), locals.len, a)
           if vr1 != 0 { return sema_visibility_err(vr1) }
         }
       } else if d.kind == 0 and unchecked bitcast(usize, d.value) != 0 {

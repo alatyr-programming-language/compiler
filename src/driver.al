@@ -8017,7 +8017,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ast::set_src_extent(strbuf::buf_len(bld))
   ## The name index the x86_64 emission resolves names through: the `ir` report runs the same builder over
   ## the same declarations, and without it every lookup scanned the whole program.
-  if backend == 3 { lower::build_decl_name_hash(ptr(ed), srcb, tar) }
+  if backend == 3 { lower::decl_index::build_decl_name_hash(ptr(ed), srcb, tar) }
   mut out := strbuf::strbuf(tar, 67108864)
   if backend == 0 { wat::emit_wat_program(ptr(ed), out, srcb, strbuf::buf_len(bld), na) }
   if backend == 1 {
@@ -8040,7 +8040,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## code — it reports, per function, what the builder answered (`ir::report_program`).
   if backend == 3 {
     kir := ir::report_program(ptr(ed), out, srcb, ptr(pv), ptr(src_off), ptr(src_len), tar)
-    lower::drop_decl_name_index()
+    lower::decl_index::drop_decl_name_index()
   }
   out
 }
@@ -8754,7 +8754,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   mut r := sema::check_program(ptr(decls), srcb, ptr(na))
   ## #2121 — a twin compile may follow in this process over another declaration list, and lower's index
   ## judges itself live by count alone: it ends with the check it was collected for.
-  lower::drop_decl_name_index()
+  lower::decl_index::drop_decl_name_index()
   ## FND-11 — the LAXER-THAN-CEILING rule, which `check` was missing while `build` enforced it: a file whose
   ## `@limits` list OMITS a ceiling limit declares a weaker contract than the package allows. `check` ran
   ## only `enforce_ceiling` (does the code VIOLATE a restriction), so a module declaring `@limits(no_comptime)`
@@ -9146,7 +9146,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
           io2 := lower::mono_insts_opt()
           match io2 { Some(iv) => { sema::set_insts(iv) }; None => {} }
           rc = sema::check_program(ptr(decls), srcb, ptr(na))
-          lower::drop_decl_name_index()   ## as in check_files (#2121)
+          lower::decl_index::drop_decl_name_index()   ## as in check_files (#2121)
         }
         Result::Err(e2) => { pek2 := d_perr_kind(e2) ; zp2 := d_parse_diag_pc(pc2, pek2, 0, src.len, 0, 0, tar) ; rc = 9 }
       }

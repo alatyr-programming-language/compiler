@@ -1018,8 +1018,9 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## copies every element out of the pointee (`deref_arr_copy` is the one shape both read).
               ## #1828 — and `t := deref(p)` over `p : ptr([T; N])`, whose type is `p`'s pointee.
               match deref_arr_copy(v, src, ns, deref_arr_decl_type(v, src, ns, nl, CSpan(s = 0, n = 0), x86_deref_arr_pointee(v, ptr(slots), src))) {
-                Some(dac) => { bind_array_slot(slots, src, ns, nl, dac.nel, AElem(eek = dac.eek, ess = 0, esl = 0, stride = 1)) }
-                None => {}
+                DacBytes(dn, dk) => { bind_array_slot(slots, src, ns, nl, dn, AElem(eek = dk, ess = 0, esl = 0, stride = 1)) }
+                DacWords(dn) => { bind_array_slot(slots, src, ns, nl, dn, AElem(eek = 0, ess = 0, esl = 0, stride = 1)) }
+                DacNone => {}
               }
             } else if deref_ptrptr_pointee_span(v, ptr(slots), src).n != 0 {
               ## a `p2 := deref(pp)` binding where `pp` is a pointer-to-pointer-to-struct (eek-1 marker) —
