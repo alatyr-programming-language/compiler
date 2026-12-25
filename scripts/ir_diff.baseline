@@ -1,4 +1,21 @@
-50
+3
+# HELD (`held=` of scripts/ir_diff.sh): the programs where the two x86 paths disagree and the program's
+# own statement does not settle it against the legacy emitter. It was `disagree=` until 2026-12-25, when
+# it stood at 50. ir_diff now reads the `## expect:` directive, and 47 of the 50 rows answer it on the
+# IR path and miss it on the legacy one: `emit_fn` is wrong there, and #1992 deletes it. Those rows are
+# printed as LEGACY-WRONG and not held. Any other row is: an IR answer that misses the statement
+# (IR-WRONG), both wrong, a differing stdout, a program that states nothing, an
+# `accept` row whose IR program hung or died by a signal. The three that are left:
+#     test/accept_call_arg_conform_wide.al              legacy run 248   default run 8    (#1949)
+#         check-only: it states no run result; aarch64, riscv64 and wasm do not run it either
+#     test/issue447_nested_enum_place_byref_reject.al   legacy build 1   default run 22   (#1786)
+#         states its result, 22, in prose; the directive needs its three twin rows in known-deviations.tsv
+#     test/issue805_exhaustive_index_copy.al            legacy build 1   default run 42   (#1705)
+#         the checker's control: it states the verdict of `check` and no run result
+# Not held any more: how many programs only `emit_fn` gets wrong. A new wrong value of it is caught where
+# a default build still reaches it (the manifest, e2e, fixture_expect), and #1992 takes that to nothing.
+# Below this line is the record of the 50, kept as the list of what the legacy emitter gets wrong.
+#
 # ir_diff: programs where the two x86 paths disagree, held so the count cannot grow. Since the slice-9
 # flip (#980) the sides are the DEFAULT, which selects from the shared IR, and `x86-legacy`, the legacy
 # emitter alone (`ir_diff: sides default=ir other=x86-legacy`). MEASURED on native x86_64 (GitHub gate
@@ -159,7 +176,7 @@
 #     test/issue1827_deref_deref_field.al               legacy run 11    default run 42   (#1827)
 #     test/issue1827_deref_deref_param.al               legacy run 0     default run 42   (#1827)
 #
-# ir_diff prints every row but #1626's and #1632's as UNEXPLAINED: its `oracle`
+# (Until 2026-12-25; see the top of the file.) ir_diff prints every row but #1626's and #1632's as UNEXPLAINED: its `oracle`
 # (scripts/fixture_oracle.sh) reads only the legacy header shapes (`## build_reject`, `## Expected exit:
 # N`) in the first 30 lines, never the `## expect:` directive these files state. #1626's and #1632's
 # files also say `Expected exit 42` in their headers, so ir_diff attributes those rows itself
