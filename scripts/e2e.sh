@@ -6217,6 +6217,26 @@ main := fn() -> u64 {
 EOF
   held_run_x86 issue1851_long_argument 42 "$d.al"
 }
+## #1851 — a nested tuple or an array given to a generic is not recovered as a type text, so passing that
+## parameter on to a second generic is refused at the call: its text `T` is no type the callee could be laid out
+## for. The parent ended in an undefined symbol at link.
+issue1851_unknown_argument_test() {
+  local f="$T/issue1851_unknown.al" q out rc
+  for q in 'mid(((u64, u64), u64, u64))' 'mid([(u64, u64); 2])' 'snd(u64, ((u64, u64), u64))'; do
+    cat > "$f" <<EOF
+in0 := fn(T : type) -> u64 { return u64(size(T)) }
+mid := fn(T : type) -> u64 { return in0(T) }
+snd := fn(T : type, U : type) -> u64 { return in0(U) }
+main := fn() -> u64 { return $q }
+EOF
+    out=$("$CC" x86-ir "$f" 2>&1 > /dev/null); rc=$?
+    if [ "$rc" != 0 ] && [ "$rc" -lt 128 ] && grep -qF 'return in0(' <<< "$out" && grep -qF 'whose own argument is a nested tuple or an array' <<< "$out"; then
+      echo "ok   issue1851_unknown_argument: $q refused where it is passed on"
+    else
+      echo "FAIL issue1851_unknown_argument: $q rc $rc, want a located refusal"; fail=1
+    fi
+  done
+}
 ## #1851 — a generic that calls itself at an ever larger type is refused where it writes that type.
 issue1851_growing_argument_test() {
   local f="$T/issue1851_growing.al" out rc
@@ -10716,6 +10736,7 @@ issue1851_same_name_test
 issue1851_same_brand_test
 issue1851_long_argument_test
 issue1851_growing_argument_test
+issue1851_unknown_argument_test
 issue1851_composed_type_argument_test
 issue2395_size_type_param_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
