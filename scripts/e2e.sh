@@ -7504,6 +7504,118 @@ EOF
   check_ir_took issue2367_first_arm_false main other__u16 scalar__u16 neither__u16
 }
 
+issue2373_member_name_held_test() {
+  local d="$T/issue2373_member_name_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2373_member_name_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2373_member_name.al" <<'EOF'
+## Comptime §8.3: `f.name` in a `comptime for` is the member's name, in a local, a comparison and an argument.
+## The legacy x86_64 emitter reads it as an empty `str` (#2373).
+P := struct { x : u64, y : u64, neg : i64, k : u64 }
+E := enum { A, B(u64), Cd }
+len_of := fn(s : str) -> u64 { u64(s.len) }
+names := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  mut first := true
+  comptime for f in typeinfo(T).fields {
+    if not first { r = r * 10 }
+    first = false
+    n : str = f.name
+    r = r + n.len
+    if n == "neg" { r = r + 5 }
+  }
+  r
+}
+args := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    r = r * 10 + len_of(f.name)
+    if f.name == "k" { r = r + 1 }
+  }
+  r
+}
+variants := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for w in typeinfo(T).variants {
+    n : str = w.name
+    r = r * 10 + n.len
+  }
+  r
+}
+main := fn() -> u64 {
+  p := P(x = 7, y = 20, neg = -4, k = 1)
+  if names(P, p) != 1181 { return 1 }
+  if args(P, p) != 1132 { return 2 }
+  if variants(E, E.B(1)) != 112 { return 3 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2373_member_name 42
+  check_ir_took issue2373_member_name main names__issue2373_member_name__P args__issue2373_member_name__P variants__issue2373_member_name__E
+}
+issue2371_nested_comptime_for_held_test() {
+  local d="$T/issue2371_nested_comptime_for_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2371_nested_comptime_for_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2371_nested_comptime_for.al" <<'EOF'
+## Comptime §8.3: a `comptime for` inside another one leaves the outer variable at its own member. The legacy
+## x86_64 emitter reads it as the inner one (#2371).
+In := struct { a : u64, b : u64 }
+Out := struct { p : In, n : u64 }
+pairs := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime for g in typeinfo(T).fields {
+      if f.name == g.name { r = r * 10 + v.(f) } else { r = r * 10 + v.(f) + v.(g) }
+    }
+  }
+  r
+}
+hidden := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime for f in typeinfo(T).fields { r = r * 10 + v.(f) }
+    r = r * 10 + v.(f) + 5
+  }
+  r
+}
+main := fn() -> u64 {
+  if pairs(In, In(a = 1, b = 2)) != 1332 { return 1 }
+  if hidden(In, In(a = 1, b = 2)) != 126127 { return 2 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2371_nested_comptime_for 42
+  check_ir_took issue2371_nested_comptime_for main pairs__issue2371_nested_comptime_for__In hidden__issue2371_nested_comptime_for__In
+}
+## Comptime §5.3 — `typeinfo(f.type)` in a `comptime if` asks about the member the loop is at. The legacy
+## emitters refuse the condition.
+comptime_for_member_kind_held_test() {
+  local d="$T/comptime_for_member_kind_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL comptime_for_member_kind_held_test: scratch"; fail=1; return; }
+  cat > "$d/comptime_for_member_kind.al" <<'EOF'
+In := struct { a : u64, b : u64 }
+Out := struct { n : u64, p : In, m : u64 }
+kinds := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime if (match typeinfo(f.type) { Struct(_) => true; _ => false }) { r = r * 10 + 2 } else { r = r * 10 + 1 }
+  }
+  r
+}
+main := fn() -> u64 {
+  if kinds(Out, Out(n = 1, p = In(a = 1, b = 2), m = 3)) != 121 { return 1 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run comptime_for_member_kind 42
+  check_ir_took comptime_for_member_kind main kinds__comptime_for_member_kind__Out
+}
+
 issue2315_expect_struct_held_test() {
   local d="$T/issue2315_expect_struct_held_test"
   rm -rf "$d"
@@ -11709,6 +11821,12 @@ check_ir_took ir_inst_plain_result main check__u8 check__u16 check__u32 tally__u
 run ir_inst_comptime_match 42
 check_ir_took ir_inst_comptime_match main kind__bool kind__i32 kind__ir_inst_comptime_match__E tail__u16 early__u8 outer__ir_inst_comptime_match__S
 issue2367_first_arm_false_held_test
+## #1994 slice 14: `comptime for` over the fields of a struct and the variants of an enum, in instances.
+run ir_inst_comptime_for 42
+check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir_inst_comptime_for__Out total__u64 count__ir_inst_comptime_for__P count__u64 same__ir_inst_comptime_for__In variants__ir_inst_comptime_for__E rounds__ir_inst_comptime_for__In
+issue2373_member_name_held_test
+issue2371_nested_comptime_for_held_test
+comptime_for_member_kind_held_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.

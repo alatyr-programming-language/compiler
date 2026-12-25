@@ -16790,6 +16790,21 @@ expr_mentions_var := fn(e : ptr(Expr), src : ptr(u8), xs : usize, xl : usize, a 
   }
 }
 
+## Whether the name declared at `ns` is the variable of a `comptime for`, a comptime value in every copy of
+## the body (Comptime §8.3): the words before it are `comptime for`.
+sema_compfor_var_at := fn(src : ptr(u8), ns : usize) -> bool {
+  mut p := ns
+  while p > 0 and sema_blank_at(src, p - 1) { p = p - 1 }
+  if p < 3 or p == ns or str_at((src + (p - 3)), 3) != "for" { return false }
+  p = p - 3
+  q := p
+  while p > 0 and sema_blank_at(src, p - 1) { p = p - 1 }
+  p != q and p >= 8 and str_at((src + (p - 8)), 8) == "comptime"
+}
+sema_blank_at := fn(src : ptr(u8), p : usize) -> bool {
+  c := str_at((src + p), 1)
+  c == " " or c == "\n" or c == "\t" or c == "\r"
+}
 ## The first RUNTIME LOCAL mentioned by a `comptime if` condition, or `{0,0}` when the condition only
 ## uses literals, module facts, target facts, or other non-local expressions. This is deliberately a
 ## local-dependency fence rather than a second comptime evaluator: `lower::comptime_cond_eval` remains
@@ -16804,7 +16819,7 @@ sema_comptime_cond_runtime_local := fn(e : ptr(Expr), src : ptr(u8), locals : pt
       mut i : usize = 0
       while i < nloc and out.n == 0 {
         l := lvec_at(locals, i)
-        if streq(src, l.ns, l.nl, s, n) and not sema_local_is_comptime(src, l) { out = VSpan(s = s, n = n) }
+        if streq(src, l.ns, l.nl, s, n) and not sema_local_is_comptime(src, l) and not sema_compfor_var_at(src, l.ns) { out = VSpan(s = s, n = n) }
         i += 1
       }
     }
@@ -17417,20 +17432,29 @@ sema_ct_value_refused := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, s
 ## The member the current iteration binds its loop variable to, read by `sema_spell_compfield`: a
 ## struct field or an enum variant by name (`named`), a tuple component or array element by ordinal
 ## `k`. The binding lives in the walking frame (`sema_ct_member`) and the global points at it, saved
-## and restored around the walk, so an inner loop's variable hides an outer one's for its own body.
-CfMember := struct { vs : usize, vl : usize, named : bool, ms : usize, ml : usize, k : usize }
+## and restored around the walk. `up` is the member of the loop around this one: in its own body an inner
+## loop's variable hides an outer one of the same name, and any other stays in scope.
+CfMember := struct { vs : usize, vl : usize, named : bool, ms : usize, ml : usize, k : usize, up : Option(ptr(CfMember)) }
 mut SEMA_CF : Option(ptr(CfMember)) = Option.None
 ## `v.(f)`'s spelling when `f` is the loop variable of the iteration being walked: that member of `v`.
 sema_spell_compfield := fn(b : ptr(Expr), i : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> ir::TySpell {
-  cf : Option(ptr(CfMember)) = SEMA_CF
+  iv := expr_var_span(i)
+  mut cf : Option(ptr(CfMember)) = SEMA_CF
+  loop {
+    match cf {
+      None => { break }
+      Some(mp) => {
+        o : CfMember = deref(mp)
+        if streq(src, iv.s, iv.n, o.vs, o.vl) { break }
+        cf = o.up
+      }
+    }
+  }
   match cf {
     None => { sema_spell_none() }
     Some(mp) => {
       m : CfMember = deref(mp)
-      iv := expr_var_span(i)
-      if iv.n == 0 or not streq(src, iv.s, iv.n, m.vs, m.vl) {
-        sema_spell_none()
-      } else {
+      if iv.n == 0 { sema_spell_none() } else {
         bsp : ir::TySpell = sema_spell_inst_bound(sema_spell_child(b, locals, nloc, decls, src, a), decls, src)
         if m.named {
           sema_spell_field(bsp, m.ms, m.ml, decls, src, a)
@@ -17458,8 +17482,8 @@ sema_spell_inst_bound := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u
 ## Walk the body of the `comptime for` statement `st` once for member `k` (named `[ms, ms+ml)` when
 ## `named`), in that iteration's record context, the loop variable `[cvs, cvs+cvl)` bound to it.
 sema_ct_member := fn(st : ptr(mut Stmt), k : usize, named : bool, ms : usize, ml : usize, cvs : usize, cvl : usize, cb : Option(ptr(mut Stmt)), da : ptr(DA), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), cnt : usize) {
-  m := CfMember(vs = cvs, vl = cvl, named = named, ms = ms, ml = ml, k = k)
   saved : Option(ptr(CfMember)) = SEMA_CF
+  m := CfMember(vs = cvs, vl = cvl, named = named, ms = ms, ml = ml, k = k, up = saved)
   SEMA_CF = Option(ptr(CfMember)).Some(ptr(m))
   ir::rec_enter_iter(st, Option(ptr(mut Arg)).None, k)
   sema_ct_record(CtWalk.WkBody(cb, da), CtVar.CvUntyped, cvs, cvl, Option(u64).Some(u64(cvs)), decls, upto, src, a, locals, cnt)

@@ -18,6 +18,7 @@
 (Arg, Arm, Bind, Decl, Expr, FieldDecl, Param, Stmt) := ast
 arg_p := ast::arg_p
 arg_at := ast::arg_at
+arg_any := ast::arg_any
 stmt_p := ast::stmt_p
 stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
@@ -185,6 +186,8 @@ IbB := struct {
   gen : Option(ptr(IbGenSub)), syn : ptr(mut WBuf),
   ## #1994: the comptime names a selected `comptime match` arm binds, innermost last (`ib_ct_push`).
   ct : ptr(mut WBuf),
+  ## The statements copied with those names written out: (copy, original) pairs (`ib_ct_stmt`).
+  ctl : ptr(mut WBuf),
 }
 
 ## Record reads, copy-then-read (#792: an enum or bool field read straight through `deref(p)` is wrong
@@ -10067,7 +10070,8 @@ ib_scan_stmt := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
     Stmt::Match(scr, arms, nx) => { ib_scan_expr(bp, a, scr); ib_scan_arms(bp, a, arms) }
     Stmt::IndexFieldAssign(fb, fix, ffs, ffl, fv, nx) => { ib_scan_expr(bp, a, fb); ib_scan_expr(bp, a, fix); ib_scan_expr(bp, a, fv) }
     ## Constructs the builder refuses before it reaches anything inside them (see the band comment).
-    Stmt::Continue | Stmt::CompFor | Stmt::CompForRange | Stmt::AllocWith => {}
+    Stmt::Continue | Stmt::CompForRange | Stmt::AllocWith => {}
+    Stmt::CompFor(cvs, cvl, civ, cb, nx) => { ib_scan_stmts(bp, a, cb) }
     ## Which branch or arm a comptime statement selects is asked when it is built; every one is scanned.
     Stmt::CompIf(c, th, el, nx) => { ib_scan_stmts(bp, a, th); ib_scan_stmts(bp, a, el) }
     Stmt::CompMatch(csc, carms, nx) => { ib_scan_arms(bp, a, carms) }
@@ -10125,8 +10129,9 @@ ib_scan_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     Expr::Match(scr, arms) => { ib_scan_expr(bp, a, scr); ib_scan_arms(bp, a, arms) }
     Expr::EnumLit(es, el, vs, vl, np, ph) => { ib_scan_args(bp, a, ph) }
     Expr::Try(tp) => { ib_scan_expr(bp, a, tp) }
+    Expr::CompField(cb, ci) => { ib_scan_expr(bp, a, cb) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
+      | Expr::FloatLit | Expr::Slice | Expr::Lambda | Expr::FnRef => {}
   }
 }
 
@@ -10931,7 +10936,8 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
     }
     Stmt::CompIf(c, th, el, nx) => { ib_bs_comp_if(bp, a, h, c, th, el, false) }
     Stmt::CompMatch(csc, carms, nx) => { ib_bs_comp_match(bp, a, h, csc, carms, false) }
-    Stmt::CompFor | Stmt::CompForRange | Stmt::AllocWith => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
+    Stmt::CompFor(cvs, cvl, civ, cb, nx) => { ib_bs_comp_for(bp, a, h, cvs, cvl, civ, cb) }
+    Stmt::CompForRange | Stmt::AllocWith => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
   }
 }
 
@@ -10944,28 +10950,33 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
 ## function.
 ##
 ## A selected arm's pattern names are comptime values, held in `ct` as (name, what it is, the type span it
-## reads): the underlying type of a `Brand` and the element type of an `Array` are types, the kind of a
-## `Scalar` is asked by a nested `comptime match k`, and any other one has no use the builder follows.
-IbCt := enum { CtType, CtKind, CtOpaque }
-ib_ct_code := fn(c : IbCt) -> usize { match c { CtType => { 0 }; CtKind => { 1 }; CtOpaque => { 2 } } }
-IB_CT_WORDS : usize = 5
-ib_ct_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, c : IbCt, t : IbSpan) {
+## reads): the underlying type of a `Brand` is a type, the kind of a `Scalar` is asked by a nested
+## `comptime match k`, and any other one has no use the builder follows. The variable of a `comptime for`
+## over a type's members is such a name too (`CtMember`), with the member's name span beside its type.
+IbCt := enum { CtType, CtKind, CtOpaque, CtMember }
+ib_ct_code := fn(c : IbCt) -> usize { match c { CtType => { 0 }; CtKind => { 1 }; CtOpaque => { 2 }; CtMember => { 3 } } }
+IB_CT_WORDS : usize = 7
+ib_ct_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, c : IbCt, t : IbSpan, m : IbSpan) {
   bv : IbB = deref(bp)
   k0 := wb_push(bv.ct, a, ns)
   k1 := wb_push(bv.ct, a, nl)
   k2 := wb_push(bv.ct, a, ib_ct_code(c))
   k3 := wb_push(bv.ct, a, t.s)
   k4 := wb_push(bv.ct, a, t.n)
+  k5 := wb_push(bv.ct, a, m.s)
+  k6 := wb_push(bv.ct, a, m.n)
 }
 ## The type span the comptime name `[s, s+n)` reads, when the innermost entry of that name is a `c`.
-ib_ct_find := fn(bp : ptr(mut IbB), s : usize, n : usize, c : IbCt) -> Option(IbSpan) {
+ib_ct_find := fn(bp : ptr(mut IbB), s : usize, n : usize, c : IbCt) -> Option(IbSpan) { ib_ct_entry(bp, s, n, c, 3) }
+## The span at word `w` of that entry: 3 the type, 5 the member's name.
+ib_ct_entry := fn(bp : ptr(mut IbB), s : usize, n : usize, c : IbCt, w : usize) -> Option(IbSpan) {
   bv : IbB = deref(bp)
   mut i : usize = wb_len(bv.ct)
   while i >= IB_CT_WORDS {
     i = i - IB_CT_WORDS
     if wb_get(bv.ct, i + 1) == n and streq(bv.src, wb_get(bv.ct, i), n, s, n) {
       if wb_get(bv.ct, i + 2) != ib_ct_code(c) { return Option(IbSpan).None }
-      return Option(IbSpan).Some(IbSpan(s = wb_get(bv.ct, i + 3), n = wb_get(bv.ct, i + 4)))
+      return Option(IbSpan).Some(IbSpan(s = wb_get(bv.ct, i + w), n = wb_get(bv.ct, i + w + 1)))
     }
   }
   Option(IbSpan).None
@@ -10973,11 +10984,16 @@ ib_ct_find := fn(bp : ptr(mut IbB), s : usize, n : usize, c : IbCt) -> Option(Ib
 ## The type `typeinfo(X)` asks about, `X` a name: a comptime name's type, a type parameter's argument, or
 ## itself. A struct, enum or brand is taken only where its name means the same in every module, since the
 ## argument was written in another one. `None` for any other scrutinee.
-ib_ct_typeinfo := fn(bp : ptr(mut IbB), a : rt::Arena, sc : ptr(Expr)) -> Option(IbSpan) {
-  src := ib_b_src(bp)
-  x := lower::typeinfo_arg_name(sc, src, a)
+ib_ct_typeinfo := fn(bp : ptr(mut IbB), in out a : rt::Arena, sc : ptr(Expr)) -> Option(IbSpan) {
+  ## Rewritten first, so `typeinfo(f.type)` asks about the member the loop is at.
+  x := lower::typeinfo_arg_name(ib_ct_sub(bp, a, sc), ib_b_src(bp), a)
+  ib_ct_type(bp, IbSpan(s = x.s, n = x.n))
+}
+## The type the name `x` stands for in a comptime query, as `ib_ct_typeinfo` says.
+ib_ct_type := fn(bp : ptr(mut IbB), x : IbSpan) -> Option(IbSpan) {
   if x.n == 0 { return Option(IbSpan).None }
-  mut w := IbSpan(s = x.s, n = x.n)
+  src := ib_b_src(bp)
+  mut w := x
   co : Option(IbSpan) = ib_ct_find(bp, x.s, x.n, IbCt.CtType)
   match co {
     Some(c) => { w = c }
@@ -11025,14 +11041,16 @@ ib_name_decl_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   hits
 }
 ## Build statement list `b` in a scope of its own; `tail`: its last statement's value is the result.
-ib_bs_selected := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : Option(ptr(mut Stmt)), tail : bool) {
+ib_bs_selected := fn(bp : ptr(mut IbB), in out a : rt::Arena, b0 : Option(ptr(mut Stmt)), tail : bool) {
   bv : IbB = deref(bp)
+  mut b := b0
+  if wb_len(bv.ct) != 0 { b = ib_ct_sub_stmts(bp, a, b0) }
   ## What the precheck of an instance left to the selection (`ib_inst_spells_stmt`).
   match bv.gen {
     Some(gp) => { if ib_inst_spells_stmts(bv.src, deref(gp), b) { ib_refuse(bp, Construct.CInstSpell, NyWhy.NwOutside, Option(u64).None); return } }
     None => {}
   }
-  ## A comptime name used anywhere but in a scrutinee is a comptime value the builder does not substitute.
+  ## A comptime name still used after that is a comptime value the builder does not substitute.
   mut i : usize = 0
   while i < wb_len(bv.ct) {
     g := IbGenSub(ns = wb_get(bv.ct, i), nl = wb_get(bv.ct, i + 1), ns2 = 0, nl2 = 0, ns3 = 0, nl3 = 0, t = IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0))
@@ -11051,7 +11069,7 @@ ib_bs_comp_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), 
 }
 ## A `comptime if` condition the builder folds: a kind test `match typeinfo(X) { <Kind>(_) => true; _ =>
 ## false }` (either polarity), and `not`, `and`, `or` over such tests.
-ib_ct_cond := fn(bp : ptr(mut IbB), a : rt::Arena, c : ptr(Expr)) -> Option(bool) {
+ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Option(bool) {
   match deref(c) {
     Expr::Bin(op, l, r) => {
       bo : Option(AstBin) = ib_bin_of(op)
@@ -11097,7 +11115,7 @@ ib_ct_bool_lit := fn(e : ptr(Expr)) -> Option(bool) {
 ## The arm a `comptime match` over `sc` selects: the first whose pattern names the kind of `typeinfo(X)`'s
 ## type (Stdlib appendix §4.1), or the numeric kind of a `Scalar`'s bound kind, else the `_` arm. `None` when
 ## the scrutinee is neither, an arm's pattern is no such name, or no arm is selected.
-ib_ct_select := fn(bp : ptr(mut IbB), a : rt::Arena, sc : ptr(Expr), arms : Option(ptr(mut Arm))) -> Option(ptr(mut Arm)) {
+ib_ct_select := fn(bp : ptr(mut IbB), in out a : rt::Arena, sc : ptr(Expr), arms : Option(ptr(mut Arm))) -> Option(ptr(mut Arm)) {
   src := ib_b_src(bp)
   vn := lower_ctx::var_name_span(sc)
   is_kind := vn.n != 0
@@ -11175,7 +11193,7 @@ ib_ct_bind := fn(bp : ptr(mut IbB), in out a : rt::Arena, sc : ptr(Expr), vs : u
         c = IbCt.CtType
         w = IbSpan(s = u.s, n = u.n)
       }
-      ib_ct_push(bp, a, ns, i - ns, c, w)
+      ib_ct_push(bp, a, ns, i - ns, c, w, IbSpan(s = 0, n = 0))
     }
     k = k + 1
     i = ib_ct_blanks(src, i)
@@ -11188,6 +11206,308 @@ ib_ct_blanks := fn(src : ptr(u8), i0 : usize) -> usize {
   mut i := i0
   while str_at((src + i), 1) == " " { i = i + 1 }
   i
+}
+## `comptime for f in typeinfo(X).fields` over a struct declared without type parameters, and `.variants` over
+## an enum: the body is built once per member, in declaration order, in a scope and a record context of its
+## own (`ir::rec_enter_iter`, the ordinal sema recorded the body under). A scalar has no members, so its body
+## is built zero times. Any other iterated type refuses the function.
+ib_bs_comp_for := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), cvs : usize, cvl : usize, civ : u8, cb : Option(ptr(mut Stmt))) {
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  ia := lower_layout::compfor_iter_arg(src, cvs, cvl)
+  to : Option(IbSpan) = ib_ct_type(bp, IbSpan(s = ia.s, n = ia.n))
+  mut di : i64 = -1
+  match to {
+    Some(t) => {
+      k := lower::comptime_type_kind(t.s, t.n, decls, src)
+      if k == 0 { return }
+      if k == 2 and civ == 0 { di = lower_layout::struct_decl_of(decls, src, t.s, t.n) }
+      if k == 3 and civ != 0 { di = lower_layout::enum_decl_of(decls, src, t.s, t.n) }
+    }
+    None => {}
+  }
+  if di < 0 { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  d : Decl = deref(ib_decl_ptr(decls, usize(di)))
+  if d.is_generic { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
+  lp : ptr(mut Stmt) = ib_ct_loop(bp, h)
+  bv : IbB = deref(bp)
+  mark := wb_len(bv.ct)
+  mut fd := d.fields_head
+  mut k : usize = 0
+  loop {
+    match fd {
+      Some(fdq) => {
+        if ib_b_failed(bp) or ib_b_term(bp) { break }
+        fdd := deref(ast::fld_p(fdq))
+        ## A variant's payload is no type the body can name here.
+        mut t := IbSpan(s = 0, n = 0)
+        if civ == 0 { t = ib_type_span_full(src, fdd.ts, fdd.tl) }
+        if t.n != 0 and not ib_targ_everywhere(decls, src, t.s, t.n) { t = IbSpan(s = 0, n = 0) }
+        ib_ct_push(bp, a, cvs, cvl, IbCt.CtMember, t, IbSpan(s = fdd.ns, n = fdd.nl))
+        ir::rec_enter_iter(lp, Option(ptr(mut Arg)).None, k)
+        ib_bs_selected(bp, a, cb, false)
+        ir::rec_leave()
+        ib_wb_cut(bv.ct, mark)
+        k = k + 1
+        fd = fdd.next
+      }
+      None => { break }
+    }
+  }
+}
+## The statement the parser made for the loop `h`: `h`, or the one `ib_ct_sub_stmt` copied it from, whose
+## address sema's records of its iterations are kept under.
+ib_ct_loop := fn(bp : ptr(mut IbB), h : ptr(mut Stmt)) -> ptr(mut Stmt) {
+  bv : IbB = deref(bp)
+  mut p := h
+  mut i : usize = wb_len(bv.ctl)
+  while i > 0 {
+    i = i - 2
+    ## unchecked-ok: the two words `ib_ct_sub_stmt` pushed from live statement nodes.
+    cp : ptr(mut Stmt) = unchecked bitcast(ptr(mut Stmt), wb_get(bv.ctl, i))
+    ## unchecked-ok: the second word of that pair
+    if cp == p { p = unchecked bitcast(ptr(mut Stmt), wb_get(bv.ctl, i + 1)) }
+  }
+  p
+}
+## ── the comptime names written out ──
+##
+## A statement list built under comptime names is first rewritten with what they stand for, so everything
+## after it builds an ordinary body: a type name becomes the type, `f.name` the member's name as a literal,
+## `f.type` its type, and `v.(f)` the plain `v.<name>` (Comptime §5.4). Only the nodes on the way to such a
+## use are copied, and a copy keeps the records sema wrote for the original in the current context. The
+## list inside a nested comptime statement is left as it is: it is rewritten when it is selected.
+ib_ct_node := fn(in out a : rt::Arena, e : ptr(Expr), x : Expr) -> ptr(Expr) {
+  p := parser::newnode(ptr(a), x)
+  t : VTy = sty_get_cur(e)
+  sty_put_cur(p, t)
+  sp : ir::TySpell = ir::sty_spell_get_cur(e)
+  ir::sty_spell_put_cur(p, sp)
+  p
+}
+ib_ct_sub_opt := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> ptr(Expr) { if expr_present(e) { ib_ct_sub(bp, a, e) } else { e } }
+ib_ct_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> ptr(Expr) {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      co : Option(IbSpan) = ib_ct_find(bp, s, n, IbCt.CtType)
+      match co { Some(t) => { if ib_targ_everywhere(ib_b_decls(bp), ib_b_src(bp), t.s, t.n) { return ib_ct_node(a, e, Expr.Var(t.s, t.n)) } }; None => {} }
+    }
+    Expr::Field(b, fs, fl) => {
+      vn := lower_ctx::var_name_span(b)
+      if vn.n != 0 {
+        mo : Option(IbSpan) = ib_ct_entry(bp, vn.s, vn.n, IbCt.CtMember, 5)
+        match mo {
+          Some(m) => {
+            what := str_at((ib_b_src(bp) + fs), fl)
+            ## The literal has no label of its own, which only the wasm emitter would ask for, and it builds
+            ## no instance.
+            if what == "name" and ib_in_inst(bp) { return ib_ct_node(a, e, Expr.StrLit(m.s, m.n, 0, 0, 0)) }
+            if what == "type" {
+              to : Option(IbSpan) = ib_ct_entry(bp, vn.s, vn.n, IbCt.CtMember, 3)
+              match to { Some(t) => { if t.n != 0 { return ib_ct_node(a, e, Expr.Var(t.s, t.n)) } }; None => {} }
+            }
+            return e
+          }
+          None => {}
+        }
+      }
+      x := ib_ct_sub(bp, a, b)
+      if x != b { return ib_ct_node(a, e, Expr.Field(x, fs, fl)) }
+    }
+    Expr::CompField(b, i) => {
+      vn := lower_ctx::var_name_span(i)
+      if vn.n != 0 {
+        mo : Option(IbSpan) = ib_ct_entry(bp, vn.s, vn.n, IbCt.CtMember, 5)
+        match mo { Some(m) => { x := ib_ct_sub(bp, a, b); return ib_ct_node(a, e, Expr.Field(x, m.s, m.n)) }; None => {} }
+      }
+    }
+    Expr::Bin(op, l, r) => {
+      x := ib_ct_sub(bp, a, l)
+      y := ib_ct_sub(bp, a, r)
+      ## A negation is a subtraction from a recorded zero (#1154), which holds no name and so is not copied.
+      if x != l or y != r { return ib_ct_node(a, e, Expr.Bin(op, x, y)) }
+    }
+    Expr::If(c, t, x) => {
+      c1 := ib_ct_sub(bp, a, c)
+      t1 := ib_ct_sub(bp, a, t)
+      x1 := ib_ct_sub_opt(bp, a, x)
+      if c1 != c or t1 != t or x1 != x { return ib_ct_node(a, e, Expr.If(c1, t1, x1)) }
+    }
+    Expr::Match(sc, arms) => {
+      s1 := ib_ct_sub(bp, a, sc)
+      ar : Option(ptr(mut Arm)) = ib_ct_sub_arms(bp, a, arms)
+      if s1 != sc or not ib_ct_same_arms(ar, arms) { return ib_ct_node(a, e, Expr.Match(s1, ar)) }
+    }
+    Expr::Call(cs, cl, na, ah) => {
+      g : Option(ptr(mut Arg)) = ib_ct_sub_args(bp, a, ah)
+      if not ib_ct_same_args(g, ah) { return ib_ct_node(a, e, Expr.Call(cs, cl, na, g)) }
+    }
+    Expr::StructLit(ss, sl, nf, fh) => {
+      g : Option(ptr(mut Arg)) = ib_ct_sub_args(bp, a, fh)
+      if not ib_ct_same_args(g, fh) { return ib_ct_node(a, e, Expr.StructLit(ss, sl, nf, g)) }
+    }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => {
+      g : Option(ptr(mut Arg)) = ib_ct_sub_args(bp, a, ph)
+      if not ib_ct_same_args(g, ph) { return ib_ct_node(a, e, Expr.EnumLit(es, el, vs, vl, np, g)) }
+    }
+    Expr::ArrayLit(nel, eh) => {
+      g : Option(ptr(mut Arg)) = ib_ct_sub_args(bp, a, eh)
+      if not ib_ct_same_args(g, eh) { return ib_ct_node(a, e, Expr.ArrayLit(nel, g)) }
+    }
+    Expr::AddrOf(x) => { y := ib_ct_sub(bp, a, x); if y != x { return ib_ct_node(a, e, Expr.AddrOf(y)) } }
+    Expr::Deref(x) => { y := ib_ct_sub(bp, a, x); if y != x { return ib_ct_node(a, e, Expr.Deref(y)) } }
+    Expr::Try(x) => { y := ib_ct_sub(bp, a, x); if y != x { return ib_ct_node(a, e, Expr.Try(y)) } }
+    Expr::Unchecked(x) => { y := ib_ct_sub(bp, a, x); if y != x { return ib_ct_node(a, e, Expr.Unchecked(y)) } }
+    Expr::Bitcast(x, ts, tl) => { y := ib_ct_sub(bp, a, x); if y != x { return ib_ct_node(a, e, Expr.Bitcast(y, ts, tl)) } }
+    Expr::Index(b, ix) => {
+      x := ib_ct_sub(bp, a, b)
+      y := ib_ct_sub(bp, a, ix)
+      if x != b or y != ix { return ib_ct_node(a, e, Expr.Index(x, y)) }
+    }
+    Expr::Slice(b, lo, hi) => {
+      x := ib_ct_sub(bp, a, b)
+      y := ib_ct_sub_opt(bp, a, lo)
+      z := ib_ct_sub_opt(bp, a, hi)
+      if x != b or y != lo or z != hi { return ib_ct_node(a, e, Expr.Slice(x, y, z)) }
+    }
+    ## A `loop` and a function value holding a comptime name are refused with the name still in them.
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+  }
+  e
+}
+ib_ct_same_args := fn(x : Option(ptr(mut Arg)), y : Option(ptr(mut Arg))) -> bool {
+  match x {
+    Some(xp) => { match y { Some(yp) => { return xp == yp }; None => { return false } } }
+    None => { return not arg_any(y) }
+  }
+}
+ib_ct_sub_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, ah : Option(ptr(mut Arg))) -> Option(ptr(mut Arg)) {
+  match ah {
+    Some(gq) => {
+      g := deref(arg_p(gq))
+      x := ib_ct_sub(bp, a, g.e)
+      nx : Option(ptr(mut Arg)) = ib_ct_sub_args(bp, a, g.next)
+      if x == g.e and ib_ct_same_args(nx, g.next) { return ah }
+      Option(ptr(mut Arg)).Some(parser::gnode(ptr(a), Arg(e = x, next = nx)))
+    }
+    None => { ah }
+  }
+}
+ib_ct_same_arms := fn(x : Option(ptr(mut Arm)), y : Option(ptr(mut Arm))) -> bool {
+  match x {
+    Some(xp) => { match y { Some(yp) => { return xp == yp }; None => { return false } } }
+    None => { return not ast::arm_any(y) }
+  }
+}
+ib_ct_sub_arms := fn(bp : ptr(mut IbB), in out a : rt::Arena, arms : Option(ptr(mut Arm))) -> Option(ptr(mut Arm)) {
+  match arms {
+    Some(mq) => {
+      m := deref(ast::arm_p(mq))
+      nx : Option(ptr(mut Arm)) = ib_ct_sub_arms(bp, a, m.next)
+      bs : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, m.body_stmts)
+      ## An arm with a statement body has a dummy expression.
+      x := if stmt_any(m.body_stmts) { m.body } else { ib_ct_sub_opt(bp, a, m.body) }
+      if x == m.body and ib_ct_same_stmts(bs, m.body_stmts) and ib_ct_same_arms(nx, m.next) { return arms }
+      Option(ptr(mut Arm)).Some(parser::anode(ptr(a), Arm(wild = m.wild, lit = m.lit, body = x, next = nx, vs = m.vs, vl = m.vl, binds_head = m.binds_head, body_stmts = bs, hi = m.hi, braced = m.braced)))
+    }
+    None => { arms }
+  }
+}
+ib_ct_same_stmts := fn(x : Option(ptr(mut Stmt)), y : Option(ptr(mut Stmt))) -> bool {
+  match x {
+    Some(xp) => { match y { Some(yp) => { return xp == yp }; None => { return false } } }
+    None => { return not stmt_any(y) }
+  }
+}
+ib_ct_sub_stmts := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : Option(ptr(mut Stmt))) -> Option(ptr(mut Stmt)) {
+  match b {
+    Some(hq) => {
+      n0 : Option(ptr(mut Stmt)) = stmt_next(hq)
+      n1 : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, n0)
+      h1 := ib_ct_sub_stmt(bp, a, hq, n1, not ib_ct_same_stmts(n0, n1))
+      if h1 == hq { return b }
+      Option(ptr(mut Stmt)).Some(h1)
+    }
+    None => { b }
+  }
+}
+## Statement `h` rewritten, `nx` after it; `h` itself when nothing in it changed and `moved` is false.
+ib_ct_sub_stmt := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), nx : Option(ptr(mut Stmt)), moved : bool) -> ptr(mut Stmt) {
+  st := deref(stmt_p(Stmt, h))
+  match st {
+    Stmt::Assign(ns, nl, v, n0) => { x := ib_ct_sub(bp, a, v); if moved or x != v { return ib_ct_stmt(bp, a, h, Stmt.Assign(ns, nl, x, nx)) } }
+    Stmt::While(c, b, n0) => {
+      x := ib_ct_sub(bp, a, c)
+      y : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, b)
+      if moved or x != c or not ib_ct_same_stmts(y, b) { return ib_ct_stmt(bp, a, h, Stmt.While(x, y, nx)) }
+    }
+    Stmt::FieldAssign(bns, bnl, fns, fnl, v, n0) => { x := ib_ct_sub(bp, a, v); if moved or x != v { return ib_ct_stmt(bp, a, h, Stmt.FieldAssign(bns, bnl, fns, fnl, x, nx)) } }
+    Stmt::Return(v, n0) => { x := ib_ct_sub_opt(bp, a, v); if moved or x != v { return ib_ct_stmt(bp, a, h, Stmt.Return(x, nx)) } }
+    Stmt::If(c, th, el, n0) => {
+      x := ib_ct_sub(bp, a, c)
+      y : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, th)
+      z : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, el)
+      if moved or x != c or not ib_ct_same_stmts(y, th) or not ib_ct_same_stmts(z, el) { return ib_ct_stmt(bp, a, h, Stmt.If(x, y, z, nx)) }
+    }
+    Stmt::Match(sc, arms, n0) => {
+      x := ib_ct_sub(bp, a, sc)
+      y : Option(ptr(mut Arm)) = ib_ct_sub_arms(bp, a, arms)
+      if moved or x != sc or not ib_ct_same_arms(y, arms) { return ib_ct_stmt(bp, a, h, Stmt.Match(x, y, nx)) }
+    }
+    Stmt::For(fns, fnl, lo, hi, b, n0) => {
+      x := ib_ct_sub_opt(bp, a, lo)
+      y := ib_ct_sub_opt(bp, a, hi)
+      z : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, b)
+      if moved or x != lo or y != hi or not ib_ct_same_stmts(z, b) { return ib_ct_stmt(bp, a, h, Stmt.For(fns, fnl, x, y, z, nx)) }
+    }
+    Stmt::DerefAssign(p, v, n0) => {
+      x := ib_ct_sub(bp, a, p)
+      y := ib_ct_sub(bp, a, v)
+      if moved or x != p or y != v { return ib_ct_stmt(bp, a, h, Stmt.DerefAssign(x, y, nx)) }
+    }
+    Stmt::IndexAssign(b, ix, v, n0) => {
+      x := ib_ct_sub(bp, a, b)
+      y := ib_ct_sub(bp, a, ix)
+      z := ib_ct_sub(bp, a, v)
+      if moved or x != b or y != ix or z != v { return ib_ct_stmt(bp, a, h, Stmt.IndexAssign(x, y, z, nx)) }
+    }
+    Stmt::IndexFieldAssign(b, ix, fs, fl, v, n0) => {
+      x := ib_ct_sub(bp, a, b)
+      y := ib_ct_sub(bp, a, ix)
+      z := ib_ct_sub(bp, a, v)
+      if moved or x != b or y != ix or z != v { return ib_ct_stmt(bp, a, h, Stmt.IndexFieldAssign(x, y, fs, fl, z, nx)) }
+    }
+    Stmt::FieldPathAssign(pl, v, n0) => {
+      x := ib_ct_sub(bp, a, pl)
+      y := ib_ct_sub(bp, a, v)
+      if moved or x != pl or y != v { return ib_ct_stmt(bp, a, h, Stmt.FieldPathAssign(x, y, nx)) }
+    }
+    Stmt::Loop(b, n0) => { y : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, b); if moved or not ib_ct_same_stmts(y, b) { return ib_ct_stmt(bp, a, h, Stmt.Loop(y, nx)) } }
+    Stmt::Break(v, d, n0) => { x := ib_ct_sub_opt(bp, a, v); if moved or x != v { return ib_ct_stmt(bp, a, h, Stmt.Break(x, d, nx)) } }
+    Stmt::Continue(d, n0) => { if moved { return ib_ct_stmt(bp, a, h, Stmt.Continue(d, nx)) } }
+    Stmt::ExprStmt(e, n0) => { x := ib_ct_sub(bp, a, e); if moved or x != e { return ib_ct_stmt(bp, a, h, Stmt.ExprStmt(x, nx)) } }
+    Stmt::Unchecked(b, n0) => { y : Option(ptr(mut Stmt)) = ib_ct_sub_stmts(bp, a, b); if moved or not ib_ct_same_stmts(y, b) { return ib_ct_stmt(bp, a, h, Stmt.Unchecked(y, nx)) } }
+    Stmt::CompIf(c, th, el, n0) => { if moved { return ib_ct_stmt(bp, a, h, Stmt.CompIf(c, th, el, nx)) } }
+    Stmt::CompFor(vs, vl, iv, b, n0) => { if moved { return ib_ct_stmt(bp, a, h, Stmt.CompFor(vs, vl, iv, b, nx)) } }
+    Stmt::CompMatch(sc, arms, n0) => { if moved { return ib_ct_stmt(bp, a, h, Stmt.CompMatch(sc, arms, nx)) } }
+    Stmt::CompForRange(vs, vl, lo, hi, b, n0) => { if moved { return ib_ct_stmt(bp, a, h, Stmt.CompForRange(vs, vl, lo, hi, b, nx)) } }
+    Stmt::AllocWith(e, b, n0) => { if moved { return ib_ct_stmt(bp, a, h, Stmt.AllocWith(e, b, nx)) } }
+  }
+  h
+}
+## The copy `x` of statement `h`, remembered for `ib_ct_loop`.
+ib_ct_stmt := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), x : Stmt) -> ptr(mut Stmt) {
+  p := parser::snode(ptr(a), x)
+  bv : IbB = deref(bp)
+  ## unchecked-ok: two live statement nodes kept as words, read back by `ib_ct_loop` alone.
+  k0 := wb_push(bv.ctl, a, unchecked bitcast(usize, p))
+  ## unchecked-ok: the second word of that pair
+  k1 := wb_push(bv.ctl, a, unchecked bitcast(usize, h))
+  p
+}
+ib_in_inst := fn(bp : ptr(mut IbB)) -> bool {
+  bv : IbB = deref(bp)
+  match bv.gen { Some(gp) => { true }; None => { false } }
 }
 ## Whether the function being built is a `@convert` one. Its UNCHECKED instance has callers
 ## (`ib_call_brand_convert`), and a target with only one copy of the function would give them the checked
@@ -11873,7 +12193,7 @@ ib_b_new := fn(f : ptr(mut IrFn), p : IrProg, src : ptr(u8), decls : ptr(rt::Vec
       lexit = wb_new(a, 8), lcont = wb_new(a, 8), lres = wb_new(a, 8), lhasres = wb_new(a, 8), lbroken = wb_new(a, 8),
       unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
       fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di,
-      gen = Option(ptr(IbGenSub)).None, syn = wb_new(a, 8), ct = wb_new(a, 8))
+      gen = Option(ptr(IbGenSub)).None, syn = wb_new(a, 8), ct = wb_new(a, 8), ctl = wb_new(a, 8))
 }
 ## The body of `d` into `f`, its parameters already bound in `bp`: the statements, the tail and the
 ## return, then `f` joins `p`. Shared by a plain function (`ib_build_one`) and a generic instance
@@ -12415,8 +12735,8 @@ ib_inst_spells_stmt := fn(src : ptr(u8), g : IbGenSub, h : ptr(mut Stmt)) -> boo
     Stmt::Match(scr, arms, nx) => { ib_inst_spells(src, g, scr) or ib_inst_spells_arms(src, g, arms) }
     Stmt::IndexFieldAssign(fb, fix, ffs, ffl, fv, nx) => { ib_inst_spells(src, g, fb) or ib_inst_spells(src, g, fix) or ib_inst_spells(src, g, fv) }
     ## The list a comptime statement selects is asked when it is built (`ib_bs_selected`).
-    Stmt::CompIf | Stmt::CompMatch => { false }
-    Stmt::CompFor | Stmt::CompForRange | Stmt::AllocWith => { true }
+    Stmt::CompIf | Stmt::CompMatch | Stmt::CompFor => { false }
+    Stmt::CompForRange | Stmt::AllocWith => { true }
   }
 }
 ib_inst_spells_arms := fn(src : ptr(u8), g : IbGenSub, arms : Option(ptr(mut Arm))) -> bool {

@@ -1644,6 +1644,15 @@ type parameter, a type, or the type an outer arm bound; the numeric kind of a `S
 a use of a bound name anywhere but in a nested `comptime match`. A condition is the value of the selected
 arm, which the legacy emitters read wrongly when the first arm is `false` (#2367).
 
+**Slice 14 (`comptime for` over a type's members).** The loop over the `.fields` of a struct without type
+parameters, or the `.variants` of an enum, is built as one copy of its body per member, in declaration order,
+each in a scope and a record context of its own (`ir::rec_enter_iter`). A scalar has no members, so its body
+is built zero times. Before a copy is built, the comptime names in it are written out (`ib_ct_sub`): `f.type`
+becomes the member's type, `f.name` its name as a literal, `v.(f)` the plain field `v.<name>`. What follows
+sees an ordinary body, and a name still left in it refuses the function. Loops nest: every enclosing variable
+keeps its member, where the legacy x86_64 emitter holds one at a time (#2371) and reads `f.name` as an empty
+`str` (#2373). Tuple components, array elements, ranges and packs are not built yet.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
