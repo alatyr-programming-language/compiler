@@ -5,7 +5,7 @@
 ##
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
-## and this file is a DESCENDANT of `lower`. Everything it does not import — `streq`, `decl_at`,
+## and this file is a DESCENDANT of `lower`. Everything it does not import — `streq`,
 ## `decl_get`, `ret_call_target`, `generic_decl_of`, the `LocalTypeSpan` TYPE — binds `lower.al`'s OWN
 ## declaration through the ancestor chain (Modules §3 for values, TYPE-ANCESTOR for types).
 ##
@@ -28,7 +28,7 @@ stmt_next := ast::stmt_next
 local_type_span := ast::local_type_span
 (Arg, Decl, Expr, Param, Stmt) := ast
 param_any := ast::param_any
-(CSpan, arg_expr_at, var_name_span) := lower_ctx
+(CSpan, arg_expr_at, decl_at, var_name_span) := lower_ctx
 (base_type_name, enum_decl_of, enum_inst_words, struct_decl_of, struct_words, typearg_at) := lower_layout
 
 

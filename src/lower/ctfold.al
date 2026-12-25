@@ -6,7 +6,7 @@
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
 ## and this file is a DESCENDANT of `lower`. Every UNQUALIFIED name it does not import — `streq`,
-## `decl_at`, `module_const_value`, `guard_resolve_tp`, `size_of_type_span`, and the `BUILD_FLAGS_P`/
+## `module_const_value`, `guard_resolve_tp`, `size_of_type_span`, and the `BUILD_FLAGS_P`/
 ## `BUILD_FLAGS_N` globals — binds `lower.al`'s OWN declaration through the ancestor chain (Modules §3
 ## for values, TYPE-ANCESTOR for types).
 ##
@@ -40,7 +40,7 @@ param_any := ast::param_any
 stmt_p := ast::stmt_p
 (Arg, Decl, Expr, Param, Stmt) := ast
 (push_str, push_int) := strbuf
-(CSpan, LCtx, arg_expr_at, var_name_span) := lower_ctx
+(CSpan, LCtx, arg_expr_at, decl_at, var_name_span) := lower_ctx
 (base_type_name, ct_bind_depth, ct_bound_value, enum_decl_of, struct_decl_of, typearg_at) := lower_layout
 (EX_VALUE_DEPTH, RangeGuard, ct_bound_w, ct_range_arith, ct_range_guard, opt_i64_is_some, opt_i64_or, CT_UNROLL_BUDGET, ct_range_count, ct_range_w) := lower_layout
 ## moved to `lower_layout` so sema reads a `comptime for` header the way this lowering does (docs/ir-slice-1.md §8.4)
