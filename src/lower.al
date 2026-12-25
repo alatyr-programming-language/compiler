@@ -16609,7 +16609,7 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
   ## No spelling: the value type alone. It cannot tell a brand from its representation, so an integer,
   ## `bool` or float value meets only a kernel parameter of that class.
   g : ir::Sgn = vt.sg
-  osg := match g { SgS => { true }; SgU | SgNone => { false } }
+  osg := ir::sgn_eq(g, ir::Sgn.SgS)
   match c {
     VcInt => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = vt.bytes, signed = osg), pi)) }
     VcBool => { return convert_acc(pagg == false and pt == "bool") }

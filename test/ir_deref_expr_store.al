@@ -5,7 +5,7 @@
 Cell := struct { v : i64, next : Option(ptr(mut Cell)) }
 Big := struct { a : i64, link : Option(ptr(mut Cell)), b : u8, ok : bool, tail : str }
 Ev := enum { Off, On(i64), Two(i64, u64) }
-Slot := struct { ns : i64, kind : u8, mode : u8, at : usize, on : bool }
+Slot := struct { ns : usize, kind : u8, mode : u8, at : usize, on : bool }
 Log := struct { n : u64 }
 bump := fn(l : ptr(mut Log), by : u64) -> i64 { l.n = l.n * 10 + by; i64(by) }
 pick := fn(l : ptr(mut Log), c : ptr(mut Cell)) -> ptr(mut Cell) { t := bump(l, 1); c }
@@ -45,7 +45,7 @@ big := fn(b : ptr(mut Big), c : ptr(mut Cell)) {
 later := fn(l : ptr(mut Log), c : ptr(mut Cell)) { defer { c.v = c.v - 100 }; order(l, c) }
 ## `kind` and `mode` share a word: the pointee is stored as its whole §6.1 image
 slot := fn(s : ptr(mut Slot)) -> ptr(mut Slot) { s }
-reslot := fn(s : ptr(mut Slot), x : Slot, k : u8) { deref(slot(s)) = x; deref(slot(s)) = Slot(ns = 0 - 3, kind = k, mode = x.mode, at = x.at + 1, on = not x.on) }
+reslot := fn(s : ptr(mut Slot), x : Slot, k : u8) { deref(slot(s)) = x; deref(slot(s)) = Slot(ns = x.ns * 3, kind = k, mode = x.mode, at = x.at + 1, on = not x.on) }
 link_v := fn(b : ptr(Big)) -> i64 { match b.link { Some(q) => { deref(q).v }; None => { 0 } } }
 main := fn() -> i64 {
   mut l := Log(n = 0)
@@ -76,7 +76,7 @@ main := fn() -> i64 {
   if b.tail.len != 4 or b.tail != "tail" { return 11 }
   mut z := Slot(ns = 1, kind = 2, mode = 3, at = 4, on = true)
   reslot(ptr(mut z), Slot(ns = 9, kind = 8, mode = 250, at = 70, on = false), 200)
-  if z.ns != 0 - 3 or z.kind != 200 or z.mode != 250 or z.at != 71 or not z.on { return 14 }
+  if z.ns != 27 or z.kind != 200 or z.mode != 250 or z.at != 71 or not z.on { return 14 }
   later(ptr(mut l), ptr(mut c2))
   if l.n != 12112 or c2.v != 0 - 107 { return 13 }
   42

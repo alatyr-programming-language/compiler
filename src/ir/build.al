@@ -6407,6 +6407,11 @@ ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
   ## for #909.
   vwo : Option(IbView) = ib_view_place(bp, a, b)
   match vwo { Some(vw) => { return ib_bx_view_field(bp, a, e, vw, fs, fl) }; None => {} }
+  ## #2001: `r.name.len` over the `str` field of a struct local: the pair copied out, then its word.
+  if lower_layout::ex_is_field(b) and ib_is_view_expr(bp, a, b) {
+    wo : Option(IbVObj) = ib_view_value(bp, a, b, Option(IbVEl).Some(ib_str_el()))
+    match wo { Some(w) => { return ib_bx_view_field(bp, a, e, ib_view_at(w.fr, ib_vobj_el(w)), fs, fl) }; None => { return Option(VRegId).None } }
+  }
   apo : Option(IbArrAt) = ib_arr_place(bp, a, b)
   match apo {
     Some(ap) => {

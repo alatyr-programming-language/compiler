@@ -6505,7 +6505,7 @@ wat_defer_push_block := fn(head : Option(ptr(mut Stmt))) {
 ## Replay the pending defer actions with stack index in [base, top), LIFO (highest index first) — the
 ## cleanup emission shared by every exit path. Emission ONLY: the caller decides whether the entries
 ## are popped (a scope end) or kept (a jump — the fall-through path still owes them).
-wat_defer_drain := fn(top : i64, base : i64, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, fn_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
+wat_defer_drain := fn(top : usize, base : usize, in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, fn_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
   if WAT_DEF_OVF { push_str(sb, "    (unreachable) (; defer stack overflow (wasm: >64 live defers) ;)\n") }
   mut k := top
   while k > base {

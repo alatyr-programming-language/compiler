@@ -6663,7 +6663,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
       run_out = manifest_target_artifact(a, rep, run_name, selected_profile)
       keep_run_artifact = true
     }
-    return build_and_run(a, run_out, keep_run_artifact, sb.data, sb.len, paths, entry_sym, spb, cmd, run_arg_first, n)
+    return build_and_run(a, run_out, keep_run_artifact, rt::sb_addr(sb), sb.len, paths, entry_sym, spb, cmd, run_arg_first, n)
   }
   if mode == 6 {
     ## manifest-driven build: artifact at `<pkgdir>/<target_dir>/<output>` (the dir is created;
@@ -6692,9 +6692,9 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     }
     mut build_rc : usize = 0
     if artifact_kind == "object" or artifact_kind == "static_lib" or artifact_kind == "shared_lib" {
-      build_rc = emit_library_artifact(a, artifact_kind, outp, sb.data, sb.len, libnames, anyd, lflags)
+      build_rc = emit_library_artifact(a, artifact_kind, outp, rt::sb_addr(sb), sb.len, libnames, anyd, lflags)
     } else {
-      build_rc = link_exe_split(a, outp, paths, sb.data, sb.len, spb, entry_sym, libnames, anyd, lflags)
+      build_rc = link_exe_split(a, outp, paths, rt::sb_addr(sb), sb.len, spb, entry_sym, libnames, anyd, lflags)
     }
     if is_pkg and build_rc == 0 {
       if CLI_VERBOSE { manifest_build_verbose(mpath, selected_profile, outp, paths) }
@@ -6707,5 +6707,5 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     return build_rc
   }
   out := arg_at(cmd, oi)
-  return link_exe_split(a, out, paths, sb.data, sb.len, spb, "_start", "", false, "")
+  return link_exe_split(a, out, paths, rt::sb_addr(sb), sb.len, spb, "_start", "", false, "")
 }

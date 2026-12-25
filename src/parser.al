@@ -1193,7 +1193,7 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
     sinfo := scan_string(pc.src + wt.start + 1, sspan)
     if not sinfo.ok { reject_at(pc, "selfhost: string literal is not valid UTF-8 (including its escapes) — Grammar §2.4", wt.start) }
     slnode := newnode(pc.arena, Expr.StrLit(wt.start + 1, sinfo.len, slbl, 0, 0))
-    lit = i64(slnode)
+    lit = i64(unchecked bitcast(usize, slnode))   ## unchecked-ok: a string pattern keeps its literal node by address
     w = 4
     pc.idx = pc.idx + 1
   }

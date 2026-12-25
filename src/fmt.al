@@ -845,11 +845,12 @@ fmt_structlit_names_ok := fn(src : ptr(u8), fopen : usize, ah : Option(ptr(mut A
 ## work here, because a `u64` holding a high-bit value compares SIGNED under the current lower (see
 ## `18446744073709551615 < 10` is true today), which is also what makes this whole path
 ## necessary. Unsigned `/` and `%` are correct, so the split is exact.
-fmt_push_uint := fn(in out sb : rt::StrBuf, n : usize) {
+fmt_push_uint := fn(in out sb : rt::StrBuf, n : usize) -> usize {
   hi := n / 10
   lo := n % 10
   d1 := push_int(sb, i64(hi))
   d2 := push_int(sb, i64(lo))
+  return d1 + d2
 }
 
 ## Locate the first occurrence of `w` (`wl` bytes) as a WHOLE identifier in `[0, len)` — neither
