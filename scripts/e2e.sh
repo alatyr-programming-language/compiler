@@ -10780,6 +10780,9 @@ ir_cross ir_deref_expr_store 42 whole payload infer
 ir_cross ir_deref_expr_store 42 pick same slot score link_v
 ir_deref_call_store_test
 ir_deref_branch_store_test
+## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
+run ir_str_order 42
+check_ir_took ir_str_order lt le gt ge all ident pick main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and

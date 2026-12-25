@@ -1187,6 +1187,7 @@ ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstB
   cc : Cc = ib_bin_cc(b)
   ## IR-36: an equality over views compares content, not words.
   if ib_bin_is_eqne(b) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_eq(bp, a, e, b, l, r) }
+  if cc_is_ordering(cc) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_order(bp, a, e, cc, l, r) }
   lt : VTy = sty_get_cur(l)
   rt2 : VTy = sty_get_cur(r)
   mut lv : VRegId = VRegId(0)
@@ -7840,6 +7841,67 @@ ib_bx_str_eq := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : A
   ib_mov(bp, a, neg, t1)
   ib_plain(bp, a, Op.OpEnd)
   Option(VRegId).Some(neg)
+}
+## `a < b`, `<=`, `>`, `>=` of two `str` views (Stdlib appendix §2.6 `Ord`, §3.6): lexicographic over the
+## bytes, each compared unsigned; where one is a prefix of the other, the shorter is the lesser. Both
+## operands are evaluated, left then right, then the two words the predicate compares are chosen: the
+## lengths, unless a byte differs, and then those bytes:
+##   ca = la; cb = lb; i = 0
+##   block X { loop T { if i >= la { br X }; if i >= lb { br X }
+##     if load u8 [gep pa, i, 1] != load u8 [gep pb, i, 1] { ca = that; cb = that; br X }; i = i + 1; br T } }
+##   ca <cc> cb, unsigned
+## Both guards hold at each read, so the reads are in the views and `i + 1` cannot overflow (V10). A view
+## of anything but `str` is refused.
+ib_bx_str_order := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cc : Cc, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
+  lo : Option(IbStrW) = ib_str_words(bp, a, e, l, Option(IbVEl).None)
+  mut lw : IbStrW = IbStrW(p = VRegId(0), n = VRegId(0))
+  match lo { Some(x) => { lw = x }; None => { return Option(VRegId).None } }
+  ro : Option(IbStrW) = ib_str_words(bp, a, e, r, Option(IbVEl).Some(ib_str_el()))
+  mut rw : IbStrW = lw
+  match ro { Some(y) => { rw = y }; None => { return Option(VRegId).None } }
+  f := ib_b_f(bp)
+  u := ib_ks_i64(Sgn.SgU)
+  ca := ib_fresh(bp, a, u)
+  cb := ib_fresh(bp, a, u)
+  ib_mov(bp, a, ca, lw.n)
+  ib_mov(bp, a, cb, rw.n)
+  iv := ib_konst(bp, a, u, 0)
+  lx := new_label(f)
+  lt := new_label(f)
+  i1 := e_open(f, a, Op.OpBlock, lx)
+  i2 := e_open(f, a, Op.OpLoop, lt)
+  ib_str_order_guard(bp, a, iv, lw.n, lx)
+  ib_str_order_guard(bp, a, iv, rw.n, lx)
+  byte := IbFld(off = ByteOff(0), ty = Kty.KI8, sg = Sgn.SgU, be = false)
+  qa := ib_gep(bp, a, lw.p, iv, 1)
+  xa := ib_load_at(bp, a, o_vreg(qa), byte)
+  qb := ib_gep(bp, a, rw.p, iv, 1)
+  xb := ib_load_at(bp, a, o_vreg(qb), byte)
+  diff := ib_fresh(bp, a, ib_bool_ks())
+  i3 := e_cmp(f, a, Cc.CcNe, Sgn.SgNone, Kty.KI8, diff, o_vreg(xa), o_vreg(xb))
+  ib_open_if(bp, a, diff)
+  wa := ib_ext_to(bp, a, xa, u)
+  wb := ib_ext_to(bp, a, xb, u)
+  ib_mov(bp, a, ca, wa)
+  ib_mov(bp, a, cb, wb)
+  ib_br(bp, a, lx)
+  ib_plain(bp, a, Op.OpElse)
+  ib_plain(bp, a, Op.OpEnd)
+  step := ib_proven(bp, a, Op.OpAdd, u, iv, o_imm(1))
+  ib_mov(bp, a, iv, step)
+  ib_br(bp, a, lt)
+  ib_plain(bp, a, Op.OpEnd)
+  ib_plain(bp, a, Op.OpEnd)
+  res := ib_fresh(bp, a, ib_bool_ks())
+  i4 := e_cmp(f, a, cc, Sgn.SgU, Kty.KI64, res, o_vreg(ca), o_vreg(cb))
+  Option(VRegId).Some(res)
+}
+## `if i >= n { br X }` of the loop above.
+ib_str_order_guard := fn(bp : ptr(mut IbB), in out a : rt::Arena, iv : VRegId, n : VRegId, lx : LabelId) {
+  f := ib_b_f(bp)
+  done := ib_fresh(bp, a, ib_bool_ks())
+  i1 := e_cmp(f, a, Cc.CcGe, Sgn.SgU, Kty.KI64, done, o_vreg(iv), o_vreg(n))
+  i2 := e_br(f, a, Op.OpBrIf, o_vreg(done), lx)
 }
 ib_bin_is_eq := fn(b : AstBin) -> bool {
   match b {

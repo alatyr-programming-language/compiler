@@ -936,6 +936,10 @@ stored in its own words (`ib_bs_deref_prefix_store`, `ib_prefix_agg`).
 A record that names a generic declaration names it by position in the list sema checked, which the driver
 edits afterwards; the builder reads it in the copy the driver kept (`sema::set_checked_decls`).
 
+`<`, `<=`, `>` and `>=` over two `str` views (#2392, Stdlib appendix §2.6) are a loop to the first byte that
+differs, then one unsigned comparison: of those two bytes, or of the lengths when one view is a prefix of
+the other (`ib_bx_str_order`). A view of another element type is refused.
+
 A **qualified callee** (`m::f(…)`) that the front half did not rewrite to a declaration's name span is
 taken from the resolver x86's own call emission uses, `lower::resolve_callee_idx`, which is what
 `emit_mangled_call` binds the path to (#1744). That happens on x86, in the compiler's own build, in
