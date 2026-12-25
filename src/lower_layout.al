@@ -1598,6 +1598,42 @@ pub arr_type_lit_len := fn(src : ptr(u8), ts : usize, tl : usize) -> Option(u64)
 
 ## `parse_arr_len` — the historical 0-for-absent answer over `arr_type_lit_len`, for the callers that
 ## test `> 0` (x86's `lower`, re-bound there, and sema since e4). The one reading is `arr_type_lit_len`.
+## How many members the type `[ts, ts+tl)` reflects: a struct's fields, an enum's variants, a tuple's
+## components, an array's length (Comptime §4, Stdlib appendix §4.1). `None` for a type without a member
+## list, an unbound type parameter included, and for an array whose length is no literal. The one count
+## behind `typeinfo(X).fields.len`, `.variants.len` and `.n` in every position.
+pub type_member_count := fn(ts0 : usize, tl0 : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> Option(i64) {
+  if tl0 == 0 { return Option(i64).None }
+  u := targ_unalias(decls, src, ts0, tl0)
+  ts := u.s
+  tl := u.n
+  if str_at((src + ts), 1) == "[" {
+    no : Option(u64) = arr_type_lit_len(src, ts, tl)
+    match no { Some(n) => { return Option(i64).Some(i64(n)) }; None => { return Option(i64).None } }
+  }
+  mut n : i64 = 0
+  if str_at((src + ts), 1) == "(" {
+    while typearg_at(src, ts, 0, usize(n)).n != 0 { n += 1 }
+    return Option(i64).Some(n)
+  }
+  b := base_type_name(src, ts, tl)
+  mut di := struct_decl_of(decls, src, b.s, b.n)
+  if di < 0 { di = enum_decl_of(decls, src, b.s, b.n) }
+  if di < 0 { return Option(i64).None }
+  d := deref(decl_get(decls, usize(di)))
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(q) => {
+        n += 1
+        fd := deref(fld_p(q))
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  Option(i64).Some(n)
+}
 pub parse_arr_len := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
   no : Option(u64) = arr_type_lit_len(src, ts, tl)
   match no { Some(n) => { usize(n) }; None => { 0 } }
@@ -4050,67 +4086,8 @@ pub lit_arith_i64 := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
 
 ## ─── The TYPE-CLASSIFICATION tables, shared by every backend ────────────────
 ##
-## Seven questions about what KIND of thing a type name denotes, each answered identically by all
-## three backends and each a pure language decision — the comptime `TypeInfo` kind codes, the
-## numeric-kind codes, "is this an aggregate", "is this a plain struct", "is this a scalar". 21
-## copies become 7. The kind CODES are a wire format shared with the x86_64 lower and with
-## `comptime`, so a copy that drifts by one integer is a silently wrong `TypeInfo` answer, not a
-## build failure — which is exactly why they must not be copies.
-##
-## Named `ct_*` (matching this module's existing `ct_bind_push`/`ct_bound_value`) rather than
-## `comptime_*`, and `ty_is_scalar` rather than `type_is_scalar`, because `lower`, `lower/ctfold` and
-## `lower/mono` already declare those spellings. Two same-named declarations in sibling modules turn
-## a BARE call somewhere else in the tree from "unique, therefore lenient" into something else; a
-## distinct name removes that whole question.
-
-## The comptime `TypeInfo.kind` code for the VARIANT NAME `[vs, vs+vl)` (`Struct` -> 2, `Enum` -> 3,
-## `Array` -> 5, `Scalar` -> 0, `Brand` -> 6, `Tuple` -> 7), or -1 when the name is not one of them.
-pub ct_kind_of_name := fn(src : ptr(u8), vs : usize, vl : usize) -> i64 {
-  nm := str_at((src + vs), vl)
-  if nm == "Struct" { return 2 }
-  if nm == "Enum" { return 3 }
-  if nm == "Array" { return 5 }
-  if nm == "Scalar" { return 0 }
-  if nm == "Brand" { return 6 }
-  if nm == "Tuple" { return 7 }
-  return 0 - 1
-}
-
-## The comptime NUMERIC-kind code for the variant name `[vs, vs+vl)` (`Bool` -> 1, `Char` -> 2,
-## `Int` -> 3, `Float` -> 4), or -1.
-pub ct_num_kind_of_name := fn(src : ptr(u8), vs : usize, vl : usize) -> i64 {
-  nm := str_at((src + vs), vl)
-  if nm == "Bool" { return 1 }
-  if nm == "Char" { return 2 }
-  if nm == "Int" { return 3 }
-  if nm == "Float" { return 4 }
-  return 0 - 1
-}
-
-## The comptime NUMERIC-kind code of the SCALAR type named `[its, its+itl)`: `bool` -> 1,
-## `char` -> 2, a signed integer -> 3, a float -> 4, anything else (including the empty span) -> 0.
-pub ct_scalar_num_kind := fn(its : usize, itl : usize, src : ptr(u8)) -> i64 {
-  if itl == 0 { return 0 }
-  nm := str_at((src + its), itl)
-  if nm == "bool" { return 1 }
-  if nm == "char" { return 2 }
-  if nm == "i8" or nm == "i16" or nm == "i32" or nm == "i64" or nm == "isize" { return 3 }
-  if nm == "f32" or nm == "f64" { return 4 }
-  return 0
-}
-
-## The comptime `TypeInfo.kind` code of the TYPE TEXT `[its, its+itl)`: a leading `[` is an array
-## (5), a leading `(` a tuple (7), a declared struct 2, a declared enum 3, anything else scalar (0);
-## an empty span is -1 ("unknown"), never 0.
-pub ct_type_kind := fn(its : usize, itl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
-  if itl == 0 { return 0 - 1 }
-  if str_at((src + its), 1) == "[" { return 5 }
-  if str_at((src + its), 1) == "(" { return 7 }
-  bn := base_type_name(src, its, itl)
-  if struct_decl_of(decls, src, bn.s, bn.n) >= 0 { return 2 }
-  if enum_decl_of(decls, src, bn.s, bn.n) >= 0 { return 3 }
-  return 0
-}
+## What kind of thing a type name denotes — an aggregate, a plain struct, a scalar — answered once for
+## every backend. The comptime `TypeInfo` case of a type is `ct_reflect::ct_type_case`.
 
 ## Is the type text `[ts, ts+tl)` an AGGREGATE — an array, a tuple, `str`, or a declared struct/enum?
 pub std_ty_aggregate := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
@@ -7460,62 +7437,7 @@ comp_range_bound_at := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), gp
     Expr::Field(b, fs, fl) => {
       fnm := str_at((src + fs), fl)
       rt := typeinfo_arg_span(src, fs, gps, gpl, its, itl, gps2, gpl2, its2, itl2, gps3, gpl3, its3, itl3)
-      if (fnm == "n" or fnm == "len") and rt.n != 0 {
-        itb := base_type_name(src, rt.s, rt.n)
-        sd := struct_decl_of(decls, src, itb.s, itb.n)
-        ed := enum_decl_of(decls, src, itb.s, itb.n)
-        if sd >= 0 {
-          sdd := deref(decl_get(decls, usize(sd)))
-          mut fc := 0
-          mut f := sdd.fields_head
-          loop { match f { Some(fq) => { fc = fc + 1 ; f = deref(fld_p(fq)).next }; None => { break } } }
-          r = Option(i64).Some(i64(fc))
-        } else if ed >= 0 {
-          edd := deref(decl_get(decls, usize(ed)))
-          mut vc := 0
-          mut vf := edd.fields_head
-          loop { match vf { Some(vfq) => { vc = vc + 1 ; vf = deref(fld_p(vfq)).next }; None => { break } } }
-          r = Option(i64).Some(i64(vc))
-        } else if str_at((src + rt.s), 1) == "(" {
-          ## TUPLE component count = top-level commas + 1. Scanned inline over the `(…)` source span (NOT
-          ## via `typearg_at`, whose LSpan return is truncated in the a64 emit context it was written for — a seed landmine).
-          mut tdepth := 0
-          mut tcnt := 1
-          mut tp := rt.s + 1
-          mut tgo := true
-          while tgo {
-            tc := str_at((src + tp), 1)
-            if tc == ")" and tdepth == 0 { tgo = false }
-            else {
-              if tc == "(" or tc == "[" { tdepth = tdepth + 1 }
-              else if (tc == ")" or tc == "]") and tdepth > 0 { tdepth = tdepth - 1 }
-              else if tc == "," and tdepth == 0 { tcnt = tcnt + 1 }
-              tp = tp + 1
-            }
-          }
-          r = Option(i64).Some(i64(tcnt))
-        } else if str_at((src + rt.s), 1) == "[" {
-          ## ARRAY `[E; N]` element COUNT = the length N (the `typeinfo([E;N]).n` `comptime for` bound the
-          ## `Array(_)` eq/lt derive unrolls over). Scanned INLINE: find the top-level `;`, parse the digits.
-          mut ndep := 0
-          mut nsemi := rt.s + 1
-          mut np := rt.s + 1
-          mut ngo := true
-          while ngo {
-            nc := str_at((src + np), 1)
-            if nc == "(" or nc == "[" { ndep = ndep + 1 }
-            else if (nc == ")" or nc == "]") and ndep > 0 { ndep = ndep - 1 }
-            else if nc == ";" and ndep == 0 { nsemi = np ; ngo = false }
-            np = np + 1
-          }
-          mut nlp := nsemi + 1
-          while str_at((src + nlp), 1) == " " { nlp = nlp + 1 }
-          mut nval := 0
-          mut ndg := true
-          while ndg { nbs := bytes(str_at((src + nlp), 1)) ; nb := nbs[0] ; if nb >= 48 and nb <= 57 { nval = nval * 10 + i64(nb - 48) ; nlp = nlp + 1 } else { ndg = false } }
-          r = Option(i64).Some(nval)
-        }
-      }
+      if fnm == "n" or fnm == "len" { r = type_member_count(rt.s, rt.n, decls, src) }
     }
     ## CONST ARITHMETIC (#672): fold `+ - * / %` over already-folded operands, the same op set and the
     ## same recursion as `global_init_value`, so `0 .. N - 1` names the same element set on every

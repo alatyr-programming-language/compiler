@@ -21281,38 +21281,6 @@ sema_default_int_array_arg_bad := fn(pat : Ty, arg : ptr(Expr), src : ptr(u8), l
   en := str_at((src + es.s), es.n)
   sema_is_scalar_name(en) and en != "i64" and en != "isize"
 }
-## Map a `match typeinfo(T)` arm's variant name to a KIND value — byte-mirror of `lower::comptime_kind_of_name`.
-pub sema_comptime_kind_of_name := fn(src : ptr(u8), vs : usize, vl : usize) -> i64 {
-  nm := str_at((src + vs), vl)
-  if nm == "Struct" { return 2 }
-  if nm == "Enum" { return 3 }
-  if nm == "Array" { return 5 }
-  if nm == "Scalar" { return 0 }
-  if nm == "Brand" { return 6 }
-  if nm == "Tuple" { return 7 }
-  if nm == "Pointer" { return 8 }
-  if nm == "Str" { return 9 }
-  if nm == "Function" { return 10 }
-  if nm == "Union" { return 11 }
-  return 0 - 1
-}
-## A concrete instance type's KIND — byte-mirror of `lower::comptime_type_kind` (2 Struct / 3 Enum / 5 Array /
-## 7 Tuple / 6 Brand / 8 Pointer / 9 Str / 10 Function / 0 Scalar; -1 = empty). Same helper chain the lower's
-## own `comptime_type_kind` walks, so the kind agrees. ONLY called on a type already proven concrete.
-sema_comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
-  if it_l == 0 { return 0 - 1 }
-  if str_at((src + it_s), 1) == "[" { return 5 }
-  if str_at((src + it_s), 1) == "(" { return 7 }
-  bn := base_type_name(src, it_s, it_l)
-  bnm := str_at((src + bn.s), bn.n)
-  if bnm == "ptr" { return 8 }
-  if bnm == "str" { return 9 }
-  if bnm == "fn" { return 10 }
-  if brand_underlying(decls, src, bn.s, bn.n).n != 0 and not (bnm == "bool" or bnm == "char" or sema_conv_kind(bnm) >= 0) { return 6 }
-  if struct_decl_of(decls, src, bn.s, bn.n) >= 0 { return 2 }
-  if enum_decl_of(decls, src, bn.s, bn.n) >= 0 { return 3 }
-  return 0
-}
 ## Is the resolved type-name `[s, s+n)` provably CONCRETE (fully monomorphized), so its kind/count may fold?
 ## True for a declared struct/enum/brand, a `ptr`/`str`/`fn` spelling, an array `[…]`/tuple `(…)` spelling,
 ## or a recognized scalar. FALSE for a bare unknown name — an enclosing type-PARAM the lower folds only once
@@ -21329,108 +21297,26 @@ sema_type_is_concrete := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
   if brand_underlying(decls, src, bn.s, bn.n).n != 0 { return true }
   sema_is_scalar_name(bnm)
 }
-## If `scrut` is `typeinfo(U)` over a CONCRETE type-arg (resolved through `tp`), that type's KIND; -1 for a
-## non-`typeinfo` scrutinee OR an abstract (not-yet-monomorphized) type-param. Mirrors `lower::guard_typeinfo_kind`
-## but gated on `sema_type_is_concrete` so an abstract `U` folds to -1 (admit) — never a wrong reject.
-sema_guard_typeinfo_kind := fn(scrut : ptr(Expr), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> i64 {
-  match deref(scrut) {
-    Expr::Call(cs, cl, nargs, ah) => {
-      if str_at((src + cs), cl) == "typeinfo" and nargs >= 1 {
-        aa := deref(arg_at(ah, "argument list ended early"))
-        tn := expr_var_span(aa.e)
-        if tn.n == 0 { return 0 - 1 }
-        rv := sema_guard_resolve_tp(tp, src, tn.s, tn.n)
-        if not sema_type_is_concrete(decls, src, rv.s, rv.n) { return 0 - 1 }
-        return sema_comptime_type_kind(rv.s, rv.n, decls, src)
-      }
-      return 0 - 1
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
-  }
-}
 ## The RESOLVED concrete type a `typeinfo(U)` names (through `tp`), else `{0,0}` — mirrors
 ## `lower::guard_typeinfo_arg_type`. Backs the field/variant-COUNT fold.
 sema_guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(SGuardTP), src : ptr(u8)) -> VSpan {
-  match deref(scrut) {
-    Expr::Call(cs, cl, nargs, ah) => {
-      if str_at((src + cs), cl) == "typeinfo" and nargs >= 1 {
-        aa := deref(arg_at(ah, "argument list ended early"))
-        tn := expr_var_span(aa.e)
-        return sema_guard_resolve_tp(tp, src, tn.s, tn.n)
-      }
-      return VSpan(s = 0, n = 0)
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return VSpan(s = 0, n = 0) }
-  }
-}
-## The declared FIELD count (struct) / VARIANT count (enum) of a concrete type `(rs,rn)` — the fold value of
-## `typeinfo(T).fields.len` / `.variants.len`; -1 for a non-aggregate (a scalar/pointer has no member list,
-## which is also how an abstract type-param — never a struct/enum decl — stays UNFOLDED). Byte-mirror of
-## `lower::guard_type_member_count`.
-sema_guard_type_member_count := fn(rs : usize, rn : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
-  if rn == 0 { return 0 - 1 }
-  bnt := base_type_name(src, rs, rn)
-  sd := struct_decl_of(decls, src, bnt.s, bnt.n)
-  if sd >= 0 {
-    sdd := deref(decl_get(decls, usize(sd)))
-    mut fc := 0
-    mut f := sdd.fields_head
-    loop { match f { Some(fq) => { fc = fc + 1 ; f = deref(fld_p(fq)).next }; None => { break } } }
-    return i64(fc)
-  }
-  ed := enum_decl_of(decls, src, bnt.s, bnt.n)
-  if ed >= 0 {
-    edd := deref(decl_get(decls, usize(ed)))
-    mut vc := 0
-    mut vf := edd.fields_head
-    loop { match vf { Some(vfq) => { vc = vc + 1 ; vf = deref(fld_p(vfq)).next }; None => { break } } }
-    return i64(vc)
-  }
-  return 0 - 1
-}
-## Peel `typeinfo(U).fields` / `.variants` (the Field WRAPPING the `typeinfo` call) to the resolved instance
-## type of its inner `typeinfo(U)` call (through `tp`); `{0,0}` otherwise.
-sema_guard_fields_typeinfo_arg := fn(e : ptr(Expr), tp : ptr(SGuardTP), src : ptr(u8)) -> VSpan {
-  match deref(e) {
-    Expr::Field(inner, ifs, ifl) => { sema_guard_typeinfo_arg_type(inner, tp, src) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { VSpan(s = 0, n = 0) }
-  }
+  tn := ct_reflect::ct_typeinfo_text(scrut, src)
+  if tn.n == 0 { return VSpan(s = 0, n = 0) }
+  sema_guard_resolve_tp(tp, src, tn.s, tn.n)
 }
 ## If `e` is `typeinfo(T).fields.len` / `.variants.len` / `typeinfo(T).n`, the resolved instance type's member
-## COUNT; -1 otherwise. Mirrors `lower::guard_field_count`, binding the `Field` base in the top match arm.
+## COUNT; -1 otherwise.
 ## NOTE: this folds only in the two-pass BUILD path (the emit / sema-on-build parse, where `typeinfo(T)` keeps
 ## its `Call` shape with `T` present). The single-pass `check` SUBCOMMAND parses with an EMPTY enum table, so
 ## `is_generic_enum_ctor` rewrites the postfix `typeinfo(T).<member>` to `Field(Var(typeinfo), …)` — ERASING
 ## the `(T)` type-arg — and this fold then admits (-1), which is SAFE (it can only fail to LOCATE, never
 ## wrongly reject). The size / is-KIND / named-predicate forms are unaffected (they carry no such postfix).
 sema_guard_field_count := fn(e : ptr(Expr), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> i64 {
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      tnm := str_at((src + fs), fl)
-      if tnm == "len" {
-        rtp := sema_guard_fields_typeinfo_arg(base, tp, src)
-        return sema_guard_type_member_count(rtp.s, rtp.n, decls, src)
-      }
-      if tnm == "n" {
-        rtp := sema_guard_typeinfo_arg_type(base, tp, src)
-        return sema_guard_type_member_count(rtp.s, rtp.n, decls, src)
-      }
-      return 0 - 1
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
-  }
+  tx := ct_reflect::ct_count_text(e, src)
+  if tx.n == 0 { return 0 - 1 }
+  t := sema_guard_resolve_tp(tp, src, tx.s, tx.n)
+  c : Option(i64) = lower_layout::type_member_count(t.s, t.n, decls, src)
+  match c { Some(n) => { return n }; None => { return 0 - 1 } }
 }
 ## The SINGLE trailing bool expr of a candidate NAMED predicate body (a trailing-expr body OR a lone
 ## `return <expr>`); null otherwise. Byte-mirror of `lower::guard_stmt_ret_expr`/`guard_pred_body_expr`.
@@ -21566,19 +21452,13 @@ sema_guard_fold_inst := fn(cond : ptr(Expr), tp : ptr(SGuardTP), decls : ptr(rt:
       return 0 - 1
     }
     Expr::Match(scrut, arms_head) => {
-      k := sema_guard_typeinfo_kind(scrut, tp, decls, src, a)
-      if k < 0 { return 0 - 1 }
-      am := deref(arm_p(ast::arm_at(arms_head, "sema: comptime match has no arms")))
-      if am.vl != 0 {
-        want := sema_comptime_kind_of_name(src, am.vs, am.vl)
-        if want >= 0 {
-          if k == want { return 1 }
-          return 0
-        }
-      }
-      return 0 - 1
+      rt := sema_guard_typeinfo_arg_type(scrut, tp, src)
+      if not sema_type_is_concrete(decls, src, rt.s, rt.n) { return 0 - 1 }
+      av := ct_reflect::ct_pick_value(scrut, arms_head, rt.s, rt.n, decls, src, deref(a))
+      match av { Some(v) => { return sema_guard_fold_inst(v, tp, decls, src, a) }; None => { return 0 - 1 } }
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::StructLit | Expr::Field | Expr::EnumLit
+    Expr::BoolLit(v) => { if v != 0 { return 1 } return 0 }
+    Expr::Num | Expr::Var | Expr::If | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { return 0 - 1 }

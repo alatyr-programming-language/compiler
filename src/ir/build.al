@@ -6402,6 +6402,21 @@ ib_bs_store_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
 ## `s.f`, `p.f`, `deref(p).f`: a `load` at the field's place, at its declared type, which must be sema's
 ## record of the read (#765: the field's signedness is the value's from here on).
 ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
+  ## `typeinfo(X).fields.len` and its siblings are a comptime count (Comptime §4). A body that spells a type
+  ## parameter never gets here (`ib_inst_spells`), so `X` is the type itself.
+  tx := ct_reflect::ct_count_text(e, ib_b_src(bp))
+  if tx.n != 0 {
+    bv : IbB = deref(bp)
+    co : Option(i64) = lower_layout::type_member_count(tx.s, tx.n, bv.decls, bv.src)
+    match co {
+      Some(n) => {
+        k := ib_int_ty(bp, e)?
+        c := ib_konst(bp, a, k, n)
+        return Option(VRegId).Some(c)
+      }
+      None => { return ib_no(bp, e, NyWhy.NwOutside) }
+    }
+  }
   ## `xs.len` / `r.u.len` of an array the builder lays out is its comptime length `N` (Types §6.4,
   ## slice 3c). x86_64 answers 0 for the field form (#936); the IR answers the spec's value, as it does
   ## for #909.

@@ -10659,7 +10659,7 @@ fmt_test_has fmt_trailing_comment 42 "And one more after a blank line"
 fmt_test fmt_comptime 42
 fmt_test comptime_if 42
 fmt_test fmt_comptime_match 42
-fmt_test_has comptime_match_bare 42 "Scalar => comptime match k"
+fmt_test_has comptime_match_bare 42 "Scalar(b, k) => comptime match k"
 ## P2-FMT-AST: statement-match comptime variant templates survive canonical emission; the arm-local
 ## reassignment needle locks `=` versus a second `:=`, while idempotence + exit 7 lock executable behavior.
 fmt_test_has fmt_comptime_match_template 7 "local = local + 1"
@@ -14036,6 +14036,41 @@ run issue1578_twin_target_model 42
 run issue1577_when_const_pair 42
 run comptime_if_facts 42
 run comptime_typeinfo_arg 42
+## #2371 #2372 #2373 #2374 — a comptime loop variable is its own member, in every loop it is read from.
+run comptime_loop_nested_members 42
+run_a64 comptime_loop_nested_members 42
+run_rv64 comptime_loop_nested_members 42
+run_wat comptime_loop_nested_members 42
+run comptime_loop_calls_generic 42
+run_a64 comptime_loop_calls_generic 42
+run_rv64 comptime_loop_calls_generic 42
+run_wat comptime_loop_calls_generic 42
+check_ir_took comptime_loop_calls_generic one__u64 one__u8 wide__u64 wide__u8
+run comptime_field_name_compare 42
+run_a64 comptime_field_name_compare 42
+run_rv64 comptime_field_name_compare 42
+run_wat comptime_field_name_compare 42
+run comptime_field_name_value 42
+check_ir_took comptime_field_name_value total main
+## An implicit generic call on a projection. The twins trap on it, as they do on every implicit one.
+run comptime_loop_implicit_generic 42
+run comptime_match_member_type 42
+run_a64 comptime_match_member_type 42
+run_rv64 comptime_match_member_type 42
+run_wat comptime_match_member_type 42
+## #2367 — a comptime `match` condition is the value of the first arm that covers the type.
+run comptime_match_arm_value 42
+run_a64 comptime_match_arm_value 42
+run_rv64 comptime_match_arm_value 42
+run_wat comptime_match_arm_value 42
+## #2397 — a member count is a `usize` in value position; a type without a member list is refused.
+run comptime_typeinfo_count_value 42
+run_a64 comptime_typeinfo_count_value 42
+run_rv64 comptime_typeinfo_count_value 42
+run_wat comptime_typeinfo_count_value 42
+check_ir_took comptime_typeinfo_count_value direct
+build_reject_has reject_comptime_count_no_members 'this type has no member list to count'
+build_reject_has reject_comptime_count_no_members 'at line 2'
 run comptime_resolves_args 42
 ## Comptime §9.1/§9.2 — every public entry point must reject a runtime-dependent comptime-if condition
 ## before emission, with the same located diagnostic and no output/artifact.
