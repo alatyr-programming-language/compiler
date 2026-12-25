@@ -7472,6 +7472,38 @@ EOF
   legacy_reject_has issue1212_alias_vec_get_direct "truncates the scrutinee to its first word"
 }
 
+issue2367_first_arm_false_held_test() {
+  local d="$T/issue2367_first_arm_false_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2367_first_arm_false_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2367_first_arm_false.al" <<'EOF'
+## Comptime §8.2: the condition of a `comptime if` is the value of the arm its `match` selects. The legacy
+## emitters ask only whether the first arm matches, so a first arm of `false` picks the other branch (#2367).
+S := struct { a : u64 }
+other := fn(T : type, v : T) -> u64 {
+  comptime if (match typeinfo(T) { Struct(_) => false; _ => true }) { return 1 } else { return 2 }
+}
+scalar := fn(T : type, v : T) -> u64 {
+  comptime if (match typeinfo(T) { Scalar(_) => false; _ => true }) { return 1 } else { return 2 }
+}
+neither := fn(T : type, v : T) -> u64 {
+  comptime if not (match typeinfo(T) { Struct(_) => false; _ => true }) or (match typeinfo(T) { Enum(_) => true; _ => false }) { return 1 } else { return 2 }
+}
+main := fn() -> u64 {
+  if other(u16, 3) != 1 { return 1 }
+  if other(S, S(a = 1)) != 2 { return 2 }
+  if scalar(u16, 3) != 2 { return 3 }
+  if scalar(S, S(a = 1)) != 1 { return 4 }
+  if neither(u16, 3) != 2 { return 5 }
+  if neither(S, S(a = 1)) != 1 { return 6 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2367_first_arm_false 42
+  check_ir_took issue2367_first_arm_false main other__u16 scalar__u16 neither__u16
+}
+
 issue2315_expect_struct_held_test() {
   local d="$T/issue2315_expect_struct_held_test"
   rm -rf "$d"
@@ -11673,6 +11705,10 @@ check_ir_took ir_inst_own_targ main wrap__u8 wrap__i16 wrap__ir_inst_own_targ__S
 ## #1994 slice 12: instances whose struct or enum result names no type parameter.
 run ir_inst_plain_result 42
 check_ir_took ir_inst_plain_result main check__u8 check__u16 check__u32 tally__u8 tally__u32
+## #1994 slice 13: `comptime match` and `comptime if` over a type's kind, in instances.
+run ir_inst_comptime_match 42
+check_ir_took ir_inst_comptime_match main kind__bool kind__i32 kind__ir_inst_comptime_match__E tail__u16 early__u8 outer__ir_inst_comptime_match__S
+issue2367_first_arm_false_held_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.

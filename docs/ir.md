@@ -1636,6 +1636,14 @@ argument that only contains the parameter (`inner(Option(T), v)`) is still refus
 without a type parameter (`Result(usize, AllocError)`), when its spelling means the same in every module
 (`ib_inst_ret_arg`). The caller and the instance ask the same function, so both read one layout.
 
+**Slice 13 (`comptime match` and `comptime if` over a type).** One statement list is selected and built, in
+a scope of its own; the others leave nothing in the IR. The selection is asked of the emitters' own
+evaluator (`lower::comptime_type_kind`, `lower::comptime_scalar_num_kind`): the kind of `typeinfo(X)`, `X` a
+type parameter, a type, or the type an outer arm bound; the numeric kind of a `Scalar`; and `not`, `and` and
+`or` over such tests with literal `true` and `false` arms. Everything else refuses the function, and so does
+a use of a bound name anywhere but in a nested `comptime match`. A condition is the value of the selected
+arm, which the legacy emitters read wrongly when the first arm is `false` (#2367).
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,

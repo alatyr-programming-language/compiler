@@ -28822,7 +28822,7 @@ emit_match_stmt := fn(scrut : ptr(Expr), head_in : Option(ptr(mut Arm)), in out 
 ## parsed, so no instance type ever spells one and this detector never returns 11.) The KIND integers
 ## are the lower's own; the spec contract is the arm NAMES, which `comptime_kind_of_name` mirrors. Drives
 ## the comptime `match typeinfo(T)` / `match typeinfo(T){…}` kind-dispatch.
-comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
+pub comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
   if it_l == 0 { return 0 - 1 }
   if str_at((src + it_s), 1) == "[" { return 5 }
   ## a TUPLE type `(T0, T1, …)` — kind 7 (drives `typeinfo(T)`'s `Tuple` arm).
@@ -28860,7 +28860,7 @@ comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src :
 ## on a `Scalar`'s kind binding (`display`'s `match k { Int => … Float => … }`) needs this finer
 ## reading. Keyed by the instance type's NAME lexeme (the prelude scalar brands `iN`/`fN`/`bool`/
 ## `char` reify as `Scalar{kind}`); a user brand / unknown name falls through to 0 (the `_` arm).
-comptime_scalar_num_kind := fn(it_s : usize, it_l : usize, src : ptr(u8)) -> i64 {
+pub comptime_scalar_num_kind := fn(it_s : usize, it_l : usize, src : ptr(u8)) -> i64 {
   if it_l == 0 { return 0 }
   nm := str_at((src + it_s), it_l)
   if nm == "bool" { return 1 }
@@ -29028,6 +29028,12 @@ guard_pred_body_expr := fn(bs : Option(ptr(mut Stmt)), val : ptr(Expr)) -> ptr(E
   sema::sema_guard_stmt_ret_expr(stmt_at(bs, "guard predicate body: empty list"))   ## else must be a lone `return <expr>`
 }
 
+## The name `typeinfo(X)` is asked about as written, or the empty span when `scrut` is not such a call of a
+## bare name: `guard_typeinfo_arg_type` with nothing bound.
+pub typeinfo_arg_name := fn(scrut : ptr(Expr), src : ptr(u8), a : rt::Arena) -> CSpan {
+  tp := GuardTP(gp_s = 0, gp_l = 0, its = 0, itl = 0, gp2_s = 0, gp2_l = 0, its2 = 0, itl2 = 0, gp3_s = 0, gp3_l = 0, its3 = 0, itl3 = 0)
+  guard_typeinfo_arg_type(scrut, ptr(tp), src, a)
+}
 ## The RESOLVED concrete type a `typeinfo(X)` comptime call names, threaded through the instance bindings
 ## `tp` (any of the 1st/2nd/3rd type-params, or a concrete type used as-is); `CSpan(0,0)` when `scrut` is
 ## not a `typeinfo(type)` call. Backs both the is-KIND fold and the field/variant-COUNT fold.
