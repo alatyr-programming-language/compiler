@@ -6838,8 +6838,10 @@ emit_wat_match_stmt := fn(scrut : ptr(Expr), arms_head : Option(ptr(mut Arm)), v
   }
   if (not idxmatch) and agg >= 0 {
     gtype := global_enum_type(decls, src, sn.s, sn.n, a)
-    if gtype.n != 0 { emit_wat_stmt_match(arms_head, gtype.s, gtype.n, 0 - (agg + 1), fn_head, vy, sb, a, src, params_head, pcount, decls) }
-    else { push_str(sb, "    (unreachable) (; non-enum agg global match ;)\n") }
+    if gtype.n != 0 {
+      gbase := 0 - (agg + 1)
+      emit_wat_stmt_match(arms_head, gtype.s, gtype.n, gbase, fn_head, vy, sb, a, src, params_head, pcount, decls)
+    } else { push_str(sb, "    (unreachable) (; non-enum agg global match ;)\n") }
   } else if (not idxmatch) and sn.n != 0 and etype.n != 0 and (spidx >= 0 or isloc) {
     mut sidx := spidx
     if spidx < 0 { sidx = name_local_index(fn_head, src, sn.s, sn.n, pcount, a, decls) }
