@@ -232,7 +232,7 @@ pub env := fn(a : ptr(mut Arena), name : str) -> Option(str) {
       while not done {
         chunk : usize = 8192
         alloc::strbuf::reserve(data, chunk).expect("env: allocator out of memory")
-        base := unchecked bitcast(usize, alloc::strbuf::strbuf_base(data))
+        base := unchecked bitcast(usize, alloc::strbuf::strbuf_base(ptr(data)))
         dst := unchecked bitcast(ptr(mut u8), base + data.len)
         ## Named `rd`, not `r`: the lookup's `Option(Slice(u8))` below is a sibling-scope
         ## local, and re-declaring one name at two nesting levels with two different enum
@@ -261,7 +261,7 @@ pub env := fn(a : ptr(mut Arena), name : str) -> Option(str) {
       assert(false)
     }
   }
-  rbase := unchecked bitcast(ptr(u8), bitcast(usize, alloc::strbuf::strbuf_base(data)))
+  rbase := unchecked bitcast(ptr(u8), bitcast(usize, alloc::strbuf::strbuf_base(ptr(data))))
   n := data.len
   alloc::strbuf::strbuf_free(data)
   r := env_lookup(rbase, n, name)
@@ -297,7 +297,7 @@ pub args := fn(a : ptr(mut Arena)) -> Slice(str) {
       while not done {
         chunk : usize = 8192
         alloc::strbuf::reserve(data, chunk).expect("args: allocator out of memory")
-        base := unchecked bitcast(usize, alloc::strbuf::strbuf_base(data))
+        base := unchecked bitcast(usize, alloc::strbuf::strbuf_base(ptr(data)))
         dst := unchecked bitcast(ptr(mut u8), base + data.len)
         r := io::file_read(f, dst, chunk)
         match r {
@@ -322,7 +322,7 @@ pub args := fn(a : ptr(mut Arena)) -> Slice(str) {
       assert(false)
     }
   }
-  rbase := unchecked bitcast(ptr(u8), bitcast(usize, alloc::strbuf::strbuf_base(data)))
+  rbase := unchecked bitcast(ptr(u8), bitcast(usize, alloc::strbuf::strbuf_base(ptr(data))))
   n := data.len
   alloc::strbuf::strbuf_free(data)
   count := seg_count(rbase, n)
