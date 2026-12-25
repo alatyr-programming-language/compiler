@@ -854,7 +854,10 @@ with such a struct is marked `ir::fn_agg_field`, and the three twin selectors le
 narrow scalar in such a struct is written by the IR at its own width into a zeroed word, which a legacy
 whole-word reader takes as canonical only when it is unsigned or a `bool`. So a crossing parameter
 refuses a signed one (`CSigParamNestedNarrow`), and any narrow scalar deeper than the top level is
-refused everywhere.
+refused everywhere. A struct of scalars alone, each in a word of its own and some narrower than it
+(`struct { bytes : u64, signed : bool }`, #2002), crosses under the same rule
+(`ib_struct_param_why`); by value, a signed narrow field is admitted too, because the caller passes a copy
+whose words it has made canonical (`ib_ret_canon`).
 
 Two more rules hold at every crossing. A scalar payload component is written as the whole word of its
 slot, sign-extended when the component is a narrow signed integer (`ib_store_comp`, #1726). The bytes
@@ -867,7 +870,7 @@ A call the builder does not build is refused with the cause that stopped it, one
 cause (#1733), so the census ranks them: the callee is generic, an overload set, a built-in, a value
 rather than a declaration, a qualified or method form left unresolved, a type's name, a `defer` marker
 (the parser's `__defer…` calls, a statement rather than a callee), or nothing; the
-argument count differs or exceeds eight; the callee is an extern; the result is neither a kernel scalar
+argument count differs or exceeds thirty-two (#2394); the callee is an extern; the result is neither a kernel scalar
 nor a register-returned aggregate, or is an aggregate of a type the builder does not lay out; an argument
 is not a place an `out` / `in out` parameter (scalar or array-shaped) needs, or goes to a parameter whose
 type or mode the convention does not pass (an `in` array and a `...T` rest are refused here); or the

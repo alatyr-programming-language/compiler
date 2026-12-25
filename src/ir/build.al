@@ -1885,14 +1885,17 @@ ib_sig_resolves_here := fn(bp : ptr(mut IbB), d : Decl) -> bool {
   }
   true
 }
+## The most value arguments the builder passes in one call.
+IB_MAX_ARGS : usize = 32
 ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   ## Only an Alatyr function with a body is called through the Alatyr convention; a syscall or an extern
-  ## is slice 2's `syscall` / `call_c`. More than 16 value arguments are outside the builder's subset;
-  ## each selector has its own limit (x86_64: 6 register args; stack passing is a later slice).
+  ## is slice 2's `syscall` / `call_c`. More than `IB_MAX_ARGS` value arguments are outside the builder's
+  ## subset; each selector has its own limit (x86_64 passes the words past its registers on the stack,
+  ## #2125; aarch64 and riscv64 decline a call past their registers, and the twin stays legacy).
   if d.arity != na { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if na > 16 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if na > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
@@ -2038,7 +2041,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     return CallOut.CoRefused
   }
   if na != d.arity { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericImplicit); return CallOut.CoRefused }
-  if na - ntp > 16 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if na - ntp > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   ## The instance a target defines is the one its legacy instance pass collected, and that pass binds a
   ## bare generic call by the LAST declaration of the name (`lower::generic_decl_of`), not by the calling
   ## module's scope. Where the two disagree (`decl_at` declared in five modules) the instance of `di` may
@@ -2518,7 +2521,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         pso : Option(IbSt) = ib_agg_named(bp, a, pm.ts, pm.tl)
         match pso {
           Some(pst) => {
-            if ib_st_is_enum(bp, pst) or ib_struct_word(bp, a, pst) {
+            if ib_st_is_enum(bp, pst) or ib_struct_param_ok(bp, a, pst, IbNk.NkUnsigned) {
               plo : Option(IbPlace) = ib_by_place_arg(bp, a, ae)
               match plo {
                 Some(pl) => { if pl.di == pst.di { return Option(VRegId).Some(ib_place_ptr(bp, a, pl)) } }
@@ -2552,10 +2555,18 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             ## not always read that image, so their selectors decline the caller (`ir::fn_byte_param`).
             byte := not ib_st_is_enum(bp, st) and ib_deref_byte_whole(bp, a, st)
             if byte { fn_set_byte_param(ib_b_f(bp)) }
-            if ib_st_is_enum(bp, st) or ib_struct_word(bp, a, st) or byte {
+            slots := not byte and not ib_st_is_enum(bp, st) and not ib_struct_word(bp, a, st)
+            if not slots or ib_struct_param_ok(bp, a, st, IbNk.NkAny) {
               oo : Option(IbObj) = ib_agg(bp, a, ae, st)
               match oo {
                 Some(o) => {
+                  ## #2002: the callee may be a legacy one, which loads each narrow field's whole word.
+                  if slots {
+                    pf := ib_new_obj(bp, a, st)
+                    ib_copy_obj(bp, a, pf, o.fr, st.size)
+                    ib_ret_canon(bp, a, pf, st, 0)
+                    return Option(VRegId).Some(ib_addr_obj(bp, a, pf))
+                  }
                   if o.fresh { return Option(VRegId).Some(ib_addr_obj(bp, a, o.fr)) }
                   cf := ib_new_obj(bp, a, st)
                   ib_copy_obj(bp, a, cf, o.fr, st.size)
@@ -5876,6 +5887,28 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
 ## Is struct `st` in the WORD tier — every field one 8-byte word, the layout every emitter shares?
 ib_struct_word := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
   wo : Option(Construct) = ib_struct_word_why(bp, a, st)
+  match wo { None => { true }; Some(wc) => { false } }
+}
+
+## #2002: may struct `st` cross a call as a parameter? The WORD tier may, and so may a struct of scalar
+## fields each in a word of its own, some narrower than the word (`struct { bytes : u64, signed : bool }`):
+## x86_64's legacy callee loads such a field's whole word, so a by-value copy is made canonical first
+## (`ib_ret_canon`), and a field written through a by-reference one (`nk` `NkUnsigned`) must be unsigned or
+## a `bool`, whose own-width store leaves the word canonical (`ib_struct_word_why`, IR-39). The twins'
+## legacy emitters are not measured for the crossing: `ir::fn_agg_field` keeps both its sides legacy there.
+ib_struct_param_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk : IbNk) -> Option(Construct) {
+  wo : Option(Construct) = ib_struct_word_why(bp, a, st)
+  match wo { None => { return wo }; Some(wc) => {} }
+  bv : IbB = deref(bp)
+  lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
+  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) { return wo }
+  if not ib_struct_scalar_fields(bp, a, st) { return wo }
+  io : Option(Construct) = ib_struct_image_why(bp, a, st, nk, true)
+  match io { None => { fn_set_agg_field(ib_b_f(bp)); return io }; Some(ic) => {} }
+  wo
+}
+ib_struct_param_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk : IbNk) -> bool {
+  wo : Option(Construct) = ib_struct_param_why(bp, a, st, nk)
   match wo { None => { true }; Some(wc) => { false } }
 }
 
@@ -11037,7 +11070,9 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
           ib_byte_param(bp, a, pm, st)
           return Option(Construct).None
         }
-        wo : Option(Construct) = ib_struct_word_why(bp, a, st)
+        mut nk : IbNk = IbNk.NkAny
+        if ast::param_by_place(pm) { nk = IbNk.NkUnsigned }
+        wo : Option(Construct) = ib_struct_param_why(bp, a, st, nk)
         match wo { Some(wc) => { return wo }; None => {} }
       }
       rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)

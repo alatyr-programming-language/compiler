@@ -10804,6 +10804,16 @@ check_ir_took ir_global_bool_cells set get bits push value cget chead
 ir_cross ir_global_bool_cells 42 set push
 ir_cross ir_global_bool_cells 42 get bits value cget chead
 ir_cells_shadow_test
+## #2394: a call of more than sixteen arguments (Functions §4).
+run ir_call_many_args 42
+check_ir_took ir_call_many_args mix last17 last18 both run main
+ir_cross ir_call_many_args 42 last17 last18
+ir_cross ir_call_many_args 42 both run
+## #2002, #2394: a struct parameter with fields narrower than their words (Types §6.1).
+run ir_padded_param 42
+check_ir_took ir_padded_param widens key neg to_legacy to_legacy_dom mark marked main
+ir_cross ir_padded_param 42 widens key neg mark
+ir_cross ir_padded_param 42 marked main
 run_x86 ir_byte_tier_param 42
 check_ir_took ir_byte_tier_param get gk
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
