@@ -27,6 +27,8 @@ streq := lower_ctx::streq
 ## #1992: `==` of two structs or two enums, a child module.
 (agg_eq_bx, agg_eq_type) := agg_eq
 (av_elem_in, av_for_el, av_index_place, av_is, av_lent, av_note, av_range, av_same, av_type) := agg_view
+## #1992: `compiles(…)` and `resolves(…)` as a condition, a child module.
+(cq_answer) := ctquery
 (dp_agarr_global, dp_arr_at, dp_arr_field, dp_field_type, dp_global_assign, dp_image, dp_is_str_field, dp_own, dp_store_str, dp_str_field) := deep
 
 ## A kernel type with its signedness: what a value of the subset is.
@@ -12235,7 +12237,7 @@ ib_bs_comp_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), 
 ## A `comptime if` condition the builder folds (Comptime §9.1): `verify.checked`; a `build.*` flag or a
 ## `target.*` facet, by the emitters' own readers (`lower::ctfold`); a kind test `match typeinfo(X) {
 ## <Kind>(_) => true; _ => false }` (either polarity); a comparison of two types or of two comptime
-## integers (`ib_ct_cmp`); a `bool` module constant; and `not`, `and`, `or` over them. A `false` operand
+## integers (`ib_ct_cmp`); a `bool` module constant; a capability query (`cq_answer`); and `not`, `and`, `or` over them. A `false` operand
 ## decides an `and`, a `true` one an `or`, whatever the other is.
 ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Option(bool) {
   match deref(c) {
@@ -12284,7 +12286,8 @@ ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Opti
       vo : Option(ptr(Expr)) = ib_ct_const(bp, s, n)
       match vo { Some(v) => { return ib_ct_const_cond(bp, a, v) }; None => {} }
     }
-    Expr::Num | Expr::If | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+    Expr::Call(cs, cl, na, ah) => { return cq_answer(bp, a, cs, cl, na, ah) }
+    Expr::Num | Expr::If | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
       | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }

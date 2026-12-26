@@ -36132,7 +36132,7 @@ x86_const_word := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, e : ptr(Exp
     Expr::Call(cs, cl, na, ah) => {
       nm := lower_layout::intrinsic_callee(decls, src, cs, cl)
       if na != 1 or (nm != "resolves" and nm != "compiles") { return Option(i64).None }
-      x86_const_query(decls, src, md, arg_expr_at(ah, 0, a), a, nm == "compiles")
+      comptime_query_in(decls, src, md, ah, na, a, nm == "compiles")
     }
     Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
       | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
@@ -36184,10 +36184,16 @@ x86_const_vty := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, e : ptr(Expr
       | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { ir::vty_unknown() }
   }
 }
-## The bool word of `resolves(q)` / `compiles(q)` (Comptime §6.1) as a module constant of `md`'s module,
-## answered by the predicate `emit_fn` asks at a read (`comptime_query_expr_ok`).
-x86_const_query := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, q : ptr(Expr), a : rt::Arena, types : bool) -> Option(i64) {
+## The bool word of the capability query with the `na` operands `ah` (Comptime §6.1), read in `md`'s module with
+## no local in scope: `resolves(q)`, `compiles(q)` (`types`), or `resolves(f, x, …)`, whether a call of `f` with
+## these arguments resolves. Answered by the predicate `emit_fn` asks (`comptime_query_expr_ok`); None for a
+## malformed query. A module constant and the shared IR's `comptime if` ask it.
+pub comptime_query_in := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, ah : Option(ptr(mut Arg)), na : usize, a : rt::Arena, types : bool) -> Option(i64) {
+  if na == 0 or (types and na != 1) { return Option(i64).None }
+  q := arg_expr_at(ah, 0, a)
   if not ir::expr_present(q) { return Option(i64).None }
+  fsp := var_name_span(q)
+  if na > 1 and fsp.n == 0 { return Option(i64).None }
   mut qa := a
   mut slots := SVec(base = 0, len = 0, cap = 0, arena = ptr(mut qa))
   svec_new(slots, ptr(mut qa), 4)
@@ -36200,7 +36206,12 @@ x86_const_query := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, q : ptr(Ex
   pd := GLOBAL_REF_DECLS
   on := GLOBAL_REF_MOD_SET
   set_global_ref_module(md.mod_start, md.mod_len, unchecked bitcast(usize, decls)) ## unchecked-ok: the module cache keys on the declaration list's address, a word.
-  ok := comptime_query_expr_ok(q, cx, qa, types)
+  mut ok := false
+  if na == 1 {
+    ok = comptime_query_expr_ok(q, cx, qa, types)
+  } else {
+    ok = ctfold::comptime_query_call_ok(fsp.s, fsp.n, na - 1, deref(arg_at(ah, "argument list ended early")).next, cx, qa, true)
+  }
   if on { set_global_ref_module(ps, pl, pd) } else { GLOBAL_REF_MOD_SET = false }
   if ok { Option(i64).Some(1) } else { Option(i64).Some(0) }
 }

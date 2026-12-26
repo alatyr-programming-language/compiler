@@ -420,7 +420,7 @@ comptime_query_arg_ok := fn(e : ptr(Expr), pm : ptr(mut Param), cx : ptr(LCtx), 
   if comptime_query_is_str_lit(e) { return str_at((cx.src + pb.s), pb.n) == "str" }
   true
 }
-comptime_query_call_ok := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena, types : bool) -> bool {
+pub comptime_query_call_ok := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena, types : bool) -> bool {
   cnt := rt::vec_len(deref(cx.decls))
   cp := driver::d_colon_pos(cx.src, cs, cl)
   mut qns := cs

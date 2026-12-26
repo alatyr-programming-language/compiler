@@ -1268,6 +1268,9 @@ the call need.
   where every emitter reads the elements at one stride (`ib_vel_agreed`).
 - the address of an enum object (`ib_enum_addr_ok`) and of a struct with unsigned or `bool` fields narrower than their
   words, whose words are made canonical first (`ib_ret_canon`). A signed narrow field keeps the refusal.
+- a capability query as a `comptime if` condition (Comptime §6.1, `src/ir/build/ctquery.al`): `compiles(e)`,
+  `resolves(e)` and `resolves(f, x)`. The emitters' evaluator answers (`lower::comptime_query_in`), and the answer is
+  taken only for operand forms it decides: literals, plain functions, undeclared names, a struct literal.
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
