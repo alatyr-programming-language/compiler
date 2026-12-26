@@ -2083,6 +2083,7 @@ ib_lib_overload_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
   mut is_ptr := false
   mut scalar := false
   mut named := false
+  mut agg := false
   match ty {
     DtNone => { return IbLibCall.LcNone }
     DtStr => { is_str = true }
@@ -2092,10 +2093,9 @@ ib_lib_overload_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
       ## A name that is neither a kernel scalar nor a declared aggregate may be a concrete parameter's type.
       ko : Option(IbKS) = ib_type_ks(decls, src, x.s, x.n)
       ## The kind is read through an alias, so `P := ptr(String)` is a pointer too.
-      match ko { Some(k) => { is_ptr = kty_is_ptr(k.ty); scalar = not is_ptr }; None => {} }
+      match ko { Some(k) => { is_ptr = kty_is_ptr(k.ty); scalar = not is_ptr }; None => { agg = ib_targ_agg(decls, src, x.s, x.n) or ib_targ_app(decls, src, x.s, x.n) } }
       named = ib_scalar_name(src, x.s, x.n)
-      known : bool = match ko { Some(k) => { true }; None => { ib_targ_agg(decls, src, x.s, x.n) or ib_targ_app(decls, src, x.s, x.n) } }
-      if not is_str and not known { return IbLibCall.LcNone }
+      if not is_str and not is_ptr and not scalar and not agg { return IbLibCall.LcNone }
     }
   }
   no := IbTps(n = 0, i1 = na, i2 = na, i3 = na)
