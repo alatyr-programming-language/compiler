@@ -58,7 +58,7 @@ variant_payload_type := lower_layout::variant_payload_type
 (CtMember, ct_members_top, ct_members_set, ct_member_type, ct_type_text, ct_member_named) := lower_ctx
 (CtBindSort, CtBound, ct_bound_top, ct_bound_set) := lower_ctx
 (CtCase, CtFact, CtPick) := ct_reflect
-(export_name, extern_symbol, field_type_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_typearg_span, tuple_words) := lower
+(deref_arr_arm, export_name, extern_symbol, field_type_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_typearg_span, tuple_words) := lower
 compfor_iter_arg := lower_layout::compfor_iter_arg
 
 ## TOOL-5 cross-target mode. See the AArch64 twin for the boundary rationale; only scalar facts cross
@@ -6672,10 +6672,11 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
         st := deref(stmt_p(Stmt, sq))
         match st {
           Stmt::Assign(ns, nl, v, nx) => {
-            pn := deref_arr_ptr_name(v)  ## #1828 — `t := deref(p)` takes its array type from p's annotation
+            dv := deref_arr_arm(v)  ## #1855 — an array chosen by an arm is refused as a plain `deref(p)` is
+            pn := deref_arr_ptr_name(dv)  ## #1828 — `t := deref(p)` takes its array type from p's annotation
             mut pann := CSpan(s = 0, n = 0)
             if pn.n != 0 { pann = rv_local_ann_span(body_head, src, pn.s, pn.n, a) }
-            refuse_deref_arr_copy(v, src, ns, nl, rv_local_ann_span(body_head, src, ns, nl, a), pann)  ## #1809/#1811 — a whole fixed-array deref copy is refused here, located
+            refuse_deref_arr_copy(dv, src, ns, nl, rv_local_ann_span(body_head, src, ns, nl, a), pann)  ## #1809/#1811 — a whole fixed-array deref copy is refused here, located
             ## FLAT: a StructLit constructs fields; an EnumLit constructs {disc, payload…}; else scalar store.
             ## #1502 — a DECLARATION inside a nested block (this list is not the function body) of a name that
             ## is a module data binding would store into the binding's `.data` label (the paths below prefer

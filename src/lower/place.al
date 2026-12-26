@@ -410,6 +410,9 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
         push_str(sb, "(%rip), %rax\n  pushq %rax\n")
         return
       }
+      ## #1706: an immutable global's address, the cell the shared IR's `addr @G` names too, so a pointer
+      ## that crosses between the two emissions is one address. A local of the name comes first.
+      if slot_of(cx.slots, cx.src, s, n) < 0 and emit_ro_global_addr(sb, cx.decls, cx.src, s, n, a) { return }
       ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, s, n)))
       ## Types §7 — a `[T]` (or `str`) binding IS the two-word `{ptr, len}` pair, and Memory §4.3
       ## makes `ptr(x)` the ADDRESS of that place, so `deref(ptr(v)) == v`. A slice VIEW LOCAL

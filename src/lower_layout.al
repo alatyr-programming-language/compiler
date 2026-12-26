@@ -555,15 +555,7 @@ mut STDLIB_MODS_P : usize = 0
 mut STDLIB_MODS_N : usize = 0
 pub set_stdlib_modules := fn(p : usize, n : usize) { STDLIB_MODS_P = p ; STDLIB_MODS_N = n }
 pub module_in_stdlib := fn(ms : usize, ml : usize) -> bool {
-  if STDLIB_MODS_N == 0 { return false }
-  ## unchecked-ok: the driver publishes the table as an arena address word, the shape of `sema_module_is_lib`'s
-  tbl := unchecked bitcast(ptr(mut u8), STDLIB_MODS_P)
-  mut i : usize = 0
-  while i + 1 < STDLIB_MODS_N {
-    if rt::rec_get(tbl, i) == ms and rt::rec_get(tbl, i + 1) == ml { return true }
-    i += 2
-  }
-  false
+  module_pair_in(STDLIB_MODS_P, STDLIB_MODS_N, ms, ml)
 }
 ## Is the module `[ms, ms+ml)` one of the base prelude's (Stdlib §1)?
 module_is_prelude := fn(src : ptr(u8), ms : usize, ml : usize) -> bool {
@@ -663,6 +655,8 @@ pub set_spelling_modules := fn(src : ptr(u8), ms : ptr(rt::Vec), ml : ptr(rt::Ve
   TSM_SO = Option(ptr(rt::Vec)).Some(so)
   TSM_SL = Option(ptr(rt::Vec)).Some(sl)
   TSM_SEP = Option(ptr(rt::Vec)).Some(seps)
+  ## the provenance table describes the buffer published before this one; the driver publishes this one's next
+  TRUSTED_SET = false
   TSM_LINE_N = 0
   QTP_LIVE = false
 }
@@ -715,6 +709,47 @@ pub clear_spelling_modules := fn() {
   TSM_SO = Option(ptr(rt::Vec)).None
   TSM_SL = Option(ptr(rt::Vec)).None
   TSM_SEP = Option(ptr(rt::Vec)).None
+}
+
+## #2285 — the modules of the published buffer that are NOT this package's own: the standard library's
+## (`set_stdlib_modules`) and the dependencies', as `(mod_start, mod_len)` word pairs told apart by where each
+## file is (`driver::d_module_spans`). A module's spelling cannot tell: the package's own `src/m/i.al` is `m__i`,
+## spelled like `alloc__vec`. Not published (an in-memory build), the spelling is all there is.
+mut TRUSTED_SET := false
+mut TRUSTED_P : usize = 0
+mut TRUSTED_N : usize = 0
+pub set_trusted_modules := fn(p : usize, n : usize) { TRUSTED_P = p ; TRUSTED_N = n ; TRUSTED_SET = true }
+## Is the pair `(ms, ml)` one of the `n` words at `p`?
+module_pair_in := fn(p : usize, n : usize, ms : usize, ml : usize) -> bool {
+  ## unchecked-ok: the driver publishes the table as an arena address word, the shape of `sema_module_is_lib`'s
+  tbl := unchecked bitcast(ptr(mut u8), p)
+  mut i : usize = 0
+  while i + 1 < n {
+    if rt::rec_get(tbl, i) == ms and rt::rec_get(tbl, i + 1) == ml { return true }
+    i += 2
+  }
+  false
+}
+## Is the module `[ms, ms+ml)` the ambient standard library's?
+pub module_is_ambient := fn(src : ptr(u8), ms : usize, ml : usize) -> bool {
+  if not TRUSTED_SET { return module_spelled_ambient(src, ms, ml) }
+  module_in_stdlib(ms, ml)
+}
+## May a call written in module `nmod` mean a declaration of module `[ms, ms+ml)` that has a prelude name? The
+## library's own declarations are the prelude's, which the intrinsic lowers. Text of the library names
+## nothing of the program, and text of a dependency nothing of the package that uses it (Modules §8). A
+## module that is neither the call's own nor an ancestor of it does not bind the name there, so the prelude's
+## function answers alone (Declarations §6.1): `shl` declared in `m` says nothing about `shl(10, 2)` in `main`.
+prelude_name_reaches := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSpan)) -> bool {
+  if module_is_ambient(src, ms, ml) { return false }
+  match nmod {
+    Some(m) => {
+      if module_is_ambient(src, m.s, m.l) { return false }
+      if type_anc_rank_from(src, ms, ml, m.s, m.l) < 0 { return false }
+      not TRUSTED_SET or not module_pair_in(TRUSTED_P, TRUSTED_N, m.s, m.l) or module_pair_in(TRUSTED_P, TRUSTED_N, ms, ml)
+    }
+    None => { true }
+  }
 }
 
 ## The naming module of one type query, a module identity span `[s, s+l)`. A query has none (`None`)
@@ -894,7 +929,7 @@ alias_cand_rank := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSp
 ## duplicated here because this base module cannot import `lower` back (the cycle `lower_ctx.al`
 ## exists to avoid). A type-name ambiguity is rejected AT THE RESOLVER, so it cannot be bypassed by
 ## a consumer that forgot to ask.
-ll_show_src_line := fn(src : ptr(u8), off0 : usize) {
+pub ll_show_src_line := fn(src : ptr(u8), off0 : usize) {
   ## #987 — a name a later pass synthesized for a source call shows that call's line (`ast::span_origin`)
   off := ast::span_origin(off0)
   ## Issue #523 — the same refusal `lower::ctfold::lower_show_src_line` makes, for the same reason and
@@ -4762,17 +4797,15 @@ pub DECL_KIND_ENUM : u8 = 3
 ##
 ## The ambient standard library declares `len`, `expect`, `bytes`, `str_at` and `str_eq` itself, and the
 ## intrinsic has always taken precedence over those declarations. So a declaration in an ambient-library
-## module (its mangled `dir__stem` name, `base__str`) does not count: an UNDECLARED call keeps its exact
-## old lowering. The test is the module's spelling, not the published stdlib table, because the twin
-## emit verbs build their own module table and publish none; the spelling is the same on every path.
-## A package's own nested submodule (`lower__place`) is spelled the same way and so keeps the old
-## behaviour too — conservative, never a new answer (#1434 follow-up).
+## module does not count, and a call written in one never means the program's (`prelude_name_reaches`): an
+## UNDECLARED call keeps its exact old lowering. The driver publishes which modules those are on every
+## path (`set_stdlib_modules`, `set_trusted_modules`), so the package's own nested module (`m__i`) is not taken for one (#2285).
 pub intrinsic_spelling := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
   nm := str_at((src + cs), cl)
   nm == "shl" or nm == "shr" or nm == "rotl" or nm == "rotr"
     or nm == "size" or nm == "align" or nm == "len" or nm == "sub" or nm == "expect"
     or nm == "str_at" or nm == "str_eq" or nm == "byte_at" or nm == "bytes"
-    or nm == "panic" or nm == "forget" or nm == "bitcast"
+    or nm == "panic" or nm == "forget" or nm == "bitcast" or nm == "fence"
 }
 pub callee_is_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
   if not intrinsic_spelling(src, cs, cl) { return false }
@@ -4789,26 +4822,176 @@ pub callee_is_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, 
     }
     j += 1
   }
-  false
+  al : Option(usize) = program_fn_alias(decls, src, cs, cl)
+  match al { Some(_i) => { true } None => { false } }
 }
-## Is `d` a fn the PROGRAM wrote under the name `[cs, cs+cl)`: an ambient-library module's declaration
-## (`dir__stem`) does not count. The one per-declaration test `callee_is_program_fn` asks, and the walk
+## #2285 / Declarations §6.1, Modules §4.1 — the alias of a function (`shl := m::f`, `shl := f`) that the
+## bare callee `[cs, cs+cl)` names: declared in the module whose text holds the call, or in its nearest
+## ancestor that has one. An alias of a function joins the prelude name's overload set as a function
+## declaration does, so the call reaches the declared function and never the intrinsic. Asked only for an
+## intrinsic's spelling. A `mut` binding is a variable, and a binding of any other value is not a function
+## (the spec leaves its meeting with the prelude open, spec#173): neither is answered. The answer is the
+## binding that names the function itself, the last of the chain where the alias names another alias.
+pub program_fn_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> Option(usize) {
+  mut r : Option(usize) = Option.None
+  mut best : i64 = -1
+  nmod := type_naming_at(src, cs)
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, cs, cl)
+  mut j := lni_lo(decls, cnt, th)
+  je := lni_hi(decls, cnt, th)
+  while j < je {
+    i := lni_at(decls, cnt, j)
+    if not lni_skip(decls, cnt, i, th) and decl_may_alias(decls, src, i, cs, cl) {
+      d := deref(decl_get(decls, i))
+      rk := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
+      if rk > best and prelude_name_reaches(src, d.mod_start, d.mod_len, nmod) {
+        en : Option(usize) = fn_alias_end(decls, src, i)
+        match en {
+          Some(_e) => { best = rk ; r = en }
+          None => {}
+        }
+      }
+    }
+    j += 1
+  }
+  r
+}
+## Is declaration `i` an immutable value binding of the name `[cs, cs+cl)`, the shape an alias has?
+decl_may_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, cs : usize, cl : usize) -> bool {
+  d := deref(decl_get(decls, i))
+  d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and streq(src, d.name_start, d.name_len, cs, cl)
+    and not ast::local_is_mut(src, d.name_start)
+}
+## The binding that names a function directly, starting at the value binding `ai` and following a binding that
+## names another alias (`shl := n::g` over `pub g := m::f`, Modules §4.3); `None` when the chain ends in no
+## function. A chain longer than `FN_ALIAS_CHAIN` links is a cycle or not followed.
+FN_ALIAS_CHAIN : usize = 16
+fn_alias_end := fn(decls : ptr(rt::Vec), src : ptr(u8), ai : usize) -> Option(usize) {
+  mut cur := ai
+  mut left := FN_ALIAS_CHAIN
+  while left > 0 {
+    tg := fn_alias_path(decls, cur)
+    if tg.n == 0 { return Option(usize).None }
+    nm := name_tail(src, tg.s, tg.n)
+    mut next : Option(usize) = Option.None
+    mut best : i64 = -1
+    cnt := rt::vec_len(deref(decls))
+    th := _fnv_name(src, nm.s, nm.n)
+    mut j := lni_lo(decls, cnt, th)
+    je := lni_hi(decls, cnt, th)
+    while j < je {
+      i := lni_at(decls, cnt, j)
+      if not lni_skip(decls, cnt, i, th) {
+        if fn_alias_names(decls, src, cur, i) { return Option(usize).Some(cur) }
+        if i != cur and decl_may_alias(decls, src, i, nm.s, nm.n) {
+          rk := alias_target_rank(decls, src, cur, i)
+          if rk > best { best = rk ; next = Option(usize).Some(i) }
+        }
+      }
+      j += 1
+    }
+    match next {
+      Some(ni) => { cur = ni }
+      None => { return Option(usize).None }
+    }
+    left -= 1
+  }
+  Option(usize).None
+}
+## The right-hand side of the value binding `ai` when it is a path or a bare name, else 0/0. The parser
+## records a path as the binding's `ret` span and a bare name as its value.
+fn_alias_path := fn(decls : ptr(rt::Vec), ai : usize) -> LSpan {
+  d := deref(decl_get(decls, ai))
+  if d.ret_tl != 0 { return LSpan(s = d.ret_ts, n = d.ret_tl) }
+  ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+  if unchecked bitcast(usize, d.value) == 0 { return LSpan(s = 0, n = 0) }
+  at_var_span(d.value)
+}
+## Is declaration `fi` a function the binding `ai` names itself (`program_fn_alias`'s answer)?
+pub fn_alias_names := fn(decls : ptr(rt::Vec), src : ptr(u8), ai : usize, fi : usize) -> bool {
+  d := deref(decl_get(decls, fi))
+  if d.kind != DECL_KIND_FN { return false }
+  tg := fn_alias_path(decls, ai)
+  if tg.n == 0 { return false }
+  nm := name_tail(src, tg.s, tg.n)
+  if not streq(src, d.name_start, d.name_len, nm.s, nm.n) { return false }
+  ad := deref(decl_get(decls, ai))
+  ## the library's own function under its own name is the prelude's, which the intrinsic lowers
+  if module_is_ambient(src, d.mod_start, d.mod_len) and streq(src, ad.name_start, ad.name_len, nm.s, nm.n) { return false }
+  alias_target_rank(decls, src, ai, fi) >= 0
+}
+## How the module of declaration `ti` answers the right-hand side of the binding `ai`; -1 when it does not. A
+## bare name means the binding's own module or an ancestor of it, the nearest first. A path `m::i::g` means the
+## module `m::i` read from the package root or from a module whose text the binding is in (Modules §1, §3),
+## its first segment possibly a module alias (`x := m`, `x::i::g`).
+alias_target_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), ai : usize, ti : usize) -> i64 {
+  d := deref(decl_get(decls, ti))
+  ad := deref(decl_get(decls, ai))
+  tg := fn_alias_path(decls, ai)
+  hd := type_path_head(src, tg.s, tg.n)
+  if hd.n == 0 { return type_mod_rank_from(src, d.mod_start, d.mod_len, ad.mod_start, ad.mod_len) }
+  if module_answers_path(src, d.mod_start, d.mod_len, hd, LSpan(s = hd.s, n = 0), ad.mod_start, ad.mod_len) { return 0 }
+  mut fs : usize = 0
+  while fs + 1 < hd.n and str_at((src + hd.s + fs), 2) != "::" { fs += 1 }
+  if fs + 1 >= hd.n { fs = hd.n }
+  mh := qualified_module_alias(decls, src, hd.s, fs)
+  if mh.n != 0 and module_answers_path(src, d.mod_start, d.mod_len, mh, LSpan(s = hd.s + fs, n = hd.n - fs), ad.mod_start, ad.mod_len) { return 0 }
+  -1
+}
+## Is the module `[ds, ds+dn)` the one the path `a` followed by `b` (either may be empty) spells in the text of
+## module `[ms, ms+ml)`: that path from the root, or under an ancestor of the text's module?
+module_answers_path := fn(src : ptr(u8), ds : usize, dn : usize, a : LSpan, b : LSpan, ms : usize, ml : usize) -> bool {
+  pn := a.n + b.n
+  if dn < pn { return false }
+  pl := dn - pn
+  if not type_module_eq(src, ds + pl, a.n, a.s, a.n) or not type_module_eq(src, ds + pl + a.n, b.n, b.s, b.n) { return false }
+  if pl == 0 { return true }
+  if pl < 3 { return false }
+  sep := str_at((src + ds + pl - 2), 2)
+  if sep != "__" and sep != "::" { return false }
+  type_anc_rank_from(src, ds, pl - 2, ms, ml) >= 0
+}
+## Is `d` a fn the PROGRAM wrote that the callee `[cs, cs+cl)` may mean (`prelude_name_reaches`): an
+## ambient-library module's declaration does not count. The one per-declaration test `callee_is_program_fn` asks, and the walk
 ## sema's #1719 refusal makes over the same declarations asks it too.
 pub decl_is_program_fn_named := fn(dp : ptr(Decl), src : ptr(u8), cs : usize, cl : usize) -> bool {
   d := deref(dp)
-  d.kind == DECL_KIND_FN and streq(src, d.name_start, d.name_len, cs, cl) and not module_spelled_ambient(src, d.mod_start, d.mod_len)
+  d.kind == DECL_KIND_FN and streq(src, d.name_start, d.name_len, cs, cl) and prelude_name_reaches(src, d.mod_start, d.mod_len, type_naming_at(src, cs))
 }
-## #1718 — does the program declare a module-level fn spelled `nm` (`decl_is_program_fn_named`'s test,
-## by text)? The driver asks it between its two parse passes, so the parser can leave a call of a
-## program-declared `bitcast` an ordinary call (Declarations §6.1: the declaration joins the name's
-## overload set; Grammar §2.3: `bitcast` is a prelude identifier, not a keyword).
-pub program_declares_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str) -> bool {
+## #1718 — the modules that make `nm` (`bitcast`) a program name: each declares a fn of that name, or an alias
+## of one (`bitcast := m::f`, #2285). The driver collects them between its two parse passes, so the parser can
+## leave a call of the program's `bitcast` an ordinary call (Declarations §6.1: the declaration joins the
+## name's overload set; Grammar §2.3: `bitcast` is a prelude identifier, not a keyword). Per declaration
+## two words, the module's span: only that module and the modules under it name the declaration
+## (`parses_program_bitcast`). `out` holds `2 * vec_len(decls)` words.
+pub collect_program_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str, in out out : rt::Vec) {
   cnt := rt::vec_len(deref(decls))
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_get(decls, i))
-    if d.kind == DECL_KIND_FN and str_at((src + d.name_start), d.name_len) == nm and not module_spelled_ambient(src, d.mod_start, d.mod_len) { return true }
+    if str_at((src + d.name_start), d.name_len) == nm and not module_is_ambient(src, d.mod_start, d.mod_len) {
+      mut listed := d.kind == DECL_KIND_FN
+      if not listed and decl_may_alias(decls, src, i, d.name_start, d.name_len) {
+        en : Option(usize) = fn_alias_end(decls, src, i)
+        match en { Some(_e) => { listed = true } None => {} }
+      }
+      if listed {
+        rt::vec_push(out, d.mod_start)
+        rt::vec_push(out, d.mod_len)
+      }
+    }
     i += 1
+  }
+}
+## May `bitcast` in the text of module `[ms, ms+ml)` mean a declaration `collect_program_fn` listed?
+pub parses_program_bitcast := fn(tbl : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize) -> bool {
+  nmod := Option(ModSpan).Some(ModSpan(s = ms, l = ml))
+  cnt := rt::vec_len(deref(tbl))
+  mut i : usize = 0
+  while i + 1 < cnt {
+    if prelude_name_reaches(src, rt::vec_get(deref(tbl), i), rt::vec_get(deref(tbl), i + 1), nmod) { return true }
+    i += 2
   }
   false
 }

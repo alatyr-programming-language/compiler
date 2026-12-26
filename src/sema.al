@@ -85,9 +85,52 @@ pub CheckErr := usize
 ## it, so with no extent published nothing is dropped and every location this channel renders today is
 ## preserved byte-for-byte. `src/` and `lib/` contain no `@alloc` and no `defer`, so no synthesized span
 ## exists while the compiler compiles itself and this is fixpoint-neutral.
+## #2156 — an erased alias call names the function by the alias declaration's own text, so a refusal of that call
+## is located at the call the user wrote (`sema_erase_fn_alias` records the pairs, `sema_erased_enter` picks
+## the one of the call being checked).
 diag_span := fn(s : usize) -> usize {
   if ast::span_is_synthetic(s) { return 0 }
+  if s != 0 and s == SEMA_ERASED_NAME { return SEMA_ERASED_CALL }
   s
+}
+## The offset of the function name the erased alias call being checked was given, and that call's own offset.
+mut SEMA_ERASED_NAME : usize = 0
+mut SEMA_ERASED_CALL : usize = 0
+mut SEMA_ERASED_CALL_N : usize = 0
+## Every erased call: its node, the offset of the name it was given, and the offset and length of the name the
+## user wrote.
+mut SEMA_ERASED_BASE : rt::WTab = rt::WTab(0)
+mut SEMA_ERASED_CAP : rt::Words = rt::Words(0)
+mut SEMA_ERASED_N : usize = 0
+sema_erased_mark := fn(e : ptr(Expr), name_s : usize, call_s : usize, call_n : usize) {
+  mut sb := SEMA_ERASED_BASE
+  mut sc := SEMA_ERASED_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SEMA_ERASED_N, 4), rt::wtab_words(SEMA_ERASED_N + 1, 4))
+  SEMA_ERASED_BASE = sb
+  SEMA_ERASED_CAP = sc
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 0), unchecked bitcast(usize, e))  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 1), name_s)
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 2), call_s)
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 3), call_n)
+  SEMA_ERASED_N += 1
+}
+## Is `e` a call an alias was erased from? Then a refusal at its name is located at the call as written, until
+## another erased call is entered.
+sema_erased_enter := fn(e : ptr(Expr)) -> bool {
+  if SEMA_ERASED_N == 0 { return false }
+  cs := expr_call_callee_span(e)
+  if cs.n == 0 { return false }
+  mut i := SEMA_ERASED_N
+  while i > 0 {
+    i -= 1
+    if rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 0)) == unchecked bitcast(usize, e) and rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 1)) == cs.s {  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
+      SEMA_ERASED_NAME = cs.s
+      SEMA_ERASED_CALL = rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 2))
+      SEMA_ERASED_CALL_N = rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 3))
+      return true
+    }
+  }
+  false
 }
 unbound_err := fn(s : usize, n : usize) -> CheckErr { 1 + diag_span(s) * 4 }
 mismatch_err := fn(s : usize, n : usize) -> CheckErr { 2 + diag_span(s) * 4 }
@@ -576,6 +619,17 @@ pub defer_value_msg := fn(raw : usize) -> str {
   if raw % 4 == 1 { return "a LITERAL sub-pattern of a variant payload in a `match` whose value is a `str`, a struct or another aggregate, or of a type not known here, and is used before the function returns it: not supported yet (compiler limitation, #2051) - put the `match` in a function that returns it, or bind the payload and compare it in statements" }
   if raw % 4 == 2 { return "a LITERAL sub-pattern in a variant with several payload components, of which one is not known to be a scalar: not supported yet (compiler limitation, #2051) - give the variant one struct for its payload, or scalar components only" }
   "a deferred action that HAS A VALUE is ill-formed: nothing receives the value (Memory §5.8, SYN-10) - discard it explicitly, `defer { _ := f() }`"
+}
+## Functions §3.4, Control Flow §3, §7 — a bare `return` out of a `-> T` body and a bare `break` out of a
+## `loop` whose value is used (`sema_bare_exits`). The low two bits say which exit it is. Placed above
+## DEFER_VALUE_DIAG_MARKER, so only that window's upper bound moves.
+BARE_EXIT_DIAG_MARKER : usize = 6905700000000000000
+bare_return_err := fn(s : usize) -> CheckErr { BARE_EXIT_DIAG_MARKER + diag_span(s) * 4 }
+bare_break_err := fn(s : usize) -> CheckErr { BARE_EXIT_DIAG_MARKER + diag_span(s) * 4 + 1 }
+## The message of a bare-exit code whose payload (the code without its marker) is `raw`.
+pub bare_exit_msg := fn(raw : usize) -> str {
+  if raw % 4 == 0 { return "a BARE `return` in a body with a result `-> T`: the result is left unwritten (Functions §3.4, Control Flow §7.3) - write `return <value>`, the value beginning on the line of the `return`" }
+  "a BARE `break` out of a `loop` whose value is used: the loop is left without a value (Control Flow §3, §7.2) - write `break <value>`, the value beginning on the line of the `break`"
 }
 ## Issue #1822 / Functions §2.3, §5.1 — a direct call that passes MORE arguments than its callee declares
 ## parameters: the surplus binds no parameter. The payload is the enum-variant-arity layout, 1024-wide:
@@ -6535,12 +6589,19 @@ agg_scalar_bad := fn(ss : usize, sn : usize, v : ptr(Expr), decls : ptr(rt::Vec)
 ## the call's arity, else the callee's — and 0 when the call is accepted.
 sema_program_intrinsic_call_bad := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> usize {
   nargs := expr_call_arity(e)
+  al : Option(usize) = lower_layout::program_fn_alias(decls, src, cs, cl)
   cnt := rt::vec_len(deref(decls))
   mut first_bad : usize = 0
   mut i : usize = 0
   while i < cnt {
     dp := decl_get(decls, i)
-    if lower_layout::decl_is_program_fn_named(dp, src, cs, cl) {
+    ## #2285: the function an alias of the name reaches (`shl := m::f`) is judged as one declared under it
+    mut named := lower_layout::decl_is_program_fn_named(dp, src, cs, cl)
+    match al {
+      Some(ai) => { if not named { named = lower_layout::fn_alias_names(decls, src, ai, i) } }
+      None => {}
+    }
+    if named {
       d := deref(dp)
       if not d.is_generic and d.arity == nargs and not decl_is_variadic(d, src) and not decl_is_slice_variadic(d) {
         bs := sema_decl_args_unproven(d.params_head, e, cs, decls, src, a)
@@ -6585,6 +6646,56 @@ sema_decl_args_unproven := fn(ph : Option(ptr(mut Param)), e : ptr(Expr), cs : u
     }
   }
   cs
+}
+## #2285 / Types §3.2 (OP-6) — the prelude's `shl`, `shr`, `rotl` and `rotr` take a `bitsN` or an integer and
+## a `usize` count. An aggregate, a `str`, an array, a view or a float is an operand of none of them, and the
+## lowering shifted its first word: `shl(v, 1)` of a struct answered 84 for a first field of 42. Asked after the
+## arguments are checked, of a call that reaches the prelude's function. Only a type sema KNOWS is refused.
+## The answer is the span to report (the callee's when the operand has none), and 0 when the call stands.
+sema_prelude_shift_bad := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> usize {
+  if expr_call_arity(e) != 2 { return 0 }
+  nm := lower_layout::intrinsic_callee(decls, src, cs, cl)
+  if not (nm == "shl" or nm == "shr" or nm == "rotl" or nm == "rotr") { return 0 }
+  mut ag : Option(ptr(mut Arg)) = expr_call_args_head(e)
+  loop {
+    match ag {
+      Some(agq) => {
+        ca := deref(arg_p(agq))
+        if sema_no_shift_operand(ca.e, decls, upto, src, locals, nloc) {
+          bs := s_of(ca.e, a)
+          if bs == 0 { return cs }
+          return bs
+        }
+        ag = ca.next
+      }
+      None => { return 0 }
+    }
+  }
+  0
+}
+## Is `v` KNOWN to have a type no shift or rotation takes: a struct, an enum, a tuple, a `str`, an array, a view
+## or a float? Judged by the value class and the type spelling sema recorded for it, then by the checker's own
+## record of an aggregate local.
+sema_no_shift_operand := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize) -> bool {
+  va : Ty = value_agg_ty(v, decls, upto, src, locals, nloc)
+  if kind_is_struct(va.kind) or kind_is_enum(va.kind) { return true }
+  if sema_is_float_lit(v) { return true }
+  vt : ir::VTy = sema_sty_get(v)
+  vc : ir::VCls = vt.cls
+  match vc {
+    VcFloat => { return true }
+    VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => {}
+  }
+  asp : ir::TySpell = sema_spell_norm(sema_arg_spell(v), decls, src)
+  if not sema_spell_known(asp) { return false }
+  if ir::spell_bytes_view(asp) or ir::spell_array(asp) or sema_spell_is_view(asp, src) { return true }
+  if not sema_spell_text(asp) { return false }
+  if is_builtin_scalar_name(src, asp.s, asp.n) { return false }
+  ## a written array `[T; N]`, view `[T]` or tuple `(A, B)`, and `str`
+  hd := str_at((src + asp.s), 1)
+  if hd == "[" or hd == "(" or str_at((src + asp.s), asp.n) == "str" { return true }
+  st : Ty = resolve_ty(src, asp.s, asp.n, decls, upto)
+  kind_is_struct(st.kind) or kind_is_enum(st.kind)
 }
 ## The spelling an argument is judged by: the one sema recorded for it, else, through an `unchecked`
 ## grant and a byte offset `p + n` / `p - n`, the pointer's own (Memory §4.5, MEM-17: the sum has `p`'s
@@ -11163,7 +11274,30 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     lpbad := sema_loop_record(e, decls, upto, src, a, locals, nloc)
     if lpbad != 0 { return Result(Ty, CheckErr).Err(mismatch_err(lpbad, 0)) }
   }
+  ## Before the check, so the call is judged as the direct call it is.
+  if ir::sty_on() {
+    if ncs.n != 0 and sema_after_dot(src, ncs.s) and sema_fn_alias_path(decls, src, ncs.s, ncs.n).n != 0 {
+      ## the erasure of `x.z()` asks for the type of `x`
+      match expr_call_args_head(e) { Some(q) => { xt := check_expr(deref(arg_p(q)).e, decls, upto, src, a, locals, nloc)? }; None => {} }
+    }
+    sema_erase_fn_alias(e, decls, src, locals, nloc, a)
+  }
+  sema_erased_enter(e)
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
+  if SEMA_ERASED_N != 0 {
+    ## an argument that is an alias call left its own pair
+    sema_erased_enter(e)
+    ## The fences on a field's owner ran before the check, when the owner was still a call of the alias.
+    ow : Option(ptr(Expr)) = sema_field_owner(e)
+    match ow {
+      Some(o) => {
+        if sema_erased_enter(o) and expr_statement_has_unbound(e, decls, upto, src, a, locals, nloc) {
+          return Result(Ty, CheckErr).Err(unbound_code(e, decls, upto, src, a, locals, nloc))
+        }
+      }
+      None => {}
+    }
+  }
   if ir::sty_on() {
     match r {
       Result::Ok(t) => {
@@ -11184,6 +11318,140 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     }
   }
   r
+}
+## The value a field or a position is read from.
+sema_field_owner := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(e) {
+    Expr::Field(base, fs, fl) => { Option(ptr(Expr)).Some(base) }
+    Expr::Index(base, idx) => { Option(ptr(Expr)).Some(base) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { Option(ptr(Expr)).None }
+  }
+}
+## Does the bare name `[s, s+n)`, written in the module `wm`, name something other than a function there
+## (Declarations §5, Modules §3)? The nearest declaration or import of the name on the chain of `wm` decides,
+## so a function of that name in an unrelated module does not answer for a type of this one (#2156).
+sema_names_non_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, wm : SpanMod) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  mut nn := sni_first(decls, src, s, n)
+  mut pn := sni_first(decls, src, 0, 0)
+  mut i := sni_min(nn, pn)
+  mut best : i64 = 0 - 1
+  mut other := false
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    mut binds := d.name_len != 0 and streq(src, d.name_start, d.name_len, s, n) and not guard_is_false(d, src)
+    mut fn_here := d.is_fn or d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_SYSCALL
+    mut via := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
+    if d.kind == lower_layout::DECL_KIND_VALUE and not d.is_fn and d.arity == 0 and d.ret_tl != 0 {
+      if d.name_len == 0 {
+        via = sema_projection_head_for(src, d.ret_ts, d.ret_tl, s, n)
+        binds = via.qual
+      } else if binds { via = sema_gref_split(src, d.ret_ts, d.ret_tl) }
+    }
+    if binds {
+      rk := lower_layout::type_mod_rank_from(src, d.mod_start, d.mod_len, wm.s, wm.n)
+      if rk >= 0 and rk >= best {
+        if via.qual {
+          mut hl := via.ml
+          mut ts := via.ns
+          mut tl := via.nl
+          ## a listed projection's right-hand side is the module path, and the name is the one it lists
+          if d.name_len == 0 {
+            if via.nl != 0 { hl = via.ns + via.nl - via.ms }
+            ts = s
+            tl = n
+          }
+          f : Option(u64) = sema_rec_qual(decls, src, via.ms, hl, ts, tl, wm, true)
+          match f { Some(x) => { fn_here = true }; None => {} }
+        }
+        if rk > best { other = false }
+        best = rk
+        if not fn_here { other = true }
+      }
+    }
+    if nn == i { nn = sni_next(decls, nn) }
+    if pn == i { pn = sni_next(decls, pn) }
+    i = sni_min(nn, pn)
+  }
+  other
+}
+## The right-hand side of a renaming function alias of the module that writes `[s, s+n)` (`z := loc`,
+## `mk2 := m::mk`; Modules §4.1), 0/0 when the name is none. An alias that keeps the function's name
+## (`mk := m::mk`) is left to the resolvers, which find the function by that name, and an alias of a generic
+## function to `sema_call_renames_generic`, which refuses the call (#1920).
+sema_fn_alias_path := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> VSpan {
+  none := VSpan(s = 0, n = 0)
+  if sema_gref_split(src, s, n).qual { return none }
+  wm := sema_span_module(decls, src, s)
+  if not wm.found { return none }
+  cnt := rt::vec_len(deref(decls))
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, s, n) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, wm.s, wm.n) {
+      if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or local_is_mut(src, d.name_start) { return none }
+      mut p := VSpan(s = d.ret_ts, n = d.ret_tl)
+      ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+      if p.n == 0 and unchecked bitcast(usize, d.value) != 0 { p = expr_var_span(d.value) }
+      g := sema_gref_split(src, p.s, p.n)
+      if p.n == 0 or streq(src, g.ns, g.nl, s, n) { return none }
+      if not g.qual and sema_names_non_fn(decls, src, p.s, p.n, wm) { return none }
+      di : Option(u64) = sema_rec_decl(decls, src, p.s, p.n, true)
+      match di { Some(x) => { if deref(decl_get(decls, usize(x))).is_generic { return none } }; None => { return none } }
+      return p
+    }
+    i = sni_next(decls, i)
+  }
+  none
+}
+## Modules §4.1 — an alias is erased: a call `z(x)` through `z := loc` becomes `loc(x)` in the tree,
+## so every emitter reads the function's own result type and layout (#2156). A local of the alias's name in
+## scope is what the call names instead (Declarations §6.1); in `x.z()` a field `z` of `x` is. Two calls are
+## refused, since the emitters would read a wrong value: one where a local hides the FUNCTION's name, which
+## the erased call would then mean, and one with named arguments, which parses as a struct literal of `z`.
+sema_erase_fn_alias := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      if cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) { return }
+      if sema_after_dot(src, cs) {
+        match ah {
+          Some(q) => {
+            fsp : ir::TySpell = sema_spell_field(sema_spell_norm(sema_sty_spell_get(deref(arg_p(q)).e), decls, src), cs, cl, decls, src, a)
+            if sema_spell_known(fsp) { return }
+          }
+          None => {}
+        }
+      } else {
+        own : Option(u64) = sema_vty_open_local_ns(locals, nloc, src, cs, cl)
+        match own { Some(l) => { return }; None => {} }
+      }
+      p := sema_fn_alias_path(decls, src, cs, cl)
+      if p.n == 0 { return }
+      hid : Option(u64) = sema_vty_open_local_ns(locals, nloc, src, p.s, p.n)
+      match hid {
+        Some(l) => { sema_alias_call_reject(src, cs, "selfhost: this call goes through an alias of a function whose own name a local hides here: not supported yet (compiler limitation, #2156) - rename the local") }
+        None => {}
+      }
+      sema_erased_mark(e, p.s, cs, cl)
+      deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Call(p.s, p.n, na, ah)  ## unchecked-ok: the call is rewritten in place; the walk hands every node over as a read-only `ptr(Expr)`
+    }
+    Expr::StructLit(ss, sl, nf, fh) => {
+      if sl == 0 or ast::span_is_synthetic(ss) { return }
+      p := sema_fn_alias_path(decls, src, ss, sl)
+      if p.n != 0 { sema_alias_call_reject(src, ss, "selfhost: named arguments in a call through an alias of a function: not supported yet (compiler limitation, #2156) - call the function by its own name, or pass the arguments by position") }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+}
+sema_alias_call_reject := fn(src : ptr(u8), at : usize, msg : str) {
+  lower_layout::ll_show_src_line(src, at)
+  panic(msg)
 }
 ## docs/ir.md §3.8 item 9 — the location of a binary operator whose two operands sema recorded as
 ## integers of opposite signedness (its left operand's), `None` when there is none. A literal-only
@@ -11456,11 +11724,20 @@ sema_vty_int_name := fn(t : ir::VTy) -> str {
 sema_vty_op_is_boolean := fn(op : u8) -> bool { op == 40 or op == 41 or op == 42 }
 ## The declaration offset of the innermost local named `[s, s+n)`, when one is in scope.
 sema_vty_local_ns := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> Option(u64) {
+  sema_vty_local_find(locals, nloc, src, s, n, true)
+}
+## `sema_vty_local_ns` without the locals whose block has ended: the name means the module's again there
+## (Declarations §6.1, #2156). The type record of a plain name does not ask it: the emitters still read the
+## ended local's slot (#432), and a record of the module's type would choose an overload that reads it.
+sema_vty_open_local_ns := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize) -> Option(u64) {
+  sema_vty_local_find(locals, nloc, src, s, n, false)
+}
+sema_vty_local_find := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), s : usize, n : usize, ended : bool) -> Option(u64) {
   mut found : Option(u64) = Option(u64).None
   mut i : usize = 0
   while i < nloc {
     l := lvec_at(locals, i)
-    if streq(src, l.ns, l.nl, s, n) { found = Option(u64).Some(u64(l.ns)) }
+    if (ended or not l.closed) and streq(src, l.ns, l.nl, s, n) { found = Option(u64).Some(u64(l.ns)) }
     i += 1
   }
   found
@@ -13081,6 +13358,26 @@ sema_vty_spell := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> 
   if ir::vty_known(vt) { return vt }
   sema_vty_kind(resolve_kind(src, sp.s, sp.n, decls, rt::vec_len(deref(decls))))
 }
+## The function a same-module alias `z := loc` names (Modules §4.1: an alias is erased), for a name no fn
+## carries. One step only: an alias of an alias is refused where it is declared. A `mut` binding is a value.
+sema_rec_fn_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, wm : SpanMod) -> Option(u64) {
+  cnt := rt::vec_len(deref(decls))
+  mut i := sni_first(decls, src, s, n)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl == 0
+       and streq(src, d.name_start, d.name_len, s, n) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, wm.s, wm.n) {
+      ## null-ok: Decl.value — a declaration with no initializer carries a null value (ast.al; not an Option).
+      if local_is_mut(src, d.name_start) or unchecked bitcast(usize, d.value) == 0 { return Option(u64).None }
+      rv := expr_var_span(d.value)
+      if rv.n == 0 or sema_names_non_fn(decls, src, rv.s, rv.n, wm) { return Option(u64).None }
+      return sema_rec_pick(decls, src, rv.s, rv.n, 0, 0, false, wm, true)
+    }
+    i = sni_next(decls, i)
+  }
+  Option(u64).None
+}
+
 ## The one declaration a name `[s, s+n)` written at `s` denotes, of the kind a call or a value read
 ## wants (`want_fn`: a fn; else a module-level value binding). A qualified name is matched by its module
 ## head (the segment match `sema_vis_pair` applies; a root alias `strbuf := rt` or a path alias
@@ -13101,6 +13398,10 @@ sema_rec_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, w
     None => {}
   }
   if not wm.found { return Option(u64).None }
+  if want_fn {
+    al : Option(u64) = sema_rec_fn_alias(decls, src, s, n, wm)
+    match al { Some(ai) => { return al }; None => {} }
+  }
   cnt := rt::vec_len(deref(decls))
   ## the declarations of this name and the nameless projections, merged in declaration order
   mut nn := sni_first(decls, src, s, n)
@@ -13583,7 +13884,7 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     }
     Expr::Call(cs, cl, na, ah) => {
       ## a call of a fn-typed local or parameter: the `-> R` of its `fn(…) -> R` type
-      lf : Option(u64) = sema_vty_local_ns(locals, nloc, src, cs, cl)
+      lf : Option(u64) = sema_vty_open_local_ns(locals, nloc, src, cs, cl)
       match lf {
         Some(lfn) => { sema_spell_fn_result(sema_sty_bind_spell_get(usize(lfn)), src) }
         None => {
@@ -13611,7 +13912,10 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::StrLit(ls, ln, lbl, lps, lpn) => { if lpn == 0 { sema_spell_bytes_view() } else { sema_spell_none() } }
     ## a sub-slice of a view is a view of the same element type
     Expr::Slice(sb, slo, shi) => {
-      bsp : ir::TySpell = sema_spell_norm(sema_spell_child(sb, locals, nloc, decls, src, a), decls, src)
+      mut bsp : ir::TySpell = sema_spell_norm(sema_spell_child(sb, locals, nloc, decls, src, a), decls, src)
+      ## `p[lo..hi]` through a pointer is `deref(p)[lo..hi]`: one auto-deref (Types §6.4, #1835)
+      psp : ir::TySpell = sema_spell_pointee(bsp, decls, src)
+      if sema_spell_known(psp) { bsp = sema_spell_norm(psp, decls, src) }
       if sema_spell_is_view(bsp, src) { bsp }
       else {
         ## a sub-slice of an array is a view of its element type
@@ -15076,7 +15380,11 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       ## (`lower_layout::callee_is_program_fn`). The ambient library declares some of these names
       ## generically (`len(T : type, …)`), which made argument 0 read as a type argument above and go
       ## unchecked; here every argument is a value checked and recorded, and the call is judged below.
-      qprog := not qloc and not ecallee_is(qcs) and lower_layout::callee_is_program_fn(decls, src, qcs, qcl)
+      ## #2285 — a call an alias was erased from (`shl := f`, #2156) is judged under the name the user wrote.
+      mut pcs := qcs
+      mut pcl := qcl
+      if sema_erased_enter(e) { pcs = SEMA_ERASED_CALL ; pcl = SEMA_ERASED_CALL_N }
+      qprog := not qloc and not ecallee_is(qcs) and lower_layout::callee_is_program_fn(decls, src, pcs, pcl)
       mut g : Option(ptr(mut Arg)) = qargs_head
       mut pidx := 0
       mut bad := false
@@ -15138,8 +15446,13 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       ## outranks a sticky `mark_failed` code an earlier fence in `check_expr_core` recorded for the same
       ## call (#1663's immutable place argument): which declaration the call reaches comes first.
       if qprog {
-        pib := sema_program_intrinsic_call_bad(e, qcs, qcl, decls, src, a)
+        pib := sema_program_intrinsic_call_bad(e, pcs, pcl, decls, src, a)
         if pib != 0 { pe := Result(Ty, CheckErr).Err(mismatch_err(pib, 0)); return pe }
+      }
+      ## #2285 — the prelude's shifts and rotations of a value they do not take (`sema_prelude_shift_bad`)
+      if not qprog and not qloc and not ecallee_is(qcs) {
+        shb := sema_prelude_shift_bad(e, qcs, qcl, decls, upto, src, locals, nloc, a)
+        if shb != 0 { she := Result(Ty, CheckErr).Err(mismatch_err(shb, 0)); return she }
       }
       if qov { Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyUnknown, ns = 0, nl = 0)) }
       else { Result(Ty, CheckErr).Ok(callee_ret_ty(decls, upto, src, qcs, qcl)) }
@@ -18390,6 +18703,367 @@ sema_stmts_end := fn(head : Option(ptr(mut Stmt)), stop : Option(ptr(mut Stmt)),
   }
   EndKind.EndNone
 }
+## ── A BARE EXIT WHERE A VALUE IS NEEDED ──────────────────────────────────────────────────────────
+##
+## Functions §3.4, Control Flow §7.3: a function or `fn` value with a result `-> T` is left by `return expr`;
+## a bare `return` belongs to a function without a result or with named `out`s. Control Flow §3, §7.2: a
+## `loop` whose value is used takes it from its reachable `break value` exits, so a bare `break` out of it
+## leaves no value. Grammar §2.6 ends the statement at the line break, so a value written on the next line
+## is another statement. Both exits used to build and answer a word nobody wrote.
+##
+## Code after a diverging statement is unreachable (Control Flow §3) and is not judged, and neither is the
+## branch a `comptime if` does not select (Comptime §9.2). A `comptime` condition sema cannot fold, and every
+## arm of a `comptime match`, is judged: a refusal is loud, a value nobody wrote is not.
+
+## One enclosing loop of the walked statement. `valued`: its value is used; `left`: a reachable `break`
+## leaves it. A `break`'s depth counts these frames outward.
+ExitLoop := struct { valued : bool, left : bool, outer : Option(ptr(mut ExitLoop)) }
+## The walked body. `result`: it has a `-> T` result. `locals`: the names the body binds, given when a call
+## that never returns ends the block (`panic`, or a `Never` function no local hides); `None` when no call
+## does. `at`: the offset to name when an exit has none.
+ExitWalk := struct { decls : ptr(rt::Vec), src : ptr(u8), locals : Option(ptr(LVec)), result : bool, at : usize, found : CheckErr }
+
+## What a `defer` marker call is (`sema_defer_value_err` tells how the parser spells one): its action runs
+## when the scope is left, so nothing in it ends the block it stands in.
+DeferMark := enum { DmNone, DmAction, DmOpen, DmClose }
+defer_mark := fn(e : ptr(Expr), src : ptr(u8)) -> DeferMark {
+  cs := expr_call_callee_span(e)
+  if cs.n == 0 { return DeferMark.DmNone }
+  nm := str_at((src + cs.s), cs.n)
+  if nm == "__defer" { return DeferMark.DmAction }
+  if nm == "__deferblk" { return DeferMark.DmOpen }
+  if nm == "__deferblkend" { return DeferMark.DmClose }
+  DeferMark.DmNone
+}
+
+## The `exit_*` walkers answer whether control never reaches the end of what they walk, and leave the first
+## refusal in `found`. `used`: the value of the walked construct is used.
+exit_args := fn(head : Option(ptr(mut Arg)), lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if exit_expr(ga.e, true, lp, w) { return true }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## The arms of a `match` whose value is `used`: control passes the `match` when it passes one arm.
+exit_arms := fn(head : Option(ptr(mut Arm)), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut ends := ast::arm_any(head)
+  mut arm : Option(ptr(mut Arm)) = head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        ## an arm that holds statements alone carries the parser's placeholder expression
+        tail := ir::expr_present(am.body) and not exit_placeholder(am.body)
+        mut ae := exit_stmts(am.body_stmts, used and not tail, lp, w)
+        if tail and not ae { ae = exit_expr(am.body, used, lp, w) }
+        if not ae { ends = false }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  ends
+}
+## Is `e` an expression the parser put where the source has none (a `Num` with no text)?
+exit_placeholder := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(_v, _s, n) => { return n == 0 }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return false }
+  }
+}
+## A `loop` body: control passes the loop only by a `break` out of it.
+exit_loop := fn(body : Option(ptr(mut Stmt)), valued : bool, outer : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut f := ExitLoop(valued = valued, left = false, outer = outer)
+  here : Option(ptr(mut ExitLoop)) = Option(ptr(mut ExitLoop)).Some(ptr(f))
+  _ := exit_stmts(body, false, here, w)
+  not f.left
+}
+## A `while` or `for` body: it may run no turn at all, so control always passes it.
+exit_turns := fn(body : Option(ptr(mut Stmt)), outer : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) {
+  _ := exit_loop(body, false, outer, w)
+}
+## Does the call `e` never return: `panic`, or a call of one function whose result is `Never`?
+exit_call := fn(e : ptr(Expr), w : ptr(mut ExitWalk)) -> bool {
+  lo : Option(ptr(LVec)) = deref(w).locals
+  match lo {
+    Some(locals) => {
+      nloc := deref(locals).len
+      cs := sema_call_decl_span(e, deref(w).src, locals, nloc)
+      if cs.n == 0 { return false }
+      if lower_layout::intrinsic_callee(deref(w).decls, deref(w).src, cs.s, cs.n) == "panic" { return true }
+      k := sema_call_end(e, deref(w).decls, deref(w).src, locals, nloc)
+      match k {
+        EndNever => { return true }
+        EndNone => { return false }
+        EndValue => { return false }
+      }
+    }
+    None => { return false }
+  }
+}
+exit_expr := fn(e : ptr(Expr), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  if not ir::expr_present(e) { return false }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::FnRef => { return false }
+    ## the right operand of `and` / `or` may not run, so only the left one ends the block
+    Expr::Bin(_op, l, r) => {
+      if exit_expr(l, true, lp, w) { return true }
+      _ := exit_expr(r, true, lp, w)
+      return false
+    }
+    Expr::If(c, t, f) => {
+      if exit_expr(c, true, lp, w) { return true }
+      te := exit_expr(t, used, lp, w)
+      fe := exit_expr(f, used, lp, w)
+      return te and fe
+    }
+    Expr::Match(sc, ah) => {
+      if exit_expr(sc, true, lp, w) { return true }
+      return exit_arms(ah, used, lp, w)
+    }
+    Expr::Call(_cs, _cl, _na, ah) => {
+      if exit_args(ah, lp, w) { return true }
+      return exit_call(e, w)
+    }
+    Expr::StructLit(_ss, _sl, _nf, ah) => { return exit_args(ah, lp, w) }
+    Expr::EnumLit(_es, _el, _vs, _vl, _np, ah) => { return exit_args(ah, lp, w) }
+    Expr::ArrayLit(_ne, ah) => { return exit_args(ah, lp, w) }
+    Expr::Field(b, _fs, _fl) => { return exit_expr(b, true, lp, w) }
+    Expr::AddrOf(p) => { return exit_expr(p, true, lp, w) }
+    Expr::Deref(p) => { return exit_expr(p, true, lp, w) }
+    Expr::Try(p) => { return exit_expr(p, true, lp, w) }
+    Expr::Bitcast(p, _ts, _tl) => { return exit_expr(p, true, lp, w) }
+    Expr::Unchecked(p) => { return exit_expr(p, used, lp, w) }
+    Expr::Index(b, i) => {
+      if exit_expr(b, true, lp, w) { return true }
+      return exit_expr(i, true, lp, w)
+    }
+    Expr::CompField(b, i) => {
+      if exit_expr(b, true, lp, w) { return true }
+      return exit_expr(i, true, lp, w)
+    }
+    Expr::Slice(b, lo, hi) => {
+      if exit_expr(b, true, lp, w) { return true }
+      if exit_expr(lo, true, lp, w) { return true }
+      return exit_expr(hi, true, lp, w)
+    }
+    ## a `fn` value is a body of its own: its own result, and no loop of the function around it
+    Expr::Lambda(_at, _ph, _rs, rn, body, v) => {
+      outer_result := deref(w).result
+      deref(w).result = rn != 0
+      exit_body(body, v, w)
+      deref(w).result = outer_result
+      return false
+    }
+    Expr::Loop(b) => { return exit_loop(b, used, lp, w) }
+  }
+}
+## A function's or `fn` value's statements and the expression after them.
+exit_body := fn(body : Option(ptr(mut Stmt)), v : ptr(Expr), w : ptr(mut ExitWalk)) {
+  none := Option(ptr(mut ExitLoop)).None
+  tail := ir::expr_present(v) and not exit_placeholder(v)
+  result := deref(w).result
+  ends := exit_stmts(body, result and not tail, none, w)
+  if tail and not ends { _ := exit_expr(v, result, none, w) }
+}
+exit_stmts := fn(head : Option(ptr(mut Stmt)), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  mut cur : Option(ptr(mut Stmt)) = head
+  mut deferred := false
+  loop {
+    match cur {
+      Some(q) => {
+        if deref(w).found != 0 { break }
+        next : Option(ptr(mut Stmt)) = stmt_next(q)
+        mut ends := exit_stmt(q, used and not stmt_any(next), lp, w)
+        dm := stmt_defer_mark(q, deref(w).src)
+        match dm {
+          DmNone => {}
+          DmAction => { ends = false }
+          DmOpen => { deferred = true }
+          DmClose => { deferred = false }
+        }
+        if ends and not deferred { return true }
+        cur = next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+stmt_defer_mark := fn(q : ptr(mut Stmt), src : ptr(u8)) -> DeferMark {
+  st := deref(stmt_p(Stmt, q))
+  match st {
+    Stmt::ExprStmt(e, _nx) => { return defer_mark(e, src) }
+    Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop
+      | Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
+      | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => { return DeferMark.DmNone }
+  }
+}
+## The loop `depth` loops out from the innermost one.
+exit_target := fn(lp : Option(ptr(mut ExitLoop)), depth : usize) -> Option(ptr(mut ExitLoop)) {
+  mut f : Option(ptr(mut ExitLoop)) = lp
+  mut n := depth
+  while n > 0 {
+    match f { Some(fq) => { f = deref(fq).outer }; None => { return f } }
+    n -= 1
+  }
+  f
+}
+exit_break := fn(q : ptr(mut Stmt), v : ptr(Expr), depth : usize, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) {
+  if exit_expr(v, true, lp, w) { return }
+  target : Option(ptr(mut ExitLoop)) = exit_target(lp, depth)
+  match target {
+    Some(t) => {
+      deref(t).left = true
+      if deref(t).valued and not ir::expr_present(v) and deref(w).found == 0 {
+        mut at := deref(w).at
+        written : Option(usize) = ast::bare_break_at(q)
+        match written { Some(o) => { at = o }; None => {} }
+        deref(w).found = bare_break_err(at)
+      }
+    }
+    None => {}
+  }
+}
+exit_return := fn(v : ptr(Expr), lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) {
+  if not expr_is_no_tail(v) { _ := exit_expr(v, true, lp, w) }
+  else if deref(w).result and deref(w).found == 0 { deref(w).found = bare_return_err(sema_num_literal_start(v)) }
+}
+exit_stmt := fn(q : ptr(mut Stmt), used : bool, lp : Option(ptr(mut ExitLoop)), w : ptr(mut ExitWalk)) -> bool {
+  st := deref(stmt_p(Stmt, q))
+  match st {
+    Stmt::Assign(_ns, _nl, v, _nx) => { return exit_expr(v, true, lp, w) }
+    Stmt::FieldAssign(_bs, _bl, _fs, _fl, v, _nx) => { return exit_expr(v, true, lp, w) }
+    Stmt::FieldPathAssign(p, v, _nx) => {
+      if exit_expr(p, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::DerefAssign(p, v, _nx) => {
+      if exit_expr(p, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::IndexAssign(b, i, v, _nx) => {
+      if exit_expr(b, true, lp, w) or exit_expr(i, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::IndexFieldAssign(b, i, _fs, _fl, v, _nx) => {
+      if exit_expr(b, true, lp, w) or exit_expr(i, true, lp, w) { return true }
+      return exit_expr(v, true, lp, w)
+    }
+    Stmt::Return(v, _nx) => { exit_return(v, lp, w); return true }
+    Stmt::Break(v, depth, _nx) => { exit_break(q, v, depth, lp, w); return true }
+    Stmt::Continue(_d, _nx) => { return true }
+    Stmt::ExprStmt(e, _nx) => { return exit_expr(e, used, lp, w) }
+    Stmt::If(c, th, el, _nx) => {
+      if exit_expr(c, true, lp, w) { return true }
+      te := exit_stmts(th, used, lp, w)
+      ee := exit_stmts(el, used, lp, w)
+      return te and ee
+    }
+    Stmt::Match(sc, ah, _nx) => {
+      if exit_expr(sc, true, lp, w) { return true }
+      return exit_arms(ah, used, lp, w)
+    }
+    Stmt::Loop(b, _nx) => { return exit_loop(b, used, lp, w) }
+    Stmt::While(c, b, _nx) => {
+      if exit_expr(c, true, lp, w) { return true }
+      exit_turns(b, lp, w)
+      return false
+    }
+    Stmt::For(_vs, _vl, lo, hi, b, _nx) => {
+      if exit_expr(lo, true, lp, w) or exit_expr(hi, true, lp, w) { return true }
+      exit_turns(b, lp, w)
+      return false
+    }
+    Stmt::Unchecked(b, _nx) => { return exit_stmts(b, used, lp, w) }
+    Stmt::AllocWith(al, b, _nx) => {
+      if exit_expr(al, true, lp, w) { return true }
+      return exit_stmts(b, used, lp, w)
+    }
+    Stmt::CompIf(c, th, el, _nx) => {
+      sel := sema_comptime_if_sel(c, deref(w).src)
+      if sel == 1 { return exit_stmts(th, used, lp, w) }
+      if sel == 0 { return exit_stmts(el, used, lp, w) }
+      te := exit_stmts(th, used, lp, w)
+      ee := exit_stmts(el, used, lp, w)
+      return te and ee
+    }
+    Stmt::CompMatch(_sc, ah, _nx) => { return exit_arms(ah, used, lp, w) }
+    ## the unrolled turns stand in the loop around them; there may be none, so control passes
+    Stmt::CompFor(_vs, _vl, _iv, b, _nx) => {
+      _ := exit_stmts(b, false, lp, w)
+      return false
+    }
+    Stmt::CompForRange(_vs, _vl, _lo, _hi, b, _nx) => {
+      _ := exit_stmts(b, false, lp, w)
+      return false
+    }
+  }
+}
+## Walk declaration `d`: a module value, or the body of a function or test. `locals` as in `ExitWalk`.
+sema_exit_walk := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), locals : Option(ptr(LVec))) -> CheckErr {
+  has_result := d.ret_tl != 0
+  mut w := ExitWalk(decls = decls, src = src, locals = locals, result = has_result, at = d.name_start, found = 0)
+  if d.kind == lower_layout::DECL_KIND_VALUE {
+    none := Option(ptr(mut ExitLoop)).None
+    _ := exit_expr(d.value, true, none, ptr(w))
+  } else {
+    exit_body(d.body_stmts, d.value, ptr(w))
+  }
+  w.found
+}
+## The first bare exit of declaration `d` that leaves a value unwritten, as its diagnostic; 0 for none.
+## The first walk takes no call as diverging, so an ordinary body resolves no callee; only a body it would
+## refuse is walked again with the calls that never return resolved.
+sema_bare_exit_err := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {
+  no_names := Option(ptr(LVec)).None
+  strict := sema_exit_walk(d, decls, src, no_names)
+  if strict == 0 { return 0 }
+  mut fw := 0
+  mut fs := 0
+  mut locals := lvec_new(a, 1, ptr(fw), ptr(fs), d.mod_start, d.mod_len)
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        sema_collect_name(ptr(locals), src, pm.ns, pm.nl)
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  sema_collect_stmts(d.body_stmts, ptr(locals), src, a)
+  sema_collect_expr(d.value, ptr(locals), src, a)
+  names : Option(ptr(LVec)) = Option(ptr(LVec)).Some(ptr(locals))
+  sema_exit_walk(d, decls, src, names)
+}
+## Every body of the program, those of nested package modules included, which `check_program_decl` trusts.
+sema_bare_exits := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> CheckErr {
+  cnt := rt::vec_len(deref(decls))
+  for i in 0..cnt {
+    d := deref(decl_get(decls, i))
+    body := d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_TEST or d.kind == lower_layout::DECL_KIND_VALUE
+    if body and not guard_is_false(d, src) {
+      e := sema_bare_exit_err(d, decls, src, a)
+      if e != 0 { return e }
+    }
+  }
+  0
+}
+
 ## The source offset a refusal of the value of statement `q` names: its own expression's, or the
 ## condition's / scrutinee's of an `if` / `match` that yields it; 0 when none has one.
 sema_stmt_value_span := fn(q : ptr(mut Stmt)) -> usize {
@@ -20548,7 +21222,7 @@ is_mod_mut_global := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
 ## either separate spans or an expression, so recover one root Var for all bounded aggregate paths.
 ## Pointers/deref places deliberately return no root: their mutability contract is a separate pointer
 ## tier and must not be guessed by this local-binding fence.
-sema_place_root_var := fn(e : ptr(Expr)) -> VSpan {
+pub sema_place_root_var := fn(e : ptr(Expr)) -> VSpan {
   match deref(e) {
     Expr::Var(s, n) => { VSpan(s = s, n = n) }
     Expr::Field(base, fs, fl) => { sema_place_root_var(base) }
@@ -25776,6 +26450,11 @@ check_program_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Ar
   if vis1 != 0 {
     if not SEMA_WALK_ALL { return vis1 }
     if first == 0 { first = vis1 }
+  }
+  bx := sema_bare_exits(decls, src, a)
+  if bx != 0 {
+    if not SEMA_WALK_ALL { return bx }
+    if first == 0 { first = bx }
   }
   cnt := rt::vec_len(deref(decls))
   ## docs/ir.md §3.8 (#1028) — in the record walk (`set_walk_all`) a refusal does not end the walk: it

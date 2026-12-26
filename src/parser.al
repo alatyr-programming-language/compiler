@@ -872,7 +872,7 @@ clone_one_stmt := fn(a : ptr(mut rt::Arena), st : ptr(mut Stmt), ok : ptr(mut bo
     Stmt::For(fns, fnl, lo, hi, b, nx) => { mut clo := expr_null(); if unchecked bitcast(usize, lo) != 0 { clo = clone_expr(a, lo, ok) }; mut chi := expr_null(); if unchecked bitcast(usize, hi) != 0 { chi = clone_expr(a, hi, ok) }; cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.For(fns, fnl, clo, chi, cbs, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::Loop(b, nx) => { cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.Loop(cbs, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::Unchecked(b, nx) => { cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.Unchecked(cbs, Option.None)); r = Option.Some(nn) }
-    Stmt::Break(bv, bd, nx) => { mut cbv := expr_null(); if unchecked bitcast(usize, bv) != 0 { cbv = clone_expr(a, bv, ok) }; nn := snode(a, Stmt.Break(cbv, bd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
+    Stmt::Break(bv, bd, nx) => { mut cbv := expr_null(); if unchecked bitcast(usize, bv) != 0 { cbv = clone_expr(a, bv, ok) }; nn := snode(a, Stmt.Break(cbv, bd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n); at : Option(usize) = ast::bare_break_at(st); match at { Some(o) => { ast::bare_break_mark(nn, o) }; None => {} } }
     Stmt::Continue(cd, nx) => { nn := snode(a, Stmt.Continue(cd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::DerefAssign(p, v, nx) => { cp := clone_expr(a, p, ok); cv := clone_expr(a, v, ok); nn := snode(a, Stmt.DerefAssign(cp, cv, Option.None)); r = Option.Some(nn) }
     Stmt::IndexAssign(b, ix, v, nx) => { cb := clone_expr(a, b, ok); cix := clone_expr(a, ix, ok); cv := clone_expr(a, v, ok); nn := snode(a, Stmt.IndexAssign(cb, cix, cv, Option.None)); r = Option.Some(nn) }
@@ -2060,19 +2060,28 @@ pub set_structs_tbl := fn(p : usize) { P_STRUCTS_TBL = p }
 ## Whether the struct field-order table is present (non-zero).
 structs_known := fn() -> bool { return P_STRUCTS_TBL != 0 }
 
-## #1718 — does the PROGRAM declare a module-level fn named `bitcast`? `bitcast` is a prelude identifier,
+## #1718 — the PROGRAM's module-level declarations of a fn named `bitcast`. `bitcast` is a prelude identifier,
 ## not a keyword (Grammar §2.3), and such a declaration joins the name's overload set (Declarations
 ## §6.1). The parser builds the reinterpret before any declaration is known, so the driver answers this
-## from PASS 1's decls (`lower_layout::program_declares_fn`) and sets it for PASS 2. When it holds,
+## from PASS 1's decls (`lower_layout::collect_program_fn`) and sets it for PASS 2. Where one is in reach,
 ## `bitcast(…)` parses as an ordinary call unless its first argument is a type (`bitcast_type_first`),
 ## the one shape only the prelude's reinterpret accepts: the lowerings route an ordinary call to the
 ## declaration (`lower_layout::callee_is_program_fn`), and sema refuses, located, a call no program
-## declaration of the name provably accepts (#1719). False on every single-pass path, which keeps the
-## old parse.
-mut P_PROG_BITCAST := false
+## declaration of the name provably accepts (#1719). `None` on every single-pass path, which keeps
+## the old parse.
+mut P_PROG_BITCAST : Option(ptr(rt::Vec)) = Option.None
 
-## Set by the driver between its parse passes (`false` before PASS 1).
-pub set_prog_bitcast := fn(b : bool) { P_PROG_BITCAST = b }
+## Set by the driver between its parse passes, cleared before PASS 1.
+pub set_prog_bitcast := fn(p : ptr(rt::Vec)) { P_PROG_BITCAST = Option(ptr(rt::Vec)).Some(p) }
+pub clear_prog_bitcast := fn() { P_PROG_BITCAST = Option(ptr(rt::Vec)).None }
+## May `bitcast` in the module being parsed mean the program's?
+prog_bitcast_here := fn(pc : PC) -> bool {
+  t : Option(ptr(rt::Vec)) = P_PROG_BITCAST
+  match t {
+    Some(v) => { lower_layout::parses_program_bitcast(v, pc.src, pc.mod_s, pc.mod_l) }
+    None => { false }
+  }
+}
 
 ## Is the cursor (on the `(` of `bitcast(`) at an argument list of exactly TWO arguments, the only shape
 ## the reinterpret `bitcast(T, v)` has? One comma at paren/bracket/brace depth 0 before the matching `)`.
@@ -3485,10 +3494,10 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## the compiler's own bitcasts) is the identity class, erased before lowering → fixpoint-neutral. While scanning the target type, capture the pointee name span (the
       ## last ident at paren-depth 1 of a `ptr(…)` head), while `tgt_s`/`tgt_e` retain the complete
       ## target text for the formatter and pointer-specific lower paths.
-      ## #1718: only the two-argument shape, and beside a program-declared `bitcast` (`P_PROG_BITCAST`)
+      ## #1718: only the two-argument shape, and beside a program-declared `bitcast` (`prog_bitcast_here`)
       ## only when the first argument is a type (`bitcast_type_first`); otherwise the call falls through
       ## to the ordinary call parse below.
-      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and cur(pc).kind == 10 and bitcast_two_args(pc) and (not P_PROG_BITCAST or bitcast_type_first(pc)) {
+      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and cur(pc).kind == 10 and bitcast_two_args(pc) and (not prog_bitcast_here(pc) or bitcast_type_first(pc)) {
         pc.idx = pc.idx + 1               ## '('
         mut bdepth := 0
         mut sawptr := false               ## the target head is `ptr`
@@ -5514,6 +5523,14 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   if tok_kw(pc, "break") {
     bpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'break'
+    ## Grammar §2.6: a `break` that ends its line is complete, and the next line is another statement.
+    if tok_line_fresh(pc, pc.idx) {
+      no_val := expr_null()
+      near := lbl_near(pc, bpos)
+      bare_stmt := snode(pc.arena, Stmt.Break(no_val, near, Option.None))
+      ast::bare_break_mark(bare_stmt, bpos)
+      return bare_stmt
+    }
     mut bdepth : usize = 0
     mut break_label_s : usize = 0
     mut break_label_l : usize = 0
@@ -5523,9 +5540,13 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     }
     if break_label_l == 0 { bdepth = lbl_near(pc, bpos) }
     mut bval := expr_null()
-    if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc) }
+    mut valued := false
+    if not tok_line_fresh(pc, pc.idx) {
+      if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc); valued = true }   ## kind-literal-ok: lexer token kinds have no named form
+    }
     bstmt := snode(pc.arena, Stmt.Break(bval, bdepth, Option.None))
     stmt_label_mark(bstmt, break_label_s, break_label_l)
+    if not valued { ast::bare_break_mark(bstmt, bpos) }
     return bstmt
   }
   ## `continue [name]` — skip to the next iteration of the target loop (§7.1). `continue name` targets a
@@ -5533,6 +5554,10 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   if tok_kw(pc, "continue") {
     cpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'continue'
+    if tok_line_fresh(pc, pc.idx) {
+      near := lbl_near(pc, cpos)
+      return snode(pc.arena, Stmt.Continue(near, Option.None))
+    }
     mut cdepth : usize = 0
     mut continue_label_s : usize = 0
     mut continue_label_l : usize = 0
@@ -5547,6 +5572,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   }
   ## `return <cmp>` — an early return statement.
   if tok_kw(pc, "return") {
+    return_at := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'return'
     ## A BARE `return` (no value) — `if cond { return }` in a unit fn — is followed directly by
     ## the block close `}` (kind 13), a `;` separator (kind 30), or EOF. Without this guard the
@@ -5556,12 +5582,17 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## bare return as void — the old `Num(0)` was not recognised by `ex_is_no_tail` (which checks
     ## for value -1), so the IR builder tried to build it as a real value expression and failed
     ## with sema-gap literal on every void-returning function that used bare `return`.
-    if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 {
+    ## A `return` that ends its line is bare too (Grammar §2.6): no token that can begin a value
+    ## continues a line, so the next line is another statement.
+    mut bare := tok_line_fresh(pc, pc.idx)
+    if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 { bare = true }   ## kind-literal-ok: lexer token kinds have no named form
+    if bare {
       ## Bind the synthesized value node to a TEMP first — an inline `newnode(…)` nested as a
       ## constructor argument inside `Stmt.Return(…)` inside `snode(…)` mis-lowers (the nested
       ## multi-word `Expr.Num(…)` arg yields a stray handle, not the node pointer). Mirrors the
       ## proven `dummy := newnode(…)` pattern in the match-arm handler.
-      z := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
+      ## The first span word holds the keyword's offset; the length 0 marks it as no written literal.
+      z := newnode(pc.arena, Expr.Num(0 - 1, return_at, 0))
       return snode(pc.arena, Stmt.Return(z, Option.None))
     }
     rv := p_result(pc)

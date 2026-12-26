@@ -200,6 +200,23 @@ selector ever infers signedness, and there is no "unknown" default to drift.
 - **Frame objects** (`$k`) are per-function memory with a size and alignment: aggregate locals,
   address-taken scalars, spill-proof temporaries, sret buffers. `addr $k` yields their address.
 - **Globals and rodata** are symbols with a layout; `addr @sym` yields their address.
+  `ptr(G)` (#1995) is `addr @G` when the global's data cells are the layout a reader through the pointer
+  uses: a scalar, an array of 8-byte elements, or a struct of one word per field. x86_64 inlines an
+  immutable scalar or struct, so its read-only cell (Memory §2.3) is laid down where its address is taken,
+  once per program (#1706). A wasm global has no memory address: the wasm selector takes only a `load` or
+  `store` straight at `addr @G` and declines any other use of it.
+  A **fixed-array value** is a place and a layout: a name, a field, `deref(p)` (#1819), `unchecked v`
+  (#1856), or an `if` / `match` whose taken arm is copied into a fresh object (#1855). Whoever stores or
+  passes it copies all `N` elements. `p[lo..hi]` through a pointer to an array is a view of the pointee
+  (#1835, Types §6.4), its bounds checked against the array's length when they are not literals (#2359). Through a pointer only an array of 1- or
+  8-byte integers is built (`ib_arr_read_agreed`): a legacy body lays `[bool; N]` out one word per element.
+  `ptr(xs[i])` and `ptr(s.f)` (#1995) are the address the load of the same place would read, an element's
+  after its `bound`. While a legacy body may read through the pointer, only a layout both emissions share
+  leaves the function: an integer element of 1 or 8 bytes (an element's own address not at a signed byte,
+  which a legacy `deref(p)` does not extend), an 8-byte native-order scalar field, a word-tier
+  struct. A narrower field stays refused, because a legacy reader takes its whole slot, and so does
+  `ptr(mut bs[i])` of a narrower element, because a store through a pointer moved a word (#549). Legacy loads
+  and stores move the pointee's width since #2488; these refusals have not been measured again after it.
   A `str` literal's bytes are one more such symbol: the builder decodes the literal's escapes once into
   the program's literal table, and `addr @str<k>` names entry `k` (#1576). Each selector places those
   bytes read-only — x86_64, aarch64 and riscv64 in `.rodata` under a label of the selected function,
