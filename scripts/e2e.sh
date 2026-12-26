@@ -8956,8 +8956,73 @@ call := fn(b : u8) -> u64 {
 }
 main := fn() -> u64 { call(20) }
 AL
+  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its atomic operation, and
+  ## must still pass one, or the callee writes through its first argument.
+  cat > "$d/ir_run_discard.al" <<'AL'
+E9 := enum { X(u64, u64, u64, u64, u64, u64, u64, u64, u64), Y }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+arr := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { CNT = CNT + k; r : [u64; 9] = [k, 7, 7, 7, 7, 7, 7, 7, 7]; r }
+fwd := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { arr(p, k) }
+six := fn(p : ptr(mut u64), k : u64, c : u64, d : u64, e : u64, f : u64) -> [u64; 20] {
+  CNT = CNT + k + c + d + e + f
+  r : [u64; 20] = [k, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+  r
+}
+tup := fn(p : ptr(mut u64), k : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { CNT = CNT + k; (k, 7, 7, 7, 7, 7, 7, 7, 7) }
+enm := fn(p : ptr(mut u64), k : u64) -> E9 { CNT = CNT + k; E9.X(k, 7, 7, 7, 7, 7, 7, 7, 7) }
+tail := fn(p : ptr(mut u64)) { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); arr(p, 1) }
+leg := fn(p : ptr(mut u64)) {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(ptr(mut u64), u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) = tup
+  arr(p, 1)
+  fwd(p, 1)
+  for i in 0 .. 3 { six(p, 1, 1, 1, 1, 1) }
+  if CNT > 0 { tup(p, 1) }
+  enm(p, 1)
+  g(p, 1)
+  tail(p)
+}
+main := fn() -> u64 {
+  mut a : [u64; 24] = [5; 24]
+  leg(ptr(mut a[0]))
+  for i in 0 .. 24 { if a[i] != 5 { return a[i] } }
+  if CNT != 21 { return CNT }
+  42
+}
+AL
+  ## An array of one scalar comes back in `%rax` whole, and so does the array of a discarded generic call.
+  cat > "$d/ir_array_result_one_word.al" <<'AL'
+mut HELD : u64 = 0
+mk := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; r }
+mkb := fn(b : u8) -> [u8; 1] { [b] }
+neg := fn(b : i32) -> [i32; 1] { [0 - b] }
+Ops := struct { f : fn(u64) -> [u64; 1], n : u64 }
+gid := fn(T : type, x : T) -> T { x }
+strs := fn(T : type, b : T) -> [str; 3] { r : [str; 3] = ["a", "b", "c"]; r }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; 1] = mk
+  v : [u64; 1] = g(20)
+  w : [u64; 1] = g(9)
+  n : fn(i32) -> [i32; 1] = neg
+  m : [i32; 1] = n(3)
+  o := Ops(f = mk, n = 6)
+  b : [u8; 1] = [7]
+  c : [u8; 1] = gid([u8; 1], b)
+  h : fn(u8) -> [u8; 1] = mkb
+  d : [u8; 1] = h(3)
+  strs(u64, 1)
+  if m[0] != 0 - 3 { return 1 }
+  v[0] + w[0] + o.n + u64(c[0])
+}
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
+  run_x86 ir_run_discard 42
+  check_ir_took ir_run_discard arr fwd six tup enm
+  check_ir_left ir_run_discard leg tail
+  run_x86 ir_array_result_one_word 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
   check_ir_took ir_run_mixed divmod bytes4 bytes9 nine

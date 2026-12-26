@@ -4677,6 +4677,18 @@ agg_alloc := fn(cx : ptr(LCtx)) -> i64 {
   ## emit_*_assign writes word w at `base - w` and emit_agg_base_addr(base) yields word 0 (lowest addr).
   off + cx.agg_w - 1
 }
+## A block of `words` words, which may be wider than one slice of the pool: adjacent slices, and the word-0 slot of
+## the whole.
+agg_alloc_words := fn(cx : ptr(LCtx), words : usize) -> i64 {
+  if cx.agg_w <= 0 { panic("selfhost: a discarded result of more than 7 words needs the aggregate-value temp pool, which this function does not have") }
+  mut base := agg_alloc(cx)
+  mut got := cx.agg_w
+  while got < i64(words) {
+    base = agg_alloc(cx)
+    got += cx.agg_w
+  }
+  base
+}
 
 ## Types §7 — is the call ARGUMENT `e` a two-word `{ptr, len}` VIEW VALUE with no addressable home
 ## of its own, so `emit_arg` must materialize its pair into a temp block before passing it by
@@ -19004,6 +19016,48 @@ call_needs_sret_dst := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
   sret_ret_call(e, decls, src, a) or gen_ret_sret_span(e, decls, src, a).n != 0
 }
 
+## The words of the tuple or enum of more than seven words that the call `e` answers through the caller's hidden
+## pointer, else 0: the shapes `call_needs_sret_dst` does not name (#1992).
+unread_run_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+  cp := call_parts(e)
+  if not cp.is_call { return 0 }
+  ci := ret_call_target(decls, src, cp.cs, cp.cl, cp.na, cp.ah, a)
+  mut rs := CSpan(s = 0, n = 0)
+  if ci >= 0 {
+    d := deref(lower_ctx::decl_get(decls, usize(ci)))
+    rs = CSpan(s = d.ret_ts, n = d.ret_tl)
+  } else {
+    rs = ind_call_ret_span(e, decls, src, a)
+  }
+  if rs.n == 0 { return 0 }
+  mut w : usize = 0
+  if type_span_is_tuple(src, rs.s, rs.n) {
+    w = tuple_words(src, rs.s, rs.n)
+  } else {
+    bn := base_type_name(src, rs.s, rs.n)
+    if enum_decl_of(decls, src, bn.s, bn.n) >= 0 { w = 1 + enum_type_payload_words(decls, src, rs.s, rs.n, a) }
+  }
+  if w >= 8 { w } else { 0 }
+}
+## Emit `e`, whose aggregate result nobody reads, and push its first word. A result the callee writes through the
+## hidden pointer goes to a block of the aggregate pool, given back after the call.
+emit_unread_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  ov := cx.sret_call
+  ov_next := cx.agg_next
+  rw := unread_run_words(e, cx.decls, cx.src, a)
+  if rw != 0 {
+    cx.sret_call = agg_alloc_words(cx, rw)
+  } else if call_needs_sret_dst(e, cx.decls, cx.src, a) {
+    cx.sret_call = agg_alloc(cx)
+  } else {
+    emit_gas(e, sb, cx, a, nl)
+    return
+  }
+  emit_gas(e, sb, cx, a, nl)
+  cx.sret_call = ov
+  cx.agg_next = ov_next
+}
+
 ## Is `e` a `Call` to a fn returning a WIDE enum (disc + payload > 7 words, SRET)? The caller allocates
 ## the destination enum LOCAL (via `enum_ret_call_d` in collect_slots — unchanged), passes its address
 ## as the hidden %rdi, and the callee writes the whole enum through it. The wide-enum dual of `sret_ret_call`.
@@ -24583,11 +24637,12 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## float params) read %xmm — right only by accident, when %xmm0 still held the value from the
         ## argument's own load. The mask is 0 for an all-integer / unresolvable fn value → unchanged.
         cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+        fv_sh := if cx.sret_call >= 0 { 1 } else { 0 }
         emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
         push_str(sb, "  movq -")
         push_int(sb, (fvslot + 1) * 8)
         push_str(sb, "(%rbp), %rax\n  call *%rax\n")
-        emit_call_cleanup(sb, nargs)
+        emit_call_cleanup_shift(sb, nargs, fv_sh)
         ## FLOAT RETURN CLASS (FN-6 / SysV) — the fn-value local/param dual of the two sites above: an
         ## `f64`/`f32`-returning fn value leaves its result in %xmm0. Without this the value stack
         ## captured %rax (a silent 0 for every consumer that was not itself a float operation).
@@ -24762,6 +24817,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         mut nvals := if impl_pay { nargs } else { nargs - ntpc }
         mut eff_tpi := if impl_pay { 0 - 1 } else { i64(tpi) }
         cx.call_cidx = gi
+        gc_sh := if cx.sret_call >= 0 { 1 } else { 0 }
         emit_call_args(args_head, eff_tpi, tpi2, tpi3, nvals, sb, cx, nl)
         push_str(sb, "  call ")
         ## the instance label `<defining-module>__<fn>__<typetag>`: take the module + bare name
@@ -24776,7 +24832,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## …plus the per-signature suffix when `gd` is one of a GENERIC OVERLOAD SET (#472).
         emit_generic_sig_suffix(sb, cx.decls, cx.src, gd, deref(cx.mar))
         push_str(sb, "\n")
-        emit_call_cleanup(sb, nvals)
+        emit_call_cleanup_shift(sb, nvals, gc_sh)
         ## a declared `[u8; N]` is classified like that of a named function; a `-> T` bound to an array is not
         if fixed_array_byte_return_len_span(cx.src, gd.ret_ts, gd.ret_tl) < 1 {
           gr := generic_result_span(cx.src, gd, i64(tpi), tpi2, tpi3, ta, ta2, ta3)
@@ -24857,14 +24913,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ov_wa := cx.sret_call
       wa_next := cx.agg_next
       wa_w := x86_array_ptr_words(cx.decls, cx.src, ret_call_target(cx.decls, cx.src, cs, cl, nargs, args_head, a))
-      if cx.sret_call < 0 and wa_w != 0 {
-        if cx.agg_w <= 0 { panic("selfhost: a discarded fixed-array result of more than 7 words needs the aggregate-value temp pool, which this function does not have") }
-        mut got : i64 = 0
-        while got < i64(wa_w) {
-          cx.sret_call = agg_alloc(cx)
-          got += cx.agg_w
-        }
-      }
+      if cx.sret_call < 0 and wa_w != 0 { cx.sret_call = agg_alloc_words(cx, wa_w) }
       sc_shp := if cx.sret_call >= 0 { 1 } else { 0 }
       emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
       cx.sret_call = ov_wa
@@ -29300,16 +29349,7 @@ emit_return_value := fn(rv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCt
     ## The destination is a one-shot temporary (this branch is for a NON-aggregate return, so the
     ## struct is discarded after the call) — reclaim it after the call so a second unbound wide-SRET
     ## call in the same fn reuses the single reserved block instead of overflowing the `imax` pool.
-    ov_sd := cx.sret_call
-    if call_needs_sret_dst(rv, cx.decls, cx.src, a) {
-      ov_next := cx.agg_next
-      cx.sret_call = agg_alloc(cx)
-      emit_gas(rv, sb, cx, a, nl)
-      cx.sret_call = ov_sd
-      cx.agg_next = ov_next
-    } else {
-      emit_gas(rv, sb, cx, a, nl)
-    }
+    emit_unread_value(rv, sb, cx, a, nl)
     push_str(sb, "  popq %rax\n")
   }
   push_str(sb, "  jmp ")
@@ -30817,17 +30857,8 @@ emit_st_expr_stmt := fn(e : ptr(Expr), nx : Option(ptr(mut Stmt)), head : Option
         ## the reclaim the bump pointer advanced past every call and the second unbound call overflowed
         ## the `imax`-sized pool (the "aggregate-value call-arg temp pool overflow" the concrete-only
         ## form of this fix used to hit the moment a fn held two bare wide-SRET calls).
-        if call_needs_sret_dst(e, cx.decls, cx.src, a) {
-          ov := cx.sret_call
-          ov_next := cx.agg_next
-          cx.sret_call = agg_alloc(cx)
-          emit_gas(e, sb, cx, a, nl)
-          cx.sret_call = ov
-          cx.agg_next = ov_next
-        } else {
-          DISCARDED_CALL = call_parts(e).cs
-          emit_gas(e, sb, cx, a, nl)
-        }
+        DISCARDED_CALL = call_parts(e).cs
+        emit_unread_value(e, sb, cx, a, nl)
         push_str(sb, "  popq %rax\n")
       }
     }
@@ -34123,16 +34154,8 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
     ## reaches the discard arm. Publish a destination for a wide-SRET callee here too (#711).
     ## The destination is a one-shot temporary (non-aggregate return → the struct is discarded after
     ## the call) — reclaim it so the single reserved block is reusable, not exhausted per call.
-    ov_sd := cx.sret_call
-    if call_needs_sret_dst(d.value, p.decls, p.src, deref(p.mar)) {
-      ov_next := cx.agg_next
-      cx.sret_call = agg_alloc(ptr(cx))
-      emit_gas(d.value, sb, ptr(cx), deref(p.mar), nl)
-      cx.sret_call = ov_sd
-      cx.agg_next = ov_next
-    } else {
-      emit_gas(d.value, sb, ptr(cx), deref(p.mar), nl)
-    }
+    if d.ret_tl == 0 { DISCARDED_CALL = call_parts(d.value).cs }
+    emit_unread_value(d.value, sb, ptr(cx), deref(p.mar), nl)
     push_str(sb, "  popq %rax\n")
     ## an f64/f32-returning fn delivers its value in %xmm0 (the SSE return register).
     if rfloat { push_str(sb, "  movq %rax, %xmm0\n") }
