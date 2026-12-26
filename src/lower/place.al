@@ -511,7 +511,7 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
           if gfi >= 0 {
             ## #1992: a global that holds its §6.1 image has the field at its byte offset.
             mut gfo := gfi * 8
-            if lower_layout::global_byte_image(cx.decls, cx.src, gfsli.ss, gfsli.sl, a) {
+            if lower_layout::struct_is_byte_image(cx.decls, cx.src, gfsli.ss, gfsli.sl, a) {
               gfp := lower_layout::field_byte_place(cx.decls, cx.src, gfsli.ss, gfsli.sl, fs, fl, a)
               if gfp.addressable { gfo = gfp.off }
             }

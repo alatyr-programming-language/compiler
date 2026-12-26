@@ -338,6 +338,21 @@ pub emit_packed_store_rax := fn(in out sb : strbuf::StrBuf, sz : usize, off : i6
   push_str(sb, "(%rax)\n")
 }
 
+## #1992: push the scalar of type `[ts, ts+tl)` at `off` from the address in %rax: its own bytes, extended, in
+## a §6.1 image (`byte`), else the whole word.
+pub emit_place_load := fn(in out sb : strbuf::StrBuf, src : ptr(u8), ts : usize, tl : usize, byte : bool, off : i64) {
+  if byte {
+    emit_packed_load_rax(sb, scalar_byte_size(src, ts, tl), lower_layout::scalar_name_is_signed(src, ts, tl), off, false)
+    emit_image_f32_widen(sb, src, ts, tl)
+  } else { emit_packed_load_rax(sb, 8, false, off, false) }
+}
+## The store dual: the value on the stack, the address in %rax.
+pub emit_place_store := fn(in out sb : strbuf::StrBuf, src : ptr(u8), ts : usize, tl : usize, byte : bool, off : i64) {
+  if byte {
+    emit_image_f32_narrow(sb, src, ts, tl)
+    emit_packed_store_rax(sb, scalar_byte_size(src, ts, tl), off, false)
+  } else { emit_packed_store_rax(sb, 8, off, false) }
+}
 ## §8 `@packed` — materialize a packed-struct literal `[ss,sl]` (field values `fhead`) into the local at
 ## base SLOT `base`. Field 0 sits at the block's LOWEST address `rbp-(base+1)*8`; a packed field at byte
 ## offset `bo` is thus at `rbp-((base+1)*8 - bo)`, stored with a correctly-SIZED store (movb/movw/movl/
@@ -540,7 +555,7 @@ emit_standard_assign := fn(ss : usize, sl : usize, fhead : Option(ptr(mut Arg)),
           ## decision is now expressed directly as the three semantic cases; the parser accepts this
           ## chain, so no temporary flags are needed to avoid the retired desynchronisation.
           if std_struct_is_byte_writable(cx.decls, cx.src, eff.s, eff.n, deref(cx.mar)) {
-            emit_standard_value(ga.e, base, bo, sb, cx, a, nl)
+            emit_standard_value(struct_const_lit(ga.e, cx), base, bo, sb, cx, a, nl)
           } else if layout_struct_is_word_stored(cx.decls, cx.src, eff.s, eff.n, deref(cx.mar)) {
             if (bo / 8) * 8 != bo { panic("selfhost: a standard-layout nested struct field written by the word constructor must start at an 8-byte boundary") }
             emit_struct_assign(ga.e, base - bo / 8, sb, cx, a, nl)
@@ -726,7 +741,7 @@ pub emit_standard_copy := fn(ts : usize, tl : usize, root : usize, sbo : i64, ds
 
 ## The address of the struct VAR `v` into %rax: a module global with storage, an inline local, or the address
 ## a by-reference slot holds. False, with nothing emitted, for any other value.
-emit_struct_var_addr := fn(v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> bool {
+pub emit_struct_var_addr := fn(v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> bool {
   vn := var_name_span(v)
   if var_agg_info(v, cx.slots, cx.src).ek == 2 {
     ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
@@ -862,11 +877,12 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
               }
               None => {}
             }
-            nsli := struct_lit_info(ga.e)
+            sfv := struct_const_lit(ga.e, cx)
+            nsli := struct_lit_info(sfv)
             if nsli.is_s {
               ## a NESTED struct field (`i = I(…)`) — recurse to store the inner struct's words at the
               ## field's base slot (arbitrary nesting). A scalar emit of a `StructLit` would drop it to 0.
-              emit_struct_assign(ga.e, base - off, sb, cx, a, nl)
+              emit_struct_assign(sfv, base - off, sb, cx, a, nl)
             } else if is_str_fld {
               ## a `str` FIELD (`name = "hi"`) — a 2-word `{ptr, len}` value; store it exactly as a str
               ## LOCAL binding (ptr at `base+off+1`, len at `base+off+2`), matching the `g.name.ptr`/`.len`
@@ -1056,6 +1072,13 @@ field_path_dest_ty := fn(pl : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> CSpan
   field_type_span(cx.decls, cx.src, bt.s, bt.n, fp.fs, fp.fl, deref(cx.mar))
 }
 
+## An array field inside a module global's byte image has a store for its elements only.
+refuse_image_array_store := fn(ts : usize, tl : usize, cx : ptr(LCtx)) {
+  if array_elem_span(cx.src, ts, tl).n == 0 { return }
+  lower_show_src_line(cx.src, ts)
+  panic("selfhost: a whole array field (declared on the source line above) of a module global that holds its byte image has no store here; assign its elements")
+}
+
 ## The `Stmt::FieldAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). A `var.field = e`
 ## scalar/aggregate store into the field's reserved frame slot; the caller keeps `s = nx`.
 ## Touches no module global.
@@ -1081,15 +1104,16 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
         ## for a scalar field, which takes the single-word store.
         gwft := field_type_span(cx.decls, cx.src, gwsli.ss, gwsli.sl, fns, fnl, a)
         mut gw_multi := false
-        if gwft.n != 0 { gw_multi = emit_global_agg_store(fv, bns, bnl, gwi, gwft.s, gwft.n, sb, cx, a, nl) }
         ## #1992: a global that holds its §6.1 image: the field's own bytes, at its byte offset.
-        gwp := lower_layout::field_byte_place(cx.decls, cx.src, gwsli.ss, gwsli.sl, fns, fnl, a)
-        if gw_multi == false and gwp.addressable and lower_layout::global_byte_image(cx.decls, cx.src, gwsli.ss, gwsli.sl, a) {
+        gwp := lower_layout::path_hop(cx.decls, cx.src, gwsli.ss, gwsli.sl, false, fns, fnl, a)
+        if gwft.n != 0 and gwp.ok { gw_multi = emit_global_agg_store(fv, bns, bnl, gwp.off, gwp.byte, gwft.s, gwft.n, sb, cx, a, nl) }
+        if gw_multi == false and gwp.ok and gwp.byte {
+          refuse_image_array_store(gwft.s, gwft.n, cx)
           emit_store_value(fv, gwft, sb, cx, a, nl)
           push_str(sb, "  leaq ")
           emit_global_label(sb, cx.decls, cx.src, bns, bnl)
           push_str(sb, "(%rip), %rax\n")
-          emit_packed_store_rax(sb, scalar_byte_size(cx.src, gwft.s, gwft.n), gwp.off, false)
+          emit_place_store(sb, cx.src, gwft.s, gwft.n, true, gwp.off)
         } else if gw_multi == false {
           emit_store_value(fv, gwft, sb, cx, a, nl)
           push_str(sb, "  popq %rax\n  movq %rax, ")
@@ -1136,14 +1160,12 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     push_str(sb, "  movq -")
     push_int(sb, i64((bent.off + 1) * 8))
     push_str(sb, "(%rbp), %rax\n")
-    ## #1790: a scalar field of a BYTE-tier pointee is stored where every reader of it looks (Types §6.1),
-    ## unless a module global holds the type at its word places (`byte_struct_word_held`).
+    ## #1790: a scalar field of a BYTE-tier pointee is stored where every reader of it looks (Types §6.1).
     abt := field_type_span(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
     abp := lower_layout::field_byte_place(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
     if layout_kind_is_byte(layout_kind(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar))) and abp.addressable
-      and lower_layout::std_direct_scalar_byte_width(cx.src, abt.s, abt.n) != 0
-      and not lower_layout::byte_struct_word_held(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar)) {
-      emit_packed_store_rax(sb, scalar_byte_size(cx.src, abt.s, abt.n), abp.off, false)
+      and lower_layout::std_direct_scalar_byte_width(cx.src, abt.s, abt.n) != 0 {
+      emit_place_store(sb, cx.src, abt.s, abt.n, true, abp.off)
     } else {
       fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
       push_str(sb, "  popq %rbx\n  movq %rbx, ")
@@ -1621,15 +1643,15 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
   }
   wgp := global_place(pl, cx, a)
   if wgp.found and global_place_scalar(wgp.ts, wgp.tl, cx) {
+    if wgp.byte { refuse_image_array_store(wgp.ts, wgp.tl, cx) }
     emit_store_value(v, pdt, sb, cx, a, nl)
-    push_str(sb, "  popq %rax\n  movq %rax, ")
+    push_str(sb, "  leaq ")
     emit_global_label(sb, cx.decls, cx.src, wgp.gs, wgp.gn)
-    push_str(sb, "+")
-    push_int(sb, wgp.off * 8)
-    push_str(sb, "(%rip)\n")
+    push_str(sb, "(%rip), %rax\n")
+    emit_place_store(sb, cx.src, wgp.ts, wgp.tl, wgp.byte, wgp.bo)
     fpa_done = true
   } else if wgp.found {
-    fpa_done = emit_global_agg_store(v, wgp.gs, wgp.gn, wgp.off, wgp.ts, wgp.tl, sb, cx, a, nl)
+    fpa_done = emit_global_agg_store(v, wgp.gs, wgp.gn, wgp.bo, wgp.byte, wgp.ts, wgp.tl, sb, cx, a, nl)
   }
   ## CLAYOUT P0 — the byte-layout WRITE dual of `bitcast_deref_path`'s pointer-root READ.
   ## Standard structs are packed by declaration order, so `field_word_offset * 8` is not a
@@ -1899,8 +1921,9 @@ pub emit_st_index_field_assign := fn(fia : ptr(Expr), fii : ptr(Expr), ifs : usi
     wgmvehi := array_lit_info(wgmv)
     wesli := struct_lit_info(arg_expr_at(wgmvehi.ehead, 0, a))
     if wesli.is_s {
-      wfi := struct_field_index(cx.decls, cx.src, wesli.ss, wesli.sl, ifs, ifl, a)
-      if wfi >= 0 {
+      wfh := lower_layout::path_hop(cx.decls, cx.src, wesli.ss, wesli.sl, false, ifs, ifl, a)
+      wft := field_type_span(cx.decls, cx.src, wesli.ss, wesli.sl, ifs, ifl, a)
+      if wfh.ok {
         wstride := struct_words(cx.decls, cx.src, wesli.ss, wesli.sl, a)
         emit_store_value(fiv, idt, sb, cx, a, nl)                 ## value → stack
         emit_gas(fii, sb, cx, a, nl)                 ## index → stack (top)
@@ -1912,9 +1935,8 @@ pub emit_st_index_field_assign := fn(fia : ptr(Expr), fii : ptr(Expr), ifs : usi
         if cx.vchk { push_str(sb, "  cmpq $"); push_int(sb, i64(array_lit_info(wgmv).nel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
         push_str(sb, "  imulq $")
         push_int(sb, i64(wstride * 8))
-        push_str(sb, ", %rcx\n  addq %rcx, %rax\n  popq %rbx\n  movq %rbx, ")
-        push_int(sb, wfi * 8)
-        push_str(sb, "(%rax)\n")
+        push_str(sb, ", %rcx\n  addq %rcx, %rax\n")
+        emit_place_store(sb, cx.src, wft.s, wft.n, wfh.byte, wfh.off)
         w_done = true
       }
     }
@@ -2204,7 +2226,7 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
       push_str(sb, "  leaq ")
       emit_global_label(sb, cx.decls, cx.src, gfo.gs, gfo.gn)
       push_str(sb, "+")
-      push_int(sb, gfo.off * 8)
+      push_int(sb, gfo.bo)
       push_str(sb, "(%rip), %rax\n  popq %rcx\n  popq %rbx\n")
       ## CHECKED BOUNDS (Types 6.4 / I11 358) -- the STORE dual of the read fix for issue #421, and
       ## the ONE arm in this function that emitted no `cmpq`/`ud2` while every sibling global-array
@@ -2214,7 +2236,7 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
       ## same `jb` (a negative/huge-unsigned index traps too); `flen == 0` keeps the old path, and
       ## `cx.vchk` keeps `unchecked` dropping it (CT-11 / CG-7).
       if cx.vchk and gfo.flen > 0 { push_str(sb, "  cmpq $"); push_int(sb, gfo.flen); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
-      push_str(sb, "  movq %rbx, (%rax,%rcx,8)\n")
+      if gfo.eek == 0 { push_str(sb, "  movq %rbx, (%rax,%rcx,8)\n") } else { push_str(sb, "  movb %bl, (%rax,%rcx)\n") }
       iga_done = true
     }
   }
@@ -2605,6 +2627,13 @@ const_rhs_unshadowed := fn(v : ptr(Expr), cx : ptr(LCtx), use_s : usize) -> ptr(
   vn := var_name_span(v)
   if name_shadowed(cx.slots, cx.ctslots, cx.src, vn.s, vn.n, use_s) { return v }
   r
+}
+
+## The struct literal an unshadowed immutable struct global names (it has no cell to copy), else `v` itself.
+pub struct_const_lit := fn(v : ptr(Expr), cx : ptr(LCtx)) -> ptr(Expr) {
+  r := const_rhs_unshadowed(v, cx, var_name_span(v).s)
+  if struct_lit_info(r).is_s { return r }
+  v
 }
 
 ## The three `Expr` forms a module-level SCALAR constant's value expression can be, each a ONE-WORD

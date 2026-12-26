@@ -8523,8 +8523,107 @@ main := fn() -> i32 {
   if xs[1].s.f != 6.5 or xs[0].s.f != 2.5 or xs[1].s.n != -9 { return 7 }
   42
 }' > "$d/nested_narrow_f32.al"
+  ## A module global that HOLDS the struct, in an array, a struct or an enum payload, holds the same image.
+  printf '%s\n' 'S := struct { r : u8, g : u8, b : u8 }
+N := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+H := struct { k : i64, s : N, z : i64 }
+E := enum { A, B(N) }
+table := [S(r = 1, g = 2, b = 3), S(r = 4, g = 5, b = 6)]
+mut cells := [N(on = false, n = -9), N(on = true, n = 8)]
+mut state := H(k = 1, s = N(on = false, n = -9), z = 6)
+mut st := E.B(N(on = false, n = -9))
+put := fn(p : ptr(mut T)) { deref(p).s.g = 99 }
+own := fn(in out t : T) { t.s.b = 77 }
+get := fn(t : H) -> i32 { if t.s.on { 0 } else { t.s.n } }
+pay := fn(e : E) -> i32 {
+  match e {
+    E.A => { return 1 }
+    E.B(p) => {
+      if p.on { return 2 }
+      return p.n
+    }
+  }
+}
+main := fn() -> i32 {
+  mut i := 1
+  mut t := T(k = 1, s = S(r = 1, g = 2, b = 3), z = 6)
+  put(ptr(mut t))
+  if t.s.r != 1 or t.s.g != 99 or t.s.b != 3 or t.z != 6 { return 2 }
+  if cells[0].on or cells[0].n != -9 or not cells[i].on or cells[i].n != 8 { return 3 }
+  cells[i].n = -4
+  if not cells[i].on or cells[i].n != -4 or cells[0].n != -9 { return 4 }
+  l := state
+  if l.s.on or l.s.n != -9 or l.z != 6 { return 5 }
+  if get(state) != -9 { return 6 }
+  own(t)
+  if t.s.b != 77 or t.s.g != 99 or t.z != 6 { return 7 }
+  state.s.n = -7
+  if state.s.on or get(state) != -7 or state.k != 1 { return 8 }
+  n := N(on = false, n = 12)
+  state.s = n
+  if state.s.on or state.s.n != 12 or state.z != 6 { return 9 }
+  e := st
+  if pay(e) != -9 { return 10 }
+  42
+}' > "$d/nested_narrow_image.al"
+  printf '%s\n' 'S := struct { x : f32, y : f32 }
+B := struct { x : f32, on : bool }
+T := struct { k : i64, s : S }
+C := struct { k : i64, s : B }
+mut G := S(x = 1.5, y = -2.5)
+mut F := B(x = 1.5, on = true)
+mk := fn() -> T { T(k = 1, s = G) }
+own := fn(in out t : T) { t.s.x = 7.5 }
+main := fn() -> i32 {
+  if G.x != 1.5 or G.y != -2.5 { return 1 }
+  a := mk()
+  if a.s.x != 1.5 or a.s.y != -2.5 { return 2 }
+  mut t := T(k = 1, s = G)
+  if t.s.x != 1.5 or t.s.y != -2.5 or t.k != 1 { return 3 }
+  own(t)
+  if t.s.x != 7.5 or t.s.y != -2.5 { return 4 }
+  mut c := C(k = 1, s = B(x = 3.5, on = false))
+  c.s = F
+  if c.s.x != 1.5 or not c.s.on or c.k != 1 { return 5 }
+  G.y = 8.25
+  if G.x != 1.5 or G.y != 8.25 { return 6 }
+  42
+}' > "$d/nested_narrow_gf32.al"
+  ## A byte struct inside a byte global: a store of the inner one leaves its neighbours in the last word.
+  printf '%s\n' 'V := struct { a : u8, b : i16 }
+U := struct { p : u8, v : V, q : u8, r : i8 }
+mut G := U(p = 1, v = V(a = 2, b = -3), q = 4, r = -5)
+mut H := V(a = 6, b = -7)
+main := fn() -> i32 {
+  if G.p != 1 or G.v.a != 2 or G.v.b != -3 or G.q != 4 or G.r != -5 { return 1 }
+  G.v = V(a = 8, b = -9)
+  if G.p != 1 or G.v.a != 8 or G.v.b != -9 or G.q != 4 or G.r != -5 { return 2 }
+  G.v = H
+  if G.p != 1 or G.v.a != 6 or G.v.b != -7 or G.q != 4 or G.r != -5 { return 3 }
+  42
+}' > "$d/nested_narrow_inner.al"
+  ## An immutable struct global has no cell: a field takes the bytes of its literal.
+  printf '%s\n' 'S := struct { a : bool, b : bool, c : bool }
+N := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+V := struct { a : u8, s : N, c : u8 }
+W := struct { k : i64, s : N, z : i64 }
+K := S(a = false, b = true, c = false)
+M := N(on = true, n = -9)
+mut GW := W(k = 1, s = N(on = false, n = 3), z = 6)
+mk := fn() -> T { T(k = 1, s = K, z = 6) }
+main := fn() -> i32 {
+  t := mk()
+  if t.s.a or not t.s.b or t.s.c or t.z != 6 { return 1 }
+  v := V(a = 7, s = M, c = 8)
+  if v.a != 7 or not v.s.on or v.s.n != -9 or v.c != 8 { return 2 }
+  GW.s = M
+  if not GW.s.on or GW.s.n != -9 or GW.z != 6 { return 3 }
+  42
+}' > "$d/nested_narrow_const.al"
   local E2E_TEST="$d"
-  for p in ret arg ptr deep f32; do
+  for p in ret arg ptr deep f32 image gf32 inner const; do
     run_x86 "nested_narrow_$p" 42
     r=0; "$CC" x86-legacy -o "$d/$p.leg" "$d/nested_narrow_$p.al" > "$d/$p.log" 2>&1 && "$d/$p.leg" || r=$?
     [ "$r" = 42 ] || { echo "FAIL nested_narrow_$p: x86-legacy answered $r, want 42"; fail=1; }

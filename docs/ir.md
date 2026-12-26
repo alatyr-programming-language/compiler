@@ -529,9 +529,8 @@ struct still never crosses a call, a result or a pointer (`CSigParamLevered`, `C
 `deref(p)` read whole (#1998); an immutable parameter, received as the address of the caller's image and
 copied into a local (`ib_byte_param`, #2000), and the argument of one; an `out` / `in out` parameter and
 `ptr(x)`, whose address is the caller's own place (`ib_byte_ref_ok`, #2456); and a module global. A
-global of integer, `bool` and one-word fields has the §6.1 image for every access
-(`lower_layout::global_byte_image`, #1790); while a global holds the type in an array, a struct or an enum,
-at a word per field, no pointer reaches the type (`EDerefWordGlobal`). Each field
+global holds the §6.1 image too, in an array, a struct or an enum payload as well: the layout is a property
+of the type alone (`lower_layout::struct_is_byte_image`, #1790). Each field
 is read and stored at its own offset and width, never as a whole word: its neighbours share the word.
 As a result it is still refused.
 

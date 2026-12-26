@@ -4985,7 +4985,7 @@ ib_byte_ref_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool
 ## #1723: why `deref(pe)` read whole is not built — the construct a refusal names — or `EDeref` when it
 ## can be: neither spelled nor recorded (`EDerefPointee`), names no aggregate the builder lays out
 ## (`EDerefUnlaid`), is a struct no pointer may reach (`ib_struct_ptr_why`: `EDerefLevered`,
-## `EDerefWordGlobal`, `EDerefNested`, `EDerefTier`), or is a pointee written in another module and not proven to be the
+## `EDerefNested`, `EDerefTier`), or is a pointee written in another module and not proven to be the
 ## same type here (`EDerefForeign`).
 ib_deref_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe : ptr(Expr)) -> Construct {
   po : Option(IbSpan) = ib_deref_pointee_of(bp, a, de, pe)
@@ -7756,7 +7756,7 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
         Some(st) => {
           ## A field has a word of its own, or the global holds the type's §6.1 image (#1992).
           if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
-          if not ib_struct_word_slots(bp, a, st) and not lower_layout::global_byte_image(ib_b_decls(bp), src, st.s, st.n, a) { return Option(IbSt).None }
+          if not ib_struct_word_slots(bp, a, st) and not lower_layout::struct_is_byte_image(ib_b_decls(bp), src, st.s, st.n, a) { return Option(IbSt).None }
           ## A float field's cell holds the word of an integer literal, not the float it converts to.
           if ib_struct_has_float(bp, a, st) { return Option(IbSt).None }
           if lower_layout::global_word_struct_cells(d) != i64(ib_struct_nfields(bp, st)) { return Option(IbSt).None }
@@ -8006,9 +8006,6 @@ ib_struct_ptr_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> O
   ## Epic #1992: a BYTE-tier struct, field by field at its Types §6.1 offset and width (above).
   if lower_layout::layout_kind_is_byte(lk) {
     fn_set_byte_param(ib_b_f(bp))
-    ## A module global may hold the type at its word places, where the pointer may lead: the legacy
-    ## emitter then keeps both sides at those places (`lower_layout::byte_struct_word_held`).
-    if not ib_struct_word_slots(bp, a, st) and lower_layout::byte_struct_word_held(bv.decls, bv.src, st.s, st.n, a) { return Option(Construct).Some(Construct.EDerefWordGlobal) }
     return Option(Construct).None
   }
   ## IR-39 (#1786): a struct with an array or aggregate field, when its WORD-tier image is proved

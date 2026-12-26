@@ -64,7 +64,7 @@ ecallee_is := ast::ecallee_is
 ## the WHOLE assignment subsystem in one leaf rather than two files a lane must own together.
 ## Each is called from exactly ONE place (`emit_stmts`); the bare-name import keeps that call site
 ## unchanged and the boundary `@inline`-transparent.
-(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_packed_assign, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
+(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_place_load, emit_packed_assign, struct_const_lit, emit_struct_var_addr, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
 (fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
@@ -5255,7 +5255,7 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
           push_str(sb, "  leaq ")
           emit_global_label(sb, cx.decls, cx.src, gpa.gs, gpa.gn)
           push_str(sb, "+")
-          push_int(sb, gpa.off * 8)
+          push_int(sb, gpa.bo)
           push_str(sb, "(%rip), %rax\n  popq %rcx\n")
           gnel := parse_arr_len(cx.src, gpa.ts, gpa.tl)
           if cx.vchk and gnel > 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(gnel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
@@ -7089,45 +7089,81 @@ aggregate_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
   struct_words(decls, src, s, n, a)
 }
 
-## #1992: the §6.1 image of struct literal `e` of type `[ss, ss+sl)` (`lower_layout::global_byte_image`):
-## each field's low bytes, lowest first, at its byte offset, zeroes between and after them up to the whole
-## words a copy of the global moves (`struct_words`).
-emit_global_byte_cells := fn(e : ptr(Expr), ss : usize, sl : usize, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
-  di := struct_decl_of(decls, src, ss, sl)
-  mut f : Option(ptr(mut FieldDecl)) = Option.None
-  if di >= 0 { f = (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))).fields_head }
-  nfa := struct_lit_nf(e)
+## #1992: the §6.1 image of the module-global value `e` of type `[ts, ts+tl)`, `ws` its field's word size:
+## exactly the type's bytes. A struct's fields at their byte offsets with zeroes between and after them, a
+## byte array's elements, a scalar's low bytes lowest first, an `f32`'s four and an `f64`'s eight. A value
+## that has no static bytes here is refused, with its line.
+emit_global_image := fn(e : ptr(Expr), ts : usize, tl : usize, ws : usize, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  size := lower_layout::standard_type_byte_size(decls, src, ts, tl, ws, a)
+  aes := lower_layout::arr_field_elem_span(src, ts, tl)
+  sbn := base_type_name(src, ts, tl)
+  di := struct_decl_of(decls, src, sbn.s, sbn.n)
   mut at : usize = 0
-  mut k : usize = 0
-  while k < nfa {
-    match f {
-      Some(fq) => {
-        fd := deref(fld_p(fq))
-        fp := lower_layout::field_byte_place(decls, src, ss, sl, fd.ns, fd.nl, a)
-        if not fp.addressable { panic("selfhost: a field of a byte-layout module global has no byte place") }
-        while at < usize(fp.off) { push_str(sb, "  .byte 0\n"); at = at + 1 }
-        gv := arg_expr_at(struct_lit_fields(e), k, a)
-        w := lower_layout::scalar_byte_size(src, fd.ts, fd.tl)
-        if w == 8 { emit_global_data_cells(gv, sb, decls, src, a) }
-        else {
-          ## unchecked-ok: the word's bit pattern, split into bytes; every i64 has one.
-          mut u := unchecked bitcast(usize, global_init_value(gv, decls, src))
-          for b in 0..w {
-            push_str(sb, "  .byte ")
-            push_int(sb, i64(u % 256))
-            push_str(sb, "\n")
-            u = u / 256
-          }
-        }
-        at = at + w
-        f = fd.next
-      }
-      None => { panic("selfhost: a module global's struct literal has more values than its type has fields") }
-    }
-    k = k + 1
+  if aes.n != 0 {
+    ali := array_lit_info(e)
+    if not ali.is_a or ali.nel != ws { refuse_global_image(src, ts) }
+    for k in 0..ali.nel { emit_global_image(arg_expr_at(ali.ehead, k, a), aes.s, aes.n, 1, sb, decls, src, a) }
+    return
   }
-  end := struct_words(decls, src, ss, sl, a) * 8
-  while at < end { push_str(sb, "  .byte 0\n"); at = at + 1 }
+  if di >= 0 {
+    if not struct_lit_info(e).is_s { refuse_global_image(src, ts) }
+    mut f := (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))).fields_head
+    for k in 0..struct_lit_nf(e) {
+      match f {
+        Some(fq) => {
+          fd := deref(fld_p(fq))
+          fp := lower_layout::field_byte_place(decls, src, ts, tl, fd.ns, fd.nl, a)
+          if not fp.addressable { refuse_global_image(src, ts) }
+          while at < usize(fp.off) { push_str(sb, "  .byte 0\n"); at = at + 1 }
+          ft := subst_field_ty(decls, src, ts, tl, fd.ts, fd.tl, a)
+          fw := eff_field_wsize(decls, src, ts, tl, fd.ts, fd.tl, fd.wsize, a)
+          emit_global_image(arg_expr_at(struct_lit_fields(e), k, a), ft.s, ft.n, fw, sb, decls, src, a)
+          at = at + lower_layout::standard_type_byte_size(decls, src, ft.s, ft.n, fw, a)
+          f = fd.next
+        }
+        None => { refuse_global_image(src, ts) }
+      }
+    }
+    while at < size { push_str(sb, "  .byte 0\n"); at = at + 1 }
+    return
+  }
+  if lower_layout::scalar_name_is_float(src, ts, tl) {
+    mut ca := a
+    bo : Option(i64) = ir::fglobal::fglobal_bits(ca, decls, src, e, size == 8)
+    match bo {
+      Some(b) => { emit_global_image_word(b, size, sb) }
+      None => { refuse_global_image(src, ts) }
+    }
+    return
+  }
+  if size == 8 { emit_global_data_cells(e, sb, decls, src, a) } else { emit_global_image_word(global_init_value(e, decls, src), size, sb) }
+}
+## The low `w` bytes of `v`, lowest first.
+emit_global_image_word := fn(v : i64, w : usize, in out sb : strbuf::StrBuf) {
+  ## unchecked-ok: the word's bit pattern, split into bytes; every i64 has one.
+  mut u := unchecked bitcast(usize, v)
+  for b in 0..w {
+    push_str(sb, "  .byte ")
+    push_int(sb, i64(u % 256))
+    push_str(sb, "\n")
+    u = u / 256
+  }
+}
+refuse_global_image := fn(src : ptr(u8), at : usize) {
+  lower_show_src_line(src, at)
+  panic("selfhost: a value of this type (the source line above) inside a module global has no static bytes here: write it as a literal, or assign it at run time")
+}
+## One payload value of an enum global: a struct as its own cells, anything else one word. Answers the words.
+emit_global_payload := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+  sli := struct_lit_info(e)
+  if sli.is_s {
+    emit_global_data_cells(e, sb, decls, src, a)
+    return struct_words(decls, src, sli.ss, sli.sl, a)
+  }
+  push_str(sb, "  .quad ")
+  push_int(sb, global_init_value(e, decls, src))
+  push_str(sb, "\n")
+  1
 }
 ## Emit the `.data` cells of a mutable-global aggregate INITIALIZER, RECURSIVELY: a struct literal emits
 ## its fields in order (a nested struct field recurses — so `[a, b, q]` for `Outer(Inner(a,b), q)`); a
@@ -7136,8 +7172,10 @@ emit_global_byte_cells := fn(e : ptr(Expr), ss : usize, sl : usize, in out sb : 
 ## struct (`struct_words` counts nested words but there are fewer args). Ptr-param recursion.
 emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
   sli := struct_lit_info(e)
-  if sli.is_s and lower_layout::global_byte_image(decls, src, sli.ss, sli.sl, a) {
-    emit_global_byte_cells(e, sli.ss, sli.sl, sb, decls, src, a)
+  if sli.is_s and lower_layout::struct_is_byte_image(decls, src, sli.ss, sli.sl, a) {
+    ## The image, then zeroes up to the whole words a copy of it moves (`struct_words`).
+    emit_global_image(e, sli.ss, sli.sl, 1, sb, decls, src, a)
+    for b in lower_layout::standard_type_byte_size(decls, src, sli.ss, sli.sl, 1, a)..struct_words(decls, src, sli.ss, sli.sl, a) * 8 { push_str(sb, "  .byte 0\n") }
     return
   }
   sti := str_lit_info(e)
@@ -7218,14 +7256,13 @@ emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : 
       push_int(sb, variant_index(decls, src, ef.es, ef.el, ef.vs, ef.vl, a))
       push_str(sb, "\n")
       mut pk : usize = 0
+      mut pkw : usize = 0
       while pk < ef.np {
-        push_str(sb, "  .quad ")
-        push_int(sb, global_init_value(arg_expr_at(ef.phead, pk, a), decls, src))
-        push_str(sb, "\n")
+        pkw = pkw + emit_global_payload(arg_expr_at(ef.phead, pk, a), sb, decls, src, a)
         pk += 1
       }
       emxw := enum_inst_words(decls, src, ef.es, ef.el, a)
-      mut padk := ef.np
+      mut padk := pkw
       while padk < emxw {
         push_str(sb, "  .quad 0\n")
         padk += 1
@@ -9361,11 +9398,11 @@ emit_str_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a
     push_str(sb, "  movq ")
     emit_global_label(sb, cx.decls, cx.src, gsp.gs, gsp.gn)
     push_str(sb, "+")
-    push_int(sb, gsp.off * 8)
+    push_int(sb, gsp.bo)
     push_str(sb, "(%rip), %rax\n  pushq %rax\n  movq ")
     emit_global_label(sb, cx.decls, cx.src, gsp.gs, gsp.gn)
     push_str(sb, "+")
-    push_int(sb, (gsp.off + 1) * 8)
+    push_int(sb, gsp.bo + 8)
     push_str(sb, "(%rip), %rax\n  pushq %rax\n")
     return
   }
@@ -9823,7 +9860,7 @@ field_slot := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> i6
       ibt := base_struct_span(ib, cx)
       ift := field_type_span(cx.decls, cx.src, ibt.s, ibt.n, ifs, ifl, deref(cx.mar))
       if inner < 0 { return -1 }
-      h := lower_layout::path_hop(cx.decls, cx.src, ift.s, ift.n, false, false, fs, fl, deref(cx.mar))
+      h := lower_layout::path_hop(cx.decls, cx.src, ift.s, ift.n, false, fs, fl, deref(cx.mar))
       if not h.ok { return -1 }
       ## A scalar at a byte offset is `frame_path`'s; anything else needs a word of its own.
       if h.off % 8 != 0 {
@@ -9856,7 +9893,7 @@ frame_path := fn(e : ptr(Expr), cx : ptr(LCtx)) -> FramePath {
       p := frame_path(base, cx)
       if not p.ok or struct_decl_of(cx.decls, cx.src, p.ts, p.tl) < 0 or is_packed(cx.decls, cx.src, p.ts, p.tl) { return none }
       ft := field_type_span(cx.decls, cx.src, p.ts, p.tl, fs, fl, deref(cx.mar))
-      h := lower_layout::path_hop(cx.decls, cx.src, p.ts, p.tl, p.byte, false, fs, fl, deref(cx.mar))
+      h := lower_layout::path_hop(cx.decls, cx.src, p.ts, p.tl, p.byte, fs, fl, deref(cx.mar))
       if ft.n == 0 or not h.ok { return none }
       FramePath(ok = true, disp = p.disp - h.off, byte = h.byte, ts = ft.s, tl = ft.n)
     }
@@ -10048,9 +10085,10 @@ str_field_place := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> StrFld
 ## the field's WORD offset within `g`'s `.data`. Used by the `Index` arm to read `g.xs[i]` (an ARRAY
 ## field of a global struct): the element sits at `LABEL + (off + i)*8(%rip)`. Any field type (the
 ## caller applies index semantics); `found`=false ⇒ base is not a global-struct field.
-GFldOff := struct { found : bool, gs : usize, gn : usize, off : i64, flen : i64 }
+## #1992: `bo` is in bytes; `eek` is the byte-element kind of an array in a §6.1 image, else 0.
+GFldOff := struct { found : bool, gs : usize, gn : usize, bo : i64, eek : u8, flen : i64 }
 global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldOff {
-  mut res := GFldOff(found = false, gs = 0, gn = 0, off = 0, flen = 0)
+  mut res := GFldOff(found = false, gs = 0, gn = 0, bo = 0, eek = 0, flen = 0)
   fp := field_place_parts(base)
   if unchecked bitcast(usize, fp.base) == 0 { return res }
   bv := field_base_var(fp.base)
@@ -10060,8 +10098,8 @@ global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldO
   if unchecked bitcast(usize, mgv) == 0 { return res }
   gsli := struct_lit_info(mgv)
   if not gsli.is_s { return res }
-  fwo := field_word_offset(cx.decls, cx.src, gsli.ss, gsli.sl, fp.fs, fp.fl, a)
-  if fwo < 0 { return res }
+  h := lower_layout::path_hop(cx.decls, cx.src, gsli.ss, gsli.sl, false, fp.fs, fp.fl, a)
+  if not h.ok { return res }
   ## The field's STATIC element count `[T; N]` -> N, for the Types 6.4 checked-default bounds check
   ## (I11 358). Recovered from the field's declared type span exactly as the `Var`-rooted
   ## `field_index_base` does, including a comptime-value length (`[T; <expr>]`) folded against the
@@ -10070,7 +10108,9 @@ global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldO
   fts := field_type_span(cx.decls, cx.src, gsli.ss, gsli.sl, fp.fs, fp.fl, a)
   mut fln := i64(parse_arr_len(cx.src, fts.s, fts.n))
   if fln == 0 { fln = i64(ct_arr_len(cx.decls, cx.src, gsli.ss, gsli.sl, fts.s, fts.n, a)) }
-  res = GFldOff(found = true, gs = bv.s, gn = bv.n, off = fwo, flen = fln)
+  aes := lower_layout::arr_field_elem_span(cx.src, fts.s, fts.n)
+  eek := if h.byte and aes.n != 0 { lower_layout::layout_byte_type_eek(cx.src, aes.s, aes.n) } else { u8(0) }
+  res = GFldOff(found = true, gs = bv.s, gn = bv.n, bo = h.off, eek = eek, flen = fln)
   res
 }
 
@@ -10081,23 +10121,24 @@ global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldO
 ## a mut-global struct or any intermediate link is not a struct field. The `ts`/`tl` span is the type
 ## AT the resolved place (the final field's type), so the caller can gate on scalar-vs-aggregate.
 ## Arms are if/else (NOT early `return`, which is dead inside a match arm under the seed).
-GPlace := struct { found : bool, gs : usize, gn : usize, off : i64, ts : usize, tl : usize }
+## #1992: `bo` is in bytes and `byte` says the place lies in a §6.1 image (`lower_layout::path_hop`).
+GPlace := struct { found : bool, gs : usize, gn : usize, bo : i64, byte : bool, ts : usize, tl : usize }
 global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
-  z := GPlace(found = false, gs = 0, gn = 0, off = 0, ts = 0, tl = 0)
+  z := GPlace(found = false, gs = 0, gn = 0, bo = 0, byte = false, ts = 0, tl = 0)
   match deref(e) {
     Expr::Var(s, n) => {
       mgv := mut_global_value(cx.decls, cx.src, s, n)
       if unchecked bitcast(usize, mgv) == 0 { z }
       else {
         gsli := struct_lit_info(mgv)
-        if gsli.is_s { GPlace(found = true, gs = s, gn = n, off = 0, ts = gsli.ss, tl = gsli.sl) }
+        if gsli.is_s { GPlace(found = true, gs = s, gn = n, bo = 0, byte = false, ts = gsli.ss, tl = gsli.sl) }
         else {
           ## A raw-union global is initialized from a constructor literal but has no discriminant.
           ## Carry the declared union type so a later `.member.field` path can use the normal union
           ## offset/type machinery rather than falling back to a frame load.
           gei := enum_lit_full(mgv)
           if gei.is_e and is_union_decl(cx.decls, cx.src, gei.es, gei.el) {
-            GPlace(found = true, gs = s, gn = n, off = 0, ts = gei.es, tl = gei.el)
+            GPlace(found = true, gs = s, gn = n, bo = 0, byte = false, ts = gei.es, tl = gei.el)
           } else { z }
         }
       }
@@ -10106,11 +10147,11 @@ global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
       pb := global_place(base, cx, a)
       if not pb.found or pb.tl == 0 or (struct_decl_of(cx.decls, cx.src, pb.ts, pb.tl) < 0 and not is_union_decl(cx.decls, cx.src, pb.ts, pb.tl)) { z }
       else {
-        fwo := field_word_offset(cx.decls, cx.src, pb.ts, pb.tl, fs, fl, a)
-        if fwo < 0 { z }
+        h := lower_layout::path_hop(cx.decls, cx.src, pb.ts, pb.tl, pb.byte, fs, fl, a)
+        if not h.ok { z }
         else {
           fts := field_type_span(cx.decls, cx.src, pb.ts, pb.tl, fs, fl, a)
-          GPlace(found = true, gs = pb.gs, gn = pb.gn, off = pb.off + fwo, ts = fts.s, tl = fts.n)
+          GPlace(found = true, gs = pb.gs, gn = pb.gn, bo = pb.bo + h.off, byte = h.byte, ts = fts.s, tl = fts.n)
         }
       }
     }
@@ -10131,18 +10172,30 @@ global_place_scalar := fn(ts : usize, tl : usize, cx : ptr(LCtx)) -> bool {
   true
 }
 
+## Store the low `n` bytes of %rax (the whole word at eight or more) at `off(%rbx)`; %rax is spent.
+emit_word_part_store := fn(in out sb : strbuf::StrBuf, off : i64, n : usize) {
+  if n >= 8 { push_str(sb, "  movq %rax, "); push_int(sb, off); push_str(sb, "(%rbx)\n"); return }
+  mut at := off
+  if n % 8 >= 4 { push_str(sb, "  movl %eax, "); push_int(sb, at); push_str(sb, "(%rbx)\n  shrq $32, %rax\n"); at = at + 4 }
+  if n % 4 >= 2 { push_str(sb, "  movw %ax, "); push_int(sb, at); push_str(sb, "(%rbx)\n  shrq $16, %rax\n"); at = at + 2 }
+  if n % 2 == 1 { push_str(sb, "  movb %al, "); push_int(sb, at); push_str(sb, "(%rbx)\n") }
+}
+
 ## Store a MULTI-WORD aggregate value `fv` into a mutable-global's `.data` at `LABEL + off*8` ASCENDING:
 ## an enum (`[disc, payload…]`), a str (`{ptr, len}`), or a struct (its field words). Materialize `fv`
 ## into the match scratch (same down-growing layout for all: word `j` at `-(base+1+j)*8`), then copy
 ## `nw` words up to `.data`. Returns true if `[ts, ts+tl)` is one of those aggregate kinds (else false
-## → the caller uses its scalar / default path). Only a LITERAL `fv` materializes, as in the local
-## field-write path; a non-literal is a no-op. Shared by the 1-level `FieldAssign` and the nested
+## → the caller uses its scalar / default path). Shared by the 1-level `FieldAssign` and the nested
 ## `FieldPathAssign` global-write paths (any depth). `nw` uses STATEMENT-form assignment — a chained
 ## `if/else if/else` VALUE expression mis-lowers its middle arm under the seed (garbage → runaway loop).
-emit_global_agg_store := fn(fv : ptr(Expr), gs : usize, gn : usize, off : i64, ts : usize, tl : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+## A struct value reaches the global as its words from the address of a struct variable, or through the scratch
+## block of a literal; any other struct value has no writer here and is refused, never dropped.
+emit_global_agg_store := fn(fval : ptr(Expr), gs : usize, gn : usize, bo : i64, byte : bool, ts : usize, tl : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  fv := struct_const_lit(fval, cx)
   mut is_enum := false
   mut is_str := false
   mut is_struct := false
+  mut from_var := false
   if enum_decl_of(cx.decls, cx.src, ts, tl) >= 0 { is_enum = true }
   else if str_at((cx.src + ts), tl) == "str" { is_str = true }
   else if struct_decl_of(cx.decls, cx.src, ts, tl) >= 0 { is_struct = true }
@@ -10153,18 +10206,26 @@ emit_global_agg_store := fn(fv : ptr(Expr), gs : usize, gn : usize, off : i64, t
     else if is_struct { nw = struct_words(cx.decls, cx.src, ts, tl, a) }
     tb := usize(cx.tslot) + cx.mdepth * cx.swidth + cx.swidth - 1
     if is_enum { emit_enum_assign(fv, i64(tb), sb, cx, a, nl) }
-    else if is_struct { emit_struct_assign(fv, i64(tb), sb, cx, a, nl) }
+    else if is_struct and struct_lit_info(fv).is_s { emit_struct_assign(fv, i64(tb), sb, cx, a, nl) }
+    else if is_struct {
+      from_var = emit_struct_var_addr(fv, sb, cx)
+      if not from_var {
+        lower_show_src_line(cx.src, gs)
+        panic("selfhost: a struct field of a module global (the global on the source line above) takes a struct literal or a struct variable here; bind the value to a local first")
+      }
+      push_str(sb, "  movq %rax, %rcx\n")
+    }
     else { refuse_loop_base(fv, cx) ; emit_str_assign(fv, i64(tb), sb) }
     push_str(sb, "  leaq ")
     emit_global_label(sb, cx.decls, cx.src, gs, gn)
     push_str(sb, "(%rip), %rbx\n")
+    ## Inside a §6.1 image the struct's own bytes and no more: a neighbour may share its last word.
+    nb := if byte and is_struct { lower_layout::standard_type_byte_size(cx.decls, cx.src, ts, tl, 1, a) } else { nw * 8 }
     mut j : usize = 0
     while j < nw {
-      push_str(sb, "  movq -")
-      push_int(sb, i64((tb - j + 1) * 8))
-      push_str(sb, "(%rbp), %rax\n  movq %rax, ")
-      push_int(sb, (off + i64(j)) * 8)
-      push_str(sb, "(%rbx)\n")
+      if from_var { push_str(sb, "  movq "); push_int(sb, i64(j * 8)); push_str(sb, "(%rcx), %rax\n") }
+      else { push_str(sb, "  movq -"); push_int(sb, i64((tb - j + 1) * 8)); push_str(sb, "(%rbp), %rax\n") }
+      emit_word_part_store(sb, bo + i64(j * 8), nb - j * 8)
       j += 1
     }
     done = true
@@ -10587,11 +10648,7 @@ resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(
   }
   di := deep_idx_arr(base)
   if di.is_ix == false { return res }
-  ## The elements of a module global keep its cells; a by-reference root may name one.
-  avn := var_name_span(di.arr)
-  mut via_ptr := deref(svec_at(SlotEntry, cx.slots, index_base_entry(di.arr, cx.slots, cx.src))).is_ref
-  if names_global_arr(cx.slots, cx.decls, cx.src, avn.s, avn.n) { via_ptr = true }
-  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, false, via_ptr, fs, fl, a)
+  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, false, fs, fl, a)
   if not h.ok { panic("selfhost: `arr[i].field…leaf` — leaf field not resolvable in the innermost struct type") }
   res = DeepIdxField(found = true, arr = di.arr, idx = di.idx, bo = pl.woff * 8 + h.off, byte = h.byte, ts = lft.s, tl = lft.n)
   res
@@ -10648,7 +10705,7 @@ ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
       }
       fty := field_type_span(cx.decls, cx.src, inner.tys, inner.tyn, fs, fl, a)
       if fty.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
-      h := lower_layout::path_hop(cx.decls, cx.src, inner.tys, inner.tyn, inner.byte, true, fs, fl, a)
+      h := lower_layout::path_hop(cx.decls, cx.src, inner.tys, inner.tyn, inner.byte, fs, fl, a)
       if not h.ok { panic("selfhost: nested field through a pointer — intermediate field not resolvable") }
       return PtrPlace(found = true, ent_idx = inner.ent_idx, tys = fty.s, tyn = fty.n, bo = inner.bo + h.off, byte = h.byte)
     }
@@ -10679,7 +10736,7 @@ resolve_nested_ptr_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : pt
   if str_at((cx.src + lft.s), lft.n) == "str" or struct_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 or enum_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 {
     panic("selfhost: a MULTI-WORD (str/struct/enum) leaf of a nested field through a pointer is not yet supported (bind the inner struct to a local, then read the leaf)")
   }
-  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, pl.byte, true, fs, fl, a)
+  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, pl.byte, fs, fl, a)
   if not h.ok { panic("selfhost: nested field through a pointer — leaf field not resolvable") }
   nf = PtrPlace(found = true, ent_idx = pl.ent_idx, tys = lft.s, tyn = lft.n, bo = pl.bo + h.off, byte = h.byte)
   nf
@@ -19171,7 +19228,7 @@ call_chain_place := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : r
       }
       fty := field_type_span(decls, src, inner.tys, inner.tyn, fs, fl, a)
       if fty.n == 0 { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false) }
-      h := lower_layout::path_hop(decls, src, inner.tys, inner.tyn, inner.byte, false, fs, fl, a)
+      h := lower_layout::path_hop(decls, src, inner.tys, inner.tyn, inner.byte, fs, fl, a)
       if not h.ok { panic("selfhost: a field projection off a struct-returning call names an intermediate field the struct does not declare") }
       return CallChainPlace(found = true, root = inner.root, tys = fty.s, tyn = fty.n, bo = inner.bo + h.off, byte = h.byte)
     }
@@ -25228,14 +25285,14 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         }
         gsli := struct_lit_info(mgv)
         ## #1992: a global that holds its §6.1 image: the field's own bytes, at its byte offset.
-        if gsli.is_s and lower_layout::global_byte_image(cx.decls, cx.src, gsli.ss, gsli.sl, a) {
+        if gsli.is_s and lower_layout::struct_is_byte_image(cx.decls, cx.src, gsli.ss, gsli.sl, a) {
           gbp := lower_layout::field_byte_place(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
-          if gbp.addressable {
-            gbt := field_type_span(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
+          gbt := field_type_span(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
+          if gbp.addressable and not std_idx_leaf_is_agg(cx.decls, cx.src, gbt.s, gbt.n) {
             push_str(sb, "  leaq ")
             emit_global_label(sb, cx.decls, cx.src, gbv.s, gbv.n)
             push_str(sb, "(%rip), %rax\n")
-            emit_packed_load_rax(sb, scalar_byte_size(cx.src, gbt.s, gbt.n), lower_layout::scalar_name_is_signed(cx.src, gbt.s, gbt.n), gbp.off, false)
+            emit_place_load(sb, cx.src, gbt.s, gbt.n, true, gbp.off)
             return
           }
         }
@@ -25302,11 +25359,10 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## through unhandled rather than mis-reading one word.)
       ngp := global_place(e, cx, a)
       if ngp.found and global_place_scalar(ngp.ts, ngp.tl, cx) {
-        push_str(sb, "  movq ")
+        push_str(sb, "  leaq ")
         emit_global_label(sb, cx.decls, cx.src, ngp.gs, ngp.gn)
-        push_str(sb, "+")
-        push_int(sb, ngp.off * 8)
-        push_str(sb, "(%rip), %rax\n  pushq %rax\n")
+        push_str(sb, "(%rip), %rax\n")
+        emit_place_load(sb, cx.src, ngp.ts, ngp.tl, ngp.byte, ngp.bo)
         return
       }
       ## `GLOBAL.….name.ptr` / `.len` — `.ptr`/`.len` on a str FIELD of a (possibly nested) struct field
@@ -25321,7 +25377,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_str(sb, "  movq ")
           emit_global_label(sb, cx.decls, cx.src, sgp.gs, sgp.gn)
           push_str(sb, "+")
-          push_int(sb, (sgp.off + i64(gsub)) * 8)
+          push_int(sb, sgp.bo + i64(gsub) * 8)
           push_str(sb, "(%rip), %rax\n  pushq %rax\n")
           return
         }
@@ -25338,8 +25394,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           iesli := struct_lit_info(arg_expr_at(igmvehi.ehead, 0, a))
           if iesli.is_s {
             istride := struct_words(cx.decls, cx.src, iesli.ss, iesli.sl, a)
-            ifi := struct_field_index(cx.decls, cx.src, iesli.ss, iesli.sl, fs, fl, a)
-            if ifi >= 0 {
+            ifh := lower_layout::path_hop(cx.decls, cx.src, iesli.ss, iesli.sl, false, fs, fl, a)
+            ift := field_type_span(cx.decls, cx.src, iesli.ss, iesli.sl, fs, fl, a)
+            if ifh.ok {
               emit_gas(fbi.idx, sb, cx, a, nl)              ## element index → stack
               push_str(sb, "  leaq ")
               emit_global_label(sb, cx.decls, cx.src, ivn.s, ivn.n)
@@ -25351,9 +25408,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
               if cx.vchk { push_str(sb, "  cmpq $"); push_int(sb, i64(array_lit_info(igmv).nel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
               push_str(sb, "  imulq $")
               push_int(sb, i64(istride * 8))
-              push_str(sb, ", %rcx\n  addq %rcx, %rax\n  movq ")
-              push_int(sb, ifi * 8)
-              push_str(sb, "(%rax), %rax\n  pushq %rax\n")
+              push_str(sb, ", %rcx\n  addq %rcx, %rax\n")
+              emit_place_load(sb, cx.src, ift.s, ift.n, ifh.byte, ifh.off)
               return
             }
           }
@@ -25787,7 +25843,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         clft := field_type_span(cx.decls, cx.src, ccp.tys, ccp.tyn, fs, fl, deref(cx.mar))
         if clft.n == 0 { panic("selfhost: field read off a struct-returning call names a field the returned struct does not declare") }
         if str_at((cx.src + clft.s), clft.n) == "str" or struct_decl_of(cx.decls, cx.src, clft.s, clft.n) >= 0 or enum_decl_of(cx.decls, cx.src, clft.s, clft.n) >= 0 { panic("selfhost: a MULTI-WORD (str/struct/enum) field read off a struct-returning call is not lowered (bind the call result to a local first, then read the field)") }
-        clh := lower_layout::path_hop(cx.decls, cx.src, ccp.tys, ccp.tyn, ccp.byte, false, fs, fl, deref(cx.mar))
+        clh := lower_layout::path_hop(cx.decls, cx.src, ccp.tys, ccp.tyn, ccp.byte, fs, fl, deref(cx.mar))
         if not clh.ok { panic("selfhost: field read off a struct-returning call — leaf field not resolvable in the returned struct type") }
         clbo := ccp.bo + clh.off
         clwoff := clbo / 8
@@ -26422,7 +26478,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_str(sb, "  leaq ")
           emit_global_label(sb, cx.decls, cx.src, gfo.gs, gfo.gn)
           push_str(sb, "+")
-          push_int(sb, gfo.off * 8)
+          push_int(sb, gfo.bo)
           push_str(sb, "(%rip), %rax\n  popq %rcx\n")
           ## CHECKED BOUNDS (Types 6.4 / I11 358) -- this arm was the one `g.xs[i]` shape with NO
           ## check: an out-of-range index addressed `LABEL + (off + i)*8` and read the NEXT field of
@@ -26430,7 +26486,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ## is compared exactly as the direct-global-array arm above does; `jb` also traps a
           ## negative (huge-unsigned) index. `flen == 0` (not a fixed array) keeps the old path.
           if cx.vchk and gfo.flen > 0 { push_str(sb, "  cmpq $"); push_int(sb, gfo.flen); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
-          push_str(sb, "  movq (%rax,%rcx,8), %rax\n  pushq %rax\n")
+          if gfo.eek == 0 { push_str(sb, "  movq (%rax,%rcx,8), %rax\n  pushq %rax\n") }
+          else if gfo.eek == 10 { push_str(sb, "  movsbq (%rax,%rcx), %rax\n  pushq %rax\n") }
+          else { push_str(sb, "  movzbq (%rax,%rcx), %rax\n  pushq %rax\n") }
           ga_done = true
         }
       }
@@ -37086,14 +37144,13 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           push_int(sb, variant_index(decls, src, efi.es, efi.el, efi.vs, efi.vl, a))
           push_str(sb, "\n")
           mut eek : usize = 0
+          mut eekw : usize = 0
           while eek < efi.np {
-            push_str(sb, "  .quad ")
-            push_int(sb, global_init_value(arg_expr_at(efi.phead, eek, a), decls, src))
-            push_str(sb, "\n")
+            eekw = eekw + emit_global_payload(arg_expr_at(efi.phead, eek, a), sb, decls, src, a)
             eek += 1
           }
           emxw := enum_inst_words(decls, src, efi.es, efi.el, a)
-          mut epk := efi.np
+          mut epk := eekw
           while epk < emxw {
             push_str(sb, "  .quad 0\n")
             epk += 1
