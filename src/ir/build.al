@@ -10589,8 +10589,8 @@ ib_addr_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : 
 }
 ## May the address of place `pl` be written through: is it spelled `ptr(mut …)`? The AST drops the marker,
 ## so it is read as `sema::sema_addr_of_mut_immutable_span` reads it; a place with no root name counts as
-## written. A store through a pointer still moves a whole word (#549), over the neighbours of a narrower
-## element, so `ptr(mut bs[i])` of one is refused until that store has the element's width.
+## written. A legacy store through a pointer moved a whole word before #2488 (#549), over the neighbours of
+## a narrower element, so `ptr(mut bs[i])` of one is refused; that is not measured again since.
 ib_addr_writes := fn(bp : ptr(mut IbB), pl : ptr(Expr)) -> bool {
   root := sema::sema_place_root_var(pl)
   if root.n == 0 or ast::span_is_synthetic(root.s) { return true }

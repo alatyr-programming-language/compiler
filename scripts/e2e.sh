@@ -9329,6 +9329,35 @@ issue1212_located_refusals_test() {
   done
 }
 
+## #1835, #2359: `p[lo..hi]` and `deref(p)[lo..hi]` through a pointer to an array, with bounds known only at run time:
+## a view of the pointee (Types §6.4), and a trap when `hi` is past its length or below `lo`.
+issue1835_runtime_range_test() {
+  local d="$T/issue1835_runtime_range" n want got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1835_runtime_range: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'sum := fn(p : ptr([u64; 5]), lo : usize, hi : usize) -> u64 {' \
+    '  s := deref(p)[lo..hi]' \
+    '  q := p[lo..hi]' \
+    '  mut t : u64 = 0' \
+    '  for x in s { t = t + x }' \
+    '  mut i : usize = 0' \
+    '  while i < q.len { if q[i] != s[i] { return 1 }; i = i + 1 }' \
+    '  t' \
+    '}' > "$d/head"
+  for n in run past reversed; do
+    case "$n" in run) got='1, 4' ;; past) got='1, 6' ;; *) got='4, 2' ;; esac
+    { cat "$d/head"; printf '%s\n' 'main := fn() -> u64 {' '  a : [u64; 5] = [1, 2, 30, 10, 100]' \
+        '  if sum(ptr(a), 0, 0) != 0 or sum(ptr(a), 0, 5) != 143 { return 2 }' "  sum(ptr(a), $got)" '}'; } > "$d/$n.al"
+    "$CC" "$d/$n.al" -o "$d/$n.out" 2> "$d/$n.err" || { echo "FAIL issue1835_runtime_range: $n does not build"; fail=1; return; }
+    want=132; [ "$n" = run ] && want=42
+    ( ulimit -c 0; timeout 10 "$d/$n.out" ) > /dev/null 2>&1; got=$?
+    [ "$got" = "$want" ] || { echo "FAIL issue1835_runtime_range: $n answers $got, due $want"; fail=1; return; }
+  done
+  "$CC" x86-ir "$d/run.al" > "$d/run.s" 2> /dev/null
+  case " $(_ir_selected_names "$d/run.s" run__) " in *" sum "*) ;; *) echo "FAIL issue1835_runtime_range: sum not selected from the IR"; fail=1; return ;; esac
+  echo "ok   issue1835_runtime_range: a view of the pointee, and a trap for each bad bound"
+}
 ## Issue #1809 — a whole fixed array copied out of a pointer, `v : [T; N] = deref(p)` or `v = deref(p)`,
 ## is copied on x86_64 for a byte or word integer element (test/issue1809_deref_whole_array.al); any
 ## other element is refused there, located, rather than moved one word (the parent's answer). Both are
@@ -18553,6 +18582,7 @@ run_x86 issue1212_alias_vec_get 42
 issue1212_alias_vec_get_direct_held_test
 issue1212_located_refusals_test
 issue1809_deref_arr_refusals_test
+issue1835_runtime_range_test
 run unwrap_bound_generic_call 42
 build_reject_has reject_unwrap_bound_paramladen_call "implicit-UFCS call to a multi-type-parameter"
 
