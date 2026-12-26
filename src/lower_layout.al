@@ -7787,6 +7787,18 @@ tn_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : 
   TypeBound.No
 }
 
+## The declaration that the bare name `[s, s+n)` written in the module `[ms, ms+ml)` is bound to there, no
+## alias followed: the module's own, a listed projection's, or an enclosing module's (Declarations §6.1).
+## A value, a type or an alias; a function is not looked for.
+pub name_bound_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> Option(usize) {
+  b := tn_bound(decls, src, ms, ml, s, n)
+  match b {
+    TypeBound::At(i) => { Option(usize).Some(i) }
+    TypeBound::Lost => { Option(usize).None }
+    TypeBound::No => { Option(usize).None }
+  }
+}
+
 ## What the type name `[s, s+n)` written in the module `[ms, ms+ml)` means, aliases followed.
 pub type_name_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> TypeName {
   type_name_walk(decls, src, ms, ml, s, n, true)

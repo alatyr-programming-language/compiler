@@ -35386,10 +35386,17 @@ default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : us
   own := callee_decl_idx(decls, src, cs, cl, at.ds, at.dl)
   own >= 0 and own == callee_decl_idx(decls, src, cs, cl, at.ms, at.ml)
 }
+## Is the value that a default reads as `[ns, ns+nl)` the same one in the function being lowered: a call from
+## the default's own module, in a function that binds no such name?
+default_var_same := fn(src : ptr(u8), ns : usize, nl : usize, at : DefaultAt) -> bool {
+  lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl) and driver::d_ovl_bind_count(ns, nl, src) == 0
+}
 ## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
 ## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
 ## function name is resolved in the module of the function being lowered, so a call is as good only when its
-## name is the same function there (`default_call_same`).
+## name is the same function there (`default_call_same`). `driver::d_lift_defaults` has already made a call of
+## its own function out of a default that names something; what is left reads a parameter of its signature, or
+## has a type parameter for its type.
 default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
   match deref(e) {
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { true }
@@ -35400,7 +35407,8 @@ default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : De
     Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, decls, src, at) }
     Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, decls, src, at) }
     Expr::ArrayLit(ne, eh) => { default_args_closed(eh, decls, src, at) }
-    Expr::Var | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
+    Expr::Var(ns, nl) => { default_var_same(src, ns, nl, at) }
+    Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
       | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
   }
 }
@@ -35418,8 +35426,8 @@ default_args_closed := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src
   }
   true
 }
-## Refuse the call `[cs, cs+cl)` into another module, which omits the parameter `pm` whose default reads a
-## name of that module: written into the calling function the name would mean another declaration.
+## Refuse the call `[cs, cs+cl)`, which omits the parameter `pm` whose default reads a name that could mean
+## another declaration when it is written into the calling function.
 reject_default_scope := fn(src : ptr(u8), cs : usize, cl : usize, pm : Param) {
   lower_show_src_line(src, cs)
   lower_layout::ll_show_str("selfhost: the call `")
@@ -35427,7 +35435,7 @@ reject_default_scope := fn(src : ptr(u8), cs : usize, cl : usize, pm : Param) {
   lower_layout::ll_show_str("` on the source line above omits the parameter `")
   lower_layout::ll_show_span(src, pm.ns, pm.nl)
   lower_layout::ll_show_str("`.\n")
-  panic("selfhost: a default that reads a name of its own module is not supported in a call through a module path yet (Functions §5.1) - write the argument at the call")
+  panic("selfhost: this default reads a name that would mean the caller's own here: a default that reads a parameter of its function, or whose type is a type parameter, is not lowered on its own yet (Functions §5.1) - write the argument at the call")
 }
 ## The declaration whose defaults complete the call `[cs, cs+cl)` with the arguments `ah`, written in module
 ## `[ms, ms+ml)`, or -1: the one the name denotes, bare or through a module path (#2399). In an overload set
@@ -35496,10 +35504,8 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
                   defp := unchecked bitcast(ptr(Expr), pm.pps)
-                  if driver::d_colon_pos(src, cs, cl) >= 0 {
-                    at := DefaultAt(ms = ms, ml = ml, ds = cd.mod_start, dl = cd.mod_len)
-                    if not default_closed(defp, decls, src, at) { reject_default_scope(src, cs, cl, pm) }
-                  }
+                  at := DefaultAt(ms = ms, ml = ml, ds = cd.mod_start, dl = cd.mod_len)
+                  if not default_closed(defp, decls, src, at) { reject_default_scope(src, cs, cl, pm) }
                   h := mk_arg(deref(mar), Arg(e = defp, next = Option.None))
                   match tail {
                     Some(tl0) => {

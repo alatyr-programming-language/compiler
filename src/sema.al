@@ -18325,7 +18325,7 @@ sema_lambda_binds_stmts := fn(head : Option(ptr(mut Stmt)), src : ptr(u8), xs : 
   hit
 }
 
-sema_lambda_binds_name := fn(ph : Option(ptr(mut Param)), bh : Option(ptr(mut Stmt)), src : ptr(u8), xs : usize, xl : usize, a : ptr(mut rt::Arena)) -> bool {
+pub sema_lambda_binds_name := fn(ph : Option(ptr(mut Param)), bh : Option(ptr(mut Stmt)), src : ptr(u8), xs : usize, xl : usize, a : ptr(mut rt::Arena)) -> bool {
   mut p := ph
   mut hit := false
   loop {
@@ -22153,8 +22153,9 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
         if tbe != 0 { err = tbe; failed = true }
         ptrint_probe_site("RESULT-TAIL", "tailexpr", true, tail_ty.kind, rett.kind, s_of(d.value, a), src)
         if not ty_compat(tail_ty, rett, src) { err = mismatch_err(s_of(d.value, a), 0); failed = true }
-        ## #942 — the tail is a value sink of the declared result, like an early `return` (Types §4.3).
-        tse := sema_result_sign_err(d.ret_ts, d.ret_tl, d.value, d.ret_ts, decls, src, a)
+        ## #942 — the tail is a value sink of the declared result, like an early `return` (Types §4.3). A
+        ## default's own function stands for an argument, which this rule does not judge (#2422).
+        tse := if ast::fn_is_lifted_default(src, d.name_start, d.name_len) { 0 } else { sema_result_sign_err(d.ret_ts, d.ret_tl, d.value, d.ret_ts, decls, src, a) }
         if tse != 0 and not failed { err = tse; failed = true }
         ## The same literal fallback is needed for a tail expression: `fn() -> u64 { "x" }` has no
         ## explicit Stmt::Return for the ordinary tag check to see, while `lbv_lit_tag` knows the exact
@@ -22219,13 +22220,41 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
 ## earlier top-level decls only (no locals). A fn (1) checks its body + return expr + return
 ## type with its params + body bindings in scope (`check_fn`). A struct (2) / enum (3) carries
 ## no expressions to check (skip).
+## #2422 — record the types of the calls the lifted defaults of `d` became (`driver::d_lift_defaults`): each
+## stands in no body, and the lowerer writes it into the calls that omit the argument. The verdict on a
+## default is its own function's.
+sema_record_defaults := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena)) {
+  mut p : Option(ptr(mut Param)) = d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if ast::param_has_default(pm, src) {
+          ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
+          e := unchecked bitcast(ptr(Expr), pm.pps)
+          if ast::default_is_lifted(e) {
+            mut failed_word := 0
+            mut fspan_word := 0
+            mut none := lvec_new(a, 1, ptr(failed_word), ptr(fspan_word), d.mod_start, d.mod_len)
+            r := check_expr(e, decls, upto, src, a, ptr(none), 0)
+          }
+        }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+}
 check_decl := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena)) -> Result(usize, CheckErr) {
   ptrint_probe_decl(d)
   SEMA_VTY_RET_S = d.ret_ts
   SEMA_VTY_RET_N = d.ret_tl
   SEMA_DECL_PARAMS = d.params_head
   SEMA_DECL_IDX = upto
-  if d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_TEST { return check_fn(d, decls, upto, src, a) }
+  if d.kind == lower_layout::DECL_KIND_FN or d.kind == lower_layout::DECL_KIND_TEST {
+    sema_record_defaults(d, decls, upto, src, a)
+    return check_fn(d, decls, upto, src, a)
+  }
   ## A `@test` body (Tooling §TOOL-5: an anonymous `fn()` the test runner calls) is code like any fn
   ## body and is checked as one. It used to be skipped, so its expressions had no recorded type and
   ## its type errors surfaced only as a wrong run (found by IR slice 1 step e3: x86's signedness
@@ -26555,6 +26584,9 @@ lr_root := fn(d : ptr(Decl), src : ptr(u8)) -> bool {
   n := deref(d).name_len
   if n == 0 or deref(d).is_generic or deref(d).kind == lower_layout::DECL_KIND_TEST { return true }
   if not lr_word_start(bytes(str_at((src + s), n))[0]) or ir::ap_synth_name(src, s, n) { return true }
+  ## the function a default became (#2422) has a name nobody writes; what it names is in the text of the
+  ## function whose default it was
+  if ast::fn_is_lifted_default(src, s, n) { return true }
   if not deref(d).is_fn { return false }
   sema_fn_is_convert(src, s, n) or export_name(src, s, n).n != 0
 }

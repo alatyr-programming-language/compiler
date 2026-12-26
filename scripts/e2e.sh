@@ -2520,6 +2520,231 @@ rd := fn() -> u64 {
 main := fn() -> u64 { rd() + v - 5 }
 EOF
 }
+## #2422 (Functions §5.1, §8): the names in an omitted argument's default are those in scope where the signature
+## is written, whatever the caller calls by them. The twins trap (133, wasm 134) where two modules declare the name.
+issue2422_default_reads_its_module_held_test() {
+  ## a default is judged as an argument is, not as a function's result: an integer constant fills a `u64`,
+  ## and a `char` constant a `char`
+  held_program issue2422_default_of_a_constant 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+N5 := 40
+W : u8 = 2
+f := fn(x : u64 = N5, y : i64 = W) -> u64 { x + u64(y) }
+main := fn() -> u64 { f() }
+EOF
+  held_program issue2422_default_of_a_char 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+K := '*'
+f := fn(x : char = K, y : u8 = K) -> u64 { u64(u32(x)) + u64(y) - 42 }
+main := fn() -> u64 { f() }
+EOF
+  held_program issue2422_constant 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_constant_twins 133 aarch64 riscv64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_constant_wasm 134 wasm <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_constant_qualified 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  m::show(a == 3) }
+EOF
+  held_program issue2422_constant_alone 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_caller_local 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+main := fn() -> u64 { a : u64 = 3
+  W : u64 = 6
+  show(a == 3) + W - 6 }
+EOF
+  held_program issue2422_expression 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W + g() - 40) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  W : u64 = 6
+  show(a == 3) + W - 6 }
+EOF
+  held_program issue2422_function 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = g()) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_generic 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+pub show := fn(T : type, on : T, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+main := fn() -> u64 { show(u64, 1) }
+EOF
+  held_program issue2422_mutable 42 x86_64 <<'EOF'
+@@ m.al
+mut W : u64 = 30
+pub bump := fn() { W = 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show, bump) := m
+W : u64 = 5
+main := fn() -> u64 { bump()
+  show(true) }
+EOF
+  held_program issue2422_field 42 x86_64 <<'EOF'
+@@ m.al
+S := struct { a : u64, b : u64 }
+W := S(a = 40, b = 1)
+pub show := fn(on : bool, width : u64 = W.a) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+S := struct { b : u64, a : u64 }
+W := S(a = 7, b = 1)
+main := fn() -> u64 { show(true) }
+EOF
+  held_program issue2422_two_modules 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ n.al
+W : u64 = 9
+pub f := fn() -> u64 { m::show(true) + W - 9 }
+@@ main.al
+W : u64 = 5
+main := fn() -> u64 { (n::f() + m::show(false)) / 2 }
+EOF
+  held_program issue2422_aggregate 42 x86_64 <<'EOF'
+@@ m.al
+pub S := struct { a : u64, b : u64 }
+N : u64 = 40
+pub sum := fn(x : u64, s : S = S(a = N, b = 2)) -> u64 { s.a + s.b + x }
+@@ main.al
+(sum) := m
+N : u64 = 5
+main := fn() -> u64 { sum(0) }
+EOF
+  held_program issue2422_function_value 42 x86_64 <<'EOF'
+@@ m.al
+g := fn(x : u64) -> u64 { x + 40 }
+pub ap := fn(x : u64, f : fn(u64) -> u64 = g) -> u64 { f(x) }
+@@ main.al
+(ap) := m
+g := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 { ap(2) }
+EOF
+  held_program issue2422_branches 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+B : bool = true
+pub show := fn(on : bool, width : u64 = if B { W } else { 1 }) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+B : bool = false
+main := fn() -> u64 { show(false) }
+EOF
+  held_program issue2422_default_in_default 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+base0 := fn(x : u64 = W) -> u64 { x }
+pub show := fn(on : bool, width : u64 = base0()) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+base0 := fn(x : u64 = W) -> u64 { x }
+main := fn() -> u64 { if base0() != 5 { return 1 }
+ show(true) }
+EOF
+  held_program issue2422_text 42 x86_64 <<'EOF'
+@@ m.al
+N : str = "forty two"
+pub len := fn(x : u64, s : str = N) -> u64 { s.len + x }
+@@ main.al
+(len) := m
+N : str = "q"
+main := fn() -> u64 { len(33) }
+EOF
+  held_program issue2422_method 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+pub S := struct { a : u64 }
+pub grow := fn(self : S, by : u64 = W) -> u64 { self.a + by }
+@@ main.al
+(S, grow) := m
+W : u64 = 5
+main := fn() -> u64 { s := S(a = 2)
+ s.grow() }
+EOF
+  held_program issue2422_counted 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+mut C : u64 = 0
+nextc := fn() -> u64 { C = C + 1
+  C }
+pub add := fn(a : u64, b : u64 = nextc()) -> u64 { a * 10 + b }
+@@ main.al
+(add) := m
+main := fn() -> u64 { if add(0) != 1 { return 1 }
+  if add(0, 7) != 7 { return 2 }
+  if add(1) != 12 { return 3 }
+  add(add(0)) + 8 }
+EOF
+}
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
   run_twins_panic issue2287_panic_targets 'no way on'
@@ -12138,8 +12363,8 @@ AL
 ## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
 ## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
 ## block binds with another type selected that type's member. Each program is a package of two modules, due 42,
-## built and run. The last eight may not answer a wrong value: a default that reads a name of its own module (the
-## caller's `W` would take its place) is refused, a call two members fit is not linked, and neither is one whose
+## built and run; `default_name`'s default reads a name of its own module that the caller has too (#2422). The
+## last seven may not answer a wrong value: a call two members fit is not linked, and neither is one whose
 ## argument reads a module-level value that shares its name with a local of another block, which outlives its
 ## block there (#432): bare, in an expression, or through a local.
 check_qualified_defaults_run() {
@@ -12203,7 +12428,8 @@ main := fn() -> u64 { f(false) }'
   local addr='main := fn() -> u64 { x := m::S(v = 41) ; p := ptr(x) ; m::pick(p) }'
   _qd_program pointer_first "$s"$'\n'"$byptr"$'\n'"$byval" "$addr"
   _qd_program pointer_last "$s"$'\n'"$byval"$'\n'"$byptr" "$addr"
-  for n in default_first default_last default_no_set default_local default_str default_float default_byte \
+  _qd_program default_name $'W : u64 = 40\n'"${dflt/= 40/= W}"$'\n'"$plain" $'W : u64 = 5\n'"$cmp"
+  for n in default_first default_last default_no_set default_local default_str default_float default_byte default_name \
       shadow_wide_first shadow_narrow_first shadow_param pointer_first pointer_last; do
     count=$((count+1))
     if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
@@ -12216,12 +12442,6 @@ main := fn() -> u64 { f(false) }'
     if _e2e_runtime_failure "qualified defaults $n (alatyr run)" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL qualified defaults: alatyr run $n got $got want 42"; bad=1; }
   done
-  _qd_program default_name $'W : u64 = 40\n'"${dflt/= 40/= W}"$'\n'"$plain" $'W : u64 = 5\n'"$cmp"
-  if "$CC" -o "$d/default_name.out" "$d/default_name/package.al" >/dev/null 2>"$d/default_name.err"; then
-    echo "FAIL qualified defaults: default_name builds; its default would read the caller's W"; bad=1
-  elif ! grep -qF 'a default that reads a name of its own module is not supported' "$d/default_name.err"; then
-    echo "FAIL qualified defaults: default_name is refused without its diagnostic"; head -4 "$d/default_name.err" | sed 's/^/     /'; bad=1
-  fi
   _qd_program two_fit "${dflt/on : bool/on : u64}"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; m::show(a) }'
   if "$CC" -o "$d/two_fit.out" "$d/two_fit/package.al" >/dev/null 2>&1; then echo "FAIL qualified defaults: two_fit builds, and two members fit its call"; bad=1; fi
   for n in shadow_global shadow_global_expr shadow_global_expr_last shadow_global_local shadow_global_bare shadow_global_bare_last; do
@@ -12230,7 +12450,7 @@ main := fn() -> u64 { f(false) }'
     if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n builds and answers $got, not 42"; bad=1; }
   done
-  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 8 answer no wrong value"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 7 answer no wrong value"; else fail=1; fi
 }
 
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
@@ -21994,6 +22214,7 @@ issue1756_alias_argument_type_held_test
 issue2347_alias_beside_same_name_held_test
 issue2490_string_in_value_loop_held_test
 issue1860_local_beside_module_mut_held_test
+issue2422_default_reads_its_module_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
