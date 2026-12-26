@@ -110,10 +110,10 @@ scalar_or_str_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 }
 
 ## `else` / `while` / `fn` over the single keyword token.
-tok_kw := fn(pc : PC, w : str) -> bool {
-  t := cur(pc)
-  if t.kind != 2 { return false }
-  str_eq(str_at(pc.src + t.start, t.len), w)
+kw_at := fn(toks : ptr(rt::Vec), i : usize, src : ptr(u8), w : str) -> bool {
+  if kind_at(toks, i) != 2 { return false }   ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
+  t := tok_rec(toks, i)
+  str_eq(str_at(src + deref(t).start, deref(t).len), w)
 }
 
 ## String-literal scan result. `len` is the decoded UTF-8 byte length, not the raw source span.
@@ -524,7 +524,7 @@ reject_here := fn(in out pc : PC, what : str) -> usize {
 ## `fn(mut ys : [u64])` crashed the compiler (SIGILL) and other spellings drew an unrelated refusal
 ## (#1573). Refuse it here, located at the `mut`. `mut` lexes as a keyword, so it is never a name.
 reject_mut_param := fn(in out pc : PC) -> usize {
-  if tok_kw(pc, "mut") {
+  if kw_at(pc.toks, pc.idx, pc.src, "mut") {
     zmp := reject_here(pc, "selfhost: a parameter takes no `mut` - its direction is `in`, `out` or `in out` (Functions §2.1, Grammar §3.6); write `in out` to update the place the caller passes, or copy the parameter into a `mut` local")
   }
   return 0
@@ -1746,7 +1746,7 @@ lit_arms := fn(in out pc : PC, form : LitForm) -> Option(ptr(mut LitArm)) {
   mut head : Option(ptr(mut LitArm)) = Option.None
   mut tail : Option(ptr(mut LitArm)) = Option.None
   while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {   ## kind-literal-ok: `}` and EOF; lexer integers (#1910)
-    if tok_kw(pc, "comptime") {
+    if kw_at(pc.toks, pc.idx, pc.src, "comptime") {
       zt := reject_here(pc, "selfhost: a `comptime for` arm beside a LITERAL sub-pattern of a variant payload is not supported (compiler limitation, #2051)")
     }
     mut first : Option(ptr(mut LitArm)) = Option.None
@@ -2787,7 +2787,7 @@ p_after_block := fn(pc : PC, i : usize) -> usize {
 ## block, and so its value? An `if` is one only with a final `else`.
 p_tail_construct := fn(pc : PC) -> bool {
   mut j := pc.idx
-  if tok_kw(pc, "if") {
+  if kw_at(pc.toks, pc.idx, pc.src, "if") {
     j = p_after_block(pc, j)
     mut total := false
     while tok_kw_at(pc, j, "else") {
@@ -3027,7 +3027,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## own scope (#410). `p_field` is the postfix level (`.f`, `[i]`, `[lo..hi]`, `?`, and the
     ## element-callee call) and consumes nothing beyond it, so every binary operator still binds
     ## looser than `unchecked` exactly as before.
-    if tok_kw(pc, "unchecked") {
+    if kw_at(pc.toks, pc.idx, pc.src, "unchecked") {
       pc.idx = pc.idx + 1
       ## The BLOCK form `unchecked { … }` in value position keeps the `p_factor` path: a braced
       ## region has no postfix step to reach for, and routing it through `p_field` unchanged would
@@ -3042,7 +3042,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## FN-6 — a function VALUE `fn(sig) { body }` in EXPRESSION position (grammar `fn-value ::= fn-sig
     ## block`). First slice: SCALAR params (`name : T`; type tokens skipped to `,`/`)`). Builds an
     ## `Expr::Lambda`; the driver's lift pass lifts it to a synthetic top-level fn + FnRef.
-    if tok_kw(pc, "fn") {
+    if kw_at(pc.toks, pc.idx, pc.src, "fn") {
       lfnpos := cur(pc).start
       pc.idx = pc.idx + 1                 ## 'fn'
       ## `fn` is ALWAYS followed by its parameter list `(`. Unchecked, this second unconditional skip
@@ -3121,7 +3121,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## `total := loop { … break v … }` (and the labeled `total := @label(outer) loop { … }`). The body is
     ## a statement list; a `break <expr>` inside delivers the loop's value (lower marks the frame
     ## value-bearing). `while`/`for` are statement-only for a value (§7.2), so only `loop` is here.
-    if (kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label")) or tok_kw(pc, "loop") {
+    if (kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label")) or kw_at(pc.toks, pc.idx, pc.src, "loop") {
       if kind_at(pc.toks, pc.idx) == 33 {
         pc.idx = pc.idx + 2               ## '@' 'label'
         pc.idx = pc.idx + 1               ## '('
@@ -3144,7 +3144,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       return lexpr
     }
     ## `if <cmp> { <cmp> } else { <cmp> }` — keyword-identity branch (kinds: 12 `{`, 13 `}`)
-    if tok_kw(pc, "if") {
+    if kw_at(pc.toks, pc.idx, pc.src, "if") {
       pc.idx = pc.idx + 1                 ## 'if'
       cond := p_or(pc)
       ## The branch body MUST open with `{`. Unchecked, the skip below consumed whatever followed the
@@ -3158,7 +3158,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       }
       lbl_push_block()
       then := p_vbody(pc)
-      if not tok_kw(pc, "else") {
+      if not kw_at(pc.toks, pc.idx, pc.src, "else") {
         zel := reject_here(pc, "selfhost: an `if` that is a VALUE must have an `else`: without one the `if` gives no value when its condition is false (Control Flow §4)")
       }
       pc.idx = pc.idx + 1                 ## 'else'
@@ -3170,7 +3170,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## `parse: unexpected token `else` (expected a name)`. The STATEMENT spelling already chains
       ## this way (`p_stmt` recurses on `else if`); this is the value dual, so an `if … else if …
       ## else …` chain now parses on both paths.
-      if tok_kw(pc, "if") {
+      if kw_at(pc.toks, pc.idx, pc.src, "if") {
         eif := p_factor(pc)
         return p_value_if(pc, cond, then, vbody_of(pc, eif), lbl_pop_block())
       }
@@ -3182,7 +3182,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     }
     ## `match <cmp> { <int|_> => <cmp> ; … }` — arms in an arena-linked list (38 `=>`,
     ## 30 `;`, `_` wildcard ident). The form the self-host lexer's own dispatch uses.
-    if tok_kw(pc, "match") {
+    if kw_at(pc.toks, pc.idx, pc.src, "match") {
       pc.idx = pc.idx + 1                 ## 'match'
       scrut := p_or(pc)
       ## The arm list MUST open with `{`. Unchecked this skipped ONE token and started reading arms
@@ -3326,7 +3326,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## of the place expression; skip it so the inner is the bare `Var`/`Index` place (else it
       ## parses as `MutType(place)` and `emit_addr_of` — which matches a `Var`/`Index` — falls to
       ## the placeholder `0`, silently dropping the address).
-      if tok_kw(pc, "mut") { pc.idx = pc.idx + 1 }
+      if kw_at(pc.toks, pc.idx, pc.src, "mut") { pc.idx = pc.idx + 1 }
       inner := p_or(pc)
       pc.idx = pc.idx + 1                 ## ')'
       if str_eq(str_at(pc.src + head.start, head.len), "ptr") {
@@ -4481,7 +4481,7 @@ p_bor := fn(in out pc : PC) -> ptr(mut Expr) {
 ## string-literal pass) would then emit `operand`'s literals TWICE, producing duplicate `.Lstr`
 ## labels (the assembler rejects a redefined symbol).
 p_cmp := fn(in out pc : PC) -> ptr(mut Expr) {
-    if tok_kw(pc, "not") {
+    if kw_at(pc.toks, pc.idx, pc.src, "not") {
       pc.idx = pc.idx + 1
       operand := p_cmp(pc)
       dummy := newnode(pc.arena, Expr.Num(0, 0, 0))
@@ -4516,10 +4516,10 @@ p_cmp := fn(in out pc : PC) -> ptr(mut Expr) {
 
 ## and := cmp { 'and' cmp }  — boolean conjunction, BELOW comparison (looser than `<`/`==`),
 ## tighter than `or`. `and`/`or`/`not` are keywords (the lexer tags them kind 2, resolved by
-## lexeme via `tok_kw`). The node is `Bin(40, l, r)` (op byte 40 = `and`); lower short-circuits.
+## lexeme via `kw_at`). The node is `Bin(40, l, r)` (op byte 40 = `and`); lower short-circuits.
 p_and := fn(in out pc : PC) -> ptr(mut Expr) {
     mut lhs := p_cmp(pc)
-    while tok_kw(pc, "and") {
+    while kw_at(pc.toks, pc.idx, pc.src, "and") {
       pc.idx = pc.idx + 1
       rhs := p_cmp(pc)
       lhs = newnode(pc.arena, Expr.Bin(40, lhs, rhs))
@@ -4534,7 +4534,7 @@ p_and := fn(in out pc : PC) -> ptr(mut Expr) {
 ## return) parses through `p_or`, so a boolean expression is accepted wherever a value is.
 p_or := fn(in out pc : PC) -> ptr(mut Expr) {
     mut lhs := p_and(pc)
-    while tok_kw(pc, "or") {
+    while kw_at(pc.toks, pc.idx, pc.src, "or") {
       pc.idx = pc.idx + 1
       rhs := p_and(pc)
       lhs = newnode(pc.arena, Expr.Bin(41, lhs, rhs))
@@ -5123,7 +5123,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     pc.idx = pc.idx + 1                 ## '('
     arena_e := p_or(pc)
     pc.idx = pc.idx + 1                 ## ')'
-    if tok_kw(pc, "mut") { pc.idx = pc.idx + 1 }
+    if kw_at(pc.toks, pc.idx, pc.src, "mut") { pc.idx = pc.idx + 1 }
     zua := reject_lone_underscore(pc, pc.idx)
     nm := cur(pc)
     pc.idx = pc.idx + 1                 ## binding name
@@ -5158,7 +5158,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## body with `verify.checked` FALSE. Only the BLOCK form (a `{` follows `unchecked`) is a statement;
   ## the EXPRESSION form `unchecked <expr>` in value position stays in `p_factor` (unchanged), so `src/`
   ## — which uses only `unchecked { <expr> }` in value positions — is byte-identical (fixpoint-neutral).
-  if tok_kw(pc, "unchecked") and kind_at(pc.toks, pc.idx + 1) == 12 {
+  if kw_at(pc.toks, pc.idx, pc.src, "unchecked") and kind_at(pc.toks, pc.idx + 1) == 12 {
     pc.idx = pc.idx + 1                 ## 'unchecked'
     pc.idx = pc.idx + 1                 ## '{'
     ubody := p_stmts(pc)
@@ -5168,7 +5168,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## `alloc::with(A) { <stmts> }` — the AMBIENT-ALLOCATOR scope (MEM-5 / Grammar §130 alloc-with-region).
   ## `A` becomes the ambient allocator for the body; a call in the body omitting an allocator param gets
   ## it injected (Functions §5.5). `src/` uses explicit allocator args → dormant for the self-host build.
-  if kind_at(pc.toks, pc.idx) == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and kind_at(pc.toks, pc.idx + 1) == 7 and kind_at(pc.toks, pc.idx + 2) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and kind_at(pc.toks, pc.idx + 3) == 10 {
+  if kind_at(pc.toks, pc.idx) == 1 and kind_at(pc.toks, pc.idx + 1) == 7 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and kind_at(pc.toks, pc.idx + 2) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and kind_at(pc.toks, pc.idx + 3) == 10 {
     pc.idx = pc.idx + 4                 ## 'alloc' '::' 'with' '('
     aexpr := p_or(pc)
     pc.idx = pc.idx + 1                 ## ')'
@@ -5181,27 +5181,27 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## slot regardless (mutability is the front end's concern, not lowering's), so the `mut`
   ## marker is skipped here and the rest parses as an ordinary binding.
   mut had_mut := false
-  if tok_kw(pc, "mut") { pc.idx = pc.idx + 1; had_mut = true }
+  if kw_at(pc.toks, pc.idx, pc.src, "mut") { pc.idx = pc.idx + 1; had_mut = true }
   ## `comptime <block>` — a compile-time statement (`comptime for`/`comptime match` over
   ## `typeinfo(T)`). The lean lower does not emit comptime code; consume and return a dummy
   ## no-op (ExprStmt 0). Scan past the keyword to the first `{`, then balance braces.
-  if tok_kw(pc, "comptime") {
+  if kw_at(pc.toks, pc.idx, pc.src, "comptime") {
     pc.idx = pc.idx + 1   ## 'comptime'
     if had_mut { reject_at(pc, "selfhost: `comptime mut` is invalid — a comptime binding is immutable (Comptime §2.2)", cur(pc).start) }
-    if tok_kw(pc, "mut") { reject_at(pc, "selfhost: `comptime mut` is invalid — a comptime binding is immutable (Comptime §2.2)", cur(pc).start) }
+    if kw_at(pc.toks, pc.idx, pc.src, "mut") { reject_at(pc, "selfhost: `comptime mut` is invalid — a comptime binding is immutable (Comptime §2.2)", cur(pc).start) }
     ## `comptime if <cond> { then } [else { else }]` — parse into a `CompIf` AST node so the lower
     ## can EVALUATE the condition and emit the taken branch (arch/verify predicates). The condition
     ## is a full expression (`p_or` — handles `target.arch == Arch.x86_64` and a parenthesized
     ## `(match typeinfo(T) { … })`); the branches are statement lists (a nested `comptime if`/`for`
     ## inside recurses through `p_stmts`). `comptime for`/`comptime match` fall through to the skip.
-    if tok_kw(pc, "if") {
+    if kw_at(pc.toks, pc.idx, pc.src, "if") {
       pc.idx = pc.idx + 1                 ## 'if'
       ccond := p_or(pc)
       pc.idx = pc.idx + 1                 ## '{'
       cthen := p_stmts(pc)
       pc.idx = pc.idx + 1                 ## '}'
       mut celse : Option(ptr(mut Stmt)) = Option.None
-      if tok_kw(pc, "else") {
+      if kw_at(pc.toks, pc.idx, pc.src, "else") {
         pc.idx = pc.idx + 1               ## 'else'
         pc.idx = pc.idx + 1               ## '{'
         celse = p_stmts(pc)
@@ -5214,7 +5214,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## (`comptime for i in lo .. hi`, the array-length case) has a `..` before the body `{` — detected
     ## by lookahead — and falls through to the no-op skip (deferred). `is_variants` from the iter's
     ## trailing `.fields`/`.variants`.
-    if tok_kw(pc, "for") {
+    if kw_at(pc.toks, pc.idx, pc.src, "for") {
       mut la := pc.idx
       mut lpd := 0
       mut isrange := false
@@ -5278,7 +5278,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## `comptime match typeinfo(T) { Struct(_) => {…} … _ => {…} }` — a COMPTIME kind-dispatch parsed
     ## into `CompMatch`; the lower evaluates T's kind + emits the matching arm. Each arm is
     ## `<Kind|_> [(_)] => { stmts }` (the payload wildcard is ignored — the arm branches on the KIND).
-    if tok_kw(pc, "match") {
+    if kw_at(pc.toks, pc.idx, pc.src, "match") {
       pc.idx = pc.idx + 1                 ## 'match'
       cmscrut := p_or(pc)                 ## typeinfo(T)
       pc.idx = pc.idx + 1                 ## '{'
@@ -5374,7 +5374,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## `comptime if <cond> { then } else { else }` — consume any `else` chain too (a comptime-`if`
     ## nests `else { comptime if … }` for the type-dispatch cascade in `base/derive`). WITHOUT this
     ## the `else` block was left dangling after the then-block → the `else` token parse-errored.
-    while tok_kw(pc, "else") {
+    while kw_at(pc.toks, pc.idx, pc.src, "else") {
       pc.idx = pc.idx + 1   ## 'else'
       ## skip to the else-block's `{` at paren depth 0 (an `else comptime if (match …) { … }` puts
       ## the condition's own braces inside parens, like the head-`if`), then balance-consume it.
@@ -5422,7 +5422,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## cleanup / jump into stale labels). A defer that follows an early-exit-capable statement in the same
   ## block is rejected in `emit_stmts` (the ordering guard). `src/`+`lib/` carry NO `defer`, so no marker
   ## is ever produced and the defer paths (here and in the lower) are never taken compiling the tree.
-  if tok_kw(pc, "defer") {
+  if kw_at(pc.toks, pc.idx, pc.src, "defer") {
     if P_DEFER_BLK_NEST != 0 { panic("selfhost: defer — a `defer` lexically inside a `defer { }` action is ill-formed (a cleanup cannot register a cleanup)") }
     pc.idx = pc.idx + 1                 ## 'defer'
     if kind_at(pc.toks, pc.idx) == 12 {
@@ -5475,7 +5475,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     P_PEND_S = lnm.start
     P_PEND_L = lnm.len
   }
-  if tok_kw(pc, "while") {
+  if kw_at(pc.toks, pc.idx, pc.src, "while") {
     loop_label_s := P_PEND_S
     loop_label_l := P_PEND_L
     pc.idx = pc.idx + 1
@@ -5491,7 +5491,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   }
   ## `loop { <stmts> }` — an infinite loop (exited only by `break`). The body is a statement
   ## list; lower emits a back-edge with no guard.
-  if tok_kw(pc, "loop") {
+  if kw_at(pc.toks, pc.idx, pc.src, "loop") {
     loop_label_s := P_PEND_S
     loop_label_l := P_PEND_L
     pc.idx = pc.idx + 1                 ## 'loop'
@@ -5509,7 +5509,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## disambiguation: an identifier right after `break` that RESOLVES to an in-scope structured label is
   ## the target; otherwise it (and the rest) is the value expression. Depth 0 + no value = the classic
   ## bare `break` (byte-identical lowering).
-  if tok_kw(pc, "break") {
+  if kw_at(pc.toks, pc.idx, pc.src, "break") {
     bpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'break'
     ## Grammar §2.6: a `break` that ends its line is complete, and the next line is another statement.
@@ -5540,7 +5540,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   }
   ## `continue [name]` — skip to the next iteration of the target loop (§7.1). `continue name` targets a
   ## labeled LOOP; a bare `continue` targets the nearest loop (depth 0). Carries no value (§7.2).
-  if tok_kw(pc, "continue") {
+  if kw_at(pc.toks, pc.idx, pc.src, "continue") {
     cpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'continue'
     if tok_line_fresh(pc, pc.idx) {
@@ -5560,7 +5560,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     return cstmt
   }
   ## `return <cmp>` — an early return statement.
-  if tok_kw(pc, "return") {
+  if kw_at(pc.toks, pc.idx, pc.src, "return") {
     return_at := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'return'
     ## A BARE `return` (no value) — `if cond { return }` in a unit fn — is followed directly by
@@ -5590,19 +5590,19 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## `if <cmp> { <stmts> } [ else { <stmts> } ]` — a statement-position if. The branch
   ## bodies are STATEMENT LISTS (parsed with `p_stmts`), not single expressions. An `else`
   ## is optional (else_head = 0 when absent).
-  if tok_kw(pc, "if") {
+  if kw_at(pc.toks, pc.idx, pc.src, "if") {
     pc.idx = pc.idx + 1                 ## 'if'
     cond := p_or(pc)
     pc.idx = pc.idx + 1                 ## '{'
     then_head := p_stmts(pc)
     pc.idx = pc.idx + 1                 ## '}'
     mut else_head : Option(ptr(mut Stmt)) = Option.None
-    if tok_kw(pc, "else") {
+    if kw_at(pc.toks, pc.idx, pc.src, "else") {
       pc.idx = pc.idx + 1               ## 'else'
       ## `else if …` — the else branch is a single nested `if` STATEMENT (parsed recursively),
       ## so an arbitrary `if … else if … else …` chain works without a brace per level. The
       ## else-list is then a one-element list (the nested if's `next` is 0); lower walks it.
-      if tok_kw(pc, "if") {
+      if kw_at(pc.toks, pc.idx, pc.src, "if") {
         else_head = Option.Some(p_stmt(pc))
       } else {
         pc.idx = pc.idx + 1             ## '{'
@@ -5616,7 +5616,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## a STATEMENT LIST (in braces), parsed with `p_stmts`. The pattern parsing (int literal /
   ## wildcard `_` / enum variant `V(x, …)`) mirrors the expression match in `p_factor`; the arm
   ## carries its body statement-list head in `body_stmts` (with a dummy `body` expr).
-  if tok_kw(pc, "match") {
+  if kw_at(pc.toks, pc.idx, pc.src, "match") {
     pc.idx = pc.idx + 1                 ## 'match'
     scrut := p_or(pc)
     pc.idx = pc.idx + 1                 ## '{'
@@ -5731,9 +5731,9 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
     return snode(pc.arena, Stmt.Match(scrut, armh, Option.None))
   }
   ## `for <i> in <lo> .. <hi> { <stmts> }` — a counted for loop. `for`/`in` are keywords
-  ## (kind 2, `tok_kw`); `..` is the range token (kind 31). The bounds are full expressions
+  ## (kind 2, `kw_at`); `..` is the range token (kind 31). The bounds are full expressions
   ## (`p_or`); the body is a statement list. Desugared to a counted while by lower.
-  if tok_kw(pc, "for") {
+  if kw_at(pc.toks, pc.idx, pc.src, "for") {
     loop_label_s := P_PEND_S
     loop_label_l := P_PEND_L
     pc.idx = pc.idx + 1                 ## 'for'
@@ -6024,26 +6024,26 @@ stmt_starts := fn(pc : PC) -> bool {
   if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label") { return true }
   ## `unchecked { <stmts> }` — the statement verification-mode block (Grammar §130); the `{` distinguishes
   ## it from the expression form `unchecked <expr>` (a trailing value), which is not a statement start.
-  if tok_kw(pc, "unchecked") and kind_at(pc.toks, pc.idx + 1) == 12 { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "unchecked") and kind_at(pc.toks, pc.idx + 1) == 12 { return true }
   ## `alloc::with(A) { … }` — the ambient-allocator scope leads a statement (MEM-5).
-  if kind_at(pc.toks, pc.idx) == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and kind_at(pc.toks, pc.idx + 1) == 7 and kind_at(pc.toks, pc.idx + 2) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and kind_at(pc.toks, pc.idx + 3) == 10 { return true }
-  if tok_kw(pc, "while") { return true }
-  if tok_kw(pc, "for") { return true }
-  if tok_kw(pc, "loop") { return true }
-  if tok_kw(pc, "break") { return true }
-  if tok_kw(pc, "continue") { return true }
-  if tok_kw(pc, "return") { return true }
+  if kind_at(pc.toks, pc.idx) == 1 and kind_at(pc.toks, pc.idx + 1) == 7 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and kind_at(pc.toks, pc.idx + 2) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and kind_at(pc.toks, pc.idx + 3) == 10 { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "while") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "for") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "loop") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "break") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "continue") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "return") { return true }
   ## `defer <expr>` — a cleanup registration statement (Control Flow §9.3 / Memory §5.8).
-  if tok_kw(pc, "defer") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "defer") { return true }
   ## `mut name … = v` — a mutable binding statement (the marker leads).
-  if tok_kw(pc, "mut") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "mut") { return true }
   ## An `if`/`match` STARTS a statement only when its first brace body is a statement list
   ## (`block_is_stmt_form`); a tail `if a < b { b } else { a }` (body = a value expr) is NOT a
   ## statement — `parse_decl` parses it after the statement list as the trailing return expr.
-  if tok_kw(pc, "if") { return if_is_stmt_form(pc) }
-  if tok_kw(pc, "match") { return match_is_stmt_form(pc) }
+  if kw_at(pc.toks, pc.idx, pc.src, "if") { return if_is_stmt_form(pc) }
+  if kw_at(pc.toks, pc.idx, pc.src, "match") { return match_is_stmt_form(pc) }
   ## `comptime <block>` — a comptime statement (for/match over typeinfo); skip in stmt_starts.
-  if tok_kw(pc, "comptime") { return true }
+  if kw_at(pc.toks, pc.idx, pc.src, "comptime") { return true }
   ## `deref(p) = …` — a pointer-store statement (distinguished from a trailing `deref(p)`
   ## RETURN expression by the `=` after the closing `)`).
   if deref_assign_starts(pc) { return true }
@@ -6802,7 +6802,7 @@ p_stmts := fn(in out pc : PC) -> Option(ptr(mut Stmt)) {
 
 ## Parse one top-level binding into a `Decl`; fallible with `?`. A value binding is
 ## `name := <expr>`; a **function binding** `name := fn(p0 : T, p1 : T) -> R { <expr> }`
-## (0..2 typed params, expression body) is recognized when `fn` (keyword, `tok_kw`) follows
+## (0..2 typed params, expression body) is recognized when `fn` (keyword, `kw_at`) follows
 ## `:=`. The param type annotations and the result type are parsed but skipped (types are
 ## sema's job); the body is the canonical `p_cmp` expression.
 ## GENERIC-STRUCT decl tier: detect + consume a single type-parameter list `( T )` between a
@@ -6870,7 +6870,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
     ## A struct field may carry the front-end-only `mut` marker. The marker is intentionally not added
     ## to FieldDecl: the comptime descriptor lower recovers it from the field-name source span (the same
     ## source-scan discipline as local_is_mut), keeping the bootstrap AST layout stable.
-    if tok_kw(pc, "mut") { pc.idx = pc.idx + 1 }
+    if kw_at(pc.toks, pc.idx, pc.src, "mut") { pc.idx = pc.idx + 1 }
     zum := reject_lone_underscore(pc, pc.idx)
     mn := cur(pc); pc.idx = pc.idx + 1      ## member name
     mut marity := 0
@@ -7105,12 +7105,12 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   mut pfx_comptime := false
   mut want_pfx := true
   while want_pfx {
-    if tok_kw(pc, "pub") { pc.idx = pc.idx + 1 }
+    if kw_at(pc.toks, pc.idx, pc.src, "pub") { pc.idx = pc.idx + 1 }
     ## `mut NAME := <value>` — a MUTABLE module-level global (`@static` data). Consume the `mut`
     ## marker; the value decl parses as usual (kind 0) and the lower recovers the mutability by
     ## source scan (`local_is_mut`) to give it .data storage + label-addressed reads/writes.
-    else if tok_kw(pc, "mut") { pc.idx = pc.idx + 1; pfx_mut = true }
-    else if tok_kw(pc, "comptime") { pc.idx = pc.idx + 1; pfx_comptime = true }
+    else if kw_at(pc.toks, pc.idx, pc.src, "mut") { pc.idx = pc.idx + 1; pfx_mut = true }
+    else if kw_at(pc.toks, pc.idx, pc.src, "comptime") { pc.idx = pc.idx + 1; pfx_comptime = true }
     else if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 {
       pfxnm := str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len)
       if str_eq(pfxnm, "test") { want_pfx = false }
@@ -7193,7 +7193,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     else { want_pfx = false }
   }
   if pfx_mut and pfx_comptime { reject_at(pc, "selfhost: `comptime mut` is invalid — a comptime binding is immutable (Comptime §2.2)", cur(pc).start) }
-  if pfx_comptime and (tok_kw(pc, "if") or tok_kw(pc, "for") or tok_kw(pc, "match") or kind_at(pc.toks, pc.idx) == 12) {
+  if pfx_comptime and (kw_at(pc.toks, pc.idx, pc.src, "if") or kw_at(pc.toks, pc.idx, pc.src, "for") or kw_at(pc.toks, pc.idx, pc.src, "match") or kind_at(pc.toks, pc.idx) == 12) {
     reject_at(pc, "selfhost: standalone top-level `comptime if/for/match` is not a module item (Grammar §130)", cur(pc).start)
   }
   ## `@test("desc") fn() { … }` (TOOL-5) — a TEST function (kind 5). Anonymous: recorded as a
@@ -7217,7 +7217,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       }
       if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }   ## ')'
     }
-    if tok_kw(pc, "fn") { pc.idx = pc.idx + 1 }       ## 'fn'
+    if kw_at(pc.toks, pc.idx, pc.src, "fn") { pc.idx = pc.idx + 1 }       ## 'fn'
     if kind_at(pc.toks, pc.idx) == 10 { pc.idx = pc.idx + 1 }     ## '('
     if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }     ## ')' — a test takes no parameters
     ## Capture the `-> R` return type HEAD (like the normal fn path): the lower needs it to know
@@ -7326,7 +7326,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## inferred-binding paths parse — `p_or` stops at the `when` keyword (never an operand). Dormant for
     ## the self-host build (`src/`+`lib/` carry no `when` on a typed binding) → fixpoint-neutral.
     mut awhen := unchecked bitcast(ptr(Expr), 0)
-    if tok_kw(pc, "when") {
+    if kw_at(pc.toks, pc.idx, pc.src, "when") {
       pc.idx = pc.idx + 1                       ## 'when'
       awhen = p_or(pc)
     }
@@ -7473,7 +7473,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     mut rph := newnode(pc.arena, Expr.Num(0, 0, 0))
     if kind_at(pc.toks, pc.idx) == 10 {
       pc.idx = pc.idx + 1
-      if tok_kw(pc, "fn") {
+      if kw_at(pc.toks, pc.idx, pc.src, "fn") {
         rph = p_or(pc)
         if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }
       } else {
@@ -7491,7 +7491,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## later slice, but a parenthesized multi-token type such as `ptr(mut T)` is retained as one complete
     ## type span so the brand conversion and contract call see the actual pointer type rather than only
     ## the `ptr` head.
-    if tok_kw(pc, "struct") or tok_kw(pc, "enum") or tok_kw(pc, "union") {
+    if kw_at(pc.toks, pc.idx, pc.src, "struct") or kw_at(pc.toks, pc.idx, pc.src, "enum") or kw_at(pc.toks, pc.idx, pc.src, "union") {
       panic("selfhost: an inline aggregate in `@require(pred) T` is not yet supported — name the aggregate type (Types §8.1)")
     }
     ut := cur(pc)                                          ## the underlying type head token `T`
@@ -7577,7 +7577,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## byte-identical for the self-host build (the selector is always `syscall` → the TOOL-1 fixpoint holds).
     if str_eq(str_at(pc.src + seltok.start, seltok.len), "syscall") { is_syscall = true }
   }
-  if tok_kw(pc, "fn") {
+  if kw_at(pc.toks, pc.idx, pc.src, "fn") {
     pc.idx = pc.idx + 1                       ## 'fn'
     ## `fn` is ALWAYS followed by its parameter list `(` (Grammar: `fn-type ::= "fn" "(" …`). This
     ## second skip used to be unconditional, so a file truncated at `f := fn` stepped over the EOF
@@ -7613,8 +7613,8 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## (Param `pmode` 2); for an aggregate it is redundant (already by-ref) and `pmode` 2 is
       ## ignored by bind_param's type branches. `in`/`out` are CONTEXTUAL keywords (see below).
       mut p_out := false
-      while (tok_kw(pc, "in") or tok_kw(pc, "out")) and kind_at(pc.toks, pc.idx + 1) != 8 {
-        if tok_kw(pc, "out") { p_out = true }
+      while (kw_at(pc.toks, pc.idx, pc.src, "in") or kw_at(pc.toks, pc.idx, pc.src, "out")) and kind_at(pc.toks, pc.idx + 1) != 8 {
+        if kw_at(pc.toks, pc.idx, pc.src, "out") { p_out = true }
         pc.idx = pc.idx + 1
       }
       ## A COMPTIME VALUE parameter `comptime N : u64` (Comptime §10 `comptime-param`) — the
@@ -7623,7 +7623,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## declared value type, `u64`), exactly like a `: type` parameter does; the type-function
       ## desugar marks the decl generic either way. `src/` declares no comptime param → dormant
       ## for the self-host build (fixpoint-neutral).
-      if tok_kw(pc, "comptime") { saw_ct = true; pc.idx = pc.idx + 1 }
+      if kw_at(pc.toks, pc.idx, pc.src, "comptime") { saw_ct = true; pc.idx = pc.idx + 1 }
       zmp := reject_mut_param(pc)
       zun := reject_lone_underscore(pc, pc.idx)
       pn := cur(pc); pc.idx = pc.idx + 1      ## param name
@@ -7735,7 +7735,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
           ## arena-AST shape). The common pointee is a bare type name (`Expr`); a nested
           ## `ptr(...)`/`G(...)` pointee just records its head token, unused by the match path.
           mut ppi := pc.idx
-          if tok_kw(pc, "mut") { ppi = pc.idx + 1 }
+          if kw_at(pc.toks, pc.idx, pc.src, "mut") { ppi = pc.idx + 1 }
           ppt := tok_at(pc, ppi)
           pps = ppt.start; ppl = ppt.len
           ## a QUALIFIED pointee `mod::Type` (e.g. `ptr(mut rt::Arena)`) — keep the TAIL type name
@@ -7946,13 +7946,13 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## `@owning` effector, then parse the struct/enum members; the closing `}` is the fn body's.
     if str_eq(str_at(pc.src + rt.start, rt.len), "type") {
       pc.idx = pc.idx + 1                     ## '{' (fn body)
-      if tok_kw(pc, "return") { pc.idx = pc.idx + 1 }  ## skip an optional `return` (`{ return struct … }`)
+      if kw_at(pc.toks, pc.idx, pc.src, "return") { pc.idx = pc.idx + 1 }  ## skip an optional `return` (`{ return struct … }`)
       mut tf_packed := false
       if kind_at(pc.toks, pc.idx) == 33 {                 ## skip '@owning'/'@packed' ('@' + ident)
         if str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "packed") { tf_packed = true }
         pc.idx = pc.idx + 2
       }
-      tk : u8 = if tok_kw(pc, "struct") { 2 } else { 3 }
+      tk : u8 = if kw_at(pc.toks, pc.idx, pc.src, "struct") { 2 } else { 3 }
       pc.idx = pc.idx + 1                     ## 'struct' / 'enum'
       tfh := parse_struct_members(pc, tf_packed)         ## '{ member, … }' (the type body)
       pc.idx = pc.idx + 1                     ## '}' (fn body close)
@@ -7977,14 +7977,14 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## itself was never declared. Measured on the pre-fix compiler: `check` returned 0 and the build
     ## failed only in `ld` with `undefined reference to <mod>__main`. With the stop in place the scan
     ## halts at the next declaration and the `{` guard below rejects, located.
-    while kind_at(pc.toks, pc.idx) != 12 and kind_at(pc.toks, pc.idx) != 0 and kind_at(pc.toks, pc.idx) != 5 and not tok_kw(pc, "when") { pc.idx = pc.idx + 1 }
+    while kind_at(pc.toks, pc.idx) != 12 and kind_at(pc.toks, pc.idx) != 0 and kind_at(pc.toks, pc.idx) != 5 and not kw_at(pc.toks, pc.idx, pc.src, "when") { pc.idx = pc.idx + 1 }
     ## optional `when <comptime-predicate>` DECLARATION-GUARD (Comptime §7.1/§9; CT-5) — sits between the
     ## fn signature and the body `{` (`fn(…) -> R when target.arch == Arch.x86_64 { … }`). Parse the
     ## predicate expression into `when_e`; `lower::emit_program` folds a CLOSED (target-gating) predicate
     ## and neuters the whole decl to an inert no-op when it folds FALSE (Comptime §9 two-phase). `when` is
     ## a reserved word (a lexer keyword), never used as an identifier in `src/`+`lib/`, so this path is
     ## dormant for the self-host build (the TOOL-1 fixpoint holds).
-    if tok_kw(pc, "when") {
+    if kw_at(pc.toks, pc.idx, pc.src, "when") {
       pc.idx = pc.idx + 1                     ## 'when'
       when_e = p_or(pc)
     }
@@ -8064,9 +8064,9 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## exactly the `is_packed`/`@repr` discipline — no new AST node/kind/flag, so an enum stays byte-identical
   ## (the union branch is dormant for the self-host build → the TOOL-1 fixpoint holds). `src/`+`lib/` declare
   ## no `union`, so admitting the keyword here is fixpoint-neutral.
-  if tok_kw(pc, "struct") or tok_kw(pc, "enum") or tok_kw(pc, "union") {
-    k : u8 = if tok_kw(pc, "struct") { 2 } else { 3 }   ## enum AND union → kind 3 (variant-shaped)
-    is_union := tok_kw(pc, "union")
+  if kw_at(pc.toks, pc.idx, pc.src, "struct") or kw_at(pc.toks, pc.idx, pc.src, "enum") or kw_at(pc.toks, pc.idx, pc.src, "union") {
+    k : u8 = if kw_at(pc.toks, pc.idx, pc.src, "struct") { 2 } else { 3 }   ## enum AND union → kind 3 (variant-shaped)
+    is_union := kw_at(pc.toks, pc.idx, pc.src, "union")
     pc.idx = pc.idx + 1                       ## 'struct' / 'enum' / 'union'
     ## The body MUST open with `{` (kind 12). A PARAMETERIZED spelling `Name := struct(T : type) { … }`
     ## is not Alatyr — the generic forms are `Name(T) := struct { … }` and the type-function
@@ -8104,7 +8104,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## a field/member — `when` is a reserved lexer keyword). Same clause the fn / binding paths parse.
     ## Dormant for the self-host build (`src/`+`lib/` carry no `when` on a type decl) → fixpoint-neutral.
     mut swhen := unchecked bitcast(ptr(Expr), 0)
-    if tok_kw(pc, "when") {
+    if kw_at(pc.toks, pc.idx, pc.src, "when") {
       pc.idx = pc.idx + 1                       ## 'when'
       swhen = p_or(pc)
     }
@@ -8195,7 +8195,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## Arch.x86_64`. `p_or` stops at the `when` keyword (never an operand); parse the predicate into
   ## `vwhen`. Dormant for the self-host build (`src/`+`lib/` carry no `when`) → fixpoint-neutral.
   mut vwhen := unchecked bitcast(ptr(Expr), 0)
-  if tok_kw(pc, "when") {
+  if kw_at(pc.toks, pc.idx, pc.src, "when") {
     pc.idx = pc.idx + 1                       ## 'when'
     vwhen = p_or(pc)
   }
