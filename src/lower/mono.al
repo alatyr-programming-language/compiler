@@ -621,12 +621,14 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         }
         ## A call in a comptime loop's body, or on the payload of a comptime variant arm, whose type
         ## argument is not known here records nothing: the instance would be tagged with a value's name.
-        ## Nor does any call whose type argument has no text at all (`eq(o.i, o.i)`, `eq(mk(), mk())`): the
-        ## emitter names the instance after the type it reads there, so an instance without a type is one
-        ## nothing calls, and its body cannot be emitted.
+        ## Nor does any call that omits its type argument and gives none to read (`eq(o.i, o.i)`): the emitter
+        ## names the instance after the type it reads there, so an instance without a type is one nothing
+        ## calls. A WRITTEN argument without a text (`k(((u64, u64), u64))`) is recorded: that instance is
+        ## where the refusal is given.
         inferred := gdc.arity != 0 and nargs + ntpc == gdc.arity
         unknown := ta.n == 0 or (inferred and ntpc == 1 and not it_known)
-        if ta.n != 0 and not (unknown and (COLLECT_LOOPS or tmpl_payload_name(src, ta.s, ta.n))) { add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n) }
+        dead := inferred and ta.n == 0
+        if not dead and not (unknown and (COLLECT_LOOPS or tmpl_payload_name(src, ta.s, ta.n))) { add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n) }
       }
       mut g : Option(ptr(mut Arg)) = args_head
       loop {
