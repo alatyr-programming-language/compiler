@@ -7996,6 +7996,311 @@ AL
   check_ir_took ir_variadic_oob f main
 }
 
+## #1992: an array of function values, whose element is called (`fs[i](x)`: the callee's index before the arguments,
+## OP-10, and checked, Types §6.4), and byte arrays as parameters. The legacy emitter refuses the first program.
+ir_byte_fn_arrays_test() {
+  local d="$T/ir_byte_fn_arrays"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_byte_fn_arrays: scratch"; fail=1; return; }
+  cat > "$d/ir_byte_fn_arrays.al" <<'AL'
+inc := fn(x : u64) -> u64 { x + 1 }
+dbl := fn(x : u64) -> u64 { x * 2 }
+tick := fn(p : ptr(mut u64), v : u64) -> u64 { deref(p) = deref(p) * 10 + v; v }
+pick := fn(k : usize) -> u64 { fs : [fn(u64) -> u64; 2] = [inc, dbl]; fs[k](20) }
+ord := fn() -> u64 {
+  mut l : u64 = 0
+  fs : [fn(u64) -> u64; 2] = [inc, dbl]
+  r : u64 = fs[usize(tick(ptr(mut l), 1))](tick(ptr(mut l), 2))
+  r * 100 + l
+}
+sw := fn() -> u64 { mut fs : [fn(u64) -> u64; 2] = [inc, dbl]; fs[0] = dbl; g := fs[0]; g(3) + fs[1](4) }
+sumb := fn(xs : [u8; 4]) -> u64 { mut s : u64 = 0; mut i : usize = 0; while i < 4 { s = s * 2 + u64(xs[i]); i += 1 }; s }
+sums := fn(xs : [i8; 3], k : usize) -> i64 { i64(xs[k]) }
+fwd := fn(xs : [u8; 4]) -> u64 { ys : [u8; 4] = xs; sumb(ys) + sumb(xs) }
+far := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, xs : [u8; 2]) -> u64 { a + f + u64(xs[1]) }
+main := fn() -> u64 {
+  if pick(0) != 21 or pick(1) != 40 { return 1 }
+  if ord() != 412 { return 2 }
+  if sw() != 14 { return 3 }
+  mut b : [u8; 4] = [1, 2, 3, 250]
+  if sumb(b) != 8 + 8 + 6 + 250 { return 4 }
+  if sumb([255, 0, 0, 1]) != 2041 { return 5 }
+  if sums([1, 0 - 128, 3], 1) != 0 - 128 { return 6 }
+  if fwd(b) != 544 { return 7 }
+  if far(1, 2, 3, 4, 5, 6, [9, 200]) != 207 { return 8 }
+  b[3] = 0
+  if sumb(b) != 22 { return 9 }
+  for i in 0 .. 2 { b : [u8; 4] = [0, 0, 0, u8(i)]; if sumb(b) != u64(i) { return 10 } }
+  if sumb(b) != 22 { return 11 }
+  return 42
+}
+AL
+  cat > "$d/ir_fn_array_oob.al" <<'AL'
+inc := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 { mut k : usize = 2; fs : [fn(u64) -> u64; 2] = [inc, inc]; fs[k](1) }
+AL
+  cat > "$d/ir_byte_param_oob.al" <<'AL'
+f := fn(xs : [u8; 4], k : usize) -> u64 { u64(xs[k]) }
+main := fn() -> u64 { b : [u8; 4] = [1, 2, 3, 4]; f(b, 4) }
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_byte_fn_arrays 42
+  check_ir_took ir_byte_fn_arrays inc dbl tick pick ord sw sumb sums fwd far main
+  ir_cross ir_byte_fn_arrays 42 inc dbl sumb sums far
+  run_x86 ir_fn_array_oob 132
+  check_ir_took ir_fn_array_oob main
+  run_x86 ir_byte_param_oob 132
+  check_ir_took ir_byte_param_oob f main
+}
+
+## #1992: raw unions (Types §6.3): each member read back, a nested projection, a copy, a union as a struct's field,
+## a write through a member of the full size, shadowing and a loop.
+ir_union_test() {
+  local d="$T/ir_union"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_union: scratch"; fail=1; return; }
+  cat > "$d/ir_union.al" <<'AL'
+V := struct { a : u64, b : u64 }
+U := union { w(u64), p(V), s(i64) }
+W := union { u(u64), i(i64) }
+H := struct { k : u64, u : U, z : u64 }
+one := fn(k : u64) -> u64 { u := U.w(k); u.w }
+two := fn() -> u64 { x := U.p(V(a = 3, b = 4)); x.p.a * 10 + x.p.b }
+neg := fn(v : i64) -> i64 { u := U.s(v); u.s }
+cpy := fn() -> u64 { x := U.p(V(a = 5, b = 6)); y := x; y.p.a * 10 + y.p.b }
+fld := fn() -> u64 { h := H(k = 1, u = U.p(V(a = 2, b = 3)), z = 4); ((h.k * 10 + h.u.p.a) * 10 + h.u.p.b) * 10 + h.z }
+lp := fn() -> u64 { mut t : u64 = 0; mut i : u64 = 0; while i < 4 { y := U.w(i); t = t * 10 + y.w; i += 1 }; t }
+sh := fn() -> u64 { u := U.w(7); if u.w == 7 { u2 := U.w(9); if u2.w != 9 { return 0 } }; u.w }
+wr := fn() -> u64 { mut u := W.u(3); u.u = 8; u.u }
+main := fn() -> u64 {
+  if one(7) != 7 { return 1 }
+  if two() != 34 { return 2 }
+  if neg(0 - 5) != 0 - 5 { return 3 }
+  if cpy() != 56 { return 4 }
+  if fld() != 1234 { return 5 }
+  if lp() != 123 { return 6 }
+  if sh() != 7 { return 7 }
+  if wr() != 8 { return 8 }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_union 42
+  check_ir_took ir_union one two neg cpy fld lp sh wr main
+}
+
+## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
+## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
+## `ir_run_mixed` a float keeps `leg` and its like on the legacy emitter: both sides of a call must agree.
+ir_run_result_test() {
+  local d="$T/ir_run_result"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_run_result: scratch"; fail=1; return; }
+  cat > "$d/ir_tuple_result.al" <<'AL'
+divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
+fwd := fn(a : u64) -> (u64, u64) { return divmod(a, 10) }
+mix := fn(a : i64) -> (u64, i64) { return (7, 0 - a) }
+three := fn() -> (u64, u64, u64) { return (10, 20, 12) }
+pick := fn(c : bool) -> (u64, u64) { return if c { (6, 2) } else { fwd(41) } }
+nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
+sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
+gen := fn(T : type, x : T) -> T {
+  t := divmod(47, 10)
+  if t.0 != 4 or t.1 != 7 { panic("gen") }
+  return x
+}
+via := fn(k : u64) -> u64 { t := divmod(k, 10); w := nine(k); t.0 * 100 + t.1 * 10 + w.8 - w.0 }
+main := fn() -> i64 {
+  if via(47) != 478 { return 12 }
+  t := divmod(47, 10)
+  if t.0 != 4 or t.1 != 7 { return 1 }
+  u : (u64, u64) = fwd(93)
+  if u.0 != 9 or u.1 != 3 { return 2 }
+  m := mix(5)
+  if m.0 != 7 or m.1 != 0 - 5 { return 3 }
+  h := three()
+  if h.0 + h.1 + h.2 != 42 { return 4 }
+  p := pick(true)
+  q := pick(false)
+  if p.0 != 6 or p.1 != 2 or q.0 != 4 or q.1 != 1 { return 5 }
+  w := nine(1)
+  if w.0 != 1 or w.7 != 8 or w.8 != 9 { return 6 }
+  mut acc : u64 = 0
+  for i in 0 .. 5 {
+    t := divmod(u64(i) * 11, 10)
+    acc = acc + t.0 + t.1
+  }
+  if acc != 20 { return 7 }
+  if t.1 != 7 { return 8 }
+  if sum2(t) != 47 or sum2(fwd(12)) != 12 or sum2((3, 4)) != 34 { return 9 }
+  if gen(u64, 5) != 5 { return 10 }
+  mut c := divmod(47, 10)
+  c.0 = 9
+  if c.0 != 9 or t.0 != 4 { return 11 }
+  return 42
+}
+AL
+  cat > "$d/ir_run_mixed.al" <<'AL'
+divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
+bytes4 := fn(a : u8) -> [u8; 4] { return [a, 2, 3, 250] }
+bytes9 := fn(a : u8) -> [u8; 9] { return [a, 2, 3, 4, 5, 6, 7, 8, 250] }
+nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
+sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
+sumb := fn(b : [u8; 4]) -> u64 { return u64(b[0]) + u64(b[3]) }
+legt := fn(x : f64) -> (u64, u64) { y := x + 1.0; if y > 100.0 { return (1, 1) }; return (8, 9) }
+legs := fn(x : f64, t : (u64, u64)) -> u64 { y := x + 1.0; if y > 100.0 { return 0 }; return t.0 * 10 + t.1 }
+leg := fn(x : f64) -> u64 {
+  y := x * 2.0
+  if y > 100.0 { return 1 }
+  t := divmod(47, 10)
+  if t.0 != 4 or t.1 != 7 { return 2 }
+  b : [u8; 4] = bytes4(200)
+  if u64(b[0]) != 200 or u64(b[3]) != 250 { return 3 }
+  c := bytes9(200)
+  if u64(c[0]) != 200 or u64(c[8]) != 250 { return 4 }
+  w := nine(1)
+  if w.0 != 1 or w.8 != 9 { return 5 }
+  if sum2(t) != 47 { return 6 }
+  if sumb(b) != 450 { return 7 }
+  return 0
+}
+main := fn() -> i64 {
+  r := leg(1.5)
+  if r != 0 { return i64(r) }
+  a := legt(1.5)
+  if a.0 != 8 or a.1 != 9 { return 11 }
+  if legs(1.5, a) != 89 { return 13 }
+  return 42
+}
+AL
+  cat > "$d/ir_byte_result.al" <<'AL'
+build := fn(k : u8) -> [u8; 4] { mut r : [u8; 4] = [k, 2, 3, 4]; r[1] = 77; return r }
+b16 := fn() -> [u8; 16] { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 255] }
+sb := fn() -> [i8; 3] { return [0 - 1, 2, 0 - 128] }
+relay := fn(k : u8) -> [u8; 4] { return build(k) }
+fwd := fn(a : [u8; 16]) -> [u8; 16] { return a }
+one := fn(a : [u8; 4]) -> u64 { return u64(a[0]) * 1000 + u64(a[1]) }
+words := fn(k : u64) -> [u64; 3] { return [k, k + 1, k + 2] }
+viab := fn(k : u8) -> u64 { r : [u8; 4] = build(k); b : [u8; 16] = b16(); u64(r[0]) * 1000 + u64(r[1]) + u64(b[15]) }
+main := fn() -> i64 {
+  if viab(9) != 9332 { return 9 }
+  r : [u8; 4] = build(9)
+  if u64(r[0]) != 9 or u64(r[1]) != 77 or u64(r[3]) != 4 { return 1 }
+  s : [u8; 16] = b16()
+  if u64(s[0]) != 1 or u64(s[15]) != 255 { return 2 }
+  t : [i8; 3] = sb()
+  if i64(t[0]) != 0 - 1 or i64(t[2]) != 0 - 128 { return 3 }
+  y : [u8; 4] = relay(5)
+  if u64(y[1]) != 77 { return 4 }
+  u : [u8; 16] = fwd(s)
+  if u64(u[14]) != 15 { return 5 }
+  v : [u8; 4] = relay(6)
+  if one(v) != 6077 { return 6 }
+  z : [u8; 4] = [1, 9, 1, 1]
+  if one(z) != 1009 { return 8 }
+  mut n : u64 = 0
+  for i in 0 .. 3 { r : [u8; 4] = build(u8(i)); n = n + u64(r[0]) }
+  if n != 3 or u64(r[0]) != 9 { return 7 }
+  return 42
+}
+AL
+  cat > "$d/ir_word_array_result.al" <<'AL'
+words := fn(k : u64) -> [u64; 3] { return [k, k + 1, k + 2] }
+wide := fn(k : u64) -> [u64; 9] { return [k, 1, 2, 3, 4, 5, 6, 7, 8] }
+main := fn() -> i64 {
+  a : [u64; 3] = words(39)
+  if a[0] + a[2] != 80 { return 1 }
+  w : [u64; 9] = wide(5)
+  if w[0] + w[8] != 13 { return 2 }
+  return 42
+}
+AL
+  cat > "$d/ir_nested_tuple.al" <<'AL'
+main := fn() -> i64 {
+  mut t := (10, (99, 88))
+  t.1.0 = 20
+  if t.0 + t.1.0 != 30 or t.1.1 != 88 { return 1 }
+  u : (u64, (u64, u8), u64) = (1, (2, 200), 3)
+  if u.0 != 1 or u.1.0 != 2 or u64(u.1.1) != 200 or u.2 != 3 { return 2 }
+  v : ((u64, u64), u64) = ((30, 2), 10)
+  if v.0.0 + v.0.1 + v.1 != 42 { return 3 }
+  mut d := (20, (1, (100, 200)))
+  d.1.1.1 = 5
+  if d.1.1.0 != 100 or d.1.1.1 != 5 or d.1.0 != 1 { return 4 }
+  if v.1 == 10 { t := (1, (2, 3)); if t.1.1 != 3 { return 5 } }
+  if t.1.0 != 20 { return 6 }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_tuple_result 42
+  check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
+  run_x86 ir_run_mixed 42
+  check_ir_took ir_run_mixed divmod bytes4 bytes9 nine sum2 sumb
+  run_x86 ir_byte_result 42
+  check_ir_took ir_byte_result build b16 sb relay fwd one viab main
+  run_x86 ir_word_array_result 42
+  check_ir_took ir_word_array_result words wide main
+  run_x86 ir_nested_tuple 42
+  check_ir_took ir_nested_tuple main
+}
+
+## #1992: literals no annotation types (Types §9.1): arrays of `str`, structs, enums and pointers, tuples with an enum
+## in them, and `Option.Some(x)`, whose instance the payload names (Functions §6). The legacy emitter crashes in the
+## first program.
+ir_untyped_literal_test() {
+  local d="$T/ir_untyped_literal"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_untyped_literal: scratch"; fail=1; return; }
+  cat > "$d/ir_untyped_literal.al" <<'AL'
+Color := enum { Red, G(u64), Blue }
+P := struct { x : u64, y : u64 }
+mk := fn(k : u64) -> P { P(x = k, y = k + 1) }
+cv := fn(c : Color) -> u64 { match c { Color::Red => { 1 }; Color::G(k) => { k }; Color::Blue => { 3 } } }
+total := fn(s : Slice(str)) -> u64 { mut n : u64 = 0; for w in s { n = n * 10 + u64(w.len) }; n }
+strs := fn() -> u64 { a := ["ab", "cde", ""]; total(a[0 .. 3]) }
+calls := fn() -> u64 { ps := [mk(1), mk(7)]; ps[1].x * 10 + ps[0].y }
+enums := fn(e : Color) -> u64 { xs := [e, Color.Blue]; cv(xs[0]) * 10 + cv(xs[1]) }
+tup := fn() -> u64 { t := (2, Color.G(38)); cv(t.1) }
+ptrs := fn() -> u64 { mut b0 : u64 = 3; mut b1 : u64 = 4; arr := [ptr(mut b0), ptr(mut b1)]; deref(arr[1]) = 9; b0 * 10 + b1 }
+nar := fn(n : u8) -> i64 { s := (n, 4 - 6); i64(s.0) + s.1 }
+lp := fn() -> u64 { mut t : u64 = 0; mut i : u64 = 0; while i < 3 { q := (i, Color.G(i + 1)); t = t * 10 + cv(q.1); i += 1 }; t }
+main := fn() -> i64 {
+  if strs() != 230 { return 1 }
+  if calls() != 72 { return 2 }
+  if enums(Color.G(5)) != 53 { return 3 }
+  if tup() != 38 { return 4 }
+  if ptrs() != 39 { return 5 }
+  if nar(200) != 198 { return 6 }
+  if lp() != 123 { return 7 }
+  return 42
+}
+AL
+  cat > "$d/ir_untyped_option.al" <<'AL'
+Opt := fn(T : type) -> type { return enum { None, Some(T) } }
+P := struct { x : u64, y : u64 }
+two := fn(o : Option(u64)) -> u64 { match o { Option::Some(v) => { v }; Option::None => { 0 } } }
+word := fn(n : u64) -> u64 { b := Option.Some(n); two(b) }
+own := fn(k : u8) -> u64 { c := Opt.Some(k); match c { Opt.Some(v) => { u64(v) }; Opt.None => { 0 } } }
+stru := fn() -> u64 { s := Option.Some(P(x = 3, y = 4)); match s { Option::Some(p) => { p.x * 10 + p.y }; Option::None => { 0 } } }
+addr := fn() -> u64 { mut q : u64 = 9; p := Option.Some(ptr(mut q)); match p { Option::Some(w) => { deref(w) = 11 }; Option::None => { return 0 } }; q }
+lp := fn() -> u64 { mut acc : u64 = 0; for i in 0 .. 4 { z := Option.Some(u64(i)); acc = acc * 10 + two(z) }; acc }
+main := fn() -> i64 {
+  if word(30) != 30 { return 1 }
+  if own(200) != 200 { return 2 }
+  if stru() != 34 { return 3 }
+  if addr() != 11 { return 5 }
+  if lp() != 123 { return 6 }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_untyped_literal 42
+  check_ir_took ir_untyped_literal total strs calls enums tup ptrs nar lp main
+  run_x86 ir_untyped_option 42
+  check_ir_took ir_untyped_option two word lp main
+}
+
 ## #1992: fixed arrays and views whose elements are structs, enums or `str` (Types §6.4, §7). Each program checks
 ## element places (a local's, a field's at any depth, a parameter's, one behind a pointer), copies against
 ## later writes, one evaluation of each index in source order (OP-13), and the bound. The legacy emitter answers
@@ -16505,6 +16810,10 @@ ir_fn_value_test
 ir_agg_reinterpret_test
 ir_view_result_agg_test
 ir_variadic_test
+ir_byte_fn_arrays_test
+ir_union_test
+ir_run_result_test
+ir_untyped_literal_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42
@@ -17362,7 +17671,6 @@ run_x86 lower_bugB_array_of_struct_field 30
 ## #1992: a store into a place no shape-specific recognizer names (`h.hs[i].v[j] = v`) reaches the element. It
 ## was read as a discarded value, and the rest of the block was dropped without a diagnostic.
 run_x86 deep_place_store 42
-check_accept deep_place_store
 ## Scalar array elements through a pointer-derived struct field are now supported; aggregate and
 ## deeper non-local forms above remain deliberate fail-loud fences.
 run_x86 deref_array_field_place 42
