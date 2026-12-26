@@ -723,6 +723,21 @@ pub emit_standard_copy := fn(ts : usize, tl : usize, root : usize, sbo : i64, ds
   }
 }
 
+## The address of the struct VAR `v` into %rax: a module global with storage, an inline local, or the address
+## a by-reference slot holds. False, with nothing emitted, for any other value.
+emit_struct_var_addr := fn(v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> bool {
+  vn := var_name_span(v)
+  if var_agg_info(v, cx.slots, cx.src).ek == 2 {
+    ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+    emit_agg_base_addr(ent, sb)
+    return true
+  }
+  if not is_mut_struct_global_var(v, cx.decls, cx.src) { return false }
+  push_str(sb, "  leaq ")
+  emit_global_label(sb, cx.decls, cx.src, vn.s, vn.n)
+  push_str(sb, "(%rip), %rax\n")
+  true
+}
 pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   match deref(v) {
     Expr::StructLit(ss, sl, nf, fhead) => {
@@ -922,6 +937,11 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
                   push_str(sb, "(%rbp)\n")
                 }
               }
+            } else if wsz > 1 and is_mut_struct_global_var(ga.e, cx.decls, cx.src) {
+              ## #1992: a multi-word struct GLOBAL (`s = G`): its cells are the image the field takes. It has no
+              ## slot, so it walked past the `Var` copy above and one word of it was stored.
+              if not emit_struct_var_addr(ga.e, sb, cx) { panic("selfhost: a struct global used as a field value has no address here") }
+              emit_words_from_rax(sb, base - off, wsz)
             } else if is_enum_fld and wsz > 1 {
               ## ISSUE #958 — an ENUM field fed by any other enum value: another struct's enum field
               ## (`Q(c = q.c)`), an enum array element, a branch value. None is a `StructLit`, `EnumLit`,
@@ -1085,7 +1105,28 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
   bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bns, bnl)))
   ## #797 — the field's declared type, so a folded `Option(ptr(T))` field takes its one folded word.
   fdt := field_assign_dest_ty(bent, bns, bnl, fns, fnl, cx)
-  if bent.ek == 7 {
+  p7t := if bent.ek == 7 { field_type_span(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)) } else { CSpan(s = 0, n = 0) }
+  mut p7w : usize = 0
+  if p7t.n != 0 and struct_decl_of(cx.decls, cx.src, p7t.s, p7t.n) >= 0 { p7w = struct_words(cx.decls, cx.src, p7t.s, p7t.n, deref(cx.mar)) }
+  if p7w > 1 {
+    ## #1992: `p.s = v` for a struct field of several words: every word of a struct VAR, at the field's place.
+    ## The store below keeps one word.
+    p7p := lower_layout::field_byte_place(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+    if not p7p.addressable or not emit_struct_var_addr(fv, sb, cx) {
+      lower_show_src_line(cx.src, fns)
+      panic("selfhost: a multi-word struct field (the source line above) written through a pointer takes a struct variable here; bind the value to a local first")
+    }
+    push_str(sb, "  movq -")
+    push_int(sb, i64((bent.off + 1) * 8))
+    push_str(sb, "(%rbp), %rbx\n")
+    for k in 0..p7w {
+      push_str(sb, "  movq ")
+      push_int(sb, i64(k * 8))
+      push_str(sb, "(%rax), %rcx\n  movq %rcx, ")
+      push_int(sb, p7p.off + i64(k * 8))
+      push_str(sb, "(%rbx)\n")
+    }
+  } else if bent.ek == 7 {
     ## POINTER-TO-STRUCT base `p.field = v` (p : ptr(S), ek 7 — the slot HOLDS the pointer):
     ## lower the value (on the stack), load p's pointer value into %rax, then store at
     ## `-(field_index*8)(%rax)` — the store through the pointer, the dual of the ek-7 Field
@@ -1478,6 +1519,16 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     emit_deref_store(sb, deref_store_bytes(dptr, cx))
   }
 }
+## Pop a value into the `sz`-byte scalar at `-disp(%rbp)`: its own bytes, no neighbour's.
+emit_frame_sized_store := fn(in out sb : strbuf::StrBuf, sz : usize, disp : i64) {
+  push_str(sb, "  popq %rax\n")
+  if sz == 1 { push_str(sb, "  movb %al, -") }
+  else if sz == 2 { push_str(sb, "  movw %ax, -") }
+  else if sz == 4 { push_str(sb, "  movl %eax, -") }
+  else { push_str(sb, "  movq %rax, -") }
+  push_int(sb, disp)
+  push_str(sb, "(%rbp)\n")
+}
 ## The `Stmt::FieldPathAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). A nested
 ## `o.i.v = <expr>` store resolved through `field_slot`; the caller keeps `s = nx`.
 ## Touches no module global.
@@ -1501,16 +1552,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     if s3wpath.tl != 0 and (str_at((cx.src + s3wpath.ts), s3wpath.tl) == "str" or struct_decl_of(cx.decls, cx.src, s3wpath.ts, s3wpath.tl) >= 0 or enum_decl_of(cx.decls, cx.src, s3wpath.ts, s3wpath.tl) >= 0) { s3wagg = true }
     if s3wagg { panic("selfhost: a standard-layout nested aggregate field write needs its aggregate store consumer") }
     emit_store_value(v, pdt, sb, cx, a, nl)
-    push_str(sb, "  popq %rax")
-    push_str(sb, "\n")
-    s3wsz := scalar_byte_size(cx.src, s3wpath.ts, s3wpath.tl)
-    if s3wsz == 1 { push_str(sb, "  movb %al, -") }
-    else if s3wsz == 2 { push_str(sb, "  movw %ax, -") }
-    else if s3wsz == 4 { push_str(sb, "  movl %eax, -") }
-    else { push_str(sb, "  movq %rax, -") }
-    push_int(sb, i64((s3wpath.root + 1) * 8) - s3wpath.bo)
-    push_str(sb, "(%rbp)")
-    push_str(sb, "\n")
+    emit_frame_sized_store(sb, scalar_byte_size(cx.src, s3wpath.ts, s3wpath.tl), i64((s3wpath.root + 1) * 8) - s3wpath.bo)
     fpa_done = true
   }
   ## CLAYOUT S3(d) — the WRITE dual of the byte-tier array-element read: `xs[i].inner.b = v` (any
@@ -1560,8 +1602,9 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     wddif := resolve_deep_idx_field(fp.base, fp.fs, fp.fl, cx)
     if wddif.found {
       emit_store_value(v, pdt, sb, cx, a, nl)
-      emit_idx_field_addr(wddif.arr, wddif.idx, wddif.woff * 8, sb, cx, nl)
-      push_str(sb, "  popq %rbx\n  movq %rbx, (%rax)\n")
+      emit_idx_field_addr(wddif.arr, wddif.idx, wddif.bo, sb, cx, nl)
+      if wddif.byte { emit_packed_store_rax(sb, scalar_byte_size(cx.src, wddif.ts, wddif.tl), 0, false) }
+      else { push_str(sb, "  popq %rbx\n  movq %rbx, (%rax)\n") }
       fpa_done = true
     }
   }
@@ -1749,9 +1792,18 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
       emit_store_value(v, pdt, sb, cx, a, nl)                 ## value → stack
       push_str(sb, "  movq -")
       push_int(sb, i64((wnent.off + 1) * 8))
-      push_str(sb, "(%rbp), %rax\n  popq %rbx\n  movq %rbx, ")
-      push_int(sb, wnpf.woff * 8)
-      push_str(sb, "(%rax)\n")
+      push_str(sb, "(%rbp), %rax\n")
+      wsz := if wnpf.byte { scalar_byte_size(cx.src, wnpf.tys, wnpf.tyn) } else { usize(8) }
+      emit_packed_store_rax(sb, wsz, wnpf.bo, false)
+      fpa_done = true
+    }
+  }
+  ## #1992: a scalar of a byte-layout struct nested in a word-tier local, the write dual of the same read.
+  if fpa_done == false {
+    fbs := frame_byte_scalar(pl, cx)
+    if fbs.ok {
+      emit_store_value(v, pdt, sb, cx, a, nl)
+      emit_frame_sized_store(sb, scalar_byte_size(cx.src, fbs.ts, fbs.tl), fbs.disp)
       fpa_done = true
     }
   }

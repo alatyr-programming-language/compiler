@@ -9798,14 +9798,55 @@ field_slot := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> i6
       inner := field_slot(ib, ifs, ifl, cx)
       ibt := base_struct_span(ib, cx)
       ift := field_type_span(cx.decls, cx.src, ibt.s, ibt.n, ifs, ifl, deref(cx.mar))
-      fi := field_word_offset(cx.decls, cx.src, ift.s, ift.n, fs, fl, deref(cx.mar))
-      if inner < 0 or fi < 0 { -1 } else { inner - fi }
+      if inner < 0 { return -1 }
+      h := lower_layout::path_hop(cx.decls, cx.src, ift.s, ift.n, false, false, fs, fl, deref(cx.mar))
+      if not h.ok { return -1 }
+      ## A scalar at a byte offset is `frame_path`'s; anything else needs a word of its own.
+      if h.off % 8 != 0 {
+        lower_show_src_line(cx.src, fs)
+        panic("selfhost: this field of a nested byte-layout struct (the source line above) does not start on a word and has no whole-word place; bind the inner struct to a local first")
+      }
+      inner - h.off / 8
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { -1 }
   }
+}
+
+## #1992: the place `x.f1.f2…` in the frame of an INLINE struct local `x`, hop by hop in the form each struct is
+## written in (`lower_layout::path_hop`). The place starts at `-disp(%rbp)` and ascends; `byte` says it lies
+## in a byte-layout image, where a scalar has its own width; `ts`/`tl` is its type. `ok = false` for any other
+## root and for a `@packed` struct on the way.
+FramePath := struct { ok : bool, disp : i64, byte : bool, ts : usize, tl : usize }
+frame_path := fn(e : ptr(Expr), cx : ptr(LCtx)) -> FramePath {
+  none := FramePath(ok = false, disp = 0, byte = false, ts = 0, tl = 0)
+  match deref(e) {
+    Expr::Var(s, n) => {
+      ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, s, n)))
+      if not lower_ctx::streq(cx.src, ent.ns, ent.nl, s, n) or ent.ek != 2 or ent.is_ref or ent.snl == 0 { return none }
+      FramePath(ok = true, disp = i64((ent.off + 1) * 8), byte = false, ts = ent.sns, tl = ent.snl)
+    }
+    Expr::Field(base, fs, fl) => {
+      p := frame_path(base, cx)
+      if not p.ok or struct_decl_of(cx.decls, cx.src, p.ts, p.tl) < 0 or is_packed(cx.decls, cx.src, p.ts, p.tl) { return none }
+      ft := field_type_span(cx.decls, cx.src, p.ts, p.tl, fs, fl, deref(cx.mar))
+      h := lower_layout::path_hop(cx.decls, cx.src, p.ts, p.tl, p.byte, false, fs, fl, deref(cx.mar))
+      if ft.n == 0 or not h.ok { return none }
+      FramePath(ok = true, disp = p.disp - h.off, byte = h.byte, ts = ft.s, tl = ft.n)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { none }
+  }
+}
+## `frame_path` of `e` where it answers a SCALAR inside a byte-layout image; `ok = false` leaves the place to
+## the word resolvers.
+frame_byte_scalar := fn(e : ptr(Expr), cx : ptr(LCtx)) -> FramePath {
+  p := frame_path(e, cx)
+  FramePath(ok = p.ok and p.byte and not std_idx_leaf_is_agg(cx.decls, cx.src, p.ts, p.tl), disp = p.disp, byte = p.byte, ts = p.ts, tl = p.tl)
 }
 
 ## FN-10 — resolve `o.f(args)` (the parser desugars it to a UFCS `Call(f, [o, args…])`) to an INDIRECT
@@ -10466,7 +10507,9 @@ emit_idx_field_addr := fn(arr : ptr(Expr), idx : ptr(Expr), foff : i64, in out s
 ## PANICS (fail loud, NEVER a silent bad offset / silent init) when the shape MATCHES but is unsupported:
 ## a non-plain-struct intermediate field (str/enum/union/slice), a MULTI-WORD leaf (str/struct/enum), or an
 ## unresolvable field. The 4-word result mirrors `StrArrElem` (within the ≤3-register struct-return budget).
-DeepIdxField := struct { found : bool, arr : ptr(Expr), idx : ptr(Expr), woff : i64 }
+## #1992: `bo` is in bytes and `ts`/`tl` is the leaf's type; `byte` says the leaf lies in a byte-layout image
+## (`lower_layout::path_hop`), where it has its own width.
+DeepIdxField := struct { found : bool, arr : ptr(Expr), idx : ptr(Expr), bo : i64, byte : bool, ts : usize, tl : usize }
 
 ## The struct TYPE span of a place `e` rooted at an array-of-struct ELEMENT (`Index(arr, idx)` with a
 ## struct element `eek == 2`) followed by ZERO or more plain-struct field hops, plus the ASCENDING
@@ -10506,7 +10549,7 @@ deep_idx_arr := fn(e : ptr(Expr)) -> FBIx {
 resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> DeepIdxField {
   a := deref(cx.mar)
   z := unchecked bitcast(ptr(Expr), 0)
-  mut res := DeepIdxField(found = false, arr = z, idx = z, woff = 0)
+  mut res := DeepIdxField(found = false, arr = z, idx = z, bo = 0, byte = false, ts = 0, tl = 0)
   ## `base` must itself be a `Field` chain (the whole read/write is depth >= 2); a bare `Index` base
   ## (depth-1 `arr[i].f`) is handled by the `fbi.is_ix` arm, not here.
   ip := field_place_parts(base)                    ## base == Field(inner_base, agg) → (inner_base, "agg")
@@ -10518,11 +10561,15 @@ resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(
   if str_at((cx.src + lft.s), lft.n) == "str" or struct_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 or enum_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 {
     panic("selfhost: `arr[i].field…leaf` — a MULTI-WORD (str/struct/enum) leaf is not yet supported (bind the intermediate struct to a local, then read/write the leaf)")
   }
-  wleaf := field_word_offset(cx.decls, cx.src, pl.tys, pl.tyn, fs, fl, a)
-  if wleaf < 0 { panic("selfhost: `arr[i].field…leaf` — leaf field not resolvable in the innermost struct type") }
   di := deep_idx_arr(base)
   if di.is_ix == false { return res }
-  res = DeepIdxField(found = true, arr = di.arr, idx = di.idx, woff = pl.woff + i64(wleaf))
+  ## The elements of a module global keep its cells; a by-reference root may name one.
+  avn := var_name_span(di.arr)
+  mut via_ptr := deref(svec_at(SlotEntry, cx.slots, index_base_entry(di.arr, cx.slots, cx.src))).is_ref
+  if avn.n != 0 and unchecked bitcast(usize, global_arr_value(cx.slots, cx.decls, cx.src, avn.s, avn.n)) != 0 { via_ptr = true }
+  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, false, via_ptr, fs, fl, a)
+  if not h.ok { panic("selfhost: `arr[i].field…leaf` — leaf field not resolvable in the innermost struct type") }
+  res = DeepIdxField(found = true, arr = di.arr, idx = di.idx, bo = pl.woff * 8 + h.off, byte = h.byte, ts = lft.s, tl = lft.n)
   res
 }
 
@@ -10534,29 +10581,33 @@ resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(
 ## local → the direct-frame `field_slot` path stays authoritative → fixpoint-neutral). Fails LOUD on a
 ## non-plain-struct / @packed intermediate (never a silent bad offset). Fixes depth>=2 `deref(p).b.pb`
 ## and by-ref `a.b.pb`, whose depth-1 forms are handled by the `dsb` / `bref` arms respectively.
-PtrPlace := struct { found : bool, ent_idx : usize, tys : usize, tyn : usize, woff : i64 }
+## #1992: the offset `bo` is in bytes, each hop in the form its struct is written in
+## (`lower_layout::path_hop`); `byte` says the place lies in a byte-layout image, where a scalar has its own
+## width.
+PtrPlace := struct { found : bool, ent_idx : usize, tys : usize, tyn : usize, bo : i64, byte : bool }
 ptr_place_root := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
   match deref(e) {
     Expr::Var(s, n) => {
       ix := entry_of(cx.slots, cx.src, s, n)
       ent := deref(svec_at(SlotEntry, cx.slots, ix))
-      ## a BY-REF struct PARAM only (ek 2 + is_ref); an INLINE struct local (ek 2, not ref) is NOT a
+      ## a BY-REF struct PARAM (ek 2 + is_ref); an INLINE struct local (ek 2, not ref) is NOT a
       ## pointer — it uses the direct-frame `field_slot` path (so this stays fixpoint-neutral).
-      if ent.ek == 2 and ent.is_ref and ent.snl != 0 { return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, woff = 0) }
-      return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0)
+      ## The bare `p.f…` of a pointer local or param (ek 7) is `deref(p).f…`: its slot holds the same address.
+      if (ent.ek == 2 and ent.is_ref or ent.ek == 7) and ent.snl != 0 and lower_ctx::streq(cx.src, ent.ns, ent.nl, s, n) { return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, bo = 0, byte = false) }
+      return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false)
     }
     Expr::Deref(inner) => {
       vs := var_name_span(inner)
-      if vs.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
+      if vs.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
       ix := entry_of(cx.slots, cx.src, vs.s, vs.n)
       ent := deref(svec_at(SlotEntry, cx.slots, ix))
-      if ent.ek != 7 or ent.snl == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
-      return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, woff = 0)
+      if ent.ek != 7 or ent.snl == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
+      return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, bo = 0, byte = false)
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
   }
 }
 ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
@@ -10564,7 +10615,7 @@ ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
   match deref(e) {
     Expr::Field(ib, fs, fl) => {
       inner := ptr_place(ib, cx)
-      if inner.found == false { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
+      if inner.found == false { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
       if struct_decl_of(cx.decls, cx.src, inner.tys, inner.tyn) < 0 {
         panic("selfhost: nested field through a pointer where an intermediate field is not a plain struct is not yet supported (bind it to a local first)")
       }
@@ -10572,10 +10623,10 @@ ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
         panic("selfhost: nested field through a pointer into a @packed struct is not yet supported (word-offset math would mis-address the packed layout)")
       }
       fty := field_type_span(cx.decls, cx.src, inner.tys, inner.tyn, fs, fl, a)
-      if fty.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
-      wf := field_word_offset(cx.decls, cx.src, inner.tys, inner.tyn, fs, fl, a)
-      if wf < 0 { panic("selfhost: nested field through a pointer — intermediate field not resolvable") }
-      return PtrPlace(found = true, ent_idx = inner.ent_idx, tys = fty.s, tyn = fty.n, woff = inner.woff + i64(wf))
+      if fty.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
+      h := lower_layout::path_hop(cx.decls, cx.src, inner.tys, inner.tyn, inner.byte, true, fs, fl, a)
+      if not h.ok { panic("selfhost: nested field through a pointer — intermediate field not resolvable") }
+      return PtrPlace(found = true, ent_idx = inner.ent_idx, tys = fty.s, tyn = fty.n, bo = inner.bo + h.off, byte = h.byte)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
@@ -10585,11 +10636,11 @@ ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
 }
 ## Resolve a DEPTH>=2 nested-field READ/WRITE `<ptr-root>.f1…leaf` (`base` a `Field` chain rooted at a
 ## by-ref struct param or `deref(ek-7 ptr)`), returning the root slot index + the ASCENDING word offset
-## to the SCALAR leaf. `found`=false for a non-pointer root (→ `field_slot`) OR a depth-1 base (→ the
+## to the SCALAR leaf and the leaf's type. `found`=false for a non-pointer root (→ `field_slot`) OR a depth-1 base (→ the
 ## `dsb`/`bref`/`p7` arms). Fails LOUD on a MULTI-WORD leaf / @packed / unresolvable field.
 resolve_nested_ptr_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> PtrPlace {
   a := deref(cx.mar)
-  mut nf := PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0)
+  mut nf := PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false)
   ## depth>=2 only: `base` must itself be a `Field` (a `Var`/`Deref` base = depth-1).
   ip := field_place_parts(base)
   if unchecked bitcast(usize, ip.base) == 0 { return nf }
@@ -10604,9 +10655,9 @@ resolve_nested_ptr_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : pt
   if str_at((cx.src + lft.s), lft.n) == "str" or struct_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 or enum_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 {
     panic("selfhost: a MULTI-WORD (str/struct/enum) leaf of a nested field through a pointer is not yet supported (bind the inner struct to a local, then read the leaf)")
   }
-  wleaf := field_word_offset(cx.decls, cx.src, pl.tys, pl.tyn, fs, fl, a)
-  if wleaf < 0 { panic("selfhost: nested field through a pointer — leaf field not resolvable") }
-  nf = PtrPlace(found = true, ent_idx = pl.ent_idx, tys = pl.tys, tyn = pl.tyn, woff = pl.woff + i64(wleaf))
+  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, pl.byte, true, fs, fl, a)
+  if not h.ok { panic("selfhost: nested field through a pointer — leaf field not resolvable") }
+  nf = PtrPlace(found = true, ent_idx = pl.ent_idx, tys = lft.s, tyn = lft.n, bo = pl.bo + h.off, byte = h.byte)
   nf
 }
 
@@ -19081,35 +19132,37 @@ call_ret_struct_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
 ## authoritative → fixpoint-neutral). Fails LOUD on a non-plain-struct / unresolvable intermediate
 ## field (never a silent bad offset). Fixes `mk().b.c` (chained field off a by-value struct call)
 ## and `id(P, …).b` (field off a GENERIC struct-returning call), both of which fell to `pushq $0`.
-CallChainPlace := struct { found : bool, root : ptr(Expr), tys : usize, tyn : usize, woff : i64 }
+## #1992: `bo` is in bytes, each hop in the form its struct is written in (`lower_layout::path_hop`), and
+## `byte` says the place lies in a byte-layout image.
+CallChainPlace := struct { found : bool, root : ptr(Expr), tys : usize, tyn : usize, bo : i64, byte : bool }
 call_chain_place := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CallChainPlace {
   z := unchecked bitcast(ptr(Expr), 0)
   match deref(e) {
     Expr::Field(ib, fs, fl) => {
       inner := call_chain_place(ib, decls, src, a)
-      if inner.found == false { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0) }
+      if inner.found == false { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false) }
       if struct_decl_of(decls, src, inner.tys, inner.tyn) < 0 {
         panic("selfhost: a field projection off a struct-returning call whose intermediate field is not a plain struct is not lowered (bind the call result to a local first)")
       }
       fty := field_type_span(decls, src, inner.tys, inner.tyn, fs, fl, a)
-      if fty.n == 0 { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0) }
-      wf := field_word_offset(decls, src, inner.tys, inner.tyn, fs, fl, a)
-      if wf < 0 { panic("selfhost: a field projection off a struct-returning call names an intermediate field the struct does not declare") }
-      return CallChainPlace(found = true, root = inner.root, tys = fty.s, tyn = fty.n, woff = inner.woff + i64(wf))
+      if fty.n == 0 { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false) }
+      h := lower_layout::path_hop(decls, src, inner.tys, inner.tyn, inner.byte, false, fs, fl, a)
+      if not h.ok { panic("selfhost: a field projection off a struct-returning call names an intermediate field the struct does not declare") }
+      return CallChainPlace(found = true, root = inner.root, tys = fty.s, tyn = fty.n, bo = inner.bo + h.off, byte = h.byte)
     }
     Expr::Call(cs, cl, nargs, ah) => {
       if struct_ret_call(e, decls, src, a) {
         csp := call_ret_struct_span(e, decls, src, a)
-        return CallChainPlace(found = true, root = e, tys = csp.s, tyn = csp.n, woff = 0)
+        return CallChainPlace(found = true, root = e, tys = csp.s, tyn = csp.n, bo = 0, byte = false)
       }
       gsp := gen_ret_struct_span(e, decls, src, a)
-      if gsp.n != 0 { return CallChainPlace(found = true, root = e, tys = gsp.s, tyn = gsp.n, woff = 0) }
-      return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0)
+      if gsp.n != 0 { return CallChainPlace(found = true, root = e, tys = gsp.s, tyn = gsp.n, bo = 0, byte = false) }
+      return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0) }
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false) }
   }
 }
 
@@ -19159,9 +19212,13 @@ call_agg_field_of := fn(e : ptr(Expr), fbase : ptr(Expr), fs : usize, fl : usize
     ccp := call_chain_place(e, decls, src, a)
     if ccp.found == false { return none }
     root = ccp.root
-    woff = ccp.woff
+    woff = ccp.bo / 8
     ts = ccp.tys
     tn = ccp.tyn
+    if ccp.bo % 8 != 0 {
+      if struct_decl_of(decls, src, ts, tn) < 0 { return none }
+      panic("selfhost: a struct that does not start on a word inside a call result's byte-layout field is not lowered (bind the call result to a local first)")
+    }
   }
   bn := base_type_name(src, ts, tn)
   mut w : usize = 0
@@ -25611,8 +25668,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## offset → %rax, load the leaf word. The deeper read dual of the one-level `a[i].f` above (Types
         ## §9.4). Was previously unhandled → the `pushq $0` default, a SILENT 0 (the read of a written leaf
         ## returned 0). A non-scalar/unresolvable deep path already failed loud in `resolve_deep_idx_field`.
-        emit_idx_field_addr(ddif.arr, ddif.idx, ddif.woff * 8, sb, cx, nl)
-        push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n")
+        emit_idx_field_addr(ddif.arr, ddif.idx, ddif.bo, sb, cx, nl)
+        if ddif.byte { emit_packed_load_rax(sb, scalar_byte_size(cx.src, ddif.ts, ddif.tl), lower_layout::scalar_name_is_signed(cx.src, ddif.ts, ddif.tl), 0, false) }
+        else { push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n") }
       } else if call_ptrstruct_field_span(base, cx.decls, cx.src, deref(cx.mar)).n != 0 {
         ## `<call>.field` — a field read DIRECTLY off a POINTER-returning call's result (the call
         ## returns `ptr(<opt mut> Struct)`, e.g. `get(S, ar, h).b` / a `node_ptr(T, …).f`), with no
@@ -25698,15 +25756,25 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         clft := field_type_span(cx.decls, cx.src, ccp.tys, ccp.tyn, fs, fl, deref(cx.mar))
         if clft.n == 0 { panic("selfhost: field read off a struct-returning call names a field the returned struct does not declare") }
         if str_at((cx.src + clft.s), clft.n) == "str" or struct_decl_of(cx.decls, cx.src, clft.s, clft.n) >= 0 or enum_decl_of(cx.decls, cx.src, clft.s, clft.n) >= 0 { panic("selfhost: a MULTI-WORD (str/struct/enum) field read off a struct-returning call is not lowered (bind the call result to a local first, then read the field)") }
-        clwleaf := field_word_offset(cx.decls, cx.src, ccp.tys, ccp.tyn, fs, fl, deref(cx.mar))
-        if clwleaf < 0 { panic("selfhost: field read off a struct-returning call — leaf field not resolvable in the returned struct type") }
-        clwoff := ccp.woff + i64(clwleaf)
+        clh := lower_layout::path_hop(cx.decls, cx.src, ccp.tys, ccp.tyn, ccp.byte, false, fs, fl, deref(cx.mar))
+        if not clh.ok { panic("selfhost: field read off a struct-returning call — leaf field not resolvable in the returned struct type") }
+        clbo := ccp.bo + clh.off
+        clwoff := clbo / 8
         if clwoff > 6 { panic("selfhost: field read off a struct-returning call selects a word past the register-return window (>7-word struct); bind the call result to a local first") }
         emit_struct_value(ccp.root, sb, cx, a, nl)
         if clwoff > 0 {
           push_str(sb, "  movq ")
           emit_retreg(sb, usize(clwoff))
           push_str(sb, ", %rax\n")
+        }
+        ## #1992: a scalar in a byte-layout image: its own bytes of the word
+        if clh.byte and bitcast_target_is_narrow_scalar(cx.src, clft.s, clft.n) {
+          if clbo % 8 != 0 {
+            push_str(sb, "  shrq $")
+            push_int(sb, (clbo % 8) * 8)
+            push_str(sb, ", %rax\n")
+          }
+          emit_bitcast_narrow_reg(sb, str_at((cx.src + clft.s), clft.n))
         }
         push_str(sb, "  pushq %rax\n")
       } else if struct_lit_info(base).is_s {
@@ -25779,9 +25847,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         nent := deref(svec_at(SlotEntry, cx.slots, npf.ent_idx))
         push_str(sb, "  movq -")
         push_int(sb, i64((nent.off + 1) * 8))
-        push_str(sb, "(%rbp), %rax\n  movq ")
-        push_int(sb, npf.woff * 8)
-        push_str(sb, "(%rax), %rax\n  pushq %rax\n")
+        push_str(sb, "(%rbp), %rax\n")
+        lsz := if npf.byte { scalar_byte_size(cx.src, npf.tys, npf.tyn) } else { usize(8) }
+        emit_packed_load_rax(sb, lsz, lower_layout::scalar_name_is_signed(cx.src, npf.tys, npf.tyn), npf.bo, false)
       } else {
         bref := field_base_ref(base, fs, fl, cx)
         if bref.is_ref {
@@ -25880,7 +25948,11 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
               p7 = true
             }
           }
-          if not p7 {
+          ## #1992: a scalar of a byte-layout struct nested in a word-tier local
+          fbs := frame_byte_scalar(e, cx)
+          if not p7 and fbs.ok {
+            emit_packed_load(sb, scalar_byte_size(cx.src, fbs.ts, fbs.tl), lower_layout::scalar_name_is_signed(cx.src, fbs.ts, fbs.tl), fbs.disp, false)
+          } else if not p7 {
             slot := field_slot(base, fs, fl, cx)
             if slot >= 0 {
               push_str(sb, "  movq -")

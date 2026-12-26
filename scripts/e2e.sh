@@ -8374,6 +8374,85 @@ EOF
   run_x86 ir_byte_tier_global_held 42
   run_x86 ir_byte_tier_global_inout 42
 }
+## #1992: a narrow struct as a field of a word-tier struct is its Types §6.1 image in every place the parent
+## lies in, and `t.s.f` reads and stores the field's own bytes there. The legacy emitter used the word places
+## of a struct of its own: the later fields lay outside the value, and the first one took its neighbours'
+## bytes. On the parent of #2498 each program answered 2 or 1. Held here: legacy functions of the corpus
+## count against its ceiling.
+nested_narrow_struct_held_test() {
+  local d="$T/nested_narrow_struct_held_test" p r
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL nested_narrow_struct_held_test: scratch"; fail=1; return; }
+  local head='S := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S }
+mut G := S(on = false, n = -9)
+bad := fn(t : T) -> i32 {
+  if t.s.on { return 1 }
+  if t.s.n != -9 { return 2 }
+  if t.k != 1 { return 3 }
+  0
+}'
+  printf '%s\n' "$head" 'mk := fn() -> T { T(k = 1, s = G) }
+main := fn() -> i32 {
+  t := mk()
+  if t.s.on { return 11 }
+  if t.s.n != -9 { return 12 }
+  if mk().s.on { return 13 }
+  if mk().s.n != -9 { return 14 }
+  42
+}' > "$d/nested_narrow_ret.al"
+  printf '%s\n' "$head" 'main := fn() -> i32 {
+  r := bad(T(k = 1, s = G))
+  if r != 0 { return r }
+  l := G
+  42 + bad(T(k = 1, s = l))
+}' > "$d/nested_narrow_arg.al"
+  printf '%s\n' "$head" 'put := fn(p : ptr(mut T)) { deref(p) = T(k = 1, s = G) }
+fld := fn(p : ptr(mut T)) { p.s = G }
+neg := fn(p : ptr(mut T)) { p.s.n = -7; p.s.on = true }
+own := fn(in out t : T) { t.s.n = -5; t.s.on = false }
+main := fn() -> i32 {
+  mut t := T(k = 2, s = S(on = true, n = 3))
+  put(ptr(mut t))
+  if bad(t) != 0 { return bad(t) }
+  t.s.n = 4
+  t.s.on = true
+  if t.s.n != 4 or not t.s.on { return 21 }
+  fld(ptr(mut t))
+  if bad(t) != 0 { return 10 + bad(t) }
+  neg(ptr(mut t))
+  if t.s.n != -7 or not t.s.on or t.k != 1 { return 22 }
+  own(t)
+  if t.s.n != -5 or t.s.on or t.k != 1 { return 23 }
+  42
+}' > "$d/nested_narrow_ptr.al"
+  printf '%s\n' "$head" 'U := struct { j : i64, t : T, z : i64 }
+W := struct { on : bool, n : usize }
+V := struct { k : i64, w : W }
+mut H := W(on = false, n = 9)
+fw := fn(p : ptr(mut V)) { p.w = H }
+main := fn() -> i32 {
+  u := U(j = 4, t = T(k = 1, s = G), z = 6)
+  if u.t.s.on or u.t.s.n != -9 or u.j != 4 or u.z != 6 { return 1 }
+  mut xs := [T(k = 2, s = S(on = true, n = 3)), T(k = 1, s = G)]
+  if not xs[0].s.on or xs[0].s.n != 3 { return 2 }
+  if xs[1].s.on or xs[1].s.n != -9 { return 3 }
+  xs[0].s.n = 5
+  if not xs[0].s.on or xs[0].s.n != 5 or xs[0].k != 2 { return 4 }
+  mut v := V(k = 1, w = H)
+  if v.w.on or v.w.n != 9 { return 5 }
+  v.w = W(on = true, n = 3)
+  fw(ptr(mut v))
+  if v.w.on or v.w.n != 9 or v.k != 1 { return 6 }
+  42
+}' > "$d/nested_narrow_deep.al"
+  local E2E_TEST="$d"
+  for p in ret arg ptr deep; do
+    run_x86 "nested_narrow_$p" 42
+    r=0; "$CC" x86-legacy -o "$d/$p.leg" "$d/nested_narrow_$p.al" > "$d/$p.log" 2>&1 && "$d/$p.leg" || r=$?
+    [ "$r" = 42 ] || { echo "FAIL nested_narrow_$p: x86-legacy answered $r, want 42"; fail=1; }
+  done
+}
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -16725,6 +16804,7 @@ ir_cross ir_byte_tier_global 42 through seen
 ir_cross ir_byte_tier_global 42 direct wide
 ir_cross ir_byte_tier_global 42 main
 ir_byte_tier_global_held_test
+nested_narrow_struct_held_test
 ## #2457: a `str` from a `match`, a constant struct's field and an array of `str`; its index check; a run
 ## of `Option(ptr(T))` cells in a struct literal. `verlen` is not crossed: legacy reads a length of 0.
 run_x86 ir_str_values 42

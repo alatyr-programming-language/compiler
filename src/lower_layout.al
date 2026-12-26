@@ -2167,6 +2167,28 @@ pub field_byte_place := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
   FieldPlace(off = off, addressable = true)
 }
 
+## #1992: ONE HOP of a field path (`t.s.f`) on x86_64, in bytes. A BYTE-tier struct nested in a word-tier one
+## is always WRITTEN as its Types §6.1 image, in a field as many words long as that image, so its fields are
+## read and stored at their byte offsets; every other struct keeps a word per field. `inbyte` says an outer
+## hop is already in byte form; what lies inside an image is part of it. `byte` answers the same for this hop,
+## and the leaf of a `byte` hop takes a load or store of its own width. `via_ptr`: the path starts at an
+## address that may be a module global's, whose cells keep a word per field for a held struct
+## (`byte_struct_word_held`). `ok = false` means the struct has no such field, or no place for it.
+pub PathHop := struct { ok : bool, off : i64, byte : bool }
+pub path_hop := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, inbyte : bool, via_ptr : bool, fs : usize, fl : usize, a : rt::Arena) -> PathHop {
+  mut byte := inbyte
+  if not byte and layout_kind_is_byte(layout_kind(decls, src, s, n, a)) and std_struct_is_byte_writable(decls, src, s, n, a) {
+    byte = not (via_ptr and byte_struct_word_held(decls, src, s, n, a))
+  }
+  mut off : i64 = 0 - 1
+  if byte { off = layout_field_offset_bytes(decls, src, s, n, fs, fl, a) }
+  else {
+    w := field_word_offset(decls, src, s, n, fs, fl, a)
+    if w >= 0 { off = w * 8 }
+  }
+  PathHop(ok = off >= 0, off = off, byte = byte)
+}
+
 ## ─── THE PER-HOP HALF OF THE ORACLE ──────────────────────────────────────────────────────────────
 ## `layout_kind` decides the tier of ONE type. A field PATH (`o.inner.tail`) walks a CHAIN of types,
 ## and each link must be read in ITS OWN tier, because each tier is written by a different emitter:
