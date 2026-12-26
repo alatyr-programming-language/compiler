@@ -417,8 +417,9 @@ fmt_trial_failed := fn(need : bool) -> bool {
   true
 }
 
-## Does the layout of `e` itself, apart from its operands, hold a line break whatever the width? A `loop`,
-## a `fn` value whose body is not empty, and a `match` with a `comptime for` arm template (§4.3.3).
+## Does the layout of `e` itself, apart from its operands, hold a line break whatever the width? A `loop`
+## or a value block, which is a marked `loop` (#1149), a `fn` value whose body is not empty, and a `match`
+## with a `comptime for` arm template (§4.3.3).
 fmt_always_breaks := fn(e : ptr(Expr)) -> bool {
   mut r := false
   match deref(e) {
@@ -2108,6 +2109,8 @@ emit_fmt_expr_core := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a
       push_str(sb, ")")
     }
     Expr::Loop(lb) => {
+      bk := ast::expr_block_kind(e)
+      if bk != ast::BLOCK_NONE { fmt_emit_vblock(lb, bk, sb, src, a, decls); return }
       ## VALUE-position loop expression: `loop { ... break v ... }`.
       emit_fmt_label(expr_label_span(e), sb, src)
       push_str(sb, "loop {\n")
@@ -2801,24 +2804,174 @@ fmt_same_stmt_arm := fn(a : Arm, b : Arm, src : ptr(u8)) -> bool {
   bytes(str_at((src + q - 1), 1))[0] == 124
 }
 
-## The arm after the whole OR-pattern that begins with `am`.
-fmt_stmt_arm_next := fn(am : Arm, src : ptr(u8)) -> Option(ptr(mut Arm)) {
-  mut g : Option(ptr(mut Arm)) = am.next
-  loop {
-    match g {
-      Some(gq) => {
-        gm := deref(arm_p(gq))
-        if not fmt_same_stmt_arm(am, gm, src) { break }
-        g = gm.next
-      }
-      None => { break }
-    }
+## ── value blocks (#1149) ──
+## The parser builds a value block, and a value `if` / `match` with a branch that is more than one
+## expression, as a marked loop (`parser::p_vbody`). These write the block back: `h` is the loop's body,
+## `kind` its mark, the cursor stands where the construct starts, on the line whose
+## indentation is the construct's. Such a
+## construct is never one-line-eligible (TOOL-23, TOOL-24), so it always takes the wrapped shape.
+fmt_emit_vblock := fn(h : Option(ptr(mut Stmt)), kind : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  hq := stmt_at(h, "fmt: empty value block")
+  indent := fmt_sb_indent(sb) / 2
+  if kind == ast::BLOCK_PLAIN {
+    fmt_emit_vbraces(h, sb, src, a, decls)
+    return
   }
-  g
+  st := deref(stmt_p(Stmt, hq))
+  match st {
+    Stmt::If(c, th, el, nx) => {
+      fmt_emit_if_head(c, indent * 2, sb, src, a, decls)
+      push_str(sb, "\n")
+      emit_fmt_stmts(th, th, sb, src, a, indent + 1, decls, "")
+      emit_indent(sb, indent)
+      push_str(sb, "} else ")
+      eio : Option(ptr(Expr)) = fmt_velse_if(el)
+      match eio {
+        Some(ei) => { fmt_emit_velse_if(ei, sb, src, a, decls) }
+        None => { fmt_emit_velse(el, sb, src, a, decls) }
+      }
+    }
+    Stmt::Match(scrut, arms, nx) => {
+      if fmt_arms_have_template(arms) { panic("selfhost: fmt — a `comptime for` arm beside a multi-statement arm in a value match is not modelled") }
+      push_str(sb, "match ")
+      emit_fmt_expr(scrut, sb, src, a, decls)
+      push_str(sb, " {\n")
+      emit_fmt_stmt_match_arms(arms, h, sb, src, a, decls, indent, "")
+      emit_indent(sb, indent)
+      push_str(sb, "}")
+    }
+    Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::For
+      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+      | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+      | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => { panic("selfhost: fmt — a value block's branches are not an `if` or a `match`") }
+  }
+}
+fmt_emit_vbraces := fn(h : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  indent := fmt_sb_indent(sb) / 2
+  push_str(sb, "{\n")
+  emit_fmt_stmts(h, h, sb, src, a, indent + 1, decls, "")
+  emit_indent(sb, indent)
+  push_close(sb, "}")
+}
+## The `else` of a value `if`: an `else if` whose every branch diverges is a statement, any other `else`
+## that is an `if` is written by `fmt_emit_velse_if`.
+fmt_emit_velse := fn(el : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  eq := stmt_at(el, "fmt: a value `if` lost its `else`")
+  st := deref(stmt_p(Stmt, eq))
+  mut chain := false
+  match st {
+    Stmt::Loop(b, nx) => { if not stmt_any(nx) and ast::stmt_block_kind(eq) == ast::BLOCK_BRANCHES and fmt_vbody_is_if(b) { chain = true; fmt_emit_vblock(b, ast::BLOCK_BRANCHES, sb, src, a, decls) } }
+    Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+      | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+      | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+  }
+  if not chain { fmt_emit_vbraces(el, sb, src, a, decls) }
+}
+## The `if` a value block's `else` holds and nothing else: a link of the flat `else if` chain.
+fmt_velse_if := fn(el : Option(ptr(mut Stmt))) -> Option(ptr(Expr)) {
+  match el {
+    Some(eq) => {
+      st := deref(stmt_p(Stmt, eq))
+      match st {
+        Stmt::Break(bv, bd, nx) => { if ast::stmt_block_kind(eq) != ast::BLOCK_NONE and (fmt_expr_is_if(bv) or fmt_is_vif(bv)) { return Option.Some(bv) } }
+        Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+          | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+          | Stmt::Loop | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+          | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+      }
+    }
+    None => {}
+  }
+  Option.None
+}
+## A link takes the wrapped layout of the chain's outermost `if` (Tooling §4.3.3).
+fmt_emit_velse_if := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  match deref(e) {
+    Expr::If(c, t, f) => { fmt_emit_if_expr(c, t, f, true, fmt_sb_indent(sb), sb, src, a, decls) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { emit_fmt_expr(e, sb, src, a, decls) }
+  }
+}
+fmt_vbody_is_if := fn(h : Option(ptr(mut Stmt))) -> bool {
+  match h {
+    Some(hq) => {
+      st := deref(stmt_p(Stmt, hq))
+      match st {
+        Stmt::If(c, th, el, nx) => { return true }
+        Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::Match | Stmt::For
+          | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+          | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+          | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+      }
+    }
+    None => {}
+  }
+  false
+}
+## Is `e` a value `if` the parser built as a marked loop?
+fmt_is_vif := fn(e : ptr(Expr)) -> bool {
+  if ast::expr_block_kind(e) != ast::BLOCK_BRANCHES { return false }
+  match deref(e) {
+    Expr::Loop(b) => { return fmt_vbody_is_if(b) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+  }
+  false
+}
+## A bare arm of a statement-form `match` (`p => e`): the one expression its list holds. The list is that
+## expression as a statement (#1141), a value block's `break`, or a `loop` that never ends.
+fmt_emit_bare_arm := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  q := stmt_at(am.body_stmts, "fmt: a bare arm lost its expression")
+  st := deref(stmt_p(Stmt, q))
+  match st {
+    Stmt::ExprStmt(e, nx) => { emit_fmt_expr(e, sb, src, a, decls) }
+    Stmt::Break(bv, bd, nx) => { emit_fmt_expr(bv, sb, src, a, decls) }
+    Stmt::Loop(b, nx) => {
+      k := ast::stmt_block_kind(q)
+      if k != ast::BLOCK_NONE { fmt_emit_vblock(b, k, sb, src, a, decls); return }
+      emit_fmt_label(stmt_label_span(q), sb, src)
+      push_str(sb, "loop ")
+      fmt_emit_vbraces(b, sb, src, a, decls)
+    }
+    Stmt::If | Stmt::Match => { fmt_emit_stmt_inline(am.body_stmts, sb, src, a, decls) }
+    Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::For
+      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+      | Stmt::Continue | Stmt::CompIf | Stmt::CompFor
+      | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => { panic("selfhost: fmt — a bare match arm is not one expression") }
+  }
+}
+## The one statement of `h`, continuing the line the cursor stands on: written as `emit_fmt_stmts` writes
+## it at that line's indent, without its own leading indent and final newline.
+fmt_emit_stmt_inline := fn(h : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+  at := sb.len
+  indent := fmt_sb_indent(sb) / 2
+  emit_fmt_stmts(h, h, sb, src, a, indent, decls, "")
+  drop := indent * 2
+  end := sb.len - 1
+  mut i := at + drop
+  ## A word at a time, as `rt::sb_byte` stores: the buffer keeps 8 bytes of slack past `sb.len`, and a word is read
+  ## before the store that ends below it.
+  while i < end {
+    ## unchecked-ok: both addresses stay inside the buffer's own block.
+    from : ptr(mut usize) = unchecked bitcast(ptr(mut usize), sb.data + i)
+    ## unchecked-ok: see above.
+    to : ptr(mut usize) = unchecked bitcast(ptr(mut usize), sb.data + (i - drop))
+    deref(to) = deref(from)
+    i += 8
+  }
+  sb.len = end - drop
+  ## What was known of the text from `at` on is known at offsets it no longer has.
+  fmt_forget_lines(at)
+  fmt_weave::rolled_back(at)
 }
 
-## The alternatives after the first one of an OR-pattern, on the arm's line.
-fmt_emit_stmt_alts := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) {
+## The alternatives after the first one of an OR-pattern, on the arm's line; answers the arm after them.
+fmt_emit_stmt_arm_alts := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) -> Option(ptr(mut Arm)) {
   mut g : Option(ptr(mut Arm)) = am.next
   loop {
     match g {
@@ -2832,6 +2985,7 @@ fmt_emit_stmt_alts := fn(am : Arm, in out sb : rt::StrBuf, src : ptr(u8), a : rt
       None => { break }
     }
   }
+  g
 }
 
 ## The same alternatives broken before each `|`, one level (`indent`) deeper than the arm (Tooling
@@ -2864,6 +3018,7 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
     match arm {
       Some(armq) => {
         am := deref(arm_p(armq))
+        mut nxa : Option(ptr(mut Arm)) = am.next
         if am.wild == 2 {
           emit_indent(sb, indent + 1)
           push_str(sb, "comptime for ")
@@ -2888,18 +3043,24 @@ emit_fmt_stmt_match_arms := fn(arms_head : Option(ptr(mut Arm)), body_head : Opt
         pmark := sb.len
         fmt_emit_stmt_arm_pattern(am, sb, src, a, decls)
         pfirst := sb.len
-        fmt_emit_stmt_alts(am, sb, src, a, decls)
+        nxa = fmt_emit_stmt_arm_alts(am, sb, src, a, decls)
         ## the line also holds ` => {`
         if fmt_open_line_cols(sb, pmark) + 5 > 100 {
           fmt_roll_back(sb, pfirst)
           fmt_emit_stmt_alts_wrapped(am, indent + 2, sb, src, a, decls)
         }
-        push_str(sb, " => {\n")
-        emit_fmt_stmts(am.body_stmts, body_head, sb, src, a, indent + 2, decls, tparam)
-        emit_indent(sb, indent + 1)
-        push_close(sb, "}\n")
+        if am.braced {
+          push_str(sb, " => {\n")
+          emit_fmt_stmts(am.body_stmts, body_head, sb, src, a, indent + 2, decls, tparam)
+          emit_indent(sb, indent + 1)
+          push_close(sb, "}\n")
+        } else {
+          push_str(sb, " => ")
+          fmt_emit_bare_arm(am, sb, src, a, decls)
+          push_str(sb, "\n")
         }
-        arm = fmt_stmt_arm_next(am, src)
+        }
+        arm = nxa
       }
       None => { break }
     }
@@ -3015,6 +3176,11 @@ fmt_emit_if_expr := fn(c : ptr(Expr), t : ptr(Expr), f : ptr(Expr), multi : bool
         | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
         | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { panic("selfhost: fmt — value-if chain shape disappeared during formatting") }
     }
+    return
+  }
+  if multi and fmt_is_vif(f) {
+    push_str(sb, "} else ")
+    emit_fmt_expr(f, sb, src, a, decls)
     return
   }
   if multi {
@@ -3465,16 +3631,16 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
                     cam := deref(arm_p(cq))
                     if not mfirst { push_str(sb, "; ") }
                     fmt_emit_stmt_arm_pattern(cam, sb, src, a, decls)
-                    fmt_emit_stmt_alts(cam, sb, src, a, decls)
-                    push_str(sb, " => { ")
+                    cnx : Option(ptr(mut Arm)) = fmt_emit_stmt_arm_alts(cam, sb, src, a, decls)
+                    push_str(sb, if cam.braced { " => { " } else { " => " })
                     cex := fmt_stmt_arm_expr(cam, src)
                     match cex {
                       Some(ex) => { emit_fmt_expr(ex, sb, src, a, decls) }
                       None => { panic("selfhost: fmt — a one-line statement-match arm lost its expression") }
                     }
-                    push_str(sb, " }")
+                    if cam.braced { push_str(sb, " }") }
                     mfirst = false
-                    carm = fmt_stmt_arm_next(cam, src)
+                    carm = cnx
                   }
                   None => { break }
                 }
@@ -3639,6 +3805,13 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
           }
           Stmt::Loop(lb, nx) => {
             emit_indent(sb, indent)
+            lbk := ast::stmt_block_kind(sq)
+            if lbk != ast::BLOCK_NONE {
+              fmt_emit_vblock(lb, lbk, sb, src, a, decls)
+              push_str(sb, "\n")
+              s = nx
+              continue
+            }
             emit_fmt_label(stmt_label_span(sq), sb, src)
             push_str(sb, "loop {\n")
             emit_fmt_stmts(lb, body_head, sb, src, a, indent + 1, decls, tparam)
@@ -3648,6 +3821,12 @@ emit_fmt_stmts := fn(list : Option(ptr(mut Stmt)), body_head : Option(ptr(mut St
           }
           Stmt::Break(bv, _bd, nx) => {
             emit_indent(sb, indent)
+            if ast::stmt_block_kind(sq) != ast::BLOCK_NONE {
+              emit_fmt_expr(bv, sb, src, a, decls)
+              push_str(sb, "\n")
+              s = nx
+              continue
+            }
             push_str(sb, "break")
             label := stmt_label_span(sq)
             bvu := unchecked bitcast(usize, bv)

@@ -575,8 +575,8 @@ pub Arm := struct {
   ## An EXPRESSION-position arm whose body was written as a block holding one expression
   ## (`Some(v) => { v }`) rather than the bare expression (`Some(v) => v`). The parser keeps only the
   ## inner expression in `body`, so this is the one trace of the braces, and `fmt` needs it: an arm body
-  ## keeps the form it was written in (Tooling §4.3.3, TOOL-23). Read by `fmt` only; false for a
-  ## statement-position arm, whose body is always braced.
+  ## keeps the form it was written in (Tooling §4.3.3, TOOL-23). Read by `fmt` only. A
+  ## statement-position arm has it too, since a bare arm may stand beside a braced one (#1141).
   braced : bool,
 }
 
@@ -1105,13 +1105,49 @@ pub stmt_label_mark := fn(p : ptr(mut Stmt), s : usize, n : usize) {
   label_mark(unchecked bitcast(usize, p), s, n)
 }
 pub stmt_label_span := fn(p : ptr(mut Stmt)) -> LabelSpan {
-  label_lookup(unchecked bitcast(usize, p))
+  label_written(label_lookup(unchecked bitcast(usize, p)))
 }
 pub expr_label_mark := fn(p : ptr(Expr), s : usize, n : usize) {
   label_mark(unchecked bitcast(usize, p), s, n)
 }
 pub expr_label_span := fn(p : ptr(Expr)) -> LabelSpan {
-  label_lookup(unchecked bitcast(usize, p))
+  label_written(label_lookup(unchecked bitcast(usize, p)))
+}
+## ── value-block marks (#1149) ──
+## The parser builds a value block as a loop that ends on its first turn, with a `break` for its value
+## (`parser::p_vbody`). Nothing in the tree tells those two nodes from the ones a source `loop` and
+## `break` make, and `fmt` has to write the block back, so both carry a mark. Such a node never has a
+## label, so the mark lives in the label table: a kind where the span's start is, and this length.
+BLOCK_MARK_LEN : usize = 18446744073709551615
+## Not a block's node; a `{ … }`; the loop around the branches of a value `if` / `match`.
+pub BLOCK_NONE : usize = 0
+pub BLOCK_PLAIN : usize = 1
+pub BLOCK_BRANCHES : usize = 2
+## The label a source loop or `break` / `continue` has: a block mark is none.
+label_written := fn(l : LabelSpan) -> LabelSpan {
+  if l.n == BLOCK_MARK_LEN { return LabelSpan(s = 0, n = 0) }
+  l
+}
+block_kind := fn(l : LabelSpan) -> usize {
+  if l.n == BLOCK_MARK_LEN { return l.s }
+  BLOCK_NONE
+}
+pub expr_block_mark := fn(p : ptr(Expr), kind : usize) {
+  ## unchecked-ok: a node's address is its key in the label table; it is never dereferenced from there.
+  label_mark(unchecked bitcast(usize, p), kind, BLOCK_MARK_LEN)
+}
+pub expr_block_kind := fn(p : ptr(Expr)) -> usize {
+  ## unchecked-ok: the node's address as the table's key, as above.
+  block_kind(label_lookup(unchecked bitcast(usize, p)))
+}
+pub stmt_block_mark := fn(p : ptr(mut Stmt), kind : usize) {
+  if kind == BLOCK_NONE { return }
+  ## unchecked-ok: the node's address as the table's key, as above.
+  label_mark(unchecked bitcast(usize, p), kind, BLOCK_MARK_LEN)
+}
+pub stmt_block_kind := fn(p : ptr(mut Stmt)) -> usize {
+  ## unchecked-ok: the node's address as the table's key, as above.
+  block_kind(label_lookup(unchecked bitcast(usize, p)))
 }
 
 ## Where each `break` without a value stands in the source: its node has neither a value nor a span, and a
