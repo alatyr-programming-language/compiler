@@ -26645,9 +26645,13 @@ sema_lib_reach := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
   for f in 0..files {
     if not lr_file_is_lib(src, f) { lr_read_file(decls, cnt, src, f) }
   }
+  mut tests := Option(lower_layout::ModSpan).None   ## the module read last: its tests stand together
   for i in 0..cnt {
     d := decl_get(decls, i)
-    if deref(d).kind == lower_layout::DECL_KIND_TEST and sema_module_is_lib(src, deref(d).mod_start, deref(d).mod_len) {
+    mut again := false
+    match tests { Some(t) => { again = t.s == deref(d).mod_start and t.l == deref(d).mod_len }; None => {} }
+    if deref(d).kind == lower_layout::DECL_KIND_TEST and not again and sema_module_is_lib(src, deref(d).mod_start, deref(d).mod_len) {
+      tests = Option(lower_layout::ModSpan).Some(lower_layout::ModSpan(s = deref(d).mod_start, l = deref(d).mod_len))
       for f in 0..files {
         m := lower_layout::spelling_module_of(u64(f))
         if m.s == deref(d).mod_start and m.l == deref(d).mod_len { lr_read_file(decls, cnt, src, f) }
