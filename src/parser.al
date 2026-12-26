@@ -73,11 +73,22 @@ tok_at := fn(pc : PC, i : usize) -> Token {
   ## `vec_get` would read a zero/garbage handle and `rec_get` would dereference it (SEGV). Every
   ## parser loop already terminates on `kind == 0`, so a synthetic EOF here makes past-end peeks
   ## stop cleanly rather than crash.
-  if i >= rt::vec_len(deref(pc.toks)) { return Token(kind = 0, start = 0, len = 0) }
-  h := rt::rec_at(rt::vec_get(deref(pc.toks), i))
-  return Token(kind = unchecked u8(rt::rec_get(h, 0)), start = rt::rec_get(h, 1), len = rt::rec_get(h, 2))
+  if i >= deref(pc.toks).len { return Token(kind = 0, start = 0, len = 0) }
+  deref(tok_rec(pc.toks, i))
 }
-ntoks := fn(pc : PC) -> usize { rt::vec_len(deref(pc.toks)) }
+## The record of token `i`, which the caller has checked to be in range.
+tok_rec := fn(toks : ptr(rt::Vec), i : usize) -> ptr(Token) {
+  ## unchecked-ok: `lexrt::emit_tok` pushed the handle of a three-word record laid out as `Token`.
+  h : ptr(ptr(Token)) = unchecked bitcast(ptr(ptr(Token)), deref(toks).data + i * 8)
+  deref(h)
+}
+## The kind of token `i`, EOF at and past the end as `tok_at` answers. Most questions the parser asks are
+## about a kind alone; this one reads a byte, where `tok_at(pc, i).kind` copies the cursor and the token.
+kind_at := fn(toks : ptr(rt::Vec), i : usize) -> u8 {
+  if i >= deref(toks).len { return 0 }
+  deref(tok_rec(toks, i)).kind
+}
+ntoks := fn(pc : PC) -> usize { deref(pc.toks).len }
 
 ## The token under the cursor.
 pub cur := fn(pc : PC) -> Token { tok_at(pc, pc.idx) }
@@ -421,7 +432,7 @@ src_line_at := fn(pc : PC, off : usize) -> i64 {
 ## dropped on every backend (#1858). Refuse it, located at the label name, until it is. Called with the
 ## cursor just past the `)` of `@label(name)`; returns without effect when a `{` does not follow.
 refuse_labeled_block := fn(in out pc : PC, off : usize) {
-  if cur(pc).kind == 12 { ## kind-literal-ok: '{' after @label(name), same pattern as the rest of p_factor
+  if kind_at(pc.toks, pc.idx) == 12 { ## kind-literal-ok: '{' after @label(name), same pattern as the rest of p_factor
     rlb := reject_at(pc, "selfhost: a labeled block `@label(name) { … }` is not implemented yet (#1858) - Grammar §3.7 `labeled-block`; label a `loop`, `while` or `for` instead", off)
   }
 }
@@ -500,7 +511,7 @@ reject_eof := fn(in out pc : PC, what : str) -> usize {
 ## zero-length end of the buffer — reporting there prints the line AFTER the file's last and an empty
 ## `near`, which is measurably less useful than naming the construct.
 reject_here := fn(in out pc : PC, what : str) -> usize {
-  if cur(pc).kind == 0 {
+  if kind_at(pc.toks, pc.idx) == 0 {
     zh0 := reject_eof(pc, what)
   }
   zh1 := reject_at(pc, what, cur(pc).start)
@@ -588,7 +599,7 @@ tok_line_fresh := fn(pc : PC, i : usize) -> bool {
   mut k := i
   while k > 0 {
     k -= 1
-    kk := tok_at(pc, k).kind
+    kk := kind_at(pc.toks, k)
     if kk == 11 or kk == 13 or kk == 15 { depth += 1 }
     if kk == 10 or kk == 14 {
       if depth == 0 { return false }
@@ -612,7 +623,7 @@ paren_group_is_binding := fn(pc : PC) -> bool {
   mut depth := 0
   mut k := pc.idx
   while k < nt {
-    kk := tok_at(pc, k).kind
+    kk := kind_at(pc.toks, k)
     if kk == 10 { depth = depth + 1 }
     else if kk == 11 {
       depth = depth - 1
@@ -625,7 +636,7 @@ paren_group_is_binding := fn(pc : PC) -> bool {
   }
   mut res := false
   if k < nt {
-    nk := tok_at(pc, k).kind
+    nk := kind_at(pc.toks, k)
     if nk == 5 { res = true }
     if nk == 21 { res = true }
     if nk == 8 { res = true }
@@ -1174,7 +1185,7 @@ pat_endpoint := fn(in out pc : PC) -> i64 {
 ## alive. Keeping the tolerant 0 here — instead of routing every endpoint through the now-strict
 ## `int_at` — confines the new located rejects to tokens the lexer really did emit as literals.
 pat_int := fn(in out pc : PC) -> i64 {
-  if cur(pc).kind != 3 { return 0 }
+  if kind_at(pc.toks, pc.idx) != 3 { return 0 }
   return int_at(pc)
 }
 
@@ -1184,11 +1195,11 @@ pat_int := fn(in out pc : PC) -> i64 {
 ## A `,` after the whole `match` (`f(match … { … }, y)`) follows its `}` and is never asked about here.
 p_arm_sep := fn(in out pc : PC) -> usize {
   ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-  if cur(pc).kind == 9 {
+  if kind_at(pc.toks, pc.idx) == 9 {
     zac := reject_here(pc, "selfhost: a `,` is NOT AN ARM SEPARATOR: the arms of a `match` are separated by a newline or `;` (Grammar §3.7, Control Flow §5.3, SYN-8)")
   }
   ## kind-literal-ok: as above, `;`
-  if cur(pc).kind == 30 { pc.idx = pc.idx + 1 }
+  if kind_at(pc.toks, pc.idx) == 30 { pc.idx = pc.idx + 1 }
   return 0
 }
 
@@ -1216,15 +1227,15 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
     ## an enum-variant pattern `V` / `V(x, …)` — the variant name span, then N payload BINDING idents.
     vs = wt.start; vl = wt.len; pc.idx = pc.idx + 1
     ## `Enum::Variant` — skip the `::`-path prefix; the VARIANT (last segment) is what's matched.
-    while cur(pc).kind == 7 {
+    while kind_at(pc.toks, pc.idx) == 7 {
       pc.idx = pc.idx + 1
       vt := cur(pc); vs = vt.start; vl = vt.len; pc.idx = pc.idx + 1
     }
     ## `.`-qualified: `.(v)` is the comptime-variant pattern `T.(v)` (wild 3); `.Variant` is the
     ## dot-spelled qualified pattern (keep the tail ident as the variant).
-    if cur(pc).kind == 22 {
+    if kind_at(pc.toks, pc.idx) == 22 {
       pc.idx = pc.idx + 1
-      if cur(pc).kind == 10 {
+      if kind_at(pc.toks, pc.idx) == 10 {
         pc.idx = pc.idx + 1
         cvv := cur(pc); vs = cvv.start; vl = cvv.len; pc.idx = pc.idx + 1
         pc.idx = pc.idx + 1
@@ -1233,9 +1244,9 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
         dt := cur(pc); vs = dt.start; vl = dt.len; pc.idx = pc.idx + 1
       }
     }
-    if cur(pc).kind == 10 {
+    if kind_at(pc.toks, pc.idx) == 10 {
       pc.idx = pc.idx + 1
-      while cur(pc).kind != 11 and cur(pc).kind != 0 {
+      while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
         bt := cur(pc)
         mut bend := bt.start + bt.len
         ## #2051 — a literal sub-pattern is kept as its written span and counted; `p_lit_arms` rewrites it.
@@ -1244,7 +1255,7 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
         bnew := bnode(pc.arena, Bind(ns = bt.start, nl = bend - bt.start, next = Option.None))
         match btail { Some(bt0) => { deref(bt0).next = Option.Some(bnew) }; None => { bhead = Option.Some(bnew) } }
         btail = Option.Some(bnew)
-        if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }
+        if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }
       }
       pc.idx = pc.idx + 1
     }
@@ -1271,13 +1282,13 @@ parse_pat_alt := fn(in out pc : PC) -> ptr(mut Arm) {
     ## so the pattern on the line before has no `=>`. Refuse it here, located, rather than read the two
     ## lines as one range (`..=` is a continuing token and still joins).
     ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-    if cur(pc).kind == 31 {
+    if kind_at(pc.toks, pc.idx) == 31 {
       if tok_line_fresh(pc, pc.idx) {
         zrr := reject_here(pc, "selfhost: a line beginning with `..` does not continue the previous line (Grammar §2.6, SYN-12), so the match arm pattern before it has no `=>`; write the range on one line (`lo..hi`)")
       }
     }
-    if cur(pc).kind == 31 { pc.idx = pc.idx + 1; hi = pat_endpoint(pc); w = 5 }
-    else if cur(pc).kind == 37 { pc.idx = pc.idx + 1; hi = pat_endpoint(pc); w = 6 }
+    if kind_at(pc.toks, pc.idx) == 31 { pc.idx = pc.idx + 1; hi = pat_endpoint(pc); w = 5 }
+    else if kind_at(pc.toks, pc.idx) == 37 { pc.idx = pc.idx + 1; hi = pat_endpoint(pc); w = 6 }
   }
   dummy := newnode(pc.arena, Expr.Num(0, 0, 0))
   anode(pc.arena, Arm(wild = w, lit = lit, body = dummy, next = Option.None, vs = vs, vl = vl, binds_head = bhead, body_stmts = Option.None, hi = hi, braced = false))
@@ -1378,13 +1389,13 @@ at_pay_lit := fn(in out pc : PC) -> bool {
 }
 ## Is the cursor on `..` (31) or `..=` (37)?
 at_pat_range := fn(in out pc : PC) -> bool {
-  k := cur(pc).kind
+  k := kind_at(pc.toks, pc.idx)
   k == 31 or k == 37   ## kind-literal-ok: token kinds are lexer integers (#1910)
 }
 ## Step over one payload literal, or a range of two, and answer its source span's end.
 skip_pay_lit := fn(in out pc : PC) -> usize {
-  isstr := cur(pc).kind == 4       ## kind-literal-ok: token kinds are lexer integers (#1910)
-  if cur(pc).kind == 17 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `-`, as above
+  isstr := kind_at(pc.toks, pc.idx) == 4       ## kind-literal-ok: token kinds are lexer integers (#1910)
+  if kind_at(pc.toks, pc.idx) == 17 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `-`, as above
   pc.idx = pc.idx + 1
   if at_pat_range(pc) and not tok_line_fresh(pc, pc.idx) {
     if isstr {
@@ -1394,10 +1405,10 @@ skip_pay_lit := fn(in out pc : PC) -> usize {
     if not at_pay_lit(pc) {
       zr := reject_here(pc, "selfhost: a RANGE pattern needs a literal at both ends (Grammar §3.5)")
     }
-    if cur(pc).kind == 17 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `-`, as above
+    if kind_at(pc.toks, pc.idx) == 17 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `-`, as above
     pc.idx = pc.idx + 1
   }
-  k := cur(pc).kind
+  k := kind_at(pc.toks, pc.idx)
   if k != 9 and k != 11 and not tok_gap_has_newline(pc) {   ## kind-literal-ok: `,` and `)`, as above
     zn := reject_here(pc, "selfhost: a payload sub-pattern is one literal or one range `lo..hi`; what follows it does not belong to a pattern (Grammar §3.5)")
   }
@@ -1423,8 +1434,8 @@ pat_binds := fn(pc : PC, am : Arm) -> bool {
 ## Is the name token `i` the label of a written argument or field, `f(v = 1)`: `=` after it and `(` or
 ## `,` before it?
 tok_is_label := fn(pc : PC, i : usize) -> bool {
-  before := tok_at(pc, i - 1).kind
-  is_assign_tok(tok_at(pc, i + 1).kind) and (before == 10 or before == 9)   ## kind-literal-ok: lexer integers (#1910)
+  before := kind_at(pc.toks, i - 1)
+  is_assign_tok(kind_at(pc.toks, i + 1)) and (before == 10 or before == 9)   ## kind-literal-ok: lexer integers (#1910)
 }
 ## Do tokens `[from, to)` hold the name `[ns, ns+nl)`, other than as a member (`x.n`, `m::n`)?
 toks_name := fn(pc : PC, from : usize, to : usize, ns : usize, nl : usize) -> bool {
@@ -1432,7 +1443,7 @@ toks_name := fn(pc : PC, from : usize, to : usize, ns : usize, nl : usize) -> bo
   while i < to {
     t := tok_at(pc, i)
     ## kind-literal-ok: a name token not after `.` (22) or `::` (7); lexer integers (#1910)
-    if t.kind == 1 and tok_at(pc, i - 1).kind != 22 and tok_at(pc, i - 1).kind != 7 {
+    if t.kind == 1 and kind_at(pc.toks, i - 1) != 22 and kind_at(pc.toks, i - 1) != 7 {
       if span_same(pc.src, t.start, t.len, ns, nl) and not tok_is_label(pc, i) { return true }
     }
     i += 1
@@ -1617,7 +1628,7 @@ lit_cmp := fn(in out pc : PC, v : Bind) -> ptr(Expr) {
   va := newnode(pc.arena, Expr.Var(v.ns, v.nl))
   if not at_pat_range(pc) or tok_line_fresh(pc, pc.idx) { return newnode(pc.arena, Expr.Bin(20, va, lo)) }
   mut hop : u8 = 24                ## `<`: `..` is half-open
-  if cur(pc).kind == 37 { hop = 26 }   ## kind-literal-ok: `..=` is inclusive, `<=`; lexer integers (#1910)
+  if kind_at(pc.toks, pc.idx) == 37 { hop = 26 }   ## kind-literal-ok: `..=` is inclusive, `<=`; lexer integers (#1910)
   pc.idx = pc.idx + 1
   hi := p_bor(pc)
   vb := newnode(pc.arena, Expr.Var(v.ns, v.nl))
@@ -1630,7 +1641,7 @@ lit_cmp := fn(in out pc : PC, v : Bind) -> ptr(Expr) {
 lit_test := fn(in out pc : PC, la : LitArm, names : Option(ptr(mut Bind))) -> ptr(Expr) {
   pc.idx = la.pat
   ## the payload list opens at the first `(` of the pattern (a comptime `T.(v)` head is refused earlier)
-  while cur(pc).kind != 10 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `(`; lexer integers (#1910)
+  while kind_at(pc.toks, pc.idx) != 10 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `(`; lexer integers (#1910)
   pc.idx = pc.idx + 1
   mut acc : Option(ptr(Expr)) = Option.None
   mut b : Option(ptr(mut Bind)) = names
@@ -1644,7 +1655,7 @@ lit_test := fn(in out pc : PC, la : LitArm, names : Option(ptr(mut Bind))) -> pt
             None => { acc = Option.Some(one) }
           }
         } else { pc.idx = pc.idx + 1 }
-        if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `,`; lexer integers (#1910)
+        if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## kind-literal-ok: `,`; lexer integers (#1910)
         b = ast::bnd_next(q)
       }
       None => { break }
@@ -1734,7 +1745,7 @@ lit_group := fn(in out pc : PC, head : Option(ptr(mut LitArm)), am : Arm, form :
 lit_arms := fn(in out pc : PC, form : LitForm) -> Option(ptr(mut LitArm)) {
   mut head : Option(ptr(mut LitArm)) = Option.None
   mut tail : Option(ptr(mut LitArm)) = Option.None
-  while cur(pc).kind != 13 and cur(pc).kind != 0 {   ## kind-literal-ok: `}` and EOF; lexer integers (#1910)
+  while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {   ## kind-literal-ok: `}` and EOF; lexer integers (#1910)
     if tok_kw(pc, "comptime") {
       zt := reject_here(pc, "selfhost: a `comptime for` arm beside a LITERAL sub-pattern of a variant payload is not supported (compiler limitation, #2051)")
     }
@@ -1753,7 +1764,7 @@ lit_arms := fn(in out pc : PC, form : LitForm) -> Option(ptr(mut LitArm)) {
       tail = Option.Some(ln)
       if alts == 0 { first = Option.Some(ln) }
       alts += 1
-      more = cur(pc).kind == 35     ## kind-literal-ok: `|`; lexer integers (#1910)
+      more = kind_at(pc.toks, pc.idx) == 35     ## kind-literal-ok: `|`; lexer integers (#1910)
       if more { pc.idx = pc.idx + 1 }
     }
     pc.idx = pc.idx + 1             ## '=>'
@@ -1933,7 +1944,7 @@ is_mem_intrinsic := fn(pc : PC) -> bool {
   nm := str_at(pc.src + t0.start, t0.len)
   is_pd := str_eq(nm, "ptr") or str_eq(nm, "deref")
   if not is_pd { return false }
-  tok_at(pc, pc.idx + 1).kind == 10                      ## '('
+  kind_at(pc.toks, pc.idx + 1) == 10                      ## '('
 }
 
 ## GENERIC-STRUCT instantiation tier: is the cursor on a generic-struct CONSTRUCTION prefix
@@ -1953,8 +1964,8 @@ is_mem_intrinsic := fn(pc : PC) -> bool {
 GInst := struct { is_i : bool, after : usize }
 is_generic_inst := fn(pc : PC) -> GInst {
   nt := ntoks(pc)
-  if pc.idx + 1 >= nt or tok_at(pc, pc.idx).kind != 10 { return GInst(is_i = false, after = 0) }
-  if tok_at(pc, pc.idx + 1).kind == 11 { return GInst(is_i = false, after = 0) }   ## empty `()` — not a type app
+  if pc.idx + 1 >= nt or kind_at(pc.toks, pc.idx) != 10 { return GInst(is_i = false, after = 0) }
+  if kind_at(pc.toks, pc.idx + 1) == 11 { return GInst(is_i = false, after = 0) }   ## empty `()` — not a type app
   ## A generic TYPE-ARG list holds TYPES (identifiers) or — TYP-10 slice A — a comptime VALUE
   ## argument (an integer literal, `uint(192)`). A literal first token is NOT immediately an
   ## ordinary call `f(9)` anymore; it is decided AFTER the paren scan below: a literal-led group
@@ -1962,23 +1973,23 @@ is_generic_inst := fn(pc : PC) -> GInst {
   ## Without the remaining guard, a binding `q := f(9)` followed on the next line by a
   ## `(`-expression (`(q + 32)`) mis-parsed as `f(9)(q+32)` (the `(9)` taken as erased type-args,
   ## `(q+32)` as the call args) — dropping the `9` and the real args, a silent miscompile.
-  fak := tok_at(pc, pc.idx + 1).kind
+  fak := kind_at(pc.toks, pc.idx + 1)
   mut i := pc.idx
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 10 { depth = depth + 1 }
     else if k == 11 { depth = depth - 1; if depth == 0 { i = i + 1; break } }
     i += 1
   }
   ## `i` is just past the type-arg `)`; a generic-struct construction has a SECOND `(` here.
-  if i >= nt or tok_at(pc, i).kind != 10 { return GInst(is_i = false, after = 0) }
+  if i >= nt or kind_at(pc.toks, i) != 10 { return GInst(is_i = false, after = 0) }
   ## A LITERAL first argument (`uint(192)(words = …)`) — a comptime VALUE instantiation (TYP-10;
   ## a `comptime N : u64` type-function parameter). Admit it ONLY when the second `(` opens a
   ## struct literal (an `ident =` field pair) — the `f(9)` / next-line `(q + 32)` call shape has
   ## no `=` there, so the old miscompile guard keeps firing for it.
   if fak == 3 or fak == 39 or fak == 4 {
-    if i + 2 < nt and tok_at(pc, i + 1).kind == 1 and tok_at(pc, i + 2).kind == 21 {
+    if i + 2 < nt and kind_at(pc.toks, i + 1) == 1 and kind_at(pc.toks, i + 2) == 21 {
       return GInst(is_i = true, after = i)
     }
     return GInst(is_i = false, after = 0)
@@ -1994,17 +2005,17 @@ is_generic_inst := fn(pc : PC) -> GInst {
 GEnum := struct { is_g : bool, after : usize }
 is_generic_enum_ctor := fn(pc : PC) -> GEnum {
   nt := ntoks(pc)
-  if pc.idx >= nt or tok_at(pc, pc.idx).kind != 10 { return GEnum(is_g = false, after = 0) }
+  if pc.idx >= nt or kind_at(pc.toks, pc.idx) != 10 { return GEnum(is_g = false, after = 0) }
   ## An EMPTY paren group `()` is NEVER a generic type application — a generic type needs ≥1 type
   ## argument (`Result(T,E)`, `Option(T)`). So `mk().sum()` is a call-then-method, not `mk` applied to
   ## zero type args; bail so the head parses as an ordinary `Call` (then p_field's UFCS path). This is
   ## exact (not a heuristic): a zero-arity generic instantiation has no meaning in the grammar.
-  if pc.idx + 1 < nt and tok_at(pc, pc.idx + 1).kind == 11 { return GEnum(is_g = false, after = 0) }
+  if pc.idx + 1 < nt and kind_at(pc.toks, pc.idx + 1) == 11 { return GEnum(is_g = false, after = 0) }
   ## paren-balance from the opening `(` to its matching `)`
   mut i := pc.idx
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 10 { depth = depth + 1 }
     else if k == 11 { depth = depth - 1; if depth == 0 { i = i + 1; break } }
     i += 1
@@ -2016,7 +2027,7 @@ is_generic_enum_ctor := fn(pc : PC) -> GEnum {
   ## a non-enum `Foo(x).bar`. WITHOUT the nullary form a `G(T).None` argument sized as a scalar Field
   ## (the disc) → a by-ref enum param received the disc VALUE as its pointer → NULL deref.
   if i + 1 >= nt { return GEnum(is_g = false, after = 0) }
-  ok := tok_at(pc, i).kind == 22 and tok_at(pc, i + 1).kind == 1
+  ok := kind_at(pc.toks, i) == 22 and kind_at(pc.toks, i + 1) == 1
   GEnum(is_g = ok, after = i)
 }
 
@@ -2092,7 +2103,7 @@ bitcast_two_args := fn(pc : PC) -> bool {
   mut depth : usize = 0
   mut commas : usize = 0
   loop {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 0 { return false }                                 ## kind-literal-ok: lexer token kinds (EOF) have no named form
     if k == 10 or k == 12 or k == 14 { depth += 1 }            ## kind-literal-ok: `(` `{` `[`
     else if k == 11 or k == 13 or k == 15 {                    ## kind-literal-ok: `)` `}` `]`
@@ -2340,7 +2351,7 @@ p_struct_lit := fn(in out pc : PC, hs : usize, hn : usize, rec : i64) -> ptr(mut
   mut fitail : Option(ptr(mut FInit)) = Option.None
   outer_package := P_IN_PACKAGE
   if P_MANIFEST_VALUE.known and P_MANIFEST_VALUE.at == hs { P_IN_PACKAGE = true }
-  while cur(pc).kind != 11 and cur(pc).kind != 0 {
+  while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
     fnm := cur(pc)                ## the field NAME token (span used to resolve its decl index)
     pc.idx = pc.idx + 1           ## field name
     pc.idx = pc.idx + 1           ## '='
@@ -2348,7 +2359,7 @@ p_struct_lit := fn(in out pc : PC, hs : usize, hn : usize, rec : i64) -> ptr(mut
     finew := finode(pc.arena, FInit(fs = fnm.start, fl = fnm.len, e = fe, next = Option.None))
     match fitail { Some(ft0) => { deref(ft0).next = Option.Some(finew) }; None => { fihead = Option.Some(finew) } }
     fitail = Option.Some(finew)
-    if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between fields
+    if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ',' between fields
   }
   P_IN_PACKAGE = outer_package
   pc.idx = pc.idx + 1             ## ')'
@@ -2681,7 +2692,7 @@ p_value_arm := fn(in out pc : PC) -> VBody {
 ## element (#1141).
 SBody := struct { stmts : Option(ptr(mut Stmt)), braced : bool }
 p_stmt_arm := fn(in out pc : PC) -> SBody {
-  if cur(pc).kind == 12 {             ## kind-literal-ok: '{', the bracket kinds as in p_factor
+  if kind_at(pc.toks, pc.idx) == 12 {             ## kind-literal-ok: '{', the bracket kinds as in p_factor
     pc.idx = pc.idx + 1               ## '{'
     l : Option(ptr(mut Stmt)) = p_stmts(pc)
     pc.idx = pc.idx + 1               ## '}'
@@ -2756,7 +2767,7 @@ p_after_block := fn(pc : PC, i : usize) -> usize {
   mut group : usize = 0
   mut braces : usize = 0
   while j < nt {
-    k := usize(tok_at(pc, j).kind)
+    k := usize(kind_at(pc.toks, j))
     ## kind-literal-ok: the bracket kinds `(` 10 `)` 11 `{` 12 `}` 13 `[` 14 `]` 15, as in p_factor
     if k == 10 or k == 14 { group = group + 1 }
     ## kind-literal-ok: as above
@@ -2785,23 +2796,23 @@ p_tail_construct := fn(pc : PC) -> bool {
     }
     if not total { return false }
   } else {
-    if cur(pc).kind == 33 { j = j + 5 }   ## kind-literal-ok: `@`, the head of `@label(name)`
+    if kind_at(pc.toks, pc.idx) == 33 { j = j + 5 }   ## kind-literal-ok: `@`, the head of `@label(name)`
     ## kind-literal-ok: '{', the bracket kinds as in p_factor
-    if not (tok_kw_at(pc, j, "match") or tok_kw_at(pc, j, "loop") or tok_kw_at(pc, j, "unchecked") or tok_at(pc, j).kind == 12) { return false }
+    if not (tok_kw_at(pc, j, "match") or tok_kw_at(pc, j, "loop") or tok_kw_at(pc, j, "unchecked") or kind_at(pc.toks, j) == 12) { return false }
     j = p_after_block(pc, j)
   }
   nt := ntoks(pc)
-  while j < nt and tok_at(pc, j).kind == 30 { j += 1 }   ## kind-literal-ok: ';'
-  j < nt and tok_at(pc, j).kind == 13                    ## kind-literal-ok: '}'
+  while j < nt and kind_at(pc.toks, j) == 30 { j += 1 }   ## kind-literal-ok: ';'
+  j < nt and kind_at(pc.toks, j) == 13                    ## kind-literal-ok: '}'
 }
 ## Is an arm's body the block under the cursor? `{ a } + b` is an expression that begins with a block:
 ## after an arm's block comes a separator, the end, or the next pattern. A `-` heads a pattern only on a line of
 ## its own (Grammar §2.6); on the block's line it subtracts.
 p_arm_block := fn(pc : PC) -> bool {
-  if cur(pc).kind != 12 { return false }   ## kind-literal-ok: '{'
+  if kind_at(pc.toks, pc.idx) != 12 { return false }   ## kind-literal-ok: '{'
   j := p_after_block(pc, pc.idx)
   if j >= ntoks(pc) { return true }
-  k := usize(tok_at(pc, j).kind)
+  k := usize(kind_at(pc.toks, j))
   if k == 2 { return tok_kw_at(pc, j, "comptime") }   ## kind-literal-ok: a keyword
   if k == 17 { return tok_line_fresh(pc, j) }         ## kind-literal-ok: `-`
   ## kind-literal-ok: EOF ident int str `,` `}` `;` char — the ends of an arm and the heads of a pattern
@@ -2815,15 +2826,15 @@ p_vbody := fn(in out pc : PC) -> VBody {
   mut head : Option(ptr(mut Stmt)) = Option.None
   mut tail : Option(ptr(mut Stmt)) = Option.None
   mut val : Option(ptr(mut Expr)) = Option.None
-  while cur(pc).kind != 13 and cur(pc).kind != 0 {   ## kind-literal-ok: '}' and EOF
-    if cur(pc).kind == 30 { pc.idx = pc.idx + 1; continue }   ## kind-literal-ok: ';'
+  while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {   ## kind-literal-ok: '}' and EOF
+    if kind_at(pc.toks, pc.idx) == 30 { pc.idx = pc.idx + 1; continue }   ## kind-literal-ok: ';'
     mut s : Option(ptr(mut Stmt)) = Option.None
     if stmt_starts(pc) and not p_tail_construct(pc) {
       s = Option.Some(p_stmt(pc))
     } else {
       e := p_or(pc)
-      while cur(pc).kind == 30 { pc.idx = pc.idx + 1 }        ## kind-literal-ok: ';'
-      if cur(pc).kind == 13 {                                 ## kind-literal-ok: '}'
+      while kind_at(pc.toks, pc.idx) == 30 { pc.idx = pc.idx + 1 }        ## kind-literal-ok: ';'
+      if kind_at(pc.toks, pc.idx) == 13 {                                 ## kind-literal-ok: '}'
         s = p_never_stmt(pc, e)
         match s { Some(ns) => {}; None => { val = Option.Some(e) } }
       } else {
@@ -2848,7 +2859,7 @@ p_vbody := fn(in out pc : PC) -> VBody {
       }
     }
     None => {
-      if cur(pc).kind == 0 {          ## kind-literal-ok: EOF
+      if kind_at(pc.toks, pc.idx) == 0 {          ## kind-literal-ok: EOF
         zeo := reject_eof(pc, "selfhost: the input ends inside a block that is a VALUE - its `}` is missing (a truncated file, a partial copy, or a bad merge)")
       }
       if not p_last_diverges(tail) {
@@ -2892,7 +2903,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## `x := match y { 1 =>`, `x : u64 =` and `x : ptr(` ALL exited 139 with no message and no
     ## position: one defect wearing sixteen faces. A value is mandatory wherever this is entered, so
     ## end-of-input here is a located reject, at the token that demanded the value.
-    if cur(pc).kind == 0 {
+    if kind_at(pc.toks, pc.idx) == 0 {
       zfe := reject_eof(pc, "selfhost: the input ends where a VALUE was required - a `:=`/`=` needs its value, a binary or unary operator needs its right operand, and `if`/`while`/`match`/`for` need their subject; the file stops before it (a truncated file, a partial copy, or a bad merge)")
     }
     ## A leading `-` (kind 17) is UNARY negation `-x` (a negative literal `-1`, or `-expr`). The lean
@@ -2912,7 +2923,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## the prefix (`-a * b` stays `(0 - a) * b`, `-a + b` stays `(0 - a) + b`); and because `p_field`
     ## re-enters `p_factor` for its primary, a nested prefix (`- -a`, `-~a[i]`) still parses, which is
     ## the `unary-expr` right-recursion of the same production.
-    if cur(pc).kind == 17 {
+    if kind_at(pc.toks, pc.idx) == 17 {
       umstart := cur(pc).start
       pc.idx = pc.idx + 1
       ## The token that FOLLOWS the `-`, captured before `p_field` consumes it: the fold below
@@ -2993,7 +3004,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## `postfix-expr`, and §4 level 1 (postfix) binds tighter than level 2 (unary prefix), so
     ## `~a[i]` is `~(a[i])` and `~p.b` is `~(p.b)`. With `p_factor` here, `~a[i]` parsed as `(~a)[i]`
     ## and indexed a nameless `Bin` base — `emit_index_addr`'s untyped tail, frame slot 0 (#419).
-    if cur(pc).kind == 46 {
+    if kind_at(pc.toks, pc.idx) == 46 {
       pc.idx = pc.idx + 1
       tinner := p_field(pc)
       tones := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
@@ -3021,7 +3032,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## The BLOCK form `unchecked { … }` in value position keeps the `p_factor` path: a braced
       ## region has no postfix step to reach for, and routing it through `p_field` unchanged would
       ## only add a token peek. Keeping it here makes the region form byte-identical by construction.
-      if cur(pc).kind == 12 {
+      if kind_at(pc.toks, pc.idx) == 12 {
         ubinner := p_factor(pc)
         return newnode(pc.arena, Expr.Unchecked(ubinner))
       }
@@ -3038,47 +3049,47 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## stepped over whatever was there (the EOF sentinel included) and the param loop then exited at
       ## once, yielding a well-formed-looking lambda with no parameters. Same guard, same reason, as
       ## the top-level fn decl in `parse_decl`.
-      if cur(pc).kind != 10 {
+      if kind_at(pc.toks, pc.idx) != 10 {
         zlp := reject_here(pc, "selfhost: `fn` must be followed by a PARAMETER LIST `(...)` - the input ends or continues with something else (a truncated file, a partial copy, or a bad merge)")
       }
       llparen := cur(pc).start            ## the `(` that opens the list (for the unclosed reject)
       pc.idx = pc.idx + 1                 ## '('
       mut lphead : Option(ptr(mut Param)) = Option.None
       mut lptail : Option(ptr(mut Param)) = Option.None
-      while cur(pc).kind != 11 and cur(pc).kind != 0 {
+      while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
         zlm := reject_mut_param(pc)
         zul := reject_lone_underscore(pc, pc.idx)
         lpn := cur(pc); pc.idx = pc.idx + 1     ## param name
         pc.idx = pc.idx + 1                     ## ':'
         lpt := cur(pc)                          ## type head token
-        while cur(pc).kind != 9 and cur(pc).kind != 11 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 }
+        while kind_at(pc.toks, pc.idx) != 9 and kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 }
         lpnew := pnode(pc.arena, Param(ns = lpn.start, nl = lpn.len, next = Option.None, ts = lpt.start, tl = lpt.len, pmode = 0, pps = 0, ppl = 0))
         match lptail { Some(lt0) => { deref(lt0).next = Option.Some(lpnew) }; None => { lphead = Option.Some(lpnew) } }
         lptail = Option.Some(lpnew)
-        if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ','
+        if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ','
       }
       ## The list MUST be closed by `)` — see the top-level fn decl for why this is reported as the
       ## UNBALANCED class rather than as a missing body.
-      if cur(pc).kind != 11 {
+      if kind_at(pc.toks, pc.idx) != 11 {
         zll := reject_at(pc, "selfhost: the input ends inside an unclosed `(`, `{` or `[` - the parser reached end-of-input while a group was still open, so this declaration and everything after it is NOT part of the program (a truncated file, a partial copy, or a bad merge); close the group", llparen)
       }
       pc.idx = pc.idx + 1                 ## ')'
       mut lrt := Token(kind = 0, start = 0, len = 0)
-      if cur(pc).kind == 6 {              ## '->'
+      if kind_at(pc.toks, pc.idx) == 6 {              ## '->'
         pc.idx = pc.idx + 1
         ## `->` must be followed by a RETURN TYPE. At EOF `lrt` captured the zero-length EOF sentinel
         ## and the residue skip below ran off the end.
-        if cur(pc).kind == 0 {
+        if kind_at(pc.toks, pc.idx) == 0 {
           zla := reject_eof(pc, "selfhost: a `->` must be followed by a RETURN TYPE - the input ends after it (a truncated file, a partial copy, or a bad merge)")
         }
         lrt = cur(pc)
         ## STOP the residue skip at a `:=` (kind 5) as well. A return type never contains one, but the
         ## NEXT DECLARATION does — and without this stop a lambda truncated after its signature scanned
         ## forward over the following declarations until it found SOME `{`, silently swallowing them.
-        while cur(pc).kind != 12 and cur(pc).kind != 0 and cur(pc).kind != 5 { pc.idx = pc.idx + 1 }
+        while kind_at(pc.toks, pc.idx) != 12 and kind_at(pc.toks, pc.idx) != 0 and kind_at(pc.toks, pc.idx) != 5 { pc.idx = pc.idx + 1 }
       }
       ## The body MUST open with `{`.
-      if cur(pc).kind != 12 {
+      if kind_at(pc.toks, pc.idx) != 12 {
         zlb := reject_here(pc, "selfhost: a `fn` SIGNATURE must be followed by a braced BODY `{ ... }` - the input ends or continues with something else, so this function has no body (a truncated file, a partial copy, or a bad merge)")
       }
       pc.idx = pc.idx + 1                 ## '{'
@@ -3086,15 +3097,15 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       mut lstail : Option(ptr(mut Stmt)) = Option.None
       mut lbody := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
       ltail := P_TAIL                     ## the function around the lambda
-      while cur(pc).kind != 13 and cur(pc).kind != 0 {
-        if cur(pc).kind == 30 { pc.idx = pc.idx + 1 }
+      while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
+        if kind_at(pc.toks, pc.idx) == 30 { pc.idx = pc.idx + 1 }
         else if elem_starts(pc, lrt.len != 0) {
           ls := p_stmt(pc)
           match lstail { Some(lt0) => { set_stmt_next(pc.arena, stmt_last(lt0), Option.Some(ls)) }; None => { lshead = Option.Some(ls) } }
           lstail = Option.Some(ls)
         } else {
           le := p_result(pc)
-          if cur(pc).kind == 13 or cur(pc).kind == 0 { lbody = le }
+          if kind_at(pc.toks, pc.idx) == 13 or kind_at(pc.toks, pc.idx) == 0 { lbody = le }
           else {
             les := snode(pc.arena, Stmt.ExprStmt(le, Option.None))
             match lstail { Some(lt0) => { set_stmt_next(pc.arena, stmt_last(lt0), Option.Some(les)) }; None => { lshead = Option.Some(les) } }
@@ -3110,8 +3121,8 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## `total := loop { … break v … }` (and the labeled `total := @label(outer) loop { … }`). The body is
     ## a statement list; a `break <expr>` inside delivers the loop's value (lower marks the frame
     ## value-bearing). `while`/`for` are statement-only for a value (§7.2), so only `loop` is here.
-    if (cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label")) or tok_kw(pc, "loop") {
-      if cur(pc).kind == 33 {
+    if (kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label")) or tok_kw(pc, "loop") {
+      if kind_at(pc.toks, pc.idx) == 33 {
         pc.idx = pc.idx + 2               ## '@' 'label'
         pc.idx = pc.idx + 1               ## '('
         lnm := cur(pc); pc.idx = pc.idx + 1
@@ -3142,7 +3153,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## the pre-fix compiler for the tail form and rc 139 mid-file. An expression-`if` always has a
       ## braced then-branch (`if_is_stmt_form` routed the statement spelling elsewhere), so this
       ## cannot reject anything the grammar admits.
-      if cur(pc).kind != 12 {
+      if kind_at(pc.toks, pc.idx) != 12 {
         zif := reject_here(pc, "selfhost: an `if` CONDITION must be followed by a braced branch `{ ... }` - the input ends or continues with something else, so the condition has no body (a truncated file, a partial copy, or a bad merge)")
       }
       lbl_push_block()
@@ -3163,7 +3174,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         eif := p_factor(pc)
         return p_value_if(pc, cond, then, vbody_of(pc, eif), lbl_pop_block())
       }
-      if cur(pc).kind != 12 {   ## kind-literal-ok: '{', the bracket kinds as in p_factor
+      if kind_at(pc.toks, pc.idx) != 12 {   ## kind-literal-ok: '{', the bracket kinds as in p_factor
         zeb := reject_here(pc, "selfhost: an `else` must be followed by a braced branch `{ ... }` or an `if` (Control Flow §4)")
       }
       els := p_vbody(pc)
@@ -3179,7 +3190,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## pre-fix compiler, `x := match` as a MIDDLE line left `main` undeclared and yet `check`
       ## returned 0 — the build only failed at LINK time with `undefined reference to ...__main`.
       ## That silent `check` is exactly the outcome I11 forbids.
-      if cur(pc).kind != 12 {
+      if kind_at(pc.toks, pc.idx) != 12 {
         zmt := reject_here(pc, "selfhost: a `match` SUBJECT must be followed by a braced arm list `{ ... }` - the input ends or continues with something else, so the match has no arms (a truncated file, a partial copy, or a bad merge)")
       }
       pc.idx = pc.idx + 1                 ## '{'
@@ -3189,7 +3200,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       mut armt : Option(ptr(mut Arm)) = Option.None
       mut ablocks := false                ## an arm body needs the match's loop (`p_value_match`)
       lbl_push_block()
-      while cur(pc).kind != 13 and cur(pc).kind != 0 {
+      while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
         mut w : u8 = 0
         mut lit := 0
         mut vs := 0
@@ -3214,15 +3225,15 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           pc.idx = pc.idx + 1                 ## '('
           pc.idx = pc.idx + 1                 ## the comptime var
           pc.idx = pc.idx + 1                 ## ')'
-          if cur(pc).kind == 10 {
+          if kind_at(pc.toks, pc.idx) == 10 {
             pc.idx = pc.idx + 1               ## '(' payload bindings
-            while cur(pc).kind != 11 and cur(pc).kind != 0 {
+            while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
               bt := cur(pc); pc.idx = pc.idx + 1
               bnew := bnode(pc.arena, Bind(ns = bt.start, nl = bt.len, next = Option.None))
               match btail { Some(bt0) => { deref(bt0).next = Option.Some(bnew) }; None => { bhead = Option.Some(bnew) } }
               btail = Option.Some(bnew)
               bn += 1
-              if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }
+              if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }
             }
             pc.idx = pc.idx + 1               ## ')'
           }
@@ -3252,7 +3263,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         ## OR-pattern `p | q | … => body` (§5.4): the `|`-separated alternatives share ONE body — pure
         ## surface sugar expanded to one arm per alternative (below). v1 alternatives do NOT bind: a
         ## binding alternative is ill-formed (fail loud, never a silent miscompile).
-        while cur(pc).kind == 35 {
+        while kind_at(pc.toks, pc.idx) == 35 {
           pc.idx = pc.idx + 1              ## '|'
           isor = true
           altn := parse_pat_alt(pc)
@@ -3326,12 +3337,12 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## An ARRAY literal `[e0, e1, …, eN]` (kinds: 14 `[`, 15 `]`, 9 `,`). The elements are
     ## parsed into an arena-linked `Arg` list (the same machinery a call's args use). Lower
     ## binds a frame region of N words and stores each element; element `i` at offset `i*8`.
-    if cur(pc).kind == 14 {
+    if kind_at(pc.toks, pc.idx) == 14 {
       pc.idx = pc.idx + 1                 ## '['
       mut nel := 0
       mut ehead : Option(ptr(mut Arg)) = Option.None
       mut etail : Option(ptr(mut Arg)) = Option.None
-      while cur(pc).kind != 15 and cur(pc).kind != 0 {
+      while kind_at(pc.toks, pc.idx) != 15 and kind_at(pc.toks, pc.idx) != 0 {
         ee := p_or(pc)
         enew := gnode(pc.arena, Arg(e = ee, next = Option.None))
         match etail {
@@ -3345,16 +3356,16 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         }
         etail = Option.Some(enew)
         nel += 1
-        if cur(pc).kind == 9 {
+        if kind_at(pc.toks, pc.idx) == 9 {
           pc.idx = pc.idx + 1                           ## ',' between elements
-        } else if cur(pc).kind == 30 {
+        } else if kind_at(pc.toks, pc.idx) == 30 {
           ## The `[e ; n]` FILL form (a `;`, kind 30, after the FIRST element). `n` must be an
           ## integer LITERAL (kind 3). Desugar to `[e, e, …, e]` (n copies) right here — reusing
           ## the `ArrayLit` node + lowering with ZERO codegen/AST change (fixpoint-safe: `src/`
           ## uses no fill form). All copies share the single element node `ee` (each just re-emits
           ## it — fine for the constant fills the stdlib uses, e.g. `[0; 256]`). P3.
           pc.idx = pc.idx + 1                           ## ';'
-          if cur(pc).kind != 3 { panic("selfhost: array-fill count must be an integer literal") }
+          if kind_at(pc.toks, pc.idx) != 3 { panic("selfhost: array-fill count must be an integer literal") }
           filln := int_at(pc)
           pc.idx = pc.idx + 1                           ## the count literal
           if filln == 0 {
@@ -3385,7 +3396,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         } else if tok_gap_has_newline(pc) {
           ## Grammar §2 item-sep: the lexer drops newline tokens, so consume no token here. A
           ## plain space remains invalid and continues to the located malformed-array reject.
-        } else if cur(pc).kind != 15 and cur(pc).kind != 0 {
+        } else if kind_at(pc.toks, pc.idx) != 15 and kind_at(pc.toks, pc.idx) != 0 {
           ## After an element only `,`, `;`, `]`, or a source newline is valid. Anything else is a
           ## malformed array literal — emit a clean diagnostic instead of calling `p_or` on the stray
           ## token, which would drift the cursor and mis-parse the rest.
@@ -3395,7 +3406,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       pc.idx = pc.idx + 1                 ## ']'
       return newnode(pc.arena, Expr.ArrayLit(nel, ehead))
     }
-    k := cur(pc).kind
+    k := kind_at(pc.toks, pc.idx)
     if k == 3 {
       nt := cur(pc)
       v := int_at(pc)
@@ -3472,12 +3483,12 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## §160 / Assembly §9). The single argument MUST be a string LITERAL (a comptime-known path);
       ## the file is read+baked here at parse time (see `embed_strlit`). Recognized like `bitcast`
       ## (an OP-1 prelude word-function, not a keyword), so it never sees a run-time value.
-      if str_eq(lx, "embed") and cur(pc).kind == 10 {
+      if str_eq(lx, "embed") and kind_at(pc.toks, pc.idx) == 10 {
         pc.idx = pc.idx + 1               ## '('
-        if cur(pc).kind != 4 { panic("selfhost: embed requires a string-literal path argument") }
+        if kind_at(pc.toks, pc.idx) != 4 { panic("selfhost: embed requires a string-literal path argument") }
         pt := cur(pc)
         pc.idx = pc.idx + 1               ## the string-literal path
-        if cur(pc).kind != 11 { panic("selfhost: embed takes exactly one string-literal argument") }
+        if kind_at(pc.toks, pc.idx) != 11 { panic("selfhost: embed takes exactly one string-literal argument") }
         pc.idx = pc.idx + 1               ## ')'
         return embed_strlit(pc, pt.start + 1, pt.len - 2)
       }
@@ -3497,7 +3508,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## #1718: only the two-argument shape, and beside a program-declared `bitcast` (`prog_bitcast_here`)
       ## only when the first argument is a type (`bitcast_type_first`); otherwise the call falls through
       ## to the ordinary call parse below.
-      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and cur(pc).kind == 10 and bitcast_two_args(pc) and (not prog_bitcast_here(pc) or bitcast_type_first(pc)) {
+      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and kind_at(pc.toks, pc.idx) == 10 and bitcast_two_args(pc) and (not prog_bitcast_here(pc) or bitcast_type_first(pc)) {
         pc.idx = pc.idx + 1               ## '('
         mut bdepth := 0
         mut sawptr := false               ## the target head is `ptr`
@@ -3507,10 +3518,10 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         mut htl := 0
         mut tgt_s := cur(pc).start         ## FULL target-type span start (first target token)
         mut tgt_e := cur(pc).start         ## …and end (updated to the last token before the `,`)
-        while cur(pc).kind != 0 and not (cur(pc).kind == 9 and bdepth == 0) {
-          if cur(pc).kind == 10 { bdepth = bdepth + 1 }
-          else if cur(pc).kind == 11 { bdepth = bdepth - 1 }
-          else if cur(pc).kind == 1 {
+        while kind_at(pc.toks, pc.idx) != 0 and not (kind_at(pc.toks, pc.idx) == 9 and bdepth == 0) {
+          if kind_at(pc.toks, pc.idx) == 10 { bdepth = bdepth + 1 }
+          else if kind_at(pc.toks, pc.idx) == 11 { bdepth = bdepth - 1 }
+          else if kind_at(pc.toks, pc.idx) == 1 {
             if bdepth == 0 and htl == 0 { hts = cur(pc).start; htl = cur(pc).len }
             if bdepth == 0 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "ptr") { sawptr = true }
             else if bdepth == 1 and sawptr { pps = cur(pc).start; ppl = cur(pc).len }
@@ -3600,7 +3611,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       mut jla := pc.idx
       mut tseg_start := t.start
       mut tseg_len := t.len
-      while tok_at(pc, jla).kind == 7 and tok_at(pc, jla + 1).kind == 1 {
+      while kind_at(pc.toks, jla) == 7 and kind_at(pc.toks, jla + 1) == 1 {
         seg := tok_at(pc, jla + 1)
         tseg_start = seg.start
         tseg_len = seg.len
@@ -3611,13 +3622,13 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## a bare `Var`, and the orphan `::` was absorbed by the decl-level alias lookahead — the
     ## declaration was accepted with a nonsense alias span and the truncation vanished (measured: the
     ## tail form built rc 0 and ran to 42). Reject it located, at the `::`.
-    if tok_at(pc, jla).kind == 7 and tok_at(pc, jla + 1).kind == 0 {
+    if kind_at(pc.toks, jla) == 7 and kind_at(pc.toks, jla + 1) == 0 {
       zpe := reject_eof(pc, "selfhost: a `::` must be followed by a path SEGMENT name - the input ends after it, so this qualified path is incomplete (a truncated file, a partial copy, or a bad merge)")
     }
     ## `a::f` then a line beginning with `(`: a fresh statement, not a call (Grammar §2.6, SYN-12).
     mut qcall := false
     ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-    if jla > pc.idx and tok_at(pc, jla).kind == 10 { qcall = true }
+    if jla > pc.idx and kind_at(pc.toks, jla) == 10 { qcall = true }
     if qcall {
       if tok_line_fresh(pc, jla) { qcall = false }
     }
@@ -3629,7 +3640,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         ## bare path, by an `=` (kind 21) after the first field-name ident. The `StructLit` keeps the
         ## TAIL span `Type`; the layout recovers the head from the source `::` before it
         ## (`lower_layout::type_path_head`) and resolves it (#1751).
-        is_qstruct := cur(pc).kind == 1 and tok_at(pc, pc.idx + 1).kind == 21
+        is_qstruct := kind_at(pc.toks, pc.idx) == 1 and kind_at(pc.toks, pc.idx + 1) == 21
         if is_qstruct {
           ## #1751, #1929: the head path is resolved to ONE struct (through module and type aliases,
           ## `struct_rec_of_head`) and the named fields are bound by name like a bare head's. A path that
@@ -3644,7 +3655,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         mut qn := 0
         mut qhead : Option(ptr(mut Arg)) = Option.None
         mut qtail : Option(ptr(mut Arg)) = Option.None
-        while cur(pc).kind != 11 and cur(pc).kind != 0 {
+        while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
           qe := p_or(pc)
           qnew := gnode(pc.arena, Arg(e = qe, next = Option.None))
           match qtail {
@@ -3658,7 +3669,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           }
           qtail = Option.Some(qnew)
           qn += 1
-          if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between args
+          if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ',' between args
         }
         pc.idx = pc.idx + 1               ## ')'
         return newnode(pc.arena, Expr.Call(t.start, callee_len, qn, qhead))
@@ -3700,7 +3711,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## Do not consume that group as call arguments. Ordinary `name(args)` remains unchanged; the
       ## balanced-group lookahead only classifies a group whose following token is a binding operator.
       mut is_call := false
-      if cur(pc).kind == 10 and paren_group_is_binding(pc) == false { is_call = true }
+      if kind_at(pc.toks, pc.idx) == 10 and paren_group_is_binding(pc) == false { is_call = true }
       ## A `(` that begins a fresh line opens a NEW statement, not this name's argument list (Grammar
       ## §2.6, SYN-12: `(` is not a continuing token).
       if is_call {
@@ -3722,8 +3733,8 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         ## struct, never a same-named 0-arg function — a real call stays a call (`struct_rec_of < 0`), and
         ## a generic instantiation `Vec(u64)` never reaches here with empty parens (is_generic_inst skips
         ## its type-args; a generic struct is a `fn`, kind-1, absent from the kind-2 struct table).
-        is_struct := (cur(pc).kind == 1 and tok_at(pc, pc.idx + 1).kind == 21)
-                     or (cur(pc).kind == 11 and struct_rec_of_head(pc, t.start, t.len) >= 0)
+        is_struct := (kind_at(pc.toks, pc.idx) == 1 and kind_at(pc.toks, pc.idx + 1) == 21)
+                     or (kind_at(pc.toks, pc.idx) == 11 and struct_rec_of_head(pc, t.start, t.len) >= 0)
         if is_struct {
           ## `field = expr` pairs are collected into a transient `FInit` list (each carrying the field
           ## NAME span), then REORDERED into the struct's DECLARATION order (by-name construction,
@@ -3735,7 +3746,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         mut nargs := 0
         mut ahead : Option(ptr(mut Arg)) = Option.None
         mut atail : Option(ptr(mut Arg)) = Option.None
-        while cur(pc).kind != 11 and cur(pc).kind != 0 {
+        while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
           ae := p_or(pc)
           anew := gnode(pc.arena, Arg(e = ae, next = Option.None))
           match atail {
@@ -3749,7 +3760,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
           }
           atail = Option.Some(anew)
           nargs += 1
-          if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between args
+          if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ',' between args
         }
         pc.idx = pc.idx + 1               ## ')'
         return newnode(pc.arena, Expr.Call(t.start, t.len, nargs, ahead))
@@ -3757,7 +3768,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       return newnode(pc.arena, Expr.Var(t.start, t.len))
     }
     ## a block in value position (`x := { s; e }`, an `unchecked { … }` region)
-    if cur(pc).kind == 12 { return p_vblock(pc) }   ## kind-literal-ok: '{', the bracket kinds as here
+    if kind_at(pc.toks, pc.idx) == 12 { return p_vblock(pc) }   ## kind-literal-ok: '{', the bracket kinds as here
     ## '(' expr ')'  — a parenthesized expression, OR a TUPLE literal `(a, b, …)` (a `,` follows the
     ## first element). A tuple is an N-word aggregate, so it is built as an `ArrayLit` (the same node
     ## as `[a, b]`) and reuses the array machinery — element `N` is read by the `t.N` postfix
@@ -3765,7 +3776,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## pointer tuple elements are supported (a struct/str element would need a strided layout).
     pc.idx = pc.idx + 1                                    ## '('
     e := p_or(pc)
-    if cur(pc).kind == 9 {
+    if kind_at(pc.toks, pc.idx) == 9 {
       ## TUPLE literal — collect `e` plus the comma-separated rest into an `Arg` list + ArrayLit,
       ## mirroring the `[a, b]` array-literal loop EXACTLY (the first element flows through the same
       ## append path, ehead starts 0).
@@ -3787,7 +3798,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
         }
         etail = Option.Some(enew)
         nel += 1
-        if cur(pc).kind == 9 {
+        if kind_at(pc.toks, pc.idx) == 9 {
           pc.idx = pc.idx + 1                              ## ','
           cure = p_or(pc)
         } else {
@@ -3801,7 +3812,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## unconditional (the grammar guarantees it on a well-formed group), but several enclosing pattern /
     ## arm parsers re-enter here on a partly-consumed group and leave the cursor elsewhere; the trailing
     ## reject only trusts a group that actually closed.
-    isclose := cur(pc).kind == 11
+    isclose := kind_at(pc.toks, pc.idx) == 11
     pc.idx = pc.idx + 1                                    ## ')'
     ## FN-6 — a PARENTHESIZED expression IMMEDIATELY APPLIED, `(<expr>)(args)`: an IIFE
     ## `(fn(…){…})(args)` or a parenthesized name `(add1)(41)`. NOT representable — `Expr::Call`
@@ -3812,7 +3823,7 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     ## bind the callee to a name first (`g := <expr>` then `g(args)` — the working indirect-call path).
     ## The lexer emits NO newline tokens, so the `(` opening a following destructure binding
     ## (`(A, B) := m`) abuts this expression: that group is excluded (`paren_group_is_binding`).
-    if cur(pc).kind == 10 {
+    if kind_at(pc.toks, pc.idx) == 10 {
       mut pskip := paren_group_is_binding(pc)
       if isclose == false { pskip = true }
       padj := tok_adjacent(pc, pc.idx)
@@ -3855,35 +3866,35 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
     ## STILL LIVE, though `p_factor`'s parenthesized-callee reject now catches the usual spelling first:
     ## that one requires the `(` to be ADJACENT to the closing `)`, so a spaced `(fn(…){…}) (args)` still
     ## arrives here and is rejected with this message.
-    if cur(pc).kind == 10 {
+    if kind_at(pc.toks, pc.idx) == 10 {
       if expr_is_lambda(base) { panic("selfhost: FN-6 — an immediately-invoked function value `(fn(...){...})(...)` is unsupported; bind it to a name first") }
     }
-    while cur(pc).kind == 22 or cur(pc).kind == 14 or cur(pc).kind == 32 {
+    while kind_at(pc.toks, pc.idx) == 22 or kind_at(pc.toks, pc.idx) == 14 or kind_at(pc.toks, pc.idx) == 32 {
       ## A `[` that begins a fresh line opens a NEW statement (an array literal), not an index of this
       ## base (Grammar §2.6, SYN-12: `[` is not a continuing token).
       ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-      if cur(pc).kind == 14 {
+      if kind_at(pc.toks, pc.idx) == 14 {
         if tok_line_fresh(pc, pc.idx) { break }
       }
       ## `base ?` — the TRYABLE `?` operator (token kind 32). A postfix unary that wraps the
       ## base in `Expr::Try` (chains left-to-right with `.field`/`[idx]`, so `f()?` binds the
       ## `?` to the call). Lower checks the inner enum's discriminant: a failure (non-zero)
       ## returns the whole enum from the enclosing fn; a success (0) yields the payload.
-      if cur(pc).kind == 32 {
+      if kind_at(pc.toks, pc.idx) == 32 {
         pc.idx = pc.idx + 1               ## '?'
         base = newnode(pc.arena, Expr.Try(base))
       } else {
       ## `base [ idx ]` — an element READ (token 14 `[`, 15 `]`). Chains left-to-right with
       ## the `.field` postfix so `a[i].f` / `m[i][j]` nest naturally; lower computes the
       ## runtime element address. The index is a full expression (`p_or`).
-      if cur(pc).kind == 14 {
+      if kind_at(pc.toks, pc.idx) == 14 {
         pc.idx = pc.idx + 1               ## '['
         idx := p_or(pc)
         ## `base[lo..hi]` — a RANGE SLICE (a `..`, kind 31, after the low bound). Both bounds are
         ## full expressions; build `Slice(base, lo, hi)` (lower emits the {ptr+lo, hi-lo} sub-view).
         ## Without this the `..` was consumed as the `]` and the leftover `hi]` DRIFTED the cursor,
         ## swallowing the following top-level decl.
-        if cur(pc).kind == 31 {
+        if kind_at(pc.toks, pc.idx) == 31 {
           pc.idx = pc.idx + 1             ## '..'
           hi := p_or(pc)
           pc.idx = pc.idx + 1             ## ']'
@@ -3899,10 +3910,10 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
       ## `Field` node was built from it, so the declaration was ACCEPTED and the program built and
       ## ran (measured rc 0, ran to 42). A member name is mandatory here. (The check must come AFTER
       ## the `.` is consumed: before it, the cursor is on the `.` itself.)
-      if cur(pc).kind == 0 {
+      if kind_at(pc.toks, pc.idx) == 0 {
         zde := reject_eof(pc, "selfhost: a `.` must be followed by a FIELD, variant or tuple-element name - the input ends after it, so this member access is incomplete (a truncated file, a partial copy, or a bad merge)")
       }
-      if cur(pc).kind == 10 {
+      if kind_at(pc.toks, pc.idx) == 10 {
         ## `base.(f)` — COMPTIME field access: the member is a comptime value `f` (a
         ## `typeinfo` field bound by a `comptime for`). The unroll rewrites it per member.
         pc.idx = pc.idx + 1               ## '('
@@ -3915,7 +3926,7 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
       ## list (Grammar §2.6, SYN-12: `(` is not a continuing token).
       mut vparen := false
       ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-      if cur(pc).kind == 10 { vparen = true }
+      if kind_at(pc.toks, pc.idx) == 10 { vparen = true }
       if vparen {
         if tok_line_fresh(pc, pc.idx) { vparen = false }
       }
@@ -3939,14 +3950,14 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
         mut pnp := 0
         mut phead : Option(ptr(mut Arg)) = Option.None
         mut ptail : Option(ptr(mut Arg)) = Option.None
-        while cur(pc).kind != 11 and cur(pc).kind != 0 {
+        while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
           ## `name = value`. The manifest's `Machine` is the one variant constructor that names its
           ## components (Types §9.3); `cli.al` reads them from the manifest's text, so here the name is only
           ## recorded for `fmt`. No other variant can declare a named component yet and a method call takes
           ## no named argument, so there a name is refused: `=` used to be read as the `(` of a parenthesized
           ## value, which took the constructor's own `)` with it (#1142).
           mut aname := NSpan(s = 0, n = 0)
-          if cur(pc).kind == 1 and tok_at(pc, pc.idx + 1).kind == 21 {   ## kind-literal-ok: ident, '='
+          if kind_at(pc.toks, pc.idx) == 1 and kind_at(pc.toks, pc.idx + 1) == 21 {   ## kind-literal-ok: ident, '='
             if not P_IN_PACKAGE or not str_eq(str_at(pc.src + en.s, en.n), "Machine") {
               zna := reject_at(pc, "selfhost: a variant constructor or method call takes its arguments by position; `name = value` is not supported here", cur(pc).start)
             }
@@ -3967,7 +3978,7 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
           }
           ptail = Option.Some(pnew)
           pnp += 1
-          if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between payload args
+          if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ',' between payload args
         }
         pc.idx = pc.idx + 1               ## ')'
         ## `base.name(args)` where `base` is NOT a simple `Var` (`enum_type_span` → 0/0) is a UFCS
@@ -4057,7 +4068,7 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
     ## whose declared ARITY `check` would then compare against this call's argument count and wrong-reject
     ## — a sema dependency, not a lowering one), a `deref(p)(x)`, a sub-view, a `x?` (no fn TYPE is
     ## recoverable for those, so the arity could not be checked), and any chain with no root `Var`.
-    if cur(pc).kind == 10 {
+    if kind_at(pc.toks, pc.idx) == 10 {
       mut callee := false
       if expr_is_index(base) { callee = true }
       if expr_is_call(base) { callee = true }
@@ -4083,7 +4094,7 @@ p_field := fn(in out pc : PC) -> ptr(mut Expr) {
         }
         ## a FURTHER adjacent `(` — a call applied to THIS call's result — is the still-unsupported
         ## call-result callee: reject rather than silently drop the trailing argument list.
-        if cur(pc).kind == 10 {
+        if kind_at(pc.toks, pc.idx) == 10 {
           if tok_adjacent(pc, pc.idx) {
             if paren_group_is_binding(pc) == false {
               reject_at(pc, "selfhost: FN-6 - a call through a CALL RESULT (`f(a)(b)`) is unsupported: bind the result to a name first (`g := f(a)` then `g(b)`)", cur(pc).start)
@@ -4104,7 +4115,7 @@ p_pcall := fn(in out pc : PC, nm : NSpan) -> ptr(mut Expr) {
   mut nargs := 0
   mut ahead : Option(ptr(mut Arg)) = Option.None
   mut atail : Option(ptr(mut Arg)) = Option.None
-  while cur(pc).kind != 11 and cur(pc).kind != 0 {
+  while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
     ae := p_or(pc)
     anew := gnode(pc.arena, Arg(e = ae, next = Option.None))
     match atail {
@@ -4118,7 +4129,7 @@ p_pcall := fn(in out pc : PC, nm : NSpan) -> ptr(mut Expr) {
     }
     atail = Option.Some(anew)
     nargs += 1
-    if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }         ## ',' between args
+    if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }         ## ',' between args
   }
   pc.idx = pc.idx + 1                                    ## ')'
   newnode(pc.arena, Expr.Call(nm.s, nm.n, nargs, ahead))
@@ -4140,7 +4151,7 @@ p_ecallee := fn(in out pc : PC, callee : ptr(mut Expr), rn : NSpan) -> ptr(mut E
   mut nargs := 0
   chead := gnode(pc.arena, Arg(e = callee, next = Option.None))
   mut atail := chead
-  while cur(pc).kind != 11 and cur(pc).kind != 0 {
+  while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
     ae := p_or(pc)
     anew := gnode(pc.arena, Arg(e = ae, next = Option.None))
     gp := arg_p(atail)
@@ -4149,7 +4160,7 @@ p_ecallee := fn(in out pc : PC, callee : ptr(mut Expr), rn : NSpan) -> ptr(mut E
     deref(gp) = gupd
     atail = anew
     nargs += 1
-    if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }         ## ',' between args
+    if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }         ## ',' between args
   }
   pc.idx = pc.idx + 1                                    ## ')'
   ecallee_mark(rn.s)
@@ -4373,7 +4384,7 @@ idx_field_parts := fn(e : ptr(Expr)) -> IFParts {
 ## producing a parse error). Fixpoint-neutral: current src/lib never place `op :=`/`op :` in a
 ## continuation position (such input cannot parse), so the guard is dormant on the self-host tree.
 op_binding_head := fn(pc : PC) -> bool {
-  k := tok_at(pc, pc.idx + 1).kind
+  k := kind_at(pc.toks, pc.idx + 1)
   return k == 5 or k == 8
 }
 
@@ -4382,8 +4393,8 @@ op_binding_head := fn(pc : PC) -> bool {
 ## its `Bin` carries op byte 29 (the same kind the lexer/sema/lower agree on).
 p_term := fn(in out pc : PC) -> ptr(mut Expr) {
     mut lhs := p_field(pc)
-    while (cur(pc).kind == 18 or cur(pc).kind == 19 or cur(pc).kind == 29) and not op_binding_head(pc) {
-      k := cur(pc).kind
+    while (kind_at(pc.toks, pc.idx) == 18 or kind_at(pc.toks, pc.idx) == 19 or kind_at(pc.toks, pc.idx) == 29) and not op_binding_head(pc) {
+      k := kind_at(pc.toks, pc.idx)
       pc.idx = pc.idx + 1
       rhs := p_field(pc)
       lhs = newnode(pc.arena, Expr.Bin(k, lhs, rhs))
@@ -4396,12 +4407,12 @@ p_term := fn(in out pc : PC) -> ptr(mut Expr) {
 ## (Grammar §2.6, SYN-12: `-` is not a continuing token); `+` has no prefix form and always continues.
 p_expr := fn(in out pc : PC) -> ptr(mut Expr) {
     mut lhs := p_term(pc)
-    while (cur(pc).kind == 16 or cur(pc).kind == 17) and not op_binding_head(pc) {
+    while (kind_at(pc.toks, pc.idx) == 16 or kind_at(pc.toks, pc.idx) == 17) and not op_binding_head(pc) {
       ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-      if cur(pc).kind == 17 {
+      if kind_at(pc.toks, pc.idx) == 17 {
         if tok_line_fresh(pc, pc.idx) { break }
       }
-      k := cur(pc).kind
+      k := kind_at(pc.toks, pc.idx)
       pc.idx = pc.idx + 1
       rhs := p_term(pc)
       lhs = newnode(pc.arena, Expr.Bin(k, lhs, rhs))
@@ -4425,7 +4436,7 @@ p_expr := fn(in out pc : PC) -> ptr(mut Expr) {
 ## just above arithmetic.
 p_band := fn(in out pc : PC) -> ptr(mut Expr) {
     mut lhs := p_expr(pc)
-    while cur(pc).kind == 34 and not op_binding_head(pc) {
+    while kind_at(pc.toks, pc.idx) == 34 and not op_binding_head(pc) {
       pc.idx = pc.idx + 1
       rhs := p_expr(pc)
       lhs = newnode(pc.arena, Expr.Bin(34, lhs, rhs))
@@ -4436,7 +4447,7 @@ p_band := fn(in out pc : PC) -> ptr(mut Expr) {
 ## bxor := band { '^' band }  — bitwise XOR (kind 36), §4 level 6 (between `&` and `|`).
 p_bxor := fn(in out pc : PC) -> ptr(mut Expr) {
     mut lhs := p_band(pc)
-    while cur(pc).kind == 36 and not op_binding_head(pc) {
+    while kind_at(pc.toks, pc.idx) == 36 and not op_binding_head(pc) {
       pc.idx = pc.idx + 1
       rhs := p_band(pc)
       lhs = newnode(pc.arena, Expr.Bin(36, lhs, rhs))
@@ -4448,7 +4459,7 @@ p_bxor := fn(in out pc : PC) -> ptr(mut Expr) {
 ## just below comparison.
 p_bor := fn(in out pc : PC) -> ptr(mut Expr) {
     mut lhs := p_bxor(pc)
-    while cur(pc).kind == 35 and not op_binding_head(pc) {
+    while kind_at(pc.toks, pc.idx) == 35 and not op_binding_head(pc) {
       pc.idx = pc.idx + 1
       rhs := p_bxor(pc)
       lhs = newnode(pc.arena, Expr.Bin(35, lhs, rhs))
@@ -4477,15 +4488,15 @@ p_cmp := fn(in out pc : PC) -> ptr(mut Expr) {
       return newnode(pc.arena, Expr.Bin(42, operand, dummy))
     }
     mut lhs := p_bor(pc)
-    if (cur(pc).kind == 20 or cur(pc).kind == 24 or cur(pc).kind == 25
-      or cur(pc).kind == 26 or cur(pc).kind == 27 or cur(pc).kind == 28) and not op_binding_head(pc) {
-      k := cur(pc).kind
+    if (kind_at(pc.toks, pc.idx) == 20 or kind_at(pc.toks, pc.idx) == 24 or kind_at(pc.toks, pc.idx) == 25
+      or kind_at(pc.toks, pc.idx) == 26 or kind_at(pc.toks, pc.idx) == 27 or kind_at(pc.toks, pc.idx) == 28) and not op_binding_head(pc) {
+      k := kind_at(pc.toks, pc.idx)
       ## `<<` / `>>` (two adjacent `<` or `>`, kind 24/25) is an attempted GLYPH shift — Alatyr has none
       ## (OP-2/OP-6: shifts are the named call/UFCS ops). Left unchecked the second `<`/`>` mis-parsed as a
       ## comparison RHS and silently produced garbage. Fail LOUD with the fix. `<` then `-N` (compare with a
       ## negative) is `<` then kind-17, not another `<`, so this fires only on a real `<<`/`>>`. src uses no
       ## `<<`/`>>` → dormant → fixpoint-neutral.
-      if (k == 24 or k == 25) and pc.idx + 1 < ntoks(pc) and tok_at(pc, pc.idx + 1).kind == k {
+      if (k == 24 or k == 25) and pc.idx + 1 < ntoks(pc) and kind_at(pc.toks, pc.idx + 1) == k {
         panic("selfhost: bit shifts have no `<<`/`>>` glyph — use the named call/UFCS operations `shl(v, n)` / `shr(v, n)` (OP-6)")
       }
       pc.idx = pc.idx + 1
@@ -4495,8 +4506,8 @@ p_cmp := fn(in out pc : PC) -> ptr(mut Expr) {
       ## this level (`a < b < c`) is ill-formed — REJECT rather than fold left-assoc. A
       ## legitimately-parenthesized `(a < b) == (c < d)` is unaffected: each `<` is consumed
       ## inside its own parenthesized primary, so only the single top-level `==` reaches here.
-      if (cur(pc).kind == 20 or cur(pc).kind == 24 or cur(pc).kind == 25
-        or cur(pc).kind == 26 or cur(pc).kind == 27 or cur(pc).kind == 28) and not op_binding_head(pc) {
+      if (kind_at(pc.toks, pc.idx) == 20 or kind_at(pc.toks, pc.idx) == 24 or kind_at(pc.toks, pc.idx) == 25
+        or kind_at(pc.toks, pc.idx) == 26 or kind_at(pc.toks, pc.idx) == 27 or kind_at(pc.toks, pc.idx) == 28) and not op_binding_head(pc) {
         panic("selfhost: comparison operators are non-associative — `a < b < c` is ill-formed; parenthesize explicitly, e.g. `(a < b) == c` (Grammar §4)")
       }
     }
@@ -4544,20 +4555,18 @@ tok_kw_at := fn(pc : PC, i : usize, w : str) -> bool {
   if t.kind != 2 { return false }
   str_eq(str_at(pc.src + t.start, t.len), w)
 }
+## Is the word of token `i`, a keyword, one that opens a statement? The word is read once.
+kw_starts_stmt := fn(pc : PC, i : usize) -> bool {
+  t := tok_at(pc, i)
+  w := str_at((pc.src + t.start), t.len)
+  w == "while" or w == "for" or w == "loop" or w == "break" or w == "continue" or w == "return"
+    or w == "defer" or w == "mut" or w == "if" or w == "match"
+}
 stmt_starts_at := fn(pc : PC, i : usize) -> bool {
   nt := ntoks(pc)
-  if i >= nt { return false }
-  if tok_kw_at(pc, i, "while") { return true }
-  if tok_kw_at(pc, i, "for") { return true }
-  if tok_kw_at(pc, i, "loop") { return true }
-  if tok_kw_at(pc, i, "break") { return true }
-  if tok_kw_at(pc, i, "continue") { return true }
-  if tok_kw_at(pc, i, "return") { return true }
-  if tok_kw_at(pc, i, "defer") { return true }
-  if tok_kw_at(pc, i, "mut") { return true }
-  if tok_kw_at(pc, i, "if") { return true }
-  if tok_kw_at(pc, i, "match") { return true }
-  if tok_at(pc, i).kind != 1 { return false }
+  k0 := kind_at(pc.toks, i)
+  if k0 == 2 { return kw_starts_stmt(pc, i) }   ## kind-literal-ok: a keyword; token kinds are lexer integers (#1910)
+  if k0 != 1 { return false }                   ## kind-literal-ok: an identifier, as above
   ## Keep this brace-peek classifier aligned with the full statement-list classifier: a
   ## `deref(p) = v` branch is a statement even though its head is followed by `(`, not `=`.
   ## Reuse the balanced lookahead at this arbitrary token index rather than copying its table.
@@ -4565,7 +4574,7 @@ stmt_starts_at := fn(pc : PC, i : usize) -> bool {
   probe.idx = i
   if deref_assign_starts(probe) { return true }
   if i + 1 >= nt { return false }
-  k1 := tok_at(pc, i + 1).kind
+  k1 := kind_at(pc.toks, i + 1)
   ## `ident : T = v` — a typed binding (the `:` after the name).
   if k1 == 8 { return true }
   if k1 == 5 or is_assign_tok(k1) { return true }
@@ -4578,7 +4587,7 @@ stmt_starts_at := fn(pc : PC, i : usize) -> bool {
     mut j := i + 1               ## the '['
     mut depth := 0
     while j < nt {
-      kk := tok_at(pc, j).kind
+      kk := kind_at(pc.toks, j)
       if kk == 14 { depth = depth + 1 }
       else if kk == 15 {
         depth = depth - 1
@@ -4590,13 +4599,13 @@ stmt_starts_at := fn(pc : PC, i : usize) -> bool {
     ## consume any postfix `.field` / `[ … ]` chain after the first `]`; stop at the first non-place token.
     mut cgoing := true
     while cgoing and j < nt {
-      kk := tok_at(pc, j).kind
+      kk := kind_at(pc.toks, j)
       if kk == 22 {
-        if j + 1 >= nt or tok_at(pc, j + 1).kind != 1 { cgoing = false } else { j = j + 2 }
+        if j + 1 >= nt or kind_at(pc.toks, j + 1) != 1 { cgoing = false } else { j = j + 2 }
       } else if kk == 14 {
         mut d3 := 0
         while j < nt {
-          k3 := tok_at(pc, j).kind
+          k3 := kind_at(pc.toks, j)
           if k3 == 14 { d3 = d3 + 1 }
           else if k3 == 15 { d3 = d3 - 1; if d3 == 0 { j = j + 1; break } }
           j += 1
@@ -4604,12 +4613,12 @@ stmt_starts_at := fn(pc : PC, i : usize) -> bool {
       } else { cgoing = false }
     }
     if j >= nt { return false }
-    return is_assign_tok(tok_at(pc, j).kind)
+    return is_assign_tok(kind_at(pc.toks, j))
   }
   if k1 != 22 { return false }
   if i + 3 >= nt { return false }
-  k2 := tok_at(pc, i + 2).kind
-  k3 := tok_at(pc, i + 3).kind
+  k2 := kind_at(pc.toks, i + 2)
+  k3 := kind_at(pc.toks, i + 3)
   k2 == 1 and is_assign_tok(k3)
 }
 
@@ -4623,7 +4632,7 @@ stmt_starts_at := fn(pc : PC, i : usize) -> bool {
 if_is_stmt_form := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   mut i := pc.idx
-  while i < nt and tok_at(pc, i).kind != 12 { i = i + 1 }
+  while i < nt and kind_at(pc.toks, i) != 12 { i = i + 1 }
   ## i is at the first '{' (or past end); peek the token after it — a statement body (`return`,
   ## `x = …`, a nested `if`/`while`, …) marks a statement-if.
   if stmt_starts_at(pc, i + 1) { return true }
@@ -4654,7 +4663,7 @@ if_is_stmt_form := fn(pc : PC) -> bool {
   mut closed := false
   mut had_terminal_else := false
   while j < nt {
-    k := usize(tok_at(pc, j).kind)
+    k := usize(kind_at(pc.toks, j))
     if k == 12 {
       depth = depth + 1
       ## (1') Signal (1) applied to EVERY branch of the chain, not only the first. `depth == 1`
@@ -4715,7 +4724,7 @@ if_is_stmt_form := fn(pc : PC) -> bool {
   if not had_terminal_else { return true }
   ## Has a terminal `else`: a tail value-if is the last thing in its block (`}`/EOF follows the
   ## chain); anything else following means more statements come → a statement-if.
-  kk := usize(tok_at(pc, j).kind)
+  kk := usize(kind_at(pc.toks, j))
   if kk == 13 or kk == 0 { return false }
   true
 }
@@ -4729,10 +4738,10 @@ if_is_stmt_form := fn(pc : PC) -> bool {
 match_is_stmt_form := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   mut i := pc.idx
-  while i < nt and tok_at(pc, i).kind != 38 { i = i + 1 }
+  while i < nt and kind_at(pc.toks, i) != 38 { i = i + 1 }
   ## i is at the first '=>' (or past end); a braced arm body (`{` after) is a statement match
   if i + 1 >= nt { return false }
-  if tok_at(pc, i + 1).kind == 12 { return true }
+  if kind_at(pc.toks, i + 1) == 12 { return true }
   ## A bare first arm does not settle it (#1141): in `match k { 0 => f(); _ => { n = 1 } }` a LATER arm's
   ## block is a statement list. A later block of one expression leaves the match a value one.
   ## Where the match gives the function its result, an arm that leaves (`return`, `break`, a `loop`) gives no
@@ -4746,7 +4755,7 @@ arms_leave := fn(pc : PC, i : usize) -> bool {
   mut j := i
   mut depth : usize = 0
   while j < nt {
-    k := usize(tok_at(pc, j).kind)
+    k := usize(kind_at(pc.toks, j))
     if k == 12 { depth = depth + 1 }           ## kind-literal-ok: '{'
     if k == 13 {                               ## kind-literal-ok: '}'
       if depth == 0 { return false }
@@ -4770,7 +4779,7 @@ arms_hold_stmts := fn(pc : PC, i : usize) -> bool {
   mut j := i
   mut depth : usize = 0
   while j < nt {
-    k := usize(tok_at(pc, j).kind)
+    k := usize(kind_at(pc.toks, j))
     if k == 38 and depth == 0 and construct_holds_stmts(pc, j + 1) { return true }   ## kind-literal-ok: '=>'
     if k == 10 or k == 12 or k == 14 { depth = depth + 1 }         ## kind-literal-ok: '(' '{' '['
     if k == 11 or k == 13 or k == 15 {                             ## kind-literal-ok: ')' '}' ']'
@@ -4784,7 +4793,7 @@ arms_hold_stmts := fn(pc : PC, i : usize) -> bool {
 ## Is the arm body at token `i` a statement: a block holding a statement list, or a `match` / `if` with a
 ## branch that does, or an `if` without a final `else`?
 construct_holds_stmts := fn(pc : PC, i : usize) -> bool {
-  if tok_at(pc, i).kind == 12 { return block_is_stmt_list(pc, i) }   ## kind-literal-ok: '{'
+  if kind_at(pc.toks, i) == 12 { return block_is_stmt_list(pc, i) }   ## kind-literal-ok: '{'
   if tok_kw_at(pc, i, "match") { return arms_hold_stmts(pc, p_open_brace(pc, i) + 1) }
   if not tok_kw_at(pc, i, "if") { return false }
   mut j := i
@@ -4803,7 +4812,7 @@ p_open_brace := fn(pc : PC, i : usize) -> usize {
   mut j := i
   mut group : usize = 0
   while j < nt {
-    k := usize(tok_at(pc, j).kind)
+    k := usize(kind_at(pc.toks, j))
     if k == 12 and group == 0 { return j }                         ## kind-literal-ok: '{'
     if k == 10 or k == 14 { group = group + 1 }                    ## kind-literal-ok: '(' '['
     if (k == 11 or k == 15) and group != 0 { group = group - 1 }   ## kind-literal-ok: ')' ']'
@@ -4815,12 +4824,12 @@ p_open_brace := fn(pc : PC, i : usize) -> usize {
 ## does a statement head open it, or do two elements stand side by side (the test `if_is_stmt_form` makes)?
 block_is_stmt_list := fn(pc : PC, i : usize) -> bool {
   nt := ntoks(pc)
-  if stmt_starts_at(pc, i + 1) or tok_at(pc, i + 1).kind == 13 { return true }   ## kind-literal-ok: '}'
+  if stmt_starts_at(pc, i + 1) or kind_at(pc.toks, i + 1) == 13 { return true }   ## kind-literal-ok: '}'
   mut j := i + 1
   mut depth : usize = 0
   mut prev : usize = 0
   while j < nt {
-    k := usize(tok_at(pc, j).kind)
+    k := usize(kind_at(pc.toks, j))
     if depth == 0 {
       if k == 13 { return false }                                  ## kind-literal-ok: '}'
       if k == 30 { return true }                                   ## kind-literal-ok: ';'
@@ -4909,7 +4918,7 @@ place_reread_ok := fn(e : ptr(Expr)) -> bool {
 ## trailing RETURN expression and the STORE WAS SILENTLY DROPPED (measured: `a[1] += 2` on
 ## `[10,100,30]` left `a[1]` at 100 and compiled clean — a wrong value, I11).
 p_place_val := fn(in out pc : PC, place : ptr(Expr)) -> ptr(mut Expr) {
-  co := compound_op(cur(pc).kind)
+  co := compound_op(kind_at(pc.toks, pc.idx))
   coff := cur(pc).start
   pc.idx = pc.idx + 1                   ## '=' or 'op='
   rhs := p_or(pc)
@@ -5056,10 +5065,10 @@ local_uninit_end := fn(pc : PC, ns : usize, nl : usize) -> usize {
 ## The TOKEN COUNT of a leading module-path HEAD at the cursor — the `:: ident` pairs of
 ## `ident (:: ident)+` — or 0 when the cursor is not a qualified path.
 qual_path_head_toks := fn(pc : PC) -> usize {
-  if cur(pc).kind != 1 { return 0 }
+  if kind_at(pc.toks, pc.idx) != 1 { return 0 }
   mut i := pc.idx
   mut h : usize = 0
-  while tok_at(pc, i + 1).kind == 7 and tok_at(pc, i + 2).kind == 1 { i = i + 2 ; h = h + 2 }
+  while kind_at(pc.toks, i + 1) == 7 and kind_at(pc.toks, i + 2) == 1 { i = i + 2 ; h = h + 2 }
   h
 }
 
@@ -5076,7 +5085,7 @@ qual_place_assign_head := fn(pc : PC) -> usize {
   h := qual_path_head_toks(pc)
   if h == 0 { return 0 }
   i := pc.idx + h                       ## the FINAL segment
-  k := tok_at(pc, i + 1).kind
+  k := kind_at(pc.toks, i + 1)
   if is_assign_tok(k) { return h }   ## = / += -= *= /= %= &= |= ^=
   if k != 14 { return 0 }                                              ## '['
   nt := ntoks(pc)
@@ -5084,7 +5093,7 @@ qual_place_assign_head := fn(pc : PC) -> usize {
   mut depth := 0
   mut scanning := true
   while j < nt and scanning {
-    kk := tok_at(pc, j).kind
+    kk := kind_at(pc.toks, j)
     if kk == 14 { depth = depth + 1 }
     else if kk == 15 {
       depth = depth - 1
@@ -5093,7 +5102,7 @@ qual_place_assign_head := fn(pc : PC) -> usize {
     if scanning { j += 1 }
   }
   if j >= nt { return 0 }
-  if is_assign_tok(tok_at(pc, j).kind) { return h }
+  if is_assign_tok(kind_at(pc.toks, j)) { return h }
   0
 }
 
@@ -5109,7 +5118,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## typed value; a bare scalar literal is a follow-up). The callee `alloc_into` is not a source token, so
   ## its span is synthesized (rebased) via `synth_ident_span`. `@alloc` never appears in `src/`, so this
   ## branch is dormant for the self-host build → the TOOL-1 fixpoint is byte-identical.
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "alloc") {
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "alloc") {
     pc.idx = pc.idx + 2                 ## '@' 'alloc'
     pc.idx = pc.idx + 1                 ## '('
     arena_e := p_or(pc)
@@ -5119,7 +5128,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     nm := cur(pc)
     pc.idx = pc.idx + 1                 ## binding name
     ## optional `: T` annotation — skip to the binding `:=` (kind 5) / `=` (kind 21).
-    if cur(pc).kind == 8 { while cur(pc).kind != 5 and cur(pc).kind != 21 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 } }
+    if kind_at(pc.toks, pc.idx) == 8 { while kind_at(pc.toks, pc.idx) != 5 and kind_at(pc.toks, pc.idx) != 21 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 } }
     pc.idx = pc.idx + 1                 ## ':=' / '='
     init_e := p_or(pc)
     ai_s := synth_ident_span(pc, "alloc_into")
@@ -5149,7 +5158,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## body with `verify.checked` FALSE. Only the BLOCK form (a `{` follows `unchecked`) is a statement;
   ## the EXPRESSION form `unchecked <expr>` in value position stays in `p_factor` (unchanged), so `src/`
   ## — which uses only `unchecked { <expr> }` in value positions — is byte-identical (fixpoint-neutral).
-  if tok_kw(pc, "unchecked") and tok_at(pc, pc.idx + 1).kind == 12 {
+  if tok_kw(pc, "unchecked") and kind_at(pc.toks, pc.idx + 1) == 12 {
     pc.idx = pc.idx + 1                 ## 'unchecked'
     pc.idx = pc.idx + 1                 ## '{'
     ubody := p_stmts(pc)
@@ -5159,7 +5168,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## `alloc::with(A) { <stmts> }` — the AMBIENT-ALLOCATOR scope (MEM-5 / Grammar §130 alloc-with-region).
   ## `A` becomes the ambient allocator for the body; a call in the body omitting an allocator param gets
   ## it injected (Functions §5.5). `src/` uses explicit allocator args → dormant for the self-host build.
-  if cur(pc).kind == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and tok_at(pc, pc.idx + 1).kind == 7 and tok_at(pc, pc.idx + 2).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and tok_at(pc, pc.idx + 3).kind == 10 {
+  if kind_at(pc.toks, pc.idx) == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and kind_at(pc.toks, pc.idx + 1) == 7 and kind_at(pc.toks, pc.idx + 2) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and kind_at(pc.toks, pc.idx + 3) == 10 {
     pc.idx = pc.idx + 4                 ## 'alloc' '::' 'with' '('
     aexpr := p_or(pc)
     pc.idx = pc.idx + 1                 ## ')'
@@ -5211,7 +5220,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       mut isrange := false
       mut hasparen := false
       while la < ntoks(pc) {
-        lk := tok_at(pc, la).kind
+        lk := kind_at(pc.toks, la)
         if lk == 12 and lpd == 0 { break }
         if lk == 10 { lpd = lpd + 1; hasparen = true }
         else if lk == 11 { if lpd > 0 { lpd = lpd - 1 } }
@@ -5275,17 +5284,17 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       pc.idx = pc.idx + 1                 ## '{'
       mut cmhead : Option(ptr(mut Arm)) = Option.None
       mut cmtail : Option(ptr(mut Arm)) = Option.None
-      while cur(pc).kind != 13 and cur(pc).kind != 0 {
+      while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
         mut cw : u8 = 0
         mut cvs := 0
         mut cvl := 0
         ct := cur(pc)
         if ct.kind == 1 and str_eq(str_at(pc.src + ct.start, ct.len), "_") { cw = 1; pc.idx = pc.idx + 1 }
         else { cvs = ct.start; cvl = ct.len; pc.idx = pc.idx + 1 }   ## kind name (Struct/Enum/Array)
-        if cur(pc).kind == 10 {           ## optional `(_)` — skip balanced parens
+        if kind_at(pc.toks, pc.idx) == 10 {           ## optional `(_)` — skip balanced parens
           mut cd := 0
-          while cur(pc).kind != 0 {
-            ck2 := cur(pc).kind
+          while kind_at(pc.toks, pc.idx) != 0 {
+            ck2 := kind_at(pc.toks, pc.idx)
             if ck2 == 10 { cd = cd + 1 }
             else if ck2 == 11 { cd = cd - 1; if cd == 0 { pc.idx = pc.idx + 1; break } }
             pc.idx = pc.idx + 1
@@ -5299,7 +5308,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
         ## keyword and DRIFTED, corrupting the enclosing decl — why `alloc::fmt::display` lost its
         ## generic-ness). A block body keeps the multi-statement `p_stmts` path.
         mut cmbody : Option(ptr(mut Stmt)) = Option.None
-        if cur(pc).kind == 12 {
+        if kind_at(pc.toks, pc.idx) == 12 {
           pc.idx = pc.idx + 1               ## '{'
           cmbody = p_stmts(pc)
           pc.idx = pc.idx + 1               ## '}'
@@ -5326,13 +5335,13 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## A comptime binding uses the ordinary binding parser below. Validate its head before entering
     ## the legacy fallback, which is retained only for unsupported comptime block syntax.
     mut comptime_binding := false
-    mut has_name := cur(pc).kind == 1
-    if cur(pc).kind == 2 {
+    mut has_name := kind_at(pc.toks, pc.idx) == 1
+    if kind_at(pc.toks, pc.idx) == 2 {
       cn := str_at(pc.src + cur(pc).start, cur(pc).len)
       has_name = str_eq(cn, "in") or str_eq(cn, "out")
     }
     if has_name {
-      k1 := tok_at(pc, pc.idx + 1).kind
+      k1 := kind_at(pc.toks, pc.idx + 1)
       if k1 == 5 or k1 == 8 or is_assign_tok(k1) { comptime_binding = true }
     }
     if not comptime_binding {
@@ -5346,19 +5355,19 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## unconsumed → the body drifted (a 2+-statement body then parse-errored). Tracking paren depth
     ## skips any `{` inside the condition's parens so only the real body `{` (depth 0) is matched.
     mut pdepth := 0
-    while cur(pc).kind != 0 {
-      ck := cur(pc).kind
+    while kind_at(pc.toks, pc.idx) != 0 {
+      ck := kind_at(pc.toks, pc.idx)
       if ck == 12 and pdepth == 0 { break }   ## the body '{' (paren depth 0) — stop ON it
       if ck == 10 { pdepth = pdepth + 1 }
       else if ck == 11 { if pdepth > 0 { pdepth = pdepth - 1 } }
       pc.idx = pc.idx + 1
     }
-    if cur(pc).kind == 12 {
+    if kind_at(pc.toks, pc.idx) == 12 {
       pc.idx = pc.idx + 1   ## '{'
       mut depth := 1
-      while depth != 0 and cur(pc).kind != 0 {
-        if cur(pc).kind == 12 { depth = depth + 1 }
-        else if cur(pc).kind == 13 { depth = depth - 1 }
+      while depth != 0 and kind_at(pc.toks, pc.idx) != 0 {
+        if kind_at(pc.toks, pc.idx) == 12 { depth = depth + 1 }
+        else if kind_at(pc.toks, pc.idx) == 13 { depth = depth - 1 }
         pc.idx = pc.idx + 1
       }
     }
@@ -5370,19 +5379,19 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
       ## skip to the else-block's `{` at paren depth 0 (an `else comptime if (match …) { … }` puts
       ## the condition's own braces inside parens, like the head-`if`), then balance-consume it.
       mut epd := 0
-      while cur(pc).kind != 0 {
-        eck := cur(pc).kind
+      while kind_at(pc.toks, pc.idx) != 0 {
+        eck := kind_at(pc.toks, pc.idx)
         if eck == 12 and epd == 0 { break }
         if eck == 10 { epd = epd + 1 }
         else if eck == 11 { if epd > 0 { epd = epd - 1 } }
         pc.idx = pc.idx + 1
       }
-      if cur(pc).kind == 12 {
+      if kind_at(pc.toks, pc.idx) == 12 {
         pc.idx = pc.idx + 1   ## '{'
         mut edepth := 1
-        while edepth != 0 and cur(pc).kind != 0 {
-          if cur(pc).kind == 12 { edepth = edepth + 1 }
-          else if cur(pc).kind == 13 { edepth = edepth - 1 }
+        while edepth != 0 and kind_at(pc.toks, pc.idx) != 0 {
+          if kind_at(pc.toks, pc.idx) == 12 { edepth = edepth + 1 }
+          else if kind_at(pc.toks, pc.idx) == 13 { edepth = edepth - 1 }
           pc.idx = pc.idx + 1
         }
       }
@@ -5416,7 +5425,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   if tok_kw(pc, "defer") {
     if P_DEFER_BLK_NEST != 0 { panic("selfhost: defer — a `defer` lexically inside a `defer { }` action is ill-formed (a cleanup cannot register a cleanup)") }
     pc.idx = pc.idx + 1                 ## 'defer'
-    if cur(pc).kind == 12 {
+    if kind_at(pc.toks, pc.idx) == 12 {
       ## `defer { S1; S2 }` — the BLOCK action form.
       P_DEFER_BLK_NEST = 1
       pc.idx = pc.idx + 1                 ## '{'
@@ -5457,7 +5466,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   ## making `break name` / `continue name` inside the loop resolvable (§7.1). Kind 33 = `@`. NB: do NOT
   ## recurse into p_stmt here — a recursive `in out pc` call mis-lowers in the seed and corrupts the
   ## cursor (the labeled loop's condition got dropped); instead fall through to the loop handlers below.
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label") {
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label") {
     pc.idx = pc.idx + 2                 ## '@' 'label'
     pc.idx = pc.idx + 1                 ## '('
     lnm := cur(pc); pc.idx = pc.idx + 1 ## the label name
@@ -5514,7 +5523,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     mut bdepth : usize = 0
     mut break_label_s : usize = 0
     mut break_label_l : usize = 0
-    if cur(pc).kind == 1 {
+    if kind_at(pc.toks, pc.idx) == 1 {
       d := lbl_depth(unchecked bitcast(usize, pc.src), cur(pc).start, cur(pc).len)
       if d >= 0 { bdepth = usize(d); break_label_s = cur(pc).start; break_label_l = cur(pc).len; pc.idx = pc.idx + 1 }   ## consume the label name
     }
@@ -5522,7 +5531,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     mut bval := expr_null()
     mut valued := false
     if not tok_line_fresh(pc, pc.idx) {
-      if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc); valued = true }   ## kind-literal-ok: lexer token kinds have no named form
+      if kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 30 and kind_at(pc.toks, pc.idx) != 0 { bval = p_or(pc); valued = true }   ## kind-literal-ok: lexer token kinds have no named form
     }
     bstmt := snode(pc.arena, Stmt.Break(bval, bdepth, Option.None))
     stmt_label_mark(bstmt, break_label_s, break_label_l)
@@ -5541,7 +5550,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     mut cdepth : usize = 0
     mut continue_label_s : usize = 0
     mut continue_label_l : usize = 0
-    if cur(pc).kind == 1 {
+    if kind_at(pc.toks, pc.idx) == 1 {
       d := lbl_depth(unchecked bitcast(usize, pc.src), cur(pc).start, cur(pc).len)
       if d >= 0 { cdepth = usize(d); continue_label_s = cur(pc).start; continue_label_l = cur(pc).len; pc.idx = pc.idx + 1 }
     }
@@ -5565,7 +5574,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## A `return` that ends its line is bare too (Grammar §2.6): no token that can begin a value
     ## continues a line, so the next line is another statement.
     mut bare := tok_line_fresh(pc, pc.idx)
-    if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 { bare = true }   ## kind-literal-ok: lexer token kinds have no named form
+    if kind_at(pc.toks, pc.idx) == 13 or kind_at(pc.toks, pc.idx) == 30 or kind_at(pc.toks, pc.idx) == 0 { bare = true }   ## kind-literal-ok: lexer token kinds have no named form
     if bare {
       ## Bind the synthesized value node to a TEMP first — an inline `newnode(…)` nested as a
       ## constructor argument inside `Stmt.Return(…)` inside `snode(…)` mis-lowers (the nested
@@ -5615,7 +5624,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     mut haslit := false
     mut armh : Option(ptr(mut Arm)) = Option.None
     mut armt : Option(ptr(mut Arm)) = Option.None
-    while cur(pc).kind != 13 and cur(pc).kind != 0 {
+    while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
       mut w : u8 = 0
       mut lit := 0
       mut vs := 0
@@ -5643,15 +5652,15 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
         pc.idx = pc.idx + 1                 ## '('
         pc.idx = pc.idx + 1                 ## the comptime var ident
         pc.idx = pc.idx + 1                 ## ')'
-        if cur(pc).kind == 10 {
+        if kind_at(pc.toks, pc.idx) == 10 {
           pc.idx = pc.idx + 1               ## '(' payload bindings
-          while cur(pc).kind != 11 and cur(pc).kind != 0 {
+          while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
             bt := cur(pc); pc.idx = pc.idx + 1
             bnew := bnode(pc.arena, Bind(ns = bt.start, nl = bt.len, next = Option.None))
             match btail { Some(bt0) => { deref(bt0).next = Option.Some(bnew) }; None => { bhead = Option.Some(bnew) } }
             btail = Option.Some(bnew)
             bn += 1
-            if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }
+            if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }
           }
           pc.idx = pc.idx + 1               ## ')'
         }
@@ -5684,7 +5693,7 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
       ## OR-pattern `p | q | … => { … }` (§5.4): the alternatives share ONE body — pure surface sugar
       ## expanded to one arm per alternative. v1 alternatives do NOT bind: a binding alternative is
       ## ill-formed (fail loud).
-      while cur(pc).kind == 35 {
+      while kind_at(pc.toks, pc.idx) == 35 {
         pc.idx = pc.idx + 1              ## '|'
         isor = true
         altn := parse_pat_alt(pc)
@@ -5735,12 +5744,12 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
     ## `..` is not a continuing token (Grammar §2.6, SYN-12): on a fresh line it cannot be this header's
     ## range tail, and the header before it has no `{`. Refuse located instead of guessing.
     ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-    if cur(pc).kind == 31 {
+    if kind_at(pc.toks, pc.idx) == 31 {
       if tok_line_fresh(pc, pc.idx) {
         zrf := reject_here(pc, "selfhost: a line beginning with `..` does not continue the previous line (Grammar §2.6, SYN-12), so this `for` header ends before its range; write `lo..hi` on the `for` line")
       }
     }
-    if cur(pc).kind == 31 {
+    if kind_at(pc.toks, pc.idx) == 31 {
       ## RANGE form `for i in lo .. hi { … }` — the loop var is the integer index.
       pc.idx = pc.idx + 1               ## '..'
       hi := p_or(pc)
@@ -5947,16 +5956,16 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
   ## The discard is exactly `_ := expr` (Grammar §3.1): `_ : T = e`, `_ = e`, `_ += e`, `_.f = e` and
   ## `mut _ := e` all use `_` as a name.
   ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
-  if had_mut or tok_at(pc, pc.idx + 1).kind != 5 { zus := reject_lone_underscore(pc, pc.idx) }
+  if had_mut or kind_at(pc.toks, pc.idx + 1) != 5 { zus := reject_lone_underscore(pc, pc.idx) }
   nm := cur(pc)
   ## `var.field = <cmp>` — a struct field mutation (the `.` after the ident, an ident
   ## field name, then `=`). Recorded as a `FieldAssign` (base name span + field name span).
-  if tok_at(pc, pc.idx + 1).kind == 22 {
+  if kind_at(pc.toks, pc.idx + 1) == 22 {
     pc.idx = pc.idx + 1                 ## ident (base var)
     pc.idx = pc.idx + 1                 ## '.'
     fld := cur(pc); pc.idx = pc.idx + 1 ## field name
     ## `ident.field op= rhs` — desugar to FieldAssign(ident, field, Bin(op, Field(Var(ident), field), rhs))
-    fco := compound_op(cur(pc).kind)
+    fco := compound_op(kind_at(pc.toks, pc.idx))
     if fco >= 0 {
       pc.idx = pc.idx + 1               ## 'op='
       rhs := p_or(pc)
@@ -5975,7 +5984,7 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
   ## no bootstrap-sensitive AST field is added. Leave `;`/`}`/the next line's token for the caller.
   uninit_end := local_uninit_end(pc, nm.start, nm.len)
   if uninit_end != 0 {
-    while cur(pc).kind != 0 and cur(pc).start < uninit_end { pc.idx = pc.idx + 1 }
+    while kind_at(pc.toks, pc.idx) != 0 and cur(pc).start < uninit_end { pc.idx = pc.idx + 1 }
     z := newnode(pc.arena, Expr.Num(0, 0, 0))
     return snode(pc.arena, Stmt.Assign(nm.start, nm.len, z, Option.None))
   }
@@ -5984,11 +5993,11 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
   ## A type form holds no `=`, so a flat scan to the first `=` is unambiguous (`ptr(mut T)` /
   ## `Vec(u64)` / `[T; N]` are all spanned over). An untyped `name := v` has `:=` (kind 5) next,
   ## so this block does not fire.
-  if cur(pc).kind == 8 {
-    while cur(pc).kind != 21 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 }
+  if kind_at(pc.toks, pc.idx) == 8 {
+    while kind_at(pc.toks, pc.idx) != 21 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 }
   }
   ## `name op= rhs` — compound assignment: desugar to Assign(name, Bin(op, Var(name), rhs)).
-  nco := compound_op(cur(pc).kind)
+  nco := compound_op(kind_at(pc.toks, pc.idx))
   if nco >= 0 {
     pc.idx = pc.idx + 1                 ## 'op='
     rhs := p_or(pc)
@@ -6008,16 +6017,16 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
 ## `=`) by requiring the `=` after the field name.
 stmt_starts := fn(pc : PC) -> bool {
   ## `@alloc(A) name := init` — the allocation storage attribute leads a binding statement (§2.4).
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "alloc") { return true }
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "alloc") { return true }
   ## `@label(name) <loop>` — the structured-label attribute leads a labeled loop STATEMENT (§2.1/§7.1).
   ## Without this, `@label(name) while/for` fell to the trailing-expression path and the loop-expression
   ## parser mis-consumed the `while`/`for` keyword as `loop` (dropping the guard → an infinite loop).
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label") { return true }
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "label") { return true }
   ## `unchecked { <stmts> }` — the statement verification-mode block (Grammar §130); the `{` distinguishes
   ## it from the expression form `unchecked <expr>` (a trailing value), which is not a statement start.
-  if tok_kw(pc, "unchecked") and tok_at(pc, pc.idx + 1).kind == 12 { return true }
+  if tok_kw(pc, "unchecked") and kind_at(pc.toks, pc.idx + 1) == 12 { return true }
   ## `alloc::with(A) { … }` — the ambient-allocator scope leads a statement (MEM-5).
-  if cur(pc).kind == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and tok_at(pc, pc.idx + 1).kind == 7 and tok_at(pc, pc.idx + 2).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and tok_at(pc, pc.idx + 3).kind == 10 { return true }
+  if kind_at(pc.toks, pc.idx) == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "alloc") and kind_at(pc.toks, pc.idx + 1) == 7 and kind_at(pc.toks, pc.idx + 2) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "with") and kind_at(pc.toks, pc.idx + 3) == 10 { return true }
   if tok_kw(pc, "while") { return true }
   if tok_kw(pc, "for") { return true }
   if tok_kw(pc, "loop") { return true }
@@ -6092,12 +6101,12 @@ stmt_starts := fn(pc : PC) -> bool {
   if value_assign_starts(pc) { return true }
   ## a statement starts with a NAME: an ident (kind 1) OR a contextual kw `in`/`out` used as an
   ## identifier (the p_factor dual — `in`/`out` are usable as binding names in statement position).
-  if cur(pc).kind != 1 {
-    if cur(pc).kind != 2 { return false }
+  if kind_at(pc.toks, pc.idx) != 1 {
+    if kind_at(pc.toks, pc.idx) != 2 { return false }
     nmk := str_at(pc.src + cur(pc).start, cur(pc).len)
     if not (str_eq(nmk, "in") or str_eq(nmk, "out")) { return false }
   }
-  k1 := tok_at(pc, pc.idx + 1).kind
+  k1 := kind_at(pc.toks, pc.idx + 1)
   if k1 == 5 or is_assign_tok(k1) { return true }   ## := / = / += -= *= /= %= &= |= ^=
   ## `ident : T = v` — a TYPED binding statement (the `:` after the name). A type form holds
   ## no expression operator, so `ident :` in statement position is unambiguously a binding.
@@ -6108,8 +6117,8 @@ stmt_starts := fn(pc : PC) -> bool {
   ## end of the token stream (a field-READ in the trailing return ends before such an `=`).
   nt := ntoks(pc)
   if pc.idx + 3 >= nt { return false }
-  k2 := tok_at(pc, pc.idx + 2).kind
-  k3 := tok_at(pc, pc.idx + 3).kind
+  k2 := kind_at(pc.toks, pc.idx + 2)
+  k3 := kind_at(pc.toks, pc.idx + 3)
   k2 == 1 and is_assign_tok(k3)   ## field = / += -= *= /= %= &= |= ^=
 }
 
@@ -6127,7 +6136,7 @@ deref_assign_starts := fn(pc : PC) -> bool {
   mut i := pc.idx + 1            ## the '(' of deref(
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 10 { depth = depth + 1 }
     else if k == 11 {
       depth = depth - 1
@@ -6136,7 +6145,7 @@ deref_assign_starts := fn(pc : PC) -> bool {
     i += 1
   }
   if i >= nt { return false }
-  is_assign_tok(tok_at(pc, i).kind)   ## '=' / 'op=' just after the closing ')'
+  is_assign_tok(kind_at(pc.toks, i))   ## '=' / 'op=' just after the closing ')'
 }
 
 ## Is the cursor an assignment whose TARGET is a STRING-LITERAL element — `"abc"[0] = v`,
@@ -6154,12 +6163,12 @@ deref_assign_starts := fn(pc : PC) -> bool {
 str_lit_index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 1 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 4 { return false }       ## a string-literal base
-  if tok_at(pc, pc.idx + 1).kind != 14 { return false }  ## '['
+  if kind_at(pc.toks, pc.idx) != 4 { return false }       ## a string-literal base
+  if kind_at(pc.toks, pc.idx + 1) != 14 { return false }  ## '['
   mut i := pc.idx + 1            ## the '['
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6168,7 +6177,7 @@ str_lit_index_assign_starts := fn(pc : PC) -> bool {
     i += 1
   }
   if i >= nt { return false }
-  is_assign_tok(tok_at(pc, i).kind)   ## '=' / 'op=' just after the closing ']'
+  is_assign_tok(kind_at(pc.toks, i))   ## '=' / 'op=' just after the closing ']'
 }
 
 ## Skip the BALANCED group that opens at token `i0` (`open`/`close` token kinds), returning the index
@@ -6180,7 +6189,7 @@ skip_group_end := fn(pc : PC, i0 : usize, open : usize, close : usize) -> usize 
   mut i := i0
   mut depth := 0
   while i < nt {
-    k := usize(tok_at(pc, i).kind)
+    k := usize(kind_at(pc.toks, i))
     if k == open { depth = depth + 1 }
     else if k == close {
       depth = depth - 1
@@ -6200,13 +6209,13 @@ skip_group_end := fn(pc : PC, i0 : usize, open : usize, close : usize) -> usize 
 place_scan_end := fn(pc : PC, i0 : usize) -> usize {
   nt := ntoks(pc)
   if i0 >= nt { return 0 }
-  if tok_at(pc, i0).kind != 1 { return 0 }
+  if kind_at(pc.toks, i0) != 1 { return 0 }
   mut i := i0
   t0 := tok_at(pc, i0)
   is_deref : bool = str_eq(str_at(pc.src + t0.start, t0.len), "deref")
   mut rooted := false
   if is_deref {
-    if tok_at(pc, i0 + 1).kind == 10 {
+    if kind_at(pc.toks, i0 + 1) == 10 {
       ## `deref ( expr )` — the pointer-store root (Memory §1.6's dereference place).
       i = skip_group_end(pc, i0 + 1, 10, 11)
       if i == 0 { return 0 }
@@ -6216,22 +6225,22 @@ place_scan_end := fn(pc : PC, i0 : usize) -> usize {
   if not rooted {
     i = i + 1
     ## `mod::name` — a qualified path root (Modules §2); the segments chain before any postfix.
-    while tok_at(pc, i).kind == 7 and tok_at(pc, i + 1).kind == 1 { i = i + 2 }
-    if tok_at(pc, i).kind == 10 { return 0 }        ## `name(…)` is a CALL, not a place
+    while kind_at(pc.toks, i) == 7 and kind_at(pc.toks, i + 1) == 1 { i = i + 2 }
+    if kind_at(pc.toks, i) == 10 { return 0 }        ## `name(…)` is a CALL, not a place
   }
   mut go := true
   while go {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 22 {
-      kn := tok_at(pc, i + 1).kind
+      kn := kind_at(pc.toks, i + 1)
       ## `.ident` (a field) or `.digits` (a tuple index) — anything else after the `.` is not a place.
       if kn == 1 { i = i + 2 } else if kn == 3 { i = i + 2 } else { return 0 }
-      if tok_at(pc, i).kind == 10 { return 0 }      ## `.m(…)` is a CALL, not a place
+      if kind_at(pc.toks, i) == 10 { return 0 }      ## `.m(…)` is a CALL, not a place
     } else if k == 14 {
       j := skip_group_end(pc, i, 14, 15)
       if j == 0 { return 0 }
       i = j
-      if tok_at(pc, i).kind == 10 { return 0 }      ## `xs[i](…)` is a CALL, not a place
+      if kind_at(pc.toks, i) == 10 { return 0 }      ## `xs[i](…)` is a CALL, not a place
     } else { go = false }
   }
   i
@@ -6249,11 +6258,11 @@ place_scan_end := fn(pc : PC, i0 : usize) -> usize {
 postfix_scan_end := fn(pc : PC, i0 : usize) -> usize {
   nt := ntoks(pc)
   if i0 >= nt { return 0 }
-  k0 := tok_at(pc, i0).kind
+  k0 := kind_at(pc.toks, i0)
   mut i := i0
   if k0 == 1 {
     i = i + 1
-    while tok_at(pc, i).kind == 7 and tok_at(pc, i + 1).kind == 1 { i = i + 2 }
+    while kind_at(pc.toks, i) == 7 and kind_at(pc.toks, i + 1) == 1 { i = i + 2 }
   } else if k0 == 3 { i = i + 1 }        ## integer literal
   else if k0 == 39 { i = i + 1 }         ## float literal
   else if k0 == 4 { i = i + 1 }          ## string literal
@@ -6266,9 +6275,9 @@ postfix_scan_end := fn(pc : PC, i0 : usize) -> usize {
   } else { return 0 }
   mut go := true
   while go {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 22 {
-      kn := tok_at(pc, i + 1).kind
+      kn := kind_at(pc.toks, i + 1)
       if kn == 1 { i = i + 2 } else if kn == 3 { i = i + 2 } else { go = false }
     } else if k == 14 {
       if tok_adjacent(pc, i) {
@@ -6312,7 +6321,7 @@ postfix_scan_end := fn(pc : PC, i0 : usize) -> usize {
 value_assign_starts := fn(pc : PC) -> bool {
   j := postfix_scan_end(pc, pc.idx)
   if j == 0 { return false }
-  if not is_assign_tok(tok_at(pc, j).kind) { return false }
+  if not is_assign_tok(kind_at(pc.toks, j)) { return false }
   place_scan_end(pc, pc.idx) != j
 }
 
@@ -6324,12 +6333,12 @@ value_assign_starts := fn(pc : PC) -> bool {
 index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 1 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }   ## base ident
-  if tok_at(pc, pc.idx + 1).kind != 14 { return false }  ## '['
+  if kind_at(pc.toks, pc.idx) != 1 { return false }   ## base ident
+  if kind_at(pc.toks, pc.idx + 1) != 14 { return false }  ## '['
   mut i := pc.idx + 1            ## the '['
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6338,7 +6347,7 @@ index_assign_starts := fn(pc : PC) -> bool {
     i += 1
   }
   if i >= nt { return false }
-  is_assign_tok(tok_at(pc, i).kind)   ## '=' / 'op=' just after the closing ']'
+  is_assign_tok(kind_at(pc.toks, i))   ## '=' / 'op=' just after the closing ']'
 }
 
 ## Is the cursor a tuple-component array-element write `t.N[i] = …`? Recognizes a base identifier,
@@ -6348,14 +6357,14 @@ index_assign_starts := fn(pc : PC) -> bool {
 tuple_array_index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 4 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }
-  if tok_at(pc, pc.idx + 1).kind != 22 { return false }
-  if tok_at(pc, pc.idx + 2).kind != 3 { return false }
-  if tok_at(pc, pc.idx + 3).kind != 14 { return false }
+  if kind_at(pc.toks, pc.idx) != 1 { return false }
+  if kind_at(pc.toks, pc.idx + 1) != 22 { return false }
+  if kind_at(pc.toks, pc.idx + 2) != 3 { return false }
+  if kind_at(pc.toks, pc.idx + 3) != 14 { return false }
   mut i := pc.idx + 3
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6364,7 +6373,7 @@ tuple_array_index_assign_starts := fn(pc : PC) -> bool {
     i += 1
   }
   if i >= nt { return false }
-  is_assign_tok(tok_at(pc, i).kind)
+  is_assign_tok(kind_at(pc.toks, i))
 }
 
 ## Is the cursor a DEEP array-element nested-field write `xs[i].f1.f2… = …` (a base `ident [ … ]`
@@ -6377,12 +6386,12 @@ tuple_array_index_assign_starts := fn(pc : PC) -> bool {
 deep_idx_field_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 1 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }      ## base ident
-  if tok_at(pc, pc.idx + 1).kind != 14 { return false } ## '[' directly after the base (no `.field` prefix)
+  if kind_at(pc.toks, pc.idx) != 1 { return false }      ## base ident
+  if kind_at(pc.toks, pc.idx + 1) != 14 { return false } ## '[' directly after the base (no `.field` prefix)
   mut i := pc.idx + 1            ## the '['
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6395,14 +6404,14 @@ deep_idx_field_assign_starts := fn(pc : PC) -> bool {
   mut ok := true
   mut going := true
   while going and i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 22 {
-      if i + 1 >= nt or tok_at(pc, i + 1).kind != 1 { ok = false; going = false }
+      if i + 1 >= nt or kind_at(pc.toks, i + 1) != 1 { ok = false; going = false }
       else { nf = nf + 1; i = i + 2 }
     } else if is_assign_tok(k) { going = false }   ## '=' / 'op=' — end of the field path
     else { ok = false; going = false }         ## '[' (inner index) / operator → a different form / a read
   }
-  ok and nf >= 2 and i < nt and is_assign_tok(tok_at(pc, i).kind)
+  ok and nf >= 2 and i < nt and is_assign_tok(kind_at(pc.toks, i))
 }
 
 ## Is the cursor an ARRAY-FIELD element write `xs[i].a.arr[j] = …` (a base `ident [ … ]` element,
@@ -6413,12 +6422,12 @@ deep_idx_field_assign_starts := fn(pc : PC) -> bool {
 arr_field_index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 1 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }      ## base ident
-  if tok_at(pc, pc.idx + 1).kind != 14 { return false } ## '[' directly after the base (outer index)
+  if kind_at(pc.toks, pc.idx) != 1 { return false }      ## base ident
+  if kind_at(pc.toks, pc.idx + 1) != 14 { return false } ## '[' directly after the base (outer index)
   mut i := pc.idx + 1            ## the outer '['
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6428,15 +6437,15 @@ arr_field_index_assign_starts := fn(pc : PC) -> bool {
   }
   ## `i` is just past the outer `]`; consume one or more `. ident` fields, then require the inner index.
   mut nf := 0
-  while i + 1 < nt and tok_at(pc, i).kind == 22 and tok_at(pc, i + 1).kind == 1 {
+  while i + 1 < nt and kind_at(pc.toks, i) == 22 and kind_at(pc.toks, i + 1) == 1 {
     nf += 1
     i += 2
   }
-  if nf == 0 or i >= nt or tok_at(pc, i).kind != 14 { return false }
+  if nf == 0 or i >= nt or kind_at(pc.toks, i) != 14 { return false }
   mut j := i                         ## the inner '['
   mut d2 := 0
   while j < nt {
-    k := tok_at(pc, j).kind
+    k := kind_at(pc.toks, j)
     if k == 14 { d2 = d2 + 1 }
     else if k == 15 {
       d2 = d2 - 1
@@ -6445,7 +6454,7 @@ arr_field_index_assign_starts := fn(pc : PC) -> bool {
     j += 1
   }
   if j >= nt { return false }
-  is_assign_tok(tok_at(pc, j).kind)   ## '=' / 'op=' just after the inner closing ']'
+  is_assign_tok(kind_at(pc.toks, j))   ## '=' / 'op=' just after the inner closing ']'
 }
 
 ## Is the cursor an array-of-struct element-FIELD write `a[i].f = …` or
@@ -6455,14 +6464,14 @@ arr_field_index_assign_starts := fn(pc : PC) -> bool {
 idx_field_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 1 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }      ## base ident
+  if kind_at(pc.toks, pc.idx) != 1 { return false }      ## base ident
   mut bi := pc.idx + 1
-  while bi + 1 < nt and tok_at(pc, bi).kind == 22 and tok_at(pc, bi + 1).kind == 1 { bi = bi + 2 }
-  if bi >= nt or tok_at(pc, bi).kind != 14 { return false } ## '['
+  while bi + 1 < nt and kind_at(pc.toks, bi) == 22 and kind_at(pc.toks, bi + 1) == 1 { bi = bi + 2 }
+  if bi >= nt or kind_at(pc.toks, bi) != 14 { return false } ## '['
   mut i := bi                    ## the '['
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6472,9 +6481,9 @@ idx_field_assign_starts := fn(pc : PC) -> bool {
   }
   ## i now points just past the closing ']'; need `. ident =`
   if i + 2 >= nt { return false }
-  k0 := tok_at(pc, i).kind
-  k1 := tok_at(pc, i + 1).kind
-  k2 := tok_at(pc, i + 2).kind
+  k0 := kind_at(pc.toks, i)
+  k1 := kind_at(pc.toks, i + 1)
+  k2 := kind_at(pc.toks, i + 2)
   k0 == 22 and k1 == 1 and is_assign_tok(k2)
 }
 
@@ -6487,14 +6496,14 @@ idx_field_assign_starts := fn(pc : PC) -> bool {
 field_index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 3 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }      ## base var ident
-  if tok_at(pc, pc.idx + 1).kind != 22 { return false } ## '.'
-  if tok_at(pc, pc.idx + 2).kind != 1 { return false }  ## field ident
-  if tok_at(pc, pc.idx + 3).kind != 14 { return false } ## '['
+  if kind_at(pc.toks, pc.idx) != 1 { return false }      ## base var ident
+  if kind_at(pc.toks, pc.idx + 1) != 22 { return false } ## '.'
+  if kind_at(pc.toks, pc.idx + 2) != 1 { return false }  ## field ident
+  if kind_at(pc.toks, pc.idx + 3) != 14 { return false } ## '['
   mut i := pc.idx + 3            ## the '['
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6503,7 +6512,7 @@ field_index_assign_starts := fn(pc : PC) -> bool {
     i += 1
   }
   if i >= nt { return false }
-  is_assign_tok(tok_at(pc, i).kind)   ## '=' / 'op=' just after the closing ']'
+  is_assign_tok(kind_at(pc.toks, i))   ## '=' / 'op=' just after the closing ']'
 }
 
 ## Is the cursor an indexed write through a NESTED field path — `o.i.v[k] = …` (≥2 `.field` levels
@@ -6516,18 +6525,18 @@ field_index_assign_starts := fn(pc : PC) -> bool {
 field_path_index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 3 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }      ## base var ident
+  if kind_at(pc.toks, pc.idx) != 1 { return false }      ## base var ident
   mut i := pc.idx + 1
   mut nf := 0
-  while i + 1 < nt and tok_at(pc, i).kind == 22 and tok_at(pc, i + 1).kind == 1 {
+  while i + 1 < nt and kind_at(pc.toks, i) == 22 and kind_at(pc.toks, i + 1) == 1 {
     nf += 1
     i += 2
   }
   if nf < 2 { return false }                            ## one owner is the shallow form above
-  if i >= nt or tok_at(pc, i).kind != 14 { return false } ## '[' right after the field path
+  if i >= nt or kind_at(pc.toks, i) != 14 { return false } ## '[' right after the field path
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 14 { depth = depth + 1 }
     else if k == 15 {
       depth = depth - 1
@@ -6536,7 +6545,7 @@ field_path_index_assign_starts := fn(pc : PC) -> bool {
     i += 1
   }
   if i >= nt { return false }
-  is_assign_tok(tok_at(pc, i).kind)   ## '=' / 'op=' just after the closing ']'
+  is_assign_tok(kind_at(pc.toks, i))   ## '=' / 'op=' just after the closing ']'
 }
 
 ## Is the cursor a NESTED-field write `o.i.v = …` (≥2 `.field` levels, ending in `=`)? Recognizes a
@@ -6547,23 +6556,23 @@ field_path_index_assign_starts := fn(pc : PC) -> bool {
 field_path_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 4 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }       ## base ident
-  if tok_at(pc, pc.idx + 1).kind != 22 { return false }  ## '.'
-  if tok_at(pc, pc.idx + 2).kind != 1 { return false }   ## first field ident
-  if tok_at(pc, pc.idx + 3).kind != 22 { return false }  ## a SECOND '.' → nested (≥2 fields)
+  if kind_at(pc.toks, pc.idx) != 1 { return false }       ## base ident
+  if kind_at(pc.toks, pc.idx + 1) != 22 { return false }  ## '.'
+  if kind_at(pc.toks, pc.idx + 2) != 1 { return false }   ## first field ident
+  if kind_at(pc.toks, pc.idx + 3) != 22 { return false }  ## a SECOND '.' → nested (≥2 fields)
   mut i := pc.idx + 1
   mut nf := 0
   mut ok := true
   mut going := true
   while going and i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 22 {
-      if i + 1 >= nt or tok_at(pc, i + 1).kind != 1 { ok = false; going = false }
+      if i + 1 >= nt or kind_at(pc.toks, i + 1) != 1 { ok = false; going = false }
       else { nf = nf + 1; i = i + 2 }
     } else if is_assign_tok(k) { going = false }   ## '=' / 'op=' — end of the field path
     else { ok = false; going = false }        ## '[' / '(' / operator → a different form
   }
-  ok and nf >= 2 and i < nt and is_assign_tok(tok_at(pc, i).kind)
+  ok and nf >= 2 and i < nt and is_assign_tok(kind_at(pc.toks, i))
 }
 
 ## Is the cursor a FIELD-THROUGH-POINTER write `deref(p).field = v` / `deref(node.next).field = v` (a
@@ -6577,21 +6586,21 @@ deref_field_index_assign_starts := fn(pc : PC) -> bool {
   mut i := pc.idx + 1
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 10 { depth = depth + 1 }
     else if k == 11 { depth = depth - 1; if depth == 0 { i = i + 1; break } }
     i += 1
   }
   mut nf := 0
-  while i + 1 < nt and tok_at(pc, i).kind == 22 and tok_at(pc, i + 1).kind == 1 {
+  while i + 1 < nt and kind_at(pc.toks, i) == 22 and kind_at(pc.toks, i + 1) == 1 {
     nf += 1
     i += 2
   }
-  if nf == 0 or i >= nt or tok_at(pc, i).kind != 14 { return false }
+  if nf == 0 or i >= nt or kind_at(pc.toks, i) != 14 { return false }
   mut j := i
   mut d2 := 0
   while j < nt {
-    k := tok_at(pc, j).kind
+    k := kind_at(pc.toks, j)
     if k == 14 { d2 = d2 + 1 }
     else if k == 15 {
       d2 = d2 - 1
@@ -6600,7 +6609,7 @@ deref_field_index_assign_starts := fn(pc : PC) -> bool {
     j += 1
   }
   if j >= nt { return false }
-  is_assign_tok(tok_at(pc, j).kind)
+  is_assign_tok(kind_at(pc.toks, j))
 }
 
 ## Is the cursor a FIELD-THROUGH-POINTER write with an indexed array element followed by a scalar
@@ -6613,21 +6622,21 @@ deref_field_index_path_assign_starts := fn(pc : PC) -> bool {
   mut i := pc.idx + 1
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 10 { depth = depth + 1 }
     else if k == 11 { depth = depth - 1; if depth == 0 { i = i + 1; break } }
     i += 1
   }
   mut nf := 0
-  while i + 1 < nt and tok_at(pc, i).kind == 22 and tok_at(pc, i + 1).kind == 1 {
+  while i + 1 < nt and kind_at(pc.toks, i) == 22 and kind_at(pc.toks, i + 1) == 1 {
     nf += 1
     i += 2
   }
-  if nf == 0 or i >= nt or tok_at(pc, i).kind != 14 { return false }
+  if nf == 0 or i >= nt or kind_at(pc.toks, i) != 14 { return false }
   mut j := i
   mut d2 := 0
   while j < nt {
-    k := tok_at(pc, j).kind
+    k := kind_at(pc.toks, j)
     if k == 14 { d2 = d2 + 1 }
     else if k == 15 {
       d2 = d2 - 1
@@ -6637,11 +6646,11 @@ deref_field_index_path_assign_starts := fn(pc : PC) -> bool {
   }
   if j >= nt { return false }
   mut nf2 := 0
-  while j + 1 < nt and tok_at(pc, j).kind == 22 and tok_at(pc, j + 1).kind == 1 {
+  while j + 1 < nt and kind_at(pc.toks, j) == 22 and kind_at(pc.toks, j + 1) == 1 {
     nf2 += 1
     j += 2
   }
-  nf2 > 0 and j < nt and is_assign_tok(tok_at(pc, j).kind)
+  nf2 > 0 and j < nt and is_assign_tok(kind_at(pc.toks, j))
 }
 
 deref_field_assign_starts := fn(pc : PC) -> bool {
@@ -6652,25 +6661,25 @@ deref_field_assign_starts := fn(pc : PC) -> bool {
   mut i := pc.idx + 1                                      ## at '('
   mut depth := 0
   while i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 10 { depth = depth + 1 }
     else if k == 11 { depth = depth - 1; if depth == 0 { i = i + 1; break } }
     i += 1
   }
   ## `i` is just past the `)`. A field-through-pointer store has `.` here (not `=` / `[` / `(`).
-  if i >= nt or tok_at(pc, i).kind != 22 { return false }  ## must be '.'
+  if i >= nt or kind_at(pc.toks, i) != 22 { return false }  ## must be '.'
   mut nf := 0
   mut ok := true
   mut going := true
   while going and i < nt {
-    k := tok_at(pc, i).kind
+    k := kind_at(pc.toks, i)
     if k == 22 {
-      if i + 1 >= nt or tok_at(pc, i + 1).kind != 1 { ok = false; going = false }
+      if i + 1 >= nt or kind_at(pc.toks, i + 1) != 1 { ok = false; going = false }
       else { nf = nf + 1; i = i + 2 }
     } else if is_assign_tok(k) { going = false }           ## '=' / 'op=' — end of the field path
     else { ok = false; going = false }                     ## '[' / '(' / operator → a call / read
   }
-  ok and nf >= 1 and i < nt and is_assign_tok(tok_at(pc, i).kind)
+  ok and nf >= 1 and i < nt and is_assign_tok(kind_at(pc.toks, i))
 }
 
 ## Is the cursor a NESTED TUPLE-element write `t.N.M = …` (EXACTLY two numeric `.<int>` levels ending in
@@ -6682,12 +6691,12 @@ deref_field_assign_starts := fn(pc : PC) -> bool {
 tuple_nested_index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 5 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }       ## base ident
-  if tok_at(pc, pc.idx + 1).kind != 22 { return false }  ## '.'
-  if tok_at(pc, pc.idx + 2).kind != 3 { return false }   ## int index N
-  if tok_at(pc, pc.idx + 3).kind != 22 { return false }  ## '.'
-  if tok_at(pc, pc.idx + 4).kind != 3 { return false }   ## int index M
-  is_assign_tok(tok_at(pc, pc.idx + 5).kind)              ## '=' / 'op=' directly after M (no deeper `.`)
+  if kind_at(pc.toks, pc.idx) != 1 { return false }       ## base ident
+  if kind_at(pc.toks, pc.idx + 1) != 22 { return false }  ## '.'
+  if kind_at(pc.toks, pc.idx + 2) != 3 { return false }   ## int index N
+  if kind_at(pc.toks, pc.idx + 3) != 22 { return false }  ## '.'
+  if kind_at(pc.toks, pc.idx + 4) != 3 { return false }   ## int index M
+  is_assign_tok(kind_at(pc.toks, pc.idx + 5))              ## '=' / 'op=' directly after M (no deeper `.`)
 }
 
 ## Is the cursor a ONE-level TUPLE-element write `t.N = …` (a single numeric `.<int>` level ending in
@@ -6699,10 +6708,10 @@ tuple_nested_index_assign_starts := fn(pc : PC) -> bool {
 tuple_index_assign_starts := fn(pc : PC) -> bool {
   nt := ntoks(pc)
   if pc.idx + 3 >= nt { return false }
-  if tok_at(pc, pc.idx).kind != 1 { return false }       ## base ident
-  if tok_at(pc, pc.idx + 1).kind != 22 { return false }  ## '.'
-  if tok_at(pc, pc.idx + 2).kind != 3 { return false }   ## int index N
-  is_assign_tok(tok_at(pc, pc.idx + 3).kind)              ## '=' / 'op=' directly after N (no deeper `.`)
+  if kind_at(pc.toks, pc.idx) != 1 { return false }       ## base ident
+  if kind_at(pc.toks, pc.idx + 1) != 22 { return false }  ## '.'
+  if kind_at(pc.toks, pc.idx + 2) != 3 { return false }   ## int index N
+  is_assign_tok(kind_at(pc.toks, pc.idx + 3))              ## '=' / 'op=' directly after N (no deeper `.`)
 }
 
 ## Set statement `h`'s `next` link to `nx` (reconstruct the variant with the new tail handle).
@@ -6773,12 +6782,12 @@ p_stmts := fn(in out pc : PC) -> Option(ptr(mut Stmt)) {
   at_end := P_TAIL
   mut head : Option(ptr(mut Stmt)) = Option.None
   mut tail : Option(ptr(mut Stmt)) = Option.None
-  while cur(pc).kind != 13 and cur(pc).kind != 0 {
+  while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
     ## Skip an optional `;` statement SEPARATOR (kind 30). The lean lexer emits no newline tokens,
     ## so statements are normally newline-separated with nothing in the stream between them; but the
     ## source may also write two statements on one line with a `;` (`{ cp = i64(i); i = n }`). Without
     ## this, the `;` would be parsed as a (bogus) expression statement and drift the cursor.
-    if cur(pc).kind == 30 {
+    if kind_at(pc.toks, pc.idx) == 30 {
       pc.idx = pc.idx + 1
     } else {
       s := p_stmt_or_expr(pc, at_end)
@@ -6804,7 +6813,7 @@ p_stmts := fn(in out pc : PC) -> Option(ptr(mut Stmt)) {
 ## Factored out of `parse_decl` so that fn's own register/scratch budget stays unchanged.
 skip_type_param := fn(in out pc : PC) -> bool {
   nt := ntoks(pc)
-  if cur(pc).kind == 10 and pc.idx + 1 < nt and tok_at(pc, pc.idx + 1).kind == 1 {
+  if kind_at(pc.toks, pc.idx) == 10 and pc.idx + 1 < nt and kind_at(pc.toks, pc.idx + 1) == 1 {
     pc.idx = pc.idx + 3   ## consume '(' , the type-param ident `T` , ')'
     return true
   }
@@ -6820,7 +6829,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
   pc.idx = pc.idx + 1                       ## '{'
   mut fhead : Option(ptr(mut FieldDecl)) = Option.None
   mut ftail : Option(ptr(mut FieldDecl)) = Option.None
-  while cur(pc).kind != 13 and cur(pc).kind != 0 {
+  while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
     ## FIELD-LEVEL layout attributes (spec Types §8; `@` is kind 33). `@offset(N)` gives the field an
     ## explicit BYTE offset (MMIO / register maps) — a PREFIX surface marker (`@offset(N) x : T`)
     ## consumed here so the following `name : T` stays aligned; the VALUE is recovered by the lower via a
@@ -6838,7 +6847,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
     ## default WORD layout the lower has no byte-offset path and would silently ignore them (a wrong-layout
     ## miscompile), so a field-level layout attribute on a NON-packed struct also fails LOUD. A STRUCT/ENUM
     ## decl-level attribute is consumed before this call.
-    while cur(pc).kind == 33 {
+    while kind_at(pc.toks, pc.idx) == 33 {
       an := tok_at(pc, pc.idx + 1)
       anm := str_at(pc.src + an.start, an.len)
       if not (str_eq(anm, "offset") or str_eq(anm, "align") or str_eq(anm, "endian")) {
@@ -6848,12 +6857,12 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
         panic("selfhost: field-level @offset(N)/@align(N)/@endian(...) require a @packed struct (the word layout has no byte-offset path)")
       }
       pc.idx = pc.idx + 2                     ## '@' offset/align
-      if cur(pc).kind == 10 {                 ## '(' N ')' — the balanced argument list
+      if kind_at(pc.toks, pc.idx) == 10 {                 ## '(' N ')' — the balanced argument list
         mut ld := 1
         pc.idx = pc.idx + 1
-        while ld != 0 and cur(pc).kind != 0 {
-          if cur(pc).kind == 10 { ld = ld + 1 }
-          else if cur(pc).kind == 11 { ld = ld - 1 }
+        while ld != 0 and kind_at(pc.toks, pc.idx) != 0 {
+          if kind_at(pc.toks, pc.idx) == 10 { ld = ld + 1 }
+          else if kind_at(pc.toks, pc.idx) == 11 { ld = ld - 1 }
           pc.idx = pc.idx + 1
         }
       }
@@ -6868,21 +6877,21 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
     mut mts : usize = 0
     mut mtl := 0
     mut mwsize := 1                   ## field size in words (1 scalar; N for [T; N])
-    if cur(pc).kind == 8 {                  ## ': T'  — a struct field
+    if kind_at(pc.toks, pc.idx) == 8 {                  ## ': T'  — a struct field
       pc.idx = pc.idx + 1                   ## ':'
       ## §8 layout attributes are a PREFIX surface (`@offset(N) x : T`, consumed above before the field
       ## name); an attribute placed AFTER the `:` (`x : @offset(N) T`) is misplaced. The type-parse below
       ## would capture the `@` token as the type head and silently DROP the attribute — a wrong-layout
       ## miscompile. Fail LOUD instead (fixpoint-neutral: no `src`/`lib` field carries this shape).
-      if cur(pc).kind == 33 {
+      if kind_at(pc.toks, pc.idx) == 33 {
         panic("selfhost: a layout attribute (@offset/@align/@endian) must PREFIX the field, not follow the ':' — write `@offset(N) name : T`, not `name : @offset(N) T`")
       }
-      if cur(pc).kind == 14 {               ## '[ T ; N ]' — a fixed-array field (multi-word)
+      if kind_at(pc.toks, pc.idx) == 14 {               ## '[ T ; N ]' — a fixed-array field (multi-word)
         obr := cur(pc)                      ## the '[' — the field type span STARTS here
         pc.idx = pc.idx + 1                 ## '['
         pc.idx = pc.idx + 1                 ## element type T
         pc.idx = pc.idx + 1                 ## ';'
-        if cur(pc).kind == 3 {              ## an INT-LITERAL length N (the common case)
+        if kind_at(pc.toks, pc.idx) == 3 {              ## an INT-LITERAL length N (the common case)
           nt := cur(pc)                     ## the length N (an int literal token)
           mwsize = lit_val_at(pc, nt.start, nt.len)
           pc.idx = pc.idx + 1               ## N
@@ -6895,7 +6904,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
           ## instance's comptime-value bindings. `src/`/`lib/` declare only literal lengths →
           ## fixpoint-neutral.
           mwsize = 0
-          while cur(pc).kind != 15 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 }
+          while kind_at(pc.toks, pc.idx) != 15 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 }
         }
         cbr := cur(pc)                      ## the ']'
         pc.idx = pc.idx + 1                 ## ']'
@@ -6903,7 +6912,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
         ## field as an ARRAY — sizes it (`field_words` via `mwsize`), and `display` recurses into it.
         mts = obr.start
         mtl = cbr.start + cbr.len - obr.start
-      } else if cur(pc).kind == 10 {          ## '( T0 , … , TN )' — a TUPLE field (multi-word)
+      } else if kind_at(pc.toks, pc.idx) == 10 {          ## '( T0 , … , TN )' — a TUPLE field (multi-word)
         ## capture the balanced `(…)` span + the WORD COUNT (top-level commas + 1, scalar components)
         ## — the general type branch below mis-stops at the first `,` for a leading `(`. Sizing the
         ## field by its component count lets a following field land past it, and `display` recurse in.
@@ -6911,8 +6920,8 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
         mut tdp := 0
         mut cmn := 0
         mut go2 := true
-        while go2 and cur(pc).kind != 0 {
-          k := cur(pc).kind
+        while go2 and kind_at(pc.toks, pc.idx) != 0 {
+          k := kind_at(pc.toks, pc.idx)
           if k == 10 { tdp = tdp + 1 }
           else if k == 11 { tdp = tdp - 1 ; if tdp == 0 { go2 = false } }
           else if k == 9 and tdp == 1 { cmn = cmn + 1 }
@@ -6933,9 +6942,9 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
         ## STOP the type-span skip at a top-level `=` (kind 21) too, so a struct-field DEFAULT
         ## (`x : T = <expr>`, spec Types §9.4 / TYP-8) is NOT swallowed into the type span; the
         ## `= <expr>` is skipped just below. (Neutral: no src/lib field carries a default → no `=`.)
-        while cur(pc).kind != 0 and (td != 0 or (cur(pc).kind != 9 and cur(pc).kind != 13 and cur(pc).kind != 21)) {
-          if cur(pc).kind == 10 { td = td + 1 }
-          else if cur(pc).kind == 11 { td = td - 1 }
+        while kind_at(pc.toks, pc.idx) != 0 and (td != 0 or (kind_at(pc.toks, pc.idx) != 9 and kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 21)) {
+          if kind_at(pc.toks, pc.idx) == 10 { td = td + 1 }
+          else if kind_at(pc.toks, pc.idx) == 11 { td = td - 1 }
           pc.idx = pc.idx + 1
         }
         lt := tok_at(pc, pc.idx - 1)        ## last type token — extend the span to cover the full type
@@ -6946,17 +6955,17 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
       ## `driver::collect_struct_table` and RE-LEXED at each construction site. Here we only SKIP the
       ## `= <expr>` tokens (paren/bracket-balanced, up to the top-level `,`/`}`) so the next member
       ## aligns. Neutral: no `src/`/`lib/` struct field declares a default → no `=` here → byte-identical.
-      if cur(pc).kind == 21 {
+      if kind_at(pc.toks, pc.idx) == 21 {
         pc.idx = pc.idx + 1                 ## '='
         mut dd := 0
-        while cur(pc).kind != 0 and (dd != 0 or (cur(pc).kind != 9 and cur(pc).kind != 13)) {
-          dk := cur(pc).kind
+        while kind_at(pc.toks, pc.idx) != 0 and (dd != 0 or (kind_at(pc.toks, pc.idx) != 9 and kind_at(pc.toks, pc.idx) != 13)) {
+          dk := kind_at(pc.toks, pc.idx)
           if dk == 10 or dk == 14 { dd = dd + 1 }
           else if dk == 11 or dk == 15 { dd = dd - 1 }
           pc.idx = pc.idx + 1
         }
       }
-    } else if cur(pc).kind == 10 {          ## '( T , … )' — an enum variant payload
+    } else if kind_at(pc.toks, pc.idx) == 10 {          ## '( T , … )' — an enum variant payload
       pc.idx = pc.idx + 1                   ## '('
       ## Count ONE arity per payload TYPE, skipping each type PAREN-BALANCED — a payload may be
       ## multi-token (`ptr(Expr)`, `Vec(T)`), and its inner `)` must NOT be mistaken for the end of
@@ -6964,7 +6973,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
       ## terminate the loop, so a 6-payload variant like `FieldAssign(…, ptr(Expr), usize)` was
       ## mis-counted → `enum_max_arity` came up short → the matched payload local was under-sized →
       ## the high-index binding (`nx`) read out of bounds. Mirrors the struct-field type skip.)
-      while cur(pc).kind != 11 and cur(pc).kind != 0 {
+      while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
         pt := cur(pc)                       ## the head token of this payload's type
         ## An enum variant payload is a list of POSITIONAL TYPE-exprs (`V(T, …)`, grammar §130 variant
         ## ::= ident [ "(" type-expr {sep type-expr} ")" ]) — NOT named fields. A `name : T` component
@@ -6973,7 +6982,7 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
         ## `StructLit` for a non-existent struct → `emit_struct_assign`'s slot math UNDERFLOWED and the
         ## I11 checked-arith trap fired (`ud2`/SIGILL). Fail LOUD with a clear message instead. src uses
         ## only positional payloads, so this never fires for the self-host build → fixpoint-neutral.
-        if pc.idx + 1 < ntoks(pc) and tok_at(pc, pc.idx + 1).kind == 8 {
+        if pc.idx + 1 < ntoks(pc) and kind_at(pc.toks, pc.idx + 1) == 8 {
           panic("selfhost: enum variant payload must be positional types `V(T, ...)`, not named fields `V(name : T, ...)`")
         }
         mut first_array := false
@@ -6988,16 +6997,16 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
         }
         marity += 1
         mut td := 0
-        while cur(pc).kind != 0 and (td != 0 or (cur(pc).kind != 9 and cur(pc).kind != 11)) {
-          if cur(pc).kind == 10 { td = td + 1 }
-          else if cur(pc).kind == 11 { td = td - 1 }
+        while kind_at(pc.toks, pc.idx) != 0 and (td != 0 or (kind_at(pc.toks, pc.idx) != 9 and kind_at(pc.toks, pc.idx) != 11)) {
+          if kind_at(pc.toks, pc.idx) == 10 { td = td + 1 }
+          else if kind_at(pc.toks, pc.idx) == 11 { td = td - 1 }
           pc.idx = pc.idx + 1
         }
         if first_array {
           last_pt := tok_at(pc, pc.idx - 1)
           mtl = last_pt.start + last_pt.len - mts
         }
-        if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between payload types
+        if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ',' between payload types
       }
       pc.idx = pc.idx + 1                   ## ')'
     }
@@ -7012,9 +7021,9 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
     ## (byte-identical). `=` is token kind 21 (distinct from `==` kind 20). A `=` NOT followed by an
     ## integer literal (a signed `= -1`, or a `= EXPR` — both spec-additive, unspecified in v1) is a
     ## malformed pin → fail LOUD (never a silent mis-parse).
-    if cur(pc).kind == 21 {                 ## `=`
+    if kind_at(pc.toks, pc.idx) == 21 {                 ## `=`
       pc.idx = pc.idx + 1                   ## `=`
-      if cur(pc).kind != 3 {
+      if kind_at(pc.toks, pc.idx) != 3 {
         panic("selfhost: enum discriminant pin `= N` requires a non-negative integer literal (spec Types §6.2 / grammar §130 `\"=\" int`)")
       }
       pin := cur(pc)
@@ -7023,14 +7032,14 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
       ## The pin is EXACTLY one integer literal (grammar `"=" int`). A token OTHER than `,`/`}` here means
       ## a trailing EXPRESSION (`= 0 - 1`) — otherwise the `= 0` is silently taken and the `- 1` mis-parses
       ## into bogus extra variants (the same silent-mis-parse class the pin fix closes). Fail LOUD.
-      if cur(pc).kind != 9 and cur(pc).kind != 13 {
+      if kind_at(pc.toks, pc.idx) != 9 and kind_at(pc.toks, pc.idx) != 13 {
         panic("selfhost: enum discriminant pin must be a SINGLE integer literal, not an expression (spec Types §6.2 / grammar §130 `\"=\" int`)")
       }
     }
     fnew := fnode(pc.arena, FieldDecl(ns = mn.start, nl = mn.len, arity = marity, next = Option.None, ts = mts, tl = mtl, wsize = mwsize))
     match ftail { Some(ft0) => { deref(ft0).next = Option.Some(fnew) }; None => { fhead = Option.Some(fnew) } }
     ftail = Option.Some(fnew)
-    if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between members
+    if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ',' between members
   }
   pc.idx = pc.idx + 1                       ## '}'
   fhead
@@ -7040,9 +7049,9 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
 ## Only an ADJACENT `(` belongs to the head (`tok_adjacent`): on the next line it opens a projection.
 skip_type_rest := fn(in out pc : PC) {
   mut depth : usize = 0
-  if tok_at(pc, pc.idx - 1).kind == 14 { depth = 1 }   ## kind-literal-ok: '[', the head itself
+  if kind_at(pc.toks, pc.idx - 1) == 14 { depth = 1 }   ## kind-literal-ok: '[', the head itself
   loop {
-    k := cur(pc).kind
+    k := kind_at(pc.toks, pc.idx)
     if k == 0 or depth == 0 and (k != 10 or not tok_adjacent(pc, pc.idx)) { return }   ## kind-literal-ok: EOF; '(' after the head
     if k == 10 or k == 14 { depth += 1 }               ## kind-literal-ok: '(' '['
     if k == 11 or k == 15 { depth = depth - 1 }        ## kind-literal-ok: ')' ']'
@@ -7057,16 +7066,16 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## `ret`. First slice records the first limit only (single-limit `@limits(no_comptime)`); a multi-limit
   ## contract is a follow-up. src/ declares no `@limits`, so this path is never taken there — the
   ## self-host build is byte-identical (the TOOL-1 fixpoint holds).
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1
      and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "limits") {
     pc.idx = pc.idx + 2                                    ## '@' 'limits'
-    if cur(pc).kind == 10 { pc.idx = pc.idx + 1 }          ## '('
+    if kind_at(pc.toks, pc.idx) == 10 { pc.idx = pc.idx + 1 }          ## '('
     mut lts : usize = 0
-    if cur(pc).kind == 1 { lts = cur(pc).start }           ## start of the FIRST limit name
-    while cur(pc).kind != 11 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 } ## consume the whole list
+    if kind_at(pc.toks, pc.idx) == 1 { lts = cur(pc).start }           ## start of the FIRST limit name
+    while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 } ## consume the whole list
     mut ltl := 0
     if lts != 0 { lastt := tok_at(pc, pc.idx - 1); ltl = (lastt.start + lastt.len) - lts }  ## span the WHOLE list
-    if cur(pc).kind == 11 { pc.idx = pc.idx + 1 }          ## ')'
+    if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }          ## ')'
     ph := newnode(pc.arena, Expr.Num(0, 0, 0))
     ## `arity = 99` is the LIMITS-MARKER sentinel — distinguishes this alias-shaped kind-0 decl (whose
     ## `ret` span covers the FULL limit list, e.g. "no_comptime, no_alloc") from a real value/alias/brand
@@ -7102,7 +7111,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## source scan (`local_is_mut`) to give it .data storage + label-addressed reads/writes.
     else if tok_kw(pc, "mut") { pc.idx = pc.idx + 1; pfx_mut = true }
     else if tok_kw(pc, "comptime") { pc.idx = pc.idx + 1; pfx_comptime = true }
-    else if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 {
+    else if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 {
       pfxnm := str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len)
       if str_eq(pfxnm, "test") { want_pfx = false }
       ## `@abi(value)` is a CALLING-CONVENTION attribute on a FUNCTION (Functions §6; Types §8 is
@@ -7120,9 +7129,9 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         ## consume `@ section ( "name" )`. The section NAME is recovered by the lower via a source scan
         ## (`global_section_name`, like `local_is_mut`/`@inline`), so no Decl field is needed here.
         pc.idx = pc.idx + 2                                   ## '@' 'section'
-        if cur(pc).kind == 10 { pc.idx = pc.idx + 1 }         ## '('
-        if cur(pc).kind == 4 { pc.idx = pc.idx + 1 }          ## the "name" string literal
-        if cur(pc).kind == 11 { pc.idx = pc.idx + 1 }         ## ')'
+        if kind_at(pc.toks, pc.idx) == 10 { pc.idx = pc.idx + 1 }         ## '('
+        if kind_at(pc.toks, pc.idx) == 4 { pc.idx = pc.idx + 1 }          ## the "name" string literal
+        if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }         ## ')'
       }
       else if str_eq(pfxnm, "export") {
         ## `@export("name")` — a linker-symbol directive (Modules §6.3): the declaration additionally
@@ -7131,9 +7140,9 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         ## (`export_name`, like `@section`), so no Decl field is needed. src uses no `@export` → the
         ## self-host build never takes this path (fixpoint-neutral).
         pc.idx = pc.idx + 2                                   ## '@' 'export'
-        if cur(pc).kind == 10 { pc.idx = pc.idx + 1 }         ## '('
-        if cur(pc).kind == 4 { pc.idx = pc.idx + 1 }          ## the "name" string literal
-        if cur(pc).kind == 11 { pc.idx = pc.idx + 1 }         ## ')'
+        if kind_at(pc.toks, pc.idx) == 10 { pc.idx = pc.idx + 1 }         ## '('
+        if kind_at(pc.toks, pc.idx) == 4 { pc.idx = pc.idx + 1 }          ## the "name" string literal
+        if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }         ## ')'
       }
       ## `@offset(N)` is the FIELD lever of Types §8 ("give a FIELD an explicit offset"): a byte
       ## position INSIDE an aggregate. A declaration — a binding or a type — has no offset to give,
@@ -7169,12 +7178,12 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         ## does with `sm_packed`.
         if str_eq(pfxnm, "packed") { pfx_packed = true }
         pc.idx = pc.idx + 2                                   ## '@' attr
-        if cur(pc).kind == 10 {
+        if kind_at(pc.toks, pc.idx) == 10 {
           mut ldepth := 1
           pc.idx = pc.idx + 1
-          while ldepth != 0 and cur(pc).kind != 0 {
-            if cur(pc).kind == 10 { ldepth = ldepth + 1 }
-            else if cur(pc).kind == 11 { ldepth = ldepth - 1 }
+          while ldepth != 0 and kind_at(pc.toks, pc.idx) != 0 {
+            if kind_at(pc.toks, pc.idx) == 10 { ldepth = ldepth + 1 }
+            else if kind_at(pc.toks, pc.idx) == 11 { ldepth = ldepth - 1 }
             pc.idx = pc.idx + 1
           }
         }
@@ -7184,7 +7193,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     else { want_pfx = false }
   }
   if pfx_mut and pfx_comptime { reject_at(pc, "selfhost: `comptime mut` is invalid — a comptime binding is immutable (Comptime §2.2)", cur(pc).start) }
-  if pfx_comptime and (tok_kw(pc, "if") or tok_kw(pc, "for") or tok_kw(pc, "match") or cur(pc).kind == 12) {
+  if pfx_comptime and (tok_kw(pc, "if") or tok_kw(pc, "for") or tok_kw(pc, "match") or kind_at(pc.toks, pc.idx) == 12) {
     reject_at(pc, "selfhost: standalone top-level `comptime if/for/match` is not a module item (Grammar §130)", cur(pc).start)
   }
   ## `@test("desc") fn() { … }` (TOOL-5) — a TEST function (kind 5). Anonymous: recorded as a
@@ -7194,34 +7203,34 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## list is consumed empty. ADDITIVE — a non-`@test` decl flows through the existing path below.
   ## (Recognized at decl START — distinct from a value-position `@abi(syscall)`, which follows a
   ## `name :=`; only `@test` appears where a decl name is expected.)
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1
      and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "test") {
     pc.idx = pc.idx + 1                       ## '@'
     pc.idx = pc.idx + 1                       ## 'test'
     mut ds := 0
     mut dl := 0
-    if cur(pc).kind == 10 {                   ## '('
+    if kind_at(pc.toks, pc.idx) == 10 {                   ## '('
       pc.idx = pc.idx + 1
-      if cur(pc).kind == 4 {                  ## the description string literal (span covers quotes)
+      if kind_at(pc.toks, pc.idx) == 4 {                  ## the description string literal (span covers quotes)
         dt := cur(pc); ds = dt.start + 1; dl = dt.len - 2   ## inner span (strip the quotes)
         pc.idx = pc.idx + 1
       }
-      if cur(pc).kind == 11 { pc.idx = pc.idx + 1 }   ## ')'
+      if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }   ## ')'
     }
     if tok_kw(pc, "fn") { pc.idx = pc.idx + 1 }       ## 'fn'
-    if cur(pc).kind == 10 { pc.idx = pc.idx + 1 }     ## '('
-    if cur(pc).kind == 11 { pc.idx = pc.idx + 1 }     ## ')' — a test takes no parameters
+    if kind_at(pc.toks, pc.idx) == 10 { pc.idx = pc.idx + 1 }     ## '('
+    if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }     ## ')' — a test takes no parameters
     ## Capture the `-> R` return type HEAD (like the normal fn path): the lower needs it to know
     ## the test returns a `Result` (a wide register return) — without it the `return Result(…).Err(…)`
     ## mis-lowers to a scalar 0, so the runner's `Ok`-tag check would pass every test. Then skip any
     ## remaining return-type tokens up to the body '{' (kind 12).
     mut trt := Token(kind = 0, start = 0, len = 0)
-    if cur(pc).kind == 6 {                            ## '->'
+    if kind_at(pc.toks, pc.idx) == 6 {                            ## '->'
       pc.idx = pc.idx + 1
       trt = cur(pc)                                   ## result type head (e.g. `Result`)
       pc.idx = pc.idx + 1
     }
-    while cur(pc).kind != 12 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 }
+    while kind_at(pc.toks, pc.idx) != 12 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 }
     pc.idx = pc.idx + 1                       ## '{'
     ## body: statements + an optional trailing return expr (the fn-body shape, kept local here).
     mut shead : Option(ptr(mut Stmt)) = Option.None
@@ -7229,14 +7238,14 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## `Num(-1)` with no span is the fn path's NO-TAIL marker (`expr_is_no_tail`); a `0` here was read by
     ## sema as a trailing value `0` and compared with the test's `-> Result(…)`.
     mut tbody := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
-    while cur(pc).kind != 13 and cur(pc).kind != 0 {
+    while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
       if elem_starts(pc, trt.len != 0) {
         s := p_stmt(pc)
         match stail { Some(st0) => { set_stmt_next(pc.arena, stmt_last(st0), Option.Some(s)) }; None => { shead = Option.Some(s) } }
         stail = Option.Some(s)
       } else {
         e := p_result(pc)
-        if cur(pc).kind == 13 or cur(pc).kind == 0 { tbody = e } else {
+        if kind_at(pc.toks, pc.idx) == 13 or kind_at(pc.toks, pc.idx) == 0 { tbody = e } else {
           es := snode(pc.arena, Stmt.ExprStmt(e, Option.None))
           match stail { Some(st0) => { set_stmt_next(pc.arena, stmt_last(st0), Option.Some(es)) }; None => { shead = Option.Some(es) } }
           stail = Option.Some(es)
@@ -7257,17 +7266,17 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## decls (fed alongside via compile_files) — the import itself is a parse-only no-op (kind 0,
   ## empty name, `Num(0)` placeholder; matches no lookup, emits no code). Recognized by a leading
   ## `(` (kind 10) where a decl name (ident) is expected.
-  if cur(pc).kind == 10 {
+  if kind_at(pc.toks, pc.idx) == 10 {
     gopen := cur(pc)                          ## the '(' token — start of the verbatim import span
     pc.idx = pc.idx + 1                       ## '('
-    while cur(pc).kind != 11 and cur(pc).kind != 0 {                          ## names + ','
+    while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {                          ## names + ','
       zug := reject_lone_underscore(pc, pc.idx)
       pc.idx = pc.idx + 1
     }
     pc.idx = pc.idx + 1                       ## ')'
-    if cur(pc).kind == 5 { pc.idx = pc.idx + 1 }   ## ':='
-    if cur(pc).kind == 1 { pc.idx = pc.idx + 1 }   ## head module ident
-    while cur(pc).kind == 7 {
+    if kind_at(pc.toks, pc.idx) == 5 { pc.idx = pc.idx + 1 }   ## ':='
+    if kind_at(pc.toks, pc.idx) == 1 { pc.idx = pc.idx + 1 }   ## head module ident
+    while kind_at(pc.toks, pc.idx) == 7 {
       pc.idx = pc.idx + 1                     ## '::'
       pc.idx = pc.idx + 1                     ## next path ident
     }
@@ -7307,10 +7316,10 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## annotation is dropped (ret_ts/tl = 0) to avoid the alias/brand paths' type-span interpretation.
   ## Only fires when the token after the name is `:` (kind 8) — the current error case — so `:=` decls
   ## are byte-identical and src/ (which uses only `:=` at top level) keeps the TOOL-1 fixpoint.
-  if cur(pc).kind == 8 {
+  if kind_at(pc.toks, pc.idx) == 8 {
     pc.idx = pc.idx + 1                         ## ':'
-    while cur(pc).kind != 21 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 }   ## scan the type to '='
-    if cur(pc).kind == 21 { pc.idx = pc.idx + 1 }   ## '='
+    while kind_at(pc.toks, pc.idx) != 21 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 }   ## scan the type to '='
+    if kind_at(pc.toks, pc.idx) == 21 { pc.idx = pc.idx + 1 }   ## '='
     aroot := p_or(pc)
     ## optional trailing `when <comptime-predicate>` DECLARATION-GUARD on the type-annotated binding
     ## (Comptime §7.1/§9; CT-5): `K : u64 = 256 when target.arch == Arch.x86_64`. Same clause the fn /
@@ -7327,23 +7336,23 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       body_stmts = Option.None, fields_head = Option.None, ret_ts = 0, ret_tl = 0,
       mod_start = pc.mod_s, mod_len = pc.mod_l, when_cond = awhen, alias_ts = 0, alias_tl = 0)))
   }
-  if cur(pc).kind != 5 { return Result(usize, ParseErr).Err(ParseErr.Expected(5)) }
+  if kind_at(pc.toks, pc.idx) != 5 { return Result(usize, ParseErr).Err(ParseErr.Expected(5)) }
   pc.idx = pc.idx + 1                         ## ':='
   ## `Name := T.require(pred)` — the UFCS spelling of a validity-contract alias (Types §8.1).
   ## This path mirrors the existing `@require(pred) T` path for a bare type name; the predicate remains
   ## in source for `lower_layout::require_pred`, so no AST/Decl field changes. Named aggregate types are
   ## accepted here as well. Inline aggregate declarations and other multi-token type forms remain
   ## fail-loud until their own layout/ABI slices are implemented.
-  if cur(pc).kind == 1 and tok_at(pc, pc.idx + 1).kind == 22
-     and tok_at(pc, pc.idx + 2).kind == 1
+  if kind_at(pc.toks, pc.idx) == 1 and kind_at(pc.toks, pc.idx + 1) == 22
+     and kind_at(pc.toks, pc.idx + 2) == 1
      and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 2).start, tok_at(pc, pc.idx + 2).len), "require")
-     and tok_at(pc, pc.idx + 3).kind == 10 {
+     and kind_at(pc.toks, pc.idx + 3) == 10 {
     ut := cur(pc)
     pc.idx = pc.idx + 4                         ## type, '.', 'require', '('
     mut rd := 1
-    while rd != 0 and cur(pc).kind != 0 {
-      if cur(pc).kind == 10 { rd = rd + 1 }
-      else if cur(pc).kind == 11 { rd = rd - 1 }
+    while rd != 0 and kind_at(pc.toks, pc.idx) != 0 {
+      if kind_at(pc.toks, pc.idx) == 10 { rd = rd + 1 }
+      else if kind_at(pc.toks, pc.idx) == 11 { rd = rd - 1 }
       pc.idx = pc.idx + 1
     }
     ph := newnode(pc.arena, Expr.Num(0, 0, 0))
@@ -7359,14 +7368,14 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## lower ignores. (Resolving a USE `vec::push` THROUGH the alias is a later nameres step; an UNUSED
   ## import — e.g. in `ast.al` — just needs to parse. The qualified-CALL form `mod::f(args)` is a
   ## value expression handled by `p_or`, so it is NOT matched here — this fires only on a bare path.)
-  if cur(pc).kind == 1 and tok_at(pc, pc.idx + 1).kind == 7 {
+  if kind_at(pc.toks, pc.idx) == 1 and kind_at(pc.toks, pc.idx + 1) == 7 {
     ## Look ahead over `ident (:: ident)*` WITHOUT consuming, to the token past the path.
     mut j := pc.idx + 1                ## at the first '::'
     ## Each step assumes a `:: ident` PAIR. A DANGLING `::` (a file truncated at `x := rt::`) made
     ## `j` step one PAST the EOF sentinel, `is_alias` fire, and the decl be recorded with an alias
     ## span running to the end of the buffer — a silent accept. Require the segment name.
-    while tok_at(pc, j).kind == 7 {
-      if tok_at(pc, j + 1).kind == 0 {
+    while kind_at(pc.toks, j) == 7 {
+      if kind_at(pc.toks, j + 1) == 0 {
         zae := reject_eof(pc, "selfhost: a `::` must be followed by a path SEGMENT name - the input ends after it, so this qualified path is incomplete (a truncated file, a partial copy, or a bad merge)")
       }
       j = j + 2
@@ -7377,13 +7386,13 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## Disambiguate: if the `(`-group is followed by `:=` (kind 5), it is that next destructure decl,
     ## so the current `name := mod::path` is still a bare-path ALIAS (do not swallow the `(…)`).
     mut is_alias := false
-    if tok_at(pc, j).kind != 10 { is_alias = true }
+    if kind_at(pc.toks, j) != 10 { is_alias = true }
     else {
       nt := ntoks(pc)
       mut depth := 0
       mut k := j
       while k < nt {
-        kk := tok_at(pc, k).kind
+        kk := kind_at(pc.toks, k)
         if kk == 10 { depth = depth + 1 }
         else if kk == 11 {
           depth = depth - 1
@@ -7394,7 +7403,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         }
         k += 1
       }
-      if k < nt and tok_at(pc, k).kind == 5 { is_alias = true }
+      if k < nt and kind_at(pc.toks, k) == 5 { is_alias = true }
     }
     if is_alias {
       ## Preserve the alias RHS path span (e.g. `strbuf::StrBuf`) in ret_ts/ret_tl so a TYPE alias
@@ -7438,16 +7447,16 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## `@… struct` consumer further down.
   mut sm_packed := pfx_packed
   mut is_extern := false
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "extern") {
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "extern") {
     is_extern = true
     pc.idx = pc.idx + 2                                     ## '@' 'extern'
-    if cur(pc).kind == 10 {                                 ## optional `("sym")` exact name
+    if kind_at(pc.toks, pc.idx) == 10 {                                 ## optional `("sym")` exact name
       pc.idx = pc.idx + 1                                   ## '('
-      if cur(pc).kind == 4 { pc.idx = pc.idx + 1 }          ## the "sym" string literal
-      if cur(pc).kind == 11 { pc.idx = pc.idx + 1 }         ## ')'
+      if kind_at(pc.toks, pc.idx) == 4 { pc.idx = pc.idx + 1 }          ## the "sym" string literal
+      if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }         ## ')'
     }
   }
-  else if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "require") {
+  else if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "require") {
     ## `Name := @require(pred) T` — a VALIDITY CONTRACT (spec Types §8.1). Consume `@ require ( … )`
     ## (the predicate, a balanced group), then the SINGLE-token underlying type `T`. Record it as
     ## a BRAND-SHAPED decl (kind 0, arity 1, ret_ts/ret_tl = `T`) so `Name(v)` resolves/converts to `T`;
@@ -7462,17 +7471,17 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## Preserve an inline predicate as an Expr::Lambda so the driver can lift it to a synthetic
     ## function declaration. Named predicates remain source-only, as before.
     mut rph := newnode(pc.arena, Expr.Num(0, 0, 0))
-    if cur(pc).kind == 10 {
+    if kind_at(pc.toks, pc.idx) == 10 {
       pc.idx = pc.idx + 1
       if tok_kw(pc, "fn") {
         rph = p_or(pc)
-        if cur(pc).kind == 11 { pc.idx = pc.idx + 1 }
+        if kind_at(pc.toks, pc.idx) == 11 { pc.idx = pc.idx + 1 }
       } else {
         ## Named predicate: retain the old balanced skip and keep the AST placeholder.
         mut rd := 1
-        while rd != 0 and cur(pc).kind != 0 {
-          if cur(pc).kind == 10 { rd = rd + 1 }
-          else if cur(pc).kind == 11 { rd = rd - 1 }
+        while rd != 0 and kind_at(pc.toks, pc.idx) != 0 {
+          if kind_at(pc.toks, pc.idx) == 10 { rd = rd + 1 }
+          else if kind_at(pc.toks, pc.idx) == 11 { rd = rd - 1 }
           pc.idx = pc.idx + 1
         }
       }
@@ -7488,12 +7497,12 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ut := cur(pc)                                          ## the underlying type head token `T`
     mut utl := ut.len
     pc.idx = pc.idx + 1
-    if cur(pc).kind == 10 {
+    if kind_at(pc.toks, pc.idx) == 10 {
       mut td := 1
       pc.idx = pc.idx + 1                               ## consume the opening `(`
-      while td != 0 and cur(pc).kind != 0 {
-        if cur(pc).kind == 10 { td = td + 1 }
-        else if cur(pc).kind == 11 { td = td - 1 }
+      while td != 0 and kind_at(pc.toks, pc.idx) != 0 {
+        if kind_at(pc.toks, pc.idx) == 10 { td = td + 1 }
+        else if kind_at(pc.toks, pc.idx) == 11 { td = td - 1 }
         pc.idx = pc.idx + 1
       }
       if td != 0 { panic("selfhost: malformed multi-token underlying type in @require") }
@@ -7506,7 +7515,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       body_stmts = Option.None, fields_head = Option.None, ret_ts = ut.start, ret_tl = utl,
       mod_start = pc.mod_s, mod_len = pc.mod_l, when_cond = unchecked bitcast(ptr(Expr), 0), alias_ts = 0, alias_tl = 0)))
   }
-  else if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and not str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "abi") {
+  else if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and not str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "abi") {
     ## `@endian(...)` shapes a type's byte order; the lower has NO endian swap yet, so a type-level
     ## `@endian` (like a field-level one) fails LOUD — silently consuming it as a no-op would be a
     ## layout MISCOMPILE. src/lib declare no `@endian`, so this is fixpoint-neutral.
@@ -7543,18 +7552,18 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## the balanced `( … )` after the `@ ident`: consume it so the following `struct`/`enum`/`fn` parses.
     ## The marker text stays in `src` for the lower's source-scan (`enum_repr_ty`) — no AST field added.
     ## src has no arg-bearing value-position `@ident` (non-abi) effector, so this is fixpoint-neutral.
-    if cur(pc).kind == 10 {
+    if kind_at(pc.toks, pc.idx) == 10 {
       mut ld := 1
       pc.idx = pc.idx + 1
-      while ld != 0 and cur(pc).kind != 0 {
-        if cur(pc).kind == 10 { ld = ld + 1 }
-        else if cur(pc).kind == 11 { ld = ld - 1 }
+      while ld != 0 and kind_at(pc.toks, pc.idx) != 0 {
+        if kind_at(pc.toks, pc.idx) == 10 { ld = ld + 1 }
+        else if kind_at(pc.toks, pc.idx) == 11 { ld = ld - 1 }
         pc.idx = pc.idx + 1
       }
     }
   }
   mut is_syscall := false
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "abi") {
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "abi") {
     seltok := tok_at(pc, pc.idx + 3)          ## the ABI selector: `syscall` / `naked`
     pc.idx = pc.idx + 1                       ## '@'
     pc.idx = pc.idx + 1                       ## 'abi'
@@ -7576,7 +7585,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## buffer: the declaration was ACCEPTED (measured rc 0, the program ran to 42), and the MID-FILE
     ## spelling swallowed `main` while `check` still returned 0 — the build failed only at LINK time
     ## with `undefined reference to ...__main`. That silent `check` is what I11 forbids.
-    if cur(pc).kind != 10 {
+    if kind_at(pc.toks, pc.idx) != 10 {
       zfp := reject_here(pc, "selfhost: `fn` must be followed by a PARAMETER LIST `(...)` - the input ends or continues with something else (a truncated file, a partial copy, or a bad merge)")
     }
     plparen := cur(pc).start                  ## the `(` that opens the list (for the unclosed reject)
@@ -7591,7 +7600,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## recorded so a fn that is NOT a type-function carrying one can fail LOUD below (TYP-10
     ## slice A implements comptime value params on type-functions only).
     mut saw_ct := false
-    while cur(pc).kind != 11 and cur(pc).kind != 0 {
+    while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
       ## skip optional parameter modifiers `in` / `out` / `in out` (Functions §5). The self-host
       ## compiler passes aggregates BY REFERENCE and scalars by value regardless, so the modifier
       ## does not change a param's lowering — it is consumed. (The default `in` is usually
@@ -7604,7 +7613,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## (Param `pmode` 2); for an aggregate it is redundant (already by-ref) and `pmode` 2 is
       ## ignored by bind_param's type branches. `in`/`out` are CONTEXTUAL keywords (see below).
       mut p_out := false
-      while (tok_kw(pc, "in") or tok_kw(pc, "out")) and tok_at(pc, pc.idx + 1).kind != 8 {
+      while (tok_kw(pc, "in") or tok_kw(pc, "out")) and kind_at(pc.toks, pc.idx + 1) != 8 {
         if tok_kw(pc, "out") { p_out = true }
         pc.idx = pc.idx + 1
       }
@@ -7631,20 +7640,20 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## element layout/stride from it — and skip to the closing `]` (the length `N` is not
       ## needed: element access is by runtime index, no bounds check). `is_arr` marks the param
       ## so lower binds it as a by-reference array.
-      if cur(pc).kind == 14 {
+      if kind_at(pc.toks, pc.idx) == 14 {
         pc.idx = pc.idx + 1                   ## '['
         et := cur(pc); pts = et.start; ptl = et.len  ## element type T
         p_is_arr = true
         pc.idx = pc.idx + 1                   ## past T
         ## capture the STATIC length N (the int after `;`) so the callee can bounds-check `a[i]` (I11) —
         ## N is stored in the param's free `pps` slot below. (Element access is still by runtime index.)
-        if cur(pc).kind == 30 {               ## ';'
+        if kind_at(pc.toks, pc.idx) == 30 {               ## ';'
           pc.idx = pc.idx + 1
-          if cur(pc).kind == 3 { p_arrlen = lit_val_at(pc, cur(pc).start, cur(pc).len) }
+          if kind_at(pc.toks, pc.idx) == 3 { p_arrlen = lit_val_at(pc, cur(pc).start, cur(pc).len) }
         }
-        while cur(pc).kind != 15 and cur(pc).kind != 0 { pc.idx = pc.idx + 1 }  ## skip to ']'
+        while kind_at(pc.toks, pc.idx) != 15 and kind_at(pc.toks, pc.idx) != 0 { pc.idx = pc.idx + 1 }  ## skip to ']'
         pc.idx = pc.idx + 1                   ## ']'
-      } else if cur(pc).kind == 10 {
+      } else if kind_at(pc.toks, pc.idx) == 10 {
         ## AGGREGATE-PARAM tier — a TUPLE parameter type `(T0, T1, …)` (kind 10 `(`). Like an array param,
         ## it is a by-reference N-word aggregate: mark `p_is_arr` (so lower binds it `ek 5` by-ref) and
         ## capture the FIRST component type as the element span (scalar-component tuples use stride 1,
@@ -7655,9 +7664,9 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         ct := cur(pc); pts = ct.start; ptl = ct.len  ## first component type T0
         p_is_arr = true
         mut pdepth := 1
-        while pdepth > 0 and cur(pc).kind != 0 {
-          if cur(pc).kind == 10 { pdepth = pdepth + 1 }
-          else if cur(pc).kind == 11 { pdepth = pdepth - 1 }
+        while pdepth > 0 and kind_at(pc.toks, pc.idx) != 0 {
+          if kind_at(pc.toks, pc.idx) == 10 { pdepth = pdepth + 1 }
+          else if kind_at(pc.toks, pc.idx) == 11 { pdepth = pdepth - 1 }
           if pdepth > 0 { pc.idx = pc.idx + 1 }
         }
         pc.idx = pc.idx + 1                   ## ')'
@@ -7665,7 +7674,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         pt := cur(pc); pts = pt.start; ptl = pt.len; pc.idx = pc.idx + 1  ## type (`ptr`/`u64`/`P`/…)
         ## A QUALIFIED parameter type `mod::Type` or N-seg `a::b::C` (e.g. `rt::Vec`,
         ## `alloc::strbuf::StrBuf`): walk ALL `::ident` segments, keeping the TAIL name.
-        while cur(pc).kind == 7 {
+        while kind_at(pc.toks, pc.idx) == 7 {
           pc.idx = pc.idx + 1                   ## '::'
           tt := cur(pc); pts = tt.start; ptl = tt.len; pc.idx = pc.idx + 1   ## tail type name
         }
@@ -7678,8 +7687,8 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         ## and mark `p_slicevar` (→ `pmode == 3`). The call site gathers the trailing args into a
         ## contiguous block + passes a `{ptr, len}` slice; `bind_param` binds the param as a by-ref `[T]`.
         if pt.kind == 31 {
-          if cur(pc).kind == 22 { pc.idx = pc.idx + 1 }   ## third dot
-          if cur(pc).kind == 1 {
+          if kind_at(pc.toks, pc.idx) == 22 { pc.idx = pc.idx + 1 }   ## third dot
+          if kind_at(pc.toks, pc.idx) == 1 {
             vt := cur(pc); pts = vt.start; ptl = vt.len; pc.idx = pc.idx + 1   ## element type T
             p_slicevar = true
           }
@@ -7687,7 +7696,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         ## A POINTER parameter type `ptr(mut T)` / `ptr(T)`: the type token `ptr` followed by a
         ## paren-balanced pointee form `(…)`. Capture `ptr`'s span as the type lexeme (sema
         ## resolves it to a pointer, tag 5) and consume the `(…)`.
-        if str_eq(str_at(pc.src + pt.start, pt.len), "fn") and cur(pc).kind == 10 {
+        if str_eq(str_at(pc.src + pt.start, pt.len), "fn") and kind_at(pc.toks, pc.idx) == 10 {
           ## A FUNCTION-VALUE parameter type `f : fn(p : T, …) -> R` (higher-order — `sort_by`'s
           ## comparator, `map_in_place`'s mapper, …). A fn value is a CODE POINTER = one scalar
           ## word, so keep `pts`/`ptl` = "fn" (bind_param falls through to the scalar `bind_slot`).
@@ -7699,26 +7708,26 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
           ## has no fn-type param, so this is fixpoint-neutral; `lib/`'s slice/vec need it.
           mut fdepth := 1
           pc.idx = pc.idx + 1                 ## '('
-          while fdepth != 0 and cur(pc).kind != 0 {
-            if cur(pc).kind == 10 { fdepth = fdepth + 1 }
-            else if cur(pc).kind == 11 { fdepth = fdepth - 1 }
+          while fdepth != 0 and kind_at(pc.toks, pc.idx) != 0 {
+            if kind_at(pc.toks, pc.idx) == 10 { fdepth = fdepth + 1 }
+            else if kind_at(pc.toks, pc.idx) == 11 { fdepth = fdepth - 1 }
             pc.idx = pc.idx + 1
           }
-          if cur(pc).kind == 6 {              ## '->' return type
+          if kind_at(pc.toks, pc.idx) == 6 {              ## '->' return type
             pc.idx = pc.idx + 1               ## '->'
             pc.idx = pc.idx + 1               ## the ret-type head token
-            while cur(pc).kind == 7 { pc.idx = pc.idx + 2 }   ## `::seg` tail(s)
-            if cur(pc).kind == 10 {           ## a `(…)` type-arg / pointee — balance it
+            while kind_at(pc.toks, pc.idx) == 7 { pc.idx = pc.idx + 2 }   ## `::seg` tail(s)
+            if kind_at(pc.toks, pc.idx) == 10 {           ## a `(…)` type-arg / pointee — balance it
               mut rdepth := 1
               pc.idx = pc.idx + 1
-              while rdepth != 0 and cur(pc).kind != 0 {
-                if cur(pc).kind == 10 { rdepth = rdepth + 1 }
-                else if cur(pc).kind == 11 { rdepth = rdepth - 1 }
+              while rdepth != 0 and kind_at(pc.toks, pc.idx) != 0 {
+                if kind_at(pc.toks, pc.idx) == 10 { rdepth = rdepth + 1 }
+                else if kind_at(pc.toks, pc.idx) == 11 { rdepth = rdepth - 1 }
                 pc.idx = pc.idx + 1
               }
             }
           }
-        } else if str_eq(str_at(pc.src + pt.start, pt.len), "ptr") and cur(pc).kind == 10 {
+        } else if str_eq(str_at(pc.src + pt.start, pt.len), "ptr") and kind_at(pc.toks, pc.idx) == 10 {
           pc.idx = pc.idx + 1                 ## '('
           ## Capture the POINTEE type span (`pps`/`ppl`): the token after an optional `mut`
           ## (`ptr(mut T)`) — peeked without advancing, the balance loop below consumes it.
@@ -7732,16 +7741,16 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
           ## a QUALIFIED pointee `mod::Type` (e.g. `ptr(mut rt::Arena)`) — keep the TAIL type name
           ## (`Arena`), so the lower resolves the pointee struct/enum by tail name (matching the
           ## global-by-tail-name rule). Without this `pps`/`ppl` captured only `rt` (the module).
-          if tok_at(pc, ppi + 1).kind == 7 {
+          if kind_at(pc.toks, ppi + 1) == 7 {
             tt := tok_at(pc, ppi + 2); pps = tt.start; ppl = tt.len
           }
           mut depth := 1
-          while depth != 0 and cur(pc).kind != 0 {
-            if cur(pc).kind == 10 { depth = depth + 1 }
-            else if cur(pc).kind == 11 { depth = depth - 1 }
+          while depth != 0 and kind_at(pc.toks, pc.idx) != 0 {
+            if kind_at(pc.toks, pc.idx) == 10 { depth = depth + 1 }
+            else if kind_at(pc.toks, pc.idx) == 11 { depth = depth - 1 }
             pc.idx = pc.idx + 1
           }
-        } else if cur(pc).kind == 10 {
+        } else if kind_at(pc.toks, pc.idx) == 10 {
           ## A GENERIC-STRUCT instantiated parameter type `p : Vec(u64)` / `p : Result(usize,
           ## AllocError)` — the type token followed by a type-argument list `(…)` of ONE OR MORE
           ## comma-separated args. The type args are erased (word-sized → the same layout), so
@@ -7754,9 +7763,9 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
           ## generic param types are all single-arg) is byte-identical → fixpoint-neutral.
           mut gdepth := 1
           pc.idx = pc.idx + 1                 ## '('
-          while gdepth != 0 and cur(pc).kind != 0 {
-            if cur(pc).kind == 10 { gdepth = gdepth + 1 }
-            else if cur(pc).kind == 11 { gdepth = gdepth - 1 }
+          while gdepth != 0 and kind_at(pc.toks, pc.idx) != 0 {
+            if kind_at(pc.toks, pc.idx) == 10 { gdepth = gdepth + 1 }
+            else if kind_at(pc.toks, pc.idx) == 11 { gdepth = gdepth - 1 }
             pc.idx = pc.idx + 1
           }
         }
@@ -7771,7 +7780,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## caller-supplied); an `out`/`in out`/array/pointer param default is rejected (pps is unavailable
       ## for a pointer; the others have no value to default). `src/` uses no defaults → fixpoint-neutral.
       mut p_defp := 0
-      if cur(pc).kind == 21 {
+      if kind_at(pc.toks, pc.idx) == 21 {
         pc.idx = pc.idx + 1                    ## '='
         dexpr := p_or(pc)
         if p_out or p_is_arr or str_eq(str_at(pc.src + pts, ptl), "ptr") { panic("selfhost: parameter default only on an `in` value parameter") }
@@ -7794,7 +7803,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       match ptail { Some(pt0) => { deref(pt0).next = Option.Some(pnew) }; None => { phead = Option.Some(pnew) } }
       ptail = Option.Some(pnew)
       arity += 1
-      if cur(pc).kind == 9 { pc.idx = pc.idx + 1 }   ## ',' between params
+      if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }   ## ',' between params
     }
     ## The list MUST be closed by `)`. The loop above also terminates on the EOF sentinel, and the
     ## unconditional skip below then stepped PAST it — so a file truncated inside a parameter list
@@ -7803,7 +7812,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## worse diagnosis than the truth: this is the UNBALANCED class, whose reject already exists at the
     ## tail of `parse_program`. Report it here with the SAME wording (one needle covers both) but a
     ## better position — the `(` that never closed, rather than the outermost open group.
-    if cur(pc).kind != 11 {
+    if kind_at(pc.toks, pc.idx) != 11 {
       zpl := reject_at(pc, "selfhost: the input ends inside an unclosed `(`, `{` or `[` - the parser reached end-of-input while a group was still open, so this declaration and everything after it is NOT part of the program (a truncated file, a partial copy, or a bad merge); close the group", plparen)
     }
     pc.idx = pc.idx + 1                       ## ')'
@@ -7839,13 +7848,13 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## return type, then the multi-token-return skip scanned into the NEXT decl — corrupting it
     ## (the pervasive void fns in the passes: `lexer::lex_all`, statement-only helpers).
     mut rt := Token(kind = 0, start = 0, len = 0)
-    if cur(pc).kind == 6 {
+    if kind_at(pc.toks, pc.idx) == 6 {
       pc.idx = pc.idx + 1                     ## '->'
       ## `->` must be followed by a RETURN TYPE. At EOF `rt` captured the zero-length EOF sentinel,
       ## the residue scans below found no `{` and stopped on the same sentinel, and the body loop
       ## exited at once: `f := fn() ->` as the last line of an otherwise complete program BUILT with
       ## rc 0, RAN to 42 and `check`ed clean — the headline silent accept of this class.
-      if cur(pc).kind == 0 {
+      if kind_at(pc.toks, pc.idx) == 0 {
         zra := reject_eof(pc, "selfhost: a `->` must be followed by a RETURN TYPE - the input ends after it (a truncated file, a partial copy, or a bad merge)")
       }
       ## `-> scoped ptr(mut T)` — the `scoped` second-class-reference qualifier (§5.3.1) precedes
@@ -7863,7 +7872,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       ## `fn_returns_struct` wrongly reports a SCALAR return: the GAS then delivers only %rax and the
       ## caller's `s := mod::f(…)` binding drops the struct's other words (the `compile_files`/
       ## `StrBuf`-return fixpoint miscompile).
-      while cur(pc).kind == 7 and tok_at(pc, pc.idx + 1).kind == 1 {
+      while kind_at(pc.toks, pc.idx) == 7 and kind_at(pc.toks, pc.idx + 1) == 1 {
         pc.idx = pc.idx + 1                   ## '::'
         tt := cur(pc)                         ## tail type ident
         ## Snapshot the old span before rebuilding the byte-layout Token. The self-host lower clears
@@ -7883,7 +7892,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       if rt.kind == 10 {
         mut tdepth := 1
         mut tendpos := rt.start + 1
-        while tdepth > 0 and cur(pc).kind != 0 {
+        while tdepth > 0 and kind_at(pc.toks, pc.idx) != 0 {
           ck := cur(pc)
           if ck.kind == 10 { tdepth = tdepth + 1 }
           else if ck.kind == 11 { tdepth = tdepth - 1 }
@@ -7939,7 +7948,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       pc.idx = pc.idx + 1                     ## '{' (fn body)
       if tok_kw(pc, "return") { pc.idx = pc.idx + 1 }  ## skip an optional `return` (`{ return struct … }`)
       mut tf_packed := false
-      if cur(pc).kind == 33 {                 ## skip '@owning'/'@packed' ('@' + ident)
+      if kind_at(pc.toks, pc.idx) == 33 {                 ## skip '@owning'/'@packed' ('@' + ident)
         if str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "packed") { tf_packed = true }
         pc.idx = pc.idx + 2
       }
@@ -7968,7 +7977,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## itself was never declared. Measured on the pre-fix compiler: `check` returned 0 and the build
     ## failed only in `ld` with `undefined reference to <mod>__main`. With the stop in place the scan
     ## halts at the next declaration and the `{` guard below rejects, located.
-    while cur(pc).kind != 12 and cur(pc).kind != 0 and cur(pc).kind != 5 and not tok_kw(pc, "when") { pc.idx = pc.idx + 1 }
+    while kind_at(pc.toks, pc.idx) != 12 and kind_at(pc.toks, pc.idx) != 0 and kind_at(pc.toks, pc.idx) != 5 and not tok_kw(pc, "when") { pc.idx = pc.idx + 1 }
     ## optional `when <comptime-predicate>` DECLARATION-GUARD (Comptime §7.1/§9; CT-5) — sits between the
     ## fn signature and the body `{` (`fn(…) -> R when target.arch == Arch.x86_64 { … }`). Parse the
     ## predicate expression into `when_e`; `lower::emit_program` folds a CLOSED (target-gating) predicate
@@ -7979,13 +7988,13 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
       pc.idx = pc.idx + 1                     ## 'when'
       when_e = p_or(pc)
     }
-    while cur(pc).kind != 12 and cur(pc).kind != 0 and cur(pc).kind != 5 { pc.idx = pc.idx + 1 }  ## any residue up to '{'
+    while kind_at(pc.toks, pc.idx) != 12 and kind_at(pc.toks, pc.idx) != 0 and kind_at(pc.toks, pc.idx) != 5 { pc.idx = pc.idx + 1 }  ## any residue up to '{'
     ## The body MUST open with `{`. Every BODYLESS declaration form has already returned above
     ## (`@extern`, `@abi(syscall)`, and the `-> type` type-function), so anything reaching here is an
     ## ordinary fn whose body is mandatory. Unchecked, the skip stopped on the EOF sentinel, the next
     ## `pc.idx + 1` walked past it, and the statement loop exited at once — the declaration was
     ## accepted with an empty body.
-    if cur(pc).kind != 12 {
+    if kind_at(pc.toks, pc.idx) != 12 {
       zbb := reject_here(pc, "selfhost: a `fn` SIGNATURE must be followed by a braced BODY `{ ... }` - the input ends or continues with something else, so this function has no body (a truncated file, a partial copy, or a bad merge)")
     }
     pc.idx = pc.idx + 1                       ## '{'
@@ -8001,13 +8010,13 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     mut shead : Option(ptr(mut Stmt)) = Option.None
     mut stail : Option(ptr(mut Stmt)) = Option.None
     mut body := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
-    while cur(pc).kind != 13 and cur(pc).kind != 0 {
+    while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
       ## Skip an optional `;` statement SEPARATOR (kind 30) — two statements on one line
       ## (`mut x = 0 ; if c { … }`). Without this the `;` falls to the bare-expression branch
       ## (`p_or` on a `;`), which drifts and mis-parses the FOLLOWING statement (a `;` before a
       ## statement-`if` made it an expression-if → the body's assignment was dropped). Mirrors
       ## `p_stmts`' separator handling — the fn-body loop is the value-bearing dual of it.
-      if cur(pc).kind == 30 {
+      if kind_at(pc.toks, pc.idx) == 30 {
         pc.idx = pc.idx + 1
       } else if elem_starts(pc, rt.len != 0) {
         s := p_stmt(pc)
@@ -8015,7 +8024,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
         stail = Option.Some(s)
       } else {
         e := p_result(pc)
-        if cur(pc).kind == 13 or cur(pc).kind == 0 {
+        if kind_at(pc.toks, pc.idx) == 13 or kind_at(pc.toks, pc.idx) == 0 {
           body = e                            ## trailing return expression (`}`/EOF follows)
         } else {
           es := snode(pc.arena, Stmt.ExprStmt(e, Option.None))
@@ -8039,7 +8048,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## `struct`/`enum` following the effector, so a value-position `@abi(…)`/`@…` is left untouched.
   ## A STACKED value-position attribute (`@… @packed struct`) — the first was consumed above; capture a
   ## trailing `@packed` here too so field-level byte-layout attrs are enabled.
-  if cur(pc).kind == 33 and tok_at(pc, pc.idx + 1).kind == 1 and (tok_kw_at(pc, pc.idx + 2, "struct") or tok_kw_at(pc, pc.idx + 2, "enum")) {
+  if kind_at(pc.toks, pc.idx) == 33 and kind_at(pc.toks, pc.idx + 1) == 1 and (tok_kw_at(pc, pc.idx + 2, "struct") or tok_kw_at(pc, pc.idx + 2, "enum")) {
     if str_eq(str_at(pc.src + tok_at(pc, pc.idx + 1).start, tok_at(pc, pc.idx + 1).len), "packed") { sm_packed = true }
     pc.idx = pc.idx + 2
   }
@@ -8064,7 +8073,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     ## `Name := fn(T : type) -> type { return struct { … } }`. Without this guard
     ## `parse_struct_members` consumed the `(` as the body opener and walked off the token stream:
     ## the compiler died with SIGILL (rc 132, core dumped) and NO diagnostic. Reject it located.
-    if cur(pc).kind != 12 {
+    if kind_at(pc.toks, pc.idx) != 12 {
       reject_at(pc, "selfhost: a `struct`/`enum`/`union` body must open with `{` - a parameterized `Name := struct(T : type) { ... }` is not valid Alatyr; write `Name(T) := struct { ... }` or `Name := fn(T : type) -> type { return struct { ... } }`", cur(pc).start)
     }
     ## Issue #1317 — Types §6.3: a raw union member has no field name, default or `mut`; its form is
@@ -8113,7 +8122,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## (a scalar → not a struct) and the lower peels `Id(v)` construction / `u64(id)` conversion to `U`.
   ## Only the single-token underlying form (`brand(u64)`/`brand(bits64)`) is recognized — all real
   ## brands. src/ declares no brand → the self-host build is fixpoint-neutral.
-  if cur(pc).kind == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "brand") and tok_at(pc, pc.idx + 1).kind == 10 {
+  if kind_at(pc.toks, pc.idx) == 1 and str_eq(str_at(pc.src + cur(pc).start, cur(pc).len), "brand") and kind_at(pc.toks, pc.idx + 1) == 10 {
     ut := tok_at(pc, pc.idx + 2)              ## the underlying type token
     pc.idx = pc.idx + 4                       ## consume 'brand' '(' U ')'
     ph := newnode(pc.arena, Expr.Num(0, 0, 0))
@@ -8140,7 +8149,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## alias at all, and a same-named alias in `m` answered for it, so the two shared one instance.
   mut als_h := rhs_idx
   while str_eq(str_at(pc.src + tok_at(pc, als_h + 1).start, tok_at(pc, als_h + 1).len), "::") { als_h = als_h + 2 }
-  if tok_at(pc, rhs_idx).kind == 1 and tok_at(pc, als_h + 1).kind == 10 {
+  if kind_at(pc.toks, rhs_idx) == 1 and kind_at(pc.toks, als_h + 1) == 10 {
     nt := ntoks(pc)
     mut k := als_h + 1
     mut depth := 0
@@ -8148,7 +8157,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     mut close : usize = 0
     mut scanning := true
     while scanning and k < nt {
-      kk := tok_at(pc, k).kind
+      kk := kind_at(pc.toks, k)
       if kk == 10 { depth = depth + 1 }
       if kk == 11 {
         depth = depth - 1
@@ -8176,7 +8185,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
   ## fail-loud until their identity rules are specified.
   mut plain_ts := 0
   mut plain_tl := 0
-  if tok_at(pc, rhs_idx).kind == 1 and pc.idx == rhs_idx + 1 {
+  if kind_at(pc.toks, rhs_idx) == 1 and pc.idx == rhs_idx + 1 {
     ptok := tok_at(pc, rhs_idx)
     plain_ts = ptok.start
     plain_tl = ptok.len
@@ -8212,14 +8221,14 @@ pub parse_program := fn(in out pc : PC, in out out_decls : rt::Vec, in out da : 
   ## the first word so the first real node has a nonzero handle. (For a multi-module parse this
   ## reserves once on the empty arena; later calls waste a few bytes, which is harmless.)
   g0 := node_alloc(deref(pc.arena), 16)
-  while cur(pc).kind != 0 {
+  while kind_at(pc.toks, pc.idx) != 0 {
     ## A top-level `module <name>` directive (MODULE tier): the ident `module` (kind 1)
     ## followed by a name ident that is NOT itself a binding (`:=` would make `module` a
     ## value name). It sets the current module for the decls that follow (stamped onto each
     ## `Decl` via `pc.mod_s`/`pc.mod_l`). Not a keyword — recognized by lexeme here so the
     ## lexer's keyword table stays unchanged.
     t := cur(pc)
-    if t.kind == 1 and str_eq(str_at(pc.src + t.start, t.len), "module") and tok_at(pc, pc.idx + 1).kind == 1 {
+    if t.kind == 1 and str_eq(str_at(pc.src + t.start, t.len), "module") and kind_at(pc.toks, pc.idx + 1) == 1 {
       pc.idx = pc.idx + 1                 ## 'module'
       mn := cur(pc); pc.idx = pc.idx + 1  ## module name
       pc.mod_s = mn.start
@@ -8262,7 +8271,7 @@ pub parse_program := fn(in out pc : PC, in out out_decls : rt::Vec, in out da : 
   ## all seven CLI paths (verified: check/run/fmt/emit/wat/aarch64/riscv64 all rc 1 + located), which is
   ## what "loud" has to mean for a file the author believes is intact.
   ##
-  ## This sits at the TAIL of `parse_program`, not in the 61 `cur(pc).kind != 0` guards that
+  ## This sits at the TAIL of `parse_program`, not in the 61 `kind_at(pc.toks, pc.idx) != 0` guards that
   ## actually absorb the EOF, for three reasons: it runs ONCE per module and never on a nested parse
   ## path, so it cannot alter the parse of any program that is accepted today; changing those loops
   ## would rewrite the parser's error recovery wholesale (and each of them is on the hot accepted
@@ -8276,7 +8285,7 @@ pub parse_program := fn(in out pc : PC, in out out_decls : rt::Vec, in out da : 
   mut eod_i : usize = 0
   eod_n := ntoks(pc)
   while eod_i < eod_n {
-    eod_k := tok_at(pc, eod_i).kind
+    eod_k := kind_at(pc.toks, eod_i)
     if eod_k == 10 or eod_k == 12 or eod_k == 14 {
       if eod == 0 { eod_off = tok_at(pc, eod_i).start }
       eod = eod + 1
