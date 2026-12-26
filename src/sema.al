@@ -96,19 +96,22 @@ diag_span := fn(s : usize) -> usize {
 ## The offset of the function name the erased alias call being checked was given, and that call's own offset.
 mut SEMA_ERASED_NAME : usize = 0
 mut SEMA_ERASED_CALL : usize = 0
-## Every erased call: its node, the offset of the name it was given, and the offset the user wrote.
+mut SEMA_ERASED_CALL_N : usize = 0
+## Every erased call: its node, the offset of the name it was given, and the offset and length of the name the
+## user wrote.
 mut SEMA_ERASED_BASE : rt::WTab = rt::WTab(0)
 mut SEMA_ERASED_CAP : rt::Words = rt::Words(0)
 mut SEMA_ERASED_N : usize = 0
-sema_erased_mark := fn(e : ptr(Expr), name_s : usize, call_s : usize) {
+sema_erased_mark := fn(e : ptr(Expr), name_s : usize, call_s : usize, call_n : usize) {
   mut sb := SEMA_ERASED_BASE
   mut sc := SEMA_ERASED_CAP
-  rt::wtab_reserve(sb, sc, rt::wtab_words(SEMA_ERASED_N, 3), rt::wtab_words(SEMA_ERASED_N + 1, 3))
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SEMA_ERASED_N, 4), rt::wtab_words(SEMA_ERASED_N + 1, 4))
   SEMA_ERASED_BASE = sb
   SEMA_ERASED_CAP = sc
-  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 3, 0), unchecked bitcast(usize, e))  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
-  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 3, 1), name_s)
-  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 3, 2), call_s)
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 0), unchecked bitcast(usize, e))  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 1), name_s)
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 2), call_s)
+  rt::wtab_set(SEMA_ERASED_BASE, rt::wtab_at(SEMA_ERASED_N, 4, 3), call_n)
   SEMA_ERASED_N += 1
 }
 ## Is `e` a call an alias was erased from? Then a refusal at its name is located at the call as written, until
@@ -120,9 +123,10 @@ sema_erased_enter := fn(e : ptr(Expr)) -> bool {
   mut i := SEMA_ERASED_N
   while i > 0 {
     i -= 1
-    if rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 3, 0)) == unchecked bitcast(usize, e) and rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 3, 1)) == cs.s {  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
+    if rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 0)) == unchecked bitcast(usize, e) and rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 1)) == cs.s {  ## unchecked-ok: the node's address is the table key; a word table holds words, not pointers
       SEMA_ERASED_NAME = cs.s
-      SEMA_ERASED_CALL = rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 3, 2))
+      SEMA_ERASED_CALL = rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 2))
+      SEMA_ERASED_CALL_N = rt::wtab_get(SEMA_ERASED_BASE, rt::wtab_at(i, 4, 3))
       return true
     }
   }
@@ -11420,7 +11424,7 @@ sema_erase_fn_alias := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), lo
         Some(l) => { sema_alias_call_reject(src, cs, "selfhost: this call goes through an alias of a function whose own name a local hides here: not supported yet (compiler limitation, #2156) - rename the local") }
         None => {}
       }
-      sema_erased_mark(e, p.s, cs)
+      sema_erased_mark(e, p.s, cs, cl)
       deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Call(p.s, p.n, na, ah)  ## unchecked-ok: the call is rewritten in place; the walk hands every node over as a read-only `ptr(Expr)`
     }
     Expr::StructLit(ss, sl, nf, fh) => {
@@ -15089,7 +15093,11 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       ## (`lower_layout::callee_is_program_fn`). The ambient library declares some of these names
       ## generically (`len(T : type, …)`), which made argument 0 read as a type argument above and go
       ## unchecked; here every argument is a value checked and recorded, and the call is judged below.
-      qprog := not qloc and not ecallee_is(qcs) and lower_layout::callee_is_program_fn(decls, src, qcs, qcl)
+      ## #2285 — a call an alias was erased from (`shl := f`, #2156) is judged under the name the user wrote.
+      mut pcs := qcs
+      mut pcl := qcl
+      if sema_erased_enter(e) { pcs = SEMA_ERASED_CALL ; pcl = SEMA_ERASED_CALL_N }
+      qprog := not qloc and not ecallee_is(qcs) and lower_layout::callee_is_program_fn(decls, src, pcs, pcl)
       mut g : Option(ptr(mut Arg)) = qargs_head
       mut pidx := 0
       mut bad := false
@@ -15151,7 +15159,7 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       ## outranks a sticky `mark_failed` code an earlier fence in `check_expr_core` recorded for the same
       ## call (#1663's immutable place argument): which declaration the call reaches comes first.
       if qprog {
-        pib := sema_program_intrinsic_call_bad(e, qcs, qcl, decls, src, a)
+        pib := sema_program_intrinsic_call_bad(e, pcs, pcl, decls, src, a)
         if pib != 0 { pe := Result(Ty, CheckErr).Err(mismatch_err(pib, 0)); return pe }
       }
       ## #2285 — the prelude's shifts and rotations of a value they do not take (`sema_prelude_shift_bad`)
