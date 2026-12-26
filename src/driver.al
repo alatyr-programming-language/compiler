@@ -2466,28 +2466,36 @@ d_elide_alloc_expr := fn(e : ptr(Expr), amb : usize, decls : rt::Vec, na : ptr(m
     Expr::AddrOf(inner) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
     Expr::If(c, th, el) => { d_elide_alloc_expr(c, amb, decls, na, src); d_elide_alloc_expr(th, amb, decls, na, src); d_elide_alloc_expr(el, amb, decls, na, src) }
     Expr::Call(cs, cl, nargs, ah) => {
-      mut g : Option(ptr(mut Arg)) = ah
-      loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_elide_alloc_expr(ga.e, amb, decls, na, src); g = ga.next }; None => { break } } }
+      d_elide_alloc_args(ah, amb, decls, na, src)
       if amb != 0 { d_elide_call(e, cs, cl, nargs, ah, amb, decls, na, src) }
     }
     ## #992 — a `match` is lexical scope like any block (Memory §5.2.1): its scrutinee and its arms are
     ## inside the enclosing `alloc::with`, and an `alloc::with` written in an arm is reached through it.
     Expr::Match(sc, ah) => { d_elide_alloc_expr(sc, amb, decls, na, src); d_elide_alloc_arms(ah, amb, decls, na, src) }
     ## #1914 — a named call (a `StructLit` naming a value function, see `d_rewrite_named_call`) is
-    ## rewritten HERE, where the ambient is known, so an allocator it omits takes it. Its arguments are
-    ## call arguments, walked like a `Call`'s; a real struct literal's fields are still not (#1846).
+    ## rewritten HERE, where the ambient is known, so an allocator it omits takes it.
     Expr::StructLit(ss, sl, nf, fhead) => {
+      d_elide_alloc_args(fhead, amb, decls, na, src)
       di := d_value_fn_idx(decls, ss, sl, na, src)
-      if di != 0 {
-        mut g : Option(ptr(mut Arg)) = fhead
-        loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_elide_alloc_expr(ga.e, amb, decls, na, src); g = ga.next }; None => { break } } }
-        d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, amb)
-      }
+      if di != 0 { d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, amb) }
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Field
-      | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::FloatLit
-      | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+    ## #1846, #1240 — the scope is lexical (Memory §5.2.1): every other form that holds an expression.
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { d_elide_alloc_args(ph, amb, decls, na, src) }
+    Expr::ArrayLit(nel, eh) => { d_elide_alloc_args(eh, amb, decls, na, src) }
+    Expr::Field(b, fs, fl) => { d_elide_alloc_expr(b, amb, decls, na, src) }
+    Expr::Deref(inner) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
+    Expr::Bitcast(inner, ts, tl) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
+    Expr::Index(b, ix) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(ix, amb, decls, na, src) }
+    Expr::Slice(b, lo, hi) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(lo, amb, decls, na, src); d_elide_alloc_expr(hi, amb, decls, na, src) }
+    Expr::Loop(lb) => { d_elide_alloc_stmts(lb, amb, decls, na, src) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
+      | Expr::FnRef => {}
   }
+}
+## `d_elide_alloc_expr` across an argument, field or element list.
+d_elide_alloc_args := fn(ah : Option(ptr(mut Arg)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  mut g : Option(ptr(mut Arg)) = ah
+  loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_elide_alloc_expr(ga.e, amb, decls, na, src); g = ga.next }; None => { break } } }
 }
 ## #992 — `d_elide_alloc_*` across a match arm list: each arm's statements and its value.
 d_elide_alloc_arms := fn(ah : Option(ptr(mut Arm)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
@@ -2522,9 +2530,19 @@ d_elide_alloc_stmts := fn(head : Option(ptr(mut Stmt)), amb : usize, decls : rt:
           Stmt::Unchecked(b, nx) => { d_elide_alloc_stmts(b, amb, decls, na, src) }
           Stmt::AllocWith(ae, b, nx) => { d_elide_alloc_stmts(b, unchecked bitcast(usize, ae), decls, na, src) }
           Stmt::Match(sc, ah, nx) => { d_elide_alloc_expr(sc, amb, decls, na, src); d_elide_alloc_arms(ah, amb, decls, na, src) }
-          Stmt::FieldAssign | Stmt::DerefAssign | Stmt::IndexAssign
-            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::CompIf
-            | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange => {}
+          ## #1401 — an assignment's place and its value
+          Stmt::FieldAssign(bs, bl, fs, fl, v, nx) => { d_elide_alloc_expr(v, amb, decls, na, src) }
+          Stmt::DerefAssign(p, v, nx) => { d_elide_alloc_expr(p, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
+          Stmt::FieldPathAssign(p, v, nx) => { d_elide_alloc_expr(p, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
+          Stmt::IndexAssign(b, ix, v, nx) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(ix, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
+          Stmt::IndexFieldAssign(b, ix, fs, fl, v, nx) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(ix, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
+          ## null-ok: a bare `break` carries a null value expression (ast.al)
+          Stmt::Break(v, d, nx) => { if unchecked bitcast(usize, v) != 0 { d_elide_alloc_expr(v, amb, decls, na, src) } }
+          Stmt::CompIf(c, th, el, nx) => { d_elide_alloc_stmts(th, amb, decls, na, src); d_elide_alloc_stmts(el, amb, decls, na, src) }
+          Stmt::CompFor(vs, vl, k, b, nx) => { d_elide_alloc_stmts(b, amb, decls, na, src) }
+          Stmt::CompMatch(sc, ah, nx) => { d_elide_alloc_arms(ah, amb, decls, na, src) }
+          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { d_elide_alloc_stmts(b, amb, decls, na, src) }
+          Stmt::Continue => {}
         }
         st = stmt_next(stq)
       }
@@ -5606,7 +5624,7 @@ d_call_binding_msg := fn(code : usize, base : usize, in out a : rt::Arena) {
     if pk == DIAG_CALL_UNBOUND_KIND_ALLOC_OR_DEFAULT {
       w11 := rt::fd_str(2, "`, or the allocator is elided and a parameter with a default takes it; both readings bind every parameter and differ, so the call is ill-formed (Functions §5.5, FN-16) — write the defaulted argument out to pass the allocator, or name the arguments")
     } else if pk == DIAG_CALL_UNBOUND_KIND_ALLOC {
-      w9 := rt::fd_str(2, "` unbound: the call elides this allocator parameter (Functions §5.5, FN-16), and no ambient allocator reaches the call (Memory §5.2.1) — pass the allocator, or enclose the call in `alloc::with`; inside one, a call in a struct literal, index, array literal, lambda body, field base or `deref` is not reached yet (#1846)")
+      w9 := rt::fd_str(2, "` unbound: the call elides this allocator parameter (Functions §5.5, FN-16), and no ambient allocator reaches the call (Memory §5.2.1) — pass the allocator, or enclose the call in `alloc::with`; inside one, a call in a lambda body is not reached yet (#1846)")
     } else if pk == DIAG_CALL_UNBOUND_KIND_PLACE {
       w2 := rt::fd_str(2, "` unbound: an `out` / `in out` parameter needs a mutable place argument — an `in out` parameter is always bound by one, and binding an `out` by projection is not implemented yet, #1702 (Functions §2.3)")
     } else {

@@ -9317,6 +9317,31 @@ main := fn() -> u64 {
 }
 EOF
 }
+## #1846, #1401, #1240 (Functions §5.5 step 1, Memory §5.2.1): the ambient of `alloc::with` reaches a call wherever it stands.
+issue1846_ambient_allocator_positions_held_test() {
+  held_program issue1846_a 42 x86_64 <<'EOF'
+## every expression position inside alloc::with
+vec := alloc::vec
+S := struct { x : u64 }
+E := enum { N, V(u64) }
+take := fn(ar : ptr(mut Arena), x : u64) -> u64 { x + 1 }
+mk := fn(ar : ptr(mut Arena), x : u64) -> S { S(x = x) }
+idx := fn(ar : ptr(mut Arena), x : usize) -> usize { x }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    s := S(x = take(4))
+    e : E = E.V(take(5))
+    xs : [u64; 3] = [take(0), take(1), take(2)]
+    n = s.x + xs[idx(2)] + mk(7).x
+    match e { V(q) => { n += q }; N => {} }
+    v := xs[idx(0)..idx(2)]
+    n += u64(v.len)
+  }
+  n + 19
+}
 EOF
   held_program issue1846_b 42 x86_64 <<'EOF'
 ## allocating calls in a struct literal, an enum payload and an array field
@@ -17944,10 +17969,11 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
-## #1172, #1402, #1925: values that kept the wrong size, type or bound in one position.
+## #1172, #1402, #1925, #1846: values that kept the wrong size, type or bound in one position.
 issue1172_foreign_struct_payload_held_test
 issue1402_ufcs_receiver_type_held_test
 issue1925_for_over_container_held_test
+issue1846_ambient_allocator_positions_held_test
 ## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
 ## legacy x86_64 emitter checks neither.
 ir_range_slice_above_held_test
