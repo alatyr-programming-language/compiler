@@ -5223,7 +5223,7 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         push_str(sb, ") (f64.reinterpret_i64 ")
         emit_wat_expr(r, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
         push_str(sb, ")))")
-      } else if ex_is_cmp_op(op) and (wat_is_agg_place(l, params_head, body_head, src, a, decls) or wat_is_agg_place(r, params_head, body_head, src, a, decls) or wat_is_agg_index(l, body_head, src, a, decls) or wat_is_agg_index(r, body_head, src, a, decls) or lower::generic_call_is_agg(l, decls, src, a, WAT_SUB_GPS, WAT_SUB_GPL, WAT_SUB_ITS, WAT_SUB_ITL) or lower::generic_call_is_agg(r, decls, src, a, WAT_SUB_GPS, WAT_SUB_GPL, WAT_SUB_ITS, WAT_SUB_ITL)) {
+      } else if ex_is_cmp_op(op) and (value_is_agg(l) or value_is_agg(r) or wat_is_agg_place(l, params_head, body_head, src, a, decls) or wat_is_agg_place(r, params_head, body_head, src, a, decls) or wat_is_agg_index(l, body_head, src, a, decls) or wat_is_agg_index(r, body_head, src, a, decls) or lower::generic_call_is_agg(l, decls, src, a, WAT_SUB_GPS, WAT_SUB_GPL, WAT_SUB_ITS, WAT_SUB_ITL) or lower::generic_call_is_agg(r, decls, src, a, WAT_SUB_GPS, WAT_SUB_GPL, WAT_SUB_ITS, WAT_SUB_ITL)) {
         ## AGGREGATE comparison (`p == q`, `p < q` over MULTI-WORD by-value structs, Stdlib §2.6): the
         ## operand locals hold linear-memory BASE ADDRESSES, so an `i64.eq`/`i64.lt_u` on them compares
         ## POINTERS, not contents — a SILENT MISCOMPILE (`p == q` on two equal-valued distinct blocks is
@@ -5240,6 +5240,7 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         ## the same miscompile reached through a struct's ENUM FIELD (`h.t == Tag.Green`, and the
         ## `x := h.t` spelling that binds the field's block address to a local) — a FIELD operand is
         ## a loaded scalar for every field type EXCEPT an enum one.
+        ## #511: a struct, enum or array LITERAL operand is a fresh scratch block, so it stops here too.
         ## Bind the glyph to a local FIRST — an inline str-returning call as a push_str arg scrambles its
         ## {ptr,len} under the seed (the documented wat-emit scar).
         gly := wat_cmp_glyph(op)
