@@ -17918,6 +17918,7 @@ expr_num_lit_start := fn(e : ptr(Expr)) -> usize {
 ## the use-after-`forget` linearity check (spec §10): the discharge consumes an `@owning` handle,
 ## so a later mention of it is a use-after-consume error.
 expr_mentions_var := fn(e : ptr(Expr), src : ptr(u8), xs : usize, xl : usize, a : ptr(mut rt::Arena)) -> bool {
+  if not ir::expr_present(e) { return false }
   match deref(e) {
     Expr::Var(s, n) => { streq(src, s, n, xs, xl) }
     Expr::Bin(op, l, r) => { expr_mentions_var(l, src, xs, xl, a) or expr_mentions_var(r, src, xs, xl, a) }
@@ -21245,6 +21246,7 @@ local_is_owning := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), xs : usiz
 ## returns `true` ("might use it, assume so"), so leak-detection can only false-NEGATIVE, never falsely
 ## flag a live handle. (Contrast `expr_mentions_var`, an under-approximation for use-after-discharge.)
 expr_uses_var_cons := fn(e : ptr(Expr), src : ptr(u8), xs : usize, xl : usize, a : ptr(mut rt::Arena)) -> bool {
+  if not ir::expr_present(e) { return false }
   match deref(e) {
     Expr::Num(v, s, n) => { false }
     Expr::BoolLit(v) => { false }
@@ -23720,6 +23722,7 @@ arms_call_syscall := fn(ah : Option(ptr(mut Arm)), decls : ptr(rt::Vec), cnt : u
 ## `stmts_have_unchecked` below — an earlier revision of this comment claimed "`unchecked` is only ever
 ## an expression … there is no statement block form to handle", which was the whole bug.
 expr_has_unchecked := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> bool {
+  if not ir::expr_present(e) { return false }
   match deref(e) {
     ## Every `Expr::Unchecked` is a written escape: the parser lowers unary `-x` to
     ## `Bin(17, Num(0, 0, 0), x)` with no `unchecked` wrapper (#1049, CC-9).
