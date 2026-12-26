@@ -1237,6 +1237,11 @@ the call need.
   are evaluated once, left then right, then compared leaf by leaf, leaving at the first difference. An enum's
   payload is read only under the variant both hold. A type with its own relation, an `@owning` type and a part
   the builder has no compare for are refused as `EBinAggEq`.
+- places below the first field (Memory §1.6, `src/ir/build/deep.al`): a part of a module global that holds
+  structs, enums, arrays or a `str`, an element of a global array of structs or enums, an array inside a
+  struct element, and a `str` field wherever its struct lives. A global's bytes come from the data emitter, so
+  `dp_image` first proves that its words are the ones the layout reads. `xs[i].f.g = v` builds the place, then
+  the value (OP-13). The twins keep these functions legacy (`fn_agg_field`): their data emitters are not proved.
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own

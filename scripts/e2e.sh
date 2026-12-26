@@ -7516,6 +7516,189 @@ EOF
   check_ir_took ir_agg_eq_own main
 }
 
+ir_deep_places_held_test() {
+  local d="$T/ir_deep_places_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deep_places_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_deep_globals.al" <<'EOF'
+## #1992 (Memory §1.6): a module global that holds structs, enums, arrays or a `str` is a place, and so is each
+## part of it; so are the parts of an element of an array of structs.
+W := struct { a : u64, b : u64 }
+Tag := enum { Red, Green(u64) }
+Mid := struct { c : W, n : u64 }
+St := struct { id : u64, m : Mid, t : Tag, xs : [u64; 3], small : u8, name : str }
+mut G : St = St(id = 1, m = Mid(c = W(a = 2, b = 3), n = 4), t = Tag.Green(5), xs = [6, 7, 8], small = 9, name = "abc")
+mut TAB : [W; 3] = [W(a = 1, b = 2), W(a = 3, b = 4), W(a = 5, b = 6)]
+CON := [W(a = 10, b = 20), W(a = 30, b = 40)]
+Row := struct { r : W, arr : [u64; 2], q : u64 }
+
+tagv := fn(t : Tag) -> u64 { match t { Tag::Red => { 0 }; Tag::Green(x) => { x } } }
+reads := fn() -> u64 {
+  i : usize = 1
+  G.id + G.m.c.a * 10 + G.m.n * 100 + tagv(G.t) * 1000 + G.xs[2] * 10000 + G.xs[i] * 100000 + u64(G.small) * 1000000 + u64(G.name.len) * 10000000
+}
+writes := fn() -> u64 {
+  G.m.c.b = 11
+  G.m.c = W(a = G.m.c.b, b = 1)
+  G.t = Tag.Red
+  G.xs[0] = 60
+  G.small = 255
+  G.name = "wxyz9"
+  if G.m.c.a != 11 or G.m.c.b != 1 or G.m.n != 4 { return 1 }
+  if tagv(G.t) != 0 or G.xs[0] != 60 or G.xs[1] != 7 or G.small != 255 { return 2 }
+  if G.name != "wxyz9" or G.id != 1 { return 3 }
+  s := G
+  G.id = 77
+  if s.id != 1 or s.xs[0] != 60 or s.name != "wxyz9" { return 4 }
+  0
+}
+mut NEST : Mid = Mid(c = W(a = 1, b = 2), n = 3)
+whole := fn() -> u64 {
+  NEST = Mid(c = W(a = NEST.n, b = 8), n = NEST.c.b)
+  NEST.c.a * 100 + NEST.c.b * 10 + NEST.n
+}
+table := fn(i : usize) -> u64 {
+  TAB[i].b = TAB[i].b + 100
+  TAB[0] = W(a = 7, b = TAB[2].a)
+  mut t : u64 = 0
+  for w in TAB { t += w.a + w.b }
+  t * 100 + CON[i].b
+}
+elems := fn(i : usize) -> u64 {
+  mut rs : [Row; 2] = [Row(r = W(a = 1, b = 2), arr = [3, 4], q = 5), Row(r = W(a = 6, b = 7), arr = [8, 9], q = 1)]
+  rs[1].r.b = 70
+  rs[i].r.a = rs[0].r.a + 1
+  rs[i].arr[0] = 80
+  rs[0].arr[i] = 40
+  rs[0].r = W(a = 9, b = 9)
+  rs[1].r.a + rs[1].r.b + rs[1].arr[0] + rs[1].arr[1] + rs[0].arr[1] + rs[0].arr[0] + rs[0].r.a + rs[1].q
+}
+main := fn() -> u64 {
+  if reads() != 39785421 { return 1 }
+  if writes() != 0 { return 2 }
+  if whole() != 382 { return 3 }
+  if table(1) != 13040 { return u64(table(1) % 200) }
+  if elems(1) != 214 { return elems(1) }
+  42
+}
+EOF
+  cat > "$d/ir_deep_order.al" <<'EOF'
+## The place of `xs[i].f.g = v` comes first, its index checked, then the value (OP-13).
+W := struct { a : u64, b : u64 }
+Row := struct { r : W, q : u8, name : str }
+mut LOG : u64 = 0
+at := fn(i : usize, k : u64) -> usize { LOG = LOG * 10 + k ; i }
+v := fn(x : u64, k : u64) -> u64 { LOG = LOG * 10 + k ; x }
+s := fn(x : str, k : u64) -> str { LOG = LOG * 10 + k ; x }
+main := fn() -> u64 {
+  mut rs : [Row; 2] = [Row(r = W(a = 1, b = 2), q = 3, name = "a"), Row(r = W(a = 4, b = 5), q = 6, name = "bc")]
+  rs[at(1, 1)].r.b = v(50, 2)
+  if LOG != 12 or rs[1].r.b != 50 or rs[0].r.b != 2 { return 1 }
+  rs[at(0, 3)].name = s("xyz", 4)
+  if LOG != 1234 or rs[0].name != "xyz" or rs[1].name.len != 2 { return 2 }
+  rs[at(0, 5)].r = W(a = v(8, 6), b = 9)
+  if LOG != 123456 or rs[0].r.a != 8 or rs[0].r.b != 9 or rs[0].q != 3 { return 3 }
+  n := rs[at(1, 7)].name
+  if LOG != 1234567 or n != "bc" { return 4 }
+  rs[at(1, 8)].q = u8(v(255, 9))
+  if LOG != 123456789 or rs[1].q != 255 or rs[1].r.b != 50 or rs[1].name != "bc" { return 5 }
+  42
+}
+EOF
+  cat > "$d/ir_deep_shadow.al" <<'EOF'
+## A local that has the global's name hides it, in its own scope only.
+W := struct { a : u64, b : u64 }
+T := struct { w : W, xs : [u64; 2] }
+mut G : T = T(w = W(a = 1, b = 2), xs = [3, 4])
+mut A : [W; 2] = [W(a = 5, b = 6), W(a = 7, b = 8)]
+f := fn(c : bool) -> u64 {
+  mut t : u64 = 0
+  if c {
+    mut G := T(w = W(a = 100, b = 200), xs = [300, 400])
+    mut A := [W(a = 500, b = 600), W(a = 700, b = 800)]
+    G.w.a = 101
+    G.xs[1] = 401
+    A[1].b = 801
+    t = G.w.a + G.xs[1] + A[1].b
+  }
+  t * 100 + G.w.a * 10 + G.xs[1] + A[1].b
+}
+g := fn(G : W, A : u64) -> u64 { G.a + A }
+main := fn() -> u64 {
+  if f(true) != 130322 { return 1 }
+  if f(false) != 22 { return 2 }
+  if g(W(a = 9, b = 1), 2) != 11 { return 3 }
+  42
+}
+EOF
+  cat > "$d/ir_deep_loop.al" <<'EOF'
+W := struct { a : u64, b : u64 }
+mut A : [W; 3] = [W(a = 1, b = 2), W(a = 3, b = 4), W(a = 5, b = 6)]
+sum := fn() -> u64 {
+  mut t : u64 = 0
+  for i in 0..usize(3) {
+    if A[i].a == 3 { continue }
+    A[i].b += 10
+    t += A[i].b
+  }
+  for w in A { t += w.a ; if w.a == 3 { break } }
+  t
+}
+bump := fn(T : type, x : T) -> u64 { A[2].a = A[2].a + 1 ; A[2].a }
+main := fn() -> u64 {
+  if sum() != 32 { return 1 }
+  if bump(u8, 1) != 6 or bump(u64, 1) != 7 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_deep_str.al" <<'EOF'
+## A `str` field behind a pointer, of a call's result and of a nested struct; the caller stays legacy.
+W := struct { a : u64, name : str }
+H := struct { w : W, n : u64 }
+nm := fn(p : ptr(W)) -> usize { p.name.len }
+nd := fn(p : ptr(W)) -> str { deref(p).name }
+mk := fn(x : str) -> W { W(a = 1, name = x) }
+calls := fn() -> u64 {
+  if mk("abc").name != "abc" or mk("abcde").name.len != 5 { return 3 }
+  w := W(a = 1, name = "four")
+  mut h := H(w = w, n = 3)
+  h.w.name = "z"
+  if h.w.name != "z" or h.n != 3 or w.name.len != 4 { return 6 }
+  t := h.w.name
+  if t.len != 1 { return 7 }
+  0
+}
+main := fn() -> u64 {
+  w := W(a = 1, name = "four")
+  if nm(ptr(w)) != 4 { return 1 }
+  s := nd(ptr(w))
+  if s != "four" { return 2 }
+  if calls() != 0 { return calls() }
+  42
+}
+EOF
+  cat > "$d/ir_deep_oob.al" <<'EOF'
+W := struct { a : u64, b : u64 }
+mut A : [W; 2] = [W(a = 5, b = 6), W(a = 7, b = 8)]
+f := fn(i : usize) -> u64 { A[i].b }
+main := fn() -> u64 { f(2) }
+EOF
+  local E2E_TEST="$d"
+  run ir_deep_globals 42
+  check_ir_took ir_deep_globals tagv reads writes whole table elems main
+  run ir_deep_order 42
+  check_ir_took ir_deep_order main
+  run ir_deep_shadow 42
+  check_ir_took ir_deep_shadow f g main
+  run ir_deep_loop 42
+  check_ir_took ir_deep_loop sum main
+  run ir_deep_str 42
+  check_ir_took ir_deep_str nm nd mk calls
+  run ir_deep_oob 132
+  check_ir_took ir_deep_oob f main
+  ir_cross ir_deep_loop 42 sum
+}
+
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -11669,6 +11852,7 @@ deref_store_branch_held_test
 ## #1992: `defer` at every exit, `comptime if` facts, function values and view locals from the shared IR.
 ir_defer_held_test
 ir_agg_eq_held_test
+ir_deep_places_held_test
 check_ir_took ir_defer_exits note take fall value spin nest main
 check_ir_took ir_comptime_if_facts fact konst loops main
 check_ir_took ir_fn_value narrow pair loops lam main

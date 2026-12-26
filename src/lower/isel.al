@@ -521,6 +521,8 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
       has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
+        ## A struct global, or an array of structs or enums, whose words the builder proved (`deep::dp_image`).
+        or lower_ctx::expr_is_struct_lit(g.value) or lower_layout::ex_is_array_lit(g.value)
       if not has_cell or not global_needs_storage(x.src, g) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
