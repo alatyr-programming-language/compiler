@@ -1,6 +1,6 @@
 ## `comptime for i in lo .. hi` builds the body once per value on the shared IR: in an ordinary function and in
 ## an instance, with constant bounds, one range inside another, and a member count (#1994).
-## expect: exit 42
+## expect: run 42
 P := struct { a : u64, b : u64, c : u64 }
 N : u64 = 4
 HALF : u64 = N / 2

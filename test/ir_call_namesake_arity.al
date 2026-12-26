@@ -11,4 +11,4 @@ main := fn() -> u64 {
   if eq(Out, o, z) { return 2 }
   42
 }
-## expect: 42
+## expect: run 42

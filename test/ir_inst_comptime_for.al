@@ -69,4 +69,4 @@ main := fn() -> u64 {
   if rounds(In, In(a = 3, b = 4)) != 10 { return 8 }
   42
 }
-## expect: 42
+## expect: run 42

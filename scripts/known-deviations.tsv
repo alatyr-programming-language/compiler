@@ -297,7 +297,6 @@ aarch64	test/issue1302_container_elem_enum.al	run/133	#1200
 aarch64	test/issue1303_enum_hash.al	run/133	#1189
 aarch64	test/issue1305_alias_callee_option.al	run/133	#1188
 aarch64	test/issue1307_instance_ptr_width.al	run/133	#1188
-aarch64	test/issue1324_inst_app_wide.al	run/1	#2265
 aarch64	test/issue1324_wide_gen_enum_arg.al	run/133	#1193
 aarch64	test/issue1324_wide_gen_enum_bound.al	run/133	#1193
 aarch64	test/issue1334_folded_deref_store.al	run/133	#1200
@@ -352,9 +351,6 @@ aarch64	test/issue2266_own_option_library_option.al	run/133	#1200
 aarch64	test/issue2274_receiver_binding.al	run/139	#2281
 aarch64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 aarch64	test/issue2315_expect_panic.al	run/133	#1193
-aarch64	test/issue2336_arity_not_kept.al	run/133	#1200
-aarch64	test/issue2336_own_generic_kept.al	run/133	#1200
-aarch64	test/issue2336_receiver_namesake.al	run/133	#1200
 aarch64	test/issue2411_negative_element.al	run/133	#1194
 aarch64	test/issue263_slice_narrow_field_write.al	run/133	#263
 aarch64	test/issue345_ptr_target_spacing.al	run/133	#550
@@ -987,7 +983,6 @@ riscv64	test/issue1302_container_elem_enum.al	run/133	#1200
 riscv64	test/issue1303_enum_hash.al	run/133	#1189
 riscv64	test/issue1305_alias_callee_option.al	run/133	#1188
 riscv64	test/issue1307_instance_ptr_width.al	run/133	#1188
-riscv64	test/issue1324_inst_app_wide.al	run/1	#2265
 riscv64	test/issue1324_wide_gen_enum_arg.al	run/133	#1193
 riscv64	test/issue1324_wide_gen_enum_bound.al	run/133	#1193
 riscv64	test/issue1334_folded_deref_store.al	run/133	#1200
@@ -1043,9 +1038,6 @@ riscv64	test/issue2266_own_option_library_option.al	run/133	#1200
 riscv64	test/issue2274_receiver_binding.al	run/139	#2281
 riscv64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 riscv64	test/issue2315_expect_panic.al	run/133	#1193
-riscv64	test/issue2336_arity_not_kept.al	run/133	#1200
-riscv64	test/issue2336_own_generic_kept.al	run/133	#1200
-riscv64	test/issue2336_receiver_namesake.al	run/133	#1200
 riscv64	test/issue2411_negative_element.al	run/133	#1194
 riscv64	test/issue263_slice_narrow_field_write.al	run/133	#263
 riscv64	test/issue345_ptr_target_spacing.al	run/133	#550
@@ -1680,7 +1672,6 @@ wasm	test/issue1302_container_elem_enum.al	run/134	#1186
 wasm	test/issue1303_enum_hash.al	run/134	#1189
 wasm	test/issue1305_alias_callee_option.al	run/134	#1186
 wasm	test/issue1307_instance_ptr_width.al	run/134	#1188
-wasm	test/issue1324_inst_app_wide.al	run/134	#1187
 wasm	test/issue1324_wide_gen_enum_arg.al	run/134	#1193
 wasm	test/issue1324_wide_gen_enum_bound.al	run/134	#1193
 wasm	test/issue1334_folded_deref_store.al	run/134	#1186
@@ -1739,9 +1730,6 @@ wasm	test/issue2274_receiver_binding.al	run/134	#2281
 wasm	test/issue2286_clock_slot_bounds.al	run/134	#1199
 wasm	test/issue2287_panic_targets.al	run/134	#1200
 wasm	test/issue2315_expect_panic.al	run/134	#1193
-wasm	test/issue2336_arity_not_kept.al	run/134	#1200
-wasm	test/issue2336_own_generic_kept.al	run/134	#1200
-wasm	test/issue2336_receiver_namesake.al	run/134	#1200
 wasm	test/issue2411_negative_element.al	run/134	#1194
 wasm	test/issue263_slice_narrow_field_write.al	run/134	#263
 wasm	test/issue345_ptr_target_spacing.al	run/134	#1186
@@ -2078,7 +2066,6 @@ x86_64	test/inout_agg_whole_assign_in_alias.al	compile/1	#1637
 x86_64	test/inout_agg_whole_assign_in_alias_part.al	compile/1	#1637
 x86_64	test/issue1065_het_eq_declared.al	run/1	#1065
 x86_64	test/issue1065_het_eq_undeclared.al	run/42	#1065
-x86_64	test/issue1324_inst_app_wide.al	run/139	#1324
 x86_64	test/issue2031_sret_dst_arg_alias.al	compile/1	#2031
 x86_64	test/package/ir38_deref_foreign_amb/package.al	run/41	#1797
 x86_64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336

@@ -7344,7 +7344,7 @@ ir_inst_enum_struct_held_test() {
 ##   * the results are passed straight on as arguments. On the parent `wrap(A, …)` passed to `ra` lost a
 ##     field (#2264): this program answered 5;
 ##   * `wrap(W)` over a six-word struct answers seven words, the widest enum the x86_64 result registers
-##     carry; eight and more is test/issue1324_inst_app_wide.al;
+##     carry; eight and more is #1324;
 ##   * `lge` holds a float local, so it stays legacy and reads an IR-built instance's result.
 ## Each check answers its own code; 42 when all hold.
 ## expect: run 42
@@ -9216,8 +9216,10 @@ issue1212_located_refusals_test() {
   local d="$T/issue1212_located_refusals" n src out err got
   rm -rf "$d"
   mkdir -p "$d" || { echo "FAIL issue1212_located_refusals: scratch"; fail=1; return; }
-  ## (1) the direct `match` on `vec::get(S3, …)`: located under the call's line, and the message names
-  ## the construct it refuses (it used to name `.map(f)`, which this program does not contain)
+  ## (1) the direct `match` on `vec::get(S3, …)`: the shared IR builds it (#1994) and it answers 3, the
+  ## payload's last field. The same `match` beside a float local stays with the legacy emitter, which
+  ## refuses it: located under the call's line, and the message names the construct it refuses (it used to
+  ## name `.map(f)`, which this program does not contain)
   printf '%s\n' \
     'S := struct { a : u64, b : u64, c : u64 }' \
     'main := fn() -> u64 {' \
@@ -9234,6 +9236,14 @@ issue1212_located_refusals_test() {
     '    Err(_) => { 1 }' \
     '  }' \
     '}' > "$d/direct_match.al"
+  sed 's/^main := fn() -> u64 {$/&\n  z : f64 = 1.0\n  if z != 1.0 { return 7 }/' "$d/direct_match.al" > "$d/direct_match_legacy.al"
+  got=build
+  if "$CC" -o "$d/direct_match.out" "$d/direct_match.al" >/dev/null 2>"$d/direct_match.err"; then
+    _e2e_exec "$d/direct_match.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure issue1212_direct_match "$got"; then return; fi
+  fi
+  if [ "$got" = 3 ]; then echo "ok   issue1212_direct_match: 3"
+  else echo "FAIL issue1212_direct_match: got $got want 3"; head -3 "$d/direct_match.err" | sed 's/^/     /'; fail=1; fi
   ## (2) `vec::get(S7, …)`: the payload of `Option(T).Some(deref(elem))` is seven words, past the six
   ## payload registers. NON-VACUOUS: at `bf21bc6c` the reason came alone, with no line; on main
   ## `d09e472b` the program builds and returns 18 for 42.
@@ -9254,13 +9264,13 @@ issue1212_located_refusals_test() {
     '    Err(_) => { 1 }' \
     '  }' \
     '}' > "$d/wide_payload.al"
-  for n in direct_match wide_payload; do
+  for n in direct_match_legacy wide_payload; do
     src="$d/$n.al"; out="$d/$n.out"; err="$d/$n.err"
     "$CC" -o "$out" "$src" >/dev/null 2>"$err"; got=$?
     if [ "$got" = 0 ]; then echo "FAIL issue1212_located_refusals($n): build succeeded, want a located reject"; fail=1; continue; fi
     if [ -e "$out" ]; then echo "FAIL issue1212_located_refusals($n): rejected but left an output artifact"; fail=1; continue; fi
     case "$n" in
-      direct_match)
+      direct_match_legacy)
         grep -qF 'a direct `match` on a generic call whose result enum carries a multi-word payload' "$err" &&
           grep -qF 'match alloc::vec::get(S, ptr(v), 0) {' "$err" ;;
       wide_payload)
