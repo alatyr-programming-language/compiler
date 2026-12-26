@@ -3419,6 +3419,8 @@ ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGe
   match rao {
     Some(ra) => {
       if ib_targ_str(decls, src, ra.s, ra.n) { return Option(IbSt).Some(ib_view_st()) }
+      vro : Option(IbVEl) = ib_view_ty_el(bp, a, ra.s, ra.n)
+      match vro { Some(vr) => { ib_mark_view(bp, vr); return Option(IbSt).Some(ib_view_st()) }; None => {} }
       mut rfc := false
       aro : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, rfc)
       ib_note_folded(bp, rfc)
@@ -9507,7 +9509,7 @@ ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : 
 }
 
 ## The element layout of the view the call `[cs, cs+cl)(ah)` returns, when the builder builds that result: a
-## plain callee's declared one, or, since slice 20, the `str` a generic's instance returns.
+## plain callee's declared one, or the `str` or view a generic's instance returns (slices 20 and 26).
 ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
   ce : IbCallee = ib_callee(bp, a, cs, cl)
   match ce {
@@ -9519,17 +9521,18 @@ ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : 
     CeNo(c) => {}
   }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
-  match fo { Some(fc) => { return ib_gen_str_el(bp, a, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah)) }; None => {} }
-  match ce { CeGen(g2) => { return ib_gen_str_el(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
+  match fo { Some(fc) => { return ib_gen_view_el(bp, a, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah)) }; None => {} }
+  match ce { CeGen(g2) => { return ib_gen_view_el(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
   Option(IbVEl).None
 }
-## A `str`'s element layout when the call of generic `di` returns one; asking emits nothing.
-ib_gen_str_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
+## The element layout of the `str` or view the call of generic `di` returns, if it returns one; asking emits
+## nothing.
+ib_gen_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   if d.ret_tl == 0 or na != d.arity { return Option(IbVEl).None }
   g : IbGenSub = ib_call_inst(bp, a, di, ah)
   rao : Option(IbSpan) = ib_inst_ret_arg(ib_b_decls(bp), ib_b_src(bp), g, d, a)
-  match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) } }; None => {} }
+  match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) }; return ib_view_ty_el(bp, a, ra.s, ra.n) }; None => {} }
   Option(IbVEl).None
 }
 ## Is `deref(pe)`, the expression `e`, a `str`? Asking emits nothing.
@@ -14497,6 +14500,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   ## returned in the result registers, as a plain function's aggregate result (`ib_build_one`).
   mut rwords : usize = 0
   mut rsp := IbSpan(s = 0, n = 0)
+  mut view_ret := false
   mut sig_fc := false
   if d.ret_tl != 0 {
     rso : Option(IbInstTy) = ib_inst_ty(decls, src, g, d.ret_ts, d.ret_tl)
@@ -14511,7 +14515,8 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
         } else { match rao {
           Some(ra) => {
             rr : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, sig_fc)
-            match rr { ArWords(w) => { rwords = w }; ArNo(c) => { return BuildOut.Refused } }
+            ## Slice 26: a view whose elements are structs, enums or views is its pair too (`ib_build_one`).
+            match rr { ArWords(w) => { rwords = w }; ArNo(c) => { view_ret = ib_spells_view(src, ra.s, ra.n); if not view_ret { return BuildOut.Refused }; rwords = 2 } }
             rsp = ra
             has_ret = true
             rk = IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)
@@ -14529,6 +14534,10 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   if rwords > 0 { bb.rs = rsp.s; bb.rn = rsp.n }
   bb.gen = Option(ptr(IbGenSub)).Some(ptr(g))
   bp := ptr(mut bb)
+  if view_ret {
+    vto : Option(IbVEl) = ib_view_ty_el(bp, a, rsp.s, rsp.n)
+    match vto { Some(vt) => { ib_mark_view(bp, vt) }; None => { return BuildOut.Refused } }
+  }
   ib_scan_stmts(bp, a, d.body_stmts)
   ib_scan_opt(bp, a, d.value)
   mut pp := d.params_head
@@ -14579,9 +14588,13 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
                   mut ps : Param = pm
                   ps.ts = pa.s
                   ps.tl = pa.n
-                  ## Slice 20: at `str` it is the view a plain function's `str` parameter is.
+                  ## Slice 20: at `str` it is the view a plain function's `str` parameter is, and slice 26: so is
+                  ## a `Slice(T)`. One whose address is taken, or the caller's own place, stays the pair's struct.
+                  mut pvo : Option(IbVEl) = Option(IbVEl).None
+                  if ib_targ_str(decls, src, pa.s, pa.n) { pvo = Option(IbVEl).Some(ib_str_el()) }
+                  else if pm.pmode == 0 and not ib_is_taken(bp, pm.ns, pm.nl) { pvo = ib_view_ty_el(bp, a, pa.s, pa.n) }
                   mut pco : Option(Construct) = Option(Construct).None
-                  if ib_targ_str(decls, src, pa.s, pa.n) { pco = ib_view_param(bp, a, ps, ib_str_el()) } else { pco = ib_agg_param(bp, a, ps) }
+                  match pvo { Some(pel) => { pco = ib_view_param(bp, a, ps, pel) }; None => { pco = ib_agg_param(bp, a, ps) } }
                   match pco { Some(pc) => { why.c = pc; return BuildOut.Refused }; None => {} }
                 }
                 None => {

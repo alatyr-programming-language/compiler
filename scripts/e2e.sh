@@ -9832,6 +9832,50 @@ EOF
   ir_cross ir_inst_fn 42 inc half neg odd len_of swap sum pos lt
   ir_cross ir_inst_fn 42 conv opt both twice own each
 }
+## #2532: a `Slice(T)` in a generic is a view of `T`. The legacy x86_64 instance reads the wrong element when `T`
+## is a struct.
+inst_view_test() {
+  local d="$T/inst_view"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL inst_view: scratch"; fail=1; return; }
+  cat > "$d/ir_inst_view.al" <<'EOF'
+## Types §7, Functions §2.4: a `Slice(T)` in a generic is a view of `T`, at every element an instance names.
+Pt := struct { a : u64, b : u64 }
+at0 := fn(T : type, s : Slice(T), i : usize) -> T { s[i] }
+last := fn(T : type, s : Slice(T)) -> Option(T) { if s.len == 0 { return Option(T).None }; v := s[s.len - 1]; Option(T).Some(v) }
+count := fn(T : type, s : Slice(T), p : fn(x : T) -> bool) -> u64 { mut n : u64 = 0; for x in s { if p(x) { n += 1 } }; n }
+same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
+tail := fn(T : type, s : Slice(T)) -> Slice(T) { s[1..s.len] }
+pass := fn(T : type, s : Slice(T)) -> T { q := tail(T, s); at0(T, q, 0) }
+odd := fn(x : u64) -> bool { x % 2 == 1 }
+far := fn(p : Pt) -> bool { p.a + p.b > 12 }
+sum := fn(s : Slice(u64)) -> u64 { mut t : u64 = 0; for x in s { t += x }; t }
+words := fn(s : Slice(u64)) -> u64 { q := same(u64, s); r := tail(u64, q); q[0] * 10 + r[0] + sum(r) }
+pts := fn(s : Slice(Pt)) -> u64 { q := same(Pt, s); p := at0(Pt, q, 1); p.b + q[0].a }
+strs := fn(s : Slice(str)) -> u64 { q := tail(str, s); w := at0(str, s, 0); u64(q[0].len) * 10 + u64(w.len) }
+main := fn() -> u64 {
+  mut a : [u64; 3] = [4, 1, 7]
+  s : Slice(u64) = a[0..3]
+  if words(s) != 49 { return 1 }
+  if at0(u64, s, 2) != 7 { return 2 }
+  match last(u64, s) { Some(v) => { if v != 7 { return 3 } }; None => { return 4 } }
+  if count(u64, s, odd) != 2 { return 5 }
+  if pass(u64, s) != 1 { return 6 }
+  mut b : [Pt; 2] = [Pt(a = 5, b = 6), Pt(a = 7, b = 8)]
+  if pts(b[0..2]) != 13 { return 7 }
+  if count(Pt, b[0..2], far) != 1 { return 8 }
+  mut c : [str; 2] = ["one", "three"]
+  if strs(c[0..2]) != 53 { return 9 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 ir_inst_view 42
+  check_ir_took ir_inst_view at0__u64 at0__ir_inst_view__Pt at0__str last__u64 count__u64 count__ir_inst_view__Pt same__u64 same__ir_inst_view__Pt tail__u64 tail__str pass__u64 sum words pts strs main
+  ir_cross ir_inst_view 42 odd far sum
+  ir_cross ir_inst_view 42 words strs
+}
 ptr_type_argument_held_test() {
   local d="$T/ptr_type_argument_held_test" f sel
   rm -rf "$d"
@@ -17640,6 +17684,7 @@ ir_call_namesake_arity_derived_held_test
 lib_overload_omitted_held_test
 ptr_type_argument_held_test
 inst_fn_param_test
+inst_view_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
