@@ -534,7 +534,7 @@ ib_wrap_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, x : VRegId, to : IbKS)
 ## `store` through it, at the moment the source makes it, so a write is the caller's at once and a write
 ## the place takes through another name (a second parameter, a module global) is seen by the next read
 ## (Memory §5.7). No copy is kept in a vreg.
-IbBind := enum { BdNone, BdVal(VRegId, usize, usize), BdAgg(FrameId, usize, usize, usize), BdMem(FrameId, usize), BdArr(FrameId, usize, usize), BdRef(VRegId, usize, usize, usize), BdView(FrameId, usize, usize), BdArrI(FrameId, usize, usize, usize), BdArrRef(VRegId, usize, usize, usize), BdStr(FrameId), BdMemRef(VRegId, usize) }
+IbBind := enum { BdNone, BdFn(u64), BdVal(VRegId, usize, usize), BdAgg(FrameId, usize, usize, usize), BdMem(FrameId, usize), BdArr(FrameId, usize, usize), BdRef(VRegId, usize, usize, usize), BdView(FrameId, usize, usize), BdArrI(FrameId, usize, usize, usize), BdArrRef(VRegId, usize, usize, usize), BdStr(FrameId), BdMemRef(VRegId, usize) }
 
 ## The `barr` codes (`IbB`): written by `ib_bind_*` and read back by `ib_lookup` only; 0 is "not an array".
 IB_BARR_ARR : usize = 1
@@ -542,6 +542,7 @@ IB_BARR_VIEW : usize = 2
 IB_BARR_ARR_INF : usize = 3
 IB_BARR_ARR_REF : usize = 4
 IB_BARR_STR : usize = 5
+IB_BARR_FN : usize = 6
 ## The `bmem` codes (`IbB`): written by `ib_bind_mem` / `ib_bind_mem_ref` and read back by `ib_lookup`
 ## only; 0 is "not in memory".
 IB_BMEM_FRAME : usize = 1
@@ -638,6 +639,7 @@ ib_lookup := fn(bp : ptr(mut IbB), s : usize, n : usize) -> IbBind {
       if wb_get(bv.barr, i) == IB_BARR_ARR_INF { return IbBind.BdArrI(FrameId(w), wb_get(bv.bsd, i), wb_get(bv.bts, i), wb_get(bv.btn, i)) }
       if wb_get(bv.barr, i) == IB_BARR_VIEW { return IbBind.BdView(FrameId(w), wb_get(bv.bts, i), wb_get(bv.btn, i)) }
       if wb_get(bv.barr, i) == IB_BARR_STR { return IbBind.BdStr(FrameId(w)) }
+      if wb_get(bv.barr, i) == IB_BARR_FN { return IbBind.BdFn(u64(w)) }
       if wb_get(bv.barr, i) == IB_BARR_ARR_REF { return IbBind.BdArrRef(VRegId(w), wb_get(bv.bsd, i), wb_get(bv.bts, i), wb_get(bv.btn, i)) }
       return IbBind.BdVal(VRegId(w), wb_get(bv.bts, i), wb_get(bv.btn, i))
     }
@@ -1055,6 +1057,7 @@ ib_bx_var := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usiz
     ## A slice view local is memory too: only an index, `.len` or a copy reads it (#1576).
     BdView(wf, wes, wen) => { return ib_no(bp, e, NyWhy.NwOutside) }
     BdStr(sf) => { return ib_no(bp, e, NyWhy.NwOutside) }
+    BdFn(fdi) => { return ib_no(bp, e, NyWhy.NwOutside) }
     BdArrRef(qv, qn, qes, qel) => { return ib_no(bp, e, NyWhy.NwOutside) }
     BdNone => {}
   }
@@ -3231,6 +3234,7 @@ ib_by_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -
         BdArr(af, ats, atn) => {}
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
+        BdFn(fdi) => {}
         BdArrI(xf, xes, xen, xw) => {}
         BdArrRef(qv, qn, qes, qel) => {}
         ## #1639: a module-global `mut` struct (`ib_global_place`).
@@ -3280,7 +3284,7 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
               match bk { Some(k) => { if ib_ks_eq(k, want) { r = Option(VRegId).Some(mrv) } }; None => {} }
             }
             BdNone => { gd = ib_global_decl(bp, s, n) }
-            BdVal | BdAgg | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef => {}
+            BdVal | BdAgg | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdFn => {}
           }
         }
       }
@@ -3409,6 +3413,8 @@ IbCallee := enum { CeFn(u64), CeGen(u64), CeNo(Construct) }
 ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> IbCallee {
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
+  fvo : Option(IbCallee) = ib_callee_fnval(bp, a, cs, cl)
+  match fvo { Some(fv) => { return fv }; None => {} }
   idc : Option(u64) = ib_decl_named_at(decls, src, cs, cl, true)
   match idc {
     Some(x) => {
@@ -3447,6 +3453,59 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   qo : Option(IbCallee) = ib_callee_qual(bp, a, cs, cl)
   match qo { Some(q) => { return q }; None => {} }
   IbCallee.CeNo(ib_callee_none_why(bp, cs, cl))
+}
+## ── a function value bound to a name (Functions §1.5) ──
+##
+## `f := fn(n : u64) -> u64 { … }` and `f := g` of an immutable local name one function for the whole life of
+## the binding: `f(x)` is a direct call of it (`BdFn`), and the local itself needs no storage. A `mut` one, a
+## function passed as a value and a field that holds one stay refused. A lambda's captures are the trailing
+## arguments the driver's lift added to the call.
+
+## The function the callee `[cs, cs+cl)` names through such a binding. `x.f()` is a method form, never a local.
+ib_callee_fnval := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(IbCallee) {
+  if cs != 0 and str_at((ib_b_src(bp) + cs - 1), 1) == "." { return Option(IbCallee).None }
+  bd : IbBind = ib_lookup(bp, cs, cl)
+  match bd {
+    BdFn(di) => {
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
+      ## A lifted lambda has no name, so no overload set.
+      if d.name_len == 0 { return Option(IbCallee).Some(IbCallee.CeFn(di)) }
+      return ib_callee_at(bp, a, i64(di))
+    }
+    BdNone | BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr => {}
+  }
+  Option(IbCallee).None
+}
+## The function the initializer `v` names: a lifted lambda, or a function by its name.
+ib_fn_init := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) -> Option(u64) {
+  match deref(v) {
+    Expr::FnRef(fnpos, ms, ml) => {
+      ## The driver appends the lifted declarations, so the search runs from the end.
+      decls := ib_b_decls(bp)
+      mut i := rt::vec_len(deref(decls))
+      while i > 0 {
+        i = i - 1
+        d : Decl = deref(ib_decl_ptr(decls, i))
+        if d.is_fn and d.name_len == 0 and d.name_start == fnpos { return Option(u64).Some(u64(i)) }
+      }
+    }
+    Expr::Var(s, n) => {
+      ## A local of that name is a value, not a function, unless it is such a binding itself.
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdNone | BdFn => {}
+        BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr => { return Option(u64).None }
+      }
+      if ib_is_param_of(ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), ib_b_di(bp))), s, n) { return Option(u64).None }
+      ce : IbCallee = ib_callee(bp, a, s, n)
+      match ce { CeFn(x) => { return Option(u64).Some(x) }; CeGen(g) => {}; CeNo(c) => {} }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  Option(u64).None
 }
 ## Whether the callee span `[cs, cs+cl)` is a module path (`m::f`, `a::b::f`).
 ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
@@ -3536,6 +3595,7 @@ ib_name_local := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
     BdArrI(xf, xn, xes, xen) => {}
     BdArrRef(qv, qn, qes, qel) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
   }
   if bound { return true }
   d : Decl = deref(ib_decl_ptr(bv.decls, bv.di))
@@ -3947,6 +4007,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
         BdRef(rv, rsd, rts, rtn) => { return ib_agg_bound(bp, a, rsd, rts, rtn) }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
+        BdFn(fdi) => {}
         BdNone => { return ib_global_struct(bp, a, ib_global_decl(bp, s, n), IbGRead.GrWhole) }
       }
     }
@@ -4049,6 +4110,7 @@ ib_deref_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) 
         BdRef(rv, rsd, rts, rtn) => {}
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
+        BdFn(fdi) => {}
         BdNone => {}
       }
     }
@@ -4090,6 +4152,7 @@ ib_deref_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) 
               BdArrRef(qv, qn, qes, qel) => {}
               BdView(wf, wes, wen) => {}
               BdStr(sf) => {}
+              BdFn(fdi) => {}
               BdNone => {}
             }
             if stn != 0 {
@@ -4332,7 +4395,7 @@ ib_folded_global := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
       b : IbBind = ib_lookup(bp, s, n)
       match b {
         BdNone => { gd = ib_global_decl(bp, s, n) }
-        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => { return Option(u64).None }
+        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef | BdFn => { return Option(u64).None }
       }
     }
   }
@@ -4435,6 +4498,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
         }
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
+        BdFn(fdi) => {}
         BdNone => {
           ## #1639: a `mut` struct global read whole — a fresh object copied from its place (a snapshot:
           ## a later write to the global does not reach it).
@@ -4882,7 +4946,7 @@ ib_tup_local := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbTupAt) {
       bd : IbBind = ib_lookup(bp, s, n)
       match bd {
         BdAgg(fr, sd, ts, tn) => { if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts)) } }
-        BdVal | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr | BdNone => {}
+        BdVal | BdMem | BdMemRef | BdFn | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr | BdNone => {}
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
@@ -5668,7 +5732,7 @@ ib_local_str_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr),
         None => {}
       }
     }
-    BdNone | BdVal | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => {}
+    BdNone | BdVal | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef | BdFn => {}
   }
   Option(IbStrF).None
 }
@@ -6710,6 +6774,7 @@ ib_place_name := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usiz
     BdRef(rv, rsd, rts, rtn) => { return Option(IbPlace).Some(IbPlace(bk = OpndK.OkVReg, bv = i64(usize(rv)), di = rsd, s = rts, n = rtn, off = 0)) }
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
     BdNone => { return ib_global_place(bp, a, ib_global_decl(bp, s, n)) }
   }
   Option(IbPlace).None
@@ -6870,6 +6935,7 @@ ib_place_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Opt
             BdRef(rv, rsd, rts, rtn) => {}
             BdView(wf, wes, wen) => {}
             BdStr(sf) => {}
+            BdFn(fdi) => {}
             BdNone => {}
           }
         }
@@ -7452,6 +7518,7 @@ ib_ptr_name_at := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(IbPtrAt)
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
     BdNone => {}
   }
   Option(IbPtrAt).None
@@ -8039,6 +8106,7 @@ ib_arr_elem_span := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbSpan) {
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
     BdNone => {}
     BdVal(v, vts, vtn) => {}
     BdAgg(fr, sd, ts, tn) => {}
@@ -8115,6 +8183,7 @@ ib_arr_local := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(IbSpan) {
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
     BdNone => {}
     BdVal(v, vts, vtn) => {}
     BdAgg(fr, sd, ts, tn) => {}
@@ -8147,6 +8216,7 @@ ib_arr_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Op
         BdRef(rv, rsd, rts, rtn) => {}
         BdView(wf, wes, wen) => {}
         BdStr(sf) => {}
+        BdFn(fdi) => {}
         BdNone => {}
         BdVal(v, vts, vtn) => {}
         BdAgg(fr, sd, ts, tn) => {}
@@ -8167,6 +8237,7 @@ ib_arr_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Op
             BdRef(rv, rsd, rts, rtn) => {}
             BdView(wf, wes, wen) => {}
             BdStr(sf) => {}
+            BdFn(fdi) => {}
             BdNone => {}
             ## `p.xs[i]` through a pointer name: an array in the pointee's word prefix (`ib_prefix_arr`).
             BdVal(v, vts, vtn) => {
@@ -8528,6 +8599,7 @@ ib_view_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> O
           match elo { Some(el) => { return Option(IbView).Some(ib_view_at(wf, el)) }; None => {} }
         }
         BdStr(sf) => { return Option(IbView).Some(ib_view_at(sf, ib_str_el())) }
+        BdFn(fdi) => {}
         BdArr(af, ats, atn) => {}
         BdArrI(xf, xn, xes, xen) => {}
         BdArrRef(qv, qn, qes, qel) => {}
@@ -9720,6 +9792,7 @@ ib_agarr_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> 
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
     BdNone => {}
     BdVal(v, vts, vtn) => {}
     BdAgg(fr, sd, ts, tn) => {}
@@ -9796,7 +9869,7 @@ ib_fcells := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Optio
           bd : IbBind = ib_lookup(bp, s, n)
           match bd {
             BdNone => { gd = ib_global_decl(bp, s, n) }
-            BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => { return Option(IbFcAt).None }
+            BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef | BdFn => { return Option(IbFcAt).None }
           }
         }
       }
@@ -10347,6 +10420,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         ## Slice 20: a `str` local is its pair of words (Types §7), so its address is a `ptr(str)`. The twins
         ## decline the function with a whole `str` pointee, as `ib_view_deref`'s does.
         BdStr(sf) => { fn_set_deref_whole(ib_b_f(bp)); return ib_addr_frame(bp, a, e, sf) }
+        BdFn(fdi) => { return ib_no(bp, e, NyWhy.NwOutside) }
         BdNone => {}
       }
     }
@@ -11979,7 +12053,7 @@ IB_CT_HOPS : usize = 16
 ib_bound := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
   match ib_lookup(bp, s, n) {
     BdNone => { false }
-    BdVal | BdAgg | BdMem | BdArr | BdRef | BdView | BdArrI | BdArrRef | BdStr | BdMemRef => { true }
+    BdVal | BdAgg | BdMem | BdArr | BdRef | BdView | BdArrI | BdArrRef | BdStr | BdMemRef | BdFn => { true }
   }
 }
 ## `e` with each enclosing range variable replaced by its value, for the fold alone.
@@ -12348,6 +12422,15 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
   ## keeps its vreg path below, where the sentinel is a value no read can observe (Types §9.4).
   if ast::local_is_uninit(src, ns, nl) and ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_uninit_decl(bp, a, h, ns, nl); return }
   if ast::assign_is_decl(src, ns, nl) {
+    fio : Option(u64) = ib_fn_init(bp, a, v)
+    match fio {
+      Some(fi) => {
+        if ast::local_is_mut(src, ns) or ib_is_taken(bp, ns, nl) { ib_refuse_assign(bp, h, Construct.SAssignFnValue); return }
+        ib_bind_push(bp, a, ns, nl, usize(fi), 0, 0, IB_BARR_FN, 0, 0, 0)
+        return
+      }
+      None => {}
+    }
     if ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_agg_decl(bp, a, h, ns, nl, v); return }
     nvo : Option(VRegId) = ib_decl_value(bp, a, h, ns, v)
     match nvo {
@@ -12391,6 +12474,7 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## Re-pointing a `str` local: evaluate the new value as a view, then copy its `{ptr, len}` into the
     ## existing frame object — the same 16 bytes `ib_view_owned` copies for a fresh declaration.
     BdStr(sf) => { ib_bs_str_assign(bp, a, h, sf, v) }
+    BdFn(fdi) => { ib_refuse_assign(bp, h, Construct.SAssignFnValue) }
     ## A whole `xs = v` into an array parameter is not built (only element writes go through it).
     BdArrRef(qv, qn, qes, qel) => { ib_refuse_assign(bp, h, Construct.SAssignArrParam) }
     BdNone => { ib_bs_global_assign(bp, a, h, ns, nl, v) }

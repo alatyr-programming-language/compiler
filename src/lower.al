@@ -35717,7 +35717,9 @@ pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 ## overload-set member (its label carries a signature suffix), not `@abi(naked)` or `@abi(c)` (no
 ## convention, or another one), not a bodyless extern.
 x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
+  if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN { return false }
+  ## A lifted lambda has no name, so no attribute and no overload set: its label is `<module>__lam<pos>`.
+  if d.name_len == 0 { return true }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)

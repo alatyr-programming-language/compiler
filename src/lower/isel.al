@@ -1417,7 +1417,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
 sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, lk : SxLbl) -> X86Emit {
   mut ia := a
   p := ir::prog_new(ia)
-  si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
+  si : ir::SelIn = ir::select_input_any(p, decls, src, di, ia)
   d : Decl = deref(lower_ctx::decl_get(decls, di))
   sx_sel_in(decls, d, p, si, sb, src, ia, lk, sx_no_targs())
 }

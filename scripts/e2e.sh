@@ -7330,6 +7330,132 @@ EOF
   run deref_store_branch 42
   legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
 }
+## #1992: exits, conditions and bindings the shared IR builds on x86_64 where the legacy emitter answers
+## wrongly or refuses, and where the twins trap. So they are held here and not in test/.
+ir_defer_held_test() {
+  local d="$T/ir_defer_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_defer_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_defer_scopes.al" <<'EOF'
+mut LOG : u64 = 0
+note := fn(n : u64) { LOG = LOG * 10 + n }
+take := fn() -> u64 { v := LOG ; LOG = 0 ; v }
+## An action reads the name in scope at its `defer`, not one declared after it.
+shadow := fn(c : bool) {
+  n : u64 = 1
+  defer note(n)
+  if c {
+    n : u64 = 8
+    defer note(n)
+    note(5)
+  }
+  note(6)
+}
+## A failing `?` runs the actions registered before it, and no later one.
+E := enum { A }
+part := fn(bad : bool) -> Result(u64, E) { if bad { Result(u64, E).Err(E.A) } else { Result(u64, E).Ok(3) } }
+prop := fn(bad : bool) -> Result(u64, E) {
+  defer note(7)
+  v := part(bad)?
+  defer note(8)
+  Result(u64, E).Ok(v)
+}
+## A `defer` registered after a `return` that was not taken.
+late := fn(c : bool) -> u64 {
+  if c { return 1 }
+  defer note(4)
+  2
+}
+gen := fn(T : type, x : T) -> T {
+  defer note(6)
+  x
+}
+main := fn() -> u64 {
+  shadow(true)
+  if take() != 5861 { return 1 }
+  shadow(false)
+  if take() != 61 { return 2 }
+  ok := match prop(false) { Ok(v) => { v }; Err(e) => { 50 } }
+  if ok != 3 { return 3 }
+  if take() != 87 { return 4 }
+  no := match prop(true) { Ok(v) => { v }; Err(e) => { 50 } }
+  if no != 50 { return 5 }
+  if take() != 7 { return 6 }
+  if late(true) != 1 { return 7 }
+  if take() != 0 { return 8 }
+  if late(false) != 2 { return 9 }
+  if take() != 4 { return 10 }
+  if gen(u8, 200) != 200 { return 11 }
+  if take() != 6 { return 12 }
+  42
+}
+EOF
+  cat > "$d/ir_comptime_if_layout.al" <<'EOF'
+P := struct { a : u8, b : u64 }
+sizes := fn(T : type, x : T) -> u64 {
+  mut r : u64 = 0
+  comptime if size(T) == 1 { r += 1 } else { r += 5 }
+  comptime if size(T) < align(P) { r += 2 }
+  comptime if T == u8 { r += 10 }
+  r
+}
+main := fn() -> u64 {
+  if sizes(u8, 4) != 13 { return 1 }
+  if sizes(u64, 4) != 5 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_local_names.al" <<'EOF'
+twice := fn(n : u64) -> u64 { n * 2 }
+## A function bound with its type, a local named like a module function, and a block's own `f`.
+typed := fn() -> u64 {
+  op : fn(u64) -> u64 = twice
+  twice := fn(n : u64) -> u64 { n + 1 }
+  op(4) * 10 + twice(4)
+}
+blocks := fn(c : bool) -> u64 {
+  f := fn(n : u64) -> u64 { return n + 1 }
+  mut r := f(1)
+  if c {
+    f := fn(n : u64) -> u64 { return n + 5 }
+    r = r * 10 + f(1)
+  }
+  r * 10 + f(3)
+}
+## A block's own view, and the outer one after it.
+parts := fn(s : Slice(u64), lo : usize) -> u64 {
+  v : Slice(u64) = s[lo..4]
+  w := s[0..lo]
+  mut t : u64 = u64(v.len()) * 10 + u64(w.len())
+  if t != 0 {
+    v : Slice(u64) = s[3..4]
+    t = t * 10 + u64(v.len())
+  }
+  t * 10 + u64(v.len())
+}
+fixed := fn() -> usize {
+  a : [u16; 6] = [1, 2, 3, 4, 5, 6]
+  a.len()
+}
+main := fn() -> u64 {
+  if typed() != 85 { return 1 }
+  if blocks(true) != 264 { return 2 }
+  if blocks(false) != 24 { return 3 }
+  xs : [u64; 4] = [1, 2, 3, 4]
+  if parts(xs[0..4], 1) != 3113 { return 4 }
+  if fixed() != 6 { return 5 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_defer_scopes 42
+  check_ir_took ir_defer_scopes shadow part prop late main
+  run ir_comptime_if_layout 42
+  check_ir_took ir_comptime_if_layout main
+  run ir_local_names 42
+  check_ir_took ir_local_names twice typed blocks parts fixed
+}
+
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -11480,6 +11606,12 @@ emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-valu
 ## WHOLE-STRUCT store through a pointer from an `if` (`deref(p) = if … { Rec(…) } …`): the shared IR stores
 ## the whole value of the branch taken. The legacy emitter would drop words, so it still refuses.
 deref_store_branch_held_test
+## #1992: `defer` at every exit, `comptime if` facts, function values and view locals from the shared IR.
+ir_defer_held_test
+check_ir_took ir_defer_exits note take fall value spin nest main
+check_ir_took ir_comptime_if_facts fact konst loops main
+check_ir_took ir_fn_value narrow pair loops lam main
+check_ir_took ir_view_local_len total main
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64

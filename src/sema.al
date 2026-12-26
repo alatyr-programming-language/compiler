@@ -13581,7 +13581,10 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
       lo : Option(u64) = sema_vty_local_ns(locals, nloc, src, vs, vl)
       match lo {
         Some(dns) => { sema_sty_bind_spell_get(usize(dns)) }
-        None => { sema_spell_global(decls, src, vs, vl) }
+        None => {
+          gsp : ir::TySpell = sema_spell_global(decls, src, vs, vl)
+          if sema_spell_known(gsp) { gsp } else { sema_spell_fn_name(decls, src, vs, vl) }
+        }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -13644,8 +13647,42 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::CompField(cfb, cfi) => { sema_spell_compfield(cfb, cfi, locals, nloc, decls, src, a) }
     ## a value `loop` has the type of the values its `break`s carry (Control Flow §7.2)
     Expr::Loop(lb) => { sema_spell_breaks(lb, 0) }
-    Expr::Num | Expr::BoolLit
-      | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { sema_spell_none() }
+    ## a lambda is a value of the function type its header writes (Functions §1.5)
+    Expr::Lambda(fnpos, lph, rts, rtl, lbh, lval) => {
+      if rtl != 0 and rts > fnpos { sema_spell_at(fnpos, rts + rtl - fnpos) } else { sema_spell_none() }
+    }
+    Expr::FnRef(fnpos, rms, rml) => { sema_spell_lifted(decls, fnpos) }
+    Expr::Num | Expr::BoolLit | Expr::FloatLit => { sema_spell_none() }
+  }
+}
+## The header of the lambda the driver lifted from offset `fnpos`: its nameless declaration, found from the
+## end of the program, where the lift appends them.
+sema_spell_lifted := fn(decls : ptr(rt::Vec), fnpos : usize) -> ir::TySpell {
+  mut i := rt::vec_len(deref(decls))
+  while i > 0 {
+    i = i - 1
+    d := deref(decl_get(decls, i))
+    if d.is_fn and d.name_len == 0 and d.name_start == fnpos {
+      if d.ret_tl == 0 or d.ret_ts <= fnpos { return sema_spell_none() }
+      return sema_spell_at(fnpos, d.ret_ts + d.ret_tl - fnpos)
+    }
+  }
+  sema_spell_none()
+}
+## The function type of the one plain function the name `[s, s+n)` denotes as a value: the header its
+## declaration writes, `fn(…) -> R` right after `:=`. Any other spelling of the declaration answers none.
+sema_spell_fn_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ir::TySpell {
+  di := sema_rec_decl(decls, src, s, n, true)
+  match di {
+    Some(i) => {
+      d := deref(decl_get(decls, usize(i)))
+      if d.is_generic or d.ret_tl == 0 or d.name_len == 0 { return sema_spell_none() }
+      mut p := d.name_start + d.name_len
+      while p < d.ret_ts and (str_at((src + p), 1) == " " or str_at((src + p), 1) == ":" or str_at((src + p), 1) == "=") { p += 1 }
+      if p + 3 > d.ret_ts or str_at((src + p), 3) != "fn(" { return sema_spell_none() }
+      sema_spell_at(p, d.ret_ts + d.ret_tl - p)
+    }
+    None => { sema_spell_none() }
   }
 }
 ## The first known spelling among the values of the `break`s that target the loop `depth` levels out of the

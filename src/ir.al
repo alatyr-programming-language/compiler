@@ -1898,7 +1898,7 @@ pub Construct := enum {
   ## The assignment family: one arm per cause an `x = e` / `x := e` / `mut x : T` statement is refused for
   ## (`ir::build`'s `ib_bs_assign` and the declaration and store builders it hands to), as for calls.
   ## `SAssign` stays the label of an assignment refused for a cause with no arm of its own.
-  SAssignTakenNarrow, SAssignArrInf, SAssignRefParam, SAssignRefAlias, SAssignView, SAssignStr, SAssignArrParam,
+  SAssignTakenNarrow, SAssignArrInf, SAssignRefParam, SAssignRefAlias, SAssignView, SAssignStr, SAssignArrParam, SAssignFnValue,
   SAssignGlobal, SAssignUnbound, SAssignArrLit, SAssignAggNamed, SAssignAggInfer, SAssignAggBound,
   SAssignAgArr, SAssignUninit, SAssignViewElem, SAssignFloat, SAssignNoKernel, SAssignInitCall,
   SAssignInitName, SAssignInitPlace, SAssignInitLit, SAssignInitTry, SAssignInitBranch,
@@ -2017,6 +2017,7 @@ pub construct_name := fn(c : Construct) -> str {
     SAssignView => { "assign: re-pointing a view local" }
     SAssignStr => { "assign: re-pointing a str local" }
     SAssignArrParam => { "assign: whole value into an array parameter" }
+    SAssignFnValue => { "declaration or assign: a function value whose binding may change or whose address is taken" }
     SAssignGlobal => { "assign: module binding with no one-word scalar cell the builder stores" }
     SAssignUnbound => { "assign: name bound to nothing the builder tracks" }
     SAssignArrLit => { "declaration: array literal whose element type the builder does not lay out" }
@@ -3229,7 +3230,15 @@ pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usi
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), di))
   d : Decl = deref(dp)
-  if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
+  if d.name_len == 0 { return SelIn.SiLegacy }
+  select_input_any(p, decls, src, di, a)
+}
+## `select_input` for a target that also defines a lifted lambda, which has no name (`name_len == 0`).
+pub select_input_any := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena) -> SelIn {
+  ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
+  dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), di))
+  d : Decl = deref(dp)
+  if not d.is_fn { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
   if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
   mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
