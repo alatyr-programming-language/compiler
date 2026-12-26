@@ -43,7 +43,7 @@ chk_b := fn(v : u64, w : u64, z0 : u64, o0 : u64, z1 : u64, o1 : u64) -> u64 {
 
 elem_write := fn() -> u64 {
   mut xs := [Boxed(p = Pay.A(1), n = 1), Boxed(p = Pay.A(2), n = 2)]
-  i := 0
+  i : usize = 0
   xs[i] = Boxed(p = mkb(), n = 9)
   b := xs[0]
   t := xs[1]

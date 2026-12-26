@@ -5,8 +5,8 @@ Leaf := struct { x : u64, y : u64 }
 Cell := struct { pad : u64, inner : Leaf, z : u64 }
 
 compare_params := fn(xs : [Cell; 3], ys : [Cell; 3]) -> u64 {
-  mut i := 0
-  mut j := 1
+  mut i : usize = 0
+  mut j : usize = 1
   mut acc : u64 = 0
   if xs[i] != ys[j] { acc = acc + 1 }
   if xs[2] == ys[2] { acc = acc + 2 }
@@ -27,8 +27,8 @@ main := fn() -> u64 {
     Cell(pad = 1, inner = Leaf(x = 10, y = 21), z = 3),
     Cell(pad = 1, inner = Leaf(x = 10, y = 20), z = 3)
   ]
-  mut i := 0
-  mut j := 1
+  mut i : usize = 0
+  mut j : usize = 1
   mut acc : u64 = 0
   if a[i] != a[j] { acc = acc + 1 }
   if a[0] == a[2] { acc = acc + 2 }

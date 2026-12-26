@@ -3,8 +3,8 @@
 ## the roots differ, so the lower must compare every element word through the ABI pointer.
 P := struct { x : u64, y : u64, z : u64 }
 cmp := fn(ps : [P; 3], qs : [P; 3]) -> u64 {
-  mut i := 0
-  mut j := 1
+  mut i : usize = 0
+  mut j : usize = 1
   if ps[i] == qs[j] { return 1 }
   if ps[2] != qs[2] { return 2 }
   return 42

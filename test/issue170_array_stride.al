@@ -28,7 +28,7 @@ main := fn() -> u64 {
   if u64(arr[0].b) != 11 { return 7 }
   if u64(arr[1].a) != 20 { return 8 }
   if u64(arr[1].b) != 21 { return 9 }
-  mut i := 2
+  mut i : usize = 2
   if u64(arr[i].a) != 30 { return 10 }
   if u64(arr[i].b) != 31 { return 11 }
 

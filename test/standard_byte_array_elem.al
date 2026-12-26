@@ -74,7 +74,7 @@ main := fn() -> u64 {
   if u64(xs[0].inner.b) != 22 { return 27 }
 
   ## a runtime (non-constant) index must resolve the same place
-  mut i := 0
+  mut i : usize = 0
   mut acc : u64 = 0
   while i < 3 {
     acc = acc + u64(xs[i].inner.a)

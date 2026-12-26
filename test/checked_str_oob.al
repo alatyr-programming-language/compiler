@@ -4,7 +4,7 @@
 ## (the guard is in the x86_64 lower), registered `run_x86`. Exit 132 (128 + SIGILL 4).
 main := fn() -> u64 {
   s := "abc"
-  i := 10
+  i : usize = 10
   return u64(s[i])
 }
 ## expect(x86_64): trap

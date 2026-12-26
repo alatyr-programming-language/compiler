@@ -10,7 +10,7 @@
 Q := struct { a : u64, b : u64, c : u64, d : u64 }
 main := fn() -> u64 {
   mut xs : [Q; 3] = [Q(a = 1, b = 2, c = 3, d = 4), Q(a = 5, b = 6, c = 7, d = 8), Q(a = 9, b = 10, c = 11, d = 12)]
-  mut i := 0
+  mut i : usize = 0
   while i < 3 {
     xs[i].c = xs[i].a + xs[i].d
     i = i + 1

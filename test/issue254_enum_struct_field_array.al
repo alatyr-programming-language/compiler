@@ -70,7 +70,7 @@ read_tags := fn(s : Holder) -> u64 {
 call_items := fn(s : Holder) -> u64 {
   mut total : u64 = 0
   total = total + take(s.items[0])
-  mut i := 1
+  mut i : usize = 1
   total = total + take(s.items[i])
   total = total + take(s.items[2])
   total = total + take_with_prefix(10, s.items[i])
@@ -79,7 +79,7 @@ call_items := fn(s : Holder) -> u64 {
 
 field_args := fn(s : Holder) -> u64 {
   mut total : u64 = 0
-  mut i := 1
+  mut i : usize = 1
   total = total + take_p(s.words[i])
   total = total + take_q(s.singles[0])
   total = total + take_with_prefix(20, s.items[i])
@@ -108,7 +108,7 @@ global_match := fn() -> u64 {
 
 global_args := fn() -> u64 {
   mut total : u64 = 0
-  mut i := 1
+  mut i : usize = 1
   total = total + take(global_holder.items[0])
   total = total + take(global_holder.items[i])
   total = total + take_p(global_holder.words[i])

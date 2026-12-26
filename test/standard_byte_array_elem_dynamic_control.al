@@ -7,7 +7,7 @@ main := fn() -> u64 {
   ws[1] = Word(x = 24, y = 26)
   ws[2] = Word(x = 28, y = 30)
   ws[3] = Word(x = 32, y = 34)
-  mut i := 1
+  mut i : usize = 1
   ws[i] = Word(x = 30, y = 33)
   if ws[0].y != 22 { return 1 }
   if ws[i].x != 30 { return 2 }

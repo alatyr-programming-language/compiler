@@ -4,7 +4,7 @@
 Rec := struct { a : i64, b : i64 }
 main := fn() -> u64 {
   mut arr : [Rec; 4] = [Rec(a = 10, b = 0), Rec(a = 5, b = 0), Rec(a = 0, b = 0), Rec(a = 0, b = 0)]
-  mut i := 1
+  mut i : usize = 1
   arr[i].b = 27
   u64(arr[1].a + arr[1].b + arr[0].a)   ## 5 + 27 + 10 = 42 (arr[0] untouched)
 }

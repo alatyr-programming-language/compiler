@@ -16,7 +16,7 @@
 main := fn() -> u64 {
   s := "AbCdEf"
   if u64(unchecked bytes(s)[1]) != 98 { return 111 }
-  i := 9
+  i : usize = 9
   past := u64(unchecked bytes(s)[i])
   if past > 255 { return 112 }
   return 42

@@ -11,7 +11,7 @@
 Rec := struct { a : u64, b : u64, c : u64 }
 main := fn() -> u64 {
   mut arr : [Rec; 4] = [Rec(a = 1, b = 2, c = 3), Rec(a = 4, b = 5, c = 6), Rec(a = 7, b = 8, c = 9), Rec(a = 10, b = 11, c = 12)]
-  mut i := 2
+  mut i : usize = 2
   mut r : u64 = 0
   r = r + arr[i].c                        ## 9   word-2 field of element 2, runtime index
   e := arr[1]                             ## whole-element COPY of (4, 5, 6)
