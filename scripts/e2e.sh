@@ -5427,7 +5427,7 @@ param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("
 conv_char_alias|matched no renderer|Ch := base::char::char\nC := brand(Ch)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
 param_char_alias|matched no renderer|char := base::char::char\nC := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C('x'))\n  42\n}\n
 param_bool_alias|matched no renderer|bool := base::bool::bool\nC := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
-clash|stored differently|main := fn() -> u64 {\n  h : f64 = 1.5\n  if h < 1.0 { return 1 }\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
+clash|stored differently|note := fn() { }\nmain := fn() -> u64 {\n  defer note()\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
 EOF
 }
 

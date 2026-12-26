@@ -216,10 +216,10 @@ main := fn() -> u64 {
 AL
   cat > "$W/st_member.al" <<'AL'
 P := struct { a : u64, b : i64 }
+note := fn() { }
 lessf := fn(T : type, x : T, y : T) -> u64 {
   mut n : u64 = 0
-  z : f64 = 1.0
-  if z != 1.0 { return 7 }
+  defer note()
   comptime for f in typeinfo(T).fields {
     if x.(f) < y.(f) { n = n + 1 }
   }
