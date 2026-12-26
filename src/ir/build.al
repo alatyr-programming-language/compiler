@@ -8105,7 +8105,7 @@ ib_bs_view_word_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut
       wide = false
       if wen != 0 {
         elo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
-        match elo { Some(el) => { ib_cross_view(bp, el); wide = ib_view_wide(el) }; None => {} }
+        match elo { Some(el) => { ib_cross_view(bp, el); wide = ib_view_agreed(el) }; None => {} }
       }
     }
     BdStr(sf) => { fr = sf }
@@ -10490,8 +10490,9 @@ ib_bx_view_index := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   Option(VRegId).Some(lv)
 }
 
-## Does every emitter step a run of `el` alike: a `str`'s bytes, or elements of whole words?
-ib_view_wide := fn(el : IbVEl) -> bool { el.utf8 or el.stride >= 8 }
+## Does every emitter step a run of `el` alike: bytes (`str`, `u8`, `i8`), or elements of whole words? Not `bool`,
+## `u16` and `u32` (`ib_view_fty`).
+ib_view_agreed := fn(el : IbVEl) -> bool { el.utf8 or el.stride >= 8 or kty_eq(el.ty, Kty.KI8) }
 ## `s.len`, `s.ptr` of a view local: a `load` of that word, at sema's type of the read.
 ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), vw : IbView, fs : usize, fl : usize) -> Option(VRegId) {
   src := ib_b_src(bp)
@@ -10504,9 +10505,9 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
     return Option(VRegId).Some(ib_ext_to(bp, a, lv, k))
   }
   ## `.ptr` is the pair's pointer word whatever the element is. Only the element's STRIDE can differ
-  ## between the emitters (#1734), and only for one narrower than a word (`ib_view_wide`), whose `.ptr`
-  ## stays refused: code reached by that pointer may step the run by the other stride.
-  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_view_wide(ib_view_el(vw)) {
+  ## between the emitters (#1734); the `.ptr` of a run they step differently (`ib_view_agreed`) stays refused:
+  ## code reached by that pointer may step it by the other stride.
+  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_view_agreed(ib_view_el(vw)) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
     ib_cross_view(bp, ib_view_el(vw))
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
@@ -11607,8 +11608,8 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             None => {}
           }
         }
-        ## A slice local is the same pair, so its address is a `ptr(Slice(T))`; not one of narrow elements,
-        ## whose run the reader behind the pointer may step by the other stride (`ib_view_wide`). The twins
+        ## A slice local is the same pair, so its address is a `ptr(Slice(T))`; not one whose
+        ## run the reader behind the pointer may step by another stride (`ib_view_agreed`). The twins
         ## decline the function as for a `str`, but for a view of structs, enums or views, which their legacy
         ## emitters take as the library's struct.
         BdView(wf, wes, wen) => {
@@ -11616,7 +11617,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             weo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
             match weo {
               Some(we) => {
-                if ib_view_wide(we) {
+                if ib_view_agreed(we) {
                   ib_cross_view(bp, we)
                   if not ib_vel_agg(we) and we.di == 0 { fn_set_deref_whole(ib_b_f(bp)) }
                   return ib_addr_frame(bp, a, e, wf)
@@ -15222,7 +15223,7 @@ ib_view_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, el : Ib
     if ib_vel_agg(el) or (ib_vel_pair(el) and el.di != 0) { return ib_agg_param(bp, a, pm) }
     return Option(Construct).Some(Construct.CSigParamMode)
   }
-  if ib_is_taken(bp, pm.ns, pm.nl) and (el.utf8 or not ib_view_wide(el)) { return Option(Construct).Some(Construct.CSigParamTaken) }
+  if ib_is_taken(bp, pm.ns, pm.nl) and (el.utf8 or not ib_view_agreed(el)) { return Option(Construct).Some(Construct.CSigParamTaken) }
   vp := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
   vfr := ib_new_obj(bp, a, ib_view_st())
   ovp := o_vreg(vp)
