@@ -827,6 +827,13 @@ pub spelling_file_at := fn(src : ptr(u8), s : usize) -> Option(u64) {
   }
   none
 }
+## How many files the table published for buffer `src` holds: 0 for another buffer or no table.
+pub spelling_file_count := fn(src : ptr(u8)) -> usize {
+  srco : Option(ptr(u8)) = TSM_SRC
+  match srco { Some(ps) => { if ps != src { return 0 } }; None => { return 0 } }
+  soo : Option(ptr(rt::Vec)) = TSM_SO
+  match soo { Some(so) => { rt::vec_len(deref(so)) }; None => { 0 } }
+}
 ## The module identity span of published file `k`, an index `spelling_file_at` answered (the table
 ## publishes the module and the file columns together, `set_spelling_modules`).
 pub spelling_module_of := fn(k : u64) -> ModSpan {
@@ -844,8 +851,17 @@ pub spelling_module_of := fn(k : u64) -> ModSpan {
   }
   r
 }
+## The offset just past published file `k`.
+pub spelling_file_end := fn(k : u64) -> usize {
+  slo : Option(ptr(rt::Vec)) = TSM_SL
+  match slo {
+    Some(sl) => { return spelling_file_start(k) + rt::vec_get(deref(sl), usize(k)) }
+    None => { panic("lower_layout: spelling_file_end — a file index with no published module table") }
+  }
+  0
+}
 ## The offset published file `k` starts at.
-spelling_file_start := fn(k : u64) -> usize {
+pub spelling_file_start := fn(k : u64) -> usize {
   soo : Option(ptr(rt::Vec)) = TSM_SO
   match soo {
     Some(so) => { return rt::vec_get(deref(so), usize(k)) }
