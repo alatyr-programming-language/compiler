@@ -4978,8 +4978,9 @@ EOF
 ## the word as a number. The three conversions are controls (refused on the parent too); the parameter did not
 ## link there, and the local printed the number. The two `_lib` programs use `base::char`, whose module declares
 ## `char` as a brand over its code: the peel must stop at `char` there too. The three
-## `_alias` programs reach the library's declaration through an alias. `clash` is a name bound to a `str` and then to a number: one
-## slot holds one of them, so the hole is refused too.
+## `_alias` programs reach the library's declaration through an alias. `clash` is a name bound to a `str` and then to a number in
+## a function the legacy emitter keeps for its float local: one slot of its frame holds one of them, so the hole is
+## refused. The program is valid and the shared IR builds it: row `rebind` of `print_template_ir_held_test`.
 issue2418_print_refused_holes_test() {
   local d="$T/issue2418_print_refused_holes_test" k body want
   rm -rf "$d"
@@ -5000,7 +5001,7 @@ param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("
 conv_char_alias|matched no renderer|Ch := base::char::char\nC := brand(Ch)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
 param_char_alias|matched no renderer|char := base::char::char\nC := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C('x'))\n  42\n}\n
 param_bool_alias|matched no renderer|bool := base::bool::bool\nC := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
-clash|stored differently|main := fn() -> u64 {\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
+clash|stored differently|main := fn() -> u64 {\n  h : f64 = 1.5\n  if h < 1.0 { return 1 }\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
 EOF
 }
 
@@ -10041,6 +10042,170 @@ main := fn() -> u64 {
 EOF
   local E2E_TEST="$d"
   run_x86 wide_enum_parameter_match 42
+}
+## A `char` literal below the top of a hole's expression: its value is held as an integer, so the hole is refused
+## and never prints the number (Stdlib appendix §2.7 due: the character). The same form over integers prints.
+_print_char_hole_row() { # dir, name, module line, statements, hole; `A` and `B` are the two literals
+  local d="$1" n="$2" v got want
+  for v in char int; do
+    { printf '%s\n' "$3"; printf 'main := fn() -> u64 {\n  b : bool = true\n  k : u64 = 3\n  %s\n  print("{}\\n", %s)\n  42\n}\n' "$4" "$5"; } > "$d/t"
+    if [ "$v" = char ]; then sed "s/@A/'a'/g; s/@B/'b'/g" "$d/t" > "$d/${n}_$v.al"; else sed 's/@A/5/g; s/@B/6/g' "$d/t" > "$d/${n}_$v.al"; fi
+  done
+  if "$CC" -o "$d/$n.out" "$d/${n}_char.al" >"$d/$n.err" 2>&1; then echo "FAIL print_char_hole $n: a char literal was not refused"; fail=1; return; fi
+  grep -q 'template `print` hole whose argument type' "$d/$n.err" || { echo "FAIL print_char_hole $n: refused for another reason"; fail=1; return; }
+  "$CC" -o "$d/$n.out" "$d/${n}_int.al" >/dev/null 2>&1 || { echo "FAIL print_char_hole $n: the integer form does not build"; fail=1; return; }
+  _e2e_exec_capture "$d/$n.got" "$d/$n.out"; got=$?
+  if _e2e_runtime_failure "print_char_hole $n" "$got"; then return; fi
+  if [ "$got" != 42 ] || [ "$(cat "$d/$n.got")" != 5 ]; then echo "FAIL print_char_hole $n: the integer form"; fail=1; return; fi
+  echo "ok   print_char_hole $n: refused"
+}
+print_char_hole_held_test() {
+  local d="$T/print_char_hole_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL print_char_hole_held_test: scratch"; fail=1; return; }
+  _print_char_hole_row "$d" value_if '' '' 'if b { @A } else { @B }'
+  _print_char_hole_row "$d" value_match '' '' 'match k { 3 => @A; _ => @B }'
+  _print_char_hole_row "$d" constant 'C := @A' '' 'C'
+  _print_char_hole_row "$d" element '' 'xs := [@A, @B]' 'xs[0]'
+  _print_char_hole_row "$d" component '' 't := (@A, @B)' 't.0'
+  _print_char_hole_row "$d" unchecked '' '' 'unchecked @A'
+  _print_char_hole_row "$d" value_loop '' '' 'loop { break @A }'
+  _print_char_hole_row "$d" block '' '' '{ z := 1; @A }'
+  _print_char_hole_row "$d" pointee '' 'd := @A; p := ptr(d)' 'deref(p)'
+}
+## Functions §7.1: `print("…{}…", args…)` is built by the shared IR, one library call per literal run and per
+## hole. Each program prints the bytes written here and answers 42; `main` with a float local stays on the
+## legacy emitter and has to print the same, except after an escape, where the legacy expansion loses the hole.
+_print_template_row() { # dir, name, functions the IR selects, output as printf spells it, compare legacy (1)
+  local d="$1" n="$2" v fnn got
+  printf "$4" > "$d/$n.want"
+  sed 's/^main := fn() -> u64 {$/&\n  zz : f64 = 1.0\n  if zz != 1.0 { return 9 }/' "$d/$n.al" > "$d/${n}_legacy.al"
+  for v in "$n" "${n}_legacy"; do
+    if [ "$v" != "$n" ] && [ "$5" != 1 ]; then continue; fi
+    "$CC" -o "$d/$v.out" "$d/$v.al" >/dev/null 2>&1 || { echo "FAIL print_template $v: compile/link"; fail=1; return; }
+    _e2e_exec_capture "$d/$v.got" "$d/$v.out"; got=$?
+    if _e2e_runtime_failure "print_template $v" "$got"; then return; fi
+    if [ "$got" != 42 ]; then echo "FAIL print_template $v: got $got want 42"; fail=1; return; fi
+    cmp -s "$d/$n.want" "$d/$v.got" || { echo "FAIL print_template $v: stdout"; fail=1; return; }
+  done
+  "$CC" x86-ir "$d/$n.al" 96> "$d/$n.rows" >/dev/null 2>&1
+  for fnn in $3; do
+    if ! grep '^#x86fn ir plain ' "$d/$n.rows" | grep -qF " $n::$fnn"; then
+      echo "FAIL print_template $n: $fnn was not selected from the IR"; fail=1; return
+    fi
+  done
+  echo "ok   print_template $n: 42"
+}
+print_template_ir_held_test() {
+  local d="$T/print_template_ir_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL print_template_ir_held_test: scratch"; fail=1; return; }
+  cat > "$d/effects.al" <<'EOF'
+step := fn(in out n : u64) -> u64 {
+  print("<{}>", n)
+  n = n + 1
+  n
+}
+main := fn() -> u64 {
+  mut n : u64 = 4
+  print("a {} b {} c {}\n", step(n), step(n), n)
+  if n == 6 { 42 } else { 1 }
+}
+## expect: run 42
+EOF
+  cat > "$d/braces.al" <<'EOF'
+main := fn() -> u64 {
+  x : u64 = 7
+  print("{{{}}} {{}} }}{{ {}{}\n", x, x + 1, "s")
+  print("no holes\n")
+  print("{{\n")
+  print("")
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/kinds.al" <<'EOF'
+P := struct { x : u64, y : i32 }
+Br := brand(u64)
+f := fn(n : u32) -> i16 { i16(n) }
+ids := fn(s : str) -> str { s }
+main := fn() -> u64 {
+  v : u8 = 200
+  k := 12
+  s : str = "str"
+  xs : [u32; 3] = [7, 8, 9]
+  p := P(x = 3, y = -4)
+  b : Br = Br(5)
+  n : i32 = -7
+  u : u64 = 18446744073709551615
+  c : char = 'z'
+  print("{} {} {} {} {} {}\n", v, k, s, xs[1], p.x, p.y)
+  print("{} {} {} {} {} {}\n", f(6), b, ids("q"), "lit", 5, -4)
+  print("{} {} {} {} {} {}\n", v + 1, k + 1, n, n * 2, u, c)
+  print("{}\n", u64(v))
+  for i in 0..3 { print("{},", i) }
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/tail.al" <<'EOF'
+hi := fn(n : u64) { print("hi {}\n", n) }
+show := fn(T : type, v : T) { print("[{}]\n", v) }
+main := fn() -> u64 {
+  hi(3)
+  show(u64, 9)
+  show(i32, -2)
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/own.al" <<'EOF'
+print := fn(s : str, n : u64) -> u64 { std::io::print(s); n + 1 }
+main := fn() -> u64 {
+  r := print("own {}\n", 41)
+  print("{{}}\n", 1)
+  r
+}
+## expect: run 42
+EOF
+  cat > "$d/local.al" <<'EOF'
+say := fn(s : str, n : u64) -> u64 { std::io::print(s); n + 2 }
+main := fn() -> u64 {
+  print := say
+  r := print("local {}\n", 40)
+  r
+}
+## expect: run 42
+EOF
+  cat > "$d/esc.al" <<'EOF'
+main := fn() -> u64 {
+  x : u64 = 7
+  print("a\tb{}\n", x)
+  print("\"{}\" \\{}\n", x, "s\n")
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/rebind.al" <<'EOF'
+main := fn() -> u64 {
+  if true {
+    a := "x"
+    print("{}", a)
+  }
+  a := u8(3)
+  print("{}", a)
+  42
+}
+## expect: run 42
+EOF
+  _print_template_row "$d" effects 'step main' 'a <4>5 b <5>6 c 6\n' 1
+  _print_template_row "$d" braces 'main' '{7} {} }{ 8s\nno holes\n{\n' 1
+  _print_template_row "$d" kinds 'main' '200 12 str 8 3 -4\n6 5 q lit 5 -4\n201 13 -7 -14 18446744073709551615 z\n200\n0,1,2,' 1
+  _print_template_row "$d" tail 'hi main show[u64] show[i32]' 'hi 3\n[9]\n[-2]\n' 1
+  _print_template_row "$d" own 'print main' 'own {}\n{{}}\n' 1
+  _print_template_row "$d" local '' 'local {}\n' 1
+  _print_template_row "$d" rebind 'main' 'x3' 0
+  _print_template_row "$d" esc 'main' 'a\tb7\n"7" \\s\n\n' 0
 }
 byte_array_address_held_test() {
   local d="$T/byte_array_address_held_test"
@@ -16434,6 +16599,9 @@ byte_array_address_held_test
 omitted_targ_call_receiver_refused_held_test
 omitted_targ_call_receiver_held_test
 wide_enum_parameter_match_held_test
+## #2502: `print` with a `{}` template.
+print_template_ir_held_test
+print_char_hole_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
