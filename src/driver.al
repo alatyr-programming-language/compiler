@@ -7891,6 +7891,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## a package root (`test/package/root_single/package.al`, SIGSEGV in `sema_module_in_package`). The
   ## twins' front half does not model a package yet (slice 0b's package roots), so this run sees none.
   pkr := sema::set_package_modules(0, 0)
+  ir::sty_forget()   ## the records of the check's own parse
   ir::sty_enable()
   ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): this path keeps the twins' PRIVATE instance lists
   ## until slice 6 and does not run mono's collection, so it CLEARS sema's set. Clearing is not
