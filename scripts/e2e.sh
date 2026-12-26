@@ -8956,8 +8956,73 @@ call := fn(b : u8) -> u64 {
 }
 main := fn() -> u64 { call(20) }
 AL
+  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its atomic operation, and
+  ## must still pass one, or the callee writes through its first argument.
+  cat > "$d/ir_run_discard.al" <<'AL'
+E9 := enum { X(u64, u64, u64, u64, u64, u64, u64, u64, u64), Y }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+arr := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { CNT = CNT + k; r : [u64; 9] = [k, 7, 7, 7, 7, 7, 7, 7, 7]; r }
+fwd := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { arr(p, k) }
+six := fn(p : ptr(mut u64), k : u64, c : u64, d : u64, e : u64, f : u64) -> [u64; 20] {
+  CNT = CNT + k + c + d + e + f
+  r : [u64; 20] = [k, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+  r
+}
+tup := fn(p : ptr(mut u64), k : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { CNT = CNT + k; (k, 7, 7, 7, 7, 7, 7, 7, 7) }
+enm := fn(p : ptr(mut u64), k : u64) -> E9 { CNT = CNT + k; E9.X(k, 7, 7, 7, 7, 7, 7, 7, 7) }
+tail := fn(p : ptr(mut u64)) { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); arr(p, 1) }
+leg := fn(p : ptr(mut u64)) {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(ptr(mut u64), u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) = tup
+  arr(p, 1)
+  fwd(p, 1)
+  for i in 0 .. 3 { six(p, 1, 1, 1, 1, 1) }
+  if CNT > 0 { tup(p, 1) }
+  enm(p, 1)
+  g(p, 1)
+  tail(p)
+}
+main := fn() -> u64 {
+  mut a : [u64; 24] = [5; 24]
+  leg(ptr(mut a[0]))
+  for i in 0 .. 24 { if a[i] != 5 { return a[i] } }
+  if CNT != 21 { return CNT }
+  42
+}
+AL
+  ## An array of one scalar comes back in `%rax` whole, and so does the array of a discarded generic call.
+  cat > "$d/ir_array_result_one_word.al" <<'AL'
+mut HELD : u64 = 0
+mk := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; r }
+mkb := fn(b : u8) -> [u8; 1] { [b] }
+neg := fn(b : i32) -> [i32; 1] { r : [i32; 1] = [0 - b]; r }
+Ops := struct { f : fn(u64) -> [u64; 1], n : u64 }
+gid := fn(T : type, x : T) -> T { x }
+strs := fn(T : type, b : T) -> [str; 3] { r : [str; 3] = ["a", "b", "c"]; r }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; 1] = mk
+  v : [u64; 1] = g(20)
+  w : [u64; 1] = g(9)
+  n : fn(i32) -> [i32; 1] = neg
+  m : [i32; 1] = n(3)
+  o := Ops(f = mk, n = 6)
+  b : [u8; 1] = [7]
+  c : [u8; 1] = gid([u8; 1], b)
+  h : fn(u8) -> [u8; 1] = mkb
+  d : [u8; 1] = h(3)
+  strs(u64, 1)
+  if m[0] != 0 - 3 { return 1 }
+  v[0] + w[0] + o.n + u64(c[0])
+}
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
+  run_x86 ir_run_discard 42
+  check_ir_took ir_run_discard arr fwd six tup enm
+  check_ir_left ir_run_discard leg tail
+  run_x86 ir_array_result_one_word 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
   check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
@@ -9056,8 +9121,53 @@ main := fn() -> u64 {
   return 42
 }
 AL
+  ## An `in out` view read whole beside a store to one of its words: the caller's place takes the store (Functions §2.1).
+  cat > "$d/ir_view_ref_whole.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+R := struct { v : Slice(P), k : u64 }
+hd := fn(s : Slice(P)) -> u64 { w := deref(s.ptr); w.a }
+size := fn(s : Slice(P)) -> u64 { u64(s.len) }
+size_e := fn(s : Slice(E)) -> u64 { u64(s.len) }
+cnt := fn(T : type, s : Slice(T)) -> u64 { u64(s.len) }
+nxt := fn(in out q : Slice(P)) -> u64 { r := hd(q); q.ptr = unchecked (q.ptr + 16); q.len = q.len - 1; r }
+one := fn(in out q : Slice(P)) -> u64 { q.len = 1; size(q) }
+one_e := fn(in out q : Slice(E)) -> u64 { q.len = 1; size_e(q) }
+gen := fn(in out q : Slice(P)) -> u64 { q.len = 1; cnt(P, q) }
+held := fn(in out q : Slice(P)) -> u64 { q.len = 1; r := R(v = q, k = 1); u64(r.v.len) }
+part := fn(in out q : Slice(P)) -> u64 { t := q[1..3]; q.len = 1; t[0].a * 10 + size(q) }
+each := fn(in out q : Slice(P)) -> u64 { mut n : u64 = 0; for x in q { n = n + x.a }; q.len = 1; n }
+back := fn(in out q : Slice(P)) -> Slice(P) { q.len = 1; q }
+ptrd := fn(in out q : Slice(P)) -> u64 { p := ptr(mut q); deref(p).len = 1; size(q) }
+main := fn() -> u64 {
+  mut a : [P; 3] = [P(a = 1, b = 2), P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut e : [E; 2] = [E.A(1), E.B(2)]
+  mut z : Slice(P) = a[0..3]
+  if nxt(z) * 100 + nxt(z) * 10 + nxt(z) != 135 or z.len != 0 { return 1 }
+  z = a[0..3]
+  if one(z) != 1 or z.len != 1 { return 2 }
+  mut y : Slice(E) = e[0..2]
+  if one_e(y) != 1 or y.len != 1 { return 3 }
+  z = a[0..3]
+  if gen(z) != 1 or z.len != 1 { return 4 }
+  z = a[0..3]
+  if held(z) != 1 or z.len != 1 { return 5 }
+  z = a[0..3]
+  if part(z) != 31 or z.len != 1 { return 6 }
+  z = a[0..3]
+  if each(z) != 9 or z.len != 1 { return 7 }
+  z = a[0..3]
+  w := back(z)
+  if w.len != 1 or z.len != 1 { return 8 }
+  z = a[0..3]
+  if ptrd(z) != 1 or z.len != 1 { return 9 }
+  42
+}
+AL
   local E2E_TEST="$d"
   run_x86 ir_view_words 42
+  run_x86 ir_view_ref_whole 42
+  check_ir_took ir_view_ref_whole nxt one one_e gen held part each back ptrd
   check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
   run_x86 ir_view_words_place 42
   check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide
@@ -10069,6 +10179,57 @@ ir_inline_instance_no_call_held_test() {
   if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
     echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
   fi
+}
+## #2551 — `for x in <value>` holds no upper bound (Control Flow §6). The scans of a function's statements for a
+## leaked handle (`leak`), for a use after its discharge (`after`), for a `?` in a `defer` (`deferred`) and for an
+## `unchecked` under a limit (`limited`) read the absent bound, and the compiler died. `deferred` and `main` are
+## legacy on x86_64, so the program is no corpus fixture.
+for_value_scans_held_test() {
+  local d="$T/for_value_scans_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL for_value_scans_held_test: scratch"; fail=1; return; }
+  cat > "$d/for_value_scans.al" <<'EOF'
+Owned := @owning struct { v : u64 }
+mk := fn() -> Owned { Owned(v = 5) }
+leak := fn(a : Slice(u64)) -> u64 {
+  h := mk()
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  forget(h)
+  t
+}
+after := fn(a : Slice(u64)) -> u64 {
+  h := mk()
+  forget(h)
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  t
+}
+deferred := fn(a : Slice(u64), p : ptr(mut u64)) {
+  defer { for x in a { deref(p) = deref(p) * 10 + x } }
+  deref(p) = 3
+}
+@limits(no_unchecked)
+limited := fn(a : Slice(u64)) -> u64 {
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [1, 2]
+  if leak(a[0..2]) != 12 { return 1 }
+  if after(a[0..2]) != 12 { return 2 }
+  mut d : u64 = 0
+  deferred(a[0..2], ptr(mut d))
+  if d != 312 { return 3 }
+  if limited(a[0..2]) != 12 { return 4 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run for_value_scans 42
+  check_ir_took for_value_scans leak after limited
 }
 ## #2516 — `hash(a)`, `eq(a, b)` and `lt(a, b)` with the type argument left out (Functions §2.4, Stdlib appendix
 ## §2.6): the shared IR builds the caller and the `HashMap` instances that make these calls. `user_overload` and
@@ -16612,6 +16773,8 @@ check_accept accept_owning_discharged
 ## §10 — leak-detection in a CONTROL-FLOW fn: an @owning handle used nowhere on any path is a leak.
 check_reject reject_leak_owning_cf
 check_accept accept_owning_discharged_cf
+## #2551 — the scans of a function's statements meet `for x in <value>`, which has no upper bound.
+check_reject reject_leak_owning_for_value
 ## Control Flow §9.3 / Memory §5.8 — a `defer`ed close discharges an @owning handle's linear obligation → accepted.
 check_accept accept_defer_discharges_owning
 ## Memory §5 — dangling pointer: returning ptr(local/param) escapes a dead stack slot (reject); ptr(global) is fine.
@@ -18082,6 +18245,7 @@ comptime_for_nested_bound_held_test
 run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
 ir_call_namesake_arity_derived_held_test
+for_value_scans_held_test
 lib_overload_omitted_held_test
 ptr_type_argument_held_test
 inst_fn_param_test
