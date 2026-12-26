@@ -1,9 +1,7 @@
-## build_reject — Stdlib §2.6: a bare comparison over a WHOLE multi-word AGGREGATE ARRAY ELEMENT
-## of a BY-REFERENCE ARRAY PARAM (`ps[0] == ps[1]` over `[P; 2]`) remains loud for unsupported
-## element representations. The safe slice covers only plain structs whose fields are native scalar
-## words; a string field must not be reduced to a raw word compare.
-##
-## Globals, enum/tuple elements, and unsupported aggregate roots keep the same fail-loud discipline.
+## Stdlib appendix §2.6: `==` of two whole elements of a fixed-array parameter (`ps[0] == ps[1]` over `[P; 2]`)
+## whose struct holds a `str`. The strings compare by content, so `"a"` and `"b"` differ. The legacy x86_64 emitter
+## refuses it; the shared IR compares the elements field by field (#1992). aarch64, riscv64 and wasm still trap.
+## expect(x86_64): run 42
 P := struct { x : u64, s : str }
 cmp := fn(ps : [P; 2]) -> u64 {
   if ps[0] == ps[1] { return 1 }
