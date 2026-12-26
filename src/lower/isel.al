@@ -1178,7 +1178,9 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       }
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.
-      ## An instance's signature holds no view (the builder takes scalars and pointers only).
+      ## An instance has its own table (`SX_NVI`, #2537).
+      mut nvi := false
+      if inst { match sx_nvi_of(x.src, cd, t) { SnNone => {}; SnCopy => { nvi = true }; SnHeld => { return false } } }
       if inst and ir::f32cell::inst_f32_cell(x.decls, x.src, cd, t) { return false }
       nvw := not inst and sx_own_copy(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
@@ -1202,7 +1204,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       }
       if srt { if not sx_sret_res(sb, x, ip, cd, a) { return false } }
       sx_put(sb, "  call ")
-      if inst { emit_generic_label(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) }
+      if inst { emit_generic_label(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3); if nvi { sx_put(sb, ".irv") } }
       else if nvw { sx_nv_label(sb, x.src, cd) } else { emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len) }
       sx_put(sb, "\n")
       ## #2125 slice 2: the caller takes back the words it pushed (SysV); `addq` leaves the result
@@ -1396,8 +1398,9 @@ sx_c_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci : 
 ## function. `SlNarrow`: the IR-built copy of a function whose signature holds a narrow-element view,
 ## under `sx_nv_label` (no export alias: a foreign caller reaches the legacy one). `SlInst`: the generic
 ## instance at the written type arguments passed beside it (`ir::IrTArgs`), under `emit_generic_label`
-## (#1994).
-SxLbl := enum { SlPlain, SlNarrow, SlInst }
+## (#1994). `SlInstNarrow`: the IR-built copy of an instance whose signature holds a narrow-element view,
+## under that label and `.irv` (#2537).
+SxLbl := enum { SlPlain, SlNarrow, SlInst, SlInstNarrow }
 
 ## No type arguments: the `IrTArgs` a plain function or a narrow-view copy is selected with.
 sx_no_targs := fn() -> ir::IrTArgs { ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0) }
@@ -1406,7 +1409,7 @@ sx_no_targs := fn() -> ir::IrTArgs { ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 
 ## `x86_inst_label_ok` before it was built (`x86_isel_try_inst`); an export alias stays legacy.
 sx_label_ok := fn(x : SxX, d : Decl, lk : SxLbl) -> bool {
   match lk {
-    SlInst => { export_name(x.src, d.name_start, d.name_len).n == 0 }
+    SlInst | SlInstNarrow => { export_name(x.src, d.name_start, d.name_len).n == 0 }
     ## #1992: a member of an overload set too, under its suffixed label (`emit_overload_def_suffix`).
     SlPlain => { x86_def_label(x.src, d) }
     SlNarrow => { x86_plain_label(x.decls, x.src, d) }
@@ -1664,21 +1667,27 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk 
       }
       sx_nv_label(sb, x.src, d)
     }
-    SlInst => {
-      if mangled_symbol_is_global(x.src, d) {
-        sx_put(sb, ".globl ")
-        emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
-        emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
-        sx_put(sb, "\n")
-      }
-      ## #1994 slice 5: a member of a generic overload set carries its per-signature suffix (#472), the
-      ## label `emit_fn` defines and every legacy call site names, from the same `Decl`; a no-op otherwise.
-      emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
-      emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
-    }
+    SlInst => { sx_fn_inst_label(sb, x, d, a, t, "") }
+    SlInstNarrow => { sx_fn_inst_label(sb, x, d, a, t, ".irv") }
     SlPlain => { sx_fn_plain_label(sb, x, d, a) }
   }
   sx_fn_body(sb, x, d, a, np, frame)
+}
+
+## The labels of the instance of `d` at `t`, each ending in `tail`.
+## #1994 slice 5: a member of a generic overload set carries its per-signature suffix (#472), the
+## label `emit_fn` defines and every legacy call site names, from the same `Decl`; a no-op otherwise.
+sx_fn_inst_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, t : ir::IrTArgs, tail : str) {
+  if mangled_symbol_is_global(x.src, d) {
+    sx_put(sb, ".globl ")
+    emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+    emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
+    sx_put(sb, tail)
+    sx_put(sb, "\n")
+  }
+  emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+  emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
+  sx_put(sb, tail)
 }
 
 ## The labels `emit_fn` writes for a plain function: an `@export` alias, `.globl` where the legacy
@@ -1791,7 +1800,28 @@ x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src
 ## its legacy instance label, when that label is a plain one (`x86_inst_label_ok`), its signature holds
 ## no narrow-element view, and the builder, the verifier and this selector all take it. Answers
 ## whether it did; on false nothing was written and the caller emits the instance the legacy way.
-pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
+##
+## #2537: an instance whose signature holds a narrow-element view (`SX_NVI`) has the plan of a plain one: its
+## IR-built copy is written first, under the instance label and `.irv`, and it is the only body when the
+## generic has no legacy caller (`XeIrNarrowCopy`). Else the answer is `XeInstance`, and the caller writes the
+## legacy body beside it.
+pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> X86Emit {
+  match sx_nvi_in(ii) {
+    SnNone => { if sx_inst_sel(decls, gi, ii, t, sb, src, a, SxLbl.SlInst) { return X86Emit.XeIr } }
+    SnHeld => {}
+    SnCopy => {
+      if not sx_inst_sel(decls, gi, ii, t, sb, src, a, SxLbl.SlInstNarrow) { panic("selfhost: x86 isel — the plan admitted an instance's IR-built copy (#2537) the selector then refused") }
+      if sx_sole_in(gi) { return X86Emit.XeIrNarrowCopy }
+      d : Decl = deref(lower_ctx::decl_get(decls, gi))
+      x86fn_row(X86Emit.XeIrNarrowCopy, src, d, str_at((src + t.ts), t.tl), str_at((src + t.ts2), t.tl2), str_at((src + t.ts3), t.tl3))
+    }
+  }
+  X86Emit.XeInstance
+}
+## Is `lk` the label of an instance's IR-built copy?
+sx_lbl_inst_copy := fn(lk : SxLbl) -> bool { match lk { SlInstNarrow => { true }; SlInst | SlPlain | SlNarrow => { false } } }
+## Build, verify and select instance `ii` into `sb` under label `lk` (`SlInst` or `SlInstNarrow`).
+sx_inst_sel := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, lk : SxLbl) -> bool {
   ## Slice 5: a member of a generic overload set too (`allow_overload`), defined under its suffixed
   ## label (`sx_fn`); a call site may not name it, so `sx_call` asks with `allow_overload = false`.
   if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true) { return false }
@@ -1800,7 +1830,7 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  if ir::sig_has_narrow_view(decls, src, d) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
+  if ir::sig_has_narrow_view(decls, src, d) and not sx_lbl_inst_copy(lk) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
@@ -1810,7 +1840,7 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
-  x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
+  x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, lk, t))
 }
 ## The path of declaration `di` in `emit_program`'s loop: `x86_isel_try` when IR selection is on
 ## (`ir_on`, `X86_IR_SELECT`), else `XeIrOff` (`alatyr x86-legacy`). Not `XeIr`: emit it with `emit_fn`.
@@ -1899,6 +1929,109 @@ mut SX_LEG : Option(ptr(mut SxLeg)) = Option(ptr(mut SxLeg)).None
 ## Whether declaration `di` has an IR-built copy.
 sx_nv_in := fn(di : usize) -> bool {
   match SX_NV { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
+}
+## #2537: the same for mono's instances, by their position in its list: word `i` is 0 when the signature of
+## instance `i` holds no narrow-element view, 1 while it has an IR-built copy, and 2 once it has none. A word
+## only ever goes from 1 to 2. `None` when no instance has such a signature: the builder then refuses one
+## (`ir::set_inst_narrow`), and nothing is reserved.
+mut SX_NVI : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+SxNvi := enum { SnNone, SnCopy, SnHeld }
+sx_nvi_in := fn(ii : usize) -> SxNvi {
+  match SX_NVI {
+    Some(w) => {
+      v := ir::wb_get(w, ii)
+      if v == 0 { return SxNvi.SnNone }
+      if v == 1 { return SxNvi.SnCopy }
+      SxNvi.SnHeld
+    }
+    None => { SxNvi.SnNone }
+  }
+}
+## The same for the instance a call names: generic `d` at the written type arguments `t`.
+sx_nvi_of := fn(src : ptr(u8), d : Decl, t : ir::IrTArgs) -> SxNvi {
+  match SX_NVI { Some(w) => {}; None => { return SxNvi.SnNone } }
+  io : Option(usize) = mono_inst_index(src, d.name_start, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+  match io { Some(i) => { sx_nvi_in(i) }; None => { SxNvi.SnHeld } }
+}
+sx_inst_targs := fn(e : lower_layout::Inst) -> ir::IrTArgs { ir::IrTArgs(ts = e.ts, tl = e.tl, ts2 = e.ts2, tl2 = e.tl2, ts3 = e.ts3, tl3 = e.tl3) }
+## Set up `SX_NVI`: every instance with such a signature starts with a copy, but for a member of an overload
+## set or another whose label a call may not name (`x86_inst_label_ok`). Answers whether there is one.
+sx_nvi_begin := fn(decls : ptr(rt::Vec), src : ptr(u8), in out m : rt::Arena) -> bool {
+  ino : Option(ptr(mut lower_layout::IVec)) = mono_insts_opt()
+  match ino {
+    Some(hp) => {
+      n := ivec_len(hp)
+      mut i : usize = 0
+      while i < n {
+        e : lower_layout::Inst = ivec_at(hp, i)
+        t := sx_inst_targs(e)
+        mut s : rt::Arena = m
+        if ir::inst_has_narrow_view(decls, src, e.gi, t, s) {
+          mut v : usize = 2
+          if x86_inst_label_ok(decls, src, e.gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, false) { v = 1 }
+          mut none := false
+          match SX_NVI { Some(w0) => {}; None => { none = true } }
+          if none { SX_NVI = Option(ptr(mut ir::WBuf)).Some(sx_words0(m, n)) }
+          match SX_NVI { Some(w) => { k := ir::wb_set(w, i, v) }; None => {} }
+        }
+        i = i + 1
+      }
+    }
+    None => {}
+  }
+  match SX_NVI { Some(w) => { ir::set_inst_narrow(true); true }; None => { false } }
+}
+## One round over the instances' copies: hold each the selector refuses. Answers whether it held one.
+sx_nvi_round := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
+  mut any := false
+  match SX_NVI {
+    Some(w) => {
+      mut i : usize = 0
+      while i < ir::wb_len(w) {
+        if ir::wb_get(w, i) == 1 {
+          if not sx_inst_trial(decls, i, sb, src, mar, SxLbl.SlInstNarrow) {
+            q := ir::wb_set(w, i, 2)
+            any = true
+          }
+        }
+        i = i + 1
+      }
+    }
+    None => {}
+  }
+  any
+}
+## Whether the selector takes instance `i` of mono's list under label `lk`; the trial is rewound.
+sx_inst_trial := fn(decls : ptr(rt::Vec), i : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), lk : SxLbl) -> bool {
+  sa : rt::Arena = deref(mar)
+  fn0 := SX_FN
+  mark := sb.len
+  e : lower_layout::Inst = ivec_at(mono_insts("lower: an instance tried before collect_program"), i)
+  ok := sx_inst_sel(decls, e.gi, i, sx_inst_targs(e), sb, src, sa, lk)
+  sb.len = mark
+  SX_FN = fn0
+  ok
+}
+## Whether every instance of generic `gi` is emitted from the shared IR, if only as a copy of its own. An
+## `@inline` generic is expanded into its callers, a variadic one at each call, and a `@convert` has
+## unchecked instances mono's list does not hold, so none of them counts.
+sx_insts_ok := fn(decls : ptr(rt::Vec), gi : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, gi))
+  if lower_attrs::fn_is_inline(src, d.name_start, d.name_len) or lower_attrs::decl_is_variadic(d, src, deref(mar)) or fn_is_convert(src, d.name_start, d.name_len) { return false }
+  hp := mono_insts("lower: a generic caller tried before collect_program")
+  mut i : usize = 0
+  while i < ivec_len(hp) {
+    e : lower_layout::Inst = ivec_at(hp, i)
+    if e.gi == gi {
+      match sx_nvi_in(i) {
+        SnNone => { if not sx_inst_trial(decls, i, sb, src, mar, SxLbl.SlInst) { return false } }
+        SnCopy => {}
+        SnHeld => { return false }
+      }
+    }
+    i = i + 1
+  }
+  true
 }
 ## Does a call to `d` need an IR-built callee: its signature holds a narrow-element view, or carries a place
 ## that holds an `f32` (#1992), which the legacy emitter stores as the `f64` of its value (`ir::f32cell`)?
@@ -2004,6 +2137,8 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
 ## One pass of `x86_isel_plan`. Answers whether it held an array result, and so must be made again.
 sx_isel_pass := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), rb : usize) -> bool {
   SX_NV = Option(ptr(mut ir::WBuf)).None
+  SX_NVI = Option(ptr(mut ir::WBuf)).None
+  ir::set_inst_narrow(false)
   SX_LEG = Option(ptr(mut SxLeg)).None
   SX_SOLE = Option(ptr(mut ir::WBuf)).None
   ## The fixed-array parameter boundary first (#1641's review): the copies below are tried against it.
@@ -2015,8 +2150,9 @@ sx_isel_pass := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
     any = sx_nv_cand(decls, src, i)
     i = i + 1
   }
-  if not any { return sx_ar_round(decls, sb, src, mar) }
   mut m : rt::Arena = deref(mar)
+  insts := sx_nvi_begin(decls, src, m)
+  if not any and not insts { return sx_ar_round(decls, sb, src, mar) }
   w := ir::wb_new(m, cnt)
   i = 0
   while i < cnt {
@@ -2042,6 +2178,7 @@ sx_isel_pass := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
       }
       i = i + 1
     }
+    if sx_nvi_round(decls, sb, src, mar) { changed = true }
   }
   if sx_ar_round(decls, sb, src, mar) { return true }
   sx_sole_plan(decls, sb, src, mar, w, rb)
@@ -2055,6 +2192,11 @@ sx_isel_pass := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
 ## and one the program does not reach (`rb`) is not emitted at all. A library's API function always keeps its
 ## legacy body: a foreign object names its label (Modules §6.4, `library_root_held`).
 ## A caller nobody saw would name a label that does not exist: the link fails, and no view crosses.
+##
+## #2537: a generic with an instance that has a copy stands in the table too, and its word speaks for all of
+## its copies. A generic caller counts when every instance of it is selected (`sx_insts_ok`) and none of its
+## copies has a legacy body beside it. A program without such an instance plans as before: its generic callers
+## hold what they call.
 mut SX_SOLE : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
 sx_sole_in := fn(di : usize) -> bool {
   match SX_SOLE { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
@@ -2074,8 +2216,27 @@ sx_sole_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
     k2 := ir::wb_push(tried, m, 0)
     i = i + 1
   }
+  mut gen := false
+  match SX_NVI {
+    Some(nvi) => {
+      gen = true
+      hp := mono_insts("lower: an instance planned before collect_program")
+      i = 0
+      while i < ir::wb_len(nvi) {
+        ei : lower_layout::Inst = ivec_at(hp, i)
+        if ir::wb_get(nvi, i) == 1 and ir::wb_get(w, ei.gi) == 0 {
+          gd : Decl = deref(lower_ctx::decl_get(decls, ei.gi))
+          mut v : usize = 1
+          if lower_attrs::decl_is_variadic(gd, src, m) or library_root_held(src, gd) { v = 2 }
+          q0 := ir::wb_set(w, ei.gi, v)
+        }
+        i = i + 1
+      }
+    }
+    None => {}
+  }
   e := ir::wb_new(m, 16)
-  ir::ap_callers(decls, src, m, w, e)
+  ir::ap_callers(decls, src, m, w, e, gen)
   mar.off = m.off
   mut changed := true
   while changed {
@@ -2084,13 +2245,19 @@ sx_sole_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
     while k < ir::wb_len(e) {
       g := ir::wb_get(e, k)
       c := ir::wb_get(e, k + 1)
-      if rb_get(rb, c) == 1 and ir::wb_get(w, g) == 1 and ir::wb_get(w, c) != 1 {
+      cd : Decl = deref(lower_ctx::decl_get(decls, c))
+      ## The instances of a generic are emitted whether or not the program reaches the declaration (`rb`).
+      mut asks := rb_get(rb, c) == 1 and ir::wb_get(w, c) != 1
+      if cd.is_generic { asks = true }
+      if asks and ir::wb_get(w, g) == 1 {
         if ir::wb_get(tried, c) == 0 {
           mut v : usize = 2
-          if sx_caller_ok(decls, c, sb, src, mar) { v = 1 }
+          if cd.is_generic {
+            if sx_insts_ok(decls, c, sb, src, mar) { v = 1 }
+          } else if sx_caller_ok(decls, c, sb, src, mar) { v = 1 }
           q1 := ir::wb_set(tried, c, v)
         }
-        if ir::wb_get(tried, c) == 2 {
+        if ir::wb_get(tried, c) == 2 or cd.is_generic and ir::wb_get(w, c) == 2 {
           q2 := ir::wb_set(w, g, 2)
           changed = true
         }
@@ -2218,6 +2385,7 @@ sx_named_at := fn(in out sb : rt::StrBuf, lab : usize, n : usize, from : usize) 
 ## private legacy copy drops that one too, since it may have no caller either; a name anywhere else is
 ## code that runs the refused operation, so the refusal is made there, at the operation.
 pub x86_legacy_copies_end := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), library : bool) {
+  ir::set_inst_narrow(false)
   lg : Option(ptr(mut SxLeg)) = SX_LEG
   match lg {
     Some(g) => {

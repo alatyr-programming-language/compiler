@@ -1310,8 +1310,14 @@ plain function refuses in such a call (a float, a capture, a narrow view) an ins
 
 **Slice 26 (a view of `T`).** A `Slice(T)` parameter or result of an instance is the view a plain function's is
 (§3.7), at any element the builder takes a view of, and a caller reads such a result as one
-(`s := as_slice(u64, ptr(v))`, then `s[0]`). An element narrower than a word stays refused on both sides:
-the legacy path steps such an instance's view by the word (#2532).
+(`s := as_slice(u64, ptr(v))`, then `s[0]`) (#2532).
+
+**Slice 27 (a view of narrow elements, x86_64).** The legacy path steps a view of elements narrower than a word by
+the word, so an instance with one in its signature has the plan of a plain function (`lower::isel`'s `SX_NV` and
+`SX_NVI`): an IR-built copy under its label and `.irv`, which only an IR-built caller names. The copies of plain
+functions and of instances are one greatest fixpoint, since either may call the other. The legacy body is
+dropped when every caller of the generic is selected. A generic caller counts as selected when all its
+instances are. The other targets have no such plan and refuse the signature (#2537).
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own

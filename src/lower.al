@@ -37341,11 +37341,11 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
       t1 := str_at((src + e.ts), e.tl)
       t2 := str_at((src + e.ts2), e.tl2)
       t3 := str_at((src + e.ts3), e.tl3)
-      if X86_IR_SELECT and x86_isel_try_inst(decls, e.gi, i, it, sb, src, a) {
-        x86fn_row(X86Emit.XeIr, src, gd, t1, t2, t3)
-      } else {
+      mut how : X86Emit = X86Emit.XeInstance
+      if X86_IR_SELECT { how = x86_isel_try_inst(decls, e.gi, i, it, sb, src, a) }
+      x86fn_row(how, src, gd, t1, t2, t3)
+      if not x86fn_selected(how) {
         lower_layout::ir_rec_enter_inst(i)
-        x86fn_row(X86Emit.XeInstance, src, gd, t1, t2, t3)
         emit_fn(gd, 0, sb, ptr(ipcx), nl)
         lower_layout::ir_rec_leave()
       }
