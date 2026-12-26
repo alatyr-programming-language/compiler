@@ -14265,6 +14265,33 @@ sema_spell_tuple_at := fn(sp0 : ir::TySpell, k : usize, decls : ptr(rt::Vec), sr
   um := sema_spell_unmut(ta.s, ta.n, src)
   sema_spell_norm(sema_spell_in(um.s, um.n, sp), decls, src)
 }
+## The result of a call whose callee is not decided here, when every function of the name that takes `na`
+## arguments (type arguments written or left out) declares one built-in scalar: `hash(k)` is a `u64` whether
+## the generic or its `str` overload takes `k` (`base::derive`). A name that is also declared as anything
+## but a function may be bound to that, so it answers nothing.
+sema_spell_agreed_result := fn(cs : usize, cl : usize, na : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {
+  cnt := rt::vec_len(deref(decls))
+  mut rs : usize = 0
+  mut rl : usize = 0
+  mut i := sni_first(decls, src, cs, cl)
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if streq(src, d.name_start, d.name_len, cs, cl) {
+      if d.kind != lower_layout::DECL_KIND_FN { return sema_spell_none() }
+      if sema_rec_arity_ok(d, u64(na), src) {
+        if d.ret_tl == 0 { return sema_spell_none() }
+        rn := str_at((src + d.ret_ts), d.ret_tl)
+        if not sema_builtin_integer_cast_name(rn) and rn != "bool" { return sema_spell_none() }
+        if rl != 0 and not streq(src, rs, rl, d.ret_ts, d.ret_tl) { return sema_spell_none() }
+        rs = d.ret_ts
+        rl = d.ret_tl
+      }
+    }
+    i = sni_next(decls, i)
+  }
+  if rl == 0 { return sema_spell_none() }
+  sema_spell_at(rs, rl)
+}
 ## A call `sema_spell_call` found no one declaration for: a method-style call of a fn-typed field of its
 ## receiver (`o.f(11)`, desugared `f(o, 11)`); one of several same-named fns told apart by the
 ## receiver's type (`r.unwrap()` over a `Result` against `Option`'s `unwrap`); an `atomic::` operation,
@@ -14300,7 +14327,7 @@ sema_spell_call_more := fn(e : ptr(Expr), cs : usize, cl : usize, na : usize, ah
         }
         i = sni_next(decls, i)
       }
-      if hits != 1 { return sema_spell_none() }
+      if hits != 1 { return sema_spell_agreed_result(cs, cl, na, decls, src) }
       match pick {
         Some(pi) => {
           d2 := deref(decl_get(decls, usize(pi)))

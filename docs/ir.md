@@ -1253,7 +1253,7 @@ keeps its member, where the legacy x86_64 emitter holds one at a time (#2371) an
 non-generic functions of its name take another number of arguments and stand in other modules, which is all
 the legacy instance pass asks (`lower::nongen_type_match`, `lower::generic_decl_of`). It is what the derived
 `eq` needs beside `alloc::string::eq`. A call that leaves type arguments out is still refused beside any
-namesake.
+namesake, except as slice 23 says.
 
 **Slice 16 (`comptime for` over a range).** `comptime for i in lo .. hi` is built as one copy of its body per
 value, in an ordinary function as well as in an instance. `i` is bound to a constant of its recorded type, not
@@ -1328,6 +1328,22 @@ the call need.
 - through a view of scalars, the store `s[i] = v`, the copy `r := s` and the re-pointing `s = r` (Types §6.4, §7,
   `src/ir/build/view_store.al`). The base and the index are read before the value; a value that may write a local
   is built after both are copied.
+
+**Slice 23 (a library overload with its type argument left out).** `hash(k)`, `eq(a, b)` and `lt(a, b)`
+(Stdlib appendix §2.6) name one generic and several concrete functions, all in library modules, and nothing on
+the caller's chain binds them. `ib_lib_overload` takes the declared type of the argument whose parameter is
+spelled as the type parameter (Functions §2.4): the concrete function of that type, else the generic at it. At
+a built-in scalar `eq` and `lt` of `base::cmp` are built as the operator they back. A name that a program module
+declares too, an argument whose binding declares no type, and a type a concrete function may take under another
+name are still refused. It is what the `HashMap` instances need (#2516).
+
+**Slice 24 (a pointer as a type argument, and the one-word `Option` of one).** `ptr(X)` is a type argument like
+any other when `X` means the same type in every module, and an instance whose parameter or result is
+`Option(ptr(X))` is built: that value is one word (Types §6.2), passed and returned as a plain function
+passes it, so an instance and its caller agree whichever emitter builds either. A binding with no annotation
+takes its recorded type with the instance's arguments put in (`existing := deref(key_at(K, V, …))` at
+`K = ptr(u64)`). `eq(a, b)` of two pointers is the library's generic, unless their pointee may be the
+`String` that `alloc::string` declares an `eq` for (`ib_ptr_differs`).
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
