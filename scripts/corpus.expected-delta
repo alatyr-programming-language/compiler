@@ -2,10 +2,10 @@
 # The feature PR declares the transitions it causes; the gate requires the fresh manifest to differ
 # from the committed one by EXACTLY these rows, and scripts/land.sh then commits that fresh manifest as
 # the oracle. Inert once the committed manifest is no longer base_sha256. Regenerate, never hand-edit.
-#   NOW-RUNS           1 pair(s)  [ x86_64 1 ]
+#   EXIT-CHANGED       1 pair(s)  [ aarch64 1 ]
 format=alatyr-corpus-delta-v1
-base_sha256=e73dd8ad7e766cfe13c500aa1b508e338eb6fcccfb9519223ddb0b213febe564
-result_sha256=afd639e67a2b69e26d01f82af4472ced1d08e4649b9ae7660bb1cc807b9675d0
+base_sha256=afd639e67a2b69e26d01f82af4472ced1d08e4649b9ae7660bb1cc807b9675d0
+result_sha256=53a37349f4431c25a97363e4bba9aa1a536d11fd52b0810264c4c1cca37dbce4
 pairs=1
 columns=class<TAB>backend<TAB>path<TAB>before<TAB>after
-NOW-RUNS	x86_64	test/float_hex_syntax.al	compile/13/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/c36aced9b8f48d230042c670f787b36e5cfa973809d6f0ed868c94aa774816f8	run/42/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+EXIT-CHANGED	aarch64	test/fmt_compfor_typeinfo_arg.al	run/133/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/eaf0528b31c430624b5c4620c9c17389b9f5e75572ddcd4411c932db63e52e76	run/42/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855

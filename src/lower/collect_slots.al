@@ -24,6 +24,7 @@ assign_is_reassign := ast::assign_is_reassign
 local_is_comptime := ast::binding_is_comptime
 (Bind, Expr, Stmt, bnd_ns, bnd_nl, bnd_next, bind_count, bind_same) := ast
 (SVec, CSpan, arg_expr_at, var_name_span) := lower_ctx
+(CtMember, ct_members_top, ct_members_set, ct_name_read) := lower_ctx
 (base_type_name, enum_decl_of, enum_elem_words, enum_inst_words, is_niche_folded, pointee_agg_kind, variant_bind_pointee, is_union_decl, struct_decl_of, struct_words, targ_unalias, union_words, variant_payload_type) := lower_layout
 ## SIBLING child, reached by an EXPLICIT qualified path (Modules §4). It was a bare name until the
 ## place band moved to `src/lower/place.al`; a bare child-to-child call would bind through the
@@ -830,8 +831,9 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## branch so direct indexing, `.len`, address-of, and byte loads use the array ABI.
               lts := local_type_span(src, ns, nl)
               bind_array_slot(slots, src, ns, nl, parse_arr_len(src, lts.s, lts.n), AElem(eek = fixed_array_byte_eek(src, ns, nl), ess = 0, esl = 0, stride = 1))
-            } else if ti.is_s {
-              ## a `name := "…"` binding gets a str slot (ptr + len = 2 reserved words)
+            } else if ti.is_s or ct_name_read(v, src) {
+              ## a `name := "…"` binding gets a str slot (ptr + len = 2 reserved words), and so does one of
+              ## a comptime loop's `f.name` (#2373).
               bind_str_slot(slots, src, ns, nl)
             } else if is_slice_expr(v) and slice_arr_stride(v, ptr(slots), src) != 0 {
               ## a `s := arr[lo..hi]` binding whose base is a raw SCALAR/FLOAT array — a TYPED slice VIEW
@@ -1648,7 +1650,11 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
             s = nx
           }
           Stmt::CompFor(cvs, cvl, civ, cb, nx) => {
+            ## The body is laid out once for all members, so the frame names the variable and no member.
+            mut cfr := CtMember(vs = cvs, vl = cvl, named = false, ns = 0, nl = 0, k = 0, ts = 0, tl = 0, cs = 0, cl = 0, up = ct_members_top())
+            ct_members_set(Option(ptr(CtMember)).Some(ptr(cfr)))
             collect_slots(slots, cb, src, decls, a, synth, sub, ctslots)
+            ct_members_set(cfr.up)
             s = nx
           }
           Stmt::CompForRange(rvs, rvl, rlo, rhi, rb, nx) => {

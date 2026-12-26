@@ -97,9 +97,9 @@ aarch64	test/codec_slice_payload.al	run/133	#1188
 aarch64	test/compiles_query.al	run/133	#1193
 aarch64	test/compiles_type_mismatch.al	run/133	#1193
 aarch64	test/compound_assign_place_deep.al	run/133	#1194
+aarch64	test/comptime_field_name_value.al	run/133	#1187
 aarch64	test/comptime_if_facts.al	run/133	#1193
 aarch64	test/comptime_resolves_args.al	run/133	#1193
-aarch64	test/comptime_typeinfo_arg.al	run/133	#1193
 aarch64	test/deep_arr_field_roots.al	run/133	#1194
 aarch64	test/defer_drain_time.al	run/133	#1198
 aarch64	test/defer_lifo.al	run/133	#1198
@@ -556,6 +556,7 @@ aarch64	test/ra_codec_next_usize.al	run/133	#1188
 aarch64	test/ra_codec_slice_cast.al	run/133	#1188
 aarch64	test/range_int_match.al	run/133	#1190
 aarch64	test/reject_agg_compare.al	run/133	#1192
+aarch64	test/reject_comptime_count_no_members.al	run/133	#1232
 aarch64	test/reject_comptime_for_budget_const.al	run/133	#1232
 aarch64	test/reject_comptime_for_budget_u64.al	run/133	#1232
 aarch64	test/reject_comptime_for_div_zero.al	run/133	#1232
@@ -782,6 +783,7 @@ riscv64	test/codec_slice_payload.al	run/133	#1188
 riscv64	test/compiles_query.al	run/133	#1193
 riscv64	test/compiles_type_mismatch.al	run/133	#1193
 riscv64	test/compound_assign_place_deep.al	run/133	#1191
+riscv64	test/comptime_field_name_value.al	run/133	#1187
 riscv64	test/comptime_if_facts.al	run/133	#1193
 riscv64	test/comptime_resolves_args.al	run/133	#1193
 riscv64	test/comptime_typeinfo_arg.al	run/133	#1189
@@ -1244,6 +1246,7 @@ riscv64	test/ra_codec_next_usize.al	run/133	#1188
 riscv64	test/ra_codec_slice_cast.al	run/133	#1188
 riscv64	test/range_int_match.al	run/133	#1190
 riscv64	test/reject_agg_compare.al	run/133	#1192
+riscv64	test/reject_comptime_count_no_members.al	run/133	#1232
 riscv64	test/reject_comptime_for_budget_const.al	run/133	#1232
 riscv64	test/reject_comptime_for_budget_u64.al	run/133	#1232
 riscv64	test/reject_comptime_for_div_zero.al	run/133	#1232
@@ -1468,6 +1471,7 @@ wasm	test/compiles_query.al	run/134	#1193
 wasm	test/compiles_type_mismatch.al	run/134	#1193
 wasm	test/compound_assign_place_deep.al	run/134	#1188
 wasm	test/comptime_enum_eq.al	run/134	#1190
+wasm	test/comptime_field_name_value.al	run/134	#1187
 wasm	test/comptime_if_facts.al	run/134	#1193
 wasm	test/comptime_resolves_args.al	run/134	#1193
 wasm	test/comptime_target_facets.al	run/134	#1193
@@ -1926,6 +1930,7 @@ wasm	test/ra_codec_next_usize.al	run/134	#1188
 wasm	test/ra_codec_slice_cast.al	run/134	#1188
 wasm	test/range_int_match.al	run/134	#1190
 wasm	test/reject_agg_compare.al	run/134	#1192
+wasm	test/reject_comptime_count_no_members.al	run/134	#1232
 wasm	test/reject_comptime_for_budget_const.al	run/134	#1232
 wasm	test/reject_comptime_for_budget_u64.al	run/134	#1232
 wasm	test/reject_comptime_for_div_zero.al	run/134	#1232

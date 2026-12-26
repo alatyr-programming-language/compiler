@@ -57,7 +57,7 @@ local_is_comptime := ast::binding_is_comptime
 (push_str, push_int) := rt
 ## The shared-IR instruction selector, a child module (`src/wat/isel.al`).
 (wat_isel_try, wat_isel_plan) := isel
-(layout_kind, layout_kind_is_packed, layout_kind_is_byte, struct_decl_of, struct_words, field_word_offset, field_words, standard_field_byte_offset, layout_field_offset_bytes, layout_elem_stride_bytes, array_elem_word_reservation, array_lit_byte_elem, std_array_elem_byte_tier, std_struct_is_byte_writable, std_struct_is_word_granular, standard_type_byte_size, scalar_byte_size, std_struct_has_direct_byte_layout, std_struct_has_byte_layout, std_struct_is_u8_pair, std_struct_is_native_u8_pair, packed_field_byte_offset, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, require_no_byte_layout_array_elem) := lower_layout
+(layout_kind, layout_kind_is_byte, struct_decl_of, struct_words, field_word_offset, field_words, standard_field_byte_offset, layout_field_offset_bytes, layout_elem_stride_bytes, array_elem_word_reservation, array_lit_byte_elem, std_array_elem_byte_tier, std_struct_is_byte_writable, std_struct_is_word_granular, standard_type_byte_size, scalar_byte_size, std_struct_has_direct_byte_layout, std_struct_has_byte_layout, std_struct_is_u8_pair, std_struct_is_native_u8_pair, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, require_no_byte_layout_array_elem) := lower_layout
 (enum_decl_of, variant_index, variant_known, enum_max_arity, enum_inst_words) := lower_layout
 variant_payload_type := lower_layout::variant_payload_type
 (typearg_at, base_type_name) := lower_layout
@@ -67,7 +67,7 @@ variant_payload_type := lower_layout::variant_payload_type
 (const_denoted_value, const_denote_ns, const_denote_nl) := lower_layout
 (param_ann_signed, param_ann_unsigned, named_param_is_float, callee_ret_is_float) := lower_layout
 (callee_ret_is_signed, arrty_elem_signed, arrty_elem_unsigned, lit_arith_i64) := lower_layout
-(ct_kind_of_name, ct_num_kind_of_name, ct_scalar_num_kind, ct_type_kind, std_ty_aggregate, struct_plain, ty_is_scalar) := lower_layout
+(std_ty_aggregate, struct_plain, ty_is_scalar) := lower_layout
 (decl_tparam_count, decl_tparam_pos, decl_leading_tparam_run, generic_gi, gen_call_ok, param_tuple_open_at, param_tuple_allscalar_n, arrty_semi, arg_list_count) := lower_layout
 (ex_is_index, ex_index_base, ex_index_idx, ex_is_field, ex_is_num_lit, ex_is_zero_lit, zero_left_guard_skip) := lower_layout
 (ex_var_ns, ex_var_nl, ex_call_argh, ex_struct_lit_args, ex_enum_lit_args, ex_is_array_lit, ex_array_lit_ehead, ex_is_slice, ex_slice_base, ex_slice_lo, ex_slice_hi) := lower_layout
@@ -82,6 +82,9 @@ tuple_words := lower::tuple_words
 deref_arr_arm := lower::deref_arr_arm
 refuse_deref_arr_copy := lower::refuse_deref_arr_copy
 (CSpan, decl_at, decl_get, node_ptr, streq, is_slice_local, arrty_nel, sub_arr_len, typeinfo_arg_span) := lower_ctx
+(CtMember, ct_members_top, ct_members_set, ct_member_type, ct_type_text, ct_member_named) := lower_ctx
+(CtBindSort, CtBound, ct_bound_top, ct_bound_set) := lower_ctx
+(CtCase, CtFact, CtPick) := ct_reflect
 ## The EXACT linker symbol of a `@export("name")` attribute attached to `[name_s, name_s+name_l)`
 ## (Modules §6.3), or {0,0}. The parser discards attributes, so recover declaration-prefix and
 ## value-position `name := [attributes] fn(…)` forms consistently with the GAS/check-side scans.
@@ -840,35 +843,6 @@ count_params := fn(params_head : Option(ptr(mut Param)), src : ptr(u8), a : rt::
 }
 
 
-
-## The mutability bit of `<f>.mutable` for the ACTIVE comptime field descriptor (Comptime §5.1). Field
-## mutability is a source-level marker, so recover it from the current field name exactly as x86 does.
-## -1 means this is not an active mutable query; the ordinary field path then remains fail-loud.
-## BAND — THE COMPTIME DESCRIPTOR / FOLD BAND (`wat_cf_mutable_value`, `wat_comp_range_bound`,
-## `wat_comp_cond_fold`, `wat_cf_offset_value`). These answer a comptime question about the ACTIVE
-## descriptor, and three of the four carry an explicit NOT-AN-ANSWER sentinel (`-1`) that the caller
-## tests before using the value; for those, the absorbed forms are simply "this is not the query" and
-## the ordinary fail-loud path stays. `wat_comp_range_bound` was the exception and the reason #696
-## existed: its initial `mut r := 0` was a REPRESENTABLE bound, so a caller could not tell "not
-## foldable" from "the bound is zero" (the #659 shape). It now answers `Option(i64)`, and the caller
-## traps on `None`. See the census note above `lower_layout::local_ann_signed`.
-wat_cf_mutable_value := fn(e : ptr(Expr), src : ptr(u8)) -> i64 {
-  if WAT_CF_VAR_L == 0 { return 0 - 1 }
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      if str_at((src + fs), fl) != "mutable" { return 0 - 1 }
-      vn_s := ex_var_ns(base)
-      vn_l := ex_var_nl(base)
-      if vn_l == 0 or not streq(src, vn_s, vn_l, WAT_CF_VAR_S, WAT_CF_VAR_L) { return 0 - 1 }
-      if ast::local_is_mut(src, WAT_CF_FLD_S) { return 1 }
-      return 0
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
-  }
-}
 
 ## The comptime-for range-bound FOLD is shared: `lower_layout::comp_range_bound` (#1054). This wrapper
 ## supplies the one piece of state that is genuinely this emitter's — its active generic substitution
@@ -1783,10 +1757,13 @@ pub wat_target_arch := fn() -> str { "<none>" }
 ## target: every `target.arch == Arch.<v1 variant>` is FALSE (`wat_target_arch()`, see above),
 ## composed with `and`/`or`/`not` (op codes 40/41/42). A `verify.checked`
 ## / `match typeinfo(T)` predicate is unfoldable here (-1). FLAT ifs + self-recursion (no nested match).
-wat_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
+wat_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8), a : rt::Arena) -> i64 {
   ## slice 0b — the closed `build.*` profile-flag predicates fold with x86's own function.
   bcf := lower::ctfold::closed_cond_fold(cond, src)
   if bcf >= 0 { return bcf }
+  ## `f.name == "x"` / `f.mutable` over a `comptime for` variable (Comptime §5.1).
+  mcf : CtFact = ct_reflect::ct_member_cond(cond, src)
+  match mcf { CtFact::CfYes => { return 1 }; CtFact::CfNo => { return 0 }; CtFact::CfOpen => {} }
   mut r := 0 - 1
   match deref(cond) {
     Expr::Bin(op, l, rr) => {
@@ -1810,21 +1787,21 @@ wat_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
         }
       }
       if an.n == 0 and op == 42 {
-        lv := wat_comp_cond_fold(l, src)
-        if lv == 1 { r = 0 }
-        if lv == 0 { r = 1 }
+        lf := wat_comp_cond_fold(l, src, a)
+        if lf == 1 { r = 0 }
+        if lf == 0 { r = 1 }
       }
       if an.n == 0 and op == 40 {
-        lv := wat_comp_cond_fold(l, src)
-        rv := wat_comp_cond_fold(rr, src)
-        if lv == 0 or rv == 0 { r = 0 }
-        if lv == 1 and rv == 1 { r = 1 }
+        lf := wat_comp_cond_fold(l, src, a)
+        rf := wat_comp_cond_fold(rr, src, a)
+        if lf == 0 or rf == 0 { r = 0 }
+        if lf == 1 and rf == 1 { r = 1 }
       }
       if an.n == 0 and op == 41 {
-        lv := wat_comp_cond_fold(l, src)
-        rv := wat_comp_cond_fold(rr, src)
-        if lv == 1 or rv == 1 { r = 1 }
-        if lv == 0 and rv == 0 { r = 0 }
+        lf := wat_comp_cond_fold(l, src, a)
+        rf := wat_comp_cond_fold(rr, src, a)
+        if lf == 1 or rf == 1 { r = 1 }
+        if lf == 0 and rf == 0 { r = 0 }
       }
     }
     Expr::BoolLit(v) => { if v != 0 { r = 1 } else { r = 0 } }
@@ -1832,7 +1809,7 @@ wat_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
     ## Re-enter the same folder so a supported literal remains the only positive WAT surface here.
     Expr::Var(vs, vn) => {
       cv := wat_ct_expr(vs, vn, vs, src)
-      if unchecked bitcast(usize, cv) != 0 { r = wat_comp_cond_fold(cv, src) }
+      if unchecked bitcast(usize, cv) != 0 { r = wat_comp_cond_fold(cv, src, a) }
     }
     ## `verify.checked` (CT-11): the current verification mode (WAT_CHK — checked by default, cleared
     ## inside `unchecked {}`). Mirrors a64/x86 so a `comptime if verify.checked` predicate folds identically.
@@ -1842,18 +1819,10 @@ wat_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
         if WAT_CHK { r = 1 } else { r = 0 }
       }
     }
-    ## `match typeinfo(T) { <Kind>(_) => true; _ => false }` used as a comptime-if CONDITION (§8): fold
-    ## by T's KIND inside a mono INSTANCE (WAT_SUB active). The FIRST arm's variant name is the tested
-    ## kind; a match → 1, else 0. wat_decls() supplies decls (set per-fn in emit_wat_body).
+    ## `match typeinfo(X) { … }` as a condition: the value of the arm the case selects, folded here again.
     Expr::Match(scrut, arms_head) => {
-      if WAT_SUB_ITL != 0 {
-        kind := ct_type_kind(WAT_SUB_ITS, WAT_SUB_ITL, wat_decls(), src)
-        am := deref(arm_p(ast::arm_at(arms_head, "wat: comptime match has no arms")))
-        if am.vl != 0 {
-          want := ct_kind_of_name(src, am.vs, am.vl)
-          if want >= 0 { if kind == want { r = 1 } else { r = 0 } }
-        }
-      }
+      av := ct_reflect::ct_pick_case_value(wat_match_case(scrut, wat_decls(), src, a), arms_head, src)
+      match av { Some(v) => { r = wat_comp_cond_fold(v, src, a) }; None => {} }
     }
     Expr::Num | Expr::If | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref
       | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
@@ -2252,6 +2221,25 @@ mut WAT_SUB_GPS3 := 0
 mut WAT_SUB_GPL3 : usize = 0
 mut WAT_SUB_ITS3 : usize = 0
 mut WAT_SUB_ITL3 : usize = 0
+## The type a comptime type operand `[s, s+n)` names in the active instance: the member's type for a
+## loop's `f.type`, the instance's argument for a type parameter, else the spelling itself. An absent
+## operand (`n == 0`) is the instance type.
+wat_inst_type := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  if n == 0 { return CSpan(s = WAT_SUB_ITS, n = WAT_SUB_ITL) }
+  t := ct_type_text(src, s, n)
+  if WAT_SUB_GPL != 0 and streq(src, t.s, t.n, WAT_SUB_GPS, WAT_SUB_GPL) { return CSpan(s = WAT_SUB_ITS, n = WAT_SUB_ITL) }
+  if WAT_SUB_GPL2 != 0 and streq(src, t.s, t.n, WAT_SUB_GPS2, WAT_SUB_GPL2) { return CSpan(s = WAT_SUB_ITS2, n = WAT_SUB_ITL2) }
+  if WAT_SUB_GPL3 != 0 and streq(src, t.s, t.n, WAT_SUB_GPS3, WAT_SUB_GPL3) { return CSpan(s = WAT_SUB_ITS3, n = WAT_SUB_ITL3) }
+  t
+}
+## The case of a comptime `match` scrutinee in the active instance (`ct_reflect::ct_case`).
+wat_match_case := fn(scrut : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CtCase {
+  tx := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
+  mut ts := 0
+  mut tl := 0
+  if tx.n != 0 { it := wat_inst_type(src, tx.s, tx.n) ; ts = it.s ; tl = it.n }
+  ct_reflect::ct_case(scrut, ts, tl, decls, src, a)
+}
 ## Check the EFFECTIVE value parameters of the current function. Generic instances substitute the
 ## active type-parameter spans before asking the shared ABI-fence predicate; comptime `type` params
 ## have no runtime boundary and are skipped.
@@ -2356,45 +2344,6 @@ mut WAT_TA_S2 : usize = 0
 mut WAT_TA_N2 : usize = 0
 mut WAT_TA_S3 : usize = 0
 mut WAT_TA_N3 : usize = 0
-## comptime FIELD-unroll context (`Stmt::CompFor` over `typeinfo(T).fields`). Set/restored per field in
-## the CompFor arm; WAT_CF_VAR_L == 0 = NOT inside a field unroll (all `v.(f)`/`f.type` inert). `v.(f)`
-## (Expr::CompField) reads the CURRENT field (WAT_CF_FLD_*) of `v`; `f.type` (a type-arg) → WAT_CF_TY_*.
-mut WAT_CF_VAR_S := 0
-mut WAT_CF_VAR_L := 0
-mut WAT_CF_FLD_S := 0
-mut WAT_CF_FLD_L := 0
-mut WAT_CF_TY_S := 0
-mut WAT_CF_TY_L := 0
-## The byte offset of `<f>.offset` for the ACTIVE comptime field descriptor. The field loop is
-## emitted only for a concrete struct instance (`WAT_SUB_*`); reuse the shared layout calculators so
-## packed, standard byte-array, and ordinary word-granular structs report the same offsets as value code.
-## Return -1 for a non-active/dynamic descriptor shape; the caller keeps the existing fail-loud path.
-wat_cf_offset_value := fn(e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena) -> i64 {
-  if WAT_CF_VAR_L == 0 or WAT_SUB_ITL == 0 { return 0 - 1 }
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      if str_at((src + fs), fl) != "offset" { return 0 - 1 }
-      bns := ex_var_ns(base)
-      bnl := ex_var_nl(base)
-      if bnl == 0 or not streq(src, bns, bnl, WAT_CF_VAR_S, WAT_CF_VAR_L) { return 0 - 1 }
-      ct := base_type_name(src, WAT_SUB_ITS, WAT_SUB_ITL)
-      if ct.n == 0 { return 0 - 1 }
-      ## THE ORACLE (`lower_layout::layout_kind`) picks the tier — the same decision the value
-      ## paths and the x86 dual use, so four emitters cannot drift apart on one offset.
-      lk := layout_kind(decls, src, ct.s, ct.n, a)
-      if layout_kind_is_packed(lk) { return packed_field_byte_offset(decls, src, ct.s, ct.n, WAT_CF_FLD_S, WAT_CF_FLD_L, a) }
-      if layout_kind_is_byte(lk) { return standard_field_byte_offset(decls, src, ct.s, ct.n, WAT_CF_FLD_S, WAT_CF_FLD_L, a) }
-      fwo := field_word_offset(decls, src, ct.s, ct.n, WAT_CF_FLD_S, WAT_CF_FLD_L, a)
-      if fwo >= 0 { return fwo * 8 }
-      return 0 - 1
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
-  }
-}
-
 ## The struct-type span of the PARAM `[ns,nl]`, WITH the generic substitution applied (a `v : T` param in
 ## a mono instance resolves to the instance struct type), then generic-application stripped (`Box(T)` →
 ## `Box`), else 0/0. Mirrors a64_param_struct_ns/nl. Returns CSpan (safe — wat helpers return CSpan freely).
@@ -2704,18 +2653,12 @@ wat_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
       ts = tt.s
       tl = tt.n
     }
-    ## `f.type` (§8 field-derive): the type-arg is `Field(Var(f), "type")` where `f` is the active
-    ## comptime field-unroll loop var (WAT_CF_VAR set) → the CURRENT field's TYPE (WAT_CF_TY), so
-    ## `hash(f.type, v.(f))` routes into the per-field concrete instance. Mirrors a64/x86 cf_ty. Uses the
-    ## Field accessors (NOT an inline match — a nested match mis-lowers under the seed).
-    if tl == 0 and WAT_CF_VAR_L != 0 {
-      cfb := expr_field_base(ea)
-      cfsp := expr_field_span(ea)
-      cfbn := expr_var_name(cfb)
-      if cfbn.n != 0 and cfsp.n != 0 and streq(src, cfbn.s, cfbn.n, WAT_CF_VAR_S, WAT_CF_VAR_L) and str_at((src + cfsp.s), cfsp.n) == "type" {
-        ts = WAT_CF_TY_S
-        tl = WAT_CF_TY_L
-      }
+    ## `f.type` over an enclosing `comptime for` variable is the member's type (Comptime §5.1), so
+    ## `hash(f.type, v.(f))` routes into the per-field concrete instance.
+    if tl == 0 {
+      mt := ct_member_type(ea, src)
+      ts = mt.s
+      tl = mt.n
     }
   } else {
     tpn := wat_tparam_name(gd, src)
@@ -2753,7 +2696,9 @@ wat_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
       bcnt := bind_count(bh)
       if bidx == 0 and bcnt == 1 {
         pty := variant_payload_type(decls, src, WAT_ARM_ENS, WAT_ARM_ENL, WAT_ARM_VS, WAT_ARM_VL, a)
-        if pty.n != 0 { ts = pty.s ; tl = pty.n }
+        if pty.n != 0 and not lower_layout::enum_payload_open(decls, src, WAT_ARM_ENS, WAT_ARM_ENL, pty.s, a) { ts = pty.s ; tl = pty.n }
+        ## the head alone (`Option`) does not say what `T` is: the scrutinee's own type does (`Option(u64)`)
+        if tl == 0 { st := lower::static_type::value_type(a0, decls, src, a) ; ts = st.s ; tl = st.n }
       }
     }
   }
@@ -5183,6 +5128,13 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       }
     }
     Expr::Bin(op, l, r) => {
+      ## `f.name == "x"` over a `comptime for` variable is a comptime fact (Comptime §5.1).
+      ncf : CtFact = ct_reflect::ct_name_cmp(i64(op), l, r, src)
+      match ncf {
+        CtFact::CfYes => { push_str(sb, "(i64.const 1)"); return }
+        CtFact::CfNo => { push_str(sb, "(i64.const 0)"); return }
+        CtFact::CfOpen => {}
+      }
       ## bind the mnemonic to a local FIRST — an inline str-returning call as a str argument scrambles
       ## its {ptr,len}. Uniform i64: cmp extends i32→i64, `not` (Bin 42, both slots) is `x == 0`.
       mut wisflt := false
@@ -5696,9 +5648,9 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         push_str(sb, ")")
       }
     }
-    ## `v.(f)` (Expr::CompField) — a member access named by the comptime field-unroll loop var `f`. When
-    ## `f` is the active loop var (WAT_CF_VAR set), reduce to a scalar field READ of `v` at the CURRENT
-    ## field (WAT_CF_FLD): the local/param holds `v`'s base address in linear memory → i64.load at
+    ## `v.(f)` (Expr::CompField) — a member access named by the comptime loop variable `f`. When
+    ## `f` is bound to a named member, reduce to a scalar field READ of `v` at that
+    ## field: the local/param holds `v`'s base address in linear memory → i64.load at
     ## (base + field word offset). A struct PARAM typed `T` resolves via the substituting struct-span
     ## helper. A non-scalar field / non-struct base is DEFERRED (fail-loud, never silent). Mirrors a64.
     Expr::CompField(cfbase0, cfidx0) => {
@@ -5708,7 +5660,8 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       cvnl := ex_var_nl(cfidx0)
       cbns := ex_var_ns(cfbase0)
       cbnl := ex_var_nl(cfbase0)
-      cfactive := WAT_CF_VAR_L != 0 and cvnl != 0 and streq(src, cvns, cvnl, WAT_CF_VAR_S, WAT_CF_VAR_L)
+      cmn := ct_member_named(src, cvns, cvnl)
+      cfactive := cmn.n != 0
       cpidx := param_find(params_head, src, cbns, cbnl, a)
       mut cstys := 0
       mut cstyn := 0
@@ -5719,9 +5672,9 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         lsp := local_struct_type(body_head, src, cbns, cbnl, a, decls)
         cstys = lsp.s ; cstyn = lsp.n
       }
-      cok := cfactive and cbnl != 0 and cstyn != 0 and struct_all_scalar(decls, src, cstys, cstyn, a) and wat_field_is_scalar(decls, src, cstys, cstyn, WAT_CF_FLD_S, WAT_CF_FLD_L, a)
+      cok := cfactive and cbnl != 0 and cstyn != 0 and struct_all_scalar(decls, src, cstys, cstyn, a) and wat_field_is_scalar(decls, src, cstys, cstyn, cmn.s, cmn.n, a)
       if cok {
-        cwoff := field_word_offset(decls, src, cstys, cstyn, WAT_CF_FLD_S, WAT_CF_FLD_L, a)
+        cwoff := field_word_offset(decls, src, cstys, cstyn, cmn.s, cmn.n, a)
         mut cbidx := cpidx
         if cpidx < 0 { cbidx = name_local_index(body_head, src, cbns, cbnl, pcount, a, decls) }
         push_str(sb, "(i64.load ")
@@ -5732,18 +5685,27 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       }
     }
     Expr::Field(base, fs, fl) => {
-      ## `f.offset` — a comptime FIELD descriptor read. Fold it before ordinary field lowering sees
-      ## the erased loop variable as a runtime name; unresolved forms keep the existing trap path.
-      cfo := wat_cf_offset_value(e, src, decls, a)
-      if cfo >= 0 {
-        push_str(sb, "(i64.const ") ; push_int(sb, cfo) ; push_str(sb, ")")
-        return
+      ## `f.offset` / `f.mutable` — a comptime member descriptor read (`ct_reflect::ct_member_scalar`). It
+      ## has no storage, so it is an immediate, folded before ordinary field lowering sees `f` as a runtime
+      ## name; a part with no scalar value keeps the trap path below.
+      cms := ct_reflect::ct_member_scalar(e, decls, src, a)
+      match cms {
+        Some(cmv) => {
+          push_str(sb, "(i64.const ") ; push_int(sb, cmv) ; push_str(sb, ")")
+          return
+        }
+        None => {}
       }
-      ## `f.mutable` — a comptime FIELD descriptor read. It has no runtime storage; emit the source-level
-      ## mutability bit as an immediate before ordinary field machinery sees `f` as a runtime variable.
-      cfm := wat_cf_mutable_value(e, src)
-      if cfm >= 0 {
-        push_str(sb, "(i64.const ") ; push_int(sb, cfm) ; push_str(sb, ")")
+      ## `typeinfo(X).fields.len` and its siblings: a comptime count, an immediate too. A type without a
+      ## member list has none, and the read traps.
+      ctx := ct_reflect::ct_count_text(e, decls, src, a)
+      if ctx.n != 0 {
+        ct := wat_inst_type(src, ctx.s, ctx.n)
+        mcn : Option(i64) = lower_layout::type_member_count(ct.s, ct.n, decls, src)
+        match mcn {
+          Some(n) => { push_str(sb, "(i64.const ") ; push_int(sb, n) ; push_str(sb, ")") }
+          None => { push_str(sb, "(unreachable) (; typeinfo: no member list ;)") }
+        }
         return
       }
       ## `p.field` for a struct PARAM or LOCAL `p` in linear memory: i64.load at (p's base + offset).
@@ -6736,11 +6698,15 @@ emit_wat_stmt_match := fn(arm : Option(ptr(mut Arm)), es : usize, en : usize, si
                 oens := WAT_ARM_ENS ; oenl := WAT_ARM_ENL ; ovs := WAT_ARM_VS ; ovl := WAT_ARM_VL
                 obinds := WAT_ARM_BINDS ; ocvs := WAT_CFVAR_S ; ocvl := WAT_CFVAR_L
                 WAT_ARM_ENS = es ; WAT_ARM_ENL = en ; WAT_ARM_VS = vfm.ns ; WAT_ARM_VL = vfm.nl
+                ## `var.name` / `var.payload` in the body read this variant, as in a statement loop.
+                mut tvm := CtMember(vs = am.vs, vl = am.vl, named = true, ns = vfm.ns, nl = vfm.nl, k = usize(vvidx), ts = vfm.ts, tl = vfm.tl, cs = es, cl = en, up = ct_members_top())
+                ct_members_set(Option(ptr(CtMember)).Some(ptr(tvm)))
                 WAT_ARM_BINDS = am.binds_head ; WAT_CFVAR_S = vfm.ns ; WAT_CFVAR_L = vfm.nl
                 wat_bind_push(am.binds_head, sidx, wat_match_bind_unsupported(am.binds_head, es, en, vfm.ns, vfm.nl, src, a, decls))
                 emit_wat_arm_body(am.body_stmts, am.body, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, sidx)
                 wat_bind_pop(am.binds_head)
                 WAT_ARM_ENS = oens ; WAT_ARM_ENL = oenl ; WAT_ARM_VS = ovs ; WAT_ARM_VL = ovl
+                ct_members_set(tvm.up)
                 WAT_ARM_BINDS = obinds ; WAT_CFVAR_S = ocvs ; WAT_CFVAR_L = ocvl
                 push_str(sb, "    ) (else\n")
                 nopen = nopen + 1
@@ -7965,7 +7931,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
           ## mirroring the x86 `cx.tail = ov_tail and nx == 0`. An unfoldable condition (a `match typeinfo(T)`
           ## — needs the mono context the wat path lacks) emits a fail-loud `(unreachable)` (never silent).
           Stmt::CompIf(cc, th, el, nx) => {
-            cv := wat_comp_cond_fold(cc, src)
+            cv := wat_comp_cond_fold(cc, src, a)
             if cv == 1 { emit_wat_stmts(th, fn_head, nested, tail_value and not stmt_any(nx), sb, a, src, params_head, pcount, decls, bind_head, bind_base) }
             if cv == 0 { emit_wat_stmts(el, fn_head, nested, tail_value and not stmt_any(nx), sb, a, src, params_head, pcount, decls, bind_head, bind_base) }
             if cv < 0 { push_str(sb, "    (unreachable) (; comptime-if: unfoldable condition (needs mono context) ;)\n") }
@@ -8011,88 +7977,46 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
             }
             s = nx
           }
-          ## `comptime match typeinfo(T) { <Kind>(_) => …, _ => … }` (§8 mono) — fold on T's KIND inside a
-          ## mono INSTANCE (WAT_SUB active) and emit ONLY the matching arm's statements (or the `_` arm). An
-          ## inner `comptime match <scalar-kind>` keys off the SAME instance type (its scrutinee is ignored).
-          ## Outside an instance it is a fail-loud `(unreachable)` (never silent). Mirrors emit_a64_stmts.
+          ## `comptime match <typeinfo(X) | kind | v.payload> { … }` (Comptime §8.2) — emit ONLY the first arm
+          ## that names the scrutinee's case, with its type or kind binding bound for the body. A scrutinee
+          ## with no known case traps: no arm is right for it.
           Stmt::CompMatch(cmsc, cmah, cmnx) => {
-            if WAT_SUB_ITL == 0 { push_str(sb, "    (unreachable) (; comptime-match: needs mono context ;)\n") }
-            else {
-              kind := ct_type_kind(WAT_SUB_ITS, WAT_SUB_ITL, decls, src)
-              nkind := ct_scalar_num_kind(WAT_SUB_ITS, WAT_SUB_ITL, src)
-              mut chosen : Option(ptr(mut Arm)) = Option.None
-              mut cwild : Option(ptr(mut Arm)) = Option.None
-              mut carm : Option(ptr(mut Arm)) = cmah
-              loop {
-                match carm {
-                  Some(carmq) => {
-                    cam := deref(arm_p(carmq))
-                    if cam.wild != 0 { cwild = Option.Some(carmq) }
-                    else if ct_kind_of_name(src, cam.vs, cam.vl) == kind { chosen = Option.Some(carmq) }
-                    else if ct_num_kind_of_name(src, cam.vs, cam.vl) == nkind { chosen = Option.Some(carmq) }
-                    carm = cam.next
-                  }
-                  None => { break }
-                }
+            cmc := wat_match_case(cmsc, decls, src, a)
+            cmp := ct_reflect::ct_pick(cmc, cmah, src)
+            match cmp {
+              CtPick::Take(q) => {
+                am := deref(arm_p(q))
+                mut bf := CtBound(ns = 0, nl = 0, sort = CtBindSort.BTy, ts = 0, tl = 0, up = ct_bound_top())
+                if ct_reflect::ct_arm_bound(bf, cmc, q, decls, src) { ct_bound_set(Option(ptr(CtBound)).Some(ptr(bf))) }
+                emit_wat_stmts(am.body_stmts, fn_head, nested, tail_value and not stmt_any(cmnx), sb, a, src, params_head, pcount, decls, bind_head, bind_base)
+                ct_bound_set(bf.up)
               }
-              chosen = ast::arm_or(chosen, cwild)
-              match chosen {
-                Some(chosenq) => {
-                  cam2 := deref(arm_p(chosenq))
-                  emit_wat_stmts(cam2.body_stmts, fn_head, nested, tail_value and not stmt_any(cmnx), sb, a, src, params_head, pcount, decls, bind_head, bind_base)
-                }
-                None => {}
-              }
+              CtPick::NoArm => {}
+              CtPick::Unknown => { push_str(sb, "    (unreachable) (; comptime-match: the scrutinee is not comptime-known here ;)\n") }
             }
             s = cmnx
           }
-          ## `comptime for f in typeinfo(T).fields { body }` (§8 field-derive core) — UNROLL over the concrete
-          ## target struct's fields (from the explicit typeinfo argument, or a mono substitution): for each field, bind the comptime loop
-          ## context (WAT_CF_* = loop-var name / field name / field type) then emit the body once. Inside,
-          ## `v.(f)` (Expr::CompField) resolves to a field READ and `f.type` (a type-arg) to the field type.
-          ## Only for a STRUCT target (cisvar 1 = `.variants`, the match-arm unroll's job; tuple/array/
-          ## unresolved target stays fail-loud). Saved/restored (single-level). Mirrors emit_a64_stmts.
+          ## `comptime for f in typeinfo(X).<members> { body }` (Comptime §8.3) — emit the body once per member
+          ## of `X` in this instance, with `f` bound to that member (`lower_ctx::CtMember`), which is where
+          ## `v.(f)`, `f.type` and the descriptor parts read it. A variant loop also binds the comptime-variant
+          ## pattern `T.(v)`. A type without that member list stays a fail-loud trap.
           Stmt::CompFor(cvs, cvl, cisvar, cbody, cnx) => {
-            mut cfdone := false
-            mut cts := WAT_SUB_ITS
-            mut ctl := WAT_SUB_ITL
             cia := compfor_iter_arg(src, cvs, cvl)
-            if cia.n != 0 {
-              cts = cia.s
-              ctl = cia.n
-              if WAT_SUB_GPL != 0 and streq(src, cts, ctl, WAT_SUB_GPS, WAT_SUB_GPL) { cts = WAT_SUB_ITS ; ctl = WAT_SUB_ITL }
-              else if WAT_SUB_GPL2 != 0 and streq(src, cts, ctl, WAT_SUB_GPS2, WAT_SUB_GPL2) { cts = WAT_SUB_ITS2 ; ctl = WAT_SUB_ITL2 }
-              else if WAT_SUB_GPL3 != 0 and streq(src, cts, ctl, WAT_SUB_GPS3, WAT_SUB_GPL3) { cts = WAT_SUB_ITS3 ; ctl = WAT_SUB_ITL3 }
-            }
-            if ctl != 0 and cisvar == 0 {
-              cbn := base_type_name(src, cts, ctl)
-              csdi := struct_decl_of(decls, src, cbn.s, cbn.n)
-              if csdi >= 0 {
-                csd := deref(decl_get(decls, usize(csdi)))
-                ov_vs := WAT_CF_VAR_S ; ov_vl := WAT_CF_VAR_L
-                ov_fs := WAT_CF_FLD_S ; ov_fl := WAT_CF_FLD_L
-                ov_ts := WAT_CF_TY_S ; ov_tl := WAT_CF_TY_L
-                mut cfd := csd.fields_head
-                loop {
-                  match cfd {
-                    Some(cfdq) => {
-                      cfdd := deref(fld_p(cfdq))
-                      WAT_CF_VAR_S = cvs ; WAT_CF_VAR_L = cvl
-                      WAT_CF_FLD_S = cfdd.ns ; WAT_CF_FLD_L = cfdd.nl
-                      WAT_CF_TY_S = cfdd.ts ; WAT_CF_TY_L = cfdd.tl
-                      emit_wat_stmts(cbody, fn_head, nested, false, sb, a, src, params_head, pcount, decls, bind_head, bind_base)
-                      cfd = cfdd.next
-                    }
-                    None => { break }
-                  }
-                }
-                WAT_CF_VAR_S = ov_vs ; WAT_CF_VAR_L = ov_vl
-                WAT_CF_FLD_S = ov_fs ; WAT_CF_FLD_L = ov_fl
-                WAT_CF_TY_S = ov_ts ; WAT_CF_TY_L = ov_tl
-                cfdone = true
+            ct := wat_inst_type(src, cia.s, cia.n)
+            if ct_reflect::ct_has_members(ct.s, ct.n, decls, src, cisvar == 1) {
+              mut m := CtMember(vs = cvs, vl = cvl, named = false, ns = 0, nl = 0, k = 0, ts = 0, tl = 0, cs = ct.s, cl = ct.n, up = ct_members_top())
+              ov_s := WAT_CFVAR_S
+              ov_l := WAT_CFVAR_L
+              while ct_reflect::ct_member_load(m, decls, src, cisvar == 1, a) {
+                ct_members_set(Option(ptr(CtMember)).Some(ptr(m)))
+                if cisvar == 1 { WAT_CFVAR_S = m.ns ; WAT_CFVAR_L = m.nl }
+                emit_wat_stmts(cbody, fn_head, nested, false, sb, a, src, params_head, pcount, decls, bind_head, bind_base)
+                m.k += 1
               }
-            }
-            if not cfdone { push_str(sb, "    (unreachable) (; comptime-for fields: needs a struct mono instance ;)\n") }
+              ct_members_set(m.up)
+              WAT_CFVAR_S = ov_s
+              WAT_CFVAR_L = ov_l
+            } else { push_str(sb, "    (unreachable) (; comptime-for: the type has no such member list ;)\n") }
             s = cnx
           }
           ## #544 stage 1 — enumerated once #680/#660 made this `match` checked: a new variant is refused here.

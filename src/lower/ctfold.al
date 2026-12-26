@@ -41,6 +41,7 @@ stmt_p := ast::stmt_p
 (Arg, Decl, Expr, Param, Stmt) := ast
 (push_str, push_int) := strbuf
 (CSpan, LCtx, arg_expr_at, decl_at, var_name_span) := lower_ctx
+CtFact := ct_reflect::CtFact
 (base_type_name, ct_bind_depth, ct_bound_value, enum_decl_of, struct_decl_of, typearg_at) := lower_layout
 (EX_VALUE_DEPTH, RangeGuard, ct_bound_w, ct_range_arith, ct_range_guard, opt_i64_is_some, opt_i64_or, CT_UNROLL_BUDGET, ct_range_count, ct_range_w) := lower_layout
 ## moved to `lower_layout` so sema reads a `comptime for` header the way this lowering does (docs/ir-slice-1.md §8.4)
@@ -387,7 +388,7 @@ comptime_query_is_str_lit := fn(e : ptr(Expr)) -> bool {
   }
 }
 ## The supported scalar `v.(f)` projection inside a `comptime for f in typeinfo(S).fields` body.
-## The ordinary emitter already resolves this AST shape through the active `cf_*` context. The query
+## The ordinary emitter already resolves this AST shape through the active `CtMember` frame. The query
 ## mirror must use the same concrete field type, otherwise a valid projection is treated as unknown and
 ## every `compiles(v.(f))` answer becomes false. This helper is query-only: aggregate/str projections
 ## remain fail-loud in ordinary value position, while the capability query may compare their exact type
@@ -395,14 +396,16 @@ comptime_query_is_str_lit := fn(e : ptr(Expr)) -> bool {
 comptime_query_comp_field_type := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> CSpan {
   match deref(e) {
     Expr::CompField(base, idx) => {
-      if cx.cf_var_l == 0 { return CSpan(s = 0, n = 0) }
-      vn := var_name_span(idx)
-      if vn.n == 0 or not lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) { return CSpan(s = 0, n = 0) }
       bt := expr_type_span(base, cx)
       if bt.n == 0 { return CSpan(s = 0, n = 0) }
-      ft := field_type_span(cx.decls, cx.src, bt.s, bt.n, cx.cf_fld_s, cx.cf_fld_l, deref(cx.mar))
-      if ft.n == 0 { return CSpan(s = 0, n = 0) }
-      ft
+      mp := lower_ctx::ct_member_of_var(idx, cx.src)
+      match mp {
+        Some(q) => {
+          m := deref(lower_ctx::ct_mem_p(q))
+          if m.named { field_type_span(cx.decls, cx.src, bt.s, bt.n, m.ns, m.nl, deref(cx.mar)) } else { CSpan(s = m.ts, n = m.tl) }
+        }
+        None => { CSpan(s = 0, n = 0) }
+      }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
@@ -786,7 +789,9 @@ pub compfor_target_type := fn(cx : ptr(LCtx), vs : usize, vl : usize) -> CSpan {
                   gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
   ia := compfor_iter_arg(cx.src, vs, vl)
   if ia.n == 0 { return CSpan(s = cx.it_s, n = cx.it_l) }
-  guard_resolve_tp(ptr(cftp), cx.src, ia.s, ia.n)
+  ## a loop nested in another over `typeinfo(f.type)` iterates the outer member's type
+  ma := lower_ctx::ct_type_text(cx.src, ia.s, ia.n)
+  guard_resolve_tp(ptr(cftp), cx.src, ma.s, ma.n)
 }
 
 ## Write the SOURCE LINE containing byte offset `off` (with its newline) to stderr — the lean lower's
@@ -997,7 +1002,7 @@ pub comptime_reject_cond := fn(cond : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) 
 ## that model (and `!=` is its NEGATION — see `target_facet_eq`), and `verify.checked` folds to the
 ## current mode (`cx.vchk`: 1 checked / 0 inside `unchecked`). Everything structural — `size(X)`,
 ## `typeinfo(X).fields.len`, `match typeinfo(X) { <Kind>(_) => … }` — DELEGATES to the `when`-guard fold
-## helpers (`guard_size_operand` / `guard_field_count` / `guard_typeinfo_kind` over a `GuardTP` built
+## helpers (`guard_size_operand` / `guard_field_count` over a `GuardTP` built
 ## from this context's type-param bindings) rather than carrying a second, weaker evaluator: `comptime
 ## if` and `when` now fold the same predicates the same way, and both honour the `typeinfo(X)` ARGUMENT
 ## instead of assuming the instance type.
@@ -1010,6 +1015,9 @@ pub comptime_cond_eval := fn(cond : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) ->
                   gp2_s = cx.gp2_s, gp2_l = cx.gp2_l, its2 = cx.it2_s, itl2 = cx.it2_l,
                   gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
   tp := ptr(cetp)
+  ## `f.name == "x"` / `f.mutable` over a `comptime for` variable (Comptime §5.1).
+  mcf : CtFact = ct_reflect::ct_member_cond(cond, src)
+  match mcf { CtFact::CfYes => { return 1 }; CtFact::CfNo => { return 0 }; CtFact::CfOpen => {} }
   match deref(cond) {
     Expr::BoolLit(v) => { if v != 0 { return 1 } return 0 }
     Expr::Unchecked(inner) => { return comptime_cond_eval(inner, cx, a) }
@@ -1175,27 +1183,12 @@ pub comptime_cond_eval := fn(cond : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) ->
       return closed_cond_fold(cond, src)
     }
     Expr::Match(scrut, arms_head) => {
-      ## `match typeinfo(X) { <Kind>(_) => true; _ => false }` — a structural is-KIND test, folded by
-      ## the SCRUTINEE'S OWN argument `X` (resolved through the type-param bindings by
-      ## `guard_typeinfo_kind`), exactly as `guard_fold_inst`'s twin arm folds a `when` guard. The
-      ## first arm's variant name is the tested kind (`comptime_kind_of_name`); a match → the first
-      ## arm's value (`true`, so 1), else the wildcard (`false`, so 0). Powers `derive`'s type dispatch.
-      ##
-      ## Previously this arm ignored `typeinfo`'s ARGUMENT and keyed off `cx.it` alone, so at top level
-      ## (no instance) it deferred to -1 → NEITHER branch emitted, and inside an `A` instance
-      ## `typeinfo(B)` tested A. It also fired on ANY `match` whose first arm happened to be named
-      ## `Struct`/`Enum`/`Array`/`Scalar`; a non-`typeinfo(<type>)` scrutinee now folds to -1.
-      k := guard_typeinfo_kind(scrut, tp, cx.decls, src, a)
-      if k < 0 { return -1 }
-      am := deref(arm_p(ast::arm_at(arms_head, "ctfold: comptime match has no arms")))
-      if am.vl != 0 {
-        want := sema::sema_comptime_kind_of_name(src, am.vs, am.vl)
-        if want >= 0 {
-          if k == want { return 1 }
-          return 0
-        }
-      }
-      return -1
+      ## `match typeinfo(X) { … }` — the value of the arm the case selects (`comptime_match_case`, the one
+      ## the statement form uses), folded by this same evaluator. The first arm's name used to decide alone:
+      ## it answered `true` for that case and `false` for every other, whatever the arms' values were.
+      ct := comptime_match_case(scrut, cx, a)
+      mt := ct_reflect::ct_pick_case_value(ct, arms_head, src)
+      match mt { Some(v) => { return comptime_cond_eval(v, cx, a) }; None => { return -1 } }
     }
     Expr::Num | Expr::If | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref
       | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
@@ -1357,42 +1350,7 @@ comptime_range_typeinfo_arg := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Aren
   mut scrut := base
   inner := sema::expr_field_base(base)
   if unchecked bitcast(usize, inner) != 0 { scrut = inner }
-  guard_typeinfo_arg_type(scrut, ptr(tp), cx.src, a)
-}
-
-## The typeinfo member count used by a `comptime for` RANGE bound. This is deliberately shared by
-## arrays, tuples, structs, and enums so the selected type's count cannot drift from the CompFor path.
-## -1 means the expression names a type with no countable typeinfo member.
-comptime_typeinfo_count := fn(ts : usize, tl : usize, cx : ptr(LCtx)) -> i64 {
-  if tl == 0 { return 0 - 1 }
-  if str_at((cx.src + ts), 1) == "[" { return i64(parse_arr_len(cx.src, ts, tl)) }
-  bnt := base_type_name(cx.src, ts, tl)
-  sd := struct_decl_of(cx.decls, cx.src, bnt.s, bnt.n)
-  if sd >= 0 {
-    sdd : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(sd))))
-    mut fc := 0
-    mut f := sdd.fields_head
-    loop { match f { Some(fq) => { fc = fc + 1 ; f = deref(fld_p(fq)).next }; None => { break } } }
-    return i64(fc)
-  }
-  ed := enum_decl_of(cx.decls, cx.src, bnt.s, bnt.n)
-  if ed >= 0 {
-    edd : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(ed))))
-    mut vc := 0
-    mut vf := edd.fields_head
-    loop { match vf { Some(vfq) => { vc = vc + 1 ; vf = deref(fld_p(vfq)).next }; None => { break } } }
-    return i64(vc)
-  }
-  if str_at((cx.src + ts), 1) == "(" {
-    mut cc := 0
-    mut going := true
-    while going {
-      ca := typearg_at(cx.src, ts, 0, cc)
-      if ca.n == 0 { going = false } else { cc = cc + 1 }
-    }
-    return i64(cc)
-  }
-  0 - 1
+  guard_typeinfo_arg_type(scrut, ptr(tp), cx.decls, cx.src, a)
 }
 
 ## Evaluate a `comptime for` RANGE bound to a compile-time integer. A `typeinfo(X).n` / `.len` bound
@@ -1447,8 +1405,7 @@ comptime_range_bound_at := fn(e : ptr(Expr), cx : ptr(LCtx), hops : i64, chk : b
       fnm := str_at((cx.src + ffs), ffl)
       if fnm == "n" or fnm == "len" {
         rt := comptime_range_typeinfo_arg(fb, cx, deref(cx.mar))
-        cnt := comptime_typeinfo_count(rt.s, rt.n, cx)
-        if cnt >= 0 { r = Option(i64).Some(cnt) }
+        r = lower_layout::type_member_count(rt.s, rt.n, cx.decls, cx.src)
       }
     }
     Expr::Bin(op, l, rr) => {

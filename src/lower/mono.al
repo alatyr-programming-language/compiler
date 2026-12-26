@@ -30,6 +30,8 @@ local_type_span := ast::local_type_span
 param_any := ast::param_any
 (CSpan, arg_expr_at, decl_at, var_name_span) := lower_ctx
 (base_type_name, enum_decl_of, enum_inst_words, struct_decl_of, struct_words, typearg_at) := lower_layout
+(CtMember, ct_members_top, ct_members_set, CtBindSort, CtBound, ct_bound_top, ct_bound_set) := lower_ctx
+(CtPick) := ct_reflect
 
 
 ## The declared TYPE span of a local named `[ns2, nl2)` — scan the block `head` for its `name : T = …`
@@ -490,13 +492,11 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         ## program merely comparing two `Slice(T)` PARAMS failed to BUILD. Mirrors the operator-routing
         ## precedence skip on the same line.
         if lty.n != 0 and rty.n != 0 and collect_ty_is_slice(src, lty.s, lty.n) == false and operator_decl_idx(decls, src, i64(op), lty.s, lty.n, a) < 0 {
-          if op == 20 or op == 28 {
-            gie := derive_cmp_decl(decls, src, false)
-            if gie >= 0 { add_inst(insts, src, usize(gie), lty.s, lty.n, 0, 0, 0, 0) }
-          } else {
-            gil := derive_cmp_decl(decls, src, true)
-            if gil >= 0 { add_inst(insts, src, usize(gil), lty.s, lty.n, 0, 0, 0, 0) }
-          }
+          ## `Option` of `o1 == Option.Some(1)` is recorded with its argument, as the emitter names it. The
+          ## emitter refuses a comparison whose type argument is not read, so that one records nothing.
+          full := lower::static_type::enum_type_full(lty, l, r, decls, src, a, insts.arena)
+          gi := derive_cmp_decl(decls, src, not (op == 20 or op == 28))
+          if gi >= 0 and not lower::static_type::enum_type_open(full, decls, src) { add_inst(insts, src, usize(gi), full.s, full.n, 0, 0, 0, 0) }
         }
       }
     }
@@ -512,8 +512,11 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         match arm {
           Some(armq) => {
             am := deref(arm_p(armq))
+            mut fr := TmplArm(arm = armq, up = COLLECT_TMPL)
+            if am.wild == 2 or am.wild == 3 { COLLECT_TMPL = Option(ptr(TmplArm)).Some(ptr(fr)) }
             collect_insts_expr(am.body, insts, decls, src, a, penv)
             collect_insts_stmts(am.body_stmts, insts, decls, src, a, penv)
+            COLLECT_TMPL = fr.up
             arm = am.next
           }
           None => { break }
@@ -572,9 +575,22 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         ## IMPLICIT type-arg (`hash(key)` — T omitted): the call passes only value args. Infer T from
         ## the value arg's declared type in the enclosing params; the worklist substitutes K→concrete.
         gdc : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
+        mut it_known := false
         if ntpc == 1 and gdc.arity != 0 and nargs == gdc.arity - ntpc {
           it := infer_implicit_pre(gi, args_head, penv, decls, src, a)
-          if it.n != 0 { ta = it }
+          if it.n != 0 { ta = it; it_known = true }
+          else if takes_bare_tparam(gdc, src) {
+            ## The emitter names this call's instance after the argument's type or refuses the call, never
+            ## after the value's name, so an instance tagged `w` for `k(w)` is one nothing calls.
+            ta = bare_value_targ(gdc, args_head, decls, src, a)
+            it_known = ta.n != 0
+          }
+          ## `Option` of `k(Option.Some(1))` is recorded with its argument, as the emitter names it
+          if it_known and takes_bare_tparam(gdc, src) {
+            e0 := arg_expr_at(args_head, 0, a)
+            e1 := if nargs > 1 { arg_expr_at(args_head, 1, a) } else { e0 }
+            ta = lower::static_type::enum_type_full(ta, e0, e1, decls, src, a, insts.arena)
+          }
         }
         ## IMPLICIT UFCS on a 2-or-3-type-param method — MIRROR the emit side exactly so the collected
         ## instance's label matches the emitted call. `r.unwrap()`/`r.ok()`/`r.unwrap_or(d)` take BOTH
@@ -603,7 +619,16 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
             ta3 = e2
           }
         }
-        add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n)
+        ## A call in a comptime loop's body, or on the payload of a comptime variant arm, whose type
+        ## argument is not known here records nothing: the instance would be tagged with a value's name.
+        ## Nor does any call that omits its type argument and gives none to read (`eq(o.i, o.i)`): the emitter
+        ## names the instance after the type it reads there, so an instance without a type is one nothing
+        ## calls. A WRITTEN argument without a text (`k(((u64, u64), u64))`) is recorded: that instance is
+        ## where the refusal is given.
+        inferred := gdc.arity != 0 and nargs + ntpc == gdc.arity
+        unknown := ta.n == 0 or (inferred and ntpc == 1 and not it_known)
+        dead := inferred and ta.n == 0
+        if not dead and not (unknown and (COLLECT_LOOPS or tmpl_payload_name(src, ta.s, ta.n))) { add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n) }
       }
       mut g : Option(ptr(mut Arg)) = args_head
       loop {
@@ -687,6 +712,147 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
   }
 }
 
+## The comptime variant arms `T.(v)(p)` (a `comptime for` template, or an arm under one) the walk is
+## inside of, innermost first. The payload type of `p` differs per variant, so no type is known here for a
+## call on it; `collect_program_into` instantiates an enclosing generic once per payload type.
+TmplArm := struct { arm : ptr(mut Arm), up : Option(ptr(TmplArm)) }
+mut COLLECT_TMPL : Option(ptr(TmplArm)) = Option.None
+## Is `[s, s+n)` the name an enclosing comptime variant arm binds its payload to?
+tmpl_payload_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  mut c : Option(ptr(TmplArm)) = COLLECT_TMPL
+  loop {
+    match c {
+      Some(q) => {
+        fr := deref(q)
+        am := deref(arm_p(fr.arm))
+        mut b : Option(ptr(mut Bind)) = am.binds_head
+        loop {
+          match b {
+            Some(bq) => {
+              if lower_ctx::streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), s, n) { return true }
+              b = ast::bnd_next(bq)
+            }
+            None => { break }
+          }
+        }
+        c = fr.up
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## Does the generic `d` take its type parameter as the type of a value parameter (`v : T`), and nowhere
+## inside another type (`o : Option(T)`, `a : [T; 4]`)?
+pub takes_bare_tparam := fn(d : Decl, src : ptr(u8)) -> bool {
+  tp := tparam_name_of(d, src)
+  mut bare := false
+  mut c := d.params_head
+  loop {
+    match c {
+      Some(q) => {
+        pm := deref(ast::param_p(q))
+        if param_type_has_tparam(src, pm.ts, pm.tl, tp.s, tp.n) { return false }
+        if lower_ctx::streq(src, pm.ts, pm.tl, tp.s, tp.n) {
+          if ast::param_is_array(pm) { return false }
+          bare = true
+        }
+        c = pm.next
+      }
+      None => { break }
+    }
+  }
+  bare
+}
+## The name of the (last) type parameter of `d`, as `infer_implicit_pre` takes it.
+tparam_name_of := fn(d : Decl, src : ptr(u8)) -> CSpan {
+  mut r := CSpan(s = 0, n = 0)
+  mut c := d.params_head
+  loop {
+    match c {
+      Some(q) => {
+        pm := deref(ast::param_p(q))
+        if str_at((src + pm.ts), pm.tl) == "type" { r = CSpan(s = pm.ns, n = pm.nl) }
+        c = pm.next
+      }
+      None => { break }
+    }
+  }
+  r
+}
+## The static type of the first argument of `d`'s bare `v : T` parameters that has one, else empty.
+bare_value_targ := fn(d : Decl, args_head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  tp := tparam_name_of(d, src)
+  mut j : usize = 0
+  mut c := d.params_head
+  loop {
+    match c {
+      Some(q) => {
+        pm := deref(ast::param_p(q))
+        if str_at((src + pm.ts), pm.tl) != "type" {
+          if lower_ctx::streq(src, pm.ts, pm.tl, tp.s, tp.n) {
+            v := lower::static_type::value_type(arg_expr_at(args_head, j, a), decls, src, a)
+            t := lower_ctx::ct_type_text(src, v.s, v.n)
+            ## `w : f.type` outside its loop's walk names no type yet
+            if t.n != 0 and not (t.n > 5 and str_at((src + t.s + t.n - 5), 5) == ".type") { return t }
+          }
+          j += 1
+        }
+        c = pm.next
+      }
+      None => { break }
+    }
+  }
+  CSpan(s = 0, n = 0)
+}
+## `X` of the `typeinfo(X)` a collected loop or match reads, in the instance whose body is walked: a type
+## parameter is that instance's argument (`COLLECT_TP`), any other spelling itself.
+collect_resolve := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  match COLLECT_TP {
+    Some(tp) => { return guard_resolve_tp(tp, src, s, n) }
+    None => { return CSpan(s = s, n = n) }
+  }
+}
+## The body of `comptime for f in typeinfo(X).<members>`, walked once per member with `f` bound to it, as
+## every emitter unrolls it: a call to ANOTHER generic at `f.type` needs one instance per member type
+## (#2372). An array's elements share one type, so one walk covers them all.
+collect_comp_for := fn(vs : usize, vl : usize, variants : bool, body : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
+  ia := lower_layout::compfor_iter_arg(src, vs, vl)
+  tx := lower_ctx::ct_type_text(src, ia.s, ia.n)
+  t := collect_resolve(src, tx.s, tx.n)
+  mut m := CtMember(vs = vs, vl = vl, named = false, ns = 0, nl = 0, k = 0, ts = 0, tl = 0, cs = t.s, cl = t.n, up = ct_members_top())
+  while ct_reflect::ct_member_load(m, decls, src, variants, a) {
+    ct_members_set(Option(ptr(CtMember)).Some(ptr(m)))
+    collect_insts_stmts(body, insts, decls, src, a, penv)
+    m.k += 1
+    if str_at((src + t.s), 1) == "[" { break }
+  }
+  ct_members_set(m.up)
+}
+## Inside a member's walk a `comptime match` has one arm for that member, and only that arm is emitted: walk
+## it with its bindings and answer true. False when this is no such walk or the case is not known; the
+## caller then walks every arm.
+collect_picked_arm := fn(scrut : ptr(Expr), arms : Option(ptr(mut Arm)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) -> bool {
+  if not COLLECT_LOOPS { return false }
+  tx := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
+  t := collect_resolve(src, tx.s, tx.n)
+  c := ct_reflect::ct_case(scrut, t.s, t.n, decls, src, a)
+  p := ct_reflect::ct_pick(c, arms, src)
+  match p {
+    CtPick::Take(q) => {
+      am := deref(arm_p(q))
+      mut f := CtBound(ns = 0, nl = 0, sort = CtBindSort.BTy, ts = 0, tl = 0, up = ct_bound_top())
+      if ct_reflect::ct_arm_bound(f, c, q, decls, src) { ct_bound_set(Option(ptr(CtBound)).Some(ptr(f))) }
+      collect_insts_stmts(am.body_stmts, insts, decls, src, a, penv)
+      ct_bound_set(f.up)
+      return true
+    }
+    CtPick::NoArm => { return true }
+    CtPick::Unknown => { return false }
+  }
+}
+
 ## Walk a body statement list, recording every generic-fn call's instantiation (recursing
 ## into nested branch/arm/loop statement lists). Mirrors `emit_rodata_stmts`.
 pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
@@ -751,7 +917,10 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
               match arm {
                 Some(armq) => {
                   am := deref(arm_p(armq))
+                  mut fr := TmplArm(arm = armq, up = COLLECT_TMPL)
+                  if am.wild == 2 or am.wild == 3 { COLLECT_TMPL = Option(ptr(TmplArm)).Some(ptr(fr)) }
                   collect_insts_stmts(am.body_stmts, insts, decls, src, a, penv)
+                  COLLECT_TMPL = fr.up
                   arm = am.next
                 }
                 None => { break }
@@ -770,18 +939,21 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
             collect_insts_stmts(celse, insts, decls, src, a, penv)
             s = nx
           }
-          ## SKIP the comptime-for body here — collecting it with `f.type` UNRESOLVED would seed a bogus
-          ## tagless `<gi>__` instance. The mono worklist instantiates the per-field-type instances instead
-          ## (with the concrete field type), so the emit-side unroll finds them defined.
-          Stmt::CompFor(cvs, cvl, civ, cb, nx) => { s = nx }
-          ## SKIP the range body here too (like CompFor): a `comptime for i in 0 .. typeinfo(T).n` body
-          ## (derive's tuple/array fold) references the loop var + `v.(i)` with `i` UNRESOLVED, so collecting
-          ## it would seed bogus tagless instances → a mono-worklist explosion. The emit-side unroll (with
-          ## `i` a concrete constant) collects the real per-iteration instances; a range body with literal
-          ## bounds + generic calls is rare and its instances are reached transitively.
-          Stmt::CompForRange(crvs, crvl, crlo, crhi, crb, nx) => { s = nx }
+          ## A comptime loop's body is collected in its own walk (`COLLECT_LOOPS`), once per member with
+          ## the loop variable bound: `f.type` has no type before that, and an instance of it would be bogus.
+          Stmt::CompFor(cvs, cvl, civ, cb, nx) => {
+            if COLLECT_LOOPS { collect_comp_for(cvs, cvl, civ == 1, cb, insts, decls, src, a, penv) } else { COLLECT_SAW_LOOP = true }
+            s = nx
+          }
+          ## The counter of a range loop has no value here, so its body is walked once, and a call whose type
+          ## argument hangs on the counter records nothing (`COLLECT_LOOPS` in the `Call` arm above).
+          Stmt::CompForRange(crvs, crvl, crlo, crhi, crb, nx) => {
+            if COLLECT_LOOPS { collect_insts_stmts(crb, insts, decls, src, a, penv) } else { COLLECT_SAW_LOOP = true }
+            s = nx
+          }
           Stmt::CompMatch(cmsc, cmah, nx) => {
             mut car : Option(ptr(mut Arm)) = cmah
+            if collect_picked_arm(cmsc, cmah, insts, decls, src, a, penv) { car = Option.None }
             loop { match car { Some(carq) => { cam := deref(arm_p(carq)); collect_insts_stmts(cam.body_stmts, insts, decls, src, a, penv); car = cam.next }; None => { break } } }
             s = nx
           }

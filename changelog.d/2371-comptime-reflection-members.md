@@ -1,0 +1,16 @@
+- **Comptime reflection reads the right member on every backend.** A `comptime for` variable keeps its own
+  member inside a nested loop (#2371); a loop may call another generic at each member's type (#2372);
+  `f.name` is a comptime `str` in a comparison, and on x86_64 as a value too, where the other backends still
+  trap (#2373); `typeinfo(f.type)` is the member's type in a comptime `match` (#2374).
+- **A comptime `match` used as a condition is the value of the first arm that covers the type** (#2367). A
+  negated test, a wildcard and an arm below the first one came out inverted.
+- **`typeinfo(X).fields.len`, `.variants.len` and `.n` are the count in value position too** (#2397), where
+  x86_64 answered 0. A written type with no member list is refused with a located diagnostic.
+- **`fmt` keeps the payload bindings of a comptime `match` arm** (#2374). It rewrote `Scalar(b, k) =>` to
+  `Scalar =>`, which left the arm's body naming variables nothing binds.
+- **A comptime `match` never picks an arm for a type the compiler did not read** (#2374). `typeinfo(typeof(v))`
+  of a parameter, a local or a payload and an alias of a tuple or an array are resolved; a scrutinee that is
+  not comptime-known is refused with a located diagnostic instead of taking the `_` arm.
+- **`==` on a generic enum value built without its type arguments compares the payload at its own type**
+  (`a := Option.Some(C.Red)`). A pointer payload, and one wider than a word, are refused with a located
+  diagnostic: spell the type (`a : Option(str) = …`).

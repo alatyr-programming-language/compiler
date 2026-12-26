@@ -27,7 +27,7 @@ fld_p := ast::fld_p
 fld_at := ast::fld_at
 (Decl, Expr, FieldDecl, local_is_uninit, local_type_span) := ast
 (push_str, push_int) := strbuf
-(CSpan, LCtx, arg_expr_at, decl_at, num_lit_value, var_name_span) := lower_ctx
+(CSpan, LCtx, arg_expr_at, ct_name_read, decl_at, num_lit_value, var_name_span) := lower_ctx
 (eff_field_wsize, enum_decl_of, enum_elem_words, enum_inst_words, field_align_attr, field_byte_size, field_endian_attr, field_offset_attr, field_word_offset, field_words, is_niche_folded, is_packed, is_packed_aggregate, is_union_decl, is_view_type, layout_copy_nsteps, layout_copy_step, layout_kind, layout_kind_is_byte, layout_struct_is_word_stored, packed_field_byte_offset, packed_field_endian, packed_struct_bytes, round_up_to, scalar_byte_size, standard_field_byte_offset, standard_struct_bytes, std_array_elem_byte_tier, std_copy_image_bytes, std_copy_kind, std_struct_has_direct_byte_layout, std_struct_is_byte_writable, std_struct_is_word_granular, struct_decl_of, struct_words, subst_field_ty, variant_index) := lower_layout
 ## SIBLING children, reached by an EXPLICIT qualified path (Modules §4) — never by a bare name. Each
 ## of these was a bare name while the arms lived in `src/lower.al` and the ancestor chain answered;
@@ -2858,6 +2858,10 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     ## a `name := "…"` binding stores the {ptr, len} pair into the str local's slots
     base := slot_of(cx.slots, cx.src, ns, nl2)
     emit_str_assign(v, base, sb)
+  } else if ct_name_read(v, cx.src) {
+    ## a `name := f.name` binding in a comptime loop: the member's name is a comptime `str` (#2373).
+    base := slot_of(cx.slots, cx.src, ns, nl2)
+    emit_pair_field_store(v, base, sb, cx, a, nl)
   } else if is_strat_call(v, cx.decls, cx.src) {
     ## a `name := str_at(base, len)` binding materializes the view's {ptr, len} pair and stores
     ## it into the str local's slots (the same layout as a literal / `sub` binding).
