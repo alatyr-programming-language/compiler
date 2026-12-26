@@ -17,8 +17,6 @@ aarch64	test/accept_ann_brand_and_generic.al	run/133	#1197
 aarch64	test/accept_ann_call_overloaded.al	assemble/1	#1206
 aarch64	test/accept_ann_global_conforming.al	run/133	#1200
 aarch64	test/accept_ann_str_binding.al	run/133	#1184
-aarch64	test/accept_brand_array_param.al	run/133	#1197
-aarch64	test/accept_brand_array_result_legal.al	run/133	#1197
 aarch64	test/accept_brand_module_array_legal.al	run/133	#1197
 aarch64	test/accept_brand_payload_components.al	run/133	#1197
 aarch64	test/accept_brand_unrefused_sinks.al	run/133	#1197
@@ -92,7 +90,6 @@ aarch64	test/codec_nullary_enum_call_payload.al	run/133	#577
 aarch64	test/codec_slice_payload.al	run/133	#1188
 aarch64	test/compiles_query.al	run/133	#1193
 aarch64	test/compiles_type_mismatch.al	run/133	#1193
-aarch64	test/compound_assign_place_deep.al	run/133	#1194
 aarch64	test/comptime_if_facts.al	run/133	#1193
 aarch64	test/comptime_resolves_args.al	run/133	#1193
 aarch64	test/comptime_typeinfo_arg.al	run/133	#1193
@@ -339,7 +336,6 @@ aarch64	test/issue1913_alloc_elided.al	run/133	#2154
 aarch64	test/issue1914_named_alloc.al	run/133	#2154
 aarch64	test/issue1979_ambient_type_controls.al	run/133	#577
 aarch64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
-aarch64	test/issue1981_slot_controls.al	run/139	#2317
 aarch64	test/issue1995_ptr_bool_elem.al	run/133	#1188
 aarch64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
 aarch64	test/issue2193_loop_value_body.al	run/133	#1202
@@ -442,8 +438,6 @@ aarch64	test/nested_option.al	run/133	#1191
 aarch64	test/nested_option_call.al	run/133	#577
 aarch64	test/nested_option_literal.al	run/133	#577
 aarch64	test/nested_option_result.al	run/133	#577
-aarch64	test/nested_tuple_bracket.al	run/133	#1194
-aarch64	test/nested_tuple_dot.al	run/133	#1194
 aarch64	test/omap_ops.al	run/133	#1200
 aarch64	test/omap_str_value_roundtrip.al	run/133	#1200
 aarch64	test/omap_struct_value.al	run/133	#1200
@@ -631,8 +625,6 @@ aarch64	test/thread_spawn.al	run/133	#1200
 aarch64	test/tuple_array_eq.al	run/133	#1192
 aarch64	test/tuple_enum_later.al	run/133	#1190
 aarch64	test/tuple_mixed_size.al	run/133	#713
-aarch64	test/tuple_nested_index.al	run/133	#1194
-aarch64	test/tuple_nested_index_legacy.al	run/133	#1194
 aarch64	test/tuple_param_mixed.al	run/133	#1194
 aarch64	test/tuple_sret_wide_return.al	run/133	#1191
 aarch64	test/twice_capture.al	run/133	#1196
@@ -685,8 +677,6 @@ riscv64	test/accept_ann_brand_and_generic.al	run/133	#1197
 riscv64	test/accept_ann_call_overloaded.al	assemble/1	#1206
 riscv64	test/accept_ann_global_conforming.al	run/133	#1200
 riscv64	test/accept_ann_str_binding.al	run/133	#1184
-riscv64	test/accept_brand_array_param.al	run/133	#1197
-riscv64	test/accept_brand_array_result_legal.al	run/133	#1197
 riscv64	test/accept_brand_module_array_legal.al	run/133	#1197
 riscv64	test/accept_brand_payload_components.al	run/133	#1197
 riscv64	test/accept_brand_unrefused_sinks.al	run/133	#1197
@@ -760,7 +750,6 @@ riscv64	test/codec_nullary_enum_call_payload.al	run/133	#577
 riscv64	test/codec_slice_payload.al	run/133	#1188
 riscv64	test/compiles_query.al	run/133	#1193
 riscv64	test/compiles_type_mismatch.al	run/133	#1193
-riscv64	test/compound_assign_place_deep.al	run/133	#1191
 riscv64	test/comptime_if_facts.al	run/133	#1193
 riscv64	test/comptime_resolves_args.al	run/133	#1193
 riscv64	test/comptime_typeinfo_arg.al	run/133	#1189
@@ -1009,7 +998,6 @@ riscv64	test/issue1913_alloc_elided.al	run/133	#2154
 riscv64	test/issue1914_named_alloc.al	run/133	#2154
 riscv64	test/issue1979_ambient_type_controls.al	run/133	#577
 riscv64	test/issue1981_local_enum_named_like_generic.al	run/133	#1200
-riscv64	test/issue1981_slot_controls.al	run/139	#2317
 riscv64	test/issue1995_ptr_bool_elem.al	run/133	#1188
 riscv64	test/issue2031_sret_dst_arg_alias.al	run/9	#2031
 riscv64	test/issue2193_loop_value_body.al	run/133	#1202
@@ -1114,8 +1102,6 @@ riscv64	test/nested_option_call.al	run/133	#577
 riscv64	test/nested_option_literal.al	run/133	#577
 riscv64	test/nested_option_result.al	run/133	#577
 riscv64	test/nested_struct_global.al	run/133	#1189
-riscv64	test/nested_tuple_bracket.al	run/133	#1191
-riscv64	test/nested_tuple_dot.al	run/133	#1191
 riscv64	test/omap_ops.al	run/133	#1200
 riscv64	test/omap_str_value_roundtrip.al	run/133	#1200
 riscv64	test/omap_struct_value.al	run/133	#1200
@@ -1300,8 +1286,6 @@ riscv64	test/thread_spawn.al	run/133	#1200
 riscv64	test/tuple_array_eq.al	run/133	#1192
 riscv64	test/tuple_enum_later.al	run/133	#1190
 riscv64	test/tuple_mixed_size.al	run/133	#713
-riscv64	test/tuple_nested_index.al	run/133	#1191
-riscv64	test/tuple_nested_index_legacy.al	run/133	#1191
 riscv64	test/tuple_param_mixed.al	run/133	#1194
 riscv64	test/tuple_sret_wide_return.al	run/133	#1191
 riscv64	test/twice_capture.al	run/133	#1196
@@ -1354,8 +1338,6 @@ wasm	test/accept_ann_brand_and_generic.al	run/134	#1197
 wasm	test/accept_ann_call_overloaded.al	assemble/1	#1206
 wasm	test/accept_ann_global_conforming.al	run/134	#1200
 wasm	test/accept_ann_str_binding.al	run/134	#1184
-wasm	test/accept_brand_array_param.al	run/134	#1197
-wasm	test/accept_brand_array_result_legal.al	run/134	#1197
 wasm	test/accept_brand_module_array_legal.al	run/134	#1197
 wasm	test/accept_brand_payload_components.al	run/134	#1197
 wasm	test/accept_brand_unrefused_sinks.al	run/134	#1197
@@ -1428,7 +1410,6 @@ wasm	test/codec_nullary_enum_call_payload.al	run/134	#1190
 wasm	test/codec_slice_payload.al	run/134	#1188
 wasm	test/compiles_query.al	run/134	#1193
 wasm	test/compiles_type_mismatch.al	run/134	#1193
-wasm	test/compound_assign_place_deep.al	run/134	#1188
 wasm	test/comptime_enum_eq.al	run/134	#1190
 wasm	test/comptime_if_facts.al	run/134	#1193
 wasm	test/comptime_resolves_args.al	run/134	#1193
@@ -1782,8 +1763,6 @@ wasm	test/nested_option_call.al	run/134	#1190
 wasm	test/nested_option_literal.al	run/134	#1190
 wasm	test/nested_option_result.al	run/134	#1190
 wasm	test/nested_struct_global.al	run/134	#1204
-wasm	test/nested_tuple_bracket.al	run/134	#1191
-wasm	test/nested_tuple_dot.al	run/134	#1191
 wasm	test/omap_ops.al	run/134	#1186
 wasm	test/omap_str_value_roundtrip.al	run/134	#1186
 wasm	test/omap_struct_value.al	run/134	#1186
@@ -1966,8 +1945,6 @@ wasm	test/thread_spawn.al	run/134	#1200
 wasm	test/tuple_array_eq.al	run/134	#1192
 wasm	test/tuple_enum_later.al	run/134	#1190
 wasm	test/tuple_mixed_size.al	run/134	#713
-wasm	test/tuple_nested_index.al	run/134	#1191
-wasm	test/tuple_nested_index_legacy.al	run/134	#1191
 wasm	test/tuple_param_mixed.al	run/134	#1194
 wasm	test/tuple_sret_wide_return.al	run/134	#1191
 wasm	test/twice_capture.al	run/134	#1195
