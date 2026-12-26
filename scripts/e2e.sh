@@ -8644,6 +8644,19 @@ main := fn() -> i64 {
   return 42
 }
 AL
+  ## `defer` keeps the called function on the legacy emitter, which has no convention for an array result: no
+  ## caller may read one from it, directly or through another function.
+  cat > "$d/ir_array_result_legacy_callee.al" <<'AL'
+note := fn() { q : u64 = 1 }
+w3 := fn(b : u64) -> [u64; 3] { defer note(); [b, b + 1, b + 2] }
+main := fn() -> u64 { a : [u64; 3] = w3(3); a[0] * 10 + a[2] + 7 }
+AL
+  cat > "$d/ir_array_result_legacy_forward.al" <<'AL'
+note := fn() { q : u64 = 1 }
+w3 := fn(b : i8) -> [i8; 3] { defer note(); [b, 1, b] }
+v3 := fn(b : i8) -> [i8; 3] { w3(b) }
+main := fn() -> u64 { a : [i8; 3] = v3(20); u64(a[0]) + u64(a[1]) + u64(a[2]) + 1 }
+AL
   cat > "$d/ir_nested_tuple.al" <<'AL'
 main := fn() -> i64 {
   mut t := (10, (99, 88))
@@ -8670,6 +8683,8 @@ AL
   check_ir_took ir_byte_result build b16 sb relay fwd one viab main
   run_x86 ir_word_array_result 42
   check_ir_took ir_word_array_result words wide main
+  build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
+  build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
   run_x86 ir_nested_tuple 42
   check_ir_took ir_nested_tuple main
 }
