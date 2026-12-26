@@ -7911,6 +7911,173 @@ EOF
   run issue2371_nested_comptime_for 42
   check_ir_took issue2371_nested_comptime_for main pairs__issue2371_nested_comptime_for__In hidden__issue2371_nested_comptime_for__In
 }
+## #2371 #2372 #2373 #2374 #2397: comptime reflection over a type's members, where the shared IR does not
+## build every function yet. Held here and not in test/: an instance that stays with the legacy emitter would
+## raise the corpus ceiling of scripts/ir_census.x86legacy.baseline.
+comptime_reflect_held_test() {
+  local d="$T/comptime_reflect_held_test" n
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL comptime_reflect_held_test: scratch"; fail=1; return; }
+  cat > "$d/comptime_loop_nested_members.al" <<'EOF'
+## #2371, Comptime §5.1/§8.3 — a comptime loop's variable keeps its own member inside a nested loop. Every
+## backend kept one slot for "the current member", so `f` read inside the inner loop was `g`'s member.
+## Each function writes one digit per (outer, inner) pair, so a mixed-up binding changes the number.
+In := struct { a : u64, mut b : u64 }
+Out := struct { p : In, q : In }
+E := enum { A, B }
+## The names (1221), the `mut` flags (2211) and the values (111222) of the OUTER member, read inside.
+outer := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime for g in typeinfo(T).fields {
+      if f.name == g.name { r = r * 10 + 1 } else { r = r * 10 + 2 }
+    }
+  }
+  comptime for f in typeinfo(T).fields {
+    comptime for g in typeinfo(T).fields {
+      if f.mutable { r = r * 10 + 1 } else { r = r * 10 + 2 }
+    }
+  }
+  comptime for f in typeinfo(T).fields {
+    comptime for g in typeinfo(T).fields { r = r * 10 + v.(f) }
+    r = r * 10 + v.(f)
+  }
+  r
+}
+## An inner loop over the OUTER member's own type.
+types := fn(T : type) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime for g in typeinfo(f.type).fields { r = r * 10 + 1 }
+    r = r * 10 + 2
+  }
+  r
+}
+variants := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).variants {
+    comptime for g in typeinfo(T).variants {
+      if f.name == g.name { r = r * 10 + 1 } else { r = r * 10 + 2 }
+    }
+  }
+  r
+}
+main := fn() -> u64 {
+  i := In(a = 1, b = 2)
+  if outer(In, i) != 12212211111222 { return 1 }
+  if types(Out) != 112112 { return 2 }
+  if variants(E, E.A) != 1221 { return 3 }
+  42
+}
+EOF
+  cat > "$d/comptime_loop_implicit_generic.al" <<'EOF'
+## #2372, Comptime §3.3/§5.4 — a comptime loop calls a generic and leaves its type argument out: it is the
+## member's type, inferred from the projection `v.(f)`.
+P := struct { x : u64, y : u8, z : bool }
+one := fn(T : type, v : T) -> u64 { comptime if T == bool { return 100 } else { return u64(v) } }
+total := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields { r = r + one(v.(f)) }
+  r
+}
+main := fn() -> u64 {
+  if total(P, P(x = 7, y = 35, z = true)) != 142 { return 1 }
+  42
+}
+EOF
+  cat > "$d/comptime_field_name_compare.al" <<'EOF'
+## #2373, Comptime §5.1 — `f.name` is a comptime `str`: a comparison with it is decided per member, in a
+## runtime `if`, in a value and in a `comptime if`. x86_64 answered `false` for every member and the other
+## backends trapped.
+P := struct { x : u64, neg : u64, nega : u64 }
+## Three facts in one number: the runtime `if` (212), the `comptime if` (121), the member picked by name (9).
+names := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  mut p : u64 = 0
+  comptime for f in typeinfo(T).fields { if f.name == "neg" { r = r * 10 + 1 } else { r = r * 10 + 2 } }
+  comptime for f in typeinfo(T).fields { comptime if "neg" != f.name { r = r * 10 + 1 } else { r = r * 10 + 2 } }
+  comptime for f in typeinfo(T).fields { if f.name == "nega" and v.(f) == 9 { p = p + v.(f) } }
+  r * 10 + p
+}
+main := fn() -> u64 {
+  if names(P, P(x = 9, neg = 9, nega = 9)) != 2121219 { return 1 }
+  42
+}
+EOF
+  cat > "$d/comptime_match_member_type.al" <<'EOF'
+## #2374, Comptime §8.2 — `typeinfo(f.type)` in a comptime loop is the MEMBER's type. The kind tested was the
+## enclosing instance's (`S` is a struct), so every member took the `Struct` arm; x86_64 refused the
+## condition form.
+In := struct { a : u64, b : u64 }
+S := struct { a : u64, p : In, c : u8, d : i32, e : bool }
+## A type alias is the type it names.
+Id := u64
+Al := In
+Named := struct { i : Id, p : Al }
+## The condition form's digits, a 0, then the statement form's digits.
+kinds := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime if (match typeinfo(f.type) { Struct(_) => true; _ => false }) { r = r * 10 + 1 } else { r = r * 10 + 2 }
+  }
+  r = r * 10
+  comptime for f in typeinfo(T).fields {
+    comptime match typeinfo(f.type) {
+      Struct(_) => { r = r * 10 + 1 }
+      Scalar(b, k) => {
+        comptime match k {
+          Uint => { r = r * 10 + 3 }
+          Int => { r = r * 10 + 4 }
+          _ => { r = r * 10 + 5 }
+        }
+      }
+      _ => { r = r * 10 + 6 }
+    }
+  }
+  r
+}
+main := fn() -> u64 {
+  s := S(a = 1, p = In(a = 1, b = 2), c = 3, d = 4, e = true)
+  if kinds(S, s) != 21222031345 { return 1 }
+  n := Named(i = 1, p = In(a = 1, b = 2))
+  if kinds(Named, n) != 21031 { return 2 }
+  42
+}
+EOF
+  cat > "$d/comptime_typeinfo_count_value.al" <<'EOF'
+## #2397, Comptime §4 — a reflected member count is a comptime `usize` in value position too. x86_64
+## answered 0 and the other backends trapped; the same expression was right in a guard and a loop bound.
+Three := struct { a : u64, b : u64, c : u64 }
+E := enum { A, B, C, D }
+fields := fn(T : type) -> usize { return typeinfo(T).fields.len }
+variants := fn(T : type) -> usize { typeinfo(T).variants.len }
+length := fn(T : type) -> usize {
+  n := typeinfo(T).n
+  n
+}
+## Not generic, so the shared IR takes it: the count is a constant there too.
+direct := fn() -> u64 { u64(typeinfo(Three).fields.len) * 10 + u64(typeinfo(E).variants.len) * 2 + u64(typeinfo([u16; 4]).n) }
+main := fn() -> u64 {
+  if direct() != 42 { return 4 }
+  if fields(Three) != 3 or variants(E) != 4 or length([u8; 7]) != 7 { return 1 }
+  if typeinfo(Three).fields.len != 3 { return 2 }
+  a : usize = typeinfo(E).variants.len + 1
+  if a != 5 { return 3 }
+  u64(typeinfo(Three).fields.len) * 10 + u64(typeinfo([u16; 12]).n)
+}
+EOF
+  local E2E_TEST="$d"
+  for n in comptime_loop_nested_members comptime_field_name_compare comptime_match_member_type comptime_typeinfo_count_value; do
+    run "$n" 42
+    run_a64 "$n" 42
+    run_rv64 "$n" 42
+    run_wat "$n" 42
+  done
+  check_ir_took comptime_typeinfo_count_value direct
+  ## An implicit generic call on a projection. The twins trap on it, as they do on every implicit one (#1193).
+  run comptime_loop_implicit_generic 42
+}
+
 ir_inline_instance_no_call_held_test() {
   if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
     echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
@@ -17320,38 +17487,20 @@ run issue1577_when_const_pair 42
 run comptime_if_facts 42
 run comptime_typeinfo_arg 42
 ## #2371 #2372 #2373 #2374 — a comptime loop variable is its own member, in every loop it is read from.
-run comptime_loop_nested_members 42
-run_a64 comptime_loop_nested_members 42
-run_rv64 comptime_loop_nested_members 42
-run_wat comptime_loop_nested_members 42
+comptime_reflect_held_test
 run comptime_loop_calls_generic 42
 run_a64 comptime_loop_calls_generic 42
 run_rv64 comptime_loop_calls_generic 42
 run_wat comptime_loop_calls_generic 42
 check_ir_took comptime_loop_calls_generic one__u64 one__u8 wide__u64 wide__u8
-run comptime_field_name_compare 42
-run_a64 comptime_field_name_compare 42
-run_rv64 comptime_field_name_compare 42
-run_wat comptime_field_name_compare 42
 run comptime_field_name_value 42
 check_ir_took comptime_field_name_value total main
-## An implicit generic call on a projection. The twins trap on it, as they do on every implicit one.
-run comptime_loop_implicit_generic 42
-run comptime_match_member_type 42
-run_a64 comptime_match_member_type 42
-run_rv64 comptime_match_member_type 42
-run_wat comptime_match_member_type 42
 ## #2367 — a comptime `match` condition is the value of the first arm that covers the type.
 run comptime_match_arm_value 42
 run_a64 comptime_match_arm_value 42
 run_rv64 comptime_match_arm_value 42
 run_wat comptime_match_arm_value 42
-## #2397 — a member count is a `usize` in value position; a type without a member list is refused.
-run comptime_typeinfo_count_value 42
-run_a64 comptime_typeinfo_count_value 42
-run_rv64 comptime_typeinfo_count_value 42
-run_wat comptime_typeinfo_count_value 42
-check_ir_took comptime_typeinfo_count_value direct
+## #2397 — a type without a member list has no count; the count itself is in comptime_reflect_held_test.
 build_reject_has reject_comptime_count_no_members 'this type has no member list to count'
 build_reject_has reject_comptime_count_no_members 'at line 2'
 run comptime_resolves_args 42
