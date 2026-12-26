@@ -134,6 +134,51 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.29 — 2026-12-26
+
+- **`%` and `%=` with an `f32` or `f64` operand are refused, at the operator (#778).** Concurrency §7.8
+  (OP-11) defines the remainder for integers only. Such an expression compiled and answered a value that
+  is no remainder, on every backend; it is now a compile error in run-time code, in a constant
+  expression and inside `unchecked`.
+- **A hexadecimal floating-point literal builds on x86_64 (#1342).** `0x1.8p+1` reached the assembler as
+  written, which the assembler refuses; the compiler now writes the bits of its value.
+- **An integer converted from `unchecked (e)` over an `f64` is the value of `e` on x86_64 (#1580).**
+  `u64(unchecked (x))` answered 0 for `x = 7.0`.
+- **An `f32` in memory is built by the shared IR on x86_64 (#1992).** Struct fields, enum payloads, array and
+  slice elements, `out` / `in out` places and values behind a pointer hold the four bytes of the single. A
+  struct of two `f32` fields sharing a word now reads back the values stored in it.
+- **An `f64` in memory is built by the shared IR on x86_64 (#1992).** Struct fields, enum payloads, array and
+  slice elements, `f64` places passed as `out` / `in out`, and `f64` values behind a pointer no longer send
+  their function to the legacy emitter.
+- **A function with `f32` or `f64` parameters or a float result is built by the shared IR on x86_64 (#1992).**
+  Its body then follows Concurrency §7: an `f32` parameter is an `f32`, and its arithmetic rounds at `f32`.
+  Generic functions instantiated at `f32` or `f64` are built too.
+- **Conversions between integers and floats are built by the shared IR on x86_64 (#1992).** An integer is
+  rounded once at the target's own format, so a `u64` above 2^63 and an `f32` no longer pass through a second
+  rounding, and a float out of the integer's range, or a NaN, traps in checked code.
+- **A module value of a floating-point type is built by the shared IR on x86_64, and holds its value (#1992, #2207).**
+  A `mut` global initialized by an integer literal (`mut G : f64 = 3`), a negated literal or a brand constructor
+  over a float now holds that value; its cell held a wrong word. An `f32` one is rounded to `f32`.
+- **`f32` and `f64` arithmetic on x86_64 follows Concurrency §7 inside a function (#1992).** A function whose
+  floats are locals, literals and the results of `+ - * /`, `-x` and comparisons is built by the shared
+  IR. An `f32` operation now rounds at `f32` (`16777216.0 + 1.0` is `16777216.0`; it was computed as an
+  `f64`), `-x` of `0.0` is `-0.0` (it was `+0.0`), and a floating-point literal, a hexadecimal one
+  included, is converted from its text once, to the nearest value of its own type.
+- **A floating-point operation the x86-legacy emitter cannot do is refused, at its line (#1992).** In a function
+  the shared IR does not build yet, `+ - * /`, a comparison or a conversion over an element or a field reached
+  through another place (`a.r[2] - a.r[1] > a.r[0]`, `u64(p.xs[i])`) was computed on the bits as integers, or
+  stopped as an internal error. The message says to bind the operand to a local first.
+- `w = f(w)` over a struct or enum wider than eight words no longer answers a wrong value on aarch64 and
+  riscv64: the result is written beside `w` and copied to it after the call (#2031).
+- Name resolution reads the list of a projection `(a, b) := m` once instead of once per lookup, so a package
+  with long projections builds in much less time (#2070).
+- **`print` with a `{}` template is built by the shared IR** (#2502, Functions §7.1). On x86_64 the bytes after an
+  escape are no longer lost: `print("a\tb{}\n", x)` printed `a<TAB>b{` and dropped the argument. A hole over `s.len`,
+  `xs.len`, a tuple component or a value-`if` is rendered where it was refused, and `u64` arithmetic above the signed
+  range prints as unsigned. A function the legacy emitter keeps for another reason still has the old expansion (#2501).
+- On aarch64, riscv64 and wasm a payload binding of a `match` in a package no longer takes the type of an
+  unrelated name, which could make a comparison or a width wrong with no diagnostic (#2509).
+
 ## 0.8.28 — 2026-12-26
 
 - **`alatyr fmt` keeps every comment** (#397, Tooling §4.3.4): a comment inside a body stays above the line it
