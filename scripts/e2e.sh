@@ -9156,7 +9156,7 @@ limited := fn(a : Slice(u64)) -> u64 {
   t
 }
 main := fn() -> u64 {
-  a : [2]u64 = [1, 2]
+  a : [u64; 2] = [1, 2]
   if leak(a[0..2]) != 12 { return 1 }
   if after(a[0..2]) != 12 { return 2 }
   mut d : u64 = 0
