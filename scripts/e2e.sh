@@ -1542,17 +1542,17 @@ check_trap_names() {
 # writes nothing extra. On the parent compiler fd 97 receives nothing.
 # From IR slice 1c a function the shared IR builds is selected from its IR on the twins, where every
 # signedness is sema's and no emitter decides one by shape, so the legacy aarch64 emitter reports only
-# the functions it still emits. The probe's `main` calls a slice variadic (`v(1, 2)`, outside what the
-# builder takes) so the builder refuses it and the legacy emitter's report stays exercised. It was a
-# fixed array until slice 3c, an enum local until slice 4a and a float local until slice 8: the
+# the functions it still emits. The probe's `main` holds an atomic operation, which the builder does
+# not take, so the builder refuses it and the legacy emitter's report stays exercised. It was a fixed
+# array until slice 3c, an enum local until slice 4a, a float local until slice 8, then a slice variadic: the
 # anchor must name a construct no landed slice builds, and moves to a later slice's construct when one
 # lands.
 check_sign_census() {
   local d="$T/sign_census" rc
   mkdir -p "$d"
-  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w := v(1, 2)' '  a : i64 = f()' \
+  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)' '  a : i64 = f()' \
     '  x : i64 = (0 - 7) % 9' '  q := a / 7' '  u : u64 = 5' '  if u < 3 { return 1 }' '  if x < 0 { return 42 }' '  7' '}' \
-    'v := fn(xs : ...u64) -> u64 { u64(xs.len()) }' > "$d/p.al"
+    'mut HELD : u64 = 0' > "$d/p.al"
   "$CC" "$d/p.al" > "$d/x86.s" 2>/dev/null 97> "$d/x86.rows"; rc=$?
   "$CC" aarch64 "$d/p.al" > /dev/null 2>/dev/null 97> "$d/a64.rows"
   "$CC" "$d/p.al" > "$d/x86_closed.s" 2>/dev/null
@@ -8325,9 +8325,24 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## The dual of `check_ir_took`: the named functions stay on the legacy emitter, so a row that says it crosses the two
+## emitters does. A name that is not a label of the assembly fails too, for it would prove nothing.
+check_ir_left() { # name, fn...
+  local name="$1" asm sel f
+  shift
+  asm="$T/e2e_${name}_left.s"
+  "$CC" x86-ir "$E2E_TEST/$name.al" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-left): emit"; fail=1; return; }
+  sel="$(_ir_selected_names "$asm" "${name}__")"
+  for f in "$@"; do
+    grep -q "^${name}__$f:" "$asm" || { echo "FAIL $name(ir-left): no label of $f"; fail=1; return; }
+    case " $sel" in *" $f "*) echo "FAIL $name(ir-left): $f is selected from the IR"; fail=1; return ;; esac
+  done
+  echo "ok   $name(ir-left): $* on the legacy emitter"
+}
+
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
-## read by the other. The scratch copy gives each of them a call of a slice variadic, which the shared IR
-## refuses (a float local did, until slice 8 built one); a
+## read by the other. The scratch copy gives each of them an atomic operation, which the shared IR refuses
+## (a float local and a call of a slice variadic did, until it built them); a
 ## named function that is selected from the IR all the same fails the row, for it would cross nothing.
 ir_cross() { # name, want, fn...
   local name="$1" want="$2" d="$T/ir_cross" f src out sel got
@@ -8336,9 +8351,9 @@ ir_cross() { # name, want, fn...
   src="$d/$name.al"; out="$d/$name.out"
   awk -v names="$*" '
     BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
-    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy := zz_count(1)\n "); done++ }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  mut zz_cell : u64 = 0\n  zz_legacy := atomic::fetch_add(ptr(mut zz_cell), 1, Ordering.seq_cst)\n "); done++ }
     { print }
-    END { print "zz_count := fn(xs : ...u64) -> u64 { u64(xs.len()) }"; exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
+    END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
   "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
   [ -n "$sel" ] || { echo "FAIL $name(ir-cross): nothing selected from the IR"; fail=1; return; }
   for f in "$@"; do
@@ -8410,6 +8425,1051 @@ ir_if_param_branch_test() {
   local E2E_TEST="$d"
   run ir_if_param_branch 42
   check_ir_took ir_if_param_branch area keep main
+}
+
+## Epic #1992: a function value is one code address (Memory §6.1, Functions §1.5), called with the convention
+## of a direct call — so a caller and a callee may come from different selectors, in either direction. The
+## programs are written here because the register twins and wasm refuse a function value.
+ir_fn_value_test() {
+  local d="$T/ir_fn_value"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_fn_value: scratch"; fail=1; return; }
+  cat > "$d/ir_fn_value.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+inc := fn(x : i64) -> i64 { x + 1 }
+dbl := fn(x : i64) -> i64 { x * 2 }
+sub := fn(a : i64, b : i64) -> i64 { a - b }
+nar := fn(a : u8) -> u8 { a / 2 }
+is3 := fn(a : i64) -> bool { a == 3 }
+mkp := fn(a : i64) -> P { P(x = a, y = a * 10) }
+mke := fn(a : i64) -> E { if a == 0 { E.None0 } else { E.Two(a, a + 1) } }
+sump := fn(p : P) -> i64 { p.x + p.y }
+seven := fn(a : i64, b : i64, c : i64, d : i64, e : i64, f : i64, g : i64, h : i64) -> i64 { ((((((a * 2 + b) * 2 + c) * 2 + d) * 2 + e) * 2 + f) * 2 + g) * 2 + h }
+apply := fn(f : fn(i64) -> i64, v : i64) -> i64 { f(v) }
+twice := fn(f : fn(x : i64) -> i64, v : i64) -> i64 { a := f(v); return f(a) }
+ap2 := fn(g : fn(i64, i64) -> i64, a : i64, b : i64) -> i64 {
+  g(a, b)
+}
+multi := fn(
+  g : fn(i64,
+         i64) -> i64,
+  a : i64
+) -> i64 { g(a, 1) }
+apn := fn(f : fn(u8) -> u8, v : u8) -> u8 { r := f(v); r }
+apb := fn(f : fn(i64) -> bool, v : i64) -> i64 { if f(v) { 1 } else { 0 } }
+app := fn(f : fn(i64) -> P, v : i64) -> i64 { p := f(v); p.x + p.y }
+ape := fn(f : fn(i64) -> E, v : i64) -> i64 { e := f(v); match e { E::None0 => { 7 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+aps := fn(f : fn(P) -> i64, p : P) -> i64 { f(p) }
+ap8 := fn(f : fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64) -> i64 { f(1, 2, 3, 4, 5, 6, 7, 8) }
+shadow := fn(inc : fn(i64) -> i64, v : i64) -> i64 { inc(v) }
+fwd := fn(f : fn(i64) -> i64, v : i64) -> i64 { apply(f, v) }
+loopf := fn(f : fn(i64) -> i64, n : i64) -> i64 { mut s : i64 = 1; mut i : i64 = 0; while i < n { s = f(s); i += 1 }; s }
+loc := fn(c : bool) -> i64 {
+  mut h := inc
+  a : i64 = h(5)
+  if c { h = dbl }
+  g : fn(i64) -> i64 = h
+  h = inc
+  a * 100 + g(5) * 10 + h(0)
+}
+lam := fn() -> i64 { f := fn(x : i64) -> i64 { x * 3 }; apply(f, 4) + apply(fn(x : i64) -> i64 { x + 9 }, 1) }
+main := fn() -> i64 {
+  if apply(inc, 4) != 5 or apply(dbl, 4) != 8 { return 1 }
+  if twice(dbl, 3) != 12 { return 2 }
+  if ap2(sub, 9, 4) != 5 { return 3 }
+  if multi(sub, 9) != 8 { return 4 }
+  if apn(nar, 200) != 100 { return 5 }
+  if apb(is3, 3) != 1 or apb(is3, 4) != 0 { return 6 }
+  if app(mkp, 3) != 33 { return 7 }
+  if ape(mke, 0) != 7 or ape(mke, 2) != 23 { return 8 }
+  if aps(sump, P(x = 3, y = 4)) != 7 { return 9 }
+  if ap8(seven) != seven(1, 2, 3, 4, 5, 6, 7, 8) { return 10 }
+  if shadow(dbl, 21) != 42 { return 11 }
+  if fwd(dbl, 5) != 10 { return 12 }
+  if loopf(dbl, 5) != 32 { return 13 }
+  if loc(true) != 701 { return 14 }
+  if loc(false) != 661 { return 15 }
+  if lam() != 22 { return 16 }
+  42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_fn_value 42
+  check_ir_took ir_fn_value apply twice ap2 multi apn apb app ape aps ap8 shadow fwd loopf loc lam main
+  ir_cross ir_fn_value 42 inc dbl sub nar is3 mkp mke sump seven
+  ir_cross ir_fn_value 42 apply twice ap2 apn apb app ape aps ap8 shadow loopf
+}
+
+## #1992: a struct or an enum out of `unchecked` (Concurrency §6.2) and out of `bitcast` (Types §4.4): the wrapped
+## arithmetic stays in the region's reach only, the bits are kept, and the source is not changed by a later write.
+## The legacy emitter refuses some of these functions.
+ir_agg_reinterpret_test() {
+  local d="$T/ir_agg_reinterpret"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_agg_reinterpret: scratch"; fail=1; return; }
+  cat > "$d/ir_agg_reinterpret.al" <<'AL'
+S := struct { a : u64, b : u64, c : u64 }
+W := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
+E := enum { None0, One(u64), Two(u64, u64) }
+E2 := enum { Nil, Uno(i64), Duo(i64, i64) }
+A := struct { x : u64, y : u64 }
+B := struct { p : i64, q : i64 }
+N := struct { in1 : A, k : u64 }
+M := struct { h : B, z : i64 }
+K := struct { p : u64, ok : bool }
+mk := fn(n : u64) -> S { S(a = 1, b = n, c = 0) }
+mw := fn(n : u64) -> W { W(a = 1, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = n) }
+me := fn(n : u64) -> E { if n == 0 { E.None0 } else { E.Two(n, 1) } }
+mxu := fn() -> u64 { 18446744073709551615 }
+uc := fn() -> u64 { m := mxu(); s := unchecked mk(m + 42); w := unchecked { mw(m + 3) }; s.a + s.b + w.a + w.i }
+ue := fn(n : u64) -> u64 { e := unchecked me(n); match e { E::None0 => { 7 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+ul := fn() -> u64 { m := mxu(); mut t : u64 = 0; mut i : u64 = 0; mut s := mk(0); while i < 4 { s = unchecked mk(m + i + 1); t += s.b; i += 1 }; t }
+uif := fn(c : bool) -> u64 { m := mxu(); s := unchecked { if c { mk(m + 2) } else { mk(5) } }; s.b }
+bc := fn(v : u64) -> i64 { a := A(x = v, y = 2); b := bitcast(B, a); mut r := b; r.p = r.p - 1; r.p * 100 + r.q + i64(a.y) * 1000 }
+bn := fn() -> i64 { n := N(in1 = A(x = mxu(), y = 5), k = 9); m := bitcast(M, n); m.h.p + m.h.q * 10 + m.z * 100 }
+be := fn(n : u64) -> i64 { e := me(n); f := bitcast(E2, e); match f { E2::Nil => { 70 }; E2::Uno(a) => { a }; E2::Duo(a, b) => { a * 10 + b } } }
+bcall := fn() -> i64 { b := bitcast(B, A(x = 3, y = 4)); b.p * 10 + b.q }
+bp := fn(a : A) -> i64 { b := unchecked bitcast(B, a); b.p + b.q }
+main := fn() -> u64 {
+  if uc() != 1 + 41 + 1 + 2 { return 1 }
+  if ue(0) != 7 or ue(4) != 41 { return 2 }
+  if ul() != 6 { return 3 }
+  if uif(true) != 1 or uif(false) != 5 { return 4 }
+  if bc(7) != 2602 { return 5 }
+  if bn() != 0 - 1 + 50 + 900 { return 6 }
+  if be(0) != 70 or be(3) != 31 { return 7 }
+  if bcall() != 34 { return 8 }
+  if bp(A(x = 30, y = 12)) != 42 { return 9 }
+  42
+}
+AL
+  cat > "$d/ir_agg_unchecked_reach.al" <<'AL'
+S := struct { a : u64, b : u64 }
+mxu := fn() -> u64 { 18446744073709551615 }
+mk := fn(n : u64) -> S { S(a = 1, b = n) }
+main := fn() -> u64 { s := mk(mxu() + 42); s.b }
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_agg_reinterpret 42
+  check_ir_took ir_agg_reinterpret uc ue ul uif bc bn be bcall bp main
+  ## `unchecked` around a call does not reach the callee's arguments built outside it: this one still traps.
+  run_x86 ir_agg_unchecked_reach 132
+  check_ir_took ir_agg_unchecked_reach mk main
+}
+
+## #1992: a view result whose elements are structs, enums or `str` (Types §7), from a parameter, a slice, a call and
+## each branch of an `if`; read in place, by `for` and through a local.
+ir_view_result_agg_test() {
+  local d="$T/ir_view_result_agg"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_result_agg: scratch"; fail=1; return; }
+  cat > "$d/ir_view_result_agg.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+ev := fn(e : E) -> i64 { match e { E::None0 => { 100 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+pass := fn(s : Slice(P)) -> Slice(P) { s }
+passe := fn(s : Slice(E)) -> Slice(E) { return s }
+sub := fn(s : Slice(P), i : usize) -> Slice(P) { t := s[i..s.len]; t }
+twice := fn(s : Slice(P)) -> Slice(P) { q := pass(s); pass(q) }
+strs := fn(s : Slice(str)) -> Slice(str) { s[1..s.len] }
+sel := fn(c : bool, s : Slice(P)) -> Slice(P) { if c { s[0..1] } else { pass(s) } }
+sum := fn(s : Slice(P)) -> i64 { mut t : i64 = 0; for p in s { t = t * 3 + p.x * 2 + p.y }; t }
+fo := fn(s : Slice(P)) -> i64 { mut t : i64 = 0; for p in pass(s) { t += p.x }; for e in sub(s, 1) { t += e.y * 10 }; t }
+main := fn() -> i64 {
+  mut ps : [P; 3] = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)]
+  a := pass(ps[0..3])
+  if a[2].x != 5 or a.len != 3 { return 1 }
+  if sum(pass(ps[0..3])) != 82 { return 2 }
+  b := sub(ps[0..3], 1)
+  if b.len != 2 or b[0].y != 4 { return 3 }
+  if sum(twice(b)) != 46 { return 4 }
+  es : [E; 2] = [E.Two(1, 2), E.One(5)]
+  c := passe(es[0..2])
+  if ev(c[0]) * 10 + ev(c[1]) != 125 { return 5 }
+  st : [str; 3] = ["a", "bcd", "ef"]
+  d := strs(st[0..3])
+  if d.len != 2 or d[0].len != 3 or d[1] != "ef" { return 6 }
+  if sel(true, ps[0..3]).len != 1 { return 7 }
+  if sum(sel(false, ps[0..3])) != 82 { return 8 }
+  if fo(ps[0..3]) != 9 + 100 { return 9 }
+  42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_view_result_agg 42
+  check_ir_took ir_view_result_agg pass passe sub twice strs sel sum fo main
+  ir_cross ir_view_result_agg 42 pass passe strs
+  ir_cross ir_view_result_agg 42 sub twice sel fo
+}
+
+## #1992: the slice variadic `...T` (Functions §7.2): scalars, structs and enums gathered in source order after the
+## fixed arguments (OP-10), none at all, more than the register arguments, nested in each other and in a loop. The
+## legacy emitter evaluates gathered arguments last to first (`order`), so this is no corpus fixture.
+ir_variadic_test() {
+  local d="$T/ir_variadic"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_variadic: scratch"; fail=1; return; }
+  cat > "$d/ir_variadic.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+Log := struct { n : i64 }
+ev := fn(e : E) -> i64 { match e { E::None0 => { 100 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+tick := fn(l : ptr(mut Log), v : i64) -> i64 { deref(l).n = deref(l).n * 10 + v; v }
+sum := fn(xs : ...i64) -> i64 { mut s : i64 = 0; mut n : i64 = 0; for x in xs { s = s * 2 + x; n += 1000 }; s + n }
+from := fn(base : i64, xs : ...i64) -> i64 { mut s : i64 = base; mut i : usize = 0; while i < xs.len() { s = s * 10 + xs[i]; i += 1 }; s }
+ps := fn(k : i64, qs : ...P) -> i64 { mut s : i64 = 0; for p in qs { s = s * k + p.x + p.y }; s }
+es := fn(qs : ...E) -> i64 { mut s : i64 = 0; for e in qs { s = s * 3 + ev(e) }; s }
+divs := fn(xs : ...i64) -> i64 { xs[0] / xs[1] }
+us := fn(xs : ...u64) -> bool { xs[0] < xs[1] }
+order := fn() -> i64 { mut l := Log(n = 0); r := from(tick(ptr(mut l), 1), tick(ptr(mut l), 2), tick(ptr(mut l), 3), tick(ptr(mut l), 4)); r * 100000 + l.n }
+nest := fn() -> i64 { sum(1, sum(2, 3), from(4), 5) }
+lp := fn() -> i64 { mut t : i64 = 0; mut i : i64 = 0; while i < 3 { t += from(i, i, i + 1); i += 1 }; t }
+sh := fn(sum : i64) -> i64 { xs : i64 = 3; sum + from(xs, xs) }
+fwd := fn(xs : ...i64) -> i64 { v := xs; v[1] * 10 + v[0] }
+main := fn() -> i64 {
+  if sum(1, 2, 3) != 3011 { return 1 }
+  if from(7) != 7 { return 2 }
+  if ps(3, P(x = 1, y = 2), P(x = 3, y = 4)) != 16 { return 3 }
+  q := P(x = 5, y = 6)
+  if ps(3, q, q) != 44 { return 4 }
+  if es(E.Two(1, 2), E.None0, E.One(4)) != (12 * 3 + 100) * 3 + 4 { return 5 }
+  if divs(0 - 17, 5) != 0 - 3 { return 6 }
+  if us(1, 18446744073709551615) == false { return 7 }
+  if order() != 123401234 { return 8 }
+  if nest() != ((1 * 2 + 2007) * 2 + 4) * 2 + 5 + 4000 { return 9 }
+  if lp() != 1 + 112 + 223 { return 10 }
+  if sh(9) != 42 { return 11 }
+  if fwd(4, 6) != 64 { return 12 }
+  if sum(1, 1, 1, 1, 1, 1, 1, 1, 1, 1) != 11023 { return 13 }
+  42
+}
+AL
+  cat > "$d/ir_variadic_oob.al" <<'AL'
+f := fn(xs : ...i64) -> i64 { mut i : usize = 5; xs[i] }
+main := fn() -> i64 { f(1, 2) }
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_variadic 42
+  check_ir_took ir_variadic tick sum ps es divs us order nest lp sh main
+  ir_cross ir_variadic 42 sum ps es divs us
+  ir_cross ir_variadic 42 nest lp sh
+  run_x86 ir_variadic_oob 132
+  check_ir_took ir_variadic_oob f main
+}
+
+## #1992: an array of function values, whose element is called (`fs[i](x)`: the callee's index before the arguments,
+## OP-10, and checked, Types §6.4), and byte arrays as parameters. The legacy emitter refuses the first program.
+ir_byte_fn_arrays_test() {
+  local d="$T/ir_byte_fn_arrays"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_byte_fn_arrays: scratch"; fail=1; return; }
+  cat > "$d/ir_byte_fn_arrays.al" <<'AL'
+inc := fn(x : u64) -> u64 { x + 1 }
+dbl := fn(x : u64) -> u64 { x * 2 }
+tick := fn(p : ptr(mut u64), v : u64) -> u64 { deref(p) = deref(p) * 10 + v; v }
+pick := fn(k : usize) -> u64 { fs : [fn(u64) -> u64; 2] = [inc, dbl]; fs[k](20) }
+ord := fn() -> u64 {
+  mut l : u64 = 0
+  fs : [fn(u64) -> u64; 2] = [inc, dbl]
+  r : u64 = fs[usize(tick(ptr(mut l), 1))](tick(ptr(mut l), 2))
+  r * 100 + l
+}
+sw := fn() -> u64 { mut fs : [fn(u64) -> u64; 2] = [inc, dbl]; fs[0] = dbl; g := fs[0]; g(3) + fs[1](4) }
+sumb := fn(xs : [u8; 4]) -> u64 { mut s : u64 = 0; mut i : usize = 0; while i < 4 { s = s * 2 + u64(xs[i]); i += 1 }; s }
+sums := fn(xs : [i8; 3], k : usize) -> i64 { i64(xs[k]) }
+fwd := fn(xs : [u8; 4]) -> u64 { ys : [u8; 4] = xs; sumb(ys) + sumb(xs) }
+far := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, xs : [u8; 2]) -> u64 { a + f + u64(xs[1]) }
+main := fn() -> u64 {
+  if pick(0) != 21 or pick(1) != 40 { return 1 }
+  if ord() != 412 { return 2 }
+  if sw() != 14 { return 3 }
+  mut b : [u8; 4] = [1, 2, 3, 250]
+  if sumb(b) != 8 + 8 + 6 + 250 { return 4 }
+  if sumb([255, 0, 0, 1]) != 2041 { return 5 }
+  if sums([1, 0 - 128, 3], 1) != 0 - 128 { return 6 }
+  if fwd(b) != 544 { return 7 }
+  if far(1, 2, 3, 4, 5, 6, [9, 200]) != 207 { return 8 }
+  b[3] = 0
+  if sumb(b) != 22 { return 9 }
+  for i in 0 .. 2 { b : [u8; 4] = [0, 0, 0, u8(i)]; if sumb(b) != u64(i) { return 10 } }
+  if sumb(b) != 22 { return 11 }
+  return 42
+}
+AL
+  cat > "$d/ir_fn_array_oob.al" <<'AL'
+inc := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 { mut k : usize = 2; fs : [fn(u64) -> u64; 2] = [inc, inc]; fs[k](1) }
+AL
+  cat > "$d/ir_byte_param_oob.al" <<'AL'
+f := fn(xs : [u8; 4], k : usize) -> u64 { u64(xs[k]) }
+main := fn() -> u64 { b : [u8; 4] = [1, 2, 3, 4]; f(b, 4) }
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_byte_fn_arrays 42
+  check_ir_took ir_byte_fn_arrays inc dbl tick pick ord sw sumb sums fwd far main
+  ir_cross ir_byte_fn_arrays 42 inc dbl sumb sums far
+  run_x86 ir_fn_array_oob 132
+  check_ir_took ir_fn_array_oob main
+  run_x86 ir_byte_param_oob 132
+  check_ir_took ir_byte_param_oob f main
+}
+
+## #1992: raw unions (Types §6.3): each member read back, a nested projection, a copy, a union as a struct's field,
+## a write through a member of the full size, shadowing and a loop.
+ir_union_test() {
+  local d="$T/ir_union"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_union: scratch"; fail=1; return; }
+  cat > "$d/ir_union.al" <<'AL'
+V := struct { a : u64, b : u64 }
+U := union { w(u64), p(V), s(i64) }
+W := union { u(u64), i(i64) }
+H := struct { k : u64, u : U, z : u64 }
+one := fn(k : u64) -> u64 { u := U.w(k); u.w }
+two := fn() -> u64 { x := U.p(V(a = 3, b = 4)); x.p.a * 10 + x.p.b }
+neg := fn(v : i64) -> i64 { u := U.s(v); u.s }
+cpy := fn() -> u64 { x := U.p(V(a = 5, b = 6)); y := x; y.p.a * 10 + y.p.b }
+fld := fn() -> u64 { h := H(k = 1, u = U.p(V(a = 2, b = 3)), z = 4); ((h.k * 10 + h.u.p.a) * 10 + h.u.p.b) * 10 + h.z }
+lp := fn() -> u64 { mut t : u64 = 0; mut i : u64 = 0; while i < 4 { y := U.w(i); t = t * 10 + y.w; i += 1 }; t }
+sh := fn() -> u64 { u := U.w(7); if u.w == 7 { u2 := U.w(9); if u2.w != 9 { return 0 } }; u.w }
+wr := fn() -> u64 { mut u := W.u(3); u.u = 8; u.u }
+main := fn() -> u64 {
+  if one(7) != 7 { return 1 }
+  if two() != 34 { return 2 }
+  if neg(0 - 5) != 0 - 5 { return 3 }
+  if cpy() != 56 { return 4 }
+  if fld() != 1234 { return 5 }
+  if lp() != 123 { return 6 }
+  if sh() != 7 { return 7 }
+  if wr() != 8 { return 8 }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_union 42
+  check_ir_took ir_union one two neg cpy fld lp sh wr main
+}
+
+## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
+## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
+## `ir_run_mixed` an atomic operation keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
+## agree. So `sum2` and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results
+## cross. A legacy caller has no array convention for a function value, a generic instance and an `@inline` function:
+## the `ir_array_result_*` rows hold it at a located refusal.
+ir_run_result_test() {
+  local d="$T/ir_run_result"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_run_result: scratch"; fail=1; return; }
+  cat > "$d/ir_tuple_result.al" <<'AL'
+divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
+fwd := fn(a : u64) -> (u64, u64) { return divmod(a, 10) }
+mix := fn(a : i64) -> (u64, i64) { return (7, 0 - a) }
+three := fn() -> (u64, u64, u64) { return (10, 20, 12) }
+pick := fn(c : bool) -> (u64, u64) { return if c { (6, 2) } else { fwd(41) } }
+nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
+sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
+gen := fn(T : type, x : T) -> T {
+  t := divmod(47, 10)
+  if t.0 != 4 or t.1 != 7 { panic("gen") }
+  return x
+}
+via := fn(k : u64) -> u64 { t := divmod(k, 10); w := nine(k); t.0 * 100 + t.1 * 10 + w.8 - w.0 }
+main := fn() -> i64 {
+  if via(47) != 478 { return 12 }
+  t := divmod(47, 10)
+  if t.0 != 4 or t.1 != 7 { return 1 }
+  u : (u64, u64) = fwd(93)
+  if u.0 != 9 or u.1 != 3 { return 2 }
+  m := mix(5)
+  if m.0 != 7 or m.1 != 0 - 5 { return 3 }
+  h := three()
+  if h.0 + h.1 + h.2 != 42 { return 4 }
+  p := pick(true)
+  q := pick(false)
+  if p.0 != 6 or p.1 != 2 or q.0 != 4 or q.1 != 1 { return 5 }
+  w := nine(1)
+  if w.0 != 1 or w.7 != 8 or w.8 != 9 { return 6 }
+  mut acc : u64 = 0
+  for i in 0 .. 5 {
+    t := divmod(u64(i) * 11, 10)
+    acc = acc + t.0 + t.1
+  }
+  if acc != 20 { return 7 }
+  if t.1 != 7 { return 8 }
+  if sum2(t) != 47 or sum2(fwd(12)) != 12 or sum2((3, 4)) != 34 { return 9 }
+  if gen(u64, 5) != 5 { return 10 }
+  mut c := divmod(47, 10)
+  c.0 = 9
+  if c.0 != 9 or t.0 != 4 { return 11 }
+  return 42
+}
+AL
+  cat > "$d/ir_run_mixed.al" <<'AL'
+mut HELD : u64 = 0
+divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
+bytes4 := fn(a : u8) -> [u8; 4] { return [a, 2, 3, 250] }
+bytes9 := fn(a : u8) -> [u8; 9] { return [a, 2, 3, 4, 5, 6, 7, 8, 250] }
+nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
+sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
+sumb := fn(b : [u8; 4]) -> u64 { return u64(b[0]) + u64(b[3]) }
+legt := fn(x : u64) -> (u64, u64) { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return (1, 1) }; return (8, 9) }
+legs := fn(x : u64, t : (u64, u64)) -> u64 { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return 0 }; return t.0 * 10 + t.1 }
+leg := fn(x : u64) -> u64 {
+  y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  if y > 100 { return 1 }
+  t := divmod(47, 10)
+  if t.0 != 4 or t.1 != 7 { return 2 }
+  b : [u8; 4] = bytes4(200)
+  if u64(b[0]) != 200 or u64(b[3]) != 250 { return 3 }
+  c := bytes9(200)
+  if u64(c[0]) != 200 or u64(c[8]) != 250 { return 4 }
+  w := nine(1)
+  if w.0 != 1 or w.8 != 9 { return 5 }
+  if sum2(t) != 47 { return 6 }
+  if sumb(b) != 450 { return 7 }
+  return 0
+}
+main := fn() -> i64 {
+  r := leg(1)
+  if r != 0 { return i64(r) }
+  a := legt(1)
+  if a.0 != 8 or a.1 != 9 { return 11 }
+  if legs(1, a) != 89 { return 13 }
+  return 42
+}
+AL
+  cat > "$d/ir_byte_result.al" <<'AL'
+build := fn(k : u8) -> [u8; 4] { mut r : [u8; 4] = [k, 2, 3, 4]; r[1] = 77; return r }
+b16 := fn() -> [u8; 16] { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 255] }
+sb := fn() -> [i8; 3] { return [0 - 1, 2, 0 - 128] }
+relay := fn(k : u8) -> [u8; 4] { return build(k) }
+fwd := fn(a : [u8; 16]) -> [u8; 16] { return a }
+one := fn(a : [u8; 4]) -> u64 { return u64(a[0]) * 1000 + u64(a[1]) }
+words := fn(k : u64) -> [u64; 3] { return [k, k + 1, k + 2] }
+viab := fn(k : u8) -> u64 { r : [u8; 4] = build(k); b : [u8; 16] = b16(); u64(r[0]) * 1000 + u64(r[1]) + u64(b[15]) }
+main := fn() -> i64 {
+  if viab(9) != 9332 { return 9 }
+  r : [u8; 4] = build(9)
+  if u64(r[0]) != 9 or u64(r[1]) != 77 or u64(r[3]) != 4 { return 1 }
+  s : [u8; 16] = b16()
+  if u64(s[0]) != 1 or u64(s[15]) != 255 { return 2 }
+  t : [i8; 3] = sb()
+  if i64(t[0]) != 0 - 1 or i64(t[2]) != 0 - 128 { return 3 }
+  y : [u8; 4] = relay(5)
+  if u64(y[1]) != 77 { return 4 }
+  u : [u8; 16] = fwd(s)
+  if u64(u[14]) != 15 { return 5 }
+  v : [u8; 4] = relay(6)
+  if one(v) != 6077 { return 6 }
+  z : [u8; 4] = [1, 9, 1, 1]
+  if one(z) != 1009 { return 8 }
+  mut n : u64 = 0
+  for i in 0 .. 3 { r : [u8; 4] = build(u8(i)); n = n + u64(r[0]) }
+  if n != 3 or u64(r[0]) != 9 { return 7 }
+  return 42
+}
+AL
+  cat > "$d/ir_word_array_result.al" <<'AL'
+words := fn(k : u64) -> [u64; 3] { return [k, k + 1, k + 2] }
+wide := fn(k : u64) -> [u64; 9] { return [k, 1, 2, 3, 4, 5, 6, 7, 8] }
+main := fn() -> i64 {
+  a : [u64; 3] = words(39)
+  if a[0] + a[2] != 80 { return 1 }
+  w : [u64; 9] = wide(5)
+  if w[0] + w[8] != 13 { return 2 }
+  return 42
+}
+AL
+  ## The atomic operation keeps the called function on the legacy emitter, which has no convention for an array result: no
+  ## caller may read one from it, directly or through another function.
+  cat > "$d/ir_array_result_legacy_callee.al" <<'AL'
+mut HELD : u64 = 0
+w3 := fn(b : u64) -> [u64; 3] { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); [b, b + 1, b + 2] }
+main := fn() -> u64 { a : [u64; 3] = w3(3); a[0] * 10 + a[2] + 7 }
+AL
+  cat > "$d/ir_array_result_legacy_forward.al" <<'AL'
+mut HELD : u64 = 0
+w3 := fn(b : i8) -> [i8; 3] { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); [b, 1, b] }
+v3 := fn(b : i8) -> [i8; 3] { w3(b) }
+main := fn() -> u64 { a : [i8; 3] = v3(20); u64(a[0]) + u64(a[1]) + u64(a[2]) + 1 }
+AL
+  cat > "$d/ir_nested_tuple.al" <<'AL'
+main := fn() -> i64 {
+  mut t := (10, (99, 88))
+  t.1.0 = 20
+  if t.0 + t.1.0 != 30 or t.1.1 != 88 { return 1 }
+  u : (u64, (u64, u8), u64) = (1, (2, 200), 3)
+  if u.0 != 1 or u.1.0 != 2 or u64(u.1.1) != 200 or u.2 != 3 { return 2 }
+  v : ((u64, u64), u64) = ((30, 2), 10)
+  if v.0.0 + v.0.1 + v.1 != 42 { return 3 }
+  mut d := (20, (1, (100, 200)))
+  d.1.1.1 = 5
+  if d.1.1.0 != 100 or d.1.1.1 != 5 or d.1.0 != 1 { return 4 }
+  if v.1 == 10 { t := (1, (2, 3)); if t.1.1 != 3 { return 5 } }
+  if t.1.0 != 20 { return 6 }
+  return 42
+}
+AL
+  cat > "$d/ir_array_result_fn_value.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  g : fn(u8) -> [u8; 3] = mk
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_fn_field.al" <<'AL'
+Ops := struct { f : fn(u8) -> [u8; 3], n : u64 }
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  o := Ops(f = mk, n = 1)
+  g := o.f
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + o.n
+}
+AL
+  cat > "$d/ir_array_result_fn_returned.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+pick := fn() -> fn(u8) -> [u8; 3] { mk }
+main := fn() -> u64 {
+  g := pick()
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_generic.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+gid := fn(T : type, x : T) -> T { x }
+main := fn() -> u64 {
+  v : [u8; 3] = gid([u8; 3], mk(20))
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_inline.al" <<'AL'
+mut HELD : u64 = 0
+@inline mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+call := fn(b : u8) -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  v : [u8; 3] = mk(b)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1 + z
+}
+main := fn() -> u64 { call(20) }
+AL
+  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its atomic operation, and
+  ## must still pass one, or the callee writes through its first argument.
+  cat > "$d/ir_run_discard.al" <<'AL'
+E9 := enum { X(u64, u64, u64, u64, u64, u64, u64, u64, u64), Y }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+arr := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { CNT = CNT + k; r : [u64; 9] = [k, 7, 7, 7, 7, 7, 7, 7, 7]; r }
+fwd := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { arr(p, k) }
+six := fn(p : ptr(mut u64), k : u64, c : u64, d : u64, e : u64, f : u64) -> [u64; 20] {
+  CNT = CNT + k + c + d + e + f
+  r : [u64; 20] = [k, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+  r
+}
+tup := fn(p : ptr(mut u64), k : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { CNT = CNT + k; (k, 7, 7, 7, 7, 7, 7, 7, 7) }
+enm := fn(p : ptr(mut u64), k : u64) -> E9 { CNT = CNT + k; E9.X(k, 7, 7, 7, 7, 7, 7, 7, 7) }
+tail := fn(p : ptr(mut u64)) { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); arr(p, 1) }
+leg := fn(p : ptr(mut u64)) {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(ptr(mut u64), u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) = tup
+  arr(p, 1)
+  fwd(p, 1)
+  for i in 0 .. 3 { six(p, 1, 1, 1, 1, 1) }
+  if CNT > 0 { tup(p, 1) }
+  enm(p, 1)
+  g(p, 1)
+  tail(p)
+}
+main := fn() -> u64 {
+  mut a : [u64; 24] = [5; 24]
+  leg(ptr(mut a[0]))
+  for i in 0 .. 24 { if a[i] != 5 { return a[i] } }
+  if CNT != 21 { return CNT }
+  42
+}
+AL
+  ## An array of one scalar comes back in `%rax` whole, and so does the array of a discarded generic call.
+  cat > "$d/ir_array_result_one_word.al" <<'AL'
+mut HELD : u64 = 0
+mk := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; r }
+mkb := fn(b : u8) -> [u8; 1] { [b] }
+neg := fn(b : i32) -> [i32; 1] { r : [i32; 1] = [0 - b]; r }
+Ops := struct { f : fn(u64) -> [u64; 1], n : u64 }
+gid := fn(T : type, x : T) -> T { x }
+strs := fn(T : type, b : T) -> [str; 3] { r : [str; 3] = ["a", "b", "c"]; r }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; 1] = mk
+  v : [u64; 1] = g(20)
+  w : [u64; 1] = g(9)
+  n : fn(i32) -> [i32; 1] = neg
+  m : [i32; 1] = n(3)
+  o := Ops(f = mk, n = 6)
+  b : [u8; 1] = [7]
+  c : [u8; 1] = gid([u8; 1], b)
+  h : fn(u8) -> [u8; 1] = mkb
+  d : [u8; 1] = h(3)
+  strs(u64, 1)
+  if m[0] != 0 - 3 { return 1 }
+  v[0] + w[0] + o.n + u64(c[0])
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_tuple_result 42
+  run_x86 ir_run_discard 42
+  check_ir_took ir_run_discard arr fwd six tup enm
+  check_ir_left ir_run_discard leg tail
+  run_x86 ir_array_result_one_word 42
+  check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
+  run_x86 ir_run_mixed 42
+  check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
+  check_ir_left ir_run_mixed leg legt legs
+  run_x86 ir_byte_result 42
+  check_ir_took ir_byte_result build b16 sb relay fwd one viab main
+  run_x86 ir_word_array_result 42
+  check_ir_took ir_word_array_result words wide main
+  build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
+  build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
+  local r
+  for r in fn_value fn_field fn_returned generic inline; do
+    build_reject_has ir_array_result_$r "no array result convention"
+  done
+  run_x86 ir_nested_tuple 42
+  check_ir_took ir_nested_tuple main
+}
+
+## #1992: a view's own words, whatever its element is (Types §7): `q.ptr`, `q.len`, stores to both, `ptr(q)`, an `in out`
+## view, and a view field of a struct. The shared IR binds such a name as the pair, not as the library's struct; what it
+## leaves to the legacy emitter there answered 0 or crashed. A field of narrow elements stays legacy with its reader.
+ir_view_words_test() {
+  local d="$T/ir_view_words"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_words: scratch"; fail=1; return; }
+  cat > "$d/ir_view_words.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+Id := brand(u64)
+first_p := fn(q : Slice(P)) -> u64 { w := deref(q.ptr); w.a * 10 + w.b }
+first_e := fn(q : Slice(E)) -> u64 { p := q.ptr; match deref(p) { E::A(v) => { v }; E::B(v) => { v + 50 } } }
+first_o := fn(q : Slice(Option(u64))) -> u64 { match deref(q.ptr) { Some(v) => { v }; None => { 90 } } }
+first_s := fn(q : Slice(str)) -> u64 { w := deref(q.ptr); u64(w.len) }
+first_f := fn(q : Slice(f64)) -> f64 { deref(q.ptr) }
+first_n := fn(q : Slice(u32)) -> u64 { u64(deref(q.ptr)) }
+next_i := fn(q : Slice(Id)) -> u64 { u64(deref(unchecked (q.ptr + 8))) }
+third := fn(T : type, s : Slice(T)) -> T { p := unchecked (s.ptr + 16); deref(p) }
+cut := fn(s : Slice(P)) -> u64 { mut q := s; q.len = 1; u64(q.len) * 10 + u64(s.len) }
+cut_s := fn(s : Slice(str)) -> u64 { mut q := s; q.len = 1; mut t : u64 = 0; for w in q { t = t + u64(w.len) }; t }
+move := fn(s : Slice(P)) -> u64 { mut q := s; q.ptr = unchecked (q.ptr + 16); q.len = 1; q[0].a }
+main := fn() -> u64 {
+  ps : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 4)]
+  if first_p(ps[0..2]) != 12 { return 1 }
+  if cut(ps[0..2]) != 12 { return 3 }
+  if move(ps[0..2]) != 3 { return 4 }
+  es : [E; 2] = [E.B(7), E.A(8)]
+  if first_e(es[0..2]) != 57 { return 5 }
+  os : [Option(u64); 2] = [Option(u64).Some(6), Option(u64).None]
+  if first_o(os[0..2]) != 6 { return 6 }
+  ss : [str; 2] = ["abc", "defgh"]
+  if first_s(ss[0..2]) != 3 { return 7 }
+  if cut_s(ss[0..2]) != 3 { return 8 }
+  fs : [f64; 2] = [2.5, 1.0]
+  if first_f(fs[0..2]) != 2.5 { return 9 }
+  ns : [u32; 2] = [77, 1]
+  if first_n(ns[0..2]) != 77 { return 10 }
+  is : [Id; 3] = [Id(1), Id(2), Id(3)]
+  if next_i(is[0..3]) != 2 { return 11 }
+  if u64(third(Id, is[0..3])) != 3 { return 12 }
+  return 42
+}
+AL
+  cat > "$d/ir_view_words_place.al" <<'AL'
+P := struct { a : u64, b : u64 }
+R := struct { k : u64, v : Slice(P) }
+N := struct { k : u64, v : Slice(u32) }
+shrink := fn(in out q : Slice(P)) -> u64 { q.len = 1; w := deref(q.ptr); w.a }
+size := fn(p : ptr(Slice(P))) -> u64 { u64(deref(p).len) }
+taken := fn(q : Slice(P)) -> u64 { size(ptr(q)) }
+taken_l := fn(s : Slice(P)) -> u64 { mut q := s; p := ptr(q); q.len = 1; u64(deref(p).len) }
+by_value := fn(r : R) -> u64 { deref(r.v.ptr).b }
+by_ptr := fn(r : ptr(mut R)) -> u64 { p := deref(r).v.ptr; deref(p).b + u64(deref(r).v.len) }
+narrow := fn(r : N) -> u64 { u64(r.v[1]) * 10 + u64(r.v.len) }
+local := fn(s : Slice(P)) -> u64 { mut r := R(k = 1, v = s); w := deref(r.v.ptr); r.v.len = 1; w.a * 10 + u64(r.v.len) }
+restore := fn(s : Slice(P), o : Slice(P)) -> u64 { mut r := R(k = 1, v = s); r.v = o; r.v[0].a * 10 + u64(r.v.len) }
+narrows := fn(s : Slice(u32)) -> u64 { mut n := N(k = 1, v = s); narrow(n) }
+wide := fn() -> u64 {
+  mut ps : [P; 2] = [P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut z : Slice(P) = ps[0..2]
+  if shrink(z) != 3 { return 1 }
+  if z.len != 1 { return 2 }
+  if taken(ps[0..2]) != 2 { return 3 }
+  if taken_l(ps[0..2]) != 1 { return 4 }
+  mut r := R(k = 1, v = ps[0..2])
+  if by_value(r) != 4 { return 5 }
+  if by_ptr(ptr(mut r)) != 6 { return 6 }
+  if local(ps[0..2]) != 31 { return 9 }
+  if restore(ps[0..2], ps[1..2]) != 51 { return 10 }
+  0
+}
+main := fn() -> u64 {
+  ns : [u32; 2] = [7, 9]
+  if narrows(ns[0..2]) != 92 { return 7 }
+  w := wide()
+  if w != 0 { return w }
+  return 42
+}
+AL
+  ## An `in out` view read whole beside a store to one of its words: the caller's place takes the store (Functions §2.1).
+  cat > "$d/ir_view_ref_whole.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+R := struct { v : Slice(P), k : u64 }
+hd := fn(s : Slice(P)) -> u64 { w := deref(s.ptr); w.a }
+size := fn(s : Slice(P)) -> u64 { u64(s.len) }
+size_e := fn(s : Slice(E)) -> u64 { u64(s.len) }
+cnt := fn(T : type, s : Slice(T)) -> u64 { u64(s.len) }
+nxt := fn(in out q : Slice(P)) -> u64 { r := hd(q); q.ptr = unchecked (q.ptr + 16); q.len = q.len - 1; r }
+one := fn(in out q : Slice(P)) -> u64 { q.len = 1; size(q) }
+one_e := fn(in out q : Slice(E)) -> u64 { q.len = 1; size_e(q) }
+gen := fn(in out q : Slice(P)) -> u64 { q.len = 1; cnt(P, q) }
+held := fn(in out q : Slice(P)) -> u64 { q.len = 1; r := R(v = q, k = 1); u64(r.v.len) }
+part := fn(in out q : Slice(P)) -> u64 { t := q[1..3]; q.len = 1; t[0].a * 10 + size(q) }
+each := fn(in out q : Slice(P)) -> u64 { mut n : u64 = 0; for x in q { n = n + x.a }; q.len = 1; n }
+back := fn(in out q : Slice(P)) -> Slice(P) { q.len = 1; q }
+ptrd := fn(in out q : Slice(P)) -> u64 { p := ptr(mut q); deref(p).len = 1; size(q) }
+main := fn() -> u64 {
+  mut a : [P; 3] = [P(a = 1, b = 2), P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut e : [E; 2] = [E.A(1), E.B(2)]
+  mut z : Slice(P) = a[0..3]
+  if nxt(z) * 100 + nxt(z) * 10 + nxt(z) != 135 or z.len != 0 { return 1 }
+  z = a[0..3]
+  if one(z) != 1 or z.len != 1 { return 2 }
+  mut y : Slice(E) = e[0..2]
+  if one_e(y) != 1 or y.len != 1 { return 3 }
+  z = a[0..3]
+  if gen(z) != 1 or z.len != 1 { return 4 }
+  z = a[0..3]
+  if held(z) != 1 or z.len != 1 { return 5 }
+  z = a[0..3]
+  if part(z) != 31 or z.len != 1 { return 6 }
+  z = a[0..3]
+  if each(z) != 9 or z.len != 1 { return 7 }
+  z = a[0..3]
+  w := back(z)
+  if w.len != 1 or z.len != 1 { return 8 }
+  z = a[0..3]
+  if ptrd(z) != 1 or z.len != 1 { return 9 }
+  42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_view_words 42
+  run_x86 ir_view_ref_whole 42
+  check_ir_took ir_view_ref_whole nxt one one_e gen held part each back ptrd
+  check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
+  run_x86 ir_view_words_place 42
+  check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide
+  check_ir_left ir_view_words_place narrow narrows
+}
+
+## #1992: literals no annotation types (Types §9.1): arrays of `str`, structs, enums and pointers, tuples with an enum
+## in them, and `Option.Some(x)`, whose instance the payload names (Functions §6). The legacy emitter crashes in the
+## first program.
+ir_untyped_literal_test() {
+  local d="$T/ir_untyped_literal"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_untyped_literal: scratch"; fail=1; return; }
+  cat > "$d/ir_untyped_literal.al" <<'AL'
+Color := enum { Red, G(u64), Blue }
+P := struct { x : u64, y : u64 }
+mk := fn(k : u64) -> P { P(x = k, y = k + 1) }
+cv := fn(c : Color) -> u64 { match c { Color::Red => { 1 }; Color::G(k) => { k }; Color::Blue => { 3 } } }
+total := fn(s : Slice(str)) -> u64 { mut n : u64 = 0; for w in s { n = n * 10 + u64(w.len) }; n }
+strs := fn() -> u64 { a := ["ab", "cde", ""]; total(a[0 .. 3]) }
+calls := fn() -> u64 { ps := [mk(1), mk(7)]; ps[1].x * 10 + ps[0].y }
+enums := fn(e : Color) -> u64 { xs := [e, Color.Blue]; cv(xs[0]) * 10 + cv(xs[1]) }
+tup := fn() -> u64 { t := (2, Color.G(38)); cv(t.1) }
+ptrs := fn() -> u64 { mut b0 : u64 = 3; mut b1 : u64 = 4; arr := [ptr(mut b0), ptr(mut b1)]; deref(arr[1]) = 9; b0 * 10 + b1 }
+nar := fn(n : u8) -> i64 { s := (n, 4 - 6); i64(s.0) + s.1 }
+lp := fn() -> u64 { mut t : u64 = 0; mut i : u64 = 0; while i < 3 { q := (i, Color.G(i + 1)); t = t * 10 + cv(q.1); i += 1 }; t }
+main := fn() -> i64 {
+  if strs() != 230 { return 1 }
+  if calls() != 72 { return 2 }
+  if enums(Color.G(5)) != 53 { return 3 }
+  if tup() != 38 { return 4 }
+  if ptrs() != 39 { return 5 }
+  if nar(200) != 198 { return 6 }
+  if lp() != 123 { return 7 }
+  return 42
+}
+AL
+  cat > "$d/ir_untyped_option.al" <<'AL'
+Opt := fn(T : type) -> type { return enum { None, Some(T) } }
+P := struct { x : u64, y : u64 }
+two := fn(o : Option(u64)) -> u64 { match o { Option::Some(v) => { v }; Option::None => { 0 } } }
+word := fn(n : u64) -> u64 { b := Option.Some(n); two(b) }
+own := fn(k : u8) -> u64 { c := Opt.Some(k); match c { Opt.Some(v) => { u64(v) }; Opt.None => { 0 } } }
+stru := fn() -> u64 { s := Option.Some(P(x = 3, y = 4)); match s { Option::Some(p) => { p.x * 10 + p.y }; Option::None => { 0 } } }
+addr := fn() -> u64 { mut q : u64 = 9; p := Option.Some(ptr(mut q)); match p { Option::Some(w) => { deref(w) = 11 }; Option::None => { return 0 } }; q }
+lp := fn() -> u64 { mut acc : u64 = 0; for i in 0 .. 4 { z := Option.Some(u64(i)); acc = acc * 10 + two(z) }; acc }
+main := fn() -> i64 {
+  if word(30) != 30 { return 1 }
+  if own(200) != 200 { return 2 }
+  if stru() != 34 { return 3 }
+  if addr() != 11 { return 5 }
+  if lp() != 123 { return 6 }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_untyped_literal 42
+  check_ir_took ir_untyped_literal total strs calls enums tup ptrs nar lp main
+  run_x86 ir_untyped_option 42
+  check_ir_took ir_untyped_option two word lp main
+}
+
+## #1992: fixed arrays and views whose elements are structs, enums or `str` (Types §6.4, §7). Each program checks
+## element places (a local's, a field's at any depth, a parameter's, one behind a pointer), copies against
+## later writes, one evaluation of each index in source order (OP-13), and the bound. The legacy emitter answers
+## another value for some and refuses others, so they are generated here and are not corpus fixtures (the IR
+## differential counts those). The crossings leave one side of a call on the legacy emitter.
+ir_agg_elements_test() {
+  local d="$T/ir_agg_elements"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_agg_elements: scratch"; fail=1; return; }
+  cat > "$d/ir_arr_field_deep.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+Box := struct { tag : i64, items : [P; 3], last : i64 }
+EB := struct { a : i64, es : [E; 2], b : i64 }
+Deep := struct { z : i64, bx : Box, w : i64 }
+Arr := struct { k : i64, v : [i64; 4] }
+Hold := struct { hs : [Arr; 2], n : i64 }
+
+idx := fn(i : usize) -> usize { i }
+mk := fn(a : i64) -> P { P(x = a, y = a + 1) }
+ev := fn(e : E) -> i64 { match e { E::None0 => { 100 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+
+rd := fn() -> i64 {
+  b := Box(tag = 1, items = [P(x = 1, y = 2), mk(3), P(x = 5, y = 6)], last = 9)
+  mut s : i64 = b.tag + b.last
+  s += b.items[0].x + b.items[1].y * 10
+  i := idx(2)
+  s += b.items[i].y * 100
+  p := b.items[i]
+  s + p.x + i64(b.items.len)
+}
+wr := fn() -> i64 {
+  mut b := Box(tag = 1, items = [mk(0), mk(0), mk(0)], last = 9)
+  mut i : usize = 0
+  while i < 3 { b.items[i] = mk(i64(i) * 10); b.items[i].y += 5; i += 1 }
+  b.items[1].x = 7
+  c := b
+  b.items[0] = P(x = 900, y = 900)
+  mut s : i64 = 0
+  for q in c.items { s += q.x * 2 + q.y }
+  s + c.tag + c.last
+}
+en := fn() -> i64 {
+  mut b := EB(a = 1, es = [E.One(4), E.Two(3, 2)], b = 7)
+  s := ev(b.es[0]) + ev(b.es[1]) + b.b
+  b.es[idx(0)] = E.None0
+  s + ev(b.es[0]) + ev(b.es[1])
+}
+deep := fn() -> i64 {
+  mut d := Deep(z = 1, bx = Box(tag = 2, items = [mk(1), mk(2), mk(3)], last = 4), w = 5)
+  d.bx.items[idx(1)].x = 50
+  d.bx.items[2] = P(x = 60, y = 61)
+  d.bx.items = [d.bx.items[2], d.bx.items[1], d.bx.items[0]]
+  xs := d.bx.items
+  d.bx.last + d.z + d.w + xs[0].x + xs[1].x * 10 + d.bx.items[2].y
+}
+hold := fn() -> i64 {
+  mut h := Hold(hs = [Arr(k = 1, v = [1, 2, 3, 4]), Arr(k = 2, v = [5, 6, 7, 8])], n = 3)
+  h.hs[idx(1)].v[idx(2)] = 70
+  h.hs[idx(0)].v[idx(1)] = 20
+  k3 := idx(3)
+  h.hs[0].v[k3] += 1
+  mut s : i64 = 0
+  mut i : usize = 0
+  while i < 4 { s = s * 3 + h.hs[0].v[i] + h.hs[1].v[i]; i += 1 }
+  s + h.n + h.hs[1].k
+}
+main := fn() -> i64 {
+  if rd() != 1 + 9 + 1 + 40 + 600 + 5 + 3 { return 1 }
+  if wr() != (0 * 2 + 6) + (7 * 2 + 16) + (20 * 2 + 26) + 1 + 9 { return 2 }
+  if en() != 4 + 32 + 7 + 100 + 32 { return 3 }
+  if deep() != 4 + 1 + 5 + 60 + 500 + 2 { return 4 }
+  if hold() != ((6 * 3 + 26) * 3 + 73) * 3 + 13 + 3 + 2 { return 5 }
+  42
+}
+AL
+  cat > "$d/ir_arr_field_agg.al" <<'AL'
+P := struct { x : i64, y : i64 }
+Box := struct { tag : i64, items : [P; 3], last : i64 }
+Arr := struct { k : i64, v : [i64; 2] }
+hit := fn(p : ptr(mut i64), v : i64) -> i64 { deref(p) = deref(p) * 10 + v; v }
+hu := fn(p : ptr(mut i64), v : i64, i : usize) -> usize { deref(p) = deref(p) * 10 + v; i }
+order := fn() -> i64 {
+  mut t : i64 = 0
+  mut xs : [Arr; 2] = [Arr(k = 1, v = [1, 2]), Arr(k = 2, v = [3, 4])]
+  xs[hu(ptr(mut t), 1, 1)].v[hu(ptr(mut t), 2, 0)] = hit(ptr(mut t), 3)
+  xs[hu(ptr(mut t), 4, 0)].k = hit(ptr(mut t), 5)
+  if xs[1].v[0] != 3 or xs[0].k != 5 { return 1 }
+  t
+}
+sum := fn(b : Box) -> i64 { mut s : i64 = b.tag * 100 + b.last; mut i : usize = 0; while i < 3 { s += b.items[i].x * b.items[i].y; i += 1 }; s }
+bump := fn(in out b : Box, i : usize) { b.items[i].x += 1; b.items[0].y = 9; b.last += 1 }
+viap := fn(p : ptr(mut Box), i : usize) -> i64 { p.items[i].y = 77; deref(p).items[i].x = 5; p.items[i].x + deref(p).items[i].y }
+gen := fn(T : type, v : T, n : usize) -> i64 {
+  b := Box(tag = 1, items = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)], last = 2)
+  b.items[n].x
+}
+main := fn() -> i64 {
+  if order() != 12345 { return 1 }
+  mut b := Box(tag = 2, items = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)], last = 3)
+  if sum(b) != 200 + 3 + 2 + 12 + 30 { return 2 }
+  bump(b, 1)
+  if b.items[1].x != 4 or b.items[0].y != 9 or b.last != 4 { return 3 }
+  if viap(ptr(mut b), 2) != 82 { return 4 }
+  if b.items[2].x != 5 or b.items[2].y != 77 or b.last != 4 { return 5 }
+  if gen(i64, 1, 2) != 5 { return 6 }
+  if gen(u8, 1, 0) != 1 { return 7 }
+  if true { bq := P(x = 8, y = 9); if bq.x != 8 { return 8 } }
+  42
+}
+AL
+  cat > "$d/ir_arr_field_bound.al" <<'AL'
+P := struct { x : i64, y : i64 }
+Box := struct { tag : i64, items : [P; 3], last : i64 }
+idx := fn(i : usize) -> usize { i }
+main := fn() -> i64 {
+  b := Box(tag = 1, items = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)], last = 2)
+  b.items[idx(3)].x
+}
+AL
+  cat > "$d/ir_arr_param_agg.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+idx := fn(i : usize) -> usize { i }
+ev := fn(e : E) -> i64 { match e { E::None0 => { 100 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+sum := fn(ps : [P; 3]) -> i64 { mut s : i64 = 0; for p in ps { s = s * 3 + p.x + p.y }; s + ps[idx(2)].x }
+sume := fn(es : [E; 2], i : usize) -> i64 { ev(es[i]) + ev(es[0]) }
+fill := fn(in out ps : [P; 3], v : i64) { mut i : usize = 0; while i < 3 { ps[i].x = v; ps[i] = P(x = ps[i].x + 1, y = v * 2); i += 1 } }
+fwd := fn(ps : [P; 3]) -> i64 { sum([ps[0], ps[1], ps[2]]) }
+H := struct { a : i64, ps : [P; 3], b : i64 }
+main := fn() -> i64 {
+  mut ps : [P; 3] = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)]
+  if sum(ps) != (3 * 3 + 7) * 3 + 11 + 5 { return 1 }
+  if sum([P(x = 1, y = 0), P(x = 0, y = 0), P(x = 0, y = 0)]) != 9 { return 2 }
+  if fwd(ps) != 64 { return 3 }
+  if sume([E.One(3), E.Two(4, 5)], 1) != 48 { return 4 }
+  fill(ps, 7)
+  if ps[0].x != 8 or ps[2].y != 14 { return 5 }
+  mut h := H(a = 1, ps = ps, b = 2)
+  if sum(h.ps) != ((22 * 3 + 22) * 3 + 22) + 8 { return 6 }
+  fill(h.ps, 1)
+  if h.a != 1 or h.b != 2 or h.ps[2].x != 2 or h.ps[0].y != 2 { return 7 }
+  if ps[0].x != 8 { return 8 }
+  42
+}
+AL
+  cat > "$d/ir_arr_str.al" <<'AL'
+idx := fn(i : usize) -> usize { i }
+pick := fn(k : i64) -> str { if k == 0 { "zero" } else { "other" } }
+tot := fn(xs : [str; 3]) -> i64 { mut s : i64 = 0; for x in xs { s = s * 10 + i64(x.len) }; s }
+loc := fn() -> i64 {
+  mut xs : [str; 3] = ["a", "bcd", pick(0)]
+  mut s : i64 = i64(xs[1].len) * 10 + i64(xs[idx(2)].len)
+  xs[0] = "hello"
+  pk := pick(1)
+  xs[idx(1)] = pk
+  t := xs[1]
+  s = s * 100 + i64(xs[0].len) * 10 + i64(t.len)
+  if xs[0] == "hello" { s += 1000000 }
+  s
+}
+lp := fn() -> i64 {
+  xs : [str; 2] = ["ab", "xyz"]
+  mut s : i64 = 0
+  for x in xs { s = s * 10 + i64(x.len); if x == "xyz" { s += 100 } }
+  mut i : usize = 0
+  while i < xs.len { ys : [str; 1] = [xs[i]]; s += i64(ys[0].len) * 1000; i += 1 }
+  s
+}
+byt := fn() -> i64 { xs : [str; 2] = ["AB", "CD"]; i64(xs[1][0]) }
+main := fn() -> i64 {
+  if loc() != 1000000 + 3455 { return 1 }
+  if lp() != 5123 { return 2 }
+  if byt() != 67 { return 3 }
+  if tot(["a", "bb", "ccc"]) != 123 { return 4 }
+  42
+}
+AL
+  cat > "$d/ir_view_agg.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+W := struct { p : P, e : E, k : u64 }
+N := struct { a : u8, b : i64 }
+idx := fn(i : usize) -> usize { i }
+ev := fn(e : E) -> i64 { match e { E::None0 => { 100 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+sump := fn(ps : Slice(P)) -> i64 { mut s : i64 = 0; for p in ps { s = s * 3 + p.x * 2 + p.y }; s + i64(ps.len) }
+sumi := fn(ps : Slice(P)) -> i64 { mut s : i64 = 0; mut i : usize = 0; while i < ps.len { q := ps[i]; s += ps[i].x * 10 + q.y; i += 1 }; s }
+sume := fn(es : Slice(E)) -> i64 { mut s : i64 = 0; for e in es { s = s * 2 + ev(e) }; s + ev(es[idx(1)]) }
+sumw := fn(ws : Slice(W), i : usize) -> i64 { ws[i].p.y * 100 + ev(ws[i].e) + i64(ws[i].k) }
+fwd := fn(ps : Slice(P)) -> i64 { sump(ps[1..3]) }
+len := fn(ps : Slice(P)) -> usize { ps.len }
+gen := fn(T : type, v : T, ps : Slice(P)) -> i64 { ps[0].x + ps[1].y }
+strs := fn(ss : Slice(str)) -> i64 { mut s : i64 = 0; for x in ss { s = s * 10 + i64(x.len) }; s + i64(ss[0].len) }
+main := fn() -> i64 {
+  mut ps : [P; 3] = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)]
+  if sump(ps[0..3]) != ((4 * 3 + 10) * 3 + 16) + 3 { return 1 }
+  if sumi(ps[0..2]) != 12 + 34 { return 2 }
+  es : [E; 2] = [E.Two(1, 2), E.One(5)]
+  if sume(es[0..2]) != 24 + 5 + 5 { return 3 }
+  ws : [W; 2] = [W(p = P(x = 1, y = 2), e = E.One(3), k = 4), W(p = P(x = 5, y = 6), e = E.None0, k = 7)]
+  if sumw(ws[0..2], 0) != 207 { return 4 }
+  if sumw(ws[0..2], idx(1)) != 707 { return 5 }
+  if fwd(ps[0..3]) != 10 * 3 + 16 + 2 { return 7 }
+  if len(ps[1..1]) != 0 { return 8 }
+  if gen(u8, 1, ps[0..3]) != 5 { return 9 }
+  v := ps[1..3]
+  ps[1].x = 30
+  if v[0].x != 30 { return 10 }
+  if i64(v.len) + v[1].y != 8 { return 11 }
+  st : [str; 3] = ["a", "bcd", "ef"]
+  if strs(st[0..3]) != 133 { return 12 }
+  42
+}
+AL
+  cat > "$d/ir_view_agg_bound.al" <<'AL'
+P := struct { x : i64, y : i64 }
+idx := fn(i : usize) -> usize { i }
+elt := fn(ps : Slice(P), i : usize) -> i64 { ps[i].y }
+main := fn() -> i64 {
+  ps : [P; 3] = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)]
+  if elt(ps[0..2], 1) != 4 { return 1 }
+  elt(ps[0..2], idx(2))
+}
+AL
+  local E2E_TEST="$d"
+  run ir_arr_field_deep 42
+  check_ir_took ir_arr_field_deep rd wr en deep hold ev mk main
+  run ir_arr_field_agg 42
+  check_ir_took ir_arr_field_agg order sum bump viap main
+  ir_cross ir_arr_field_agg 42 main
+  run ir_arr_field_bound 132
+  run ir_arr_param_agg 42
+  check_ir_took ir_arr_param_agg sum sume fill fwd main
+  run ir_arr_str 42
+  check_ir_took ir_arr_str tot loc lp byt main
+  run ir_view_agg 42
+  check_ir_took ir_view_agg sump sumi sume sumw fwd len strs main
+  ir_cross ir_view_agg 42 sumi
+  ir_cross ir_view_agg 42 main
+  run ir_view_agg_bound 132
 }
 
 ## #2391: `deref(f(x)).a = v` evaluates the pointer once, before the value (OP-13), stores a negative value and
@@ -10762,8 +11822,8 @@ issue324_nested_array_param_test() {
 
 ## #1992: an `f32` in memory is four bytes to the shared IR and an `f64` to the legacy emitter, so a type
 ## that holds one never crosses between them, wherever its declaration breaks a line (Grammar §2.4: a
-## newline after `:=` does not end the line, and one before it continues it). `l_*` calls the slice-variadic
-## `count`, so it is legacy-emitted; `i_*` is IR-built, or legacy with every place it shares.
+## newline after `:=` does not end the line, and one before it continues it). `l_*` holds an atomic
+## operation, so it is legacy-emitted; `i_*` is IR-built, or legacy with every place it shares.
 ir_f32_decl_lines_test() {
   local d="$T/ir_f32_decl_lines" k decl
   local E2E_TEST="$d"
@@ -10780,9 +11840,9 @@ ir_f32_decl_lines_test() {
       tab_next) decl=$'M\t:=\t\n\tstruct\t{ v\n : f32, n : u64 }' ;;
     esac
     printf '%s\n' "$decl" \
-      'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
-      'l_take := fn(m : M) -> f32 { if count(1) != 1 { return 0.0 }  m.v + 1.0 }' \
-      'l_give := fn(a : f32) -> M { M(v = a, n = count(1, 2)) }' \
+      'mut HELD : u64 = 0' \
+      'l_take := fn(m : M) -> f32 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); m.v + 1.0 }' \
+      'l_give := fn(a : f32) -> M { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); M(v = a, n = 2) }' \
       'i_take := fn(a : f32) -> f32 { l_take(M(v = a, n = 3)) }' \
       'i_give := fn(a : f32) -> M { M(v = a, n = 9) }' \
       'i_read := fn(a : f32) -> f32 { m := l_give(a)  m.v }' \
@@ -10790,7 +11850,7 @@ ir_f32_decl_lines_test() {
       '  if i_take(4.0) != 5.0 { return 1 }' \
       '  if i_read(2.5) != 2.5 { return 2 }' \
       '  if l_take(i_give(1.5)) != 2.5 { return 3 }' \
-      '  if count(1) != 1 { return 4 }' \
+      '  if HELD != 3 { return 4 }' \
       '  m := i_give(0.5)' \
       '  if m.v != 0.5 or m.n != 9 { return 5 }' \
       '  42' \
@@ -10801,8 +11861,8 @@ ir_f32_decl_lines_test() {
 F :=
   enum { A
     (f32), B }
-count := fn(xs : ...u64) -> u64 { u64(xs.len()) }
-l_s := fn(m : F) -> f32 { if count(1) != 1 { return 0.0 }  match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
+mut HELD : u64 = 0
+l_s := fn(m : F) -> f32 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
 i_c := fn(a : f32) -> f32 { l_s(F.A(a)) }
 main := fn() -> u64 { if i_c(4.0) == 5.0 { return 42 }  1 }
 EOF
@@ -10864,8 +11924,8 @@ EOF
     '}' > "$d/legacy_float_ro_cell.al"
   run_x86 legacy_float_ro_cell 42
   ## `area` has an IR-built copy and a legacy one, and the legacy one cannot read the payload `r`. With no
-  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `count` takes a slice-variadic,
-  ## so its caller `l_area` is legacy: there the operation is refused.
+  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `l_area` holds an
+  ## atomic operation, so it is legacy: there the operation is refused.
   local shape='Shape := enum { Circle(f32), Empty }
 area := fn(s : Shape) -> f32 { match s { Circle(r) => { r * r * 3.0 }; Empty => { 0.0 } } }
 twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
@@ -10873,8 +11933,8 @@ twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
     'main := fn() -> u64 { if twice(Shape.Circle(2.0)) == 24.0 { return 42 }  1 }' > "$d/legacy_float_copy_unused.al"
   run_x86 legacy_float_copy_unused 42
   printf '%s\n' "$shape" \
-    'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
-    'l_area := fn(s : Shape) -> u64 { if count(1) != 1 { return 2 }  if twice(s) == 24.0 { return 42 }  1 }' \
+    'mut HELD : u64 = 0' \
+    'l_area := fn(s : Shape) -> u64 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if twice(s) == 24.0 { return 42 }  1 }' \
     'main := fn() -> u64 { l_area(Shape.Circle(2.0)) }' > "$d/legacy_float_copy_used.al"
   build_reject_has legacy_float_copy_used "does not read this expression as a floating-point value at $d/legacy_float_copy_used.al:2:"
 }
@@ -11175,7 +12235,8 @@ issue1835_runtime_range_test() {
 ## reassigned array local declared without `: [T; N]` (`mut v := [u64(0), u64(0)]`) has no element type
 ## or count to read and is refused (the parent moved one word: 40 and 0 where 42 is due), and so is a
 ## reassignment whose declaration in effect cannot be told apart from a same-named lambda parameter
-## (#1844 tracks copying both), including one written on its own line of a parameter list. A
+## (#1844 tracks copying both), including one written on its own line of a parameter list; that one is the legacy
+## emitter's, and the shared IR builds it (#1992), so `decl_unknown*` are refused under `x86-legacy` and answer 42. A
 ## `[u64; 2]` local that reuses the frame slot of an earlier, out-of-scope `[u8; 16]` of the same name is
 ## refused by the legacy emitter, rather than copied into a block laid out for the other array (#1847; it
 ## answered 2). The shared IR gives each array its own object and builds the program (#1819), so
@@ -11420,7 +12481,7 @@ issue1809_deref_arr_refusals_test() {
     '}' > "$d/bool_local.al"
   for n in bool_global bool_local struct_elem narrow_reassign named_len named_len_reassign expr_len inferred_reassign inferred_reassign_idx decl_unknown decl_unknown_param_line decl_unknown_param_list shared_slot attr_byte_reassign arm_reassign arm_named; do
     src="$d/$n.al"; out="$d/$n.out"; err="$d/$n.err"
-    if [ "$n" = shared_slot ] || [ "$n" = arm_reassign ]; then "$CC" x86-legacy -o "$out" "$src" >/dev/null 2>"$err"; got=$?
+    if [ "$n" = shared_slot ] || [ "$n" = arm_reassign ] || [[ "$n" == decl_unknown* ]]; then "$CC" x86-legacy -o "$out" "$src" >/dev/null 2>"$err"; got=$?
     else "$CC" -o "$out" "$src" >/dev/null 2>"$err"; got=$?; fi
     if [ "$got" = 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build succeeded, want a located reject"; fail=1; continue; fi
     if [ -e "$out" ]; then echo "FAIL issue1809_deref_arr_refusals($n): rejected but left an output artifact"; fail=1; continue; fi
@@ -11451,8 +12512,9 @@ issue1809_deref_arr_refusals_test() {
     then echo "ok   issue1809_deref_arr_refusals(arm_reassign, $n): refused, located"
     else echo "FAIL issue1809_deref_arr_refusals(arm_reassign, $n): rc=$got, want a located reject and no output"; fail=1; fi
   done
-  # comment-before-colon cases now compile successfully (#1859 fix), and the shared IR builds shared_slot and arm_reassign:
-  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr shared_slot arm_reassign; do
+  # comment-before-colon cases now compile successfully (#1859 fix), and the shared IR builds shared_slot, arm_reassign and
+  # decl_unknown*, whose store goes to the binding in scope:
+  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr shared_slot arm_reassign decl_unknown decl_unknown_param_line decl_unknown_param_list; do
     src="$d/$n.al"; out="$d/$n.out"
     "$CC" -o "$out" "$src" >/dev/null 2>&1
     if [ $? != 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build failed, want exit 42"; fail=1; continue; fi
@@ -14230,6 +15292,7 @@ run accept_issue304_nested_slice_field_element_type 42
 ## separate fail-loud lowering gap, recorded by the per-file corpus row), so the proof that the
 ## recovered store EXECUTES is the three cross-backend runners: all three returned the pre-store
 ## value or trapped on the parent and return 42 here.
+run accept_issue623_nested_array_field_store 42
 run_a64 accept_issue623_nested_array_field_store 42
 run_rv64 accept_issue623_nested_array_field_store 42
 run_wat accept_issue623_nested_array_field_store 42
@@ -17333,6 +18396,16 @@ check_ir_took ir_deref_expr_store bump pick same whole payload infer score twice
 ir_cross ir_deref_expr_store 42 whole payload infer
 ir_cross ir_deref_expr_store 42 pick same slot score link_v
 ir_deref_call_store_test
+ir_agg_elements_test
+ir_fn_value_test
+ir_agg_reinterpret_test
+ir_view_result_agg_test
+ir_variadic_test
+ir_byte_fn_arrays_test
+ir_union_test
+ir_run_result_test
+ir_untyped_literal_test
+ir_view_words_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42
@@ -18175,18 +19248,18 @@ run deep_arr_field_roots 14
 check_accept deep_arr_field_roots
 run deep_arr_field_inferred_local 25
 run_a64 deep_arr_field_inferred_local 25
-run_rv64 deep_arr_field_inferred_local 133
-run_wat deep_arr_field_inferred_local 134
+run_rv64 deep_arr_field_inferred_local 25
+run_wat deep_arr_field_inferred_local 25
 check_accept deep_arr_field_inferred_local
 run reject_inferred_arr_field_agg_elem 0
-run_a64 reject_inferred_arr_field_agg_elem 133
-run_rv64 reject_inferred_arr_field_agg_elem 133
-run_wat reject_inferred_arr_field_agg_elem 134
+run_a64 reject_inferred_arr_field_agg_elem 0
+run_rv64 reject_inferred_arr_field_agg_elem 0
+run_wat reject_inferred_arr_field_agg_elem 0
 check_accept reject_inferred_arr_field_agg_elem
 run reject_inferred_arr_field_agg_read 42
-run_a64 reject_inferred_arr_field_agg_read 133
-run_rv64 reject_inferred_arr_field_agg_read 133
-run_wat reject_inferred_arr_field_agg_read 134
+run_a64 reject_inferred_arr_field_agg_read 42
+run_rv64 reject_inferred_arr_field_agg_read 42
+run_wat reject_inferred_arr_field_agg_read 42
 check_accept reject_inferred_arr_field_agg_read
 ## Issue #43 bounded slice: an inferred unannotated homogeneous word-granular local array now accepts
 ## `xs[i].arr[j] = P(...)` on AArch64; aggregate reads and unsupported backends remain fail-loud.
@@ -18249,17 +19322,19 @@ check_accept struct_array_of_struct_field
 ## remain in the same focused fixture. The Slice(P), packed, pointer, generic, enum, global and
 ## non-x86 paths stay outside this registration.
 run_x86 struct_field_array_narrow_write 42
-## The LOCAL [Struct; N] field now works (above). The POINTER-COMPOUND `deref(p).cells[i].m` (a struct array
-## field through a non-local root) stays a controlled panic — never a silent-0 / SIGILL — until the deep-nested
-## resolver composes it. Workaround: bind the pointee to a local.
-build_reject_has lower_bugB_array_of_struct_field "tuple/array element field not resolvable"
+## The same field through a pointer, `deref(p).cells[i].m`: a place of the shared IR (#1992). The legacy
+## emitter has only the local form and refuses this one by a panic, never a silent 0.
+run_x86 lower_bugB_array_of_struct_field 30
+## #1992: a store into a place no shape-specific recognizer names (`h.hs[i].v[j] = v`) reaches the element. It
+## was read as a discarded value, and the rest of the block was dropped without a diagnostic.
+run_x86 deep_place_store 42
 ## Scalar array elements through a pointer-derived struct field are now supported; aggregate and
 ## deeper non-local forms above remain deliberate fail-loud fences.
 run_x86 deref_array_field_place 42
 check_accept deref_array_field_place
 ## Issue #220: AArch64 pointer-derived word-tier array-element field read/write at a runtime index;
-## x86, RV64 and WAT retain their existing explicit fail-loud boundaries until their own slices land.
-build_reject_has issue220_a64_deref_array_field "tuple/array element field not resolvable"
+## x86_64 answers it from the shared IR (#1992); RV64 and WAT keep their fail-loud boundaries.
+run_x86 issue220_a64_deref_array_field 42
 run_a64 issue220_a64_deref_array_field 42
 run_rv64 issue220_a64_deref_array_field 133
 run_wat issue220_a64_deref_array_field 134
@@ -19086,7 +20161,7 @@ run tuple_enum_component 42
 run nested_enum_struct_enum 42
 run enum_array_struct_payload 42
 run_x86 issue254_enum_struct_field_array 42
-build_reject_has issue254_pointer_probe "indexing a struct array FIELD through a non-local root"
+run_x86 issue254_pointer_probe 2
 build_reject_has issue254_packed_probe "matching an enum element of a packed/byte-layout struct array field"
 run nested_tuple_bracket 42
 run nested_tuple_dot 42
@@ -20551,7 +21626,8 @@ run slice_array_elem_view_locals 23
 run str_array_elem_vars 23
 run slice_view_local_field 33
 build_reject_has reject_slice_wide_array_elem "supported on x86_64 only for Slice(u8)"
-build_reject_has reject_slice_wide_param_elem "supported on x86_64 only for Slice(u8)"
+## An empty `Slice(Slice(u64))` parameter indexed past its end traps; x86_64 refused it before the IR built it (#1992).
+run_x86_trap slice_wide_param_elem_oob 132
 ## #1181 — `t[i] = <view>` stores the whole pair into a `[Slice(u8); N]` / `[str; N]` element. NON-VACUOUS on the
 ## parent (main d09e472b, x86_64): the Slice store was refused, and the str store kept the old length (exit 1).
 run slice_array_elem_store 42
@@ -20791,11 +21867,11 @@ run issue441_bitcast_int_to_ptr_struct 42
 run_a64 issue441_bitcast_int_to_ptr_struct 42
 run_rv64 issue441_bitcast_int_to_ptr_struct 42
 ## Issue #441 (control): the third preserved non-scalar target — a bare USER TYPE name — is NOT one
-## machine word and has no aggregate-value path on aarch64/riscv64, so it must stay fail-loud there
-## rather than become a wrong value. 133 is the SIGTRAP status of that located fence, not an exit code.
+## machine word. The legacy aarch64/riscv64 emitters have no aggregate-value path for it and trapped; the
+## shared IR builds it on every target (#1992), so all answer the bits.
 run issue441_bitcast_aggregate_target_fence 42
-run_a64 issue441_bitcast_aggregate_target_fence 133
-run_rv64 issue441_bitcast_aggregate_target_fence 133
+run_a64 issue441_bitcast_aggregate_target_fence 42
+run_rv64 issue441_bitcast_aggregate_target_fence 42
 run ptr_ret_infer 42
 run ambient_hashmap_value 42
 run option_map 42

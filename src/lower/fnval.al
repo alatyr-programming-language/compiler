@@ -62,10 +62,15 @@ pub fnty_skip_ws := fn(src : ptr(u8), p0 : usize, lim : usize) -> usize {
 ## The offset just PAST the balanced parameter list `(…)` of the fn-value type whose `fn` keyword sits
 ## at `p0` — the anchor for the `-> R` tail. 0 when the text at `p0` is not a `fn (…)` type.
 fnty_params_end := fn(src : ptr(u8), p0 : usize) -> usize {
-  lim := p0 + 4096
   if str_at((src + p0), 2) != "fn" { return 0 }
-  mut p := fnty_skip_ws(src, p0 + 2, lim)
-  if str_at((src + p), 1) != "(" { return 0 }
+  fnty_paren_end(src, fnty_skip_ws(src, p0 + 2, p0 + 4096))
+}
+
+## The offset just PAST the `)` that closes the `(` at `p0`; 0 when no `(` sits there.
+fnty_paren_end := fn(src : ptr(u8), p0 : usize) -> usize {
+  lim := p0 + 4096
+  if str_at((src + p0), 1) != "(" { return 0 }
+  mut p := p0
   mut d := 0
   mut r : usize = 0
   while p < lim {
@@ -105,6 +110,19 @@ pub fnty_ret_span := fn(src : ptr(u8), p0 : usize) -> CSpan {
   p = fnty_skip_ws(src, p + 2, lim)
   e := fnty_name_end(src, p, lim)
   if e == p { return CSpan(s = 0, n = 0) }
+  CSpan(s = p, n = e - p)
+}
+
+## The span of the TUPLE that the fn-value type at `p0` returns (`fn(…) -> (T, U)` → `(T, U)`), which
+## `fnty_ret_span` answers with 0/0; 0/0 here for every other return.
+fnty_ret_tuple := fn(src : ptr(u8), p0 : usize) -> CSpan {
+  pe := fnty_params_end(src, p0)
+  if pe == 0 { return CSpan(s = 0, n = 0) }
+  ar := fnty_skip_ws(src, pe, pe + 4096)
+  if str_at((src + ar), 2) != "->" { return CSpan(s = 0, n = 0) }
+  p := fnty_skip_ws(src, ar + 2, ar + 4096)
+  e := fnty_paren_end(src, p)
+  if e == 0 { return CSpan(s = 0, n = 0) }
   CSpan(s = p, n = e - p)
 }
 
@@ -257,6 +275,15 @@ pub ind_call_ret_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), 
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   res
+}
+
+## The span of the TUPLE an INDIRECT call through an annotated fn value returns, else 0/0.
+pub ind_call_ret_tuple := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena) -> CSpan {
+  cp := call_parts(e)
+  if not cp.is_call { return CSpan(s = 0, n = 0) }
+  tp := fnval_ty_pos(cp.cs, cp.cl, src, a)
+  if tp == 0 { return CSpan(s = 0, n = 0) }
+  fnty_ret_tuple(src, tp)
 }
 
 ## Does the INDIRECT call `e` return an ENUM? (the fn-value dual of `fn_returns_enum`.)
@@ -450,7 +477,7 @@ pub fnval_param_fmask := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> usize {
 ## a blind lowering — the shape used to leak the callee's CODE ADDRESS as the result.
 
 ## Is `c` an identifier byte (so a `fn` match inside a type text is a WHOLE word, not the head of `fnord`)?
-ecallee_ident_char := fn(c : str) -> bool {
+pub ecallee_ident_char := fn(c : str) -> bool {
   if c >= "a" and c <= "z" { return true }
   if c >= "A" and c <= "Z" { return true }
   if c >= "0" and c <= "9" { return true }

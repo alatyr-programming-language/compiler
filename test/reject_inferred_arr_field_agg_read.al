@@ -2,6 +2,7 @@
 ## read/bind `q := xs[i].arr[j]` remains unsupported on AArch64.
 ## Failure-first on parent origin/main 07492f4: x86_64=42 (run exit code), AArch64=133 (brk),
 ## RV64=133 (ebreak), WAT=134 (unreachable).
+## Since #1992 the shared IR builds the function on every target: each answers 42.
 P := struct { a : u64, b : u64 }
 S := struct { pad : u64, arr : [P; 2], tail : u64 }
 
