@@ -771,10 +771,18 @@ naming_hit := fn(src : ptr(u8), nm : Option(ModSpan), ctx : bool, ms : usize, ml
   }
 }
 
+## The index `spelling_file` answered last, a place to look first.
+mut SPELL_LAST : usize = 0
 ## The file index whose extent holds offset `off` in the published table: the last file starting at
 ## or before `off` (files are appended in order, so their offsets ascend), if `off` is inside it.
 spelling_file := fn(so : ptr(rt::Vec), sl : ptr(rt::Vec), off : usize) -> Option(u64) {
   n := rt::vec_len(deref(so))
+  ## Most questions are about the file the last one was about. The files are disjoint, so a hit is the answer.
+  last := SPELL_LAST
+  if last < n {
+    at := rt::vec_get(deref(so), last)
+    if at <= off and off < at + rt::vec_get(deref(sl), last) { return Option(u64).Some(u64(last)) }
+  }
   mut lo : usize = 0
   mut hi : usize = n
   while lo < hi {
@@ -783,7 +791,10 @@ spelling_file := fn(so : ptr(rt::Vec), sl : ptr(rt::Vec), off : usize) -> Option
   }
   if lo == 0 { return Option(u64).None }
   k := lo - 1
-  if off < rt::vec_get(deref(so), k) + rt::vec_get(deref(sl), k) { return Option(u64).Some(u64(k)) }
+  if off < rt::vec_get(deref(so), k) + rt::vec_get(deref(sl), k) {
+    SPELL_LAST = k
+    return Option(u64).Some(u64(k))
+  }
   Option(u64).None
 }
 
@@ -1550,6 +1561,7 @@ pub type_span_resolves_alike := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usiz
 ## the same module shared a line, so the first answer (`m`'s struct) was every later one's, and the
 ## root's struct was read with `m`'s layout (#1808, a wrong value).
 same_path_head := fn(src : ptr(u8), as_ : usize, an : usize, bs : usize, bn : usize) -> bool {
+  if as_ == bs and an == bn { return true }
   ha := type_path_head(src, as_, an)
   hb := type_path_head(src, bs, bn)
   if ha.n != hb.n { return false }
