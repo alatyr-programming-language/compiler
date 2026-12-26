@@ -8157,8 +8157,8 @@ check_ir_took() { # name, fn...
 }
 
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
-## read by the other. The scratch copy gives each of them a call of a slice variadic, which the shared IR
-## refuses (a float local did, until slice 8 built one); a
+## read by the other. The scratch copy gives each of them an atomic operation, which the shared IR refuses
+## (a float local and a call of a slice variadic did, until it built them); a
 ## named function that is selected from the IR all the same fails the row, for it would cross nothing.
 ir_cross() { # name, want, fn...
   local name="$1" want="$2" d="$T/ir_cross" f src out sel got
@@ -8167,9 +8167,9 @@ ir_cross() { # name, want, fn...
   src="$d/$name.al"; out="$d/$name.out"
   awk -v names="$*" '
     BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
-    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy := zz_count(1)\n "); done++ }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  mut zz_cell : u64 = 0\n  zz_legacy := atomic::fetch_add(ptr(mut zz_cell), 1, Ordering.seq_cst)\n "); done++ }
     { print }
-    END { print "zz_count := fn(xs : ...u64) -> u64 { u64(xs.len()) }"; exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
+    END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
   "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
   [ -n "$sel" ] || { echo "FAIL $name(ir-cross): nothing selected from the IR"; fail=1; return; }
   for f in "$@"; do
