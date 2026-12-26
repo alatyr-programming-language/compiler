@@ -4161,8 +4161,8 @@ $ := fn() -> u64 { return a + b }
 > loop { continue; break }
 > if a > 1 { x = 1; y = 2 } else if b { x = 2 } else { x = 3 }
 > if a { x = 1 }
-> if e is Some(v) { x = v }
-> while e is Some(v) { x = v }
+> x := match e { A => { a = 1; b }; B(v) => { y := v; y + 1 }; _ => 3 }
+> x := if a > b { y := 1; y } else if c { z := 2; z } else { w := 3; w }
 > match e { A => { x = 1 }; B(v) => { x = v; y = 2 }; C | D => { x = 3 }; _ => {} }
 > match e { A => { f^() }; B => { g^() } }
 > defer f(a)
@@ -12346,6 +12346,7 @@ fmt_test_has_all elseif_chain_value_form 42 "} else if "
 ## Tooling §4.3.4 — every comment is kept beside the code it documents, on its own line or trailing (#397).
 ## `fmt_test` compares the number of `##` lines; the needles pin where each comment stands.
 fmt_test_has_all fmt_body_comments 42 "  ## above the first statement" "  if n == 0 { # beside the header" "    return 1 ## beside a return" "    # last in a block" "    # only a comment" "  mut i := n # beside a binding" "  while i > 100 { # beside a one-line block" "  sum := i + # beside an operator" '  s := "# {not a comment}" # after a string that holds one' "  ## last in the body" "  if sink(unchecked bitcast(usize, m)) != 18446744073709551615 {" "## after the last declaration"
+fmt_test_has_all fmt_value_block_comments 42 "  y := match n { # beside the match" "    ## above an arm" "    1 => { # beside an arm" "      ## first in an arm" "      q := n * 10 # beside a binding" "      q # beside the value" "      ## last in an arm" "    2 => 7 # beside a bare arm" "    ## last in the match" "    # first in a branch" "    # before else" "  } else if y == 7 { # beside else if" "  } else { # beside else" "    # above the value" "    # end of else" "    # first in a block" "    # end of the block" "  # after the block"
 ## TOOL-26 (#1554): the comment of a line laid out as several trails the first of them, and does not keep
 ## on one line a construct that does not fit. One that fits stays, its comment one space after it.
 fmt_test_has_all fmt_comment_expands 42 "  y : u64 = match e { A => 1; B => 2 } # fits" "  z := match e { # wide" "    A => a_function_with_a_long_name(1111111111)" "    A => 1 # two arms on a line" "    B => 2" "    # above no arm" "  v := if y == 1 { # cond"
@@ -12369,10 +12370,18 @@ check_build_located reject_bare_return_fn_value_semi 4 "a BARE \`return\` in a b
 check_build_located reject_bare_break_line 5 "a BARE \`break\` out of a \`loop\` whose value is used"
 check_build_located reject_bare_break_semi 6 "a BARE \`break\` out of a \`loop\` whose value is used"
 check_build_located reject_bare_break_label 7 "a BARE \`break\` out of a \`loop\` whose value is used"
+# A value block (#1149) is no loop of the user's: a bare exit in its branch leaves the loop or function around it.
+run bare_exit_value_block 42
+run_a64 bare_exit_value_block 42
+run_rv64 bare_exit_value_block 42
+run_wat bare_exit_value_block 42
+fmt_test bare_exit_value_block 42
+check_build_located reject_bare_break_value_block 10 "a BARE \`break\` out of a \`loop\` whose value is used"
+check_build_located reject_bare_return_value_block 6 "a BARE \`return\` in a body with a result"
 fmt_test_has_all fmt_written_forms 42 "    A | B => {" "    C | D => {" "    return" "  a := unchecked G + 0" "  b := unchecked { G }" "  c := unchecked (G + 0)"
 ## #1395: `lt` lost its `Array` arm and its `_` patterns. A module, so nothing runs it; the text is what
 ## `scripts/fmt_corpus.sh` compares for every module, and these are the arms that went missing.
-fmt_module_has_all lib/base/derive.al "    Enum(_) => {" "          _ => match b {" "            _ => { return true }" "    Array(_) => {"
+fmt_module_has_all lib/base/derive.al "    Enum(_) => {" "          _ => match b {" "            _ => {" "              return true" "    Array(_) => {"
 ## A declaration fmt cannot rebuild is written as its author left it, and fmt says so.
 fmt_note_has import_reexport "is kept as written: fmt cannot rebuild its text at line"
 fmt_module_has_all test/import_reexport.al "module facade" "module import_reexport"
@@ -12387,9 +12396,9 @@ fmt_test_has_all comptime_typeinfo_n 34 "cnt((u64, u64, u64, u64))"
 fmt_crossmod_test
 fmt_package_test
 fmt_moved_comment_test 300
-# 1900 counts five of the 112 programs whole. `fmt` keeps them as written even without a comment: the brand
-# (`$(T) := brand(u64)`), `(a + b) * -c`, `'a' + 1.5`, and `is Some(v)` as the condition of an `if` and of a
-# `while`. Their 155 comments show only that kept text is copied, not that a comment is put back.
+# 1900 counts three of the 112 programs whole. `fmt` keeps them as written even without a comment: the brand
+# (`$(T) := brand(u64)`), `(a + b) * -c` and `'a' + 1.5`. Their 77 comments show only that kept text is copied,
+# not that a comment is put back. `is Some(v)` as a condition is no program here: it is not parsed (#1982).
 fmt_planted_comment_test 4000 1900
 fmt_no_final_newline_test
 fmt_deep_comment_test 40
