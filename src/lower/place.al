@@ -73,6 +73,16 @@ pub agg_field_of := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx))
     ## #1654 — in a generic instance, a field whose declared type is the type PARAMETER (`v : T` in
     ## `Box(T)`) resolves to `T`, not to the substituted concrete type. Without this, the aggregate gate
     ## sees `T` (not a struct/enum) and classifies the field as scalar, so enum/struct field data is lost.
+    ## A `T` that is the struct's OWN parameter is what the instance spells for it (`u64` of `Box(u64)`), whatever
+    ## the enclosing generic's parameter of the same name stands for (`T` = `Box(u64)` in `base::derive::eq`).
+    own := own_param_targ(cx.decls, cx.src, bt, ft, deref(cx.mar))
+    if own.n != 0 {
+      oc := str_at((cx.src + own.s), 1)
+      if oc != "(" and oc != "[" { ft = own }
+      else if cx.it_l != 0 {
+        reject_tuple_targ_field(cx, bt.s)
+      }
+    }
     if cx.gp_l != 0 and cx.it_l != 0 and ft.n != 0 and lower_ctx::streq(cx.src, ft.s, ft.n, cx.gp_s, cx.gp_l) { ft = CSpan(s = cx.it_s, n = cx.it_l) }
     else if cx.gp2_l != 0 and cx.it2_l != 0 and ft.n != 0 and lower_ctx::streq(cx.src, ft.s, ft.n, cx.gp2_s, cx.gp2_l) { ft = CSpan(s = cx.it2_s, n = cx.it2_l) }
     ftb := base_type_name(cx.src, ft.s, ft.n)
@@ -108,6 +118,51 @@ pub agg_field_of := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx))
     }
   }
   res
+}
+## A generic struct lays a tuple or an array argument out as one word (#1849), so a field `v : T` holding one has no
+## address to pass. `s` is the struct type as written.
+reject_tuple_targ_field := fn(cx : ptr(LCtx), s : usize) {
+  if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
+  panic("selfhost: a field of a generic struct whose type argument is a tuple or an array cannot be passed on yet; name the argument (`P := struct { ... }`)")
+}
+## Refuse to compare `e` when its type is a generic struct that spells an enclosing type parameter (`a : G(U)`) bound
+## to a tuple or an array, and a field is declared as the struct's own parameter. The derived `eq` is instantiated at
+## the text `G(U)` and cannot see what `U` is, so `agg_field_of` cannot refuse it there.
+pub reject_tuple_targ_compare := fn(e : ptr(Expr), cx : ptr(LCtx)) {
+  t := expr_type_span(e, cx)
+  if t.n == 0 { return }
+  hd := base_type_name(cx.src, t.s, t.n)
+  di := struct_decl_of(cx.decls, cx.src, hd.s, hd.n)
+  if di < 0 { return }
+  mut f := deref(lower_ctx::decl_get(cx.decls, usize(di))).fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        own := own_param_targ(cx.decls, cx.src, t, CSpan(s = fd.ts, n = fd.tl), deref(cx.mar))
+        if own.n != 0 {
+          enc := call_tparam_targ(cx, own.s, own.n)
+          if enc.n != 0 {
+            c := str_at((cx.src + enc.s), 1)
+            if c == "(" or c == "[" { reject_tuple_targ_field(cx, t.s) }
+          }
+        }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+}
+## The type argument the struct type `bt` spells for its own type parameter `ft`; 0/0 when `ft` names none, or
+## `bt` spells no argument.
+own_param_targ := fn(decls : ptr(rt::Vec), src : ptr(u8), bt : CSpan, ft : CSpan, a : rt::Arena) -> CSpan {
+  hd := base_type_name(src, bt.s, bt.n)
+  di := struct_decl_of(decls, src, hd.s, hd.n)
+  if di < 0 or ft.n == 0 { return CSpan(s = 0, n = 0) }
+  pos := lower_layout::param_pos(decls, usize(di), src, ft.s, ft.n, a)
+  if pos < 0 { return CSpan(s = 0, n = 0) }
+  t := lower_layout::typearg_at(src, hd.s, hd.n, usize(pos))
+  CSpan(s = t.s, n = t.n)
 }
 ## The word-0 address of a POINTER-ROOTED aggregate place into %rax — the one load behind every
 ## `AggFld.is_ref` consumer. The root slot (a by-ref struct param, or the pointer under `deref(p)`)

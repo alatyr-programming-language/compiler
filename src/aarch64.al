@@ -26,7 +26,7 @@
 ## compound conditions + `mut` flags); NO `return <nested-call>` (use a `mut` accumulator). A helper may
 ## take >6 params (verified), but a NEW struct RETURN type mis-lowers under the frozen seed → resolve
 ## struct-type spans via separate usize accessors, never a returned struct.
-(Arg, Arm, Bind, Decl, Expr, FieldDecl, Param, Stmt, local_is_mut) := ast
+(Arg, Arm, Bind, Decl, Expr, FieldDecl, Param, Stmt) := ast
 (bnd_ns, bnd_nl, bnd_next, bind_count, bind_same) := ast
 fld_p := ast::fld_p
 param_p := ast::param_p
@@ -42,7 +42,7 @@ stmt_any := ast::stmt_any
 (push_str, push_int) := rt
 ## The shared-IR instruction selector, a child module (`src/aarch64/isel.al`).
 (a64_isel_try, a64_isel_plan, a64_cc_code, A64Cmp) := isel
-(layout_kind, layout_kind_is_packed, layout_kind_is_byte, struct_decl_of, struct_words, field_word_offset, field_words, standard_field_byte_offset, layout_field_offset_bytes, layout_elem_stride_bytes, array_elem_word_reservation, array_lit_byte_elem, std_array_elem_byte_tier, std_struct_is_byte_writable, std_struct_is_word_granular, standard_type_byte_size, scalar_byte_size, std_struct_has_direct_byte_layout, std_struct_has_byte_layout, std_struct_is_u8_pair, std_struct_is_native_u8_pair, packed_field_byte_offset, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, require_no_byte_layout_array_elem) := lower_layout
+(layout_kind, layout_kind_is_byte, struct_decl_of, struct_words, field_word_offset, field_words, standard_field_byte_offset, layout_field_offset_bytes, layout_elem_stride_bytes, array_elem_word_reservation, array_lit_byte_elem, std_array_elem_byte_tier, std_struct_is_byte_writable, std_struct_is_word_granular, standard_type_byte_size, scalar_byte_size, std_struct_has_direct_byte_layout, std_struct_has_byte_layout, std_struct_is_u8_pair, std_struct_is_native_u8_pair, std_copy_kind, std_copy_image_bytes, layout_copy_nsteps, layout_copy_step, require_no_byte_layout_array_elem) := lower_layout
 (enum_decl_of, variant_index, variant_known, enum_payload_words, enum_inst_words, agg_words) := lower_layout
 (typearg_at, base_type_name) := lower_layout
 compfor_iter_arg := lower_layout::compfor_iter_arg
@@ -52,7 +52,7 @@ cmp_operand_bitcast_kind := lower_layout::cmp_operand_bitcast_kind
 (const_denoted_value, const_denote_ns, const_denote_nl) := lower_layout
 (param_ann_signed, param_ann_unsigned, named_param_is_float, callee_ret_is_float) := lower_layout
 (callee_ret_is_signed, arrty_elem_signed, arrty_elem_unsigned, lit_arith_i64) := lower_layout
-(ct_kind_of_name, ct_num_kind_of_name, ct_scalar_num_kind, ct_type_kind, std_ty_aggregate, struct_plain, ty_is_scalar) := lower_layout
+(std_ty_aggregate, struct_plain, ty_is_scalar) := lower_layout
 (decl_tparam_count, decl_tparam_pos, decl_leading_tparam_run, generic_gi, gen_call_ok, param_tuple_open_at, param_tuple_allscalar_n, arrty_semi, arg_list_count) := lower_layout
 (ex_is_index, ex_index_base, ex_index_idx, ex_is_field, ex_is_num_lit, ex_is_zero_lit, zero_left_guard_skip) := lower_layout
 (ex_var_ns, ex_var_nl, ex_call_argh, ex_struct_lit_args, ex_enum_lit_args, ex_is_array_lit, ex_array_lit_ehead, ex_is_slice, ex_slice_base, ex_slice_lo, ex_slice_hi) := lower_layout
@@ -81,6 +81,9 @@ pub set_cross_test_filter := fn(p : usize, n : usize) -> i64 {
 ## + `@extern("sym")` external symbol (both recover the attribute from source, no Decl field). `CSpan`
 ## is their span-result type. Reused (not duplicated) so the aarch64/x86_64 symbol rules stay identical.
 (CSpan, decl_at, decl_get, node_ptr, streq, param_find, effective_param_count, is_slice_local, arrty_nel, sub_arr_len, ann_span, expr_is_struct_lit, expr_struct_lit_ns, expr_struct_lit_nl, expr_field_base, expr_field_name_s, expr_field_name_l, expr_is_enum_lit, expr_enum_lit_ns, expr_enum_lit_nl, expr_enum_variant_ns, expr_enum_variant_nl, expr_is_str_lit, expr_str_lit_ns, expr_str_lit_nl, expr_str_lit_label, expr_call_name_ns, expr_call_name_nl, typeinfo_arg_span) := lower_ctx
+(CtMember, ct_members_top, ct_members_set, ct_member_type, ct_type_text, ct_member_named) := lower_ctx
+(CtBindSort, CtBound, ct_bound_top, ct_bound_set) := lower_ctx
+(CtCase, CtFact, CtPick) := ct_reflect
 (deref_arr_arm, export_name, extern_symbol, field_type_span, fixed_array_byte_return_len, fixed_array_byte_return_len_span, fn_returns_tuple, refuse_deref_arr_copy, tuple_typearg_span, tuple_words) := lower
 
 handle_id := fn(e : ptr(Expr)) -> i64 { i64(unchecked bitcast(usize, e)) }
@@ -255,10 +258,13 @@ a64_match_arms_simple := fn(head : Option(ptr(mut Arm))) -> bool {
 ## (`cli.al`, #1578), so the `comptime if` fold and the `when`-guard fold both read that one published
 ## model (`lower::ctfold`), the same one sema checked against. A private "aarch64" constant here used
 ## to answer while sema read x86_64.
-a64_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
+a64_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8), a : rt::Arena) -> i64 {
   ## slice 0b — the closed `build.*` profile-flag predicates fold with x86's own function.
   bcf := lower::ctfold::closed_cond_fold(cond, src)
   if bcf >= 0 { return bcf }
+  ## `f.name == "x"` / `f.mutable` over a `comptime for` variable (Comptime §5.1).
+  mcf : CtFact = ct_reflect::ct_member_cond(cond, src)
+  match mcf { CtFact::CfYes => { return 1 }; CtFact::CfNo => { return 0 }; CtFact::CfOpen => {} }
   mut r := 0 - 1
   match deref(cond) {
     Expr::Bin(op, l, rr) => {
@@ -292,19 +298,19 @@ a64_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
         }
       }
       if an.n == 0 and op == 42 {
-        lv := a64_comp_cond_fold(l, src)
+        lv := a64_comp_cond_fold(l, src, a)
         if lv == 1 { r = 0 }
         if lv == 0 { r = 1 }
       }
       if an.n == 0 and op == 40 {
-        lv := a64_comp_cond_fold(l, src)
-        rv := a64_comp_cond_fold(rr, src)
+        lv := a64_comp_cond_fold(l, src, a)
+        rv := a64_comp_cond_fold(rr, src, a)
         if lv == 0 or rv == 0 { r = 0 }
         if lv == 1 and rv == 1 { r = 1 }
       }
       if an.n == 0 and op == 41 {
-        lv := a64_comp_cond_fold(l, src)
-        rv := a64_comp_cond_fold(rr, src)
+        lv := a64_comp_cond_fold(l, src, a)
+        rv := a64_comp_cond_fold(rr, src, a)
         if lv == 1 or rv == 1 { r = 1 }
         if lv == 0 and rv == 0 { r = 0 }
       }
@@ -317,21 +323,13 @@ a64_comp_cond_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
         if A64_CHK { r = 1 } else { r = 0 }
       }
     }
-    ## `match typeinfo(T) { <Kind>(_) => true; _ => false }` used as a comptime-if CONDITION (§8): fold
-    ## by T's KIND inside a mono INSTANCE (A64_SUB active). The FIRST arm's variant name is the tested
-    ## kind; a match → 1, else 0. Mirrors x86 `comptime_cond_eval`'s `Match` arm. `a64_decls()` supplies
-    ## decls (set per-fn in `emit_a64_fn`, always live during body emit).
+    ## `match typeinfo(X) { … }` as a condition: the value of the arm the case selects, folded here again.
     Expr::Match(scrut, arms_head) => {
-      if A64_SUB_ITL != 0 {
-        kind := ct_type_kind(A64_SUB_ITS, A64_SUB_ITL, a64_decls(), src)
-        am := deref(arm_p(ast::arm_at(arms_head, "aarch64: comptime match has no arms")))
-        if am.vl != 0 {
-          want := ct_kind_of_name(src, am.vs, am.vl)
-          if want >= 0 { if kind == want { r = 1 } else { r = 0 } }
-        }
-      }
+      av := ct_reflect::ct_pick_case_value(a64_match_case(scrut, a64_decls(), src, a), arms_head, src)
+      match av { Some(v) => { r = a64_comp_cond_fold(v, src, a) }; None => {} }
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Call | Expr::StructLit | Expr::EnumLit
+    Expr::BoolLit(v) => { if v != 0 { r = 1 } else { r = 0 } }
+    Expr::Num | Expr::Var | Expr::If | Expr::Call | Expr::StructLit | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
@@ -841,6 +839,25 @@ mut A64_SUB_GPS3 := 0
 mut A64_SUB_GPL3 := 0
 mut A64_SUB_ITS3 : usize = 0
 mut A64_SUB_ITL3 : usize = 0
+## The type a comptime type operand `[s, s+n)` names in the active instance: the member's type for a
+## loop's `f.type`, the instance's argument for a type parameter, else the spelling itself. An absent
+## operand (`n == 0`) is the instance type.
+a64_inst_type := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  if n == 0 { return CSpan(s = A64_SUB_ITS, n = A64_SUB_ITL) }
+  t := ct_type_text(src, s, n)
+  if A64_SUB_GPL != 0 and streq(src, t.s, t.n, A64_SUB_GPS, A64_SUB_GPL) { return CSpan(s = A64_SUB_ITS, n = A64_SUB_ITL) }
+  if A64_SUB_GPL2 != 0 and streq(src, t.s, t.n, A64_SUB_GPS2, A64_SUB_GPL2) { return CSpan(s = A64_SUB_ITS2, n = A64_SUB_ITL2) }
+  if A64_SUB_GPL3 != 0 and streq(src, t.s, t.n, A64_SUB_GPS3, A64_SUB_GPL3) { return CSpan(s = A64_SUB_ITS3, n = A64_SUB_ITL3) }
+  t
+}
+## The case of a comptime `match` scrutinee in the active instance (`ct_reflect::ct_case`).
+a64_match_case := fn(scrut : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CtCase {
+  tx := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
+  mut ts := 0
+  mut tl := 0
+  if tx.n != 0 { it := a64_inst_type(src, tx.s, tx.n) ; ts = it.s ; tl = it.n }
+  ct_reflect::ct_case(scrut, ts, tl, decls, src, a)
+}
 
 ## The collected monomorphization instance set for the current program: three parallel FIXED module
 ## arrays (generic-decl index / type-arg span start / type-arg span length), `A64_INST_N` live entries.
@@ -2081,72 +2098,6 @@ a64_match_tmp_offset := fn() -> i64 {
 ## THIS variant. Set (save/restore) per generated arm in the wild==2 expansion. 0 = not inside an unroll.
 mut A64_CFVAR_S := 0
 mut A64_CFVAR_L := 0
-## The current COMPTIME-FOR-FIELD loop context (§8 field-derive core, `comptime for f in typeinfo(T).fields`):
-## the loop-var NAME span (A64_CF_VAR_*), the CURRENT field's NAME span (A64_CF_FLD_*), and its TYPE span
-## (A64_CF_TY_*). Set (save/restore) per field in the `Stmt::CompFor` field-unroll. `v.(f)` (an `Expr::
-## CompField`) resolves to the field READ of `v` at A64_CF_FLD_*; `f.type` (an explicit type-arg) resolves
-## to A64_CF_TY_* in a64_resolve_typearg. `A64_CF_VAR_L == 0` = NOT inside a field unroll (all reads inert).
-mut A64_CF_VAR_S := 0
-mut A64_CF_VAR_L := 0
-mut A64_CF_FLD_S := 0
-mut A64_CF_FLD_L := 0
-mut A64_CF_TY_S := 0
-mut A64_CF_TY_L := 0
-## The byte offset of `<f>.offset` for the ACTIVE comptime field descriptor. The field loop is
-## emitted only for a concrete struct instance (`A64_SUB_*`); reuse the shared layout calculators so
-## packed, standard byte-array, and ordinary word-granular structs report the same offsets as value code.
-## Return -1 for a non-active/dynamic descriptor shape; the caller keeps the existing fail-loud path.
-a64_cf_offset_value := fn(e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena) -> i64 {
-  if A64_CF_VAR_L == 0 or A64_SUB_ITL == 0 { return 0 - 1 }
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      if str_at((src + fs), fl) != "offset" { return 0 - 1 }
-      bns := ex_var_ns(base)
-      bnl := ex_var_nl(base)
-      if bnl == 0 or not streq(src, bns, bnl, A64_CF_VAR_S, A64_CF_VAR_L) { return 0 - 1 }
-      ct := base_type_name(src, A64_SUB_ITS, A64_SUB_ITL)
-      if ct.n == 0 { return 0 - 1 }
-      ## THE ORACLE (`lower_layout::layout_kind`) picks the tier — the same decision the value
-      ## paths and the x86 dual use, so four emitters cannot drift apart on one offset.
-      lk := layout_kind(decls, src, ct.s, ct.n, a)
-      if layout_kind_is_packed(lk) { return packed_field_byte_offset(decls, src, ct.s, ct.n, A64_CF_FLD_S, A64_CF_FLD_L, a) }
-      if layout_kind_is_byte(lk) { return standard_field_byte_offset(decls, src, ct.s, ct.n, A64_CF_FLD_S, A64_CF_FLD_L, a) }
-      fwo := field_word_offset(decls, src, ct.s, ct.n, A64_CF_FLD_S, A64_CF_FLD_L, a)
-      if fwo >= 0 { return fwo * 8 }
-      return 0 - 1
-    }
-    ## The group arm's body is `return 0 - 1`, and #673's per-ALTERNATIVE duplication applies: it is
-    ## emitted 23 times. Cheap here and semantically identical; recorded so the size is not a surprise.
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
-  }
-}
-## The comptime value of `<f>.mutable` for the ACTIVE field-derive descriptor. The parser erases the
-## field-level `mut` marker, so use the same source-only recovery as the x86 lower. Return -1 when this
-## expression is not exactly the active `Field(Var(f), "mutable")` shape; the caller then keeps the
-## ordinary field machinery, whose unsupported path is a deliberate `brk` rather than a guessed value.
-a64_cf_mutable_value := fn(e : ptr(Expr), src : ptr(u8)) -> i64 {
-  if A64_CF_VAR_L == 0 { return 0 - 1 }
-  mut r := 0 - 1
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      if str_at((src + fs), fl) == "mutable" {
-        bns := ex_var_ns(base)
-        bnl := ex_var_nl(base)
-        if bnl != 0 and streq(src, bns, bnl, A64_CF_VAR_S, A64_CF_VAR_L) {
-          if local_is_mut(src, A64_CF_FLD_S) { r = 1 } else { r = 0 }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-  r
-}
 ## The current match arm's payload BINDING-list head (pointer bits), so an IMPLICIT generic call in the
 ## body (`hash(p)`, p the payload binding) can infer its type-arg from the binding's payload type via the
 ## A64_ARM_* variant context. Set (save/restore) per arm in emit_a64_match_arms; 0 = not inside an arm.
@@ -2867,19 +2818,12 @@ a64_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
       ts = tt.s
       tl = tt.n
     }
-    ## `f.type` (§8 field-derive) — the type-arg is `Field(Var(f), "type")` where `f` is the active
-    ## comptime field-unroll loop var (A64_CF_VAR set): resolve to the CURRENT field's TYPE (A64_CF_TY),
-    ## so `hash(f.type, v.(f))` routes into the per-field concrete instance. Mirrors x86's cf_ty type-arg.
-    if tl == 0 and A64_CF_VAR_L != 0 and ex_is_field(ea) {
-      cfb := expr_field_base(ea)
-      cfbs := ex_var_ns(cfb)
-      cfbl := ex_var_nl(cfb)
-      cffs := expr_field_name_s(ea)
-      cffl := expr_field_name_l(ea)
-      if cfbl != 0 and streq(src, cfbs, cfbl, A64_CF_VAR_S, A64_CF_VAR_L) and str_at((src + cffs), cffl) == "type" {
-        ts = A64_CF_TY_S
-        tl = A64_CF_TY_L
-      }
+    ## `f.type` over an enclosing `comptime for` variable is the member's type (Comptime §5.1), so
+    ## `hash(f.type, v.(f))` routes into the per-field concrete instance.
+    if tl == 0 {
+      mt := ct_member_type(ea, src)
+      ts = mt.s
+      tl = mt.n
     }
   } else {
     ## IMPLICIT type-arg: infer from the VALUE arg whose param is declared as the type-param `T`. Find that
@@ -2924,7 +2868,9 @@ a64_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
       bcnt := bind_count(bh)
       if bidx == 0 and bcnt == 1 {
         pty := variant_payload_type(decls, src, A64_ARM_ENS, A64_ARM_ENL, A64_ARM_VS, A64_ARM_VL, a)
-        if pty.n != 0 { ts = pty.s ; tl = pty.n }
+        if pty.n != 0 and not lower_layout::enum_payload_open(decls, src, A64_ARM_ENS, A64_ARM_ENL, pty.s, a) { ts = pty.s ; tl = pty.n }
+        ## the head alone (`Option`) does not say what `T` is: the scrutinee's own type does (`Option(u64)`)
+        if tl == 0 { st := lower::static_type::payload_targ(a0, CSpan(s = pty.s, n = pty.n), decls, src, a) ; ts = st.s ; tl = st.n }
       }
     }
   }
@@ -4860,21 +4806,27 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       if (bidx < 0) and isagg { push_str(sb, "  brk #0 // bare struct/array value (copy/arg deferred)\n") }
     }
     Expr::Field(base, fs, fl) => {
-      ## `f.offset` — a comptime FIELD descriptor read. Fold it before ordinary field lowering sees
-      ## the erased loop variable as a runtime name; unresolved forms keep the existing trap path.
-      cfo := a64_cf_offset_value(e, src, decls, a)
-      if cfo >= 0 {
-        push_str(sb, "  ldr x0, =") ; push_int(sb, cfo) ; push_str(sb, "\n")
-        a64_place_sext(e, src, sb)
-        return
+      ## `f.offset` / `f.mutable` — a comptime member descriptor read (`ct_reflect::ct_member_scalar`). It
+      ## has no storage, so it is an immediate, folded before ordinary field lowering sees `f` as a runtime
+      ## name; a part with no scalar value keeps the trap path below.
+      cms := ct_reflect::ct_member_scalar(e, decls, src, a)
+      match cms {
+        Some(cmv) => {
+          push_str(sb, "  ldr x0, =") ; push_int(sb, cmv) ; push_str(sb, "\n")
+          return
+        }
+        None => {}
       }
-      ## `f.mutable` — a comptime FIELD descriptor read. It has no runtime storage; emit the exact
-      ## source-level mutability bit before ordinary field machinery sees `f` as a runtime variable.
-      ## Non-matching shapes return -1 and continue into the existing fail-loud field paths.
-      cfm := a64_cf_mutable_value(e, src)
-      if cfm >= 0 {
-        push_str(sb, "  ldr x0, =") ; push_int(sb, cfm) ; push_str(sb, "\n")
-        a64_place_sext(e, src, sb)
+      ## `typeinfo(X).fields.len` and its siblings: a comptime count, an immediate too. A type without a
+      ## member list has none, and the read traps.
+      ctx := ct_reflect::ct_count_text(e, decls, src, a)
+      if ctx.n != 0 {
+        ct := a64_inst_type(src, ctx.s, ctx.n)
+        cn : Option(i64) = lower_layout::type_member_count(ct.s, ct.n, decls, src)
+        match cn {
+          Some(n) => { push_str(sb, "  ldr x0, =") ; push_int(sb, n) ; push_str(sb, "\n") }
+          None => { push_str(sb, "  brk #0 // typeinfo: no member list\n") }
+        }
         return
       }
       ## `p.f`: a struct LOCAL reads at (frame base + field word offset); a struct PARAM (passed
@@ -5131,18 +5083,19 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       }
       if (not stdhandled) and (not localok) and (not paramok) and (not isslicelen) and (not fldidxdone) and (not gchainok) and (not bindaggok) and (not lchainok) and (not callsretok) { push_str(sb, "  brk #0 // unsupported field access\n") }
     }
-    ## `v.(f)` (Expr::CompField) — a member access named by the comptime field-unroll loop var `f`. When
-    ## `f` is the active loop var (A64_CF_VAR set), reduce to a scalar field READ of `v` at the CURRENT
-    ## field (A64_CF_FLD name span): a struct LOCAL reads at (frame base + field word offset); a struct
+    ## `v.(f)` (Expr::CompField) — a member access named by the comptime loop variable `f`. When
+    ## `f` is bound to a named member, reduce to a scalar field READ of `v` at that
+    ## field: a struct LOCAL reads at (frame base + field word offset); a struct
     ## PARAM (by-reference — the slot holds the base ADDRESS, T substituted to the instance struct) loads
     ## the addr then dereferences at the field. Flat standalone ifs (an if/else-if chain crashes the a64
     ## backend). A non-scalar field / non-struct base is DEFERRED (fail-loud, never a silent miscompile).
     Expr::CompField(base, idx) => {
       cvn_s := ex_var_ns(idx)
       cvn_l := ex_var_nl(idx)
-      cfactive := A64_CF_VAR_L != 0 and cvn_l != 0 and streq(src, cvn_s, cvn_l, A64_CF_VAR_S, A64_CF_VAR_L)
-      cfs := A64_CF_FLD_S
-      cfl := A64_CF_FLD_L
+      cmn := ct_member_named(src, cvn_s, cvn_l)
+      cfactive := cmn.n != 0
+      cfs := cmn.s
+      cfl := cmn.n
       cbns := ex_var_ns(base)
       cbnl := ex_var_nl(base)
       cstys := a64_local_struct_ns(body_head, src, cbns, cbnl, a)
@@ -5231,6 +5184,13 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       else { a64_std_load_width_x0(deref_bitcast_pointee_bytes(inner, body_head, src), deref_bitcast_pointee_signed(inner, body_head, src), sb) }
     }
     Expr::Bin(op, l, r) => {
+      ## `f.name == "x"` over a `comptime for` variable is a comptime fact (Comptime §5.1).
+      ncf : CtFact = ct_reflect::ct_name_cmp(i64(op), l, r, src)
+      match ncf {
+        CtFact::CfYes => { push_str(sb, "  mov x0, #1\n"); return }
+        CtFact::CfNo => { push_str(sb, "  mov x0, #0\n"); return }
+        CtFact::CfOpen => {}
+      }
       ## Stdlib §2.6 BARE AGGREGATE COMPARISON — fail loud BEFORE the operands are materialized. Each
       ## operand word is an aggregate base address (struct/array/slice param) or an enum's word-0
       ## discriminant, so the `cmp x0, x1` below answers on the wrong bits. The `brk #0` traps first;
@@ -6290,6 +6250,9 @@ emit_a64_match_arms := fn(arm : Option(ptr(mut Arm)), ens : usize, enl : usize, 
                   oensV := A64_ARM_ENS ; oenlV := A64_ARM_ENL ; ovsV := A64_ARM_VS ; ovlV := A64_ARM_VL
                   ocvs := A64_CFVAR_S ; ocvl := A64_CFVAR_L ; obV := A64_ARM_BINDS
                   A64_ARM_ENS = ens ; A64_ARM_ENL = enl ; A64_ARM_VS = vfm.ns ; A64_ARM_VL = vfm.nl
+                  ## `var.name` / `var.payload` in the body read this variant, as in a statement loop.
+                  mut tvm := CtMember(vs = am.vs, vl = am.vl, named = true, ns = vfm.ns, nl = vfm.nl, k = usize(vvidx), ts = vfm.ts, tl = vfm.tl, cs = ens, cl = enl, up = ct_members_top())
+                  ct_members_set(Option(ptr(CtMember)).Some(ptr(tvm)))
                   A64_CFVAR_S = vfm.ns ; A64_CFVAR_L = vfm.nl ; A64_ARM_BINDS = am.binds_head
                   a64_bind_push(am.binds_head, eoff)
                   if hasexprV { emit_a64_expr(am.body, sb, a, src, params_head, pcount, body_head, decls, am.binds_head, eoff) }
@@ -6297,6 +6260,7 @@ emit_a64_match_arms := fn(arm : Option(ptr(mut Arm)), ens : usize, enl : usize, 
                   if (not hasexprV) and (not dostmtV) { push_str(sb, "  brk #0 // statement-body match arm in value position deferred\n") }
                   a64_bind_pop(am.binds_head)
                   A64_ARM_ENS = oensV ; A64_ARM_ENL = oenlV ; A64_ARM_VS = ovsV ; A64_ARM_VL = ovlV
+                  ct_members_set(tvm.up)
                   A64_CFVAR_S = ocvs ; A64_CFVAR_L = ocvl ; A64_ARM_BINDS = obV
                   push_str(sb, "  b .Lmend") ; push_int(sb, endid) ; push_str(sb, "\n")
                   push_str(sb, ".LarmskipV") ; push_int(sb, endid) ; push_str(sb, "_") ; push_int(sb, vc) ; push_str(sb, ":\n")
@@ -8853,46 +8817,28 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
           ## emits a fail-loud `brk` (never a silent miscompile). No runtime branch: the erased condition
           ## disappears, the taken branch's statements emit inline.
           Stmt::CompIf(cc, th, el, nx) => {
-            cv := a64_comp_cond_fold(cc, src)
+            cv := a64_comp_cond_fold(cc, src, a)
             if cv == 1 { emit_a64_stmts(th, sb, a, src, params_head, pcount, body_head, decls, frame, bind_head, bind_base) }
             if cv == 0 { emit_a64_stmts(el, sb, a, src, params_head, pcount, body_head, decls, frame, bind_head, bind_base) }
             if cv < 0 { push_str(sb, "  brk #0 // comptime-if: unfoldable condition (needs mono context)\n") }
             s = nx
           }
-          ## `comptime match typeinfo(T) { <Kind>(_) => …, _ => … }` (§8 mono) — fold on T's KIND inside a
-          ## mono INSTANCE (A64_SUB active) and emit ONLY the matching arm's statements (or the `_` arm). An
-          ## inner `comptime match <scalar-kind>` (a Scalar arm's body) keys off the SAME instance type — its
-          ## scrutinee is ignored (like x86), so a lone `_` arm is chosen when no numeric sub-kind matches.
-          ## Mirrors x86 `emit_stmts`' non-payload `Stmt::CompMatch` path (brand-underlying rebind deferred).
-          ## Outside an instance (A64_SUB_ITL == 0) it stays a fail-loud `brk` (never a silent miscompile).
+          ## `comptime match <typeinfo(X) | kind | v.payload> { … }` (Comptime §8.2) — emit ONLY the first arm
+          ## that names the scrutinee's case, with its type or kind binding bound for the body. A scrutinee
+          ## with no known case traps: no arm is right for it.
           Stmt::CompMatch(cmsc, cmah, cmnx) => {
-            if A64_SUB_ITL == 0 { push_str(sb, "  brk #0 // comptime-match: needs mono context\n") }
-            else {
-              kind := ct_type_kind(A64_SUB_ITS, A64_SUB_ITL, decls, src)
-              nkind := ct_scalar_num_kind(A64_SUB_ITS, A64_SUB_ITL, src)
-              mut chosen : Option(ptr(mut Arm)) = Option.None
-              mut cwild : Option(ptr(mut Arm)) = Option.None
-              mut carm : Option(ptr(mut Arm)) = cmah
-              loop {
-                match carm {
-                  Some(carmq) => {
-                    cam := deref(arm_p(carmq))
-                    if cam.wild != 0 { cwild = Option.Some(carmq) }
-                    else if ct_kind_of_name(src, cam.vs, cam.vl) == kind { chosen = Option.Some(carmq) }
-                    else if ct_num_kind_of_name(src, cam.vs, cam.vl) == nkind { chosen = Option.Some(carmq) }
-                    carm = cam.next
-                  }
-                  None => { break }
-                }
+            cmc := a64_match_case(cmsc, decls, src, a)
+            cmp := ct_reflect::ct_pick(cmc, cmah, src)
+            match cmp {
+              CtPick::Take(q) => {
+                am := deref(arm_p(q))
+                mut bf := CtBound(ns = 0, nl = 0, sort = CtBindSort.BTy, ts = 0, tl = 0, up = ct_bound_top())
+                if ct_reflect::ct_arm_bound(bf, cmc, q, decls, src) { ct_bound_set(Option(ptr(CtBound)).Some(ptr(bf))) }
+                emit_a64_stmts(am.body_stmts, sb, a, src, params_head, pcount, body_head, decls, frame, bind_head, bind_base)
+                ct_bound_set(bf.up)
               }
-              chosen = ast::arm_or(chosen, cwild)
-              match chosen {
-                Some(chosenq) => {
-                  cam2 := deref(arm_p(chosenq))
-                  emit_a64_stmts(cam2.body_stmts, sb, a, src, params_head, pcount, body_head, decls, frame, bind_head, bind_base)
-                }
-                None => {}
-              }
+              CtPick::NoArm => {}
+              CtPick::Unknown => { push_str(sb, "  brk #0 // comptime-match: the scrutinee is not comptime-known here\n") }
             }
             s = cmnx
           }
@@ -8933,53 +8879,27 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             }
             s = nx
           }
-          ## `comptime for f in typeinfo(T).fields { body }` (§8 field-derive core) — UNROLL over the concrete
-          ## target struct's fields (from the explicit typeinfo argument, or a mono substitution): for each field, bind the comptime loop
-          ## context (A64_CF_* = loop-var name / field name / field type) then emit the body once. Inside, a
-          ## `v.(f)` (Expr::CompField) resolves to a field READ and `f.type` (an explicit type-arg) to the field
-          ## type. Only for a STRUCT target (`.variants` — cisvar 1 — is the match-arm unroll's job; a tuple/array/
-          ## unresolved target stays a fail-loud `brk`, never a silent miscompile). Saved/restored (single-level).
+          ## `comptime for f in typeinfo(X).<members> { body }` (Comptime §8.3) — emit the body once per member
+          ## of `X` in this instance, with `f` bound to that member (`lower_ctx::CtMember`), which is where
+          ## `v.(f)`, `f.type` and the descriptor parts read it. A variant loop also binds the comptime-variant
+          ## pattern `T.(v)`. A type without that member list stays a fail-loud trap.
           Stmt::CompFor(cvs, cvl, cisvar, cbody, nx) => {
-            mut cfdone := false
-            mut cts := A64_SUB_ITS
-            mut ctl := A64_SUB_ITL
             cia := compfor_iter_arg(src, cvs, cvl)
-            if cia.n != 0 {
-              cts = cia.s
-              ctl = cia.n
-              if A64_SUB_GPL != 0 and streq(src, cts, ctl, A64_SUB_GPS, A64_SUB_GPL) { cts = A64_SUB_ITS ; ctl = A64_SUB_ITL }
-              else if A64_SUB_GPL2 != 0 and streq(src, cts, ctl, A64_SUB_GPS2, A64_SUB_GPL2) { cts = A64_SUB_ITS2 ; ctl = A64_SUB_ITL2 }
-              else if A64_SUB_GPL3 != 0 and streq(src, cts, ctl, A64_SUB_GPS3, A64_SUB_GPL3) { cts = A64_SUB_ITS3 ; ctl = A64_SUB_ITL3 }
-            }
-            if ctl != 0 and cisvar == 0 {
-              bn := base_type_name(src, cts, ctl)
-              sdi := struct_decl_of(decls, src, bn.s, bn.n)
-              if sdi >= 0 {
-                sd := deref(decl_get(decls, usize(sdi)))
-                ov_vs := A64_CF_VAR_S ; ov_vl := A64_CF_VAR_L
-                ov_fs := A64_CF_FLD_S ; ov_fl := A64_CF_FLD_L
-                ov_ts := A64_CF_TY_S ; ov_tl := A64_CF_TY_L
-                mut fd := sd.fields_head
-                loop {
-                  match fd {
-                    Some(fdq) => {
-                      fdd := deref(fld_p(fdq))
-                      A64_CF_VAR_S = cvs ; A64_CF_VAR_L = cvl
-                      A64_CF_FLD_S = fdd.ns ; A64_CF_FLD_L = fdd.nl
-                      A64_CF_TY_S = fdd.ts ; A64_CF_TY_L = fdd.tl
-                      emit_a64_stmts(cbody, sb, a, src, params_head, pcount, body_head, decls, frame, bind_head, bind_base)
-                      fd = fdd.next
-                    }
-                    None => { break }
-                  }
-                }
-                A64_CF_VAR_S = ov_vs ; A64_CF_VAR_L = ov_vl
-                A64_CF_FLD_S = ov_fs ; A64_CF_FLD_L = ov_fl
-                A64_CF_TY_S = ov_ts ; A64_CF_TY_L = ov_tl
-                cfdone = true
+            ct := a64_inst_type(src, cia.s, cia.n)
+            if ct_reflect::ct_has_members(ct.s, ct.n, decls, src, cisvar == 1) {
+              mut m := CtMember(vs = cvs, vl = cvl, named = false, ns = 0, nl = 0, k = 0, ts = 0, tl = 0, cs = ct.s, cl = ct.n, up = ct_members_top())
+              ov_s := A64_CFVAR_S
+              ov_l := A64_CFVAR_L
+              while ct_reflect::ct_member_load(m, decls, src, cisvar == 1, a) {
+                ct_members_set(Option(ptr(CtMember)).Some(ptr(m)))
+                if cisvar == 1 { A64_CFVAR_S = m.ns ; A64_CFVAR_L = m.nl }
+                emit_a64_stmts(cbody, sb, a, src, params_head, pcount, body_head, decls, frame, bind_head, bind_base)
+                m.k += 1
               }
-            }
-            if not cfdone { push_str(sb, "  brk #0 // comptime-for fields: needs a struct mono instance\n") }
+              ct_members_set(m.up)
+              A64_CFVAR_S = ov_s
+              A64_CFVAR_L = ov_l
+            } else { push_str(sb, "  brk #0 // comptime-for: the type has no such member list\n") }
             s = nx
           }
           ## #544 stage 1 — enumerated once #680/#660 made this `match` checked: a new variant is refused here.

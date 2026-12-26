@@ -92,7 +92,7 @@ ecallee_is := ast::ecallee_is
 ## after it could never be imported by bare name (measured — see the file's header).
 ## `set_build_flags` + `BUILD_FLAGS_*` stay HERE (`pub`; `cli` calls it). `compfor_iter_arg` and the
 ## `comptime_arg_end` it calls now live in `lower_layout`, shared with sema (docs/ir-slice-1.md §8.4).
-(lower_show_src_line, comptime_cond_src_off, comptime_reject_cond, comptime_cond_eval, comptime_query_expr_ok, compfor_target_type, comptime_range_bound, comptime_range_count, stmts_have_compfor, stmts_have_variant_template, emit_build_flag_value, target_facet_eq) := ctfold
+(lower_show_src_line, comptime_cond_src_off, comptime_reject_cond, comptime_cond_eval, comptime_query_expr_ok, compfor_target_type, comptime_range_bound, comptime_range_count, stmts_have_compfor, stmts_have_variant_template, emit_build_flag_value, target_facet_eq, codegen_reject) := ctfold
 ## The `@abi(c)` FOREIGN-CALL ABI (`src/lower/abi_c.al`) — a CHILD module under MOD-12, imported by
 ## BARE NAME. It is the C-ABI half of the audit's `abi` band; the rest stays here because `lower::fnval`
 ## already names `emit_call_args`/`nstack_args`/`align_pad`/the float classifiers, and a child-to-child
@@ -104,7 +104,7 @@ ecallee_is := ast::ecallee_is
 ## serialized `CLAYOUT` lanes S3(a)-S3(d) touched. The types (`AggFld`, `FPParts`, `FieldAgg`,
 ## `IFPlace`, `StdFieldPath`, `StdIdxOne`, `StdIdxPath`) stay HERE — the parent constructs and reads
 ## them too, and the child builds them through the §3/TYPE-ANCESTOR chain.
-(agg_field_of, agg_base_struct_span, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
+(agg_field_of, agg_base_struct_span, reject_tuple_targ_compare, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
 (emit_rodata_decl) := rodata
 (scan_str_arg_expr, scan_str_arg_stmts, scan_agg_width_expr, scan_agg_width_stmts, scan_agg_arg_expr, scan_agg_arg_stmts, agg_unbound_sret_block) := scratch
 
@@ -122,6 +122,9 @@ ecallee_is := ast::ecallee_is
 ## Shared foundation extracted to `lower_ctx` (§6 decomposition): the SlotEntry vector type + the generic
 ## arena node-pointer helper. Imported by name so the ~hundreds of `node_ptr(...)` call sites are unchanged.
 (SVec, node_ptr, LCtx, CSpan, var_name_span, asm_str_span, asm_digit, num_lit_value, arg_expr_at) := lower_ctx
+(CtMember, ct_mem_p, ct_members_top, ct_members_set, ct_member_of_var, ct_member_name, ct_member_type, ct_type_text) := lower_ctx
+(CtBindSort, CtBound, ct_bound_top, ct_bound_set) := lower_ctx
+(CtCase, CtFact, CtKind, CtPick) := ct_reflect
 (x86_gpreg, is_raw_instr_call, emit_raw_instr, emit_code_label_name, fn_is_naked) := lower_asm
 (fn_is_inline, decl_is_pub, param_is_comptime, type_is_variadic_rest, decl_is_variadic, decl_is_slice_variadic) := lower_attrs
 
@@ -2046,7 +2049,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
           if bs.n != 0 { return bs }
           return variadic_hole_type_span(v, Option(ptr(mut Stmt)).None, decls, src, a)
         }
-        UfcsBind::Unread => { return none }
+        UfcsBind::Payload | UfcsBind::Unread => { return none }
       }
     }
     None => {}
@@ -2056,7 +2059,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
 ## Is the binding a name of the enclosing scope: a parameter or a global?
 ufcs_is_outer := fn(b : Option(UfcsBind)) -> bool {
   match b {
-    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Unread => { false } } }
+    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Payload | UfcsBind::Unread => { false } } }
     None => { false }
   }
 }
@@ -4544,7 +4547,7 @@ deref_inner := fn(e : ptr(Expr)) -> ptr(Expr) {
 ## exactly as a `Var` str argument passes its slot address. Without this a str literal fell to the
 ## bare-expression path, which pushes only the data POINTER (one word) and corrupts the call.
 ## An argument that is a STRUCT/ENUM-typed FIELD access — `base.f` (a `Field`) or the comptime
-## `v.(f)` (a `CompField`, `f` = the active `comptime for` member `cf_fld`) — where field `f` is
+## `v.(f)` (a `CompField`, `f` = a `comptime for` member) — where field `f` is
 ## ITSELF an aggregate. Such an arg must be passed BY REFERENCE (its ADDRESS), like a struct `Var`
 ## arg, NOT word-loaded as a scalar. Returns the address-emission inputs: a by-ref base yields its
 ## slot entry index + the field's word index `fi` (address = base-ptr − fi*8, the down-growing
@@ -4557,9 +4560,13 @@ agg_field_arg_parts := fn(e : ptr(Expr), cx : ptr(LCtx)) -> AggFld {
   match deref(e) {
     Expr::Field(base, fs, fl) => { res = agg_field_of(base, fs, fl, cx) }
     Expr::CompField(base, idx) => {
-      vn := var_name_span(idx)
-      if cx.cf_var_l != 0 and vn.n != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) {
-        res = agg_field_of(base, cx.cf_fld_s, cx.cf_fld_l, cx)
+      mp := ct_member_of_var(idx, cx.src)
+      match mp {
+        Some(q) => {
+          m := deref(ct_mem_p(q))
+          if m.named { res = agg_field_of(base, m.ns, m.nl, cx) }
+        }
+        None => {}
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
@@ -4575,17 +4582,14 @@ agg_field_arg_parts := fn(e : ptr(Expr), cx : ptr(LCtx)) -> AggFld {
 ## address above; reaching `emit_gas` here for an aggregate would load only word zero and silently
 ## miscompile. Resolve the field type from the concrete `typeinfo(X)` target so a generic field whose
 ## declared type is `T` is classified by its instantiated layout, not by the unresolved spelling.
-comp_field_scalar_value := fn(cx : ptr(LCtx)) -> bool {
-  if cx.cf_var_l == 0 { return false }
-  mut ts := cx.cf_ty_s
-  mut tn := cx.cf_ty_l
-  if str_at((cx.src + cx.it_s), 1) != "(" and str_at((cx.src + cx.it_s), 1) != "[" {
-    ct := compfor_target_type(cx, cx.cf_var_s, cx.cf_var_l)
-    if ct.n != 0 {
-      ft := field_type_span(cx.decls, cx.src, ct.s, ct.n, cx.cf_fld_s, cx.cf_fld_l, deref(cx.mar))
-      ts = ft.s
-      tn = ft.n
-    }
+comp_field_scalar_value := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
+  m := deref(mp)
+  mut ts := m.ts
+  mut tn := m.tl
+  if m.named {
+    ft := field_type_span(cx.decls, cx.src, m.cs, m.cl, m.ns, m.nl, deref(cx.mar))
+    ts = ft.s
+    tn = ft.n
   }
   if tn == 0 { return false }
   if str_at((cx.src + ts), 1) == "[" or str_at((cx.src + ts), 1) == "(" { return false }
@@ -4600,17 +4604,17 @@ comp_field_scalar_value := fn(cx : ptr(LCtx)) -> bool {
 ## whose address must be passed BY REFERENCE. `ok`, plus `v`'s slot offset + the element's WORD offset
 ## within the container. Scoped to ARRAY containers (uniform element stride = element word count);
 ## a tuple with aggregate components needs the cumulative (strided) offset — deferred.
-## The WORD OFFSET of the current comptime-for member (`cf_fld_s` = index) within the container
-## `cx.it`. A TUPLE `(T0, …)` uses the CUMULATIVE sum of the word counts of the components BEFORE
+## The WORD OFFSET of the unnamed member `mp` (ordinal `k`) within its container `[m.cs, m.cs+m.cl)`.
+## A TUPLE `(T0, …)` uses the CUMULATIVE sum of the word counts of the components BEFORE
 ## the index (so a scalar after a struct component lands past it); an ARRAY `[T; N]` uses the uniform
-## `index * elemwords`. For an all-scalar tuple / scalar-element array this equals the index (1 word
-## each) — byte-identical to the former direct `cf_fld_s` use.
-cf_member_woff := fn(cx : ptr(LCtx), a : rt::Arena) -> usize {
-  if str_at((cx.src + cx.it_s), 1) == "(" {
+## `index * elemwords`. For an all-scalar tuple / scalar-element array this equals the index (1 word each).
+cf_member_woff := fn(mp : ptr(CtMember), cx : ptr(LCtx), a : rt::Arena) -> usize {
+  m := deref(mp)
+  if str_at((cx.src + m.cs), 1) == "(" {
     mut wo : usize = 0
     mut j : usize = 0
-    while j < cx.cf_fld_s {
-      cj := typearg_at(cx.src, cx.it_s, 0, j)
+    while j < m.k {
+      cj := typearg_at(cx.src, m.cs, 0, j)
       cjb := base_type_name(cx.src, cj.s, cj.n)
       if struct_decl_of(cx.decls, cx.src, cjb.s, cjb.n) >= 0 { wo = wo + struct_words(cx.decls, cx.src, cj.s, cj.n, a) }
       else if enum_decl_of(cx.decls, cx.src, cjb.s, cjb.n) >= 0 { wo = wo + 1 + enum_inst_words(cx.decls, cx.src, cj.s, cj.n, a) }
@@ -4619,33 +4623,35 @@ cf_member_woff := fn(cx : ptr(LCtx), a : rt::Arena) -> usize {
     }
     return wo
   }
-  bn := base_type_name(cx.src, cx.cf_ty_s, cx.cf_ty_l)
-  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { return cx.cf_fld_s * struct_words(cx.decls, cx.src, cx.cf_ty_s, cx.cf_ty_l, a) }
-  if enum_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { return cx.cf_fld_s * (1 + enum_inst_words(cx.decls, cx.src, cx.cf_ty_s, cx.cf_ty_l, a)) }
-  return cx.cf_fld_s
+  bn := base_type_name(cx.src, m.ts, m.tl)
+  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { return m.k * struct_words(cx.decls, cx.src, m.ts, m.tl, a) }
+  if enum_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { return m.k * (1 + enum_inst_words(cx.decls, cx.src, m.ts, m.tl, a)) }
+  return m.k
 }
 
 CompAggElem := struct { ok : bool, voff : usize, woff : usize }
+## `base.(m)` for an unnamed member whose type is a struct or an enum, which is passed by reference.
+comp_agg_elem_at := fn(base : ptr(Expr), mp : ptr(CtMember), cx : ptr(LCtx), a : rt::Arena) -> CompAggElem {
+  mut res := CompAggElem(ok = false, voff = 0, woff = 0)
+  m := deref(mp)
+  if m.named { return res }
+  bn := base_type_name(cx.src, m.ts, m.tl)
+  is_agg := struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 or enum_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0
+  bvn := var_name_span(base)
+  if is_agg and bvn.n != 0 {
+    bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bvn.s, bvn.n)))
+    res = CompAggElem(ok = true, voff = bent.off, woff = cf_member_woff(mp, cx, a))
+  }
+  res
+}
 comp_agg_elem_parts := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> CompAggElem {
   mut res := CompAggElem(ok = false, voff = 0, woff = 0)
-  if cx.cf_var_l == 0 { return res }
-  is_arr := str_at((cx.src + cx.it_s), 1) == "["
-  is_tup := str_at((cx.src + cx.it_s), 1) == "("
-  if not (is_arr or is_tup) { return res }
   match deref(e) {
     Expr::CompField(base, idx) => {
-      vn := var_name_span(idx)
-      if vn.n != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) {
-        ## the CURRENT member type (cf_ty) must be a struct/enum to pass by reference.
-        bn := base_type_name(cx.src, cx.cf_ty_s, cx.cf_ty_l)
-        mut is_agg := struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 or enum_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0
-        if is_agg {
-          bvn := var_name_span(base)
-          if bvn.n != 0 {
-            bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bvn.s, bvn.n)))
-            res = CompAggElem(ok = true, voff = bent.off, woff = cf_member_woff(cx, a))
-          }
-        }
+      mp := ct_member_of_var(idx, cx.src)
+      match mp {
+        Some(q) => { res = comp_agg_elem_at(base, q, cx, a) }
+        None => {}
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
@@ -5291,14 +5297,12 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
     return
   }
   ## `f.name` argument — the comptime field NAME (a `str`): materialize its {ptr, len} into the temp
-  ## block (ptr = `.Lfld<cf_fld_s>` in .rodata, len = `cf_fld_l`) and pass the block ADDRESS by
-  ## reference, exactly like a str literal. `cf_fld_*` is the current comptime-for member (set during
-  ## the unroll), so `display`'s `push_str(sb, f.name)` renders each aggregate field's name.
+  ## block (ptr = `.Lfld<name offset>` in .rodata, len = the name's) and pass the block ADDRESS by
+  ## reference, exactly like a str literal. The enclosing loop's member supplies it, so `display`'s `push_str(sb, f.name)` renders each aggregate field's name.
   cnsa := cf_name_span(e, cx)
   if cnsa.n != 0 and tmp_off >= 0 {
-    push_str(sb, "  leaq ")
-    push_lfld(sb, cnsa.s)
-    push_str(sb, "(%rip), %rax\n  movq %rax, -")
+    push_fld_addr(sb, cnsa, cx.src)
+    push_str(sb, "  movq %rax, -")
     push_int(sb, (tmp_off + 1) * 8)
     push_str(sb, "(%rbp)\n  movq $")
     push_int(sb, i64(cnsa.n))
@@ -9003,125 +9007,68 @@ bind_ptrenum_slot := fn(in out slots : SVec, src : ptr(u8), s : usize, n : usize
 ## `sub(s, start, len)` view builtin is materialized by `emit_sub_pair` (recursively pushing the
 ## source str's pair, then `ptr += start`, `len := len`). `a`/`nl` are threaded so `sub`'s index/len
 ## arg EXPRESSIONS can be lowered.
-## `<f>.name` where `f` is the ACTIVE comptime-for loop var (`cf_var`), currently bound to the
-## member `cf_fld` — the field NAME as a compile-time `str`. `display`'s aggregate arm renders
-## `{ <name> = value, … }` via `push_str(sb, f.name)`. True when `e` is `Field(Var(cf_var), "name")`.
-is_cf_name_ref := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
-  if cx.cf_var_l == 0 { return false }
-  mut res := false
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      if str_at((cx.src + fs), fl) == "name" {
-        vn := var_name_span(base)
-        if vn.n != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) { res = true }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-  res
-}
-
-## The rodata name span (source offset + len) that a `<var>.name` comptime read resolves to: a
-## struct-field name (`cf_fld_*`, when the base is the field comptime-for var `cf_var`) or a VARIANT
-## name (`cf_curvar_*`, when the base is the variant comptime-for var `cf_vloop`, inside a variant
-## arm body — `display`'s enum arm). {0,0} when `e` is not such a read. Both resolve to `.Lfld<offset>`
-## in .rodata; source offsets are unique per occurrence, so field + variant names share the label
-## scheme without collision. Purely a cx-aware refinement of `is_cf_name_ref`.
+## The name a `<var>.name` comptime read resolves to: the field or variant an enclosing `comptime for` is
+## at, or the variant of the enclosing comptime-variant match ARM (`cf_curvar_*`, bound by
+## `expand_variant_arms` — `display`'s enum arm). {0,0} when `e` is not such a read.
 cf_name_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
-  mut rs := 0
-  mut rn := 0
+  mn := ct_member_name(e, cx.src)
+  if mn.n != 0 { return mn }
   match deref(e) {
     Expr::Field(base, fs, fl) => {
-      if str_at((cx.src + fs), fl) == "name" {
-        vn := var_name_span(base)
-        if vn.n != 0 {
-          if cx.cf_var_l != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) { rs = cx.cf_fld_s; rn = cx.cf_fld_l }
-          else if cx.cf_vloop_l != 0 and cx.cf_curvar_l != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_vloop_s, cx.cf_vloop_l) { rs = cx.cf_curvar_s; rn = cx.cf_curvar_l }
-        }
+      vn := var_name_span(base)
+      if str_at((cx.src + fs), fl) == "name" and vn.n != 0 and cx.cf_vloop_l != 0 and cx.cf_curvar_l != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_vloop_s, cx.cf_vloop_l) {
+        return CSpan(s = cx.cf_curvar_s, n = cx.cf_curvar_l)
       }
+      return CSpan(s = 0, n = 0)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-  CSpan(s = rs, n = rn)
-}
-
-## The mutability bit of `<f>.mutable` for the ACTIVE comptime field descriptor (Comptime §5.1). Field
-## mutability is a source-level marker, so recover it from the current field name exactly as the parser
-## recovers local mutability. -1 means this is not an active mutable query.
-cf_mutable_value := fn(e : ptr(Expr), cx : ptr(LCtx)) -> i64 {
-  if cx.cf_var_l == 0 { return 0 - 1 }
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      if str_at((cx.src + fs), fl) != "mutable" { return 0 - 1 }
-      vn := var_name_span(base)
-      if vn.n == 0 or not lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) { return 0 - 1 }
-      if local_is_mut(cx.src, cx.cf_fld_s) { return 1 }
-      return 0
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CSpan(s = 0, n = 0) }
   }
 }
 
-## Reject an unknown member on the ACTIVE comptime `Field` descriptor. The descriptor schema is closed
-## by CT-6: `name`, `type`, `offset`, and `mutable`. If this reaches ordinary runtime field lowering,
-## the erased loop variable has no slot and the old fallback silently emitted zero — a direct I11 breach.
-cf_unknown_member := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
-  if cx.cf_var_l == 0 { return false }
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      vn := var_name_span(base)
-      if vn.n == 0 or not lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) { return false }
+## Refuse a member part no fold above answered: `f` has no storage, so the ordinary field read would find
+## no slot and emit zero. The descriptor schema is closed by CT-6 (Comptime §5.1).
+ct_reject_member_part := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) {
+  mp := ct_member_of_var(base, cx.src)
+  match mp {
+    Some(_q) => {
       nm := str_at((cx.src + fs), fl)
-      not (nm == "name" or nm == "type" or nm == "offset" or nm == "mutable")
+      msg := if nm == "name" or nm == "type" or nm == "offset" or nm == "mutable" {
+        "this part of a `comptime for` member has no value here: `name` is a `str`, `type` a type, and only a named field has `offset` and `mutable` (Comptime §5.1)"
+      } else {
+        "unknown typeinfo Field member; allowed members are name, type, offset, mutable (Comptime §5.1)"
+      }
+      codegen_reject(cx.src, fs, cx.mod_s, cx.mod_l, msg, Option(usize).None, deref(cx.mar))
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+    None => {}
   }
 }
 
-## The byte OFFSET of `<f>.offset` for the ACTIVE comptime field descriptor (Comptime §5.1). The
-## descriptor is erased: use the same layout calculators as the value paths, selecting the packed,
-## standard byte-array, or ordinary word-granular representation. `compfor_target_type` resolves the
-## header's own `typeinfo(X)` argument through the enclosing generic instance, so a field derive over a
-## second type parameter cannot accidentally use `cx.it`. -1 means this is not an active offset read.
-cf_offset_value := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> i64 {
-  if cx.cf_var_l == 0 { return 0 - 1 }
-  match deref(e) {
-    Expr::Field(base, fs, fl) => {
-      if str_at((cx.src + fs), fl) != "offset" { return 0 - 1 }
-      vn := var_name_span(base)
-      if vn.n == 0 or not lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) { return 0 - 1 }
-      ct := compfor_target_type(cx, cx.cf_var_s, cx.cf_var_l)
-      if ct.n == 0 { return 0 - 1 }
-      ## THE ORACLE (`lower_layout::layout_kind`) picks the tier — one decision shared with the
-      ## a64/rv64/wat duals and with `size`/`align`/`struct_words`/`iface`, so they cannot drift.
-      lk := layout_kind(cx.decls, cx.src, ct.s, ct.n, a)
-      if layout_kind_is_packed(lk) {
-        return packed_field_byte_offset(cx.decls, cx.src, ct.s, ct.n, cx.cf_fld_s, cx.cf_fld_l, a)
-      }
-      if layout_kind_is_byte(lk) {
-        return standard_field_byte_offset(cx.decls, cx.src, ct.s, ct.n, cx.cf_fld_s, cx.cf_fld_l, a)
-      }
-      fwo := field_word_offset(cx.decls, cx.src, ct.s, ct.n, cx.cf_fld_s, cx.cf_fld_l, a)
-      if fwo >= 0 { return fwo * 8 }
-      return 0 - 1
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
+## Emit `base.(m)` for a member without a name: a tuple component or an array element, a word read at its
+## offset in the container. False, with nothing emitted, for a by-value tuple in the frame: `emit_gas` reads
+## that one, and a named member, through an ordinary node it builds.
+emit_ct_projection := fn(base : ptr(Expr), mp : ptr(CtMember), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  m := deref(mp)
+  bvn := var_name_span(base)
+  if bvn.n == 0 { codegen_reject(cx.src, m.vs, cx.mod_s, cx.mod_l, "a tuple component or array element is projected only out of a named value; bind it first", Option(usize).None, deref(cx.mar)) }
+  bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bvn.s, bvn.n)))
+  if bent.ek == 5 { return false }
+  ## A generic takes a tuple or an array by reference: `v` holds the word-0 address and the member sits at
+  ## its cumulative word offset (a scalar after a wide component is not at its ordinal).
+  cwo := cf_member_woff(mp, cx, a)
+  push_str(sb, "  movq -")
+  push_int(sb, i64((bent.off + 1) * 8))
+  push_str(sb, "(%rbp), %rax\n")
+  if cwo != 0 {
+    push_str(sb, "  movq ")
+    push_int(sb, i64(cwo * 8))
+    push_str(sb, "(%rax), %rax\n  pushq %rax\n")
+  } else {
+    push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n")
   }
+  true
 }
 
 ## Is `e` a `<var>.payload` read on the comptime-for-variant loop var (`cf_vloop`)? `display`'s enum
@@ -9139,28 +9086,6 @@ is_cf_payload_ref := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-  res
-}
-
-## Is `e` a `typeinfo(p)` where `p` is the CURRENT enum-arm payload binding (`cf_pay`)? `display`'s
-## enum arm dispatches `comptime match typeinfo(p)` to bracket a multi-component (tuple) payload
-## differently from a scalar one. When true the fold keys the kind off `cf_pay_ty` (the payload's
-## type), not the instance type `cx.it`.
-is_cf_payload_typeinfo := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
-  if cx.cf_pay_l == 0 { return false }
-  mut res := false
-  match deref(e) {
-    Expr::Call(cs, cl, na, ah) => {
-      if str_at((cx.src + cs), cl) == "typeinfo" {
-        vn := var_name_span(arg_expr_at(ah, 0, a))
-        if vn.n != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_pay_s, cx.cf_pay_l) { res = true }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
@@ -9191,6 +9116,7 @@ view_pair_base := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
   if is_sub_call(e, cx.decls, cx.src, arena_of(cx)) { return true }
   if is_strat_call(e, cx.decls, cx.src) { return true }
   if is_bytes_call(e, cx.decls, cx.src) { return true }
+  if cf_name_span(e, cx).n != 0 { return true }
   is_slice_expr(e)
 }
 
@@ -9220,9 +9146,8 @@ emit_str_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a
   ## `.Lfld<offset>` (emitted in .rodata, keyed on the field/variant decl's name offset). Push the pair.
   cns := cf_name_span(e, cx)
   if cns.n != 0 {
-    push_str(sb, "  leaq ")
-    push_lfld(sb, cns.s)
-    push_str(sb, "(%rip), %rax\n  pushq %rax\n  movq $")
+    push_fld_addr(sb, cns, cx.src)
+    push_str(sb, "  pushq %rax\n  movq $")
     push_int(sb, i64(cns.n))
     push_str(sb, ", %rax\n  pushq %rax\n")
     return
@@ -11906,9 +11831,72 @@ names_unknown_tparam := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
   }
   false
 }
+## Refuse the type `[s, s+n)` of a comptime loop's member when it cannot be passed on: a generic struct declares it
+## as a type built from its own parameter (`o : Option(T)` in `Box(T)`), and `member_misread` says it would be read
+## as another type.
+reject_misread_member := fn(cx : ptr(LCtx), s : usize, n : usize) {
+  mut c := ct_members_top()
+  loop {
+    match c {
+      Some(q) => {
+        m := deref(ct_mem_p(q))
+        if m.named and n != 0 and m.ts == s and m.tl == n and member_misread(q, cx) {
+          if lower_layout::spelled_in_file(cx.src, m.cs) { lower_show_src_line(cx.src, m.cs) }
+          panic("selfhost: a field of a generic struct declared with a type built from the struct's own type parameter (`o : Option(T)`) cannot be passed on for this type argument yet; name the field's type with a struct of its own")
+        }
+        c = m.up
+      }
+      None => { break }
+    }
+  }
+}
+## The own type parameters in the declared type of the struct member `mp` stand for what the struct type spells. The
+## text is passed on as it is declared, so it is misread where the enclosing generic has a parameter of the same name
+## with another argument (`base::derive::eq` at `T` = `Box(u64)`), and where a generic enum in it holds an argument
+## wider than the one word its open payload is read as. A pointer is its address whatever it points to.
+member_misread := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
+  m := deref(ct_mem_p(mp))
+  hd := base_type_name(cx.src, m.cs, m.cl)
+  di := struct_decl_of(cx.decls, cx.src, hd.s, hd.n)
+  if di < 0 or ast::span_is_synthetic(m.ts) { return false }
+  match lower_layout::decl_around(cx.decls, m.ts) {
+    Some(k) => { if k != usize(di) { return false } }
+    None => { return false }
+  }
+  mh := base_type_name(cx.src, m.ts, m.tl)
+  if str_at((cx.src + mh.s), mh.n) == "ptr" { return false }
+  mut wide := false
+  mut in_enum := false
+  mut i : usize = 0
+  while i < m.tl {
+    w := type_text_word(cx.src, m.ts + i, m.tl - i)
+    pos := lower_layout::param_pos(cx.decls, usize(di), cx.src, m.ts + i, w, deref(cx.mar))
+    if pos >= 0 {
+      own := typearg_at(cx.src, hd.s, hd.n, usize(pos))
+      enc := call_tparam_targ(cx, m.ts + i, w)
+      if enc.n != 0 and not lower_ctx::streq(cx.src, own.s, own.n, enc.s, enc.n) { return true }
+      if own.n != 0 and targ_is_wide(cx, own.s, own.n) { wide = true }
+    } else if enum_decl_of(cx.decls, cx.src, m.ts + i, w) >= 0 { in_enum = true }
+    i = i + w
+  }
+  wide and in_enum
+}
+## Does the type argument `[s, s+n)` take more than one word?
+targ_is_wide := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  h := str_at((cx.src + s), 1)
+  h == "(" or h == "[" or agg_words(cx.decls, cx.src, s, n, deref(cx.mar)) > 1
+}
+## The enclosing instance's argument for its type parameter `[s, s+n)`; empty when it has none of that name.
+call_tparam_targ := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  if cx.gp_l != 0 and lower_ctx::streq(cx.src, s, n, cx.gp_s, cx.gp_l) { return CSpan(s = cx.it_s, n = cx.it_l) }
+  if cx.gp2_l != 0 and lower_ctx::streq(cx.src, s, n, cx.gp2_s, cx.gp2_l) { return CSpan(s = cx.it2_s, n = cx.it2_l) }
+  if cx.gp3_l != 0 and lower_ctx::streq(cx.src, s, n, cx.gp3_s, cx.gp3_l) { return CSpan(s = cx.it3_s, n = cx.it3_l) }
+  CSpan(s = 0, n = 0)
+}
 ## The type argument `[s, s+n)` a call writes, over the enclosing instance's arguments. A type parameter whose own
 ## argument is not known (`emit_call` recovers no text for a nested tuple or an array) cannot be passed on.
 call_targ_span := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  reject_misread_member(cx, s, n)
   t := subst_targ_span(cx.src, s, n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
   if n != 0 and t.n == 0 {
     if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
@@ -12939,6 +12927,7 @@ emit_retreg := fn(in out sb : strbuf::StrBuf, k : usize) {
 is_str_operand := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
   si := str_lit_info(e)
   if si.is_s { return true }
+  if cf_name_span(e, cx).n != 0 { return true }
   if is_strat_call(e, cx.decls, cx.src) { return true }
   if is_sub_call(e, cx.decls, cx.src, deref(cx.mar)) { return true }
   if is_slice_expr(e) { return true }
@@ -14227,13 +14216,6 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     if ta.n == 0 {
       tt := tuple_typearg_span(arg_expr_at(args_head, tpi, a), cx.src, a)
       if tt.n != 0 { ta = tt }
-    }
-    if ta.n == 0 and cx.cf_var_l != 0 {
-      ct_a0 := arg_expr_at(args_head, tpi, a)
-      ct_fp := field_var_parts(ct_a0)
-      if ct_fp.ok and lower_ctx::streq(cx.src, ct_fp.os, ct_fp.on, cx.cf_var_s, cx.cf_var_l) and str_at((cx.src + ct_fp.fs), ct_fp.fl) == "type" {
-        ta = CSpan(s = cx.cf_ty_s, n = cx.cf_ty_l)
-      }
     }
     ta = call_targ_span(cx, ta.s, ta.n)
     ntpc := tparam_count(cx.decls, gi, cx.src, a)
@@ -15832,8 +15814,9 @@ ufcs_recv_targ := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), 
 
 ## #1230 — the binding a name occurrence sees: not bound in the body (a parameter, or a module-level
 ## name), a type span (a local's annotation, a lambda parameter's type), an unannotated local's
-## initialiser, or a binding whose type this does not read (a `for` variable, a match payload).
-UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Unread }
+## initialiser, the one name a `match` arm binds (its scrutinee and the arm; only `lower::static_type` reads
+## that type), or a binding whose type this does not read (a `for` variable, one name of several).
+UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Payload(ptr(Expr), ptr(mut Arm)), Unread }
 
 ## #1230 — what the receiver lookup learned: the type argument's span; a receiver type read with ANOTHER
 ## head than the parameter's (`ok : Result(u64, u64)` against `option::unwrap`'s `self : Option(T)` — the
@@ -15874,7 +15857,7 @@ ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)
             match mr { Some(m) => { return m }; None => {} }
             return ufcs_recv_targ_at(v, tpos, body, tail, params, hs, hn, decls, src, a, depth + 1)
           }
-          UfcsBind::Unread => { return UfcsTarg.Unread }
+          UfcsBind::Payload | UfcsBind::Unread => { return UfcsTarg.Unread }
         }
       }
       None => {}
@@ -16158,7 +16141,7 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
           }
           Stmt::Match(sc, mah, _nx) => {
             r = ufcs_scope_expr(sc, ts, tn, cur, src)
-            if not ufcs_found(r) { r = ufcs_scope_arms(mah, ts, tn, cur, src) }
+            if not ufcs_found(r) { r = ufcs_scope_arms(sc, mah, ts, tn, cur, src) }
           }
           Stmt::For(fns, fnl, lo, hi, fb, _nx) => {
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
@@ -16179,7 +16162,7 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
           }
           Stmt::CompMatch(csc, cah, _nx) => {
             r = ufcs_scope_expr(csc, ts, tn, cur, src)
-            if not ufcs_found(r) { r = ufcs_scope_arms(cah, ts, tn, cur, src) }
+            if not ufcs_found(r) { r = ufcs_scope_arms(csc, cah, ts, tn, cur, src) }
           }
           Stmt::ExprStmt(ee, _nx) => { r = ufcs_scope_expr(ee, ts, tn, cur, src) }
           Stmt::Return(re, _nx) => { r = ufcs_scope_expr(re, ts, tn, cur, src) }
@@ -16249,7 +16232,7 @@ ufcs_scope_hide := fn(bs : usize, bl : usize, ts : usize, tn : usize, cur : Ufcs
 }
 
 ## #1230 — the occurrence's binding inside a match arm list: an arm whose payload binds the name hides it.
-ufcs_scope_arms := fn(ah : Option(ptr(mut Arm)), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> Option(UfcsBind) {
+ufcs_scope_arms := fn(sc : ptr(Expr), ah : Option(ptr(mut Arm)), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> Option(UfcsBind) {
   mut m : Option(ptr(mut Arm)) = ah
   loop {
     match m {
@@ -16261,6 +16244,7 @@ ufcs_scope_arms := fn(ah : Option(ptr(mut Arm)), ts : usize, tn : usize, cur : U
           match bd {
             Some(bq) => {
               acur = ufcs_scope_hide(ast::bnd_ns(bq), ast::bnd_nl(bq), ts, tn, acur, src)
+              if am.wild == 0 and ast::bind_count(am.binds_head) == 1 and lower_ctx::streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), ts, tn) { acur = UfcsBind.Payload(sc, mq) }
               bd = ast::bnd_next(bq)
             }
             None => { break }
@@ -16320,7 +16304,7 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
     Expr::Match(sc, mh) => {
       r := ufcs_scope_expr(sc, ts, tn, cur, src)
       if ufcs_found(r) { return r }
-      ufcs_scope_arms(mh, ts, tn, cur, src)
+      ufcs_scope_arms(sc, mh, ts, tn, cur, src)
     }
     Expr::Call(_cs, _cl, _na, ah) => { ufcs_scope_args(ah, ts, tn, cur, src) }
     Expr::StructLit(_ss, _sl, _sn, sh) => { ufcs_scope_args(sh, ts, tn, cur, src) }
@@ -16357,7 +16341,10 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
         match q {
           Some(qq) => {
             qm := deref(param_p(qq))
-            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) { lcur = UfcsBind.Typed(qm.ts, qm.tl) }
+            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) {
+              ## an array or tuple parameter records its element's type, not its own
+              if param_is_array(qm) { lcur = UfcsBind.Unread } else { lcur = UfcsBind.Typed(qm.ts, qm.tl) }
+            }
             q = qm.next
           }
           None => { break }
@@ -20332,6 +20319,9 @@ type_arg_span := fn(args_head : Option(ptr(mut Arg)), a : rt::Arena) -> CSpan {
 pub type_arg_full_at := fn(args_head : Option(ptr(mut Arg)), ti : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   e := arg_expr_at(args_head, ti, a)
   if unchecked bitcast(usize, e) == 0 { return CSpan(s = 0, n = 0) }
+  ## `f.type` over an enclosing `comptime for` variable names the member's type (Comptime §5.1).
+  mt := ct_member_type(e, src)
+  if mt.n != 0 { return mt }
   ## `ptr(T)` is parsed as AddrOf(Var(T)); `deref_var_info` would expose the
   ## inner `T` and the builtin conversion declaration for (say) `u64` would
   ## incorrectly discard it as a value call. Recover the constructor first.
@@ -21389,6 +21379,12 @@ infer_implicit_targ := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(L
             ## so `eq(existing, key)` (existing a local → 0/0; key a param → K→concrete) resolves via
             ## `key`, not the un-inferable `existing`. Un-inferable first arg falls through to the next.
             ae := arg_expr_at(args_head, j, a)
+            ## `one(v.(f))` in a comptime loop: `T` is the member's type (`infer_implicit_pre` agrees).
+            pj := lower_ctx::ct_projection_type(ae, cx.src)
+            if pj.n != 0 {
+              reject_misread_member(cx, pj.s, pj.n)
+              return pj
+            }
             r := expr_type_span(ae, cx)
             if r.n != 0 { return r }
             ## a struct/enum LITERAL arg carries its own type name (no `expr_type_span`) — recover it so `T`
@@ -22955,6 +22951,13 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
     ## without evaluating right. Otherwise the result is the right operand normalized to 0/1
     ## (`cmpq $0` + `setne`). Fresh labels via `nl` so nested boolean ops never collide.
     Expr::Bin(op, l, r) => {
+      ## `f.name == "x"` over a `comptime for` variable is a comptime fact (Comptime §5.1).
+      ncf : CtFact = ct_reflect::ct_name_cmp(i64(op), l, r, cx.src)
+      match ncf {
+        CtFact::CfYes => { push_str(sb, "  pushq $1\n"); return }
+        CtFact::CfNo => { push_str(sb, "  pushq $0\n"); return }
+        CtFact::CfOpen => {}
+      }
       if op == 40 {
         lshort := nl
         lend := nl + 1
@@ -23272,6 +23275,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if use_lt and (agg_cmp_operand_is_enum(l, cx) or agg_cmp_operand_is_enum(r, cx)) {
             panic("selfhost: ordering (< > <= >=) over a payload-carrying ENUM is not yet supported (base::derive::lt enum arm needs statement-form comptime-for-over-variants emit); compare with == / != or order the payload explicitly")
           }
+          reject_tuple_targ_compare(l, cx)
           di := derive_cmp_decl(cx.decls, cx.src, use_lt)
           if di >= 0 {
             dd := deref(lower_ctx::decl_get(cx.decls, usize(di)))
@@ -24564,13 +24568,6 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           tt := tuple_typearg_span(arg_expr_at(args_head, tpi, a), cx.src, a)
           if tt.n != 0 { ta = tt }
         }
-        if ta.n == 0 and cx.cf_var_l != 0 {
-          ct_a0 := arg_expr_at(args_head, tpi, a)
-          ct_fp := field_var_parts(ct_a0)
-          if ct_fp.ok and lower_ctx::streq(cx.src, ct_fp.os, ct_fp.on, cx.cf_var_s, cx.cf_var_l) and str_at((cx.src + ct_fp.fs), ct_fp.fl) == "type" {
-            ta = CSpan(s = cx.cf_ty_s, n = cx.cf_ty_l)
-          }
-        }
         ## NESTED GENERIC substitution: inside a generic INSTANCE (this fn was emitted for the
         ## concrete type `cx.it_s`/`it_l`), a nested generic call whose type-argument IS the
         ## enclosing type-parameter (`cx.gp_s`/`gp_l`, e.g. `buf_ptr(T, …)` / `get(T, …)` inside
@@ -24783,23 +24780,22 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
     ## nested/temporary struct base is deferred.)
     Expr::Field(base, fs, fl) => {
       refuse_loop_base(base, cx)
-      if cf_unknown_member(e, cx) { panic("selfhost: unknown typeinfo Field member; allowed members are name, type, offset, mutable") }
-      ## `f.mutable` — a comptime FIELD descriptor read. It has no runtime storage; emit the source-level
-      ## mutability bit as an immediate before ordinary field machinery sees `f` as a runtime variable.
-      cfm := cf_mutable_value(e, cx)
-      if cfm >= 0 {
-        push_str(sb, "  movq $")
-        push_int(sb, cfm)
-        push_str(sb, ", %rax\n  pushq %rax\n")
-        return
+      ## A comptime member descriptor has no runtime storage: a scalar part is an immediate, folded before
+      ## the ordinary field machinery sees `f` as a runtime variable, and any other part is refused there.
+      cms := ct_reflect::ct_member_scalar(e, cx.decls, cx.src, deref(cx.mar))
+      match cms {
+        Some(cmv) => {
+          push_str(sb, "  movq $")
+          push_int(sb, cmv)
+          push_str(sb, ", %rax\n  pushq %rax\n")
+          return
+        }
+        None => {}
       }
-      ## `f.offset` — a comptime FIELD descriptor read. It must be folded before the ordinary field
-      ## machinery sees `f` as a runtime variable; the descriptor has no runtime storage.
-      cfo := cf_offset_value(e, cx, deref(cx.mar))
-      if cfo >= 0 {
-        push_str(sb, "  movq $")
-        push_int(sb, cfo)
-        push_str(sb, ", %rax\n  pushq %rax\n")
+      ct_reject_member_part(base, fs, fl, cx)
+      ctx := ct_reflect::ct_count_text(e, cx.decls, cx.src, a)
+      if ctx.n != 0 {
+        emit_typeinfo_count(ctx, fs, sb, cx)
         return
       }
       ## `build.<flag>` (Tooling §2.7) used as a bare comptime VALUE — fold to its selected value as an
@@ -26405,51 +26401,28 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
     Expr::Slice(base, lo, hi) => {
       emit_slice_pair(e, sb, cx, a, nl)
     }
-    ## `base.(f)` — COMPTIME field access, resolved during a `comptime for` unroll: `f` is the loop
-    ## var (`cf_var`), currently bound to a member `cf_fld`, so emit `base.<cf_fld>` (a plain Field).
+    ## `base.(f)` — COMPTIME field access: `f` is the variable of an enclosing `comptime for`, so the read
+    ## is `base.<f.name>` for the member that loop is at (Comptime §5.4).
     Expr::CompField(base, idx) => {
-      vn := var_name_span(idx)
-      if cx.cf_var_l != 0 and vn.n != 0 and lower_ctx::streq(cx.src, vn.s, vn.n, cx.cf_var_s, cx.cf_var_l) {
-        if not comp_field_scalar_value(cx) { panic("selfhost: comptime field projection of an aggregate is unsupported in value position; pass the field to an aggregate-aware callee") }
-        if str_at((cx.src + cx.it_s), 1) == "(" or str_at((cx.src + cx.it_s), 1) == "[" {
-          ## TUPLE component / ARRAY element projection `v.(c)` — index in `cf_fld_s` (`cf_fld_l
-          ## == 0`). A tuple is passed to a generic like a small struct: BY REFERENCE, so `v`'s slot
-          ## holds the tuple's word-0 ADDRESS and component `c` sits at `-(c*8)(ptr)` (down-growing
-          ## aggregate layout). A by-VALUE tuple in the frame (ek 5) is read via the Index machinery.
-          bvn := var_name_span(base)
-          if bvn.n != 0 {
-            bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bvn.s, bvn.n)))
-            if bent.ek == 5 {
-              nidx := mk_expr(deref(cx.mar), Expr.Num(i64(cx.cf_fld_s), 0, 0))
-              nptr := node_ptr(Expr, deref(cx.mar), nidx)
-              iidx := mk_expr(deref(cx.mar), Expr.Index(base, nptr))
-              iptr := node_ptr(Expr, deref(cx.mar), iidx)
-              emit_gas(iptr, sb, cx, a, nl)
-            } else {
-              ## by-ref container param: `v` holds the word-0 address; the member sits at its
-              ## CUMULATIVE word offset (`cf_member_woff` — handles a scalar after a wide component).
-              cwo := cf_member_woff(cx, a)
-              push_str(sb, "  movq -")
-              push_int(sb, i64((bent.off + 1) * 8))
-              push_str(sb, "(%rbp), %rax\n")
-              if cwo != 0 {
-                push_str(sb, "  movq ")
-                push_int(sb, i64(cwo * 8))
-                push_str(sb, "(%rax), %rax\n  pushq %rax\n")
-              } else {
-                push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n")
-              }
-            }
-          } else {
-            push_str(sb, "  pushq $0\n")
+      mp := ct_member_of_var(idx, cx.src)
+      match mp {
+        Some(q) => {
+          cprm := deref(q)
+          if not comp_field_scalar_value(q, cx) { panic("selfhost: comptime field projection of an aggregate is unsupported in value position; pass the field to an aggregate-aware callee") }
+          if cprm.named {
+            cprf := mk_expr(deref(cx.mar), Expr.Field(base, cprm.ns, cprm.nl))
+            emit_gas(node_ptr(Expr, deref(cx.mar), cprf), sb, cx, a, nl)
+            return
           }
-        } else {
-          fidx := mk_expr(deref(cx.mar), Expr.Field(base, cx.cf_fld_s, cx.cf_fld_l))
-          fptr := node_ptr(Expr, deref(cx.mar), fidx)
-          emit_gas(fptr, sb, cx, a, nl)
+          if emit_ct_projection(base, q, sb, cx, a) { return }
+          cprn := mk_expr(deref(cx.mar), Expr.Num(i64(cprm.k), 0, 0))
+          cpri := mk_expr(deref(cx.mar), Expr.Index(base, node_ptr(Expr, deref(cx.mar), cprn)))
+          emit_gas(node_ptr(Expr, deref(cx.mar), cpri), sb, cx, a, nl)
         }
-      } else {
-        push_str(sb, "  pushq $0\n")
+        None => {
+          bs := var_name_span(base)
+          codegen_reject(cx.src, bs.s, cx.mod_s, cx.mod_l, "`base.(f)` needs `f` bound by an enclosing `comptime for` (Comptime §5.4)", Option(usize).None, deref(cx.mar))
+        }
       }
     }
     ## `inner?` — the tryable `?` operator. Materialize the inner enum into the two-register
@@ -29968,6 +29941,9 @@ emit_match_stmt := fn(scrut : ptr(Expr), head_in : Option(ptr(mut Arm)), in out 
           cx.cf_pay_ty_s = ptys2
           cx.cf_pay_ty_l = ptyn2
         }
+        ## `typeinfo(p)` in the body reflects the payload's own type (`display`'s enum arm).
+        mut pbf := CtBound(ns = cx.cf_pay_s, nl = cx.cf_pay_l, sort = CtBindSort.BTy, ts = ptys2, tl = ptyn2, up = ct_bound_top())
+        if nbind2 == 1 and ptyn2 != 0 { ct_bound_set(Option(ptr(CtBound)).Some(ptr(pbf))) }
         ## current variant (for a nested `T.(v)` comptime-variant pattern in this arm's body)
         if am2.wild == 0 { cx.cf_curvar_s = am2.vs; cx.cf_curvar_l = am2.vl }
         cx.mdepth = cx.mdepth + 1                            ## a nested match uses a higher scratch level
@@ -29987,6 +29963,7 @@ emit_match_stmt := fn(scrut : ptr(Expr), head_in : Option(ptr(mut Arm)), in out 
           }
           if enum_owner_ctx { lower_layout::set_type_ref_module(enum_owner_s, enum_owner_l, ROOT_MOD_S, ROOT_MOD_L) }
           cx.mdepth = cx.mdepth - 1
+        ct_bound_set(pbf.up)
         cx.cf_pay_s = ov_ps; cx.cf_pay_l = ov_pl; cx.cf_pay_ty_s = ov_pts; cx.cf_pay_ty_l = ov_ptl
         cx.cf_curvar_s = ov_cvs; cx.cf_curvar_l = ov_cvl
         svec_truncate(deref(cx.slots), saved)
@@ -30020,66 +29997,6 @@ emit_match_stmt := fn(scrut : ptr(Expr), head_in : Option(ptr(mut Arm)), in out 
 ## Assign arm added enough pressure to spill `nl` when `a` was a 5th param).
 ## The variant/field name of an `Arch.<name>` reference (`Field(Var("Arch"), name)`) — used to fold
 ## a `comptime if target.arch == Arch.<name>` guard. 0/0 if `e` is not `Arch.<name>`.
-## During a `comptime for` unroll, resolve a generic call's type-arg that is `<loopvar>.type`
-## (the current member's type, e.g. `hash(f.type, v.(f))`) to the bound member type `cf_ty`. 0/0
-## if not applicable (no active binding, or the arg is not `<cf_var>.type`).
-## T's KIND (in a mono instance where `it` is the concrete type), matching the `TypeInfo` cases of
-## appendix §4.1: 5 = Array (`[…]` span), 7 = Tuple (`(…)` span), 2 = Struct (a struct decl), 3 = Enum
-## (an enum decl), 6 = Brand (a nominal brand), 8 = Pointer (`ptr(T)`/`ptr(mut T)`), 9 = Str (`str`),
-## 10 = Function (`fn(…) -> …`), 0 = Scalar; -1 = unknown (not in an instance). (The `Union` case —
-## §4.1 kind 11, mapped in `comptime_kind_of_name` — has no self-host surface yet: union types are not
-## parsed, so no instance type ever spells one and this detector never returns 11.) The KIND integers
-## are the lower's own; the spec contract is the arm NAMES, which `comptime_kind_of_name` mirrors. Drives
-## the comptime `match typeinfo(T)` / `match typeinfo(T){…}` kind-dispatch.
-pub comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
-  if it_l == 0 { return 0 - 1 }
-  if str_at((src + it_s), 1) == "[" { return 5 }
-  ## a TUPLE type `(T0, T1, …)` — kind 7 (drives `typeinfo(T)`'s `Tuple` arm).
-  if str_at((src + it_s), 1) == "(" { return 7 }
-  bn := base_type_name(src, it_s, it_l)
-  ## POINTER `ptr(T)` / `ptr(mut T)` → Pointer (kind 8); STR `str` → Str (kind 9); FUNCTION
-  ## `fn(…) -> …` → Function (kind 10) — detected from the type SPELLING's base name (the lexeme
-  ## before the first `(`; `str` has none, so its base name is the whole span). Checked before the
-  ## brand/struct/enum/scalar fall-through so `typeinfo(ptr(T))`/`typeinfo(str)`/`typeinfo(fn(…))`
-  ## select their own arm instead of collapsing to `Scalar` (kind 0). `ptr`/`fn`/`str` are reserved
-  ## prelude spellings (never a user type name), so these matches cannot alias a user type.
-  bnm := str_at((src + bn.s), bn.n)
-  if bnm == "ptr" { return 8 }
-  if bnm == "str" { return 9 }
-  if bnm == "fn" { return 10 }
-  ## A NOMINAL BRAND (`Id := brand(U)`) reifies as `Brand` (kind 6) — checked before
-  ## struct/enum/scalar so `typeinfo(Id)`'s `Brand(under, _)` arm is selected. The PRELUDE scalar
-  ## brands (`bool`/`char`/`f32`/`f64`, declared `:= brand(bitsN)` in lib) are the lower's BUILT-IN
-  ## scalars, not user brands — they reify as `Scalar{kind}` (handled by the `Scalar` arm + the
-  ## numeric-kind dispatch), so exclude them here (name is `bool`/`char` or a known conversion type).
-  if brand_underlying(decls, src, bn.s, bn.n).n != 0 and not (bnm == "bool" or bnm == "char" or conv_kind(bnm) >= 0) { return 6 }
-  ## RAW UNION (spec Types §6.3, appendix §4.1 `TypeInfo.Union`) — reifies as kind 11. Checked BEFORE the
-  ## enum arm (a union is a kind-3 decl too), gated on `is_union_decl` → an enum still returns 3 (byte-
-  ## identical). Populates the previously-inert `Union` arm now that union types parse.
-  if is_union_decl(decls, src, bn.s, bn.n) { return 11 }
-  if struct_decl_of(decls, src, bn.s, bn.n) >= 0 { return 2 }
-  if enum_decl_of(decls, src, bn.s, bn.n) >= 0 { return 3 }
-  return 0
-}
-
-
-## The NUMERIC sub-kind of a SCALAR type `T` (appendix §4.1): `Bool`=1, `Char`=2, signed `Int`=3,
-## `Float`=4, everything else (unsigned `uN`/`usize`/`bitsN`) = 0. `comptime_type_kind` collapses
-## every scalar to `0` (it only tells Struct/Enum/Array/Scalar apart), so the INNER `comptime match`
-## on a `Scalar`'s kind binding (`display`'s `match k { Int => … Float => … }`) needs this finer
-## reading. Keyed by the instance type's NAME lexeme (the prelude scalar brands `iN`/`fN`/`bool`/
-## `char` reify as `Scalar{kind}`); a user brand / unknown name falls through to 0 (the `_` arm).
-pub comptime_scalar_num_kind := fn(it_s : usize, it_l : usize, src : ptr(u8)) -> i64 {
-  if it_l == 0 { return 0 }
-  nm := str_at((src + it_s), it_l)
-  if nm == "bool" { return 1 }
-  if nm == "char" { return 2 }
-  if nm == "i8" or nm == "i16" or nm == "i32" or nm == "i64" or nm == "isize" { return 3 }
-  if nm == "f32" or nm == "f64" { return 4 }
-  return 0
-}
-
-
 arch_rhs_name := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   match deref(e) {
     Expr::Field(b, fs, fl) => {
@@ -30186,34 +30103,10 @@ guard_size_operand := fn(e : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec),
   match deref(e) {
     Expr::Call(cs, cl, nargs, ah) => {
       if lower_layout::intrinsic_callee(decls, src, cs, cl) == "size" and nargs >= 1 {
-        a0 := arg_expr_at(ah, 0, a)
-        tn := var_name_span(a0)
+        tn := ct_reflect::ct_call_type_text(cs, cl, decls, src, a)
+        if tn.n == 0 { return 0 - 1 }
         rv := guard_resolve_tp(tp, src, tn.s, tn.n)
         return i64(guard_type_bytes(decls, src, rv.s, rv.n, a))
-      }
-      return 0 - 1
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return 0 - 1 }
-  }
-}
-
-## If `scrut` is a `typeinfo(X)` comptime call whose argument names a type, return that type's KIND
-## (`comptime_type_kind`: 2 Struct / 3 Enum / 5 Array / 7 Tuple / 6 Brand / 8 Pointer / 9 Str / 10 Function /
-## 0 Scalar) with `X` resolved through the instance bindings `tp`; -1 when `scrut` is not a `typeinfo(type)`
-## call. Backs the `match typeinfo(T) { <Kind>(_) => true; _ => false }` when-guard fold (the SPEC surface for
-## a structural is-KIND generic bound — appendix §4.1's `TypeInfo` tagged enum, matched, exactly as
-## `comptime_cond_eval`'s own `match typeinfo(T)` arm folds it).
-guard_typeinfo_kind := fn(scrut : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> i64 {
-  match deref(scrut) {
-    Expr::Call(cs, cl, nargs, ah) => {
-      if str_at((src + cs), cl) == "typeinfo" and nargs >= 1 {
-        a0 := arg_expr_at(ah, 0, a)
-        tn := var_name_span(a0)
-        rv := guard_resolve_tp(tp, src, tn.s, tn.n)
-        return comptime_type_kind(rv.s, rv.n, decls, src)
       }
       return 0 - 1
     }
@@ -30237,24 +30130,14 @@ guard_pred_body_expr := fn(bs : Option(ptr(mut Stmt)), val : ptr(Expr)) -> ptr(E
   sema::sema_guard_stmt_ret_expr(stmt_at(bs, "guard predicate body: empty list"))   ## else must be a lone `return <expr>`
 }
 
-## The name `typeinfo(X)` is asked about as written, or the empty span when `scrut` is not such a call of a
-## bare name: `guard_typeinfo_arg_type` with nothing bound.
+## The name `typeinfo(X)` is asked about, or the empty span when `scrut` is not such a call of a bare name.
+## Read from the call's argument and not from the source (`ct_reflect::ct_typeinfo_text`): the shared IR asks
+## it of a call it has rewritten, where the member's type stands in place of `f.type`.
 pub typeinfo_arg_name := fn(scrut : ptr(Expr), src : ptr(u8), a : rt::Arena) -> CSpan {
-  tp := GuardTP(gp_s = 0, gp_l = 0, its = 0, itl = 0, gp2_s = 0, gp2_l = 0, its2 = 0, itl2 = 0, gp3_s = 0, gp3_l = 0, its3 = 0, itl3 = 0)
-  guard_typeinfo_arg_type(scrut, ptr(tp), src, a)
-}
-## The RESOLVED concrete type a `typeinfo(X)` comptime call names, threaded through the instance bindings
-## `tp` (any of the 1st/2nd/3rd type-params, or a concrete type used as-is); `CSpan(0,0)` when `scrut` is
-## not a `typeinfo(type)` call. Backs both the is-KIND fold and the field/variant-COUNT fold.
-guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(GuardTP), src : ptr(u8), a : rt::Arena) -> CSpan {
   match deref(scrut) {
     Expr::Call(cs, cl, nargs, ah) => {
-      if str_at((src + cs), cl) == "typeinfo" and nargs >= 1 {
-        a0 := arg_expr_at(ah, 0, a)
-        tn := var_name_span(a0)
-        return guard_resolve_tp(tp, src, tn.s, tn.n)
-      }
-      return CSpan(s = 0, n = 0)
+      if str_at((src + cs), cl) != "typeinfo" or nargs == 0 { return CSpan(s = 0, n = 0) }
+      return var_name_span(arg_expr_at(ah, 0, a))
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
@@ -30262,35 +30145,13 @@ guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(GuardTP), src : ptr(u8
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CSpan(s = 0, n = 0) }
   }
 }
-
-## The declared FIELD count (struct) / VARIANT count (enum) of a concrete type `(rs,rn)` — the fold value of
-## `typeinfo(T).fields.len` / `typeinfo(T).variants.len` (the spec's `TypeInfo.Struct{fields:[Field]}` /
-## `.Enum{variants:[Variant]}` surface, appendix §4.1); -1 when the type is neither (a scalar/pointer has no
-## introspectable member list). Mirrors `comptime_member_count`'s own field/variant walk, here standalone.
-guard_type_member_count := fn(rs : usize, rn : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
-  if rn == 0 { return -1 }
-  bnt := base_type_name(src, rs, rn)
-  sd := struct_decl_of(decls, src, bnt.s, bnt.n)
-  if sd >= 0 {
-    sdd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(sd))))
-    mut fc := 0
-    mut f := sdd.fields_head
-    loop { match f { Some(fq) => { fc = fc + 1 ; f = deref(fld_p(fq)).next }; None => { break } } }
-    return i64(fc)
-  }
-  ed := enum_decl_of(decls, src, bnt.s, bnt.n)
-  if ed >= 0 {
-    edd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ed))))
-    mut vc := 0
-    mut vf := edd.fields_head
-    loop { match vf { Some(vfq) => { vc = vc + 1 ; vf = deref(fld_p(vfq)).next }; None => { break } } }
-    return i64(vc)
-  }
-  return -1
-}
-
-guard_field_tail := fn(e : ptr(Expr)) -> CSpan {
-  match deref(e) { Expr::Field(base, fs, fl) => { CSpan(s = fs, n = fl) } Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CSpan(s = 0, n = 0) } }
+## The RESOLVED concrete type a `typeinfo(X)` comptime call names, threaded through the instance bindings
+## `tp` (any of the 1st/2nd/3rd type-params, or a concrete type used as-is); `CSpan(0,0)` when `scrut` is
+## not a `typeinfo(type)` call. Backs both the is-KIND fold and the field/variant-COUNT fold.
+guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  tn := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
+  if tn.n == 0 { return tn }
+  guard_resolve_tp(tp, src, tn.s, tn.n)
 }
 
 ## If `e` is a `typeinfo(T).fields.len` / `typeinfo(T).variants.len` / `typeinfo(T).n` comptime member-count
@@ -30301,21 +30162,10 @@ guard_field_tail := fn(e : ptr(Expr)) -> CSpan {
 ## fields { … f.name == "x" … }` walk that yields a bool, which needs the comptime fn-body interpreter; only
 ## the COUNT is a single foldable comptime expression here.)
 guard_field_count := fn(e : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> i64 {
-  tail := guard_field_tail(e)
-  if tail.n == 0 { return -1 }
-  tnm := str_at((src + tail.s), tail.n)
-  base := sema::expr_field_base(e)
-  if tnm == "len" {                                   ## `typeinfo(T).fields.len` / `.variants.len`
-    inner := sema::expr_field_base(base)                   ## descend past `.fields`/`.variants` to `typeinfo(T)`
-    if unchecked bitcast(usize, inner) == 0 { return -1 }
-    rt := guard_typeinfo_arg_type(inner, tp, src, a)
-    return guard_type_member_count(rt.s, rt.n, decls, src)
-  }
-  if tnm == "n" {                                     ## `typeinfo(T).n` (the lower's member-count shorthand)
-    rt := guard_typeinfo_arg_type(base, tp, src, a)
-    return guard_type_member_count(rt.s, rt.n, decls, src)
-  }
-  return -1
+  tx := ct_reflect::ct_count_text(e, decls, src, a)
+  if tx.n == 0 { return -1 }
+  t := guard_resolve_tp(tp, src, tx.s, tx.n)
+  lower_layout::opt_i64_or(lower_layout::type_member_count(t.s, t.n, decls, src), -1)
 }
 
 ## Fold a NAMED comptime-PREDICATE call `P(A, …)` (CT-4) by INLINING its single foldable body expression
@@ -30347,8 +30197,11 @@ guard_pred_call_fold := fn(be : ptr(Expr), ph : Option(ptr(mut Param)), ah : Opt
         pm := deref(param_p(ppq))
         if str_at((src + pm.ts), pm.tl) == "type" {
           argx := arg_expr_at(ah, pidx, a)
-          tn := var_name_span(argx)
-          rv := guard_resolve_tp(tp, src, tn.s, tn.n)
+          mt := ct_member_type(argx, src)
+          vt := var_name_span(argx)
+          tx := ct_type_text(src, vt.s, vt.n)
+          mut rv := guard_resolve_tp(tp, src, tx.s, tx.n)
+          if mt.n != 0 { rv = mt }
           if slot == 0 { i1s = pm.ns ; i1l = pm.nl ; t1s = rv.s ; t1l = rv.n }
           else if slot == 1 { i2s = pm.ns ; i2l = pm.nl ; t2s = rv.s ; t2l = rv.n }
           else if slot == 2 { i3s = pm.ns ; i3l = pm.nl ; t3s = rv.s ; t3l = rv.n }
@@ -30439,24 +30292,15 @@ guard_fold_inst := fn(cond : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec),
       }
       return -1
     }
-    ## `match typeinfo(U) { <Kind>(_) => true; _ => false }` — a structural is-KIND bound. Fold by the
-    ## resolved instance type's kind: the FIRST arm's variant name (`Struct`/`Enum`/`Scalar`/…) is the
-    ## tested kind → 1 when it matches the instance's kind, else 0. A non-`typeinfo` scrutinee or an
-    ## unrecognized first-arm name → -1 (admit).
+    ## `match typeinfo(U) { … }` — a structural bound: the value of the arm the instance's type selects
+    ## (`ct_reflect::ct_pick`), folded by this same evaluator. A scrutinee with no known case → -1 (admit).
     Expr::Match(scrut, arms_head) => {
-      k := guard_typeinfo_kind(scrut, tp, decls, src, a)
-      if k < 0 { return -1 }
-      am := deref(arm_p(ast::arm_at(arms_head, "lower: comptime match has no arms")))
-      if am.vl != 0 {
-        want := sema::sema_comptime_kind_of_name(src, am.vs, am.vl)
-        if want >= 0 {
-          if k == want { return 1 }
-          return 0
-        }
-      }
-      return -1
+      rt := guard_typeinfo_arg_type(scrut, tp, decls, src, a)
+      av := ct_reflect::ct_pick_value(scrut, arms_head, rt.s, rt.n, decls, src, a)
+      match av { Some(v) => { return guard_fold_inst(v, tp, decls, src, a) }; None => { return -1 } }
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::StructLit | Expr::Field | Expr::EnumLit
+    Expr::BoolLit(v) => { if v != 0 { return 1 } return 0 }
+    Expr::Num | Expr::Var | Expr::If | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { return -1 }
@@ -30524,6 +30368,14 @@ mut COLLECT_FN_TAIL : Option(ptr(Expr)) = Option.None
 ## collecting module here keeps the collected instance set and the emitted call labels in lockstep.
 mut COLLECT_MOD_S : usize = 0
 mut COLLECT_MOD_L : usize = 0
+## The type arguments of the generic instance whose body the pre-pass is walking; `None` in a
+## non-generic body. A comptime loop over `typeinfo(T)` needs `T`'s argument while it is walked.
+mut COLLECT_TP : Option(ptr(GuardTP)) = Option.None
+## The second walk of a body with a comptime loop: it goes into the loops, which the first one passes.
+## It runs last so that the instances the first walk finds keep their order in the output.
+mut COLLECT_LOOPS : bool = false
+## Set by the first walk when it passes a comptime loop, so that only such a body is walked twice.
+mut COLLECT_SAW_LOOP : bool = false
 
 ## The EMIT-side counterparts of `COLLECT_BODY`: the body-stmt head + params head of the fn currently
 ## being EMITTED (`emit_fn`). They let the emit side resolve a UFCS receiver's DECLARED type from the
@@ -30820,6 +30672,66 @@ emit_st_comp_for_range := fn(cst : ptr(mut Stmt), rvs : usize, rvl : usize, rlo 
 
 
 
+## The `Stmt::CompMatch` arm of `emit_stmts` (Comptime §8.2): the first arm that names the case of the
+## scrutinee is emitted, with its type or kind binding bound for the body, and the other arms are not. A
+## scrutinee without a known case is a LOCATED refusal: the arms were once folded against the enclosing
+## instance's type instead, a silent wrong arm.
+emit_st_comp_match := fn(scrut : ptr(Expr), arms : Option(ptr(mut Arm)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  c := comptime_match_case(scrut, cx, a)
+  p := ct_reflect::ct_pick(c, arms, cx.src)
+  match p {
+    CtPick::Take(q) => {
+      am := deref(arm_p(q))
+      mut f := CtBound(ns = 0, nl = 0, sort = CtBindSort.BTy, ts = 0, tl = 0, up = ct_bound_top())
+      if ct_reflect::ct_arm_bound(f, c, q, cx.decls, cx.src) { ct_bound_set(Option(ptr(CtBound)).Some(ptr(f))) }
+      emit_stmts(am.body_stmts, sb, cx, nl)
+      ct_bound_set(f.up)
+    }
+    CtPick::NoArm => {}
+    CtPick::Unknown => {
+      codegen_reject(cx.src, comptime_cond_src_off(scrut), cx.mod_s, cx.mod_l, "`comptime match` — this scrutinee is not comptime-known here. It is `typeinfo(X)` over a type this instance knows, the kind of a `Scalar` arm, or the payload of the variant a `comptime for` is at (Comptime §8.2). Rejected rather than emitting an arm chosen for another type.", Option(usize).None, deref(cx.mar))
+    }
+  }
+}
+## The case of a comptime `match` scrutinee in this instance. The variant of a runtime `match` arm made
+## from a comptime template (`cf_vloop`) is not a loop member, so its `payload` is read here.
+pub comptime_match_case := fn(scrut : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> CtCase {
+  if is_cf_payload_ref(scrut, cx) {
+    pty := variant_payload_type(cx.decls, cx.src, cx.it_s, cx.it_l, cx.cf_curvar_s, cx.cf_curvar_l, a)
+    if pty.n == 0 { return CtCase(kind = CtKind.CkNone, ts = 0, tl = 0) }
+    psp := variant_payload_span(cx.decls, cx.src, cx.it_s, cx.it_l, cx.cf_curvar_s, cx.cf_curvar_l, a)
+    return CtCase(kind = CtKind.CkSome, ts = psp.s, tl = psp.n)
+  }
+  tp := GuardTP(gp_s = cx.gp_s, gp_l = cx.gp_l, its = cx.it_s, itl = cx.it_l,
+                gp2_s = cx.gp2_s, gp2_l = cx.gp2_l, its2 = cx.it2_s, itl2 = cx.it2_l,
+                gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
+  rt := guard_typeinfo_arg_type(scrut, ptr(tp), cx.decls, cx.src, a)
+  ct_reflect::ct_case(scrut, rt.s, rt.n, cx.decls, cx.src, a)
+}
+
+## Push the member count of the type spelled `tx`, resolved in this instance: a comptime `usize` (Comptime
+## §4). A type written in the program that has no member list is refused at `off`. An instance of a generic
+## at such a type traps instead: the collector makes one per array element and variant payload type, and
+## nothing need call it.
+emit_typeinfo_count := fn(tx : CSpan, off : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  tp := GuardTP(gp_s = cx.gp_s, gp_l = cx.gp_l, its = cx.it_s, itl = cx.it_l,
+                gp2_s = cx.gp2_s, gp2_l = cx.gp2_l, its2 = cx.it2_s, itl2 = cx.it2_l,
+                gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
+  t := guard_resolve_tp(ptr(tp), cx.src, tx.s, tx.n)
+  c : Option(i64) = lower_layout::type_member_count(t.s, t.n, cx.decls, cx.src)
+  match c {
+    Some(n) => {
+      push_str(sb, "  movq $")
+      push_int(sb, n)
+      push_str(sb, ", %rax\n  pushq %rax\n")
+    }
+    None => {
+      if t.s == tx.s { codegen_reject(cx.src, off, cx.mod_s, cx.mod_l, "this type has no member list to count: `typeinfo(X).fields.len` is of a struct, `.variants.len` of an enum, `.n` of an array with a literal length (Comptime §4)", Option(usize).None, deref(cx.mar)) }
+      push_str(sb, "  ud2\n  pushq %rax\n")
+    }
+  }
+}
+
 ## The `Stmt::CompFor` arm of `emit_stmts`, moved out verbatim (Step 4.1). Unrolls a
 ## `comptime for` over a type's members, re-entering `emit_stmts` per member; the caller keeps
 ## `s = nx`. `cst` is the loop statement itself. Touches no module global; member `k` is emitted in its
@@ -30827,158 +30739,28 @@ emit_st_comp_for_range := fn(cst : ptr(mut Stmt), rvs : usize, rvl : usize, rlo 
 ## re-checks the body under for that member.
 emit_st_comp_for := fn(cst : ptr(mut Stmt), cvs : usize, cvl : usize, cisvar : u8, cbody : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   cft := compfor_target_type(cx, cvs, cvl)
-  cfts := cft.s
-  cftl := cft.n
-  if cftl != 0 and cisvar == 0 and str_at((cx.src + cfts), 1) == "(" {
-    ## `comptime for c in typeinfo(T).components` over a TUPLE `T` `(T0, T1, …)` — UNROLL over
-    ## the components (each read off the `(…)` span via `typearg_at`), binding `cf_ty` to the
-    ## component TYPE and `cf_fld_s` to the component INDEX with `cf_fld_l = 0` (the tuple-mode
-    ## signal, no member name), so the body's `v.(c)` resolves to a component word read and
-    ## `c.type` to the component type. Saved/restored (single-level).
-    ov_vs := cx.cf_var_s; ov_vl := cx.cf_var_l
-    ov_fs := cx.cf_fld_s; ov_fl := cx.cf_fld_l
-    ov_ts := cx.cf_ty_s; ov_tl := cx.cf_ty_l
-    mut jt := 0
-    mut got := true
-    while got {
-      comp := typearg_at(cx.src, cfts, 0, jt)
-      if comp.n == 0 { got = false } else {
-        cx.cf_var_s = cvs
-        cx.cf_var_l = cvl
-        cx.cf_fld_s = jt
-        cx.cf_fld_l = 0
-        cx.cf_ty_s = comp.s
-        cx.cf_ty_l = comp.n
-        lower_layout::ir_rec_enter_iter(cst, Option(ptr(mut Arg)).None, jt)
-        emit_stmts(cbody, sb, cx, nl)
-        lower_layout::ir_rec_leave()
-        jt += 1
-      }
+  ## A type with NO member list of the asked kind (a scalar) unrolls ZERO times: a self-recursive derive
+  ## reaches its leaves this way, and a `u64` instance genuinely has no fields.
+  mut m := CtMember(vs = cvs, vl = cvl, named = false, ns = 0, nl = 0, k = 0, ts = 0, tl = 0, cs = cft.s, cl = cft.n, up = ct_members_top())
+  ## A variant loop also binds the comptime-variant pattern `T.(v)` and `v.payload` in its body.
+  ov_cs := cx.cf_curvar_s; ov_cl := cx.cf_curvar_l
+  ov_ls := cx.cf_vloop_s; ov_ll := cx.cf_vloop_l
+  while ct_reflect::ct_member_load(m, cx.decls, cx.src, cisvar == 1, a) {
+    ct_members_set(Option(ptr(CtMember)).Some(ptr(m)))
+    if cisvar == 1 {
+      cx.cf_curvar_s = m.ns
+      cx.cf_curvar_l = m.nl
+      cx.cf_vloop_s = cvs
+      cx.cf_vloop_l = cvl
     }
-    cx.cf_var_s = ov_vs; cx.cf_var_l = ov_vl
-    cx.cf_fld_s = ov_fs; cx.cf_fld_l = ov_fl
-    cx.cf_ty_s = ov_ts; cx.cf_ty_l = ov_tl
-  } else if cftl != 0 and cisvar == 0 and str_at((cx.src + cfts), 1) == "[" {
-    ## `comptime for e in typeinfo(T).elements` over an ARRAY `[T; N]` — UNROLL N times, binding
-    ## `cf_ty` to the ELEMENT type and `cf_fld_s` to the element INDEX (`cf_fld_l = 0`), so the
-    ## body's `v.(e)` reads element i and `e.type` is the element type. Reuses the tuple
-    ## component-read machinery (same down-growing element layout). Saved/restored.
-    aes := array_elem_span(cx.src, cfts, cftl)
-    an := parse_arr_len(cx.src, cfts, cftl)
-    ov_vs := cx.cf_var_s; ov_vl := cx.cf_var_l
-    ov_fs := cx.cf_fld_s; ov_fl := cx.cf_fld_l
-    ov_ts := cx.cf_ty_s; ov_tl := cx.cf_ty_l
-    mut ai : usize = 0
-    while ai < an {
-      cx.cf_var_s = cvs
-      cx.cf_var_l = cvl
-      cx.cf_fld_s = ai
-      cx.cf_fld_l = 0
-      cx.cf_ty_s = aes.s
-      cx.cf_ty_l = aes.n
-      lower_layout::ir_rec_enter_iter(cst, Option(ptr(mut Arg)).None, ai)
-      emit_stmts(cbody, sb, cx, nl)
-      lower_layout::ir_rec_leave()
-      ai += 1
-    }
-    cx.cf_var_s = ov_vs; cx.cf_var_l = ov_vl
-    cx.cf_fld_s = ov_fs; cx.cf_fld_l = ov_fl
-    cx.cf_ty_s = ov_ts; cx.cf_ty_l = ov_tl
-  } else if cftl != 0 and cisvar == 0 {
-    bn := base_type_name(cx.src, cfts, cftl)
-    sdi := struct_decl_of(cx.decls, cx.src, bn.s, bn.n)
-    ## `.fields` over a type with NO field list (a scalar) unrolls ZERO times and that is not a
-    ## silent deletion but the right answer: the mono worklist SPECULATIVELY instantiates any
-    ## generic carrying a `comptime for … typeinfo(T).fields` once per FIELD TYPE of the real
-    ## instance (`stmts_have_compfor` — how a self-recursive derive reaches its leaves), so
-    ## `sumfields__u64` / `speq__u64` are emitted alongside `sumfields__Pt`, and a `u64` instance
-    ## genuinely has no fields. Rejecting here fails those (dead) instances and breaks
-    ## `fmt_comptime_for` / `agg_compare_fields`. What WAS wrong — iterating the wrong type — is
-    ## fixed above by honouring the header's own `typeinfo(X)` argument.
-    if sdi >= 0 {
-      sd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(sdi))))
-      ov_vs := cx.cf_var_s; ov_vl := cx.cf_var_l
-      ov_fs := cx.cf_fld_s; ov_fl := cx.cf_fld_l
-      ov_ts := cx.cf_ty_s; ov_tl := cx.cf_ty_l
-      mut fd := sd.fields_head
-      mut fk : usize = 0
-      loop {
-        match fd {
-          Some(fdq) => {
-            fdd := deref(fld_p(fdq))
-            cx.cf_var_s = cvs
-            cx.cf_var_l = cvl
-            cx.cf_fld_s = fdd.ns
-            cx.cf_fld_l = fdd.nl
-            cx.cf_ty_s = fdd.ts
-            cx.cf_ty_l = fdd.tl
-            lower_layout::ir_rec_enter_iter(cst, Option(ptr(mut Arg)).None, fk)
-            emit_stmts(cbody, sb, cx, nl)
-            lower_layout::ir_rec_leave()
-            fk += 1
-            fd = fdd.next
-          }
-          None => { break }
-        }
-      }
-      cx.cf_var_s = ov_vs; cx.cf_var_l = ov_vl
-      cx.cf_fld_s = ov_fs; cx.cf_fld_l = ov_fl
-      cx.cf_ty_s = ov_ts; cx.cf_ty_l = ov_tl
-    }
-  } else if cftl != 0 and cisvar == 1 {
-    ## `comptime for <v> in typeinfo(E).variants { body }` in STATEMENT position (Comptime §5.5)
-    ## — UNROLL over the enum's declared variants (they live in the enum decl's `fields_head`,
-    ## one FieldDecl per variant, exactly as `comptime_range_bound`'s variant count walks them),
-    ## binding per iteration: `cf_fld` = the variant NAME, `cf_ty` = its payload type,
-    ## `cf_curvar` = the current variant name and `cf_vloop` = the loop-var name, so a `<v>.name`
-    ## read inside the body resolves to the current variant. This arm did not exist: a statement
-    ## form fell through EVERY branch and unrolled ZERO times with no diagnostic.
-    ## (The match-ARM template form — `match v { comptime for var in
-    ## typeinfo(T).variants { T.(var)(p) => … } }` — is a different node, expanded by
-    ## `expand_variant_arms`, and is untouched: it never reaches here.) A type with NO variant
-    ## list unrolls zero times, for the same reason the `.fields` arm tolerates a scalar: the
-    ## mono worklist emits SPECULATIVE per-member-type instances of the enclosing generic.
-    bne := base_type_name(cx.src, cfts, cftl)
-    edi := enum_decl_of(cx.decls, cx.src, bne.s, bne.n)
-    if edi >= 0 {
-      ed := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(edi))))
-      ov_vs := cx.cf_var_s; ov_vl := cx.cf_var_l
-      ov_fs := cx.cf_fld_s; ov_fl := cx.cf_fld_l
-      ov_ts := cx.cf_ty_s; ov_tl := cx.cf_ty_l
-      ov_cs := cx.cf_curvar_s; ov_cl := cx.cf_curvar_l
-      ov_ls := cx.cf_vloop_s; ov_ll := cx.cf_vloop_l
-      mut vf := ed.fields_head
-      mut vk : usize = 0
-      loop {
-        match vf {
-          Some(vfq) => {
-            vfd := deref(fld_p(vfq))
-            cx.cf_var_s = cvs
-            cx.cf_var_l = cvl
-            cx.cf_fld_s = vfd.ns
-            cx.cf_fld_l = vfd.nl
-            cx.cf_ty_s = vfd.ts
-            cx.cf_ty_l = vfd.tl
-            cx.cf_curvar_s = vfd.ns
-            cx.cf_curvar_l = vfd.nl
-            cx.cf_vloop_s = cvs
-            cx.cf_vloop_l = cvl
-            lower_layout::ir_rec_enter_iter(cst, Option(ptr(mut Arg)).None, vk)
-            emit_stmts(cbody, sb, cx, nl)
-            lower_layout::ir_rec_leave()
-            vk += 1
-            vf = vfd.next
-          }
-          None => { break }
-        }
-      }
-      cx.cf_var_s = ov_vs; cx.cf_var_l = ov_vl
-      cx.cf_fld_s = ov_fs; cx.cf_fld_l = ov_fl
-      cx.cf_ty_s = ov_ts; cx.cf_ty_l = ov_tl
-      cx.cf_curvar_s = ov_cs; cx.cf_curvar_l = ov_cl
-      cx.cf_vloop_s = ov_ls; cx.cf_vloop_l = ov_ll
-    }
+    lower_layout::ir_rec_enter_iter(cst, Option(ptr(mut Arg)).None, m.k)
+    emit_stmts(cbody, sb, cx, nl)
+    lower_layout::ir_rec_leave()
+    m.k += 1
   }
+  ct_members_set(m.up)
+  cx.cf_curvar_s = ov_cs; cx.cf_curvar_l = ov_cl
+  cx.cf_vloop_s = ov_ls; cx.cf_vloop_l = ov_ll
 }
 
 
@@ -32069,95 +31851,10 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
             emit_st_comp_for_range(sq, rvs, rvl, rlo, rhi, rbody, sb, cx, a, nl)
             s = nx
           }
-          ## `comptime match typeinfo(T) { Struct(_) => … _ => … }` — evaluate T's KIND and emit ONLY the
-          ## matching arm's body (or the `_` fallback). The comptime sibling of `Stmt::Match`.
+          ## `comptime match <typeinfo(X) | kind | v.payload> { … }` — emit ONLY the arm the case selects.
           Stmt::CompMatch(cmsc, cmah, nx) => {
-            ## `comptime match var.payload { Some(_) => …, None => … }` (`display`'s enum arm): fold on the
-            ## CURRENT variant's arity — `Variant.payload` is `Some(type)` for a payloaded variant, `None`
-            ## for a unit variant (appendix §4.1). Choose the `Some` arm iff the variant carries a payload
-            ## (`variant_payload_type` non-empty over the instance's enum `cx.it`), else the `None`/`_` arm.
-            if is_cf_payload_ref(cmsc, cx) {
-              pty := variant_payload_type(cx.decls, cx.src, cx.it_s, cx.it_l, cx.cf_curvar_s, cx.cf_curvar_l, deref(cx.mar))
-              has_pay := pty.n != 0
-              mut pchosen : Option(ptr(mut Arm)) = Option.None
-              mut pwild : Option(ptr(mut Arm)) = Option.None
-              mut pcarm : Option(ptr(mut Arm)) = cmah
-              loop {
-                match pcarm {
-                  Some(pcarmq) => {
-                    pcam := deref(arm_p(pcarmq))
-                    if pcam.wild != 0 { pwild = Option.Some(pcarmq) }
-                    else {
-                      pnm := str_at((cx.src + pcam.vs), pcam.vl)
-                      if has_pay and pnm == "Some" { pchosen = Option.Some(pcarmq) }
-                      if (has_pay == false) and pnm == "None" { pchosen = Option.Some(pcarmq) }
-                    }
-                    pcarm = pcam.next
-                  }
-                  None => { break }
-                }
-              }
-              pchosen = ast::arm_or(pchosen, pwild)
-              match pchosen { Some(pchosenq) => { emit_stmts(deref(arm_p(pchosenq)).body_stmts, sb, cx, nl) }; None => {} }
-              s = nx
-            } else {
-            ## `comptime match typeinfo(p)` (p = the payload binding) folds on the PAYLOAD's type
-            ## (`cf_pay_ty`), not the instance type — rebind `cx.it` for the fold + the chosen arm body
-            ## (like the Brand-arm underlying rebind below), then restore. Lets `display`'s enum arm pick
-            ## the `Tuple(_)` arm for a multi-component payload (rendered `(a, b)` without a second wrap).
-            pti := is_cf_payload_typeinfo(cmsc, cx, a)
-            sav_pit_s := cx.it_s
-            sav_pit_l := cx.it_l
-            if pti { cx.it_s = cx.cf_pay_ty_s; cx.it_l = cx.cf_pay_ty_l }
-            kind := comptime_type_kind(cx.it_s, cx.it_l, cx.decls, cx.src)
-            ## The scalar NUMERIC sub-kind (Bool/Char/Int/Float/other) for an INNER `match k` over a
-            ## `Scalar`'s kind binding. Its arm names (`Int`/`Float`/…) are disjoint from the outer
-            ## `typeinfo(T)` arm names (`Struct`/`Scalar`/…), so this second dispatch is inert for the
-            ## type-kind matches `src/` uses (`comptime_num_kind_of_name` → -1 there) → fixpoint-neutral.
-            nkind := comptime_scalar_num_kind(cx.it_s, cx.it_l, cx.src)
-            mut chosen : Option(ptr(mut Arm)) = Option.None
-            mut cwild : Option(ptr(mut Arm)) = Option.None
-            mut carm : Option(ptr(mut Arm)) = cmah
-            loop {
-              match carm {
-                Some(carmq) => {
-                  cam := deref(arm_p(carmq))
-                  if cam.wild != 0 { cwild = Option.Some(carmq) }
-                  else if sema::sema_comptime_kind_of_name(cx.src, cam.vs, cam.vl) == kind { chosen = Option.Some(carmq) }
-                  else if lower_layout::ct_num_kind_of_name(cx.src, cam.vs, cam.vl) == nkind { chosen = Option.Some(carmq) }
-                  carm = cam.next
-                }
-                None => { break }
-              }
-            }
-            chosen = ast::arm_or(chosen, cwild)
-            match chosen {
-              Some(chosenq) => {
-                ## For the `Brand(under, _)` arm (kind 6): the arm body dispatches on the UNDERLYING type
-                ## (`comptime match typeinfo(under)` + `i64(v)`/`u64(v)`/`f64(v)` peels), but the folder
-                ## keys every nested `comptime match` off `cx.it` (the scrutinee expr is not read). Rebind
-                ## `cx.it` to the brand's underlying `U` for the arm body so the nested Scalar/kind dispatch
-                ## folds on `U`, then restore it. (A brand over an unsigned/bits/signed underlying renders
-                ## correctly; a FLOAT-underlying brand still needs the value's slot marked float — deferred.)
-                if kind == 6 {
-                  bu := brand_underlying(cx.decls, cx.src, cx.it_s, cx.it_l)
-                  sav_s := cx.it_s
-                  sav_l := cx.it_l
-                  cx.it_s = bu.s
-                  cx.it_l = bu.n
-                  emit_stmts(deref(arm_p(chosenq)).body_stmts, sb, cx, nl)
-                  cx.it_s = sav_s
-                  cx.it_l = sav_l
-                } else {
-                  emit_stmts(deref(arm_p(chosenq)).body_stmts, sb, cx, nl)
-                }
-              }
-              None => {}
-            }
-            cx.it_s = sav_pit_s
-            cx.it_l = sav_pit_l
+            emit_st_comp_match(cmsc, cmah, sb, cx, a, nl)
             s = nx
-            }
           }
         }
       }
@@ -32702,6 +32399,22 @@ push_lfld := fn(in out sb : strbuf::StrBuf, off : usize) {
   push_str(sb, "_")
   push_int(sb, i64(off - modtab_base(m, 0)))
 }
+## `%rax` = the address of the member name `[nm.s, nm.s+nm.n)`: its `.Lfld` cell when the module blocks
+## carry them (`FLD_CELLS`), else bytes placed next to the use. Without the renderer no cell exists, and a
+## read of `f.name` was an undefined symbol at link (#2373).
+push_fld_addr := fn(in out sb : strbuf::StrBuf, nm : CSpan, src : ptr(u8)) {
+  if FLD_CELLS {
+    push_str(sb, "  leaq ")
+    push_lfld(sb, nm.s)
+    push_str(sb, "(%rip), %rax\n")
+    return
+  }
+  push_str(sb, "  .pushsection .rodata\n77:\n  .ascii \"")
+  push_str(sb, str_at((src + nm.s), nm.n))
+  push_str(sb, "\"\n  .popsection\n  leaq 77b(%rip), %rax\n")
+}
+## Do this program's module blocks carry the `.Lfld` name cells? Set once per emit (`needs_fld`).
+mut FLD_CELLS : bool = false
 ## Under a SPLIT build the rodata labels are object-local, so a cross-`.o` reference (an inlined body,
 ## a monomorphized instance, a shared `.Lflt` cell) needs them `.globl`. No-op in a normal build.
 globl_lstr := fn(in out sb : strbuf::StrBuf, lbl : usize) {
@@ -32902,7 +32615,7 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
       ir_inl_tmp = i64(ib) + i64(inl_reserve) - 1
     }
   }
-  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
   cxv.fn_id = di
   cxv.ctslots = ptr(ir_cts)
   cx := ptr(cxv)
@@ -33956,7 +33669,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## push/drain ops are skipped and the emitted tree gas stays byte-identical (the TOOL-1 fixpoint is
   ## neutral). `defer_sp` starts at 0: the fn body has NO frame, only nested blocks push.
   d_has_defer := stmts_have_defer(d.body_stmts, p.src, deref(p.mar))
-  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
   cx.fn_id = di
   cx.ctslots = ptr(ct_slots)
   emit_stmts(d.body_stmts, sb, ptr(cx), nl)
@@ -34212,6 +33925,8 @@ infer_implicit_pre := fn(gi : i64, args_head : Option(ptr(mut Arg)), penv : Opti
             ## a LOCAL (not in `penv`) is uninferable in the pre-pass → fall through to the next T-typed
             ## arg (e.g. `eq(existing, key)` resolves via the param `key`, not the local `existing`).
             ae := arg_expr_at(args_head, j, a)
+            pj := lower_ctx::ct_projection_type(ae, src)
+            if pj.n != 0 { return pj }
             vn := var_name_span(ae)
             if vn.n != 0 {
               r := param_type_of(vn.s, vn.n, penv, src, a)
@@ -36085,7 +35800,7 @@ pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 bare_lctx := fn(d : Decl, src : ptr(u8), decls : ptr(rt::Vec), mar : ptr(mut rt::Arena), slots : ptr(SVec), comps : ptr(SVec)) -> ptr(mut LCtx) {
   ## unchecked-ok: a fresh arena block of `size(LCtx)` bytes is exactly one `LCtx` record.
   cx : ptr(mut LCtx) = unchecked bitcast(ptr(mut LCtx), rt::bump(deref(mar), size(LCtx)))
-  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
   deref(cx) = v
   deref(cx).ctslots = comps
   cx
@@ -36349,23 +36064,20 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
   ## → an undefined `<mod>__get` (no concrete tag). The CONCRETE nested instances are collected by
   ## the transitive worklist below (which substitutes the enclosing instance's type-arg). `src/`'s
   ## generic fns make no nested generic call, so skipping their bodies here is byte-identical.
+  mut has_loops := false
   for i in 0..cnt {
     d := deref(lower_ctx::decl_get(decls, i))
     if (d.kind == 1 and d.is_generic == false) or d.kind == 5 {
-      COLLECT_BODY = d.body_stmts
-      COLLECT_FN_BODY = d.body_stmts
-      COLLECT_FN_TAIL = Option(ptr(Expr)).Some(d.value)
-      COLLECT_MOD_S = d.mod_start
-      COLLECT_MOD_L = d.mod_len
-      collect_insts_stmts(d.body_stmts, insts, decls, src, a, d.params_head)
-      if d.ret_tl == 0 { collect_variadic_print_call(d.value, d.body_stmts, insts, decls, src, a, d.params_head) }
-      collect_insts_expr(d.value, insts, decls, src, a, d.params_head)
-      COLLECT_BODY = Option.None
-      COLLECT_FN_BODY = Option.None
-      COLLECT_FN_TAIL = Option.None
-      COLLECT_MOD_S = 0
-      COLLECT_MOD_L = 0
+      if collect_decl_body(d, insts, decls, src, a) { has_loops = true }
     }
+  }
+  if has_loops {
+    COLLECT_LOOPS = true
+    for i in 0..cnt {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if (d.kind == 1 and d.is_generic == false) or d.kind == 5 { _again := collect_decl_body(d, insts, decls, src, a) }
+    }
+    COLLECT_LOOPS = false
   }
   ## NESTED / TRANSITIVE monomorphization. The seed pass above collects a generic call's type-arg
   ## LITERALLY, so a generic fn `G` that calls another generic `H` with G's OWN type-parameter
@@ -36426,73 +36138,16 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
           }
         }
       }
-      mut tmp := IVec(base = 0, len = 0, cap = 0, arena = mar)
-      ivec_new(tmp, mar, 8)
-      COLLECT_BODY = gd.body_stmts
-      COLLECT_FN_BODY = gd.body_stmts
-      COLLECT_FN_TAIL = Option(ptr(Expr)).Some(gd.value)
-      COLLECT_MOD_S = gd.mod_start
-      COLLECT_MOD_L = gd.mod_len
-      collect_insts_stmts(gd.body_stmts, tmp, decls, src, a, gd.params_head)
-      if gd.ret_tl == 0 { collect_variadic_print_call(gd.value, gd.body_stmts, tmp, decls, src, a, gd.params_head) }
-      collect_insts_expr(gd.value, tmp, decls, src, a, gd.params_head)
-      COLLECT_BODY = Option.None
-      COLLECT_FN_BODY = Option.None
-      COLLECT_FN_TAIL = Option.None
-      COLLECT_MOD_S = 0
-      COLLECT_MOD_L = 0
-      tn := ivec_len(ptr(tmp))
-      for k in 0..tn {
-        te := ivec_at(ptr(tmp), k)
-        ## Each nested type argument over the enclosing instance's (T → ie.ts, U → ie.ts2, W → ie.ts3), inside
-        ## a composed argument too (`Box(T)`, #1851), exactly as the call sites spell the label they call.
-        n1 := subst_targ_span(src, te.ts, te.tl, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
-        n2 := subst_targ_span(src, te.ts2, te.tl2, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
-        n3 := subst_targ_span(src, te.ts3, te.tl3, mar, tp.ns, tp.nl, ie.ts, ie.tl, tp2ns, tp2nl, ie.ts2, ie.tl2, tp3ns, tp3nl, ie.ts3, ie.tl3)
-        add_inst(insts, src, te.gi, n1.s, n1.n, n2.s, n2.n, n3.s, n3.n)
-      }
-      ## COMPTIME-FOR (self-recursive derive): a generic fn whose body has `comptime for f in
-      ## typeinfo(T).fields { … <gi>(f.type, …) }` (hash/eq/cmp) unrolls, inside instance `(gi, ie.ts)`,
-      ## to a recursive `<gi>(<fieldtype>, …)` per field. So instantiate `gi` for each field type of a
-      ## STRUCT ie.ts — the emit-side unroll then finds those instances defined. (Covers the
-      ## self-recursive derive pattern; a comptime-for calling a DIFFERENT generic on fields is not
-      ## auto-collected — none in the stdlib.)
-      if stmts_have_compfor(gd.body_stmts, a) {
-        bnf := base_type_name(src, ie.ts, ie.tl)
-        sdf := struct_decl_of(decls, src, bnf.s, bnf.n)
-        if sdf >= 0 {
-          sdd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(sdf))))
-          mut fdc := sdd.fields_head
-          loop {
-            match fdc {
-              Some(fdcq) => {
-                fdcm := deref(fld_p(fdcq))
-                add_inst(insts, src, ie.gi, fdcm.ts, fdcm.tl, 0, 0, 0, 0)
-                fdc = fdcm.next
-              }
-              None => { break }
-            }
-          }
-        }
-        ## TUPLE `ie.ts` — the `comptime for c in typeinfo(T).components` unroll recurses `<gi>(c.type,
-        ## …)` per component, so instantiate `gi` for each component type (read off the `(…)` span).
-        if str_at((src + ie.ts), 1) == "(" {
-          mut jc := 0
-          mut goc := true
-          while goc {
-            cc := typearg_at(src, ie.ts, 0, jc)
-            if cc.n == 0 { goc = false } else {
-              add_inst(insts, src, ie.gi, cc.s, cc.n, 0, 0, 0, 0)
-              jc += 1
-            }
-          }
-        }
-        ## ARRAY `ie.ts` `[T; N]` — the element unroll recurses `<gi>(<element type>, …)`, so
-        ## instantiate `gi` once for the element type (all elements share it).
-        if str_at((src + ie.ts), 1) == "[" {
-          aes := array_elem_span(src, ie.ts, ie.tl)
-          if aes.n != 0 { add_inst(insts, src, ie.gi, aes.s, aes.n, 0, 0, 0, 0) }
-        }
+      mut gtp := GuardTP(gp_s = tp.ns, gp_l = tp.nl, its = ie.ts, itl = ie.tl,
+                         gp2_s = tp2ns, gp2_l = tp2nl, its2 = ie.ts2, itl2 = ie.tl2,
+                         gp3_s = tp3ns, gp3_l = tp3nl, its3 = ie.ts3, itl3 = ie.tl3)
+      has_loop := collect_instance_body(gd, ptr(gtp), false, insts, decls, src, mar, a)
+      ## The walk of the loops below collects a call at each struct field's or tuple component's own type.
+      ## A range loop's counter has no value there, so the implicit call on an element `a[i]` of an ARRAY
+      ## `ie.ts` (`base::derive::eq`) is instantiated here, once: all elements share the type.
+      if str_at((src + ie.ts), 1) == "[" and stmts_have_compfor(gd.body_stmts, a) {
+        aes := array_elem_span(src, ie.ts, ie.tl)
+        if aes.n != 0 { add_inst(insts, src, ie.gi, aes.s, aes.n, 0, 0, 0, 0) }
       }
       ## enum-VARIANT self-recursive derive: `match { comptime for var in variants { … <gi>(p) } }`
       ## unrolls, per variant, to a recursive `<gi>(payload)` whose IMPLICIT type-arg is that variant's
@@ -36519,8 +36174,54 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
           }
         }
       }
+      if has_loop { _again := collect_instance_body(gd, ptr(gtp), true, insts, decls, src, mar, a) }
     }
   }
+}
+
+## Walk the body of `d` for its generic calls into `insts`, publishing the context the walk reads. True
+## when the walk passed a comptime loop without going into it.
+collect_decl_body := fn(d : Decl, in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  COLLECT_SAW_LOOP = false
+  COLLECT_BODY = d.body_stmts
+  COLLECT_FN_BODY = d.body_stmts
+  COLLECT_FN_TAIL = Option(ptr(Expr)).Some(d.value)
+  COLLECT_MOD_S = d.mod_start
+  COLLECT_MOD_L = d.mod_len
+  collect_insts_stmts(d.body_stmts, insts, decls, src, a, d.params_head)
+  if d.ret_tl == 0 { collect_variadic_print_call(d.value, d.body_stmts, insts, decls, src, a, d.params_head) }
+  collect_insts_expr(d.value, insts, decls, src, a, d.params_head)
+  COLLECT_BODY = Option.None
+  COLLECT_FN_BODY = Option.None
+  COLLECT_FN_TAIL = Option.None
+  COLLECT_MOD_S = 0
+  COLLECT_MOD_L = 0
+  COLLECT_SAW_LOOP
+}
+## The type argument `[s, s+n)` over the instance's own arguments in `tp`, inside a composed argument too
+## (`Box(T)`, #1851): spelled exactly as the call sites spell the label they call.
+guard_targ_span := fn(tp : ptr(GuardTP), src : ptr(u8), s : usize, n : usize, mar : ptr(mut rt::Arena)) -> CSpan {
+  subst_targ_span(src, s, n, mar, tp.gp_s, tp.gp_l, tp.its, tp.itl, tp.gp2_s, tp.gp2_l, tp.its2, tp.itl2, tp.gp3_s, tp.gp3_l, tp.its3, tp.itl3)
+}
+## The generic calls of one instance's body, each type argument that names a parameter of the enclosing
+## generic replaced with that instance's own (`T` with `gtp.its`, the second and third likewise).
+collect_instance_body := fn(gd : Decl, gtp : ptr(GuardTP), loops : bool, in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena), a : rt::Arena) -> bool {
+  mut tmp := IVec(base = 0, len = 0, cap = 0, arena = mar)
+  ivec_new(tmp, mar, 8)
+  COLLECT_TP = Option(ptr(GuardTP)).Some(gtp)
+  COLLECT_LOOPS = loops
+  saw := collect_decl_body(gd, tmp, decls, src, a)
+  COLLECT_LOOPS = false
+  COLLECT_TP = Option.None
+  tn := ivec_len(ptr(tmp))
+  for k in 0..tn {
+    te := ivec_at(ptr(tmp), k)
+    n1 := guard_targ_span(gtp, src, te.ts, te.tl, mar)
+    n2 := guard_targ_span(gtp, src, te.ts2, te.tl2, mar)
+    n3 := guard_targ_span(gtp, src, te.ts3, te.tl3, mar)
+    add_inst(insts, src, te.gi, n1.s, n1.n, n2.s, n2.n, n3.s, n3.n)
+  }
+  saw
 }
 
 ## Emit every function recorded in `UNCHECKED_INSTANCES` once more, as its UNCHECKED instance
@@ -36617,7 +36318,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## bumped from `mar` (past `seen`), not the by-value `a`. Field-name `.rodata` (below) + `.data` (below)
   ## stay LEADING whole-program sections for now; folding them into the per-module block is the next slice.
   ## FIELD-NAME rodata — for `display`'s aggregate rendering `{ <name> = value, … }`: a comptime-for
-  ## field-name read `f.name` (`emit_str_pair`'s `is_cf_name_ref` case) points at `.Lfld<name-offset>`,
+  ## field-name read `f.name` (`emit_str_pair`'s `cf_name_span` case) points at `.Lfld<name-offset>`,
   ## so emit each STRUCT field's NAME as a `.ascii` string keyed on the field decl's name offset
   ## (unique per field). GATED on the renderer (`alloc::fmt::display`) being compiled in, so a program
   ## that never renders (the compiler's OWN self-build — `alloc::fmt` is not ambiently injected) emits
@@ -36627,6 +36328,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     d := deref(lower_ctx::decl_get(decls, i))
     if d.kind == 1 and str_at((src + d.name_start), d.name_len) == "display" and str_at((src + d.mod_start), d.mod_len) == "alloc__fmt" { needs_fld = true }
   }
+  FLD_CELLS = needs_fld
   ## TOOL-6 slice 1b-iii: the leading whole-program FIELD-NAME `.rodata` block and the leading
   ## whole-program `.data` GLOBALS block have BOTH been folded into the per-module BLOCK loop below,
   ## so each module's field-names now sit in ITS OWN `.rodata` (right after its string literals) and

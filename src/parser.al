@@ -5290,7 +5290,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     }
     ## `comptime match typeinfo(T) { Struct(_) => {…} … _ => {…} }` — a COMPTIME kind-dispatch parsed
     ## into `CompMatch`; the lower evaluates T's kind + emits the matching arm. Each arm is
-    ## `<Kind|_> [(_)] => { stmts }` (the payload wildcard is ignored — the arm branches on the KIND).
+    ## `<Kind|_> [(b, …)] => { stmts }`: the arm branches on the KIND, and a binding is a comptime fact of it.
     if kw_at(pc.toks, pc.idx, pc.src, "match") {
       pc.idx = pc.idx + 1                 ## 'match'
       cmscrut := p_or(pc)                 ## typeinfo(T)
@@ -5304,14 +5304,34 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
         ct := cur(pc)
         if ct.kind == 1 and str_eq(str_at(pc.src + ct.start, ct.len), "_") { cw = 1; pc.idx = pc.idx + 1 }
         else { cvs = ct.start; cvl = ct.len; pc.idx = pc.idx + 1 }   ## kind name (Struct/Enum/Array)
-        if kind_at(pc.toks, pc.idx) == 10 {           ## optional `(_)` — skip balanced parens
-          mut cd := 0
-          while kind_at(pc.toks, pc.idx) != 0 {
-            ck2 := kind_at(pc.toks, pc.idx)
-            if ck2 == 10 { cd = cd + 1 }
-            else if ck2 == 11 { cd = cd - 1; if cd == 0 { pc.idx = pc.idx + 1; break } }
-            pc.idx = pc.idx + 1
+        ## The optional payload bindings `(_)` / `(b, k)`, by position. A sub-pattern that is more than a
+        ## name keeps its whole spelling, which no read of a name can equal.
+        mut cmbh : Option(ptr(mut Bind)) = Option.None
+        mut cmbt : Option(ptr(mut Bind)) = Option.None
+        ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
+        if kind_at(pc.toks, pc.idx) == 10 {
+          pc.idx = pc.idx + 1               ## '('
+          ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
+          while kind_at(pc.toks, pc.idx) != 11 and kind_at(pc.toks, pc.idx) != 0 {
+            cmbs := cur(pc).start
+            mut cmbe := cmbs
+            mut cd := 0
+            ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
+            while kind_at(pc.toks, pc.idx) != 0 {
+              ck2 := kind_at(pc.toks, pc.idx)
+              if cd == 0 and (ck2 == 9 or ck2 == 11) { break }
+              if ck2 == 10 { cd = cd + 1 }
+              if ck2 == 11 { cd = cd - 1 }
+              cmbe = cur(pc).start + cur(pc).len
+              pc.idx = pc.idx + 1
+            }
+            cmbn := bnode(pc.arena, Bind(ns = cmbs, nl = cmbe - cmbs, next = Option.None))
+            match cmbt { Some(cmbt0) => { deref(cmbt0).next = Option.Some(cmbn) }; None => { cmbh = Option.Some(cmbn) } }
+            cmbt = Option.Some(cmbn)
+            ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910)
+            if kind_at(pc.toks, pc.idx) == 9 { pc.idx = pc.idx + 1 }
           }
+          pc.idx = pc.idx + 1               ## ')'
         }
         pc.idx = pc.idx + 1               ## '=>'
         ## The arm body is either a `{ stmts }` block OR a BARE statement (a nested `comptime match`/
@@ -5329,7 +5349,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
           cmbody = Option.Some(p_stmt(pc))
         }
         dummycm := newnode(pc.arena, Expr.Num(0, 0, 0))
-        anewcm := anode(pc.arena, Arm(wild = cw, lit = 0, body = dummycm, next = Option.None, vs = cvs, vl = cvl, binds_head = Option.None, body_stmts = cmbody, hi = 0, braced = false))
+        anewcm := anode(pc.arena, Arm(wild = cw, lit = 0, body = dummycm, next = Option.None, vs = cvs, vl = cvl, binds_head = cmbh, body_stmts = cmbody, hi = 0, braced = false))
         match cmtail {
           Some(cmtail0) => {
             apcm := arm_p(cmtail0)

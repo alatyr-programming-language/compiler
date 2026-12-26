@@ -8078,6 +8078,18 @@ ib_bs_arr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, ap0 : IbArrAt, of
 ## `s.f`, `p.f`, `deref(p).f`: a `load` at the field's place, at its declared type, which must be sema's
 ## record of the read (#765: the field's signedness is the value's from here on).
 ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
+  ## `typeinfo(X).fields.len` and its siblings are a comptime count (Comptime §4).
+  if ct_reflect::ct_count_text(e, ib_b_decls(bp), ib_b_src(bp), a).n != 0 {
+    co : Option(i64) = ib_ct_count(bp, a, e, b)
+    match co {
+      Some(n) => {
+        k := ib_int_ty(bp, e)?
+        c := ib_konst(bp, a, k, n)
+        return Option(VRegId).Some(c)
+      }
+      None => { return ib_no(bp, e, NyWhy.NwOutside) }
+    }
+  }
   ## `xs.len` / `r.u.len` of an array the builder lays out is its comptime length `N` (Types §6.4,
   ## slice 3c). x86_64 answers 0 for the field form (#936); the IR answers the spec's value, as it does
   ## for #909.
@@ -12500,7 +12512,7 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
 ##
 ## A `comptime if` and a `comptime match` select one statement list at compile time and only that list is
 ## built, in a scope of its own; nothing of the others reaches the IR. What selects it is asked of the
-## evaluator the emitters use (`lower::comptime_type_kind`, `lower::comptime_scalar_num_kind`), and only a
+## code the emitters use (`ct_reflect::ct_type_case`, `ct_scalar_case` and `ct_pick`), and only a
 ## selection that is certain is built: a condition, scrutinee or arm outside the forms below refuses the
 ## function.
 ##
@@ -12509,8 +12521,8 @@ ib_bs_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
 ## `comptime match k`, and any other one has no use the builder follows. The variable of a `comptime for`
 ## over a type's members is such a name too (`CtMember`), with the member's name span beside its type, and
 ## so is the variable of one over a range (`CtValue`), with its value's 64-bit pattern in the type's place.
-IbCt := enum { CtType, CtKind, CtOpaque, CtMember, CtValue }
-ib_ct_code := fn(c : IbCt) -> usize { match c { CtType => { 0 }; CtKind => { 1 }; CtOpaque => { 2 }; CtMember => { 3 }; CtValue => { 4 } } }
+IbCt := enum { CtType, CtScalarKind, CtOpaque, CtMember, CtValue }
+ib_ct_code := fn(c : IbCt) -> usize { match c { CtType => { 0 }; CtScalarKind => { 1 }; CtOpaque => { 2 }; CtMember => { 3 }; CtValue => { 4 } } }
 IB_CT_WORDS : usize = 7
 ib_ct_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, c : IbCt, t : IbSpan, m : IbSpan) {
   bv : IbB = deref(bp)
@@ -12571,8 +12583,7 @@ ib_ct_type := fn(bp : ptr(mut IbB), x : IbSpan) -> Option(IbSpan) {
   match ko { Some(k) => { return Option(IbSpan).Some(w) }; None => {} }
   bn := lower_layout::base_type_name(src, w.s, w.n)
   if bn.n == 0 or ib_name_decl_count(decls, src, bn.s, bn.n) != 1 { return Option(IbSpan).None }
-  ## The evaluator answers "scalar" for a name it knows nothing else about, an alias included.
-  if lower::comptime_type_kind(w.s, w.n, decls, src) <= 0 { return Option(IbSpan).None }
+  if not ct_reflect::ct_kind_known(ct_reflect::ct_type_case(w.s, w.n, decls, src)) { return Option(IbSpan).None }
   Option(IbSpan).Some(w)
 }
 ## How many declarations of any kind are named `[s, s+n)`'s last `::` segment.
@@ -12643,15 +12654,8 @@ ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Opti
       }
     }
     Expr::Match(sc, arms) => {
-      ## Not `?`: the legacy emitter reads a niche-folded option there as a tag and a payload (#2366).
-      so : Option(ptr(mut Arm)) = ib_ct_select(bp, a, sc, arms)
-      match so {
-        Some(am) => {
-          arm := deref(ast::arm_p(am))
-          return ib_ct_bool_lit(arm.body)
-        }
-        None => {}
-      }
+      mv : Option(ptr(Expr)) = ct_reflect::ct_pick_case_value(ib_ct_case(bp, a, sc), arms, ib_b_src(bp))
+      match mv { Some(v) => { return ib_ct_bool_lit(v) }; None => {} }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
@@ -12669,100 +12673,64 @@ ib_ct_bool_lit := fn(e : ptr(Expr)) -> Option(bool) {
       | Expr::Bitcast | Expr::Loop => { Option(bool).None }
   }
 }
-## The arm a `comptime match` over `sc` selects: the first whose pattern names the kind of `typeinfo(X)`'s
-## type (Stdlib appendix §4.1), or the numeric kind of a `Scalar`'s bound kind, else the `_` arm. `None` when
-## the scrutinee is neither, an arm's pattern is no such name, or no arm is selected.
-ib_ct_select := fn(bp : ptr(mut IbB), in out a : rt::Arena, sc : ptr(Expr), arms : Option(ptr(mut Arm))) -> Option(ptr(mut Arm)) {
+## The case a `comptime match` over `sc` compares its arms with: of `typeinfo(X)`'s type (Stdlib appendix
+## §4.1), or the numeric kind a `Scalar`'s arm bound. `CkUnknown`, which selects no arm, for any other one.
+ib_ct_case := fn(bp : ptr(mut IbB), in out a : rt::Arena, sc : ptr(Expr)) -> CtCase {
   src := ib_b_src(bp)
   vn := lower_ctx::var_name_span(sc)
-  is_kind := vn.n != 0
-  mut have : i64 = 0
-  if is_kind {
-    k : IbSpan = ib_ct_find(bp, vn.s, vn.n, IbCt.CtKind)?
-    have = lower::comptime_scalar_num_kind(k.s, k.n, src)
-  } else {
-    t : IbSpan = ib_ct_typeinfo(bp, a, sc)?
-    have = lower::comptime_type_kind(t.s, t.n, ib_b_decls(bp), src)
-    if have < 0 { return Option(ptr(mut Arm)).None }
+  if vn.n != 0 {
+    ko : Option(IbSpan) = ib_ct_find(bp, vn.s, vn.n, IbCt.CtScalarKind)
+    match ko { Some(k) => { return CtCase(kind = ct_reflect::ct_scalar_case(k.s, k.n, src), ts = k.s, tl = k.n) }; None => {} }
+    return CtCase(kind = CtKind.CkUnknown, ts = 0, tl = 0)
   }
-  mut q : Option(ptr(mut Arm)) = arms
+  to : Option(IbSpan) = ib_ct_typeinfo(bp, a, sc)
+  match to { Some(t) => { return CtCase(kind = ct_reflect::ct_type_case(t.s, t.n, ib_b_decls(bp), src), ts = t.s, tl = t.n) }; None => {} }
+  CtCase(kind = CtKind.CkUnknown, ts = 0, tl = 0)
+}
+ib_bs_comp_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), sc : ptr(Expr), arms : Option(ptr(mut Arm)), tail : bool) {
+  c := ib_ct_case(bp, a, sc)
+  p := ct_reflect::ct_pick(c, arms, ib_b_src(bp))
+  match p {
+    CtPick::Take(aq) => {
+      arm := deref(ast::arm_p(aq))
+      ctv : IbB = deref(bp)
+      mark := wb_len(ctv.ct)
+      ib_ct_bind(bp, a, c, aq)
+      ib_bs_selected(bp, a, arm.body_stmts, tail)
+      ib_wb_cut(ctv.ct, mark)
+    }
+    CtPick::NoArm | CtPick::Unknown => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
+  }
+}
+## Bind the pattern names of the arm at `q`, selected for the case `c`: the one with a comptime reading as the
+## emitters read it (`ct_reflect::ct_arm_bound`), any other as a name the builder does not follow.
+ib_ct_bind := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : CtCase, q : ptr(mut Arm)) {
+  arm := deref(ast::arm_p(q))
+  if arm.wild != 0 { return }
+  src := ib_b_src(bp)
+  mut f := CtBound(ns = 0, nl = 0, sort = CtBindSort.BTy, ts = 0, tl = 0, up = Option.None)
+  took := ct_reflect::ct_arm_bound(f, c, q, ib_b_decls(bp), src)
+  mut b := arm.binds_head
   loop {
-    match q {
-      Some(aq) => {
-        arm := deref(ast::arm_p(aq))
-        if arm.wild == 1 { return Option(ptr(mut Arm)).Some(aq) }
-        if arm.wild != 0 or arm.vl == 0 { break }
-        if is_kind {
-          want := lower_layout::ct_num_kind_of_name(src, arm.vs, arm.vl)
-          ## `Uint` and `Bits`, which the evaluator does not tell apart.
-          if want < 0 and have == 0 { break }
-          if want == have { return Option(ptr(mut Arm)).Some(aq) }
-        } else {
-          want := sema::sema_comptime_kind_of_name(src, arm.vs, arm.vl)
-          if want < 0 { break }
-          if want == have { return Option(ptr(mut Arm)).Some(aq) }
+    match b {
+      Some(bq) => {
+        ns := ast::bnd_ns(bq)
+        nl := ast::bnd_nl(bq)
+        mut k : IbCt = IbCt.CtOpaque
+        if took and f.ns == ns {
+          so : CtBindSort = f.sort
+          match so {
+            CtBindSort::BTy => { k = IbCt.CtType }
+            CtBindSort::BKind => { k = IbCt.CtScalarKind }
+            CtBindSort::BDesc => {}
+          }
         }
-        q = arm.next
+        if str_at((src + ns), nl) != "_" { ib_ct_push(bp, a, ns, nl, k, IbSpan(s = f.ts, n = f.tl), IbSpan(s = 0, n = 0)) }
+        b = ast::bnd_next(bq)
       }
       None => { break }
     }
   }
-  Option(ptr(mut Arm)).None
-}
-ib_bs_comp_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), sc : ptr(Expr), arms : Option(ptr(mut Arm)), tail : bool) {
-  so : Option(ptr(mut Arm)) = ib_ct_select(bp, a, sc, arms)
-  match so {
-    Some(aq) => {
-      arm := deref(ast::arm_p(aq))
-      ctv : IbB = deref(bp)
-      mark := wb_len(ctv.ct)
-      if arm.wild == 0 and not ib_ct_bind(bp, a, sc, arm.vs, arm.vl) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
-      ib_bs_selected(bp, a, arm.body_stmts, tail)
-      ib_wb_cut(ctv.ct, mark)
-    }
-    None => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
-  }
-}
-## Bind the pattern names of the selected arm `[vs, vs+vl)` of a match over `typeinfo(X)`. The parser keeps
-## no binder of a comptime arm (`Stmt::CompMatch`), so they are read from the pattern as written: `(`, then
-## names separated by commas, then `)`. False when the pattern is written any other way.
-ib_ct_bind := fn(bp : ptr(mut IbB), in out a : rt::Arena, sc : ptr(Expr), vs : usize, vl : usize) -> bool {
-  if ast::span_is_synthetic(vs) { return false }
-  src := ib_b_src(bp)
-  mut t := IbSpan(s = 0, n = 0)
-  to : Option(IbSpan) = ib_ct_typeinfo(bp, a, sc)
-  match to { Some(t0) => { t = t0 }; None => {} }
-  nm := str_at((src + vs), vl)
-  mut i := ib_ct_blanks(src, vs + vl)
-  if str_at((src + i), 1) != "(" { return true }
-  mut k : usize = 0
-  loop {
-    i = ib_ct_blanks(src, i + 1)
-    ns := i
-    while lower_layout::ll_ident_byte(src, i) { i = i + 1 }
-    if i == ns { return false }
-    if str_at((src + ns), i - ns) != "_" {
-      mut c : IbCt = IbCt.CtOpaque
-      mut w := t
-      if nm == "Scalar" and k == 1 { c = IbCt.CtKind }
-      if nm == "Brand" and k == 0 {
-        u := lower_layout::brand_underlying(ib_b_decls(bp), src, t.s, t.n)
-        c = IbCt.CtType
-        w = IbSpan(s = u.s, n = u.n)
-      }
-      ib_ct_push(bp, a, ns, i - ns, c, w, IbSpan(s = 0, n = 0))
-    }
-    k = k + 1
-    i = ib_ct_blanks(src, i)
-    if str_at((src + i), 1) == ")" { return true }
-    if str_at((src + i), 1) != "," { return false }
-  }
-  false
-}
-ib_ct_blanks := fn(src : ptr(u8), i0 : usize) -> usize {
-  mut i := i0
-  while str_at((src + i), 1) == " " { i = i + 1 }
-  i
 }
 ## `comptime for f in typeinfo(X).fields` over a struct declared without type parameters, and `.variants` over
 ## an enum: the body is built once per member, in declaration order, in a scope and a record context of its
@@ -12776,10 +12744,15 @@ ib_bs_comp_for := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   mut di : i64 = -1
   match to {
     Some(t) => {
-      k := lower::comptime_type_kind(t.s, t.n, decls, src)
-      if k == 0 { return }
-      if k == 2 and civ == 0 { di = lower_layout::struct_decl_of(decls, src, t.s, t.n) }
-      if k == 3 and civ != 0 { di = lower_layout::enum_decl_of(decls, src, t.s, t.n) }
+      k : CtKind = ct_reflect::ct_type_case(t.s, t.n, decls, src)
+      match k {
+        CtKind::CkScalar => { return }
+        CtKind::CkStruct => { if civ == 0 { di = lower_layout::struct_decl_of(decls, src, t.s, t.n) } }
+        CtKind::CkEnum => { if civ != 0 { di = lower_layout::enum_decl_of(decls, src, t.s, t.n) } }
+        CtKind::CkUnknown | CtKind::CkUnion | CtKind::CkBrand | CtKind::CkArray | CtKind::CkTuple
+          | CtKind::CkPointer | CtKind::CkStr | CtKind::CkFunction | CtKind::CkBool | CtKind::CkChar | CtKind::CkInt
+          | CtKind::CkUint | CtKind::CkBits | CtKind::CkFloat | CtKind::CkWord | CtKind::CkSome | CtKind::CkNone => {}
+      }
     }
     None => {}
   }
@@ -12892,6 +12865,19 @@ ib_ct_bound_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), hop
       | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
+}
+## The member count the read `e` = `b.len` or `b.n` asks for. In an instance, or under comptime names, `X` is
+## the name the rewritten call holds and has to mean one type (`ib_ct_type`); elsewhere it is as written.
+ib_ct_count := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr)) -> Option(i64) {
+  bv : IbB = deref(bp)
+  if not ib_in_inst(bp) and wb_len(bv.ct) == 0 {
+    tx := ct_reflect::ct_count_text(e, bv.decls, bv.src, a)
+    return lower_layout::type_member_count(tx.s, tx.n, bv.decls, bv.src)
+  }
+  x := lower::typeinfo_arg_name(ib_ct_owner(b), bv.src, a)
+  to : Option(IbSpan) = ib_ct_type(bp, IbSpan(s = x.s, n = x.n))
+  match to { Some(t) => { return lower_layout::type_member_count(t.s, t.n, bv.decls, bv.src) }; None => {} }
+  Option(i64).None
 }
 ## `b` of a field `b.<name>`, else `e` itself.
 ib_ct_owner := fn(e : ptr(Expr)) -> ptr(Expr) {
