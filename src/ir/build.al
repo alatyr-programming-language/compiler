@@ -27,7 +27,7 @@ streq := lower_ctx::streq
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
-(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -9621,8 +9621,8 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
   match deref(e) {
     Expr::Slice(sb, lo, hi) => { true }
     Expr::Var(s, n) => {
-      wo : Option(IbView) = ib_view_place(bp, a, e)
-      match wo { Some(w) => { true }; None => { false } }
+      vo : Option(IbVEl) = ib_view_expr_el(bp, a, e)
+      match vo { Some(v) => { true }; None => { false } }
     }
     Expr::Call(cs, cl, na, ah) => {
       if ib_is_str_at(bp, cs, cl) or ib_is_bytes(bp, cs, cl) { return true }
@@ -9763,7 +9763,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       wo : Option(IbView) = ib_view_place(bp, a, e)
       match wo {
         Some(w) => { got = Option(IbVObj).Some(IbVObj(fr = w.fr, fresh = false, ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di)) }
-        None => {}
+        None => { got = ib_ref_view_value(bp, a, e) }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -10276,6 +10276,8 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb :
   if lower_layout::ex_var_nl(sb) == 0 { return Option(IbVObj).None }
   vwo : Option(IbView) = ib_view_place(bp, a, sb)
   match vwo { Some(vwb) => { return ib_view_of_view(bp, a, e, vwb, lo, hi) }; None => {} }
+  rvo : Option(IbVObj) = ib_ref_view_value(bp, a, sb)
+  match rvo { Some(rv) => { return ib_view_of_view(bp, a, e, ib_view_at(rv.fr, ib_vobj_el(rv)), lo, hi) }; None => {} }
   gpo : Option(IbAgAt) = ib_agarr_place(bp, a, sb)
   match gpo { Some(gp) => { return ib_view_of_agarr(bp, a, e, gp, lo, hi) }; None => {} }
   mut apo : Option(IbArrAt) = ib_arr_place(bp, a, sb)

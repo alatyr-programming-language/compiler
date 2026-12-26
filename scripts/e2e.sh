@@ -9121,8 +9121,53 @@ main := fn() -> u64 {
   return 42
 }
 AL
+  ## An `in out` view read whole beside a store to one of its words: the caller's place takes the store (Functions §2.1).
+  cat > "$d/ir_view_ref_whole.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+R := struct { v : Slice(P), k : u64 }
+hd := fn(s : Slice(P)) -> u64 { w := deref(s.ptr); w.a }
+size := fn(s : Slice(P)) -> u64 { u64(s.len) }
+size_e := fn(s : Slice(E)) -> u64 { u64(s.len) }
+cnt := fn(T : type, s : Slice(T)) -> u64 { u64(s.len) }
+nxt := fn(in out q : Slice(P)) -> u64 { r := hd(q); q.ptr = unchecked (q.ptr + 16); q.len = q.len - 1; r }
+one := fn(in out q : Slice(P)) -> u64 { q.len = 1; size(q) }
+one_e := fn(in out q : Slice(E)) -> u64 { q.len = 1; size_e(q) }
+gen := fn(in out q : Slice(P)) -> u64 { q.len = 1; cnt(P, q) }
+held := fn(in out q : Slice(P)) -> u64 { q.len = 1; r := R(v = q, k = 1); u64(r.v.len) }
+part := fn(in out q : Slice(P)) -> u64 { t := q[1..3]; q.len = 1; t[0].a * 10 + size(q) }
+each := fn(in out q : Slice(P)) -> u64 { mut n : u64 = 0; for x in q { n = n + x.a }; q.len = 1; n }
+back := fn(in out q : Slice(P)) -> Slice(P) { q.len = 1; q }
+ptrd := fn(in out q : Slice(P)) -> u64 { p := ptr(mut q); deref(p).len = 1; size(q) }
+main := fn() -> u64 {
+  mut a : [P; 3] = [P(a = 1, b = 2), P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut e : [E; 2] = [E.A(1), E.B(2)]
+  mut z : Slice(P) = a[0..3]
+  if nxt(z) * 100 + nxt(z) * 10 + nxt(z) != 135 or z.len != 0 { return 1 }
+  z = a[0..3]
+  if one(z) != 1 or z.len != 1 { return 2 }
+  mut y : Slice(E) = e[0..2]
+  if one_e(y) != 1 or y.len != 1 { return 3 }
+  z = a[0..3]
+  if gen(z) != 1 or z.len != 1 { return 4 }
+  z = a[0..3]
+  if held(z) != 1 or z.len != 1 { return 5 }
+  z = a[0..3]
+  if part(z) != 31 or z.len != 1 { return 6 }
+  z = a[0..3]
+  if each(z) != 9 or z.len != 1 { return 7 }
+  z = a[0..3]
+  w := back(z)
+  if w.len != 1 or z.len != 1 { return 8 }
+  z = a[0..3]
+  if ptrd(z) != 1 or z.len != 1 { return 9 }
+  42
+}
+AL
   local E2E_TEST="$d"
   run_x86 ir_view_words 42
+  run_x86 ir_view_ref_whole 42
+  check_ir_took ir_view_ref_whole nxt one one_e gen held part each back ptrd
   check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
   run_x86 ir_view_words_place 42
   check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide

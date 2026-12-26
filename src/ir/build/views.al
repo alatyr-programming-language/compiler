@@ -166,6 +166,44 @@ pub ib_view_fld_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Exp
   }
   Option(IbVObj).None
 }
+## The element layout of the `out` / `in out` view parameter `[s, s+n)` that is bound by reference as the library's
+## struct (`ib_view_param`). Asking emits nothing.
+ib_ref_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbVEl) {
+  if ib_names_global(bp, s, n) { return Option(IbVEl).None }
+  bd : IbBind = ib_lookup(bp, s, n)
+  match bd {
+    BdRef(rv, rsd, rts, rtn) => {
+      eo : Option(IbVEl) = ib_view_ty_el(bp, a, rts, rtn)
+      match eo { Some(el) => { if ib_vel_agg(el) or (ib_vel_pair(el) and el.di != 0) { return eo } }; None => {} }
+    }
+    BdNone | BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdView | BdStr => {}
+  }
+  Option(IbVEl).None
+}
+## The whole of such a parameter, read as a view value: the pair the caller's place holds now, copied out.
+pub ib_ref_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbVObj) {
+  n := lower_layout::ex_var_nl(e)
+  if n == 0 { return Option(IbVObj).None }
+  s := lower_layout::ex_var_ns(e)
+  eo : Option(IbVEl) = ib_ref_view_el(bp, a, s, n)
+  match eo {
+    Some(el) => {
+      plo : Option(IbPlace) = ib_place_name(bp, a, s, n)
+      match plo {
+        Some(pl) => {
+          vf := ib_new_obj(bp, a, ib_view_st())
+          osrc := ib_place_addr(bp, a, pl)
+          ib_copy_into(bp, a, vf, osrc, 16)
+          ib_cross_view(bp, el)
+          return Option(IbVObj).Some(ib_vobj(vf, true, el))
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbVObj).None
+}
 ## `pl` moved `off` bytes further.
 ib_place_at := fn(pl : IbPlace, off : usize) -> IbPlace { IbPlace(bk = pl.bk, bv = pl.bv, di = pl.di, s = pl.s, n = pl.n, off = pl.off + off) }
 ## `s.f = v` of a view field, the struct's place already resolved: the pair built (it may read `s`), then
@@ -190,6 +228,7 @@ pub ib_view_expr_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)
     Expr::Var(s, n) => {
       wo : Option(IbView) = ib_view_place(bp, a, e)
       match wo { Some(w) => { return Option(IbVEl).Some(ib_view_el(w)) }; None => {} }
+      return ib_ref_view_el(bp, a, s, n)
     }
     Expr::Field(fb, fs, fl) => {
       xo : Option(IbVF) = ib_view_fld_of(bp, a, fb, fs, fl)
