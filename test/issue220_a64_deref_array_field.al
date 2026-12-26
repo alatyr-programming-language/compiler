@@ -1,8 +1,8 @@
 ## Issue #220 — AArch64 reads and writes one scalar field of a word-granular array element
 ## through `deref(p).arr[i]` at a runtime index. The leading pad, both element fields, the
-## other element, and the tail expose a wrong element stride or field offset. x86 keeps its
-## existing explicit rejection, RV64/WAT keep their fail-loud boundary, and the selected
-## AArch64 surface must return 42.
+## other element, and the tail expose a wrong element stride or field offset. AArch64 must
+## return 42, and so must x86_64, whose shared IR builds the place (its legacy emitter rejects
+## it by name); RV64/WAT keep their fail-loud boundary.
 Cell := struct { left : u64, value : u64, right : u64 }
 Box := struct { pad : u64, arr : [Cell; 2], tail : u64 }
 

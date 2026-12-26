@@ -1298,21 +1298,22 @@ the call need.
 - `x.len()` of a view or a fixed array with no `len` declared for it: the length `x.len` reads (`ib_call_len`).
 - A function value (Functions §1.5): an immutable local whose initializer is a lambda or a function's name
   is bound to that function (`BdFn`) and needs no storage; a call through it is a direct call. The x86_64
-  selector defines the lifted lambda too (`select_input_any`). A `mut` binding, one whose address is taken
-  and a lambda with a scalar capture stay with the legacy emitter.
+  selector defines the lifted lambda too (`select_input_any`). A `mut` binding
+  holds the code address as a word, and a call through it is `call_ind` (`src/ir/build/fnval.al`). A binding whose
+  address is taken stays with the legacy emitter.
 - `==` and `!=` of two structs or two enums (Stdlib appendix §2.6, `src/ir/build/agg_eq.al`): both operands
   are evaluated once, left then right, then compared leaf by leaf, leaving at the first difference. An enum's
   payload is read only under the variant both hold. A type with its own relation, an `@owning` type and a part
   the builder has no compare for are refused as `EBinAggEq`.
-- places below the first field (Memory §1.6, `src/ir/build/deep.al`): a part of a module global that holds
+- places in a module global (Memory §1.6, `src/ir/build/globals.al`): a part of a global that holds
   structs, enums, arrays or a `str`, an element of a global array of structs or enums, an array inside a
   struct element, and a `str` field wherever its struct lives. A global's bytes come from the data emitter, so
   `dp_image` first proves that its words are the ones the layout reads. `xs[i].f.g = v` builds the place, then
   the value (OP-13). The twins keep these functions legacy (`fn_agg_field`): their data emitters are not proved.
-- views of structs and enums (Types §6.4, `src/ir/build/agg_view.al`): `ps[lo..hi]`, `s[i]`, `s[i].f`, `for p in
-  s`, and such a view as a parameter, an argument and a result. An element is admitted when the legacy emitter
-  lays out the same words (`av_words`): a struct of 8-byte scalars and of such structs, or an enum of scalars.
-  A store through `s[i]` is refused (a `[T]` lends its elements for reading). The twins keep these legacy.
+- views whose elements are structs, enums or views (Types §6.4, `src/ir/build/views.al`): `ps[lo..hi]`, `s[i]`,
+  `s[i].f`, `for p in s`, and such a view as a parameter, an argument and a result. A struct or enum element is
+  admitted when its image is a word per scalar (`ib_el_word_image`), the one a legacy reader steps by; a view of a
+  packed struct is refused. The twins keep these functions legacy.
 - a word or an element of a view that has no name (`f(x).len`, `"abc".len`, `xs[1..3][i]`, `deref(q).len`): the view
   is built once, then read as a view local is. `.ptr` of a view, `ptr(v)` and `deref(q)` of a `ptr([T])` are built
   where every emitter reads the elements at one stride (`ib_vel_agreed`).

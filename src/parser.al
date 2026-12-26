@@ -5830,6 +5830,8 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
   ## pointer factor `deref(p)` parses to a `Deref` expr; its inner pointer expression is
   ## then stored to, followed by `=` and the value. Recognized via the `deref` intrinsic
   ## shape (the same `is_mem_intrinsic` lookahead the expression form uses).
+  ## `deref(p).hs[i].v[j] = v`, `deref(p)[i] = v`: the branch below reads a `deref(…)` with `=` right after it.
+  if is_mem_intrinsic(pc) and deep_place_assign_starts(pc) { return p_deep_place_assign(pc) }
   if is_mem_intrinsic(pc) {
     pc.idx = pc.idx + 1                 ## 'deref' (a store target is always deref, not ptr)
     pc.idx = pc.idx + 1                 ## '('
@@ -5952,6 +5954,9 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
     fpval := p_place_val(pc, place)
     return snode(pc.arena, Stmt.FieldPathAssign(place, fpval, Option.None))
   }
+  ## `h.hs[i].v[j] = v`, `h.hs[i].v[j].x = v`, `xs[i][j] = v` — every deeper place of Grammar §3.3 that no
+  ## recognizer above names.
+  if deep_place_assign_starts(pc) { return p_deep_place_assign(pc) }
   ## `5 = 3` / `f() = 65` / `[1,2,3][0] = 65` / `bytes(s)[0] = 65` — the store target is a
   ## VALUE-expression. Memory §1.6 is normative ("a store's left operand MUST be a place-expression;
   ## assigning to a value-expression is ill-formed"), and Grammar §3.3 roots every `place` at an ident,
@@ -6105,6 +6110,9 @@ stmt_starts := fn(pc : PC) -> bool {
   if index_assign_starts(pc) { return true }
   ## `geo::G = …` / `geo::TAB[i] = …` — a QUALIFIED PLACE assignment (Modules §2).
   if qual_place_assign_head(pc) != 0 { return true }
+  ## `h.hs[i].v[j] = …` and every other deeper place: without this the line was read as a value, the store
+  ## dropped and its right-hand side taken for the block's.
+  if deep_place_assign_starts(pc) { return true }
   ## `5 = 3` / `f() = 65` / `[1,2,3][0] = 65` / `bytes(s)[0] = 65` — an assignment whose target is a
   ## VALUE-expression. Not a place (Memory §1.6; Grammar §3.3), so it is recognized as a statement head
   ## ONLY so that `p_stmt` can refuse it where the user wrote it. Kept LAST, after every place form
@@ -6255,6 +6263,50 @@ place_scan_end := fn(pc : PC, i0 : usize) -> usize {
     } else { go = false }
   }
   i
+}
+
+## The store `deep_place_assign_starts` recognized: `p_field` parses the whole place, and its outermost step
+## says which store it is.
+p_deep_place_assign := fn(in out pc : PC) -> ptr(mut Stmt) {
+  gplace := p_field(pc)
+  gval := p_place_val(pc, gplace)
+  match deref(gplace) {
+    Expr::Index(gb, gi) => { return snode(pc.arena, Stmt.IndexAssign(gb, gi, gval, Option.None)) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  return snode(pc.arena, Stmt.FieldPathAssign(gplace, gval, Option.None))
+}
+
+## Is the cursor a store into a DEEPER place: a Grammar §3.3 `place` of two steps or more (`.f`, `.N`, `[i]`)
+## rooted at a name, or of one or more rooted at `deref(…)`, then an assignment token? Asked after the
+## recognizers that own one shape each, so it answers for the shapes none of them names (`h.hs[i].v[j]`,
+## `xs[i][j]`).
+deep_place_assign_starts := fn(pc : PC) -> bool {
+  j := place_scan_end(pc, pc.idx)
+  if j == 0 or not is_assign_tok(tok_at(pc, j).kind) { return false }
+  mut i := pc.idx + 1
+  mut least := 2
+  ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910): `::`
+  if tok_at(pc, i).kind == 7 { return false }          ## a qualified path is `qual_place_assign_head`'s
+  ## kind-literal-ok: as above, `(`
+  if tok_at(pc, i).kind == 10 {
+    i = skip_group_end(pc, i, 10, 11)
+    if i == 0 { return false }
+    least = 1
+  }
+  mut steps := 0
+  while i < j {
+    ## kind-literal-ok: as above, `[`
+    if tok_at(pc, i).kind == 14 {
+      i = skip_group_end(pc, i, 14, 15)
+      if i == 0 { return false }
+    } else { i = i + 2 }
+    steps += 1
+  }
+  steps >= least
 }
 
 ## The end of the POSTFIX CHAIN rooted at token `i0` — a primary (identifier or `::` path, integer,
