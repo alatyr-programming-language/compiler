@@ -10070,6 +10070,57 @@ ir_inline_instance_no_call_held_test() {
     echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
   fi
 }
+## #2551 — `for x in <value>` holds no upper bound (Control Flow §6). The scans of a function's statements for a
+## leaked handle (`leak`), for a use after its discharge (`after`), for a `?` in a `defer` (`deferred`) and for an
+## `unchecked` under a limit (`limited`) read the absent bound, and the compiler died. `deferred` and `main` are
+## legacy on x86_64, so the program is no corpus fixture.
+for_value_scans_held_test() {
+  local d="$T/for_value_scans_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL for_value_scans_held_test: scratch"; fail=1; return; }
+  cat > "$d/for_value_scans.al" <<'EOF'
+Owned := @owning struct { v : u64 }
+mk := fn() -> Owned { Owned(v = 5) }
+leak := fn(a : Slice(u64)) -> u64 {
+  h := mk()
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  forget(h)
+  t
+}
+after := fn(a : Slice(u64)) -> u64 {
+  h := mk()
+  forget(h)
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  t
+}
+deferred := fn(a : Slice(u64), p : ptr(mut u64)) {
+  defer { for x in a { deref(p) = deref(p) * 10 + x } }
+  deref(p) = 3
+}
+@limits(no_unchecked)
+limited := fn(a : Slice(u64)) -> u64 {
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [1, 2]
+  if leak(a[0..2]) != 12 { return 1 }
+  if after(a[0..2]) != 12 { return 2 }
+  mut d : u64 = 0
+  deferred(a[0..2], ptr(mut d))
+  if d != 312 { return 3 }
+  if limited(a[0..2]) != 12 { return 4 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run for_value_scans 42
+  check_ir_took for_value_scans leak after limited
+}
 ## #2516 — `hash(a)`, `eq(a, b)` and `lt(a, b)` with the type argument left out (Functions §2.4, Stdlib appendix
 ## §2.6): the shared IR builds the caller and the `HashMap` instances that make these calls. `user_overload` and
 ## `local_overload` are controls: a function of the program, or a local, of such a name is the one the call means.
@@ -16488,6 +16539,8 @@ check_accept accept_owning_discharged
 ## §10 — leak-detection in a CONTROL-FLOW fn: an @owning handle used nowhere on any path is a leak.
 check_reject reject_leak_owning_cf
 check_accept accept_owning_discharged_cf
+## #2551 — the scans of a function's statements meet `for x in <value>`, which has no upper bound.
+check_reject reject_leak_owning_for_value
 ## Control Flow §9.3 / Memory §5.8 — a `defer`ed close discharges an @owning handle's linear obligation → accepted.
 check_accept accept_defer_discharges_owning
 ## Memory §5 — dangling pointer: returning ptr(local/param) escapes a dead stack slot (reject); ptr(global) is fine.
@@ -17958,6 +18011,7 @@ comptime_for_nested_bound_held_test
 run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
 ir_call_namesake_arity_derived_held_test
+for_value_scans_held_test
 lib_overload_omitted_held_test
 ptr_type_argument_held_test
 run ir_verify_checked 42
