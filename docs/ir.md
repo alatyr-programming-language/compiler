@@ -53,6 +53,10 @@ selectors took 6 041 functions on x86_64, 3 017 on aarch64, 3 016 on riscv64 and
 These numbers age. The gate holds the current ones: `scripts/ir_census.x86legacy.baseline` is a ceiling
 on legacy functions, and `scripts/ir_census.targets.baseline` is a floor per target.
 `scripts/ir_census.sh --reasons` ranks what the builder refuses by cause.
+That reads `alatyr ir`, which has another front half than an x86_64 emission. What stopped the shared IR in
+the emission itself is written to fd 95 when the caller opens it (`ir::x86why_open`):
+`alatyr x86-ir f.al 95>why.txt` gives one `#x86why` row per refused try, with the builder's cause and its
+place, the instruction the selector stopped at, or the plan that held the function back.
 
 ### 0.3 Rules for a change to the builder
 
