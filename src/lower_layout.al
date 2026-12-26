@@ -5591,6 +5591,33 @@ pub view_elem_span := fn(src : ptr(u8), ts : usize, tl : usize) -> LSpan {
   if tl > 7 and str_at((src + ts), 6) == "Slice(" and str_at((src + ts + tl - 1), 1) == ")" { return span_trim(src, ts + 6, ts + tl - 1) }
   LSpan(s = 0, n = 0)
 }
+## `pm` with the slice it spells as `[T]` (Types §7) recorded the way `Slice(T)` is: a parameter of no array shape
+## whose type span is the whole `[T]`. The parser marks both `[T]` and `[T; N]` as arrays and keeps the element
+## only (`ast::Param`), so the two are told apart in the source, at the bracket after the parameter's name. Any
+## other parameter comes back unchanged, one whose bracket holds a comment or a line break included.
+pub param_slice_spelled := fn(src : ptr(u8), pm : Param) -> Param {
+  if not ast::param_is_array(pm) or pm.pps != 0 { return pm }
+  p := cf_skip_ws(src, pm.ns + pm.nl, ast::src_extent())
+  if str_at((src + p), 1) != ":" { return pm }
+  q := cf_skip_ws(src, p + 1, ast::src_extent())
+  if str_at((src + q), 1) != "[" { return pm }
+  mut i := q
+  mut depth : usize = 0
+  loop {
+    if i >= ast::src_extent() { return pm }
+    c := str_at((src + i), 1)
+    if c == "[" or c == "(" { depth = depth + 1 }
+    else if c == "]" or c == ")" {
+      depth = depth - 1
+      if depth == 0 { break }
+    }
+    else if c == ";" or c == "\n" or c == "#" or c == "{" or c == "=" { return pm }
+    i = i + 1
+  }
+  mut mode : u8 = 0
+  if ast::param_array_by_place(pm) { mode = 2 }
+  Param(ns = pm.ns, nl = pm.nl, next = pm.next, ts = q, tl = i + 1 - q, pmode = mode, pps = 0, ppl = 0)
+}
 
 ## The BYTE SIZE of a TYPE spelled `[ts, ts+tl)` — the scalar widths PLUS the §7 view pair (16).
 ##

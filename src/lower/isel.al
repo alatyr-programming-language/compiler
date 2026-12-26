@@ -1009,7 +1009,7 @@ sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
 ## structs `sx_c_struct` admits; `agg` says that the result is an aggregate. A `str`, an enum and a `...`
 ## rest stay with `emit_fn`.
 sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, agg : bool, a : rt::Arena) -> bool {
-  if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(d) { return false }
+  if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(x.src, d) { return false }
   if abi_c_has_alien_place(x.decls, x.src, d, a) { return false }
   mut j : usize = 0
   while j < np {

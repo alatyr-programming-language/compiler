@@ -3045,8 +3045,9 @@ ib_call_result_is := fn(bp : ptr(mut IbB), e : ptr(Expr), kr : IbKS) -> Option(I
   ib_refuse_expr(bp, e, NyWhy.NwDisagree)
   Option(IbKS).None
 }
-## One argument `ae` of the call `e`, at its parameter `pm`'s declared kernel type.
-ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, pm : Param, ae : ptr(Expr)) -> Option(VRegId) {
+## One argument `ae` of the call `e`, at its parameter `pm0`'s declared kernel type.
+ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, pm0 : Param, ae : ptr(Expr)) -> Option(VRegId) {
+  pm := lower_layout::param_slice_spelled(ib_b_src(bp), pm0)
   pk : Option(IbKS) = ib_type_ks(ib_b_decls(bp), ib_b_src(bp), pm.ts, pm.tl)
   match pk {
     Some(want) => {
@@ -13510,7 +13511,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   loop {
     match pp {
       Some(pq) => {
-        pm := deref(param_p(pq))
+        pm := lower_layout::param_slice_spelled(src, deref(param_p(pq)))
         mut pk : Option(IbKS) = ib_type_ks(decls, src, pm.ts, pm.tl)
         if pm.pmode == 3 { pk = Option(IbKS).None }
         match pk {

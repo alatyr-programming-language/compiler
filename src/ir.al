@@ -2304,7 +2304,7 @@ pub report_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr
 ## #1641's second review, N2: a function with a fixed-array parameter is selected on a target only under
 ## the plan, so its report line is preceded by what the plan says, which `Built` alone would hide.
 ap_report_note := fn(in out sb : rt::StrBuf, src : ptr(u8), di : usize, d : Decl) {
-  if not sig_has_fixed_array(d) { return }
+  if not sig_has_fixed_array(src, d) { return }
   mut seen := false
   match AP_TREE { Some(t) => { seen = wb_get(t, di) == 1 }; None => {} }
   put(sb, "## ")
@@ -2523,7 +2523,7 @@ pub sig_has_narrow_view := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> 
   loop {
     match pp {
       Some(pq) => {
-        pm := deref(ast::param_p(pq))
+        pm := lower_layout::param_slice_spelled(src, deref(ast::param_p(pq)))
         if view_is_narrow(src, pm.ts, pm.tl) or enum_holds_narrow_view(decls, src, pm.ts, pm.tl, 0) { return true }
         pp = pm.next
       }
@@ -2686,12 +2686,12 @@ mut AP_TREE : Option(ptr(mut WBuf)) = Option(ptr(mut WBuf)).None
 mut AP_MOVED : bool = false
 
 ## Whether `d` has a fixed-array parameter `xs : [T; N]` or a tuple one (`ast::param_is_array`).
-pub sig_has_fixed_array := fn(d : Decl) -> bool {
+pub sig_has_fixed_array := fn(src : ptr(u8), d : Decl) -> bool {
   mut pp := d.params_head
   loop {
     match pp {
       Some(pq) => {
-        pm := deref(ast::param_p(pq))
+        pm := lower_layout::param_slice_spelled(src, deref(ast::param_p(pq)))
         if ast::param_is_array(pm) { return true }
         pp = pm.next
       }
@@ -2753,7 +2753,7 @@ sig_has_place_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> boo
 ## Whether the plan decides `d`: a fixed-array parameter function, or (#1712, wasm) a scalar place one.
 ap_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn { return false }
-  if sig_has_fixed_array(d) { return true }
+  if sig_has_fixed_array(src, d) { return true }
   AP_PLACE and sig_has_place_scalar(decls, src, d)
 }
 ## #1712: whether a call to `di` from an IR-built function must be refused, because `di` takes a scalar
