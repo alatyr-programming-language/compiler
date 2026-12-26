@@ -342,8 +342,13 @@
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
 # lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
 # programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
-src=39
-lib=349
-corpus=1469
-pilots=56
-refused=318
+#
+# #1992 lane E2, batch 1: `==` over structs and enums, views of aggregates, nested parts of a module global,
+# `defer`, a local bound to a function. Measured on forest (native x86_64) with this change's own compiler
+# (`scripts/ir_census.sh --gate --part all --jobs 5`, fd 96), merged with main `af4cadef`: src 39 -> 36,
+# lib 349 -> 334, corpus 1469 -> 1139, pilots 56 -> 54, refused 318 -> 311.
+src=36
+lib=334
+corpus=1139
+pilots=54
+refused=311
