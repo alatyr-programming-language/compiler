@@ -22,15 +22,28 @@
 ## `load`/`store` take the width from the IR type, `copy`/`zero` move whole words when the size is a
 ## multiple of 8 and bytes otherwise.
 ##
-## A selector may REFUSE a function (an op it does not select, more than 8 parameters, a frame past
-## the addressing range); the caller then rewinds the output and emits the function the legacy way.
+## The ninth and later argument words of a call travel on the stack: each in its own eight bytes, the
+## ninth at the callee's entry `sp`, the caller releasing them after the call (AAPCS64's slots for an
+## integer class, ABI appendix §4.4). Only between two IR-built functions (`SaPeer.SpIr`): a legacy peer's
+## classes and slots are its own.
+##
+## A selector may REFUSE a function (an op it does not select, more than 8 parameters beside a legacy
+## peer, a frame past the addressing range); the caller then rewinds the output and emits the function
+## the legacy way, or reports it (`aarch64::irprog`).
 (Decl) := ast
 
 ## What one function is selected against: the IR, the program its symbols index, the source, the
 ## declaration list, a per-program function number for local labels, the function's own name span
 ## (the location of a trap that carries none), the region stack (opener instruction indices), and the
 ## placement of the frame objects (`ir::frame_place`: one byte offset from x29 per object, then the end).
-SaX := struct { f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf) }
+## `peer` says which emitter the function's callers and callees come from.
+SaX := struct { peer : SaPeer, f : ptr(mut ir::IrFn), p : ir::IrProg, src : ptr(u8), decls : ptr(rt::Vec), fid : usize, fspan : usize, stk : ptr(mut ir::WBuf), fobj : ptr(mut ir::WBuf) }
+
+## What the other end of a call may be. `SpMixed`: a legacy-emitted function (`emit_a64_program`), so a
+## shape the two emitters pass or lay out differently is refused. `SpIr`: an IR-built function only
+## (`aarch64::irprog`, #2188), so both ends follow the IR's convention and those refusals do not apply.
+SaPeer := enum { SpMixed, SpIr }
+sa_mixed := fn(x : SaX) -> bool { match x.peer { SpMixed => { true }; SpIr => { false } } }
 
 ## The number of the next function this selector emits, for its `.Lir<n>_<k>` labels.
 mut SA_FN : usize = 0
@@ -45,6 +58,8 @@ sa_off := fn(v : usize) -> i64 { 16 + i64(v) * 8 }
 SA_MAX_VREGS : usize = 4000
 ## The largest frame the prologue's `mov x9, #<frame>` encodes (a 16-bit immediate).
 SA_MAX_FRAME : i64 = 65520
+## How many argument words travel in registers, x0..x7.
+SA_REG_ARGS : usize = 8
 
 ## `  ldr <reg>, [x29, #<slot of v>]` / `  str …`.
 sa_ldv := fn(in out sb : rt::StrBuf, reg : str, v : usize) {
@@ -513,7 +528,8 @@ sa_mem := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), copy : b
 }
 ## The argument run of call or syscall `ip` into x0, x1, … (the one register mapping both share).
 sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
-  n := ir::i_n(ip)
+  mut n := ir::i_n(ip)
+  if n > SA_REG_ARGS { n = SA_REG_ARGS }
   mut j : usize = 0
   while j < n {
     av := ir::pool_get(x.f, ir::i_pool(ip) + j)
@@ -525,11 +541,40 @@ sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
     j = j + 1
   }
 }
+## The stack bytes the arguments (or parameters) past the register ones take, `sp`'s 16-byte alignment
+## included.
+sa_stack_bytes := fn(n : usize) -> usize {
+  if n <= SA_REG_ARGS { return 0 }
+  k := n - SA_REG_ARGS
+  (k + k % 2) * 8
+}
+## Whether `n` argument words may be passed: eight registers beside a legacy peer; otherwise as many
+## stack slots as `sub sp, sp, #imm` encodes in its 12 bits.
+sa_nargs_ok := fn(x : SaX, n : usize) -> bool {
+  if n <= SA_REG_ARGS { return true }
+  not sa_mixed(x) and sa_stack_bytes(n) <= 4080
+}
+## Store the arguments past the register ones into the slots below `sp`, which moves down over them.
+sa_stack_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
+  n := ir::i_n(ip)
+  if n <= SA_REG_ARGS { return }
+  sa_put(sb, "  sub sp, sp, #")
+  sa_u(sb, sa_stack_bytes(n))
+  sa_put(sb, "\n")
+  mut j := SA_REG_ARGS
+  while j < n {
+    sa_ldv(sb, "x9", ir::pool_get(x.f, ir::i_pool(ip) + j))
+    sa_put(sb, "  str x9, [sp, #")
+    sa_u(sb, (j - SA_REG_ARGS) * 8)
+    sa_put(sb, "]\n")
+    j = j + 1
+  }
+}
 ## A direct call: the arguments in x0..x7, `bl` the callee's legacy label, the result from x0,
 ## re-canonicalized from the destination's type.
 sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   n := ir::i_n(ip)
-  if n > 8 { return false }
+  if not sa_nargs_ok(x, n) { return false }
   ## IR-40 (#1786): a generic instance is declined. This emitter spells an instance's label inline at its
   ## definition and its legacy call site, and records the instance only at a legacy call site, so naming
   ## it here would be a second copy of that mangling (#1804).
@@ -542,11 +587,13 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       ## A view result (legacy returns its address, the IR its two words) or a narrow-element view (legacy
       ## steps it by the word) or a `str` (legacy builds none) or a niche-folded option (legacy passes
       ## the unfolded tag and payload words): `ir::ret_is_view`, `ir::sig_pins_legacy` (#1622, #1576).
-      if ir::ret_is_view(x.src, cd) or ir::sig_pins_legacy(x.decls, x.src, cd) { return false }
+      if sa_mixed(x) and (ir::ret_is_view(x.src, cd) or ir::sig_pins_legacy(x.decls, x.src, cd)) { return false }
+      sa_stack_args(sb, x, ip)
       sa_args(sb, x, ip)
       sa_put(sb, "  bl ")
       a64_emit_fn_label(sb, x.src, cd)
       sa_put(sb, "\n")
+      if n > SA_REG_ARGS { sa_put(sb, "  add sp, sp, #"); sa_u(sb, sa_stack_bytes(n)); sa_put(sb, "\n") }
       ## Slice 3d: an aggregate result arrives in x0 (and x1) and is stored into its frame object.
       if ir::opndk_is_frame(ir::i_dk(ip)) { return sa_agg_res(sb, x, ip) }
       dv : Option(usize) = sa_dst(ip)
@@ -799,6 +846,10 @@ sa_inst := fn(in out sb : rt::StrBuf, x : SaX, in out a : rt::Arena, i : usize) 
   }
 }
 
+## How many instructions `sa_fn` had begun when it returned: a refusal is at the last of them, or at the
+## function's signature or frame when it began none.
+mut SA_BEGUN : usize = 0
+
 ## Select function `f` (declaration `d`) into `sb`. Answers false — with `sb` possibly partly
 ## written; the caller rewinds it — when the function is refused.
 sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> bool {
@@ -813,14 +864,18 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   ## is proved against x86_64's legacy layout only (`ir::fn_agg_field`).
   ## #2000: a BYTE-tier struct parameter received as the caller's §6.1 image: this target's legacy
   ## callers do not always pass that image (`ir::fn_byte_param`).
-  if ir::ret_is_view(x.src, d) or ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_deref_whole(x.f) or ir::fn_agg_field(x.f) or ir::fn_byte_param(x.f) { return false }
+  ## None of these holds when no peer is legacy (`SaPeer`).
+  SA_BEGUN = 0
+  if sa_mixed(x) and (ir::ret_is_view(x.src, d) or ir::sig_pins_legacy(x.decls, x.src, d) or ir::fn_folded_comp(x.f) or ir::fn_deref_whole(x.f) or ir::fn_agg_field(x.f) or ir::fn_byte_param(x.f)) { return false }
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
-  if np > 8 or nv > SA_MAX_VREGS { return false }
+  if not sa_nargs_ok(x, np) or nv > SA_MAX_VREGS { return false }
   ## The vreg slots, then the frame objects (`x.fobj`'s last word is their end), rounded to 16.
   mut frame : i64 = i64(ir::wb_get(x.fobj, ir::wb_len(x.fobj) - 1))
   if frame % 16 != 0 { frame = frame + (16 - frame % 16) }
   if frame > SA_MAX_FRAME { return false }
+  ## The last stack parameter is read at `[x29, #imm]`, which addresses at most 32760 bytes.
+  if np > SA_REG_ARGS and frame + i64(sa_stack_bytes(np)) > 32760 { return false }
   sa_put(sb, "// ir: selected from the shared IR\n")
   emit_a64_export(sb, x.src, d.name_start, d.name_len)
   a64_emit_fn_label(sb, x.src, d)
@@ -829,12 +884,20 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   else { sa_put(sb, "  mov x9, #"); sa_int(sb, frame); sa_put(sb, "\n  sub sp, sp, x9\n  stp x29, x30, [sp]\n") }
   sa_put(sb, "  mov x29, sp\n")
   mut pi : usize = 0
-  while pi < np {
+  while pi < np and pi < SA_REG_ARGS {
     sa_put(sb, "  str x")
     sa_u(sb, pi)
     sa_put(sb, ", [x29, #")
     sa_int(sb, sa_off(pi))
     sa_put(sb, "]\n")
+    pi = pi + 1
+  }
+  ## The stack parameters lie above the saved frame, where the caller stored them.
+  while pi < np {
+    sa_put(sb, "  ldr x9, [x29, #")
+    sa_int(sb, frame + i64((pi - SA_REG_ARGS) * 8))
+    sa_put(sb, "]\n")
+    sa_stv(sb, "x9", pi)
     pi = pi + 1
   }
   pi = 0
@@ -845,6 +908,7 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
   ni := ir::fn_ninst(x.f)
   mut i : usize = 0
   while i < ni {
+    SA_BEGUN = i + 1
     if not sa_inst(sb, x, a, i) { return false }
     i = i + 1
   }
@@ -866,20 +930,47 @@ pub a64_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf,
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
   match si {
-    SiBuilt(f) => {
-      if ir::fn_has_float(f) { return false }
-      d : Decl = deref(lower_ctx::decl_get(decls, di))
-      fo := ir::frame_place(f, ia, 16 + ir::fn_nvregs(f) * 8)
-      x := SaX(f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo)
-      mark := sb.len
-      if sa_fn(sb, x, d, ia) {
-        SA_FN = SA_FN + 1
-        return true
-      }
-      sb.len = mark
-      false
-    }
+    SiBuilt(f) => { sa_sel(f, p, decls, di, sb, src, ia, SaPeer.SpMixed) }
     SiLegacy => { false }
+  }
+}
+## Select the built function `f` of declaration `di`; on false `sb` is as it was.
+sa_sel := fn(f : ptr(mut ir::IrFn), p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, peer : SaPeer) -> bool {
+  if ir::fn_has_float(f) { return false }
+  d : Decl = deref(lower_ctx::decl_get(decls, di))
+  fo := ir::frame_place(f, a, 16 + ir::fn_nvregs(f) * 8)
+  x := SaX(peer = peer, f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(a, 16), fobj = fo)
+  mark := sb.len
+  if sa_fn(sb, x, d, a) {
+    SA_FN = SA_FN + 1
+    return true
+  }
+  sb.len = mark
+  false
+}
+
+## What `a64_isel_ir` answered for one declaration.
+pub A64Sel := enum {
+  AsSelected,         ## its code is in the output
+  AsUnbuilt,          ## the builder refused it, and `why` says what and where, or the verifier did
+  AsRefused(usize)    ## built, but this selector refused it, at this source offset
+}
+## Emit declaration `di` as a function of a program with no legacy function (`SaPeer.SpIr`). `p` is a fresh
+## program the caller made in `a`; its symbols are what the function references.
+pub a64_isel_ir := fn(p : ir::IrProg, decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), in out a : rt::Arena, in out why : ir::BuildWhy) -> A64Sel {
+  si : ir::SelIn = ir::select_input_why(p, decls, src, di, a, why)
+  match si {
+    SiBuilt(f) => {
+      if sa_sel(f, p, decls, di, sb, src, a, SaPeer.SpIr) { return A64Sel.AsSelected }
+      d : Decl = deref(lower_ctx::decl_get(decls, di))
+      mut at : usize = d.name_start
+      if SA_BEGUN != 0 {
+        ip := ir::fn_inst(f, SA_BEGUN - 1)
+        if ir::i_has_span(ip) { at = ir::i_span(ip) }
+      }
+      A64Sel.AsRefused(at)
+    }
+    SiLegacy => { A64Sel.AsUnbuilt }
   }
 }
 
