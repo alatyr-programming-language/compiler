@@ -1991,7 +1991,7 @@ pub array_type_has_array_element := fn(src : ptr(u8), ts : usize, tl : usize) ->
 ## The explicitly byte-sized scalar element types accepted by the packed-field byte layout.
 ## Keep this local to the layout module: the ordinary word-model layout still treats byte arrays
 ## as word arrays until its own slice is proven.
-layout_byte_type_eek := fn(src : ptr(u8), ts : usize, tl : usize) -> u8 {
+pub layout_byte_type_eek := fn(src : ptr(u8), ts : usize, tl : usize) -> u8 {
   if tl == 2 and str_at((src + ts), 2) == "u8" { return 8 }
   if tl == 2 and str_at((src + ts), 2) == "i8" { return 10 }
   if tl == 5 and str_at((src + ts), 5) == "bits8" { return 11 }
@@ -2003,7 +2003,7 @@ layout_byte_type_eek := fn(src : ptr(u8), ts : usize, tl : usize) -> u8 {
 ## name as a known byte-layout field would make a later semantic error observable as a layout change.
 ## A struct enters this slice only when EVERY field is a known direct scalar and at least one is narrow;
 ## word-only structs retain the word model.
-std_direct_scalar_byte_width := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
+pub std_direct_scalar_byte_width := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
   sw := scalar_width::subword_bytes(src, ts, tl)
   if sw != 0 { return sw }
   if tl == 2 and str_at((src + ts), 2) == "u64" { return 8 }
@@ -2188,6 +2188,25 @@ pub field_byte_place := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
   }
   if off < 0 { return FieldPlace(off = 0, addressable = false) }
   FieldPlace(off = off, addressable = true)
+}
+
+## #1992: ONE HOP of a field path (`t.s.f`) on x86_64, in bytes. A BYTE-tier struct nested in a word-tier one
+## is always WRITTEN as its Types §6.1 image, in a field as many words long as that image, so its fields are
+## read and stored at their byte offsets; every other struct keeps a word per field. `inbyte` says an outer
+## hop is already in byte form; what lies inside an image is part of it. `byte` answers the same for this hop,
+## and the leaf of a `byte` hop takes a load or store of its own width. The answer is a property of the
+## types alone, whatever the path starts at. `ok = false` means the struct has no such field, or no place
+## for it.
+pub PathHop := struct { ok : bool, off : i64, byte : bool }
+pub path_hop := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, inbyte : bool, fs : usize, fl : usize, a : rt::Arena) -> PathHop {
+  byte := inbyte or struct_is_byte_image(decls, src, s, n, a)
+  mut off : i64 = 0 - 1
+  if byte { off = layout_field_offset_bytes(decls, src, s, n, fs, fl, a) }
+  else {
+    w := field_word_offset(decls, src, s, n, fs, fl, a)
+    if w >= 0 { off = w * 8 }
+  }
+  PathHop(ok = off >= 0, off = off, byte = byte)
 }
 
 ## ─── THE PER-HOP HALF OF THE ORACLE ──────────────────────────────────────────────────────────────
@@ -5245,6 +5264,12 @@ pub global_word_struct_cells := fn(d : Decl) -> i64 {
   }
   if n == 0 { return 0 - 1 }
   i64(n)
+}
+## #1992: is a value of struct `[s, s+n)` its Types §6.1 image on x86_64 wherever it lies: a local, a
+## parameter, a field, an array element, an enum payload, a module global's cells? A property of the type
+## alone, so a pointer never has to say which place it names (`path_hop` answers from the same test).
+pub struct_is_byte_image := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  layout_kind_is_byte(layout_kind(decls, src, s, n, a)) and std_struct_is_byte_writable(decls, src, s, n, a)
 }
 ## Is `v` a compile-time SCALAR literal (a number or a bool), and what is its value? The two are
 ## separate because a value of 0 is indistinguishable from "not a literal" in the second answer.

@@ -1221,7 +1221,7 @@ EOF
   ## #1998: `tier` reads a BYTE-tier pointee whole, a copy of its §6.1 image, so it is built; `packed` stays refused.
   if [ "$rc" = 0 ] && grep -q '^fn ir_deref_why::tier Built$' "$rep" \
      && grep -q '^fn ir_deref_why::word Built$' "$rep" && grep -q '^fn ir_deref_why::fieldw Built$' "$rep" \
-     && grep -qE '^fn ir_deref_why::packed NotYet\(expr Deref: @packed or byte-layout struct pointee, .*ir_deref_why\.al:32:49\)$' "$rep" \
+     && grep -qE '^fn ir_deref_why::packed NotYet\(expr Deref: @packed struct pointee, .*ir_deref_why\.al:32:49\)$' "$rep" \
      && grep -q '^fn ir_deref_why::nested Built$' "$rep" \
      && grep -qE '^fn ir_deref_why::nestn NotYet\(expr Deref: struct pointee with a sub-word scalar in a nested aggregate field, .*ir_deref_why\.al:37:17\)$' "$rep" \
      && grep -qE '^fn ir_deref_why::nestagg NotYet\(expr Deref: struct pointee with an enum field holding an aggregate payload, .*ir_deref_why\.al:43:17\)$' "$rep" \
@@ -8535,6 +8535,367 @@ EOF
   local E2E_TEST="$d"
   run deref_store_branch 42
   legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
+}
+## #1992: a narrow struct in a module global, in the forms the legacy emitter keeps or answers wrongly (it
+## hands an `in out` parameter a copy of a global).
+ir_byte_tier_global_held_test() {
+  local d="$T/ir_byte_tier_global_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_byte_tier_global_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_byte_tier_global_held.al" <<'EOF'
+## #1992 — a struct with narrow fields that a module global holds as an array element. The element
+## and the global `ONE` of the same type are the Types §6.1 image, so a store through a pointer to either lands
+## where the direct read looks: a pointer does not say which it points at.
+## expect: run 42
+E := struct { a : u8, b : u8, c : u8 }
+mut ARR := [E(a = 1, b = 2, c = 3)]
+mut ONE := E(a = 4, b = 5, c = 6)
+eset := fn(p : ptr(mut E), v : u8) { p.b = v }
+main := fn() -> i32 {
+  eset(ptr(mut ARR[0]), 40)
+  if ARR[0].a != 1 or ARR[0].b != 40 or ARR[0].c != 3 { return 1 }
+  eset(ptr(mut ONE), 38)
+  if ONE.a != 4 or ONE.b != 38 or ONE.c != 6 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_byte_tier_global_inout.al" <<'EOF'
+## Functions §2.3: an `in out` argument is the global's own place; a whole store writes every field.
+## expect: run 42
+S := struct { a : u8, b : u8, c : u16, d : u32 }
+mut G := S(a = 1, b = 2, c = 3, d = 4)
+place := fn(in out s : S) { s.c = s.c + 1; s.b = 9 }
+bound := fn() { place(G) }
+half := fn(p : ptr(mut u16)) { deref(p) = 500 }
+C := struct { t : i8, on : bool, u : i16, v : i32, w : u64 }
+mut NV := C(t = -5, on = true, u = -300, v = -70000, w = 9)
+neg := fn(p : ptr(mut C)) { p.u = -2; p.on = false }
+## With an `Option(u8)` field: the pointer and the direct read agree on every place.
+P := struct { a : Option(u8), b : u8, c : u16 }
+mut OP := P(a = Option(u8).Some(3), b = 4, c = 5)
+opt := fn(p : ptr(mut P), v : u8) { p.b = v }
+main := fn() -> i32 {
+  bound()
+  if G.a != 1 or G.b != 9 or G.c != 4 or G.d != 4 { return 1 }
+  G = S(a = 250, b = 251, c = 65000, d = 4000000000)
+  if G.a != 250 or G.b != 251 or G.c != 65000 or G.d != 4000000000 { return 2 }
+  half(ptr(mut G.c))
+  if G.b != 251 or G.c != 500 or G.d != 4000000000 { return 3 }
+  if NV.t != -5 or not NV.on or NV.u != -300 or NV.v != -70000 or NV.w != 9 { return 7 }
+  neg(ptr(mut NV))
+  if NV.t != -5 or NV.on or NV.u != -2 or NV.v != -70000 or NV.w != 9 { return 8 }
+  opt(ptr(mut OP), 7)
+  if OP.b != 7 or OP.c != 5 { return 4 }
+  oa : Option(u8) = OP.a
+  match oa { Some(v) => { if v != 3 { return 5 } }; None => { return 6 } }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_x86 ir_byte_tier_global_held 42
+  run_x86 ir_byte_tier_global_inout 42
+}
+## #1992: a narrow struct as a field of a word-tier struct is its Types §6.1 image in every place the parent
+## lies in, and `t.s.f` reads and stores the field's own bytes there. The legacy emitter used the word places
+## of a struct of its own: the later fields lay outside the value, and the first one took its neighbours'
+## bytes. On the parent of #2498 each program answered 2 or 1. Held here: legacy functions of the corpus
+## count against its ceiling.
+nested_narrow_struct_held_test() {
+  local d="$T/nested_narrow_struct_held_test" p r
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL nested_narrow_struct_held_test: scratch"; fail=1; return; }
+  local head='S := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S }
+mut G := S(on = false, n = -9)
+bad := fn(t : T) -> i32 {
+  if t.s.on { return 1 }
+  if t.s.n != -9 { return 2 }
+  if t.k != 1 { return 3 }
+  0
+}'
+  printf '%s\n' "$head" 'mk := fn() -> T { T(k = 1, s = G) }
+main := fn() -> i32 {
+  t := mk()
+  if t.s.on { return 11 }
+  if t.s.n != -9 { return 12 }
+  if mk().s.on { return 13 }
+  if mk().s.n != -9 { return 14 }
+  42
+}' > "$d/nested_narrow_ret.al"
+  printf '%s\n' "$head" 'main := fn() -> i32 {
+  r := bad(T(k = 1, s = G))
+  if r != 0 { return r }
+  l := G
+  42 + bad(T(k = 1, s = l))
+}' > "$d/nested_narrow_arg.al"
+  printf '%s\n' "$head" 'put := fn(p : ptr(mut T)) { deref(p) = T(k = 1, s = G) }
+fld := fn(p : ptr(mut T)) { p.s = G }
+neg := fn(p : ptr(mut T)) { p.s.n = -7; p.s.on = true }
+own := fn(in out t : T) { t.s.n = -5; t.s.on = false }
+main := fn() -> i32 {
+  mut t := T(k = 2, s = S(on = true, n = 3))
+  put(ptr(mut t))
+  if bad(t) != 0 { return bad(t) }
+  t.s.n = 4
+  t.s.on = true
+  if t.s.n != 4 or not t.s.on { return 21 }
+  fld(ptr(mut t))
+  if bad(t) != 0 { return 10 + bad(t) }
+  neg(ptr(mut t))
+  if t.s.n != -7 or not t.s.on or t.k != 1 { return 22 }
+  own(t)
+  if t.s.n != -5 or t.s.on or t.k != 1 { return 23 }
+  42
+}' > "$d/nested_narrow_ptr.al"
+  printf '%s\n' "$head" 'U := struct { j : i64, t : T, z : i64 }
+W := struct { on : bool, n : usize }
+V := struct { k : i64, w : W }
+mut H := W(on = false, n = 9)
+fw := fn(p : ptr(mut V)) { p.w = H }
+main := fn() -> i32 {
+  u := U(j = 4, t = T(k = 1, s = G), z = 6)
+  if u.t.s.on or u.t.s.n != -9 or u.j != 4 or u.z != 6 { return 1 }
+  mut xs := [T(k = 2, s = S(on = true, n = 3)), T(k = 1, s = G)]
+  if not xs[0].s.on or xs[0].s.n != 3 { return 2 }
+  if xs[1].s.on or xs[1].s.n != -9 { return 3 }
+  xs[0].s.n = 5
+  if not xs[0].s.on or xs[0].s.n != 5 or xs[0].k != 2 { return 4 }
+  mut v := V(k = 1, w = H)
+  if v.w.on or v.w.n != 9 { return 5 }
+  v.w = W(on = true, n = 3)
+  fw(ptr(mut v))
+  if v.w.on or v.w.n != 9 or v.k != 1 { return 6 }
+  42
+}' > "$d/nested_narrow_deep.al"
+  printf '%s\n' 'S := struct { on : bool, f : f32, n : i32 }
+T := struct { k : i64, s : S }
+mk := fn() -> T { T(k = 1, s = S(on = false, f = 2.5, n = -9)) }
+own := fn(in out t : T) { t.s.f = 7.5 }
+put := fn(p : ptr(mut T), v : f32) { p.s.f = v }
+main := fn() -> i32 {
+  mut t := mk()
+  if t.s.on or t.s.f != 2.5 or t.s.n != -9 { return 1 }
+  if mk().s.f != 2.5 { return 2 }
+  t.s.f = 4.5
+  if t.s.f != 4.5 or t.s.on or t.s.n != -9 { return 3 }
+  own(t)
+  if t.s.f != 7.5 { return 4 }
+  p := ptr(mut t)
+  deref(p).s.f = 1.25
+  if deref(p).s.f != 1.25 { return 5 }
+  x : f32 = 6.5
+  put(p, x)
+  y : f32 = t.s.f + 1.0
+  if y != 7.5 or t.s.n != -9 or t.s.on { return 6 }
+  mut xs := [mk(), mk()]
+  xs[1].s.f = x
+  if xs[1].s.f != 6.5 or xs[0].s.f != 2.5 or xs[1].s.n != -9 { return 7 }
+  42
+}' > "$d/nested_narrow_f32.al"
+  ## A module global that HOLDS the struct, in an array, a struct or an enum payload, holds the same image.
+  printf '%s\n' 'S := struct { r : u8, g : u8, b : u8 }
+N := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+H := struct { k : i64, s : N, z : i64 }
+E := enum { A, B(N) }
+table := [S(r = 1, g = 2, b = 3), S(r = 4, g = 5, b = 6)]
+mut cells := [N(on = false, n = -9), N(on = true, n = 8)]
+mut state := H(k = 1, s = N(on = false, n = -9), z = 6)
+mut st := E.B(N(on = false, n = -9))
+put := fn(p : ptr(mut T)) { deref(p).s.g = 99 }
+own := fn(in out t : T) { t.s.b = 77 }
+get := fn(t : H) -> i32 { if t.s.on { 0 } else { t.s.n } }
+pay := fn(e : E) -> i32 {
+  match e {
+    E.A => { return 1 }
+    E.B(p) => {
+      if p.on { return 2 }
+      return p.n
+    }
+  }
+}
+main := fn() -> i32 {
+  mut i := 1
+  mut t := T(k = 1, s = S(r = 1, g = 2, b = 3), z = 6)
+  put(ptr(mut t))
+  if t.s.r != 1 or t.s.g != 99 or t.s.b != 3 or t.z != 6 { return 2 }
+  if cells[0].on or cells[0].n != -9 or not cells[i].on or cells[i].n != 8 { return 3 }
+  cells[i].n = -4
+  if not cells[i].on or cells[i].n != -4 or cells[0].n != -9 { return 4 }
+  l := state
+  if l.s.on or l.s.n != -9 or l.z != 6 { return 5 }
+  if get(state) != -9 { return 6 }
+  own(t)
+  if t.s.b != 77 or t.s.g != 99 or t.z != 6 { return 7 }
+  state.s.n = -7
+  if state.s.on or get(state) != -7 or state.k != 1 { return 8 }
+  n := N(on = false, n = 12)
+  state.s = n
+  if state.s.on or state.s.n != 12 or state.z != 6 { return 9 }
+  e := st
+  if pay(e) != -9 { return 10 }
+  42
+}' > "$d/nested_narrow_image.al"
+  printf '%s\n' 'S := struct { x : f32, y : f32 }
+B := struct { x : f32, on : bool }
+T := struct { k : i64, s : S }
+C := struct { k : i64, s : B }
+mut G := S(x = 1.5, y = -2.5)
+mut F := B(x = 1.5, on = true)
+mk := fn() -> T { T(k = 1, s = G) }
+own := fn(in out t : T) { t.s.x = 7.5 }
+main := fn() -> i32 {
+  if G.x != 1.5 or G.y != -2.5 { return 1 }
+  a := mk()
+  if a.s.x != 1.5 or a.s.y != -2.5 { return 2 }
+  mut t := T(k = 1, s = G)
+  if t.s.x != 1.5 or t.s.y != -2.5 or t.k != 1 { return 3 }
+  own(t)
+  if t.s.x != 7.5 or t.s.y != -2.5 { return 4 }
+  mut c := C(k = 1, s = B(x = 3.5, on = false))
+  c.s = F
+  if c.s.x != 1.5 or not c.s.on or c.k != 1 { return 5 }
+  G.y = 8.25
+  if G.x != 1.5 or G.y != 8.25 { return 6 }
+  42
+}' > "$d/nested_narrow_gf32.al"
+  ## A byte struct inside a byte global: a store of the inner one leaves its neighbours in the last word.
+  printf '%s\n' 'V := struct { a : u8, b : i16 }
+U := struct { p : u8, v : V, q : u8, r : i8 }
+mut G := U(p = 1, v = V(a = 2, b = -3), q = 4, r = -5)
+mut H := V(a = 6, b = -7)
+main := fn() -> i32 {
+  if G.p != 1 or G.v.a != 2 or G.v.b != -3 or G.q != 4 or G.r != -5 { return 1 }
+  G.v = V(a = 8, b = -9)
+  if G.p != 1 or G.v.a != 8 or G.v.b != -9 or G.q != 4 or G.r != -5 { return 2 }
+  G.v = H
+  if G.p != 1 or G.v.a != 6 or G.v.b != -7 or G.q != 4 or G.r != -5 { return 3 }
+  42
+}' > "$d/nested_narrow_inner.al"
+  ## An immutable struct global has no cell: a field takes the bytes of its literal.
+  printf '%s\n' 'S := struct { a : bool, b : bool, c : bool }
+N := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+V := struct { a : u8, s : N, c : u8 }
+W := struct { k : i64, s : N, z : i64 }
+K := S(a = false, b = true, c = false)
+M := N(on = true, n = -9)
+mut GW := W(k = 1, s = N(on = false, n = 3), z = 6)
+mk := fn() -> T { T(k = 1, s = K, z = 6) }
+main := fn() -> i32 {
+  t := mk()
+  if t.s.a or not t.s.b or t.s.c or t.z != 6 { return 1 }
+  v := V(a = 7, s = M, c = 8)
+  if v.a != 7 or not v.s.on or v.s.n != -9 or v.c != 8 { return 2 }
+  GW.s = M
+  if not GW.s.on or GW.s.n != -9 or GW.z != 6 { return 3 }
+  42
+}' > "$d/nested_narrow_const.al"
+  ## A narrow struct copied out of a narrow global: into a local, an existing one, a payload, through a pointer.
+  printf '%s\n' 'V := struct { a : u8, b : u16 }
+U := struct { p : u8, v : V, q : u8 }
+W := struct { p : u8, u : U, q : u8 }
+O := struct { a : u8 }
+Q := struct { p : u8, o : O }
+mut G := U(p = 1, v = V(a = 2, b = 3), q = 4)
+mut D := W(p = 9, u = U(p = 1, v = V(a = 6, b = 700), q = 4), q = 5)
+mut H := Q(p = 1, o = O(a = 2))
+put := fn(p : ptr(mut V)) { deref(p) = G.v }
+main := fn() -> i32 {
+  l := G.v
+  if l.a != 2 or l.b != 3 { return 1 }
+  mut m := V(a = 7, b = 8)
+  m = G.v
+  if m.a != 2 or m.b != 3 { return 2 }
+  o := Option(V).Some(G.v)
+  match o { Some(x) => { if x.a != 2 or x.b != 3 { return 3 } }; None => { return 4 } }
+  m = V(a = 7, b = 8)
+  put(ptr(mut m))
+  if m.a != 2 or m.b != 3 { return 5 }
+  h := O(a = 2)
+  if not (H.o == h) { return 6 }
+  d := D.u.v
+  if d.a != 6 or d.b != 700 { return 7 }
+  42
+}' > "$d/nested_narrow_out.al"
+  ## A narrow struct as an element of an array field, through a parameter, a pointer and a loop.
+  printf '%s\n' 'S := struct { a : u8, b : u8 }
+R := struct { a : u32, b : i32 }
+T := struct { k : i64, xs : [S; 2] }
+P := struct { k : i64, xs : [R; 2] }
+mut G := T(k = 5, xs = [S(a = 1, b = 2), S(a = 3, b = 4)])
+mut GS := [P(k = 1, xs = [R(a = 1, b = -2), R(a = 3, b = -4)]), P(k = 2, xs = [R(a = 5, b = -6), R(a = 7, b = -8)])]
+mut H := R(a = 70, b = -80)
+val := fn(v : T) -> bool { v.k == 5 and v.xs[0].a == 1 and v.xs[0].b == 2 and v.xs[1].a == 3 and v.xs[1].b == 4 }
+pnt := fn(v : ptr(T)) -> bool { v.xs[0].a == 1 and v.xs[0].b == 2 and v.xs[1].a == 3 and v.xs[1].b == 4 }
+sum := fn(v : P) -> i64 { i64(v.xs[0].a) + i64(v.xs[1].a) * 10 - i64(v.xs[0].b) * 100 - i64(v.xs[1].b) * 1000 }
+main := fn() -> i32 {
+  if not val(G) { return 1 }
+  if not pnt(ptr(G)) { return 2 }
+  l := T(k = 5, xs = [S(a = 1, b = 2), S(a = 3, b = 4)])
+  if not val(l) { return 3 }
+  mut n : i64 = 0
+  for e in GS { n = n * 100000 + sum(e) }
+  if n != 423108675 { return 4 }
+  mut q := P(k = 1, xs = [R(a = 1, b = -2), R(a = 3, b = -4)])
+  q.xs[1].b = -5
+  if sum(q) != 5231 { return 5 }
+  q.xs[1] = H
+  if sum(q) != 80901 { return 6 }
+  42
+}' > "$d/nested_narrow_elem.al"
+  ## A field of a global as an argument: `in out` is the place itself, by value is a copy.
+  printf '%s\n' 'S := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+B := struct { r : u8, g : u8, b : u8 }
+C := struct { a : u8, s : B, c : u8 }
+mut G := T(k = 5, s = S(on = true, n = -9), z = 6)
+mut N := C(a = 1, s = B(r = 2, g = 3, b = 4), c = 5)
+set := fn(in out p : S) { p.n = 77; p.on = false }
+mid := fn(in out p : B) { p.g = 200 }
+get := fn(p : S) -> i32 { if p.on { p.n } else { 0 } }
+sum := fn(p : B) -> i64 { i64(p.r) + i64(p.g) * 10 + i64(p.b) * 100 }
+main := fn() -> i32 {
+  if get(G.s) != -9 { return 1 }
+  if sum(N.s) != 432 { return 2 }
+  set(G.s)
+  if G.s.n != 77 or G.s.on or G.k != 5 or G.z != 6 { return 3 }
+  mid(N.s)
+  if N.a != 1 or N.s.r != 2 or N.s.g != 200 or N.s.b != 4 or N.c != 5 { return 4 }
+  42
+}' > "$d/nested_narrow_args.al"
+  ## The same argument, stored as a whole: the legacy emitter refuses that store.
+  printf '%s\n' 'S := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+mut G := T(k = 5, s = S(on = true, n = -9), z = 6)
+wr := fn(in out p : S) { p = S(on = false, n = 77) }
+main := fn() -> i32 {
+  wr(G.s)
+  if G.s.n != 77 or G.s.on or G.k != 5 or G.z != 6 { return 1 }
+  42
+}' > "$d/nested_narrow_whole.al"
+  ## A value after a struct of two words in an enum payload: a variant has one word for each value.
+  printf '%s\n' 'S := struct { w : i64, u : i64 }
+E := enum { N, P(S, i64) }
+mut ge := E.P(S(w = 3, u = 200), 7)
+main := fn() -> i32 {
+  match ge { N => { return 2 }; P(x, u) => { if u != 7 { return 1 } } }
+  42
+}' > "$d/nested_narrow_payload.al"
+  local E2E_TEST="$d"
+  run_x86 nested_narrow_whole 42
+  for p in "" x86-legacy; do
+    if "$CC" $p "$d/nested_narrow_payload.al" > "$d/payload.s" 2> "$d/payload.log"; then
+      echo "FAIL nested_narrow_payload: ${p:-default} accepted a payload that has no place"; fail=1
+    elif ! grep -q "beside another payload value" "$d/payload.log"; then
+      echo "FAIL nested_narrow_payload: ${p:-default} refused without the located message"; fail=1
+    fi
+  done
+  for p in ret arg ptr deep f32 image gf32 inner const out elem args; do
+    run_x86 "nested_narrow_$p" 42
+    r=0; "$CC" x86-legacy -o "$d/$p.leg" "$d/nested_narrow_$p.al" > "$d/$p.log" 2>&1 && "$d/$p.leg" || r=$?
+    [ "$r" = 42 ] || { echo "FAIL nested_narrow_$p: x86-legacy answered $r, want 42"; fail=1; }
+  done
 }
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
@@ -17184,7 +17545,7 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## #1998: `deref(p)` read whole of a BYTE-tier struct pointee (Types §6.1) — a copy of its §6.1 image; x86_64
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
-check_ir_took ir37_ptr_byte_tier whole wk
+check_ir_took ir37_ptr_byte_tier put chk whole wk main
 ## #1862: a pointer-to-pointer `bitcast` is the operand's word. The value rides the fixture's `## expect:`
 ## on all four backends; this row asserts the functions are the IR's on x86_64.
 check_ir_took ir_bitcast_ptr_ptr as_byte as_word as_rec same main
@@ -17234,9 +17595,10 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
-## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1).
 run ir_byte_ptr_field 42
-check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei main
+ir_cross ir_byte_ptr_field 42 main
 ## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
 run ir_deref_expr_place 42
 check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
@@ -17305,7 +17667,46 @@ check_ir_took ir_struct_str_result bounds row scan last_of wide low span named f
 ir_cross ir_struct_str_result 42 bounds row scan
 ir_cross ir_struct_str_result 42 wide low span named
 run_x86 ir_byte_tier_param 42
-check_ir_took ir_byte_tier_param get gk
+check_ir_took ir_byte_tier_param get gk fwd main
+ir_cross ir_byte_tier_param 42 main
+ir_cross ir_byte_tier_param 42 fwd
+ir_cross ir_byte_tier_param 42 get gk
+## #2456: a BYTE-tier struct reached by its place (Types §6.1, Functions §2.1). Both emitters store
+## `p.f = v` at the field's own bytes (#1790).
+run_x86 ir_byte_tier_place 42
+check_ir_took ir_byte_tier_place gset gget put adopt mod fwd taken main
+ir_cross ir_byte_tier_place 42 mod gset taken
+ir_cross ir_byte_tier_place 42 fwd gget
+ir_cross ir_byte_tier_place 42 put adopt
+ir_cross ir_byte_tier_place 42 main
+## #1992, #1790: a `mut` global of such a struct is one place for a pointer to it and a direct access.
+run_x86 ir_byte_tier_global 42
+check_ir_took ir_byte_tier_global arrow through seen direct more wide copied main
+ir_cross ir_byte_tier_global 42 arrow
+ir_cross ir_byte_tier_global 42 through seen
+ir_cross ir_byte_tier_global 42 direct wide
+ir_cross ir_byte_tier_global 42 main
+ir_byte_tier_global_held_test
+nested_narrow_struct_held_test
+## #2457: a `str` from a `match`, a constant struct's field and an array of `str`; its index check; a run
+## of `Option(ptr(T))` cells in a struct literal. `verlen` is not crossed: legacy reads a length of 0.
+run_x86 ir_str_values 42
+check_ir_took ir_str_values cname clen ver verlen pick last help kname same main
+ir_cross ir_str_values 42 ver pick last
+ir_cross ir_str_values 42 kname
+ir_cross ir_str_values 42 main
+run_x86 ir_str_array_bound 132
+check_ir_took ir_str_array_bound pick main
+run_x86 ir_folded_cells_lit 42
+check_ir_took ir_folded_cells_lit total fill main
+ir_cross ir_folded_cells_lit 42 total
+ir_cross ir_folded_cells_lit 42 fill
+ir_cross ir_folded_cells_lit 42 main
+## #2458: valid statement, range and constant forms, and a binding that shadows a prelude namespace.
+run ir_stmt_forms 42
+check_ir_took ir_stmt_forms note bump mix nest count upto lowest early set main
+run_x86 ir_prelude_name_shadow 42
+check_ir_took ir_prelude_name_shadow width first total local main
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
 ## `xs[k].f = side()` traps on `k` before `side()` runs. `G[i] = v` is `check_ir_store_global`.
 run op13_store_order 15
@@ -20193,10 +20594,16 @@ run_x86 ir_option_ptr_try 42
 # #1497 / Declarations §5+§6.1 — after the block that declared a local `C` closes, `C.k` is the module
 # constant's field again. `lower::slot_declared_before` asked only whether the slot was declared EARLIER,
 # not whether its block was still open, so the read took the dead local's slot. Fails on the parent
-# (#1502's tip) with 5 (case 1, class 1: the dead local's 50 where 7 is due). x86_64 only: aarch64,
-# riscv64 and wasm trap on the block-local declaration (#1502's fail-loud stub; wasm's own #1496 trap
-# follows it), known deviations.
-run_x86 issue1497_block_scoped_shadow_const 99
+# (#1502's tip) with 5 (case 1, class 1: the dead local's 50 where 7 is due). aarch64 and riscv64
+# answer since #2457, which folds the constant's field; wasm traps on case 13 (#1505), a known deviation.
+run issue1497_block_scoped_shadow_const 99
+run_a64 issue1497_block_scoped_shadow_const 99
+run_rv64 issue1497_block_scoped_shadow_const 99
+## #1505: an enum literal argument with a struct payload. wasm traps on the payload's field read (known
+## deviation); it answered the initial value of `r` before.
+run issue1505_enum_literal_struct_payload 42
+run_a64 issue1505_enum_literal_struct_payload 42
+run_rv64 issue1505_enum_literal_struct_payload 42
 run alloc_with_elision 42
 ## MEM-5 nested lexical allocator scope: omitted `with_capacity` follows inner ambient, then restores
 ## outer ambient; an explicit `ptr(outer)` remains explicit even inside the nested scope.
@@ -21580,6 +21987,9 @@ run issue966_enum_payload_literal_ctx 2
 ## literal's element type, a type parameter's argument, a union member's type, and the native signed
 ## default in a `print` hole. Each was an unsigned subtraction that borrowed and trapped.
 run accept_literal_ctx_module_const 42
+run_a64 accept_literal_ctx_module_const 42
+run_rv64 accept_literal_ctx_module_const 42
+run_wat accept_literal_ctx_module_const 42
 run accept_literal_ctx_conversion 42
 run_a64 accept_literal_ctx_conversion 42
 run_rv64 accept_literal_ctx_conversion 42

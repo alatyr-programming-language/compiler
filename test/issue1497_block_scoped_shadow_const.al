@@ -32,10 +32,9 @@
 ##    name again in a SIBLING block and reads it there. The slot map keeps only the first declaration
 ##    (#406), and that one is out of scope by then.
 ##
-## Registered on x86_64 only. aarch64 and riscv64 have a different defect (#1502): their emitters
-## resolve the name to the module binding's `.data` label before any frame slot, so the block-local
-## declaration would overwrite the constant (they answered 5 here before #1502's stub). They trap on
-## that declaration (133) instead, and so does wasm (134), whose own trap here is #1496. Known deviations.
+## Registered on x86_64, aarch64 and riscv64; the twins trapped on the block-local declaration (#1502's
+## stub) until #2457. wasm traps in case 13 (134), a field read of a payload binding (#1505): a known
+## deviation.
 S := struct { k : u64, m : u64 }
 
 C1 := S(k = 7, m = 8)

@@ -2003,7 +2003,7 @@ pub construct_name := fn(c : Construct) -> str {
     EDerefPointee => { "expr Deref: pointee type neither spelled by the operand's declaration nor recorded by sema" }
     EDerefUnlaid => { "expr Deref: pointee aggregate the builder does not lay out" }
     EDerefTier => { "expr Deref: struct pointee not laid out one word per field" }
-    EDerefLevered => { "expr Deref: @packed or byte-layout struct pointee" }
+    EDerefLevered => { "expr Deref: @packed struct pointee" }
     EDerefNested => { "expr Deref: struct pointee with an array or aggregate field" }
     EDerefNarrow => { "expr Deref: scalar narrower than a word through a pointer" }
     EDerefNestedNarrow => { "expr Deref: struct pointee with a sub-word scalar in a nested aggregate field" }
@@ -5110,6 +5110,11 @@ vcls_known := fn(c : VCls) -> bool {
 }
 ## `v` in the canonical form of `t` (docs/ir.md §3.2), as the builder writes a literal (`build::vty_canon`).
 pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
+## Is `t` the type `bool`?
+pub vty_is_bool := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcBool => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcPtr | VcFloat | VcAgg => { false } }
+}
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
 ## Is `t` a floating-point record?

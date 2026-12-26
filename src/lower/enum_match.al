@@ -197,7 +197,7 @@ pub try_field_enum_scrut := fn(scrut : ptr(Expr), in out sb : strbuf::StrBuf, cx
     mut gpj : usize = 0
     while gpj < gpnw {
       push_str(sb, "  movq ")
-      push_int(sb, (gp.off + i64(gpj)) * 8)
+      push_int(sb, gp.bo + i64(gpj) * 8)
       push_str(sb, "(%rax), %rcx\n  movq %rcx, -")
       push_int(sb, i64((gptb - gpj + 1) * 8))
       push_str(sb, "(%rbp)\n")
@@ -374,7 +374,7 @@ pub try_index_enum_scrut := fn(scrut : ptr(Expr), in out sb : strbuf::StrBuf, cx
               push_str(sb, "  leaq ")
               emit_global_label(sb, cx.decls, cx.src, gpa.gs, gpa.gn)
               push_str(sb, "+")
-              push_int(sb, gpa.off * 8)
+              push_int(sb, gpa.bo)
               push_str(sb, "(%rip), %rax\n  popq %rcx\n")
               mut gnel := parse_arr_len(cx.src, gpa.ts, gpa.tl)
               if cx.vchk and gnel > 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(gnel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }

@@ -509,10 +509,16 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
         if gfsli.is_s {
           gfi := struct_field_index(cx.decls, cx.src, gfsli.ss, gfsli.sl, fs, fl, a)
           if gfi >= 0 {
+            ## #1992: a global that holds its §6.1 image has the field at its byte offset.
+            mut gfo := gfi * 8
+            if lower_layout::struct_is_byte_image(cx.decls, cx.src, gfsli.ss, gfsli.sl, a) {
+              gfp := lower_layout::field_byte_place(cx.decls, cx.src, gfsli.ss, gfsli.sl, fs, fl, a)
+              if gfp.addressable { gfo = gfp.off }
+            }
             push_str(sb, "  leaq ")
             emit_global_label(sb, cx.decls, cx.src, gfv.s, gfv.n)
             push_str(sb, "+")
-            push_int(sb, gfi * 8)
+            push_int(sb, gfo)
             push_str(sb, "(%rip), %rax\n  pushq %rax\n")
             gf_done = true
           }
@@ -758,7 +764,7 @@ pub emit_elem_copy_in := fn(arr : ptr(Expr), idx : ptr(Expr), dst : i64, in out 
       ## Globals have no frame-owned aggregate place in this bounded increment; do not accidentally
       ## use the scalar/global address path as if it were a local or parameter root.
       gavn := var_name_span(afe.arr)
-      if gavn.n != 0 and unchecked bitcast(usize, global_arr_value(cx.slots, cx.decls, cx.src, gavn.s, gavn.n)) != 0 {
+      if names_global_arr(cx.slots, cx.decls, cx.src, gavn.s, gavn.n) {
         panic("selfhost: whole-element copy from a global aggregate array-field element is not yet supported")
       }
       stride := struct_words(cx.decls, cx.src, ae.s, ae.n, a)
@@ -1119,7 +1125,7 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   ## modeled: the uniform `index * stride` math below would use the tuple's FIRST-component stride and
   ## silently mis-address the wider component's words (`(40, (1,1))`'s `t.1.0`/`t.1.1` → 81 not 42), so
   ## fail LOUD instead. A UNIFORM array-of-arrays base has no `tcomps` → unaffected; a single-level `t.N`
-  ## has a Var base; `t.N.field` goes through the Field path (idx_field_index).
+  ## has a Var base; `t.N.field` goes through the Field path (idx_field_hop).
   match deref(base) {
     Expr::Index(ib, ii) => {
       ibv := var_name_span(ib)
