@@ -17,7 +17,7 @@
 ## agrees — with `# trap <kind> <file>:<line>:<col>`.
 ##
 ## The convention is the legacy x86 one for the scalar class (`docs/ir-slice-1.md` §3): arguments in
-## %rdi, %rsi, %rdx, %rcx, %r8, %r9, the result in %rax, the legacy mangled label (`emit_mangled_def`),
+## %rdi, %rsi, %rdx, %rcx, %r8, %r9 (a float in %xmm0.., `sx_arg`), the result in %rax (a float in %xmm0), the legacy mangled label (`emit_mangled_def`),
 ## so an IR-built and a legacy-emitted function call each other. Both ends of a call re-canonicalize a
 ## narrow value from its IR type (a parameter at entry, a result after the `call`), because a legacy
 ## peer does not promise it.
@@ -53,6 +53,8 @@ sx_u := fn(in out sb : rt::StrBuf, n : usize) { k := rt::push_int(sb, i64(n)) }
 ## The registers this selector names, and their spellings at each width it reads or writes. Only
 ## caller-saved registers: the scratch pair, %rdx (`idivq`/`mulq`), and the argument registers.
 SxR := enum { XrAx, XrCx, XrDx, XrDi, XrSi, XrR8, XrR9 }
+## The SSE registers a float crosses a call in: argument register `i`, or the scratch one.
+SxF := enum { FxArg(usize), FxTmp }
 sx_rq := fn(r : SxR) -> str {
   match r { XrAx => { "%rax" }; XrCx => { "%rcx" }; XrDx => { "%rdx" }; XrDi => { "%rdi" }; XrSi => { "%rsi" }; XrR8 => { "%r8" }; XrR9 => { "%r9" } }
 }
@@ -262,7 +264,10 @@ sx_canon := fn(in out sb : rt::StrBuf, r : SxR, ty : ir::Kty, sg : ir::Sgn) -> b
     KI16 => { sx_narrow(sb, sg, "  movswq ", w, q, "  movzwl ", w, dw) }
     KI32 => { sx_narrow(sb, sg, "  movslq ", dw, q, "  movl ", dw, dw) }
     KI64 | KBool | KPtr => { true }
-    KF32 | KF64 | KNone => { false }
+    ## An `f64` is its word; an `f32` is its encoding in the low half and zeros above, as every op that
+    ## writes one leaves it.
+    KF32 | KF64 => { true }
+    KNone => { false }
   }
 }
 ## A narrow extension: `<sext> src, dst` for a signed type, `<zext> src, dst` (a 32-bit write clears
@@ -478,6 +483,137 @@ sx_cmp := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool 
     None => { false }
   }
 }
+## ── floating point (docs/ir.md §7.2, slice 8) ──
+## A float vreg's slot holds the value's encoding: an `f64` in the whole word, an `f32` in the low half
+## with the upper half zero. Operations go through %xmm0 at the value's own format, so an `f32` is
+## rounded once, at `f32`. SSE keeps subnormals and rounds to nearest, ties to even (Concurrency §7).
+
+## Load the float vreg operand `(k, v)` of type `ty` into `reg`.
+sx_fld := fn(in out sb : rt::StrBuf, reg : str, ty : ir::Kty, k : ir::OpndK, v : i64) -> bool {
+  match k {
+    OkVReg => {
+      sx_put(sb, sx_fmn(ty, "  movsd ", "  movss "))
+      sx_int(sb, sx_off(sx_slot(usize(v))))
+      sx_put(sb, "(%rbp), ")
+      sx_put(sb, reg)
+      sx_put(sb, "\n")
+      true
+    }
+    OkNone | OkImm | OkFrame | OkSym | OkFn | OkLabel | OkLit => { false }
+  }
+}
+## The spelling for `ty`: `d` for `f64`, `s` for `f32`.
+sx_fmn := fn(ty : ir::Kty, d : str, s : str) -> str { if ir::kty_eq(ty, ir::Kty.KF32) { return s }; d }
+## Store %xmm0, a value of float type `ty`, into `ip`'s destination, an `f32` with its upper half zero.
+sx_fst := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst), ty : ir::Kty) -> bool {
+  sx_put(sb, sx_fmn(ty, "  movq %xmm0, %rax\n", "  movd %xmm0, %eax\n"))
+  sx_strax(sb, ip)
+}
+## `fadd`, `fsub`, `fmul`, `fdiv`: `mn` is the instruction without its format suffix.
+sx_fbin := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst), mn : str) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if not sx_fld(sb, "%xmm0", ty, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  if not sx_fld(sb, "%xmm1", ty, ir::i_bk(ip), ir::i_bv(ip)) { return false }
+  sx_put(sb, "  ")
+  sx_put(sb, mn)
+  sx_put(sb, sx_fmn(ty, "sd", "ss"))
+  sx_put(sb, " %xmm1, %xmm0\n")
+  sx_fst(sb, ip, ty)
+}
+## `fext` (exact) and `fdemote` (rounded to nearest, ties to even): from `ip`'s source format to its own.
+sx_fcvt := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  from : ir::Kty = ir::i_from(ip)
+  if not sx_fld(sb, "%xmm0", from, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  sx_put(sb, sx_fmn(from, "  cvtsd2ss %xmm0, %xmm0\n", "  cvtss2sd %xmm0, %xmm0\n"))
+  sx_fst(sb, ip, ir::i_ty(ip))
+}
+## `bits`: the operand's word, canonical at the destination: zeros above an `f32`, the extension of a narrow
+## integer (a narrow one arises only against an `f32`).
+sx_reinterpret := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if ir::kty_eq(ty, ir::Kty.KF32) {
+    if not sx_lda(sb, SxR.XrAx, ip) { return false }
+    sx_put(sb, "  movl %eax, %eax\n")
+    return sx_strax(sb, ip)
+  }
+  if ir::kty_is_narrow(ty) { return sx_ext(sb, x, ip) }
+  sx_move(sb, ip)
+}
+## `itof`: the canonical 64-bit word of the source converted at the destination's format, rounded once.
+## `cvtsi2sd` reads a signed word, so a `u64` at or above 2^63 is halved first with its lowest bit kept
+## sticky, which leaves the rounding what it was, and the result doubled.
+sx_itof := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if not sx_lda(sb, SxR.XrAx, ip) { return false }
+  cv := sx_fmn(ty, "  cvtsi2sdq %rax, %xmm0\n", "  cvtsi2ssq %rax, %xmm0\n")
+  wide := ir::kty_eq(ir::i_from(ip), ir::Kty.KI64) and ir::sgn_eq(ir::i_sg(ip), ir::Sgn.SgU)
+  if wide { sx_put(sb, "  testq %rax, %rax\n  js 1f\n") }
+  sx_put(sb, cv)
+  if wide {
+    sx_put(sb, "  jmp 2f\n1:\n  movq %rax, %rcx\n  shrq $1, %rax\n  andl $1, %ecx\n  orq %rcx, %rax\n")
+    sx_put(sb, cv)
+    sx_put(sb, sx_fmn(ty, "  addsd %xmm0, %xmm0\n2:\n", "  addss %xmm0, %xmm0\n2:\n"))
+  }
+  sx_fst(sb, ip, ty)
+}
+## `ftoi` to a 64-bit integer, toward zero. An `f32` widens first, exactly, so one pair of `f64` bounds
+## serves both formats. The checked form traps on a NaN and outside the range; a `u64` at or above 2^63
+## converts its distance above 2^63.
+sx_ftoi := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+  if not ir::kty_eq(ir::i_ty(ip), ir::Kty.KI64) { return false }
+  from : ir::Kty = ir::i_from(ip)
+  if not sx_fld(sb, "%xmm0", from, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  sx_put(sb, sx_fmn(from, "", "  cvtss2sd %xmm0, %xmm0\n"))
+  signed := ir::sgn_eq(ir::i_sg(ip), ir::Sgn.SgS)
+  if ir::mode_is_chk(ir::i_md(ip)) {
+    mut name := "u64"
+    if signed { name = "i64" }
+    b := lower_layout::f2i_bounds(name)
+    sx_f2i_bound(sb, b.lo)
+    sx_put(sb, "  ucomisd %xmm1, %xmm0\n")
+    ## `ja` is false for an unordered pair, so the first bound refuses a NaN as well.
+    sx_trap_unless(sb, x, "ja", ir::i_tk(ip), ip)
+    sx_f2i_bound(sb, b.hi)
+    sx_put(sb, "  ucomisd %xmm0, %xmm1\n")
+    sx_trap_unless(sb, x, "ja", ir::i_tk(ip), ip)
+  }
+  if signed { sx_put(sb, "  cvttsd2siq %xmm0, %rax\n"); return sx_strax(sb, ip) }
+  sx_f2i_bound(sb, "0x43e0000000000000")
+  sx_put(sb, "  ucomisd %xmm1, %xmm0\n  jae 1f\n  cvttsd2siq %xmm0, %rax\n  jmp 2f\n1:\n")
+  sx_put(sb, "  subsd %xmm1, %xmm0\n  cvttsd2siq %xmm0, %rax\n  btcq $63, %rax\n2:\n")
+  sx_strax(sb, ip)
+}
+## The `f64` with encoding `bits` into %xmm1.
+sx_f2i_bound := fn(in out sb : rt::StrBuf, bits : str) {
+  sx_put(sb, "  movabsq $"); sx_put(sb, bits); sx_put(sb, ", %rcx\n  movq %rcx, %xmm1\n")
+}
+## `fneg`: the sign bit flipped, whatever the value (a zero or a NaN included).
+sx_fneg := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  if not sx_lda(sb, SxR.XrAx, ip) { return false }
+  sx_put(sb, sx_fmn(ir::i_ty(ip), "  btcq $63, %rax\n", "  btcl $31, %eax\n"))
+  sx_strax(sb, ip)
+}
+## `fcmp`: `ucomis` leaves CF, ZF and PF set for an unordered pair, so `>` and `>=` read `seta`/`setae`,
+## `<` and `<=` compare the operands the other way round, and the equalities ask PF too: with a NaN
+## every relation is false and `!=` true (Concurrency §7.5).
+sx_fcmp := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
+  ty : ir::Kty = ir::i_ty(ip)
+  if not sx_fld(sb, "%xmm0", ty, ir::i_ak(ip), ir::i_av(ip)) { return false }
+  if not sx_fld(sb, "%xmm1", ty, ir::i_bk(ip), ir::i_bv(ip)) { return false }
+  ab := sx_fmn(ty, "  ucomisd %xmm1, %xmm0\n", "  ucomiss %xmm1, %xmm0\n")
+  ba := sx_fmn(ty, "  ucomisd %xmm0, %xmm1\n", "  ucomiss %xmm0, %xmm1\n")
+  match ir::i_cc(ip) {
+    CcEq => { sx_put(sb, ab); sx_put(sb, "  sete %al\n  setnp %cl\n  andb %cl, %al\n") }
+    CcNe => { sx_put(sb, ab); sx_put(sb, "  setne %al\n  setp %cl\n  orb %cl, %al\n") }
+    CcGt => { sx_put(sb, ab); sx_put(sb, "  seta %al\n") }
+    CcGe => { sx_put(sb, ab); sx_put(sb, "  setae %al\n") }
+    CcLt => { sx_put(sb, ba); sx_put(sb, "  seta %al\n") }
+    CcLe => { sx_put(sb, ba); sx_put(sb, "  setae %al\n") }
+    CcNone => { return false }
+  }
+  sx_put(sb, "  movzbl %al, %eax\n")
+  sx_strax(sb, ip)
+}
 ## The index of the declaration a symbol operand names.
 sx_sym_di := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(u64) {
   match ir::i_ak(ip) {
@@ -517,6 +653,11 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
   match gdo {
     Some(gq) => {
       g : Decl = deref(gq)
+      ## A module value whose type mentions an `f32` is laid out by the legacy data emitter, a word each;
+      ## only a plain `f32` cell is read as that. A float constant without storage has no word here.
+      fc := sx_float_cell(x, g)
+      if fc and not global_needs_storage(x.src, g) { return false }
+      if not fc and ir::f32cell::f32_in_decl(x.decls, x.src, g) { return false }
       if g.kind == lower_layout::DECL_KIND_VALUE and not g.is_fn and not global_needs_storage(x.src, g) and not global_has_ro_cell(x.src, g) {
         return sx_const_cell(sb, x, ip, i, g, a)
       }
@@ -529,6 +670,7 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
       has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
+        or fc
       ## A read-only cell also holds a computed word (`Q : u64 = 1000 / 7`), when its value is certain.
       if not has_cell and (global_needs_storage(x.src, g) or not sx_const_known(x, g, a)) { return false }
       if not global_needs_storage(x.src, g) and not emit_ro_global_cell(sb, x.decls, x.src, g, a) { return false }
@@ -539,6 +681,11 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
     }
     None => { false }
   }
+}
+## Is `g` a float constant's module value, whose cell the data emitter writes as one `f64` word?
+sx_float_cell := fn(x : SxX, g : Decl) -> bool {
+  fg : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(x.decls, x.src, g)
+  ir::fglobal::fglobal_is(fg)
 }
 ## `addr @g` of a module constant `emit_program` gives no cell: its value (`x86_const_value`) in `.rodata`,
 ## under `.Lxir<fn>_c<i>` for the instruction `i` that names it. A narrow read takes the word's low bytes,
@@ -588,9 +735,9 @@ sx_store := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> boo
   match ty {
     KI8 | KBool => { mn = "  movb %cl, " }
     KI16 => { mn = "  movw %cx, " }
-    KI32 => { mn = "  movl %ecx, " }
-    KI64 | KPtr => { mn = "  movq %rcx, " }
-    KF32 | KF64 | KNone => { return false }
+    KI32 | KF32 => { mn = "  movl %ecx, " }
+    KI64 | KPtr | KF64 => { mn = "  movq %rcx, " }
+    KNone => { return false }
   }
   sx_put(sb, mn)
   sx_int(sb, off)
@@ -638,9 +785,11 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
     KI8 => { match sg { SgS => { mn = "  movsbq " }; SgU => { mn = "  movzbq " }; SgNone => { return false } } }
     KI16 => { match sg { SgS => { mn = "  movswq " }; SgU => { mn = "  movzwq " }; SgNone => { return false } } }
     KI32 => { match sg { SgS => { mn = "  movslq " }; SgU => { mn = "  movl "; dst = "%eax" }; SgNone => { return false } } }
-    KI64 | KPtr => { mn = "  movq " }
+    KI64 | KPtr | KF64 => { mn = "  movq " }
     KBool => { mn = "  movzbq " }
-    KF32 | KF64 | KNone => { return false }
+    ## A single's four bytes, the slot's upper half zero, as every op leaves it.
+    KF32 => { mn = "  movl "; dst = "%eax" }
+    KNone => { return false }
   }
   sx_put(sb, mn)
   sx_int(sb, off)
@@ -834,8 +983,115 @@ sx_push_stack_args := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrIns
   while j > cap {
     j = j - 1
     av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
-    sx_put(sb, "  pushq "); sx_int(sb, sx_off(av)); sx_put(sb, "(%rbp)\n")
+    if ir::kty_eq(ir::vreg_ty(x.f, usize(av)), ir::Kty.KF32) {
+      sx_iout(sb, x, av, SxR.XrAx)
+      sx_put(sb, "  pushq %rax\n")
+    } else {
+      sx_put(sb, "  pushq "); sx_int(sb, sx_off(av)); sx_put(sb, "(%rbp)\n")
+    }
   }
+}
+## ── a float across a call (docs/ir.md §3.7) ──
+## The legacy convention, which both ends keep while `emit_fn` exists (#1992). A by-value parameter
+## declared as `f64` or `f32` travels in %xmm0.., counted apart from the integer registers and not moved
+## by a hidden result pointer; a result declared so comes back in %xmm0 (`param_is_float_sse`,
+## `fn_returns_float`: the DECLARED spelling). A float under any other spelling (a brand, an alias, a type
+## parameter bound to a float) takes the integer register of its position. Whether an argument is passed
+## on the stack depends on its position alone (`sx_reg_cap`). The legacy emitter carries an `f32` as the
+## `f64` of the same value, so an `f32` is widened as it leaves and narrowed as it arrives. Both steps are
+## exact; a signalling NaN is quieted.
+
+## Whether value parameter `i` of `cd`, its erased type parameters not counted, travels in an SSE register.
+sx_param_sse := fn(x : SxX, cd : Decl, i : usize) -> bool {
+  mut pp := cd.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        is_ty := str_at((x.src + pm.ts), pm.tl) == "type"
+        if not is_ty {
+          if k == i { return param_is_float_sse(pm, x.src) }
+          k = k + 1
+        }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## How many of `cd`'s value parameters before `i` travel in SSE registers.
+sx_sse_before := fn(x : SxX, cd : Decl, i : usize) -> usize {
+  mut n : usize = 0
+  mut k : usize = 0
+  while k < i {
+    if sx_param_sse(x, cd, k) { n = n + 1 }
+    k = k + 1
+  }
+  n
+}
+## Load vreg `v` into `reg` (an SSE register) in the form that crosses a call: an `f32` widened.
+sx_fout := fn(in out sb : rt::StrBuf, x : SxX, v : SxSlot, reg : SxF) {
+  f32 := ir::kty_eq(ir::vreg_ty(x.f, usize(v)), ir::Kty.KF32)
+  if f32 { sx_put(sb, "  cvtss2sd ") } else { sx_put(sb, "  movsd ") }
+  sx_int(sb, sx_off(v))
+  sx_put(sb, "(%rbp), ")
+  match reg { FxArg(i) => { emit_xmmreg(sb, i) }; FxTmp => { sx_put(sb, "%xmm15") } }
+  sx_put(sb, "\n")
+}
+## Load vreg `v` into the integer register `r` in the form that crosses a call. %xmm15 carries no argument.
+sx_iout := fn(in out sb : rt::StrBuf, x : SxX, v : SxSlot, r : SxR) {
+  if ir::kty_eq(ir::vreg_ty(x.f, usize(v)), ir::Kty.KF32) {
+    sx_fout(sb, x, v, SxF.FxTmp)
+    sx_put(sb, "  movq %xmm15, ")
+    sx_put(sb, sx_rq(r))
+    sx_put(sb, "\n")
+    return
+  }
+  sx_ldv(sb, r, v)
+}
+## The value in slot `v` arrived from a call's other end: narrow an `f32`, canonicalize a narrow integer.
+sx_arrived := fn(in out sb : rt::StrBuf, x : SxX, v : SxSlot) -> bool {
+  if ir::kty_eq(ir::vreg_ty(x.f, usize(v)), ir::Kty.KF32) {
+    sx_put(sb, "  cvtsd2ss ")
+    sx_int(sb, sx_off(v))
+    sx_put(sb, "(%rbp), %xmm15\n  movd %xmm15, %eax\n")
+    sx_stv(sb, SxR.XrAx, v)
+    return true
+  }
+  sx_canon_slot(sb, x, v)
+}
+## Put register argument `j` of a call of `cd`, vreg `v`, where the callee reads it.
+sx_arg := fn(in out sb : rt::StrBuf, x : SxX, cd : Decl, j : usize, srt : bool, v : SxSlot) -> bool {
+  nf := sx_sse_before(x, cd, j)
+  if sx_param_sse(x, cd, j) {
+    sx_fout(sb, x, v, SxF.FxArg(nf))
+    return true
+  }
+  ro : Option(SxR) = sx_argreg_h(j - nf, srt)
+  match ro { Some(r) => { sx_iout(sb, x, v, r); true }; None => { false } }
+}
+## Store parameter `i` of `d` from where the caller put it into its slot, as it arrived (`sx_arrived`).
+sx_param_spill := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, i : usize, srt : bool) -> bool {
+  if i >= sx_reg_cap(srt) {
+    ## #2125 slices 1 and 3: a parameter past the register ones arrived on the stack, which starts
+    ## one parameter earlier under the hidden result pointer (`sx_stack_param_off`).
+    sx_put(sb, "  movq "); sx_int(sb, sx_stack_param_off(i, srt)); sx_put(sb, "(%rbp), %rax\n")
+    sx_stv(sb, SxR.XrAx, sx_slot(i))
+    return true
+  }
+  nf := sx_sse_before(x, d, i)
+  if sx_param_sse(x, d, i) {
+    sx_put(sb, "  movq ")
+    emit_xmmreg(sb, nf)
+    sx_put(sb, ", ")
+    sx_int(sb, sx_off(sx_slot(i)))
+    sx_put(sb, "(%rbp)\n")
+    return true
+  }
+  ro : Option(SxR) = sx_argreg_h(i - nf, srt)
+  match ro { Some(r) => { sx_stv(sb, r, sx_slot(i)); true }; None => { false } }
 }
 sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt::Arena) -> bool {
   n := ir::i_n(ip)
@@ -867,7 +1123,8 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
-      nvw := not inst and ir::sig_has_narrow_view(x.decls, x.src, cd)
+      if inst and ir::f32cell::inst_f32_cell(x.decls, x.src, cd, t) { return false }
+      nvw := not inst and sx_own_copy(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
       ## #1813: an instance has its own rule (`sx_inst_sret`): a wide enum at `-> T` keeps the register
       ## ceiling below (#1324).
@@ -883,8 +1140,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       mut j : usize = 0
       while j < n and j < cap {
         av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
-        ro : Option(SxR) = sx_argreg_h(j, srt)
-        match ro { Some(r) => { sx_ldv(sb, r, av) }; None => { return false } }
+        if not sx_arg(sb, x, cd, j, srt, av) { return false }
         j = j + 1
       }
       if srt { if not sx_sret_res(sb, x, ip, cd, a) { return false } }
@@ -904,8 +1160,9 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       dv : Option(SxSlot) = sx_dst(ip)
       match dv {
         Some(d) => {
+          if fn_returns_float(cd, x.src) { sx_put(sb, "  movq %xmm0, %rax\n") }
           sx_stv(sb, SxR.XrAx, d)
-          return sx_canon_slot(sb, x, d)
+          return sx_arrived(sb, x, d)
         }
         None => {}
       }
@@ -937,7 +1194,7 @@ sx_c_idx := fn(x : SxX, d : Decl) -> Option(i64) {
 }
 ## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature: its eightbytes
 ## are integers. One holding a float stays with `emit_fn`, as the builder has no float yet, and so does the
-## two-`u8` struct, whose two bytes share one eightbyte. The words of a struct over sixteen bytes lie in
+## two-`u8` struct, whose two bytes share one eightbyte, and one that holds an `f32` anywhere (`f32cell`). The words of a struct over sixteen bytes lie in
 ## memory whatever they hold.
 sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
   if struct_decl_of(x.decls, x.src, s, n) < 0 or lower_layout::std_struct_is_u8_pair(x.decls, x.src, s, n) { return false }
@@ -956,6 +1213,8 @@ sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
 sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, agg : bool, a : rt::Arena) -> bool {
   if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(d) { return false }
   if abi_c_has_alien_place(x.decls, x.src, d, a) { return false }
+  ## The C convention is placed here for integers only, and an `f32` in memory has the legacy layout there.
+  if fn_returns_float(d, x.src) or ir::f32cell::sig_f32_cell(x.decls, x.src, d) { return false }
   mut j : usize = 0
   while j < np {
     ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
@@ -1220,7 +1479,16 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
   ip := ir::fn_inst(x.f, i)
   o : ir::Op = ir::i_op(ip)
   match o {
-    OpConst | OpMov => { sx_move(sb, ip) }
+    OpConst | OpFConst | OpMov => { sx_move(sb, ip) }
+    OpFAdd => { sx_fbin(sb, ip, "add") }
+    OpFSub => { sx_fbin(sb, ip, "sub") }
+    OpFMul => { sx_fbin(sb, ip, "mul") }
+    OpFDiv => { sx_fbin(sb, ip, "div") }
+    OpFNeg => { sx_fneg(sb, ip) }
+    OpFCmp => { sx_fcmp(sb, ip) }
+    OpFExt | OpFDemote => { sx_fcvt(sb, ip) }
+    OpIToF => { sx_itof(sb, ip) }
+    OpFToI => { sx_ftoi(sb, x, ip) }
     OpAdd => { sx_arith(sb, x, ip, SxArith.XaAdd) }
     OpSub => { sx_arith(sb, x, ip, SxArith.XaSub) }
     OpMul => { sx_arith(sb, x, ip, SxArith.XaMul) }
@@ -1235,13 +1503,9 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     OpRotr => { sx_rot(sb, ip, SxRot.XrRotr) }
     OpExt => { sx_ext(sb, x, ip) }
     OpFit => { sx_fit(sb, x, ip) }
-    ## `bits` between a pointer and a register-width integer (Memory §4.5, ABI §6: one register class):
-    ## the word is unchanged, so the crossing is the move `Mov` already makes. A float on either side is
-    ## slice 8's and this selector emits no float instruction, so the function falls back.
-    OpBits => {
-      if ir::kty_is_float(ir::i_ty(ip)) or ir::kty_is_float(ir::i_from(ip)) { return false }
-      sx_move(sb, ip)
-    }
+    ## `bits` between a pointer or a float and an integer of its width (Memory §4.5, Types §4.4): the word
+    ## is unchanged but for the bits above a 32-bit value.
+    OpBits => { sx_reinterpret(sb, x, ip) }
     OpCmp => { sx_cmp(sb, x, ip) }
     OpAddrSym => { sx_addr(sb, x, ip, i, a) }
     OpLoad => { sx_load(sb, x, ip) }
@@ -1291,7 +1555,10 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
       }
       if not agg {
         match ir::i_ak(ip) {
-          OkVReg => { sx_ldv(sb, SxR.XrAx, sx_slot(usize(ir::i_av(ip)))) }
+          OkVReg => {
+            rv := sx_slot(usize(ir::i_av(ip)))
+            if fn_returns_float(d, x.src) { sx_fout(sb, x, rv, SxF.FxArg(0)) } else { sx_iout(sb, x, rv, SxR.XrAx) }
+          }
           OkNone => {}
           OkImm | OkFrame | OkSym | OkFn | OkLabel | OkLit => { return false }
         }
@@ -1310,9 +1577,8 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
       true
     }
     OpSyscall => { sx_syscall(sb, x, ip) }
-    OpFConst | OpFnAddr | OpNot | OpNeg | OpTrunc | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg
-      | OpIToF | OpFToI | OpFExt | OpFDemote | OpCallInd
-      | OpCallC | OpSwitch => { false }
+    OpFnAddr | OpNot | OpNeg | OpTrunc
+      | OpCallInd | OpCallC | OpSwitch => { false }
   }
 }
 
@@ -1418,21 +1684,12 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
     None => {}
   }
   while pi < np {
-    ro : Option(SxR) = sx_argreg_h(pi, srt)
-    match ro {
-      Some(r) => { sx_stv(sb, r, sx_slot(pi)) }
-      None => {
-        ## #2125 slices 1 and 3: a parameter past the register ones arrived on the stack, which starts
-        ## one parameter earlier under the hidden result pointer (`sx_stack_param_off`).
-        sx_put(sb, "  movq "); sx_int(sb, sx_stack_param_off(pi, srt)); sx_put(sb, "(%rbp), %rax\n")
-        sx_stv(sb, SxR.XrAx, sx_slot(pi))
-      }
-    }
+    if not sx_param_spill(sb, x, d, pi, srt) { return false }
     pi = pi + 1
   }
   pi = 0
   while pi < np {
-    if not sx_canon_slot(sb, x, sx_slot(pi)) { return false }
+    if not sx_arrived(sb, x, sx_slot(pi)) { return false }
     pi = pi + 1
   }
   ni := ir::fn_ninst(x.f)
@@ -1453,13 +1710,13 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
 ## every op. Answers `XeIr` when it did; otherwise nothing was written, the answer says why (#1993), and
 ## the caller emits the declaration the legacy way.
 ##
-## A function whose signature holds a narrow-element view (`ir::sig_has_narrow_view`) always answers
+## A function whose signature holds a narrow-element view or an `f32` in memory (`sx_own_copy`) always answers
 ## `XeNarrowView` here: its own label stays legacy for its legacy callers. When the plan admits it
 ## (`x86_isel_plan`), its IR-built copy is written first, under `sx_nv_label`, for its IR-built callers. A
 ## function without a legacy caller (`sx_sole_plan`) has only that copy and answers `XeIrNarrowCopy`.
 x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> X86Emit {
   d : Decl = deref(lower_ctx::decl_get(decls, di))
-  if d.is_fn and ir::sig_has_narrow_view(decls, src, d) {
+  if d.is_fn and sx_own_copy(decls, src, d) {
     if sx_nv_in(di) {
       nvsel : X86Emit = sx_sel(decls, di, sb, src, a, SxLbl.SlNarrow)
       if not x86fn_selected(nvsel) { panic("selfhost: x86 isel — the plan admitted an IR-built copy (#1622) the selector then refused") }
@@ -1485,7 +1742,7 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  if ir::sig_has_narrow_view(decls, src, d) { return false }
+  if ir::sig_has_narrow_view(decls, src, d) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
@@ -1574,9 +1831,21 @@ pub x86fn_done := fn() { ir::x86fn_end() }
 ##
 ## Word `i` of the table is 1 when declaration `i` has an IR-built copy.
 mut SX_NV : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+## The legacy copies of the functions that have an IR-built one, by declaration: the span `[lo, hi)` of the
+## copy in the output (`hi` is 0 until it is emitted), whether it is dropped (1), and where the float
+## operation it was dropped for is; `held` is the two words `ir::float_copy_begin` fills. The legacy emitter cannot emit some float operations (`ir::float_as_int_refuse`),
+## and a copy that holds one is no error while no code names it: its text is blanked and
+## `x86_legacy_copies_end` refuses the operation when a name is left.
+SxLeg := struct { lo : ptr(mut ir::WBuf), hi : ptr(mut ir::WBuf), dropped : ptr(mut ir::WBuf), at : ptr(mut ir::WBuf), held : ptr(mut ir::WBuf) }
+mut SX_LEG : Option(ptr(mut SxLeg)) = Option(ptr(mut SxLeg)).None
 ## Whether declaration `di` has an IR-built copy.
 sx_nv_in := fn(di : usize) -> bool {
   match SX_NV { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
+}
+## Does a call to `d` need an IR-built callee: its signature holds a narrow-element view, or carries a place
+## that holds an `f32` (#1992), which the legacy emitter stores as the `f64` of its value (`ir::f32cell`)?
+sx_own_copy := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  ir::sig_has_narrow_view(decls, src, d) or ir::f32cell::sig_f32_cell(decls, src, d)
 }
 ## The label of a function's IR-built copy: its mangled label and `.irv`, a suffix no Alatyr name spells.
 sx_nv_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
@@ -1587,7 +1856,7 @@ sx_nv_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
 ## signature holds a narrow-element view.
 sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, i))
-  x86_plain_label(decls, src, d) and ir::sig_has_narrow_view(decls, src, d)
+  x86_plain_label(decls, src, d) and sx_own_copy(decls, src, d)
 }
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
@@ -1596,6 +1865,7 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
   ## The fixed-array parameter boundary first (#1641's review): the copies below are tried against it.
   sx_ap_plan(decls, sb, src, mar)
   SX_NV = Option(ptr(mut ir::WBuf)).None
+  SX_LEG = Option(ptr(mut SxLeg)).None
   SX_SOLE = Option(ptr(mut ir::WBuf)).None
   cnt := rt::vec_len(deref(decls))
   mut any := false
@@ -1614,7 +1884,9 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
     k := ir::wb_push(w, m, v)
     i = i + 1
   }
+  leg := sx_leg_new(m, cnt)
   mar.off = m.off
+  SX_LEG = Option(ptr(mut SxLeg)).Some(leg)
   SX_NV = Option(ptr(mut ir::WBuf)).Some(w)
   mut changed := true
   while changed {
@@ -1697,7 +1969,7 @@ sx_sole_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
 ## there, so that every call it makes comes from IR-built code (see `sx_ap_plan`). The trial is rewound.
 sx_caller_ok := fn(decls : ptr(rt::Vec), r : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, r))
-  if ir::sig_has_narrow_view(decls, src, d) or lower_attrs::decl_is_variadic(d, src, deref(mar)) { return false }
+  if sx_own_copy(decls, src, d) or lower_attrs::decl_is_variadic(d, src, deref(mar)) { return false }
   if lower_attrs::fn_is_inline(src, d.name_start, d.name_len) { return false }
   sa : rt::Arena = deref(mar)
   fn0 := SX_FN
@@ -1706,6 +1978,163 @@ sx_caller_ok := fn(decls : ptr(rt::Vec), r : usize, in out sb : rt::StrBuf, src 
   sb.len = mark
   SX_FN = fn0
   x86fn_selected(how)
+}
+
+## `cnt` zero words.
+sx_words0 := fn(in out m : rt::Arena, cnt : usize) -> ptr(mut ir::WBuf) {
+  w := ir::wb_new(m, cnt)
+  mut i : usize = 0
+  while i < cnt {
+    k := ir::wb_push(w, m, 0)
+    i = i + 1
+  }
+  w
+}
+sx_leg_new := fn(in out m : rt::Arena, cnt : usize) -> ptr(mut SxLeg) {
+  lo := sx_words0(m, cnt)
+  hi := sx_words0(m, cnt)
+  dropped := sx_words0(m, cnt)
+  at := sx_words0(m, cnt)
+  held := sx_words0(m, 2)
+  ## unchecked-ok: a fresh 40-byte arena block is exactly one `SxLeg` record of five pointers.
+  p : ptr(mut SxLeg) = unchecked bitcast(ptr(mut SxLeg), rt::bump(m, 40))
+  deref(p) = SxLeg(lo = lo, hi = hi, dropped = dropped, at = at, held = held)
+  p
+}
+## Whether the legacy emission of declaration `di` is a copy only this program's own code can name: the
+## function has an IR-built copy, and neither an `@export` alias nor a library's symbol shows it outside.
+sx_leg_private := fn(di : usize, src : ptr(u8), d : Decl, library : bool) -> bool {
+  sx_nv_in(di) and not library and not sx_is_entry(src, d) and export_name(src, d.name_start, d.name_len).n == 0
+}
+## Before `emit_fn` emits declaration `di`: hold the float refusals of a private legacy copy.
+pub x86_legacy_copy_begin := fn(di : usize, src : ptr(u8), d : Decl, library : bool) {
+  lg : Option(ptr(mut SxLeg)) = SX_LEG
+  match lg {
+    Some(g) => {
+      l : SxLeg = deref(g)
+      a := ir::wb_set(l.held, 1, 0)
+      if sx_leg_private(di, src, d, library) { ir::float_copy_begin(l.held, d.name_start) }
+    }
+    None => {}
+  }
+}
+## After it: record the copy's span `[lo, sb.len)`, and blank it if a refusal was held.
+pub x86_legacy_copy_end := fn(di : usize, in out sb : rt::StrBuf, lo : usize) {
+  ir::float_copy_end()
+  if not sx_nv_in(di) { return }
+  lg : Option(ptr(mut SxLeg)) = SX_LEG
+  match lg {
+    Some(g) => {
+      l : SxLeg = deref(g)
+      a := ir::wb_set(l.lo, di, lo)
+      b := ir::wb_set(l.hi, di, sb.len)
+      if ir::wb_get(l.held, 1) == 1 { sx_leg_drop(l, sb, di, ir::wb_get(l.held, 0)) }
+    }
+    None => {}
+  }
+}
+## Blank legacy copy `di`, which holds, or calls a copy that holds, the refused float operation at `at`.
+sx_leg_drop := fn(l : SxLeg, in out sb : rt::StrBuf, di : usize, at : usize) {
+  a := ir::wb_set(l.dropped, di, 1)
+  b := ir::wb_set(l.at, di, at)
+  mut i := ir::wb_get(l.lo, di)
+  hi := ir::wb_get(l.hi, di)
+  while i < hi {
+    rt::sb_blank(sb, i)
+    i = i + 1
+  }
+}
+## The legacy copy whose span holds output offset `pos`, unless it is dropped already or shown outside.
+sx_leg_at := fn(l : SxLeg, decls : ptr(rt::Vec), src : ptr(u8), pos : usize, library : bool) -> Option(usize) {
+  cnt := ir::wb_len(l.lo)
+  mut i : usize = 0
+  while i < cnt {
+    if pos >= ir::wb_get(l.lo, i) and pos < ir::wb_get(l.hi, i) {
+      d : Decl = deref(lower_ctx::decl_get(decls, i))
+      if sx_leg_private(i, src, d, library) { return Option(usize).Some(i) }
+      return Option(usize).None
+    }
+    i = i + 1
+  }
+  Option(usize).None
+}
+## A byte that continues an assembler symbol.
+sx_symbol_byte := fn(b : u8) -> bool {
+  (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 46 or b == 36
+}
+## The first place in `sb` from `from` on that names the symbol `sb[lab, lab + n)`: a whole symbol, on a line
+## with no quote before it (a string's own text names nothing). The search stops at `lab`.
+sx_named_at := fn(in out sb : rt::StrBuf, lab : usize, n : usize, from : usize) -> Option(usize) {
+  first := rt::sb_at(sb, lab)
+  mut quoted := false
+  mut i := from
+  while i + n <= lab {
+    b := rt::sb_at(sb, i)
+    if b == 10 { quoted = false }
+    if b == 34 { quoted = true }
+    if b == first and not quoted {
+      mut k : usize = 1
+      while k < n and rt::sb_at(sb, i + k) == rt::sb_at(sb, lab + k) { k = k + 1 }
+      mut whole := k == n
+      if whole and i != 0 and sx_symbol_byte(rt::sb_at(sb, i - 1)) { whole = false }
+      if whole and i + n < lab and sx_symbol_byte(rt::sb_at(sb, i + n)) { whole = false }
+      if whole { return Option(usize).Some(i) }
+    }
+    i = i + 1
+  }
+  Option(usize).None
+}
+## At the end of the program: every dropped legacy copy must have no name left. A name inside another
+## private legacy copy drops that one too, since it may have no caller either; a name anywhere else is
+## code that runs the refused operation, so the refusal is made there, at the operation.
+pub x86_legacy_copies_end := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), library : bool) {
+  lg : Option(ptr(mut SxLeg)) = SX_LEG
+  match lg {
+    Some(g) => {
+      l : SxLeg = deref(g)
+      cnt := ir::wb_len(l.lo)
+      mut more := true
+      while more {
+        more = false
+        mut i : usize = 0
+        while i < cnt {
+          if ir::wb_get(l.dropped, i) == 1 {
+            if sx_leg_unname(l, decls, sb, src, i, library) { more = true }
+          }
+          i = i + 1
+        }
+      }
+    }
+    None => {}
+  }
+}
+## Drop every private legacy copy that names dropped copy `di`; refuse at any other name. Answers whether
+## it dropped one. The label searched for is written after the output and rewound.
+sx_leg_unname := fn(l : SxLeg, decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), di : usize, library : bool) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, di))
+  at := ir::wb_get(l.at, di)
+  lab := sb.len
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  n := sb.len - lab
+  mut any := false
+  mut from : usize = 0
+  mut going := true
+  while going {
+    hit : Option(usize) = sx_named_at(sb, lab, n, from)
+    match hit {
+      Some(p) => {
+        own : Option(usize) = sx_leg_at(l, decls, src, p, library)
+        match own {
+          Some(o) => { sx_leg_drop(l, sb, o, at); any = true }
+          None => { ir::float_refuse_at(Option(usize).Some(at), src) }
+        }
+        from = p
+      }
+      None => { going = false }
+    }
+  }
+  sb.len = lab
+  any
 }
 
 ## The fixed-array parameter boundary on x86_64 (`ir::ap_plan_begin`, #1641's review): a function with a

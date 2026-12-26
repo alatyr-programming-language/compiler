@@ -26,6 +26,12 @@
 (Arg, Arm, Decl, Expr, Param, Stmt) := ast
 ## The slice-1 builder, a child module (`src/ir/build.al`), imported by bare name.
 (build_one, BuildOut, BuildWhy, NyWhy, nywhy_is_gap, nywhy_name, ast_op_cc) := build
+## The bits of a floating-point literal (`src/ir/fdec.al`), for the builder and `.rodata`, and its self-test cases.
+(fd_bits, fd_int_bits, fd_num_bits, fd_self_test) := fdec
+## A module value of a float type (`src/ir/fglobal.al`): its format, its constant's bits, its data cell.
+(FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
+## Which types put an `f32` in memory (`src/ir/f32cell.al`); the selectors name that module themselves.
+(f32_cells_plan, f32_in_type) := f32cell
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -321,14 +327,15 @@ op_has_mode := fn(o : Op) -> bool {
 ## operands, a `load` (its extension comes from the type's sign), an in-range `const`, and the width
 ## ops themselves. A `call` result is canonical by the convention every selector keeps, and a `mov`
 ## copies a canonical value. `bswap T` (slice 3e) reverses the low `T`-width bytes and every selector
-## canonicalizes its result at `T` — that is the op's definition. Everything else that produces a narrow
+## canonicalizes its result at `T` — that is the op's definition; so does `bits`, an `f32` read as a narrow
+## integer. Everything else that produces a narrow
 ## type must go through `ext`/`fit`.
 op_keeps_canonical := fn(o : Op) -> bool {
   match o {
-    OpAnd | OpOr | OpXor | OpLoad | OpConst | OpExt | OpFit | OpMov | OpCall | OpCallInd | OpCallC | OpBSwap => { true }
+    OpAnd | OpOr | OpXor | OpLoad | OpConst | OpExt | OpFit | OpMov | OpCall | OpCallInd | OpCallC | OpBSwap | OpBits => { true }
     OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpNot | OpNeg | OpShl
       | OpShr | OpRotl | OpRotr | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
-      | OpFToI | OpFExt | OpFDemote | OpBits | OpStore | OpCopy | OpZero | OpGep | OpBound | OpSyscall
+      | OpFToI | OpFExt | OpFDemote | OpStore | OpCopy | OpZero | OpGep | OpBound | OpSyscall
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -545,6 +552,8 @@ pub IrFn := struct {
   ## IR-39 (#1786): the builder reached a struct with an array or aggregate field through a pointer or
   ## as a parameter (`fn_agg_field`).
   agg_field : bool,
+  ## #1992: the builder laid out a type that holds an `f32` (`fn_has_float`).
+  f32_cell : bool,
   ## #1962: the builder bound a scalar `out` / `in out` parameter to the caller's address
   ## (`fn_place_scalar`), or passed a scalar place's address to such a parameter of a callee
   ## (`ir__build::ib_scalar_place_arg`); the legacy wasm caller and callee pass the value instead (#1692).
@@ -735,7 +744,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, place_scalar = false, byte_param = false)
+             deref_whole = false, agg_field = false, f32_cell = false, place_scalar = false, byte_param = false)
   deref(f) = nf
   f
 }
@@ -748,6 +757,23 @@ pub fn_nparams := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.npar
 pub fn_has_ret := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.has_ret }
 pub fn_ret_ty := fn(f : ptr(mut IrFn)) -> Kty { fv : IrFn = deref(f); fv.ret_ty }
 pub fn_ret_sg := fn(f : ptr(mut IrFn)) -> Sgn { fv : IrFn = deref(f); fv.ret_sg }
+## Whether `f` holds a floating-point value, a parameter, a call's result and its own result included. The
+## aarch64, riscv64 and wasm selectors select no float op, and their conventions for a float are not
+## modelled, so they leave such a function to the legacy emitter.
+pub fn_has_float := fn(f : ptr(mut IrFn)) -> bool {
+  fv : IrFn = deref(f)
+  if fv.f32_cell { return true }
+  if fn_has_ret(f) and kty_is_float(fn_ret_ty(f)) { return true }
+  n := fn_nvregs(f)
+  mut v : usize = 0
+  while v < n {
+    if kty_is_float(vreg_ty(f, v)) { return true }
+    v = v + 1
+  }
+  false
+}
+## Mark `f` as laying out an `f32` in memory, which no legacy emitter stores as the IR does (`f32cell`).
+pub fn_set_f32_cell := fn(f : ptr(mut IrFn)) { deref(f).f32_cell = true }
 pub fn_ret_words := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.ret_words }
 ## Mark `f`'s result an aggregate of `n` words (slice 3d); its `ret_ty` must be `ptr`.
 pub fn_set_ret_words := fn(f : ptr(mut IrFn), n : usize) { deref(f).ret_words = n }
@@ -2237,6 +2263,7 @@ pub report_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr
   mut nbad : usize = 0
   ## The fixed-array parameter plan (`ap_plan_begin`): its target-independent holds are reported beside a
   ## function's verdict; its per-target fixpoint needs a selector, so this verb does not run it.
+  f32_cells_plan(decls, src, ba)
   plan := ap_plan_init(decls, src, ba, offs, lens)
   mut i : usize = 0
   while i < cnt {
@@ -2831,6 +2858,7 @@ ap_occur := fn(decls : ptr(rt::Vec), w : ptr(mut WBuf), e : ptr(mut WBuf), ho : 
 ## Start the plan for one program (see the band comment). Answers whether any caller is left to try;
 ## the tables come from `a`, which the caller keeps past them.
 pub ap_plan_begin := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena) -> bool {
+  f32_cells_plan(decls, src, a)
   oso : Option(ptr(rt::Vec)) = IR_SM_OFFS
   lso : Option(ptr(rt::Vec)) = IR_SM_LENS
   match oso {
@@ -3426,6 +3454,14 @@ e_const := fn(f : ptr(mut IrFn), in out a : rt::Arena, ty : Kty, sg : Sgn, d : V
   set_a(it, ox1)
   emit(f, a, it)
 }
+## `%d = fconst T bits`: `bits` is the value's encoding, an `f32`'s in the low word (docs/ir.md §3.4).
+e_fconst := fn(f : ptr(mut IrFn), in out a : rt::Arena, ty : Kty, d : VRegId, bits : i64) -> usize {
+  mut it := st_mk(Op.OpFConst, ty, Sgn.SgNone, Mode.MdNone)
+  set_dst(it, d)
+  ox := o_imm(bits)
+  set_a(it, ox)
+  emit(f, a, it)
+}
 e_cmp := fn(f : ptr(mut IrFn), in out a : rt::Arena, c : Cc, sg : Sgn, ty : Kty, d : VRegId, x : Opnd, y : Opnd) -> usize {
   mut it := st_mk(Op.OpCmp, ty, sg, Mode.MdNone)
   it.cc = c
@@ -3792,8 +3828,12 @@ pub self_test := fn(in out ca : rt::Arena) -> usize {
   mut ngold : usize = 0
   gfails := golden_run(sb, a, ngold)
   fails = fails + gfails
+  ## The bits of floating-point literals, against exact values (`ir::fdec`).
+  mut nlit : usize = 0
+  lfails := fd_self_test(sb, a, nlit)
+  fails = fails + lfails
   put(sb, "ir self-test: ")
-  put_u(sb, st_plants() + 3 + ngold - fails)
+  put_u(sb, st_plants() + 3 + ngold + nlit - fails)
   put(sb, " passed, ")
   put_u(sb, fails)
   put(sb, " failed\n")
@@ -4287,7 +4327,9 @@ pub sty_get_cur := fn(e : ptr(Expr)) -> VTy {
 ## signedness queries ask it instead of recognising the operand's shape (#764/#766/#608), so one
 ## decision answers every backend. An integer record carries its own signedness; a literal-only value no
 ## context typed is the native SIGNED integer (Types §9.1, Declarations §3.4 — the spec's rule, not a
-## default picked here); a bool/pointer/float/aggregate is not an integer. A node with no record, or one
+## default picked here); a bool/pointer/aggregate is not an integer. A float is not one either, and the
+## emitter that asks is about to emit an integer instruction for it: it stops, located (`float_as_int_stop`).
+## A node with no record, or one
 ## sema could not type, has NO answer: that is a sema gap to close at its root (D6), never a default, so
 ## asking for it stops the compilation and names the node.
 pub ValSg := enum { VsSigned, VsUnsigned, VsNotInt }
@@ -4299,10 +4341,10 @@ val_sg_of := fn(e : ptr(Expr), t : VTy, src : ptr(u8)) -> ValSg {
       match s { SgS => { return ValSg.VsSigned }; SgU => { return ValSg.VsUnsigned }; SgNone => {} }
     }
     VcLit => { return ValSg.VsSigned }
-    VcBool | VcPtr | VcFloat | VcAgg => { return ValSg.VsNotInt }
-    VcAbsent | VcUnknown => {}
+    VcBool | VcPtr | VcAgg => { return ValSg.VsNotInt }
+    VcFloat => { float_as_int_stop(e, src) }
+    VcAbsent | VcUnknown => { val_sg_gap(e, t, src) }
   }
-  val_sg_gap(e, t, src)
   ValSg.VsNotInt
 }
 ## The stop for a value no record answers, located at the node (the verifier's located-error form), so
@@ -4326,6 +4368,56 @@ val_sg_gap := fn(e : ptr(Expr), t : VTy, src : ptr(u8)) {
   ew := rt::sb_flush(eb, 2)
   if ew < 0 { panic("selfhost: ir — the e3 located error could not be written to stderr") }
   panic("selfhost: e3 — a signedness decision met a value with no sema record (a sema gap; docs/ir-slice-1.md §8.3)")
+}
+## The x86-legacy emitter recognises a float operand by its shape (`lower::is_float_expr`): a local, a
+## literal, a call, a field or an element of a local. Any other shape it would take for an integer and
+## compute on the bits. Each place that is about to asks here first: sema's record knows a float in every
+## shape, and one that got this far is refused at its source line, never computed.
+pub float_as_int_refuse := fn(e : ptr(Expr), src : ptr(u8)) {
+  t : VTy = sty_get_cur(e)
+  c : VCls = t.cls
+  match c {
+    VcFloat => { float_as_int_stop(e, src) }
+    VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => {}
+  }
+}
+##
+## The legacy copy of a function that has an IR-built one (`isel::SX_NV`) may have no caller at all. While
+## it is emitted the refusal is held in `FLOAT_COPY`, two words: where the first one is (the function's
+## name when the expression has no place), and whether there was one (1). `isel::x86_legacy_copies_end`
+## makes it when something still names the copy.
+mut FLOAT_COPY : Option(ptr(mut WBuf)) = Option(ptr(mut WBuf)).None
+## Hold the refusals of the legacy copy whose name is at `at` in the two words of `w`, until `float_copy_end`.
+pub float_copy_begin := fn(w : ptr(mut WBuf), at : usize) {
+  a := wb_set(w, 0, at)
+  b := wb_set(w, 1, 0)
+  FLOAT_COPY = Option(ptr(mut WBuf)).Some(w)
+}
+pub float_copy_end := fn() { FLOAT_COPY = Option(ptr(mut WBuf)).None }
+float_as_int_stop := fn(e : ptr(Expr), src : ptr(u8)) {
+  sp : Option(u64) = expr_span(e)
+  fc : Option(ptr(mut WBuf)) = FLOAT_COPY
+  match fc {
+    Some(w) => {
+      if wb_get(w, 1) == 0 {
+        match sp { Some(s) => { a := wb_set(w, 0, usize(s)) }; None => {} }
+        b := wb_set(w, 1, 1)
+      }
+      return
+    }
+    None => {}
+  }
+  match sp { Some(s) => { float_refuse_at(Option(usize).Some(usize(s)), src) }; None => { float_refuse_at(Option(usize).None, src) } }
+}
+## The refusal itself, at source offset `at`.
+pub float_refuse_at := fn(at : Option(usize), src : ptr(u8)) {
+  mut eb := sign_buf()
+  put(eb, "alatyr: the x86-legacy emitter does not read this expression as a floating-point value")
+  match at { Some(s) => { put(eb, " at "); put_src_loc(eb, src, s) }; None => {} }
+  put(eb, "\n")
+  ew := rt::sb_flush(eb, 2)
+  if ew < 0 { panic("selfhost: ir — the located refusal of a floating-point operand could not be written to stderr") }
+  panic("selfhost: a floating-point operand of this shape is not supported in a function the shared IR does not build; bind it to a local first (`x : f64 = …`)")
 }
 pub val_sg_cur := fn(e : ptr(Expr), src : ptr(u8)) -> ValSg { val_sg_of(e, sty_get_cur(e), src) }
 ## An operator over (`l`, `r`): the signedness of its first INTEGER operand (sema refuses an operator
@@ -4675,6 +4767,8 @@ pub sign_open := fn() -> bool {
 pub sign_op_followed := fn(op : u8) -> bool { op == 19 or op == 29 or op == 24 or op == 25 or op == 26 or op == 27 }
 ## Is `op` `+` or `-`, the two operators pointer arithmetic is written with (Memory §4.5, MEM-17)?
 pub op_is_additive := fn(op : u8) -> bool { op == 16 or op == 17 }
+## Is `op` the remainder `%`?
+pub op_is_rem := fn(op : u8) -> bool { op == 29 }
 ## The start of the line holding offset `off`.
 line_start := fn(src : ptr(u8), off : usize) -> usize {
   mut p := off
@@ -5018,6 +5112,11 @@ vcls_known := fn(c : VCls) -> bool {
 pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
+## Is `t` a floating-point record?
+pub vty_is_float := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcFloat => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => { false } }
+}
 ## Is `t` a pointer record? Sema's MEM-17 typing and the builder's `p + n` ask it (#2055).
 pub vty_is_ptr := fn(t : VTy) -> bool {
   c : VCls = t.cls
