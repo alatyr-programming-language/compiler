@@ -343,8 +343,14 @@
 # Measured on omen with this change's own compiler on main 63ede95d (`scripts/ir_census.sh --gate --targets
 # --jobs 2`, fd 96), against the ceilings gated after it:
 # src 39 -> 7, lib 376 -> 365, corpus 1618 -> 1589, pilots 76 -> 60; refused does not move.
+#
+# #1992 slice 8, for the stack that builds `f32` and `f64`: locals, literals, arithmetic, conversions, parameters,
+# results, module values and places in memory. Measured on omen with this change's own compiler
+# (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
+# lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
+# programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
 src=7
-lib=365
-corpus=1589
-pilots=60
-refused=319
+lib=349
+corpus=1469
+pilots=56
+refused=318
