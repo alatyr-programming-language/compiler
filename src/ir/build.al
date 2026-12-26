@@ -390,6 +390,21 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
   Option(IbKS).None
 }
 ## Whether a declared type is a float, or a brand chain over one (`Meters := brand(f64)`): the class
+## The kernel scalar an element spelled `[s, s+n)` is: a scalar's name, or a brand of a whole word or a
+## function type (`ib_type_ks`). A narrower brand keeps the refusal, and so does a float.
+ib_elem_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
+  no : Option(IbKS) = ib_name_ks(src, s, n)
+  match no { Some(k) => { return no }; None => {} }
+  if ib_type_is_float(decls, src, s, n) { return Option(IbKS).None }
+  to : Option(IbKS) = ib_type_ks(decls, src, s, n)
+  match to { Some(k) => { if kty_bytes(k.ty) == 8 { return to } }; None => {} }
+  Option(IbKS).None
+}
+## The three spellings of a byte whose arrays are packed by every x86_64 emitter (#795).
+ib_spells_byte := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  nm := str_at((src + s), n)
+  nm == "u8" or nm == "i8" or nm == "bits8"
+}
 ## no selector passes in a register (#1728). The kernel type cannot tell, because the library declares
 ## `f64 := brand(bits64)` and `ib_type_ks` follows that brand to a 64-bit word. So the question goes to
 ## sema's scalar table at each name of the chain `ib_type_ks` walks.
@@ -3046,6 +3061,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             Some(sp) => {
               if ast::param_array_by_place(pm) or lower_layout::ex_is_array_lit(ae) { return Option(VRegId).Some(ib_arr_addr(bp, a, sp)) }
               cf := new_frame(ib_b_f(bp), a, ib_arr_bytes(ar), ar.stride)
+              if ar.stride < 8 { fn_set_agg_field(ib_b_f(bp)) }
               os := ib_arr_src(bp, a, sp)
               ib_copy_into(bp, a, cf, os, ib_arr_bytes(ar))
               return Option(VRegId).Some(ib_addr_obj(bp, a, cf))
@@ -7988,7 +8004,7 @@ ib_arr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize,
   if lower_layout::array_type_has_array_element(bv.src, ts, tn) { return Option(IbArr).None }
   es := lower_layout::arr_field_elem_span(bv.src, ts, tn)
   if es.n == 0 { return Option(IbArr).None }
-  ko : Option(IbKS) = ib_name_ks(bv.src, es.s, es.n)
+  ko : Option(IbKS) = ib_elem_ks(bv.decls, bv.src, es.s, es.n)
   mut k : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   match ko { Some(x) => { k = x }; None => { return Option(IbArr).None } }
   if word and kty_bytes(k.ty) != 8 { return Option(IbArr).None }
@@ -8173,16 +8189,18 @@ ib_arr_param_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Op
   if not ast::param_is_array(pm) or pm.pps == 0 { return Option(IbArr).None }
   ib_arr_ref_of(bp, a, pm.pps, pm.ts, pm.tl)
 }
-## `n` elements of the 8-byte kernel scalar spelled `[es, es+en)`, at its own stride.
+## `n` elements of the scalar spelled `[es, es+en)`, at its own stride: a word, or a byte spelled `u8`, `i8` or
+## `bits8`, the elements every x86_64 emitter packs one to a byte (#795). A byte array crosses in the word
+## its address is, but the twins' legacy frames hold it differently, so both sides stay legacy there
+## (`fn_set_agg_field`, set where one crosses).
 ib_arr_ref_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize, en : usize) -> Option(IbArr) {
   bv : IbB = deref(bp)
   if n == 0 or en == 0 { return Option(IbArr).None }
-  ko : Option(IbKS) = ib_name_ks(bv.src, es, en)
+  ko : Option(IbKS) = ib_elem_ks(bv.decls, bv.src, es, en)
   match ko {
     Some(k) => {
-      if kty_bytes(k.ty) != 8 { return Option(IbArr).None }
       stride := lower_layout::layout_elem_stride_bytes(bv.decls, bv.src, es, en, a)
-      if stride != 8 { return Option(IbArr).None }
+      if stride != usize(kty_bytes(k.ty)) or (stride != 8 and not ib_spells_byte(bv.src, es, en)) { return Option(IbArr).None }
       return Option(IbArr).Some(IbArr(n = n, ty = k.ty, sg = k.sg, stride = stride))
     }
     None => {}
@@ -8616,7 +8634,7 @@ ib_view_elem_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena,
   if ib_spells_str(src, es, en) {
     return Option(IbVEl).Some(IbVEl(ty = Kty.KNone, sg = Sgn.SgNone, stride = 16, es = es, en = en, utf8 = false, ek = IbEK.EkPair, di = 0))
   }
-  ko : Option(IbKS) = ib_name_ks(src, es, en)
+  ko : Option(IbKS) = ib_elem_ks(decls, src, es, en)
   mut k : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   match ko { Some(x) => { k = x }; None => { return Option(IbVEl).None } }
   stride := lower_layout::layout_elem_stride_bytes(decls, src, es, en, a)
@@ -13411,6 +13429,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
               ## address — the convention every legacy caller uses (`lower::emit_out_scalar_arg`, the twins'
               ## `*_emit_out_scalar_arg`) — and is bound as memory (`BdMemRef`): each read a `load` and
               ## each write a `store` through it when the source makes it, never a copy written back at
+                  if ar.stride < 8 { fn_set_agg_field(f) }
               ## exit, since another name may reach the same place meanwhile (Memory §5.7). The legacy wasm
               ## caller passes the value instead (#1692), so the function is marked and wasm keeps it
               ## legacy (`fn_place_scalar`). Its address taken (`ptr(x)`) and a float stay refused.
