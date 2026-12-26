@@ -2487,6 +2487,39 @@ run := fn(k : u64) -> u64 {
 main := fn() -> u64 { run(21) }
 EOF
 }
+## #1860: a local named like a mutable global of its module, scalar or array. Only `x86-legacy` answers the
+## global's value; the default route and the twins keep the two apart.
+issue1860_local_beside_module_mut_held_test() {
+  held_program issue1860_scalar 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+mut v : u64 = 5
+rd := fn() -> u64 {
+  mut v : u64 = 0
+  v = 40
+  v + 2
+}
+main := fn() -> u64 {
+  rd() + v - 5
+}
+EOF
+  held_program issue1860_array_global 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+mut v : [u64; 2] = [7, 7]
+rd := fn() -> u64 {
+  mut v : u64 = 0
+  v = 40
+  v + 2
+}
+main := fn() -> u64 { rd() + v[0] - 7 }
+EOF
+  held_program issue1860_array_local 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+mut v : u64 = 5
+rd := fn() -> u64 {
+  mut v : [u64; 2] = [0, 0]
+  v = [40, 2]
+  v[0] + v[1]
+}
+main := fn() -> u64 { rd() + v - 5 }
+EOF
+}
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
   run_twins_panic issue2287_panic_targets 'no way on'
@@ -21960,6 +21993,7 @@ issue993_qualified_print_body_held_test
 issue1756_alias_argument_type_held_test
 issue2347_alias_beside_same_name_held_test
 issue2490_string_in_value_loop_held_test
+issue1860_local_beside_module_mut_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
