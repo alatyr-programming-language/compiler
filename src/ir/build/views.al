@@ -7,8 +7,9 @@
 ##   - a view (`[str]`, `Slice(Slice(T))`): element `i` is a pair of its own, copied out when read.
 ## An aggregate element is taken only when its image is the WORD-tier one every x86_64 reader shares
 ## (`ib_agg_child_why`, IR-39), because a view carries no layout of its own: the function that made it may be
-## legacy. The twins' legacy emitters are not measured for these views, so a function that passes or takes
-## one is marked `fn_agg_field` and they keep it.
+## legacy. The twins' legacy emitters are not measured for these elements, so a function that steps such a run
+## (makes a view of a range, indexes one, iterates one, or calls for one) is marked `fn_agg_field` and they keep
+## it; one that only reads or passes on the pair is not.
 ##
 ## Also here: the view FIELD of a struct (`s.name : str`, `s.items : Slice(T)`), its pair at the field's place
 ## (Types §6.1), whatever place the struct has.
@@ -70,7 +71,7 @@ pub ib_pair_inner := fn(bp : ptr(mut IbB), in out a : rt::Arena, es : usize, en 
   if ib_spells_str(ib_b_src(bp), es, en) { return Option(IbVEl).Some(ib_str_el()) }
   ib_view_ty_el(bp, a, es, en)
 }
-## Mark the function when a view of `el` crosses a call in it (above).
+## Mark the function that steps a run of `el`, or has one from a call (above).
 pub ib_mark_view := fn(bp : ptr(mut IbB), el : IbVEl) {
   match el.ek {
     IbEK.EkScalar => {}
@@ -99,19 +100,23 @@ pub ib_view_fld := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : u
   }
   Option(IbVF).None
 }
-## The element layout of the field TYPE `[ts, ts+tn)` when it is a view the layout gives two words.
+## The element layout of the field TYPE `[ts, ts+tn)` when it is a view the layout gives two words. A run of
+## elements narrower than a word is none: the struct may come from or go to a legacy function, which steps
+## such a run by the word (`ir::view_is_narrow`), and no signature rule sees inside a struct.
 pub ib_view_fty := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(IbVEl) {
   src := ib_b_src(bp)
   full : IbSpan = ib_type_span_full(src, ts, tn)
   if not ib_spells_str(src, full.s, full.n) and lower_layout::view_elem_span(src, full.s, full.n).n == 0 { return Option(IbVEl).None }
   if lower_layout::field_words(ib_b_decls(bp), src, full.s, full.n, 1, a) != 2 { return Option(IbVEl).None }
-  ib_view_ty_el(bp, a, full.s, full.n)
+  eo : Option(IbVEl) = ib_view_ty_el(bp, a, full.s, full.n)
+  match eo { Some(el) => { if not el.utf8 and el.stride < 8 { return Option(IbVEl).None } }; None => {} }
+  eo
 }
 ## Does a view field of type `[ts, ts+tn)` have the image a legacy x86_64 reader shares: the pair over a run
 ## whose stride every emitter agrees on (`str` bytes, or elements of whole words)?
 pub ib_view_fld_crosses := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> bool {
   eo : Option(IbVEl) = ib_view_fty(bp, a, ts, tn)
-  match eo { Some(el) => { el.utf8 or el.stride >= 8 }; None => { false } }
+  match eo { Some(el) => { true }; None => { false } }
 }
 ## The struct type of the place expression `b`. Asking emits nothing.
 pub ib_place_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbSt) {
@@ -241,6 +246,7 @@ ib_view_elem_addr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), 
   wo : Option(IbVObj) = ib_view_value(bp, a, b, Option(IbVEl).None)
   match wo {
     Some(w) => {
+      ib_mark_view(bp, ib_vobj_el(w))
       mut iv : VRegId = VRegId(0)
       x : IbIx = ib_index(bp, a, ix)
       match x {

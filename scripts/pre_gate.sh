@@ -20,6 +20,8 @@
 #   fixture no e2e row names is judged by CORPUS MANIFEST and FIXTURE EXPECT, which it does not run
 #   (an added or modified one by the FIXTURE PRECHECK below): it is named as theirs, and when no
 #   selected fixture has a row, no e2e runs (#1294);
+# - with every row, `env_size_test` runs one part of its four (the others repeat the same self-build) unless
+#   src/cli.al, src/driver.al, the runtime or the test itself changed; NOT RUN names the parts left out;
 # - the sweep of each backend whose emitter changed (`src/aarch64*` a64, `src/riscv64*` rv64,
 #   `src/wat*` wasm); all three for any other compiler change except the x86-only emit files that
 #   scripts/sweeps.sh also exempts; none for a `lib/`- or `test/`-only change (the full gate runs them);
@@ -85,6 +87,19 @@ pre_gate_plan() {
   [ "$rv64" = 0 ] || echo "sweep rv64"
   [ "$wasm" = 0 ] || echo "sweep wasm"
   [ "$selftest" = 0 ] || echo "selftest"
+}
+
+## The rows an `e2e all` plan leaves to the full gate, pure: changed paths on stdin, `!<row>` lines for
+## ALATYR_E2E_FILTER_FILE out. `env_size_test` repeats ONE self-build eight times for confidence, in four parts,
+## and the four were half of the suite's row-seconds (1414 of 2920 s, omen, 2026-12-26). Part 1 (every other check
+## of that script and two of the builds) stays; parts 2-4 stay too when the change reaches the spawn path or the
+## test.
+pre_gate_e2e_left() {
+  local f
+  while IFS= read -r f; do
+    case "$f" in src/cli.al|src/cli/*|src/driver.al|src/rt.al|src/rt/*|src/host.al|scripts/env_size_test.sh|scripts/e2e.sh) return 0 ;; esac
+  done
+  printf '!ext_test env_size_test part-%s-of-4\n' 2 3 4
 }
 
 ## Whether this run builds (or reuses) a Stage1, pure (#2078): $1 the e2e plan after the row selection,
@@ -227,6 +242,16 @@ pre_gate_self_test() {
   t 'a gate script: the gate self-test, no e2e' 'scripts/queue.sh' 'e2e none selftest '
   t 'the lane skill: the gate self-test' '.agents/skills/alatyr-lane/SKILL.md' 'e2e none selftest '
   t 'another skill: nothing' '.agents/skills/alatyr-integrate/SKILL.md' 'e2e none '
+  # The rows an `e2e all` plan leaves to the full gate: the repeated self-builds, unless the change reaches them.
+  left() { got="$(printf '%s\n' $2 | pre_gate_e2e_left | grep -c .)"
+           if [ "$got" = "$3" ]; then echo "  ok   e2e left: $1"; else echo "  FAIL e2e left: $1: got $got rows want $3"; bad=1; fi; }
+  left 'a lowering change: three repeats' 'src/lower.al test/x.al' 3
+  left 'the spawn path: none' 'src/lower.al src/cli.al' 0
+  left 'the runtime: none' 'src/rt.al' 0
+  left 'the test itself: none' 'scripts/env_size_test.sh' 0
+  got="$(printf 'src/x.al\n' | pre_gate_e2e_left | sed 's/^!//' | grep -xFf - "$ROOT/scripts/e2e.sh" | sort -u | grep -c .)"
+  if [ "$got" = 3 ]; then echo "  ok   e2e left: each is a row of the real table"
+  else echo "  FAIL e2e left: $got of 3 are rows of scripts/e2e.sh"; bad=1; fi
   # Whether a Stage1 is built (#2078): only when a planned stage runs one or one of its inputs changed.
   s1() { got="$(printf '%s\n' $4 | pre_gate_stage1_need "$2" "$3")"
          if [ "$got" = "stage1 $5" ]; then echo "  ok   stage1: $1"; else echo "  FAIL stage1: $1: got '$got' want 'stage1 $5'"; bad=1; fi; }
@@ -425,7 +450,12 @@ if [ "$e2e" != none ]; then
   if [ "$e2e" = rows ]; then
     ALATYR_E2E_REBUILD=stale ALATYR_E2E_FILTER_FILE="$LOG/fixtures" bash scripts/e2e.sh > "$LOG/e2e.log" 2>&1
   else
-    ALATYR_E2E_REBUILD=stale bash scripts/e2e.sh > "$LOG/e2e.log" 2>&1
+    pre_gate_e2e_left < "$LOG/changed" > "$LOG/e2e_left"
+    if [ -s "$LOG/e2e_left" ]; then
+      ALATYR_E2E_REBUILD=stale ALATYR_E2E_FILTER_FILE="$LOG/e2e_left" bash scripts/e2e.sh > "$LOG/e2e.log" 2>&1
+    else
+      ALATYR_E2E_REBUILD=stale bash scripts/e2e.sh > "$LOG/e2e.log" 2>&1
+    fi
   fi
   rc=$?
   grep -E '^(FAIL|\*\*\* e2e)' "$LOG/e2e.log" | head -30
@@ -444,6 +474,7 @@ covered='E2E|SWEEPS'; [ "$selftest" = 0 ] || covered="$covered|FULL GATE SELF-TE
 [ "$precheck" = 0 ] || covered="$covered|FIXTURE PRECHECK"
 not_run="$(pre_gate_headings < scripts/full.sh | grep -vxE "$covered" | sed 's/ /_/g' | tr '\n' ' ')"
 [ "$e2e" = all ] || not_run="E2E(rest) $not_run"
+[ ! -s "$LOG/e2e_left" ] || not_run="E2E($(sed 's/^!ext_test //' "$LOG/e2e_left" | tr ' \n' '_,' | sed 's/,$//')) $not_run"
 for s in a64 rv64 wasm; do case " $sweeps " in *" $s "*) ;; *) not_run="sweep:$s $not_run" ;; esac; done
 # A skipped Stage1 is said by name (#2078): the base's Stage1, which no planned stage needed.
 [ "$stage1" = need ] || not_run="STAGE1(no_src/package.al/seed_change,_no_stage_uses_it) $not_run"
