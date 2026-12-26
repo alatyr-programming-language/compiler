@@ -346,7 +346,7 @@
 # #1992, for the types whose layout the IR builder now decides: struct, enum, view and array elements of arrays
 # and views, raw unions, tuples and fixed arrays as parameters and results, function values, slice variadics,
 # aggregates out of `bitcast`, literals without an annotation. Measured natively with this change's own compiler
-# (`scripts/ir_census.sh --gate --targets`), with main ea2d893d merged, which #2523 and #2527 brought below its own ceilings
+# (`scripts/ir_census.sh --gate --targets`), with main 60d3e920 merged, which #2523 and #2527 brought below its own ceilings
 # too: lib 349 -> 248, corpus 1469 -> 1174, pilots 56 -> 41, refused 318 -> 314; src does not move.
 src=39
 lib=248
