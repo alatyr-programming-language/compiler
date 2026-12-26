@@ -176,7 +176,7 @@ ib_ref_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usi
       eo : Option(IbVEl) = ib_view_ty_el(bp, a, rts, rtn)
       match eo { Some(el) => { if ib_vel_agg(el) or (ib_vel_pair(el) and el.di != 0) { return eo } }; None => {} }
     }
-    BdNone | BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdView | BdStr => {}
+    BdNone | BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdView | BdStr | BdFn => {}
   }
   Option(IbVEl).None
 }
