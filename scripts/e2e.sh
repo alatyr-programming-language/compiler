@@ -8822,6 +8822,23 @@ f := fn(v : V) -> u64 { match v { V.N => { 0 } ; V.A(x) => { x.a + x.b } } }
 main := fn() -> u64 { s := S(a = 5, b = 6) ; f(V.A(s)) }
 EOF
 }
+## #1402 (Comptime §3.3, Types §4.5): the receiver's type is read from a field, a `match` payload, a parameter and an alias.
+issue1402_ufcs_receiver_type_held_test() {
+  held_program issue1402_i1 42 x86_64 <<'EOF'
+vec := alloc::vec
+sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+H := struct { items : vec::Vec(u64) }
+main := fn() -> u64 {
+  r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, 0 - 1), 0)
+  mut ar := arena_over(unchecked bitcast(ptr(mut bits8), bitcast(usize, r)), 65536)
+  h := H(items = vec::new(u64, ptr(ar)))
+  mut v := h.items
+  s0 := v.push(40)
+  s1 := v.push(2)
+  c1 : u64 = vec::at(u64, ptr(v), 1)
+  if c1 != 2 { return 100 }
+  42
+}
 EOF
   held_program issue1402_i2 42 x86_64 <<'EOF'
 vec := alloc::vec
@@ -17927,8 +17944,9 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
-## #1172, #1925: values that kept the wrong size, type or bound in one position.
+## #1172, #1402, #1925: values that kept the wrong size, type or bound in one position.
 issue1172_foreign_struct_payload_held_test
+issue1402_ufcs_receiver_type_held_test
 issue1925_for_over_container_held_test
 ## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
 ## legacy x86_64 emitter checks neither.
