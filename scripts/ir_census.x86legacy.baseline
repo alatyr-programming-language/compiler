@@ -343,7 +343,7 @@
 # lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
 # programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
 src=39
-lib=349
-corpus=1469
+lib=248
+corpus=1438
 pilots=56
 refused=318
