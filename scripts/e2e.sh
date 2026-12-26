@@ -7518,6 +7518,131 @@ EOF
   check_ir_took ir_agg_eq_own main
 }
 
+## #1992 (Types §6.4, Stdlib appendix §3.5): views whose elements are structs or enums. Generated here: the twins
+## refuse the programs with a trap, and x86_64's legacy emitter copies a wrong element for `whole`.
+ir_view_agg_held_test() {
+  local d="$T/ir_view_agg_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_agg_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_agg.al" <<'EOF'
+## Views of struct and enum elements: over an array, as parameters and results, of a view, in a `for`.
+P := struct { x : u64, y : u64, z : u64 }
+In := struct { a : u64, b : u64 }
+Q := struct { k : u64, i : In }
+E := enum { Two(u64, u64), One(u64), None0 }
+G := [P(x = 1, y = 2, z = 3), P(x = 4, y = 5, z = 6), P(x = 7, y = 8, z = 9)]
+sum_ix := fn(s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  mut i : usize = 0
+  while i < s.len { t = t + s[i].x + s[i].z; i = i + 1 }
+  t
+}
+sum_for := fn(s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  for p in s { t = t + p.y }
+  t
+}
+tail := fn(s : Slice(P)) -> Slice(P) { s[1..s.len] }
+whole := fn(s : Slice(P), i : usize) -> P { s[i] }
+deepq := fn(s : Slice(Q)) -> u64 {
+  mut t : u64 = 0
+  for q in s { t = t * 10 + q.i.b }
+  t + s[1].i.a
+}
+en := fn(s : Slice(E)) -> u64 {
+  mut t : u64 = 0
+  for i in 0..s.len {
+    match s[i] {
+      E::Two(p, q) => { t = t + p * q }
+      E::One(p) => { t = t + p }
+      E::None0 => { t = t + 100 }
+    }
+  }
+  t
+}
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2, z = 3), P(x = 4, y = 5, z = 6), P(x = 7, y = 8, z = 9)]
+  n : usize = 3
+  v := ps[1..3]
+  if v.len != 2 { return 1 }
+  if v[0].x != 4 { return 2 }
+  if sum_ix(ps[0..n]) != 30 { return 3 }
+  if sum_for(v) != 13 { return 4 }
+  w := tail(ps[0..3])
+  if w.len != 2 or w[1].z != 9 { return 5 }
+  o := whole(w, 0)
+  if o.y != 5 { return 6 }
+  qs := [Q(k = 1, i = In(a = 2, b = 3)), Q(k = 4, i = In(a = 5, b = 6))]
+  if deepq(qs[0..2]) != 41 { return 7 }
+  es := [E.One(5), E.Two(3, 4), E.None0]
+  if en(es[0..3]) != 117 { return 8 }
+  if en(es[1..n]) != 112 { return 9 }
+  if sum_for(tail(tail(ps[0..3]))) != 8 { return 10 }
+  42
+}
+EOF
+  cat > "$d/ir_view_agg_oob.al" <<'EOF'
+P := struct { x : u64, y : u64 }
+get := fn(s : Slice(P), i : usize) -> u64 { s[i].y }
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)]
+  if get(ps[0..2], 1) != 4 { return 1 }
+  get(ps[0..2], 2)
+}
+EOF
+  cat > "$d/ir_view_agg_shadow.al" <<'EOF'
+P := struct { x : u64, y : u64 }
+Q := struct { x : u64, y : u64, z : u64 }
+pick := fn(s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  for s in s { t = t * 10 + s.y }
+  if true { s := 7; t = t + u64(s) }
+  t + s[0].x
+}
+inner := fn() -> u64 {
+  a := [Q(x = 1, y = 2, z = 3), Q(x = 4, y = 5, z = 6)]
+  mut t : u64 = 0
+  for i in 0..usize(2) {
+    v := a[i..2]
+    for q in v { t = t + q.z }
+    if true { v := a[0..1]; t = t + v[0].y * 100 }
+    t = t + v.len
+  }
+  t
+}
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2), P(x = 3, y = 4)]
+  if pick(ps[0..2]) != 32 { return 1 }
+  if inner() != 418 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_view_agg_gen.al" <<'EOF'
+P := struct { x : u64, y : u64 }
+last := fn(T : type, k : T, s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  for p in s { t = t + p.x }
+  t + s[s.len - 1].y
+}
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2), P(x = 3, y = 4)]
+  if last(u8, u8(1), ps[0..2]) != 8 { return 1 }
+  if last(bool, true, ps[0..1]) != 3 { return 2 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_view_agg 42
+  check_ir_took ir_view_agg sum_ix sum_for tail whole deepq en main
+  ir_cross ir_view_agg 42 sum_ix deepq
+  ir_cross ir_view_agg 42 sum_for tail en
+  run ir_view_agg_oob 132
+  check_ir_took ir_view_agg_oob get main
+  run ir_view_agg_shadow 42
+  check_ir_took ir_view_agg_shadow pick inner main
+  run ir_view_agg_gen 42
+}
+
 ir_deep_places_held_test() {
   local d="$T/ir_deep_places_held_test"
   rm -rf "$d"
@@ -11884,6 +12009,7 @@ deref_store_branch_held_test
 ir_defer_held_test
 ir_agg_eq_held_test
 ir_deep_places_held_test
+ir_view_agg_held_test
 check_ir_took ir_defer_exits note take fall value spin nest main
 check_ir_took ir_comptime_if_facts fact konst loops main
 check_ir_took ir_fn_value narrow pair loops lam main

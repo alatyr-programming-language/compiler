@@ -249,7 +249,7 @@ ae_comp := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut F
       eo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, vw.s, vw.n)
       match eo {
         Some(el) => {
-          if ib_vel_pair(el) { return false }
+          if kty_eq(el.ty, Kty.KNone) { return false }
           ae_view(bp, a, x, y, off + vw.off, el, lx)
           return true
         }
