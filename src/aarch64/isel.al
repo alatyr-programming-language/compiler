@@ -867,6 +867,7 @@ pub a64_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf,
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
   match si {
     SiBuilt(f) => {
+      if ir::fn_has_float(f) { return false }
       d : Decl = deref(lower_ctx::decl_get(decls, di))
       fo := ir::frame_place(f, ia, 16 + ir::fn_nvregs(f) * 8)
       x := SaX(f = f, p = p, src = src, decls = decls, fid = SA_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo)

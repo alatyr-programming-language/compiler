@@ -50,7 +50,7 @@ pub ib_run_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
 ## Is `[s, s+n)` a scalar of 64 bits, not a float?
 tr_word := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   ko : Option(IbKS) = ib_elem_ks(decls, src, s, n)
-  match ko { Some(k) => { kty_bytes(k.ty) == 8 }; None => { false } }
+  match ko { Some(k) => { kty_bytes(k.ty) == 8 and not kty_is_float(k.ty) }; None => { false } }
 }
 ## The object a call receives such a result in: `w` words, no struct or enum.
 pub ib_run_st := fn(w : usize) -> IbSt { IbSt(di = IB_TUP_DI, s = 0, n = 0, size = w * 8, align = 8) }

@@ -4,8 +4,8 @@
 ##   * `sum8`, `pick`: called by IR-built functions only;
 ##   * `outer` calls `inner`: a caller with a narrow view in its own signature counts when it is emitted
 ##     once itself;
-##   * `both`: `leg`, which holds a float on purpose, is legacy, so `both` keeps its legacy body, and so
-##     does `under`, which that body calls.
+##   * `both`: `leg` converts a float to `f32` and back on purpose, which the shared IR does not build, so
+##     it is legacy and `both` keeps its legacy body, and so does `under`, which that body calls.
 ## A name in a comment, as here, is no caller: `sum8(xs)`.
 sum8 := fn(xs : Slice(u8)) -> u64 {
   mut t : u64 = 0
@@ -19,8 +19,9 @@ under := fn(xs : Slice(u8)) -> u64 { u64(xs[2]) }
 both := fn(xs : Slice(u8)) -> u64 { under(xs) + 1 }
 leg := fn() -> u64 {
   f : f64 = 0.5
+  g : f64 = f64(f32(f))
   b : [u8; 3] = [7, 8, 9]
-  if f > 1.0 { 0 } else { both(b[0..3]) }
+  if g > 1.0 { 0 } else { both(b[0..3]) }
 }
 viab := fn() -> u64 {
   b : [u8; 3] = [7, 8, 20]

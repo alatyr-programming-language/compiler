@@ -342,6 +342,7 @@ ir_emit_div_guard := fn(rok : usize, rov : i64, signed : bool) {
 ## vs unsigned (`jnc`), matching the text path where `ovf_narrow`/pointer are both false. A literal-`0`
 ## LEFT operand skips the guard only where `ir::zero_left_no_overflow` says so, exactly as the text path.
 ir_lower_bin := fn(be : ptr(Expr), op : u8, l : ptr(Expr), r : ptr(Expr), cx : ptr(LCtx), unch : bool) -> IROperand {
+  lower_layout::ir_refuse_float_op(be, l, r, cx.src)
   ## e3 (in parts): `/ %` read sema's record of the operator; `+ - *` now ask it first and keep the
   ## shape verdict only where the record is `VsNotInt` (#943).
   dsigned := if op == 19 or op == 29 { lower_layout::ir_arith_signed(be, l, r, cx.src) } else if op == 16 or op == 17 or op == 18 { lower_layout::ir_arith_signed_or(be, shape_is_signed_expr(l, cx) or shape_is_signed_expr(r, cx)) } else { false }
@@ -474,6 +475,7 @@ ir_lower_cond := fn(c : ptr(Expr), lfalse : usize, cx : ptr(LCtx), unch : bool) 
     }
     Expr::Bin(op, l, r) => {
       if op == 20 or op == 24 or op == 25 or op == 26 or op == 27 or op == 28 {
+        lower_layout::ir_refuse_float_op(c, l, r, cx.src)
         lo := ir_to_reg(ir_lower_expr(l, cx, unch))
         ro := ir_lower_expr(r, cx, unch)
         ordering := op == 24 or op == 25 or op == 26 or op == 27

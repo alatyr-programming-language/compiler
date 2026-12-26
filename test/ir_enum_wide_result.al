@@ -89,3 +89,4 @@ main := fn() -> u64 {
   42
 }
 ## expect: run 42
+## The `ir_cross` row in scripts/e2e.sh keeps the legacy side legacy once the shared IR builds a float local.

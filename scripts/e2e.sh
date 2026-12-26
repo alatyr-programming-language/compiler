@@ -993,11 +993,11 @@ check_large_source() {
 check_ir_build() {
   local out="$T/ir_golden.out" rep="$T/ir_build.out" rc g ok=1
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  for g in ig_arith ig_logic ig_flow ig_shift ig_call ig_litfold ig_sys ig_agg ig_place ig_aggret ig_aggwhy ig_notyet ig_callwhy ig_asgwhy; do
+  for g in ig_arith ig_logic ig_flow ig_shift ig_call ig_litfold ig_sys ig_agg ig_place ig_aggret ig_aggwhy ig_notyet ig_callwhy ig_asgwhy ig_float; do
     grep -q "^ok   golden $g: " "$out" || ok=0
   done
-  if [ "$rc" = 0 ] && [ "$ok" = 1 ] && [ "$(grep -c '^ok   golden ' "$out")" = 14 ]; then
-    echo "ok   ir golden builds: 14 programs built, verified and printed exactly as reviewed"
+  if [ "$rc" = 0 ] && [ "$ok" = 1 ] && [ "$(grep -c '^ok   golden ' "$out")" = 15 ]; then
+    echo "ok   ir golden builds: 15 programs built, verified and printed exactly as reviewed"
   else
     echo "FAIL ir golden builds: rc=$rc"; grep -E '^(FAIL|ok   golden)' "$out" | head -15 | sed 's/^/     /'; fail=1
   fi
@@ -1146,7 +1146,7 @@ EOF
   ## or a struct laid out one word per field (IR-37: narrow fields too, `word`, and a narrow field written
   ## through the pointer, `fieldw`), is built. The parent refused it as a bare `expr Deref`. Every other
   ## cause names its own refusal: a byte-layout or `@packed` struct (`tier`, `packed`), an enum the
-  ## builder does not lay out (a floating-point component), a scalar narrower than a word. IR-38 (#1786): a pointer
+  ## builder does not lay out (an array component), a scalar narrower than a word. IR-38 (#1786): a pointer
   ## with no spelled type (a payload binding) takes the pointee sema recorded for the `deref` node, so
   ## `recorded` is built. IR-39 (#1786): a struct with an enum field of scalar components (`nested`) is
   ## built; a sub-word scalar inside a nested struct (`nestn`), an enum field whose payload is an
@@ -1155,7 +1155,7 @@ EOF
   local dw="$T/ir_deref_why.al"
   cat > "$dw" <<'EOF'
 P := struct { a : u64, b : [u8; 2] }
-U := enum { A(f64), B }
+U := enum { A([u16; 3]), B }
 Q := enum { A, B(u64) }
 tier := fn(p : ptr(P)) -> u64 {
   v : P = deref(p)
@@ -1354,7 +1354,7 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 31 passed, 0 failed' "$out" \
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 47 passed, 0 failed' "$out" \
     && [ "$(grep -c '^ok   planted #' "$out")" = 14 ]; then
     echo "ok   ir --self-test: storage, verify, print, 14 planted violations each refused by its rule"
   else
@@ -1528,16 +1528,17 @@ check_trap_names() {
 # writes nothing extra. On the parent compiler fd 97 receives nothing.
 # From IR slice 1c a function the shared IR builds is selected from its IR on the twins, where every
 # signedness is sema's and no emitter decides one by shape, so the legacy aarch64 emitter reports only
-# the functions it still emits. The probe's `main` keeps a FLOAT local (`w : f64`, slice 8's — outside
-# what the builder takes) so the builder refuses it and the legacy emitter's report stays exercised.
-# It was a fixed array until slice 3c and an enum local until slice 4a taught the builder each: the
+# the functions it still emits. The probe's `main` calls a slice variadic (`v(1, 2)`, outside what the
+# builder takes) so the builder refuses it and the legacy emitter's report stays exercised. It was a
+# fixed array until slice 3c, an enum local until slice 4a and a float local until slice 8: the
 # anchor must name a construct no landed slice builds, and moves to a later slice's construct when one
 # lands.
 check_sign_census() {
   local d="$T/sign_census" rc
   mkdir -p "$d"
-  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w : f64 = 1.0' '  a : i64 = f()' \
-    '  x : i64 = (0 - 7) % 9' '  q := a / 7' '  u : u64 = 5' '  if u < 3 { return 1 }' '  if x < 0 { return 42 }' '  7' '}' > "$d/p.al"
+  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w := v(1, 2)' '  a : i64 = f()' \
+    '  x : i64 = (0 - 7) % 9' '  q := a / 7' '  u : u64 = 5' '  if u < 3 { return 1 }' '  if x < 0 { return 42 }' '  7' '}' \
+    'v := fn(xs : ...u64) -> u64 { u64(xs.len()) }' > "$d/p.al"
   "$CC" "$d/p.al" > "$d/x86.s" 2>/dev/null 97> "$d/x86.rows"; rc=$?
   "$CC" aarch64 "$d/p.al" > /dev/null 2>/dev/null 97> "$d/a64.rows"
   "$CC" "$d/p.al" > "$d/x86_closed.s" 2>/dev/null
@@ -5426,7 +5427,7 @@ param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("
 conv_char_alias|matched no renderer|Ch := base::char::char\nC := brand(Ch)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
 param_char_alias|matched no renderer|char := base::char::char\nC := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C('x'))\n  42\n}\n
 param_bool_alias|matched no renderer|bool := base::bool::bool\nC := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
-clash|stored differently|main := fn() -> u64 {\n  h : f64 = 1.5\n  if h < 1.0 { return 1 }\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
+clash|stored differently|note := fn() { }\nmain := fn() -> u64 {\n  defer note()\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
 EOF
 }
 
@@ -8106,7 +8107,8 @@ check_ir_took() { # name, fn...
 }
 
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
-## read by the other. The scratch copy gives each of them a float local, which the shared IR refuses; a
+## read by the other. The scratch copy gives each of them a call of a slice variadic, which the shared IR
+## refuses (a float local did, until slice 8 built one); a
 ## named function that is selected from the IR all the same fails the row, for it would cross nothing.
 ir_cross() { # name, want, fn...
   local name="$1" want="$2" d="$T/ir_cross" f src out sel got
@@ -8115,9 +8117,9 @@ ir_cross() { # name, want, fn...
   src="$d/$name.al"; out="$d/$name.out"
   awk -v names="$*" '
     BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
-    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy : f64 = 0.5\n "); done++ }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  zz_legacy := zz_count(1)\n "); done++ }
     { print }
-    END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
+    END { print "zz_count := fn(xs : ...u64) -> u64 { u64(xs.len()) }"; exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
   "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
   [ -n "$sel" ] || { echo "FAIL $name(ir-cross): nothing selected from the IR"; fail=1; return; }
   for f in "$@"; do
@@ -10479,7 +10481,8 @@ ow := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k, y = 4)) }
 oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
 gy := fn(w : W) -> i64 { w.y }
 main := fn() -> u64 {
-  z : f64 = 1.0
+  z0 : f64 = 1.0
+  z : f64 = f64(f32(z0))
   if z > 2.0 { return 9 }
   $q
   42
@@ -10503,7 +10506,8 @@ EOF
 V := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64 }
 wide := fn(k : u64) -> Result(V, u8) { Result(V, u8).Ok(V(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = k)) }
 main := fn() -> u64 {
-  z : f64 = 1.0
+  z0 : f64 = 1.0
+  z : f64 = f64(f32(z0))
   if z > 2.0 { return 9 }
   $q
   if w.h != 8 { return 1 }
@@ -10552,7 +10556,8 @@ ow := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k, y = 4)) }
 os := fn(k : i64) -> Result(i64, u8) { Result(i64, u8).Ok(k) }
 oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
 main := fn() -> u64 {
-  z : f64 = 1.0
+  z0 : f64 = 1.0
+  z : f64 = f64(f32(z0))
   if z > 2.0 { return 9 }
   if not ow(3).is_ok() or ow(3).is_err() { return 1 }
   if os(-3).unwrap() != -3 or os(-3).unwrap_or(4) != -3 { return 2 }
@@ -11134,6 +11139,305 @@ issue324_nested_array_param_test() {
   run_x86 issue324_array_1d_control 42
 }
 
+## #1992: an `f32` in memory is four bytes to the shared IR and an `f64` to the legacy emitter, so a type
+## that holds one never crosses between them, wherever its declaration breaks a line (Grammar §2.4: a
+## newline after `:=` does not end the line, and one before it continues it). `l_*` calls the slice-variadic
+## `count`, so it is legacy-emitted; `i_*` is IR-built, or legacy with every place it shares.
+ir_f32_decl_lines_test() {
+  local d="$T/ir_f32_decl_lines" k decl
+  local E2E_TEST="$d"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_f32_decl_lines: scratch"; fail=1; return; }
+  for k in struct_next comment_next brace_next name_next member_next alias_next tab_next; do
+    case "$k" in
+      struct_next) decl=$'M :=\n  struct { v : f32, n : u64 }' ;;
+      comment_next) decl=$'M := # the record (\n  struct { v : f32, n : u64 }' ;;
+      brace_next) decl=$'M := struct\n{ v : f32, n : u64 }' ;;
+      name_next) decl=$'M\n  := struct { v : f32, n : u64 }' ;;
+      member_next) decl=$'E :=\n\n  f32\nM := struct { v : E, n : u64 }' ;;
+      alias_next) decl=$'Base := struct { v : f32, n : u64 }\nM :=\n  Base' ;;
+      tab_next) decl=$'M\t:=\t\n\tstruct\t{ v\n : f32, n : u64 }' ;;
+    esac
+    printf '%s\n' "$decl" \
+      'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
+      'l_take := fn(m : M) -> f32 { if count(1) != 1 { return 0.0 }  m.v + 1.0 }' \
+      'l_give := fn(a : f32) -> M { M(v = a, n = count(1, 2)) }' \
+      'i_take := fn(a : f32) -> f32 { l_take(M(v = a, n = 3)) }' \
+      'i_give := fn(a : f32) -> M { M(v = a, n = 9) }' \
+      'i_read := fn(a : f32) -> f32 { m := l_give(a)  m.v }' \
+      'main := fn() -> u64 {' \
+      '  if i_take(4.0) != 5.0 { return 1 }' \
+      '  if i_read(2.5) != 2.5 { return 2 }' \
+      '  if l_take(i_give(1.5)) != 2.5 { return 3 }' \
+      '  if count(1) != 1 { return 4 }' \
+      '  m := i_give(0.5)' \
+      '  if m.v != 0.5 or m.n != 9 { return 5 }' \
+      '  42' \
+      '}' > "$d/ir_f32_decl_$k.al"
+    run_x86 "ir_f32_decl_$k" 42
+  done
+  cat > "$d/ir_f32_decl_enum_next.al" <<'EOF'
+F :=
+  enum { A
+    (f32), B }
+count := fn(xs : ...u64) -> u64 { u64(xs.len()) }
+l_s := fn(m : F) -> f32 { if count(1) != 1 { return 0.0 }  match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
+i_c := fn(a : f32) -> f32 { l_s(F.A(a)) }
+main := fn() -> u64 { if i_c(4.0) == 5.0 { return 42 }  1 }
+EOF
+  run_x86 ir_f32_decl_enum_next 42
+}
+
+## #1992: the legacy emitter reads a float operand in a few shapes only (`lower::is_float_expr`). Sema
+## records a float in every shape, so one the emitter does not read is refused at its line. Before, it
+## was computed as an integer over the bits: `9.0 - 3.0 > 2.0` was false.
+legacy_float_operand_test() {
+  local d="$T/legacy_float_operand" i=0 e
+  local E2E_TEST="$d"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL legacy_float_operand: scratch"; fail=1; return; }
+  while IFS= read -r e; do
+    i=$((i + 1))
+    printf '%s\n' \
+      'P := struct { x : f64, y : f64 }' \
+      'A := struct { s : u64, r : [f64; 3], p : P }' \
+      'probe := fn(a : A, ps : [P; 2], q : ptr(P), xs : Slice(P), i : usize, k : f64) -> u64 {' \
+      "  $e" \
+      '  1' \
+      '}' \
+      'main := fn() -> u64 {' \
+      '  p := P(x = 2.0, y = 9.0)' \
+      '  ps : [P; 2] = [p, P(x = 3.0, y = 4.0)]' \
+      '  probe(A(s = 1, r = [2.0, 3.0, 9.0], p = p), ps, ptr(p), ps[0..2], 1, 0.0)' \
+      '}' > "$d/legacy_float_$i.al"
+    legacy_reject_has "legacy_float_$i" "does not read this expression as a floating-point value at $d/legacy_float_$i.al:4:"
+  done <<'EOF'
+if a.r[2] - a.r[1] > a.r[0] { return 42 }
+if a.r[2] > a.r[1] { return 42 }
+if a.r[2] >= a.r[i] { return 42 }
+if a.r[2] == a.r[i] { return 42 }
+if a.r[2] != a.r[i] { return 42 }
+if a.r[2] + a.r[1] > k { return 42 }
+if a.r[2] * a.r[i] > k { return 42 }
+if a.r[2] / a.r[1] > k { return 42 }
+if a.p.y < a.p.x { return 42 }
+if ps[i].y - ps[0].x < ps[i].x { return 42 }
+if xs[i].y / xs[0].x < k { return 42 }
+if deref(q).y < deref(q).x { return 42 }
+if -a.r[1] < k { return 42 }
+return u64(a.r[2])
+return u64(deref(q).y)
+EOF
+  ## The read-only cell of a float constant (#1706) holds its bits, also when it is written as an integer.
+  printf '%s\n' \
+    'Y : f64 = 3' \
+    'W : f64 = 2.5' \
+    'mut M : f32 = 1.5' \
+    'rd := fn(p : ptr(f64)) -> f64 { deref(p) }' \
+    'rs := fn(p : ptr(f32)) -> f32 { deref(p) }' \
+    'main := fn() -> u64 {' \
+    '  if rd(ptr(Y)) != 3.0 { return 1 }' \
+    '  if rd(ptr(W)) != 2.5 { return 2 }' \
+    '  if rs(ptr(M)) != 1.5 { return 3 }' \
+    '  42' \
+    '}' > "$d/legacy_float_ro_cell.al"
+  run_x86 legacy_float_ro_cell 42
+  ## `area` has an IR-built copy and a legacy one, and the legacy one cannot read the payload `r`. With no
+  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `count` takes a slice-variadic,
+  ## so its caller `l_area` is legacy: there the operation is refused.
+  local shape='Shape := enum { Circle(f32), Empty }
+area := fn(s : Shape) -> f32 { match s { Circle(r) => { r * r * 3.0 }; Empty => { 0.0 } } }
+twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
+  printf '%s\n' "$shape" \
+    'main := fn() -> u64 { if twice(Shape.Circle(2.0)) == 24.0 { return 42 }  1 }' > "$d/legacy_float_copy_unused.al"
+  run_x86 legacy_float_copy_unused 42
+  printf '%s\n' "$shape" \
+    'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
+    'l_area := fn(s : Shape) -> u64 { if count(1) != 1 { return 2 }  if twice(s) == 24.0 { return 42 }  1 }' \
+    'main := fn() -> u64 { l_area(Shape.Circle(2.0)) }' > "$d/legacy_float_copy_used.al"
+  build_reject_has legacy_float_copy_used "does not read this expression as a floating-point value at $d/legacy_float_copy_used.al:2:"
+}
+
+## #1992, slice 8: float programs the shared IR answers right on x86_64 and every legacy emitter, so each
+## twin, answers wrongly without a word (#2440): an `f32` kept as an `f64`, `-x` of a zero, `u64` converted as
+## signed, a NaN from a `bitcast` equal to itself, an integer taken out of `unchecked (float)`. A fixture
+## in test/ would add those answers to the corpus of four targets, so the programs are generated here, for
+## x86_64 alone. They become fixtures when #2440 is fixed. `check_ir_took` holds each to the IR route.
+ir_float_wrong_test() {
+  local d="$T/ir_float_wrong"
+  local E2E_TEST="$d"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_float_wrong: scratch"; fail=1; return; }
+  cat > "$d/ir_float_core.al" <<'EOF'
+## #1992: the float values the legacy x86_64 path answers differently from Concurrency §7. It carries an
+## `f32` as an `f64`, so no `f32` operation rounds at `f32`; and it computes `-x` as `0 - x`, which is
+## +0.0 for `x` = +0.0. The shared IR operates at the operand's own format and negates by the sign bit.
+main := fn() -> u64 {
+  ## 2^24 + 1 is not an `f32`: the sum is a tie and rounds to the even 2^24, before anything reads it.
+  big : f32 = 16777216.0
+  one : f32 = 1.0
+  if big + one != big { return 1 }
+  if (big + one) - big != 0.0 { return 2 }
+  ## The quotient is rounded at `f32`, so its product with 3 is exactly 1.
+  third := one / 3.0
+  wide : f64 = third
+  if wide != 0.3333333432674408 { return 3 }
+  if wide == 0.3333333333333333 { return 4 }
+  ## An `f32` overflows at its own largest value.
+  top : f32 = 3.4028235e38
+  twice := top * 2.0
+  if twice / 2.0 == top { return 5 }
+  ## A literal just above the middle of 1 and its successor is rounded once: through `f64` it would be
+  ## the middle itself, and then the even 1.
+  up : f32 = 1.0000000596046447753906250000001
+  if up == 1.0 { return 6 }
+  ## `-x` flips the sign of a zero, which only a division shows.
+  z := 0.0
+  if 1.0 / -z > 0.0 { return 7 }
+  s : f32 = 0.0
+  if one / -s > 0.0 { return 8 }
+  if -z != z { return 9 }
+  ## `-(-x)` is `x`, and `0.0 - x` is the subtraction as written.
+  if 1.0 / -(-z) < 0.0 { return 10 }
+  if 1.0 / (0.0 - z) < 0.0 { return 11 }
+  42
+}
+EOF
+  cat > "$d/ir_float_bits.al" <<'EOF'
+## The bits of an `f32`, `u64` conversions above 2^63, NaN out of a `bitcast`, and float fields.
+Wide := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
+V := struct { x : f32, y : f32 }
+P := struct { x : f64, y : f64 }
+Nest := struct { p : P, k : u64, q : P }
+ints := fn(top : u64) -> u64 {
+  ## 2^64 - 1 is nearest to 2^64; 2^63 + 1025 is above the tie of 2^63 and 2^63 + 2048.
+  if f64(top) != 18446744073709551616.0 { return 1 }
+  if f64(top / 2 + 1026) != 9223372036854777856.0 { return 2 }
+  if f64(top / 2 + 1025) != 9223372036854775808.0 { return 3 }
+  ## 2^60 + 2^36 + 1 lies just above the tie of 2^60 and 2^60 + 2^37; as an `f64` it IS the tie.
+  t : u64 = 1152921573326323713
+  up : f32 = 1152921642045800448.0
+  if f32(t) != up { return 4 }
+  if f32(top) != 18446744073709551616.0 { return 5 }
+  w : u32 = 4294967295
+  if f32(w) != 4294967296.0 { return 6 }
+  0
+}
+bits := fn(x : u64) -> u64 {
+  h : f32 = -2.0
+  if bitcast(u32, h) != 3221225472 { return 11 }
+  i := bitcast(i32, h)
+  if i >= 0 or i64(i) != -1073741824 { return 12 }
+  if bitcast(f32, i) != h { return 13 }
+  n := bitcast(f64, x)
+  if n == n { return 14 }
+  big : f32 = 3.4028235e38
+  zero : f32 = 0.0
+  if big + big != big / zero { return 15 }
+  0
+}
+wide := fn(x : f64, n : u64, y : f32, m : u64, p : u64, q : u64, z : f32) -> Wide {
+  Wide(a = bitcast(u64, x), b = n, c = u64(bitcast(u32, y)), d = m, e = p, f = q, g = u64(bitcast(u32, z)), h = 8, i = 9)
+}
+half := fn(x : f32) -> f32 { x / 2.0 }
+same := fn(x : f32) -> f32 { x }
+ident := fn(T : type, x : T) -> T { x }
+second := fn(T : type, U : type, x : T, y : U) -> U { y }
+calls := fn() -> u64 {
+  w := wide(0.0, 7, 1.5, 11, 12, 13, 0.1)
+  if w.c != 1069547520 or w.g != 1036831949 or w.i != 9 { return 21 }
+  ## The nearest `f32` to 0.1, halved: exact, and not the nearest `f64` to 0.05.
+  if bitcast(u32, half(0.1)) != 1028443341 { return 22 }
+  if bitcast(u32, same(-0.0)) != 2147483648 { return 23 }
+  ## The smallest subnormal `f32` survives the call.
+  if bitcast(u32, same(bitcast(f32, u32(1)))) != 1 { return 24 }
+  if bitcast(u32, ident(f32, 0.1)) != 1036831949 { return 25 }
+  if bitcast(u32, second(f64, f32, 3.0, 0.1)) != 1036831949 { return 26 }
+  0
+}
+pair := fn(a : f32, b : f32) -> f32 {
+  mut v := V(x = a, y = b)
+  v.x = v.x + v.y
+  w := v
+  w.x * w.y
+}
+nest := fn(a : f64) -> f64 {
+  mut w := Nest(p = P(x = a, y = 2.0), k = 5, q = P(x = 8.0, y = 16.0))
+  w.q.y = w.p.x
+  if w.k != 5 { return 0.0 }
+  w.q.x + w.q.y
+}
+main := fn() -> u64 {
+  mut r := ints(18446744073709551615)
+  if r != 0 { return r }
+  r = bits(9221120237041090561)
+  if r != 0 { return r }
+  r = calls()
+  if r != 0 { return r }
+  if pair(1.5, 0.5) != 1.0 { return 31 }
+  if nest(1.5) != 9.5 { return 32 }
+  42
+}
+EOF
+  cat > "$d/unchecked_float_to_int.al" <<'EOF'
+## #1580: `unchecked (e)` changes which checks run, never the value of an in-range operation (CG-7), so the
+## integer converted from it is the value of `e`: a local, an arithmetic result, an array element.
+elem := fn(xs : [f64; 2], i : usize) -> u64 { u64(unchecked (xs[i])) }
+main := fn() -> u64 {
+  x : f64 = 7.0
+  h : f64 = 3.5
+  t : [f64; 2] = [1.0, 7.0]
+  mut i : usize = 0
+  i = i + 1
+  if u64(unchecked (x)) != 7 { return 1 }
+  if u64(unchecked (h + h)) != 7 { return 2 }
+  if u64(unchecked (t[i])) != 7 { return 3 }
+  if elem(t, i) != 7 { return 4 }
+  y : f64 = unchecked (t[i])
+  if u64(y) != 7 { return 5 }
+  42
+}
+EOF
+  cat > "$d/trap_f2i_f32_above.al" <<'EOF'
+## #1992 / Concurrency §7.7: an `f32` source is guarded at its own value. 4294967296.0 is the `f32`
+## nearest to `u32`'s largest value and one past it, so `u32(x)` traps; the `f32` just below converts.
+main := fn() -> u64 {
+  below : f32 = 4294967040.0
+  if u32(below) != 4294967040 { return 1 }
+  above : f32 = 4294967295.0
+  v := u32(above)
+  if v == 0 { return 2 }
+  3
+}
+EOF
+  cat > "$d/ir_float_global_big.al" <<'EOF'
+## #1992 / Types §9.1: an integer literal of 2^63 or more keeps its value as a float module value.
+K : f64 = 9223372036854775808
+N : f64 = -9223372036854775808
+S : f32 = 0x8000000000000000
+T : f64 = 18446744073709549568
+main := fn() -> u64 {
+  if K != 9223372036854775808.0 { return 1 }
+  if N != -9223372036854775808.0 or N > 0.0 { return 2 }
+  one : f32 = 9223372036854775808.0
+  if S != one { return 3 }
+  if T != 18446744073709549568.0 { return 4 }
+  42
+}
+EOF
+  run_x86 ir_float_global_big 42
+  check_ir_took ir_float_global_big main
+  run_x86 ir_float_core 42
+  check_ir_took ir_float_core main
+  run_x86 ir_float_bits 42
+  check_ir_took ir_float_bits ints bits wide half same calls pair nest main
+  ## #1580: `unchecked` changes which checks run, never the value of an in-range operation (CG-7).
+  run_x86 unchecked_float_to_int 42
+  check_ir_took unchecked_float_to_int elem main
+  run_x86 trap_f2i_f32_above 132
+  check_ir_took trap_f2i_f32_above main
+}
+
 ## Issue #1212 — two refusals of a VALID program, each located. Both are implementation limits, not
 ## spec claims: the direct `match` on a generic call is #1246, the result wider than seven words is
 ## #1324. So the programs are generated here and add no corpus fixture. A fixture would have to state
@@ -11145,8 +11449,9 @@ issue1212_located_refusals_test() {
   rm -rf "$d"
   mkdir -p "$d" || { echo "FAIL issue1212_located_refusals: scratch"; fail=1; return; }
   ## (1) the direct `match` on `vec::get(S3, …)`: the shared IR builds it (#1994) and it answers 3, the
-  ## payload's last field. The same `match` beside a float local stays with the legacy emitter, which
-  ## refuses it: located under the call's line, and the message names the construct it refuses (it used to
+  ## payload's last field. The same `match` beside a conversion to `f32`, which the shared IR does not build,
+  ## stays with the legacy emitter, which refuses it: located under the call's line, and the message names
+  ## the construct it refuses (it used to
   ## name `.map(f)`, which this program does not contain)
   printf '%s\n' \
     'S := struct { a : u64, b : u64, c : u64 }' \
@@ -11164,7 +11469,7 @@ issue1212_located_refusals_test() {
     '    Err(_) => { 1 }' \
     '  }' \
     '}' > "$d/direct_match.al"
-  sed 's/^main := fn() -> u64 {$/&\n  z : f64 = 1.0\n  if z != 1.0 { return 7 }/' "$d/direct_match.al" > "$d/direct_match_legacy.al"
+  sed 's/^main := fn() -> u64 {$/&\n  z0 : f64 = 1.0\n  z : f64 = f64(f32(z0))\n  if z != 1.0 { return 7 }/' "$d/direct_match.al" > "$d/direct_match_legacy.al"
   got=build
   if "$CC" -o "$d/direct_match.out" "$d/direct_match.al" >/dev/null 2>"$d/direct_match.err"; then
     _e2e_exec "$d/direct_match.out" >/dev/null 2>&1; got=$?
@@ -11461,11 +11766,12 @@ issue1809_deref_arr_refusals_test() {
     '  mut arr : [u64; 2] = [40, 2]' \
     '  rd(unchecked bitcast(usize, ptr(arr)))' \
     '}' > "$d/arm_reassign.al"
-  # #1992: an arm that names an array, in a function the shared IR does not build (a float local). The legacy
+  # #1992: an arm that names an array, in a function the shared IR does not build (a conversion to `f32`). The legacy
   # emitter moved one word of it, 40 for 42.
   printf '%s\n' \
     'f := fn(c : bool) -> u64 {' \
-    '  z : f64 = 1.5' \
+    '  z0 : f64 = 1.5' \
+    '  z : f64 = f64(f32(z0))' \
     '  a : [u64; 3] = [40, 1, 1]' \
     '  mut b : [u64; 3] = [0; 3]' \
     '  b = if c { a } else { [1, 2, 3] }' \
@@ -11576,7 +11882,8 @@ issue1809_deref_arr_refusals_test() {
     'main := fn() -> u64 { f(1.0, true) }' > "$d/same_name_ptr.al"
   # The other way round: a word pointer of the name in a closed block does not make the array arm a word.
   printf '%s\n' \
-    'f := fn(x : f64, c : bool) -> u64 {' \
+    'f := fn(x0 : f64, c : bool) -> u64 {' \
+    '  x : f64 = f64(f32(x0))' \
     '  mut t : u64 = 0' \
     '  if x > 2.0 {' \
     '    y : u64 = 1' \
@@ -12365,12 +12672,13 @@ ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   _lv() { printf '%s\n%s\n' "$pre" "$2" > "$d/$1.al"; }
   _lv struct_match 'main := fn() -> u64 { k : u64 = 1 ; p : P = loop { break match k { 1 => mk(40) _ => mk(1) } } ; p.a + p.b }'
   _lv str_field 'main := fn() -> u64 { s : str = loop { break ms(1).s } ; s.len }'
-  _lv local_str_field 'main := fn() -> u64 { z : f64 = 1.0 ; s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; if z == 1.0 { return s.len } ; 1 }'
+  _lv local_str_field 'main := fn() -> u64 { z0 : f64 = 1.0 ; z : f64 = f64(f32(z0)) ; s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; if z == 1.0 { return s.len } ; 1 }'
   _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
   _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
-  _lv float_beside 'main := fn() -> u64 { z : f64 = 1.0 ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
+  _lv float_beside 'main := fn() -> u64 { z0 : f64 = 1.0 ; z : f64 = f64(f32(z0)) ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
   _lv field_of_loop 'main := fn() -> u64 { u64((loop { break ms(1) }).s.len) }'
-  _lv str_field_store 'main := fn() -> u64 { z : f64 = 1.0 ; mut t := S(n = 1, s = "a") ; t.s = loop { break "abcd" } ; if z == 1.0 { return t.s.len } ; 1 }'
+  _lv str_field_store 'main := fn() -> u64 { z0 : f64 = 1.0 ; z : f64 = f64(f32(z0)) ; mut t := S(n = 1, s = "a") ; t.s = loop { break "abcd" } ; if z == 1.0 { return t.s.len } ; 1 }'
+  ## `f64(f32(z0))` keeps `main` on the legacy emitter: the shared IR does not build a conversion to `f32`.
   for n in struct_match str_field local_str_field slice count_first_elem float_beside field_of_loop str_field_store; do
     ## the refused construct stands on line 5, the first after the shared declarations; the refusal shows it
     line="$(sed -n 5p "$d/$n.al")"
@@ -14173,6 +14481,7 @@ emit_reject_has aarch64 global_enum_array_value_pos_reject "ENUM-element ARRAY G
 emit_reject_has riscv64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 build_reject_has global_enum_array_call_rhs_reject "module-level ENUM-element array GLOBAL"
 build_reject_has global_enum_array_for_in_reject "for x in <ENUM-element ARRAY GLOBAL>"
+run_x86 float_hex_value 42
 run float_global 42
 run print_float_global 42
 run enum_global 42
@@ -14202,8 +14511,8 @@ run inline_call 42
 run inline_stmt_body 42
 ## #1664 — an `@inline` expansion emits the body's FINAL EXPRESSION, not the value its last
 ## STATEMENT left behind (Control Flow §3, Functions §3.3/§3.4). The first is the issue's program:
-## `main` holds an `f64`, which the shared IR refuses (`expr FloatLit`), so the legacy emitter expands
-## `mid` inside it — it answered 2 on every x86 route before the fix. The second is the control with an
+## `main` holds an `f64`, which kept it on the legacy emitter when this was fixed: that emitter expanded
+## `mid` inside it and answered 2 on every x86 route. The second is the control with an
 ## IR-built caller (`ib_inline_subst`, #1074), which already answered 42. The third chains two
 ## `@inline` bodies, spells one with `return`, and ends one in a nominal-struct expression.
 run issue1664_inline_tail_value 42
@@ -17444,8 +17753,73 @@ run op13_store_global_cells 42
 check_ir_took op13_store_order main
 run op13_store_index_check_first 132
 check_ir_took op13_store_index_check_first main
-## #1728: a float parameter keeps its function, and every call to it, legacy-emitted.
+## Values that cross between IR-built and legacy functions: each fixture with its legacy side named.
+ir_cross ir37_ptr_narrow_fields 42 lput lchk
+ir_cross ir40_generic_handle_cast 42 lrd
+ir_cross ir41_ret_as_arg 42 lmk7 lsum lchk
+ir_cross ir41_ret_eight_words 42 lmk lrd
+ir_cross ir41_ret_folded_field 42 lmk lmkq lrd
+ir_cross ir41_ret_narrow 42 lmk lrd
+ir_cross ir41_ret_nested 42 lmk lrd
+ir_cross ir_agg_arg 42 lg_take lg_call
+ir_cross ir_agg_ret 42 lg_mk lg_use
+ir_cross ir_brand_fields 42 lround
+ir_cross ir_byte_struct_cross 42 lmk lsum lget
+ir_cross ir_enum_cross 42 lg_take lg_mk3 lg_call
+ir_cross ir_enum_inst_cross 42 lg_find lg_sum lg_parse lg_twice lg_wrap lg_unwrap lg_flag lg_fcode lg_call
+ir_cross ir_enum_narrow_payload 42 lg_main
+ir_cross ir_enum_sret 42 lmk lwide lrd
+ir_cross ir_enum_wide_result 42 lk lm lw
+ir_cross ir_field_ptr_agg_prefix 42 main
+ir_cross ir_generic_struct_inst 42 lg_sum main
+ir_cross ir_global_mut 42 lstep lread
+ir_cross ir_global_word_array 42 lput lsum
+ir_cross ir_global_word_cells 42 gv hv
+ir_cross ir_inout_agg_param 42 legacy_bump legacy_caller
+ir_cross ir_ptr_agree 42 lput lget lbump
+ir_cross ir_sret_mixed 42 lmk lrd
+ir_cross ir_sret_stack_args 42 l7 lc
+ir_cross ir_stack_args 42 l9 lc
+ir_cross issue1434_declared_align_legacy 42 main
+ir_cross issue1434_declared_byte_at_legacy 42 main
+ir_cross issue1434_declared_bytes_legacy 42 main
+ir_cross issue1434_declared_forget_legacy 42 main
+ir_cross issue1434_declared_panic_legacy 42 main
+ir_cross issue1434_declared_size_legacy 42 main
+ir_cross issue1434_declared_str_at_legacy 42 main
+ir_cross issue1434_declared_str_eq_legacy 42 main
+ir_cross issue1664_inline_tail_value 42 main
+ir_cross issue1798_generic_field_deref 42 main
+## #1992, slice 8: floating-point locals, literals, arithmetic and comparisons, built from the shared IR.
+ir_float_wrong_test
+ir_f32_decl_lines_test
+legacy_float_operand_test
+run_x86 ir_float_local 42
+check_ir_took ir_float_local sums nans infs subs lits main
+run_x86 ir_float_conv 42
+check_ir_took ir_float_conv ints floats bits main
+## #1728, #1992: floating-point parameters and results, in the registers the legacy emitter uses, so calls
+## between IR-built and legacy functions (`ir_float_cross`) agree in both directions.
 run_x86 ir_float_param 42
+check_ir_took ir_float_param f1 f2 f3 f4 main
+run_x86 ir_float_call 42
+check_ir_took ir_float_call mix nine wide half same32 power less main
+run_x86 ir_float_cross 42
+check_ir_took ir_float_cross i_mix i_single i_bits i_stack i_calls
+## `f64` struct fields, payloads, elements and pointees.
+run_x86 ir_f64_mem 42
+check_ir_took ir_f64_mem mk dot area sum sum3 split through half main
+run_x86 ir_f64_mem_cross 42
+check_ir_took ir_f64_mem_cross i_mk i_dot i_tri i_sum i_half i_bump i_calls
+## #2207: module values of a floating-point type, brands over one included.
+run_x86 ir_float_global 42
+check_ir_took ir_float_global bump scale main
+## An `f32` in memory, four bytes. A place that holds one never crosses to a legacy function, so each side
+## of `ir_f32_mem_cross` has the callee it can read.
+run_x86 ir_f32_mem 42
+check_ir_took ir_f32_mem mk.irv grow.irv area.irv sum.irv split.irv through.irv half.irv okd.irv main
+run_x86 ir_f32_mem_cross 42
+check_ir_took ir_f32_mem_cross i_calls
 ## IR slice 4c: `?` on an Option and a Result, success and failure paths.
 run ir_try 42
 run_a64 ir_try 42

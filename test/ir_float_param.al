@@ -1,12 +1,11 @@
-## #1728: a float parameter does not cross between the shared IR and a legacy-emitted function. The
-## selectors take every parameter from an integer argument register; legacy x86_64 passes a float in
-## `%xmm0`, so an IR-built callee read the wrong register: x86_64 answered 1 where 42 was due (parent;
-## `x86-legacy` 42). Such a function now stays legacy.
+## #1728: a float parameter arrives in a float register. The selectors once took every parameter from an
+## integer argument register, while legacy x86_64 passes a float in `%xmm0`, so an IR-built callee read the
+## wrong register: x86_64 answered 1 where 42 was due. Such a function then stayed legacy; since #1992 the
+## x86_64 selector takes a float from `%xmm0`.. itself (`test/ir_float_cross.al` crosses the two emitters).
 ##   * `f1`: a float parameter, a scalar result;
 ##   * `f2`: a float parameter, an enum-instance result;
 ##   * `f3` / `f4`: a float parameter after an `in out` one.
-## `main` holds a float local, so the shared IR refuses it and it stays LEGACY-emitted. Each check
-## returns its own code; 42 when all hold. x86_64 only, as the other #1033 crossing fixtures.
+## Each check returns its own code; 42 when all hold. x86_64 only, as the other #1033 crossing fixtures.
 E := enum { A, B }
 f1 := fn(x : f64) -> u64 { unchecked bitcast(u64, x) }
 f2 := fn(x : f64) -> Result(u64, E) { Result(u64, E).Ok(unchecked bitcast(u64, x)) }

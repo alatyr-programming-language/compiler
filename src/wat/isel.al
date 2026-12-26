@@ -949,6 +949,7 @@ pub wat_isel_try := fn(decls : ptr(rt::Vec), di : usize, gt : ptr(mut ir::WBuf),
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
   match si {
     SiBuilt(f) => {
+      if ir::fn_has_float(f) { return false }
       d : Decl = deref(lower_ctx::decl_get(decls, di))
       nv := ir::fn_nvregs(f)
       x := SwX(f = f, p = p, src = src, decls = decls, fspan = d.name_start, stk = ir::wb_new(ia, 16), s0 = nv, gv = ir::wb_new(ia, 8), gs = ir::wb_new(ia, 8), fobj = ir::wb_new(ia, 8), fp = nv + 2, gt = gt)
