@@ -208,6 +208,8 @@ aarch64	test/ir41_ret_as_arg.al	run/133	#1191
 aarch64	test/ir41_ret_eight_words.al	run/133	#1191
 aarch64	test/ir41_ret_folded_field.al	run/133	#1724
 aarch64	test/ir41_ret_nested.al	run/133	#577
+aarch64	test/ir_a64_stack_args.al	run/133	#1184
+aarch64	test/ir_a64_wide_result.al	run/133	#1187
 aarch64	test/ir_addr_array_local.al	compile/1	#1811
 aarch64	test/ir_array_param_convert_caller.al	run/133	#1194
 aarch64	test/ir_array_param_legacy_caller.al	run/133	#1194
@@ -524,6 +526,9 @@ aarch64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1
 aarch64	test/package/issue1916_child_call_over_root/package.al	run/133	#1752
 aarch64	test/package/issue1916_inner_child_first/package.al	run/133	#1752
 aarch64	test/package/issue1922_projection_overload/package.al	run/133	#1191
+aarch64	test/package/issue2188_two_helpers/package.al	run/133	#41
+aarch64	test/package/issue2190_instances/package.al	run/2	#41
+aarch64	test/package/issue2206_macho/package.al	run/133	#1184
 aarch64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
 aarch64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 aarch64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
@@ -894,6 +899,7 @@ riscv64	test/ir41_ret_as_arg.al	run/133	#1191
 riscv64	test/ir41_ret_eight_words.al	run/133	#1191
 riscv64	test/ir41_ret_folded_field.al	run/133	#1724
 riscv64	test/ir41_ret_nested.al	run/133	#577
+riscv64	test/ir_a64_stack_args.al	run/133	#1184
 riscv64	test/ir_addr_array_local.al	compile/1	#1811
 riscv64	test/ir_array_param_convert_caller.al	run/133	#1194
 riscv64	test/ir_array_param_legacy_caller.al	run/133	#1194
@@ -1214,6 +1220,9 @@ riscv64	test/package/issue1915_projection_shadows_ancestor/package.al	run/133	#1
 riscv64	test/package/issue1916_child_call_over_root/package.al	run/133	#1752
 riscv64	test/package/issue1916_inner_child_first/package.al	run/133	#1752
 riscv64	test/package/issue1922_projection_overload/package.al	run/133	#1191
+riscv64	test/package/issue2188_two_helpers/package.al	run/133	#41
+riscv64	test/package/issue2190_instances/package.al	run/2	#41
+riscv64	test/package/issue2206_macho/package.al	run/133	#1184
 riscv64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
 riscv64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 riscv64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
@@ -1583,6 +1592,7 @@ wasm	test/ir41_ret_as_arg.al	run/134	#1191
 wasm	test/ir41_ret_eight_words.al	run/134	#1191
 wasm	test/ir41_ret_folded_field.al	run/134	#1724
 wasm	test/ir41_ret_nested.al	run/134	#1190
+wasm	test/ir_a64_stack_args.al	run/134	#1184
 wasm	test/ir_abi_c_view.al	run/134	#1692
 wasm	test/ir_array_param_convert_caller.al	run/134	#1194
 wasm	test/ir_array_param_legacy_caller.al	run/134	#1194
@@ -1899,6 +1909,9 @@ wasm	test/package/issue1915_projection_shadows_ancestor/package.al	run/134	#1193
 wasm	test/package/issue1916_child_call_over_root/package.al	run/134	#1752
 wasm	test/package/issue1916_inner_child_first/package.al	run/134	#1752
 wasm	test/package/issue1922_projection_overload/package.al	run/134	#1191
+wasm	test/package/issue2188_two_helpers/package.al	run/134	#41
+wasm	test/package/issue2190_instances/package.al	run/2	#41
+wasm	test/package/issue2206_macho/package.al	run/134	#1184
 wasm	test/package/issue2216_alias_enum/package.al	run/134	#1190
 wasm	test/package/issue2216_child_enum/package.al	run/134	#1190
 wasm	test/package/issue2269_nested_type_arg/package.al	run/134	#1190

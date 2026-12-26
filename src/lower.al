@@ -3639,7 +3639,7 @@ emit_nested_targ_tag := fn(in out sb : strbuf::StrBuf, src : ptr(u8), s : usize,
 ## name + each concrete type-argument tag (via `emit_type_arg_tag`), all joined by `__` (a valid GAS
 ## symbol; no `::`/`$`). Used for BOTH the instance definition (`emit_program`'s mono pass) and the
 ## call site (the call routes to its instance), so the two always agree.
-emit_generic_label := fn(in out sb : strbuf::StrBuf, src : ptr(u8), ms : usize, ml : usize, ns : usize, nl : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize) {
+pub emit_generic_label := fn(in out sb : strbuf::StrBuf, src : ptr(u8), ms : usize, ml : usize, ns : usize, nl : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize) {
   emit_mod_qual(sb, src, ms, ml)
   push_str(sb, str_at((src + ns), nl))
   push_str(sb, "__")
@@ -36248,25 +36248,31 @@ x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 ## resolution chose, so it is declined and the calling function stays legacy. The selector defining the
 ## body (`x86_isel_try_inst`, `allow_overload = true`) writes that same suffix from the `Decl`
 ## (`sx_fn`'s `SlInst`, #1994 slice 5), so it takes the member too. Anything else is declined.
-x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, allow_overload : bool) -> bool {
+pub x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, allow_overload : bool) -> bool {
   d := deref(lower_ctx::decl_get(decls, gi))
   if not d.is_fn or not d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if ir::expr_present(d.when_cond) { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if not allow_overload and generic_overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   if fn_is_naked(src, d.name_start, d.name_len) or callee_is_abi_c(src, d.name_start, d.name_len) { return false }
+  ii : Option(usize) = mono_inst_index(src, gi, ir::IrTArgs(ts = ts, tl = tl, ts2 = ts2, tl2 = tl2, ts3 = ts3, tl3 = tl3))
+  match ii { Some(i) => { true }; None => { false } }
+}
+## The index in mono's list, sema's `InstId`, of generic `gi` at the type arguments `t` (`add_inst`'s own
+## equality); `None` when the list does not hold it or was not collected.
+pub mono_inst_index := fn(src : ptr(u8), gi : usize, t : ir::IrTArgs) -> Option(usize) {
   match MONO_INSTS {
     Some(hp) => {
       n := ivec_len(hp)
       mut i : usize = 0
       while i < n {
         e := ivec_at(hp, i)
-        if e.gi == gi and inst_targ_eq(src, e.ts, e.tl, ts, tl) and inst_targ_eq(src, e.ts2, e.tl2, ts2, tl2) and inst_targ_eq(src, e.ts3, e.tl3, ts3, tl3) { return true }
+        if e.gi == gi and inst_targ_eq(src, e.ts, e.tl, t.ts, t.tl) and inst_targ_eq(src, e.ts2, e.tl2, t.ts2, t.tl2) and inst_targ_eq(src, e.ts3, e.tl3, t.ts3, t.tl3) { return Option(usize).Some(i) }
         i = i + 1
       }
-      false
+      Option(usize).None
     }
-    None => { false }
+    None => { Option(usize).None }
   }
 }
 ## The position in mono's list of the instance of the generic declared at `at` (its name's offset) with
