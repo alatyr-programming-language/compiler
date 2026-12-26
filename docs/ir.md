@@ -1219,7 +1219,7 @@ the instance gives `X` (`ib_inst_pointee`). Sema binds the type parameters from 
 (`sema_spell_unify`) and so records the type of the call's result, which arithmetic, a comparison and a local over
 the call need.
 
-**Slice 22 (statement forms of every function, #1992).** Four forms the builder refused:
+**Slice 22 (statement forms of every function, #1992).** Forms the builder refused:
 
 - `defer` (Control Flow §9.3): a `defer` registers its action in the scope that holds it (`ib_defer_reg`), and
   every exit builds the actions of the scopes it leaves, last first (`ib_defer_drain`): the end of the scope,
@@ -1233,6 +1233,10 @@ the call need.
   is bound to that function (`BdFn`) and needs no storage; a call through it is a direct call. The x86_64
   selector defines the lifted lambda too (`select_input_any`). A `mut` binding, one whose address is taken
   and a lambda with a scalar capture stay with the legacy emitter.
+- `==` and `!=` of two structs or two enums (Stdlib appendix §2.6, `src/ir/build/agg_eq.al`): both operands
+  are evaluated once, left then right, then compared leaf by leaf, leaving at the first difference. An enum's
+  payload is read only under the variant both hold. A type with its own relation, an `@owning` type and a part
+  the builder has no compare for are refused as `EBinAggEq`.
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own

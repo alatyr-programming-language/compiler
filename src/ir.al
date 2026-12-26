@@ -1906,7 +1906,7 @@ pub Construct := enum {
   ## The `deref` family (#1723): `EDeref` stays the label of a refusal no cause was found for.
   EDerefPointee, EDerefUnlaid, EDerefTier, EDerefLevered, EDerefNested, EDerefNarrow, EDerefForeign,
   ## Address arithmetic (IR-36): `EBin` stays the label of a refusal no cause was found for.
-  EBinPtrOp, EBinPtrOffset, EBinViewEq,
+  EBinPtrOp, EBinPtrOffset, EBinViewEq, EBinAggEq,
   ## IR-39 (#1786): the child kinds a pointee's nested field is still refused for, by name.
   EDerefNestedNarrow, EDerefNestedFolded, EDerefNestedEnumAgg,
   EStrLit, EArrayLit, EIndex, ETry, EFloatLit, ESlice, ECompField, EUnchecked, ELambda, EFnRef, EBitcast, ELoop,
@@ -1976,6 +1976,7 @@ pub construct_name := fn(c : Construct) -> str {
     EBinPtrOp => { "expr Bin: pointer arithmetic other than `p + n`" }
     EBinPtrOffset => { "expr Bin: pointer offset that is not an unsigned integer" }
     EBinViewEq => { "expr Bin: equality of views other than `str`" }
+    EBinAggEq => { "expr Bin: equality of a struct or enum with its own relation or a part the builder does not compare" }
     EStrLit => { "expr StrLit" }; EArrayLit => { "expr ArrayLit" }
     EIndex => { "expr Index" }; ETry => { "expr Try" }; EFloatLit => { "expr FloatLit" }; ESlice => { "expr Slice" }
     ECompField => { "expr CompField" }; EUnchecked => { "expr Unchecked" }; ELambda => { "expr Lambda" }

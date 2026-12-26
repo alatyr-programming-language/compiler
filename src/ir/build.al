@@ -24,6 +24,8 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
+## #1992: `==` of two structs or two enums, a child module.
+(agg_eq_bx, agg_eq_type) := agg_eq
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -1245,6 +1247,11 @@ ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstB
   ## IR-36: an equality over views compares content, not words.
   if ib_bin_is_eqne(b) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_eq(bp, a, e, b, l, r) }
   if cc_is_ordering(cc) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_order(bp, a, e, cc, l, r) }
+  ## #1992: two structs or two enums compare by their parts (`agg_eq`).
+  if ib_bin_is_eqne(b) {
+    ago : Option(IbSt) = agg_eq_type(bp, a, l, r)
+    match ago { Some(gt) => { return agg_eq_bx(bp, a, e, not ib_bin_is_eq(b), l, r, gt) }; None => {} }
+  }
   lt : VTy = sty_get_cur(l)
   rt2 : VTy = sty_get_cur(r)
   mut lv : VRegId = VRegId(0)

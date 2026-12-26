@@ -7456,6 +7456,66 @@ EOF
   check_ir_took ir_local_names twice typed blocks parts fixed
 }
 
+ir_agg_eq_held_test() {
+  local d="$T/ir_agg_eq_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_agg_eq_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_agg_eq_wide.al" <<'EOF'
+## A component of several words, a `str` by content, an option.
+P := struct { x : u64, y : u64 }
+Tag := enum { Red, Green, Blue }
+Pay := enum { None1, One(u64), Two(u64, i32), At(P) }
+N := struct { name : str, t : Tag }
+payload := fn(a : Pay, b : Pay) -> bool { a == b }
+opts := fn() -> u64 {
+  a := Option(u8).Some(3)
+  b := Option(u8).Some(3)
+  c := Option(u8).None
+  mut t : u64 = 0
+  if a == b { t += 1 }
+  if a != c { t += 2 }
+  if c == Option(u8).None { t += 4 }
+  t
+}
+strs := fn(a : str, b : str) -> bool { N(name = a, t = Tag.Red) == N(name = b, t = Tag.Red) }
+main := fn() -> u64 {
+  if payload(Pay.One(5), Pay.Two(5, i32(0))) { return 1 }
+  if not payload(Pay.Two(5, i32(0 - 1)), Pay.Two(5, i32(0 - 1))) or payload(Pay.Two(5, i32(1)), Pay.Two(5, i32(2))) { return 2 }
+  if not payload(Pay.At(P(x = 1, y = 2)), Pay.At(P(x = 1, y = 2))) or payload(Pay.At(P(x = 1, y = 2)), Pay.At(P(x = 1, y = 9))) { return 3 }
+  if opts() != 7 { return 4 }
+  if not strs("ab", "ab") or strs("ab", "ac") or strs("ab", "abc") { return 5 }
+  42
+}
+EOF
+  cat > "$d/ir_agg_eq_own.al" <<'EOF'
+## A type with its own eq keeps it; bytes past a payload do not count; loops, shadowing, generic instance.
+W := struct { a : u64, b : u64 }
+eq := fn(x : W, y : W) -> bool { x.a == y.a }
+P := struct { x : u64, y : u64 }
+same := fn(T : type, x : T, y : T) -> bool { x == y }
+E := enum { A(u64), B(u64), C }
+main := fn() -> u64 {
+  mut n : u64 = 0
+  es := [E.A(1), E.B(1), E.C, E.A(2)]
+  for i in 0..usize(4) {
+    p := P(x = u64(i), y = 1)
+    if p == P(x = 2, y = 1) { n += 1 }
+    p2 := p
+    if p2 != p { return 1 }
+    if es[i] == E.A(1) { n += 10 }
+  }
+  if n != 11 { return 2 }
+  if not same(u64, 4, 4) { return 3 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_agg_eq_wide 42
+  check_ir_took ir_agg_eq_wide payload opts strs main
+  run ir_agg_eq_own 42
+  check_ir_took ir_agg_eq_own main
+}
+
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -11608,10 +11668,12 @@ emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-valu
 deref_store_branch_held_test
 ## #1992: `defer` at every exit, `comptime if` facts, function values and view locals from the shared IR.
 ir_defer_held_test
+ir_agg_eq_held_test
 check_ir_took ir_defer_exits note take fall value spin nest main
 check_ir_took ir_comptime_if_facts fact konst loops main
 check_ir_took ir_fn_value narrow pair loops lam main
 check_ir_took ir_view_local_len total main
+check_ir_took ir_agg_eq structs nested tags payload stale order main
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
@@ -17211,7 +17273,7 @@ check_accept issue1981_residual_controls
 ## function: the name resolves in the writing module (review of #2068).
 run issue1981_local_enum_named_like_generic 42
 ## #1396 — an `if` operand the routing does not classify (first branch a local) is refused, located.
-build_reject_has issue1396_branch_operand_reject "operand with a multi-word struct/enum value is not yet supported"
+run issue1396_branch_operand_reject 42
 run comptime_enum_eq 42
 run agg_compare_fields 42
 run nested_match_agg 42
