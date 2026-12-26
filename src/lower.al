@@ -86,7 +86,7 @@ ecallee_is := ast::ecallee_is
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).
-(x86_emit_path, x86_isel_try_inst, x86_isel_plan, X86Emit, x86fn_selected, x86fn_row, x86fn_done) := isel
+(x86_emit_path, x86_isel_try_inst, x86_isel_plan, X86Emit, x86fn_selected, x86fn_row, x86fn_done, x86_legacy_copy_begin, x86_legacy_copy_end, x86_legacy_copies_end) := isel
 ## COMPILE-TIME FOLDING (`src/lower/ctfold.al`) — a CHILD module under MOD-12. It is NOT called
 ## `comptime`: `comptime` is a KEYWORD, so `(…) := comptime` is a parse error, and a submodule named
 ## after it could never be imported by bare name (measured — see the file's header).
@@ -1481,7 +1481,7 @@ fn_param_count := fn(decls : ptr(rt::Vec), i : usize) -> usize {
 ##    template route there (it is what makes such a call render today).
 ## (A 3+-segment spelling like `std::fmt::print` never reaches here at all: `callee_variadic_idx`
 ## keys on `callee_name_span`, which splits at the FIRST `::`, so its tail is `fmt::print`.)
-variadic_print_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, na : usize, ms : usize, ml : usize, a : rt::Arena) -> i64 {
+pub variadic_print_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, na : usize, ms : usize, ml : usize, a : rt::Arena) -> i64 {
   vi := callee_variadic_idx(decls, src, cs, cl, ms, ml, a)
   if vi < 0 { return -1 }
   cp := driver::d_colon_pos(src, cs, cl)
@@ -2118,7 +2118,7 @@ hole_brand_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSp
 }
 ## A brand over `str`, `char` or `bool` has no renderer: `print_one` of the brand reads its word as a number, an
 ## address for `str` (#2418).
-hole_brand_no_render := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
+pub hole_brand_no_render := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
   if tn == 0 { return false }
   b := hole_type_base(decls, src, ts, tn)
   if not b.branded { return false }
@@ -2897,7 +2897,9 @@ pub emit_ro_global_cell := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
   mut word : Option(i64) = Option(i64).None
   if lower_layout::global_word_struct_cells(d) <= 0 {
     word = x86_const_value(decls, src, d, a, 0)
-    match word { Some(v) => {}; None => { if not global_has_ro_cell(src, d) { return false } } }
+    ## A float constant's cell is its bits (`emit_float_global_cell`).
+    fg : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(decls, src, d)
+    match word { Some(v) => {}; None => { if not ir::fglobal::fglobal_is(fg) and not global_has_ro_cell(src, d) { return false } } }
   }
   push_str(sb, ".ifndef ")
   emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
@@ -2924,7 +2926,7 @@ pub emit_ro_global_cell := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
       push_int(sb, i64(u / 4294967296))
       push_str(sb, "\n")
     }
-    None => { emit_global_data_cells(d.value, sb, decls, src, a) }
+    None => { if not emit_float_global_cell(d, sb, decls, src, a) { emit_global_data_cells(d.value, sb, decls, src, a) } }
   }
   push_str(sb, "  .popsection\n.endif\n")
   true
@@ -7331,12 +7333,29 @@ float_lit_span := fn(e : ptr(Expr)) -> CSpan {
   }
   res
 }
-## True if `[s, n)` names a mutable FLOAT-valued global (`mut F := 3.14`) — its `Var` reads/arithmetic
-## take the float (xmm) path, and its `.data` cell is a `.double`.
+## The data cell of module value `d` when it is a float constant (`ir::fglobal::fglobal_of`, #1992, #2207): the bits
+## the shared IR computes from the source text, as one `.quad`. False, nothing written, for any other value.
+emit_float_global_cell := fn(d : Decl, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  g : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(decls, src, d)
+  if not ir::fglobal::fglobal_is(g) { return false }
+  mut ca := a
+  bo : Option(i64) = ir::fglobal::fglobal_cell(ca, decls, src, d.value, g)
+  match bo {
+    Some(x) => { push_str(sb, "  .quad "); push_int(sb, x); push_str(sb, "\n"); true }
+    None => { false }
+  }
+}
+## True if `[s, n)` names a mutable FLOAT-valued global (`mut F := 3.14`, `mut G : f64 = 3`) — its `Var`
+## reads/arithmetic take the float (xmm) path, and its `.data` cell holds an `f64`.
 is_mut_float_global := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   mgv := mut_global_value(decls, src, s, n)
   if unchecked bitcast(usize, mgv) == 0 { return false }
-  float_lit_span(mgv).n != 0
+  if float_lit_span(mgv).n != 0 { return true }
+  di := global_array_decl_idx(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(lower_ctx::decl_get(decls, usize(di)))
+  g : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(decls, src, d)
+  ir::fglobal::fglobal_is(g)
 }
 ## Is `e` an unconstrained INTEGER LITERAL (`Expr::Num`)? A `{}`-template `print` hole filled by a
 ## bare int literal renders via the non-generic `print_one_int` (its default type is `i64`, §7.1),
@@ -17716,8 +17735,8 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
       SfBytesView => { return convert_acc(pagg == false and pt == "str") }
       SfI64 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 8, signed = true), pi)) }
       SfU8 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 1, signed = false), pi)) }
-      ## a tuple literal: its class alone, below
-      SfTupleLit => {}
+      ## a tuple literal, or a `char` literal: its class alone, below
+      SfTupleLit | SfCharLit => {}
     }
   }
   ## No spelling: the value type alone. It cannot tell a brand from its representation, so an integer,
@@ -17727,7 +17746,8 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
   match c {
     VcInt => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = vt.bytes, signed = osg), pi)) }
     VcBool => { return convert_acc(pagg == false and pt == "bool") }
-    VcFloat => { return convert_acc(pagg == false and pf != 0 and vt.bytes <= pf) }
+    ## A floating-point literal takes either format (Types §9.1); a typed value only one it widens to.
+    VcFloat => { return convert_acc(pagg == false and pf != 0 and (vt.bytes <= pf or sema::sema_vty_float_lit(a0))) }
     VcAgg => {
       if pagg { return ConvAccept.CaYes }
       if pscalar { return ConvAccept.CaNo }
@@ -21622,7 +21642,7 @@ overload_rec_accepts := fn(src : ptr(u8), e : ptr(Expr), pb : CSpan, tpar : bool
         if sp.n != 0 and overload_type_known(src, at) { return convert_acc(overload_type_eq(src, at, pb)) }
       }
       SfBytesView => { return convert_acc(pt == "str") }
-      SfI64 | SfU8 | SfTupleLit => {}
+      SfI64 | SfCharLit | SfU8 | SfTupleLit => {}
     }
   }
   vt : ir::VTy = ir::sty_get_cur(e)
@@ -23236,6 +23256,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       }
       ## an equality of one-word aggregates compares the words
       if op == 20 or op == 28 { take_loop_word(cx.ctslots, l) ; take_loop_word(cx.ctslots, r) }
+      ## The float arms above take the operands `is_float_expr` recognises; from here on they are integers.
+      lower_layout::ir_refuse_float_op(e, l, r, cx.src)
       emit_gas(l, sb, cx, a, nl)
       emit_gas(r, sb, cx, a, nl)
       push_str(sb, "  popq %rbx\n  popq %rax\n")
@@ -23901,6 +23923,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           panic("selfhost: a builtin conversion `T(v)` needs a scalar operand — a struct/enum/tuple operand requires a matching `@convert fn(U) -> T` (Types §4.6 / TYP-6)")
         }
         srcf := is_float_expr(a0, cx)
+        if not srcf and not expr_is_numlit(a0) { ir::float_as_int_refuse(a0, cx.src) }
         emit_gas(a0, sb, cx, a, nl)
         if ck == 1 and not srcf {
           push_str(sb, "  popq %rax\n  cvtsi2sd %rax, %xmm0\n  movq %xmm0, %rax\n  pushq %rax\n")
@@ -34863,6 +34886,8 @@ mark_variadic_print_deps := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), 
     mark_lit(rb, decls, src, "print")
     mark_lit(rb, decls, src, "print_one_int")
     mark_lit(rb, decls, src, "print_one_float")
+    ## the shared IR writes an unsigned hole whose type has no spelling with it (`ir::build` `ib_print_hole`)
+    mark_lit(rb, decls, src, "print_uint")
   }
 }
 
@@ -35791,9 +35816,10 @@ x86_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Are
   x86_const_at(v, t)
 }
 ## `v` in the canonical form of `t`. A literal-only expression is exact (Comptime §1.1) and keeps its word;
-## a type that is not a kernel scalar gives no value.
+## a type that is not a kernel scalar gives no value, and neither does a float one: `v` is an integer.
 x86_const_at := fn(v : i64, t : ir::VTy) -> Option(i64) {
   if ir::vty_is_lit(t) { return Option(i64).Some(v) }
+  if ir::vty_is_float(t) { return Option(i64).None }
   ir::vty_word(v, t)
 }
 ## The type of the module constant `d`: the one it declares, else its initializer's.
@@ -36718,9 +36744,10 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           ## `LABEL`/`LABEL+8`. Was MISSING → a str global fell to the scalar `else` and emitted one
           ## `.quad 0` (null ptr, no len word) → `.len` read 0 and `bytes(S)[i]` null-derefed (segfault).
           emit_global_data_cells(d.value, sb, decls, src, a)
+        } else if emit_float_global_cell(d, sb, decls, src, a) {
+          ## a FLOAT global — one word, the constant's `f64` bits.
         } else if float_lit_span(d.value).n != 0 {
-          ## a FLOAT global — an 8-byte `.double` holding the IEEE-754 bits (the assembler computes them
-          ## from the verbatim source text, as for a `.Lflt` float-literal cell). Read/written as bits.
+          ## a float literal its format does not hold: the assembler reads the source text.
           fls := float_lit_span(d.value)
           push_str(sb, "  .double ")
           push_str(sb, str_at((src + fls.s), fls.n))
@@ -36747,7 +36774,12 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
         ## #1993: each definition's census row (fd 96; inert unless opened) names the path and the cause.
         how : X86Emit = x86_emit_path(decls, ti, sb, src, a, X86_IR_SELECT)
         x86fn_row(how, src, d, "", "", "")
-        if not x86fn_selected(how) { emit_fn(d, ti, sb, ptr(pcx), nl) }
+        if not x86fn_selected(how) {
+          leg_lo := sb.len
+          x86_legacy_copy_begin(ti, src, d, library_mode)
+          emit_fn(d, ti, sb, ptr(pcx), nl)
+          x86_legacy_copy_end(ti, sb, leg_lo)
+        }
       }
     }
     ## `@test` bodies belong only to the dedicated TOOL-5 artifact. Production executables and
@@ -36850,6 +36882,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## The UNCHECKED instances the emission above selected (Comptime §7.5, CT-11): inside the instances
   ## span, after every ordinary definition, so each recorded `@convert` already has its checked copy.
   emit_unchecked_instances(decls, sb, src, mar, nl, emit_hw)
+  x86_legacy_copies_end(decls, sb, src, library_mode)
   x86fn_done()
   ifree := 0
   ## slice 1c-β: close the final (instances) span at the end of the GAS and publish the span count.

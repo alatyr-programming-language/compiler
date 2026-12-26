@@ -296,7 +296,12 @@ ib_vty_ks := fn(t : VTy) -> Option(IbKS) {
     VcInt => { ib_int_ks(t.bytes, t.sg) }
     VcBool => { Option(IbKS).Some(IbKS(ty = Kty.KBool, sg = Sgn.SgNone)) }
     VcPtr => { Option(IbKS).Some(IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)) }
-    VcAbsent | VcUnknown | VcLit | VcFloat | VcAgg => { Option(IbKS).None }
+    VcFloat => {
+      if t.bytes == 4 { return Option(IbKS).Some(IbKS(ty = Kty.KF32, sg = Sgn.SgNone)) }
+      if t.bytes == 8 { return Option(IbKS).Some(IbKS(ty = Kty.KF64, sg = Sgn.SgNone)) }
+      Option(IbKS).None
+    }
+    VcAbsent | VcUnknown | VcLit | VcAgg => { Option(IbKS).None }
   }
 }
 ## Why a recorded value type gives no kernel type: a sema gap for the untyped classes, otherwise a type
@@ -377,44 +382,6 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
   }
   Option(IbKS).None
 }
-## Whether a declared type is a float, or a brand chain over one (`Meters := brand(f64)`): the class
-## no selector passes in a register (#1728). The kernel type cannot tell, because the library declares
-## `f64 := brand(bits64)` and `ib_type_ks` follows that brand to a 64-bit word. So the question goes to
-## sema's scalar table at each name of the chain `ib_type_ks` walks.
-ib_type_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) -> bool {
-  mut s := s0
-  mut n := n0
-  mut depth : usize = 0
-  while depth < 8 {
-    t : VTy = sema::sema_vty_scalar(src, s, n)
-    c : VCls = t.cls
-    match c { VcFloat => { return true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => {} }
-    bu := lower_layout::brand_underlying(decls, src, s, n)
-    if bu.n == 0 {
-      ## Not a brand. A type alias whose target is a float (`F := f64`) is resolved by
-      ## `sema_vty_name`, which follows both alias and brand chains.
-      vt : VTy = sema::sema_vty_name(src, s, n, decls)
-      vc : VCls = vt.cls
-      match vc { VcFloat => { return true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => {} }
-      return false
-    }
-    s = bu.s
-    n = bu.n
-    depth = depth + 1
-  }
-  false
-}
-## Whether parameter `pm` of function `d` may hold a float (#1728), the refusal both ends of a crossing
-## ask: the callee's own build (`ib_build_one`, `CSigParamFloat`) and an IR-built call (`ib_arg`).
-## `ib_type_is_float` reads the DECLARED span, which is the parameter's type only while `d` is not
-## generic: in a generic function a `T` bound to `f64` names no float there (#1731's review, N4). A
-## generic body is not built (`CGeneric`), and a call to an instance asks the SUBSTITUTED parameter type
-## itself (`ib_gen_ks`, IR-40), so a generic `d` answers true here, refused by name rather than read off
-## a type parameter.
-ib_param_may_be_float := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, pm : Param) -> bool {
-  if d.is_generic { return true }
-  ib_type_is_float(decls, src, pm.ts, pm.tl)
-}
 ib_vreg_ks := fn(f : ptr(mut IrFn), v : VRegId) -> IbKS {
   t : Kty = vreg_ty(f, usize(v))
   s : Sgn = vreg_sg(f, usize(v))
@@ -476,6 +443,12 @@ ib_coerce := fn(bp : ptr(mut IbB), in out a : rt::Arena, x : VRegId, to : IbKS, 
     ## Same width, different sign: re-sign (the bits are identical at the same width).
     resigns := kty_eq(from.ty, to.ty)
     if widens or resigns { w := ib_ext_to(bp, a, x, to); return Option(VRegId).Some(w) }
+  }
+  ## `f32` into `f64` holds every value (Types §4.2, the widening class).
+  if kty_eq(from.ty, Kty.KF32) and kty_eq(to.ty, Kty.KF64) {
+    wd := ib_fresh(bp, a, to)
+    i := e_width(ib_b_f(bp), a, Op.OpFExt, Sgn.SgNone, to.ty, from.ty, wd, x)
+    return Option(VRegId).Some(wd)
   }
   ib_no(bp, at, NyWhy.NwDisagree)
 }
@@ -755,8 +728,9 @@ ib_bx := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(VR
     Expr::AddrOf(pl) => { return ib_bx_addr_of(bp, a, e, pl) }
     Expr::Match(scr, arms) => { return ib_bx_match(bp, a, e, scr, arms) }
     Expr::Try(inner) => { return ib_bx_try(bp, a, e, inner) }
+    Expr::FloatLit(s, n) => { return ib_bx_float_lit(bp, a, e, s, n) }
     Expr::StructLit | Expr::EnumLit | Expr::StrLit
-      | Expr::ArrayLit | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::ArrayLit | Expr::Slice | Expr::CompField | Expr::Lambda
       | Expr::FnRef => { ib_refuse_expr(bp, e, NyWhy.NwOutside) }
   }
   Option(VRegId).None
@@ -865,6 +839,7 @@ ib_bx_callv := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : u
 ## `ib_lit_fold` could not fold, or a bitwise one whose value its type cannot hold, `ib_bx_bits`).
 ib_bx_num := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v : i64) -> Option(VRegId) {
   k := ib_ty(bp, e)?
+  if kty_is_float(k.ty) { return ib_float_int(bp, a, e, k) }
   cv := ib_canon(v, k)
   if v >= 0 and cv != v { return ib_no(bp, e, NyWhy.NwLit) }
   d := ib_konst(bp, a, k, cv)
@@ -937,6 +912,11 @@ ib_u64_pattern_lit := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
       | Expr::Loop => {}
   }
   Option(i64).None
+}
+## The value of an integer literal node that `i64` holds; `None` for one above it, whose word reads negative.
+ib_num_signed := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
+  po : Option(i64) = ib_u64_pattern_lit(bp, e)
+  match po { Some(x) => { Option(i64).None }; None => { ib_num_value(e) } }
 }
 ## One exact arithmetic or bitwise step over `i64`, when the result fits; any other operator is not
 ## folded.
@@ -1136,10 +1116,56 @@ ib_bx_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : u
   ib_no(bp, e, NyWhy.NwOutside)
 }
 ## Whether module value `d` is a one-word scalar cell its symbol names: a literal's, or (#1960) a brand
-## constructor's over a literal, which only x86_64 lays down (the other selectors refuse its `addr @G`).
+## constructor's over a literal, which only x86_64 lays down (the other selectors refuse its `addr @G`), or a
+## float constant's (`fglobal_of`), likewise.
 ib_global_cell := fn(bp : ptr(mut IbB), d : Decl) -> bool {
-  lower_layout::global_has_scalar_cell(d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d)
+  if lower_layout::global_has_scalar_cell(d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d) { return true }
+  g : FGlobal = fglobal_of(ib_b_decls(bp), ib_b_src(bp), d)
+  fglobal_is(g)
 }
+## A read of the module value `d` of a float type (`fglobal_of` answered `g`): an immutable one is its
+## constant, a `mut` one its cell's `f64`, narrowed for an `f32` (exact: the cell holds an `f32`'s value).
+ib_bx_float_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, d : Decl, g : FGlobal) -> Option(VRegId) {
+  double := fglobal_is_double(g)
+  k := ib_ty(bp, e)?
+  if not kty_is_float(k.ty) or kty_eq(k.ty, Kty.KF64) != double { return ib_no(bp, e, NyWhy.NwDisagree) }
+  if not ast::local_is_mut(ib_b_src(bp), d.name_start) {
+    bits : Option(i64) = fglobal_bits(a, ib_b_decls(bp), ib_b_src(bp), d.value, double)
+    return ib_fconst(bp, a, e, k, bits)
+  }
+  pa := ib_global_addr(bp, a, di, d)
+  w := ib_fresh(bp, a, ib_ks_f64())
+  ow := o_vreg(w)
+  opa := o_vreg(pa)
+  on := o_none()
+  i1 := e_mem(ib_b_f(bp), a, Op.OpLoad, Kty.KF64, Sgn.SgNone, ow, opa, 0, on)
+  if double { return Option(VRegId).Some(w) }
+  dv := ib_fresh(bp, a, k)
+  i2 := e_width(ib_b_f(bp), a, Op.OpFDemote, Sgn.SgNone, k.ty, Kty.KF64, dv, w)
+  Option(VRegId).Some(dv)
+}
+## `G = v` of such a `mut` value: the whole cell, an `f32` widened to the `f64` of its value.
+ib_store_float_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, d : Decl, g : FGlobal, v : ptr(Expr)) {
+  double := fglobal_is_double(g)
+  wk : IbKS = ib_ks_f64()
+  mut k : IbKS = wk
+  if not double { k = IbKS(ty = Kty.KF32, sg = Sgn.SgNone) }
+  vo : Option(VRegId) = ib_value_ctx(bp, a, v, k)
+  match vo {
+    Some(x) => {
+      mut w : VRegId = x
+      if not double {
+        w = ib_fresh(bp, a, wk)
+        i1 := e_width(ib_b_f(bp), a, Op.OpFExt, Sgn.SgNone, wk.ty, k.ty, w, x)
+      }
+      pa := ib_global_addr(bp, a, di, d)
+      opa := o_vreg(pa)
+      ib_store_at(bp, a, opa, ib_word_fld(wk), w)
+    }
+    None => {}
+  }
+}
+ib_ks_f64 := fn() -> IbKS { IbKS(ty = Kty.KF64, sg = Sgn.SgNone) }
 ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize) -> Option(VRegId) {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
@@ -1148,7 +1174,11 @@ ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di
   if (mutable and not ib_global_cell(bp, d)) or ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) {
     return ib_no(bp, e, NyWhy.NwOutside)
   }
+  g : FGlobal = fglobal_of(ib_b_decls(bp), src, d)
+  if fglobal_is(g) { return ib_bx_float_global(bp, a, e, di, d, g) }
   k := ib_ty(bp, e)?
+  ## A float value `fglobal_of` does not evaluate (`Y : f64 = X`): its cell or word is not known to hold its bits.
+  if kty_is_float(k.ty) { return ib_no(bp, e, NyWhy.NwOutside) }
   mut lit : Option(i64) = ib_num_value(d.value)
   ## #1960: a brand constructor over a literal is that literal's word.
   match lower_layout::brand_ctor_value(ib_b_decls(bp), src, d.value) { Some(bv) => { lit = ib_num_value(bv) }; None => {} }
@@ -1238,6 +1268,7 @@ ib_bx_cmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstB
   ## IR-36: an equality over views compares content, not words.
   if ib_bin_is_eqne(b) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_eq(bp, a, e, b, l, r) }
   if cc_is_ordering(cc) and (ib_is_view_expr(bp, a, l) or ib_is_view_expr(bp, a, r)) { return ib_bx_str_order(bp, a, e, cc, l, r) }
+  if ib_is_float(l) or ib_is_float(r) { return ib_bx_fcmp(bp, a, e, cc, l, r) }
   lt : VTy = sty_get_cur(l)
   rt2 : VTy = sty_get_cur(r)
   mut lv : VRegId = VRegId(0)
@@ -1384,6 +1415,7 @@ ib_bx_ptr_add := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : 
 ib_bx_arith := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
   ## IR-36: an operator over a pointer is address arithmetic, not an integer operation.
   if ib_is_ptr_arith(e) { return ib_bx_ptr_add(bp, a, e, b, l, r) }
+  if ib_is_float(e) { return ib_bx_farith(bp, a, e, b, l, r) }
   ## A literal-only `+ - *` is a comptime number (Types §2.3): its exact value takes the type the
   ## context gave the expression, never each literal's. `a : i8 = 0 - 128` is -128, although sema types
   ## the literal `128` at `i8` too, where it does not fit.
@@ -1498,6 +1530,169 @@ ib_bx_bits := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : Ast
   orr := o_vreg(pr.r)
   io : Op = ib_bin_op(b)
   i := e_bin(ib_b_f(bp), a, io, Mode.MdNone, Sgn.SgNone, k.ty, d, ol, orr)
+  Option(VRegId).Some(d)
+}
+
+## ── floating point (docs/ir.md §7.2, slice 8) ──
+## A float is a value of `f32` or `f64` in a vreg of that kernel type. Its operations are IEEE-754 at the
+## operands' own format, each rounded to nearest, ties to even, and none traps (Concurrency §7).
+
+## Did sema record `e` as a floating-point value?
+ib_is_float := fn(e : ptr(Expr)) -> bool {
+  t : VTy = sty_get_cur(e)
+  c : VCls = t.cls
+  match c { VcFloat => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => { false } }
+}
+## A constant of the float type `k` with encoding `bits`; `None`, refused at `e` as a literal its type
+## cannot hold, when there is none (Types §9.1).
+ib_fconst := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS, bits : Option(i64)) -> Option(VRegId) {
+  match bits {
+    Some(x) => {
+      d := ib_fresh(bp, a, k)
+      i := e_fconst(ib_b_f(bp), a, k.ty, d, x)
+      Option(VRegId).Some(d)
+    }
+    None => { ib_no(bp, e, NyWhy.NwLit) }
+  }
+}
+## A floating-point literal at the type sema recorded, rounded once from its text (`fdec`).
+ib_bx_float_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : usize, n : usize) -> Option(VRegId) {
+  k := ib_ty(bp, e)?
+  if not kty_is_float(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+  bits : Option(i64) = fd_bits(a, str_at((ib_b_src(bp) + s), n), kty_eq(k.ty, Kty.KF64))
+  ib_fconst(bp, a, e, k, bits)
+}
+## An integer literal, or an expression of integer literals only, at the float type `k`: the integer's
+## exact value, which `k` must hold exactly (Types §9.1). Two answers the specification leaves open are
+## not built (Comptime §1.1, spec#87): a quotient or remainder (`7 / 2` is 3 or 3.5), and a zero written
+## with an operator (`-0` is +0.0 or -0.0).
+ib_float_int := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : IbKS) -> Option(VRegId) {
+  vo : Option(i64) = ib_lit_fold_in(bp, e, true)
+  match vo {
+    Some(v) => {
+      if ib_int_lit_divides(e) or (v == 0 and not ib_is_plain_zero(bp, e)) { return ib_no(bp, e, NyWhy.NwOutside) }
+      bits : Option(i64) = fd_int_bits(a, v, kty_eq(k.ty, Kty.KF64))
+      ib_fconst(bp, a, e, k, bits)
+    }
+    None => { ib_no(bp, e, NyWhy.NwLit) }
+  }
+}
+## Does the integer-literal expression `e` hold a `/` or a `%`?
+ib_int_lit_divides := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Bin(op, l, r) => {
+      bo : Option(AstBin) = ib_bin_of(op)
+      match bo { Some(b) => { if ib_bin_divides(b) { return true } }; None => {} }
+      ib_int_lit_divides(l) or ib_int_lit_divides(r)
+    }
+    Expr::Unchecked(inner) => { ib_int_lit_divides(inner) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## Is `e` a zero written as one literal with no `-`, or the zero the compiler wrote (it has no span)?
+ib_is_plain_zero := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(v, s, n) => { n == 0 or bytes(str_at((ib_b_src(bp) + s), 1))[0] != 45 }
+    Expr::Unchecked(inner) => { ib_is_plain_zero(bp, inner) }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## The IR op of a floating-point `+ - * /`; `None` for every other operator (`%` is defined on integers
+## only, Concurrency §7.8).
+ib_fbin_op := fn(b : AstBin) -> Option(Op) {
+  match b {
+    BAdd => { Option(Op).Some(Op.OpFAdd) }
+    BSub => { Option(Op).Some(Op.OpFSub) }
+    BMul => { Option(Op).Some(Op.OpFMul) }
+    BDiv => { Option(Op).Some(Op.OpFDiv) }
+    BRem | BBand | BBor | BBxor | BEq | BNe | BLt | BGt | BLe | BGe | BAnd | BOr | BNot => { Option(Op).None }
+  }
+}
+## `+ - * /` over floats, one IEEE operation at `e`'s format and no guard (Concurrency §7.4). `-x`, which
+## the parser writes `0 - x` with a marked zero (#1154), is the sign flip `fneg`: `0.0 - x` would answer
+## +0.0 for `x` = +0.0. An expression of literals is built as written too: Comptime §1.1 evaluates it one
+## operation at a time in the same format, so the run-time operations give its value.
+ib_bx_farith := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : AstBin, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
+  k := ib_ty(bp, e)?
+  fo : Option(i64) = ib_lit_fold(bp, e)
+  match fo { Some(v) => { return ib_float_int(bp, a, e, k) }; None => {} }
+  oo : Option(Op) = ib_fbin_op(b)
+  mut o := Op.OpFSub
+  match oo { Some(x) => { o = x }; None => { return ib_no(bp, e, NyWhy.NwOutside) } }
+  if ib_bin_is_sub(b) and ast::neg_zero_is(l) {
+    nv := ib_value_at(bp, a, r, k)?
+    nd := ib_fresh(bp, a, k)
+    ox := o_vreg(nv)
+    on := o_none()
+    i1 := e_bin(ib_b_f(bp), a, Op.OpFNeg, Mode.MdNone, Sgn.SgNone, k.ty, nd, ox, on)
+    return Option(VRegId).Some(nd)
+  }
+  lv := ib_value_at(bp, a, l, k)?
+  rv := ib_value_at(bp, a, r, k)?
+  d := ib_fresh(bp, a, k)
+  ol := o_vreg(lv)
+  orr := o_vreg(rv)
+  i2 := e_bin(ib_b_f(bp), a, o, Mode.MdNone, Sgn.SgNone, k.ty, d, ol, orr)
+  Option(VRegId).Some(d)
+}
+## `f32(x)` / `f64(x)` (Types §4.2, the widening and numeric classes): an integer of any width rounds once
+## to the nearest value of `to`, an `f32` widens exactly. An `f64` into `f32` is refused: Types §4.2's
+## narrowing traps out of range, Concurrency §7.4's overflow answers an infinity, and the specification
+## does not say which one the conversion is.
+ib_bx_to_float := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), to : IbKS, x : ptr(Expr)) -> Option(VRegId) {
+  lk : VTy = sty_get_cur(x)
+  if vty_is_lit(lk) { return ib_float_int(bp, a, x, to) }
+  xv := ib_bx(bp, a, x)?
+  from : IbKS = ib_vreg_ks(ib_b_f(bp), xv)
+  if kty_eq(from.ty, to.ty) { return Option(VRegId).Some(xv) }
+  if kty_eq(from.ty, Kty.KF32) { return ib_coerce(bp, a, xv, to, e) }
+  if not kty_is_int(from.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
+  d := ib_fresh(bp, a, to)
+  i := e_width(ib_b_f(bp), a, Op.OpIToF, from.sg, to.ty, from.ty, d, xv)
+  Option(VRegId).Some(d)
+}
+## The float `x` converted to the integer type `to` (Concurrency §7.7): toward zero, a NaN or a value out
+## of range trapping in checked code and hardware-defined under `unchecked`. `ftoi` answers 64 bits; a
+## narrower type takes the signed answer, which holds all of its values, and then the checked narrowing.
+ib_float_to_int := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), x : VRegId, to : IbKS) -> Option(VRegId) {
+  from : IbKS = ib_vreg_ks(ib_b_f(bp), x)
+  sp := ib_span_of(bp, e)
+  mut k : IbKS = ib_ks_i64(Sgn.SgS)
+  if kty_bytes(to.ty) == 8 { k = to }
+  d := ib_fresh(bp, a, k)
+  mut it := st_mk(Op.OpFToI, k.ty, k.sg, Mode.MdChk)
+  if ib_b_unch(bp) { it.md = Mode.MdHw } else { it.tk = TrapKind.TkNarrow }
+  it.from = from.ty
+  set_dst(it, d)
+  ox := o_vreg(x)
+  set_a(it, ox)
+  set_span(it, sp)
+  i := emit(ib_b_f(bp), a, it)
+  nw := ib_narrow_to(bp, a, d, to, TrapKind.TkNarrow, sp)
+  Option(VRegId).Some(nw)
+}
+## A comparison of floats: `fcmp` at the operands' one format, unordered with a NaN (Concurrency §7.5).
+ib_bx_fcmp := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cc : Cc, l : ptr(Expr), r : ptr(Expr)) -> Option(VRegId) {
+  mut at := r
+  if ib_is_float(l) { at = l }
+  k := ib_ty(bp, at)?
+  lv := ib_value_at(bp, a, l, k)?
+  rv := ib_value_at(bp, a, r, k)?
+  d := ib_fresh(bp, a, ib_bool_ks())
+  mut it := st_mk(Op.OpFCmp, k.ty, Sgn.SgNone, Mode.MdNone)
+  it.cc = cc
+  set_dst(it, d)
+  ol := o_vreg(lv)
+  orr := o_vreg(rv)
+  set_a(it, ol)
+  set_b(it, orr)
+  i := emit(ib_b_f(bp), a, it)
   Option(VRegId).Some(d)
 }
 
@@ -1632,6 +1827,13 @@ ib_bx_bitcast := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inne
   ## ptr-to-ptr: `bitcast(ptr(mut T), p)` — same representation, the cast is a type annotation with no
   ## code (ABI §6: all pointers are one register class).
   if kty_is_ptr(from.ty) and kty_is_ptr(k.ty) { return Option(VRegId).Some(xv) }
+  ## A float against an integer of its width: the bits unchanged (Types §4.4), whatever they encode.
+  if kty_is_float(from.ty) and kty_eq(from.ty, k.ty) { return Option(VRegId).Some(xv) }
+  if kty_is_float(from.ty) != kty_is_float(k.ty) and (kty_is_int(from.ty) or kty_is_int(k.ty)) {
+    fd := ib_fresh(bp, a, k)
+    i4 := e_width(ib_b_f(bp), a, Op.OpBits, k.sg, k.ty, from.ty, fd, xv)
+    return Option(VRegId).Some(fd)
+  }
   if not kty_is_int(from.ty) or not kty_is_int(k.ty) { return ib_no(bp, e, NyWhy.NwOutside) }
   rs := ib_ext_to(bp, a, xv, k)
   Option(VRegId).Some(rs)
@@ -1818,8 +2020,10 @@ ib_call_brand_convert := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Exp
 ## An integer is widened, or narrowed by `fit` (`narrow` trap) — `ext` inside `unchecked` (§4). A `bool`
 ## becomes 0 or 1.
 ib_bx_conv := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), to : IbKS, na : usize, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
-  if na != 1 or not kty_is_int(to.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
+  if na != 1 { return ib_no_call(bp, e, Construct.ECallCast) }
   a0 := deref(arg_at(ah, "argument list ended early"))
+  if kty_is_float(to.ty) { return ib_bx_to_float(bp, a, e, to, a0.e) }
+  if not kty_is_int(to.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
   lk : VTy = sty_get_cur(a0.e)
   if vty_is_lit(lk) {
     nv : Option(i64) = ib_num_value(a0.e)
@@ -1838,6 +2042,7 @@ ib_bx_conv := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), to : Ib
     ib_plain(bp, a, Op.OpEnd)
     return Option(VRegId).Some(res)
   }
+  if kty_is_float(from.ty) { return ib_float_to_int(bp, a, e, xv, to) }
   if not kty_is_int(from.ty) { return ib_no_call(bp, e, Construct.ECallCast) }
   w := ib_ext_to(bp, a, xv, ib_ks_i64(from.sg))
   sp := ib_span_of(bp, e)
@@ -1950,6 +2155,8 @@ ib_rotate := fn(bp : ptr(mut IbB), in out a : rt::Arena, sk : ShiftK, k : IbKS, 
 ## `ib_coerce` when sema accepted a narrower integer); the result is sema's record of the call, and it
 ## must be the callee's declared result.
 ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
+  tpo : Option(IbTpl) = ib_print_tpl(bp, a, cs, cl, na)
+  match tpo { Some(tp) => { return ib_print(bp, a, e, tp, ah) }; None => {} }
   ce : IbCallee = ib_callee(bp, a, cs, cl)
   match ce {
     CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }
@@ -1965,6 +2172,220 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
     }
   }
   CallOut.CoRefused
+}
+## The library functions a `print("…{}…", args…)` call is built from: `std::io::print`, which writes one
+## `str`, and the generic `std::fmt::print_one`, which renders one value.
+IbTpl := struct { wr : usize, one : usize }
+## Is the call `[cs, cs+cl)` one of `std::fmt::print` (Functions §7.1)? Asked of the predicate the legacy
+## expansion asks (`lower::variadic_print_target`), after the name, which almost every call fails.
+ib_print_tpl := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize) -> Option(IbTpl) {
+  none := Option(IbTpl).None
+  src := ib_b_src(bp)
+  nm : IbSpan = ib_last_segment(src, cs, cl)
+  if str_at((src + nm.s), nm.n) != "print" or ib_name_local(bp, cs, cl) { return none }
+  decls := ib_b_decls(bp)
+  bv : IbB = deref(bp)
+  vi : i64 = lower::variadic_print_target(decls, src, cs, cl, na, bv.mod_s, bv.mod_n, a)
+  if vi < 0 or not ib_decl_named(decls, src, usize(vi), "std__fmt", "print") { return none }
+  wo : Option(usize) = ib_decl_of_mod(decls, src, "std__io", "print")
+  oo : Option(usize) = ib_decl_of_mod(decls, src, "std__fmt", "print_one")
+  match wo {
+    Some(w) => { match oo { Some(o) => { return Option(IbTpl).Some(IbTpl(wr = w, one = o)) }; None => {} } }
+    None => {}
+  }
+  none
+}
+ib_decl_named := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, md : str, nm : str) -> bool {
+  d : Decl = deref(ib_decl_ptr(decls, i))
+  d.is_fn and str_at((src + d.name_start), d.name_len) == nm and str_at((src + d.mod_start), d.mod_len) == md
+}
+## The one function `nm` that module `md` declares.
+ib_decl_of_mod := fn(decls : ptr(rt::Vec), src : ptr(u8), md : str, nm : str) -> Option(usize) {
+  cnt := rt::vec_len(deref(decls))
+  mut r := Option(usize).None
+  mut i : usize = 0
+  while i < cnt {
+    if ib_decl_named(decls, src, i, md, nm) {
+      match r { Some(x) => { return Option(usize).None }; None => { r = Option(usize).Some(i) } }
+    }
+    i = i + 1
+  }
+  r
+}
+## `print("a {} b", x)` in statement position (Functions §7.1, Stdlib appendix §2.7): the template's literal
+## runs and its arguments are written in order, each by one library call. `{{` and `}}` are a brace each. A
+## brace that comes from an escape (`\x7b`) is text. Anything but a literal template whose holes are as many
+## as the arguments is refused, and so is an argument whose type sema did not record (`ib_print_hole`).
+ib_print := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), t : IbTpl, ah : Option(ptr(mut Arg))) -> CallOut {
+  src := ib_b_src(bp)
+  f0 := deref(arg_at(ah, "argument list ended early"))
+  match deref(f0.e) {
+    Expr::StrLit(ss, sl, lbl, ps, pn) => {
+      if pn != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+      bo : Option(VRegId) = ib_strlit_addr(bp, a, ss, sl, lbl)
+      match bo {
+        Some(base) => {
+          mut args : Option(ptr(mut Arg)) = f0.next
+          ## `i` counts the literal's source bytes, `n` the bytes they stand for, `from` where the run began.
+          mut i : usize = 0
+          mut n : usize = 0
+          mut from : usize = 0
+          while n < sl {
+            lb : lower_layout::LitByte = lower_layout::str_lit_byte(src, ss, i)
+            mut two := ""
+            if lb.w == 1 and n + 1 < sl { two = str_at((src + ss + i), 2) }
+            if two == "{{" or two == "}}" {
+              if not ib_print_run(bp, a, t, base, from, n + 1 - from) { return CallOut.CoRefused }
+              i = i + 2
+              n = n + 2
+              from = n
+            } else if two == "{}" {
+              if not ib_print_run(bp, a, t, base, from, n - from) { return CallOut.CoRefused }
+              match args {
+                Some(gq) => {
+                  g := deref(arg_p(gq))
+                  if not ib_print_hole(bp, a, t, g.e) { return CallOut.CoRefused }
+                  args = g.next
+                }
+                None => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+              }
+              i = i + 2
+              n = n + 2
+              from = n
+            } else {
+              i = i + lb.w
+              n = n + 1
+            }
+          }
+          match args { Some(gx) => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }; None => {} }
+          if not ib_print_run(bp, a, t, base, from, n - from) { return CallOut.CoRefused }
+          return CallOut.CoVoid
+        }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  ib_refuse_expr(bp, f0.e, NyWhy.NwOutside)
+  CallOut.CoRefused
+}
+## Write the `n` bytes at `base + from`, a run of the template; an empty run makes no call.
+ib_print_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbTpl, base : VRegId, from : usize, n : usize) -> bool {
+  if n == 0 { return true }
+  fr := ib_new_obj(bp, a, ib_view_st())
+  at := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(from))
+  pv := ib_gep(bp, a, base, at, 1)
+  ib_store_field(bp, a, fr, ib_view_ptr_fld(), pv)
+  lv := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(n))
+  ib_store_field(bp, a, fr, ib_view_len_fld(), lv)
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), t.wr))
+  rk : Option(IbKS) = ib_type_ks(ib_b_decls(bp), ib_b_src(bp), d.ret_ts, d.ret_tl)
+  match rk {
+    Some(kr) => {
+      dnm := str_at((ib_b_src(bp) + d.name_start), d.name_len)
+      f := ib_b_f(bp)
+      av := ib_addr_obj(bp, a, fr)
+      mut it := inst0(Op.OpCall)
+      sym := prog_sym(ib_b_p(bp), a, t.wr, dnm.ptr, dnm.len)
+      ocallee := o_sym(sym)
+      set_a(it, ocallee)
+      it.pool = pool_push(f, a, usize(av))
+      it.n = 1
+      rv := ib_fresh(bp, a, kr)
+      set_dst(it, rv)
+      i0 := emit(f, a, it)
+      true
+    }
+    None => { false }
+  }
+}
+## How the argument of a hole is written: a `str` as it is, a value whose type is spelled by `print_one(T, x)`,
+## and an integer whose type has no spelling by the function of its signedness, which writes the same digits.
+IbHole := enum { HoStr, HoType(IbSpan), HoInt, HoUint, HoNone }
+## Render the argument `x` of a hole. The type is sema's record of `x`, never read off its shape; an
+## unconstrained integer literal is the native signed integer (Types §9.1). A type that decides no renderer is
+## refused, and so is a brand over `str`, `char` or `bool`, which none matches (#2418).
+ib_print_hole := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbTpl, x : ptr(Expr)) -> bool {
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  h : IbHole = ib_hole_of(decls, src, x)
+  mut di : Option(usize) = Option(usize).None
+  mut rest : Option(ptr(mut Arg)) = Option(ptr(mut Arg)).Some(parser::gnode(ptr(a), Arg(e = x, next = Option(ptr(mut Arg)).None)))
+  match h {
+    HoStr => { di = Option(usize).Some(t.wr) }
+    HoType(ts) => {
+      di = Option(usize).Some(t.one)
+      rest = Option(ptr(mut Arg)).Some(parser::gnode(ptr(a), Arg(e = parser::newnode(ptr(a), Expr.Var(ts.s, ts.n)), next = rest)))
+    }
+    HoInt => { di = ib_decl_of_mod(decls, src, "std__fmt", "print_one_int") }
+    HoUint => { di = ib_decl_of_mod(decls, src, "std__io", "print_uint") }
+    HoNone => {}
+  }
+  mut co := CallOut.CoRefused
+  match di {
+    Some(i) => {
+      d : Decl = deref(ib_decl_ptr(decls, i))
+      c := parser::newnode(ptr(a), Expr.Call(d.name_start, d.name_len, d.arity, rest))
+      ## Each of them is declared `-> isize`; the result is dropped.
+      sty_put_cur(c, vty_s(8))
+      if d.is_generic { co = ib_call_generic(bp, a, c, d.name_start, d.name_len, i, d.arity, rest) }
+      else { co = ib_call_decl(bp, a, c, i, d.arity, rest) }
+      if ib_b_failed(bp) { return false }
+    }
+    None => {}
+  }
+  match co { CoValue(v) => { true }; CoVoid | CoAgg | CoRefused => { ib_refuse_expr(bp, x, NyWhy.NwOutside); false } }
+}
+ib_hole_of := fn(decls : ptr(rt::Vec), src : ptr(u8), x : ptr(Expr)) -> IbHole {
+  sp : TySpell = sty_spell_get_cur(x)
+  if spell_bytes_view(sp) { return IbHole.HoStr }
+  if spell_is_text(sp) {
+    if str_at((src + sp.s), sp.n) == "str" { return IbHole.HoStr }
+    if lower::hole_brand_no_render(decls, src, sp.s, sp.n) { return IbHole.HoNone }
+    return IbHole.HoType(IbSpan(s = sp.s, n = sp.n))
+  }
+  if spell_char_lit(sp) { return IbHole.HoNone }
+  if spell_i64(sp) { return IbHole.HoInt }
+  if sp.layers != 0 { return IbHole.HoNone }
+  mut arith := false
+  match deref(x) {
+    ## A `char` literal and a folded constant are both a number without source digits, which the node does not
+    ## tell apart; only a negative one is no `char`.
+    Expr::Num(v, ns, nl) => { if nl == 0 and v >= 0 { return IbHole.HoNone }; return IbHole.HoInt }
+    Expr::Bin(op, l, r) => { arith = true }
+    Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  vt : VTy = sty_get_cur(x)
+  match vt.cls {
+    VcBool => { return ib_hole_builtin(decls, src, "base__bool", "bool") }
+    VcLit => { return IbHole.HoInt }
+    VcInt => {
+      if sgn_eq(vt.sg, Sgn.SgS) { return IbHole.HoInt }
+      if vt.bytes == 8 { return IbHole.HoUint }
+      ## Four unsigned bytes may be a `char`, except as the result of arithmetic.
+      if vt.bytes != 4 or arith { return IbHole.HoInt }
+    }
+    VcAbsent | VcUnknown | VcPtr | VcFloat | VcAgg => {}
+  }
+  IbHole.HoNone
+}
+## The library's declaration of a builtin type, whose name spells it.
+ib_hole_builtin := fn(decls : ptr(rt::Vec), src : ptr(u8), md : str, nm : str) -> IbHole {
+  cnt := rt::vec_len(deref(decls))
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(ib_decl_ptr(decls, i))
+    if not d.is_fn and str_at((src + d.name_start), d.name_len) == nm and str_at((src + d.mod_start), d.mod_len) == md {
+      return IbHole.HoType(IbSpan(s = d.name_start, n = d.name_len))
+    }
+    i = i + 1
+  }
+  IbHole.HoNone
 }
 ## A call to a generic with its type arguments left out (Functions §2.4), written out in full: the
 ## declaration it names, and the argument list with each inferred type argument at its parameter's place.
@@ -2308,7 +2729,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
 ## - each written type argument is a type the call spells (`lower::type_arg_full_at`, the span the
 ##   legacy emitter mangles), not a local or parameter of the caller (`ECallGenericTArg`);
 ## - each value parameter and the result is, with the type parameters replaced by the written arguments,
-##   a kernel scalar or a pointer, passed by value and not a float (`ECallGenericSig`). A pointer to a
+##   a kernel scalar or a pointer, passed by value (`ECallGenericSig`). A pointer to a
 ##   type parameter is a pointer whatever the argument (`ptr(T)`); any other spelling that names a type
 ##   parameter (`Option(T)`, `[T; 4]`) is refused, and so is a signature type of another module that
 ##   does not resolve alike from here (#1731's rule, as `ib_sig_resolves_here`);
@@ -2780,7 +3201,7 @@ ib_gen_ty_alike := fn(bp : ptr(mut IbB), d : Decl, pm : Param) -> bool {
 ## The kernel type of the instance's spelling `[s, s+n)` from generic declaration `d`: a bare type
 ## parameter is its written argument (resolved here, where the call wrote it); a pointer is a pointer
 ## whatever its pointee names; any other spelling must name no type parameter, and from another module
-## must resolve alike from here. A float is refused (#1728). `None` is outside the scalar convention.
+## must resolve alike from here. `None` is outside the scalar convention.
 ib_gen_ks := fn(bp : ptr(mut IbB), d : Decl, g : IbGenSub, s : usize, n : usize) -> Option(IbKS) {
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
@@ -2800,7 +3221,6 @@ ib_gen_ks := fn(bp : ptr(mut IbB), d : Decl, g : IbGenSub, s : usize, n : usize)
       }
     }
   }
-  if ib_type_is_float(decls, src, ws, wn) { return Option(IbKS).None }
   ib_type_ks(decls, src, ws, wn)
 }
 ## Whether the type spelling `[s, s+n)` names `[ns, ns+nl)` as a whole identifier.
@@ -2994,9 +3414,9 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
   pk : Option(IbKS) = ib_type_ks(ib_b_decls(bp), ib_b_src(bp), pm.ts, pm.tl)
   match pk {
     Some(want) => {
-      ## #1728: a float argument would leave in an integer register, where a legacy callee does not
-      ## look for it; the callee's float parameter is refused on the IR side (`CSigParamFloat`).
-      if ib_param_may_be_float(ib_b_decls(bp), ib_b_src(bp), cd, pm) { ib_refuse_expr(bp, ae, NyWhy.NwOutside); return Option(VRegId).None }
+      ## A generic callee's parameter type names no scalar here (#1731's review, N4): a call to an instance
+      ## asks the substituted type itself (`ib_gen_ks`, IR-40).
+      if cd.is_generic { ib_refuse_expr(bp, ae, NyWhy.NwOutside); return Option(VRegId).None }
       if pm.pmode == 0 {
         ro : Option(VRegId) = ib_recv_ref(bp, a, e, pm, ae, want)
         match ro { Some(rv) => { return ro }; None => { if ib_b_failed(bp) { return ro } } }
@@ -3255,7 +3675,8 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
           di := usize(x)
           src := ib_b_src(bp)
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-          if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) and not ast::binding_is_comptime(src, d.name_start) {
+          ## The cell of an `f32` module value holds an `f64` (`fglobal`), so it is no `f32` place.
+          if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) and not ast::binding_is_comptime(src, d.name_start) and not kty_eq(want.ty, Kty.KF32) {
             r = Option(VRegId).Some(ib_global_addr(bp, a, di, d))
           }
         }
@@ -3263,7 +3684,7 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
       }
     }
     Expr::Field(fb, fs, fl) => {
-      if ib_ks_word(want) {
+      if ib_ks_cell(want) {
         plo : Option(IbPlace) = ib_place_of(bp, a, fb)
         match plo {
           Some(pl) => {
@@ -3293,11 +3714,11 @@ ib_scalar_place_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr
       }
     }
     Expr::Index(xb, xi) => {
-      if ib_ks_word(want) {
+      if ib_ks_cell(want) {
         apo : Option(IbArrAt) = ib_arr_place(bp, a, xb)
         match apo {
           Some(ap) => {
-            if ap.stride == 8 and ib_ks_eq(ib_arr_at_ks(ap), want) {
+            if ap.stride == usize(kty_bytes(want.ty)) and ib_ks_eq(ib_arr_at_ks(ap), want) {
               x : IbIx = ib_arr_index(bp, a, ap, xi)
               eo : Option(IbElem) = ib_arr_elem(bp, a, ae, ap, x)
               match eo {
@@ -3787,6 +4208,24 @@ ib_struct_scalar_fields := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt
   }
   true
 }
+## Does struct `st`, all of whose fields are scalars, have a float field?
+ib_struct_has_float := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), st.di))
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fks : IbSpan = ib_fld_span(bp, a, st, fq)
+        ko : Option(IbKS) = ib_field_ks(ib_b_decls(bp), ib_b_src(bp), fks.s, fks.n)
+        match ko { Some(k) => { if kty_is_float(k.ty) { return true } }; None => {} }
+        fd := deref(ast::fld_p(fq))
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
 ## Field `[fs, fs+fl)` of struct `st`: its declared kernel type and its byte place.
 ib_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, fl : usize) -> Option(IbFld) {
   bv : IbB = deref(bp)
@@ -3806,6 +4245,8 @@ ib_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, f
               ## V6 holds the access inside the object; this keeps a place past it out of the IR.
               if usize(fp.off) + usize(kty_bytes(k.ty)) > st.size { return Option(IbFld).None }
               be := lower_layout::field_endian_attr(bv.src, fd.ns) == 1
+              ## `bswap` is an integer op: a float field in the other byte order is not built.
+              if be and kty_is_float(k.ty) { return Option(IbFld).None }
               return Option(IbFld).Some(IbFld(off = ByteOff(usize(fp.off)), ty = k.ty, sg = k.sg, be = be))
             }
             None => { return Option(IbFld).None }
@@ -4166,7 +4607,7 @@ ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
 ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
   bv : IbB = deref(bp)
   f : SpellForm = sp.form
-  match f { SfText => {}; SfBytesView | SfI64 | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
+  match f { SfText => {}; SfBytesView | SfI64 | SfCharLit | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
   if sema::sema_spell_unbound(sp, bv.src) { return IbRecPt.RpNone }
   wm : sema::SpanMod = sema::sema_span_module(bv.decls, bv.src, sp.s)
@@ -5890,6 +6331,7 @@ ib_sp := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Op
 }
 ## The aggregate type a declared type name `[s, s+n)` denotes: a struct, else an enum.
 ib_agg_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbSt) {
+  if f32_in_type(ib_b_src(bp), s, n) { fn_set_f32_cell(ib_b_f(bp)) }
   so : Option(IbSt) = ib_struct_named(bp, a, s, n)
   match so { Some(st) => { return so }; None => {} }
   ib_enum_named(bp, a, s, n)
@@ -6752,6 +7194,8 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
       match sto {
         Some(st) => {
           if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
+          ## A float field's cell holds the word of an integer literal, not the float it converts to.
+          if ib_struct_has_float(bp, a, st) { return Option(IbSt).None }
           if lower_layout::global_word_struct_cells(d) != i64(ib_struct_nfields(bp, st)) { return Option(IbSt).None }
           return sto
         }
@@ -6956,6 +7400,9 @@ ib_struct_word_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> 
   if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) {
     return Option(Construct).Some(Construct.CSigParamLevered)
   }
+  ## A struct that holds an `f32` never crosses to a legacy function (`ir::f32cell::sig_f32_cell`): both sides copy
+  ## its `size` bytes, so neither padding nor a nested field's image is anyone else's to agree on.
+  if f32_in_type(bv.src, st.s, st.n) { return Option(Construct).None }
   ## IR-39 (#1786): an array or nested-aggregate field crosses when every child is in the WORD-tier image
   ## (`ib_struct_image_why`). A narrow field of an IR-built object is written at its own width into a word
   ## whose upper bytes are zero (the object was zeroed, or copied from a legacy canonical word), and a
@@ -7570,7 +8017,7 @@ ib_byte_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, sto : Option(Ib
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
 ## layout the builder has not proved. Each field up to and including it is a one-word kernel scalar
-## (or a brand or alias over one, not a float: `ib_field_ks`), a fixed array of 8-byte kernel scalars
+## (or a brand or alias over one, not an `f32`: `ib_field_ks`), a fixed array of 8-byte kernel scalars
 ## (`ib_arr_of`) or — before it, epic #1992 — an array of niche-folded `Option(ptr(T))`
 ## (`ib_folded_arr_len`) or an aggregate child IR-39's image rule proves (`ib_agg_child_why`), carries no
 ## layout attribute, and sits at byte `8 * w`, `w` the words before it, in
@@ -7715,13 +8162,11 @@ ib_prefix_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize
   Option(IbPfx).None
 }
 ## The kernel type of a declared field type: a scalar name, or a brand or alias over one (`ib_type_ks`;
-## `rt::WTab := brand(usize)` is one word), but never a float, which
-## `ib_type_ks` would answer as a 64-bit integer word (`ib_type_is_float`).
+## `rt::WTab := brand(usize)` is one word).
 ib_field_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize) -> Option(IbKS) {
   ## A scalar name answers at once; only another name pays for the declaration scans below.
   ko : Option(IbKS) = ib_name_ks(src, ts, tl)
   match ko { Some(k) => { return ko }; None => {} }
-  if ib_type_is_float(decls, src, ts, tl) { return Option(IbKS).None }
   ib_type_ks(decls, src, ts, tl)
 }
 ## The `N` of an array FIELD `[Option(ptr(T)); N]` whose element is niche-folded to one pointer word
@@ -7844,7 +8289,10 @@ ib_global_cell_ks := fn(bp : ptr(mut IbB), d : Decl) -> Option(IbKS) {
   lts := ast::local_type_span(src, d.name_start, d.name_len)
   es := lower_layout::arr_field_elem_span(src, lts.s, lts.n)
   if es.n == 0 { return Option(IbKS).None }
-  ib_name_ks(src, es.s, es.n)
+  ko : Option(IbKS) = ib_name_ks(src, es.s, es.n)
+  ## A float element's cell holds the word of an integer literal, not the float it converts to.
+  match ko { Some(k) => { if kty_is_float(k.ty) { return Option(IbKS).None } }; None => {} }
+  ko
 }
 ## `G[i] = v` into a module-global run of one-word cells, the place `ib_bx_index_global` reads (#2056).
 ## The order is OP-10's (Types §6.4): the index, then the value at the declared element type, then the
@@ -7938,6 +8386,7 @@ ib_arr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize,
   ## A kernel scalar's stride is its own width (Types §6.4); any other answer is a layout this builder
   ## does not model, so the array is refused rather than guessed.
   if stride != usize(kty_bytes(k.ty)) { return Option(IbArr).None }
+  if kty_eq(k.ty, Kty.KF32) { fn_set_f32_cell(ib_b_f(bp)) }
   Option(IbArr).Some(IbArr(n = n, ty = k.ty, sg = k.sg, stride = stride))
 }
 ## Is struct `st` LEVERED — `@packed`, or in the BYTE tier (`lower_layout::layout_kind`)? Such a struct
@@ -9684,7 +10133,7 @@ ib_arr_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : 
       di := usize(x)
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
       if not ib_global_addressable(bp, a, di) or usize(lower_layout::global_word_array_cells(d)) != r.n { return Option(IbArrAt).None }
-      if r.stride != 8 or not ib_ks_word(IbKS(ty = r.ty, sg = r.sg)) { return Option(IbArrAt).None }
+      if r.stride != 8 or not ib_ks_word(IbKS(ty = r.ty, sg = r.sg)) or kty_is_float(r.ty) { return Option(IbArrAt).None }
       eko : Option(IbKS) = ib_global_cell_ks(bp, d)
       match eko { Some(ek) => { if not kty_eq(ek.ty, r.ty) { return Option(IbArrAt).None } }; None => {} }
       ga := ib_global_addr(bp, a, di, d)
@@ -10363,6 +10812,9 @@ ib_bs_uninit_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
 
 ## A one-word kernel scalar (8 bytes): what a pointer or an address-taken local may move (see above).
 ib_ks_word := fn(k : IbKS) -> bool { kty_bytes(k.ty) == 8 }
+## A scalar whose place holds exactly the value: a word, or an `f32`'s four bytes. An `f32` place is never
+## shared with a legacy-emitted function (`f32cell`), so no reader expects a whole word there.
+ib_ks_cell := fn(k : IbKS) -> bool { ib_ks_word(k) or kty_eq(k.ty, Kty.KF32) }
 ## A kernel integer or `bool` narrower than a word: what a `deref(p)` READ may load at its own width.
 ib_ks_narrow_int := fn(k : IbKS) -> bool {
   match k.ty {
@@ -10375,9 +10827,9 @@ ib_ks_narrow_int := fn(k : IbKS) -> bool {
 ## store through the pointer, at that width or as the whole word, is read back either way. A reader of the
 ## WHOLE word is only a callee that takes the local as a scalar `out` / `in out` place (`place`, #1962): a
 ## narrow store leaves an unsigned value or a `bool` canonical there, and may leave a signed one without
-## its sign, so a signed narrow local that is both is refused. `bitsN` and `f32` have no sign and are too.
+## its sign, so a signed narrow local that is both is refused. `bitsN` has no sign and is too; an `f32` place holds the value itself.
 ib_ks_taken_ok := fn(k : IbKS, place : bool) -> bool {
-  if ib_ks_word(k) { return true }
+  if ib_ks_cell(k) { return true }
   if not ib_ks_narrow_int(k) { return false }
   if kty_is_bool(k.ty) { return true }
   match k.sg { SgU => { true }; SgS => { not place }; SgNone => { false } }
@@ -10393,7 +10845,7 @@ ib_bx_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : p
   pv := ib_bx(bp, a, pe)?
   if not kty_is_ptr(vreg_ty(ib_b_f(bp), usize(pv))) { return ib_no(bp, e, NyWhy.NwDisagree) }
   k := ib_ty(bp, e)?
-  if not ib_ks_word(k) and not ib_ks_narrow_int(k) {
+  if not ib_ks_cell(k) and not ib_ks_narrow_int(k) {
     sp : Option(u64) = expr_span(e)
     ib_refuse(bp, Construct.EDerefNarrow, NyWhy.NwOutside, sp)
     return Option(VRegId).None
@@ -10424,7 +10876,7 @@ ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
       ko : Option(IbKS) = ib_name_ks(ib_b_src(bp), ps.s, ps.n)
       match ko {
         Some(k) => {
-          if ib_ks_word(k) or ib_ks_store_narrow(k) {
+          if ib_ks_cell(k) or ib_ks_store_narrow(k) {
             pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
             match pvo {
               Some(pv) => {
@@ -10733,6 +11185,8 @@ ib_global_addressable := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize)
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   if ast::binding_is_comptime(src, d.name_start) or not expr_present(d.value) { return false }
+  ## The cell of an `f32` holds an `f64`, and that of a float constant may hold its integer literal's word.
+  if fglobal_is(fglobal_of(ib_b_decls(bp), src, d)) or f32_in_decl(ib_b_decls(bp), src, d) { return false }
   if lower_layout::global_word_array_cells(d) > 0 {
     ## An array of integer literals with no annotation has the default integer element (Types §3.2), one word.
     ## One of `bool` or `char` literals has a one-byte element, which its cells do not lay out.
@@ -11075,9 +11529,11 @@ ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
       src := ib_b_src(bp)
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
       if lower_layout::global_has_folded_ptr_cell(d, src) { ib_store_folded_global(bp, a, h, di, d, v); return }
+      fg : FGlobal = fglobal_of(ib_b_decls(bp), src, d)
+      if fglobal_is(fg) and ast::local_is_mut(src, d.name_start) { ib_store_float_global(bp, a, di, d, fg, v); return }
       if ast::local_is_mut(src, d.name_start) and ib_global_cell(bp, d) {
         lts := ast::local_type_span(src, d.name_start, d.name_len)
-        ## `ib_field_ks`: a brand or alias over a kernel integer is that integer, a float brand is refused.
+        ## `ib_field_ks`: a brand or alias over a kernel integer is that integer, and over an `f64` that float.
         mut ko : Option(IbKS) = Option(IbKS).None
         if lts.n != 0 { ko = ib_field_ks(ib_b_decls(bp), src, lts.s, lts.n) }
         ## When the declaration has no type annotation (`mut X := 0`), `local_type_span` returns an
@@ -11492,8 +11948,8 @@ ib_agg_ret_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
 ## #1814: is struct `d` (spelled `[s, s+n)`) made only of kernel integer scalars, with some field not
 ## starting at the word its index names — two or more of them sharing a word? Such a struct is crossed as
 ## its §6.1 image's words (`ib_agg_ret_struct`) and never rewritten word by word (`ib_ret_canon`): a
-## whole-word store at one field's offset would overwrite the next. A float field answers false, so it
-## keeps its own refusal.
+## whole-word store at one field's offset would overwrite the next. An `f32` field counts as one: a struct
+## that holds one crosses between IR-built functions only (`f32cell`).
 ib_byte_scalars_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, d : Decl, in out a : rt::Arena) -> bool {
   mut f := d.fields_head
   mut i : usize = 0
@@ -11530,12 +11986,6 @@ ib_byte_scalars_shared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n :
 ## The aarch64, riscv64 and wasm legacy emitters do not (#1724), so it sets `fc` (`ir::fn_folded_comp`)
 ## and their selectors keep every function on either side of the crossing legacy.
 ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDecl, in out a : rt::Arena, in out fc : bool) -> IbAggRet {
-  vt : VTy = sema::sema_vty_name(src, fd.ts, fd.tl, decls)
-  c : VCls = vt.cls
-  match c {
-    VcFloat => { return IbAggRet.ArNo(Construct.CSigResultFloatField) }
-    VcInt | VcBool | VcPtr | VcAbsent | VcUnknown | VcLit | VcAgg => {}
-  }
   ko : Option(IbKS) = ib_field_ks(decls, src, fd.ts, fd.tl)
   match ko { Some(k) => { if fd.wsize == 1 and not ib_span_is_fixed_array(src, fd.ts, fd.tl) { return IbAggRet.ArWords(1) } }; None => {} }
   if fd.wsize != 1 or ib_span_is_fixed_array(src, fd.ts, fd.tl) {
@@ -12677,6 +13127,22 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
       None => {}
     }
   }
+  ## A floating-point literal-only value takes the float type of its position (Types §9.1). Sema gave it the
+  ## default `f64` where it sees no context: a payload `Shape.Circle(2.0)`, a member at a type argument.
+  if kty_is_float(k.ty) and sema::sema_vty_float_lit(e) {
+    fb : u64 = if kty_eq(k.ty, Kty.KF64) { 8 } else { 4 }
+    sema::sema_vty_push(e, vty_float(fb))
+  }
+  ## An integer literal in a floating-point position (Types §9.1).
+  if vty_is_lit(t) and kty_is_float(k.ty) {
+    ffo : Option(i64) = ib_lit_fold_in(bp, e, true)
+    match ffo { Some(fv) => { return ib_float_int(bp, a, e, k) }; None => {} }
+  }
+  ## So is a name of a module constant, or of its struct's field, whose value is one (#574).
+  if kty_is_float(k.ty) and not vty_is_lit(t) {
+    cio : Option(i64) = ib_const_int(bp, e)
+    match cio { Some(ci) => { cbits : Option(i64) = fd_int_bits(a, ci, kty_eq(k.ty, Kty.KF64)); return ib_fconst(bp, a, e, k, cbits) }; None => {} }
+  }
   ## A literal `0` in a pointer position (Types §3.1: the null pointer constant). sema_vty_ctx does
   ## not push VcPtr (doing so exposes latent overload-resolution bugs as disagrees, #1954), so a null
   ## literal in a struct field, call argument, or annotated binding still carries VcLit; the builder
@@ -12701,6 +13167,90 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
   }
   v := ib_bx(bp, a, e)?
   ib_coerce(bp, a, v, k, e)
+}
+## The integer literal the immutable module value `K` (`e` is `K`) or its struct literal's field (`K.f`)
+## holds, else None. The name resolves as `ib_bx_var` resolves it: a local of that name shadows the module's.
+ib_const_int := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> Option(i64) {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      gdo : Option(u64) = ib_const_decl(bp, s, n)
+      match gdo {
+        Some(x) => { d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x))); ib_num_signed(bp, d.value) }
+        None => { Option(i64).None }
+      }
+    }
+    Expr::Field(b, fs, fl) => { ib_const_int_field(bp, b, fs, fl) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { Option(i64).None }
+  }
+}
+## The immutable module value the name `[s, s+n)` reads, else None.
+ib_const_decl := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(u64) {
+  mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), ib_b_src(bp), s, n, false)
+  match gd {
+    Some(x) => {}
+    None => {
+      b : IbBind = ib_lookup(bp, s, n)
+      match b {
+        BdNone => { gd = ib_global_decl(bp, s, n) }
+        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => {}
+      }
+    }
+  }
+  match gd {
+    Some(x) => {
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+      if ast::local_is_mut(ib_b_src(bp), d.name_start) or not expr_present(d.value) { return Option(u64).None }
+    }
+    None => {}
+  }
+  gd
+}
+## The integer literal field `[fs, fs+fl)` of the module struct constant `b` names holds, else None. A
+## struct literal's arguments stand in declaration order (`ib_agg_lit`), so the two lists are walked together.
+ib_const_int_field := fn(bp : ptr(mut IbB), b : ptr(Expr), fs : usize, fl : usize) -> Option(i64) {
+  mut gd : Option(u64) = Option(u64).None
+  match deref(b) {
+    Expr::Var(s, n) => { gd = ib_const_decl(bp, s, n) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  mut value : Option(i64) = Option(i64).None
+  match gd {
+    Some(x) => {
+      src := ib_b_src(bp)
+      d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+      if not lower_ctx::expr_is_struct_lit(d.value) { return value }
+      sdi := lower_layout::struct_decl_of(ib_b_decls(bp), src, lower_ctx::expr_struct_lit_ns(d.value), lower_ctx::expr_struct_lit_nl(d.value))
+      if sdi < 0 { return value }
+      sd : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(sdi)))
+      mut f := sd.fields_head
+      mut g : Option(ptr(mut Arg)) = ib_struct_lit_args(d.value)
+      loop {
+        match f {
+          Some(fq) => {
+            fd := deref(ast::fld_p(fq))
+            match g {
+              Some(gq) => {
+                ga := deref(arg_p(gq))
+                if lower_ctx::streq(src, fd.ns, fd.nl, fs, fl) { value = ib_num_signed(bp, ga.e) }
+                g = ga.next
+              }
+              None => { break }
+            }
+            f = fd.next
+          }
+          None => { break }
+        }
+      }
+    }
+    None => {}
+  }
+  value
 }
 ## Did sema leave an expression's type unrecorded, or record only that it is a literal no context typed?
 ib_vty_untyped := fn(t : VTy) -> bool {
@@ -13193,22 +13743,17 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
               ## each write a `store` through it when the source makes it, never a copy written back at
               ## exit, since another name may reach the same place meanwhile (Memory §5.7). The legacy wasm
               ## caller passes the value instead (#1692), so the function is marked and wasm keeps it
-              ## legacy (`fn_place_scalar`). Its address taken (`ptr(x)`) and a float stay refused.
-              if ib_param_may_be_float(decls, src, d, pm) { why.c = Construct.CSigParamFloat; return BuildOut.Refused }
+              ## legacy (`fn_place_scalar`). Its address taken (`ptr(x)`) stays refused.
+              ## An `f32` place never meets a legacy caller (`f32cell`).
               if ib_is_taken(bp, pm.ns, pm.nl) { why.c = Construct.CSigParamTaken; return BuildOut.Refused }
               rv := new_param(f, a, Kty.KPtr, Sgn.SgNone)
               ib_bind_mem_ref(bp, a, pm.ns, pm.nl, rv, pm.ns)
               fn_set_place_scalar(f)
             } else {
               if pm.pmode != 0 { why.c = Construct.CSigParamMode; return BuildOut.Refused }
-              ## #1728: the selectors take every parameter from an integer argument register — the legacy
-              ## convention for the scalar class (docs/ir.md §3.7) — and the legacy emitters pass a float
-              ## in a float register (x86_64 `%xmm0`), so a float parameter is a class that does not cross.
-              ## `kk` cannot say so: `f64` is `brand(bits64)` (`lib/base/num.al`), a 64-bit word here.
-              if ib_param_may_be_float(decls, src, d, pm) { why.c = Construct.CSigParamFloat; return BuildOut.Refused }
               pv := new_param(f, a, kk.ty, kk.sg)
               if ib_is_taken(bp, pm.ns, pm.nl) {
-                if not ib_ks_word(kk) { why.c = Construct.EAddrOf; return BuildOut.Refused }
+                if not ib_ks_cell(kk) { why.c = Construct.EAddrOf; return BuildOut.Refused }
                 ib_mem_local(bp, a, pm.ns, pm.nl, pm.ns, pv)
               } else {
                 ib_bind_typed(bp, a, pm.ns, pm.nl, pv, pm.ts, pm.tl)
@@ -13304,11 +13849,11 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
 ## - it has one, two or three type parameters (slice 2 took two and three once sema bound each to its
 ##   own argument, #2005; four or more are refused before this, `gen_tparam_count_supported`);
 ## - every written type argument is a kernel scalar or a pointer spelled by its built-in name
-##   (`ib_name_ks`), not a float, not a brand or an alias (`CInstTArg`): such a name means the same in
+##   (`ib_name_ks`), not a brand or an alias (`CInstTArg`): such a name means the same in
 ##   every module, so the instance's module reads it as the caller wrote it. Slice 3 also takes the
 ##   name of a non-generic struct or enum, resolved from the module that wrote it (`ib_targ_agg`);
 ## - each value parameter and the result is spelled either exactly as a type parameter (the written
-##   argument) or with no type parameter in it, by value, a kernel scalar, not a float (`CInstSig`);
+##   argument) or with no type parameter in it, by value, a kernel scalar (`CInstSig`);
 ##   since slice 3, one spelled exactly as a type parameter at a struct or enum argument is that
 ##   aggregate, in a plain function's convention (`ib_inst_agg_arg`);
 ## - the body spells no type parameter and holds no construct that carries a type spelling the
@@ -13419,7 +13964,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
               }
               pv := new_param(f, a, pt.k.ty, pt.k.sg)
               if ib_is_taken(bp, pm.ns, pm.nl) {
-                if not ib_ks_word(pt.k) { why.c = Construct.EAddrOf; return BuildOut.Refused }
+                if not ib_ks_cell(pt.k) { why.c = Construct.EAddrOf; return BuildOut.Refused }
                 ib_mem_local(bp, a, pm.ns, pm.nl, pm.ns, pv)
               } else {
                 ib_bind_typed(bp, a, pm.ns, pm.nl, pv, bs.s, bs.n)
@@ -13472,16 +14017,16 @@ ib_spells_ptr := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   bn.n == 3 and str_at((src + bn.s), 3) == "ptr"
 }
 ## Whether the written type argument `[s, s+n)` is one the builder takes: a kernel scalar or a pointer by
-## its built-in name, not a float (slice 1), or the name of a struct or enum (slice 3, `ib_targ_agg`).
+## its built-in name (slice 1), or the name of a struct or enum (slice 3, `ib_targ_agg`).
 ib_inst_targ_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   if n == 0 { return false }
   ko : Option(IbKS) = ib_name_ks(src, s, n)
-  match ko { Some(k) => { not ib_type_is_float(decls, src, s, n) }; None => { ib_targ_agg(decls, src, s, n) or ib_targ_app(decls, src, s, n) or ib_targ_str(decls, src, s, n) } }
+  match ko { Some(k) => { true }; None => { ib_targ_agg(decls, src, s, n) or ib_targ_app(decls, src, s, n) or ib_targ_str(decls, src, s, n) } }
 }
 ## Slice 3: whether the written type argument `[s, s+n)` is a bare, possibly qualified, name (no type
 ## application, array, tuple or view) of a non-generic struct or enum. The declaration is resolved from the
 ## module that wrote the span (`lower_layout::type_naming_at`, #1734), not the generic's, so the instance
-## reads the type the caller named. A brand, an alias of a scalar and a float are not one.
+## reads the type the caller named. A brand and an alias of a scalar are not one.
 ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   mut i : usize = 0
   while i < n {
@@ -13542,7 +14087,7 @@ ib_targ_everywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## (`unchecked (addr - src)`, which every reader wraps back with `src + s`), as `parser::synth_hof_name`
 ## writes a synthesized name; the layout then reads it as it reads a written `Option(u64)`. It is answered
 ## only when
-## - every type parameter it names is bound to a built-in scalar name, not a pointer and not a float
+## - every type parameter it names is bound to a built-in scalar name, not a pointer
 ##   (`ib_targ_scalar`): such a name means the same in every module, as slice 1 says of its arguments;
 ##   or to a non-generic struct or enum (`ib_targ_agg`) that is the only type of its name among the
 ##   declarations, which means the same in every module too;
@@ -13683,14 +14228,14 @@ ib_syn_strbuf := fn(a : rt::Arena, cap : usize) -> rt::StrBuf {
   IB_SYN_OFF = sa.off
   sb
 }
-## Slice 4: whether the written type argument `[s, s+n)` is a built-in integer or `bool` name, not a pointer
-## and not a float, so it can stand in a synthesized spelling read from any module. It asks sema's one table
-## of scalar names (`sema_vty_scalar`, the table `ib_name_ks` reads) for the class, as `ib_type_is_float`
+## Slice 4: whether the written type argument `[s, s+n)` is a built-in integer, float or `bool` name, and
+## not a pointer, so it can stand in a synthesized spelling read from any module. It asks sema's one table
+## of scalar names (`sema_vty_scalar`, the table `ib_name_ks` reads) for the class, as it
 ## does: a call answering `Option(IbKS)` keeps a function off x86_64's selector.
 ib_targ_scalar := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   t : VTy = sema::sema_vty_scalar(src, s, n)
   c : VCls = t.cls
-  match c { VcInt | VcBool => { true }; VcAbsent | VcUnknown | VcLit | VcPtr | VcFloat | VcAgg => { false } }
+  match c { VcInt | VcBool | VcFloat => { true }; VcAbsent | VcUnknown | VcLit | VcPtr | VcAgg => { false } }
 }
 ## Slice 4: whether the bare type name `[s, s+n)` (its last `::` segment) is declared exactly once among
 ## `decls`, as a struct or as an enum.
@@ -13760,7 +14305,7 @@ ib_tparam_arg := fn(src : ptr(u8), g : IbGenSub, s : usize, n : usize) -> Option
 IbInstTy := struct { k : IbKS, s : usize, n : usize }
 ## The signature spelling `[s, s+n)` of generic `d` in the instance `g`: exactly a type parameter is
 ## its written argument; a spelling with no type parameter in it is itself; any other spelling
-## (`ptr(T)`, `Option(T)`) is outside slice 1. `None` also for a float or a non-scalar. The call side's
+## (`ptr(T)`, `Option(T)`) is outside slice 1. `None` also for a non-scalar. The call side's
 ## twin is `ib_gen_ks`, which also passes `ptr(T)` (a pointer whatever its pointee) and a spelling from
 ## another module: inside the instance a `ptr(T)` binding would carry an unsubstituted pointee spelling,
 ## and the body is built in the generic's own module, so slice 1 is stricter here by design.
@@ -13772,7 +14317,6 @@ ib_inst_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, s : usize, n
     Some(w) => { ws = w.s; wn = w.n }
     None => { if ib_names_tparam(src, g, s, n) { return Option(IbInstTy).None } }
   }
-  if ib_type_is_float(decls, src, ws, wn) { return Option(IbInstTy).None }
   ko : Option(IbKS) = ib_type_ks(decls, src, ws, wn)
   match ko {
     Some(k) => { Option(IbInstTy).Some(IbInstTy(k = k, s = ws, n = wn)) }
@@ -13989,6 +14533,7 @@ ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena
   if d.ret_tl != 0 {
     rko : Option(IbKS) = ib_name_ks(src, d.ret_ts, d.ret_tl)
     match rko { Some(kk) => { rk = kk; has_ret = true }; None => { return BuildOut.Refused } }
+    if kty_is_float(rk.ty) { return BuildOut.Refused }
   }
   if d.arity == 0 { return BuildOut.Refused }
   fnm := str_at((src + d.name_start), d.name_len)
@@ -14002,7 +14547,8 @@ ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena
         pk : Option(IbKS) = ib_name_ks(src, pm.ts, pm.tl)
         match pk {
           Some(kk) => {
-            if pm.pmode != 0 { return BuildOut.Refused }
+            ## The kernel takes integer registers only: a float is no system-call argument.
+            if pm.pmode != 0 or kty_is_float(kk.ty) { return BuildOut.Refused }
             ## The number is an integer; an argument is any one-word scalar.
             if first and not kty_is_int(kk.ty) { return BuildOut.Refused }
             pv := new_param(f, a, kk.ty, kk.sg)

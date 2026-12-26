@@ -2234,6 +2234,16 @@ rv_aggval_words_e := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr
   }
   c
 }
+## The block that `w = f(w)` stages a WIDE result in (#2031): written straight into `w`, the result would
+## overwrite the argument the callee still reads. 0 when no argument of the call reads `w`.
+rv_staged_sret_words := fn(ns : usize, nl : usize, v : ptr(Expr), src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) -> i64 {
+  if not lower_layout::call_reads_local(v, src, ns, nl) { return 0 }
+  srr := rv_call_ret_sret_span(v, decls, src, a)
+  if srr.n != 0 { return i64(struct_words(decls, src, srr.s, srr.n, a)) }
+  ers := rv_call_ret_enum_sret_span(v, decls, src, a)
+  if ers.n != 0 { return 1 + i64(enum_payload_words(decls, src, ers.s, ers.n, a)) }
+  0
+}
 rv_aggval_words := fn(list : Option(ptr(mut Stmt)), src : ptr(u8), a : rt::Arena, decls : ptr(rt::Vec)) -> i64 {
   mut s : Option(ptr(mut Stmt)) = list
   mut c := 0
@@ -2242,7 +2252,7 @@ rv_aggval_words := fn(list : Option(ptr(mut Stmt)), src : ptr(u8), a : rt::Arena
       Some(sq) => {
         st := deref(stmt_p(Stmt, sq))
         match st {
-          Stmt::Assign(ns, nl, v, nx) => { c = c + rv_aggval_words_e(v, src, a, decls) ; s = nx }
+          Stmt::Assign(ns, nl, v, nx) => { c = c + rv_aggval_words_e(v, src, a, decls) + rv_staged_sret_words(ns, nl, v, src, a, decls) ; s = nx }
           Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { c = c + rv_aggval_words_e(rv, src, a, decls) } ; s = nx }
           Stmt::ExprStmt(e, nx) => { c = c + rv_aggval_words_e(e, src, a, decls) ; s = nx }
           Stmt::While(cc, b, nx) => { c = c + rv_aggval_words_e(cc, src, a, decls) + rv_aggval_words(b, src, a, decls) ; s = nx }
@@ -6851,7 +6861,17 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
             if (not isagg) and (not iscr) and (not iscre) and (not issret) and (not isenumsret) and (not iscopy) and (not iseix) and (not outscalar) and (not useframe) and (not isglob) { push_str(sb, "  ebreak # assign to unresolved var\n") }
             ## WIDE-struct (SRET) bind: point the call at the local's slots (a0 = s0 + poff) and let the callee
             ## write the struct straight into them — no post-call word copy.
-            if issret {
+            ## `w = f(w)` over a wide result (#2031): the call writes a scratch block, and a0, its address,
+            ## feeds the copy into w.
+            stagew := rv_staged_sret_words(ns, nl, v, src, a, decls)
+            isstaged := stagew > 0 and poff >= 0
+            if isstaged {
+              if issret { emit_rv_sretcall_arg(v, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base) }
+              if isenumsret { emit_rv_enumsret_arg(v, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base) }
+              mut k := i64(0)
+              while k < stagew { push_str(sb, "  ld t0, ") ; push_int(sb, k * 8) ; push_str(sb, "(a0)\n  sd t0, ") ; push_int(sb, poff + k * 8) ; push_str(sb, "(s0)\n") ; k = k + 1 }
+            }
+            if issret and not isstaged {
               if poff >= 0 {
                 son := RV_SRET_DST_ON
                 sof := RV_SRET_DST
@@ -6867,7 +6887,7 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
             ## frame offset), emit the call (the call arm turns it into `addi a0, s0, <poff>` before the `call`),
             ## and the callee writes the whole {disc, payload…} block into m's slots (nothing to store after).
             ## A global / unresolved destination would need a temp → fail loud.
-            if isenumsret {
+            if isenumsret and not isstaged {
               if poff >= 0 {
                 eon := RV_SRET_DST_ON
                 eof := RV_SRET_DST

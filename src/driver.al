@@ -1887,11 +1887,11 @@ d_fwd_call_arity := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt:
   mut r : i64 = 0 - 1
   mut i : usize = 0
   while i < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if d.is_fn {
-      if d.name_len != 0 {
-        if str_at((src + d.name_start), d.name_len) == str_at((src + cs), cl) { r = d_fwd_hof_arity(d, na, src) }
-      }
+    ## The name's length is read through the pointer first: this runs for every call over every declaration.
+    dp := decl_at(Decl, rt::vec_get(decls, i))
+    if deref(dp).name_len == cl and cl != 0 {
+      d := deref(dp)
+      if d.is_fn and str_at((src + d.name_start), cl) == str_at((src + cs), cl) { r = d_fwd_hof_arity(d, na, src) }
     }
     i = i + 1
   }
@@ -5309,6 +5309,10 @@ DIAG_PTR_ARITH_MARKER : usize = 6902750000000000000
 ## worded once by `sema::ptr_float_cast_msg`. It sits between the pointer-arithmetic class and
 ## scalar-field-access, so only the pointer-arithmetic window's upper bound moves.
 DIAG_PTR_FLOAT_CAST_MARKER : usize = 6902875000000000000
+## #778 / Concurrency §7.8, OP-11 — the sema-side FLOAT REMAINDER class (`sema::FLOAT_REM_DIAG_MARKER`),
+## worded once by `sema::float_rem_msg`. It sits between the bitcast class and scalar-field-access, so
+## only the bitcast window's upper bound moves.
+DIAG_FLOAT_REM_MARKER : usize = 6902937500000000000
 ## Issue #703 / Types §6.1 — the sema-side SCALAR-OWNER FIELD ACCESS class
 ## (`sema::SCALAR_FIELD_ACCESS_DIAG_MARKER`). It sits between the pointer-vs-integer comparison class and the
 ## comptime window, so only the seam window's upper bound moves and every other decoded range stays
@@ -5574,7 +5578,8 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   enum_field_access := code >= DIAG_ENUM_FIELD_ACCESS_MARKER and code < DIAG_SEAM_CMP_GRANT_MARKER
   seam_cmp_grant := code >= DIAG_SEAM_CMP_GRANT_MARKER and code < DIAG_PTR_ARITH_MARKER
   ptr_arith := code >= DIAG_PTR_ARITH_MARKER and code < DIAG_PTR_FLOAT_CAST_MARKER
-  ptr_float_cast := code >= DIAG_PTR_FLOAT_CAST_MARKER and code < DIAG_SCALAR_FIELD_ACCESS_MARKER
+  ptr_float_cast := code >= DIAG_PTR_FLOAT_CAST_MARKER and code < DIAG_FLOAT_REM_MARKER
+  float_rem := code >= DIAG_FLOAT_REM_MARKER and code < DIAG_SCALAR_FIELD_ACCESS_MARKER
   scalar_field_access := code >= DIAG_SCALAR_FIELD_ACCESS_MARKER and code < DIAG_CONST_CYCLE_MARKER
   const_cycle := code >= DIAG_CONST_CYCLE_MARKER and code < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := code >= DIAG_FNVAL_FIELD_ACCESS_MARKER and code < DIAG_NUMERIC_COND_MARKER
@@ -5664,6 +5669,9 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   } else if ptr_float_cast {
     raw = code - DIAG_PTR_FLOAT_CAST_MARKER
     span = raw / 4
+  } else if float_rem {
+    raw = code - DIAG_FLOAT_REM_MARKER
+    span = raw / 4
   } else if fnval_field_access {
     raw = code - DIAG_FNVAL_FIELD_ACCESS_MARKER
     span = raw / 4
@@ -5728,7 +5736,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   ## then the default `unbound_err(0,0)` == 1. The standard-byte tuple global fence is also a located
   ## CheckErr when its declaration starts at byte offset 0, so keep that dedicated class in the located
   ## branch. Other zero-span failures remain honest unlocated messages.
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or float_rem or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value {
     if limit {
       wk0 := rt::fd_str(2, "@limits(")
       wk1 := rt::fd_str(2, limit_name(kind))
@@ -5763,6 +5771,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if seam_cmp_grant { wscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { wscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
     else if ptr_float_cast { wpfc := rt::fd_str(2, sema::ptr_float_cast_msg(raw)) }
+    else if float_rem { wfr := rt::fd_str(2, sema::float_rem_msg()) }
     else if fnval_field_access { wkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
@@ -6405,7 +6414,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## is the LAST module in the list (the documented convention — `main.al` is passed last), so the
   ## fixpoint set (…, cli, main) keeps `main__main`. Spelling it from the last module's name (rather
   ## than a hardcoded `main__main`) makes a SINGLE-FILE build work: `<prog> foo.al` → `foo__main`.
-  mut gas := strbuf::strbuf(tar, 67108864)
+  ## The compiler's own program is 64 MB of assembly.
+  mut gas := strbuf::strbuf(tar, 134217728)
   if test_mode {
     ## unchecked-ok: the concatenated source base, which this function keeps as an address.
     test_src := unchecked bitcast(ptr(u8), base)
@@ -8784,7 +8794,8 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   enum_field_access := r >= DIAG_ENUM_FIELD_ACCESS_MARKER and r < DIAG_SEAM_CMP_GRANT_MARKER
   seam_cmp_grant := r >= DIAG_SEAM_CMP_GRANT_MARKER and r < DIAG_PTR_ARITH_MARKER
   ptr_arith := r >= DIAG_PTR_ARITH_MARKER and r < DIAG_PTR_FLOAT_CAST_MARKER
-  ptr_float_cast := r >= DIAG_PTR_FLOAT_CAST_MARKER and r < DIAG_SCALAR_FIELD_ACCESS_MARKER
+  ptr_float_cast := r >= DIAG_PTR_FLOAT_CAST_MARKER and r < DIAG_FLOAT_REM_MARKER
+  float_rem := r >= DIAG_FLOAT_REM_MARKER and r < DIAG_SCALAR_FIELD_ACCESS_MARKER
   scalar_field_access := r >= DIAG_SCALAR_FIELD_ACCESS_MARKER and r < DIAG_CONST_CYCLE_MARKER
   const_cycle := r >= DIAG_CONST_CYCLE_MARKER and r < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := r >= DIAG_FNVAL_FIELD_ACCESS_MARKER and r < DIAG_NUMERIC_COND_MARKER
@@ -8874,6 +8885,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   } else if ptr_float_cast {
     raw = r - DIAG_PTR_FLOAT_CAST_MARKER
     span = raw / 4
+  } else if float_rem {
+    raw = r - DIAG_FLOAT_REM_MARKER
+    span = raw / 4
   } else if fnval_field_access {
     raw = r - DIAG_FNVAL_FIELD_ACCESS_MARKER
     span = raw / 4
@@ -8939,7 +8953,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## standard-byte tuple global fence is also a located CheckErr when its declaration starts at byte
   ## offset 0, so keep that dedicated class in the located branch. Other zero-span failures remain
   ## honest unlocated messages (no misleading kind/line).
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or float_rem or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
     if limit {
       if kind == DIAG_LINKER_SYMBOL_KIND { dwk0 := rt::fd_str(2, "duplicate linker symbol") }
       else {
@@ -8977,6 +8991,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if seam_cmp_grant { dwscg := rt::fd_str(2, "a COMPARISON between a POINTER and an INTEGER outside `unchecked`: `p == 0` tests a fabricated pointer for null without `Option` (#1030 option B, Memory §4.5) — compare at one type, or spell the crossing inside `unchecked { … }`") }
     else if ptr_arith { dwscgpa := rt::fd_str(2, sema::ptr_arith_msg(raw)) }
     else if ptr_float_cast { dwpfc := rt::fd_str(2, sema::ptr_float_cast_msg(raw)) }
+    else if float_rem { dwfr := rt::fd_str(2, sema::float_rem_msg()) }
     else if fnval_field_access { dwkfva := rt::fd_str(2, "a FIELD ACCESS on a FUNCTION VALUE: `.` selects a struct or union field, a tuple position `.N`, or a UFCS call (Modules §2), and a function value is one machine word, a code address (Functions §1.5) — a function value has no field to name") }
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }

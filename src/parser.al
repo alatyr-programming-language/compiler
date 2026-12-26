@@ -821,7 +821,11 @@ pub clone_expr := fn(a : ptr(mut rt::Arena), e : ptr(Expr), ok : ptr(mut bool)) 
   if unchecked bitcast(usize, e) == 0 { return expr_null() }
   mut r := expr_null()
   match deref(e) {
-    Expr::Num(v, s, n) => { r = newnode(a, Expr.Num(v, s, n)) }
+    Expr::Num(v, s, n) => {
+      r = newnode(a, Expr.Num(v, s, n))
+      ## a cloned `char` literal stays one
+      if ast::char_lit_is(e) { ast::char_lit_mark(r) }
+    }
     Expr::BoolLit(v) => { r = newnode(a, Expr.BoolLit(v)) }
     Expr::Var(s, n) => { r = newnode(a, Expr.Var(s, n)) }
     Expr::StrLit(s, n, ix, ps, pn) => { r = newnode(a, Expr.StrLit(s, n, ix, ps, pn)) }
@@ -3408,7 +3412,9 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
     if k == 41 {
       ct := cur(pc)
       pc.idx = pc.idx + 1
-      return newnode(pc.arena, Expr.Num(char_lit_val(pc.src, ct.start, ct.len), 0, 0))
+      cl := newnode(pc.arena, Expr.Num(char_lit_val(pc.src, ct.start, ct.len), 0, 0))
+      ast::char_lit_mark(cl)
+      return cl
     }
     ## a FLOAT literal (token kind 39) — carry its source span for the `.double` rodata emission.
     ## The span is emitted VERBATIM into the `.double` directive, so a `_` separator (legal in a
