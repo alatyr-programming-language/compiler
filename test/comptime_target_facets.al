@@ -13,6 +13,6 @@ main := fn() -> u64 {
   comptime if not (target.env == Env.musl) { x = x + 11 } else { x = x + 100 }
   return x
 }
-## On wasm the target facts are wasm's own: `main` returns 329 there, which its runner reports as 1.
+## On wasm the target facts are wasm's own: `main` returns 413 there, exit code 157, which `wasmtime` reports as 1.
 ## expect: run 42
 ## expect(wasm): run 1

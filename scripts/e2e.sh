@@ -18284,13 +18284,11 @@ run_wat issue448_enum_local_match_loud 42
 ## following field / 65 a lost payload word / 81-84 a broken control), so the number names the half that
 ## failed rather than just "not 42". Parent bd6f5fc exits 51 on x86_64; this tree exits 42.
 run_x86 issue461_enum_field_assign 42
-## issue #461 CONTROL — aarch64 and riscv64 have no lowering for the field-ASSIGNMENT shape and must STAY
-## fail-loud. 133 is 128 + SIGTRAP, asserted as the EXACT status: a wildcard landing in a nonzero arm
-## would satisfy a nonzero-exit check and hide exactly the class this fixture exists to catch. No `run_wat`
-## row: wasm answers 53 here because its enum-field READ is issue #449, and a gate row would bless that
-## wrong value — the corpus manifest records the wasm column instead.
-run_a64 issue461_enum_field_assign 133
-run_rv64 issue461_enum_field_assign 133
+## issue #461 — the other three backends build the field assignment from the shared IR and answer the
+## program's own 42 (#1992). Their legacy emitters had no lowering for it: aarch64 and riscv64 trapped.
+run_a64 issue461_enum_field_assign 42
+run_rv64 issue461_enum_field_assign 42
+run_wat issue461_enum_field_assign 42
 ## issue #465 — the three right-hand sides PR #463 left in the same wildcard: an enum FIELD of another
 ## struct (`h.t = s.t`), an enum ARRAY ELEMENT (`h.t = xs[0]`) and a BRANCH value
 ## (`h.t = if c { … } else { … }`, and its `match` spelling). All three reached `emit_enum_assign`'s
@@ -19242,7 +19240,8 @@ run_x86 comptime_typeinfo_field_mutable 42
 ## Fixed by DELEGATING to the guard_* helpers plus a source-scan of the typeinfo argument — not a second
 ## evaluator. Anything still unfoldable is now a LOCATED reject (the lower had no diagnostic channel before).
 run comptime_arch_ne 42
-run comptime_target_facets 42
+## x86_64 only: `target.*` is each backend's own (its wasm answer is in the fixture's directive).
+run_x86 comptime_target_facets 42
 run issue1578_twin_target_model 42
 ## #1577: a module const declared as a pair of `when` alternatives, read in a function; each target
 ## sums its own row of two pairs to 42. `check_ir_build` asserts the two readers build through the IR.
