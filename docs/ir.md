@@ -428,6 +428,10 @@ whose type arguments are inferred, more than eight arguments, an extern callee, 
 `...T` rest argument, which share the parameter type-or-mode label. It also builds one generic call
 whose type arguments are written (below).
 
+A refused name, field, element, address, range or indexed store is labelled by what it is rooted in — a local, a
+parameter, a view, a module value, a pointee, another place, a value with no place (`src/ir/build/why.al`,
+#1992). Raw assembly has the label `call: raw assembly (never IR)`: it stays with the target's own path.
+
 An assignment or declaration the builder does not build is refused the same way (#1758), one `assign: …`
 or `declaration: …` label per cause instead of one `stmt Assign` for all of them (`ib_refuse_assign`): a
 whole value into an unannotated array local, an `out` / `in out` parameter of a type the builder does

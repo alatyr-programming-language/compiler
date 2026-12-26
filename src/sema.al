@@ -23667,7 +23667,7 @@ arms_have_unchecked := fn(ah : Option(ptr(mut Arm)), a : ptr(mut rt::Arena)) -> 
 ## — the x86_64 first-slice set the lower actually emits (`movq`/`addq`/… + `syscall`/`ret` + the `asm()`
 ## escape). A cast/conversion (`u64(x)`) or a layout method is deliberately NOT here: a guarded
 ## conversion is not 1:1 (CG-12 / Assembly §3). (Qualified `x86_64::movq` forms are a follow-up.)
-is_asm_instr_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+pub is_asm_instr_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   nm := str_at((src + s), n)
   return nm == "movq" or nm == "addq" or nm == "subq" or nm == "andq" or nm == "orq" or nm == "xorq"
     or nm == "shlq" or nm == "shrq" or nm == "sarq" or nm == "imulq" or nm == "negq" or nm == "notq"

@@ -29,6 +29,7 @@ streq := lower_ctx::streq
 (av_elem_in, av_for_el, av_index_place, av_is, av_lent, av_note, av_range, av_same, av_type) := agg_view
 ## #1992: `compiles(…)` and `resolves(…)` as a condition, a child module.
 (cq_answer) := ctquery
+(wy_expr, wy_stmt) := why
 (dp_agarr_global, dp_arr_at, dp_arr_field, dp_field_type, dp_global_assign, dp_image, dp_is_str_field, dp_own, dp_store_str, dp_str_field) := deep
 
 ## A kernel type with its signedness: what a value of the subset is.
@@ -236,12 +237,14 @@ ib_refuse := fn(bp : ptr(mut IbB), c : Construct, w : NyWhy, s : Option(u64)) {
   deref(bp) = bv
 }
 ib_refuse_expr := fn(bp : ptr(mut IbB), e : ptr(Expr), w : NyWhy) {
-  c : Construct = expr_construct(e)
+  if ib_b_failed(bp) { return }
+  c : Construct = wy_expr(bp, e)
   sp : Option(u64) = expr_span(e)
   ib_refuse(bp, c, w, sp)
 }
 ib_refuse_stmt := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), w : NyWhy) {
-  c : Construct = stmt_construct(h)
+  if ib_b_failed(bp) { return }
+  c : Construct = wy_stmt(bp, h)
   sp : Option(u64) = stmt_span(h)
   ib_refuse(bp, c, w, sp)
 }
@@ -3625,6 +3628,7 @@ ib_name_local := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
 ib_callee_none_why := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> Construct {
   bv : IbB = deref(bp)
   src := bv.src
+  if sema::is_asm_instr_name(src, cs, cl) { return Construct.ECallAsm }
   if sema::is_builtin_callee(src, cs, cl) { return Construct.ECallBuiltin }
   ## `defer e` / `defer { … }` reach the builder as the parser's marker calls (`__defer(e)`,
   ## `__deferblk()`, `__deferblkend()`, `parser.al`'s defer desugar): a statement, not a callee.

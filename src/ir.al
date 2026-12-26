@@ -1921,6 +1921,10 @@ pub Construct := enum {
   ## IR-39 (#1786): the child kinds a pointee's nested field is still refused for, by name.
   EDerefNestedNarrow, EDerefNestedFolded, EDerefNestedEnumAgg,
   EStrLit, EArrayLit, EIndex, ETry, EFloatLit, ESlice, ECompField, EUnchecked, ELambda, EFnRef, EBitcast, ELoop,
+  ## What a refused name, place or slice is rooted in (`ir::build::why`); the bare node label stays for the rest.
+  EVarAgg, EVarView, EVarGlobal, EVarFn, EFieldLocal, EFieldGlobal, EFieldPtr, EFieldPlace, EFieldValue,
+  EIndexPlace, EIndexView, EIndexGlobal, EIndexValue, EAddrLocal, EAddrGlobal, EAddrPlace,
+  ESliceLocal, ESliceParam, ESliceView, ESliceGlobal, ESlicePlace, SIndexAssignView, SIndexAssignGlobal, ECallAsm,
 }
 pub construct_name := fn(c : Construct) -> str {
   match c {
@@ -1993,6 +1997,30 @@ pub construct_name := fn(c : Construct) -> str {
     ECompField => { "expr CompField" }; EUnchecked => { "expr Unchecked" }; ELambda => { "expr Lambda" }
     EFnRef => { "expr FnRef" }; EBitcast => { "expr Bitcast" }; ELoop => { "expr Loop" }
     ECallGeneric => { "call: generic callee (needs a mono instance)" }
+    EVarAgg => { "expr Var: a struct or enum or array local in a position that takes no whole value" }
+    EVarView => { "expr Var: a view or str local in a position that takes no view" }
+    EVarGlobal => { "expr Var: a module value the builder does not read" }
+    EVarFn => { "expr Var: a function name in a position that takes no function value" }
+    EFieldLocal => { "expr Field: a field of a local the builder does not read" }
+    EFieldGlobal => { "expr Field: a field of a module value the builder does not read" }
+    EFieldPtr => { "expr Field: a field behind a pointer the builder does not read" }
+    EFieldPlace => { "expr Field: a field of an element or a nested field the builder does not read" }
+    EFieldValue => { "expr Field: a field of a value with no place" }
+    EIndexPlace => { "expr Index: an element of an array place the builder does not read" }
+    EIndexView => { "expr Index: an element of a view the builder does not read" }
+    EIndexGlobal => { "expr Index: an element of a module value the builder does not read" }
+    EIndexValue => { "expr Index: an element of a value with no place" }
+    EAddrLocal => { "expr AddrOf: address of a local the builder does not give storage" }
+    EAddrGlobal => { "expr AddrOf: address of a module value the builder does not give a cell" }
+    EAddrPlace => { "expr AddrOf: address of a field or element the builder does not lay out" }
+    ESliceLocal => { "expr Slice: a range of a local array in a position that takes no view" }
+    ESliceParam => { "expr Slice: a range of an array parameter" }
+    ESliceView => { "expr Slice: a range of a view" }
+    ESliceGlobal => { "expr Slice: a range of a module value" }
+    ESlicePlace => { "expr Slice: a range of a field or element or pointee" }
+    SIndexAssignView => { "stmt IndexAssign: a store through a view the builder does not write" }
+    SIndexAssignGlobal => { "stmt IndexAssign: a store into a module value the builder does not write" }
+    ECallAsm => { "call: raw assembly (never IR)" }
     ECallOverload => { "call: several functions of that name (an overload set)" }
     ECallBuiltin => { "call: built-in or intrinsic callee" }
     ECallFnValue => { "call: callee is a value rather than a function declaration" }
@@ -2104,7 +2132,7 @@ pub expr_construct := fn(e : ptr(Expr)) -> Construct {
   }
 }
 ## The statement at `h` (a non-null link).
-stmt_construct := fn(h : ptr(mut Stmt)) -> Construct {
+pub stmt_construct := fn(h : ptr(mut Stmt)) -> Construct {
   st := deref(stmt_p(Stmt, h))
   match st {
     Stmt::Assign => { Construct.SAssign }; Stmt::While => { Construct.SWhile }
