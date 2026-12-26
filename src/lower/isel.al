@@ -912,7 +912,8 @@ sx_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena
   if fn_returns_sret(d, decls, src, a) { return Option(usize).Some(struct_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   if fn_returns_enum_sret(d, decls, src, a) { return Option(usize).Some(1 + enum_type_payload_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   ## A tuple of eight components or more takes legacy's pointer too (`fn_returns_tuple_sret`). An array that
-  ## wide follows it: legacy refuses to build either side of such a call, so no other convention exists.
+  ## wide follows it: legacy refuses to CALL such a function, and one it emits itself is never called from
+  ## here (`sx_ar_held`), so no other convention exists.
   rw := ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl)
   if rw >= 8 { return Option(usize).Some(rw) }
   Option(usize).None
@@ -1181,6 +1182,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       if inst and ir::f32cell::inst_f32_cell(x.decls, x.src, cd, t) { return false }
       nvw := not inst and sx_own_copy(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
+      if not inst and sx_ar_held(usize(ci)) { return false }
       ## #1813: an instance has its own rule (`sx_inst_sret`): a wide enum at `-> T` keeps the register
       ## ceiling below (#1324).
       mut srt := false
@@ -1914,15 +1916,84 @@ sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, i))
   x86_plain_label(decls, src, d) and sx_own_copy(decls, src, d)
 }
+## #1992: a fixed-array result has no convention in the legacy emitter, but for the bytes of a `[u8; N]` up to 16:
+## it refuses the call, and emits the called function without a word about its result. So a function with such a
+## result is called from here only when it is IR-built itself. Word `i` is 1 while declaration `i` is such a
+## function assumed so, and 2 once the selector refused it, or a call it makes: `x86_isel_plan`'s fixpoint.
+mut SX_AR : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+sx_ar_held := fn(di : usize) -> bool {
+  match SX_AR { Some(w) => { ir::wb_get(w, di) == 2 }; None => { false } }
+}
+sx_ar_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, i))
+  if not d.is_fn or d.is_generic or d.ret_tl == 0 { return false }
+  if fixed_array_return_span(src, d.ret_ts, d.ret_tl).n == 0 or ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl) == 0 { return false }
+  fixed_array_byte_return_len_span(src, d.ret_ts, d.ret_tl) < 1 and not sx_own_copy(decls, src, d)
+}
+## Whether the selector takes declaration `i` under label `lk`; the trial is rewound.
+sx_trial := fn(decls : ptr(rt::Vec), i : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), lk : SxLbl) -> bool {
+  sa : rt::Arena = deref(mar)
+  fn0 := SX_FN
+  mark := sb.len
+  how : X86Emit = sx_sel(decls, i, sb, src, sa, lk)
+  sb.len = mark
+  SX_FN = fn0
+  x86fn_selected(how)
+}
+## One round over the array results: hold each the selector refuses. Answers whether it held one.
+sx_ar_round := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
+  mut any := false
+  match SX_AR {
+    Some(w) => {
+      mut i : usize = 0
+      while i < ir::wb_len(w) {
+        if ir::wb_get(w, i) == 1 {
+          if not sx_trial(decls, i, sb, src, mar, SxLbl.SlPlain) {
+            q := ir::wb_set(w, i, 2)
+            any = true
+          }
+        }
+        i = i + 1
+      }
+    }
+    None => {}
+  }
+  any
+}
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
 ## copy of `mar` above it and is rewound from `sb`.
 pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), rb : usize) {
-  ## The fixed-array parameter boundary first (#1641's review): the copies below are tried against it.
-  sx_ap_plan(decls, sb, src, mar)
+  SX_AR = Option(ptr(mut ir::WBuf)).None
+  cnt := rt::vec_len(deref(decls))
+  mut ars := false
+  mut i : usize = 0
+  while i < cnt and not ars {
+    ars = sx_ar_cand(decls, src, i)
+    i = i + 1
+  }
+  if ars {
+    mut m : rt::Arena = deref(mar)
+    w := sx_words0(m, cnt)
+    i = 0
+    while i < cnt {
+      if sx_ar_cand(decls, src, i) { k := ir::wb_set(w, i, 1) }
+      i = i + 1
+    }
+    mar.off = m.off
+    SX_AR = Option(ptr(mut ir::WBuf)).Some(w)
+  }
+  ## A function held for its array result sends its callers to legacy, which the two plans in the pass counted as
+  ## selected: they are made again until nothing more is held.
+  while sx_isel_pass(decls, sb, src, mar, rb) {}
+}
+## One pass of `x86_isel_plan`. Answers whether it held an array result, and so must be made again.
+sx_isel_pass := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), rb : usize) -> bool {
   SX_NV = Option(ptr(mut ir::WBuf)).None
   SX_LEG = Option(ptr(mut SxLeg)).None
   SX_SOLE = Option(ptr(mut ir::WBuf)).None
+  ## The fixed-array parameter boundary first (#1641's review): the copies below are tried against it.
+  sx_ap_plan(decls, sb, src, mar)
   cnt := rt::vec_len(deref(decls))
   mut any := false
   mut i : usize = 0
@@ -1930,7 +2001,7 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
     any = sx_nv_cand(decls, src, i)
     i = i + 1
   }
-  if not any { return }
+  if not any { return sx_ar_round(decls, sb, src, mar) }
   mut m : rt::Arena = deref(mar)
   w := ir::wb_new(m, cnt)
   i = 0
@@ -1950,14 +2021,7 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
     i = 0
     while i < cnt {
       if ir::wb_get(w, i) == 1 {
-        sa : rt::Arena = deref(mar)
-        fn0 := SX_FN
-        mark := sb.len
-        how : X86Emit = sx_sel(decls, i, sb, src, sa, SxLbl.SlNarrow)
-        ok := x86fn_selected(how)
-        sb.len = mark
-        SX_FN = fn0
-        if not ok {
+        if not sx_trial(decls, i, sb, src, mar, SxLbl.SlNarrow) {
           q := ir::wb_set(w, i, 0)
           changed = true
         }
@@ -1965,7 +2029,9 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
       i = i + 1
     }
   }
+  if sx_ar_round(decls, sb, src, mar) { return true }
   sx_sole_plan(decls, sb, src, mar, w, rb)
+  false
 }
 
 ## #1992: word `i` is 1 when declaration `i` is emitted only as its IR-built copy, because every function
@@ -2027,13 +2093,7 @@ sx_caller_ok := fn(decls : ptr(rt::Vec), r : usize, in out sb : rt::StrBuf, src 
   d : Decl = deref(lower_ctx::decl_get(decls, r))
   if sx_own_copy(decls, src, d) or lower_attrs::decl_is_variadic(d, src, deref(mar)) { return false }
   if lower_attrs::fn_is_inline(src, d.name_start, d.name_len) { return false }
-  sa : rt::Arena = deref(mar)
-  fn0 := SX_FN
-  mark := sb.len
-  how : X86Emit = sx_sel(decls, r, sb, src, sa, SxLbl.SlPlain)
-  sb.len = mark
-  SX_FN = fn0
-  x86fn_selected(how)
+  sx_trial(decls, r, sb, src, mar, SxLbl.SlPlain)
 }
 
 ## `cnt` zero words.
