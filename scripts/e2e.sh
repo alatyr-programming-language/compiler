@@ -8586,7 +8586,8 @@ AL
 ## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
 ## `ir_run_mixed` an atomic operation keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
 ## agree. So `sum2` and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results
-## cross.
+## cross. A legacy caller has no array convention for a function value, a generic instance and an `@inline` function:
+## the `ir_array_result_*` rows hold it at a located refusal.
 ir_run_result_test() {
   local d="$T/ir_run_result"
   rm -rf "$d"
@@ -8741,6 +8742,51 @@ main := fn() -> i64 {
   return 42
 }
 AL
+  cat > "$d/ir_array_result_fn_value.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  g : fn(u8) -> [u8; 3] = mk
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_fn_field.al" <<'AL'
+Ops := struct { f : fn(u8) -> [u8; 3], n : u64 }
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  o := Ops(f = mk, n = 1)
+  g := o.f
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + o.n
+}
+AL
+  cat > "$d/ir_array_result_fn_returned.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+pick := fn() -> fn(u8) -> [u8; 3] { mk }
+main := fn() -> u64 {
+  g := pick()
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_generic.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+gid := fn(T : type, x : T) -> T { x }
+main := fn() -> u64 {
+  v : [u8; 3] = gid([u8; 3], mk(20))
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_inline.al" <<'AL'
+mut HELD : u64 = 0
+@inline mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+call := fn(b : u8) -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  v : [u8; 3] = mk(b)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1 + z
+}
+main := fn() -> u64 { call(20) }
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
@@ -8753,6 +8799,10 @@ AL
   check_ir_took ir_word_array_result words wide main
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
+  local r
+  for r in fn_value fn_field fn_returned generic inline; do
+    build_reject_has ir_array_result_$r "no array result convention"
+  done
   run_x86 ir_nested_tuple 42
   check_ir_took ir_nested_tuple main
 }

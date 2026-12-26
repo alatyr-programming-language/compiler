@@ -4,3 +4,6 @@
   outer one of the same name. `bitcast` between two structs or two enums runs on aarch64, riscv64 and wasm.
 - **More programs build (#1992).** `fs[i](x)` of an array of functions, `[u8; N]` and `[i8; N]` results that are
   literals or forwarded calls, word arrays as results, and tuples inside tuples.
+- **A fixed array returned through a function value is refused, not misread (#1992).** So is one returned by a
+  generic instance at an array type, and by an `@inline` function in a caller the shared IR does not build: the
+  compiler names the call instead of answering a wrong value. Call a plain named function, or return a struct.
