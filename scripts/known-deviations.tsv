@@ -133,7 +133,6 @@ aarch64	test/enum_match_field_place.al	run/133	#577
 aarch64	test/enum_ret_nested_direct.al	run/133	#577
 aarch64	test/enum_sret_wide_match_call.al	run/133	#577
 aarch64	test/enum_str_payload.al	run/133	#1203
-aarch64	test/fixed_array_len.al	run/133	#1187
 aarch64	test/fmt_wrap_member_chain.al	run/133	#1196
 aarch64	test/fn_value_bound_callee.al	run/133	#1189
 aarch64	test/fn_value_enum_ret.al	run/133	#1189
@@ -220,6 +219,7 @@ aarch64	test/ir_byte_ptr_field.al	run/133	#1188
 aarch64	test/ir_byte_struct_cross.al	run/133	#1191
 aarch64	test/ir_bytes_view.al	run/133	#1861
 aarch64	test/ir_call_namesake_arity.al	run/133	#1193
+aarch64	test/ir_callee_scope.al	run/133	#1200
 aarch64	test/ir_const_word.al	run/133	#1189
 aarch64	test/ir_deref_agg_call.al	run/133	#1727
 aarch64	test/ir_deref_agg_read.al	run/133	#1188
@@ -237,6 +237,7 @@ aarch64	test/ir_global_folded_read.al	run/133	#1191
 aarch64	test/ir_global_word_cells.al	run/133	#1189
 aarch64	test/ir_if_str.al	run/133	#1184
 aarch64	test/ir_index_bytes.al	run/133	#1194
+aarch64	test/ir_inferred_targ.al	run/133	#1193
 aarch64	test/ir_inline_instance.al	run/133	#1193
 aarch64	test/ir_inst_agg.al	run/133	#1187
 aarch64	test/ir_inst_by_place.al	run/139	#2294
@@ -248,6 +249,8 @@ aarch64	test/ir_inst_own_targ.al	run/133	#1193
 aarch64	test/ir_inst_plain_result.al	run/133	#1193
 aarch64	test/ir_inst_ptr_app.al	run/133	#1193
 aarch64	test/ir_inst_type_app.al	run/139	#2294
+aarch64	test/ir_layout_query.al	run/133	#713
+aarch64	test/ir_lib_name_pick.al	run/133	#1200
 aarch64	test/ir_lit_store.al	run/133	#1188
 aarch64	test/ir_method_two_modules.al	run/133	#1193
 aarch64	test/ir_nested_type_argument.al	run/133	#1193
@@ -265,6 +268,7 @@ aarch64	test/ir_struct_str_result.al	run/133	#1184
 aarch64	test/ir_tail_match_struct.al	run/133	#1190
 aarch64	test/ir_try_agg_payload.al	run/133	#1202
 aarch64	test/ir_view_of_str.al	run/133	#1184
+aarch64	test/ir_when_guard_call.al	run/133	#1193
 aarch64	test/issue1065_het_eq_declared.al	run/133	#1192
 aarch64	test/issue1065_het_eq_undeclared.al	run/133	#1065
 aarch64	test/issue1081_derive_ptr_key.al	link/1	#1187
@@ -581,9 +585,7 @@ aarch64	test/result_unwrap_ufcs.al	run/133	#1200
 aarch64	test/return_match_agg.al	run/133	#1191
 aarch64	test/serialize_roundtrip.al	run/133	#1188
 aarch64	test/shift_intrinsics.al	run/133	#1191
-aarch64	test/size_array_type.al	run/133	#713
 aarch64	test/size_scalar_tparam.al	run/133	#713
-aarch64	test/size_tuple_enum.al	run/133	#713
 aarch64	test/slice_array_elem_len.al	run/133	#1191
 aarch64	test/slice_array_elem_store.al	run/133	#1191
 aarch64	test/slice_array_elem_view_locals.al	run/133	#1187
@@ -647,7 +649,6 @@ aarch64	test/thread_join_many.al	run/133	#1189
 aarch64	test/thread_spawn.al	run/133	#1200
 aarch64	test/tuple_array_eq.al	run/133	#1192
 aarch64	test/tuple_enum_later.al	run/133	#1190
-aarch64	test/tuple_mixed_size.al	run/133	#713
 aarch64	test/tuple_nested_index.al	run/133	#1194
 aarch64	test/tuple_nested_index_legacy.al	run/133	#1194
 aarch64	test/tuple_param_mixed.al	run/133	#1194
@@ -672,7 +673,6 @@ aarch64	test/union_copy.al	run/133	#1187
 aarch64	test/union_global.al	run/133	#1187
 aarch64	test/union_reinterpret.al	run/133	#1187
 aarch64	test/union_roundtrip.al	run/133	#1187
-aarch64	test/union_size.al	run/133	#713
 aarch64	test/union_struct_member.al	run/133	#1187
 aarch64	test/unwrap_bound_generic_call.al	run/133	#1200
 aarch64	test/unwrap_struct_payload.al	run/133	#1191
@@ -820,7 +820,6 @@ riscv64	test/enum_match_field_place.al	run/133	#577
 riscv64	test/enum_ret_nested_direct.al	run/133	#577
 riscv64	test/enum_sret_wide_match_call.al	run/133	#577
 riscv64	test/enum_str_payload.al	run/133	#1203
-riscv64	test/fixed_array_len.al	run/133	#1187
 riscv64	test/fmt_wrap_member_chain.al	run/133	#1196
 riscv64	test/fn_value_bound_callee.al	run/133	#1189
 riscv64	test/fn_value_enum_ret.al	run/133	#1189
@@ -906,6 +905,7 @@ riscv64	test/ir_byte_ptr_field.al	run/133	#1188
 riscv64	test/ir_byte_struct_cross.al	run/133	#1191
 riscv64	test/ir_bytes_view.al	run/133	#1861
 riscv64	test/ir_call_namesake_arity.al	run/133	#1193
+riscv64	test/ir_callee_scope.al	run/133	#1200
 riscv64	test/ir_const_word.al	run/133	#1189
 riscv64	test/ir_deref_agg_call.al	run/133	#1727
 riscv64	test/ir_deref_agg_read.al	run/133	#1188
@@ -923,6 +923,7 @@ riscv64	test/ir_global_folded_read.al	run/133	#1191
 riscv64	test/ir_global_word_cells.al	run/133	#1189
 riscv64	test/ir_if_str.al	run/133	#1184
 riscv64	test/ir_index_bytes.al	run/133	#1194
+riscv64	test/ir_inferred_targ.al	run/133	#1193
 riscv64	test/ir_inline_instance.al	run/133	#1193
 riscv64	test/ir_inst_agg.al	run/133	#1187
 riscv64	test/ir_inst_by_place.al	run/139	#2294
@@ -934,6 +935,8 @@ riscv64	test/ir_inst_own_targ.al	run/133	#1193
 riscv64	test/ir_inst_plain_result.al	run/133	#1193
 riscv64	test/ir_inst_ptr_app.al	run/133	#1193
 riscv64	test/ir_inst_type_app.al	run/139	#2294
+riscv64	test/ir_layout_query.al	run/133	#713
+riscv64	test/ir_lib_name_pick.al	run/133	#1200
 riscv64	test/ir_lit_store.al	run/133	#1188
 riscv64	test/ir_method_two_modules.al	run/133	#1193
 riscv64	test/ir_nested_type_argument.al	run/133	#1193
@@ -952,6 +955,7 @@ riscv64	test/ir_struct_str_result.al	run/133	#1184
 riscv64	test/ir_tail_match_struct.al	run/133	#1190
 riscv64	test/ir_try_agg_payload.al	run/133	#1202
 riscv64	test/ir_view_of_str.al	run/133	#1184
+riscv64	test/ir_when_guard_call.al	run/133	#1193
 riscv64	test/issue1065_het_eq_declared.al	run/133	#1192
 riscv64	test/issue1065_het_eq_undeclared.al	run/133	#1065
 riscv64	test/issue1081_derive_ptr_key.al	link/1	#1187
@@ -1269,9 +1273,7 @@ riscv64	test/result_unwrap_ufcs.al	run/133	#1200
 riscv64	test/return_match_agg.al	run/133	#1191
 riscv64	test/serialize_roundtrip.al	run/133	#1188
 riscv64	test/shift_intrinsics.al	run/133	#1191
-riscv64	test/size_array_type.al	run/133	#713
 riscv64	test/size_scalar_tparam.al	run/133	#713
-riscv64	test/size_tuple_enum.al	run/133	#713
 riscv64	test/slice_array_elem_len.al	run/133	#1191
 riscv64	test/slice_array_elem_store.al	run/133	#1191
 riscv64	test/slice_array_elem_view_locals.al	run/133	#1187
@@ -1334,7 +1336,6 @@ riscv64	test/thread_join_many.al	run/133	#1189
 riscv64	test/thread_spawn.al	run/133	#1200
 riscv64	test/tuple_array_eq.al	run/133	#1192
 riscv64	test/tuple_enum_later.al	run/133	#1190
-riscv64	test/tuple_mixed_size.al	run/133	#713
 riscv64	test/tuple_nested_index.al	run/133	#1191
 riscv64	test/tuple_nested_index_legacy.al	run/133	#1191
 riscv64	test/tuple_param_mixed.al	run/133	#1194
@@ -1359,7 +1360,6 @@ riscv64	test/union_copy.al	run/133	#1187
 riscv64	test/union_global.al	run/133	#1187
 riscv64	test/union_reinterpret.al	run/133	#1187
 riscv64	test/union_roundtrip.al	run/133	#1187
-riscv64	test/union_size.al	run/133	#713
 riscv64	test/union_struct_member.al	run/133	#1187
 riscv64	test/unwrap_bound_generic_call.al	run/133	#1200
 riscv64	test/unwrap_struct_payload.al	run/133	#1191
@@ -1504,7 +1504,6 @@ wasm	test/enum_sret_wide_match_call.al	run/134	#1190
 wasm	test/enum_str_payload.al	run/134	#1184
 wasm	test/enum_struct_payload.al	run/134	#1190
 wasm	test/enum_unit_local_cmp.al	run/134	#1192
-wasm	test/fixed_array_len.al	run/134	#1187
 wasm	test/fmt_comptime_var_arm_stmt.al	run/134	#1191
 wasm	test/fmt_wrap_member_chain.al	run/134	#1196
 wasm	test/fn_value_bound_callee.al	run/134	#1189
@@ -1595,6 +1594,7 @@ wasm	test/ir_byte_ptr_field.al	run/134	#1188
 wasm	test/ir_byte_struct_cross.al	run/134	#1191
 wasm	test/ir_bytes_view.al	run/134	#1861
 wasm	test/ir_call_namesake_arity.al	run/134	#1193
+wasm	test/ir_callee_scope.al	run/134	#1200
 wasm	test/ir_const_word.al	run/134	#1204
 wasm	test/ir_deref_agg_read.al	run/134	#1188
 wasm	test/ir_deref_expr_place.al	run/134	#1188
@@ -1612,6 +1612,7 @@ wasm	test/ir_global_folded_read.al	run/134	#1961
 wasm	test/ir_global_word_cells.al	run/134	#1197
 wasm	test/ir_if_str.al	run/134	#1184
 wasm	test/ir_index_bytes.al	run/134	#1194
+wasm	test/ir_inferred_targ.al	run/134	#1193
 wasm	test/ir_inline_instance.al	run/134	#1193
 wasm	test/ir_inout_scalar_param.al	run/134	#1692
 wasm	test/ir_inst_agg.al	run/134	#1187
@@ -1624,6 +1625,8 @@ wasm	test/ir_inst_own_targ.al	run/134	#1193
 wasm	test/ir_inst_plain_result.al	run/134	#1193
 wasm	test/ir_inst_ptr_app.al	run/134	#1193
 wasm	test/ir_inst_type_app.al	run/134	#2294
+wasm	test/ir_layout_query.al	run/134	#713
+wasm	test/ir_lib_name_pick.al	run/134	#1200
 wasm	test/ir_lit_store.al	run/134	#1188
 wasm	test/ir_method_two_modules.al	run/134	#1193
 wasm	test/ir_narrow_taken.al	run/134	#2482
@@ -1644,6 +1647,7 @@ wasm	test/ir_syscall_call.al	run/134	#1186
 wasm	test/ir_tail_match_struct.al	run/134	#1190
 wasm	test/ir_try_agg_payload.al	run/134	#1202
 wasm	test/ir_view_of_str.al	run/134	#1184
+wasm	test/ir_when_guard_call.al	run/134	#1193
 wasm	test/issue1065_het_eq_declared.al	run/134	#1192
 wasm	test/issue1065_het_eq_undeclared.al	run/134	#1065
 wasm	test/issue1081_derive_ptr_key.al	run/134	#1187
@@ -1951,9 +1955,7 @@ wasm	test/result_unwrap_ufcs.al	run/134	#1200
 wasm	test/return_match_agg.al	run/134	#1190
 wasm	test/serialize_roundtrip.al	run/134	#1186
 wasm	test/shift_intrinsics.al	run/134	#1191
-wasm	test/size_array_type.al	run/134	#713
 wasm	test/size_scalar_tparam.al	run/134	#713
-wasm	test/size_tuple_enum.al	run/134	#713
 wasm	test/slice_array_elem_len.al	run/134	#1187
 wasm	test/slice_array_elem_store.al	run/134	#1187
 wasm	test/slice_array_elem_view_locals.al	run/134	#1187
@@ -2019,7 +2021,6 @@ wasm	test/thread_join_many.al	run/134	#1189
 wasm	test/thread_spawn.al	run/134	#1200
 wasm	test/tuple_array_eq.al	run/134	#1192
 wasm	test/tuple_enum_later.al	run/134	#1190
-wasm	test/tuple_mixed_size.al	run/134	#713
 wasm	test/tuple_nested_index.al	run/134	#1191
 wasm	test/tuple_nested_index_legacy.al	run/134	#1191
 wasm	test/tuple_param_mixed.al	run/134	#1194
@@ -2045,7 +2046,6 @@ wasm	test/union_copy.al	run/134	#1187
 wasm	test/union_global.al	run/134	#1187
 wasm	test/union_reinterpret.al	run/134	#1187
 wasm	test/union_roundtrip.al	run/134	#1187
-wasm	test/union_size.al	run/134	#713
 wasm	test/union_struct_member.al	run/134	#1187
 wasm	test/unwrap_bound_generic_call.al	run/134	#1200
 wasm	test/unwrap_struct_payload.al	run/134	#1200

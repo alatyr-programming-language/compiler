@@ -3351,13 +3351,14 @@ pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usi
   d : Decl = deref(dp)
   if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
-  if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
+  if ap_held(decls, src, di, d) { x86why_note(src, d, no_targs(), "held: a legacy caller may pass its fixed-array parameter"); return SelIn.SiLegacy }
   mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
   ## #1781: the builder reads the tree sema typed, with each identity-class `bitcast` the emit entry
   ## erased put back for the build; the legacy lowerers read the erased one again after it.
   ast::bitcast_identity_unerase()
   out : BuildOut = build_one(p, decls, src, di, a, why)
   ast::bitcast_identity_reerase()
+  x86why_refusal(src, d, no_targs(), out, why)
   sel_verified(p, src, d, out, a)
 }
 ## #1994: the selector's input for mono's instance `ii` of generic function `gi` at the written type
@@ -3372,6 +3373,7 @@ pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi 
   ast::bitcast_identity_unerase()
   out : BuildOut = build_inst(p, decls, src, gi, ii, t, a, why)
   ast::bitcast_identity_reerase()
+  x86why_refusal(src, d, t, out, why)
   sel_verified(p, src, d, out, a)
 }
 ## #1994 slice 3: generic `gi` as its instance at `t` presents its result to a selector (`build`'s
@@ -4937,6 +4939,90 @@ pub x86fn_legacy_entry := fn() {
   X86FN_LEGACY = X86FN_LEGACY + 1
   if X86FN_PENDING { X86FN_PENDING = false } else { X86FN_UNPAIRED = X86FN_UNPAIRED + 1 }
 }
+## Why the shared IR did not take a function, as the x86_64 emission itself met it (#1992): `alatyr ir` runs
+## another front half without the library modules beside the file, so its verdict may name another cause.
+##   #x86why <file>:<line>:<col> <module>::<name>[<T1>;<T2>;<T3>] | <cause>[ @ <file>:<line>:<col>]
+## The channel is fd 95, on the terms of the one above; it is apart because the census accepts only its own
+## rows there. A function the planning passes try more than once has a row for each try.
+mut X86WHY_PROBED : bool = false
+mut X86WHY_OPEN : bool = false
+x86why_fd := fn() -> usize { 95 }
+pub x86why_open := fn() -> bool {
+  if not X86WHY_PROBED {
+    X86WHY_PROBED = true
+    X86WHY_OPEN = rt::sys_write(1, x86why_fd(), 0, 0) == 0
+  }
+  X86WHY_OPEN
+}
+## A row the open channel does not take whole would read as "nothing stopped this function".
+x86why_flush := fn(in out sb : rt::StrBuf) {
+  rowlen : usize = sb.len
+  w := rt::sb_flush(sb, x86why_fd())
+  if w != isize(rowlen) { panic("selfhost: ir — a row of the fd 95 channel could not be written") }
+}
+no_targs := fn() -> IrTArgs { IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0) }
+x86why_head := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : IrTArgs) {
+  put(sb, "#x86why ")
+  put_src_loc(sb, src, d.name_start)
+  put(sb, " ")
+  put_qual_name(sb, src, d)
+  if t.tl != 0 {
+    put(sb, "[")
+    put(sb, str_at((src + t.ts), t.tl))
+    if t.tl2 != 0 { put(sb, ";"); put(sb, str_at((src + t.ts2), t.tl2)) }
+    if t.tl3 != 0 { put(sb, ";"); put(sb, str_at((src + t.ts3), t.tl3)) }
+    put(sb, "]")
+  }
+  put(sb, " | ")
+}
+## The builder's refusal `why` of `d`, if it refused.
+x86why_refusal := fn(src : ptr(u8), d : Decl, t : IrTArgs, out : BuildOut, why : BuildWhy) {
+  if not x86why_open() { return }
+  match out {
+    Built(f) => {}
+    Refused => {
+      mut sb := sign_buf()
+      x86why_head(sb, src, d, t)
+      ww : NyWhy = why.w
+      if nywhy_is_gap(ww) { put(sb, nywhy_name(ww)); put(sb, ": ") }
+      wc : Construct = why.c
+      put_construct(sb, wc)
+      put(sb, " @ ")
+      put_src_loc(sb, src, usize(why.span))
+      put(sb, "\n")
+      x86why_flush(sb)
+    }
+  }
+}
+## A refusal made outside the builder: a plan's, or the selector's.
+pub x86why_note := fn(src : ptr(u8), d : Decl, t : IrTArgs, cause : str) {
+  if not x86why_open() { return }
+  mut sb := sign_buf()
+  x86why_head(sb, src, d, t)
+  put(sb, cause)
+  put(sb, "\n")
+  x86why_flush(sb)
+}
+## A refusal of the selector at instruction `at` of the built `f`, or outside its instructions (`None`).
+pub x86why_sel := fn(p : IrProg, f : ptr(mut IrFn), src : ptr(u8), d : Decl, t : IrTArgs, at : Option(usize)) {
+  if not x86why_open() { return }
+  mut sb := sign_buf()
+  x86why_head(sb, src, d, t)
+  put(sb, "selector: ")
+  match at {
+    Some(i) => {
+      ip := fn_inst(f, i)
+      put_op(sb, i_op(ip))
+      if op_is_call(i_op(ip)) { put(sb, " "); put_a(sb, p, ip) }
+      put(sb, " @ ")
+      put_inst_loc(sb, src, ip, d.name_start)
+    }
+    None => { put(sb, "label, parameters or frame") }
+  }
+  put(sb, "\n")
+  x86why_flush(sb)
+}
+op_is_call := fn(o : Op) -> bool { op_name(o) == "call" }
 ## docs/ir-slice-1.md §8.4 (e4) — the RECORDS a consumer can read at one of x86's legacy signedness
 ## decisions, in the context the emitter is in (the record-context stack above): for each operand, the
 ## record with no context, in the current instance alone, and in the current instance and iteration

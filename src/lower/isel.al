@@ -799,8 +799,8 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
   sx_strax(sb, ip)
 }
 ## A direct call: the arguments in the six argument registers, `call` the callee's legacy label, the
-## result from %rax, re-canonicalized from the destination's type. A callee whose label the legacy
-## emitter spells with a suffix is refused (`x86_call_label`).
+## result from %rax, re-canonicalized from the destination's type. A callee without a label
+## of this convention is refused (`x86_call_label`).
 ## `%d = bswap T %a` (slice 3e, `@endian(big)`): the low `T`-width bytes reversed (`bswapq`, `bswapl`,
 ## `rolw $8`; one byte is itself), then canonical at `T`.
 sx_bswap := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
@@ -1107,7 +1107,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       mut t := ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
       match ito {
         Some(w) => {
-          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3, false) { return false }
+          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3, false, a) { return false }
           inst = true
           t = w
           ## #1994 slice 3: a `-> T` result at a struct or enum argument is received at that
@@ -1146,7 +1146,10 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       if srt { if not sx_sret_res(sb, x, ip, cd, a) { return false } }
       sx_put(sb, "  call ")
       if inst { emit_generic_label(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) }
-      else if nvw { sx_nv_label(sb, x.src, cd) } else { emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len) }
+      else if nvw { sx_nv_label(sb, x.src, cd) } else {
+        emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len)
+        emit_overload_def_suffix(sb, x.decls, x.src, cd, a)
+      }
       sx_put(sb, "\n")
       ## #2125 slice 2: the caller takes back the words it pushed (SysV); `addq` leaves the result
       ## registers alone.
@@ -1695,7 +1698,7 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
   ni := ir::fn_ninst(x.f)
   mut i : usize = 0
   while i < ni {
-    if not sx_inst(sb, x, a, i, d) { return false }
+    if not sx_inst(sb, x, a, i, d) { SX_STOPPED = true; SX_STOP = i; return false }
     i = i + 1
   }
   if ir::wb_len(x.stk) != 0 { return false }
@@ -1736,23 +1739,27 @@ x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src
 pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
   ## Slice 5: a member of a generic overload set too (`allow_overload`), defined under its suffixed
   ## label (`sx_fn`); a call site may not name it, so `sx_call` asks with `allow_overload = false`.
-  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true) { return false }
+  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true, a) { x86_inst_why(decls, src, gi, t, "instance: its label is none the selector names"); return false }
   mut ia := a
   ## #1994 slice 3: a `-> T` result at a struct or enum argument is selected at that argument's
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  if ir::sig_has_narrow_view(decls, src, d) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
+  if ir::sig_has_narrow_view(decls, src, d) { x86_inst_why(decls, src, gi, t, "instance: a narrow view in its signature"); return false }
+  if ir::f32cell::inst_f32_cell(decls, src, d, t) { x86_inst_why(decls, src, gi, t, "instance: an f32 in memory in its signature"); return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
-      match sx_inst_sret(decls, src, gd, d, ia) { Some(v) => {}; None => { return false } }
+      match sx_inst_sret(decls, src, gd, d, ia) { Some(v) => {}; None => { x86_inst_why(decls, src, gi, t, "instance: a wide result legacy returns another way"); return false } }
     }
     None => {}
   }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
   x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
+}
+x86_inst_why := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : ir::IrTArgs, cause : str) {
+  if ir::x86why_open() { ir::x86why_note(src, deref(lower_ctx::decl_get(decls, gi)), t, cause) }
 }
 ## The path of declaration `di` in `emit_program`'s loop: `x86_isel_try` when IR selection is on
 ## (`ir_on`, `X86_IR_SELECT`), else `XeIrOff` (`alatyr x86-legacy`). Not `XeIr`: emit it with `emit_fn`.
@@ -2177,6 +2184,10 @@ sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr
   sx_sel_in(decls, d, p, si, sb, src, ia, lk, sx_no_targs())
 }
 
+## The instruction the last `sx_fn` stopped at, when `SX_STOPPED`, for the cause channel (`ir::x86why_sel`);
+## nothing else reads them. Two words, because the IR builder stores no `Option` in a module binding.
+mut SX_STOPPED : bool = false
+mut SX_STOP : usize = 0
 ## Select the built and verified function `si` of declaration `d` into `sb` under label `lk` (`t`: see
 ## `sx_fn`).
 ## Answers `XeIr` when it did; otherwise nothing was written, and the answer is why (#1993).
@@ -2197,12 +2208,16 @@ sx_sel_in := fn(decls : ptr(rt::Vec), d : Decl, p : ir::IrProg, si : ir::SelIn, 
       }
       x := SxX(f = f, p = p, src = src, decls = decls, fid = SX_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo, ftop = vb + ob, sret = so)
       mark := sb.len
+      SX_STOPPED = false
       if sx_fn(sb, x, d, ia, lk, t) {
         SX_FN = SX_FN + 1
         return X86Emit.XeIr
       }
       sb.len = mark
       if sx_is_entry(src, d) { return X86Emit.XeEntry }
+      mut stop : Option(usize) = Option(usize).None
+      if SX_STOPPED { stop = Option(usize).Some(SX_STOP) }
+      ir::x86why_sel(p, f, src, d, t, stop)
       X86Emit.XeSelector
     }
     SiLegacy => { X86Emit.XeUnbuilt }

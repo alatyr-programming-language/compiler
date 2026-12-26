@@ -964,6 +964,42 @@ pub qual_callee_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
   ma := plain_module_alias(decls, src, h.s, h.n, ms, ml)
   ma.n != 0 and mod_head_rank(src, d.mod_start, d.mod_len, ma.s, ma.n, ms, ml) >= 0
 }
+## #1992 — the function a qualified callee `H::f`, written in module `[ms, ms+ml)`, names when `H` is no module
+## of the tree (Grammar §3.3): a module's re-export of another (`facade::math::floor`, `pub math := std::math`),
+## else a type or its alias, whose associated functions are those of the module that declares it
+## (`Option::unwrap`). -1 for neither.
+pub qual_callee_by_hop := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  cp := driver::d_colon_pos(src, cs, cl)
+  if cp < 0 { return -1 }
+  hl := usize(cp)
+  ts := cs + hl + 2
+  tl := cl - hl - 2
+  hm := lower_layout::head_module_at(decls, src, cs, hl)
+  match hm { Some(m) => { return -1 }; None => {} }
+  hp := driver::d_colon_pos(src, cs, hl)
+  if hp >= 0 {
+    pl := usize(hp)
+    pm : CSpan = module_path_at(decls, src, cs, pl)
+    r := binding_rhs_span(decls, src, cs + pl + 2, hl - pl - 2, pm.s, pm.n)
+    if r.n == 0 { return -1 }
+    rm : CSpan = module_path_at(decls, src, r.s, r.n)
+    return callee_in_module(decls, src, ts, tl, rm.s, rm.n)
+  }
+  al := plain_module_alias(decls, src, cs, hl, ms, ml)
+  mut h := CSpan(s = cs, n = hl)
+  if al.n != 0 { h = al }
+  mut ti := enum_decl_of(decls, src, h.s, h.n)
+  if ti < 0 { ti = struct_decl_of(decls, src, h.s, h.n) }
+  if ti < 0 { return -1 }
+  d := deref(lower_ctx::decl_get(decls, usize(ti)))
+  callee_in_module(decls, src, ts, tl, d.mod_start, d.mod_len)
+}
+## The module the path `[s, s+n)` names where it is spelled, else the path itself (a library module's).
+module_path_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> CSpan {
+  m := lower_layout::head_module_at(decls, src, s, n)
+  match m { Some(x) => { return CSpan(s = x.s, n = x.l) }; None => {} }
+  CSpan(s = s, n = n)
+}
 ## #1772 — whether the declaration `ri` that `resolve_callee_idx` gave the BARE callee `[cs, cs+cl)`,
 ## written in module `[ms, ms+ml)`, is the one the name is bound to there (Modules §3, §5, Declarations
 ## §6): a function the module declares itself, or the declaration its import binding names (`f := M::g`,
@@ -20171,7 +20207,7 @@ call_callee_span := fn(p : ptr(Expr)) -> CSpan {
 ## answered `{0,0}` and the fold fell through to the SCALAR default 8 — a silent wrong value for a
 ## 16-byte view pair (§7) and a 16-byte tag+payload `Option(u64)` (§6.2). The bound on both scans is
 ## deliberate: a malformed span returns `{0,0}` (the caller then fails LOUD) rather than running away.
-generic_inst_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+pub generic_inst_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   if unchecked bitcast(usize, e) == 0 { return CSpan(s = 0, n = 0) }
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
@@ -20320,6 +20356,83 @@ type_arg_span := fn(args_head : Option(ptr(mut Arg)), a : rt::Arena) -> CSpan {
   dv := deref_var_info(e)
   if dv.is_v { return CSpan(s = dv.s, n = dv.n) }
   return CSpan(s = 0, n = 0)
+}
+
+## The bytes `size(T)` folds to for the type text `[ts, ts+tl)`, the enclosing instance's arguments already in
+## it. A folded niche is the caller's question. The shared IR's builder asks this too (`ir::build::layoutq`), so
+## the two emitters cannot disagree.
+pub size_fold_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
+  sw := struct_words(decls, src, ts, tl, a)
+  mut bytes : usize = 8
+  if sw > 0 {
+    ## THE ORACLE picks the tier. §8: a `@packed` struct's size is the sum of its field byte sizes
+    ## (no padding), not words*8; the standard byte tier is the §6.1 calculator. `struct_words`
+    ## above already trapped the non-direct byte shape, so the oracle's DIRECT byte gate and the
+    ## recursive predicate this ladder used to spell coincide here — byte-identical.
+    szk := layout_kind(decls, src, ts, tl, a)
+    if layout_kind_is_packed(szk) { bytes = packed_struct_bytes(decls, src, ts, tl, a) }
+    else if layout_kind_is_byte(szk) { bytes = standard_struct_bytes(decls, src, ts, tl, a) }
+    else {
+      bytes = sw * 8
+      ## §8 struct-level `@align(N) struct`: the size rounds UP to the struct's alignment (§6.1).
+      ## Gated on the struct carrying `@align` → a non-attributed struct keeps `sw * 8` byte-identically.
+      sa := struct_align_attr(decls, src, ts, tl)
+      if sa >= 1 { bytes = round_up_to(bytes, usize(sa)) }
+    }
+  } else if struct_decl_of(decls, src, ts, tl) >= 0 {
+    ## ZERO-SIZED struct (spec Types §6.5): a KNOWN struct decl whose `struct_words` is 0 — an empty
+    ## `struct {}` — has size 0 (`struct_words` also returns 0 for an UNKNOWN type, so gate on the
+    ## decl actually existing; else a scalar/unknown name would wrongly fold to 0 instead of 8).
+    bytes = 0
+  } else {
+    ## `enum_decl_of`/`is_union_decl` key on the name TAIL, not the base, so a GENERIC-INSTANCE span
+    ## (`Option(u64)`) must be stripped to its head for the LOOKUP — exactly what `enum_inst_words`
+    ## does internally. The FULL span is kept for the width queries, which re-read the `(…)` args to
+    ## substitute the payload type. A bare name is its own base → neutral.
+    ebn := base_type_name(src, ts, tl)
+    ## RAW UNION (spec Types §6.3): size = MAX member width (untagged overlap), NO discriminant word
+    ## — contrast an enum's `1 + max_arity`. Checked before the enum arm (a union is a kind-3 decl too).
+    if is_union_decl(decls, src, ebn.s, ebn.n) {
+      bytes = union_words(decls, src, ts, tl, a) * 8
+    } else {
+      ei := enum_decl_of(decls, src, ebn.s, ebn.n)
+      if ei >= 0 { bytes = (1 + enum_inst_words(decls, src, ts, tl, a)) * 8 }
+      ## SCALAR or §7 VIEW type (or a type-param substituted to one): its byte size is the narrow
+      ## scalar width, or 16 for a view — `str` / `[T]` is the two-word `{ptr, len}` PAIR wherever
+      ## it appears, and `str.size()` reports that pair (§7). It used to answer 8 (the pointer
+      ## alone) while a `str` FIELD already occupied 16, so every `size(T)`-strided container was
+      ## wrong at `T = str`. `type_byte_size` returns 8 for word-sized scalars and any unrecognized
+      ## name, so every non-view `size(T)` is unchanged.
+      else { bytes = type_byte_size(src, ts, tl) }
+    }
+  }
+  bytes
+}
+## The bytes `align(T)` folds to, as `size_fold_bytes` answers for `size(T)`.
+pub align_fold_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ats : usize, atl : usize, a : rt::Arena) -> usize {
+  ## default word-model alignment is 8 (every value laid out at 8-byte offsets). §8 levers RAISE it:
+  ## a struct-level `@align(N)` pins it to N; a `@packed` struct's alignment is the max of its fields'
+  ## `@align(N)` (1 for a plain packed struct). Gated → a non-attributed type still emits 8.
+  mut al : usize = 8
+  sa := struct_align_attr(decls, src, ats, atl)
+  ## THE ORACLE picks the tier here too, so `align(T)` and `size(T)` cannot disagree about which
+  ## representation `T` has. The struct-level `@align(N)` override stays ABOVE the packed tier
+  ## (`packed_struct_align` only reads FIELD `@align`s), which is the pre-existing precedence.
+  alk := layout_kind(decls, src, ats, atl, a)
+  if layout_kind_is_byte(alk) { al = standard_struct_align(decls, src, ats, atl, a) }
+  else if sa >= 1 { al = usize(sa) }
+  else if layout_kind_is_packed(alk) { al = packed_struct_align(decls, src, ats, atl) }
+  ## ZERO-SIZED struct (spec Types §6.5): an empty `struct {}` has alignment 1 (not the word default 8).
+  ## Gated on a KNOWN struct decl with a zero word count → every non-empty / unknown type is unchanged.
+  else if struct_decl_of(decls, src, ats, atl) >= 0 and struct_words(decls, src, ats, atl, a) == 0 { al = 1 }
+  ## SCALAR type (or a scalar type-param substituted to a concrete scalar): its natural alignment
+  ## equals its byte size (u8=1, u16=2, u32=4, u64=8). `scalar_byte_size` returns 8 for word-sized
+  ## scalars and any non-scalar name, so a word-sized or aggregate `align(T)` still emits 8 (neutral);
+  ## only a sub-word scalar type-param now folds to its narrow alignment.
+  ## A §7 VIEW (`str` / `[T]`) is 16 bytes but POINTER-aligned, so its alignment is 8, not its size —
+  ## `type_byte_align` keeps them apart. Every other name answers exactly as before.
+  else { al = type_byte_align(src, ats, atl) }
+  al
 }
 
 ## The FULL source span of a generic call's type argument at source index `ti`. `type_arg_at` is the
@@ -21791,6 +21904,17 @@ overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param, tp
   true
 }
 
+## `overload_arg_fits` for the shared IR's builder (`ir::build::callee`), which has no `LCtx`: `ts`/`tn` is the
+## type the builder knows `e` to have, or empty.
+pub overload_takes := fn(src : ptr(u8), e : ptr(Expr), ts : usize, tn : usize, pm : Param, tpar : bool) -> bool {
+  mut at := CSpan(s = 0, n = 0)
+  if tn != 0 {
+    bn := base_type_name(src, ts, tn)
+    at.s = bn.s
+    at.n = bn.n
+  }
+  overload_arg_fits(src, e, at, pm, tpar, false)
+}
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
 ## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
 ## normalized base type; an argument
@@ -24164,50 +24288,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_str(sb, ", %rax\n  pushq %rax\n")
           return
         }
-        sw := struct_words(cx.decls, cx.src, ts, tl, deref(cx.mar))
-        mut bytes := 8
-        if sw > 0 {
-          ## THE ORACLE picks the tier. §8: a `@packed` struct's size is the sum of its field byte sizes
-          ## (no padding), not words*8; the standard byte tier is the §6.1 calculator. `struct_words`
-          ## above already trapped the non-direct byte shape, so the oracle's DIRECT byte gate and the
-          ## recursive predicate this ladder used to spell coincide here — byte-identical.
-          szk := layout_kind(cx.decls, cx.src, ts, tl, deref(cx.mar))
-          if layout_kind_is_packed(szk) { bytes = packed_struct_bytes(cx.decls, cx.src, ts, tl, deref(cx.mar)) }
-          else if layout_kind_is_byte(szk) { bytes = standard_struct_bytes(cx.decls, cx.src, ts, tl, deref(cx.mar)) }
-          else {
-            bytes = sw * 8
-            ## §8 struct-level `@align(N) struct`: the size rounds UP to the struct's alignment (§6.1).
-            ## Gated on the struct carrying `@align` → a non-attributed struct keeps `sw * 8` byte-identically.
-            sa := struct_align_attr(cx.decls, cx.src, ts, tl)
-            if sa >= 1 { bytes = round_up_to(bytes, usize(sa)) }
-          }
-        } else if struct_decl_of(cx.decls, cx.src, ts, tl) >= 0 {
-          ## ZERO-SIZED struct (spec Types §6.5): a KNOWN struct decl whose `struct_words` is 0 — an empty
-          ## `struct {}` — has size 0 (`struct_words` also returns 0 for an UNKNOWN type, so gate on the
-          ## decl actually existing; else a scalar/unknown name would wrongly fold to 0 instead of 8).
-          bytes = 0
-        } else {
-          ## `enum_decl_of`/`is_union_decl` key on the name TAIL, not the base, so a GENERIC-INSTANCE span
-          ## (`Option(u64)`) must be stripped to its head for the LOOKUP — exactly what `enum_inst_words`
-          ## does internally. The FULL span is kept for the width queries, which re-read the `(…)` args to
-          ## substitute the payload type. A bare name is its own base → neutral.
-          ebn := base_type_name(cx.src, ts, tl)
-          ## RAW UNION (spec Types §6.3): size = MAX member width (untagged overlap), NO discriminant word
-          ## — contrast an enum's `1 + max_arity`. Checked before the enum arm (a union is a kind-3 decl too).
-          if is_union_decl(cx.decls, cx.src, ebn.s, ebn.n) {
-            bytes = union_words(cx.decls, cx.src, ts, tl, deref(cx.mar)) * 8
-          } else {
-            ei := enum_decl_of(cx.decls, cx.src, ebn.s, ebn.n)
-            if ei >= 0 { bytes = (1 + enum_inst_words(cx.decls, cx.src, ts, tl, deref(cx.mar))) * 8 }
-            ## SCALAR or §7 VIEW type (or a type-param substituted to one): its byte size is the narrow
-            ## scalar width, or 16 for a view — `str` / `[T]` is the two-word `{ptr, len}` PAIR wherever
-            ## it appears, and `str.size()` reports that pair (§7). It used to answer 8 (the pointer
-            ## alone) while a `str` FIELD already occupied 16, so every `size(T)`-strided container was
-            ## wrong at `T = str`. `type_byte_size` returns 8 for word-sized scalars and any unrecognized
-            ## name, so every non-view `size(T)` is unchanged.
-            else { bytes = type_byte_size(cx.src, ts, tl) }
-          }
-        }
+        bytes := size_fold_bytes(cx.decls, cx.src, ts, tl, deref(cx.mar))
         push_str(sb, "  movq $")
         push_int(sb, i64(bytes) * amult)
         push_str(sb, ", %rax\n  pushq %rax\n")
@@ -24271,28 +24352,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ats = 0
           atl = 0
         }
-        ## default word-model alignment is 8 (every value laid out at 8-byte offsets). §8 levers RAISE it:
-        ## a struct-level `@align(N)` pins it to N; a `@packed` struct's alignment is the max of its fields'
-        ## `@align(N)` (1 for a plain packed struct). Gated → a non-attributed type still emits 8.
-        mut al := 8
-        sa := struct_align_attr(cx.decls, cx.src, ats, atl)
-        ## THE ORACLE picks the tier here too, so `align(T)` and `size(T)` cannot disagree about which
-        ## representation `T` has. The struct-level `@align(N)` override stays ABOVE the packed tier
-        ## (`packed_struct_align` only reads FIELD `@align`s), which is the pre-existing precedence.
-        alk := layout_kind(cx.decls, cx.src, ats, atl, deref(cx.mar))
-        if layout_kind_is_byte(alk) { al = standard_struct_align(cx.decls, cx.src, ats, atl, deref(cx.mar)) }
-        else if sa >= 1 { al = usize(sa) }
-        else if layout_kind_is_packed(alk) { al = packed_struct_align(cx.decls, cx.src, ats, atl) }
-        ## ZERO-SIZED struct (spec Types §6.5): an empty `struct {}` has alignment 1 (not the word default 8).
-        ## Gated on a KNOWN struct decl with a zero word count → every non-empty / unknown type is unchanged.
-        else if struct_decl_of(cx.decls, cx.src, ats, atl) >= 0 and struct_words(cx.decls, cx.src, ats, atl, deref(cx.mar)) == 0 { al = 1 }
-        ## SCALAR type (or a scalar type-param substituted to a concrete scalar): its natural alignment
-        ## equals its byte size (u8=1, u16=2, u32=4, u64=8). `scalar_byte_size` returns 8 for word-sized
-        ## scalars and any non-scalar name, so a word-sized or aggregate `align(T)` still emits 8 (neutral);
-        ## only a sub-word scalar type-param now folds to its narrow alignment.
-        ## A §7 VIEW (`str` / `[T]`) is 16 bytes but POINTER-aligned, so its alignment is 8, not its size —
-        ## `type_byte_align` keeps them apart. Every other name answers exactly as before.
-        else { al = type_byte_align(cx.src, ats, atl) }
+        al := align_fold_bytes(cx.decls, cx.src, ats, atl, deref(cx.mar))
         push_str(sb, "  movq $")
         push_int(sb, i64(al))
         push_str(sb, ", %rax\n  pushq %rax\n")
@@ -26574,7 +26634,7 @@ tuple_span_has_byte_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bo
 ## The size/align fold also covers a direct narrow scalar component such as `(u64, u8)`. Keep this
 ## detector separate from `tuple_span_has_byte_component`: the latter is the older ABI-boundary guard
 ## for byte-array tuples, and widening it would reject existing word-ABI functions like `(u8, bool)`.
-tuple_span_has_narrow_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
+pub tuple_span_has_narrow_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
   if tl == 0 or str_at((src + ts), 1) != "(" { return false }
   mut i := 0
   mut found := false
@@ -26600,7 +26660,7 @@ tuple_standard_byte_words := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize,
 }
 
 
-tuple_standard_byte_align_value := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
+pub tuple_standard_byte_align_value := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
   if tl == 0 or str_at((src + ts), 1) != "(" { return 0 }
   mut al : usize = 1
   mut i := 0
@@ -36214,15 +36274,14 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
 ## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
-## its parameters and result (`sx_c_params`). A call still asks `x86_plain_label`: the IR carries no
-## overload resolution (`ECallOverload`).
+## its parameters and result (`sx_c_params`). A call asks `x86_call_label`.
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   not fn_is_naked(src, d.name_start, d.name_len)
 }
-## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
-## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
+## #2191: whether a CALL reaches `d` at the label its definition has, under the legacy internal convention: a
+## function `x86_def_label` admits that is not `@abi(c)`, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
 ## defines the latter's trampoline under that same label and reads its parameters where any callee does
 ## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
 ## definition stays with `emit_syscall_fn`, so the selector never defines one.
@@ -36237,21 +36296,54 @@ x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
     return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
   }
-  x86_plain_label(decls, src, d)
+  ## #1992: a member of an overload set too: the call names the one the builder resolved, under the suffix
+  ## its definition carries (`emit_overload_def_suffix`).
+  x86_def_label(src, d) and not callee_is_abi_c(src, d.name_start, d.name_len)
+}
+## The guard of generic `gd` for the instance at the written type arguments: 1 admitted, 0 absent, -1 not folded.
+pub inst_guard_fold := fn(gd : Decl, decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, a : rt::Arena) -> i64 {
+  ## collect up to the FIRST THREE type-PARAMETERS (params whose type spelling is `type`), each bound
+  ## to the instance's concrete type slot (`ts/tl`, `ts2/tl2`, `ts3/tl3`) — so a guard over the
+  ## 2nd/3rd type-param (`when size(V) <= 8`) folds against the correct instance type.
+  mut gtn_s := 0
+  mut gtn_l := 0
+  mut gtn2_s := 0
+  mut gtn2_l := 0
+  mut gtn3_s := 0
+  mut gtn3_l := 0
+  mut gdpp := gd.params_head
+  loop {
+    match gdpp {
+      Some(gdppq) => {
+        gpm := deref(param_p(gdppq))
+        if str_at((src + gpm.ts), gpm.tl) == "type" {
+          if gtn_l == 0 { gtn_s = gpm.ns; gtn_l = gpm.nl }
+          else if gtn2_l == 0 { gtn2_s = gpm.ns; gtn2_l = gpm.nl }
+          else if gtn3_l == 0 { gtn3_s = gpm.ns; gtn3_l = gpm.nl }
+        }
+        gdpp = gpm.next
+      }
+      None => { break }
+    }
+  }
+  gtp := GuardTP(gp_s = gtn_s, gp_l = gtn_l, its = ts, itl = tl,
+                 gp2_s = gtn2_s, gp2_l = gtn2_l, its2 = ts2, itl2 = tl2,
+                 gp3_s = gtn3_s, gp3_l = gtn3_l, its3 = ts3, itl3 = tl3)
+  guard_fold_inst(gd.when_cond, ptr(gtp), decls, src, a)
 }
 ## IR-40 (#1786): whether the instance of generic declaration `gi` at the written type arguments is
 ## one `emit_program` defines under `emit_generic_label`, so its label is reachable: mono's list holds
-## it (`add_inst`'s own text equality), its declaration carries no `when` guard that could drop it, and
+## it (`add_inst`'s own text equality), its `when` guard does not drop it (`inst_guard_fold`), and
 ## it is neither foreign nor naked. `allow_overload` says who asks. A call site (`sx_call`,
 ## `allow_overload = false`) needs the BARE instance label: a member of a generic overload set carries
 ## `emit_generic_sig_suffix` (#472) instead, which the call names only from the member overload
 ## resolution chose, so it is declined and the calling function stays legacy. The selector defining the
 ## body (`x86_isel_try_inst`, `allow_overload = true`) writes that same suffix from the `Decl`
 ## (`sx_fn`'s `SlInst`, #1994 slice 5), so it takes the member too. Anything else is declined.
-x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, allow_overload : bool) -> bool {
+x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, allow_overload : bool, a : rt::Arena) -> bool {
   d := deref(lower_ctx::decl_get(decls, gi))
   if not d.is_fn or not d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
-  if ir::expr_present(d.when_cond) { return false }
+  if ir::expr_present(d.when_cond) and inst_guard_fold(d, decls, src, ts, tl, ts2, tl2, ts3, tl3, a) == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if not allow_overload and generic_overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   if fn_is_naked(src, d.name_start, d.name_len) or callee_is_abi_c(src, d.name_start, d.name_len) { return false }
@@ -37178,34 +37270,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     ## tree is byte-identical → the TOOL-1 fixpoint holds.
     mut g_ok := true
     if unchecked bitcast(usize, gd.when_cond) != 0 {
-      ## collect up to the FIRST THREE type-PARAMETERS (params whose type spelling is `type`), each bound
-      ## to the instance's concrete type slot (`e.ts/tl`, `e.ts2/tl2`, `e.ts3/tl3`) — so a guard over the
-      ## 2nd/3rd type-param (`when size(V) <= 8`) folds against the correct instance type.
-      mut gtn_s := 0
-      mut gtn_l := 0
-      mut gtn2_s := 0
-      mut gtn2_l := 0
-      mut gtn3_s := 0
-      mut gtn3_l := 0
-      mut gdpp := gd.params_head
-      loop {
-        match gdpp {
-          Some(gdppq) => {
-            gpm := deref(param_p(gdppq))
-            if str_at((src + gpm.ts), gpm.tl) == "type" {
-              if gtn_l == 0 { gtn_s = gpm.ns; gtn_l = gpm.nl }
-              else if gtn2_l == 0 { gtn2_s = gpm.ns; gtn2_l = gpm.nl }
-              else if gtn3_l == 0 { gtn3_s = gpm.ns; gtn3_l = gpm.nl }
-            }
-            gdpp = gpm.next
-          }
-          None => { break }
-        }
-      }
-      gtp := GuardTP(gp_s = gtn_s, gp_l = gtn_l, its = e.ts, itl = e.tl,
-                     gp2_s = gtn2_s, gp2_l = gtn2_l, its2 = e.ts2, itl2 = e.tl2,
-                     gp3_s = gtn3_s, gp3_l = gtn3_l, its3 = e.ts3, itl3 = e.tl3)
-      if guard_fold_inst(gd.when_cond, ptr(gtp), decls, src, a) == 0 { g_ok = false }
+      if inst_guard_fold(gd, decls, src, e.ts, e.tl, e.ts2, e.tl2, e.ts3, e.tl3, a) == 0 { g_ok = false }
     }
     ## The instance collector intentionally runs before DCE so it can discover nested generic calls.
     ## In a library, however, it also sees bodies that are not roots (notably an excluded `main`), so

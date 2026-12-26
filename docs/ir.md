@@ -53,6 +53,10 @@ selectors took 6 041 functions on x86_64, 3 017 on aarch64, 3 016 on riscv64 and
 These numbers age. The gate holds the current ones: `scripts/ir_census.x86legacy.baseline` is a ceiling
 on legacy functions, and `scripts/ir_census.targets.baseline` is a floor per target.
 `scripts/ir_census.sh --reasons` ranks what the builder refuses by cause.
+That reads `alatyr ir`, which has another front half than an x86_64 emission. What stopped the shared IR in
+the emission itself is written to fd 95 when the caller opens it (`ir::x86why_open`):
+`alatyr x86-ir f.al 95>why.txt` gives one `#x86why` row per refused try, with the builder's cause and its
+place, the instruction the selector stopped at, or the plan that held the function back.
 
 ### 0.3 Rules for a change to the builder
 
@@ -474,7 +478,7 @@ that finds the cause returns it (`ib_callee` answers `CeNo(<cause>)`). A call in
 `ib_callee` once more (`ib_agg_call_why`) for the callee's cause, rather than keeping a copy of its tests. A
 call refused for a reason with no such label keeps `expr Call`, and a sema gap at a call keeps
 `sema-gap …: expr Call`. The golden `ig_callwhy` pins four labels across five calls: a generic callee
-whose type arguments are inferred, more than eight arguments, an extern callee, and an `in` array and a
+whose type argument a literal would give, more than eight arguments, an extern callee, and an `in` array and a
 `...T` rest argument, which share the parameter type-or-mode label. It also builds one generic call
 whose type arguments are written (below).
 
@@ -557,11 +561,20 @@ answer an unmatched head with a same-named function of another module. On x86 th
 every module, so the IR and the legacy emitter name the same function for the call. On a cut-down twin set
 the head's module is missing, the builder refuses (`call: qualified callee that resolves to no function
 here`), and the legacy emitter keeps its undefined-callee trap. The fixture `issue1744_qualified_collision_ir`
-holds that: before the check, the twins answered the root's `f` for `b::f`.
+holds that: before the check, the twins answered the root's `f` for `b::f`. A head that is no module of the
+tree is followed one hop (`lower::qual_callee_by_hop`, #1992): a module's re-export of another
+(`facade::math::floor` where `facade` says `pub math := std::math`), else a type or its alias, which stands for the
+module that declares the type (`Option::unwrap`; Grammar §3.3). A name that module overloads is still refused.
 
-A resolved callee is still refused by name in two cases: it is generic and the call does not meet the
-conditions for an instance call (below); or it is a member of an overload set (its symbol carries the
-per-signature suffix, `docs/ir-slice-2.md` Q3). A callee from another module whose signature reaches a
+A resolved callee is still refused by name when it is generic and the call does not meet the
+conditions for an instance call (below). A callee that is one of an **overload set** (Functions §1.4) is the
+member the arguments select (`ir::build::callee`, #1992): each argument is compared with each member's
+parameter by the comparison x86's own call emission uses (`lower::overload_arg_fits`), on sema's record of the
+argument, and the call is built when exactly one member is left. The argument is then built at that member's
+parameter type, so a wrong choice is a refusal. When several members are left, or a generic function of the
+name stands beside them in the module, the call is refused (`call: several functions of that name (an overload
+set)`). The IR names the member's declaration; the x86_64 selector writes the suffix from it, as the member's
+definition does. A callee from another module whose signature reaches a
 type name several modules declare is built like any other: every type name is resolved in the module
 whose text spells it (`lower_layout::spelling_module_at`), the names a signature spells (#1743, #1731)
 and a struct's field types alike (#1737). The interim guard that refused such a call until #1737 was
@@ -580,9 +593,13 @@ last step, the first-declared fallback, answers a name nothing in scope binds, a
 as `call: bare name neither the calling module nor an ancestor declares or imports`. A module nearer
 than the function's that binds the name to a type, a brand, a value or another alias shadows the function
 (Declarations §6.1), and the call is refused the same way; a listed projection of such a name is not seen yet. A local or parameter of that name shadows
-the module's function (Declarations §6.1) and is refused as a value callee. The three refusals above
-apply to the function the module binds as they do to a qualified callee: a call into the module's own
-overload set stays `several functions of that name (an overload set)`.
+the module's function (Declarations §6.1) and is refused as a value callee. A name that only library modules
+declare, and more than one of them (`unwrap` of `base::option` and of `base::result`), is the function whose
+parameters fit the arguments (`ir::build::callee::co_lib`, #1992); when more than one may fit, or a program
+module declares the name too, the refusal above stays. The rules
+above for a generic callee, an overload set and another module's signature apply to the function the module
+binds as they do to a qualified callee. A **method form** `x.f(…)` is `f(x, …)` (Grammar §3.4) and means the same function;
+one the module does not bind (`parts.len()`, a built-in of the receiver) is refused by its own label.
 
 One **built-in callee** is built, `str_at(p, n)` (IR-36, #980), with the two operations its call sites
 need. The compiler's own source names a lexeme as `str_at((src + p), n)` and compares it at once with
@@ -622,12 +639,16 @@ A **generic callee** is called at its **instance** (IR-40, #1786). The builder d
 instance; a generic body stays `generic function (needs a mono instance)`. The call names a symbol that
 carries the type arguments as the call writes them (`ir::prog_inst_sym`, printed `@id(u64)`), and the
 target's legacy emitter defines the instance. The builder takes the call only when the instance is
-the call's own text: every type parameter is passed (an inferred one is `call: generic callee whose
-type arguments are inferred rather than written`), and each argument is a written type, not a name the
+the call's own text: every type parameter is passed, and each argument is a written type, not a name the
 caller binds. At most three type parameters are allowed. With the type parameters replaced, every value
 parameter and the result must be a kernel scalar or a pointer passed by value; any
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
-is not an extern, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
+is not an extern or a generic overload set (`emit_generic_sig_suffix`, #472). A `when` guard is folded for
+the instance by the fold the instance pass uses (`lower::inst_guard_fold`), and the call is built when it folds
+to true. A call that leaves the one type argument out (Functions §5) is built as the same call with it written, when
+the first value parameter that names `T` is spelled `T` and its argument's type has a spelling in the source
+(`ir/build/targs.al`): a struct or enum value, or a declared scalar binding. Any other inferred call is
+`call: generic callee whose type arguments are inferred rather than written`.
 The legacy instance pass must bind the call to the same declaration (`lower::generic_decl_of`), and no
 non-generic function anywhere may share the name, because the legacy emitter may route such a call to
 that namesake (`nongen_type_match`). Both of those refusals are `… binds to another declaration`.
@@ -1098,7 +1119,7 @@ substitution.
   says so. Legacy and IR-built call sites therefore reach one definition. An instance whose label
   would need more than that is not selected, and stays with `emit_fn`. `x86_inst_label_ok` decides
   this, and it is the same check IR-40's call sites use: an overload set's
-  `emit_generic_sig_suffix`, a `when` guard, an extern, `naked` or C convention, or an `@export` alias.
+  `emit_generic_sig_suffix`, a `when` guard that folds to false, an extern, `naked` or C convention, or an `@export` alias.
 - **Selection and fallback, per instance.** The builder, the verifier and the selector each answer
   for the one instance. Any refusal leaves that instance alone to `emit_fn` in its record context,
   exactly as before. The other instances of the same generic are not affected.
@@ -1260,7 +1281,10 @@ than `IB_CT_COPIES` copies stays with the target's own emission, as does a bound
 
 **Slice 17 (the size of an enum).** `size(T)` and `align(T)` of an enum are its layout's. With the store at
 the pointee sema recorded (`slot := f(T, …)`, `deref(slot) = x`) an instance builds `alloc::deque`'s slot
-helpers.
+helpers. A type the builder does not lay out still has a size: `ir::build::layoutq` folds the query for a tuple
+with a narrow component, an array type, a union, a view, an instance and an `Option` of a pointer with the fold
+the legacy emitter uses (`lower::size_fold_bytes`, `lower::align_fold_bytes`), so the two cannot disagree
+(#1992). An operand that names a type parameter inside an array or a tuple type, or a local, is still refused.
 
 **Slice 18 (an `@inline` generic).** The instance is substituted at the call (Codegen §3.5 item 3), by
 `ib_inline_inst`: its body is built into the caller with a builder state of its own, so its names, module, type

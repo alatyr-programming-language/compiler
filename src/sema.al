@@ -4990,6 +4990,37 @@ callee_param_is_type := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s 
   r
 }
 
+## Whether the functions named `[s, s+n)` that take `nargs` arguments all have a value parameter at `pidx`,
+## and there is one. For the records alone: `callee_param_is_type` asks every function of the name.
+sema_param_is_value_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, pidx : usize, nargs : usize) -> bool {
+  mut r := false
+  cnt := rt::vec_len(deref(decls))
+  th := sema_tail_hash(src, s, n)
+  mut jc := sni_lo(cnt, th)
+  jce := sni_hi(cnt, th)
+  while jc < jce {
+    i := sni_at(cnt, jc)
+    jc = jc + 1
+    d := deref(decl_get(decls, i))
+    if d.kind != lower_layout::DECL_KIND_FN or d.arity != nargs or not name_matches(src, d.name_start, d.name_len, s, n) { continue }
+    r = true
+    mut pp := d.params_head
+    mut k : usize = 0
+    loop {
+      match pp {
+        Some(ppq) => {
+          pm := deref(param_p(ppq))
+          if k == pidx and str_at((src + pm.ts), pm.tl) == "type" { return false }
+          k = k + 1
+          pp = pm.next
+        }
+        None => { break }
+      }
+    }
+  }
+  r
+}
+
 ## docs/ir.md §3.8 item 7 — does the call of generic `[s, s+n)` with `nargs` written arguments leave
 ## every type parameter implicit (Functions §5: its arguments are the value parameters alone, as the
 ## UFCS desugar `r.expect(m)` → `expect(r, m)` writes them)? Then no written argument sits at a
@@ -13595,6 +13626,11 @@ sema_rec_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), hs0 : usize, hl0 : usiz
     hs = al.s
     hl = al.n
     if hl == 0 {
+      re : ir::TySpell = sema_rec_reexport(decls, src, hs0, hl0)
+      hs = re.s
+      hl = re.n
+    }
+    if hl == 0 {
       ## `Option::unwrap_or` — a type's name as the head names the module that declares the type
       ti := type_decl_index(decls, rt::vec_len(deref(decls)), src, hs0, hl0)
       if ti == 0 { return Option(u64).None }
@@ -13620,6 +13656,16 @@ mut SEMA_REC_NA : usize = 0
 ## Does fn `d` take `na` arguments: every parameter written, or every type parameter omitted?
 sema_rec_arity_ok := fn(d : Decl, na : u64, src : ptr(u8)) -> bool {
   usize(na) == d.arity or usize(na) + sema_tparam_count(d.params_head, src) == d.arity
+}
+## Do `d` and `f` declare one result type? A declaration's own span of it ends at the head, `Option` of
+## `Option(str)`: a path's candidates (`in_mod`) are compared in full. A bare name's are not yet: the emitter reads
+## such a call at the first member's result, so telling them apart here would let a wrong value through (#2568).
+sema_same_ret := fn(d : Decl, f : Decl, in_mod : bool, src : ptr(u8)) -> bool {
+  if d.ret_tl == 0 or f.ret_tl == 0 { return false }
+  if not in_mod { return streq(src, d.ret_ts, d.ret_tl, f.ret_ts, f.ret_tl) }
+  x : ir::TySpell = sema_spell_type(d.ret_ts, d.ret_tl, src)
+  y : ir::TySpell = sema_spell_type(f.ret_ts, f.ret_tl, src)
+  x.n != 0 and x.layers == y.layers and x.ed == y.ed and streq(src, x.s, x.n, y.s, y.n)
 }
 ## `sema_rec_pick`'s ranking over the candidates of the argument count `na` when one is given. Two fns
 ## that tie at the top and share one module and one non-generic result spelling (a target's `when`
@@ -13648,13 +13694,14 @@ sema_rec_pick_by := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usi
       else if r == best {
         at_best += 1
         f0 := deref(decl_get(decls, fi0))
-        if d.is_generic or f0.is_generic or d.ret_tl == 0 or not streq(src, d.ret_ts, d.ret_tl, f0.ret_ts, f0.ret_tl) or not streq(src, d.mod_start, d.mod_len, f0.mod_start, f0.mod_len) { same_sig = false }
+        if d.is_generic or f0.is_generic or not sema_same_ret(d, f0, in_mod, src) or not streq(src, d.mod_start, d.mod_len, f0.mod_start, f0.mod_len) { same_sig = false }
       }
     }
     i = sni_next(decls, i)
   }
   if hits == 1 { return found }
-  if hits == 0 or best < 0 { return Option(u64).None }
+  ## The rank orders what a bare name reaches; a path (`in_mod`) has already named its module.
+  if hits == 0 or (best < 0 and not in_mod) { return Option(u64).None }
   if at_best != 1 and not (want_fn and same_sig) { return Option(u64).None }
   found
 }
@@ -13717,6 +13764,17 @@ sema_rec_head_alias_in := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl
     i = sni_next(decls, i)
   }
   sema_spell_none()
+}
+## The module path a head `facade::math` stands for when `facade` re-exports it (`pub math := std::math`), `{0,0}`
+## when it is no such path.
+sema_rec_reexport := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize) -> ir::TySpell {
+  cp := sema_colon_pos(src, hs, hl)
+  if cp < 0 { return sema_spell_none() }
+  pl := usize(cp)
+  mut wm := SpanMod(s = hs, n = pl, found = true)
+  hm : Option(VSpan) = sema_head_module(decls, src, hs, pl)
+  match hm { Some(m) => { wm.s = m.s; wm.n = m.n }; None => {} }
+  sema_rec_head_alias_in(decls, src, hs + pl + 2, hl - pl - 2, wm)
 }
 ## A call's result type: an integer conversion or a brand constructor is its callee's name (Types §4.3,
 ## §4.2); a call of one resolved fn is that fn's `-> R`, read in the callee with this call as the
@@ -15582,7 +15640,9 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
             ## docs/ir.md §3.8 item 7 — a value written where the callee's type arguments are all
             ## implicit is not a type argument: it is walked for its records (verdict-free; checking
             ## it is the checker's own question, #887).
-            if qgen and ir::sty_on() and callee_param_is_type(decls, upto, src, qcs, qcl, pidx, a) and callee_type_args_implicit(decls, upto, src, qcs, qcl, qnargs) {
+            ## Nor is one where no function of the name that takes as many arguments has a type parameter: the
+            ## `o` of `unwrap(u64, o)`, beside a `unwrap(T, E, self)` of another module.
+            if qgen and ir::sty_on() and callee_param_is_type(decls, upto, src, qcs, qcl, pidx, a) and (callee_type_args_implicit(decls, upto, src, qcs, qcl, qnargs) or sema_param_is_value_at(decls, src, qcs, qcl, pidx, qnargs)) {
               sema_ct_record(CtWalk.WkValue(ga.e), CtVar.CvNone, 0, 0, ir::expr_span(ga.e), decls, upto, src, a, locals, nloc)
             }
             if qprog or not (qgen and callee_param_is_type(decls, upto, src, qcs, qcl, pidx, a)) {
