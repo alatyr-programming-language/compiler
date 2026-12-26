@@ -9349,7 +9349,7 @@ issue1835_runtime_range_test() {
     case "$n" in run) got='1, 4' ;; past) got='1, 6' ;; *) got='4, 2' ;; esac
     { cat "$d/head"; printf '%s\n' 'main := fn() -> u64 {' '  a : [u64; 5] = [1, 2, 30, 10, 100]' \
         '  if sum(ptr(a), 0, 0) != 0 or sum(ptr(a), 0, 5) != 143 { return 2 }' "  sum(ptr(a), $got)" '}'; } > "$d/$n.al"
-    "$CC" "$d/$n.al" -o "$d/$n.out" 2> "$d/$n.err" || { echo "FAIL issue1835_runtime_range: $n does not build"; fail=1; return; }
+    "$CC" -o "$d/$n.out" "$d/$n.al" 2> "$d/$n.err" || { echo "FAIL issue1835_runtime_range: $n does not build"; fail=1; return; }
     want=132; [ "$n" = run ] && want=42
     ( ulimit -c 0; timeout 10 "$d/$n.out" ) > /dev/null 2>&1; got=$?
     [ "$got" = "$want" ] || { echo "FAIL issue1835_runtime_range: $n answers $got, due $want"; fail=1; return; }

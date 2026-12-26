@@ -219,8 +219,8 @@ aarch64	test/ir_brand_fields.al	run/133	#1197
 aarch64	test/ir_byte_ptr_field.al	run/133	#1188
 aarch64	test/ir_byte_struct_cross.al	run/133	#1191
 aarch64	test/ir_bytes_view.al	run/133	#1861
-aarch64	test/ir_const_word.al	run/133	#1189
 aarch64	test/ir_call_namesake_arity.al	run/133	#1193
+aarch64	test/ir_const_word.al	run/133	#1189
 aarch64	test/ir_deref_agg_call.al	run/133	#1727
 aarch64	test/ir_deref_agg_read.al	run/133	#1188
 aarch64	test/ir_deref_expr_place.al	run/133	#1188
@@ -907,8 +907,8 @@ riscv64	test/ir_brand_fields.al	run/133	#1197
 riscv64	test/ir_byte_ptr_field.al	run/133	#1188
 riscv64	test/ir_byte_struct_cross.al	run/133	#1191
 riscv64	test/ir_bytes_view.al	run/133	#1861
-riscv64	test/ir_const_word.al	run/133	#1189
 riscv64	test/ir_call_namesake_arity.al	run/133	#1193
+riscv64	test/ir_const_word.al	run/133	#1189
 riscv64	test/ir_deref_agg_call.al	run/133	#1727
 riscv64	test/ir_deref_agg_read.al	run/133	#1188
 riscv64	test/ir_deref_expr_place.al	run/133	#1188
@@ -1598,8 +1598,8 @@ wasm	test/ir_brand_fields.al	run/134	#1197
 wasm	test/ir_byte_ptr_field.al	run/134	#1188
 wasm	test/ir_byte_struct_cross.al	run/134	#1191
 wasm	test/ir_bytes_view.al	run/134	#1861
-wasm	test/ir_const_word.al	run/134	#1204
 wasm	test/ir_call_namesake_arity.al	run/134	#1193
+wasm	test/ir_const_word.al	run/134	#1204
 wasm	test/ir_deref_agg_read.al	run/134	#1188
 wasm	test/ir_deref_expr_place.al	run/134	#1188
 wasm	test/ir_deref_expr_store.al	run/134	#1188
@@ -1703,7 +1703,7 @@ wasm	test/issue1507_da_nested_elem_after_whole.al	run/134	#1194
 wasm	test/issue1514_word_array_range_slice.al	run/134	#1288
 wasm	test/issue1565_array_shadow_beside_ptr_global.al	run/134	#1188
 wasm	test/issue1565_comment_names_callee.al	run/134	#1191
-wasm	test/issue1565_enum_shadow.al	assemble/1	#2406
+wasm	test/issue1565_enum_shadow.al	run/134	#1188
 wasm	test/issue1622_narrow_view_legacy_reslice.al	run/134	#1288
 wasm	test/issue1645_place_field_write_beside_ptr_global.al	run/134	#1187
 wasm	test/issue1654_generic_enum_field_return.al	run/134	#1654
