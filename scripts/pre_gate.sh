@@ -97,7 +97,7 @@ pre_gate_plan() {
 pre_gate_e2e_left() {
   local f
   while IFS= read -r f; do
-    case "$f" in src/cli.al|src/driver.al|src/rt.al|src/rt/*|scripts/env_size_test.sh|scripts/e2e.sh) return 0 ;; esac
+    case "$f" in src/cli.al|src/cli/*|src/driver.al|src/rt.al|src/rt/*|src/host.al|scripts/env_size_test.sh|scripts/e2e.sh) return 0 ;; esac
   done
   printf '!ext_test env_size_test part-%s-of-4\n' 2 3 4
 }
