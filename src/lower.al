@@ -18431,7 +18431,7 @@ refuse_array_result := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ts : 
   if cs == DISCARDED_CALL {
     if fixed_array_byte_return_len_span(src, rs.s, rs.n) >= 1 { return }
     ae := array_elem_span(src, rs.s, rs.n)
-    ew := if scalar_type_name(str_at((src + ae.s), ae.n)) { 1 } else if is_view_type(src, ae.s, ae.n) { 2 } else { 0 }
+    ew : usize = if scalar_type_name(str_at((src + ae.s), ae.n)) { 1 } else if is_view_type(src, ae.s, ae.n) { 2 } else { 0 }
     if ew != 0 and parse_arr_len(src, rs.s, rs.n) * ew <= RETREG_COUNT { return }
   }
   lower_show_src_line(src, cs)
