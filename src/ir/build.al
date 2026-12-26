@@ -2672,6 +2672,7 @@ ib_declared_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -
         BdArrI(xf, xn, xes, xen) => {}
         BdArrRef(qv, qn, qes, qel) => {}
         BdView(wf, wes, wen) => {}
+        BdFn(fdi) => {}
         BdNone => {}
       }
     }
