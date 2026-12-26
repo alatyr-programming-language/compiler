@@ -682,6 +682,21 @@ first_value_param_type_span := fn(d : Decl, src : ptr(u8), a : rt::Arena) -> CSp
   }
   CSpan(s = rs, n = rn)
 }
+## The type text of fn `d`'s first parameter that is no `T : type`; 0/0 when it has none.
+first_runtime_param_type := fn(d : Decl, src : ptr(u8)) -> CSpan {
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) != "type" { return CSpan(s = pm.ts, n = pm.tl) }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  CSpan(s = 0, n = 0)
+}
 ## The decl index of a GENERIC binary-operator fn named `name` (TYP-10 slice B) whose first VALUE
 ## parameter's type BASE HEAD equals the operand type span `[ts, ts+tn)`'s base head — e.g.
 ## `@inline + := fn(comptime N : u64, a : uint(N), b : uint(N)) -> uint(N)` matches an operand of
@@ -15876,7 +15891,11 @@ ufcs_same_head := fn(decls : ptr(rt::Vec), src : ptr(u8), h : CSpan, hs : usize,
 ## #1230 — `ufcs_head_targ` with a head mismatch told apart from a missing type argument.
 ufcs_type_targ := fn(decls : ptr(rt::Vec), ts : usize, tn : usize, tpos : usize, hs : usize, hn : usize, src : ptr(u8)) -> UfcsTarg {
   ty := lower_layout::targ_unalias(decls, src, ts, tn)   ## an alias is the type it names (Declarations §1.3)
-  rbn := base_type_name(src, ty.s, ty.n)
+  mut rt0 := CSpan(s = ty.s, n = ty.n)
+  ## #2552 — a receiver that already is `ptr(X)` is the exact match for a `ptr(X)` parameter (Types §4.5),
+  ## whose pointee `[hs, hs+hn)` heads; left unread, the instance was tagged by the receiver's name.
+  if str_at((src + hs), hn) != "ptr" { rt0 = ufcs_seen_through(src, ty.s, ty.n) }
+  rbn := base_type_name(src, rt0.s, rt0.n)
   if not ufcs_same_head(decls, src, CSpan(s = rbn.s, n = rbn.n), hs, hn) { return UfcsTarg.OtherHead }
   ta := typearg_at(src, rbn.s, rbn.n, tpos)
   if ta.n == 0 { return UfcsTarg.Unread }
@@ -18701,8 +18720,14 @@ slice_ret_elem := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt:
               mut rs := ta.s
               mut rn := ta.n
               ## a callee type-PARAM element (`-> Slice(V)`) → the caller's value-arg at V's position.
+              rcv := first_runtime_param_type(d, src)
               pp := callee_param_pos(decls, usize(ci), src, ta.s, ta.n, a)
-              if pp >= 0 and usize(pp) < nargs {
+              if pp >= 0 and nargs < d.arity {
+                ## #2552 — the type arguments are left out (`v.iter()`): the argument at `pp` is a value, and its
+                ## name is no type. The receiver's type gives `T`, as it gives the instance (`ufcs_autoref_targ`).
+                rt := ufcs_autoref_targ(arg_expr_at(ah, 0, a), rcv.s, rcv.n, ta.s, ta.n, EMIT_BODY, EMIT_TAIL, EMIT_PARAMS, decls, src, a)
+                if rt.n != 0 { rs = rt.s; rn = rt.n }
+              } else if pp >= 0 and usize(pp) < nargs {
                 cta := arg_expr_at(ah, usize(pp), a)
                 vn := var_name_span(cta)
                 if vn.n != 0 { rs = vn.s; rn = vn.n }

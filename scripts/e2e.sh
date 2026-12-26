@@ -10158,6 +10158,54 @@ EOF
   run user_overload 42
   run local_overload 42
 }
+## #2552 — `v.iter()` with its type argument left out (Functions §2.4) takes `T` from the receiver's type: through
+## a receiver that already is `ptr(Vec(T))` (Types §4.5), and for the element of the view it gives. `named` is the
+## control that writes `T`. The callers are legacy: the IR does not build their library calls yet (#1994).
+iter_omitted_held_test() {
+  local d="$T/iter_omitted_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL iter_omitted_held_test: scratch"; fail=1; return; }
+  cat > "$d/iter_omitted.al" <<'EOF'
+sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+Ints := alloc::vec::Vec(i32)
+through := fn(v : ptr(alloc::vec::Vec(i32))) -> u64 {
+  s := v.iter()
+  u64(s[0]) * 10 + u64(s[1])
+}
+alias := fn(v : ptr(Ints)) -> u64 {
+  s := v.iter()
+  u64(s[0]) * 10 + u64(s[1])
+}
+walk := fn(v : ptr(alloc::vec::Vec(char))) -> u64 {
+  mut t : u64 = 0
+  for x in v.iter() { t = t * 10 + (if x == 'a' { 1 } else { 2 }) }
+  t
+}
+main := fn() -> u64 {
+  r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, 0 - 1), 0)
+  mut ar := arena_over(unchecked bitcast(ptr(mut bits8), bitcast(usize, r)), 65536)
+  mut v := alloc::vec::new(i32, ptr(ar))
+  _ := v.push(1)
+  _ := v.push(2)
+  if through(ptr(v)) != 12 { return 1 }
+  if alias(ptr(v)) != 12 { return 2 }
+  mut c := alloc::vec::new(char, ptr(ar))
+  _ := c.push('a')
+  _ := c.push('b')
+  if walk(ptr(c)) != 12 { return 3 }
+  mut t : u64 = 0
+  for x in c.iter() { t = t * 10 + (if x == 'a' { 1 } else { 2 }) }
+  if t != 12 { return 4 }
+  mut named : u64 = 0
+  for x in alloc::vec::iter(char, ptr(c)) { named = named * 10 + (if x == 'a' { 1 } else { 2 }) }
+  if named != 12 { return 5 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run iter_omitted 42
+}
 _lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
   local f k=u64__u64
   if [ "$1" = str_key ]; then k=str__u64; fi
@@ -17973,6 +18021,7 @@ run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
 ir_call_namesake_arity_derived_held_test
 lib_overload_omitted_held_test
+iter_omitted_held_test
 ptr_type_argument_held_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
