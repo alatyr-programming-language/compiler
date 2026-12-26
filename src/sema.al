@@ -13057,7 +13057,8 @@ sema_vty_spell := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> 
   sp : ir::TySpell = sema_spell_norm(sp0, decls, src)
   if ir::spell_ptr_layer(sp) { return ir::vty_ptr() }
   if ir::spell_array(sp) or ir::spell_bytes_view(sp) or ir::spell_tuple_lit(sp) { return ir::vty_agg() }
-  if ir::spell_view_layer(sp) { return ir::vty_agg() }
+  ## a view (`Slice(T)`, `[T]`, `str`) is its two words, whatever the element (Types §7)
+  if ir::spell_view_layer(sp) or sema_spell_is_view(sp, src) { return ir::vty_agg() }
   if ir::spell_i64(sp) { return ir::vty_s(8) }
   if ir::spell_u8(sp) { return ir::vty_u(1) }
   if not sema_spell_text(sp) { return ir::vty_unknown() }
@@ -13288,6 +13289,8 @@ sema_spell_call := fn(e : ptr(Expr), cs : usize, cl : usize, na : usize, decls :
       ## `str`, `bytes(s)` its `[u8]` (Stdlib appendix §3.5, `bytes(in self) -> [u8]`) — one byte view
       nm := str_at((src + cs), cl)
       if (na == 2 and nm == "str_at") or (na == 1 and nm == "bytes") { return sema_spell_bytes_view() }
+      ## Types §4.6 — `T(v)` that names no function is a conversion, and a value of `T`.
+      if na == 1 and (nm == "char" or type_decl_index(decls, cnt, src, cs, cl) != 0) { return sema_spell_at(cs, cl) }
       sema_spell_none()
     }
   }
@@ -14107,7 +14110,7 @@ sema_vty_builtin := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ir
           Some(lq) => {
             l0 := deref(arg_p(lq))
             lsp : ir::TySpell = sema_spell_norm(sema_sty_spell_get(l0.e), decls, src)
-            if sema_spell_is_view(lsp, src) or ir::spell_array(lsp) {
+            if sema_spell_is_view(lsp, src) or ir::spell_array(lsp) or (sema_spell_text(lsp) and lower_layout::arr_field_elem_span(src, lsp.s, lsp.n).n != 0) {
               SEMA_REC_NA = 2
               ld : Option(u64) = sema_rec_decl(decls, src, cs, cl, true)
               SEMA_REC_NA = 0
@@ -14984,6 +14987,8 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     }
     Expr::Match(scrut, head) => {
       cs := check_expr(scrut, decls, upto, src, a, locals, nloc)?
+      ## Types §9.1 — no context types a literal scrutinee: it is the native signed integer.
+      if ir::sty_on() { sema_vty_push(scrut, ir::vty_s(8)) }
       ## #1981 (CT-15) — a `match` scrutinee is no slot.
       muce := sema_unslotted_ctor_err(scrut, decls, src)
       if muce != 0 {
@@ -19233,6 +19238,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
       }
       Stmt::Match(sc, ah, nx) => {
         cs := check_expr_da_allow_enum_array_root(sc, decls, upto, src, a, locals, cnt, da)?
+        ## Types §9.1 — no context types a literal scrutinee: it is the native signed integer.
+        if ir::sty_on() { sema_vty_push(sc, ir::vty_s(8)) }
         ## #1981 (CT-15) — a `match` scrutinee is no slot.
         smuce := sema_unslotted_ctor_err(sc, decls, src)
         if smuce != 0 { return Result(usize, CheckErr).Err(smuce) }

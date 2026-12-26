@@ -1700,11 +1700,41 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
     qv : Option(VRegId) = ib_bx_str_eq(bp, a, e, AstBin.BEq, x0.e, x1.e)
     return ib_call_out(qv)
   }
+  if nm == "len" and na == 1 {
+    l0 := deref(arg_at(ah, "argument list ended early"))
+    lo : Option(CallOut) = ib_call_len(bp, a, e, l0.e, cs, cl)
+    match lo { Some(co) => { return co }; None => {} }
+  }
   ## `forget(v)` discharges the obligation to consume `v` and runs nothing (Memory §5.9). The checker has
   ## done its part, and naming a variable or its field has no effect, so no instruction is left. An
   ## argument that may have an effect stays refused.
   if nm == "forget" and na == 1 and ib_arg0_pure(ah) { return CallOut.CoVoid }
   ib_call_user(bp, a, e, cs, cl, na, ah)
+}
+## `x.len()` of a view or a fixed array, where no `len` of that receiver is declared: the length the field
+## form `x.len` reads (Types TYP-21, §6.4). `[fs, fs+fl)` spells `len`. `None` when `x` is neither.
+ib_call_len := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), x : ptr(Expr), fs : usize, fl : usize) -> Option(CallOut) {
+  vwo : Option(IbView) = ib_view_place(bp, a, x)
+  match vwo {
+    Some(vw) => { pv : Option(VRegId) = ib_bx_view_field(bp, a, e, vw, fs, fl); return Option(CallOut).Some(ib_call_out(pv)) }
+    None => {}
+  }
+  if ib_is_view_expr(bp, a, x) {
+    wo : Option(IbVObj) = ib_view_value(bp, a, x, Option(IbVEl).None)
+    match wo {
+      Some(w) => {
+        wv : Option(VRegId) = ib_bx_view_field(bp, a, e, ib_view_at(w.fr, ib_vobj_el(w)), fs, fl)
+        return Option(CallOut).Some(ib_call_out(wv))
+      }
+      None => { return Option(CallOut).Some(CallOut.CoRefused) }
+    }
+  }
+  apo : Option(IbArrAt) = ib_arr_place(bp, a, x)
+  match apo {
+    Some(ap) => { av : Option(VRegId) = ib_bx_arr_len(bp, a, e, ap); return Option(CallOut).Some(ib_call_out(av)) }
+    None => {}
+  }
+  Option(CallOut).None
 }
 ## Is the first argument a place that evaluating leaves no trace of (`ib_place_pure`)?
 ib_arg0_pure := fn(ah : Option(ptr(mut Arg))) -> bool {
