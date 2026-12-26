@@ -20171,7 +20171,7 @@ call_callee_span := fn(p : ptr(Expr)) -> CSpan {
 ## answered `{0,0}` and the fold fell through to the SCALAR default 8 — a silent wrong value for a
 ## 16-byte view pair (§7) and a 16-byte tag+payload `Option(u64)` (§6.2). The bound on both scans is
 ## deliberate: a malformed span returns `{0,0}` (the caller then fails LOUD) rather than running away.
-generic_inst_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+pub generic_inst_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   if unchecked bitcast(usize, e) == 0 { return CSpan(s = 0, n = 0) }
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
@@ -20320,6 +20320,83 @@ type_arg_span := fn(args_head : Option(ptr(mut Arg)), a : rt::Arena) -> CSpan {
   dv := deref_var_info(e)
   if dv.is_v { return CSpan(s = dv.s, n = dv.n) }
   return CSpan(s = 0, n = 0)
+}
+
+## The bytes `size(T)` folds to for the type text `[ts, ts+tl)`, the enclosing instance's arguments already in
+## it. A folded niche is the caller's question. The shared IR's builder asks this too (`ir::build::layoutq`), so
+## the two emitters cannot disagree.
+pub size_fold_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
+  sw := struct_words(decls, src, ts, tl, a)
+  mut bytes : usize = 8
+  if sw > 0 {
+    ## THE ORACLE picks the tier. §8: a `@packed` struct's size is the sum of its field byte sizes
+    ## (no padding), not words*8; the standard byte tier is the §6.1 calculator. `struct_words`
+    ## above already trapped the non-direct byte shape, so the oracle's DIRECT byte gate and the
+    ## recursive predicate this ladder used to spell coincide here — byte-identical.
+    szk := layout_kind(decls, src, ts, tl, a)
+    if layout_kind_is_packed(szk) { bytes = packed_struct_bytes(decls, src, ts, tl, a) }
+    else if layout_kind_is_byte(szk) { bytes = standard_struct_bytes(decls, src, ts, tl, a) }
+    else {
+      bytes = sw * 8
+      ## §8 struct-level `@align(N) struct`: the size rounds UP to the struct's alignment (§6.1).
+      ## Gated on the struct carrying `@align` → a non-attributed struct keeps `sw * 8` byte-identically.
+      sa := struct_align_attr(decls, src, ts, tl)
+      if sa >= 1 { bytes = round_up_to(bytes, usize(sa)) }
+    }
+  } else if struct_decl_of(decls, src, ts, tl) >= 0 {
+    ## ZERO-SIZED struct (spec Types §6.5): a KNOWN struct decl whose `struct_words` is 0 — an empty
+    ## `struct {}` — has size 0 (`struct_words` also returns 0 for an UNKNOWN type, so gate on the
+    ## decl actually existing; else a scalar/unknown name would wrongly fold to 0 instead of 8).
+    bytes = 0
+  } else {
+    ## `enum_decl_of`/`is_union_decl` key on the name TAIL, not the base, so a GENERIC-INSTANCE span
+    ## (`Option(u64)`) must be stripped to its head for the LOOKUP — exactly what `enum_inst_words`
+    ## does internally. The FULL span is kept for the width queries, which re-read the `(…)` args to
+    ## substitute the payload type. A bare name is its own base → neutral.
+    ebn := base_type_name(src, ts, tl)
+    ## RAW UNION (spec Types §6.3): size = MAX member width (untagged overlap), NO discriminant word
+    ## — contrast an enum's `1 + max_arity`. Checked before the enum arm (a union is a kind-3 decl too).
+    if is_union_decl(decls, src, ebn.s, ebn.n) {
+      bytes = union_words(decls, src, ts, tl, a) * 8
+    } else {
+      ei := enum_decl_of(decls, src, ebn.s, ebn.n)
+      if ei >= 0 { bytes = (1 + enum_inst_words(decls, src, ts, tl, a)) * 8 }
+      ## SCALAR or §7 VIEW type (or a type-param substituted to one): its byte size is the narrow
+      ## scalar width, or 16 for a view — `str` / `[T]` is the two-word `{ptr, len}` PAIR wherever
+      ## it appears, and `str.size()` reports that pair (§7). It used to answer 8 (the pointer
+      ## alone) while a `str` FIELD already occupied 16, so every `size(T)`-strided container was
+      ## wrong at `T = str`. `type_byte_size` returns 8 for word-sized scalars and any unrecognized
+      ## name, so every non-view `size(T)` is unchanged.
+      else { bytes = type_byte_size(src, ts, tl) }
+    }
+  }
+  bytes
+}
+## The bytes `align(T)` folds to, as `size_fold_bytes` answers for `size(T)`.
+pub align_fold_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ats : usize, atl : usize, a : rt::Arena) -> usize {
+  ## default word-model alignment is 8 (every value laid out at 8-byte offsets). §8 levers RAISE it:
+  ## a struct-level `@align(N)` pins it to N; a `@packed` struct's alignment is the max of its fields'
+  ## `@align(N)` (1 for a plain packed struct). Gated → a non-attributed type still emits 8.
+  mut al : usize = 8
+  sa := struct_align_attr(decls, src, ats, atl)
+  ## THE ORACLE picks the tier here too, so `align(T)` and `size(T)` cannot disagree about which
+  ## representation `T` has. The struct-level `@align(N)` override stays ABOVE the packed tier
+  ## (`packed_struct_align` only reads FIELD `@align`s), which is the pre-existing precedence.
+  alk := layout_kind(decls, src, ats, atl, a)
+  if layout_kind_is_byte(alk) { al = standard_struct_align(decls, src, ats, atl, a) }
+  else if sa >= 1 { al = usize(sa) }
+  else if layout_kind_is_packed(alk) { al = packed_struct_align(decls, src, ats, atl) }
+  ## ZERO-SIZED struct (spec Types §6.5): an empty `struct {}` has alignment 1 (not the word default 8).
+  ## Gated on a KNOWN struct decl with a zero word count → every non-empty / unknown type is unchanged.
+  else if struct_decl_of(decls, src, ats, atl) >= 0 and struct_words(decls, src, ats, atl, a) == 0 { al = 1 }
+  ## SCALAR type (or a scalar type-param substituted to a concrete scalar): its natural alignment
+  ## equals its byte size (u8=1, u16=2, u32=4, u64=8). `scalar_byte_size` returns 8 for word-sized
+  ## scalars and any non-scalar name, so a word-sized or aggregate `align(T)` still emits 8 (neutral);
+  ## only a sub-word scalar type-param now folds to its narrow alignment.
+  ## A §7 VIEW (`str` / `[T]`) is 16 bytes but POINTER-aligned, so its alignment is 8, not its size —
+  ## `type_byte_align` keeps them apart. Every other name answers exactly as before.
+  else { al = type_byte_align(src, ats, atl) }
+  al
 }
 
 ## The FULL source span of a generic call's type argument at source index `ti`. `type_arg_at` is the
@@ -24175,50 +24252,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_str(sb, ", %rax\n  pushq %rax\n")
           return
         }
-        sw := struct_words(cx.decls, cx.src, ts, tl, deref(cx.mar))
-        mut bytes := 8
-        if sw > 0 {
-          ## THE ORACLE picks the tier. §8: a `@packed` struct's size is the sum of its field byte sizes
-          ## (no padding), not words*8; the standard byte tier is the §6.1 calculator. `struct_words`
-          ## above already trapped the non-direct byte shape, so the oracle's DIRECT byte gate and the
-          ## recursive predicate this ladder used to spell coincide here — byte-identical.
-          szk := layout_kind(cx.decls, cx.src, ts, tl, deref(cx.mar))
-          if layout_kind_is_packed(szk) { bytes = packed_struct_bytes(cx.decls, cx.src, ts, tl, deref(cx.mar)) }
-          else if layout_kind_is_byte(szk) { bytes = standard_struct_bytes(cx.decls, cx.src, ts, tl, deref(cx.mar)) }
-          else {
-            bytes = sw * 8
-            ## §8 struct-level `@align(N) struct`: the size rounds UP to the struct's alignment (§6.1).
-            ## Gated on the struct carrying `@align` → a non-attributed struct keeps `sw * 8` byte-identically.
-            sa := struct_align_attr(cx.decls, cx.src, ts, tl)
-            if sa >= 1 { bytes = round_up_to(bytes, usize(sa)) }
-          }
-        } else if struct_decl_of(cx.decls, cx.src, ts, tl) >= 0 {
-          ## ZERO-SIZED struct (spec Types §6.5): a KNOWN struct decl whose `struct_words` is 0 — an empty
-          ## `struct {}` — has size 0 (`struct_words` also returns 0 for an UNKNOWN type, so gate on the
-          ## decl actually existing; else a scalar/unknown name would wrongly fold to 0 instead of 8).
-          bytes = 0
-        } else {
-          ## `enum_decl_of`/`is_union_decl` key on the name TAIL, not the base, so a GENERIC-INSTANCE span
-          ## (`Option(u64)`) must be stripped to its head for the LOOKUP — exactly what `enum_inst_words`
-          ## does internally. The FULL span is kept for the width queries, which re-read the `(…)` args to
-          ## substitute the payload type. A bare name is its own base → neutral.
-          ebn := base_type_name(cx.src, ts, tl)
-          ## RAW UNION (spec Types §6.3): size = MAX member width (untagged overlap), NO discriminant word
-          ## — contrast an enum's `1 + max_arity`. Checked before the enum arm (a union is a kind-3 decl too).
-          if is_union_decl(cx.decls, cx.src, ebn.s, ebn.n) {
-            bytes = union_words(cx.decls, cx.src, ts, tl, deref(cx.mar)) * 8
-          } else {
-            ei := enum_decl_of(cx.decls, cx.src, ebn.s, ebn.n)
-            if ei >= 0 { bytes = (1 + enum_inst_words(cx.decls, cx.src, ts, tl, deref(cx.mar))) * 8 }
-            ## SCALAR or §7 VIEW type (or a type-param substituted to one): its byte size is the narrow
-            ## scalar width, or 16 for a view — `str` / `[T]` is the two-word `{ptr, len}` PAIR wherever
-            ## it appears, and `str.size()` reports that pair (§7). It used to answer 8 (the pointer
-            ## alone) while a `str` FIELD already occupied 16, so every `size(T)`-strided container was
-            ## wrong at `T = str`. `type_byte_size` returns 8 for word-sized scalars and any unrecognized
-            ## name, so every non-view `size(T)` is unchanged.
-            else { bytes = type_byte_size(cx.src, ts, tl) }
-          }
-        }
+        bytes := size_fold_bytes(cx.decls, cx.src, ts, tl, deref(cx.mar))
         push_str(sb, "  movq $")
         push_int(sb, i64(bytes) * amult)
         push_str(sb, ", %rax\n  pushq %rax\n")
@@ -24282,28 +24316,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ats = 0
           atl = 0
         }
-        ## default word-model alignment is 8 (every value laid out at 8-byte offsets). §8 levers RAISE it:
-        ## a struct-level `@align(N)` pins it to N; a `@packed` struct's alignment is the max of its fields'
-        ## `@align(N)` (1 for a plain packed struct). Gated → a non-attributed type still emits 8.
-        mut al := 8
-        sa := struct_align_attr(cx.decls, cx.src, ats, atl)
-        ## THE ORACLE picks the tier here too, so `align(T)` and `size(T)` cannot disagree about which
-        ## representation `T` has. The struct-level `@align(N)` override stays ABOVE the packed tier
-        ## (`packed_struct_align` only reads FIELD `@align`s), which is the pre-existing precedence.
-        alk := layout_kind(cx.decls, cx.src, ats, atl, deref(cx.mar))
-        if layout_kind_is_byte(alk) { al = standard_struct_align(cx.decls, cx.src, ats, atl, deref(cx.mar)) }
-        else if sa >= 1 { al = usize(sa) }
-        else if layout_kind_is_packed(alk) { al = packed_struct_align(cx.decls, cx.src, ats, atl) }
-        ## ZERO-SIZED struct (spec Types §6.5): an empty `struct {}` has alignment 1 (not the word default 8).
-        ## Gated on a KNOWN struct decl with a zero word count → every non-empty / unknown type is unchanged.
-        else if struct_decl_of(cx.decls, cx.src, ats, atl) >= 0 and struct_words(cx.decls, cx.src, ats, atl, deref(cx.mar)) == 0 { al = 1 }
-        ## SCALAR type (or a scalar type-param substituted to a concrete scalar): its natural alignment
-        ## equals its byte size (u8=1, u16=2, u32=4, u64=8). `scalar_byte_size` returns 8 for word-sized
-        ## scalars and any non-scalar name, so a word-sized or aggregate `align(T)` still emits 8 (neutral);
-        ## only a sub-word scalar type-param now folds to its narrow alignment.
-        ## A §7 VIEW (`str` / `[T]`) is 16 bytes but POINTER-aligned, so its alignment is 8, not its size —
-        ## `type_byte_align` keeps them apart. Every other name answers exactly as before.
-        else { al = type_byte_align(cx.src, ats, atl) }
+        al := align_fold_bytes(cx.decls, cx.src, ats, atl, deref(cx.mar))
         push_str(sb, "  movq $")
         push_int(sb, i64(al))
         push_str(sb, ", %rax\n  pushq %rax\n")
@@ -26585,7 +26598,7 @@ tuple_span_has_byte_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bo
 ## The size/align fold also covers a direct narrow scalar component such as `(u64, u8)`. Keep this
 ## detector separate from `tuple_span_has_byte_component`: the latter is the older ABI-boundary guard
 ## for byte-array tuples, and widening it would reject existing word-ABI functions like `(u8, bool)`.
-tuple_span_has_narrow_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
+pub tuple_span_has_narrow_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
   if tl == 0 or str_at((src + ts), 1) != "(" { return false }
   mut i := 0
   mut found := false
@@ -26611,7 +26624,7 @@ tuple_standard_byte_words := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize,
 }
 
 
-tuple_standard_byte_align_value := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
+pub tuple_standard_byte_align_value := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
   if tl == 0 or str_at((src + ts), 1) != "(" { return 0 }
   mut al : usize = 1
   mut i := 0

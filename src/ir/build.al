@@ -25,6 +25,7 @@ stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
 (ib_callee_of) := callee
+(lq_bytes) := layoutq
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -11877,10 +11878,19 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
 ## `size(T)` / `align(T)` of a type NAME: a kernel scalar by the target-independent scalar table
 ## (`lower_layout::type_byte_size` / `type_byte_align`, the answer x86_64's fold gives), or a struct
 ## 3a lays out (its layout's size; a WORD-tier struct is 8-aligned), or an enum the builder lays out
-## (#1994). Any other operand — a value, an array or view — is outside 3a. The result is sema's record of the call.
+## (#1994). The operands `ir::build::layoutq` lists are answered there; any other is refused. The result is sema's record of the call.
 ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q : LayoutQ, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   a0 := deref(arg_at(ah, "argument list ended early"))
   ae : ptr(Expr) = a0.e
+  oth : Option(usize) = lq_bytes(bp, a, ae, q)
+  match oth {
+    Some(b) => {
+      ok := ib_int_ty(bp, e)?
+      oc := ib_konst(bp, a, ok, i64(b))
+      return Option(VRegId).Some(oc)
+    }
+    None => {}
+  }
   match deref(ae) {
     Expr::Var(s, n) => {
       bd : IbBind = ib_lookup(bp, s, n)

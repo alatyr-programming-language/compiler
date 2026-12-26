@@ -1273,7 +1273,10 @@ than `IB_CT_COPIES` copies stays with the target's own emission, as does a bound
 
 **Slice 17 (the size of an enum).** `size(T)` and `align(T)` of an enum are its layout's. With the store at
 the pointee sema recorded (`slot := f(T, …)`, `deref(slot) = x`) an instance builds `alloc::deque`'s slot
-helpers.
+helpers. A type the builder does not lay out still has a size: `ir::build::layoutq` folds the query for a tuple
+with a narrow component, an array type, a union, a view, an instance and an `Option` of a pointer with the fold
+the legacy emitter uses (`lower::size_fold_bytes`, `lower::align_fold_bytes`), so the two cannot disagree
+(#1992). An operand that names a type parameter inside an array or a tuple type, or a local, is still refused.
 
 **Slice 18 (an `@inline` generic).** The instance is substituted at the call (Codegen §3.5 item 3), by
 `ib_inline_inst`: its body is built into the caller with a builder state of its own, so its names, module, type

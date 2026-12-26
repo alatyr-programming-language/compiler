@@ -17118,6 +17118,9 @@ check_ir_took ir_overload_call scalars places aggs order scoped unscoped each in
 ## #1992: a library name that several library modules declare is the function the arguments fit.
 run_x86 ir_lib_name_pick 42
 check_ir_took ir_lib_name_pick bump either__u64 either__u32 main
+## #1992: `size` and `align` of the operands the builder does not lay out (`ir::build::layoutq`).
+run_x86 ir_layout_query 42
+check_ir_took ir_layout_query in_inst__u64 in_inst__str main
 ## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
 ## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
 run ir_abi_c_def 42
