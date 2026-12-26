@@ -57,8 +57,6 @@ aarch64	test/ambient_strmap.al	run/133	#1188
 aarch64	test/ambient_vec_set.al	run/133	#1200
 aarch64	test/arch_intrinsic.al	run/133	#1191
 aarch64	test/array_of_tuples.al	run/133	#1194
-aarch64	test/array_slice_struct.al	run/133	#1187
-aarch64	test/array_struct_enum_field.al	run/133	#1863
 aarch64	test/array_struct_str_field.al	run/133	#1184
 aarch64	test/arraysum_start.al	run/133	#1202
 aarch64	test/atomic_global_counter.al	run/133	#1200
@@ -69,8 +67,6 @@ aarch64	test/atomics_bitwise.al	run/133	#1200
 aarch64	test/atomics_cas.al	run/133	#1200
 aarch64	test/bare_prelude_print.al	run/133	#1200
 aarch64	test/bare_slice_field.al	run/133	#1191
-aarch64	test/bitcast_agg2word.al	run/133	#551
-aarch64	test/bitcast_agg2word_unchecked.al	run/133	#551
 aarch64	test/bitcast_ptr_struct_deref.al	run/133	#1188
 aarch64	test/byref_nested_field.al	run/133	#1187
 aarch64	test/callfield_generic.al	run/133	#1187
@@ -101,6 +97,7 @@ aarch64	test/comptime_if_facts.al	run/133	#1193
 aarch64	test/comptime_resolves_args.al	run/133	#1193
 aarch64	test/comptime_typeinfo_arg.al	run/133	#1193
 aarch64	test/deep_arr_field_roots.al	run/133	#1194
+aarch64	test/deep_place_store.al	run/133	#1194
 aarch64	test/defer_drain_time.al	run/133	#1198
 aarch64	test/defer_lifo.al	run/133	#1198
 aarch64	test/defer_normal.al	run/133	#1198
@@ -129,7 +126,6 @@ aarch64	test/dyn_closure_float.al	run/133	#1200
 aarch64	test/enum_array_struct_payload.al	run/133	#577
 aarch64	test/enum_eq_payload.al	run/133	#1192
 aarch64	test/enum_global_direct_match.al	run/133	#577
-aarch64	test/enum_match_field_place.al	run/133	#577
 aarch64	test/enum_ret_nested_direct.al	run/133	#577
 aarch64	test/enum_sret_wide_match_call.al	run/133	#577
 aarch64	test/enum_str_payload.al	run/133	#1203
@@ -152,12 +148,8 @@ aarch64	test/for_in_global_struct_array.al	run/133	#1201
 aarch64	test/for_over_slice.al	run/133	#1200
 aarch64	test/for_over_vec.al	run/133	#1200
 aarch64	test/for_slice_call_agg.al	run/133	#1201
-aarch64	test/for_slice_str_bytes.al	run/133	#1203
 aarch64	test/for_slice_str_call.al	run/133	#1203
 aarch64	test/for_slice_str_call_generic.al	run/133	#1203
-aarch64	test/for_slice_str_param.al	run/133	#1203
-aarch64	test/for_slice_str_range.al	run/133	#1203
-aarch64	test/for_str_array.al	run/133	#1203
 aarch64	test/frontend_tables_expr_callees.al	run/133	#1189
 aarch64	test/gen_sret_wide_return.al	run/133	#1191
 aarch64	test/gen_str_field.al	run/133	#1203
@@ -303,7 +295,6 @@ aarch64	test/issue1334_folded_deref_store.al	run/133	#1200
 aarch64	test/issue1361_slice_param_forward_range.al	run/133	#1288
 aarch64	test/issue1364_deref_param_enum_payload.al	run/133	#1367
 aarch64	test/issue1369_enum_eq.al	link/1	#1380
-aarch64	test/issue1375_str_array_store_index_for.al	run/133	#1184
 aarch64	test/issue1394_call_enum_eq.al	run/133	#1191
 aarch64	test/issue1394_generic_call_eq.al	run/133	#1191
 aarch64	test/issue1396_branch_operand_reject.al	run/133	#1191
@@ -368,10 +359,7 @@ aarch64	test/issue363_qualified_char_protocol.al	run/133	#1184
 aarch64	test/issue363_str_protocol_shadow_control.al	run/133	#1184
 aarch64	test/issue364_char_unchecked_crossing.al	run/133	#1517
 aarch64	test/issue364_unchecked_instance_one_level.al	run/133	#1197
-aarch64	test/issue369_aggregate_return.al	run/133	#1191
-aarch64	test/issue370_bitcast_scalar_arg.al	run/133	#551
 aarch64	test/issue372_generic_bitcast_target.al	run/133	#713
-aarch64	test/issue373_enum_bitcast_payload.al	run/133	#713
 aarch64	test/issue393_prelude_bare_variant.al	run/133	#1199
 aarch64	test/issue395_vec_subword_generic_deref.al	run/133	#1200
 aarch64	test/issue404_hashmap_protocol_shadow_control.al	run/133	#1200
@@ -418,7 +406,6 @@ aarch64	test/issue800_onewords_struct_param_payload.al	run/133	#1190
 aarch64	test/issue800_onewords_struct_param_scalar.al	run/133	#1192
 aarch64	test/issue803_array_lit_range_ok.al	run/133	#1191
 aarch64	test/issue804_default_int_array_ok.al	run/133	#1194
-aarch64	test/issue805_exhaustive_controls.al	run/133	#577
 aarch64	test/issue913_struct_lit_nested_field.al	run/133	#577
 aarch64	test/issue926_const_chain_ok.al	run/133	#1189
 aarch64	test/issue986_expect_call_receiver.al	run/133	#1200
@@ -570,7 +557,6 @@ aarch64	test/reject_comptime_for_unchecked_mod_zero.al	run/133	#1232
 aarch64	test/reject_comptime_for_wrap_then_overflow_i32.al	run/133	#1232
 aarch64	test/reject_enum_match_generic_deref.al	run/133	#1727
 aarch64	test/reject_slice_wide_array_elem.al	run/133	#1191
-aarch64	test/reject_slice_wide_param_elem.al	run/133	#1187
 aarch64	test/reject_view_field_array_len.al	run/133	#1191
 aarch64	test/resolves_query.al	run/133	#1193
 aarch64	test/result_and_then.al	run/133	#1200
@@ -595,7 +581,6 @@ aarch64	test/slice_field_struct.al	run/133	#1191
 aarch64	test/slice_find_contains.al	run/133	#1200
 aarch64	test/slice_mutate.al	run/133	#1200
 aarch64	test/slice_param_copy_local.al	run/133	#1187
-aarch64	test/slice_param_range_str.al	run/133	#1203
 aarch64	test/slice_param_range_struct.al	run/133	#1288
 aarch64	test/slice_ptr_elem_bound_local.al	run/133	#1188
 aarch64	test/slice_ptr_elem_deref.al	run/133	#1188
@@ -621,9 +606,6 @@ aarch64	test/stmt_call_str_arg.al	run/133	#1184
 aarch64	test/stmt_call_view_arg.al	run/133	#1184
 aarch64	test/str_alloc.al	run/133	#1188
 aarch64	test/str_array.al	run/133	#1184
-aarch64	test/str_array_elem_byte_index.al	run/133	#1203
-aarch64	test/str_array_elem_store.al	run/133	#1203
-aarch64	test/str_array_elem_vars.al	run/133	#1184
 aarch64	test/str_byte_ops.al	run/133	#1184
 aarch64	test/str_case.al	run/133	#1184
 aarch64	test/str_field_eq.al	run/133	#1203
@@ -743,8 +725,6 @@ riscv64	test/ambient_strmap.al	run/133	#1188
 riscv64	test/ambient_vec_set.al	run/133	#1200
 riscv64	test/arch_intrinsic.al	run/133	#1191
 riscv64	test/array_of_tuples.al	run/133	#1191
-riscv64	test/array_slice_struct.al	run/133	#1187
-riscv64	test/array_struct_enum_field.al	run/133	#1863
 riscv64	test/array_struct_str_field.al	run/133	#1184
 riscv64	test/arraysum_start.al	run/133	#1202
 riscv64	test/atomic_global_counter.al	run/133	#1200
@@ -755,8 +735,6 @@ riscv64	test/atomics_bitwise.al	run/133	#1200
 riscv64	test/atomics_cas.al	run/133	#1200
 riscv64	test/bare_prelude_print.al	run/133	#1200
 riscv64	test/bare_slice_field.al	run/133	#1191
-riscv64	test/bitcast_agg2word.al	run/133	#551
-riscv64	test/bitcast_agg2word_unchecked.al	run/133	#551
 riscv64	test/bitcast_ptr_struct_deref.al	run/133	#1188
 riscv64	test/byref_nested_field.al	run/133	#1187
 riscv64	test/callfield_generic.al	run/133	#1187
@@ -789,6 +767,7 @@ riscv64	test/comptime_typeinfo_arg.al	run/133	#1189
 riscv64	test/deep_arr_field_agg_elem.al	run/133	#1191
 riscv64	test/deep_arr_field_global.al	run/133	#1194
 riscv64	test/deep_arr_field_roots.al	run/133	#1191
+riscv64	test/deep_place_store.al	run/133	#1194
 riscv64	test/defer_drain_time.al	run/133	#1198
 riscv64	test/defer_lifo.al	run/133	#1198
 riscv64	test/defer_normal.al	run/133	#1198
@@ -817,7 +796,6 @@ riscv64	test/dyn_closure_float.al	run/133	#1200
 riscv64	test/enum_array_struct_payload.al	run/133	#1191
 riscv64	test/enum_eq_payload.al	run/133	#1192
 riscv64	test/enum_global_direct_match.al	run/133	#577
-riscv64	test/enum_match_field_place.al	run/133	#577
 riscv64	test/enum_ret_nested_direct.al	run/133	#577
 riscv64	test/enum_sret_wide_match_call.al	run/133	#577
 riscv64	test/enum_str_payload.al	run/133	#1203
@@ -840,12 +818,8 @@ riscv64	test/for_in_global_struct_array.al	run/133	#1201
 riscv64	test/for_over_slice.al	run/133	#1200
 riscv64	test/for_over_vec.al	run/133	#1200
 riscv64	test/for_slice_call_agg.al	run/133	#1201
-riscv64	test/for_slice_str_bytes.al	run/133	#1184
 riscv64	test/for_slice_str_call.al	run/133	#1184
 riscv64	test/for_slice_str_call_generic.al	run/133	#1184
-riscv64	test/for_slice_str_param.al	run/133	#1184
-riscv64	test/for_slice_str_range.al	run/133	#1184
-riscv64	test/for_str_array.al	run/133	#1184
 riscv64	test/frontend_tables_expr_callees.al	run/133	#1189
 riscv64	test/gen_str_field.al	run/133	#1203
 riscv64	test/gen_struct_ret_agg_targ.al	run/133	#1191
@@ -991,7 +965,6 @@ riscv64	test/issue1334_folded_deref_store.al	run/133	#1200
 riscv64	test/issue1361_slice_param_forward_range.al	run/133	#1288
 riscv64	test/issue1364_deref_param_enum_payload.al	run/133	#1367
 riscv64	test/issue1369_enum_eq.al	link/1	#1380
-riscv64	test/issue1375_str_array_store_index_for.al	run/133	#1184
 riscv64	test/issue1394_call_enum_eq.al	run/133	#1191
 riscv64	test/issue1394_generic_call_eq.al	run/133	#1191
 riscv64	test/issue1396_branch_operand_reject.al	run/133	#1191
@@ -1007,7 +980,6 @@ riscv64	test/issue1421_for_direct_slice_call_narrow.al	run/133	#1200
 riscv64	test/issue1464_fnval_typed_controls.al	run/133	#1196
 riscv64	test/issue1464_owner_kind_controls.al	run/133	#1489
 riscv64	test/issue1497_block_scoped_shadow_const.al	run/133	#1502
-riscv64	test/issue1507_da_nested_elem_after_whole.al	run/133	#1194
 riscv64	test/issue1514_word_array_range_slice.al	run/133	#1288
 riscv64	test/issue1565_comment_names_callee.al	run/133	#1191
 riscv64	test/issue1622_narrow_view_legacy_reslice.al	run/133	#1288
@@ -1057,10 +1029,7 @@ riscv64	test/issue363_qualified_char_protocol.al	run/133	#1184
 riscv64	test/issue363_str_protocol_shadow_control.al	run/133	#1184
 riscv64	test/issue364_char_unchecked_crossing.al	run/133	#1517
 riscv64	test/issue364_unchecked_instance_one_level.al	run/133	#1197
-riscv64	test/issue369_aggregate_return.al	run/133	#1191
-riscv64	test/issue370_bitcast_scalar_arg.al	run/133	#551
 riscv64	test/issue372_generic_bitcast_target.al	run/133	#713
-riscv64	test/issue373_enum_bitcast_payload.al	run/133	#713
 riscv64	test/issue393_prelude_bare_variant.al	run/133	#1199
 riscv64	test/issue395_vec_subword_generic_deref.al	run/133	#1200
 riscv64	test/issue404_hashmap_protocol_shadow_control.al	run/133	#1200
@@ -1107,7 +1076,6 @@ riscv64	test/issue800_onewords_struct_param_payload.al	run/133	#1190
 riscv64	test/issue800_onewords_struct_param_scalar.al	run/133	#1192
 riscv64	test/issue803_array_lit_range_ok.al	run/133	#1191
 riscv64	test/issue804_default_int_array_ok.al	run/133	#1194
-riscv64	test/issue805_exhaustive_controls.al	run/133	#577
 riscv64	test/issue913_struct_lit_nested_field.al	run/133	#577
 riscv64	test/issue926_const_chain_ok.al	run/133	#1189
 riscv64	test/issue986_expect_call_receiver.al	run/133	#1200
@@ -1259,7 +1227,6 @@ riscv64	test/reject_comptime_for_unchecked_mod_zero.al	run/133	#1232
 riscv64	test/reject_comptime_for_wrap_then_overflow_i32.al	run/133	#1232
 riscv64	test/reject_enum_match_generic_deref.al	run/133	#1727
 riscv64	test/reject_slice_wide_array_elem.al	run/133	#1191
-riscv64	test/reject_slice_wide_param_elem.al	run/133	#1187
 riscv64	test/reject_view_field_array_len.al	run/133	#1191
 riscv64	test/resolves_query.al	run/133	#1193
 riscv64	test/result_and_then.al	run/133	#1200
@@ -1284,7 +1251,6 @@ riscv64	test/slice_field_struct.al	run/133	#1191
 riscv64	test/slice_find_contains.al	run/133	#1200
 riscv64	test/slice_mutate.al	run/133	#1200
 riscv64	test/slice_param_copy_local.al	run/133	#1187
-riscv64	test/slice_param_range_str.al	run/133	#1184
 riscv64	test/slice_param_range_struct.al	run/133	#1288
 riscv64	test/slice_ptr_elem_bound_local.al	run/133	#1188
 riscv64	test/slice_ptr_elem_deref.al	run/133	#1188
@@ -1309,9 +1275,6 @@ riscv64	test/stmt_call_str_arg.al	run/133	#1184
 riscv64	test/stmt_call_view_arg.al	run/133	#1184
 riscv64	test/str_alloc.al	run/133	#1188
 riscv64	test/str_array.al	run/133	#1184
-riscv64	test/str_array_elem_byte_index.al	run/133	#1184
-riscv64	test/str_array_elem_store.al	run/133	#1184
-riscv64	test/str_array_elem_vars.al	run/133	#1184
 riscv64	test/str_byte_ops.al	run/133	#1184
 riscv64	test/str_case.al	run/133	#1184
 riscv64	test/str_field_eq.al	run/133	#1203
@@ -1431,7 +1394,6 @@ wasm	test/ambient_vec_set.al	run/134	#1186
 wasm	test/arch_intrinsic.al	run/134	#1191
 wasm	test/arr_elem_local_after_ifassign.al	run/134	#1187
 wasm	test/array_of_tuples.al	run/134	#1191
-wasm	test/array_struct_enum_field.al	run/134	#1863
 wasm	test/array_struct_str_field.al	run/134	#1184
 wasm	test/arraysum_start.al	run/134	#1186
 wasm	test/atomic_global_counter.al	run/134	#1188
@@ -1442,8 +1404,6 @@ wasm	test/atomics_bitwise.al	run/134	#1188
 wasm	test/atomics_cas.al	run/134	#1188
 wasm	test/bare_prelude_print.al	run/134	#1200
 wasm	test/bare_slice_field.al	run/134	#1187
-wasm	test/bitcast_agg2word.al	run/134	#1205
-wasm	test/bitcast_agg2word_unchecked.al	run/134	#1205
 wasm	test/bitcast_ptr_struct.al	run/134	#1186
 wasm	test/byref_nested_field.al	run/134	#1187
 wasm	test/callfield_generic.al	run/134	#1187
@@ -1477,6 +1437,7 @@ wasm	test/comptime_typeinfo_arg.al	run/134	#1193
 wasm	test/deep_arr_field_agg_elem.al	run/134	#1194
 wasm	test/deep_arr_field_global.al	run/134	#1194
 wasm	test/deep_arr_field_roots.al	run/134	#1194
+wasm	test/deep_place_store.al	run/134	#1194
 wasm	test/deque_of_str_roundtrip.al	run/134	#1186
 wasm	test/deque_ops.al	run/134	#1186
 wasm	test/deref_nested_field.al	run/134	#1188
@@ -1498,7 +1459,6 @@ wasm	test/dyn_closure_float.al	run/134	#1200
 wasm	test/enum_agg_payload.al	run/134	#1190
 wasm	test/enum_array_struct_payload.al	run/134	#1190
 wasm	test/enum_eq_payload.al	run/134	#1200
-wasm	test/enum_match_field_place.al	run/134	#1190
 wasm	test/enum_ret_nested_direct.al	run/134	#1190
 wasm	test/enum_ret_nested_payload.al	run/134	#1190
 wasm	test/enum_sret_wide.al	run/134	#1190
@@ -1527,12 +1487,7 @@ wasm	test/for_over_nonvar.al	run/134	#1186
 wasm	test/for_over_slice.al	run/134	#1186
 wasm	test/for_over_vec.al	run/134	#1186
 wasm	test/for_slice_call_agg.al	run/134	#1201
-wasm	test/for_slice_str_bytes.al	run/134	#1184
-wasm	test/for_slice_str_call.al	run/134	#1184
 wasm	test/for_slice_str_call_generic.al	run/134	#1184
-wasm	test/for_slice_str_param.al	run/134	#1184
-wasm	test/for_slice_str_range.al	run/134	#1184
-wasm	test/for_str_array.al	run/134	#1184
 wasm	test/frontend_tables_expr_callees.al	run/134	#1189
 wasm	test/gen_str_field.al	run/134	#1184
 wasm	test/gen_struct_ret_agg_targ.al	run/134	#1193
@@ -1682,7 +1637,6 @@ wasm	test/issue1334_folded_deref_store.al	run/134	#1186
 wasm	test/issue1361_slice_param_forward_range.al	run/134	#1288
 wasm	test/issue1364_deref_param_enum_payload.al	run/134	#1188
 wasm	test/issue1369_enum_eq.al	run/134	#1200
-wasm	test/issue1375_str_array_store_index_for.al	run/134	#1184
 wasm	test/issue1394_call_enum_eq.al	run/134	#1192
 wasm	test/issue1394_generic_call_eq.al	run/134	#1192
 wasm	test/issue1396_branch_operand_reject.al	run/11	#511
@@ -1697,7 +1651,6 @@ wasm	test/issue1421_for_direct_slice_call_narrow.al	run/134	#1200
 wasm	test/issue1464_fnval_typed_controls.al	run/134	#1196
 wasm	test/issue1464_owner_kind_controls.al	run/134	#1489
 wasm	test/issue1497_block_scoped_shadow_const.al	run/134	#1502
-wasm	test/issue1507_da_nested_elem_after_whole.al	run/134	#1194
 wasm	test/issue1514_word_array_range_slice.al	run/134	#1288
 wasm	test/issue1565_array_shadow_beside_ptr_global.al	run/134	#1188
 wasm	test/issue1565_comment_names_callee.al	run/134	#1191
@@ -1752,10 +1705,7 @@ wasm	test/issue363_qualified_char_protocol.al	run/134	#1184
 wasm	test/issue363_str_protocol_shadow_control.al	run/134	#1184
 wasm	test/issue364_char_unchecked_crossing.al	run/134	#1517
 wasm	test/issue364_unchecked_instance_one_level.al	run/134	#1197
-wasm	test/issue369_aggregate_return.al	run/134	#1205
-wasm	test/issue370_bitcast_scalar_arg.al	run/134	#1205
 wasm	test/issue372_generic_bitcast_target.al	run/134	#713
-wasm	test/issue373_enum_bitcast_payload.al	run/134	#713
 wasm	test/issue393_prelude_bare_variant.al	run/134	#1186
 wasm	test/issue395_vec_subword_generic_deref.al	run/134	#1186
 wasm	test/issue404_hashmap_protocol_shadow_control.al	run/134	#1186
@@ -1799,7 +1749,6 @@ wasm	test/issue800_onewords_struct_param_payload.al	run/134	#1190
 wasm	test/issue800_onewords_struct_param_scalar.al	run/134	#1192
 wasm	test/issue803_array_lit_range_ok.al	run/134	#1191
 wasm	test/issue804_default_int_array_ok.al	run/134	#1194
-wasm	test/issue805_exhaustive_controls.al	run/134	#1190
 wasm	test/issue913_struct_lit_nested_field.al	run/134	#1190
 wasm	test/issue926_const_chain_ok.al	run/134	#1204
 wasm	test/issue986_expect_call_receiver.al	run/134	#1200
@@ -1941,7 +1890,6 @@ wasm	test/reject_comptime_for_unchecked_mod_zero.al	run/134	#1232
 wasm	test/reject_comptime_for_wrap_then_overflow_i32.al	run/134	#1232
 wasm	test/reject_enum_match_generic_deref.al	run/134	#1188
 wasm	test/reject_slice_wide_array_elem.al	run/134	#1194
-wasm	test/reject_slice_wide_param_elem.al	run/134	#1205
 wasm	test/reject_view_field_array_len.al	run/134	#1187
 wasm	test/resolves_query.al	run/134	#1193
 wasm	test/result_and_then.al	run/134	#1186
@@ -1968,7 +1916,6 @@ wasm	test/slice_generic_write.al	run/134	#1194
 wasm	test/slice_len_field.al	run/134	#1186
 wasm	test/slice_local_arg.al	run/134	#1186
 wasm	test/slice_mutate.al	run/134	#1200
-wasm	test/slice_param_range_str.al	run/134	#1184
 wasm	test/slice_param_range_struct.al	run/134	#1288
 wasm	test/slice_ptr_elem_bound_local.al	run/134	#1188
 wasm	test/slice_ptr_elem_deref.al	run/134	#1188
@@ -1993,9 +1940,6 @@ wasm	test/stmt_call_str_arg.al	run/134	#1184
 wasm	test/stmt_call_view_arg.al	run/134	#1184
 wasm	test/str_alloc.al	run/134	#1186
 wasm	test/str_array.al	run/134	#1184
-wasm	test/str_array_elem_byte_index.al	run/134	#1184
-wasm	test/str_array_elem_store.al	run/134	#1184
-wasm	test/str_array_elem_vars.al	run/134	#1184
 wasm	test/str_byte_ops.al	run/134	#1184
 wasm	test/str_case.al	run/134	#1184
 wasm	test/str_field_eq.al	run/134	#1184

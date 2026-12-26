@@ -19969,7 +19969,8 @@ run slice_array_elem_view_locals 23
 run str_array_elem_vars 23
 run slice_view_local_field 33
 build_reject_has reject_slice_wide_array_elem "supported on x86_64 only for Slice(u8)"
-build_reject_has reject_slice_wide_param_elem "supported on x86_64 only for Slice(u8)"
+## An empty `Slice(Slice(u64))` parameter indexed past its end traps; x86_64 refused it before the IR built it (#1992).
+run_x86_trap slice_wide_param_elem_oob 132
 ## #1181 — `t[i] = <view>` stores the whole pair into a `[Slice(u8); N]` / `[str; N]` element. NON-VACUOUS on the
 ## parent (main d09e472b, x86_64): the Slice store was refused, and the str store kept the old length (exit 1).
 run slice_array_elem_store 42

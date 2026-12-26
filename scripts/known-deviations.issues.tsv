@@ -21,7 +21,7 @@
 522	Types §6.3 (the member constructor takes the member's component count)	a raw-union member constructor with the wrong number of arguments passes `check` and runs	none
 529	Types §4.3; Memory §4.5 (a pointer becomes an integer only by an explicit conversion)	a `ptr(u64)` passed to a `usize` parameter passes `check` and runs	none
 550	Overview §6 (code consistent with the normative lowering rules, per selected target); Memory §4.1	aarch64/riscv64: a deref store through a 1-byte pointee needs the @repr/sub-word byte image, and traps	rows
-551	Overview §6 (code consistent with the normative lowering rules, per selected target); Types §4.4	aarch64/riscv64: `bitcast` to a bare user aggregate has no lowering, and traps	rows
+551	Overview §6 (code consistent with the normative lowering rules, per selected target); Types §4.4	aarch64/riscv64: `bitcast` to a bare user aggregate has no lowering, and traps	none
 577	Overview §6 (code consistent with the normative lowering rules, per selected target)	aarch64/riscv64: a statement-position `match` traps (fail-loud stub `unsupported match statement`)	rows
 610	Memory §4.5 (pointer arithmetic is ill-formed outside an `unchecked` grant)	`q := p + 8` outside `unchecked` passes `check` and runs	none
 694	Types §6.1; Declarations §6.1 (a name that resolves to nothing is an error)	an unknown field of a declared struct in an `if` or `while` condition passes `check`	none
