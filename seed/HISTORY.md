@@ -2968,6 +2968,30 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.27 -> 0.8.28, PATCH: more functions built through the shared IR, and corrections; no surface of its own.
 # The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.28 -> 0.8.29   promoted 2026-12-26   seed/alatyr := Stage2
+#
+# WHY: speed. No emission is owed: the seed takes the lookups of #2514 and #2515 (#2070), which halve the
+# time of a self-build, so every gate and pre-gate builds Stage1 in about half the time.
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 0 hunks, 0 added, 0 removed. One sentence:
+# The delta is empty: the compiler emits its own source as 0.8.28 does.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 3046354 lines.
+# GAS SHA-256 (Stage2): f265b3a0a1fdf656c7ed4ac480113ab42670717815033808159c1b3b8b94184c.
+# Stage2 == Stage3 BINARY SHA-256:
+# a140a2ea2dc8e3a5e0262e1ae4fd04fffd9d89c94499e3b8c6eda1143678a6ff (15285256 B).
+# All three answer `alatyr 0.8.29, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.28) SHA-256:
+# 4837bcbb8cad89cbfa13112c281c5875ffeacfcb3547a5bea61a77e8c633faf3.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (3046354 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.28 -> 0.8.29, PATCH: speed, floating-point values through the shared IR, and corrections; no surface of its own.
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------
