@@ -17121,7 +17121,6 @@ check_ir_took ir_lib_name_pick bump either__u64 either__u32 main
 ## #1992: `size` and `align` of the operands the builder does not lay out (`ir::build::layoutq`).
 run_x86 ir_layout_query 42
 check_ir_took ir_layout_query in_inst__u64 in_inst__str main
-## #1992: a generic call behind a `when` guard.
 ## #1992: a generic call behind a `when` guard, and one that leaves its type argument out (`ir::build::targs`).
 run_x86 ir_when_guard_call 42
 check_ir_took ir_when_guard_call fits__u64 fits__u32 mid__u32 mid__u64 either__u8__u8 either__u64__ir_when_guard_call__P same__ir_when_guard_call__P same__u8 outer__u64 main

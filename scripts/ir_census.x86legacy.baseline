@@ -342,8 +342,14 @@
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
 # lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
 # programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
+#
+# #1992, the calls the IR builder refused by name: a call to a member of an overload set, to a name several
+# library modules declare, to a generic behind a `when` guard, with the type argument left out, in method form,
+# and behind a type or a re-export; and `size` and `align` of a type the builder does not lay out. Measured on
+# omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 3`, fd 96), merged
+# with main `7dd723e4`: corpus 1438 -> 1370; src, lib, pilots and refused do not move.
 src=39
 lib=248
-corpus=1438
+corpus=1370
 pilots=56
 refused=318
