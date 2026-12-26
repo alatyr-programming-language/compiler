@@ -10,7 +10,7 @@
 ##
 ## NON-VACUOUS: at `cdcecb5c` (omen, native x86_64) the alias spelling answered 3 (the folded fields were
 ## wrong), bound or direct. At `dc9e18e2` the bound form answers 42 on both x86_64 paths; the direct
-## `match` is refused at the call (`test/issue1212_alias_vec_get_direct_reject.al`).
+## `match` is a row of `scripts/e2e.sh` (`issue1212_alias_vec_get_direct_held_test`).
 Thread := std::thread::Thread
 
 main := fn() -> u64 {

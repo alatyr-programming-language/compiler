@@ -9,6 +9,6 @@ main := fn() -> u64 {
     loop { break outer G }
     break 0
   }
-  x
+  unchecked bitcast(u64, x)
 }
 ## expect(wasm): trap

@@ -68,6 +68,52 @@ pub ir_arith_narrow := fn(be : ptr(Expr)) -> Option(str) {
   if t.bytes == 4 { return Option(str).Some("u32") }
   Option(str).None
 }
+## The bytes of the sub-word integer or `bool` a record names, 0 for every other type. A `deref` in a legacy
+## emitter moves that many: an address may be of an element or a field laid out at its own width (Types §6.4,
+## §3.1), where a whole word takes, or overwrites, the neighbours.
+pub vty_sub_word := fn(t : ir::VTy) -> usize {
+  if (ir::vty_is_int(t) or ir::vty_same(t, ir::vty_bool())) and t.bytes < 8 { return usize(t.bytes) }
+  0
+}
+## The bytes of a place read (`x`, `x.f`, `x[i]`) of a signed sub-word integer, 0 for every other expression.
+## The legacy emitters keep such a value sign-extended in a word; a store through its address writes its own
+## bytes alone, so a read extends it again. A variable no `ptr(…)` names is read as it is: a value outside its
+## type's range stays one a guard sees (Comptime §1.1, #1627).
+pub place_sext_bytes := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
+  t : ir::VTy = ir::sty_get_cur(e)
+  g : ir::Sgn = t.sg
+  if vty_sub_word(t) == 0 or not ir::sgn_eq(g, ir::Sgn.SgS) { return 0 }
+  match deref(e) {
+    Expr::Var(s, n) => { if var_addr_taken(src, s, n) { return vty_sub_word(t) } }
+    Expr::Field | Expr::Index => { return vty_sub_word(t) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Unchecked
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  0
+}
+## Does the source around the read `[s, s+n)`, up to a `}` in the first column on each side (a whole function,
+## or more), write `ptr(name` or `ptr(mut name`? A longer name or a comment may answer yes: a needless
+## extension changes no value in its type's range.
+var_addr_taken := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  end := ast::src_extent()
+  if n == 0 or s >= end or n > end - s { return false }
+  mut p := s
+  while p > 0 and not lower_ctx::slice_scan_has(src, end, p, "\n}") { p -= 1 }
+  p += 1
+  while p < end and not lower_ctx::slice_scan_has(src, end, p, "\n}") {
+    if lower_ctx::slice_scan_has(src, end, p, "ptr(") {
+      mut q := p + 4
+      while lower_ctx::slice_scan_ws(src, end, q) { q += 1 }
+      if lower_ctx::slice_scan_has(src, end, q, "mut ") { q += 4 }
+      while lower_ctx::slice_scan_ws(src, end, q) { q += 1 }
+      if lower_ctx::slice_scan_has(src, end, q, str_at((src + s), n)) { return true }
+    }
+    p += 1
+  }
+  false
+}
 ## #966 — the twins' comparison signedness: the same pair record x86_64's `is_unsigned_cmp` ends with,
 ## `VsNotInt` where no record answers (see `ir::pair_sg_soft`). The caller keeps its shape verdict there.
 pub ir_pair_sg_soft := fn(l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) -> ir::ValSg { ir::pair_sg_soft(l, r, src) }
@@ -500,6 +546,37 @@ pub enter_decl_module := fn(ms : usize, ml : usize) -> TrmSaved {
 }
 pub leave_decl_module := fn(sv : TrmSaved) { TRM_S = sv.s ; TRM_L = sv.l ; TRM_SET = sv.on }
 
+## #987 — the AMBIENT stdlib's module name spans, published by the driver for the files under the stdlib
+## root the resolver loads from (`driver::d_path_is_ambient_lib`, the classifier `check`'s trust shares):
+## a `(mod_start, mod_len)` word-pair table of `n` words. A declaration is the standard library's when
+## its own pair is in it — an identity, not a spelling, so a package's `src/alloc__vec.al` (also
+## `alloc__vec`, Modules §6.6) is not. Unpublished (`n == 0`) answers false: whatever asks it fails closed.
+mut STDLIB_MODS_P : usize = 0
+mut STDLIB_MODS_N : usize = 0
+pub set_stdlib_modules := fn(p : usize, n : usize) { STDLIB_MODS_P = p ; STDLIB_MODS_N = n }
+pub module_in_stdlib := fn(ms : usize, ml : usize) -> bool {
+  if STDLIB_MODS_N == 0 { return false }
+  ## unchecked-ok: the driver publishes the table as an arena address word, the shape of `sema_module_is_lib`'s
+  tbl := unchecked bitcast(ptr(mut u8), STDLIB_MODS_P)
+  mut i : usize = 0
+  while i + 1 < STDLIB_MODS_N {
+    if rt::rec_get(tbl, i) == ms and rt::rec_get(tbl, i + 1) == ml { return true }
+    i += 2
+  }
+  false
+}
+## Is the module `[ms, ms+ml)` one of the base prelude's (Stdlib §1)?
+module_is_prelude := fn(src : ptr(u8), ms : usize, ml : usize) -> bool {
+  ml > 6 and str_at((src + ms), 6) == "base__" and module_in_stdlib(ms, ml)
+}
+## Does module `[ms, ms+ml)` answer the type name written at `s` as the prelude's own declaration, when no
+## module of the chain has one? Only for a BARE name: the parser may have dropped the head of a path, and
+## `geo::Option` is then `geo`'s, not the prelude's.
+pub type_prelude_answers := fn(src : ptr(u8), s : usize, ms : usize, ml : usize) -> bool {
+  if STDLIB_MODS_N == 0 or s < 2 or ast::span_is_synthetic(s) { return false }
+  str_at((src + s - 2), 2) != "::" and module_is_prelude(src, ms, ml)
+}
+
 ## Does the candidate module `[as_, al)` match the naming module `[ms, ml)` outright — a full
 ## segment-aware match, OR the naming module equalling the candidate's LAST SEGMENT (a BARE lib
 ## reference: module `strbuf` reaching `alloc__strbuf`'s own declarations)? This is the type twin of
@@ -526,7 +603,11 @@ pub type_mod_head_matches := fn(src : ptr(u8), as_ : usize, al : usize, ms : usi
 ## sibling, a descendant, an unrelated module), which §3 makes unnameable without a path.
 type_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl : usize) -> i64 {
   if ml == cl and type_module_eq(src, ms, ml, cs, cl) { return i64(ml) }
-  if TRM_RL != 0 and ml == TRM_RL and ms == TRM_RS { return 0 }
+  if TRM_RL != 0 and ml == TRM_RL and ms == TRM_RS {
+    ## a package's root is no ancestor of a stdlib module, as `sema::sema_mod_anc_rank` has it
+    if module_in_stdlib(cs, cl) { return -1 }
+    return 0
+  }
   if ml == 0 { return -1 }
   if ml + 2 >= cl { return -1 }
   sep := str_at((src + cs + ml), 2)
@@ -536,14 +617,19 @@ type_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl :
 }
 
 ## The rank of a candidate TYPE declaration's module `[as_, al)` as seen from the naming module
-## `[ms, ml)` — the own-module/lib-path head match ABOVE the whole ancestor chain (ranks are path
-## LENGTHS, so `ml + 1` outranks every ancestor), then the §3 chain nearest-first. -1 = §3 makes it
-## unnameable from there. The ONE ranking rule: struct, enum, union, alias, brand and `@require` reach
+## `[ms, ml)`: the §3 chain nearest first, moved up by one (the root is 1, the module itself `ml + 1`), so
+## that 0 is free for what is no §3 scope and yields to all of it: the last-segment lib-path match, and
+## for a stdlib module's own text the prelude (`base::result` writes `Option` and means `base::option`'s,
+## whatever the program declares). -1 = §3 makes it unnameable from there. `lower::callee_mod_rank` is
+## the same scale. The ONE ranking rule: struct, enum, union, alias, brand and `@require` reach
 ## it through `type_mod_rank_in` below, and the PARSER's struct field-order table calls it directly
 ## with `pc.mod_s`/`pc.mod_l`, the module being parsed.
 pub type_mod_rank_from := fn(src : ptr(u8), as_ : usize, al : usize, ms : usize, ml : usize) -> i64 {
-  if type_mod_head_matches(src, as_, al, ms, ml) { return i64(ml) + 1 }
-  type_anc_rank_from(src, as_, al, ms, ml)
+  r := type_anc_rank_from(src, as_, al, ms, ml)
+  if r >= 0 { return r + 1 }
+  if type_mod_head_matches(src, as_, al, ms, ml) { return 0 }
+  if module_in_stdlib(ms, ml) and module_is_prelude(src, as_, al) { return 0 }
+  -1
 }
 
 ## ---------------------------------------------------------------------------------------------
@@ -1010,7 +1096,7 @@ pub drop_layout_name_index := fn() { LNI_B = 0 }
 ##       from the spelling module (`qualified_decl_near`, #2216), then read as a whole path —
 ##       nominal identity beats every rank, and it is what keeps `rt::Arena` off `base::alloc`'s same-named struct;
 ##   (2) the §3 chain — this module, then its ancestors NEAREST-first (`type_mod_rank_in`), which
-##       includes the own-module / last-segment lib-path head match above the chain;
+##       puts the last-segment lib-path head match below the chain;
 ##   (3) no naming module published (an early pass) OR the name has exactly ONE declaration in the
 ##       whole program: the historical answer stands. Both are PRESERVED DELIBERATELY — the second is
 ##       the unique-declaration leniency the tree leans on for every ambient prelude type;
@@ -1029,6 +1115,7 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   mut best := 0 - 1
   mut besti := 0 - 1
   mut qi := 0 - 1
+  mut prel := 0 - 1
   mut anypub := false
   th := _fnv_name(src, nm.s, nm.n)
   mut jc := lni_lo(decls, cnt, th)
@@ -1044,6 +1131,7 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
         if r > best { best = r ; besti = i64(i) }
+        if qh.n == 0 and r < 0 and type_prelude_answers(src, s, d.mod_start, d.mod_len) { prel = i64(i) }
         if qh.n != 0 and type_module_eq(src, d.mod_start, d.mod_len, qh.s, qh.n) { qi = i64(i) }
         if lower_attrs::decl_is_pub(src, d.name_start) { anypub = true }
       }
@@ -1078,6 +1166,15 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   ## #1851: a brand the spelling module can name IS what the bare name means there (Modules §3), so the one
   ## struct or enum of that name in a module it cannot name must not answer for it below.
   if qh.n == 0 and brand_named_here(decls, src, s, n, nmod) { return 0 - 1 }
+  ## The name is the program's own type of ANOTHER kind, so no declaration of this kind answers it.
+  own : Option(usize) = own_over_prelude(decls, src, s, n)
+  match own {
+    Some(oi) => {
+      if usize(deref(decl_get(decls, oi)).kind) != k { return 0 - 1 }
+      return i64(oi)
+    }
+    None => {}
+  }
   ## No lowering module published (sema's `check`, an early pass): the historical answer, so the
   ## checker's own located diagnostic speaks rather than this layout reject. Ranking above still
   ## used the spelling module (#1734).
@@ -1090,6 +1187,9 @@ type_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   if hits <= 1 { return res }
   bi := binding_type_idx(decls, src, nm.s, nm.n, k)
   if bi >= 0 { return bi }
+  ## (5b) The base prelude is available everywhere (Stdlib §1): a bare `Option` that nothing on the chain
+  ## declares or binds is the prelude's, not that of an unrelated module.
+  if prel >= 0 { return prel }
   ## (6) At least one candidate is `pub`. §3 makes a `pub` declaration reachable from anywhere
   ## THROUGH A PATH, so a reference that reaches here MAY be a legitimate qualified one whose head
   ## was lost before the query: the parser keeps only the last segment of a qualified VALUE path, and
@@ -1195,7 +1295,8 @@ binding_type_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usi
 ## compatibility fallback is not safe for a VARIANT lookup, because an absent variant becomes -1
 ## and is emitted as a real discriminant. Keep the broad resolver unchanged, but make this seam
 ## fail-loud before `variant_index` can turn the ambiguity into a value. A module-qualified span,
-## an in-scope candidate, or a §4.1 binding is already enough identity and stays accepted.
+## an in-scope candidate, a §4.1 binding or the prelude's own declaration (`type_decl_ranked`'s 5b) is
+## already enough identity and stays accepted.
 enum_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   type_ref_ambiguous(decls, src, s, n, DECL_KIND_ENUM)
 }
@@ -1211,6 +1312,7 @@ type_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   th := _fnv_name(src, nm.s, nm.n)
   mut hits := 0
   mut best := 0 - 1
+  mut prelude_has := false
   mut j := lni_lo(decls, cnt, th)
   je := lni_hi(decls, cnt, th)
   while j < je {
@@ -1222,10 +1324,11 @@ type_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
         hits = hits + 1
         r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
         if r > best { best = r }
+        if r < 0 and type_prelude_answers(src, s, d.mod_start, d.mod_len) { prelude_has = true }
       }
     }
   }
-  if hits <= 1 or best >= 0 { return false }
+  if hits <= 1 or best >= 0 or prelude_has { return false }
   binding_type_idx(decls, src, nm.s, nm.n, usize(k)) < 0
 }
 
@@ -6011,6 +6114,105 @@ qualified_decl_near := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, nm : L
     }
   }
   0 - 1
+}
+
+## The program's own type or type alias that the name `[s, s+n)` means where it is written, when the base
+## prelude declares a type of that name too; `None` when the prelude does not, or when nothing of the
+## program's answers. A path means the module it names (Modules §2), a bare name the nearest declaration on
+## the writer's chain (Modules §3); the prelude comes after both, whatever KIND of type either is. A resolver
+## that looks for one kind would otherwise find no struct `Option` in `zed::Option` and take the prelude's
+## enum. An alias of another module's type (`Option := zed::Option`) is followed to it.
+pub own_over_prelude := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  own_over_prelude_in(decls, src, s, n, 0)
+}
+own_over_prelude_in := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, depth : usize) -> Option(usize) {
+  none := Option(usize).None
+  if STDLIB_MODS_N == 0 or n == 0 or depth > 4 or ast::span_is_synthetic(s) { return none }
+  cnt := rt::vec_len(deref(decls))
+  nm := name_tail(src, s, n)
+  th := _fnv_name(src, nm.s, nm.n)
+  jce := lni_hi(decls, cnt, th)
+  mut prelude_has := false
+  mut hits : usize = 0
+  mut jc := lni_lo(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc += 1
+    if not lni_skip(decls, cnt, i, th) {
+      d := deref(decl_get(decls, i))
+      if not d.is_fn and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+        if module_is_prelude(src, d.mod_start, d.mod_len) { prelude_has = true } else { hits += 1 }
+      }
+    }
+  }
+  if not prelude_has or hits == 0 { return none }
+  mut best : i64 = 0
+  mut found : Option(usize) = none
+  qh := type_path_head(src, s, n)
+  if qh.n != 0 {
+    mut qi := qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_STRUCT, DECL_KIND_ENUM)
+    if qi < 0 { qi = qualified_decl_near(decls, src, s, nm, qh, DECL_KIND_VALUE, DECL_KIND_VALUE) }
+    if qi >= 0 { found = Option(usize).Some(usize(qi)) }
+  } else {
+    ## what the writing module itself binds the name to: `Option := zed::Option`, `(Option, …) := zed`
+    mut bi := binding_type_idx(decls, src, nm.s, nm.n, usize(DECL_KIND_STRUCT))
+    if bi < 0 { bi = binding_type_idx(decls, src, nm.s, nm.n, usize(DECL_KIND_ENUM)) }
+    if bi >= 0 {
+      bd := deref(decl_get(decls, usize(bi)))
+      if module_is_prelude(src, bd.mod_start, bd.mod_len) { return none }
+      return Option(usize).Some(usize(bi))
+    }
+    nmod := type_naming_at(src, s)
+    jc = lni_lo(decls, cnt, th)
+    while jc < jce {
+      i := lni_at(decls, cnt, jc)
+      jc += 1
+      if not lni_skip(decls, cnt, i, th) {
+        d := deref(decl_get(decls, i))
+        if not d.is_fn and streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+          r := type_mod_rank_in(src, d.mod_start, d.mod_len, nmod)
+          if r > best {
+            best = r
+            found = Option(usize).Some(i)
+          }
+        }
+      }
+    }
+  }
+  match found {
+    Some(i) => {
+      d := deref(decl_get(decls, i))
+      if module_is_prelude(src, d.mod_start, d.mod_len) { return none }
+      if d.kind == DECL_KIND_VALUE and d.arity == 0 {
+        ## the alias's right-hand side: a plain name or path, or the head of a type application
+        mut rs := d.ret_ts
+        mut rl := d.ret_tl
+        if rl == 0 and d.alias_tl != 0 {
+          bh := base_type_name(src, d.alias_ts, d.alias_tl)
+          rs = bh.s
+          rl = bh.n
+        }
+        if rl != 0 {
+          to : Option(usize) = own_over_prelude_in(decls, src, rs, rl, depth + 1)
+          match to {
+            Some(ti) => { return to }
+            None => {}
+          }
+          ## a type the prelude has no name for, or the prelude's own under the program's name
+          rq := type_path_head(src, rs, rl)
+          if rq.n != 0 {
+            ti := qualified_decl_near(decls, src, rs, name_tail(src, rs, rl), rq, DECL_KIND_STRUCT, DECL_KIND_ENUM)
+            if ti < 0 { return none }
+            td := deref(decl_get(decls, usize(ti)))
+            if module_is_prelude(src, td.mod_start, td.mod_len) { return none }
+            return Option(usize).Some(usize(ti))
+          }
+        }
+      }
+      return found
+    }
+    None => { return none }
+  }
 }
 
 ## Module-exact enum lookup for a qualified generic TYPE ARGUMENT. This is intentionally separate
