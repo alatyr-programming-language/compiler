@@ -9738,8 +9738,9 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   }
   ## A str's `.ptr` is always an EXTERNAL byte address (a string literal or an arena allocation), never
   ## an element address of an IR-laid-out array: reading it is safe and the stride concern does not
-  ## apply. A general view's `.ptr` stays refused until stride agreement is proved (#1734).
-  if fl == 3 and str_at((src + fs), 3) == "ptr" and vw.utf8 {
+  ## apply. Another view's `.ptr` is the address of its first element, and leaves as such an address may
+  ## (`ib_view_ptr_agreed`, #1734).
+  if fl == 3 and str_at((src + fs), 3) == "ptr" and (vw.utf8 or ib_view_ptr_agreed(vw)) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
   }
@@ -11071,6 +11072,12 @@ ib_stride_agreed := fn(stride : usize) -> bool { stride == 1 or stride == 8 }
 ## The same for an array element or field whose address leaves, and for one read through a pointer: not of
 ## `bool` (`ib_arr_read_agreed`).
 ib_elem_agreed := fn(stride : usize, ty : Kty) -> bool { ib_stride_agreed(stride) and not kty_is_bool(ty) }
+## The same for the address a view starts at: of scalar elements every reader steps and extends alike, so not of
+## signed bytes either (`ib_elem_addr_agreed`).
+ib_view_ptr_agreed := fn(vw : IbView) -> bool {
+  if not ib_ek_eq(vw.ek, IbEK.EkScalar) or not ib_elem_agreed(vw.stride, vw.ty) { return false }
+  vw.stride == 8 or sgn_eq(vw.sg, Sgn.SgU)
+}
 ## May the address of ONE element leave: as `ib_elem_agreed`, and not a signed byte's, which a legacy
 ## `deref(p)` does not extend by its sign.
 ib_elem_addr_agreed := fn(ap : IbArrAt) -> bool {
