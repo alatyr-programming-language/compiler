@@ -3002,6 +3002,287 @@ f := fn(v : Box(u64)) -> u64 { return v.id() }
 main := fn() -> u64 { return f(mk(u64, 1)) }
 EOF
 }
+## #2297 (Declarations §6.1): an inner declaration hides the outer name inside its own scope only. In a function
+## the shared IR does not build for them (it holds a float), the twins trap at the inner declaration (133, wasm
+## 134) when the hidden local is still used or has another type; the last three rows hide one harmlessly.
+issue2297_inner_local_of_other_type_held_test() {
+  held_program issue2297_if 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_if_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_if_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_loop 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  loop { k : u64 = 40
+ x = k
+ break }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_loop_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  loop { k : u64 = 40
+ x = k
+ break }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_loop_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  loop { k : u64 = 40
+ x = k
+ break }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_while 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  while x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_while_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  while x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_while_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  while x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_match 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  e : Option(u64) = Option.Some(3)
+ match e { Some(v) => { k : u64 = 40
+ x = k }
+ None => {} }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_match_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  e : Option(u64) = Option.Some(3)
+ match e { Some(v) => { k : u64 = 40
+ x = k }
+ None => {} }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_match_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  e : Option(u64) = Option.Some(3)
+ match e { Some(v) => { k : u64 = 40
+ x = k }
+ None => {} }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_value_if 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut z : u64 = 0
+  x : u64 = if z == 0 { k : u64 = 40
+    k } else { 0 }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_value_if_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut z : u64 = 0
+  x : u64 = if z == 0 { k : u64 = 40
+    k } else { 0 }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_for_variable 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 36
+  for k in 1..3 { x += u64(k) }
+  if k == 2.0 { x + 3 } else { 1 }
+}
+EOF
+  held_program issue2297_for_variable_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 36
+  for k in 1..3 { x += u64(k) }
+  if k == 2.0 { x + 3 } else { 1 }
+}
+EOF
+  held_program issue2297_for_variable_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 36
+  for k in 1..3 { x += u64(k) }
+  if k == 2.0 { x + 3 } else { 1 }
+}
+EOF
+  held_program issue2297_read_in_loop 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  mut i : u64 = 0
+  while i < 2 { x += k
+   if i == 0 { k : u64 = 38
+     x += k }
+   i += 1 }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_read_in_loop_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  mut i : u64 = 0
+  while i < 2 { x += k
+   if i == 0 { k : u64 = 38
+     x += k }
+   i += 1 }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_read_in_loop_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  mut i : u64 = 0
+  while i < 2 { x += k
+   if i == 0 { k : u64 = 38
+     x += k }
+   i += 1 }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_same_type 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if f == 2.0 { x + k } else { 1 }
+}
+EOF
+  held_program issue2297_same_type_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if f == 2.0 { x + k } else { 1 }
+}
+EOF
+  held_program issue2297_same_type_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if f == 2.0 { x + k } else { 1 }
+}
+EOF
+  held_program issue2297_parameter 42 x86_64 wasm <<'EOF'
+f := fn(k : f64) -> u64 {
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+main := fn() -> u64 { f(2.0) }
+EOF
+  held_program issue2297_parameter_twins 133 aarch64 riscv64 <<'EOF'
+f := fn(k : f64) -> u64 {
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+main := fn() -> u64 { f(2.0) }
+EOF
+  held_program issue2297_siblings 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if x == 40 { k : u64 = 2
+   x += k }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_not_read_again 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = k
+  if x == 2 { k : u64 = 40
+   x += k }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_parameter_not_read_again 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+f := fn(k : u64, g : f64) -> u64 {
+  mut x : u64 = k
+  if x == 2 { k : u64 = 40
+   x += k }
+  if g == 2.0 { x } else { 1 }
+}
+main := fn() -> u64 { f(2, 2.0) }
+EOF
+}
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
   run_twins_panic issue2287_panic_targets 'no way on'
@@ -22474,6 +22755,7 @@ issue1860_local_beside_module_mut_held_test
 issue2422_default_reads_its_module_held_test
 issue2382_nearer_binding_held_test
 issue2379_generic_namesake_types_held_test
+issue2297_inner_local_of_other_type_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has

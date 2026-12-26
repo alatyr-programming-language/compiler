@@ -16185,6 +16185,8 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
         mut r : Option(UfcsBind) = Option(UfcsBind).None
         match st {
           Stmt::Assign(ans, anl, v, _nx) => {
+            ## the name of the statement itself: a declaration's sees what it hides (#2297)
+            if ans == ts and anl == tn { return Option(UfcsBind).Some(cur) }
             r = ufcs_scope_expr(v, ts, tn, cur, src)
             cur = ufcs_scope_decl(ans, anl, v, ts, tn, cur, src)
           }
@@ -16197,6 +16199,7 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
             if not ufcs_found(r) { r = ufcs_scope_arms(mah, ts, tn, cur, src) }
           }
           Stmt::For(fns, fnl, lo, hi, fb, _nx) => {
+            if fns == ts and fnl == tn { return Option(UfcsBind).Some(cur) }
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
             if not ufcs_found(r) { r = ufcs_scope_expr(hi, ts, tn, cur, src) }
             if not ufcs_found(r) { r = ufcs_scope_stmts(fb, ts, tn, ufcs_scope_hide(fns, fnl, ts, tn, cur, src), src) }

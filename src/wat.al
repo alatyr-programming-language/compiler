@@ -6932,6 +6932,10 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
             if nested and ast::assign_is_decl(src, ns, nl) and lower_ctx::names_module_data(decls, src, ns, nl) {
               push_str(sb, "    (unreachable) (; unsupported: block-local declaration shadowing a module binding (#1502) ;)\n")
             }
+            ## #2297 — one local per name: the declaration would write over the one it hides
+            if nested and lower::shadow::hides_live_local(decls, src, fn_head, ns, nl, lower::shadow::Inner.Local, true) {
+              push_str(sb, "    (unreachable) (; unsupported: a block-local declaration hides a local that is still used (#2297) ;)\n")
+            }
             ## #1692 — a write to a scalar `out`/`in out` parameter cannot reach the caller's place here.
             if (not ast::assign_is_decl(src, ns, nl)) and wat_param_out_scalar(params_head, src, ns, nl, decls) {
               push_str(sb, "    (unreachable) (; unsupported: write to a scalar out/in-out parameter, no place passing (#1692) ;)\n")
@@ -7690,6 +7694,11 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
           Stmt::For(fns, fnl, flo, fhi, fb, nx) => {
             ## RANGE `for i in lo..hi { … }`: `i` is a WASM local (name_local_index). i := lo; `(block (loop …))`
             ## exits (br_if 1) when i >= hi (SIGNED, x86 parity via setl); body; i += 1; `(br 0)` back-edge.
+            ## null-ok: an iterable `For` has no upper bound and carries a null Expr link (ast.al)
+            fby := if unchecked bitcast(usize, fhi) == 0 { lower::shadow::Inner.Item } else { lower::shadow::Inner.Index }
+            if lower::shadow::hides_live_local(decls, src, fn_head, fns, fnl, fby, true) {
+              push_str(sb, "    (unreachable) (; unsupported: a `for` variable hides a local that is still used (#2297) ;)\n")
+            }
             if unchecked bitcast(usize, fhi) == 0 {
               ## ITERABLE `for x in <arr/slice-view> { … }`: `x` binds each ELEMENT. `x` is a WASM local
               ## (name_local_index); a hidden index rides the NEXT local (var-slot+1 — the local scan reserves
