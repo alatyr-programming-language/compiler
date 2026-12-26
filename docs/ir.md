@@ -1308,6 +1308,11 @@ through it (§3.7). The signature is written with the generic's type parameters
 A function's own signature, the text after the `=` of `h := inc`, keeps the types it is written with. What a
 plain function refuses in such a call (a float, a capture, a narrow view) an instance refuses too (#2531).
 
+**Slice 26 (a view of `T`).** A `Slice(T)` parameter or result of an instance is the view a plain function's is
+(§3.7), at any element the builder takes a view of, and a caller reads such a result as one
+(`s := as_slice(u64, ptr(v))`, then `s[0]`). An element narrower than a word stays refused on both sides:
+the legacy path steps such an instance's view by the word (#2532).
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
