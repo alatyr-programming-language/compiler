@@ -1528,17 +1528,17 @@ check_trap_names() {
 # writes nothing extra. On the parent compiler fd 97 receives nothing.
 # From IR slice 1c a function the shared IR builds is selected from its IR on the twins, where every
 # signedness is sema's and no emitter decides one by shape, so the legacy aarch64 emitter reports only
-# the functions it still emits. The probe's `main` calls a slice variadic (`v(1, 2)`, outside what the
-# builder takes) so the builder refuses it and the legacy emitter's report stays exercised. It was a
-# fixed array until slice 3c, an enum local until slice 4a and a float local until slice 8: the
+# the functions it still emits. The probe's `main` holds an atomic operation, which the builder does
+# not take, so the builder refuses it and the legacy emitter's report stays exercised. It was a fixed
+# array until slice 3c, an enum local until slice 4a, a float local until slice 8, then a slice variadic: the
 # anchor must name a construct no landed slice builds, and moves to a later slice's construct when one
 # lands.
 check_sign_census() {
   local d="$T/sign_census" rc
   mkdir -p "$d"
-  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w := v(1, 2)' '  a : i64 = f()' \
+  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)' '  a : i64 = f()' \
     '  x : i64 = (0 - 7) % 9' '  q := a / 7' '  u : u64 = 5' '  if u < 3 { return 1 }' '  if x < 0 { return 42 }' '  7' '}' \
-    'v := fn(xs : ...u64) -> u64 { u64(xs.len()) }' > "$d/p.al"
+    'mut HELD : u64 = 0' > "$d/p.al"
   "$CC" "$d/p.al" > "$d/x86.s" 2>/dev/null 97> "$d/x86.rows"; rc=$?
   "$CC" aarch64 "$d/p.al" > /dev/null 2>/dev/null 97> "$d/a64.rows"
   "$CC" "$d/p.al" > "$d/x86_closed.s" 2>/dev/null
@@ -8694,16 +8694,16 @@ main := fn() -> i64 {
   return 42
 }
 AL
-  ## `defer` keeps the called function on the legacy emitter, which has no convention for an array result: no
+  ## The atomic operation keeps the called function on the legacy emitter, which has no convention for an array result: no
   ## caller may read one from it, directly or through another function.
   cat > "$d/ir_array_result_legacy_callee.al" <<'AL'
-note := fn() { q : u64 = 1 }
-w3 := fn(b : u64) -> [u64; 3] { defer note(); [b, b + 1, b + 2] }
+mut HELD : u64 = 0
+w3 := fn(b : u64) -> [u64; 3] { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); [b, b + 1, b + 2] }
 main := fn() -> u64 { a : [u64; 3] = w3(3); a[0] * 10 + a[2] + 7 }
 AL
   cat > "$d/ir_array_result_legacy_forward.al" <<'AL'
-note := fn() { q : u64 = 1 }
-w3 := fn(b : i8) -> [i8; 3] { defer note(); [b, 1, b] }
+mut HELD : u64 = 0
+w3 := fn(b : i8) -> [i8; 3] { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); [b, 1, b] }
 v3 := fn(b : i8) -> [i8; 3] { w3(b) }
 main := fn() -> u64 { a : [i8; 3] = v3(20); u64(a[0]) + u64(a[1]) + u64(a[2]) + 1 }
 AL
@@ -11336,8 +11336,8 @@ issue324_nested_array_param_test() {
 
 ## #1992: an `f32` in memory is four bytes to the shared IR and an `f64` to the legacy emitter, so a type
 ## that holds one never crosses between them, wherever its declaration breaks a line (Grammar §2.4: a
-## newline after `:=` does not end the line, and one before it continues it). `l_*` calls the slice-variadic
-## `count`, so it is legacy-emitted; `i_*` is IR-built, or legacy with every place it shares.
+## newline after `:=` does not end the line, and one before it continues it). `l_*` holds an atomic
+## operation, so it is legacy-emitted; `i_*` is IR-built, or legacy with every place it shares.
 ir_f32_decl_lines_test() {
   local d="$T/ir_f32_decl_lines" k decl
   local E2E_TEST="$d"
@@ -11354,9 +11354,9 @@ ir_f32_decl_lines_test() {
       tab_next) decl=$'M\t:=\t\n\tstruct\t{ v\n : f32, n : u64 }' ;;
     esac
     printf '%s\n' "$decl" \
-      'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
-      'l_take := fn(m : M) -> f32 { if count(1) != 1 { return 0.0 }  m.v + 1.0 }' \
-      'l_give := fn(a : f32) -> M { M(v = a, n = count(1, 2)) }' \
+      'mut HELD : u64 = 0' \
+      'l_take := fn(m : M) -> f32 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); m.v + 1.0 }' \
+      'l_give := fn(a : f32) -> M { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); M(v = a, n = 2) }' \
       'i_take := fn(a : f32) -> f32 { l_take(M(v = a, n = 3)) }' \
       'i_give := fn(a : f32) -> M { M(v = a, n = 9) }' \
       'i_read := fn(a : f32) -> f32 { m := l_give(a)  m.v }' \
@@ -11364,7 +11364,7 @@ ir_f32_decl_lines_test() {
       '  if i_take(4.0) != 5.0 { return 1 }' \
       '  if i_read(2.5) != 2.5 { return 2 }' \
       '  if l_take(i_give(1.5)) != 2.5 { return 3 }' \
-      '  if count(1) != 1 { return 4 }' \
+      '  if HELD != 3 { return 4 }' \
       '  m := i_give(0.5)' \
       '  if m.v != 0.5 or m.n != 9 { return 5 }' \
       '  42' \
@@ -11375,8 +11375,8 @@ ir_f32_decl_lines_test() {
 F :=
   enum { A
     (f32), B }
-count := fn(xs : ...u64) -> u64 { u64(xs.len()) }
-l_s := fn(m : F) -> f32 { if count(1) != 1 { return 0.0 }  match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
+mut HELD : u64 = 0
+l_s := fn(m : F) -> f32 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
 i_c := fn(a : f32) -> f32 { l_s(F.A(a)) }
 main := fn() -> u64 { if i_c(4.0) == 5.0 { return 42 }  1 }
 EOF
@@ -11438,8 +11438,8 @@ EOF
     '}' > "$d/legacy_float_ro_cell.al"
   run_x86 legacy_float_ro_cell 42
   ## `area` has an IR-built copy and a legacy one, and the legacy one cannot read the payload `r`. With no
-  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `count` takes a slice-variadic,
-  ## so its caller `l_area` is legacy: there the operation is refused.
+  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `l_area` holds an
+  ## atomic operation, so it is legacy: there the operation is refused.
   local shape='Shape := enum { Circle(f32), Empty }
 area := fn(s : Shape) -> f32 { match s { Circle(r) => { r * r * 3.0 }; Empty => { 0.0 } } }
 twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
@@ -11447,8 +11447,8 @@ twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
     'main := fn() -> u64 { if twice(Shape.Circle(2.0)) == 24.0 { return 42 }  1 }' > "$d/legacy_float_copy_unused.al"
   run_x86 legacy_float_copy_unused 42
   printf '%s\n' "$shape" \
-    'count := fn(xs : ...u64) -> u64 { u64(xs.len()) }' \
-    'l_area := fn(s : Shape) -> u64 { if count(1) != 1 { return 2 }  if twice(s) == 24.0 { return 42 }  1 }' \
+    'mut HELD : u64 = 0' \
+    'l_area := fn(s : Shape) -> u64 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if twice(s) == 24.0 { return 42 }  1 }' \
     'main := fn() -> u64 { l_area(Shape.Circle(2.0)) }' > "$d/legacy_float_copy_used.al"
   build_reject_has legacy_float_copy_used "does not read this expression as a floating-point value at $d/legacy_float_copy_used.al:2:"
 }
