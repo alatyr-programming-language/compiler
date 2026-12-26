@@ -1,7 +1,7 @@
 ## Epic #1992 — a struct with a field that is a view of bytes, made and read on both sides of a call: every
 ## reader steps the run by the byte (Types §6.4), whichever emitter built the struct. `rd_a` and `mk_a` hold an
 ## atomic operation, which the shared IR does not build.
-## expect: run 42
+## expect(x86_64): run 42
 R := struct { v : Slice(u8), n : usize }
 mut HELD : u64 = 0
 sum := fn(v : Slice(u8)) -> usize {
