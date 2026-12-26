@@ -10613,7 +10613,7 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   ## an element address of an IR-laid-out array: reading it is safe and the stride concern does not
   ## apply. A general view's `.ptr` is read where every emitter agrees on the element stride (#1734,
   ## `ib_vel_agreed`).
-  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_vel_agreed(IbVEl(ty = vw.ty, sg = vw.sg, stride = vw.stride, es = vw.es, en = vw.en, utf8 = vw.utf8)) {
+  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_vel_agreed(ib_view_el(vw)) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
   }
@@ -11769,7 +11769,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
           vwo : Option(IbView) = ib_view_place(bp, a, pl)
           match vwo {
             Some(vw) => {
-              if ib_vel_agreed(IbVEl(ty = vw.ty, sg = vw.sg, stride = vw.stride, es = vw.es, en = vw.en, utf8 = vw.utf8)) {
+              if ib_vel_agreed(ib_view_el(vw)) {
                 fn_set_deref_whole(ib_b_f(bp))
                 return ib_addr_frame(bp, a, e, wf)
               }
