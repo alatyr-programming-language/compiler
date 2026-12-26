@@ -196,6 +196,7 @@ aarch64	test/ir41_ret_folded_field.al	run/133	#1724
 aarch64	test/ir41_ret_nested.al	run/133	#577
 aarch64	test/ir_addr_array_local.al	compile/1	#1811
 aarch64	test/ir_agg_eq_float.al	run/133	#1192
+aarch64	test/ir_agg_eq_nested_ctor.al	run/133	#1192
 aarch64	test/ir_array_param_convert_caller.al	run/133	#1194
 aarch64	test/ir_array_param_legacy_caller.al	run/133	#1194
 aarch64	test/ir_array_param_legacy_copy.al	run/133	#1194
@@ -859,6 +860,7 @@ riscv64	test/ir41_ret_folded_field.al	run/133	#1724
 riscv64	test/ir41_ret_nested.al	run/133	#577
 riscv64	test/ir_addr_array_local.al	compile/1	#1811
 riscv64	test/ir_agg_eq_float.al	run/133	#1192
+riscv64	test/ir_agg_eq_nested_ctor.al	run/133	#1192
 riscv64	test/ir_array_param_convert_caller.al	run/133	#1194
 riscv64	test/ir_array_param_legacy_caller.al	run/133	#1194
 riscv64	test/ir_array_param_legacy_copy.al	run/133	#1194
@@ -1527,6 +1529,7 @@ wasm	test/ir41_ret_folded_field.al	run/134	#1724
 wasm	test/ir41_ret_nested.al	run/134	#1190
 wasm	test/ir_abi_c_view.al	run/134	#1692
 wasm	test/ir_agg_eq_float.al	run/134	#1192
+wasm	test/ir_agg_eq_nested_ctor.al	run/3	#511
 wasm	test/ir_array_param_convert_caller.al	run/134	#1194
 wasm	test/ir_array_param_legacy_caller.al	run/134	#1194
 wasm	test/ir_array_param_legacy_copy.al	run/134	#1194
