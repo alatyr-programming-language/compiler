@@ -1,0 +1,264 @@
+## selfhost::lower::recv — THE RECEIVER'S FUNCTION AMONG NAMESAKES (#2379). Two modules may each declare a
+## generic type of one name and a function of one name on it (`Box(T)` and `id(T, b : Box(T))` in `b` and in
+## `z`). `v.id()` is the function whose first parameter is the type of `v` (Functions §1.4, FN-7), and that
+## type is a declaration, not a text. The resolvers of `lower.al` compare the text, so the function declared
+## last answered for every such type. `collect_program` asks here before any instance is collected or checked:
+## the call is written out with the path of the function it means, and all that follows reads that path.
+##
+## A CHILD module under MOD-12: a name it does not import is `lower.al`'s own, through the ancestor chain.
+arg_p := ast::arg_p
+param_p := ast::param_p
+(Arg, Decl, Expr, Param, Stmt) := ast
+(CSpan, arg_expr_at, var_name_span) := lower_ctx
+(base_type_name, typearg_at) := lower_layout
+
+## The type of a receiver as text: its span, and the generic call whose declared result it is, when the type
+## arguments in it are that callee's own parameters. `n == 0`: not read.
+RecvTy := struct { s : usize, n : usize, call : Option(ptr(Expr)) }
+recv_ty_none := fn() -> RecvTy { RecvTy(s = 0, n = 0, call = Option(ptr(Expr)).None) }
+recv_ty_at := fn(s : usize, n : usize) -> RecvTy { RecvTy(s = s, n = n, call = Option(ptr(Expr)).None) }
+
+## The type of the receiver `e` in the function `fill_program` is walking: a parameter's, a local's
+## annotation, or the one its initialiser has; a call's declared result; a field's declared type. Pointers
+## stay in the span (`type_behind_ptrs` takes them off).
+recv_ty_of := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, a : rt::Arena, depth : usize) -> RecvTy {
+  if depth > 8 { return recv_ty_none() }
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if ast::span_is_synthetic(s) { return recv_ty_none() }
+      b : Option(UfcsBind) = ufcs_scope_body(FILL_FN_BODY, FILL_FN_TAIL, s, n, src)
+      match b {
+        Some(x) => {
+          match x {
+            UfcsBind::Outer => {
+              p := recv_full_in(e, Option(ptr(mut Stmt)).None, FILL_FN_PARAMS, decls, src, a)
+              recv_ty_at(p.s, p.n)
+            }
+            UfcsBind::Typed(ts, tn) => { recv_ty_at(ts, tn) }
+            UfcsBind::Init(v) => { recv_ty_of(v, decls, src, ms, ml, a, depth + 1) }
+            UfcsBind::Unread => { recv_ty_none() }
+          }
+        }
+        None => { recv_ty_none() }
+      }
+    }
+    Expr::Call(cs, cl, na, ah) => {
+      mut ci := generic_decl_of(decls, src, cs, cl, ms, ml, na, ah, a)
+      if ci < 0 { ci = resolve_callee_idx(decls, src, cs, cl, ms, ml) }
+      if ci < 0 { return recv_ty_none() }
+      d := deref(lower_ctx::decl_get(decls, usize(ci)))
+      mut c := Option(ptr(Expr)).None
+      if d.is_generic { c = Option(ptr(Expr)).Some(e) }
+      RecvTy(s = d.ret_ts, n = d.ret_tl, call = c)
+    }
+    Expr::StructLit(cs, cl, nf, fh) => { recv_ty_at(cs, cl) }
+    Expr::Field(b, fs, fl) => {
+      r := recv_ty_of(b, decls, src, ms, ml, a, depth + 1)
+      if r.n == 0 { return r }
+      t := lower_layout::type_behind_ptrs(src, r.s, r.n)
+      h := base_type_name(src, t.s, t.n)
+      p := lower_layout::type_path_whole(src, h.s, h.n)
+      f := field_type_span(decls, src, p.s, p.n, fs, fl, a)
+      RecvTy(s = f.s, n = f.n, call = r.call)
+    }
+    Expr::AddrOf(x) => { recv_ty_of(x, decls, src, ms, ml, a, depth + 1) }
+    Expr::Deref(x) => { recv_ty_of(x, decls, src, ms, ml, a, depth + 1) }
+    Expr::Unchecked(x) => { recv_ty_of(x, decls, src, ms, ml, a, depth + 1) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { recv_ty_none() }
+  }
+}
+
+## The declaration that the first value parameter of the generic `i` has the type of, when a call of `nargs`
+## values can leave all its type arguments out. None for any other declaration.
+omitted_self_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, nargs : usize, a : rt::Arena) -> Option(usize) {
+  none := Option(usize).None
+  d := deref(lower_ctx::decl_get(decls, i))
+  if not d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.arity <= nargs { return none }
+  if d.arity != nargs + tparam_count(decls, i64(i), src, a) { return none }
+  match self_param(src, d) {
+    Some(pq) => {
+      pm := deref(param_p(pq))
+      lower_layout::type_head_decl(decls, src, pm.ts, pm.tl)
+    }
+    None => { none }
+  }
+}
+## The first value parameter of `d`.
+self_param := fn(src : ptr(u8), d : Decl) -> Option(ptr(mut Param)) {
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) != "type" { return p }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  p
+}
+
+## The functions a call of the name `nm` with `nargs` values may mean, seen from the receiver type `rd`
+## (the index of its declaration + 1, 0 = not known): the one on that type, how many there are, and
+## whether two of them are on two types of one name, or on one that shares its name with `rd`.
+Namesakes := struct { hit : usize, hits : usize, twins : bool }
+namesakes_of := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : CSpan, nargs : usize, rd : usize, a : rt::Arena) -> Namesakes {
+  mut r := Namesakes(hit = 0, hits = 0, twins = false)
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, nm.s, nm.n)
+  je := dni_hi(cnt, th)
+  mut j := dni_lo(cnt, th)
+  mut first : usize = 0
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if dnh_skip(cnt, i, th) == false {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if d.is_generic and d.arity > nargs and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
+        match omitted_self_decl(decls, src, i, nargs, a) {
+          Some(x) => {
+            if rd == x + 1 { r.hit = i; r.hits += 1 }
+            if first == 0 { first = x + 1 }
+            if one_name(decls, src, first, x + 1) or one_name(decls, src, rd, x + 1) { r.twins = true }
+          }
+          None => {}
+        }
+      }
+    }
+  }
+  r
+}
+## Are `x` and `y` (index + 1, 0 = none) two declarations of one name?
+one_name := fn(decls : ptr(rt::Vec), src : ptr(u8), x : usize, y : usize) -> bool {
+  if x == 0 or y == 0 or x == y { return false }
+  dx := deref(lower_ctx::decl_get(decls, x - 1))
+  dy := deref(lower_ctx::decl_get(decls, y - 1))
+  lower_ctx::streq(src, dx.name_start, dx.name_len, dy.name_start, dy.name_len)
+}
+
+## The call `e`, a method or a bare name with its type arguments left out, written out with the path of the
+## function its receiver's type decides, when functions of that name are on two types of one name. The type
+## arguments are written too where the receiver's type spells plain ones. A receiver whose type cannot be read
+## is refused: any of them would be a guess. A name the calling module binds is no guess for a plain call.
+pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
+  cp := call_parts(e)
+  if not cp.is_call or cp.na == 0 or cp.cl == 0 or driver::d_colon_pos(src, cp.cs, cp.cl) >= 0 { return }
+  a := deref(mar)
+  nm := CSpan(s = cp.cs, n = cp.cl)
+  if not namesake_any(decls, src, nm, cp.na) { return }
+  r := recv_ty_of(arg_expr_at(cp.ah, 0, a), decls, src, ms, ml, a, 0)
+  mut rd : usize = 0
+  if r.n != 0 { match lower_layout::type_head_decl(decls, src, r.s, r.n) { Some(x) => { rd = x + 1 }; None => {} } }
+  nk := namesakes_of(decls, src, nm, cp.na, rd, a)
+  if not nk.twins { return }
+  own := generic_decl_of(decls, src, cp.cs, cp.cl, ms, ml, cp.na, cp.ah, a)
+  if nk.hits == 1 {
+    if own == i64(nk.hit) and ret_call_target(decls, src, cp.cs, cp.cl, cp.na, cp.ah, a) == own { return }
+    if write_namesake(e, cp, r, nk.hit, decls, src, ms, ml, mar) { return }
+  }
+  method := cp.cs != 0 and str_at((src + cp.cs - 1), 1) == "."
+  if nk.hits > 1 or (not method and bare_callee_own(decls, src, cp.cs, cp.cl, ms, ml, own)) { return }
+  if rd == 0 and r.n != 0 and recv_ty_builtin(src, r) { return }
+  refuse_namesake(src, cp.cs, cp.cl)
+}
+## Is there a generic of the name `nm` that takes more than `nargs`?
+namesake_any := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : CSpan, nargs : usize) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, nm.s, nm.n)
+  je := dni_hi(cnt, th)
+  mut j := dni_lo(cnt, th)
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if dnh_skip(cnt, i, th) == false {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if d.is_generic and d.arity > nargs and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) { return true }
+    }
+  }
+  false
+}
+## Is the receiver type a builtin scalar or `str`, which no program type shares a name with?
+recv_ty_builtin := fn(src : ptr(u8), r : RecvTy) -> bool {
+  t := lower_layout::type_behind_ptrs(src, r.s, r.n)
+  nm := str_at((src + t.s), t.n)
+  lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "bool" or nm == "char" or nm == "str"
+}
+## Rewrite `e` to call the generic `gi` by its path. False, and `e` as it was, when the path does not lead back
+## to `gi`.
+write_namesake := fn(e : ptr(Expr), cp : CallParts, r : RecvTy, gi : usize, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) -> bool {
+  a := deref(mar)
+  d := deref(lower_ctx::decl_get(decls, gi))
+  q := callee_path_text(src, d, mar)
+  mut nn := cp.na
+  mut hd := cp.ah
+  match recv_targs(d, r, cp.ah, decls, src, mar) {
+    Some(h) => { nn = d.arity; hd = Option(ptr(mut Arg)).Some(h) }
+    None => {}
+  }
+  if generic_decl_of(decls, src, q.s, q.n, ms, ml, nn, hd, a) != i64(gi) { return false }
+  if ret_call_target(decls, src, q.s, q.n, nn, hd, a) != i64(gi) { return false }
+  ast::synth_origin_mark(q.s, cp.cs)
+  set_expr(e, Expr.Call(q.s, q.n, nn, hd))
+  true
+}
+## The arguments `ah` behind the type arguments of `d` that the receiver type `r` spells, or None when the type
+## parameters do not all lead, or one is not read, or is no plain name (`fill_targ_plain`).
+recv_targs := fn(d : Decl, r : RecvTy, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) -> Option(ptr(mut Arg)) {
+  none := Option(ptr(mut Arg)).None
+  a := deref(mar)
+  mut xs : usize = 0
+  mut xn : usize = 0
+  match self_param(src, d) { Some(pq) => { pm := deref(param_p(pq)); xs = pm.ts; xn = pm.tl }; None => { return none } }
+  x := lower_layout::type_behind_ptrs(src, xs, xn)
+  xb := base_type_name(src, x.s, x.n)
+  t := lower_layout::type_behind_ptrs(src, r.s, r.n)
+  tb := base_type_name(src, t.s, t.n)
+  mut head := none
+  mut tail := none
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) != "type" { break }
+        mut us : usize = 0
+        mut un : usize = 0
+        match ufcs_param_tpos(src, x.s, x.n, pm.ns, pm.nl) {
+          Some(tp) => {
+            match r.call {
+              Some(c) => { g := generic_call_ret_targ(c, tp, xb.s, xb.n, decls, src, a); us = g.s; un = g.n }
+              None => { g := typearg_at(src, tb.s, tb.n, tp); us = g.s; un = g.n }
+            }
+          }
+          None => { return none }
+        }
+        if un == 0 or not fill_targ_plain(decls, src, us, un) { return none }
+        th := base_type_name(src, us, un)
+        tv := node_ptr(Expr, deref(mar), mk_expr(deref(mar), Expr.Var(th.s, th.n)))
+        h := mk_arg(deref(mar), Arg(e = tv, next = none))
+        match tail {
+          Some(tq) => { told := deref(arg_p(tq)); set_arg(deref(mar), tq, Arg(e = told.e, next = Option(ptr(mut Arg)).Some(h))) }
+          None => { head = Option(ptr(mut Arg)).Some(h) }
+        }
+        tail = Option(ptr(mut Arg)).Some(h)
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  match tail {
+    Some(tq) => { told := deref(arg_p(tq)); set_arg(deref(mar), tq, Arg(e = told.e, next = ah)) }
+    None => {}
+  }
+  head
+}
+refuse_namesake := fn(src : ptr(u8), cs : usize, cl : usize) {
+  lower_show_src_line(src, cs)
+  lower_layout::ll_show_str("selfhost: the call `")
+  lower_layout::ll_show_span(src, cs, cl)
+  lower_layout::ll_show_str("` on the source line above has a receiver whose type is not read here.\n")
+  panic("selfhost: functions of this name are declared on two types of one name, and the receiver's type decides between them (Functions §1.4) - bind the receiver with its type (`v : m::Box(u64) = …`), or write the function's path (`m::f(v)`)")
+}

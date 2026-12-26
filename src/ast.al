@@ -949,6 +949,21 @@ pub param_array_by_place := fn(pm : Param) -> bool { pm.pmode == 4 }
 pub param_has_default := fn(pm : Param, src : ptr(u8)) -> bool {
   pm.pmode == 0 and pm.pps != 0 and (src + pm.ts).str_at(pm.tl) != "ptr"
 }
+## #2422 — is the default `e` the call of a function of its own that `driver::d_lift_defaults` makes of it?
+pub default_is_lifted := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Call(cs, cl, n, ah) => { n == 0 and span_is_synthetic(cs) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## #2422 — is the declaration named at `ns` such a function? Its result is a default, which a call passes to a
+## parameter, so it is judged as an argument is and not as a written result.
+pub fn_is_lifted_default := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  nl > 6 and span_is_synthetic(ns) and (src + ns).str_at(6) == "__dflt"
+}
 pub param_any := fn(h : Option(ptr(mut Param))) -> bool { match h { Some(_q) => { true }; None => { false } } }
 pub param_at := fn(h : Option(ptr(mut Param)), msg : str) -> ptr(mut Param) {
   match h { Some(q) => { q }; None => { panic(msg) } }

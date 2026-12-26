@@ -5652,7 +5652,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           while n > 0 { n -= 1 ; push_str(sb, "  ldr x") ; push_int(sb, n) ; push_str(sb, ", [sp], #16\n") }
           push_str(sb, "  bl ") ; a64_emit_lambda_label(sb, src, td.mod_start, td.mod_len, td.name_start) ; push_str(sb, "\n")
         }
-      } else if not a64_callee_defined(decls, src, cs, cl, a) {
+      } else if not a64_callee_defined(decls, src, cs, cl, a) or lower::callee_is_no_fn(decls, src, cs, cl) {
         ## The trap NAMES what it could not resolve (slice 0's rule, and #979 B): wasm already writes the
         ## callee here, while a bare "undefined/builtin callee" left 398 of the family's 623 rows
         ## unattributable — the triage in scripts/sites_triage.sh could only describe the wasm third.
@@ -7617,6 +7617,10 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             if (not stmt_same(list_head, body_head)) and ast::assign_is_decl(src, ns, nl) and lower_ctx::names_module_data(decls, src, ns, nl) {
               push_str(sb, "  brk #0 // unsupported: block-local declaration shadowing a module binding (#1502)\n")
             }
+            ## #2297 — one frame slot per name: the declaration would write over the local it hides
+            if (not stmt_same(list_head, body_head)) and lower::shadow::hides_live_local(decls, src, body_head, ns, nl, lower::shadow::Inner.Local, false) {
+              push_str(sb, "  brk #0 // unsupported: a block-local declaration hides a local that is still used (#2297)\n")
+            }
             isslit := expr_is_struct_lit(v)
             iselit := expr_is_enum_lit(v)
             isalit := ex_is_array_lit(v)
@@ -8638,6 +8642,11 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
           Stmt::For(fns, fnl, flo, fhi, fb, nx) => {
             ## RANGE `for i in lo..hi { … }`: `i` lives at its frame slot (a64_local_off). i := lo; loop while
             ## i < hi (SIGNED, x86 parity via setl); body; i += 1; back-edge.
+            ## null-ok: an iterable `For` has no upper bound and carries a null Expr link (ast.al)
+            fby := if unchecked bitcast(usize, fhi) == 0 { lower::shadow::Inner.Item } else { lower::shadow::Inner.Index }
+            if lower::shadow::hides_live_local(decls, src, body_head, fns, fnl, fby, false) {
+              push_str(sb, "  brk #0 // unsupported: a `for` variable hides a local that is still used (#2297)\n")
+            }
             if unchecked bitcast(usize, fhi) == 0 {
               ## ITERABLE `for x in <arr/slice-view> { … }`: `x` binds each ELEMENT. `x` lives at its frame slot
               ## (voff); a hidden index rides the NEXT reserved word (voff+8 — the local scan reserves TWO words
