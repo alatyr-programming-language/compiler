@@ -9136,7 +9136,31 @@ main := fn() -> i32 {
   done
   run_x86 nested_narrow_glob 42
   run_x86 nested_narrow_inout 42
-  for p in ret arg ptr deep f32 image gf32 inner const out elem args empty store two byval float path among; do
+  ## An element of a module-level array of enums from a call, a parameter, an `if` and a `match`: the
+  ## element's own words, with the elements and values beside it unchanged (the shape was refused before).
+  printf '%s\n' 'E := enum { N, A(u64, u64), B(u64) }
+mut before : u64 = 5
+mut GE := [E.A(1, 2), E.N, E.B(3)]
+mut after : u64 = 6
+mk := fn(n: u64) -> E { if n == 0 { return E.N } return E.B(n) }
+put := fn(i: u64, v: E) -> u64 { GE[i] = v
+  return 0 }
+val := fn(i: u64) -> u64 { match GE[i] { E::N => { return 100 } E::A(n, m) => { return n + m } E::B(n) => { return n + 50 } } }
+main := fn() -> u64 {
+  mut i : u64 = 1
+  GE[i] = mk(9)
+  if val(0) != 3 or val(1) != 59 or val(2) != 53 { return 1 }
+  put(i, E.A(4, 5))
+  if val(0) != 3 or val(1) != 9 or val(2) != 53 { return 2 }
+  GE[i] = if after == 6 { E.A(20, 1) } else { E.N }
+  if val(0) != 3 or val(1) != 21 or val(2) != 53 { return 3 }
+  GE[2] = match before { 5 => E.B(8); _ => E.N }
+  if val(0) != 3 or val(1) != 21 or val(2) != 58 { return 4 }
+  GE[0] = mk(0)
+  if val(0) != 100 or val(1) != 21 or before != 5 or after != 6 { return 5 }
+  return 42
+}' > "$d/nested_narrow_enumarr.al"
+  for p in ret arg ptr deep f32 image gf32 inner const out elem args empty store two byval float path among enumarr; do
     run_x86 "nested_narrow_$p" 42
     r=0; "$CC" x86-legacy -o "$d/$p.leg" "$d/nested_narrow_$p.al" > "$d/$p.log" 2>&1 && "$d/$p.leg" || r=$?
     [ "$r" = 42 ] || { echo "FAIL nested_narrow_$p: x86-legacy answered $r, want 42"; fail=1; }
@@ -14697,14 +14721,13 @@ run global_struct_array_elem_write 42
 ## variants, const and runtime index, a CONST array, a generic element and @repr(u8) pinned discriminants.
 run global_enum_array_rw 42
 run global_enum_array_disc_repr 42
-## the shapes that stay FAIL-LOUD rather than take one word from mid-element: an element in VALUE position,
-## a call/by-ref/global-element/if-match RHS, and `for x in GE`.
+## the shapes that stay FAIL-LOUD rather than take one word from mid-element: an element in VALUE position (a
+## global element as the right-hand side included), and `for x in GE`.
 build_reject_has global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 check_reject_has global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has wat global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has aarch64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has riscv64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
-build_reject_has global_enum_array_call_rhs_reject "module-level ENUM-element array GLOBAL"
 build_reject_has global_enum_array_for_in_reject "for x in <ENUM-element ARRAY GLOBAL>"
 run_x86 float_hex_value 42
 run float_global 42
