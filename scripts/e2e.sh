@@ -7798,8 +7798,8 @@ issue2367_first_arm_false_held_test() {
   rm -rf "$d"
   mkdir -p "$d" || { echo "FAIL issue2367_first_arm_false_held_test: scratch"; fail=1; return; }
   cat > "$d/issue2367_first_arm_false.al" <<'EOF'
-## Comptime §8.2: the condition of a `comptime if` is the value of the arm its `match` selects. The legacy
-## emitters ask only whether the first arm matches, so a first arm of `false` picks the other branch (#2367).
+## Comptime §8.2: the condition of a `comptime if` is the value of the arm its `match` selects. A first
+## arm of `false` used to pick the other branch, since only whether that arm matches was asked (#2367).
 S := struct { a : u64 }
 other := fn(T : type, v : T) -> u64 {
   comptime if (match typeinfo(T) { Struct(_) => false; _ => true }) { return 1 } else { return 2 }
@@ -7831,7 +7831,7 @@ issue2373_member_name_held_test() {
   mkdir -p "$d" || { echo "FAIL issue2373_member_name_held_test: scratch"; fail=1; return; }
   cat > "$d/issue2373_member_name.al" <<'EOF'
 ## Comptime §8.3: `f.name` in a `comptime for` is the member's name, in a local, a comparison and an argument.
-## The legacy x86_64 emitter reads it as an empty `str` (#2373).
+## The legacy x86_64 emitter used to read it as an empty `str` (#2373).
 P := struct { x : u64, y : u64, neg : i64, k : u64 }
 E := enum { A, B(u64), Cd }
 len_of := fn(s : str) -> u64 { u64(s.len) }
@@ -7880,8 +7880,8 @@ issue2371_nested_comptime_for_held_test() {
   rm -rf "$d"
   mkdir -p "$d" || { echo "FAIL issue2371_nested_comptime_for_held_test: scratch"; fail=1; return; }
   cat > "$d/issue2371_nested_comptime_for.al" <<'EOF'
-## Comptime §8.3: a `comptime for` inside another one leaves the outer variable at its own member. The legacy
-## x86_64 emitter reads it as the inner one (#2371).
+## Comptime §8.3: a `comptime for` inside another one leaves the outer variable at its own member. The
+## legacy x86_64 emitter used to read it as the inner one (#2371).
 In := struct { a : u64, b : u64 }
 Out := struct { p : In, n : u64 }
 pairs := fn(T : type, v : T) -> u64 {
