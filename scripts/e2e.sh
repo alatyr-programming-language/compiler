@@ -8092,7 +8092,8 @@ AL
 
 ## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
 ## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
-## `ir_run_mixed` a float keeps `leg` and its like on the legacy emitter: both sides of a call must agree.
+## `ir_run_mixed` a float keeps `leg` and its like on the legacy emitter: both sides of a call must agree. So `sum2`
+## and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results cross.
 ir_run_result_test() {
   local d="$T/ir_run_result"
   rm -rf "$d"
@@ -8237,7 +8238,7 @@ AL
   run_x86 ir_tuple_result 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
-  check_ir_took ir_run_mixed divmod bytes4 bytes9 nine sum2 sumb
+  check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
   run_x86 ir_byte_result 42
   check_ir_took ir_byte_result build b16 sb relay fwd one viab main
   run_x86 ir_word_array_result 42
@@ -10823,7 +10824,8 @@ issue1835_runtime_range_test() {
 ## reassigned array local declared without `: [T; N]` (`mut v := [u64(0), u64(0)]`) has no element type
 ## or count to read and is refused (the parent moved one word: 40 and 0 where 42 is due), and so is a
 ## reassignment whose declaration in effect cannot be told apart from a same-named lambda parameter
-## (#1844 tracks copying both), including one written on its own line of a parameter list. A
+## (#1844 tracks copying both), including one written on its own line of a parameter list; that one is the legacy
+## emitter's, and the shared IR builds it (#1992), so `decl_unknown*` are refused under `x86-legacy` and answer 42. A
 ## `[u64; 2]` local that reuses the frame slot of an earlier, out-of-scope `[u8; 16]` of the same name is
 ## refused by the legacy emitter, rather than copied into a block laid out for the other array (#1847; it
 ## answered 2). The shared IR gives each array its own object and builds the program (#1819), so
@@ -11067,7 +11069,7 @@ issue1809_deref_arr_refusals_test() {
     '}' > "$d/bool_local.al"
   for n in bool_global bool_local struct_elem narrow_reassign named_len named_len_reassign expr_len inferred_reassign inferred_reassign_idx decl_unknown decl_unknown_param_line decl_unknown_param_list shared_slot attr_byte_reassign arm_reassign arm_named; do
     src="$d/$n.al"; out="$d/$n.out"; err="$d/$n.err"
-    if [ "$n" = shared_slot ] || [ "$n" = arm_reassign ]; then "$CC" x86-legacy -o "$out" "$src" >/dev/null 2>"$err"; got=$?
+    if [ "$n" = shared_slot ] || [ "$n" = arm_reassign ] || [[ "$n" == decl_unknown* ]]; then "$CC" x86-legacy -o "$out" "$src" >/dev/null 2>"$err"; got=$?
     else "$CC" -o "$out" "$src" >/dev/null 2>"$err"; got=$?; fi
     if [ "$got" = 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build succeeded, want a located reject"; fail=1; continue; fi
     if [ -e "$out" ]; then echo "FAIL issue1809_deref_arr_refusals($n): rejected but left an output artifact"; fail=1; continue; fi
@@ -11098,8 +11100,9 @@ issue1809_deref_arr_refusals_test() {
     then echo "ok   issue1809_deref_arr_refusals(arm_reassign, $n): refused, located"
     else echo "FAIL issue1809_deref_arr_refusals(arm_reassign, $n): rc=$got, want a located reject and no output"; fail=1; fi
   done
-  # comment-before-colon cases now compile successfully (#1859 fix), and the shared IR builds shared_slot and arm_reassign:
-  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr shared_slot arm_reassign; do
+  # comment-before-colon cases now compile successfully (#1859 fix), and the shared IR builds shared_slot, arm_reassign and
+  # decl_unknown*, whose store goes to the binding in scope:
+  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr shared_slot arm_reassign decl_unknown decl_unknown_param_line decl_unknown_param_list; do
     src="$d/$n.al"; out="$d/$n.out"
     "$CC" -o "$out" "$src" >/dev/null 2>&1
     if [ $? != 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build failed, want exit 42"; fail=1; continue; fi
