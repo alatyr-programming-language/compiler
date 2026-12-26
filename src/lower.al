@@ -67,7 +67,7 @@ ecallee_is := ast::ecallee_is
 (emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_packed_assign, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
-(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
+(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
 ## The FRAME-SLOT COLLECTOR (`src/lower/collect_slots.al`) — a CHILD module under MOD-12, imported by
 ## BARE NAME so its 43 call sites are unchanged and the boundary stays `@inline`-transparent.
 (collect_loop_body, collect_slots, collect_value_slots) := collect_slots
@@ -86,7 +86,7 @@ ecallee_is := ast::ecallee_is
 ## The x86_64 selector over the SHARED IR (`src/lower/isel.al`, `docs/ir-slice-1.md` §4, slice 1d) — a
 ## CHILD module, reached whenever `X86_IR_SELECT` is on: the default since the slice-9 flip (#980);
 ## `alatyr x86-legacy` turns it off (owner decision D5).
-(x86_emit_path, x86_isel_try_inst, x86_isel_plan, X86Emit, x86fn_selected, x86fn_row, x86fn_done, x86_legacy_copy_begin, x86_legacy_copy_end, x86_legacy_copies_end) := isel
+(x86_emit_path, x86_isel_try_inst, x86_isel_plan, x86_array_ptr_words, X86Emit, x86fn_selected, x86fn_row, x86fn_done, x86_legacy_copy_begin, x86_legacy_copy_end, x86_legacy_copies_end) := isel
 ## COMPILE-TIME FOLDING (`src/lower/ctfold.al`) — a CHILD module under MOD-12. It is NOT called
 ## `comptime`: `comptime` is a KEYWORD, so `(…) := comptime` is a parse error, and a submodule named
 ## after it could never be imported by bare name (measured — see the file's header).
@@ -18447,18 +18447,36 @@ pub fixed_array_return_span := fn(src : ptr(u8), ts : usize, tl : usize) -> CSpa
 ## The name offset of the call whose result the statement being emitted discards; 0 before the first one.
 mut DISCARDED_CALL : usize = 0
 
+## Is the fixed array `[s, s+n)` one scalar in one word (`[u64; 1]`), which the legacy emitter returns in `%rax` and
+## reads back right? Not at `i8` and `bits8`: it packs the local the caller binds, and reads another byte.
+array_is_one_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  if parse_arr_len(src, s, n) != 1 { return false }
+  ae := array_elem_span(src, s, n)
+  bu := brand_underlying(decls, src, ae.s, ae.n)
+  es := if bu.n != 0 { bu.s } else { ae.s }
+  en := if bu.n != 0 { bu.n } else { ae.n }
+  t := str_at((src + es), en)
+  if scalar_type_name(t) { return t != "i8" }
+  if t == "bool" or t == "char" or t == "bits16" or t == "bits32" or t == "bits64" { return true }
+  if en > 4 and str_at((src + es), 4) == "ptr(" { return true }
+  enum_decl_of(decls, src, es, en) >= 0 and lower_layout::enum_max_arity(decls, src, es, en, a) == 0
+}
+
 ## #1992: refuse, at the source line of the call `cs`, a fixed-array result this emitter would receive as one scalar
 ## word. The named direct calls classify an array result (`fixed_array_ret_call`, `fixed_array_byte_return_len`). A
 ## call through a function value, a generic instance and an `@inline` expansion do not, so the array local kept the
 ## word as its address. `<ts,tl>` is the declared result, of which the parser may keep only the `[`. Nobody reads the
-## result of a call that is a statement (`DISCARDED_CALL`), so one that comes back in registers is let through.
-refuse_array_result := fn(src : ptr(u8), cs : usize, ts : usize, tl : usize) {
+## result of a call that is a statement (`DISCARDED_CALL`), so one that comes back in registers is let through. An
+## array of one word is that word, and is read right.
+refuse_array_result := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ts : usize, tl : usize, in_rax : bool, a : rt::Arena) {
   rs := fixed_array_return_span(src, ts, tl)
   if rs.n == 0 { return }
+  if fixed_array_byte_return_len_span(src, rs.s, rs.n) == 1 or in_rax and array_is_one_scalar(decls, src, rs.s, rs.n, a) { return }
   if cs == DISCARDED_CALL {
     if fixed_array_byte_return_len_span(src, rs.s, rs.n) >= 1 { return }
     ae := array_elem_span(src, rs.s, rs.n)
-    if parse_arr_len(src, rs.s, rs.n) <= RETREG_COUNT and scalar_type_name(str_at((src + ae.s), ae.n)) { return }
+    ew : usize = if scalar_type_name(str_at((src + ae.s), ae.n)) { 1 } else if is_view_type(src, ae.s, ae.n) { 2 } else { 0 }
+    if ew != 0 and parse_arr_len(src, rs.s, rs.n) * ew <= RETREG_COUNT { return }
   }
   lower_show_src_line(src, cs)
   panic("selfhost: the call on the source line above returns a fixed array through a function value, a generic instance or an `@inline` function, and this backend has no array result convention for it (Types 6.4) - call a plain named function, or return a struct that holds the array")
@@ -18466,11 +18484,12 @@ refuse_array_result := fn(src : ptr(u8), cs : usize, ts : usize, tl : usize) {
 
 ## #1992: refuse to take the address of function `di` at `at` when its result is a fixed array. Nothing at a call
 ## through a value names the callee once the value came out of a field, an element, a branch or another name, so a
-## refusal at the call alone would leave those calls with one word of the array.
-refuse_array_fn_address := fn(decls : ptr(rt::Vec), src : ptr(u8), di : i64, at : usize) {
+## refusal at the call alone would leave those calls with one word of the array. An array of one word is right.
+refuse_array_fn_address := fn(decls : ptr(rt::Vec), src : ptr(u8), di : i64, at : usize, a : rt::Arena) {
   if di < 0 { return }
   d := deref(lower_ctx::decl_get(decls, usize(di)))
-  if fixed_array_return_span(src, d.ret_ts, d.ret_tl).n == 0 { return }
+  rs := fixed_array_return_span(src, d.ret_ts, d.ret_tl)
+  if rs.n == 0 or array_is_one_scalar(decls, src, rs.s, rs.n, a) { return }
   lower_show_src_line(src, at)
   panic("selfhost: the function used as a value on the source line above returns a fixed array, and a call through a function value has no array result convention on this backend (Types 6.4) - call the function by its name, or return a struct that holds the array")
 }
@@ -19027,6 +19046,49 @@ sret_ret_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::
 ## emission (`agg_alloc`), so the reservation must ask what the emission asks — and it does.
 call_needs_sret_dst := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
   sret_ret_call(e, decls, src, a) or gen_ret_sret_span(e, decls, src, a).n != 0
+}
+
+## The words of the tuple or enum of more than seven words that the call `e` answers through the caller's hidden
+## pointer, else 0: the shapes `call_needs_sret_dst` does not name (#1992).
+unread_run_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+  cp := call_parts(e)
+  if not cp.is_call { return 0 }
+  ci := ret_call_target(decls, src, cp.cs, cp.cl, cp.na, cp.ah, a)
+  mut rs := CSpan(s = 0, n = 0)
+  if ci >= 0 {
+    d := deref(lower_ctx::decl_get(decls, usize(ci)))
+    rs = CSpan(s = d.ret_ts, n = d.ret_tl)
+  } else {
+    rs = ind_call_ret_span(e, decls, src, a)
+    if rs.n == 0 { rs = ind_call_ret_tuple(e, src, a) }
+  }
+  if rs.n == 0 { return 0 }
+  mut w : usize = 0
+  if type_span_is_tuple(src, rs.s, rs.n) {
+    w = tuple_words(src, rs.s, rs.n)
+  } else {
+    bn := base_type_name(src, rs.s, rs.n)
+    if enum_decl_of(decls, src, bn.s, bn.n) >= 0 { w = 1 + enum_type_payload_words(decls, src, rs.s, rs.n, a) }
+  }
+  if w >= 8 { w } else { 0 }
+}
+## Emit `e`, whose aggregate result nobody reads, and push its first word. A result the callee writes through the
+## hidden pointer goes to a block of the aggregate pool, given back after the call.
+emit_unread_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  ov := cx.sret_call
+  ov_next := cx.agg_next
+  rw := unread_run_words(e, cx.decls, cx.src, a)
+  if rw != 0 {
+    cx.sret_call = agg_alloc_words(cx, rw)
+  } else if call_needs_sret_dst(e, cx.decls, cx.src, a) {
+    cx.sret_call = agg_alloc(cx)
+  } else {
+    emit_gas(e, sb, cx, a, nl)
+    return
+  }
+  emit_gas(e, sb, cx, a, nl)
+  cx.sret_call = ov
+  cx.agg_next = ov_next
 }
 
 ## Is `e` a `Call` to a fn returning a WIDE enum (disc + payload > 7 words, SRET)? The caller allocates
@@ -22976,7 +23038,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
     ## FN-6 — a reference to a LIFTED lambda as a value: push its code pointer `leaq
     ## <module>__lam<fnpos>(%rip)`. Calling it is the existing indirect-call path (`call *%rax`).
     Expr::FnRef(fnpos, fms, fml) => {
-      refuse_array_fn_address(cx.decls, cx.src, lam_idx_by_fnpos(cx.decls, fnpos), fnpos)
+      refuse_array_fn_address(cx.decls, cx.src, lam_idx_by_fnpos(cx.decls, fnpos), fnpos, a)
       push_str(sb, "  leaq ")
       emit_mangled_def(sb, cx.src, fms, fml, fnpos, 0)
       push_str(sb, "(%rip), %rax\n  pushq %rax\n")
@@ -23015,7 +23077,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         else { mcv = module_const_value(cx.decls, cx.src, s, n) }
       }
       if isfv {
-        refuse_array_fn_address(cx.decls, cx.src, resolve_callee_idx(cx.decls, cx.src, fvs, fvn, cx.mod_s, cx.mod_l), s)
+        refuse_array_fn_address(cx.decls, cx.src, resolve_callee_idx(cx.decls, cx.src, fvs, fvn, cx.mod_s, cx.mod_l), s, a)
         push_str(sb, "  leaq ")
         emit_mangled_call(sb, cx.src, fvs, fvn, cx.mod_s, cx.mod_l, cx.decls)
         push_str(sb, "(%rip), %rax\n  pushq %rax\n")
@@ -24575,7 +24637,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         cx.call_cidx = -1
         cx.sret_call = 0
         dvr := ind_call_ret_span(e, cx.decls, cx.src, a)
-        refuse_array_result(cx.src, cs, dvr.s, dvr.n)
+        refuse_array_result(cx.decls, cx.src, cs, dvr.s, dvr.n, true, a)
         ## FLOAT ARGUMENT CLASS (FN-6 / SysV): the `dyn` type's own signature says which user arguments
         ## are `f64`/`f32` and so must ride %xmm rather than a GPR.
         cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
@@ -24602,17 +24664,18 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       if fvslot >= 0 {
         cx.call_cidx = -1
         fvr := ind_call_ret_span(e, cx.decls, cx.src, a)
-        refuse_array_result(cx.src, cs, fvr.s, fvr.n)
+        refuse_array_result(cx.decls, cx.src, cs, fvr.s, fvr.n, true, a)
         ## FLOAT ARGUMENT CLASS (FN-6 / SysV): an `f64`/`f32` parameter of the fn VALUE takes an SSE
         ## register. Without the mask every argument rode a GPR while the callee (a real fn with real
         ## float params) read %xmm — right only by accident, when %xmm0 still held the value from the
         ## argument's own load. The mask is 0 for an all-integer / unresolvable fn value → unchanged.
         cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+        fv_sh := if cx.sret_call >= 0 { 1 } else { 0 }
         emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
         push_str(sb, "  movq -")
         push_int(sb, (fvslot + 1) * 8)
         push_str(sb, "(%rbp), %rax\n  call *%rax\n")
-        emit_call_cleanup(sb, nargs)
+        emit_call_cleanup_shift(sb, nargs, fv_sh)
         ## FLOAT RETURN CLASS (FN-6 / SysV) — the fn-value local/param dual of the two sites above: an
         ## `f64`/`f32`-returning fn value leaves its result in %xmm0. Without this the value stack
         ## captured %rax (a silent 0 for every consumer that was not itself a float operation).
@@ -24787,6 +24850,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         mut nvals := if impl_pay { nargs } else { nargs - ntpc }
         mut eff_tpi := if impl_pay { 0 - 1 } else { i64(tpi) }
         cx.call_cidx = gi
+        gc_sh := if cx.sret_call >= 0 { 1 } else { 0 }
         emit_call_args(args_head, eff_tpi, tpi2, tpi3, nvals, sb, cx, nl)
         push_str(sb, "  call ")
         ## the instance label `<defining-module>__<fn>__<typetag>`: take the module + bare name
@@ -24801,11 +24865,11 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## …plus the per-signature suffix when `gd` is one of a GENERIC OVERLOAD SET (#472).
         emit_generic_sig_suffix(sb, cx.decls, cx.src, gd, deref(cx.mar))
         push_str(sb, "\n")
-        emit_call_cleanup(sb, nvals)
+        emit_call_cleanup_shift(sb, nvals, gc_sh)
         ## a declared `[u8; N]` is classified like that of a named function; a `-> T` bound to an array is not
         if fixed_array_byte_return_len_span(cx.src, gd.ret_ts, gd.ret_tl) < 1 {
           gr := generic_result_span(cx.src, gd, i64(tpi), tpi2, tpi3, ta, ta2, ta3)
-          refuse_array_result(cx.src, cs, gr.s, gr.n)
+          refuse_array_result(cx.decls, cx.src, cs, gr.s, gr.n, false, a)
         }
         if callee_returns_float(cx.decls, cx.src, gi) {
           push_str(sb, "  movq %xmm0, %rax\n  pushq %rax\n")
@@ -24825,7 +24889,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       inl_ci := inline_callee_idx(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l)
       if inl_ci >= 0 and var_ci < 0 and cx.inl_tmp >= 0 {
         ind := deref(lower_ctx::decl_get(cx.decls, usize(inl_ci)))
-        refuse_array_result(cx.src, cs, ind.ret_ts, ind.ret_tl)
+        refuse_array_result(cx.decls, cx.src, cs, ind.ret_ts, ind.ret_tl, false, a)
         emit_inline_call(inl_ci, args_head, sb, cx, a, nl)
         return
       }
@@ -24876,12 +24940,22 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         }
         return
       }
+      ## #1992: an IR-built callee writes a fixed array of more than seven words through the hidden pointer of a
+      ## wide struct result. No emitter below reads such a result, so this call discards it: it takes a block of
+      ## the aggregate pool (`agg_pool_fit` widens a short pool), given back after the call.
+      ov_wa := cx.sret_call
+      wa_next := cx.agg_next
+      wa_w := x86_array_ptr_words(cx.decls, cx.src, ret_call_target(cx.decls, cx.src, cs, cl, nargs, args_head, a))
+      if cx.sret_call < 0 and wa_w != 0 { cx.sret_call = agg_alloc_words(cx, wa_w) }
+      sc_shp := if cx.sret_call >= 0 { 1 } else { 0 }
       emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
+      cx.sret_call = ov_wa
+      cx.agg_next = wa_next
       push_str(sb, "  call ")
       emit_mangled_call(sb, cx.src, cs, cl, cx.mod_s, cx.mod_l, cx.decls)
       emit_overload_suffix(sb, cs, cl, args_head, cx, a)
       push_str(sb, "\n")
-      emit_call_cleanup(sb, nargs)
+      emit_call_cleanup_shift(sb, nargs, sc_shp)
       ## a float-returning callee delivers its result in %xmm0 — move it to %rax for the value stack.
       if callee_returns_float(cx.decls, cx.src, cidx2) {
         push_str(sb, "  movq %xmm0, %rax\n  pushq %rax\n")
@@ -29308,16 +29382,7 @@ emit_return_value := fn(rv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCt
     ## The destination is a one-shot temporary (this branch is for a NON-aggregate return, so the
     ## struct is discarded after the call) — reclaim it after the call so a second unbound wide-SRET
     ## call in the same fn reuses the single reserved block instead of overflowing the `imax` pool.
-    ov_sd := cx.sret_call
-    if call_needs_sret_dst(rv, cx.decls, cx.src, a) {
-      ov_next := cx.agg_next
-      cx.sret_call = agg_alloc(cx)
-      emit_gas(rv, sb, cx, a, nl)
-      cx.sret_call = ov_sd
-      cx.agg_next = ov_next
-    } else {
-      emit_gas(rv, sb, cx, a, nl)
-    }
+    emit_unread_value(rv, sb, cx, a, nl)
     push_str(sb, "  popq %rax\n")
   }
   push_str(sb, "  jmp ")
@@ -30825,17 +30890,8 @@ emit_st_expr_stmt := fn(e : ptr(Expr), nx : Option(ptr(mut Stmt)), head : Option
         ## the reclaim the bump pointer advanced past every call and the second unbound call overflowed
         ## the `imax`-sized pool (the "aggregate-value call-arg temp pool overflow" the concrete-only
         ## form of this fix used to hit the moment a fn held two bare wide-SRET calls).
-        if call_needs_sret_dst(e, cx.decls, cx.src, a) {
-          ov := cx.sret_call
-          ov_next := cx.agg_next
-          cx.sret_call = agg_alloc(cx)
-          emit_gas(e, sb, cx, a, nl)
-          cx.sret_call = ov
-          cx.agg_next = ov_next
-        } else {
-          DISCARDED_CALL = call_parts(e).cs
-          emit_gas(e, sb, cx, a, nl)
-        }
+        DISCARDED_CALL = call_parts(e).cs
+        emit_unread_value(e, sb, cx, a, nl)
         push_str(sb, "  popq %rax\n")
       }
     }
@@ -34131,16 +34187,8 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
     ## reaches the discard arm. Publish a destination for a wide-SRET callee here too (#711).
     ## The destination is a one-shot temporary (non-aggregate return → the struct is discarded after
     ## the call) — reclaim it so the single reserved block is reusable, not exhausted per call.
-    ov_sd := cx.sret_call
-    if call_needs_sret_dst(d.value, p.decls, p.src, deref(p.mar)) {
-      ov_next := cx.agg_next
-      cx.sret_call = agg_alloc(ptr(cx))
-      emit_gas(d.value, sb, ptr(cx), deref(p.mar), nl)
-      cx.sret_call = ov_sd
-      cx.agg_next = ov_next
-    } else {
-      emit_gas(d.value, sb, ptr(cx), deref(p.mar), nl)
-    }
+    if d.ret_tl == 0 { DISCARDED_CALL = call_parts(d.value).cs }
+    emit_unread_value(d.value, sb, ptr(cx), deref(p.mar), nl)
     push_str(sb, "  popq %rax\n")
     ## an f64/f32-returning fn delivers its value in %xmm0 (the SSE return register).
     if rfloat { push_str(sb, "  movq %rax, %xmm0\n") }
