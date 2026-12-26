@@ -204,7 +204,10 @@ proj_index_reset := fn(base : usize) {
 proj_name_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize {
   w := bytes((src + s).str_at(n))
   mut h : usize = 1469598103934665603
-  for i in 0..n { h = unchecked { (h ^ usize(w[i])) * 1099511628211 } }
+  for i in 0..n {
+    ## unchecked-ok: the hash is the product modulo 2^64; the wrap is the definition.
+    h = unchecked { (h ^ usize(w[i])) * 1099511628211 }
+  }
   h
 }
 ## Read the projection `[s, s+n)` into the tables and return its entry. A span that is no listed projection
