@@ -1507,7 +1507,7 @@ check_trap_names() {
   [ -f "$src" ] || { echo "MISS global_nested_struct_write: no $src"; fail=1; return; }
   "$CC" aarch64 "$src" > "$out.a64" 2>/dev/null
   "$CC" riscv64 "$src" > "$out.rv" 2>/dev/null
-  "$CC" wat "$E2E_TEST/accept_ann_str_binding.al" > "$out.wat" 2>/dev/null
+  "$CC" wat "$E2E_TEST/enum_str_payload.al" > "$out.wat" 2>/dev/null
   "$CC" aarch64 "$E2E_TEST/ambient_strbuf.al" > "$out.a64b" 2>/dev/null
   "$CC" riscv64 "$E2E_TEST/ambient_strbuf.al" > "$out.rvb" 2>/dev/null
   if grep -q 'brk #0 // unsupported expr StructLit$' "$out.a64" && grep -q 'ebreak # unsupported expr StructLit$' "$out.rv" \
@@ -13642,7 +13642,6 @@ mk := fn(x : u64) -> P { P(a = x, b = 2) }
 ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   _lv() { printf '%s\n%s\n' "$pre" "$2" > "$d/$1.al"; }
   _lv struct_match 'main := fn() -> u64 { k : u64 = 1 ; p : P = loop { break match k { 1 => mk(40) _ => mk(1) } } ; p.a + p.b }'
-  _lv str_field 'main := fn() -> u64 { s : str = loop { break ms(1).s } ; s.len }'
   _lv local_str_field 'main := fn() -> u64 { z0 : f64 = 1.0 ; z : f64 = f64(f32(z0)) ; s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; if z == 1.0 { return s.len } ; 1 }'
   _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
   _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
@@ -13650,7 +13649,7 @@ ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
   _lv field_of_loop 'main := fn() -> u64 { u64((loop { break ms(1) }).s.len) }'
   _lv str_field_store 'main := fn() -> u64 { z0 : f64 = 1.0 ; z : f64 = f64(f32(z0)) ; mut t := S(n = 1, s = "a") ; t.s = loop { break "abcd" } ; if z == 1.0 { return t.s.len } ; 1 }'
   ## `f64(f32(z0))` keeps `main` on the legacy emitter: the shared IR does not build a conversion to `f32`.
-  for n in struct_match str_field local_str_field slice count_first_elem float_beside field_of_loop str_field_store; do
+  for n in struct_match local_str_field slice count_first_elem float_beside field_of_loop str_field_store; do
     ## the refused construct stands on line 5, the first after the shared declarations; the refusal shows it
     line="$(sed -n 5p "$d/$n.al")"
     "$CC" -o "$d/$n.out" "$d/$n.al" >/dev/null 2>"$d/$n.err"; got=$?
@@ -13659,7 +13658,7 @@ ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
     fi
   done
   unset -f _lv
-  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 8 wide loop values are refused at their line"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 7 wide loop values are refused at their line"; else fail=1; fi
 }
 
 ## #2193, #2245, #2246 — value loops one of the two x86_64 emitters does not lower, written here and not in the
@@ -14128,8 +14127,9 @@ AL
   mkdir -p "$d/field_str"
   cat > "$d/field_str/field_str.al" <<'AL'
 ## #2193, #2245, Control Flow §7.2: the `break` value is a `str` field of a local, declared in the loop or
-## outside it. The shared IR builds it; the legacy emitter refuses it (`local_str_field` above).
+## outside it, or of a call's result. The shared IR builds it; the legacy emitter refuses it (`local_str_field` above).
 S := struct { n : u64, s : str }
+ms := fn(x : u64) -> S { S(n = x, s = "pqrr") }
 main := fn() -> u64 {
   a : str = loop {
     t := S(n = 1, s = "abcdef")
@@ -14139,6 +14139,8 @@ main := fn() -> u64 {
   u := S(n = 2, s = "xyz")
   b : str = loop { break u.s }
   if b.len != 3 or bytes(b)[0] != u8(120) { return 2 }
+  c : str = loop { break ms(3).s }
+  if c.len != 4 or bytes(c)[3] != u8(114) { return 3 }
   42
 }
 AL
