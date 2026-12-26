@@ -7,3 +7,6 @@
 - **A fixed array returned through a function value is refused, not misread (#1992).** So is one returned by a
   generic instance at an array type, and by an `@inline` function in a caller the shared IR does not build: the
   compiler names the call instead of answering a wrong value. Call a plain named function, or return a struct.
+- **A slice's own words read right for every element type (#1992).** `s.ptr`, `ptr(s)`, `s.len = n`, `s.ptr = p` and
+  the same through a struct field answer for slices of structs, enums, `str` and slices, where several of them gave a
+  wrong value or crashed.

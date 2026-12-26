@@ -8962,6 +8962,94 @@ AL
   check_ir_took ir_nested_tuple main
 }
 
+## #1992: a view's own words, whatever its element is (Types §7): `q.ptr`, `q.len`, stores to both, `ptr(q)`, an `in out`
+## view, and a view field of a struct. The shared IR binds such a name as the pair, not as the library's struct; what it
+## leaves to the legacy emitter there answered 0 or crashed. A field of narrow elements stays legacy with its reader.
+ir_view_words_test() {
+  local d="$T/ir_view_words"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_words: scratch"; fail=1; return; }
+  cat > "$d/ir_view_words.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+Id := brand(u64)
+first_p := fn(q : Slice(P)) -> u64 { w := deref(q.ptr); w.a * 10 + w.b }
+first_e := fn(q : Slice(E)) -> u64 { p := q.ptr; match deref(p) { E::A(v) => { v }; E::B(v) => { v + 50 } } }
+first_o := fn(q : Slice(Option(u64))) -> u64 { match deref(q.ptr) { Some(v) => { v }; None => { 90 } } }
+first_s := fn(q : Slice(str)) -> u64 { w := deref(q.ptr); u64(w.len) }
+first_f := fn(q : Slice(f64)) -> f64 { deref(q.ptr) }
+first_n := fn(q : Slice(u32)) -> u64 { u64(deref(q.ptr)) }
+next_i := fn(q : Slice(Id)) -> u64 { u64(deref(unchecked (q.ptr + 8))) }
+third := fn(T : type, s : Slice(T)) -> T { p := unchecked (s.ptr + 16); deref(p) }
+cut := fn(s : Slice(P)) -> u64 { mut q := s; q.len = 1; u64(q.len) * 10 + u64(s.len) }
+cut_s := fn(s : Slice(str)) -> u64 { mut q := s; q.len = 1; mut t : u64 = 0; for w in q { t = t + u64(w.len) }; t }
+move := fn(s : Slice(P)) -> u64 { mut q := s; q.ptr = unchecked (q.ptr + 16); q.len = 1; q[0].a }
+main := fn() -> u64 {
+  ps : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 4)]
+  if first_p(ps[0..2]) != 12 { return 1 }
+  if cut(ps[0..2]) != 12 { return 3 }
+  if move(ps[0..2]) != 3 { return 4 }
+  es : [E; 2] = [E.B(7), E.A(8)]
+  if first_e(es[0..2]) != 57 { return 5 }
+  os : [Option(u64); 2] = [Option(u64).Some(6), Option(u64).None]
+  if first_o(os[0..2]) != 6 { return 6 }
+  ss : [str; 2] = ["abc", "defgh"]
+  if first_s(ss[0..2]) != 3 { return 7 }
+  if cut_s(ss[0..2]) != 3 { return 8 }
+  fs : [f64; 2] = [2.5, 1.0]
+  if first_f(fs[0..2]) != 2.5 { return 9 }
+  ns : [u32; 2] = [77, 1]
+  if first_n(ns[0..2]) != 77 { return 10 }
+  is : [Id; 3] = [Id(1), Id(2), Id(3)]
+  if next_i(is[0..3]) != 2 { return 11 }
+  if u64(third(Id, is[0..3])) != 3 { return 12 }
+  return 42
+}
+AL
+  cat > "$d/ir_view_words_place.al" <<'AL'
+P := struct { a : u64, b : u64 }
+R := struct { k : u64, v : Slice(P) }
+N := struct { k : u64, v : Slice(u32) }
+shrink := fn(in out q : Slice(P)) -> u64 { q.len = 1; w := deref(q.ptr); w.a }
+size := fn(p : ptr(Slice(P))) -> u64 { u64(deref(p).len) }
+taken := fn(q : Slice(P)) -> u64 { size(ptr(q)) }
+taken_l := fn(s : Slice(P)) -> u64 { mut q := s; p := ptr(q); q.len = 1; u64(deref(p).len) }
+by_value := fn(r : R) -> u64 { deref(r.v.ptr).b }
+by_ptr := fn(r : ptr(mut R)) -> u64 { p := deref(r).v.ptr; deref(p).b + u64(deref(r).v.len) }
+narrow := fn(r : N) -> u64 { u64(r.v[1]) * 10 + u64(r.v.len) }
+local := fn(s : Slice(P)) -> u64 { mut r := R(k = 1, v = s); w := deref(r.v.ptr); r.v.len = 1; w.a * 10 + u64(r.v.len) }
+restore := fn(s : Slice(P), o : Slice(P)) -> u64 { mut r := R(k = 1, v = s); r.v = o; r.v[0].a * 10 + u64(r.v.len) }
+narrows := fn(s : Slice(u32)) -> u64 { mut n := N(k = 1, v = s); narrow(n) }
+wide := fn() -> u64 {
+  mut ps : [P; 2] = [P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut z : Slice(P) = ps[0..2]
+  if shrink(z) != 3 { return 1 }
+  if z.len != 1 { return 2 }
+  if taken(ps[0..2]) != 2 { return 3 }
+  if taken_l(ps[0..2]) != 1 { return 4 }
+  mut r := R(k = 1, v = ps[0..2])
+  if by_value(r) != 4 { return 5 }
+  if by_ptr(ptr(mut r)) != 6 { return 6 }
+  if local(ps[0..2]) != 31 { return 9 }
+  if restore(ps[0..2], ps[1..2]) != 51 { return 10 }
+  0
+}
+main := fn() -> u64 {
+  ns : [u32; 2] = [7, 9]
+  if narrows(ns[0..2]) != 92 { return 7 }
+  w := wide()
+  if w != 0 { return w }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_view_words 42
+  check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
+  run_x86 ir_view_words_place 42
+  check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide
+  check_ir_left ir_view_words_place narrow narrows
+}
+
 ## #1992: literals no annotation types (Types §9.1): arrays of `str`, structs, enums and pointers, tuples with an enum
 ## in them, and `Option.Some(x)`, whose instance the payload names (Functions §6). The legacy emitter crashes in the
 ## first program.
@@ -18139,6 +18227,7 @@ ir_byte_fn_arrays_test
 ir_union_test
 ir_run_result_test
 ir_untyped_literal_test
+ir_view_words_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42
