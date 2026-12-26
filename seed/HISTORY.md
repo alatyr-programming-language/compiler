@@ -2992,6 +2992,32 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.28 -> 0.8.29, PATCH: speed, floating-point values through the shared IR, and corrections; no surface of its own.
 # The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.29 -> 0.8.30   promoted 2026-12-26   seed/alatyr := Stage2
+#
+# WHY: emission. The shared IR now builds functions that never return and a program's own `_start` (#2561,
+# #1992), two of which are the compiler's own: its `_start` and `base::process::exit`.
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 8 hunks, 14 added, 29 removed. One sentence:
+# Read in full, 8 hunks: exactly those two functions, selected from the shared IR instead of the legacy
+# emitter. No callee-saved registers are kept in them, `_start` aligns the stack to 16 bytes, and each ends
+# in `ud2` after a call that does not come back. Nothing else moved.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 3058310 lines.
+# GAS SHA-256 (Stage2): 3ad4d1c15e10be5cbd2b10d40b191adae7c8bffe22579052cf81757d18ca2c71.
+# Stage2 == Stage3 BINARY SHA-256:
+# 38f81817c67efc5eb6d8216645318d64d1e8703ed3079fd1fc1ce9b28e29dac9 (15341688 B).
+# All three answer `alatyr 0.8.30, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.29) SHA-256:
+# a140a2ea2dc8e3a5e0262e1ae4fd04fffd9d89c94499e3b8c6eda1143678a6ff.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (3058310 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.29 -> 0.8.30, PATCH: code generation through the shared IR, and corrections; no surface of its own.
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------
