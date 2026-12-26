@@ -346,8 +346,8 @@
 # #1992, for the types whose layout the IR builder now decides: struct, enum, view and array elements of arrays
 # and views, raw unions, tuples and fixed arrays as parameters and results, function values, slice variadics,
 # aggregates out of `bitcast`, literals without an annotation. Measured natively with this change's own compiler
-# (`scripts/ir_census.sh --gate --targets`), with main b27a3565 merged:
-# corpus 1438 -> 1174, pilots 56 -> 41, refused 318 -> 314; src and lib do not move.
+# (`scripts/ir_census.sh --gate --targets`), with main 7dd723e4 merged:
+# corpus 1438 -> 1175 (two of them are the functions `ir_byte_view_field` holds there by an atomic operation), pilots 56 -> 41, refused 318 -> 314; src and lib do not move.
 #
 # #1992 lane E2, batch 1: `==` over structs and enums, views of aggregates, nested parts of a module global,
 # `defer`, a local bound to a function. Measured on forest (native x86_64) with this change's own compiler
@@ -355,6 +355,6 @@
 # lib 349 -> 334, corpus 1469 -> 1139, pilots 56 -> 54, refused 318 -> 311.
 src=36
 lib=239
-corpus=913
+corpus=915
 pilots=39
 refused=307
