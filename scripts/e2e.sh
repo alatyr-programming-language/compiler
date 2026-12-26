@@ -69,6 +69,8 @@
 #   ALATYR_E2E_FILTER=<sub>    run only rows whose command contains <sub> (iteration; NOT the gate)
 #   ALATYR_E2E_FILTER_FILE=<f> run only rows whose command contains ANY line of <f> (scripts/pre_gate.sh;
 #                              NOT the gate); an unreadable or empty file, or both filters set, fails
+#                              a line `!<sub>` drops the rows containing <sub> instead, and a file of
+#                              such lines alone keeps every other row
 #   ALATYR_E2E_REBUILD=stale   rebuild Stage1 only when older than src//lib/ (iteration)
 #   ALATYR_E2E_TEST_DIR=<dir>  fixture root (default `test/`; used by the self-test)
 #   ALATYR_E2E_RUNTIME_TIMEOUT=<dur>  per-attempt deadline for a child this runner EXECUTES
@@ -103,13 +105,25 @@ JOBS="${ALATYR_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 case "$JOBS" in ''|*[!0-9]*) echo "FAIL: ALATYR_JOBS must be a positive integer, got '$JOBS'"; exit 1 ;; esac
 [ "$JOBS" -ge 1 ] || { echo "FAIL: ALATYR_JOBS must be >= 1, got '$JOBS'"; exit 1; }
 FILTER="${ALATYR_E2E_FILTER:-}"
-FILTER_SUBS=()
+FILTER_SUBS=(); FILTER_ANY=(); FILTER_NOT=()
+## _e2e_filter_keeps ROW -> 0 when the filter file selects ROW: no `!` line is a substring of it, and some
+## other line is, or the file holds `!` lines only.
+_e2e_filter_keeps() {
+  local s
+  for s in ${FILTER_NOT[@]+"${FILTER_NOT[@]}"}; do case "$1" in *"$s"*) return 1 ;; esac; done
+  [ "${#FILTER_ANY[@]}" -gt 0 ] || return 0
+  for s in "${FILTER_ANY[@]}"; do case "$1" in *"$s"*) return 0 ;; esac; done
+  return 1
+}
 if [ -n "${ALATYR_E2E_FILTER_FILE:-}" ]; then
   [ -z "$FILTER" ] || { echo "FAIL: set ALATYR_E2E_FILTER or ALATYR_E2E_FILTER_FILE, not both"; exit 1; }
   [ -r "$ALATYR_E2E_FILTER_FILE" ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' is not readable"; exit 1; }
   mapfile -t FILTER_SUBS < <(grep -v '^[[:space:]]*$' "$ALATYR_E2E_FILTER_FILE")
   [ "${#FILTER_SUBS[@]}" -gt 0 ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' names no substring"; exit 1; }
   FILTER="file:$ALATYR_E2E_FILTER_FILE (${#FILTER_SUBS[@]} substrings)"
+  for _fs in "${FILTER_SUBS[@]}"; do
+    case "$_fs" in '!'?*) FILTER_NOT+=("${_fs#!}") ;; *) FILTER_ANY+=("$_fs") ;; esac
+  done
 fi
 SHARD="${ALATYR_E2E_SHARD:-}"
 SHARD_K=0; SHARD_N=0
@@ -2317,6 +2331,161 @@ EOF
   local E2E_TEST="$T/held_program_issue2279_method_beside_library_name_library"
   cp "$E2E_TEST/prog.al" "$E2E_TEST/issue2279_library_method.al"
   check_ir_took issue2279_library_method main get
+}
+## #455: a qualified call of an overloaded library or module function takes the overload its arguments
+## name. The twins trap on `str` and on the package.
+issue455_qualified_overload_held_test() {
+  held_program issue455_qualified_overload_wrapping_add 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  a : u16 = 65530
+  b := base::num::wrapping_add(a, 10)
+  u64(b) + 38
+}
+EOF
+  held_program issue455_qualified_overload_split_next 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  s := "a,bc,d"
+  mut it := base::str::split(ptr(s), ',')
+  match base::str::next(it) { Some(p) => { u64(p.len) + 41 }; None => { 1 } }
+}
+EOF
+  held_program issue455_qualified_overload_module 42 x86_64 <<'EOF'
+@@ m.al
+pub f := fn(s : str) -> u64 { u64(s.len) }
+pub f := fn(x : u16) -> u64 { u64(x) }
+pub f := fn(x : u64) -> u64 { x + 1 }
+@@ main.al
+main := fn() -> u64 { a : u16 = 20 ; b : u64 = 18 ; m::f(a) + m::f(b) + m::f("abc") }
+EOF
+}
+## #647: an element read straight from a range slice of a narrow array equals the read through a bound slice.
+issue647_direct_slice_index_held_test() {
+  held_program issue647_direct_slice_index_narrow 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  bs : [u16; 4] = [1, 300, 65535, 7]
+  i : usize = 1
+  if bs[1..3][0] != 300 { return 1 }
+  if bs[1..3][i] != 65535 { return 2 }
+  v := bs[1..3]
+  if v[0] != bs[1..3][0] { return 3 }
+  if v[i] != bs[1..3][i] { return 4 }
+  cs : [u32; 4] = [1, 70000, 4294967295, 7]
+  if cs[1..3][0] != 70000 { return 5 }
+  if cs[i..3][i] != 4294967295 { return 6 }
+  ds : [i16; 4] = [1, -300, 9, 7]
+  if ds[1..3][0] != -300 { return 7 }
+  es : [u8; 4] = [1, 200, 255, 7]
+  if es[1..3][i] != 255 { return 8 }
+  42
+}
+EOF
+}
+## #993: a qualified `std::fmt::print` as the whole body of a function without a result, and before a
+## result, prints its arguments.
+issue993_qualified_print_body_held_test() {
+  local d="$T/issue993_qualified_print_body" got
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL issue993_qualified_print_body: scratch"; fail=1; return; }
+  cat > "$d/prog.al" <<'EOF'
+report := fn(total : u64) {
+  std::fmt::print("sum = {}\n", total)
+}
+pair := fn(total : i64, k : u8) {
+  std::fmt::print("pair = {} {}\n", total, k)
+}
+last := fn(total : u64) -> u64 {
+  std::fmt::print("last = {} {}\n", total, total + 1)
+  total
+}
+main := fn() -> u64 { report(10) ; pair(-7, 200) ; last(42) }
+EOF
+  printf 'sum = 10\npair = -7 200\nlast = 42 43\n' > "$d/want"
+  ( cd "$d" && "$CC" -o prog prog.al ) >/dev/null 2>&1 || { echo "FAIL issue993_qualified_print_body: compile/link"; fail=1; return; }
+  _e2e_exec_capture "$d/got" "$d/prog" 2>/dev/null; got=$?
+  if _e2e_runtime_failure issue993_qualified_print_body "$got"; then return; fi
+  if [ "$got" = 42 ] && cmp -s "$d/got" "$d/want"; then echo "ok   issue993_qualified_print_body: exact stdout + 42"
+  else echo "FAIL issue993_qualified_print_body: exit=$got want=42 or stdout mismatch"; fail=1; fi
+}
+## #1756: an argument of the wrong type is refused through a module alias, a nested path and a function
+## alias, as it is through the plain path; the right types pass.
+issue1756_alias_argument_type_held_test() {
+  local d="$T/issue1756_alias_argument_type" c got
+  rm -rf "$d"
+  for c in module_alias nested_path function_alias str_argument; do
+    mkdir -p "$d/$c/src/util" || { echo "FAIL issue1756_alias_argument_type: scratch"; fail=1; return; }
+    echo 'app := Package(version = "0.1.0")' > "$d/$c/package.al"
+    echo 'pub pick := fn(x : u64) -> u64 { x }' | tee "$d/$c/src/util.al" > "$d/$c/src/util/deep.al"
+    printf 'S := struct { a : u64, b : u64 }\nmk := fn() -> S { S(a = 3, b = 4) }\nu := util\npk := util::pick\n' > "$d/$c/src/main.al"
+  done
+  echo 'main := fn() -> u64 { u::pick(mk()) }' >> "$d/module_alias/src/main.al"
+  echo 'main := fn() -> u64 { util::deep::pick(mk()) }' >> "$d/nested_path/src/main.al"
+  echo 'main := fn() -> u64 { pk(mk()) }' >> "$d/function_alias/src/main.al"
+  echo 'main := fn() -> u64 { pk("abc") }' >> "$d/str_argument/src/main.al"
+  for c in module_alias nested_path function_alias str_argument; do
+    ( cd "$d/$c" && "$CC" -o prog package.al ) > "$d/$c/log" 2>&1; got=$?
+    if [ "$got" = 1 ] && grep -q 'type mismatch at line 5 in main' "$d/$c/log"; then echo "ok   issue1756_alias_argument_type($c): refused at line 5"
+    else echo "FAIL issue1756_alias_argument_type($c): rc=$got, want 1 with a type mismatch at line 5 in main"; fail=1; fi
+  done
+  held_program issue1756_alias_argument_type_valid 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ util.al
+pub pick := fn(k : u64, x : u32) -> u64 { u64(x) + k }
+@@ main.al
+pk := util::pick
+u := util
+main := fn() -> u64 { x : u32 = 1 ; pk(1, x) + u::pick(1, 39) }
+EOF
+}
+## #2347: a function alias named like a function of an unrelated module calls its own target.
+issue2347_alias_beside_same_name_held_test() {
+  held_program issue2347_alias_beside_same_name_nested 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m/i.al
+pub foo := fn(x : u64, y : u64) -> u64 { 7 }
+@@ m.al
+pub f := fn(x : u64, y : u64) -> u64 { x + y }
+@@ main.al
+foo := m::f
+main := fn() -> u64 { foo(40, 2) + m::i::foo(1, 1) - 7 }
+EOF
+  held_program issue2347_alias_beside_same_name_sibling 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ a.al
+foo := m::f
+pub go := fn() -> u64 { foo(30, 5) + z::g() }
+@@ z.al
+pub foo := fn(x : u64, y : u64) -> u64 { 7 }
+pub g := fn() -> u64 { foo(1, 2) }
+@@ m.al
+pub f := fn(x : u64, y : u64) -> u64 { x + y }
+@@ main.al
+main := fn() -> u64 { a::go() }
+EOF
+}
+## #2490: a string literal in a value `loop` of a function that also holds a local `fn` value has its bytes
+## in the object. The twins trap on the `fn` value.
+issue2490_string_in_value_loop_held_test() {
+  held_program issue2490_string_in_value_loop_panic 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  mut n : u64 = 42
+  put := fn(v : u64) { if v > 9 { return } }
+  put(10)
+  x := loop {
+    if n == 42 { break n }
+    panic("unreachable")
+  }
+  x
+}
+EOF
+  held_program issue2490_string_in_value_loop_float 42 x86_64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f := fn(v : u64) -> u64 { v * 2 }
+  z : f64 = 0.5
+  y : u64 = loop {
+    t := "xyz"
+    if f(k) == 42 and z < 1.0 { break u64(t.len) + 39 }
+    break 1
+  }
+  y
+}
+main := fn() -> u64 { run(21) }
+EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
@@ -8156,6 +8325,21 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## The dual of `check_ir_took`: the named functions stay on the legacy emitter, so a row that says it crosses the two
+## emitters does. A name that is not a label of the assembly fails too, for it would prove nothing.
+check_ir_left() { # name, fn...
+  local name="$1" asm sel f
+  shift
+  asm="$T/e2e_${name}_left.s"
+  "$CC" x86-ir "$E2E_TEST/$name.al" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-left): emit"; fail=1; return; }
+  sel="$(_ir_selected_names "$asm" "${name}__")"
+  for f in "$@"; do
+    grep -q "^${name}__$f:" "$asm" || { echo "FAIL $name(ir-left): no label of $f"; fail=1; return; }
+    case " $sel" in *" $f "*) echo "FAIL $name(ir-left): $f is selected from the IR"; fail=1; return ;; esac
+  done
+  echo "ok   $name(ir-left): $* on the legacy emitter"
+}
+
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
 ## read by the other. The scratch copy gives each of them an atomic operation, which the shared IR refuses
 ## (a float local and a call of a slice variadic did, until it built them); a
@@ -8569,8 +8753,10 @@ AL
 
 ## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
 ## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
-## `ir_run_mixed` a float keeps `leg` and its like on the legacy emitter: both sides of a call must agree. So `sum2`
-## and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results cross.
+## `ir_run_mixed` an atomic operation keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
+## agree. So `sum2` and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results
+## cross. A legacy caller has no array convention for a function value, a generic instance and an `@inline` function:
+## the `ir_array_result_*` rows hold it at a located refusal.
 ir_run_result_test() {
   local d="$T/ir_run_result"
   rm -rf "$d"
@@ -8620,17 +8806,18 @@ main := fn() -> i64 {
 }
 AL
   cat > "$d/ir_run_mixed.al" <<'AL'
+mut HELD : u64 = 0
 divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
 bytes4 := fn(a : u8) -> [u8; 4] { return [a, 2, 3, 250] }
 bytes9 := fn(a : u8) -> [u8; 9] { return [a, 2, 3, 4, 5, 6, 7, 8, 250] }
 nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
 sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
 sumb := fn(b : [u8; 4]) -> u64 { return u64(b[0]) + u64(b[3]) }
-legt := fn(x : f64) -> (u64, u64) { y := x + 1.0; if y > 100.0 { return (1, 1) }; return (8, 9) }
-legs := fn(x : f64, t : (u64, u64)) -> u64 { y := x + 1.0; if y > 100.0 { return 0 }; return t.0 * 10 + t.1 }
-leg := fn(x : f64) -> u64 {
-  y := x * 2.0
-  if y > 100.0 { return 1 }
+legt := fn(x : u64) -> (u64, u64) { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return (1, 1) }; return (8, 9) }
+legs := fn(x : u64, t : (u64, u64)) -> u64 { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return 0 }; return t.0 * 10 + t.1 }
+leg := fn(x : u64) -> u64 {
+  y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  if y > 100 { return 1 }
   t := divmod(47, 10)
   if t.0 != 4 or t.1 != 7 { return 2 }
   b : [u8; 4] = bytes4(200)
@@ -8644,11 +8831,11 @@ leg := fn(x : f64) -> u64 {
   return 0
 }
 main := fn() -> i64 {
-  r := leg(1.5)
+  r := leg(1)
   if r != 0 { return i64(r) }
-  a := legt(1.5)
+  a := legt(1)
   if a.0 != 8 or a.1 != 9 { return 11 }
-  if legs(1.5, a) != 89 { return 13 }
+  if legs(1, a) != 89 { return 13 }
   return 42
 }
 AL
@@ -8724,19 +8911,157 @@ main := fn() -> i64 {
   return 42
 }
 AL
+  cat > "$d/ir_array_result_fn_value.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  g : fn(u8) -> [u8; 3] = mk
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_fn_field.al" <<'AL'
+Ops := struct { f : fn(u8) -> [u8; 3], n : u64 }
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  o := Ops(f = mk, n = 1)
+  g := o.f
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + o.n
+}
+AL
+  cat > "$d/ir_array_result_fn_returned.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+pick := fn() -> fn(u8) -> [u8; 3] { mk }
+main := fn() -> u64 {
+  g := pick()
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_generic.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+gid := fn(T : type, x : T) -> T { x }
+main := fn() -> u64 {
+  v : [u8; 3] = gid([u8; 3], mk(20))
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_inline.al" <<'AL'
+mut HELD : u64 = 0
+@inline mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+call := fn(b : u8) -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  v : [u8; 3] = mk(b)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1 + z
+}
+main := fn() -> u64 { call(20) }
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
   check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
+  check_ir_left ir_run_mixed leg legt legs
   run_x86 ir_byte_result 42
   check_ir_took ir_byte_result build b16 sb relay fwd one viab main
   run_x86 ir_word_array_result 42
   check_ir_took ir_word_array_result words wide main
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
+  local r
+  for r in fn_value fn_field fn_returned generic inline; do
+    build_reject_has ir_array_result_$r "no array result convention"
+  done
   run_x86 ir_nested_tuple 42
   check_ir_took ir_nested_tuple main
+}
+
+## #1992: a view's own words, whatever its element is (Types §7): `q.ptr`, `q.len`, stores to both, `ptr(q)`, an `in out`
+## view, and a view field of a struct. The shared IR binds such a name as the pair, not as the library's struct; what it
+## leaves to the legacy emitter there answered 0 or crashed. A field of narrow elements stays legacy with its reader.
+ir_view_words_test() {
+  local d="$T/ir_view_words"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_words: scratch"; fail=1; return; }
+  cat > "$d/ir_view_words.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+Id := brand(u64)
+first_p := fn(q : Slice(P)) -> u64 { w := deref(q.ptr); w.a * 10 + w.b }
+first_e := fn(q : Slice(E)) -> u64 { p := q.ptr; match deref(p) { E::A(v) => { v }; E::B(v) => { v + 50 } } }
+first_o := fn(q : Slice(Option(u64))) -> u64 { match deref(q.ptr) { Some(v) => { v }; None => { 90 } } }
+first_s := fn(q : Slice(str)) -> u64 { w := deref(q.ptr); u64(w.len) }
+first_f := fn(q : Slice(f64)) -> f64 { deref(q.ptr) }
+first_n := fn(q : Slice(u32)) -> u64 { u64(deref(q.ptr)) }
+next_i := fn(q : Slice(Id)) -> u64 { u64(deref(unchecked (q.ptr + 8))) }
+third := fn(T : type, s : Slice(T)) -> T { p := unchecked (s.ptr + 16); deref(p) }
+cut := fn(s : Slice(P)) -> u64 { mut q := s; q.len = 1; u64(q.len) * 10 + u64(s.len) }
+cut_s := fn(s : Slice(str)) -> u64 { mut q := s; q.len = 1; mut t : u64 = 0; for w in q { t = t + u64(w.len) }; t }
+move := fn(s : Slice(P)) -> u64 { mut q := s; q.ptr = unchecked (q.ptr + 16); q.len = 1; q[0].a }
+main := fn() -> u64 {
+  ps : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 4)]
+  if first_p(ps[0..2]) != 12 { return 1 }
+  if cut(ps[0..2]) != 12 { return 3 }
+  if move(ps[0..2]) != 3 { return 4 }
+  es : [E; 2] = [E.B(7), E.A(8)]
+  if first_e(es[0..2]) != 57 { return 5 }
+  os : [Option(u64); 2] = [Option(u64).Some(6), Option(u64).None]
+  if first_o(os[0..2]) != 6 { return 6 }
+  ss : [str; 2] = ["abc", "defgh"]
+  if first_s(ss[0..2]) != 3 { return 7 }
+  if cut_s(ss[0..2]) != 3 { return 8 }
+  fs : [f64; 2] = [2.5, 1.0]
+  if first_f(fs[0..2]) != 2.5 { return 9 }
+  ns : [u32; 2] = [77, 1]
+  if first_n(ns[0..2]) != 77 { return 10 }
+  is : [Id; 3] = [Id(1), Id(2), Id(3)]
+  if next_i(is[0..3]) != 2 { return 11 }
+  if u64(third(Id, is[0..3])) != 3 { return 12 }
+  return 42
+}
+AL
+  cat > "$d/ir_view_words_place.al" <<'AL'
+P := struct { a : u64, b : u64 }
+R := struct { k : u64, v : Slice(P) }
+N := struct { k : u64, v : Slice(u32) }
+shrink := fn(in out q : Slice(P)) -> u64 { q.len = 1; w := deref(q.ptr); w.a }
+size := fn(p : ptr(Slice(P))) -> u64 { u64(deref(p).len) }
+taken := fn(q : Slice(P)) -> u64 { size(ptr(q)) }
+taken_l := fn(s : Slice(P)) -> u64 { mut q := s; p := ptr(q); q.len = 1; u64(deref(p).len) }
+by_value := fn(r : R) -> u64 { deref(r.v.ptr).b }
+by_ptr := fn(r : ptr(mut R)) -> u64 { p := deref(r).v.ptr; deref(p).b + u64(deref(r).v.len) }
+narrow := fn(r : N) -> u64 { u64(r.v[1]) * 10 + u64(r.v.len) }
+local := fn(s : Slice(P)) -> u64 { mut r := R(k = 1, v = s); w := deref(r.v.ptr); r.v.len = 1; w.a * 10 + u64(r.v.len) }
+restore := fn(s : Slice(P), o : Slice(P)) -> u64 { mut r := R(k = 1, v = s); r.v = o; r.v[0].a * 10 + u64(r.v.len) }
+narrows := fn(s : Slice(u32)) -> u64 { mut n := N(k = 1, v = s); narrow(n) }
+wide := fn() -> u64 {
+  mut ps : [P; 2] = [P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut z : Slice(P) = ps[0..2]
+  if shrink(z) != 3 { return 1 }
+  if z.len != 1 { return 2 }
+  if taken(ps[0..2]) != 2 { return 3 }
+  if taken_l(ps[0..2]) != 1 { return 4 }
+  mut r := R(k = 1, v = ps[0..2])
+  if by_value(r) != 4 { return 5 }
+  if by_ptr(ptr(mut r)) != 6 { return 6 }
+  if local(ps[0..2]) != 31 { return 9 }
+  if restore(ps[0..2], ps[1..2]) != 51 { return 10 }
+  0
+}
+main := fn() -> u64 {
+  ns : [u32; 2] = [7, 9]
+  if narrows(ns[0..2]) != 92 { return 7 }
+  w := wide()
+  if w != 0 { return w }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_view_words 42
+  check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
+  run_x86 ir_view_words_place 42
+  check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide
+  check_ir_left ir_view_words_place narrow narrows
 }
 
 ## #1992: literals no annotation types (Types §9.1): arrays of `str`, structs, enums and pointers, tuples with an enum
@@ -9824,10 +10149,6 @@ _lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
   done
   echo "ok   hashmap_$1(ir-took): insert, get and rehash selected from the shared IR on x86_64"
 }
-## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
-## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
-## instances on the legacy one are read by `shared`. The `HashMap` at `K = ptr(u64)` calls `eq` beside the
-## `eq` of two `ptr(String)`.
 ## #2531: a function-typed parameter of a generic, whose signature spells the generic's type parameters. The
 ## legacy x86_64 emitter calls a function named like the parameter when the result is a struct (no link).
 inst_fn_param_test() {
@@ -9952,6 +10273,10 @@ EOF
   run_x86 ir_inst_view_field 42
   check_ir_took ir_inst_view_field fst__u64 fst__ir_inst_view_field__Pt same__str same__f64 at_str at_f64 at_pt cut main
 }
+## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
+## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
+## instances on the legacy one are read by `shared`. The `HashMap` at `K = ptr(u64)` calls `eq` beside the
+## `eq` of two `ptr(String)`.
 ptr_type_argument_held_test() {
   local d="$T/ptr_type_argument_held_test" f sel
   rm -rf "$d"
@@ -18042,6 +18367,7 @@ ir_byte_fn_arrays_test
 ir_union_test
 ir_run_result_test
 ir_untyped_literal_test
+ir_view_words_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42
@@ -22720,6 +23046,12 @@ issue512_enum_struct_payload_eq_held_test
 issue607_char_of_literal_held_test
 issue2467_narrow_element_pointer_held_test
 issue2279_method_beside_library_name_held_test
+issue455_qualified_overload_held_test
+issue647_direct_slice_index_held_test
+issue993_qualified_print_body_held_test
+issue1756_alias_argument_type_held_test
+issue2347_alias_beside_same_name_held_test
+issue2490_string_in_value_loop_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
@@ -22887,6 +23219,16 @@ _e2e_selftest() {
       bad=1
     fi
   }
+  # 0. the filter file: a line selects the rows holding it, a `!` line drops them, `!` lines alone keep the rest.
+  _filter() { # "<select…>" "<drop…>" row
+    local -a FILTER_ANY FILTER_NOT; read -ra FILTER_ANY <<<"$1"; read -ra FILTER_NOT <<<"$2"
+    _e2e_filter_keeps "$3" || fail=1
+  }
+  _st ok   filter_selects      _filter 'x ab' '' 'run abc 42'
+  _st fail filter_leaves_rest  _filter 'x ab' '' 'run cd 42'
+  _st ok   filter_drop_alone   _filter '' 'part-2' 'ext_test t part-1'
+  _st fail filter_drops        _filter '' 'part-2 part-3' 'ext_test t part-3'
+  _st fail filter_drop_wins    _filter 'ext_test' 'part-2' 'ext_test t part-2'
   # 1. a correct program passes …
   _st ok   accept              run gate_ok 42
   # 2. … and a WRONG EXIT CODE is caught. (Plant this by hand in a real fixture and the run must go
@@ -23241,9 +23583,7 @@ if [ -n "$FILTER" ]; then
   keptn=0
   for ((i = 1; i <= E2E_N; i++)); do
     if [ "${#FILTER_SUBS[@]}" -gt 0 ]; then
-      for _fs in "${FILTER_SUBS[@]}"; do
-        case "${E2E_ROW[i]}" in *"$_fs"*) keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"; break ;; esac
-      done
+      if _e2e_filter_keeps "${E2E_ROW[i]}"; then keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"; fi
       continue
     fi
     case "${E2E_ROW[i]}" in *"$FILTER"*) keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}" ;; esac
