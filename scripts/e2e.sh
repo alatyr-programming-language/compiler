@@ -1695,6 +1695,45 @@ check_twin_package_env() {
   fi
 }
 
+# #2188 — `aarch64-ir` emits a whole package from the shared IR alone. The package has two modules that each
+# declare a private `helper`; the `aarch64` verb's bare-name prune drops both modules, so its `main` traps.
+# The second leg is the refusal: a function the mode cannot emit is one located line on stderr, nothing on
+# stdout and exit 1, never a trap in the output.
+check_a64_ir_program() {
+  local pkg="$E2E_TEST/package/issue2188_two_helpers/package.al" d="$T/a64_ir" rc got
+  mkdir -p "$d"
+  [ -f "$pkg" ] || { echo "MISS a64_ir_program: no $pkg"; fail=1; return; }
+  "$CC" aarch64-ir "$pkg" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" != 0 ] || ! grep -qx 'steps__helper:' "$d/p.s" || ! grep -qx 'base__helper:' "$d/p.s"; then
+    echo "FAIL a64_ir_program: rc=$rc, due both modules' helper"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  elif command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    if aarch64-unknown-linux-gnu-as "$d/p.s" -o "$d/p.o" 2>/dev/null && aarch64-unknown-linux-gnu-ld "$d/p.o" -o "$d/p.elf" 2>/dev/null; then
+      _e2e_exec qemu-aarch64 "$d/p.elf" >/dev/null 2>&1; got=$?
+      if [ "$got" = 42 ]; then echo "ok   a64_ir_program: 42"; else echo "FAIL a64_ir_program: got $got want 42"; fail=1; fi
+    else echo "FAIL a64_ir_program: as/ld"; fail=1; fi
+  else echo "skip a64_ir_program: aarch64 toolchain absent"; fi
+  printf 'half := fn(x : f64) -> f64 { return x / 2.0 }\nmain := fn() -> usize {\n  if half(4.0) > 1.0 { return 42 }\n  return 1\n}\n' > "$d/refuse.al"
+  "$CC" aarch64-ir "$d/refuse.al" > "$d/r.s" 2> "$d/r.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/r.s" ] && grep -q '^alatyr: aarch64-ir: .*main cannot be emitted: .* at .*refuse\.al:[0-9]*:[0-9]*$' "$d/r.err"; then
+    echo "ok   a64_ir_program(refusal): located, nothing on stdout"
+  else
+    echo "FAIL a64_ir_program(refusal): rc=$rc, stdout $(wc -c < "$d/r.s") bytes"; sed 's/^/     /' "$d/r.err" | head -4; fail=1
+  fi
+}
+
+# #2190, #2194 — `aarch64-ir` refuses the program <src> (a printf format) with <reason> at a source location,
+# on stderr, with nothing on stdout and exit 1.
+check_a64_ir_refusal() { # name, reason, src
+  local d="$T/a64_ir_ref_$1" rc
+  mkdir -p "$d"; printf "$3" > "$d/p.al"
+  "$CC" aarch64-ir "$d/p.al" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/p.s" ] && grep -q "cannot be emitted: $2 at .*p\.al:[0-9]*:[0-9]*\$" "$d/p.err"; then
+    echo "ok   a64_ir_refusal($1)"
+  else
+    echo "FAIL a64_ir_refusal($1): rc=$rc, stdout $(wc -c < "$d/p.s") bytes"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  fi
+}
+
 # `docs/ir.md` slice 0b — the twins fold a `comptime if build.<flag>` with x86's own function
 # (`lower::ctfold::closed_cond_fold`), so a flag the selected profile does not carry is refused alike on
 # every backend; before, the twins left the `comptime if` unfolded and trapped at run time.
@@ -1725,17 +1764,21 @@ check_reexport_wat() {
 # (aarch64-unknown-linux-gnu-{as,ld}), run under qemu-aarch64, check the exit code — the same verify
 # loop as the native x86_64 / wasmtime paths. Requires the cross toolchain + qemu-aarch64 (flake
 # devShell); if absent this SKIPS (an env gap is not a failure) but says so.
-run_a64() { # name, want
-  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $1: aarch64 toolchain absent"; return; }
-  src="$E2E_TEST/$1.al"
-  [ -f "$src" ] || { echo "MISS $1: no $src"; fail=1; return; }
-  s="$T/e2e_$1.s"; o="$T/e2e_$1.o"; elf="$T/e2e_$1.elf"
-  "$CC" aarch64 "$src" > "$s" 2>/dev/null || { echo "FAIL $1(a64): emit"; fail=1; return; }
-  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $1(a64): as"; fail=1; return; }
-  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $1(a64): ld"; fail=1; return; }
+run_a64() { _e2e_a64 aarch64 a64 "$@"; } # name, want
+# The same through `aarch64-ir`: every function from the shared IR, none from the legacy emitter (#2188).
+run_a64_ir() { _e2e_a64 aarch64-ir a64-ir "$@"; } # name, want
+_e2e_a64() { # verb, label, name, want
+  local verb="$1" lb="$3($2)" n="$3" want="$4"
+  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $n: aarch64 toolchain absent"; return; }
+  src="$E2E_TEST/$n.al"
+  [ -f "$src" ] || { echo "MISS $n: no $src"; fail=1; return; }
+  s="$T/e2e_${n//\//_}.s"; o="$T/e2e_${n//\//_}.o"; elf="$T/e2e_${n//\//_}.elf"
+  "$CC" "$verb" "$src" > "$s" 2>/dev/null || { echo "FAIL $lb: emit"; fail=1; return; }
+  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $lb: as"; fail=1; return; }
+  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $lb: ld"; fail=1; return; }
   _e2e_exec qemu-aarch64 "$elf" >/dev/null 2>&1; got=$?   # ulimit -c 0 is set in the prologue; a brk trap must not dump a core
-  if _e2e_runtime_failure "$1(a64)" "$got"; then return; fi
-  if [ "$got" = "$2" ]; then echo "ok   $1(a64): $got"; else echo "FAIL $1(a64): got $got want $2"; fail=1; fi
+  if _e2e_runtime_failure "$lb" "$got"; then return; fi
+  if [ "$got" = "$want" ]; then echo "ok   $lb: $got"; else echo "FAIL $lb: got $got want $want"; fail=1; fi
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
@@ -21021,10 +21064,17 @@ check_sema_ct_records
 check_sema_spell_records
 check_twin_package
 check_twin_package_env
+check_a64_ir_program
 check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
 ## direct calls, value+statement `if`, `while`, `return`.
+run_a64_ir ir_a64_stack_args 42
+## generic instances: called and defined under one label, a `T` result at its own width
+run_a64_ir ir40_generic_two_targs_narrow 42
+run_a64_ir package/issue2190_instances/package 42
+run_a64_ir ir_a64_own_start 42
+check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
