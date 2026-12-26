@@ -2795,6 +2795,19 @@ pub layout_type_size_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize
   type_byte_size(src, ts, tl)
 }
 
+## The alignment `align(T)` answers for the type `[ts, ts+tl)`, the dual of `layout_type_size_bytes`: a struct by its
+## layout tier (§6.1, §8), where a struct-level `@align(N)` stands above the packed tier (`packed_struct_align`
+## reads field attributes only); an empty struct 1 (§6.5); a scalar its size; a view and any other type 8.
+pub layout_type_align_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
+  sa := struct_align_attr(decls, src, ts, tl)
+  lk := layout_kind(decls, src, ts, tl, a)
+  if layout_kind_is_byte(lk) { return standard_struct_align(decls, src, ts, tl, a) }
+  if sa >= 1 { return usize(sa) }
+  if layout_kind_is_packed(lk) { return packed_struct_align(decls, src, ts, tl) }
+  if struct_decl_of(decls, src, ts, tl) >= 0 and struct_words(decls, src, ts, tl, a) == 0 { return 1 }
+  type_byte_align(src, ts, tl)
+}
+
 ## The standard byte offset of a field and the total byte size/alignment of the containing struct.
 ## Declaration order and padding are exactly Types §6.1.  Unknown fields return -1; all callers must
 ## keep the existing fail-loud contract rather than falling back to a word offset.

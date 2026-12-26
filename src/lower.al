@@ -20134,7 +20134,7 @@ call_callee_span := fn(p : ptr(Expr)) -> CSpan {
 ## answered `{0,0}` and the fold fell through to the SCALAR default 8 — a silent wrong value for a
 ## 16-byte view pair (§7) and a 16-byte tag+payload `Option(u64)` (§6.2). The bound on both scans is
 ## deliberate: a malformed span returns `{0,0}` (the caller then fails LOUD) rather than running away.
-generic_inst_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+pub generic_inst_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   if unchecked bitcast(usize, e) == 0 { return CSpan(s = 0, n = 0) }
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
@@ -24231,28 +24231,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ats = 0
           atl = 0
         }
-        ## default word-model alignment is 8 (every value laid out at 8-byte offsets). §8 levers RAISE it:
-        ## a struct-level `@align(N)` pins it to N; a `@packed` struct's alignment is the max of its fields'
-        ## `@align(N)` (1 for a plain packed struct). Gated → a non-attributed type still emits 8.
-        mut al := 8
-        sa := struct_align_attr(cx.decls, cx.src, ats, atl)
-        ## THE ORACLE picks the tier here too, so `align(T)` and `size(T)` cannot disagree about which
-        ## representation `T` has. The struct-level `@align(N)` override stays ABOVE the packed tier
-        ## (`packed_struct_align` only reads FIELD `@align`s), which is the pre-existing precedence.
-        alk := layout_kind(cx.decls, cx.src, ats, atl, deref(cx.mar))
-        if layout_kind_is_byte(alk) { al = standard_struct_align(cx.decls, cx.src, ats, atl, deref(cx.mar)) }
-        else if sa >= 1 { al = usize(sa) }
-        else if layout_kind_is_packed(alk) { al = packed_struct_align(cx.decls, cx.src, ats, atl) }
-        ## ZERO-SIZED struct (spec Types §6.5): an empty `struct {}` has alignment 1 (not the word default 8).
-        ## Gated on a KNOWN struct decl with a zero word count → every non-empty / unknown type is unchanged.
-        else if struct_decl_of(cx.decls, cx.src, ats, atl) >= 0 and struct_words(cx.decls, cx.src, ats, atl, deref(cx.mar)) == 0 { al = 1 }
-        ## SCALAR type (or a scalar type-param substituted to a concrete scalar): its natural alignment
-        ## equals its byte size (u8=1, u16=2, u32=4, u64=8). `scalar_byte_size` returns 8 for word-sized
-        ## scalars and any non-scalar name, so a word-sized or aggregate `align(T)` still emits 8 (neutral);
-        ## only a sub-word scalar type-param now folds to its narrow alignment.
-        ## A §7 VIEW (`str` / `[T]`) is 16 bytes but POINTER-aligned, so its alignment is 8, not its size —
-        ## `type_byte_align` keeps them apart. Every other name answers exactly as before.
-        else { al = type_byte_align(cx.src, ats, atl) }
+        al := lower_layout::layout_type_align_bytes(cx.decls, cx.src, ats, atl, deref(cx.mar))
         push_str(sb, "  movq $")
         push_int(sb, i64(al))
         push_str(sb, ", %rax\n  pushq %rax\n")
@@ -26534,7 +26513,7 @@ tuple_span_has_byte_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bo
 ## The size/align fold also covers a direct narrow scalar component such as `(u64, u8)`. Keep this
 ## detector separate from `tuple_span_has_byte_component`: the latter is the older ABI-boundary guard
 ## for byte-array tuples, and widening it would reject existing word-ABI functions like `(u8, bool)`.
-tuple_span_has_narrow_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
+pub tuple_span_has_narrow_component := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
   if tl == 0 or str_at((src + ts), 1) != "(" { return false }
   mut i := 0
   mut found := false
@@ -26560,7 +26539,7 @@ tuple_standard_byte_words := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize,
 }
 
 
-tuple_standard_byte_align_value := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
+pub tuple_standard_byte_align_value := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
   if tl == 0 or str_at((src + ts), 1) != "(" { return 0 }
   mut al : usize = 1
   mut i := 0

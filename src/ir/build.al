@@ -36,6 +36,8 @@ streq := lower_ctx::streq
 (IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call, ib_fn_expr_call, ib_fn_expr_result_agg) := fnval
 ## Aggregates out of `bitcast` (`src/ir/build/aggval.al`).
 (ib_bitcast_agg, ib_agg_bitcast) := aggval
+## `size`/`align` of operands beyond a kernel scalar (`src/ir/build/layoutq.al`).
+(ib_layout_q_more) := layoutq
 ## The slice variadic `...T` (`src/ir/build/variadic.al`).
 (ib_rest_param, ib_rest_bind, ib_rest_arg) := variadic
 
@@ -11467,14 +11469,15 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
 ## `size(T)` / `align(T)` of a type NAME: a kernel scalar by the target-independent scalar table
 ## (`lower_layout::type_byte_size` / `type_byte_align`, the answer x86_64's fold gives), or a struct
 ## 3a lays out (its layout's size; a WORD-tier struct is 8-aligned), or an enum the builder lays out
-## (#1994). Any other operand — a value, an array or view — is outside 3a. The result is sema's record of the call.
+## (#1994). Every other operand goes to `ib_layout_q_more` (`src/ir/build/layoutq.al`).
+## The result is sema's record of the call.
 ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q : LayoutQ, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   a0 := deref(arg_at(ah, "argument list ended early"))
   ae : ptr(Expr) = a0.e
   match deref(ae) {
     Expr::Var(s, n) => {
       bd : IbBind = ib_lookup(bp, s, n)
-      match bd { BdNone => {}; BdRef(rv, rsd, rts, rtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdVal(v, vts, vtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdAgg(fr, sd, ts, tn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMem(mf, mns) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMemRef(mrv, mrn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArr(af, ats, atn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdView(wf, wes, wen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdStr(sf) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrI(xf, xn, xes, xen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrRef(qv, qn, qes, qel) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) } }
+      match bd { BdNone => {}; BdRef(rv, rsd, rts, rtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdVal(v, vts, vtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdAgg(fr, sd, ts, tn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMem(mf, mns) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMemRef(mrv, mrn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArr(af, ats, atn) => { return ib_layout_q_more(bp, a, e, q, ae) }; BdView(wf, wes, wen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdStr(sf) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrI(xf, xn, xes, xen) => { return ib_layout_q_more(bp, a, e, q, ae) }; BdArrRef(qv, qn, qes, qel) => { return ib_layout_q_more(bp, a, e, q, ae) } }
       src := ib_b_src(bp)
       mut bytes : usize = 0
       ## `size(T)` in an instance asks for the argument `T` is bound to (#1994).
@@ -11498,7 +11501,7 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
               if lower_layout::is_bool_niche_pending(src, st.s, st.n) { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
               match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } }
             }
-            None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
+            None => { return ib_layout_q_more(bp, a, e, q, ae) }
           }
         }
       }
@@ -11511,7 +11514,7 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
-  ib_no_call(bp, e, Construct.ECallLayoutQ)
+  ib_layout_q_more(bp, a, e, q, ae)
 }
 
 ## ── statements ──
