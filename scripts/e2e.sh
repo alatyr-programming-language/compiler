@@ -9431,6 +9431,14 @@ main := fn() -> u64 {
 }
 EOF
 }
+## #2442 (Types §5): an enum field initialised from a call, in a struct literal that is returned, keeps its payload.
+issue2442_option_field_from_call_held_test() {
+  held_program issue2442_a 42 x86_64 <<'EOF'
+C := struct { name : Option(u64), ts : usize }
+nm := fn(k : usize) -> Option(u64) {
+  if k == 0 { return Option(u64).None }
+  Option(u64).Some(5)
+}
 mk := fn(k : usize) -> C { C(name = nm(k), ts = 7) }
 main := fn() -> u64 {
   c := mk(1)
@@ -17969,11 +17977,12 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
-## #1172, #1402, #1925, #1846: values that kept the wrong size, type or bound in one position.
+## #1172, #1402, #1925, #1846, #2442: values that kept the wrong size, type or bound in one position.
 issue1172_foreign_struct_payload_held_test
 issue1402_ufcs_receiver_type_held_test
 issue1925_for_over_container_held_test
 issue1846_ambient_allocator_positions_held_test
+issue2442_option_field_from_call_held_test
 ## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
 ## legacy x86_64 emitter checks neither.
 ir_range_slice_above_held_test

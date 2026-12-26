@@ -6470,7 +6470,7 @@ ib_variant_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : pt
   Option(IbSub).None
 }
 ## Has struct `[s, s+n)`, at any depth, a field only the result convention takes (`ib_ret_field_words`):
-## a `str`, or a generic enum's instance that is not niche-folded?
+## a `str`, a generic enum's instance that is not niche-folded, or an enum of an aggregate component?
 ib_ret_only_field := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
   di := lower_layout::struct_decl_of(decls, src, s, n)
   if di < 0 { return false }
@@ -6487,6 +6487,12 @@ ib_ret_only_field := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
         if ei >= 0 and not lower_layout::is_niche_folded(src, full.s, full.n) {
           ed : Decl = deref(ib_decl_ptr(decls, usize(ei)))
           if ed.is_generic { return true }
+          mut efc := false
+          eo : Option(IbSt) = ib_enum_named_in(decls, src, a, full.s, full.n, efc)
+          match eo {
+            Some(est) => { if efc or ib_enum_has_agg_comp(decls, src, a, est) { return true } }
+            None => {}
+          }
         }
         if ib_ret_only_field(decls, src, a, full.s, full.n) { return true }
         f = fd.next
@@ -7736,9 +7742,8 @@ ib_nk_admits := fn(nk : IbNk, sg : Sgn) -> bool {
   }
 }
 ## IR-39 (#1786): the cause `ib_struct_image_why` refuses a struct for: its image is not the WORD-tier
-## one, a sub-word scalar sits where `IbNk` does not admit it, a niche-folded field is not one word, or an
-## enum field holds an aggregate or folded component.
-IbImgNo := enum { InImage, InNarrow, InFolded, InEnumAgg }
+## one, a sub-word scalar sits where `IbNk` does not admit it, or a niche-folded field is not one word.
+IbImgNo := enum { InImage, InNarrow, InFolded }
 ## IR-39 (#1786): is the WORD-tier image of struct `st` — the one `lower_layout::field_byte_place` and
 ## `field_words` give, which x86_64's legacy emitter reads and writes — the image the builder lays out?
 ## Field `i` must sit at byte `8 * w`, where `w` is the words of the fields before it, and the struct must
@@ -7751,12 +7756,12 @@ IbImgNo := enum { InImage, InNarrow, InFolded, InEnumAgg }
 ##     `ib_folded_shape` admits; x86_64's legacy literal writes it since #1688's fix;
 ##   - a fixed array of 8-byte kernel scalars (`ib_arr_of`): a word per element;
 ##   - an enum the builder lays out (`ib_enum_named_in`: the tag word, then one word per scalar
-##     component, every component written as its canonical word by `ib_store_comp`), whose components are
-##     scalars — `1 + enum_inst_words` words, legacy x86_64's `field_words`;
+##     component, written as its canonical word by `ib_store_comp`, or an aggregate component's words, #2442)
+##     — `1 + enum_inst_words` words, legacy x86_64's `field_words`;
 ##   - a struct whose own image passes this test with no sub-word scalar: `struct_words` words.
 ## Refused, by name: a sub-word scalar inside a nested aggregate, or a signed one at the top level of a
 ## crossing parameter (an IR-built literal stores it at its own width; #1792 is x86_64's legacy literal
-## dropping an all-narrow child), and an enum whose payload holds an aggregate or a folded component.
+## dropping an all-narrow child).
 ## `pm` picks the parameter family of labels instead of the `deref` one.
 ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk : IbNk, pm : bool) -> Option(Construct) {
   bv : IbB = deref(bp)
@@ -7815,7 +7820,9 @@ ib_agg_child_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl :
         if ib_st_is_folded(bp, sub) {
           if sub.size != 8 { return ib_image_no(pm, IbImgNo.InFolded) }
         } else {
-          if not ib_enum_scalar_comps(bp, a, sub) { return ib_image_no(pm, IbImgNo.InEnumAgg) }
+          ## #2442: an aggregate component takes its words in the payload, as in an enum passed or returned
+          ## alone; measured on x86_64 only, so the function is marked (`ir::fn_folded_comp`).
+          if not ib_enum_scalar_comps(bp, a, sub) { ib_note_folded(bp, true) }
           if sub.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, fsp.s, fsp.n, a)) { return ib_image_no(pm, IbImgNo.InImage) }
         }
       } else {
@@ -7838,14 +7845,12 @@ ib_image_no := fn(pm : bool, why : IbImgNo) -> Option(Construct) {
       IbImgNo.InImage => { return Option(Construct).Some(Construct.CSigParamNestedField) }
       IbImgNo.InNarrow => { return Option(Construct).Some(Construct.CSigParamNestedNarrow) }
       IbImgNo.InFolded => { return Option(Construct).Some(Construct.CSigParamNestedFolded) }
-      IbImgNo.InEnumAgg => { return Option(Construct).Some(Construct.CSigParamNestedEnumAgg) }
     }
   }
   match why {
     IbImgNo.InImage => { Option(Construct).Some(Construct.EDerefNested) }
     IbImgNo.InNarrow => { Option(Construct).Some(Construct.EDerefNestedNarrow) }
     IbImgNo.InFolded => { Option(Construct).Some(Construct.EDerefNestedFolded) }
-    IbImgNo.InEnumAgg => { Option(Construct).Some(Construct.EDerefNestedEnumAgg) }
   }
 }
 ## Is every payload component of enum `st` a kernel scalar (`ib_variant_comp`), at the fixed word place
@@ -12247,7 +12252,10 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
   eo2 : Option(IbSt) = ib_enum_named_in(decls, src, a, fd.ts, fd.tl, efc)
   match eo2 {
     Some(est) => {
-      if efc or ib_enum_has_agg_comp(decls, src, a, est) { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
+      ## #2442: an aggregate or folded component (`Option(str)`) lies in the field as it does in an enum
+      ## RESULT, which crosses as the same words (`ib_agg_ret`); its narrow words are canonical where the
+      ## payload is written (`ib_sub_canon`). The twins are not measured.
+      if efc or ib_enum_has_agg_comp(decls, src, a, est) { fc = true }
       if lower_layout::is_niche_folded(src, est.s, est.n) {
         if est.size != 8 { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
         fc = true
