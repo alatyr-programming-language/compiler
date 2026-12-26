@@ -16,3 +16,4 @@ main := fn() -> u64 {
   if c.c != 9 or c.h[0] != 1 { return 6 }
   42
 }
+## expect: run 42

@@ -51,3 +51,4 @@ main := fn() -> u64 {
   if part4() != 42 { return 4 }
   42
 }
+## expect: run 42
