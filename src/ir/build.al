@@ -12442,25 +12442,35 @@ ib_bs_selected := fn(bp : ptr(mut IbB), in out a : rt::Arena, b0 : Option(ptr(mu
   if tail { ib_bs_tail_block(bp, a, b) } else { ib_bs_block(bp, a, b) }
 }
 ib_bs_comp_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), c : ptr(Expr), th : Option(ptr(mut Stmt)), el : Option(ptr(mut Stmt)), tail : bool) {
-  sel : Option(bool) = ib_ct_cond(bp, a, c)
+  sel : IbAns = ib_ct_cond(bp, a, c)
   match sel {
-    Some(yes) => { if yes { ib_bs_selected(bp, a, th, tail) } else { ib_bs_selected(bp, a, el, tail) } }
-    None => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
+    AnYes => { ib_bs_selected(bp, a, th, tail) }
+    AnNo => { ib_bs_selected(bp, a, el, tail) }
+    AnUnknown => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
   }
+}
+## What the builder knows of a comptime condition. Its own type, not `Option(bool)`: the builder does not
+## lay that one out, so every function that returns it would go to the legacy emitter.
+IbAns := enum { AnYes, AnNo, AnUnknown }
+ib_ans := fn(b : bool) -> IbAns { if b { IbAns.AnYes } else { IbAns.AnNo } }
+## The answer to the negated condition when `neg`.
+ib_ans_neg := fn(x : IbAns, neg : bool) -> IbAns {
+  if not neg { return x }
+  match x { AnYes => { IbAns.AnNo }; AnNo => { IbAns.AnYes }; AnUnknown => { IbAns.AnUnknown } }
 }
 ## A `comptime if` condition the builder folds (Comptime §9.1): `verify.checked`; a `build.*` flag or a
 ## `target.*` facet, by the emitters' own readers (`lower::ctfold`); a kind test `match typeinfo(X) {
 ## <Kind>(_) => true; _ => false }` (either polarity); a comparison of two types or of two comptime
 ## integers (`ib_ct_cmp`); a `bool` module constant; and `not`, `and`, `or` over them. A `false` operand
 ## decides an `and`, a `true` one an `or`, whatever the other is.
-ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Option(bool) {
+ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> IbAns {
   match deref(c) {
     Expr::Bin(op, l, r) => {
       bo : Option(AstBin) = ib_bin_of(op)
       match bo {
         Some(b) => {
           match b {
-            BNot => { lv := ib_ct_cond(bp, a, l)?; return Option(bool).Some(not lv) }
+            BNot => { return ib_ans_neg(ib_ct_cond(bp, a, l), true) }
             BAnd => { return ib_ct_both(bp, a, l, r, false) }
             BOr => { return ib_ct_both(bp, a, l, r, true) }
             BEq => { return ib_ct_eq(bp, a, c, l, r, false) }
@@ -12486,13 +12496,13 @@ ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Opti
         None => {}
       }
     }
-    Expr::BoolLit(v) => { return Option(bool).Some(v != 0) }
+    Expr::BoolLit(v) => { return ib_ans(v != 0) }
     Expr::Unchecked(x) => { return ib_ct_cond(bp, a, x) }
     Expr::Field(b, fs, fl) => {
       src := ib_b_src(bp)
       if ib_is_verify_checked(src, c) {
-        if ib_in_convert(bp) { return Option(bool).None }
-        return Option(bool).Some(not ib_b_unch(bp))
+        if ib_in_convert(bp) { return IbAns.AnUnknown }
+        return ib_ans(not ib_b_unch(bp))
       }
       return ib_ct_fact(lower::ctfold::closed_cond_fold(c, src))
     }
@@ -12504,48 +12514,68 @@ ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Opti
       | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
-  Option(bool).None
+  IbAns.AnUnknown
 }
 ## A fold's answer, 1 / 0 or -1 for not known, as the builder's.
-ib_ct_fact := fn(v : i64) -> Option(bool) {
-  if v == 1 { return Option(bool).Some(true) }
-  if v == 0 { return Option(bool).Some(false) }
-  Option(bool).None
+ib_ct_fact := fn(v : i64) -> IbAns {
+  if v == 1 { return IbAns.AnYes }
+  if v == 0 { return IbAns.AnNo }
+  IbAns.AnUnknown
 }
 ## `l and r` (`any` false) or `l or r` (`any` true): an operand equal to `any` decides it.
-ib_ct_both := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr), r : ptr(Expr), any : bool) -> Option(bool) {
-  lo : Option(bool) = ib_ct_cond(bp, a, l)
-  ro : Option(bool) = ib_ct_cond(bp, a, r)
-  mut known : usize = 0
-  match lo { Some(x) => { if x == any { return Option(bool).Some(any) }; known = known + 1 }; None => {} }
-  match ro { Some(y) => { if y == any { return Option(bool).Some(any) }; known = known + 1 }; None => {} }
-  if known == 2 { return Option(bool).Some(not any) }
-  Option(bool).None
+ib_ct_both := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr), r : ptr(Expr), any : bool) -> IbAns {
+  lo : IbAns = ib_ct_cond(bp, a, l)
+  ro : IbAns = ib_ct_cond(bp, a, r)
+  if ib_ans_is(lo, any) or ib_ans_is(ro, any) { return ib_ans(any) }
+  if ib_ans_is(lo, not any) and ib_ans_is(ro, not any) { return ib_ans(not any) }
+  IbAns.AnUnknown
+}
+## Whether the answer `x` is known to be `v`.
+ib_ans_is := fn(x : IbAns, v : bool) -> bool {
+  match x { AnYes => { v }; AnNo => { not v }; AnUnknown => { false } }
 }
 ## `l == r`, or `l != r` with `neg`: a `build.*` or `target.*` fact, two type names, or two comptime integers.
-ib_ct_eq := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), l : ptr(Expr), r : ptr(Expr), neg : bool) -> Option(bool) {
+ib_ct_eq := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), l : ptr(Expr), r : ptr(Expr), neg : bool) -> IbAns {
   src := ib_b_src(bp)
-  bo : Option(bool) = ib_ct_fact(lower::ctfold::closed_cond_fold(c, src))
-  match bo { Some(x) => { return bo }; None => {} }
-  mut eo : Option(bool) = ib_ct_fact(lower::ctfold::target_facet_eq(l, r, src))
-  match eo { Some(x) => {}; None => { eo = ib_ct_same_type(bp, l, r) } }
-  match eo { Some(x) => { return Option(bool).Some(x != neg) }; None => {} }
+  whole : IbAns = ib_ct_fact(lower::ctfold::closed_cond_fold(c, src))
+  if ib_ans_known(whole) { return whole }
+  facet : IbAns = ib_ct_fact(lower::ctfold::target_facet_eq(l, r, src))
+  if ib_ans_known(facet) { return ib_ans_neg(facet, neg) }
+  types : IbAns = ib_ct_same_type(bp, l, r)
+  if ib_ans_known(types) { return ib_ans_neg(types, neg) }
+  po : Option(IbCtInts) = ib_ct_ints(bp, a, l, r)
+  match po { Some(p) => { ib_ans((p.x == p.y) != neg) }; None => { IbAns.AnUnknown } }
+}
+ib_ans_known := fn(x : IbAns) -> bool { match x { AnYes | AnNo => { true }; AnUnknown => { false } } }
+## Both operands of a comparison as comptime integers.
+IbCtInts := struct { x : i64, y : i64 }
+ib_ct_ints := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr), r : ptr(Expr)) -> Option(IbCtInts) {
   x := ib_ct_int(bp, a, l)?
   y := ib_ct_int(bp, a, r)?
-  Option(bool).Some((x == y) != neg)
+  Option(IbCtInts).Some(IbCtInts(x = x, y = y))
 }
 ## Whether two type names are the same type (Comptime §4.1). Each is a scalar's own name or the only
 ## declaration of its name, so equal names are equal types; a qualified name or one with arguments is not
 ## compared.
-ib_ct_same_type := fn(bp : ptr(mut IbB), l : ptr(Expr), r : ptr(Expr)) -> Option(bool) {
+ib_ct_same_type := fn(bp : ptr(mut IbB), l : ptr(Expr), r : ptr(Expr)) -> IbAns {
   src := ib_b_src(bp)
   ln := lower_ctx::var_name_span(l)
   rn := lower_ctx::var_name_span(r)
-  if ln.n == 0 or rn.n == 0 or ib_bound(bp, ln.s, ln.n) or ib_bound(bp, rn.s, rn.n) { return Option(bool).None }
-  lt : IbSpan = ib_ct_type(bp, IbSpan(s = ln.s, n = ln.n))?
-  rt0 : IbSpan = ib_ct_type(bp, IbSpan(s = rn.s, n = rn.n))?
-  if not ib_ct_plain_name(src, lt) or not ib_ct_plain_name(src, rt0) { return Option(bool).None }
-  Option(bool).Some(streq(src, lt.s, lt.n, rt0.s, rt0.n))
+  if ln.n == 0 or rn.n == 0 or ib_bound(bp, ln.s, ln.n) or ib_bound(bp, rn.s, rn.n) { return IbAns.AnUnknown }
+  lo : Option(IbSpan) = ib_ct_type(bp, IbSpan(s = ln.s, n = ln.n))
+  ro : Option(IbSpan) = ib_ct_type(bp, IbSpan(s = rn.s, n = rn.n))
+  match lo {
+    Some(lt) => {
+      match ro {
+        Some(rt0) => {
+          if ib_ct_plain_name(src, lt) and ib_ct_plain_name(src, rt0) { return ib_ans(streq(src, lt.s, lt.n, rt0.s, rt0.n)) }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  IbAns.AnUnknown
 }
 ## Whether the type spelling `x` is one identifier.
 ib_ct_plain_name := fn(src : ptr(u8), x : IbSpan) -> bool {
@@ -12559,12 +12589,17 @@ ib_ct_plain_name := fn(src : ptr(u8), x : IbSpan) -> bool {
 }
 ## `l < r`, or `l >= r` with `neg`, over comptime integers, in the order of the type sema recorded for them.
 ## Without a record a negative pattern has no order.
-ib_ct_less := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr), r : ptr(Expr), neg : bool) -> Option(bool) {
-  x := ib_ct_int(bp, a, l)?
-  y := ib_ct_int(bp, a, r)?
-  w : Option(str) = lower_layout::ct_range_w(l, r)
-  match w { Some(t) => {}; None => { if x < 0 or y < 0 { return Option(bool).None } } }
-  Option(bool).Some((lower_layout::ct_range_count(x, y, w) != 0) != neg)
+ib_ct_less := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr), r : ptr(Expr), neg : bool) -> IbAns {
+  po : Option(IbCtInts) = ib_ct_ints(bp, a, l, r)
+  match po {
+    Some(p) => {
+      w : Option(str) = lower_layout::ct_range_w(l, r)
+      match w { Some(t) => {}; None => { if p.x < 0 or p.y < 0 { return IbAns.AnUnknown } } }
+      return ib_ans((lower_layout::ct_range_count(p.x, p.y, w) != 0) != neg)
+    }
+    None => {}
+  }
+  IbAns.AnUnknown
 }
 ## A comptime integer of a condition: what a range's bound may be, or `size(T)` / `align(T)` (Types §6).
 ib_ct_int := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(i64) {
@@ -12587,29 +12622,29 @@ ib_ct_int := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Optio
 }
 ## A module constant's value as a condition: a literal, `not`, or a fact or comparison that names nothing
 ## of the function, so it is read here as where it is written.
-ib_ct_const_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) -> Option(bool) {
+ib_ct_const_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) -> IbAns {
   match deref(v) {
-    Expr::BoolLit(x) => { return Option(bool).Some(x != 0) }
+    Expr::BoolLit(x) => { return ib_ans(x != 0) }
     Expr::Bin(op, l, r) => {
       if parser::expr_is_num(l) and parser::expr_is_num(r) { return ib_ct_cond(bp, a, v) }
       src := ib_b_src(bp)
-      eo : Option(bool) = ib_ct_fact(lower::ctfold::target_facet_eq(l, r, src))
-      match eo { Some(x) => { return ib_ct_cond(bp, a, v) }; None => {} }
+      facet : IbAns = ib_ct_fact(lower::ctfold::target_facet_eq(l, r, src))
+      if ib_ans_known(facet) { return ib_ct_cond(bp, a, v) }
     }
     Expr::Num | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
-  Option(bool).None
+  IbAns.AnUnknown
 }
-ib_ct_bool_lit := fn(e : ptr(Expr)) -> Option(bool) {
+ib_ct_bool_lit := fn(e : ptr(Expr)) -> IbAns {
   match deref(e) {
-    Expr::BoolLit(v) => { Option(bool).Some(v != 0) }
+    Expr::BoolLit(v) => { ib_ans(v != 0) }
     Expr::Num | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { Option(bool).None }
+      | Expr::Bitcast | Expr::Loop => { IbAns.AnUnknown }
   }
 }
 ## The arm a `comptime match` over `sc` selects: the first whose pattern names the kind of `typeinfo(X)`'s
