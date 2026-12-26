@@ -23979,7 +23979,7 @@ pub enforce_declared_limits := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(m
   mut limited := false
   for i in 0..cnt {
     mp := decl_get(decls, i)
-    if deref(mp).arity == 99 and deref(mp).kind == 0 and deref(mp).ret_tl != 0 { limited = true }
+    if deref(mp).arity == 99 and deref(mp).kind == lower_layout::DECL_KIND_VALUE and deref(mp).ret_tl != 0 { limited = true }
   }
   if not limited { return 0 }
   for i in 0..cnt {
