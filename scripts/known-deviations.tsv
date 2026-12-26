@@ -30,7 +30,6 @@ aarch64	test/accept_issue1719_fc_str_at_ptr_offset.al	run/133	#1184
 aarch64	test/accept_issue1719_fc_str_eq_str_fields.al	run/133	#1203
 aarch64	test/accept_neg_unsigned_hof_clone.al	run/133	#1196
 aarch64	test/agg_arr_elem_arg.al	run/133	#1194
-aarch64	test/agg_arr_slice_elem.al	run/133	#1187
 aarch64	test/agg_eq.al	run/133	#1192
 aarch64	test/agg_from_branch_match_arg.al	run/133	#1190
 aarch64	test/agg_from_branch_str_arg.al	run/133	#1184
@@ -51,7 +50,6 @@ aarch64	test/ambient_strmap.al	run/133	#1188
 aarch64	test/ambient_vec_set.al	run/133	#1200
 aarch64	test/arch_intrinsic.al	run/133	#1191
 aarch64	test/array_of_tuples.al	run/133	#1194
-aarch64	test/array_slice_struct.al	run/133	#1187
 aarch64	test/array_struct_str_field.al	run/133	#1184
 aarch64	test/arraysum_start.al	run/133	#1202
 aarch64	test/atomic_global_counter.al	run/133	#1200
@@ -668,7 +666,6 @@ riscv64	test/accept_issue1719_fc_str_at_ptr_offset.al	run/133	#1184
 riscv64	test/accept_issue1719_fc_str_eq_str_fields.al	run/133	#1203
 riscv64	test/accept_neg_unsigned_hof_clone.al	run/133	#1196
 riscv64	test/agg_arr_elem_arg.al	run/133	#1194
-riscv64	test/agg_arr_slice_elem.al	run/133	#1187
 riscv64	test/agg_eq.al	run/133	#1192
 riscv64	test/agg_from_branch_match_arg.al	run/133	#1190
 riscv64	test/agg_from_branch_str_arg.al	run/133	#1184
@@ -689,7 +686,6 @@ riscv64	test/ambient_strmap.al	run/133	#1188
 riscv64	test/ambient_vec_set.al	run/133	#1200
 riscv64	test/arch_intrinsic.al	run/133	#1191
 riscv64	test/array_of_tuples.al	run/133	#1191
-riscv64	test/array_slice_struct.al	run/133	#1187
 riscv64	test/array_struct_str_field.al	run/133	#1184
 riscv64	test/arraysum_start.al	run/133	#1202
 riscv64	test/atomic_global_counter.al	run/133	#1200
