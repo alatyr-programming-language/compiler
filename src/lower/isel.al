@@ -687,6 +687,9 @@ sx_agg_max_words := fn(x : SxX, rs : usize, rn : usize) -> usize {
   bn := lower_layout::base_type_name(x.src, rs, rn)
   if rn != 0 and struct_decl_of(x.decls, x.src, bn.s, bn.n) >= 0 { return 7 }
   if rn != 0 and enum_decl_of(x.decls, x.src, bn.s, bn.n) >= 0 { return 7 }
+  ## A tuple's or a fixed array's words: legacy returns up to seven components of a tuple in the same
+  ## registers (`fn_returns_tuple`) and a byte array of up to 16 bytes in the first two.
+  if ir::run_ret_words(x.decls, x.src, rs, rn) != 0 { return 7 }
   2
 }
 ## The register that holds the address of an aggregate result's `w` words while they move: %rcx for
@@ -759,6 +762,10 @@ sx_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena
   }
   if fn_returns_sret(d, decls, src, a) { return Option(usize).Some(struct_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   if fn_returns_enum_sret(d, decls, src, a) { return Option(usize).Some(1 + enum_type_payload_words(decls, src, d.ret_ts, d.ret_tl, a)) }
+  ## A tuple of eight components or more takes legacy's pointer too (`fn_returns_tuple_sret`). An array that
+  ## wide follows it: legacy refuses to build either side of such a call, so no other convention exists.
+  rw := ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl)
+  if rw >= 8 { return Option(usize).Some(rw) }
   Option(usize).None
 }
 ## #1992: the words an INSTANCE returns through the hidden pointer; `gd` is its generic declaration and

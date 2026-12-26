@@ -28,8 +28,11 @@ streq := lower_ctx::streq
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
 (ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
-## Function values and calls through them (`src/ir/build/fnval.al`).
+## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
+## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
+(ib_run_words, ib_run_st, ib_run_call_ty, ib_run_call, ib_tup_value, ib_ret_run, ib_param_tuple, ib_lit_type, ib_lit_inst) := tuples
+## Function values and calls through them (`src/ir/build/fnval.al`).
 (IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call, ib_fn_expr_call, ib_fn_expr_result_agg) := fnval
 ## Aggregates out of `bitcast` (`src/ir/build/aggval.al`).
 (ib_bitcast_agg, ib_agg_bitcast) := aggval
@@ -2256,7 +2259,13 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     vro : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
     match vro { Some(vr) => { agg_ret = true; ib_mark_view(bp, vr) }; None => {} }
     if agg_ret {
-      match vro { Some(vr) => { agg = Option(IbSt).Some(ib_view_st()) }; None => { agg = ib_agg_named(bp, a, d.ret_ts, d.ret_tl) } }
+      rnw : usize = ib_run_words(ib_b_decls(bp), src, d.ret_ts, d.ret_tl)
+      if rnw != 0 {
+        agg = Option(IbSt).Some(ib_run_st(rnw))
+        fn_set_agg_field(ib_b_f(bp))
+      } else {
+        match vro { Some(vr) => { agg = Option(IbSt).Some(ib_view_st()) }; None => { agg = ib_agg_named(bp, a, d.ret_ts, d.ret_tl) } }
+      }
       match agg { Some(st) => {}; None => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallResultAgg); return CallOut.CoRefused } }
     } else {
       res = ib_call_result(bp, e, d)
@@ -4908,21 +4917,31 @@ IbTupU := struct { n : usize, s : usize, sn : usize }
 ##
 ## Such a local is a FRAME OBJECT laid out as Types §6.1 says: the components in order, each at its natural
 ## alignment, a struct or enum component at the size the builder gives it. The layout stays inside the
-## function: a tuple crosses no call and has no address taken here, so no legacy reader meets it. It is
+## function: such a tuple has no address taken here and crosses a call only as the words of 64-bit scalars
+## (`tuples.al`), so no legacy reader meets a layout of its own. It is
 ## bound as an aggregate whose declaration index is `IB_TUP_DI`, which no declaration has, so every site
 ## that asks for its struct or enum answers "none" and refuses.
 IB_TUP_DI : usize = 4611686018427387904
 ib_bind_tup := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fr : FrameId, ts : usize) {
   ib_bind_push(bp, a, s, n, usize(fr), 1, 0, 0, IB_TUP_DI, ts, 1)
 }
+## Does `[s, s+n)` spell a tuple type?
+ib_tup_spelled := fn(src : ptr(u8), s : usize, n : usize) -> bool { n != 0 and str_at((src + s), 1) == "(" }
 ## A tuple's component count and byte size.
 IbTupL := struct { n : usize, size : usize }
 ## Component `k` of a tuple: its byte offset, its written type and, for a scalar one (`sc`), the kernel type.
 IbTupC := struct { off : usize, s : usize, n : usize, size : usize, sc : bool, ty : Kty, sg : Sgn }
 ib_tup_ks := fn(c : IbTupC) -> IbKS { IbKS(ty = c.ty, sg = c.sg) }
 ## The type spelled `[s, s+n)` as a component placed at the first fitting offset from `from`; `None` for a
-## type the builder does not lay out (a float, an array, a `str`, a nested tuple).
+## type the builder does not lay out (a float, an array, a `str`).
 ib_tup_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, from : usize, s : usize, n : usize) -> Option(IbTupC) {
+  if ib_tup_spelled(ib_b_src(bp), s, n) {
+    lo : Option(IbTupL) = ib_tup_layout(bp, a, s)
+    match lo {
+      Some(l) => { return Option(IbTupC).Some(IbTupC(off = (from + 7) / 8 * 8, s = s, n = n, size = l.size, sc = false, ty = Kty.KNone, sg = Sgn.SgNone)) }
+      None => { return Option(IbTupC).None }
+    }
+  }
   ko : Option(IbKS) = ib_field_ks(ib_b_decls(bp), ib_b_src(bp), s, n)
   match ko {
     Some(k) => {
@@ -4972,20 +4991,31 @@ ib_tup_layout := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize) -> Opti
     None => { Option(IbTupL).None }
   }
 }
-## A tuple local: its object and where its type is written.
-IbTupAt := struct { fr : FrameId, ts : usize }
-ib_tup_local := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbTupAt) {
+## A tuple local, or a tuple component of one (`t.1` in `t.1.0`): its object, where its type is written and
+## its byte offset there.
+IbTupAt := struct { fr : FrameId, ts : usize, off : usize }
+ib_tup_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbTupAt) {
   match deref(b) {
     Expr::Var(s, n) => {
       if ib_names_global(bp, s, n) { return Option(IbTupAt).None }
       bd : IbBind = ib_lookup(bp, s, n)
       match bd {
-        BdAgg(fr, sd, ts, tn) => { if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts)) } }
+        BdAgg(fr, sd, ts, tn) => { if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts, off = 0)) } }
         BdVal | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr | BdNone => {}
       }
     }
+    Expr::Index(gb, gix) => {
+      so : Option(IbTupSel) = ib_tup_sel(bp, a, gb, gix)
+      match so {
+        Some(sel) => {
+          c : IbTupC = sel.c
+          if not c.sc and ib_tup_spelled(ib_b_src(bp), c.s, c.n) { return Option(IbTupAt).Some(IbTupAt(fr = sel.fr, ts = c.s, off = c.off)) }
+        }
+        None => {}
+      }
+    }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
@@ -4994,7 +5024,7 @@ ib_tup_local := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbTupAt) {
 ## Component `ix` (always a literal) of the tuple local `b`, and that local's object.
 IbTupSel := struct { fr : FrameId, c : IbTupC }
 ib_tup_sel := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : ptr(Expr)) -> Option(IbTupSel) {
-  to : Option(IbTupAt) = ib_tup_local(bp, b)
+  to : Option(IbTupAt) = ib_tup_local(bp, a, b)
   match to {
     Some(t) => {
       mut k : usize = 0
@@ -5006,7 +5036,7 @@ ib_tup_sel := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : pt
           | Expr::Loop => { return Option(IbTupSel).None }
       }
       co : Option(IbTupC) = ib_tup_comp(bp, a, t.ts, k)
-      match co { Some(c) => { return Option(IbTupSel).Some(IbTupSel(fr = t.fr, c = c)) }; None => {} }
+      match co { Some(c0) => { mut c : IbTupC = c0; c.off = c.off + t.off; return Option(IbTupSel).Some(IbTupSel(fr = t.fr, c = c)) }; None => {} }
     }
     None => {}
   }
@@ -5018,6 +5048,12 @@ ib_tup_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, c : Ib
     vo : Option(VRegId) = ib_value_ctx(bp, a, e, ib_tup_ks(c))
     match vo { Some(v) => { ib_store_at(bp, a, o_frame(fr), IbFld(off = ByteOff(c.off), ty = c.ty, sg = c.sg, be = false), v); return true }; None => { return false } }
   }
+  if ib_tup_spelled(ib_b_src(bp), c.s, c.n) {
+    lo : Option(IbTupL) = ib_tup_layout(bp, a, c.s)
+    match lo { Some(l) => { return ib_tup_lit_into(bp, a, fr, c.off, e, c.s, l.n) }; None => {} }
+    ib_refuse_expr(bp, e, NyWhy.NwOutside)
+    return false
+  }
   so : Option(IbSt) = ib_agg_named(bp, a, c.s, c.n)
   match so { Some(st) => { return ib_agg_into(bp, a, e, st, fr, c.off) }; None => {} }
   ib_refuse_expr(bp, e, NyWhy.NwOutside)
@@ -5025,11 +5061,16 @@ ib_tup_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, c : Ib
 }
 ## The tuple literal `(e0, e1, …)` built into a fresh object, zeroed first so no padding byte is undefined.
 ib_tup_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), ts : usize, l : IbTupL) -> Option(FrameId) {
+  fr := new_frame(ib_b_f(bp), a, l.size, 8)
+  ib_zero_obj(bp, a, fr, l.size)
+  if ib_tup_lit_into(bp, a, fr, 0, v, ts, l.n) { return Option(FrameId).Some(fr) }
+  Option(FrameId).None
+}
+## The literal `v` of the tuple type at `ts`, of `n` components, stored `base` bytes into object `fr`.
+ib_tup_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, base : usize, v : ptr(Expr), ts : usize, n : usize) -> bool {
   match deref(v) {
     Expr::ArrayLit(nel, eh) => {
-      if nel != l.n { ib_refuse_expr(bp, v, NyWhy.NwOutside); return Option(FrameId).None }
-      fr := new_frame(ib_b_f(bp), a, l.size, 8)
-      ib_zero_obj(bp, a, fr, l.size)
+      if nel != n { ib_refuse_expr(bp, v, NyWhy.NwOutside); return false }
       mut g : Option(ptr(mut Arg)) = eh
       mut i : usize = 0
       loop {
@@ -5038,8 +5079,12 @@ ib_tup_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), ts : us
             ga := deref(arg_p(gq))
             co : Option(IbTupC) = ib_tup_comp(bp, a, ts, i)
             match co {
-              Some(c) => { if not ib_tup_store(bp, a, fr, c, ga.e) { return Option(FrameId).None } }
-              None => { ib_refuse_expr(bp, v, NyWhy.NwOutside); return Option(FrameId).None }
+              Some(c0) => {
+                mut c : IbTupC = c0
+                c.off = c.off + base
+                if not ib_tup_store(bp, a, fr, c, ga.e) { return false }
+              }
+              None => { ib_refuse_expr(bp, v, NyWhy.NwOutside); return false }
             }
             i = i + 1
             g = ga.next
@@ -5047,7 +5092,7 @@ ib_tup_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), ts : us
           None => { break }
         }
       }
-      return Option(FrameId).Some(fr)
+      return true
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try
@@ -5055,7 +5100,7 @@ ib_tup_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), ts : us
       | Expr::Loop => {}
   }
   ib_refuse_expr(bp, v, NyWhy.NwOutside)
-  Option(FrameId).None
+  false
 }
 ## `t.N = v` of a scalar component of a tuple local; answers whether it is one. A struct or enum component
 ## is not written here (#2417).
@@ -5089,6 +5134,18 @@ ib_bs_tuple_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt
             match lo { Some(l) => { ib_bind_arr_inf(bp, a, ns, nl, FrameId(usize(l.bv)), u.n, u.s, u.sn) }; None => {} }
             return
           }
+          ## A call's result, another tuple local, a `match`: copied, for a local shares nobody's memory.
+          vo : Option(IbArrAt) = ib_arr_value(bp, a, v, r)
+          match vo {
+            Some(vp) => {
+              nfr := new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride)
+              vos := ib_arr_src(bp, a, vp)
+              ib_copy_into(bp, a, nfr, vos, ib_arr_bytes(r))
+              ib_bind_arr_inf(bp, a, ns, nl, nfr, u.n, u.s, u.sn)
+            }
+            None => {}
+          }
+          return
         }
         None => {
           go : Option(IbAgArr) = ib_agarr_of(bp, a, u.n, u.s, u.sn)
@@ -5110,11 +5167,9 @@ ib_bs_tuple_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt
   lo : Option(IbTupL) = ib_tup_layout(bp, a, ts)
   match lo {
     Some(l) => {
-      if lower_layout::ex_is_array_lit(v) {
-        fro : Option(FrameId) = ib_tup_lit(bp, a, v, ts, l)
-        match fro { Some(fr) => { ib_bind_tup(bp, a, ns, nl, fr, ts) }; None => {} }
-        return
-      }
+      fro : Option(FrameId) = ib_tup_value(bp, a, v, ts, l)
+      match fro { Some(fr) => { ib_bind_tup(bp, a, ns, nl, fr, ts) }; None => {} }
+      return
     }
     None => {}
   }
@@ -5193,10 +5248,20 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
           }
           None => {}
         }
+        ## `[false, false]`, `["a", "b"]`, `(2, Color.G(38))`: the type its elements have, spelled for it.
+        lto : Option(IbSpan) = ib_lit_type(bp, a, v)
+        match lto { Some(lt) => { ib_bs_tuple_decl(bp, a, h, ns, nl, lt.s, v); return }; None => {} }
         ib_refuse_assign(bp, h, Construct.SAssignArrLit)
         return
       }
-      Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      Expr::Call(ccs, ccl, cna, cah) => {
+        cty : IbSpan = ib_run_call_ty(bp, a, v)
+        if cty.n != 0 {
+          if ib_tup_spelled(src, cty.s, cty.n) { ib_bs_tuple_decl(bp, a, h, ns, nl, cty.s, v) } else { ib_bs_arr_decl(bp, a, h, ns, nl, cty.s, cty.n, v) }
+          return
+        }
+      }
+      Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
         | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::Index | Expr::Try
         | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
         | Expr::Loop => {}
@@ -5229,7 +5294,13 @@ ib_bs_agg_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   if lts.n != 0 { sto = ib_agg_named(bp, a, lts.s, lts.n) } else {
     match payload_st {
       Some(st) => { sto = Option(IbSt).Some(st) }
-      None => { sto = ib_agg_type_of(bp, a, v) }
+      None => {
+        sto = ib_agg_type_of(bp, a, v)
+        ## `o := Option.Some(x)`: the instance the payload's type names.
+        mut open := false
+        match sto { Some(st) => {}; None => { open = true } }
+        if open { sto = ib_lit_inst(bp, a, v) }
+      }
     }
   }
   match sto {
@@ -8197,7 +8268,21 @@ ib_arr_src := fn(bp : ptr(mut IbB), in out a : rt::Arena, ap : IbArrAt) -> Opnd 
 ## one stride every legacy emitter's array layout agrees on (as for an array field, see the band
 ## comment), so a legacy caller's array and an IR-built callee's reads agree.
 ib_arr_param_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Option(IbArr) {
-  if not ast::param_is_array(pm) or pm.pps == 0 { return Option(IbArr).None }
+  if not ast::param_is_array(pm) { return Option(IbArr).None }
+  if pm.pps == 0 {
+    ## A tuple of one type of 64-bit scalar lies as an array of it (`ib_tuple_uniform`) and arrives as one.
+    tsp : IbSpan = ib_param_tuple(ib_b_src(bp), pm)
+    if tsp.n == 0 { return Option(IbArr).None }
+    uo : Option(IbTupU) = ib_tuple_uniform(ib_b_src(bp), tsp.s)
+    match uo {
+      Some(u) => {
+        ro : Option(IbArr) = ib_arr_ref_of(bp, a, u.n, u.s, u.sn)
+        match ro { Some(r) => { if r.stride == 8 { fn_set_agg_field(ib_b_f(bp)); return ro } }; None => {} }
+      }
+      None => {}
+    }
+    return Option(IbArr).None
+  }
   ib_arr_ref_of(bp, a, pm.pps, pm.ts, pm.tl)
 }
 ## `n` elements of the scalar spelled `[es, es+en)`, at its own stride: a word, or a byte spelled `u8`, `i8` or
@@ -9771,6 +9856,7 @@ ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : I
       }
     }
     Expr::Deref(pe) => { return ib_arr_deref(bp, a, v, pe, r) }
+    Expr::Call(cs, cl, na, ah) => { return ib_run_call(bp, a, v, r) }
     Expr::If(ic, it, ix) => { return ib_arr_if(bp, a, ic, it, ix, r) }
     Expr::Match(scr, arms) => {
       dst := ib_arr_at(new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride), ByteOff(0), r)
@@ -9787,7 +9873,7 @@ ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : I
       ib_plain(bp, a, Op.OpEnd)
       return uo
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::StrLit
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::StrLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
   }
@@ -11469,6 +11555,7 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   if bv.inl != 0 { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, expr_span(e)); return }
   if bv.rn != 0 {
     if ib_ret_branches(bp, a, e) { return }
+    if ib_ret_run(bp, a, e) { return }
     ## #1622: a view result — the pair built in (or held by) a frame object, whose address `ret` carries.
     rvo : Option(IbVEl) = ib_view_ty_el(bp, a, bv.rs, bv.rn)
     match rvo {
@@ -11576,7 +11663,11 @@ ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in o
   if lower_layout::is_view_type(src, vw.s, vw.n) or lower_layout::view_elem_span(src, vw.s, vw.n).n != 0 {
     ## The parser records a `[T; N]` result by its `[` head alone, which the view test above reads as a
     ## bare `[T]`; a fixed array is not a view (Types §7), so it is named for what it is.
-    if ib_span_is_fixed_array(src, s, n) { return IbAggRet.ArNo(Construct.CSigResultArray) }
+    if ib_span_is_fixed_array(src, s, n) {
+      aw : usize = ib_run_words(decls, src, s, n)
+      if aw != 0 { return IbAggRet.ArWords(aw) }
+      return IbAggRet.ArNo(Construct.CSigResultArray)
+    }
     return IbAggRet.ArNo(Construct.CSigResultView)
   }
   ## Slice 4b: an enum result is its layout's words, tag first. No ceiling, as for a struct's (#1813,
@@ -11597,7 +11688,11 @@ ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in o
       ## A result that names an enum the register tier above refused, or a tuple, is resolvable: it
       ## is refused for its own reason, never as "unresolved" (#1033).
       full : IbSpan = ib_type_span_full(src, s, n)
-      if lower::type_span_is_tuple(src, full.s, full.n) { return IbAggRet.ArNo(Construct.CSigResultTuple) }
+      if lower::type_span_is_tuple(src, full.s, full.n) {
+        tw : usize = ib_run_words(decls, src, s, n)
+        if tw != 0 { return IbAggRet.ArWords(tw) }
+        return IbAggRet.ArNo(Construct.CSigResultTuple)
+      }
       bn := lower_layout::base_type_name(src, full.s, full.n)
       edi := lower_layout::enum_decl_of(decls, src, bn.s, bn.n)
       if edi >= 0 {
@@ -13394,6 +13489,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   f := fn_new(a, fnm.ptr, fnm.len, has_ret, rk.ty, rk.sg)
   if rwords > 0 { fn_set_ret_words(f, rwords) }
   if sig_fc { fn_set_folded_comp(f) }
+  if rwords > 0 { if ib_run_words(decls, src, d.ret_ts, d.ret_tl) != 0 { fn_set_agg_field(f) } }
   mut bb : IbB = ib_b_new(f, p, src, decls, d, di, a)
   if rwords > 0 { bb.rs = d.ret_ts; bb.rn = d.ret_tl }
   bp := ptr(mut bb)

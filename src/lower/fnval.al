@@ -450,7 +450,7 @@ pub fnval_param_fmask := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> usize {
 ## a blind lowering — the shape used to leak the callee's CODE ADDRESS as the result.
 
 ## Is `c` an identifier byte (so a `fn` match inside a type text is a WHOLE word, not the head of `fnord`)?
-ecallee_ident_char := fn(c : str) -> bool {
+pub ecallee_ident_char := fn(c : str) -> bool {
   if c >= "a" and c <= "z" { return true }
   if c >= "A" and c <= "Z" { return true }
   if c >= "0" and c <= "9" { return true }

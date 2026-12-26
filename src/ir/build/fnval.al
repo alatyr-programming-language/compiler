@@ -21,9 +21,7 @@ pub IbFnV := struct { v : VRegId, pos : usize }
 
 fv_byte := fn(src : ptr(u8), p : usize) -> str { str_at((src + p), 1) }
 fv_blank := fn(c : str) -> bool { c == " " or c == "\n" or c == "\t" or c == "\r" }
-fv_word := fn(c : str) -> bool {
-  (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
-}
+fv_word := fn(c : str) -> bool { lower::fnval::ecallee_ident_char(c) }
 fv_skip := fn(src : ptr(u8), p0 : usize, lim : usize) -> usize {
   mut p := p0
   while p < lim and fv_blank(fv_byte(src, p)) { p = p + 1 }

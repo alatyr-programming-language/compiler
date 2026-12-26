@@ -2685,15 +2685,14 @@ mut AP_MEMO : Option(ptr(mut WBuf)) = Option(ptr(mut WBuf)).None
 mut AP_TREE : Option(ptr(mut WBuf)) = Option(ptr(mut WBuf)).None
 mut AP_MOVED : bool = false
 
-## Whether `d` has a fixed-array parameter `xs : [T; N]` (`ast::Param.pmode` 1 with the literal `N` in
-## `pps`; a tuple parameter shares `pmode` 1 with `pps` 0).
+## Whether `d` has a fixed-array parameter `xs : [T; N]` or a tuple one (`ast::param_is_array`).
 pub sig_has_fixed_array := fn(d : Decl) -> bool {
   mut pp := d.params_head
   loop {
     match pp {
       Some(pq) => {
         pm := deref(ast::param_p(pq))
-        if ast::param_is_array(pm) and pm.pps != 0 { return true }
+        if ast::param_is_array(pm) { return true }
         pp = pm.next
       }
       None => { break }
@@ -5006,6 +5005,10 @@ vcls_known := fn(c : VCls) -> bool {
 }
 ## `v` in the canonical form of `t` (docs/ir.md §3.2), as the builder writes a literal (`build::vty_canon`).
 pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
+## The words a tuple or fixed-array result `[s, s+n)` crosses a call in, else 0 (`build::tuples`).
+pub run_ret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> usize {
+  build::tuples::ib_run_words(decls, src, s, n)
+}
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
 ## Is `t` a pointer record? Sema's MEM-17 typing and the builder's `p + n` ask it (#2055).
