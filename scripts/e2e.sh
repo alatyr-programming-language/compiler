@@ -3168,6 +3168,159 @@ run := fn(k : u64) -> u64 {
 }
 main := fn() -> u64 { run(7) }
 EOF
+  held_program issue2297_struct_item_over_struct_parameter 42 x86_64 <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : S) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(S(a = 7, b = 3)) }
+EOF
+  held_program issue2297_struct_item_over_struct_parameter_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : S) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(S(a = 7, b = 3)) }
+EOF
+  held_program issue2297_struct_item_over_struct_parameter_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : S) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(S(a = 7, b = 3)) }
+EOF
+  held_program issue2297_enum_item_over_enum_parameter 42 x86_64 <<'EOF'
+E := enum { P(u64, u64), Q }
+sum := fn(e : E) -> u64 { match e { P(x, y) => { x + y }; Q => { 2 } } }
+run := fn(k : E) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = sum(k)
+  xs : [E; 2] = [E.P(20, 10), E.Q]
+  for k in xs { x += sum(k) }
+  x
+}
+main := fn() -> u64 { run(E.P(7, 3)) }
+EOF
+  held_program issue2297_enum_item_over_enum_parameter_twins 133 aarch64 riscv64 <<'EOF'
+E := enum { P(u64, u64), Q }
+sum := fn(e : E) -> u64 { match e { P(x, y) => { x + y }; Q => { 2 } } }
+run := fn(k : E) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = sum(k)
+  xs : [E; 2] = [E.P(20, 10), E.Q]
+  for k in xs { x += sum(k) }
+  x
+}
+main := fn() -> u64 { run(E.P(7, 3)) }
+EOF
+  held_program issue2297_enum_item_over_enum_parameter_wasm 134 wasm <<'EOF'
+E := enum { P(u64, u64), Q }
+sum := fn(e : E) -> u64 { match e { P(x, y) => { x + y }; Q => { 2 } } }
+run := fn(k : E) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = sum(k)
+  xs : [E; 2] = [E.P(20, 10), E.Q]
+  for k in xs { x += sum(k) }
+  x
+}
+main := fn() -> u64 { run(E.P(7, 3)) }
+EOF
+  held_program issue2297_struct_over_wider_parameter 42 x86_64 <<'EOF'
+S := struct { a : u64, b : u64 }
+W := struct { a : u64, b : u64, c : u64 }
+run := fn(k : W, on : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.c
+  if on {
+    k : S = S(a = 20, b = 9)
+    x += k.a + k.b
+  }
+  x
+}
+main := fn() -> u64 { run(W(a = 7, b = 1, c = 6), true) }
+EOF
+  held_program issue2297_struct_over_wider_parameter_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+W := struct { a : u64, b : u64, c : u64 }
+run := fn(k : W, on : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.c
+  if on {
+    k : S = S(a = 20, b = 9)
+    x += k.a + k.b
+  }
+  x
+}
+main := fn() -> u64 { run(W(a = 7, b = 1, c = 6), true) }
+EOF
+  held_program issue2297_struct_over_wider_parameter_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+W := struct { a : u64, b : u64, c : u64 }
+run := fn(k : W, on : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.c
+  if on {
+    k : S = S(a = 20, b = 9)
+    x += k.a + k.b
+  }
+  x
+}
+main := fn() -> u64 { run(W(a = 7, b = 1, c = 6), true) }
+EOF
+  held_program issue2297_struct_item_over_float_struct 42 x86_64 <<'EOF'
+S := struct { a : u64, b : u64 }
+F := struct { a : f64, b : u64 }
+main := fn() -> u64 {
+  k : F = F(a = 2.0, b = 10)
+  mut x : u64 = k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  if k.a == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_struct_item_over_float_struct_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+F := struct { a : f64, b : u64 }
+main := fn() -> u64 {
+  k : F = F(a = 2.0, b = 10)
+  mut x : u64 = k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  if k.a == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_struct_item_over_float_struct_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+F := struct { a : f64, b : u64 }
+main := fn() -> u64 {
+  k : F = F(a = 2.0, b = 10)
+  mut x : u64 = k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  if k.a == 2.0 { x } else { 1 }
+}
+EOF
   held_program issue2297_index_over_parameter 42 x86_64 <<'EOF'
 run := fn(k : bool) -> u64 {
   f : f64 = 2.0
