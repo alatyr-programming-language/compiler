@@ -32,6 +32,13 @@ pub ir_sign_open := fn() -> bool { ir::sign_open() }
 pub ir_val_signed := fn(e : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_signed(ir::val_sg_cur(e, src)) }
 pub ir_val_unsigned := fn(e : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_unsigned(ir::val_sg_cur(e, src)) }
 pub ir_pair_unsigned := fn(l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_unsigned(ir::pair_sg_cur(l, r, src)) }
+## No operand of the integer operation `be` over (`l`, `r`), nor its result, is a float (`ir::float_as_int_refuse`).
+pub ir_refuse_float_op := fn(be : ptr(Expr), l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) {
+  ## The right one first: `-x` is `0 - x`, and that zero has no source line.
+  ir::float_as_int_refuse(r, src)
+  ir::float_as_int_refuse(l, src)
+  ir::float_as_int_refuse(be, src)
+}
 pub ir_arith_signed := fn(be : ptr(Expr), l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) -> bool { ir::vs_signed(ir::arith_sg_cur(be, l, r, src)) }
 ## #964 — the twins' entry point: the same record, `VsNotInt` where no record answers instead of the e3
 ## stop (see `ir::arith_sg_soft`). The caller keeps its shape verdict there.
@@ -771,10 +778,18 @@ naming_hit := fn(src : ptr(u8), nm : Option(ModSpan), ctx : bool, ms : usize, ml
   }
 }
 
+## The index `spelling_file` answered last, a place to look first.
+mut SPELL_LAST : usize = 0
 ## The file index whose extent holds offset `off` in the published table: the last file starting at
 ## or before `off` (files are appended in order, so their offsets ascend), if `off` is inside it.
 spelling_file := fn(so : ptr(rt::Vec), sl : ptr(rt::Vec), off : usize) -> Option(u64) {
   n := rt::vec_len(deref(so))
+  ## Most questions are about the file the last one was about. The files are disjoint, so a hit is the answer.
+  last := SPELL_LAST
+  if last < n {
+    at := rt::vec_get(deref(so), last)
+    if at <= off and off < at + rt::vec_get(deref(sl), last) { return Option(u64).Some(u64(last)) }
+  }
   mut lo : usize = 0
   mut hi : usize = n
   while lo < hi {
@@ -783,7 +798,10 @@ spelling_file := fn(so : ptr(rt::Vec), sl : ptr(rt::Vec), off : usize) -> Option
   }
   if lo == 0 { return Option(u64).None }
   k := lo - 1
-  if off < rt::vec_get(deref(so), k) + rt::vec_get(deref(sl), k) { return Option(u64).Some(u64(k)) }
+  if off < rt::vec_get(deref(so), k) + rt::vec_get(deref(sl), k) {
+    SPELL_LAST = k
+    return Option(u64).Some(u64(k))
+  }
   Option(u64).None
 }
 
@@ -1550,6 +1568,7 @@ pub type_span_resolves_alike := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usiz
 ## the same module shared a line, so the first answer (`m`'s struct) was every later one's, and the
 ## root's struct was read with `m`'s layout (#1808, a wrong value).
 same_path_head := fn(src : ptr(u8), as_ : usize, an : usize, bs : usize, bn : usize) -> bool {
+  if as_ == bs and an == bn { return true }
   ha := type_path_head(src, as_, an)
   hb := type_path_head(src, bs, bn)
   if ha.n != hb.n { return false }
@@ -4730,6 +4749,36 @@ pub zero_left_guard_skip := fn(op : i64, l : ptr(Expr), signed : bool) -> bool {
 ## They are spelled `ex_*` for the projections so a reader can see at a glance that the argument is
 ## an `Expr` and the result is a field of ONE variant, with the documented default when the shape
 ## does not match (0 / a null pointer / false) rather than a trap: every caller tests the default.
+
+## #2031: does `e`, an argument of a call, read the local named by the span — the local itself, or a field
+## or an element of it? The twins pass such an aggregate by its own address.
+arg_reads_local := fn(e : ptr(Expr), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  match deref(e) {
+    Expr::Var(vs, vl) => { streq(src, vs, vl, ns, nl) }
+    Expr::Field(base, _fs, _fl) => { arg_reads_local(base, src, ns, nl) }
+    Expr::Index(base, _idx) => { arg_reads_local(base, src, ns, nl) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## #2031: does the call `v` take the local named by the span as an argument (`w = f(w)`)? A wide result
+## written straight into `w` would overwrite the words the callee still reads, so the twins stage it.
+pub call_reads_local := fn(v : ptr(Expr), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  mut g : Option(ptr(mut Arg)) = ex_call_argh(v)
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if arg_reads_local(ga.e, src, ns, nl) { return true }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
 
 pub ex_var_ns := fn(e : ptr(Expr)) -> usize {
   mut r : usize = 0
