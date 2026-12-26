@@ -3899,30 +3899,30 @@ comptime_slot_expr := fn(ctslots : ptr(SVec), src : ptr(u8), s : usize, n : usiz
   unchecked bitcast(ptr(Expr), result)
 }
 
-## Whether the latest entry for the binding at `s` already says `ek` and `sns`. An unrolled loop visits its
+## Whether the latest entry for the binding at `s` already says `ek` and `v`. An unrolled loop visits its
 ## body once an iteration, and binding the same declaration again would add an entry that changes no answer:
 ## the readers above take the greatest `off`, and the last entry among equal ones. Without this a 256-step
 ## `uint(256)` division left thousands of copies for every name lookup to walk.
-comptime_slot_bound := fn(cts : SVec, s : usize, ek : u8, sns : usize) -> bool {
-  st := svec_stride()
-  mut i := cts.len
+comptime_slot_bound := fn(cts : ptr(SVec), s : usize, ek : u8, v : usize) -> bool {
+  mut i := svec_len(cts)
   while i > 0 {
     i -= 1
-    e : ptr(mut SlotEntry) = unchecked bitcast(ptr(mut SlotEntry), cts.base + i * st)
-    if deref(e).off == s { return deref(e).ek == ek and deref(e).sns == sns }
+    e := deref(slot_at(cts, i))
+    if e.off == s { return e.ek == ek and e.sns == v }
   }
   false
 }
 
 bind_comptime_slot := fn(in out cts : SVec, src : ptr(u8), s : usize, n : usize, v : ptr(Expr)) {
   if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
-  if comptime_slot_bound(cts, s, 255, unchecked bitcast(usize, v)) { return }
-  svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = unchecked bitcast(usize, v), snl = 0, ek = 255, estride = 0, eek = 0, is_ref = false))
+  vp := unchecked bitcast(usize, v)
+  if comptime_slot_bound(ptr(cts), s, 255, vp) { return }
+  svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = vp, snl = 0, ek = 255, estride = 0, eek = 0, is_ref = false))
 }
 
 bind_comptime_shadow := fn(in out cts : SVec, s : usize, n : usize) {
   if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
-  if comptime_slot_bound(cts, s, 254, 0) { return }
+  if comptime_slot_bound(ptr(cts), s, 254, 0) { return }
   svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = 0, snl = 0, ek = 254, estride = 0, eek = 0, is_ref = false))
 }
 
