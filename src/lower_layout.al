@@ -663,6 +663,49 @@ pub set_spelling_modules := fn(src : ptr(u8), ms : ptr(rt::Vec), ml : ptr(rt::Ve
   TSM_SO = Option(ptr(rt::Vec)).Some(so)
   TSM_SL = Option(ptr(rt::Vec)).Some(sl)
   TSM_SEP = Option(ptr(rt::Vec)).Some(seps)
+  TSM_LINE_N = 0
+  QTP_LIVE = false
+}
+## The `module <name>` lines the parser met in this table's buffer (`note_module_line`), two words each, the
+## name's offset and length, ascending by offset. A declaration below such a line carries that name as its
+## module (`parser::parse_program`), so a name written there is resolved from it (#1839).
+mut TSM_LINE_BASE : rt::WTab = rt::WTab(0)
+mut TSM_LINE_CAP : rt::Words = rt::Words(0)
+mut TSM_LINE_N : usize = 0
+## Record the `module` line whose name is `[s, s+n)`. A second parse of the file finds it recorded.
+pub note_module_line := fn(src : ptr(u8), s : usize, n : usize) {
+  srco : Option(ptr(u8)) = TSM_SRC
+  match srco { Some(ps) => { if ps != src { return } }; None => { return } }
+  k := module_lines_below(s)
+  if module_line_at(k, s) { return }
+  mut lb := TSM_LINE_BASE
+  mut lc := TSM_LINE_CAP
+  rt::wtab_reserve(lb, lc, rt::wtab_words(TSM_LINE_N, 2), rt::wtab_words(TSM_LINE_N + 1, 2))
+  TSM_LINE_BASE = lb
+  TSM_LINE_CAP = lc
+  mut i : usize = TSM_LINE_N
+  while i > k {
+    rt::wtab_set(lb, rt::wtab_at(i, 2, 0), rt::wtab_get(lb, rt::wtab_at(i - 1, 2, 0)))
+    rt::wtab_set(lb, rt::wtab_at(i, 2, 1), rt::wtab_get(lb, rt::wtab_at(i - 1, 2, 1)))
+    i -= 1
+  }
+  rt::wtab_set(lb, rt::wtab_at(k, 2, 0), s)
+  rt::wtab_set(lb, rt::wtab_at(k, 2, 1), n)
+  TSM_LINE_N = TSM_LINE_N + 1
+}
+## How many recorded `module` lines have their name below offset `off`.
+module_lines_below := fn(off : usize) -> usize {
+  mut lo : usize = 0
+  mut hi : usize = TSM_LINE_N
+  while lo < hi {
+    mid : usize = lo + (hi - lo) / 2
+    if rt::wtab_get(TSM_LINE_BASE, rt::wtab_at(mid, 2, 0)) < off { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+## Whether the `k`-th recorded `module` line has its name at offset `s`.
+module_line_at := fn(k : usize, s : usize) -> bool {
+  k < TSM_LINE_N and rt::wtab_get(TSM_LINE_BASE, rt::wtab_at(k, 2, 0)) == s
 }
 ## A single-source pipeline has one module, so the published module already answers every name.
 pub clear_spelling_modules := fn() {
@@ -748,6 +791,35 @@ pub spelling_module_of := fn(k : u64) -> ModSpan {
   }
   r
 }
+## The offset published file `k` starts at.
+spelling_file_start := fn(k : u64) -> usize {
+  soo : Option(ptr(rt::Vec)) = TSM_SO
+  match soo {
+    Some(so) => { return rt::vec_get(deref(so), usize(k)) }
+    None => { panic("lower_layout: spelling_file_start — a file index with no published module table") }
+  }
+  0
+}
+## The module offset `s` is written in, within the file that starts at `fs` and holds module `m`: the name
+## on the nearest `module <name>` line above `s`, else `m`.
+module_line_above := fn(fs : usize, s : usize, m : ModSpan) -> ModSpan {
+  k := module_lines_below(s)
+  if k == 0 { return m }
+  ls := rt::wtab_get(TSM_LINE_BASE, rt::wtab_at(k - 1, 2, 0))
+  if ls < fs { return m }
+  ModSpan(s = ls, l = rt::wtab_get(TSM_LINE_BASE, rt::wtab_at(k - 1, 2, 1)))
+}
+## The module of the file whose `module` line has its name at `ms`; None when `ms` is no such name. It is the
+## parent of the module the line opens, so a name declared above the line is still found below it.
+module_line_file := fn(src : ptr(u8), ms : usize) -> Option(ModSpan) {
+  none := Option(ModSpan).None
+  if not module_line_at(module_lines_below(ms), ms) { return none }
+  fo : Option(u64) = spelling_file_at(src, ms)
+  match fo {
+    Some(k) => { return Option(ModSpan).Some(spelling_module_of(k)) }
+    None => { return none }
+  }
+}
 ## The module whose TEXT holds offset `s` of `src`, read off the published file table: `None` exactly
 ## when `spelling_file_at` is. The one answer to "which module wrote this span", read by
 ## `type_naming_at` below and by sema's `sema_span_module`.
@@ -755,7 +827,8 @@ pub spelling_module_at := fn(src : ptr(u8), s : usize) -> Option(ModSpan) {
   fo : Option(u64) = spelling_file_at(src, s)
   match fo {
     Some(k) => {
-      m : ModSpan = spelling_module_of(k)
+      fm : ModSpan = spelling_module_of(k)
+      m : ModSpan = module_line_above(spelling_file_start(k), s, fm)
       return Option(ModSpan).Some(m)
     }
     None => {}
@@ -1082,6 +1155,75 @@ LNI_L = lb
 LNI_NB = nb
 LNI_N = cnt
 LNI_D = unchecked bitcast(usize, deref(decls).data)
+  build_projection_index(decls, src)
+}
+## THE NAMES A PROJECTION LISTS (#1839). A projection `(A, B) := M` is one nameless declaration whose names exist
+## only in its text, so asking whether a module lists a name read the text of every projection, for every
+## enclosing scope of every type lookup: about half the time of a self-build. This index, live exactly when
+## `LNI` is, maps a listed name to its projections: `PNI_H` holds per bucket an entry number plus one, `PNI_E`
+## three words per entry: the next entry of the bucket plus one, the name's hash, the projection's index.
+mut PNI_H : rt::WTab = rt::WTab(0)
+mut PNI_HC : rt::Words = rt::Words(0)
+mut PNI_E : rt::WTab = rt::WTab(0)
+mut PNI_EC : rt::Words = rt::Words(0)
+mut PNI_NB : usize = 0
+## Whether `d` is the parser's nameless marker of a projection, its `ret` span the verbatim text.
+is_projection := fn(d : Decl) -> bool {
+  d.kind == DECL_KIND_VALUE and d.name_len == 0 and not d.is_fn and d.arity == 0 and d.ret_tl != 0
+}
+build_projection_index := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
+  cnt := rt::vec_len(deref(decls))
+  mut names : usize = 0
+  for i in 0..cnt {
+    d := deref(decl_get(decls, i))
+    if is_projection(d) { names += projection_names(src, d, i, 0, false) }
+  }
+  mut nb : usize = 64
+  while nb < names * 2 { nb = nb * 2 }
+  mut hb := PNI_H
+  mut hc := PNI_HC
+  rt::wtab_reserve(hb, hc, rt::wtab_words(0, 1), rt::wtab_words(nb, 1))
+  PNI_H = hb
+  PNI_HC = hc
+  mut eb := PNI_E
+  mut ec := PNI_EC
+  rt::wtab_reserve(eb, ec, rt::wtab_words(0, 3), rt::wtab_words(names + 1, 3))
+  PNI_E = eb
+  PNI_EC = ec
+  PNI_NB = nb
+  for b in 0..nb { rt::wtab_set(PNI_H, rt::wtab_at(b, 1, 0), 0) }
+  ## last declaration first, each entry put at the front of its bucket: a walk meets them in order
+  mut at : usize = 0
+  mut j : usize = cnt
+  while j > 0 {
+    j -= 1
+    d := deref(decl_get(decls, j))
+    if is_projection(d) { at += projection_names(src, d, j, at, true) }
+  }
+}
+## How many names the projection `d`, declaration `i`, lists; with `put`, each is entered from entry `at` on.
+projection_names := fn(src : ptr(u8), d : Decl, i : usize, at : usize, put : bool) -> usize {
+  pl : Option(ast::ProjList) = ast::proj_list(src, d.ret_ts, d.ret_tl)
+  mut n : usize = 0
+  match pl {
+    Some(l) => {
+      mut m := ast::proj_name_next(src, l.le, l.ls)
+      while m.n != 0 {
+        if put { projection_put(at + n, _fnv_name(src, m.s, m.n), i) }
+        n += 1
+        m = ast::proj_name_next(src, l.le, m.s + m.n)
+      }
+    }
+    None => {}
+  }
+  n
+}
+projection_put := fn(e : usize, th : usize, i : usize) {
+  b := rt::wtab_at(th & (PNI_NB - 1), 1, 0)
+  rt::wtab_set(PNI_E, rt::wtab_at(e, 3, 0), rt::wtab_get(PNI_H, b))
+  rt::wtab_set(PNI_E, rt::wtab_at(e, 3, 1), th)
+  rt::wtab_set(PNI_E, rt::wtab_at(e, 3, 2), i)
+  rt::wtab_set(PNI_H, b, e + 1)
 }
 ## Forget the index: every cursor covers all declarations again until the next build.
 pub drop_layout_name_index := fn() { LNI_B = 0 }
@@ -1329,6 +1471,7 @@ type_ref_ambiguous := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
     }
   }
   if hits <= 1 or best >= 0 or prelude_has { return false }
+  if type_name_bound(decls, src, s, n) { return false }   ## an alias or a projection names it (#1839)
   binding_type_idx(decls, src, nm.s, nm.n, usize(k)) < 0
 }
 
@@ -1393,6 +1536,25 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   nmod := type_naming_at(src, s)
   if _sdc_n[h] == n and _sdc_src[h] == srcw and naming_hit(src, nmod, _sdc_ctx[h], _sdc_ms[h], _sdc_ml[h])
      and streq(src, _sdc_s[h], _sdc_n[h], s, n) and same_path_head(src, _sdc_s[h], _sdc_n[h], s, n) { return _sdc_i[h] }
+  tn : TypeName = type_name_of(decls, src, s, n)
+  mut res := 0 - 1
+  match tn {
+    TypeName::Decl(i) => { res = decl_index_of_kind(decls, i, DECL_KIND_STRUCT) }
+    TypeName::Path(ps, pn) => { res = struct_decl_by_rank(decls, src, ps, pn) }
+    TypeName::Free => { res = struct_decl_by_rank(decls, src, s, n) }
+  }
+  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = srcw; _sdc_i[h] = res
+  match nmod {
+    Some(m) => { _sdc_ms[h] = m.s; _sdc_ml[h] = m.l; _sdc_ctx[h] = true }
+    None => { _sdc_ms[h] = 0; _sdc_ml[h] = 0; _sdc_ctx[h] = false }
+  }
+  res
+}
+## The struct a name means that no module of its §3 chain binds (an ambient prelude name, a library path),
+## and in a pass with no naming module: the ranked struct of the name, else the target of an alias of it.
+struct_decl_by_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  nmod := type_naming_at(src, s)
   nm := name_tail(src, s, n)
   sqh := type_path_head(src, s, n)
   mut res := type_decl_ranked(decls, src, s, n, 2, "struct")
@@ -1430,12 +1592,20 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   }
   ## no direct struct of this name, but the name is a type alias -> resolve its RHS (tail name).
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 2, "struct") }
-  _sdc_s[h] = s; _sdc_n[h] = n; _sdc_src[h] = srcw; _sdc_i[h] = res
-  match nmod {
-    Some(m) => { _sdc_ms[h] = m.s; _sdc_ml[h] = m.l; _sdc_ctx[h] = true }
-    None => { _sdc_ms[h] = 0; _sdc_ml[h] = 0; _sdc_ctx[h] = false }
-  }
   res
+}
+
+## Whether the name `[s, s+n)` resolves to a generic struct or enum.
+names_generic_type := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  si := struct_decl_of(decls, src, s, n)
+  if si >= 0 {
+    sd := deref(decl_get(decls, usize(si)))
+    if sd.is_generic { return true }
+  }
+  ei := enum_decl_of(decls, src, s, n)
+  if ei < 0 { return false }
+  ed := deref(decl_get(decls, usize(ei)))
+  ed.is_generic
 }
 
 ## The GENERIC-INSTANCE span a TYPE-ALIAS name `[s, s+n)` stands for (TYP-10 slice C, Types §7:
@@ -1449,6 +1619,18 @@ pub struct_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## span is consumed: `ct_arr_len` (layout) and the lower's generic-operator route (operand head +
 ## comptime binding). One level only — an alias-of-alias is out of scope.
 pub alias_rhs := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> LSpan {
+  bo : Option(u64) = type_name_decl(decls, src, s, n)
+  match bo {
+    Some(bi) => {
+      bd := deref(decl_get(decls, usize(bi)))
+      if bd.kind == DECL_KIND_VALUE and bd.arity == 0 and bd.alias_tl != 0 {
+        gh := base_type_name(src, bd.alias_ts, bd.alias_tl)
+        if names_generic_type(decls, src, gh.s, gh.n) { return LSpan(s = bd.alias_ts, n = bd.alias_tl) }
+      }
+      return LSpan(s = s, n = n)
+    }
+    None => {}
+  }
   cnt := rt::vec_len(deref(decls))
   nm := name_tail(src, s, n)
   nmod := type_naming_at(src, s)
@@ -1471,20 +1653,9 @@ pub alias_rhs := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -
        and alias_cand_rank(src, d.mod_start, d.mod_len, nmod, rqh) >= a_best {
       a_best = alias_cand_rank(src, d.mod_start, d.mod_len, nmod, rqh)
       bh := base_type_name(src, d.alias_ts, d.alias_tl)
-      sdi := struct_decl_of(decls, src, bh.s, bh.n)
-      edi := enum_decl_of(decls, src, bh.s, bh.n)
-      mut generic_target := false
-      if sdi >= 0 {
-        sdd := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(sdi))))
-        if sdd.is_generic { generic_target = true }
-      }
-      if edi >= 0 {
-        edd := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(edi))))
-        if edd.is_generic { generic_target = true }
-      }
       ## A generic enum alias keeps the full RHS just like a generic struct alias. Without this,
       ## `R := Result(u64, E)` loses the comptime arguments at every bare `R` use site.
-      if generic_target { rs = d.alias_ts; rn = d.alias_tl }
+      if names_generic_type(decls, src, bh.s, bh.n) { rs = d.alias_ts; rn = d.alias_tl }
     }
     i += 1
   }
@@ -1498,6 +1669,23 @@ pub alias_rhs := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -
 ## the underlying's exact runtime representation. Resolved by tail name (a qualified
 ## `mod::Id` still finds the brand decl).
 pub brand_underlying := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> LSpan {
+  t : TypeName = type_name_at(decls, src, s, n, false)
+  match t {
+    TypeName::Decl(i) => {
+      bd := deref(decl_get(decls, i))
+      if bd.kind == DECL_KIND_VALUE and bd.arity == 1 { return LSpan(s = bd.ret_ts, n = bd.ret_tl) }
+      return LSpan(s = 0, n = 0)
+    }
+    ## an alias of a library's type: its path is ranked; an alias of a builtin is no brand
+    TypeName::Path(ps, pn) => {
+      if type_path_head(src, ps, pn).n == 0 { return LSpan(s = 0, n = 0) }
+      return brand_by_rank(decls, src, ps, pn)
+    }
+    TypeName::Free => { return brand_by_rank(decls, src, s, n) }
+  }
+}
+## The underlying type of the best-ranked brand a name no module of its chain binds can mean.
+brand_by_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> LSpan {
   cnt := rt::vec_len(deref(decls))
   nm := name_tail(src, s, n)
   bqh := type_path_head(src, s, n)
@@ -5984,6 +6172,24 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   nmod := type_naming_at(src, s)
   if _edc_n[h] == n and _edc_src[h] == srcw and naming_hit(src, nmod, _edc_ctx[h], _edc_ms[h], _edc_ml[h])
      and streq(src, _edc_s[h], _edc_n[h], s, n) and same_path_head(src, _edc_s[h], _edc_n[h], s, n) { return _edc_i[h] }
+  tn : TypeName = type_name_of(decls, src, s, n)
+  mut res := 0 - 1
+  match tn {
+    TypeName::Decl(i) => { res = decl_index_of_kind(decls, i, DECL_KIND_ENUM) }
+    TypeName::Path(ps, pn) => { res = enum_decl_by_rank(decls, src, ps, pn) }
+    TypeName::Free => { res = enum_decl_by_rank(decls, src, s, n) }
+  }
+  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = srcw; _edc_i[h] = res
+  match nmod {
+    Some(m) => { _edc_ms[h] = m.s; _edc_ml[h] = m.l; _edc_ctx[h] = true }
+    None => { _edc_ms[h] = 0; _edc_ml[h] = 0; _edc_ctx[h] = false }
+  }
+  res
+}
+## `struct_decl_by_rank` for an enum or a union.
+enum_decl_by_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  cnt := rt::vec_len(deref(decls))
+  nmod := type_naming_at(src, s)
   nm := name_tail(src, s, n)
   eqh := type_path_head(src, s, n)
   mut res := type_decl_ranked(decls, src, s, n, 3, "enum or union")
@@ -6013,11 +6219,6 @@ pub enum_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   ## Follow exactly one type-alias hop. The resolved declaration is still the nominal target;
   ## generic callers recover the full RHS through alias_rhs below.
   if res < 0 and alias_tl != 0 { res = type_decl_ranked(decls, src, alias_ts, alias_tl, 3, "enum or union") }
-  _edc_s[h] = s; _edc_n[h] = n; _edc_src[h] = srcw; _edc_i[h] = res
-  match nmod {
-    Some(m) => { _edc_ms[h] = m.s; _edc_ml[h] = m.l; _edc_ctx[h] = true }
-    None => { _edc_ms[h] = 0; _edc_ml[h] = 0; _edc_ctx[h] = false }
-  }
   res
 }
 
@@ -6919,12 +7120,15 @@ qm_path_shaped := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## a split on `__` (Modules §6.6): `p___q` is `p_/q.al` or `p/_q.al`, and `a__b` is `a/b.al` or the single
 ## file `a__b.al`. Guessing at the text gave each a parent it does not have, so the walk skipped the real
 ## parent's bindings, or asked a phantom `a` for its children and took the top-level `a__k` for `a::k` (#1808).
+## A module opened by a `module` line has its file's module as parent (`module_line_file`).
 qm_parent := fn(src : ptr(u8), ms : usize, ml : usize) -> ModSpan {
   mut j : usize = ml
   while j > 2 {
     if str_at((src + ms + j - 2), 2) == "::" { return ModSpan(s = ms, l = j - 2) }
     j = j - 1
   }
+  lf : Option(ModSpan) = module_line_file(src, ms)
+  match lf { Some(f) => { return f }; None => {} }
   qm_tree_parent(src, ms, ml)
 }
 
@@ -6971,12 +7175,51 @@ qm_sep_at := fn(sv : ptr(rt::Vec), off : usize) -> bool {
   i < rt::vec_len(deref(sv)) and rt::vec_get(deref(sv), i) == off
 }
 
+## The parents `qm_tree_scan` found, `QTP_CAP` slots of four words: the module's offset plus one (0 is an empty
+## slot), its length, and the parent's offset and length, length 0 for the root. A module whose slot another
+## one holds replaces it. `set_spelling_modules` publishes a new tree and empties the table.
+QTP_CAP : usize = 1024
+mut QTP_BASE : rt::WTab = rt::WTab(0)
+mut QTP_WORDS : rt::Words = rt::Words(0)
+mut QTP_LIVE : bool = false
+## Every enclosing scope of every type lookup asks for a parent, and the scan reads the whole file table (#1839).
+qm_tree_parent := fn(src : ptr(u8), ms : usize, ml : usize) -> ModSpan {
+  root := ModSpan(s = TRM_RS, l = TRM_RL)
+  t := qm_tree(src)
+  match t {
+    Some(tr) => {
+      if not QTP_LIVE {
+        mut qb := QTP_BASE
+        mut qw := QTP_WORDS
+        rt::wtab_reserve(qb, qw, rt::wtab_words(0, 4), rt::wtab_words(QTP_CAP, 4))
+        QTP_BASE = qb
+        QTP_WORDS = qw
+        for i in 0..QTP_CAP { rt::wtab_set(qb, rt::wtab_at(i, 4, 0), 0) }
+        QTP_LIVE = true
+      }
+      k : usize = (ms + ml) & (QTP_CAP - 1)
+      if rt::wtab_get(QTP_BASE, rt::wtab_at(k, 4, 0)) == ms + 1 and rt::wtab_get(QTP_BASE, rt::wtab_at(k, 4, 1)) == ml {
+        pl := rt::wtab_get(QTP_BASE, rt::wtab_at(k, 4, 3))
+        if pl == 0 { return root }
+        return ModSpan(s = rt::wtab_get(QTP_BASE, rt::wtab_at(k, 4, 2)), l = pl)
+      }
+      p := qm_tree_scan(src, ms, ml)
+      is_root := p.s == root.s and p.l == root.l
+      rt::wtab_set(QTP_BASE, rt::wtab_at(k, 4, 0), ms + 1)
+      rt::wtab_set(QTP_BASE, rt::wtab_at(k, 4, 1), ml)
+      rt::wtab_set(QTP_BASE, rt::wtab_at(k, 4, 2), p.s)
+      rt::wtab_set(QTP_BASE, rt::wtab_at(k, 4, 3), if is_root { 0 } else { p.l })
+      return p
+    }
+    None => { return root }
+  }
+}
 ## The parent of the module `[ms, ms+ml)` read off the module tree. A file whose identity is that module, or
 ## runs through it with a separator right after it, holds it; the parent is that identity up to its last
 ## separator before `ms + ml`, the root when there is none. The file whose identity starts at `ms` answers
 ## first, since the walk carries the bytes of the file it came from; another file spelling the same text
 ## answers otherwise. A module no file holds (no table, or one published without a tree) is top-level.
-qm_tree_parent := fn(src : ptr(u8), ms : usize, ml : usize) -> ModSpan {
+qm_tree_scan := fn(src : ptr(u8), ms : usize, ml : usize) -> ModSpan {
   root := ModSpan(s = TRM_RS, l = TRM_RL)
   t := qm_tree(src)
   match t {
@@ -7098,25 +7341,32 @@ qm_bound_at := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, g
 
 ## The module-path head `M` of a listed member projection `(…, g, …) := M` of the scope `[ms, ms+ml)` itself,
 ## else None (Modules §4.1.1). The parser keeps a projection as a nameless value declaration whose `ret` span
-## is its verbatim text, so every one sits in the empty name's index bucket.
+## is its verbatim text; the names in it are indexed (`build_projection_index`).
 qm_listed_head_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, g : LSpan) -> Option(LSpan) {
   cnt := rt::vec_len(deref(decls))
-  th := _fnv_name(src, 0, 0)
-  mut jc := lni_lo(decls, cnt, th)
-  jce := lni_hi(decls, cnt, th)
-  while jc < jce {
-    i := lni_at(decls, cnt, jc)
-    jc = jc + 1
-    if lni_skip(decls, cnt, i, th) == false {
-      d := deref(decl_get(decls, i))
-      if d.kind == DECL_KIND_VALUE and d.name_len == 0 and not d.is_fn and d.arity == 0 and d.ret_tl != 0
-         and qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) {
-        h := ll_projection_head_for(src, d.ret_ts, d.ret_tl, g.s, g.n)
+  if lni_live(decls, cnt) {
+    th := _fnv_name(src, g.s, g.n)
+    mut e := rt::wtab_get(PNI_H, rt::wtab_at(th & (PNI_NB - 1), 1, 0))
+    while e != 0 {
+      if rt::wtab_get(PNI_E, rt::wtab_at(e - 1, 3, 1)) == th {
+        h := qm_listed_head_at(decls, src, ms, ml, g, rt::wtab_get(PNI_E, rt::wtab_at(e - 1, 3, 2)))
         if h.n != 0 { return Option(LSpan).Some(h) }
       }
+      e = rt::wtab_get(PNI_E, rt::wtab_at(e - 1, 3, 0))
     }
+    return Option(LSpan).None
+  }
+  for i in 0..cnt {
+    h := qm_listed_head_at(decls, src, ms, ml, g, i)
+    if h.n != 0 { return Option(LSpan).Some(h) }
   }
   Option(LSpan).None
+}
+## The head declaration `i` gives `g` when it is a projection of the scope `[ms, ms+ml)` that lists it, else 0/0.
+qm_listed_head_at := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, g : LSpan, i : usize) -> LSpan {
+  d := deref(decl_get(decls, i))
+  if not is_projection(d) or not qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) { return LSpan(s = 0, n = 0) }
+  ll_projection_head_for(src, d.ret_ts, d.ret_tl, g.s, g.n)
 }
 
 ## What a listed projection `(…, g, …) := M` of the scope `[ms, ms+ml)` binds `g` to: `M::g`, with `M`
@@ -7197,6 +7447,201 @@ pub head_module_at := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : u
       }
     }
     None => { return none }
+  }
+}
+
+## ---- what a type name means (#1839) ------------------------------------------------------------
+## A name means the declaration of the innermost module that binds it, whatever its kind (Declarations §5,
+## §6.1; Modules §3): a struct, an enum, a brand, an alias, or a name listed by a projection `(A, B) := M`,
+## which is sugar for `A := M::A` (Modules §4.1.1). The head of a path is resolved the same way (`qm_resolve`)
+## and the module it names must bind the last segment itself. An alias is erased (§4.1): its right-hand side
+## is resolved from the module that declares it. The layout resolvers (`struct_decl_of`, `enum_decl_of`,
+## `alias_rhs`, `brand_underlying`) and the parser's struct-literal head all ask here, so they agree.
+##   Decl(i)     the declaration, aliases followed: a struct or enum, or a value that names no type
+##   Path(s, n)  an alias whose right-hand side `[s, s+n)` no module binds: a builtin or prelude type
+##   Free        no module binds the name itself
+pub TypeName := enum { Decl(usize), Path(usize, usize), Free }
+## One step of it: `At(i)` the declaration bound, `Lost` a projection whose target is not found, `No` none.
+TypeBound := enum { At(usize), Lost, No }
+
+tn_bound_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, g : LSpan, depth : usize) -> TypeBound {
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, g.s, g.n)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    jc = jc + 1
+    if not lni_skip(decls, cnt, i, th) {
+      d := deref(decl_get(decls, i))
+      if (d.kind == DECL_KIND_VALUE or d.kind == DECL_KIND_STRUCT or d.kind == DECL_KIND_ENUM)
+         and streq(src, d.name_start, d.name_len, g.s, g.n) and qm_same_mod(src, d.mod_start, d.mod_len, ms, ml) {
+        return TypeBound.At(i)
+      }
+    }
+  }
+  lh := qm_listed_head_in(decls, src, ms, ml, g)
+  match lh {
+    Some(h) => { return tn_listed_in(decls, src, ms, ml, h, g, depth) }
+    None => { return TypeBound.No }
+  }
+}
+
+## What the projection `(…, g, …) := h` of the module `[ms, ms+ml)` binds `g` to.
+tn_listed_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, h : LSpan, g : LSpan, depth : usize) -> TypeBound {
+  if depth > 8 { return TypeBound.Lost }
+  q := qm_resolve(decls, src, ms, ml, h, 0)
+  mut tm := h
+  match q {
+    QualMod::Module(a, b) => { tm = LSpan(s = a, n = b) }
+    QualMod::Text(a, b) => { tm = LSpan(s = a, n = b) }
+    QualMod::Unbound => {}
+    QualMod::Unresolved => { return TypeBound.Lost }
+  }
+  r := tn_bound_in(decls, src, tm.s, tm.n, g, depth + 1)
+  match r {
+    TypeBound::At(i) => { return r }
+    TypeBound::Lost => { return r }
+    TypeBound::No => { return TypeBound.Lost }
+  }
+}
+
+## The declaration the type name `[s, s+n)` (type arguments ignored) is bound to where it is written in the
+## module `[ms, ms+ml)`, no alias followed.
+tn_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> TypeBound {
+  b := base_type_name(src, s, n)
+  if b.n == 0 { return TypeBound.No }
+  qh := type_path_head(src, b.s, b.n)
+  g := name_tail(src, b.s, b.n)
+  if qh.n != 0 {
+    q := qm_resolve(decls, src, ms, ml, qh, 0)
+    match q {
+      QualMod::Module(a, c) => { return tn_bound_in(decls, src, a, c, g, 0) }
+      QualMod::Text(a, c) => { return tn_bound_in(decls, src, a, c, g, 0) }
+      QualMod::Unbound => { return tn_bound_in(decls, src, qh.s, qh.n, g, 0) }
+      QualMod::Unresolved => { return TypeBound.Lost }
+    }
+  }
+  mut cs : usize = ms
+  mut cl : usize = ml
+  loop {
+    r := tn_bound_in(decls, src, cs, cl, g, 0)
+    match r {
+      TypeBound::At(i) => { return r }
+      TypeBound::Lost => { return r }
+      TypeBound::No => {}
+    }
+    if qm_is_root(cs, cl) { break }
+    p := qm_parent(src, cs, cl)
+    cs = p.s
+    cl = p.l
+  }
+  TypeBound.No
+}
+
+## What the type name `[s, s+n)` written in the module `[ms, ms+ml)` means, aliases followed.
+pub type_name_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> TypeName {
+  type_name_walk(decls, src, ms, ml, s, n, true)
+}
+## The same; a brand is read through to its underlying type for its layout, or answers as itself.
+type_name_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize, through_brand : bool) -> TypeName {
+  mut cs : usize = ms
+  mut cl : usize = ml
+  mut p := LSpan(s = s, n = n)
+  mut hops : usize = 0
+  while hops <= 8 {
+    b := tn_bound(decls, src, cs, cl, p.s, p.n)
+    mut bi : usize = 0
+    mut at := false
+    match b {
+      TypeBound::At(i) => { bi = i ; at = true }
+      TypeBound::Lost => {}
+      TypeBound::No => {}
+    }
+    if not at { break }
+    d := deref(decl_get(decls, bi))
+    if d.kind != DECL_KIND_VALUE or (d.arity == 1 and not through_brand) { return TypeName.Decl(bi) }
+    ## The right-hand side: a path or a brand's underlying type in the `ret` span, else a name or an
+    ## instance `Pair(u64)`, which has the declaration of its head. Any other value names no declared type.
+    mut r := LSpan(s = d.ret_ts, n = d.ret_tl)
+    if r.n == 0 and d.arity == 0 { r = base_type_name(src, d.alias_ts, d.alias_tl) }
+    if r.n == 0 or not qm_path_shaped(src, r.s, r.n) { return TypeName.Decl(bi) }
+    cs = d.mod_start
+    cl = d.mod_len
+    p = r
+    hops = hops + 1
+  }
+  if hops == 0 { return TypeName.Free }
+  TypeName.Path(p.s, p.n)
+}
+
+## Whether `[s, s+n)` spells an instance with its arguments (`Box(S)`). No declaration has that name: the
+## resolvers below answer it as unbound, and a caller that wants the generic asks for the head and substitutes.
+spells_instance := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  b := base_type_name(src, s, n)
+  b.n != n
+}
+
+## `type_name_in` from the module that spells `[s, s+n)`; Free when no naming module is known.
+type_name_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> TypeName {
+  type_name_at(decls, src, s, n, true)
+}
+type_name_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, through_brand : bool) -> TypeName {
+  if spells_instance(src, s, n) { return TypeName.Free }
+  nmod := type_naming_at(src, s)
+  match nmod {
+    Some(m) => { return type_name_walk(decls, src, m.s, m.l, s, n, through_brand) }
+    None => { return TypeName.Free }
+  }
+}
+
+## The declaration the module that spells `[s, s+n)` binds the name to, a projection followed and an alias
+## not; None when no module binds it.
+type_name_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(u64) {
+  if spells_instance(src, s, n) { return Option(u64).None }
+  nmod := type_naming_at(src, s)
+  match nmod {
+    Some(m) => {
+      b := tn_bound(decls, src, m.s, m.l, s, n)
+      match b {
+        TypeBound::At(i) => { return Option(u64).Some(u64(i)) }
+        TypeBound::Lost => {}
+        TypeBound::No => {}
+      }
+    }
+    None => {}
+  }
+  Option(u64).None
+}
+type_name_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  bo : Option(u64) = type_name_decl(decls, src, s, n)
+  match bo { Some(i) => { return true }; None => { return false } }
+}
+
+## Where declaration `i` writes its name.
+pub decl_name_start := fn(decls : ptr(rt::Vec), i : usize) -> usize {
+  d := deref(decl_get(decls, i))
+  d.name_start
+}
+## Declaration `i` when it is of kind `k`, else -1.
+decl_index_of_kind := fn(decls : ptr(rt::Vec), i : usize, k : u8) -> i64 {
+  d := deref(decl_get(decls, i))
+  if d.kind == k { return i64(i) }
+  0 - 1
+}
+
+## Whether `d` is an alias of a type (`Node := Leaf`, `Two := Pair(u64)`, `Word := u64`): an erased
+## declaration (Modules §4.1), never a value. The parser records the same span for a value `x := f(1)` and
+## `x := y`, so the right-hand side has to resolve to a type; only a generic type takes arguments.
+pub is_type_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn or d.kind != DECL_KIND_VALUE or d.arity != 0 or d.alias_tl == 0 { return false }
+  bh := base_type_name(src, d.alias_ts, d.alias_tl)
+  if bh.n != d.alias_tl { return names_generic_type(decls, src, bh.s, bh.n) }
+  t := type_name_in(decls, src, d.mod_start, d.mod_len, bh.s, bh.n)
+  match t {
+    TypeName::Decl(i) => { return decl_index_of_kind(decls, i, DECL_KIND_VALUE) < 0 }
+    TypeName::Path(ps, pn) => { return type_name_known(decls, src, ps, pn) }
+    TypeName::Free => { return type_name_known(decls, src, bh.s, bh.n) }
   }
 }
 

@@ -172,51 +172,19 @@ d_collect_enum_table := fn(decls : rt::Vec, src : ptr(u8), in out ev : rt::Vec) 
   collect_enum_aliases(decls, src, ev)
 }
 
-## Issue #1751 — the PASS-1 alias table the struct-literal parse follows (`parser::set_alias_tbl`):
-## one 6-word record per `name := path` declaration (kind 0, no arity, a right-hand side that is a
-## recorded path or a single name — the shapes `lower_layout::qualified_module_alias` reads), `name,
-## module, rhs` spans. Which of them stand for a module or a struct is the parser's question.
-d_alias_table_words := fn(decls : rt::Vec) -> usize {
-  mut w : usize = 0
+## Issues #1751, #1839 — the PASS-1 declarations a type name can mean (`parser::set_type_decls`): the handles of
+## every struct, enum and value declaration. PASS 2 refills `decls`; the records themselves stay in `tar`.
+collect_type_decls := fn(decls : rt::Vec, src : ptr(u8), in out tar : rt::Arena, in out tv : rt::Vec) {
   mut di : usize = 0
   while di < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, di)))
-    if d.kind == 0 and d.arity == 0 { w = w + 6 }
-    di += 1
-  }
-  w
-}
-collect_alias_table := fn(decls : rt::Vec, in out av : rt::Vec) {
-  mut di : usize = 0
-  while di < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, di)))
-    ## The right-hand side: a recorded path (`n::S`, `a::b`), else a single name (`g := geo`), which
-    ## the parser keeps as the value `Var`.
-    mut ars : usize = 0
-    mut arl : usize = 0
-    if d.kind == 0 and d.arity == 0 {
-      if d.ret_tl != 0 { ars = d.ret_ts ; arl = d.ret_tl }
-      else {
-        vsp := d_var_span(d.value)
-        ars = vsp.s
-        arl = vsp.n
-      }
-    }
-    if arl != 0 {
-      ## bind each span to a local before pushing (the `deref(<call>)` field hazard noted above).
-      ans := d.name_start
-      anl := d.name_len
-      ams := d.mod_start
-      aml := d.mod_len
-      rt::vec_push(av, ans)
-      rt::vec_push(av, anl)
-      rt::vec_push(av, ams)
-      rt::vec_push(av, aml)
-      rt::vec_push(av, ars)
-      rt::vec_push(av, arl)
+    h := rt::vec_get(decls, di)
+    d := deref(decl_at(Decl, h))
+    if d.kind == lower_layout::DECL_KIND_VALUE or d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM {
+      rt::vec_push(tv, h)
     }
     di += 1
   }
+  lower_layout::build_layout_name_index(ptr(tv), src, tar)
 }
 
 collect_struct_table := fn(decls : rt::Vec, src : ptr(u8), in out sv : rt::Vec) {
@@ -6233,7 +6201,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## parse fine regardless, and only enum-ctor USES are affected, which don't change collection).
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_type_decls()
   parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr : usize = 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
@@ -6265,9 +6233,9 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-  collect_alias_table(decls, av)
-  parser::set_alias_tbl(ptr(av))
+  mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+  collect_type_decls(decls, srcb, tar, tv)
+  parser::set_type_decls(ptr(tv))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
@@ -7430,8 +7398,11 @@ d_qual_sweep := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), keep
 
 ## Does decl `d` emit a bare LINKER LABEL of its own name? (A kind-1 fn, or a module-level VALUE
 ## global — the two decl shapes the module-unaware backends name by the source identifier.)
-d_emits_bare_label := fn(d : Decl) -> bool {
+## An alias of a type (`Node := Leaf`, `Two := Pair(u64)`, `Word := u64`) is erased too and emits none; pruned, it
+## left the name to mean another module's type (#1839).
+d_emits_bare_label := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
   if d.kind == 1 { return true }
+  if lower_layout::is_type_alias(ptr(decls), src, d) { return false }
   ## #1740: a binding `mk := m::mk` (an alias, or a brand) is kind 0 with a placeholder value and its
   ## path in the `ret` span; it is erased (Modules §4.1) and emits no label, so it is no module value
   ## (`ret_tl == 0`, as `lower`'s data emitter tells them apart) and cannot clash with `m::mk`.
@@ -7448,15 +7419,13 @@ d_kept_name_clash := fn(decls : rt::Vec, src : ptr(u8), keep : usize) -> bool {
   while i < cnt {
     if rt::rec_get(kb, i) != 0 {
       di := deref(decl_at(Decl, rt::vec_get(decls, i)))
-      if di.name_len != 0 and d_emits_bare_label(di) {
+      if di.name_len != 0 and d_emits_bare_label(di, decls, src) {
         mut j := i + 1
         while j < cnt {
           if rt::rec_get(kb, j) != 0 {
             dj := deref(decl_at(Decl, rt::vec_get(decls, j)))
-            if dj.name_len == di.name_len and d_emits_bare_label(dj) {
-              if str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
-                if d_ovl_wat_separable(di, dj, src) == false { return true }
-              }
+            if dj.name_len == di.name_len and str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
+              if d_emits_bare_label(dj, decls, src) and d_ovl_wat_separable(di, dj, src) == false { return true }
             }
           }
           j += 1
@@ -7497,7 +7466,7 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
     ## so the whole injected set is kept. (Dropping the GENERIC ones was tried and is WRONG: PASS 1
     ## already recorded their names in the parser's enum table, so `Option.Some(20)` still parses as an
     ## EnumLit and, with the decl gone, lowers with discriminant -1.)
-    if d_emits_bare_label(d) == false { seed = 1 }
+    if d_emits_bare_label(d, decls, src) == false { seed = 1 }
     rt::rec_set(rt::rec_at(kb), i, seed)
     i += 1
   }
@@ -7814,7 +7783,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   }
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_type_decls()
   mut nstr : usize = 0
   ## --- PASS 1: parse with a NULL enum table to discover enum-type names (results discarded) ---
   k = 0
@@ -7844,9 +7813,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-  collect_alias_table(decls, av)
-  parser::set_alias_tbl(ptr(av))
+  mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+  collect_type_decls(decls, srcb, tar, tv)
+  parser::set_type_decls(ptr(tv))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
@@ -8625,7 +8594,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## disagrees with build, which already rejects them in its equivalent two-pass path.
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_type_decls()
   parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr : usize = 0
   mut perr := false
@@ -8705,9 +8674,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   collect_struct_table(decls, srcb, sv)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
   parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-  collect_alias_table(decls, av)
-  parser::set_alias_tbl(ptr(av))
+  mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+  collect_type_decls(decls, srcb, tar, tv)
+  parser::set_type_decls(ptr(tv))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
@@ -9083,7 +9052,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   ## only when PASS 2 has the declaration-order table from PASS 1.
   parser::set_structs_tbl(0)
   parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_type_decls()
   parser::set_manifest_value(false, 0)
   ## PASS 1 (null enum table) — discover the enum-type names. The same two-pass shape `check_files`
   ## and `compile_files` run, and for the same reason: with a NULL table every `recv.method(args)`
@@ -9106,9 +9075,9 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       collect_struct_table(decls, srcb, sv)
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
       parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-      mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-      collect_alias_table(decls, av)
-      parser::set_alias_tbl(ptr(av))
+      mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+      collect_type_decls(decls, srcb, tar, tv)
+      parser::set_type_decls(ptr(tv))
       na.off = 0
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
       ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
