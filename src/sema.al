@@ -12809,6 +12809,25 @@ sema_spell_bytes_view := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = 
 ## The native signed integer an unannotated literal defaults to (Types §9.1), which no text spells.
 sema_spell_u8 := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfU8, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None) }
 sema_spell_i64 := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfI64, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None) }
+## The spelling of the number node `e`: a `char` literal's own, which keeps a value from being read as an integer;
+## else none, for its context to give.
+sema_spell_num := fn(e : ptr(Expr)) -> ir::TySpell {
+  if not ast::char_lit_is(e) { return sema_spell_none() }
+  ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfCharLit, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None)
+}
+## The recorded spelling of the value `e`; a literal `break` value is never checked as an expression, so a `char`
+## literal there is read off its node.
+sema_spell_value := fn(e : ptr(Expr)) -> ir::TySpell {
+  sp : ir::TySpell = sema_sty_spell_get(e)
+  if sema_spell_known(sp) { return sp }
+  match deref(e) {
+    Expr::Num => { sema_spell_num(e) }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { sp }
+  }
+}
 ## The type of the tuple literal `e`, whose components have types of their own.
 sema_spell_tuple_lit := fn(e : ptr(Expr)) -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfTupleLit, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).Some(e)) }
 ## The text `[s, s+n)` read in the scope `env` is read in: the same generic declaration and instance.
@@ -13059,7 +13078,7 @@ sema_spell_norm := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) ->
   mut hops : usize = 0
   while sp.ed != 0 and sp.n != 0 and hops < 8 {
     f : ir::SpellForm = sp.form
-    match f { SfText => {}; SfBytesView | SfI64 | SfU8 | SfTupleLit => { return sp } }
+    match f { SfText => {}; SfBytesView | SfI64 | SfCharLit | SfU8 | SfTupleLit => { return sp } }
     tp : Option(u64) = sema_tparam_pos(decls, sp.ed - 1, src, sp.s, sp.n)
     match tp {
       ## the binding sits inside the wrappers the parameter had
@@ -13202,7 +13221,8 @@ sema_spell_call_targ := fn(ce : ptr(Expr), di : usize, pos : usize, decls : ptr(
 sema_spell_unify := fn(ts : usize, tn : usize, ps : usize, pn : usize, asp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8), depth : usize) -> ir::TySpell {
   if tn == 0 or depth > 6 { return sema_spell_none() }
   asp : ir::TySpell = sema_spell_norm(asp0, decls, src)
-  if not sema_spell_known(asp) { return sema_spell_none() }
+  ## a `char` literal gives a type parameter no spelling, as a number literal does not
+  if not sema_spell_known(asp) or ir::spell_char_lit(asp) { return sema_spell_none() }
   if streq(src, ts, tn, ps, pn) { return asp }
   if ir::spell_ptr_layer(asp) {
     ## `ptr(X)` against a pointer to a value: `X` against that value's type
@@ -13235,7 +13255,7 @@ sema_spell_unify := fn(ts : usize, tn : usize, ps : usize, pn : usize, asp0 : ir
 ## Has sema resolved a type for the value at all (a declaration's text, or a builtin byte view)?
 sema_spell_known := fn(sp : ir::TySpell) -> bool {
   f : ir::SpellForm = sp.form
-  match f { SfText => { sp.n != 0 or sp.layers != 0 }; SfBytesView | SfI64 | SfU8 | SfTupleLit => { true } }
+  match f { SfText => { sp.n != 0 or sp.layers != 0 }; SfBytesView | SfI64 | SfCharLit | SfU8 | SfTupleLit => { true } }
 }
 ## Is `sp` the bare text `t`?
 sema_spell_text_is := fn(sp : ir::TySpell, t : str, src : ptr(u8)) -> bool {
@@ -13244,7 +13264,7 @@ sema_spell_text_is := fn(sp : ir::TySpell, t : str, src : ptr(u8)) -> bool {
 ## Is `sp` a bare text spelling (no wrapper, not a builtin) that the text helpers can read?
 sema_spell_text := fn(sp : ir::TySpell) -> bool {
   f : ir::SpellForm = sp.form
-  match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfU8 | SfTupleLit => { false } }
+  match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfCharLit | SfU8 | SfTupleLit => { false } }
 }
 ## A declared type's WHOLE spelling. The parser keeps only the head token of some annotations (a
 ## parameter's or a field's `ptr(mut T)` is recorded as `ptr`, a generic instance as `Vec`) and leaves
@@ -13866,7 +13886,10 @@ sema_spell_init := fn(e : ptr(Expr), src : ptr(u8)) -> ir::TySpell {
     }
     Expr::StrLit(ls, ln, lbl, lps, lpn) => { if lpn == 0 { sema_spell_bytes_view() } else { sema_spell_none() } }
     ## an unannotated module value's literal has no context: the native signed integer (Types §9.1)
-    Expr::Num(nv, nvs, nvn) => { sema_spell_i64() }
+    Expr::Num => {
+      csp : ir::TySpell = sema_spell_num(e)
+      if sema_spell_known(csp) { csp } else { sema_spell_i64() }
+    }
     Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
       | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { sema_spell_none() }
@@ -13945,8 +13968,8 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::CompField(cfb, cfi) => { sema_spell_compfield(cfb, cfi, locals, nloc, decls, src, a) }
     ## a value `loop` has the type of the values its `break`s carry (Control Flow §7.2)
     Expr::Loop(lb) => { sema_spell_breaks(lb, 0) }
-    Expr::Num | Expr::BoolLit
-      | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { sema_spell_none() }
+    Expr::Num => { sema_spell_num(e) }
+    Expr::BoolLit | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { sema_spell_none() }
   }
 }
 ## The first known spelling among the values of the `break`s that target the loop `depth` levels out of the
@@ -13959,7 +13982,7 @@ sema_spell_breaks := fn(h : Option(ptr(mut Stmt)), depth : usize) -> ir::TySpell
         mut r : ir::TySpell = sema_spell_none()
         match deref(stmt_p(Stmt, sq)) {
           ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
-          Stmt::Break(bv, bd, nx) => { if bd == depth and unchecked bitcast(usize, bv) != 0 { r = sema_sty_spell_get(bv) } }
+          Stmt::Break(bv, bd, nx) => { if bd == depth and unchecked bitcast(usize, bv) != 0 { r = sema_spell_value(bv) } }
           Stmt::If(c, th, el, nx) => {
             r = sema_spell_breaks(th, depth)
             if not sema_spell_known(r) { r = sema_spell_breaks(el, depth) }
@@ -18474,7 +18497,7 @@ sema_ct_pack := fn(st : ptr(mut Stmt), rvs : usize, rvl : usize, rb : Option(ptr
             ## an integer literal no context typed takes the native signed integer (Types §9.1): a
             ## pack parameter declares no element type, so it gives the literal no context
             if ir::vty_is_lit(vt) {
-              vsp = sema_spell_i64()
+              if not ir::spell_char_lit(vsp) { vsp = sema_spell_i64() }
               vt = sema_vty_spell(vsp, decls, src)
             }
             ir::rec_enter_iter(st, Option(ptr(mut Arg)).Some(pe.site), k)
@@ -23975,7 +23998,13 @@ pub enforce_declared_limits := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(m
   ## module). `no_comptime` → no `comptime if`/`for`/`match`; `no_alloc` → no `allocate(…)` call. Reject
   ## located at the fn name. Lib modules exempt. Additive: a module with no `@limits` is never restricted
   ## (the `and` short-circuits before the body walk). A `@limits(no_comptime)` in file A does NOT restrict
-  ## file B.
+  ## file B. A program with no `@limits` marker at all has nothing to enforce.
+  mut limited := false
+  for i in 0..cnt {
+    mp := decl_get(decls, i)
+    if deref(mp).arity == 99 and deref(mp).kind == lower_layout::DECL_KIND_VALUE and deref(mp).ret_tl != 0 { limited = true }
+  }
+  if not limited { return 0 }
   for i in 0..cnt {
     dl := deref(decl_get(decls, i))
     if is_lib_module(src, dl.mod_start, dl.mod_len) { }

@@ -336,8 +336,14 @@
 # test/uint256.al timed out on the loaded machine; run alone it has one legacy function. Four of the 1830 are
 # functions of test/issue1706_ptr_computed_constant.al and test/issue1995_ptr_bool_elem.al, whose `ptr()` the
 # builder does not build. No other corpus function moved to the legacy emitter.
+#
+# #1992, for the types whose layout the IR builder now decides: struct, enum, view and array elements of arrays
+# and views, raw unions, tuples and fixed arrays as parameters and results, function values, slice variadics,
+# aggregates out of `bitcast`, literals without an annotation. Measured on omen with this change's own compiler
+# (`scripts/ir_census.sh --gate --targets --jobs 3`), with main f74686a3 merged:
+# corpus 1595 -> 1358, pilots 76 -> 46, refused 319 -> 315; src and lib do not move.
 src=39
 lib=376
-corpus=1618
-pilots=76
-refused=319
+corpus=1358
+pilots=46
+refused=315
