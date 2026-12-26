@@ -4427,8 +4427,10 @@ emit_rv_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : p
       if pidx >= 0 { voff = 16 + pidx * 8 }
       mut outscalar := false
       if pidx >= 0 { if rv_param_out_scalar(params_head, src, decls, pidx) { outscalar = true } }
+      ## a struct parameter's slot holds the struct's address: that address, not the slot's, is `ptr(h)` (#553)
+      if pidx >= 0 and (not isagg) and rv_param_struct_nl(params_head, src, ins, inl, a, decls) != 0 { outscalar = true }
       useframe := inl != 0 and (not isagg) and (not outscalar) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
-      useglob := inl != 0 and (not isagg) and (not useframe) and isglob
+      useglob := inl != 0 and (not isagg) and (not outscalar) and (not useframe) and isglob
       if outscalar { push_str(sb, "  ld a0, ") ; push_int(sb, voff) ; push_str(sb, "(s0)\n") }
       if useframe { push_str(sb, "  addi a0, s0, ") ; push_int(sb, voff) ; push_str(sb, "\n") }
       if useglob { push_str(sb, "  la a0, ") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n") }

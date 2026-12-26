@@ -3558,6 +3558,16 @@ wat_loop_push := fn(brk : i64, cont : i64, value : bool, scalar : bool, db : usi
 }
 wat_loop_pop := fn() { if WAT_LOOP_SP > 0 { WAT_LOOP_SP = WAT_LOOP_SP - 1 } }
 
+## Is `e` a call to a function that returns an enum?
+wat_enum_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  match deref(e) {
+    Expr::Call(cs, cl, _n, ah) => { callee_ret_enum(decls, src, cs, cl, ah, a, false).n != 0 }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
 ## A named value-break is in scope only when every intervening emitted loop is statement-only. A nested
 ## value loop has its own result block and remains an explicit residual even when the outer target is scalar.
 wat_loop_value_between := fn(target : usize) -> bool {
@@ -6399,16 +6409,95 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
 ## conservative direction here: everything leaves a value on the WASM stack EXCEPT a call to a void
 ## fn, so an unrecognised form is dropped rather than left to unbalance the stack.
 ## See the census note above `lower_layout::local_ann_signed`.
-exprstmt_needs_drop := fn(e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena) -> bool {
+exprstmt_needs_drop := fn(e : ptr(Expr), src : ptr(u8), fn_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), a : rt::Arena) -> bool {
   mut r := true
   match deref(e) {
-    Expr::Call(cs, cl, nargs, args_head) => { if callee_is_void(decls, src, cs, cl, a) { r = false } }
+    Expr::Call(cs, cl, nargs, args_head) => {
+      ## a local bound to a lambda hides a function of the same name
+      lam := wat_bound_lambda(fn_head, src, cs, cl, decls)
+      if lam >= 0 { r = deref(decl_get(decls, usize(lam))).ret_tl != 0 }
+      else if callee_is_void(decls, src, cs, cl, a) { r = false }
+    }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+    ## `unchecked f()` leaves on the stack what `f()` does
+    Expr::Unchecked(inner) => { r = exprstmt_needs_drop(inner, src, fn_head, decls, a) }
   }
   r
+}
+## Does some arm of this `match` leave no value on the stack? Such a match has no value form in wasm.
+wat_arms_leave_none := fn(arms : Option(ptr(mut Arm)), src : ptr(u8), fn_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), a : rt::Arena) -> bool {
+  mut cur : Option(ptr(mut Arm)) = arms
+  loop {
+    match cur {
+      Some(q) => {
+        am := deref(arm_p(q))
+        if stmt_any(am.body_stmts) or not ir::expr_present(am.body) or wat_leaves_none(am.body, src, fn_head, decls, a) { return true }
+        cur = am.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+wat_leaves_none := fn(e : ptr(Expr), src : ptr(u8), fn_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), a : rt::Arena) -> bool {
+  if ex_is_no_tail(e) or print_call_info(e, src, a).ok { return true }
+  match deref(e) {
+    Expr::Unchecked(inner) => { wat_leaves_none(inner, src, fn_head, decls, a) }
+    Expr::If(_c, t, el) => { wat_leaves_none(t, src, fn_head, decls, a) or wat_leaves_none(el, src, fn_head, decls, a) }
+    Expr::Match(_sc, arms) => { wat_arms_leave_none(arms, src, fn_head, decls, a) }
+    Expr::Call | Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { not exprstmt_needs_drop(e, src, fn_head, decls, a) }
+  }
+}
+## #2276, #2306 — evaluate `e`, an expression statement or the trailing expression of a no-result fn, for its
+## effect: a value is dropped, and an `if` is a statement `if`, since its branches may leave none; so is a `match`
+## with such an arm. A literal and a variable have no effect, and nothing is emitted for them.
+emit_wat_effect := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, fn_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
+  match deref(e) {
+    Expr::If(c, t, el) => {
+      push_str(sb, "    (if (i32.wrap_i64 ")
+      emit_wat_expr(c, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      push_str(sb, ") (then\n")
+      emit_wat_effect(t, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      push_str(sb, "    ) (else\n")
+      emit_wat_effect(el, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      push_str(sb, "    ))\n")
+      return
+    }
+    Expr::Unchecked(inner) => {
+      saved := WAT_CHK
+      WAT_CHK = false
+      emit_wat_effect(inner, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      WAT_CHK = saved
+      return
+    }
+    Expr::Match(scrut, arms) => {
+      if wat_arms_leave_none(arms, src, fn_head, decls, a) {
+        emit_wat_match_stmt(scrut, arms, false, fn_head, sb, a, src, params_head, pcount, decls, bind_head, bind_base)
+        return
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit => { return }
+    Expr::Bin | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  pi := print_call_info(e, src, a)
+  if pi.ok {
+    if has_hole(src, pi.ss, pi.sl, a) { emit_print_template(pi, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base) }
+    else { emit_print(sb, pi) }
+    return
+  }
+  push_str(sb, "    ")
+  emit_wat_expr(e, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+  if exprstmt_needs_drop(e, src, fn_head, decls, a) { push_str(sb, " (drop)") }
+  push_str(sb, "\n")
 }
 
 
@@ -6526,7 +6615,7 @@ wat_defer_drain := fn(top : usize, base : usize, in out sb : rt::StrBuf, a : rt:
       de := unchecked bitcast(ptr(Expr), WAT_DEF_E[k])
       push_str(sb, "    ")
       emit_wat_expr(de, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-      if exprstmt_needs_drop(de, src, decls, a) { push_str(sb, " (drop)") }
+      if exprstmt_needs_drop(de, src, fn_head, decls, a) { push_str(sb, " (drop)") }
       push_str(sb, "\n")
     }
   }
@@ -6586,10 +6675,14 @@ body_is_single_match := fn(head : Option(ptr(mut Stmt)), a : rt::Arena) -> bool 
 ## Emit one match-arm body. In a VALUE-yielding match (`vyield`), a single-expression arm `{ e }`
 ## delivers the fn value via `(return e)`; a multi-statement value arm is not modelled (trap). In a
 ## statement (side-effect) match, run the body normally via emit_wat_stmts.
-emit_wat_arm_body := fn(bs : Option(ptr(mut Stmt)), vyield : bool, fn_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
+emit_wat_arm_body := fn(bs : Option(ptr(mut Stmt)), be : ptr(Expr), vyield : bool, fn_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
   ## `vyield` IS the arm body's tail_value: with it set, emit_wat_stmts turns the arm's trailing
   ## expression statement into `(return …)` — handling single-expr AND multi-statement value arms.
   emit_wat_stmts(bs, fn_head, true, vyield, sb, a, src, params_head, pcount, decls, bind_head, bind_base)
+  ## an arm of an expression `match` that is run for its effect holds an expression, no statements (#2311)
+  if not vyield and not stmt_any(bs) and ir::expr_present(be) and not ex_is_no_tail(be) {
+    emit_wat_effect(be, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+  }
 }
 
 ## Statement-position match dispatch: a nested value-less WASM `if` chain on the scrutinee's
@@ -6607,7 +6700,7 @@ emit_wat_stmt_match := fn(arm : Option(ptr(mut Arm)), es : usize, en : usize, si
         push_str(sb, "    (unreachable) (; range-pattern match arm not supported on wasm (x86_64 only) ;)\n")
       } else if am.wild == 1 {
         wat_bind_push(am.binds_head, sidx, false)
-        emit_wat_arm_body(am.body_stmts, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, sidx)
+        emit_wat_arm_body(am.body_stmts, am.body, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, sidx)
         wat_bind_pop(am.binds_head)
       } else if am.wild == 2 {
         ## COMPTIME-VARIANT TEMPLATE (`comptime for var in typeinfo(T).variants { T.(var)(p) => body }`):
@@ -6641,7 +6734,7 @@ emit_wat_stmt_match := fn(arm : Option(ptr(mut Arm)), es : usize, en : usize, si
                 WAT_ARM_ENS = es ; WAT_ARM_ENL = en ; WAT_ARM_VS = vfm.ns ; WAT_ARM_VL = vfm.nl
                 WAT_ARM_BINDS = am.binds_head ; WAT_CFVAR_S = vfm.ns ; WAT_CFVAR_L = vfm.nl
                 wat_bind_push(am.binds_head, sidx, wat_match_bind_unsupported(am.binds_head, es, en, vfm.ns, vfm.nl, src, a, decls))
-                emit_wat_arm_body(am.body_stmts, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, sidx)
+                emit_wat_arm_body(am.body_stmts, am.body, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, sidx)
                 wat_bind_pop(am.binds_head)
                 WAT_ARM_ENS = oens ; WAT_ARM_ENL = oenl ; WAT_ARM_VS = ovs ; WAT_ARM_VL = ovl
                 WAT_ARM_BINDS = obinds ; WAT_CFVAR_S = ocvs ; WAT_CFVAR_L = ocvl
@@ -6670,7 +6763,7 @@ emit_wat_stmt_match := fn(arm : Option(ptr(mut Arm)), es : usize, en : usize, si
           push_int(sb, vidx)
           push_str(sb, ")) (then\n")
           wat_bind_push(am.binds_head, sidx, wat_match_bind_unsupported(am.binds_head, es, en, am.vs, am.vl, src, a, decls))
-          emit_wat_arm_body(am.body_stmts, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, sidx)
+          emit_wat_arm_body(am.body_stmts, am.body, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, sidx)
           wat_bind_pop(am.binds_head)
           push_str(sb, "    ) (else\n")
           emit_wat_stmt_match(am.next, es, en, sidx, fn_head, vyield, sb, a, src, params_head, pcount, decls)
@@ -6697,14 +6790,97 @@ emit_wat_scalar_stmt_match := fn(arm : Option(ptr(mut Arm)), sidx : i64, fn_head
       } else if am.wild != 0 and am.wild != 1 {
         push_str(sb, "    (unreachable) (; unsupported scalar match pattern on wasm ;)\n")
       } else if am.wild == 1 {
-        emit_wat_arm_body(am.body_stmts, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, 0)
+        emit_wat_arm_body(am.body_stmts, am.body, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, 0)
       } else {
         push_str(sb, "    (if (i64.eq (local.get ") ; push_int(sb, sidx) ; push_str(sb, ") (i64.const ") ; push_int(sb, am.lit) ; push_str(sb, ")) (then\n")
-        emit_wat_arm_body(am.body_stmts, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, 0)
+        emit_wat_arm_body(am.body_stmts, am.body, vyield, fn_head, sb, a, src, params_head, pcount, decls, am.binds_head, 0)
         push_str(sb, "    ) (else\n")
         emit_wat_scalar_stmt_match(am.next, sidx, fn_head, vyield, sb, a, src, params_head, pcount, decls)
         push_str(sb, "    ))\n")
     }
+    }
+  }
+}
+
+## The statement form of `match scrut { … }`, for a `Stmt::Match` and for a match whose arms leave no value
+## (`emit_wat_effect`). `vy`: each arm returns its trailing expression.
+emit_wat_match_stmt := fn(scrut : ptr(Expr), arms_head : Option(ptr(mut Arm)), vy : bool, fn_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
+  sn := expr_var_name(scrut)
+  agg := agg_global_base(decls, src, sn.s, sn.n, a)
+  etype0 := base_enum_type(params_head, fn_head, src, sn.s, sn.n, a, decls, false)
+  ## GENERICS (§8): a `match v` where `v : T` is an enum PARAM in a mono instance — resolve the
+  ## instance enum type (T → E) so the comptime-variant unroll has a concrete enum. Only kicks in
+  ## when the raw annotation didn't already name an enum (byte-identical for a non-generic match).
+  esub := wat_param_enum_span(params_head, src, sn.s, sn.n, a, decls)
+  mut etype := etype0
+  if etype.n == 0 { etype = esub }
+  spidx := param_find(params_head, src, sn.s, sn.n, a)
+  isloc := is_toplevel_local(fn_head, sn.s, sn.n, src, a)
+  ## `match s[i]` on an enum `Slice(E)` PARAM: the by-reference element address (block.word0 data ptr +
+  ## i*stride*8) is placed in the MATCH scratch local (index pcount+nloc+1); the match then reads disc +
+  ## payload through it (emit_wat_stmt_match keys off a base local). Bounds vs word1 via the sc scratch.
+  mut idxmatch := false
+  if ex_is_index(scrut) {
+    ibn := expr_var_name(ex_index_base(scrut))
+    ipidx := param_find(params_head, src, ibn.s, ibn.n, a)
+    ees := wat_slice_param_enum_span(params_head, src, ibn.s, ibn.n, decls)
+    if ipidx >= 0 and ees.n != 0 {
+      idxmatch = true
+      stride := wat_slice_param_agg_stride(params_head, src, ibn.s, ibn.n, a, decls)
+      nloc := count_locals(fn_head, src, a, decls)
+      sc := pcount + nloc
+      msc := pcount + nloc + 1
+      push_str(sb, "    (local.set ") ; push_int(sb, msc) ; push_str(sb, " (i64.add (i64.load ")
+      emit_wat_addr(sb, ipidx, 0)
+      push_str(sb, ") (i64.mul ")
+      if WAT_CHK {
+        push_str(sb, "(block (result i64) (local.set ") ; push_int(sb, sc) ; push_str(sb, " ")
+        emit_wat_expr(ex_index_idx(scrut), sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+        push_str(sb, ") (if (i64.ge_u (local.get ") ; push_int(sb, sc) ; push_str(sb, ") (i64.load ")
+        emit_wat_addr(sb, ipidx, 8)
+        push_str(sb, ")) (then (unreachable))) (local.get ") ; push_int(sb, sc) ; push_str(sb, "))")
+      } else {
+        emit_wat_expr(ex_index_idx(scrut), sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      }
+      push_str(sb, " (i64.const ") ; push_int(sb, stride * 8) ; push_str(sb, "))))\n")
+      emit_wat_stmt_match(arms_head, ees.s, ees.n, msc, fn_head, vy, sb, a, src, params_head, pcount, decls)
+    }
+  }
+  if (not idxmatch) and agg >= 0 {
+    gtype := global_enum_type(decls, src, sn.s, sn.n, a)
+    if gtype.n != 0 {
+      gbase := 0 - (agg + 1)
+      emit_wat_stmt_match(arms_head, gtype.s, gtype.n, gbase, fn_head, vy, sb, a, src, params_head, pcount, decls)
+    } else { push_str(sb, "    (unreachable) (; non-enum agg global match ;)\n") }
+  } else if (not idxmatch) and sn.n != 0 and etype.n != 0 and (spidx >= 0 or isloc) {
+    mut sidx := spidx
+    if spidx < 0 { sidx = name_local_index(fn_head, src, sn.s, sn.n, pcount, a, decls) }
+    emit_wat_stmt_match(arms_head, etype.s, etype.n, sidx, fn_head, vy, sb, a, src, params_head, pcount, decls)
+  } else if not idxmatch {
+    mut scalar_shape := true
+    mut scalar_arm : Option(ptr(mut Arm)) = arms_head
+    loop {
+      match scalar_arm {
+        Some(scalar_armq) => {
+          sam := deref(arm_p(scalar_armq))
+          if sam.wild != 1 and (sam.wild != 0 or sam.vs != 0 or sam.vl != 0) { scalar_shape = false }
+          scalar_arm = sam.next
+        }
+        None => { break }
+      }
+    }
+    if scalar_shape {
+      ## Scalar statement match: park the value in the first per-function scratch local so arm
+      ## comparisons survive body emission. The scratch is reused by nested bodies only after the
+      ## outer comparison has selected an arm.
+      nloc := count_locals(fn_head, src, a, decls)
+      sidx := pcount + nloc
+      push_str(sb, "    (local.set ") ; push_int(sb, sidx) ; push_str(sb, " ")
+      emit_wat_expr(scrut, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
+      push_str(sb, ")\n")
+      emit_wat_scalar_stmt_match(arms_head, sidx, fn_head, vy, sb, a, src, params_head, pcount, decls)
+    } else {
+      push_str(sb, "    (unreachable) (; unsupported non-scalar statement match ;)\n")
     }
   }
 }
@@ -7129,7 +7305,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
             } else if pi.ok {
               if has_hole(src, pi.ss, pi.sl, a) { emit_print_template(pi, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base) }
               else { emit_print(sb, pi) }
-            } else if tail_value and not stmt_any(nx) and exprstmt_needs_drop(e, src, decls, a) {
+            } else if tail_value and not stmt_any(nx) and exprstmt_needs_drop(e, src, fn_head, decls, a) {
               ## the fn/arm's TAIL expression statement in value position → it IS the result: return it
               ## (exprstmt_needs_drop true = the expr yields a value; a void call is not returnable).
               ## DEFER: with pending cleanups the value is parked in the scratch local first, the stack
@@ -7151,10 +7327,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
                 push_str(sb, ")\n")
               }
             } else {
-              push_str(sb, "    ")
-              emit_wat_expr(e, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-              if exprstmt_needs_drop(e, src, decls, a) { push_str(sb, " (drop)") }
-              push_str(sb, "\n")
+              emit_wat_effect(e, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
             }
             if dstop { s = Option.None } else { s = dnext }
           }
@@ -7506,83 +7679,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
           Stmt::Match(scrut, arms_head, nx) => {
             ## value-yielding when this match is the fn's TAIL statement (tail_value) and last (nx==0) —
             ## each arm returns its braced tail expr; else a side-effect match.
-            vy := tail_value and not stmt_any(nx)
-            sn := expr_var_name(scrut)
-            agg := agg_global_base(decls, src, sn.s, sn.n, a)
-            etype0 := base_enum_type(params_head, fn_head, src, sn.s, sn.n, a, decls, false)
-            ## GENERICS (§8): a `match v` where `v : T` is an enum PARAM in a mono instance — resolve the
-            ## instance enum type (T → E) so the comptime-variant unroll has a concrete enum. Only kicks in
-            ## when the raw annotation didn't already name an enum (byte-identical for a non-generic match).
-            esub := wat_param_enum_span(params_head, src, sn.s, sn.n, a, decls)
-            mut etype := etype0
-            if etype.n == 0 { etype = esub }
-            spidx := param_find(params_head, src, sn.s, sn.n, a)
-            isloc := is_toplevel_local(fn_head, sn.s, sn.n, src, a)
-            ## `match s[i]` on an enum `Slice(E)` PARAM: the by-reference element address (block.word0 data ptr +
-            ## i*stride*8) is placed in the MATCH scratch local (index pcount+nloc+1); the match then reads disc +
-            ## payload through it (emit_wat_stmt_match keys off a base local). Bounds vs word1 via the sc scratch.
-            mut idxmatch := false
-            if ex_is_index(scrut) {
-              ibn := expr_var_name(ex_index_base(scrut))
-              ipidx := param_find(params_head, src, ibn.s, ibn.n, a)
-              ees := wat_slice_param_enum_span(params_head, src, ibn.s, ibn.n, decls)
-              if ipidx >= 0 and ees.n != 0 {
-                idxmatch = true
-                stride := wat_slice_param_agg_stride(params_head, src, ibn.s, ibn.n, a, decls)
-                nloc := count_locals(fn_head, src, a, decls)
-                sc := pcount + nloc
-                msc := pcount + nloc + 1
-                push_str(sb, "    (local.set ") ; push_int(sb, msc) ; push_str(sb, " (i64.add (i64.load ")
-                emit_wat_addr(sb, ipidx, 0)
-                push_str(sb, ") (i64.mul ")
-                if WAT_CHK {
-                  push_str(sb, "(block (result i64) (local.set ") ; push_int(sb, sc) ; push_str(sb, " ")
-                  emit_wat_expr(ex_index_idx(scrut), sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-                  push_str(sb, ") (if (i64.ge_u (local.get ") ; push_int(sb, sc) ; push_str(sb, ") (i64.load ")
-                  emit_wat_addr(sb, ipidx, 8)
-                  push_str(sb, ")) (then (unreachable))) (local.get ") ; push_int(sb, sc) ; push_str(sb, "))")
-                } else {
-                  emit_wat_expr(ex_index_idx(scrut), sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-                }
-                push_str(sb, " (i64.const ") ; push_int(sb, stride * 8) ; push_str(sb, "))))\n")
-                emit_wat_stmt_match(arms_head, ees.s, ees.n, msc, fn_head, vy, sb, a, src, params_head, pcount, decls)
-              }
-            }
-            if (not idxmatch) and agg >= 0 {
-              gtype := global_enum_type(decls, src, sn.s, sn.n, a)
-              if gtype.n != 0 { emit_wat_stmt_match(arms_head, gtype.s, gtype.n, 0 - (agg + 1), fn_head, vy, sb, a, src, params_head, pcount, decls) }
-              else { push_str(sb, "    (unreachable) (; non-enum agg global match ;)\n") }
-            } else if (not idxmatch) and sn.n != 0 and etype.n != 0 and (spidx >= 0 or isloc) {
-              mut sidx := spidx
-              if spidx < 0 { sidx = name_local_index(fn_head, src, sn.s, sn.n, pcount, a, decls) }
-              emit_wat_stmt_match(arms_head, etype.s, etype.n, sidx, fn_head, vy, sb, a, src, params_head, pcount, decls)
-            } else if not idxmatch {
-              mut scalar_shape := true
-              mut scalar_arm : Option(ptr(mut Arm)) = arms_head
-              loop {
-                match scalar_arm {
-                  Some(scalar_armq) => {
-                    sam := deref(arm_p(scalar_armq))
-                    if sam.wild != 1 and (sam.wild != 0 or sam.vs != 0 or sam.vl != 0) { scalar_shape = false }
-                    scalar_arm = sam.next
-                  }
-                  None => { break }
-                }
-              }
-              if scalar_shape {
-                ## Scalar statement match: park the value in the first per-function scratch local so arm
-                ## comparisons survive body emission. The scratch is reused by nested bodies only after the
-                ## outer comparison has selected an arm.
-                nloc := count_locals(fn_head, src, a, decls)
-                sidx := pcount + nloc
-                push_str(sb, "    (local.set ") ; push_int(sb, sidx) ; push_str(sb, " ")
-                emit_wat_expr(scrut, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-                push_str(sb, ")\n")
-                emit_wat_scalar_stmt_match(arms_head, sidx, fn_head, vy, sb, a, src, params_head, pcount, decls)
-              } else {
-                push_str(sb, "    (unreachable) (; unsupported non-scalar statement match ;)\n")
-              }
-            }
+            emit_wat_match_stmt(scrut, arms_head, tail_value and not stmt_any(nx), fn_head, sb, a, src, params_head, pcount, decls, bind_head, bind_base)
             s = nx
           }
           Stmt::For(fns, fnl, flo, fhi, fb, nx) => {
@@ -7784,6 +7881,8 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
             }
             else if unchecked bitcast(usize, bv) != 0 {
               if not WAT_BRK_VALUE { push_str(sb, "    (unreachable) (; break value outside WAT loop expression ;)\n") }
+              ## an enum's block address is not its value to a consumer that compares it (#2245)
+              else if wat_enum_call(bv, decls, src, a) { push_str(sb, "    (unreachable) (; break value is an enum call ;)\n") }
               else {
                 push_str(sb, "    ")
                 emit_wat_expr(bv, sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
@@ -8104,11 +8203,8 @@ emit_wat_body := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), void : bool,
   if void and not ex_is_no_tail(tail) {
     ## #2065 — a `print(…)` that ENDS a no-result fn is its trailing expression, not a statement; a void
     ## fn emitted no tail at all, so the print was silently dropped. Emit it as the statement arm does.
-    tpi := print_call_info(tail, src, a)
-    if tpi.ok {
-      if has_hole(src, tpi.ss, tpi.sl, a) { emit_print_template(tpi, sb, a, src, params_head, pcount, head, decls, Option.None, 0) }
-      else { emit_print(sb, tpi) }
-    }
+    ## #2276 — any other tail runs for its effect too: the last call of a no-result fn was dropped with its writes.
+    emit_wat_effect(tail, sb, a, src, params_head, pcount, head, decls, Option.None, 0)
   }
   if (not void) and (not has_ret) {
     if ex_is_no_tail(tail) {
