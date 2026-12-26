@@ -5,8 +5,8 @@
 #   EXIT-CHANGED      17 pair(s)  [ aarch64 5 riscv64 6 wasm 6 ]
 #   NOW-RUNS           3 pair(s)  [ x86_64 3 ]
 format=alatyr-corpus-delta-v1
-base_sha256=e73dd8ad7e766cfe13c500aa1b508e338eb6fcccfb9519223ddb0b213febe564
-result_sha256=3727fb5d2f20ba3cad986c4e124d997315ae8681f678f21a83042634f44771c7
+base_sha256=afd639e67a2b69e26d01f82af4472ced1d08e4649b9ae7660bb1cc807b9675d0
+result_sha256=a0621977179f4e4ccc68c37f698e2af5c5a59111223290229f519ad675715cdd
 pairs=20
 columns=class<TAB>backend<TAB>path<TAB>before<TAB>after
 EXIT-CHANGED	aarch64	test/fmt_bitcast_targets.al	run/133/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/eaf0528b31c430624b5c4620c9c17389b9f5e75572ddcd4411c932db63e52e76	run/42/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
