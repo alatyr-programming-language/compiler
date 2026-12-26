@@ -5405,7 +5405,7 @@ EOF
 ## link there, and the local printed the number. The two `_lib` programs use `base::char`, whose module declares
 ## `char` as a brand over its code: the peel must stop at `char` there too. The three
 ## `_alias` programs reach the library's declaration through an alias. `clash` is a name bound to a `str` and then to a number in
-## a function the legacy emitter keeps for its float local: one slot of its frame holds one of them, so the hole is
+## a function the legacy emitter keeps for its atomic operation: one slot of its frame holds one of them, so the hole is
 ## refused. The program is valid and the shared IR builds it: row `rebind` of `print_template_ir_held_test`.
 issue2418_print_refused_holes_test() {
   local d="$T/issue2418_print_refused_holes_test" k body want
@@ -5427,7 +5427,7 @@ param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("
 conv_char_alias|matched no renderer|Ch := base::char::char\nC := brand(Ch)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
 param_char_alias|matched no renderer|char := base::char::char\nC := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C('x'))\n  42\n}\n
 param_bool_alias|matched no renderer|bool := base::bool::bool\nC := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
-clash|stored differently|note := fn() { }\nmain := fn() -> u64 {\n  defer note()\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
+clash|stored differently|main := fn() -> u64 {\n  mut n : u64 = 0\n  k := atomic::fetch_add(ptr(mut n), 1, Ordering.seq_cst)\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
 EOF
 }
 
