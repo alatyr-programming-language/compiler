@@ -1800,6 +1800,48 @@ run_twins_panic() { # name, want-stderr
     else echo "FAIL $1($t-panic): exit $got stderr=[$(<"$err")] want 1/[$want]"; fail=1; fi
   done
 }
+## #2509 — a twin verb checks a package over one source buffer and emits it from another, where every offset is
+## smaller by the length of `package.al` and of its name. The comment puts `y` at the offset `x` had in the
+## first, so on the parent `y` took the `u64` of `x`, -3 was not below 5, and the three twins answered 7.
+stale_binding_record_held_test() {
+  local d="$T/stale_binding_record_held_test" t pad got
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL stale_binding_record: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, kind = Kind.executable, output = "stale"),
+  ],
+)
+EOF
+  cat > "$d/head" <<'EOF'
+E := enum { A(u64), B(i64) }
+fa := fn(e : E) -> u64 { match e { E::A(x) => { x }; E::B => { 0 } } }
+EOF
+  cat > "$d/tail" <<'EOF'
+fb := fn(e : E) -> u64 { match e { E::B(y) => { if y < 5 { 42 } else { 7 } }; E::A => { 0 } } }
+pub main := fn() -> u64 { fa(E.A(0)) + fb(E.B(0 - 3)) }
+EOF
+  ## `x` and `y` stand at the same column, one line, the comment line and its newline apart.
+  pad=$(( $(wc -c < "$d/package.al") + 7 - $(sed -n 2p "$d/head" | wc -c) - 4 ))
+  { cat "$d/head"; printf '## %s\n' "$(printf '%*s' "$pad" '' | tr ' ' .)"; cat "$d/tail"; } > "$d/src/main.al"
+  for t in aarch64 riscv64; do
+    command -v "$t-unknown-linux-gnu-as" >/dev/null 2>&1 && command -v "qemu-$t" >/dev/null 2>&1 || { echo "skip stale_binding_record($t): $t toolchain absent"; continue; }
+    ( cd "$d" && "$CC" "$t" package.al ) > "$d/$t.s" 2>/dev/null || { echo "FAIL stale_binding_record($t): emit"; fail=1; continue; }
+    "$t-unknown-linux-gnu-as" "$d/$t.s" -o "$d/$t.o" 2>/dev/null && "$t-unknown-linux-gnu-ld" "$d/$t.o" -o "$d/$t.elf" 2>/dev/null || { echo "FAIL stale_binding_record($t): as/ld"; fail=1; continue; }
+    _e2e_exec "qemu-$t" "$d/$t.elf" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "stale_binding_record($t)" "$got"; then continue; fi
+    if [ "$got" = 42 ]; then echo "ok   stale_binding_record($t): 42"; else echo "FAIL stale_binding_record($t): got $got want 42"; fail=1; fi
+  done
+  command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1 || { echo "skip stale_binding_record(wasm): wat2wasm/wasmtime absent"; return; }
+  ( cd "$d" && "$CC" wat package.al ) > "$d/x.wat" 2>/dev/null && wat2wasm "$d/x.wat" -o "$d/x.wasm" 2>/dev/null || { echo "FAIL stale_binding_record(wasm): emit"; fail=1; return; }
+  _e2e_exec wasmtime "$d/x.wasm" >/dev/null 2>&1; got=$?
+  if _e2e_runtime_failure "stale_binding_record(wasm)" "$got"; then return; fi
+  if [ "$got" = 42 ]; then echo "ok   stale_binding_record(wasm): 42"; else echo "FAIL stale_binding_record(wasm): got $got want 42"; fail=1; fi
+}
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
   run_twins_panic issue2287_panic_targets 'no way on'
@@ -21055,6 +21097,7 @@ check_build_located issue2051_wide_payload_neg 8 "in a variant with several payl
 check_build_located issue2051_binding_name_neg 10 "must bind a payload component under one name"
 ## #2287: `panic` on the two cross targets, its message included.
 issue2287_panic_message_test
+stale_binding_record_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
