@@ -13,7 +13,7 @@ main := fn() -> u64 {
   ps : [P; 2] = [P(x = 1, y = 2), P(x = 3, y = 4)]
   mut acc : u64 = 0
   acc = acc + take(ps[0])          ## constant index, multi-word element  -> 3
-  mut i := 1
+  mut i : usize = 1
   acc = acc + take(ps[i])          ## runtime index                       -> 7
   qs : [Q; 2] = [Q(x = 5), Q(x = 2)]
   acc = acc + takeq(qs[1])         ## ONE-word struct element             -> 2

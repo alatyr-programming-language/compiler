@@ -5,7 +5,7 @@
 main := fn() -> u64 {
   arr : [u64; 3] = [10, 20, 30]
   s := arr[0..3]
-  i := 5
+  i : usize = 5
   return s[i]
 }
 ## expect(x86_64): trap

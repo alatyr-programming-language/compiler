@@ -7,7 +7,7 @@
 Pt := struct { x : u64, y : u64 }
 mut TAB := [Pt(x = 3, y = 4), Pt(x = 5, y = 6), Pt(x = 7, y = 8)]
 main := fn() -> u64 {
-  mut i := 1
+  mut i : usize = 1
   mut r : u64 = 0
   r = r + TAB[i].y             ## 6   element 1's word-1 field, runtime index
   e := TAB[2]                  ## whole-element COPY out of the global: (7, 8)

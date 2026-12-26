@@ -5,7 +5,7 @@
 Pt := struct { x : u64, y : u64 }
 mut ARR := [Pt(x = 10, y = 1), Pt(x = 1, y = 0)]
 main := fn() -> u64 {
-  mut i := 0
+  mut i : usize = 0
   ARR[i] = Pt(x = 40, y = 1)
   ARR[i].x + ARR[i].y + ARR[1].x
 }

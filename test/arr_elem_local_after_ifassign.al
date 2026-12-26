@@ -8,7 +8,7 @@
 P := struct { x : u64, y : u64 }
 main := fn() -> u64 {
   mut ps : [P; 2] = [P(x = 1, y = 2), P(x = 3, y = 4)]
-  mut i := 1
+  mut i : usize = 1
   ps[i].y = 40                           ## IndexFieldAssign BEFORE the locals below are declared
   ps[0] = P(x = 5, y = 6)                ## IndexAssign (whole element) also before them
   t := ps[1]                             ## a local declared AFTER both: keeps its element-wide slot

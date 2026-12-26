@@ -4,8 +4,8 @@
 ##
 ## P2 occupies two bytes (a at 0, b at 1), so three elements occupy six bytes.
 ## x86_64 is the positive row for this slice. AArch64 and RISC-V already share
-## the byte-precise initializer and are expected to return 42; WAT's initializer
-## remains fail-loud and is expected to trap until that backend gains the writer.
+## the byte-precise initializer and return 42; WAT's initializer trapped until the
+## shared IR built it (#1992).
 P2 := struct { a : u8, b : u8 }
 Word := struct { a : u64, b : u64 }
 
@@ -28,7 +28,7 @@ main := fn() -> u64 {
   if u64(arr[0].b) != 11 { return 7 }
   if u64(arr[1].a) != 20 { return 8 }
   if u64(arr[1].b) != 21 { return 9 }
-  mut i := 2
+  mut i : usize = 2
   if u64(arr[i].a) != 30 { return 10 }
   if u64(arr[i].b) != 31 { return 11 }
 
@@ -52,7 +52,4 @@ main := fn() -> u64 {
   if u64(arr[0].b) != 11 { return 23 }
   42
 }
-## expect(x86_64): run 42
-## expect(aarch64): run 42
-## expect(riscv64): run 42
-## expect(wasm): trap
+## expect: run 42

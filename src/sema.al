@@ -13484,7 +13484,8 @@ sema_vty_spell := fn(sp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> 
   sp : ir::TySpell = sema_spell_norm(sp0, decls, src)
   if ir::spell_ptr_layer(sp) { return ir::vty_ptr() }
   if ir::spell_array(sp) or ir::spell_bytes_view(sp) or ir::spell_tuple_lit(sp) { return ir::vty_agg() }
-  if ir::spell_view_layer(sp) { return ir::vty_agg() }
+  ## a view (`Slice(T)`, `[T]`, `str`) is its two words, whatever the element (Types §7)
+  if ir::spell_view_layer(sp) or sema_spell_is_view(sp, src) { return ir::vty_agg() }
   if ir::spell_i64(sp) { return ir::vty_s(8) }
   if ir::spell_u8(sp) { return ir::vty_u(1) }
   if not sema_spell_text(sp) { return ir::vty_unknown() }
@@ -13739,6 +13740,8 @@ sema_spell_call := fn(e : ptr(Expr), cs : usize, cl : usize, na : usize, decls :
       ## `str`, `bytes(s)` its `[u8]` (Stdlib appendix §3.5, `bytes(in self) -> [u8]`) — one byte view
       nm := str_at((src + cs), cl)
       if (na == 2 and nm == "str_at") or (na == 1 and nm == "bytes") { return sema_spell_bytes_view() }
+      ## Types §4.6 — `T(v)` that names no function is a conversion, and a value of `T`.
+      if na == 1 and (nm == "char" or type_decl_index(decls, cnt, src, cs, cl) != 0) { return sema_spell_at(cs, cl) }
       sema_spell_none()
     }
   }
@@ -14032,7 +14035,10 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
       lo : Option(u64) = sema_vty_local_ns(locals, nloc, src, vs, vl)
       match lo {
         Some(dns) => { sema_sty_bind_spell_get(usize(dns)) }
-        None => { sema_spell_global(decls, src, vs, vl) }
+        None => {
+          gsp : ir::TySpell = sema_spell_global(decls, src, vs, vl)
+          if sema_spell_known(gsp) { gsp } else { sema_spell_fn_name(decls, src, vs, vl) }
+        }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -14098,8 +14104,43 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::CompField(cfb, cfi) => { sema_spell_compfield(cfb, cfi, locals, nloc, decls, src, a) }
     ## a value `loop` has the type of the values its `break`s carry (Control Flow §7.2)
     Expr::Loop(lb) => { sema_spell_breaks(lb, 0) }
+    ## a lambda is a value of the function type its header writes (Functions §1.5)
+    Expr::Lambda(fnpos, lph, rts, rtl, lbh, lval) => {
+      if rtl != 0 and rts > fnpos { sema_spell_at(fnpos, rts + rtl - fnpos) } else { sema_spell_none() }
+    }
+    Expr::FnRef(fnpos, rms, rml) => { sema_spell_lifted(decls, fnpos) }
     Expr::Num => { sema_spell_num(e) }
-    Expr::BoolLit | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { sema_spell_none() }
+    Expr::BoolLit | Expr::FloatLit => { sema_spell_none() }
+  }
+}
+## The header of the lambda the driver lifted from offset `fnpos`: its nameless declaration, found from the
+## end of the program, where the lift appends them.
+sema_spell_lifted := fn(decls : ptr(rt::Vec), fnpos : usize) -> ir::TySpell {
+  mut i := rt::vec_len(deref(decls))
+  while i > 0 {
+    i = i - 1
+    d := deref(decl_get(decls, i))
+    if d.is_fn and d.name_len == 0 and d.name_start == fnpos {
+      if d.ret_tl == 0 or d.ret_ts <= fnpos { return sema_spell_none() }
+      return sema_spell_at(fnpos, d.ret_ts + d.ret_tl - fnpos)
+    }
+  }
+  sema_spell_none()
+}
+## The function type of the one plain function the name `[s, s+n)` denotes as a value: the header its
+## declaration writes, `fn(…) -> R` right after `:=`. Any other spelling of the declaration answers none.
+sema_spell_fn_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> ir::TySpell {
+  di := sema_rec_decl(decls, src, s, n, true)
+  match di {
+    Some(i) => {
+      d := deref(decl_get(decls, usize(i)))
+      if d.is_generic or d.ret_tl == 0 or d.name_len == 0 { return sema_spell_none() }
+      mut p := d.name_start + d.name_len
+      while p < d.ret_ts and (str_at((src + p), 1) == " " or str_at((src + p), 1) == ":" or str_at((src + p), 1) == "=") { p += 1 }
+      if p + 3 > d.ret_ts or str_at((src + p), 3) != "fn(" { return sema_spell_none() }
+      sema_spell_at(p, d.ret_ts + d.ret_tl - p)
+    }
+    None => { sema_spell_none() }
   }
 }
 ## The first known spelling among the values of the `break`s that target the loop `depth` levels out of the
@@ -14564,7 +14605,7 @@ sema_vty_builtin := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ir
           Some(lq) => {
             l0 := deref(arg_p(lq))
             lsp : ir::TySpell = sema_spell_norm(sema_sty_spell_get(l0.e), decls, src)
-            if sema_spell_is_view(lsp, src) or ir::spell_array(lsp) {
+            if sema_spell_is_view(lsp, src) or ir::spell_array(lsp) or (sema_spell_text(lsp) and lower_layout::arr_field_elem_span(src, lsp.s, lsp.n).n != 0) {
               SEMA_REC_NA = 2
               ld : Option(u64) = sema_rec_decl(decls, src, cs, cl, true)
               SEMA_REC_NA = 0
@@ -15441,6 +15482,8 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     }
     Expr::Match(scrut, head) => {
       cs := check_expr(scrut, decls, upto, src, a, locals, nloc)?
+      ## Types §9.1 — no context types a literal scrutinee: it is the native signed integer.
+      if ir::sty_on() { sema_vty_push(scrut, ir::vty_s(8)) }
       ## #1981 (CT-15) — a `match` scrutinee is no slot.
       muce := sema_unslotted_ctor_err(scrut, decls, src)
       if muce != 0 {
@@ -20060,6 +20103,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
       }
       Stmt::Match(sc, ah, nx) => {
         cs := check_expr_da_allow_enum_array_root(sc, decls, upto, src, a, locals, cnt, da)?
+        ## Types §9.1 — no context types a literal scrutinee: it is the native signed integer.
+        if ir::sty_on() { sema_vty_push(sc, ir::vty_s(8)) }
         ## #1981 (CT-15) — a `match` scrutinee is no slot.
         smuce := sema_unslotted_ctor_err(sc, decls, src)
         if smuce != 0 { return Result(usize, CheckErr).Err(smuce) }

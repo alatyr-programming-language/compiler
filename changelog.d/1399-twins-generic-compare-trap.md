@@ -1,0 +1,1 @@
+- On aarch64, riscv64 and wasm a comparison of aggregates returned by generic functions stops instead of comparing addresses (#1399).

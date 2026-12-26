@@ -6491,6 +6491,50 @@ agg_gen_call_ret_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), 
   if gss.n != 0 and agg_ty_span_words(gss.s, gss.n, decls, src, a) > 1 { return gss }
   CSpan(s = 0, n = 0)
 }
+## The type name `[s, s+n)` up to its arguments (`Option(u64)` → `Option`) names a struct or an enum.
+agg_head_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  mut k : usize = 0
+  while k < n and str_at((src + s + k), 1) != "(" { k = k + 1 }
+  if k == 0 { return false }
+  struct_decl_of(decls, src, s, k) >= 0 or enum_decl_of(decls, src, s, k) >= 0
+}
+## #1399 — is `e` a call of a generic function whose result is an aggregate? The aarch64, riscv64 and wasm
+## emitters hold such a result as an address, so comparing two of them orders addresses; they ask this to
+## stop at the comparison instead. `[gps, gps+gpl)` → `[its, its+itl)` is the emitting instance's own first
+## type parameter and its type, empty outside an instance.
+pub generic_call_is_agg := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, gps : usize, gpl : usize, its : usize, itl : usize) -> bool {
+  if not agg_call_is_generic(e, decls, src, a) { return false }
+  if agg_gen_call_ret_span(e, decls, src, a).n != 0 { return true }
+  match deref(e) {
+    Expr::Call(cs, cl, nargs, args_head) => {
+      ci := ret_call_target(decls, src, cs, cl, nargs, args_head, a)
+      if ci < 0 { return false }
+      d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ci))))
+      if d.ret_tl == 0 { return false }
+      if agg_head_named(decls, src, d.ret_ts, d.ret_tl) { return true }
+      ## `id(T, a) -> T` inside an instance: the callee's type parameter stands for the instance's own type.
+      if itl == 0 { return false }
+      match args_head {
+        Some(ah) => {
+          ga := deref(arg_p(ah))
+          te : ptr(Expr) = ga.e
+          match deref(te) {
+            Expr::Var(ts, tn) => { lower_ctx::streq(src, ts, tn, gps, gpl) and agg_head_named(decls, src, its, itl) }
+            Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+              | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+              | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+              | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+          }
+        }
+        None => { false }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
 ## The WORD SIZE of a call operand classified by `agg_call_ret_span`, else 0. Sized by the type's
 ## base name, so a generic-instance result (`Option(u64)`, #1397) sizes as its enum.
 agg_value_call_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
@@ -36191,7 +36235,9 @@ x86_const_query := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, q : ptr(Ex
 ## its parts live in sibling modules: a function `x86_def_label` admits that is not an overload-set
 ## member (its label carries a signature suffix) and not `@abi(c)` (another convention).
 x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  x86_def_label(src, d) and not callee_is_abi_c(src, d.name_start, d.name_len)
+  if not x86_def_label(src, d) { return false }
+  if d.name_len == 0 { return true }
+  not callee_is_abi_c(src, d.name_start, d.name_len)
     and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
 }
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
@@ -36200,7 +36246,9 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 ## its parameters and result (`sx_c_params`). A call still asks `x86_plain_label`: the IR carries no
 ## overload resolution (`ECallOverload`).
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
-  if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
+  if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN { return false }
+  ## A lifted lambda has no name, so no attribute and no overload set: its label is `<module>__lam<pos>`.
+  if d.name_len == 0 { return true }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   not fn_is_naked(src, d.name_start, d.name_len)
 }

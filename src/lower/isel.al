@@ -671,6 +671,8 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
         or fc
+        ## A struct global, or an array of structs or enums, whose words the builder proved (`deep::dp_image`).
+        or lower_ctx::expr_is_struct_lit(g.value) or lower_layout::ex_is_array_lit(g.value)
       ## A read-only cell also holds a computed word (`Q : u64 = 1000 / 7`), when its value is certain.
       if not has_cell and (global_needs_storage(x.src, g) or not sx_const_known(x, g, a)) { return false }
       if not global_needs_storage(x.src, g) and not emit_ro_global_cell(sb, x.decls, x.src, g, a) { return false }
@@ -2172,7 +2174,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
 sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, lk : SxLbl) -> X86Emit {
   mut ia := a
   p := ir::prog_new(ia)
-  si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
+  si : ir::SelIn = ir::select_input_any(p, decls, src, di, ia)
   d : Decl = deref(lower_ctx::decl_get(decls, di))
   sx_sel_in(decls, d, p, si, sb, src, ia, lk, sx_no_targs())
 }

@@ -3,7 +3,7 @@
 ## updates just that slot. TABLE[1] starts 20; fetch_add(22) -> 42 (runtime index). Returns TABLE[1].
 mut TABLE : [u64; 3] = [10, 20, 30]
 main := fn() -> u64 {
-  mut i := 1
+  mut i : usize = 1
   p := ptr(TABLE[i])
   atomic::fetch_add(p, 22, Ordering.seq_cst)
   TABLE[1]

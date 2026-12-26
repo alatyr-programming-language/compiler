@@ -5405,7 +5405,7 @@ EOF
 ## link there, and the local printed the number. The two `_lib` programs use `base::char`, whose module declares
 ## `char` as a brand over its code: the peel must stop at `char` there too. The three
 ## `_alias` programs reach the library's declaration through an alias. `clash` is a name bound to a `str` and then to a number in
-## a function the legacy emitter keeps for its float local: one slot of its frame holds one of them, so the hole is
+## a function the legacy emitter keeps for its atomic operation: one slot of its frame holds one of them, so the hole is
 ## refused. The program is valid and the shared IR builds it: row `rebind` of `print_template_ir_held_test`.
 issue2418_print_refused_holes_test() {
   local d="$T/issue2418_print_refused_holes_test" k body want
@@ -5427,7 +5427,7 @@ param_char_lib|matched no renderer|C := brand(char)\nf := fn(c : C) {\n  print("
 conv_char_alias|matched no renderer|Ch := base::char::char\nC := brand(Ch)\nmain := fn() -> u64 {\n  print("{}", C('x'))\n  42\n}\n
 param_char_alias|matched no renderer|char := base::char::char\nC := brand(char)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C('x'))\n  42\n}\n
 param_bool_alias|matched no renderer|bool := base::bool::bool\nC := brand(bool)\nf := fn(c : C) {\n  print("{}", c)\n}\nmain := fn() -> u64 {\n  f(C(true))\n  42\n}\n
-clash|stored differently|note := fn() { }\nmain := fn() -> u64 {\n  defer note()\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
+clash|stored differently|main := fn() -> u64 {\n  mut n : u64 = 0\n  k := atomic::fetch_add(ptr(mut n), 1, Ordering.seq_cst)\n  if true {\n    a := "x"\n    print("{}", a)\n  }\n  a := u8(3)\n  print("{}", a)\n  42\n}\n
 EOF
 }
 
@@ -8317,6 +8317,627 @@ EOF
   run deref_store_branch 42
   legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
 }
+## #1992: exits, conditions and bindings the shared IR builds on x86_64 where the legacy emitter answers
+## wrongly or refuses, and where the twins trap. So they are held here and not in test/.
+ir_defer_held_test() {
+  local d="$T/ir_defer_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_defer_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_defer_scopes.al" <<'EOF'
+mut LOG : u64 = 0
+note := fn(n : u64) { LOG = LOG * 10 + n }
+take := fn() -> u64 { v := LOG ; LOG = 0 ; v }
+## An action reads the name in scope at its `defer`, not one declared after it.
+shadow := fn(c : bool) {
+  n : u64 = 1
+  defer note(n)
+  if c {
+    n : u64 = 8
+    defer note(n)
+    note(5)
+  }
+  note(6)
+}
+## A failing `?` runs the actions registered before it, and no later one.
+E := enum { A }
+part := fn(bad : bool) -> Result(u64, E) { if bad { Result(u64, E).Err(E.A) } else { Result(u64, E).Ok(3) } }
+prop := fn(bad : bool) -> Result(u64, E) {
+  defer note(7)
+  v := part(bad)?
+  defer note(8)
+  Result(u64, E).Ok(v)
+}
+## A `defer` registered after a `return` that was not taken.
+late := fn(c : bool) -> u64 {
+  if c { return 1 }
+  defer note(4)
+  2
+}
+gen := fn(T : type, x : T) -> T {
+  defer note(6)
+  x
+}
+main := fn() -> u64 {
+  shadow(true)
+  if take() != 5861 { return 1 }
+  shadow(false)
+  if take() != 61 { return 2 }
+  ok := match prop(false) { Ok(v) => { v }; Err(e) => { 50 } }
+  if ok != 3 { return 3 }
+  if take() != 87 { return 4 }
+  no := match prop(true) { Ok(v) => { v }; Err(e) => { 50 } }
+  if no != 50 { return 5 }
+  if take() != 7 { return 6 }
+  if late(true) != 1 { return 7 }
+  if take() != 0 { return 8 }
+  if late(false) != 2 { return 9 }
+  if take() != 4 { return 10 }
+  if gen(u8, 200) != 200 { return 11 }
+  if take() != 6 { return 12 }
+  42
+}
+EOF
+  cat > "$d/ir_comptime_if_layout.al" <<'EOF'
+P := struct { a : u8, b : u64 }
+sizes := fn(T : type, x : T) -> u64 {
+  mut r : u64 = 0
+  comptime if size(T) == 1 { r += 1 } else { r += 5 }
+  comptime if size(T) < align(P) { r += 2 }
+  comptime if T == u8 { r += 10 }
+  r
+}
+main := fn() -> u64 {
+  if sizes(u8, 4) != 13 { return 1 }
+  if sizes(u64, 4) != 5 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_local_names.al" <<'EOF'
+twice := fn(n : u64) -> u64 { n * 2 }
+## A function bound with its type, a local named like a module function, and a block's own `f`.
+typed := fn() -> u64 {
+  op : fn(u64) -> u64 = twice
+  twice := fn(n : u64) -> u64 { n + 1 }
+  op(4) * 10 + twice(4)
+}
+blocks := fn(c : bool) -> u64 {
+  f := fn(n : u64) -> u64 { return n + 1 }
+  mut r := f(1)
+  if c {
+    f := fn(n : u64) -> u64 { return n + 5 }
+    r = r * 10 + f(1)
+  }
+  r * 10 + f(3)
+}
+## A block's own view, and the outer one after it.
+parts := fn(s : Slice(u64), lo : usize) -> u64 {
+  v : Slice(u64) = s[lo..4]
+  w := s[0..lo]
+  mut t : u64 = u64(v.len()) * 10 + u64(w.len())
+  if t != 0 {
+    v : Slice(u64) = s[3..4]
+    t = t * 10 + u64(v.len())
+  }
+  t * 10 + u64(v.len())
+}
+fixed := fn() -> usize {
+  a : [u16; 6] = [1, 2, 3, 4, 5, 6]
+  a.len()
+}
+main := fn() -> u64 {
+  if typed() != 85 { return 1 }
+  if blocks(true) != 264 { return 2 }
+  if blocks(false) != 24 { return 3 }
+  xs : [u64; 4] = [1, 2, 3, 4]
+  if parts(xs[0..4], 1) != 3113 { return 4 }
+  if fixed() != 6 { return 5 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_defer_scopes 42
+  check_ir_took ir_defer_scopes shadow part prop late main
+  run ir_comptime_if_layout 42
+  check_ir_took ir_comptime_if_layout main
+  run ir_local_names 42
+  check_ir_took ir_local_names twice typed blocks parts fixed
+}
+
+ir_agg_eq_held_test() {
+  local d="$T/ir_agg_eq_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_agg_eq_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_agg_eq_wide.al" <<'EOF'
+## A component of several words, a `str` by content, an option.
+P := struct { x : u64, y : u64 }
+Tag := enum { Red, Green, Blue }
+Pay := enum { None1, One(u64), Two(u64, i32), At(P) }
+N := struct { name : str, t : Tag }
+payload := fn(a : Pay, b : Pay) -> bool { a == b }
+opts := fn() -> u64 {
+  a := Option(u8).Some(3)
+  b := Option(u8).Some(3)
+  c := Option(u8).None
+  mut t : u64 = 0
+  if a == b { t += 1 }
+  if a != c { t += 2 }
+  if c == Option(u8).None { t += 4 }
+  t
+}
+strs := fn(a : str, b : str) -> bool { N(name = a, t = Tag.Red) == N(name = b, t = Tag.Red) }
+main := fn() -> u64 {
+  if payload(Pay.One(5), Pay.Two(5, i32(0))) { return 1 }
+  if not payload(Pay.Two(5, i32(0 - 1)), Pay.Two(5, i32(0 - 1))) or payload(Pay.Two(5, i32(1)), Pay.Two(5, i32(2))) { return 2 }
+  if not payload(Pay.At(P(x = 1, y = 2)), Pay.At(P(x = 1, y = 2))) or payload(Pay.At(P(x = 1, y = 2)), Pay.At(P(x = 1, y = 9))) { return 3 }
+  if opts() != 7 { return 4 }
+  if not strs("ab", "ab") or strs("ab", "ac") or strs("ab", "abc") { return 5 }
+  42
+}
+EOF
+  cat > "$d/ir_agg_eq_own.al" <<'EOF'
+## A type with its own eq keeps it; bytes past a payload do not count; loops, shadowing, generic instance.
+W := struct { a : u64, b : u64 }
+eq := fn(x : W, y : W) -> bool { x.a == y.a }
+P := struct { x : u64, y : u64 }
+same := fn(T : type, x : T, y : T) -> bool { x == y }
+E := enum { A(u64), B(u64), C }
+main := fn() -> u64 {
+  mut n : u64 = 0
+  es := [E.A(1), E.B(1), E.C, E.A(2)]
+  for i in 0..usize(4) {
+    p := P(x = u64(i), y = 1)
+    if p == P(x = 2, y = 1) { n += 1 }
+    p2 := p
+    if p2 != p { return 1 }
+    if es[i] == E.A(1) { n += 10 }
+  }
+  if n != 11 { return 2 }
+  if not same(u64, 4, 4) { return 3 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_agg_eq_wide 42
+  check_ir_took ir_agg_eq_wide payload opts strs main
+  run ir_agg_eq_own 42
+  check_ir_took ir_agg_eq_own main
+}
+
+## #1992 (Types §6.4, Stdlib appendix §3.5): views whose elements are structs or enums. Generated here: the twins
+## refuse the programs with a trap, and x86_64's legacy emitter copies a wrong element for `whole`.
+ir_view_agg_held_test() {
+  local d="$T/ir_view_agg_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_agg_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_agg.al" <<'EOF'
+## Views of struct and enum elements: over an array, as parameters and results, of a view, in a `for`.
+P := struct { x : u64, y : u64, z : u64 }
+In := struct { a : u64, b : u64 }
+Q := struct { k : u64, i : In }
+E := enum { Two(u64, u64), One(u64), None0 }
+G := [P(x = 1, y = 2, z = 3), P(x = 4, y = 5, z = 6), P(x = 7, y = 8, z = 9)]
+sum_ix := fn(s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  mut i : usize = 0
+  while i < s.len { t = t + s[i].x + s[i].z; i = i + 1 }
+  t
+}
+sum_for := fn(s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  for p in s { t = t + p.y }
+  t
+}
+tail := fn(s : Slice(P)) -> Slice(P) { s[1..s.len] }
+whole := fn(s : Slice(P), i : usize) -> P { s[i] }
+deepq := fn(s : Slice(Q)) -> u64 {
+  mut t : u64 = 0
+  for q in s { t = t * 10 + q.i.b }
+  t + s[1].i.a
+}
+en := fn(s : Slice(E)) -> u64 {
+  mut t : u64 = 0
+  for i in 0..s.len {
+    match s[i] {
+      E::Two(p, q) => { t = t + p * q }
+      E::One(p) => { t = t + p }
+      E::None0 => { t = t + 100 }
+    }
+  }
+  t
+}
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2, z = 3), P(x = 4, y = 5, z = 6), P(x = 7, y = 8, z = 9)]
+  n : usize = 3
+  v := ps[1..3]
+  if v.len != 2 { return 1 }
+  if v[0].x != 4 { return 2 }
+  if sum_ix(ps[0..n]) != 30 { return 3 }
+  if sum_for(v) != 13 { return 4 }
+  w := tail(ps[0..3])
+  if w.len != 2 or w[1].z != 9 { return 5 }
+  o := whole(w, 0)
+  if o.y != 5 { return 6 }
+  qs := [Q(k = 1, i = In(a = 2, b = 3)), Q(k = 4, i = In(a = 5, b = 6))]
+  if deepq(qs[0..2]) != 41 { return 7 }
+  es := [E.One(5), E.Two(3, 4), E.None0]
+  if en(es[0..3]) != 117 { return 8 }
+  if en(es[1..n]) != 112 { return 9 }
+  if sum_for(tail(tail(ps[0..3]))) != 8 { return 10 }
+  42
+}
+EOF
+  cat > "$d/ir_view_agg_oob.al" <<'EOF'
+P := struct { x : u64, y : u64 }
+get := fn(s : Slice(P), i : usize) -> u64 { s[i].y }
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)]
+  if get(ps[0..2], 1) != 4 { return 1 }
+  get(ps[0..2], 2)
+}
+EOF
+  cat > "$d/ir_view_agg_shadow.al" <<'EOF'
+P := struct { x : u64, y : u64 }
+Q := struct { x : u64, y : u64, z : u64 }
+pick := fn(s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  for s in s { t = t * 10 + s.y }
+  if true { s := 7; t = t + u64(s) }
+  t + s[0].x
+}
+inner := fn() -> u64 {
+  a := [Q(x = 1, y = 2, z = 3), Q(x = 4, y = 5, z = 6)]
+  mut t : u64 = 0
+  for i in 0..usize(2) {
+    v := a[i..2]
+    for q in v { t = t + q.z }
+    if true { v := a[0..1]; t = t + v[0].y * 100 }
+    t = t + v.len
+  }
+  t
+}
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2), P(x = 3, y = 4)]
+  if pick(ps[0..2]) != 32 { return 1 }
+  if inner() != 418 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_view_agg_gen.al" <<'EOF'
+P := struct { x : u64, y : u64 }
+last := fn(T : type, k : T, s : Slice(P)) -> u64 {
+  mut t : u64 = 0
+  for p in s { t = t + p.x }
+  t + s[s.len - 1].y
+}
+main := fn() -> u64 {
+  ps := [P(x = 1, y = 2), P(x = 3, y = 4)]
+  if last(u8, u8(1), ps[0..2]) != 8 { return 1 }
+  if last(bool, true, ps[0..1]) != 3 { return 2 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_view_agg 42
+  check_ir_took ir_view_agg sum_ix sum_for tail whole deepq en main
+  ir_cross ir_view_agg 42 sum_ix deepq
+  ir_cross ir_view_agg 42 sum_for tail en
+  run ir_view_agg_oob 132
+  check_ir_took ir_view_agg_oob get main
+  run ir_view_agg_shadow 42
+  check_ir_took ir_view_agg_shadow pick inner main
+  run ir_view_agg_gen 42
+}
+
+## #1992 (Types §7): the length, the pointer and an element of a view that has no name, and `deref(q)` of a
+## pointer to a view. Generated here: the twins refuse the program with a trap.
+ir_view_value_held_test() {
+  local d="$T/ir_view_value_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_value_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_value.al" <<'EOF'
+## A word or an element of a view that has no name: a call's result, a literal, a range, `deref(q)`.
+mut N : u64 = 0
+P := struct { x : u64, y : u64 }
+name := fn(k : u64) -> str { N = N + k; "hello" }
+part := fn(s : Slice(u64), k : u64) -> Slice(u64) { N = N * 10 + k; s[1..s.len] }
+ix := fn(i : usize, k : u64) -> usize { N = N * 10 + k; i }
+words := fn() -> u64 {
+  xs : [u64; 4] = [10, 20, 30, 40]
+  if "abc".len != 3 or "".len != 0 { return 1 }
+  if name(1).len != 5 or N != 1 { return 2 }
+  if xs[1..3].len != 2 { return 3 }
+  if part(xs[0..4], 2)[ix(1, 3)] != 30 or N != 123 { return 4 }
+  if xs[1..3][0] != 20 { return 5 }
+  i : usize = 2
+  if xs[i..4][1] != 40 or xs[ix(1, 4)..ix(3, 5)][ix(0, 6)] != 20 or N != 123456 { return 6 }
+  if u64("abc"[2]) != 99 { return 7 }
+  0
+}
+slen := fn(q : ptr(str)) -> usize { deref(q).len }
+plen := fn(q : ptr([u64])) -> usize { deref(q).len }
+at := fn(q : ptr([u64]), i : usize) -> u64 { deref(q)[i] }
+sum := fn(q : ptr([u64])) -> u64 { mut t : u64 = 0; for x in deref(q) { t = t + x }; t }
+ptrs := fn() -> u64 {
+  xs : [u64; 4] = [10, 20, 30, 40]
+  s := "four"
+  v := xs[1..4]
+  if slen(ptr(s)) != 4 { return 11 }
+  if plen(ptr(v)) != 3 or at(ptr(v), 2) != 40 or sum(ptr(v)) != 90 { return 12 }
+  p := v.ptr
+  if deref(p) != 20 { return 13 }
+  if deref("xyz".ptr) != 120 { return 14 }
+  0
+}
+main := fn() -> u64 {
+  w := words()
+  if w != 0 { return w }
+  r := ptrs()
+  if r != 0 { return r }
+  42
+}
+EOF
+  cat > "$d/ir_view_value_oob.al" <<'EOF'
+main := fn() -> u64 {
+  xs : [u64; 4] = [10, 20, 30, 40]
+  i : usize = 2
+  if xs[1..3][i - 1] != 30 { return 1 }
+  xs[1..3][i]
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_view_value 42
+  check_ir_took ir_view_value name part ix words slen plen at sum ptrs main
+  ir_cross ir_view_value 42 slen plen
+  ir_cross ir_view_value 42 name part ptrs
+  run ir_view_value_oob 132
+  check_ir_took ir_view_value_oob main
+}
+
+## #1992 (Memory §4.1): the address of an enum local, of an `in out` enum parameter, and of a struct whose fields
+## are narrower than their words. Generated here: the twins refuse the program with a trap.
+ir_addr_enum_held_test() {
+  local d="$T/ir_addr_enum_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_addr_enum_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_addr_enum.al" <<'EOF'
+## `ptr(e)` of an enum and of a struct with fields narrower than a word.
+E := enum { Two(u64, u8), One(u64), Zero }
+K := enum { A, B, C }
+S := struct { a : u8, b : u64, c : bool, d : u16 }
+rd := fn(p : ptr(E)) -> u64 {
+  e := deref(p)
+  match e { E::Two(x, y) => { x * 10 + u64(y) }; E::One(x) => { x }; E::Zero => { 100 } }
+}
+bump := fn(p : ptr(mut E)) { deref(p) = E.One(rd(p) + 1) }
+next := fn(p : ptr(mut K)) { match deref(p) { K::A => { deref(p) = K.B }; K::B => { deref(p) = K.C }; K::C => { deref(p) = K.A } } }
+code := fn(k : K) -> u64 { match k { K::A => { 0 }; K::B => { 1 }; K::C => { 2 } } }
+through := fn(in out e : E) { bump(ptr(mut e)) }
+opt := fn(p : ptr(Option(u64))) -> u64 { match deref(p) { Option::Some(v) => { v }; Option::None => { 7 } } }
+fold := fn(p : ptr(Option(ptr(u64)))) -> u64 { match deref(p) { Option::Some(q) => { deref(q) }; Option::None => { 7 } } }
+sums := fn(p : ptr(S)) -> u64 { u64(deref(p).a) + deref(p).b + u64(deref(p).d) + (if deref(p).c { u64(1) } else { u64(0) }) }
+seta := fn(p : ptr(mut S), v : u8) { deref(p).a = v; p.d = 1000 }
+main := fn() -> u64 {
+  mut e := E.Two(4, 2)
+  p := ptr(mut e)
+  if rd(ptr(e)) != 42 { return 1 }
+  bump(p)
+  if rd(p) != 43 { return 2 }
+  through(e)
+  match e { E::One(x) => { if x != 44 { return 3 } }; E::Two(x, y) => { return 4 }; E::Zero => { return 5 } }
+  e = E.Zero
+  if rd(p) != 100 { return 6 }
+  mut k := K.A
+  next(ptr(mut k))
+  next(ptr(mut k))
+  if code(k) != 2 { return 7 }
+  o : Option(u64) = Option(u64).Some(9)
+  if opt(ptr(o)) != 9 { return 8 }
+  w : u64 = 33
+  f : Option(ptr(u64)) = Option(ptr(u64)).Some(ptr(w))
+  if fold(ptr(f)) != 33 { return 9 }
+  mut s := S(a = 200, b = 5, c = true, d = 300)
+  q := ptr(mut s)
+  if sums(q) != 506 { return 10 }
+  seta(q, 7)
+  if s.a != 7 or s.d != 1000 { return 11 }
+  s.a = 255
+  s.c = false
+  if sums(q) != 1260 { return 12 }
+  s = S(a = 1, b = 2, c = true, d = 3)
+  if sums(q) != 7 { return 13 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_addr_enum 42
+  check_ir_took ir_addr_enum rd bump next code through opt fold sums seta main
+  ir_cross ir_addr_enum 42 rd next code
+  ir_cross ir_addr_enum 42 opt fold sums seta
+}
+
+ir_deep_places_held_test() {
+  local d="$T/ir_deep_places_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_deep_places_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_deep_globals.al" <<'EOF'
+## #1992 (Memory §1.6): a module global that holds structs, enums, arrays or a `str` is a place, and so is each
+## part of it; so are the parts of an element of an array of structs.
+W := struct { a : u64, b : u64 }
+Tag := enum { Red, Green(u64) }
+Mid := struct { c : W, n : u64 }
+St := struct { id : u64, m : Mid, t : Tag, xs : [u64; 3], small : u8, name : str }
+mut G : St = St(id = 1, m = Mid(c = W(a = 2, b = 3), n = 4), t = Tag.Green(5), xs = [6, 7, 8], small = 9, name = "abc")
+mut TAB : [W; 3] = [W(a = 1, b = 2), W(a = 3, b = 4), W(a = 5, b = 6)]
+CON := [W(a = 10, b = 20), W(a = 30, b = 40)]
+Row := struct { r : W, arr : [u64; 2], q : u64 }
+
+tagv := fn(t : Tag) -> u64 { match t { Tag::Red => { 0 }; Tag::Green(x) => { x } } }
+reads := fn() -> u64 {
+  i : usize = 1
+  G.id + G.m.c.a * 10 + G.m.n * 100 + tagv(G.t) * 1000 + G.xs[2] * 10000 + G.xs[i] * 100000 + u64(G.small) * 1000000 + u64(G.name.len) * 10000000
+}
+writes := fn() -> u64 {
+  G.m.c.b = 11
+  G.m.c = W(a = G.m.c.b, b = 1)
+  G.t = Tag.Red
+  G.xs[0] = 60
+  G.small = 255
+  G.name = "wxyz9"
+  if G.m.c.a != 11 or G.m.c.b != 1 or G.m.n != 4 { return 1 }
+  if tagv(G.t) != 0 or G.xs[0] != 60 or G.xs[1] != 7 or G.small != 255 { return 2 }
+  if G.name != "wxyz9" or G.id != 1 { return 3 }
+  s := G
+  G.id = 77
+  if s.id != 1 or s.xs[0] != 60 or s.name != "wxyz9" { return 4 }
+  0
+}
+mut NEST : Mid = Mid(c = W(a = 1, b = 2), n = 3)
+whole := fn() -> u64 {
+  NEST = Mid(c = W(a = NEST.n, b = 8), n = NEST.c.b)
+  NEST.c.a * 100 + NEST.c.b * 10 + NEST.n
+}
+table := fn(i : usize) -> u64 {
+  TAB[i].b = TAB[i].b + 100
+  TAB[0] = W(a = 7, b = TAB[2].a)
+  mut t : u64 = 0
+  for w in TAB { t += w.a + w.b }
+  t * 100 + CON[i].b
+}
+elems := fn(i : usize) -> u64 {
+  mut rs : [Row; 2] = [Row(r = W(a = 1, b = 2), arr = [3, 4], q = 5), Row(r = W(a = 6, b = 7), arr = [8, 9], q = 1)]
+  rs[1].r.b = 70
+  rs[i].r.a = rs[0].r.a + 1
+  rs[i].arr[0] = 80
+  rs[0].arr[i] = 40
+  rs[0].r = W(a = 9, b = 9)
+  rs[1].r.a + rs[1].r.b + rs[1].arr[0] + rs[1].arr[1] + rs[0].arr[1] + rs[0].arr[0] + rs[0].r.a + rs[1].q
+}
+main := fn() -> u64 {
+  if reads() != 39785421 { return 1 }
+  if writes() != 0 { return 2 }
+  if whole() != 382 { return 3 }
+  if table(1) != 13040 { return u64(table(1) % 200) }
+  if elems(1) != 214 { return elems(1) }
+  42
+}
+EOF
+  cat > "$d/ir_deep_order.al" <<'EOF'
+## The place of `xs[i].f.g = v` comes first, its index checked, then the value (OP-13).
+W := struct { a : u64, b : u64 }
+Row := struct { r : W, q : u8, name : str }
+mut LOG : u64 = 0
+at := fn(i : usize, k : u64) -> usize { LOG = LOG * 10 + k ; i }
+v := fn(x : u64, k : u64) -> u64 { LOG = LOG * 10 + k ; x }
+s := fn(x : str, k : u64) -> str { LOG = LOG * 10 + k ; x }
+main := fn() -> u64 {
+  mut rs : [Row; 2] = [Row(r = W(a = 1, b = 2), q = 3, name = "a"), Row(r = W(a = 4, b = 5), q = 6, name = "bc")]
+  rs[at(1, 1)].r.b = v(50, 2)
+  if LOG != 12 or rs[1].r.b != 50 or rs[0].r.b != 2 { return 1 }
+  rs[at(0, 3)].name = s("xyz", 4)
+  if LOG != 1234 or rs[0].name != "xyz" or rs[1].name.len != 2 { return 2 }
+  rs[at(0, 5)].r = W(a = v(8, 6), b = 9)
+  if LOG != 123456 or rs[0].r.a != 8 or rs[0].r.b != 9 or rs[0].q != 3 { return 3 }
+  n := rs[at(1, 7)].name
+  if LOG != 1234567 or n != "bc" { return 4 }
+  rs[at(1, 8)].q = u8(v(255, 9))
+  if LOG != 123456789 or rs[1].q != 255 or rs[1].r.b != 50 or rs[1].name != "bc" { return 5 }
+  42
+}
+EOF
+  cat > "$d/ir_deep_shadow.al" <<'EOF'
+## A local that has the global's name hides it, in its own scope only.
+W := struct { a : u64, b : u64 }
+T := struct { w : W, xs : [u64; 2] }
+mut G : T = T(w = W(a = 1, b = 2), xs = [3, 4])
+mut A : [W; 2] = [W(a = 5, b = 6), W(a = 7, b = 8)]
+f := fn(c : bool) -> u64 {
+  mut t : u64 = 0
+  if c {
+    mut G := T(w = W(a = 100, b = 200), xs = [300, 400])
+    mut A := [W(a = 500, b = 600), W(a = 700, b = 800)]
+    G.w.a = 101
+    G.xs[1] = 401
+    A[1].b = 801
+    t = G.w.a + G.xs[1] + A[1].b
+  }
+  t * 100 + G.w.a * 10 + G.xs[1] + A[1].b
+}
+g := fn(G : W, A : u64) -> u64 { G.a + A }
+main := fn() -> u64 {
+  if f(true) != 130322 { return 1 }
+  if f(false) != 22 { return 2 }
+  if g(W(a = 9, b = 1), 2) != 11 { return 3 }
+  42
+}
+EOF
+  cat > "$d/ir_deep_loop.al" <<'EOF'
+W := struct { a : u64, b : u64 }
+mut A : [W; 3] = [W(a = 1, b = 2), W(a = 3, b = 4), W(a = 5, b = 6)]
+sum := fn() -> u64 {
+  mut t : u64 = 0
+  for i in 0..usize(3) {
+    if A[i].a == 3 { continue }
+    A[i].b += 10
+    t += A[i].b
+  }
+  for w in A { t += w.a ; if w.a == 3 { break } }
+  t
+}
+bump := fn(T : type, x : T) -> u64 { A[2].a = A[2].a + 1 ; A[2].a }
+main := fn() -> u64 {
+  if sum() != 32 { return 1 }
+  if bump(u8, 1) != 6 or bump(u64, 1) != 7 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_deep_str.al" <<'EOF'
+## A `str` field behind a pointer, of a call's result and of a nested struct; the caller stays legacy.
+W := struct { a : u64, name : str }
+H := struct { w : W, n : u64 }
+nm := fn(p : ptr(W)) -> usize { p.name.len }
+nd := fn(p : ptr(W)) -> str { deref(p).name }
+mk := fn(x : str) -> W { W(a = 1, name = x) }
+calls := fn() -> u64 {
+  if mk("abc").name != "abc" or mk("abcde").name.len != 5 { return 3 }
+  w := W(a = 1, name = "four")
+  mut h := H(w = w, n = 3)
+  h.w.name = "z"
+  if h.w.name != "z" or h.n != 3 or w.name.len != 4 { return 6 }
+  t := h.w.name
+  if t.len != 1 { return 7 }
+  0
+}
+main := fn() -> u64 {
+  w := W(a = 1, name = "four")
+  if nm(ptr(w)) != 4 { return 1 }
+  s := nd(ptr(w))
+  if s != "four" { return 2 }
+  if calls() != 0 { return calls() }
+  42
+}
+EOF
+  cat > "$d/ir_deep_oob.al" <<'EOF'
+W := struct { a : u64, b : u64 }
+mut A : [W; 2] = [W(a = 5, b = 6), W(a = 7, b = 8)]
+f := fn(i : usize) -> u64 { A[i].b }
+main := fn() -> u64 { f(2) }
+EOF
+  local E2E_TEST="$d"
+  run ir_deep_globals 42
+  check_ir_took ir_deep_globals tagv reads writes whole table elems main
+  run ir_deep_order 42
+  check_ir_took ir_deep_order main
+  run ir_deep_shadow 42
+  check_ir_took ir_deep_shadow f g main
+  run ir_deep_loop 42
+  check_ir_took ir_deep_loop sum main
+  run ir_deep_str 42
+  check_ir_took ir_deep_str nm nd mk calls
+  run ir_deep_oob 132
+  check_ir_took ir_deep_oob f main
+  ir_cross ir_deep_loop 42 sum
+}
+
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -13216,9 +13837,9 @@ build_reject_has reject_struct_gap_no_default "struct construction leaves a non-
 ## The backstop: a call returning `ptr(<its own type parameter>)` whose type argument the call does not
 ## name at that position is a located reject, not a silently empty view.
 build_reject_has reject_deref_call_pointee "pointee cannot be resolved"
-## Types §7 / I11: a live `str`/view expression that has no materialization path must reject rather
-## than fall through to the empty `{ptr,len}` pair. The dead `Num(-1)` return sentinel remains exempt.
-build_reject_has str_pair_call_field "live str/view expression has no lowering path"
+## Types §7: a `str` field of a call's struct result is a two-word view, built by the shared IR (#1992); the
+## legacy emitters have no materialization path for it and reject rather than read an empty pair.
+run_x86 str_pair_call_field 42
 ## §8 @packed byte-precise struct layout: sized loads/stores at byte offsets — x86_64-only emit
 ## (other backends keep the word-sized model), so run_x86 (excluded from the arch sweeps' `^run ` grep).
 run_x86 packed_struct 42
@@ -13371,13 +13992,28 @@ emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-valu
 ## WHOLE-STRUCT store through a pointer from an `if` (`deref(p) = if … { Rec(…) } …`): the shared IR stores
 ## the whole value of the branch taken. The legacy emitter would drop words, so it still refuses.
 deref_store_branch_held_test
+## #1992: `defer` at every exit, `comptime if` facts, function values and view locals from the shared IR.
+ir_defer_held_test
+ir_agg_eq_held_test
+ir_deep_places_held_test
+ir_addr_enum_held_test
+ir_view_value_held_test
+ir_view_agg_held_test
+check_ir_took ir_defer_exits note take fall value spin nest main
+check_ir_took ir_comptime_if_facts fact konst loops main
+check_ir_took ir_agarr_names locals params shadow main
+check_ir_took issue461_enum_field_assign arr_elem_var
+check_ir_took ir_fn_value narrow pair loops lam main
+check_ir_took ir_view_local_len total main
+check_ir_took ir_agg_eq structs nested tags payload stale order main
+check_ir_took ir_agg_eq_float nan main
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
-## emits them from the shared IR and answers what the twins answer (#1022). A str final field still FAILS
-## LOUD (unsupported END-TO-END — even the nested READ is not lowered).
+## emits them from the shared IR and answers what the twins answer (#1022). A str final field does
+## too, since #1992.
 run deep_field_agg_var_reject 42
-build_reject_has deep_field_agg_str_reject "deep-chain str/enum FINAL field whole-assign"
+run deep_field_agg_str_reject 42
 run deep_field_agg_enum_reject 42
 ## Hunk C: `.unwrap()`/`.expect()` on a generic `Option(V)` with a MULTI-WORD aggregate payload now WORKS
 ## (the UFCS instance is re-tagged by the CONCRETE payload type at pre-pass + emit, so it shares the same
@@ -13692,14 +14328,14 @@ run global_struct_array_elem_write 42
 run global_enum_array_rw 42
 run global_enum_array_disc_repr 42
 ## the shapes that stay FAIL-LOUD rather than take one word from mid-element: an element in VALUE position,
-## a call/by-ref/global-element/if-match RHS, and `for x in GE`.
+## a by-ref/global-element/if-match RHS. A call RHS and `for x in GE` run since #1992.
 build_reject_has global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 check_reject_has global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has wat global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has aarch64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has riscv64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
-build_reject_has global_enum_array_call_rhs_reject "module-level ENUM-element array GLOBAL"
-build_reject_has global_enum_array_for_in_reject "for x in <ENUM-element ARRAY GLOBAL>"
+run_x86 global_enum_array_call_rhs_reject 9
+run_x86 global_enum_array_for_in_reject 5
 run_x86 float_hex_value 42
 run float_global 42
 run print_float_global 42
@@ -14424,10 +15060,10 @@ check_accept issue805_exhaustive_wide_ranges
 check_accept issue805_exhaustive_index_copy
 # Issue #716 — a `match` arm naming an enum variant, over a scrutinee whose enum type the x86_64
 # lowering cannot see, compared against tag 0: the first variant matched by coincidence and every
-# other took no arm. The three built and ran to 1 on the parent; each is now a located refusal. The
-# control is the spelling the diagnostic recommends.
-build_reject_has reject_enum_match_deref_local "cannot see the scrutinee's enum type"
-build_reject_has reject_enum_match_value_of_deref "cannot see the scrutinee's enum type"
+# other took no arm. The three built and ran to 1 on the parent; each became a located refusal. The two
+# below run since #1992 (the shared IR). The control is the spelling the diagnostic recommends.
+run_x86 reject_enum_match_deref_local 42
+run_x86 reject_enum_match_value_of_deref 42
 # `reject_enum_match_generic_deref` is built on the shared IR since #1723: its run row is with the #1723 rows.
 run accept_enum_match_param_deref 42
 # …and the same `match deref(q)` over an ANNOTATED pointer-to-enum LOCAL, which the lowering now
@@ -17770,8 +18406,8 @@ run deep_arr_field_roots 14
 check_accept deep_arr_field_roots
 run deep_arr_field_inferred_local 25
 run_a64 deep_arr_field_inferred_local 25
-run_rv64 deep_arr_field_inferred_local 133
-run_wat deep_arr_field_inferred_local 134
+run_rv64 deep_arr_field_inferred_local 25
+run_wat deep_arr_field_inferred_local 25
 check_accept deep_arr_field_inferred_local
 run reject_inferred_arr_field_agg_elem 0
 run_a64 reject_inferred_arr_field_agg_elem 133
@@ -18448,13 +19084,11 @@ run_wat issue448_enum_local_match_loud 42
 ## following field / 65 a lost payload word / 81-84 a broken control), so the number names the half that
 ## failed rather than just "not 42". Parent bd6f5fc exits 51 on x86_64; this tree exits 42.
 run_x86 issue461_enum_field_assign 42
-## issue #461 CONTROL — aarch64 and riscv64 have no lowering for the field-ASSIGNMENT shape and must STAY
-## fail-loud. 133 is 128 + SIGTRAP, asserted as the EXACT status: a wildcard landing in a nonzero arm
-## would satisfy a nonzero-exit check and hide exactly the class this fixture exists to catch. No `run_wat`
-## row: wasm answers 53 here because its enum-field READ is issue #449, and a gate row would bless that
-## wrong value — the corpus manifest records the wasm column instead.
-run_a64 issue461_enum_field_assign 133
-run_rv64 issue461_enum_field_assign 133
+## issue #461 — the other three backends build the field assignment from the shared IR and answer the
+## program's own 42 (#1992). Their legacy emitters had no lowering for it: aarch64 and riscv64 trapped.
+run_a64 issue461_enum_field_assign 42
+run_rv64 issue461_enum_field_assign 42
+run_wat issue461_enum_field_assign 42
 ## issue #465 — the three right-hand sides PR #463 left in the same wildcard: an enum FIELD of another
 ## struct (`h.t = s.t`), an enum ARRAY ELEMENT (`h.t = xs[0]`) and a BRANCH value
 ## (`h.t = if c { … } else { … }`, and its `match` spelling). All three reached `emit_enum_assign`'s
@@ -18515,10 +19149,9 @@ run_wat issue462_enum_call_field 42
 ## Parent 43093e5: x86_64 32, aarch64 31. This tree: 42 and 42.
 run_x86 issue462_enum_call_elem 42
 run_a64 issue462_enum_call_elem 42
-## issue #462 CONTROL — riscv64's refusal asserted EXACTLY as 133 (128 + SIGTRAP), unchanged by this
-## change, and wasm's 134, so a later widening of either path cannot become an unmeasured emission.
-run_rv64 issue462_enum_call_elem 133
-run_wat issue462_enum_call_elem 134
+## riscv64 and wasm trapped here until the shared IR built the shape (#1992).
+run_rv64 issue462_enum_call_elem 42
+run_wat issue462_enum_call_elem 42
 ## issue #488 — the WASM half of the same feed, which PR #487 left out on the stated grounds that wasm
 ## "traps per #449". It does not: #449 is the enum-field READ and is loud, while this is the STORE's
 ## WIDTH, and a program that never reads the enum field back therefore gets a clean exit with a wrong
@@ -18590,9 +19223,10 @@ run_wat issue497_union_field_words 42
 ## loaded scalar", so `h.t == Tag.Green` compared the field's block against a freshly materialised
 ## literal block: every arm false, and a struct built from `Tag.Green` reported itself as no variant at
 ## all. One code per outcome — 51/53/55/57 read a DIFFERENT variant, 52/54/56/58 matched NO variant,
-## 42 all four probes right. Parent 8370bd2: x86_64 42, wasmtime 52. This tree: 42 and a 134 trap.
+## 42 all four probes right. Parent 8370bd2: x86_64 42, wasmtime 52. That tree: 42 and a 134 trap;
+## since #1992 wasm answers 42 too.
 run issue449_enum_field_eq 42
-run_wat issue449_enum_field_eq 134
+run_wat issue449_enum_field_eq 42
 ## The CONTROL that keeps the fix honest: the SAME `h.t` read, handed to a `fn(v : Tag)` and dispatched
 ## inside it, with no comparison anywhere. That shape already answered under wasmtime on the parent and
 ## must go on answering — a fix that touched the field read or the enum literal instead of the one
@@ -18610,13 +19244,10 @@ run issue449_enum_field_control 42
 ## 82-84 a broken control, 85-90 a dispatch right for one discriminant only. Measured on parent
 ## 7ed9ffd: builds rc 0 and exits 51 (no arm matched). This tree: 42.
 run_x86 issue447_nested_enum_place_match 42
-## issue #447 CONTROL — the EXACT non-x86 status, not merely "nonzero": aarch64/riscv64 trap fail-loud
-## (SIGTRAP, 133) and wasm aborts (134) for an enum-typed scrutinee, BEFORE and AFTER, because those
-## backends have no enum-match lowering at all. A wildcard landing in some nonzero arm would satisfy a
-## bare non-zero check and hide the class.
-run_a64 issue447_nested_enum_place_match 133
-run_rv64 issue447_nested_enum_place_match 133
-run_wat issue447_nested_enum_place_match 134
+## The other targets trapped here until the shared IR built the shape (#1992).
+run_a64 issue447_nested_enum_place_match 42
+run_rv64 issue447_nested_enum_place_match 42
+run_wat issue447_nested_enum_place_match 42
 ## issue #447 FENCE — the shape this slice deliberately did NOT claim. A struct PARAMETER arrives by
 ## reference, so `o.inner.t` inside it is a multi-word leaf read through a POINTER, which
 ## `resolve_nested_ptr_field` refuses out loud. Same located reject on parent 7ed9ffd and on this tree;
@@ -18998,12 +19629,12 @@ run standard_byte_array_elem_dynamic 42
 run standard_byte_array_elem_dynamic_control 42
 run reject_standard_byte_array_elem_field 42
 ## Issue #170: direct scalar standard-byte struct arrays use the shared byte stride for both
-## construction and indexed places on x86_64. AArch64/RISC-V already match; WAT remains explicitly
-## fail-loud because its array-literal writer has not joined this slice yet.
+## construction and indexed places on x86_64. AArch64/RISC-V already match, and WAT does since the
+## shared IR builds the literal (#1992).
 run_x86 issue170_array_stride 42
 run_a64 issue170_array_stride 42
 run_rv64 issue170_array_stride 42
-run_wat issue170_array_stride 134
+run_wat issue170_array_stride 42
 ## Issue #215: the bounded local [[u8;2];2] / [[u64;2];2] shape is rejected
 ## before emission because its nested lowering is not yet safe. Assert the same
 ## located diagnostic on check, x86 build, and every emit-to-stdout backend.
@@ -19220,7 +19851,7 @@ check_accept issue1981_residual_controls
 ## function: the name resolves in the writing module (review of #2068).
 run issue1981_local_enum_named_like_generic 42
 ## #1396 — an `if` operand the routing does not classify (first branch a local) is refused, located.
-build_reject_has issue1396_branch_operand_reject "operand with a multi-word struct/enum value is not yet supported"
+run issue1396_branch_operand_reject 42
 run comptime_enum_eq 42
 run agg_compare_fields 42
 run nested_match_agg 42
@@ -19409,7 +20040,8 @@ run_x86 comptime_typeinfo_field_mutable 42
 ## Fixed by DELEGATING to the guard_* helpers plus a source-scan of the typeinfo argument — not a second
 ## evaluator. Anything still unfoldable is now a LOCATED reject (the lower had no diagnostic channel before).
 run comptime_arch_ne 42
-run comptime_target_facets 42
+## x86_64 only: `target.*` is each backend's own (its wasm answer is in the fixture's directive).
+run_x86 comptime_target_facets 42
 run issue1578_twin_target_model 42
 ## #1577: a module const declared as a pair of `when` alternatives, read in a function; each target
 ## sums its own row of two pairs to 42. `check_ir_build` asserts the two readers build through the IR.

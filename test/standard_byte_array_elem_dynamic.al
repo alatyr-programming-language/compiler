@@ -8,7 +8,7 @@ main := fn() -> u64 {
   mut xs : [Elem; 2]
   xs[0] = Elem(data = [1, 2, 3, 4], inner = Leaf(a = 20, b = 22))
   xs[1] = Elem(data = [5, 6, 7, 8], inner = Leaf(a = 24, b = 26))
-  mut i := 1
+  mut i : usize = 1
   xs[i] = Elem(data = [5, 6, 7, 8], inner = Leaf(a = 30, b = 33))
 
   if u64(xs[0].data[3]) != 4 { return 1 }

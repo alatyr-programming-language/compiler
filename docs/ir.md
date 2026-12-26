@@ -1286,6 +1286,39 @@ the instance gives `X` (`ib_inst_pointee`). Sema binds the type parameters from 
 (`sema_spell_unify`) and so records the type of the call's result, which arithmetic, a comparison and a local over
 the call need.
 
+**Slice 22 (statement forms of every function, #1992).** Forms the builder refused:
+
+- `defer` (Control Flow §9.3): a `defer` registers its action in the scope that holds it (`ib_defer_reg`), and
+  every exit builds the actions of the scopes it leaves, last first (`ib_defer_drain`): the end of the scope,
+  `break`, `continue`, `return` and a failing `?`. The value the exit carries is fixed before them. An action
+  sees the bindings made before its `defer` and no later one. An action that would leave the function by `?`, or that runs
+  under another `unchecked` state or other comptime names than it was written under, refuses the function.
+- `comptime if` (Comptime §3.1) over a target or build fact, a module constant, `size` and `align`, or two
+  type names (`ib_ct_cond`). Only the selected branch is built.
+- `x.len()` of a view or a fixed array with no `len` declared for it: the length `x.len` reads (`ib_call_len`).
+- A function value (Functions §1.5): an immutable local whose initializer is a lambda or a function's name
+  is bound to that function (`BdFn`) and needs no storage; a call through it is a direct call. The x86_64
+  selector defines the lifted lambda too (`select_input_any`). A `mut` binding, one whose address is taken
+  and a lambda with a scalar capture stay with the legacy emitter.
+- `==` and `!=` of two structs or two enums (Stdlib appendix §2.6, `src/ir/build/agg_eq.al`): both operands
+  are evaluated once, left then right, then compared leaf by leaf, leaving at the first difference. An enum's
+  payload is read only under the variant both hold. A type with its own relation, an `@owning` type and a part
+  the builder has no compare for are refused as `EBinAggEq`.
+- places below the first field (Memory §1.6, `src/ir/build/deep.al`): a part of a module global that holds
+  structs, enums, arrays or a `str`, an element of a global array of structs or enums, an array inside a
+  struct element, and a `str` field wherever its struct lives. A global's bytes come from the data emitter, so
+  `dp_image` first proves that its words are the ones the layout reads. `xs[i].f.g = v` builds the place, then
+  the value (OP-13). The twins keep these functions legacy (`fn_agg_field`): their data emitters are not proved.
+- views of structs and enums (Types §6.4, `src/ir/build/agg_view.al`): `ps[lo..hi]`, `s[i]`, `s[i].f`, `for p in
+  s`, and such a view as a parameter, an argument and a result. An element is admitted when the legacy emitter
+  lays out the same words (`av_words`): a struct of 8-byte scalars and of such structs, or an enum of scalars.
+  A store through `s[i]` is refused (a `[T]` lends its elements for reading). The twins keep these legacy.
+- a word or an element of a view that has no name (`f(x).len`, `"abc".len`, `xs[1..3][i]`, `deref(q).len`): the view
+  is built once, then read as a view local is. `.ptr` of a view, `ptr(v)` and `deref(q)` of a `ptr([T])` are built
+  where every emitter reads the elements at one stride (`ib_vel_agreed`).
+- the address of an enum object (`ib_enum_addr_ok`) and of a struct with unsigned or `bool` fields narrower than their
+  words, whose words are made canonical first (`ib_ret_canon`). A signed narrow field keeps the refusal.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,

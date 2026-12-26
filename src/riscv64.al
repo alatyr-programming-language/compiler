@@ -4007,6 +4007,8 @@ rv_is_agg_cmp := fn(e : ptr(Expr), body_head : Option(ptr(mut Stmt)), src : ptr(
         if rv_is_agg_place(rr, params_head, body_head, src, a, decls) { r = true }
         if rv_is_agg_index(l, src, a, decls) { r = true }
         if rv_is_agg_index(rr, src, a, decls) { r = true }
+        if lower::generic_call_is_agg(l, decls, src, a, RV_SUB_GPS, RV_SUB_GPL, RV_SUB_ITS, RV_SUB_ITL) { r = true }
+        if lower::generic_call_is_agg(rr, decls, src, a, RV_SUB_GPS, RV_SUB_GPL, RV_SUB_ITS, RV_SUB_ITL) { r = true }
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit

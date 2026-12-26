@@ -1,9 +1,10 @@
-## Issue #716 — a `match` over `deref` of a pointer to an enum LOCAL of the same function. The x86_64
-## lowering could not see the scrutinee's enum type and compared every arm against tag 0: on the parent
-## this built and ran to 1 — the `G` value took no arm. It is now a located refusal.
+## Issue #716 — a `match` over `deref` of a pointer to an enum local of the same function. The legacy x86_64
+## lowering cannot see the scrutinee's enum type and refuses it; the shared IR reads the pointee (#1992).
+## aarch64, riscv64 and wasm still trap.
 C := enum { R, G, B }
 main := fn() -> u64 {
   mut x := C.G
   match deref(ptr(mut x)) { R => { return 10 }; G => { return 42 }; B => { return 30 } }
   return 1
 }
+## expect(x86_64): run 42

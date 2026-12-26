@@ -1935,7 +1935,7 @@ pub Construct := enum {
   ## The assignment family: one arm per cause an `x = e` / `x := e` / `mut x : T` statement is refused for
   ## (`ir::build`'s `ib_bs_assign` and the declaration and store builders it hands to), as for calls.
   ## `SAssign` stays the label of an assignment refused for a cause with no arm of its own.
-  SAssignTakenNarrow, SAssignArrInf, SAssignRefParam, SAssignRefAlias, SAssignView, SAssignStr, SAssignArrParam,
+  SAssignTakenNarrow, SAssignArrInf, SAssignRefParam, SAssignRefAlias, SAssignView, SAssignStr, SAssignArrParam, SAssignFnValue,
   SAssignGlobal, SAssignUnbound, SAssignArrLit, SAssignAggNamed, SAssignAggInfer, SAssignAggBound,
   SAssignAgArr, SAssignUninit, SAssignViewElem, SAssignFloat, SAssignNoKernel, SAssignInitCall,
   SAssignInitName, SAssignInitPlace, SAssignInitLit, SAssignInitTry, SAssignInitBranch,
@@ -1943,7 +1943,7 @@ pub Construct := enum {
   ## The `deref` family (#1723): `EDeref` stays the label of a refusal no cause was found for.
   EDerefPointee, EDerefUnlaid, EDerefTier, EDerefLevered, EDerefNested, EDerefNarrow, EDerefForeign,
   ## Address arithmetic (IR-36): `EBin` stays the label of a refusal no cause was found for.
-  EBinPtrOp, EBinPtrOffset, EBinViewEq,
+  EBinPtrOp, EBinPtrOffset, EBinViewEq, EBinAggEq,
   ## IR-39 (#1786): the child kinds a pointee's nested field is still refused for, by name.
   EDerefNestedNarrow, EDerefNestedFolded, EDerefNestedEnumAgg,
   EStrLit, EArrayLit, EIndex, ETry, EFloatLit, ESlice, ECompField, EUnchecked, ELambda, EFnRef, EBitcast, ELoop,
@@ -2013,6 +2013,7 @@ pub construct_name := fn(c : Construct) -> str {
     EBinPtrOp => { "expr Bin: pointer arithmetic other than `p + n`" }
     EBinPtrOffset => { "expr Bin: pointer offset that is not an unsigned integer" }
     EBinViewEq => { "expr Bin: equality of views other than `str`" }
+    EBinAggEq => { "expr Bin: equality of a struct or enum with its own relation or a part the builder does not compare" }
     EStrLit => { "expr StrLit" }; EArrayLit => { "expr ArrayLit" }
     EIndex => { "expr Index" }; ETry => { "expr Try" }; EFloatLit => { "expr FloatLit" }; ESlice => { "expr Slice" }
     ECompField => { "expr CompField" }; EUnchecked => { "expr Unchecked" }; ELambda => { "expr Lambda" }
@@ -2039,7 +2040,7 @@ pub construct_name := fn(c : Construct) -> str {
     ECallRequire => { "call: @require predicate the builder does not call" }
     ECallLayoutQ => { "call: size/align of a bound value or a type the builder does not lay out" }
     ECallAggPos => { "call: in aggregate position with no aggregate result the builder receives" }
-    ECallDefer => { "call: defer marker (the deferred-exit drain is not built)" }
+    ECallDefer => { "call: a deferred action the builder does not run at this exit" }
     ECallStrAtAddr => { "call: `str_at` at an integer address (an integer-to-pointer crossing)" }
     ECallUnbound => { "call: bare name neither the calling module nor an ancestor declares or imports, declared in several modules" }
     ECallPanic => { "call: panic(msg) — message text not carried through the IR; falls back to legacy" }
@@ -2054,6 +2055,7 @@ pub construct_name := fn(c : Construct) -> str {
     SAssignView => { "assign: re-pointing a view local" }
     SAssignStr => { "assign: re-pointing a str local" }
     SAssignArrParam => { "assign: whole value into an array parameter" }
+    SAssignFnValue => { "declaration or assign: a function value whose binding may change or whose address is taken" }
     SAssignGlobal => { "assign: module binding with no one-word scalar cell the builder stores" }
     SAssignUnbound => { "assign: name bound to nothing the builder tracks" }
     SAssignArrLit => { "declaration: array literal whose element type the builder does not lay out" }
@@ -3349,7 +3351,15 @@ pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usi
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), di))
   d : Decl = deref(dp)
-  if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
+  if d.name_len == 0 { return SelIn.SiLegacy }
+  select_input_any(p, decls, src, di, a)
+}
+## `select_input` for a target that also defines a lifted lambda, which has no name (`name_len == 0`).
+pub select_input_any := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena) -> SelIn {
+  ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
+  dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), di))
+  d : Decl = deref(dp)
+  if not d.is_fn { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
   if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
   mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))

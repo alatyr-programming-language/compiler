@@ -14,7 +14,7 @@
 main := fn() -> u64 {
   s := "AbCdEf"
   if u64(bytes(s)[2]) != 67 { return 100 }
-  i := 9
+  i : usize = 9
   return u64(bytes(s)[i])
 }
 ## expect(x86_64): trap
