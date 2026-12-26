@@ -5544,7 +5544,9 @@ ib_enum_named_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena
   d : Decl = deref(ib_decl_ptr(decls, usize(edi)))
   if d.kind != lower_layout::DECL_KIND_ENUM { return Option(IbSt).None }
   if lower_layout::is_union_decl(decls, src, bn.s, bn.n) { return Option(IbSt).None }
-  if lower_layout::is_bool_niche_pending(src, s, n) { return Option(IbSt).None }
+  ## `Option(bool)` is laid out here as every emitter lays it out today, a tag word and a payload word. Types
+  ## §6.2 folds it into one byte; until the `@niche` producer exists (CLAYOUT S6) a question about its size is
+  ## refused (`ib_bx_layout_q`), so no program is told the unfolded one.
   ## #1576 (IR-19): a NICHE-FOLDED `Option(ptr(T))` is exactly ONE pointer word (Types §6.2/§8,
   ## Memory §4.2) — no discriminant: `None` is the payload's null pattern (0), `Some(p)` is the
   ## pointer itself, so the tag test is `word == 0` and the payload IS that word. The builder models
@@ -11484,7 +11486,10 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
           ## Slice 20: a `str` is a pair of two words (Types §7).
           if ib_targ_str(ib_b_decls(bp), src, w.s, w.n) { sto = Option(IbSt).Some(ib_view_st()) } else { sto = ib_agg_named(bp, a, s, n) }
           match sto {
-            Some(st) => { match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } } }
+            Some(st) => {
+              if lower_layout::is_bool_niche_pending(src, st.s, st.n) { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
+              match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } }
+            }
             None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
           }
         }
