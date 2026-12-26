@@ -1874,6 +1874,19 @@ held_program() { # label, want, target...  (sources on stdin)
     if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
   done
 }
+## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
+## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.
+issue2070_library_name_after_string_held_test() {
+  held_program issue2070_library_name_after_string 50 x86_64 <<'EOF'
+show := fn(s : str) -> u64 { s.len }
+mark := fn(b : u8) -> u64 { if b == '#' or b == '"' { saturating_mul(u64(1), u64(3)) } else { 0 } } # "
+main := fn() -> u64 {
+  n := show("usage: tool
+  # comments start with a \"hash\"") + saturating_sub(u64(7), u64(4))
+  n + mark(35)
+}
+EOF
+}
 ## #576: a module global whose initializer is an enum variant without a payload. aarch64 and
 ## riscv64 trap on it.
 issue576_nullary_enum_global_held_test() {
@@ -21664,6 +21677,7 @@ check_build_located issue2051_binding_name_neg 10 "must bind a payload component
 issue2287_panic_message_test
 stale_binding_record_held_test
 ## Programs of issues that later work fixed, held where no fixture had the shape.
+issue2070_library_name_after_string_held_test
 issue576_nullary_enum_global_held_test
 issue631_struct_after_index_store_held_test
 issue1161_match_binding_return_arm_held_test
