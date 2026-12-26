@@ -2698,7 +2698,7 @@ ap_synth_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
     or nm == "Some" or nm == "None" or nm == "eq" or nm == "lt" or nm == "alloc_into" or nm == "isize"
     or ap_defer_marker(src, s, n) or nm == "print" or nm == "print_one"
     or nm == "print_one_int" or nm == "print_one_float" or nm == "main" or nm == "_start" or nm == "sort"
-    or nm == "display"
+    or nm == "display" or nm == "print_uint"
 }
 ## Whether `src[s .. s+n]` is one of the parser's `defer` marker calls (`parser.al`'s defer desugar): a
 ## statement, not a callee. Part of `ap_synth_name`'s list, and the builder's `ECallDefer` cause.
