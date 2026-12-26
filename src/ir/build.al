@@ -14526,9 +14526,9 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
     Some(st) => {
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
       taken := ib_is_taken(bp, pm.ns, pm.nl)
-      ## `ptr(p)` of an enum or BYTE-tier parameter is not built, nor of an enum or BYTE-tier local
-      ## (`ib_bx_addr_of`).
-      if taken and (ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st)) { return Option(Construct).Some(Construct.CSigParamTaken) }
+      ## `ptr(p)` of a BYTE-tier parameter is not built, nor of an enum one whose words a reader through the
+      ## pointer may take otherwise, as for a local (`ib_bx_addr_of`).
+      if taken and ((ib_st_is_enum(bp, st) and not ib_enum_addr_ok(bp, a, st.di, st.s, st.n)) or ib_deref_byte_whole(bp, a, st)) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
         if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
           ib_byte_param(bp, a, pm, st)
