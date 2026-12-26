@@ -228,7 +228,7 @@ fc_returns := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> b
   false
 }
 ## Is `[s, s+n)` a floating-point type, by any spelling?
-pub type_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+pub fc_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   t : VTy = sema::sema_vty_name(src, s, n, decls)
   c : VCls = t.cls
   match c {
@@ -241,7 +241,7 @@ pub type_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
 fc_value_cell := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   if not f32_in_type(src, s, n) { return false }
   if n >= 2 and str_at((src + s), 2) == "fn" and (n == 2 or not fc_word(fc_byte(src, s + 2))) { return false }
-  not type_is_float(decls, src, s, n)
+  not fc_is_float(decls, src, s, n)
 }
 ## Whether the signature of `d` carries a place that holds an `f32`: an `out` / `in out` one, or an array,
 ## a pointer, a view or an aggregate.
@@ -294,7 +294,7 @@ fc_targ_is_agg := fn(k : FcTArg) -> bool { match k { TaAgg => { true }; TaFree |
 fc_targ_is_free := fn(k : FcTArg) -> bool { match k { TaFree => { true }; TaAgg | TaFloat => { false } } }
 fc_targ := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> FcTArg {
   if not f32_in_type(src, s, n) { return FcTArg.TaFree }
-  if type_is_float(decls, src, s, n) { return FcTArg.TaFloat }
+  if fc_is_float(decls, src, s, n) { return FcTArg.TaFloat }
   FcTArg.TaAgg
 }
 ## Is `[s, s+n)`, in the signature of generic `d`, `type`, one of its type parameters, or a scalar?

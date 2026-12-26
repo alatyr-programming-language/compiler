@@ -49,7 +49,7 @@ pub ib_union_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n :
 un_member_bytes := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> usize {
   bv : IbB = deref(bp)
   ## A floating-point member, and one that holds an `f32` (four bytes here, a word in the legacy image), stay out.
-  if type_is_float(bv.decls, bv.src, ts, tn) or f32_in_type(bv.src, ts, tn) { return 0 }
+  if fc_is_float(bv.decls, bv.src, ts, tn) or f32_in_type(bv.src, ts, tn) { return 0 }
   ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, ts, tn)
   match ko { Some(k) => { if kty_bytes(k.ty) == 8 { return 8 }; return 0 }; None => {} }
   sp : IbSpan = ib_type_span_full(bv.src, ts, tn)

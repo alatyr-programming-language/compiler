@@ -404,7 +404,7 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
 ib_elem_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
   no : Option(IbKS) = ib_name_ks(src, s, n)
   match no { Some(k) => { return no }; None => {} }
-  if type_is_float(decls, src, s, n) { return Option(IbKS).None }
+  if fc_is_float(decls, src, s, n) { return Option(IbKS).None }
   to : Option(IbKS) = ib_type_ks(decls, src, s, n)
   match to { Some(k) => { if kty_bytes(k.ty) == 8 { return to } }; None => {} }
   Option(IbKS).None

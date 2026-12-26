@@ -387,7 +387,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   mut res : Option(IbKS) = Option(IbKS).None
   mut agg : Option(IbSt) = Option(IbSt).None
   if rs.n != 0 {
-    if type_is_float(decls, src, rs.s, rs.n) or f32_in_type(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResult) }
+    if fc_is_float(decls, src, rs.s, rs.n) or f32_in_type(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResult) }
     res = ib_type_ks(decls, src, rs.s, rs.n)
     match res {
       Some(kr) => {
@@ -419,7 +419,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
       Some(gq) => {
         ga := deref(arg_p(gq))
         pt : IbSpan = fv_param(src, cv.pos, j)
-        if pt.n == 0 or type_is_float(decls, src, pt.s, pt.n) or f32_in_type(src, pt.s, pt.n) { return fv_no(bp, e, Construct.ECallArgType) }
+        if pt.n == 0 or fc_is_float(decls, src, pt.s, pt.n) or f32_in_type(src, pt.s, pt.n) { return fv_no(bp, e, Construct.ECallArgType) }
         ## A view goes only between functions that agree on its element width: whole words do.
         veo : Option(IbVEl) = ib_view_ty_el(bp, a, pt.s, pt.n)
         match veo { Some(ve) => { if not ve.utf8 and ve.stride < 8 { return fv_no(bp, e, Construct.ECallArgType) } }; None => {} }
