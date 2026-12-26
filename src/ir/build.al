@@ -24,6 +24,8 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
+## The array a range views (`src/ir/build/ranges.al`).
+(ib_range_arr, ib_range_elem) := ranges
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -8751,8 +8753,7 @@ ib_arr_elem_span := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbSpan) {
   bd : IbBind = ib_lookup(bp, vs, vn)
   match bd {
     BdArrI(xf, xn, xes, xen) => { if xen != 0 { return Option(IbSpan).Some(IbSpan(s = xes, n = xen)) } }
-    ## Not an array parameter's: a range view over one is not built (`ib_view_range`).
-    BdArrRef(qv, qn, qes, qel) => {}
+    BdArrRef(qv, qn, qes, qel) => { if qel != 0 { return Option(IbSpan).Some(IbSpan(s = qes, n = qel)) } }
     BdArr(af, ats, atn) => {}
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
@@ -9459,7 +9460,8 @@ ib_view_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ls : u
 ## A range is built over a whole fixed array local — annotated, or unannotated with a spelled element
 ## (`BdArrI`) — of any kernel-scalar element, at that element's own stride (Types §6.4), with LITERAL
 ## bounds `0 <= lo <= hi <= N`: proved in range, so no sub-slice check is owed (Stdlib appendix §3.5:
-## sub-slicing is bounds-checked). Any other bound, and a range of a view local, is checked (`ib_sub_view`).
+## sub-slicing is bounds-checked), and over an array parameter, field or module array (`ib_range_arr`).
+## Any other bound, and a range of a view local, is checked (`ib_sub_view`).
 ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
   if ib_b_failed(bp) { return Option(IbVObj).None }
   mut got : Option(IbVObj) = Option(IbVObj).None
@@ -9997,23 +9999,20 @@ ib_range_name := fn(b : ptr(Expr)) -> ptr(Expr) {
   }
   b
 }
-## `xs[lo..hi]` over a whole array local, or the pointee of a pointer name (#1835), into a fresh view
-## object (see `ib_view_value`).
+## `b[lo..hi]` over an array (`ib_range_arr`), or the pointee of a pointer name (#1835), into a fresh view
+## object (see `ib_view_value`). A view of an `in` parameter's array is read-only (Types §6.4): the checker
+## refuses a write through it, so the view is over the caller's elements in either direction.
 ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb : ptr(Expr), lo : ptr(Expr), hi : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
-  ## Only a whole array local: a field's run lives in a struct `lower_layout` lays out.
   sb := ib_range_name(rb)
-  if lower_layout::ex_var_nl(sb) == 0 { return Option(IbVObj).None }
   vwo : Option(IbView) = ib_view_place(bp, a, sb)
   match vwo { Some(vwb) => { return ib_view_of_view(bp, a, e, vwb, lo, hi) }; None => {} }
-  mut apo : Option(IbArrAt) = ib_arr_place(bp, a, sb)
-  ## Not over an array parameter (#1626): a view of one is not built yet (a view's writes would need
-  ## the parameter's direction, which the AST keeps since #1632, carried into the view).
-  match apo { Some(pp) => { if not opndk_is_frame(pp.bk) { return Option(IbVObj).None } }; None => {} }
+  mut apo : Option(IbArrAt) = ib_range_arr(bp, a, sb)
   ## #1835: `p[lo..hi]` of a pointer to an array is the pointee's range (Types §6.4, one auto-deref).
   mut ptn : IbSpan = IbSpan(s = 0, n = 0)
   match apo {
     Some(pp) => {}
     None => {
+      if lower_layout::ex_var_nl(sb) == 0 { return Option(IbVObj).None }
       pto : Option(IbSpan) = ib_deref_pointee(bp, a, sb)
       match pto { Some(ps) => { ptn = ps; apo = ib_ptr_arr_at(bp, a, sb, ps) }; None => {} }
     }
@@ -10030,14 +10029,19 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb :
         Some(lx) => { match hiv { Some(hy) => { lits = true; l = lx; u = hy; inr = lx >= 0 and hy >= lx and usize(hy) <= ap.n }; None => {} } }
         None => {}
       }
-      if lits and not inr { return Option(IbVObj).None }
+      ## #1591: a literal range not inside the array is checked as any other (Stdlib appendix §3.5): it traps,
+      ## and inside `unchecked` it is the view it spells. A negative bound is no unsigned index.
+      if lits and not inr {
+        if l < 0 or u < 0 { return Option(IbVObj).None }
+        lits = false
+      }
       ## The element type: the position's when it gives one (checked against the array's below), else
       ## the array local's own.
       mut elo : Option(IbVEl) = want
       match want {
         Some(w0) => {}
         None => {
-          mut eso : Option(IbSpan) = ib_arr_elem_span(bp, sb)
+          mut eso : Option(IbSpan) = ib_range_elem(bp, a, sb)
           if ptn.n != 0 { pes := lower_layout::arr_field_elem_span(ib_b_src(bp), ptn.s, ptn.n); eso = Option(IbSpan).Some(IbSpan(s = pes.s, n = pes.n)) }
           match eso { Some(sp) => { elo = ib_view_elem(bp, a, sp.s, sp.n) }; None => {} }
         }

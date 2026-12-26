@@ -9501,6 +9501,17 @@ main := fn() -> u64 {
 }
 EOF
 }
+## #1591 (Stdlib appendix §3.5): a range of a fixed array is checked where it is written; only `unchecked` drops the check (CG-7).
+issue1591_array_range_bounds_held_test() {
+  held_program issue1591_c 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+## in range, runtime and full
+f := fn(lo : usize, hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[lo..hi]
+  mut n := u64(s.len)
+  for x in s { n += x }
+  n
+}
 main := fn() -> u64 { f(0, 3) + f(1, 3) + f(3, 3) + f(0, 0) + 26 }
 EOF
   held_program issue1591_k 45 x86_64 aarch64 riscv64 wasm <<'EOF'
@@ -17977,12 +17988,13 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
-## #1172, #1402, #1925, #1846, #2442: values that kept the wrong size, type or bound in one position.
+## #1172, #1402, #1925, #1846, #2442, #1591: values that kept the wrong size, type or bound in one position.
 issue1172_foreign_struct_payload_held_test
 issue1402_ufcs_receiver_type_held_test
 issue1925_for_over_container_held_test
 issue1846_ambient_allocator_positions_held_test
 issue2442_option_field_from_call_held_test
+issue1591_array_range_bounds_held_test
 ## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
 ## legacy x86_64 emitter checks neither.
 ir_range_slice_above_held_test

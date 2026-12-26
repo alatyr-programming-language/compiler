@@ -1971,7 +1971,6 @@ wasm	test/slice_param_range_struct.al	run/134	#1288
 wasm	test/slice_ptr_elem_bound_local.al	run/134	#1188
 wasm	test/slice_ptr_elem_deref.al	run/134	#1188
 wasm	test/slice_ptr_elem_write.al	run/134	#1188
-wasm	test/slice_range_return.al	run/134	#1191
 wasm	test/slice_return_byvalue.al	run/134	#1194
 wasm	test/slice_slice_param_index.al	run/134	#1187
 wasm	test/slice_str_array_local.al	run/134	#1184
