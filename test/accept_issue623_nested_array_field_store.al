@@ -4,9 +4,8 @@
 ## trailing-expression path and the store was emitted nowhere. Measured on the parent, the minimal
 ## single-store form exited 0 with the pre-store value 10 on AArch64, RISC-V64 and Wasm and printed
 ## no diagnostic; this two-store fixture trapped there instead (133/133/134), because the fallback
-## also mis-parses the second line. x86_64 declines the fixed-array carrier here at build time — a
-## separate, fail-loud lowering gap that the per-file corpus row records — so the cross-backend
-## runners carry this row.
+## also mis-parses the second line. x86_64 answers from the shared IR; its legacy emitter still declines
+## the fixed-array carrier at build time.
 ## Both locals are bound before the first store on purpose: an indexed store followed by a LATER
 ## struct local traps on Wasm for a single owner and for a bare local array too, on the parent as
 ## well, and that unrelated defect must not be smuggled into this row.
@@ -26,6 +25,4 @@ main := fn() -> u64 {
   if deep.mid.leaf.arr[0] != 1 { return 10 }
   outer.leaf.arr[0]
 }
-## expect(aarch64): run 42
-## expect(riscv64): run 42
-## expect(wasm): run 42
+## expect: run 42
