@@ -32,6 +32,8 @@ streq := lower_ctx::streq
 (IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call) := fnval
 ## Aggregates out of `bitcast` (`src/ir/build/aggval.al`).
 (ib_bitcast_agg, ib_agg_bitcast) := aggval
+## The slice variadic `...T` (`src/ir/build/variadic.al`).
+(ib_rest_param, ib_rest_bind, ib_rest_arg) := variadic
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -2203,8 +2205,12 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ## is slice 2's `syscall` / `call_c`. More than `IB_MAX_ARGS` value arguments are outside the builder's
   ## subset; each selector has its own limit (x86_64 passes the words past its registers on the stack,
   ## #2125; aarch64 and riscv64 decline a call past their registers, and the twin stays legacy).
-  if d.arity != na { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if na > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  ## A slice variadic takes any number of arguments past its fixed parameters (Functions §7.2).
+  rest : Option(Param) = ib_rest_param(d)
+  mut varia := false
+  match rest { Some(rp) => { varia = true }; None => {} }
+  if d.arity != na and (not varia or na + 1 < d.arity) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+  if d.arity > IB_MAX_ARGS or (na > IB_MAX_ARGS and not varia) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
@@ -2253,6 +2259,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
         match pp {
           Some(pq) => {
             pm := deref(param_p(pq))
+            ## The slice variadic is the last parameter: its arguments are all that is left (below).
+            if pm.pmode == 3 { break }
             avo : Option(VRegId) = ib_arg(bp, a, e, d, pm, ga.e)
             match avo { Some(av) => { k1 := wb_push(args, a, usize(av)) }; None => { return CallOut.CoRefused } }
             pp = pm.next
@@ -2263,6 +2271,13 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
       }
       None => { break }
     }
+  }
+  match rest {
+    Some(rp) => {
+      rvo : Option(VRegId) = ib_rest_arg(bp, a, e, rp, na + 1 - d.arity, g)
+      match rvo { Some(rv0) => { k2 := wb_push(args, a, usize(rv0)) }; None => { return CallOut.CoRefused } }
+    }
+    None => {}
   }
   ## #1074: an `@inline` callee is substituted, never called (Codegen §3.5 item 3; Declarations §2.3
   ## classes the marker Semantic). Substituting here, before any target sees the call, is what keeps the
@@ -2288,7 +2303,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     if j == 0 { it.pool = slot }
     j = j + 1
   }
-  it.n = na
+  it.n = wb_len(args)
   match agg {
     Some(rst) => {
       rf := ib_new_obj(bp, a, rst)
@@ -13365,7 +13380,8 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
     match pp {
       Some(pq) => {
         pm := deref(param_p(pq))
-        pk : Option(IbKS) = ib_type_ks(decls, src, pm.ts, pm.tl)
+        mut pk : Option(IbKS) = ib_type_ks(decls, src, pm.ts, pm.tl)
+        if pm.pmode == 3 { pk = Option(IbKS).None }
         match pk {
           Some(kk) => {
             ## #1626: a fixed-array parameter `xs : [T; N]` (`ts`/`tl` the element `T`) arrives as an
@@ -13437,11 +13453,11 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
             ## `{ptr, len}` pair; it is copied into a view object of its own and bound as a view local,
             ## so an index, `.len`, `for`, passing it on and returning it read it as any view.
             mut pvo : Option(IbVEl) = Option(IbVEl).None
-            if not ast::param_is_array(pm) { pvo = ib_view_ty_el(bp, a, pm.ts, pm.tl) }
+            if not ast::param_is_array(pm) and pm.pmode != 3 { pvo = ib_view_ty_el(bp, a, pm.ts, pm.tl) }
             mut pc : Option(Construct) = Option(Construct).None
             match pvo {
               Some(pel) => { pc = ib_view_param(bp, a, pm, pel) }
-              None => { pc = ib_agg_param(bp, a, pm) }
+              None => { if pm.pmode == 3 { pc = ib_rest_bind(bp, a, pm) } else { pc = ib_agg_param(bp, a, pm) } }
             }
             match pc { Some(c) => { why.c = c; return BuildOut.Refused }; None => {} }
           }

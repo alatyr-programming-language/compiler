@@ -7797,6 +7797,163 @@ AL
   ir_cross ir_fn_value 42 apply twice ap2 apn apb app ape aps ap8 shadow loopf
 }
 
+## #1992: a struct or an enum out of `unchecked` (Concurrency §6.2) and out of `bitcast` (Types §4.4): the wrapped
+## arithmetic stays in the region's reach only, the bits are kept, and the source is not changed by a later write.
+## The legacy emitter refuses some of these functions.
+ir_agg_reinterpret_test() {
+  local d="$T/ir_agg_reinterpret"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_agg_reinterpret: scratch"; fail=1; return; }
+  cat > "$d/ir_agg_reinterpret.al" <<'AL'
+S := struct { a : u64, b : u64, c : u64 }
+W := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
+E := enum { None0, One(u64), Two(u64, u64) }
+E2 := enum { Nil, Uno(i64), Duo(i64, i64) }
+A := struct { x : u64, y : u64 }
+B := struct { p : i64, q : i64 }
+N := struct { in1 : A, k : u64 }
+M := struct { h : B, z : i64 }
+K := struct { p : u64, ok : bool }
+mk := fn(n : u64) -> S { S(a = 1, b = n, c = 0) }
+mw := fn(n : u64) -> W { W(a = 1, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = n) }
+me := fn(n : u64) -> E { if n == 0 { E.None0 } else { E.Two(n, 1) } }
+mxu := fn() -> u64 { 18446744073709551615 }
+uc := fn() -> u64 { m := mxu(); s := unchecked mk(m + 42); w := unchecked { mw(m + 3) }; s.a + s.b + w.a + w.i }
+ue := fn(n : u64) -> u64 { e := unchecked me(n); match e { E::None0 => { 7 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+ul := fn() -> u64 { m := mxu(); mut t : u64 = 0; mut i : u64 = 0; mut s := mk(0); while i < 4 { s = unchecked mk(m + i + 1); t += s.b; i += 1 }; t }
+uif := fn(c : bool) -> u64 { m := mxu(); s := unchecked { if c { mk(m + 2) } else { mk(5) } }; s.b }
+bc := fn(v : u64) -> i64 { a := A(x = v, y = 2); b := bitcast(B, a); mut r := b; r.p = r.p - 1; r.p * 100 + r.q + i64(a.y) * 1000 }
+bn := fn() -> i64 { n := N(in1 = A(x = mxu(), y = 5), k = 9); m := bitcast(M, n); m.h.p + m.h.q * 10 + m.z * 100 }
+be := fn(n : u64) -> i64 { e := me(n); f := bitcast(E2, e); match f { E2::Nil => { 70 }; E2::Uno(a) => { a }; E2::Duo(a, b) => { a * 10 + b } } }
+bcall := fn() -> i64 { b := bitcast(B, A(x = 3, y = 4)); b.p * 10 + b.q }
+bp := fn(a : A) -> i64 { b := unchecked bitcast(B, a); b.p + b.q }
+main := fn() -> u64 {
+  if uc() != 1 + 41 + 1 + 2 { return 1 }
+  if ue(0) != 7 or ue(4) != 41 { return 2 }
+  if ul() != 6 { return 3 }
+  if uif(true) != 1 or uif(false) != 5 { return 4 }
+  if bc(7) != 2602 { return 5 }
+  if bn() != 0 - 1 + 50 + 900 { return 6 }
+  if be(0) != 70 or be(3) != 31 { return 7 }
+  if bcall() != 34 { return 8 }
+  if bp(A(x = 30, y = 12)) != 42 { return 9 }
+  42
+}
+AL
+  cat > "$d/ir_agg_unchecked_reach.al" <<'AL'
+S := struct { a : u64, b : u64 }
+mxu := fn() -> u64 { 18446744073709551615 }
+mk := fn(n : u64) -> S { S(a = 1, b = n) }
+main := fn() -> u64 { s := mk(mxu() + 42); s.b }
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_agg_reinterpret 42
+  check_ir_took ir_agg_reinterpret uc ue ul uif bc bn be bcall bp main
+  ## `unchecked` around a call does not reach the callee's arguments built outside it: this one still traps.
+  run_x86 ir_agg_unchecked_reach 132
+  check_ir_took ir_agg_unchecked_reach mk main
+}
+
+## #1992: a view result whose elements are structs, enums or `str` (Types §7), from a parameter, a slice, a call and
+## each branch of an `if`; read in place, by `for` and through a local.
+ir_view_result_agg_test() {
+  local d="$T/ir_view_result_agg"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_result_agg: scratch"; fail=1; return; }
+  cat > "$d/ir_view_result_agg.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+ev := fn(e : E) -> i64 { match e { E::None0 => { 100 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+pass := fn(s : Slice(P)) -> Slice(P) { s }
+passe := fn(s : Slice(E)) -> Slice(E) { return s }
+sub := fn(s : Slice(P), i : usize) -> Slice(P) { t := s[i..s.len]; t }
+twice := fn(s : Slice(P)) -> Slice(P) { q := pass(s); pass(q) }
+strs := fn(s : Slice(str)) -> Slice(str) { s[1..s.len] }
+sel := fn(c : bool, s : Slice(P)) -> Slice(P) { if c { s[0..1] } else { pass(s) } }
+sum := fn(s : Slice(P)) -> i64 { mut t : i64 = 0; for p in s { t = t * 3 + p.x * 2 + p.y }; t }
+fo := fn(s : Slice(P)) -> i64 { mut t : i64 = 0; for p in pass(s) { t += p.x }; for e in sub(s, 1) { t += e.y * 10 }; t }
+main := fn() -> i64 {
+  mut ps : [P; 3] = [P(x = 1, y = 2), P(x = 3, y = 4), P(x = 5, y = 6)]
+  a := pass(ps[0..3])
+  if a[2].x != 5 or a.len != 3 { return 1 }
+  if sum(pass(ps[0..3])) != 82 { return 2 }
+  b := sub(ps[0..3], 1)
+  if b.len != 2 or b[0].y != 4 { return 3 }
+  if sum(twice(b)) != 46 { return 4 }
+  es : [E; 2] = [E.Two(1, 2), E.One(5)]
+  c := passe(es[0..2])
+  if ev(c[0]) * 10 + ev(c[1]) != 125 { return 5 }
+  st : [str; 3] = ["a", "bcd", "ef"]
+  d := strs(st[0..3])
+  if d.len != 2 or d[0].len != 3 or d[1] != "ef" { return 6 }
+  if sel(true, ps[0..3]).len != 1 { return 7 }
+  if sum(sel(false, ps[0..3])) != 82 { return 8 }
+  if fo(ps[0..3]) != 9 + 100 { return 9 }
+  42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_view_result_agg 42
+  check_ir_took ir_view_result_agg pass passe sub twice strs sel sum fo main
+  ir_cross ir_view_result_agg 42 pass passe strs
+  ir_cross ir_view_result_agg 42 sub twice sel fo
+}
+
+## #1992: the slice variadic `...T` (Functions §7.2): scalars, structs and enums gathered in source order after the
+## fixed arguments (OP-10), none at all, more than the register arguments, nested in each other and in a loop. The
+## legacy emitter evaluates gathered arguments last to first (`order`), so this is no corpus fixture.
+ir_variadic_test() {
+  local d="$T/ir_variadic"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_variadic: scratch"; fail=1; return; }
+  cat > "$d/ir_variadic.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+Log := struct { n : i64 }
+ev := fn(e : E) -> i64 { match e { E::None0 => { 100 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+tick := fn(l : ptr(mut Log), v : i64) -> i64 { deref(l).n = deref(l).n * 10 + v; v }
+sum := fn(xs : ...i64) -> i64 { mut s : i64 = 0; mut n : i64 = 0; for x in xs { s = s * 2 + x; n += 1000 }; s + n }
+from := fn(base : i64, xs : ...i64) -> i64 { mut s : i64 = base; mut i : usize = 0; while i < xs.len() { s = s * 10 + xs[i]; i += 1 }; s }
+ps := fn(k : i64, qs : ...P) -> i64 { mut s : i64 = 0; for p in qs { s = s * k + p.x + p.y }; s }
+es := fn(qs : ...E) -> i64 { mut s : i64 = 0; for e in qs { s = s * 3 + ev(e) }; s }
+divs := fn(xs : ...i64) -> i64 { xs[0] / xs[1] }
+us := fn(xs : ...u64) -> bool { xs[0] < xs[1] }
+order := fn() -> i64 { mut l := Log(n = 0); r := from(tick(ptr(mut l), 1), tick(ptr(mut l), 2), tick(ptr(mut l), 3), tick(ptr(mut l), 4)); r * 100000 + l.n }
+nest := fn() -> i64 { sum(1, sum(2, 3), from(4), 5) }
+lp := fn() -> i64 { mut t : i64 = 0; mut i : i64 = 0; while i < 3 { t += from(i, i, i + 1); i += 1 }; t }
+sh := fn(sum : i64) -> i64 { xs : i64 = 3; sum + from(xs, xs) }
+fwd := fn(xs : ...i64) -> i64 { v := xs; v[1] * 10 + v[0] }
+main := fn() -> i64 {
+  if sum(1, 2, 3) != 3011 { return 1 }
+  if from(7) != 7 { return 2 }
+  if ps(3, P(x = 1, y = 2), P(x = 3, y = 4)) != 16 { return 3 }
+  q := P(x = 5, y = 6)
+  if ps(3, q, q) != 44 { return 4 }
+  if es(E.Two(1, 2), E.None0, E.One(4)) != (12 * 3 + 100) * 3 + 4 { return 5 }
+  if divs(0 - 17, 5) != 0 - 3 { return 6 }
+  if us(1, 18446744073709551615) == false { return 7 }
+  if order() != 123401234 { return 8 }
+  if nest() != ((1 * 2 + 2007) * 2 + 4) * 2 + 5 + 4000 { return 9 }
+  if lp() != 1 + 112 + 223 { return 10 }
+  if sh(9) != 42 { return 11 }
+  if fwd(4, 6) != 64 { return 12 }
+  if sum(1, 1, 1, 1, 1, 1, 1, 1, 1, 1) != 11023 { return 13 }
+  42
+}
+AL
+  cat > "$d/ir_variadic_oob.al" <<'AL'
+f := fn(xs : ...i64) -> i64 { mut i : usize = 5; xs[i] }
+main := fn() -> i64 { f(1, 2) }
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_variadic 42
+  check_ir_took ir_variadic tick sum ps es divs us order nest lp sh main
+  ir_cross ir_variadic 42 sum ps es divs us
+  ir_cross ir_variadic 42 nest lp sh
+  run_x86 ir_variadic_oob 132
+  check_ir_took ir_variadic_oob f main
+}
+
 ## #1992: fixed arrays and views whose elements are structs, enums or `str` (Types §6.4, §7). Each program checks
 ## element places (a local's, a field's at any depth, a parameter's, one behind a pointer), copies against
 ## later writes, one evaluation of each index in source order (OP-13), and the bound. The legacy emitter answers
@@ -16303,6 +16460,9 @@ ir_cross ir_deref_expr_store 42 pick same slot score link_v
 ir_deref_call_store_test
 ir_agg_elements_test
 ir_fn_value_test
+ir_agg_reinterpret_test
+ir_view_result_agg_test
+ir_variadic_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42
@@ -19699,11 +19859,11 @@ run issue441_bitcast_int_to_ptr_struct 42
 run_a64 issue441_bitcast_int_to_ptr_struct 42
 run_rv64 issue441_bitcast_int_to_ptr_struct 42
 ## Issue #441 (control): the third preserved non-scalar target — a bare USER TYPE name — is NOT one
-## machine word and has no aggregate-value path on aarch64/riscv64, so it must stay fail-loud there
-## rather than become a wrong value. 133 is the SIGTRAP status of that located fence, not an exit code.
+## machine word. The legacy aarch64/riscv64 emitters have no aggregate-value path for it and trapped; the
+## shared IR builds it on every target (#1992), so all answer the bits.
 run issue441_bitcast_aggregate_target_fence 42
-run_a64 issue441_bitcast_aggregate_target_fence 133
-run_rv64 issue441_bitcast_aggregate_target_fence 133
+run_a64 issue441_bitcast_aggregate_target_fence 42
+run_rv64 issue441_bitcast_aggregate_target_fence 42
 run ptr_ret_infer 42
 run ambient_hashmap_value 42
 run option_map 42
