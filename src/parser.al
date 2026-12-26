@@ -6269,7 +6269,9 @@ deep_place_assign_starts := fn(pc : PC) -> bool {
   if j == 0 or not is_assign_tok(tok_at(pc, j).kind) { return false }
   mut i := pc.idx + 1
   mut least := 2
+  ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910): `::`
   if tok_at(pc, i).kind == 7 { return false }          ## a qualified path is `qual_place_assign_head`'s
+  ## kind-literal-ok: as above, `(`
   if tok_at(pc, i).kind == 10 {
     i = skip_group_end(pc, i, 10, 11)
     if i == 0 { return false }
@@ -6277,6 +6279,7 @@ deep_place_assign_starts := fn(pc : PC) -> bool {
   }
   mut steps := 0
   while i < j {
+    ## kind-literal-ok: as above, `[`
     if tok_at(pc, i).kind == 14 {
       i = skip_group_end(pc, i, 14, 15)
       if i == 0 { return false }
