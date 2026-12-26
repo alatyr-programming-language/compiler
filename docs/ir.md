@@ -322,7 +322,7 @@ IR signature onto registers or wasm params:
   each cause as its own `CSigResult*` construct. A struct result is refused (not for its width, a
   struct since #1813 and an enum since #2192) with no fields, byte-layout, generic,
   or by the first field the convention cannot take: a fixed array, a sub-word scalar, a brand or alias
-  of a scalar (the field test reads scalar names only), a float, or a type that is no scalar at all (a
+  of a scalar (the field test reads scalar names only), or a type that is no scalar at all (a
   struct, an enum, a view). Any other result is refused as what it is: a view the builder cannot type, a
   fixed array (the parser records `[T; N]` by its `[` head), an enum or generic enum instance the
   register tier cannot lay out, a tuple, a scalar reached only through a type alias, a float, a function
@@ -405,10 +405,60 @@ whose words it has made canonical (`ib_ret_canon`).
 
 Two more rules hold at every crossing. A scalar payload component is written as the whole word of its
 slot, sign-extended when the component is a narrow signed integer (`ib_store_comp`, #1726). The bytes
-above it are padding to Types §6.2, but the legacy readers load the slot whole. A float parameter is a
-class no selector models: the legacy emitters pass it in a float register, and the selectors take every
-parameter from an integer one. So a function with one is refused (`CSigParamFloat`), and so is an
-IR-built call that would pass a float argument (#1728).
+above it are padding to Types §6.2, but the legacy readers load the slot whole.
+
+A by-value float crosses a call the way x86_64's legacy emitter passes it (#1728, #1992). A parameter
+declared as `f64` or `f32` takes the next of `%xmm0`.., counted apart from the integer registers, and a
+result declared so comes back in `%xmm0`. A float under another spelling (a brand, an alias, a type
+parameter bound to it) takes the integer register of its position. The legacy emitter carries an `f32`
+as the `f64` of the same value, so the selector widens an `f32` as it leaves a function and narrows it
+as it arrives (`sx_fout`, `sx_arrived`): exact both ways, except that a signalling NaN is quieted. That
+form goes when `emit_fn` does. The three twin selectors decline a function that holds any float
+(`ir::fn_has_float`). An `f32` in memory never crosses to a legacy
+function (below).
+
+Inside a function a float is a value like any other (#1992, the first step of slice 8): an `f32` or
+`f64` vreg holds the value's encoding at its own width, `fconst` carries the bits of a literal, and
+`fadd fsub fmul fdiv fneg fcmp fext` operate at the operands' format, so an `f32` is rounded once, at
+`f32`. A literal's bits are computed from its text by exact integer arithmetic (`src/ir/fdec.al`), never
+through the host, the assembler or an `f64` in between. `-x` is `fneg`, the sign bit flipped, because
+`0.0 - x` loses the sign of a zero. The x86_64 selector keeps an `f32` in the low half of its slot with
+zeros above and computes with the `ss` / `sd` instructions; the three twin selectors decline a function
+with a float op, which stays on their legacy path.
+
+In memory an `f64` is an eight-byte word like a `u64`: a struct field, an enum payload, an array or slice
+element, a local whose address is taken and an `f64` behind a pointer are all built, and both emitters
+agree on the bytes. A field in the other byte order (`@big_endian` on this target) is refused, since `bswap` is an integer
+op.
+
+An `f32` in memory is the single itself: four bytes, stride 4 in an array (Types §6.1, §6.4). The legacy
+emitter stores the `f64` of the value there, eight bytes, so a place that holds an `f32` never crosses
+between an IR-built and a legacy function. `src/ir/f32cell.al` answers which signatures carry one (an
+`out` / `in out` `f32`, or an array, pointer, view or aggregate whose type mentions an `f32` through any
+declarations). It reads each declaration in its parsed form, so a line break inside one changes nothing.
+x86_64 treats such a function as one with a narrow-element view (#1622): legacy callers
+name its legacy emission, IR-built callers its IR-built copy, and an IR-built caller falls back when there
+is none. An instance of a generic function at such a type stays legacy, with its callers. The twins decline
+a function that lays an `f32` out (`ir::fn_has_float`).
+
+The legacy emitter reads a float operand in a few shapes only (`lower::is_float_expr`): a literal, a local, a
+call, a field or an element of a local. Sema records a float in every shape, so where the emitter is about to
+emit an integer operation or conversion for one it does not read, it stops with the source line
+(`ir::float_as_int_refuse`). The legacy copy of a function that also has an IR-built one (`isel::SX_NV`) may
+have no caller: such a copy is left out of the output, and the refusal is made only when code still names it
+(`isel::x86_legacy_copies_end`).
+
+`itof` rounds an integer once, ties to even, at the float's own format: a `u64` above 2^63 is halved with its
+low bit kept before the signed hardware conversion and doubled after it. `ftoi` rounds toward zero and traps
+on NaN and out of range in checked code (Concurrency §7.7); inside `unchecked` the hardware answers. A
+`bitcast` between a float and an integer of its width is `bits`. `f32(x)` of an `f64` is refused: the
+specification answers an out-of-range one two ways (spec#287).
+
+A module value of a float type is a constant whose bits `src/ir/fglobal.al` computes from the source text: a
+floating-point literal, an integer one the format holds, either negated, or a brand constructor over one. An
+immutable value is that constant where it is read. A `mut` one is a cell of one word holding an `f64`, for an
+`f32` too (`fext` before the store, `fdemote` after the load), which is what the legacy emitter reads and
+writes; x86_64's data emitter lays the word down from the same computation (`emit_float_global_cell`).
 
 A call the builder does not build is refused with the cause that stopped it, one `call: …` label per
 cause (#1733), so the census ranks them: the callee is generic, an overload set, a built-in, a value
@@ -436,7 +486,7 @@ caller's address) or that an `in` or by-value parameter of the same function may
 parameter; a re-pointed view or `str` local; an address-taken local
 narrower than a word; a module binding with no one-word scalar cell, or a name bound to nothing; and,
 for a declaration, an annotated aggregate type, an uninitialized local, an array literal, an array or a
-view of an element type the builder does not lay out, a floating-point or other non-kernel local, or an
+view of an element type the builder does not lay out, a non-kernel local, or an
 unannotated initializer of no aggregate type the builder lays out — split by the initializer's shape (a
 call result, a name, a field, element or pointee, a struct or enum literal, a `?`, an `if` / `match`).
 An initializer that is a call to no resolvable function takes the callee's own `call: …` cause
@@ -575,7 +625,7 @@ target's legacy emitter defines the instance. The builder takes the call only wh
 the call's own text: every type parameter is passed (an inferred one is `call: generic callee whose
 type arguments are inferred rather than written`), and each argument is a written type, not a name the
 caller binds. At most three type parameters are allowed. With the type parameters replaced, every value
-parameter and the result must be a kernel scalar or a pointer passed by value, and not a float; any
+parameter and the result must be a kernel scalar or a pointer passed by value; any
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
 is not an extern, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
 The legacy instance pass must bind the call to the same declaration (`lower::generic_decl_of`), and no
@@ -1007,7 +1057,7 @@ can claim its share exactly.
 | **5** | brands and conversions | brand constructors with their `@require` checks, `@convert`, bitcast to aggregates | brand/conv **82 rows**; LOUD `convert_agg_user`, `convert_to_builtin` (2; they need slice 1's exit byte first) | – |
 | **6** | generics and comptime residue | nothing new in the IR — the front half already monomorphised and folded; the twins stop using their private mono/fold | comptime/generic **96 rows**; `for`-in **33 rows**; the generic part of the builtin-callee rows (`unwrap`, `map`, `sort`, `forget`, `len`, `bytes`); `fmt_comptime_match_template`, `fmt_comptime_arm_template`; the `when_guard_binding` traps | `a64_/rv_inst_add`, `*_comp_cond_fold`, `*_comp_range_bound`, wasm's mono |
 | **7** | fn values | `fnaddr`, `call_ind`, lifted-lambda values | fn values **26 rows**; catch-all `Lambda` share | – |
-| **8** | floats | `f32` kept as `f32`, conversions, float globals on wasm, `%` per #778's decision | floats **19 rows** | – |
+| **8** | floats | `f32` kept as `f32`, conversions, float globals on wasm, `%` refused by `check` (#778) | floats **19 rows** | – |
 | **9** | the x86 flip | x86 default emission moves to the IR family by family (7.4); `src/lower/leaf_ir.al`'s predicate and lowering are deleted, its allocator stays | the ACCEPTS rows whose refusal was x86-lowering-only (the refusals move into the builder or sema) | `src/lower.al`'s semantic core, then each twin's legacy emitter as its census reaches zero |
 
 The remaining families — `unresolved var` (61 rows) and the non-generic builtin callees (`movq`,
@@ -1062,11 +1112,11 @@ substituting, beyond the signature:
   (`Some(2) =>`), which the compiler takes for any `Some` (#2051). **Slice 2** binds the ordinal
   instead, and lifts the hold. Four or more stay refused at the call (`gen_tparam_count_supported`,
   #476);
-- every written type argument is a kernel scalar or pointer named by its built-in name. A float, a
+- every written type argument is a kernel scalar or pointer named by its built-in name. A
   brand or an alias is refused (`CInstTArg`), because a built-in name means the same thing in every
   module;
 - each value parameter and the result is either exactly a type parameter, or a spelling with no type
-  parameter in it. Either way it must be an `in`-mode kernel scalar that is not a float
+  parameter in it. Either way it must be an `in`-mode kernel scalar
   (`CInstSig`). `ptr(T)` and `Option(T)` are outside this slice;
 - the body spells no type parameter. It holds no lambda, comptime field, comptime statement or
   `alloc::with` either (`CInstSpell`). `ib_inst_spells` walks every statement and expression variant,
@@ -1111,7 +1161,7 @@ which needs no generic struct:
   would not do: `sx_call` asks for the result spelling through a copy of its arena and goes on
   allocating from the original;
 - it is answered only when every type parameter it names is bound to a built-in scalar name, not a
-  pointer and not a float, or to a non-generic struct or enum that is the only type of its name among
+  pointer, or to a non-generic struct or enum that is the only type of its name among
   the declarations (`ib_type_name_unique`). Either means the same in every module, and a pointer
   argument could make the instance niche-folded, which is left where it was. The enum must be the only enum and
   the only type of its name among the declarations, so any module that resolves the spelling, a
@@ -1199,7 +1249,7 @@ keeps its member, where the legacy x86_64 emitter holds one at a time (#2371) an
 non-generic functions of its name take another number of arguments and stand in other modules, which is all
 the legacy instance pass asks (`lower::nongen_type_match`, `lower::generic_decl_of`). It is what the derived
 `eq` needs beside `alloc::string::eq`. A call that leaves type arguments out is still refused beside any
-namesake.
+namesake, except as slice 23 says.
 
 **Slice 16 (`comptime for` over a range).** `comptime for i in lo .. hi` is built as one copy of its body per
 value, in an ordinary function as well as in an instance. `i` is bound to a constant of its recorded type, not
@@ -1235,6 +1285,14 @@ that spells the type parameter (`y : T = x`) still refuses the instance, whateve
 the instance gives `X` (`ib_inst_pointee`). Sema binds the type parameters from such a receiver
 (`sema_spell_unify`) and so records the type of the call's result, which arithmetic, a comparison and a local over
 the call need.
+
+**Slice 23 (a library overload with its type argument left out).** `hash(k)`, `eq(a, b)` and `lt(a, b)`
+(Stdlib appendix §2.6) name one generic and several concrete functions, all in library modules, and nothing on
+the caller's chain binds them. `ib_lib_overload` takes the declared type of the argument whose parameter is
+spelled as the type parameter (Functions §2.4): the concrete function of that type, else the generic at it. At
+a built-in scalar `eq` and `lt` of `base::cmp` are built as the operator they back. A name that a program module
+declares too, an argument whose binding declares no type, and a type a concrete function may take under another
+name are still refused. It is what the `HashMap` instances need (#2516).
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
