@@ -7928,6 +7928,310 @@ check_ir_index() {
   done
   if [ "$bad" = 0 ]; then echo "ok   ir #1865 index: G[i] and bytes(x)[i] built; G[i] selected on the twins"; else fail=1; fi
 }
+## #455, #568, #1745, Modules §3, Functions §1.4 — a qualified call to an overloaded function reaches the member
+## its arguments select. The parent emitted the set's first member only, and each program failed at link. The
+## shared IR refuses a call into an overload set, so the programs are written here and not in the corpus, whose
+## legacy count is held at its ceiling (#1993). Move each to a `run` fixture when the shared IR builds it.
+check_qualified_overload_runs() {
+  local d="$T/qualified_overload" n src got bad=0
+  rm -rf "$d"; mkdir -p "$d/widths" "$d/split" "$d/module/src" || { echo "FAIL qualified overload: scratch"; fail=1; return; }
+  cat > "$d/widths/widths.al" <<'AL'
+## Issue #568 / Modules §3, Functions §1.4 — a qualified call to an overloaded function names the member
+## its arguments select, and that member is emitted. The parent emitted the first member (`u8`) only, so
+## every other width was called and never defined: a link error.
+##
+## No bare `wrapping_add` here: a bare call emits the whole set and would hide the defect.
+main := fn() -> u64 {
+  mut bad : u64 = 0
+  if base::num::wrapping_add(u8(40), u8(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u16(40), u16(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u32(40), u32(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(u64(18446744073709551610), u64(16)) != 10 { bad += 1 }
+  if base::num::wrapping_add(i8(40), i8(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i16(40), i16(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i32(40), i32(2)) != 42 { bad += 1 }
+  if base::num::wrapping_add(i64(40), i64(2)) != 42 { bad += 1 }
+  42 + bad
+}
+AL
+  cat > "$d/split/split.al" <<'AL'
+## Issue #455 / Modules §3, Functions §1.4 — `iter` and `next` are overloaded over `CharIter` and
+## `SplitIter`. Written with their module path over a `SplitIter`, both were called and never defined
+## (`undefined reference to base__str__next__SplitIter`).
+main := fn() -> u8 {
+  s := "ab,cde,f"
+  mut it := base::str::iter(base::str::split(s, u8(44)))
+  mut n : usize = 0
+  mut go := true
+  while go {
+    match base::str::next(it) {
+      Some(p) => { n = n * 10 + len(p) }
+      None => { go = false }
+    }
+  }
+  if n == 231 { 42 } else { 1 }
+}
+AL
+  ## #1745: the set is declared in another module of the package, and no bare call reaches it.
+  cat > "$d/module/package.al" <<'AL'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "module",
+    ),
+  ],
+)
+AL
+  printf 'pub pick := fn(x : u64) -> u64 { x + 1 }\npub pick := fn(x : u8) -> u64 { u64(x) }\n' > "$d/module/src/m.al"
+  printf 'main := fn() -> u64 { m::pick(u64(40)) + m::pick(u8(1)) }\n' > "$d/module/src/main.al"
+  ## The argument's name is bound twice with different types. The walk may not trust either type: it once
+  ## read the last annotated one, dropped the member the call names, and the program failed at link.
+  mkdir -p "$d/shadow" "$d/scoped/src"
+  cat > "$d/shadow/shadow.al" <<'AL'
+step := fn(first : bool) -> u64 {
+  if first {
+    d := u8(21)
+    return u64(base::num::wrapping_add(d, d))
+  }
+  d : u16 = 300
+  u64(d)
+}
+main := fn() -> u64 { step(true) }
+AL
+  sed 's/"module"/"scoped"/' "$d/module/package.al" > "$d/scoped/package.al"
+  printf 'pub pick := fn(x : u64) -> u64 { x + 1 }\npub pick := fn(x : u8) -> u64 { u64(x) }\n' > "$d/scoped/src/m.al"
+  cat > "$d/scoped/src/main.al" <<'AL'
+f := fn(c : bool) -> u64 {
+  if c {
+    x := u64(41)
+    return m::pick(x)
+  } else {
+    x : u8 = 3
+    return u64(x)
+  }
+  0
+}
+main := fn() -> u64 { f(true) }
+AL
+  ## One type under two names is one type for the selection, as at the call site: the walk once compared the
+  ## texts, dropped the member the call names, and programs that ran on main failed at link. A brand of the
+  ## same base stays another type.
+  ## the member's parameter is an alias
+  mkdir -p "$d/callee_alias/src"; sed 's/"module"/"callee_alias"/' "$d/module/package.al" > "$d/callee_alias/package.al"
+  cat > "$d/callee_alias/src/m.al" <<'AL'
+pub F := u64
+pub pick := fn(x : F) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/callee_alias/src/main.al" <<'AL'
+main := fn() -> u64 { a : u64 = 40 ; m::pick(a) + m::pick(u8(1)) }
+AL
+  ## the argument's type is an alias
+  mkdir -p "$d/caller_alias/src"; sed 's/"module"/"caller_alias"/' "$d/module/package.al" > "$d/caller_alias/package.al"
+  cat > "$d/caller_alias/src/m.al" <<'AL'
+pub pick := fn(x : u64) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/caller_alias/src/main.al" <<'AL'
+F := u64
+f := fn(a : F) -> u64 { m::pick(a) }
+main := fn() -> u64 { f(41) }
+AL
+  ## the alias is on a later parameter
+  mkdir -p "$d/later_param/src"; sed 's/"module"/"later_param"/' "$d/module/package.al" > "$d/later_param/package.al"
+  cat > "$d/later_param/src/m.al" <<'AL'
+pub F := u64
+pub pick := fn(k : u64, x : F) -> u64 { x + k }
+pub pick := fn(k : u64, x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/later_param/src/main.al" <<'AL'
+main := fn() -> u64 { a : u64 = 40 ; m::pick(u64(2), a) }
+AL
+  ## both sides alias a struct
+  mkdir -p "$d/struct_alias/src"; sed 's/"module"/"struct_alias"/' "$d/module/package.al" > "$d/struct_alias/package.al"
+  cat > "$d/struct_alias/src/m.al" <<'AL'
+pub S := struct { v : u64 }
+pub Q := struct { w : u64 }
+pub SA := S
+pub pick := fn(s : SA) -> u64 { s.v + 1 }
+pub pick := fn(q : Q) -> u64 { q.w }
+AL
+  cat > "$d/struct_alias/src/main.al" <<'AL'
+T := m::S
+f := fn(s : T) -> u64 { m::pick(s) }
+g := fn(q : m::Q) -> u64 { m::pick(q) }
+main := fn() -> u64 { f(m::S(v = 30)) + g(m::Q(w = 11)) }
+AL
+  ## an alias of an enum
+  mkdir -p "$d/enum_alias/src"; sed 's/"module"/"enum_alias"/' "$d/module/package.al" > "$d/enum_alias/package.al"
+  cat > "$d/enum_alias/src/m.al" <<'AL'
+pub E := enum { A(u64), B }
+pub G := enum { C, D }
+pub EA := E
+pub pick := fn(e : EA) -> u64 { match e { E::A(v) => v ; E::B => 0 } }
+pub pick := fn(g : G) -> u64 { 2 }
+AL
+  cat > "$d/enum_alias/src/main.al" <<'AL'
+main := fn() -> u64 { e : m::EA = m::E.A(40) ; g := m::G.C ; m::pick(e) + m::pick(g) }
+AL
+  ## a brand of the other member's type is a type of its own
+  mkdir -p "$d/brand_param/src"; sed 's/"module"/"brand_param"/' "$d/module/package.al" > "$d/brand_param/package.al"
+  cat > "$d/brand_param/src/m.al" <<'AL'
+pub Id := brand(u64)
+pub pick := fn(x : u64) -> u64 { 1 }
+pub pick := fn(x : Id) -> u64 { 41 }
+AL
+  cat > "$d/brand_param/src/main.al" <<'AL'
+f := fn(i : m::Id) -> u64 { m::pick(i) }
+g := fn(n : u64) -> u64 { m::pick(n) }
+main := fn() -> u64 { f(m::Id(5)) + g(3) }
+AL
+  ## the argument's type is a type parameter that shares a struct's name
+  mkdir -p "$d/type_param/src"; sed 's/"module"/"type_param"/' "$d/module/package.al" > "$d/type_param/package.al"
+  cat > "$d/type_param/src/m.al" <<'AL'
+pub pick := fn(x : u64) -> u64 { x + 1 }
+pub pick := fn(x : u8) -> u64 { u64(x) }
+AL
+  cat > "$d/type_param/src/main.al" <<'AL'
+T := struct { q : u64 }
+f := fn(T : type, a : T) -> u64 { m::pick(a) }
+main := fn() -> u64 { f(u64, 40) + f(u8, 1) }
+AL
+  ## two modules declare a struct of one name
+  mkdir -p "$d/mixed_module/src"; sed 's/"module"/"mixed_module"/' "$d/module/package.al" > "$d/mixed_module/package.al"
+  cat > "$d/mixed_module/src/m.al" <<'AL'
+pub S := struct { v : u64 }
+pub pick := fn(s : S) -> u64 { s.v }
+pub pick := fn(n : u64) -> u64 { n }
+AL
+  cat > "$d/mixed_module/src/main.al" <<'AL'
+S := struct { z : u64 }
+SA := m::S
+main := fn() -> u64 { s : SA = m::S(v = 30) ; z := S(z = 5) ; m::pick(s) + m::pick(u64(7)) + z.z }
+AL
+  for n in widths split module shadow scoped callee_alias caller_alias later_param struct_alias enum_alias \
+      brand_param type_param mixed_module; do
+    src="$d/$n/$n.al"; [ -f "$d/$n/package.al" ] && src="$d/$n/package.al"
+    if ! "$CC" -o "$d/$n.out" "$src" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL qualified overload: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified overload $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified overload: $n got $got want 42"; bad=1; }
+    _e2e_exec "$CC" run "$src" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified overload $n (alatyr run)" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified overload: alatyr run $n got $got want 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   qualified overload: 13 programs answer 42 on x86_64, built and run"; else fail=1; fi
+}
+
+## Issues #2364, #2399 / Functions §1.4, §5.1 — a call through a module path takes the omitted defaults of the
+## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
+## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
+## block binds with another type selected that type's member. Each program is a package of two modules, due 42,
+## built and run. The last eight may not answer a wrong value: a default that reads a name of its own module (the
+## caller's `W` would take its place) is refused, a call two members fit is not linked, and neither is one whose
+## argument reads a module-level value that shares its name with a local of another block, which outlives its
+## block there (#432): bare, in an expression, or through a local.
+check_qualified_defaults_run() {
+  local d="$T/qualified_defaults" n got bad=0 count=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL qualified defaults: scratch"; fail=1; return; }
+  local dflt='pub show := fn(on : bool, width : u64 = 40) -> u64 { width + 2 }'
+  local plain='pub show := fn(n : u64) -> u64 { 7 }'
+  local wide='pub pick := fn(x : u64) -> u64 { x + 1 }' narrow='pub pick := fn(x : u8) -> u64 { 7 }'
+  local s='pub S := struct { v : u64 }' byptr='pub pick := fn(p : ptr(S)) -> u64 { deref(p).v + 1 }' byval='pub pick := fn(x : S) -> u64 { 7 }'
+  _qd_program() { # name, the text of m.al, the text of main.al
+    mkdir -p "$d/$1/src"
+    printf 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target", targets = [\n  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, kind = Kind.executable, output = "%s")])\n' "$1" > "$d/$1/package.al"
+    printf '%s\n' "$2" > "$d/$1/src/m.al"; printf '%s\n' "$3" > "$d/$1/src/main.al"
+  }
+  local cmp='main := fn() -> u64 { a : u64 = 3 ; m::show(a == 3) }'
+  _qd_program default_first "$dflt"$'\n'"$plain" "$cmp"
+  _qd_program default_last "$plain"$'\n'"$dflt" "$cmp"
+  _qd_program default_no_set "$dflt" "$cmp"
+  _qd_program default_local "$dflt"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; b := a == 3 ; m::show(b) }'
+  _qd_program default_str "${dflt/on : bool/on : str}"$'\n'"$plain" 'main := fn() -> u64 { s := "ab" ; m::show(s) }'
+  _qd_program default_float "${dflt/on : bool/on : f64}"$'\n'"$plain" 'main := fn() -> u64 { x : f64 = 1.5 ; m::show(x) }'
+  _qd_program default_byte "${dflt/on : bool/on : u8}"$'\n'"$plain" 'main := fn() -> u64 { x : u8 = 5 ; m::show(x + 1) }'
+  local block='f := fn(c : bool) -> u64 {
+  if c {
+    x : u8 = 3
+    return u64(x)
+  } else {
+    x : u64 = 41
+    return m::pick(x)
+  }
+  0
+}
+main := fn() -> u64 { f(false) }'
+  _qd_program shadow_wide_first "$wide"$'\n'"$narrow" "$block"
+  _qd_program shadow_narrow_first "$narrow"$'\n'"$wide" "$block"
+  _qd_program shadow_param "$wide"$'\n'"$narrow" 'f := fn(x : u8, c : bool) -> u64 {
+  if c {
+    x : u64 = 41
+    return m::pick(x)
+  }
+  u64(x)
+}
+main := fn() -> u64 { f(3, true) }'
+  local global='x : u64 = 41
+f := fn(c : bool) -> u64 {
+  if c {
+    x : u8 = 3
+    return u64(x)
+  }
+  m::pick(x)
+}
+main := fn() -> u64 { f(false) }'
+  local global_expr="${global/m::pick(x)/m::pick(x + 0)}"
+  _qd_program shadow_global "$wide"$'\n'"$narrow" "$global"
+  _qd_program shadow_global_expr "$wide"$'\n'"$narrow" "$global_expr"
+  _qd_program shadow_global_expr_last "$narrow"$'\n'"$wide" "$global_expr"
+  _qd_program shadow_global_local "$wide"$'\n'"$narrow" "${global/m::pick(x)/y := x + 0
+  m::pick(y)}"
+  _qd_program shadow_global_bare "$wide" "$wide"$'\n'"$narrow"$'\n'"${global_expr/m::pick/pick}"
+  _qd_program shadow_global_bare_last "$wide" "$narrow"$'\n'"$wide"$'\n'"${global_expr/m::pick/pick}"
+  local addr='main := fn() -> u64 { x := m::S(v = 41) ; p := ptr(x) ; m::pick(p) }'
+  _qd_program pointer_first "$s"$'\n'"$byptr"$'\n'"$byval" "$addr"
+  _qd_program pointer_last "$s"$'\n'"$byval"$'\n'"$byptr" "$addr"
+  for n in default_first default_last default_no_set default_local default_str default_float default_byte \
+      shadow_wide_first shadow_narrow_first shadow_param pointer_first pointer_last; do
+    count=$((count+1))
+    if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL qualified defaults: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n got $got want 42"; bad=1; }
+    _e2e_exec "$CC" run "$d/$n/package.al" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n (alatyr run)" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: alatyr run $n got $got want 42"; bad=1; }
+  done
+  _qd_program default_name $'W : u64 = 40\n'"${dflt/= 40/= W}"$'\n'"$plain" $'W : u64 = 5\n'"$cmp"
+  if "$CC" -o "$d/default_name.out" "$d/default_name/package.al" >/dev/null 2>"$d/default_name.err"; then
+    echo "FAIL qualified defaults: default_name builds; its default would read the caller's W"; bad=1
+  elif ! grep -qF 'a default that reads a name of its own module is not supported' "$d/default_name.err"; then
+    echo "FAIL qualified defaults: default_name is refused without its diagnostic"; head -4 "$d/default_name.err" | sed 's/^/     /'; bad=1
+  fi
+  _qd_program two_fit "${dflt/on : bool/on : u64}"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; m::show(a) }'
+  if "$CC" -o "$d/two_fit.out" "$d/two_fit/package.al" >/dev/null 2>&1; then echo "FAIL qualified defaults: two_fit builds, and two members fit its call"; bad=1; fi
+  for n in shadow_global shadow_global_expr shadow_global_expr_last shadow_global_local shadow_global_bare shadow_global_bare_last; do
+    "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>&1 || continue
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n builds and answers $got, not 42"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 8 answer no wrong value"; else fail=1; fi
+}
+
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
 ## parent refused `put` and `main` at `stmt IndexAssign`; x86_64 still declines `addr @G` of an array, so
 ## the twins' selection is what shows the IR's store runs.
@@ -7952,6 +8256,756 @@ check_ir_store_global() {
     fi
   done
   if [ "$bad" = 0 ]; then echo "ok   ir #2056 store global: G[i] = v built; selected on the twins"; else fail=1; fi
+}
+
+## #2245 — programs valid by Control Flow §7.2 that x86_64 does not lower yet: a `break` value of more than
+## one word that the shared IR does not build. Each is refused at its source line by the value's type, never
+## by its shape: an unrefused one runs to a wrong value. They are written here, not in the corpus: a valid
+## program is no `reject` fixture. Each stops refusing when it is lowered; move it to a `run` fixture then.
+check_loop_value_refused() {
+  local d="$T/loop_value_refused" n want='#2245, Control Flow §7.2' line got bad=0 pre
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL loop value refused: scratch"; fail=1; return; }
+  pre='P := struct { a : u64, b : u64 }
+S := struct { n : u64, s : str }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }'
+  _lv() { printf '%s\n%s\n' "$pre" "$2" > "$d/$1.al"; }
+  _lv struct_match 'main := fn() -> u64 { k : u64 = 1 ; p : P = loop { break match k { 1 => mk(40) _ => mk(1) } } ; p.a + p.b }'
+  _lv str_field 'main := fn() -> u64 { s : str = loop { break ms(1).s } ; s.len }'
+  _lv local_str_field 'main := fn() -> u64 { z : f64 = 1.0 ; s : str = loop { t := S(n = 1, s = "abcdef") ; break t.s } ; if z == 1.0 { return s.len } ; 1 }'
+  _lv slice 'main := fn() -> u64 { a : [u64; 4] = [1, 40, 2, 3] ; s := loop { break a[1..3] } ; s[0] + s[1] }'
+  _lv count_first_elem 'main := fn() -> u64 { t : [2]P = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; p.a + p.b }'
+  _lv float_beside 'main := fn() -> u64 { z : f64 = 1.0 ; t : [P; 2] = [P(a = 40, b = 2), P(a = 1, b = 1)] ; p : P = loop { break t[0] } ; if z == 1.0 { return p.a + p.b } ; 1 }'
+  _lv field_of_loop 'main := fn() -> u64 { u64((loop { break ms(1) }).s.len) }'
+  _lv str_field_store 'main := fn() -> u64 { z : f64 = 1.0 ; mut t := S(n = 1, s = "a") ; t.s = loop { break "abcd" } ; if z == 1.0 { return t.s.len } ; 1 }'
+  for n in struct_match str_field local_str_field slice count_first_elem float_beside field_of_loop str_field_store; do
+    ## the refused construct stands on line 5, the first after the shared declarations; the refusal shows it
+    line="$(sed -n 5p "$d/$n.al")"
+    "$CC" -o "$d/$n.out" "$d/$n.al" >/dev/null 2>"$d/$n.err"; got=$?
+    if [ "$got" = 0 ] || [ -e "$d/$n.out" ] || ! grep -qF "$want" "$d/$n.err" || ! grep -qF "$line" "$d/$n.err"; then
+      echo "FAIL loop value refused: $n rc=$got, want a refusal naming [$want] below [$line]"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1
+    fi
+  done
+  unset -f _lv
+  if [ "$bad" = 0 ]; then echo "ok   loop value refused: 8 wide loop values are refused at their line"; else fail=1; fi
+}
+
+## #2193, #2245, #2246 — value loops one of the two x86_64 emitters does not lower, written here and not in the
+## corpus. The shared IR does not build a call through a function value, a one-field struct narrower than a word
+## or an `f64` local, and the corpus' legacy count is held at its ceiling (#1993). The legacy emitter refuses an
+## aggregate out of a value loop (#2245) and some shadowing locals (#2246), which `ir_diff` counts as
+## disagreements. Move each to a `run` fixture when both build it. The last column of the table names the
+## backends that answer; a twin that is not there traps.
+check_loop_value_runs() {
+  local d="$T/loop_value_runs" n src got want backends b out ran=0 bad=0
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL loop_value_runs: scratch"; fail=1; return; }
+  mkdir -p "$d/fnval"
+  cat > "$d/fnval/fnval.al" <<'AL'
+## #2193, Control Flow §7.2, Functions §2.3: a `break` value that calls through a function value, whose result
+## is the one its `fn` type or its lambda declares: `u64`, `u8`, `bool` and `f64`, a named function bound to
+## a local, an operand, and an element of an array of functions.
+
+add2 := fn(x : u64) -> u64 { x + 2 }
+add3 := fn(x : u64) -> u64 { x + 3 }
+main := fn() -> u64 {
+  g := fn(x : u64) -> u64 { x + 2 }
+  a : u64 = loop { break g(40) }
+  if a != 42 { return 1 }
+  b : u64 = loop { break g(39) + 1 }
+  if b != 42 { return 2 }
+  h := add2
+  c : u64 = loop { break h(40) }
+  if c != 42 { return 3 }
+  small := fn(x : u64) -> u8 { u8(x + 2) }
+  d : u8 = loop { break small(40) }
+  if u64(d) != 42 { return 4 }
+  is40 := fn(x : u64) -> bool { x == 40 }
+  e : bool = loop { break is40(40) }
+  if not e { return 5 }
+  half := fn(x : f64) -> f64 { x + 0.5 }
+  f : f64 = loop { break half(1.5) }
+  if f != 2.0 { return 6 }
+  fs : [fn(u64) -> u64; 2] = [add3, add2]
+  i : u64 = loop { break fs[1](40) }
+  if i != 42 { return 7 }
+  42
+}
+AL
+  mkdir -p "$d/narrow"
+  cat > "$d/narrow/narrow.al" <<'AL'
+## #2245, Control Flow §7.2: a struct of one field narrower than a word, plain and from a generic instance,
+## leaves a value loop whole into a binding with and without its type, an assignment, a field and a
+## struct literal.
+
+One := struct { n : u32 }
+W := struct { z : u64, o : One }
+B := fn(T : type) -> type { struct { v : T } }
+one := fn(x : u32) -> One { One(n = x) }
+box := fn(T : type, v : T) -> B(T) { B(T)(v = v) }
+use := fn(q : One) -> u64 { u64(q.n) }
+main := fn() -> u64 {
+  a : One = loop { break one(1) }
+  mut c := loop { break one(2) }
+  c = loop { break one(3) }
+  g : B(u8) = loop { break box(u8, 4) }
+  h := loop { break box(u8, 5) }
+  if use(a) != 1 or use(c) != 3 or g.v != 4 or h.v != 5 { return 1 }
+  mut w := W(z = 1, o = one(0))
+  w.o = loop { break one(6) }
+  v := W(z = 7, o = loop { break one(8) })
+  if w.z != 1 or w.o.n != 6 or v.z != 7 or v.o.n != 8 { return 2 }
+  r := loop { break one(41) }
+  use(r) + use(a)
+}
+AL
+  mkdir -p "$d/locals_f64"
+  cat > "$d/locals_f64/locals_f64.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: the locals of a value loop's body in functions x86_64 lowers from
+## the syntax tree, as an `f64` local makes it do: each has its own slot and type beside an outer local of
+## its name.
+
+P := struct { a : u64, b : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+floating := fn() -> u64 {
+  x : f64 = loop {
+    a : f64 = 40.5
+    break a + 1.5
+  }
+  if x == 42.0 { return 42 }
+  1
+}
+shadowed := fn(z : f64) -> u64 {
+  w : f64 = z
+  k : u64 = 2
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  if w == 1.0 { return x + k }
+  1
+}
+retyped := fn(z : f64) -> u64 {
+  w : f64 = z
+  p : u64 = 2
+  x : u64 = loop {
+    p := mk(38)
+    break p.a + p.b
+  }
+  if w == 1.0 { return x + p }
+  1
+}
+two := fn(z : f64) -> u64 {
+  w : f64 = z
+  a : u64 = loop {
+    k : u64 = 20
+    break k
+  }
+  b : usize = loop {
+    k : str = "abcdef"
+    break k.len
+  }
+  if w == 1.0 { return a + u64(b) + 16 }
+  1
+}
+main := fn() -> u64 {
+  if floating() != 42 { return 1 }
+  if shadowed(1.0) != 42 { return 2 }
+  if retyped(1.0) != 42 { return 3 }
+  if two(1.0) != 42 { return 4 }
+  42
+}
+AL
+  mkdir -p "$d/enum_compared"
+  cat > "$d/enum_compared/enum_compared.al" <<'AL'
+## #2245, Control Flow §7.2: an enum out of a value loop, compared with `==` and `!=` against a variant, a call
+## and another loop's value, bound and straight off the loop.
+
+E := enum { A, B }
+me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }
+bound := fn(k : u64) -> u64 { e : E = loop { break me(k) } ; if e == E.B { return 42 } ; 1 }
+direct := fn(k : u64) -> u64 { if (loop { break me(k) }) == E.B { return 42 } ; 1 }
+other := fn(k : u64) -> u64 { mut e := E.A ; e = loop { break me(k) } ; if e != me(1) { return 42 } ; 1 }
+both := fn(k : u64) -> u64 { e := loop { v := me(k) ; break v } ; g := loop { break me(2) } ; if e == g { return 42 } ; 1 }
+main := fn() -> u64 {
+  if bound(1) != 1 or direct(1) != 1 or other(1) != 1 or both(1) != 1 { return 2 }
+  if bound(2) != 42 or direct(2) != 42 or other(2) != 42 { return 3 }
+  both(2)
+}
+AL
+  mkdir -p "$d/aggregates"
+  cat > "$d/aggregates/aggregates.al" <<'AL'
+## #2245, Control Flow §7.2: a `break` value of any type is the value loop's value whole: a struct from a
+## call, a local, an element, a value `if` and an `unchecked`; an enum with and without a payload; a `str`
+## literal, chosen by an `if`. A returned loop gives a struct and an enum. Before, most failed at the
+## linker, and the returned ones answered 0 and 1.
+
+P := struct { a : u64, b : u64 }
+E := enum { A, B }
+One := struct { n : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+me := fn(x : u64) -> E { if x == 1 { return E.A } ; return E.B }
+one := fn(x : u64) -> One { One(n = x) }
+ret_p := fn(x : u64) -> P { return loop { break mk(x) } }
+ret_e := fn(x : u64) -> E { return loop { break me(x) } }
+main := fn() -> u64 {
+  p : P = loop { break mk(40) }
+  if p.a + p.b != 42 { return 1 }
+  k : u64 = 1
+  q : P = loop { break if k == 1 { mk(30) } else { mk(1) } }
+  if q.a + q.b != 32 { return 2 }
+  r : P = loop { break unchecked mk(50) }
+  if r.a + r.b != 52 { return 3 }
+  t : P = loop {
+    ps : [P; 2] = [P(a = 1, b = 1), P(a = 20, b = 3)]
+    break ps[1]
+  }
+  if t.a + t.b != 23 { return 4 }
+  u := ret_p(7)
+  if u.a + u.b != 9 { return 5 }
+  o : One = loop { break one(6) }
+  if o.n != 6 { return 6 }
+  s : str = loop { break "abcdef" }
+  if s.len != 6 { return 7 }
+  v : str = loop { break if k == 2 { "abcdef" } else { "de" } }
+  if v.len != 2 { return 8 }
+  e : Option(u64) = loop { break Option(u64).Some(9) }
+  w : u64 = match e { Some(x) => x None => 0 }
+  if w != 9 { return 9 }
+  z := loop { break E.B }
+  zc : u64 = match z { A => 1 B => 0 }
+  if zc != 0 { return 10 }
+  match ret_e(2) { A => { 11 } B => { 42 } }
+}
+AL
+  mkdir -p "$d/instance"
+  cat > "$d/instance/instance.al" <<'AL'
+## #2245, Control Flow §7.2: the `break` value of a value loop is a struct from a generic instance, and a
+## struct of two `u32` fields. The parent failed each at the linker.
+
+P := struct { a : u64, b : u64 }
+W := struct { a : u32, b : u32 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+mw := fn(x : u32) -> W { W(a = x, b = 1) }
+same := fn(T : type, v : T) -> T { v }
+main := fn() -> u64 {
+  p : P = loop { break same(P, mk(29)) }
+  w : W = loop { break mw(10) }
+  p.a + p.b + u64(w.a) + u64(w.b)
+}
+AL
+  mkdir -p "$d/one_word"
+  cat > "$d/one_word/one_word.al" <<'AL'
+## #2245, Control Flow §7.2: a struct of one word leaves a value loop whole wherever the loop stands: a
+## binding with and without its type, an assignment, a call argument, a returned value,
+## a field, a struct literal and an enum payload. A copy, a pointer and a call then read it.
+
+One := struct { n : u64 }
+W := struct { z : u64, o : One }
+one := fn(x : u64) -> One { One(n = x) }
+use := fn(q : One) -> u64 { q.n }
+far := fn(q : ptr(One)) -> u64 { deref(q).n }
+ret := fn(x : u64) -> One { return loop { break one(x) } }
+main := fn() -> u64 {
+  a : One = loop { break one(1) }
+  b := loop { break one(2) }
+  mut c : One = one(90)
+  c = loop { break one(3) }
+  d := c
+  e := ret(4)
+  if use(a) != 1 or far(ptr(b)) != 2 or d.n != 3 or e.n != 4 { return 1 }
+  mut w := W(z = 1, o = One(n = 0))
+  w.o = loop { break one(6) }
+  if w.z != 1 or w.o.n != 6 { return 2 }
+  v := W(z = 7, o = loop { break one(8) })
+  if v.z != 7 or v.o.n != 8 { return 3 }
+  use(loop { break one(41) }) + a.n
+}
+AL
+  mkdir -p "$d/locals"
+  cat > "$d/locals/locals.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: the body of a value loop is a block, so a local it declares has
+## its own storage and type, and one of the same name outside keeps both. The name is that of an outer
+## local, a parameter, a constant or a later local; the type is the same, a `str` or a struct; the
+## inner one is read from the outer one, declared in a nested loop, or left by a `for`.
+
+P := struct { a : u64, b : u64 }
+K : u64 = 2
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+par := fn(k : u64) -> u64 {
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  x + k
+}
+early := fn() -> u64 {
+  k : u64 = 2
+  x : u64 = loop {
+    k := k + 38
+    break k
+  }
+  x + k
+}
+later := fn() -> u64 {
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  k : u64 = 2
+  x + k
+}
+nested := fn() -> u64 {
+  k : u64 = 5
+  x : u64 = loop {
+    k : u64 = loop {
+      k : u64 = 7
+      break k + 1
+    }
+    break k * 2
+  }
+  x + k + 21
+}
+other_type := fn() -> u64 {
+  k : str = "ab"
+  x : u64 = loop {
+    k : u64 = 40
+    break k
+  }
+  x + k.len
+}
+other_struct := fn() -> u64 {
+  p : u64 = 2
+  x : u64 = loop {
+    p := mk(38)
+    break p.a + p.b
+  }
+  x + p
+}
+constant := fn() -> u64 {
+  x : u64 = loop {
+    K : u64 = 40
+    break K
+  }
+  x + K
+}
+two_types := fn() -> u64 {
+  a : u64 = loop {
+    k : u64 = 20
+    break k
+  }
+  b : str = loop {
+    k : str = "abcdef"
+    break k
+  }
+  a + b.len + 16
+}
+in_for := fn() -> u64 {
+  i : u64 = 2
+  x : u64 = loop {
+    mut t : u64 = 30
+    for i in 0..5 { t += u64(i) }
+    break t
+  }
+  x + i
+}
+in_if := fn() -> u64 {
+  k : u64 = 2
+  x : u64 = loop {
+    if k == 2 {
+      k : u64 = 40
+      break k
+    }
+    break 9
+  }
+  x + k
+}
+main := fn() -> u64 {
+  if par(2) != 42 { return 1 }
+  if early() != 42 { return 2 }
+  if later() != 42 { return 3 }
+  if nested() != 42 { return 4 }
+  if other_type() != 42 { return 5 }
+  if other_struct() != 42 { return 6 }
+  if constant() != 42 { return 7 }
+  if two_types() != 42 { return 8 }
+  if in_for() != 42 { return 9 }
+  if in_if() != 42 { return 10 }
+  42
+}
+AL
+  mkdir -p "$d/labelled"
+  cat > "$d/labelled/labelled.al" <<'AL'
+## Issue #44, #2245, Control Flow §7.2: a labelled `break outer <expr>` carries a struct out of a nested loop,
+## and the value loop has it whole. WAT trapped here while its scalar loop block was the only form, and
+## x86_64 refused the program.
+Pt := struct { x : u64, y : u64 }
+
+main := fn() -> u64 {
+  x := @label(outer) loop {
+    loop { break outer Pt(x = 40, y = 2) }
+    break Pt(x = 0, y = 0)
+  }
+  x.x
+}
+AL
+  mkdir -p "$d/nested_f64"
+  cat > "$d/nested_f64/nested_f64.al" <<'AL'
+## #2246, Control Flow §6, Declarations §6.1: a local declared in a block inside a value loop's body, beside
+## one of its name in a block before the loop, in an earlier `for` and `loop`, in the body itself, or outside
+## and used there too. The
+## `f64` makes x86_64 lower each function from the syntax tree.
+
+P := struct { a : u64, b : u64 }
+mk := fn(x : u64) -> P { P(a = x, b = 2) }
+blocks := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  while i < 10 { d : u64 = 1 ; i += d }
+  x : u64 = loop {
+    while i < 40 { d : u64 = 1 ; i += d }
+    break i + 2
+  }
+  if w == 1.0 { return x }
+  1
+}
+ifs := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  if i == 0 { d : u64 = 5 ; i += d }
+  loop { d : u64 = 5 ; i += d ; break }
+  x : u64 = loop {
+    if i == 10 { d : u64 = 30 ; i += d } else { d : u64 = 3 ; i += d }
+    if i == 40 { e := mk(i) ; break e.a + e.b }
+    break 9
+  }
+  if w == 1.0 { return x }
+  1
+}
+kept := fn(z : f64) -> u64 {
+  w : f64 = z
+  d : u64 = 2
+  mut i : u64 = 0
+  for k in 0..10 { i += u64(k) - u64(k) }
+  x : u64 = loop {
+    for k in 0..4 { d : str = "abcdefghij" ; i += d.len }
+    break i
+  }
+  if w == 1.0 { return x + d }
+  1
+}
+used := fn(z : f64) -> u64 {
+  w : f64 = z
+  d : u64 = 5
+  mut i : u64 = 0
+  x : u64 = loop {
+    i += d
+    while i < 10 { d : u64 = 1 ; i += d }
+    if d == 5 { d : f64 = 0.5 ; if d == 0.5 { i += 1 } }
+    match i { 11 => { d := mk(20) ; i += d.a + d.b } _ => { return 9 } }
+    break i + d
+  }
+  if w == 1.0 { return x + d - 1 }
+  1
+}
+## A block that hides a local of the body itself.
+own := fn(z : f64) -> u64 {
+  w : f64 = z
+  mut i : u64 = 0
+  x : u64 = loop {
+    e : u64 = 30
+    if i == 0 { e : u64 = 5 ; i += e }
+    loop { e : u64 = 7 ; i += e ; break }
+    break e + i
+  }
+  if w == 1.0 { return x }
+  1
+}
+main := fn() -> u64 {
+  if blocks(1.0) != 42 { return 1 }
+  if ifs(1.0) != 42 { return 2 }
+  if kept(1.0) != 42 { return 3 }
+  if used(1.0) != 42 { return 4 }
+  if own(1.0) != 42 { return 5 }
+  42
+}
+AL
+  mkdir -p "$d/inlined"
+  cat > "$d/inlined/inlined.al" <<'AL'
+## #2246: the locals of a value loop in an inlined function, inlined twice, beside the caller's of their names.
+
+@inline
+f := fn(x : u64) -> u64 {
+  mut i : u64 = 0
+  while i < 10 { d : u64 = 1 ; i += d }
+  y : u64 = loop {
+    k : u64 = x
+    while i < 20 { d : u64 = 1 ; i += d }
+    break k + i
+  }
+  return y - i
+}
+main := fn() -> u64 {
+  z : f64 = 1.0
+  k : u64 = 1
+  d : u64 = 1
+  r := f(15) + f(25)
+  if z == 1.0 { return r + k + d }
+  1
+}
+AL
+  mkdir -p "$d/field_str"
+  cat > "$d/field_str/field_str.al" <<'AL'
+## #2193, #2245, Control Flow §7.2: the `break` value is a `str` field of a local, declared in the loop or
+## outside it. The shared IR builds it; the legacy emitter refuses it (`local_str_field` above).
+S := struct { n : u64, s : str }
+main := fn() -> u64 {
+  a : str = loop {
+    t := S(n = 1, s = "abcdef")
+    break t.s
+  }
+  if a.len != 6 or bytes(a)[5] != u8(102) { return 1 }
+  u := S(n = 2, s = "xyz")
+  b : str = loop { break u.s }
+  if b.len != 3 or bytes(b)[0] != u8(120) { return 2 }
+  42
+}
+AL
+  mkdir -p "$d/store_place"
+  cat > "$d/store_place/store_place.al" <<'AL'
+## #2049, Memory §4.3, Grammar §3.3: the place of a field store is an expression, so what is used only in it is
+## emitted: a function, a generic instance and a string literal. Each was an undefined reference at link.
+## #2193: a value loop's body and its `break` value get their omitted default argument too.
+Box := struct { v : u64, w : u64 }
+mut seen : u64 = 0
+at := fn(p : ptr(mut Box)) -> ptr(mut Box) { seen = seen + 1 ; return p }
+idp := fn(T : type, p : ptr(mut T)) -> ptr(mut T) { return p }
+add := fn(a : u64, b : u64 = 10) -> u64 { a + b }
+named := fn(p : ptr(mut Box), n : str) -> ptr(mut Box) { seen = seen + u64(n.len) ; return p }
+main := fn() -> u64 {
+  mut b := Box(v = 0, w = 0)
+  mut p := ptr(mut b)
+  deref(at(p)).v = 5
+  if b.v != 5 or seen != 1 { return 1 }
+  deref(idp(Box, p)).w = 6
+  if b.w != 6 { return 2 }
+  deref(named(p, "abc")).v = 7
+  if b.v != 7 or seen != 4 { return 3 }
+  mut w : u64 = 0
+  z : u64 = loop {
+    w = add(0)
+    break w
+  }
+  if z != 10 { return 4 }
+  t : u64 = loop { break add(1) }
+  if t != 11 { return 5 }
+  42
+}
+AL
+  mkdir -p "$d/literals_f64"
+  cat > "$d/literals_f64/literals_f64.al" <<'AL'
+## #2193: a string literal that stands only in a `break` value or in the body of a value loop, in a function
+## the shared IR does not build: each was an undefined reference at link.
+
+size := fn(a : str, b : str) -> u64 { u64(a.len) * 10 + u64(b.len) }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  mut acc : u64 = 1
+  x : u64 = loop { break size("abc", "de") }
+  y : u64 = loop {
+    acc += size("", "abcd")
+    break acc
+  }
+  if z == 1.0 { return x + y + 5 }
+  1
+}
+AL
+  mkdir -p "$d/defers"
+  cat > "$d/defers/defers.al" <<'AL'
+## #2246, Memory §5.8, Declarations §6.1: a deferred action uses the names in reach where its `defer` stands,
+## not those where the block is left: a local that hides an outer one, in each kind of block of a value loop,
+## and an outer local that a `break`, a `return` or a payload hides where it leaves. The program stays clear of
+## the prelude (`Option`), whose inline operators run a pending action early (#2362).
+## NON-VACUOUS: on `9ea480ac` the program answers 4.
+
+P := struct { a : u64, b : u64 }
+E := enum { Full(u64), Empty }
+mut SUM : u64 = 0
+add := fn(x : u64) { SUM = SUM + x }
+in_if := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    if d == 5 {
+      d : u64 = 40
+      defer add(d)
+    }
+    break 2
+  }
+  x
+}
+in_arm := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    match d {
+      5 => {
+        d : u64 = 40
+        defer add(d)
+      }
+      _ => { SUM = 1 }
+    }
+    break 2
+  }
+  x
+}
+in_for := fn() -> u64 {
+  d : u64 = 5
+  mut i : u64 = d
+  x : u64 = loop {
+    i += d
+    for k in 0..2 {
+      d : u64 = 20
+      defer add(d)
+    }
+    break 2
+  }
+  x
+}
+of_struct := fn() -> u64 {
+  d := P(a = 5, b = 1)
+  x : u64 = loop {
+    if d.a == 5 {
+      d := P(a = 30, b = 10)
+      defer add(d.a + d.b)
+    }
+    break 2
+  }
+  x
+}
+of_block := fn() -> u64 {
+  d : u64 = 5
+  x : u64 = loop {
+    if d == 5 {
+      d : u64 = 40
+      defer {
+        e : u64 = d
+        add(e)
+      }
+    }
+    break 2
+  }
+  x
+}
+at_break := fn() -> u64 {
+  d : u64 = 5
+  mut i : u64 = 0
+  x : u64 = @label(o) loop {
+    e : u64 = 36
+    defer add(e)
+    i += d
+    loop {
+      e : u64 = 1
+      i += e
+      break o i
+    }
+    break 9
+  }
+  x
+}
+at_return := fn() -> u64 {
+  d : u64 = 40
+  if d == 40 {
+    defer add(d)
+    x : u64 = loop {
+      d : u64 = 2
+      if d == 2 { return d }
+      break 1
+    }
+    return x
+  }
+  9
+}
+at_payload := fn(o : E) -> u64 {
+  d : u64 = 40
+  loop {
+    defer add(d)
+    match o {
+      Full(d) => { return d }
+      Empty => { return 9 }
+    }
+  }
+  1
+}
+## A deferred expression that takes the ledger entry a deferred block has left.
+after_block := fn() -> u64 {
+  k : u64 = 1
+  if k == 1 { defer { add(1) } }
+  if k == 1 { defer add(39) }
+  2
+}
+total := fn(x : u64) -> u64 {
+  t := x + SUM
+  SUM = 0
+  t
+}
+main := fn() -> u64 {
+  if total(at_return()) != 42 { return 4 }
+  if total(in_if()) != 42 { return 1 }
+  if total(in_arm()) != 42 { return 2 }
+  if total(in_for()) != 42 { return 3 }
+  if total(of_struct()) != 42 { return 5 }
+  if total(of_block()) != 42 { return 6 }
+  if total(at_break()) != 42 { return 7 }
+  if total(at_payload(E.Full(2))) != 42 { return 8 }
+  if total(after_block()) != 42 { return 9 }
+  42
+}
+AL
+  while read -r n want backends; do
+    src="$d/$n/$n.al"
+    for b in $backends; do
+      out="$d/$n.$b"
+      case "$b" in
+        x86) "$CC" -o "$out" "$src" >/dev/null 2>"$d/$n.err" ;;
+        a64) command -v qemu-aarch64 >/dev/null 2>&1 || continue
+          "$CC" aarch64 "$src" > "$out.s" 2>"$d/$n.err" && aarch64-unknown-linux-gnu-as "$out.s" -o "$out.o" 2>>"$d/$n.err" \
+            && aarch64-unknown-linux-gnu-ld "$out.o" -o "$out" 2>>"$d/$n.err" ;;
+        rv64) command -v qemu-riscv64 >/dev/null 2>&1 || continue
+          "$CC" riscv64 "$src" > "$out.s" 2>"$d/$n.err" && riscv64-unknown-linux-gnu-as "$out.s" -o "$out.o" 2>>"$d/$n.err" \
+            && riscv64-unknown-linux-gnu-ld "$out.o" -o "$out" 2>>"$d/$n.err" ;;
+        wasm) command -v wasmtime >/dev/null 2>&1 || continue
+          "$CC" wat "$src" > "$out.wat" 2>"$d/$n.err" && wat2wasm "$out.wat" -o "$out" 2>>"$d/$n.err" ;;
+      esac
+      if [ "$?" != 0 ] || [ ! -s "$out" ]; then
+        echo "FAIL loop_value_runs: $n does not build on $b"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+      fi
+      case "$b" in
+        x86) _e2e_exec "$out" >/dev/null 2>&1 ;;
+        a64) _e2e_exec qemu-aarch64 "$out" >/dev/null 2>&1 ;;
+        rv64) _e2e_exec qemu-riscv64 "$out" >/dev/null 2>&1 ;;
+        wasm) _e2e_exec wasmtime "$out" >/dev/null 2>&1 ;;
+      esac
+      got=$?
+      if _e2e_runtime_failure "loop_value_runs $n($b)" "$got"; then return; fi
+      [ "$got" = "$want" ] || { echo "FAIL loop_value_runs: $n($b) got $got want $want"; bad=1; }
+      ran=$((ran+1))
+    done
+  done <<'ROWS'
+fnval 42 x86
+narrow 42 x86
+locals_f64 42 x86
+enum_compared 42 x86
+aggregates 42 x86 a64 rv64 wasm
+instance 42 x86
+one_word 42 x86 a64 rv64 wasm
+locals 42 x86 a64 rv64 wasm
+labelled 40 x86 a64 rv64 wasm
+nested_f64 42 x86
+inlined 42 x86
+literals_f64 42 x86
+field_str 42 x86 a64 rv64 wasm
+store_place 42 x86
+defers 42 x86
+ROWS
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 15 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 ## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
@@ -11434,6 +12488,8 @@ check_ir_took ir_brand_fields mk sum bump main
 ## returned as the image's words, passed as the address of a caller-owned image.
 check_ir_took ir_byte_struct_cross mk id pass fwd mp main
 check_ir_store_global
+check_qualified_overload_runs
+check_qualified_defaults_run
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
 ## #2055 (MEM-17): `p + n` / `p - n` count bytes for any pointee, built as `gep p, n, 1`; the value rides
@@ -14041,6 +15097,7 @@ run ambient_alloc_deref_field 42
 ## cannot be an un-injected module masquerading as a visibility refusal.
 check_build_located reject_base_private_split_byte 13 "check: invalid"
 check_build_located reject_base_private_sift_down 12 "check: invalid"
+check_build_located reject_base_private_sift_down_value 7 "check: invalid"
 check_build_located reject_base_private_buf_push 19 "check: invalid"
 check_build_located reject_base_private_alloc_into 26 "check: invalid"
 ## Issue #403 — the BARE spelling of the same rule, which `pub` did not reach at all until now: the
@@ -14091,14 +15148,26 @@ build_reject_has issue762_prelude_shadow_reject "type mismatch"
 ## `cli::ambient_paths` checked the LEADING word boundary; the result- and option-type triggers had no
 ## TRAILING one, so an identifier that merely BEGINS with the scanned word fired them. These two rows
 ## are the consequence stated as a program: a dead top-level binding, declared and never read, decided
-## whether a file that uses only `assert` and `min` — two prelude names with no trigger of their own —
-## compiled at all. On the parent BOTH files build and run 42; with the trailing boundary they are
+## whether a file that uses only `sort` — a prelude name with no trigger of its own — compiled at all.
+## Before the fix BOTH files built and ran 42; with the trailing boundary they are
 ## refused, located on the first name that cannot resolve, exactly like the same file without the
 ## binding. The needles carry the line number because a bare non-zero exit is also what a crash gives.
 ## The refusal itself is residual item 1 surfacing honestly (injection is a text scan), not a new
 ## limit: `run bare_option_result 42` above is the direction that must not move, and does not.
 build_reject_has issue393_result_prefix_no_prelude "unbound name at line 24 in issue393_result_prefix_no_prelude"
 build_reject_has issue393_option_prefix_no_prelude "unbound name at line 25 in issue393_option_prefix_no_prelude"
+## issue #642 — `assert`, `min`, `max` and `clamp` are base-prelude names (Stdlib §1) and had no trigger,
+## so each file below was refused as an unbound name on every backend. The last row is the control: names
+## that only contain one of the words (`minimum`, `admin`, `clamped`) still pull nothing.
+run issue642_assert_alone 42
+run issue642_min_alone 42
+run issue642_max_alone 42
+run issue642_clamp_alone 42
+build_reject_has issue642_prefix_no_prelude "unbound name at line 12 in issue642_prefix_no_prelude"
+## issue #2266 — a program's own `Option`: a word that names a prelude function loads that function's module
+## alone, and the library's own `Option` stays the library's.
+run issue2266_own_option_prelude_word 42
+run issue2266_own_option_library_option 42
 ## field read taken DIRECTLY off a pointer-returning call `f(x).field` — was a silent 0 (fell to pushq $0);
 ## now materializes the returned pointer then loads the field. Multi-word/unresolvable leaf fails loud. = 106.
 run callfield_ptr_ret 106
@@ -15071,9 +16140,26 @@ run_wat wasm_value_match_local_decl 42
 run_wat cross_match_local 42
 run_wat wat_loop_expr_value 42
 run_wat wat_labeled_value_break 25
-run_wat wat_labeled_value_break_aggregate 134
 run_wat wat_labeled_value_break_ptr_bitcast 134
 run_wat wat_labeled_value_break_global_bitcast 134
+## #2193, #2049: what is used only in a `break` value, in the body of a value loop, or in the place of a
+## field store is emitted. The parent failed each at the linker; a defaulted argument in a value loop's
+## body was dropped instead (2 for 40).
+run issue2193_break_value_call 42
+run_a64 issue2193_break_value_call 42
+run_rv64 issue2193_break_value_call 42
+run_wat issue2193_break_value_call 42
+run issue2193_loop_value_body 42
+run_wat issue2193_loop_value_body 42
+run issue2193_loop_value_literals 42
+## #2245, #2246: a value loop gives its `break` value whole, and its body's locals are its own.
+run issue2193_loop_value_scalars 42
+run_a64 issue2193_loop_value_scalars 42
+run_rv64 issue2193_loop_value_scalars 42
+run_wat issue2193_loop_value_scalars 42
+check_loop_value_runs
+run issue2246_loop_value_operand 42
+check_loop_value_refused
 run_wat wat_commented_bitcast 134
 run_wat wat_target_comment_bitcast 134
 run_wat wat_inline_comment_bitcast 134

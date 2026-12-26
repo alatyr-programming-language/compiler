@@ -275,9 +275,11 @@ emit_rodata_expr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, src : ptr(u8),
       }
       }
     }
-    ## The six `Expr` variants this walk emits nothing for, spelled out instead of left off the match
-    ## (#544 stage 1 / #557). Four are leaves with no child expression: `BoolLit`, `CompField`,
-    ## `FnRef`, and `Loop` (whose statements `emit_rodata_stmts` reaches on its own). `Lambda` never
+    ## A value loop's body is reached from here alone: no statement list holds it (#2193).
+    Expr::Loop(body) => { emit_rodata_stmts(body, sb, src, a, seen) }
+    ## The five `Expr` variants this walk emits nothing for, spelled out instead of left off the match
+    ## (#544 stage 1 / #557). Three are leaves with no child expression: `BoolLit`, `CompField` and
+    ## `FnRef`. `Lambda` never
     ## survives to this pass — the driver's FN-6 lifting rewrites it to an `Expr::FnRef` plus a
     ## synthetic top-level Decl, whose body this walk then reaches as an ordinary declaration.
     ##
@@ -288,8 +290,7 @@ emit_rodata_expr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, src : ptr(u8),
     ## reached this pass unvisited before this arm existed too: the arm RECORDS the gap, it does not
     ## create it, and descending here changes emitted bytes, which is why it is its own unit. This
     ## module was skipped by `check` wholesale until #655.
-    Expr::BoolLit | Expr::CompField | Expr::Slice | Expr::Lambda | Expr::FnRef
-      | Expr::Loop => {}
+    Expr::BoolLit | Expr::CompField | Expr::Slice | Expr::Lambda | Expr::FnRef => {}
   }
 }
 
@@ -321,11 +322,15 @@ emit_rodata_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf
             emit_rodata_stmts(b, sb, src, a, seen)
             s = nx
           }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { emit_rodata_expr(bv, sb, src, a, seen) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => { emit_rodata_expr(e, sb, src, a, seen); s = nx }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { emit_rodata_expr(fv, sb, src, a, seen); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { emit_rodata_expr(fpv, sb, src, a, seen); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => {
+            emit_rodata_expr(pl, sb, src, a, seen)
+            emit_rodata_expr(fpv, sb, src, a, seen)
+            s = nx
+          }
           Stmt::Return(rv, nx) => { emit_rodata_expr(rv, sb, src, a, seen); s = nx }
           Stmt::If(c, th, el, nx) => {
             emit_rodata_expr(c, sb, src, a, seen)

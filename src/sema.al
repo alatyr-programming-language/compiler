@@ -3041,11 +3041,30 @@ resolve_ty := fn(src : ptr(u8), ts : usize, tl : usize, decls : ptr(rt::Vec), nc
   nmod := sema_span_module(decls, src, bn.s)
   mut tbest : i64 = -1
   mut abest : i64 = -1
+  ## The program's own type or alias of this name leaves the prelude's no say (`own_over_prelude`).
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, bn.s, bn.n)
+  mut has_own := false
+  match own {
+    Some(oi) => {
+      has_own = true
+      od := deref(decl_get(decls, oi))
+      if od.kind == lower_layout::DECL_KIND_STRUCT or od.kind == lower_layout::DECL_KIND_ENUM {
+        ## a declaration past the prefix is not known yet: unknown, never the prelude's instead
+        if oi >= ncnt { return r }
+        if od.kind == lower_layout::DECL_KIND_STRUCT { return Ty(kind = TyKind.TyStruct, ns = od.name_start, nl = od.name_len) }
+        return Ty(kind = TyKind.TyEnum, ns = od.name_start, nl = od.name_len)
+      }
+    }
+    None => {}
+  }
   mut di := sni_first(decls, src, bn.s, bn.n)
   while di < ncnt {
     d := deref(decl_get(decls, di))
-    if (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, bn.s, bn.n) {
-      tr := sema_span_rank(src, d.mod_start, d.mod_len, nmod)
+    if not has_own and (d.kind == 2 or d.kind == 3) and streq(src, d.name_start, d.name_len, bn.s, bn.n) {
+      mut tr := sema_span_rank(src, d.mod_start, d.mod_len, nmod)
+      ## the prelude's own type before an unrelated module's, unless the name is imported from there
+      if tr < 0 and lower_layout::type_prelude_answers(src, bn.s, d.mod_start, d.mod_len)
+         and nmod.found and not sema_binding_resolves(decls, src, bn.s, bn.n, nmod.s, nmod.n, 2, 3) { tr = 0 }
       if tr >= tbest {
         tbest = tr
         if d.kind == 2 { r = Ty(kind = TyKind.TyStruct, ns = d.name_start, nl = d.name_len) }
@@ -4529,6 +4548,7 @@ pub drop_sema_name_index := fn() {
   SNI_N = 0
   SNX = 0
   SLIM_L = 0
+  CF_MEMO = 0
 }
 pub build_sema_dnh := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena) {
   cnt := rt::vec_len(deref(decls))
@@ -4624,6 +4644,15 @@ pub build_sema_dnh := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Are
     qi = qi + 1
   }
   QH_MEMO = qhc
+  ## The memo of `sema_call_fn_scan`, cold: a zero first word is no span.
+  cfm := rt::bump(a, 1024 * 4 * 8)
+  mut ci : usize = 0
+  while ci < 1024 * 4 {
+    ## unchecked-ok: the block just allocated
+    rt::rec_set(unchecked bitcast(ptr(mut u8), cfm), ci, 0)
+    ci += 1
+  }
+  CF_MEMO = cfm
 }
 ## True if a decl name `[dns,dnl)` matches a callee span `[cs,cn)` — either exactly, or as the TAIL
 ## after the last `::` (a qualified call `mod::sub::f` resolves to the decl named `f`, mirroring the
@@ -4803,6 +4832,15 @@ callee_type_args_implicit := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8
 ## candidate on the writer's chain keeps the historical first-match answer unchanged.
 type_decl_index := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize) -> usize {
   cnt := rt::vec_len(deref(decls))
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, s, n)
+  match own {
+    Some(oi) => {
+      od := deref(decl_get(decls, oi))
+      if oi < upto and (od.kind == lower_layout::DECL_KIND_STRUCT or od.kind == lower_layout::DECL_KIND_ENUM) { return oi + 1 }
+      return 0
+    }
+    None => {}
+  }
   mut alias_ts := 0
   mut alias_tl := 0
   mut first : usize = 0
@@ -7245,14 +7283,42 @@ SemaCallFns := struct { hits : usize, last : Option(usize) }
 ## An UNQUALIFIED spelling names the fns of the module the lower binds it in (`sema_bare_call_scan`).
 sema_call_fn_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> SemaCallFns {
   if cl == 0 { return SemaCallFns(hits = 0, last = Option(usize).None) }
+  e := sema_cf_slot(cs)
+  if CF_MEMO != 0 and sni_word(CF_MEMO, e) == cs + 1 and sni_word(CF_MEMO, e + 1) == cl {
+    w := sni_word(CF_MEMO, e + 3)
+    if w == 0 { return SemaCallFns(hits = sni_word(CF_MEMO, e + 2), last = Option(usize).None) }
+    return SemaCallFns(hits = sni_word(CF_MEMO, e + 2), last = Option(usize).Some(w - 1))
+  }
   qh := lower_layout::type_path_head(src, cs, cl)
   nm := lower_layout::name_tail(src, cs, cl)
   if qh.n == 0 {
     r := sema_call_fn_scan_in(decls, src, nm.s, nm.n, false, 0, 0)
     bc := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r)
+    sema_cf_note(e, cs, cl, bc.fns.hits, bc.fns.last)
     return bc.fns
   }
-  sema_call_fn_scan_qual(decls, src, nm.s, nm.n, qh.s, qh.n)
+  q := sema_call_fn_scan_qual(decls, src, nm.s, nm.n, qh.s, qh.n)
+  sema_cf_note(e, cs, cl, q.hits, q.last)
+  q
+}
+## The memo of `sema_call_fn_scan`. The checks of one call (its arity, its arguments, its result type) ask
+## the same question about the same callee span, and a name several modules declare is answered by reading
+## the text of every listed projection on the chain. The answer depends on the span's place alone while
+## the declaration list stands, so the memo lives exactly as long as the name index: `build_sema_dnh`
+## makes it and `drop_sema_name_index` forgets it. Direct-mapped, 1024 entries of (span start + 1, span
+## length, hits, last + 1); a collision evicts, it never answers for another span.
+mut CF_MEMO : usize = 0
+sema_cf_slot := fn(cs : usize) -> usize { (cs & 1023) * 4 }
+sema_cf_note := fn(e : usize, cs : usize, cl : usize, hits : usize, last : Option(usize)) {
+  if CF_MEMO == 0 { return }
+  mut w : usize = 0
+  match last { Some(i) => { w = i + 1 }; None => {} }
+  ## unchecked-ok: the memo block `build_sema_dnh` allocated, kept as its address like the index tables
+  mb := unchecked bitcast(ptr(mut u8), CF_MEMO)
+  rt::rec_set(mb, e, cs + 1)
+  rt::rec_set(mb, e + 1, cl)
+  rt::rec_set(mb, e + 2, hits)
+  rt::rec_set(mb, e + 3, w)
 }
 ## #1915 / #1920 — is the direct call `[cs, cs+cl)` a bare call that reads, through a binding that
 ## RENAMES (`f := M::g`, Modules §4.1), a generic function? `sema_bare_call_scan` binds it to `M::g`
@@ -7315,8 +7381,8 @@ sema_call_fn_scan_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl :
 ## `all`, every fn of that name in any module. A module's scope holds its own declarations (§5), and a
 ## module nested in it sees them too (§3); a same-named fn of a sibling or child module is reached only
 ## by a path. So the call names the fns of the module the lower binds it in (`lower::callee_decl_ranked`):
-## the caller's own module (with the lower's last-segment lib leniency, `sema_mod_head_matches`), else the
-## nearest ancestor that declares the name. UFCS is the same call (`w.get()` is `get(w)`, MOD-3), keyed on
+## the caller's own module, else the nearest ancestor that declares the name, else the lower's last-segment
+## lib leniency (`sema_mod_head_matches`), which is no §3 scope and so ranks below the root. UFCS is the same call (`w.get()` is `get(w)`, MOD-3), keyed on
 ## the receiver as the first argument. Before this, a root `get(u64)` and a module's `get(W)` counted as
 ## one overload set, sema left the arguments unchecked, and the lower bound the root's `get(u64)` to a
 ## `W` receiver: 241 on x86_64, a trap on the twins, depending on which module sorted first.
@@ -7345,8 +7411,9 @@ sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : 
     if SDNH == 0 or i >= SDNH_N or rt::rec_get(unchecked bitcast(ptr(mut u8), SDNH), i) == th {
       d := deref(decl_get(decls, i))
       if d.kind == lower_layout::DECL_KIND_FN and streq(src, d.name_start, d.name_len, ns, nl) {
-        mut rk : i64 = sema_mod_anc_rank(src, d.mod_start, d.mod_len, wm.s, wm.n)
-        if sema_mod_head_matches(src, d.mod_start, d.mod_len, wm.s, wm.n) { rk = i64(wm.n) + 1 }
+        ## the chain's ranks moved up by one, so that 0 is the leniency's: `lower::callee_mod_rank`
+        mut rk : i64 = sema_mod_anc_rank(src, d.mod_start, d.mod_len, wm.s, wm.n) + 1
+        if rk == 0 and not sema_mod_head_matches(src, d.mod_start, d.mod_len, wm.s, wm.n) { rk = 0 - 1 }
         if rk > best {
           best = rk
           hits = 0
@@ -7358,14 +7425,15 @@ sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : 
       }
     }
   }
-  if best < 0 { return SemaBareCall(fns = all, via = direct) }
   ## #1915 / Declarations §6.1 — a binding of the name in the calling module, or in an ancestor nearer
   ## than the declaring one, shadows that declaration, as `lower::shadowing_binding_mod` binds it.
-  bg := sema_shadowing_binding(decls, src, ns, nl, wm.s, wm.n, best)
+  chain := if best > 0 { best - 1 } else { 0 - 1 }
+  bg := sema_shadowing_binding(decls, src, ns, nl, wm.s, wm.n, chain)
   if bg.qual {
     bf := sema_call_fn_scan_qual(decls, src, bg.ns, bg.nl, bg.ms, bg.ml)
     return SemaBareCall(fns = bf, via = bg)
   }
+  if best < 0 { return SemaBareCall(fns = all, via = direct) }
   SemaBareCall(fns = SemaCallFns(hits = hits, last = last), via = direct)
 }
 ## #1915 — whether some module binds the name `[ns, nl)` by a named alias (`f := M::g`). Its hash
@@ -9005,8 +9073,22 @@ ct_return_guard_err := fn(head : Option(ptr(mut Stmt)), rts : usize, rtl : usize
 }
 
 ## The declared return `Ty` of the top-level fn named [s, s+n) (a kind-1 decl), if any; unknown
-## otherwise. Used to type-check a `Call`'s result.
+## otherwise. Used to type-check a `Call`'s result. A bare name asks `sema_call_fn_decl` first: when the
+## call names one fn (`f := M::f`, Declarations §6.1), its result is that fn's, never the result of the
+## last `f` some other module declares (#2266).
 callee_ret_ty := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize) -> Ty {
+  if n != 0 and lower_layout::type_path_head(src, s, n).n == 0 {
+    one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
+    match one {
+      Some(oi) => {
+        if oi < upto {
+          od := deref(decl_get(decls, oi))
+          return resolve_ty(src, od.ret_ts, od.ret_tl, decls, upto)
+        }
+      }
+      None => {}
+    }
+  }
   mut r := Ty(kind = TyKind.TyUnknown, ns = 0, nl = 0)
   cnt := rt::vec_len(deref(decls))
   th := sema_name_hash(src, s, n)
@@ -9591,10 +9673,18 @@ match_scrut_enum_ty := fn(sc : ptr(Expr), decls : ptr(rt::Vec), upto : usize, sr
 enum_coverage_gap := fn(head : Option(ptr(mut Arm)), decls : ptr(rt::Vec), src : ptr(u8), ens : usize, enl : usize) -> bool {
   ncnt := rt::vec_len(deref(decls))
   mut edi : i64 = 0 - 1
+  ## Two enums of one name: the span a `Ty` carries is its declaration's own, which names it outright;
+  ## any other span is ranked from the module that writes it (Modules §3).
+  wm := sema_span_module(decls, src, ens)
+  mut best : i64 = 0 - 1
   mut di := sni_first(decls, src, ens, enl)
   while di < ncnt {
     d := deref(decl_get(decls, di))
-    if d.kind == 3 and streq(src, d.name_start, d.name_len, ens, enl) { edi = i64(di) }
+    if d.kind == 3 and streq(src, d.name_start, d.name_len, ens, enl) {
+      mut r := sema_span_rank(src, d.mod_start, d.mod_len, wm)
+      if d.name_start == ens { r = i64(1099511627776) }
+      if r >= best { best = r; edi = i64(di) }
+    }
     di = sni_next(decls, di)
   }
   if edi < 0 { return false }
@@ -9668,16 +9758,29 @@ arms_all_plain := fn(head : Option(ptr(mut Arm))) -> bool {
   all_plain
 }
 
+## The declarations `[lo, hi)` a constructor head `[es, es+el)` is looked up in: the program's own one alone
+## (`own`) when the head means that and not the prelude's type of the name (`own_over_prelude`), wherever it
+## is declared; else the prefix `[0, upto)`, by name.
+SemaEnumWalk := struct { lo : usize, hi : usize, own : bool }
+sema_enum_walk := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), es : usize, el : usize) -> SemaEnumWalk {
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, es, el)
+  match own {
+    Some(oi) => { return SemaEnumWalk(lo = oi, hi = oi + 1, own = true) }
+    None => { return SemaEnumWalk(lo = 0, hi = upto, own = false) }
+  }
+}
+
 ## A known enum/union variant name must be present in the declaration's field list. An unresolved type
 ## stays fail-open: this helper is only a check for `E.Zzz` after `E` itself has resolved, so it never
 ## guesses about qualified/generic types that the current sema cannot identify.
 sema_enum_variant_known := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), es : usize, el : usize, vs : usize, vl : usize) -> bool {
   mut matched := false
   mut found := false
-  mut i : usize = 0
-  while i < upto {
+  w := sema_enum_walk(decls, upto, src, es, el)
+  mut i := w.lo
+  while i < w.hi {
     d := deref(decl_get(decls, i))
-    if d.kind == 3 and name_matches(src, d.name_start, d.name_len, es, el) {
+    if d.kind == 3 and (w.own or name_matches(src, d.name_start, d.name_len, es, el)) {
       matched = true
       mut f := d.fields_head
       loop {
@@ -9725,10 +9828,11 @@ sema_enum_variant_arity := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8),
   mut ts := 0
   mut tl := 0
   mut amb := false
-  mut i : usize = 0
-  while i < upto {
+  w := sema_enum_walk(decls, upto, src, es, el)
+  mut i := w.lo
+  while i < w.hi {
     d := deref(decl_get(decls, i))
-    if d.kind == 3 and name_matches(src, d.name_start, d.name_len, es, el) {
+    if d.kind == 3 and (w.own or name_matches(src, d.name_start, d.name_len, es, el)) {
       mut f := d.fields_head
       loop {
         match f {
@@ -10003,26 +10107,32 @@ call_arity_match := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : us
     i = sni_at(cnt, jc)
     jc = jc + 1
     if i < upto and (SDNH == 0 or i >= SDNH_N or rt::rec_get(unchecked bitcast(ptr(mut u8), SDNH), i) == th) {
-    d := deref(decl_get(decls, i))
-    if (d.kind == 1 or d.kind == 4) and name_matches(src, d.name_start, d.name_len, s, n) {
-      if state < 0 { state = 0 }
-      if decl_is_variadic(d, src) {
-        nf := d.arity - 1
-        if nargs >= nf { state = 1 }
-        if nargs < nf and params_defaults_cover_until(d.params_head, nf, src, nargs, a) { state = 1 }
-      } else if decl_is_slice_variadic(d) {
-        ## §7.2 slice variadic: any arg count >= the fixed-param count (the rest gathers into a `[T]`).
-        nfs := d.arity - 1
-        if nargs >= nfs { state = 1 }
-        if nargs < nfs and params_defaults_cover_until(d.params_head, nfs, src, nargs, a) { state = 1 }
-      } else {
-        if d.arity == nargs { state = 1 }
-        if nargs < d.arity and params_defaults_cover(d.params_head, d.arity, src, nargs, a) { state = 1 }
+      d := deref(decl_get(decls, i))
+      if (d.kind == 1 or d.kind == 4) and name_matches(src, d.name_start, d.name_len, s, n) {
+        if state < 0 { state = 0 }
+        if decl_takes_nargs(d, src, nargs, a) { state = 1 }
       }
     }
-    }
+  }
+  if state == 1 { return state }
+  ## The one fn the call names answers for itself, wherever it is declared: the prefix above may hold only
+  ## the prelude's `max` when the call means `max := util::max`.
+  one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
+  match one {
+    Some(oi) => { if decl_takes_nargs(deref(decl_get(decls, oi)), src, nargs, a) { return 1 } }
+    None => {}
   }
   state
+}
+## Does the fn `d` take `nargs` positional arguments? A variadic one (comptime, or a §7.2 slice variadic
+## that gathers the rest into a `[T]`) takes any count from its fixed parameters on; a parameter left over
+## must have a §5.1 default.
+decl_takes_nargs := fn(d : Decl, src : ptr(u8), nargs : usize, a : ptr(mut rt::Arena)) -> bool {
+  if decl_is_variadic(d, src) or decl_is_slice_variadic(d) {
+    nf := d.arity - 1
+    return nargs >= nf or params_defaults_cover_until(d.params_head, nf, src, nargs, a)
+  }
+  d.arity == nargs or nargs < d.arity and params_defaults_cover(d.params_head, d.arity, src, nargs, a)
 }
 
 ## Is the callee `[s, s+n)` DECLARED anywhere in the program (a top-level fn/type/const/import, by
@@ -10912,6 +11022,12 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
     SEMA_CALLEE_AT = ncs.s
     return Result(Ty, CheckErr).Err(mismatch_err(ncs.s, 0))
   }
+  ## #2193 — a value `loop`'s body is walked first: its `break` values' records are what the `break`-value
+  ## pass reads (`lbv_known_tag`).
+  if ir::sty_on() {
+    lpbad := sema_loop_record(e, decls, upto, src, a, locals, nloc)
+    if lpbad != 0 { return Result(Ty, CheckErr).Err(mismatch_err(lpbad, 0)) }
+  }
   r := check_expr_core(e, decls, upto, src, a, locals, nloc)
   if ir::sty_on() {
     match r {
@@ -11273,7 +11389,15 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
       SEMA_LAMBDA_BASE = was_base
       SEMA_CALLEE_AT
     }
-    ## a value `loop`'s body, which `check_expr` types only through its `break` values (#888)
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast | Expr::Loop => { 0 }
+  }
+}
+## A value `loop`'s body, which `check_expr` types only through its `break` values (#888). Answers what
+## `sema_lambda_record` does.
+sema_loop_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> usize {
+  match deref(e) {
     Expr::Loop(lb) => {
       mut lda := da_new(a, 16)
       SEMA_CALLEE_AT = 0
@@ -11282,7 +11406,7 @@ sema_lambda_record := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src 
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast => { 0 }
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { 0 }
   }
 }
 ## A use `[s, s+n)` inside a lambda body that resolves to the enclosing local declared at `dns` (no
@@ -11503,6 +11627,8 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
   ## one fn declaration, it is the callee — no name scan or arity filter is needed, and same-named
   ## functions of other modules do not cause ambiguity. This is the same span-identity test the builder
   ## uses (ib_bx_var, ib_decl_named_at) and the syscall path uses (sema_vty_syscall).
+  ## A call that names one fn takes that fn's parameters (`sema_call_fn_decl`), not those of the first
+  ## same-named fn of another module (#2266).
   nc := callee_fn_name_count(decls, src, cs, cl)
   mut hit : usize = 0
   mut found : usize = 0
@@ -11516,12 +11642,18 @@ sema_vty_call_args := fn(cs : usize, cl : usize, na : usize, ah : Option(ptr(mut
       found_by_span = true
       break
     }
-    if d.is_fn and name_matches(src, d.name_start, d.name_len, cs, cl) and (nc == 1 or (d.kind == lower_layout::DECL_KIND_FN and sema_vty_arity_fits(d, na, src))) {
+    if d.is_fn and name_matches(src, d.name_start, d.name_len, cs, cl) and nc != 1 and d.kind == lower_layout::DECL_KIND_FN and sema_vty_arity_fits(d, na, src) {
       hit += 1
       found = i
-      if nc == 1 { break }
     }
     i = sni_next(decls, i)
+  }
+  if nc == 1 and not found_by_span {
+    one : Option(usize) = sema_call_fn_decl(decls, src, cs, cl)
+    match one {
+      Some(oi) => { hit = 1; found = oi }
+      None => {}
+    }
   }
   if hit == 1 and (found_by_span or nc != 0) {
     fd := deref(decl_get(decls, found))
@@ -13137,9 +13269,57 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::Bin(bop, bl, br) => { sema_spell_operator(bop, sema_spell_child(bl, locals, nloc, decls, src, a), decls, src) }
     ## `v.(f)` inside an iteration that binds `f` to a member (docs/ir-slice-1.md §8.4)
     Expr::CompField(cfb, cfi) => { sema_spell_compfield(cfb, cfi, locals, nloc, decls, src, a) }
+    ## a value `loop` has the type of the values its `break`s carry (Control Flow §7.2)
+    Expr::Loop(lb) => { sema_spell_breaks(lb, 0) }
     Expr::Num | Expr::BoolLit
-      | Expr::FloatLit | Expr::Lambda | Expr::FnRef | Expr::Loop => { sema_spell_none() }
+      | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { sema_spell_none() }
   }
+}
+## The first known spelling among the values of the `break`s that target the loop `depth` levels out of the
+## statement list `h` (`sema_vty_breaks`' walk, for the spelling).
+sema_spell_breaks := fn(h : Option(ptr(mut Stmt)), depth : usize) -> ir::TySpell {
+  mut s : Option(ptr(mut Stmt)) = h
+  loop {
+    match s {
+      Some(sq) => {
+        mut r : ir::TySpell = sema_spell_none()
+        match deref(stmt_p(Stmt, sq)) {
+          ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
+          Stmt::Break(bv, bd, nx) => { if bd == depth and unchecked bitcast(usize, bv) != 0 { r = sema_sty_spell_get(bv) } }
+          Stmt::If(c, th, el, nx) => {
+            r = sema_spell_breaks(th, depth)
+            if not sema_spell_known(r) { r = sema_spell_breaks(el, depth) }
+          }
+          Stmt::Match(sc, ah, nx) => {
+            mut arm : Option(ptr(mut Arm)) = ah
+            loop {
+              match arm {
+                Some(armq) => {
+                  if sema_spell_known(r) { break }
+                  am := deref(arm_p(armq))
+                  r = sema_spell_breaks(am.body_stmts, depth)
+                  arm = am.next
+                }
+                None => { break }
+              }
+            }
+          }
+          Stmt::Unchecked(b, nx) => { r = sema_spell_breaks(b, depth) }
+          Stmt::AllocWith(ae, b, nx) => { r = sema_spell_breaks(b, depth) }
+          Stmt::While(c, b, nx) => { r = sema_spell_breaks(b, depth + 1) }
+          Stmt::Loop(b, nx) => { r = sema_spell_breaks(b, depth + 1) }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => { r = sema_spell_breaks(b, depth + 1) }
+          Stmt::Assign | Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign
+            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf
+            | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange => {}
+        }
+        if sema_spell_known(r) { return r }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  sema_spell_none()
 }
 ## A value `match`'s spelling: the first arm value that has one (the checker agreed the arms' types).
 ## A child's spelling. The checker reads some bases without checking them as expressions (an indexed
@@ -16001,6 +16181,25 @@ sole_fn_ret_ty := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
   r
 }
 
+## The kind of a `break` value whose record `t` the loop body's walk made: its value type's, else the one its
+## recorded spelling names, else unknown (which imposes nothing on the other `break` values).
+lbv_record_tag := fn(e : ptr(Expr), t : ir::VTy, decls : ptr(rt::Vec), upto : usize, src : ptr(u8)) -> TyKind {
+  sp : ir::TySpell = sema_sty_spell_get(e)
+  if ir::spell_bytes_view(sp) { return TyKind.TyStr }
+  if ir::spell_ptr_layer(sp) { return TyKind.TyPtr }
+  if ir::spell_array(sp) { return TyKind.TyArray }
+  if sema_spell_text(sp) {
+    nt := resolve_ty(src, sp.s, sp.n, decls, upto)
+    if not kind_is_unknown(nt.kind) { return nt.kind }
+  }
+  c : ir::VCls = ir::vty_cls(t)
+  match c {
+    VcInt | VcLit => { TyKind.TyInt }
+    VcBool => { TyKind.TyBool }
+    VcPtr => { TyKind.TyPtr }
+    VcAbsent | VcUnknown | VcFloat | VcAgg => { TyKind.TyUnknown }
+  }
+}
 ## Infer a break value's known type when the literal-only fast path has no answer. The ordinary
 ## checker is reused with the completed function locals table, so Vars, calls, arithmetic, fields,
 ## and branch expressions participate without inventing a second type system. A checker error or an
@@ -16008,6 +16207,10 @@ sole_fn_ret_ty := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
 lbv_known_tag := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> TyKind {
   lit := lbv_lit_tag(e)
   if not kind_is_unknown(lit) { return lit }
+  ## #2193 — the body's own walk typed the value in its scope (Declarations §6.1), where a name the body
+  ## binds is not the outer local of that name: its answer is the value's, an unknown one included.
+  rvt : ir::VTy = sema_sty_get(e)
+  if not ir::vty_is_absent(rvt) { return lbv_record_tag(e, rvt, decls, upto, src) }
   ## The ordinary checker deliberately exposes only a conservative subset of local types through its
   ## `Var` arm. Break-value consistency needs the complete recorded binding type, however, and this
   ## direct lookup also preserves aggregate names that the Result payload truncates. Keep the lookup
@@ -16020,13 +16223,15 @@ lbv_known_tag := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr
     if kind_is_hidden_struct(tag) { tag = TyKind.TyStruct }
     if kind_is_hidden_enum(tag) { tag = TyKind.TyEnum }
     if raw.found and not raw.poison {
-      ## docs/ir-slice-1.md §2 — the break value is typed here and nowhere else (the ordinary checker
-      ## does not visit it), so its record is written here: a value `loop`'s type is read from it.
-      if ir::sty_on() { sema_vty_record(e, raw.ty, decls, src) }
       return tag
     }
   }
+  ## #2193 — `locals` is the loop's surroundings, not its body's scope: a name the body binds would be
+  ## read as the outer local of that name. This pass takes the verdict only; the value's record is made
+  ## by the body's own walk (`sema_lambda_record`, `check_stmts`' `Stmt::Break`).
+  was := ir::sty_pause()
   rv := check_expr(e, decls, upto, src, a, locals, nloc)
+  ir::sty_resume(was)
   match rv {
     Result::Ok(t) => { t.kind }
     Result::Err(_e) => { TyKind.TyUnknown }
@@ -18874,8 +19079,8 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         egab0 := sema_enum_global_array_value_bad(_bv, decls, upto, src, locals, cnt, a, false)
         if egab0 != 0 { return Result(usize, CheckErr).Err(enum_global_array_err(egab0)) }
         ## The value's callees are judged in the scope of the body it stands in (#2027): the break-value pass
-        ## reads it outside that scope, so a name the body binds meant an outer declaration there. That pass
-        ## alone types the value, so this walk writes no record.
+        ## reads it outside that scope, so a name the body binds meant an outer declaration there. The walk
+        ## below types the value, so this one writes no record.
         ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
         if unchecked bitcast(usize, _bv) != 0 {
           SEMA_CALLEE_AT = 0
@@ -18884,6 +19089,13 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
           sema_ct_record(CtWalk.WkValue(_bv), CtVar.CvNone, 0, 0, ir::expr_span(_bv), decls, upto, src, a, locals, cnt)
           SEMA_STY_MUTE = was_mute
           if SEMA_CALLEE_AT != 0 { return Result(usize, CheckErr).Err(mismatch_err(SEMA_CALLEE_AT, 0)) }
+        }
+        ## #2193 — a `break` value is typed in the scope it stands in, the loop body's (Declarations
+        ## §6.1), and that record is what the value `loop`'s own type is read from (Control Flow §7.2).
+        ## null-ok: Stmt::Break — a valueless `break` carries a null value expression (ast.al).
+        if ir::sty_on() and unchecked bitcast(usize, _bv) != 0 {
+          bvr := check_expr(_bv, decls, upto, src, a, locals, cnt)
+          match bvr { Result::Ok(bvt) => {}; Result::Err(bve) => { return Result(usize, CheckErr).Err(bve) } }
         }
         cur = nx
       }
@@ -22963,7 +23175,16 @@ sema_signature_type_head_unknown := fn(ph : Option(ptr(mut Param)), decls : ptr(
 ## Issue #857 — is `[s, s+n)` the name of a (declared) TYPE FUNCTION: a generic struct/enum declaration, written
 ## either `Name(T) := struct {…}` or `Name := fn(T : type) -> type { return struct {…} }`? The parser
 ## desugars both to an `is_generic` decl that is not a fn (a generic FN is `is_generic` and `is_fn`).
+## A name that means the program's own declaration is judged by that one, not by the prelude's.
 sema_type_fn_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  own : Option(usize) = lower_layout::own_over_prelude(decls, src, s, n)
+  match own {
+    Some(oi) => {
+      od := deref(decl_get(decls, oi))
+      return od.is_generic and not od.is_fn
+    }
+    None => {}
+  }
   cnt := rt::vec_len(deref(decls))
   mut i := sni_first(decls, src, s, n)
   while i < cnt {
@@ -24621,6 +24842,10 @@ sema_vis_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usi
   ## the module/global facts, so recover them before the structural match below.
   ev0 := expr_var_span(e)
   if ev0.n != 0 {
+    ## #535 — a private function NAMED BY ITS PATH as a value (`f := base::slice::sift_down`) is the
+    ## same §3 use as a call of it. Asked before the local test, which compares the last segment only.
+    qv0 := sema_vis_qual(decls, src, ev0.s, ev0.n, cs, cl, 1, 4)
+    if qv0 != 0 { return qv0 }
     if nloc != 0 and local_in(locals, nloc, src, ev0.s, ev0.n) { return 0 }
     tv0 := sema_type_ambiguous(decls, src, ev0.s, ev0.n, cs, cl)
     if tv0 != 0 { return tv0 }
@@ -24663,6 +24888,8 @@ sema_vis_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usi
   }
   match deref(e) {
     Expr::Var(s, n) => {
+      qv := sema_vis_qual(decls, src, s, n, cs, cl, 1, 4)
+      if qv != 0 { return qv }
       if nloc != 0 and local_in(locals, nloc, src, s, n) { return 0 }
       tv := sema_type_ambiguous(decls, src, s, n, cs, cl)
       if tv != 0 { return tv }

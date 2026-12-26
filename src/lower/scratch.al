@@ -121,8 +121,9 @@ pub scan_str_arg_expr := fn(src : ptr(u8), decls : ptr(rt::Vec), e : ptr(Expr), 
     Expr::Try(inner) => { m = scan_str_arg_expr(src, decls, inner, a) }
     Expr::Unchecked(inner) => { m = scan_str_arg_expr(src, decls, inner, a) }
     Expr::Bitcast(inner, _bcs, _bcl) => { m = scan_str_arg_expr(src, decls, inner, a) }
+    Expr::Loop(body) => { m = imax(m, scan_str_arg_stmts(src, decls, body, a)) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::Slice
-      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+      | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
   m
 }
@@ -141,11 +142,11 @@ pub scan_str_arg_stmts := fn(src : ptr(u8), decls : ptr(rt::Vec), head : Option(
           Stmt::Loop(b, nx) => { m = imax(m, scan_str_arg_stmts(src, decls, b, a)); s = nx }
           Stmt::Unchecked(b, nx) => { m = imax(m, scan_str_arg_stmts(src, decls, b, a)); s = nx }
           Stmt::AllocWith(ae, b, nx) => { m = imax(m, scan_str_arg_stmts(src, decls, b, a)); s = nx }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { m = imax(m, scan_str_arg_expr(src, decls, bv, a)) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => { m = imax(m, scan_str_arg_expr(src, decls, e, a)); s = nx }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { m = imax(m, scan_str_arg_expr(src, decls, fv, a)); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, scan_str_arg_expr(src, decls, fpv, a)); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, imax(scan_str_arg_expr(src, decls, pl, a), scan_str_arg_expr(src, decls, fpv, a))); s = nx }
           Stmt::Return(rv, nx) => { m = imax(m, scan_str_arg_expr(src, decls, rv, a)); s = nx }
           Stmt::DerefAssign(ptr, val, nx) => { m = imax(m, imax(scan_str_arg_expr(src, decls, ptr, a), scan_str_arg_expr(src, decls, val, a))); s = nx }
           Stmt::IndexAssign(ib, ii, iv, nx) => { m = imax(m, imax(scan_str_arg_expr(src, decls, ib, a), imax(scan_str_arg_expr(src, decls, ii, a), scan_str_arg_expr(src, decls, iv, a)))); s = nx }
@@ -341,8 +342,9 @@ pub scan_agg_width_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)
     Expr::Try(inner) => { m = imax(m, scan_agg_width_expr(inner, decls, src, a)) }
     Expr::Unchecked(inner) => { m = imax(m, scan_agg_width_expr(inner, decls, src, a)) }
     Expr::Bitcast(inner, _bcs, _bcl) => { m = imax(m, scan_agg_width_expr(inner, decls, src, a)) }
+    Expr::Loop(body) => { m = imax(m, scan_agg_width_stmts(body, decls, src, a)) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::Slice
-      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+      | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
   m
 }
@@ -360,11 +362,11 @@ pub scan_agg_width_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec
           Stmt::Loop(b, nx) => { m = imax(m, scan_agg_width_stmts(b, decls, src, a)); s = nx }
           Stmt::Unchecked(b, nx) => { m = imax(m, scan_agg_width_stmts(b, decls, src, a)); s = nx }
           Stmt::AllocWith(ae, b, nx) => { m = imax(m, imax(scan_agg_width_expr(ae, decls, src, a), scan_agg_width_stmts(b, decls, src, a))); s = nx }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { m = imax(m, scan_agg_width_expr(bv, decls, src, a)) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => { m = imax(m, scan_agg_width_expr(e, decls, src, a)); s = nx }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { m = imax(m, scan_agg_width_expr(fv, decls, src, a)); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, scan_agg_width_expr(fpv, decls, src, a)); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, imax(scan_agg_width_expr(pl, decls, src, a), scan_agg_width_expr(fpv, decls, src, a))); s = nx }
           Stmt::Return(rv, nx) => { m = imax(m, scan_agg_width_expr(rv, decls, src, a)); s = nx }
           Stmt::DerefAssign(ptr, val, nx) => { m = imax(m, imax(scan_agg_width_expr(ptr, decls, src, a), scan_agg_width_expr(val, decls, src, a))); s = nx }
           Stmt::IndexAssign(ib, ii, iv, nx) => { m = imax(m, imax(scan_agg_width_expr(ib, decls, src, a), imax(scan_agg_width_expr(ii, decls, src, a), scan_agg_width_expr(iv, decls, src, a)))); s = nx }
@@ -488,8 +490,9 @@ pub scan_agg_arg_expr := fn(src : ptr(u8), decls : ptr(rt::Vec), e : ptr(Expr), 
     Expr::Try(inner) => { m = scan_agg_arg_expr(src, decls, inner, a) }
     Expr::Unchecked(inner) => { m = scan_agg_arg_expr(src, decls, inner, a) }
     Expr::Bitcast(inner, _bcs, _bcl) => { m = scan_agg_arg_expr(src, decls, inner, a) }
+    Expr::Loop(body) => { m = imax(m, scan_agg_arg_stmts(src, decls, body, a)) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::Slice
-      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => {}
+      | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
   m
 }
@@ -528,11 +531,11 @@ pub scan_agg_arg_stmts := fn(src : ptr(u8), decls : ptr(rt::Vec), head : Option(
           Stmt::Loop(b, nx) => { m = imax(m, scan_agg_arg_stmts(src, decls, b, a)); s = nx }
           Stmt::Unchecked(b, nx) => { m = imax(m, scan_agg_arg_stmts(src, decls, b, a)); s = nx }
           Stmt::AllocWith(ae, b, nx) => { m = imax(m, scan_agg_arg_stmts(src, decls, b, a)); s = nx }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { m = imax(m, scan_agg_arg_expr(src, decls, bv, a)) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => { m = imax(m, scan_agg_arg_expr(src, decls, e, a) + agg_unbound_sret_block(src, decls, e, a)); s = nx }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { m = imax(m, scan_agg_arg_expr(src, decls, fv, a)); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, scan_agg_arg_expr(src, decls, fpv, a)); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => { m = imax(m, imax(scan_agg_arg_expr(src, decls, pl, a), scan_agg_arg_expr(src, decls, fpv, a))); s = nx }
           Stmt::Return(rv, nx) => { m = imax(m, scan_agg_arg_expr(src, decls, rv, a) + agg_unbound_sret_block(src, decls, rv, a)); s = nx }
           Stmt::DerefAssign(ptr, val, nx) => { m = imax(m, imax(scan_agg_arg_expr(src, decls, ptr, a), scan_agg_arg_expr(src, decls, val, a))); s = nx }
           Stmt::IndexAssign(ib, ii, iv, nx) => { m = imax(m, imax(scan_agg_arg_expr(src, decls, ib, a), imax(scan_agg_arg_expr(src, decls, ii, a), scan_agg_arg_expr(src, decls, iv, a)))); s = nx }
