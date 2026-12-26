@@ -8644,6 +8644,19 @@ main := fn() -> i64 {
   return 42
 }
 AL
+  ## `defer` keeps the called function on the legacy emitter, which has no convention for an array result: no
+  ## caller may read one from it, directly or through another function.
+  cat > "$d/ir_array_result_legacy_callee.al" <<'AL'
+note := fn() { q : u64 = 1 }
+w3 := fn(b : u64) -> [u64; 3] { defer note(); [b, b + 1, b + 2] }
+main := fn() -> u64 { a : [u64; 3] = w3(3); a[0] * 10 + a[2] + 7 }
+AL
+  cat > "$d/ir_array_result_legacy_forward.al" <<'AL'
+note := fn() { q : u64 = 1 }
+w3 := fn(b : i8) -> [i8; 3] { defer note(); [b, 1, b] }
+v3 := fn(b : i8) -> [i8; 3] { w3(b) }
+main := fn() -> u64 { a : [i8; 3] = v3(20); u64(a[0]) + u64(a[1]) + u64(a[2]) + 1 }
+AL
   cat > "$d/ir_nested_tuple.al" <<'AL'
 main := fn() -> i64 {
   mut t := (10, (99, 88))
@@ -8670,6 +8683,8 @@ AL
   check_ir_took ir_byte_result build b16 sb relay fwd one viab main
   run_x86 ir_word_array_result 42
   check_ir_took ir_word_array_result words wide main
+  build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
+  build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
   run_x86 ir_nested_tuple 42
   check_ir_took ir_nested_tuple main
 }
@@ -9679,6 +9694,85 @@ ir_inline_instance_no_call_held_test() {
   if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
     echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
   fi
+}
+## #2516 — `hash(a)`, `eq(a, b)` and `lt(a, b)` with the type argument left out (Functions §2.4, Stdlib appendix
+## §2.6): the shared IR builds the caller and the `HashMap` instances that make these calls. `user_overload` and
+## `local_overload` are controls: a function of the program, or a local, of such a name is the one the call means.
+lib_overload_omitted_held_test() {
+  local d="$T/lib_overload_omitted_held_test" n
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL lib_overload_omitted_held_test: scratch"; fail=1; return; }
+  cat > "$d/lib_overload.al" <<'EOF'
+## Stdlib appendix §2.6: `hash(a)`, `eq(a, b)` and `lt(a, b)` of a library generic with its type argument left
+## out, beside the library's concrete functions of the same names (`hash(s : str)`, `eq(a : u64, b : u64)`).
+Pt := struct { x : u64, y : u64 }
+Dir := enum { Up, To(u64) }
+Id := brand(u64)
+Word := u64
+near := fn(a : i32, b : i32) -> bool { lt(a, b) and not lt(b, a) and not eq(a, b) }
+words := fn(a : Word, b : Word) -> bool { eq(a, b) and hash(a) == hash(b) }
+ids := fn(a : Id, b : Id) -> bool { eq(a, b) and hash(a) == hash(b) }
+sizes := fn(a : usize, b : usize) -> bool { eq(a, b) and hash(a) == hash(b) }
+points := fn(a : Pt, b : Pt) -> bool { eq(a, b) and hash(a) == hash(b) }
+dirs := fn(a : Dir, b : Dir) -> bool { eq(a, b) and hash(a) == hash(b) }
+texts := fn(a : str, b : str) -> bool { hash(a) == hash(b) }
+main := fn() -> u64 {
+  if not near(0 - 2, 1) { return 1 }
+  if not words(7, 7) or words(7, 8) { return 2 }
+  if not ids(Id(5), Id(5)) or ids(Id(5), Id(6)) { return 3 }
+  if not sizes(4, 4) or sizes(4, 5) { return 4 }
+  if not points(Pt(x = 1, y = 2), Pt(x = 1, y = 2)) or points(Pt(x = 1, y = 2), Pt(x = 2, y = 1)) { return 5 }
+  if not dirs(Dir.To(3), Dir.To(3)) or dirs(Dir.To(3), Dir.Up) { return 6 }
+  if not texts("alpha", "alpha") or texts("alpha", "alphb") { return 7 }
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/user_overload.al" <<'EOF'
+## The program's own `eq` and `hash` for its type are the ones its calls mean, not the library's generic.
+Pt := struct { x : u64, y : u64 }
+eq := fn(a : Pt, b : Pt) -> bool { a.x == b.x }
+hash := fn(p : Pt) -> u64 { p.x + 100 }
+main := fn() -> u64 {
+  p := Pt(x = 1, y = 2)
+  q := Pt(x = 1, y = 3)
+  if not eq(p, q) { return 1 }
+  if hash(p) != 101 { return 2 }
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/local_overload.al" <<'EOF'
+Pt := struct { x : u64, y : u64 }
+above := fn(a : u64, b : u64) -> bool { a > b }
+via := fn(a : u64, b : u64) -> bool { lt := above
+  lt(a, b) }
+par := fn(eq : fn(u64, u64) -> bool, a : u64) -> bool { eq(a, 1) }
+main := fn() -> u64 {
+  if Pt(x = 1, y = 2) != Pt(x = 1, y = 2) { return 3 }
+  if not via(5, 3) { return 1 }
+  if not par(above, 2) { return 2 }
+  42
+}
+## expect: run 42
+EOF
+  for n in rehash_grow str_key; do
+    "$CC" x86-ir "$E2E_TEST/hashmap_$n.al" > "$d/$n.s" 2>/dev/null
+    _lib_overload_took "$n" "$(_ir_selected_names "$d/$n.s" alloc__hashmap__)"
+  done
+  local E2E_TEST="$d"
+  run lib_overload 42
+  check_ir_took lib_overload near words ids sizes points dirs texts main
+  run user_overload 42
+  run local_overload 42
+}
+_lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
+  local f k=u64__u64
+  if [ "$1" = str_key ]; then k=str__u64; fi
+  for f in hashmap_insert hashmap_get rehash; do
+    case " $2" in *" ${f}__$k "*) ;; *) echo "FAIL hashmap_$1(ir-took): $f not selected from the IR (selected: $2)"; fail=1; return ;; esac
+  done
+  echo "ok   hashmap_$1(ir-took): insert, get and rehash selected from the shared IR on x86_64"
 }
 ir_call_namesake_arity_derived_held_test() {
   "$CC" x86-ir "$E2E_TEST/ir_call_namesake_arity.al" > "$T/ir_call_namesake_arity.s" 2>/dev/null
@@ -17438,6 +17532,7 @@ comptime_for_nested_bound_held_test
 run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
 ir_call_namesake_arity_derived_held_test
+lib_overload_omitted_held_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.

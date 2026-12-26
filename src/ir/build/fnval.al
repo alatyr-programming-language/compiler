@@ -404,6 +404,8 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
         mut w : usize = 0
         match wo { ArWords(k) => { w = k }; ArNo(c) => {} }
         if fc or w == 0 or w > 7 { return fv_no(bp, e, Construct.ECallResultAgg) }
+        ## The value may name a function the legacy emitter made, which returns no array (`lower::isel::SX_AR`).
+        if ib_span_is_fixed_array(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResultAgg) }
         agg = ib_agg_named(bp, a, rs.s, rs.n)
         match agg { Some(st) => { if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) } }; None => { return fv_no(bp, e, Construct.ECallResultAgg) } }
       }
