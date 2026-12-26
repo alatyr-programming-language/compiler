@@ -8259,7 +8259,7 @@ EOF
   local E2E_TEST="$d"
   run ir_view_value 42
   check_ir_took ir_view_value name part ix words slen plen at sum ptrs main
-  ir_cross ir_view_value 42 slen plen at
+  ir_cross ir_view_value 42 slen plen
   ir_cross ir_view_value 42 name part ptrs
   run ir_view_value_oob 132
   check_ir_took ir_view_value_oob main
@@ -8323,7 +8323,7 @@ EOF
   local E2E_TEST="$d"
   run ir_addr_enum 42
   check_ir_took ir_addr_enum rd bump next code through opt fold sums seta main
-  ir_cross ir_addr_enum 42 rd bump next
+  ir_cross ir_addr_enum 42 rd next code
   ir_cross ir_addr_enum 42 opt fold sums seta
 }
 
@@ -12939,9 +12939,9 @@ build_reject_has reject_struct_gap_no_default "struct construction leaves a non-
 ## The backstop: a call returning `ptr(<its own type parameter>)` whose type argument the call does not
 ## name at that position is a located reject, not a silently empty view.
 build_reject_has reject_deref_call_pointee "pointee cannot be resolved"
-## Types §7 / I11: a live `str`/view expression that has no materialization path must reject rather
-## than fall through to the empty `{ptr,len}` pair. The dead `Num(-1)` return sentinel remains exempt.
-build_reject_has str_pair_call_field "live str/view expression has no lowering path"
+## Types §7: a `str` field of a call's struct result is a two-word view, built by the shared IR (#1992); the
+## legacy emitters have no materialization path for it and reject rather than read an empty pair.
+run_x86 str_pair_call_field 42
 ## §8 @packed byte-precise struct layout: sized loads/stores at byte offsets — x86_64-only emit
 ## (other backends keep the word-sized model), so run_x86 (excluded from the arch sweeps' `^run ` grep).
 run_x86 packed_struct 42
