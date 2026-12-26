@@ -198,13 +198,14 @@ emit_agg_slot_copy := fn(soff : usize, is_ref : bool, dst : i64, nw : usize, in 
 ## `emit_array_assign` writes and `v[k]` reads). Element by element, so nothing past the pointee's last
 ## element is read. Flat `if`s in a standalone emit fn (see `emit_deref_load`).
 emit_deref_arr_elems := fn(in out sb : strbuf::StrBuf, base : i64, dac : DerefArrCopy) {
-  for k in 0..dac.nel {
-    off := i64(k * dac.esz)
-    if dac.esz == 1 { push_str(sb, "  movzbq ") }
-    if dac.esz == 8 { push_str(sb, "  movq ") }
+  packed := match dac { DacBytes(n, bk) => { is_byte_array_eek(bk) }; DacNone | DacWords => { false } }
+  esz : usize = match dac { DacBytes(n, bk) => { 1 }; DacNone | DacWords => { 8 } }
+  for k in 0..dac_nel(dac) {
+    off := i64(k * esz)
+    if esz == 1 { push_str(sb, "  movzbq ") }
+    if esz == 8 { push_str(sb, "  movq ") }
     push_int(sb, off)
     push_str(sb, "(%rax), %rcx\n")
-    packed := is_byte_array_eek(dac.eek)
     if packed { push_str(sb, "  movb %cl, -") }
     if packed { push_int(sb, base * 8 - i64(k)) }
     if not packed { push_str(sb, "  movq %rcx, -") }
@@ -801,6 +802,8 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
             mut fdnext : Option(ptr(mut FieldDecl)) = Option.None
             mut is_str_fld := false
             mut is_folded_fld := false
+            mut is_folded_arr := false
+            mut is_union_fld := false
             ## ISSUE #462 — is this field's declared type an ORDINARY `[disc, payload…]` enum? Read from
             ## the SUBSTITUTED span (`effc`), so a generic `v : T` instantiated to an enum counts while the
             ## raw `T` does not. A niche-folded `Option(ptr(T))` and a raw union are excluded for the same
@@ -834,7 +837,10 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
                 ## pair, which would spill the payload into the NEXT field's slot (its `wsz` is only 1). Gated by
                 ## `is_niche_folded` → every non-folded enum field keeps the byte-identical `emit_enum_assign`.
                 if is_niche_folded(cx.src, effc.s, effc.n) { is_folded_fld = true }
-                if is_folded_fld == false and is_union_decl(cx.decls, cx.src, effc.s, effc.n) == false {
+                is_union_fld = is_union_decl(cx.decls, cx.src, effc.s, effc.n)
+                fafe := array_elem_span(cx.src, effc.s, effc.n)
+                is_folded_arr = is_niche_folded(cx.src, fafe.s, fafe.n)
+                if is_folded_fld == false and is_union_fld == false {
                   if enum_decl_of(cx.decls, cx.src, effc.s, effc.n) >= 0 { is_enum_fld = true }
                 }
               }
@@ -859,7 +865,7 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
               ## branch of `try_field_enum_scrut`. (A folded field initialized by a VAR falls to the scalar
               ## path below — a folded local is one word, stored + loaded scalar-correctly.)
               emit_folded_option_assign(ga.e, base - off, sb, cx, a, nl)
-            } else if enum_lit_info(ga.e).is_e and is_union_decl(cx.decls, cx.src, effc.s, effc.n) {
+            } else if enum_lit_info(ga.e).is_e and is_union_fld {
               ## A raw union field stores its constructor payload at the field's word 0. Do not route
               ## through emit_enum_assign, which would write a discriminant and shift the payload by one.
               emit_union_assign(ga.e, base - off, sb, cx, a, nl)
@@ -955,8 +961,7 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
               ## the true field width. A scalar / 1-word-struct element is byte-identical to before (neutral).
               ## #808 — an `[Option(ptr(T)); N]` field holds one folded word per element; the bare literal
               ## heads (`Option.None`) name no type argument, so the FIELD's element type decides.
-              fafe := array_elem_span(cx.src, effc.s, effc.n)
-              if is_niche_folded(cx.src, fafe.s, fafe.n) { emit_folded_array_elems(ga.e, base - off, sb, cx, a, nl) }
+              if is_folded_arr { emit_folded_array_elems(ga.e, base - off, sb, cx, a, nl) }
               else { emit_array_assign(ga.e, base - off, sb, cx, nl) }
             } else {
               emit_gas(ga.e, sb, cx, a, nl)
@@ -1056,7 +1061,15 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
         gwft := field_type_span(cx.decls, cx.src, gwsli.ss, gwsli.sl, fns, fnl, a)
         mut gw_multi := false
         if gwft.n != 0 { gw_multi = emit_global_agg_store(fv, bns, bnl, gwi, gwft.s, gwft.n, sb, cx, a, nl) }
-        if gw_multi == false {
+        ## #1992: a global that holds its §6.1 image: the field's own bytes, at its byte offset.
+        gwp := lower_layout::field_byte_place(cx.decls, cx.src, gwsli.ss, gwsli.sl, fns, fnl, a)
+        if gw_multi == false and gwp.addressable and lower_layout::global_byte_image(cx.decls, cx.src, gwsli.ss, gwsli.sl, a) {
+          emit_store_value(fv, gwft, sb, cx, a, nl)
+          push_str(sb, "  leaq ")
+          emit_global_label(sb, cx.decls, cx.src, bns, bnl)
+          push_str(sb, "(%rip), %rax\n")
+          emit_packed_store_rax(sb, scalar_byte_size(cx.src, gwft.s, gwft.n), gwp.off, false)
+        } else if gw_multi == false {
           emit_store_value(fv, gwft, sb, cx, a, nl)
           push_str(sb, "  popq %rax\n  movq %rax, ")
           emit_global_label(sb, cx.decls, cx.src, bns, bnl)
@@ -1078,12 +1091,23 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     ## `-(field_index*8)(%rax)` — the store through the pointer, the dual of the ek-7 Field
     ## READ (`deref(p).f`). The down-growing pointee layout (field k at a lower address).
     emit_store_value(fv, fdt, sb, cx, a, nl)
-    fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
     push_str(sb, "  movq -")
     push_int(sb, i64((bent.off + 1) * 8))
-    push_str(sb, "(%rbp), %rax\n  popq %rbx\n  movq %rbx, ")
-    push_int(sb, fi * 8)
-    push_str(sb, "(%rax)\n")
+    push_str(sb, "(%rbp), %rax\n")
+    ## #1790: a scalar field of a BYTE-tier pointee is stored where every reader of it looks (Types §6.1),
+    ## unless a module global holds the type at its word places (`byte_struct_word_held`).
+    abt := field_type_span(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+    abp := lower_layout::field_byte_place(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+    if layout_kind_is_byte(layout_kind(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar))) and abp.addressable
+      and lower_layout::std_direct_scalar_byte_width(cx.src, abt.s, abt.n) != 0
+      and not lower_layout::byte_struct_word_held(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar)) {
+      emit_packed_store_rax(sb, scalar_byte_size(cx.src, abt.s, abt.n), abp.off, false)
+    } else {
+      fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+      push_str(sb, "  popq %rbx\n  movq %rbx, ")
+      push_int(sb, fi * 8)
+      push_str(sb, "(%rax)\n")
+    }
   } else if bent.is_ref {
     ## BY-REFERENCE struct param `p.field = v`: lower the value (on the stack), load the
     ## base pointer (word-0 address), and store at `-(field_index*8)(%rax)` — the store
@@ -3164,8 +3188,10 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     ## #1809 — `v : [T; N] = deref(p)`, or `v = deref(p)` over a local declared `[T; N]`: evaluate the
     ## pointer, then copy all `N` elements out of the pointee (Memory §4.3, Types §6.4) into the block
     ## `collect_slots` reserved from the same shape at the declaration.
-    match deref_arr_copy(v, cx.src, ns, deref_arr_decl_type(v, cx.src, ns, nl2, x86_arr_decl_span(v, cx.slots, cx.ctslots, cx.src, ns, nl2), x86_deref_arr_pointee(v, cx.slots, cx.src))) {
-      Some(dac) => {
+    dac := deref_arr_copy(v, cx.src, ns, deref_arr_decl_type(v, cx.src, ns, nl2, x86_arr_decl_span(v, cx.slots, cx.ctslots, cx.src, ns, nl2), x86_deref_arr_pointee(v, cx.slots, cx.src)))
+    match dac {
+      DacNone => {}
+      DacBytes | DacWords => {
         x86_deref_arr_slot_fits(cx.slots, cx.src, ns, nl2, dac)
         ## the pointer of `unchecked deref(p)` lies inside the region (Grammar §3.7): emit it with
         ## `cx.vchk` false, as `emit_gas`' own `Expr::Unchecked` arm does, so a mode-polymorphic
@@ -3177,7 +3203,6 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
         push_str(sb, "  popq %rax\n")
         emit_deref_arr_elems(sb, slot_of(cx.slots, cx.src, ns, nl2), dac)
       }
-      None => {}
     }
   } else if deref_struct_span(v, cx.slots, cx.src).n != 0 {
     ## a `s := deref(p)` where p is a pointer-to-struct: load p's value (the pointee word-0

@@ -1980,7 +1980,7 @@ layout_byte_type_eek := fn(src : ptr(u8), ts : usize, tl : usize) -> u8 {
 ## name as a known byte-layout field would make a later semantic error observable as a layout change.
 ## A struct enters this slice only when EVERY field is a known direct scalar and at least one is narrow;
 ## word-only structs retain the word model.
-std_direct_scalar_byte_width := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
+pub std_direct_scalar_byte_width := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
   sw := scalar_width::subword_bytes(src, ts, tl)
   if sw != 0 { return sw }
   if tl == 2 and str_at((src + ts), 2) == "u64" { return 8 }
@@ -5192,6 +5192,117 @@ pub global_word_struct_cells := fn(d : Decl) -> i64 {
   }
   if n == 0 { return 0 - 1 }
   i64(n)
+}
+## #1992: the structs whose values inside a module global with storage keep a word per field, though their own
+## layout is the BYTE tier (`layout_kind`): the type of an element of an array global, of a nested struct,
+## of an enum payload, and of a whole global `global_flat_byte_shape` does not admit. Their data cells and
+## their direct readers and writers agree on the word place, so a store through a pointer at the §6.1 place
+## would write another field. Kept by name, without the module it is written in: two types of one name are
+## both taken for held, which refuses more and never less. Filled once per declaration vector; past the
+## table every type is held.
+WGH_CAP : usize = 256
+mut _wgh_s : [usize; 256] = [0; 256]
+mut _wgh_l : [usize; 256] = [0; 256]
+mut _wgh_n : usize = 0
+mut _wgh_d : usize = 0
+mut _wgh_dc : usize = 0
+## The name a struct type is held under: its declaration's, or the last `::` segment of the spelling.
+wgh_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> LSpan {
+  di := struct_decl_of(decls, src, s, n)
+  if di >= 0 {
+    d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+    return LSpan(s = d.name_start, n = d.name_len)
+  }
+  b := base_type_name(src, s, n)
+  mut i := b.n
+  while i > 0 and ll_ident_byte(src, b.s + i - 1) { i = i - 1 }
+  LSpan(s = b.s + i, n = b.n - i)
+}
+wgh_has := fn(src : ptr(u8), k : LSpan) -> bool {
+  if _wgh_n > WGH_CAP { return true }
+  mut i : usize = 0
+  while i < _wgh_n {
+    if streq(src, _wgh_s[i], _wgh_l[i], k.s, k.n) { return true }
+    i = i + 1
+  }
+  false
+}
+wgh_add := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) {
+  k := wgh_name(decls, src, s, n)
+  if wgh_has(src, k) { return }
+  if _wgh_n < WGH_CAP { _wgh_s[_wgh_n] = k.s; _wgh_l[_wgh_n] = k.n }
+  _wgh_n = _wgh_n + 1
+}
+## Hold every struct literal of initializer `e`; `top` says `e` is the whole global.
+wgh_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), e : ptr(Expr), top : bool, a : rt::Arena) {
+  sn := ex_struct_lit_nl(e)
+  mut ag : Option(ptr(mut Arg)) = Option.None
+  if sn != 0 {
+    ss := ex_struct_lit_ns(e)
+    if not top or not global_flat_byte_shape(decls, src, ss, sn, a) { wgh_add(decls, src, ss, sn) }
+    ag = ex_struct_lit_args(e)
+  } else if ex_is_array_lit(e) { ag = ex_array_lit_ehead(e) }
+  else { ag = ex_enum_lit_args(e) }
+  loop {
+    match ag {
+      Some(q) => {
+        g := deref(arg_p(q))
+        wgh_walk(decls, src, g.e, false, a)
+        ag = g.next
+      }
+      None => { break }
+    }
+  }
+}
+## May a value of BYTE-tier struct `[s, s+n)` lie in a module global at a word per field?
+pub byte_struct_word_held := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  cnt := rt::vec_len(deref(decls))
+  ## unchecked-ok: the vector's block address, kept as a key and never read through (`layout_cache_use`).
+  dkey := unchecked bitcast(usize, deref(decls).data)
+  if _wgh_d != dkey or _wgh_dc != cnt {
+    _wgh_n = 0
+    mut i : usize = 0
+    while i < cnt {
+      d := deref(decl_at(Decl, rt::vec_get(deref(decls), i)))
+      if not d.is_fn and d.kind == DECL_KIND_VALUE and d.ret_tl == 0 and d.arity == 0 and d.name_len != 0 and expr_present(d.value) {
+        ## An immutable array has storage of the same cells; any other constant is inlined.
+        if ast::local_is_mut(src, d.name_start) or ex_is_array_lit(d.value) { wgh_walk(decls, src, d.value, true, a) }
+      }
+      i = i + 1
+    }
+    _wgh_d = dkey
+    _wgh_dc = cnt
+  }
+  wgh_has(src, wgh_name(decls, src, s, n))
+}
+## #1992: is `[s, s+n)` a BYTE-tier struct of integer, `bool` and one-word fields only, with no layout
+## attribute — the shape the x86_64 data emitter lays down as its Types §6.1 image?
+global_flat_byte_shape := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  if not layout_kind_is_byte(layout_kind(decls, src, s, n, a)) { return false }
+  di := struct_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  if d.is_generic { return false }
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if std_direct_scalar_byte_width(src, fd.ts, fd.tl) == 0 { return false }
+        if scalar_name_is_float(src, fd.ts, fd.tl) { return false }
+        if field_align_attr(src, fd.ns) >= 0 or field_offset_attr(src, fd.ns) >= 0 or field_endian_attr(src, fd.ns) >= 0 { return false }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+## #1992: does a module global of struct `[s, s+n)` hold the type's Types §6.1 image on x86_64, one layout
+## for its data cells, `g.f`, `ptr(g.f)`, a copy of `g` and a pointer to it? Not while another global holds
+## the type at the word places: a pointer does not say which of the two it points at.
+pub global_byte_image := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  global_flat_byte_shape(decls, src, s, n, a) and not byte_struct_word_held(decls, src, s, n, a)
 }
 ## Is `v` a compile-time SCALAR literal (a number or a bool), and what is its value? The two are
 ## separate because a value of 0 is indistinguishable from "not a literal" in the second answer.

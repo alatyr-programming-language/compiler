@@ -473,10 +473,17 @@ its own (`ib_view_str_elem`), behind the bound check of any view index. An array
 store into such a view. A struct with a direct `[u8|i8|bits8; N]` field is laid out in the byte tier
 (`lower_layout::layout_kind`), and a `@packed` one byte by byte; the builder now lays out both as locals,
 with an array of 1-byte elements (`[bool; N]` too) at stride 1 (Types §6.4) and a
-struct child only when it is word-granular, so that its word and byte layouts coincide. A levered struct
-still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`, `ib_bx_addr_of`),
-except two whole copies of a BYTE-tier one: `deref(p)` read whole (#1998) and an immutable parameter, received
-as the address of the caller's §6.1 image and copied into a local (`ib_byte_param`, #2000).
+struct child only when it is word-granular, so that its word and byte layouts coincide. A `@packed`
+struct still never crosses a call, a result or a pointer (`CSigParamLevered`, `CSigResultLevered`,
+`ib_bx_addr_of`). A BYTE-tier one crosses wherever its §6.1 image does, on x86_64 alone (`ir::fn_byte_param`):
+`deref(p)` read whole (#1998); an immutable parameter, received as the address of the caller's image and
+copied into a local (`ib_byte_param`, #2000), and the argument of one; an `out` / `in out` parameter and
+`ptr(x)`, whose address is the caller's own place (`ib_byte_ref_ok`, #2456); and a module global. A
+global of integer, `bool` and one-word fields has the §6.1 image for every access
+(`lower_layout::global_byte_image`, #1790); while a global holds the type in an array, a struct or an enum,
+at a word per field, no pointer reaches the type (`EDerefWordGlobal`). Each field
+is read and stored at its own offset and width, never as a whole word: its neighbours share the word.
+As a result it is still refused.
 
 A store through a pointer expression takes its pointee from the declaration that spells it, else from the
 type sema recorded for the expression (`sema::sema_ptr_pointee`, #2391): `deref(f(x)) = v`, and a store
@@ -489,6 +496,17 @@ edits afterwards; the builder reads it in the copy the driver kept (`sema::set_c
 `<`, `<=`, `>` and `>=` over two `str` views (#2392, Stdlib appendix §2.6) are a loop to the first byte that
 differs, then one unsigned comparison: of those two bytes, or of the lengths when one view is a prefix of
 the other (`ib_bx_str_order`). A view of another element type is refused.
+
+Three more `str` values are built (#2457): a `match` with `str` arms (`ib_view_match`), which fills one pair
+through the arm taken; the `str` or number field of an immutable module struct, which is its literal
+(`ib_const_field`, Comptime §1.1), and so is an immutable `str` module value (`ib_const_str`); and an element of an unannotated local array of `str` literals (`BdStrs`),
+16-byte pairs under the array's index check. Such an array is not a value elsewhere. An immutable scalar
+global whose value is an expression over literals is that folded value (`ib_lit_fold`), and a struct literal
+stores a run of `Option(ptr(T))` cells one pointer word each (`ib_cells_into`).
+
+An `if` expression in statement position is built as a statement whatever its branches' types are (#2458,
+Control Flow §4). The dot before a callee is a member dot only when it is not the second dot of a range
+(`0..f(n)`, `ib_after_dot`).
 
 A `mut` module array of `bool` is read and written like one of words (#2393): each element is a word that
 holds 0 or 1. So is a `mut` module array of `Option(ptr(T))` whose elements all start as `Option.None`

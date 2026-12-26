@@ -4607,6 +4607,14 @@ is_prelude_ns_var := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
+## Epic #1992: `is_prelude_ns_var`, asked where the locals are known. A parameter or local named like a
+## prelude namespace (`target : str`) shadows it (Declarations §6), so `target.ptr` is then a field of
+## that value: it is checked, and its type recorded, like any other.
+sema_is_prelude_ns := fn(e : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> bool {
+  if not is_prelude_ns_var(e, src) { return false }
+  v := expr_var_span(e)
+  nloc == 0 or not local_in(locals, nloc, src, v.s, v.n)
+}
 ## Is the name [s, s+n) declared among the first `upto` bindings (the prefix in scope)?
 declared := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize) -> bool {
   mut i := sni_first(decls, src, s, n)
@@ -7532,9 +7540,10 @@ sema_call_fn_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : us
   nm := lower_layout::name_tail(src, cs, cl)
   if qh.n == 0 {
     r := sema_call_fn_scan_in(decls, src, nm.s, nm.n, false, 0, 0)
-    bc := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r)
-    sema_cf_note(e, cs, cl, bc.fns.hits, bc.fns.last)
-    return bc.fns
+    mut via := sema_gref_direct()
+    bf := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r, via)
+    sema_cf_note(e, cs, cl, bf.hits, bf.last)
+    return bf
   }
   q := sema_call_fn_scan_qual(decls, src, nm.s, nm.n, qh.s, qh.n)
   sema_cf_note(e, cs, cl, q.hits, q.last)
@@ -7570,10 +7579,12 @@ sema_call_renames_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize,
   if qh.n != 0 { return false }
   nm := lower_layout::name_tail(src, cs, cl)
   r := sema_call_fn_scan_in(decls, src, nm.s, nm.n, false, 0, 0)
-  bc := sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r)
-  if not bc.via.qual or streq(src, bc.via.ns, bc.via.nl, nm.s, nm.n) { return false }
+  mut via := sema_gref_direct()
+  fns : SemaCallFns = sema_bare_call_scan(decls, src, cs, nm.s, nm.n, r, via)
+  if not via.qual or streq(src, via.ns, via.nl, nm.s, nm.n) { return false }
   mut gen := false
-  match bc.fns.last {
+  last : Option(usize) = fns.last
+  match last {
     Some(i) => { gen = deref(decl_get(decls, i)).is_generic }
     None => {}
   }
@@ -7627,14 +7638,13 @@ sema_call_fn_scan_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl :
 ## `W` receiver: 241 on x86_64, a trap on the twins, depending on which module sorted first.
 ## No candidate on the caller's chain, or a caller the span cannot place, keeps `all`, the historical
 ## name rule. A single candidate needs no ranking, which keeps the module walk off the common path,
-## unless a module aliases the name (`f := M::g` may shadow the one `f`, #1915). `via` is the binding
-## the call reads its fns through, `qual` false when it names declarations directly.
-SemaBareCall := struct { fns : SemaCallFns, via : SemaGRef }
-sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : usize, nl : usize, all : SemaCallFns) -> SemaBareCall {
-  direct := SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false)
-  if all.hits < 2 and not (all.hits == 1 and sema_name_aliased(decls, src, ns, nl)) { return SemaBareCall(fns = all, via = direct) }
+## unless a module aliases the name (`f := M::g` may shadow the one `f`, #1915). `via`, which the
+## caller passes as `sema_gref_direct()`, becomes the binding the call reads its fns through.
+sema_gref_direct := fn() -> SemaGRef { SemaGRef(ms = 0, ml = 0, ns = 0, nl = 0, qual = false) }
+sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : usize, nl : usize, all : SemaCallFns, in out via : SemaGRef) -> SemaCallFns {
+  if all.hits < 2 and not (all.hits == 1 and sema_name_aliased(decls, src, ns, nl)) { return all }
   wm := sema_span_module(decls, src, cs)
-  if not wm.found { return SemaBareCall(fns = all, via = direct) }
+  if not wm.found { return all }
   mut best : i64 = 0 - 1
   mut hits : usize = 0
   mut last : Option(usize) = Option(usize).None
@@ -7670,10 +7680,15 @@ sema_bare_call_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ns : 
   bg := sema_shadowing_binding(decls, src, ns, nl, wm.s, wm.n, chain)
   if bg.qual {
     bf := sema_call_fn_scan_qual(decls, src, bg.ns, bg.nl, bg.ms, bg.ml)
-    return SemaBareCall(fns = bf, via = bg)
+    via.ms = bg.ms
+    via.ml = bg.ml
+    via.ns = bg.ns
+    via.nl = bg.nl
+    via.qual = bg.qual
+    return bf
   }
-  if best < 0 { return SemaBareCall(fns = all, via = direct) }
-  SemaBareCall(fns = SemaCallFns(hits = hits, last = last), via = direct)
+  if best < 0 { return all }
+  SemaCallFns(hits = hits, last = last)
 }
 ## #1915 — whether some module binds the name `[ns, nl)` by a named alias (`f := M::g`). Its hash
 ## bucket only.
@@ -8862,7 +8877,7 @@ sema_struct_owner_span := fn(base : ptr(Expr), decls : ptr(rt::Vec), upto : usiz
 ## The prelude namespaces are skipped for the same reason `sema_field_name_missing` skips them:
 ## `Ordering.acquire` / `Arch.x86_64` are type/associated accesses, not value reads.
 sema_enum_owner_field_err := fn(base : ptr(Expr), fs : usize, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize) -> CheckErr {
-  if is_prelude_ns_var(base, src) { return 0 }
+  if sema_is_prelude_ns(base, src, locals, nloc) { return 0 }
   bt := value_agg_ty(base, decls, upto, src, locals, nloc)
   if not kind_is_enum(bt.kind) { return 0 }
   ## A RAW UNION shares `kind == 3` — and therefore tag 4 — with an enum in this front end, and a
@@ -8889,7 +8904,7 @@ sema_enum_owner_field_err := fn(base : ptr(Expr), fs : usize, decls : ptr(rt::Ve
 ## of an unannotated local is never the evidence: it reads `TyInt` for a user-operator result or a `u128`
 ## value as well as for `x := 3` (#703 census: 24 such rows in test/, all legal); its value type does not.
 sema_scalar_owner_field_err := fn(base : ptr(Expr), fs : usize, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize) -> CheckErr {
-  if is_prelude_ns_var(base, src) { return 0 }
+  if sema_is_prelude_ns(base, src, locals, nloc) { return 0 }
   bv := expr_var_span(base)
   if bv.n == 0 or not sema_name_owner_is_scalar(decls, upto, src, locals, nloc, bv.s, bv.n) { return 0 }
   scalar_field_access_err(fs)
@@ -8899,7 +8914,7 @@ sema_scalar_owner_field_err := fn(base : ptr(Expr), fs : usize, decls : ptr(rt::
 ## from the bracket `x[i]` by the `.` the source holds right after the owner's name; the bracket form on
 ## a scalar is Types §6.4's question, not this one. Located at the position `N`.
 sema_scalar_owner_tuple_pos_err := fn(base : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize) -> CheckErr {
-  if is_prelude_ns_var(base, src) { return 0 }
+  if sema_is_prelude_ns(base, src, locals, nloc) { return 0 }
   bv := expr_var_span(base)
   if bv.n == 0 or str_at((src + bv.s + bv.n), 1) != "." { return 0 }
   if not sema_name_owner_is_scalar(decls, upto, src, locals, nloc, bv.s, bv.n) { return 0 }
@@ -8987,7 +9002,7 @@ sema_ann_is_fn_type := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## checked type, which answers UNKNOWN for a code address and is why the read reached lower and
 ## fabricated a word.
 sema_fnval_owner_field_err := fn(base : ptr(Expr), fs : usize, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> CheckErr {
-  if is_prelude_ns_var(base, src) { return 0 }
+  if sema_is_prelude_ns(base, src, locals, nloc) { return 0 }
   if not sema_expr_is_fn_value(base, decls, upto, src, locals, nloc, a) { return 0 }
   fnval_field_access_err(fs)
 }
@@ -8995,7 +9010,7 @@ sema_fnval_owner_field_err := fn(base : ptr(Expr), fs : usize, decls : ptr(rt::V
 ## source holds right after the owner's name (Types §6.1 gives `.N` to tuples ONLY). The owner's last
 ## name is a `Var`'s own span or, for a function-typed field `s.h.0`, the field's span.
 sema_fnval_owner_tuple_pos_err := fn(base : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> CheckErr {
-  if is_prelude_ns_var(base, src) { return 0 }
+  if sema_is_prelude_ns(base, src, locals, nloc) { return 0 }
   mut bv := expr_var_span(base)
   if bv.n == 0 { bv = expr_field_span(base) }
   if bv.n == 0 or str_at((src + bv.s + bv.n), 1) != "." { return 0 }
@@ -9128,7 +9143,7 @@ sema_name_owner_is_numeric := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u
 ## checker does not surface. A truthy owner — `bool`, or anything with an `is_true` protocol — is not
 ## numeric and stays accepted.
 sema_numeric_condition_err := fn(c : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize) -> CheckErr {
-  if is_prelude_ns_var(c, src) { return 0 }
+  if sema_is_prelude_ns(c, src, locals, nloc) { return 0 }
   cv := expr_var_span(c)
   if cv.n == 0 { return 0 }
   if not sema_name_owner_is_numeric(decls, upto, src, locals, nloc, cv.s, cv.n) { return 0 }
@@ -9139,7 +9154,7 @@ sema_numeric_condition_err := fn(c : ptr(Expr), decls : ptr(rt::Vec), upto : usi
 ## unknown-owner accesses tolerant, because their associated/pointer layouts are outside this bounded
 ## sema slice and existing lowering remains authoritative there.
 sema_field_name_missing := fn(base : ptr(Expr), fs : usize, fl : usize, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> bool {
-  if is_prelude_ns_var(base, src) { return false }
+  if sema_is_prelude_ns(base, src, locals, nloc) { return false }
   owner := sema_struct_owner_span(base, decls, upto, src, locals, nloc, a)
   if owner.n == 0 { return false }
   sema_field_ann_span(decls, upto, src, owner.s, owner.n, fs, fl, a).n == 0
@@ -10924,7 +10939,7 @@ expr_statement_has_unbound_m := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : u
       ## A type/namespace field (`str.size()`, `Ordering.acquire`, `typeinfo(T).fields`) is not a
       ## runtime read of the base name. Known user-struct fields still go through the field-name fence.
       bv := expr_var_span(base)
-      if not is_prelude_ns_var(base, src) and not (bv.n != 0 and type_name_known(decls, src, bv.s, bv.n)) {
+      if not sema_is_prelude_ns(base, src, locals, nloc) and not (bv.n != 0 and type_name_known(decls, src, bv.s, bv.n)) {
         bad = expr_statement_has_unbound_m(base, decls, upto, src, a, locals, nloc, fldck)
       }
       ## Issue #693 — the ENUM-OWNER refusal is deliberately NOT gated on `fldck`. That flag narrows
@@ -11148,7 +11163,7 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
     }
     Expr::Field(base, fs, fl) => {
       mut bad := false
-      if not is_prelude_ns_var(base, src) { bad = expr_has_unbound(base, decls, upto, src, a, locals, nloc) }
+      if not sema_is_prelude_ns(base, src, locals, nloc) { bad = expr_has_unbound(base, decls, upto, src, a, locals, nloc) }
       ## Issue #693 — the same enum-owner refusal on the full walk. Both walks reach `Expr::Field`
       ## from different callers and neither subsumes the other.
       sfe := sema_scalar_owner_field_err(base, fs, decls, upto, src, locals, nloc)
@@ -11851,6 +11866,8 @@ sema_vty_global := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
       if unchecked bitcast(usize, d.value) == 0 { return ir::vty_unknown() }
       r : ir::VTy = sema_sty_get(d.value)
       if ir::vty_is_lit(r) or (not ir::vty_known(r) and sema_expr_is_num(d.value)) { return ir::vty_s(8) }
+      ## a value declared below the function that reads it has no record yet: a `bool` literal is a `bool`
+      if not ir::vty_known(r) and expr_is_bool_lit(d.value) { return ir::vty_bool() }
       r
     }
     None => { ir::vty_unknown() }
@@ -11861,6 +11878,16 @@ sema_expr_is_num := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Num(v, s, n) => { true }
     Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## Is `e` a `bool` literal?
+expr_is_bool_lit := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::BoolLit(x) => { true }
+    Expr::Num | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => { false }
@@ -12332,10 +12359,12 @@ sema_vty_shape := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ir::
   }
 }
 ## The arms of a value `match` have one type (the checker agreed them): the first arm value sema typed
-## an integer, which a literal arm takes (Types §2.3), else literal-only when every typed arm is.
+## an integer, which a literal arm takes (Types §2.3), else literal-only when every typed arm is, else
+## `bool` when every arm value is one.
 sema_vty_arms := fn(mh : Option(ptr(mut Arm))) -> ir::VTy {
   mut res : ir::VTy = ir::vty_unknown()
   mut all_lit := true
+  mut all_bool := true
   mut any := false
   mut arm : Option(ptr(mut Arm)) = mh
   loop {
@@ -12347,6 +12376,7 @@ sema_vty_arms := fn(mh : Option(ptr(mut Arm))) -> ir::VTy {
           bt : ir::VTy = sema_vty_child(am.body)
           if ir::vty_is_int(bt) and not ir::vty_is_int(res) { res = bt }
           if not ir::vty_is_lit(bt) { all_lit = false }
+          if not ir::vty_is_bool(bt) { all_bool = false }
           any = true
         }
         arm = am.next
@@ -12359,6 +12389,7 @@ sema_vty_arms := fn(mh : Option(ptr(mut Arm))) -> ir::VTy {
     return res
   }
   if any and all_lit { return ir::vty_lit() }
+  if any and all_bool { return ir::vty_bool() }
   ir::vty_unknown()
 }
 ## A context gives a value `match` the type `t`: each literal-only arm value takes it.
@@ -12488,6 +12519,7 @@ sema_vty_join := fn(th : ptr(Expr), el : ptr(Expr)) -> ir::VTy {
     return et
   }
   if ir::vty_is_lit(tt) and ir::vty_is_lit(et) { return ir::vty_lit() }
+  if ir::vty_is_bool(tt) and ir::vty_is_bool(et) { return ir::vty_bool() }
   ir::vty_unknown()
 }
 ## A range's variable has the bounds' one type (a literal bound takes the other's). Two literal bounds
@@ -14691,8 +14723,8 @@ check_expr_core := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
     ## docs/ir.md §3.8 item 7 — a records walk of comptime-shaped code answers the query but leaves
     ## the tree as lower will see it: lower answers it per iteration and per instance.
     if SEMA_CT_RECORDING { }
-    else if qok0 { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(true) }
-    else { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(false) }
+    else if qok0 { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(1) }
+    else { deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.BoolLit(0) }
     return Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyBool, ns = 0, nl = 0))
   }
   ## Resolve a LOCAL `Var`'s type BEFORE the big `match deref(e)` below — that match uses the bound-deref
@@ -15520,7 +15552,7 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       ## a PRELUDE namespace/enum-type base (`Ordering.acquire`, `Arch.x86_64`, …) is a type/associated
       ## access, not a value — its type is opaque (tag 0, accepted). Without this `check` rejects every
       ## valid `atomic`/`comptime`-arch program while `build` accepts it (check/build parity, §1 item 5).
-      if is_prelude_ns_var(base, src) { pu := Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyUnknown, ns = 0, nl = 0)); return pu }
+      if sema_is_prelude_ns(base, src, locals, nloc) { pu := Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyUnknown, ns = 0, nl = 0)); return pu }
       ## #726 / #752 — the base's NAME is read below (`type_decl_index`). Under the 0.2.3 seed
       ## `x := check_expr(…)?` delivered only the carrier's first word, so `tb.ns`/`tb.nl` were frame
       ## garbage and the first run of this arm died with SIGSEGV on 40 corpus programs; the explicit
@@ -17603,7 +17635,7 @@ expr_unbound_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src :
       r4
     }
     Expr::Field(base3, fs3, fl3) => {
-      if is_prelude_ns_var(base3, src) { 0 } else { expr_unbound_span(base3, decls, upto, src, a, locals, nloc) }
+      if sema_is_prelude_ns(base3, src, locals, nloc) { 0 } else { expr_unbound_span(base3, decls, upto, src, a, locals, nloc) }
     }
     Expr::AddrOf(p0) => { expr_unbound_span(p0, decls, upto, src, a, locals, nloc) }
     Expr::Deref(p1) => { expr_unbound_span(p1, decls, upto, src, a, locals, nloc) }
@@ -25474,22 +25506,22 @@ sema_vis_all_bodies := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::A
         mut pp := d.params_head
         loop { match pp { Some(ppq) => { pm := deref(param_p(ppq)); sema_collect_name(ptr(locals), src, pm.ns, pm.nl); pp = pm.next }; None => { break } } }
         sema_collect_stmts(d.body_stmts, ptr(locals), src, a)
-        vr0 := sema_vis_stmts(d.body_stmts, decls, src, d.mod_start, d.mod_len, ptr(locals), deref(locals).len, a)
+        vr0 := sema_vis_stmts(d.body_stmts, decls, src, d.mod_start, d.mod_len, ptr(locals), locals.len, a)
         if vr0 != 0 { return sema_visibility_err(vr0) }
         ## Package-owned nested modules normally share the `__` spelling used by ambient library
         ## modules, so the ordinary checker intentionally skips them here. They still need this
         ## narrow direct wrapper-sink fence: the source-only locals table is sufficient because the
         ## return query resolves only direct calls and the owning module, not inferred local types.
         if sema_module_in_package(src, d.mod_start, d.mod_len) {
-          wret0 := sema_wrapper_payload_returns_err(d.body_stmts, d.ret_ts, d.ret_tl, decls, cnt, src, ptr(locals), deref(locals).len, a)
+          wret0 := sema_wrapper_payload_returns_err(d.body_stmts, d.ret_ts, d.ret_tl, decls, cnt, src, ptr(locals), locals.len, a)
           if wret0 != 0 { return wret0 }
           if d.kind == 1 and not expr_is_no_tail(d.value) {
-            wtail0 := sema_wrapper_payload_sink_err(d.value, decls, cnt, src, ptr(locals), deref(locals).len, d.ret_ts, d.ret_tl, a)
+            wtail0 := sema_wrapper_payload_sink_err(d.value, decls, cnt, src, ptr(locals), locals.len, d.ret_ts, d.ret_tl, a)
             if wtail0 != 0 { return wtail0 }
           }
         }
         if unchecked bitcast(usize, d.value) != 0 {
-          vr1 := sema_vis_expr(d.value, decls, src, d.mod_start, d.mod_len, ptr(locals), deref(locals).len, a)
+          vr1 := sema_vis_expr(d.value, decls, src, d.mod_start, d.mod_len, ptr(locals), locals.len, a)
           if vr1 != 0 { return sema_visibility_err(vr1) }
         }
       } else if d.kind == 0 and unchecked bitcast(usize, d.value) != 0 {

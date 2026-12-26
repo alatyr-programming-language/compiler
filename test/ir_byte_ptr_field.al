@@ -1,8 +1,8 @@
 ## #2237: a scalar field of a BYTE-tier struct (`lower_layout::layout_kind`), read through a pointer: by a
 ## pointer name, and through `deref` of a name and of a call. `S` holds a byte array, and `E` has the shape
 ## of the compiler's `SlotEntry`. The narrow fields of `S` share a word (Types §6.1), so a read at a word
-## offset, or a word wide, answers another value. `ptr(s)` of such a local is not built, so `main` is
-## legacy: it writes the image the IR readers read.
+## offset, or a word wide, answers another value. Since #2456 `ptr(s)` of such a local is built too, so
+## `main` writes the image from the IR.
 S := struct { a : u64, k : u8, f : bool, h : i16, w : i32, z : u64, t : [u8; 3], g : bool }
 E := struct { ns : usize, nl : usize, off : usize, sns : usize, snl : usize, ek : u8, st : usize, eek : u8, r : bool, ms : usize, ml : usize, ps : usize, pl : usize, ip : bool }
 rk := fn(p : ptr(S)) -> u8 { deref(p).k }

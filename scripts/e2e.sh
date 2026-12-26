@@ -8315,6 +8315,65 @@ EOF
   run deref_store_branch 42
   legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
 }
+## #1992: a narrow struct in a module global, in the forms the legacy emitter keeps or answers wrongly (it
+## hands an `in out` parameter a copy of a global).
+ir_byte_tier_global_held_test() {
+  local d="$T/ir_byte_tier_global_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_byte_tier_global_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_byte_tier_global_held.al" <<'EOF'
+## #1992 — a struct with narrow fields that a module global holds as an array element. x86_64 lays an
+## element out a word per field, so a store through a pointer to one must land where the direct read looks,
+## and a global `ONE` of the same type keeps those places too: a pointer does not say which it points at.
+## expect: run 42
+E := struct { a : u8, b : u8, c : u8 }
+mut ARR := [E(a = 1, b = 2, c = 3)]
+mut ONE := E(a = 4, b = 5, c = 6)
+eset := fn(p : ptr(mut E), v : u8) { p.b = v }
+main := fn() -> i32 {
+  eset(ptr(mut ARR[0]), 40)
+  if ARR[0].a != 1 or ARR[0].b != 40 or ARR[0].c != 3 { return 1 }
+  eset(ptr(mut ONE), 38)
+  if ONE.a != 4 or ONE.b != 38 or ONE.c != 6 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_byte_tier_global_inout.al" <<'EOF'
+## Functions §2.3: an `in out` argument is the global's own place; a whole store writes every field.
+## expect: run 42
+S := struct { a : u8, b : u8, c : u16, d : u32 }
+mut G := S(a = 1, b = 2, c = 3, d = 4)
+place := fn(in out s : S) { s.c = s.c + 1; s.b = 9 }
+bound := fn() { place(G) }
+half := fn(p : ptr(mut u16)) { deref(p) = 500 }
+C := struct { t : i8, on : bool, u : i16, v : i32, w : u64 }
+mut NV := C(t = -5, on = true, u = -300, v = -70000, w = 9)
+neg := fn(p : ptr(mut C)) { p.u = -2; p.on = false }
+## An `Option(u8)` field keeps `P` at a word per field, for the pointer too.
+P := struct { a : Option(u8), b : u8, c : u16 }
+mut OP := P(a = Option(u8).Some(3), b = 4, c = 5)
+opt := fn(p : ptr(mut P), v : u8) { p.b = v }
+main := fn() -> i32 {
+  bound()
+  if G.a != 1 or G.b != 9 or G.c != 4 or G.d != 4 { return 1 }
+  G = S(a = 250, b = 251, c = 65000, d = 4000000000)
+  if G.a != 250 or G.b != 251 or G.c != 65000 or G.d != 4000000000 { return 2 }
+  half(ptr(mut G.c))
+  if G.b != 251 or G.c != 500 or G.d != 4000000000 { return 3 }
+  if NV.t != -5 or not NV.on or NV.u != -300 or NV.v != -70000 or NV.w != 9 { return 7 }
+  neg(ptr(mut NV))
+  if NV.t != -5 or NV.on or NV.u != -2 or NV.v != -70000 or NV.w != 9 { return 8 }
+  opt(ptr(mut OP), 7)
+  if OP.b != 7 or OP.c != 5 { return 4 }
+  oa : Option(u8) = OP.a
+  match oa { Some(v) => { if v != 3 { return 5 } }; None => { return 6 } }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_x86 ir_byte_tier_global_held 42
+  run_x86 ir_byte_tier_global_inout 42
+}
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -16524,7 +16583,7 @@ check_ir_took ir_global_folded_read cur by_match by_init by_arg typed_none shado
 ## #1998: `deref(p)` read whole of a BYTE-tier struct pointee (Types §6.1) — a copy of its §6.1 image; x86_64
 ## selects each reader. The twins keep them legacy and trap at `ptr(mut s)` (#1188, its existing rows).
 run_x86 ir37_ptr_byte_tier 42
-check_ir_took ir37_ptr_byte_tier whole wk
+check_ir_took ir37_ptr_byte_tier put chk whole wk main
 ## #1862: a pointer-to-pointer `bitcast` is the operand's word. The value rides the fixture's `## expect:`
 ## on all four backends; this row asserts the functions are the IR's on x86_64.
 check_ir_took ir_bitcast_ptr_ptr as_byte as_word as_rec same main
@@ -16574,9 +16633,10 @@ run ir_enum_sret 42
 check_ir_took ir_enum_sret mk wide fwd rd
 run ir_global_word_cells 42
 check_ir_took ir_global_word_cells gget gput gbump set clear fromp keep back step
-## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1); `main` stays legacy.
+## #2237: a scalar field of a BYTE-tier struct read through a pointer (Types §6.1).
 run ir_byte_ptr_field 42
-check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei
+check_ir_took ir_byte_ptr_field rk rf rh rw rz rg same rcall ek en ei main
+ir_cross ir_byte_ptr_field 42 main
 ## #2238: `deref(<pointer expression>)` as a place (Memory §1.6); the parent crashed in it on x86_64.
 run ir_deref_expr_place 42
 check_ir_took ir_deref_expr_place take tfield tinout step next1 next2 sum val main
@@ -16645,7 +16705,45 @@ check_ir_took ir_struct_str_result bounds row scan last_of wide low span named f
 ir_cross ir_struct_str_result 42 bounds row scan
 ir_cross ir_struct_str_result 42 wide low span named
 run_x86 ir_byte_tier_param 42
-check_ir_took ir_byte_tier_param get gk
+check_ir_took ir_byte_tier_param get gk fwd main
+ir_cross ir_byte_tier_param 42 main
+ir_cross ir_byte_tier_param 42 fwd
+ir_cross ir_byte_tier_param 42 get gk
+## #2456: a BYTE-tier struct reached by its place (Types §6.1, Functions §2.1). Both emitters store
+## `p.f = v` at the field's own bytes (#1790).
+run_x86 ir_byte_tier_place 42
+check_ir_took ir_byte_tier_place gset gget put adopt mod fwd taken main
+ir_cross ir_byte_tier_place 42 mod gset taken
+ir_cross ir_byte_tier_place 42 fwd gget
+ir_cross ir_byte_tier_place 42 put adopt
+ir_cross ir_byte_tier_place 42 main
+## #1992, #1790: a `mut` global of such a struct is one place for a pointer to it and a direct access.
+run_x86 ir_byte_tier_global 42
+check_ir_took ir_byte_tier_global arrow through seen direct more wide copied main
+ir_cross ir_byte_tier_global 42 arrow
+ir_cross ir_byte_tier_global 42 through seen
+ir_cross ir_byte_tier_global 42 direct wide
+ir_cross ir_byte_tier_global 42 main
+ir_byte_tier_global_held_test
+## #2457: a `str` from a `match`, a constant struct's field and an array of `str`; its index check; a run
+## of `Option(ptr(T))` cells in a struct literal. `verlen` is not crossed: legacy reads a length of 0.
+run_x86 ir_str_values 42
+check_ir_took ir_str_values cname clen ver verlen pick last help kname same main
+ir_cross ir_str_values 42 ver pick last
+ir_cross ir_str_values 42 kname
+ir_cross ir_str_values 42 main
+run_x86 ir_str_array_bound 132
+check_ir_took ir_str_array_bound pick main
+run_x86 ir_folded_cells_lit 42
+check_ir_took ir_folded_cells_lit total fill main
+ir_cross ir_folded_cells_lit 42 total
+ir_cross ir_folded_cells_lit 42 fill
+ir_cross ir_folded_cells_lit 42 main
+## #2458: valid statement, range and constant forms, and a binding that shadows a prelude namespace.
+run ir_stmt_forms 42
+check_ir_took ir_stmt_forms note bump mix nest count upto lowest early set main
+run_x86 ir_prelude_name_shadow 42
+check_ir_took ir_prelude_name_shadow width first total local main
 ## #2056 (OP-13): a store evaluates its place first — `deref(pl()) = rv()` runs `pl` before `rv`, and
 ## `xs[k].f = side()` traps on `k` before `side()` runs. `G[i] = v` is `check_ir_store_global`.
 run op13_store_order 15
@@ -19468,10 +19566,16 @@ run_x86 ir_option_ptr_try 42
 # #1497 / Declarations §5+§6.1 — after the block that declared a local `C` closes, `C.k` is the module
 # constant's field again. `lower::slot_declared_before` asked only whether the slot was declared EARLIER,
 # not whether its block was still open, so the read took the dead local's slot. Fails on the parent
-# (#1502's tip) with 5 (case 1, class 1: the dead local's 50 where 7 is due). x86_64 only: aarch64,
-# riscv64 and wasm trap on the block-local declaration (#1502's fail-loud stub; wasm's own #1496 trap
-# follows it), known deviations.
-run_x86 issue1497_block_scoped_shadow_const 99
+# (#1502's tip) with 5 (case 1, class 1: the dead local's 50 where 7 is due). aarch64 and riscv64
+# answer since #2457, which folds the constant's field; wasm traps on case 13 (#1505), a known deviation.
+run issue1497_block_scoped_shadow_const 99
+run_a64 issue1497_block_scoped_shadow_const 99
+run_rv64 issue1497_block_scoped_shadow_const 99
+## #1505: an enum literal argument with a struct payload. wasm traps on the payload's field read (known
+## deviation); it answered the initial value of `r` before.
+run issue1505_enum_literal_struct_payload 42
+run_a64 issue1505_enum_literal_struct_payload 42
+run_rv64 issue1505_enum_literal_struct_payload 42
 run alloc_with_elision 42
 ## MEM-5 nested lexical allocator scope: omitted `with_capacity` follows inner ambient, then restores
 ## outer ambient; an explicit `ptr(outer)` remains explicit even inside the nested scope.
@@ -20855,6 +20959,9 @@ run issue966_enum_payload_literal_ctx 2
 ## literal's element type, a type parameter's argument, a union member's type, and the native signed
 ## default in a `print` hole. Each was an unsigned subtraction that borrowed and trapped.
 run accept_literal_ctx_module_const 42
+run_a64 accept_literal_ctx_module_const 42
+run_rv64 accept_literal_ctx_module_const 42
+run_wat accept_literal_ctx_module_const 42
 run accept_literal_ctx_conversion 42
 run_a64 accept_literal_ctx_conversion 42
 run_rv64 accept_literal_ctx_conversion 42
