@@ -8862,6 +8862,127 @@ EOF
   local E2E_TEST="$d"
   run_x86 wide_enum_parameter_match 42
 }
+## Functions §7.1: `print("…{}…", args…)` is built by the shared IR, one library call per literal run and per
+## hole. Each program prints the bytes written here and answers 42; `main` with a float local stays on the
+## legacy emitter and has to print the same, except after an escape, where the legacy expansion loses the hole.
+_print_template_row() { # dir, name, functions the IR selects, output as printf spells it, compare legacy (1)
+  local d="$1" n="$2" v fnn got
+  printf "$4" > "$d/$n.want"
+  sed 's/^main := fn() -> u64 {$/&\n  zz : f64 = 1.0\n  if zz != 1.0 { return 9 }/' "$d/$n.al" > "$d/${n}_legacy.al"
+  for v in "$n" "${n}_legacy"; do
+    if [ "$v" != "$n" ] && [ "$5" != 1 ]; then continue; fi
+    "$CC" -o "$d/$v.out" "$d/$v.al" >/dev/null 2>&1 || { echo "FAIL print_template $v: compile/link"; fail=1; return; }
+    _e2e_exec_capture "$d/$v.got" "$d/$v.out"; got=$?
+    if _e2e_runtime_failure "print_template $v" "$got"; then return; fi
+    if [ "$got" != 42 ]; then echo "FAIL print_template $v: got $got want 42"; fail=1; return; fi
+    cmp -s "$d/$n.want" "$d/$v.got" || { echo "FAIL print_template $v: stdout"; fail=1; return; }
+  done
+  "$CC" x86-ir "$d/$n.al" 96> "$d/$n.rows" >/dev/null 2>&1
+  for fnn in $3; do
+    if ! grep '^#x86fn ir plain ' "$d/$n.rows" | grep -qF " $n::$fnn"; then
+      echo "FAIL print_template $n: $fnn was not selected from the IR"; fail=1; return
+    fi
+  done
+  echo "ok   print_template $n: 42"
+}
+print_template_ir_held_test() {
+  local d="$T/print_template_ir_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL print_template_ir_held_test: scratch"; fail=1; return; }
+  cat > "$d/effects.al" <<'EOF'
+step := fn(in out n : u64) -> u64 {
+  print("<{}>", n)
+  n = n + 1
+  n
+}
+main := fn() -> u64 {
+  mut n : u64 = 4
+  print("a {} b {} c {}\n", step(n), step(n), n)
+  if n == 6 { 42 } else { 1 }
+}
+## expect: run 42
+EOF
+  cat > "$d/braces.al" <<'EOF'
+main := fn() -> u64 {
+  x : u64 = 7
+  print("{{{}}} {{}} }}{{ {}{}\n", x, x + 1, "s")
+  print("no holes\n")
+  print("{{\n")
+  print("")
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/kinds.al" <<'EOF'
+P := struct { x : u64, y : i32 }
+Br := brand(u64)
+f := fn(n : u32) -> i16 { i16(n) }
+ids := fn(s : str) -> str { s }
+main := fn() -> u64 {
+  v : u8 = 200
+  k := 12
+  s : str = "str"
+  xs : [u32; 3] = [7, 8, 9]
+  p := P(x = 3, y = -4)
+  b : Br = Br(5)
+  n : i32 = -7
+  u : u64 = 18446744073709551615
+  c : char = 'z'
+  print("{} {} {} {} {} {}\n", v, k, s, xs[1], p.x, p.y)
+  print("{} {} {} {} {} {}\n", f(6), b, ids("q"), "lit", 5, -4)
+  print("{} {} {} {} {} {}\n", v + 1, k + 1, n, n * 2, u, c)
+  print("{}\n", u64(v))
+  for i in 0..3 { print("{},", i) }
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/tail.al" <<'EOF'
+hi := fn(n : u64) { print("hi {}\n", n) }
+show := fn(T : type, v : T) { print("[{}]\n", v) }
+main := fn() -> u64 {
+  hi(3)
+  show(u64, 9)
+  show(i32, -2)
+  42
+}
+## expect: run 42
+EOF
+  cat > "$d/own.al" <<'EOF'
+print := fn(s : str, n : u64) -> u64 { std::io::print(s); n + 1 }
+main := fn() -> u64 {
+  r := print("own {}\n", 41)
+  print("{{}}\n", 1)
+  r
+}
+## expect: run 42
+EOF
+  cat > "$d/local.al" <<'EOF'
+say := fn(s : str, n : u64) -> u64 { std::io::print(s); n + 2 }
+main := fn() -> u64 {
+  print := say
+  r := print("local {}\n", 40)
+  r
+}
+## expect: run 42
+EOF
+  cat > "$d/esc.al" <<'EOF'
+main := fn() -> u64 {
+  x : u64 = 7
+  print("a\tb{}\n", x)
+  print("\"{}\" \\{}\n", x, "s\n")
+  42
+}
+## expect: run 42
+EOF
+  _print_template_row "$d" effects 'step main' 'a <4>5 b <5>6 c 6\n' 1
+  _print_template_row "$d" braces 'main' '{7} {} }{ 8s\nno holes\n{\n' 1
+  _print_template_row "$d" kinds 'main' '200 12 str 8 3 -4\n6 5 q lit 5 -4\n201 13 -7 -14 18446744073709551615 z\n200\n0,1,2,' 1
+  _print_template_row "$d" tail 'hi main show[u64] show[i32]' 'hi 3\n[9]\n[-2]\n' 1
+  _print_template_row "$d" own 'print main' 'own {}\n{{}}\n' 1
+  _print_template_row "$d" local '' 'local {}\n' 1
+  _print_template_row "$d" esc 'main' 'a\tb7\n"7" \\s\n\n' 0
+}
 byte_array_address_held_test() {
   local d="$T/byte_array_address_held_test"
   rm -rf "$d"
@@ -14726,6 +14847,8 @@ byte_array_address_held_test
 omitted_targ_call_receiver_refused_held_test
 omitted_targ_call_receiver_held_test
 wide_enum_parameter_match_held_test
+## #2502: `print` with a `{}` template.
+print_template_ir_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A

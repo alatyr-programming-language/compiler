@@ -1478,7 +1478,7 @@ fn_param_count := fn(decls : ptr(rt::Vec), i : usize) -> usize {
 ##    template route there (it is what makes such a call render today).
 ## (A 3+-segment spelling like `std::fmt::print` never reaches here at all: `callee_variadic_idx`
 ## keys on `callee_name_span`, which splits at the FIRST `::`, so its tail is `fmt::print`.)
-variadic_print_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, na : usize, ms : usize, ml : usize, a : rt::Arena) -> i64 {
+pub variadic_print_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, na : usize, ms : usize, ml : usize, a : rt::Arena) -> i64 {
   vi := callee_variadic_idx(decls, src, cs, cl, ms, ml, a)
   if vi < 0 { return -1 }
   cp := driver::d_colon_pos(src, cs, cl)
@@ -2115,7 +2115,7 @@ hole_brand_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> CSp
 }
 ## A brand over `str`, `char` or `bool` has no renderer: `print_one` of the brand reads its word as a number, an
 ## address for `str` (#2418).
-hole_brand_no_render := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
+pub hole_brand_no_render := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> bool {
   if tn == 0 { return false }
   b := hole_type_base(decls, src, ts, tn)
   if not b.branded { return false }
@@ -34864,6 +34864,8 @@ mark_variadic_print_deps := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), 
     mark_lit(rb, decls, src, "print")
     mark_lit(rb, decls, src, "print_one_int")
     mark_lit(rb, decls, src, "print_one_float")
+    ## the shared IR writes an unsigned hole whose type has no spelling with it (`ir::build` `ib_print_hole`)
+    mark_lit(rb, decls, src, "print_uint")
   }
 }
 
