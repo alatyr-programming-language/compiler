@@ -375,6 +375,8 @@ sf_self_test() {
   _sf_case "plant: the value of a ? used inline" "$bd" "$hd" 1 "[try-inline]" "try-inline-ok:" || bad=1; np=$((np+1))
   hd="$t/p6"; _sf_plant "$bd" "$hd" 'pub e := fn(t : Tok) -> bool { 3 == t.kind }'
   _sf_case "plant: a literal on the left of a kind" "$bd" "$hd" 1 "[kind-literal]" || bad=1; np=$((np+1))
+  hd="$t/p6b"; _sf_plant "$bd" "$hd" 'pub e := fn(pc : PC) -> bool { kind_at(pc.toks, pc.idx + 1) == 3 }'
+  _sf_case "plant: the parser's token kind read by position" "$bd" "$hd" 1 "[kind-literal]" || bad=1; np=$((np+1))
   ## An `unchecked` inside the one-line body of an accessor is still counted: no line-start anchor.
   hd="$t/p7"; _sf_plant "$bd" "$hd" 'pub e := fn(h : usize) -> bool { mut r := false; if h > 1 { r = unchecked (h - 1 > 0) }; r }'
   _sf_case "plant: unchecked inline in a one-line accessor" "$bd" "$hd" 1 "[unchecked]" || bad=1; np=$((np+1))
