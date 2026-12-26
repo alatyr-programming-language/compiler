@@ -194,6 +194,14 @@ IbB := struct {
   ## How many `@inline` instances this body is substituted inside (`ib_inline_inst`); 0 for the function
   ## itself. A substituted body does not own the function's `ret`.
   inl : usize,
+  ## The `defer`s registered in the open scopes (`ib_defer_reg`), outermost first: the action's node, whether
+  ## it is a block, and the bindings, the `unchecked` state and the comptime names it was registered under.
+  dnode : ptr(mut WBuf), dblk : ptr(mut WBuf), dmark : ptr(mut WBuf), dunch : ptr(mut WBuf), dct : ptr(mut WBuf),
+  ## How many of them each open loop was entered with.
+  ldf : ptr(mut WBuf),
+  ## While an action is built (`ib_defer_run`): the bindings `[dhide, dhide_end)` were made after its `defer`,
+  ## so its names do not reach them.
+  drun : bool, dhide : usize, dhide_end : usize,
 }
 
 ## Record reads, copy-then-read (#792: an enum or bool field read straight through `deref(p)` is wrong
@@ -619,7 +627,8 @@ ib_lookup := fn(bp : ptr(mut IbB), s : usize, n : usize) -> IbBind {
   mut i := wb_len(bv.bnames)
   while i > 0 {
     i = i - 1
-    if wb_get(bv.blens, i) == n and streq(bv.src, wb_get(bv.bnames, i), n, s, n) {
+    hidden := bv.drun and i >= bv.dhide and i < bv.dhide_end
+    if not hidden and wb_get(bv.blens, i) == n and streq(bv.src, wb_get(bv.bnames, i), n, s, n) {
       w := wb_get(bv.bvregs, i)
       if wb_get(bv.bagg, i) == 1 { return IbBind.BdAgg(FrameId(w), wb_get(bv.bsd, i), wb_get(bv.bts, i), wb_get(bv.btn, i)) }
       if wb_get(bv.bagg, i) == 2 { return IbBind.BdRef(VRegId(w), wb_get(bv.bsd, i), wb_get(bv.bts, i), wb_get(bv.btn, i)) }
@@ -668,6 +677,7 @@ ib_loop_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, exit : LabelId, cont
   k1 := wb_push(bv.lexit, a, usize(exit))
   k2 := wb_push(bv.lcont, a, usize(cont))
   k3 := wb_push(bv.lbroken, a, 0)
+  k4 := wb_push(bv.ldf, a, wb_len(bv.dnode))
   match res {
     LrNone => { ib_loop_push_res(bp, a, IB_LRES_NONE, 0, 0, 0, 0) }
     LrVal(r) => { ib_loop_push_res(bp, a, IB_LRES_VAL, usize(r), 0, 0, 0) }
@@ -697,6 +707,7 @@ ib_loop_pop := fn(bp : ptr(mut IbB)) -> bool {
   ib_wb_cut(bv.lts, n)
   ib_wb_cut(bv.ltn, n)
   ib_wb_cut(bv.lbroken, n)
+  ib_wb_cut(bv.ldf, n)
   broken
 }
 ## The loop `depth` levels out (0 = innermost) — its index in the stack, when it exists.
@@ -6151,6 +6162,7 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
 ## tail position (1), its value moved into `res` (2), or its value returned as the function's result (3).
 ib_arm_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arm : Arm, md : u8, res : Option(VRegId), rk : IbKS, eo : Option(IbSt), fro : Option(FrameId)) {
   mark := ib_scope_mark(bp)
+  dm := ib_defer_mark(bp)
   match eo {
     Some(st) => {
       match fro {
@@ -6175,6 +6187,7 @@ ib_arm_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arm 
     if md == 1 { ib_bs_tail(bp, a, arm.body_stmts) }
     if md == 0 { ib_bs(bp, a, arm.body_stmts) }
   }
+  ib_defer_exit(bp, a, dm)
   ib_scope_drop(bp, mark)
 }
 ## The arm chain over scrutinee value (or tag) `sv`: `if c0 { … } else { if c1 { … } else { … } }`,
@@ -6540,9 +6553,12 @@ ib_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner
     ci.n = eb
     k2 := emit(ib_b_f(bp), a, ci)
   }
-  av := ib_addr_obj(bp, a, rf)
-  oav := o_vreg(av)
-  ri := e_ret(ib_b_f(bp), a, oav)
+  ## The returned value is whole before the deferred actions run (Control Flow §8.2, §9.3).
+  if ib_defer_all(bp, a) {
+    av := ib_addr_obj(bp, a, rf)
+    oav := o_vreg(av)
+    ri := e_ret(ib_b_f(bp), a, oav)
+  }
   ib_plain(bp, a, Op.OpEnd)
   ib_b_set_term(bp, false)
   Option(IbObj).Some(o)
@@ -10751,7 +10767,9 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
 ## Build the statement list at `h` in a scope of its own.
 ib_bs_block := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : Option(ptr(mut Stmt))) {
   mark := ib_scope_mark(bp)
+  dm := ib_defer_mark(bp)
   ib_bs(bp, a, h)
+  ib_defer_exit(bp, a, dm)
   ib_scope_drop(bp, mark)
 }
 
@@ -10762,8 +10780,12 @@ ib_bs := fn(bp : ptr(mut IbB), in out a : rt::Arena, head : Option(ptr(mut Stmt)
       Some(hq) => {
         if ib_b_failed(bp) { break }
         ## A statement after a terminator is unreachable: dropped, never built (V7).
-        if not ib_b_term(bp) { ib_bs_one(bp, a, hq) }
-        h = stmt_next(hq)
+        mut last := hq
+        if not ib_b_term(bp) {
+          dfo : Option(ptr(mut Stmt)) = ib_defer_reg(bp, a, hq)
+          match dfo { Some(dl) => { last = dl }; None => { ib_bs_one(bp, a, hq) } }
+        }
+        h = stmt_next(last)
       }
       None => { break }
     }
@@ -10778,11 +10800,15 @@ ib_bs_tail := fn(bp : ptr(mut IbB), in out a : rt::Arena, head : Option(ptr(mut 
     match h {
       Some(hq) => {
         if ib_b_failed(bp) { break }
-        nx := stmt_next(hq)
+        mut last := hq
         if not ib_b_term(bp) {
-          if stmt_any(nx) { ib_bs_one(bp, a, hq) } else { ib_bs_last(bp, a, hq) }
+          dfo : Option(ptr(mut Stmt)) = ib_defer_reg(bp, a, hq)
+          match dfo {
+            Some(dl) => { last = dl }
+            None => { if stmt_any(stmt_next(hq)) { ib_bs_one(bp, a, hq) } else { ib_bs_last(bp, a, hq) } }
+          }
         }
-        h = nx
+        h = stmt_next(last)
       }
       None => { break }
     }
@@ -10790,7 +10816,9 @@ ib_bs_tail := fn(bp : ptr(mut IbB), in out a : rt::Arena, head : Option(ptr(mut 
 }
 ib_bs_tail_block := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : Option(ptr(mut Stmt))) {
   mark := ib_scope_mark(bp)
+  dm := ib_defer_mark(bp)
   ib_bs_tail(bp, a, h)
+  ib_defer_exit(bp, a, dm)
   ib_scope_drop(bp, mark)
 }
 ## Return the value of `e` as the function's result: a scalar at its declared type, or — for an aggregate
@@ -10805,12 +10833,16 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     rvo : Option(IbVEl) = ib_view_type_elem(bv.decls, bv.src, a, bv.rs, bv.rn)
     match rvo {
       Some(rel) => {
-        wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(rel))
+        ## Before deferred actions run the value is in an object no local shares (Memory §5.8).
+        mut wo : Option(IbVObj) = Option(IbVObj).None
+        if ib_defer_mark(bp) == 0 { wo = ib_view_value(bp, a, e, Option(IbVEl).Some(rel)) } else { wo = ib_view_owned(bp, a, e, Option(IbVEl).Some(rel)) }
         match wo {
           Some(w) => {
-            av0 := ib_addr_obj(bp, a, w.fr)
-            oav0 := o_vreg(av0)
-            i0 := e_ret(ib_b_f(bp), a, oav0)
+            if ib_defer_all(bp, a) {
+              av0 := ib_addr_obj(bp, a, w.fr)
+              oav0 := o_vreg(av0)
+              i0 := e_ret(ib_b_f(bp), a, oav0)
+            }
             ib_b_set_term(bp, true)
           }
           None => {}
@@ -10825,11 +10857,18 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
         oo : Option(IbObj) = ib_agg(bp, a, e, st)
         match oo {
           Some(o) => {
-            if not ib_st_is_enum(bp, st) { ib_ret_canon(bp, a, o.fr, st, 0) }
-            av := ib_addr_obj(bp, a, o.fr)
-            f := ib_b_f(bp)
-            oav := o_vreg(av)
-            i := e_ret(f, a, oav)
+            mut rfr := o.fr
+            if ib_defer_mark(bp) != 0 and not o.fresh {
+              rfr = ib_new_obj(bp, a, st)
+              ib_copy_obj(bp, a, rfr, o.fr, st.size)
+            }
+            if not ib_st_is_enum(bp, st) { ib_ret_canon(bp, a, rfr, st, 0) }
+            if ib_defer_all(bp, a) {
+              av := ib_addr_obj(bp, a, rfr)
+              f := ib_b_f(bp)
+              oav := o_vreg(av)
+              i := e_ret(f, a, oav)
+            }
             ib_b_set_term(bp, true)
           }
           None => {}
@@ -11240,7 +11279,19 @@ ib_ret_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : VRegId, at : ptr
   want := IbKS(ty = fn_ret_ty(f), sg = fn_ret_sg(f))
   wo : Option(VRegId) = ib_coerce(bp, a, v, want, at)
   match wo {
-    Some(w) => { ow := o_vreg(w); i := e_ret(f, a, ow); ib_b_set_term(bp, true) }
+    Some(w) => {
+      ## `w` may be a local's own vreg, which a deferred action can write: the result is a copy (Memory §5.8).
+      mut rv := w
+      if ib_defer_mark(bp) != 0 {
+        rv = ib_fresh(bp, a, want)
+        ib_mov(bp, a, rv, w)
+      }
+      if ib_defer_all(bp, a) {
+        ow := o_vreg(rv)
+        i := e_ret(f, a, ow)
+      }
+      ib_b_set_term(bp, true)
+    }
     None => {}
   }
 }
@@ -12067,7 +12118,10 @@ ib_is_verify_checked := fn(src : ptr(u8), e : ptr(Expr)) -> bool {
 ib_bs_continue := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), depth : usize) {
   lo : Option(u64) = ib_loop_at(bp, depth)
   match lo {
-    Some(ix) => { ib_br(bp, a, ib_loop_cont(bp, usize(ix))); ib_b_set_term(bp, true) }
+    Some(ix) => {
+      if ib_defer_drain(bp, a, ib_defer_loop(bp, usize(ix))) { ib_br(bp, a, ib_loop_cont(bp, usize(ix))) }
+      ib_b_set_term(bp, true)
+    }
     None => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
   }
 }
@@ -12327,8 +12381,10 @@ ib_bs_return := fn(bp : ptr(mut IbB), in out a : rt::Arena, rv : ptr(Expr)) {
     ib_ret_expr(bp, a, rv)
     return
   }
-  on := o_none()
-  i2 := e_ret(f, a, on)
+  if ib_defer_all(bp, a) {
+    on := o_none()
+    i2 := e_ret(f, a, on)
+  }
   ib_b_set_term(bp, true)
 }
 
@@ -12611,8 +12667,10 @@ ib_bs_break_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
     LrStr(sf) => { ib_bs_break_view(bp, a, sf, ib_str_el(), bv) }
   }
   if ib_b_failed(bp) { return }
-  ib_loop_mark_broken(bp, a, ix)
-  ib_br(bp, a, ib_loop_exit(bp, ix))
+  if ib_defer_drain(bp, a, ib_defer_loop(bp, ix)) {
+    ib_loop_mark_broken(bp, a, ix)
+    ib_br(bp, a, ib_loop_exit(bp, ix))
+  }
   ib_b_set_term(bp, true)
 }
 
@@ -12630,6 +12688,158 @@ ib_bs_break_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
       ib_b_set_term(bp, true)
     }
     None => {}
+  }
+}
+
+## ── defer (Control Flow §9.3, Memory §5.8) ──
+##
+## `defer` registers its action in the scope that holds it. Every normal exit of that scope — its end,
+## `break`, `continue`, `return`, a failing `?` — builds the registered actions of the scopes it leaves, last
+## registered first; a trap or a panic builds none. So an action is built once per exit. The value an exit
+## carries is fixed before they run. An action reaches the names in scope at its `defer`, at the values they
+## hold when it runs.
+
+## How a statement takes part in a `defer` (the parser's marker calls, `parser.al`'s defer desugar).
+IbDefer := enum { DfNone, DfExpr(ptr(Expr)), DfOpen, DfClose }
+ib_defer_kind := fn(bp : ptr(mut IbB), h : ptr(mut Stmt)) -> IbDefer {
+  st := deref(stmt_p(Stmt, h))
+  match st {
+    Stmt::ExprStmt(e, nx) => { return ib_defer_call_kind(bp, e) }
+    Stmt::Assign | Stmt::Return | Stmt::If | Stmt::While | Stmt::Loop | Stmt::For | Stmt::Break | Stmt::Continue
+      | Stmt::Unchecked | Stmt::FieldAssign | Stmt::DerefAssign | Stmt::FieldPathAssign | Stmt::IndexAssign
+      | Stmt::Match | Stmt::IndexFieldAssign | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
+      | Stmt::AllocWith => {}
+  }
+  IbDefer.DfNone
+}
+ib_defer_call_kind := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> IbDefer {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      src := ib_b_src(bp)
+      if not ap_defer_marker(src, cs, cl) { return IbDefer.DfNone }
+      nm := str_at((src + cs), cl)
+      if nm == "__deferblk" { return IbDefer.DfOpen }
+      if nm == "__deferblkend" { return IbDefer.DfClose }
+      act := deref(arg_at(ah, "ir: a defer marker has no action"))
+      return IbDefer.DfExpr(act.e)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  IbDefer.DfNone
+}
+## Register the action when `h` is a `defer`: answers the last statement of it (a block's closing marker),
+## which the statement list goes on after. `None`, with nothing done, for any other statement.
+ib_defer_reg := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) -> Option(ptr(mut Stmt)) {
+  k : IbDefer = ib_defer_kind(bp, h)
+  match k {
+    DfExpr(e) => {
+      ib_defer_push(bp, a, h, 0)
+      return Option(ptr(mut Stmt)).Some(h)
+    }
+    DfOpen => {
+      ib_defer_push(bp, a, h, 1)
+      return Option(ptr(mut Stmt)).Some(ib_defer_close(bp, h))
+    }
+    DfNone | DfClose => {}
+  }
+  Option(ptr(mut Stmt)).None
+}
+ib_defer_push := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), blk : usize) {
+  bv : IbB = deref(bp)
+  mut u : usize = 0
+  if bv.unch { u = 1 }
+  ## unchecked-ok: the statement's address as a word, read back by `ib_defer_run` alone.
+  k0 := wb_push(bv.dnode, a, unchecked bitcast(usize, h))
+  k1 := wb_push(bv.dblk, a, blk)
+  k2 := wb_push(bv.dmark, a, wb_len(bv.bnames))
+  k3 := wb_push(bv.dunch, a, u)
+  k4 := wb_push(bv.dct, a, wb_len(bv.ct))
+}
+## The closing marker of the block action that `h` opens (the parser pairs them; a block holds no `defer`).
+ib_defer_close := fn(bp : ptr(mut IbB), h : ptr(mut Stmt)) -> ptr(mut Stmt) {
+  mut p := h
+  loop {
+    p = ast::stmt_at(stmt_next(p), "ir: a defer block has no closing marker")
+    k : IbDefer = ib_defer_kind(bp, p)
+    mut end := false
+    match k { DfClose => { end = true }; DfNone | DfExpr | DfOpen => {} }
+    if end { break }
+  }
+  p
+}
+## How many actions are registered: the mark a scope takes when it opens, and what `ib_defer_drain` drains to.
+ib_defer_mark := fn(bp : ptr(mut IbB)) -> usize { bv : IbB = deref(bp); wb_len(bv.dnode) }
+## The mark loop `ix` was entered with.
+ib_defer_loop := fn(bp : ptr(mut IbB), ix : usize) -> usize { bv : IbB = deref(bp); wb_get(bv.ldf, ix) }
+## The end of a scope opened at mark `dm`: its actions run when control reaches it, and they are gone.
+ib_defer_exit := fn(bp : ptr(mut IbB), in out a : rt::Arena, dm : usize) {
+  if ib_b_failed(bp) { return }
+  if not ib_b_term(bp) { go := ib_defer_drain(bp, a, dm) }
+  bv : IbB = deref(bp)
+  ib_wb_cut(bv.dnode, dm)
+  ib_wb_cut(bv.dblk, dm)
+  ib_wb_cut(bv.dmark, dm)
+  ib_wb_cut(bv.dunch, dm)
+  ib_wb_cut(bv.dct, dm)
+}
+## Build every registered action (a function's exit). Answers as `ib_defer_drain`.
+ib_defer_all := fn(bp : ptr(mut IbB), in out a : rt::Arena) -> bool { ib_defer_drain(bp, a, 0) }
+## Build the actions registered since mark `dm`, last first, leaving them registered. Answers whether control
+## goes on to the exit: false when an action does not return (it panics) or was refused.
+ib_defer_drain := fn(bp : ptr(mut IbB), in out a : rt::Arena, dm : usize) -> bool {
+  mut i := ib_defer_mark(bp)
+  if i <= dm { return true }
+  bv : IbB = deref(bp)
+  ## A `?` inside an action would leave the function from the middle of its own exit.
+  if bv.drun { ib_refuse(bp, Construct.ECallDefer, NyWhy.NwOutside, Option(u64).None); return false }
+  while i > dm {
+    i = i - 1
+    ib_defer_run(bp, a, i)
+    if ib_b_failed(bp) or ib_b_term(bp) { return false }
+  }
+  true
+}
+## Build registered action `i` in a scope of its own.
+ib_defer_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, i : usize) {
+  mut bv : IbB = deref(bp)
+  ## unchecked-ok: the marker statement's address, stored by `ib_defer_push`.
+  h : ptr(mut Stmt) = unchecked bitcast(ptr(mut Stmt), wb_get(bv.dnode, i))
+  ## An action checked where it is written has no place in an `unchecked` region it is left from (V10), and one
+  ## written under other comptime names would read the wrong ones.
+  if bv.unch != (wb_get(bv.dunch, i) == 1) or wb_len(bv.ct) != wb_get(bv.dct, i) {
+    ib_refuse(bp, Construct.ECallDefer, NyWhy.NwOutside, stmt_span(h))
+    return
+  }
+  mark := wb_len(bv.bnames)
+  bv.drun = true
+  bv.dhide = wb_get(bv.dmark, i)
+  bv.dhide_end = mark
+  deref(bp) = bv
+  k : IbDefer = ib_defer_kind(bp, h)
+  match k {
+    DfExpr(e) => { ib_bs_expr(bp, a, e) }
+    DfOpen => { ib_defer_block(bp, a, h) }
+    DfNone | DfClose => {}
+  }
+  ib_scope_drop(bp, mark)
+  mut av : IbB = deref(bp)
+  av.drun = false
+  deref(bp) = av
+}
+## The statements of the block action `h` opens, to its closing marker.
+ib_defer_block := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)) {
+  mut p := ast::stmt_at(stmt_next(h), "ir: a defer block has no closing marker")
+  loop {
+    if ib_b_failed(bp) or ib_b_term(bp) { break }
+    k : IbDefer = ib_defer_kind(bp, p)
+    mut end := false
+    match k { DfClose => { end = true }; DfNone | DfExpr | DfOpen => {} }
+    if end { break }
+    ib_bs_one(bp, a, p)
+    p = ast::stmt_at(stmt_next(p), "ir: a defer block has no closing marker")
   }
 }
 
@@ -12790,6 +13000,8 @@ ib_b_new := fn(f : ptr(mut IrFn), p : IrProg, src : ptr(u8), decls : ptr(rt::Vec
       taken = wb_new(a, 8), ptaken = wb_new(a, 8),
       lexit = wb_new(a, 8), lcont = wb_new(a, 8), lbroken = wb_new(a, 8),
       lkind = wb_new(a, 8), lres = wb_new(a, 8), lsd = wb_new(a, 8), lts = wb_new(a, 8), ltn = wb_new(a, 8),
+      dnode = wb_new(a, 8), dblk = wb_new(a, 8), dmark = wb_new(a, 8), dunch = wb_new(a, 8), dct = wb_new(a, 8), ldf = wb_new(a, 8),
+      drun = false, dhide = 0, dhide_end = 0,
       unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
       fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di,
       gen = Option(ptr(IbGenSub)).None, syn = wb_new(a, 8), ct = wb_new(a, 8), ctl = wb_new(a, 8), inl = 0)
@@ -12809,12 +13021,12 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
         ## refused a void call (no value to take), which left such a function to a legacy emitter that
         ## drops the call on wasm (#946).
         ib_bs_expr(bp, a, d.value)
-        if not ib_b_failed(bp) and not ib_b_term(bp) { on := o_none(); i2 := e_ret(f, a, on) }
+        if not ib_b_failed(bp) and not ib_b_term(bp) and ib_defer_all(bp, a) { on := o_none(); i2 := e_ret(f, a, on) }
       }
     } else {
       ## A body that neither returns nor yields its declared result on every path is not one the builder
       ## understands (sema accepted it, so a form is missing here): refused, never given a made-up exit.
-      if has_ret { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) } else { on2 := o_none(); i3 := e_ret(f, a, on2) }
+      if has_ret { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) } else if ib_defer_all(bp, a) { on2 := o_none(); i3 := e_ret(f, a, on2) }
     }
   }
   fb : IbB = deref(bp)

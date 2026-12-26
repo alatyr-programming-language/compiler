@@ -1219,6 +1219,21 @@ the instance gives `X` (`ib_inst_pointee`). Sema binds the type parameters from 
 (`sema_spell_unify`) and so records the type of the call's result, which arithmetic, a comparison and a local over
 the call need.
 
+**Slice 22 (statement forms of every function, #1992).** Four forms the builder refused:
+
+- `defer` (Control Flow §9.3): a `defer` registers its action in the scope that holds it (`ib_defer_reg`), and
+  every exit builds the actions of the scopes it leaves, last first (`ib_defer_drain`): the end of the scope,
+  `break`, `continue`, `return` and a failing `?`. The value the exit carries is fixed before them. An action
+  sees the bindings made before its `defer` and no later one. An action that would leave the function by `?`, or that runs
+  under another `unchecked` state or other comptime names than it was written under, refuses the function.
+- `comptime if` (Comptime §3.1) over a target or build fact, a module constant, `size` and `align`, or two
+  type names (`ib_ct_cond`). Only the selected branch is built.
+- `x.len()` of a view or a fixed array with no `len` declared for it: the length `x.len` reads (`ib_call_len`).
+- A function value (Functions §1.5): an immutable local whose initializer is a lambda or a function's name
+  is bound to that function (`BdFn`) and needs no storage; a call through it is a direct call. The x86_64
+  selector defines the lifted lambda too (`select_input_any`). A `mut` binding, one whose address is taken
+  and a lambda with a scalar capture stay with the legacy emitter.
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
