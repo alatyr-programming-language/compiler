@@ -8156,6 +8156,21 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## The dual of `check_ir_took`: the named functions stay on the legacy emitter, so a row that says it crosses the two
+## emitters does. A name that is not a label of the assembly fails too, for it would prove nothing.
+check_ir_left() { # name, fn...
+  local name="$1" asm sel f
+  shift
+  asm="$T/e2e_${name}_left.s"
+  "$CC" x86-ir "$E2E_TEST/$name.al" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-left): emit"; fail=1; return; }
+  sel="$(_ir_selected_names "$asm" "${name}__")"
+  for f in "$@"; do
+    grep -q "^${name}__$f:" "$asm" || { echo "FAIL $name(ir-left): no label of $f"; fail=1; return; }
+    case " $sel" in *" $f "*) echo "FAIL $name(ir-left): $f is selected from the IR"; fail=1; return ;; esac
+  done
+  echo "ok   $name(ir-left): $* on the legacy emitter"
+}
+
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
 ## read by the other. The scratch copy gives each of them an atomic operation, which the shared IR refuses
 ## (a float local and a call of a slice variadic did, until it built them); a
@@ -8569,8 +8584,9 @@ AL
 
 ## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
 ## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
-## `ir_run_mixed` a float keeps `leg` and its like on the legacy emitter: both sides of a call must agree. So `sum2`
-## and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results cross.
+## `ir_run_mixed` an atomic operation keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
+## agree. So `sum2` and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results
+## cross.
 ir_run_result_test() {
   local d="$T/ir_run_result"
   rm -rf "$d"
@@ -8620,17 +8636,18 @@ main := fn() -> i64 {
 }
 AL
   cat > "$d/ir_run_mixed.al" <<'AL'
+mut HELD : u64 = 0
 divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
 bytes4 := fn(a : u8) -> [u8; 4] { return [a, 2, 3, 250] }
 bytes9 := fn(a : u8) -> [u8; 9] { return [a, 2, 3, 4, 5, 6, 7, 8, 250] }
 nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
 sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
 sumb := fn(b : [u8; 4]) -> u64 { return u64(b[0]) + u64(b[3]) }
-legt := fn(x : f64) -> (u64, u64) { y := x + 1.0; if y > 100.0 { return (1, 1) }; return (8, 9) }
-legs := fn(x : f64, t : (u64, u64)) -> u64 { y := x + 1.0; if y > 100.0 { return 0 }; return t.0 * 10 + t.1 }
-leg := fn(x : f64) -> u64 {
-  y := x * 2.0
-  if y > 100.0 { return 1 }
+legt := fn(x : u64) -> (u64, u64) { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return (1, 1) }; return (8, 9) }
+legs := fn(x : u64, t : (u64, u64)) -> u64 { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return 0 }; return t.0 * 10 + t.1 }
+leg := fn(x : u64) -> u64 {
+  y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  if y > 100 { return 1 }
   t := divmod(47, 10)
   if t.0 != 4 or t.1 != 7 { return 2 }
   b : [u8; 4] = bytes4(200)
@@ -8644,11 +8661,11 @@ leg := fn(x : f64) -> u64 {
   return 0
 }
 main := fn() -> i64 {
-  r := leg(1.5)
+  r := leg(1)
   if r != 0 { return i64(r) }
-  a := legt(1.5)
+  a := legt(1)
   if a.0 != 8 or a.1 != 9 { return 11 }
-  if legs(1.5, a) != 89 { return 13 }
+  if legs(1, a) != 89 { return 13 }
   return 42
 }
 AL
@@ -8729,6 +8746,7 @@ AL
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
   check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
+  check_ir_left ir_run_mixed leg legt legs
   run_x86 ir_byte_result 42
   check_ir_took ir_byte_result build b16 sb relay fwd one viab main
   run_x86 ir_word_array_result 42
