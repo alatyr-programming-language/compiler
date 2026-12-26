@@ -955,7 +955,7 @@ put_trap := fn(in out sb : rt::StrBuf, t : TrapKind) { s := trap_name(t); put(sb
 put_op := fn(in out sb : rt::StrBuf, o : Op) { s := op_name(o); put(sb, s) }
 put_fn_name := fn(in out sb : rt::StrBuf, f : ptr(mut IrFn)) { s := irfn_name(f); put(sb, s) }
 put_rule := fn(in out sb : rt::StrBuf, r : VRule) { s := vrule_name(r); put(sb, s) }
-put_construct := fn(in out sb : rt::StrBuf, c : Construct) { s := construct_name(c); put(sb, s) }
+pub put_construct := fn(in out sb : rt::StrBuf, c : Construct) { s := construct_name(c); put(sb, s) }
 put_indent := fn(in out sb : rt::StrBuf, depth : usize) {
   mut d : usize = 0
   while d <= depth { put(sb, "  "); d = d + 1 }
@@ -2360,7 +2360,7 @@ ap_report_note := fn(in out sb : rt::StrBuf, src : ptr(u8), di : usize, d : Decl
 mut IR_VERIFY_FAILED : usize = 0
 pub verify_failures := fn() -> usize { IR_VERIFY_FAILED }
 ## `<module>::<name>` of a declaration, or `<name>` in the default module.
-put_qual_name := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
+pub put_qual_name := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
   if d.mod_len != 0 { mnm := str_at((src + d.mod_start), d.mod_len); put(sb, mnm); put(sb, "::") }
   fnm := str_at((src + d.name_start), d.name_len)
   put(sb, fnm)
@@ -2793,8 +2793,13 @@ pub place_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize) -> bool {
   if not AP_PLACE or not d.is_fn or not sig_has_place_scalar(decls, src, d) { return false }
   ap_held(decls, src, di, d)
 }
+## #2188: whether the program being emitted has no legacy function at all (`aarch64::irprog`). Both ends of
+## every call are then IR-built, so the plan has nothing to hold.
+mut AP_ALL_IR : bool = false
+pub ap_set_all_ir := fn(on : bool) { AP_ALL_IR = on }
 ## Whether the plan holds declaration `di` (with `d` its declaration) to its legacy emission.
 ap_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, d : Decl) -> bool {
+  if AP_ALL_IR { return false }
   if not ap_cand(decls, src, d) { return false }
   if not AP_ON { return true }
   match AP_ST { Some(w) => { wb_get(w, di) == 2 }; None => { true } }
@@ -3346,13 +3351,19 @@ pub ap_trial_result := fn(k : usize, ok : bool) {
 
 ## Build declaration `di` of `decls` and verify it, for a selector.
 pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena) -> SelIn {
+  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = 0)
+  select_input_why(p, decls, src, di, a, why)
+}
+## `select_input`, answering in `why` what the builder refused and where (#2188: a caller with no legacy
+## emitter behind it reports the refusal instead of falling back).
+pub select_input_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena, in out why : BuildWhy) -> SelIn {
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), di))
   d : Decl = deref(dp)
   if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
   if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
-  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  why.span = u64(d.name_start)
   ## #1781: the builder reads the tree sema typed, with each identity-class `bitcast` the emit entry
   ## erased put back for the build; the legacy lowerers read the erased one again after it.
   ast::bitcast_identity_unerase()
