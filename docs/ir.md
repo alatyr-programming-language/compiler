@@ -1249,7 +1249,7 @@ keeps its member, where the legacy x86_64 emitter holds one at a time (#2371) an
 non-generic functions of its name take another number of arguments and stand in other modules, which is all
 the legacy instance pass asks (`lower::nongen_type_match`, `lower::generic_decl_of`). It is what the derived
 `eq` needs beside `alloc::string::eq`. A call that leaves type arguments out is still refused beside any
-namesake.
+namesake, except as slice 23 says.
 
 **Slice 16 (`comptime for` over a range).** `comptime for i in lo .. hi` is built as one copy of its body per
 value, in an ordinary function as well as in an instance. `i` is bound to a constant of its recorded type, not
@@ -1285,6 +1285,14 @@ that spells the type parameter (`y : T = x`) still refuses the instance, whateve
 the instance gives `X` (`ib_inst_pointee`). Sema binds the type parameters from such a receiver
 (`sema_spell_unify`) and so records the type of the call's result, which arithmetic, a comparison and a local over
 the call need.
+
+**Slice 23 (a library overload with its type argument left out).** `hash(k)`, `eq(a, b)` and `lt(a, b)`
+(Stdlib appendix §2.6) name one generic and several concrete functions, all in library modules, and nothing on
+the caller's chain binds them. `ib_lib_overload` takes the declared type of the argument whose parameter is
+spelled as the type parameter (Functions §2.4): the concrete function of that type, else the generic at it. At
+a built-in scalar `eq` and `lt` of `base::cmp` are built as the operator they back. A name that a program module
+declares too, an argument whose binding declares no type, and a type a concrete function may take under another
+name are still refused. It is what the `HashMap` instances need (#2516).
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
