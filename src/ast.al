@@ -33,7 +33,10 @@ pub LocalTypeSpan := struct { s : usize, n : usize }
 ## for, and each publishes it at its own entry so the guarantee holds for any caller.
 mut AST_SRC_N : usize = 0
 
-pub set_src_extent := fn(n : usize) { AST_SRC_N = n }
+pub set_src_extent := fn(n : usize) {
+  AST_SRC_N = n
+  proj_index_reset(0)
+}
 
 ## The published extent, for the ONE front-end scan of this family that lives outside this module:
 ## `parser::local_uninit_end`, which decides whether a `name : T` declaration has an initializer.
@@ -122,8 +125,8 @@ ast_scan_has := fn(src : ptr(u8), end : usize, p : usize, want : str) -> bool {
 }
 ast_scan_ws := fn(src : ptr(u8), end : usize, p : usize) -> bool {
   if p >= end { return false }
-  c := (src + p).str_at(1)
-  c == " " or c == "\n" or c == "\t" or c == "\r"
+  b := bytes((src + p).str_at(1))[0]
+  b == 32 or b == 10 or b == 9 or b == 13
 }
 ## Skip trivia from `p` — blanks, newlines and `#` line comments (Grammar §2.5) — and return the first
 ## other offset. The parser drops comments, so a recovery that skips only blanks reads a comment between
@@ -174,20 +177,129 @@ proj_ident_byte := fn(src : ptr(u8), p : usize) -> bool {
   b := bytes((src + p).str_at(1))[0]
   (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 }
-## The module path the projection `[s, s+n)` gives the name `[ns, ns+nl)`; empty when its list lacks it.
-pub proj_head_of := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usize) -> LocalTypeSpan {
+## The names every projection lists, read once. Name resolution asks `proj_head_of` for every pair of a name
+## and a projection in reach, and reading the list from the source text each time was 40% of a self-build.
+##   `PROJ_AT`     one word per source byte: 1 + the entry of the projection that starts there, 0 when none
+##                 was read yet. The mapping is anonymous, so only the pages with a projection are touched;
+##   `PROJ_LIST`   per projection: its span's length, the module path's span, its first name and past its last;
+##   `PROJ_NAMES`  per name: its hash and its span.
+## The answers belong to one source buffer: `set_src_extent` and a call with another base start again.
+mut PROJ_SRC : usize = 0
+mut PROJ_AT : rt::WTab = rt::WTab(0)
+mut PROJ_AT_CAP : rt::Words = rt::Words(0)
+mut PROJ_LIST : rt::WTab = rt::WTab(0)
+mut PROJ_LIST_CAP : rt::Words = rt::Words(0)
+mut PROJ_LIST_N : usize = 0
+mut PROJ_NAMES : rt::WTab = rt::WTab(0)
+mut PROJ_NAMES_CAP : rt::Words = rt::Words(0)
+mut PROJ_NAMES_N : usize = 0
+
+proj_index_reset := fn(base : usize) {
+  rt::wtab_free(PROJ_AT, PROJ_AT_CAP)
+  PROJ_AT_CAP = rt::Words(0)
+  PROJ_LIST_N = 0
+  PROJ_NAMES_N = 0
+  PROJ_SRC = base
+}
+proj_name_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  w := bytes((src + s).str_at(n))
+  mut h : usize = 1469598103934665603
+  for i in 0..n { h = unchecked { (h ^ usize(w[i])) * 1099511628211 } }
+  h
+}
+## Read the projection `[s, s+n)` into the tables and return its entry. A span that is no listed projection
+## gets an entry with no names.
+proj_index_add := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  mut hs := 0
+  mut hn := 0
+  first := PROJ_NAMES_N
   pl : Option(ProjList) = proj_list(src, s, n)
   match pl {
     Some(l) => {
+      hs = l.hs
+      hn = l.he - l.hs
       mut m := proj_name_next(src, l.le, l.ls)
       while m.n != 0 {
-        if (src + m.s).str_at(m.n) == (src + ns).str_at(nl) { return LocalTypeSpan(s = l.hs, n = l.he - l.hs) }
+        k := PROJ_NAMES_N
+        mut nb := PROJ_NAMES
+        mut nc := PROJ_NAMES_CAP
+        rt::wtab_reserve(nb, nc, rt::wtab_words(k, 3), rt::wtab_words(k + 1, 3))
+        PROJ_NAMES = nb
+        PROJ_NAMES_CAP = nc
+        rt::wtab_set(nb, rt::wtab_at(k, 3, 0), proj_name_hash(src, m.s, m.n))
+        rt::wtab_set(nb, rt::wtab_at(k, 3, 1), m.s)
+        rt::wtab_set(nb, rt::wtab_at(k, 3, 2), m.n)
+        PROJ_NAMES_N = k + 1
         m = proj_name_next(src, l.le, m.s + m.n)
       }
     }
     None => {}
   }
-  LocalTypeSpan(s = 0, n = 0)
+  e := PROJ_LIST_N
+  mut lb := PROJ_LIST
+  mut lc := PROJ_LIST_CAP
+  rt::wtab_reserve(lb, lc, rt::wtab_words(e, 5), rt::wtab_words(e + 1, 5))
+  PROJ_LIST = lb
+  PROJ_LIST_CAP = lc
+  rt::wtab_set(lb, rt::wtab_at(e, 5, 0), n)
+  rt::wtab_set(lb, rt::wtab_at(e, 5, 1), hs)
+  rt::wtab_set(lb, rt::wtab_at(e, 5, 2), hn)
+  rt::wtab_set(lb, rt::wtab_at(e, 5, 3), first)
+  rt::wtab_set(lb, rt::wtab_at(e, 5, 4), PROJ_NAMES_N)
+  PROJ_LIST_N = e + 1
+  e
+}
+## The entry of the projection `[s, s+n)`. A span that starts at the same byte with another length is read
+## again, and the newer entry replaces the older one.
+proj_index_of := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  ## unchecked-ok: the buffer's address, compared as an identity and never read through.
+  base := unchecked bitcast(usize, src)
+  if base != PROJ_SRC { proj_index_reset(base) }
+  mut ab := PROJ_AT
+  mut ac := PROJ_AT_CAP
+  rt::wtab_reserve(ab, ac, rt::Words(0), rt::wtab_words(AST_SRC_N, 1))
+  PROJ_AT = ab
+  PROJ_AT_CAP = ac
+  got := rt::wtab_get(ab, rt::wtab_at(s, 1, 0))
+  if got != 0 and rt::wtab_get(PROJ_LIST, rt::wtab_at(got - 1, 5, 0)) == n { return got - 1 }
+  e := proj_index_add(src, s, n)
+  rt::wtab_set(ab, rt::wtab_at(s, 1, 0), e + 1)
+  e
+}
+## The module path the projection `[s, s+n)` gives the name `[ns, ns+nl)`; empty when its list lacks it.
+pub proj_head_of := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usize) -> LocalTypeSpan {
+  none := LocalTypeSpan(s = 0, n = 0)
+  if n == 0 or nl == 0 { return none }
+  if span_high_bit(s) or s >= AST_SRC_N {
+    ## No published extent, or a span outside it: the list is read from the text.
+    pl : Option(ProjList) = proj_list(src, s, n)
+    match pl {
+      Some(l) => {
+        mut m := proj_name_next(src, l.le, l.ls)
+        while m.n != 0 {
+          if (src + m.s).str_at(m.n) == (src + ns).str_at(nl) { return LocalTypeSpan(s = l.hs, n = l.he - l.hs) }
+          m = proj_name_next(src, l.le, m.s + m.n)
+        }
+      }
+      None => {}
+    }
+    return none
+  }
+  e := proj_index_of(src, s, n)
+  h := proj_name_hash(src, ns, nl)
+  stop := rt::wtab_get(PROJ_LIST, rt::wtab_at(e, 5, 4))
+  mut k := rt::wtab_get(PROJ_LIST, rt::wtab_at(e, 5, 3))
+  while k < stop {
+    if rt::wtab_get(PROJ_NAMES, rt::wtab_at(k, 3, 0)) == h {
+      ms := rt::wtab_get(PROJ_NAMES, rt::wtab_at(k, 3, 1))
+      mn := rt::wtab_get(PROJ_NAMES, rt::wtab_at(k, 3, 2))
+      if (src + ms).str_at(mn) == (src + ns).str_at(nl) {
+        return LocalTypeSpan(s = rt::wtab_get(PROJ_LIST, rt::wtab_at(e, 5, 1)), n = rt::wtab_get(PROJ_LIST, rt::wtab_at(e, 5, 2)))
+      }
+    }
+    k += 1
+  }
+  none
 }
 
 ## Recover a local binding's declared type from its name token in the closed source package without
