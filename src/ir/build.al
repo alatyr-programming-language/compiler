@@ -29,6 +29,7 @@ streq := lower_ctx::streq
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
 (ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Function values and calls through them (`src/ir/build/fnval.al`).
+(ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 (IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call, ib_fn_expr_call, ib_fn_expr_result_agg) := fnval
 ## Aggregates out of `bitcast` (`src/ir/build/aggval.al`).
 (ib_bitcast_agg, ib_agg_bitcast) := aggval
@@ -389,7 +390,6 @@ ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) ->
   }
   Option(IbKS).None
 }
-## Whether a declared type is a float, or a brand chain over one (`Meters := brand(f64)`): the class
 ## The kernel scalar an element spelled `[s, s+n)` is: a scalar's name, or a brand of a whole word or a
 ## function type (`ib_type_ks`). A narrower brand keeps the refusal, and so does a float.
 ib_elem_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
@@ -405,6 +405,7 @@ ib_spells_byte := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   nm := str_at((src + s), n)
   nm == "u8" or nm == "i8" or nm == "bits8"
 }
+## Whether a declared type is a float, or a brand chain over one (`Meters := brand(f64)`): the class
 ## no selector passes in a register (#1728). The kernel type cannot tell, because the library declares
 ## `f64 := brand(bits64)` and `ib_type_ks` follows that brand to a 64-bit word. So the question goes to
 ## sema's scalar table at each name of the chain `ib_type_ks` walks.
@@ -3060,9 +3061,9 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
           so : Option(IbArrAt) = ib_arr_value(bp, a, ae, ar)
           match so {
             Some(sp) => {
+              if ar.stride < 8 { fn_set_agg_field(ib_b_f(bp)) }
               if ast::param_array_by_place(pm) or lower_layout::ex_is_array_lit(ae) { return Option(VRegId).Some(ib_arr_addr(bp, a, sp)) }
               cf := new_frame(ib_b_f(bp), a, ib_arr_bytes(ar), ar.stride)
-              if ar.stride < 8 { fn_set_agg_field(ib_b_f(bp)) }
               os := ib_arr_src(bp, a, sp)
               ib_copy_into(bp, a, cf, os, ib_arr_bytes(ar))
               return Option(VRegId).Some(ib_addr_obj(bp, a, cf))
@@ -3656,7 +3657,8 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
   ## #1798: an instance spelled whole (`Box(S)`) is resolved by its head.
   if sdi < 0 {
     bn := lower_layout::base_type_name(bv.src, s, n)
-    if bn.n == n { return Option(IbSt).None }
+    ## A raw union is laid out as a struct whose fields all lie at offset 0 (`unions.al`).
+    if bn.n == n { return ib_union_named(bp, a, s, n) }
     sdi = lower_layout::struct_decl_of(bv.decls, bv.src, bn.s, bn.n)
     if sdi < 0 { return Option(IbSt).None }
     gd : Decl = deref(ib_decl_ptr(bv.decls, usize(sdi)))
@@ -4020,7 +4022,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       match ce { CeGen(g2) => { return ib_gen_call_agg_type(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
     }
     ## Slice 4a: an enum literal names its enum; a generic one names no instance, so only an annotation types it.
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { return ib_enum_named(bp, a, es, el) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { return ib_agg_named(bp, a, es, el) }
     ## Slice 3n: `o.inner` — the sub-object's type, for a place rooted at a name (asking emits nothing).
     Expr::Field(fb, ffs, ffl) => {
       if ib_place_pure(fb) {
@@ -4811,6 +4813,7 @@ ib_field_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usiz
 ## literal in place, any other value built (or found) first and copied in.
 ib_agg_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt, fr : FrameId, off : usize) -> bool {
   if ib_is_enum_lit(e) and ib_st_is_enum(bp, st) { return ib_agg_enum_lit_into(bp, a, e, st, fr, off) }
+  if ib_is_enum_lit(e) and ib_st_is_union(bp, st) { return ib_union_lit_into(bp, a, e, st, fr, off) }
   sl : Option(IbSpan) = ib_struct_lit_name(e)
   match sl {
     Some(nm) => {
@@ -5587,7 +5590,7 @@ ib_folded_is := fn(bp : ptr(mut IbB), in out a : rt::Arena, w : VRegId, vq : ptr
 ## Is `st` an enum type (`ib_enum_named`), not a struct?
 ib_st_is_enum := fn(bp : ptr(mut IbB), st : IbSt) -> bool {
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), st.di))
-  d.kind == lower_layout::DECL_KIND_ENUM
+  d.kind == lower_layout::DECL_KIND_ENUM and not lower_layout::is_union_decl(ib_b_decls(bp), ib_b_src(bp), st.s, st.n)
 }
 ## The kernel type of component `i` of variant `vq` of enum `st`: read from the variant's own `( … )`
 ## group (the parser keeps only a payload's head token), through the instance's type argument when the
@@ -6389,6 +6392,11 @@ ib_agg_enum_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st
         bn := lower_layout::base_type_name(bv.src, es, el)
         edi := lower_layout::enum_decl_of(bv.decls, bv.src, bn.s, bn.n)
         if edi >= 0 and usize(edi) == st.di { return ib_enum_lit(bp, a, e, st, vs, vl, np, ph) }
+      }
+      if ib_st_is_union(bp, st) {
+        ufr := ib_new_obj(bp, a, st)
+        if ib_union_lit_into(bp, a, e, st, ufr, 0) { return Option(IbObj).Some(IbObj(fr = ufr, fresh = true)) }
+        return Option(IbObj).None
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
@@ -7395,6 +7403,7 @@ ib_bs_store_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
       sto : Option(IbSt) = ib_place_st(bp, a, pl)
       match sto {
         Some(st) => {
+          if not ib_union_store_ok(bp, a, st, fs, fl) { ib_refuse_stmt(bp, h, NyWhy.NwOutside); return }
           flo : Option(IbFld) = ib_field(bp, a, st, fs, fl)
           match flo {
             Some(fld) => {
@@ -13420,6 +13429,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
                 Some(ar) => {
                   ## `ptr(xs)` is the address `xs` arrives as (#1995), at a stride every reader agrees on.
                   if ib_is_taken(bp, pm.ns, pm.nl) and not ib_stride_agreed(ar.stride) { why.c = Construct.CSigParamTaken; return BuildOut.Refused }
+                  if ar.stride < 8 { fn_set_agg_field(f) }
                   av := new_param(f, a, Kty.KPtr, Sgn.SgNone)
                   ib_bind_arr_ref(bp, a, pm.ns, pm.nl, av, ar.n, pm.ts, pm.tl)
                 }
@@ -13431,7 +13441,6 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
               ## address — the convention every legacy caller uses (`lower::emit_out_scalar_arg`, the twins'
               ## `*_emit_out_scalar_arg`) — and is bound as memory (`BdMemRef`): each read a `load` and
               ## each write a `store` through it when the source makes it, never a copy written back at
-                  if ar.stride < 8 { fn_set_agg_field(f) }
               ## exit, since another name may reach the same place meanwhile (Memory §5.7). The legacy wasm
               ## caller passes the value instead (#1692), so the function is marked and wasm keeps it
               ## legacy (`fn_place_scalar`). Its address taken (`ptr(x)`) and a float stay refused.
