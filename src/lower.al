@@ -3899,13 +3899,30 @@ comptime_slot_expr := fn(ctslots : ptr(SVec), src : ptr(u8), s : usize, n : usiz
   unchecked bitcast(ptr(Expr), result)
 }
 
+## Whether the latest entry for the binding at `s` already says `ek` and `v`. An unrolled loop visits its
+## body once an iteration, and binding the same declaration again would add an entry that changes no answer:
+## the readers above take the greatest `off`, and the last entry among equal ones. Without this a 256-step
+## `uint(256)` division left thousands of copies for every name lookup to walk.
+comptime_slot_bound := fn(cts : ptr(SVec), s : usize, ek : u8, v : usize) -> bool {
+  mut i := svec_len(cts)
+  while i > 0 {
+    i -= 1
+    e := deref(slot_at(cts, i))
+    if e.off == s { return e.ek == ek and e.sns == v }
+  }
+  false
+}
+
 bind_comptime_slot := fn(in out cts : SVec, src : ptr(u8), s : usize, n : usize, v : ptr(Expr)) {
   if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
-  svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = unchecked bitcast(usize, v), snl = 0, ek = 255, estride = 0, eek = 0, is_ref = false))
+  vp := unchecked bitcast(usize, v)
+  if comptime_slot_bound(ptr(cts), s, 255, vp) { return }
+  svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = vp, snl = 0, ek = 255, estride = 0, eek = 0, is_ref = false))
 }
 
 bind_comptime_shadow := fn(in out cts : SVec, s : usize, n : usize) {
   if cts.cap == 0 { svec_new(cts, cts.arena, 8) }
+  if comptime_slot_bound(ptr(cts), s, 254, 0) { return }
   svec_push(cts, SlotEntry(ns = s, nl = n, off = s, sns = 0, snl = 0, ek = 254, estride = 0, eek = 0, is_ref = false))
 }
 
@@ -18383,6 +18400,62 @@ pub fixed_array_return_span := fn(src : ptr(u8), ts : usize, tl : usize) -> CSpa
   if done { CSpan(s = ts, n = end - ts) } else { CSpan(s = 0, n = 0) }
 }
 
+## The name offset of the call whose result the statement being emitted discards; 0 before the first one.
+mut DISCARDED_CALL : usize = 0
+
+## #1992: refuse, at the source line of the call `cs`, a fixed-array result this emitter would receive as one scalar
+## word. The named direct calls classify an array result (`fixed_array_ret_call`, `fixed_array_byte_return_len`). A
+## call through a function value, a generic instance and an `@inline` expansion do not, so the array local kept the
+## word as its address. `<ts,tl>` is the declared result, of which the parser may keep only the `[`. Nobody reads the
+## result of a call that is a statement (`DISCARDED_CALL`), so one that comes back in registers is let through.
+refuse_array_result := fn(src : ptr(u8), cs : usize, ts : usize, tl : usize) {
+  rs := fixed_array_return_span(src, ts, tl)
+  if rs.n == 0 { return }
+  if cs == DISCARDED_CALL {
+    if fixed_array_byte_return_len_span(src, rs.s, rs.n) >= 1 { return }
+    ae := array_elem_span(src, rs.s, rs.n)
+    if parse_arr_len(src, rs.s, rs.n) <= RETREG_COUNT and scalar_type_name(str_at((src + ae.s), ae.n)) { return }
+  }
+  lower_show_src_line(src, cs)
+  panic("selfhost: the call on the source line above returns a fixed array through a function value, a generic instance or an `@inline` function, and this backend has no array result convention for it (Types 6.4) - call a plain named function, or return a struct that holds the array")
+}
+
+## #1992: refuse to take the address of function `di` at `at` when its result is a fixed array. Nothing at a call
+## through a value names the callee once the value came out of a field, an element, a branch or another name, so a
+## refusal at the call alone would leave those calls with one word of the array.
+refuse_array_fn_address := fn(decls : ptr(rt::Vec), src : ptr(u8), di : i64, at : usize) {
+  if di < 0 { return }
+  d := deref(lower_ctx::decl_get(decls, usize(di)))
+  if fixed_array_return_span(src, d.ret_ts, d.ret_tl).n == 0 { return }
+  lower_show_src_line(src, at)
+  panic("selfhost: the function used as a value on the source line above returns a fixed array, and a call through a function value has no array result convention on this backend (Types 6.4) - call the function by its name, or return a struct that holds the array")
+}
+
+## The result of the generic callee `gd` with its type parameters `tpi`, `tpi2`, `tpi3` replaced by the arguments
+## `ta`, `ta2`, `ta3`: a declared `-> T` answers the argument's span, any other result its own declared span.
+generic_result_span := fn(src : ptr(u8), gd : Decl, tpi : i64, tpi2 : i64, tpi3 : i64, ta : CSpan, ta2 : CSpan, ta3 : CSpan) -> CSpan {
+  mut res := CSpan(s = gd.ret_ts, n = gd.ret_tl)
+  if gd.ret_tl == 0 { return res }
+  mut pc := gd.params_head
+  mut i : i64 = 0
+  loop {
+    match pc {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if lower_ctx::streq(src, pm.ns, pm.nl, gd.ret_ts, gd.ret_tl) {
+          if i == tpi { res = ta }
+          if i == tpi2 { res = ta2 }
+          if i == tpi3 { res = ta3 }
+        }
+        pc = pm.next
+        i += 1
+      }
+      None => { break }
+    }
+  }
+  res
+}
+
 ## Is `e` a direct call returning a fixed array `[T; N]`? Keep this classifier separate from
 ## `slice_ret_call`: a Slice result has its own `{ptr,len}` return convention and existing local/view
 ## lowering, while fixed-array shapes outside the bounded `[u8; N]`, 1 <= N <= 16 carrier remain
@@ -22859,6 +22932,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
     ## FN-6 — a reference to a LIFTED lambda as a value: push its code pointer `leaq
     ## <module>__lam<fnpos>(%rip)`. Calling it is the existing indirect-call path (`call *%rax`).
     Expr::FnRef(fnpos, fms, fml) => {
+      refuse_array_fn_address(cx.decls, cx.src, lam_idx_by_fnpos(cx.decls, fnpos), fnpos)
       push_str(sb, "  leaq ")
       emit_mangled_def(sb, cx.src, fms, fml, fnpos, 0)
       push_str(sb, "(%rip), %rax\n  pushq %rax\n")
@@ -22897,6 +22971,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         else { mcv = module_const_value(cx.decls, cx.src, s, n) }
       }
       if isfv {
+        refuse_array_fn_address(cx.decls, cx.src, resolve_callee_idx(cx.decls, cx.src, fvs, fvn, cx.mod_s, cx.mod_l), s)
         push_str(sb, "  leaq ")
         emit_mangled_call(sb, cx.src, fvs, fvn, cx.mod_s, cx.mod_l, cx.decls)
         push_str(sb, "(%rip), %rax\n  pushq %rax\n")
@@ -24455,6 +24530,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       if dynslot >= 0 and deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, cs, cl))).ek == 11 {
         cx.call_cidx = -1
         cx.sret_call = 0
+        dvr := ind_call_ret_span(e, cx.decls, cx.src, a)
+        refuse_array_result(cx.src, cs, dvr.s, dvr.n)
         ## FLOAT ARGUMENT CLASS (FN-6 / SysV): the `dyn` type's own signature says which user arguments
         ## are `f64`/`f32` and so must ride %xmm rather than a GPR.
         cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
@@ -24480,6 +24557,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       fvslot := slot_of(cx.slots, cx.src, cs, cl)
       if fvslot >= 0 {
         cx.call_cidx = -1
+        fvr := ind_call_ret_span(e, cx.decls, cx.src, a)
+        refuse_array_result(cx.src, cs, fvr.s, fvr.n)
         ## FLOAT ARGUMENT CLASS (FN-6 / SysV): an `f64`/`f32` parameter of the fn VALUE takes an SSE
         ## register. Without the mask every argument rode a GPR while the callee (a real fn with real
         ## float params) read %xmm — right only by accident, when %xmm0 still held the value from the
@@ -24679,6 +24758,11 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         emit_generic_sig_suffix(sb, cx.decls, cx.src, gd, deref(cx.mar))
         push_str(sb, "\n")
         emit_call_cleanup(sb, nvals)
+        ## a declared `[u8; N]` is classified like that of a named function; a `-> T` bound to an array is not
+        if fixed_array_byte_return_len_span(cx.src, gd.ret_ts, gd.ret_tl) < 1 {
+          gr := generic_result_span(cx.src, gd, i64(tpi), tpi2, tpi3, ta, ta2, ta3)
+          refuse_array_result(cx.src, cs, gr.s, gr.n)
+        }
         if callee_returns_float(cx.decls, cx.src, gi) {
           push_str(sb, "  movq %xmm0, %rax\n  pushq %rax\n")
         } else {
@@ -24696,6 +24780,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## (`emit_inline_call`, shared with the operator-routing path). Tail-expression + statement bodies.
       inl_ci := inline_callee_idx(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l)
       if inl_ci >= 0 and var_ci < 0 and cx.inl_tmp >= 0 {
+        ind := deref(lower_ctx::decl_get(cx.decls, usize(inl_ci)))
+        refuse_array_result(cx.src, cs, ind.ret_ts, ind.ret_tl)
         emit_inline_call(inl_ci, args_head, sb, cx, a, nl)
         return
       }
@@ -30703,6 +30789,7 @@ emit_st_expr_stmt := fn(e : ptr(Expr), nx : Option(ptr(mut Stmt)), head : Option
           cx.sret_call = ov
           cx.agg_next = ov_next
         } else {
+          DISCARDED_CALL = call_parts(e).cs
           emit_gas(e, sb, cx, a, nl)
         }
         push_str(sb, "  popq %rax\n")

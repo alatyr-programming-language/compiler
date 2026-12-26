@@ -30,6 +30,10 @@ _full_gate_filter_guard() {
     echo "FAIL: authoritative scripts/full.sh refuses non-empty ALATYR_E2E_FILTER; use scripts/e2e_fast.sh <filter> or run filtered scripts/e2e.sh directly." >&2
     return 2
   fi
+  if [ -n "${ALATYR_E2E_FILTER_FILE:-}" ]; then
+    echo "FAIL: authoritative scripts/full.sh refuses ALATYR_E2E_FILTER_FILE; it selects rows for scripts/pre_gate.sh, and a file of drop lines would leave a nearly complete run." >&2
+    return 2
+  fi
   ## One shard of E2E is never the gate's E2E (#2073): only `--e2e-shard` sets it, for e2e.sh alone.
   if [ -n "${ALATYR_E2E_SHARD:-}" ]; then
     echo "FAIL: authoritative scripts/full.sh refuses ALATYR_E2E_SHARD; gate.yml's shard jobs run 'full.sh --e2e-shard <k> <dir>' and the e2e part judges their union." >&2
@@ -66,6 +70,12 @@ _full_gate_filter_self_test() {
       ;;
   esac
   echo "ok   full gate self-test: non-empty ALATYR_E2E_FILTER is rejected before the gate"
+  _full_probe_output="$(ALATYR_E2E_FILTER_FILE=/dev/null bash "$ROOT/scripts/full.sh" 2>&1)"
+  _full_probe_rc=$?
+  case "$_full_probe_rc:$_full_probe_output" in
+    2:*"refuses ALATYR_E2E_FILTER_FILE"*) echo "ok   full gate self-test: an inherited ALATYR_E2E_FILTER_FILE is rejected before the gate (#2070)" ;;
+    *) echo "FAIL full gate self-test: full.sh with ALATYR_E2E_FILTER_FILE exited $_full_probe_rc without refusing it" >&2; return 1 ;;
+  esac
   _full_probe_output="$(ALATYR_E2E_SHARD=1/4 bash "$ROOT/scripts/full.sh" 2>&1)"
   _full_probe_rc=$?
   case "$_full_probe_rc:$_full_probe_output" in
