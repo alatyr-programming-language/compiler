@@ -17115,6 +17115,9 @@ check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool
 ## #1992: a call to such a set is built too, as the member its arguments select (`ir::build::callee`).
 run_x86 ir_overload_call 42
 check_ir_took ir_overload_call scalars places aggs order scoped unscoped each inst__u64 inst__u8 main
+## #1992: a library name that several library modules declare is the function the arguments fit.
+run_x86 ir_lib_name_pick 42
+check_ir_took ir_lib_name_pick bump either__u64 either__u32 main
 ## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
 ## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
 run ir_abi_c_def 42

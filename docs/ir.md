@@ -590,7 +590,10 @@ last step, the first-declared fallback, answers a name nothing in scope binds, a
 as `call: bare name neither the calling module nor an ancestor declares or imports`. A module nearer
 than the function's that binds the name to a type, a brand, a value or another alias shadows the function
 (Declarations §6.1), and the call is refused the same way; a listed projection of such a name is not seen yet. A local or parameter of that name shadows
-the module's function (Declarations §6.1) and is refused as a value callee. The rules
+the module's function (Declarations §6.1) and is refused as a value callee. A name that only library modules
+declare, and more than one of them (`unwrap` of `base::option` and of `base::result`), is the function whose
+parameters fit the arguments (`ir::build::callee::co_lib`, #1992); when more than one may fit, or a program
+module declares the name too, the refusal above stays. The rules
 above for a generic callee, an overload set and another module's signature apply to the function the module
 binds as they do to a qualified callee.
 

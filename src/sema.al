@@ -4990,6 +4990,37 @@ callee_param_is_type := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s 
   r
 }
 
+## Whether the functions named `[s, s+n)` that take `nargs` arguments all have a value parameter at `pidx`,
+## and there is one. For the records alone: `callee_param_is_type` asks every function of the name.
+sema_param_is_value_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, pidx : usize, nargs : usize) -> bool {
+  mut r := false
+  cnt := rt::vec_len(deref(decls))
+  th := sema_tail_hash(src, s, n)
+  mut jc := sni_lo(cnt, th)
+  jce := sni_hi(cnt, th)
+  while jc < jce {
+    i := sni_at(cnt, jc)
+    jc = jc + 1
+    d := deref(decl_get(decls, i))
+    if d.kind != lower_layout::DECL_KIND_FN or d.arity != nargs or not name_matches(src, d.name_start, d.name_len, s, n) { continue }
+    r = true
+    mut pp := d.params_head
+    mut k : usize = 0
+    loop {
+      match pp {
+        Some(ppq) => {
+          pm := deref(param_p(ppq))
+          if k == pidx and str_at((src + pm.ts), pm.tl) == "type" { return false }
+          k = k + 1
+          pp = pm.next
+        }
+        None => { break }
+      }
+    }
+  }
+  r
+}
+
 ## docs/ir.md §3.8 item 7 — does the call of generic `[s, s+n)` with `nargs` written arguments leave
 ## every type parameter implicit (Functions §5: its arguments are the value parameters alone, as the
 ## UFCS desugar `r.expect(m)` → `expect(r, m)` writes them)? Then no written argument sits at a
@@ -15593,7 +15624,9 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
             ## docs/ir.md §3.8 item 7 — a value written where the callee's type arguments are all
             ## implicit is not a type argument: it is walked for its records (verdict-free; checking
             ## it is the checker's own question, #887).
-            if qgen and ir::sty_on() and callee_param_is_type(decls, upto, src, qcs, qcl, pidx, a) and callee_type_args_implicit(decls, upto, src, qcs, qcl, qnargs) {
+            ## Nor is one where no function of the name that takes as many arguments has a type parameter: the
+            ## `o` of `unwrap(u64, o)`, beside a `unwrap(T, E, self)` of another module.
+            if qgen and ir::sty_on() and callee_param_is_type(decls, upto, src, qcs, qcl, pidx, a) and (callee_type_args_implicit(decls, upto, src, qcs, qcl, qnargs) or sema_param_is_value_at(decls, src, qcs, qcl, pidx, qnargs)) {
               sema_ct_record(CtWalk.WkValue(ga.e), CtVar.CvNone, 0, 0, ir::expr_span(ga.e), decls, upto, src, a, locals, nloc)
             }
             if qprog or not (qgen and callee_param_is_type(decls, upto, src, qcs, qcl, pidx, a)) {
