@@ -478,7 +478,7 @@ that finds the cause returns it (`ib_callee` answers `CeNo(<cause>)`). A call in
 `ib_callee` once more (`ib_agg_call_why`) for the callee's cause, rather than keeping a copy of its tests. A
 call refused for a reason with no such label keeps `expr Call`, and a sema gap at a call keeps
 `sema-gap …: expr Call`. The golden `ig_callwhy` pins four labels across five calls: a generic callee
-whose type arguments are inferred, more than eight arguments, an extern callee, and an `in` array and a
+whose type argument a literal would give, more than eight arguments, an extern callee, and an `in` array and a
 `...T` rest argument, which share the parameter type-or-mode label. It also builds one generic call
 whose type arguments are written (below).
 
@@ -635,14 +635,16 @@ A **generic callee** is called at its **instance** (IR-40, #1786). The builder d
 instance; a generic body stays `generic function (needs a mono instance)`. The call names a symbol that
 carries the type arguments as the call writes them (`ir::prog_inst_sym`, printed `@id(u64)`), and the
 target's legacy emitter defines the instance. The builder takes the call only when the instance is
-the call's own text: every type parameter is passed (an inferred one is `call: generic callee whose
-type arguments are inferred rather than written`), and each argument is a written type, not a name the
+the call's own text: every type parameter is passed, and each argument is a written type, not a name the
 caller binds. At most three type parameters are allowed. With the type parameters replaced, every value
 parameter and the result must be a kernel scalar or a pointer passed by value; any
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
 is not an extern or a generic overload set (`emit_generic_sig_suffix`, #472). A `when` guard is folded for
 the instance by the fold the instance pass uses (`lower::inst_guard_fold`), and the call is built when it folds
-to true.
+to true. A call that leaves the one type argument out (Functions §5) is built as the same call with it written, when
+the first value parameter that names `T` is spelled `T` and its argument's type has a spelling in the source
+(`ir/build/targs.al`): a struct or enum value, or a declared scalar binding. Any other inferred call is
+`call: generic callee whose type arguments are inferred rather than written`.
 The legacy instance pass must bind the call to the same declaration (`lower::generic_decl_of`), and no
 non-generic function anywhere may share the name, because the legacy emitter may route such a call to
 that namesake (`nongen_type_match`). Both of those refusals are `… binds to another declaration`.

@@ -26,6 +26,7 @@ param_p := ast::param_p
 streq := lower_ctx::streq
 (ib_callee_of) := callee
 (lq_bytes) := layoutq
+(ta_omitted) := targs
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -2180,7 +2181,11 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
     }
   }
   match ce {
-    CeGen(g2) => { return ib_call_generic(bp, a, e, cs, cl, usize(g2), na, ah) }
+    CeGen(g2) => {
+      to : Option(IbFull) = ta_omitted(bp, a, usize(g2), na, ah)
+      match to { Some(tc) => { return ib_call_full(bp, a, e, cs, cl, tc) }; None => {} }
+      return ib_call_generic(bp, a, e, cs, cl, usize(g2), na, ah)
+    }
     CeNo(c2) => { ib_refuse_call(bp, e, NyWhy.NwOutside, c2) }
     CeFn(x2) => {}
   }
@@ -4599,7 +4604,15 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       }
       fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
       match fo { Some(gc) => { return ib_gen_call_agg_type(bp, a, gc.di, gc.na, Option(ptr(mut Arg)).Some(gc.ah)) }; None => {} }
-      match ce { CeGen(g2) => { return ib_gen_call_agg_type(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
+      match ce {
+        CeGen(g2) => {
+          to : Option(IbFull) = ta_omitted(bp, a, usize(g2), na, ah)
+          match to { Some(tc) => { return ib_gen_call_agg_type(bp, a, tc.di, tc.na, Option(ptr(mut Arg)).Some(tc.ah)) }; None => {} }
+          return ib_gen_call_agg_type(bp, a, usize(g2), na, ah)
+        }
+        CeFn(d2) => {}
+        CeNo(c2) => {}
+      }
     }
     ## Slice 4a: an enum literal names its enum; a generic one names no instance, so only an annotation types it.
     Expr::EnumLit(es, el, vs, vl, np, ph) => { return ib_enum_named(bp, a, es, el) }
