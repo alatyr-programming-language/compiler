@@ -80,9 +80,7 @@ pub agg_field_of := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx))
       oc := str_at((cx.src + own.s), 1)
       if oc != "(" and oc != "[" { ft = own }
       else if cx.it_l != 0 {
-        ## the struct lays such an argument out as one word (#1849), so the field has no address to pass
-        if lower_layout::spelled_in_file(cx.src, bt.s) { lower_show_src_line(cx.src, bt.s) }
-        panic("selfhost: a field of a generic struct whose type argument is a tuple or an array cannot be passed on yet; name the argument (`P := struct { ... }`)")
+        reject_tuple_targ_field(cx, bt.s)
       }
     }
     if cx.gp_l != 0 and cx.it_l != 0 and ft.n != 0 and lower_ctx::streq(cx.src, ft.s, ft.n, cx.gp_s, cx.gp_l) { ft = CSpan(s = cx.it_s, n = cx.it_l) }
@@ -120,6 +118,40 @@ pub agg_field_of := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx))
     }
   }
   res
+}
+## A generic struct lays a tuple or an array argument out as one word (#1849), so a field `v : T` holding one has no
+## address to pass. `s` is the struct type as written.
+reject_tuple_targ_field := fn(cx : ptr(LCtx), s : usize) {
+  if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
+  panic("selfhost: a field of a generic struct whose type argument is a tuple or an array cannot be passed on yet; name the argument (`P := struct { ... }`)")
+}
+## Refuse to compare `e` when its type is a generic struct that spells an enclosing type parameter (`a : G(U)`) bound
+## to a tuple or an array, and a field is declared as the struct's own parameter. The derived `eq` is instantiated at
+## the text `G(U)` and cannot see what `U` is, so `agg_field_of` cannot refuse it there.
+pub reject_tuple_targ_compare := fn(e : ptr(Expr), cx : ptr(LCtx)) {
+  t := expr_type_span(e, cx)
+  if t.n == 0 { return }
+  hd := base_type_name(cx.src, t.s, t.n)
+  di := struct_decl_of(cx.decls, cx.src, hd.s, hd.n)
+  if di < 0 { return }
+  mut f := deref(lower_ctx::decl_get(cx.decls, usize(di))).fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        own := own_param_targ(cx.decls, cx.src, t, CSpan(s = fd.ts, n = fd.tl), deref(cx.mar))
+        if own.n != 0 {
+          enc := call_tparam_targ(cx, own.s, own.n)
+          if enc.n != 0 {
+            c := str_at((cx.src + enc.s), 1)
+            if c == "(" or c == "[" { reject_tuple_targ_field(cx, t.s) }
+          }
+        }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
 }
 ## The type argument the struct type `bt` spells for its own type parameter `ft`; 0/0 when `ft` names none, or
 ## `bt` spells no argument.

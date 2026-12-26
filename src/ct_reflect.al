@@ -202,11 +202,12 @@ ct_member_mutable := fn(e : ptr(Expr), src : ptr(u8)) -> CtFact {
 
 ## The case a comptime `match` scrutinee has: a `TypeInfo` case, a `ScalarKind` case, or `Some`/`None` of a
 ## variant's payload. `CkUnknown` is a scrutinee whose case is not known here: no arm is picked for it, a `_`
-## included, since the arm the type does have may stand above the `_`.
+## included, since the arm the type does have may stand above the `_`. `CkWord` is the kind of a payload held as
+## one word whose type no text gives (`ct_open_word`).
 pub CtKind := enum {
   CkUnknown,
   CkStruct, CkEnum, CkUnion, CkBrand, CkScalar, CkArray, CkTuple, CkPointer, CkStr, CkFunction,
-  CkBool, CkChar, CkInt, CkUint, CkBits, CkFloat,
+  CkBool, CkChar, CkInt, CkUint, CkBits, CkFloat, CkWord,
   CkSome, CkNone,
 }
 ## The spelling an arm names the case with; `None` for an unknown case, which no arm names.
@@ -229,6 +230,8 @@ ct_kind_name := fn(k : CtKind) -> Option(str) {
     CtKind::CkUint => { return Option(str).Some("Uint") }
     CtKind::CkBits => { return Option(str).Some("Bits") }
     CtKind::CkFloat => { return Option(str).Some("Float") }
+    ## no arm spells this one, so only a `_` takes it
+    CtKind::CkWord => { return Option(str).Some("(word)") }
     CtKind::CkSome => { return Option(str).Some("Some") }
     CtKind::CkNone => { return Option(str).Some("None") }
   }
@@ -294,7 +297,15 @@ ct_type_case_of := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8
   if ct_kind_known(k) { return CtCase(kind = k, ts = u.s, tl = u.n) }
   w := targ_product_rhs(decls, src, u.s, u.n)
   if w.n != 0 and ct_is_type(w.s, w.n, decls, src, 0) { return CtCase(kind = ct_type_case(w.s, w.n, decls, src), ts = w.s, tl = w.n) }
+  if ct_open_word(u.s, u.n, decls, src) { return CtCase(kind = CtKind.CkScalar, ts = u.s, tl = u.n) }
   CtCase(kind = CtKind.CkUnknown, ts = u.s, tl = u.n)
+}
+## Is the text a type parameter that its declaration spells and no argument replaced? So reads the payload of a
+## value whose type leaves its arguments out (`T` of `Some(T)` for `o := Option.Some(3)`) or spells them with the
+## parameter of the function around it (`a : Option(T)`, passed on by an implicit `eq(a, b)`). The value holds it as
+## one word, and a word is what it is compared and hashed as.
+ct_open_word := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  not ast::span_is_synthetic(ts) and lower_layout::targ_is_tparam(decls, src, ts, tl)
 }
 ## Is the text a type, not a value of the same shape: `(u64, u8)` and `[u64; 3]`, not `(1, 2)` and `[0; 3]`?
 ct_is_type := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8), depth : usize) -> bool {
@@ -422,7 +433,10 @@ pub ct_case := fn(scrut : ptr(Expr), ts : usize, tl : usize, decls : ptr(rt::Vec
   }
   rd := ct_read_text(scrut, src)
   k := ct_bound_type(src, rd.s, rd.n, true)
-  if k.n != 0 { return CtCase(kind = ct_scalar_case(k.s, k.n, src), ts = k.s, tl = k.n) }
+  if k.n != 0 {
+    sk : CtKind = if ct_open_word(k.s, k.n, decls, src) { CtKind.CkWord } else { ct_scalar_case(k.s, k.n, src) }
+    return CtCase(kind = sk, ts = k.s, tl = k.n)
+  }
   pm := ct_member_read(scrut, src, "payload")
   match pm {
     Some(q) => {
@@ -516,7 +530,7 @@ pub ct_arm_bound := fn(in out f : CtBound, c : CtCase, q : ptr(mut Arm), decls :
     CtKind::CkSome => { lone = false }
     CtKind::CkUnknown | CtKind::CkStruct | CtKind::CkEnum | CtKind::CkUnion
       | CtKind::CkTuple | CtKind::CkStr | CtKind::CkFunction | CtKind::CkBool | CtKind::CkChar | CtKind::CkInt | CtKind::CkUint | CtKind::CkBits
-      | CtKind::CkFloat | CtKind::CkNone => { return false }
+      | CtKind::CkFloat | CtKind::CkWord | CtKind::CkNone => { return false }
   }
   if lone {
     f.sort = CtBindSort.BDesc

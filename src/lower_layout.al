@@ -7219,7 +7219,7 @@ targ_decl_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
 ## which the instance's substitution replaces. Resolved as the alias, `inner` was registered at `u8`, the
 ## call named `…__inner__u64`, and the link failed (#1808). One scan of the declarations finds the
 ## enclosing one; the callers ask only when a module-level declaration of the name answers.
-targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+pub targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   tl := targ_tail(src, s, n)
   if tl.s != s or n == 0 { return false }
   enc : Option(usize) = decl_around(decls, s)

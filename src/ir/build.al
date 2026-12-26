@@ -12751,7 +12751,7 @@ ib_bs_comp_for := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
         CtKind::CkEnum => { if civ != 0 { di = lower_layout::enum_decl_of(decls, src, t.s, t.n) } }
         CtKind::CkUnknown | CtKind::CkUnion | CtKind::CkBrand | CtKind::CkArray | CtKind::CkTuple
           | CtKind::CkPointer | CtKind::CkStr | CtKind::CkFunction | CtKind::CkBool | CtKind::CkChar | CtKind::CkInt
-          | CtKind::CkUint | CtKind::CkBits | CtKind::CkFloat | CtKind::CkSome | CtKind::CkNone => {}
+          | CtKind::CkUint | CtKind::CkBits | CtKind::CkFloat | CtKind::CkWord | CtKind::CkSome | CtKind::CkNone => {}
       }
     }
     None => {}

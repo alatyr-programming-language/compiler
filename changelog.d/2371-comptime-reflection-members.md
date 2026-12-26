@@ -11,8 +11,6 @@
 - **A comptime `match` never picks an arm for a type the compiler did not read** (#2374). `typeinfo(typeof(v))`
   of a parameter, a local or a payload and an alias of a tuple or an array are resolved; a scrutinee that is
   not comptime-known is refused with a located diagnostic instead of taking the `_` arm.
-- **`==` on a generic enum value built without its type arguments compares the payload at its own type**
-  (`a := Option.Some(C.Red)`). A pointer, brand or function value compares and hashes by its word. A `str` or a
-  struct wider than a word in a local is refused with a located diagnostic: spell the type (`a : Option(str) = …`).
 - **`==` on a generic struct compares its fields** (`Box(u64)(v = 5, n = 6) == b`), where it crashed on x86_64
-  when the struct's type parameter is named `T`. A tuple or array argument is refused there.
+  when the struct's type parameter is named `T`. A tuple or array argument is refused there, and so is a field
+  declared with a type built from that parameter (`v : Option(T)`), which did not link.

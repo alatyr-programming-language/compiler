@@ -77,7 +77,7 @@ ecallee_is := ast::ecallee_is
 ## The MONOMORPHIZATION PRE-PASS (`src/lower/mono.al`) — a CHILD module under MOD-12. `_bdt_active`
 ## went with it; `COLLECT_BODY`/`COLLECT_MOD_*`/`EMIT_BODY`/`EMIT_PARAMS` stay HERE and are read and
 ## WRITTEN from the child through the §3 ancestor chain.
-(block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts, takes_bare_tparam) := mono
+(block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts) := mono
 ## The SCALAR-LEAF IR FAST PATH (`src/lower/leaf_ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
 ## §3 ancestor chain; `emit_fn_ir` itself stays HERE too, because it calls the `collect_slots` CHILD and
@@ -104,7 +104,7 @@ ecallee_is := ast::ecallee_is
 ## serialized `CLAYOUT` lanes S3(a)-S3(d) touched. The types (`AggFld`, `FPParts`, `FieldAgg`,
 ## `IFPlace`, `StdFieldPath`, `StdIdxOne`, `StdIdxPath`) stay HERE — the parent constructs and reads
 ## them too, and the child builds them through the §3/TYPE-ANCESTOR chain.
-(agg_field_of, agg_base_struct_span, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
+(agg_field_of, agg_base_struct_span, reject_tuple_targ_compare, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
 (emit_rodata_decl) := rodata
 (scan_str_arg_expr, scan_str_arg_stmts, scan_agg_width_expr, scan_agg_width_stmts, scan_agg_arg_expr, scan_agg_arg_stmts, agg_unbound_sret_block) := scratch
 
@@ -11831,9 +11831,72 @@ names_unknown_tparam := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
   }
   false
 }
+## Refuse the type `[s, s+n)` of a comptime loop's member when it cannot be passed on: a generic struct declares it
+## as a type built from its own parameter (`o : Option(T)` in `Box(T)`), and `member_misread` says it would be read
+## as another type.
+reject_misread_member := fn(cx : ptr(LCtx), s : usize, n : usize) {
+  mut c := ct_members_top()
+  loop {
+    match c {
+      Some(q) => {
+        m := deref(ct_mem_p(q))
+        if m.named and n != 0 and m.ts == s and m.tl == n and member_misread(q, cx) {
+          if lower_layout::spelled_in_file(cx.src, m.cs) { lower_show_src_line(cx.src, m.cs) }
+          panic("selfhost: a field of a generic struct declared with a type built from the struct's own type parameter (`o : Option(T)`) cannot be passed on for this type argument yet; name the field's type with a struct of its own")
+        }
+        c = m.up
+      }
+      None => { break }
+    }
+  }
+}
+## The own type parameters in the declared type of the struct member `mp` stand for what the struct type spells. The
+## text is passed on as it is declared, so it is misread where the enclosing generic has a parameter of the same name
+## with another argument (`base::derive::eq` at `T` = `Box(u64)`), and where a generic enum in it holds an argument
+## wider than the one word its open payload is read as. A pointer is its address whatever it points to.
+member_misread := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
+  m := deref(ct_mem_p(mp))
+  hd := base_type_name(cx.src, m.cs, m.cl)
+  di := struct_decl_of(cx.decls, cx.src, hd.s, hd.n)
+  if di < 0 or ast::span_is_synthetic(m.ts) { return false }
+  match lower_layout::decl_around(cx.decls, m.ts) {
+    Some(k) => { if k != usize(di) { return false } }
+    None => { return false }
+  }
+  mh := base_type_name(cx.src, m.ts, m.tl)
+  if str_at((cx.src + mh.s), mh.n) == "ptr" { return false }
+  mut wide := false
+  mut in_enum := false
+  mut i : usize = 0
+  while i < m.tl {
+    w := type_text_word(cx.src, m.ts + i, m.tl - i)
+    pos := lower_layout::param_pos(cx.decls, usize(di), cx.src, m.ts + i, w, deref(cx.mar))
+    if pos >= 0 {
+      own := typearg_at(cx.src, hd.s, hd.n, usize(pos))
+      enc := call_tparam_targ(cx, m.ts + i, w)
+      if enc.n != 0 and not lower_ctx::streq(cx.src, own.s, own.n, enc.s, enc.n) { return true }
+      if own.n != 0 and targ_is_wide(cx, own.s, own.n) { wide = true }
+    } else if enum_decl_of(cx.decls, cx.src, m.ts + i, w) >= 0 { in_enum = true }
+    i = i + w
+  }
+  wide and in_enum
+}
+## Does the type argument `[s, s+n)` take more than one word?
+targ_is_wide := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  h := str_at((cx.src + s), 1)
+  h == "(" or h == "[" or agg_words(cx.decls, cx.src, s, n, deref(cx.mar)) > 1
+}
+## The enclosing instance's argument for its type parameter `[s, s+n)`; empty when it has none of that name.
+call_tparam_targ := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  if cx.gp_l != 0 and lower_ctx::streq(cx.src, s, n, cx.gp_s, cx.gp_l) { return CSpan(s = cx.it_s, n = cx.it_l) }
+  if cx.gp2_l != 0 and lower_ctx::streq(cx.src, s, n, cx.gp2_s, cx.gp2_l) { return CSpan(s = cx.it2_s, n = cx.it2_l) }
+  if cx.gp3_l != 0 and lower_ctx::streq(cx.src, s, n, cx.gp3_s, cx.gp3_l) { return CSpan(s = cx.it3_s, n = cx.it3_l) }
+  CSpan(s = 0, n = 0)
+}
 ## The type argument `[s, s+n)` a call writes, over the enclosing instance's arguments. A type parameter whose own
 ## argument is not known (`emit_call` recovers no text for a nested tuple or an array) cannot be passed on.
 call_targ_span := fn(cx : ptr(LCtx), s : usize, n : usize) -> CSpan {
+  reject_misread_member(cx, s, n)
   t := subst_targ_span(cx.src, s, n, cx.mar, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
   if n != 0 and t.n == 0 {
     if lower_layout::spelled_in_file(cx.src, s) { lower_show_src_line(cx.src, s) }
@@ -21285,99 +21348,7 @@ gen_ret_str_infer := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), 
   res
 }
 
-## The type argument an implicit generic call leaves out, a bare generic enum type completed with its own
-## arguments (`Option` of `eq(o, Option.Some(1))`), as the collection records it. Where the arguments are not
-## read the type stays bare, and a body that asks for them is refused.
 infer_implicit_targ := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> CSpan {
-  t := infer_implicit_named(gi, args_head, cx, a)
-  if t.n == 0 or not takes_bare_tparam(deref(lower_ctx::decl_get(cx.decls, usize(gi))), cx.src) { return t }
-  e0 := arg_expr_at(args_head, 0, a)
-  e1 : ptr(Expr) = match args_after(args_head) { Some(q) => { deref(arg_p(q)).e }; None => { e0 } }
-  gd := deref(lower_ctx::decl_get(cx.decls, usize(gi)))
-  word := is_word_derive(gd, cx.src)
-  mut tp := cx_targs(cx)
-  c : lower::static_type::EnumType = if word { lower::static_type::derive_enum_type(t, e0, e1, derive_hashes(gd, cx.src), Option(ptr(GuardTP)).Some(ptr(tp)), cx.decls, cx.src, a, cx.mar) } else { lower::static_type::enum_type(t, e0, e1, cx.decls, cx.src, a, cx.mar) }
-  match c {
-    lower::static_type::EnumType::Spelled(s, n) => {
-      if names_unknown_tparam(cx, s, n) { return t }
-      call_targ_span(cx, s, n)
-    }
-    lower::static_type::EnumType::Inferred(s, n) => {
-      if word {
-        if not lower::static_type::payloads_unmet(e0, e1, cx.src) and (ctor_payload_wide(e0, cx, a) or ctor_payload_wide(e1, cx, a)) { reject_ctor_targ(e0, cx.src) }
-        return CSpan(s = s, n = n)
-      }
-      if names_unknown_tparam(cx, s, n) { return t }
-      r := call_targ_span(cx, s, n)
-      ## the enclosing instance's own argument lays the type out otherwise than the constructor was
-      if lower::static_type::enum_type_relaid(r, cx.decls, cx.src, a) { reject_ctor_targ(e0, cx.src) }
-      r
-    }
-    lower::static_type::EnumType::Same => { t }
-    lower::static_type::EnumType::Open => { t }
-    lower::static_type::EnumType::Wide => {
-      reject_ctor_targ(e0, cx.src)
-      t
-    }
-  }
-}
-## The enclosing instance's type parameters and their arguments, as the collection holds them (`COLLECT_TP`).
-cx_targs := fn(cx : ptr(LCtx)) -> GuardTP {
-  GuardTP(gp_s = cx.gp_s, gp_l = cx.gp_l, its = cx.it_s, itl = cx.it_l,
-          gp2_s = cx.gp2_s, gp2_l = cx.gp2_l, its2 = cx.it2_s, itl2 = cx.it2_l,
-          gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
-}
-## Is `d` the `eq` or the `hash` of `base::derive`, which take a bare enum's payload as its word
-## (`static_type::derive_enum_type`)?
-is_word_derive := fn(d : Decl, src : ptr(u8)) -> bool {
-  if str_at((src + d.mod_start), d.mod_len) != "base__derive" { return false }
-  str_at((src + d.name_start), d.name_len) == "eq" or derive_hashes(d, src)
-}
-derive_hashes := fn(d : Decl, src : ptr(u8)) -> bool {
-  nm := str_at((src + d.name_start), d.name_len)
-  nm == "hash" or nm == "hash_of"
-}
-## Does the constructor `e` hold a payload of its enum's own parameter type that takes more than a word?
-ctor_payload_wide := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
-  el := enum_lit_full(e)
-  if not el.is_e or el.np != 1 { return false }
-  p := arg_expr_at(el.phead, 0, a)
-  vn := var_name_span(p)
-  ## a function's name has no slot
-  if vn.n != 0 and slot_of(cx.slots, cx.src, vn.s, vn.n) < 0 { return false }
-  agg_cmp_operand_words(p, cx, a) > 1 or is_str_operand(p, cx)
-}
-## `Option.Some(a) == Option.Some(b)` over a payload that takes more than a word: the variants are the same, so
-## the two are equal when the payloads are, compared at their own type. False when it is no such comparison.
-emit_ctor_payload_cmp := fn(op : u8, l : ptr(Expr), r : ptr(Expr), di : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
-  if (op != 20 and op != 28) or not is_word_derive(deref(lower_ctx::decl_get(cx.decls, usize(di))), cx.src) { return false }
-  pp := lower::static_type::ctor_payloads(l, r, cx.decls, cx.src, a)
-  if not pp.ok { return false }
-  t := agg_cmp_operand_tag(l, cx)
-  mut tp := cx_targs(cx)
-  c : lower::static_type::EnumType = lower::static_type::derive_enum_type(t, l, r, false, Option(ptr(GuardTP)).Some(ptr(tp)), cx.decls, cx.src, a, cx.mar)
-  match c {
-    lower::static_type::EnumType::Wide => {}
-    lower::static_type::EnumType::Same | lower::static_type::EnumType::Spelled | lower::static_type::EnumType::Inferred
-      | lower::static_type::EnumType::Open => { return false }
-  }
-  h := mk_expr(deref(cx.mar), Expr.Bin(op, pp.l, pp.r))
-  emit_gas(node_ptr(Expr, deref(cx.mar), h), sb, cx, a, nl)
-  true
-}
-## The second argument of a call, when it has one.
-args_after := fn(h : Option(ptr(mut Arg))) -> Option(ptr(mut Arg)) {
-  match h { Some(q) => { deref(arg_p(q)).next }; None => { Option.None } }
-}
-## Refuse a value whose generic enum type leaves out a type argument that has to be known, at its line.
-reject_ctor_targ := fn(e : ptr(Expr), src : ptr(u8)) {
-  vn := var_name_span(e)
-  el := enum_lit_info(e)
-  at := if vn.n != 0 { vn.s } else { el.es }
-  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
-  panic("selfhost: the type argument of this generic enum value is not read from its payload, or is wider than one word; spell the type (`o : Option(P) = Option.Some(p)`)")
-}
-infer_implicit_named := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> CSpan {
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
   mut tpn_s := 0
   mut tpn_l := 0
@@ -21410,7 +21381,10 @@ infer_implicit_named := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(
             ae := arg_expr_at(args_head, j, a)
             ## `one(v.(f))` in a comptime loop: `T` is the member's type (`infer_implicit_pre` agrees).
             pj := lower_ctx::ct_projection_type(ae, cx.src)
-            if pj.n != 0 { return pj }
+            if pj.n != 0 {
+              reject_misread_member(cx, pj.s, pj.n)
+              return pj
+            }
             r := expr_type_span(ae, cx)
             if r.n != 0 { return r }
             ## a struct/enum LITERAL arg carries its own type name (no `expr_type_span`) — recover it so `T`
@@ -23301,6 +23275,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if use_lt and (agg_cmp_operand_is_enum(l, cx) or agg_cmp_operand_is_enum(r, cx)) {
             panic("selfhost: ordering (< > <= >=) over a payload-carrying ENUM is not yet supported (base::derive::lt enum arm needs statement-form comptime-for-over-variants emit); compare with == / != or order the payload explicitly")
           }
+          reject_tuple_targ_compare(l, cx)
           di := derive_cmp_decl(cx.decls, cx.src, use_lt)
           if di >= 0 {
             dd := deref(lower_ctx::decl_get(cx.decls, usize(di)))
@@ -23310,9 +23285,6 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             a1 := if swap { l } else { r }
             arg1 := mk_arg(deref(cx.mar), Arg(e = a1, next = Option.None))
             arg0 := mk_arg(deref(cx.mar), Arg(e = a0, next = Option.Some(arg1)))
-            if emit_ctor_payload_cmp(op, l, r, di, sb, cx, a, nl) { return }
-            ## the derive compares the payload at its type, so an unread one is refused here, at the comparison
-            if lower::static_type::enum_type_open(infer_implicit_targ(di, Option.Some(arg0), cx, a), cx.decls, cx.src) { reject_ctor_targ(a0, cx.src) }
             cidx := mk_expr(deref(cx.mar), Expr.Call(dd.name_start, dd.name_len, 2, Option.Some(arg0)))
             cptr := node_ptr(Expr, deref(cx.mar), cidx)
             emit_gas(cptr, sb, cx, a, nl)
