@@ -566,12 +566,16 @@ ib_bind_typed := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usiz
 ## Bind `[s, s+n)` to `v` when no annotation spells the binding's type: a pattern binding (`Some(p)`) or
 ## `p := e`. A POINTER keeps the type sema recorded for the binding (`sty_bind_spell_get_cur`, D6), when
 ## that text means the same declarations here (`ib_spell_here`), so a place through it (`deref(p).f`,
-## `deref(p) = v`) is the one an annotated `p : ptr(T)` gives. Any other value stays untyped.
+## `deref(p) = v`) is the one an annotated `p : ptr(T)` gives; inside an instance, as the instance reads it
+## (`ib_sp`). Any other value stays untyped.
 ib_bind_recorded := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, v : VRegId) {
   if kty_is_ptr(vreg_ty(ib_b_f(bp), usize(v))) {
     rp : IbRecPt = ib_spell_here(bp, ir::sty_bind_spell_get_cur(s))
     match rp {
-      RpType(rs) => { ib_bind_typed(bp, a, s, n, v, rs.s, rs.n); return }
+      RpType(rs) => {
+        wo : Option(IbSpan) = ib_sp(bp, a, rs.s, rs.n)
+        match wo { Some(w) => { ib_bind_typed(bp, a, s, n, v, w.s, w.n); return }; None => {} }
+      }
       RpForeign => {}
       RpNone => {}
     }
@@ -2569,11 +2573,11 @@ ib_lib_overload_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
     if d.is_generic or d.arity != na or d.name_len != cl or not streq(src, d.name_start, d.name_len, cs, cl) { continue }
     cp : IbSpan = ib_first_value_type(src, d, no)
     ## Three kinds of concrete parameter are told apart here: `str`, a built-in scalar by its name, and a
-    ## pointer from anything but a pointer.
+    ## pointer from anything but a pointer whose pointee may be the same.
     if ib_spells_str(src, cp.s, cp.n) {
       if is_str { return IbLibCall.LcPlain(i) }
     } else if ib_spells_ptr(src, cp.s, cp.n) {
-      if is_ptr { return IbLibCall.LcNone }
+      if is_ptr and not ib_ptr_differs(bp, cp, ts) { return IbLibCall.LcNone }
     } else if ib_scalar_name(src, cp.s, cp.n) {
       if scalar and not named { return IbLibCall.LcNone }
       if named and streq(src, cp.s, cp.n, ts.s, ts.n) { return ib_lib_cmp(src, d) }
@@ -2584,6 +2588,23 @@ ib_lib_overload_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
   t := IrTArgs(ts = ts.s, tl = ts.n, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
   if not ib_targs_plain(decls, src, g, t, a) { return IbLibCall.LcNone }
   IbLibCall.LcGen(ib_full_args(decls, src, g, t, ah, a))
+}
+## Whether the pointer type `[c]` of a library function's parameter points at a struct and the pointer type
+## `[t]` of an argument surely at another type: a built-in scalar, or another struct or enum. An alias
+## (`String := strbuf::StrBuf`) is read as the type it names, and each name is the only type of its name.
+ib_ptr_differs := fn(bp : ptr(mut IbB), c : IbSpan, t : IbSpan) -> bool {
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  co : Option(IbSpan) = ib_pointee(bp, c.s, c.n)
+  to : Option(IbSpan) = ib_pointee(bp, t.s, t.n)
+  cn : IbSpan = match co { Some(x) => { x }; None => { return false } }
+  tn : IbSpan = match to { Some(y) => { y }; None => { return false } }
+  cp := lower_layout::targ_unalias(decls, src, cn.s, cn.n)
+  tp := lower_layout::targ_unalias(decls, src, tn.s, tn.n)
+  sc := lower_layout::struct_decl_of(decls, src, cp.s, cp.n)
+  if sc < 0 or not ib_type_name_unique(decls, src, cp.s, cp.n) { return false }
+  if ib_scalar_name(src, tp.s, tp.n) { return true }
+  ib_targ_agg(decls, src, tp.s, tp.n) and ib_type_name_unique(decls, src, tp.s, tp.n) and lower_layout::struct_decl_of(decls, src, tp.s, tp.n) != sc
 }
 ## The type argument of the instance being built that is spelled `str`, or an empty span: a `str` binding
 ## keeps no spelling of its type, and an instance is named by one.
@@ -14630,8 +14651,8 @@ ib_targ_str := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
 }
 ## Slice 10: whether the written type argument `[s, s+n)` applies a generic struct or enum to types that
 ## mean the same in every module (`Handle(u8)`): the base and every argument are the only type of their
-## name, or a built-in scalar, or such an application again. A niche-folded one stays out, as in slice 4,
-## and so does an enum that holds a narrow view (#2358): its instances are emitted by the legacy path.
+## name, or a built-in scalar, or such an application again. An enum stays out that holds a
+## narrow view (#2358): its instances are emitted by the legacy path.
 ib_targ_app := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   bn := lower_layout::base_type_name(src, s, n)
   if bn.n == 0 or bn.n >= n or not ib_type_name_unique(decls, src, bn.s, bn.n) { return false }
@@ -14639,7 +14660,7 @@ ib_targ_app := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
   if di < 0 { di = lower_layout::struct_decl_of(decls, src, bn.s, bn.n) }
   if di < 0 { return false }
   d : Decl = deref(ib_decl_ptr(decls, usize(di)))
-  if not d.is_generic or lower_layout::is_niche_folded(src, s, n) or enum_holds_narrow_view(decls, src, s, n, 0) { return false }
+  if not d.is_generic or enum_holds_narrow_view(decls, src, s, n, 0) { return false }
   mut k : usize = 0
   loop {
     x := lower_layout::typearg_at(src, bn.s, bn.n, k)
@@ -14649,10 +14670,16 @@ ib_targ_app := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
   }
   k > 0
 }
-## Whether the type argument `[s, s+n)` is a type that means the same in every module.
+## Whether the type argument `[s, s+n)` is a type that means the same in every module: a pointer does when
+## its pointee does.
 ib_targ_everywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   if ib_targ_scalar(src, s, n) or ib_targ_str(decls, src, s, n) { return true }
   if ib_targ_agg(decls, src, s, n) { return ib_type_name_unique(decls, src, s, n) }
+  if ib_spells_ptr(src, s, n) {
+    ps := lower_layout::ptr_target_pointee_s(src, s, n)
+    pn := lower_layout::ptr_target_pointee_n(src, s, n)
+    return pn != 0 and ib_targ_everywhere(decls, src, ps, pn)
+  }
   ib_targ_app(decls, src, s, n)
 }
 ## Slice 3: the written argument an instance's signature spelling `[s0, s0+n0)` stands for, when the
@@ -14673,8 +14700,8 @@ ib_targ_everywhere := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ##   (`ib_type_name_unique`), so every module that resolves it, a selector's included, reaches the same
 ##   declaration; and the whole spelling resolves alike from the published module and from module
 ##   `[ms, ms+ml)`, where the generic writes it (`lower_layout::type_span_resolves_alike`, the call side's
-##   check);
-## - the instance is not niche-folded: a folded `Option(ptr(…))` stays where it was.
+##   check).
+## A niche-folded `Option(ptr(T))` (Types §6.2) is one: its one-word layout is a plain function's (`ib_folded_shape`).
 ## `None` otherwise, and the instance or the call stays refused.
 ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : usize, ml : usize, s0 : usize, n0 : usize, in out a : rt::Arena) -> Option(IbSpan) {
   wo : Option(IbSpan) = ib_tparam_arg(src, g, s0, n0)
@@ -14700,7 +14727,6 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
   if gdi < 0 { return Option(IbSpan).None }
   ed : Decl = deref(ib_decl_ptr(decls, usize(gdi)))
   if not ed.is_generic or ed.kind != lower_layout::DECL_KIND_ENUM and ed.kind != lower_layout::DECL_KIND_STRUCT { return Option(IbSpan).None }
-  if lower_layout::is_niche_folded(src, w.s, w.n) { return Option(IbSpan).None }
   ## `Slice(T)` at a narrow element: the instance is emitted by the legacy path, which steps its view by
   ## the word, and this side by the element (`view_is_narrow`).
   if view_is_narrow(src, w.s, w.n) or enum_holds_narrow_view(decls, src, w.s, w.n, 0) { return Option(IbSpan).None }

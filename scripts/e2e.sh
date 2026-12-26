@@ -1874,6 +1874,56 @@ held_program() { # label, want, target...  (sources on stdin)
     if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
   done
 }
+## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
+## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.
+issue2070_library_name_after_string_held_test() {
+  held_program issue2070_library_name_after_string 50 x86_64 <<'EOF'
+show := fn(s : str) -> u64 { s.len }
+mark := fn(b : u8) -> u64 { if b == '#' or b == '"' { saturating_mul(u64(1), u64(3)) } else { 0 } } # "
+main := fn() -> u64 {
+  n := show("usage: tool
+  # comments start with a \"hash\"") + saturating_sub(u64(7), u64(4))
+  n + mark(35)
+}
+EOF
+}
+## #2070: a test build reaches the library from a `@test` too, whose name is its description: with a `#` in a
+## string of its body, with an empty description or none, and in a path dependency.
+issue2070_library_name_in_test_test() {
+  local d="$T/issue2070_library_name_in_test" got
+  rm -rf "$d"; mkdir -p "$d/app/src" "$d/dep/src" || { echo "FAIL issue2070_library_name_in_test: scratch"; fail=1; return; }
+  cat > "$d/hash.al" <<'EOF'
+@test("len") fn() {
+  s := "#ff0000" ; assert(s.len == saturating_add(u64(3), u64(4)))
+}
+EOF
+  cat > "$d/empty.al" <<'EOF'
+@test("") fn() {
+  assert(saturating_sub(u64(7), u64(4)) == 3)
+}
+EOF
+  cat > "$d/bare.al" <<'EOF'
+@test fn() {
+  assert(saturating_mul(u64(7), u64(4)) == 28)
+}
+EOF
+  echo 'dep := Package(version = "0.1.0", targets = [Target(kind = Kind.static_lib)])' > "$d/dep/package.al"
+  cat > "$d/dep/src/dep.al" <<'EOF'
+helper := fn(a : u64) -> u64 { a + 1 }
+pub usage := fn() -> u64 { 2 }
+@test("dependency test") fn() { assert(helper(1) == 2) }
+EOF
+  echo 'app := Package(version = "0.1.0", dependencies = [Dependency(name = "dep", source = DepSource.Path("../dep"))])' > "$d/app/package.al"
+  cat > "$d/app/src/main.al" <<'EOF'
+main := fn() -> u64 { dep::dep::usage() }
+@test("own test") fn() { assert(dep::dep::usage() == 2) }
+EOF
+  for t in hash.al empty.al bare.al app/package.al; do
+    _e2e_exec_in "$(dirname "$d/$t")" "$CC" test "$(basename "$t")" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "issue2070_library_name_in_test($t)" "$got"; then continue; fi
+    if [ "$got" = 0 ]; then echo "ok   issue2070_library_name_in_test($t): 0"; else echo "FAIL issue2070_library_name_in_test($t): rc=$got want 0"; fail=1; fi
+  done
+}
 ## #576: a module global whose initializer is an enum variant without a payload. aarch64 and
 ## riscv64 trap on it.
 issue576_nullary_enum_global_held_test() {
@@ -9774,6 +9824,57 @@ _lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
   done
   echo "ok   hashmap_$1(ir-took): insert, get and rehash selected from the shared IR on x86_64"
 }
+## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
+## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
+## instances on the legacy one are read by `shared`. The `HashMap` at `K = ptr(u64)` calls `eq` beside the
+## `eq` of two `ptr(String)`.
+ptr_type_argument_held_test() {
+  local d="$T/ptr_type_argument_held_test" f sel
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ptr_type_argument_held_test: scratch"; fail=1; return; }
+  cat > "$d/ptr_inst.al" <<'EOF'
+## Types §6.2: `Option(ptr(T))` is one word, as an instance's parameter and result and as its type argument.
+Node := struct { v : u64, w : u64 }
+wrap := fn(T : type, p : ptr(T)) -> Option(ptr(T)) { Option(ptr(T)).Some(p) }
+none_of := fn(T : type, p : ptr(T)) -> Option(ptr(T)) { Option(ptr(T)).None }
+pick := fn(T : type, a : Option(ptr(T)), b : ptr(T)) -> ptr(T) {
+  match a { Some(p) => { return p }; None => { return b } }
+}
+same := fn(T : type, v : T) -> T { v }
+shared := fn(n : ptr(Node), m : ptr(Node)) -> u64 {
+  o : Option(ptr(Node)) = wrap(Node, n)
+  z : Option(ptr(Node)) = none_of(Node, n)
+  q : ptr(Node) = pick(Node, o, m)
+  r : ptr(Node) = pick(Node, z, m)
+  if q.v != 40 or r.v != 7 { return 11 }
+  k : Option(ptr(Node)) = same(Option(ptr(Node)), o)
+  match k { Some(p) => { if p.w != 2 { return 12 } }; None => { return 13 } }
+  t : ptr(Node) = same(ptr(Node), m)
+  if t.w != 8 { return 14 }
+  u : ptr(Node) = o.unwrap()
+  if u.w != 2 { return 15 }
+  0
+}
+main := fn() -> u64 {
+  mut a := Node(v = 40, w = 2)
+  mut b := Node(v = 7, w = 8)
+  y := shared(ptr(a), ptr(b))
+  if y != 0 { return y }
+  42
+}
+## expect: run 42
+EOF
+  "$CC" x86-ir "$E2E_TEST/issue1081_derive_ptr_key.al" > "$d/ptr_key.s" 2>/dev/null
+  sel="$(_ir_selected_names "$d/ptr_key.s" alloc__hashmap__)"
+  for f in hashmap_insert hashmap_get hashmap_contains; do
+    case " $sel" in *" ${f}__ptr_u64__u64 "*) ;; *) echo "FAIL ptr_key(ir-took): $f not selected from the IR (selected: $sel)"; fail=1 ;; esac
+  done
+  local E2E_TEST="$d"
+  run ptr_inst 42
+  check_ir_took ptr_inst shared wrap__ptr_inst__Node none_of__ptr_inst__Node pick__ptr_inst__Node same__ptr_ptr_inst__Node same__base__option__Option_ptr_ptr_inst__Node
+  ir_cross ptr_inst 42 shared
+  ir_cross ptr_inst 42 wrap none_of pick same
+}
 ir_call_namesake_arity_derived_held_test() {
   "$CC" x86-ir "$E2E_TEST/ir_call_namesake_arity.al" > "$T/ir_call_namesake_arity.s" 2>/dev/null
   case " $(_ir_selected_names "$T/ir_call_namesake_arity.s" base__derive__)" in
@@ -17533,6 +17634,7 @@ run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
 ir_call_namesake_arity_derived_held_test
 lib_overload_omitted_held_test
+ptr_type_argument_held_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
@@ -22473,6 +22575,8 @@ check_build_located issue2051_binding_name_neg 10 "must bind a payload component
 issue2287_panic_message_test
 stale_binding_record_held_test
 ## Programs of issues that later work fixed, held where no fixture had the shape.
+issue2070_library_name_after_string_held_test
+issue2070_library_name_in_test_test
 issue576_nullary_enum_global_held_test
 issue631_struct_after_index_store_held_test
 issue1161_match_binding_return_arm_held_test
