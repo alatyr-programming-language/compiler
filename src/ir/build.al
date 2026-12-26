@@ -4363,8 +4363,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
               Some(r) => { if fd.wsize != r.n { return Option(IbSt).None } }
               None => {
                 ## Slice 3n: a field of a struct or enum type the builder lays out is a sub-object at the
-                ## field's place (`ib_field_agg`); not inside a `@packed` struct.
-                if packed { return Option(IbSt).None }
+                ## field's place (`ib_field_agg`).
                 fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
                 ## An array of structs or enums, in a WORD-tier struct (`ib_agarr_field_ty`).
                 mut agf := false
@@ -4382,16 +4381,21 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
                   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
                   match so { Some(sub) => {}; None => { return Option(IbSt).None } }
                 }
-                ## #1758: inside a BYTE-tier struct the field's slot is the child's §6.1 size, while the
-                ## builder lays a WORD-tier child out a word per field: the two coincide only for a
-                ## WORD-GRANULAR struct child (`lower_layout::std_struct_is_word_granular`, CLAYOUT S3),
-                ## so any other child (an enum, a narrower field) keeps the refusal.
-                if lev and not lower_layout::std_struct_is_word_granular(bv.decls, bv.src, fsp.s, fsp.n, a) { return Option(IbSt).None }
+                ## #1758: inside a levered struct the field's slot is the child's own size, while the
+                ## builder lays a WORD-tier child out a word per field: the two coincide for a
+                ## WORD-GRANULAR struct child (`lower_layout::std_struct_is_word_granular`, CLAYOUT S3).
+                ## #1992: a child of the parent's own tier is laid out byte-exactly by both. Any other
+                ## child (an enum, a narrower WORD-tier field) keeps the refusal.
+                if lev and not lower_layout::std_struct_is_word_granular(bv.decls, bv.src, fsp.s, fsp.n, a) {
+                  clk := lower_layout::layout_kind(bv.decls, bv.src, fsp.s, fsp.n, a)
+                  same := if packed { lower_layout::layout_kind_is_packed(clk) } else { lower_layout::layout_kind_is_byte(clk) }
+                  if not same { return Option(IbSt).None }
+                }
               }
             }
           }
         }
-        if lower_layout::field_align_attr(bv.src, fd.ns) >= 0 { return Option(IbSt).None }
+        if not packed and lower_layout::field_align_attr(bv.src, fd.ns) >= 0 { return Option(IbSt).None }
         if not packed and (lower_layout::field_offset_attr(bv.src, fd.ns) >= 0 or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0) { return Option(IbSt).None }
         nf = nf + 1
         f = fd.next
@@ -4406,7 +4410,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
   ## word in the WORD tier.
   mut al : usize = 8
   if lower_layout::layout_kind_is_byte(lk) { al = lower_layout::standard_struct_align(bv.decls, bv.src, s, n, a) }
-  if packed { al = 1 }
+  if packed { al = lower_layout::packed_struct_align(bv.decls, bv.src, s, n) }
   Option(IbSt).Some(IbSt(di = usize(sdi), s = s, n = n, size = sz, align = al))
 }
 ## #1798: the size of instance `[s, s+n)` (spelled whole) of the generic struct declared at `di` (`Box(S)`,
