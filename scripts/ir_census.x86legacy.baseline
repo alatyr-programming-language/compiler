@@ -341,7 +341,7 @@
 # and views, raw unions, tuples and fixed arrays as parameters and results, function values, slice variadics,
 # aggregates out of `bitcast`, literals without an annotation. Measured on omen with this change's own compiler
 # (`scripts/ir_census.sh --gate --targets --jobs 3`), with main f74686a3 merged:
-# corpus 1618 -> 1358, pilots 76 -> 46, refused 319 -> 315; src and lib do not move.
+# corpus 1595 -> 1358, pilots 76 -> 46, refused 319 -> 315; src and lib do not move.
 src=39
 lib=376
 corpus=1358
