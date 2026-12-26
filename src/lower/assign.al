@@ -1061,7 +1061,15 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
         gwft := field_type_span(cx.decls, cx.src, gwsli.ss, gwsli.sl, fns, fnl, a)
         mut gw_multi := false
         if gwft.n != 0 { gw_multi = emit_global_agg_store(fv, bns, bnl, gwi, gwft.s, gwft.n, sb, cx, a, nl) }
-        if gw_multi == false {
+        ## #1992: a global that holds its §6.1 image: the field's own bytes, at its byte offset.
+        gwp := lower_layout::field_byte_place(cx.decls, cx.src, gwsli.ss, gwsli.sl, fns, fnl, a)
+        if gw_multi == false and gwp.addressable and lower_layout::global_byte_image(cx.decls, cx.src, gwsli.ss, gwsli.sl, a) {
+          emit_store_value(fv, gwft, sb, cx, a, nl)
+          push_str(sb, "  leaq ")
+          emit_global_label(sb, cx.decls, cx.src, bns, bnl)
+          push_str(sb, "(%rip), %rax\n")
+          emit_packed_store_rax(sb, scalar_byte_size(cx.src, gwft.s, gwft.n), gwp.off, false)
+        } else if gw_multi == false {
           emit_store_value(fv, gwft, sb, cx, a, nl)
           push_str(sb, "  popq %rax\n  movq %rax, ")
           emit_global_label(sb, cx.decls, cx.src, bns, bnl)
@@ -1083,12 +1091,23 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     ## `-(field_index*8)(%rax)` — the store through the pointer, the dual of the ek-7 Field
     ## READ (`deref(p).f`). The down-growing pointee layout (field k at a lower address).
     emit_store_value(fv, fdt, sb, cx, a, nl)
-    fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
     push_str(sb, "  movq -")
     push_int(sb, i64((bent.off + 1) * 8))
-    push_str(sb, "(%rbp), %rax\n  popq %rbx\n  movq %rbx, ")
-    push_int(sb, fi * 8)
-    push_str(sb, "(%rax)\n")
+    push_str(sb, "(%rbp), %rax\n")
+    ## #1790: a scalar field of a BYTE-tier pointee is stored where every reader of it looks (Types §6.1),
+    ## unless a module global holds the type at its word places (`byte_struct_word_held`).
+    abt := field_type_span(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+    abp := lower_layout::field_byte_place(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+    if layout_kind_is_byte(layout_kind(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar))) and abp.addressable
+      and lower_layout::std_direct_scalar_byte_width(cx.src, abt.s, abt.n) != 0
+      and not lower_layout::byte_struct_word_held(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar)) {
+      emit_packed_store_rax(sb, scalar_byte_size(cx.src, abt.s, abt.n), abp.off, false)
+    } else {
+      fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+      push_str(sb, "  popq %rbx\n  movq %rbx, ")
+      push_int(sb, fi * 8)
+      push_str(sb, "(%rax)\n")
+    }
   } else if bent.is_ref {
     ## BY-REFERENCE struct param `p.field = v`: lower the value (on the stack), load the
     ## base pointer (word-0 address), and store at `-(field_index*8)(%rax)` — the store

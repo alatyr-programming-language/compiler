@@ -509,10 +509,16 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
         if gfsli.is_s {
           gfi := struct_field_index(cx.decls, cx.src, gfsli.ss, gfsli.sl, fs, fl, a)
           if gfi >= 0 {
+            ## #1992: a global that holds its §6.1 image has the field at its byte offset.
+            mut gfo := gfi * 8
+            if lower_layout::global_byte_image(cx.decls, cx.src, gfsli.ss, gfsli.sl, a) {
+              gfp := lower_layout::field_byte_place(cx.decls, cx.src, gfsli.ss, gfsli.sl, fs, fl, a)
+              if gfp.addressable { gfo = gfp.off }
+            }
             push_str(sb, "  leaq ")
             emit_global_label(sb, cx.decls, cx.src, gfv.s, gfv.n)
             push_str(sb, "+")
-            push_int(sb, gfi * 8)
+            push_int(sb, gfo)
             push_str(sb, "(%rip), %rax\n  pushq %rax\n")
             gf_done = true
           }

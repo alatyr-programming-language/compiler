@@ -1915,7 +1915,7 @@ pub Construct := enum {
   SAssignInitName, SAssignInitPlace, SAssignInitLit, SAssignInitTry, SAssignInitBranch,
   ENum, EBoolLit, EVar, EBin, EIf, EMatch, ECall, EStructLit, EField, EEnumLit, EAddrOf, EDeref,
   ## The `deref` family (#1723): `EDeref` stays the label of a refusal no cause was found for.
-  EDerefPointee, EDerefUnlaid, EDerefTier, EDerefLevered, EDerefNested, EDerefNarrow, EDerefForeign,
+  EDerefPointee, EDerefUnlaid, EDerefTier, EDerefLevered, EDerefWordGlobal, EDerefNested, EDerefNarrow, EDerefForeign,
   ## Address arithmetic (IR-36): `EBin` stays the label of a refusal no cause was found for.
   EBinPtrOp, EBinPtrOffset, EBinViewEq,
   ## IR-39 (#1786): the child kinds a pointee's nested field is still refused for, by name.
@@ -1977,7 +1977,8 @@ pub construct_name := fn(c : Construct) -> str {
     EDerefPointee => { "expr Deref: pointee type neither spelled by the operand's declaration nor recorded by sema" }
     EDerefUnlaid => { "expr Deref: pointee aggregate the builder does not lay out" }
     EDerefTier => { "expr Deref: struct pointee not laid out one word per field" }
-    EDerefLevered => { "expr Deref: @packed or byte-layout struct pointee" }
+    EDerefLevered => { "expr Deref: @packed struct pointee" }
+    EDerefWordGlobal => { "expr Deref: byte-layout struct pointee a module global holds at a word per field" }
     EDerefNested => { "expr Deref: struct pointee with an array or aggregate field" }
     EDerefNarrow => { "expr Deref: scalar narrower than a word through a pointer" }
     EDerefNestedNarrow => { "expr Deref: struct pointee with a sub-word scalar in a nested aggregate field" }

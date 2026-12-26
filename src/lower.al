@@ -7082,6 +7082,46 @@ aggregate_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
   struct_words(decls, src, s, n, a)
 }
 
+## #1992: the §6.1 image of struct literal `e` of type `[ss, ss+sl)` (`lower_layout::global_byte_image`):
+## each field's low bytes, lowest first, at its byte offset, zeroes between and after them up to the whole
+## words a copy of the global moves (`struct_words`).
+emit_global_byte_cells := fn(e : ptr(Expr), ss : usize, sl : usize, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  di := struct_decl_of(decls, src, ss, sl)
+  mut f : Option(ptr(mut FieldDecl)) = Option.None
+  if di >= 0 { f = (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))).fields_head }
+  nfa := struct_lit_nf(e)
+  mut at : usize = 0
+  mut k : usize = 0
+  while k < nfa {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        fp := lower_layout::field_byte_place(decls, src, ss, sl, fd.ns, fd.nl, a)
+        if not fp.addressable { panic("selfhost: a field of a byte-layout module global has no byte place") }
+        while at < usize(fp.off) { push_str(sb, "  .byte 0\n"); at = at + 1 }
+        gv := arg_expr_at(struct_lit_fields(e), k, a)
+        w := lower_layout::scalar_byte_size(src, fd.ts, fd.tl)
+        if w == 8 { emit_global_data_cells(gv, sb, decls, src, a) }
+        else {
+          ## unchecked-ok: the word's bit pattern, split into bytes; every i64 has one.
+          mut u := unchecked bitcast(usize, global_init_value(gv, decls, src))
+          for b in 0..w {
+            push_str(sb, "  .byte ")
+            push_int(sb, i64(u % 256))
+            push_str(sb, "\n")
+            u = u / 256
+          }
+        }
+        at = at + w
+        f = fd.next
+      }
+      None => { panic("selfhost: a module global's struct literal has more values than its type has fields") }
+    }
+    k = k + 1
+  }
+  end := struct_words(decls, src, ss, sl, a) * 8
+  while at < end { push_str(sb, "  .byte 0\n"); at = at + 1 }
+}
 ## Emit the `.data` cells of a mutable-global aggregate INITIALIZER, RECURSIVELY: a struct literal emits
 ## its fields in order (a nested struct field recurses — so `[a, b, q]` for `Outer(Inner(a,b), q)`); a
 ## float literal is a `.double`; anything else a `.quad` of its comptime integer value. Iterating by
@@ -7089,6 +7129,10 @@ aggregate_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
 ## struct (`struct_words` counts nested words but there are fewer args). Ptr-param recursion.
 emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
   sli := struct_lit_info(e)
+  if sli.is_s and lower_layout::global_byte_image(decls, src, sli.ss, sli.sl, a) {
+    emit_global_byte_cells(e, sli.ss, sli.sl, sb, decls, src, a)
+    return
+  }
   sti := str_lit_info(e)
   ali := array_lit_info(e)
   if sli.is_s {
@@ -25098,6 +25142,18 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           }
         }
         gsli := struct_lit_info(mgv)
+        ## #1992: a global that holds its §6.1 image: the field's own bytes, at its byte offset.
+        if gsli.is_s and lower_layout::global_byte_image(cx.decls, cx.src, gsli.ss, gsli.sl, a) {
+          gbp := lower_layout::field_byte_place(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
+          if gbp.addressable {
+            gbt := field_type_span(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
+            push_str(sb, "  leaq ")
+            emit_global_label(sb, cx.decls, cx.src, gbv.s, gbv.n)
+            push_str(sb, "(%rip), %rax\n")
+            emit_packed_load_rax(sb, scalar_byte_size(cx.src, gbt.s, gbt.n), lower_layout::scalar_name_is_signed(cx.src, gbt.s, gbt.n), gbp.off, false)
+            return
+          }
+        }
         if gsli.is_s {
           ## WORD offset (not declaration index): a multi-word field (str = 2, nested struct = its
           ## word count) shifts every later field's `.data` cell, so a scalar field after one must

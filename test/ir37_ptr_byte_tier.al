@@ -1,8 +1,7 @@
 ## IR-37 (#1786): a BYTE-tier struct (a direct `[u8; N]` field puts it in the §6.1 byte layout,
 ## `lower_layout::layout_kind`) reached through a pointer, with narrow fields of both signednesses. Since
 ## #2456 the shared IR reads and writes a FIELD of such a pointee at its §6.1 offset and width, so x86_64
-## selects `put` and `chk` too. The legacy emitter agrees for `deref(p).f`, the form used here, but stores
-## `p.f = v` at the word offset (#1790).
+## selects `put` and `chk` too, and the legacy emitter agrees.
 ## #1998: the pointee read WHOLE, `t := deref(p)`, is built — a copy of its §6.1 image, which every
 ## legacy reader agrees on — and x86_64 selects `whole` and `wk` (`K`: scalar fields only, one narrower
 ## than a word, the other way into the BYTE tier) from the shared IR. `whole` reads its copy after

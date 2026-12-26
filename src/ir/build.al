@@ -4293,7 +4293,7 @@ ib_byte_ref_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool
 ## #1723: why `deref(pe)` read whole is not built — the construct a refusal names — or `EDeref` when it
 ## can be: neither spelled nor recorded (`EDerefPointee`), names no aggregate the builder lays out
 ## (`EDerefUnlaid`), is a struct no pointer may reach (`ib_struct_ptr_why`: `EDerefLevered`,
-## `EDerefNested`, `EDerefTier`), or is a pointee written in another module and not proven to be the
+## `EDerefWordGlobal`, `EDerefNested`, `EDerefTier`), or is a pointee written in another module and not proven to be the
 ## same type here (`EDerefForeign`).
 ib_deref_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr), pe : ptr(Expr)) -> Construct {
   po : Option(IbSpan) = ib_deref_pointee_of(bp, a, de, pe)
@@ -7023,8 +7023,9 @@ IbGRead := enum { GrPlace, GrLit, GrWhole, GrAddr }
 ## (`global_word_struct_cells`), and legacy-emitted functions read and write them at those words. So only
 ## a struct whose layout IS that word image qualifies: the test a struct reached through a pointer passes
 ## (`ib_struct_ptr_ok`), with scalar fields only (a nested struct's image is not proved for the data
-## emitters), one cell per field, each field in a word of its own (`ib_struct_word_slots`: a BYTE-tier
-## struct whose fields share a word is not the image the data emitters lay down).
+## emitters), one cell per field, each field in a word of its own (`ib_struct_word_slots`), or on x86_64
+## the type's §6.1 image, which its data emitter lays down where `lower_layout::global_byte_image` says so
+## (the twins' emitters do not, and keep such a function legacy: `ir::fn_byte_param`).
 ##
 ## #1837, an IMMUTABLE struct global whose initializer is a struct literal of foldable words: x86_64 lays
 ## down no storage for it (`global_needs_storage`; the legacy emitter inlines its literal), so it is no
@@ -7060,7 +7061,9 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
       sto : Option(IbSt) = ib_struct_named(bp, a, ts, tn)
       match sto {
         Some(st) => {
-          if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_word_slots(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
+          ## A field has a word of its own, or the global holds the type's §6.1 image (#1992).
+          if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
+          if not ib_struct_word_slots(bp, a, st) and not lower_layout::global_byte_image(ib_b_decls(bp), src, st.s, st.n, a) { return Option(IbSt).None }
           if lower_layout::global_word_struct_cells(d) != i64(ib_struct_nfields(bp, st)) { return Option(IbSt).None }
           return sto
         }
@@ -7292,7 +7295,7 @@ ib_struct_word_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> 
 ## write can disagree. A BYTE-tier struct may too (epic #1992): its pointee is its §6.1 image, which
 ## x86_64's legacy readers, both spellings, and its `deref(p).f = v` take at `field_byte_place`'s offset
 ## and the field's width; the IR writes `p.f = v` there as well, where the spec puts the field, so a
-## store it builds does not have #1790 (the legacy one writes the word offset). The twins trap at such an
+## store it builds and the legacy one agree (#1790). The twins trap at such an
 ## access, so the function is marked `fn_byte_param` and they keep it legacy. Refused, by name: a
 ## `@packed` struct, of which no legacy access through a pointer was measured. IR-39 (#1786): a struct with an array or aggregate field is reached through a pointer when its
 ## image is proved (`ib_struct_image_why`), and refused under the cause that image names otherwise.
@@ -7305,6 +7308,9 @@ ib_struct_ptr_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> O
   ## Epic #1992: a BYTE-tier struct, field by field at its Types §6.1 offset and width (above).
   if lower_layout::layout_kind_is_byte(lk) {
     fn_set_byte_param(ib_b_f(bp))
+    ## A module global may hold the type at its word places, where the pointer may lead: the legacy
+    ## emitter then keeps both sides at those places (`lower_layout::byte_struct_word_held`).
+    if not ib_struct_word_slots(bp, a, st) and lower_layout::byte_struct_word_held(bv.decls, bv.src, st.s, st.n, a) { return Option(Construct).Some(Construct.EDerefWordGlobal) }
     return Option(Construct).None
   }
   ## IR-39 (#1786): a struct with an array or aggregate field, when its WORD-tier image is proved

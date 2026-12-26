@@ -218,6 +218,7 @@ aarch64	test/ir_bare_callee_lib_clash.al	run/133	#41
 aarch64	test/ir_brand_fields.al	run/133	#1197
 aarch64	test/ir_byte_ptr_field.al	run/133	#1188
 aarch64	test/ir_byte_struct_cross.al	run/133	#1191
+aarch64	test/ir_byte_tier_global.al	run/133	#1187
 aarch64	test/ir_byte_tier_place.al	run/133	#1187
 aarch64	test/ir_bytes_view.al	run/133	#1861
 aarch64	test/ir_call_namesake_arity.al	run/133	#1193
@@ -906,6 +907,7 @@ riscv64	test/ir_bare_callee_lib_clash.al	run/133	#41
 riscv64	test/ir_brand_fields.al	run/133	#1197
 riscv64	test/ir_byte_ptr_field.al	run/133	#1188
 riscv64	test/ir_byte_struct_cross.al	run/133	#1191
+riscv64	test/ir_byte_tier_global.al	run/133	#1187
 riscv64	test/ir_byte_tier_place.al	run/133	#1187
 riscv64	test/ir_bytes_view.al	run/133	#1861
 riscv64	test/ir_call_namesake_arity.al	run/133	#1193
@@ -1597,6 +1599,7 @@ wasm	test/ir_bare_callee_lib_clash.al	run/134	#41
 wasm	test/ir_brand_fields.al	run/134	#1197
 wasm	test/ir_byte_ptr_field.al	run/134	#1188
 wasm	test/ir_byte_struct_cross.al	run/134	#1191
+wasm	test/ir_byte_tier_global.al	run/134	#1187
 wasm	test/ir_byte_tier_place.al	run/134	#1187
 wasm	test/ir_bytes_view.al	run/134	#1861
 wasm	test/ir_call_namesake_arity.al	run/134	#1193

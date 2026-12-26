@@ -7889,6 +7889,65 @@ EOF
   run deref_store_branch 42
   legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
 }
+## #1992: a narrow struct in a module global, in the forms the legacy emitter keeps or answers wrongly (it
+## hands an `in out` parameter a copy of a global).
+ir_byte_tier_global_held_test() {
+  local d="$T/ir_byte_tier_global_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_byte_tier_global_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_byte_tier_global_held.al" <<'EOF'
+## #1992 — a struct with narrow fields that a module global holds as an array element. x86_64 lays an
+## element out a word per field, so a store through a pointer to one must land where the direct read looks,
+## and a global `ONE` of the same type keeps those places too: a pointer does not say which it points at.
+## expect: run 42
+E := struct { a : u8, b : u8, c : u8 }
+mut ARR := [E(a = 1, b = 2, c = 3)]
+mut ONE := E(a = 4, b = 5, c = 6)
+eset := fn(p : ptr(mut E), v : u8) { p.b = v }
+main := fn() -> i32 {
+  eset(ptr(mut ARR[0]), 40)
+  if ARR[0].a != 1 or ARR[0].b != 40 or ARR[0].c != 3 { return 1 }
+  eset(ptr(mut ONE), 38)
+  if ONE.a != 4 or ONE.b != 38 or ONE.c != 6 { return 2 }
+  42
+}
+EOF
+  cat > "$d/ir_byte_tier_global_inout.al" <<'EOF'
+## Functions §2.3: an `in out` argument is the global's own place; a whole store writes every field.
+## expect: run 42
+S := struct { a : u8, b : u8, c : u16, d : u32 }
+mut G := S(a = 1, b = 2, c = 3, d = 4)
+place := fn(in out s : S) { s.c = s.c + 1; s.b = 9 }
+bound := fn() { place(G) }
+half := fn(p : ptr(mut u16)) { deref(p) = 500 }
+C := struct { t : i8, on : bool, u : i16, v : i32, w : u64 }
+mut NV := C(t = -5, on = true, u = -300, v = -70000, w = 9)
+neg := fn(p : ptr(mut C)) { p.u = -2; p.on = false }
+## An `Option(u8)` field keeps `P` at a word per field, for the pointer too.
+P := struct { a : Option(u8), b : u8, c : u16 }
+mut OP := P(a = Option(u8).Some(3), b = 4, c = 5)
+opt := fn(p : ptr(mut P), v : u8) { p.b = v }
+main := fn() -> i32 {
+  bound()
+  if G.a != 1 or G.b != 9 or G.c != 4 or G.d != 4 { return 1 }
+  G = S(a = 250, b = 251, c = 65000, d = 4000000000)
+  if G.a != 250 or G.b != 251 or G.c != 65000 or G.d != 4000000000 { return 2 }
+  half(ptr(mut G.c))
+  if G.b != 251 or G.c != 500 or G.d != 4000000000 { return 3 }
+  if NV.t != -5 or not NV.on or NV.u != -300 or NV.v != -70000 or NV.w != 9 { return 7 }
+  neg(ptr(mut NV))
+  if NV.t != -5 or NV.on or NV.u != -2 or NV.v != -70000 or NV.w != 9 { return 8 }
+  opt(ptr(mut OP), 7)
+  if OP.b != 7 or OP.c != 5 { return 4 }
+  oa : Option(u8) = OP.a
+  match oa { Some(v) => { if v != 3 { return 5 } }; None => { return 6 } }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_x86 ir_byte_tier_global_held 42
+  run_x86 ir_byte_tier_global_inout 42
+}
 ir_inst_enum_struct_held_test() {
   local d="$T/ir_inst_enum_struct_held_test"
   rm -rf "$d"
@@ -16057,13 +16116,22 @@ check_ir_took ir_byte_tier_param get gk fwd main
 ir_cross ir_byte_tier_param 42 main
 ir_cross ir_byte_tier_param 42 fwd
 ir_cross ir_byte_tier_param 42 get gk
-## #2456: a BYTE-tier struct reached by its place (Types §6.1, Functions §2.1). `put` and `adopt` are not
-## crossed: the legacy emitter stores `p.f = v` at the word offset (#1790).
+## #2456: a BYTE-tier struct reached by its place (Types §6.1, Functions §2.1). Both emitters store
+## `p.f = v` at the field's own bytes (#1790).
 run_x86 ir_byte_tier_place 42
 check_ir_took ir_byte_tier_place gset gget put adopt mod fwd taken main
 ir_cross ir_byte_tier_place 42 mod gset taken
 ir_cross ir_byte_tier_place 42 fwd gget
+ir_cross ir_byte_tier_place 42 put adopt
 ir_cross ir_byte_tier_place 42 main
+## #1992, #1790: a `mut` global of such a struct is one place for a pointer to it and a direct access.
+run_x86 ir_byte_tier_global 42
+check_ir_took ir_byte_tier_global arrow through seen direct more wide copied main
+ir_cross ir_byte_tier_global 42 arrow
+ir_cross ir_byte_tier_global 42 through seen
+ir_cross ir_byte_tier_global 42 direct wide
+ir_cross ir_byte_tier_global 42 main
+ir_byte_tier_global_held_test
 ## #2457: a `str` from a `match`, a constant struct's field and an array of `str`; its index check; a run
 ## of `Option(ptr(T))` cells in a struct literal. `verlen` is not crossed: legacy reads a length of 0.
 run_x86 ir_str_values 42

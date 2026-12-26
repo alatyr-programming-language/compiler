@@ -1,7 +1,7 @@
 ## Epic #1992, #2000 — a struct with fields narrower than a word (the BYTE tier) reached by its place: an
 ## `in out` parameter, a pointer parameter, `ptr(x)` of a local or a parameter, and a `mut` module global.
 ## Types §6.1 puts every field at its own offset and width, so a store writes exactly the field's bytes and
-## leaves its neighbours alone (#1790: the legacy emitter stores a word at the field's word index).
+## leaves its neighbours alone (#1790).
 ## Functions §2.1, §4.1: an `in out` argument is the caller's place; an `in` one is the caller's copy.
 ## expect: run 42
 S := struct { x : u8, buf : [u8; 3], y : u32, z : i16, w : i8 }
