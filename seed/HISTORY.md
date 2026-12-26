@@ -2917,6 +2917,57 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.25 -> 0.8.26, PATCH: more functions built through the shared IR, with no surface of its own.
 # The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.26 -> 0.8.27   promoted 2026-12-26   seed/alatyr := Stage2
+#
+# WHY: the emission of the instance chain #2462, #2463, #2464, #2465, #2489, #2488 (#1994, #1992, #2411),
+# whose tree was gated as fb7c3893 and found RESEED OWED (#2046).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 5931 hunks, 23046 added, 17358 removed. One sentence:
+# 50 functions of the compiler move from the legacy emitter to the shared IR and none moves back, and 15
+# functions already built there return an aggregate `if`/`match` from each branch instead of from one
+# joined object; no other function changes.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 2923197 lines.
+# GAS SHA-256 (Stage2): 83092821244ad1504ff1217d7557f1ca5a894cf68610697afff18cf0fd4abf61.
+# Stage2 == Stage3 BINARY SHA-256:
+# 8b12fb6ddac5c0a707638b03edc00033e30b36117277a86319f99f24f6cb9a50 (14572456 B).
+# All three answer `alatyr 0.8.27, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.26) SHA-256:
+# f6886047bcf07946cc971b6b1262302a24d1d7af124652557b08ea0fff193431.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (2923197 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.26 -> 0.8.27, PATCH: more functions built through the shared IR, and corrections; no surface of its own.
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.27 -> 0.8.28   promoted 2026-12-26   seed/alatyr := Stage2
+#
+# WHY: the emission of #2259 (#2156), of the selector stack #2448 - #2454 and of the place stack #2426 - #2430
+# (#1992, #1995). #2259 was gated as eac8f12b on 0.8.27 and found RESEED OWED (#2046).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 7230 hunks, 75725 added, 48547 removed. One sentence:
+# 13 functions of the compiler move from the legacy emitter to the shared IR and none moves back; no other
+# function changes.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 3004063 lines.
+# GAS SHA-256 (Stage2): b2fda058af1eec61e20b4396de79fcfa2828673f47f7a9c42391fd8c30252b2c.
+# Stage2 == Stage3 BINARY SHA-256:
+# 4837bcbb8cad89cbfa13112c281c5875ffeacfcb3547a5bea61a77e8c633faf3 (15079216 B).
+# All three answer `alatyr 0.8.28, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.27) SHA-256:
+# 8b12fb6ddac5c0a707638b03edc00033e30b36117277a86319f99f24f6cb9a50.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (3004063 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.27 -> 0.8.28, PATCH: more functions built through the shared IR, and corrections; no surface of its own.
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------

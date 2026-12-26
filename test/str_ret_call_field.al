@@ -11,7 +11,45 @@ emp  := fn() -> str { return "" }
 pick := fn(b : bool) -> str { if b { return "abcd" } return "xy" }
 takes := fn(k : usize) -> u64 { u64(k) }
 
+## #2156 — an alias of a function whose caller the shared IR does not build: the call is the function's, after a
+## local of the alias's name too (Modules §4.1, Declarations §6.1). Each read answered 0.
+S := struct { a : u64, b : u64 }
+loc := fn(n : u64) -> S { return S(a = n, b = n + 1) }
+up := fn(n : u64) -> u64 { return n + 69 }
+z := loc
+zc := loc
+zf := loc
+zl := loc
+rd2 := rd
+## The controls: a live local of the alias's name is itself.
+al_copy := fn() -> u64 {
+  rd2 : str = "abc"
+  y := rd2
+  z := S(a = 1, b = 2)
+  w := z
+  u64(y.len) + w.b
+}
+
 main := fn() -> u64 {
+  mut r : u64 = 0
+  if r == 0 {
+    rd2 : u64 = 0
+    r = rd2
+  }
+  if rd2().len != 5 { return 11 }                   ## after a scalar local
+  comptime if true {
+    zc : u64 = 0
+    r = zc
+  }
+  if zc(4).b != 5 { return 12 }                     ## after a local of a `comptime if`
+  if r == 0 {
+    zf := up
+    r = zf(1)
+  }
+  if zf(4).b + r != 75 { return 13 }                ## after a function value
+  zv := zl(4)
+  if zv.b + zl(6).a != 11 { return 14 }             ## a binding, and a direct field
+  if al_copy() != 5 { return 16 }
   if rd().len != 5 { return 1 }                     ## an `if` condition — was 0
   n := rd().len                                     ## a binding RHS — was 0
   if u64(n) != 5 { return 2 }

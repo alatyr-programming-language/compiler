@@ -8,6 +8,7 @@
 #
 #     run(fmt(x)) == run(x)        (same exit status AND same stdout)
 #     fmt(fmt(x)) == fmt(x)        (idempotence, the acceptance property)
+#     text(fmt(x)) == text(x)      (the same tokens and comments, in the same order)
 #
 # One line per fixture, classified by DAMAGE (worst first — a BEHAVIOUR failure silently changes
 # what the program does, a COMPILEFAIL is at least loud, a NONIDEMPOTENT is formatting churn):
@@ -16,6 +17,7 @@
 #   BEHAVIOUR-HANG  the formatted program does not terminate (a lost `break` target, …)
 #   COMPILEFAIL     the formatted program no longer compiles (the source did)
 #   RECOMPILE       the source was REJECTED but the formatted text compiles (a lost reject)
+#   LOST-TEXT       fmt dropped, added or changed a word, an operator, a literal or a comment
 #   NONIDEMPOTENT   a second fmt pass changes the text again
 #   FMT-REFUSE      fmt refused a program that COMPILES (fail-loud rather than guess — see below)
 #   FMT-REJECT      fmt refused a program the compiler also rejects (the parse failed; benign)
@@ -29,12 +31,12 @@
 #
 # TWO WALKS, and they check different halves of the norm:
 #
-#   walk 1  `git ls-files 'test/*.al'`        — PROGRAMS: both halves (behaviour + idempotence)
-#   walk 2  `git ls-files 'src/*.al' 'lib/*.al'` — the compiler's own MODULES: idempotence ONLY
+#   walk 1  `git ls-files 'test/*.al'`        — PROGRAMS: all of it
+#   walk 2  `git ls-files 'src/*.al' 'lib/*.al'` — the compiler's own MODULES: idempotence + text
 #
 # Walk 2 exists because walk 1 could not see it. `src/`/`lib/` files are modules, not programs:
-# they have no `_start`, so `run(fmt(x)) == run(x)` has no meaning and idempotence is the only
-# half of §4.3 that applies to them. That half was worth a gate on its own — `fmt` was
+# they have no `_start`, so `run(fmt(x)) == run(x)` has no meaning and idempotence and the text
+# comparison are what is left of §4.3 for them. That half was worth a gate on its own — `fmt` was
 # non-idempotent on SIX of the compiler's own modules and nothing noticed until someone ran `fmt`
 # by hand, and it was not cosmetic: on the `deref(p) = v` shape the reparse dropped the STORE, so
 # `fmt` was silently rewriting the program. Walk 2 costs ~3 s serial (65 files, 128 `fmt`
@@ -81,20 +83,6 @@ ulimit -c 0
 # enumerable it immediately named three stale entries that the `case` had hidden: `FMT-REFUSE
 # embed_missing` and both `while_labels` rows.)
 ALLOW=(
-  ## #654 — `alatyr fmt` deletes every `module` directive. This fixture's two `X`s live in two modules,
-  ## so the flattened text redeclares `X` and names a module `m` that no longer exists: the formatted
-  ## program cannot compile. Unseen until #1567, because the source itself crashed the x86_64 build
-  ## (NOCOMPILE-BASE). Delete this entry with the #654 fix.
-  "COMPILEFAIL issue926_const_qualified_same_name_ok"
-  ## #654, the same shape as the entry above. #1991's fixture needs two modules that spell one const
-  ## name — that IS the defect — so its flattened text redeclares `X` (`check: duplicate name at line
-  ## 3`, measured on omen with the Stage1 at this branch). No fixture for #1991 can survive a fmt
-  ## that deletes `module`; delete this entry with the #654 fix, together with the one above.
-  "COMPILEFAIL issue1991_qualified_const_same_name_fold"
-  ## #654, the same shape again: #2037's fixture needs two modules that each declare a global `X` and
-  ## `Y`, so its flattened text redeclares them (`check: duplicate name`, measured on omen with the
-  ## Stage1 at this branch). Delete this entry with the #654 fix, together with the two above.
-  "COMPILEFAIL issue2037_same_name_globals_two_modules"
 )
 allowed() { # class rel -> 0 if this exact (class, fixture) pair is a known, reasoned residual
   local k="$1 $2" e
@@ -503,6 +491,28 @@ fmt_benign_src()  { case "$1" in MOD-IDEM) return 0 ;; esac; return 1; }
 # works.
 fmt_reobs_sandbox() { rm -rf "$W/wR"; cp -r "$ROOT/test" "$W/wR"; ln -s . "$W/wR/test"; }
 
+# What formatting must leave alone, on stdout: the code of `$1` without its layout, then its comments,
+# one per line. Layout is white space and the separators and groups fmt may add or leave out: `,` `;` and
+# round and curly brackets. Comments stand apart from the code because TOOL-26 moves one to the first
+# line of a construct it expands. Behaviour and idempotence both miss a lost comment, and in a module
+# they miss lost code too: `lib/base/derive.al` came out one arm short (#1395), and a second pass changed nothing.
+fmt_text_of() { # file
+  LC_ALL=C awk '
+    { rest = $0; code = ""
+      while (match(rest, /"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047|#/)) {
+        code = code substr(rest, 1, RSTART - 1)
+        if (substr(rest, RSTART, 1) == "#") {
+          c = substr(rest, RSTART); sub(/[ \t\r]+$/, "", c); notes = notes c "\n"; rest = ""; break
+        }
+        code = code substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+      }
+      code = code rest; gsub(/[ \t\r,;(){}]/, "", code); printf "%s", code }
+    END { printf "\n%s", notes }' "$1"
+}
+fmt_same_text() { # file file -> 0 when both hold the same code and comments
+  [ "$(fmt_text_of "$1" | cksum)" = "$(fmt_text_of "$2" | cksum)" ]
+}
+
 # The two WALK WORKERS live here, above the self-test, rather than inside the `if` block of the
 # walk that uses them. They are the functions that actually short-circuit a breached child to a
 # TIMED-OUT class instead of letting the ladder below it accuse the program — the whole subject of
@@ -561,6 +571,9 @@ one() { # job-index flat-name relative-path
   fi
   if ! diff -q "$o1" "$o2" >/dev/null 2>&1; then
     cp "$src" "$dst"; echo "NONIDEMPOTENT   $rel"; return
+  fi
+  if ! fmt_same_text "$src" "$o1"; then
+    cp "$src" "$dst"; echo "LOST-TEXT       $rel"; return
   fi
 
   fmt_timed cc-fmt "$TCC" "$TCC_AFTER_MS" "$w" /dev/null /dev/null "$AL" -o "$w/$nm.fbin" "$dst"
@@ -634,10 +647,11 @@ one_mod() { # unused-job-index flat-name relative-path
     echo "MOD-NONIDEM     $rel ($(diff "$o1" "$o2" | grep -c '^[<>]') differing line(s))"
     return
   fi
+  if ! fmt_same_text "$ROOT/$rel" "$o1"; then echo "MOD-LOST-TEXT   $rel"; return; fi
   echo "MOD-IDEM        $rel"
 }
 
-FMT_SELFTEST_EXPECTED=99
+FMT_SELFTEST_EXPECTED=105
 fmt_corpus_selftest() {
   local root="$W/selftest" bad="" k=0
   local keep_tcc="$TCC" keep_trun="$TRUN" keep_ta="$TCC_AFTER_MS" keep_ra="$TRUN_AFTER_MS"
@@ -866,7 +880,7 @@ fmt_corpus_selftest() {
 #!/bin/sh
 case "$1" in
   fmt) [ -n "${STUB_FMT_HANG:-}" ] && sleep 5
-       cat "$2"; exit 0 ;;
+       if [ -n "${STUB_FMT_DROP:-}" ]; then sed 's/ *#.*//' "$2"; else cat "$2"; fi; exit 0 ;;
   -o)  [ -n "${STUB_CC_HANG:-}" ] && sleep 5
        case "$2" in
          *.fbin) if [ -n "${STUB_RUN_HANG:-}" ]
@@ -925,6 +939,25 @@ STUB
   _ck $? "one_mod-lost-a-clean-module($(head -1 "$root/mod_ok.txt"))"
   # 1 for the breached pass-1 (which returns before pass 2) plus 2 for the clean module.
   [ "$INV" = 3 ]; _ck $? "one_mod-fmt-invocation-count=$INV(want 3)"
+  # 6g a formatter that drops a comment is stable and changes no behaviour: only the text shows it.
+  printf 'main := fn() -> u64 { 0 }  # kept\n' > "$fake/test/selftest_note.al"
+  cp "$fake/test/selftest_note.al" "$W/wSELF/selftest_note.al"
+  cp "$fake/test/selftest_note.al" "$fake/selftest_note.al"
+  STUB_FMT_DROP=1 one SELF selftest_note selftest_note > "$root/one_drop.txt" 2>&1
+  grep -q '^LOST-TEXT       selftest_note$' "$root/one_drop.txt"
+  _ck $? "one-missed-a-dropped-comment($(head -1 "$root/one_drop.txt"))"
+  STUB_FMT_DROP=1 one_mod - selftest_note selftest_note.al > "$root/mod_drop.txt" 2>&1
+  grep -q '^MOD-LOST-TEXT   selftest_note.al$' "$root/mod_drop.txt"
+  _ck $? "one_mod-missed-a-dropped-comment($(head -1 "$root/mod_drop.txt"))"
+  # 6h `fmt_same_text`: a new layout is the same text; a changed word or a lost arm is not.
+  printf 'f := fn(a : u64) { g(a, "# {x}") }  # one\nk := 1\n' > "$root/text_a"
+  printf 'f := fn(\n  a : u64,\n) { # one\n  g(a, "# {x}");\n}\n\nk := 1\n' > "$root/text_b"
+  fmt_same_text "$root/text_a" "$root/text_b"; _ck $? same_text-refused-a-new-layout
+  printf '%s\n' 'match b { A => 1; _ => 2 }' > "$root/text_a"
+  for t in 'match b { A => 1; 0 => 2 }' 'match b { A => 1 }' 'match b { A => 1; _ => 2 } # x'; do
+    printf '%s\n' "$t" > "$root/text_b"
+    fmt_same_text "$root/text_a" "$root/text_b"; [ $? = 1 ]; _ck $? "same_text-accepted($t)"
+  done
   # 6f walk 1's own sandbox hook, driven against the fake `$ROOT` so the copy is one file. Passing
   #    it is section 4's subject; that it BUILDS something is this one's, and the two are separate
   #    defects — a hook that returns without copying left the self-test green until this check.
@@ -1228,8 +1261,8 @@ spaced_value := fn() -> u64 {\
   echo "fmt package fixture=test/package/fn_value_qualified checked=2"
 
   # A line comment ending in `::` must not become the head of the next Var. This variant is
-  # sandbox-only: it keeps the corpus and all three oracles unchanged and accepts a deliberate
-  # fail-loud refusal for the ambiguous source.
+  # sandbox-only: it keeps the corpus and all three oracles unchanged. The output must hold the
+  # comment on its own line and `x` below it.
   PC="$W/package/fn_value_qualified_comment"
   rm -rf "$PC"
   cp -r "$ROOT/test/package/fn_value_qualified" "$PC"
@@ -1246,13 +1279,9 @@ spaced_value := fn() -> u64 {\
   if ! fmt_step cc "package/comment build (baseline)" "$PC" "$PCB" "$PCE" "$AL" build package.al; then
     fmt_step_blame "PACKAGE-COMMENT-COMPILEFAIL test/package/fn_value_qualified"
   elif ! fmt_step cc "package/comment fmt (pass 1)" "$PC" "$PCO1" "$PCE" "$AL" fmt src/main.al; then
-    # A deliberate fail-loud refusal is this variant's accepted outcome — so a ceiling breach here is
-    # the FALSE GREEN, not a false red: nothing was observed and the arm would call it the expected
-    # refusal. `fmt_step` has already reported the breach; make it fail rather than pass.
-    if [ "$FMT_STEP_TIMEDOUT" = 1 ]; then fmt_step_blame ""
-    else echo "PACKAGE-COMMENT-REFUSED test/package/fn_value_qualified"; fi
-  elif ! grep -qE '^  x$' "$PCO1" || grep -qF 'separator ::' "$PCO1"; then
-    fmt_step_blame "PACKAGE-COMMENT-PATH test/package/fn_value_qualified (comment altered next Var)"
+    fmt_step_blame "PACKAGE-COMMENT-REFUSED test/package/fn_value_qualified"
+  elif ! grep -A1 -xF '  ## a comment ending in a path-looking separator ::' "$PCO1" | grep -qxF '  x'; then
+    fmt_step_blame "PACKAGE-COMMENT-PATH test/package/fn_value_qualified (comment lost, or it altered the next Var)"
   else
     cp "$PCO1" "$PC/src/main.al"
     if ! fmt_step cc "package/comment fmt (pass 2)" "$PC" "$PCO2" "$PCE" "$AL" fmt src/main.al; then
@@ -1320,8 +1349,9 @@ spaced_value := fn() -> u64 {\
       fi
     fi
   fi
-  # The lexer accepts multiline separators, but the current formatter/lowering boundary cannot
-  # safely render their reflowed form. It must refuse rather than silently change runtime behavior.
+  # A path written over several lines is the same path: `fmt` writes it on one line, a second `fmt`
+  # changes nothing, and the result builds and exits 42. The source itself is not run: the compiler
+  # builds a program that crashes from it (#2407).
   PML="$W/package/fn_value_qualified_multiline"
   rm -rf "$PML"
   cp -r "$ROOT/test/package/fn_value_qualified" "$PML"
@@ -1331,12 +1361,27 @@ spaced_value := fn() -> u64 {\
   encode, 40)' "$PML/src/main.al"
   PMLO="$W/o/fn_value_qualified.package.multiline.out"
   PMLE="$W/o/fn_value_qualified.package.multiline.err"
-  if ! fmt_step cc "package/multiline fmt" "$PML" "$PMLO" "$PMLE" "$AL" fmt src/main.al; then
-    # As above: a refusal is the accepted outcome here, so an unobserved child would pass. It must not.
-    if [ "$FMT_STEP_TIMEDOUT" = 1 ]; then fmt_step_blame ""
-    else echo "PACKAGE-MULTILINE-REFUSED test/package/fn_value_qualified"; fi
+  PMLO2="$W/o/fn_value_qualified.package.multiline.f2.out"
+  if ! fmt_step cc "package/multiline fmt (pass 1)" "$PML" "$PMLO" "$PMLE" "$AL" fmt src/main.al; then
+    fmt_step_blame "PACKAGE-MULTILINE-FMT-REFUSE test/package/fn_value_qualified"
+  elif ! grep -qxF '  indirect := apply(hex::encode, 40)' "$PMLO"; then
+    fmt_step_blame "PACKAGE-MULTILINE-PATH test/package/fn_value_qualified (path not on one line)"
   else
-    fmt_step_blame "PACKAGE-MULTILINE-SILENT test/package/fn_value_qualified (multiline path was rewritten)"
+    cp "$PMLO" "$PML/src/main.al"
+    if ! fmt_step cc "package/multiline fmt (pass 2)" "$PML" "$PMLO2" "$PMLE" "$AL" fmt src/main.al; then
+      fmt_step_blame "PACKAGE-MULTILINE-NONIDEMPOTENT test/package/fn_value_qualified (second fmt refused output)"
+    elif ! diff -q "$PMLO" "$PMLO2" >/dev/null 2>&1; then
+      fmt_step_blame "PACKAGE-MULTILINE-NONIDEMPOTENT test/package/fn_value_qualified"
+    elif ! fmt_step cc "package/multiline build (formatted)" "$PML" "$PMLO2" "$PMLE" "$AL" build package.al; then
+      fmt_step_blame "PACKAGE-MULTILINE-COMPILEFAIL test/package/fn_value_qualified (formatted)"
+    else
+      fmt_step run "package/multiline run" "$PML" "$PMLO2" /dev/null "$PML/target/debug/fn-value-qualified"; pmulti_rc=$FMT_RC
+      if [ "$pmulti_rc" != 42 ]; then
+        fmt_step_blame "PACKAGE-MULTILINE-BEHAVIOUR test/package/fn_value_qualified (exit $pmulti_rc want 42)"
+      else
+        echo "PACKAGE-MULTILINE-OK test/package/fn_value_qualified"
+      fi
+    fi
   fi
 
   echo "fmt package fixture=test/package/fn_value_qualified checked=5 ceiling-breaches=$FMT_STEP_REOBS recovered=$FMT_STEP_RECOVERED timed-out=$FMT_STEP_PERSISTED"
@@ -1344,11 +1389,11 @@ spaced_value := fn() -> u64 {\
 fi
 
 # ==========================================================================================
-# WALK 2 — `src/` + `lib/`: the compiler's own MODULES, IDEMPOTENCE ONLY.
+# WALK 2 — `src/` + `lib/`: the compiler's own MODULES, IDEMPOTENCE AND TEXT.
 #
 # A module has no `_start`, so there is no program to run and `run(fmt(x)) == run(x)` is not a
-# statement about it. What remains is §4.3's acceptance property, `fmt(fmt(x)) == fmt(x)`, and
-# it is the half that was unwatched: `fmt` was non-idempotent on six of these files while walk 1
+# statement about it. What remains is §4.3's acceptance property, `fmt(fmt(x)) == fmt(x)`, with
+# the comparison of the text (`fmt_same_text`). Idempotence is the half that was unwatched: `fmt` was non-idempotent on six of these files while walk 1
 # stayed green, and one of those non-idempotences DROPPED A STORE on reparse.
 #
 # Serial on purpose. The whole walk is ~3 s (measured: 3.1 s, 65 files, 128 `fmt` invocations)
@@ -1356,7 +1401,8 @@ fi
 # order of the output.
 #
 # Classes (walk 2 only):
-#   MOD-IDEM        `fmt(fmt(x)) == fmt(x)`  — the module round-trips
+#   MOD-IDEM        `fmt(fmt(x)) == fmt(x)`, and the text of `fmt(x)` is that of `x`
+#   MOD-LOST-TEXT   `fmt` dropped, added or changed code or a comment
 #   MOD-NONIDEM     a second pass changed the text again (or refused its own output)
 #   MOD-REFUSE      `fmt` refused the module outright (fail-loud, but it cannot format it)
 # ==========================================================================================

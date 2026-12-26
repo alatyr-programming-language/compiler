@@ -142,6 +142,17 @@ pub op_is_div := fn(o : Op) -> bool {
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
+## Does `o` read or write memory at its `a` operand, a `load` or a `store`?
+pub op_is_access := fn(o : Op) -> bool {
+  match o {
+    OpLoad | OpStore => { true }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
+      | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
+      | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpBSwap
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
+  }
+}
 mode_is_hw := fn(m : Mode) -> bool {
   match m { MdHw => { true }; MdWrap | MdChk | MdNone => { false } }
 }
@@ -2612,10 +2623,11 @@ type_is_str := fn(src : ptr(u8), ts : usize, tl : usize) -> bool { tl == 3 and s
 ## pairing that existed before #1641, and is unchanged.
 ##
 ## "May call it" is decided from the source text, an over-approximation: every occurrence of the
-## function's name as an identifier in any source file belongs to the declaration whose name starts last
-## before it in that file, and that declaration is a caller. A function whose name occurs outside every
-## declaration, in a declaration that is not a plain non-generic function (a global, an import list, a
-## test, a generic whose instances are legacy-emitted), or that is `@export`ed, is held to legacy at once.
+## function's name as an identifier outside a comment in any source file belongs to the declaration
+## whose name starts last before it in that file, and that declaration is a caller. A function whose name
+## occurs outside every declaration, in a declaration that is not a plain non-generic function (a global,
+## an import list, a test, a generic whose instances are legacy-emitted), or that is `@export`ed, is held
+## to legacy at once.
 ##
 ## The text shows only calls the AUTHOR wrote. A call the compiler makes without the callee's name at the
 ## call site has no occurrence, so each such route holds its callee at once (#1641's second review, B1):
@@ -2851,17 +2863,7 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
     mut v : usize = 0
     if ap_cand(decls, src, d) {
       v = 1
-      ## An `@export`ed function has foreign callers; a name that is not an identifier (an operator glyph)
-      ## is called through a spelling the scan below does not see.
-      named := d.name_len > 0 and lower_layout::ll_ident_byte(src, d.name_start)
-      ## A synthesized name or a `@convert` is called where its name is not written (the band comment).
-      if lower::export_name(src, d.name_start, d.name_len).n != 0 or not named {
-        v = 2
-      } else if ap_synth_name(src, d.name_start, d.name_len) or lower::fn_is_convert(src, d.name_start, d.name_len) {
-        v = 2
-      } else {
-        q := wb_push(cands, a, i)
-      }
+      if ap_unseen(src, d) { v = 2 } else { q := wb_push(cands, a, i) }
     }
     k1 := wb_push(w, a, v)
     k2 := wb_push(m, a, 0)
@@ -2879,7 +2881,77 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
   ap_walk(decls, w, e, cands, src, a)
   wb_len(e) > 0
 }
-## Every identifier occurrence of a candidate's name in the source files `offs`/`lens` (`ap_occur`).
+## Whether `d` may have a caller the scans below do not see. An `@export`ed function has foreign callers; a
+## name that is not an identifier (an operator glyph) is called through a spelling the text does not show;
+## a synthesized name or a `@convert` is called where its name is not written (the band comment).
+ap_unseen := fn(src : ptr(u8), d : Decl) -> bool {
+  if d.name_len == 0 or not lower_layout::ll_ident_byte(src, d.name_start) { return true }
+  lower::export_name(src, d.name_start, d.name_len).n != 0 or ap_synth_name(src, d.name_start, d.name_len)
+    or lower::fn_is_convert(src, d.name_start, d.name_len)
+}
+## #1992: the callers of the declarations `w` marks 1, for a plan of the selector's own: pairs (callee,
+## caller) in `e`, found as the plan above finds its own. A candidate with a caller no pair can name is set
+## to 2, and so is every candidate when there is no source map to find callers with.
+pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf), e : ptr(mut WBuf)) {
+  cands := wb_new(a, 8)
+  mut i : usize = 0
+  while i < wb_len(w) {
+    if wb_get(w, i) == 1 {
+      if ap_unseen(src, deref(lower_ctx::decl_get(decls, i))) { ap_hold(w, i) } else { q := wb_push(cands, a, i) }
+    }
+    i = i + 1
+  }
+  mut mapped := false
+  oso : Option(ptr(rt::Vec)) = IR_SM_OFFS
+  lso : Option(ptr(rt::Vec)) = IR_SM_LENS
+  match oso {
+    Some(offs) => {
+      match lso {
+        Some(lens) => {
+          mapped = true
+          ap_scan(decls, src, w, e, a, cands, offs, lens)
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  if not mapped {
+    i = 0
+    while i < wb_len(cands) {
+      ap_hold(w, wb_get(cands, i))
+      i = i + 1
+    }
+    return
+  }
+  ## `AP_TREE` reports on the plan above, not on this one.
+  tree : Option(ptr(mut WBuf)) = AP_TREE
+  AP_TREE = Option(ptr(mut WBuf)).None
+  ap_walk(decls, w, e, cands, src, a)
+  AP_TREE = tree
+}
+## The end of the string or character literal that opens at `p` (Grammar §2.4), or `hi`: `lexrt::lex_rt`'s
+## rule, a backslash taking the next byte with it.
+ap_lit_end := fn(src : ptr(u8), p : usize, hi : usize) -> usize {
+  close := str_at((src + p), 1)
+  mut q := p + 1
+  while q < hi {
+    c := str_at((src + q), 1)
+    if c == close { return q + 1 }
+    if c == "\\" { q = q + 2 } else { q = q + 1 }
+  }
+  hi
+}
+## The end of the line `p` is on: where a `#` comment stops (Grammar §2.5).
+ap_line_end := fn(src : ptr(u8), p : usize, hi : usize) -> usize {
+  mut q := p
+  while q < hi and str_at((src + q), 1) != "\n" { q = q + 1 }
+  q
+}
+## Every identifier occurrence of a candidate's name in the source files `offs`/`lens` (`ap_occur`), a
+## comment's words left out: they call nothing, and a name there once held the function to its legacy
+## emission (#1565). A literal's words still count, which only holds more; `lit` is the end of the last
+## one, so a `#` inside it opens no comment.
 ap_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), w : ptr(mut WBuf), e : ptr(mut WBuf), in out a : rt::Arena, cands : ptr(mut WBuf), offs : ptr(rt::Vec), lens : ptr(rt::Vec)) {
   nc := wb_len(cands)
   ## A name outside every source file is the driver's (a `__hoflam<N>` clone): its call site was renamed.
@@ -2898,8 +2970,15 @@ ap_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), w : ptr(mut WBuf), e : ptr(mu
     lo := rt::vec_get(deref(offs), f)
     hi := lo + rt::vec_get(deref(lens), f)
     mut p := lo
+    mut lit := lo
     while p < hi {
-      if lower_layout::ll_ident_byte(src, p) {
+      b := str_at((src + p), 1)
+      if p >= lit and b == "#" {
+        p = ap_line_end(src, p, hi)
+      } else if p >= lit and (b == "\"" or b == "'") {
+        lit = ap_lit_end(src, p, hi)
+        p = p + 1
+      } else if lower_layout::ll_ident_byte(src, p) {
         mut q := p
         while q < hi and lower_layout::ll_ident_byte(src, q) { q = q + 1 }
         mut c : usize = 0
@@ -4915,6 +4994,8 @@ pub vty_agg := fn() -> VTy { VTy(cls = VCls.VcAgg, bytes = 0, sg = Sgn.SgNone) }
 vcls_known := fn(c : VCls) -> bool {
   match c { VcInt | VcBool | VcPtr | VcFloat | VcAgg => { true }; VcAbsent | VcUnknown | VcLit => { false } }
 }
+## `v` in the canonical form of `t` (docs/ir.md §3.2), as the builder writes a literal (`build::vty_canon`).
+pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
 ## Is `t` a pointer record? Sema's MEM-17 typing and the builder's `p + n` ask it (#2055).

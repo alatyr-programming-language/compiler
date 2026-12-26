@@ -497,11 +497,16 @@ sx_sym_decl := fn(x : SxX, ip : ptr(mut ir::IrInst)) -> Option(ptr(Decl)) {
 }
 ## `addr @g` of a module scalar: the address of the `.data` cell `emit_program` gives it, under the
 ## legacy global naming (`emit_mangled_def`, as `emit_global_label` spells it). A symbol without such a
-## cell — an immutable scalar the legacy emitter inlines — is refused.
+## cell is refused.
 ##
 ## `addr @str<k>` of a `str` literal (#1576): the address of its bytes, which `sx_lits` emits after
 ## the function under `sx_lit_lbl`.
-sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+##
+## #1706: an immutable scalar or struct global is inlined where it is read, so it has a cell only where its
+## address is taken: one read-only cell for the program (`emit_ro_global_cell`). #1992: a constant whose
+## initializer that cell cannot hold is read from one the function writes for itself (`sx_const_cell`); the
+## builder takes no `ptr()` of such a constant (`ib_global_addressable`), so no address of it is seen.
+sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usize, a : rt::Arena) -> bool {
   if ir::opndk_is_lit(ir::i_ak(ip)) {
     sx_put(sb, "  leaq ")
     sx_lit_lbl(sb, x, usize(ir::i_av(ip)))
@@ -512,6 +517,9 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
   match gdo {
     Some(gq) => {
       g : Decl = deref(gq)
+      if g.kind == lower_layout::DECL_KIND_VALUE and not g.is_fn and not global_needs_storage(x.src, g) and not global_has_ro_cell(x.src, g) {
+        return sx_const_cell(sb, x, ip, i, g, a)
+      }
       ## #1960: a folded `Option(ptr(T))` global is one word at its label too (the data emitter's `global_folded_span` arm).
       ## #1639: a struct global laid out as a run of one-word cells (`global_word_struct_cells`) is
       ## addressable too: `addr @G` names its first cell, and a field access adds the field's `8 * i`.
@@ -521,7 +529,9 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
       has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
-      if not has_cell or not global_needs_storage(x.src, g) { return false }
+      ## A read-only cell also holds a computed word (`Q : u64 = 1000 / 7`), when its value is certain.
+      if not has_cell and (global_needs_storage(x.src, g) or not sx_const_known(x, g, a)) { return false }
+      if not global_needs_storage(x.src, g) and not emit_ro_global_cell(sb, x.decls, x.src, g, a) { return false }
       sx_put(sb, "  leaq ")
       emit_mangled_def(sb, x.src, g.mod_start, g.mod_len, g.name_start, g.name_len)
       sx_put(sb, "(%rip), %rax\n")
@@ -530,6 +540,32 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
     None => { false }
   }
 }
+## `addr @g` of a module constant `emit_program` gives no cell: its value (`x86_const_value`) in `.rodata`,
+## under `.Lxir<fn>_c<i>` for the instruction `i` that names it. A narrow read takes the word's low bytes,
+## which are the value at that width.
+sx_const_cell := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usize, g : Decl, a : rt::Arena) -> bool {
+  vo : Option(i64) = x86_const_value(x.decls, x.src, g, a, 0)
+  match vo {
+    Some(v) => {
+      sx_put(sb, "  .pushsection .rodata\n  .balign 8\n")
+      sx_const_lbl(sb, x, i)
+      ## Two halves, low first: `sx_int` of the least i64 would negate it.
+      ## unchecked-ok: the word's bit pattern, read unsigned to split it; every i64 has one.
+      u := unchecked bitcast(usize, v)
+      sx_put(sb, ":\n  .long "); sx_u(sb, u % 4294967296); sx_put(sb, ", "); sx_u(sb, u / 4294967296); sx_put(sb, "\n  .popsection\n  leaq ")
+      sx_const_lbl(sb, x, i)
+      sx_put(sb, "(%rip), %rax\n")
+      sx_strax(sb, ip)
+    }
+    None => { false }
+  }
+}
+## Does the compiler know the word constant `g` holds?
+sx_const_known := fn(x : SxX, g : Decl, a : rt::Arena) -> bool {
+  vo : Option(i64) = x86_const_value(x.decls, x.src, g, a, 0)
+  match vo { Some(v) => { true }; None => { false } }
+}
+sx_const_lbl := fn(in out sb : rt::StrBuf, x : SxX, i : usize) { sx_put(sb, ".Lxir"); sx_u(sb, x.fid); sx_put(sb, "_c"); sx_u(sb, i) }
 ## An ADDRESS operand into `r`: a `ptr` vreg's value, or a frame object's address.
 sx_base := fn(in out sb : rt::StrBuf, x : SxX, r : SxR, k : ir::OpndK, v : i64) -> bool {
   match k {
@@ -615,7 +651,7 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
 }
 ## A direct call: the arguments in the six argument registers, `call` the callee's legacy label, the
 ## result from %rax, re-canonicalized from the destination's type. A callee whose label the legacy
-## emitter spells with a suffix or an alias is refused (`sx_plain_label`).
+## emitter spells with a suffix is refused (`x86_call_label`).
 ## `%d = bswap T %a` (slice 3e, `@endian(big)`): the low `T`-width bytes reversed (`bswapq`, `bswapl`,
 ## `rolw $8`; one byte is itself), then canonical at `T`.
 sx_bswap := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
@@ -707,9 +743,41 @@ sx_sret := fn(x : SxX, d : Decl, a : rt::Arena) -> bool {
 ## The words of `d`'s result as legacy counts them, when legacy returns it through the hidden pointer:
 ## a struct's (`fn_returns_sret`), or an enum's tag and widest payload (`fn_returns_enum_sret`). Both
 ## sides of a call hold the IR's own count to this one, so neither writes past the other's object.
+##
+## An `@abi(c)` definition returns every struct over sixteen bytes so (System V class MEMORY, FN-9), the
+## same pointer in %rdi and back in %rax; its narrower structs cross in registers (`sx_agg_ret`).
 sx_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> Option(usize) {
+  if sx_is_c(src, d) {
+    if struct_decl_of(decls, src, d.ret_ts, d.ret_tl) < 0 { return Option(usize).None }
+    w := struct_words(decls, src, d.ret_ts, d.ret_tl, a)
+    if w > 2 { return Option(usize).Some(w) }
+    return Option(usize).None
+  }
   if fn_returns_sret(d, decls, src, a) { return Option(usize).Some(struct_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   if fn_returns_enum_sret(d, decls, src, a) { return Option(usize).Some(1 + enum_type_payload_words(decls, src, d.ret_ts, d.ret_tl, a)) }
+  Option(usize).None
+}
+## #1992: the words an INSTANCE returns through the hidden pointer; `gd` is its generic declaration and
+## `d` the same with the instance's result (`ir::inst_result_decl`). `emit_fn` and the legacy call site
+## (`gen_ret_sret_span`) take the pointer for `-> T` of the FIRST type parameter at a struct of eight words
+## or more. An enum at `-> T` crosses no such pointer there (#1324), so it has none here, and neither does a
+## wide result of a later type parameter. The builder builds no instance with another aggregate result yet.
+sx_inst_sret := fn(decls : ptr(rt::Vec), src : ptr(u8), gd : Decl, d : Decl, a : rt::Arena) -> Option(usize) {
+  if not fn_returns_sret(d, decls, src, a) { return Option(usize).None }
+  mut pp := gd.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(ast::param_p(pq))
+        if str_at((src + pm.ts), pm.tl) == "type" {
+          if lower_ctx::streq(src, gd.ret_ts, gd.ret_tl, pm.ns, pm.nl) { return sx_sret_words(decls, src, d, a) }
+          return Option(usize).None
+        }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
   Option(usize).None
 }
 ## The argument register of argument `j` of a call, one register later when the hidden result pointer
@@ -791,16 +859,23 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
           mut ca := a
           cd = ir::inst_result_decl(x.decls, x.src, usize(ci), w, ca)
         }
-        None => { if not x86_call_label(x.decls, x.src, cd) { return false } }
+        None => {
+          if sx_is_c(x.src, cd) { return sx_c_call(sb, x, ip, i64(ci), cd, a) }
+          if not x86_call_label(x.decls, x.src, cd) { return false }
+        }
       }
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
       nvw := not inst and ir::sig_has_narrow_view(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
-      ## #1813: an instance's `-> T` result is not a plain aggregate to legacy's sret (#1324), so it
-      ## keeps the register ceiling below.
-      srt := not inst and sx_sret(x, cd, a)
+      ## #1813: an instance has its own rule (`sx_inst_sret`): a wide enum at `-> T` keeps the register
+      ## ceiling below (#1324).
+      mut srt := false
+      if inst {
+        gd : Decl = deref(lower_ctx::decl_get(x.decls, usize(ci)))
+        match sx_inst_sret(x.decls, x.src, gd, cd, a) { Some(w) => { srt = true }; None => {} }
+      } else { srt = sx_sret(x, cd, a) }
       ## #2125 slices 2 and 3: past the register ones (six, five under the hidden result pointer,
       ## `sx_reg_cap`), arguments are pushed (`sx_push_stack_args`).
       cap := sx_reg_cap(srt)
@@ -839,9 +914,167 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
     None => { false }
   }
 }
-## Whether `d`'s code is reached through its bare mangled label under the legacy internal convention
-## (`x86_plain_label`, in the parent: its parts live in sibling modules this file cannot name).
-sx_plain_label := fn(x : SxX, d : Decl) -> bool { x86_plain_label(x.decls, x.src, d) }
+## ── an `@abi(c)` definition and its call (System V AMD64, FN-9; #1992) ──
+##
+## The parameters arrive where a C caller puts them, not where the internal convention does: a struct of
+## up to sixteen bytes by value in the next registers, one to a word, a wider one by value in
+## the caller's stack area, and a scalar the registers no longer hold there too. `abi_c_arg_disp` is the
+## one place that decides it, for `emit_fn` and here. The body reads a struct parameter through its
+## address, so a struct from registers is stored below the frame first, and one from the stack is read
+## where it lies: that copy belongs to the callee.
+sx_is_c := fn(src : ptr(u8), d : Decl) -> bool {
+  d.name_len != 0 and not d.is_generic and callee_is_abi_c(src, d.name_start, d.name_len)
+}
+## The declaration index of the function being selected, which the `abi_c_*` queries take.
+sx_c_idx := fn(x : SxX, d : Decl) -> Option(i64) {
+  cnt := rt::vec_len(deref(x.decls))
+  mut i : usize = 0
+  while i < cnt {
+    if deref(lower_ctx::decl_get(x.decls, i)).name_start == d.name_start { return Option(i64).Some(i64(i)) }
+    i = i + 1
+  }
+  Option(i64).None
+}
+## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature: its eightbytes
+## are integers. One holding a float stays with `emit_fn`, as the builder has no float yet, and so does the
+## two-`u8` struct, whose two bytes share one eightbyte. The words of a struct over sixteen bytes lie in
+## memory whatever they hold.
+sx_c_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
+  if struct_decl_of(x.decls, x.src, s, n) < 0 or lower_layout::std_struct_is_u8_pair(x.decls, x.src, s, n) { return false }
+  w := struct_words(x.decls, x.src, s, n, a)
+  if w > 2 { return true }
+  mut e : usize = 0
+  while e < w {
+    if abi_c_eightbyte_is_sse(x.decls, x.src, a, s, n, e) { return false }
+    e = e + 1
+  }
+  true
+}
+## Whether this selector places every parameter and the result of `d`: scalars that are not floats, and the
+## structs `sx_c_struct` admits; `agg` says that the result is an aggregate. A `str`, an enum and a `...`
+## rest stay with `emit_fn`.
+sx_c_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, agg : bool, a : rt::Arena) -> bool {
+  if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(d) { return false }
+  if abi_c_has_alien_place(x.decls, x.src, d, a) { return false }
+  mut j : usize = 0
+  while j < np {
+    ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) {
+      if not sx_c_struct(x, ts.s, ts.n, a) { return false }
+    } else if callee_param_is_float(x.decls, x.src, a, ci, j) { return false }
+    j = j + 1
+  }
+  if agg { return sx_c_struct(x, d.ret_ts, d.ret_tl, a) }
+  true
+}
+## The words of the structs that arrive in registers: the space `sx_c_params` stores them in.
+sx_c_pool := fn(x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize) -> usize {
+  mut w : usize = 0
+  mut j : usize = 0
+  while j < np {
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) and not abi_c_arg_disp(x.decls, x.src, a, ci, j, h).on_stack {
+      w = w + abi_c_param_words(x.decls, x.src, a, ci, j)
+    }
+    j = j + 1
+  }
+  w
+}
+## Every parameter into its slot (`sx_fn_body` canonicalizes a narrow one after this, which a C caller
+## leaves with undefined high bits). `h` is 1 under a hidden result pointer, `lo` the offset of the first
+## free word below the frame's own.
+sx_c_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize, lo : i64) {
+  mut at := lo
+  mut j : usize = 0
+  while j < np {
+    p := abi_c_arg_disp(x.decls, x.src, a, ci, j, h)
+    stk := 16 + 8 * i64(p.swoff)
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) {
+      mut from := stk
+      if not p.on_stack {
+        w := abi_c_param_words(x.decls, x.src, a, ci, j)
+        mut e : usize = 0
+        while e < w {
+          sx_put(sb, "  movq "); emit_argreg(sb, p.ibase + e); sx_put(sb, ", "); sx_int(sb, at + 8 * i64(e)); sx_put(sb, "(%rbp)\n")
+          e = e + 1
+        }
+        from = at
+        at = at + 8 * i64(w)
+      }
+      sx_put(sb, "  leaq "); sx_int(sb, from); sx_put(sb, "(%rbp), %rax\n")
+      sx_stv(sb, SxR.XrAx, sx_slot(j))
+    } else if p.on_stack {
+      sx_put(sb, "  movq "); sx_int(sb, stk); sx_put(sb, "(%rbp), %rax\n")
+      sx_stv(sb, SxR.XrAx, sx_slot(j))
+    } else {
+      sx_put(sb, "  movq "); emit_argreg(sb, p.ibase); sx_put(sb, ", "); sx_int(sb, sx_off(sx_slot(j))); sx_put(sb, "(%rbp)\n")
+    }
+    j = j + 1
+  }
+}
+## A call of an `@abi(c)` function with a body: every argument from its slot to the place
+## `abi_c_arg_disp` gives it. A struct argument's slot holds its address, and its words are copied, so the
+## callee's copy is its own. The words of the stack area are reserved at once, an even count of them, so
+## %rsp keeps its 16-byte boundary at the `call` (`sx_stack_words`). A struct result of one or two words
+## comes back in %rax:%rdx, a wider one through the hidden pointer; the high bits of a narrow scalar one
+## are undefined.
+##
+## A narrow-element view needs no check here (`ir::sig_has_narrow_view`): the callee is always `emit_fn`'s, which
+## reads a parameter `Slice(u16)` at the element's own stride (`xs[i]`, `for x in xs`), the stride of an array this
+## caller built. It is the legacy caller that lays the array out one word per element.
+sx_c_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, a : rt::Arena) -> bool {
+  n := ir::i_n(ip)
+  agg := ir::opndk_is_frame(ir::i_dk(ip))
+  if not x86_def_label(x.src, d) or not sx_c_takes(x, d, ci, n, agg, a) { return false }
+  ## A struct result nobody receives has no address to pass.
+  if not agg and d.ret_tl != 0 and struct_decl_of(x.decls, x.src, d.ret_ts, d.ret_tl) >= 0 { return false }
+  rw := if agg { struct_words(x.decls, x.src, d.ret_ts, d.ret_tl, a) } else { 0 }
+  if agg and ir::frame_bytes(x.f, usize(ir::i_dv(ip))) != 8 * rw { return false }
+  h : usize = if rw > 2 { 1 } else { 0 }
+  mut area : usize = 0
+  mut j : usize = 0
+  while j < n {
+    p := abi_c_arg_disp(x.decls, x.src, a, ci, j, h)
+    if p.on_stack { area = p.swoff + abi_c_param_words(x.decls, x.src, a, ci, j) }
+    j = j + 1
+  }
+  area = area + area % 2
+  if area != 0 { sx_put(sb, "  subq $"); sx_u(sb, area * 8); sx_put(sb, ", %rsp\n") }
+  j = 0
+  while j < n {
+    p := abi_c_arg_disp(x.decls, x.src, a, ci, j, h)
+    st := abi_c_param_is_agg(x.decls, x.src, ci, j)
+    w := if st { abi_c_param_words(x.decls, x.src, a, ci, j) } else { 1 }
+    sx_ldv(sb, SxR.XrAx, sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j)))
+    mut e : usize = 0
+    while e < w {
+      sx_put(sb, "  movq ")
+      if st { sx_u(sb, e * 8); sx_put(sb, "(%rax), ") } else { sx_put(sb, "%rax, ") }
+      if not p.on_stack { emit_argreg(sb, p.ibase + e) } else {
+        if st { sx_put(sb, "%r10\n  movq %r10, ") }
+        sx_u(sb, (p.swoff + e) * 8)
+        sx_put(sb, "(%rsp)")
+      }
+      sx_put(sb, "\n")
+      e = e + 1
+    }
+    j = j + 1
+  }
+  if h != 0 and not sx_base(sb, x, SxR.XrDi, ir::i_dk(ip), ir::i_dv(ip)) { return false }
+  sx_put(sb, "  call ")
+  emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  sx_put(sb, "\n")
+  if area != 0 { sx_put(sb, "  addq $"); sx_u(sb, area * 8); sx_put(sb, ", %rsp\n") }
+  if h != 0 { return true }
+  if agg { return sx_agg_res(sb, x, ip, d) }
+  dv : Option(SxSlot) = sx_dst(ip)
+  match dv {
+    Some(v) => {
+      sx_stv(sb, SxR.XrAx, v)
+      sx_canon_slot(sb, x, v)
+    }
+    None => { true }
+  }
+}
 
 ## The label a selected function is defined under. `SlPlain`: the legacy mangled label of a plain
 ## function. `SlNarrow`: the IR-built copy of a function whose signature holds a narrow-element view,
@@ -858,7 +1091,9 @@ sx_no_targs := fn() -> ir::IrTArgs { ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 
 sx_label_ok := fn(x : SxX, d : Decl, lk : SxLbl) -> bool {
   match lk {
     SlInst => { export_name(x.src, d.name_start, d.name_len).n == 0 }
-    SlPlain | SlNarrow => { sx_plain_label(x, d) }
+    ## #1992: a member of an overload set too, under its suffixed label (`emit_overload_def_suffix`).
+    SlPlain => { x86_def_label(x.src, d) }
+    SlNarrow => { x86_plain_label(x.decls, x.src, d) }
   }
 }
 
@@ -1008,7 +1243,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
       sx_move(sb, ip)
     }
     OpCmp => { sx_cmp(sb, x, ip) }
-    OpAddrSym => { sx_addr(sb, x, ip) }
+    OpAddrSym => { sx_addr(sb, x, ip, i, a) }
     OpLoad => { sx_load(sb, x, ip) }
     OpStore => { sx_store(sb, x, ip) }
     OpAddrFrame => { sx_addr_frame(sb, x, ip) }
@@ -1117,14 +1352,14 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk 
       emit_generic_label(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
       emit_generic_sig_suffix(sb, x.decls, x.src, d, a)
     }
-    SlPlain => { sx_fn_plain_label(sb, x, d) }
+    SlPlain => { sx_fn_plain_label(sb, x, d, a) }
   }
   sx_fn_body(sb, x, d, a, np, frame)
 }
 
 ## The labels `emit_fn` writes for a plain function: an `@export` alias, `.globl` where the legacy
-## emitter makes it global, the mangled label.
-sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl) {
+## emitter makes it global, the mangled label, and a member of an overload set's signature suffix.
+sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena) {
   exn := export_name(x.src, d.name_start, d.name_len)
   if exn.n != 0 and entry_export_moved(d.mod_start, d.mod_len, d.name_start, d.name_len) == false {
     sx_put(sb, ".global ")
@@ -1136,9 +1371,11 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl) {
   if mangled_symbol_is_global(x.src, d) {
     sx_put(sb, ".globl ")
     emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+    emit_overload_def_suffix(sb, x.decls, x.src, d, a)
     sx_put(sb, "\n")
   }
   emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  emit_overload_def_suffix(sb, x.decls, x.src, d, a)
 }
 
 ## The function after its label: frame, parameters, instructions, the shared return and its literals.
@@ -1146,9 +1383,27 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl) {
 ## (`sx_fn`); `np` is the parameter count, read there too.
 sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, np : usize, frame : i64) -> bool {
   sx_put(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n")
-  if frame != 0 { sx_put(sb, "  subq $"); sx_int(sb, frame); sx_put(sb, ", %rsp\n") }
-  ## #1813: the hidden result pointer arrives in %rdi and the parameters from %rsi on (`sx_sret`).
   sro : Option(i64) = x.sret
+  ## An `@abi(c)` definition stores the structs it receives in registers below its frame.
+  mut cio : Option(i64) = Option(i64).None
+  mut cw : usize = 0
+  mut ch : usize = 0
+  match sro { Some(so) => { ch = 1 }; None => {} }
+  if sx_is_c(x.src, d) {
+    cio = sx_c_idx(x, d)
+    match cio {
+      Some(ci) => {
+        ## The body's store of a scalar or enum place is a whole word, which a C caller's narrow one does not hold.
+        if abi_c_has_narrow_place(x.decls, x.src, d) or not sx_c_takes(x, d, ci, np, ir::fn_ret_words(x.f) != 0, a) { return false }
+        cw = sx_c_pool(x, ci, np, a, ch)
+        cw = cw + cw % 2
+      }
+      None => { return false }
+    }
+  }
+  full := frame + 8 * i64(cw)
+  if full != 0 { sx_put(sb, "  subq $"); sx_int(sb, full); sx_put(sb, ", %rsp\n") }
+  ## #1813: the hidden result pointer arrives in %rdi and the parameters from %rsi on (`sx_sret`).
   mut srt := false
   match sro {
     Some(so) => {
@@ -1158,6 +1413,10 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
     None => {}
   }
   mut pi : usize = 0
+  match cio {
+    Some(ci) => { sx_c_params(sb, x, ci, np, a, ch, 0 - full); pi = np }
+    None => {}
+  }
   while pi < np {
     ro : Option(SxR) = sx_argreg_h(pi, srt)
     match ro {
@@ -1196,13 +1455,15 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
 ##
 ## A function whose signature holds a narrow-element view (`ir::sig_has_narrow_view`) always answers
 ## `XeNarrowView` here: its own label stays legacy for its legacy callers. When the plan admits it
-## (`x86_isel_plan`), its IR-built copy is written first, under `sx_nv_label`, for its IR-built callers.
+## (`x86_isel_plan`), its IR-built copy is written first, under `sx_nv_label`, for its IR-built callers. A
+## function without a legacy caller (`sx_sole_plan`) has only that copy and answers `XeIrNarrowCopy`.
 x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> X86Emit {
   d : Decl = deref(lower_ctx::decl_get(decls, di))
   if d.is_fn and ir::sig_has_narrow_view(decls, src, d) {
     if sx_nv_in(di) {
       nvsel : X86Emit = sx_sel(decls, di, sb, src, a, SxLbl.SlNarrow)
       if not x86fn_selected(nvsel) { panic("selfhost: x86 isel — the plan admitted an IR-built copy (#1622) the selector then refused") }
+      if sx_sole_in(di) { return X86Emit.XeIrNarrowCopy }
       x86fn_row(X86Emit.XeIrNarrowCopy, src, d, "", "", "")
     }
     return X86Emit.XeNarrowView
@@ -1221,11 +1482,17 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true) { return false }
   mut ia := a
   ## #1994 slice 3: a `-> T` result at a struct or enum argument is selected at that argument's
-  ## convention. Legacy defines and calls an instance without the hidden result pointer whatever its
-  ## result (#1324, as `sx_call` keeps), so an instance whose result would take one stays legacy.
+  ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
+  ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
   if ir::sig_has_narrow_view(decls, src, d) { return false }
-  match sx_sret_words(decls, src, d, ia) { Some(w) => { return false }; None => {} }
+  match sx_sret_words(decls, src, d, ia) {
+    Some(w) => {
+      gd : Decl = deref(lower_ctx::decl_get(decls, gi))
+      match sx_inst_sret(decls, src, gd, d, ia) { Some(v) => {}; None => { return false } }
+    }
+    None => {}
+  }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
   x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
@@ -1298,6 +1565,7 @@ pub x86fn_done := fn() { ir::x86fn_end() }
 ##   - a function whose signature holds one keeps its legacy emission under its own label, which every
 ##     legacy caller (and any foreign one) names, exactly as with the IR off;
 ##   - its IR-built copy is emitted under `sx_nv_label`, which only an IR-built caller names;
+##   - when no legacy function can call it, the copy is the only emission (`sx_sole_plan`, #1992);
 ##   - an IR-built caller of such a function is refused (it falls back to legacy) unless that copy
 ##     exists, so a view an IR-built function makes reaches only IR-built code.
 ## Which copies exist is a greatest fixpoint: start from every such function, drop each whose copy the
@@ -1324,10 +1592,11 @@ sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
 ## copy of `mar` above it and is rewound from `sb`.
-pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) {
+pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), rb : usize) {
   ## The fixed-array parameter boundary first (#1641's review): the copies below are tried against it.
   sx_ap_plan(decls, sb, src, mar)
   SX_NV = Option(ptr(mut ir::WBuf)).None
+  SX_SOLE = Option(ptr(mut ir::WBuf)).None
   cnt := rt::vec_len(deref(decls))
   mut any := false
   mut i : usize = 0
@@ -1368,6 +1637,75 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
       i = i + 1
     }
   }
+  sx_sole_plan(decls, sb, src, mar, w, rb)
+}
+
+## #1992: word `i` is 1 when declaration `i` is emitted only as its IR-built copy, because every function
+## that may call it is selected here too. No legacy body is written then. A greatest fixpoint like the
+## copies' own, over the callers the text and the tree show (`ir::ap_callers`): a caller whose signature
+## holds a narrow view counts when it is itself in the table, since its legacy emission calls legacy labels,
+## and one the program does not reach (`rb`) is not emitted at all. A library's API function always keeps its
+## legacy body: a foreign object names its label (Modules §6.4, `library_root_held`).
+## A caller nobody saw would name a label that does not exist: the link fails, and no view crosses.
+mut SX_SOLE : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+sx_sole_in := fn(di : usize) -> bool {
+  match SX_SOLE { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
+}
+sx_sole_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), nv : ptr(mut ir::WBuf), rb : usize) {
+  cnt := ir::wb_len(nv)
+  mut m : rt::Arena = deref(mar)
+  w := ir::wb_new(m, cnt)
+  ## The answer for each caller tried: 0 not yet, 1 selected, 2 refused.
+  tried := ir::wb_new(m, cnt)
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    mut v := ir::wb_get(nv, i)
+    if v == 1 { if lower_attrs::decl_is_variadic(d, src, m) or library_root_held(src, d) { v = 0 } }
+    k1 := ir::wb_push(w, m, v)
+    k2 := ir::wb_push(tried, m, 0)
+    i = i + 1
+  }
+  e := ir::wb_new(m, 16)
+  ir::ap_callers(decls, src, m, w, e)
+  mar.off = m.off
+  mut changed := true
+  while changed {
+    changed = false
+    mut k : usize = 0
+    while k < ir::wb_len(e) {
+      g := ir::wb_get(e, k)
+      c := ir::wb_get(e, k + 1)
+      if rb_get(rb, c) == 1 and ir::wb_get(w, g) == 1 and ir::wb_get(w, c) != 1 {
+        if ir::wb_get(tried, c) == 0 {
+          mut v : usize = 2
+          if sx_caller_ok(decls, c, sb, src, mar) { v = 1 }
+          q1 := ir::wb_set(tried, c, v)
+        }
+        if ir::wb_get(tried, c) == 2 {
+          q2 := ir::wb_set(w, g, 2)
+          changed = true
+        }
+      }
+      k = k + 2
+    }
+  }
+  SX_SOLE = Option(ptr(mut ir::WBuf)).Some(w)
+}
+
+## Whether `emit_program`'s loop will emit declaration `r` from the shared IR under its own label, and only
+## there, so that every call it makes comes from IR-built code (see `sx_ap_plan`). The trial is rewound.
+sx_caller_ok := fn(decls : ptr(rt::Vec), r : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
+  d : Decl = deref(lower_ctx::decl_get(decls, r))
+  if ir::sig_has_narrow_view(decls, src, d) or lower_attrs::decl_is_variadic(d, src, deref(mar)) { return false }
+  if lower_attrs::fn_is_inline(src, d.name_start, d.name_len) { return false }
+  sa : rt::Arena = deref(mar)
+  fn0 := SX_FN
+  mark := sb.len
+  how : X86Emit = sx_sel(decls, r, sb, src, sa, SxLbl.SlPlain)
+  sb.len = mark
+  SX_FN = fn0
+  x86fn_selected(how)
 }
 
 ## The fixed-array parameter boundary on x86_64 (`ir::ap_plan_begin`, #1641's review): a function with a
@@ -1391,19 +1729,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
       ro : Option(usize) = ir::ap_next_trial(k)
       match ro {
         Some(r) => {
-          d : Decl = deref(lower_ctx::decl_get(decls, r))
-          mut ok := not ir::sig_has_narrow_view(decls, src, d) and not lower_attrs::decl_is_variadic(d, src, deref(mar))
-            and not lower_attrs::fn_is_inline(src, d.name_start, d.name_len)
-          if ok {
-            sa : rt::Arena = deref(mar)
-            fn0 := SX_FN
-            mark := sb.len
-            how : X86Emit = sx_sel(decls, r, sb, src, sa, SxLbl.SlPlain)
-            ok = x86fn_selected(how)
-            sb.len = mark
-            SX_FN = fn0
-          }
-          ir::ap_trial_result(k, ok)
+          ir::ap_trial_result(k, sx_caller_ok(decls, r, sb, src, mar))
         }
         None => {}
       }

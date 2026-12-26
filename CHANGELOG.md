@@ -134,6 +134,241 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.28 — 2026-12-26
+
+- **`alatyr fmt` keeps every comment** (#397, Tooling §4.3.4): a comment inside a body stays above the line it
+  documents, or one space after it. A trailing comment stays on the first line of a construct that is laid
+  out on several (#1554, TOOL-26), and on its own link of a member chain (TOOL-33). A second `fmt` changes
+  nothing, also when the file has no final newline.
+- **`alatyr fmt` writes an empty block as `{}`** (Tooling §4.3.2), no longer on two lines.
+- **`alatyr fmt` no longer writes `mut`** before a binding below a name that ends in `mut` (`x := is_mut`).
+- **`alatyr fmt` no longer writes a different program** (#1395, #654, #2142, Tooling §4.3): each formatted
+  declaration is compared with its source. One that `fmt` cannot rebuild, such as a `module` line or some
+  `comptime match` arms, is left as written and reported on standard error, and so is the rest of a file whose
+  declarations it cannot tell apart. An OR-pattern of a statement `match`, a `return` without a value, `~x` and
+  the operand of `unchecked` keep the form they were written in.
+- **A list or operator chain with an element laid out on several lines is wrapped** (#1553, TOOL-25), one
+  element per line, and so is the list around it.
+- **A `return`, `break` or `continue` that ends its line ends its statement** (Grammar §2.6): the next line is
+  no longer read as its value or its label, which changed the program or refused it.
+- **A bare `return` in a body with a result `-> T`, and a bare `break` out of a `loop` whose value is used, are
+  refused with the line of the keyword** (Functions §3.4, Control Flow §7.2, §7.3), also when written `return;`
+  or `break;`. Such a program built and answered a wrong value, or stopped with an internal error. Write the
+  value on the line of the `return` or `break`.
+- **Codegen: a comment that names a function no longer changes its code** (#1565). The scan that finds the
+  callers of a fixed-array parameter function counted words in comments, so mentioning the function there
+  held it to the legacy emitter, where a parameter shadowing a module constant answered the constant.
+- **Codegen: a module global array can be an array argument** (#1660). An immutable one crashed on x86_64;
+  it is now passed by a copy, as Functions §4.1 has it.
+- **Codegen: `ptr(G)` of a module global is built by the shared IR** (#1995). An immutable scalar or
+  struct global had no storage on x86_64, so `deref(ptr(g))` read a frame slot (#1706); it now has one
+  read-only cell, and every `ptr(g)` in the program is that address. A function that takes a global's
+  address no longer falls back to the legacy emitter, which also answered wrong values for the code around
+  it (#1550, #1565, #1645, #1665, #1696, #1837).
+- **Codegen: a whole fixed array read through a pointer keeps every element** (#1819, #1855, #1856, #1835,
+  #1665). `s.a = deref(p)`, `S(a = deref(p))`, an array argument `deref(p)`, an `if` or `match` arm and
+  `unchecked deref(p)` moved one word or crashed on x86_64; `p[lo..hi]` through a pointer to an array read
+  the wrong elements; `ys := xs` of an array parameter was refused. All are built by the shared IR. On
+  aarch64 and riscv64 an arm that is `deref(p)` of an array answered a wrong value; it is refused, located (#1811).
+- **Codegen: x86_64 refuses, located, an `if` or `match` arm that names a fixed array where it cannot copy it**
+  (#1992). In a function the legacy emitter builds, such as one with a float local, `v = if c { a } else { … }`
+  moved one word of `a` (40 for 42); a function the shared IR builds copies the whole array.
+- **Codegen: an `out` or `in out` parameter of an `@abi(c)` function is its caller's place** (#1992). On x86_64
+  a struct passed so was copied like an `in` one, so the caller kept its old value (7 for 28); it is now
+  passed by address (Functions §4.1) on both sides of the call.
+- **Codegen: an `@abi(c)` function reads every element of a narrow view** (#1992). On x86_64 a caller passed a
+  view of a `[u16; N]`, `[i32; N]` or `[u32; N]` whose elements lay one word apart, so the callee summed 10 for
+  42; the caller now comes from the shared IR, which lays them at their own size. A scalar passed as
+  `in out` no longer crashes there.
+- **Codegen: `ptr(xs[i])`, `ptr(s.f)` and `ptr` of an array parameter are built by the shared IR** (#1995), with
+  the index checked as the read's is. A narrow field's address, and a
+  `ptr(mut …)` of a narrow element (#549), still go to the legacy emitter.
+- **A call through an alias of a function is the call of that function** (#2156, Modules §4.1). With
+  `mk2 := m::mk`, `v := mk2()` read a struct result as a scalar and gave wrong fields or a crash; with
+  `z := loc`, `z(4).b` read 0 and `v := z(4)` did not link. The checker now writes the function's path into
+  the call, so every backend sees `m::mk()`. A local of the alias's name hides it only until its block ends
+  (Declarations §6.1). The call is checked like a direct one, with its refusals. Two more calls are refused
+  with their line: one whose function a local hides, and one with named arguments. A call
+  through an alias or a path (`m::f(6)`) now takes the callee's default for an argument it leaves out; it
+  read whatever the register held. An alias of a type is no longer taken for a function of that name.
+  Among overloads, an integer literal no longer selects a `bool` parameter, and a parameter whose type is an
+  alias takes a literal as the type itself does: `f(6)` over `f(b : bool)` and `f(n : u64, k : u64 = 3)`
+  answered the first and is 9 (Functions §1.4, §5.1).
+- **An alias of another module's function may have a built-in's name** (#2285, Declarations §6.1). With
+  `shl := m::add`, the call `shl(40, 2)` ran the built-in shift and answered 160; it calls `m::add` now, on
+  every backend, also for a nested module's function (`shl := m::i::f`). The same holds for `size`, `align`, `len`,
+  `str_eq`, `byte_at`, `panic`, `bitcast` and the others, and for a function a nested module declares under such a name.
+  A function declared under such a name is meant only in its own module and the modules under it: `shl(10, 2)` in `main`
+  no longer runs the `shl` that an unrelated module `m` declares.
+  This is so for a method call too: `v.shl(1)` is `shl(v, 1)`. Call `m::shl(v, 1)`, or bind `shl := m::shl`.
+  `shl`, `shr`, `rotl` and `rotr` of a struct, an enum, a `str`, an array or a float are refused, where they shifted
+  the value's first word.
+  The standard library's own calls keep the built-in. A call the aliased function does not accept is refused, as beside a
+  declared function (#1719). An alias of a function of the same module (`shl := f`), of a re-export or in `package.al` is not linked yet,
+  as under any other name (#2156); it fails the build instead of answering the built-in's value.
+
+## 0.8.27 — 2026-12-26
+
+- **A qualified call reaches the member of an overload set its arguments select** (#455, #568, #1745, Modules
+  §3, Functions §1.4). `base::num::wrapping_add(i32(40), i32(2))` and `base::str::next(it)` over a `SplitIter`
+  passed `check` and then failed at link on x86_64, because only the set's first member was emitted.
+- **A qualified call takes the default of an argument it omits** (#2399, Functions §5.1). `m::f(40)` over
+  `f(p : u64, q : u64 = 2)` answered 40. A default that reads a name of its own module is refused with a located
+  diagnostic in such a call.
+- **An overloaded call selects by the type of the binding in scope** (#2364, Functions §1.4). On x86_64 a name that
+  another block binds with another type could select that type's member.
+- **A store through `ptr(mut T)` to a type narrower than a word writes only that type's bytes (#549).** For
+  an unsigned `T` or `bool`, on x86_64: it used to write a whole word over the neighbours of the target. A
+  signed `T` still does.
+- A branch of a value `match` or `if`, and a block in value position, may hold several statements or leave the
+  function or the loop: `None => { z := 1 ; z }`, `3 => { continue }`. A bare arm may stand beside a braced one.
+  Before, the statements after the construct were swallowed or misread (#1149, #1141).
+- A block that ends without a value, and a value `if` without an `else`, are refused where a value is needed
+  (#1149).
+  Not covered yet, as before: a `match` at the end of a function with a braced first arm and another arm that leaves the
+  function, and a branch of several statements beside one that ends in `panic(…)` (#2494). Both are refused.
+- **A type alias in the program wins over another module's type of the same name** (#1839, Modules §3).
+  `Node := Leaf` in the root, beside a struct `Node` in an unrelated module, was read with that module's
+  layout on every backend (4 for 42), or refused as ambiguous when two modules declared one. A struct
+  literal through an alias now binds its fields by name too (Types §9.3): `Node(a = 9, b = 5)` kept the
+  written order, so `b` read 9. The name of a projection
+  (`(Node) := n`, Modules §4.1.1) and a head written from the module (`x::Node` in `a` is `a::x::Node`,
+  Declarations §5) are resolved the same way, and a field an alias literal leaves out takes its default.
+  A brand re-exported under a new name (`Key := n::Id`) works as the brand it names. Below a `module <name>`
+  line a type name is looked up in that line's module, then in the file's.
+- **A generic called inside a generic at a type built from the outer parameter has one instance per argument** (#1851,
+  Comptime §3.4). `size_of(Box(T))`, `inner(ptr(T))` or `inner((T, u64))` in a generic body called one shared instance
+  spelled with the parameter itself, laid out as if it were one word: `size_of(Box(T))` at a two-word struct answered 16
+  for 24 on x86_64, without a diagnostic. A generic that calls itself at an ever larger type is now refused where it writes
+  that type, 32 levels deeper than any the program writes out. A type
+  parameter given a nested tuple or an array is refused where it is passed on to another generic; it ended in an
+  undefined symbol.
+- **`f(…)?` with a struct payload is a value like any other in the shared IR (#1863).** On x86_64 a field of
+  a struct inside the payload, `mk(x)?.p.y`, answered another field's value, and `use(f(x)?)` with a struct
+  of several words was refused; both now answer.
+- **`deref` moves the width of the pointee, however the pointer was reached** (#549, #1992, Types §6.4). Where a
+  function holds a float local, and on aarch64 and riscv64, a load or store through a `ptr` to a type narrower
+  than a word moved a whole word unless the pointer was spelled in one of a few ways: through a parameter, a copy,
+  a field, another pointer or an alias it took the neighbours of an array element for its high bytes, or
+  overwrote them. The address of a local byte array in such a function on x86_64 also pointed one word too low.
+- **A `comptime for` range may take its bound from an outer `comptime for`** (#1994, Comptime §8.3, §9.1):
+  `comptime for i in 1 .. 4 { comptime for j in 0 .. i { … } }`. It was refused on x86_64 and trapped on the
+  other targets. This holds for the functions the shared IR builds.
+- **On x86_64 a `comptime if` over a `match` takes the branch its selected arm names** (#1994, #2367,
+  Comptime §8.2). With `false` in the first arm (`match typeinfo(T) { Struct(_) => false; _ => true }`) the
+  other branch was built. This holds for the functions the shared IR builds; aarch64, riscv64 and wasm
+  still take the wrong branch.
+- **A method of `Result` can be called on a function's result** (#1994, Functions §1.4 and §2.4).
+  `find(k).unwrap()` and `find(k).expect("…")`, with `find` returning a `Result(T, E)`, were refused with
+  "can't infer all its type arguments here" unless the result was bound to a name first. The same holds
+  for every generic method with two or three type parameters.
+  Three shapes stay refused, now at the call: a payload struct or enum in a function the shared IR does not
+  build, a payload type named like a type parameter of the method, and a type name that two modules declare.
+  A payload of eight words or more is refused there too where the method's result is bound to a name.
+- **A `match` on an enum parameter or an array element reads a payload of any width** (#1992, Control Flow §5).
+  In a function left to the legacy x86_64 emitter, `match self` over a `Result(W, u8)` with a `W` of five words
+  overwrote locals of the function, or crashed the compiler.
+- **A literal inside a variant pattern is now tested** (#2051, Grammar §3.5, Control Flow §5.2, §5.4).
+  `Some(1) => …` took every `Some`; it now takes only a payload equal to `1`. Integer, `char`, `bool`
+  and string literals work, and so do ranges and OR-patterns. An arm that an earlier arm of its variant
+  makes dead is refused (§5.3). Refused for now, each at its place: payload values no arm is seen to take,
+  an aggregate value (`str`, struct) that the function uses instead of returning, a literal in a variant of
+  several components when one is not a scalar (`Q(1, "ab")`), arms of one variant that name a payload
+  component differently, and a shared arm body that holds a lambda.
+- **A loop used as a value gives its `break` value whole, and its body is a scope of its own** (#2193, #2245,
+  #2246, #2049). A struct, an enum or a `str` leaves the loop complete, from a call, a local, an element, a
+  value `if`, or a labelled `break` out of a nested loop. A local declared in the loop's body has its own
+  storage and type, even when a local, a parameter or a constant outside has its name. A function, a generic
+  instance or a literal used only in a `break` value, in the loop's body, or in the place of a field store is
+  emitted. A `defer` uses the names in reach where it stands, also when the block is left where another local or
+  a payload has that name. Before, most such programs failed at the linker, and some answered a wrong value.
+  What the shared IR does not build yet (a value `match` of structs, a `str` field, a slice, a struct beside
+  an `f64` local) is refused at its line on x86_64.
+- **A package reaches the base prelude's names by itself** (#2266, #642, #535, #1244, Stdlib §1). `Option`,
+  `u128`, `uint(N)(…)`, `Slice(T)`, `Arena`, `arena_over` and `AllocError` were unbound in a package that never
+  spelled `Result`, and so was every prelude name written only in `package.al`. `assert`, `min`, `max`,
+  `clamp` and the conversion `char(n)` were missing from any program that spelled no other prelude name;
+  `char(n)` and `bitsN(x)` beside a function value stopped at the linker. Other bare base functions (`sort`,
+  `starts_with`, `eq`) still need their path or another prelude name in the program. A private function
+  named by its path as a value (`f := base::slice::sift_down`) is now refused by visibility (Modules §3), as
+  a call of it is; it passed `check` and failed at the linker.
+- **A word loads the prelude only where the program does not bind it** (#2266, Declarations §6.1). A local, a
+  parameter, a pattern's binding, a field, an argument's name, a variant, a function, a type, a module, a
+  binding or a listed projection of the name keeps its meaning, and the program is compiled as before. A
+  package that binds one of these names in one module and wants the prelude's in another still has to use a
+  second prelude word there (#2332). In a package without another prelude word, `uint(N)` as a type alone
+  and `u128` as a field's type stay the machine word they were (#2390). `char(n)` loads its module only where
+  the program binds no name of that module (`to_upper`, `is_digit`, …) and no `Option` of its own.
+- **A bare name is the program's own before the library's, and a path names the module's own** (#1775, #2266,
+  Modules §2, §3, §5). In a program that loads the prelude, a submodule's call of the root's own `max(a, b)`
+  or `sort(a, b)` named the library's generic function and stopped inside the compiler, and a user module
+  named like a library module (`char`, `cmp`, `slice`, `option`) ran the library's function instead of its
+  own or its parent's, with a wrong value. A type the root declares (`Arena`) is found from such a module
+  too. `zed::assert(…)` through `g := zed`, and an `Option` or `AllocError` of the program reached by a path,
+  a binding or a listed projection, are the program's own.
+- **A program may declare its own `Option`, `Result` or `AllocError` beside the prelude's.** The rest of the
+  prelude did not check without its own `Option` (`invalid at line 42 in base__result`), a library function
+  that returns the library's `Option` was read with the program's variants, and a `match` over the root's
+  own `AllocError` was compared with the library's.
+- **The shared IR builds a method call on a value whose method takes a pointer (#2274).** `h.get()` for
+  `get(h : ptr(H))` passes the address of `h` (Types §4.5), as the legacy x86_64 emitter does; `aarch64-ir`
+  refused such a program.
+- **A by-value parameter is a method's receiver** (#2276, Type System §4.5, MOD-3): `h.get()` for
+  `get(h : ptr(H))` is accepted where `h` is a by-value, `in` or `in out` parameter or a field of one; `check`
+  refused it as "type mismatch". A `ptr(mut H)` slot still refuses an `in` receiver, now as "immutable binding".
+  A receiver of another brand, or one behind a pointer, is still refused; so are a longer chain of fields, an enum
+  field, a struct field of one word, a union and a `bool`, and any receiver in a function that binds a local with
+  the method's name, which are valid but not lowered yet (#2425).
+- **wasm runs the last expression of a function without a result** (#2276, #2306): a call or an `if` with no value
+  there was dropped with its writes, or gave an invalid module. A `match` whose arms leave no value, there or as a
+  statement, runs its arm (of #2311).
+- **`ptr(h)` of a struct parameter on aarch64 and riscv64** (#553, Memory §5.3) is the struct's address; it was the
+  address of the slot that holds it, and the callee read the pointer as the first field.
+- **The shared IR builds the built-in `forget(x)` (#2282).** It discharges the obligation to consume `x`
+  and runs nothing (Memory §5.9). A function that called it trapped on aarch64, riscv64 and wasm.
+- **An index past the end of a `Slice(str)` traps on x86_64** (#2304, Types §6.4). `s := v[i]` with `i` at
+  or past `v.len` read the two words behind the view and went on with them as a string. It now stops with
+  the bounds trap, as an index into a slice of any other element type does.
+- **`expect`, `unwrap` and `unwrap_or` answer a one-field struct on x86_64** (#2315, Control Flow §3).
+  `h := r.expect("…")` over a `Result` or an `Option` of a struct with one field read back 0. A handle from
+  `allocate(…)` is such a struct.
+- **A method call on a local that a generic call returned links when another module has a generic function
+  of the same name** and both functions return the same builtin scalar (#2336, Functions §1.4).
+  `v := vec::new(u64, a)` and then `v.free()`, in a program that also uses `alloc::deque` or names
+  `base::alloc`, failed at the linker with an undefined reference to `alloc__vec__free__u64`. Still failing:
+  two functions with any other result, such as `v.clear()` on a `Vec` in a program that also uses
+  `alloc::hashmap` (#2421), and a name the program itself declares or imports (#2413).
+- **An enum whose payload is a view, `Option(Slice(u8))` or `Result(Slice(T), E)`, is built by the shared IR
+  (#2358).** On x86_64 a success payload copied from a view parameter lost its length. `unchecked
+  bitcast(str, v)` of a view of bytes is built too, and back.
+- **A range slice of a view, or with bounds known only at run time, is built by the shared IR (#2359).** On
+  x86_64 `v[lo..hi]` with `hi` above the length, or `lo` above `hi`, answered a view of memory outside `v`;
+  it now traps. aarch64, riscv64 and wasm trapped on every such slice; one of word-sized elements now works.
+- **On x86_64 a `comptime for` over a type's members reads its variable right** (#1994, #2371, #2373,
+  Comptime §8.3). In nested loops the outer variable was read as the inner one, and `f.name` outside
+  `display` was an empty `str` or did not link. `comptime if` may now ask `typeinfo(f.type)`. This holds for
+  the functions the shared IR builds.
+- **A package accepts `size(T)`, `align(T)` and `typeinfo(T)` on the enclosing function's type parameter** (#2395,
+  Comptime §3.2). `check` and `build` of a package refused every generic function that asked, while the same text as a
+  single file passed. An undeclared name in that position is still refused.
+- **`size(Box(T))` and `align(Box(T))` in a generic answer for the instance's type** (#2396, Comptime §3.2). They took
+  `T` for one machine word: `size(Box(T))` at a two-word struct was 16 for 24 on x86_64, without a diagnostic.
+  Where `T` is given a nested tuple or an array, whose layout the compiler does not recover, such a query is refused.
+- **A negative value written with literals works as an array element and as a tuple component** (#2411,
+  Types §2.3, §9.1, Declarations §3.4). `xs := [3, 5, 2 - 9]`, `t := (4, 0 - 6)`, an annotated tuple
+  `t : (u8, i64) = (1, 2 - 9)`, and a store `xs[1] = 0 - 7` or `t.0 = 0 - 5` trapped, because the
+  subtraction was checked as an unsigned one. A constant
+  expression whose result fits the type and whose step does not (`200 + 100 - 258` as a `u8`, `3 - 8 + 47` as a
+  `u64`) is its value: it no longer traps as a struct's field or a function's result in a function with a float
+  local (Comptime §1.1).
+- **`print` renders a conversion, a parameter and an outer local in a template hole** (#2418, Functions §7.1). A hole
+  holding `u64(x)`, a local bound to such a conversion, a parameter of a scalar type, a local of an outer block, a scalar
+  field of a struct local or parameter (`f32` excepted), or an element of a parameter `[T; N]` of a narrow integer passed
+  `check` and failed to link with an undefined `print_one__…`. A conversion to a brand over a number, which was refused,
+  prints too. Where one name is bound twice in a function, the hole reads the binding it sees; if the two are stored
+  differently it is refused. A local, a function's result or an array element of a brand over `str`, `char` or `bool`
+  printed its word as a number and is now refused.
+
 ## 0.8.26 — 2026-12-25
 
 - **A `::` path starts from the innermost scope that binds its first name (#1916).** Inside a module, its

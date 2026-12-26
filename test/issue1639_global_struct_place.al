@@ -11,7 +11,6 @@
 ##   5 a local of the global's name shadows it (`shadow`)
 ##   6 the whole global read: a snapshot a later write does not reach (`snap := gs`), and a value
 ##     argument (`sum(g)`)
-## wasm keeps `main` legacy, whose callee traps at the write (#1692).
 ## spec: Functions §2.1, §2.3, §4.1; Memory §1.6, §3.2, §3.3
 ## expect: run 42
 P := struct { x : u64, y : u64 }

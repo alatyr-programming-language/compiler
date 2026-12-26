@@ -876,7 +876,7 @@ clone_one_stmt := fn(a : ptr(mut rt::Arena), st : ptr(mut Stmt), ok : ptr(mut bo
     Stmt::For(fns, fnl, lo, hi, b, nx) => { mut clo := expr_null(); if unchecked bitcast(usize, lo) != 0 { clo = clone_expr(a, lo, ok) }; mut chi := expr_null(); if unchecked bitcast(usize, hi) != 0 { chi = clone_expr(a, hi, ok) }; cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.For(fns, fnl, clo, chi, cbs, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::Loop(b, nx) => { cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.Loop(cbs, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::Unchecked(b, nx) => { cbs := clone_stmts(a, b, ok); nn := snode(a, Stmt.Unchecked(cbs, Option.None)); r = Option.Some(nn) }
-    Stmt::Break(bv, bd, nx) => { mut cbv := expr_null(); if unchecked bitcast(usize, bv) != 0 { cbv = clone_expr(a, bv, ok) }; nn := snode(a, Stmt.Break(cbv, bd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
+    Stmt::Break(bv, bd, nx) => { mut cbv := expr_null(); if unchecked bitcast(usize, bv) != 0 { cbv = clone_expr(a, bv, ok) }; nn := snode(a, Stmt.Break(cbv, bd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n); at : Option(usize) = ast::bare_break_at(st); match at { Some(o) => { ast::bare_break_mark(nn, o) }; None => {} } }
     Stmt::Continue(cd, nx) => { nn := snode(a, Stmt.Continue(cd, Option.None)); r = Option.Some(nn); ls := stmt_label_span(st); stmt_label_mark(nn, ls.s, ls.n) }
     Stmt::DerefAssign(p, v, nx) => { cp := clone_expr(a, p, ok); cv := clone_expr(a, v, ok); nn := snode(a, Stmt.DerefAssign(cp, cv, Option.None)); r = Option.Some(nn) }
     Stmt::IndexAssign(b, ix, v, nx) => { cb := clone_expr(a, b, ok); cix := clone_expr(a, ix, ok); cv := clone_expr(a, v, ok); nn := snode(a, Stmt.IndexAssign(cb, cix, cv, Option.None)); r = Option.Some(nn) }
@@ -2064,19 +2064,28 @@ pub set_structs_tbl := fn(p : usize) { P_STRUCTS_TBL = p }
 ## Whether the struct field-order table is present (non-zero).
 structs_known := fn() -> bool { return P_STRUCTS_TBL != 0 }
 
-## #1718 — does the PROGRAM declare a module-level fn named `bitcast`? `bitcast` is a prelude identifier,
+## #1718 — the PROGRAM's module-level declarations of a fn named `bitcast`. `bitcast` is a prelude identifier,
 ## not a keyword (Grammar §2.3), and such a declaration joins the name's overload set (Declarations
 ## §6.1). The parser builds the reinterpret before any declaration is known, so the driver answers this
-## from PASS 1's decls (`lower_layout::program_declares_fn`) and sets it for PASS 2. When it holds,
+## from PASS 1's decls (`lower_layout::collect_program_fn`) and sets it for PASS 2. Where one is in reach,
 ## `bitcast(…)` parses as an ordinary call unless its first argument is a type (`bitcast_type_first`),
 ## the one shape only the prelude's reinterpret accepts: the lowerings route an ordinary call to the
 ## declaration (`lower_layout::callee_is_program_fn`), and sema refuses, located, a call no program
-## declaration of the name provably accepts (#1719). False on every single-pass path, which keeps the
-## old parse.
-mut P_PROG_BITCAST := false
+## declaration of the name provably accepts (#1719). `None` on every single-pass path, which keeps
+## the old parse.
+mut P_PROG_BITCAST : Option(ptr(rt::Vec)) = Option.None
 
-## Set by the driver between its parse passes (`false` before PASS 1).
-pub set_prog_bitcast := fn(b : bool) { P_PROG_BITCAST = b }
+## Set by the driver between its parse passes, cleared before PASS 1.
+pub set_prog_bitcast := fn(p : ptr(rt::Vec)) { P_PROG_BITCAST = Option(ptr(rt::Vec)).Some(p) }
+pub clear_prog_bitcast := fn() { P_PROG_BITCAST = Option(ptr(rt::Vec)).None }
+## May `bitcast` in the module being parsed mean the program's?
+prog_bitcast_here := fn(pc : PC) -> bool {
+  t : Option(ptr(rt::Vec)) = P_PROG_BITCAST
+  match t {
+    Some(v) => { lower_layout::parses_program_bitcast(v, pc.src, pc.mod_s, pc.mod_l) }
+    None => { false }
+  }
+}
 
 ## Is the cursor (on the `(` of `bitcast(`) at an argument list of exactly TWO arguments, the only shape
 ## the reinterpret `bitcast(T, v)` has? One comma at paren/bracket/brace depth 0 before the matching `)`.
@@ -2132,11 +2141,6 @@ structs_tbl := fn() -> rt::Vec { return deref(unchecked bitcast(ptr(rt::Vec), P_
 ## candidate (a name declared only outside the §3 chain — the ambient prelude case) keeps the
 ## historical first-match answer.
 struct_rec_of := fn(pc : PC, s : usize, n : usize) -> i64 {
-  struct_rec_from(pc, s, n, pc.mod_s, pc.mod_l)
-}
-## `struct_rec_of` as seen from the module `[cms, cms+cml)`, which an alias followed from another
-## module needs (#1751).
-struct_rec_from := fn(pc : PC, s : usize, n : usize, cms : usize, cml : usize) -> i64 {
   if structs_known() == false { return 0 - 1 }
   sv := structs_tbl()
   cnt := rt::vec_len(sv)
@@ -2152,7 +2156,7 @@ struct_rec_from := fn(pc : PC, s : usize, n : usize, cms : usize, cml : usize) -
     nf := rt::vec_get(sv, i + 4)
     if str_eq(str_at(pc.src + ns, nl), str_at(pc.src + s, n)) {
       if first < 0 { first = i64(i) }
-      r := lower_layout::type_mod_rank_from(pc.src, ms, ml, cms, cml)
+      r := lower_layout::type_mod_rank_from(pc.src, ms, ml, pc.mod_s, pc.mod_l)
       if r > best { best = r ; besti = i64(i) }
     }
     i = i + 5 + nf * 4
@@ -2198,124 +2202,57 @@ struct_rec_unique := fn(pc : PC, ns : usize, nl : usize) -> i64 {
   0 - 1
 }
 
-## ALIAS TABLE (#1751) — every `name := path` declaration of the program (a module alias `g := geo`, a
-## type alias `S := n::S` or `T := S`), collected by the driver in PASS 1 beside the field-order table
-## (`driver::collect_alias_table`), so a struct literal's head is resolved through aliases: Modules §4.1
-## and §4.2 erase an alias, so `g::S(…)` is `geo::S(…)` and `T(…)` is `S(…)`. One record per alias:
-## `name_start, name_len, mod_start, mod_len, rhs_start, rhs_len`. `None` (PASS 1, single-pass paths):
-## no alias is followed.
-mut P_ALIAS_TBL : Option(ptr(rt::Vec)) = Option.None
-pub set_alias_tbl := fn(p : ptr(rt::Vec)) { P_ALIAS_TBL = Option(ptr(rt::Vec)).Some(p) }
-pub clear_alias_tbl := fn() { P_ALIAS_TBL = Option(ptr(rt::Vec)).None }
-P_ALIAS_REC : usize = 6
-## The deepest alias chain a struct-literal head follows; a longer one (or a cycle) is not followed.
-P_ALIAS_DEPTH : usize = 8
+## TYPE DECLARATIONS (#1751, #1839): every struct, enum and value declaration of PASS 1, copied out by the
+## driver (`driver::collect_type_decls`), so a struct literal's head is resolved by the resolver the layout uses
+## (`lower_layout::type_name_in`). `None` (PASS 1, single-pass paths): the field-order table answers by name.
+mut P_TYPE_DECLS : Option(ptr(rt::Vec)) = Option.None
+pub set_type_decls := fn(p : ptr(rt::Vec)) { P_TYPE_DECLS = Option(ptr(rt::Vec)).Some(p) }
+pub clear_type_decls := fn() { P_TYPE_DECLS = Option(ptr(rt::Vec)).None }
 
-## The alias record named `[s, s+n)` that module `[cms, cms+cml)` sees — the §3 rank, nearest first,
-## as every type name — else -1. `exact` instead asks for the alias that module path `[cms, cms+cml)`
-## itself declares (a re-export reached through a path, `m::T` with `pub T := S` in `m`).
-alias_rec_of := fn(pc : PC, s : usize, n : usize, cms : usize, cml : usize, exact : bool) -> i64 {
-  apo : Option(ptr(rt::Vec)) = P_ALIAS_TBL
-  match apo {
-    Some(ap) => {
-      av := deref(ap)
-      cnt := rt::vec_len(av)
-      mut i : usize = 0
-      mut best := 0 - 1
-      mut besti := 0 - 1
-      while i + P_ALIAS_REC <= cnt {
-        if str_eq(str_at(pc.src + rt::vec_get(av, i), rt::vec_get(av, i + 1)), str_at(pc.src + s, n)) {
-          ams := rt::vec_get(av, i + 2)
-          aml := rt::vec_get(av, i + 3)
-          if exact {
-            if lower_layout::type_mod_head_matches(pc.src, ams, aml, cms, cml) { return i64(i) }
-          } else {
-            r := lower_layout::type_mod_rank_from(pc.src, ams, aml, cms, cml)
-            if r > best { best = r ; besti = i64(i) }
-          }
-        }
-        i = i + P_ALIAS_REC
+## STRUCT-LITERAL HEAD (#1751, #1929, #1839): the field-order record of the struct a literal's head names,
+## else -1. The head is a bare name or a path (`geo::S`, `g::S`), resolved by `lower_layout::type_name_in`, the
+## layout's own resolver, so the literal is written in the field order it is read in (Types §9.3). A name no
+## module binds (a prelude type, a library path) is looked up in the table by name.
+struct_rec_of_head := fn(pc : PC, s : usize, n : usize) -> i64 {
+  tdo : Option(ptr(rt::Vec)) = P_TYPE_DECLS
+  match tdo {
+    Some(td) => {
+      t := lower_layout::type_name_in(td, pc.src, pc.mod_s, pc.mod_l, s, n)
+      match t {
+        lower_layout::TypeName::Decl(i) => { return struct_rec_named_at(lower_layout::decl_name_start(td, i)) }
+        lower_layout::TypeName::Path(ps, pn) => { return struct_rec_by_name(pc, ps, pn) }
+        lower_layout::TypeName::Free => {}
       }
-      return besti
     }
-    None => { return 0 - 1 }
+    None => {}
   }
+  struct_rec_by_name(pc, s, n)
 }
-## Word `k` of the alias record at `rec` (from `alias_rec_of`).
-alias_word := fn(rec : i64, k : usize) -> usize {
-  apo : Option(ptr(rt::Vec)) = P_ALIAS_TBL
-  match apo {
-    Some(ap) => { return rt::vec_get(deref(ap), usize(rec) + k) }
-    None => { return 0 }
-  }
-}
-## Whether the span `[s, s+n)` contains a `::`: an alias whose right-hand side is a recorded path.
-span_has_sep := fn(pc : PC, s : usize, n : usize) -> bool {
+## The record of the struct declared at the name offset `ns`, else -1 (an enum, a value).
+struct_rec_named_at := fn(ns : usize) -> i64 {
+  if structs_known() == false { return 0 - 1 }
+  sv := structs_tbl()
+  cnt := rt::vec_len(sv)
   mut i : usize = 0
-  while i + 1 < n {
-    if str_at(pc.src + s + i, 2) == "::" { return true }
-    i = i + 1
+  while i + 5 <= cnt {
+    if rt::vec_get(sv, i) == ns { return i64(i) }
+    i = i + 5 + rt::vec_get(sv, i + 4) * 4
   }
-  false
+  0 - 1
 }
-## Whether `[s, s+n)` is a plain path (identifiers joined by `::`): what an alias may stand for here.
-## A right-hand side with arguments (`Vec(u64)`) or any other expression is not followed.
-span_is_path := fn(pc : PC, s : usize, n : usize) -> bool {
-  if n == 0 { return false }
-  mut i : usize = 0
-  while i < n {
-    if lower_layout::ll_ident_byte(pc.src, s + i) { i = i + 1 }
-    else if i + 1 < n and str_at(pc.src + s + i, 2) == "::" { i = i + 2 }
-    else { return false }
-  }
-  true
-}
-
-## STRUCT-LITERAL HEAD (#1751, #1929): the field-order record of the struct a literal's head names,
-## else -1. The head is a bare name or a path (`geo::S`, `g::S`), written in the module `[cms, cms+cml)`.
-## Modules §4.1/§4.2 erase an alias, so a module alias in the head and a type alias as the name are
-## followed, each resolved in the module that declares it; Types §4.1 makes the answer one nominal
-## declaration, never "the same name somewhere". A bare name keeps `struct_rec_of`'s §3 answer.
-struct_rec_head := fn(pc : PC, s : usize, n : usize, cms : usize, cml : usize, depth : usize) -> i64 {
-  if depth > P_ALIAS_DEPTH { return 0 - 1 }
-  if not span_is_path(pc, s, n) { return 0 - 1 }
-  ## The last `::` splits the head path from the tail name.
+## The record of the struct a head names by its text alone: a bare name's best-ranked struct; for a path, the
+## struct of the module it spells, else the one struct of that name in the program.
+struct_rec_by_name := fn(pc : PC, s : usize, n : usize) -> i64 {
   mut cut := 0 - 1
   mut j : usize = 0
   while j + 1 < n {
     if str_at(pc.src + s + j, 2) == "::" { cut = i64(j) ; j = j + 2 } else { j = j + 1 }
   }
-  ## A bare name keeps the §3 answer. A TYPE alias as the name (`T := S`, `S := n::S`) is #1751's
-  ## residual scope: the layout does not follow it in every case yet (`lower_layout::struct_decl_of`
-  ## follows an alias only when no struct of that name is nameable), so following it here alone would
-  ## turn today's refusal into a wrong layout.
-  if cut < 0 { return struct_rec_from(pc, s, n, cms, cml) }
+  if cut < 0 { return struct_rec_of(pc, s, n) }
   hl := usize(cut)
-  ts := s + hl + 2
-  tl := n - hl - 2
-  struct_rec_qual(pc, ts, tl, s, hl, cms, cml, depth)
-}
-## The record of the struct `[ts, ts+tl)` reached through the module path `[hs, hs+hl)` written in
-## `[cms, cms+cml)`: a struct that module declares; else an alias of that name it declares to a path
-## (a re-export, `pub T := n::S`, which the layout follows too), followed; else, when the path is a module alias seen from the writing module, the same
-## question of the module it aliases; else the struct when only one module declares that name.
-struct_rec_of_head := fn(pc : PC, s : usize, n : usize) -> i64 {
-  struct_rec_head(pc, s, n, pc.mod_s, pc.mod_l, 0)
-}
-struct_rec_qual := fn(pc : PC, ts : usize, tl : usize, hs : usize, hl : usize, cms : usize, cml : usize, depth : usize) -> i64 {
-  if depth > P_ALIAS_DEPTH { return 0 - 1 }
-  r := struct_rec_in_mod(pc, ts, tl, hs, hl)
+  r := struct_rec_in_mod(pc, s + hl + 2, n - hl - 2, s, hl)
   if r >= 0 { return r }
-  ra := alias_rec_of(pc, ts, tl, hs, hl, true)
-  if ra >= 0 and span_has_sep(pc, alias_word(ra, 4), alias_word(ra, 5)) {
-    return struct_rec_head(pc, alias_word(ra, 4), alias_word(ra, 5), alias_word(ra, 2), alias_word(ra, 3), depth + 1)
-  }
-  ha := alias_rec_of(pc, hs, hl, cms, cml, false)
-  if ha >= 0 and span_is_path(pc, alias_word(ha, 4), alias_word(ha, 5)) {
-    rq := struct_rec_qual(pc, ts, tl, alias_word(ha, 4), alias_word(ha, 5), alias_word(ha, 2), alias_word(ha, 3), depth + 1)
-    if rq >= 0 { return rq }
-  }
-  struct_rec_unique(pc, ts, tl)
+  struct_rec_unique(pc, s + hl + 2, n - hl - 2)
 }
 
 ## The declaration-order INDEX of the field named `[fs, fs+fl)` within the struct RECORD at offset `rec`
@@ -3563,10 +3500,10 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## the compiler's own bitcasts) is the identity class, erased before lowering → fixpoint-neutral. While scanning the target type, capture the pointee name span (the
       ## last ident at paren-depth 1 of a `ptr(…)` head), while `tgt_s`/`tgt_e` retain the complete
       ## target text for the formatter and pointer-specific lower paths.
-      ## #1718: only the two-argument shape, and beside a program-declared `bitcast` (`P_PROG_BITCAST`)
+      ## #1718: only the two-argument shape, and beside a program-declared `bitcast` (`prog_bitcast_here`)
       ## only when the first argument is a type (`bitcast_type_first`); otherwise the call falls through
       ## to the ordinary call parse below.
-      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and cur(pc).kind == 10 and bitcast_two_args(pc) and (not P_PROG_BITCAST or bitcast_type_first(pc)) {
+      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and cur(pc).kind == 10 and bitcast_two_args(pc) and (not prog_bitcast_here(pc) or bitcast_type_first(pc)) {
         pc.idx = pc.idx + 1               ## '('
         mut bdepth := 0
         mut sawptr := false               ## the target head is `ptr`
@@ -5572,6 +5509,14 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   if tok_kw(pc, "break") {
     bpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'break'
+    ## Grammar §2.6: a `break` that ends its line is complete, and the next line is another statement.
+    if tok_line_fresh(pc, pc.idx) {
+      no_val := expr_null()
+      near := lbl_near(pc, bpos)
+      bare_stmt := snode(pc.arena, Stmt.Break(no_val, near, Option.None))
+      ast::bare_break_mark(bare_stmt, bpos)
+      return bare_stmt
+    }
     mut bdepth : usize = 0
     mut break_label_s : usize = 0
     mut break_label_l : usize = 0
@@ -5581,9 +5526,13 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     }
     if break_label_l == 0 { bdepth = lbl_near(pc, bpos) }
     mut bval := expr_null()
-    if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc) }
+    mut valued := false
+    if not tok_line_fresh(pc, pc.idx) {
+      if cur(pc).kind != 13 and cur(pc).kind != 30 and cur(pc).kind != 0 { bval = p_or(pc); valued = true }   ## kind-literal-ok: lexer token kinds have no named form
+    }
     bstmt := snode(pc.arena, Stmt.Break(bval, bdepth, Option.None))
     stmt_label_mark(bstmt, break_label_s, break_label_l)
+    if not valued { ast::bare_break_mark(bstmt, bpos) }
     return bstmt
   }
   ## `continue [name]` — skip to the next iteration of the target loop (§7.1). `continue name` targets a
@@ -5591,6 +5540,10 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   if tok_kw(pc, "continue") {
     cpos := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'continue'
+    if tok_line_fresh(pc, pc.idx) {
+      near := lbl_near(pc, cpos)
+      return snode(pc.arena, Stmt.Continue(near, Option.None))
+    }
     mut cdepth : usize = 0
     mut continue_label_s : usize = 0
     mut continue_label_l : usize = 0
@@ -5605,6 +5558,7 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
   }
   ## `return <cmp>` — an early return statement.
   if tok_kw(pc, "return") {
+    return_at := cur(pc).start
     pc.idx = pc.idx + 1                 ## 'return'
     ## A BARE `return` (no value) — `if cond { return }` in a unit fn — is followed directly by
     ## the block close `}` (kind 13), a `;` separator (kind 30), or EOF. Without this guard the
@@ -5614,12 +5568,17 @@ p_stmt := fn(in out pc : PC) -> ptr(mut Stmt) {
     ## bare return as void — the old `Num(0)` was not recognised by `ex_is_no_tail` (which checks
     ## for value -1), so the IR builder tried to build it as a real value expression and failed
     ## with sema-gap literal on every void-returning function that used bare `return`.
-    if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 {
+    ## A `return` that ends its line is bare too (Grammar §2.6): no token that can begin a value
+    ## continues a line, so the next line is another statement.
+    mut bare := tok_line_fresh(pc, pc.idx)
+    if cur(pc).kind == 13 or cur(pc).kind == 30 or cur(pc).kind == 0 { bare = true }   ## kind-literal-ok: lexer token kinds have no named form
+    if bare {
       ## Bind the synthesized value node to a TEMP first — an inline `newnode(…)` nested as a
       ## constructor argument inside `Stmt.Return(…)` inside `snode(…)` mis-lowers (the nested
       ## multi-word `Expr.Num(…)` arg yields a stray handle, not the node pointer). Mirrors the
       ## proven `dummy := newnode(…)` pattern in the match-arm handler.
-      z := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
+      ## The first span word holds the keyword's offset; the length 0 marks it as no written literal.
+      z := newnode(pc.arena, Expr.Num(0 - 1, return_at, 0))
       return snode(pc.arena, Stmt.Return(z, Option.None))
     }
     rv := p_result(pc)
@@ -8271,6 +8230,7 @@ pub parse_program := fn(in out pc : PC, in out out_decls : rt::Vec, in out da : 
       mn := cur(pc); pc.idx = pc.idx + 1  ## module name
       pc.mod_s = mn.start
       pc.mod_l = mn.len
+      lower_layout::note_module_line(pc.src, mn.start, mn.len)
     } else {
       h := parse_decl(pc, da)?
       np := rt::vec_push(out_decls, h)

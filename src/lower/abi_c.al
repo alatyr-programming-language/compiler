@@ -28,7 +28,8 @@ param_p := ast::param_p
 (push_str, push_int) := strbuf
 (CSpan, LCtx, arg_expr_at, decl_at) := lower_ctx
 (decl_is_variadic, type_is_variadic_rest) := lower_attrs
-(enum_decl_of, enum_inst_words, std_struct_is_u8_pair, struct_decl_of, struct_words) := lower_layout
+(lower_show_src_line) := lower::ctfold
+(arr_field_elem_span, enum_decl_of, enum_inst_words, is_packed, is_view_type, layout_kind, layout_kind_is_byte, param_place_scalar, std_struct_is_byte_writable, std_struct_is_u8_pair, std_struct_is_word_granular, struct_decl_of, struct_words, subst_field_ty) := lower_layout
 
 ## ============================================================================================
 ## C-ABI FOREIGN CALLS (x86_64 System V AMD64 — spec 150 §FN-9). FIRST FFI increment: the
@@ -99,7 +100,7 @@ pub abi_c_param_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, 
     match pp {
       Some(ppq) => {
         pm := deref(param_p(ppq))
-        if k == pidx {
+        if k == pidx and not abi_c_by_place(pm) {
           sdi := struct_decl_of(decls, src, pm.ts, pm.tl)
           if sdi >= 0 {
             ## ≤ 16 bytes (≤ 2 words) → register eightbytes; > 16 bytes (MEMORY class) → the word count is
@@ -125,7 +126,7 @@ pub abi_c_param_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, 
 }
 
 ## The struct TYPE span of the `pidx`-th param of the `@abi(c)` callee at `cidx` (0/0 if that param is
-## not a struct) — used to per-eightbyte CLASS the argument aggregate on the emit side.
+## not a struct, or is an address, `abi_c_by_place`) — used to per-eightbyte CLASS the argument aggregate on the emit side.
 pub abi_c_param_tyspan := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, pidx : usize) -> CSpan {
   d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
   mut pp := d.params_head
@@ -135,7 +136,7 @@ pub abi_c_param_tyspan := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, pi
     match pp {
       Some(ppq) => {
         pm := deref(param_p(ppq))
-        if k == pidx { res = CSpan(s = pm.ts, n = pm.tl) }
+        if k == pidx and not abi_c_by_place(pm) { res = CSpan(s = pm.ts, n = pm.tl) }
         k += 1
         pp = pm.next
       }
@@ -231,6 +232,113 @@ abi_c_arg_sse_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, ci
   0
 }
 
+## Whether `pm` is passed as the ADDRESS of the caller's place, whatever its type: an `out` / `in out`
+## parameter (Functions §4.1; ABI appendix §1). An address is one INTEGER eightbyte, never the
+## aggregate behind it, so `abi_c_param_words`, `abi_c_param_tyspan` and `abi_c_param_is_agg` answer a
+## scalar for it on both sides of a call. `emit_arg` pushes an aggregate's address already; a scalar place it
+## still pushes by value, so a legacy call of one fails at run time (#1992).
+abi_c_by_place := fn(pm : Param) -> bool { ast::param_by_place(pm) or ast::param_array_by_place(pm) }
+
+## The bytes of a scalar whose type name states its width, 0 for a brand, an enum and every other type.
+abi_c_known_width := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  w := scalar_width::subword_bytes(src, s, n)
+  if w != 0 { return w }
+  t := str_at((src + s), n)
+  if t == "u64" or t == "i64" or t == "usize" or t == "isize" or t == "bits64" or t == "f64" { return 8 }
+  if n > 4 and str_at((src + s), 4) == "ptr(" { return 8 }
+  0
+}
+## The narrowest scalar in the struct `[s, s + n)`, 0 when a field is of a type whose C layout is not known to
+## be this compiler's: an enum (its tag is a word here, #2033), a brand, a view, an array of 2- or 4-byte
+## elements, and a nested struct that is not all words.
+abi_c_struct_narrowest := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> usize {
+  di := struct_decl_of(decls, src, s, n)
+  if di < 0 { return 0 }
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  mut f := d.fields_head
+  mut res : usize = 8
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        eff := subst_field_ty(decls, src, s, n, fd.ts, fd.tl, a)
+        es := arr_field_elem_span(src, eff.s, eff.n)
+        mut w : usize = 0
+        if es.n != 0 {
+          w = abi_c_known_width(src, es.s, es.n)
+          if is_view_type(src, eff.s, eff.n) or w == 2 or w == 4 { w = 0 }
+        } else {
+          w = abi_c_known_width(src, eff.s, eff.n)
+          if w == 0 and abi_c_struct_narrowest(decls, src, eff.s, eff.n, a) == 8 { w = 8 }
+        }
+        if w < res { res = w }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  res
+}
+## Whether the struct `[s, s + n)` lies in memory as a C compiler lays it out: whole words at their own
+## offsets, or the byte-exact tiers. A struct that mixes a narrow field with a word keeps one word per field
+## in this compiler.
+abi_c_struct_is_c := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  w := abi_c_struct_narrowest(decls, src, s, n, a)
+  if w == 0 { return false }
+  if is_packed(decls, src, s, n) { return true }
+  if w == 8 { return std_struct_is_word_granular(decls, src, s, n, a) }
+  layout_kind_is_byte(layout_kind(decls, src, s, n, a)) and std_struct_is_byte_writable(decls, src, s, n, a)
+}
+## Whether the `@abi(c)` function `d` has an `out` / `in out` struct laid out unlike C's. Its address crosses
+## the boundary, so one side would write over the other's memory or read a field where none is.
+pub abi_c_has_alien_place := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
+  mut pp := d.params_head
+  mut res := false
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if ast::param_by_place(pm) and struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 and not abi_c_struct_is_c(decls, src, pm.ts, pm.tl, a) { res = true }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  res
+}
+## The located refusal of such a place in the definition of the function at `cidx`, or at a call of it: `at` is
+## the source position to show.
+pub abi_c_refuse_alien_place := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, a : rt::Arena, at : usize) {
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  if not abi_c_has_alien_place(decls, src, d, a) { return }
+  lower_show_src_line(src, at)
+  panic("selfhost: x86_64 does not pass an `out` / `in out` struct through `@abi(c)` when its fields do not lie where C puts them (an enum or a brand field, a narrow field beside a 64-bit one, an array of 2- or 4-byte elements; #1992): refused rather than writing over the other side's memory")
+}
+
+## Whether `d` has an `out` / `in out` scalar that is not known to be a word wide, or an enum. Alatyr's own
+## callers pass a whole-word place and a definition writes the whole word, but a C caller's `unsigned *` names
+## four bytes, and the store would run over what lies after them. An enum's tag is a word here too (#2033), and
+## `emit_fn` refuses its store.
+pub abi_c_has_narrow_place := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  mut pp := d.params_head
+  mut res := false
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if param_place_scalar(pm, src, decls) {
+          t := str_at((src + pm.ts), pm.tl)
+          if t != "i64" and t != "u64" and t != "isize" and t != "usize" and t != "ptr" { res = true }
+        }
+        if ast::param_by_place(pm) and enum_decl_of(decls, src, pm.ts, pm.tl) >= 0 { res = true }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  res
+}
+
 ## Is the `pidx`-th param of the `@abi(c)` callee at `cidx` an AGGREGATE (a struct)? An aggregate arg
 ## is anchored on the value stack by its word-0 ADDRESS (`emit_arg` passes it by reference), so its
 ## eightbytes must be LOADED from `[address]` into the integer registers; a scalar arg is anchored by
@@ -248,7 +356,7 @@ pub abi_c_param_is_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, pi
         ## a struct, an enum, OR a `str` is an AGGREGATE — anchored on the value stack by its word-0
         ## ADDRESS (see `emit_arg`), so its eightbytes are LOADED from `[address]` into registers, unlike
         ## a scalar which pops straight into its register (increment 3c adds enum/str to the struct case).
-        if k == pidx and (struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 or enum_decl_of(decls, src, pm.ts, pm.tl) >= 0 or str_at((src + pm.ts), pm.tl) == "str") { res = true }
+        if k == pidx and not abi_c_by_place(pm) and (struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 or enum_decl_of(decls, src, pm.ts, pm.tl) >= 0 or str_at((src + pm.ts), pm.tl) == "str") { res = true }
         k += 1
         pp = pm.next
       }
