@@ -232,7 +232,7 @@ back_ws := fn(src : ptr(u8), p : usize) -> usize {
 
 ## What a place holds: a float; an integer narrower than a word; a `bool`; another scalar of one word; an
 ## aggregate; or a type that is not read here.
-Held := enum { Float, Narrow, Bool, Word, Agg, Unread }
+Held := enum { FloatWord, Narrow, BoolByte, Word, Agg, Unread }
 ## Do the hidden binding `out` and the inner one, in one place, give a wrong value even where the hidden one is not
 ## read again? The back ends find a name's type by its text, and a parameter before a local, so either is read as
 ## the other: an element or an index of a `for` as the parameter it hides, a narrow integer as a float.
@@ -251,7 +251,7 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
   }
   o := held_of_bind(k, out, ot)
   i := held_of_inner(k, by, it)
-  if not own_params and is_enum(k, it) and (o == Held.Word or o == Held.Narrow or o == Held.Bool or o == Held.Float) { return true }
+  if not own_params and is_enum(k, it) and (o == Held.Word or o == Held.Narrow or o == Held.BoolByte or o == Held.FloatWord) { return true }
   if not own_params and is_item(by) and is_array(k, ot) and is_array(k, it) { return true }
   if is_struct(k, ot) and is_struct(k, it) {
     ow := words_of(k, ot, 0)
@@ -262,7 +262,7 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
     }
   }
   if param and is_item(by) { return false }
-  if o == Held.Float { return is_index(by) or i == Held.Narrow or i == Held.Unread }
+  if o == Held.FloatWord { return is_index(by) or i == Held.Narrow or i == Held.Unread }
   o == Held.Unread and i == Held.Narrow
 }
 is_index := fn(by : Inner) -> bool { match by { Inner::Index => { true }; Inner::Local(_v) => { false }; Inner::Item(_c) => { false } } }
@@ -282,8 +282,8 @@ same_struct := fn(k : HideTypes, x : CSpan, y : CSpan) -> bool {
 WordCount := struct { n : usize, float : bool, known : bool }
 words_of := fn(k : HideTypes, t : CSpan, depth : usize) -> WordCount {
   h : Held = held_of_type(k, t, depth)
-  if h == Held.Float { return WordCount(n = 1, float = true, known = true) }
-  if h == Held.Word or h == Held.Narrow or h == Held.Bool { return WordCount(n = 1, float = false, known = true) }
+  if h == Held.FloatWord { return WordCount(n = 1, float = true, known = true) }
+  if h == Held.Word or h == Held.Narrow or h == Held.BoolByte { return WordCount(n = 1, float = false, known = true) }
   mut r := WordCount(n = 0, float = false, known = false)
   if depth > 8 or not is_struct(k, t) { return r }
   b := base_type_name(k.w.src, t.s, t.n)
@@ -355,14 +355,14 @@ held_of_expr := fn(k : HideTypes, e : ptr(Expr)) -> Held {
 ## The kind of an expression that spells no type.
 held_of_literal := fn(e : ptr(Expr)) -> Held {
   match deref(e) {
-    Expr::FloatLit => { Held.Float }
-    Expr::BoolLit => { Held.Bool }
+    Expr::FloatLit => { Held.FloatWord }
+    Expr::BoolLit => { Held.BoolByte }
     Expr::Num | Expr::AddrOf | Expr::Lambda | Expr::FnRef => { Held.Word }
     Expr::StrLit | Expr::ArrayLit | Expr::StructLit | Expr::EnumLit | Expr::Slice => { Held.Agg }
     Expr::Bin(op, l, r) => {
-      if lower_layout::ex_is_cmp_op(op) { return Held.Bool }
+      if lower_layout::ex_is_cmp_op(op) { return Held.BoolByte }
       x := held_of_literal(l)
-      if x == Held.Float { return x }
+      if x == Held.FloatWord { return x }
       held_of_literal(r)
     }
     Expr::Unchecked(x) => { held_of_literal(x) }
@@ -375,8 +375,8 @@ held_of_type := fn(k : HideTypes, t : CSpan, depth : usize) -> Held {
   if t.n == 0 or depth > 8 { return Held.Unread }
   b := base_type_name(k.w.src, t.s, t.n)
   nm := str_at((k.w.src + b.s), b.n)
-  if nm == "f64" or nm == "f32" { return Held.Float }
-  if nm == "bool" { return Held.Bool }
+  if nm == "f64" or nm == "f32" { return Held.FloatWord }
+  if nm == "bool" { return Held.BoolByte }
   if nm == "u64" or nm == "i64" or nm == "usize" or nm == "isize" or nm == "ptr" or nm == "fn" { return Held.Word }
   if lower_layout::scalar_name_is_int_conv(nm) or nm == "char" { return Held.Narrow }
   if nm == "str" or b.n == 0 or str_at((k.w.src + t.s), 1) == "[" { return Held.Agg }
