@@ -8325,6 +8325,21 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## The dual of `check_ir_took`: the named functions stay on the legacy emitter, so a row that says it crosses the two
+## emitters does. A name that is not a label of the assembly fails too, for it would prove nothing.
+check_ir_left() { # name, fn...
+  local name="$1" asm sel f
+  shift
+  asm="$T/e2e_${name}_left.s"
+  "$CC" x86-ir "$E2E_TEST/$name.al" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-left): emit"; fail=1; return; }
+  sel="$(_ir_selected_names "$asm" "${name}__")"
+  for f in "$@"; do
+    grep -q "^${name}__$f:" "$asm" || { echo "FAIL $name(ir-left): no label of $f"; fail=1; return; }
+    case " $sel" in *" $f "*) echo "FAIL $name(ir-left): $f is selected from the IR"; fail=1; return ;; esac
+  done
+  echo "ok   $name(ir-left): $* on the legacy emitter"
+}
+
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
 ## read by the other. The scratch copy gives each of them an atomic operation, which the shared IR refuses
 ## (a float local and a call of a slice variadic did, until it built them); a
@@ -8738,8 +8753,10 @@ AL
 
 ## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
 ## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
-## `ir_run_mixed` a float keeps `leg` and its like on the legacy emitter: both sides of a call must agree. So `sum2`
-## and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results cross.
+## `ir_run_mixed` an atomic operation keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
+## agree. So `sum2` and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results
+## cross. A legacy caller has no array convention for a function value, a generic instance and an `@inline` function:
+## the `ir_array_result_*` rows hold it at a located refusal.
 ir_run_result_test() {
   local d="$T/ir_run_result"
   rm -rf "$d"
@@ -8789,17 +8806,18 @@ main := fn() -> i64 {
 }
 AL
   cat > "$d/ir_run_mixed.al" <<'AL'
+mut HELD : u64 = 0
 divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
 bytes4 := fn(a : u8) -> [u8; 4] { return [a, 2, 3, 250] }
 bytes9 := fn(a : u8) -> [u8; 9] { return [a, 2, 3, 4, 5, 6, 7, 8, 250] }
 nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
 sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
 sumb := fn(b : [u8; 4]) -> u64 { return u64(b[0]) + u64(b[3]) }
-legt := fn(x : f64) -> (u64, u64) { y := x + 1.0; if y > 100.0 { return (1, 1) }; return (8, 9) }
-legs := fn(x : f64, t : (u64, u64)) -> u64 { y := x + 1.0; if y > 100.0 { return 0 }; return t.0 * 10 + t.1 }
-leg := fn(x : f64) -> u64 {
-  y := x * 2.0
-  if y > 100.0 { return 1 }
+legt := fn(x : u64) -> (u64, u64) { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return (1, 1) }; return (8, 9) }
+legs := fn(x : u64, t : (u64, u64)) -> u64 { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return 0 }; return t.0 * 10 + t.1 }
+leg := fn(x : u64) -> u64 {
+  y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  if y > 100 { return 1 }
   t := divmod(47, 10)
   if t.0 != 4 or t.1 != 7 { return 2 }
   b : [u8; 4] = bytes4(200)
@@ -8813,11 +8831,11 @@ leg := fn(x : f64) -> u64 {
   return 0
 }
 main := fn() -> i64 {
-  r := leg(1.5)
+  r := leg(1)
   if r != 0 { return i64(r) }
-  a := legt(1.5)
+  a := legt(1)
   if a.0 != 8 or a.1 != 9 { return 11 }
-  if legs(1.5, a) != 89 { return 13 }
+  if legs(1, a) != 89 { return 13 }
   return 42
 }
 AL
@@ -8893,19 +8911,157 @@ main := fn() -> i64 {
   return 42
 }
 AL
+  cat > "$d/ir_array_result_fn_value.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  g : fn(u8) -> [u8; 3] = mk
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_fn_field.al" <<'AL'
+Ops := struct { f : fn(u8) -> [u8; 3], n : u64 }
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+main := fn() -> u64 {
+  o := Ops(f = mk, n = 1)
+  g := o.f
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + o.n
+}
+AL
+  cat > "$d/ir_array_result_fn_returned.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+pick := fn() -> fn(u8) -> [u8; 3] { mk }
+main := fn() -> u64 {
+  g := pick()
+  v : [u8; 3] = g(20)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_generic.al" <<'AL'
+mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+gid := fn(T : type, x : T) -> T { x }
+main := fn() -> u64 {
+  v : [u8; 3] = gid([u8; 3], mk(20))
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
+}
+AL
+  cat > "$d/ir_array_result_inline.al" <<'AL'
+mut HELD : u64 = 0
+@inline mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+call := fn(b : u8) -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  v : [u8; 3] = mk(b)
+  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1 + z
+}
+main := fn() -> u64 { call(20) }
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
   check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
+  check_ir_left ir_run_mixed leg legt legs
   run_x86 ir_byte_result 42
   check_ir_took ir_byte_result build b16 sb relay fwd one viab main
   run_x86 ir_word_array_result 42
   check_ir_took ir_word_array_result words wide main
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
+  local r
+  for r in fn_value fn_field fn_returned generic inline; do
+    build_reject_has ir_array_result_$r "no array result convention"
+  done
   run_x86 ir_nested_tuple 42
   check_ir_took ir_nested_tuple main
+}
+
+## #1992: a view's own words, whatever its element is (Types §7): `q.ptr`, `q.len`, stores to both, `ptr(q)`, an `in out`
+## view, and a view field of a struct. The shared IR binds such a name as the pair, not as the library's struct; what it
+## leaves to the legacy emitter there answered 0 or crashed. A field of narrow elements stays legacy with its reader.
+ir_view_words_test() {
+  local d="$T/ir_view_words"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_words: scratch"; fail=1; return; }
+  cat > "$d/ir_view_words.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+Id := brand(u64)
+first_p := fn(q : Slice(P)) -> u64 { w := deref(q.ptr); w.a * 10 + w.b }
+first_e := fn(q : Slice(E)) -> u64 { p := q.ptr; match deref(p) { E::A(v) => { v }; E::B(v) => { v + 50 } } }
+first_o := fn(q : Slice(Option(u64))) -> u64 { match deref(q.ptr) { Some(v) => { v }; None => { 90 } } }
+first_s := fn(q : Slice(str)) -> u64 { w := deref(q.ptr); u64(w.len) }
+first_f := fn(q : Slice(f64)) -> f64 { deref(q.ptr) }
+first_n := fn(q : Slice(u32)) -> u64 { u64(deref(q.ptr)) }
+next_i := fn(q : Slice(Id)) -> u64 { u64(deref(unchecked (q.ptr + 8))) }
+third := fn(T : type, s : Slice(T)) -> T { p := unchecked (s.ptr + 16); deref(p) }
+cut := fn(s : Slice(P)) -> u64 { mut q := s; q.len = 1; u64(q.len) * 10 + u64(s.len) }
+cut_s := fn(s : Slice(str)) -> u64 { mut q := s; q.len = 1; mut t : u64 = 0; for w in q { t = t + u64(w.len) }; t }
+move := fn(s : Slice(P)) -> u64 { mut q := s; q.ptr = unchecked (q.ptr + 16); q.len = 1; q[0].a }
+main := fn() -> u64 {
+  ps : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 4)]
+  if first_p(ps[0..2]) != 12 { return 1 }
+  if cut(ps[0..2]) != 12 { return 3 }
+  if move(ps[0..2]) != 3 { return 4 }
+  es : [E; 2] = [E.B(7), E.A(8)]
+  if first_e(es[0..2]) != 57 { return 5 }
+  os : [Option(u64); 2] = [Option(u64).Some(6), Option(u64).None]
+  if first_o(os[0..2]) != 6 { return 6 }
+  ss : [str; 2] = ["abc", "defgh"]
+  if first_s(ss[0..2]) != 3 { return 7 }
+  if cut_s(ss[0..2]) != 3 { return 8 }
+  fs : [f64; 2] = [2.5, 1.0]
+  if first_f(fs[0..2]) != 2.5 { return 9 }
+  ns : [u32; 2] = [77, 1]
+  if first_n(ns[0..2]) != 77 { return 10 }
+  is : [Id; 3] = [Id(1), Id(2), Id(3)]
+  if next_i(is[0..3]) != 2 { return 11 }
+  if u64(third(Id, is[0..3])) != 3 { return 12 }
+  return 42
+}
+AL
+  cat > "$d/ir_view_words_place.al" <<'AL'
+P := struct { a : u64, b : u64 }
+R := struct { k : u64, v : Slice(P) }
+N := struct { k : u64, v : Slice(u32) }
+shrink := fn(in out q : Slice(P)) -> u64 { q.len = 1; w := deref(q.ptr); w.a }
+size := fn(p : ptr(Slice(P))) -> u64 { u64(deref(p).len) }
+taken := fn(q : Slice(P)) -> u64 { size(ptr(q)) }
+taken_l := fn(s : Slice(P)) -> u64 { mut q := s; p := ptr(q); q.len = 1; u64(deref(p).len) }
+by_value := fn(r : R) -> u64 { deref(r.v.ptr).b }
+by_ptr := fn(r : ptr(mut R)) -> u64 { p := deref(r).v.ptr; deref(p).b + u64(deref(r).v.len) }
+narrow := fn(r : N) -> u64 { u64(r.v[1]) * 10 + u64(r.v.len) }
+local := fn(s : Slice(P)) -> u64 { mut r := R(k = 1, v = s); w := deref(r.v.ptr); r.v.len = 1; w.a * 10 + u64(r.v.len) }
+restore := fn(s : Slice(P), o : Slice(P)) -> u64 { mut r := R(k = 1, v = s); r.v = o; r.v[0].a * 10 + u64(r.v.len) }
+narrows := fn(s : Slice(u32)) -> u64 { mut n := N(k = 1, v = s); narrow(n) }
+wide := fn() -> u64 {
+  mut ps : [P; 2] = [P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut z : Slice(P) = ps[0..2]
+  if shrink(z) != 3 { return 1 }
+  if z.len != 1 { return 2 }
+  if taken(ps[0..2]) != 2 { return 3 }
+  if taken_l(ps[0..2]) != 1 { return 4 }
+  mut r := R(k = 1, v = ps[0..2])
+  if by_value(r) != 4 { return 5 }
+  if by_ptr(ptr(mut r)) != 6 { return 6 }
+  if local(ps[0..2]) != 31 { return 9 }
+  if restore(ps[0..2], ps[1..2]) != 51 { return 10 }
+  0
+}
+main := fn() -> u64 {
+  ns : [u32; 2] = [7, 9]
+  if narrows(ns[0..2]) != 92 { return 7 }
+  w := wide()
+  if w != 0 { return w }
+  return 42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_view_words 42
+  check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
+  run_x86 ir_view_words_place 42
+  check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide
+  check_ir_left ir_view_words_place narrow narrows
 }
 
 ## #1992: literals no annotation types (Types §9.1): arrays of `str`, structs, enums and pointers, tuples with an enum
@@ -14141,9 +14297,8 @@ AL
   mkdir -p "$d/field_str"
   cat > "$d/field_str/field_str.al" <<'AL'
 ## #2193, #2245, Control Flow §7.2: the `break` value is a `str` field of a local, declared in the loop or
-## outside it, or of a call's result. The shared IR builds it; the legacy emitter refuses it (`local_str_field` above).
+## outside it. The shared IR builds it; the legacy emitter refuses it (`local_str_field` above).
 S := struct { n : u64, s : str }
-ms := fn(x : u64) -> S { S(n = x, s = "pqrr") }
 main := fn() -> u64 {
   a : str = loop {
     t := S(n = 1, s = "abcdef")
@@ -14153,8 +14308,18 @@ main := fn() -> u64 {
   u := S(n = 2, s = "xyz")
   b : str = loop { break u.s }
   if b.len != 3 or bytes(b)[0] != u8(120) { return 2 }
-  c : str = loop { break ms(3).s }
-  if c.len != 4 or bytes(c)[3] != u8(114) { return 3 }
+  42
+}
+AL
+  mkdir -p "$d/field_str_call"
+  cat > "$d/field_str_call/field_str_call.al" <<'AL'
+## #2245, Control Flow §7.2: the `break` value is a `str` field of a call's result. The shared IR builds it on
+## x86_64; the other backends trap.
+S := struct { n : u64, s : str }
+ms := fn(x : u64) -> S { S(n = x, s = "abcdef") }
+main := fn() -> u64 {
+  s : str = loop { break ms(1).s }
+  if s.len != 6 or bytes(s)[5] != u8(102) { return 1 }
   42
 }
 AL
@@ -14549,6 +14714,7 @@ nested_f64 42 x86
 inlined 42 x86
 literals_f64 42 x86
 field_str 42 x86 a64 rv64 wasm
+field_str_call 42 x86
 store_place 42 x86
 defers 42 x86
 value_blocks_agg 42 x86
@@ -14556,7 +14722,7 @@ payload_blocks 42 x86 a64 rv64 wasm
 nested_break 42 x86
 tail_arms 42 x86 wasm
 ROWS
-  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 19 programs answer on their backends ($ran runs)"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   loop_value_runs: 20 programs answer on their backends ($ran runs)"; else fail=1; fi
 }
 
 ## #2280 / Comptime §9.2, over modules: the excluded declaration leaves only its own module. `m` and the root each
@@ -18729,6 +18895,7 @@ ir_byte_fn_arrays_test
 ir_union_test
 ir_run_result_test
 ir_untyped_literal_test
+ir_view_words_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42

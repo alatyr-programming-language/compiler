@@ -9,3 +9,4 @@ main := fn() -> u64 {
   p := ptr(mut b)
   u64(deref(p).cells[2].m)
 }
+## expect(x86_64): run 30
