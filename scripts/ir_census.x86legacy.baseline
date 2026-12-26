@@ -342,8 +342,14 @@
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
 # lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
 # programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
+#
+# #1925: `for x in v` over a `Vec` calls the vector's own `iter` (Control Flow §6), so seven corpus programs that
+# walk a `Vec(u64)` now emit `alloc__vec::iter[u64]` (lib/alloc/vec.al), an instance the builder does not build;
+# the counted loop that stood in for the call read other element types wrongly. Measured on omen with this
+# change's own compiler (`scripts/ir_census.sh --gate --part all --jobs 3`), merged with main `7dd723e4`:
+# lib 248 -> 249, corpus 1438 -> 1436; src, pilots and refused do not move.
 src=39
-lib=248
-corpus=1438
+lib=249
+corpus=1436
 pilots=56
 refused=318

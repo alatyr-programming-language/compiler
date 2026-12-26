@@ -14376,6 +14376,23 @@ sema_spell_iter_elem := fn(isp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u
   }
   sema_spell_none()
 }
+## #1925 — set by a build that has already turned every `for` over an iterable type into the form its
+## `iter` / `next` drives (`driver::d_iterfor_try`): what is left is a range or a counted walk of an array,
+## a slice or a `str`.
+mut SEMA_FOR_DECIDED : bool = false
+pub set_for_decided := fn() { SEMA_FOR_DECIDED = true }
+## Control Flow §6 (CF-11): a `for` left on the counted walk whose iterable is a value of a struct type is
+## refused at its loop variable `at`. The walk would read the struct's own words as a slice's address and
+## length. The type either provides no `iter` / `next`, or is written in a form the driver does not resolve.
+sema_for_iterable_check := fn(it : ptr(Expr), at : usize, decls : ptr(rt::Vec), src : ptr(u8)) {
+  sp : ir::TySpell = sema_spell_norm(sema_sty_spell_get(it), decls, src)
+  if not sema_spell_text(sp) { return }
+  b := base_type_name(src, sp.s, sp.n)
+  t := name_tail(src, b.s, b.n)
+  nm := str_at((src + t.s), t.n)
+  if nm == "Slice" or nm == "str" or struct_decl_of(decls, src, b.s, b.n) < 0 { return }
+  sema_alias_call_reject(src, at, "selfhost: this `for` walks a value of a struct type that provides no `iter` or `next` the compiler can call here (Control Flow §6, Stdlib appendix §2.4) - bind it to an annotated local first, or walk the slice or iterator it gives")
+}
 ## Does fn `d`'s first value parameter take a value of the type `rsp` names, by head (`Result(T, E)`
 ## takes a `Result(u64, E2)`)?
 sema_first_value_param_takes := fn(d : Decl, rsp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
@@ -20327,6 +20344,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
             mut fel : ir::TySpell = sema_spell_elem(sema_sty_spell_get(flo), decls, src)
             if not sema_spell_known(fel) { fel = sema_spell_iter_elem(sema_sty_spell_get(flo), decls, src) }
             sema_spell_bind(fns, fel, decls, src)
+            if SEMA_FOR_DECIDED { sema_for_iterable_check(flo, fns, decls, src) }
           }
         }
         ## bind the loop variable (int for a range; the element type — left UNKNOWN, poison-tolerant —

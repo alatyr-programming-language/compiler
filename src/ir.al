@@ -1918,7 +1918,7 @@ pub Construct := enum {
   CSigResultSlots, CSigResultChildLayout, CSigResultEnumField,
   CSigParamMode, CSigParamTaken, CSigParamLevered, CSigParamNestedField,
   ## IR-39 (#1786): the child kinds a struct parameter's nested field is still refused for, by name.
-  CSigParamNestedNarrow, CSigParamNestedFolded, CSigParamNestedEnumAgg,
+  CSigParamNestedNarrow, CSigParamNestedFolded,
   CSigParamPadded, CSigParamUnresolved, CSigParamFloat, CSigSyscall,
   SAssign, SWhile, SFieldAssign, SReturn, SIf, SMatch, SFor, SDerefAssign, SIndexAssign, SIndexFieldAssign,
   SFieldPathAssign, SLoop, SBreak, SContinue, SExprStmt, SCompIf, SCompFor, SCompMatch, SCompForRange,
@@ -1945,7 +1945,7 @@ pub Construct := enum {
   ## Address arithmetic (IR-36): `EBin` stays the label of a refusal no cause was found for.
   EBinPtrOp, EBinPtrOffset, EBinViewEq,
   ## IR-39 (#1786): the child kinds a pointee's nested field is still refused for, by name.
-  EDerefNestedNarrow, EDerefNestedFolded, EDerefNestedEnumAgg,
+  EDerefNestedNarrow, EDerefNestedFolded,
   EStrLit, EArrayLit, EIndex, ETry, EFloatLit, ESlice, ECompField, EUnchecked, ELambda, EFnRef, EBitcast, ELoop,
 }
 pub construct_name := fn(c : Construct) -> str {
@@ -1982,7 +1982,6 @@ pub construct_name := fn(c : Construct) -> str {
     CSigParamNestedField => { "signature: struct parameter with an array or aggregate field" }
     CSigParamNestedNarrow => { "signature: struct parameter with an aggregate field and a signed or nested sub-word scalar" }
     CSigParamNestedFolded => { "signature: struct parameter with a niche-folded Option(ptr) field" }
-    CSigParamNestedEnumAgg => { "signature: struct parameter with an enum field holding an aggregate payload" }
     CSigParamPadded => { "signature: padded struct parameter" }
     CSigParamUnresolved => { "signature: parameter type names no struct or enum resolvable here" }
     CSigParamFloat => { "signature: floating-point parameter" }
@@ -2008,7 +2007,6 @@ pub construct_name := fn(c : Construct) -> str {
     EDerefNarrow => { "expr Deref: scalar narrower than a word through a pointer" }
     EDerefNestedNarrow => { "expr Deref: struct pointee with a sub-word scalar in a nested aggregate field" }
     EDerefNestedFolded => { "expr Deref: struct pointee with a niche-folded Option(ptr) field" }
-    EDerefNestedEnumAgg => { "expr Deref: struct pointee with an enum field holding an aggregate payload" }
     EDerefForeign => { "expr Deref: pointee type written in another module and not proven to be the same type in this module" }
     EBinPtrOp => { "expr Bin: pointer arithmetic other than `p + n`" }
     EBinPtrOffset => { "expr Bin: pointer offset that is not an unsigned integer" }

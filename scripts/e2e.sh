@@ -8830,6 +8830,1358 @@ EOF
   ir_cross ir_ptr_narrow_store 42 local elem field
 }
 
+## #1172 (Types §5): an enum payload whose struct is declared in another module is sized by the declaration its path names.
+issue1172_foreign_struct_payload_held_test() {
+  held_program issue1172_a 42 x86_64 aarch64 riscv64 <<'EOF'
+@@ m.al
+pub S := struct { a : u64, b : u64, c : u64, d : u64 }
+@@ main.al
+V := enum { Null, Arr(m::S) }
+walk := fn(v : V) -> u64 {
+  match v {
+    V.Null => { 1 }
+    V.Arr(xs) => { xs.a + xs.b + xs.c + xs.d }
+  }
+}
+main := fn() -> u64 { walk(V.Arr(m::S(a = 3, b = 4, c = 5, d = 30))) }
+EOF
+  held_program issue1172_b 43 x86_64 <<'EOF'
+V := enum { Null, Arr(alloc::vec::Vec(u64)) }
+walk := fn(v : V) -> u64 {
+  match v {
+    V.Null => { 1 }
+    V.Arr(xs) => { alloc::vec::len(u64, ptr(xs)) + 40 }
+  }
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  alloc::with(ar) {
+    mut v := alloc::vec::with_capacity(u64, 4)
+    v.push(7).expect("p")
+    v.push(8).expect("p")
+    v.push(9).expect("p")
+    return walk(V.Arr(v))
+  }
+  0
+}
+EOF
+  held_program issue1172_c 24 x86_64 <<'EOF'
+V := enum { Null, Arr(alloc::vec::Vec(u64)) }
+walk := fn(v : V) -> u64 {
+  match v {
+    V.Null => { 1 }
+    V.Arr(xs) => { mut n : u64 = 0
+ for x in alloc::vec::iter(u64, ptr(xs)) { n += x }
+ n }
+  }
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  alloc::with(ar) {
+    mut v := alloc::vec::with_capacity(u64, 4)
+    v.push(7).expect("p")
+    v.push(8).expect("p")
+    v.push(9).expect("p")
+    return walk(V.Arr(v))
+  }
+  0
+}
+EOF
+  held_program issue1172_e 42 x86_64 <<'EOF'
+## json shape: a vector of values inside a value
+Value := enum { Null, Num(u64), Arr(alloc::vec::Vec(Value)) }
+sum := fn(v : Value) -> u64 {
+  match v {
+    Value.Null => { 0 }
+    Value.Num(n) => { n }
+    Value.Arr(xs) => {
+      mut n : u64 = 0
+      mut i : usize = 0
+      while i < alloc::vec::len(Value, ptr(xs)) { n += sum(alloc::vec::at(Value, ptr(xs), i)) ; i += 1 }
+      n
+    }
+  }
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  alloc::with(ar) {
+    mut v := alloc::vec::with_capacity(Value, 4)
+    v.push(Value.Num(20)).expect("p")
+    v.push(Value.Null).expect("p")
+    v.push(Value.Num(22)).expect("p")
+    return sum(Value.Arr(v))
+  }
+  0
+}
+EOF
+  held_program issue1172_h 42 x86_64 <<'EOF'
+@@ m.al
+## namesakes in root and two modules, enum payload, several payloads, alias head
+pub S := struct { a : u64, b : u64, c : u64 }
+pub E := enum { X, Y(u64) }
+pub T := enum { P(S), Q }
+pub tv := fn(t : T) -> u64 { match t { T.P(s) => { s.a + s.b + s.c } ; T.Q => { 0 } } }
+@@ k/n.al
+pub S := struct { a : u64, b : u64 }
+@@ main.al
+S := struct { a : u64 }
+al := m
+V := enum { A(S), B(m::S), C(k::n::S), D(m::E), F(al::S), G(m::T) }
+f := fn(v : V) -> u64 {
+  match v {
+    V.A(x) => { x.a }
+    V.B(x) => { x.a + x.b + x.c }
+    V.C(x) => { x.a + x.b }
+    V.D(e) => { match e { m::E.X => { 5 } ; m::E.Y(n) => { n } } }
+    V.F(x) => { x.a * x.b * x.c }
+    V.G(t) => { m::tv(t) }
+  }
+}
+main := fn() -> u64 {
+  a := f(V.A(S(a = 1)))
+  b := f(V.B(m::S(a = 1, b = 2, c = 3)))
+  c := f(V.C(k::n::S(a = 4, b = 5)))
+  d := f(V.D(m::E.Y(6)))
+  e := f(V.F(m::S(a = 1, b = 2, c = 7)))
+  g := f(V.G(m::T.P(m::S(a = 1, b = 2, c = 3))))
+  a + b + c + d + e + g
+}
+EOF
+  held_program issue1172_k 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+## generic enum with a foreign payload, Option of a foreign struct
+pub S := struct { a : u64, b : u64 }
+@@ main.al
+W := fn(T : type) -> type { enum { N, A(m::S), B(T) } }
+f := fn(v : W(u64)) -> u64 {
+  match v {
+    N => { 0 }
+    A(x) => { x.a + x.b }
+    B(k) => { k }
+  }
+}
+main := fn() -> u64 { f(W(u64).A(m::S(a = 15, b = 6))) + f(W(u64).B(21)) }
+EOF
+  held_program issue1172_m 20 x86_64 <<'EOF'
+## module alias of a library type
+vec := alloc::vec
+V := enum { N, C(vec::Vec(u64)) }
+f := fn(v : V) -> u64 { match v { V.N => { 0 } ; V.C(xs) => { alloc::vec::at(u64, ptr(xs), 1) } } }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u64, 4)
+    v.push(7).expect("p")
+    v.push(20).expect("p")
+    n = f(V.C(v))
+  }
+  n
+}
+EOF
+  held_program issue1172_o 11 x86_64 aarch64 riscv64 <<'EOF'
+## payload from a local
+S := struct { a : u64, b : u64 }
+V := enum { N, A(S) }
+f := fn(v : V) -> u64 { match v { V.N => { 0 } ; V.A(x) => { x.a + x.b } } }
+main := fn() -> u64 { s := S(a = 5, b = 6) ; f(V.A(s)) }
+EOF
+}
+## #1402 (Comptime §3.3, Types §4.5): the receiver's type is read from a field, a `match` payload, a parameter and an alias.
+issue1402_ufcs_receiver_type_held_test() {
+  held_program issue1402_i1 42 x86_64 <<'EOF'
+vec := alloc::vec
+sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+H := struct { items : vec::Vec(u64) }
+main := fn() -> u64 {
+  r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, 0 - 1), 0)
+  mut ar := arena_over(unchecked bitcast(ptr(mut bits8), bitcast(usize, r)), 65536)
+  h := H(items = vec::new(u64, ptr(ar)))
+  mut v := h.items
+  s0 := v.push(40)
+  s1 := v.push(2)
+  c1 : u64 = vec::at(u64, ptr(v), 1)
+  if c1 != 2 { return 100 }
+  42
+}
+EOF
+  held_program issue1402_i2 42 x86_64 <<'EOF'
+vec := alloc::vec
+sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+main := fn() -> u64 {
+  r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, 0 - 1), 0)
+  mut ar := arena_over(unchecked bitcast(ptr(mut bits8), bitcast(usize, r)), 65536)
+  o : Option(vec::Vec(u16)) = Option.Some(vec::new(u16, ptr(ar)))
+  match o {
+    Option::Some(b) => {
+      mut v := b
+      s0 := v.push(40)
+      s1 := v.push(2)
+      c1 : u16 = vec::at(u16, ptr(v), 1)
+      if u64(c1) != 2 { return 100 }
+    }
+    Option::None => { return 101 }
+  }
+  42
+}
+EOF
+  held_program issue1402_a 42 x86_64 <<'EOF'
+## a Vec(u32) copied from a field
+vec := alloc::vec
+H := struct { items : vec::Vec(u32) }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    h := H(items = vec::with_capacity(u32, 4))
+    mut v := h.items
+    v.push(40).expect("p")
+    v.push(2).expect("p")
+    n = u64(vec::at(u32, ptr(v), 0)) + u64(vec::at(u32, ptr(v), 1))
+  }
+  n
+}
+EOF
+  held_program issue1402_g 42 x86_64 <<'EOF'
+## a match binding, vector built in a local first
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    w := vec::with_capacity(u16, 4)
+    o : Option(vec::Vec(u16)) = Option.Some(w)
+    match o {
+      Option::Some(b) => {
+        mut v := b
+        v.push(40).expect("p")
+        v.push(2).expect("p")
+        for x in v { n += u64(x) }
+      }
+      Option::None => { n = 101 }
+    }
+  }
+  n
+}
+EOF
+  held_program issue1402_j 42 x86_64 <<'EOF'
+## a parameter and a local annotated with a path type
+vec := alloc::vec
+f := fn(v0 : vec::Vec(u32)) -> u64 { mut v := v0 ; v.push(40).expect("p") ; v.push(2).expect("p") ; u64(vec::at(u32, ptr(v), 1)) }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    w := vec::with_capacity(u32, 4)
+    mut v : vec::Vec(u32) = w
+    v.push(40).expect("p")
+    v.push(38).expect("p")
+    n = u64(vec::at(u32, ptr(v), 1)) + 2 + f(w)
+  }
+  n
+}
+EOF
+  held_program issue1402_k 42 x86_64 <<'EOF'
+## an alias of the whole vector type
+vec := alloc::vec
+VU := vec::Vec(u32)
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v : VU = vec::with_capacity(u32, 4)
+    v.push(40).expect("p")
+    v.push(42).expect("p")
+    n = u64(vec::at(u32, ptr(v), 1))
+  }
+  n
+}
+EOF
+  held_program issue1402_p 42 x86_64 <<'EOF'
+## the copy of a field, with an explicit read beside it
+vec := alloc::vec
+sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+H := struct { items : vec::Vec(u32) }
+
+main := fn() -> u64 {
+  r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, 0 - 1), 0)
+  mut ar := arena_over(unchecked bitcast(ptr(mut bits8), bitcast(usize, r)), 65536)
+  h := H(items = vec::new(u32, ptr(ar)))
+  mut v := h.items
+  s0 := v.push(40)
+  s1 := v.push(2)
+  c1 : u32 = vec::at(u32, ptr(v), 1)
+  if u64(c1) != 2 { return 100 }
+  42
+}
+EOF
+  held_program issue1402_c 42 x86_64 <<'EOF'
+## a push into a field
+vec := alloc::vec
+H := struct { k : u64, items : vec::Vec(u32) }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut h := H(k = 1, items = vec::with_capacity(u32, 4))
+    h.items.push(40).expect("p")
+    h.items.push(2).expect("p")
+    for x in h.items { n += u64(x) }
+  }
+  n
+}
+EOF
+  held_program issue1402_o 42 x86_64 <<'EOF'
+## field receivers: through a pointer, a parameter, nested, scalar payload methods
+vec := alloc::vec
+H := struct { k : u64, items : vec::Vec(u16), o : Option(u32) }
+O := struct { h : H }
+add := fn(in out h : H, x : u16) { h.items.push(x).expect("p") }
+addp := fn(h : ptr(mut H), x : u16) { h.items.push(x).expect("p") }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut h := H(k = 1, items = vec::with_capacity(u16, 1), o = Option(u32).Some(2))
+    add(h, 10)
+    addp(ptr(mut h), 20)
+    mut q := O(h = h)
+    q.h.items.push(9).expect("p")
+    n += u64(q.h.items.at(0)) + u64(q.h.items.at(1)) + u64(q.h.items.at(2))
+    n += u64(q.h.o.unwrap()) + 1
+  }
+  n
+}
+EOF
+  held_program issue1402_m1 21 x86_64 <<'EOF'
+## for over an array of options
+main := fn() -> u64 {
+  xs : [Option(u32); 2] = [Option(u32).Some(20), Option(u32).Some(1)]
+  mut n : u64 = 0
+  for o in xs { n += u64(o.unwrap()) }
+  n
+}
+EOF
+  held_program issue1402_m10 21 x86_64 <<'EOF'
+## for over an array of generic structs
+B := fn(T : type) -> type { struct { a : T, b : T } }
+sum := fn(T : type, in b : B(T)) -> u64 { u64(b.a) + u64(b.b) }
+main := fn() -> u64 {
+  xs : [B(u32); 2] = [B(u32)(a = 10, b = 5), B(u32)(a = 4, b = 2)]
+  mut n : u64 = 0
+  for o in xs { n += o.sum() }
+  n
+}
+EOF
+  held_program issue1402_q 42 x86_64 <<'EOF'
+## #1163: `iter` and `push` on a Vec bound by a `match` arm
+V := enum { A, B(u64), Arr(alloc::vec::Vec(u64)) }
+sum := fn(v : V) -> u64 {
+  match v {
+    V.A => { 0 }
+    V.B(k) => { k }
+    V.Arr(xs) => {
+      mut n : u64 = 0
+      for x in xs.iter() { n += x }
+      n
+    }
+  }
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut xs := alloc::vec::new(u64, ptr(mut ar))
+  p := xs.push(u64(40))
+  q := xs.push(u64(2))
+  sum(V.Arr(xs))
+}
+EOF
+  held_program issue1402_r 42 x86_64 <<'EOF'
+## #1163: the same over a recursive enum
+V := enum { A, B(u64), Arr(alloc::vec::Vec(V)) }
+sum := fn(v : V) -> u64 {
+  match v {
+    V.A => { 0 }
+    V.B(k) => { k }
+    V.Arr(xs) => {
+      mut n : u64 = 0
+      for x in xs.iter() { n += sum(x) }
+      n
+    }
+  }
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut xs := alloc::vec::new(V, ptr(mut ar))
+  p := xs.push(V.B(40))
+  q := xs.push(V.B(2))
+  sum(V.Arr(xs))
+}
+EOF
+}
+## #1402, #1591: valid programs this compiler cannot lower yet are refused at their line, never built wrong:
+## a method on a loop variable that hides a local (the two share a slot), and a range of a module array whose
+## elements the array keeps one to a word.
+issue1402_refused_at_the_line_held_test() {
+  local d="$T/issue1402_refused_at_the_line" n needle got
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL issue1402_refused_at_the_line: scratch"; fail=1; return; }
+  cat > "$d/hides_local.al" <<'EOF'
+main := fn() -> u64 {
+  o : Option(u64) = Option(u64).Some(2)
+  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
+  mut n : u64 = 0
+  z := unwrap_or(u64, o, 5)
+  for o in xs { n += o.unwrap_or(5) }
+  n + unwrap_or(u64, o, 1)
+}
+EOF
+  cat > "$d/narrow_module_array.al" <<'EOF'
+G : [u8; 4] = [1, 2, 3, 4]
+main := fn() -> u64 {
+  s := G[1..3]
+  u64(s.len)
+}
+EOF
+  while read -r n needle; do
+    ( cd "$d" && "$CC" -o "$n" "$n.al" ) > "$d/$n.log" 2>&1; got=$?
+    if [ "$got" != 0 ] && [ ! -e "$d/$n" ] && grep -qF "$needle" "$d/$n.log" && grep -qE '^  (for o in xs|s := G)' "$d/$n.log"; then echo "ok   issue1402_refused_$n: refused at its line"
+    else echo "FAIL issue1402_refused_$n: rc=$got, or no quoted line and [$needle]"; fail=1; fi
+  done <<'EOF'
+hides_local cannot be inferred from its receiver
+narrow_module_array a range of this module array is not built
+EOF
+}
+## #1925, #1347 (Control Flow §6, Stdlib appendix §2.4): `for x in c` walks what the container's own `iter` gives.
+issue1925_for_over_container_held_test() {
+  held_program issue1925_u8 42 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u8, 4)
+    v.push(40).expect("p")
+    v.push(2).expect("p")
+    for p in v { n += u64(p) }
+    f := v.free()
+  }
+  n
+}
+EOF
+  held_program issue1925_i8 145 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(i8, 4)
+    v.push(-3).expect("p")
+    v.push(5).expect("p")
+    v.push(40).expect("p")
+    for p in v { if p < 0 { n += 100 } else { n += u64(p) } }
+    f := v.free()
+  }
+  n
+}
+EOF
+  held_program issue1925_u16 67 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u16, 4)
+    v.push(40000).expect("p")
+    v.push(2).expect("p")
+    v.push(1).expect("p")
+    for p in v { n += u64(p) % 256 }
+    f := v.free()
+  }
+  n
+}
+EOF
+  held_program issue1925_i32 145 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(i32, 4)
+    v.push(-3).expect("p")
+    v.push(5).expect("p")
+    v.push(40).expect("p")
+    for p in v { if p < 0 { n += 100 } else { n += u64(p) } }
+    f := v.free()
+  }
+  n
+}
+EOF
+  held_program issue1925_bool 2 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(bool, 4)
+    v.push(true).expect("p")
+    v.push(false).expect("p")
+    v.push(true).expect("p")
+    for p in v { if p { n += 1 } }
+    f := v.free()
+  }
+  n
+}
+EOF
+  held_program issue1925_p 42 x86_64 <<'EOF'
+## a Vec parameter and a Vec field
+vec := alloc::vec
+H := struct { k : u64, v : vec::Vec(u32) }
+sum := fn(v : vec::Vec(u32)) -> u64 {
+  mut n : u64 = 0
+  for p in v { n += u64(p) }
+  n
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u32, 4)
+    v.push(10).expect("p")
+    v.push(11).expect("p")
+    n += sum(v)
+    h := H(k = 1, v = v)
+    for p in h.v { n += u64(p) }
+  }
+  n
+}
+EOF
+  held_program issue1925_r 21 x86_64 <<'EOF'
+## a Vec field and a pointer
+vec := alloc::vec
+H := struct { k : u64, v : vec::Vec(u32) }
+sum := fn(h : ptr(H)) -> u64 {
+  mut n : u64 = 0
+  for p in deref(h).v { n += u64(p) }
+  n
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u32, 4)
+    v.push(10).expect("p")
+    v.push(11).expect("p")
+    h := H(k = 1, v = v)
+    n = sum(ptr(h))
+  }
+  n
+}
+EOF
+  held_program issue1925_t 21 x86_64 <<'EOF'
+## a Vec bound by a match arm (#1347)
+vec := alloc::vec
+V := enum { N, A(alloc::vec::Vec(u64)) }
+sum := fn(w : V) -> u64 {
+  match w {
+    V.N => { 1 }
+    V.A(xs) => { mut n : u64 = 0
+      for p in xs { n += p }
+      n }
+  }
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u64, 4)
+    v.push(10).expect("p")
+    v.push(11).expect("p")
+    n = sum(V.A(v))
+  }
+  n
+}
+EOF
+  held_program issue1925_s 42 x86_64 <<'EOF'
+## a struct element, a narrow field
+vec := alloc::vec
+P := struct { a : u64, b : u64 }
+total := fn(v : ptr(vec::Vec(u32))) -> u64 {
+  mut n : u64 = 0
+  for p in vec::as_slice(u32, v) { n += u64(p) }
+  n
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(P, 4)
+    v.push(P(a = 1, b = 2)).expect("p")
+    v.push(P(a = 3, b = 4)).expect("p")
+    for p in v { n += p.a + p.b }
+    mut w := vec::with_capacity(u32, 4)
+    w.push(30).expect("p")
+    w.push(2).expect("p")
+    n += total(ptr(w))
+  }
+  n
+}
+EOF
+  held_program issue1925_g 9 x86_64 <<'EOF'
+## in a generic function over a Vec(T), and T itself a Vec
+vec := alloc::vec
+cnt := fn(T : type, v : vec::Vec(T)) -> u64 {
+  mut n : u64 = 0
+  for x in v { n += u64(x) }
+  n
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u8, 4)
+    v.push(4).expect("p")
+    v.push(5).expect("p")
+    n = cnt(u8, v)
+  }
+  n
+}
+EOF
+  held_program issue1925_v 42 x86_64 <<'EOF'
+## a program's own iterable: iter gives a slice; and one that gives an iterator
+Bag := struct { a : [u64; 3], n : u64 }
+iter := fn(b : ptr(Bag)) -> Slice(u64) { Slice(u64)(ptr = ptr(deref(b).a[0]), len = usize(deref(b).n)) }
+main := fn() -> u64 {
+  b := Bag(a = [20, 22, 99], n = 2)
+  mut t : u64 = 0
+  for x in b { t += x }
+  t
+}
+EOF
+  held_program issue1925_w 6 x86_64 <<'EOF'
+## iter gives an iterator
+Cnt := struct { n : u64 }
+It := struct { i : u64, n : u64 }
+iter := fn(c : ptr(Cnt)) -> It { It(i = 0, n = deref(c).n) }
+next := fn(in out it : It) -> Option(u64) {
+  if it.i == it.n { return Option(u64).None }
+  it.i = it.i + 1
+  Option(u64).Some(it.i)
+}
+main := fn() -> u64 {
+  c := Cnt(n = 3)
+  mut t : u64 = 0
+  for x in c { t += x }
+  t
+}
+EOF
+  held_program issue1925_y 1 x86_64 <<'EOF'
+## the count is read once, an empty vector, in a generic function
+vec := alloc::vec
+cnt := fn(T : type, v : ptr(vec::Vec(T))) -> u64 {
+  mut n : u64 = 0
+  for x in vec::iter(T, v) { n += 1 }
+  n
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u8, 4)
+    for x in v { n += 100 }
+    v.push(1).expect("p")
+    for x in v { n += u64(x) }
+    n += cnt(u8, ptr(v)) - 1
+  }
+  n
+}
+EOF
+  held_program issue1925_own 18 x86_64 <<'EOF'
+## the program's own `iter` beside a Vec's
+vec := alloc::vec
+B := struct { s : Slice(u64) }
+iter := fn(b : B) -> Slice(u64) { b.s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  a : [u64; 2] = [5, 6]
+  b := B(s = a[0..2])
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(7).expect("p")
+  for x in b { n += x }
+  for x in v { n += x }
+  n
+}
+EOF
+  held_program issue1925_own_unwalked 11 x86_64 <<'EOF'
+## an own `iter` whose type is never walked
+vec := alloc::vec
+B := struct { k : u64, s : Slice(u64) }
+iter := fn(b : ptr(B)) -> Slice(u64) { deref(b).s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u32, ptr(mut ar))
+  v.push(4).expect("p")
+  v.push(7).expect("p")
+  for x in v { n += u64(x) }
+  n
+}
+EOF
+  held_program issue1925_own_generic 16 x86_64 <<'EOF'
+## an own generic `iter`
+vec := alloc::vec
+Pair := fn(T : type) -> type { struct { a : T, b : T, s : Slice(T) } }
+iter := fn(T : type, p : ptr(Pair(T))) -> Slice(T) { deref(p).s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(7).expect("p")
+  v.push(9).expect("p")
+  for x in v { n += x }
+  n
+}
+EOF
+  held_program issue1925_own_number 16 x86_64 <<'EOF'
+## an own `iter` of a number
+vec := alloc::vec
+iter := fn(n : u64) -> u64 { n + 1 }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(7).expect("p")
+  v.push(9).expect("p")
+  for x in v { n += x }
+  n
+}
+EOF
+  held_program issue1925_own_generic_fn 11 x86_64 <<'EOF'
+## the same, walked in a generic function
+vec := alloc::vec
+Pair := fn(T : type) -> type { struct { a : T, b : T, s : Slice(T) } }
+iter := fn(T : type, p : ptr(Pair(T))) -> Slice(T) { deref(p).s }
+walk := fn(T : type, v : ptr(vec::Vec(T))) -> u64 { mut n : u64 = 0 ; for x in v { n += u64(x) } ; n }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut v := vec::new(u32, ptr(mut ar))
+  v.push(4).expect("p")
+  v.push(7).expect("p")
+  walk(u32, ptr(v))
+}
+EOF
+  held_program issue1925_sibling 11 x86_64 <<'EOF'
+@@ m.al
+## a sibling module's `iter`
+pub B := struct { k : u64, s : Slice(u64) }
+pub iter := fn(b : ptr(B)) -> Slice(u64) { deref(b).s }
+@@ main.al
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+  mut v := alloc::vec::with_capacity(u32, 4)
+  v.push(4).expect("p")
+  v.push(7).expect("p")
+  for x in v { n += u64(x) }
+  }
+  n
+}
+EOF
+  held_program issue1925_two_value 61 x86_64 <<'EOF'
+@@ m.al
+## two modules, each with a type and an `iter`
+pub Bag := struct { s : Slice(u64) }
+pub iter := fn(b : Bag) -> Slice(u64) { b.s }
+@@ q.al
+pub Box := struct { k : u64, s : Slice(u64) }
+pub iter := fn(b : Box) -> Slice(u64) { b.s }
+@@ main.al
+go := fn(b : m::Bag, c : q::Box) -> u64 {
+  mut t : u64 = 0
+  for x in b { t += x }
+  for x in c { t += 10 * x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [5, 6]
+  go(m::Bag(s = a[0..2]), q::Box(k = 1, s = a[0..1]))
+}
+EOF
+  held_program issue1925_two_pointer 61 x86_64 <<'EOF'
+@@ m.al
+## the same with `ptr` receivers
+pub Bag := struct { s : Slice(u64) }
+pub iter := fn(b : ptr(Bag)) -> Slice(u64) { deref(b).s }
+@@ q.al
+pub Box := struct { k : u64, s : Slice(u64) }
+pub iter := fn(b : ptr(Box)) -> Slice(u64) { deref(b).s }
+@@ main.al
+go := fn(b : m::Bag, c : q::Box) -> u64 {
+  mut t : u64 = 0
+  for x in b { t += x }
+  for x in c { t += 10 * x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [5, 6]
+  go(m::Bag(s = a[0..2]), q::Box(k = 1, s = a[0..1]))
+}
+EOF
+  held_program issue1925_two_same_name 41 x86_64 <<'EOF'
+@@ m.al
+## the same with one type name in both
+pub Bag := struct { s : Slice(u64), r : Slice(u64) }
+pub iter := fn(b : ptr(Bag)) -> Slice(u64) { deref(b).s }
+@@ q.al
+pub Bag := struct { s : Slice(u64), r : Slice(u64) }
+pub iter := fn(b : ptr(Bag)) -> Slice(u64) { deref(b).r }
+@@ main.al
+go := fn(b : m::Bag, d : q::Bag) -> u64 {
+  mut t : u64 = 0
+  for x in b { t += x }
+  for x in d { t += 10 * x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [5, 6]
+  c : [u64; 2] = [1, 2]
+  go(m::Bag(s = a[0..2], r = c[0..2]), q::Bag(s = a[0..2], r = c[0..2]))
+}
+EOF
+  held_program issue1925_copies 10 x86_64 <<'EOF'
+## nine copies of a Vec
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut a := vec::new(u64, ptr(mut ar))
+  a.push(3).expect("p")
+  a.push(7).expect("p")
+  b := a
+  c := b
+  d := c
+  e := d
+  f := e
+  g := f
+  h := g
+  i := h
+  j := i
+  mut n : u64 = 0
+  for x in j { n += x }
+  n
+}
+EOF
+}
+## #1846, #1401, #1240 (Functions §5.5 step 1, Memory §5.2.1): the ambient of `alloc::with` reaches a call wherever it stands.
+issue1846_ambient_allocator_positions_held_test() {
+  held_program issue1846_a 42 x86_64 <<'EOF'
+## every expression position inside alloc::with
+vec := alloc::vec
+S := struct { x : u64 }
+E := enum { N, V(u64) }
+take := fn(ar : ptr(mut Arena), x : u64) -> u64 { x + 1 }
+mk := fn(ar : ptr(mut Arena), x : u64) -> S { S(x = x) }
+idx := fn(ar : ptr(mut Arena), x : usize) -> usize { x }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    s := S(x = take(4))
+    e : E = E.V(take(5))
+    xs : [u64; 3] = [take(0), take(1), take(2)]
+    n = s.x + xs[idx(2)] + mk(7).x
+    match e { V(q) => { n += q }; N => {} }
+    v := xs[idx(0)..idx(2)]
+    n += u64(v.len)
+  }
+  n + 19
+}
+EOF
+  held_program issue1846_b 42 x86_64 <<'EOF'
+## allocating calls in a struct literal, an enum payload and an array field
+vec := alloc::vec
+H := struct { items : vec::Vec(u32), k : u64 }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    h := H(items = vec::with_capacity(u32, 4), k = 2)
+    mut v := h.items
+    v.push(40).expect("p")
+    n = u64(vec::at(u32, ptr(v), 0)) + h.k
+  }
+  n
+}
+EOF
+  held_program issue1846_c 42 x86_64 <<'EOF'
+## the enclosing function's own allocator parameter (step 2), in a literal
+S := struct { x : u64 }
+take := fn(ar : ptr(mut Arena), x : u64) -> u64 { x + 1 }
+f := fn(ar : ptr(mut Arena)) -> u64 { s := S(x = take(41)) ; s.x }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  f(ptr(ar))
+}
+EOF
+  held_program issue1401_a 42 x86_64 <<'EOF'
+## field assignment
+vec := alloc::vec
+H := struct { v : vec::Vec(u64) }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut h := H(v = vec::new(u64, ptr(ar)))
+  alloc::with(ar) {
+    h.v = vec::new(u64)
+    mut w : vec::Vec(u64) = h.v
+    x := w.push(42)
+    n = vec::at(u64, ptr(w), 0)
+  }
+  n
+}
+EOF
+  held_program issue1401_b 42 x86_64 <<'EOF'
+## the other assignment forms
+S := struct { a : u64, b : u64 }
+O := struct { s : S, t : u64 }
+take := fn(ar : ptr(mut Arena), x : u64) -> u64 { x + 1 }
+idx := fn(ar : ptr(mut Arena), x : usize) -> usize { x }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut xs : [u64; 3] = [0, 0, 0]
+  mut ss : [S; 2] = [S(a = 0, b = 0), S(a = 0, b = 0)]
+  mut o := O(s = S(a = 0, b = 0), t = 0)
+  mut z : u64 = 0
+  p := ptr(mut z)
+  alloc::with(ar) {
+    xs[idx(1)] = take(9)
+    ss[idx(1)].b = take(9)
+    o.s.b = take(9)
+    deref(p) = take(11)
+  }
+  xs[1] + ss[1].b + o.s.b + z
+}
+EOF
+  held_program issue1240_a 42 x86_64 <<'EOF'
+## loop expression
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    n = loop {
+      mut v := vec::new(u64)
+      x := v.push(42)
+      k := vec::at(u64, ptr(v), 0)
+      break k
+    }
+  }
+  n
+}
+EOF
+}
+## #2442 (Types §5): an enum field initialised from a call, in a struct literal that is returned, keeps its payload.
+issue2442_option_field_from_call_held_test() {
+  held_program issue2442_a 42 x86_64 <<'EOF'
+C := struct { name : Option(u64), ts : usize }
+nm := fn(k : usize) -> Option(u64) {
+  if k == 0 { return Option(u64).None }
+  Option(u64).Some(5)
+}
+mk := fn(k : usize) -> C { C(name = nm(k), ts = 7) }
+main := fn() -> u64 {
+  c := mk(1)
+  n : Option(u64) = c.name
+  match n { Some(s) => { return s * 7 + u64(c.ts) }; None => { return 3 } }
+}
+EOF
+  held_program issue2442_b 42 x86_64 <<'EOF'
+C := struct { name : Option(str), ts : usize }
+nm := fn(k : usize) -> Option(str) {
+  if k == 0 { return Option(str).None }
+  Option(str).Some("abcde")
+}
+mk := fn(k : usize) -> C { C(name = nm(k), ts = 7) }
+main := fn() -> u64 {
+  c := mk(1)
+  n : Option(str) = c.name
+  match n { Some(s) => { return u64(s.len) * 7 + u64(c.ts) }; None => { return 3 } }
+}
+EOF
+  held_program issue2442_d 42 x86_64 <<'EOF'
+## through a named return, in a loop, and a generic instance
+C := struct { name : Option(str), ts : usize }
+nm := fn(k : usize) -> Option(str) { if k == 0 { return Option(str).None } ; Option(str).Some("abcde") }
+mk := fn(k : usize) -> C { if k > 5 { return C(ts = 0, name = nm(0)) } ; return C(ts = k, name = nm(k)) }
+main := fn() -> u64 {
+  mut t : u64 = 0
+  mut i : usize = 0
+  while i < 4 {
+    c := mk(i)
+    match c.name { Some(s) => { t += u64(s.len) + u64(c.ts) } ; None => { t += 21 } }
+    i += 1
+  }
+  t
+}
+EOF
+  held_program issue2442_e 42 x86_64 <<'EOF'
+## a parameter with an Option(str) field, read whole and by match
+C := struct { name : Option(str), ts : usize }
+f := fn(c : C) -> u64 { match c.name { Some(s) => { u64(s.len) * 7 + u64(c.ts) } ; None => { u64(c.ts) } } }
+mk := fn(s : str) -> C { C(name = Option(str).Some(s), ts = 7) }
+main := fn() -> u64 {
+  a := mk("abc")
+  f(a) + f(C(name = Option(str).None, ts = 14))
+}
+EOF
+  held_program issue2442_f 42 x86_64 <<'EOF'
+## a struct payload with narrow fields, passed, returned and copied
+P := struct { a : u8, b : u64 }
+E := enum { N, S(P), T(str) }
+C := struct { k : u32, e : E, z : u64 }
+mk := fn(k : u32) -> C { if k == 0 { return C(k = k, e = E.N, z = 1) } ; if k == 1 { return C(k = k, e = E.T("abc"), z = 2) } ; C(k = k, e = E.S(P(a = 255, b = 3)), z = 3) }
+val := fn(c : C) -> u64 { v := match c.e { N => { 4 } ; S(p) => { u64(p.a) - 250 + p.b } ; T(s) => { u64(s.len) } } ; v + c.z + u64(c.k) }
+main := fn() -> u64 {
+  a := mk(2)
+  mut b := mk(1)
+  c := b
+  b = a
+  val(a) + val(b) + val(c) + val(mk(0)) + 5
+}
+EOF
+}
+## #1591 (Stdlib appendix §3.5): a range of a fixed array is checked where it is written; only `unchecked` drops the check (CG-7).
+issue1591_array_range_bounds_held_test() {
+  held_program issue1591_c 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+## in range, runtime and full
+f := fn(lo : usize, hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[lo..hi]
+  mut n := u64(s.len)
+  for x in s { n += x }
+  n
+}
+main := fn() -> u64 { f(0, 3) + f(1, 3) + f(3, 3) + f(0, 0) + 26 }
+EOF
+  held_program issue1591_k 45 x86_64 aarch64 riscv64 wasm <<'EOF'
+## unchecked drops the guard
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; s := unchecked xs[2..5] ; u64(s.len) + 42 }
+EOF
+  held_program issue1591_q1 8 x86_64 aarch64 riscv64 wasm <<'EOF'
+## array parameter, runtime, for over a range
+f := fn(xs : [u64; 3], lo : usize, hi : usize) -> u64 { s := xs[lo..hi] ; mut n := u64(s.len) ; for x in s { n += x } ; n }
+main := fn() -> u64 { f([1, 2, 3], 1, 3) + f([1, 2, 3], 3, 3) + 1 }
+EOF
+  held_program issue1591_q3 9 x86_64 <<'EOF'
+## narrow in out parameter
+h := fn(in out xs : [u8; 4], hi : usize) -> u64 { s := xs[1..hi] ; mut n : u64 = 0 ; for x in s { n += u64(x) } ; n }
+main := fn() -> u64 { mut b : [u8; 4] = [1, 2, 3, 4] ; h(b, 4) }
+EOF
+  held_program issue1591_q3e 9 x86_64 <<'EOF'
+## narrow in out parameter, for over a bound view of an i8 array and of a u8 one
+h := fn(in out xs : [i8; 4], hi : usize) -> u64 { s := xs[1..hi] ; mut n : i64 = 10 ; for x in s { n += i64(x) } ; u64(n) }
+main := fn() -> u64 { mut b : [i8; 4] = [1, -2, -3, 4] ; h(b, 4) }
+EOF
+  held_program issue1591_q4 14 x86_64 aarch64 riscv64 wasm <<'EOF'
+## word global: view sees a later write
+mut G : [u64; 4] = [1, 2, 3, 4]
+main := fn() -> u64 { s := G[1..4] ; G[1] = 4 ; mut n := u64(s.len) ; for x in s { n += x } ; n }
+EOF
+  held_program issue1591_q5 8 x86_64 aarch64 riscv64 wasm <<'EOF'
+## module constant array, literal in range
+C : [u64; 3] = [1, 2, 3]
+main := fn() -> u64 { s := C[1..3] ; mut n := u64(s.len) ; for x in s { n += x } ; n + 1 }
+EOF
+  held_program issue1591_q6 8 x86_64 aarch64 riscv64 wasm <<'EOF'
+## array field, literal in range
+P := struct { k : u64, xs : [u64; 3] }
+main := fn() -> u64 { p := P(k = 1, xs = [1, 2, 3]) ; s := p.xs[1..3] ; mut n := u64(s.len) ; for x in s { n += x } ; n + 1 }
+EOF
+  held_program issue1591_q7 8 x86_64 <<'EOF'
+## narrow array parameter
+f := fn(xs : [u16; 3], hi : usize) -> u64 { s := xs[1..hi] ; mut n := u64(s.len) ; for x in s { n += u64(x) } ; n }
+main := fn() -> u64 { f([1, 2, 3], 3) + 1 }
+EOF
+  held_program issue1591_q8 7 x86_64 aarch64 riscv64 wasm <<'EOF'
+## in out word parameter: the view sees the caller's array
+h := fn(in out xs : [u64; 3], hi : usize) -> u64 { s := xs[1..hi] ; xs[1] = 4 ; mut n : u64 = 0 ; for x in s { n += x } ; n }
+main := fn() -> u64 { mut b : [u64; 3] = [1, 2, 3] ; h(b, 3) }
+EOF
+  held_program issue1591_w1 42 x86_64 aarch64 riscv64 <<'EOF'
+## each bound evaluated once, in order (float array: the older emitters)
+bump := fn(p : ptr(mut u64), k : usize) -> usize { deref(p) = deref(p) * 10 + u64(k) ; k }
+main := fn() -> u64 { mut n : u64 = 0 ; xs := [1.5, 2.5, 3.5] ; s := xs[bump(ptr(mut n), 1)..bump(ptr(mut n), 3)] ; if n == 13 and s.len == 2 { return 42 } ; n }
+EOF
+  held_program issue1591_w3 44 x86_64 <<'EOF'
+## float array out of range inside unchecked
+main := fn() -> u64 { xs := [1.5, 2.5] ; mut n : u64 = 0 ; unchecked { s := xs[1..5] ; n = u64(s.len) } ; n + 40 }
+EOF
+  held_program issue1591_w4 42 x86_64 <<'EOF'
+## struct, string and float arrays in range, full, empty at the end
+P := struct { a : u64, b : u64 }
+g := fn(lo : usize, hi : usize) -> u64 { xs := [P(a = 1, b = 2), P(a = 3, b = 4)] ; s := xs[lo..hi] ; e := xs[hi..hi] ; s[0].a + s[1].b + u64(e.len) }
+h := fn(lo : usize, hi : usize) -> u64 { xs := ["ab", "cde", "f"] ; s := xs[lo..hi] ; u64(s[0].len) + u64(s.len) }
+f := fn(lo : usize, hi : usize) -> u64 { xs := [1.5, 2.5] ; s := xs[lo..hi] ; u64(s.len) }
+main := fn() -> u64 { g(0, 2) + h(1, 3) + f(0, 2) + f(2, 2) + 30 }
+EOF
+  held_program issue1591_a 132 x86_64 <<'EOF'
+main := fn() -> i32 {
+  xs : [u64; 3] = [1, 2, 3]
+  s : Slice(u64) = xs[2..5]
+  return i32(s.len) + 42
+}
+EOF
+  held_program issue1591_a 133 aarch64 riscv64 <<'EOF'
+main := fn() -> i32 {
+  xs : [u64; 3] = [1, 2, 3]
+  s : Slice(u64) = xs[2..5]
+  return i32(s.len) + 42
+}
+EOF
+  held_program issue1591_a 134 wasm <<'EOF'
+main := fn() -> i32 {
+  xs : [u64; 3] = [1, 2, 3]
+  s : Slice(u64) = xs[2..5]
+  return i32(s.len) + 42
+}
+EOF
+  held_program issue1591_b 132 x86_64 <<'EOF'
+## runtime hi
+f := fn(hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[1..hi]
+  u64(s.len) + 40
+}
+main := fn() -> u64 { f(4) }
+EOF
+  held_program issue1591_b 133 aarch64 riscv64 <<'EOF'
+## runtime hi
+f := fn(hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[1..hi]
+  u64(s.len) + 40
+}
+main := fn() -> u64 { f(4) }
+EOF
+  held_program issue1591_b 134 wasm <<'EOF'
+## runtime hi
+f := fn(hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[1..hi]
+  u64(s.len) + 40
+}
+main := fn() -> u64 { f(4) }
+EOF
+  held_program issue1591_d 132 x86_64 <<'EOF'
+## lo > hi
+f := fn(lo : usize, hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[lo..hi]
+  if s.len > 3 { return 7 }
+  u64(s.len) + 40
+}
+main := fn() -> u64 { f(2, 1) }
+EOF
+  held_program issue1591_d 133 aarch64 riscv64 <<'EOF'
+## lo > hi
+f := fn(lo : usize, hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[lo..hi]
+  if s.len > 3 { return 7 }
+  u64(s.len) + 40
+}
+main := fn() -> u64 { f(2, 1) }
+EOF
+  held_program issue1591_d 134 wasm <<'EOF'
+## lo > hi
+f := fn(lo : usize, hi : usize) -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  s := xs[lo..hi]
+  if s.len > 3 { return 7 }
+  u64(s.len) + 40
+}
+main := fn() -> u64 { f(2, 1) }
+EOF
+  held_program issue1591_e 132 x86_64 <<'EOF'
+## slice of a slice
+f := fn(s : Slice(u64), hi : usize) -> u64 { t := s[1..hi] ; u64(t.len) + 40 }
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; f(xs[0..2], 3) }
+EOF
+  held_program issue1591_e 133 aarch64 riscv64 <<'EOF'
+## slice of a slice
+f := fn(s : Slice(u64), hi : usize) -> u64 { t := s[1..hi] ; u64(t.len) + 40 }
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; f(xs[0..2], 3) }
+EOF
+  held_program issue1591_e 134 wasm <<'EOF'
+## slice of a slice
+f := fn(s : Slice(u64), hi : usize) -> u64 { t := s[1..hi] ; u64(t.len) + 40 }
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; f(xs[0..2], 3) }
+EOF
+  held_program issue1591_g 132 x86_64 <<'EOF'
+## byte array as argument
+n := fn(s : Slice(u8)) -> u64 { u64(s.len) + 40 }
+main := fn() -> u64 { xs : [u8; 3] = [1, 2, 3] ; n(xs[1..5]) }
+EOF
+  held_program issue1591_g 133 aarch64 riscv64 <<'EOF'
+## byte array as argument
+n := fn(s : Slice(u8)) -> u64 { u64(s.len) + 40 }
+main := fn() -> u64 { xs : [u8; 3] = [1, 2, 3] ; n(xs[1..5]) }
+EOF
+  held_program issue1591_g 134 wasm <<'EOF'
+## byte array as argument
+n := fn(s : Slice(u8)) -> u64 { u64(s.len) + 40 }
+main := fn() -> u64 { xs : [u8; 3] = [1, 2, 3] ; n(xs[1..5]) }
+EOF
+  held_program issue1591_s 132 x86_64 <<'EOF'
+## literal lo above hi
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; s := xs[2..1] ; if s.len > 5 { return 7 } ; 9 }
+EOF
+  held_program issue1591_s 133 aarch64 riscv64 <<'EOF'
+## literal lo above hi
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; s := xs[2..1] ; if s.len > 5 { return 7 } ; 9 }
+EOF
+  held_program issue1591_s 134 wasm <<'EOF'
+## literal lo above hi
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; s := xs[2..1] ; if s.len > 5 { return 7 } ; 9 }
+EOF
+  held_program issue1591_t 132 x86_64 <<'EOF'
+## for over a literal range past the end
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; mut n : u64 = 40 ; for x in xs[1..5] { n += 1 } ; n }
+EOF
+  held_program issue1591_t 133 aarch64 riscv64 <<'EOF'
+## for over a literal range past the end
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; mut n : u64 = 40 ; for x in xs[1..5] { n += 1 } ; n }
+EOF
+  held_program issue1591_t 134 wasm <<'EOF'
+## for over a literal range past the end
+main := fn() -> u64 { xs : [u64; 3] = [1, 2, 3] ; mut n : u64 = 40 ; for x in xs[1..5] { n += 1 } ; n }
+EOF
+  held_program issue1591_u 132 x86_64 <<'EOF'
+## array of structs
+P := struct { a : u64, b : u64 }
+main := fn() -> u64 { xs : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 4)] ; s := xs[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_u 133 aarch64 riscv64 <<'EOF'
+## array of structs
+P := struct { a : u64, b : u64 }
+main := fn() -> u64 { xs : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 4)] ; s := xs[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_u 134 wasm <<'EOF'
+## array of structs
+P := struct { a : u64, b : u64 }
+main := fn() -> u64 { xs : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 4)] ; s := xs[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_v 132 x86_64 <<'EOF'
+## float array, and an inferred array
+main := fn() -> u64 { xs := [1.5, 2.5] ; s := xs[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_v 133 aarch64 riscv64 <<'EOF'
+## float array, and an inferred array
+main := fn() -> u64 { xs := [1.5, 2.5] ; s := xs[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_v 134 wasm <<'EOF'
+## float array, and an inferred array
+main := fn() -> u64 { xs := [1.5, 2.5] ; s := xs[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_w2 132 x86_64 <<'EOF'
+## array of structs, runtime
+P := struct { a : u64, b : u64 }
+g := fn(lo : usize, hi : usize) -> u64 { xs := [P(a = 1, b = 2), P(a = 3, b = 4)] ; s := xs[lo..hi] ; u64(s.len) + 40 }
+main := fn() -> u64 { g(1, 3) }
+EOF
+  held_program issue1591_w2 133 aarch64 riscv64 <<'EOF'
+## array of structs, runtime
+P := struct { a : u64, b : u64 }
+g := fn(lo : usize, hi : usize) -> u64 { xs := [P(a = 1, b = 2), P(a = 3, b = 4)] ; s := xs[lo..hi] ; u64(s.len) + 40 }
+main := fn() -> u64 { g(1, 3) }
+EOF
+  held_program issue1591_w2 134 wasm <<'EOF'
+## array of structs, runtime
+P := struct { a : u64, b : u64 }
+g := fn(lo : usize, hi : usize) -> u64 { xs := [P(a = 1, b = 2), P(a = 3, b = 4)] ; s := xs[lo..hi] ; u64(s.len) + 40 }
+main := fn() -> u64 { g(1, 3) }
+EOF
+  held_program issue1591_w5 132 x86_64 <<'EOF'
+## string array, runtime, passed as an argument
+n := fn(s : Slice(str)) -> u64 { u64(s.len) + 40 }
+g := fn(hi : usize) -> u64 { xs := ["ab", "cde"] ; n(xs[1..hi]) }
+main := fn() -> u64 { g(4) }
+EOF
+  held_program issue1591_w6 132 x86_64 <<'EOF'
+## a view of a view in a function the older emitter builds
+g := fn(hi : usize) -> u64 { xs := [1.5, 2.5, 3.5] ; s := xs[0..2] ; t := s[0..hi] ; u64(t.len) + 40 }
+main := fn() -> u64 { g(3) }
+EOF
+  held_program issue1591_f 132 x86_64 <<'EOF'
+## array field
+P := struct { k : u64, xs : [u64; 3] }
+main := fn() -> u64 { p := P(k = 1, xs = [1, 2, 3]) ; s := p.xs[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_o 132 x86_64 <<'EOF'
+## array field, runtime
+P := struct { k : u64, xs : [u64; 3] }
+f := fn(hi : usize) -> u64 { p := P(k = 1, xs = [1, 2, 3]) ; s := p.xs[1..hi] ; u64(s.len) + 40 }
+main := fn() -> u64 { f(5) }
+EOF
+  held_program issue1591_h 132 x86_64 <<'EOF'
+## array parameter
+f := fn(xs : [u64; 3]) -> u64 { s := xs[1..5] ; u64(s.len) + 40 }
+main := fn() -> u64 { f([1, 2, 3]) }
+EOF
+  held_program issue1591_m 132 x86_64 <<'EOF'
+## array parameter, runtime
+f := fn(xs : [u64; 3], hi : usize) -> u64 { s := xs[1..hi] ; u64(s.len) + 40 }
+main := fn() -> u64 { f([1, 2, 3], 5) }
+EOF
+  held_program issue1591_j 132 x86_64 <<'EOF'
+## mutable global array
+mut G : [u64; 3] = [1, 2, 3]
+main := fn() -> u64 { s := G[1..5] ; u64(s.len) + 40 }
+EOF
+  held_program issue1591_n 132 x86_64 <<'EOF'
+## mutable global array, runtime
+mut G : [u64; 3] = [1, 2, 3]
+f := fn(hi : usize) -> u64 { s := G[1..hi] ; u64(s.len) + 40 }
+main := fn() -> u64 { f(5) }
+EOF
+}
+
 ir_range_slice_above_held_test() {
   local d="$T/ir_range_slice_above_held_test"
   rm -rf "$d"
@@ -17075,6 +18427,14 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
+## #1172, #1402, #1925, #1846, #2442, #1591: values that kept the wrong size, type or bound in one position.
+issue1172_foreign_struct_payload_held_test
+issue1402_ufcs_receiver_type_held_test
+issue1402_refused_at_the_line_held_test
+issue1925_for_over_container_held_test
+issue1846_ambient_allocator_positions_held_test
+issue2442_option_field_from_call_held_test
+issue1591_array_range_bounds_held_test
 ## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
 ## legacy x86_64 emitter checks neither.
 ir_range_slice_above_held_test

@@ -24,6 +24,8 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
+## The array a range views (`src/ir/build/ranges.al`).
+(ib_range_arr, ib_range_elem) := ranges
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -6470,7 +6472,7 @@ ib_variant_sub := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : pt
   Option(IbSub).None
 }
 ## Has struct `[s, s+n)`, at any depth, a field only the result convention takes (`ib_ret_field_words`):
-## a `str`, or a generic enum's instance that is not niche-folded?
+## a `str`, a generic enum's instance that is not niche-folded, or an enum of an aggregate component?
 ib_ret_only_field := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
   di := lower_layout::struct_decl_of(decls, src, s, n)
   if di < 0 { return false }
@@ -6487,6 +6489,12 @@ ib_ret_only_field := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
         if ei >= 0 and not lower_layout::is_niche_folded(src, full.s, full.n) {
           ed : Decl = deref(ib_decl_ptr(decls, usize(ei)))
           if ed.is_generic { return true }
+          mut efc := false
+          eo : Option(IbSt) = ib_enum_named_in(decls, src, a, full.s, full.n, efc)
+          match eo {
+            Some(est) => { if efc or ib_enum_has_agg_comp(decls, src, a, est) { return true } }
+            None => {}
+          }
         }
         if ib_ret_only_field(decls, src, a, full.s, full.n) { return true }
         f = fd.next
@@ -7736,9 +7744,8 @@ ib_nk_admits := fn(nk : IbNk, sg : Sgn) -> bool {
   }
 }
 ## IR-39 (#1786): the cause `ib_struct_image_why` refuses a struct for: its image is not the WORD-tier
-## one, a sub-word scalar sits where `IbNk` does not admit it, a niche-folded field is not one word, or an
-## enum field holds an aggregate or folded component.
-IbImgNo := enum { InImage, InNarrow, InFolded, InEnumAgg }
+## one, a sub-word scalar sits where `IbNk` does not admit it, or a niche-folded field is not one word.
+IbImgNo := enum { InImage, InNarrow, InFolded }
 ## IR-39 (#1786): is the WORD-tier image of struct `st` — the one `lower_layout::field_byte_place` and
 ## `field_words` give, which x86_64's legacy emitter reads and writes — the image the builder lays out?
 ## Field `i` must sit at byte `8 * w`, where `w` is the words of the fields before it, and the struct must
@@ -7751,12 +7758,12 @@ IbImgNo := enum { InImage, InNarrow, InFolded, InEnumAgg }
 ##     `ib_folded_shape` admits; x86_64's legacy literal writes it since #1688's fix;
 ##   - a fixed array of 8-byte kernel scalars (`ib_arr_of`): a word per element;
 ##   - an enum the builder lays out (`ib_enum_named_in`: the tag word, then one word per scalar
-##     component, every component written as its canonical word by `ib_store_comp`), whose components are
-##     scalars — `1 + enum_inst_words` words, legacy x86_64's `field_words`;
+##     component, written as its canonical word by `ib_store_comp`, or an aggregate component's words, #2442)
+##     — `1 + enum_inst_words` words, legacy x86_64's `field_words`;
 ##   - a struct whose own image passes this test with no sub-word scalar: `struct_words` words.
 ## Refused, by name: a sub-word scalar inside a nested aggregate, or a signed one at the top level of a
 ## crossing parameter (an IR-built literal stores it at its own width; #1792 is x86_64's legacy literal
-## dropping an all-narrow child), and an enum whose payload holds an aggregate or a folded component.
+## dropping an all-narrow child).
 ## `pm` picks the parameter family of labels instead of the `deref` one.
 ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk : IbNk, pm : bool) -> Option(Construct) {
   bv : IbB = deref(bp)
@@ -7815,7 +7822,9 @@ ib_agg_child_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl :
         if ib_st_is_folded(bp, sub) {
           if sub.size != 8 { return ib_image_no(pm, IbImgNo.InFolded) }
         } else {
-          if not ib_enum_scalar_comps(bp, a, sub) { return ib_image_no(pm, IbImgNo.InEnumAgg) }
+          ## #2442: an aggregate component takes its words in the payload, as in an enum passed or returned
+          ## alone; measured on x86_64 only, so the function is marked (`ir::fn_folded_comp`).
+          if not ib_enum_scalar_comps(bp, a, sub) { ib_note_folded(bp, true) }
           if sub.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, fsp.s, fsp.n, a)) { return ib_image_no(pm, IbImgNo.InImage) }
         }
       } else {
@@ -7838,14 +7847,12 @@ ib_image_no := fn(pm : bool, why : IbImgNo) -> Option(Construct) {
       IbImgNo.InImage => { return Option(Construct).Some(Construct.CSigParamNestedField) }
       IbImgNo.InNarrow => { return Option(Construct).Some(Construct.CSigParamNestedNarrow) }
       IbImgNo.InFolded => { return Option(Construct).Some(Construct.CSigParamNestedFolded) }
-      IbImgNo.InEnumAgg => { return Option(Construct).Some(Construct.CSigParamNestedEnumAgg) }
     }
   }
   match why {
     IbImgNo.InImage => { Option(Construct).Some(Construct.EDerefNested) }
     IbImgNo.InNarrow => { Option(Construct).Some(Construct.EDerefNestedNarrow) }
     IbImgNo.InFolded => { Option(Construct).Some(Construct.EDerefNestedFolded) }
-    IbImgNo.InEnumAgg => { Option(Construct).Some(Construct.EDerefNestedEnumAgg) }
   }
 }
 ## Is every payload component of enum `st` a kernel scalar (`ib_variant_comp`), at the fixed word place
@@ -8746,8 +8753,7 @@ ib_arr_elem_span := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbSpan) {
   bd : IbBind = ib_lookup(bp, vs, vn)
   match bd {
     BdArrI(xf, xn, xes, xen) => { if xen != 0 { return Option(IbSpan).Some(IbSpan(s = xes, n = xen)) } }
-    ## Not an array parameter's: a range view over one is not built (`ib_view_range`).
-    BdArrRef(qv, qn, qes, qel) => {}
+    BdArrRef(qv, qn, qes, qel) => { if qel != 0 { return Option(IbSpan).Some(IbSpan(s = qes, n = qel)) } }
     BdArr(af, ats, atn) => {}
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
@@ -9454,7 +9460,8 @@ ib_view_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ls : u
 ## A range is built over a whole fixed array local — annotated, or unannotated with a spelled element
 ## (`BdArrI`) — of any kernel-scalar element, at that element's own stride (Types §6.4), with LITERAL
 ## bounds `0 <= lo <= hi <= N`: proved in range, so no sub-slice check is owed (Stdlib appendix §3.5:
-## sub-slicing is bounds-checked). Any other bound, and a range of a view local, is checked (`ib_sub_view`).
+## sub-slicing is bounds-checked), and over an array parameter, field or module array (`ib_range_arr`).
+## Any other bound, and a range of a view local, is checked (`ib_sub_view`).
 ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
   if ib_b_failed(bp) { return Option(IbVObj).None }
   mut got : Option(IbVObj) = Option(IbVObj).None
@@ -9992,23 +9999,20 @@ ib_range_name := fn(b : ptr(Expr)) -> ptr(Expr) {
   }
   b
 }
-## `xs[lo..hi]` over a whole array local, or the pointee of a pointer name (#1835), into a fresh view
-## object (see `ib_view_value`).
+## `b[lo..hi]` over an array (`ib_range_arr`), or the pointee of a pointer name (#1835), into a fresh view
+## object (see `ib_view_value`). A view of an `in` parameter's array is read-only (Types §6.4): the checker
+## refuses a write through it, so the view is over the caller's elements in either direction.
 ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb : ptr(Expr), lo : ptr(Expr), hi : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
-  ## Only a whole array local: a field's run lives in a struct `lower_layout` lays out.
   sb := ib_range_name(rb)
-  if lower_layout::ex_var_nl(sb) == 0 { return Option(IbVObj).None }
   vwo : Option(IbView) = ib_view_place(bp, a, sb)
   match vwo { Some(vwb) => { return ib_view_of_view(bp, a, e, vwb, lo, hi) }; None => {} }
-  mut apo : Option(IbArrAt) = ib_arr_place(bp, a, sb)
-  ## Not over an array parameter (#1626): a view of one is not built yet (a view's writes would need
-  ## the parameter's direction, which the AST keeps since #1632, carried into the view).
-  match apo { Some(pp) => { if not opndk_is_frame(pp.bk) { return Option(IbVObj).None } }; None => {} }
+  mut apo : Option(IbArrAt) = ib_range_arr(bp, a, sb)
   ## #1835: `p[lo..hi]` of a pointer to an array is the pointee's range (Types §6.4, one auto-deref).
   mut ptn : IbSpan = IbSpan(s = 0, n = 0)
   match apo {
     Some(pp) => {}
     None => {
+      if lower_layout::ex_var_nl(sb) == 0 { return Option(IbVObj).None }
       pto : Option(IbSpan) = ib_deref_pointee(bp, a, sb)
       match pto { Some(ps) => { ptn = ps; apo = ib_ptr_arr_at(bp, a, sb, ps) }; None => {} }
     }
@@ -10025,14 +10029,19 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb :
         Some(lx) => { match hiv { Some(hy) => { lits = true; l = lx; u = hy; inr = lx >= 0 and hy >= lx and usize(hy) <= ap.n }; None => {} } }
         None => {}
       }
-      if lits and not inr { return Option(IbVObj).None }
+      ## #1591: a literal range not inside the array is checked as any other (Stdlib appendix §3.5): it traps,
+      ## and inside `unchecked` it is the view it spells. A negative bound is no unsigned index.
+      if lits and not inr {
+        if l < 0 or u < 0 { return Option(IbVObj).None }
+        lits = false
+      }
       ## The element type: the position's when it gives one (checked against the array's below), else
       ## the array local's own.
       mut elo : Option(IbVEl) = want
       match want {
         Some(w0) => {}
         None => {
-          mut eso : Option(IbSpan) = ib_arr_elem_span(bp, sb)
+          mut eso : Option(IbSpan) = ib_range_elem(bp, a, sb)
           if ptn.n != 0 { pes := lower_layout::arr_field_elem_span(ib_b_src(bp), ptn.s, ptn.n); eso = Option(IbSpan).Some(IbSpan(s = pes.s, n = pes.n)) }
           match eso { Some(sp) => { elo = ib_view_elem(bp, a, sp.s, sp.n) }; None => {} }
         }
@@ -12247,7 +12256,10 @@ ib_ret_field_words := fn(decls : ptr(rt::Vec), src : ptr(u8), fd : ast::FieldDec
   eo2 : Option(IbSt) = ib_enum_named_in(decls, src, a, fd.ts, fd.tl, efc)
   match eo2 {
     Some(est) => {
-      if efc or ib_enum_has_agg_comp(decls, src, a, est) { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
+      ## #2442: an aggregate or folded component (`Option(str)`) lies in the field as it does in an enum
+      ## RESULT, which crosses as the same words (`ib_agg_ret`); its narrow words are canonical where the
+      ## payload is written (`ib_sub_canon`). The twins are not measured.
+      if efc or ib_enum_has_agg_comp(decls, src, a, est) { fc = true }
       if lower_layout::is_niche_folded(src, est.s, est.n) {
         if est.size != 8 { return IbAggRet.ArNo(Construct.CSigResultEnumField) }
         fc = true
