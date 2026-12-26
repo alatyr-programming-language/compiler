@@ -68,6 +68,52 @@ pub ir_arith_narrow := fn(be : ptr(Expr)) -> Option(str) {
   if t.bytes == 4 { return Option(str).Some("u32") }
   Option(str).None
 }
+## The bytes of the sub-word integer or `bool` a record names, 0 for every other type. A `deref` in a legacy
+## emitter moves that many: an address may be of an element or a field laid out at its own width (Types §6.4,
+## §3.1), where a whole word takes, or overwrites, the neighbours.
+pub vty_sub_word := fn(t : ir::VTy) -> usize {
+  if (ir::vty_is_int(t) or ir::vty_same(t, ir::vty_bool())) and t.bytes < 8 { return usize(t.bytes) }
+  0
+}
+## The bytes of a place read (`x`, `x.f`, `x[i]`) of a signed sub-word integer, 0 for every other expression.
+## The legacy emitters keep such a value sign-extended in a word; a store through its address writes its own
+## bytes alone, so a read extends it again. A variable no `ptr(…)` names is read as it is: a value outside its
+## type's range stays one a guard sees (Comptime §1.1, #1627).
+pub place_sext_bytes := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
+  t : ir::VTy = ir::sty_get_cur(e)
+  g : ir::Sgn = t.sg
+  if vty_sub_word(t) == 0 or not ir::sgn_eq(g, ir::Sgn.SgS) { return 0 }
+  match deref(e) {
+    Expr::Var(s, n) => { if var_addr_taken(src, s, n) { return vty_sub_word(t) } }
+    Expr::Field | Expr::Index => { return vty_sub_word(t) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Unchecked
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  0
+}
+## Does the source around the read `[s, s+n)`, up to a `}` in the first column on each side (a whole function,
+## or more), write `ptr(name` or `ptr(mut name`? A longer name or a comment may answer yes: a needless
+## extension changes no value in its type's range.
+var_addr_taken := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  end := ast::src_extent()
+  if n == 0 or s >= end or n > end - s { return false }
+  mut p := s
+  while p > 0 and not lower_ctx::slice_scan_has(src, end, p, "\n}") { p -= 1 }
+  p += 1
+  while p < end and not lower_ctx::slice_scan_has(src, end, p, "\n}") {
+    if lower_ctx::slice_scan_has(src, end, p, "ptr(") {
+      mut q := p + 4
+      while lower_ctx::slice_scan_ws(src, end, q) { q += 1 }
+      if lower_ctx::slice_scan_has(src, end, q, "mut ") { q += 4 }
+      while lower_ctx::slice_scan_ws(src, end, q) { q += 1 }
+      if lower_ctx::slice_scan_has(src, end, q, str_at((src + s), n)) { return true }
+    }
+    p += 1
+  }
+  false
+}
 ## #966 — the twins' comparison signedness: the same pair record x86_64's `is_unsigned_cmp` ends with,
 ## `VsNotInt` where no record answers (see `ir::pair_sg_soft`). The caller keeps its shape verdict there.
 pub ir_pair_sg_soft := fn(l : ptr(Expr), r : ptr(Expr), src : ptr(u8)) -> ir::ValSg { ir::pair_sg_soft(l, r, src) }

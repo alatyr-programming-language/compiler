@@ -6530,6 +6530,252 @@ EOF
   held_run_x86 issue2396_known_argument_named_like_parameter 42 "$f"
 }
 
+## #2411 / CT-14 — a constant expression is evaluated over exact integers and only its result is checked
+## against the type of the element it is stored into (Comptime §1.1). A step that does not fit that type
+## (`200 + 100` in a `u8`, `3 - 8` in a `u64`) must not trap, and neither must a negative result; also in a
+## function the legacy emitter takes, as one with an `f64` local.
+issue2411_constant_step_test() {
+  local d="$T/issue2411_constant_step_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2411_constant_step: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+mut G : [u8; 2] = [1, 2]
+lit := fn() -> u64 {
+  a : u8 = 9
+  t := [a, 200 + 100 - 258]
+  u64(t[1])
+}
+wide := fn() -> u64 {
+  a : i32 = 9
+  t := [a, 100000 * 100000 / 1000000000 + 32]
+  if t[1] != 42 { return 0 }
+  42
+}
+cell := fn() -> u64 {
+  G[1] = 200 + 100 - 258
+  u64(G[1])
+}
+view := fn() -> u64 {
+  mut xs : [u8; 2] = [1, 2]
+  s := xs[0..2]
+  s[1] = 200 + 100 - 258
+  u64(xs[1])
+}
+branch := fn(c : bool) -> u64 {
+  mut xs : [u8; 2] = [1, 2]
+  xs[1] = if c { 200 + 100 - 258 } else { 7 }
+  u64(xs[1])
+}
+low := fn() -> u64 {
+  mut xs : [u8; 2] = [1, 2]
+  xs[1] = 3 - 8 + 47
+  u64(xs[1])
+}
+store := fn() -> u64 {
+  z : f64 = 1.0
+  mut xs : [u8; 2] = [1, 2]
+  xs[1] = 200 + 100 - 258
+  if z > 2.0 { return 0 }
+  u64(xs[1])
+}
+part := fn() -> u64 {
+  z : f64 = 1.0
+  mut t : (u8, u8) = (1, 2)
+  t.0 = 200 + 100 - 258
+  if z > 2.0 { return 0 }
+  u64(t.0)
+}
+pair := fn() -> u64 {
+  z : f64 = 1.0
+  t : (u8, i64) = (200 + 100 - 258, 2)
+  if z > 2.0 { return 0 }
+  u64(t.0)
+}
+Two := struct { a : u8, b : u8 }
+field := fn() -> u64 {
+  z : f64 = 1.0
+  s := Two(a = 1, b = 200 + 100 - 258)
+  if z > 2.0 { return 0 }
+  u64(s.b)
+}
+result := fn() -> u8 {
+  z : f64 = 1.0
+  if z > 2.0 { return 0 }
+  200 + 100 - 258
+}
+main := fn() -> u64 {
+  if lit() != 42 { return 1 }
+  if wide() != 42 { return 2 }
+  if cell() != 42 { return 3 }
+  if view() != 42 { return 4 }
+  if branch(true) != 42 { return 5 }
+  if low() != 42 { return 6 }
+  if store() != 42 { return 7 }
+  if part() != 42 { return 8 }
+  if pair() != 42 { return 9 }
+  ## the parent trapped in these two
+  if field() != 42 { return 10 }
+  if result() != 42 { return 11 }
+  if converted() != 42 { return 12 }
+  if negative() != 42 { return 13 }
+  if placed() != 42 { return 14 }
+  if element() != 42 { return 15 }
+  return 42
+}
+converted := fn() -> u64 {
+  if u64(3 - 8 + 47) != 42 { return 1 }
+  if u8(3 - 8 + 47) != 42 { return 2 }
+  if usize(8 - 16 + 50) != 42 { return 3 }
+  x := i8(100 - 228)
+  if x != -128 { return 4 }
+  w : u16 = 60000 + 10000 - 69958
+  if w != 42 { return 5 }
+  big : i32 = 2147483647 + 1 - 2147483606
+  if big != 42 { return 6 }
+  42
+}
+negative := fn() -> u64 {
+  z : f64 = 1.0
+  y : i8 = 100 - 142
+  m : i8 = 100 - 228
+  if z > 2.0 or y != -42 or m != -128 { return 1 }
+  if back() != -42 { return 2 }
+  if not least(100 - 228) { return 3 }
+  42
+}
+back := fn() -> i8 {
+  z : f64 = 1.0
+  if z > 2.0 { return 0 }
+  100 - 142
+}
+least := fn(v : i8) -> bool {
+  z : f64 = 1.0
+  if z > 2.0 { return false }
+  v == 100 - 228
+}
+S := struct { v : i8 }
+placed := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 1 }
+  s := S(v = 100 - 228)
+  if s.v != -128 { return 2 }
+  mut m : i8 = 0
+  m = 100 - 142
+  if m != -42 { return 3 }
+  m += 100 - 142 + 50
+  if m != -34 { return 4 }
+  xs : [i8; 2] = [1, 100 - 228]
+  if xs[1] != -128 { return 5 }
+  b : i8 = if z < 2.0 { 100 - 142 } else { 7 }
+  if b != -42 { return 6 }
+  42
+}
+element := fn() -> u64 {
+  a : i8 = 9
+  t := [a, 100 - 142]
+  if t[1] == -42 { 42 } else { 1 }
+}
+EOF
+  held_run_x86 issue2411_constant_step 42 "$d/p.al"
+}
+
+## Epic #1992 / Types §6.4 — a pointer into an array or a tuple of one-byte elements, handed to a function of
+## the legacy emitter: `deref` of a parameter moves the pointee's width, so the reader does not take the
+## neighbours of an element for its high bytes, and the owner keeps the layout of its type. A `bool` array is
+## stepped by one byte through its address.
+issue1992_narrow_address_test() {
+  local d="$T/issue1992_narrow_address_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1992_narrow_address: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+rd := fn(r : ptr(u8)) -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if deref(r) != 1 { 1 } else { 42 }
+}
+rb := fn(r : ptr(bool)) -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if deref(r) { 1 } else { 42 }
+}
+bytes := fn() -> u64 {
+  q : (u8, u8) = (1, 2)
+  rd(unchecked bitcast(ptr(u8), ptr(q)))
+}
+signed := fn() -> u64 {
+  q : (i8, i8) = (1, 2)
+  rd(unchecked bitcast(ptr(u8), ptr(q)))
+}
+flags := fn() -> u64 {
+  q : (bool, bool) = (false, true)
+  rb(unchecked bitcast(ptr(bool), ptr(q)))
+}
+loop_flags := fn() -> u64 {
+  q : [bool; 2] = [false, true]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 2 { return 2 }
+  rb(unchecked bitcast(ptr(bool), ptr(q)))
+}
+ri := fn(r : ptr(i8), k : i8) -> bool {
+  z : f64 = 1.0
+  if z > 2.0 { return false }
+  deref(r) == k
+}
+wr := fn(n : u64, r : ptr(mut u8), v : u8) {
+  z : f64 = 1.0
+  if z > 2.0 or n == 0 { return }
+  deref(r) = v
+}
+loop_bytes := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 2 { return 2 }
+  rd(unchecked bitcast(ptr(u8), ptr(q)))
+}
+loop_signed := fn() -> u64 {
+  q := [i8(-1), i8(2)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  s : i8 = -7
+  if n != 2 or not ri(ptr(s), -7) { return 2 }
+  if ri(unchecked bitcast(ptr(i8), ptr(q)), -1) { 42 } else { 1 }
+}
+written := fn() -> u64 {
+  mut q := [u8(1), u8(2), u8(3)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  wr(n, unchecked bitcast(ptr(mut u8), ptr(mut q)), 37)
+  u64(q[0]) + u64(q[1]) + u64(q[2])
+}
+stepped := fn() -> u64 {
+  q : [bool; 8] = [true; 8]
+  h := unchecked bitcast(usize, ptr(q))
+  mut c : u64 = 34
+  mut i : usize = 0
+  while i < 8 {
+    r : ptr(bool) = unchecked bitcast(ptr(bool), h + i)
+    if deref(r) { c += 1 }
+    i += 1
+  }
+  c
+}
+main := fn() -> u64 {
+  if bytes() != 42 { return 1 }
+  if signed() != 42 { return 2 }
+  if flags() != 42 { return 3 }
+  if loop_flags() != 42 { return 4 }
+  if loop_bytes() != 42 { return 5 }
+  if loop_signed() != 42 { return 6 }
+  if written() != 42 { return 7 }
+  if stepped() != 42 { return 8 }
+  return 42
+}
+EOF
+  held_run_x86 issue1992_narrow_address 42 "$d/p.al"
+}
+
 ## Issue #516 / Tooling §4 with Modules §3 and §6.1 — a manifest-LESS invocation makes the FIRST
 ## listed file the synthesized package's ROOT module and EXCLUDES it from module-path scanning, "so it
 ## is not also a module by its own stem" (spec `b4e7979`, `spec/120-tooling.md:404`-`:408`; Manifest
@@ -7059,6 +7305,1690 @@ ir_try_agg_payload_mismatch_test() {
     '}' > "$d/nested_option_mismatch.al"
   local E2E_TEST="$d"
   build_reject_has nested_option_mismatch "multi-word Ok payload"
+}
+
+## The programs below are held here and not in test/: the legacy x86_64 emitter answers them wrongly or
+## refuses them, and scripts/ir_diff.sh compares every program of test/ on both emitters.
+deref_store_branch_held_test() {
+  local d="$T/deref_store_branch_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL deref_store_branch_held_test: scratch"; fail=1; return; }
+  cat > "$d/deref_store_branch.al" <<'EOF'
+Rec := struct { a : u64, b : u64 }
+pick := fn(c : bool) -> u64 {
+  mut r := Rec(a = 7, b = 7)
+  p := unchecked bitcast(ptr(mut Rec), ptr(mut r))
+  deref(p) = if c { Rec(a = 30, b = 12) } else { Rec(a = 1, b = 2) }
+  return deref(p).a + deref(p).b
+}
+main := fn() -> u64 {
+  if pick(false) != 3 { return 1 }
+  return pick(true)
+}
+EOF
+  local E2E_TEST="$d"
+  run deref_store_branch 42
+  legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
+}
+ir_inst_enum_struct_held_test() {
+  local d="$T/ir_inst_enum_struct_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_inst_enum_struct_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_inst_enum_struct.al" <<'EOF'
+## #1994: a generic instance whose signature applies a generic enum to its type parameters (`Option(T)`,
+## `Result(T, E)`) is built by the shared IR when a type argument is a struct or enum that is the only type
+## of its name, besides the scalar names of `test/ir_inst_enum_app.al` (docs/ir.md §7.2, slice 4).
+##   * `fail(F)`, `fail(A)`: a `Result(T, E1)` whose success type is a struct, built as an error;
+##   * `wrap(F)`, `wrap(A)`: `Option(T).Some(v)` over a one-field `i32` struct and a two-word one, the
+##     latter an enum result of three words;
+##   * the results are passed straight on as arguments. On the parent `wrap(A, …)` passed to `ra` lost a
+##     field (#2264): this program answered 5;
+##   * `wrap(W)` over a six-word struct answers seven words, the widest enum the x86_64 result registers
+##     carry; eight and more is test/issue1324_inst_app_wide.al;
+##   * `lge` holds a float local, so it stays legacy and reads an IR-built instance's result.
+## Each check answers its own code; 42 when all hold.
+## expect: run 42
+E1 := enum { Nope, Other(i32) }
+F := struct { fd : i32 }
+A := struct { fd : usize, x : i64 }
+W := struct { a : i64, b : i64, c : i64, d : i64, e : i64, f : i64 }
+fail := fn(T : type, e : i32) -> Result(T, E1) {
+  if e == 0 { return Result(T, E1).Err(E1.Nope) }
+  Result(T, E1).Err(E1.Other(e))
+}
+wrap := fn(T : type, v : T) -> Option(T) { Option(T).Some(v) }
+ge := fn(r : Result(F, E1)) -> i32 {
+  match r { Ok(f) => { f.fd }; Err(e) => { match e { Nope => { 1 }; Other(c) => { c } } } }
+}
+lge := fn(r : Result(F, E1)) -> i32 {
+  x : f64 = 1.0
+  match r { Ok(f) => { f.fd }; Err(e) => { match e { Nope => { 1 }; Other(c) => { c } } } }
+}
+ga := fn(r : Result(A, E1)) -> i64 {
+  match r { Ok(f) => { f.x }; Err(e) => { match e { Nope => { 1 }; Other(c) => { i64(c) } } } }
+}
+rf := fn(o : Option(F)) -> i32 { match o { Some(f) => { f.fd }; None => { 0 } } }
+ra := fn(o : Option(A)) -> i64 { match o { Some(f) => { f.x + i64(f.fd) }; None => { 0 } } }
+rw := fn(o : Option(W)) -> i64 {
+  match o { Some(w) => { w.a + 10 * w.b + 100 * w.c + 1000 * w.d + 10000 * w.e + 100000 * w.f }; None => { 0 } }
+}
+main := fn() -> i32 {
+  if ge(fail(F, -7)) != -7 { return 1 }
+  if ge(fail(F, 0)) != 1 { return 2 }
+  if lge(fail(F, -7)) != -7 { return 3 }
+  if rf(wrap(F, F(fd = -4))) != -4 { return 4 }
+  if ra(wrap(A, A(fd = 5, x = -9))) != -4 { return 5 }
+  if ga(fail(A, -8)) != -8 { return 6 }
+  w := W(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6)
+  if rw(wrap(W, w)) != 654321 { return 7 }
+  ow := wrap(W, w)
+  if rw(ow) != 654321 { return 8 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_inst_enum_struct 42
+  check_ir_took ir_inst_enum_struct ge ga rf ra main fail__ir_inst_enum_struct__F fail__ir_inst_enum_struct__A wrap__ir_inst_enum_struct__F wrap__ir_inst_enum_struct__A rw wrap__ir_inst_enum_struct__W
+}
+
+ir_omitted_targs_held_test() {
+  local d="$T/ir_omitted_targs_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_omitted_targs_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_omitted_targs.al" <<'EOF'
+## A generic call that leaves out its type arguments (Functions §2.4), in the shared IR: the type arguments
+## are read off the first value argument's type, for a method on a call result, on a local and in the prefix
+## spelling, over one, two and a struct type argument.
+Pair := struct { a : u64, b : u64 }
+Got := fn(T : type, E : type) -> type { return enum { Good(T), Bad(E) } }
+May := fn(T : type) -> type { return enum { Has(T), Not } }
+keep := fn(T : type, E : type, self : Got(T, E), other : T) -> T {
+  match self { Good(v) => v; Bad(e) => other }
+}
+or_else := fn(T : type, self : May(T), other : T) -> T {
+  match self { Has(v) => { return v }; Not => { return other } }
+}
+code := fn(T : type, E : type, self : Got(T, E), base : E) -> E {
+  match self { Good(v) => base; Bad(e) => e }
+}
+try_div := fn(x : u64, y : u64) -> Got(u64, u8) {
+  if y == 0 { return Got.Bad(7) }
+  Got.Good(x / y)
+}
+swap := fn(p : Pair) -> May(Pair) { May.Has(Pair(a = p.b, b = p.a)) }
+main := fn() -> u64 {
+  a := try_div(60, 3).keep(1)            ## 20
+  r := try_div(1, 0)
+  b := keep(r, 5)                        ## 5
+  c := u64(r.code(1))                    ## 7
+  q := swap(Pair(a = 4, b = 6)).or_else(Pair(a = 0, b = 0))
+  a + b + c + q.a + q.b                  ## 20 + 5 + 7 + 6 + 4
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_omitted_targs 42
+  check_ir_took ir_omitted_targs main keep__u64__u8 code__u64__u8 or_else__ir_omitted_targs__Pair
+}
+
+## #986: the value of `<call>.expect(m)` over a two-word struct, passed straight as an argument. The shared
+## IR builds it (#1994); the legacy emitter delivers one word there and refuses instead.
+issue986_expect_value_arg_held_test() {
+  local d="$T/issue986_expect_value_arg_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue986_expect_value_arg_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue986_expect_value_arg.al" <<'EOF'
+S := struct { a : u64, b : u64 }
+mk := fn() -> Result(S, u64) { return Result(S, u64).Ok(S(a = 1, b = 41)) }
+sum := fn(s : S) -> u64 { return s.a + s.b }
+main := fn() -> u64 {
+  return sum(mk().expect("s"))
+}
+EOF
+  local E2E_TEST="$d"
+  run issue986_expect_value_arg 42
+  legacy_reject_has issue986_expect_value_arg "only one word would arrive (#986)"
+}
+
+ir_view_of_str_oob_held_test() {
+  local d="$T/ir_view_of_str_oob_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_of_str_oob_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_of_str_oob.al" <<'EOF'
+## Types §6.4: an index into a `Slice(str)` past its length traps, as any view index does. The legacy
+## x86_64 emitter read the pair behind the view instead and went on.
+f := fn(v : Slice(str)) -> u64 {
+  mut i : usize = 3
+  s := v[i]
+  u64(s.len)
+}
+main := fn() -> u64 {
+  mut words : [usize; 6] = [0, 1, 0, 1, 0, 1]
+  a := "a"
+  words[0] = unchecked bitcast(usize, a.ptr)
+  words[2] = words[0]
+  words[4] = words[0]
+  f(Slice(str)(ptr = unchecked bitcast(ptr(str), unchecked bitcast(usize, ptr(mut words))), len = 3))
+}
+## expect: trap
+EOF
+  local E2E_TEST="$d"
+  run_x86_trap ir_view_of_str_oob 132
+}
+
+ir_try_field_held_test() {
+  local d="$T/ir_try_field_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_try_field_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_try_field.al" <<'EOF'
+## #1863 shape (d): a field read off `f(…)?` (Errors §2, Types §6). The shared IR refused the function as
+## `expr Field`; the legacy x86_64 emitter then read `mk(x)?.p.y` as another field. The success payload is a
+## struct in a frame object of its own, and its field is read there; an error leaves before the read.
+P := struct { x : u64, y : u64 }
+S := struct { a : u64, p : P }
+E := enum { Bad }
+mk := fn(x : u64) -> Result(S, E) {
+  if x == 0 { return Result(S, E).Err(E.Bad) }
+  Result(S, E).Ok(S(a = x, p = P(x = x + 1, y = x + 2)))
+}
+mo := fn(x : u64) -> Option(P) {
+  if x == 0 { return Option(P).None }
+  Option(P).Some(P(x = x, y = x * 2))
+}
+first := fn(x : u64) -> Result(u64, E) {
+  n := mk(x)?.a
+  Result(u64, E).Ok(n)
+}
+inner := fn(x : u64) -> Result(u64, E) {
+  n := mk(x)?.p.y
+  Result(u64, E).Ok(n)
+}
+opt := fn(x : u64) -> Option(u64) {
+  Option(u64).Some(mo(x)?.y + mo(x + 1)?.x)
+}
+code := fn(r : Result(u64, E)) -> u64 {
+  match r { Ok(v) => { v }; Err(e) => { 100 } }
+}
+ocode := fn(r : Option(u64)) -> u64 {
+  match r { Some(v) => { v }; None => { 100 } }
+}
+main := fn() -> u64 {
+  if code(first(7)) != 7 { return 1 }
+  if code(first(0)) != 100 { return 2 }
+  if code(inner(7)) != 9 { return 3 }
+  if code(inner(0)) != 100 { return 4 }
+  if ocode(opt(5)) != 16 { return 5 }
+  if ocode(opt(0)) != 100 { return 6 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_try_field 42
+  check_ir_took ir_try_field first inner opt main
+}
+
+try_multiword_value_held_test() {
+  local d="$T/try_multiword_value_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL try_multiword_value_held_test: scratch"; fail=1; return; }
+  cat > "$d/try_multiword_value.al" <<'EOF'
+## Issue #752: the value of `?` over a multi-word success payload where a by-value struct argument is due.
+## The shared IR takes the payload into an object of its own and passes that (#1863). The legacy x86_64
+## emitter can pass one word only, so it refuses the program.
+T := struct { k : u64, a : u64, b : u64 }
+f := fn(n : u64) -> Result(T, u64) { Result(T, u64).Ok(T(k = n, a = 20, b = 22)) }
+use := fn(t : T) -> u64 { t.a + t.b }
+g := fn() -> Result(u64, u64) { Result(u64, u64).Ok(use(f(1)?)) }
+main := fn() -> u64 {
+  match g() { Result::Ok(v) => { return v } Result::Err(e) => { return 1 } }
+  0
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run try_multiword_value 42
+  legacy_reject_has try_multiword_value "multi-word Ok payload"
+}
+
+ir_ptr_narrow_store_held_test() {
+  local d="$T/ir_ptr_narrow_store_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_ptr_narrow_store_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_ptr_narrow_store.al" <<'EOF'
+## #549 (Memory §1.6 "Store"): `deref(p) = v` through a pointer to a type narrower than a word writes that
+## type's bytes and no others. The legacy x86_64 emitter writes a whole word, so the neighbours of the byte
+## were lost; the shared IR refused the store. The targets are an array element, a struct field and a part
+## of a word, each with neighbours to check, and a local, which a legacy caller reads back as a whole word.
+S := struct { h : [u8; 2], a : u8, b : u8, c : u16, d : u16, e : u32, f : u32 }
+w8 := fn(p : ptr(mut u8), v : u8) { deref(p) = v }
+w16 := fn(p : ptr(mut u16), v : u16) { deref(p) = v }
+w32 := fn(p : ptr(mut u32), v : u32) { deref(p) = v }
+wb := fn(p : ptr(mut bool), v : bool) { deref(p) = v }
+part := fn() -> u64 {
+  mut w : u64 = 0x1111111111111111
+  w8(unchecked bitcast(ptr(mut u8), ptr(mut w)), 0x22)
+  if w != 0x1111111111111122 { return 1 }
+  w16(unchecked bitcast(ptr(mut u16), ptr(mut w)), 0x3333)
+  if w != 0x1111111111113333 { return 2 }
+  w32(unchecked bitcast(ptr(mut u32), ptr(mut w)), 0x44444444)
+  if w != 0x1111111144444444 { return 3 }
+  0
+}
+elem := fn() -> u64 {
+  mut b : [u8; 4] = [1, 2, 3, 4]
+  w8(ptr(mut b[1]), 9)
+  if b[0] != 1 or b[1] != 9 or b[2] != 3 or b[3] != 4 { return 1 }
+  0
+}
+field := fn() -> u64 {
+  mut s := S(h = [1, 2], a = 3, b = 4, c = 5, d = 6, e = 7, f = 8)
+  w8(ptr(mut s.a), 90)
+  w16(ptr(mut s.c), 900)
+  w32(ptr(mut s.e), 90000)
+  if s.a != 90 or s.b != 4 { return 1 }
+  if s.c != 900 or s.d != 6 { return 2 }
+  if s.e != 90000 or s.f != 8 { return 3 }
+  0
+}
+local := fn(x : u64) -> u64 {
+  mut a : u8 = 200
+  w8(ptr(mut a), 5)
+  if u64(a) != 5 { return 1 }
+  mut c : u16 = 60000
+  w16(ptr(mut c), 7)
+  if u64(c) != 7 { return 2 }
+  mut d : u32 = 4000000000
+  w32(ptr(mut d), 9)
+  if u64(d) != 9 { return 3 }
+  mut t : bool = false
+  wb(ptr(mut t), true)
+  if not t { return 4 }
+  mut u : u8 = unchecked u8(x)
+  w8(ptr(mut u), 6)
+  if u64(u) != 6 { return 5 }
+  0
+}
+main := fn() -> u64 {
+  if part() != 0 { return part() }
+  if elem() != 0 { return 10 + elem() }
+  if field() != 0 { return 20 + field() }
+  if local(60001) != 0 { return 30 + local(60001) }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_ptr_narrow_store 42
+  check_ir_took ir_ptr_narrow_store w8 w16 w32 wb part main
+  ir_cross ir_ptr_narrow_store 42 local elem field
+}
+
+ir_range_slice_above_held_test() {
+  local d="$T/ir_range_slice_above_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_range_slice_above_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_range_slice_above.al" <<'EOF'
+## #2359 (Stdlib appendix §3.5): a range slice of a view above the length traps.
+cut := fn(v : Slice(u64), lo : usize, hi : usize) -> u64 {
+  w := v[lo..hi]
+  u64(w.len)
+}
+main := fn() -> u64 {
+  a : [u64; 4] = [1, 2, 3, 4]
+  cut(a[0..4], 1, 5)
+}
+## expect: trap
+EOF
+  local E2E_TEST="$d"
+  run_x86_trap ir_range_slice_above 132
+}
+
+ir_range_slice_crossed_held_test() {
+  local d="$T/ir_range_slice_crossed_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_range_slice_crossed_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_range_slice_crossed.al" <<'EOF'
+## #2359 (Stdlib appendix §3.5): a range slice of a view with the bounds crossed traps.
+cut := fn(v : Slice(u64), lo : usize, hi : usize) -> u64 {
+  w := v[lo..hi]
+  u64(w.len)
+}
+main := fn() -> u64 {
+  a : [u64; 4] = [1, 2, 3, 4]
+  cut(a[0..4], 3, 2)
+}
+## expect: trap
+EOF
+  local E2E_TEST="$d"
+  run_x86_trap ir_range_slice_crossed 132
+}
+
+ir_enum_view_payload_held_test() {
+  local d="$T/ir_enum_view_payload_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_enum_view_payload_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_enum_view_payload.al" <<'EOF'
+## #2358 (Types §6.2, §7): an enum whose payload is a view other than `str`, `Option(Slice(u8))` and
+## `Result(Slice(u64), E)`. The payload is the view's `{ptr, len}` pair. The shared IR refused every function
+## that takes, returns, builds or matches such an enum. 42 when each check holds, with every function on the
+## IR and with a reader left on the legacy emitter.
+E := enum { Bad, Code(u64) }
+tail := fn(v : Slice(u8), n : usize) -> Option(Slice(u8)) {
+  if n > v.len { return Option(Slice(u8)).None }
+  Option(Slice(u8)).Some(v[n..v.len])
+}
+words := fn(v : Slice(u64), n : usize) -> Result(Slice(u64), E) {
+  if n > v.len { return Result(Slice(u64), E).Err(E.Code(u64(n))) }
+  w := v[0..n]
+  Result(Slice(u64), E).Ok(w)
+}
+sum := fn(o : Option(Slice(u8))) -> u64 {
+  match o {
+    Some(s) => {
+      mut t : u64 = 0
+      mut i : usize = 0
+      while i < s.len {
+        t = t + u64(s[i])
+        i = i + 1
+      }
+      t * 10 + u64(s.len)
+    }
+    None => { 7 }
+  }
+}
+wsum := fn(r : Result(Slice(u64), E)) -> u64 {
+  match r {
+    Ok(s) => { s[0] * 10 + s[s.len - 1] + u64(s.len) }
+    Err(e) => { match e { Bad => { 1 }; Code(c) => { 100 + c } } }
+  }
+}
+main := fn() -> u64 {
+  b : [u8; 4] = [1, 2, 3, 4]
+  w : [u64; 3] = [5, 6, 7]
+  if sum(tail(b[0..4], 1)) != 93 { return 1 }
+  if sum(tail(b[0..4], 5)) != 7 { return 2 }
+  o := tail(b[0..4], 3)
+  if sum(o) != 41 { return 3 }
+  if wsum(words(w[0..3], 2)) != 58 { return 4 }
+  if wsum(words(w[0..3], 9)) != 109 { return 5 }
+  r := words(w[0..3], 3)
+  if wsum(r) != 60 { return 6 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run ir_enum_view_payload 42
+  check_ir_took ir_enum_view_payload words wsum main
+  ir_cross ir_enum_view_payload 42 wsum
+  ir_cross ir_enum_view_payload 42 tail
+  ir_cross ir_enum_view_payload 42 sum
+}
+
+## An instance that takes such an enum, by value or as its type argument, is emitted by the legacy path, so the
+## call must keep its caller there too: the two sides read the payload at different strides.
+ir_view_payload_inst_held_test() {
+  local d="$T/ir_view_payload_inst_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_payload_inst_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_payload_inst.al" <<'EOF'
+pick := fn(T : type, v : T, o : Option(Slice(u8))) -> u64 {
+  match o { Some(s) => { return u64(s[2]) + u64(v) }
+    None => { return 1 } }
+}
+own := fn(T : type, v : T, k : u64) -> u64 {
+  match v { Some(s) => { return u64(s[1]) + k }
+    None => { return 1 } }
+}
+by_type := fn() -> u64 {
+  a : [u8; 6] = [1, 2, 3, 4, 5, 6]
+  own(Option(Slice(u8)), Option(Slice(u8)).Some(a[0..6]), 20)
+}
+main := fn() -> u64 {
+  a : [u8; 6] = [1, 2, 3, 4, 5, 6]
+  pick(u64, 17, Option(Slice(u8)).Some(a[0..6])) + by_type()
+}
+EOF
+  local E2E_TEST="$d" sel
+  run ir_view_payload_inst 42
+  "$CC" x86-ir "$d/ir_view_payload_inst.al" > "$d/ir_view_payload_inst.s" 2>/dev/null
+  sel=" $(_ir_selected_names "$d/ir_view_payload_inst.s" ir_view_payload_inst__)"
+  case "$sel" in
+    *" main "*|*" by_type "*) echo "FAIL ir_view_payload_inst: an IR-built caller of a legacy instance that takes a narrow view:$sel"; fail=1 ;;
+    *) echo "ok   ir_view_payload_inst: callers of a legacy instance that takes a narrow view stay legacy" ;;
+  esac
+}
+
+## #1212 — a DIRECT `match` on `alloc::vec::get` through a type alias of a three-word struct. The shared IR
+## builds it; the legacy x86_64 emitter refuses it at the call and names what it refuses, so the program is
+## held here: `scripts/ir_diff.sh` compares both emitters over `test/`.
+issue1212_alias_vec_get_direct_held_test() {
+  local d="$T/issue1212_alias_vec_get_direct_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1212_alias_vec_get_direct_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue1212_alias_vec_get_direct.al" <<'EOF'
+Thread := std::thread::Thread
+
+main := fn() -> u64 {
+  match std::os::arena(65536) {
+    Ok(osa) => {
+      mut ar := std::os::region(ptr(osa))
+      mut v := alloc::vec::with_capacity(Thread, ptr(mut ar), 4)
+      r0 := alloc::vec::push(Thread, v, Thread(ctid_addr = 1, stack_base = 2, stack_len = 3))
+      match alloc::vec::get(Thread, ptr(v), 0) {
+        Some(t) => { if u64(t.stack_len) != 3 { return 3 } }
+        None => { return 2 }
+      }
+      42
+    }
+    Err(_) => { 1 }
+  }
+}
+EOF
+  local E2E_TEST="$d"
+  run_x86 issue1212_alias_vec_get_direct 42
+  legacy_reject_has issue1212_alias_vec_get_direct "truncates the scrutinee to its first word"
+}
+
+issue2367_first_arm_false_held_test() {
+  local d="$T/issue2367_first_arm_false_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2367_first_arm_false_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2367_first_arm_false.al" <<'EOF'
+## Comptime §8.2: the condition of a `comptime if` is the value of the arm its `match` selects. The legacy
+## emitters ask only whether the first arm matches, so a first arm of `false` picks the other branch (#2367).
+S := struct { a : u64 }
+other := fn(T : type, v : T) -> u64 {
+  comptime if (match typeinfo(T) { Struct(_) => false; _ => true }) { return 1 } else { return 2 }
+}
+scalar := fn(T : type, v : T) -> u64 {
+  comptime if (match typeinfo(T) { Scalar(_) => false; _ => true }) { return 1 } else { return 2 }
+}
+neither := fn(T : type, v : T) -> u64 {
+  comptime if not (match typeinfo(T) { Struct(_) => false; _ => true }) or (match typeinfo(T) { Enum(_) => true; _ => false }) { return 1 } else { return 2 }
+}
+main := fn() -> u64 {
+  if other(u16, 3) != 1 { return 1 }
+  if other(S, S(a = 1)) != 2 { return 2 }
+  if scalar(u16, 3) != 2 { return 3 }
+  if scalar(S, S(a = 1)) != 1 { return 4 }
+  if neither(u16, 3) != 2 { return 5 }
+  if neither(S, S(a = 1)) != 1 { return 6 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2367_first_arm_false 42
+  check_ir_took issue2367_first_arm_false main other__u16 scalar__u16 neither__u16
+}
+
+issue2373_member_name_held_test() {
+  local d="$T/issue2373_member_name_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2373_member_name_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2373_member_name.al" <<'EOF'
+## Comptime §8.3: `f.name` in a `comptime for` is the member's name, in a local, a comparison and an argument.
+## The legacy x86_64 emitter reads it as an empty `str` (#2373).
+P := struct { x : u64, y : u64, neg : i64, k : u64 }
+E := enum { A, B(u64), Cd }
+len_of := fn(s : str) -> u64 { u64(s.len) }
+names := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  mut first := true
+  comptime for f in typeinfo(T).fields {
+    if not first { r = r * 10 }
+    first = false
+    n : str = f.name
+    r = r + n.len
+    if n == "neg" { r = r + 5 }
+  }
+  r
+}
+args := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    r = r * 10 + len_of(f.name)
+    if f.name == "k" { r = r + 1 }
+  }
+  r
+}
+variants := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for w in typeinfo(T).variants {
+    n : str = w.name
+    r = r * 10 + n.len
+  }
+  r
+}
+main := fn() -> u64 {
+  p := P(x = 7, y = 20, neg = -4, k = 1)
+  if names(P, p) != 1181 { return 1 }
+  if args(P, p) != 1132 { return 2 }
+  if variants(E, E.B(1)) != 112 { return 3 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2373_member_name 42
+  check_ir_took issue2373_member_name main names__issue2373_member_name__P args__issue2373_member_name__P variants__issue2373_member_name__E
+}
+issue2371_nested_comptime_for_held_test() {
+  local d="$T/issue2371_nested_comptime_for_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2371_nested_comptime_for_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2371_nested_comptime_for.al" <<'EOF'
+## Comptime §8.3: a `comptime for` inside another one leaves the outer variable at its own member. The legacy
+## x86_64 emitter reads it as the inner one (#2371).
+In := struct { a : u64, b : u64 }
+Out := struct { p : In, n : u64 }
+pairs := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime for g in typeinfo(T).fields {
+      if f.name == g.name { r = r * 10 + v.(f) } else { r = r * 10 + v.(f) + v.(g) }
+    }
+  }
+  r
+}
+hidden := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime for f in typeinfo(T).fields { r = r * 10 + v.(f) }
+    r = r * 10 + v.(f) + 5
+  }
+  r
+}
+main := fn() -> u64 {
+  if pairs(In, In(a = 1, b = 2)) != 1332 { return 1 }
+  if hidden(In, In(a = 1, b = 2)) != 126127 { return 2 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2371_nested_comptime_for 42
+  check_ir_took issue2371_nested_comptime_for main pairs__issue2371_nested_comptime_for__In hidden__issue2371_nested_comptime_for__In
+}
+ir_inline_instance_no_call_held_test() {
+  if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
+    echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
+  fi
+}
+ir_call_namesake_arity_derived_held_test() {
+  "$CC" x86-ir "$E2E_TEST/ir_call_namesake_arity.al" > "$T/ir_call_namesake_arity.s" 2>/dev/null
+  case " $(_ir_selected_names "$T/ir_call_namesake_arity.s" base__derive__)" in
+    *" eq__ir_call_namesake_arity__Out "*) echo "ok   ir_call_namesake_arity(ir-took): the derived eq selected from the shared IR on x86_64" ;;
+    *) echo "FAIL ir_call_namesake_arity(ir-took): the derived eq not selected from the IR"; fail=1 ;;
+  esac
+}
+narrow_pointer_owners_held_test() {
+  local d="$T/narrow_pointer_owners_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_pointer_owners_held_test: scratch"; fail=1; return; }
+  cat > "$d/narrow_pointer_owners.al" <<'EOF'
+## Types §6.4: `q := [u8(1), u8(2)]` holds one byte per element whatever else its function does, and a reader the
+## legacy emitters build (it holds an `f64`) copies the pointer before it loads. Each `own_…` adds one construct
+## the shared IR came to build, so its array took that layout under a reader that moved a word.
+f := fn(r : ptr(u8), k : u8) -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  p := r
+  if deref(p) == k { 42 } else { 1 }
+}
+P := struct { a : u64, b : u64 }
+PN := struct { a : u64, b : u8 }
+E := enum { A, B(u64) }
+Er := enum { Bad, Odd(u64) }
+Box := fn(T : type) -> type { struct { a : T, b : T } }
+VE := enum { V(Slice(u64)), N }
+Lease := @owning struct { id : u64, n : u64 }
+opt := fn(x : u64) -> Option(u64) { if x == 0 { return Option(u64).None } ; Option(u64).Some(x) }
+res := fn(x : u64) -> Result(P, Er) { if x == 0 { return Result(P, Er).Err(Er.Bad) } ; Result(P, Er).Ok(P(a = x, b = 1)) }
+id := fn(T : type, v : T) -> T { v }
+idd := fn(T : type, v : T) -> T { id(T, v) }
+adv := fn(in out n : u64, T : type, t : T) -> T { n = n + 1 ; t }
+sto := fn(T : type, out r : T, v : T) { r = v }
+put := fn(T : type, p : ptr(mut T), v : T) { deref(p) = v }
+kind := fn(T : type, v : T) -> u64 { comptime match typeinfo(T) { Struct(fs) => { return 2 } ; _ => { return 3 } } }
+cnt := fn(T : type, v : T) -> u64 { mut r : u64 = 0 ; comptime for f in typeinfo(T).fields { r = r + 1 } ; r }
+@inline inl := fn(T : type, x : T) -> T { x }
+mk := fn(T : type, a : T, b : T) -> Box(T) { Box(T)(a = a, b = b) }
+fst := fn(T : type, p : ptr(Box(T))) -> T { p.a }
+chk := fn(T : type, v : T) -> Result(u64, Er) { Result(u64, Er).Ok(2) }
+tot := fn(xs : Slice(u64)) -> u64 { u64(xs.len) }
+rdb := fn(p : ptr(bool)) -> bool { deref(p) }
+wr16 := fn(p : ptr(mut i16)) { deref(p) = 2 }
+strs := fn(xs : Slice(str)) -> u64 { u64(xs.len) }
+ven := fn(v : VE) -> u64 { match v { V(s) => { return u64(s.len) } ; N => { return 0 } } }
+fv := fn(T : type, v : T) -> u64 { 2 }
+own_ctrl := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n : u64 = 2
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_forarr := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_forarr2 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 2] = [5, 6]
+  mut n : u64 = 0
+  for x in ys { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fview := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 2] = [5, 6]
+  mut n : u64 = 0
+  for x in ys[0 .. 2] { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fstruct := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [P; 2] = [P(a = 1, b = 1), P(a = 2, b = 2)]
+  mut n : u64 = 0
+  for x in ys { n += 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupu := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := (2, 6)
+  n := u64(t.0)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t : (u8, u8) = (2, 6)
+  n := u64(t.0)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupm := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t : (u8, u64) = (1, 2)
+  n := t.1
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_tupm2 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := (u8(1), u64(2))
+  n := t.1
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_arrlit := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := [2, 6]
+  n := u64(t[0])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_neg := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  t := [3, 2 - 9]
+  n := if t[1] == -7 { u64(2) } else { u64(0) }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_constfold := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n : u64 = 3 - 8 + 7
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_unwrap := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := opt(2).unwrap()
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_unwrapv := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  o := opt(2)
+  n := o.unwrap()
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_expect := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := opt(2).expect("x")
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_expectP := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  p := res(2).expect("x")
+  n := p.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_matchres := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  r := res(2)
+  mut n : u64 = 0
+  match r { Ok(p) => { n = p.a } ; Err(e) => { n = 9 } }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_id := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := id(u64, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_idd := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := idd(u64, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_ids := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  p := id(P, P(a = 2, b = 3))
+  n := p.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_iddP := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  p := idd(P, P(a = 2, b = 3))
+  n := p.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_idu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := u64(id(u8, 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_idstr := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  s := id(str, "ab")
+  n := u64(s.len)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_adv := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 1
+  t := adv(n, u32, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_sto := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  sto(u64, n, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_put := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  put(u64, ptr(mut n), 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_putu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut m : u8 = 0
+  put(u8, ptr(mut m), 2)
+  n := u64(m)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_kind := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := kind(P, P(a = 1, b = 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cnt := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := cnt(P, P(a = 1, b = 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cfor := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  comptime for i in 0 .. 2 { n = n + 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cforty := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  comptime for f in typeinfo(P).fields { n = n + 1 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_inl := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := inl(u64, 2)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_mk := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  b := mk(u64, 2, 3)
+  n := b.a
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_autoref2 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  b := Box(u64)(a = 2, b = 3)
+  n := fst(u64, ptr(b))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_chk := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  r := chk(u8, 3)
+  mut n : u64 = 0
+  match r { Ok(v) => { n = v } ; Err(e) => { n = 9 } }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_slice := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 3] = [1, 2, 3]
+  v := ys[0 .. 3]
+  n := tot(v[1 .. 3])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_slicert := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 3] = [1, 2, 3]
+  mut k : usize = 1
+  n := tot(ys[k .. 3])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_takenb := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut b := true
+  n := if rdb(ptr(b)) { u64(2) } else { u64(0) }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_taken16 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut b : i16 = 1
+  wr16(ptr(mut b))
+  n := u64(b)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_takenu8 := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut b : u8 = 2
+  pb := ptr(mut b)
+  deref(pb) = 2
+  n := u64(b)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_strs := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  xs : [str; 2] = ["a", "b"]
+  n := strs(xs[0 .. 2])
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_ven := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  ys : [u64; 2] = [1, 2]
+  n := ven(VE.V(ys[0 .. 2]))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_sizeE := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := u64(size(E)) / 8
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_alignE := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := u64(align(E)) / 4
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_forget := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  l := Lease(id = 1, n = 2)
+  n := l.n
+  forget(l)
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_eq := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := if eq(P, P(a = 1, b = 2), P(a = 1, b = 2)) { u64(2) } else { u64(0) }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_vec := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut m := std::os::arena(65536).expect("arena")
+  mut ar := m.region()
+  mut v := alloc::vec::new(u32, ptr(ar))
+  r := v.push(2).expect("push")
+  n := u64(v.at(0))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_cmpif := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  mut n : u64 = 0
+  comptime if (match typeinfo(P) { Struct(_) => true ; _ => false }) { n = 2 } else { n = 3 }
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fvE := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(E, E.B(3))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fvR := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(Result(u64, Er), Result(u64, Er).Ok(3))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_fvO := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(Option(u64), opt(3))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_nest := fn() -> u64 {
+  q := [u8(1), u8(2)]
+  n := fv(Box(u8), Box(u8)(a = 1, b = 2))
+  if n != 2 { return 2 }
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+own_try1 := fn() -> Result(u64, Er) {
+  q := [u8(1), u8(2)]
+  p := res(2)?
+  n := p.a
+  if n != 2 { return Result(u64, Er).Ok(2) }
+  Result(u64, Er).Ok(f(unchecked bitcast(ptr(u8), ptr(q)), u8(1)))
+}
+end_try1 := fn() -> u64 { match own_try1() { Ok(v) => { return v } ; Err(e) => { return 3 } } }
+own_try2 := fn() -> Result(u64, Er) {
+  q := [u8(1), u8(2)]
+  n := res(2)?.a
+  if n != 2 { return Result(u64, Er).Ok(2) }
+  Result(u64, Er).Ok(f(unchecked bitcast(ptr(u8), ptr(q)), u8(1)))
+}
+end_try2 := fn() -> u64 { match own_try2() { Ok(v) => { return v } ; Err(e) => { return 3 } } }
+own_try3 := fn() -> Result(u64, Er) {
+  q := [u8(1), u8(2)]
+  n := chk(u8, 1)?
+  if n != 2 { return Result(u64, Er).Ok(2) }
+  Result(u64, Er).Ok(f(unchecked bitcast(ptr(u8), ptr(q)), u8(1)))
+}
+end_try3 := fn() -> u64 { match own_try3() { Ok(v) => { return v } ; Err(e) => { return 3 } } }
+own_gen1 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen1 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen1(u64, 3)
+}
+own_gen2 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen2 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen2(P, P(a = 1, b = 2))
+}
+own_gen3 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen3 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen3(u8, 3)
+}
+own_gen4 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen4 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen4(Box(u64), Box(u64)(a = 1, b = 2))
+}
+own_gen5 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen5 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen5(E, E.B(3))
+}
+own_gen6 := fn(T : type, p : ptr(T)) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen6 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen6(P, ptr(w))
+}
+own_gen7 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen7 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen7(str, "ab")
+}
+own_gen8 := fn(T : type, v : Box(T)) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen8 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen8(u64, Box(u64)(a = 1, b = 2))
+}
+own_gen9 := fn(T : type, in out v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen9 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen9(P, w)
+}
+own_gen10 := fn(T : type, v : Option(T)) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_gen10 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_gen10(u64, opt(3))
+}
+@inline own_inl2 := fn(T : type, v : T) -> u64 {
+  q := [u8(1), u8(2)]
+  f(unchecked bitcast(ptr(u8), ptr(q)), u8(1))
+}
+end_inl2 := fn() -> u64 {
+  mut w := P(a = 1, b = 2)
+  own_inl2(u64, 3)
+}
+main := fn() -> u64 {
+  if own_ctrl() != 42 { return 1 }
+  if own_forarr() != 42 { return 2 }
+  if own_forarr2() != 42 { return 3 }
+  if own_fview() != 42 { return 4 }
+  if own_fstruct() != 42 { return 5 }
+  if own_tupu() != 42 { return 6 }
+  if own_tupu8() != 42 { return 7 }
+  if own_tupm() != 42 { return 8 }
+  if own_tupm2() != 42 { return 9 }
+  if own_arrlit() != 42 { return 10 }
+  if own_neg() != 42 { return 11 }
+  if own_constfold() != 42 { return 12 }
+  if own_unwrap() != 42 { return 13 }
+  if own_unwrapv() != 42 { return 14 }
+  if own_expect() != 42 { return 15 }
+  if own_expectP() != 42 { return 16 }
+  if own_matchres() != 42 { return 17 }
+  if own_id() != 42 { return 18 }
+  if own_idd() != 42 { return 19 }
+  if own_ids() != 42 { return 20 }
+  if own_iddP() != 42 { return 21 }
+  if own_idu8() != 42 { return 22 }
+  if own_idstr() != 42 { return 23 }
+  if own_adv() != 42 { return 24 }
+  if own_sto() != 42 { return 25 }
+  if own_put() != 42 { return 26 }
+  if own_putu8() != 42 { return 27 }
+  if own_kind() != 42 { return 28 }
+  if own_cnt() != 42 { return 29 }
+  if own_cfor() != 42 { return 30 }
+  if own_cforty() != 42 { return 31 }
+  if own_inl() != 42 { return 32 }
+  if own_mk() != 42 { return 33 }
+  if own_autoref2() != 42 { return 34 }
+  if own_chk() != 42 { return 35 }
+  if own_slice() != 42 { return 36 }
+  if own_slicert() != 42 { return 37 }
+  if own_takenb() != 42 { return 38 }
+  if own_taken16() != 42 { return 39 }
+  if own_takenu8() != 42 { return 40 }
+  if own_strs() != 42 { return 41 }
+  if own_ven() != 42 { return 141 }
+  if own_sizeE() != 42 { return 142 }
+  if own_alignE() != 42 { return 143 }
+  if own_forget() != 42 { return 144 }
+  if own_eq() != 42 { return 145 }
+  if own_vec() != 42 { return 146 }
+  if own_cmpif() != 42 { return 147 }
+  if own_fvE() != 42 { return 148 }
+  if own_fvR() != 42 { return 149 }
+  if own_fvO() != 42 { return 150 }
+  if own_nest() != 42 { return 151 }
+  if end_try1() != 42 { return 152 }
+  if end_try2() != 42 { return 153 }
+  if end_try3() != 42 { return 154 }
+  if end_gen1() != 42 { return 155 }
+  if end_gen2() != 42 { return 156 }
+  if end_gen3() != 42 { return 157 }
+  if end_gen4() != 42 { return 158 }
+  if end_gen5() != 42 { return 159 }
+  if end_gen6() != 42 { return 160 }
+  if end_gen7() != 42 { return 161 }
+  if end_gen8() != 42 { return 162 }
+  if end_gen9() != 42 { return 163 }
+  if end_gen10() != 42 { return 164 }
+  if end_inl2() != 42 { return 165 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run narrow_pointer_owners 42
+}
+narrow_pointer_shapes_held_test() {
+  local d="$T/narrow_pointer_shapes_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_pointer_shapes_held_test: scratch"; fail=1; return; }
+  cat > "$d/narrow_pointer_shapes.al" <<'EOF'
+## Types §6.4, Memory §1.6: a load or store through a pointer moves the pointee's width, however the pointer
+## was reached. Every reader and writer here holds an `f64`, so the legacy emitters build it; `main`'s arrays
+## are laid out by the shared IR, one byte per element.
+A_u8 := u8
+B_u8 := ptr(u8)
+C_u8 := ptr(mut u8)
+H_u8 := struct { p : ptr(u8), n : u64 }
+M_u8 := struct { p : ptr(mut u8), n : u64 }
+same_u8 := fn(p : ptr(u8)) -> ptr(u8) { p }
+rd_copy_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p := r ; deref(p) == k }
+wr_copy_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p := r ; deref(p) = v }
+rd_note_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p : ptr(u8) = r ; deref(p) == k }
+wr_note_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p : ptr(mut u8) = r ; deref(p) = v }
+rd_field_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; s := H_u8(p = r, n = 1) ; deref(s.p) == k }
+wr_field_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; s := M_u8(p = r, n = 1) ; deref(s.p) = v }
+rd_twice_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; mut r2 := r ; pp : ptr(ptr(u8)) = ptr(r2) ; deref(deref(pp)) == k }
+wr_twice_u8 := fn(r : ptr(mut u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; mut r2 := r ; pp : ptr(mut ptr(mut u8)) = ptr(mut r2) ; deref(deref(pp)) = v }
+rd_alias_u8 := fn(r : ptr(A_u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_alias_u8 := fn(r : ptr(mut A_u8), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_whole_u8 := fn(r : B_u8, k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_whole_u8 := fn(r : C_u8, v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_spaces_u8 := fn(r : ptr( u8 ), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_spaces_u8 := fn(r : ptr( mut u8 ), v : u8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_call_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(same_u8(r)) == k }
+rd_some_u8 := fn(r : ptr(u8), k : u8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; o := Option(ptr(u8)).Some(r) ; match o { Some(p) => { return deref(p) == k }; None => {} } ; false }
+own_u8 := fn() -> u64 {
+  mut q := [u8(1), u8(2), u8(3)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 3 { return 1 }
+  p := unchecked bitcast(ptr(mut u8), ptr(mut q))
+  if not rd_copy_u8(p, 1) { return 2 }
+  if not rd_note_u8(p, 1) { return 3 }
+  if not rd_field_u8(p, 1) { return 4 }
+  if not rd_twice_u8(p, 1) { return 5 }
+  if not rd_alias_u8(p, 1) { return 6 }
+  if not rd_whole_u8(p, 1) { return 7 }
+  if not rd_spaces_u8(p, 1) { return 8 }
+  if not rd_call_u8(p, 1) { return 9 }
+  if not rd_some_u8(p, 1) { return 10 }
+  wr_copy_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 11 }
+  q[0] = 1
+  wr_note_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 12 }
+  q[0] = 1
+  wr_field_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 13 }
+  q[0] = 1
+  wr_twice_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 14 }
+  q[0] = 1
+  wr_alias_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 15 }
+  q[0] = 1
+  wr_whole_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 16 }
+  q[0] = 1
+  wr_spaces_u8(p, 207) ; if q[0] != 207 or q[1] != 2 or q[2] != 3 { return 17 }
+  q[0] = 1
+  0
+}
+A_i8 := i8
+B_i8 := ptr(i8)
+C_i8 := ptr(mut i8)
+H_i8 := struct { p : ptr(i8), n : u64 }
+M_i8 := struct { p : ptr(mut i8), n : u64 }
+same_i8 := fn(p : ptr(i8)) -> ptr(i8) { p }
+rd_copy_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p := r ; deref(p) == k }
+wr_copy_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p := r ; deref(p) = v }
+rd_note_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; p : ptr(i8) = r ; deref(p) == k }
+wr_note_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; p : ptr(mut i8) = r ; deref(p) = v }
+rd_field_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; s := H_i8(p = r, n = 1) ; deref(s.p) == k }
+wr_field_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; s := M_i8(p = r, n = 1) ; deref(s.p) = v }
+rd_twice_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; mut r2 := r ; pp : ptr(ptr(i8)) = ptr(r2) ; deref(deref(pp)) == k }
+wr_twice_i8 := fn(r : ptr(mut i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; mut r2 := r ; pp : ptr(mut ptr(mut i8)) = ptr(mut r2) ; deref(deref(pp)) = v }
+rd_alias_i8 := fn(r : ptr(A_i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_alias_i8 := fn(r : ptr(mut A_i8), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_whole_i8 := fn(r : B_i8, k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_whole_i8 := fn(r : C_i8, v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_spaces_i8 := fn(r : ptr( i8 ), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(r) == k }
+wr_spaces_i8 := fn(r : ptr( mut i8 ), v : i8) { z : f64 = 1.0 ; if z > 2.0 { return } ; deref(r) = v }
+rd_call_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; deref(same_i8(r)) == k }
+rd_some_i8 := fn(r : ptr(i8), k : i8) -> bool { z : f64 = 1.0 ; if z > 2.0 { return false } ; o := Option(ptr(i8)).Some(r) ; match o { Some(p) => { return deref(p) == k }; None => {} } ; false }
+own_i8 := fn() -> u64 {
+  mut q := [i8(1), i8(2), i8(3)]
+  mut n : u64 = 0
+  for x in q { n += 1 }
+  if n != 3 { return 1 }
+  p := unchecked bitcast(ptr(mut i8), ptr(mut q))
+  if not rd_copy_i8(p, 1) { return 2 }
+  if not rd_note_i8(p, 1) { return 3 }
+  if not rd_field_i8(p, 1) { return 4 }
+  if not rd_twice_i8(p, 1) { return 5 }
+  if not rd_alias_i8(p, 1) { return 6 }
+  if not rd_whole_i8(p, 1) { return 7 }
+  if not rd_spaces_i8(p, 1) { return 8 }
+  if not rd_call_i8(p, 1) { return 9 }
+  if not rd_some_i8(p, 1) { return 10 }
+  wr_copy_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 11 }
+  q[0] = 1
+  wr_note_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 12 }
+  q[0] = 1
+  wr_field_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 13 }
+  q[0] = 1
+  wr_twice_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 14 }
+  q[0] = 1
+  wr_alias_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 15 }
+  q[0] = 1
+  wr_whole_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 16 }
+  q[0] = 1
+  wr_spaces_i8(p, -7) ; if q[0] != -7 or q[1] != 2 or q[2] != 3 { return 17 }
+  q[0] = 1
+  0
+}
+main := fn() -> u64 {
+  if own_u8() != 0 { return own_u8() }
+  if own_i8() != 0 { return 50 + own_i8() }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run narrow_pointer_shapes 42
+}
+narrow_pointer_signed_held_test() {
+  local d="$T/narrow_pointer_signed_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_pointer_signed_held_test: scratch"; fail=1; return; }
+  cat > "$d/narrow_pointer_signed.al" <<'EOF'
+## Types §6.4, Memory §1.6 "Store": a store through a pointer to a signed type writes that type's bytes and no
+## others, and the place it wrote reads back as that value: in a comparison, as an argument, in a copy, through
+## `in out`, as a C argument and inside a larger value. Every function here holds an `f64`, so the legacy
+## emitters build it.
+S := struct { h : [u8; 2], a : u64, b : i16, c : u64 }
+R := struct { p : ptr(mut i8), n : u64 }
+w8 := fn(p : ptr(mut i8), v : i8) { z : f64 = 1.0; if z > 2.0 { return }; deref(p) = v }
+w16 := fn(p : ptr(mut i16), v : i16) { z : f64 = 1.0; if z > 2.0 { return }; q := p; deref(q) = v }
+w32 := fn(p : ptr(mut i32), v : i32) { z : f64 = 1.0; if z > 2.0 { return }; deref(p) = v }
+wr := fn(r : R, v : i8) { z : f64 = 1.0; if z > 2.0 { return }; deref(r.p) += v }
+wide := fn(x : i8) -> i64 { z : f64 = 1.0; if z > 2.0 { return 9 }; i64(x) }
+neg := fn(in out x : i32) { z : f64 = 1.0; if z > 2.0 { return }; x = 0 - x }
+some := fn(x : i8) -> Option(i8) { z : f64 = 1.0; if z > 2.0 { return Option(i8).None }; Option(i8).Some(x) }
+cw := @abi(c) fn(x : i32, y : i32) -> i64 { z : f64 = 1.0; if z > 2.0 { return 9 }; i64(x) + i64(y) }
+locals := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  mut x : i8 = 5
+  w8(ptr(mut x), -5)
+  if x != -5 { return 1 }
+  if x > 0 { return 2 }
+  if wide(x) != -5 { return 3 }
+  y := x
+  if i64(y) + 6 != 1 { return 4 }
+  match some(x) { Some(v) => { if v != -5 { return 5 } }; None => { return 6 } }
+  w8(ptr(mut x), 7)
+  if x != 7 or wide(x) != 7 { return 7 }
+  wr(R(p = ptr(mut x), n = 1), -9)
+  if x != -2 { return 8 }
+  mut c : i32 = 70000
+  w32(ptr(mut c), -70000)
+  if cw(c, 1) != -69999 { return 10 }
+  neg(c)
+  if c != 70000 { return 11 }
+  0
+}
+elems := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  mut q := [i16(1), i16(2), i16(3)]
+  w16(ptr(mut q[1]), -300)
+  if q[0] != 1 or q[1] != -300 or q[2] != 3 { return 1 }
+  r : [i16; 3] = q
+  if r[1] != -300 or i64(r[1]) + 301 != 1 { return 2 }
+  mut s := S(h = [1, 2], a = 7, b = 5, c = 9)
+  w16(ptr(mut s.b), -6)
+  if s.a != 7 or s.b != -6 or s.c != 9 { return 3 }
+  t := s
+  if t.b >= 0 { return 4 }
+  0
+}
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if locals() != 0 { return locals() }
+  if elems() != 0 { return 20 + elems() }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run narrow_pointer_signed 42
+}
+## A type argument left out of a call on a call's result (`f(x).unwrap()`, Functions §2.4) is refused at the call where
+## neither path emits it whole: a payload of several words in a caller the legacy emitter builds, a payload type named
+## like a parameter of the method, and one that a second module declares too. `match` on the same call answers.
+omitted_targ_call_receiver_refused_held_test() {
+  local d="$T/omitted_targ_call_receiver_refused_held_test" q out rc
+  rm -rf "$d"
+  mkdir -p "$d/two/src" || { echo "FAIL omitted_targ_call_receiver_refused_held_test: scratch"; fail=1; return; }
+  for q in 'if gy(ow(3).unwrap()) != 4 { return 1 }' 'q := ow(3).unwrap()' 'q := ow(3).unwrap_or(W(x = 1, y = 2))' \
+    'q := oe(3).unwrap()' 'q := oe(3).unwrap_or(E.A)'; do
+    cat > "$d/one.al" <<EOF
+W := struct { x : i64, y : i64 }
+E := enum { A, B(u64) }
+ow := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k, y = 4)) }
+oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
+gy := fn(w : W) -> i64 { w.y }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  $q
+  42
+}
+EOF
+    out=$("$CC" x86-ir "$d/one.al" 2>&1 > /dev/null); rc=$?
+    _omitted_targ_refused "$q" "$q" "$rc" "$out"
+  done
+  cat > "$d/one.al" <<'EOF'
+E := enum { A, B(u64) }
+oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
+main := fn() -> u64 {
+  match oe(5).unwrap() { A => { return 1 }; B(n) => { if n != 5 { return 2 } } }
+  42
+}
+EOF
+  out=$("$CC" x86-ir "$d/one.al" 2>&1 > /dev/null); rc=$?
+  _omitted_targ_refused "a type named like a parameter" 'match oe(5).unwrap()' "$rc" "$out"
+  for q in 'w := wide(8).unwrap()' 'q := wide(8); w := q.unwrap()'; do
+    cat > "$d/one.al" <<EOF
+V := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64 }
+wide := fn(k : u64) -> Result(V, u8) { Result(V, u8).Ok(V(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = k)) }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  $q
+  if w.h != 8 { return 1 }
+  42
+}
+EOF
+    out=$("$CC" x86-ir "$d/one.al" 2>&1 > /dev/null); rc=$?
+    _omitted_targ_refused "$q" "$q" "$rc" "$out" "can't return a value of eight words or more here"
+  done
+  sed 's/"ambig-pub-single"/"prog"/' "$E2E_TEST/ambig_pub/single/package.al" > "$d/two/package.al"
+  cat > "$d/two/src/a.al" <<'EOF'
+pub W := struct { x : i64 }
+pub o := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k)) }
+EOF
+  cat > "$d/two/src/b.al" <<'EOF'
+pub W := struct { p : u8, q : u64 }
+pub z := fn(w : W) -> u64 { w.q }
+EOF
+  cat > "$d/two/src/main.al" <<'EOF'
+pub main := fn() -> u64 {
+  v := a::o(-4).unwrap()
+  if v.x != -4 { return 1 }
+  if b::z(b::W(p = 1, q = 7)) != 7 { return 2 }
+  42
+}
+EOF
+  out=$(cd "$d/two" && "$CC" build package.al 2>&1); rc=$?
+  _omitted_targ_refused "a type two modules declare" 'v := a::o(-4).unwrap()' "$rc" "$out"
+}
+_omitted_targ_refused() {
+  if [ "$3" != 0 ] && [ "$3" -lt 128 ] && grep -qF -- "$2" <<< "$4" && grep -qF -- "${5:-from this receiver, which is itself a call}" <<< "$4"; then
+    echo "ok   omitted_targ_call_receiver_refused: $1 refused at the call"
+  else
+    echo "FAIL omitted_targ_call_receiver_refused: $1 rc $3, want a located refusal"; fail=1
+  fi
+}
+## The controls of the row above, in a caller the legacy emitter builds.
+omitted_targ_call_receiver_held_test() {
+  local d="$T/omitted_targ_call_receiver_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL omitted_targ_call_receiver_held_test: scratch"; fail=1; return; }
+  cat > "$d/omitted_targ_call_receiver.al" <<'EOF'
+W := struct { x : i64, y : i64 }
+E := enum { A, B(u64) }
+ow := fn(k : i64) -> Result(W, u8) { Result(W, u8).Ok(W(x = k, y = 4)) }
+os := fn(k : i64) -> Result(i64, u8) { Result(i64, u8).Ok(k) }
+oe := fn(k : u64) -> Result(E, u8) { Result(E, u8).Ok(E.B(k)) }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  if not ow(3).is_ok() or ow(3).is_err() { return 1 }
+  if os(-3).unwrap() != -3 or os(-3).unwrap_or(4) != -3 { return 2 }
+  q := ow(3).ok()
+  match q { Some(v) => { if v.y != 4 { return 3 } }; None => { return 4 } }
+  match ow(3) { Ok(v) => { if v.y != 4 { return 5 } }; Err(_) => { return 6 } }
+  match oe(5) { Ok(v) => { match v { A => { return 7 }; B(n) => { if n != 5 { return 8 } } } }; Err(_) => { return 10 } }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 omitted_targ_call_receiver 42
+}
+## Control Flow §5: a `match` on an enum parameter, an array element or through a pointer to an enum reads the payload its type has.
+## The legacy emitter copies the value into a scratch block sized by the payloads the DECLARATIONS write, so an
+## instance at a wider struct ran down over the locals (`last` answered 9), or killed the compiler (`tag`).
+wide_enum_parameter_match_held_test() {
+  local d="$T/wide_enum_parameter_match_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL wide_enum_parameter_match_held_test: scratch"; fail=1; return; }
+  cat > "$d/wide_enum_parameter_match.al" <<'EOF'
+W := struct { a : u64, b : u64, c : u64, d : u64, e : u64 }
+V := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64 }
+tag := fn(self : Result(W, u8)) -> bool {
+  z : f64 = 1.0
+  match self { Ok(_) => z > 0.5; Err(_) => false }
+}
+last := fn(self : Result(W, u8)) -> u64 {
+  z : f64 = 1.0
+  a : u64 = 1; b : u64 = 2; c : u64 = 3; d : u64 = 4; e : u64 = 5; f : u64 = 6; g : u64 = 7
+  x := match self { Ok(v) => v.e; Err(_) => u64(1) }
+  if z > 2.0 or a != 1 or b != 2 or c != 3 or d != 4 or e != 5 or f != 6 or g != 7 { return 9 }
+  x
+}
+far := fn(p : ptr(Result(W, u8))) -> u64 {
+  z : f64 = 1.0
+  a : u64 = 1; b : u64 = 2; c : u64 = 3; d : u64 = 4; e : u64 = 5; f : u64 = 6; g : u64 = 7
+  x := match deref(p) { Ok(v) => v.e; Err(_) => u64(1) }
+  if z > 2.0 or a != 1 or b != 2 or c != 3 or d != 4 or e != 5 or f != 6 or g != 7 { return 9 }
+  x
+}
+at := fn(k : u64, i : usize) -> u64 {
+  z : f64 = 1.0
+  s : [Result(W, u8); 2] = [Result(W, u8).Err(3), Result(W, u8).Ok(W(a = 1, b = 2, c = 3, d = 4, e = k))]
+  a : u64 = 1; b : u64 = 2; c : u64 = 3; d : u64 = 4; e : u64 = 5; f : u64 = 6; g : u64 = 7
+  x := match s[i] { Ok(v) => v.e; Err(_) => u64(1) }
+  if z > 2.0 or a != 1 or b != 2 or c != 3 or d != 4 or e != 5 or f != 6 or g != 7 { return 9 }
+  x
+}
+rv := fn(T : type, v : T) -> Result(T, u8) { Result(T, u8).Ok(v) }
+wide := fn(k : u64) -> Result(V, u8) { Result(V, u8).Ok(V(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = k)) }
+main := fn() -> u64 {
+  if at(5, 1) != 5 or at(5, 0) != 1 { return 6 }
+  q := Result(W, u8).Ok(W(a = 1, b = 2, c = 3, d = 4, e = 5))
+  if not tag(q) { return 1 }
+  if last(q) != 5 { return 2 }
+  if far(ptr(q)) != 5 { return 3 }
+  r := wide(8)
+  if r.is_err() or not r.is_ok() { return 4 }
+  y := base::result::unwrap(V, u8, r)
+  if y.a != 1 or y.h != 8 { return 7 }
+  n := rv(W, W(a = 1, b = 2, c = 3, d = 4, e = 5))
+  if n.is_err() { return 8 }
+  w := q.unwrap()
+  if w.a != 1 or w.e != 5 { return 5 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 wide_enum_parameter_match 42
+}
+byte_array_address_held_test() {
+  local d="$T/byte_array_address_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL byte_array_address_held_test: scratch"; fail=1; return; }
+  cat > "$d/byte_array_address.al" <<'EOF'
+## Memory §4.3: the address of a local byte array in a function the legacy emitters build is that of its first
+## element.
+rd := fn(p : ptr(u8)) -> u8 { deref(p) }
+wr := fn(p : ptr(mut i8), v : i8) { z : f64 = 1.0; if z > 2.0 { return }; deref(p) = v }
+main := fn() -> u64 {
+  z : f64 = 1.0
+  if z > 2.0 { return 9 }
+  q : [u8; 3] = [5, 6, 7]
+  if rd(unchecked bitcast(ptr(u8), ptr(q))) != 5 { return 1 }
+  mut l : [i8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+  wr(unchecked bitcast(ptr(mut i8), ptr(mut l)), -5)
+  if l[0] != -5 or l[1] != 2 or l[8] != 9 { return 2 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run byte_array_address 42
+}
+comptime_for_nested_bound_held_test() {
+  local d="$T/comptime_for_nested_bound_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL comptime_for_nested_bound_held_test: scratch"; fail=1; return; }
+  cat > "$d/comptime_for_nested_bound.al" <<'EOF'
+## Comptime §8.3, §9.1: the variable of a `comptime for` is a comptime value, so an inner range's bound may name
+## it. The legacy emitters refuse such a bound.
+steps := fn() -> i64 {
+  mut r : i64 = 0
+  comptime for i in 1 .. 4 {
+    comptime for j in 0 .. i { r = r + i * 10 + j }
+  }
+  r
+}
+odd := fn() -> u64 {
+  mut r : u64 = 0
+  comptime for i in 0 .. N {
+    comptime for i in i * 2 .. i * 2 + 1 { r = r * 10 + i }
+  }
+  r
+}
+N : u64 = 4
+main := fn() -> u64 {
+  if steps() != 144 { return 1 }
+  if odd() != 246 { return 2 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run comptime_for_nested_bound 42
+  check_ir_took comptime_for_nested_bound main steps odd
+}
+## Comptime §5.3 — `typeinfo(f.type)` in a `comptime if` asks about the member the loop is at. The legacy
+## emitters refuse the condition.
+comptime_for_member_kind_held_test() {
+  local d="$T/comptime_for_member_kind_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL comptime_for_member_kind_held_test: scratch"; fail=1; return; }
+  cat > "$d/comptime_for_member_kind.al" <<'EOF'
+In := struct { a : u64, b : u64 }
+Out := struct { n : u64, p : In, m : u64 }
+kinds := fn(T : type, v : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields {
+    comptime if (match typeinfo(f.type) { Struct(_) => true; _ => false }) { r = r * 10 + 2 } else { r = r * 10 + 1 }
+  }
+  r
+}
+main := fn() -> u64 {
+  if kinds(Out, Out(n = 1, p = In(a = 1, b = 2), m = 3)) != 121 { return 1 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run comptime_for_member_kind 42
+  check_ir_took comptime_for_member_kind main kinds__comptime_for_member_kind__Out
+}
+
+issue2315_expect_struct_held_test() {
+  local d="$T/issue2315_expect_struct_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2315_expect_struct_held_test: scratch"; fail=1; return; }
+  cat > "$d/issue2315_expect_struct.al" <<'EOF'
+## #2315 / Control Flow §3: `expect`, `unwrap` and `unwrap_or` at a struct of one word, of two, and at an
+## instance of a generic one, on a call and on a local. x86_64 answered 0 for a one-word struct.
+## expect: run 42
+E1 := enum { Bad }
+H1 := struct { idx : usize }
+H2 := struct { idx : usize, gen : usize }
+G := fn(T : type) -> type { return struct { idx : usize } }
+
+one := fn(n : usize) -> Result(H1, E1) {
+  if n == 0 { return Result(H1, E1).Err(E1.Bad) }
+  Result(H1, E1).Ok(H1(idx = n))
+}
+two := fn(n : usize) -> Result(H2, E1) { Result(H2, E1).Ok(H2(idx = n, gen = 7)) }
+inst := fn(n : usize) -> Result(G(u8), E1) { Result(G(u8), E1).Ok(G(u8)(idx = n)) }
+opt := fn(n : usize) -> Option(H1) { if n == 0 { return Option(H1).None }; Option(H1).Some(H1(idx = n)) }
+
+main := fn() -> u8 {
+  a := one(42).expect("one")
+  if a.idx != 42 { return 1 }
+  r := one(9)
+  b := r.unwrap()
+  if b.idx != 9 { return 2 }
+  c := two(5).expect("two")
+  if c.idx != 5 or c.gen != 7 { return 3 }
+  d := inst(11).unwrap()
+  if d.idx != 11 { return 4 }
+  e := one(0).unwrap_or(H1(idx = 3))
+  if e.idx != 3 { return 5 }
+  o0 := opt(8)
+  o := o0.expect("opt")
+  if o.idx != 8 { return 6 }
+  p0 := opt(0)
+  p := p0.unwrap_or(H1(idx = 13))
+  if p.idx != 13 { return 7 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run issue2315_expect_struct 42
+  check_ir_took issue2315_expect_struct one two inst opt main
 }
 
 ## The same imm32 boundary on the shared-IR selector (`alatyr x86-ir`, #1073). The legacy assertions above
@@ -9537,6 +11467,9 @@ check_reject reject_global_struct_call_init_nonlit_assign
 emit_reject_has wat reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has aarch64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
 emit_reject_has riscv64 reject_global_struct_call_init_nonlit_assign "whole-value assignment of a NON-LITERAL aggregate"
+## WHOLE-STRUCT store through a pointer from an `if` (`deref(p) = if … { Rec(…) } …`): the shared IR stores
+## the whole value of the branch taken. The legacy emitter would drop words, so it still refuses.
+deref_store_branch_held_test
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
@@ -10660,7 +12593,6 @@ check_accept issue857_applied_ok
 run issue857_applied_ok 42
 # Issue #752 — `x := <call>?` over a multi-word Ok payload binds every payload word (x86_64 returned 0).
 run issue752_try_multiword_payload 42
-build_reject_has reject_try_multiword_value "multi-word Ok payload"
 # Issue #771 — a `match` directly on a call returning `Result(S, E)` with a 3+-word struct payload. The
 # match scratch held two words and the rest were stored over the neighbouring locals (the first row ran
 # to 1 on the parent, a silent wrong value) or, with too few locals below it, the build aborted (the
@@ -12454,6 +14386,8 @@ issue1851_growing_argument_test
 issue1851_unknown_argument_test
 issue1851_composed_type_argument_test
 issue2395_size_type_param_test
+issue2411_constant_step_test
+issue1992_narrow_address_test
 ## SYN-4: newline-as-separator for struct fields / call args / block statements (no comma/`;`).
 run syn4_separators 42
 run_x86 raw_asm_exit 42
@@ -12684,6 +14618,104 @@ check_ir_took ir_inst_agg pick__u64__ir_inst_agg__S2 pick__u64__ir_inst_agg__E i
 ## #1994 slice 4: instances whose signature applies a generic enum to scalar type arguments
 ## (`Option(T)`, `Result(T, E)`), called from IR-built `main`; `mkv` and `via` stay legacy.
 check_ir_took ir_inst_enum_app first_or__u8 first_or__i32 first_or__i64 pass__u64 is_ok__u16__u8 ok_or__u16__u8 mk__i64 main
+## #1994: the same signatures at struct arguments; `lge` stays legacy.
+ir_inst_enum_struct_held_test
+## #1994 slice 6: instances with an `out` / `in out` parameter, a scalar one and a struct one, and their calls.
+run ir_inst_by_place 42
+check_ir_took ir_inst_by_place places scalars passed_on again main advance_by__u32 tally__u8 trade_in__u64 trade_in__u8 store_to__u64
+## #1994 slice 7: instances that apply a generic to a type parameter in the signature and in the body.
+run ir_inst_type_app 42
+check_ir_took ir_inst_type_app taken refused flipped main slot_of__u32 slot_of__ir_inst_type_app__P read_slot__u32 flip__u8__u64
+## A `Slice(u32)` keeps to the legacy emitter on both sides of a call of an instance: its elements are four
+## bytes apart on one path and a word on the other, and an IR-built `main` here answered 2.
+run slice_generic_u32_write 42
+## #1994 slice 8: instances over `ptr(mut T)`, a `bitcast` to it, and a body that reads `verify.checked`.
+run ir_inst_ptr_app 42
+check_ir_took ir_inst_ptr_app in_arena main put__i64 second__i64 take__i64
+## #1994 slice 11: an instance's call, and its `size`, at the instance's own type parameter.
+run ir_inst_own_targ 42
+check_ir_took ir_inst_own_targ main wrap__u8 wrap__i16 wrap__ir_inst_own_targ__S swap2__u8__u32 both__u8__u32 size_of__u32
+## #1994 slice 12: instances whose struct or enum result names no type parameter.
+run ir_inst_plain_result 42
+check_ir_took ir_inst_plain_result main check__u8 check__u16 check__u32 tally__u8 tally__u32
+## #1994 slice 13: `comptime match` and `comptime if` over a type's kind, in instances.
+run ir_inst_comptime_match 42
+check_ir_took ir_inst_comptime_match main kind__bool kind__i32 kind__ir_inst_comptime_match__E tail__u16 early__u8 outer__ir_inst_comptime_match__S
+issue2367_first_arm_false_held_test
+## #1994 slice 14: `comptime for` over the fields of a struct and the variants of an enum, in instances.
+run ir_inst_comptime_for 42
+check_ir_took ir_inst_comptime_for main total__ir_inst_comptime_for__P total__ir_inst_comptime_for__Out total__u64 count__ir_inst_comptime_for__P count__u64 same__ir_inst_comptime_for__In variants__ir_inst_comptime_for__E rounds__ir_inst_comptime_for__In
+issue2373_member_name_held_test
+issue2371_nested_comptime_for_held_test
+comptime_for_member_kind_held_test
+## #1994 slice 22: a type argument that applies a type to the enclosing parameter (`Slot(T)`).
+run ir_nested_type_argument 42
+check_ir_took ir_nested_type_argument main make__u64 make__u16
+## #1994 slice 21: a value receiver of a generic `ptr(X)` parameter goes by the address of its place.
+run ir_autoref_result_type 42
+check_ir_took ir_autoref_result_type main sum
+## #1994 slice 20: an instance at `str` is built like a plain function that takes and returns one.
+run ir_str_type_argument 42
+check_ir_took ir_str_type_argument main lens__str keep__str same__str
+## #1994 slice 19: a type argument qualified in the callee's module is spelled bare in another.
+run ir_spelling_across_modules 42
+check_ir_took ir_spelling_across_modules main
+## #1994 slice 18: an `@inline` generic is substituted at its call sites, never called (Codegen 3.5 item 3).
+run ir_inline_instance 42
+check_ir_took ir_inline_instance main plain read__u64 read__u8
+ir_inline_instance_no_call_held_test
+## #1994 slice 17: a store through a pointer whose type only sema recorded, and `size`/`align` of an enum.
+run ir_store_recorded_pointee 42
+check_ir_took ir_store_recorded_pointee area last put__ir_store_recorded_pointee__Kind
+## #1994 slice 16: `comptime for` over a range, then with a bound that names the outer loop's variable.
+run ir_comptime_for_range 42
+check_ir_took ir_comptime_for_range main sum nest down first count__ir_comptime_for_range__P
+comptime_for_nested_bound_held_test
+## #1994 slice 15: a generic call beside a non-generic function of its name with another number of arguments.
+run ir_call_namesake_arity 42
+check_ir_took ir_call_namesake_arity main
+ir_call_namesake_arity_derived_held_test
+run ir_verify_checked 42
+check_ir_took ir_verify_checked guarded open_coded early main
+## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
+run ir_tail_match_struct 42
+check_ir_took ir_tail_match_struct three pick held name main
+## #1994 slice 9: generic calls that leave out their type arguments, as methods and as prefix calls, and a
+## method two library modules declare.
+ir_omitted_targs_held_test
+run ir_method_two_modules 42
+check_ir_took ir_method_two_modules half third main
+## #2304: a view whose elements are `str`: as a parameter, a result and a literal, indexed and walked.
+run ir_view_of_str 42
+check_ir_took ir_view_of_str total pick same joined main
+ir_view_of_str_oob_held_test
+## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
+## legacy x86_64 emitter checks neither.
+ir_range_slice_above_held_test
+ir_range_slice_crossed_held_test
+## #2358: an enum whose payload is a view, then with a reader or the narrow side left on the legacy emitter.
+## `words` cannot cross so: legacy itself builds `Result(Slice(u64), E).Ok(w)` wrong.
+ir_enum_view_payload_held_test
+ir_view_payload_inst_held_test
+## #2315: `expect`, `unwrap` and `unwrap_or` at a struct result; an `Err` still ends the program.
+issue2315_expect_struct_held_test
+run issue2315_expect_panic 1
+## #1863 shape (d): a field of the success payload of `f(…)?`.
+ir_try_field_held_test
+try_multiword_value_held_test
+## #549: a store through a pointer to an unsigned type or `bool` narrower than a word, then with the
+## owners of its targets left on the legacy emitter.
+ir_ptr_narrow_store_held_test
+## #549: a legacy load or store through a pointer moves the pointee's width by sema's record: under 66 owners the
+## IR builds, for every way to reach the pointer, for signed places (a control: also right before), and through
+## the address of a legacy byte array.
+narrow_pointer_owners_held_test
+narrow_pointer_shapes_held_test
+narrow_pointer_signed_held_test
+byte_array_address_held_test
+omitted_targ_call_receiver_refused_held_test
+omitted_targ_call_receiver_held_test
+wide_enum_parameter_match_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
@@ -12916,6 +14948,18 @@ run_rv64 ir_array_local 42
 run ir_array_field 42
 run_a64 ir_array_field 42
 run_rv64 ir_array_field 42
+## Epic #1992: a tuple local whose components have one type, and an unannotated literal of `i64` elements, are
+## built as array locals. The legacy emitter gives the same answers, so the selection is what is checked.
+run ir_tuple_uniform_local 42
+check_ir_took ir_tuple_uniform_local words narrow pairs main
+## Epic #1992: a local of a tuple type whose components have different types.
+run ir_tuple_mixed_local 42
+check_ir_took ir_tuple_mixed_local narrow nested tagged main
+## Epic #1992: `for x in xs` over a fixed array local or parameter, of scalar and of struct or enum elements.
+run ir_for_array_local 42
+check_ir_took ir_for_array_local words narrow pairs tags par live main
+run ir_literal_i64_local 42
+check_ir_took ir_literal_i64_local arr tup wr main
 ## IR slice 3d: an aggregate argument crosses a call as the ADDRESS of a caller-owned copy, the convention
 ## every legacy emitter already uses, so IR-built and legacy-emitted functions call each other in both
 ## directions (Q4, proved here). On the parent the register twins trapped (133) on this program; wasm
@@ -16213,13 +18257,13 @@ run option_map_ufcs_struct 42
 build_reject_has reject_map_ufcs_direct_struct "match recv.map(f)"
 ## #1212 — `Option(T).Some(deref(p))` of a multi-word struct (`vec::get` / `try_at` / `pop`, a pointer
 ## parameter, a local store) delivered word 0 alone. NON-VACUOUS: on the parent `992bd767` (x86_64) the
-## fixture returns 100. The direct `match vec::get(S, …)` stays refused, now naming what it refuses, and
+## fixture returns 100. The direct `match vec::get(S, …)` is refused by the legacy emitter, naming what it refuses, and
 ## a payload wider than six words is refused at its constructor; both located (generated programs).
 run issue1212_option_deref_struct 42
-## #1212 / Modules §4.1 — `vec::get` through a type alias of a three-word struct keeps every field; the
-## direct `match` is refused, naming a direct `match` on a generic call. NON-VACUOUS: 3 on `cdcecb5c`.
+## #1212 / Modules §4.1 — `vec::get` through a type alias of a three-word struct keeps every field,
+## bound to a local first or matched directly. NON-VACUOUS: the direct form answered 3 on `cdcecb5c`.
 run_x86 issue1212_alias_vec_get 42
-build_reject_has issue1212_alias_vec_get_direct_reject "truncates the scrutinee to its first word"
+issue1212_alias_vec_get_direct_held_test
 issue1212_located_refusals_test
 issue1809_deref_arr_refusals_test
 run unwrap_bound_generic_call 42
@@ -17151,10 +19195,7 @@ run issue1209_deref_bitcast_field_inline 42
 ## `x := <call>.expect(m)` kept only word 0. NON-VACUOUS: on the parent `55fa477` (x86_64) the fixture
 ## exits 1 — `some42().expect("v")` panicked on `Some(42)`.
 run issue986_expect_call_receiver 42
-## #986 — the value of `<call>.expect(m)` over a two-word struct, passed straight as an argument, is
-## refused instead of delivering one word. NON-VACUOUS: on the parent `55fa477` (x86_64) it built rc 0
-## and the program died with SIGSEGV (rc 139).
-build_reject_has issue986_expect_multiword_value_reject "only one word would arrive (#986)"
+issue986_expect_value_arg_held_test
 ## #988 — `v.push(x)` on a `Vec(u32)` infers `T` from the receiver; below two words the instance was
 ## tagged by the receiver's NAME and `size(T)` inside it fell to 8 bytes, so every UFCS push on a
 ## sub-word `Vec` stored with an 8-byte stride. NON-VACUOUS: on the parent with the #395 fix (x86_64)

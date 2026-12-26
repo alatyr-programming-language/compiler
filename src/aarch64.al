@@ -4785,6 +4785,13 @@ a64_bound_lambda := fn(body : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, 
   return 0 - 1
 }
 
+## Extend again the word of a signed sub-word place (`place_sext_bytes`).
+a64_place_sext := fn(e : ptr(Expr), src : ptr(u8), in out sb : rt::StrBuf) {
+  xw := lower_layout::place_sext_bytes(e, src)
+  if xw == 1 { push_str(sb, "  sxtb x0, w0\n") }
+  if xw == 2 { push_str(sb, "  sxth x0, w0\n") }
+  if xw == 4 { push_str(sb, "  sxtw x0, w0\n") }
+}
 emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
   match deref(e) {
     Expr::FnRef(fnpos, fms, fml) => {
@@ -4848,6 +4855,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       cfo := a64_cf_offset_value(e, src, decls, a)
       if cfo >= 0 {
         push_str(sb, "  ldr x0, =") ; push_int(sb, cfo) ; push_str(sb, "\n")
+        a64_place_sext(e, src, sb)
         return
       }
       ## `f.mutable` — a comptime FIELD descriptor read. It has no runtime storage; emit the exact
@@ -4856,6 +4864,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       cfm := a64_cf_mutable_value(e, src)
       if cfm >= 0 {
         push_str(sb, "  ldr x0, =") ; push_int(sb, cfm) ; push_str(sb, "\n")
+        a64_place_sext(e, src, sb)
         return
       }
       ## `p.f`: a struct LOCAL reads at (frame base + field word offset); a struct PARAM (passed
@@ -5205,7 +5214,11 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
     ## arm would read EIGHT bytes where one was meant — a wrong value where there had been a trap.
     Expr::Deref(inner) => {
       emit_a64_expr(inner, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-      a64_std_load_width_x0(deref_bitcast_pointee_bytes(inner, body_head, src), deref_bitcast_pointee_signed(inner, body_head, src), sb)
+      drec : ir::VTy = sema::sema_deref_vty(e, inner, src)
+      drw := lower_layout::vty_sub_word(drec)
+      drg : ir::Sgn = drec.sg
+      if drw != 0 { a64_std_load_width_x0(drw, ir::sgn_eq(drg, ir::Sgn.SgS), sb) }
+      else { a64_std_load_width_x0(deref_bitcast_pointee_bytes(inner, body_head, src), deref_bitcast_pointee_signed(inner, body_head, src), sb) }
     }
     Expr::Bin(op, l, r) => {
       ## Stdlib §2.6 BARE AGGREGATE COMPARISON — fail loud BEFORE the operands are materialized. Each
@@ -6191,6 +6204,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
     Expr::Lambda => { push_str(sb, "  brk #0 // unsupported expr Lambda\n") }
     Expr::Loop => { push_str(sb, "  brk #0 // unsupported expr Loop\n") }
   }
+  a64_place_sext(e, src, sb)
 }
 
 ## Emit a SCALAR statement-match arm chain. The caller has already evaluated the integer scrutinee into
@@ -8802,7 +8816,13 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
               ## Issue #441 — the STORE counterpart of the narrowed load, and it decides the OTHER way: a
               ## sub-word pointee recovered from the preserved `bitcast` is a located refusal rather than a
               ## narrow store (see the helper for the measurement). Width 8 keeps the former `str x0, [x1]`.
-              a64_deref_store_width_x1(deref_bitcast_pointee_bytes(pe, body_head, src), sb)
+              ## Any other sub-word pointee is the type sema recorded, and the store is as wide.
+              dsw := deref_bitcast_pointee_bytes(pe, body_head, src)
+              drs := lower_layout::vty_sub_word(sema::sema_ptr_pointee_vty(pe, src))
+              if dsw != 8 or drs == 0 { a64_deref_store_width_x1(dsw, sb) }
+              if dsw == 8 and drs == 1 { push_str(sb, "  strb w0, [x1]\n") }
+              if dsw == 8 and drs == 2 { push_str(sb, "  strh w0, [x1]\n") }
+              if dsw == 8 and drs == 4 { push_str(sb, "  str w0, [x1]\n") }
             }
             s = nx
           }

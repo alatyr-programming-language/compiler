@@ -13986,6 +13986,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
         if e0.n == 0 { e0 = fu }
         if e1.n == 0 { e1 = fu }
         if e2.n == 0 { e2 = fu }
+        refuse_call_recv(cx, gi, arg_expr_at(args_head, 0, a), cs, e0, e1, e2)
         if ntpc == 2 and e0.n != 0 and e1.n != 0 {
           ta = e0
           ta2 = e1
@@ -16133,6 +16134,14 @@ deref_inst_enum_span_cx := fn(v : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
   enum_pointee_only(deref_dest_pointee_span(inner, cx), cx.decls, cx.src)
 }
 
+## The width a store through the pointer `p` moves: that of the pointee sema recorded, else the one its spelling
+## shows.
+deref_store_bytes := fn(p : ptr(Expr), cx : ptr(LCtx)) -> usize {
+  w := lower_layout::vty_sub_word(sema::sema_ptr_pointee_vty(p, cx.src))
+  if w != 0 { return w }
+  deref_pointee_bytes(p, cx)
+}
+
 ## The pointee BYTE WIDTH (1 / 2 / 4 / 8) that a `deref` LOAD/STORE through pointer expression `p`
 ## must move, or 8 when the pointee is word-sized / unknown (keep the full `movq`). Sees THROUGH an
 ## `Unchecked` wrapper and parses the full pointer target in `Expr::Bitcast(_, ts, tl)`; a bare narrow
@@ -17281,17 +17290,32 @@ match_call_scrut_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8),
 ## The match-scratch SHAPE of function `d`: how many levels (`match_depth_stmts`, at least 1) and the
 ## WORDS of each — `1 +` the widest enum declaration's payload (at least 2, the %rax/%rdx staging pair),
 ## widened to the widest enum a direct `match <call>` in this body stages (#771, collected by the same
-## depth walk). A body with no such call wider than the declarations keeps the old width and depth, so
+## depth walk) and, where the body matches at all, to the widest one a slot points at. A body with no such call wider than the declarations keeps the old width and depth, so
 ## its frame is unchanged. The text frame and the IR barrier frame both take their scratch from here.
 ScratchShape := struct { width : usize, levels : usize }
-fn_scratch_shape := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> ScratchShape {
+fn_scratch_shape := fn(d : Decl, slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> ScratchShape {
   mut cw : usize = 0
-  levels := imax(1, match_depth_stmts(d.body_stmts, a, decls, src, cw))
+  depth := match_depth_stmts(d.body_stmts, a, decls, src, cw)
   ## The trailing value is walked for the width it stages; its depth is not a level the frame counted
   ## before this change, and adding it here would move frames that stage nothing new.
-  tail_levels := match_depth_expr(d.value, a, decls, src, cw)
+  tail_depth := match_depth_expr(d.value, a, decls, src, cw)
+  if depth != 0 or tail_depth != 0 { cw = imax(cw, ref_enum_slot_words(slots, decls, src, a)) }
   width := imax(imax(2, 1 + max_enum_arity_all(decls, src, a)), cw)
-  ScratchShape(width = width, levels = levels)
+  ScratchShape(width = width, levels = imax(1, depth))
+}
+## The words of the widest enum a slot of the frame leads to: an enum parameter, a pointer to an enum, or an array
+## of enums. A `match` on one copies it whole into its scratch level (`materialize_ref_enum`,
+## `try_index_enum_scrut`), and an instance such as `Result(W, u8)` is wider than any payload a declaration
+## writes. 0 when there is none.
+ref_enum_slot_words := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+  mut w : usize = 0
+  for i in 0..svec_len(slots) {
+    e := deref(svec_at(SlotEntry, slots, i))
+    if e.snl != 0 and ((e.ek == 3 and e.is_ref) or e.ek == 6 or (e.ek == 5 and e.eek == 3)) and not is_niche_folded(src, e.sns, e.snl) {
+      w = imax(w, 1 + enum_inst_words(decls, src, e.sns, e.snl, a))
+    }
+  }
+  w
 }
 ## FAIL-LOUD GUARD for a DIRECT `match <call>` scrutinee (`match recv.map(f) { … }`) whose generic
 ## return enum's payload resolves to a MULTI-WORD type. The direct call-scrutinee staging sizes the
@@ -17488,6 +17512,8 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
       SfBytesView => { return convert_acc(pagg == false and pt == "str") }
       SfI64 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 8, signed = true), pi)) }
       SfU8 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 1, signed = false), pi)) }
+      ## a tuple literal: its class alone, below
+      SfTupleLit => {}
     }
   }
   ## No spelling: the value type alone. It cannot tell a brand from its representation, so an integer,
@@ -19340,6 +19366,54 @@ self_param_base := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, a : rt::Are
   }
   CSpan(s = 0, n = 0)
 }
+## Refuse a call (written at `at`) of generic `gi` that omits its type arguments when `t0`, `t1`, `t2`, read from
+## the type of its receiver `r`, cannot be emitted here:
+## - the declared result is a type parameter whose argument takes eight words or more, and the caller passes no
+##   address to write it to (`w := q.unwrap()`);
+## and when `r` is itself a call (`f(x).unwrap()`):
+## - the declared result is a type parameter whose argument is a struct, an enum or `str`: this path moves
+##   one word of such a result (`Option(T)` from `.ok()` is returned whole);
+## - an argument is spelled with the name of a parameter of `gi` (a user type `E` given to `Result(T, E)`):
+##   the instance would read it as that parameter.
+refuse_call_recv := fn(cx : ptr(LCtx), gi : i64, r : ptr(Expr), at : usize, t0 : CSpan, t1 : CSpan, t2 : CSpan) {
+  on_call := var_name_span(r).n == 0
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
+  mut p := d.params_head
+  mut k : usize = 0
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((cx.src + pm.ts), pm.tl) == "type" {
+          t := if k == 0 { t0 } else if k == 1 { t1 } else { t2 }
+          whole := ty_is_agg_span(cx.decls, cx.src, t.s, t.n) and lower_ctx::streq(cx.src, d.ret_ts, d.ret_tl, pm.ns, pm.nl)
+          if whole and cx.sret_call < 0 and agg_ty_span_words(t.s, t.n, cx.decls, cx.src, deref(cx.mar)) >= 8 {
+            lower_show_src_line(cx.src, at)
+            panic("selfhost: a call of a generic function that leaves out its type arguments can't return a value of eight words or more here - write the type arguments (`base::result::unwrap(T, E, r)`) or use `match`")
+          }
+          named := type_text_names(cx.src, t0.s, t0.n, pm.ns, pm.nl) or type_text_names(cx.src, t1.s, t1.n, pm.ns, pm.nl) or type_text_names(cx.src, t2.s, t2.n, pm.ns, pm.nl)
+          if on_call and (whole or named) {
+            lower_show_src_line(cx.src, at)
+            panic("selfhost: a call of a generic function that leaves out its type arguments can't take them from this receiver, which is itself a call - take the result apart with `match f(x) { … }` instead")
+          }
+          k = k + 1
+        }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+}
+## Whether the type text `[s, s+n)` spells the name `[ns, ns+nl)` as a whole word.
+type_text_names := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usize) -> bool {
+  mut i : usize = 0
+  while i < n {
+    w := type_text_word(src, s + i, n - i)
+    if lower_ctx::streq(src, s + i, w, ns, nl) { return true }
+    i = i + w
+  }
+  false
+}
 ## Infer the concrete type-arg span for the `which`-th (0-based) type-param of an IMPLICIT-UFCS
 ## generic call from the RECEIVER's concrete type. `Result(u64, u64)` receiver + `self : Result(T, E)`
 ## → param 0 (`T`) = `u64`, param 1 (`E`) = `u64`. Locates the type-param name in the callee's `self`
@@ -19467,7 +19541,8 @@ recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs
 ## instance collected for it would make a wrong call link. So does a call that some function of the name fits
 ## with its type arguments written (`v.pk(u8, 5)`): the emit pass keeps that one. And the result's binding is
 ## sized by `ret_call_target`, which cannot name this receiver either, so the call moves only between functions
-## that return one and the same scalar.
+## that return one and the same scalar, or from a function without a result to one that returns an integer: a
+## binding of either is one word (`v.free()` beside `base::alloc::free`).
 recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usize, cl : usize, nargs : usize, args_head : Option(ptr(mut Arg)), penv : Option(ptr(mut Param)), a : rt::Arena) -> i64 {
   if gi < 0 or recv_name_bound(decls, src, cs, cl) { return gi }
   e := arg_expr_at(args_head, 0, a)
@@ -19482,16 +19557,19 @@ recv_read_redirect := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, cs : usi
       if recv_reads_as(decls, src, i64(i), nargs, e, penv, a) { best = i64(i) }
     }
   }
-  if best == gi or not ret_same_scalar(decls, src, best, ret_call_target(decls, src, cs, cl, nargs, args_head, a)) { return gi }
+  if best == gi or not ret_binds_same(decls, src, best, ret_call_target(decls, src, cs, cl, nargs, args_head, a)) { return gi }
   best
 }
-## Whether functions `x` and `y` both return the builtin scalar of one name.
-ret_same_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> bool {
+## Whether a result of `x` fits a binding sized by `y`: both return the builtin scalar of one name, or `x`
+## returns an integer and `y` declares no result, which sizes the binding as one integer word.
+ret_binds_same := fn(decls : ptr(rt::Vec), src : ptr(u8), x : i64, y : i64) -> bool {
   if x < 0 or y < 0 { return false }
   dx := deref(lower_ctx::decl_get(decls, usize(x)))
   dy := deref(lower_ctx::decl_get(decls, usize(y)))
-  if dx.ret_tl == 0 or not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
+  if dx.ret_tl == 0 { return false }
   nm := str_at((src + dx.ret_ts), dx.ret_tl)
+  if dy.ret_tl == 0 { return lower_layout::scalar_name_is_int_conv(nm) }
+  if not lower_ctx::streq(src, dx.ret_ts, dx.ret_tl, dy.ret_ts, dy.ret_tl) { return false }
   lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "bool" or nm == "char"
 }
 ## Whether the callee `[cs, cs+cl)` is written with a path, or is a bare name that the collected body's module
@@ -21287,7 +21365,7 @@ overload_rec_accepts := fn(src : ptr(u8), e : ptr(Expr), pb : CSpan, tpar : bool
         if sp.n != 0 and overload_type_known(src, at) { return convert_acc(overload_type_eq(src, at, pb)) }
       }
       SfBytesView => { return convert_acc(pt == "str") }
-      SfI64 | SfU8 => {}
+      SfI64 | SfU8 | SfTupleLit => {}
     }
   }
   vt : ir::VTy = ir::sty_get_cur(e)
@@ -22423,6 +22501,14 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
 }
 
 pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  emit_gas_raw(e, sb, cx, a, nl)
+  ## the word of a signed sub-word place, extended again (`place_sext_bytes`)
+  xw := lower_layout::place_sext_bytes(e, cx.src)
+  if xw == 1 { push_str(sb, "  popq %rax\n  movsbq %al, %rax\n  pushq %rax\n") }
+  if xw == 2 { push_str(sb, "  popq %rax\n  movswq %ax, %rax\n  pushq %rax\n") }
+  if xw == 4 { push_str(sb, "  popq %rax\n  movslq %eax, %rax\n  pushq %rax\n") }
+}
+emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   match deref(e) {
     Expr::Num(v, s, n) => {
       push_str(sb, "  movq $")
@@ -24211,6 +24297,7 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if rcv_ty.n != 0 {
             c0 := implicit_targ_from_recv(cx.decls, cx.src, gi, rcv_ty.s, rcv_ty.n, 0, a)
             c1 := implicit_targ_from_recv(cx.decls, cx.src, gi, rcv_ty.s, rcv_ty.n, 1, a)
+            refuse_call_recv(cx, gi, arg_expr_at(args_head, 0, a), cs, c0, c1, CSpan(s = 0, n = 0))
             if c0.n != 0 and c1.n != 0 {
               impl_pay = true
               ta = c0
@@ -25493,7 +25580,11 @@ pub emit_gas := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## Narrow the load to the pointee width when it is a KNOWN sub-word scalar (`ptr(u8)` etc.,
       ## seen through the parser-preserved `Bitcast`); word-sized / unknown keeps the full `movq`.
       push_str(sb, "  popq %rax\n")
-      emit_deref_load(sb, deref_pointee_bytes(p, cx), deref_pointee_signed(p, cx))
+      drec : ir::VTy = sema::sema_deref_vty(e, p, cx.src)
+      drw := lower_layout::vty_sub_word(drec)
+      drg : ir::Sgn = drec.sg
+      if drw != 0 { emit_deref_load(sb, drw, ir::sgn_eq(drg, ir::Sgn.SgS)) }
+      else { emit_deref_load(sb, deref_pointee_bytes(p, cx), deref_pointee_signed(p, cx)) }
       push_str(sb, "  pushq %rax\n")
     }
     ## A preserved `bitcast` either carries a bare narrow scalar target or a pointer/aggregate target.
@@ -29593,7 +29684,7 @@ emit_match_stmt := fn(scrut : ptr(Expr), head_in : Option(ptr(mut Arm)), in out 
 ## parsed, so no instance type ever spells one and this detector never returns 11.) The KIND integers
 ## are the lower's own; the spec contract is the arm NAMES, which `comptime_kind_of_name` mirrors. Drives
 ## the comptime `match typeinfo(T)` / `match typeinfo(T){…}` kind-dispatch.
-comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
+pub comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
   if it_l == 0 { return 0 - 1 }
   if str_at((src + it_s), 1) == "[" { return 5 }
   ## a TUPLE type `(T0, T1, …)` — kind 7 (drives `typeinfo(T)`'s `Tuple` arm).
@@ -29631,7 +29722,7 @@ comptime_type_kind := fn(it_s : usize, it_l : usize, decls : ptr(rt::Vec), src :
 ## on a `Scalar`'s kind binding (`display`'s `match k { Int => … Float => … }`) needs this finer
 ## reading. Keyed by the instance type's NAME lexeme (the prelude scalar brands `iN`/`fN`/`bool`/
 ## `char` reify as `Scalar{kind}`); a user brand / unknown name falls through to 0 (the `_` arm).
-comptime_scalar_num_kind := fn(it_s : usize, it_l : usize, src : ptr(u8)) -> i64 {
+pub comptime_scalar_num_kind := fn(it_s : usize, it_l : usize, src : ptr(u8)) -> i64 {
   if it_l == 0 { return 0 }
   nm := str_at((src + it_s), it_l)
   if nm == "bool" { return 1 }
@@ -29799,6 +29890,12 @@ guard_pred_body_expr := fn(bs : Option(ptr(mut Stmt)), val : ptr(Expr)) -> ptr(E
   sema::sema_guard_stmt_ret_expr(stmt_at(bs, "guard predicate body: empty list"))   ## else must be a lone `return <expr>`
 }
 
+## The name `typeinfo(X)` is asked about as written, or the empty span when `scrut` is not such a call of a
+## bare name: `guard_typeinfo_arg_type` with nothing bound.
+pub typeinfo_arg_name := fn(scrut : ptr(Expr), src : ptr(u8), a : rt::Arena) -> CSpan {
+  tp := GuardTP(gp_s = 0, gp_l = 0, its = 0, itl = 0, gp2_s = 0, gp2_l = 0, its2 = 0, itl2 = 0, gp3_s = 0, gp3_l = 0, its3 = 0, itl3 = 0)
+  guard_typeinfo_arg_type(scrut, ptr(tp), src, a)
+}
 ## The RESOLVED concrete type a `typeinfo(X)` comptime call names, threaded through the instance bindings
 ## `tp` (any of the 1st/2nd/3rd type-params, or a concrete type used as-is); `CSpan(0,0)` when `scrut` is
 ## not a `typeinfo(type)` call. Backs both the is-KIND fold and the field/variant-COUNT fold.
@@ -32422,7 +32519,7 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
   mut ir_agg_w : usize = 0
   mut ir_swidth : usize = 2
   if IRP_NGBAR > 0 {
-    ir_shape := fn_scratch_shape(d, p.decls, p.src, deref(p.mar))
+    ir_shape := fn_scratch_shape(d, ptr(slots), p.decls, p.src, deref(p.mar))
     ir_swidth = ir_shape.width
     mdep := ir_shape.levels
     ir_tslot = i64(svec_len(ptr(slots)))
@@ -32998,7 +33095,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   mut lt := svec_len(ptr(slots))
   svec_push(slots, SlotEntry(ns = 0, nl = 0, off = lt, sns = 0, snl = 0, ek = 0, estride = 1, eek = 0, is_ref = false))
   lt = svec_len(ptr(slots))
-  shape := fn_scratch_shape(d, p.decls, p.src, deref(p.mar))
+  shape := fn_scratch_shape(d, ptr(slots), p.decls, p.src, deref(p.mar))
   scr_w := shape.width
   ## reserve `scr_w` words PER simultaneously-live match level (see LCtx.mdepth): a match nested `d`
   ## deep needs `d` scratch levels so an inner materialization never clobbers an outer scrutinee.
@@ -35664,6 +35761,26 @@ x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : us
       false
     }
     None => { false }
+  }
+}
+## The position in mono's list of the instance of the generic declared at `at` (its name's offset) with
+## the written type arguments, which is the identity sema recorded its body under (`sema_inst_walk`).
+## Asked by the declaration's offset, not its index: a twin's declarations are a pruned copy of the ones
+## the list counts, with other indexes over the same source.
+pub mono_inst_index := fn(src : ptr(u8), at : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize) -> Option(usize) {
+  match MONO_INSTS {
+    Some(hp) => {
+      n := ivec_len(hp)
+      mut i : usize = 0
+      while i < n {
+        e := ivec_at(hp, i)
+        d := deref(lower_ctx::decl_get(mono_decls(), e.gi))
+        if d.name_start == at and inst_targ_eq(src, e.ts, e.tl, ts, tl) and inst_targ_eq(src, e.ts2, e.tl2, ts2, tl2) and inst_targ_eq(src, e.ts3, e.tl3, ts3, tl3) { return Option(usize).Some(i) }
+        i = i + 1
+      }
+      Option(usize).None
+    }
+    None => { Option(usize).None }
   }
 }
 ## Mono's instance list (docs/ir-slice-1.md §8.1, prerequisite e1 of option A, §7). The x86 GENERICS

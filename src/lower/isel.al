@@ -647,8 +647,10 @@ sx_retreg := fn(k : usize) -> str {
 ## eight words or more is legacy's enum sret, the struct one's convention),
 ## and two for a view, its `{ptr, len}` pair. `rs`/`rn` is the result's type span.
 sx_agg_max_words := fn(x : SxX, rs : usize, rn : usize) -> usize {
-  if rn != 0 and struct_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
-  if rn != 0 and enum_decl_of(x.decls, x.src, rs, rn) >= 0 { return 7 }
+  ## An instance's result is spelled with its type arguments (`Option(S)`): the declaration is its head's.
+  bn := lower_layout::base_type_name(x.src, rs, rn)
+  if rn != 0 and struct_decl_of(x.decls, x.src, bn.s, bn.n) >= 0 { return 7 }
+  if rn != 0 and enum_decl_of(x.decls, x.src, bn.s, bn.n) >= 0 { return 7 }
   2
 }
 ## The register that holds the address of an aggregate result's `w` words while they move: %rcx for
@@ -794,7 +796,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       ## #1622: a callee with a narrow-element view in its signature is called only at its IR-built
       ## copy, and only when the plan emits one (`x86_isel_plan`); its legacy label is never named here.
       ## An instance's signature holds no view (the builder takes scalars and pointers only).
-      nvw := not inst and ir::sig_has_narrow_view(x.src, cd)
+      nvw := not inst and ir::sig_has_narrow_view(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
       ## #1813: an instance's `-> T` result is not a plain aggregate to legacy's sret (#1324), so it
       ## keeps the register ceiling below.
@@ -1197,7 +1199,7 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
 ## (`x86_isel_plan`), its IR-built copy is written first, under `sx_nv_label`, for its IR-built callers.
 x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> X86Emit {
   d : Decl = deref(lower_ctx::decl_get(decls, di))
-  if d.is_fn and ir::sig_has_narrow_view(src, d) {
+  if d.is_fn and ir::sig_has_narrow_view(decls, src, d) {
     if sx_nv_in(di) {
       nvsel : X86Emit = sx_sel(decls, di, sb, src, a, SxLbl.SlNarrow)
       if not x86fn_selected(nvsel) { panic("selfhost: x86 isel — the plan admitted an IR-built copy (#1622) the selector then refused") }
@@ -1222,7 +1224,7 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   ## convention. Legacy defines and calls an instance without the hidden result pointer whatever its
   ## result (#1324, as `sx_call` keeps), so an instance whose result would take one stays legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  if ir::sig_has_narrow_view(src, d) { return false }
+  if ir::sig_has_narrow_view(decls, src, d) { return false }
   match sx_sret_words(decls, src, d, ia) { Some(w) => { return false }; None => {} }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
@@ -1317,7 +1319,7 @@ sx_nv_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
 ## signature holds a narrow-element view.
 sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, i))
-  x86_plain_label(decls, src, d) and ir::sig_has_narrow_view(src, d)
+  x86_plain_label(decls, src, d) and ir::sig_has_narrow_view(decls, src, d)
 }
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
@@ -1390,7 +1392,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
       match ro {
         Some(r) => {
           d : Decl = deref(lower_ctx::decl_get(decls, r))
-          mut ok := not ir::sig_has_narrow_view(src, d) and not lower_attrs::decl_is_variadic(d, src, deref(mar))
+          mut ok := not ir::sig_has_narrow_view(decls, src, d) and not lower_attrs::decl_is_variadic(d, src, deref(mar))
             and not lower_attrs::fn_is_inline(src, d.name_start, d.name_len)
           if ok {
             sa : rt::Arena = deref(mar)
