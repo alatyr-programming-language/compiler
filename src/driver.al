@@ -2747,19 +2747,32 @@ d_self_param_base := fn(src : ptr(u8), d : Decl) -> DSpan {
   DSpan(s = 0, n = 0)
 }
 
-## Stdlib appendix §2.4 — does the type named `[ts, ts+tn)` provide `next(in out self)`? Returns that
-## overload's decl index + 1, else 0. Keyed on the SELF parameter's base type name, which is what
+## Do two base type spans name one type? By their declarations, each read where its text stands: two modules
+## may each declare a `Bag`, and an alias is the type it names (Declarations §1.3). By name where a side has
+## no declaration (a builtin, a type parameter).
+d_same_type := fn(decls : rt::Vec, src : ptr(u8), a : DSpan, b : DSpan) -> bool {
+  if a.n == 0 or b.n == 0 { return false }
+  mut dv := decls
+  da := lower_layout::targ_decl(ptr(dv), src, a.s, a.n)
+  if da >= 0 {
+    db := lower_layout::targ_decl(ptr(dv), src, b.s, b.n)
+    if db >= 0 { return da == db }
+  }
+  streq(src, a.s, a.n, b.s, b.n)
+}
+
+## Stdlib appendix §2.4 — does the type named `tb` provide `next(in out self)`? Returns that
+## overload's decl index + 1, else 0. Keyed on the SELF parameter's type, which is what
 ## makes `next` an OVERLOAD SET (`CharIter`, `SplitIter`, `HashMapIter` each declare their own) rather
 ## than one function; a slice, array, range or `Vec` matches none of them and keeps the counted loop.
-d_iter_next_decl := fn(decls : rt::Vec, src : ptr(u8), ts : usize, tn : usize) -> usize {
+d_iter_next_decl := fn(decls : rt::Vec, src : ptr(u8), tb : DSpan) -> usize {
   mut r : usize = 0
   mut i : usize = 0
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn and d.name_len != 0 {
       if str_at((src + d.name_start), d.name_len) == "next" {
-        sb := d_self_param_base(src, d)
-        if sb.n != 0 and streq(src, sb.s, sb.n, ts, tn) { r = i + 1 }
+        if d_same_type(decls, src, d_self_param_base(src, d), tb) { r = i + 1 }
       }
     }
     i = i + 1
@@ -2767,15 +2780,14 @@ d_iter_next_decl := fn(decls : rt::Vec, src : ptr(u8), ts : usize, tn : usize) -
   r
 }
 
-## Stdlib appendix §2.4 — does the type named `[ts, ts+tn)` provide `iter(self)`? That overload's decl
+## Stdlib appendix §2.4 — does the type named `tb` provide `iter(self)`? That overload's decl
 ## index + 1, else 0. Its receiver may be a scoped reference (`iter(T : type, v : ptr(Vec(T)))`).
-d_iter_iter_decl := fn(decls : rt::Vec, src : ptr(u8), ts : usize, tn : usize) -> usize {
+d_iter_iter_decl := fn(decls : rt::Vec, src : ptr(u8), tb : DSpan) -> usize {
   mut i : usize = 0
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn and d.name_len != 0 and str_at((src + d.name_start), d.name_len) == "iter" {
-      sb := d_idxop_self_base(src, d)
-      if sb.n != 0 and streq(src, sb.s, sb.n, ts, tn) { return i + 1 }
+      if d_same_type(decls, src, d_idxop_self_base(src, d), tb) { return i + 1 }
     }
     i += 1
   }
@@ -2919,7 +2931,7 @@ d_call_ret_base := fn(cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut
     if not arg_any(ah) { return DSpan(s = 0, n = 0) }
     ## a receiver is taken by a scoped reference too (`iter`'s `c : ptr(Counts)`), so both sides are
     ## compared seen through one
-    ab := d_pointee_base(src, d_expr_type_base(deref(arg_at(ah, "argument list ended early")).e, decls, src, body, ph, na, depth + 1, mq))
+    ab := d_pointee_base(src, d_expr_type_base(deref(arg_at(ah, "argument list ended early")).e, decls, src, body, ph, na, depth, mq))
     if ab.n == 0 { return DSpan(s = 0, n = 0) }
     mut c2 := 0
     mut h2 := 0
@@ -2927,8 +2939,7 @@ d_call_ret_base := fn(cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut
     while j < rt::vec_len(decls) {
       d2 := deref(decl_at(Decl, rt::vec_get(decls, j)))
       if d2.is_fn and d2.name_len != 0 and d2.arity == nargs and d_callee_name_matches(src, d2, cs, cl) {
-        sb := d_idxop_self_base(src, d2)
-        if sb.n != 0 and streq(src, sb.s, sb.n, ab.s, ab.n) { c2 = c2 + 1; h2 = j + 1 }
+        if d_same_type(decls, src, d_idxop_self_base(src, d2), ab) { c2 = c2 + 1; h2 = j + 1 }
       }
       j = j + 1
     }
@@ -3041,7 +3052,7 @@ d_var_type_base := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8), bo
             Some(ie) => {
               lts := ast::local_type_span(src, en.ns, en.nl)
               if lts.n != 0 { return d_type_base_span(src, lts.s, lts.n) }
-              return d_expr_type_base(ie, decls, src, body, ph, na, depth + 1, DModQ(me = mq.me, s = mq.s, n = mq.n, sc = en.next, ar = mq.ar))
+              return d_expr_type_base(ie, decls, src, body, ph, na, depth, DModQ(me = mq.me, s = mq.s, n = mq.n, sc = en.next, ar = mq.ar))
             }
             None => { return DSpan(s = en.ts, n = en.tn) }
           }
@@ -3064,21 +3075,22 @@ d_var_type_base := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8), bo
 ## The base type NAME of an expression's value, for the ONE question these passes ask: which functions
 ## does its type provide? Only the forms a `for` iterable and an indexed base are actually written in are
 ## resolved — a name, a field, a dereference, a constructor literal and a call — and anything else
-## answers `{0, 0}`. The depth cap bounds the local-initializer chain.
+## answers `{0, 0}`. A step into an operand or out to the scope a name was declared in ends by itself; `depth`
+## counts the steps through a local of an ended block, which can name itself.
 d_expr_type_base := fn(e : ptr(Expr), decls : rt::Vec, src : ptr(u8), body : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), depth : usize, mq : DModQ) -> DSpan {
   if depth > 4 { return DSpan(s = 0, n = 0) }
   if unchecked bitcast(usize, e) == 0 { return DSpan(s = 0, n = 0) }
   mut r := DSpan(s = 0, n = 0)
   match deref(e) {
     Expr::Var(vs, vl) => { r = d_var_type_base(vs, vl, decls, src, body, ph, na, depth, mq) }
-    Expr::Field(fb, fs, fl) => { r = d_field_type_base(d_expr_type_base(fb, decls, src, body, ph, na, depth + 1, mq), fs, fl, decls, src, na) }
+    Expr::Field(fb, fs, fl) => { r = d_field_type_base(d_expr_type_base(fb, decls, src, body, ph, na, depth, mq), fs, fl, decls, src, na) }
     Expr::Deref(p) => {
-      pt := d_expr_type_base(p, decls, src, body, ph, na, depth + 1, mq)
+      pt := d_expr_type_base(p, decls, src, body, ph, na, depth, mq)
       if pt.n != 0 and str_at((src + pt.s), pt.n) == "ptr" { r = d_pointee_base(src, pt) }
     }
     Expr::StructLit(sns, snl, snn, sah) => { r = d_type_base_span(src, sns, snl) }
     Expr::Call(cs, cl, cnn, cah) => { r = d_call_ret_base(cs, cl, cnn, cah, decls, src, body, ph, na, depth, mq) }
-    Expr::Unchecked(inner) => { r = d_expr_type_base(inner, decls, src, body, ph, na, depth + 1, mq) }
+    Expr::Unchecked(inner) => { r = d_expr_type_base(inner, decls, src, body, ph, na, depth, mq) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
@@ -3102,12 +3114,9 @@ d_iterfor_name := fn(a : ptr(mut rt::Arena), src_int : usize, pre : str, name : 
   unchecked ((base_abs + pre.len) - src_int)
 }
 
-## A synthesized fixed identifier (`next`, `unwrap`, `Some`, `None`) in the AST arena, addressed the
-## same way. The callee spellings are UNQUALIFIED on purpose: Stdlib §1 injects the base prelude
-## unqualified, and a program's own iterator declares its `next` in the program's own module, so both
-## resolve the way the hand-written driver `next(cursor)` does. An iterator whose `next` is neither
-## visible nor in scope makes the desugared call FAIL TO RESOLVE — a rejected build, never a wrong
-## value.
+## A synthesized fixed identifier (`unwrap`, `Some`, `None`, an index operator's name) in the AST arena,
+## addressed the same way. Stdlib §1 injects the base prelude unqualified, so `unwrap` is spelled bare; `iter`
+## and `next` are spelled by `d_iterfor_callee`.
 d_iterfor_lit := fn(a : ptr(mut rt::Arena), src_int : usize, name : str, lenout : ptr(mut usize)) -> usize {
   mut sb := rt::strbuf(deref(a), 32)
   total := rt::push_str(sb, name)
@@ -3116,11 +3125,20 @@ d_iterfor_lit := fn(a : ptr(mut rt::Arena), src_int : usize, name : str, lenout 
   unchecked (base_abs - src_int)
 }
 
+## #1925 — the callee of the `iter` or `next` call a `for` stands for (CF-11): the declaration `d` this pass
+## resolved by the receiver's type, spelled by its module path, so that no `iter` of the calling module or a
+## sibling answers for it. A refusal at the call shows the line of the `for`'s variable, at `at`.
+d_iterfor_callee := fn(d : Decl, at : usize, src : ptr(u8), na : ptr(mut rt::Arena)) -> DSpan {
+  q := lower::qual_decl_name(d, src, na)
+  ast::synth_origin_mark(q.s, at)
+  DSpan(s = q.s, n = q.n)
+}
+
 ## Rewrite ONE iterable-form `for` into the `next`-driven loop (the shape in this band's block
 ## comment). The `for` node itself is OVERWRITTEN with the temp binding so the list predecessor's
 ## `next` link stays valid without a second pass; the loop, the `next` call, the match and the
 ## loop-var binding hang off it, and the original body is spliced in behind the binding.
-d_iterfor_rewrite := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo : ptr(Expr), fb : Option(ptr(mut Stmt)), nx : Option(ptr(mut Stmt)), pays : usize, payl : usize, src : ptr(u8), na : ptr(mut rt::Arena)) {
+d_iterfor_rewrite := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo : ptr(Expr), fb : Option(ptr(mut Stmt)), nx : Option(ptr(mut Stmt)), nd : Decl, pays : usize, payl : usize, src : ptr(u8), na : ptr(mut rt::Arena)) {
   src_int := unchecked bitcast(usize, src)
   n := D_ITERFOR_N
   D_ITERFOR_N = D_ITERFOR_N + 1
@@ -3130,8 +3148,7 @@ d_iterfor_rewrite := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo : ptr(E
   ops := d_iterfor_name(na, src_int, "", "__foropt", n, ptr(opl))
   mut pyl := 0
   pys := d_iterfor_name(na, src_int, "", "__forpay", n, ptr(pyl))
-  mut nxl := 0
-  nxs := d_iterfor_lit(na, src_int, "next", ptr(nxl))
+  nxc := d_iterfor_callee(nd, fns, src, na)
   mut uwl := 0
   uws := d_iterfor_lit(na, src_int, "unwrap", ptr(uwl))
   mut sml := 0
@@ -3151,7 +3168,7 @@ d_iterfor_rewrite := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo : ptr(E
   mst := parser::snode(na, Stmt.Match(parser::newnode(na, Expr.Var(ops, opl)), Option.Some(arms), Option.None))
   ## `__foropt<N> := next(__forit<N>)`, then the match — both inside the loop
   nca := parser::gnode(na, Arg(e = parser::newnode(na, Expr.Var(its, itl)), next = Option.None))
-  ost := parser::snode(na, Stmt.Assign(ops, opl, parser::newnode(na, Expr.Call(nxs, nxl, 1, Option.Some(nca))), Option.Some(mst)))
+  ost := parser::snode(na, Stmt.Assign(ops, opl, parser::newnode(na, Expr.Call(nxc.s, nxc.n, 1, Option.Some(nca))), Option.Some(mst)))
   lst := parser::snode(na, Stmt.Loop(Option.Some(ost), nx))
   ## `@label(name) for …` labels the LOOP; move the mark off the node that becomes the binding so a
   ## labeled `break name` still resolves and the binding does not inherit a control label.
@@ -3181,20 +3198,28 @@ d_type_text_ours := fn(decls : rt::Vec, at : usize, me : usize) -> bool {
 
 ## #1925 — the call `iter(E)` for `E` whose base type is `tb`, `id` being the `iter` that takes it. When `E`
 ## is a name and its type's text carries the arguments `iter` takes as type parameters, they are written
-## out, `iter(T, ptr(E))`: the call `E.iter()` stands for (Types §4.5), with nothing left to infer. In any
+## out, `iter(T, ptr(E))`: the call `E.iter()` stands for (Types §4.5), with nothing left to infer. An `iter`
+## without type parameters gets the same receiver. In any
 ## other case it is the method call, whose type arguments mono infers from the receiver or refuses.
-d_iterfor_call := fn(e : ptr(Expr), tb : DSpan, id : Decl, mq : DModQ, decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena)) -> ptr(Expr) {
-  mut il : usize = 0
-  ## unchecked-ok: a synthesized name is addressed relative to the source base, as `d_iterfor_rewrite` does.
-  ils := d_iterfor_lit(na, unchecked bitcast(usize, src), "iter", ptr(il))
+d_iterfor_call := fn(e : ptr(Expr), tb : DSpan, id : Decl, at : usize, mq : DModQ, decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena)) -> ptr(Expr) {
+  ic := d_iterfor_callee(id, at, src, na)
   bare := parser::gnode(na, Arg(e = e, next = Option.None))
-  implicit := Expr.Call(ils, il, 1, Option.Some(bare))
+  implicit := Expr.Call(ic.s, ic.n, 1, Option.Some(bare))
   ev := lower_ctx::var_name_span(e)
   pb := d_pointee_base(src, tb)
-  if ev.n == 0 or not id.is_generic { return parser::newnode(na, implicit) }
+  if ev.n == 0 { return parser::newnode(na, implicit) }
   ## the receiver as `iter` takes it: `E` itself when it already is a pointer
   mut rcv := e
   if pb.s == tb.s { rcv = parser::newnode(na, Expr.AddrOf(e)) }
+  if not id.is_generic {
+    ## an `iter` with a `ptr(R)` slot takes the place's address (Types §4.5); a `ptr(mut R)` one stays the
+    ## method call, whose receiver's mutability `sema` asks
+    sb := d_self_param_base(src, id)
+    if str_at((src + sb.s), sb.n) != "ptr" or pb.s != tb.s { return parser::newnode(na, implicit) }
+    inner := d_type_arg0_span(src, sb.s, sb.n)
+    if inner.n > 4 and str_at((src + inner.s), 4) == "mut " { return parser::newnode(na, implicit) }
+    return parser::newnode(na, Expr.Call(ic.s, ic.n, 1, Option.Some(parser::gnode(na, Arg(e = rcv, next = Option.None)))))
+  }
   mut nt : usize = 0
   mut args : Option(ptr(mut Arg)) = Option.Some(parser::gnode(na, Arg(e = rcv, next = Option.None)))
   mut p := id.params_head
@@ -3229,7 +3254,7 @@ d_iterfor_call := fn(e : ptr(Expr), tb : DSpan, id : Decl, mq : DModQ, decls : r
     if ta.n == 0 or not streq(src, want.s, want.n, nm.s, nm.n) or not d_type_text_ours(decls, ta.s, mq.me) { return parser::newnode(na, implicit) }
     args = Option.Some(parser::gnode(na, Arg(e = parser::newnode(na, Expr.Var(ta.s, ta.n)), next = args)))
   }
-  parser::newnode(na, Expr.Call(ils, il, nt + 1, args))
+  parser::newnode(na, Expr.Call(ic.s, ic.n, nt + 1, args))
 }
 
 ## The receiver of `E.iter()` (`iter(E)`), a call with the method's type arguments left out; None for any
@@ -3259,7 +3284,7 @@ d_iterfor_try := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo0 : ptr(Expr
   mut rcv := flo0
   mut tb := d_expr_type_base(flo0, decls, src, body, ph, na, 0, mq)
   mut ni : usize = 0
-  if tb.n != 0 { ni = d_iter_next_decl(decls, src, tb.s, tb.n) }
+  if tb.n != 0 { ni = d_iter_next_decl(decls, src, tb) }
   if ni == 0 {
     ## a written `v.iter()` is the same call, over the same receiver
     wr : Option(ptr(Expr)) = d_iter_receiver(flo0, src)
@@ -3272,12 +3297,12 @@ d_iterfor_try := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo0 : ptr(Expr
   mut flo := flo0
   if ni == 0 {
     pb := d_pointee_base(src, tb)
-    ii := d_iter_iter_decl(decls, src, pb.s, pb.n)
+    ii := d_iter_iter_decl(decls, src, pb)
     if ii == 0 { return }
     id := deref(decl_at(Decl, rt::vec_get(decls, ii - 1)))
-    ce := d_iterfor_call(rcv, tb, id, mq, decls, src, na)
+    ce := d_iterfor_call(rcv, tb, id, fns, mq, decls, src, na)
     ib := d_type_base_span(src, id.ret_ts, id.ret_tl)
-    if ib.n != 0 { ni = d_iter_next_decl(decls, src, ib.s, ib.n) }
+    if ib.n != 0 { ni = d_iter_next_decl(decls, src, ib) }
     if ni == 0 {
       ## null-ok: a `for` with no upper bound is the iterable form, whose `hi` is a null Expr link (ast.al)
       deref(stmt_p(Stmt, s)) = Stmt.For(fns, fnl, ce, unchecked bitcast(ptr(Expr), 0), fb, nx)
@@ -3297,7 +3322,7 @@ d_iterfor_try := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo0 : ptr(Expr
   if pay.n == 0 {
     panic("selfhost: `for x in <iterator>` whose `next` returns a bare `Option` with no type argument is not lowered — the loop variable has no payload type to bind. [fail-loud guard: never the counted slice loop]")
   }
-  d_iterfor_rewrite(s, fns, fnl, flo, fb, nx, pay.s, pay.n, src, na)
+  d_iterfor_rewrite(s, fns, fnl, flo, fb, nx, nd, pay.s, pay.n, src, na)
 }
 
 ## ---- #987 — THE INDEX OPERATOR ON A LIBRARY AGGREGATE (Types §4.5 / OP-3, Stdlib appendix §6) ----
@@ -9373,7 +9398,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
           ## assignment lowering and step-2 ambient injection do not happen, and sema rejects
           ## well-formed programs. `check_files` calls the same three at line 8189.
           d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-                  d_desugar_iter_and_index(decls, ptr(na), srcb)
+          d_desugar_iter_and_index(decls, ptr(na), srcb)
           ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): collect and hand over the instance set, as
           ## `build` does, so `check` and `build` reach the same per-instance verdict.
           ca := pass_arena()

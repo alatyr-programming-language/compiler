@@ -9230,6 +9230,38 @@ main := fn() -> u64 {
 }
 EOF
 }
+## #1402, #1591: valid programs this compiler cannot lower yet are refused at their line, never built wrong:
+## a method on a loop variable that hides a local (the two share a slot), and a range of a module array whose
+## elements the array keeps one to a word.
+issue1402_refused_at_the_line_held_test() {
+  local d="$T/issue1402_refused_at_the_line" n needle got
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL issue1402_refused_at_the_line: scratch"; fail=1; return; }
+  cat > "$d/hides_local.al" <<'EOF'
+main := fn() -> u64 {
+  o : Option(u64) = Option(u64).Some(2)
+  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
+  mut n : u64 = 0
+  z := unwrap_or(u64, o, 5)
+  for o in xs { n += o.unwrap_or(5) }
+  n + unwrap_or(u64, o, 1)
+}
+EOF
+  cat > "$d/narrow_module_array.al" <<'EOF'
+G : [u8; 4] = [1, 2, 3, 4]
+main := fn() -> u64 {
+  s := G[1..3]
+  u64(s.len)
+}
+EOF
+  while read -r n needle; do
+    ( cd "$d" && "$CC" -o "$n" "$n.al" ) > "$d/$n.log" 2>&1; got=$?
+    if [ "$got" != 0 ] && [ ! -e "$d/$n" ] && grep -qF "$needle" "$d/$n.log" && grep -qE '^  (for o in xs|s := G)' "$d/$n.log"; then echo "ok   issue1402_refused_$n: refused at its line"
+    else echo "FAIL issue1402_refused_$n: rc=$got, or no quoted line and [$needle]"; fail=1; fi
+  done <<'EOF'
+hides_local cannot be inferred from its receiver
+narrow_module_array a range of this module array is not built
+EOF
+}
 ## #1925, #1347 (Control Flow §6, Stdlib appendix §2.4): `for x in c` walks what the container's own `iter` gives.
 issue1925_for_over_container_held_test() {
   held_program issue1925_u8 42 x86_64 <<'EOF'
@@ -9482,6 +9514,190 @@ main := fn() -> u64 {
     for x in v { n += u64(x) }
     n += cnt(u8, ptr(v)) - 1
   }
+  n
+}
+EOF
+  held_program issue1925_own 18 x86_64 <<'EOF'
+## the program's own `iter` beside a Vec's
+vec := alloc::vec
+B := struct { s : Slice(u64) }
+iter := fn(b : B) -> Slice(u64) { b.s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  a : [u64; 2] = [5, 6]
+  b := B(s = a[0..2])
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(7).expect("p")
+  for x in b { n += x }
+  for x in v { n += x }
+  n
+}
+EOF
+  held_program issue1925_own_unwalked 11 x86_64 <<'EOF'
+## an own `iter` whose type is never walked
+vec := alloc::vec
+B := struct { k : u64, s : Slice(u64) }
+iter := fn(b : ptr(B)) -> Slice(u64) { deref(b).s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u32, ptr(mut ar))
+  v.push(4).expect("p")
+  v.push(7).expect("p")
+  for x in v { n += u64(x) }
+  n
+}
+EOF
+  held_program issue1925_own_generic 16 x86_64 <<'EOF'
+## an own generic `iter`
+vec := alloc::vec
+Pair := fn(T : type) -> type { struct { a : T, b : T, s : Slice(T) } }
+iter := fn(T : type, p : ptr(Pair(T))) -> Slice(T) { deref(p).s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(7).expect("p")
+  v.push(9).expect("p")
+  for x in v { n += x }
+  n
+}
+EOF
+  held_program issue1925_own_number 16 x86_64 <<'EOF'
+## an own `iter` of a number
+vec := alloc::vec
+iter := fn(n : u64) -> u64 { n + 1 }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(7).expect("p")
+  v.push(9).expect("p")
+  for x in v { n += x }
+  n
+}
+EOF
+  held_program issue1925_own_generic_fn 11 x86_64 <<'EOF'
+## the same, walked in a generic function
+vec := alloc::vec
+Pair := fn(T : type) -> type { struct { a : T, b : T, s : Slice(T) } }
+iter := fn(T : type, p : ptr(Pair(T))) -> Slice(T) { deref(p).s }
+walk := fn(T : type, v : ptr(vec::Vec(T))) -> u64 { mut n : u64 = 0 ; for x in v { n += u64(x) } ; n }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut v := vec::new(u32, ptr(mut ar))
+  v.push(4).expect("p")
+  v.push(7).expect("p")
+  walk(u32, ptr(v))
+}
+EOF
+  held_program issue1925_sibling 11 x86_64 <<'EOF'
+@@ m.al
+## a sibling module's `iter`
+pub B := struct { k : u64, s : Slice(u64) }
+pub iter := fn(b : ptr(B)) -> Slice(u64) { deref(b).s }
+@@ main.al
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+  mut v := alloc::vec::with_capacity(u32, 4)
+  v.push(4).expect("p")
+  v.push(7).expect("p")
+  for x in v { n += u64(x) }
+  }
+  n
+}
+EOF
+  held_program issue1925_two_value 61 x86_64 <<'EOF'
+@@ m.al
+## two modules, each with a type and an `iter`
+pub Bag := struct { s : Slice(u64) }
+pub iter := fn(b : Bag) -> Slice(u64) { b.s }
+@@ q.al
+pub Box := struct { k : u64, s : Slice(u64) }
+pub iter := fn(b : Box) -> Slice(u64) { b.s }
+@@ main.al
+go := fn(b : m::Bag, c : q::Box) -> u64 {
+  mut t : u64 = 0
+  for x in b { t += x }
+  for x in c { t += 10 * x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [5, 6]
+  go(m::Bag(s = a[0..2]), q::Box(k = 1, s = a[0..1]))
+}
+EOF
+  held_program issue1925_two_pointer 61 x86_64 <<'EOF'
+@@ m.al
+## the same with `ptr` receivers
+pub Bag := struct { s : Slice(u64) }
+pub iter := fn(b : ptr(Bag)) -> Slice(u64) { deref(b).s }
+@@ q.al
+pub Box := struct { k : u64, s : Slice(u64) }
+pub iter := fn(b : ptr(Box)) -> Slice(u64) { deref(b).s }
+@@ main.al
+go := fn(b : m::Bag, c : q::Box) -> u64 {
+  mut t : u64 = 0
+  for x in b { t += x }
+  for x in c { t += 10 * x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [5, 6]
+  go(m::Bag(s = a[0..2]), q::Box(k = 1, s = a[0..1]))
+}
+EOF
+  held_program issue1925_two_same_name 41 x86_64 <<'EOF'
+@@ m.al
+## the same with one type name in both
+pub Bag := struct { s : Slice(u64), r : Slice(u64) }
+pub iter := fn(b : ptr(Bag)) -> Slice(u64) { deref(b).s }
+@@ q.al
+pub Bag := struct { s : Slice(u64), r : Slice(u64) }
+pub iter := fn(b : ptr(Bag)) -> Slice(u64) { deref(b).r }
+@@ main.al
+go := fn(b : m::Bag, d : q::Bag) -> u64 {
+  mut t : u64 = 0
+  for x in b { t += x }
+  for x in d { t += 10 * x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [5, 6]
+  c : [u64; 2] = [1, 2]
+  go(m::Bag(s = a[0..2], r = c[0..2]), q::Bag(s = a[0..2], r = c[0..2]))
+}
+EOF
+  held_program issue1925_copies 10 x86_64 <<'EOF'
+## nine copies of a Vec
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut a := vec::new(u64, ptr(mut ar))
+  a.push(3).expect("p")
+  a.push(7).expect("p")
+  b := a
+  c := b
+  d := c
+  e := d
+  f := e
+  g := f
+  h := g
+  i := h
+  j := i
+  mut n : u64 = 0
+  for x in j { n += x }
   n
 }
 EOF
@@ -18160,6 +18376,7 @@ ir_view_of_str_oob_held_test
 ## #1172, #1402, #1925, #1846, #2442, #1591: values that kept the wrong size, type or bound in one position.
 issue1172_foreign_struct_payload_held_test
 issue1402_ufcs_receiver_type_held_test
+issue1402_refused_at_the_line_held_test
 issue1925_for_over_container_held_test
 issue1846_ambient_allocator_positions_held_test
 issue2442_option_field_from_call_held_test
