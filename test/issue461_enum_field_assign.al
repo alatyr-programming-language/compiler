@@ -14,9 +14,7 @@
 ##   81 / 82 / 83 / 84       a CONTROL that already worked stopped working
 ## All pass -> 42. Parent 5eb6739 exits 51.
 ##
-## x86-only (`run_x86`): on aarch64 and riscv64 this shape is a fail-loud trap today, and the wasm
-## field READ is issue #449, so there is no fourth backend to agree with yet. The corpus manifest
-## records all four columns for this file regardless.
+## All four backends build it from the shared IR (#1992) and answer 42.
 
 Tag := enum { Red, Green, Blue }
 Pay := enum { A(u64), B(u64, u64) }
@@ -170,6 +168,4 @@ main := fn() -> u64 {
   if r11 != 0 { return r11 }
   42
 }
-## expect(x86_64): run 42
-## expect(aarch64): trap
-## expect(riscv64): trap
+## expect: run 42

@@ -24043,7 +24043,13 @@ pub enforce_declared_limits := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(m
   ## module). `no_comptime` → no `comptime if`/`for`/`match`; `no_alloc` → no `allocate(…)` call. Reject
   ## located at the fn name. Lib modules exempt. Additive: a module with no `@limits` is never restricted
   ## (the `and` short-circuits before the body walk). A `@limits(no_comptime)` in file A does NOT restrict
-  ## file B.
+  ## file B. A program with no `@limits` marker at all has nothing to enforce.
+  mut limited := false
+  for i in 0..cnt {
+    mp := decl_get(decls, i)
+    if deref(mp).arity == 99 and deref(mp).kind == lower_layout::DECL_KIND_VALUE and deref(mp).ret_tl != 0 { limited = true }
+  }
+  if not limited { return 0 }
   for i in 0..cnt {
     dl := deref(decl_get(decls, i))
     if is_lib_module(src, dl.mod_start, dl.mod_len) { }
