@@ -2135,6 +2135,7 @@ ib_hole_of := fn(decls : ptr(rt::Vec), src : ptr(u8), x : ptr(Expr)) -> IbHole {
     if lower::hole_brand_no_render(decls, src, sp.s, sp.n) { return IbHole.HoNone }
     return IbHole.HoType(IbSpan(s = sp.s, n = sp.n))
   }
+  if spell_char_lit(sp) { return IbHole.HoNone }
   if spell_i64(sp) { return IbHole.HoInt }
   if sp.layers != 0 { return IbHole.HoNone }
   mut arith := false
@@ -4372,7 +4373,7 @@ ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
 ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
   bv : IbB = deref(bp)
   f : SpellForm = sp.form
-  match f { SfText => {}; SfBytesView | SfI64 | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
+  match f { SfText => {}; SfBytesView | SfI64 | SfCharLit | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
   if sema::sema_spell_unbound(sp, bv.src) { return IbRecPt.RpNone }
   wm : sema::SpanMod = sema::sema_span_module(bv.decls, bv.src, sp.s)

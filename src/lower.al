@@ -17510,7 +17510,7 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
     match f {
       SfText => { if sp.n != 0 { return convert_named_accepts(src, sp.s, sp.n, pts, ptl, pagg, pb.s, pb.n) } }
       SfBytesView => { return convert_acc(pagg == false and pt == "str") }
-      SfI64 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 8, signed = true), pi)) }
+      SfI64 | SfCharLit => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 8, signed = true), pi)) }
       SfU8 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 1, signed = false), pi)) }
       ## a tuple literal: its class alone, below
       SfTupleLit => {}
@@ -21365,7 +21365,7 @@ overload_rec_accepts := fn(src : ptr(u8), e : ptr(Expr), pb : CSpan, tpar : bool
         if sp.n != 0 and overload_type_known(src, at) { return convert_acc(overload_type_eq(src, at, pb)) }
       }
       SfBytesView => { return convert_acc(pt == "str") }
-      SfI64 | SfU8 | SfTupleLit => {}
+      SfI64 | SfCharLit | SfU8 | SfTupleLit => {}
     }
   }
   vt : ir::VTy = ir::sty_get_cur(e)

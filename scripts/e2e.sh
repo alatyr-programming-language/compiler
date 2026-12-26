@@ -8862,6 +8862,36 @@ EOF
   local E2E_TEST="$d"
   run_x86 wide_enum_parameter_match 42
 }
+## A `char` literal below the top of a hole's expression: its value is held as an integer, so the hole is refused
+## and never prints the number (Stdlib appendix §2.7 due: the character). The same form over integers prints.
+_print_char_hole_row() { # dir, name, module line, statements, hole; `A` and `B` are the two literals
+  local d="$1" n="$2" v got want
+  for v in char int; do
+    { printf '%s\n' "$3"; printf 'main := fn() -> u64 {\n  b : bool = true\n  k : u64 = 3\n  %s\n  print("{}\\n", %s)\n  42\n}\n' "$4" "$5"; } > "$d/t"
+    if [ "$v" = char ]; then sed "s/@A/'a'/g; s/@B/'b'/g" "$d/t" > "$d/${n}_$v.al"; else sed 's/@A/5/g; s/@B/6/g' "$d/t" > "$d/${n}_$v.al"; fi
+  done
+  if "$CC" -o "$d/$n.out" "$d/${n}_char.al" >"$d/$n.err" 2>&1; then echo "FAIL print_char_hole $n: a char literal was not refused"; fail=1; return; fi
+  grep -q 'template `print` hole whose argument type' "$d/$n.err" || { echo "FAIL print_char_hole $n: refused for another reason"; fail=1; return; }
+  "$CC" -o "$d/$n.out" "$d/${n}_int.al" >/dev/null 2>&1 || { echo "FAIL print_char_hole $n: the integer form does not build"; fail=1; return; }
+  _e2e_exec_capture "$d/$n.got" "$d/$n.out"; got=$?
+  if _e2e_runtime_failure "print_char_hole $n" "$got"; then return; fi
+  if [ "$got" != 42 ] || [ "$(cat "$d/$n.got")" != 5 ]; then echo "FAIL print_char_hole $n: the integer form"; fail=1; return; fi
+  echo "ok   print_char_hole $n: refused"
+}
+print_char_hole_held_test() {
+  local d="$T/print_char_hole_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL print_char_hole_held_test: scratch"; fail=1; return; }
+  _print_char_hole_row "$d" value_if '' '' 'if b { @A } else { @B }'
+  _print_char_hole_row "$d" value_match '' '' 'match k { 3 => @A; _ => @B }'
+  _print_char_hole_row "$d" constant 'C := @A' '' 'C'
+  _print_char_hole_row "$d" element '' 'xs := [@A, @B]' 'xs[0]'
+  _print_char_hole_row "$d" component '' 't := (@A, @B)' 't.0'
+  _print_char_hole_row "$d" unchecked '' '' 'unchecked @A'
+  _print_char_hole_row "$d" value_loop '' '' 'loop { break @A }'
+  _print_char_hole_row "$d" block '' '' '{ z := 1; @A }'
+  _print_char_hole_row "$d" pointee '' 'd := @A; p := ptr(d)' 'deref(p)'
+}
 ## Functions §7.1: `print("…{}…", args…)` is built by the shared IR, one library call per literal run and per
 ## hole. Each program prints the bytes written here and answers 42; `main` with a float local stays on the
 ## legacy emitter and has to print the same, except after an escape, where the legacy expansion loses the hole.
@@ -14849,6 +14879,7 @@ omitted_targ_call_receiver_held_test
 wide_enum_parameter_match_held_test
 ## #2502: `print` with a `{}` template.
 print_template_ir_held_test
+print_char_hole_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
