@@ -316,8 +316,28 @@
 # stores and address-taken narrow locals. Measured with this change's own compiler on an x86_64 Linux virtual
 # machine (`scripts/ir_census.sh --targets --part targets --jobs 4`), with main 6fcefcbd and #2446, #2455 and
 # #2465 merged: src 98 -> 51, lib 935 -> 452, corpus 1916 -> 1714, pilots 110 -> 76, refused 320 -> 319.
-src=51
-lib=452
-corpus=1714
+#
+# #1992, the selector's causes `selector` and `narrow-view`: the x86_64 selector defines the members of an
+# overload set and `@abi(c)` functions, calls `@abi(c)` functions that have a body, reads a module constant
+# that has no cell, takes the wide `-> T` result and the generic enum result of an instance, and emits a
+# function with a narrow view once when every caller of it is built from the IR. Measured with this change's
+# own compiler on the stack of #2400 (`scripts/ir_census.sh --targets --part targets`, a local machine under x86_64
+# emulation; `src` from the fd 96 rows of the compiler's self-build):
+# lib 935 -> 862, corpus 1916 -> 1851, pilots 110 -> 93, refused 320 -> 320. src stays 98: the fd 96 rows of the
+# self-build list 97, and the census counts one more; gate run 51801962644 read src=98.
+# The review of this stack added the functions `total`, `last` and `octets` of test/ir_abi_c_view.al, which
+# take narrow views, and `kept` of test/ir_const_word.al, legacy on purpose: corpus 1851 -> 1855.
+#
+# #1995 (epic #1992), for its stack of five (#1706, #1819, #1660 and the comment scan of #1565): the IR
+# builder builds `ptr(G)` of a module global, `ptr()` of an element, a field and an array parameter, and a
+# fixed array read through a pointer, chosen by an arm or held by a module global. Measured on omen with
+# this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), stacked on
+# #2454: lib 862 -> 861, corpus 1855 -> 1830; src, pilots and refused do not move. The walk read 1829 with
+# test/uint256.al timed out on the loaded machine; run alone it has one legacy function. Four of the 1830 are
+# functions of test/issue1706_ptr_computed_constant.al and test/issue1995_ptr_bool_elem.al, whose `ptr()` the
+# builder does not build. No other corpus function moved to the legacy emitter.
+src=39
+lib=376
+corpus=1618
 pilots=76
 refused=319

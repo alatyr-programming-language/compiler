@@ -134,6 +134,79 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.28 — 2026-12-26
+
+- **`alatyr fmt` keeps every comment** (#397, Tooling §4.3.4): a comment inside a body stays above the line it
+  documents, or one space after it. A trailing comment stays on the first line of a construct that is laid
+  out on several (#1554, TOOL-26), and on its own link of a member chain (TOOL-33). A second `fmt` changes
+  nothing, also when the file has no final newline.
+- **`alatyr fmt` writes an empty block as `{}`** (Tooling §4.3.2), no longer on two lines.
+- **`alatyr fmt` no longer writes `mut`** before a binding below a name that ends in `mut` (`x := is_mut`).
+- **`alatyr fmt` no longer writes a different program** (#1395, #654, #2142, Tooling §4.3): each formatted
+  declaration is compared with its source. One that `fmt` cannot rebuild, such as a `module` line or some
+  `comptime match` arms, is left as written and reported on standard error, and so is the rest of a file whose
+  declarations it cannot tell apart. An OR-pattern of a statement `match`, a `return` without a value, `~x` and
+  the operand of `unchecked` keep the form they were written in.
+- **A list or operator chain with an element laid out on several lines is wrapped** (#1553, TOOL-25), one
+  element per line, and so is the list around it.
+- **A `return`, `break` or `continue` that ends its line ends its statement** (Grammar §2.6): the next line is
+  no longer read as its value or its label, which changed the program or refused it.
+- **A bare `return` in a body with a result `-> T`, and a bare `break` out of a `loop` whose value is used, are
+  refused with the line of the keyword** (Functions §3.4, Control Flow §7.2, §7.3), also when written `return;`
+  or `break;`. Such a program built and answered a wrong value, or stopped with an internal error. Write the
+  value on the line of the `return` or `break`.
+- **Codegen: a comment that names a function no longer changes its code** (#1565). The scan that finds the
+  callers of a fixed-array parameter function counted words in comments, so mentioning the function there
+  held it to the legacy emitter, where a parameter shadowing a module constant answered the constant.
+- **Codegen: a module global array can be an array argument** (#1660). An immutable one crashed on x86_64;
+  it is now passed by a copy, as Functions §4.1 has it.
+- **Codegen: `ptr(G)` of a module global is built by the shared IR** (#1995). An immutable scalar or
+  struct global had no storage on x86_64, so `deref(ptr(g))` read a frame slot (#1706); it now has one
+  read-only cell, and every `ptr(g)` in the program is that address. A function that takes a global's
+  address no longer falls back to the legacy emitter, which also answered wrong values for the code around
+  it (#1550, #1565, #1645, #1665, #1696, #1837).
+- **Codegen: a whole fixed array read through a pointer keeps every element** (#1819, #1855, #1856, #1835,
+  #1665). `s.a = deref(p)`, `S(a = deref(p))`, an array argument `deref(p)`, an `if` or `match` arm and
+  `unchecked deref(p)` moved one word or crashed on x86_64; `p[lo..hi]` through a pointer to an array read
+  the wrong elements; `ys := xs` of an array parameter was refused. All are built by the shared IR. On
+  aarch64 and riscv64 an arm that is `deref(p)` of an array answered a wrong value; it is refused, located (#1811).
+- **Codegen: x86_64 refuses, located, an `if` or `match` arm that names a fixed array where it cannot copy it**
+  (#1992). In a function the legacy emitter builds, such as one with a float local, `v = if c { a } else { … }`
+  moved one word of `a` (40 for 42); a function the shared IR builds copies the whole array.
+- **Codegen: an `out` or `in out` parameter of an `@abi(c)` function is its caller's place** (#1992). On x86_64
+  a struct passed so was copied like an `in` one, so the caller kept its old value (7 for 28); it is now
+  passed by address (Functions §4.1) on both sides of the call.
+- **Codegen: an `@abi(c)` function reads every element of a narrow view** (#1992). On x86_64 a caller passed a
+  view of a `[u16; N]`, `[i32; N]` or `[u32; N]` whose elements lay one word apart, so the callee summed 10 for
+  42; the caller now comes from the shared IR, which lays them at their own size. A scalar passed as
+  `in out` no longer crashes there.
+- **Codegen: `ptr(xs[i])`, `ptr(s.f)` and `ptr` of an array parameter are built by the shared IR** (#1995), with
+  the index checked as the read's is. A narrow field's address, and a
+  `ptr(mut …)` of a narrow element (#549), still go to the legacy emitter.
+- **A call through an alias of a function is the call of that function** (#2156, Modules §4.1). With
+  `mk2 := m::mk`, `v := mk2()` read a struct result as a scalar and gave wrong fields or a crash; with
+  `z := loc`, `z(4).b` read 0 and `v := z(4)` did not link. The checker now writes the function's path into
+  the call, so every backend sees `m::mk()`. A local of the alias's name hides it only until its block ends
+  (Declarations §6.1). The call is checked like a direct one, with its refusals. Two more calls are refused
+  with their line: one whose function a local hides, and one with named arguments. A call
+  through an alias or a path (`m::f(6)`) now takes the callee's default for an argument it leaves out; it
+  read whatever the register held. An alias of a type is no longer taken for a function of that name.
+  Among overloads, an integer literal no longer selects a `bool` parameter, and a parameter whose type is an
+  alias takes a literal as the type itself does: `f(6)` over `f(b : bool)` and `f(n : u64, k : u64 = 3)`
+  answered the first and is 9 (Functions §1.4, §5.1).
+- **An alias of another module's function may have a built-in's name** (#2285, Declarations §6.1). With
+  `shl := m::add`, the call `shl(40, 2)` ran the built-in shift and answered 160; it calls `m::add` now, on
+  every backend, also for a nested module's function (`shl := m::i::f`). The same holds for `size`, `align`, `len`,
+  `str_eq`, `byte_at`, `panic`, `bitcast` and the others, and for a function a nested module declares under such a name.
+  A function declared under such a name is meant only in its own module and the modules under it: `shl(10, 2)` in `main`
+  no longer runs the `shl` that an unrelated module `m` declares.
+  This is so for a method call too: `v.shl(1)` is `shl(v, 1)`. Call `m::shl(v, 1)`, or bind `shl := m::shl`.
+  `shl`, `shr`, `rotl` and `rotr` of a struct, an enum, a `str`, an array or a float are refused, where they shifted
+  the value's first word.
+  The standard library's own calls keep the built-in. A call the aliased function does not accept is refused, as beside a
+  declared function (#1719). An alias of a function of the same module (`shl := f`), of a re-export or in `package.al` is not linked yet,
+  as under any other name (#2156); it fails the build instead of answering the built-in's value.
+
 ## 0.8.27 — 2026-12-26
 
 - **A qualified call reaches the member of an overload set its arguments select** (#455, #568, #1745, Modules

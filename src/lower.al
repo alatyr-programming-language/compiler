@@ -97,7 +97,7 @@ ecallee_is := ast::ecallee_is
 ## BARE NAME. It is the C-ABI half of the audit's `abi` band; the rest stays here because `lower::fnval`
 ## already names `emit_call_args`/`nstack_args`/`align_pad`/the float classifiers, and a child-to-child
 ## call is a SIBLING reach Modules §3 gives no legal spelling.
-(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
+(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
 ## AGGREGATE PLACE RESOLUTION + ADDRESSING (`src/lower/place.al`) — a CHILD module under MOD-12,
 ## imported by BARE NAME so the ~120 call sites are unchanged and the boundary stays
 ## `@inline`-transparent. The seam was picked by CO-CHANGE: these are the functions the four
@@ -2878,6 +2878,68 @@ global_needs_storage := fn(src : ptr(u8), d : Decl) -> bool {
   if local_is_mut(src, d.name_start) { return true }
   array_lit_info(d.value).is_a or fixed_array_byte_eek(src, d.name_start, d.name_len) != 0
 }
+## Can `ptr(d)` name a cell of immutable global `d` that is otherwise inlined (no `global_needs_storage`)?
+## A scalar or a struct literal whose initializer is foldable words, laid down as a `mut` one's would be.
+pub global_has_ro_cell := fn(src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.ret_tl != 0 or d.arity != 0 or global_needs_storage(src, d) { return false }
+  lower_layout::ex_is_foldable_word(d.value) or lower_layout::global_word_struct_cells(d) > 0
+}
+## #1706: the read-only static storage (Memory §2.3) of such a global, laid down where an address of it is
+## first taken. The guard writes it once per assembly file, however many functions ask and whichever trial
+## emission was rewound; the weak hidden symbol makes the copies of a split build one address.
+## A computed constant (`Q : u64 = 1000 / 7`, `B := A + 1`) has its value at its declared type there
+## (`x86_const_value`). Answers false, with nothing emitted, for a global whose words are not certain.
+pub emit_ro_global_cell := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.ret_tl != 0 or d.arity != 0 or global_needs_storage(src, d) { return false }
+  mut word : Option(i64) = Option(i64).None
+  if lower_layout::global_word_struct_cells(d) <= 0 {
+    word = x86_const_value(decls, src, d, a, 0)
+    match word { Some(v) => {}; None => { if not global_has_ro_cell(src, d) { return false } } }
+  }
+  push_str(sb, ".ifndef ")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  secn := global_section_name(src, d.name_start)
+  if secn.n != 0 {
+    push_str(sb, "\n  .pushsection ")
+    push_str(sb, str_at((src + secn.s), secn.n))
+    push_str(sb, ",\"a\",@progbits\n  .balign 8\n  .weak ")
+  } else { push_str(sb, "\n  .pushsection .rodata\n  .balign 8\n  .weak ") }
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, "\n  .hidden ")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, "\n")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, ":\n")
+  match word {
+    Some(v) => {
+      ## Two halves, low first: `push_int` of the least i64 would negate it.
+      ## unchecked-ok: the word's bit pattern, read unsigned to split it; every i64 has one.
+      u := unchecked bitcast(usize, v)
+      push_str(sb, "  .long ")
+      push_int(sb, i64(u % 4294967296))
+      push_str(sb, ", ")
+      push_int(sb, i64(u / 4294967296))
+      push_str(sb, "\n")
+    }
+    None => { emit_global_data_cells(d.value, sb, decls, src, a) }
+  }
+  push_str(sb, "  .popsection\n.endif\n")
+  true
+}
+## Push the address of the immutable global `[s, n)` names, when it has such a cell or a constant array's
+## storage. Answers false, with nothing emitted, for any other name.
+pub emit_ro_global_addr := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  md := lower_layout::ModSpan(s = GLOBAL_REF_MOD_S, l = GLOBAL_REF_MOD_L)
+  di := lower_layout::const_ref_decl(decls, src, s, n, md, GLOBAL_REF_MOD_SET)
+  if di < 0 { return false }
+  d := deref(lower_ctx::decl_get(decls, usize(di)))
+  if local_is_mut(src, d.name_start) { return false }
+  if not global_needs_storage(src, d) and not emit_ro_global_cell(sb, decls, src, d, a) { return false }
+  push_str(sb, "  leaq ")
+  emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+  push_str(sb, "(%rip), %rax\n  pushq %rax\n")
+  true
+}
 ## True if expr `v` is a bare `Var` naming a MUTABLE STRUCT global (`p := STATE`). Returns a BOOL (not
 ## a span) so the deep-stack CSpan fragility never bites; the caller recovers the struct span in its own
 ## frame via `struct_lit_info(mut_global_value(...))`. Used to bind + word-copy a whole-struct snapshot.
@@ -3220,6 +3282,15 @@ const_rhs := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ptr(Expr)
     if unchecked bitcast(usize, mcv) != 0 { return mcv }
   }
   v
+}
+## The value a binding at `use_s` is sized by. `const_rhs` answers a name only for an alias of a function
+## (`z := loc`); with a local `z` in scope the name is that local, whatever its size, and the store
+## (`lower::assign::const_rhs_unshadowed`) copies it (#2156). Every other constant is sized as before.
+const_rhs_sized := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), slots : ptr(SVec), ctslots : ptr(SVec), use_s : usize) -> ptr(Expr) {
+  r := const_rhs(v, decls, src)
+  vn := var_name_span(v)
+  if vn.n != 0 and var_name_span(r).n != 0 and name_shadowed(slots, ctslots, src, vn.s, vn.n, use_s) { return v }
+  r
 }
 ## The VALUE expr of field `[fs, fl)` of a module-level CONST STRUCT named by `base` (`ORIGIN.x`
 ## where `ORIGIN := Pt(x = …, y = …)`), else null. The const's `StructLit` args are in field
@@ -3714,15 +3785,14 @@ BindScope := enum { RestOfBlock, LoopBody }
 
 bind_scope_of := fn(src : ptr(u8), after : usize) -> BindScope {
   mut i := after
-  while src_is_blank(src_byte(src, i)) { i += 1 }
-  if src_byte(src, i) == 105 and src_byte(src, i + 1) == 110 and src_is_blank(src_byte(src, i + 2)) {
+  while lexrt::is_space(src_byte(src, i)) { i += 1 }
+  if src_byte(src, i) == 105 and src_byte(src, i + 1) == 110 and lexrt::is_space(src_byte(src, i + 2)) {
     return BindScope.LoopBody                                           ## `in`
   }
   BindScope.RestOfBlock
 }
 
 src_byte := fn(src : ptr(u8), i : usize) -> u8 { bytes(str_at((src + i), 1))[0] }
-src_is_blank := fn(b : u8) -> bool { b == 32 or b == 9 or b == 10 or b == 13 }
 
 ## #1497 — is the binding whose name is `[ns, ns+nl)` still in scope at `use_s` (`ns < use_s`)? Walk the
 ## source between the two and count the braces, skipping string and char literals and `#` comments
@@ -8014,6 +8084,41 @@ deref_arr_len := fn(src : ptr(u8), ats : CSpan) -> Option(u64) {
 }
 
 
+## The `deref(…)` a twin would move ONE word of when it stores the value `v`: `v` itself, or the first such
+## arm of an `if` / `match` value, whose value is its arm's (Control Flow §4, §5; #1855). A twin asks
+## `refuse_deref_arr_copy` about the answer, so an array chosen by an arm is refused like a plain one. `v`
+## comes back unchanged when no arm holds one. The arms of one value have one type, so the first stands for all.
+pub deref_arr_arm := fn(v : ptr(Expr)) -> ptr(Expr) {
+  match deref(deref_arr_value(v)) {
+    Expr::If(c, t, x) => {
+      ta := deref_arr_arm(t)
+      if is_deref_value(ta) { return ta }
+      xa := deref_arr_arm(x)
+      if is_deref_value(xa) { return xa }
+      v
+    }
+    Expr::Match(scr, arms) => {
+      mut cur : Option(ptr(mut Arm)) = arms
+      loop {
+        match cur {
+          Some(aq) => {
+            arm := deref(arm_p(aq))
+            ba := deref_arr_arm(arm.body)
+            if is_deref_value(ba) { return ba }
+            cur = arm.next
+          }
+          None => { break }
+        }
+      }
+      v
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { v }
+  }
+}
+
 ## #1811 — aarch64, riscv64 and wasm do not copy a whole fixed array out of a pointer yet: aarch64
 ## reserved the block and moved ONE word into it, a wrong value masked only by an unrelated trap. Each
 ## twin asks this at every assignment it emits, passing its own answer for the target's declared type
@@ -8330,6 +8435,180 @@ reject_deref_arr_elem := fn(src : ptr(u8), ns : usize) {
 reject_deref_arr_len := fn(src : ptr(u8), ns : usize) {
   lower_show_src_line(src, ns)
   panic("selfhost: a fixed array copied out of a pointer (`v : [T; N] = deref(p)` or `v = deref(p)`) needs its length `N` written as an integer literal on this backend (#1809): a named constant or a constant expression is not evaluated by the copy yet (#1833); refused rather than copying a guessed element count")
+}
+
+## Is the value of `e` a fixed array, by the type sema recorded for the expression (docs/ir.md §3.8)?
+## `RaUnknown` when the record does not say. The record belongs to the binding the scope of `e` names; a frame entry is found
+## by the bare name and may be another binding of it, in a block that has closed or outside a `match` arm.
+RecArr := enum { RaArray, RaOther, RaUnknown }
+x86_rec_is_array := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> RecArr {
+  sp : ir::TySpell = ir::sty_spell_get_cur(e)
+  if ir::spell_array(sp) { return RecArr.RaArray }
+  if sp.layers != 0 { return RecArr.RaOther }
+  core := deref_arr_ann_core(src, CSpan(s = sp.s, n = sp.n))
+  if core.n >= 2 and str_at((src + core.s), 1) == "[" { return if lower_layout::arrty_semi(src, core.s, core.n) != 0 { RecArr.RaArray } else { RecArr.RaOther } }
+  vt : ir::VTy = ir::sty_get_cur(e)
+  c : ir::VCls = vt.cls
+  match c {
+    VcInt | VcBool | VcPtr | VcFloat | VcLit => { return RecArr.RaOther }
+    VcAgg => {
+      if sp.n != 0 and (struct_decl_of(decls, src, sp.s, sp.n) >= 0 or enum_decl_of(decls, src, sp.s, sp.n) >= 0) { return RecArr.RaOther }
+    }
+    VcAbsent | VcUnknown => {}
+  }
+  RecArr.RaUnknown
+}
+
+## x86_64's legacy emitter copies an array out of `deref(p)` only as the whole value of the assignment. As an
+## arm of an `if` / `match` (`deref_arr_arm`) it moved one word (40 for 42, #1855), so it is refused here, located;
+## the shared IR builds the arm, and only a function it does not build arrives here.
+x86_refuse_deref_arr_arm := fn(v : ptr(Expr), cx : ptr(LCtx), ns : usize, nl : usize) {
+  dv := deref_arr_arm(v)
+  if is_deref_value(v) or not is_deref_value(dv) { return }
+  rec : RecArr = x86_rec_is_array(deref_arr_value(dv), cx.decls, cx.src)
+  match rec {
+    RaOther => { return }
+    RaArray => {}
+    RaUnknown => {
+      dt := deref_arr_decl_type(dv, cx.src, ns, nl, x86_arr_decl_span(dv, cx.slots, cx.ctslots, cx.src, ns, nl), x86_deref_arr_pointee(dv, cx.slots, cx.src))
+      if not deref_arr_shape(dv, cx.src, dt) { return }
+    }
+  }
+  lower_show_src_line(cx.src, ns)
+  panic("selfhost: the x86_64 legacy emitter does not copy a fixed array out of a pointer as the arm of an `if` or `match` (`v = if c { deref(p) } else { … }`, #1855): refused rather than moving one word of it")
+}
+
+## The first arm of the `if` / `match` value `v` that is a place (`a`, `s.f`, `m[i]`, bare or under `unchecked`),
+## else None. A `v` that is no `if` / `match` has no arm.
+place_arm := fn(v : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(deref_arr_value(v)) {
+    Expr::If(c, t, x) => {
+      match place_arm_leaf(t) { Some(p) => { return Option(ptr(Expr)).Some(p) }; None => {} }
+      place_arm_leaf(x)
+    }
+    Expr::Match(scr, arms) => {
+      mut cur : Option(ptr(mut Arm)) = arms
+      loop {
+        match cur {
+          Some(aq) => {
+            arm := deref(arm_p(aq))
+            match place_arm_leaf(arm.body) { Some(p) => { return Option(ptr(Expr)).Some(p) }; None => {} }
+            cur = arm.next
+          }
+          None => { break }
+        }
+      }
+      Option(ptr(Expr)).None
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(ptr(Expr)).None }
+  }
+}
+## The arm body `b` of `place_arm`: itself when it is a place, else its own first place arm.
+place_arm_leaf := fn(b : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(deref_arr_value(b)) {
+    Expr::Var | Expr::Field | Expr::Index => { Option(ptr(Expr)).Some(b) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { place_arm(b) }
+  }
+}
+## Is the type text `[s, s + n)` a fixed array of more than one word-sized element? A slice view is no array.
+x86_wide_array_text := fn(src : ptr(u8), ts : CSpan) -> bool {
+  core := deref_arr_ann_core(src, ts)
+  if core.n < 2 or str_at((src + core.s), 1) != "[" or lower_layout::arrty_semi(src, core.s, core.n) == 0 { return false }
+  match deref_arr_len(src, core) { Some(k) => { k != 1 }; None => { true } }
+}
+## Does the declaration of the name `[s, n)` annotate such an array?
+x86_decl_is_wide_array := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  lt := local_type_span(src, s, n)
+  x86_wide_array_text(src, CSpan(s = lt.s, n = lt.n))
+}
+## Does the frame entry of the name `[s, n)` hold such an array: an array local, or a binding declared as one?
+x86_slot_is_wide_array := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  le : Option(u64) = local_entry(cx.slots, cx.src, s, n)
+  match le {
+    Some(i) => {
+      e := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      ## A scalar element's entry records the element count in `snl` (`SlotEntry`).
+      if e.ek == 5 and not e.is_ref { return e.eek != 0 or e.estride != 1 or e.sns != 0 or e.snl != 1 }
+      x86_decl_is_wide_array(cx.src, e.ns, e.nl)
+    }
+    None => { false }
+  }
+}
+## Is the name `[s, n)`, used at its own position, bound to such an array where nothing was recorded for it? The
+## frame entry answers when its binding is in scope there, else the declaration in effect; a binding neither
+## can read (a `match` arm's) counts as one, so the assignment is refused.
+x86_name_is_wide_array := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  if not x86_slot_is_wide_array(cx, s, n) { return false }
+  le : Option(u64) = local_entry(cx.slots, cx.src, s, n)
+  match le {
+    Some(i) => {
+      e := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      if e.ns >= s or binding_in_scope_at(cx.src, e.ns, n, s) { return true }
+      de : Option(u64) = x86_decl_in_effect(cx.src, cx.ctslots, e.ns, s, n)
+      match de {
+        Some(ds) => {
+          lt := local_type_span(cx.src, usize(ds), n)
+          lt.n == 0 or x86_wide_array_text(cx.src, CSpan(s = lt.s, n = lt.n))
+        }
+        None => { true }
+      }
+    }
+    None => { false }
+  }
+}
+## Is the array the place `p` names one word, which the emitter's one-word move copies whole? The recorded text
+## says so, or the frame entry of the declaration in effect.
+x86_place_is_one_word_array := fn(cx : ptr(LCtx), p : ptr(Expr)) -> bool {
+  sp : ir::TySpell = ir::sty_spell_get_cur(p)
+  if not ir::spell_array(sp) {
+    core := deref_arr_ann_core(cx.src, CSpan(s = sp.s, n = sp.n))
+    if x86_wide_array_text(cx.src, core) { return false }
+    es := lower_layout::arr_field_elem_span(cx.src, core.s, core.n)
+    t := str_at((cx.src + es.s), es.n)
+    if t == "u64" or t == "i64" or t == "usize" or t == "isize" { return true }
+  }
+  pv := var_name_span(p)
+  if pv.n == 0 { return false }
+  le : Option(u64) = local_entry(cx.slots, cx.src, pv.s, pv.n)
+  match le {
+    Some(i) => {
+      e := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      if e.ek != 5 or e.is_ref or e.is_param or e.ns >= pv.s or x86_slot_is_wide_array(cx, pv.s, pv.n) { return false }
+      de : Option(u64) = x86_decl_in_effect(cx.src, cx.ctslots, e.ns, pv.s, pv.n)
+      match de { Some(ds) => { usize(ds) == e.ns }; None => { false } }
+    }
+    None => { false }
+  }
+}
+## The same for an arm that names an array (`v = if c { a } else { ... }`, #1992): the emitter writes an array
+## literal's elements one by one but moves one word of a place (40 for 42), so the assignment is refused. Sema's
+## record of the arm says whether the value is an array; without one the target's own declaration does, or the
+## binding in scope under the target's or the arm's name.
+x86_refuse_place_arr_arm := fn(v : ptr(Expr), cx : ptr(LCtx), ns : usize, nl : usize) {
+  match place_arm(v) {
+    Some(pa) => {
+      p := deref_arr_value(pa)
+      rec : RecArr = x86_rec_is_array(p, cx.decls, cx.src)
+      match rec {
+        RaOther => { return }
+        RaArray => { if x86_place_is_one_word_array(cx, p) { return } }
+        RaUnknown => {
+          pv := var_name_span(p)
+          own := if assign_is_decl(cx.src, ns, nl) { x86_decl_is_wide_array(cx.src, ns, nl) } else { x86_name_is_wide_array(cx, ns, nl) }
+          if not own and (pv.n == 0 or not x86_name_is_wide_array(cx, pv.s, pv.n)) { return }
+        }
+      }
+      lower_show_src_line(cx.src, ns)
+      panic("selfhost: the x86_64 legacy emitter does not copy a fixed array named by the arm of an `if` or `match` (`v = if c { a } else { … }`, #1992): refused rather than moving one word of it")
+    }
+    None => {}
+  }
 }
 
 ## The branch test over `deref_arr_copy` for the binder's and the emitter's `else if` chains.
@@ -14035,6 +14314,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     ## self-host call reaches here → fixpoint byte-identical. (An `@abi(c)` fn is never overloaded, so
     ## no `emit_overload_suffix`.)
     if callee_decl_is_abi_c(cx.decls, cx.src, cx.call_cidx) {
+      abi_c_refuse_alien_place(cx.decls, cx.src, cx.call_cidx, a, cs)
       c_area := emit_abi_c_call_args(args_head, nargs, cx.call_cidx, sb, cx, nl)
       push_str(sb, "  call ")
       emit_mangled_call(sb, cx.src, cs, cl, cx.mod_s, cx.mod_l, cx.decls)
@@ -21326,6 +21606,16 @@ emit_generic_sig_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
   emit_sig_suffix(sb, src, d, a)
 }
 
+## The suffix a NON-generic definition's label carries: its full parameter signature when it is a member
+## of an overload set, nothing otherwise. Both emitters of a definition ask here (`emit_fn` and the IR
+## selector's `sx_fn_plain_label`), so a member has one label whichever of them writes its body. A lifted
+## lambda (empty name) is never suffixed.
+emit_overload_def_suffix := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) {
+  if d.is_generic or d.name_len == 0 { return }
+  if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2 { return }
+  emit_sig_suffix(sb, src, d, a)
+}
+
 ## Does the type at `t` name, through its aliases, a built-in type or a declaration? A type parameter, an
 ## array, a tuple and an unresolved name do not.
 overload_type_known := fn(src : ptr(u8), t : CSpan) -> bool {
@@ -21448,13 +21738,19 @@ overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param, tp
   ## parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the `h(u64, u64)` overload
   ## over `h(u64, A)` / `h(u64, B)` (both structs), rather than being an ambiguous wildcard. A NON-literal
   ## uninferable arg stays a wildcard (match anything).
-  if arg_is_num_literal(e) { return sema::sema_int_overload_param(src, pb.s, pb.n) }
+  ## An integer literal is no `bool` and a `bool` literal is no integer (Types §9.1), and an alias stands for
+  ## its type: `f(6)` over `f(n : N, k : u64 = 3)`, `N := u64`, beside `f(b : bool)` is the first (#2156).
+  pu := mono_targ_unalias(src, pb.s, pb.n)
+  pl := base_type_name(src, pu.s, pu.n)
+  if arg_is_num_literal(e) {
+    return sema::sema_int_overload_param(src, pl.s, pl.n) and arg_is_bool_literal(e) == (str_at((src + pl.s), pl.n) == "bool")
+  }
   ## a bare float literal (`2.0`) mirrors the integer case: only a FLOAT scalar parameter, so `g(2.0)`
   ## selects `g(f64)` over `g(u64)` rather than matching both (an ambiguous call, a bare undefined label).
-  if arg_is_float_literal(e) { return sema::sema_float_overload_param(src, pb.s, pb.n) }
+  if arg_is_float_literal(e) { return sema::sema_float_overload_param(src, pl.s, pl.n) }
   ## a bare STRING literal binds only to a `str` parameter: as a wildcard it left `f("ok")` over
   ## `f(u64)` / `f(str)` ambiguous, a bare callee label that matches neither definition (Functions §1.4).
-  if str_lit_info(e).is_s { return str_at((src + pb.s), pb.n) == "str" }
+  if str_lit_info(e).is_s { return str_at((src + pl.s), pl.n) == "str" }
   true
 }
 
@@ -21497,6 +21793,16 @@ arg_is_num_literal := fn(e : ptr(Expr)) -> bool {
     Expr::Num(v, s, n) => { true }
     Expr::BoolLit(v) => { true }
     Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+
+arg_is_bool_literal := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::BoolLit(v) => { true }
+    Expr::Num | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
@@ -24400,6 +24706,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## Register-only (no stack cleanup / sret). Gated on `callee_decl_is_abi_c` → no self-host call
       ## reaches here → fixpoint byte-identical. (An `@abi(c)` fn is never overloaded → no suffix.)
       if callee_decl_is_abi_c(cx.decls, cx.src, cidx2) {
+        abi_c_refuse_alien_place(cx.decls, cx.src, cidx2, a, cs)
         c_area := emit_abi_c_call_args(args_head, nargs, cidx2, sb, cx, nl)
         push_str(sb, "  call ")
         emit_mangled_call(sb, cx.src, cs, cl, cx.mod_s, cx.mod_l, cx.decls)
@@ -32253,6 +32560,10 @@ library_api_root := fn(src : ptr(u8), d : Decl) -> bool {
   decl_is_pub(src, d.name_start) or export_name(src, d.name_start, d.name_len).n != 0
 }
 
+## Whether `d` is an API root of the library being built (object, static or shared): foreign code may name
+## its label whatever the package itself calls, so its definition under that label always stays.
+library_root_held := fn(src : ptr(u8), d : Decl) -> bool { LIBRARY_MODE != 0 and library_api_root(src, d) }
+
 ## Whether a path-derived declaration symbol must be visible outside the current object. A split
 ## executable still needs every cross-module target global until the split linker grows explicit
 ## hidden-symbol plumbing; a library object/archive exports only the source-level public surface.
@@ -32888,6 +33199,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## NON-generic decl (a generic `@abi(c)` fn is out of scope — deferred). `src/`+`lib/` declare no
   ## `@abi(c)` fn → `fn_abi_c` is always false there → every gate below stays byte-identical (fixpoint).
   fn_abi_c := d.name_len != 0 and d.is_generic == false and callee_is_abi_c(p.src, d.name_start, d.name_len)
+  if fn_abi_c { abi_c_refuse_alien_place(p.decls, p.src, i64(di), deref(p.mar), d.name_start) }
   ## Publish this fn's body + params so `recv_full_emit` can resolve a UFCS receiver's DECLARED type
   ## (with type-args) from the source — the slot keeps only the base name. Reset per fn; no nested
   ## `emit_fn` (inline expands in place), so a plain set/leave is safe.
@@ -33313,9 +33625,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
       ## already unique by `fn`-offset, and the call side (`Expr::FnRef`) emits the bare mangled name with
       ## NO suffix. Two lambdas would otherwise look like a 2-member overload set (both empty-named) and get
       ## a signature suffix on the DEFINITION only, breaking the link. Never suffix an empty-named fn.
-      if d.is_generic == false and d.name_len != 0 and overload_set_count(p.decls, p.src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 {
-        emit_sig_suffix(sb, p.src, d, deref(p.mar))
-      }
+      emit_overload_def_suffix(sb, p.decls, p.src, d, deref(p.mar))
     }
     ## An UNCHECKED instance (Comptime §7.5, CT-11) is a second definition of the same fn: its label
     ## is the ordinary one plus `emit_unchecked_instance_suffix`, which `emit_convert_callee_label`
@@ -33331,15 +33641,17 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## this branch never fires for the self-host build (byte-identical → the TOOL-1 fixpoint holds).
   if fn_is_naked(p.src, d.name_start, d.name_len) {
     push_str(sb, ":\n")
-    mut ncx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
-    ncx.fn_id = di
-    ncx.ctslots = ptr(ct_slots)
-    emit_stmts(d.body_stmts, sb, ptr(ncx), nl)
+    ncx := bare_lctx(d, p.src, p.decls, p.mar, ptr(slots), ptr(tup_layout))
+    deref(ncx).swidth = scr_w
+    deref(ncx).vinst = p.vinst
+    deref(ncx).fn_id = di
+    deref(ncx).ctslots = ptr(ct_slots)
+    emit_stmts(d.body_stmts, sb, ncx, nl)
     ## The body's LAST expression is the fn's trailing VALUE (`d.value`), not a body statement — for a
     ## naked fn that is the closing `ret()` / `syscall()`. Emit it as a raw instruction too (a non-raw
     ## trailing expr in a naked fn is undefined and emits nothing).
-    if is_raw_instr_call(d.value, p.src, deref(p.mar)) { emit_raw_instr(d.value, sb, ptr(ncx), deref(p.mar)) }
-    rt::wtab_free(ncx.loop_tab, ncx.loop_cap)
+    if is_raw_instr_call(d.value, p.src, deref(p.mar)) { emit_raw_instr(d.value, sb, ncx, deref(p.mar)) }
+    rt::wtab_free(deref(ncx).loop_tab, deref(ncx).loop_cap)
     return AggPoolFit.Held
   }
   push_str(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n  subq $")
@@ -35022,30 +35334,41 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
+## The module of the function being lowered, and the module that declares the default written into it.
+DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize }
+## Is the function that a default calls as `[cs, cs+cl)` the same one from the caller's module as from the
+## default's own? A local or a module-level value of that name would be called instead (Declarations §6.1).
+default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, at : DefaultAt) -> bool {
+  if cl == 0 or driver::d_colon_pos(src, cs, cl) >= 0 { return false }
+  if driver::d_ovl_bind_count(cs, cl, src) != 0 or walk_module_value(decls, src, CSpan(s = cs, n = cl)) { return false }
+  own := callee_decl_idx(decls, src, cs, cl, at.ds, at.dl)
+  own >= 0 and own == callee_decl_idx(decls, src, cs, cl, at.ms, at.ml)
+}
 ## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
 ## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
-## function name is resolved in the module of the function being lowered.
-default_closed := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+## function name is resolved in the module of the function being lowered, so a call is as good only when its
+## name is the same function there (`default_call_same`).
+default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
   match deref(e) {
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { true }
-    Expr::Bin(op, l, r) => { default_closed(l, src) and default_closed(r, src) }
-    Expr::Unchecked(inner) => { default_closed(inner, src) }
-    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, src) }
-    Expr::Call(cs, cl, na, ah) => { lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) and default_args_closed(ah, src) }
-    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, src) }
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, src) }
-    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, src) }
+    Expr::Bin(op, l, r) => { default_closed(l, decls, src, at) and default_closed(r, decls, src, at) }
+    Expr::Unchecked(inner) => { default_closed(inner, decls, src, at) }
+    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, decls, src, at) }
+    Expr::Call(cs, cl, na, ah) => { (lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) or default_call_same(decls, src, cs, cl, at)) and default_args_closed(ah, decls, src, at) }
+    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, decls, src, at) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, decls, src, at) }
+    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, decls, src, at) }
     Expr::Var | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
       | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
   }
 }
-default_args_closed := fn(head : Option(ptr(mut Arg)), src : ptr(u8)) -> bool {
+default_args_closed := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
   mut g : Option(ptr(mut Arg)) = head
   loop {
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
-        if not default_closed(ga.e, src) { return false }
+        if not default_closed(ga.e, decls, src, at) { return false }
         g = ga.next
       }
       None => { break }
@@ -35131,7 +35454,10 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
                   defp := unchecked bitcast(ptr(Expr), pm.pps)
-                  if driver::d_colon_pos(src, cs, cl) >= 0 and not default_closed(defp, src) { reject_default_scope(src, cs, cl, pm) }
+                  if driver::d_colon_pos(src, cs, cl) >= 0 {
+                    at := DefaultAt(ms = ms, ml = ml, ds = cd.mod_start, dl = cd.mod_len)
+                    if not default_closed(defp, decls, src, at) { reject_default_scope(src, cs, cl, pm) }
+                  }
                   h := mk_arg(deref(mar), Arg(e = defp, next = Option.None))
                   match tail {
                     Some(tl0) => {
@@ -35711,25 +36037,164 @@ mut X86_IR_SELECT : bool = true
 pub set_x86_ir_select := fn() { X86_IR_SELECT = true }
 pub clear_x86_ir_select := fn() { X86_IR_SELECT = false }
 pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
+## A context in `d`'s module with no frame, no enclosing instance and no loop: what a naked body's raw
+## instructions and a module constant's capability query read. It lives in the arena behind `mar`: a caller
+## that holds only its address can be built from the shared IR, which does not lay out an `LCtx` value.
+bare_lctx := fn(d : Decl, src : ptr(u8), decls : ptr(rt::Vec), mar : ptr(mut rt::Arena), slots : ptr(SVec), comps : ptr(SVec)) -> ptr(mut LCtx) {
+  ## unchecked-ok: a fresh arena block of `size(LCtx)` bytes is exactly one `LCtx` record.
+  cx : ptr(mut LCtx) = unchecked bitcast(ptr(mut LCtx), rt::bump(deref(mar), size(LCtx)))
+  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  deref(cx) = v
+  deref(cx).ctslots = comps
+  cx
+}
+## #1992: the word of a module constant that has no cell (`global_needs_storage`): `B := A + 1`,
+## `K : u64 = unchecked (…)`, `ok := compiles(f(1))`. `emit_fn` writes such a constant's initializer out
+## again at every read; the IR selector needs its value, for a read-only cell of its own
+## (`sx_const_cell`). `md` is the declaration whose module the names are read in: a constant's initializer
+## names its own module's bindings (Declarations §7.1). None for a shape whose value is not certain, and
+## the function then stays legacy.
+##
+## `+ - *` give the same low bits at every width and signedness, and an overflow outside `unchecked` was
+## refused at check (Comptime §2.6). `/ %` do not, so they are taken only over two values a checked
+## evaluation left non-negative (`un`: inside `unchecked`), each in the canonical form of its own type: a
+## name gives its constant's value at the declared type (`x86_const_value`), and an operation over typed
+## operands wraps at their width, so `K : u8 = unchecked (200 + 100)` divides as 44 and not as 300.
+x86_const_word := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, e : ptr(Expr), a : rt::Arena, un : bool, depth : usize) -> Option(i64) {
+  if depth > 64 { return Option(i64).None }
+  match deref(e) {
+    Expr::Num(v, s, n) => { Option(i64).Some(i64(v)) }
+    Expr::BoolLit(v) => { Option(i64).Some(i64(v)) }
+    Expr::Unchecked(inner) => { x86_const_word(decls, src, md, inner, a, true, depth + 1) }
+    Expr::Var(s, n) => {
+      di := lower_layout::const_ref_decl(decls, src, s, n, lower_layout::ModSpan(s = md.mod_start, l = md.mod_len), true)
+      if di < 0 { return Option(i64).None }
+      d : Decl = deref(lower_ctx::decl_get(decls, usize(di)))
+      if local_is_mut(src, d.name_start) { return Option(i64).None }
+      x86_const_value(decls, src, d, a, depth + 1)
+    }
+    Expr::Bin(op, l, r) => {
+      lv := x86_const_word(decls, src, md, l, a, un, depth + 1)?
+      rv := x86_const_word(decls, src, md, r, a, un, depth + 1)?
+      t : ir::VTy = x86_const_vty(decls, src, md, e, depth)
+      if op == 16 { return x86_const_at(unchecked (lv + rv), t) } ## unchecked-ok: the word `emit_fn` would leave, wrapped.
+      if op == 17 { return x86_const_at(unchecked (lv - rv), t) } ## unchecked-ok: as `+`.
+      if op == 18 { return x86_const_at(unchecked (lv * rv), t) } ## unchecked-ok: as `+`.
+      if un or lv < 0 or rv <= 0 { return Option(i64).None }
+      if op == 19 { return Option(i64).Some(lv / rv) }
+      if op == 29 { return Option(i64).Some(lv % rv) }
+      Option(i64).None
+    }
+    Expr::Call(cs, cl, na, ah) => {
+      nm := lower_layout::intrinsic_callee(decls, src, cs, cl)
+      if na != 1 or (nm != "resolves" and nm != "compiles") { return Option(i64).None }
+      x86_const_query(decls, src, md, arg_expr_at(ah, 0, a), a, nm == "compiles")
+    }
+    Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
+      | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(i64).None }
+  }
+}
+## The value of the module constant `d` at its own type: its initializer's word, wrapped to the type's
+## width and extended by its signedness.
+x86_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena, depth : usize) -> Option(i64) {
+  if not ir::expr_present(d.value) { return Option(i64).None }
+  v := x86_const_word(decls, src, d, d.value, a, false, depth)?
+  t : ir::VTy = x86_const_decl_vty(decls, src, d, depth)
+  x86_const_at(v, t)
+}
+## `v` in the canonical form of `t`. A literal-only expression is exact (Comptime §1.1) and keeps its word;
+## a type that is not a kernel scalar gives no value.
+x86_const_at := fn(v : i64, t : ir::VTy) -> Option(i64) {
+  if ir::vty_is_lit(t) { return Option(i64).Some(v) }
+  ir::vty_word(v, t)
+}
+## The type of the module constant `d`: the one it declares, else its initializer's.
+x86_const_decl_vty := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, depth : usize) -> ir::VTy {
+  lt := local_type_span(src, d.name_start, d.name_len)
+  if lt.n != 0 { return sema::sema_vty_name(src, lt.s, lt.n, decls) }
+  if not ir::expr_present(d.value) { return ir::vty_unknown() }
+  x86_const_vty(decls, src, d, d.value, depth + 1)
+}
+## The type of a constant's initializer, for the shapes `x86_const_word` evaluates: an operation has the
+## type of its operand that names one. Unknown for the rest.
+x86_const_vty := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, e : ptr(Expr), depth : usize) -> ir::VTy {
+  if depth > 64 { return ir::vty_unknown() }
+  match deref(e) {
+    Expr::Num => { ir::vty_lit() }
+    Expr::BoolLit | Expr::Call => { ir::vty_bool() }
+    Expr::Unchecked(inner) => { x86_const_vty(decls, src, md, inner, depth + 1) }
+    Expr::Var(s, n) => {
+      di := lower_layout::const_ref_decl(decls, src, s, n, lower_layout::ModSpan(s = md.mod_start, l = md.mod_len), true)
+      if di < 0 { return ir::vty_unknown() }
+      d : Decl = deref(lower_ctx::decl_get(decls, usize(di)))
+      x86_const_decl_vty(decls, src, d, depth + 1)
+    }
+    Expr::Bin(op, l, r) => {
+      lt : ir::VTy = x86_const_vty(decls, src, md, l, depth + 1)
+      if not ir::vty_is_lit(lt) { return lt }
+      x86_const_vty(decls, src, md, r, depth + 1)
+    }
+    Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
+      | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { ir::vty_unknown() }
+  }
+}
+## The bool word of `resolves(q)` / `compiles(q)` (Comptime §6.1) as a module constant of `md`'s module,
+## answered by the predicate `emit_fn` asks at a read (`comptime_query_expr_ok`).
+x86_const_query := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, q : ptr(Expr), a : rt::Arena, types : bool) -> Option(i64) {
+  if not ir::expr_present(q) { return Option(i64).None }
+  mut qa := a
+  mut slots := SVec(base = 0, len = 0, cap = 0, arena = ptr(mut qa))
+  svec_new(slots, ptr(mut qa), 4)
+  svec_push(slots, SlotEntry(ns = 0, nl = 0, off = 0, sns = 0, snl = 0, ek = 0, estride = 1, eek = 0, is_ref = false))
+  mut comps := SVec(base = 0, len = 0, cap = 0, arena = ptr(mut qa))
+  svec_new(comps, ptr(mut qa), 4)
+  cx := bare_lctx(md, src, decls, ptr(mut qa), ptr(slots), ptr(comps))
+  ps := GLOBAL_REF_MOD_S
+  pl := GLOBAL_REF_MOD_L
+  pd := GLOBAL_REF_DECLS
+  on := GLOBAL_REF_MOD_SET
+  set_global_ref_module(md.mod_start, md.mod_len, unchecked bitcast(usize, decls)) ## unchecked-ok: the module cache keys on the declaration list's address, a word.
+  ok := comptime_query_expr_ok(q, cx, qa, types)
+  if on { set_global_ref_module(ps, pl, pd) } else { GLOBAL_REF_MOD_SET = false }
+  if ok { Option(i64).Some(1) } else { Option(i64).Some(0) }
+}
 ## Whether `d`'s code is reached through its bare mangled label `<module>__<name>` under the legacy
-## internal convention — the x86 IR selector's question for a function it defines or calls, answered
-## here because its parts live in sibling modules: an ordinary named non-generic function, not an
-## overload-set member (its label carries a signature suffix), not `@abi(naked)` or `@abi(c)` (no
-## convention, or another one), not a bodyless extern.
+## internal convention — the x86 IR selector's question for a function it calls, answered here because
+## its parts live in sibling modules: a function `x86_def_label` admits that is not an overload-set
+## member (its label carries a signature suffix) and not `@abi(c)` (another convention).
 x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if not x86_def_label(src, d) { return false }
+  if d.name_len == 0 { return true }
+  not callee_is_abi_c(src, d.name_start, d.name_len)
+    and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+}
+## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
+## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
+## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
+## its parameters and result (`sx_c_params`). A call still asks `x86_plain_label`: the IR carries no
+## overload resolution (`ECallOverload`).
+x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN { return false }
   ## A lifted lambda has no name, so no attribute and no overload set: its label is `<module>__lam<pos>`.
   if d.name_len == 0 { return true }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
-  if overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
-  not fn_is_naked(src, d.name_start, d.name_len) and not callee_is_abi_c(src, d.name_start, d.name_len)
+  not fn_is_naked(src, d.name_start, d.name_len)
 }
 ## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
 ## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
 ## defines the latter's trampoline under that same label and reads its parameters where any callee does
 ## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
 ## definition stays with `emit_syscall_fn`, so the selector never defines one.
+##
+## An `@abi(naked)` function that declares parameters is called where an ordinary one is, as `emit_fn`
+## calls it. Functions §6.4 makes both the parameters and the call ill-formed; the front end does not
+## refuse them yet (#2403), and until it does the two emitters agree.
 x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_FN and d.name_len != 0 and fn_is_naked(src, d.name_start, d.name_len) {
+    return extern_symbol(src, d.name_start, d.name_len).n == 0 and overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
+  }
   if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
     return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
   }
@@ -36324,7 +36789,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## #1622: x86's narrow-view boundary (`x86_isel_plan`): which functions with a narrow-element view in
   ## their signature get an IR-built copy. Its table is reserved here, before `emit_hw`, for the same
   ## reason; a program with no such function (the self-host build) reserves nothing.
-  if X86_IR_SELECT { x86_isel_plan(decls, sb, src, mar) }
+  if X86_IR_SELECT { x86_isel_plan(decls, sb, src, mar, rb) }
   emit_hw := mar.off
   ## slice 1c-β span-table cursors: `sp_n` = spans recorded so far, `sp_prev` = the byte offset at which
   ## the CURRENT (not-yet-closed) span began. Each boundary closes the previous span (writes its len) and
