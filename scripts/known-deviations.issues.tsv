@@ -184,3 +184,4 @@
 2328	Declarations §6.1; Control Flow §7.2	an undeclared name in the body of a `loop` used as a value passes `check`, and the value reads 0	none
 2345	Comptime §9.2, §7.1; Modules §3	x86_64: a use of a type whose only declaration has a false `when` passes `check` and takes the excluded layout: a wrong value, or a crash (139) when it stands in a child module	none
 2482	Overview §6 (code consistent with the normative lowering rules, per selected target)	wasm: a store of a signed integer narrower than 64 bits through a pointer (`deref(p) = v`) is a trap stub	rows
+2559	Control Flow §8.1: the right operand of `and`/`or` is evaluated only when the left one does not decide	wasm: a function outside the shared IR evaluates both operands (`i64.and`/`i64.or`): run/134 on test/ir_never_condition.al, whose right operands are `panic`; a side effect there runs too (43 for 42)	rows
