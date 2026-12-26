@@ -1476,9 +1476,10 @@ check_ir_dev_verb() {
   for anc in geo__child::by_near geo__child::by_own geo__child::by_imp geo__child__leaf::by_near geo__child__leaf::by_own geo__child__leaf::by_imp; do
     grep -qx "fn $anc Built" "$rep" || ok=0
   done
-  # A nearer brand of the name shadows the ancestor's function: such a call is never built as a call to it.
+  # A nearer brand of the name shadows the ancestor's function: the call is the brand's value, and no call.
   for anc in geo__tag::by_brand geo__tag::by_only geo__tag__deep::by_brand; do
-    grep -qF "fn $anc NotYet(call: bare name neither" "$rep" || ok=0
+    grep -qx "fn $anc Built" "$rep" || ok=0
+    awk -v h="fn $anc Built" '$0 == h { on = 1; next } on && /^}/ { exit } on && /= call / { bad = 1 } END { exit bad }' "$rep" || ok=0
   done
   if [ "$rc" = 0 ] && [ "$ok" = 1 ] && grep -q 'verify_failed=0$' "$rep"; then
     echo "ok   ir --modules #2292 ancestor callee: names an ancestor declares or imports are built"
@@ -2743,6 +2744,146 @@ main := fn() -> u64 { if add(0) != 1 { return 1 }
   if add(0, 7) != 7 { return 2 }
   if add(1) != 12 { return 3 }
   add(add(0)) + 8 }
+EOF
+}
+## #2382 (Modules §3, Declarations §6.1): a bare call through a brand that a listed projection, the calling
+## module or its ancestor binds, beside a function of that name elsewhere; and a call after `..`.
+issue2382_nearer_binding_held_test() {
+  held_program issue2382_projection 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { u64(f(x + 41)) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_projection_generic 42 x86_64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(T : type, x : T) -> u64 { u64(f(41)) + 1 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(u64, 1) }
+EOF
+  held_program issue2382_own_brand 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo/child.al
+f := brand(u64)
+pub run := fn(x : u64) -> u64 { u64(f(x + 41)) }
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_own_struct 42 x86_64 <<'EOF'
+@@ geo/child.al
+f := struct { v : u64 }
+pub run := fn(x : u64) -> u64 { f(v = x + 41).v }
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_ancestor_brand 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := brand(u64)
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { u64(f(x + 41)) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_after_dots 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { mut s : u64 = 0
+  for i in 0..f(x) { s += 1 }
+  s }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_method 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { mut s : u64 = 0
+  s = x.f()
+  s }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_slice 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_float_function 42 x86_64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { h : f64 = 1.5
+  y := h + 1.0
+  if y > 2.0 { return u64(f(x + 41)) }
+  0 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_float_function_twins 133 aarch64 riscv64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { h : f64 = 1.5
+  y := h + 1.0
+  if y > 2.0 { return u64(f(x + 41)) }
+  0 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_float_function_wasm 134 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { h : f64 = 1.5
+  y := h + 1.0
+  if y > 2.0 { return u64(f(x + 41)) }
+  0 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
 EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
@@ -22215,6 +22356,7 @@ issue2347_alias_beside_same_name_held_test
 issue2490_string_in_value_loop_held_test
 issue1860_local_beside_module_mut_held_test
 issue2422_default_reads_its_module_held_test
+issue2382_nearer_binding_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has

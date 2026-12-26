@@ -7799,6 +7799,17 @@ pub name_bound_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : us
   }
 }
 
+## Whether the bare name `[s, s+n)` written in the module `[ms, ms+ml)` means a type, a brand or a value of
+## the program there, aliases and listed projections followed (Declarations §6.1); not a function.
+pub name_means_decl_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> bool {
+  t := type_name_walk(decls, src, ms, ml, s, n, false)
+  match t {
+    TypeName::Decl(i) => { true }
+    TypeName::Path(ps, pn) => { false }
+    TypeName::Free => { false }
+  }
+}
+
 ## What the type name `[s, s+n)` written in the module `[ms, ms+ml)` means, aliases followed.
 pub type_name_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> TypeName {
   type_name_walk(decls, src, ms, ml, s, n, true)

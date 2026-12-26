@@ -5652,7 +5652,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           while n > 0 { n -= 1 ; push_str(sb, "  ldr x") ; push_int(sb, n) ; push_str(sb, ", [sp], #16\n") }
           push_str(sb, "  bl ") ; a64_emit_lambda_label(sb, src, td.mod_start, td.mod_len, td.name_start) ; push_str(sb, "\n")
         }
-      } else if not a64_callee_defined(decls, src, cs, cl, a) {
+      } else if not a64_callee_defined(decls, src, cs, cl, a) or lower::callee_is_no_fn(decls, src, cs, cl) {
         ## The trap NAMES what it could not resolve (slice 0's rule, and #979 B): wasm already writes the
         ## callee here, while a bare "undefined/builtin callee" left 398 of the family's 623 rows
         ## unattributable — the triage in scripts/sites_triage.sh could only describe the wasm third.

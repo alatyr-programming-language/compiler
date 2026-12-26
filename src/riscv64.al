@@ -4894,7 +4894,7 @@ emit_rv_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : p
           while n > 0 { n = n - 1 ; push_str(sb, "  ld a") ; push_int(sb, n) ; push_str(sb, ", 0(sp)\n  addi sp, sp, 16\n") }
           push_str(sb, "  call ") ; rv_emit_lambda_label(sb, src, td.mod_start, td.mod_len, td.name_start) ; push_str(sb, "\n")
         }
-      } else if not rv_callee_defined(decls, src, cs, cl, a) {
+      } else if not rv_callee_defined(decls, src, cs, cl, a) or lower::callee_is_no_fn(decls, src, cs, cl) {
         ## The trap NAMES what it could not resolve (slice 0's rule, and #979 B) — see aarch64.al.
         push_str(sb, "  ebreak # undefined/builtin callee ")
         push_str(sb, str_at((src + cs), cl))

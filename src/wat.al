@@ -5646,7 +5646,7 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         mut g : Option(ptr(mut Arg)) = args_head
         loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; push_str(sb, " ") ; emit_wat_expr(ga.e, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base) ; g = ga.next }; None => { break } } }
         push_str(sb, ")")
-      } else if not callee_defined(decls, src, cs, cl, a) {
+      } else if not callee_defined(decls, src, cs, cl, a) or lower::callee_is_no_fn(decls, src, cs, cl) {
         push_str(sb, "(unreachable) (; call to undefined/builtin fn ")
         push_str(sb, str_at((src + cs), cl))
         push_str(sb, " ;)\n")
