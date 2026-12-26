@@ -8,3 +8,4 @@ main := fn() -> u64 {
     E::B(v) => { return v }
   }
 }
+## expect(x86_64): run 2
