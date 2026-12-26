@@ -7643,6 +7643,71 @@ EOF
   run ir_view_agg_gen 42
 }
 
+## #1992 (Types §7): the length, the pointer and an element of a view that has no name, and `deref(q)` of a
+## pointer to a view. Generated here: the twins refuse the program with a trap.
+ir_view_value_held_test() {
+  local d="$T/ir_view_value_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_view_value_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_view_value.al" <<'EOF'
+## A word or an element of a view that has no name: a call's result, a literal, a range, `deref(q)`.
+mut N : u64 = 0
+P := struct { x : u64, y : u64 }
+name := fn(k : u64) -> str { N = N + k; "hello" }
+part := fn(s : Slice(u64), k : u64) -> Slice(u64) { N = N * 10 + k; s[1..s.len] }
+ix := fn(i : usize, k : u64) -> usize { N = N * 10 + k; i }
+words := fn() -> u64 {
+  xs : [u64; 4] = [10, 20, 30, 40]
+  if "abc".len != 3 or "".len != 0 { return 1 }
+  if name(1).len != 5 or N != 1 { return 2 }
+  if xs[1..3].len != 2 { return 3 }
+  if part(xs[0..4], 2)[ix(1, 3)] != 30 or N != 123 { return 4 }
+  if xs[1..3][0] != 20 { return 5 }
+  i : usize = 2
+  if xs[i..4][1] != 40 or xs[ix(1, 4)..ix(3, 5)][ix(0, 6)] != 20 or N != 123456 { return 6 }
+  if u64("abc"[2]) != 99 { return 7 }
+  0
+}
+slen := fn(q : ptr(str)) -> usize { deref(q).len }
+plen := fn(q : ptr([u64])) -> usize { deref(q).len }
+at := fn(q : ptr([u64]), i : usize) -> u64 { deref(q)[i] }
+sum := fn(q : ptr([u64])) -> u64 { mut t : u64 = 0; for x in deref(q) { t = t + x }; t }
+ptrs := fn() -> u64 {
+  xs : [u64; 4] = [10, 20, 30, 40]
+  s := "four"
+  v := xs[1..4]
+  if slen(ptr(s)) != 4 { return 11 }
+  if plen(ptr(v)) != 3 or at(ptr(v), 2) != 40 or sum(ptr(v)) != 90 { return 12 }
+  p := v.ptr
+  if deref(p) != 20 { return 13 }
+  if deref("xyz".ptr) != 120 { return 14 }
+  0
+}
+main := fn() -> u64 {
+  w := words()
+  if w != 0 { return w }
+  r := ptrs()
+  if r != 0 { return r }
+  42
+}
+EOF
+  cat > "$d/ir_view_value_oob.al" <<'EOF'
+main := fn() -> u64 {
+  xs : [u64; 4] = [10, 20, 30, 40]
+  i : usize = 2
+  if xs[1..3][i - 1] != 30 { return 1 }
+  xs[1..3][i]
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_view_value 42
+  check_ir_took ir_view_value name part ix words slen plen at sum ptrs main
+  ir_cross ir_view_value 42 slen plen at
+  ir_cross ir_view_value 42 name part ptrs
+  run ir_view_value_oob 132
+  check_ir_took ir_view_value_oob main
+}
+
 ir_deep_places_held_test() {
   local d="$T/ir_deep_places_held_test"
   rm -rf "$d"
@@ -12009,6 +12074,7 @@ deref_store_branch_held_test
 ir_defer_held_test
 ir_agg_eq_held_test
 ir_deep_places_held_test
+ir_view_value_held_test
 ir_view_agg_held_test
 check_ir_took ir_defer_exits note take fall value spin nest main
 check_ir_took ir_comptime_if_facts fact konst loops main

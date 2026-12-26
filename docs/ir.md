@@ -1246,6 +1246,9 @@ the call need.
   s`, and such a view as a parameter, an argument and a result. An element is admitted when the legacy emitter
   lays out the same words (`av_words`): a struct of 8-byte scalars and of such structs, or an enum of scalars.
   A store through `s[i]` is refused (a `[T]` lends its elements for reading). The twins keep these legacy.
+- a word or an element of a view that has no name (`f(x).len`, `"abc".len`, `xs[1..3][i]`, `deref(q).len`): the view
+  is built once, then read as a view local is. `.ptr` of a view, `ptr(v)` and `deref(q)` of a `ptr([T])` are built
+  where every emitter reads the elements at one stride (`ib_vel_agreed`).
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own

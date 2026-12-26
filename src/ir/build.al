@@ -7458,9 +7458,10 @@ ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
   ## for #909.
   vwo : Option(IbView) = ib_view_place(bp, a, b)
   match vwo { Some(vw) => { return ib_bx_view_field(bp, a, e, vw, fs, fl) }; None => {} }
-  ## #2001: `r.name.len` over the `str` field of a struct local: the pair copied out, then its word.
-  if lower_layout::ex_is_field(b) and ib_is_view_expr(bp, a, b) {
-    wo : Option(IbVObj) = ib_view_value(bp, a, b, Option(IbVEl).Some(ib_str_el()))
+  ## #2001, #1992: a word of a view value — a `str` field, a call's result, a literal, a range, `deref(q)`: the
+  ## pair built once, then its word.
+  if ib_is_view_expr(bp, a, b) {
+    wo : Option(IbVObj) = ib_view_value(bp, a, b, Option(IbVEl).None)
     match wo { Some(w) => { return ib_bx_view_field(bp, a, e, ib_view_at(w.fr, ib_vobj_el(w)), fs, fl) }; None => { return Option(VRegId).None } }
   }
   apo : Option(IbArrAt) = ib_arr_place(bp, a, b)
@@ -8461,6 +8462,11 @@ ib_bx_index := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
   match vwo { Some(vw) => { return ib_bx_view_index(bp, a, e, vw, ix) }; None => {} }
   bao : Option(ptr(Expr)) = ib_bytes_arg(bp, b)
   match bao { Some(bx) => { return ib_bx_bytes_index(bp, a, e, bx, ix) }; None => {} }
+  ## `xs[lo..hi][i]`, `"abc"[i]`, `f(x)[i]` of a view result, `deref(q)[i]`: the view built once, then its element.
+  if not lower_layout::ex_is_field(b) and ib_is_view_expr(bp, a, b) {
+    vvo : Option(IbVObj) = ib_view_value(bp, a, b, Option(IbVEl).None)
+    match vvo { Some(vv) => { return ib_bx_view_index(bp, a, e, ib_view_at(vv.fr, ib_vobj_el(vv)), ix) }; None => { return Option(VRegId).None } }
+  }
   tso : Option(IbTupSel) = ib_tup_sel(bp, a, b, ix)
   match tso {
     Some(sel) => {
@@ -8684,13 +8690,27 @@ ib_gen_str_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, na : us
   match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) } }; None => {} }
   Option(IbVEl).None
 }
-## Is `deref(pe)`, the expression `e`, a `str`? Asking emits nothing.
-ib_deref_is_str := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr)) -> bool {
+## Does code of the legacy emitter read an element of a view of `el` at the stride the builder gives it: a byte, a
+## word, a `str` pair, or a struct or enum of words (`av_elem_in`)?
+ib_vel_agreed := fn(el : IbVEl) -> bool { el.stride == 1 or el.stride == 8 or kty_eq(el.ty, Kty.KNone) }
+## The element layout of `deref(pe)`, the expression `e`, when its pointee is a `str` or a view whose elements every
+## emitter reads alike. Asking emits nothing.
+ib_deref_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr)) -> Option(IbVEl) {
   po : Option(IbSpan) = ib_deref_pointee_of(bp, a, e, pe)
-  match po { Some(ps) => { ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ps.s, ps.n) }; None => { false } }
+  match po {
+    Some(ps) => {
+      if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ps.s, ps.n) { return Option(IbVEl).Some(ib_str_el()) }
+      if ib_spells_str(ib_b_src(bp), ps.s, ps.n) { return Option(IbVEl).None }
+      eo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, ps.s, ps.n)
+      match eo { Some(el) => { if ib_vel_agreed(el) { return eo } }; None => {} }
+    }
+    None => {}
+  }
+  Option(IbVEl).None
 }
-## Slice 20: `deref(pe)` of a `str` pointee, read whole into a fresh pair, as an aggregate one is (#1723).
-ib_view_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr)) -> Option(IbVObj) {
+## Slice 20: `deref(pe)` of a view pointee of elements `el`, read whole into a fresh pair, as an aggregate one is
+## (#1723).
+ib_view_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe : ptr(Expr), el : IbVEl) -> Option(IbVObj) {
   pvo : Option(VRegId) = ib_bx(bp, a, pe)
   match pvo {
     Some(pv) => {
@@ -8699,7 +8719,7 @@ ib_view_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe :
       opv := o_vreg(pv)
       ib_copy_into(bp, a, fr, opv, 16)
       fn_set_deref_whole(ib_b_f(bp))
-      Option(IbVObj).Some(ib_vobj(fr, true, ib_str_el()))
+      Option(IbVObj).Some(ib_vobj(fr, true, el))
     }
     None => { Option(IbVObj).None }
   }
@@ -8735,7 +8755,10 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
       bo : Option(IbVEl) = ib_view_bytes_el(bp, a, ts, tl)
       match bo { Some(l) => { ib_is_view_expr(bp, a, inner) }; None => { false } }
     }
-    Expr::Deref(pe) => { ib_deref_is_str(bp, a, e, pe) }
+    Expr::Deref(pe) => {
+      deo : Option(IbVEl) = ib_deref_view_el(bp, a, e, pe)
+      match deo { Some(del) => { true }; None => { false } }
+    }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => { false }
@@ -8901,7 +8924,10 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
     }
     Expr::Index(xb, xi) => { if ib_view_has_pairs(bp, a, xb) { got = ib_view_str_elem(bp, a, e, xb, xi) } }
     Expr::Bitcast(inner, ts, tl) => { got = ib_view_bitcast(bp, a, inner, ts, tl) }
-    Expr::Deref(pe) => { if ib_deref_is_str(bp, a, e, pe) { got = ib_view_deref(bp, a, e, pe) } }
+    Expr::Deref(pe) => {
+      deo : Option(IbVEl) = ib_deref_view_el(bp, a, e, pe)
+      match deo { Some(del) => { got = ib_view_deref(bp, a, e, pe, del) }; None => {} }
+    }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
@@ -9560,8 +9586,9 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   }
   ## A str's `.ptr` is always an EXTERNAL byte address (a string literal or an arena allocation), never
   ## an element address of an IR-laid-out array: reading it is safe and the stride concern does not
-  ## apply. A general view's `.ptr` stays refused until stride agreement is proved (#1734).
-  if fl == 3 and str_at((src + fs), 3) == "ptr" and vw.utf8 {
+  ## apply. A general view's `.ptr` is read where every emitter agrees on the element stride (#1734,
+  ## `ib_vel_agreed`).
+  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_vel_agreed(IbVEl(ty = vw.ty, sg = vw.sg, stride = vw.stride, es = vw.es, en = vw.en, utf8 = vw.utf8)) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
   }
@@ -10469,7 +10496,18 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             None => {}
           }
         }
-        BdView(wf, wes, wen) => {}
+        BdView(wf, wes, wen) => {
+          vwo : Option(IbView) = ib_view_place(bp, a, pl)
+          match vwo {
+            Some(vw) => {
+              if ib_vel_agreed(IbVEl(ty = vw.ty, sg = vw.sg, stride = vw.stride, es = vw.es, en = vw.en, utf8 = vw.utf8)) {
+                fn_set_deref_whole(ib_b_f(bp))
+                return ib_addr_frame(bp, a, e, wf)
+              }
+            }
+            None => {}
+          }
+        }
         ## Slice 20: a `str` local is its pair of words (Types §7), so its address is a `ptr(str)`. The twins
         ## decline the function with a whole `str` pointee, as `ib_view_deref`'s does.
         BdStr(sf) => { fn_set_deref_whole(ib_b_f(bp)); return ib_addr_frame(bp, a, e, sf) }
