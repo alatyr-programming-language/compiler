@@ -7859,9 +7859,9 @@ pub len := fn(p : P) -> u64 { p.a }
 pub expect := fn(p : P) -> u64 { p.a }
 pub shl := fn(p : P, n : u64) -> u64 { p.a + n }
 pub raise := fn(p : P, n : u64) -> u64 { p.a + n }'
-  ## (`shl := m::shl` traps on the twins beside `m::i::shl`, as any name both declare does: #2348)
+  ## (an alias named as functions of both `m` and `m::i` traps on the twins, under any name: #2347, #2348)
   _aob_pkg receiver "" "$_aob_recv" 'size := m::size
-shl := m::raise
+rotr := m::raise
 main := fn() -> u64 {
   v := m::P(a = 42, b = 1)
   if m::size(v) != 42 { return 1 }
@@ -7869,8 +7869,8 @@ main := fn() -> u64 {
   if m::len(v) != 42 { return 3 }
   if m::expect(v) != 42 { return 4 }
   if m::shl(v, 1) != 43 { return 5 }
-  if v.shl(1) != 43 { return 6 }
-  if shl(v, 2) != 44 { return 7 }
+  if v.rotr(1) != 43 { return 6 }
+  if rotr(v, 2) != 44 { return 7 }
   v.size()
 }'
   ## with no such binding the prelude's function resolves the call alone, and takes no struct: refused at the
