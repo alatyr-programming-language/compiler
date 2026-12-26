@@ -9722,6 +9722,28 @@ f := fn(x : b::Box(u64), y : z::Bag(u64)) -> u64 {
 }
 main := fn() -> u64 { f(b::mk(u64, 100, 20), z::mk(u64, 1, 100)) }
 EOF
+  held_program issue1925_returned_view 42 x86_64 <<'EOF'
+## an instance hands on the view another instance returns, from a branch and at its end
+vec := alloc::vec
+view := fn(T : type, v : ptr(vec::Vec(T)), k : u64) -> Slice(T) {
+  if k == 0 { return vec::as_slice(T, v) }
+  return vec::iter(T, v)
+}
+one := fn(T : type, v : ptr(vec::Vec(T))) -> Slice(T) { vec::iter(T, v) }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(20).expect("p")
+  v.push(1).expect("p")
+  mut n : u64 = 0
+  a := view(u64, ptr(v), 0)
+  b := view(u64, ptr(v), 1)
+  for x in a { n += x }
+  for x in b { n += x }
+  n
+}
+EOF
 }
 ## #1846, #1401, #1240 (Functions §5.5 step 1, Memory §5.2.1): the ambient of `alloc::with` reaches a call wherever it stands.
 issue1846_ambient_allocator_positions_held_test() {
