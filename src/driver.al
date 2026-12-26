@@ -6405,7 +6405,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## is the LAST module in the list (the documented convention — `main.al` is passed last), so the
   ## fixpoint set (…, cli, main) keeps `main__main`. Spelling it from the last module's name (rather
   ## than a hardcoded `main__main`) makes a SINGLE-FILE build work: `<prog> foo.al` → `foo__main`.
-  mut gas := strbuf::strbuf(tar, 67108864)
+  ## The compiler's own program is 64 MB of assembly.
+  mut gas := strbuf::strbuf(tar, 134217728)
   if test_mode {
     ## unchecked-ok: the concatenated source base, which this function keeps as an address.
     test_src := unchecked bitcast(ptr(u8), base)

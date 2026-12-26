@@ -4430,7 +4430,10 @@ wat_enum_payload_words := fn(ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), sr
             } else { nested = true }
           }
           Expr::EnumLit(es, en, vs, vn, nf, eh) => { nested = true }
-          _ => {}
+          Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field
+            | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+            | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+            | Expr::Loop => {}
         }
         g = ga.next
       }
