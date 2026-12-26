@@ -6,7 +6,7 @@
 ##
 ## Refused, as there: a type inside a generic instance that is not a bare parameter, whose spelling still names the
 ## parameter; a union, which `ib_bx_layout_q` answers itself where its size is §6.3's; `Option(bool)`, whose niche is
-## not laid out yet; a value that is no array.
+## not laid out yet; a value that is no array; an array where the two routes would differ (below).
 (Decl, Expr) := ast
 
 ## The query `q`, asked by the call `e`, of the operand `ae`.
@@ -22,12 +22,16 @@ pub ib_layout_q_more := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr
   }
   ib_no_call(bp, e, Construct.ECallLayoutQ)
 }
-## An array value: its elements at their stride (§6.4), and an element's own alignment.
+## An array value, where the route it leaves agrees: elements of 8 bytes, or unsigned bytes. Memory §4.3 spells the
+## query of a value `typeof(v).size()`, so `size(xs)` has no value of its own there; at any other element the
+## legacy fold counts a word for each, and changing that silently is no part of this.
 lq_array := fn(bp : ptr(mut IbB), in out a : rt::Arena, q : LayoutQ, ae : ptr(Expr)) -> Option(usize) {
   if lower_ctx::var_name_span(ae).n == 0 { return Option(usize).None }
   apo : Option(IbArrAt) = ib_arr_place(bp, a, ae)
   match apo {
     Some(ap) => {
+      byte := ap.stride == 1 and sgn_eq(ap.sg, Sgn.SgU)
+      if ap.stride != 8 and not byte { return Option(usize).None }
       match q {
         LqSize => { return Option(usize).Some(ap.n * ap.stride) }
         LqAlign => { return Option(usize).Some(ap.stride) }
@@ -60,6 +64,9 @@ lq_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, q : LayoutQ, ae : ptr(Exp
     match zo { Some(zv) => { z = zv }; None => { return zo } }
     match ao { Some(av) => { al = av }; None => { return ao } }
     if al == 0 { return Option(usize).None }
+    ## No rule of the spec gives an array's own alignment (§6.4 gives the stride), so `align([T; N])` is
+    ## answered only where the element's alignment and the word agree.
+    match q { LqSize => {}; LqAlign => { if al != 8 { return Option(usize).None } } }
     match q {
       LqSize => { return Option(usize).Some((z + al - 1) / al * al * usize(cnt)) }
       LqAlign => { return ao }
