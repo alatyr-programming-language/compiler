@@ -4698,7 +4698,8 @@ d_manifest_owned_module := fn(src : ptr(u8), ms : usize, ml : usize, pv : rt::Ve
   mut found := false
   while k < rt::vec_len(pv) and found == false {
     p := rt::svec_str_get(pv, k)
-    if d_manifest_owned_path(p) and d_mod_seg_eq(src, ms, ml, rt::vec_get(name_start, k), rt::vec_get(name_len, k)) { found = true }
+    ## the name first: it differs for every file but one, and the path test reads the whole path
+    if d_mod_seg_eq(src, ms, ml, rt::vec_get(name_start, k), rt::vec_get(name_len, k)) and d_manifest_owned_path(p) { found = true }
     k += 1
   }
   found
