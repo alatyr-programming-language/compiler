@@ -1981,7 +1981,7 @@ ib_may_be_lib_call := fn(bp : ptr(mut IbB), ce : IbCallee, na : usize) -> bool {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(g)))
       na < d.arity
     }
-    CeNo(c) => { c == Construct.ECallUnbound }
+    CeNo(c) => { match c { ECallUnbound => { true }; _ => { false } } }
     CeFn(x) => { false }
   }
 }
@@ -2094,7 +2094,7 @@ ib_lib_overload_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
       ## The kind is read through an alias, so `P := ptr(String)` is a pointer too.
       match ko { Some(k) => { is_ptr = kty_is_ptr(k.ty); scalar = not is_ptr }; None => {} }
       named = ib_scalar_name(src, x.s, x.n)
-      known := match ko { Some(k) => { true }; None => { ib_targ_agg(decls, src, x.s, x.n) or ib_targ_app(decls, src, x.s, x.n) } }
+      known : bool = match ko { Some(k) => { true }; None => { ib_targ_agg(decls, src, x.s, x.n) or ib_targ_app(decls, src, x.s, x.n) } }
       if not is_str and not known { return IbLibCall.LcNone }
     }
   }
