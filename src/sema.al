@@ -13621,6 +13621,16 @@ mut SEMA_REC_NA : usize = 0
 sema_rec_arity_ok := fn(d : Decl, na : u64, src : ptr(u8)) -> bool {
   usize(na) == d.arity or usize(na) + sema_tparam_count(d.params_head, src) == d.arity
 }
+## Do `d` and `f` declare one result type? A declaration's own span of it ends at the head, `Option` of
+## `Option(str)`: a path's candidates (`in_mod`) are compared in full. A bare name's are not yet: the emitter reads
+## such a call at the first member's result, so telling them apart here would let a wrong value through (#2568).
+sema_same_ret := fn(d : Decl, f : Decl, in_mod : bool, src : ptr(u8)) -> bool {
+  if d.ret_tl == 0 or f.ret_tl == 0 { return false }
+  if not in_mod { return streq(src, d.ret_ts, d.ret_tl, f.ret_ts, f.ret_tl) }
+  x : ir::TySpell = sema_spell_type(d.ret_ts, d.ret_tl, src)
+  y : ir::TySpell = sema_spell_type(f.ret_ts, f.ret_tl, src)
+  x.n != 0 and x.layers == y.layers and x.ed == y.ed and streq(src, x.s, x.n, y.s, y.n)
+}
 ## `sema_rec_pick`'s ranking over the candidates of the argument count `na` when one is given. Two fns
 ## that tie at the top and share one module and one non-generic result spelling (a target's `when`
 ## alternatives) answer the same type, so the first stands for them.
@@ -13648,13 +13658,14 @@ sema_rec_pick_by := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usi
       else if r == best {
         at_best += 1
         f0 := deref(decl_get(decls, fi0))
-        if d.is_generic or f0.is_generic or d.ret_tl == 0 or not streq(src, d.ret_ts, d.ret_tl, f0.ret_ts, f0.ret_tl) or not streq(src, d.mod_start, d.mod_len, f0.mod_start, f0.mod_len) { same_sig = false }
+        if d.is_generic or f0.is_generic or not sema_same_ret(d, f0, in_mod, src) or not streq(src, d.mod_start, d.mod_len, f0.mod_start, f0.mod_len) { same_sig = false }
       }
     }
     i = sni_next(decls, i)
   }
   if hits == 1 { return found }
-  if hits == 0 or best < 0 { return Option(u64).None }
+  ## The rank orders what a bare name reaches; a path (`in_mod`) has already named its module.
+  if hits == 0 or (best < 0 and not in_mod) { return Option(u64).None }
   if at_best != 1 and not (want_fn and same_sig) { return Option(u64).None }
   found
 }

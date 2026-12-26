@@ -1,6 +1,5 @@
-## Issue #1744: a module-path call whose callee is one of an overload set stays refused by the shared
-## IR builder, because its symbol carries the per-signature suffix (Q3 of docs/ir-slice-2.md). The
-## call keeps the legacy emitter, which picks the member by the argument's type. Expected exit 42:
+## Issue #1744, #1992: a module-path call whose callee is one of an overload set. The shared IR builds it
+## as the member the argument's type selects, under that member's signature suffix. Expected exit 42:
 ## the `u64` member answers 40 + 1, and the `u8` one, reached from inside `m`, answers 1.
 app := Package(
   version = "0.1.0",

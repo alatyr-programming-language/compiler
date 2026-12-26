@@ -1425,7 +1425,7 @@ check_ir_dev_verb() {
   # #1744: a module-path callee (`m::add(…)`) is resolved by x86's own resolver
   # (`lower::resolve_callee_idx`), so the caller builds. Since #1737 a callee whose signature names a
   # type both modules declare (`m::get(s : S)`) builds too: its `S` is resolved in `m`, which spells it.
-  # One of an overload set (`m::pick`) stays refused by its named cause. Before #1744 every one of these
+  # One of an overload set (`m::pick`) is the member the argument selects (#1992). Before #1744 every one of these
   # callers answered `qualified callee … no function here`.
   local q1744="$E2E_TEST/package/issue1744_qualified_callee_ir/src" o1744="$E2E_TEST/package/issue1744_qualified_overload_ir/src"
   "$CC" ir --modules "$q1744/main.al" "$q1744/m.al" > "$rep" 2>/dev/null; rc=$?
@@ -1435,9 +1435,9 @@ check_ir_dev_verb() {
     echo "ok   ir --modules #1744 qualified callee: m::add, m::mkq and m::get (a colliding signature type) callers built"
   else echo "FAIL ir --modules #1744 qualified callee: rc=$rc"; grep '^fn main::' "$rep" | sed 's/^/     /'; fail=1; fi
   "$CC" ir --modules "$o1744/main.al" "$o1744/m.al" > "$rep" 2>/dev/null; rc=$?
-  if [ "$rc" = 0 ] && grep -q '^fn main::wide NotYet(call: several functions of that name' "$rep" \
+  if [ "$rc" = 0 ] && grep -qx 'fn main::wide Built' "$rep" && grep -qx 'fn m::narrow Built' "$rep" \
      && grep -qx 'fn main::main Built' "$rep"; then
-    echo "ok   ir --modules #1744 qualified overload: a module-path call into an overload set stays refused by name"
+    echo "ok   ir --modules #1744 qualified overload: a module-path call into an overload set is built"
   else echo "FAIL ir --modules #1744 qualified overload: rc=$rc"; grep '^fn main::' "$rep" | sed 's/^/     /'; fail=1; fi
   # #1744, review of PR #1748 (B2), and #1737: `m::sum(t : T)` with `T := Inner`, a `Box` field and an `E`
   # payload after the first reach a name both modules declare. Each is resolved in `m`, which spells it,
@@ -1459,14 +1459,14 @@ check_ir_dev_verb() {
   # #1772: a bare callee whose name several modules declare is the one the calling module's own scope
   # binds (Modules §4.1, §4.1.1, §5) — its own `twice`, the alias `step := a::step`, the projection
   # `(half, dec) := b`, and `b`'s own `twice` inside `b::useb`. A bare call into the module's own
-  # overload set (`pick`) stays refused by that cause. On the parent each of the first three callers
+  # overload set (`pick`) is the member the argument selects (#1992). On the parent each of the first three callers
   # answered `several functions of that name (an overload set)`.
   local b1772="$E2E_TEST/package/issue1772_bare_callee_ir/src"
   "$CC" ir --modules "$b1772/main.al" "$b1772/a.al" "$b1772/b.al" > "$rep" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -qx 'fn main::mine Built' "$rep" && grep -qx 'fn main::imported Built' "$rep" \
-     && grep -qx 'fn b::useb Built' "$rep" && grep -q '^fn main::over NotYet(call: several functions of that name' "$rep" \
+     && grep -qx 'fn b::useb Built' "$rep" && grep -qx 'fn main::over Built' "$rep" \
      && grep -q 'verify_failed=0$' "$rep"; then
-    echo "ok   ir --modules #1772 bare callee: own, aliased and projected names built, an own overload set refused"
+    echo "ok   ir --modules #1772 bare callee: own, aliased and projected names and an own overload set built"
   else echo "FAIL ir --modules #1772 bare callee: rc=$rc"; grep -E '^fn (main|b)::' "$rep" | sed 's/^/     /'; fail=1; fi
   # #2292: a name the calling module does not bind is its nearest ancestor's (Modules §3, MOD-16): declared
   # there, two levels up, or imported by the ancestor. `other` declares each name too.
@@ -17106,12 +17106,15 @@ wide_enum_parameter_match_held_test
 print_template_ir_held_test
 print_char_hole_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
-## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
+## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`: a generic set).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
 ## #1992: the members of a NON-generic overload set are defined from the shared IR under the label the
-## legacy callers name (`emit_overload_def_suffix`); a call to one stays legacy (`ECallOverload`).
+## callers of either path name (`emit_overload_def_suffix`).
 run_x86 ir_overload_def 42
 check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool big__u64 big__u32
+## #1992: a call to such a set is built too, as the member its arguments select (`ir::build::callee`).
+run_x86 ir_overload_call 42
+check_ir_took ir_overload_call scalars places aggs order scoped unscoped each inst__u64 inst__u8 main
 ## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
 ## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
 run ir_abi_c_def 42

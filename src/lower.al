@@ -21791,6 +21791,17 @@ overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param, tp
   true
 }
 
+## `overload_arg_fits` for the shared IR's builder (`ir::build::callee`), which has no `LCtx`: `ts`/`tn` is the
+## type the builder knows `e` to have, or empty.
+pub overload_takes := fn(src : ptr(u8), e : ptr(Expr), ts : usize, tn : usize, pm : Param, tpar : bool) -> bool {
+  mut at := CSpan(s = 0, n = 0)
+  if tn != 0 {
+    bn := base_type_name(src, ts, tn)
+    at.s = bn.s
+    at.n = bn.n
+  }
+  overload_arg_fits(src, e, at, pm, tpar, false)
+}
 ## Does candidate overload `d` match the call's arguments? Each argument whose type is INFERABLE
 ## (`expr_type_span`, or the type a constructor names) must equal the corresponding parameter's
 ## normalized base type; an argument
@@ -36214,15 +36225,14 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
 ## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
-## its parameters and result (`sx_c_params`). A call still asks `x86_plain_label`: the IR carries no
-## overload resolution (`ECallOverload`).
+## its parameters and result (`sx_c_params`). A call asks `x86_call_label`.
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   not fn_is_naked(src, d.name_start, d.name_len)
 }
-## #2191: whether a CALL reaches `d` at its bare mangled label under the legacy internal convention: a function
-## `x86_plain_label` admits, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
+## #2191: whether a CALL reaches `d` at the label its definition has, under the legacy internal convention: a
+## function `x86_def_label` admits that is not `@abi(c)`, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
 ## defines the latter's trampoline under that same label and reads its parameters where any callee does
 ## (the seventh at `8(%rsp)`), so a caller needs nothing else. Only a call asks this: the trampoline's
 ## definition stays with `emit_syscall_fn`, so the selector never defines one.
@@ -36237,7 +36247,9 @@ x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if d.is_fn and not d.is_generic and d.kind == lower_layout::DECL_KIND_SYSCALL and d.name_len != 0 {
     return overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) < 2
   }
-  x86_plain_label(decls, src, d)
+  ## #1992: a member of an overload set too: the call names the one the builder resolved, under the suffix
+  ## its definition carries (`emit_overload_def_suffix`).
+  x86_def_label(src, d) and not callee_is_abi_c(src, d.name_start, d.name_len)
 }
 ## IR-40 (#1786): whether the instance of generic declaration `gi` at the written type arguments is
 ## one `emit_program` defines under `emit_generic_label`, so its label is reachable: mono's list holds

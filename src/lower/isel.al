@@ -799,8 +799,8 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
   sx_strax(sb, ip)
 }
 ## A direct call: the arguments in the six argument registers, `call` the callee's legacy label, the
-## result from %rax, re-canonicalized from the destination's type. A callee whose label the legacy
-## emitter spells with a suffix is refused (`x86_call_label`).
+## result from %rax, re-canonicalized from the destination's type. A callee without a label
+## of this convention is refused (`x86_call_label`).
 ## `%d = bswap T %a` (slice 3e, `@endian(big)`): the low `T`-width bytes reversed (`bswapq`, `bswapl`,
 ## `rolw $8`; one byte is itself), then canonical at `T`.
 sx_bswap := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
@@ -1146,7 +1146,10 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       if srt { if not sx_sret_res(sb, x, ip, cd, a) { return false } }
       sx_put(sb, "  call ")
       if inst { emit_generic_label(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) }
-      else if nvw { sx_nv_label(sb, x.src, cd) } else { emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len) }
+      else if nvw { sx_nv_label(sb, x.src, cd) } else {
+        emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len)
+        emit_overload_def_suffix(sb, x.decls, x.src, cd, a)
+      }
       sx_put(sb, "\n")
       ## #2125 slice 2: the caller takes back the words it pushed (SysV); `addq` leaves the result
       ## registers alone.

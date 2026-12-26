@@ -563,9 +563,15 @@ the head's module is missing, the builder refuses (`call: qualified callee that 
 here`), and the legacy emitter keeps its undefined-callee trap. The fixture `issue1744_qualified_collision_ir`
 holds that: before the check, the twins answered the root's `f` for `b::f`.
 
-A resolved callee is still refused by name in two cases: it is generic and the call does not meet the
-conditions for an instance call (below); or it is a member of an overload set (its symbol carries the
-per-signature suffix, `docs/ir-slice-2.md` Q3). A callee from another module whose signature reaches a
+A resolved callee is still refused by name when it is generic and the call does not meet the
+conditions for an instance call (below). A callee that is one of an **overload set** (Functions §1.4) is the
+member the arguments select (`ir::build::callee`, #1992): each argument is compared with each member's
+parameter by the comparison x86's own call emission uses (`lower::overload_arg_fits`), on sema's record of the
+argument, and the call is built when exactly one member is left. The argument is then built at that member's
+parameter type, so a wrong choice is a refusal. When several members are left, or a generic function of the
+name stands beside them in the module, the call is refused (`call: several functions of that name (an overload
+set)`). The IR names the member's declaration; the x86_64 selector writes the suffix from it, as the member's
+definition does. A callee from another module whose signature reaches a
 type name several modules declare is built like any other: every type name is resolved in the module
 whose text spells it (`lower_layout::spelling_module_at`), the names a signature spells (#1743, #1731)
 and a struct's field types alike (#1737). The interim guard that refused such a call until #1737 was
@@ -584,9 +590,9 @@ last step, the first-declared fallback, answers a name nothing in scope binds, a
 as `call: bare name neither the calling module nor an ancestor declares or imports`. A module nearer
 than the function's that binds the name to a type, a brand, a value or another alias shadows the function
 (Declarations §6.1), and the call is refused the same way; a listed projection of such a name is not seen yet. A local or parameter of that name shadows
-the module's function (Declarations §6.1) and is refused as a value callee. The three refusals above
-apply to the function the module binds as they do to a qualified callee: a call into the module's own
-overload set stays `several functions of that name (an overload set)`.
+the module's function (Declarations §6.1) and is refused as a value callee. The rules
+above for a generic callee, an overload set and another module's signature apply to the function the module
+binds as they do to a qualified callee.
 
 One **built-in callee** is built, `str_at(p, n)` (IR-36, #980), with the two operations its call sites
 need. The compiler's own source names a lexeme as `str_at((src + p), n)` and compares it at once with

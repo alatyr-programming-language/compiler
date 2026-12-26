@@ -24,6 +24,7 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
+(ib_callee_of) := callee
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -2161,7 +2162,7 @@ ib_rotate := fn(bp : ptr(mut IbB), in out a : rt::Arena, sk : ShiftK, k : IbKS, 
 ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   tpo : Option(IbTpl) = ib_print_tpl(bp, a, cs, cl, na)
   match tpo { Some(tp) => { return ib_print(bp, a, e, tp, ah) }; None => {} }
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce { CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }; CeGen(g) => {}; CeNo(c) => {} }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
   match fo { Some(fc) => { return ib_call_full(bp, a, e, cs, cl, fc) }; None => {} }
@@ -4585,7 +4586,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
     Expr::Call(cs, cl, na, ah) => {
       ## Slice 3d: the callee's declared struct result (slice 4b: or enum result).
       ## #1994 slice 3: a generic callee's `-> T` at a struct or enum argument names that type.
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce {
         CeFn(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -4687,7 +4688,7 @@ ib_deref_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) 
       }
     }
     Expr::Call(cs, cl, na, ah) => {
-      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl)
+      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl, na, ah)
       match ci {
         Some(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -4789,14 +4790,15 @@ ib_gen_ret_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
 }
 ## The concrete function a call to `[cs, cs+cl)` names when its declaration spells a result type: a
 ## generic callee's `ptr(T)` names its own parameter, not the instance's type, so it answers `None`.
-ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(u64) {
-  ci : Option(u64) = ib_callee_decl(bp, a, cs, cl)
-  match ci {
-    Some(di) => {
+ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(u64) {
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
+  match ce {
+    CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
-      if d.ret_tl != 0 and not d.is_generic { return ci }
+      if d.ret_tl != 0 and not d.is_generic { return Option(u64).Some(di) }
     }
-    None => {}
+    CeGen(g) => {}
+    CeNo(c) => {}
   }
   Option(u64).None
 }
@@ -4806,7 +4808,7 @@ ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : us
 ib_deref_foreign := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) -> bool {
   match deref(pe) {
     Expr::Call(cs, cl, na, ah) => {
-      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl)
+      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl, na, ah)
       match ci {
         Some(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -5208,7 +5210,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
 ib_agg_call_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Construct {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce { CeFn(x) => { Construct.ECallAggPos }; CeGen(g) => { Construct.ECallGenericSig }; CeNo(c) => { c } }
     }
     Expr::Var | Expr::StructLit | Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
@@ -5978,7 +5980,7 @@ ib_enum_may_hold := fn(bp : ptr(mut IbB), in out a : rt::Arena, et : IbSt, pdi :
 ib_decl_init_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) -> Construct {
   match deref(v) {
     Expr::Call(cs, cl, na, ah) => {
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce { CeFn(x) => { Construct.SAssignInitCall }; CeGen(g) => { Construct.ECallGenericSig }; CeNo(c) => { c } }
     }
     Expr::Var(s, n) => { Construct.SAssignInitName }
@@ -9279,7 +9281,7 @@ ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : 
 ## The element layout of the view the call `[cs, cs+cl)(ah)` returns, when the builder builds that result: a
 ## plain callee's declared one, or, since slice 20, the `str` a generic's instance returns.
 ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce {
     CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -11535,8 +11537,8 @@ ib_names_in := fn(src : ptr(u8), ws : ptr(mut WBuf), s : usize, n : usize) -> bo
   false
 }
 ## The declaration a call's scalar place arguments are judged by: a plain callee, or a generic one (#1994).
-ib_place_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(u64) {
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+ib_place_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(u64) {
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce { CeFn(x) => { Option(u64).Some(x) }; CeGen(g) => { Option(u64).Some(g) }; CeNo(c) => { Option(u64).None } }
 }
 ## Whether parameter `pm` of declaration `di` takes the place of a scalar argument. One spelled exactly as a
@@ -11556,8 +11558,8 @@ ib_param_takes_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, 
 ## address is passed (`ib_scalar_place_arg`), so it lives in a frame object as an address-taken one does.
 ## The callee is resolved as the call resolves it (`ib_callee_decl`); one that does not resolve marks
 ## nothing, and the call is then refused before any argument is passed.
-ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, ah : Option(ptr(mut Arg))) {
-  dio : Option(u64) = ib_place_callee(bp, a, cs, cl)
+ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) {
+  dio : Option(u64) = ib_place_callee(bp, a, cs, cl, na, ah)
   match dio {
     Some(di) => {
       bv : IbB = deref(bp)
@@ -11673,7 +11675,7 @@ ib_scan_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     }
     Expr::Bin(op, l, r) => { ib_scan_expr(bp, a, l); ib_scan_expr(bp, a, r) }
     Expr::If(c, t, x) => { ib_scan_expr(bp, a, c); ib_scan_expr(bp, a, t); ib_scan_expr(bp, a, x) }
-    Expr::Call(cs, cl, na, ah) => { ib_scan_place_args(bp, a, cs, cl, ah); ib_scan_args(bp, a, ah) }
+    Expr::Call(cs, cl, na, ah) => { ib_scan_place_args(bp, a, cs, cl, na, ah); ib_scan_args(bp, a, ah) }
     Expr::StructLit(ss, sl, nf, fh) => { ib_scan_args(bp, a, fh) }
     Expr::Field(b, fs, fl) => { ib_scan_expr(bp, a, b) }
     Expr::Deref(p) => { ib_scan_expr(bp, a, p) }
