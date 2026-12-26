@@ -343,9 +343,8 @@ held_of_bind := fn(k : HideTypes, b : UfcsBind, t : CSpan) -> Held {
   if t.n != 0 { return held_of_type(k, t, 0) }
   match b {
     UfcsBind::Init(v) => { held_of_literal(v) }
-    UfcsBind::Outer => { Held.Unread }
-    UfcsBind::Typed(_s, _n) => { Held.Unread }
-    UfcsBind::Unread => { Held.Unread }
+    ## wildcard-ok: a binding of any other kind has no literal to read, a kind added later too
+    _ => { Held.Unread }
   }
 }
 held_of_expr := fn(k : HideTypes, e : ptr(Expr)) -> Held {
@@ -392,7 +391,8 @@ bind_type := fn(k : HideTypes, b : UfcsBind, at : usize, depth : usize) -> CSpan
     UfcsBind::Outer => { params_type(k.w.src, k.params, at, k.w.n) }
     UfcsBind::Typed(s, n) => { CSpan(s = s, n = n) }
     UfcsBind::Init(v) => { expr_type(k, v, depth + 1) }
-    UfcsBind::Unread => { CSpan(s = 0, n = 0) }
+    ## wildcard-ok: a binding of any other kind spells no type here, a kind added later too
+    _ => { CSpan(s = 0, n = 0) }
   }
 }
 ## The type of `e` as text, where a declaration writes it; else 0/0.
@@ -517,9 +517,22 @@ params_type := fn(src : ptr(u8), head : Option(ptr(mut Param)), ns : usize, nl :
 }
 same_bind := fn(x : UfcsBind, y : UfcsBind) -> bool {
   match x {
-    UfcsBind::Outer => { match y { UfcsBind::Outer => { true }; UfcsBind::Typed(_s, _n) => { false }; UfcsBind::Init(_v) => { false }; UfcsBind::Unread => { false } } }
-    UfcsBind::Typed(xs, _xn) => { match y { UfcsBind::Typed(ys, _yn) => { xs == ys }; UfcsBind::Outer => { false }; UfcsBind::Init(_v) => { false }; UfcsBind::Unread => { false } } }
-    UfcsBind::Init(xv) => { match y { UfcsBind::Init(yv) => { xv == yv }; UfcsBind::Outer => { false }; UfcsBind::Typed(_s, _n) => { false }; UfcsBind::Unread => { false } } }
-    UfcsBind::Unread => { match y { UfcsBind::Unread => { true }; UfcsBind::Outer => { false }; UfcsBind::Typed(_s, _n) => { false }; UfcsBind::Init(_v) => { false } } }
+    UfcsBind::Outer => { is_outer(y) }
+    ## wildcard-ok: asks whether `y` is of the kind `x` is
+    UfcsBind::Typed(xs, _xn) => { match y { UfcsBind::Typed(ys, _yn) => { xs == ys }; _ => { false } } }
+    ## wildcard-ok: asks whether `y` is of the kind `x` is
+    UfcsBind::Init(xv) => { match y { UfcsBind::Init(yv) => { xv == yv }; _ => { false } } }
+    ## wildcard-ok: the bindings this walk cannot tell apart count as one, so that a read is never missed
+    _ => { not is_outer(y) and not is_spelled(y) }
+  }
+}
+## wildcard-ok: asks for one kind
+is_outer := fn(b : UfcsBind) -> bool { match b { UfcsBind::Outer => { true }; _ => { false } } }
+is_spelled := fn(b : UfcsBind) -> bool {
+  match b {
+    UfcsBind::Typed(_s, _n) => { true }
+    UfcsBind::Init(_v) => { true }
+    ## wildcard-ok: asks for two kinds
+    _ => { false }
   }
 }
