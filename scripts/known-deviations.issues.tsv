@@ -27,7 +27,6 @@
 694	Types §6.1; Declarations §6.1 (a name that resolves to nothing is an error)	an unknown field of a declared struct in an `if` or `while` condition passes `check`	none
 713	Overview §6 (code consistent with the normative lowering rules, per selected target)	`size(T)` is unlowered on aarch64, riscv64 and wasm: the program traps at run time	rows
 774	Types §4.3, §6.2	`Ok(1)` where the payload of `Ok` is a struct passes `check` and runs	none
-778	Concurrency §7.8 (OP-11: `%` is defined over the integer interpretations only)	`f64 % f64` passes `check` and answers a wrong value	none
 827	Types §4.3, §9.1; Functions §2.3	an integer local of another width passed to a scalar parameter passes `check` and is truncated: 300 into a `u8` reads 44	none
 866	Types §4.3, §6.2 (`Option` is an enum, not an integer)	`opt == 0` over an `Option(ptr(T))` passes `check`, builds and runs	none
 887	Functions §2.3	an argument of a generic call written where an implicit type parameter sits is not judged: `g(true).expect("m")` passes `check`	none
