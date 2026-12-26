@@ -69,6 +69,8 @@
 #   ALATYR_E2E_FILTER=<sub>    run only rows whose command contains <sub> (iteration; NOT the gate)
 #   ALATYR_E2E_FILTER_FILE=<f> run only rows whose command contains ANY line of <f> (scripts/pre_gate.sh;
 #                              NOT the gate); an unreadable or empty file, or both filters set, fails
+#                              a line `!<sub>` drops the rows containing <sub> instead, and a file of
+#                              such lines alone keeps every other row
 #   ALATYR_E2E_REBUILD=stale   rebuild Stage1 only when older than src//lib/ (iteration)
 #   ALATYR_E2E_TEST_DIR=<dir>  fixture root (default `test/`; used by the self-test)
 #   ALATYR_E2E_RUNTIME_TIMEOUT=<dur>  per-attempt deadline for a child this runner EXECUTES
@@ -103,13 +105,25 @@ JOBS="${ALATYR_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 case "$JOBS" in ''|*[!0-9]*) echo "FAIL: ALATYR_JOBS must be a positive integer, got '$JOBS'"; exit 1 ;; esac
 [ "$JOBS" -ge 1 ] || { echo "FAIL: ALATYR_JOBS must be >= 1, got '$JOBS'"; exit 1; }
 FILTER="${ALATYR_E2E_FILTER:-}"
-FILTER_SUBS=()
+FILTER_SUBS=(); FILTER_ANY=(); FILTER_NOT=()
+## _e2e_filter_keeps ROW -> 0 when the filter file selects ROW: no `!` line is a substring of it, and some
+## other line is, or the file holds `!` lines only.
+_e2e_filter_keeps() {
+  local s
+  for s in ${FILTER_NOT[@]+"${FILTER_NOT[@]}"}; do case "$1" in *"$s"*) return 1 ;; esac; done
+  [ "${#FILTER_ANY[@]}" -gt 0 ] || return 0
+  for s in "${FILTER_ANY[@]}"; do case "$1" in *"$s"*) return 0 ;; esac; done
+  return 1
+}
 if [ -n "${ALATYR_E2E_FILTER_FILE:-}" ]; then
   [ -z "$FILTER" ] || { echo "FAIL: set ALATYR_E2E_FILTER or ALATYR_E2E_FILTER_FILE, not both"; exit 1; }
   [ -r "$ALATYR_E2E_FILTER_FILE" ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' is not readable"; exit 1; }
   mapfile -t FILTER_SUBS < <(grep -v '^[[:space:]]*$' "$ALATYR_E2E_FILTER_FILE")
   [ "${#FILTER_SUBS[@]}" -gt 0 ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' names no substring"; exit 1; }
   FILTER="file:$ALATYR_E2E_FILTER_FILE (${#FILTER_SUBS[@]} substrings)"
+  for _fs in "${FILTER_SUBS[@]}"; do
+    case "$_fs" in '!'?*) FILTER_NOT+=("${_fs#!}") ;; *) FILTER_ANY+=("$_fs") ;; esac
+  done
 fi
 SHARD="${ALATYR_E2E_SHARD:-}"
 SHARD_K=0; SHARD_N=0
@@ -23558,6 +23572,16 @@ _e2e_selftest() {
       bad=1
     fi
   }
+  # 0. the filter file: a line selects the rows holding it, a `!` line drops them, `!` lines alone keep the rest.
+  _filter() { # "<select…>" "<drop…>" row
+    local -a FILTER_ANY FILTER_NOT; read -ra FILTER_ANY <<<"$1"; read -ra FILTER_NOT <<<"$2"
+    _e2e_filter_keeps "$3" || fail=1
+  }
+  _st ok   filter_selects      _filter 'x ab' '' 'run abc 42'
+  _st fail filter_leaves_rest  _filter 'x ab' '' 'run cd 42'
+  _st ok   filter_drop_alone   _filter '' 'part-2' 'ext_test t part-1'
+  _st fail filter_drops        _filter '' 'part-2 part-3' 'ext_test t part-3'
+  _st fail filter_drop_wins    _filter 'ext_test' 'part-2' 'ext_test t part-2'
   # 1. a correct program passes …
   _st ok   accept              run gate_ok 42
   # 2. … and a WRONG EXIT CODE is caught. (Plant this by hand in a real fixture and the run must go
@@ -23912,9 +23936,7 @@ if [ -n "$FILTER" ]; then
   keptn=0
   for ((i = 1; i <= E2E_N; i++)); do
     if [ "${#FILTER_SUBS[@]}" -gt 0 ]; then
-      for _fs in "${FILTER_SUBS[@]}"; do
-        case "${E2E_ROW[i]}" in *"$_fs"*) keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"; break ;; esac
-      done
+      if _e2e_filter_keeps "${E2E_ROW[i]}"; then keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"; fi
       continue
     fi
     case "${E2E_ROW[i]}" in *"$FILTER"*) keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}" ;; esac
