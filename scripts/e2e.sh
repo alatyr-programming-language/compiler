@@ -5763,6 +5763,127 @@ EOF
   if [ "$got" = 42 ]; then echo "ok   issue1916_const_heads: 42"; else echo "FAIL issue1916_const_heads: got $got want 42"; fail=1; fi
 }
 
+## #2156 / Functions §1.4, §5.1, Modules §4.1 — the defaults a call leaves out. `set`: an overload set in which one
+## function has a default. `cross`: a call through an alias of another module's function, or by its path
+## (`m::f(6)` answered 6 for 9). `alias`: an alias of an overload set of another module (`f(6)` did not link).
+## Rows and not fixtures: the shared IR does not build their `main`, and the selector leaves overloaded
+## functions to the legacy emitter (#1994). The twins do not assemble overloaded functions yet (#1206).
+issue2156_defaults_held_test() {
+  local d="$T/issue2156_defaults_held_test" got n exe
+  rm -rf "$d"
+  mkdir -p "$d/cross/src" "$d/alias/src" || { echo "FAIL issue2156_defaults: scratch"; fail=1; return; }
+  cat > "$d/set.al" <<'EOF'
+## #2156 / Functions §1.4, §5.1 — an overload set in which one function has a default. The argument types choose
+## the function, and the call takes the defaults of that function. The choice was made by the argument count:
+## `f(6)` called the `bool` overload, which takes one argument too, and answered 1 for 9.
+S := struct { a : u64, b : u64 }
+f := fn(n : u64, k : u64 = 3) -> u64 { return n + k }
+f := fn(b : bool) -> u64 { if b { return 1 } return 2 }
+## the function without a default comes first here
+g := fn(s : str) -> u64 { return s.len }
+g := fn(n : u64, k : u64 = 4, j : u64 = 1) -> u64 { return n * k + j }
+## two functions with a default each: the call takes the chosen one's
+h := fn(n : u64, k : u64 = 5) -> u64 { return n + k }
+h := fn(s : S, k : u64 = 7) -> u64 { return s.a + s.b + k }
+## the `bool` function comes first: an integer literal is no `bool`
+b := fn(on : bool) -> u64 { if on { return 1 } return 2 }
+b := fn(n : u64, k : u64 = 3) -> u64 { return n + k }
+## the parameter's type is spelled through an alias
+N := u64
+c := fn(n : N, k : u64 = 3) -> u64 { return n + k }
+c := fn(on : bool) -> u64 { if on { return 1 } return 2 }
+## in a generic the argument's type is each instance's own
+via := fn(T : type, x : T) -> u64 { return f(x) }
+due := fn(got : u64, want : u64, code : u64) -> u64 { if got == want { return 0 } return code }
+main := fn() -> u64 {
+  x : u64 = 6
+  t := true
+  s := S(a = 6, b = 1)
+  mut r : u64 = 42
+  r += due(f(6), 9, 1)
+  r += due(x.f(), 9, 1)
+  r += due(f(x + 1), 10, 1)
+  r += due(f(6, 4), 10, 1)
+  r += due(f(true), 1, 1)
+  r += due(t.f(), 1, 1)
+  r += due(f(x > 7), 2, 1)
+  r += due(via(u64, x), 9, 1)
+  r += due(b(6), 9, 1)
+  r += due(b(true), 1, 1)
+  r += due(c(6), 9, 1)
+  r += due(c(false), 2, 1)
+  r += due(g("abc"), 3, 1)
+  r += due(g(2), 9, 1)
+  r += due(g(2, 5), 11, 1)
+  r += due(h(x), 11, 1)
+  r += due(s.h(), 14, 1)
+  r += due(h(S(a = 1, b = 2)), 10, 1)
+  r
+}
+EOF
+  cat > "$d/cross/package.al" <<'EOF'
+app := Package(version = "0.1.0", source_dir = "src", target_dir = "target",
+    targets = [ Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "prog") ])
+EOF
+  cp "$d/cross/package.al" "$d/alias/package.al"
+  cat > "$d/cross/src/m.al" <<'EOF'
+pub f := fn(n : u64, k : u64 = 3) -> u64 { return n + k }
+pub nine := fn(k : u64 = 9) -> u64 { return k }
+## a default that calls a function of this module, private to it
+six := fn(a : u64) -> u64 { return a + 1 }
+pub w := fn(n : u64, k : u64 = six(5)) -> u64 { return n * k }
+EOF
+  cat > "$d/cross/src/main.al" <<'EOF'
+## #2156 / Functions §5.1 — a call through an alias of another module's function gets the defaults it
+## leaves out, as the qualified call it stands for does.
+q := m::f
+z := m::nine
+v := m::w
+main := fn() -> u64 {
+  x : u64 = 6
+  if m::f(1, 50) != 51 { return 6 }
+  if m::f(6) != 9 { return 4 }
+  if q(1, 50) != 51 { return 7 }
+  if q(6) != 9 { return 1 }
+  if x.q() != 9 { return 2 }
+  if z() != 9 { return 3 }
+  if q(6, 1) != 7 { return 5 }
+  if v(7) != 42 { return 8 }
+  if m::w(7) != 42 { return 9 }
+  42
+}
+EOF
+  cat > "$d/alias/src/m.al" <<'EOF'
+pub f := fn(n : u64, k : u64 = 3) -> u64 { return n + k }
+pub f := fn(b : bool) -> u64 { if b { return 1 } return 2 }
+EOF
+  cat > "$d/alias/src/main.al" <<'EOF'
+f := m::f
+main := fn() -> u64 {
+  x : u64 = 6
+  if f(6) != 9 { return 1 }
+  if x.f() != 9 { return 2 }
+  if f(6, 1) != 7 { return 3 }
+  if f(x + 1) != 10 { return 4 }
+  if m::f(6) != 9 { return 5 }
+  42
+}
+EOF
+  for n in set cross alias; do
+    got=build
+    if [ "$n" = set ]; then
+      exe="$d/set"; "$CC" -o "$exe" "$d/set.al" >/dev/null 2>&1 && got=0
+    else
+      exe="$d/$n/target/debug/prog"; ( cd "$d/$n" && "$CC" build package.al ) >/dev/null 2>&1 && got=0
+    fi
+    if [ "$got" = 0 ]; then
+      _e2e_exec "$exe" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "issue2156_defaults($n)" "$got"; then return; fi
+    fi
+    if [ "$got" = 42 ]; then echo "ok   issue2156_defaults($n): 42"; else echo "FAIL issue2156_defaults($n): got $got want 42"; fail=1; fi
+  done
+}
+
 ## #2336 / Functions §1.4 (FN-7): a method call reaches the function of its receiver's type, also when the
 ## receiver is a local that a generic call returned and another module declares a generic of the same name
 ## after the right one (`alloc::deque`, `alloc::vec` and `base::alloc` each declare `free`). Parent e2e1f620:
@@ -11633,10 +11754,8 @@ build_reject_has issue2156_alias_arity_neg "needs an argument (Functions §2.3, 
 build_reject_has issue2156_alias_in_out_neg "immutable binding at line 7"
 build_reject_has issue2156_alias_missing_field_neg "unbound name at line 10"
 build_reject_has issue2156_alias_nested_line_neg "at line 9"
-root_package_test issue2156_alias_cross_module_default "T _start" "T main__main" "T m__f" "T m__nine"
 root_package_test issue2156_alias_of_type_not_fn "T _start" "T main__main"
-root_package_test issue2156_alias_overload_default "T _start" "T main__main"
-run issue2156_overload_set_default 42
+issue2156_defaults_held_test
 ## #1739: an import alias beside a qualified call to the same module; the twins answer it through
 ## the corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue1739_alias_call_beside_qualified "T _start" "T main__main" "T m__mk" "T m__two"
