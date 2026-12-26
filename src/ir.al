@@ -2572,6 +2572,11 @@ pub sig_has_narrow_view := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> 
   }
   false
 }
+## #2537: whether the plan of the running selector gives generic instances IR-built copies of their own
+## (`lower::isel`'s `SX_NVI`). Only then does the builder take a narrow-element view in an instance's
+## signature, or a call of such an instance; a selector without the plan keeps refusing both.
+mut INST_NARROW : bool = false
+pub set_inst_narrow := fn(on : bool) { INST_NARROW = on }
 ## Whether `[ts, ts+tl)` names a NICHE-FOLDED aggregate — today a folded `Option(ptr(T))` (#1576):
 ## the layout says so (Types §6.2, Memory §4.2), and any other type answers false.
 span_is_folded_option := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
@@ -2835,6 +2840,14 @@ ap_owner := fn(decls : ptr(rt::Vec), lo : usize, p : usize) -> Option(usize) {
 ## Record an occurrence of candidate `g`'s name at `p` (in the file starting at `lo`).
 ## `call` says whether the occurrence is a direct call (`ap_called_at`); any other occurrence holds `g`.
 ## `ho` marks the declarations a `__hoflam<N>` clone was cut from (`ap_clone_owners`).
+## #2537: whether the scans below admit a generic function as a caller, an edge like a plain one's. A plan
+## that decides over the instances of the caller sets it around `ap_callers`; every other plan holds the
+## callee, since it cannot tell which instances are IR-built.
+mut AP_GEN : bool = false
+## Whether `d` can stand as the caller of an edge.
+ap_can_call := fn(d : Decl) -> bool {
+  d.is_fn and d.kind == lower_layout::DECL_KIND_FN and (AP_GEN or not d.is_generic)
+}
 ap_occur := fn(decls : ptr(rt::Vec), w : ptr(mut WBuf), e : ptr(mut WBuf), ho : ptr(mut WBuf), in out a : rt::Arena, g : usize, lo : usize, p : usize, call : bool) {
   gd : Decl = deref(lower_ctx::decl_get(decls, g))
   if p == gd.name_start { return }
@@ -2846,7 +2859,7 @@ ap_occur := fn(decls : ptr(rt::Vec), w : ptr(mut WBuf), e : ptr(mut WBuf), ho : 
   match ro {
     Some(r) => {
       rd : Decl = deref(lower_ctx::decl_get(decls, r))
-      if not rd.is_fn or rd.is_generic or rd.kind != lower_layout::DECL_KIND_FN {
+      if not ap_can_call(rd) {
         ap_hold(w, g)
         return
       }
@@ -2942,8 +2955,14 @@ ap_unseen := fn(src : ptr(u8), d : Decl) -> bool {
 }
 ## #1992: the callers of the declarations `w` marks 1, for a plan of the selector's own: pairs (callee,
 ## caller) in `e`, found as the plan above finds its own. A candidate with a caller no pair can name is set
-## to 2, and so is every candidate when there is no source map to find callers with.
-pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf), e : ptr(mut WBuf)) {
+## to 2, and so is every candidate when there is no source map to find callers with. With `gen` a generic
+## caller makes a pair too, for a plan that decides over its instances (#2537).
+pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf), e : ptr(mut WBuf), gen : bool) {
+  AP_GEN = gen
+  ap_callers_in(decls, src, a, w, e)
+  AP_GEN = false
+}
+ap_callers_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf), e : ptr(mut WBuf)) {
   cands := wb_new(a, 8)
   mut i : usize = 0
   while i < wb_len(w) {
@@ -3129,7 +3148,7 @@ ap_tree_occur := fn(decls : ptr(rt::Vec), w : ptr(mut WBuf), e : ptr(mut WBuf), 
     return
   }
   gd : Decl = deref(lower_ctx::decl_get(decls, di))
-  if not gd.is_fn or gd.is_generic or gd.kind != lower_layout::DECL_KIND_FN {
+  if not ap_can_call(gd) {
     ap_hold(w, g)
     return
   }
@@ -3388,6 +3407,11 @@ pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi 
 ## `inst_sig_decl`): a `-> T` at a struct or enum argument reads as that argument.
 pub inst_result_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena) -> Decl {
   inst_sig_decl(decls, src, gi, t, a)
+}
+## #2537: whether the signature of generic `gi`'s instance at `t` holds a narrow-element view (`build`'s
+## `inst_sig_narrow`).
+pub inst_has_narrow_view := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena) -> bool {
+  inst_sig_narrow(decls, src, gi, t, a)
 }
 ## #1994 slice 10: the result type of a call of generic `gi` with its written type arguments put in
 ## (`build`'s `call_ret_spelled`), for mono's collector.

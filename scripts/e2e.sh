@@ -9926,6 +9926,69 @@ EOF
   ir_cross ir_inst_view 42 odd far sum
   ir_cross ir_inst_view 42 words strs
 }
+## #2537: an instance with a narrow view in its signature has an IR-built copy (`.irv`) as its only body, and a
+## legacy one beside it when a legacy function may call it: `head[u8]` and `via[u8]`, since `via` has an instance
+## the shared IR does not build. `hop` and `walk` call each other, an instance and a plain function. A program
+## without such an instance has no copy.
+inst_narrow_test() {
+  local d="$T/inst_narrow" asm="$T/inst_narrow/labels.s" bad="" f
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL inst_narrow: scratch"; fail=1; return; }
+  cat > "$d/ir_inst_narrow.al" <<'EOF'
+## Types §6.4, Functions §2.4: a view of narrow elements steps by the element in every instance, whichever
+## function made it.
+Id := brand(u16)
+total := fn(T : type, s : Slice(T), f : fn(x : T) -> u64) -> u64 { mut t : u64 = 0; for x in s { t += f(x) }; t }
+same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
+tail := fn(T : type, s : Slice(T)) -> Slice(T) { s[1..s.len] }
+head := fn(T : type, s : Slice(T)) -> T { s[0] }
+via := fn(T : type, s : Slice(T)) -> T { head(T, s) }
+hop := fn(T : type, s : Slice(u8), z : Slice(T), n : usize) -> u64 { if n == 0 { return 0 }; u64(s[n - 1]) + walk(s, z, n - 1) }
+walk := fn(s : Slice(u8), z : Slice(u16), n : usize) -> u64 { if n == 0 { return u64(z[0]) }; u64(s[n - 1]) * 2 + hop(u16, s, z, n - 1) }
+b8 := fn(x : u8) -> u64 { u64(x) }
+b16 := fn(x : u16) -> u64 { u64(x) }
+neg := fn(x : i8) -> u64 { if x < 0 { 1 } else { 0 } }
+yes := fn(x : bool) -> u64 { if x { 1 } else { 0 } }
+old := fn(s : Slice(u8)) -> u64 { total(u8, s, b8) }
+old2 := fn() -> u64 { a : [u8; 3] = [9, 8, 7]; q := same(u8, a[0..3]); u64(q[0]) * 10 + u64(q[2]) }
+ids := fn() -> u64 { a : [Id; 2] = [Id(5), Id(6)]; u64(u16(via(Id, a[0..2]))) }
+main := fn() -> u64 {
+  a : [u8; 5] = [200, 100, 50, 25, 5]
+  h : [u16; 4] = [1000, 2000, 3000, 4000]
+  i : [i8; 3] = [3, 0 - 4, 0 - 5]
+  c : [bool; 3] = [true, false, true]
+  if total(u8, a[0..5], b8) != 380 { return 1 }
+  if total(u8, a[1..3], b8) != 150 { return 2 }
+  if total(u16, h[1..4], b16) != 9000 { return 3 }
+  if total(i8, i[0..3], neg) != 2 { return 4 }
+  if total(bool, c[0..3], yes) != 2 { return 5 }
+  q := tail(u8, same(u8, a[0..5]))
+  if q.len != 4 or q[0] != 100 or q[3] != 5 { return 6 }
+  r := tail(u16, tail(u16, h[0..4]))
+  if r.len != 2 or r[1] != 4000 { return 7 }
+  if via(u8, q) != 100 or head(u16, r) != 3000 { return 8 }
+  if walk(a[0..5], h[0..4], 4) != 1500 { return 9 }
+  if old(a[0..5]) != 380 { return 10 }
+  if old2() != 97 { return 11 }
+  if ids() != 5 { return 12 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 ir_inst_narrow 42
+  check_ir_took ir_inst_narrow total__u8.irv total__u16.irv total__i8.irv total__bool.irv same__u8.irv tail__u8.irv tail__u16.irv head__u8.irv head__u16.irv via__u8.irv hop__u16.irv walk.irv old.irv main
+  "$CC" x86-ir "$d/ir_inst_narrow.al" > "$asm" 2>/dev/null || bad=" emit"
+  for f in total__u8 total__u16 total__i8 total__bool same__u8 tail__u8 tail__u16 hop__u16 walk old; do ! grep -q "^ir_inst_narrow__$f:\$" "$asm" || bad="$bad legacy:$f"; done
+  for f in head__u8 head__u16 via__u8; do grep -q "^ir_inst_narrow__$f:\$" "$asm" || bad="$bad no-legacy:$f"; done
+  "$CC" x86-ir "$ROOT/test/ir_generic_struct_inst.al" > "$asm" 2>/dev/null || bad="$bad emit-wide"
+  ! grep -q '\.irv' "$asm" || bad="$bad copy-in-a-program-without-one"
+  if [ -z "$bad" ]; then echo "ok   ir_inst_narrow(labels): one body without a legacy caller, two beside one"; else echo "FAIL ir_inst_narrow(labels):$bad"; fail=1; fi
+  ## With a legacy caller `same[u8]` has both bodies, and each hands on the view of its own side.
+  ir_cross ir_inst_narrow 42 old2
+  ! grep -q '^ir_inst_narrow__same__u8:$' "$T/ir_cross/ir_inst_narrow.s" || ! grep -q '^ir_inst_narrow__same__u8\.irv:$' "$T/ir_cross/ir_inst_narrow.s" || { echo "ok   ir_inst_narrow(labels): two bodies of same__u8 beside a legacy caller"; return; }
+  echo "FAIL ir_inst_narrow(labels): same__u8 lacks a body beside a legacy caller"; fail=1
+}
 ptr_type_argument_held_test() {
   local d="$T/ptr_type_argument_held_test" f sel
   rm -rf "$d"
@@ -17735,6 +17798,7 @@ lib_overload_omitted_held_test
 ptr_type_argument_held_test
 inst_fn_param_test
 inst_view_test
+inst_narrow_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.

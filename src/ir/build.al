@@ -3122,7 +3122,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                     None => {
                       ## A struct or enum that names no type parameter is the same in every instance: a plain
                       ## function's argument (`ib_arg`), when its name means the same from the caller's module.
-                      if ib_names_tparam(src, g, pm.ts, pm.tl) or view_is_narrow(src, pm.ts, pm.tl) or not ib_gen_ty_alike(bp, d, pm) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
+                      if ib_names_tparam(src, g, pm.ts, pm.tl) or view_is_narrow(src, pm.ts, pm.tl) and not INST_NARROW or not ib_gen_ty_alike(bp, d, pm) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericSig); return CallOut.CoRefused }
                       no : Option(VRegId) = ib_arg(bp, a, e, d, pm, av.e)
                       match no { Some(v) => { k3 := wb_push(args, a, usize(v)) }; None => { return CallOut.CoRefused } }
                     }
@@ -14740,9 +14740,9 @@ ib_inst_agg_arg := fn(decls : ptr(rt::Vec), src : ptr(u8), g : IbGenSub, ms : us
   if gdi < 0 { return Option(IbSpan).None }
   ed : Decl = deref(ib_decl_ptr(decls, usize(gdi)))
   if not ed.is_generic or ed.kind != lower_layout::DECL_KIND_ENUM and ed.kind != lower_layout::DECL_KIND_STRUCT { return Option(IbSpan).None }
-  ## `Slice(T)` at a narrow element: the instance is emitted by the legacy path, which steps its view by
-  ## the word, and this side by the element (`view_is_narrow`).
-  if view_is_narrow(src, w.s, w.n) or enum_holds_narrow_view(decls, src, w.s, w.n, 0) { return Option(IbSpan).None }
+  ## `Slice(T)` at a narrow element: the legacy path steps its view by the word, and this side by the
+  ## element (`view_is_narrow`), so it is taken only where the instance has an IR-built copy (#2537).
+  if view_is_narrow(src, w.s, w.n) and not INST_NARROW or enum_holds_narrow_view(decls, src, w.s, w.n, 0) { return Option(IbSpan).None }
   if not lower_layout::type_span_resolves_alike(decls, src, w.s, w.n, ms, ml, 4) { return Option(IbSpan).None }
   Option(IbSpan).Some(w)
 }
@@ -14893,6 +14893,36 @@ pub inst_sig_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrT
   rao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, d.ret_ts, d.ret_tl, a)
   match rao { Some(ra) => { d.ret_ts = ra.s; d.ret_tl = ra.n }; None => {} }
   d
+}
+## #2537: whether the signature of generic `gi`'s instance at `t` holds a narrow-element view, as a
+## parameter or as the result: one it writes out (`Slice(u8)`, `ir::sig_has_narrow_view`), or one whose
+## element is a type parameter with a narrow argument (`Slice(T)` at `u8`).
+pub inst_sig_narrow := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena) -> bool {
+  d : Decl = deref(ib_decl_ptr(decls, gi))
+  if sig_has_narrow_view(decls, src, d) { return true }
+  tp : IbTps = ib_tps(decls, src, gi, a)
+  g := ib_gen_names(src, d, tp.i1, tp.i2, tp.i3, t)
+  if ib_inst_view_narrow(src, g, d.ret_ts, d.ret_tl) { return true }
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if ib_inst_view_narrow(src, g, pm.ts, pm.tl) { return true }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+ib_inst_view_narrow := fn(src : ptr(u8), g : IbGenSub, ts : usize, tl : usize) -> bool {
+  if tl == 0 { return false }
+  tw := lower_layout::sig_type_span(src, ts, tl)
+  el := lower_layout::view_elem_span(src, tw.s, tw.n)
+  if el.n == 0 { return false }
+  eo : Option(IbSpan) = ib_tparam_arg(src, g, el.s, el.n)
+  match eo { Some(w) => { lower_layout::scalar_byte_size(src, w.s, w.n) != 8 }; None => { false } }
 }
 ## Slice 10: the result type of a call of generic `gi` that writes every type argument, with those arguments
 ## put in (`allocate(u8, …)` answers `Result(Handle(u8), AllocError)`), for mono's collector: a receiver of
