@@ -226,6 +226,7 @@ pub ib_lit_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) ->
   at := unchecked bitcast(usize, rt::strbuf_base(sb))
   ## unchecked-ok: the source's address, the origin every span is counted from.
   org := unchecked bitcast(usize, ib_b_src(bp))
+  ## unchecked-ok: a span outside the source is counted from its origin modulo 2^64.
   Option(IbSpan).Some(IbSpan(s = unchecked (at + 2 - org), n = n))
 }
 ## The bytes such a spelling may take; a longer type is not spelled.
