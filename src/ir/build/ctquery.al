@@ -12,28 +12,28 @@ arg_p := ast::arg_p
 arg_any := ast::arg_any
 streq := lower_ctx::streq
 
-## The answer to the query call `[cs, cs+cl)(ah)` of `na` operands, or `None` when it is not one the builder takes.
-pub cq_answer := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(bool) {
+## The answer to the query call `[cs, cs+cl)(ah)` of `na` operands, `AnUnknown` when it is not one the builder takes.
+pub cq_answer := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> IbAns {
   bv : IbB = deref(bp)
   nm := lower_layout::intrinsic_callee(bv.decls, bv.src, cs, cl)
   types := nm == "compiles"
-  if not types and nm != "resolves" { return Option(bool).None }
+  if not types and nm != "resolves" { return IbAns.AnUnknown }
   ## Inside an instance, a substituted body or a comptime loop the operand may hold a name bound there.
-  match bv.gen { Some(gq) => { return Option(bool).None }; None => {} }
-  if bv.inl != 0 or wb_len(bv.ct) != 0 { return Option(bool).None }
+  match bv.gen { Some(gq) => { return IbAns.AnUnknown }; None => {} }
+  if bv.inl != 0 or wb_len(bv.ct) != 0 { return IbAns.AnUnknown }
   d : Decl = deref(ib_decl_ptr(bv.decls, bv.di))
   ao : Option(i64) = lower::comptime_query_in(bv.decls, bv.src, d, ah, na, a, types)
   match ao {
     Some(v) => {
       if v != 0 {
-        if cq_yes(bp, a, na, ah) { return Option(bool).Some(true) }
+        if cq_yes(bp, a, na, ah) { return IbAns.AnYes }
       } else {
-        if cq_no(bp, a, ah) { return Option(bool).Some(false) }
+        if cq_no(bp, a, ah) { return IbAns.AnNo }
       }
     }
     None => {}
   }
-  Option(bool).None
+  IbAns.AnUnknown
 }
 ## Is no declaration of the program, no built-in and no binding here named `[s, s+n)`?
 cq_undeclared := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {

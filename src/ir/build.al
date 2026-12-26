@@ -30,7 +30,7 @@ streq := lower_ctx::streq
 ## #1992: `compiles(…)` and `resolves(…)` as a condition, a child module.
 (cq_answer) := ctquery
 (wy_expr, wy_stmt) := why
-vs_store := view_store::vs_store
+(vs_copy, vs_repoint, vs_store) := view_store
 (dp_agarr_global, dp_arr_at, dp_arr_field, dp_field_type, dp_global_assign, dp_image, dp_is_str_field, dp_own, dp_store_str, dp_str_field) := deep
 
 ## A kernel type with its signedness: what a value of the subset is.
@@ -13306,6 +13306,7 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## #1665: `ys := xs` of an array parameter, whose copy sema records no type for.
     if ast::local_type_span(src, ns, nl).n == 0 and ib_bs_arr_copy_inf(bp, a, ns, nl, v, lower_layout::ex_var_ns(v), lower_layout::ex_var_nl(v)) { return }
     if ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_agg_decl(bp, a, h, ns, nl, v); return }
+    if ast::local_type_span(src, ns, nl).n == 0 and vs_copy(bp, a, h, ns, nl, v) { return }
     nvo : Option(VRegId) = ib_decl_value(bp, a, h, ns, v)
     match nvo {
       Some(nv) => {
@@ -13343,8 +13344,14 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## Re-assigning an unannotated array local is not built yet (#1622 builds it at its declaration).
     BdArrI(xf, xn, xes, xen) => { ib_refuse_assign(bp, h, Construct.SAssignArrInf) }
     BdRef(rv, rsd, rts, rtn) => { ib_bs_ref_assign(bp, a, h, rv, rsd, rts, rtn, v) }
-    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration).
-    BdView(wf, wes, wen) => { ib_refuse_assign(bp, h, Construct.SAssignView) }
+    BdView(wf, wes, wen) => {
+      mut el := ib_bytes_el()
+      if wen != 0 {
+        elo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
+        match elo { Some(e0) => { el = e0 }; None => { ib_refuse_assign(bp, h, Construct.SAssignView); return } }
+      }
+      vs_repoint(bp, a, h, wf, el, v)
+    }
     ## Re-pointing a `str` local: evaluate the new value as a view, then copy its `{ptr, len}` into the
     ## existing frame object — the same 16 bytes `ib_view_owned` copies for a fresh declaration.
     BdStr(sf) => { ib_bs_str_assign(bp, a, h, sf, v) }

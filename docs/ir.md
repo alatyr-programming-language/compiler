@@ -1275,6 +1275,9 @@ the call need.
 - a capability query as a `comptime if` condition (Comptime §6.1, `src/ir/build/ctquery.al`): `compiles(e)`,
   `resolves(e)` and `resolves(f, x)`. The emitters' evaluator answers (`lower::comptime_query_in`), and the answer is
   taken only for operand forms it decides: literals, plain functions, undeclared names, a struct literal.
+- through a view of scalars, the store `s[i] = v`, the copy `r := s` and the re-pointing `s = r` (Types §6.4, §7,
+  `src/ir/build/view_store.al`). The base and the index are read before the value; a value that may write a local
+  is built after both are copied.
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own

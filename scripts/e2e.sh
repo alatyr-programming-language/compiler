@@ -13696,6 +13696,9 @@ check_ir_took ir_comptime_if_facts fact konst loops main
 check_ir_took ir_agarr_names locals params shadow main
 check_ir_took issue461_enum_field_assign arr_elem_var
 check_ir_took ir_ct_query one two main
+check_ir_took ir_view_store bump via_call via_if fill through_param narrow main
+check_ir_took ir_view_store_oob main
+check_ir_took ir_view_repoint walk shadow main
 check_ir_took ir_fn_value narrow pair loops lam main
 check_ir_took ir_view_local_len total main
 check_ir_took ir_agg_eq structs nested tags payload stale order main

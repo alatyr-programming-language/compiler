@@ -1,4 +1,5 @@
-## selfhost::ir::build::view_store — `s[i] = v` through a view of scalars (#1992; Types §6.4, §7).
+## selfhost::ir::build::view_store — `s[i] = v` through a view of scalars, `r := s` and `s = r` of view
+## locals (#1992; Types §6.4, §7).
 ##
 ## A child of `ir::build` (Modules §3): it reaches the `ib_*` helpers by bare name.
 ##
@@ -6,7 +7,7 @@
 ## read of `s[i]` loads from. The order is Types §6.4's: the base and the index, the value, the bounds check
 ## over the base and the index AS EVALUATED, the store. A value that may write a local is therefore built
 ## after the view's pair and the index are copied. Whether the elements may be written at all is sema's answer.
-Expr := ast::Expr
+(Expr, Stmt) := ast
 
 ## Build `b[ix] = v` when `b` names a view of a scalar element; false, with nothing built, for anything else. A
 ## view with no spelled element (`str`, the `[u8]` of `bytes`) is read-only.
@@ -66,5 +67,27 @@ vs_quiet := fn(e : ptr(Expr)) -> bool {
     Expr::Unchecked(x) => { vs_quiet(x) }
     Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
       | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## `r := s` of a view local `s`, for whose copy sema records no type: a pair of its own, the same elements.
+## False, with nothing built, when `v` is no such name.
+pub vs_copy := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, v : ptr(Expr)) -> bool {
+  vwo : Option(IbView) = ib_view_place(bp, a, v)
+  match vwo {
+    Some(vw) => { ib_bs_view_decl(bp, a, h, ns, nl, IbSpan(s = 0, n = 0), v) }
+    None => { false }
+  }
+}
+## `s = v` of the view local `s` in object `fr`: `v` is evaluated as a view of the same elements, then
+## its pair is copied over the one `s` holds. A `v` that reads `s` (`s = s[1..n]`) is a finished pair by then.
+pub vs_repoint := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), fr : FrameId, el : IbVEl, v : ptr(Expr)) {
+  wo : Option(IbVObj) = ib_view_value(bp, a, v, Option(IbVEl).Some(el))
+  match wo {
+    Some(w) => {
+      wl := ib_vobj_el(w)
+      if not ib_vel_same(el, wl) or not av_same(bp, a, el, wl) { ib_refuse_assign(bp, h, Construct.SAssignView); return }
+      ib_copy_obj(bp, a, fr, w.fr, 16)
+    }
+    None => { ib_refuse_assign(bp, h, Construct.SAssignView) }
   }
 }
