@@ -41,6 +41,11 @@ rodata_raw_span := fn(src : ptr(u8), ss : usize, sl : usize) -> usize {
   }
   si
 }
+## Is the float literal `s` hexadecimal (Grammar §2.4)?
+rodata_is_hex := fn(s : str) -> bool {
+  if s.len < 3 { return false }
+  bytes(s)[1] == 120
+}
 rodata_hex_digit := fn(c : u8) -> usize {
   if c >= 48 and c <= 57 { return usize(c - 48) }
   if c >= 65 and c <= 70 { return usize(c - 65) + 10 }
@@ -269,8 +274,19 @@ emit_rodata_expr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, src : ptr(u8),
         rt::vec_push(deref(seen), fss)
         globl_lflt(sb, fss)
         push_lflt(sb, fss)
-        push_str(sb, ": .double ")
-        push_str(sb, str_at((src + fss), fsl))
+        text := str_at((src + fss), fsl)
+        mut hexed := false
+        if rodata_is_hex(text) {
+          ## The assembler reads no hexadecimal float (#1342): its bits are computed here. The arena copy
+          ## is scratch: only the bits outlive the call.
+          mut scratch := a
+          bits : Option(i64) = ir::fdec::fd_bits(scratch, text, true)
+          match bits {
+            Some(w) => { push_str(sb, ": .quad ") ; push_int(sb, w) ; hexed = true }
+            None => {}
+          }
+        }
+        if not hexed { push_str(sb, ": .double ") ; push_str(sb, text) }
         push_str(sb, "\n")
       }
       }

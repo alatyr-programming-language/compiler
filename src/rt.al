@@ -370,6 +370,22 @@ pub sb_byte := fn(in out s : StrBuf, b : usize) -> usize {
   return s.len
 }
 
+## Byte `i` of the buffer, `i < len`.
+pub sb_at := fn(s : StrBuf, i : usize) -> u8 {
+  if i >= s.len { panic("rt: StrBuf read past its length") }
+  ## unchecked-ok: `i` is inside the written bytes of the buffer's own block.
+  deref(unchecked bitcast(ptr(u8), s.data + i))
+}
+## Overwrite byte `i` with a space, unless it ends a line. The byte is the low one of the word at its
+## address (`sb_byte`), and the slack past `len` keeps that word inside the block.
+pub sb_blank := fn(s : StrBuf, i : usize) {
+  b := usize(sb_at(s, i))
+  if b == 10 { return }
+  ## unchecked-ok: `sb_at` has checked `i`, and the word is inside the buffer's own block.
+  p : ptr(mut usize) = unchecked bitcast(ptr(mut usize), s.data + i)
+  deref(p) = deref(p) - b + 32
+}
+
 ## Construct a `StrBuf` with `cap` bytes reserved from the bump arena `a` (the `alloc::strbuf::strbuf`
 ## analogue). The data block is a freestanding region of `a`; the buffer never grows, so `cap`
 ## must exceed the largest output (the emitter sizes it from the source length).
