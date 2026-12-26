@@ -1585,13 +1585,12 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
 ## Select function `f` (declaration `d`) into `sb`. Answers false — with `sb` possibly partly
 ## written; the caller rewinds it — when the function is refused. The labels are the ones `emit_fn`
 ## writes for a plain function: an `@export` alias, the mangled label, `.globl` where the legacy
-## emitter makes it global. A `_start` (the process entry, not a function) is left to `emit_fn`.
+## emitter makes it global, and the unprefixed `_start` of a process entry.
 ## The label `sx_fn` defines (`SxLbl`; `t` the written type arguments of an `SlInst`).
 sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk : SxLbl, t : ir::IrTArgs) -> bool {
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
   if not sx_label_ok(x, d, lk) { return false }
-  if sx_is_entry(x.src, d) { return false }
   ## #1813: sixteen bytes below the objects for the hidden result pointer's slot (`SxX.sret`).
   mut frame := x.ftop
   sro : Option(i64) = x.sret
@@ -1623,7 +1622,8 @@ sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk 
   sx_fn_body(sb, x, d, a, np, frame)
 }
 
-## The labels `emit_fn` writes for a plain function: an `@export` alias, `.globl` where the legacy
+## The labels `emit_fn` writes for a plain function: an `@export` alias, the unprefixed `_start` of an entry
+## outside the root module (a root one is unprefixed already, Modules §6.1), `.globl` where the legacy
 ## emitter makes it global, the mangled label, and a member of an overload set's signature suffix.
 sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena) {
   exn := export_name(x.src, d.name_start, d.name_len)
@@ -1634,6 +1634,7 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena
     sx_put(sb, str_at(x.src + exn.s, exn.n))
     sx_put(sb, ":\n")
   }
+  if str_at((x.src + d.name_start), d.name_len) == "_start" and not is_root_mod(d.mod_start, d.mod_len) { sx_put(sb, ".global _start\n_start:\n") }
   if mangled_symbol_is_global(x.src, d) {
     sx_put(sb, ".globl ")
     emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
@@ -1649,6 +1650,9 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena
 ## (`sx_fn`); `np` is the parameter count, read there too.
 sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, np : usize, frame : i64) -> bool {
   sx_put(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n")
+  ## The kernel starts the process with an aligned stack and no return address on it (ABI §3.3), so the push
+  ## above leaves the entry eight bytes off the alignment every call needs (ABI §3.2).
+  if sx_is_entry(x.src, d) { sx_put(sb, "  andq $-16, %rsp\n") }
   sro : Option(i64) = x.sret
   ## An `@abi(c)` definition stores the structs it receives in registers below its frame.
   mut cio : Option(i64) = Option(i64).None
@@ -1760,8 +1764,12 @@ pub x86_emit_path := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf
   if not ir_on { return X86Emit.XeIrOff }
   x86_isel_try(decls, di, sb, src, a)
 }
-## The process entry `_start`, which this selector leaves to `emit_fn`.
-sx_is_entry := fn(src : ptr(u8), d : Decl) -> bool { str_at((src + d.name_start), d.name_len) == "_start" }
+## Is `d` the process entry: a function named `_start`, or exported under that name (Modules §6.3)?
+sx_is_entry := fn(src : ptr(u8), d : Decl) -> bool {
+  if str_at((src + d.name_start), d.name_len) == "_start" { return true }
+  ex := export_name(src, d.name_start, d.name_len)
+  ex.n == 6 and str_at(src + ex.s, ex.n) == "_start"
+}
 
 ## ── #1993: which path emitted each x86_64 function definition, and why ──
 ## One census row per definition, on fd 96 (`ir::x86fn_emit`; nothing is written unless the harness
@@ -1774,7 +1782,6 @@ pub X86Emit := enum {
   XeUnbuilt,            ## legacy: the builder did not build it (`NotYet`, a sema gap, or held)
   XeSelector,           ## legacy: built, but this selector refused an op, the arity or the label
   XeNarrowView,         ## legacy: its signature holds a narrow-element view, so its own label stays legacy
-  XeEntry,              ## legacy: `_start`, the process entry, which the selector leaves to `emit_fn`
   XeIrOff,              ## legacy: IR selection is off (`alatyr x86-legacy`)
   XeInstance,           ## legacy: a generic instance body the shared IR did not take (#1994 takes scalar ones)
   XeUncheckedInstance,  ## legacy: an UNCHECKED instance (Comptime §7.5, CT-11)
@@ -1784,7 +1791,7 @@ pub X86Emit := enum {
 pub x86fn_selected := fn(k : X86Emit) -> bool {
   match k {
     XeIr | XeIrNarrowCopy => { true }
-    XeUnbuilt | XeSelector | XeNarrowView | XeEntry | XeIrOff | XeInstance | XeUncheckedInstance | XeTest => { false }
+    XeUnbuilt | XeSelector | XeNarrowView | XeIrOff | XeInstance | XeUncheckedInstance | XeTest => { false }
   }
 }
 ## The two words of a row: the path and the cause.
@@ -1799,7 +1806,6 @@ x86fn_cause_name := fn(k : X86Emit) -> str {
     XeUnbuilt => { "unbuilt" }
     XeSelector => { "selector" }
     XeNarrowView => { "narrow-view" }
-    XeEntry => { "entry" }
     XeIrOff => { "ir-off" }
     XeInstance => { "instance" }
     XeUncheckedInstance => { "unchecked-instance" }
@@ -2202,7 +2208,6 @@ sx_sel_in := fn(decls : ptr(rt::Vec), d : Decl, p : ir::IrProg, si : ir::SelIn, 
         return X86Emit.XeIr
       }
       sb.len = mark
-      if sx_is_entry(src, d) { return X86Emit.XeEntry }
       X86Emit.XeSelector
     }
     SiLegacy => { X86Emit.XeUnbuilt }

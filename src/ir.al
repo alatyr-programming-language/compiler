@@ -32,6 +32,8 @@
 (FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
 ## Which types put an `f32` in memory (`src/ir/f32cell.al`); the selectors name that module themselves.
 (f32_cells_plan, f32_in_type) := f32cell
+## Functions that never return (`src/ir/build_never.al`), for the builder.
+(decl_never, fn_returns, never_end, never_named) := build_never
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -54,7 +56,7 @@ pub Mode := enum { MdWrap, MdChk, MdHw, MdNone }
 pub Cc := enum { CcEq, CcNe, CcLt, CcLe, CcGt, CcGe, CcNone }
 
 ## The kind a trap names (§3.6). `TkNone` is "this op does not trap".
-pub TrapKind := enum { TkOverflow, TkDivZero, TkDivOverflow, TkShiftRange, TkNarrow, TkBounds, TkMatchNoArm, TkUnwrap, TkRequire, TkPanic, TkNone }
+pub TrapKind := enum { TkOverflow, TkDivZero, TkDivOverflow, TkShiftRange, TkNarrow, TkBounds, TkMatchNoArm, TkUnwrap, TkRequire, TkPanic, TkNever, TkNone }
 
 ## An operand's kind. `OkFn` names a function of the same IR program by its index (a call V8 can
 ## check); `OkSym` names a symbol outside the program (a legacy-emitted function, a global); `OkLit`
@@ -181,13 +183,13 @@ pub trap_name := fn(t : TrapKind) -> str {
     TkOverflow => { "overflow" }; TkDivZero => { "div_zero" }; TkDivOverflow => { "div_overflow" }
     TkShiftRange => { "shift_range" }; TkNarrow => { "narrow" }; TkBounds => { "bounds" }
     TkMatchNoArm => { "match_no_arm" }; TkUnwrap => { "unwrap" }; TkRequire => { "require" }
-    TkPanic => { "panic" }; TkNone => { "" }
+    TkPanic => { "panic" }; TkNever => { "never" }; TkNone => { "" }
   }
 }
 trap_is_none := fn(t : TrapKind) -> bool {
   match t {
     TkNone => { true }
-    TkOverflow | TkDivZero | TkDivOverflow | TkShiftRange | TkNarrow | TkBounds | TkMatchNoArm | TkUnwrap | TkRequire | TkPanic => { false }
+    TkOverflow | TkDivZero | TkDivOverflow | TkShiftRange | TkNarrow | TkBounds | TkMatchNoArm | TkUnwrap | TkRequire | TkPanic | TkNever => { false }
   }
 }
 ## Whether this `syscall` is one of the two a `panic` makes: it carries the panic's trap kind. Its number

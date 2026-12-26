@@ -1628,6 +1628,7 @@ wasm	test/ir_lit_store.al	run/134	#1188
 wasm	test/ir_method_two_modules.al	run/134	#1193
 wasm	test/ir_narrow_taken.al	run/134	#2482
 wasm	test/ir_nested_type_argument.al	run/134	#1193
+wasm	test/ir_never_condition.al	run/134	#2559
 wasm	test/ir_padded_param.al	run/134	#1188
 wasm	test/ir_panic_str.al	run/134	#1184
 wasm	test/ir_place_arg_scalar.al	run/134	#1692
