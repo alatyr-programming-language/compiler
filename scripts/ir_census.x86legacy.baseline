@@ -352,7 +352,7 @@
 #
 # The two stacks above together, on main `b27a3565` with the narrow-field fixes of #1790, measured on omen with
 # this change's own compiler (`scripts/ir_census.sh --gate --targets --jobs 6`). `main` measured the same way is
-# src 39, lib 248, corpus 1438 (its ceilings were 39, 349, 1469): most of the lib fall is main's own.
+# at its own ceilings:
 # src 39 -> 7, lib 248 -> 232, corpus 1438 -> 1408; pilots and refused do not move.
 src=7
 lib=232
