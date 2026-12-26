@@ -2,6 +2,7 @@
 ## Runtime outer and inner indices, a write followed by reads, and non-zero Row/Cell offsets keep the
 ## root stride and both intermediate field offsets observable. Other roots and aggregate leaves stay out.
 ## Failure-first on parent 07492f4: x86_64=25, AArch64=133, RV64=133, WAT=134.
+## Since #1992 the shared IR builds the function on every target: each answers 25.
 Cell := struct { pad : u64, vals : [u64; 3] }
 Row := struct { head : u64, cell : Cell, tail : u64 }
 

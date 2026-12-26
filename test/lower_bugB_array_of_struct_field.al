@@ -1,9 +1,7 @@
-## Regression: the LOCAL `[Struct; N]` field is now correctly sized + accessed (see
-## `struct_array_of_struct_field.al`, run 42). What REMAINS fail-loud is the POINTER-COMPOUND
-## `deref(p).cells[i].m` — a struct array FIELD indexed through a NON-local root: the element-address
-## math only composes a `Var`-rooted `s.cells[i]`, so this is REJECTED with a controlled `panic("selfhost:
-## …")` rather than a silent-0 / SIGILL. Must be a controlled compile-time panic. `alatyr build` rejects
-## loudly. Workaround: bind the pointee to a local first (`mut q := deref(p); q.cells[i].m`).
+## The struct array field of a pointee, `deref(p).cells[i].m`: the element's address is the pointer's, plus the
+## field's offset, plus `i` strides (Types §6.1, §6.4). x86_64 answers 30 from the shared IR (#1992). The legacy
+## emitter has only the form rooted at a local (`struct_array_of_struct_field.al`) and refuses this one by a
+## controlled panic, never a silent 0; the other targets trap.
 Cell := struct { m : u64, n : u64 }
 Box := struct { pad : u64, cells : [Cell; 3] }
 main := fn() -> u64 {
@@ -11,3 +9,4 @@ main := fn() -> u64 {
   p := ptr(mut b)
   u64(deref(p).cells[2].m)
 }
+## expect(x86_64): run 30
