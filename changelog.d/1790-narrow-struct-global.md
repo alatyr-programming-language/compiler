@@ -12,3 +12,16 @@
   bound at its own place, and `v.xs[i].f` of an array field reads and stores the element's own bytes. A
   module global of an enum whose variant holds a struct of more than one word beside another value is refused
   with its line: the arm would bind other words.
+  An `out` / `in out` argument is the address of the place itself, at any depth (`f(g[1])`, `f(g[1].s)`,
+  `f(p.xs[1])`), or it is refused with its line; before, the first word of the value could be passed as the
+  address. The same places passed by value (`f(g[1])`, `f(xs[1].s)`) are a copy. `deref(p) = v` moves exactly the
+  bytes of the struct from every kind of value, `return v.w.s` returns the struct, and an `f32` field of a
+  struct with narrow fields, `@packed` ones included, reads back what was stored.
+  An array of narrow structs in a module global, or in a field of a struct of whole words, is refused as an array
+  argument: its elements lie at another distance than an array parameter reads them.
+  A whole struct stored to a field or element at any depth (`x.xs[i] = S(…)`, `g[1].s = mk()`) moves exactly its
+  own bytes, and `q := ptr(mut g)`, `ptr(mut x.s)` and `ptr(mut xs[i])` are pointers to the struct, so `q.f = v`
+  stores through them. The struct read out of such a place (`c := x.xs[1]`, `Some(x.s)`, a branch value, `return
+  g.s`, `for e in v` over a parameter) comes whole. In a variant of several values each value has the one word its
+  match arm reads, and a struct that fits it is bound with its fields; before, a value after an empty or a long
+  struct was read from another word, and the fields read 0.

@@ -458,6 +458,7 @@ pub emit_packed_assign := fn(ss : usize, sl : usize, fhead : Option(ptr(mut Arg)
           boff = cur + i64(field_byte_size(cx.decls, cx.src, ats, atl, awsize, a))
         } else {
           emit_gas(ga.e, sb, cx, a, nl)
+          emit_image_f32_narrow(sb, cx.src, ats, atl)
           push_str(sb, "  popq %rax\n")
           ## §8 @endian(big): byte-REVERSE the value before the sized store so its bytes land MSB-first on the
           ## little-endian x86 native (the load reverses them back). `sz == 1` and native/`little` need no swap.
@@ -609,7 +610,7 @@ pub emit_standard_value := fn(v : ptr(Expr), base : i64, bias : i64, in out sb :
 emit_standard_scalar_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
   si := struct_lit_info(val)
   if si.is_s == false { return false }
-  dts := deref_dest_pointee_span(dptr, cx)
+  dts := deref_store_type(dptr, val, cx)
   if dts.n == 0 or not std_struct_has_direct_byte_layout(cx.decls, cx.src, dts.s, dts.n, deref(cx.mar)) { return false }
   di := struct_decl_of(cx.decls, cx.src, dts.s, dts.n)
   if di < 0 { return false }
@@ -679,6 +680,7 @@ emit_standard_scalar_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in ou
         ## The field value is now on top of the saved destination pointer, so the pointer is one word
         ## below it. Load it before `emit_packed_store_rax` pops the value.
         push_str(sb, "  movq 8(%rsp), %rax\n")
+        emit_image_f32_narrow(sb, cx.src, eff.s, eff.n)
         emit_packed_store_rax(sb, scalar_byte_size(cx.src, eff.s, eff.n), bo, false)
         fd = fdn.next
         g = ga.next
@@ -731,6 +733,7 @@ pub emit_standard_copy := fn(ts : usize, tl : usize, root : usize, sbo : i64, ds
       st := layout_copy_step(cx.decls, cx.src, ts, tl, i64(i), a)
       if not st.found { panic("selfhost: the byte-precise whole-value copier's plan is shorter than its own step count") }
       emit_packed_load(sb, st.sz, st.signed, i64((root + 1) * 8) - sbo - st.sbo, false)
+      emit_image_f32_widen(sb, cx.src, st.ts, st.tl)
       push_str(sb, "  popq %rax\n  movq %rax, -")
       push_int(sb, (dst - st.dwo + 1) * 8)
       push_str(sb, "(%rbp)\n")
@@ -1130,27 +1133,12 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
   bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bns, bnl)))
   ## #797 — the field's declared type, so a folded `Option(ptr(T))` field takes its one folded word.
   fdt := field_assign_dest_ty(bent, bns, bnl, fns, fnl, cx)
-  p7t := if bent.ek == 7 { field_type_span(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)) } else { CSpan(s = 0, n = 0) }
-  mut p7w : usize = 0
-  if p7t.n != 0 and struct_decl_of(cx.decls, cx.src, p7t.s, p7t.n) >= 0 { p7w = struct_words(cx.decls, cx.src, p7t.s, p7t.n, deref(cx.mar)) }
-  if p7w > 1 {
-    ## #1992: `p.s = v` for a struct field of several words: every word of a struct VAR, at the field's place.
-    ## The store below keeps one word.
-    p7p := lower_layout::field_byte_place(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
-    if not p7p.addressable or not emit_struct_var_addr(fv, sb, cx) {
-      lower_show_src_line(cx.src, fns)
-      panic("selfhost: a multi-word struct field (the source line above) written through a pointer takes a struct variable here; bind the value to a local first")
-    }
-    push_str(sb, "  movq -")
-    push_int(sb, i64((bent.off + 1) * 8))
-    push_str(sb, "(%rbp), %rbx\n")
-    for k in 0..p7w {
-      push_str(sb, "  movq ")
-      push_int(sb, i64(k * 8))
-      push_str(sb, "(%rax), %rcx\n  movq %rcx, ")
-      push_int(sb, p7p.off + i64(k * 8))
-      push_str(sb, "(%rbx)\n")
-    }
+  p7t := if bent.ek == 7 or bent.is_ref { field_type_span(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)) } else { CSpan(s = 0, n = 0) }
+  ## #1992: `p.s = v` for a struct field: its own bytes at its place, never a whole word over the next field.
+  p7p := lower_layout::path_hop(cx.decls, cx.src, bent.sns, bent.snl, false, fns, fnl, deref(cx.mar))
+  if p7t.n != 0 and p7p.ok and not is_packed(cx.decls, cx.src, bent.sns, bent.snl) and struct_decl_of(cx.decls, cx.src, p7t.s, p7t.n) >= 0 {
+    if p7p.byte { need_whole_image(p7t.s, p7t.n, cx, a) }
+    emit_struct_through_slot(fv, p7t, bent, p7p.off, fns, sb, cx, a, nl)
   } else if bent.ek == 7 {
     ## POINTER-TO-STRUCT base `p.field = v` (p : ptr(S), ek 7 — the slot HOLDS the pointer):
     ## lower the value (on the stack), load p's pointer value into %rax, then store at
@@ -1166,6 +1154,14 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     if layout_kind_is_byte(layout_kind(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar))) and abp.addressable
       and lower_layout::std_direct_scalar_byte_width(cx.src, abt.s, abt.n) != 0 {
       emit_place_store(sb, cx.src, abt.s, abt.n, true, abp.off)
+    } else if is_packed(cx.decls, cx.src, bent.sns, bent.snl) {
+      ## A `@packed` field lies at its byte cursor (Types §8), as every reader of the pointee has it.
+      if lower_layout::std_direct_scalar_byte_width(cx.src, abt.s, abt.n) == 0 {
+        lower_show_src_line(cx.src, fns)
+        panic("selfhost: this field of a @packed struct (the source line above) holds no plain scalar and has no store through a pointer here")
+      }
+      emit_image_f32_narrow(sb, cx.src, abt.s, abt.n)
+      emit_packed_store_rax(sb, scalar_byte_size(cx.src, abt.s, abt.n), packed_field_byte_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)), packed_field_endian(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl) == 1)
     } else {
       fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
       push_str(sb, "  popq %rbx\n  movq %rbx, ")
@@ -1202,8 +1198,10 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     wbaes := array_elem_span(cx.src, wbfty.s, wbfty.n)
     wb_agg := wbaes.n != 0 or (wbfty.n != 0 and (str_at((cx.src + wbfty.s), wbfty.n) == "str" or struct_decl_of(cx.decls, cx.src, wbfty.s, wbfty.n) >= 0 or enum_decl_of(cx.decls, cx.src, wbfty.s, wbfty.n) >= 0))
     if wbpk and wbbo >= 0 and not wb_agg {
+      emit_image_f32_narrow(sb, cx.src, wbfty.s, wbfty.n)
       emit_packed_store_rax(sb, scalar_byte_size(cx.src, wbfty.s, wbfty.n), wbbo, packed_field_endian(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl) == 1)
     } else if wbstd and wbbo >= 0 and not wb_agg {
+      emit_image_f32_narrow(sb, cx.src, wbfty.s, wbfty.n)
       emit_packed_store_rax(sb, scalar_byte_size(cx.src, wbfty.s, wbfty.n), wbbo, false)
     } else if wbstd {
       panic("selfhost: a standard-layout aggregate field write through a by-reference parameter needs a byte-aware aggregate value path; use indexed byte writes or a supported scalar field")
@@ -1234,6 +1232,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
         if pmulti { panic("selfhost: a @packed local aggregate field write needs its byte-aware aggregate value path; use a supported scalar field") }
         if pbo >= 0 {
           emit_store_value(fv, fdt, sb, cx, a, nl)
+          emit_image_f32_narrow(sb, cx.src, fts.s, fts.n)
           push_str(sb, "  popq %rax\n")
           psz := scalar_byte_size(cx.src, fts.s, fts.n)
           peb := packed_field_endian(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl) == 1
@@ -1280,6 +1279,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
           panic("selfhost: a standard-layout aggregate field write needs a byte-aware aggregate value path; use indexed byte writes or a supported scalar field")
         } else if sbo >= 0 {
           emit_store_value(fv, fdt, sb, cx, a, nl)
+          emit_image_f32_narrow(sb, cx.src, fts.s, fts.n)
           push_str(sb, "  popq %rax\n")
           ssz := scalar_byte_size(cx.src, fts.s, fts.n)
           if ssz == 1 { push_str(sb, "  movb %al, -") }
@@ -1350,6 +1350,8 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
   dvps := deref_dest_pointee_span(dptr, cx)
   ## #1237 — the whole-pointee word count when the source is an aggregate-returning CALL (0 otherwise).
   dcaws := deref_call_agg_store_words(val, dvps, cx, a)
+  ## #1992: the type stored, for the byte count of every arm below that moves whole words.
+  dsty := deref_store_type(dptr, val, cx)
   if dvps.n != 0 and is_view_type(cx.src, dvps.s, dvps.n) {
     emit_str_pair(val, sb, cx, a, nl)
     emit_gas(dptr, sb, cx, a, nl)
@@ -1403,17 +1405,15 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## #892 — an aggregate literal with a component wider than one word, or one whose word is not its
     ## plain value (a folded `Option.Some(p)` / `Option.None`): `emit_agg_lit_temp` builds it with the
     ## complete frame writer, then the words are copied to the pointee (`emit_agg_lit_temp`'s note).
-    ## A direct byte-layout struct pointee has no word image to copy into; it keeps a located refusal.
-    if dvps.n != 0 and std_struct_has_direct_byte_layout(cx.decls, cx.src, dvps.s, dvps.n, deref(cx.mar)) {
-      panic("selfhost: storing a struct literal with an aggregate field through a pointer to a byte-layout struct is not lowered — assign the fields one by one")
-    }
+    ## #1992: a byte-layout struct's block is its image, and exactly the image's bytes are copied.
     lnw := agg_lit_store_words(val, CSpan(s = dvps.s, n = dvps.n), cx, a)
     if lnw == 0 { panic("selfhost: storing an aggregate literal through a pointer whose pointee width does not resolve — bind the value to a typed local first") }
     lsave := cx.agg_next
     lbase := emit_agg_lit_temp(val, lnw, sb, cx, a, nl)
     emit_gas(dptr, sb, cx, a, nl)
-    push_str(sb, "  popq %r11\n")
-    emit_frame_words_to_r11(lbase, lnw, sb)
+    push_str(sb, "  popq %rax\n")
+    emit_frame_block_rbx(sb, lbase)
+    emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, lnw, cx, a))
     cx.agg_next = lsave
   } else if elit_word_payloads(val, cx) {
     ## storing an ENUM LITERAL with scalar payloads through the pointer (`deref(p) = E.V(x)`): the
@@ -1454,28 +1454,12 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     emit_gas(dptr, sb, cx, a, nl)
     push_str(sb, "  popq %rax\n")
     if ent.is_ref {
-      ## the source is a BY-REFERENCE struct (its slot holds a POINTER to the words): load
-      ## that pointer into %rbx and copy dptr→dptr, source word k at `-(k*8)(%rbx)`.
+      ## the source is a BY-REFERENCE struct (its slot holds a POINTER to the words).
       push_str(sb, "  movq -")
       push_int(sb, i64((ent.off + 1) * 8))
       push_str(sb, "(%rbp), %rbx\n")
-      for k in 0..vw {
-        push_str(sb, "  movq ")
-        push_int(sb, i64(k * 8))
-        push_str(sb, "(%rbx), %rcx\n  movq %rcx, ")
-        push_int(sb, i64(k * 8))
-        push_str(sb, "(%rax)\n")
-      }
-    } else {
-      ## the source is a struct LOCAL: its word k is at frame slot `off+k`.
-      for k in 0..vw {
-        push_str(sb, "  movq -")
-        push_frame_word(sb, ent.off, k)
-        push_str(sb, "(%rbp), %rcx\n  movq %rcx, ")
-        push_int(sb, i64(k * 8))
-        push_str(sb, "(%rax)\n")
-      }
-    }
+    } else { emit_frame_block_rbx(sb, i64(ent.off)) }
+    emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, vw, cx, a))
   } else if ptr_var_agg_words(dptr, cx) > 1 and unchecked bitcast(usize, deref_inner_expr(val)) != 0 {
     ## POINTEE→POINTEE whole-struct store `deref(vd) = deref(vs)` where BOTH `vd` and `vs` are
     ## pointer-to-struct (ek 7) — the generic-container element MOVE (`omap_grow` / `omap_insert`
@@ -1490,13 +1474,7 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     emit_gas(srcp, sb, cx, a, nl)
     emit_gas(dptr, sb, cx, a, nl)
     push_str(sb, "  popq %rax\n  popq %rbx\n")
-    for k in 0..dw2 {
-      push_str(sb, "  movq ")
-      push_int(sb, i64(k * 8))
-      push_str(sb, "(%rbx), %rcx\n  movq %rcx, ")
-      push_int(sb, i64(k * 8))
-      push_str(sb, "(%rax)\n")
-    }
+    emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, dw2, cx, a))
   } else if ptr_var_agg_words(dptr, cx) > 1 and expr_is_branch(val) {
     ## `deref(p) = if/match …` into a MULTI-WORD pointee — the scalar store path below moves only
     ## word 0 (a silent word-drop; a struct-lit / var / pointee source is handled by the arms above,
@@ -1529,17 +1507,26 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
       push_str(sb, "(%rbp)\n")
     }
     emit_gas(dptr, sb, cx, a, nl)
-    push_str(sb, "  popq %r11\n")
-    emit_frame_words_to_r11(dabase, dcaws, sb)
+    push_str(sb, "  popq %rax\n")
+    emit_frame_block_rbx(sb, dabase)
+    emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, dcaws, cx, a))
     cx.agg_next = dsave
+  } else if emit_deref_place_copy(dptr, val, dsty, sb, cx, a, nl) {
+    ## #1992: the arm above copied a struct or enum named by a place, or refused a longer value it cannot reach.
   } else {
     emit_gas(val, sb, cx, a, nl)
     emit_gas(dptr, sb, cx, a, nl)
     ## Narrow the store to the pointee width for a KNOWN sub-word scalar pointer (`ptr(u8)`
     ## etc.); word-sized / unknown keeps the full 8-byte `movq` (else the 7 neighbouring bytes
     ## are clobbered).
-    push_str(sb, "  popq %rax\n  popq %rbx\n")
-    emit_deref_store(sb, deref_store_bytes(dptr, cx))
+    ## #1992: a struct of one word or none stores its own bytes.
+    if dsty.n != 0 and struct_decl_of(cx.decls, cx.src, base_type_name(cx.src, dsty.s, dsty.n).s, base_type_name(cx.src, dsty.s, dsty.n).n) >= 0 and struct_words(cx.decls, cx.src, dsty.s, dsty.n, a) <= 1 {
+      push_str(sb, "  popq %rbx\n  popq %rax\n")
+      emit_word_part_store(sb, 0, whole_value_bytes(dsty.s, dsty.n, struct_words(cx.decls, cx.src, dsty.s, dsty.n, a), cx, a))
+    } else {
+      push_str(sb, "  popq %rax\n  popq %rbx\n")
+      emit_deref_store(sb, deref_store_bytes(dptr, cx))
+    }
   }
 }
 ## An `f32` in a byte-layout image is its own four bytes (Types §6.1), and this emitter carries every float as
@@ -1584,6 +1571,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     if s3wpath.tl != 0 and (str_at((cx.src + s3wpath.ts), s3wpath.tl) == "str" or struct_decl_of(cx.decls, cx.src, s3wpath.ts, s3wpath.tl) >= 0 or enum_decl_of(cx.decls, cx.src, s3wpath.ts, s3wpath.tl) >= 0) { s3wagg = true }
     if s3wagg { panic("selfhost: a standard-layout nested aggregate field write needs its aggregate store consumer") }
     emit_store_value(v, pdt, sb, cx, a, nl)
+    emit_image_f32_narrow(sb, cx.src, s3wpath.ts, s3wpath.tl)
     emit_frame_sized_store(sb, scalar_byte_size(cx.src, s3wpath.ts, s3wpath.tl), i64((s3wpath.root + 1) * 8) - s3wpath.bo)
     fpa_done = true
   }
@@ -1602,6 +1590,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
       }
       emit_store_value(v, pdt, sb, cx, a, nl)
       emit_index_addr(s3dw.arr, s3dw.idx, sb, cx, a, nl)
+      emit_image_f32_narrow(sb, cx.src, s3dw.ts, s3dw.tl)
       emit_packed_store_rax(sb, scalar_byte_size(cx.src, s3dw.ts, s3dw.tl), s3dw.bo, false)
       fpa_done = true
     }
@@ -1669,6 +1658,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
       emit_store_value(v, pdt, sb, cx, a, nl)
       emit_gas(bdp.p, sb, cx, a, nl)
       push_str(sb, "  popq %rax\n")
+      emit_image_f32_narrow(sb, cx.src, bdp.ts, bdp.tl)
       emit_packed_store_rax(sb, scalar_byte_size(cx.src, bdp.ts, bdp.tl), bdp.bo, false)
       fpa_done = true
     }
@@ -1704,7 +1694,11 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     if wsp.n != 0 {
       wfty := field_type_span(cx.decls, cx.src, wsp.s, wsp.n, fp.fs, fp.fl, deref(cx.mar))
       wagg := wfty.n != 0 and (str_at((cx.src + wfty.s), wfty.n) == "str" or struct_decl_of(cx.decls, cx.src, wfty.s, wfty.n) >= 0 or enum_decl_of(cx.decls, cx.src, wfty.s, wfty.n) >= 0)
-      wfi := field_word_offset(cx.decls, cx.src, wsp.s, wsp.n, fp.fs, fp.fl, deref(cx.mar))
+      wfh := lower_layout::path_hop(cx.decls, cx.src, wsp.s, wsp.n, false, fp.fs, fp.fl, a)
+      if not wfh.ok {
+        lower_show_src_line(cx.src, fp.fs)
+        panic("selfhost: a field (the source line above) written through a pointer has no place this backend resolves")
+      }
       if wagg and cx.agg_tmp >= 0 {
         ## MULTI-WORD field (str/struct/enum) written THROUGH a pointer (`deref(p).i = mk()` /
         ## `deref(p).i = if c { … }`). The scalar store below keeps only word 0 — a payload-drop — so
@@ -1787,10 +1781,11 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
           emit_gas(deref_inner_expr(fp.base), sb, cx, a, nl)
           push_str(sb, "  popq %r13\n")
         }
-        for j in 0..wfw {
-          push_str(sb, "  movq -"); push_int(sb, i64((usize(cx.agg_tmp) - j + 1) * 8)); push_str(sb, "(%rbp), %rcx\n  movq %rcx, ")
-          push_int(sb, (wfi + i64(j)) * 8); push_str(sb, "(%r13)\n")
-        }
+        ## #1992: the field's own bytes, at its place in the pointee.
+        if wfh.byte and struct_decl_of(cx.decls, cx.src, wfty.s, wfty.n) >= 0 { need_whole_image(wfty.s, wfty.n, cx, a) }
+        emit_frame_block_rbx(sb, cx.agg_tmp)
+        push_str(sb, "  movq %r13, %rax\n")
+        emit_bytes_to_place(sb, wfh.off, whole_value_bytes(wfty.s, wfty.n, wfw, cx, a))
         fpa_done = true
       } else {
         if wagg { panic("selfhost: an AGGREGATE-field (str/struct/enum) write through a pointer (`deref(p).f = v`) is unsupported here (no agg-temp block reserved) — bind the pointee to a local, or write scalar fields") }
@@ -1805,9 +1800,8 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
           emit_gas(deref_inner_expr(fp.base), sb, cx, a, nl)   ## pointer → stack
           push_str(sb, "  popq %rax\n")
         }
-        push_str(sb, "  popq %rcx\n  movq %rcx, ")
-        push_int(sb, wfi * 8)
-        push_str(sb, "(%rax)\n")
+        if wfh.byte { refuse_image_array_store(wfty.s, wfty.n, cx) }
+        emit_place_store(sb, cx.src, wfty.s, wfty.n, wfh.byte, wfh.off)
         fpa_done = true
       }
     }
@@ -1952,6 +1946,7 @@ pub emit_st_index_field_assign := fn(fia : ptr(Expr), fii : ptr(Expr), ifs : usi
       }
       emit_store_value(fiv, idt, sb, cx, a, nl)
       emit_index_addr(fia, fii, sb, cx, a, nl)
+      emit_image_f32_narrow(sb, cx.src, s3d1.ts, s3d1.tl)
       emit_packed_store_rax(sb, scalar_byte_size(cx.src, s3d1.ts, s3d1.tl), s3d1.bo, false)
       w_done = true
     }
@@ -2757,6 +2752,24 @@ refuse_sret_dst_arg := fn(v : ptr(Expr), base : i64, cx : ptr(LCtx)) {
   }
 }
 
+## Is `[ns, nl2) = v` an `if` / `match` whose first branch is a place of a struct, into a struct local's own words?
+struct_branch_copy := fn(v : ptr(Expr), ns : usize, nl2 : usize, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  if cx.agg_next < 0 { return false }
+  t := struct_branch_span(v, cx.slots, cx.decls, cx.src, a)
+  if t.n == 0 { return false }
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, ns, nl2)))
+  nw := struct_words(cx.decls, cx.src, ent.sns, ent.snl, a)
+  ent.ek == 2 and not ent.is_ref and nw != 0 and nw == struct_words(cx.decls, cx.src, t.s, t.n, a)
+}
+## Is `[ns, nl2) = v` a copy of the struct at a path of fields and elements into a struct local's own words?
+struct_path_copy := fn(v : ptr(Expr), ns : usize, nl2 : usize, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  if var_name_span(v).n != 0 { return false }
+  p := struct_place_type(v, cx, a)
+  if not p.ok or p.words == 0 { return false }
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, ns, nl2)))
+  ent.ek == 2 and not ent.is_ref and struct_words(cx.decls, cx.src, ent.sns, ent.snl, a) == p.words
+}
+
 pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   ## A comptime binding has no runtime store. Its value is re-entered only when a later expression
   ## asks for the name through `emit_gas`.
@@ -2915,6 +2928,18 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     push_str(sb, "(%rbp), %rax\n  movq %rax, -")
     push_int(sb, dbase * 8)
     push_str(sb, "(%rbp)\n")
+  } else if struct_path_copy(v, ns, nl2, cx, a) {
+    ## #1992: `c := x.xs[1]`, `c = v.s`: every byte of the struct, read at its place.
+    emit_struct_place_at(v, slot_of(cx.slots, cx.src, ns, nl2), sb, cx, a, nl)
+  } else if struct_branch_copy(v, ns, nl2, cx, a) {
+    ## #1992: `c = if b { t } else { mk() }`: built beside `c`, which a branch may read, then copied.
+    bsave := cx.agg_next
+    bbase := slot_of(cx.slots, cx.src, ns, nl2)
+    bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, ns, nl2)))
+    bnw := struct_words(cx.decls, cx.src, bent.sns, bent.snl, a)
+    emit_agg_value_addr(v, AggSrc.Branch, bnw, sb, cx, a, nl)
+    emit_place_copy_out(bent.sns, bent.snl, false, 0, bnw, bbase, sb, cx, a)
+    cx.agg_next = bsave
   } else if rqa.ok {
     ## A require constructor is a complete aggregate value, not a scalar conversion. Its source is
     ## evaluated once into the destination local; the checked predicate receives a separate copy.

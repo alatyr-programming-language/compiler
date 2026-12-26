@@ -8882,6 +8882,242 @@ main := fn() -> i32 {
   match ge { N => { return 2 }; P(x, u) => { if u != 7 { return 1 } } }
   42
 }' > "$d/nested_narrow_payload.al"
+  ## The address of the argument itself for `in out`: an element, a field of one, an array field behind a pointer,
+  ## an element of an `in out` array, a scalar field. The callee stores the whole struct.
+  printf '%s\n' 'S := struct { a : u8, b : u8 }
+E := struct { k : i64, s : S, z : i64 }
+W := struct { k : i64, xs : [S; 3], z : i64 }
+mut g := [S(a = 1, b = 2), S(a = 3, b = 4), S(a = 5, b = 6)]
+mut h := [E(k = 1, s = S(a = 2, b = 3), z = 4), E(k = 5, s = S(a = 6, b = 7), z = 8)]
+wr := fn(in out q : S) { q = S(a = 200, b = 201) }
+fst := fn(in out q : S) { q.a = 77 }
+wd := fn(in out n : i64) { n = 99 }
+thr := fn(v : ptr(mut W)) { wr(v.xs[1]) }
+arr := fn(in out v : [S; 3]) { wr(v[1]) }
+main := fn() -> i32 {
+  wr(g[1])
+  if g[0].b != 2 or g[1].a != 200 or g[1].b != 201 or g[2].a != 5 { return 1 }
+  mut i : usize = 0
+  while i < 2 { wr(h[i].s); wd(h[i].z); i = i + 1 }
+  if h[0].k != 1 or h[0].s.a != 200 or h[0].z != 99 or h[1].k != 5 or h[1].s.b != 201 or h[1].z != 99 { return 2 }
+  mut x := W(k = 1, xs = [S(a = 1, b = 2), S(a = 3, b = 4), S(a = 5, b = 6)], z = 9)
+  thr(ptr(mut x))
+  if x.k != 1 or x.xs[0].b != 2 or x.xs[1].a != 200 or x.xs[1].b != 201 or x.xs[2].a != 5 or x.z != 9 { return 3 }
+  mut y := [S(a = 1, b = 2), S(a = 3, b = 4), S(a = 5, b = 6)]
+  arr(y)
+  if y[0].b != 2 or y[1].a != 200 or y[1].b != 201 or y[2].a != 5 { return 4 }
+  fst(g[2])
+  if g[1].b != 201 or g[2].a != 77 or g[2].b != 6 { return 5 }
+  42
+}' > "$d/nested_narrow_inout.al"
+  ## A whole global `in out`, an array field in it: the global itself, never a copy of it.
+  printf '%s\n' 'S := struct { a : u8, b : [u8; 3], c : u32 }
+mut g : S = S(a = 99, b = [1, 2, 3], c = 7)
+wr := fn(in out q : S) { q = S(a = 3, b = [4, 5, 6], c = 8) }
+main := fn() -> i32 {
+  wr(g)
+  if g.a != 3 or g.b[0] != 4 or g.b[2] != 6 or g.c != 8 { return 1 }
+  42
+}' > "$d/nested_narrow_glob.al"
+  ## The value after an empty struct in an enum payload of a global: one word for each value of the variant.
+  printf '%s\n' 'S := struct { }
+O := struct { a : u8 }
+E := enum { N, P(S, i64), Q(O, S, i64) }
+mut ge := E.P(S(), 7)
+mut gf := E.Q(O(a = 5), S(), 9)
+main := fn() -> i32 {
+  match ge { N => { return 2 }; P(x, u) => { if u != 7 { return 1 } }; Q(o, s, w) => { return 3 } }
+  match gf { N => { return 4 }; P(x, u) => { return 5 }; Q(o, s, w) => { if w != 9 { return 6 } } }
+  42
+}' > "$d/nested_narrow_empty.al"
+  ## A store through a pointer moves the bytes of the struct, from every kind of value, and `p.s = v` lands on `s`.
+  printf '%s\n' 'S := struct { a : u8 }
+T := struct { a : u8, b : u8, c : u8 }
+W := struct { p : u8, s : S, t : S, q : u8 }
+X := struct { p : u8, s : T, t : T, q : u8 }
+mut G := W(p = 1, s = S(a = 3), t = S(a = 9), q = 4)
+mut H := X(p = 1, s = T(a = 3, b = 4, c = 5), t = T(a = 6, b = 7, c = 8), q = 4)
+mut K := S(a = 33)
+mk := fn() -> S { S(a = 44) }
+f1 := fn(p : ptr(mut S)) { deref(p) = G.t }
+f2 := fn(p : ptr(mut S)) { deref(p) = S(a = 22) }
+f3 := fn(p : ptr(mut S)) { l := S(a = 23); deref(p) = l }
+f4 := fn(p : ptr(mut S)) { deref(p) = K }
+f5 := fn(p : ptr(mut S)) { deref(p) = mk() }
+f6 := fn(p : ptr(mut S), r : ptr(S)) { deref(p) = deref(r) }
+f7 := fn(p : ptr(mut S), v : S) { deref(p) = v }
+t1 := fn(p : ptr(mut T)) { deref(p) = H.t }
+t2 := fn(p : ptr(mut T)) { deref(p) = T(a = 11, b = 12, c = 13) }
+w1 := fn(v : ptr(mut W)) { v.s = K }
+w2 := fn(v : ptr(mut X)) { l := T(a = 14, b = 15, c = 16); v.s = l }
+main := fn() -> i32 {
+  f1(ptr(mut G.s)); if G.s.a != 9 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 1 }
+  f2(ptr(mut G.s)); if G.s.a != 22 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 2 }
+  f3(ptr(mut G.s)); if G.s.a != 23 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 3 }
+  f4(ptr(mut G.s)); if G.s.a != 33 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 4 }
+  f5(ptr(mut G.s)); if G.s.a != 44 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 5 }
+  f6(ptr(mut G.s), ptr(K)); if G.s.a != 33 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 6 }
+  f7(ptr(mut G.s), S(a = 55)); if G.s.a != 55 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 7 }
+  deref(ptr(mut G.s)) = G.t
+  if G.s.a != 9 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 8 }
+  t1(ptr(mut H.s)); if H.p != 1 or H.s.a != 6 or H.s.c != 8 or H.t.a != 6 or H.q != 4 { return 9 }
+  t2(ptr(mut H.s)); if H.p != 1 or H.s.a != 11 or H.s.c != 13 or H.t.a != 6 or H.q != 4 { return 10 }
+  w1(ptr(mut G)); if G.s.a != 33 or G.p != 1 or G.t.a != 9 or G.q != 4 { return 11 }
+  w2(ptr(mut H)); if H.p != 1 or H.s.a != 14 or H.s.c != 16 or H.t.a != 6 or H.q != 4 { return 12 }
+  42
+}' > "$d/nested_narrow_store.al"
+  ## A narrow struct two fields down in a local copied from a global: bound, stored, passed.
+  printf '%s\n' 'S := struct { a : f32 }
+T := struct { a : bool, n : i32, m : i32 }
+N := struct { x : i64, s : S, t : T, y : i64 }
+O := struct { k : i64, w : N, z : i64 }
+mut G := O(k = 9, w = N(x = 1, s = S(a = 1.5), t = T(a = true, n = -7, m = 8), y = 2), z = 8)
+get := fn(v : T) -> i32 { if v.a { v.n + v.m } else { 0 } }
+main := fn() -> i32 {
+  mut v := G
+  l : S = v.w.s
+  if l.a != 1.5 { return 1 }
+  m := v.w.t
+  if not m.a or m.n != -7 or m.m != 8 { return 2 }
+  mut e := T(a = false, n = 0, m = 0)
+  e = v.w.t
+  if not e.a or e.n != -7 or e.m != 8 { return 3 }
+  if get(v.w.t) != 1 { return 4 }
+  if v.k != 9 or v.w.x != 1 or v.w.y != 2 or v.z != 8 { return 5 }
+  42
+}' > "$d/nested_narrow_two.al"
+  ## An element of a global, a field of one and a field two steps down, by value: a copy, whatever the callee writes;
+  ## and the same places returned.
+  printf '%s\n' 'S := struct { a : u8, b : u8 }
+L := struct { a : i32, b : i32, c : i32 }
+W := struct { k : i64, s : S, z : i64 }
+O := struct { k : i64, w : W, z : i64 }
+mut g := [S(a = 1, b = 2), S(a = 3, b = 4), S(a = 5, b = 6)]
+mut m := [L(a = 1, b = 2, c = 3), L(a = -4, b = -5, c = -6)]
+mut h := [W(k = 1, s = S(a = 2, b = 3), z = 4), W(k = 5, s = S(a = 6, b = 7), z = 8)]
+mut o := O(k = 1, w = W(k = 2, s = S(a = 3, b = 4), z = 5), z = 6)
+f := fn(q : S, n : i64) -> i32 { g[1] = S(a = 90, b = 91); if q.a != 3 or q.b != 4 or n != 9 { return 1 }; 0 }
+fl := fn(q : L) -> i32 { if q.a != -4 or q.b != -5 or q.c != -6 { return 1 }; 0 }
+fw := fn(q : S) -> i32 { if q.a != 6 or q.b != 7 { return 1 }; 0 }
+back := fn(v : W) -> S { v.s }
+deep := fn(v : O) -> S { v.w.s }
+el := fn(v : ptr(W)) -> S { h[1].s }
+main := fn() -> i32 {
+  mut i : usize = 1
+  if f(g[i], 9) != 0 { return 1 }
+  if g[0].b != 2 or g[1].a != 90 or g[1].b != 91 or g[2].a != 5 { return 2 }
+  if fl(m[1]) != 0 { return 3 }
+  if fw(h[1].s) != 0 { return 4 }
+  x := [W(k = 1, s = S(a = 2, b = 3), z = 4), W(k = 5, s = S(a = 6, b = 7), z = 8)]
+  if fw(x[1].s) != 0 { return 5 }
+  a := deep(o)
+  if a.a != 3 or a.b != 4 { return 6 }
+  b := el(ptr(x[0]))
+  if b.a != 6 or b.b != 7 { return 7 }
+  42
+}' > "$d/nested_narrow_byval.al"
+  ## An `f32` between narrower fields is its own four bytes, by every route to it.
+  printf '%s\n' 'S := struct { a : u8, b : f32, c : u16 }
+P := @packed struct { a : u8, b : f32, c : u16 }
+A := struct { k : i64, s : S, z : i64 }
+mut g := S(a = 8, b = -2.5, c = 10)
+rd := fn(q : S) -> i32 { if q.a != 7 or q.b != 1.5 or q.c != 9 { return 1 }; 0 }
+wr := fn(in out q : S) { q.b = 0.25 }
+pt := fn(p : ptr(mut S)) -> i32 { if p.b != 0.25 { return 1 }; p.b = 8.5; if deref(p).b != 8.5 { return 2 }; 0 }
+pp := fn(p : ptr(mut P)) -> i32 { if p.a != 7 or p.b != 1.5 or p.c != 9 { return 1 }; p.b = 8.5; p.c = 11; 0 }
+cp := fn(p : ptr(mut S)) { deref(p) = g }
+main := fn() -> i32 {
+  mut l := S(a = 7, b = 1.5, c = 9)
+  if l.b != 1.5 or rd(l) != 0 { return 1 }
+  wr(l)
+  if l.a != 7 or l.b != 0.25 or l.c != 9 { return 2 }
+  if pt(ptr(mut l)) != 0 or l.b != 8.5 { return 3 }
+  cp(ptr(mut l))
+  if l.a != 8 or l.b != -2.5 or l.c != 10 { return 4 }
+  mut q := P(a = 7, b = 1.5, c = 9)
+  if q.b != 1.5 or pp(ptr(mut q)) != 0 or q.a != 7 or q.b != 8.5 or q.c != 11 { return 5 }
+  mut x := [S(a = 1, b = 0.5, c = 2), S(a = 7, b = 1.5, c = 9)]
+  x[0].b = 4.5
+  if x[0].b != 4.5 or x[0].c != 2 or x[1].b != 1.5 { return 6 }
+  o := A(k = 1, s = S(a = 7, b = 1.5, c = 9), z = 2)
+  t := o.s
+  if o.s.b != 1.5 or t.b != 1.5 or t.c != 9 { return 7 }
+  42
+}' > "$d/nested_narrow_float.al"
+  ## A whole struct stored to a place at any depth, a pointer to such a place in a local, and the struct read back
+  ## out of one: bound, assigned, wrapped, chosen by a branch, taken by `for`.
+  printf '%s\n' 'S := struct { a : i32, b : i32, c : i32 }
+W := struct { k : i64, xs : [S; 3], s : S, z : i64 }
+mut g := [S(a = 1, b = 2, c = 3), S(a = 4, b = 5, c = 6)]
+mut h := W(k = 1, xs = [S(a = 1, b = 2, c = 3), S(a = 4, b = 5, c = 6), S(a = 7, b = 8, c = 9)], s = S(a = 10, b = 11, c = 12), z = 2)
+mk := fn(n : i32) -> S { S(a = n, b = n + 1, c = n + 2) }
+is := fn(q : S, n : i32) -> bool { q.a == n and q.b == n + 1 and q.c == n + 2 }
+gs := fn() -> S { h.s }
+each := fn(v : [S; 2]) -> i32 { mut t : i32 = 0; for e in v { c := e; t = t + c.a * 100 + c.c }; t }
+view := fn(v : Slice(S)) -> i32 { mut t : i32 = 0; for e in v { t = t + e.a * 100 + e.c }; t }
+main := fn() -> i32 {
+  mut x := W(k = 3, xs = [S(a = 20, b = 21, c = 22), S(a = 30, b = 31, c = 32), S(a = 40, b = 41, c = 42)], s = mk(50), z = 4)
+  mut i : usize = 1
+  x.xs[i] = mk(60)
+  if x.k != 3 or not is(x.xs[0], 20) or not is(x.xs[1], 60) or not is(x.xs[2], 40) or not is(x.s, 50) { return 1 }
+  h.xs[i] = x.s
+  if h.k != 1 or not is(h.xs[0], 1) or not is(h.xs[1], 50) or not is(h.xs[2], 7) or not is(h.s, 10) { return 2 }
+  q := ptr(mut h.s)
+  q.b = 81
+  if h.s.a != 10 or h.s.b != 81 or h.s.c != 12 or not is(h.xs[2], 7) or h.z != 2 { return 3 }
+  h.s = mk(10)
+  r := ptr(mut g[0])
+  deref(r) = mk(70)
+  if not is(g[0], 70) or not is(g[1], 4) { return 4 }
+  c := x.xs[1]
+  if not is(c, 60) { return 5 }
+  mut d := mk(0)
+  d = h.xs[1]
+  if not is(d, 50) { return 6 }
+  o := Option(S).Some(x.xs[2])
+  match o { Some(v) => { if not is(v, 40) { return 7 } }; None => { return 8 } }
+  g[1] = if i == 1 { x.s } else { mk(0) }
+  if not is(g[1], 50) or not is(g[0], 70) { return 9 }
+  if not is(gs(), 10) { return 10 }
+  e := if i == 1 { x.s } else { mk(0) }
+  d = if i == 1 { e } else { mk(0) }
+  if not is(d, 50) { return 12 }
+  y := [S(a = 1, b = 2, c = 3), S(a = 2, b = 3, c = 4)]
+  if each(y) != 307 or view(y[0..2]) != 307 { return 11 }
+  42
+}' > "$d/nested_narrow_path.al"
+  ## A struct among the values of a variant: each value in the word the arm reads, the struct with its fields.
+  printf '%s\n' 'S := struct { a : u8, b : u8 }
+O := struct { }
+E := enum { N, P(i64, S, i64), Q(S, S), R(O, i64) }
+mut ge := E.P(7, S(a = 201, b = 202), 9)
+mk := fn(n : i64) -> E { r := E.R(O(), n); q := E.Q(S(a = 1, b = 2), S(a = 3, b = 4)); if n == 0 { return q }; r }
+v := fn(e : E) -> i64 {
+  match e {
+    N => 0
+    P(x, s, y) => x * 1000000 + i64(s.a) * 1000 + i64(s.b) + y
+    Q(s, t) => i64(s.a) * 1000 + i64(s.b) * 100 + i64(t.a) * 10 + i64(t.b)
+    R(o, n) => n
+  }
+}
+main := fn() -> i32 {
+  if v(ge) != 7201211 { return 1 }
+  if v(E.P(7, S(a = 201, b = 202), 9)) != 7201211 { return 2 }
+  l := E.R(O(), 8)
+  match l { R(o, n) => { if n != 8 { return 3 } }; _ => { return 4 } }
+  k := E.Q(S(a = 5, b = 6), S(a = 7, b = 8))
+  match k { Q(s, t) => { if s.a != 5 or s.b != 6 or t.a != 7 or t.b != 8 { return 5 } }; _ => { return 6 } }
+  if v(mk(0)) != 1234 or v(mk(5)) != 5 { return 7 }
+  42
+}' > "$d/nested_narrow_among.al"
+  ## A global array of narrow structs keeps each element on words of its own, an array parameter reads them dense.
+  printf '%s\n' 'S := struct { a : u8 }
+mut g := [S(a = 1), S(a = 2), S(a = 3)]
+f := fn(v : [S; 3]) -> i64 { i64(v[1].a) }
+main := fn() -> i32 {
+  if f(g) != 2 { return 1 }
+  42
+}' > "$d/nested_narrow_dense.al"
   local E2E_TEST="$d"
   run_x86 nested_narrow_whole 42
   for p in "" x86-legacy; do
@@ -8891,7 +9127,16 @@ main := fn() -> i32 {
       echo "FAIL nested_narrow_payload: ${p:-default} refused without the located message"; fail=1
     fi
   done
-  for p in ret arg ptr deep f32 image gf32 inner const out elem args; do
+  for p in "" x86-legacy; do
+    if "$CC" $p "$d/nested_narrow_dense.al" > "$d/dense.s" 2> "$d/dense.log"; then
+      echo "FAIL nested_narrow_dense: ${p:-default} passed an array whose elements lie at another distance"; fail=1
+    elif ! grep -q "keeps its elements at another distance" "$d/dense.log"; then
+      echo "FAIL nested_narrow_dense: ${p:-default} refused without the located message"; fail=1
+    fi
+  done
+  run_x86 nested_narrow_glob 42
+  run_x86 nested_narrow_inout 42
+  for p in ret arg ptr deep f32 image gf32 inner const out elem args empty store two byval float path among; do
     run_x86 "nested_narrow_$p" 42
     r=0; "$CC" x86-legacy -o "$d/$p.leg" "$d/nested_narrow_$p.al" > "$d/$p.log" 2>&1 && "$d/$p.leg" || r=$?
     [ "$r" = 42 ] || { echo "FAIL nested_narrow_$p: x86-legacy answered $r, want 42"; fail=1; }

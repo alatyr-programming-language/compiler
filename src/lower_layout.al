@@ -2411,7 +2411,8 @@ pub std_copy_image_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n
 ## `seen` is the running leaf count — it is what lets one recursive walk answer both "how many steps"
 ## and "what is step i" without a second traversal, and without an `in out` accumulator threaded
 ## through a recursion.
-LCopyStep := struct { found : bool, seen : usize, sbo : i64, dwo : i64, sz : usize, signed : bool }
+## `[ts, ts+tl)` is the leaf's type.
+LCopyStep := struct { found : bool, seen : usize, sbo : i64, dwo : i64, sz : usize, signed : bool, ts : usize, tl : usize }
 
 ## The recursive walk. `want` is the step index to report (a NEGATIVE `want` reports none, which is how
 ## `layout_copy_nsteps` counts). `sbias` is the accumulated §6.1 byte offset of this struct inside the
@@ -2419,7 +2420,7 @@ LCopyStep := struct { found : bool, seen : usize, sbo : i64, dwo : i64, sz : usi
 ## the two layouts walked side by side, each read from the query that OWNS it
 ## (`standard_field_byte_offset` and `field_word_offset`), which is the whole point of doing this once.
 _copy_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, sbias : i64, dbias : i64, want : i64, seen0 : usize, a : rt::Arena) -> LCopyStep {
-  mut r := LCopyStep(found = false, seen = seen0, sbo = 0, dwo = 0, sz = 0, signed = false)
+  mut r := LCopyStep(found = false, seen = seen0, sbo = 0, dwo = 0, sz = 0, signed = false, ts = 0, tl = 0)
   di := struct_decl_of(decls, src, s, n)
   if di < 0 { return r }
   d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
@@ -2441,14 +2442,14 @@ _copy_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, sbia
           sub := _copy_walk(decls, src, eff.s, eff.n, sbias + bo, dbias + wo, want, r.seen, a)
           mut take := false
           if sub.found and (not r.found) { take = true }
-          if take { r = LCopyStep(found = true, seen = sub.seen, sbo = sub.sbo, dwo = sub.dwo, sz = sub.sz, signed = sub.signed) }
-          if not take { r = LCopyStep(found = r.found, seen = sub.seen, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed) }
+          if take { r = LCopyStep(found = true, seen = sub.seen, sbo = sub.sbo, dwo = sub.dwo, sz = sub.sz, signed = sub.signed, ts = sub.ts, tl = sub.tl) }
+          if not take { r = LCopyStep(found = r.found, seen = sub.seen, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed, ts = r.ts, tl = r.tl) }
         }
         if not nested {
           mut hit := false
           if (not r.found) and i64(r.seen) == want { hit = true }
-          if hit { r = LCopyStep(found = true, seen = r.seen + 1, sbo = sbias + bo, dwo = dbias + wo, sz = scalar_byte_size(src, eff.s, eff.n), signed = eff.n != 0 and str_at((src + eff.s), 1) == "i") }
-          if not hit { r = LCopyStep(found = r.found, seen = r.seen + 1, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed) }
+          if hit { r = LCopyStep(found = true, seen = r.seen + 1, sbo = sbias + bo, dwo = dbias + wo, sz = scalar_byte_size(src, eff.s, eff.n), signed = eff.n != 0 and str_at((src + eff.s), 1) == "i", ts = eff.s, tl = eff.n) }
+          if not hit { r = LCopyStep(found = r.found, seen = r.seen + 1, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed, ts = r.ts, tl = r.tl) }
         }
         f = fd.next
       }
@@ -9028,6 +9029,14 @@ pub eff_field_wsize := fn(decls : ptr(rt::Vec), src : ptr(u8), sns : usize, snl 
   ct_arr_len(decls, src, sns, snl, fdts, fdtl, a)
 }
 
+## The words one of the `np` payload values of a variant owns, being `w` words itself: a lone value its own,
+## each of several exactly one, whatever its size. The writer of a global's cells and the arm that binds the
+## values both ask here.
+pub enum_payload_own_words := fn(np : usize, w : usize) -> usize {
+  if np > 1 { return 1 }
+  w
+}
+
 ## The payload WORD count of an enum INSTANCE whose head span is `[s, s+n)` — the generic-aware
 ## dual of `enum_max_arity`. For a NON-generic enum it is exactly `enum_max_arity` (drop-in). For a
 ## GENERIC enum (`Result := fn(T,E)->type{enum{Ok(T),Err(E)}}`) it SUBSTITUTES the instance's
@@ -9238,6 +9247,50 @@ pub variant_bind_pointee := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, 
             if ppos >= 0 { return typearg_at(src, ebn.s, ebn.n, usize(ppos)) }
           }
           return LSpan(s = ps, n = pn)
+        }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  z
+}
+
+## The declared type of the same component, a type parameter replaced by the instance's argument.
+pub variant_bind_type := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, vs : usize, vn : usize, nbind : usize, bi : usize, a : rt::Arena) -> LSpan {
+  z := LSpan(s = 0, n = 0)
+  ar := alias_rhs(decls, src, es, en)
+  mut inst_s := es
+  mut inst_n := en
+  if ar.n != 0 { inst_s = ar.s; inst_n = ar.n }
+  ebn := base_type_name(src, inst_s, inst_n)
+  di := enum_decl_of(decls, src, ebn.s, ebn.n)
+  if di < 0 { return z }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if streq(src, fd.ns, fd.nl, vs, vn) and fd.arity >= 1 {
+          if nbind != fd.arity or bi >= nbind { return z }
+          ## The `( … )` group opens right after the variant name; `typearg_at` reads component `bi` of it.
+          mut op := fd.ns + fd.nl
+          while str_at((src + op), 1) != "(" { op = op + 1 }
+          comp := typearg_at(src, op, 0, bi)
+          if comp.n == 0 { return z }
+          mut ts := comp.s
+          mut tl := comp.n
+          if d.is_generic {
+            pos := param_pos(decls, usize(di), src, ts, tl, a)
+            if pos >= 0 {
+              ta := typearg_at(src, ebn.s, ebn.n, usize(pos))
+              if ta.n == 0 { return z }
+              ts = ta.s
+              tl = ta.n
+            }
+          }
+          return LSpan(s = ts, n = tl)
         }
         f = fd.next
       }

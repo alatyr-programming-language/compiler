@@ -997,6 +997,14 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## the pointee struct's type, so a later `s := deref(p)` copies the right words.
               asp := addr_struct_span(v, ptr(slots), src)
               bind_ptrstruct_slot(slots, src, ns, nl, asp.s, asp.n)
+            } else if addr_place_struct_span(v, ptr(slots), decls, src, a).n != 0 {
+              ## #1992: `p := ptr(g)`, `ptr(x.s)`, `ptr(xs[i])` — the same for a global, a field and an element.
+              plp := addr_place_struct_span(v, ptr(slots), decls, src, a)
+              bind_ptrstruct_slot(slots, src, ns, nl, plp.s, plp.n)
+            } else if struct_path_span(v, ptr(slots), decls, src, a).n != 0 {
+              ## #1992: `c := x.xs[1]`, `c := v.s` over a struct: `c` holds the whole struct, not its first word.
+              psp := struct_path_span(v, ptr(slots), decls, src, a)
+              bind_struct_slot(slots, decls, src, ns, nl, psp.s, psp.n, struct_words(decls, src, psp.s, psp.n, a))
             } else if addr_ptrptr_struct_span(v, ptr(slots), src).n != 0 {
               ## a `pp := ptr(mut p)` binding where `p` is a pointer-to-struct (ek 7) — a POINTER-TO-POINTER-
               ## to-struct. Bind `pp` as a 1-word scalar carrying the ULTIMATE pointee struct span (eek-1
@@ -1339,6 +1347,10 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
                     }
                   }
                 }
+              } else if struct_branch_span(v, ptr(slots), decls, src, a).n != 0 {
+                ## #1992: `name := if c { t } else { mk() }`, the first branch a place of a struct.
+                bsp := struct_branch_span(v, ptr(slots), decls, src, a)
+                bind_struct_slot(slots, decls, src, ns, nl, bsp.s, bsp.n, struct_words(decls, src, bsp.s, bsp.n, a))
               } else if value_is_float(v, ptr(slots), src, decls, a) or float_ret_call(v, decls, src) {
                 ## a `name : f64 = …` / `name := f64(…)` / float-arithmetic / `name := floatfn(…)`
                 ## binding — one word, ek 9. (A float-RETURNING call delivers in %xmm0; the scalar store
