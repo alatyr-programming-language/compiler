@@ -552,6 +552,7 @@ emit_standard_assign := fn(ss : usize, sl : usize, fhead : Option(ptr(mut Arg)),
         } else {
           sz := scalar_byte_size(cx.src, eff.s, eff.n)
           emit_gas(ga.e, sb, cx, a, nl)
+          emit_image_f32_narrow(sb, cx.src, eff.s, eff.n)
           push_str(sb, "  popq %rax\n")
           if sz == 1 { push_str(sb, "  movb %al, -") }
           else if sz == 2 { push_str(sb, "  movw %ax, -") }
@@ -1519,6 +1520,15 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     emit_deref_store(sb, deref_store_bytes(dptr, cx))
   }
 }
+## An `f32` in a byte-layout image is its own four bytes (Types §6.1), and this emitter carries every float as
+## an `f64`. These convert the value on top of the stack: the first after a load from the image, the second
+## before a store into it. Both leave a value of another type alone.
+pub emit_image_f32_widen := fn(in out sb : strbuf::StrBuf, src : ptr(u8), ts : usize, tl : usize) {
+  if tl == 3 and str_at((src + ts), 3) == "f32" { push_str(sb, "  cvtss2sd (%rsp), %xmm0\n  movsd %xmm0, (%rsp)\n") }
+}
+pub emit_image_f32_narrow := fn(in out sb : strbuf::StrBuf, src : ptr(u8), ts : usize, tl : usize) {
+  if tl == 3 and str_at((src + ts), 3) == "f32" { push_str(sb, "  cvtsd2ss (%rsp), %xmm0\n  movss %xmm0, (%rsp)\n") }
+}
 ## Pop a value into the `sz`-byte scalar at `-disp(%rbp)`: its own bytes, no neighbour's.
 emit_frame_sized_store := fn(in out sb : strbuf::StrBuf, sz : usize, disp : i64) {
   push_str(sb, "  popq %rax\n")
@@ -1602,6 +1612,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     wddif := resolve_deep_idx_field(fp.base, fp.fs, fp.fl, cx)
     if wddif.found {
       emit_store_value(v, pdt, sb, cx, a, nl)
+      if wddif.byte { emit_image_f32_narrow(sb, cx.src, wddif.ts, wddif.tl) }
       emit_idx_field_addr(wddif.arr, wddif.idx, wddif.bo, sb, cx, nl)
       if wddif.byte { emit_packed_store_rax(sb, scalar_byte_size(cx.src, wddif.ts, wddif.tl), 0, false) }
       else { push_str(sb, "  popq %rbx\n  movq %rbx, (%rax)\n") }
@@ -1790,6 +1801,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     if wnpf.found {
       wnent := deref(svec_at(SlotEntry, cx.slots, wnpf.ent_idx))
       emit_store_value(v, pdt, sb, cx, a, nl)                 ## value → stack
+      if wnpf.byte { emit_image_f32_narrow(sb, cx.src, wnpf.tys, wnpf.tyn) }
       push_str(sb, "  movq -")
       push_int(sb, i64((wnent.off + 1) * 8))
       push_str(sb, "(%rbp), %rax\n")
@@ -1803,6 +1815,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     fbs := frame_byte_scalar(pl, cx)
     if fbs.ok {
       emit_store_value(v, pdt, sb, cx, a, nl)
+      emit_image_f32_narrow(sb, cx.src, fbs.ts, fbs.tl)
       emit_frame_sized_store(sb, scalar_byte_size(cx.src, fbs.ts, fbs.tl), fbs.disp)
       fpa_done = true
     }

@@ -64,7 +64,7 @@ ecallee_is := ast::ecallee_is
 ## the WHOLE assignment subsystem in one leaf rather than two files a lane must own together.
 ## Each is called from exactly ONE place (`emit_stmts`); the bare-name import keeps that call site
 ## unchanged and the boundary `@inline`-transparent.
-(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_packed_assign, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
+(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_packed_assign, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
 (fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
@@ -25692,7 +25692,10 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## §9.4). Was previously unhandled → the `pushq $0` default, a SILENT 0 (the read of a written leaf
         ## returned 0). A non-scalar/unresolvable deep path already failed loud in `resolve_deep_idx_field`.
         emit_idx_field_addr(ddif.arr, ddif.idx, ddif.bo, sb, cx, nl)
-        if ddif.byte { emit_packed_load_rax(sb, scalar_byte_size(cx.src, ddif.ts, ddif.tl), lower_layout::scalar_name_is_signed(cx.src, ddif.ts, ddif.tl), 0, false) }
+        if ddif.byte {
+          emit_packed_load_rax(sb, scalar_byte_size(cx.src, ddif.ts, ddif.tl), lower_layout::scalar_name_is_signed(cx.src, ddif.ts, ddif.tl), 0, false)
+          emit_image_f32_widen(sb, cx.src, ddif.ts, ddif.tl)
+        }
         else { push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n") }
       } else if call_ptrstruct_field_span(base, cx.decls, cx.src, deref(cx.mar)).n != 0 {
         ## `<call>.field` — a field read DIRECTLY off a POINTER-returning call's result (the call
@@ -25791,15 +25794,14 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_str(sb, ", %rax\n")
         }
         ## #1992: a scalar in a byte-layout image: its own bytes of the word
-        if clh.byte and bitcast_target_is_narrow_scalar(cx.src, clft.s, clft.n) {
-          if clbo % 8 != 0 {
-            push_str(sb, "  shrq $")
-            push_int(sb, (clbo % 8) * 8)
-            push_str(sb, ", %rax\n")
-          }
-          emit_bitcast_narrow_reg(sb, str_at((cx.src + clft.s), clft.n))
+        if clbo % 8 != 0 {
+          push_str(sb, "  shrq $")
+          push_int(sb, (clbo % 8) * 8)
+          push_str(sb, ", %rax\n")
         }
+        if clh.byte and bitcast_target_is_narrow_scalar(cx.src, clft.s, clft.n) { emit_bitcast_narrow_reg(sb, str_at((cx.src + clft.s), clft.n)) }
         push_str(sb, "  pushq %rax\n")
+        if clh.byte { emit_image_f32_widen(sb, cx.src, clft.s, clft.n) }
       } else if struct_lit_info(base).is_s {
         ## `S(…).field` — a field read DIRECTLY off a struct LITERAL (no `t := S(…)` binding). A SCALAR
         ## field emits the literal's initializer value for that field; a MULTI-WORD field (str / enum /
@@ -25873,6 +25875,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         push_str(sb, "(%rbp), %rax\n")
         lsz := if npf.byte { scalar_byte_size(cx.src, npf.tys, npf.tyn) } else { usize(8) }
         emit_packed_load_rax(sb, lsz, lower_layout::scalar_name_is_signed(cx.src, npf.tys, npf.tyn), npf.bo, false)
+        if npf.byte { emit_image_f32_widen(sb, cx.src, npf.tys, npf.tyn) }
       } else {
         bref := field_base_ref(base, fs, fl, cx)
         if bref.is_ref {
@@ -25975,6 +25978,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           fbs := frame_byte_scalar(e, cx)
           if not p7 and fbs.ok {
             emit_packed_load(sb, scalar_byte_size(cx.src, fbs.ts, fbs.tl), lower_layout::scalar_name_is_signed(cx.src, fbs.ts, fbs.tl), fbs.disp, false)
+            emit_image_f32_widen(sb, cx.src, fbs.ts, fbs.tl)
           } else if not p7 {
             slot := field_slot(base, fs, fl, cx)
             if slot >= 0 {

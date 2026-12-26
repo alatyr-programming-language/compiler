@@ -8448,8 +8448,33 @@ main := fn() -> i32 {
   if v.w.on or v.w.n != 9 or v.k != 1 { return 6 }
   42
 }' > "$d/nested_narrow_deep.al"
+  printf '%s\n' 'S := struct { on : bool, f : f32, n : i32 }
+T := struct { k : i64, s : S }
+mk := fn() -> T { T(k = 1, s = S(on = false, f = 2.5, n = -9)) }
+own := fn(in out t : T) { t.s.f = 7.5 }
+put := fn(p : ptr(mut T), v : f32) { p.s.f = v }
+main := fn() -> i32 {
+  mut t := mk()
+  if t.s.on or t.s.f != 2.5 or t.s.n != -9 { return 1 }
+  if mk().s.f != 2.5 { return 2 }
+  t.s.f = 4.5
+  if t.s.f != 4.5 or t.s.on or t.s.n != -9 { return 3 }
+  own(t)
+  if t.s.f != 7.5 { return 4 }
+  p := ptr(mut t)
+  deref(p).s.f = 1.25
+  if deref(p).s.f != 1.25 { return 5 }
+  x : f32 = 6.5
+  put(p, x)
+  y : f32 = t.s.f + 1.0
+  if y != 7.5 or t.s.n != -9 or t.s.on { return 6 }
+  mut xs := [mk(), mk()]
+  xs[1].s.f = x
+  if xs[1].s.f != 6.5 or xs[0].s.f != 2.5 or xs[1].s.n != -9 { return 7 }
+  42
+}' > "$d/nested_narrow_f32.al"
   local E2E_TEST="$d"
-  for p in ret arg ptr deep; do
+  for p in ret arg ptr deep f32; do
     run_x86 "nested_narrow_$p" 42
     r=0; "$CC" x86-legacy -o "$d/$p.leg" "$d/nested_narrow_$p.al" > "$d/$p.log" 2>&1 && "$d/$p.leg" || r=$?
     [ "$r" = 42 ] || { echo "FAIL nested_narrow_$p: x86-legacy answered $r, want 42"; fail=1; }
