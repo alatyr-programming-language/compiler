@@ -18142,6 +18142,10 @@ run_wat ir_agg_arr_bound 134
 # of arrays, tuples, applied types and packed structs. The legacy emitter answers 2 for the first (#2519).
 run_x86 ir_option_bool 42
 check_ir_took ir_option_bool parse code held put both main
+run_x86 ir_packed_nested 42
+check_ir_took ir_packed_nested part1 part2 sum part3 f part4 main
+run_x86 ir_byte_nested 42
+check_ir_took ir_byte_nested main
 run ir_slice_spelled_param 42
 run ir_layout_query_types 42
 check_ir_took ir_layout_query_types main
