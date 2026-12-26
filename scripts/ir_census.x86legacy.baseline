@@ -338,6 +338,6 @@
 # builder does not build. No other corpus function moved to the legacy emitter.
 src=39
 lib=376
-corpus=1618
+corpus=1595
 pilots=76
 refused=319
