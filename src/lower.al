@@ -5206,6 +5206,18 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
     }
     return
   }
+  ## #1992: a struct or enum field of a module global, by value: a copy in an agg-temp block, as a whole global
+  ## is passed. (`emit_param_arg` hands an `in out` parameter the place itself.)
+  gfv := global_agg_place(e, cx, a)
+  if gfv.found {
+    gfw := lower_layout::agg_words(cx.decls, cx.src, gfv.ts, gfv.tl, a)
+    gfb := agg_alloc_words(cx, gfw)
+    emit_global_place_base(gfv, sb, cx)
+    emit_place_copy_out(gfv.ts, gfv.tl, gfv.byte, gfv.bo, gfw, gfb, sb, cx, a)
+    emit_agg_base_addr(SlotEntry(ns = 0, nl = 0, off = usize(gfb), sns = 0, snl = 0, ek = 2, estride = 1, eek = 0, is_ref = false), sb)
+    push_str(sb, "  pushq %rax\n")
+    return
+  }
   ## AGGREGATE ARRAY-ELEMENT argument (`take(ps[i])` over `[P; N]` / `[E; N]`, or over a by-ref array
   ## PARAM / a `Slice(P)` PARAM) — pass the ELEMENT'S ADDRESS by reference, exactly like every other
   ## by-value aggregate argument. Without this the operand fell to the scalar default at the bottom of
@@ -5879,6 +5891,25 @@ callee_out_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx
   false
 }
 
+## Is parameter `pidx` of the callee at `cidx` passed `out` / `in out`? True for an unknown callee, whose
+## parameter may be one.
+callee_param_is_out := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> bool {
+  if cidx < 0 { return true }
+  mut pp := (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))).params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(ppq) => {
+        if k == pidx { return deref(param_p(ppq)).pmode == 2 }
+        k += 1
+        pp = deref(param_p(ppq)).next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
 ## #789 — the declared type span of parameter `pidx` (full param-list index) of the callee at `cidx`;
 ## 0/0 for an unknown callee or an index past the list. Mirrors the walk in `callee_out_scalar`.
 callee_param_ty_span := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> CSpan {
@@ -5983,6 +6014,14 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in 
     emit_out_scalar_arg(e, byte_type_eek(cx.src, opts.s, opts.n) != 0, sb, cx, a, nl)
   } else if callee_folded_arg(e, cidx, pidx, cx, a) {
     emit_folded_arg(e, sb, cx, a, nl)
+  } else if callee_param_is_out(cx.decls, cidx, pidx) and global_agg_place(e, cx, a).found {
+    ## #1992: `f(G.s)` for an `in out` parameter: the callee writes the global's own field.
+    ogp := global_agg_place(e, cx, a)
+    if ogp.byte { need_whole_image(ogp.ts, ogp.tl, cx, a) }
+    emit_global_place_base(ogp, sb, cx)
+    push_str(sb, "  addq $")
+    push_int(sb, ogp.bo)
+    push_str(sb, ", %rax\n  pushq %rax\n")
   } else if array_lit_info(e).is_a and cx.agg_tmp >= 0 and is_byte_array_eek(callee_byte_array_param_eek(cidx, pidx, cx)) {
     emit_byte_array_lit_arg(e, sb, cx, a, nl)
   } else {
@@ -7153,12 +7192,19 @@ refuse_global_image := fn(src : ptr(u8), at : usize) {
   lower_show_src_line(src, at)
   panic("selfhost: a value of this type (the source line above) inside a module global has no static bytes here: write it as a literal, or assign it at run time")
 }
-## One payload value of an enum global: a struct as its own cells, anything else one word. Answers the words.
-emit_global_payload := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+## One of the `np` payload values of an enum global: a struct as its own cells, anything else one word. Answers
+## the words. A variant of several values holds one word for each (`enum_inst_words`, and an arm binds them so):
+## a longer struct there has no place (#1344, #2334), and is refused with its line.
+emit_global_payload := fn(e : ptr(Expr), np : usize, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
   sli := struct_lit_info(e)
   if sli.is_s {
+    pw := struct_words(decls, src, sli.ss, sli.sl, a)
+    if np > 1 and pw > 1 {
+      lower_show_src_line(src, sli.ss)
+      panic("selfhost: a struct of more than one word (the source line above) beside another payload value of a module global's enum has no place here; give the variant one payload, a struct of all its values")
+    }
     emit_global_data_cells(e, sb, decls, src, a)
-    return struct_words(decls, src, sli.ss, sli.sl, a)
+    return pw
   }
   push_str(sb, "  .quad ")
   push_int(sb, global_init_value(e, decls, src))
@@ -7258,7 +7304,7 @@ emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : 
       mut pk : usize = 0
       mut pkw : usize = 0
       while pk < ef.np {
-        pkw = pkw + emit_global_payload(arg_expr_at(ef.phead, pk, a), sb, decls, src, a)
+        pkw = pkw + emit_global_payload(arg_expr_at(ef.phead, pk, a), ef.np, sb, decls, src, a)
         pk += 1
       }
       emxw := enum_inst_words(decls, src, ef.es, ef.el, a)
@@ -10123,11 +10169,12 @@ global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldO
 ## Arms are if/else (NOT early `return`, which is dead inside a match arm under the seed).
 ## #1992: `bo` is in bytes and `byte` says the place lies in a §6.1 image (`lower_layout::path_hop`).
 GPlace := struct { found : bool, gs : usize, gn : usize, bo : i64, byte : bool, ts : usize, tl : usize }
-global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
+global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace { global_place_in(e, cx.decls, cx.src, a) }
+global_place_in := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> GPlace {
   z := GPlace(found = false, gs = 0, gn = 0, bo = 0, byte = false, ts = 0, tl = 0)
   match deref(e) {
     Expr::Var(s, n) => {
-      mgv := mut_global_value(cx.decls, cx.src, s, n)
+      mgv := mut_global_value(decls, src, s, n)
       if unchecked bitcast(usize, mgv) == 0 { z }
       else {
         gsli := struct_lit_info(mgv)
@@ -10137,20 +10184,20 @@ global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
           ## Carry the declared union type so a later `.member.field` path can use the normal union
           ## offset/type machinery rather than falling back to a frame load.
           gei := enum_lit_full(mgv)
-          if gei.is_e and is_union_decl(cx.decls, cx.src, gei.es, gei.el) {
+          if gei.is_e and is_union_decl(decls, src, gei.es, gei.el) {
             GPlace(found = true, gs = s, gn = n, bo = 0, byte = false, ts = gei.es, tl = gei.el)
           } else { z }
         }
       }
     }
     Expr::Field(base, fs, fl) => {
-      pb := global_place(base, cx, a)
-      if not pb.found or pb.tl == 0 or (struct_decl_of(cx.decls, cx.src, pb.ts, pb.tl) < 0 and not is_union_decl(cx.decls, cx.src, pb.ts, pb.tl)) { z }
+      pb := global_place_in(base, decls, src, a)
+      if not pb.found or pb.tl == 0 or (struct_decl_of(decls, src, pb.ts, pb.tl) < 0 and not is_union_decl(decls, src, pb.ts, pb.tl)) { z }
       else {
-        h := lower_layout::path_hop(cx.decls, cx.src, pb.ts, pb.tl, pb.byte, fs, fl, a)
+        h := lower_layout::path_hop(decls, src, pb.ts, pb.tl, pb.byte, fs, fl, a)
         if not h.ok { z }
         else {
-          fts := field_type_span(cx.decls, cx.src, pb.ts, pb.tl, fs, fl, a)
+          fts := field_type_span(decls, src, pb.ts, pb.tl, fs, fl, a)
           GPlace(found = true, gs = pb.gs, gn = pb.gn, bo = pb.bo + h.off, byte = h.byte, ts = fts.s, tl = fts.n)
         }
       }
@@ -10160,6 +10207,73 @@ global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { z }
   }
+}
+## #1992: copy the struct or enum of type `[ts, ts+tl)`, `nw` words long, from `off(%rax)` into the frame block
+## whose first slot is `base`. A place in a §6.1 image (`byte`) gives exactly the type's bytes, the rest of the
+## block zeroed; every other place gives its words. %rcx is spent.
+emit_place_copy_out := fn(ts : usize, tl : usize, byte : bool, off : i64, nw : usize, base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena) {
+  if not byte {
+    for k in 0..nw {
+      push_str(sb, "  movq ")
+      push_int(sb, off + i64(k * 8))
+      push_str(sb, "(%rax), %rcx\n  movq %rcx, -")
+      push_int(sb, (base - i64(k) + 1) * 8)
+      push_str(sb, "(%rbp)\n")
+    }
+    return
+  }
+  need_whole_image(ts, tl, cx, a)
+  for k in 0..nw { push_str(sb, "  movq $0, -"); push_int(sb, (base - i64(k) + 1) * 8); push_str(sb, "(%rbp)\n") }
+  for k in 0..lower_layout::standard_type_byte_size(cx.decls, cx.src, ts, tl, 1, a) {
+    push_str(sb, "  movzbq ")
+    push_int(sb, off + i64(k))
+    push_str(sb, "(%rax), %rcx\n  movb %cl, -")
+    push_int(sb, (base + 1) * 8 - i64(k))
+    push_str(sb, "(%rbp)\n")
+  }
+}
+## A struct inside an image is the same bytes outside it only when it is an image itself, or when its words
+## and its bytes coincide. Any other one is refused, with the line of its type.
+need_whole_image := fn(ts : usize, tl : usize, cx : ptr(LCtx), a : rt::Arena) {
+  if lower_layout::struct_is_byte_image(cx.decls, cx.src, ts, tl, a) or std_struct_is_word_granular(cx.decls, cx.src, ts, tl, a) { return }
+  lower_show_src_line(cx.src, ts)
+  panic("selfhost: a struct of this type (the source line above) inside a byte-layout module global has no whole-value copy here: read or write its fields one by one")
+}
+## A struct or enum place of a module global used whole; a view field keeps its own two-word route.
+global_agg_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
+  z := GPlace(found = false, gs = 0, gn = 0, bo = 0, byte = false, ts = 0, tl = 0)
+  if field_place_parts(e).fl == 0 { return z }
+  gp := global_place(e, cx, a)
+  if not gp.found or gp.tl == 0 or is_view_type(cx.src, gp.ts, gp.tl) { return z }
+  bn := base_type_name(cx.src, gp.ts, gp.tl)
+  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 and enum_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 { return z }
+  gp
+}
+## A struct field of a global's §6.1 image where one word is wanted (a one-word struct as a payload, a field
+## value or a store through a pointer): its bytes, zero-extended; the first word of a longer one. False, with
+## nothing emitted, for any other place.
+emit_image_field_word := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  gp := global_agg_place(e, cx, a)
+  if not gp.found or not gp.byte { return false }
+  need_whole_image(gp.ts, gp.tl, cx, a)
+  size := lower_layout::standard_type_byte_size(cx.decls, cx.src, gp.ts, gp.tl, 1, a)
+  emit_global_place_base(gp, sb, cx)
+  if size >= 8 { emit_packed_load_rax(sb, 8, false, gp.bo, false); return true }
+  push_str(sb, "  pushq $0\n")
+  for k in 0..size {
+    push_str(sb, "  movzbq ")
+    push_int(sb, gp.bo + i64(k))
+    push_str(sb, "(%rax), %rcx\n  movb %cl, ")
+    push_int(sb, i64(k))
+    push_str(sb, "(%rsp)\n")
+  }
+  true
+}
+## The address of a module global's place into %rax, its byte offset left to the caller.
+emit_global_place_base := fn(gp : GPlace, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  push_str(sb, "  leaq ")
+  emit_global_label(sb, cx.decls, cx.src, gp.gs, gp.gn)
+  push_str(sb, "(%rip), %rax\n")
 }
 
 ## Is the type span `[ts, ts+tl)` a SCALAR (not a user struct/enum, not str)? A scalar place is a
@@ -10497,39 +10611,43 @@ field_base_index := fn(base : ptr(Expr)) -> FBIx {
   }
 }
 
-## Resolve `a[i].f`'s field index — `f`'s declaration-order index within the array's ELEMENT
-## struct type (the base array slot's `sns`/`snl` element-type span). The caller scales it by 8
-## for the byte offset. Isolated from `emit_idx_field_addr` to keep the emit signature within
-## the argument-register budget (the field byte offset is passed pre-computed).
-idx_field_index := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> i64 {
+## #1992: where `a[i].f` lies inside its element: the byte offset from the element's address, whether the element
+## is a §6.1 image (`lower_layout::path_hop`), and the field's own type, which gives the width in an image.
+IdxFieldHop := struct { off : i64, byte : bool, ts : usize, tl : usize }
+idx_field_hop := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> IdxFieldHop {
+  a := deref(cx.mar)
   ent := deref(svec_at(SlotEntry, cx.slots, index_base_entry(arr, cx.slots, cx.src)))
   fib := field_index_base(arr, cx)
   if fib.is_fld {
     fent := deref(svec_at(SlotEntry, cx.slots, fib.ent_idx))
     afp := field_place_parts(arr)
-    aft := field_type_span(cx.decls, cx.src, fent.sns, fent.snl, afp.fs, afp.fl, deref(cx.mar))
+    aft := field_type_span(cx.decls, cx.src, fent.sns, fent.snl, afp.fs, afp.fl, a)
     aet := array_elem_span(cx.src, aft.s, aft.n)
-    rr := field_word_offset(cx.decls, cx.src, aet.s, aet.n, fs, fl, deref(cx.mar))
-    if rr < 0 { panic("selfhost: array-field element field not resolvable") }
-    return rr
+    fh := lower_layout::path_hop(cx.decls, cx.src, aet.s, aet.n, false, fs, fl, a)
+    if not fh.ok { panic("selfhost: array-field element field not resolvable") }
+    fft := field_type_span(cx.decls, cx.src, aet.s, aet.n, fs, fl, a)
+    return IdxFieldHop(off = fh.off, byte = fh.byte, ts = fft.s, tl = fft.n)
   }
   ## MIXED-KIND tuple: element N has its OWN struct/enum type (from `tcomps`), not the uniform first-
   ## component type — so `t.N.field` resolves the field within element N's actual type. Uniform tuples /
   ## arrays have no `tcomps` entry (`estride == 0` sentinel) → the uniform `ent.sns/snl` path (unchanged).
   tc := tcomp_find(cx, ent.off, usize(num_lit_value(idx)))
-  mut r := field_word_offset(cx.decls, cx.src, ent.sns, ent.snl, fs, fl, deref(cx.mar))
-  if tc.estride != 0 and tc.snl != 0 { r = field_word_offset(cx.decls, cx.src, tc.sns, tc.snl, fs, fl, deref(cx.mar)) }
-  if r < 0 and ent.ek == 5 and ent.is_ref {
+  mut es := ent.sns
+  mut en := ent.snl
+  if tc.estride != 0 and tc.snl != 0 { es = tc.sns; en = tc.snl }
+  if field_word_offset(cx.decls, cx.src, es, en, fs, fl, a) < 0 and ent.ek == 5 and ent.is_ref {
     eta := slice_ann_elem_span(cx.src, ent.ns, ent.nl)
-    if eta.n != 0 { r = field_word_offset(cx.decls, cx.src, eta.s, eta.n, fs, fl, deref(cx.mar)) }
+    if eta.n != 0 { es = eta.s; en = eta.n }
   }
-  ## SOUNDNESS (§8): a NEGATIVE offset means the field is not resolvable in the resolved element type —
-  ## the element type is WRONG (the uniform first-component type, e.g. a mixed-kind tuple PARAM, which
-  ## has no per-component `tcomps` entry). Fail LOUDLY rather than emit a bad `-1*8` offset (silent
-  ## miscompile). A LOCAL mixed tuple resolves via `tcomps` (r >= 0); a homogeneous array resolves
-  ## normally. Workaround for a mixed-kind tuple PARAM: pass its components separately / via a struct.
-  if r < 0 { panic("selfhost: tuple/array element field not resolvable — mixed-kind tuple PARAM field access not yet supported (pass components separately or via a struct)") }
-  r
+  ## SOUNDNESS (§8): a field not resolvable in the resolved element type means the element type is WRONG
+  ## (the uniform first-component type, e.g. a mixed-kind tuple PARAM, which has no per-component `tcomps`
+  ## entry). Fail LOUDLY rather than emit a bad offset. A LOCAL mixed tuple resolves via `tcomps`; a
+  ## homogeneous array resolves normally. Workaround for a mixed-kind tuple PARAM: pass its components
+  ## separately / via a struct.
+  h := lower_layout::path_hop(cx.decls, cx.src, es, en, false, fs, fl, a)
+  if not h.ok { panic("selfhost: tuple/array element field not resolvable — mixed-kind tuple PARAM field access not yet supported (pass components separately or via a struct)") }
+  ft := field_type_span(cx.decls, cx.src, es, en, fs, fl, a)
+  IdxFieldHop(off = h.off, byte = h.byte, ts = ft.s, tl = ft.n)
 }
 
 ## Emit the ADDRESS of an array-of-struct element field `a[i].f` into %rax: compute the element
@@ -10537,7 +10655,7 @@ idx_field_index := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, 
 ## offset `field_index * 8`). The frame grows DOWN — field `f` of an element is at the element
 ## address MINUS `foff`, matching the struct field layout where field `i` is at slot
 ## `base_off + i` = a deeper/more-negative byte offset. Leaves the field address in %rax (no
-## load). `foff` is precomputed (via `idx_field_index`) by the caller so this stays at 6 params
+## load). `foff` is precomputed (via `idx_field_hop`) by the caller so this stays at 6 params
 ## (two `in out` must land in argument registers — the documented budget).
 emit_idx_field_addr := fn(arr : ptr(Expr), idx : ptr(Expr), foff : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
   a := arena_of(cx)
@@ -15425,41 +15543,19 @@ expr_is_enum := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
 ## bogus offset that tripped the compiler's own checked arithmetic — a `ud2` SIGILL with NO diagnostic.
 FieldAgg := struct { kind : u8, s : usize, n : usize, boff : usize, fwo : i64, isr : bool }
 
-## The GLOBAL-base dual of `field_read_agg`: `x := STATE.f` where STATE is a mutable-global struct and
-## `f` is a struct/enum field. Reports the field's aggregate kind + type span + the global's name span
-## (for the `.data` label) + the field's word offset. The emit copies the field's words from `.data`
-## (ASCENDING: `LABEL + (fwo+k)*8`). kind 0 for anything else.
-GFieldAgg := struct { kind : u8, s : usize, n : usize, gs : usize, gn : usize, fwo : i64 }
+## The GLOBAL-base dual of `field_read_agg`: `x := STATE.f` or `x := STATE.g.f`, where STATE is a mutable-global
+## struct and `f` is a struct/enum field. Reports the field's aggregate kind and type; `emit_place_copy_out` copies
+## the value from its `global_place`. kind 0 for anything else.
+GFieldAgg := struct { kind : u8, s : usize, n : usize }
 global_field_agg := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> GFieldAgg {
-  mut r := GFieldAgg(kind = 0, s = 0, n = 0, gs = 0, gn = 0, fwo = 0)
-  match deref(v) {
-    Expr::Field(base, fs, fl) => {
-      bvn := var_name_span(base)
-      if bvn.n != 0 {
-        gmv := mut_global_value(decls, src, bvn.s, bvn.n)
-        if unchecked bitcast(usize, gmv) != 0 {
-          gsli := struct_lit_info(gmv)
-          if gsli.is_s {
-            ft := field_type_span(decls, src, gsli.ss, gsli.sl, fs, fl, a)
-            if ft.n != 0 {
-              ftb := base_type_name(src, ft.s, ft.n)
-              fwo := field_word_offset(decls, src, gsli.ss, gsli.sl, fs, fl, a)
-              if fwo >= 0 {
-                if is_union_decl(decls, src, ftb.s, ftb.n) { r = GFieldAgg(kind = 2, s = ft.s, n = ft.n, gs = bvn.s, gn = bvn.n, fwo = fwo) }
-                else if struct_decl_of(decls, src, ftb.s, ftb.n) >= 0 { r = GFieldAgg(kind = 2, s = ft.s, n = ft.n, gs = bvn.s, gn = bvn.n, fwo = fwo) }
-                else if enum_decl_of(decls, src, ftb.s, ftb.n) >= 0 { r = GFieldAgg(kind = 3, s = ft.s, n = ft.n, gs = bvn.s, gn = bvn.n, fwo = fwo) }
-              }
-            }
-          }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  gp := global_place_in(v, decls, src, a)
+  mut kind : u8 = 0
+  if gp.found and gp.tl != 0 and field_place_parts(v).fl != 0 {
+    ftb := base_type_name(src, gp.ts, gp.tl)
+    if is_union_decl(decls, src, ftb.s, ftb.n) or struct_decl_of(decls, src, ftb.s, ftb.n) >= 0 { kind = 2 }
+    else if enum_decl_of(decls, src, ftb.s, ftb.n) >= 0 { kind = 3 }
   }
-  r
+  GFieldAgg(kind = kind, s = gp.ts, n = gp.tl)
 }
 
 VarAgg := struct { ek : u8, s : usize, n : usize }
@@ -25284,6 +25380,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           }
         }
         gsli := struct_lit_info(mgv)
+        if emit_image_field_word(e, sb, cx, a) { return }
         ## #1992: a global that holds its §6.1 image: the field's own bytes, at its byte offset.
         if gsli.is_s and lower_layout::struct_is_byte_image(cx.decls, cx.src, gsli.ss, gsli.sl, a) {
           gbp := lower_layout::field_byte_place(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
@@ -25357,6 +25454,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## whole chain; a scalar final field is a single-word read at `LABEL + off*8`. (1-level `STATE.f`
       ## returned above; an aggregate final field needs multi-word delivery — deferred — so it falls
       ## through unhandled rather than mis-reading one word.)
+      if emit_image_field_word(e, sb, cx, a) { return }
       ngp := global_place(e, cx, a)
       if ngp.found and global_place_scalar(ngp.ts, ngp.tl, cx) {
         push_str(sb, "  leaq ")
@@ -25744,9 +25842,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         push_str(sb, "(%rax), %rax\n  pushq %rax\n")
       } else if dfbi.is_ix {
         ## `a[i].f` — array-of-struct element field read: compute the field address, load it.
-        ffoff := idx_field_index(dfbi.arr, dfbi.idx, fs, fl, cx) * 8
-        emit_idx_field_addr(dfbi.arr, dfbi.idx, ffoff, sb, cx, nl)
-        push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n")
+        dfh := idx_field_hop(dfbi.arr, dfbi.idx, fs, fl, cx)
+        emit_idx_field_addr(dfbi.arr, dfbi.idx, dfh.off, sb, cx, nl)
+        emit_place_load(sb, cx.src, dfh.ts, dfh.tl, dfh.byte, 0)
       } else if ddif.found {
         ## `arr[i].agg.leaf` — array element → struct field → scalar leaf: element base + COMBINED field
         ## offset → %rax, load the leaf word. The deeper read dual of the one-level `a[i].f` above (Types
@@ -26998,10 +27096,10 @@ tuple_comp_eek := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize
 ## Record per-component layout for a MIXED-kind tuple PARAM (`t : (u64, Pt)`) — the by-ref dual of
 ## `tuple_layout_collect`. A tuple param is bound by-reference (ek 5) with only the FIRST component as
 ## its element span, so `t.N.field` for N with a wider/differently-typed component could not resolve
-## (a fail-loud reject in `idx_field_index`). Here the full tuple type is recovered by source-scan and
+## (a fail-loud reject in `idx_field_hop`). Here the full tuple type is recovered by source-scan and
 ## split with `typearg_at`; if the components are NOT uniform, one `tcomps` entry per component is
 ## pushed, keyed by the param slot's `off` (matching `tcomp_find`) exactly like the LOCAL case — the
-## emit side (`emit_index_addr`'s `is_ref` branch + `idx_field_index`) already consumes these. A UNIFORM
+## emit side (`emit_index_addr`'s `is_ref` branch + `idx_field_hop`) already consumes these. A UNIFORM
 ## tuple param keeps the uniform-stride path (no entry) → byte-identical, fixpoint-neutral.
 param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : ptr(SVec), in out tcomps : SVec, src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, mar : ptr(mut rt::Arena)) {
   mut p := params_head
@@ -37146,7 +37244,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           mut eek : usize = 0
           mut eekw : usize = 0
           while eek < efi.np {
-            eekw = eekw + emit_global_payload(arg_expr_at(efi.phead, eek, a), sb, decls, src, a)
+            eekw = eekw + emit_global_payload(arg_expr_at(efi.phead, eek, a), efi.np, sb, decls, src, a)
             eek += 1
           }
           emxw := enum_inst_words(decls, src, efi.es, efi.el, a)

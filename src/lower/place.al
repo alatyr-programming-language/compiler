@@ -1125,7 +1125,7 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   ## modeled: the uniform `index * stride` math below would use the tuple's FIRST-component stride and
   ## silently mis-address the wider component's words (`(40, (1,1))`'s `t.1.0`/`t.1.1` → 81 not 42), so
   ## fail LOUD instead. A UNIFORM array-of-arrays base has no `tcomps` → unaffected; a single-level `t.N`
-  ## has a Var base; `t.N.field` goes through the Field path (idx_field_index).
+  ## has a Var base; `t.N.field` goes through the Field path (idx_field_hop).
   match deref(base) {
     Expr::Index(ib, ii) => {
       ibv := var_name_span(ib)

@@ -1617,10 +1617,10 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
   if fpa_done == false and fidx.is_ix {
     ffib := field_index_base(fidx.arr, cx)
     if ffib.is_fld {
-      foff := idx_field_index(fidx.arr, fidx.idx, fp.fs, fp.fl, cx)
+      foh := idx_field_hop(fidx.arr, fidx.idx, fp.fs, fp.fl, cx)
       emit_store_value(v, pdt, sb, cx, a, nl)
-      emit_idx_field_addr(fidx.arr, fidx.idx, foff * 8, sb, cx, nl)
-      push_str(sb, "  popq %rbx\n  movq %rbx, (%rax)\n")
+      emit_idx_field_addr(fidx.arr, fidx.idx, foh.off, sb, cx, nl)
+      emit_place_store(sb, cx.src, foh.ts, foh.tl, foh.byte, 0)
       fpa_done = true
     }
   }
@@ -1888,7 +1888,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
   }
 }
 ## #797 — the declared type of the field `ifs` an `a[i].f = v` writes, resolved over the same element type
-## `idx_field_index` resolves (an array field's element, a mixed tuple's own component, else the array's
+## `idx_field_hop` resolves (an array field's element, a mixed tuple's own component, else the array's
 ## uniform element); 0/0 when none resolves. `emit_store_value` asks it for a folded `Option(ptr(T))` field.
 index_field_dest_ty := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> CSpan {
   ent := deref(svec_at(SlotEntry, cx.slots, index_base_entry(arr, cx.slots, cx.src)))
@@ -1942,8 +1942,8 @@ pub emit_st_index_field_assign := fn(fia : ptr(Expr), fii : ptr(Expr), ifs : usi
     }
   }
   ## CLAYOUT S3(d) — the DEPTH-1 byte-tier element field WRITE `xs[i].f = v`. Claimed before the
-  ## word-offset tail below, which scales `idx_field_index` (a field INDEX) by 8 and would place a
-  ## `u16` second field at byte 8 instead of byte 2, with a full-word store over its neighbours.
+  ## word-offset tail below, whose element address (`emit_idx_field_addr`)
+  ## is not the byte-tier one.
   if w_done == false {
     s3d1 := std_idx_one(fia, ifs, ifl, cx)
     if s3d1.ok {
@@ -1958,9 +1958,9 @@ pub emit_st_index_field_assign := fn(fia : ptr(Expr), fii : ptr(Expr), ifs : usi
   }
   if w_done == false {
     emit_store_value(fiv, idt, sb, cx, a, nl)
-    ifoff := idx_field_index(fia, fii, ifs, ifl, cx) * 8
-    emit_idx_field_addr(fia, fii, ifoff, sb, cx, nl)
-    push_str(sb, "  popq %rbx\n  movq %rbx, (%rax)\n")
+    ifh := idx_field_hop(fia, fii, ifs, ifl, cx)
+    emit_idx_field_addr(fia, fii, ifh.off, sb, cx, nl)
+    emit_place_store(sb, cx.src, ifh.ts, ifh.tl, ifh.byte, 0)
   }
 }
 ## The `Stmt::IndexAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). An `arr[i] = v`
@@ -3627,23 +3627,15 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     }
     }
   } else if global_field_agg(v, cx.decls, cx.src, a).kind != 0 {
-    ## `x := STATE.f` (f a struct/enum field of a GLOBAL struct) — copy the field's words from
-    ## `.data` (ASCENDING: `LABEL + (fwo+k)*8`) into x's slots.
+    ## `x := STATE.f` (f a struct/enum field of a GLOBAL struct) — copy the field from its place in `.data`
+    ## into x's slots.
     gfa := global_field_agg(v, cx.decls, cx.src, a)
     mut ngf := 0
     if gfa.kind == 2 { ngf = aggregate_words(cx.decls, cx.src, gfa.s, gfa.n, a) }
     else { ngf = 1 + enum_inst_words(cx.decls, cx.src, gfa.s, gfa.n, a) }
-    dstg := slot_of(cx.slots, cx.src, ns, nl2)
-    push_str(sb, "  leaq ")
-    emit_global_label(sb, cx.decls, cx.src, gfa.gs, gfa.gn)
-    push_str(sb, "(%rip), %rax\n")
-    for k in 0..ngf {
-      push_str(sb, "  movq ")
-      push_int(sb, (gfa.fwo + i64(k)) * 8)
-      push_str(sb, "(%rax), %rcx\n  movq %rcx, -")
-      push_int(sb, i64((dstg - i64(k) + 1) * 8))
-      push_str(sb, "(%rbp)\n")
-    }
+    gfp := global_place(v, cx, a)
+    emit_global_place_base(gfp, sb, cx)
+    emit_place_copy_out(gfp.ts, gfp.tl, gfp.byte, gfp.bo, ngf, slot_of(cx.slots, cx.src, ns, nl2), sb, cx, a)
   } else if match_if_agg_kind(v, cx.decls, cx.src, a).kind != 0 {
     ## a `name := match/if { … => <agg/str> }` whose value is a struct/enum/tuple/str — deliver
     ## each arm/branch's value into the local's slots (aggregates + strs do not materialize on

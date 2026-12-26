@@ -8374,9 +8374,9 @@ ir_byte_tier_global_held_test() {
   rm -rf "$d"
   mkdir -p "$d" || { echo "FAIL ir_byte_tier_global_held_test: scratch"; fail=1; return; }
   cat > "$d/ir_byte_tier_global_held.al" <<'EOF'
-## #1992 — a struct with narrow fields that a module global holds as an array element. x86_64 lays an
-## element out a word per field, so a store through a pointer to one must land where the direct read looks,
-## and a global `ONE` of the same type keeps those places too: a pointer does not say which it points at.
+## #1992 — a struct with narrow fields that a module global holds as an array element. The element
+## and the global `ONE` of the same type are the Types §6.1 image, so a store through a pointer to either lands
+## where the direct read looks: a pointer does not say which it points at.
 ## expect: run 42
 E := struct { a : u8, b : u8, c : u8 }
 mut ARR := [E(a = 1, b = 2, c = 3)]
@@ -8401,7 +8401,7 @@ half := fn(p : ptr(mut u16)) { deref(p) = 500 }
 C := struct { t : i8, on : bool, u : i16, v : i32, w : u64 }
 mut NV := C(t = -5, on = true, u = -300, v = -70000, w = 9)
 neg := fn(p : ptr(mut C)) { p.u = -2; p.on = false }
-## An `Option(u8)` field keeps `P` at a word per field, for the pointer too.
+## With an `Option(u8)` field: the pointer and the direct read agree on every place.
 P := struct { a : Option(u8), b : u8, c : u16 }
 mut OP := P(a = Option(u8).Some(3), b = 4, c = 5)
 opt := fn(p : ptr(mut P), v : u8) { p.b = v }
@@ -8622,8 +8622,107 @@ main := fn() -> i32 {
   if not GW.s.on or GW.s.n != -9 or GW.z != 6 { return 3 }
   42
 }' > "$d/nested_narrow_const.al"
+  ## A narrow struct copied out of a narrow global: into a local, an existing one, a payload, through a pointer.
+  printf '%s\n' 'V := struct { a : u8, b : u16 }
+U := struct { p : u8, v : V, q : u8 }
+W := struct { p : u8, u : U, q : u8 }
+O := struct { a : u8 }
+Q := struct { p : u8, o : O }
+mut G := U(p = 1, v = V(a = 2, b = 3), q = 4)
+mut D := W(p = 9, u = U(p = 1, v = V(a = 6, b = 700), q = 4), q = 5)
+mut H := Q(p = 1, o = O(a = 2))
+put := fn(p : ptr(mut V)) { deref(p) = G.v }
+main := fn() -> i32 {
+  l := G.v
+  if l.a != 2 or l.b != 3 { return 1 }
+  mut m := V(a = 7, b = 8)
+  m = G.v
+  if m.a != 2 or m.b != 3 { return 2 }
+  o := Option(V).Some(G.v)
+  match o { Some(x) => { if x.a != 2 or x.b != 3 { return 3 } }; None => { return 4 } }
+  m = V(a = 7, b = 8)
+  put(ptr(mut m))
+  if m.a != 2 or m.b != 3 { return 5 }
+  h := O(a = 2)
+  if not (H.o == h) { return 6 }
+  d := D.u.v
+  if d.a != 6 or d.b != 700 { return 7 }
+  42
+}' > "$d/nested_narrow_out.al"
+  ## A narrow struct as an element of an array field, through a parameter, a pointer and a loop.
+  printf '%s\n' 'S := struct { a : u8, b : u8 }
+R := struct { a : u32, b : i32 }
+T := struct { k : i64, xs : [S; 2] }
+P := struct { k : i64, xs : [R; 2] }
+mut G := T(k = 5, xs = [S(a = 1, b = 2), S(a = 3, b = 4)])
+mut GS := [P(k = 1, xs = [R(a = 1, b = -2), R(a = 3, b = -4)]), P(k = 2, xs = [R(a = 5, b = -6), R(a = 7, b = -8)])]
+mut H := R(a = 70, b = -80)
+val := fn(v : T) -> bool { v.k == 5 and v.xs[0].a == 1 and v.xs[0].b == 2 and v.xs[1].a == 3 and v.xs[1].b == 4 }
+pnt := fn(v : ptr(T)) -> bool { v.xs[0].a == 1 and v.xs[0].b == 2 and v.xs[1].a == 3 and v.xs[1].b == 4 }
+sum := fn(v : P) -> i64 { i64(v.xs[0].a) + i64(v.xs[1].a) * 10 - i64(v.xs[0].b) * 100 - i64(v.xs[1].b) * 1000 }
+main := fn() -> i32 {
+  if not val(G) { return 1 }
+  if not pnt(ptr(G)) { return 2 }
+  l := T(k = 5, xs = [S(a = 1, b = 2), S(a = 3, b = 4)])
+  if not val(l) { return 3 }
+  mut n : i64 = 0
+  for e in GS { n = n * 100000 + sum(e) }
+  if n != 423108675 { return 4 }
+  mut q := P(k = 1, xs = [R(a = 1, b = -2), R(a = 3, b = -4)])
+  q.xs[1].b = -5
+  if sum(q) != 5231 { return 5 }
+  q.xs[1] = H
+  if sum(q) != 80901 { return 6 }
+  42
+}' > "$d/nested_narrow_elem.al"
+  ## A field of a global as an argument: `in out` is the place itself, by value is a copy.
+  printf '%s\n' 'S := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+B := struct { r : u8, g : u8, b : u8 }
+C := struct { a : u8, s : B, c : u8 }
+mut G := T(k = 5, s = S(on = true, n = -9), z = 6)
+mut N := C(a = 1, s = B(r = 2, g = 3, b = 4), c = 5)
+set := fn(in out p : S) { p.n = 77; p.on = false }
+mid := fn(in out p : B) { p.g = 200 }
+get := fn(p : S) -> i32 { if p.on { p.n } else { 0 } }
+sum := fn(p : B) -> i64 { i64(p.r) + i64(p.g) * 10 + i64(p.b) * 100 }
+main := fn() -> i32 {
+  if get(G.s) != -9 { return 1 }
+  if sum(N.s) != 432 { return 2 }
+  set(G.s)
+  if G.s.n != 77 or G.s.on or G.k != 5 or G.z != 6 { return 3 }
+  mid(N.s)
+  if N.a != 1 or N.s.r != 2 or N.s.g != 200 or N.s.b != 4 or N.c != 5 { return 4 }
+  42
+}' > "$d/nested_narrow_args.al"
+  ## The same argument, stored as a whole: the legacy emitter refuses that store.
+  printf '%s\n' 'S := struct { on : bool, n : i32 }
+T := struct { k : i64, s : S, z : i64 }
+mut G := T(k = 5, s = S(on = true, n = -9), z = 6)
+wr := fn(in out p : S) { p = S(on = false, n = 77) }
+main := fn() -> i32 {
+  wr(G.s)
+  if G.s.n != 77 or G.s.on or G.k != 5 or G.z != 6 { return 1 }
+  42
+}' > "$d/nested_narrow_whole.al"
+  ## A value after a struct of two words in an enum payload: a variant has one word for each value.
+  printf '%s\n' 'S := struct { w : i64, u : i64 }
+E := enum { N, P(S, i64) }
+mut ge := E.P(S(w = 3, u = 200), 7)
+main := fn() -> i32 {
+  match ge { N => { return 2 }; P(x, u) => { if u != 7 { return 1 } } }
+  42
+}' > "$d/nested_narrow_payload.al"
   local E2E_TEST="$d"
-  for p in ret arg ptr deep f32 image gf32 inner const; do
+  run_x86 nested_narrow_whole 42
+  for p in "" x86-legacy; do
+    if "$CC" $p "$d/nested_narrow_payload.al" > "$d/payload.s" 2> "$d/payload.log"; then
+      echo "FAIL nested_narrow_payload: ${p:-default} accepted a payload that has no place"; fail=1
+    elif ! grep -q "beside another payload value" "$d/payload.log"; then
+      echo "FAIL nested_narrow_payload: ${p:-default} refused without the located message"; fail=1
+    fi
+  done
+  for p in ret arg ptr deep f32 image gf32 inner const out elem args; do
     run_x86 "nested_narrow_$p" 42
     r=0; "$CC" x86-legacy -o "$d/$p.leg" "$d/nested_narrow_$p.al" > "$d/$p.log" 2>&1 && "$d/$p.leg" || r=$?
     [ "$r" = 42 ] || { echo "FAIL nested_narrow_$p: x86-legacy answered $r, want 42"; fail=1; }

@@ -8,3 +8,7 @@
   layout, `t.s.f`, `mk().s.f`, `xs[i].s.f` and `p.s.f`; before, every field after the first answered another
   value. `p.s = G` copies the whole struct instead of its first word, and `p.s.f = v` through a pointer
   parameter compiles.
+  A struct field of such a global (`x := G.s`, a payload, `f(G.s)`, an `in out` argument) is copied from or
+  bound at its own place, and `v.xs[i].f` of an array field reads and stores the element's own bytes. A
+  module global of an enum whose variant holds a struct of more than one word beside another value is refused
+  with its line: the arm would bind other words.
