@@ -36669,6 +36669,16 @@ emit_unchecked_instances := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf,
   }
 }
 
+## #2070 — sema walks for records only the library declarations a program reaches by name
+## (`sema_lib_reach`). A function this emission keeps must be one of them: without its records the
+## selector would refuse it and other code would come out, so a name the rule missed stops the compiler.
+need_lib_records := fn(d : Decl, src : ptr(u8)) {
+  if d.name_len == 0 or not sema::lib_records_skipped(d.name_start) { return }
+  lower_layout::ll_show_span(src, d.name_start, d.name_len)
+  lower_layout::ll_show_str("\n")
+  panic("selfhost: lower: a library function is emitted that sema::sema_lib_reach did not reach (its name is above)")
+}
+
 pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : ptr(u8), src_n : usize, mar : ptr(mut rt::Arena), a : rt::Arena, in out nl : usize, spanbase : usize, library_mode : bool) {
   ## #529 — the lowerers see identity-class bitcasts erased into their operands (`ast::bitcast_identity_erase`).
   ast::bitcast_identity_erase(unchecked bitcast(usize, deref(mar).base), unchecked bitcast(usize, deref(mar).base) + deref(mar).off)
@@ -37237,6 +37247,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     ## emit no body here; calls to it were routed to the external symbol by `emit_mangled_call`.
     if d.kind == 1 and not d.is_generic and not decl_is_variadic(d, src, deref(mar)) and extern_symbol(src, d.name_start, d.name_len).n == 0 {
       if rb_get(rb, ti) == 1 {
+        need_lib_records(d, src)
         ## #1993: each definition's census row (fd 96; inert unless opened) names the path and the cause.
         how : X86Emit = x86_emit_path(decls, ti, sb, src, a, X86_IR_SELECT)
         x86fn_row(how, src, d, "", "", "")
@@ -37324,6 +37335,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     ## discard instances whose generic declaration did not survive the actual root/call-graph walk.
     ## Executable/test artifacts retain the historical collector/emitter pairing.
     if g_ok and (library_mode == false or rb_get(rb, e.gi) == 1) {
+      need_lib_records(gd, src)
       ipcx := PCtx(src = src, decls = decls, mar = mar, inst = true, its = e.ts, itl = e.tl, its2 = e.ts2, itl2 = e.tl2, its3 = e.ts3, itl3 = e.tl3, vinst = true)
       ## docs/ir-slice-1.md §8.3–§8.4 — the instance's body is emitted in its record context: mono's
       ## index `i` IS the `InstId` sema re-checked the body under (`sema_inst_walk`), so a consumer

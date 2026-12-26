@@ -2733,7 +2733,7 @@ pub sig_has_fixed_array := fn(d : Decl) -> bool {
 }
 ## Whether `src[s .. s+n]` is a name the compiler calls without writing it at the call site (the band
 ## comment above). `scripts/ir_ap_names_check.sh` holds this list against the helpers that synthesize.
-ap_synth_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+pub ap_synth_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   nm := str_at((src + s), n)
   nm == "at" or nm == "index_set" or nm == "index_range" or nm == "iter" or nm == "next" or nm == "unwrap"
     or nm == "Some" or nm == "None" or nm == "eq" or nm == "lt" or nm == "alloc_into" or nm == "isize"
