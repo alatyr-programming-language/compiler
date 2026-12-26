@@ -8325,6 +8325,22 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## Each case of a fixture whose `which` picks a call that never returns (epic #1992): case `k` of 1..n ends with status 100 + `k`, after
+## `main` printed its line. The committed fixture is case 0, a row of its own.
+never_cases_test() { # name, n
+  local name="$1" n="$2" d="$T/never_cases" k out got
+  mkdir -p "$d" || { echo "FAIL $name(never): scratch"; fail=1; return; }
+  for k in $(seq 1 "$n"); do
+    sed "s/^which := fn() -> u64 { 0 }$/which := fn() -> u64 { $k }/" "$E2E_TEST/$name.al" > "$d/$name.al"
+    grep -q "^which := fn() -> u64 { $k }$" "$d/$name.al" || { echo "FAIL $name(never): no \`which\` to rewrite"; fail=1; return; }
+    "$CC" -o "$d/$name.out" "$d/$name.al" > "$d/err" 2>&1 || { echo "FAIL $name(never): case $k build: $(head -c 200 "$d/err")"; fail=1; return; }
+    out="$(_e2e_exec "$d/$name.out" 2>/dev/null)"; got=$?
+    if _e2e_runtime_failure "$name(never $k)" "$got"; then return; fi
+    if [ "$got" != $((100 + k)) ] || [ "$out" != start ]; then echo "FAIL $name(never): case $k: exit $got want $((100 + k)), stdout [$out]"; fail=1; return; fi
+  done
+  echo "ok   $name(never): cases 1..$n end where the call stands, after the output"
+}
+
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
 ## read by the other. The scratch copy gives each of them a call of a slice variadic, which the shared IR
 ## refuses (a float local did, until slice 8 built one); a
@@ -17462,6 +17478,17 @@ run ir_for_array_local 42
 check_ir_took ir_for_array_local words narrow pairs tags par live main
 run ir_literal_i64_local 42
 check_ir_took ir_literal_i64_local arr tup wr main
+## Epic #1992: functions of type `Never`, the calls of them, and a program's own `_start`.
+run ir_never_exit 42
+check_ir_took ir_never_exit tail_if arm both turns payload same__u64 after nothing inside half argument right_and right_or condition main
+never_cases_test ir_never_exit 16
+run ir_never_aggregate 42
+check_ir_took ir_never_aggregate result local text text_local first_text array maybe main
+never_cases_test ir_never_aggregate 7
+run ir_never_condition 42
+check_ir_took ir_never_condition both either turns main
+run ir_never_start 42
+check_ir_took ir_never_start _start add
 ## IR slice 3d: an aggregate argument crosses a call as the ADDRESS of a caller-owned copy, the convention
 ## every legacy emitter already uses, so IR-built and legacy-emitted functions call each other in both
 ## directions (Q4, proved here). On the parent the register twins trapped (133) on this program; wasm

@@ -1227,22 +1227,29 @@ ib_bx_logic := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : AstBin, l : ptr(E
   lk : AstLogic = ib_logic_of(b)
   ## `a and b`: b when a, else false. `a or b`: true when a, else b. `not a`: false when a, else true.
   if ib_logic_is_and(lk) {
-    rv := ib_bool_operand(bp, a, r)?
-    ib_mov(bp, a, res, rv)
+    if not ib_logic_right(bp, a, r, res) { return Option(VRegId).None }
   } else {
     t1 := ib_konst(bp, a, ib_bool_ks(), ib_logic_then(lk))
     ib_mov(bp, a, res, t1)
   }
   ib_plain(bp, a, Op.OpElse)
   if ib_logic_is_or(lk) {
-    rv2 := ib_bool_operand(bp, a, r)?
-    ib_mov(bp, a, res, rv2)
+    if not ib_logic_right(bp, a, r, res) { return Option(VRegId).None }
   } else {
     f1 := ib_konst(bp, a, ib_bool_ks(), ib_logic_else(lk))
     ib_mov(bp, a, res, f1)
   }
   ib_plain(bp, a, Op.OpEnd)
   Option(VRegId).Some(res)
+}
+## The right operand of `and` / `or`, moved into `res` in its own branch. One that diverges
+## (`c or panic(…)`) assigns nothing: the other branch still falls through, so the operator does too.
+## Answers false when the operand is refused.
+ib_logic_right := fn(bp : ptr(mut IbB), in out a : rt::Arena, r : ptr(Expr), res : VRegId) -> bool {
+  vo : Option(VRegId) = ib_bool_operand(bp, a, r)
+  match vo { Some(v) => { ib_mov(bp, a, res, v) }; None => { if not ib_branch_ok(bp, false) { return false } } }
+  ib_b_set_term(bp, false)
+  true
 }
 ## The three short-circuit operators.
 AstLogic := enum { LAnd, LOr, LNot }
@@ -1951,6 +1958,37 @@ ib_bx_panic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : u
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallBuiltin)
   CallOut.CoRefused
 }
+## After the call `e` of a function that never returns: the block ends there (`never_end`).
+ib_never_end := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
+  never_end(ib_b_f(bp), a, ib_span_of(bp, e))
+  ib_b_set_term(bp, true)
+}
+## Is `e` a call that never returns: of `panic`, or of a function of type `Never`? Then it is built (or
+## refused) here, for a position whose value is no vreg, and there is no value to go on with.
+ib_diverging_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      mut never := lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl) == "panic"
+      if not never {
+        ce : IbCallee = ib_callee(bp, a, cs, cl)
+        match ce {
+          CeFn(i) => { never = decl_never(ib_b_decls(bp), ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), usize(i)))) }
+          CeGen(i) => { never = decl_never(ib_b_decls(bp), ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), usize(i)))) }
+          CeNo(c) => {}
+        }
+      }
+      if never { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) }
+      return never
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  false
+}
+## May the build go on after a branch that answered `ok`: it left a value, or it diverged?
+ib_branch_ok := fn(bp : ptr(mut IbB), ok : bool) -> bool { ok or (ib_b_term(bp) and not ib_b_failed(bp)) }
 ## The abort of `panic`: `write(2, pa, len)`, then `exit(1)`. The length is `lno`, or the constant `sl` of a
 ## literal message.
 ib_panic_abort := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pa : VRegId, lno : Option(VRegId), sl : usize) -> CallOut {
@@ -2855,7 +2893,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3d: a one- or two-word struct result is received in a fresh frame object.
   mut agg : Option(IbSt) = Option(IbSt).None
-  if d.ret_tl != 0 {
+  never := decl_never(ib_b_decls(bp), src, d)
+  if d.ret_tl != 0 and not never {
     mut agg_ret := false
     mut rfc := false
     aro : IbAggRet = ib_agg_ret(ib_b_decls(bp), src, d.ret_ts, d.ret_tl, a, rfc)
@@ -2939,6 +2978,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     None => {}
   }
   i0 := emit(f, a, it)
+  if never { ib_never_end(bp, a, e) }
   CallOut.CoVoid
 }
 ## IR-40 (#1786): a call to generic function `di`, built as a call to its INSTANCE. The builder does not
@@ -3005,7 +3045,8 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
   ## Slice 3 of #1994: a `-> T` result at a struct or enum argument is received in a fresh frame object,
   ## as a plain callee's aggregate result (`ib_call_decl`).
   mut agg : Option(IbSt) = Option(IbSt).None
-  if d.ret_tl != 0 {
+  never := decl_never(decls, src, d)
+  if d.ret_tl != 0 and not never {
     rko : Option(IbKS) = ib_gen_ks(bp, d, g, d.ret_ts, d.ret_tl)
     match rko {
       Some(kr) => {
@@ -3116,6 +3157,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     None => {}
   }
   i0 := emit(f, a, it)
+  if never { ib_never_end(bp, a, e) }
   CallOut.CoVoid
 }
 ## The most `@inline` instances substituted one inside another. The marker on a recursive function is
@@ -5039,6 +5081,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
   }
   ifo : Option(IbIfE) = ib_if_parts(e)
   match ifo { Some(ip) => { return ib_agg_if(bp, a, ip, st) }; None => {} }
+  if ib_diverging_call(bp, a, e) { return Option(IbObj).None }
   t : VTy = sty_get_cur(e)
   if not ib_vty_is_agg(t) {
     mut w : NyWhy = ib_vty_why(t)
@@ -6945,7 +6988,7 @@ ib_match_chain := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), a
   }
   mut j : usize = 0
   while j < opened { ib_plain(bp, a, Op.OpEnd); j = j + 1 }
-  if md == 2 or md == 4 { ib_b_set_term(bp, false) } else { ib_b_set_term(bp, all_term) }
+  ib_b_set_term(bp, all_term)
 }
 ## `match scr { … }`: the scrutinee once — an enum value in memory (its tag loaded), or an integer or
 ## `bool` value — then the arm chain.
@@ -6992,7 +7035,7 @@ ib_bx_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), scr : 
   k := ib_ty(bp, e)?
   res := ib_fresh(bp, a, k)
   ib_match(bp, a, scr, arms, 2, Option(VRegId).Some(res), k, Option(IbArrAt).None)
-  if ib_b_failed(bp) { return Option(VRegId).None }
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(VRegId).None }
   Option(VRegId).Some(res)
 }
 ## `e` (an enum literal) as the value of enum type `st`.
@@ -9456,7 +9499,7 @@ ib_view_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ls : u
 ## bounds `0 <= lo <= hi <= N`: proved in range, so no sub-slice check is owed (Stdlib appendix §3.5:
 ## sub-slicing is bounds-checked). Any other bound, and a range of a view local, is checked (`ib_sub_view`).
 ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
-  if ib_b_failed(bp) { return Option(IbVObj).None }
+  if ib_b_failed(bp) or ib_diverging_call(bp, a, e) { return Option(IbVObj).None }
   mut got : Option(IbVObj) = Option(IbVObj).None
   match deref(e) {
     Expr::Slice(sb, lo, hi) => { got = ib_view_range(bp, a, e, sb, lo, hi, want) }
@@ -9530,7 +9573,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       }
     }
   }
-  if ib_b_failed(bp) { return Option(IbVObj).None }
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbVObj).None }
   match got {
     Some(gw) => {
       match want {
@@ -10324,6 +10367,7 @@ ib_arr_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ap : Ib
 ## `deref(p)` (#1819). An `if` or `match` (#1855) copies the taken arm's value into a fresh object, and
 ## `unchecked v` (#1856) is `v` built in an `unchecked` region.
 ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : IbArr) -> Option(IbArrAt) {
+  if ib_diverging_call(bp, a, v) { return Option(IbArrAt).None }
   match deref(v) {
     Expr::ArrayLit(nel, eh) => {
       fr := new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride)
@@ -10343,7 +10387,7 @@ ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : I
     Expr::Match(scr, arms) => {
       dst := ib_arr_at(new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride), ByteOff(0), r)
       ib_match(bp, a, scr, arms, 4, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).Some(dst))
-      if ib_b_failed(bp) { return Option(IbArrAt).None }
+      if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbArrAt).None }
       return Option(IbArrAt).Some(dst)
     }
     Expr::Unchecked(inner) => {
@@ -10416,10 +10460,15 @@ ib_arr_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : ptr(
   cv := ib_bool_operand(bp, a, c)?
   dst := ib_arr_at(new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride), ByteOff(0), r)
   ib_open_if(bp, a, cv)
-  if not ib_arr_into(bp, a, t, dst) { return Option(IbArrAt).None }
+  if not ib_branch_ok(bp, ib_arr_into(bp, a, t, dst)) { return Option(IbArrAt).None }
+  tt := ib_b_term(bp)
   ib_plain(bp, a, Op.OpElse)
-  if not ib_arr_into(bp, a, x, dst) { return Option(IbArrAt).None }
+  ib_b_set_term(bp, false)
+  if not ib_branch_ok(bp, ib_arr_into(bp, a, x, dst)) { return Option(IbArrAt).None }
+  et := ib_b_term(bp)
   ib_plain(bp, a, Op.OpEnd)
+  ib_b_set_term(bp, tt and et)
+  if tt and et { return Option(IbArrAt).None }
   Option(IbArrAt).Some(dst)
 }
 ## Store the array value `v` at the place `dst`, of its layout: a literal element by element, any other
@@ -12019,18 +12068,14 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   match vo { Some(v) => { ib_ret_value(bp, a, v, e) }; None => {} }
 }
 ## #2315: an aggregate or view result that is the value of a `match` or an `if`, or a branch of one that
-## diverges (`panic(…)`). Such a value has no vreg to meet in, so each branch returns its own (Control
+## diverges (`panic(…)`, or a function of type `Never`). Such a value has no vreg to meet in, so each branch returns its own (Control
 ## Flow §3: the value is the taken branch's), as the same `match` written as the last statement does.
 ## Answers false, with nothing built, for any other expression.
 ib_ret_branches := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Match(scr, arms) => { ib_match(bp, a, scr, arms, 3, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).None); return true }
     Expr::If(c, t, x) => { ib_ret_if(bp, a, c, t, x); return true }
-    Expr::Call(cs, cl, na, ah) => {
-      if lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl) != "panic" { return false }
-      co : CallOut = ib_bx_panic(bp, a, e, na, ah)
-      return true
-    }
+    Expr::Call => { return ib_diverging_call(bp, a, e) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
@@ -13536,8 +13581,8 @@ ib_if_parts := fn(e : ptr(Expr)) -> Option(IbIfE) {
   }
 }
 ## #2289: an `if` expression whose value is a struct or an enum of type `st` (Control Flow §4): one
-## zeroed object, filled by the branch taken (`ib_agg_into`). A branch that does not answer such a value,
-## a diverging one included, is refused where it stands.
+## zeroed object, filled by the branch taken (`ib_agg_into`). A branch that diverges fills nothing, and one
+## that answers no such value is refused where it stands.
 ## The operand of `unchecked v`.
 ib_unch_inner := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
   match deref(e) {
@@ -13555,10 +13600,15 @@ ib_agg_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, st : IbSt) -
   match cv {
     Some(c) => {
       ib_open_if(bp, a, c)
-      if not ib_agg_into(bp, a, p.t, st, fr, 0) { return Option(IbObj).None }
+      if not ib_branch_ok(bp, ib_agg_into(bp, a, p.t, st, fr, 0)) { return Option(IbObj).None }
+      tt := ib_b_term(bp)
       ib_plain(bp, a, Op.OpElse)
-      if not ib_agg_into(bp, a, p.x, st, fr, 0) { return Option(IbObj).None }
+      ib_b_set_term(bp, false)
+      if not ib_branch_ok(bp, ib_agg_into(bp, a, p.x, st, fr, 0)) { return Option(IbObj).None }
+      et := ib_b_term(bp)
       ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, tt and et)
+      if tt and et { return Option(IbObj).None }
       return Option(IbObj).Some(IbObj(fr = fr, fresh = true))
     }
     None => {}
@@ -13566,7 +13616,7 @@ ib_agg_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, st : IbSt) -
   Option(IbObj).None
 }
 ## #2289: an `if` expression whose value is a view (Types §7): one `{ptr, len}` object, filled by the
-## branch taken. Both branches must be views of one element layout.
+## branch taken. Both branches must be views of one element layout; one that diverges fills nothing.
 ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Option(IbVEl)) -> Option(IbVObj) {
   fr := ib_new_obj(bp, a, ib_view_st())
   ib_zero_obj(bp, a, fr, 16)
@@ -13574,24 +13624,21 @@ ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Opti
   match cv {
     Some(c) => {
       ib_open_if(bp, a, c)
+      mut el : Option(IbVEl) = want
       wt : Option(IbVObj) = ib_view_value(bp, a, p.t, want)
-      match wt {
-        Some(v1) => {
-          ib_copy_obj(bp, a, fr, v1.fr, 16)
-          ib_plain(bp, a, Op.OpElse)
-          el := ib_vobj_el(v1)
-          wx : Option(IbVObj) = ib_view_value(bp, a, p.x, Option(IbVEl).Some(el))
-          match wx {
-            Some(v2) => {
-              ib_copy_obj(bp, a, fr, v2.fr, 16)
-              ib_plain(bp, a, Op.OpEnd)
-              return Option(IbVObj).Some(ib_vobj(fr, true, el))
-            }
-            None => {}
-          }
-        }
-        None => {}
-      }
+      match wt { Some(v1) => { ib_copy_obj(bp, a, fr, v1.fr, 16); el = Option(IbVEl).Some(ib_vobj_el(v1)) }; None => {} }
+      if ib_b_failed(bp) { return Option(IbVObj).None }
+      tt := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpElse)
+      ib_b_set_term(bp, false)
+      wx : Option(IbVObj) = ib_view_value(bp, a, p.x, el)
+      match wx { Some(v2) => { ib_copy_obj(bp, a, fr, v2.fr, 16); el = Option(IbVEl).Some(ib_vobj_el(v2)) }; None => {} }
+      if ib_b_failed(bp) { return Option(IbVObj).None }
+      et := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, tt and et)
+      if tt and et { return Option(IbVObj).None }
+      match el { Some(ve) => { return Option(IbVObj).Some(ib_vobj(fr, true, ve)) }; None => {} }
     }
     None => {}
   }
@@ -13636,7 +13683,11 @@ ib_bs_while := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), body :
   i1 := e_open(f, a, Op.OpBlock, lx)
   i2 := e_open(f, a, Op.OpLoop, lt)
   co : Option(VRegId) = ib_bool_operand(bp, a, c)
-  match co { Some(cv) => { ib_bs_while_on(bp, a, cv, lx, lt, body) }; None => {} }
+  match co {
+    Some(cv) => { ib_bs_while_on(bp, a, cv, lx, lt, body) }
+    ## A condition that diverges ends the first turn, and nothing after the loop is reached.
+    None => { if ib_branch_ok(bp, false) { ib_plain(bp, a, Op.OpEnd); ib_plain(bp, a, Op.OpEnd) } }
+  }
 }
 ib_bs_while_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, cv : VRegId, lx : LabelId, lt : LabelId, body : Option(ptr(mut Stmt))) {
   ib_open_if(bp, a, cv)
@@ -13889,7 +13940,8 @@ ib_bs_break_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
     }
     LrStr(sf) => { ib_bs_break_view(bp, a, sf, ib_str_el(), bv) }
   }
-  if ib_b_failed(bp) { return }
+  ## A value that diverges never reaches the loop's exit.
+  if ib_b_failed(bp) or ib_b_term(bp) { return }
   ib_loop_mark_broken(bp, a, ix)
   ib_br(bp, a, ib_loop_exit(bp, ix))
   ib_b_set_term(bp, true)
@@ -13941,11 +13993,13 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   ## measure of how much of the signature mass is still unexplained (it must stay 0).
   why.c = Construct.CSignature
   if d.is_generic { why.c = Construct.CGeneric; return BuildOut.Refused }
-  if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL { return ib_build_syscall(p, src, d, a, why) }
+  if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL { return ib_build_syscall(p, decls, src, d, a, why) }
   if not d.is_fn or lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { why.c = Construct.CBodyless; return BuildOut.Refused }
   mut has_ret := false
   mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
-  if d.ret_tl != 0 {
+  ## A function that never returns has no result (`src/ir/build_never.al`).
+  owes := d.ret_tl != 0 and not decl_never(decls, src, d)
+  if owes {
     rko : Option(IbKS) = ib_type_ks(decls, src, d.ret_ts, d.ret_tl)
     match rko { Some(kk) => { rk = kk; has_ret = true }; None => {} }
   }
@@ -13955,7 +14009,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   ## value and `ret_words` tells the selector to return the words.
   mut rwords : usize = 0
   mut sig_fc := false
-  if d.ret_tl != 0 and not has_ret {
+  if owes and not has_ret {
     rr : IbAggRet = ib_agg_ret(decls, src, d.ret_ts, d.ret_tl, a, sig_fc)
     match rr { ArWords(w) => { rwords = w }; ArNo(c) => { why.c = c; return BuildOut.Refused } }
     has_ret = true
@@ -14092,6 +14146,8 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
       if has_ret { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) } else { on2 := o_none(); i3 := e_ret(f, a, on2) }
     }
   }
+  ## A body of type `Never` that the builder sees coming back: refused, never given an exit of its own.
+  if decl_never(ib_b_decls(bp), ib_b_src(bp), d) and fn_returns(f) { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) }
   fb : IbB = deref(bp)
   if fb.failed { why.c = fb.fail_c; why.w = fb.fail_w; why.span = fb.fail_s; return BuildOut.Refused }
   fid := prog_add(p, a, f)
@@ -14163,7 +14219,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   mut rwords : usize = 0
   mut rsp := IbSpan(s = 0, n = 0)
   mut sig_fc := false
-  if d.ret_tl != 0 {
+  if d.ret_tl != 0 and not decl_never(decls, src, d) {
     rso : Option(IbInstTy) = ib_inst_ty(decls, src, g, d.ret_ts, d.ret_tl)
     match rso {
       Some(rt0) => { rk = rt0.k; has_ret = true }
@@ -14791,15 +14847,17 @@ ib_view_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, el : Ib
 ##   fn name(%0 : num, %1 …) -> R { %r = syscall %0(%1, …); ret %r }
 ## so each selector spells the target's trap instruction and registers once (`docs/ir.md` §3.7), and
 ## a caller — IR-built or legacy — calls the trampoline's label like any function. Every parameter and
-## the result must be a one-word kernel scalar; a result the builder cannot build (`Never`) refuses.
-ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+## the result must be a one-word kernel scalar. A call that does not return (`-> Never`, Stdlib §4.2) ends in
+## `trap never` instead of a `ret`.
+ib_build_syscall := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
   ## Every refusal below is the syscall's SIGNATURE (a parameter or result that is not a one-word
   ## kernel scalar, a mode, or a non-integer call number) — named as its own class so the census does
   ## not fold it into the aggregate-signature mass.
   why.c = Construct.CSigSyscall
   mut has_ret := false
   mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
-  if d.ret_tl != 0 {
+  never := decl_never(decls, src, d)
+  if d.ret_tl != 0 and not never {
     rko : Option(IbKS) = ib_name_ks(src, d.ret_ts, d.ret_tl)
     match rko { Some(kk) => { rk = kk; has_ret = true }; None => { return BuildOut.Refused } }
     if kty_is_float(rk.ty) { return BuildOut.Refused }
@@ -14849,8 +14907,7 @@ ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena
     k2 := e_ret(f, a, orv)
   } else {
     k3 := emit(f, a, it)
-    on := o_none()
-    k4 := e_ret(f, a, on)
+    if never { never_end(f, a, d.name_start) } else { on := o_none(); k4 := e_ret(f, a, on) }
   }
   fid := prog_add(p, a, f)
   BuildOut.Built(fid)
