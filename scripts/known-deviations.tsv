@@ -101,7 +101,6 @@ aarch64	test/compound_assign_place_deep.al	run/133	#1194
 aarch64	test/comptime_field_name_value.al	run/133	#1187
 aarch64	test/comptime_if_facts.al	run/133	#1193
 aarch64	test/comptime_resolves_args.al	run/133	#1193
-aarch64	test/comptime_typeinfo_arg.al	run/133	#1193
 aarch64	test/deep_arr_field_roots.al	run/133	#1194
 aarch64	test/defer_drain_time.al	run/133	#1198
 aarch64	test/defer_lifo.al	run/133	#1198
