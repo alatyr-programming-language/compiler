@@ -3857,6 +3857,13 @@ mut STY_RCAP : usize = 0
 
 ## Turn recording on. Idempotent.
 pub sty_enable := fn() { STY_ON = true }
+## Forget every record. A binding's record is keyed by its name's offset in the source buffer, and the check
+## before an emission reads the program into a buffer of its own: a later walk over another buffer would meet
+## the types of other names at its offsets. The next record maps a fresh table.
+pub sty_forget := fn() {
+  STY_CAP = 0
+  STY_N = 0
+}
 pub sty_on := fn() -> bool { not STY_PAUSED and (STY_ON or sign_open()) }
 ## #2193 — a walk that types an expression only for a verdict, outside the scope the expression stands in
 ## (sema's `break`-value consistency pass), writes no record: the record is the scoped walk's to make.

@@ -336,8 +336,8 @@
 # test/uint256.al timed out on the loaded machine; run alone it has one legacy function. Four of the 1830 are
 # functions of test/issue1706_ptr_computed_constant.al and test/issue1995_ptr_bool_elem.al, whose `ptr()` the
 # builder does not build. No other corpus function moved to the legacy emitter.
-src=51
-lib=452
-corpus=1709
+src=39
+lib=376
+corpus=1618
 pilots=76
 refused=319
