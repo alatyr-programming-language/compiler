@@ -2886,6 +2886,122 @@ pub run := fn(x : u64) -> u64 { h : f64 = 1.5
 main := fn() -> u64 { geo::child::run(1) }
 EOF
 }
+## #2379 (Functions §1.4 FN-7, Modules §4.1): one generic type name and one method name in two modules. The
+## receiver's type, or the written path, decides which function runs. The twins trap on the package.
+issue2379_generic_namesake_types_held_test() {
+  held_program issue2379_path_and_method 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+fb := fn(v : b::Box(u64)) -> u64 { return b::id(v) }
+fz := fn(v : z::Box(u64)) -> u64 { return v.id() }
+main := fn() -> u64 { return fb(b::mk(u64, 1)) * 10 + fz(z::mk(u64, 1)) }
+EOF
+  held_program issue2379_methods 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+fb := fn(v : b::Box(u64)) -> u64 { return v.id() }
+fz := fn(v : z::Box(u64)) -> u64 { return v.id() }
+main := fn() -> u64 { return fb(b::mk(u64, 1)) * 10 + fz(z::mk(u64, 1)) }
+EOF
+  held_program issue2379_alias 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+BB := b::Box
+ZB := z::Box
+main := fn() -> u64 { p : BB(u64) = b::mk(u64, 1)
+  q : ZB(u64) = z::mk(u64, 1)
+  return p.id() * 10 + q.id() }
+EOF
+  held_program issue2379_inferred_local 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+main := fn() -> u64 { p := b::mk(u64, 1)
+  q := z::mk(u64, 1)
+  return p.id() * 10 + q.id() }
+EOF
+  held_program issue2379_pointer 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : ptr(Box(T))) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : ptr(Box(T))) -> u64 { return 7 }
+@@ main.al
+main := fn() -> u64 { p := b::mk(u64, 1)
+  q := z::mk(u64, 1)
+  return p.id() * 10 + q.id() }
+EOF
+  held_program issue2379_call_result 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+main := fn() -> u64 { return b::mk(u64, 1).id() * 10 + z::mk(u64, 1).id() }
+EOF
+  held_program issue2379_paths 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+fb := fn(v : b::Box(u64)) -> u64 { return b::id(v) }
+fz := fn(v : z::Box(u64)) -> u64 { return z::id(v) }
+main := fn() -> u64 { return fb(b::mk(u64, 1)) * 10 + fz(z::mk(u64, 1)) }
+EOF
+  held_program issue2379_projection 2 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+(Box, mk) := b
+f := fn(v : Box(u64)) -> u64 { return v.id() }
+main := fn() -> u64 { return f(mk(u64, 1)) }
+EOF
+}
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
   run_twins_panic issue2287_panic_targets 'no way on'
@@ -22357,6 +22473,7 @@ issue2490_string_in_value_loop_held_test
 issue1860_local_beside_module_mut_held_test
 issue2422_default_reads_its_module_held_test
 issue2382_nearer_binding_held_test
+issue2379_generic_namesake_types_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has

@@ -7799,6 +7799,52 @@ pub name_bound_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : us
   }
 }
 
+## The declaration whose type the spelled type `[s, s+n)` names, with pointers and type arguments left out
+## (`ptr(mut b::Box(u64))` is `b`'s `Box`), aliases and listed projections followed, read from the module whose
+## text spells it (#2379). A span that starts at the last name of a path takes the path before it. None for a
+## builtin type, a type parameter and a text no module spells.
+pub type_head_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  none := Option(usize).None
+  t := type_behind_ptrs(src, s, n)
+  if t.n == 0 or not spelled_in_file(src, t.s) { return none }
+  b := base_type_name(src, t.s, t.n)
+  h := type_path_whole(src, b.s, b.n)
+  match spelling_module_at(src, h.s) {
+    Some(m) => {
+      w := type_name_walk(decls, src, m.s, m.l, h.s, h.n, false)
+      match w {
+        TypeName::Decl(i) => { return Option(usize).Some(i) }
+        TypeName::Path(ps, pn) => { return none }
+        TypeName::Free => { return none }
+      }
+    }
+    None => { return none }
+  }
+}
+## The type `[s, s+n)` with every pointer around it taken off (`ptr(mut Box(u64))` is `Box(u64)`); 0/0 for a
+## bare `ptr`.
+pub type_behind_ptrs := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
+  mut t := targ_trim(src, s, n)
+  loop {
+    b := base_type_name(src, t.s, t.n)
+    if str_at((src + b.s), b.n) != "ptr" { return t }
+    p := typearg_at(src, b.s, b.n, 0)
+    if p.n == 0 { return p }
+    t = targ_trim(src, p.s, p.n)
+    if t.n > 4 and str_at((src + t.s), 4) == "mut " { t = targ_trim(src, t.s + 4, t.n - 4) }
+  }
+  t
+}
+## The whole path whose LAST name is `[s, s+n)`: the parser keeps only that one of a parameter's `b::Box`.
+pub type_path_whole := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
+  mut b := s
+  while b > 2 and str_at((src + b - 2), 2) == "::" and ll_ident_byte(src, b - 3) {
+    b = b - 3
+    while b > 0 and ll_ident_byte(src, b - 1) { b = b - 1 }
+  }
+  LSpan(s = b, n = s + n - b)
+}
+
 ## Whether the bare name `[s, s+n)` written in the module `[ms, ms+ml)` means a type, a brand or a value of
 ## the program there, aliases and listed projections followed (Declarations §6.1); not a function.
 pub name_means_decl_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> bool {

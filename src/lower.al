@@ -78,6 +78,8 @@ ecallee_is := ast::ecallee_is
 ## went with it; `COLLECT_BODY`/`COLLECT_MOD_*`/`EMIT_BODY`/`EMIT_PARAMS` stay HERE and are read and
 ## WRITTEN from the child through the §3 ancestor chain.
 (block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts) := mono
+## THE RECEIVER'S FUNCTION AMONG NAMESAKES (`src/lower/recv.al`, #2379) — a CHILD module under MOD-12.
+(fill_namesake_callee) := recv
 ## The SCALAR-LEAF IR FAST PATH (`src/lower/leaf_ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
 ## §3 ancestor chain; `emit_fn_ir` itself stays HERE too, because it calls the `collect_slots` CHILD and
@@ -11598,6 +11600,7 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
       mut ci := 0 - 1
       mut ci_arity := 0 - 1
       mut ci_mod := 0 - 1
+      mut ci_om := 0 - 1
       th := name_hash(src, nm.s, nm.n)
       mut jc := dni_lo(cnt, th)
       jce := dni_hi(cnt, th)
@@ -11612,10 +11615,12 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
             ci_arity = i64(i)
             if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { ci_mod = i64(i) }
           }
+          if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { ci_om = i64(i) }
         }
         }
       }
       if ci_mod >= 0 { ci = ci_mod }
+      else if ci_om >= 0 { ci = ci_om }
       else if ci_arity >= 0 { ci = ci_arity }
       ## RECEIVER-KEYED redirect — align with `ret_call_target` so an IMPLICIT-UFCS multi-type-param
       ## method (`r.map(f)`, no arity match → last-declared, often the WRONG same-name overload) resolves
@@ -18243,6 +18248,7 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
+  mut res_om := 0 - 1
   th := name_hash(src, nm.s, nm.n)
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
@@ -18257,12 +18263,14 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
         if ltac != 0 and d.is_generic and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
+      if segcmp and d.is_generic and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
     j += 1
   }
   mut fin := 0 - 1
   if res_mod >= 0 { fin = res_mod }
+  else if res_om >= 0 { fin = res_om }
   else if res_ntpc >= 0 { fin = res_ntpc }
   else if res_arity >= 0 { fin = res_arity }
   else { fin = res }
@@ -19667,6 +19675,7 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
+  mut res_om := 0 - 1
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
   while j < je {
@@ -19683,13 +19692,28 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
         if ltac != 0 and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
+      if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
   }
   if res_mod >= 0 { return res_mod }
+  if res_om >= 0 { return res_om }
   if res_ntpc >= 0 { return res_ntpc }
   if res_arity >= 0 { return res_arity }
   res
+}
+
+## Whether the generic `i` is the one the path of the call `[cs, …)` names, with every type argument left out
+## (`b::id(v)`, #2379): it takes `nargs` values, and its module is the one the head `[cs, cs+hl)` names where it
+## is written, or `[pms, pms+pml)` for a path the compiler made. No other module's function of that name may
+## answer such a call (Modules §4.1).
+omitted_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, hl : usize, pms : usize, pml : usize, i : usize, nargs : usize, a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.arity <= nargs or d.arity != nargs + tparam_count(decls, i64(i), src, a) { return false }
+  match lower_layout::head_module_at(decls, src, cs, hl) {
+    Some(m) => { mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) }
+    None => { mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) }
+  }
 }
 
 ## The base type name of a decl's FIRST value (non-`type`) parameter — a UFCS/method call's `self`
@@ -30574,6 +30598,9 @@ mut FILL_FN_BODY : Option(ptr(mut Stmt)) = Option.None
 mut FILL_FN_TAIL : Option(ptr(Expr)) = Option.None
 mut FILL_FN_PARAMS : Option(ptr(mut Param)) = Option.None
 mut FILL_TARGS_ON : bool = false
+## Set by `collect_program` alone: the walk writes out the calls whose receiver decides among namesakes
+## (`fill_namesake_callee`, #2379) and fills nothing else.
+mut FILL_NAMESAKES_ON : bool = false
 
 
 
@@ -35640,6 +35667,35 @@ fill_targ_plain := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
   ## their located ambiguity refusal cannot fire here)
   struct_decl_of(decls, src, s, n) == i64(hi) or enum_decl_of(decls, src, s, n) == i64(hi)
 }
+## The path that names the function `d` from anywhere, made as text (`alloc::vec::at`), as a span off `src`.
+callee_path_text := fn(src : ptr(u8), d : Decl, mar : ptr(mut rt::Arena)) -> CSpan {
+  ## the callee qualified by its declaration's module (`alloc__vec` → `alloc::vec::at`). The buffer
+  ## never grows and `rt::sb_byte` refuses a byte once `len + 8 > cap`, so it is sized from the name
+  ## it will hold: each `__` becomes `::` (same length), plus the final `::`, plus the name, plus the
+  ## 8-byte write margin — a long module path (`collections__sparse_matrix_storage`) fits.
+  dms := d.mod_start
+  dml := d.mod_len
+  mut msb := rt::strbuf(deref(mar), dml + 2 + d.name_len + 8)
+  mut j : usize = 0
+  ## #1652 — keep this loop's `if`/`else` multi-line: the one-line `{ <call>; j += 2 } else { <call>;
+  ## j += 1 }` form inside a `while` drops both increments (seed and tree), and the loop never ends.
+  while j < dml {
+    if j + 1 < dml and str_at((src + dms + j), 1) == "_" and str_at((src + dms + j + 1), 1) == "_" {
+      push_str(msb, "::")
+      j += 2
+    } else {
+      push_str(msb, str_at((src + dms + j), 1))
+      j += 1
+    }
+  }
+  if dml != 0 { push_str(msb, "::") }
+  qn := push_str(msb, str_at((src + d.name_start), d.name_len))
+  ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
+  qabs := unchecked bitcast(usize, rt::strbuf_base(msb))
+  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
+  qs := unchecked (qabs - bitcast(usize, src))
+  CSpan(s = qs, n = qn)
+}
 ## #987 — Types §4.5: a call through an AUTO-REF receiver omits the callee's type arguments
 ## (`v.at(i)` ≡ `at(T, ptr(v), i)`, and `v[i]`, which the driver rewrites to `at(v, i)`), and they are
 ## read from the receiver's type. The mono passes already name the right instance (`at__S`) through
@@ -35742,31 +35798,9 @@ fill_inferred_targs := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms
     Some(tl1) => { tq := deref(arg_p(tl1)); set_arg(deref(mar), tl1, Arg(e = tq.e, next = cp.ah)) }
     None => { return }
   }
-  ## the callee qualified by its declaration's module (`alloc__vec` → `alloc::vec::at`). The buffer
-  ## never grows and `rt::sb_byte` refuses a byte once `len + 8 > cap`, so it is sized from the name
-  ## it will hold: each `__` becomes `::` (same length), plus the final `::`, plus the name, plus the
-  ## 8-byte write margin — a long module path (`collections__sparse_matrix_storage`) fits.
-  dms := d.mod_start
-  dml := d.mod_len
-  mut msb := rt::strbuf(deref(mar), dml + 2 + d.name_len + 8)
-  mut j : usize = 0
-  ## #1652 — keep this loop's `if`/`else` multi-line: the one-line `{ <call>; j += 2 } else { <call>;
-  ## j += 1 }` form inside a `while` drops both increments (seed and tree), and the loop never ends.
-  while j < dml {
-    if j + 1 < dml and str_at((src + dms + j), 1) == "_" and str_at((src + dms + j + 1), 1) == "_" {
-      push_str(msb, "::")
-      j += 2
-    } else {
-      push_str(msb, str_at((src + dms + j), 1))
-      j += 1
-    }
-  }
-  if dml != 0 { push_str(msb, "::") }
-  qn := push_str(msb, str_at((src + d.name_start), d.name_len))
-  ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
-  qabs := unchecked bitcast(usize, rt::strbuf_base(msb))
-  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
-  qs := unchecked (qabs - bitcast(usize, src))
+  q0 := callee_path_text(src, d, mar)
+  qs := q0.s
+  qn := q0.n
   nn := cp.na + ntpc
   if generic_decl_of(decls, src, qs, qn, ms, ml, nn, head, a) != di { return }
   if ret_call_target(decls, src, qs, qn, nn, head, a) != di { return }
@@ -35809,8 +35843,11 @@ fill_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
         }
       }
       ## the omitted type arguments first, so the defaults below are counted against a complete list
-      if FILL_TARGS_ON { fill_inferred_targs(e, decls, src, ms, ml, mar) }
-      fill_call(e, decls, src, ms, ml, mar)
+      if FILL_NAMESAKES_ON { fill_namesake_callee(e, decls, src, ms, ml, mar) }
+      else {
+        if FILL_TARGS_ON { fill_inferred_targs(e, decls, src, ms, ml, mar) }
+        fill_call(e, decls, src, ms, ml, mar)
+      }
     }
     Expr::StructLit(cs, cl, nf, fhead) => {
       mut g : Option(ptr(mut Arg)) = fhead
@@ -36329,9 +36366,10 @@ pub mono_inst_index := fn(src : ptr(u8), at : usize, ts : usize, tl : usize, ts2
 ## Mono's instance list (docs/ir-slice-1.md §8.1, prerequisite e1 of option A, §7). The x86 GENERICS
 ## pre-pass, moved here unchanged out of `emit_program` so the driver can run it once after parsing and
 ## BEFORE `sema::check_program` (sema needs the list to check each generic body per instance, step e2).
-## It only READS the AST: a seed walk over non-generic bodies, the transitive worklist that substitutes the
-## enclosing instance's arguments, then the comptime-for / variant-template field instances. The list
-## and its order are the ones `emit_program` built itself before e1, so the GAS does not move.
+## It first writes out the calls a receiver decides among namesakes (`fill_namesake_callee`, #2379); the
+## collection itself only READS the AST: a seed walk over non-generic bodies, the transitive worklist that
+## substitutes the enclosing instance's arguments, then the comptime-for / variant-template field instances.
+## The list and its order are the ones `emit_program` built itself before e1, so the GAS does not move.
 ## `emit_program` reads it through `mono_insts`; the twins keep their private lists until slice 6.
 mut MONO_INSTS : Option(ptr(mut IVec)) = Option.None
 ## The declarations mono's instance identity resolves type names against (#1808): published here, once
@@ -36364,6 +36402,10 @@ mono_targ_unalias := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
 pub collect_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena), a : rt::Arena) {
   MONO_DECLS = Option(ptr(rt::Vec)).Some(decls)
   build_decl_name_hash(decls, src, deref(mar))
+  ## before anything reads a callee: the instances below and the emitted call must be of one function
+  FILL_NAMESAKES_ON = true
+  fill_program(decls, src, mar)
+  FILL_NAMESAKES_ON = false
   cnt := rt::vec_len(deref(decls))
   hoff := node_alloc(deref(mar), size(IVec))
   hp := node_ptr(IVec, deref(mar), hoff)

@@ -3353,12 +3353,8 @@ d_default_args_name := fn(head : Option(ptr(mut Arg)), decls : rt::Vec, na : ptr
 ## The whole path of the parameter type whose LAST name is `[ts, ts+tl)`: the parser keeps only that one
 ## of `b::Box`, and a result type is read as written.
 d_default_type_path := fn(src : ptr(u8), ts : usize, tl : usize) -> CSpan {
-  mut s := ts
-  while s > 2 and str_at((src + s - 2), 2) == "::" and lower_layout::ll_ident_byte(src, s - 3) {
-    s = s - 3
-    while s > 0 and lower_layout::ll_ident_byte(src, s - 1) { s = s - 1 }
-  }
-  CSpan(s = s, n = ts + tl - s)
+  p := lower_layout::type_path_whole(src, ts, tl)
+  CSpan(s = p.s, n = p.n)
 }
 ## Do the words of `[s, e)` name a parameter of the list `ph`?
 d_default_text_param := fn(src : ptr(u8), s : usize, e : usize, ph : Option(ptr(mut Param))) -> bool {

@@ -218,7 +218,9 @@ e3, and each step is its own PR, gated alone (D8).
 **8.1 Where mono's collection runs.** Today the instance set is built inside x86's
 `lower::emit_program` (`src/lower.al`, the "GENERICS pre-pass": a seed walk over non-generic bodies,
 then the transitive worklist that substitutes the enclosing instance's arguments, then the
-comptime-for field instances). It only reads the AST (`collect_insts_*`, `src/lower/mono.al`). The
+comptime-for field instances). It only reads the AST (`collect_insts_*`, `src/lower/mono.al`). Before it,
+`collect_program` writes out the calls a receiver decides among generic namesakes (`fill_namesake_callee`,
+#2379), so that the walk sees the callee and its type arguments. The
 twins keep private single-parameter lists (`a64_inst_add`, `rv_inst_add`, `wat_inst_add`).
 Step e1 moves the x86 pre-pass, unchanged, into one function `mono::collect_program(decls, src, mar,
 a) -> IVec` in `src/lower/mono.al`. The driver calls it once after parsing and before
