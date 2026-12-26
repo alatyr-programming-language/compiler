@@ -1207,7 +1207,7 @@ EOF
   ## #1998: `tier` reads a BYTE-tier pointee whole, a copy of its §6.1 image, so it is built; `packed` stays refused.
   if [ "$rc" = 0 ] && grep -q '^fn ir_deref_why::tier Built$' "$rep" \
      && grep -q '^fn ir_deref_why::word Built$' "$rep" && grep -q '^fn ir_deref_why::fieldw Built$' "$rep" \
-     && grep -qE '^fn ir_deref_why::packed NotYet\(expr Deref: @packed or byte-layout struct pointee, .*ir_deref_why\.al:32:49\)$' "$rep" \
+     && grep -qE '^fn ir_deref_why::packed NotYet\(expr Deref: @packed struct pointee, .*ir_deref_why\.al:32:49\)$' "$rep" \
      && grep -q '^fn ir_deref_why::nested Built$' "$rep" \
      && grep -qE '^fn ir_deref_why::nestn NotYet\(expr Deref: struct pointee with a sub-word scalar in a nested aggregate field, .*ir_deref_why\.al:37:17\)$' "$rep" \
      && grep -qE '^fn ir_deref_why::nestagg NotYet\(expr Deref: struct pointee with an enum field holding an aggregate payload, .*ir_deref_why\.al:43:17\)$' "$rep" \
