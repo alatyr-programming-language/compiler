@@ -26438,7 +26438,7 @@ sema_instruments_put := fn(in s : SemaInstruments) {
 ## #2070 — WHICH library declarations are walked for records. An emission reads the records of the
 ## functions it emits, and a small program emits a few dozen of the library's hundreds. A library
 ## declaration is walked when the program can reach it BY NAME: its name is written in the program's own
-## text, in the text of a declaration already reached, or is one the compiler calls without a spelling
+## text, in the text of a declaration already reached or of a `@test`, or is one the compiler calls without a spelling
 ## (`ir::ap_synth_name`, a `@convert`, an `@export`). A generic library function is walked when mono
 ## collected an instance of it, or when its body is expanded where it is called; the emission takes the
 ## names in every generic body as roots, so the text of every generic body counts as reached. Names are
@@ -26518,6 +26518,13 @@ lr_read := fn(decls : ptr(rt::Vec), cnt : usize, src : ptr(u8), lo : usize, hi :
     }
   }
 }
+lr_file_is_lib := fn(src : ptr(u8), f : usize) -> bool {
+  m := lower_layout::spelling_module_of(u64(f))
+  sema_module_is_lib(src, m.s, m.l)
+}
+lr_read_file := fn(decls : ptr(rt::Vec), cnt : usize, src : ptr(u8), f : usize) {
+  lr_read(decls, cnt, src, lower_layout::spelling_file_start(u64(f)), lower_layout::spelling_file_end(u64(f)))
+}
 ## The offset the text of declaration `i` ends at: where the next named declaration of its file starts, or
 ## the end of the file `k`. What stands between two names (an attribute, `pub`) counts for the first.
 lr_text_end := fn(decls : ptr(rt::Vec), cnt : usize, i : usize, k : u64) -> usize {
@@ -26546,7 +26553,7 @@ lr_expanded := fn(d : ptr(Decl), src : ptr(u8)) -> bool {
 lr_root := fn(d : ptr(Decl), src : ptr(u8)) -> bool {
   s := deref(d).name_start
   n := deref(d).name_len
-  if n == 0 or deref(d).is_generic { return true }
+  if n == 0 or deref(d).is_generic or deref(d).kind == lower_layout::DECL_KIND_TEST { return true }
   if not lr_word_start(bytes(str_at((src + s), n))[0]) or ir::ap_synth_name(src, s, n) { return true }
   if not deref(d).is_fn { return false }
   sema_fn_is_convert(src, s, n) or export_name(src, s, n).n != 0
@@ -26558,6 +26565,8 @@ sema_lib_reach := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
   if not SEMA_LIB_RECORDS or not ir::sty_on() or ir::sign_open() or SEMA_WALK_ALL or not sni_chained(decls) { return }
   iv : Option(ptr(lower_layout::IVec)) = SEMA_INSTS
   match iv { Some(v) => {}; None => { return } }
+  files := lower_layout::spelling_file_count(src)
+  if files == 0 { return }
   cnt := rt::vec_len(deref(decls))
   none := rt::wtab_words(0, 1)
   need := rt::wtab_words(cnt + 1, 1)
@@ -26586,6 +26595,20 @@ sema_lib_reach := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
     rt::wtab_set(LR_REACHED, rt::wtab_at(i, 1, 0), 0)
     rt::wtab_set(LR_NAMED, rt::wtab_at(i, 1, 0), 0)
   }
+  ## The program's own text, and that of a dependency's file with a test (a test build runs it): whole files,
+  ## since a test's name is its description, a place inside a literal or none at all.
+  for f in 0..files {
+    if not lr_file_is_lib(src, f) { lr_read_file(decls, cnt, src, f) }
+  }
+  for i in 0..cnt {
+    d := decl_get(decls, i)
+    if deref(d).kind == lower_layout::DECL_KIND_TEST and sema_module_is_lib(src, deref(d).mod_start, deref(d).mod_len) {
+      for f in 0..files {
+        m := lower_layout::spelling_module_of(u64(f))
+        if m.s == deref(d).mod_start and m.l == deref(d).mod_len { lr_read_file(decls, cnt, src, f) }
+      }
+    }
+  }
   ## The roots: the program's own declarations, and the library's that need no written name.
   mut file : Option(u64) = Option.None
   for i in 0..cnt {
@@ -26609,8 +26632,9 @@ sema_lib_reach := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
     LR_WORK_N = LR_WORK_N - 1
     i := rt::wtab_get(LR_WORK, rt::wtab_at(LR_WORK_N, 1, 0))
     d := decl_get(decls, i)
-    ## a lifted lambda (no name) stands in the text of the declaration that writes it
-    if deref(d).name_len != 0 {
+    ## a lifted lambda (no name) stands in the text of the declaration that writes it; the program's own files
+    ## and those with tests were read whole
+    if deref(d).name_len != 0 and deref(d).kind != lower_layout::DECL_KIND_TEST and sema_module_is_lib(src, deref(d).mod_start, deref(d).mod_len) {
       k : Option(u64) = lower_layout::spelling_file_at(src, deref(d).name_start)
       match k { Some(kf) => { lr_read(decls, cnt, src, deref(d).name_start, lr_text_end(decls, cnt, i, kf)) }; None => {} }
     }

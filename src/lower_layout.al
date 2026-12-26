@@ -827,6 +827,13 @@ pub spelling_file_at := fn(src : ptr(u8), s : usize) -> Option(u64) {
   }
   none
 }
+## How many files the table published for buffer `src` holds: 0 for another buffer or no table.
+pub spelling_file_count := fn(src : ptr(u8)) -> usize {
+  srco : Option(ptr(u8)) = TSM_SRC
+  match srco { Some(ps) => { if ps != src { return 0 } }; None => { return 0 } }
+  soo : Option(ptr(rt::Vec)) = TSM_SO
+  match soo { Some(so) => { rt::vec_len(deref(so)) }; None => { 0 } }
+}
 ## The module identity span of published file `k`, an index `spelling_file_at` answered (the table
 ## publishes the module and the file columns together, `set_spelling_modules`).
 pub spelling_module_of := fn(k : u64) -> ModSpan {

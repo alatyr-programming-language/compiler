@@ -1887,6 +1887,43 @@ main := fn() -> u64 {
 }
 EOF
 }
+## #2070: a test build reaches the library from a `@test` too, whose name is its description: with a `#` in a
+## string of its body, with an empty description or none, and in a path dependency.
+issue2070_library_name_in_test_test() {
+  local d="$T/issue2070_library_name_in_test" got
+  rm -rf "$d"; mkdir -p "$d/app/src" "$d/dep/src" || { echo "FAIL issue2070_library_name_in_test: scratch"; fail=1; return; }
+  cat > "$d/hash.al" <<'EOF'
+@test("len") fn() {
+  s := "#ff0000" ; assert(s.len == saturating_add(u64(3), u64(4)))
+}
+EOF
+  cat > "$d/empty.al" <<'EOF'
+@test("") fn() {
+  assert(saturating_sub(u64(7), u64(4)) == 3)
+}
+EOF
+  cat > "$d/bare.al" <<'EOF'
+@test fn() {
+  assert(saturating_mul(u64(7), u64(4)) == 28)
+}
+EOF
+  echo 'dep := Package(version = "0.1.0", targets = [Target(kind = Kind.static_lib)])' > "$d/dep/package.al"
+  cat > "$d/dep/src/dep.al" <<'EOF'
+helper := fn(a : u64) -> u64 { a + 1 }
+pub usage := fn() -> u64 { 2 }
+@test("dependency test") fn() { assert(helper(1) == 2) }
+EOF
+  echo 'app := Package(version = "0.1.0", dependencies = [Dependency(name = "dep", source = DepSource.Path("../dep"))])' > "$d/app/package.al"
+  cat > "$d/app/src/main.al" <<'EOF'
+main := fn() -> u64 { dep::dep::usage() }
+@test("own test") fn() { assert(dep::dep::usage() == 2) }
+EOF
+  for t in hash.al empty.al bare.al app/package.al; do
+    _e2e_exec_in "$(dirname "$d/$t")" "$CC" test "$(basename "$t")" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "issue2070_library_name_in_test($t)" "$got"; then continue; fi
+    if [ "$got" = 0 ]; then echo "ok   issue2070_library_name_in_test($t): 0"; else echo "FAIL issue2070_library_name_in_test($t): rc=$got want 0"; fail=1; fi
+  done
+}
 ## #576: a module global whose initializer is an enum variant without a payload. aarch64 and
 ## riscv64 trap on it.
 issue576_nullary_enum_global_held_test() {
@@ -21678,6 +21715,7 @@ issue2287_panic_message_test
 stale_binding_record_held_test
 ## Programs of issues that later work fixed, held where no fixture had the shape.
 issue2070_library_name_after_string_held_test
+issue2070_library_name_in_test_test
 issue576_nullary_enum_global_held_test
 issue631_struct_after_index_store_held_test
 issue1161_match_binding_return_arm_held_test
