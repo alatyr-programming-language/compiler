@@ -7708,6 +7708,68 @@ EOF
   check_ir_took ir_view_value_oob main
 }
 
+## #1992 (Memory §4.1): the address of an enum local, of an `in out` enum parameter, and of a struct whose fields
+## are narrower than their words. Generated here: the twins refuse the program with a trap.
+ir_addr_enum_held_test() {
+  local d="$T/ir_addr_enum_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_addr_enum_held_test: scratch"; fail=1; return; }
+  cat > "$d/ir_addr_enum.al" <<'EOF'
+## `ptr(e)` of an enum and of a struct with fields narrower than a word.
+E := enum { Two(u64, u8), One(u64), Zero }
+K := enum { A, B, C }
+S := struct { a : u8, b : u64, c : bool, d : u16 }
+rd := fn(p : ptr(E)) -> u64 {
+  e := deref(p)
+  match e { E::Two(x, y) => { x * 10 + u64(y) }; E::One(x) => { x }; E::Zero => { 100 } }
+}
+bump := fn(p : ptr(mut E)) { deref(p) = E.One(rd(p) + 1) }
+next := fn(p : ptr(mut K)) { match deref(p) { K::A => { deref(p) = K.B }; K::B => { deref(p) = K.C }; K::C => { deref(p) = K.A } } }
+code := fn(k : K) -> u64 { match k { K::A => { 0 }; K::B => { 1 }; K::C => { 2 } } }
+through := fn(in out e : E) { bump(ptr(mut e)) }
+opt := fn(p : ptr(Option(u64))) -> u64 { match deref(p) { Option::Some(v) => { v }; Option::None => { 7 } } }
+fold := fn(p : ptr(Option(ptr(u64)))) -> u64 { match deref(p) { Option::Some(q) => { deref(q) }; Option::None => { 7 } } }
+sums := fn(p : ptr(S)) -> u64 { u64(deref(p).a) + deref(p).b + u64(deref(p).d) + (if deref(p).c { u64(1) } else { u64(0) }) }
+seta := fn(p : ptr(mut S), v : u8) { deref(p).a = v; p.d = 1000 }
+main := fn() -> u64 {
+  mut e := E.Two(4, 2)
+  p := ptr(mut e)
+  if rd(ptr(e)) != 42 { return 1 }
+  bump(p)
+  if rd(p) != 43 { return 2 }
+  through(e)
+  match e { E::One(x) => { if x != 44 { return 3 } }; E::Two(x, y) => { return 4 }; E::Zero => { return 5 } }
+  e = E.Zero
+  if rd(p) != 100 { return 6 }
+  mut k := K.A
+  next(ptr(mut k))
+  next(ptr(mut k))
+  if code(k) != 2 { return 7 }
+  o : Option(u64) = Option(u64).Some(9)
+  if opt(ptr(o)) != 9 { return 8 }
+  w : u64 = 33
+  f : Option(ptr(u64)) = Option(ptr(u64)).Some(ptr(w))
+  if fold(ptr(f)) != 33 { return 9 }
+  mut s := S(a = 200, b = 5, c = true, d = 300)
+  q := ptr(mut s)
+  if sums(q) != 506 { return 10 }
+  seta(q, 7)
+  if s.a != 7 or s.d != 1000 { return 11 }
+  s.a = 255
+  s.c = false
+  if sums(q) != 1260 { return 12 }
+  s = S(a = 1, b = 2, c = true, d = 3)
+  if sums(q) != 7 { return 13 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run ir_addr_enum 42
+  check_ir_took ir_addr_enum rd bump next code through opt fold sums seta main
+  ir_cross ir_addr_enum 42 rd bump next
+  ir_cross ir_addr_enum 42 opt fold sums seta
+}
+
 ir_deep_places_held_test() {
   local d="$T/ir_deep_places_held_test"
   rm -rf "$d"
@@ -12074,6 +12136,7 @@ deref_store_branch_held_test
 ir_defer_held_test
 ir_agg_eq_held_test
 ir_deep_places_held_test
+ir_addr_enum_held_test
 ir_view_value_held_test
 ir_view_agg_held_test
 check_ir_took ir_defer_exits note take fall value spin nest main

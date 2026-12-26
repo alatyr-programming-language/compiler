@@ -10458,9 +10458,18 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         BdAgg(fr, sd, ts, tn) => {
           sto : Option(IbSt) = ib_struct_bound(bp, a, sd, ts, tn)
           match sto {
-            Some(st) => { if ib_struct_word(bp, a, st) { return ib_addr_frame(bp, a, e, fr) } }
+            Some(st) => {
+              if ib_struct_word(bp, a, st) { return ib_addr_frame(bp, a, e, fr) }
+              ## #1992: fields narrower than their words, unsigned or `bool`: every reader through the pointer finds
+              ## the whole word canonical once the object is, and a later store at the field's own width keeps it so.
+              if ib_struct_param_ok(bp, a, st, IbNk.NkUnsigned) {
+                ib_ret_canon(bp, a, fr, st, 0)
+                return ib_addr_frame(bp, a, e, fr)
+              }
+            }
             None => {}
           }
+          if ib_enum_addr_ok(bp, a, sd, ts, tn) { return ib_addr_frame(bp, a, e, fr) }
         }
         BdMem(mf, mns) => { return ib_addr_frame(bp, a, e, mf) }
         ## `ptr(x)` of a scalar `out` / `in out` parameter: the builder refuses such a parameter at the
@@ -10495,6 +10504,11 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             }
             None => {}
           }
+          if ib_enum_addr_ok(bp, a, rsd, rts, rtn) {
+            ek := ib_ty(bp, e)?
+            if not kty_is_ptr(ek.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+            return Option(VRegId).Some(rv)
+          }
         }
         BdView(wf, wes, wen) => {
           vwo : Option(IbView) = ib_view_place(bp, a, pl)
@@ -10521,6 +10535,28 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
       | Expr::Loop => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
+}
+## May the address of an object of enum type (declaration `sd`, spelled `[ts, ts+tn)`) leave the function (#1992)? A
+## niche-folded one is one pointer word, and one of scalar components is its tag and a word per component, each stored
+## whole (`ib_store_comp`): the words `deref(p)` reads on x86_64, whichever emitter built its reader. The twins'
+## legacy readers are not measured, so they keep the function legacy.
+ib_enum_addr_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, sd : usize, ts : usize, tn : usize) -> bool {
+  bv : IbB = deref(bp)
+  so : Option(IbSt) = ib_agg_bound(bp, a, sd, ts, tn)
+  match so {
+    Some(st) => {
+      if not ib_st_is_enum(bp, st) { return false }
+      if ib_st_is_folded(bp, st) {
+        if st.size != 8 { return false }
+      } else {
+        if not ib_enum_scalar_comps(bp, a, st) { return false }
+        if st.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, st.s, st.n, a)) { return false }
+      }
+      fn_set_agg_field(ib_b_f(bp))
+      true
+    }
+    None => { false }
+  }
 }
 ## May the address of an IR-laid-out array local `ro` leave the function (#1995, Q4)? Element `i` is at
 ## `base + i * stride` (Types §6.4). A legacy-emitted reader of the pointee meets it only through
