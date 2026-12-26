@@ -5154,7 +5154,9 @@ amb_any_in := fn(toks : rt::Vec, lo : usize, hi : usize, src : str, in out names
 ## Locate the compiler's shipped `lib/` directory by reading `/proc/self/exe` (a kernel symlink to
 ## the running binary) → its directory → `/../lib` (the dev/install layout `<root>/{target,bin}/exe`
 ## + `<root>/lib`). Returns 0-len on failure; callers then skip injection (per-file existence is also
-## checked, so a wrong guess simply yields no ambient modules).
+## checked, so a wrong guess simply yields no ambient modules). The `..` are collapsed, since a library
+## file's path is written into the trap comments of the assembly: the same compiler in `seed/` and in
+## `target/` must emit the same text (`scripts/fixpoint.sh` compares them).
 pub lib_dir := fn(in out a : rt::Arena) -> str {
   exe_c := cstr(a, "/proc/self/exe")
   mut buf := rt::strbuf(a, 8192)
@@ -5170,8 +5172,10 @@ pub lib_dir := fn(in out a : rt::Arena) -> str {
   i = 0
   while i < cut { if bytes(exe)[i] == 47 { prev = i + 1 } ; i = i + 1 }
   dirbase := str_at(eb + prev, cut - prev)
-  if dirbase == "debug" or dirbase == "release" { return cat2(a, str_at(eb, cut), "/../../lib") }
-  return cat2(a, str_at(eb, cut), "/../lib")
+  mut up := "/../lib"
+  if dirbase == "debug" or dirbase == "release" { up = "/../../lib" }
+  dir := cat2(a, str_at(eb, cut), up)
+  normalize_path(a, dir)
 }
 
 ## Return the absolute path of this compiler. `--target all` re-enters the existing single-target
