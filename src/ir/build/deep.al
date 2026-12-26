@@ -54,7 +54,7 @@ pub ib_agarr_field_ty := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize,
     Some(r) => {
       st : IbSt = ib_agarr_el(r)
       if r.n != wsize { return Option(IbAgArr).None }
-      if not r.pr and not ib_st_is_enum(bp, st) and ib_st_levered(bp, a, st) { return Option(IbAgArr).None }
+      if not ib_ek_pair(r.ek) and not ib_st_is_enum(bp, st) and ib_st_levered(bp, a, st) { return Option(IbAgArr).None }
       if lower_layout::field_words(bv.decls, bv.src, r.s, r.sn, 1, a) * 8 != r.stride { return Option(IbAgArr).None }
       return ro
     }
@@ -64,7 +64,7 @@ pub ib_agarr_field_ty := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize,
 }
 ## `fa` (a field's array, `ib_agarr_field`) inside the struct at place `pl`.
 ib_agarr_in := fn(pl : IbPlace, fa : IbAgAt) -> IbAgAt {
-  IbAgAt(bk = pl.bk, bv = pl.bv, off = pl.off + fa.off, n = fa.n, di = fa.di, s = fa.s, sn = fa.sn, size = fa.size, align = fa.align, stride = fa.stride, pr = fa.pr)
+  IbAgAt(bk = pl.bk, bv = pl.bv, off = pl.off + fa.off, n = fa.n, di = fa.di, s = fa.s, sn = fa.sn, size = fa.size, align = fa.align, stride = fa.stride, ek = fa.ek)
 }
 ## The array field `[fs, fs+fl)` of the struct at place `pl`.
 pub ib_agarr_field_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, pl : IbPlace, fs : usize, fl : usize) -> Option(IbAgAt) {

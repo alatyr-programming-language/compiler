@@ -4058,7 +4058,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
     ## #1705: `xs[i]` of an aggregate-element array local — its element type (asking emits nothing).
     Expr::Index(gb, gix) => {
       gpo : Option(IbAgArr) = ib_deep_agarr_ty(bp, a, gb)
-      match gpo { Some(gp) => { if gp.pr { return Option(IbSt).None }; return Option(IbSt).Some(ib_agarr_el(gp)) }; None => {} }
+      match gpo { Some(gp) => { if ib_ek_pair(gp.ek) { return Option(IbSt).None }; return Option(IbSt).Some(ib_agarr_el(gp)) }; None => {} }
       gvo : Option(IbSt) = ib_view_agg_type(bp, a, gb)
       match gvo { Some(gv) => { return gvo }; None => {} }
       fco : Option(IbFcAt) = ib_fcells(bp, a, gb)
@@ -8690,6 +8690,7 @@ ib_bx_bytes_index := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), 
 ## `ek` is what an element is: a kernel scalar, a pair (a view of its own, `stride` 16), or a struct or enum
 ## declared at `di` (`src/ir/build/views.al`); `di` of a pair is 0 for `str`, else 1 plus the stride inside.
 IbEK := enum { EkScalar, EkPair, EkAgg }
+ib_ek_pair := fn(ek : IbEK) -> bool { ib_ek_eq(ek, IbEK.EkPair) }
 IbVEl := struct { ty : Kty, sg : Sgn, stride : usize, es : usize, en : usize, utf8 : bool, ek : IbEK, di : usize }
 ## A view's frame object and its element layout (flat for the frozen seed, #912). It has no length
 ## field: a view's length is its runtime `len` word.
@@ -8796,7 +8797,7 @@ ib_ek_eq := fn(x : IbEK, y : IbEK) -> bool {
   }
 }
 ## Is the element a pair of its own: a `str` (`ib_view_elem_in`) or another view (`ib_vel_mem`)?
-ib_vel_pair := fn(x : IbVEl) -> bool { ib_ek_eq(x.ek, IbEK.EkPair) }
+ib_vel_pair := fn(x : IbVEl) -> bool { ib_ek_pair(x.ek) }
 ## Is the element a struct or an enum?
 ib_vel_agg := fn(x : IbVEl) -> bool { ib_ek_eq(x.ek, IbEK.EkAgg) }
 ib_vobj_el := fn(w : IbVObj) -> IbVEl { IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di) }
@@ -10064,13 +10065,13 @@ ib_bx_arr_len := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ap :
 
 ## An aggregate-element array the builder lays out: `n` elements of the struct or enum `di` (named
 ## `[s, s+sn)`) of `size` bytes and alignment `align`, `stride` bytes apart. Flat for the frozen seed (#912).
-## `pr`: the elements are views, a `{ptr, len}` pair each (`[str; N]`), and `di` names nothing.
-IbAgArr := struct { n : usize, di : usize, s : usize, sn : usize, size : usize, align : usize, stride : usize, pr : bool }
+## `ek` is what an element is, as for a view (`IbVEl`): a pair is a view of its own (`[str; N]`), and `di` names nothing.
+IbAgArr := struct { n : usize, di : usize, s : usize, sn : usize, size : usize, align : usize, stride : usize, ek : IbEK }
 ## Where one lives: a base (a frame object, or a `ptr` vreg) and the byte offset of element 0 there.
-IbAgAt := struct { bk : OpndK, bv : i64, off : usize, n : usize, di : usize, s : usize, sn : usize, size : usize, align : usize, stride : usize, pr : bool }
+IbAgAt := struct { bk : OpndK, bv : i64, off : usize, n : usize, di : usize, s : usize, sn : usize, size : usize, align : usize, stride : usize, ek : IbEK }
 ib_agarr_at := fn(fr : FrameId, r : IbAgArr) -> IbAgAt { ib_agarr_at_base(OpndK.OkFrame, i64(usize(fr)), 0, r) }
 ib_agarr_at_base := fn(bk : OpndK, bv : i64, off : usize, r : IbAgArr) -> IbAgAt {
-  IbAgAt(bk = bk, bv = bv, off = off, n = r.n, di = r.di, s = r.s, sn = r.sn, size = r.size, align = r.align, stride = r.stride, pr = r.pr)
+  IbAgAt(bk = bk, bv = bv, off = off, n = r.n, di = r.di, s = r.s, sn = r.sn, size = r.size, align = r.align, stride = r.stride, ek = r.ek)
 }
 ## The address of `ap`'s element 0, as a `ptr` vreg.
 ib_agarr_addr := fn(bp : ptr(mut IbB), in out a : rt::Arena, ap : IbAgAt) -> VRegId {
@@ -10080,13 +10081,13 @@ ib_agarr_addr := fn(bp : ptr(mut IbB), in out a : rt::Arena, ap : IbAgAt) -> VRe
 }
 ## `ap` as a place, its element 0's (`ib_place_addr` gives the address of the whole run).
 ib_agarr_run := fn(ap : IbAgAt) -> IbPlace { IbPlace(bk = ap.bk, bv = ap.bv, di = ap.di, s = ap.s, n = ap.sn, off = ap.off) }
-ib_agarr_layout := fn(ap : IbAgAt) -> IbAgArr { IbAgArr(n = ap.n, di = ap.di, s = ap.s, sn = ap.sn, size = ap.size, align = ap.align, stride = ap.stride, pr = ap.pr) }
+ib_agarr_layout := fn(ap : IbAgAt) -> IbAgArr { IbAgArr(n = ap.n, di = ap.di, s = ap.s, sn = ap.sn, size = ap.size, align = ap.align, stride = ap.stride, ek = ap.ek) }
 ## The element type of `ap`.
 ib_agarr_el := fn(r : IbAgArr) -> IbSt { IbSt(di = r.di, s = r.s, n = r.sn, size = r.size, align = r.align) }
 ib_agat_el := fn(ap : IbAgAt) -> IbSt { IbSt(di = ap.di, s = ap.s, n = ap.sn, size = ap.size, align = ap.align) }
 ib_agarr_bytes := fn(r : IbAgArr) -> usize { r.n * r.stride }
 ## Two layouts describe the same array type (a copy between them is a whole-object copy).
-ib_agarr_same := fn(x : IbAgArr, y : IbAgArr) -> bool { x.n == y.n and x.di == y.di and x.stride == y.stride and x.size == y.size and x.pr == y.pr }
+ib_agarr_same := fn(x : IbAgArr, y : IbAgArr) -> bool { x.n == y.n and x.di == y.di and x.stride == y.stride and x.size == y.size and ib_ek_pair(x.ek) == ib_ek_pair(y.ek) }
 ## May an element of `ap`, the array `b` names, be written? An array parameter's only when it is `out` /
 ## `in out` (sema refuses the other; the builder never writes the copy), and never one in a view's element.
 ib_agarr_writable := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ap : IbAgAt) -> bool {
@@ -10118,7 +10119,7 @@ ib_agarr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize
   bv : IbB = deref(bp)
   fsp : IbSpan = ib_type_span_full(bv.src, es, en)
   if ib_spells_str(bv.src, fsp.s, fsp.n) {
-    return Option(IbAgArr).Some(IbAgArr(n = n, di = 0, s = fsp.s, sn = fsp.n, size = 16, align = 8, stride = 16, pr = true))
+    return Option(IbAgArr).Some(IbAgArr(n = n, di = 0, s = fsp.s, sn = fsp.n, size = 16, align = 8, stride = 16, ek = IbEK.EkPair))
   }
   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
   match so {
@@ -10136,7 +10137,7 @@ ib_agarr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize
       }
       stride : usize = lower_layout::round_up_to(sz, al)
       if stride != sz { return Option(IbAgArr).None }
-      return Option(IbAgArr).Some(IbAgArr(n = n, di = st.di, s = st.s, sn = st.n, size = sz, align = al, stride = stride, pr = false))
+      return Option(IbAgArr).Some(IbAgArr(n = n, di = st.di, s = st.s, sn = st.n, size = sz, align = al, stride = stride, ek = IbEK.EkAgg))
     }
     None => {}
   }
@@ -10208,7 +10209,7 @@ ib_agarr_index_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr
   gpo : Option(IbAgAt) = ib_deep_agarr(bp, a, gb)
   match gpo {
     Some(gp) => {
-      if gp.pr { return Option(IbPlace).None }
+      if ib_ek_pair(gp.ek) { return Option(IbPlace).None }
       x : IbIx = ib_index_below(bp, a, gp.n, gix)
       return ib_agarr_elem(bp, a, e, gp, x)
     }
@@ -10380,7 +10381,7 @@ ib_agarr_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), r : I
     Expr::ArrayLit(nel, eh) => {
       if nel != r.n { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
       st : IbSt = ib_agarr_el(r)
-      if not in_field and not r.pr and (ib_st_is_enum(bp, st) or ib_struct_padded(bp, a, st)) { ib_zero_obj(bp, a, fr, ib_agarr_bytes(r)) }
+      if not in_field and not ib_ek_pair(r.ek) and (ib_st_is_enum(bp, st) or ib_struct_padded(bp, a, st)) { ib_zero_obj(bp, a, fr, ib_agarr_bytes(r)) }
       mut g : Option(ptr(mut Arg)) = eh
       mut prev : Option(ptr(Expr)) = Option(ptr(Expr)).None
       mut i : usize = 0
@@ -10424,7 +10425,7 @@ ib_agarr_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : 
 }
 ## The value `v` of one element of such an array, in an object of its own or the one that holds it.
 ib_agarr_elem_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : IbAgArr) -> Option(FrameId) {
-  if r.pr {
+  if ib_ek_pair(r.ek) {
     wo : Option(IbVObj) = ib_view_value(bp, a, v, ib_pair_inner(bp, a, r.s, r.sn))
     match wo { Some(w) => { return Option(FrameId).Some(w.fr) }; None => { return Option(FrameId).None } }
   }
@@ -10434,7 +10435,7 @@ ib_agarr_elem_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)
 }
 ## The value `e` of one element of such an array, built at byte `off` of object `fr`.
 ib_agarr_elem_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), r : IbAgArr, fr : FrameId, off : usize) -> bool {
-  if r.pr { return ib_view_pair_into(bp, a, e, ib_pair_inner(bp, a, r.s, r.sn), fr, off) }
+  if ib_ek_pair(r.ek) { return ib_view_pair_into(bp, a, e, ib_pair_inner(bp, a, r.s, r.sn), fr, off) }
   ib_agg_into(bp, a, e, ib_agarr_el(r), fr, off)
 }
 ib_is_arr_lit := fn(v : ptr(Expr)) -> bool {
@@ -13209,7 +13210,7 @@ ib_bs_for_view_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
   pv := ib_load_field(bp, a, w.fr, ib_view_ptr_fld())
   nv := ib_load_field(bp, a, w.fr, ib_view_len_fld())
   if not scalar {
-    ib_bs_for_run(bp, a, ns, nl, nv, ib_for_mem_el(bp, a, pv, IbSt(di = w.di, s = w.es, n = w.en, size = w.stride, align = 8), ib_ek_eq(w.ek, IbEK.EkPair)), body)
+    ib_bs_for_run(bp, a, ns, nl, nv, ib_for_mem_el(bp, a, pv, IbSt(di = w.di, s = w.es, n = w.en, size = w.stride, align = 8), w.ek), body)
     return
   }
   ib_bs_for_run(bp, a, ns, nl, nv, ib_for_el(pv, w.ty, w.sg, w.stride), body)
@@ -13253,7 +13254,7 @@ ib_bs_for_arr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), 
     Some(gp) => {
       p := ib_agarr_addr(bp, a, gp)
       n := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(gp.n))
-      ib_bs_for_run(bp, a, ns, nl, n, ib_for_mem_el(bp, a, p, ib_agat_el(gp), gp.pr), body)
+      ib_bs_for_run(bp, a, ns, nl, n, ib_for_mem_el(bp, a, p, ib_agat_el(gp), gp.ek), body)
       return
     }
     None => {}
@@ -13278,18 +13279,18 @@ ib_for_bounds := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), 
 ## The element a `for` over a view or an array binds (#1622): element `i` of the run at `p`, `stride` bytes
 ## apart. A scalar one is loaded at `ty`; one of struct or enum type (`size != 0`, the type flat, #912) is
 ## copied into the object `fr`.
-## A pair element (`pr`) is bound as the view `[s, s+n)` spells.
-IbForEl := struct { p : VRegId, ty : Kty, sg : Sgn, stride : usize, fr : FrameId, di : usize, s : usize, n : usize, size : usize, align : usize, pr : bool }
+## A pair element (`ek`) is bound as the view `[s, s+n)` spells.
+IbForEl := struct { p : VRegId, ty : Kty, sg : Sgn, stride : usize, fr : FrameId, di : usize, s : usize, n : usize, size : usize, align : usize, ek : IbEK }
 ib_for_el := fn(p : VRegId, ty : Kty, sg : Sgn, stride : usize) -> IbForEl {
-  IbForEl(p = p, ty = ty, sg = sg, stride = stride, fr = FrameId(0), di = 0, s = 0, n = 0, size = 0, align = 0, pr = false)
+  IbForEl(p = p, ty = ty, sg = sg, stride = stride, fr = FrameId(0), di = 0, s = 0, n = 0, size = 0, align = 0, ek = IbEK.EkScalar)
 }
-## The element of a run of structs or enums of type `st`, or of views (`pr`, `st` spelling the view).
-ib_for_mem_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : VRegId, st : IbSt, pr : bool) -> IbForEl {
+## The element of a run of structs or enums of type `st`, or of views (`ek` a pair, `st` spelling the view).
+ib_for_mem_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : VRegId, st : IbSt, ek : IbEK) -> IbForEl {
   mut el := ib_for_el(p, Kty.KNone, Sgn.SgNone, st.size)
   el.s = st.s
   el.n = st.n
-  el.pr = pr
-  if not pr {
+  el.ek = ek
+  if not ib_ek_pair(ek) {
     el.fr = ib_new_obj(bp, a, st)
     el.di = st.di
     el.size = st.size
@@ -13324,7 +13325,7 @@ ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
       if fe.size != 0 {
         ib_copy_into(bp, a, fe.fr, oq, fe.size)
         ib_bind_agg(bp, a, ns, nl, fe.fr, IbSt(di = fe.di, s = fe.s, n = fe.n, size = fe.size, align = fe.align))
-      } else if fe.pr {
+      } else if ib_ek_pair(fe.ek) {
         ieo : Option(IbVEl) = ib_pair_inner(bp, a, fe.s, fe.n)
         match ieo { Some(ie) => { ib_bind_view_el(bp, a, ns, nl, ib_pair_at(bp, a, q), ie) }; None => {} }
       } else {

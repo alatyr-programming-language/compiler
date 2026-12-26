@@ -197,7 +197,7 @@ pub ib_pair_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -
   eo : Option(IbVEl) = ib_view_expr_el(bp, a, b)
   match eo { Some(el) => { if ib_vel_pair(el) { return ib_pair_inner(bp, a, el.es, el.en) }; return Option(IbVEl).None }; None => {} }
   ao : Option(IbAgArr) = ib_deep_agarr_ty(bp, a, b)
-  match ao { Some(r) => { if r.pr { return ib_pair_inner(bp, a, r.s, r.sn) } }; None => {} }
+  match ao { Some(r) => { if ib_ek_pair(r.ek) { return ib_pair_inner(bp, a, r.s, r.sn) } }; None => {} }
   Option(IbVEl).None
 }
 ## `b[i]` of a view or an array of views: the element's own pair, copied out under the bound check any index
@@ -300,7 +300,7 @@ pub ib_agarr_param_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : ast::P
   ro : Option(IbAgArr) = ib_agarr_of(bp, a, pm.pps, pm.ts, pm.tl)
   match ro {
     Some(r) => {
-      if r.pr or ib_el_word_image(bp, a, ib_agarr_el(r)) { return ro }
+      if ib_ek_pair(r.ek) or ib_el_word_image(bp, a, ib_agarr_el(r)) { return ro }
     }
     None => {}
   }
