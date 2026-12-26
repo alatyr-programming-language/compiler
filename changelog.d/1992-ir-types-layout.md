@@ -6,7 +6,10 @@
   literals or forwarded calls, word arrays as results, and tuples inside tuples.
 - **A fixed array returned through a function value is refused, not misread (#1992).** So is one returned by a
   generic instance at an array type, and by an `@inline` function in a caller the shared IR does not build: the
-  compiler names the call instead of answering a wrong value. Call a plain named function, or return a struct.
+  compiler names the call instead of answering a wrong value. Call a plain named function, or return a struct. A `[T; 1]` of a scalar through
+  a function value stays accepted.
+- **A discarded wide result no longer overwrites memory (#1992).** A call written as a statement whose result is a tuple
+  or an enum of eight words or more reads its own arguments.
 - **A slice's own words read right for every element type (#1992).** `s.ptr`, `ptr(s)`, `s.len = n`, `s.ptr = p` and
   the same through a struct field answer for slices of structs, enums, `str` and slices, where several of them gave a
   wrong value or crashed.

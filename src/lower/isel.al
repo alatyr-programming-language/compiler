@@ -2063,6 +2063,20 @@ sx_ar_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
   if fixed_array_return_span(src, d.ret_ts, d.ret_tl).n == 0 or ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl) == 0 { return false }
   fixed_array_byte_return_len_span(src, d.ret_ts, d.ret_tl) < 1 and not sx_own_copy(decls, src, d)
 }
+## The words of the fixed-array result that the IR-built function `di` writes through its caller's hidden pointer,
+## else 0: a legacy call that discards the result must still give it one.
+pub x86_array_ptr_words := fn(decls : ptr(rt::Vec), src : ptr(u8), di : i64) -> usize {
+  if di < 0 { return 0 }
+  match SX_AR {
+    Some(w) => {
+      if ir::wb_get(w, usize(di)) != 1 { return 0 }
+      d : Decl = deref(lower_ctx::decl_get(decls, usize(di)))
+      n := ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl)
+      if n <= 7 { 0 } else { n }
+    }
+    None => { 0 }
+  }
+}
 ## Whether the selector takes declaration `i` under label `lk`; the trial is rewound.
 sx_trial := fn(decls : ptr(rt::Vec), i : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), lk : SxLbl) -> bool {
   sa : rt::Arena = deref(mar)

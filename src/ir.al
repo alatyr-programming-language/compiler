@@ -552,6 +552,9 @@ pub IrFn := struct {
   ## IR-39 (#1786): the builder reached a struct with an array or aggregate field through a pointer or
   ## as a parameter (`fn_agg_field`).
   agg_field : bool,
+  ## #1992: whether the function steps a run of struct, enum or view elements, and whether a view of such a
+  ## run enters or leaves it (`build::views`); both together make it `agg_field`.
+  view_step : bool, view_cross : bool,
   ## #1992: the builder laid out a type that holds an `f32` (`fn_has_float`).
   f32_cell : bool,
   ## #1962: the builder bound a scalar `out` / `in out` parameter to the caller's address
@@ -744,7 +747,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, f32_cell = false, place_scalar = false, byte_param = false)
+             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false)
   deref(f) = nf
   f
 }
@@ -798,6 +801,8 @@ pub fn_set_deref_whole := fn(f : ptr(mut IrFn)) { deref(f).deref_whole = true }
 ## word, #1727), so their selectors leave such a function to the legacy emitter.
 pub fn_agg_field := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.agg_field }
 pub fn_set_agg_field := fn(f : ptr(mut IrFn)) { deref(f).agg_field = true }
+pub fn_set_view_step := fn(f : ptr(mut IrFn)) { deref(f).view_step = true; fv : IrFn = deref(f); if fv.view_cross { fn_set_agg_field(f) } }
+pub fn_set_view_cross := fn(f : ptr(mut IrFn)) { deref(f).view_cross = true; fv : IrFn = deref(f); if fv.view_step { fn_set_agg_field(f) } }
 pub fn_place_scalar := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.place_scalar }
 pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true }
 ## #2000: whether `f` receives a BYTE-tier struct parameter as the address of the caller's §6.1 image

@@ -589,7 +589,6 @@ aarch64	test/slice_variadic_enum8.al	run/133	#1201
 aarch64	test/slice_variadic_scalar8.al	run/133	#1201
 aarch64	test/slice_variadic_struct7.al	run/133	#1201
 aarch64	test/slice_view_local_annotated_range.al	run/133	#1288
-aarch64	test/slice_view_local_field.al	run/133	#1187
 aarch64	test/sort_conformance.al	assemble/1	#1207
 aarch64	test/sret_param_return.al	run/133	#1191
 aarch64	test/std_path.al	run/133	#1184
@@ -1250,7 +1249,6 @@ riscv64	test/slice_variadic_enum8.al	run/133	#1201
 riscv64	test/slice_variadic_scalar8.al	run/133	#1201
 riscv64	test/slice_variadic_struct7.al	run/133	#1201
 riscv64	test/slice_view_local_annotated_range.al	run/133	#1288
-riscv64	test/slice_view_local_field.al	run/133	#1187
 riscv64	test/sort_conformance.al	assemble/1	#1207
 riscv64	test/std_path.al	run/133	#1184
 riscv64	test/std_time.al	run/133	#1188
@@ -1908,7 +1906,6 @@ wasm	test/slice_variadic_enum8.al	run/134	#1201
 wasm	test/slice_variadic_scalar8.al	run/134	#1201
 wasm	test/slice_variadic_struct7.al	run/134	#1201
 wasm	test/slice_view_local_annotated_range.al	run/134	#1288
-wasm	test/slice_view_local_field.al	run/134	#1187
 wasm	test/sort_conformance.al	run/134	#1200
 wasm	test/std_path.al	run/134	#1184
 wasm	test/std_time.al	run/134	#1186
