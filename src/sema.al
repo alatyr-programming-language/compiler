@@ -7180,7 +7180,7 @@ sema_array_value_bad := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nlo
 ## Whether two type spans are CERTAINLY different types: fixed arrays whose literal lengths differ or
 ## whose elements certainly differ (recursively), or two different primitive scalar names. Any other
 ## pair (a named length, an alias, a function type, a struct) is not judged and answers false.
-sema_prim_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+pub sema_prim_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   w := str_at((src + s), n)
   w == "u8" or w == "i8" or w == "u16" or w == "i16" or w == "u32" or w == "i32" or w == "u64" or w == "i64"
     or w == "usize" or w == "isize" or w == "f32" or w == "f64" or w == "bool"

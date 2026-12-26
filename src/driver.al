@@ -855,6 +855,7 @@ d_local_type_span := fn(head : Option(ptr(mut Stmt)), cs : usize, cl : usize, de
 ## Is `[s,n)` a CAPTURE name (a free var: not a lambda param, not a body local, not a top-level decl,
 ## and not a PRELUDE namespace identifier `target`/`Arch`/`verify`/`Ordering` — those are comptime
 ## built-ins reached via `.` (`target.arch`, `Arch.x86_64`), NOT captured enclosing values).
+## #2570 — a primitive type's name is not one either: it is a type argument (`pick(u64, x)`).
 d_is_cap_name := fn(s : usize, n : usize, ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec)) -> bool {
   mut r := true
   if d_is_param(s, n, ph, na, src) { r = false }
@@ -865,6 +866,7 @@ d_is_cap_name := fn(s : usize, n : usize, ph : Option(ptr(mut Param)), na : ptr(
   if nm == "Arch" { r = false }
   if nm == "verify" { r = false }
   if nm == "Ordering" { r = false }
+  if nm == "str" or sema::sema_prim_name(src, s, n) { r = false }
   r
 }
 ## A `.field`/`[index]` access on a captured var proves the capture is a NON-SCALAR (struct/enum). If
