@@ -9925,6 +9925,32 @@ EOF
   check_ir_took ir_inst_view at0__u64 at0__ir_inst_view__Pt at0__str last__u64 count__u64 count__ir_inst_view__Pt same__u64 same__ir_inst_view__Pt tail__u64 tail__str pass__u64 sum words pts strs main
   ir_cross ir_inst_view 42 odd far sum
   ir_cross ir_inst_view 42 words strs
+  ## The fields of such a view: a function the shared IR refused for them got a wrong legacy body.
+  cat > "$d/ir_inst_view_field.al" <<'EOF'
+## Stdlib appendix: `Slice(T)` is `struct { ptr : ptr(T), len : usize }`, so a view's fields are read and stored.
+Pt := struct { a : u64, b : u64 }
+same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
+fst := fn(T : type, s : Slice(T)) -> T { w := deref(s.ptr); w }
+at_str := fn(s : Slice(str)) -> u64 { q := same(str, s); w := deref(q.ptr); u64(w.len) }
+at_f64 := fn(s : Slice(f64)) -> u64 { q := same(f64, s); w := deref(q.ptr); u64(w) }
+at_pt := fn(s : Slice(Pt)) -> u64 { p := fst(Pt, s); p.a * 10 + p.b }
+cut := fn(s : Slice(str)) -> u64 { mut q := same(str, s); q.len = 1; u64(q.len) + 4 }
+main := fn() -> u64 {
+  mut a : [str; 2] = ["abcd", "xy"]
+  mut f : [f64; 2] = [7.0, 5.0]
+  mut p : [Pt; 2] = [Pt(a = 4, b = 2), Pt(a = 7, b = 8)]
+  if at_str(a[0..2]) != 4 { return 1 }
+  if at_f64(f[0..2]) != 7 { return 2 }
+  if at_pt(p[0..2]) != 42 { return 3 }
+  mut u : [u64; 2] = [9, 8]
+  if fst(u64, u[0..2]) != 9 { return 4 }
+  if cut(a[0..2]) != 5 { return 5 }
+  42
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_field 42
+  check_ir_took ir_inst_view_field fst__u64 fst__ir_inst_view_field__Pt same__str same__f64 at_str at_f64 at_pt cut main
 }
 ptr_type_argument_held_test() {
   local d="$T/ptr_type_argument_held_test" f sel
