@@ -4964,6 +4964,8 @@ p_place_val := fn(in out pc : PC, place : ptr(Expr)) -> ptr(mut Expr) {
 ## deleting the group arm is refused with `check: type mismatch at line <n> in parser`.
 defer_expr_try := fn(e : ptr(Expr)) -> bool {
   mut res := false
+  ## null-ok: a valueless `return` and an iterable `for` carry a null expression (ast.al).
+  if unchecked bitcast(usize, e) == 0 { return res }
   match deref(e) {
     Expr::Try(inner) => { res = true }
     Expr::Bin(op, l, r) => { if defer_expr_try(l) or defer_expr_try(r) { res = true } }
