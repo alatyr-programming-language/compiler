@@ -9,6 +9,8 @@
 # helpers that synthesize or pick a callee by a literal name and fails when one names something
 # `ap_synth_name` lacks. It sees those helpers' shapes only: a brand-new helper is a reviewer's catch,
 # and its first use should be added to the patterns below.
+# `sema::sema_lib_reach` reads the same list: a library declaration the compiler calls without a spelling must
+# be walked for its records.
 #
 #   scripts/ir_ap_names_check.sh [ROOT]     check the tree at ROOT (default: this repository)
 #   scripts/ir_ap_names_check.sh --self-test
@@ -32,7 +34,7 @@ extract_used() {
 
 # One function's body in src/ir.al, from its `NAME := fn` line to the first `}` at column 0.
 fn_body() {
-  awk -v f="$2" '$0 ~ "^" f " := fn" {on=1} on{print} on && /^}/{exit}' "$1"/src/ir.al
+  awk -v f="$2" '$0 ~ "^(pub )?" f " := fn" {on=1} on{print} on && /^}/{exit}' "$1"/src/ir.al
 }
 
 # The names `ap_synth_name` holds: its own `nm == "…"` tests, plus `ap_defer_marker`'s, but those only
@@ -42,7 +44,7 @@ extract_listed() {
   synth="$(fn_body "$1" ap_synth_name)"
   {
     echo "$synth"
-    if echo "$synth" | grep -v '^ap_synth_name := fn' | grep -qE '(^|[^A-Za-z0-9_])ap_defer_marker\('; then
+    if echo "$synth" | grep -vE '^(pub )?ap_synth_name := fn' | grep -qE '(^|[^A-Za-z0-9_])ap_defer_marker\('; then
       fn_body "$1" ap_defer_marker
     fi
   } | grep -oE 'nm == "[A-Za-z_][A-Za-z0-9_]*"' | grep -oE '"[^"]*"' | tr -d '"' | sort -u
