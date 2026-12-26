@@ -7851,7 +7851,42 @@ main := fn() -> u64 {
   v : u64 = 2
   g(40).expect("p") + conv(u64, v)
 }'
-  for n in plain views nested scoped root unrelated unrelated_x86; do
+  ## `v.f()` is `f(v)` (Modules §2), so a method call finds its function by scope and not in the module of the
+  ## receiver's type: `m`'s functions are reached by their path, or through an alias `main` binds
+  _aob_recv='pub size := fn(p : P) -> u64 { p.a }
+pub align := fn(p : P) -> u64 { p.a }
+pub len := fn(p : P) -> u64 { p.a }
+pub expect := fn(p : P) -> u64 { p.a }
+pub shl := fn(p : P, n : u64) -> u64 { p.a + n }
+pub raise := fn(p : P, n : u64) -> u64 { p.a + n }'
+  ## (`shl := m::shl` traps on the twins beside `m::i::shl`, as any name both declare does: #2348)
+  _aob_pkg receiver "" "$_aob_recv" 'size := m::size
+shl := m::raise
+main := fn() -> u64 {
+  v := m::P(a = 42, b = 1)
+  if m::size(v) != 42 { return 1 }
+  if m::align(v) != 42 { return 2 }
+  if m::len(v) != 42 { return 3 }
+  if m::expect(v) != 42 { return 4 }
+  if m::shl(v, 1) != 43 { return 5 }
+  if v.shl(1) != 43 { return 6 }
+  if shl(v, 2) != 44 { return 7 }
+  v.size()
+}'
+  ## with no such binding the prelude's function resolves the call alone, and takes no struct: refused at the
+  ## call, never the shifted first word (84)
+  for n in 'v.shl(1)' 'shl(v, 1)' 'v.rotr(1)' 'v.size()' 'align(v)'; do
+    _aob_pkg refused "" "$_aob_recv" "main := fn() -> u64 {
+  v := m::P(a = 42, b = 1)
+  $n
+}"
+    if "$CC" check "$d/refused/package.al" >/dev/null 2>"$d/refused.err"; then
+      echo "FAIL alias_over_builtin: check accepts $n, the prelude's function over a struct"; bad=1
+    elif ! grep -q 'at line 3 in main' "$d/refused.err"; then
+      echo "FAIL alias_over_builtin: $n is not refused at its line"; head -4 "$d/refused.err" | sed 's/^/     /'; bad=1
+    fi
+  done
+  for n in plain views nested scoped root unrelated unrelated_x86 receiver; do
     if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
       echo "FAIL alias_over_builtin: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
     fi
@@ -7871,7 +7906,7 @@ main := fn() -> u64 { shl(40, 2) }'
   ## `scoped` and `unrelated_x86`: a generic `conv` and `expect` trap there alone.
   _aob_gas() { # verb, tool prefix, qemu
     command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
-    for n in plain nested unrelated; do
+    for n in plain nested unrelated receiver; do
       "$CC" "$1" "$d/$n/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
         "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL alias_over_builtin: $n($1) emit/as/ld"; bad=1; continue; }
       _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
@@ -7881,8 +7916,9 @@ main := fn() -> u64 { shl(40, 2) }'
   _aob_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
   _aob_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
   unset -f _aob_gas _aob_pkg
+  unset _aob_recv
   if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
-    for n in plain nested unrelated; do
+    for n in plain nested unrelated receiver; do
       if "$CC" wat "$d/$n/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
         _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
         [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n(wat) got $got want 42"; bad=1; }
@@ -11834,6 +11870,9 @@ check_alias_over_builtin
 ## #2285, #1719: the call is judged by the parameters of the function the alias names, as for a declared one.
 ## NON-VACUOUS: `0c5b78f8` accepts it and runs the built-in shift.
 check_build_located issue2285_alias_over_intrinsic_neg 8 "type mismatch"
+check_build_located issue2285_shift_operand_neg 6 "type mismatch"
+check_build_located issue2285_rotate_array_neg 5 "type mismatch"
+check_build_located issue2285_shift_float_neg 5 "type mismatch"
 root_package_test issue1734_qualified_callee_agg_result "T _start" "T main__main" "T m__mk" "T m__weigh"
 ## #1737 / Modules §3, Types §4.1 — a struct's field types are its declaring module's, when the caller
 ## declares a same-named type; the control has no collision. NON-VACUOUS: 0 on `b74089f3` (x86_64).

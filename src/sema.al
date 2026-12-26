@@ -6593,6 +6593,56 @@ sema_decl_args_unproven := fn(ph : Option(ptr(mut Param)), e : ptr(Expr), cs : u
   }
   cs
 }
+## #2285 / Types §3.2 (OP-6) — the prelude's `shl`, `shr`, `rotl` and `rotr` take a `bitsN` or an integer and
+## a `usize` count. An aggregate, a `str`, an array, a view or a float is an operand of none of them, and the
+## lowering shifted its first word: `shl(v, 1)` of a struct answered 84 for a first field of 42. Asked after the
+## arguments are checked, of a call that reaches the prelude's function. Only a type sema KNOWS is refused.
+## The answer is the span to report (the callee's when the operand has none), and 0 when the call stands.
+sema_prelude_shift_bad := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize, a : ptr(mut rt::Arena)) -> usize {
+  if expr_call_arity(e) != 2 { return 0 }
+  nm := lower_layout::intrinsic_callee(decls, src, cs, cl)
+  if not (nm == "shl" or nm == "shr" or nm == "rotl" or nm == "rotr") { return 0 }
+  mut ag : Option(ptr(mut Arg)) = expr_call_args_head(e)
+  loop {
+    match ag {
+      Some(agq) => {
+        ca := deref(arg_p(agq))
+        if sema_no_shift_operand(ca.e, decls, upto, src, locals, nloc) {
+          bs := s_of(ca.e, a)
+          if bs == 0 { return cs }
+          return bs
+        }
+        ag = ca.next
+      }
+      None => { return 0 }
+    }
+  }
+  0
+}
+## Is `v` KNOWN to have a type no shift or rotation takes: a struct, an enum, a tuple, a `str`, an array, a view
+## or a float? Judged by the value class and the type spelling sema recorded for it, then by the checker's own
+## record of an aggregate local.
+sema_no_shift_operand := fn(v : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : ptr(u8), locals : ptr(LVec), nloc : usize) -> bool {
+  va : Ty = value_agg_ty(v, decls, upto, src, locals, nloc)
+  if kind_is_struct(va.kind) or kind_is_enum(va.kind) { return true }
+  if sema_is_float_lit(v) { return true }
+  vt : ir::VTy = sema_sty_get(v)
+  vc : ir::VCls = vt.cls
+  match vc {
+    VcFloat => { return true }
+    VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => {}
+  }
+  asp : ir::TySpell = sema_spell_norm(sema_arg_spell(v), decls, src)
+  if not sema_spell_known(asp) { return false }
+  if ir::spell_bytes_view(asp) or ir::spell_array(asp) or sema_spell_is_view(asp, src) { return true }
+  if not sema_spell_text(asp) { return false }
+  if is_builtin_scalar_name(src, asp.s, asp.n) { return false }
+  ## a written array `[T; N]`, view `[T]` or tuple `(A, B)`, and `str`
+  hd := str_at((src + asp.s), 1)
+  if hd == "[" or hd == "(" or str_at((src + asp.s), asp.n) == "str" { return true }
+  st : Ty = resolve_ty(src, asp.s, asp.n, decls, upto)
+  kind_is_struct(st.kind) or kind_is_enum(st.kind)
+}
 ## The spelling an argument is judged by: the one sema recorded for it, else, through an `unchecked`
 ## grant and a byte offset `p + n` / `p - n`, the pointer's own (Memory §4.5, MEM-17: the sum has `p`'s
 ## type). An offset whose right operand is a pointer too is refused by `sema_ptr_arith_err`, not here.
@@ -14874,6 +14924,11 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       if qprog {
         pib := sema_program_intrinsic_call_bad(e, qcs, qcl, decls, src, a)
         if pib != 0 { pe := Result(Ty, CheckErr).Err(mismatch_err(pib, 0)); return pe }
+      }
+      ## #2285 — the prelude's shifts and rotations of a value they do not take (`sema_prelude_shift_bad`)
+      if not qprog and not qloc and not ecallee_is(qcs) {
+        shb := sema_prelude_shift_bad(e, qcs, qcl, decls, upto, src, locals, nloc, a)
+        if shb != 0 { she := Result(Ty, CheckErr).Err(mismatch_err(shb, 0)); return she }
       }
       if qov { Result(Ty, CheckErr).Ok(Ty(kind = TyKind.TyUnknown, ns = 0, nl = 0)) }
       else { Result(Ty, CheckErr).Ok(callee_ret_ty(decls, upto, src, qcs, qcl)) }
