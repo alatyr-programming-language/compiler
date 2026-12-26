@@ -10721,17 +10721,28 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
 ## (#1994). Any other operand — a value, an array or view — is outside 3a. The result is sema's record of the call.
 ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q : LayoutQ, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   a0 := deref(arg_at(ah, "argument list ended early"))
-  ae : ptr(Expr) = a0.e
+  bo : Option(usize) = ib_layout_bytes(bp, a, a0.e, q)
+  match bo {
+    Some(bytes) => {
+      k := ib_int_ty(bp, e)?
+      c := ib_konst(bp, a, k, i64(bytes))
+      return Option(VRegId).Some(c)
+    }
+    None => {}
+  }
+  ib_no_call(bp, e, Construct.ECallLayoutQ)
+}
+## The bytes `size(ae)` / `align(ae)` answers, when `ae` names a type as above. Asking emits nothing.
+ib_layout_bytes := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr), q : LayoutQ) -> Option(usize) {
   match deref(ae) {
     Expr::Var(s, n) => {
-      bd : IbBind = ib_lookup(bp, s, n)
-      match bd { BdNone => {}; BdRef(rv, rsd, rts, rtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdVal(v, vts, vtn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdAgg(fr, sd, ts, tn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMem(mf, mns) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdMemRef(mrv, mrn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArr(af, ats, atn) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdView(wf, wes, wen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdStr(sf) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrI(xf, xn, xes, xen) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }; BdArrRef(qv, qn, qes, qel) => { return ib_no_call(bp, e, Construct.ECallLayoutQ) } }
+      if ib_bound(bp, s, n) { return Option(usize).None }
       src := ib_b_src(bp)
       mut bytes : usize = 0
       ## `size(T)` in an instance asks for the argument `T` is bound to (#1994).
       wo : Option(IbSpan) = ib_sp(bp, a, s, n)
       mut w := IbSpan(s = s, n = n)
-      match wo { Some(w0) => { w = w0 }; None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) } }
+      match wo { Some(w0) => { w = w0 }; None => { return Option(usize).None } }
       ko : Option(IbKS) = ib_name_ks(src, w.s, w.n)
       match ko {
         Some(k) => {
@@ -10746,20 +10757,18 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
           if ib_targ_str(ib_b_decls(bp), src, w.s, w.n) { sto = Option(IbSt).Some(ib_view_st()) } else { sto = ib_agg_named(bp, a, s, n) }
           match sto {
             Some(st) => { match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } } }
-            None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
+            None => { return Option(usize).None }
           }
         }
       }
-      k := ib_int_ty(bp, e)?
-      c := ib_konst(bp, a, k, i64(bytes))
-      return Option(VRegId).Some(c)
+      return Option(usize).Some(bytes)
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
-  ib_no_call(bp, e, Construct.ECallLayoutQ)
+  Option(usize).None
 }
 
 ## ── statements ──
@@ -11501,15 +11510,17 @@ ib_bs_selected := fn(bp : ptr(mut IbB), in out a : rt::Arena, b0 : Option(ptr(mu
   if tail { ib_bs_tail_block(bp, a, b) } else { ib_bs_block(bp, a, b) }
 }
 ib_bs_comp_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), c : ptr(Expr), th : Option(ptr(mut Stmt)), el : Option(ptr(mut Stmt)), tail : bool) {
-  mut sel : Option(bool) = Option(bool).None
-  if ib_is_verify_checked(ib_b_src(bp), c) { if not ib_in_convert(bp) { sel = Option(bool).Some(not ib_b_unch(bp)) } } else { sel = ib_ct_cond(bp, a, c) }
+  sel : Option(bool) = ib_ct_cond(bp, a, c)
   match sel {
     Some(yes) => { if yes { ib_bs_selected(bp, a, th, tail) } else { ib_bs_selected(bp, a, el, tail) } }
     None => { ib_refuse_stmt(bp, h, NyWhy.NwOutside) }
   }
 }
-## A `comptime if` condition the builder folds: a kind test `match typeinfo(X) { <Kind>(_) => true; _ =>
-## false }` (either polarity), and `not`, `and`, `or` over such tests.
+## A `comptime if` condition the builder folds (Comptime §9.1): `verify.checked`; a `build.*` flag or a
+## `target.*` facet, by the emitters' own readers (`lower::ctfold`); a kind test `match typeinfo(X) {
+## <Kind>(_) => true; _ => false }` (either polarity); a comparison of two types or of two comptime
+## integers (`ib_ct_cmp`); a `bool` module constant; and `not`, `and`, `or` over them. A `false` operand
+## decides an `and`, a `true` one an `or`, whatever the other is.
 ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Option(bool) {
   match deref(c) {
     Expr::Bin(op, l, r) => {
@@ -11518,9 +11529,15 @@ ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Opti
         Some(b) => {
           match b {
             BNot => { lv := ib_ct_cond(bp, a, l)?; return Option(bool).Some(not lv) }
-            BAnd => { lv := ib_ct_cond(bp, a, l)?; rv := ib_ct_cond(bp, a, r)?; return Option(bool).Some(lv and rv) }
-            BOr => { lv := ib_ct_cond(bp, a, l)?; rv := ib_ct_cond(bp, a, r)?; return Option(bool).Some(lv or rv) }
-            BAdd | BSub | BMul | BDiv | BRem | BBand | BBor | BBxor | BEq | BNe | BLt | BGt | BLe | BGe => {}
+            BAnd => { return ib_ct_both(bp, a, l, r, false) }
+            BOr => { return ib_ct_both(bp, a, l, r, true) }
+            BEq => { return ib_ct_eq(bp, a, c, l, r, false) }
+            BNe => { return ib_ct_eq(bp, a, c, l, r, true) }
+            BLt => { return ib_ct_less(bp, a, l, r, false) }
+            BGe => { return ib_ct_less(bp, a, l, r, true) }
+            BGt => { return ib_ct_less(bp, a, r, l, false) }
+            BLe => { return ib_ct_less(bp, a, r, l, true) }
+            BAdd | BSub | BMul | BDiv | BRem | BBand | BBor | BBxor => {}
           }
         }
         None => {}
@@ -11537,10 +11554,120 @@ ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> Opti
         None => {}
       }
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Call | Expr::StructLit | Expr::Field
+    Expr::BoolLit(v) => { return Option(bool).Some(v != 0) }
+    Expr::Unchecked(x) => { return ib_ct_cond(bp, a, x) }
+    Expr::Field(b, fs, fl) => {
+      src := ib_b_src(bp)
+      if ib_is_verify_checked(src, c) {
+        if ib_in_convert(bp) { return Option(bool).None }
+        return Option(bool).Some(not ib_b_unch(bp))
+      }
+      return ib_ct_fact(lower::ctfold::closed_cond_fold(c, src))
+    }
+    Expr::Var(s, n) => {
+      vo : Option(ptr(Expr)) = ib_ct_const(bp, s, n)
+      match vo { Some(v) => { return ib_ct_const_cond(bp, a, v) }; None => {} }
+    }
+    Expr::Num | Expr::If | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  Option(bool).None
+}
+## A fold's answer, 1 / 0 or -1 for not known, as the builder's.
+ib_ct_fact := fn(v : i64) -> Option(bool) {
+  if v == 1 { return Option(bool).Some(true) }
+  if v == 0 { return Option(bool).Some(false) }
+  Option(bool).None
+}
+## `l and r` (`any` false) or `l or r` (`any` true): an operand equal to `any` decides it.
+ib_ct_both := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr), r : ptr(Expr), any : bool) -> Option(bool) {
+  lo : Option(bool) = ib_ct_cond(bp, a, l)
+  ro : Option(bool) = ib_ct_cond(bp, a, r)
+  mut known : usize = 0
+  match lo { Some(x) => { if x == any { return Option(bool).Some(any) }; known = known + 1 }; None => {} }
+  match ro { Some(y) => { if y == any { return Option(bool).Some(any) }; known = known + 1 }; None => {} }
+  if known == 2 { return Option(bool).Some(not any) }
+  Option(bool).None
+}
+## `l == r`, or `l != r` with `neg`: a `build.*` or `target.*` fact, two type names, or two comptime integers.
+ib_ct_eq := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), l : ptr(Expr), r : ptr(Expr), neg : bool) -> Option(bool) {
+  src := ib_b_src(bp)
+  bo : Option(bool) = ib_ct_fact(lower::ctfold::closed_cond_fold(c, src))
+  match bo { Some(x) => { return bo }; None => {} }
+  mut eo : Option(bool) = ib_ct_fact(lower::ctfold::target_facet_eq(l, r, src))
+  match eo { Some(x) => {}; None => { eo = ib_ct_same_type(bp, l, r) } }
+  match eo { Some(x) => { return Option(bool).Some(x != neg) }; None => {} }
+  x := ib_ct_int(bp, a, l)?
+  y := ib_ct_int(bp, a, r)?
+  Option(bool).Some((x == y) != neg)
+}
+## Whether two type names are the same type (Comptime §4.1). Each is a scalar's own name or the only
+## declaration of its name, so equal names are equal types; a qualified name or one with arguments is not
+## compared.
+ib_ct_same_type := fn(bp : ptr(mut IbB), l : ptr(Expr), r : ptr(Expr)) -> Option(bool) {
+  src := ib_b_src(bp)
+  ln := lower_ctx::var_name_span(l)
+  rn := lower_ctx::var_name_span(r)
+  if ln.n == 0 or rn.n == 0 or ib_bound(bp, ln.s, ln.n) or ib_bound(bp, rn.s, rn.n) { return Option(bool).None }
+  lt : IbSpan = ib_ct_type(bp, IbSpan(s = ln.s, n = ln.n))?
+  rt0 : IbSpan = ib_ct_type(bp, IbSpan(s = rn.s, n = rn.n))?
+  if not ib_ct_plain_name(src, lt) or not ib_ct_plain_name(src, rt0) { return Option(bool).None }
+  Option(bool).Some(streq(src, lt.s, lt.n, rt0.s, rt0.n))
+}
+## Whether the type spelling `x` is one identifier.
+ib_ct_plain_name := fn(src : ptr(u8), x : IbSpan) -> bool {
+  mut i : usize = 0
+  while i < x.n {
+    c := str_at((src + x.s + i), 1)
+    if c == ":" or c == "(" or c == "[" or c == " " { return false }
+    i = i + 1
+  }
+  true
+}
+## `l < r`, or `l >= r` with `neg`, over comptime integers, in the order of the type sema recorded for them.
+## Without a record a negative pattern has no order.
+ib_ct_less := fn(bp : ptr(mut IbB), in out a : rt::Arena, l : ptr(Expr), r : ptr(Expr), neg : bool) -> Option(bool) {
+  x := ib_ct_int(bp, a, l)?
+  y := ib_ct_int(bp, a, r)?
+  w : Option(str) = lower_layout::ct_range_w(l, r)
+  match w { Some(t) => {}; None => { if x < 0 or y < 0 { return Option(bool).None } } }
+  Option(bool).Some((lower_layout::ct_range_count(x, y, w) != 0) != neg)
+}
+## A comptime integer of a condition: what a range's bound may be, or `size(T)` / `align(T)` (Types §6).
+ib_ct_int := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(i64) {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      nm := lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl)
+      if na != 1 { return Option(i64).None }
+      a0 := deref(arg_at(ah, "argument list ended early"))
+      qo : Option(LayoutQ) = ib_layout_q_of(nm)
+      mut no : Option(usize) = Option(usize).None
+      match qo { Some(q) => { no = ib_layout_bytes(bp, a, a0.e, q) }; None => {} }
+      match no { Some(n) => { return Option(i64).Some(i64(n)) }; None => { return Option(i64).None } }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
+  }
+  ib_ct_bound(bp, a, e)
+}
+## A module constant's value as a condition: a literal, `not`, or a fact or comparison that names nothing
+## of the function, so it is read here as where it is written.
+ib_ct_const_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) -> Option(bool) {
+  match deref(v) {
+    Expr::BoolLit(x) => { return Option(bool).Some(x != 0) }
+    Expr::Bin(op, l, r) => {
+      if parser::expr_is_num(l) and parser::expr_is_num(r) { return ib_ct_cond(bp, a, v) }
+      src := ib_b_src(bp)
+      eo : Option(bool) = ib_ct_fact(lower::ctfold::target_facet_eq(l, r, src))
+      match eo { Some(x) => { return ib_ct_cond(bp, a, v) }; None => {} }
+    }
+    Expr::Num | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
   }
   Option(bool).None
 }
@@ -11788,7 +11915,13 @@ ib_ct_owner := fn(e : ptr(Expr)) -> ptr(Expr) {
 }
 ## Whether `[s, s+n)` names one module constant, whose own value is such an expression too.
 ib_ct_const_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, hops : usize) -> bool {
-  if hops >= IB_CT_HOPS or ib_bound(bp, s, n) { return false }
+  if hops >= IB_CT_HOPS { return false }
+  vo : Option(ptr(Expr)) = ib_ct_const(bp, s, n)
+  match vo { Some(v) => { ib_ct_bound_ok(bp, a, v, hops + 1) }; None => { false } }
+}
+## The value of the module constant `[s, s+n)`: the only declaration of its name, not `mut`, that no local hides.
+ib_ct_const := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(ptr(Expr)) {
+  if ib_bound(bp, s, n) { return Option(ptr(Expr)).None }
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
   mut at : Option(usize) = Option(usize).None
@@ -11796,7 +11929,7 @@ ib_ct_const_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usi
   while i < rt::vec_len(deref(decls)) {
     d : Decl = deref(ib_decl_ptr(decls, i))
     if streq(src, d.name_start, d.name_len, s, n) {
-      match at { Some(j) => { return false }; None => {} }
+      match at { Some(j) => { return Option(ptr(Expr)).None }; None => {} }
       at = Option(usize).Some(i)
     }
     i = i + 1
@@ -11804,11 +11937,12 @@ ib_ct_const_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usi
   match at {
     Some(j) => {
       d : Decl = deref(ib_decl_ptr(decls, j))
-      if d.kind != lower_layout::DECL_KIND_VALUE or d.is_fn or not expr_present(d.value) { return false }
-      ib_ct_bound_ok(bp, a, d.value, hops + 1)
+      if d.kind != lower_layout::DECL_KIND_VALUE or d.is_fn or not expr_present(d.value) or ast::local_is_mut(src, d.name_start) { return Option(ptr(Expr)).None }
+      return Option(ptr(Expr)).Some(d.value)
     }
-    None => { false }
+    None => {}
   }
+  Option(ptr(Expr)).None
 }
 IB_CT_HOPS : usize = 16
 ## Whether a local or a parameter is named `[s, s+n)` here.
@@ -12134,9 +12268,11 @@ ib_bs_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
       ko : Option(IbKS) = ib_vty_ks(sty_get_cur(e))
       match ko { Some(k) => { v : Option(VRegId) = ib_bx(bp, a, e) }; None => { ib_bs_if_expr(bp, a, c, t, x) } }
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+    ## A discarded literal does nothing, and no context gives it a type to build it at.
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit => {}
+    Expr::Var | Expr::Bin | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { v : Option(VRegId) = ib_bx(bp, a, e) }
   }
 }
