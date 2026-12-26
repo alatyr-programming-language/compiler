@@ -21242,6 +21242,8 @@ ir_a64_instances_held_test
 run_a64_ir ir_a64_own_start 42
 ## a short function with a float, after a longer one was selected
 check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
+## calls by argument names, rewritten before the instances are collected
+run_a64_ir ir_a64_named_calls 42
 check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42

@@ -7933,9 +7933,13 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## program would index THIS tree's `decls` with another tree's `gi` — a wrong decl, or a crash.
   sic := sema::set_insts_clear()
   ## The IR-only emission has no private list: it emits mono's instances, each built in the record context
-  ## sema's per-instance walk fills, so it collects the set and hands it over. A call the desugars below
-  ## create is not in the list: an instance only such a call names is refused at that call.
+  ## sema's per-instance walk fills, so it collects the set and hands it over. It runs the desugars first,
+  ## as the x86_64 build does: the list then holds what the calls they create name, and sema types the
+  ## nodes they add.
   if D_A64_IR {
+    d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+    d_desugar_iter_for(decls, ptr(na), srcb)
+    d_desugar_index_ops(decls, ptr(na), srcb)
     lower::collect_program(ptr(decls), base, ptr(na), na)
     io := lower::mono_insts_opt()
     match io { Some(iv) => { sih := sema::set_insts(iv) }; None => {} }
@@ -7957,9 +7961,11 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## Match the ordinary compile paths: lift parsed local lambdas before any lowering-side
   ## normalization or backend emission. This multi-file path previously passed Expr::Lambda
   ## through unchanged, while compile/compile_program/compile_files_mode all lift exactly once.
-  d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-  d_desugar_iter_for(decls, ptr(na), srcb)
-  d_desugar_index_ops(decls, ptr(na), srcb)
+  if not D_A64_IR {
+    d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
+    d_desugar_iter_for(decls, ptr(na), srcb)
+    d_desugar_index_ops(decls, ptr(na), srcb)
+  }
   ## §5.1 fill omitted trailing parameter-defaults (same filler the x86_64 emit runs) so defaults are
   ## uniform across backends. No-op for a program with no defaults.
   lower::fill_program(ptr(decls), srcb, ptr(na))
