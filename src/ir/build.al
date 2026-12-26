@@ -30,6 +30,7 @@ streq := lower_ctx::streq
 ## #1992: `compiles(…)` and `resolves(…)` as a condition, a child module.
 (cq_answer) := ctquery
 (wy_expr, wy_stmt) := why
+vs_store := view_store::vs_store
 (dp_agarr_global, dp_arr_at, dp_arr_field, dp_field_type, dp_global_assign, dp_image, dp_is_str_field, dp_own, dp_store_str, dp_str_field) := deep
 
 ## A kernel type with its signedness: what a value of the subset is.
@@ -9945,6 +9946,7 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
   if ib_bs_agarr_index_assign(bp, a, b, ix, v) { return }
   if ib_bs_fcell_assign(bp, a, b, ix, v) { return }
   if ib_bs_tup_assign(bp, a, b, ix, v) { return }
+  if vs_store(bp, a, b, ix, v) { return }
   dao : Option(IbArrAt) = dp_arr_at(bp, a, b)
   match dao { Some(da) => { ib_bs_arr_store(bp, a, da, ix, v); return }; None => { if ib_b_failed(bp) { return } } }
   if ib_bs_index_global(bp, a, h, b, ix, v) { return }
