@@ -4677,18 +4677,6 @@ agg_alloc := fn(cx : ptr(LCtx)) -> i64 {
   ## emit_*_assign writes word w at `base - w` and emit_agg_base_addr(base) yields word 0 (lowest addr).
   off + cx.agg_w - 1
 }
-## A block of `words` words, which may be wider than one slice of the pool: adjacent slices, and the word-0 slot of
-## the whole.
-agg_alloc_words := fn(cx : ptr(LCtx), words : usize) -> i64 {
-  if cx.agg_w <= 0 { panic("selfhost: a discarded result of more than 7 words needs the aggregate-value temp pool, which this function does not have") }
-  mut base := agg_alloc(cx)
-  mut got := cx.agg_w
-  while got < i64(words) {
-    base = agg_alloc(cx)
-    got += cx.agg_w
-  }
-  base
-}
 
 ## Types §7 — is the call ARGUMENT `e` a two-word `{ptr, len}` VIEW VALUE with no addressable home
 ## of its own, so `emit_arg` must materialize its pair into a temp block before passing it by
