@@ -1405,8 +1405,54 @@ pub neg_zero_is := fn(p : ptr(Expr)) -> bool {
   ## unchecked-ok: the node's address is the set's key, as in `neg_zero_mark`.
   zero and neg_zero_has(unchecked bitcast(usize, p))
 }
-## Forget every entry. Called wherever the driver rewinds the AST arena for a re-parse.
-pub neg_zero_reset := fn() { NEGZ_N = 0 }
+## Forget every entry, and every `char` literal below. Called wherever the driver rewinds the AST arena for a
+## re-parse.
+pub neg_zero_reset := fn() {
+  NEGZ_N = 0
+  CHARL_N = 0
+}
+
+## ── CHAR LITERAL SET (#2502) ────────────────────────────────────────────────────────────────────────
+## The parser builds a `char` literal as `Num(codepoint, 0, 0)`, and a number the compiler makes (a folded
+## constant, a range variable's value, a tuple index) has that shape too. The parser records the address of
+## each literal here, as the zero of a negation above, and `parser::clone_expr` records its copy. Forgotten at
+## every AST-arena rewind with that set (`neg_zero_reset`). A missing entry makes a `char` literal read as
+## the number that holds it. One word per entry in an `rt` word table, grown with the program (#801).
+mut CHARL_BASE : rt::WTab = rt::WTab(0)
+mut CHARL_CAP : rt::Words = rt::Words(0)
+mut CHARL_N : usize = 0
+
+## Record `p` as a `char` literal the source wrote.
+pub char_lit_mark := fn(p : ptr(Expr)) {
+  mut nb := CHARL_BASE
+  mut nc := CHARL_CAP
+  rt::wtab_reserve(nb, nc, rt::wtab_words(CHARL_N, 1), rt::wtab_words(CHARL_N + 1, 1))
+  CHARL_BASE = nb
+  CHARL_CAP = nc
+  ## unchecked-ok: a node's address is the set's key; it is compared, never dereferenced from here.
+  rt::wtab_set(CHARL_BASE, rt::wtab_at(CHARL_N, 1, 0), unchecked bitcast(usize, p))
+  CHARL_N = CHARL_N + 1
+}
+## Is `p` a `char` literal the source wrote, as opposed to a number, written or made by the compiler?
+pub char_lit_is := fn(p : ptr(Expr)) -> bool {
+  mut bare := false
+  match deref(p) {
+    Expr::Num(v, s, n) => { bare = v >= 0 and s == 0 and n == 0 }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  if not bare { return false }
+  ## unchecked-ok: the node's address is the set's key, as in `char_lit_mark`.
+  k := unchecked bitcast(usize, p)
+  mut i : usize = 0
+  while i < CHARL_N {
+    if rt::wtab_get(CHARL_BASE, rt::wtab_at(i, 1, 0)) == k { return true }
+    i = i + 1
+  }
+  false
+}
 
 ## ── NAMED COMPONENTS OF A MANIFEST `Machine` (#1142) ────────────────────────────────────────────────
 ## `Machine.Linux(arch = Arch.x86_64)` in a manifest's `Package` value (Manifest appendix §3.1). `Arg`

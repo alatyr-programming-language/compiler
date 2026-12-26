@@ -17510,10 +17510,10 @@ convert_type_accepts := fn(src : ptr(u8), pts : usize, ptl : usize, pagg : bool,
     match f {
       SfText => { if sp.n != 0 { return convert_named_accepts(src, sp.s, sp.n, pts, ptl, pagg, pb.s, pb.n) } }
       SfBytesView => { return convert_acc(pagg == false and pt == "str") }
-      SfI64 | SfCharLit => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 8, signed = true), pi)) }
+      SfI64 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 8, signed = true), pi)) }
       SfU8 => { return convert_acc(pagg == false and convert_int_widens(ConvInt(bytes = 1, signed = false), pi)) }
-      ## a tuple literal: its class alone, below
-      SfTupleLit => {}
+      ## a tuple literal, or a `char` literal: its class alone, below
+      SfTupleLit | SfCharLit => {}
     }
   }
   ## No spelling: the value type alone. It cannot tell a brand from its representation, so an integer,

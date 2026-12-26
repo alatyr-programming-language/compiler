@@ -12532,10 +12532,10 @@ sema_spell_bytes_view := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = 
 ## The native signed integer an unannotated literal defaults to (Types §9.1), which no text spells.
 sema_spell_u8 := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfU8, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None) }
 sema_spell_i64 := fn() -> ir::TySpell { ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfI64, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None) }
-## The spelling of a number node: a `char` literal's own, which keeps a value from being read as an integer; else
-## none, for its context to give. The parser records a `char` literal with no source span.
-sema_spell_num := fn(v : i64, s : usize, n : usize) -> ir::TySpell {
-  if v < 0 or s != 0 or n != 0 { return sema_spell_none() }
+## The spelling of the number node `e`: a `char` literal's own, which keeps a value from being read as an integer;
+## else none, for its context to give.
+sema_spell_num := fn(e : ptr(Expr)) -> ir::TySpell {
+  if not ast::char_lit_is(e) { return sema_spell_none() }
   ir::TySpell(s = 0, n = 0, form = ir::SpellForm.SfCharLit, layers = 0, ed = 0, he = 0, call = Option(ptr(Expr)).None)
 }
 ## The recorded spelling of the value `e`; a literal `break` value is never checked as an expression, so a `char`
@@ -12544,7 +12544,7 @@ sema_spell_value := fn(e : ptr(Expr)) -> ir::TySpell {
   sp : ir::TySpell = sema_sty_spell_get(e)
   if sema_spell_known(sp) { return sp }
   match deref(e) {
-    Expr::Num(v, s, n) => { sema_spell_num(v, s, n) }
+    Expr::Num => { sema_spell_num(e) }
     Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
@@ -12944,7 +12944,8 @@ sema_spell_call_targ := fn(ce : ptr(Expr), di : usize, pos : usize, decls : ptr(
 sema_spell_unify := fn(ts : usize, tn : usize, ps : usize, pn : usize, asp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8), depth : usize) -> ir::TySpell {
   if tn == 0 or depth > 6 { return sema_spell_none() }
   asp : ir::TySpell = sema_spell_norm(asp0, decls, src)
-  if not sema_spell_known(asp) { return sema_spell_none() }
+  ## a `char` literal gives a type parameter no spelling, as a number literal does not
+  if not sema_spell_known(asp) or ir::spell_char_lit(asp) { return sema_spell_none() }
   if streq(src, ts, tn, ps, pn) { return asp }
   if ir::spell_ptr_layer(asp) {
     ## `ptr(X)` against a pointer to a value: `X` against that value's type
@@ -13584,8 +13585,8 @@ sema_spell_init := fn(e : ptr(Expr), src : ptr(u8)) -> ir::TySpell {
     }
     Expr::StrLit(ls, ln, lbl, lps, lpn) => { if lpn == 0 { sema_spell_bytes_view() } else { sema_spell_none() } }
     ## an unannotated module value's literal has no context: the native signed integer (Types §9.1)
-    Expr::Num(nv, nvs, nvn) => {
-      csp : ir::TySpell = sema_spell_num(nv, nvs, nvn)
+    Expr::Num => {
+      csp : ir::TySpell = sema_spell_num(e)
       if sema_spell_known(csp) { csp } else { sema_spell_i64() }
     }
     Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field
@@ -13663,7 +13664,7 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
     Expr::CompField(cfb, cfi) => { sema_spell_compfield(cfb, cfi, locals, nloc, decls, src, a) }
     ## a value `loop` has the type of the values its `break`s carry (Control Flow §7.2)
     Expr::Loop(lb) => { sema_spell_breaks(lb, 0) }
-    Expr::Num(nv, nvs, nvn) => { sema_spell_num(nv, nvs, nvn) }
+    Expr::Num => { sema_spell_num(e) }
     Expr::BoolLit | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { sema_spell_none() }
   }
 }
