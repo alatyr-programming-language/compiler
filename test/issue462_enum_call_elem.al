@@ -6,11 +6,8 @@
 ## field, written one word too early — while x86_64's struct-literal writer dropped the store outright
 ## and matched the wrong arm.
 ##
-## This file is separate from `issue462_enum_call_field.al` because riscv64 refuses this shape for an
-## UNRELATED reason (its whole-element aggregate write is fail-loud here), BEFORE and AFTER, and folding
-## it into the main fixture would trap that file at 133 on riscv64 and cost it every exit code it
-## measures. The riscv64 row below asserts that refusal EXACTLY — 133, i.e. 128 + SIGTRAP — not merely
-## "nonzero", so a later widening of that path cannot turn it into an unmeasured silent emission.
+## This file is separate from `issue462_enum_call_field.al` because riscv64 refused this shape for
+## an unrelated reason (its whole-element aggregate write trapped) until the shared IR built it (#1992).
 ##
 ## Codes, each naming one observable:
 ##   31   the field AFTER the enum field is wrong (the mis-sized store; aarch64's parent answer)
@@ -57,7 +54,4 @@ main := fn() -> u64 {
   if r != 0 { return r }
   42
 }
-## expect(x86_64): run 42
-## expect(aarch64): run 42
-## expect(riscv64): trap
-## expect(wasm): trap
+## expect: run 42

@@ -1,0 +1,1 @@
+- The shared IR builds an unannotated array literal whose elements are names of struct or enum values (#1992).

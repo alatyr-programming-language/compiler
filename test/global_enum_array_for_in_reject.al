@@ -1,7 +1,6 @@
-## e2e (build_reject) — `for x in <ENUM-element ARRAY GLOBAL>` must FAIL LOUD. The global-array `for`
-## path binds the loop var as a single WORD and reads `LABEL + i*8` per iteration; with a `1 + max-
-## payload`-word element that is mid-element — a silent wrong-discriminant read. Index it instead
-## (`for i in 0..N { match GE[i] { … } }`), which is the strided path.
+## `for x in <enum-element array global>`. The legacy x86_64 emitter refuses it, because it binds the loop
+## name to one word of a wider element; the shared IR steps by the element (#1992). aarch64, riscv64 and wasm
+## still trap.
 E := enum { N, A(u64) }
 mut GE := [E.A(5), E.N]
 main := fn() -> u64 {
@@ -9,3 +8,4 @@ main := fn() -> u64 {
   for e in GE { match e { E::N => {} E::A(n) => { s = s + n } } }
   s
 }
+## expect(x86_64): run 5

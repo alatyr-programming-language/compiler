@@ -10386,7 +10386,19 @@ ib_agarr_lit_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) 
             match deref(ge) {
               Expr::StructLit(ss, sl, nf, fh) => { eso = ib_struct_named(bp, a, ss, sl); nsp = ib_sp(bp, a, ss, sl)? }
               Expr::EnumLit(es, el, vs, vl, np, ph) => { eso = ib_enum_named(bp, a, es, el); nsp = ib_sp(bp, a, es, el)? }
-              Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field
+              ## A name of a struct or enum local or parameter: the type its binding holds.
+              Expr::Var(vs, vn) => {
+                vb : IbBind = ib_lookup(bp, vs, vn)
+                match vb {
+                  BdAgg(vfr, vsd, vts, vtn) => { nsp = IbSpan(s = vts, n = vtn) }
+                  BdRef(vrv, vsd, vts, vtn) => { nsp = IbSpan(s = vts, n = vtn) }
+                  BdNone | BdFn | BdVal | BdMem | BdArr | BdArrI | BdView | BdStr | BdArrRef | BdMemRef => { return Option(IbSpan).None }
+                }
+                if nsp.n == 0 { return Option(IbSpan).None }
+                eso = ib_struct_named(bp, a, nsp.s, nsp.n)
+                match eso { None => { eso = ib_enum_named(bp, a, nsp.s, nsp.n) }; Some(vst) => {} }
+              }
+              Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field
                 | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
                 | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
                 | Expr::Loop => { return Option(IbSpan).None }
@@ -10791,13 +10803,15 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
 ## May the address of an object of enum type (declaration `sd`, spelled `[ts, ts+tn)`) leave the function (#1992)? A
 ## niche-folded one is one pointer word, and one of scalar components is its tag and a word per component, each stored
 ## whole (`ib_store_comp`): the words `deref(p)` reads on x86_64, whichever emitter built its reader. The twins'
-## legacy readers are not measured, so they keep the function legacy.
+## legacy readers are not measured, so they keep the function legacy. An `@repr(T)` enum is refused.
 ib_enum_addr_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, sd : usize, ts : usize, tn : usize) -> bool {
   bv : IbB = deref(bp)
   so : Option(IbSt) = ib_agg_bound(bp, a, sd, ts, tn)
   match so {
     Some(st) => {
       if not ib_st_is_enum(bp, st) { return false }
+      ## `@repr(T)` (Types §8): the tag is `T` wide in memory, and a store of the word would reach past it.
+      if lower_layout::enum_repr_ty(bv.decls, bv.src, st.s, st.n).n != 0 { return false }
       if ib_st_is_folded(bp, st) {
         if st.size != 8 { return false }
       } else {

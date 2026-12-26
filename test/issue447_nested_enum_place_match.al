@@ -24,9 +24,7 @@
 ## forgot to accumulate would read `lead` (7) rather than the enum and is a distinct wrong number.
 ##
 ## Measured on x86_64: parent (7ed9ffd) exits 51, this tree exits 42.
-## `run_x86` for the working answer: aarch64/riscv64/wat have no enum-match lowering at all, so this
-## shape is a fail-loud trap there BEFORE and AFTER — the three rows in `scripts/e2e.sh` assert that
-## exact status rather than merely "nonzero".
+## aarch64, riscv64 and wasm trapped until the shared IR built the shape (#1992); they answer 42 since.
 ##
 ## A BY-REFERENCE struct root (`fn(o : Outer) { match o.inner.t … }`) is NOT here: it is a located
 ## reject on the parent AND on this tree, held in place by
@@ -179,7 +177,4 @@ main := fn() -> u64 {
   if pay_tail(Pay.A(9)) != 9 { return 90 }
   42
 }
-## expect(x86_64): run 42
-## expect(aarch64): trap
-## expect(riscv64): trap
-## expect(wasm): trap
+## expect: run 42

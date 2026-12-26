@@ -13103,16 +13103,18 @@ ir_view_value_held_test
 ir_view_agg_held_test
 check_ir_took ir_defer_exits note take fall value spin nest main
 check_ir_took ir_comptime_if_facts fact konst loops main
+check_ir_took ir_agarr_names locals params shadow main
+check_ir_took issue461_enum_field_assign arr_elem_var
 check_ir_took ir_fn_value narrow pair loops lam main
 check_ir_took ir_view_local_len total main
 check_ir_took ir_agg_eq structs nested tags payload stale order main
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
-## emits them from the shared IR and answers what the twins answer (#1022). A str final field still FAILS
-## LOUD (unsupported END-TO-END — even the nested READ is not lowered).
+## emits them from the shared IR and answers what the twins answer (#1022). A str final field does
+## too, since #1992.
 run deep_field_agg_var_reject 42
-build_reject_has deep_field_agg_str_reject "deep-chain str/enum FINAL field whole-assign"
+run deep_field_agg_str_reject 42
 run deep_field_agg_enum_reject 42
 ## Hunk C: `.unwrap()`/`.expect()` on a generic `Option(V)` with a MULTI-WORD aggregate payload now WORKS
 ## (the UFCS instance is re-tagged by the CONCRETE payload type at pre-pass + emit, so it shares the same
@@ -13427,14 +13429,14 @@ run global_struct_array_elem_write 42
 run global_enum_array_rw 42
 run global_enum_array_disc_repr 42
 ## the shapes that stay FAIL-LOUD rather than take one word from mid-element: an element in VALUE position,
-## a call/by-ref/global-element/if-match RHS, and `for x in GE`.
+## a by-ref/global-element/if-match RHS. A call RHS and `for x in GE` run since #1992.
 build_reject_has global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 check_reject_has global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has wat global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has aarch64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
 emit_reject_has riscv64 global_enum_array_value_pos_reject "ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly) at line 9 in global_enum_array_value_pos_reject"
-build_reject_has global_enum_array_call_rhs_reject "module-level ENUM-element array GLOBAL"
-build_reject_has global_enum_array_for_in_reject "for x in <ENUM-element ARRAY GLOBAL>"
+run_x86 global_enum_array_call_rhs_reject 9
+run_x86 global_enum_array_for_in_reject 5
 run float_global 42
 run print_float_global 42
 run enum_global 42
@@ -14158,10 +14160,10 @@ check_accept issue805_exhaustive_wide_ranges
 check_accept issue805_exhaustive_index_copy
 # Issue #716 — a `match` arm naming an enum variant, over a scrutinee whose enum type the x86_64
 # lowering cannot see, compared against tag 0: the first variant matched by coincidence and every
-# other took no arm. The three built and ran to 1 on the parent; each is now a located refusal. The
-# control is the spelling the diagnostic recommends.
-build_reject_has reject_enum_match_deref_local "cannot see the scrutinee's enum type"
-build_reject_has reject_enum_match_value_of_deref "cannot see the scrutinee's enum type"
+# other took no arm. The three built and ran to 1 on the parent; each became a located refusal. The two
+# below run since #1992 (the shared IR). The control is the spelling the diagnostic recommends.
+run_x86 reject_enum_match_deref_local 42
+run_x86 reject_enum_match_value_of_deref 42
 # `reject_enum_match_generic_deref` is built on the shared IR since #1723: its run row is with the #1723 rows.
 run accept_enum_match_param_deref 42
 # …and the same `match deref(q)` over an ANNOTATED pointer-to-enum LOCAL, which the lowering now
@@ -17436,8 +17438,8 @@ run deep_arr_field_roots 14
 check_accept deep_arr_field_roots
 run deep_arr_field_inferred_local 25
 run_a64 deep_arr_field_inferred_local 25
-run_rv64 deep_arr_field_inferred_local 133
-run_wat deep_arr_field_inferred_local 134
+run_rv64 deep_arr_field_inferred_local 25
+run_wat deep_arr_field_inferred_local 25
 check_accept deep_arr_field_inferred_local
 run reject_inferred_arr_field_agg_elem 0
 run_a64 reject_inferred_arr_field_agg_elem 133
@@ -18181,10 +18183,9 @@ run_wat issue462_enum_call_field 42
 ## Parent 43093e5: x86_64 32, aarch64 31. This tree: 42 and 42.
 run_x86 issue462_enum_call_elem 42
 run_a64 issue462_enum_call_elem 42
-## issue #462 CONTROL — riscv64's refusal asserted EXACTLY as 133 (128 + SIGTRAP), unchanged by this
-## change, and wasm's 134, so a later widening of either path cannot become an unmeasured emission.
-run_rv64 issue462_enum_call_elem 133
-run_wat issue462_enum_call_elem 134
+## riscv64 and wasm trapped here until the shared IR built the shape (#1992).
+run_rv64 issue462_enum_call_elem 42
+run_wat issue462_enum_call_elem 42
 ## issue #488 — the WASM half of the same feed, which PR #487 left out on the stated grounds that wasm
 ## "traps per #449". It does not: #449 is the enum-field READ and is loud, while this is the STORE's
 ## WIDTH, and a program that never reads the enum field back therefore gets a clean exit with a wrong
@@ -18256,9 +18257,10 @@ run_wat issue497_union_field_words 42
 ## loaded scalar", so `h.t == Tag.Green` compared the field's block against a freshly materialised
 ## literal block: every arm false, and a struct built from `Tag.Green` reported itself as no variant at
 ## all. One code per outcome — 51/53/55/57 read a DIFFERENT variant, 52/54/56/58 matched NO variant,
-## 42 all four probes right. Parent 8370bd2: x86_64 42, wasmtime 52. This tree: 42 and a 134 trap.
+## 42 all four probes right. Parent 8370bd2: x86_64 42, wasmtime 52. That tree: 42 and a 134 trap;
+## since #1992 wasm answers 42 too.
 run issue449_enum_field_eq 42
-run_wat issue449_enum_field_eq 134
+run_wat issue449_enum_field_eq 42
 ## The CONTROL that keeps the fix honest: the SAME `h.t` read, handed to a `fn(v : Tag)` and dispatched
 ## inside it, with no comparison anywhere. That shape already answered under wasmtime on the parent and
 ## must go on answering — a fix that touched the field read or the enum literal instead of the one
@@ -18276,13 +18278,10 @@ run issue449_enum_field_control 42
 ## 82-84 a broken control, 85-90 a dispatch right for one discriminant only. Measured on parent
 ## 7ed9ffd: builds rc 0 and exits 51 (no arm matched). This tree: 42.
 run_x86 issue447_nested_enum_place_match 42
-## issue #447 CONTROL — the EXACT non-x86 status, not merely "nonzero": aarch64/riscv64 trap fail-loud
-## (SIGTRAP, 133) and wasm aborts (134) for an enum-typed scrutinee, BEFORE and AFTER, because those
-## backends have no enum-match lowering at all. A wildcard landing in some nonzero arm would satisfy a
-## bare non-zero check and hide the class.
-run_a64 issue447_nested_enum_place_match 133
-run_rv64 issue447_nested_enum_place_match 133
-run_wat issue447_nested_enum_place_match 134
+## The other targets trapped here until the shared IR built the shape (#1992).
+run_a64 issue447_nested_enum_place_match 42
+run_rv64 issue447_nested_enum_place_match 42
+run_wat issue447_nested_enum_place_match 42
 ## issue #447 FENCE — the shape this slice deliberately did NOT claim. A struct PARAMETER arrives by
 ## reference, so `o.inner.t` inside it is a multi-word leaf read through a POINTER, which
 ## `resolve_nested_ptr_field` refuses out loud. Same located reject on parent 7ed9ffd and on this tree;
@@ -18664,12 +18663,12 @@ run standard_byte_array_elem_dynamic 42
 run standard_byte_array_elem_dynamic_control 42
 run reject_standard_byte_array_elem_field 42
 ## Issue #170: direct scalar standard-byte struct arrays use the shared byte stride for both
-## construction and indexed places on x86_64. AArch64/RISC-V already match; WAT remains explicitly
-## fail-loud because its array-literal writer has not joined this slice yet.
+## construction and indexed places on x86_64. AArch64/RISC-V already match, and WAT does since the
+## shared IR builds the literal (#1992).
 run_x86 issue170_array_stride 42
 run_a64 issue170_array_stride 42
 run_rv64 issue170_array_stride 42
-run_wat issue170_array_stride 134
+run_wat issue170_array_stride 42
 ## Issue #215: the bounded local [[u8;2];2] / [[u64;2];2] shape is rejected
 ## before emission because its nested lowering is not yet safe. Assert the same
 ## located diagnostic on check, x86 build, and every emit-to-stdout backend.
