@@ -54,13 +54,14 @@ pub dp_image := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), st : 
   }
   w != 0 and st.size == 8 * w
 }
-## The words the data emitter lays down for the initializer `e` of field `fd`, when they are the field's.
+## The words the data emitter lays down for the initializer `e` of field `fd`, when they are the field's. A
+## float's are not taken: for an integer literal its cell holds the integer, not the float it converts to.
 dp_field_words := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fd : FieldDecl, top : bool) -> Option(u64) {
   bv : IbB = deref(bp)
   ko : Option(IbKS) = ib_field_ks(bv.decls, bv.src, fd.ts, fd.tl)
   match ko {
     Some(k) => {
-      if kty_bytes(k.ty) != 8 and not top { return Option(u64).None }
+      if kty_is_float(k.ty) or (kty_bytes(k.ty) != 8 and not top) { return Option(u64).None }
       if not lower_layout::ex_is_foldable_word(e) { return Option(u64).None }
       return Option(u64).Some(1)
     }
@@ -73,7 +74,7 @@ dp_field_words := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), fd 
   ro : Option(IbArr) = ib_arr_of(bp, a, fd.ts, fd.tl, true)
   match ro {
     Some(r) => {
-      if fd.wsize != r.n or dp_lit_words(e) != r.n { return Option(u64).None }
+      if kty_is_float(r.ty) or fd.wsize != r.n or dp_lit_words(e) != r.n { return Option(u64).None }
       return Option(u64).Some(u64(r.n))
     }
     None => {}
@@ -89,7 +90,7 @@ dp_elem_image := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st :
   if ib_st_is_folded(bp, st) { return st.size == 8 and dp_is_none(bp, e) }
   bv : IbB = deref(bp)
   d : Decl = deref(ib_decl_ptr(bv.decls, st.di))
-  if d.is_generic or not ib_enum_scalar_comps(bp, a, st) { return false }
+  if d.is_generic or not ib_enum_scalar_comps(bp, a, st) or dp_enum_float(bp, a, st) { return false }
   if st.size != 8 * (1 + lower_layout::enum_inst_words(bv.decls, bv.src, st.s, st.n, a)) { return false }
   match deref(e) {
     Expr::EnumLit(es, el, vs, vl, np, ph) => {
@@ -102,6 +103,27 @@ dp_elem_image := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st :
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => { false }
   }
+}
+## Does a variant of the enum `st` carry a float?
+dp_enum_float := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), st.di))
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        mut i : usize = 0
+        while i < fd.arity {
+          ko : Option(IbKS) = ib_variant_comp(bp, a, st, fq, i)
+          match ko { Some(k) => { if kty_is_float(k.ty) { return true } }; None => {} }
+          i = i + 1
+        }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  false
 }
 ## The number of values in the list `h` when each folds to one word; one more than the list holds when
 ## some value does not, so no caller's count matches.

@@ -336,8 +336,14 @@
 # test/uint256.al timed out on the loaded machine; run alone it has one legacy function. Four of the 1830 are
 # functions of test/issue1706_ptr_computed_constant.al and test/issue1995_ptr_bool_elem.al, whose `ptr()` the
 # builder does not build. No other corpus function moved to the legacy emitter.
+#
+# #1992 slice 8, for the stack that builds `f32` and `f64`: locals, literals, arithmetic, conversions, parameters,
+# results, module values and places in memory. Measured on omen with this change's own compiler
+# (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
+# lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
+# programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
 src=39
-lib=376
-corpus=1595
-pilots=76
-refused=319
+lib=349
+corpus=1469
+pilots=56
+refused=318

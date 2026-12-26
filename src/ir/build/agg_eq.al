@@ -92,12 +92,20 @@ pub agg_eq_bx := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), neg 
   ib_plain(bp, a, Op.OpEnd)
   Option(VRegId).Some(res)
 }
-## Leave for `lx` unless `p` and `q`, two values of kernel type `k`, are equal.
+## Leave for `lx` unless `p` and `q`, two values of kernel type `k`, are equal. Two floats compare as `==`
+## compares them (Concurrency §7.5): a NaN equals nothing, and `-0.0` equals `0.0`.
 ae_leaf := fn(bp : ptr(mut IbB), in out a : rt::Arena, k : Kty, p : VRegId, q : VRegId, lx : LabelId) {
   d := ib_fresh(bp, a, ib_bool_ks())
   op := o_vreg(p)
   oq := o_vreg(q)
-  i1 := e_cmp(ib_b_f(bp), a, Cc.CcNe, Sgn.SgNone, k, d, op, oq)
+  if kty_is_float(k) {
+    mut it := st_mk(Op.OpFCmp, k, Sgn.SgNone, Mode.MdNone)
+    it.cc = Cc.CcNe
+    set_dst(it, d)
+    set_a(it, op)
+    set_b(it, oq)
+    i0 := emit(ib_b_f(bp), a, it)
+  } else { i1 := e_cmp(ib_b_f(bp), a, Cc.CcNe, Sgn.SgNone, k, d, op, oq) }
   od := o_vreg(d)
   i2 := e_br(ib_b_f(bp), a, Op.OpBrIf, od, lx)
 }
