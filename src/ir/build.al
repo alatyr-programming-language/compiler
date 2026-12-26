@@ -1950,6 +1950,8 @@ ib_rotate := fn(bp : ptr(mut IbB), in out a : rt::Arena, sk : ShiftK, k : IbKS, 
 ## `ib_coerce` when sema accepted a narrower integer); the result is sema's record of the call, and it
 ## must be the callee's declared result.
 ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
+  tpo : Option(IbTpl) = ib_print_tpl(bp, a, cs, cl, na)
+  match tpo { Some(tp) => { return ib_print(bp, a, e, tp, ah) }; None => {} }
   ce : IbCallee = ib_callee(bp, a, cs, cl)
   match ce { CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }; CeGen(g) => {}; CeNo(c) => {} }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
@@ -1985,6 +1987,220 @@ ib_may_be_lib_call := fn(bp : ptr(mut IbB), ce : IbCallee, na : usize) -> bool {
     CeFn(x) => { false }
   }
 }
+## The library functions a `print("…{}…", args…)` call is built from: `std::io::print`, which writes one
+## `str`, and the generic `std::fmt::print_one`, which renders one value.
+IbTpl := struct { wr : usize, one : usize }
+## Is the call `[cs, cs+cl)` one of `std::fmt::print` (Functions §7.1)? Asked of the predicate the legacy
+## expansion asks (`lower::variadic_print_target`), after the name, which almost every call fails.
+ib_print_tpl := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize) -> Option(IbTpl) {
+  none := Option(IbTpl).None
+  src := ib_b_src(bp)
+  nm : IbSpan = ib_last_segment(src, cs, cl)
+  if str_at((src + nm.s), nm.n) != "print" or ib_name_local(bp, cs, cl) { return none }
+  decls := ib_b_decls(bp)
+  bv : IbB = deref(bp)
+  vi : i64 = lower::variadic_print_target(decls, src, cs, cl, na, bv.mod_s, bv.mod_n, a)
+  if vi < 0 or not ib_decl_named(decls, src, usize(vi), "std__fmt", "print") { return none }
+  wo : Option(usize) = ib_decl_of_mod(decls, src, "std__io", "print")
+  oo : Option(usize) = ib_decl_of_mod(decls, src, "std__fmt", "print_one")
+  match wo {
+    Some(w) => { match oo { Some(o) => { return Option(IbTpl).Some(IbTpl(wr = w, one = o)) }; None => {} } }
+    None => {}
+  }
+  none
+}
+ib_decl_named := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, md : str, nm : str) -> bool {
+  d : Decl = deref(ib_decl_ptr(decls, i))
+  d.is_fn and str_at((src + d.name_start), d.name_len) == nm and str_at((src + d.mod_start), d.mod_len) == md
+}
+## The one function `nm` that module `md` declares.
+ib_decl_of_mod := fn(decls : ptr(rt::Vec), src : ptr(u8), md : str, nm : str) -> Option(usize) {
+  cnt := rt::vec_len(deref(decls))
+  mut r := Option(usize).None
+  mut i : usize = 0
+  while i < cnt {
+    if ib_decl_named(decls, src, i, md, nm) {
+      match r { Some(x) => { return Option(usize).None }; None => { r = Option(usize).Some(i) } }
+    }
+    i = i + 1
+  }
+  r
+}
+## `print("a {} b", x)` in statement position (Functions §7.1, Stdlib appendix §2.7): the template's literal
+## runs and its arguments are written in order, each by one library call. `{{` and `}}` are a brace each. A
+## brace that comes from an escape (`\x7b`) is text. Anything but a literal template whose holes are as many
+## as the arguments is refused, and so is an argument whose type sema did not record (`ib_print_hole`).
+ib_print := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), t : IbTpl, ah : Option(ptr(mut Arg))) -> CallOut {
+  src := ib_b_src(bp)
+  f0 := deref(arg_at(ah, "argument list ended early"))
+  match deref(f0.e) {
+    Expr::StrLit(ss, sl, lbl, ps, pn) => {
+      if pn != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+      bo : Option(VRegId) = ib_strlit_addr(bp, a, ss, sl, lbl)
+      match bo {
+        Some(base) => {
+          mut args : Option(ptr(mut Arg)) = f0.next
+          ## `i` counts the literal's source bytes, `n` the bytes they stand for, `from` where the run began.
+          mut i : usize = 0
+          mut n : usize = 0
+          mut from : usize = 0
+          while n < sl {
+            lb : lower_layout::LitByte = lower_layout::str_lit_byte(src, ss, i)
+            mut two := ""
+            if lb.w == 1 and n + 1 < sl { two = str_at((src + ss + i), 2) }
+            if two == "{{" or two == "}}" {
+              if not ib_print_run(bp, a, t, base, from, n + 1 - from) { return CallOut.CoRefused }
+              i = i + 2
+              n = n + 2
+              from = n
+            } else if two == "{}" {
+              if not ib_print_run(bp, a, t, base, from, n - from) { return CallOut.CoRefused }
+              match args {
+                Some(gq) => {
+                  g := deref(arg_p(gq))
+                  if not ib_print_hole(bp, a, t, g.e) { return CallOut.CoRefused }
+                  args = g.next
+                }
+                None => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+              }
+              i = i + 2
+              n = n + 2
+              from = n
+            } else {
+              i = i + lb.w
+              n = n + 1
+            }
+          }
+          match args { Some(gx) => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }; None => {} }
+          if not ib_print_run(bp, a, t, base, from, n - from) { return CallOut.CoRefused }
+          return CallOut.CoVoid
+        }
+        None => {}
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  ib_refuse_expr(bp, f0.e, NyWhy.NwOutside)
+  CallOut.CoRefused
+}
+## Write the `n` bytes at `base + from`, a run of the template; an empty run makes no call.
+ib_print_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbTpl, base : VRegId, from : usize, n : usize) -> bool {
+  if n == 0 { return true }
+  fr := ib_new_obj(bp, a, ib_view_st())
+  at := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(from))
+  pv := ib_gep(bp, a, base, at, 1)
+  ib_store_field(bp, a, fr, ib_view_ptr_fld(), pv)
+  lv := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(n))
+  ib_store_field(bp, a, fr, ib_view_len_fld(), lv)
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), t.wr))
+  rk : Option(IbKS) = ib_type_ks(ib_b_decls(bp), ib_b_src(bp), d.ret_ts, d.ret_tl)
+  match rk {
+    Some(kr) => {
+      dnm := str_at((ib_b_src(bp) + d.name_start), d.name_len)
+      f := ib_b_f(bp)
+      av := ib_addr_obj(bp, a, fr)
+      mut it := inst0(Op.OpCall)
+      sym := prog_sym(ib_b_p(bp), a, t.wr, dnm.ptr, dnm.len)
+      ocallee := o_sym(sym)
+      set_a(it, ocallee)
+      it.pool = pool_push(f, a, usize(av))
+      it.n = 1
+      rv := ib_fresh(bp, a, kr)
+      set_dst(it, rv)
+      i0 := emit(f, a, it)
+      true
+    }
+    None => { false }
+  }
+}
+## How the argument of a hole is written: a `str` as it is, a value whose type is spelled by `print_one(T, x)`,
+## and an integer whose type has no spelling by the function of its signedness, which writes the same digits.
+IbHole := enum { HoStr, HoType(IbSpan), HoInt, HoUint, HoNone }
+## Render the argument `x` of a hole. The type is sema's record of `x`, never read off its shape; an
+## unconstrained integer literal is the native signed integer (Types §9.1). A type that decides no renderer is
+## refused, and so is a brand over `str`, `char` or `bool`, which none matches (#2418).
+ib_print_hole := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbTpl, x : ptr(Expr)) -> bool {
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  h : IbHole = ib_hole_of(decls, src, x)
+  mut di : Option(usize) = Option(usize).None
+  mut rest : Option(ptr(mut Arg)) = Option(ptr(mut Arg)).Some(parser::gnode(ptr(a), Arg(e = x, next = Option(ptr(mut Arg)).None)))
+  match h {
+    HoStr => { di = Option(usize).Some(t.wr) }
+    HoType(ts) => {
+      di = Option(usize).Some(t.one)
+      rest = Option(ptr(mut Arg)).Some(parser::gnode(ptr(a), Arg(e = parser::newnode(ptr(a), Expr.Var(ts.s, ts.n)), next = rest)))
+    }
+    HoInt => { di = ib_decl_of_mod(decls, src, "std__fmt", "print_one_int") }
+    HoUint => { di = ib_decl_of_mod(decls, src, "std__io", "print_uint") }
+    HoNone => {}
+  }
+  mut co := CallOut.CoRefused
+  match di {
+    Some(i) => {
+      d : Decl = deref(ib_decl_ptr(decls, i))
+      c := parser::newnode(ptr(a), Expr.Call(d.name_start, d.name_len, d.arity, rest))
+      ## Each of them is declared `-> isize`; the result is dropped.
+      sty_put_cur(c, vty_s(8))
+      if d.is_generic { co = ib_call_generic(bp, a, c, d.name_start, d.name_len, i, d.arity, rest) }
+      else { co = ib_call_decl(bp, a, c, i, d.arity, rest) }
+      if ib_b_failed(bp) { return false }
+    }
+    None => {}
+  }
+  match co { CoValue(v) => { true }; CoVoid | CoAgg | CoRefused => { ib_refuse_expr(bp, x, NyWhy.NwOutside); false } }
+}
+ib_hole_of := fn(decls : ptr(rt::Vec), src : ptr(u8), x : ptr(Expr)) -> IbHole {
+  sp : TySpell = sty_spell_get_cur(x)
+  if spell_bytes_view(sp) { return IbHole.HoStr }
+  if spell_is_text(sp) {
+    if str_at((src + sp.s), sp.n) == "str" { return IbHole.HoStr }
+    if lower::hole_brand_no_render(decls, src, sp.s, sp.n) { return IbHole.HoNone }
+    return IbHole.HoType(IbSpan(s = sp.s, n = sp.n))
+  }
+  if spell_char_lit(sp) { return IbHole.HoNone }
+  if spell_i64(sp) { return IbHole.HoInt }
+  if sp.layers != 0 { return IbHole.HoNone }
+  mut arith := false
+  match deref(x) {
+    ## A `char` literal and a folded constant are both a number without source digits, which the node does not
+    ## tell apart; only a negative one is no `char`.
+    Expr::Num(v, ns, nl) => { if nl == 0 and v >= 0 { return IbHole.HoNone }; return IbHole.HoInt }
+    Expr::Bin(op, l, r) => { arith = true }
+    Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  vt : VTy = sty_get_cur(x)
+  match vt.cls {
+    VcBool => { return ib_hole_builtin(decls, src, "base__bool", "bool") }
+    VcLit => { return IbHole.HoInt }
+    VcInt => {
+      if sgn_eq(vt.sg, Sgn.SgS) { return IbHole.HoInt }
+      if vt.bytes == 8 { return IbHole.HoUint }
+      ## Four unsigned bytes may be a `char`, except as the result of arithmetic.
+      if vt.bytes != 4 or arith { return IbHole.HoInt }
+    }
+    VcAbsent | VcUnknown | VcPtr | VcFloat | VcAgg => {}
+  }
+  IbHole.HoNone
+}
+## The library's declaration of a builtin type, whose name spells it.
+ib_hole_builtin := fn(decls : ptr(rt::Vec), src : ptr(u8), md : str, nm : str) -> IbHole {
+  cnt := rt::vec_len(deref(decls))
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(ib_decl_ptr(decls, i))
+    if not d.is_fn and str_at((src + d.name_start), d.name_len) == nm and str_at((src + d.mod_start), d.mod_len) == md {
+      return IbHole.HoType(IbSpan(s = d.name_start, n = d.name_len))
+    }
+    i = i + 1
+  }
+  IbHole.HoNone
+}
 ## A call to a generic with its type arguments left out (Functions §2.4), written out in full: the
 ## declaration it names, and the argument list with each inferred type argument at its parameter's place.
 IbFull := struct { di : usize, na : usize, ah : ptr(mut Arg) }
@@ -2000,8 +2216,8 @@ ib_call_full := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
 ## and `hash(s : str)`, `eq(T, a, b)` and `eq(a : ptr(String), …)`) means (`ib_lib_overload`). `LcCmp`: the
 ## operator the call stands for, at a built-in scalar (Stdlib appendix §2.6: `a == b` and `eq(a, b)` are one).
 IbLibCall := enum { LcNone, LcPlain(usize), LcGen(IbFull), LcCmp(AstBin) }
-## The bare call `[cs, cs+cl)(ah)` (`ib_may_be_lib_call`) of a name that only library modules declare: once as a generic of one type parameter, and
-## otherwise concrete. Written with its type argument it is the generic, when no concrete function takes as
+## The bare call `[cs, cs+cl)(ah)` (`ib_may_be_lib_call`) of a name that only library modules declare: once as
+## a generic of one type parameter, and otherwise concrete. Written with its type argument it is the generic, when no concrete function takes as
 ## many arguments. Written without, the declared type of an argument whose parameter is spelled as the type
 ## parameter decides (Functions §2.4): the concrete function that takes it, else the generic at that type.
 ## An argument whose type is not known at its binding, or that a concrete function may take under another
@@ -4394,7 +4610,7 @@ ib_deref_recorded := fn(bp : ptr(mut IbB), de : ptr(Expr)) -> IbRecPt {
 ib_spell_here := fn(bp : ptr(mut IbB), sp : TySpell) -> IbRecPt {
   bv : IbB = deref(bp)
   f : SpellForm = sp.form
-  match f { SfText => {}; SfBytesView | SfI64 | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
+  match f { SfText => {}; SfBytesView | SfI64 | SfCharLit | SfU8 | SfTupleLit => { return IbRecPt.RpNone } }
   if sp.n == 0 or sp.layers != 0 or ast::span_is_synthetic(sp.s) { return IbRecPt.RpNone }
   if sema::sema_spell_unbound(sp, bv.src) { return IbRecPt.RpNone }
   wm : sema::SpanMod = sema::sema_span_module(bv.decls, bv.src, sp.s)
