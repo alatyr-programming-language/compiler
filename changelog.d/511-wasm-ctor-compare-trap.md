@@ -1,0 +1,1 @@
+- On wasm a comparison with a struct, enum or array literal that the shared IR does not build stops instead of comparing addresses and answering false for equal values (#511).

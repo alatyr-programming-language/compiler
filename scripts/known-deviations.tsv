@@ -30,7 +30,6 @@ aarch64	test/accept_issue1719_fc_str_at_ptr_offset.al	run/133	#1184
 aarch64	test/accept_issue1719_fc_str_eq_str_fields.al	run/133	#1203
 aarch64	test/accept_neg_unsigned_hof_clone.al	run/133	#1196
 aarch64	test/agg_arr_elem_arg.al	run/133	#1194
-aarch64	test/agg_arr_slice_elem.al	run/133	#1187
 aarch64	test/agg_eq.al	run/133	#1192
 aarch64	test/agg_from_branch_match_arg.al	run/133	#1190
 aarch64	test/agg_from_branch_str_arg.al	run/133	#1184
@@ -109,7 +108,6 @@ aarch64	test/display_result.al	run/133	#1188
 aarch64	test/display_tuple.al	run/133	#1188
 aarch64	test/dyn_closure_float.al	run/133	#1200
 aarch64	test/enum_array_struct_payload.al	run/133	#577
-aarch64	test/enum_eq_payload.al	run/133	#1192
 aarch64	test/enum_global_direct_match.al	run/133	#577
 aarch64	test/enum_ret_nested_direct.al	run/133	#577
 aarch64	test/enum_sret_wide_match_call.al	run/133	#577
@@ -668,7 +666,6 @@ riscv64	test/accept_issue1719_fc_str_at_ptr_offset.al	run/133	#1184
 riscv64	test/accept_issue1719_fc_str_eq_str_fields.al	run/133	#1203
 riscv64	test/accept_neg_unsigned_hof_clone.al	run/133	#1196
 riscv64	test/agg_arr_elem_arg.al	run/133	#1194
-riscv64	test/agg_arr_slice_elem.al	run/133	#1187
 riscv64	test/agg_eq.al	run/133	#1192
 riscv64	test/agg_from_branch_match_arg.al	run/133	#1190
 riscv64	test/agg_from_branch_str_arg.al	run/133	#1184
@@ -749,7 +746,6 @@ riscv64	test/display_result.al	run/133	#1188
 riscv64	test/display_tuple.al	run/133	#1188
 riscv64	test/dyn_closure_float.al	run/133	#1200
 riscv64	test/enum_array_struct_payload.al	run/133	#1191
-riscv64	test/enum_eq_payload.al	run/133	#1192
 riscv64	test/enum_global_direct_match.al	run/133	#577
 riscv64	test/enum_ret_nested_direct.al	run/133	#577
 riscv64	test/enum_sret_wide_match_call.al	run/133	#577
@@ -1468,7 +1464,7 @@ wasm	test/ir41_ret_folded_field.al	run/134	#1724
 wasm	test/ir41_ret_nested.al	run/134	#1190
 wasm	test/ir_abi_c_view.al	run/134	#1692
 wasm	test/ir_agg_eq_float.al	run/134	#1192
-wasm	test/ir_agg_eq_nested_ctor.al	run/3	#511
+wasm	test/ir_agg_eq_nested_ctor.al	run/134	#1192
 wasm	test/ir_array_param_convert_caller.al	run/134	#1194
 wasm	test/ir_array_param_legacy_caller.al	run/134	#1194
 wasm	test/ir_array_param_legacy_copy.al	run/134	#1194

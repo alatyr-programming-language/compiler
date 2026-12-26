@@ -1,5 +1,6 @@
 ## #1992 — `==` over two constructor operands whose payload holds an enum one level down compares by variant
-## and payload (Stdlib appendix §2.6). #511 is wasm's answer to it: the nested enum is compared by address.
+## and payload (Stdlib appendix §2.6). The nested enum keeps it out of the shared IR on aarch64,
+## riscv64 and wasm, which trap; wasm compared two addresses and answered false for equal values (#511).
 A := enum { X(u64), Y(i32) }
 N := struct { a : u64, e : A }
 Q := enum { M(N), K }
