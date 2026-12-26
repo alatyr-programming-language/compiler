@@ -354,7 +354,7 @@
 # (`scripts/ir_census.sh --gate --part all --jobs 5`, fd 96), merged with main `af4cadef`: src 39 -> 36,
 # lib 349 -> 334, corpus 1469 -> 1139, pilots 56 -> 54, refused 318 -> 311.
 src=36
-lib=295
-corpus=1139
-pilots=41
-refused=311
+lib=239
+corpus=913
+pilots=39
+refused=307

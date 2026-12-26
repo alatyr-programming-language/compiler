@@ -13742,8 +13742,6 @@ sema_spell_call := fn(e : ptr(Expr), cs : usize, cl : usize, na : usize, decls :
       ## `str`, `bytes(s)` its `[u8]` (Stdlib appendix §3.5, `bytes(in self) -> [u8]`) — one byte view
       nm := str_at((src + cs), cl)
       if (na == 2 and nm == "str_at") or (na == 1 and nm == "bytes") { return sema_spell_bytes_view() }
-      ## Types §4.6 — `T(v)` that names no function is a conversion, and a value of `T`.
-      if na == 1 and (nm == "char" or type_decl_index(decls, cnt, src, cs, cl) != 0) { return sema_spell_at(cs, cl) }
       sema_spell_none()
     }
   }
@@ -14050,7 +14048,14 @@ sema_spell_shape := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, decls : 
         Some(lfn) => { sema_spell_fn_result(sema_sty_bind_spell_get(usize(lfn)), src) }
         None => {
           sc : ir::TySpell = sema_spell_call(e, cs, cl, na, decls, src)
-          if sema_spell_known(sc) { sc } else { sema_spell_call_more(e, cs, cl, na, ah, decls, src, a) }
+          if sema_spell_known(sc) { return sc }
+          ## Types §4.6 — `T(v)` that names no function is a conversion, and a value of `T`. Read here, past the
+          ## locals: a parameter `char : fn(i32) -> i32` is the program's own (Declarations §6.1).
+          if na == 1 and cl != 0 {
+            conv_char := str_at((src + cs), cl) == "char" and sema_named_count(decls, src, cs, cl) == 0
+            if conv_char or type_decl_index(decls, rt::vec_len(deref(decls)), src, cs, cl) != 0 { return sema_spell_at(cs, cl) }
+          }
+          sema_spell_call_more(e, cs, cl, na, ah, decls, src, a)
         }
       }
     }
