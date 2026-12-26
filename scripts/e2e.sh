@@ -14983,6 +14983,8 @@ check_ir_took ir_fn_value narrow pair loops lam main
 check_ir_took ir_view_local_len total main
 check_ir_took ir_agg_eq structs nested tags payload stale order main
 check_ir_took ir_agg_eq_float nan main
+run_x86 ir_agg_elem_eq_str 15
+check_ir_took ir_agg_elem_eq_str eq2 ne2 main
 ## DEEP-CHAIN (`o.mid.inner = v`, `FieldPathAssign`) multi-word FINAL-field whole-assign. A struct
 ## literal / if-match value is delivered whole (deep_field_agg_write / deep_field_agg_if). A struct VAR
 ## and an enum final field, which the legacy x86 emitter refused, run since the slice-9 flip (#980): x86_64
@@ -16740,9 +16742,9 @@ run_x86 signedness_slice_variadic 42
 ## the components that CANNOT be done that way stay LOUD rather than silently wrong: nested tuples, str /
 ## float / struct / enum components, and ordering (`<`) over a tuple. A local plain-struct aggregate
 ## array element is covered by `agg_elem_compare`; concrete fixed-array params with plain native-scalar
-## struct fields are covered by `agg_elem_compare_param`; enum/tuple/string and other aggregate element
-## representations remain deliberately loud.
-build_reject_has reject_agg_elem_compare "whole multi-word AGGREGATE ARRAY ELEMENT"
+## struct fields are covered by `agg_elem_compare_param`. An element with a `str` field is compared by the
+## shared IR on x86_64 (#1992); the other three targets trap.
+run_x86 reject_agg_elem_compare 42
 build_reject_has reject_tuple_str_compare "multi-word by-value TUPLE / ARRAY"
 ## Types §9.1 -- `s := unchecked (w + d)` then `s < w` compiled a SIGNED compare and answered FALSE for a
 ## high-bit u64. `infer_local_scalar_type` had arms for Var/Call/Field/Bin/Index but NONE for Unchecked,
@@ -19408,11 +19410,11 @@ run_rv64 reject_inferred_arr_field_agg_read 42
 run_wat reject_inferred_arr_field_agg_read 42
 check_accept reject_inferred_arr_field_agg_read
 ## Issue #43 bounded slice: an inferred unannotated homogeneous word-granular local array now accepts
-## `xs[i].arr[j] = P(...)` on AArch64; aggregate reads and unsupported backends remain fail-loud.
+## `xs[i].arr[j] = P(...)` on AArch64. The shared IR builds it for riscv64 and wasm too (#1992).
 run deep_arr_field_inferred_local_agg_write 42
 run_a64 deep_arr_field_inferred_local_agg_write 42
-run_rv64 deep_arr_field_inferred_local_agg_write 133
-run_wat deep_arr_field_inferred_local_agg_write 134
+run_rv64 deep_arr_field_inferred_local_agg_write 42
+run_wat deep_arr_field_inferred_local_agg_write 42
 check_accept deep_arr_field_inferred_local_agg_write
 run deep_arr_field_global 85
 run_a64 deep_arr_field_global 85
