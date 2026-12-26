@@ -8253,6 +8253,7 @@ ib_bs_view_word_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut
     BdArrI(yf, xn, xes, xen) => { return false }
     BdArrRef(qv, qn, qes, qel) => { return false }
     BdRef(rv, rsd, rts, rtn) => { return false }
+    BdFn(fdi) => { return false }
     BdNone => { return false }
   }
   fnm := str_at((ib_b_src(bp) + fns), fnl)
