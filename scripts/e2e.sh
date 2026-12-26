@@ -9824,10 +9824,6 @@ _lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
   done
   echo "ok   hashmap_$1(ir-took): insert, get and rehash selected from the shared IR on x86_64"
 }
-## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
-## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
-## instances on the legacy one are read by `shared`. The `HashMap` at `K = ptr(u64)` calls `eq` beside the
-## `eq` of two `ptr(String)`.
 ## #2531: a function-typed parameter of a generic, whose signature spells the generic's type parameters. The
 ## legacy x86_64 emitter calls a function named like the parameter when the result is a struct (no link).
 inst_fn_param_test() {
@@ -9882,6 +9878,10 @@ EOF
   ir_cross ir_inst_fn 42 inc half neg odd len_of swap sum pos lt
   ir_cross ir_inst_fn 42 conv opt both twice own each
 }
+## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
+## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
+## instances on the legacy one are read by `shared`. The `HashMap` at `K = ptr(u64)` calls `eq` beside the
+## `eq` of two `ptr(String)`.
 ptr_type_argument_held_test() {
   local d="$T/ptr_type_argument_held_test" f sel
   rm -rf "$d"
