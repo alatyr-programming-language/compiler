@@ -1818,6 +1818,8 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   }
   X86Emit.XeInstance
 }
+## Is `lk` the label of an instance's IR-built copy?
+sx_lbl_inst_copy := fn(lk : SxLbl) -> bool { match lk { SlInstNarrow => { true }; SlInst | SlPlain | SlNarrow => { false } } }
 ## Build, verify and select instance `ii` into `sb` under label `lk` (`SlInst` or `SlInstNarrow`).
 sx_inst_sel := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, lk : SxLbl) -> bool {
   ## Slice 5: a member of a generic overload set too (`allow_overload`), defined under its suffixed
@@ -1828,8 +1830,7 @@ sx_inst_sel := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs,
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  narrow := match lk { SlInstNarrow => { true }; SlInst | SlPlain | SlNarrow => { false } }
-  if ir::sig_has_narrow_view(decls, src, d) and not narrow or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
+  if ir::sig_has_narrow_view(decls, src, d) and not sx_lbl_inst_copy(lk) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
