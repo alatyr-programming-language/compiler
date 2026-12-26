@@ -26303,12 +26303,14 @@ lr_reach_name := fn(decls : ptr(rt::Vec), cnt : usize, h : usize) {
   }
 }
 lr_word_start := fn(b : u8) -> bool { (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95 }
-## Reach every name written in `[lo, hi)`. A `#` on a line that opened no quote before it starts a comment.
+## Reach every name written in `[lo, hi)`, which starts outside any literal. A string or character literal
+## runs to its closing quote as the lexer reads it (`lexrt`): over newlines, `\` escaping the next byte. Its
+## words count; a `#` starts a comment only outside one.
 lr_read := fn(decls : ptr(rt::Vec), cnt : usize, src : ptr(u8), lo : usize, hi : usize) {
   if hi <= lo { return }
   w := str_at((src + lo), hi - lo)
   n := w.len
-  mut quoted := false
+  mut quote : u8 = 0
   mut p : usize = 0
   while p < n {
     b := bytes(w)[p]
@@ -26325,11 +26327,13 @@ lr_read := fn(decls : ptr(rt::Vec), cnt : usize, src : ptr(u8), lo : usize, hi :
         }
       }
       lr_reach_name(decls, cnt, h)
-    } else if b == 35 and not quoted {
+    } else if quote != 0 {
+      if b == 92 { p += 1 } else if b == quote { quote = 0 }
+      p += 1
+    } else if b == 35 {
       while p < n and bytes(w)[p] != 10 { p += 1 }
     } else {
-      if b == 34 or b == 39 { quoted = true }
-      if b == 10 { quoted = false }
+      if b == 34 or b == 39 { quote = b }
       p += 1
     }
   }
