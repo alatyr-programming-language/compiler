@@ -2229,9 +2229,10 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     aro : IbAggRet = ib_agg_ret(ib_b_decls(bp), src, d.ret_ts, d.ret_tl, a, rfc)
     ib_note_folded(bp, rfc)
     match aro { ArWords(w) => { agg_ret = true }; ArNo(c) => {} }
+    ## #1622: a view result is received in a fresh `{ptr, len}` object, whatever its elements.
+    vro : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
+    match vro { Some(vr) => { agg_ret = true; ib_mark_view(bp, vr) }; None => {} }
     if agg_ret {
-      ## #1622: a view result is received in a fresh `{ptr, len}` object.
-      vro : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), src, a, d.ret_ts, d.ret_tl)
       match vro { Some(vr) => { agg = Option(IbSt).Some(ib_view_st()) }; None => { agg = ib_agg_named(bp, a, d.ret_ts, d.ret_tl) } }
       match agg { Some(st) => {}; None => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallResultAgg); return CallOut.CoRefused } }
     } else {
@@ -8682,7 +8683,7 @@ ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : 
   match ce {
     CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
-      return ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, d.ret_ts, d.ret_tl)
+      return ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
     }
     CeGen(g) => {}
     CeNo(c) => {}
@@ -11425,7 +11426,7 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   if bv.rn != 0 {
     if ib_ret_branches(bp, a, e) { return }
     ## #1622: a view result — the pair built in (or held by) a frame object, whose address `ret` carries.
-    rvo : Option(IbVEl) = ib_view_type_elem(bv.decls, bv.src, a, bv.rs, bv.rn)
+    rvo : Option(IbVEl) = ib_view_ty_el(bp, a, bv.rs, bv.rn)
     match rvo {
       Some(rel) => {
         wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(rel))
@@ -11513,6 +11514,11 @@ ib_ret_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : ptr(
 ## census ranks causes rather than one label that blamed width for all of them). `fc` is set when an
 ## enum result's layout takes a niche-folded component (#1723).
 IbAggRet := enum { ArWords(usize), ArNo(Construct) }
+## Whether the type `[s, s+n)` is spelled as a view, not a fixed array (Types §7).
+ib_spells_view := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  vw := lower_layout::sig_type_span(src, s, n)
+  lower_layout::view_elem_span(src, vw.s, vw.n).n != 0 and not ib_span_is_fixed_array(src, s, n)
+}
 ib_agg_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in out a : rt::Arena, in out fc : bool) -> IbAggRet {
   ## #1622: a `Slice(T)` / `[T]` result is its two-word `{ptr, len}` pair (Types §7), returned like a
   ## two-word struct: x86_64's legacy emitter returns it in %rax/%rdx (measured), wasm's as the address
@@ -13333,9 +13339,11 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   ## value and `ret_words` tells the selector to return the words.
   mut rwords : usize = 0
   mut sig_fc := false
+  mut view_ret := false
   if d.ret_tl != 0 and not has_ret {
     rr : IbAggRet = ib_agg_ret(decls, src, d.ret_ts, d.ret_tl, a, sig_fc)
-    match rr { ArWords(w) => { rwords = w }; ArNo(c) => { why.c = c; return BuildOut.Refused } }
+    ## A view of structs, enums or views is its pair too; its element is asked for once the builder exists.
+    match rr { ArWords(w) => { rwords = w }; ArNo(c) => { why.c = c; view_ret = ib_spells_view(src, d.ret_ts, d.ret_tl); if not view_ret { return BuildOut.Refused }; rwords = 2 } }
     has_ret = true
     rk = IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)
   }
@@ -13345,6 +13353,10 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   mut bb : IbB = ib_b_new(f, p, src, decls, d, di, a)
   if rwords > 0 { bb.rs = d.ret_ts; bb.rn = d.ret_tl }
   bp := ptr(mut bb)
+  if view_ret {
+    vto : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
+    match vto { Some(vt) => { ib_mark_view(bp, vt) }; None => { return BuildOut.Refused } }
+  }
   ## The names `ptr(x)` takes, before any binding is made (an address-taken local lives in memory).
   ib_scan_stmts(bp, a, d.body_stmts)
   ib_scan_opt(bp, a, d.value)
