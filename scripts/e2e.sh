@@ -9030,6 +9030,57 @@ _lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
   done
   echo "ok   hashmap_$1(ir-took): insert, get and rehash selected from the shared IR on x86_64"
 }
+## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
+## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
+## instances on the legacy one are read by `shared`. The `HashMap` at `K = ptr(u64)` calls `eq` beside the
+## `eq` of two `ptr(String)`.
+ptr_type_argument_held_test() {
+  local d="$T/ptr_type_argument_held_test" f sel
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ptr_type_argument_held_test: scratch"; fail=1; return; }
+  cat > "$d/ptr_inst.al" <<'EOF'
+## Types §6.2: `Option(ptr(T))` is one word, as an instance's parameter and result and as its type argument.
+Node := struct { v : u64, w : u64 }
+wrap := fn(T : type, p : ptr(T)) -> Option(ptr(T)) { Option(ptr(T)).Some(p) }
+none_of := fn(T : type, p : ptr(T)) -> Option(ptr(T)) { Option(ptr(T)).None }
+pick := fn(T : type, a : Option(ptr(T)), b : ptr(T)) -> ptr(T) {
+  match a { Some(p) => { return p }; None => { return b } }
+}
+same := fn(T : type, v : T) -> T { v }
+shared := fn(n : ptr(Node), m : ptr(Node)) -> u64 {
+  o : Option(ptr(Node)) = wrap(Node, n)
+  z : Option(ptr(Node)) = none_of(Node, n)
+  q : ptr(Node) = pick(Node, o, m)
+  r : ptr(Node) = pick(Node, z, m)
+  if q.v != 40 or r.v != 7 { return 11 }
+  k : Option(ptr(Node)) = same(Option(ptr(Node)), o)
+  match k { Some(p) => { if p.w != 2 { return 12 } }; None => { return 13 } }
+  t : ptr(Node) = same(ptr(Node), m)
+  if t.w != 8 { return 14 }
+  u : ptr(Node) = o.unwrap()
+  if u.w != 2 { return 15 }
+  0
+}
+main := fn() -> u64 {
+  mut a := Node(v = 40, w = 2)
+  mut b := Node(v = 7, w = 8)
+  y := shared(ptr(a), ptr(b))
+  if y != 0 { return y }
+  42
+}
+## expect: run 42
+EOF
+  "$CC" x86-ir "$E2E_TEST/issue1081_derive_ptr_key.al" > "$d/ptr_key.s" 2>/dev/null
+  sel="$(_ir_selected_names "$d/ptr_key.s" alloc__hashmap__)"
+  for f in hashmap_insert hashmap_get hashmap_contains; do
+    case " $sel" in *" ${f}__ptr_u64__u64 "*) ;; *) echo "FAIL ptr_key(ir-took): $f not selected from the IR (selected: $sel)"; fail=1 ;; esac
+  done
+  local E2E_TEST="$d"
+  run ptr_inst 42
+  check_ir_took ptr_inst shared wrap__ptr_inst__Node none_of__ptr_inst__Node pick__ptr_inst__Node same__ptr_ptr_inst__Node same__base__option__Option_ptr_ptr_inst__Node
+  ir_cross ptr_inst 42 shared
+  ir_cross ptr_inst 42 wrap none_of pick same
+}
 ir_call_namesake_arity_derived_held_test() {
   "$CC" x86-ir "$E2E_TEST/ir_call_namesake_arity.al" > "$T/ir_call_namesake_arity.s" 2>/dev/null
   case " $(_ir_selected_names "$T/ir_call_namesake_arity.s" base__derive__)" in
@@ -16786,6 +16837,7 @@ run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
 ir_call_namesake_arity_derived_held_test
 lib_overload_omitted_held_test
+ptr_type_argument_held_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.

@@ -1294,6 +1294,14 @@ a built-in scalar `eq` and `lt` of `base::cmp` are built as the operator they ba
 declares too, an argument whose binding declares no type, and a type a concrete function may take under another
 name are still refused. It is what the `HashMap` instances need (#2516).
 
+**Slice 24 (a pointer as a type argument, and the one-word `Option` of one).** `ptr(X)` is a type argument like
+any other when `X` means the same type in every module, and an instance whose parameter or result is
+`Option(ptr(X))` is built: that value is one word (Types §6.2), passed and returned as a plain function
+passes it, so an instance and its caller agree whichever emitter builds either. A binding with no annotation
+takes its recorded type with the instance's arguments put in (`existing := deref(key_at(K, V, …))` at
+`K = ptr(u64)`). `eq(a, b)` of two pointers is the library's generic, unless their pointee may be the
+`String` that `alloc::string` declares an `eq` for (`ib_ptr_differs`).
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
