@@ -11603,6 +11603,7 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
       mut ci := 0 - 1
       mut ci_arity := 0 - 1
       mut ci_mod := 0 - 1
+      mut ci_om := 0 - 1
       th := name_hash(src, nm.s, nm.n)
       mut jc := dni_lo(cnt, th)
       jce := dni_hi(cnt, th)
@@ -11617,10 +11618,12 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
             ci_arity = i64(i)
             if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { ci_mod = i64(i) }
           }
+          if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { ci_om = i64(i) }
         }
         }
       }
       if ci_mod >= 0 { ci = ci_mod }
+      else if ci_om >= 0 { ci = ci_om }
       else if ci_arity >= 0 { ci = ci_arity }
       ## RECEIVER-KEYED redirect — align with `ret_call_target` so an IMPLICIT-UFCS multi-type-param
       ## method (`r.map(f)`, no arity match → last-declared, often the WRONG same-name overload) resolves
@@ -18388,14 +18391,6 @@ twin_operand_aggregate := fn(e : ptr(Expr), params_head : Option(ptr(mut Param))
   r
 }
 
-## #1925 — does a call of `nargs` arguments fit the generic fn `i` with its type arguments left out
-## (`alloc::vec::iter(v)` for `iter(T, v)`, Types §4.5)? A qualified name that fits this way names its module's
-## fn; counting the written arguments alone, the search took any module's fn of the name.
-targs_omitted := fn(decls : ptr(rt::Vec), i : usize, nargs : usize, src : ptr(u8), a : rt::Arena) -> bool {
-  d := deref(lower_ctx::decl_get(decls, i))
-  d.is_generic and d.arity == nargs + tparam_count(decls, i64(i), src, a)
-}
-
 ## The kind-1 decl index a `Call`'s tail name resolves to, PREFERRING a param arity matching the
 ## call's `nargs` (else the last same-name decl) — so the `*_ret_call` classifiers below pick the
 ## SAME overload the call dispatches to (`option::map`/4 vs `result::map`/5 vs `vec::map`/5), rather
@@ -18419,7 +18414,7 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
-  mut res_omit := 0 - 1        ## the qualified module's own, its type arguments left out
+  mut res_om := 0 - 1
   th := name_hash(src, nm.s, nm.n)
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
@@ -18434,14 +18429,14 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
         if ltac != 0 and d.is_generic and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
-      if segcmp and targs_omitted(decls, i, nargs, src, a) and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_omit = i64(i) }
+      if segcmp and d.is_generic and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
     j += 1
   }
   mut fin := 0 - 1
   if res_mod >= 0 { fin = res_mod }
-  else if res_omit >= 0 { fin = res_omit }
+  else if res_om >= 0 { fin = res_om }
   else if res_ntpc >= 0 { fin = res_ntpc }
   else if res_arity >= 0 { fin = res_arity }
   else { fin = res }
@@ -19846,7 +19841,7 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
-  mut res_omit := 0 - 1        ## the qualified module's own, its type arguments left out
+  mut res_om := 0 - 1
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
   while j < je {
@@ -19863,15 +19858,28 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
         if ltac != 0 and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
-      if segcmp and targs_omitted(decls, i, nargs, src, a) and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_omit = i64(i) }
+      if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
   }
   if res_mod >= 0 { return res_mod }
-  if res_omit >= 0 { return res_omit }
+  if res_om >= 0 { return res_om }
   if res_ntpc >= 0 { return res_ntpc }
   if res_arity >= 0 { return res_arity }
   res
+}
+
+## Whether the generic `i` is the one the path of the call `[cs, …)` names, with every type argument left out
+## (`b::id(v)`, #2379): it takes `nargs` values, and its module is the one the head `[cs, cs+hl)` names where it
+## is written, or `[pms, pms+pml)` for a path the compiler made. No other module's function of that name may
+## answer such a call (Modules §4.1).
+omitted_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, hl : usize, pms : usize, pml : usize, i : usize, nargs : usize, a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.arity <= nargs or d.arity != nargs + tparam_count(decls, i64(i), src, a) { return false }
+  match lower_layout::head_module_at(decls, src, cs, hl) {
+    Some(m) => { mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) }
+    None => { mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) }
+  }
 }
 
 ## The base type name of a decl's FIRST value (non-`type`) parameter — a UFCS/method call's `self`

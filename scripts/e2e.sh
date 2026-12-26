@@ -9701,6 +9701,27 @@ main := fn() -> u64 {
   n
 }
 EOF
+  held_program issue1925_named_module 42 x86_64 <<'EOF'
+@@ b.al
+## a path names its module's generic, the type argument left out
+pub Box := fn(T : type) -> type { struct { v : T, w : T } }
+pub mk := fn(T : type, v : T, w : T) -> Box(T) { return Box(T)(v = v, w = w) }
+pub id := fn(T : type, b : Box(T)) -> T { return b.w }
+pub opt := fn(T : type, b : Box(T)) -> Option(T) { return Option(T).Some(b.w) }
+@@ z.al
+pub Bag := fn(T : type) -> type { struct { v : T, w : T } }
+pub mk := fn(T : type, v : T, w : T) -> Bag(T) { return Bag(T)(v = v, w = w) }
+pub id := fn(T : type, b : Bag(T)) -> T { return b.v }
+pub opt := fn(T : type, b : Bag(T)) -> Option(T) { return Option(T).Some(b.v) }
+@@ main.al
+f := fn(x : b::Box(u64), y : z::Bag(u64)) -> u64 {
+  mut n : u64 = b::id(x) + z::id(y)
+  match b::opt(x) { Some(k) => { n += k } ; None => {} }
+  match z::opt(y) { Some(k) => { n += k } ; None => {} }
+  n
+}
+main := fn() -> u64 { f(b::mk(u64, 100, 20), z::mk(u64, 1, 100)) }
+EOF
 }
 ## #1846, #1401, #1240 (Functions §5.5 step 1, Memory §5.2.1): the ambient of `alloc::with` reaches a call wherever it stands.
 issue1846_ambient_allocator_positions_held_test() {
