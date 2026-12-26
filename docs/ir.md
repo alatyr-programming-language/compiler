@@ -1302,6 +1302,12 @@ takes its recorded type with the instance's arguments put in (`existing := deref
 `K = ptr(u64)`). `eq(a, b)` of two pointers is the library's generic, unless their pointee may be the
 `String` that `alloc::string` declares an `eq` for (`ib_ptr_differs`).
 
+**Slice 25 (a function as an argument).** An instance takes a `fn(…)` parameter as one code address and calls
+through it (§3.7). The signature is written with the generic's type parameters
+(`less : fn(a : K, b : K) -> bool`), so each type in it is read with the instance's arguments put in (`fv_ty`).
+A function's own signature, the text after the `=` of `h := inc`, keeps the types it is written with. What a
+plain function refuses in such a call (a float, a capture, a narrow view) an instance refuses too (#2531).
+
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
 instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
