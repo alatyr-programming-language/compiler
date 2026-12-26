@@ -358,6 +358,22 @@ land_deviation_table() { # base head -> the table text on stdout
   git show "$2:$f" 2>/dev/null
 }
 
+## A PR that moves the pin publishes what it leaves unmet (#1644): the table as it will stand on main names
+## every open issue labelled `spec-<release>`. The decider and its plants are spec_pin_check's. A table the
+## PR deletes is refused here, so this is not asked only where the head has one.
+pr_pin_move_deviations_check() { # base head -> 0 no pin move, or every issue is listed; 1 REFUSE
+  local d rc=0
+  git diff --name-only "$1...$2" | grep -qx 'src/spec_revision\.al' || return 0
+  d="$(mktemp -d)" || { echo "  REFUSE: no scratch directory, so the pin's known deviations cannot be checked"; return 1; }
+  land_deviation_table "$1" "$2" > "$d/table"
+  gh issue list -R "$REPO" --state open --limit 5000 --json number,labels \
+    --jq '.[] | "\(.number)\t\([.labels[].name] | join(","))"' > "$d/issues" 2>/dev/null || : > "$d/issues"
+  bash "$ROOT/scripts/spec_pin_check.sh" --deviations "$d/table" "$d/issues" > "$d/out" 2>&1 || rc=1
+  sed 's/^/  /' "$d/out"; rm -rf "$d"
+  [ "$rc" = 0 ] || echo "  REFUSE: the pin moves without its known deviations (#1644)"
+  return "$rc"
+}
+
 ## The table lines the PR itself adds or rewrites: `+` lines of the diff from its merge base with <base>
 ## to <head> (#2177). The open check judges only these. A line inherited from an old base is not the PR's:
 ## main's own table answers for main, and the merged table above falls back to the head on any conflict
@@ -1818,7 +1834,7 @@ oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=331  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290, +11 #1438
+LAND_SELFTEST_EXPECTED=336  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290, +11 #1438
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -2187,6 +2203,22 @@ Not a bullet.
     rc=0; out="$(pr_deviation_issues_open_check "$(land_deviation_added_lines dm da)" "$(printf '11\n14')")" || rc=$?
     [ "${rc:-0}" = 1 ] && case "$out" in *' #17.'*) ;; *) false ;; esac ) >/dev/null 2>&1
   _ck $? deviation-issues-allowed-an-added-line-naming-a-closed-issue
+
+  ## A pin move is refused without a row for each labelled issue, and without the table (#1644). pa moves
+  ## the pin and keeps the table; pd moves it and deletes the table; da moves nothing.
+  ( set -e; cd "$gd"
+    git switch --quiet -c pa d0; mkdir src; echo 2 > src/spec_revision.al; git add src; git commit --quiet -m pin
+    git switch --quiet -c pd; git rm --quiet "$dt"; git commit --quiet -m drop ) >/dev/null 2>&1
+  ( cd "$gd" && gh() { printf '11\tspec-1.2.0\n15\tbug\n'; }; pr_pin_move_deviations_check dm pa ) >/dev/null 2>&1
+  _ck $? pin-move-refused-with-every-labelled-issue-listed
+  out="$( cd "$gd" && gh() { printf '11\tspec-1.2.0\n15\tspec-1.2.0\n'; }; pr_pin_move_deviations_check dm pa 2>&1 )"; rc=$?
+  [ "$rc" = 1 ] && case "$out" in *' #15.'*) ;; *) false ;; esac; _ck $? pin-move-allowed-with-an-unlisted-issue
+  out="$( cd "$gd" && gh() { printf '11\tspec-1.2.0\n'; }; pr_pin_move_deviations_check dm pd 2>&1 )"; rc=$?
+  [ "$rc" = 1 ] && case "$out" in *'no known-deviations issue table'*) ;; *) false ;; esac; _ck $? pin-move-allowed-to-delete-the-table
+  ( cd "$gd" && gh() { return 1; }; pr_pin_move_deviations_check dm pa ) >/dev/null 2>&1; [ $? = 1 ]
+  _ck $? pin-move-took-a-failed-issue-query-for-a-pass
+  ( cd "$gd" && gh() { return 1; }; pr_pin_move_deviations_check dm da ) >/dev/null 2>&1
+  _ck $? pin-check-asked-of-a-pr-that-moves-no-pin
 
   # ---- 5e · a CLEAN CHANGELOG.md merge over a promotion still files the PR's bullet under
   #      `## Unreleased` (#1319). u0 has one Unreleased bullet; ua adds one below it; up promotes u0's
@@ -3341,6 +3373,7 @@ if git cat-file -e "$HEAD_SHA:scripts/known-deviations.issues.tsv" 2>/dev/null; 
   PR_TEXT="$(gh pr view "$PR" -R "$REPO" --json body,title --jq '.title + "\n" + .body' 2>/dev/null || true)"
   pr_deviation_issues_closed_by_pr_check "$DEV_TABLE" "$PR_TEXT" || shape_fail=1
 fi
+pr_pin_move_deviations_check "$BASE" "$HEAD_SHA" || shape_fail=1
 pr_seed_version_append_only_check "$CHANGED" "${dels:-0}" || shape_fail=1
 for oracle in scripts/corpus.manifest scripts/idiom.baseline scripts/needle.baseline; do
   printf '%s\n' "$CHANGED" | grep -qx "$oracle" || continue
