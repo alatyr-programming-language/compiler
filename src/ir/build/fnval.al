@@ -10,8 +10,9 @@
 ## taken by place) refuses the function: it stays legacy.
 ##
 ## Outside this module: a value that captures (a lifted lambda with more parameters than it was written
-## with), floats, results past the seven register words, narrow views and fixed arrays, whose convention
-## holds only between IR-built functions (`ir::sig_has_narrow_view`, `ir::ap_plan_begin`).
+## with), floats, results past the seven register words, narrow views, fixed arrays and memory that holds an
+## `f32`, whose convention holds only between IR-built functions (`ir::sig_has_narrow_view`,
+## `ir::ap_plan_begin`, `ir::f32cell`).
 (Decl, Expr, Arg, Param) := ast
 streq := lower_ctx::streq
 arg_p := ast::arg_p
@@ -180,6 +181,7 @@ fv_decl_ok := fn(bp : ptr(mut IbB), d : Decl, pos : usize) -> bool {
   if pos == 0 or not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN { return false }
   if d.name_len != 0 and lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if ir::sig_has_fixed_array(d) or ir::sig_has_narrow_view(ib_b_decls(bp), src, d) { return false }
+  if ir::f32cell::sig_f32_cell(ib_b_decls(bp), src, d) { return false }
   no : Option(usize) = fv_count(src, pos)
   match no { Some(n) => { n == d.arity }; None => { false } }
 }
@@ -385,7 +387,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   mut res : Option(IbKS) = Option(IbKS).None
   mut agg : Option(IbSt) = Option(IbSt).None
   if rs.n != 0 {
-    if ib_type_is_float(decls, src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResult) }
+    if type_is_float(decls, src, rs.s, rs.n) or f32_in_type(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResult) }
     res = ib_type_ks(decls, src, rs.s, rs.n)
     match res {
       Some(kr) => {
@@ -417,7 +419,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
       Some(gq) => {
         ga := deref(arg_p(gq))
         pt : IbSpan = fv_param(src, cv.pos, j)
-        if pt.n == 0 or ib_type_is_float(decls, src, pt.s, pt.n) { return fv_no(bp, e, Construct.ECallArgType) }
+        if pt.n == 0 or type_is_float(decls, src, pt.s, pt.n) or f32_in_type(src, pt.s, pt.n) { return fv_no(bp, e, Construct.ECallArgType) }
         ## A view goes only between functions that agree on its element width: whole words do.
         veo : Option(IbVEl) = ib_view_ty_el(bp, a, pt.s, pt.n)
         match veo { Some(ve) => { if not ve.utf8 and ve.stride < 8 { return fv_no(bp, e, Construct.ECallArgType) } }; None => {} }

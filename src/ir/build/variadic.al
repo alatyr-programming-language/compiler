@@ -28,7 +28,7 @@ pub ib_rest_param := fn(d : Decl) -> Option(Param) {
 }
 ## The element layout of the slice the variadic parameter `pm` receives, when both emitters lay it out alike.
 pub ib_rest_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Option(IbVEl) {
-  if ib_type_is_float(ib_b_decls(bp), ib_b_src(bp), pm.ts, pm.tl) { return Option(IbVEl).None }
+  if type_is_float(ib_b_decls(bp), ib_b_src(bp), pm.ts, pm.tl) { return Option(IbVEl).None }
   eo : Option(IbVEl) = ib_view_elem(bp, a, pm.ts, pm.tl)
   match eo { Some(el) => { if el.utf8 or el.stride < 8 or ib_vel_pair(el) { return Option(IbVEl).None } }; None => {} }
   eo
