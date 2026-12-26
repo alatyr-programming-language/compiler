@@ -234,7 +234,7 @@ ct_kind_name := fn(k : CtKind) -> Option(str) {
     CtKind::CkNone => { return Option(str).Some("None") }
   }
 }
-ct_kind_known := fn(k : CtKind) -> bool {
+pub ct_kind_known := fn(k : CtKind) -> bool {
   n : Option(str) = ct_kind_name(k)
   match n { Some(_) => { return true }; None => { return false } }
 }
@@ -251,7 +251,7 @@ ct_kind_untyped := fn(k : CtKind) -> bool {
 
 ## The base-prelude scalar name `[ts, ts+tl)` as its `ScalarKind` case (Stdlib appendix §4.1); `CkUnknown`
 ## for any other name, a type parameter without an instance included.
-ct_scalar_case := fn(ts : usize, tl : usize, src : ptr(u8)) -> CtKind {
+pub ct_scalar_case := fn(ts : usize, tl : usize, src : ptr(u8)) -> CtKind {
   if tl == 0 { return CtKind.CkUnknown }
   nm := str_at((src + ts), tl)
   if nm == "bool" { return CtKind.CkBool }
@@ -281,7 +281,7 @@ ct_all_digits := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## name is not a type this program can classify, so no caller guesses an arm for it. `Tuple` is this
 ## compiler's own case for a product `(T0, T1)`. A prelude scalar is a `Scalar`, though the prelude spells
 ## `bool` as a brand (CT-6); a raw union shares the enum's declaration kind and is told apart first.
-ct_type_case := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CtKind {
+pub ct_type_case := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CtKind {
   if tl == 0 { return CtKind.CkUnknown }
   if str_at((src + ts), 1) == "[" { return CtKind.CkArray }
   if str_at((src + ts), 1) == "(" { return CtKind.CkTuple }

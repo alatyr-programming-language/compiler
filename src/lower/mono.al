@@ -42,8 +42,8 @@ param_any := ast::param_any
 ## instance (`Result(u64, u64)` — NO callee type-PARAMETER in the return). Lets `block_decl_type` type
 ## the bound local `m` so a later `m.unwrap()` / `m.expect(msg)` / `m.ok()` (implicit-UFCS, receiver-keyed)
 ## recovers its type-args from `m`'s declared return — the call-site-local recovery, one level deep.
-## Returns 0/0 for a non-call RHS, a non-enum return, or a return that NAMES a callee type-parameter
-## (e.g. a generic `map`/`ok` return `Result(U, E)`/`Option(T)`): resolving those needs substitution the
+## Returns 0/0 for a non-call RHS, a non-enum return, or a return that NAMES a callee type-parameter the
+## call does not write (e.g. a generic `map`/`ok` return `Result(U, E)`/`Option(T)`): resolving those needs substitution the
 ## SLOT path performs but this source-scan resolver cannot, so they stay on the fail-loud path (bounded).
 call_rhs_concrete_enum_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   mut res := CSpan(s = 0, n = 0)
@@ -53,6 +53,11 @@ call_rhs_concrete_enum_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr
         esp := call_ret_enum_span_d(v, decls, src, a)
         ci := ret_call_target(decls, src, cs, cl, nargs, ah, a)
         if esp.n != 0 and ci >= 0 {
+          ## #1994: a generic callee whose type arguments are written has a result type with them put in
+          ## (`allocate(u8, …)` answers `Result(Handle(u8), AllocError)`), the one the instance is keyed by.
+          mut ca := a
+          wo : Option(CSpan) = ir::inst_call_ret(decls, src, usize(ci), nargs, ah, ca)
+          match wo { Some(w) => { return w }; None => {} }
           ## CONCRETE only: reject if any top-level return type-arg names a callee type-parameter.
           mut k := 0
           mut go := true
@@ -427,10 +432,11 @@ pub recv_full_emit := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a :
 }
 ## The ONE receiver lookup behind `recv_full_pre` and `recv_full_emit`: a receiver Var's FULL declared
 ## type span, from the statement list `head` (`block_decl_type`, a flat scan) or else from `params`.
-## 0/0 when unresolvable.
+## A receiver that is itself a call returning an enum (`find(k).unwrap()`) has the type a binding of that call
+## would have. 0/0 when unresolvable.
 pub recv_full_in := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   vn := var_name_span(e)
-  if vn.n == 0 { return CSpan(s = 0, n = 0) }
+  if vn.n == 0 { return call_rhs_concrete_enum_span(e, decls, src, a) }
   mut ts := 0
   mut tl := 0
   if stmt_any(head) {
@@ -676,18 +682,18 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
       collect_insts_expr(hi, insts, decls, src, a, penv)
     }
     Expr::StrLit(ss, sl, lbl, _ps, _pn) => {}
-    ## The six `Expr` variants this collector visits NOTHING for, spelled out instead of left off the
+    ## A value loop's body is reached from here alone: no statement list holds it (#2193).
+    Expr::Loop(body) => { collect_insts_stmts(body, insts, decls, src, a, penv) }
+    ## The five `Expr` variants this collector visits NOTHING for, spelled out instead of left off the
     ## match (#544 stage 1 / #557): `BoolLit`, `FloatLit`, `CompField` and `FnRef` are leaves with no
-    ## sub-expression to walk, and `Loop` carries statements that `collect_insts_stmts` reaches on its
-    ## own. `Lambda` is the one that is NOT self-evidently empty — the driver's FN-6 lifting rewrites
+    ## sub-expression to walk. `Lambda` is the one that is NOT self-evidently empty — the driver's FN-6 lifting rewrites
     ## every `Expr::Lambda` to an `Expr::FnRef` plus a synthetic top-level Decl before this pass runs,
     ## so no `Lambda` node survives to be walked here; if that ever stops holding, a generic instance
     ## used only inside a lambda body would go unregistered. This walk is a COLLECTOR, not an emitter:
     ## a missed variant registers no instance rather than writing a wrong value, and unlike
-    ## `lower::rodata`'s sibling group arm (#668) none of these six is known to lose anything. Until
+    ## `lower::rodata`'s sibling group arm (#668) none of these five is known to lose anything. Until
     ## #655 this whole module was skipped by `check`, so the non-exhaustiveness was invisible.
-    Expr::BoolLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef
-      | Expr::Loop => {}
+    Expr::BoolLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
 }
 
@@ -798,13 +804,15 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
             ## unchecked/while) can resolve its type argument from those locals via `block_decl_type` (which is a
             ## FLAT scan of COLLECT_BODY). The fn-level COLLECT_BODY doesn't see them (they're nested). Restore
             ## after so siblings of the AllocWith keep the fn scope. src has no `alloc::with` → dormant → neutral.
+            ## The allocator expression is evaluated outside the body, so it is collected first.
+            collect_insts_expr(ae, insts, decls, src, a, penv)
             saved_cb := COLLECT_BODY
             COLLECT_BODY = b
             collect_insts_stmts(b, insts, decls, src, a, penv)
             COLLECT_BODY = saved_cb
             s = nx
           }
-          Stmt::Break(_bv, _bd, nx) => { s = nx }
+          Stmt::Break(bv, _bd, nx) => { if ir::expr_present(bv) { collect_insts_expr(bv, insts, decls, src, a, penv) } ; s = nx }
           Stmt::Continue(_cd, nx) => { s = nx }
           Stmt::ExprStmt(e, nx) => {
             collect_variadic_print_call(e, head, insts, decls, src, a, penv)
@@ -812,7 +820,11 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
             s = nx
           }
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { collect_insts_expr(fv, insts, decls, src, a, penv); s = nx }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { collect_insts_expr(fpv, insts, decls, src, a, penv); s = nx }
+          Stmt::FieldPathAssign(pl, fpv, nx) => {
+            collect_insts_expr(pl, insts, decls, src, a, penv)
+            collect_insts_expr(fpv, insts, decls, src, a, penv)
+            s = nx
+          }
           Stmt::Return(rv, nx) => { collect_insts_expr(rv, insts, decls, src, a, penv); s = nx }
           Stmt::If(c, th, el, nx) => {
             collect_insts_expr(c, insts, decls, src, a, penv)

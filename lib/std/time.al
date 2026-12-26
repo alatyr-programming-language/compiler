@@ -23,7 +23,7 @@ read_clock := fn(a : ptr(mut Arena), clk : usize) -> Timespec {
     Result::Err(e) => { return Timespec(sec = 0, nsec = 0) }
   }
   aa := deref(a)
-  tbase := get(i64, aa, Handle(i64)(idx = tidx))
+  tbase := base::alloc::get(i64, aa, Handle(i64)(idx = tidx))
   tp := unchecked bitcast(usize, tbase)
   secp := unchecked bitcast(ptr(mut i64), tp)
   nsecp := unchecked bitcast(ptr(mut i64), tp + 8)

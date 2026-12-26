@@ -1451,7 +1451,7 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## etc.); word-sized / unknown keeps the full 8-byte `movq` (else the 7 neighbouring bytes
     ## are clobbered).
     push_str(sb, "  popq %rax\n  popq %rbx\n")
-    emit_deref_store(sb, deref_pointee_bytes(dptr, cx))
+    emit_deref_store(sb, deref_store_bytes(dptr, cx))
   }
 }
 ## The `Stmt::FieldPathAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). A nested

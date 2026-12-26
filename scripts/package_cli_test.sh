@@ -74,7 +74,7 @@ run_help_version() {
   # cheap pre-build stage instead of going red here with a diagnostic that never names a version.
   # The revision is a TARGET, not conformance (compiler#1000; spec 9438d00, Overview §6 and TOOL-21):
   # the line says so and names where the known deviations are published (#1126 S3).
-  printf 'alatyr 0.8.26, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
+  printf 'alatyr 0.8.27, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
   version_ok=1
   for arg in --version -V version; do
     (cd "$tmp" && "$CC" "$arg") >"$out" 2>"$err"
@@ -1169,6 +1169,338 @@ EOF
   else
     echo "FAIL manifest_structural_config(spaced_alias): rc=$got out=$out"; fail=1
   fi
+  rm -rf "$tmp"
+}
+
+# usage: write_prelude_package <dir> <main source>   a one-target package around one module
+write_prelude_package() {
+  mkdir -p "$1/src"
+  cat >"$1/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0",
+  targets = [
+    Target(
+      name = "app",
+      machine = Machine.Linux(Arch.x86_64, Env.gnu, Startup.raw),
+      kind = Kind.executable,
+      output = "app"
+    ),
+  ]
+)
+EOF
+  printf '%s\n' "$2" >"$1/src/main.al"
+}
+
+# usage: check_prelude_package <name> <main source> [<module> <its source> [<root source>]]   runs to 42
+check_prelude_package() {
+  tmp=$(mktemp -d "$ROOT/target/package-prelude.XXXXXX")
+  write_prelude_package "$tmp" "$2"
+  if [ $# -ge 4 ]; then printf '%s\n' "$4" >"$tmp/src/$3.al"; fi
+  if [ $# -ge 5 ]; then printf '%s\n' "$5" >>"$tmp/package.al"; fi
+  (cd "$tmp" && "$CC" run package.al) >"$tmp/out" 2>"$tmp/err"
+  prc=$?
+  if [ "$prc" = 42 ]; then
+    echo "ok   package-prelude($1): 42"
+  else
+    echo "FAIL package-prelude($1): rc=$prc"
+    cat "$tmp/err"
+    fail=1
+  fi
+  rm -rf "$tmp"
+}
+
+# #2266, #642 — Stdlib §1: the base tier is available everywhere, unqualified. Each package below names
+# one base-prelude item and nothing else that would load the prelude.
+run_package_prelude() {
+  check_prelude_package Option 'main := fn() -> i32 { o := Option(i32).Some(42); match o { Some(v) => { v }; None => { 1 } } }'
+  check_prelude_package u128 'main := fn() -> i32 { a := u128(words = [40, 0]); b := u128(words = [2, 0]); c := a + b; if c == u128(words = [42, 0]) { 42 } else { 1 } }'
+  check_prelude_package uint 'main := fn() -> i32 { a := uint(192)(words = [40, 0, 0]); b := uint(192)(words = [2, 0, 0]); c := a + b; if c == uint(192)(words = [42, 0, 0]) { 42 } else { 1 } }'
+  check_prelude_package Slice 'H := struct { v : Slice(u64), k : i32 }
+main := fn() -> i32 { mut a := [u64(1), 2, 3]; h := H(v = Slice(u64)(ptr = ptr(a[0]), len = 3), k = 39); if h.v.len == 3 { h.k + 3 } else { 1 } }'
+  check_prelude_package arena_over 'main := fn() -> i32 { mut buf : [bits8; 64] = [0; 64]; ar := arena_over(ptr(mut buf[0]), 64); if ar.cap == 64 { 42 } else { 1 } }'
+  check_prelude_package Arena 'cap_of := fn(ar : Arena) -> usize { ar.cap }
+main := fn() -> i32 { mut buf : [bits8; 64] = [0; 64]; if cap_of(Arena(base = ptr(mut buf[0]), cap = 64, off = 0)) == 64 { 42 } else { 1 } }'
+  check_prelude_package AllocError 'f := fn(e : AllocError) -> i32 { match e { OutOfMemory => { 42 }; BadAlignment => { 1 }; SizeTooLarge => { 2 } } }
+main := fn() -> i32 { f(AllocError.OutOfMemory) }'
+  check_prelude_package assert 'main := fn() -> i32 { mut n := 41; n = n + 1; assert(n == 42); n }'
+  check_prelude_package min 'main := fn() -> i32 { min(i32, 42, 77) }'
+  check_prelude_package max 'main := fn() -> i32 { max(i32, 42, 7) }'
+  check_prelude_package clamp 'main := fn() -> i32 { clamp(i32, 99, 1, 42) }'
+  # The word stands in `package.al`, the root module, and in no other file.
+  for w in 'max(i32, 1, 42)' 'match Option(i32).Some(42) { Some(v) => { v }; None => { 1 } }' 'match Result(i32, i32).Ok(42) { Ok(v) => { v }; Err(e) => { e } }'; do
+    check_prelude_package "root-file-${w%%(*}" 'main := fn() -> i32 { code() }' zed 'pub z := 1' "code := fn() -> i32 { $w }"
+  done
+}
+
+# The controls: a package that declares its own `Option` or `Arena` keeps it, and an enum's own variant
+# `Slice` is not the prelude's type.
+run_package_prelude_owned() {
+  check_prelude_package own-Option 'Option := fn(T : type) -> type { enum { Some(T), None, Unknown } }
+main := fn() -> i32 { o := Option(i32).Unknown; match o { Some(v) => { v }; None => { 1 }; Unknown => { 42 } } }'
+  check_prelude_package own-Arena 'Arena := struct { live : bool, n : i32 }
+main := fn() -> i32 { ar := Arena(live = true, n = 42); if ar.live { ar.n } else { 1 } }'
+  check_prelude_package own-Slice-variant 'Cut := enum { Slice(i32, i32), Whole }
+main := fn() -> i32 { c := Cut.Slice(40, 2); match c { Slice(a, b) => { a + b }; Whole => { 1 } } }'
+  # A program's own `Option` or `Result` beside a word that loads a prelude module. `max` and `clamp` are a
+  # local and a field here; the last rows need the library's own `Option` as well, in one program.
+  own_opt='Option := fn(T : type) -> type { enum { Some(T), None, Unknown } }'
+  arms='{ Some(v) => { v }; None => { 1 }; Unknown => { 2 } }'
+  check_prelude_package own-Option-max-local "$own_opt
+main := fn() -> i32 { max := 3; o := Option(i32).Some(39); match o { Some(v) => { v + max }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Result-clamp-field 'Result := fn(T : type, E : type) -> type { enum { Ok(T), Err(E), Maybe } }
+R := struct { clamp : i32 }
+main := fn() -> i32 { r := R(clamp = 40); o := Result(i32, i32).Ok(2); match o { Ok(v) => { v + r.clamp }; Err(e) => { e }; Maybe => { 1 } } }'
+  check_prelude_package own-Option-assert-max "$own_opt
+main := fn() -> i32 { o := Option(i32).Some(2); assert(1 == 1); match o { Some(v) => { max(i32, v, 42) }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Option-char "$own_opt
+main := fn() -> i32 { c : char = 'a'; o := Option(i32).Some(42); if c != 'a' { return 7 }; match o $arms }"
+  check_prelude_package own-Option-u128-local "$own_opt
+main := fn() -> i32 { u128 := 2; o := Option(i32).Some(40); match o { Some(v) => { v + u128 }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Option-Slice "$own_opt
+main := fn() -> i32 { mut a := [u64(1), 2, 3]; s := Slice(u64)(ptr = ptr(a[0]), len = 3); o := Option(i32).Some(39); match o { Some(v) => { v + i32(s.len) }; None => { 1 }; Unknown => { 2 } } }"
+  check_prelude_package own-Option-library-Option "$own_opt
+main := fn() -> i32 { r := Result(i32, i32).Ok(42); k := base::option::unwrap_or(i32, base::result::ok(i32, i32, r), 7); o := Option(i32).Unknown; match o { Some(v) => { v }; None => { 1 }; Unknown => { k } } }"
+  check_prelude_package own-Option-in-a-module 'main := fn() -> i32 { r := Result(i32, i32).Ok(1); o := Option(i32).Some(2); match o { Some(v) => { lib::run() + v }; None => { 1 } } }' \
+    lib "$own_opt
+pub run := fn() -> i32 { max := 1; o := Option(i32).Some(39); match o { Some(v) => { v + max }; None => { 1 }; Unknown => { 2 } } }"
+  # The root's own enum, matched in the root while the prelude is loaded: the arms were compared with the
+  # library's `AllocError`.
+  check_prelude_package own-AllocError-in-the-root 'main := fn() -> i32 { code(1) }' zed 'pub z := 1' 'AllocError := enum { Full, Bad(i32) }
+code := fn(n : i32) -> i32 { r := Result(i32, i32).Ok(1); e := AllocError.Bad(41 + n); match e { Full => { 0 }; Bad(k) => { k } } }'
+}
+
+# Modules §3, §5; Declarations §6.1 — a bare name is what the calling module, or its nearest ancestor,
+# declares or binds, whatever the prelude declares. `main`, `cmp`, `slice` and `option` are modules
+# under the root here; the last three share the last segment of a library module's name, which is no scope.
+run_package_prelude_nearest() {
+  for f in max min; do
+    check_prelude_package "root-$f" "main := fn() -> i32 { a : i32 = 1; b : i32 = 77; $f(a, b) }" zed 'pub z := 1' "$f := fn(a : i32, b : i32) -> i32 { 42 }"
+  done
+  check_prelude_package root-clamp 'main := fn() -> i32 { a : i32 = 1; clamp(a, a, a) }' zed 'pub z := 1' 'clamp := fn(a : i32, b : i32, c : i32) -> i32 { 42 }'
+  check_prelude_package root-sort 'main := fn() -> i32 { o := Option(i32).Some(1); a : i32 = 41; match o { Some(v) => { sort(a, v) }; None => { 1 } } }' zed 'pub z := 1' 'sort := fn(a : i32, b : i32) -> i32 { a + b }'
+  check_prelude_package root-binds-max 'main := fn() -> i32 { a : i32 = 1; max(a, a) }' zed 'pub max := fn(a : i32, b : i32) -> i32 { 42 }' 'max := zed::max'
+  check_prelude_package root-generic-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { max(i32, 1, 77) }' 'max := fn(T : type, a : T, b : T) -> T { 42 }'
+  check_prelude_package root-concrete-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { a : i32 = 1; max(a, a) }' 'max := fn(a : i32, b : i32) -> i32 { 42 }'
+  check_prelude_package root-binding-from-cmp 'main := fn() -> i32 { o := Option(i32).Some(1); cmp::run() }
+pub top := fn(a : i32, b : i32) -> i32 { 42 }' cmp 'pub run := fn() -> i32 { a : i32 = 1; max(a, a) }' 'max := main::top'
+  check_prelude_package root-generic-from-option 'main := fn() -> i32 { o := Option(i32).Some(1); option::run() }' option 'pub run := fn() -> i32 { unwrap_or(i32, 1, 42) }' 'unwrap_or := fn(T : type, a : T, b : T) -> T { b }'
+  check_prelude_package root-generic-from-slice 'main := fn() -> i32 { o := Option(i32).Some(1); slice::run() }' slice 'pub run := fn() -> i32 { sort(i32, 42) }' 'sort := fn(T : type, a : T) -> T { a }'
+  check_prelude_package root-Arena-from-alloc 'main := fn() -> i32 { o := Option(i32).Some(1); alloc::run() }' alloc 'pub run := fn() -> i32 { a := Arena(n = 42, live = true); if a.live { a.n } else { 1 } }' 'Arena := struct { n : i32, live : bool }'
+  # The controls: the prelude's own function where nothing on the chain declares the name.
+  check_prelude_package prelude-from-cmp 'main := fn() -> i32 { cmp::run() }' cmp 'pub run := fn() -> i32 { max(i32, 1, 42) }'
+}
+
+# Declarations §6.1, Modules §2, §3, §5 — a word of the prelude is the program's own wherever the program
+# binds it, whether the prelude is loaded or not. `@` stands for the word in each template; every program
+# is valid and runs to 42 with the program's own binding. The loader line uses `Result`, so no template binds that word at the root.
+# usage: check_own_word <kind> <words> <main source> [<source of the module zed>]
+check_own_word() {
+  own_ldr='ldr := fn() -> i32 { r := Result(i32, i32).Ok(1); match r { Ok(v) => { v }; Err(e) => { e } } }'
+  for w in $2; do
+    own_main=$(printf '%s' "$3" | sed "s/@/$w/g")
+    own_zed=$(printf '%s' "${4:-pub z := 1}" | sed "s/@/$w/g")
+    check_prelude_package "own-word-$1-$w" "$own_main" zed "$own_zed"
+    check_prelude_package "own-word-$1-$w-loaded" "$own_ldr
+$own_main" zed "$own_zed"
+  done
+}
+
+run_package_own_words() {
+  two='pub two := fn() -> i32 { 2 }'
+  rec='pub @ := struct { k : i32 }'
+  sum='pub @ := enum { Aa(i32), Bb }'
+  inc='pub @ := fn(a : i32) -> i32 { a + 1 }'
+  arms='match e { Aa(v) => { v }; Bb => { 1 } }'
+  # A value: a local, a parameter, a pattern's binding, a field, a variant.
+  check_own_word match 'clamp max' 'E := enum { A(i32), B }
+main := fn() -> i32 { e := E.A(42); match e { A(@) => { @ }; B => { 1 } } }'
+  check_own_word param 'uint assert' 'f := fn(@ : i32) -> i32 { @ }
+main := fn() -> i32 { f(@ = 42) }'
+  check_own_word param-fn 'char bits8' 'f := fn(@ : fn(i32) -> i32, n : i32) -> i32 { @(n) }
+inc := fn(a : i32) -> i32 { a + 1 }
+main := fn() -> i32 { f(inc, 41) }'
+  check_own_word field 'Slice clamp' 'R := struct { @ : i32 }
+main := fn() -> i32 { r := R(@ = 42); r.@ }'
+  check_own_word variant 'Option Slice' 'E := enum { @(i32, i32), Zz }
+main := fn() -> i32 { e := E.@(40, 2); match e { @(v, w) => { v + w }; Zz => { 1 } } }'
+  # A function, called and by method, its own or through a binding and a listed projection.
+  check_own_word method 'max assert' '@ := fn(a : i32, b : i32) -> i32 { a - b }
+main := fn() -> i32 { n : i32 = 44; n.@(2) }'
+  check_own_word binding-method 'max min' '@ := zed::@
+main := fn() -> i32 { n : i32 = 41; n.@() }' "$inc"
+  check_own_word projection 'min clamp' '(@, two) := zed
+main := fn() -> i32 { n : i32 = 39; @(n) + two() }' "$inc
+$two"
+  # A type, its own or through a binding (renamed too) and a listed projection.
+  check_own_word struct 'Arena AllocError' '@ := struct { k : i32 }
+f := fn(v : @) -> i32 { v.k }
+main := fn() -> i32 { f(@(k = 42)) }'
+  check_own_word binding-struct 'Option AllocError' '@ := zed::@
+f := fn(v : @) -> i32 { v.k }
+main := fn() -> i32 { f(@(k = 42)) }' "$rec"
+  check_own_word binding-enum 'Option AllocError' "@ := zed::@
+main := fn() -> i32 { e : @ = @.Aa(42); $arms }" "$sum"
+  check_own_word renamed-enum 'Option AllocError' "@ := zed::Own
+main := fn() -> i32 { e := @.Aa(42); $arms }" 'pub Own := enum { Aa(i32), Bb }'
+  check_own_word projection-struct 'Option AllocError' '(@, two) := zed
+main := fn() -> i32 { v := @(k = 40); v.k + two() }' "$rec
+$two"
+  # A path names the module's own, whatever the prelude or the built-in conversion of the name is.
+  check_own_word path 'assert max char bits8' 'main := fn() -> i32 { n : i32 = 41; zed::@(n) }' "$inc"
+  check_own_word path-struct 'Option Arena' 'f := fn(v : zed::@) -> i32 { v.k }
+main := fn() -> i32 { f(zed::@(k = 42)) }' "$rec"
+  check_own_word path-enum 'Option Result' "main := fn() -> i32 { e := zed::@.Aa(42); $arms }" "$sum"
+  check_own_word module-binding 'assert arena_over' 'g := zed
+main := fn() -> i32 { g::@(41) }' "$inc"
+  # Without another prelude word only: with the prelude loaded these stop on an older fault, which the
+  # parent has too.
+  check_prelude_package own-word-match-u128 'E := enum { A(i32), B }
+main := fn() -> i32 { e := E.A(42); match e { A(u128) => { u128 }; B => { 1 } } }' zed 'pub z := 1'
+  check_prelude_package own-word-param-fn-max 'f := fn(max : fn(i32) -> i32, n : i32) -> i32 { max(n) }
+inc := fn(a : i32) -> i32 { a + 1 }
+main := fn() -> i32 { f(inc, 41) }' zed 'pub z := 1'
+  check_prelude_package own-word-binding-struct-Arena 'Arena := zed::Arena
+f := fn(v : Arena) -> i32 { v.k }
+main := fn() -> i32 { f(Arena(k = 42)) }' zed 'pub Arena := struct { k : i32 }'
+  # The converse: a sibling's `bits8` is not in scope in `main`, where the word is the conversion.
+  check_prelude_package own-word-sibling-bits8 'ap := fn(f : fn(i32) -> i32) -> i32 { k : u32 = 41; f(i32(u8(bits8(k)))) }
+inc := fn(a : i32) -> i32 { a + 1 }
+main := fn() -> i32 { ap(inc) }' zed 'pub bits8 := fn(a : u32) -> u32 { a + 7 }'
+}
+
+# Declarations §6.1 — a module binds one of two functions that two other modules declare under one name with
+# different signatures. The call's parameters and its result are the bound function's, whichever of the
+# two modules sorts first; `usr` declares nothing of the name, and neither does the root.
+run_package_binds_one_of_two() {
+  for m in one:two two:one; do
+    tmp=$(mktemp -d "$ROOT/target/package-prelude.XXXXXX")
+    write_prelude_package "$tmp" 'main := fn() -> i32 { usr::run(41) }'
+    printf 'pub pick := fn(a : i32, m : str) -> i32 { a + i32(m.len) }\n' >"$tmp/src/${m%:*}.al"
+    printf 'pub pick := fn(m : str, i : usize) -> usize { i }\n' >"$tmp/src/${m#*:}.al"
+    printf 'pick := %s::pick\npub run := fn(x : i32) -> i32 { pick(x, "m") }\n' "${m%:*}" >"$tmp/src/usr.al"
+    (cd "$tmp" && "$CC" run package.al) >"$tmp/out" 2>"$tmp/err"
+    prc=$?
+    if [ "$prc" = 42 ]; then
+      echo "ok   package-binds-one-of-two($m): 42"
+    else
+      echo "FAIL package-binds-one-of-two($m): rc=$prc"
+      cat "$tmp/err"
+      fail=1
+    fi
+    rm -rf "$tmp"
+  done
+}
+
+# #1775 — a user module `char` in a program that also loads `base::char`, by a path or by the `char` type
+# alone. A bare call in it names its own function, then its parent's (Modules §3, §5), never the library's:
+# base `to_upper(97)` is 65 and base `is_digit(65)` is false. The parent of `char` is the package root, whose
+# code stands in `package.al`. The last row is a generic beside `base::slice::sort`.
+run_package_module_named_char() {
+  own='pub to_upper := fn(c : u8) -> u8 { c - 55 }
+pub run := fn() -> i32 { i32(to_upper(97)) }'
+  check_prelude_package char-by-path 'main := fn() -> i32 { if base::char::to_upper(97) != 65 { return 1 }; char::run() }' char "$own"
+  check_prelude_package char-by-type "main := fn() -> i32 { c : char = 'a'; if u32(c) != 97 { return 1 }; char::run() }" char "$own"
+  check_prelude_package char-parent 'main := fn() -> i32 { if base::char::to_upper(97) != 65 { return 1 }; char::run() }' \
+    char 'pub run := fn() -> i32 { if is_digit(65) { 42 } else { 7 } }' 'is_digit := fn(c : u8) -> bool { c == 65 }'
+  check_prelude_package slice-generic 'main := fn() -> i32 { mut a : [i32; 3] = [3, 42, 2]; base::slice::sort(i32, a[0..3]); if a[2] != 42 { return 1 }; slice::run() }' \
+    slice 'sort := fn(T : type, s : Slice(T)) -> T { s[0] }
+pub run := fn() -> i32 { a : [i32; 2] = [42, 7]; sort(i32, a[0..2]) }'
+}
+
+# #1244 — `bitsN(x)` and `char(n)` in a function that also handles a function value: such a function is built
+# by the legacy x86_64 emitter, which resolved the conversion by its name, called `<module>__bits8` or
+# `<module>__char`, and stopped at the linker. Each program runs as a single file and as a package. The
+# range check of `bits8(300)` traps (Types §4.2); 0xD800 is a surrogate, which `char(n)` refuses through
+# `panic`, exit 1, and not yet through `trap()` (#1427). The programs stand here and not in `test/`: the
+# other backends trap on a function value (#1189), and the shared IR builds none.
+# usage: check_conv_fn_value <name> <exit code> <source>
+check_conv_fn_value() {
+  tmp=$(mktemp -d "$ROOT/target/package-prelude.XXXXXX")
+  write_prelude_package "$tmp" "$3"
+  for how in src/main.al package.al; do
+    (cd "$tmp" && "$CC" run "$how") >"$tmp/out" 2>"$tmp/err"
+    prc=$?
+    if [ "$prc" = "$2" ]; then
+      echo "ok   conv-fn-value($1, $how): $prc"
+    else
+      echo "FAIL conv-fn-value($1, $how): rc=$prc, expected $2"
+      cat "$tmp/err"
+      fail=1
+    fi
+  done
+  rm -rf "$tmp"
+}
+
+run_package_conv_fn_value() {
+  check_conv_fn_value bits 42 'eq8 := fn(b : bits8) -> bool { u8(b) == 98 }
+eq16 := fn(b : bits16) -> bool { u16(b) == 9800 }
+eq32 := fn(b : bits32) -> bool { u32(b) == 980000 }
+eq64 := fn(b : bits64) -> bool { u64(b) == 98 }
+main := fn() -> u64 {
+  mut n : u64 = 97
+  n = n + 1
+  f8 := eq8
+  f16 := eq16
+  f32v := eq32
+  f64v := eq64
+  if not f8(bits8(98)) { return 1 }
+  if not f8(bits8(n)) { return 2 }
+  if not f16(bits16(n * 100)) { return 3 }
+  if not f32v(bits32(n * 10000)) { return 4 }
+  if not f64v(bits64(n)) { return 5 }
+  42
+}'
+  check_conv_fn_value char 42 'holds := fn(c : char, f : fn(char) -> bool) -> bool { f(c) }
+is_b := fn(c : char) -> bool { u32(c) == 98 }
+main := fn() -> u64 {
+  mut n : u32 = 97
+  n = n + 1
+  if not holds(char(n), is_b) { return 1 }
+  if not holds(char(98), is_b) { return 2 }
+  if holds(char(n + 1), is_b) { return 3 }
+  f := is_b
+  if f(char(n)) { 42 } else { 4 }
+}'
+  check_conv_fn_value bits8-traps 132 'any8 := fn(b : bits8) -> bool { true }
+main := fn() -> u64 {
+  mut n : u64 = 299
+  n = n + 1
+  f := any8
+  if f(bits8(n)) { 7 } else { 8 }
+}'
+  check_conv_fn_value char-surrogate 1 'anyc := fn(c : char) -> bool { true }
+main := fn() -> u64 {
+  mut n : u32 = 55295
+  n = n + 1
+  f := anyc
+  if f(char(n)) { 7 } else { 8 }
+}'
+}
+
+# #535 — `lib/base/slice.al` from a package: its public functions resolve by path, and a private one is
+# refused by visibility (Modules §3) both called and named as a value.
+run_package_base_visibility() {
+  check_prelude_package base-slice-sort 'main := fn() -> i32 { mut a : [i32; 3] = [3, 42, 2]; base::slice::sort(i32, a[0..3]); a[2] }'
+  tmp=$(mktemp -d "$ROOT/target/package-visibility.XXXXXX")
+  for form in 'base::slice::sift_down(i32, a[0..3], 3, 0)' 'f := base::slice::sift_down' 'f := helper::secret'; do
+    rm -rf "$tmp/p"
+    write_prelude_package "$tmp/p" "main := fn() -> i32 {
+  mut a : [i32; 3] = [3, 42, 2]
+  base::slice::sort(i32, a[0..3])
+  $form
+  42
+}"
+    printf 'secret := fn() -> i32 { 42 }\npub open := fn() -> i32 { secret() }\n' >"$tmp/p/src/helper.al"
+    (cd "$tmp/p" && "$CC" check package.al) >"$tmp/out" 2>"$tmp/err"
+    vrc=$?
+    if [ "$vrc" = 1 ] && grep -qF 'check: invalid at line 4 in main' "$tmp/err"; then
+      echo "ok   package-visibility($form): refused"
+    else
+      echo "FAIL package-visibility($form): rc=$vrc"
+      cat "$tmp/err"
+      fail=1
+    fi
+  done
   rm -rf "$tmp"
 }
 
@@ -3517,6 +3849,14 @@ run_path_dep dep_declared main__main
 run_path_dep dep_alias_use d__math__answer
 run_dep_config_diag
 run_manifest_structural_config
+run_package_prelude
+run_package_prelude_owned
+run_package_prelude_nearest
+run_package_own_words
+run_package_binds_one_of_two
+run_package_module_named_char
+run_package_conv_fn_value
+run_package_base_visibility
 run_dep_cycle_diag
 run_dep_spelling_identity
 run_missing_entry_diag

@@ -4729,6 +4729,13 @@ a64_bound_lambda := fn(body : Option(ptr(mut Stmt)), src : ptr(u8), ns : usize, 
   return 0 - 1
 }
 
+## Extend again the word of a signed sub-word place (`place_sext_bytes`).
+a64_place_sext := fn(e : ptr(Expr), src : ptr(u8), in out sb : rt::StrBuf) {
+  xw := lower_layout::place_sext_bytes(e, src)
+  if xw == 1 { push_str(sb, "  sxtb x0, w0\n") }
+  if xw == 2 { push_str(sb, "  sxth x0, w0\n") }
+  if xw == 4 { push_str(sb, "  sxtw x0, w0\n") }
+}
 emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) {
   match deref(e) {
     Expr::FnRef(fnpos, fms, fml) => {
@@ -5129,8 +5136,10 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       isglob := a64_is_global(decls, src, ins, inl, a)
       mut voff := a64_local_off(body_head, src, ins, inl, pcount, a, decls)
       if pidx >= 0 { voff = 16 + pidx * 8 }
-      useframe := inl != 0 and (not isagg) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
-      useglob := inl != 0 and (not isagg) and (not useframe) and isglob
+      ## a struct parameter's slot holds the struct's address: that address, not the slot's, is `ptr(h)` (#553)
+      byref := pidx >= 0 and (not isagg) and a64_param_struct_nl(params_head, src, ins, inl, a, decls) != 0
+      useframe := inl != 0 and (not isagg) and (not byref) and ((pidx >= 0) or (voff >= 0 and (not isglob)))
+      useglob := inl != 0 and (not isagg) and (not byref) and (not useframe) and isglob
       mut usewordagg := false
       if isstruct and voff >= 0 {
         lts := a64_local_struct_ns(body_head, src, ins, inl, a)
@@ -5140,9 +5149,10 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
           usewordagg = true
         }
       }
+      if byref { push_str(sb, "  ldr x0, [x29, #") ; push_int(sb, voff) ; push_str(sb, "]\n") }
       if useframe { push_str(sb, "  add x0, x29, #") ; push_int(sb, voff) ; push_str(sb, "\n") }
       if useglob { push_str(sb, "  adrp x0, ") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n  add x0, x0, :lo12:") ; lower_layout::push_global_label(sb, decls, src, ins, inl) ; push_str(sb, "\n") }
-      if (not deepaddr) and (not useframe) and (not useglob) and (not usewordagg) { push_str(sb, "  brk #0 // unsupported addr-of\n") }
+      if (not deepaddr) and (not byref) and (not useframe) and (not useglob) and (not usewordagg) { push_str(sb, "  brk #0 // unsupported addr-of\n") }
     }
     ## `deref(<scalar ptr>)` — LOAD one word through the pointer. The pointer value (a frame slot holding
     ## an address, or `ptr(x)` inline) → x0, then `ldr x0, [x0]`. SCALAR only: a struct-through-pointer
@@ -5155,7 +5165,11 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
     ## arm would read EIGHT bytes where one was meant — a wrong value where there had been a trap.
     Expr::Deref(inner) => {
       emit_a64_expr(inner, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-      a64_std_load_width_x0(deref_bitcast_pointee_bytes(inner, body_head, src), deref_bitcast_pointee_signed(inner, body_head, src), sb)
+      drec : ir::VTy = sema::sema_deref_vty(e, inner, src)
+      drw := lower_layout::vty_sub_word(drec)
+      drg : ir::Sgn = drec.sg
+      if drw != 0 { a64_std_load_width_x0(drw, ir::sgn_eq(drg, ir::Sgn.SgS), sb) }
+      else { a64_std_load_width_x0(deref_bitcast_pointee_bytes(inner, body_head, src), deref_bitcast_pointee_signed(inner, body_head, src), sb) }
     }
     Expr::Bin(op, l, r) => {
       ## `f.name == "x"` over a `comptime for` variable is a comptime fact (Comptime §5.1).
@@ -6148,6 +6162,7 @@ emit_a64_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
     Expr::Lambda => { push_str(sb, "  brk #0 // unsupported expr Lambda\n") }
     Expr::Loop => { push_str(sb, "  brk #0 // unsupported expr Loop\n") }
   }
+  a64_place_sext(e, src, sb)
 }
 
 ## Emit a SCALAR statement-match arm chain. The caller has already evaluated the integer scrutinee into
@@ -8763,7 +8778,13 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
               ## Issue #441 — the STORE counterpart of the narrowed load, and it decides the OTHER way: a
               ## sub-word pointee recovered from the preserved `bitcast` is a located refusal rather than a
               ## narrow store (see the helper for the measurement). Width 8 keeps the former `str x0, [x1]`.
-              a64_deref_store_width_x1(deref_bitcast_pointee_bytes(pe, body_head, src), sb)
+              ## Any other sub-word pointee is the type sema recorded, and the store is as wide.
+              dsw := deref_bitcast_pointee_bytes(pe, body_head, src)
+              drs := lower_layout::vty_sub_word(sema::sema_ptr_pointee_vty(pe, src))
+              if dsw != 8 or drs == 0 { a64_deref_store_width_x1(dsw, sb) }
+              if dsw == 8 and drs == 1 { push_str(sb, "  strb w0, [x1]\n") }
+              if dsw == 8 and drs == 2 { push_str(sb, "  strh w0, [x1]\n") }
+              if dsw == 8 and drs == 4 { push_str(sb, "  str w0, [x1]\n") }
             }
             s = nx
           }

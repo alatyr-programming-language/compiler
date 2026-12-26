@@ -30,7 +30,7 @@ pub omap_is_empty := fn(K : type, V : type, m : ptr(OMap(K, V))) -> bool { retur
 omap_key_elem := fn(K : type, V : type, m : ptr(OMap(K, V)), i : usize) -> ptr(mut K) {
   mm := deref(m)
   ab := deref(mm.arena)
-  base := alloc::get(K, ab, Handle(K)(idx = mm.kidx))
+  base := base::alloc::get(K, ab, Handle(K)(idx = mm.kidx))
   base_int := unchecked bitcast(usize, base)
   unchecked bitcast(ptr(mut K), base_int + i * size(K))
 }
@@ -39,7 +39,7 @@ omap_key_elem := fn(K : type, V : type, m : ptr(OMap(K, V)), i : usize) -> ptr(m
 omap_val_elem := fn(K : type, V : type, m : ptr(OMap(K, V)), i : usize) -> ptr(mut V) {
   mm := deref(m)
   ab := deref(mm.arena)
-  base := alloc::get(V, ab, Handle(V)(idx = mm.vidx))
+  base := base::alloc::get(V, ab, Handle(V)(idx = mm.vidx))
   base_int := unchecked bitcast(usize, base)
   unchecked bitcast(ptr(mut V), base_int + i * size(V))
 }
@@ -90,10 +90,10 @@ omap_grow := fn(K : type, V : type, in out m : OMap(K, V)) -> Result(usize, Allo
   nkidx := allocate(deref(m.arena), K, new_cap * size(K), align(K))?.idx
   nvidx := allocate(deref(m.arena), V, new_cap * size(V), align(V))?.idx
   aa := deref(m.arena)
-  oldk := unchecked bitcast(usize, alloc::get(K, aa, Handle(K)(idx = m.kidx)))
-  newk := unchecked bitcast(usize, alloc::get(K, aa, Handle(K)(idx = nkidx)))
-  oldv := unchecked bitcast(usize, alloc::get(V, aa, Handle(V)(idx = m.vidx)))
-  newv := unchecked bitcast(usize, alloc::get(V, aa, Handle(V)(idx = nvidx)))
+  oldk := unchecked bitcast(usize, base::alloc::get(K, aa, Handle(K)(idx = m.kidx)))
+  newk := unchecked bitcast(usize, base::alloc::get(K, aa, Handle(K)(idx = nkidx)))
+  oldv := unchecked bitcast(usize, base::alloc::get(V, aa, Handle(V)(idx = m.vidx)))
+  newv := unchecked bitcast(usize, base::alloc::get(V, aa, Handle(V)(idx = nvidx)))
   ksz := size(K)
   vsz := size(V)
   mut i : usize = 0
@@ -158,7 +158,7 @@ pub omap_insert := fn(K : type, V : type, in out m : OMap(K, V), key : K, value 
 ## unmodified. Non-consuming.
 pub omap_keys := fn(K : type, V : type, m : ptr(OMap(K, V))) -> Slice(K) {
   mm := deref(m)
-  base := alloc::get(K, deref(mm.arena), Handle(K)(idx = mm.kidx))
+  base := base::alloc::get(K, deref(mm.arena), Handle(K)(idx = mm.kidx))
   Slice(K)(ptr = unchecked bitcast(ptr(K), bitcast(usize, base)), len = mm.len)
 }
 
@@ -166,7 +166,7 @@ pub omap_keys := fn(K : type, V : type, m : ptr(OMap(K, V))) -> Slice(K) {
 ## belongs to key `i`). Aliases the backing; valid while the map is unmodified. Non-consuming.
 pub omap_values := fn(K : type, V : type, m : ptr(OMap(K, V))) -> Slice(V) {
   mm := deref(m)
-  base := alloc::get(V, deref(mm.arena), Handle(V)(idx = mm.vidx))
+  base := base::alloc::get(V, deref(mm.arena), Handle(V)(idx = mm.vidx))
   Slice(V)(ptr = unchecked bitcast(ptr(V), bitcast(usize, base)), len = mm.len)
 }
 
