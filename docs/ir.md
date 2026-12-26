@@ -200,6 +200,23 @@ selector ever infers signedness, and there is no "unknown" default to drift.
 - **Frame objects** (`$k`) are per-function memory with a size and alignment: aggregate locals,
   address-taken scalars, spill-proof temporaries, sret buffers. `addr $k` yields their address.
 - **Globals and rodata** are symbols with a layout; `addr @sym` yields their address.
+  `ptr(G)` (#1995) is `addr @G` when the global's data cells are the layout a reader through the pointer
+  uses: a scalar, an array of 8-byte elements, or a struct of one word per field. x86_64 inlines an
+  immutable scalar or struct, so its read-only cell (Memory §2.3) is laid down where its address is taken,
+  once per program (#1706). A wasm global has no memory address: the wasm selector takes only a `load` or
+  `store` straight at `addr @G` and declines any other use of it.
+  A **fixed-array value** is a place and a layout: a name, a field, `deref(p)` (#1819), `unchecked v`
+  (#1856), or an `if` / `match` whose taken arm is copied into a fresh object (#1855). Whoever stores or
+  passes it copies all `N` elements. `p[lo..hi]` through a pointer to an array is a view of the pointee
+  (#1835, Types §6.4), its bounds checked against the array's length when they are not literals (#2359). Through a pointer only an array of 1- or
+  8-byte integers is built (`ib_arr_read_agreed`): a legacy body lays `[bool; N]` out one word per element.
+  `ptr(xs[i])` and `ptr(s.f)` (#1995) are the address the load of the same place would read, an element's
+  after its `bound`. While a legacy body may read through the pointer, only a layout both emissions share
+  leaves the function: an integer element of 1 or 8 bytes (an element's own address not at a signed byte,
+  which a legacy `deref(p)` does not extend), an 8-byte native-order scalar field, a word-tier
+  struct. A narrower field stays refused, because a legacy reader takes its whole slot, and so does
+  `ptr(mut bs[i])` of a narrower element, because a store through a pointer moved a word (#549). Legacy loads
+  and stores move the pointee's width since #2488; these refusals have not been measured again after it.
   A `str` literal's bytes are one more such symbol: the builder decodes the literal's escapes once into
   the program's literal table, and `addr @str<k>` names entry `k` (#1576). Each selector places those
   bytes read-only — x86_64, aarch64 and riscv64 in `.rodata` under a label of the selected function,
@@ -500,7 +517,10 @@ and `T` is an element type it lays out. Its `ptr` field may be `ptr(b[k])` for a
 `k` inside it and an element of the view's own type, signedness (`sgn_eq`) and stride — the same
 address `ib_view_range` makes for `b[k..]`; any other element or array address as a view literal's `ptr`
 is refused in `ib_view_lit_elem_ptr`, and `ptr(b[k])` anywhere else stays refused in `ib_bx_addr_of`
-(Q4). A struct with a direct `[u8|i8|bits8; N]` field is laid out in the byte tier
+(Q4). A view may have `str` elements (#2304): such an element layout
+has a stride of 16 and no kernel type, and an index or a `for` copies the `{ptr, len}` pair into an object of
+its own (`ib_view_str_elem`), behind the bound check of any view index. An array of `str` is not built, nor a
+store into such a view. A struct with a direct `[u8|i8|bits8; N]` field is laid out in the byte tier
 (`lower_layout::layout_kind`), and a `@packed` one byte by byte; the builder now lays out both as locals,
 with an array of 1-byte elements (`[bool; N]` too) at stride 1 (Types §6.4) and a
 struct child only when it is word-granular, so that its word and byte layouts coincide. A levered struct
@@ -607,7 +627,7 @@ type arguments are inferred rather than written`), and each argument is a writte
 caller binds. At most three type parameters are allowed. With the type parameters replaced, every value
 parameter and the result must be a kernel scalar or a pointer passed by value; any
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
-is not an extern, `@inline`, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
+is not an extern, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
 The legacy instance pass must bind the call to the same declaration (`lower::generic_decl_of`), and no
 non-generic function anywhere may share the name, because the legacy emitter may route such a call to
 that namesake (`nongen_type_match`). Both of those refusals are `… binds to another declaration`.
@@ -1141,8 +1161,9 @@ which needs no generic struct:
   would not do: `sx_call` asks for the result spelling through a copy of its arena and goes on
   allocating from the original;
 - it is answered only when every type parameter it names is bound to a built-in scalar name, not a
-  pointer. A built-in name means the same in every module, and a pointer argument
-  could make the instance niche-folded, which is left where it was. The enum must be the only enum and
+  pointer, or to a non-generic struct or enum that is the only type of its name among
+  the declarations (`ib_type_name_unique`). Either means the same in every module, and a pointer
+  argument could make the instance niche-folded, which is left where it was. The enum must be the only enum and
   the only type of its name among the declarations, so any module that resolves the spelling, a
   selector's included, reaches the same declaration. The self-build declares a second `Option`
   (`ast::Option`), so none of its instances move and this slice owes no promotion;
@@ -1151,12 +1172,125 @@ which needs no generic struct:
   An IR-built caller also checks that the spelling resolves alike from its module and from the
   generic's (`type_span_resolves_alike`).
 
-The remaining instances follow by measured share: `str` and type applications as arguments, a body that spells `T`
-(it needs the spelling substituted, from sema's spelling records), and overload sets. The twins select instance bodies only where that does not lower their counts (epic
+**Slice 6 (`out` and `in out` parameters).** An instance's by-place parameter takes a plain function's
+convention at the type the instance gives it. A scalar one arrives as the address of the caller's place
+(#1962), and the caller passes that address: `ib_param_takes_place` judges a parameter spelled exactly as a
+type parameter at the argument the call writes, both when the scan marks the locals whose address is
+passed and when the call passes it. A struct or enum one arrives as any aggregate parameter does. An
+aggregate parameter that names no type parameter is a plain function's parameter in every instance, so an
+IR-built caller passes it as such, when its name resolves alike from the caller's module. Assigning a
+whole struct into an `in out T` stays refused (#1637).
+
+**Slice 7 (type applications in the body).** A body that spells a type parameter inside a type is no longer
+refused as a whole. Every type spelling the builder lays out goes through `ib_sp` first: it answers the
+spelling with each type parameter replaced by its written argument, under slice 4's rules for the
+argument, and remembers it for the instance, so one spelling is written once. Where the replacement is
+not taken, the type is not laid out and the instance is refused at that node. The same holds when a type
+is declared under a type parameter's name, because the spelling may then be another declaration's. Slice
+4's rule for a signature takes a generic struct too, and one made of one-word scalars (`Handle(T)`) is
+returned as its words. A body that names a type parameter alone, as a value or as a callee, stays refused.
+
+**Slice 8 (pointers, and `verify.checked`).** A pointer is one word whatever it points at, so an instance
+returns and takes `ptr(mut T)`, bound at the pointee the instance reads, and a `bitcast` target is read the
+same way. A local whose initializer is a `bitcast` to a pointer type has that type. `comptime if
+verify.checked` keeps the branch of the builder's own mode (Comptime §7.5, CT-11). That is the lexical
+mode, because the unchecked instance of a function that reads it is never asked of the builder. A `@convert`
+function that reads it stays refused: a call inside `unchecked` needs its unchecked instance (#364), and the
+twins, which have one copy, would answer such a call from the checked one.
+
+**A tail `match` or `if` whose value is an aggregate (#2315).** A struct, enum or view has no vreg for the
+branches to meet in, so when such a `match` or `if` is the function's result each branch returns its own
+value (`ib_ret_branches`), as the same `match` written as the last statement does. A branch that diverges
+(`panic(…)`) returns none. `base`'s `unwrap`, `expect` and `unwrap_or` have this shape, so their instances
+at a struct leave the legacy emitter, whose arm for a one-word struct moves no word at all.
+
+**Slice 9 (type arguments left out, and view parameters).** A call that leaves out its type arguments
+(Functions §2.4), as a method (`o.unwrap()`) or not (`unwrap(o)`), is written out in full first
+(`ib_omitted`) and then built as any generic call. The type arguments are read off the first value
+argument: its parameter is declared `G(T, …)` and the argument is an instance of the same `G`. Every
+generic of the name with the right number of parameters is tried, and exactly one must match, so the
+receiver's type tells `Option`'s `unwrap` from `Result`'s. None or two matches keep the old refusal, and so
+does a declaration other than the one mono's collector binds. That collector now types a receiver that is
+itself a call (`find(k).unwrap()`), so the instance is in its list. A `str` or slice parameter that names
+no type parameter arrives as a plain function's view parameter does (`ib_view_param`).
+
+**Slice 10 (type arguments that are applications).** A type argument may apply a generic struct or enum
+(`Result(Handle(u8), AllocError)`): the base and every argument must be the only type of their name or a
+built-in scalar, so the spelling means the same in every module (`ib_targ_app`). mono's collector puts the
+written type arguments into a callee's result type (`ir::inst_call_ret`), so `allocate(a, u8, …).expect(…)`
+names the instance at `Handle(u8)`; it named one at `Handle(T)`, which no call asks for.
+
+**Slice 11 (an instance's own type parameter as an argument).** `inner(T, v)` in the body of an instance
+names the type `T` is bound to there (`ib_own_targ`), and `size(T)` and `align(T)` ask about it. A type
+argument that only contains the parameter (`inner(Option(T), v)`) is still refused.
+
+**Slice 12 (a result that names no type parameter).** An instance may return a struct or enum written
+without a type parameter (`Result(usize, AllocError)`), when its spelling means the same in every module
+(`ib_inst_ret_arg`). The caller and the instance ask the same function, so both read one layout.
+
+**Slice 13 (`comptime match` and `comptime if` over a type).** One statement list is selected and built, in
+a scope of its own; the others leave nothing in the IR. The selection is asked of the emitters' own
+evaluator (`lower::comptime_type_kind`, `lower::comptime_scalar_num_kind`): the kind of `typeinfo(X)`, `X` a
+type parameter, a type, or the type an outer arm bound; the numeric kind of a `Scalar`; and `not`, `and` and
+`or` over such tests with literal `true` and `false` arms. Everything else refuses the function, and so does
+a use of a bound name anywhere but in a nested `comptime match`. A condition is the value of the selected
+arm, which the legacy emitters read wrongly when the first arm is `false` (#2367).
+
+**Slice 14 (`comptime for` over a type's members).** The loop over the `.fields` of a struct without type
+parameters, or the `.variants` of an enum, is built as one copy of its body per member, in declaration order,
+each in a scope and a record context of its own (`ir::rec_enter_iter`). A scalar has no members, so its body
+is built zero times. Before a copy is built, the comptime names in it are written out (`ib_ct_sub`): `f.type`
+becomes the member's type, `f.name` its name as a literal, `v.(f)` the plain field `v.<name>`. What follows
+sees an ordinary body, and a name still left in it refuses the function. Loops nest: every enclosing variable
+keeps its member, where the legacy x86_64 emitter holds one at a time (#2371) and reads `f.name` as an empty
+`str` (#2373). Tuple components, array elements and packs are not built yet.
+
+**Slice 15 (a generic call beside a namesake).** A call that writes its type arguments is built when the
+non-generic functions of its name take another number of arguments and stand in other modules, which is all
+the legacy instance pass asks (`lower::nongen_type_match`, `lower::generic_decl_of`). It is what the derived
+`eq` needs beside `alloc::string::eq`. A call that leaves type arguments out is still refused beside any
+namesake.
+
+**Slice 16 (`comptime for` over a range).** `comptime for i in lo .. hi` is built as one copy of its body per
+value, in an ordinary function as well as in an instance. `i` is bound to a constant of its recorded type, not
+written out as a literal, so checked arithmetic on it keeps its trap. The bounds are folded by the emitters'
+shared `lower_layout::comp_range_bound`, over literals, constants that are the only declaration of their name,
+a member count and the variables of the enclosing ranges; the last the legacy emitters refuse. A range of more
+than `IB_CT_COPIES` copies stays with the target's own emission, as does a bound the fold cannot read.
+
+**Slice 17 (the size of an enum).** `size(T)` and `align(T)` of an enum are its layout's. With the store at
+the pointee sema recorded (`slot := f(T, …)`, `deref(slot) = x`) an instance builds `alloc::deque`'s slot
+helpers.
+
+**Slice 18 (an `@inline` generic).** The instance is substituted at the call (Codegen §3.5 item 3), by
+`ib_inline_inst`: its body is built into the caller with a builder state of its own, so its names, module, type
+parameters and records are the instance's and no local of the caller is visible to it. Each argument is built
+once, before the body. The caller is refused when a parameter is not a scalar or a pointer by value, when the
+body returns or uses `?` anywhere but in its last statement, and when a checked operation would land inside the
+caller's `unchecked` region (V10). This builds `Vec`'s element operations, which read through `vec_base`.
+
+**Slice 19 (a spelling read across modules).** `ib_push_bare` drops the `::` qualifiers of a type argument it puts
+into a synthesized spelling: `io::IoError` in `Result(OsArena, io::IoError)` is written in `std::os` and read where
+the caller stands. The bare name is the only type of that name (`ib_targ_everywhere`), so it is the same type.
+
+**Slice 20 (`str` as a type argument).** An instance at `str` (`Vec(str)`'s operations) takes and returns the
+`{ptr, len}` pair a plain function's `str` parameter and result are (`ib_targ_str`). `size(T)` and `align(T)`
+answer 16 and 8. The body needs a `str` behind a pointer, so three forms are built in every function, not only in
+an instance: `deref(p)` and `deref(p) = v` at a `str` pointee copy the pair whole, and `ptr(s)` of a `str` local is
+the address of its pair. The twins decline a function with any of the three (`ir::fn_deref_whole`). A declaration
+that spells the type parameter (`y : T = x`) still refuses the instance, whatever the argument.
+
+**Slice 21 (a value receiver of a generic `ptr(X)` parameter).** `v.at(0)` with `at(T, v : ptr(Vec(T)), i)` passes
+`v` by the address of its place (Functions §1.4), as for a plain function (#2274): the pointee is the one
+the instance gives `X` (`ib_inst_pointee`). Sema binds the type parameters from such a receiver
+(`sema_spell_unify`) and so records the type of the call's result, which arithmetic, a comparison and a local over
+the call need.
+
+The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
-instances to the IR: slice 1 owes none, since the self-build's one scalar instance, `parser__node_ptr__u8`,
-takes an `rt::Arena` and returns `ptr(mut T)` and stays refused (`CInstSig`); the frozen seed and Stage1
-emit byte-identical GAS.
+instances to the IR. Slice 1 owed none: the self-build's one scalar instance, `parser__node_ptr__u8`,
+takes an `rt::Arena` and returns `ptr(mut T)`, and only slice 8 builds that. Since then every instance the
+self-build emits comes from the IR.
 
 ### 7.3 Why slice 1 is small in rows and still first
 

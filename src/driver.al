@@ -41,6 +41,7 @@ arg_any := ast::arg_any
 stmt_p := ast::stmt_p
 stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
+WordKind := lexrt::WordKind
 ## Local aliases for the cross-module state types — a struct constructed through a
 ## fully-`::` qualified path does not lower in construction position (the documented
 ## codegen gap), so alias them and construct via the bare name. The lexer is now `lexrt`
@@ -172,51 +173,19 @@ d_collect_enum_table := fn(decls : rt::Vec, src : ptr(u8), in out ev : rt::Vec) 
   collect_enum_aliases(decls, src, ev)
 }
 
-## Issue #1751 — the PASS-1 alias table the struct-literal parse follows (`parser::set_alias_tbl`):
-## one 6-word record per `name := path` declaration (kind 0, no arity, a right-hand side that is a
-## recorded path or a single name — the shapes `lower_layout::qualified_module_alias` reads), `name,
-## module, rhs` spans. Which of them stand for a module or a struct is the parser's question.
-d_alias_table_words := fn(decls : rt::Vec) -> usize {
-  mut w : usize = 0
+## Issues #1751, #1839 — the PASS-1 declarations a type name can mean (`parser::set_type_decls`): the handles of
+## every struct, enum and value declaration. PASS 2 refills `decls`; the records themselves stay in `tar`.
+collect_type_decls := fn(decls : rt::Vec, src : ptr(u8), in out tar : rt::Arena, in out tv : rt::Vec) {
   mut di : usize = 0
   while di < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, di)))
-    if d.kind == 0 and d.arity == 0 { w = w + 6 }
-    di += 1
-  }
-  w
-}
-collect_alias_table := fn(decls : rt::Vec, in out av : rt::Vec) {
-  mut di : usize = 0
-  while di < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, di)))
-    ## The right-hand side: a recorded path (`n::S`, `a::b`), else a single name (`g := geo`), which
-    ## the parser keeps as the value `Var`.
-    mut ars : usize = 0
-    mut arl : usize = 0
-    if d.kind == 0 and d.arity == 0 {
-      if d.ret_tl != 0 { ars = d.ret_ts ; arl = d.ret_tl }
-      else {
-        vsp := d_var_span(d.value)
-        ars = vsp.s
-        arl = vsp.n
-      }
-    }
-    if arl != 0 {
-      ## bind each span to a local before pushing (the `deref(<call>)` field hazard noted above).
-      ans := d.name_start
-      anl := d.name_len
-      ams := d.mod_start
-      aml := d.mod_len
-      rt::vec_push(av, ans)
-      rt::vec_push(av, anl)
-      rt::vec_push(av, ams)
-      rt::vec_push(av, aml)
-      rt::vec_push(av, ars)
-      rt::vec_push(av, arl)
+    h := rt::vec_get(decls, di)
+    d := deref(decl_at(Decl, h))
+    if d.kind == lower_layout::DECL_KIND_VALUE or d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM {
+      rt::vec_push(tv, h)
     }
     di += 1
   }
+  lower_layout::build_layout_name_index(ptr(tv), src, tar)
 }
 
 collect_struct_table := fn(decls : rt::Vec, src : ptr(u8), in out sv : rt::Vec) {
@@ -1860,7 +1829,7 @@ expr_call_info := fn(e : ptr(Expr)) -> CallInfo {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CallInfo(is_call = false, cs = 0, cl = 0, nargs = 0, ah = Option.None) }
   }
 }
-d_var_span := fn(e : ptr(Expr)) -> CSpan {
+pub d_var_span := fn(e : ptr(Expr)) -> CSpan {
   match deref(e) {
     Expr::Var(s, n) => { CSpan(s = s, n = n) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
@@ -3818,22 +3787,10 @@ pub push_module_name := fn(in out bld : strbuf::StrBuf, p : str, in out seps : r
 ## spec#192 (owner decision 2026-11-25; Modules §1 / MOD-17 once the pin moves, refused until then by
 ## the latent-gap rule) — a scanned source file or directory whose stem maps to a module path segment
 ## must have a stem that is an identifier (Grammar §2.2) and is not a keyword or a reserved word
-## (Grammar §2.3). The word list is §2.3's own: its keyword block (which includes `in`) and the reserved
-## `async` / `await`. The contextual-only `out`, `scoped` and `is` are ordinary identifiers outside their
-## positions; MOD-18 (Modules §1; pinned spec 1.15.0) makes a contextual-keyword stem ill-formed as
-## well, so they are refused by the rule with their own reason. This is not the lexer's `kw_kind` set, which answers a different
-## question (how a token is lexed) and omits `mod`, `abi`, `scoped`, `async` and `await`.
-StemWord := enum { StemPlain, StemKeyword, StemContextual }
-d_stem_word := fn(s : str) -> StemWord {
-  if s == "pub" or s == "mut" or s == "comptime" or s == "unchecked" or s == "when" { return StemWord.StemKeyword }
-  if s == "and" or s == "or" or s == "not" { return StemWord.StemKeyword }
-  if s == "if" or s == "else" or s == "match" or s == "loop" or s == "while" or s == "for" { return StemWord.StemKeyword }
-  if s == "in" or s == "break" or s == "continue" or s == "return" or s == "defer" { return StemWord.StemKeyword }
-  if s == "struct" or s == "enum" or s == "union" or s == "fn" or s == "type" or s == "mod" { return StemWord.StemKeyword }
-  if s == "abi" or s == "dyn" or s == "async" or s == "await" { return StemWord.StemKeyword }
-  if s == "out" or s == "scoped" or s == "is" { return StemWord.StemContextual }
-  StemWord.StemPlain
-}
+## (Grammar §2.3). The word list is §2.3's own (`lexrt::word_kind`): its keyword block (which includes
+## `in`) and the reserved `async` / `await`. The contextual-only `out`, `scoped` and `is` are ordinary
+## identifiers outside their positions; MOD-18 (Modules §1; pinned spec 1.15.0) makes a
+## contextual-keyword stem ill-formed as well, so they are refused by the rule with their own reason.
 
 ## Grammar §2.2 — `ident ::= ident-start { ident-cont }`, ASCII in v1, and the lone `_` is not one.
 d_stem_is_ident := fn(s : str) -> bool {
@@ -3896,13 +3853,14 @@ d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
     if j + 1 < m { end = rt::vec_get(seps, j) }
     s := str_at(nb + start, end - start)
     is_ident := d_stem_is_ident(s)
-    mut word := StemWord.StemPlain
-    if is_ident { word = d_stem_word(s) }
+    mut word := WordKind.Plain
+    if is_ident { word = lexrt::word_kind(s) }
     mut refused := is_ident == false
     match word {
-      StemWord::StemPlain => { refused = is_ident == false }
-      StemWord::StemKeyword => { refused = true }
-      StemWord::StemContextual => { refused = true }
+      WordKind::Plain => { refused = is_ident == false }
+      WordKind::Prefix => { refused = true }
+      WordKind::Keyword => { refused = true }
+      WordKind::Contextual => { refused = true }
     }
     if refused {
       ## Segment `j` of `m` is the path component `m - 1 - j` places before the last: the file's stem
@@ -3924,11 +3882,11 @@ d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
       }
       k2 := strbuf::push_str(out, s)
       match word {
-        StemWord::StemPlain => { k3 := strbuf::push_str(out, "`, which is not an identifier (Modules §1, spec#192)") }
-        StemWord::StemKeyword => {
+        WordKind::Plain => { k3 := strbuf::push_str(out, "`, which is not an identifier (Modules §1, spec#192)") }
+        WordKind::Prefix | WordKind::Keyword => {
           k3 := strbuf::push_str(out, "`, which is a keyword or a reserved word (Grammar §2.3), not an identifier (Modules §1, spec#192)")
         }
-        StemWord::StemContextual => {
+        WordKind::Contextual => {
           k3 := strbuf::push_str(out, "`, a contextual keyword (Grammar §2.3), which is not a legal module stem (Modules §1, MOD-18)")
         }
       }
@@ -4018,11 +3976,12 @@ d_path_is_ambient_lib := fn(in out a : rt::Arena, p : str, stdlib_root : str) ->
 d_publish_lib_modules := fn(pv : rt::Vec, mod_start : rt::Vec, mod_len : rt::Vec, in out tar : rt::Arena) {
   lib := d_module_spans(pv, mod_start, mod_len, tar, false)
   ksl := sema::set_lib_modules(lib.base, lib.n)
-  ## #987 — and the AMBIENT stdlib's spans alone to lower, which asks whether a declaration IS the
+  ## #987 — and the AMBIENT stdlib's spans alone to lower_layout, which asks whether a declaration IS the
   ## standard library's module rather than whether its module mangles to the same text (a package's
   ## own `src/alloc__vec.al` is `alloc__vec` too, Modules §6.6).
   amb := d_module_spans(pv, mod_start, mod_len, tar, true)
-  kst := lower::set_stdlib_modules(amb.base, amb.n)
+  lower_layout::set_stdlib_modules(amb.base, amb.n)
+  lower_layout::set_trusted_modules(lib.base, lib.n)   ## #2285
 }
 
 ## A `(mod_start, mod_len)` word-pair table in `tar`: `base` and its word count `n`.
@@ -5384,6 +5343,9 @@ DIAG_NUMERIC_COND_MARKER : usize = 6905000000000000000
 ## worded once by `sema::defer_value_msg` (with the second refusal of the class, #2051). It sits between the numeric-condition class and the
 ## call-arity classes, so only the numeric-condition window's upper bound moves.
 DIAG_DEFER_VALUE_MARKER : usize = 6905500000000000000
+## Functions §3.4, Control Flow §3 — the sema-side BARE EXIT class (`sema::BARE_EXIT_DIAG_MARKER`), worded
+## once by `sema::bare_exit_msg`. Only the deferred-value window's upper bound moves.
+DIAG_BARE_EXIT_MARKER : usize = 6905700000000000000
 ## Issue #1822 / Functions §2.3, §5.1 — the sema-side CALL-BINDING classes: too many arguments
 ## (`sema::CALL_TOO_MANY_DIAG_MARKER`, the enum-variant-arity payload) and an unbound parameter
 ## (`sema::CALL_UNBOUND_PARAM_DIAG_MARKER`, `(call * SLOT + parameter name) * 4 + kind`, the kinds of
@@ -5622,7 +5584,8 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   const_cycle := code >= DIAG_CONST_CYCLE_MARKER and code < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := code >= DIAG_FNVAL_FIELD_ACCESS_MARKER and code < DIAG_NUMERIC_COND_MARKER
   numeric_cond := code >= DIAG_NUMERIC_COND_MARKER and code < DIAG_DEFER_VALUE_MARKER
-  defer_value := code >= DIAG_DEFER_VALUE_MARKER and code < DIAG_CALL_TOO_MANY_MARKER
+  defer_value := code >= DIAG_DEFER_VALUE_MARKER and code < DIAG_BARE_EXIT_MARKER
+  bare_exit := code >= DIAG_BARE_EXIT_MARKER and code < DIAG_CALL_TOO_MANY_MARKER
   call_binding := d_is_call_binding(code)
   multidim_array_field := code >= DIAG_MULTIDIM_ARRAY_FIELD_MARKER and code < DIAG_NESTED_ARRAY_PARAM_MARKER
   nested_array_param := code >= DIAG_NESTED_ARRAY_PARAM_MARKER and code < DIAG_BRAND_CONVERSION_MARKER
@@ -5718,6 +5681,9 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   } else if defer_value {
     raw = code - DIAG_DEFER_VALUE_MARKER
     span = raw / 4
+  } else if bare_exit {
+    raw = code - DIAG_BARE_EXIT_MARKER
+    span = raw / 4
   } else if call_binding {
     span = d_call_binding_span(code)
   } else if scalar_field_access {
@@ -5770,7 +5736,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   ## then the default `unbound_err(0,0)` == 1. The standard-byte tuple global fence is also a located
   ## CheckErr when its declaration starts at byte offset 0, so keep that dedicated class in the located
   ## branch. Other zero-span failures remain honest unlocated messages.
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or float_rem or scalar_field_access or fnval_field_access or numeric_cond or defer_value or const_cycle or global_init_call or unknown_ctor or manifest_value {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or float_rem or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value {
     if limit {
       wk0 := rt::fd_str(2, "@limits(")
       wk1 := rt::fd_str(2, limit_name(kind))
@@ -5810,6 +5776,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
     else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
+    else if bare_exit { wbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { wksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       wccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
@@ -6241,8 +6208,8 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   ## are sound). PASS 1 runs with a NULL table (→ the parser's old always-fire behavior; enum DECLS
   ## parse fine regardless, and only enum-ctor USES are affected, which don't change collection).
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_type_decls()
   parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr : usize = 0
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
@@ -6273,10 +6240,12 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-  collect_alias_table(decls, av)
-  parser::set_alias_tbl(ptr(av))
+  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
+  lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
+  parser::set_prog_bitcast(ptr(pbv))
+  mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+  collect_type_decls(decls, srcb, tar, tv)
+  parser::set_type_decls(ptr(tv))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
@@ -6626,6 +6595,7 @@ d_one_reexport_module := fn(src : ptr(u8), hs : usize, hl : usize, decls : rt::V
 ## these families) resolves to the same decl as before and emission stays byte-identical.
 mut D_QUAL_PH : Option(ptr(mut Param)) = Option.None        ## enclosing fn's `params_head`, while its body is walked
 mut D_QUAL_BODY : Option(ptr(mut Stmt)) = Option.None      ## enclosing fn's `body_stmts`, for the annotated-local lookup
+mut D_QUAL_TAIL : Option(ptr(Expr)) = Option.None      ## enclosing fn's tail value, while `d_ovl_enter` holds
 mut D_QUAL_NA : usize = 0        ## the node arena those statements live in
 mut D_QUAL_ARGS : Option(ptr(mut Arg)) = Option.None      ## the `Arg` list of the call currently being resolved
 
@@ -6698,6 +6668,174 @@ d_ovl_arg_type := fn(e : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) -> C
   d_ovl_local_type(D_QUAL_BODY, vs.s, vs.n, na, src)
 }
 
+## How many times does the function being walked bind the name `[vs, vs+vl)`: as a parameter, a local, a
+## loop variable or a match binding, at any depth? A name bound once has one type everywhere it is read; one
+## bound more often has the type its scope gives it, which this walk does not track. The body is walked once
+## for a name: the answer is kept by the name's hash until the next `d_ovl_enter`.
+pub d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  h := lower_layout::_name_hash(src, vs, vl)
+  if D_BC_AT[h] == D_BC_NOW and streq(src, D_BC_S[h], D_BC_N[h], vs, vl) { return D_BC_CNT[h] }
+  mut n : usize = d_bind_count_params(D_QUAL_PH, vs, vl, src)
+  n += d_bind_count_body(vs, vl, src)
+  D_BC_S[h] = vs
+  D_BC_N[h] = vl
+  D_BC_CNT[h] = n
+  D_BC_AT[h] = D_BC_NOW
+  n
+}
+mut D_BC_S : [usize; 512] = [0; 512]
+mut D_BC_N : [usize; 512] = [0; 512]
+mut D_BC_CNT : [usize; 512] = [0; 512]
+mut D_BC_AT : [usize; 512] = [0; 512]      ## the `D_BC_NOW` the entry was written under
+mut D_BC_NOW : usize = 0                   ## the number of the `d_ovl_enter` in force, from 1
+d_bind_count_body := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = d_bind_count_stmts(D_QUAL_BODY, vs, vl, src)
+  match D_QUAL_TAIL { Some(tq) => { n += d_bind_count_expr(tq, vs, vl, src) }; None => {} }
+  n
+}
+## Does a local of the function being walked share its name with a module-level value? Its type and value
+## outlive its block there (#432), in sema's records and in the emitted code, so a read of the module-level
+## value may answer the local's, and so may a local initialized from it: no recorded type of the function
+## selects a member.
+pub d_ovl_shared_name := fn() -> bool { D_QUAL_SHARED }
+mut D_QUAL_SHARED : bool = false
+## Is the binding `[ns, ns+nl)` one `d_bind_count_*` counts: of the name `[vs, vs+vl)`, or, asked with an
+## empty name (`d_ovl_enter`), of any name a module-level value has and no parameter?
+d_bind_counts := fn(ns : usize, nl : usize, vs : usize, vl : usize, src : ptr(u8)) -> bool {
+  if vl != 0 { return streq(src, ns, nl, vs, vl) }
+  nl != 0 and lower::module_value_named(src, ns, nl) and d_bind_count_params(D_QUAL_PH, ns, nl, src) == 0
+}
+d_bind_count_params := fn(head : Option(ptr(mut Param)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut p := head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if streq(src, pm.ns, pm.nl, vs, vl) { n += 1 }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  n
+}
+d_bind_count_args := fn(head : Option(ptr(mut Arg)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut g := head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        n += d_bind_count_expr(ga.e, vs, vl, src)
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  n
+}
+## The arms of a statement `match` carry only statements, an expression `match` also reads each `body`.
+d_bind_count_arms := fn(head : Option(ptr(mut Arm)), value : bool, vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut arm := head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        mut b := am.binds_head
+        loop {
+          match b {
+            Some(bq) => {
+              if d_bind_counts(bnd_ns(bq), bnd_nl(bq), vs, vl, src) { n += 1 }
+              b = bnd_next(bq)
+            }
+            None => { break }
+          }
+        }
+        n += d_bind_count_stmts(am.body_stmts, vs, vl, src)
+        if value { n += d_bind_count_expr(am.body, vs, vl, src) }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  n
+}
+d_bind_count_expr := fn(e : ptr(Expr), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  ## unchecked-ok: the tree holds a null for an absent expression (a bare `break`, a `for` over an iterable).
+  ## null-ok: the same null Expr links ast.al documents; every Expr walker of this file guards them so.
+  if unchecked bitcast(usize, e) == 0 { return n }
+  match deref(e) {
+    Expr::Bin(op, l, r) => { n += d_bind_count_expr(l, vs, vl, src); n += d_bind_count_expr(r, vs, vl, src) }
+    Expr::If(c, t, f) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_expr(t, vs, vl, src); n += d_bind_count_expr(f, vs, vl, src) }
+    Expr::Match(sc, ah) => { n += d_bind_count_expr(sc, vs, vl, src); n += d_bind_count_arms(ah, true, vs, vl, src) }
+    Expr::Call(cs, cl, na, ah) => { n += d_bind_count_args(ah, vs, vl, src) }
+    Expr::StructLit(cs, cl, nf, fh) => { n += d_bind_count_args(fh, vs, vl, src) }
+    Expr::EnumLit(es, el, ns, nl, np, ph) => { n += d_bind_count_args(ph, vs, vl, src) }
+    Expr::ArrayLit(ne, eh) => { n += d_bind_count_args(eh, vs, vl, src) }
+    Expr::Field(b, fs, fl) => { n += d_bind_count_expr(b, vs, vl, src) }
+    Expr::AddrOf(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Deref(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Try(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Unchecked(p) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Bitcast(p, ts, tl) => { n += d_bind_count_expr(p, vs, vl, src) }
+    Expr::Index(b, i) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(i, vs, vl, src) }
+    Expr::Slice(b, lo, hi) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(lo, vs, vl, src); n += d_bind_count_expr(hi, vs, vl, src) }
+    Expr::Loop(b) => { n += d_bind_count_stmts(b, vs, vl, src) }
+    ## A lambda is lifted to a declaration of its own before the walk, and a comptime field is unrolled.
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
+      | Expr::FnRef => {}
+  }
+  n
+}
+d_bind_count_stmts := fn(head : Option(ptr(mut Stmt)), vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  mut n : usize = 0
+  mut st : Option(ptr(mut Stmt)) = head
+  loop {
+    match st {
+      Some(stq) => {
+        x := deref(stmt_p(Stmt, stq))
+        match x {
+          Stmt::Assign(ns, nl, v, nx) => {
+            if d_bind_counts(ns, nl, vs, vl, src) and not ast::assign_is_reassign(src, ns, nl) { n += 1 }
+            n += d_bind_count_expr(v, vs, vl, src)
+          }
+          Stmt::If(c, th, el, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
+          Stmt::While(c, b, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::For(ns, nl, lo, hi, b, nx) => {
+            if d_bind_counts(ns, nl, vs, vl, src) { n += 1 }
+            n += d_bind_count_expr(lo, vs, vl, src)
+            n += d_bind_count_expr(hi, vs, vl, src)
+            n += d_bind_count_stmts(b, vs, vl, src)
+          }
+          Stmt::Loop(b, nx) => { n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::Unchecked(b, nx) => { n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::AllocWith(ae, b, nx) => { n += d_bind_count_expr(ae, vs, vl, src); n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::Match(sc, ah, nx) => { n += d_bind_count_expr(sc, vs, vl, src); n += d_bind_count_arms(ah, false, vs, vl, src) }
+          Stmt::CompMatch(sc, ah, nx) => { n += d_bind_count_arms(ah, false, vs, vl, src) }
+          Stmt::CompIf(c, th, el, nx) => { n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
+          Stmt::CompFor(ns, nl, iv, b, nx) => { if d_bind_counts(ns, nl, vs, vl, src) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::CompForRange(ns, nl, lo, hi, b, nx) => { if d_bind_counts(ns, nl, vs, vl, src) { n += 1 }; n += d_bind_count_stmts(b, vs, vl, src) }
+          Stmt::ExprStmt(e, nx) => { n += d_bind_count_expr(e, vs, vl, src) }
+          Stmt::Return(rv, nx) => { n += d_bind_count_expr(rv, vs, vl, src) }
+          Stmt::DerefAssign(p, v, nx) => { n += d_bind_count_expr(p, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::IndexAssign(b, i, v, nx) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(i, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::IndexFieldAssign(b, i, fs, fl, v, nx) => { n += d_bind_count_expr(b, vs, vl, src); n += d_bind_count_expr(i, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::FieldAssign(bs, bl, fs, fl, v, nx) => { n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::FieldPathAssign(pl, v, nx) => { n += d_bind_count_expr(pl, vs, vl, src); n += d_bind_count_expr(v, vs, vl, src) }
+          Stmt::Break(bv, bd, nx) => { n += d_bind_count_expr(bv, vs, vl, src) }
+          Stmt::Continue => {}
+        }
+        st = stmt_next(stq)
+      }
+      None => { break }
+    }
+  }
+  n
+}
+
 ## Do decls `i` and the reference decl `cd` belong to the SAME overload set — same kind-1 fn name in
 ## the same module?
 d_ovl_same_set := fn(d : Decl, cd : Decl, src : ptr(u8)) -> bool {
@@ -6705,6 +6843,48 @@ d_ovl_same_set := fn(d : Decl, cd : Decl, src : ptr(u8)) -> bool {
   if d.name_len != cd.name_len { return false }
   if streq(src, d.name_start, d.name_len, cd.name_start, cd.name_len) == false { return false }
   d_mod_seg_eq(src, d.mod_start, d.mod_len, cd.mod_start, cd.mod_len)
+}
+
+## The type of argument `e` that the reachability walk can rely on: what a conversion `u8(…)` names, or the
+## declared type of a name the function binds once. 0/0 = unknown. (`d_ovl_arg_type` alone answers for the
+## twins, whose labels cannot tell two members of a set apart (#475): a sharper pick there would turn a
+## program that uses several into a label clash.)
+pub d_ovl_walk_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  vs := d_var_span(e)
+  if vs.n == 0 { return d_conv_type(e, src) }
+  if d_ovl_bind_count(vs.s, vs.n, src) != 1 { return CSpan(s = 0, n = 0) }
+  ## unchecked-ok: `D_QUAL_NA` holds the node arena's address as a word, as `d_ovl_pick` reads it.
+  d_ovl_arg_type(e, unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA), src)
+}
+## The type a conversion to a built-in scalar names (`u8(x)` → `u8`); 0/0 for any other expression.
+d_conv_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  match deref(e) {
+    Expr::Call(cs, cl, nargs, ah) => {
+      t := str_at((src + cs), cl)
+      if t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "usize" or t == "i8" or t == "i16" or t == "i32" or t == "i64" or t == "isize" or t == "f32" or t == "f64" or t == "char" or t == "bool" { return CSpan(s = cs, n = cl) }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  CSpan(s = 0, n = 0)
+}
+## Publish the function about to be walked or emitted, its parameters, body and tail value, for
+## `d_ovl_arg_type`, `d_ovl_bind_count` and `d_ovl_shared_name`.
+pub d_ovl_enter := fn(d : Decl, src : ptr(u8)) {
+  D_QUAL_PH = d.params_head
+  D_QUAL_BODY = d.body_stmts
+  D_QUAL_TAIL = Option(ptr(Expr)).Some(d.value)
+  D_BC_NOW += 1
+  D_QUAL_SHARED = d_bind_count_body(0, 0, src) != 0
+}
+pub d_ovl_leave := fn() {
+  D_QUAL_PH = Option.None
+  D_QUAL_BODY = Option.None
+  D_QUAL_TAIL = Option.None
+  D_BC_NOW += 1
+  D_QUAL_SHARED = false
 }
 
 ## Refine a (module, name)-resolved callee index `di` (1-based) to the overload whose PARAMETER
@@ -6996,6 +7176,7 @@ d_mark_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
   if ai != 0 {
     if rt::rec_get(kb, ai - 1) == 0 { rt::rec_set(kb, ai - 1, 1) ; D_KEEP_CHANGED = 1 }
   }
+  if ai == 0 and lower_layout::intrinsic_spelling(src, cs, cl) { d_mark_intrinsic_alias(cs, cl, decls, src) }
   cnt := rt::vec_len(decls)
   mut i : usize = 0
   while i < cnt {
@@ -7014,6 +7195,27 @@ d_mark_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
       }
     }
     i += 1
+  }
+}
+
+## #2285: a call spelled like an intrinsic that an alias of an ANCESTOR module answers (`shl := m::f` in
+## `sub`, called in `sub::c`) keeps the function the alias names. With the function pruned the alias named
+## nothing, and the call fell back to the intrinsic: a wrong value where the twins now trap, located.
+d_mark_intrinsic_alias := fn(cs : usize, cl : usize, decls : rt::Vec, src : ptr(u8)) {
+  ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
+  kb := unchecked bitcast(ptr(mut u8), D_KEEP)
+  mut dv := decls
+  al : Option(usize) = lower_layout::program_fn_alias(ptr(dv), src, cs, cl)
+  match al {
+    Some(ai) => {
+      cnt := rt::vec_len(decls)
+      mut i : usize = 0
+      while i < cnt {
+        if lower_layout::fn_alias_names(ptr(dv), src, ai, i) and rt::rec_get(kb, i) == 0 { rt::rec_set(kb, i, 1) ; D_KEEP_CHANGED = 1 }
+        i += 1
+      }
+    }
+    None => {}
   }
 }
 
@@ -7228,8 +7430,11 @@ d_qual_sweep := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), keep
 
 ## Does decl `d` emit a bare LINKER LABEL of its own name? (A kind-1 fn, or a module-level VALUE
 ## global — the two decl shapes the module-unaware backends name by the source identifier.)
-d_emits_bare_label := fn(d : Decl) -> bool {
+## An alias of a type (`Node := Leaf`, `Two := Pair(u64)`, `Word := u64`) is erased too and emits none; pruned, it
+## left the name to mean another module's type (#1839).
+d_emits_bare_label := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
   if d.kind == 1 { return true }
+  if lower_layout::is_type_alias(ptr(decls), src, d) { return false }
   ## #1740: a binding `mk := m::mk` (an alias, or a brand) is kind 0 with a placeholder value and its
   ## path in the `ret` span; it is erased (Modules §4.1) and emits no label, so it is no module value
   ## (`ret_tl == 0`, as `lower`'s data emitter tells them apart) and cannot clash with `m::mk`.
@@ -7246,15 +7451,13 @@ d_kept_name_clash := fn(decls : rt::Vec, src : ptr(u8), keep : usize) -> bool {
   while i < cnt {
     if rt::rec_get(kb, i) != 0 {
       di := deref(decl_at(Decl, rt::vec_get(decls, i)))
-      if di.name_len != 0 and d_emits_bare_label(di) {
+      if di.name_len != 0 and d_emits_bare_label(di, decls, src) {
         mut j := i + 1
         while j < cnt {
           if rt::rec_get(kb, j) != 0 {
             dj := deref(decl_at(Decl, rt::vec_get(decls, j)))
-            if dj.name_len == di.name_len and d_emits_bare_label(dj) {
-              if str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
-                if d_ovl_wat_separable(di, dj, src) == false { return true }
-              }
+            if dj.name_len == di.name_len and str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
+              if d_emits_bare_label(dj, decls, src) and d_ovl_wat_separable(di, dj, src) == false { return true }
             }
           }
           j += 1
@@ -7295,7 +7498,7 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
     ## so the whole injected set is kept. (Dropping the GENERIC ones was tried and is WRONG: PASS 1
     ## already recorded their names in the parser's enum table, so `Option.Some(20)` still parses as an
     ## EnumLit and, with the decl gone, lowers with discriminant -1.)
-    if d_emits_bare_label(d) == false { seed = 1 }
+    if d_emits_bare_label(d, decls, src) == false { seed = 1 }
     rt::rec_set(rt::rec_at(kb), i, seed)
     i += 1
   }
@@ -7581,6 +7784,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     mrn := lower::set_root_module(0, 0)
     parser::set_root_display(0, 0, 0, 0)
   }
+  amb := d_module_spans(pv, mod_start, mod_len, tar, true)
+  lower_layout::set_stdlib_modules(amb.base, amb.n)
   ## --- then all module SOURCES, read off disk into the shared buffer ---
   k = 0
   while k < n {
@@ -7595,6 +7800,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## Publish this buffer's extent for the shared `ast` source recovery (`ast::set_src_extent`).
   ast::set_src_extent(strbuf::buf_len(bld))
   lower_layout::set_spelling_modules(strbuf::strbuf_base(bld), ptr(mod_start), ptr(mod_len), ptr(src_off), ptr(src_len), ptr(seps))  ## #1734, #1808
+  ## #2285 — where each module's file is, for the calls spelled like an intrinsic
+  tmods := d_module_spans(pv, mod_start, mod_len, tar, false)
+  lower_layout::set_trusted_modules(tmods.base, tmods.n)
   dcap := strbuf::buf_len(bld) + 16
   mut decls := rt::vec_cap(tar, dcap)
   ## A twin compile reads the root file with its manifest in place; the check that ran before it (`check_files`)
@@ -7609,8 +7817,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     k += 1
   }
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_type_decls()
   mut nstr : usize = 0
   ## --- PASS 1: parse with a NULL enum table to discover enum-type names (results discarded) ---
   k = 0
@@ -7639,10 +7847,12 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)         ## by-name struct-literal reorder table (TYP-8)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-  collect_alias_table(decls, av)
-  parser::set_alias_tbl(ptr(av))
+  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
+  lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
+  parser::set_prog_bitcast(ptr(pbv))
+  mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+  collect_type_decls(decls, srcb, tar, tv)
+  parser::set_type_decls(ptr(tv))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
@@ -7690,6 +7900,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## a package root (`test/package/root_single/package.al`, SIGSEGV in `sema_module_in_package`). The
   ## twins' front half does not model a package yet (slice 0b's package roots), so this run sees none.
   pkr := sema::set_package_modules(0, 0)
+  ir::sty_forget()   ## the records of the check's own parse
   ir::sty_enable()
   ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): this path keeps the twins' PRIVATE instance lists
   ## until slice 6 and does not run mono's collection, so it CLEARS sema's set. Clearing is not
@@ -7967,19 +8178,18 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## EVERY cap below is a function of the INPUT SIZE, measured — not a constant that happens to fit
   ## the tree today. `alatyr fmt src/lower.al` (1 665 400 bytes) used to die with `rt: arena overflow
   ## (bump past cap)` because `tar` was a fixed 64 MiB while its consumers scale LINEARLY with the
-  ## source: `decls` reserves 8 bytes per input byte, `ev` 16, `comments` 8 — 32x the input before
+  ## source: `decls` reserves 8 bytes per input byte, `ev` 16 — 24x the input before
   ## the source buffer and the output buffer are counted at all. So the module most in need of
   ## formatting was the one module `fmt` could not format, and every future module would cross the
   ## same constant.
   ##
-  ## `tar`'s three vectors are kept at their OWN provable bounds, not at an estimate:
+  ## `tar`'s vectors are kept at their OWN provable bounds, not at an estimate:
   ##   `decls`    1 slot per input byte  (`dcap = nsz + 16`; a declaration costs >= 1 source byte)
   ##   `ev`       2 slots per `dcap`     (one (start,len) pair per enum decl, + the prelude seeds)
-  ##   `comments` 1 slot per input byte  (a `##` comment costs >= 2 bytes and pushes 2 slots)
   ##   `rt_toks`  1 slot per input byte  (`tcap = nsz + 16`; a token costs >= 1 source byte)
   ## They are kept AT those bounds on purpose. `rt::vec_push` does not check `cap` (rt.al: "no
-  ## growth - reserve cap"), so a cap below the provable bound is not a fail-loud - measured, an
-  ## 8-slot `comments` vector on a 20 KB input overran into the output buffer and died on a `ud2`
+  ## growth - reserve cap"), so a cap below the provable bound is not a fail-loud - measured, a
+  ## vector of 8 slots on a 20 KB input overran into the output buffer and died on a `ud2`
   ## bounds trap (SIGILL, exit 132) with NO diagnostic. Tightening them needs a bounds check in
   ## `vec_push` first.
   ##
@@ -8012,10 +8222,10 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   nsz := fmt_file_size(szar, path)
   ## the OUTPUT buffer and the SOURCE buffer, sized first because `tar` has to hold both.
   ## `bld` = the source + the module name appended after it + `sb_byte`'s 8-byte word-store slack.
-  ocap := fmt_cap_max(16777216, nsz * 2 + 65536)
+  ocap := fmt_cap_max(16777216, nsz * 4 + 65536)
   bcap := fmt_cap_max(16777216, nsz + path.len + 64)
   mut tar := rt::Arena(base = 0, off = 0, cap = 0)
-  ## decls(8x) + ev(16x) + comments(8x) + the parser's `Decl` records(32x reserved, ~9x measured on
+  ## decls(8x) + ev(16x) + the parser's `Decl` records(32x reserved, ~9x measured on
   ## the densest shape) + `bld` + `out`, + 4 MiB slack. `bcap`/`ocap` are the caps ACTUALLY passed to
   ## the two constructors below, not the derived bounds: they carry the old 16 MiB floor, and `tar`
   ## has to hold what is RESERVED, not what is needed.
@@ -8029,11 +8239,15 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## The module NAME for a parse diagnostic (`d_parse_diag` renders `in <module>` from a span into
   ## this same buffer, so the name has to live in it). Appended AFTER the source, deliberately: the
   ## source keeps offset 0, so `parser::set_module_base(0)`, `str_at(base, nread)`,
-  ## `fmt::scan_comments(base, nread, ..)` and `fmt::fmt_find_ident(base, nread, ..)` all still
+  ## `fmt::emit_fmt_program(.., nread)` and `fmt::fmt_find_ident(base, nread, ..)` all still
   ## address it from 0. The StrBuf never grows (rt.al: `cap` is reserved once), so `base` — captured
   ## on the next line — stays this address; the name costs a few bytes of a 16 MiB reservation. The
   ## PC's own `mod_s`/`mod_l` stay 0/0 on purpose: they are stamped onto every `Decl`, and fmt's
   ## OUTPUT must not change.
+  ##
+  ## A line break goes between the two: the scans that recover source text run to the end of a line, and
+  ## in a file without a final newline they would read the name as part of its last declaration.
+  strbuf::push_byte(bld, 10)
   fmns := strbuf::buf_len(bld)
   fscap := d_path_seps(path)
   mut fseps := rt::vec_cap(tar, fscap)
@@ -8107,12 +8321,8 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   parser::set_module_base(0)
   pr := parser::parse_program(pc, decls, tar)
   match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; d_parse_reject(pc, pek, 0, nread, fmns, fmnl, tar) } }
-  ## scan the source for `##` line comments (start,end pairs) so fmt can retain top-level leading
-  ## (doc) comments. Sized to the source length (a comment costs ≥ 2 bytes, so ≤ nread pairs).
-  mut comments := rt::vec_cap(tar, nread + 16)
-  fmt::scan_comments(srcb, nread, ptr(comments))
   mut out := strbuf::strbuf(tar, ocap)
-  fmt::emit_fmt_program(ptr(decls), srcb, out, na, ptr(comments), nread)
+  fmt::emit_fmt_program(ptr(decls), srcb, out, na, nread)
   parser::set_keep_patterns(false)
   out
 }
@@ -8420,8 +8630,8 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## `check_files` must publish it before PASS 2; otherwise `check` accepts unknown named fields and
   ## disagrees with build, which already rejects them in its equivalent two-pass path.
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_type_decls()
   parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr : usize = 0
   mut perr := false
@@ -8500,10 +8710,12 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   d_collect_enum_table(decls, srcb, ev)
   collect_struct_table(decls, srcb, sv)
   parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-  parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-  mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-  collect_alias_table(decls, av)
-  parser::set_alias_tbl(ptr(av))
+  mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
+  lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
+  parser::set_prog_bitcast(ptr(pbv))
+  mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+  collect_type_decls(decls, srcb, tar, tv)
+  parser::set_type_decls(ptr(tv))
   na.off = 0
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
@@ -8587,7 +8799,8 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   const_cycle := r >= DIAG_CONST_CYCLE_MARKER and r < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := r >= DIAG_FNVAL_FIELD_ACCESS_MARKER and r < DIAG_NUMERIC_COND_MARKER
   numeric_cond := r >= DIAG_NUMERIC_COND_MARKER and r < DIAG_DEFER_VALUE_MARKER
-  defer_value := r >= DIAG_DEFER_VALUE_MARKER and r < DIAG_CALL_TOO_MANY_MARKER
+  defer_value := r >= DIAG_DEFER_VALUE_MARKER and r < DIAG_BARE_EXIT_MARKER
+  bare_exit := r >= DIAG_BARE_EXIT_MARKER and r < DIAG_CALL_TOO_MANY_MARKER
   call_binding := d_is_call_binding(r)
   multidim_array_field := r >= DIAG_MULTIDIM_ARRAY_FIELD_MARKER and r < DIAG_NESTED_ARRAY_PARAM_MARKER
   nested_array_param := r >= DIAG_NESTED_ARRAY_PARAM_MARKER and r < DIAG_BRAND_CONVERSION_MARKER
@@ -8683,6 +8896,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   } else if defer_value {
     raw = r - DIAG_DEFER_VALUE_MARKER
     span = raw / 4
+  } else if bare_exit {
+    raw = r - DIAG_BARE_EXIT_MARKER
+    span = raw / 4
   } else if call_binding {
     span = d_call_binding_span(r)
   } else if scalar_field_access {
@@ -8736,7 +8952,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## standard-byte tuple global fence is also a located CheckErr when its declaration starts at byte
   ## offset 0, so keep that dedicated class in the located branch. Other zero-span failures remain
   ## honest unlocated messages (no misleading kind/line).
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or float_rem or scalar_field_access or fnval_field_access or numeric_cond or defer_value or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or float_rem or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
     if limit {
       if kind == DIAG_LINKER_SYMBOL_KIND { dwk0 := rt::fd_str(2, "duplicate linker symbol") }
       else {
@@ -8779,6 +8995,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
     else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
+    else if bare_exit { dwbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { dwksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       dwccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
@@ -8883,8 +9100,8 @@ pub check := fn(src : str, in out a : Arena) -> usize {
   ## Keep the single-file check entry in sync with check_files: struct construction is parsed by name
   ## only when PASS 2 has the declaration-order table from PASS 1.
   parser::set_structs_tbl(0)
-  parser::set_prog_bitcast(false)   ## #1718: PASS 1 keeps the two-argument reinterpret parse
-  parser::clear_alias_tbl()
+  parser::clear_prog_bitcast()   ## #1718: PASS 1 keeps the two-argument reinterpret parse
+  parser::clear_type_decls()
   parser::set_manifest_value(false, 0)
   ## PASS 1 (null enum table) — discover the enum-type names. The same two-pass shape `check_files`
   ## and `compile_files` run, and for the same reason: with a NULL table every `recv.method(args)`
@@ -8906,10 +9123,12 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       d_collect_enum_table(decls, srcb, ev)
       collect_struct_table(decls, srcb, sv)
       parser::set_structs_tbl(unchecked bitcast(usize, ptr(sv)))
-      parser::set_prog_bitcast(lower_layout::program_declares_fn(ptr(decls), srcb, "bitcast"))   ## #1718
-      mut av := rt::vec_cap(tar, d_alias_table_words(decls))
-      collect_alias_table(decls, av)
-      parser::set_alias_tbl(ptr(av))
+      mut pbv := rt::vec_cap(tar, rt::vec_len(decls) * 2)
+      lower_layout::collect_program_fn(ptr(decls), srcb, "bitcast", pbv)   ## #1718
+      parser::set_prog_bitcast(ptr(pbv))
+      mut tv := rt::vec_cap(tar, rt::vec_len(decls))
+      collect_type_decls(decls, srcb, tar, tv)
+      parser::set_type_decls(ptr(tv))
       na.off = 0
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
       ast::neg_zero_reset()   ## and every recorded negation zero (#1154)

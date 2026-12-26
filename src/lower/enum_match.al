@@ -32,6 +32,7 @@ fld_p := ast::fld_p
 ## place band moved to `src/lower/place.al`; a bare child-to-child call would bind through the
 ## unique-declaration leniency, which `scripts/callee_module_check.sh` cannot see.
 (emit_index_addr, field_place_parts, field_read_agg) := lower::place
+(lower_show_src_line) := lower::ctfold
 
 ## Whether `deref(p)` is a `Var`, and (if so) its name span — a function-body `match` over a
 ## pointer param (the lowerable shape, mirroring `enum_lit_info`/`struct_lit_info`), so
@@ -103,6 +104,12 @@ pub materialize_ref_enum := fn(base : usize, es : usize, el : usize, in out sb :
     return ScrutInfo(is_e = true, base = tbase, es = es, el = el, is_ref = false, tmod_s = 0, tmod_l = 0)
   }
   nw := 1 + enum_inst_words(cx.decls, cx.src, es, el, deref(cx.mar))
+  ## `fn_scratch_shape` counts every enum a slot of the frame points at, so only a scrutinee it could not see
+  ## is wider than its level; the copy would run down over the locals.
+  if nw > cx.swidth {
+    if lower_layout::spelled_in_file(cx.src, es) { lower_show_src_line(cx.src, es) }
+    panic("selfhost: a `match` on a parameter, or through a pointer, whose enum carries a payload wider than the match scratch is not supported here - bind a copy of it to a local first (`t := deref(p)`)")
+  }
   ## scratch level for THIS match's nesting depth (see LCtx.mdepth) — a nested match uses a higher level.
   tbase := usize(cx.tslot) + cx.mdepth * cx.swidth + cx.swidth - 1
   push_str(sb, "  movq -")

@@ -51,7 +51,7 @@ pub new := fn(T : type, a : ptr(mut Arena)) -> Vec(T) {
 ## caller (an element op) and used at once — never stored (§5.3.1).
 @inline vec_base := fn(T : type, v : ptr(Vec(T))) -> ptr(mut T) {
   aa := deref(deref(v).arena)
-  p := alloc::get(T, aa, Handle(T)(idx = deref(v).idx))
+  p := base::alloc::get(T, aa, Handle(T)(idx = deref(v).idx))
   ## `get`'s result is scoped to the arena (§5.4) — returning it needs a deliberate
   ## first-class escape (§5.6 rule 5, the trusted allocator layer): fabricate the
   ## raw pointer under `unchecked`. Validity rests on the arena outliving the `Vec`.
@@ -68,8 +68,8 @@ pub push := fn(T : type, in out v : Vec(T), x : T) -> Result(usize, AllocError) 
     new_cap := v.cap * 2
     nidx := allocate(deref(v.arena), T, new_cap * size(T), align(T))?.idx
     aa := deref(v.arena)
-    oldp := alloc::get(T, aa, Handle(T)(idx = v.idx))
-    newp := alloc::get(T, aa, Handle(T)(idx = nidx))
+    oldp := base::alloc::get(T, aa, Handle(T)(idx = v.idx))
+    newp := base::alloc::get(T, aa, Handle(T)(idx = nidx))
     old_int := unchecked bitcast(usize, oldp)
     new_int := unchecked bitcast(usize, newp)
     ## Copy the live elements **byte by byte** (a whole-aggregate store through a
@@ -86,7 +86,7 @@ pub push := fn(T : type, in out v : Vec(T), x : T) -> Result(usize, AllocError) 
     v.cap = new_cap
   }
   ab := deref(v.arena)
-  base := alloc::get(T, ab, Handle(T)(idx = v.idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = v.idx))
   base_int := unchecked bitcast(usize, base)
   elem := unchecked bitcast(ptr(mut T), base_int + v.len * size(T))
   deref(elem) = x
@@ -128,7 +128,7 @@ pub index_range := fn(T : type, v : ptr(Vec(T)), lo : usize, hi : usize) -> Slic
 pub index_set := fn(T : type, v : ptr(mut Vec(T)), i : usize, x : T) {
   comptime if verify.checked { assert(i < deref(v).len) }
   ab := deref(deref(v).arena)
-  base := alloc::get(T, ab, Handle(T)(idx = deref(v).idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = deref(v).idx))
   base_int := unchecked bitcast(usize, base)
   elem := unchecked bitcast(ptr(mut T), base_int + i * size(T))
   deref(elem) = x
@@ -140,7 +140,7 @@ pub index_set := fn(T : type, v : ptr(mut Vec(T)), i : usize, x : T) {
 pub set := fn(T : type, in out v : Vec(T), i : usize, x : T) {
   comptime if verify.checked { assert(i < v.len) }
   ab := deref(v.arena)
-  base := alloc::get(T, ab, Handle(T)(idx = v.idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = v.idx))
   base_int := unchecked bitcast(usize, base)
   elem := unchecked bitcast(ptr(mut T), base_int + i * size(T))
   deref(elem) = x
@@ -194,7 +194,7 @@ pub pop := fn(T : type, in out v : Vec(T)) -> Option(T) {
   if v.len == 0 { return Option(T).None }
   v.len = v.len - 1
   ab := deref(v.arena)
-  base := alloc::get(T, ab, Handle(T)(idx = v.idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = v.idx))
   base_int := unchecked bitcast(usize, base)
   elem := unchecked bitcast(ptr(mut T), base_int + v.len * size(T))
   return Option(T).Some(deref(elem))
@@ -207,7 +207,7 @@ pub pop := fn(T : type, in out v : Vec(T)) -> Option(T) {
 pub try_at := fn(T : type, v : ptr(Vec(T)), i : usize) -> Option(T) {
   if i >= deref(v).len { return Option(T).None }
   ab := deref(deref(v).arena)
-  base := alloc::get(T, ab, Handle(T)(idx = deref(v).idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = deref(v).idx))
   base_int := unchecked bitcast(usize, base)
   elem := unchecked bitcast(ptr(mut T), base_int + i * size(T))
   Option(T).Some(deref(elem))
@@ -219,7 +219,7 @@ pub try_at := fn(T : type, v : ptr(Vec(T)), i : usize) -> Option(T) {
 pub swap_remove := fn(T : type, in out v : Vec(T), i : usize) -> Option(T) {
   if i >= v.len { return Option(T).None }
   ab := deref(v.arena)
-  base := alloc::get(T, ab, Handle(T)(idx = v.idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = v.idx))
   base_int := unchecked bitcast(usize, base)
   elem_i := unchecked bitcast(ptr(mut T), base_int + i * size(T))
   removed := deref(elem_i)
@@ -266,8 +266,8 @@ pub reserve := fn(T : type, in out v : Vec(T), additional : usize) -> Result(usi
   if quot != size(T) { return Result(usize, AllocError).Err(AllocError.SizeTooLarge) }
   nidx := allocate(deref(v.arena), T, nbytes_req, align(T))?.idx
   aa := deref(v.arena)
-  oldp := alloc::get(T, aa, Handle(T)(idx = v.idx))
-  newp := alloc::get(T, aa, Handle(T)(idx = nidx))
+  oldp := base::alloc::get(T, aa, Handle(T)(idx = v.idx))
+  newp := base::alloc::get(T, aa, Handle(T)(idx = nidx))
   old_int := unchecked bitcast(usize, oldp)
   new_int := unchecked bitcast(usize, newp)
   nbytes := v.len * size(T)

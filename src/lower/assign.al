@@ -1451,7 +1451,7 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## etc.); word-sized / unknown keeps the full 8-byte `movq` (else the 7 neighbouring bytes
     ## are clobbered).
     push_str(sb, "  popq %rax\n  popq %rbx\n")
-    emit_deref_store(sb, deref_pointee_bytes(dptr, cx))
+    emit_deref_store(sb, deref_store_bytes(dptr, cx))
   }
 }
 ## The `Stmt::FieldPathAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). A nested
@@ -2560,10 +2560,13 @@ const_shadow_declinable := fn(e : ptr(Expr)) -> bool {
     ## A `str` view (two words) and a struct block (its own field words): the same size as the shadowing
     ## binding of the same type, which is what makes declining safe here.
     Expr::StrLit | Expr::StructLit => { ok = true }
+    ## `const_rhs` answers a name for an alias of a function (`z := loc`): a code address, one word. A local
+    ## `z` read in its place stored the function's address (#2156).
+    Expr::Var => { ok = true }
     ## The scalars were answered by `const_scalar_lit` above; an array needs `.data` storage and an enum's
     ## width comes from its variant, so both stay on the old path; the rest `const_rhs` never produces.
     Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::ArrayLit | Expr::EnumLit
-      | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::AddrOf | Expr::Deref | Expr::Field | Expr::Index | Expr::Try
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
@@ -2657,6 +2660,8 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     cx.vchk = ov
     return
   }
+  x86_refuse_deref_arr_arm(v, cx, ns, nl2)  ## #1855 — an array `deref(p)` as an `if` / `match` arm
+  x86_refuse_place_arr_arm(v, cx, ns, nl2)  ## #1992 — an array a place names there
   ## resolve a module-CONSTANT Var RHS to its value (`p := ORIGIN` / `s := MSG`) so the copy
   ## rides the existing struct-lit / str-lit / scalar emit — matching collect_slots' binding.
   ## #589 — but a bind, parameter or local of the same name SHADOWS the constant (Declarations §6.1),

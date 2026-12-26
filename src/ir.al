@@ -148,6 +148,17 @@ pub op_is_div := fn(o : Op) -> bool {
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
+## Does `o` read or write memory at its `a` operand, a `load` or a `store`?
+pub op_is_access := fn(o : Op) -> bool {
+  match o {
+    OpLoad | OpStore => { true }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
+      | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
+      | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpBSwap
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
+  }
+}
 mode_is_hw := fn(m : Mode) -> bool {
   match m { MdHw => { true }; MdWrap | MdChk | MdNone => { false } }
 }
@@ -1583,6 +1594,9 @@ v10_inst := fn(ip : ptr(mut IrInst), unch : bool) -> bool {
   true
 }
 
+## Whether an instruction is a checked operation, which V10 keeps out of an `unchecked` region.
+pub inst_is_checked := fn(ip : ptr(mut IrInst)) -> bool { op_has_mode(i_op(ip)) and mode_is_chk(i_md(ip)) }
+
 ## Every per-instruction rule, in rule order. `unch` is whether the instruction sits in an `unchecked`
 ## region (V10 needs the structure, which `verify_fn` tracks).
 check_inst := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst), unch : bool) -> VRule {
@@ -2487,6 +2501,30 @@ view_is_narrow := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
   el := lower_layout::view_elem_span(src, tw.s, tw.n)
   el.n != 0 and lower_layout::scalar_byte_size(src, el.s, el.n) != 8
 }
+## Whether `[ts, ts+tl)` is an instance of a generic enum that holds a narrow-element view by one of its type
+## arguments (`Option(Slice(u8))`, `Result(Option(Slice(u8)), E)`), or a pointer to one (#2358): the view in
+## the payload is read at an element stride like any other, so the rule below covers it.
+enum_holds_narrow_view := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, depth : usize) -> bool {
+  if tl == 0 or depth > 8 { return false }
+  tw := lower_layout::sig_type_span(src, ts, tl)
+  mut s := tw.s
+  mut n := tw.n
+  if n > 4 and str_at((src + s), 4) == "mut " { s = s + 4; n = n - 4 }
+  bn := lower_layout::base_type_name(src, s, n)
+  if bn.n == 3 and str_at((src + bn.s), 3) == "ptr" {
+    pt := lower_layout::typearg_at(src, bn.s, bn.n, 0)
+    return enum_holds_narrow_view(decls, src, pt.s, pt.n, depth + 1)
+  }
+  if lower_layout::enum_decl_of(decls, src, bn.s, bn.n) < 0 { return false }
+  mut k : usize = 0
+  loop {
+    ta := lower_layout::typearg_at(src, bn.s, bn.n, k)
+    if ta.n == 0 { return false }
+    if view_is_narrow(src, ta.s, ta.n) or enum_holds_narrow_view(decls, src, ta.s, ta.n, depth + 1) { return true }
+    k = k + 1
+  }
+  false
+}
 ## Whether `d`'s signature carries a narrow-element view (`view_is_narrow`) as a parameter or the result:
 ## a call across it would hand one side's element stride to the other. The aarch64, riscv64 and wasm
 ## selectors leave such a function, and a call to one, to the legacy emitter (#1622). x86_64 asks too:
@@ -2495,14 +2533,14 @@ view_is_narrow := fn(src : ptr(u8), ts : usize, tl : usize) -> bool {
 ## measured on #1651), so no such view crosses between an IR-built and a legacy-emitted function. The
 ## function keeps its legacy emission under its own label, and an IR-built copy of it, under a label only
 ## IR-built callers name, is emitted when the whole IR-built side closes (`lower::isel`'s `x86_isel_plan`).
-pub sig_has_narrow_view := fn(src : ptr(u8), d : Decl) -> bool {
-  if view_is_narrow(src, d.ret_ts, d.ret_tl) { return true }
+pub sig_has_narrow_view := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if view_is_narrow(src, d.ret_ts, d.ret_tl) or enum_holds_narrow_view(decls, src, d.ret_ts, d.ret_tl, 0) { return true }
   mut pp := d.params_head
   loop {
     match pp {
       Some(pq) => {
         pm := deref(ast::param_p(pq))
-        if view_is_narrow(src, pm.ts, pm.tl) { return true }
+        if view_is_narrow(src, pm.ts, pm.tl) or enum_holds_narrow_view(decls, src, pm.ts, pm.tl, 0) { return true }
         pp = pm.next
       }
       None => { break }
@@ -2580,7 +2618,7 @@ pub sig_pins_legacy := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool
 }
 ## `sig_pins_legacy`'s answer, with `d`'s own module published as the naming module.
 sig_pins_legacy_here := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  if sig_has_narrow_view(src, d) or type_is_str(src, d.ret_ts, d.ret_tl) { return true }
+  if sig_has_narrow_view(decls, src, d) or type_is_str(src, d.ret_ts, d.ret_tl) { return true }
   if span_is_folded_option(src, d.ret_ts, d.ret_tl) or span_is_enum_inst_agg(decls, src, d.ret_ts, d.ret_tl) { return true }
   mut pp := d.params_head
   loop {
@@ -2612,10 +2650,11 @@ type_is_str := fn(src : ptr(u8), ts : usize, tl : usize) -> bool { tl == 3 and s
 ## pairing that existed before #1641, and is unchanged.
 ##
 ## "May call it" is decided from the source text, an over-approximation: every occurrence of the
-## function's name as an identifier in any source file belongs to the declaration whose name starts last
-## before it in that file, and that declaration is a caller. A function whose name occurs outside every
-## declaration, in a declaration that is not a plain non-generic function (a global, an import list, a
-## test, a generic whose instances are legacy-emitted), or that is `@export`ed, is held to legacy at once.
+## function's name as an identifier outside a comment in any source file belongs to the declaration
+## whose name starts last before it in that file, and that declaration is a caller. A function whose name
+## occurs outside every declaration, in a declaration that is not a plain non-generic function (a global,
+## an import list, a test, a generic whose instances are legacy-emitted), or that is `@export`ed, is held
+## to legacy at once.
 ##
 ## The text shows only calls the AUTHOR wrote. A call the compiler makes without the callee's name at the
 ## call site has no occurrence, so each such route holds its callee at once (#1641's second review, B1):
@@ -2852,17 +2891,7 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
     mut v : usize = 0
     if ap_cand(decls, src, d) {
       v = 1
-      ## An `@export`ed function has foreign callers; a name that is not an identifier (an operator glyph)
-      ## is called through a spelling the scan below does not see.
-      named := d.name_len > 0 and lower_layout::ll_ident_byte(src, d.name_start)
-      ## A synthesized name or a `@convert` is called where its name is not written (the band comment).
-      if lower::export_name(src, d.name_start, d.name_len).n != 0 or not named {
-        v = 2
-      } else if ap_synth_name(src, d.name_start, d.name_len) or lower::fn_is_convert(src, d.name_start, d.name_len) {
-        v = 2
-      } else {
-        q := wb_push(cands, a, i)
-      }
+      if ap_unseen(src, d) { v = 2 } else { q := wb_push(cands, a, i) }
     }
     k1 := wb_push(w, a, v)
     k2 := wb_push(m, a, 0)
@@ -2880,7 +2909,77 @@ ap_plan_init := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, of
   ap_walk(decls, w, e, cands, src, a)
   wb_len(e) > 0
 }
-## Every identifier occurrence of a candidate's name in the source files `offs`/`lens` (`ap_occur`).
+## Whether `d` may have a caller the scans below do not see. An `@export`ed function has foreign callers; a
+## name that is not an identifier (an operator glyph) is called through a spelling the text does not show;
+## a synthesized name or a `@convert` is called where its name is not written (the band comment).
+ap_unseen := fn(src : ptr(u8), d : Decl) -> bool {
+  if d.name_len == 0 or not lower_layout::ll_ident_byte(src, d.name_start) { return true }
+  lower::export_name(src, d.name_start, d.name_len).n != 0 or ap_synth_name(src, d.name_start, d.name_len)
+    or lower::fn_is_convert(src, d.name_start, d.name_len)
+}
+## #1992: the callers of the declarations `w` marks 1, for a plan of the selector's own: pairs (callee,
+## caller) in `e`, found as the plan above finds its own. A candidate with a caller no pair can name is set
+## to 2, and so is every candidate when there is no source map to find callers with.
+pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf), e : ptr(mut WBuf)) {
+  cands := wb_new(a, 8)
+  mut i : usize = 0
+  while i < wb_len(w) {
+    if wb_get(w, i) == 1 {
+      if ap_unseen(src, deref(lower_ctx::decl_get(decls, i))) { ap_hold(w, i) } else { q := wb_push(cands, a, i) }
+    }
+    i = i + 1
+  }
+  mut mapped := false
+  oso : Option(ptr(rt::Vec)) = IR_SM_OFFS
+  lso : Option(ptr(rt::Vec)) = IR_SM_LENS
+  match oso {
+    Some(offs) => {
+      match lso {
+        Some(lens) => {
+          mapped = true
+          ap_scan(decls, src, w, e, a, cands, offs, lens)
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  if not mapped {
+    i = 0
+    while i < wb_len(cands) {
+      ap_hold(w, wb_get(cands, i))
+      i = i + 1
+    }
+    return
+  }
+  ## `AP_TREE` reports on the plan above, not on this one.
+  tree : Option(ptr(mut WBuf)) = AP_TREE
+  AP_TREE = Option(ptr(mut WBuf)).None
+  ap_walk(decls, w, e, cands, src, a)
+  AP_TREE = tree
+}
+## The end of the string or character literal that opens at `p` (Grammar §2.4), or `hi`: `lexrt::lex_rt`'s
+## rule, a backslash taking the next byte with it.
+ap_lit_end := fn(src : ptr(u8), p : usize, hi : usize) -> usize {
+  close := str_at((src + p), 1)
+  mut q := p + 1
+  while q < hi {
+    c := str_at((src + q), 1)
+    if c == close { return q + 1 }
+    if c == "\\" { q = q + 2 } else { q = q + 1 }
+  }
+  hi
+}
+## The end of the line `p` is on: where a `#` comment stops (Grammar §2.5).
+ap_line_end := fn(src : ptr(u8), p : usize, hi : usize) -> usize {
+  mut q := p
+  while q < hi and str_at((src + q), 1) != "\n" { q = q + 1 }
+  q
+}
+## Every identifier occurrence of a candidate's name in the source files `offs`/`lens` (`ap_occur`), a
+## comment's words left out: they call nothing, and a name there once held the function to its legacy
+## emission (#1565). A literal's words still count, which only holds more; `lit` is the end of the last
+## one, so a `#` inside it opens no comment.
 ap_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), w : ptr(mut WBuf), e : ptr(mut WBuf), in out a : rt::Arena, cands : ptr(mut WBuf), offs : ptr(rt::Vec), lens : ptr(rt::Vec)) {
   nc := wb_len(cands)
   ## A name outside every source file is the driver's (a `__hoflam<N>` clone): its call site was renamed.
@@ -2899,8 +2998,15 @@ ap_scan := fn(decls : ptr(rt::Vec), src : ptr(u8), w : ptr(mut WBuf), e : ptr(mu
     lo := rt::vec_get(deref(offs), f)
     hi := lo + rt::vec_get(deref(lens), f)
     mut p := lo
+    mut lit := lo
     while p < hi {
-      if lower_layout::ll_ident_byte(src, p) {
+      b := str_at((src + p), 1)
+      if p >= lit and b == "#" {
+        p = ap_line_end(src, p, hi)
+      } else if p >= lit and (b == "\"" or b == "'") {
+        lit = ap_lit_end(src, p, hi)
+        p = p + 1
+      } else if lower_layout::ll_ident_byte(src, p) {
         mut q := p
         while q < hi and lower_layout::ll_ident_byte(src, q) { q = q + 1 }
         mut c : usize = 0
@@ -3259,6 +3365,11 @@ pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi 
 ## `inst_sig_decl`): a `-> T` at a struct or enum argument reads as that argument.
 pub inst_result_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena) -> Decl {
   inst_sig_decl(decls, src, gi, t, a)
+}
+## #1994 slice 10: the result type of a call of generic `gi` with its written type arguments put in
+## (`build`'s `call_ret_spelled`), for mono's collector.
+pub inst_call_ret := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, na : usize, ah : Option(ptr(mut Arg)), in out a : rt::Arena) -> Option(lower_ctx::CSpan) {
+  call_ret_spelled(decls, src, gi, na, ah, a)
 }
 ## A built function the verifier accepts goes to the selector; a verifier refusal is a located internal
 ## error on stderr (docs/ir.md §5) and the function stays legacy, as does a refused one.
@@ -3753,6 +3864,8 @@ pub vty_unknown := fn() -> VTy { VTy(cls = VCls.VcUnknown, bytes = 0, sg = Sgn.S
 pub vty_lit := fn() -> VTy { VTy(cls = VCls.VcLit, bytes = 0, sg = Sgn.SgNone) }
 pub vty_bool := fn() -> VTy { VTy(cls = VCls.VcBool, bytes = 1, sg = Sgn.SgNone) }
 pub vty_int := fn(bytes : u64, sg : Sgn) -> VTy { VTy(cls = VCls.VcInt, bytes = bytes, sg = sg) }
+## Do two recorded types have one class, width and sign?
+pub vty_same := fn(x : VTy, y : VTy) -> bool { vcls_code(x.cls) == vcls_code(y.cls) and x.bytes == y.bytes and sgn_eq(x.sg, y.sg) }
 ## The recorded type's class, read through a copy (#792).
 pub vty_cls := fn(t : VTy) -> VCls { t.cls }
 
@@ -3784,7 +3897,20 @@ mut STY_RCAP : usize = 0
 
 ## Turn recording on. Idempotent.
 pub sty_enable := fn() { STY_ON = true }
-pub sty_on := fn() -> bool { STY_ON or sign_open() }
+## Forget every record. A binding's record is keyed by its name's offset in the source buffer, and the check
+## before an emission reads the program into a buffer of its own: a later walk over another buffer would meet
+## the types of other names at its offsets. The next record maps a fresh table.
+pub sty_forget := fn() {
+  STY_CAP = 0
+  STY_N = 0
+}
+pub sty_on := fn() -> bool { not STY_PAUSED and (STY_ON or sign_open()) }
+## #2193 — a walk that types an expression only for a verdict, outside the scope the expression stands in
+## (sema's `break`-value consistency pass), writes no record: the record is the scoped walk's to make.
+## `sty_pause` answers the state to hand back to `sty_resume`, so pauses nest.
+mut STY_PAUSED : bool = false
+pub sty_pause := fn() -> bool { was := STY_PAUSED; STY_PAUSED = true; was }
+pub sty_resume := fn(was : bool) { STY_PAUSED = was }
 pub sty_len := fn() -> usize { STY_N }
 
 ## A fresh zeroed anonymous mapping of `bytes` bytes (`mmap` answers zero-filled pages).
@@ -3916,6 +4042,7 @@ pub sty_bind_get := fn(ns : usize) -> VTy { sty_get_key(StySpace.SsBind, ns, 0, 
 pub sty_bind_put_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId), t : VTy) { sty_put_key(StySpace.SsBind, ns, sty_inst_word(inst), sty_iter_word(iter), t) }
 pub sty_bind_get_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId)) -> VTy { sty_get_key(StySpace.SsBind, ns, sty_inst_word(inst), sty_iter_word(iter)) }
 sty_put_key := fn(sp : StySpace, k : usize, iw : usize, tw : usize, t : VTy) {
+  if STY_PAUSED { return }
   if STY_N * 2 >= STY_CAP { sty_grow() }
   ## An existing record is overwritten in place, so a context that refines a literal reaches every
   ## reader of the node.
@@ -4000,21 +4127,26 @@ sty_get_key := fn(sp : StySpace, k : usize, iw : usize, tw : usize) -> VTy {
 ## parameter, never a type read off an expression's shape.
 ## What a spelling names before its wrappers: the type its text spells (`SfText`), the byte view `str`
 ## no declaration spells (`SfBytesView`), or the native signed integer an unannotated literal defaults
-## to (`SfI64`, Types §9.1), or the byte a byte view holds (`SfU8`) — the three have no text.
-pub SpellForm := enum { SfText, SfBytesView, SfI64, SfU8 }
+## to (`SfI64`, Types §9.1), or the byte a byte view holds (`SfU8`), or the type of the tuple literal at the
+## node `call`, whose components differ and are each spelled on their own (`SfTupleLit`, Types §6.1) — the four
+## have no text.
+pub SpellForm := enum { SfText, SfBytesView, SfI64, SfU8, SfTupleLit }
 ## `layers` wraps that type, outermost first in base 4 from the low digit: 1 a pointer to it (`ptr(x)`
 ## of a value of that type), 2 an array of it (`[e0, e1, …]`), 3 a view of it (`a[lo..hi]` of such an
 ## array). None has text of its own.
 pub TySpell := struct { s : usize, n : usize, form : SpellForm, layers : u64, ed : usize, he : usize, call : Option(ptr(Expr)) }
 ## Is `sp` exactly the byte view (no wrapper)?
-pub spell_bytes_view := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfBytesView => { sp.layers == 0 }; SfText | SfI64 | SfU8 => { false } } }
+pub spell_bytes_view := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfBytesView => { sp.layers == 0 }; SfText | SfI64 | SfU8 | SfTupleLit => { false } } }
 ## Is `sp`'s outermost wrapper an array, or a pointer?
 pub spell_array := fn(sp : TySpell) -> bool { sp.layers % 4 == 2 }
 pub spell_ptr_layer := fn(sp : TySpell) -> bool { sp.layers % 4 == 1 }
 pub spell_view_layer := fn(sp : TySpell) -> bool { sp.layers % 4 == 3 }
+## Is `sp` a type written in the source, with no wrapper around it?
+pub spell_is_text := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfU8 | SfTupleLit => { false } } }
 ## Is `sp` the native signed integer of an unannotated literal (no wrapper)?
-pub spell_i64 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfI64 => { sp.layers == 0 }; SfText | SfBytesView | SfU8 => { false } } }
-pub spell_u8 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfU8 => { sp.layers == 0 }; SfText | SfBytesView | SfI64 => { false } } }
+pub spell_i64 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfI64 => { sp.layers == 0 }; SfText | SfBytesView | SfU8 | SfTupleLit => { false } } }
+pub spell_u8 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfU8 => { sp.layers == 0 }; SfText | SfBytesView | SfI64 | SfTupleLit => { false } } }
+pub spell_tuple_lit := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfTupleLit => { sp.layers == 0 }; SfText | SfBytesView | SfI64 | SfU8 => { false } } }
 pub sty_spell_put := fn(e : ptr(Expr), t : TySpell) {
   ## unchecked-ok: the node's address is the table key; nothing reads it back as a pointer.
   k := unchecked bitcast(usize, e)
@@ -4042,6 +4174,7 @@ pub sty_bind_spell_get := fn(ns : usize) -> TySpell { sty_spell_get_key(StySpace
 pub sty_bind_spell_put_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId), t : TySpell) { sty_spell_put_key(StySpace.SsBindSpell, ns, sty_inst_word(inst), sty_iter_word(iter), t) }
 pub sty_bind_spell_get_at := fn(ns : usize, inst : Option(InstId), iter : Option(IterId)) -> TySpell { sty_spell_get_key(StySpace.SsBindSpell, ns, sty_inst_word(inst), sty_iter_word(iter)) }
 sty_spell_put_key := fn(sp : StySpace, k : usize, iw : usize, tw : usize, t : TySpell) {
+  if STY_PAUSED { return }
   if STY_N * 2 >= STY_CAP { sty_grow() }
   ex := sty_find(sp, k, iw, tw)
   match ex {
@@ -4961,12 +5094,24 @@ pub vty_agg := fn() -> VTy { VTy(cls = VCls.VcAgg, bytes = 0, sg = Sgn.SgNone) }
 vcls_known := fn(c : VCls) -> bool {
   match c { VcInt | VcBool | VcPtr | VcFloat | VcAgg => { true }; VcAbsent | VcUnknown | VcLit => { false } }
 }
+## `v` in the canonical form of `t` (docs/ir.md §3.2), as the builder writes a literal (`build::vty_canon`).
+pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
+## Is `t` a floating-point record?
+pub vty_is_float := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcFloat => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcAgg => { false } }
+}
 ## Is `t` a pointer record? Sema's MEM-17 typing and the builder's `p + n` ask it (#2055).
 pub vty_is_ptr := fn(t : VTy) -> bool {
   c : VCls = t.cls
   match c { VcPtr => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcBool | VcFloat | VcAgg => { false } }
+}
+## Did nothing record the node (as against a walk that typed it and answered `VcUnknown`)?
+pub vty_is_absent := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcAbsent => { true }; VcUnknown | VcLit | VcInt | VcBool | VcPtr | VcFloat | VcAgg => { false } }
 }
 pub vty_is_lit := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_lit(c) }
 ## Do two integer records have one signedness?

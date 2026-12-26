@@ -27,7 +27,7 @@ pub dq_is_empty := fn(T : type, d : ptr(Deque(T))) -> bool { return deref(d).len
 dq_elem := fn(T : type, d : ptr(Deque(T)), i : usize) -> ptr(mut T) {
   dd := deref(d)
   ab := deref(dd.arena)
-  base := alloc::get(T, ab, Handle(T)(idx = dd.idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = dd.idx))
   base_int := unchecked bitcast(usize, base)
   phys := (dd.head + i) - ((dd.head + i) / dd.cap) * dd.cap    ## (head + i) mod cap
   unchecked bitcast(ptr(mut T), base_int + phys * size(T))
@@ -39,7 +39,7 @@ dq_grow := fn(T : type, in out d : Deque(T)) -> Result(usize, AllocError) {
   new_cap := d.cap * 2
   nidx := allocate(deref(d.arena), T, new_cap * size(T), align(T))?.idx
   aa := deref(d.arena)
-  newp := alloc::get(T, aa, Handle(T)(idx = nidx))
+  newp := base::alloc::get(T, aa, Handle(T)(idx = nidx))
   new_int := unchecked bitcast(usize, newp)
   mut i : usize = 0
   while i < d.len {

@@ -1541,6 +1541,9 @@ ir_check_call := fn(src : ptr(u8), decls : ptr(rt::Vec), cs : usize, cl : usize,
     loop { match gs { Some(gsq) => { gas := deref(arg_p(gsq)); ir_check_expr(src, decls, gas.e, unch); gs = gas.next }; None => { break } } }
     return
   }
+  ## #2285: any other built-in the call means (`rotl`, `size`, `len`) is not modelled either. The resolution below
+  ## asks for the name alone and would answer a function of an unrelated module that has it.
+  if cnm.len != 0 and lower_layout::intrinsic_spelling(src, cs, cl) { IRP_OK = false }
   ## a scalar conversion `T(x)` (int/float) is NOT a function call (no `call` inst) → reject.
   if conv_kind(str_at((src + cs), cl)) >= 0 { IRP_OK = false }
   if na > 6 { IRP_OK = false }
