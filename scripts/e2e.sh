@@ -17127,6 +17127,9 @@ run_x86 ir_when_guard_call 42
 check_ir_took ir_when_guard_call fits__u64 fits__u32 mid__u32 mid__u64 either__u8__u8 either__u64__ir_when_guard_call__P same__ir_when_guard_call__P same__u8 outer__u64 main
 run_x86 ir_inferred_targ 42
 check_ir_took ir_inferred_targ scalars structs shadow once nested__ir_inferred_targ__W main
+## #1992: a method form several modules declare, and a type or a re-export as the head of a callee.
+run_x86 ir_callee_scope 42
+check_ir_took ir_callee_scope methods heads facade main
 ## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
 ## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
 run ir_abi_c_def 42

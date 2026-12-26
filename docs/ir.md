@@ -561,7 +561,10 @@ answer an unmatched head with a same-named function of another module. On x86 th
 every module, so the IR and the legacy emitter name the same function for the call. On a cut-down twin set
 the head's module is missing, the builder refuses (`call: qualified callee that resolves to no function
 here`), and the legacy emitter keeps its undefined-callee trap. The fixture `issue1744_qualified_collision_ir`
-holds that: before the check, the twins answered the root's `f` for `b::f`.
+holds that: before the check, the twins answered the root's `f` for `b::f`. A head that is no module of the
+tree is followed one hop (`lower::qual_callee_by_hop`, #1992): a module's re-export of another
+(`facade::math::floor` where `facade` says `pub math := std::math`), else a type or its alias, which stands for the
+module that declares the type (`Option::unwrap`; Grammar §3.3). A name that module overloads is still refused.
 
 A resolved callee is still refused by name when it is generic and the call does not meet the
 conditions for an instance call (below). A callee that is one of an **overload set** (Functions §1.4) is the
@@ -595,7 +598,8 @@ declare, and more than one of them (`unwrap` of `base::option` and of `base::res
 parameters fit the arguments (`ir::build::callee::co_lib`, #1992); when more than one may fit, or a program
 module declares the name too, the refusal above stays. The rules
 above for a generic callee, an overload set and another module's signature apply to the function the module
-binds as they do to a qualified callee.
+binds as they do to a qualified callee. A **method form** `x.f(…)` is `f(x, …)` (Grammar §3.4) and means the same function;
+one the module does not bind (`parts.len()`, a built-in of the receiver) is refused by its own label.
 
 One **built-in callee** is built, `str_at(p, n)` (IR-36, #980), with the two operations its call sites
 need. The compiler's own source names a lexeme as `str_at((src + p), n)` and compares it at once with

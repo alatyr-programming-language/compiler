@@ -4087,6 +4087,7 @@ ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
 ## declaration belongs to a module the head names (`lower::qual_callee_in_head`): the resolver's
 ## fallbacks answer an unmatched head with a same-named function of ANOTHER module, and on a cut-down set
 ## `b::f` would call the entry module's `f` where the legacy emitter traps (review of PR #1748, B1).
+## A head that is no module is followed one hop (`lower::qual_callee_by_hop`): a re-export, or a type.
 ## `None` covers four cases: the span is not a module path, it is a method (UFCS) form (#1366), nothing
 ## resolves, or what resolves is not in the head's module. The caller names the cause in each case
 ## (`ECallQualified` for the last two). A resolved callee is still refused, by name, when its identity is
@@ -4102,8 +4103,13 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
   if not ib_span_is_qualified(src, cs, cl) { return Option(IbCallee).None }
   if cs != 0 and str_at((src + cs - 1), 1) == "." { return Option(IbCallee).None }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
-  if not lower::qual_callee_in_head(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return Option(IbCallee).None }
-  ib_callee_at(bp, a, ri)
+  if lower::qual_callee_in_head(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return ib_callee_at(bp, a, ri) }
+  hi : i64 = lower::qual_callee_by_hop(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
+  if hi < 0 { return Option(IbCallee).None }
+  ho : Option(IbCallee) = ib_callee_at(bp, a, hi)
+  ## An overload set is picked from by the resolver's own answer (`ib_callee_of`), which is not this one.
+  match ho { Some(c) => { match c { CeNo(w) => { return Option(IbCallee).None }; CeFn(x) => {}; CeGen(g) => {} } }; None => {} }
+  ho
 }
 ## A bare callee `f` whose name more than one module declares (#1772). A module scope binds a name once
 ## (Modules §5, Declarations §6.2), and an overload set is bindings in ONE scope (Functions §1.4), so
@@ -4113,15 +4119,19 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
 ## #2292). The function is the one x86's call emission binds the name to (`lower::resolve_callee_idx`, as
 ## for a qualified callee), taken only when `lower::bare_callee_own` confirms that binding: the resolver's
 ## last step answers a name nothing in scope binds with the first-declared function, which is a guess
-## here, refused as `ECallUnbound`. A method (UFCS) form (#1366) and a name the function itself binds (a
-## local or parameter shadows the module's, Declarations §6.1) are refused by their own causes.
+## here, refused as `ECallUnbound`. A method form `x.f(…)` is `f(x, …)` whatever its receiver (Grammar §3.4),
+## so it means the same function; one the module does not bind is refused as `ECallMethod`. A name the function
+## itself binds (a local or parameter shadows the module's, Declarations §6.1) is refused by its own cause.
 ib_callee_bare := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> IbCallee {
   bv : IbB = deref(bp)
   src := bv.src
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return IbCallee.CeNo(Construct.ECallMethod) }
   if ib_name_local(bp, cs, cl) { return IbCallee.CeNo(Construct.ECallFnValue) }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
-  if not lower::bare_callee_own(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return IbCallee.CeNo(Construct.ECallUnbound) }
+  if not lower::bare_callee_own(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) {
+    ## `parts.len()` names a built-in of the receiver's type, or a library function its type selects.
+    if cs != 0 and str_at((src + cs - 1), 1) == "." { return IbCallee.CeNo(Construct.ECallMethod) }
+    return IbCallee.CeNo(Construct.ECallUnbound)
+  }
   co : Option(IbCallee) = ib_callee_at(bp, a, ri)
   match co { Some(c) => { c }; None => { IbCallee.CeNo(Construct.ECallUnbound) } }
 }

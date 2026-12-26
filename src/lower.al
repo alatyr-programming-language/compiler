@@ -964,6 +964,42 @@ pub qual_callee_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, c
   ma := plain_module_alias(decls, src, h.s, h.n, ms, ml)
   ma.n != 0 and mod_head_rank(src, d.mod_start, d.mod_len, ma.s, ma.n, ms, ml) >= 0
 }
+## #1992 — the function a qualified callee `H::f`, written in module `[ms, ms+ml)`, names when `H` is no module
+## of the tree (Grammar §3.3): a module's re-export of another (`facade::math::floor`, `pub math := std::math`),
+## else a type or its alias, whose associated functions are those of the module that declares it
+## (`Option::unwrap`). -1 for neither.
+pub qual_callee_by_hop := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  cp := driver::d_colon_pos(src, cs, cl)
+  if cp < 0 { return -1 }
+  hl := usize(cp)
+  ts := cs + hl + 2
+  tl := cl - hl - 2
+  hm := lower_layout::head_module_at(decls, src, cs, hl)
+  match hm { Some(m) => { return -1 }; None => {} }
+  hp := driver::d_colon_pos(src, cs, hl)
+  if hp >= 0 {
+    pl := usize(hp)
+    pm : CSpan = module_path_at(decls, src, cs, pl)
+    r := binding_rhs_span(decls, src, cs + pl + 2, hl - pl - 2, pm.s, pm.n)
+    if r.n == 0 { return -1 }
+    rm : CSpan = module_path_at(decls, src, r.s, r.n)
+    return callee_in_module(decls, src, ts, tl, rm.s, rm.n)
+  }
+  al := plain_module_alias(decls, src, cs, hl, ms, ml)
+  mut h := CSpan(s = cs, n = hl)
+  if al.n != 0 { h = al }
+  mut ti := enum_decl_of(decls, src, h.s, h.n)
+  if ti < 0 { ti = struct_decl_of(decls, src, h.s, h.n) }
+  if ti < 0 { return -1 }
+  d := deref(lower_ctx::decl_get(decls, usize(ti)))
+  callee_in_module(decls, src, ts, tl, d.mod_start, d.mod_len)
+}
+## The module the path `[s, s+n)` names where it is spelled, else the path itself (a library module's).
+module_path_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> CSpan {
+  m := lower_layout::head_module_at(decls, src, s, n)
+  match m { Some(x) => { return CSpan(s = x.s, n = x.l) }; None => {} }
+  CSpan(s = s, n = n)
+}
 ## #1772 — whether the declaration `ri` that `resolve_callee_idx` gave the BARE callee `[cs, cs+cl)`,
 ## written in module `[ms, ms+ml)`, is the one the name is bound to there (Modules §3, §5, Declarations
 ## §6): a function the module declares itself, or the declaration its import binding names (`f := M::g`,

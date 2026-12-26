@@ -13626,6 +13626,11 @@ sema_rec_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), hs0 : usize, hl0 : usiz
     hs = al.s
     hl = al.n
     if hl == 0 {
+      re : ir::TySpell = sema_rec_reexport(decls, src, hs0, hl0)
+      hs = re.s
+      hl = re.n
+    }
+    if hl == 0 {
       ## `Option::unwrap_or` — a type's name as the head names the module that declares the type
       ti := type_decl_index(decls, rt::vec_len(deref(decls)), src, hs0, hl0)
       if ti == 0 { return Option(u64).None }
@@ -13759,6 +13764,17 @@ sema_rec_head_alias_in := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl
     i = sni_next(decls, i)
   }
   sema_spell_none()
+}
+## The module path a head `facade::math` stands for when `facade` re-exports it (`pub math := std::math`), `{0,0}`
+## when it is no such path.
+sema_rec_reexport := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize) -> ir::TySpell {
+  cp := sema_colon_pos(src, hs, hl)
+  if cp < 0 { return sema_spell_none() }
+  pl := usize(cp)
+  mut wm := SpanMod(s = hs, n = pl, found = true)
+  hm : Option(VSpan) = sema_head_module(decls, src, hs, pl)
+  match hm { Some(m) => { wm.s = m.s; wm.n = m.n }; None => {} }
+  sema_rec_head_alias_in(decls, src, hs + pl + 2, hl - pl - 2, wm)
 }
 ## A call's result type: an integer conversion or a brand constructor is its callee's name (Types §4.3,
 ## §4.2); a call of one resolved fn is that fn's `-> R`, read in the callee with this call as the
