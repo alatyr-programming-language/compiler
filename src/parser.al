@@ -387,6 +387,11 @@ sfail := fn(msg : str) -> usize {
 ## `parse_program`; `0` means "the whole buffer is the module", which is both the single-source paths'
 ## correct value and the safe default if a call site forgets (that is exactly today's behavior).
 mut P_MOD_BASE : usize = 0
+## #2070 — pass over the statements of a function body to its closing `}`. The driver's first pass keeps names
+## and types alone, and a body gives neither; it sets this for the standard library's modules, whose text is
+## the compiler's own. A program's bodies are always read, so its refusals keep their order and their text.
+mut P_SKIP_BODIES : bool = false
+pub set_skip_bodies := fn(on : bool) { P_SKIP_BODIES = on }
 ## Tell the parser where the module about to be parsed starts in the shared buffer (the driver's `soff`).
 pub set_module_base := fn(off : usize) { P_MOD_BASE = off }
 
@@ -7059,6 +7064,22 @@ skip_type_rest := fn(in out pc : PC) {
     if depth == 0 { return }
   }
 }
+## The index of the `}` that closes the block whose `{` stands just before token `i` (the end when none does).
+p_body_end := fn(toks : ptr(rt::Vec), i : usize) -> usize {
+  mut j := i
+  mut depth : usize = 0
+  loop {
+    k := kind_at(toks, j)
+    if k == 0 { return j }        ## kind-literal-ok: the end of the tokens (#1910)
+    if k == 12 { depth += 1 }     ## kind-literal-ok: '{' (#1910)
+    if k == 13 {                  ## kind-literal-ok: '}' (#1910)
+      if depth == 0 { return j }
+      depth -= 1
+    }
+    j += 1
+  }
+  j
+}
 pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, ParseErr) {
   ## `@limits(<limit>, …)` — the translation unit's orthogonal-limit contract (I5/I9, FND-10/11). Parsed
   ## as its OWN kind-0 marker decl (alias-shaped: `value = Num(0)`, `ret_ts/ret_tl` = the FIRST limit's
@@ -8010,6 +8031,7 @@ pub parse_decl := fn(in out pc : PC, in out da : rt::Arena) -> Result(usize, Par
     mut shead : Option(ptr(mut Stmt)) = Option.None
     mut stail : Option(ptr(mut Stmt)) = Option.None
     mut body := newnode(pc.arena, Expr.Num(0 - 1, 0, 0))
+    if P_SKIP_BODIES { pc.idx = p_body_end(pc.toks, pc.idx) }
     while kind_at(pc.toks, pc.idx) != 13 and kind_at(pc.toks, pc.idx) != 0 {
       ## Skip an optional `;` statement SEPARATOR (kind 30) — two statements on one line
       ## (`mut x = 0 ; if c { … }`). Without this the `;` falls to the bare-expression branch
