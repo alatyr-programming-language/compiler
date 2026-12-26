@@ -764,7 +764,7 @@ pub emit_elem_copy_in := fn(arr : ptr(Expr), idx : ptr(Expr), dst : i64, in out 
       ## Globals have no frame-owned aggregate place in this bounded increment; do not accidentally
       ## use the scalar/global address path as if it were a local or parameter root.
       gavn := var_name_span(afe.arr)
-      if gavn.n != 0 and unchecked bitcast(usize, global_arr_value(cx.slots, cx.decls, cx.src, gavn.s, gavn.n)) != 0 {
+      if names_global_arr(cx.slots, cx.decls, cx.src, gavn.s, gavn.n) {
         panic("selfhost: whole-element copy from a global aggregate array-field element is not yet supported")
       }
       stride := struct_words(cx.decls, cx.src, ae.s, ae.n, a)

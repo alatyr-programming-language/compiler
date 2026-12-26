@@ -3151,6 +3151,11 @@ global_arr_value := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), s
   if unchecked bitcast(usize, gv) == 0 { gv = const_array_value(decls, src, s, n) }
   gv
 }
+## Does the name `[s,n)` read a module-global array here: is there a value `global_arr_value` answers with?
+names_global_arr := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  ## null-ok: global_arr_value — it answers with a null `Expr` for a name that is no such array.
+  n != 0 and unchecked bitcast(usize, global_arr_value(slots, decls, src, s, n)) != 0
+}
 ## Resolve the declaration selected by the module-global rules for an ARRAY name. The old callers
 ## walked every declaration and let `global_ref_candidate` repeat its binding/projection scans for
 ## each one. The name index is already live by emission time; `dni_*` degrades to that exact full
@@ -10585,7 +10590,7 @@ resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(
   ## The elements of a module global keep its cells; a by-reference root may name one.
   avn := var_name_span(di.arr)
   mut via_ptr := deref(svec_at(SlotEntry, cx.slots, index_base_entry(di.arr, cx.slots, cx.src))).is_ref
-  if avn.n != 0 and unchecked bitcast(usize, global_arr_value(cx.slots, cx.decls, cx.src, avn.s, avn.n)) != 0 { via_ptr = true }
+  if names_global_arr(cx.slots, cx.decls, cx.src, avn.s, avn.n) { via_ptr = true }
   h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, false, via_ptr, fs, fl, a)
   if not h.ok { panic("selfhost: `arr[i].field…leaf` — leaf field not resolvable in the innermost struct type") }
   res = DeepIdxField(found = true, arr = di.arr, idx = di.idx, bo = pl.woff * 8 + h.off, byte = h.byte, ts = lft.s, tl = lft.n)

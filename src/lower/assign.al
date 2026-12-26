@@ -2448,7 +2448,7 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
           panic("selfhost: whole-element write to a @packed aggregate array-field element is not yet supported")
         }
         wgvn := var_name_span(wafe.arr)
-        if wgvn.n != 0 and unchecked bitcast(usize, global_arr_value(cx.slots, cx.decls, cx.src, wgvn.s, wgvn.n)) != 0 {
+        if names_global_arr(cx.slots, cx.decls, cx.src, wgvn.s, wgvn.n) {
           panic("selfhost: whole-element write to a global aggregate array-field element is not yet supported")
         }
         wstride := struct_words(cx.decls, cx.src, wae.s, wae.n, a)
