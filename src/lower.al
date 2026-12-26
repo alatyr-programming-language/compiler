@@ -3723,15 +3723,14 @@ BindScope := enum { RestOfBlock, LoopBody }
 
 bind_scope_of := fn(src : ptr(u8), after : usize) -> BindScope {
   mut i := after
-  while src_is_blank(src_byte(src, i)) { i += 1 }
-  if src_byte(src, i) == 105 and src_byte(src, i + 1) == 110 and src_is_blank(src_byte(src, i + 2)) {
+  while lexrt::is_space(src_byte(src, i)) { i += 1 }
+  if src_byte(src, i) == 105 and src_byte(src, i + 1) == 110 and lexrt::is_space(src_byte(src, i + 2)) {
     return BindScope.LoopBody                                           ## `in`
   }
   BindScope.RestOfBlock
 }
 
 src_byte := fn(src : ptr(u8), i : usize) -> u8 { bytes(str_at((src + i), 1))[0] }
-src_is_blank := fn(b : u8) -> bool { b == 32 or b == 9 or b == 10 or b == 13 }
 
 ## #1497 — is the binding whose name is `[ns, ns+nl)` still in scope at `use_s` (`ns < use_s`)? Walk the
 ## source between the two and count the braces, skipping string and char literals and `#` comments

@@ -41,6 +41,7 @@ arg_any := ast::arg_any
 stmt_p := ast::stmt_p
 stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
+WordKind := lexrt::WordKind
 ## Local aliases for the cross-module state types — a struct constructed through a
 ## fully-`::` qualified path does not lower in construction position (the documented
 ## codegen gap), so alias them and construct via the bare name. The lexer is now `lexrt`
@@ -3786,22 +3787,10 @@ pub push_module_name := fn(in out bld : strbuf::StrBuf, p : str, in out seps : r
 ## spec#192 (owner decision 2026-11-25; Modules §1 / MOD-17 once the pin moves, refused until then by
 ## the latent-gap rule) — a scanned source file or directory whose stem maps to a module path segment
 ## must have a stem that is an identifier (Grammar §2.2) and is not a keyword or a reserved word
-## (Grammar §2.3). The word list is §2.3's own: its keyword block (which includes `in`) and the reserved
-## `async` / `await`. The contextual-only `out`, `scoped` and `is` are ordinary identifiers outside their
-## positions; MOD-18 (Modules §1; pinned spec 1.15.0) makes a contextual-keyword stem ill-formed as
-## well, so they are refused by the rule with their own reason. This is not the lexer's `kw_kind` set, which answers a different
-## question (how a token is lexed) and omits `mod`, `abi`, `scoped`, `async` and `await`.
-StemWord := enum { StemPlain, StemKeyword, StemContextual }
-d_stem_word := fn(s : str) -> StemWord {
-  if s == "pub" or s == "mut" or s == "comptime" or s == "unchecked" or s == "when" { return StemWord.StemKeyword }
-  if s == "and" or s == "or" or s == "not" { return StemWord.StemKeyword }
-  if s == "if" or s == "else" or s == "match" or s == "loop" or s == "while" or s == "for" { return StemWord.StemKeyword }
-  if s == "in" or s == "break" or s == "continue" or s == "return" or s == "defer" { return StemWord.StemKeyword }
-  if s == "struct" or s == "enum" or s == "union" or s == "fn" or s == "type" or s == "mod" { return StemWord.StemKeyword }
-  if s == "abi" or s == "dyn" or s == "async" or s == "await" { return StemWord.StemKeyword }
-  if s == "out" or s == "scoped" or s == "is" { return StemWord.StemContextual }
-  StemWord.StemPlain
-}
+## (Grammar §2.3). The word list is §2.3's own (`lexrt::word_kind`): its keyword block (which includes
+## `in`) and the reserved `async` / `await`. The contextual-only `out`, `scoped` and `is` are ordinary
+## identifiers outside their positions; MOD-18 (Modules §1; pinned spec 1.15.0) makes a
+## contextual-keyword stem ill-formed as well, so they are refused by the rule with their own reason.
 
 ## Grammar §2.2 — `ident ::= ident-start { ident-cont }`, ASCII in v1, and the lone `_` is not one.
 d_stem_is_ident := fn(s : str) -> bool {
@@ -3864,13 +3853,14 @@ d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
     if j + 1 < m { end = rt::vec_get(seps, j) }
     s := str_at(nb + start, end - start)
     is_ident := d_stem_is_ident(s)
-    mut word := StemWord.StemPlain
-    if is_ident { word = d_stem_word(s) }
+    mut word := WordKind.Plain
+    if is_ident { word = lexrt::word_kind(s) }
     mut refused := is_ident == false
     match word {
-      StemWord::StemPlain => { refused = is_ident == false }
-      StemWord::StemKeyword => { refused = true }
-      StemWord::StemContextual => { refused = true }
+      WordKind::Plain => { refused = is_ident == false }
+      WordKind::Prefix => { refused = true }
+      WordKind::Keyword => { refused = true }
+      WordKind::Contextual => { refused = true }
     }
     if refused {
       ## Segment `j` of `m` is the path component `m - 1 - j` places before the last: the file's stem
@@ -3892,11 +3882,11 @@ d_path_stem_refusal := fn(in out a : rt::Arena, p : str) -> str {
       }
       k2 := strbuf::push_str(out, s)
       match word {
-        StemWord::StemPlain => { k3 := strbuf::push_str(out, "`, which is not an identifier (Modules §1, spec#192)") }
-        StemWord::StemKeyword => {
+        WordKind::Plain => { k3 := strbuf::push_str(out, "`, which is not an identifier (Modules §1, spec#192)") }
+        WordKind::Prefix | WordKind::Keyword => {
           k3 := strbuf::push_str(out, "`, which is a keyword or a reserved word (Grammar §2.3), not an identifier (Modules §1, spec#192)")
         }
-        StemWord::StemContextual => {
+        WordKind::Contextual => {
           k3 := strbuf::push_str(out, "`, a contextual keyword (Grammar §2.3), which is not a legal module stem (Modules §1, MOD-18)")
         }
       }
@@ -5349,6 +5339,9 @@ DIAG_NUMERIC_COND_MARKER : usize = 6905000000000000000
 ## worded once by `sema::defer_value_msg` (with the second refusal of the class, #2051). It sits between the numeric-condition class and the
 ## call-arity classes, so only the numeric-condition window's upper bound moves.
 DIAG_DEFER_VALUE_MARKER : usize = 6905500000000000000
+## Functions §3.4, Control Flow §3 — the sema-side BARE EXIT class (`sema::BARE_EXIT_DIAG_MARKER`), worded
+## once by `sema::bare_exit_msg`. Only the deferred-value window's upper bound moves.
+DIAG_BARE_EXIT_MARKER : usize = 6905700000000000000
 ## Issue #1822 / Functions §2.3, §5.1 — the sema-side CALL-BINDING classes: too many arguments
 ## (`sema::CALL_TOO_MANY_DIAG_MARKER`, the enum-variant-arity payload) and an unbound parameter
 ## (`sema::CALL_UNBOUND_PARAM_DIAG_MARKER`, `(call * SLOT + parameter name) * 4 + kind`, the kinds of
@@ -5586,7 +5579,8 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   const_cycle := code >= DIAG_CONST_CYCLE_MARKER and code < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := code >= DIAG_FNVAL_FIELD_ACCESS_MARKER and code < DIAG_NUMERIC_COND_MARKER
   numeric_cond := code >= DIAG_NUMERIC_COND_MARKER and code < DIAG_DEFER_VALUE_MARKER
-  defer_value := code >= DIAG_DEFER_VALUE_MARKER and code < DIAG_CALL_TOO_MANY_MARKER
+  defer_value := code >= DIAG_DEFER_VALUE_MARKER and code < DIAG_BARE_EXIT_MARKER
+  bare_exit := code >= DIAG_BARE_EXIT_MARKER and code < DIAG_CALL_TOO_MANY_MARKER
   call_binding := d_is_call_binding(code)
   multidim_array_field := code >= DIAG_MULTIDIM_ARRAY_FIELD_MARKER and code < DIAG_NESTED_ARRAY_PARAM_MARKER
   nested_array_param := code >= DIAG_NESTED_ARRAY_PARAM_MARKER and code < DIAG_BRAND_CONVERSION_MARKER
@@ -5679,6 +5673,9 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   } else if defer_value {
     raw = code - DIAG_DEFER_VALUE_MARKER
     span = raw / 4
+  } else if bare_exit {
+    raw = code - DIAG_BARE_EXIT_MARKER
+    span = raw / 4
   } else if call_binding {
     span = d_call_binding_span(code)
   } else if scalar_field_access {
@@ -5731,7 +5728,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
   ## then the default `unbound_err(0,0)` == 1. The standard-byte tuple global fence is also a located
   ## CheckErr when its declaration starts at byte offset 0, so keep that dedicated class in the located
   ## branch. Other zero-span failures remain honest unlocated messages.
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or const_cycle or global_init_call or unknown_ctor or manifest_value {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value {
     if limit {
       wk0 := rt::fd_str(2, "@limits(")
       wk1 := rt::fd_str(2, limit_name(kind))
@@ -5770,6 +5767,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if call_binding { d_call_binding_msg(code, base, a) }
     else if numeric_cond { wknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
     else if defer_value { wkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
+    else if bare_exit { wbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { wksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       wccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")
@@ -8170,19 +8168,18 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## EVERY cap below is a function of the INPUT SIZE, measured — not a constant that happens to fit
   ## the tree today. `alatyr fmt src/lower.al` (1 665 400 bytes) used to die with `rt: arena overflow
   ## (bump past cap)` because `tar` was a fixed 64 MiB while its consumers scale LINEARLY with the
-  ## source: `decls` reserves 8 bytes per input byte, `ev` 16, `comments` 8 — 32x the input before
+  ## source: `decls` reserves 8 bytes per input byte, `ev` 16 — 24x the input before
   ## the source buffer and the output buffer are counted at all. So the module most in need of
   ## formatting was the one module `fmt` could not format, and every future module would cross the
   ## same constant.
   ##
-  ## `tar`'s three vectors are kept at their OWN provable bounds, not at an estimate:
+  ## `tar`'s vectors are kept at their OWN provable bounds, not at an estimate:
   ##   `decls`    1 slot per input byte  (`dcap = nsz + 16`; a declaration costs >= 1 source byte)
   ##   `ev`       2 slots per `dcap`     (one (start,len) pair per enum decl, + the prelude seeds)
-  ##   `comments` 1 slot per input byte  (a `##` comment costs >= 2 bytes and pushes 2 slots)
   ##   `rt_toks`  1 slot per input byte  (`tcap = nsz + 16`; a token costs >= 1 source byte)
   ## They are kept AT those bounds on purpose. `rt::vec_push` does not check `cap` (rt.al: "no
-  ## growth - reserve cap"), so a cap below the provable bound is not a fail-loud - measured, an
-  ## 8-slot `comments` vector on a 20 KB input overran into the output buffer and died on a `ud2`
+  ## growth - reserve cap"), so a cap below the provable bound is not a fail-loud - measured, a
+  ## vector of 8 slots on a 20 KB input overran into the output buffer and died on a `ud2`
   ## bounds trap (SIGILL, exit 132) with NO diagnostic. Tightening them needs a bounds check in
   ## `vec_push` first.
   ##
@@ -8215,10 +8212,10 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   nsz := fmt_file_size(szar, path)
   ## the OUTPUT buffer and the SOURCE buffer, sized first because `tar` has to hold both.
   ## `bld` = the source + the module name appended after it + `sb_byte`'s 8-byte word-store slack.
-  ocap := fmt_cap_max(16777216, nsz * 2 + 65536)
+  ocap := fmt_cap_max(16777216, nsz * 4 + 65536)
   bcap := fmt_cap_max(16777216, nsz + path.len + 64)
   mut tar := rt::Arena(base = 0, off = 0, cap = 0)
-  ## decls(8x) + ev(16x) + comments(8x) + the parser's `Decl` records(32x reserved, ~9x measured on
+  ## decls(8x) + ev(16x) + the parser's `Decl` records(32x reserved, ~9x measured on
   ## the densest shape) + `bld` + `out`, + 4 MiB slack. `bcap`/`ocap` are the caps ACTUALLY passed to
   ## the two constructors below, not the derived bounds: they carry the old 16 MiB floor, and `tar`
   ## has to hold what is RESERVED, not what is needed.
@@ -8232,11 +8229,15 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   ## The module NAME for a parse diagnostic (`d_parse_diag` renders `in <module>` from a span into
   ## this same buffer, so the name has to live in it). Appended AFTER the source, deliberately: the
   ## source keeps offset 0, so `parser::set_module_base(0)`, `str_at(base, nread)`,
-  ## `fmt::scan_comments(base, nread, ..)` and `fmt::fmt_find_ident(base, nread, ..)` all still
+  ## `fmt::emit_fmt_program(.., nread)` and `fmt::fmt_find_ident(base, nread, ..)` all still
   ## address it from 0. The StrBuf never grows (rt.al: `cap` is reserved once), so `base` — captured
   ## on the next line — stays this address; the name costs a few bytes of a 16 MiB reservation. The
   ## PC's own `mod_s`/`mod_l` stay 0/0 on purpose: they are stamped onto every `Decl`, and fmt's
   ## OUTPUT must not change.
+  ##
+  ## A line break goes between the two: the scans that recover source text run to the end of a line, and
+  ## in a file without a final newline they would read the name as part of its last declaration.
+  strbuf::push_byte(bld, 10)
   fmns := strbuf::buf_len(bld)
   fscap := d_path_seps(path)
   mut fseps := rt::vec_cap(tar, fscap)
@@ -8310,12 +8311,8 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   parser::set_module_base(0)
   pr := parser::parse_program(pc, decls, tar)
   match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; d_parse_reject(pc, pek, 0, nread, fmns, fmnl, tar) } }
-  ## scan the source for `##` line comments (start,end pairs) so fmt can retain top-level leading
-  ## (doc) comments. Sized to the source length (a comment costs ≥ 2 bytes, so ≤ nread pairs).
-  mut comments := rt::vec_cap(tar, nread + 16)
-  fmt::scan_comments(srcb, nread, ptr(comments))
   mut out := strbuf::strbuf(tar, ocap)
-  fmt::emit_fmt_program(ptr(decls), srcb, out, na, ptr(comments), nread)
+  fmt::emit_fmt_program(ptr(decls), srcb, out, na, nread)
   parser::set_keep_patterns(false)
   out
 }
@@ -8791,7 +8788,8 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   const_cycle := r >= DIAG_CONST_CYCLE_MARKER and r < DIAG_FNVAL_FIELD_ACCESS_MARKER
   fnval_field_access := r >= DIAG_FNVAL_FIELD_ACCESS_MARKER and r < DIAG_NUMERIC_COND_MARKER
   numeric_cond := r >= DIAG_NUMERIC_COND_MARKER and r < DIAG_DEFER_VALUE_MARKER
-  defer_value := r >= DIAG_DEFER_VALUE_MARKER and r < DIAG_CALL_TOO_MANY_MARKER
+  defer_value := r >= DIAG_DEFER_VALUE_MARKER and r < DIAG_BARE_EXIT_MARKER
+  bare_exit := r >= DIAG_BARE_EXIT_MARKER and r < DIAG_CALL_TOO_MANY_MARKER
   call_binding := d_is_call_binding(r)
   multidim_array_field := r >= DIAG_MULTIDIM_ARRAY_FIELD_MARKER and r < DIAG_NESTED_ARRAY_PARAM_MARKER
   nested_array_param := r >= DIAG_NESTED_ARRAY_PARAM_MARKER and r < DIAG_BRAND_CONVERSION_MARKER
@@ -8884,6 +8882,9 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   } else if defer_value {
     raw = r - DIAG_DEFER_VALUE_MARKER
     span = raw / 4
+  } else if bare_exit {
+    raw = r - DIAG_BARE_EXIT_MARKER
+    span = raw / 4
   } else if call_binding {
     span = d_call_binding_span(r)
   } else if scalar_field_access {
@@ -8937,7 +8938,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## standard-byte tuple global fence is also a located CheckErr when its declaration starts at byte
   ## offset 0, so keep that dedicated class in the located branch. Other zero-span failures remain
   ## honest unlocated messages (no misleading kind/line).
-  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
+  if span > 0 or ctcond or tuple_global or enum_global_array or packed_array or multidim_array or enum_dup_disc or multidim_array_field or nested_array_param or brand_conv or sign_conv or same_scope_redecl or str_elem_write or enum_variant_arity or private_const or unresolved_qual_head or unapplied_type_fn or enum_field_access or seam_cmp_grant or ptr_arith or ptr_float_cast or scalar_field_access or fnval_field_access or numeric_cond or defer_value or bare_exit or const_cycle or global_init_call or unknown_ctor or manifest_value or (limit and kind == DIAG_LINKER_SYMBOL_KIND) {
     if limit {
       if kind == DIAG_LINKER_SYMBOL_KIND { dwk0 := rt::fd_str(2, "duplicate linker symbol") }
       else {
@@ -8979,6 +8980,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if call_binding { d_call_binding_msg(r, base, tar) }
     else if numeric_cond { dwknc := rt::fd_str(2, "a NUMERIC value used as a CONDITION: a numeric scalar is not truthy and provides no `is_true` (Control Flow §4, Stdlib §2.1) — a numeric condition uses an explicit comparison yielding `bool`, `if n != 0 { … }`, and a bare numeric condition is ill-formed") }
     else if defer_value { dwkncdv := rt::fd_str(2, sema::defer_value_msg(raw)) }
+    else if bare_exit { dwbx := rt::fd_str(2, sema::bare_exit_msg(raw)) }
     else if scalar_field_access { dwksfa := rt::fd_str(2, "a FIELD ACCESS on a SCALAR value: `.` selects a struct or union field, a tuple position `.N`, or a struct field through a pointer (Modules §2, Types §6.1), and a scalar has no field to name") }
     else if const_cycle {
       dwccc0 := rt::fd_str(2, "a COMPTIME INITIALIZER CYCLE: `")

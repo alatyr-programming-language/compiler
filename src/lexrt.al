@@ -64,8 +64,27 @@ kw_kind := fn(src : str, start : usize, length : usize) -> usize {
   return 1
 }
 
+## What a word is in Grammar §2.3: an ordinary identifier, a keyword or reserved word, or a word that is
+## a keyword in some positions only. `Prefix` is a keyword an expression or a block follows, so a `(`
+## after it groups rather than opening an argument, parameter or type list (`return (a)`, but `fn(a : T)`).
+##
+## This is not `kw_kind`'s set, which answers how a token is lexed and omits `mod`, `abi`, `scoped`,
+## `async` and `await`.
+pub WordKind := enum { Plain, Prefix, Keyword, Contextual }
+pub word_kind := fn(s : str) -> WordKind {
+  if s == "comptime" or s == "unchecked" or s == "when" { return WordKind.Prefix }
+  if s == "and" or s == "or" or s == "not" { return WordKind.Prefix }
+  if s == "if" or s == "else" or s == "match" or s == "while" { return WordKind.Prefix }
+  if s == "in" or s == "break" or s == "return" or s == "defer" { return WordKind.Prefix }
+  if s == "pub" or s == "mut" or s == "loop" or s == "for" or s == "continue" { return WordKind.Keyword }
+  if s == "struct" or s == "enum" or s == "union" or s == "fn" or s == "type" or s == "mod" { return WordKind.Keyword }
+  if s == "abi" or s == "dyn" or s == "async" or s == "await" { return WordKind.Keyword }
+  if s == "out" or s == "scoped" or s == "is" { return WordKind.Contextual }
+  WordKind.Plain
+}
+
 ## Byte classifiers (the byte value is a `usize`, zero-extended from `bytes(src)[i]`).
-is_space := fn(c : usize) -> bool { return c == 32 or c == 9 or c == 10 or c == 13 }
+pub is_space := fn(c : usize) -> bool { return c == 32 or c == 9 or c == 10 or c == 13 }
 is_digit := fn(c : usize) -> bool { return c >= 48 and c <= 57 }
 is_alpha := fn(c : usize) -> bool { return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 }
 is_alnum := fn(c : usize) -> bool { return is_alpha(c) or is_digit(c) }

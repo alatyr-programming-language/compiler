@@ -3697,6 +3697,22 @@ fmt_test_has_all() { # name, want-exit, needle ...
   done
 }
 
+# The needles of `fmt_test_has_all` in the formatted text of a module, which has nothing to run.
+fmt_module_has_all() { # path-from-the-root, needle ...
+  name="$1"; shift
+  o1="$T/e2e_$(basename "$name").fmt1"
+  "$CC" fmt "$ROOT/$name" > "$o1" 2>/dev/null || { echo "FAIL $name(fmt-has): emit"; fail=1; return; }
+  for needle in "$@"; do
+    if grep -qxF "$needle" "$o1"; then echo "ok   $name(fmt-has): [$needle]"; else echo "FAIL $name(fmt-has): missing [$needle]"; fail=1; fi
+  done
+}
+
+# A declaration kept as its author wrote it is reported on standard error, and fmt still succeeds.
+fmt_note_has() { # name, needle
+  "$CC" fmt "$E2E_TEST/$1.al" 2>"$T/e2e_$1.fmtnote" >/dev/null || { echo "FAIL $1(fmt-note): emit"; fail=1; return; }
+  if grep -qF "$2" "$T/e2e_$1.fmtnote"; then echo "ok   $1(fmt-note): [$2]"; else echo "FAIL $1(fmt-note): missing [$2]"; fail=1; fi
+}
+
 # A construct fmt CANNOT represent faithfully must be REFUSED, not guessed at. Embed is intentionally
 # absent from the refusal table: its path span is now retained and the focused rows below assert the
 # emitted path, idempotence, and byte-exact execution.
@@ -3901,6 +3917,337 @@ arena_init_mmap_failure_test() {
     echo "FAIL arena_init_mmap_failure: diagnostic missing [rt: arena initialization failed (mmap)]"
     fail=1
   fi
+}
+
+# A trailing comment moves to the first output line of the line fmt expands (Tooling §4.3.4, TOOL-26), and
+# every construct is laid out as if the comment already stood there. When it is not, the first pass leaves a
+# line too wide that lost its comment, and the second pass wraps it. The input is every pair of a place whose
+# line fmt expands, or may, and a construct in that place, one declaration per pair, so a failure
+# names its pair. A declaration kept as written would prove nothing: fmt must report none.
+fmt_moved_comment_test() { # least number of pairs
+  local fd="$T/e2e_fmtmoved" src
+  rm -rf "$fd"; mkdir -p "$fd"
+  src="$fd/moved.al"
+  awk '
+    function lit(s, r,   p) { while ((p = index(s, "@")) > 0) s = substr(s, 1, p - 1) r substr(s, p + 1); return s }
+    BEGIN {
+      a = "a_function_with_a_long_name(1111111111)"; b = "a_function_with_a_long_name(22222222222222)"
+      w[++nw] = "lf(" a ", " b ", 33333333333333)"
+      w[++nw] = a " - " b " + 22223333333291 - 11111"
+      w[++nw] = "p.id().bump(" a ").bump(" b ").val"
+      w[++nw] = "p.add(" a ", " b ", 3333333333333)"
+      w[++nw] = "sum([" a ", " b ", 33333333333333])"
+      w[++nw] = "sp(P(x = " a ", y = " b ", z = 3333333333))"
+      w[++nw] = "match e { A => " a "; B => " b " }"
+      w[++nw] = "if c { " a " } else { " b " }"
+      w[++nw] = "lf(lf(" a ", " b ", 3333333333), 4, 5)"
+      w[++nw] = "ap(fn(v : u64) -> u64 { v + 1 }, " a ", " b ")"
+      w[++nw] = "lf(1, 2)"
+    }
+    { gsub(/\\n/, "\n"); at[++np] = $0 }
+    END {
+      print "E := enum { A, B }"
+      for (i = 1; i <= np; i++) for (k = 1; k <= nw; k++) {
+        s = at[i]; sub(/#$/, "# c" i "_" k, s); sub(/#\n/, "# c" i "_" k "\n", s)
+        printf "\nf%d_%d := fn(e : E, c : bool, p : P) -> u64 %s\n", i, k, lit(s, w[k])
+      }
+    }' > "$src" <<'PLACES'
+{ @ } #
+{ return @ } #
+{\n if c { y = @ } #\n 0 }
+{\n if c { return @ } #\n 0 }
+{\n if c { y = 1 } else { y = @ } #\n 0 }
+{\n if c { if c { y = @ } } #\n 0 }
+{\n while c { y = @ } #\n 0 }
+{\n for i in 0..3 { y = @ } #\n 0 }
+{\n loop { y = @; break } #\n 0 }
+{\n defer { y = @ } #\n 0 }
+{\n y = 1; y = @ #\n 0 }
+{\n y = @; y = 1 #\n 0 }
+{\n y = @ #\n 0 }
+{\n return @ #\n }
+{\n y = ap(fn(v : u64) -> u64 { v + 1 }, @) #\n 0 }
+{\n y = ap(fn(v : u64) -> u64 { v + @ }, 1) #\n 0 }
+{\n g := fn(v : u64) -> u64 { v + @ } #\n 0 }
+{\n match e { A => { y = @ }; B => { y = 2 } } #\n 0 }
+{\n match e {\n A => { y = 1 }; B => { y = @ } #\n }\n 0 }
+{\n y = match e { A => @; B => 2 } #\n 0 }
+{\n y = match e {\n A => 1; B => @ #\n }\n 0 }
+{\n y = lf(1, match e { A => @; B => 2 }) #\n 0 }
+{\n y = if c { @ } else { 2 } #\n 0 }
+{\n y = if @ > 1 { 1 } else { 2 } #\n 0 }
+{\n if @ > 1 { y = 1 } #\n 0 }
+{\n y = 1 +\n @ #\n 0 }
+{\n y = lf(1,\n 2) + @ #\n 0 }
+{\n y = p.id().bump(@).val #\n 0 }
+PLACES
+  fmt_comments_check fmt_moved_comment "$src" "$1" 0
+}
+
+# `fmt` the file $1 to $3; or every file of the directory $1 to the directory $2, and all of them to $3.
+fmt_each() {
+  local f
+  if [ ! -d "$1" ]; then "$CC" fmt "$1" > "$3"; return; fi
+  mkdir -p "$2"
+  for f in "$1"/*.al; do
+    "$CC" fmt "$f" > "$2/${f##*/}" || { echo "in ${f##*/}" >&2; return 1; }
+  done
+  cat "$2"/*.al > "$3"
+}
+
+# Four questions about the generated file $2, or, when it is a directory, the files in it together. The
+# declarations are named `f<i>_<k>` and hold the comment `# c<i>_<k>`: does `fmt` accept them, does a second
+# `fmt` change nothing, is every comment there, in order, and is every token? Separators and the brackets
+# `fmt` may add or drop are left out of the last one.
+# $3 is the least number of comments, $4 the most declarations `fmt` may keep as written.
+fmt_comments_check() { # name, source file, least comments, most kept
+  local src="$2" in="$2" fd o1 o2 n kept bad
+  fd=$(dirname "$src"); o1="$fd/pass1.al"; o2="$fd/pass2.al"
+  if [ -d "$in" ]; then src="$fd/source.al"; cat "$in"/*.al > "$src"; fi
+  n=$(grep -cE '# c[0-9_]+$' "$src")
+  if [ "$n" -lt "$3" ]; then echo "FAIL $1: generated $n comments, wanted >= $3"; fail=1; return; fi
+  fmt_each "$in" "$fd/pass1" "$o1" 2>"$fd/err" || { echo "FAIL $1: refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
+  kept=$(grep -c 'is kept as written' "$fd/err")
+  if [ "$kept" -gt "$4" ]; then echo "FAIL $1: $kept declarations kept as written, at most $4 may be [$(head -1 "$fd/err")]"; fail=1; return; fi
+  [ -d "$in" ] && in="$fd/pass1"
+  [ -d "$in" ] || in="$o1"
+  fmt_each "$in" "$fd/pass2" "$o2" 2>"$fd/err" || { echo "FAIL $1: its own output refused [$(tail -c 200 "$fd/err")]"; fail=1; return; }
+  if ! cmp -s "$o1" "$o2"; then
+    bad=$(awk 'FNR == 1 { f++; d = "" } /^[^ }]/ { if (match($0, /f[0-9]+_[0-9]+/)) d = substr($0, RSTART, RLENGTH) }
+      f == 1 { a[d] = a[d] $0 "\n" } f == 2 { b[d] = b[d] $0 "\n" }
+      END { for (d in a) if (a[d] != b[d]) print d }' "$o1" "$o2" | sort -V | head -40 | tr '\n' ' ')
+    echo "FAIL $1: NOT idempotent: $bad"; fail=1; return
+  fi
+  bad=$(for f in "$src" "$o1"; do grep -oE '# c[0-9_]+$' "$f" > "$f.c"; done; diff "$src.c" "$o1.c" | sed -n 2p)
+  [ -z "$bad" ] || { echo "FAIL $1: comment lost, moved past another or doubled: [$bad]"; fail=1; return; }
+  bad=$(awk '
+    function code(s,   i, c, q, r) {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "") { r = r c; if (c == "\\") { i++; r = r substr(s, i, 1) } else if (c == q) q = ""; continue }
+        if (c == "#") break
+        if (c == "\"" || c == "\047") q = c
+        if (index(" ,;(){}", c) == 0) r = r c
+      }
+      return r
+    }
+    FNR == 1 { f++; d = "" }
+    /^[^ }]/ { if (match($0, /# c[0-9_]+$/)) last = substr($0, RSTART) }
+    { t[f] = t[f] code($0) }
+    END {
+      if (t[1] == t[2]) exit
+      for (i = 1; substr(t[1], i, 60) == substr(t[2], i, 60); i += 60) ;
+      while (substr(t[1], i, 1) == substr(t[2], i, 1)) i++
+      print substr(t[1], i > 40 ? i - 40 : 1, 80) " -> " substr(t[2], i > 40 ? i - 40 : 1, 80)
+    }' "$src" "$o1")
+  [ -z "$bad" ] || { echo "FAIL $1: tokens changed: [$bad]"; fail=1; return; }
+  echo "ok   $1: $n comments kept in their order, idempotent, tokens unchanged, $kept declarations kept as written"
+}
+
+# A comment at EVERY gap between two tokens of every construct, once trailing the token before the gap and
+# once on a line of its own, one declaration each. Where a comment goes is a rule (Tooling §4.3.4); that it
+# goes somewhere, that the second pass agrees, and that no scan of the source trips over it must hold at
+# every place, so the places are generated. A line of the list is one declaration, `$` its name; one that
+# starts with `>` is the body of a `fn`. `^` marks a gap where a line break is not well-formed. Each line
+# gets a file of its own, which ends in `last   :=   1`: a declaration the compiler reads past its end is kept
+# as written together with the rest of the file, and then that line comes back as it was, and the test fails.
+fmt_planted_comment_test() { # least number of comments, most declarations kept as written
+  local fd="$T/e2e_fmtplanted" bad
+  rm -rf "$fd"; mkdir -p "$fd/planted"
+  awk -v dir="$fd/planted" '
+    function plant(before, after, own,   c) {
+      k++; c = "# c" np "_" k
+      gsub(/\$/, "f" np "_" k, before); gsub(/\$/, "f" np "_" k, after)
+      printf "%s%s%s\n%s\n\n", before, own ? "\n" : " ", c, after > out
+    }
+    { close(out); np++; out = sprintf("%s/%03d.al", dir, np); k = 0; s = $0
+      if (sub(/^> /, "", s)) s = "$ := fn() { " s " }"
+      gsub(/\\n/, "\n", s)
+      done = ""; plant("", glue(s), 1)
+      while (s != "") {
+        if (!match(s, /^("(\\.|[^"\\])*"|\047[^\047]*\047|[A-Za-z0-9_$]+|:=|::|=>|->|==|!=|<=|>=|\+=|\.\.=|\.\.|.)/)) break
+        done = done substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+        shut = sub(/^\^/, "", s)
+        while (s ~ /^[ \n]/) { done = done substr(s, 1, 1); s = substr(s, 2) }
+        if (!shut) { plant(done, glue(s), 0); plant(done, glue(s), 1) }
+      }
+      print "last   :=   1" > out
+    }
+    function glue(s) { gsub(/\^/, "", s); return s }
+    ' <<'PROGRAMS'
+$ := 1 + 2 * 3
+mut $ : u64 = 40
+comptime $ := 7
+pub $ := "a # b" 
+$ : (u64, u64) = (1, 2)
+$ := alloc::vec
+$ := flags::is_mut
+$^(T) := brand(u64)
+$ := @require(is_nz) u32
+$ := u32.require(is_nz)
+(a, b) := rt
+$ := 100 when target.arch == Arch.x86_64
+$ := struct { a : u64, mut b : ptr(mut u8), c : [u64; 2] }
+$^(T) := struct { a : T, b : [[u8; 2]; 3] }
+$ := @packed struct { @align(4) a : u32, b : u64 = 4 }
+$ := union { u64, u32 }
+$ := enum { A, B(u64), C(Option(ptr(mut u8)), u64) }
+$ := @repr(i32) enum { A = 5, B }
+$^(T) := enum { A, B^(T) }
+@export("x") $ := fn() -> u64 { 1 }
+$ := @extern("x") fn(a : u64) -> u64
+$ := @abi(syscall) fn(a : u64, b : ptr(u8)) -> isize
+$ := @inline fn(T : type, in out a : T, out b : u64, in c : u8) -> ptr(mut T) { a }
+@inline + := fn(comptime N : u64, a : uint(N)) -> uint(N) { a }
+pub $ := fn(a : fn(u64) -> u64, b : [u8; 4], c : u64 = 3) -> [u8] when match a { S(_) => true; _ => false } { x }
+$ := fn() {}
+$ := fn(a : u64) -> u64 when a.b == 3 { return a }
+@^test^(^"desc") $ := fn() -> Result(usize, str) { Result.Ok(1) }
+> x := a + b - c * d
+> x := (a + b) * -c
+> x := not (a and b) or ~c
+> x := a.b.c
+> x := p.id^().add(1, 2)[3].v?
+> x := p.m(1)
+> x : u64 = xs[i + 1]
+> mut x :^ [u64; 3] = [1, 2, 3]
+> mut x^ : [u64; 3]
+> x := [a; 4]
+> x := (1, (2, 3))
+> x := t.1.0
+> x := xs^[a..b + 1]
+> x := lib::S^(a = 1, b = c + 2)
+> x := Slice(u8)^(ptr = p, len = f(n))
+> x := rt::Arena^(base = 0, off = S(a = 1))
+> x := Option.Some(1)
+> x := Tri(A, B).First(a)
+> x := unchecked bitcast(ptr(mut u8), p + 1)
+> x := unchecked { a + 1 }
+> x := unchecked (a + 1)
+> x := unchecked a
+> x := deref(ptr(mut y))
+> x := hex::encode(a, b)?
+> x := fs[0](10, 11)
+> x := v.(f)
+> x := 'a' + 1^.^5
+> x := "s # \" t"
+> x := if a > b { 1 } else if c { 2 } else { 3 }
+> x := match e { A => 1; B(v, w) => v; C | D => 3; _ => { 2 } }
+> x := match n { 1 => 2; 3^..5 => 4; 6..=7 => 8; _ => 9 }
+> x := match e { E::A => 1; E.B(v) => v }
+> x := fn(a : u64, b : u64) -> u64 { a + b }
+> x := ap(fn(v : u64) -> u64 { v + 1 }, 1)
+> x := loop { break 4 }
+$ := fn() -> u64 { return a + b }
+> return
+> a = b; return; g(a)
+> if c { a = b; return; g(a) }; h^()
+> loop { break; g(a) }
+> while a { continue; g(a) }
+> @label(o) loop { loop { break o; g(a) } }
+> a = b
+> a += b * 2
+> a.b = c
+> a.b += c
+> a.b.c = d
+> a^[i] = b
+> a^[i + 1].b = c
+> t.^1.0 = c
+> deref(p) = c + 1
+> f(a, b)
+> while a < b { a += 1 }
+> for i in 0^..n { f(i) }
+> for x in xs { f(x) }
+> @label(o) loop { break o }
+> @label(o) while a { continue o }
+> loop { continue; break }
+> if a > 1 { x = 1; y = 2 } else if b { x = 2 } else { x = 3 }
+> if a { x = 1 }
+> x := match e { A => { a = 1; b }; B(v) => { y := v; y + 1 }; _ => 3 }
+> x := if a > b { y := 1; y } else if c { z := 2; z } else { w := 3; w }
+> match e { A => { x = 1 }; B(v) => { x = v; y = 2 }; C | D => { x = 3 }; _ => {} }
+> match e { A => { f^() }; B => { g^() } }
+> defer f(a)
+> defer { f^(); g^() }
+> unchecked { a = b + 1 }
+> alloc::with(ar) { x := vec::new(u32) }
+$ := fn() {\n@alloc(ar) h := P^(x = 1, y = 2)\n}
+$ := fn(T : type) { comptime for f in typeinfo(T).fields { g(f) } }
+$ := fn(T : type) { comptime for f in typeinfo(T).variants { g(f) } }
+> comptime for i in 0..4 { g(i) }
+> comptime if a == b { g^() } else { h^() }
+$ := fn(T : type) { comptime match typeinfo^(T) { Struct(s) => { g^() }; _ => { h^() } } }
+$ := fn(T : type) -> bool { match a { comptime for v in typeinfo^(T).variants { T.(v)(x) => { g(x) } } } }
+> x := p.id^().add(match e { A => 1; B => 2 }).v
+> x := f(a, g(b, h(c + d)))
+> x := a == b and c != d or e <= f
+$ := fn(p : P) -> u64 { if p.v > 1 { return p.id^().add(1).v }; p.v }
+$ := fn() -> u64 { a + b }
+$ := fn() -> u64 { p.id^().add(1).v }
+> x := S^(a = 1, b = (a + 2) * 3)
+$ := fn(a : V, b : V) -> V { a }
+> y := 1; x := lib::S^(x = ap(fn(v : u64) -> u64 { v + 1 }, 1), y = 40); s.x
+PROGRAMS
+  fmt_comments_check fmt_planted_comment "$fd/planted" "$1" "$2"
+  bad=$(grep -L '^last := 1$' "$fd"/pass1/*.al | head -3 | xargs -r head -2)
+  [ -z "$bad" ] || { echo "FAIL fmt_planted_comment: the rest of a file was not formatted: [$bad]"; fail=1; }
+}
+
+# A source without a final newline is formatted like the same source with one, and once: the scans that
+# recover the text the AST does not hold read to the end of the line, and what the compiler keeps behind
+# the source must not be taken for a part of it.
+fmt_no_final_newline_test() {
+  local fd="$T/e2e_fmtnonl" decl n=0
+  rm -rf "$fd"; mkdir -p "$fd"
+  while IFS= read -r decl; do
+    n=$((n+1))
+    printf 'a := 1\n%s' "$decl" > "$fd/bare.al"
+    printf 'a := 1\n%s\n' "$decl" > "$fd/ended.al"
+    "$CC" fmt "$fd/bare.al" > "$fd/pass1.al" 2>"$fd/err" || { echo "FAIL fmt_no_final_newline: refused [$decl]"; fail=1; return; }
+    [ -s "$fd/err" ] && { echo "FAIL fmt_no_final_newline: [$decl]: $(head -1 "$fd/err")"; fail=1; return; }
+    "$CC" fmt "$fd/ended.al" > "$fd/want.al" 2>/dev/null || { echo "FAIL fmt_no_final_newline: refused with a newline [$decl]"; fail=1; return; }
+    cmp -s "$fd/pass1.al" "$fd/want.al" || { echo "FAIL fmt_no_final_newline: not the text the same source with a newline gets [$decl]"; fail=1; return; }
+    "$CC" fmt "$fd/pass1.al" > "$fd/pass2.al" 2>/dev/null
+    cmp -s "$fd/pass1.al" "$fd/pass2.al" || { echo "FAIL fmt_no_final_newline: NOT idempotent [$decl]"; fail=1; return; }
+  done <<'DECLS'
+m   :=   lib::sub
+N   :=   u32.require(is_nz)
+K   :=   100   when target.arch == Arch.x86_64
+K : u64   =   100   when true
+S   :=   struct { a : u64 }   when true
+E   :=   enum { A, B }   when true
+f   :=   fn() -> u64 { 1 }
+f   :=   @extern("x")   fn(a : u64) -> u64
+(a, b)   :=   rt
+DECLS
+  echo "ok   fmt_no_final_newline: $n declarations end a file without a newline as they do with one"
+}
+
+# A comment at the bottom of deep nesting makes every level around it multi-line. Each level is laid out
+# once: laid out in the one-line trial of each level above it as well, 18 nested calls took 12 s, and 40
+# would take years. The bound is far above the second the row needs.
+fmt_deep_comment_test() { # levels
+  local fd="$T/e2e_fmtdeep" kind
+  rm -rf "$fd"; mkdir -p "$fd"
+  for kind in call lambda if match group; do
+    awk -v n="$1" -v kind="$kind" 'BEGIN {
+      if (kind == "call") { a = "f("; b = ")" }
+      if (kind == "lambda") { a = "ap(fn(v : u64) -> u64 { "; b = " }, 1)" }
+      if (kind == "if") { a = "if c { "; b = " } else { 2 }" }
+      if (kind == "match") { a = "match e { A => "; b = "; B => 2 }" }
+      if (kind == "group") { a = "1 * (2 + "; b = ")" }
+      s = "main := fn() -> u64 {\n  x := "
+      for (i = 0; i < n; i++) s = s a
+      s = s "1 # deep\n"
+      for (i = 0; i < n; i++) s = s b
+      print s "\n  x\n}"
+    }' > "$fd/$kind.al"
+    timeout 60 "$CC" fmt "$fd/$kind.al" > "$fd/pass1.al" 2>"$fd/err" || { echo "FAIL fmt_deep_comment: $1 levels of $kind: rc=$? [$(head -c 200 "$fd/err")]"; fail=1; return; }
+    grep -q ' # deep$' "$fd/pass1.al" || { echo "FAIL fmt_deep_comment: $1 levels of $kind: the comment is lost"; fail=1; return; }
+    timeout 60 "$CC" fmt "$fd/pass1.al" > "$fd/pass2.al" 2>/dev/null
+    cmp -s "$fd/pass1.al" "$fd/pass2.al" || { echo "FAIL fmt_deep_comment: $1 levels of $kind: NOT idempotent"; fail=1; return; }
+  done
+  echo "ok   fmt_deep_comment: a comment under $1 levels of calls, fn values, ifs, matches and groups"
 }
 
 fmt_package_test() {
@@ -14146,8 +14493,6 @@ fmt_test_has_all fmt_comptime_arm_template 42 "        comptime for v in typeinf
 fmt_test_has fmt_comptime_var_arm_stmt 42 "T.(v)(pb) => {"
 ## the OWN-LINE prefix attribute -- the form that became MEANINGFUL the same day fmt was last swept, and
 ## so was silently erased by it (the packed declaration changed from size 7 to the natural size 24).
-## Lockable now only because the fixture's two in-body notes
-## were hoisted into its header: fmt cannot retain an in-body comment, and fmt_test asserts fidelity.
 fmt_test attr_prefix_layout 42
 ## §5 fmt has NO fail-loud channel, so a WRONG RENDER IS A SILENT MISCOMPILE. The corpus check
 ## (run(fmt(x)) vs run(x) + idempotence over every test/*.al) found the formatter silently miscompiling
@@ -14223,7 +14568,7 @@ fmt_test_has fmt_trailing_comment 42 "And one more after a blank line"
 fmt_test fmt_comptime 42
 fmt_test comptime_if 42
 fmt_test fmt_comptime_match 42
-fmt_test_has comptime_match_bare 42 "Scalar => comptime match k"
+fmt_test_has comptime_match_bare 42 "Scalar(b, k) => comptime match k"
 ## P2-FMT-AST: statement-match comptime variant templates survive canonical emission; the arm-local
 ## reassignment needle locks `=` versus a second `:=`, while idempotence + exit 7 lock executable behavior.
 fmt_test_has fmt_comptime_match_template 7 "local = local + 1"
@@ -14328,7 +14673,8 @@ fmt_test_has_all fmt_wrap_chain_after_op 42 "xxxxxxxxxxxxxxxxxxxx := aaaaaaaaaaa
     "wwwwwwwwwwwwwwwwwwww := aaaaaaaaaaaaaaaaaaaa < bbbbbbbbbbbbbbbbbbbbbbbbb or"
 ## TOOL-29 (spec 1.13.0, #1988): an overflowing member chain, and one with an always multi-line link,
 ## break BEFORE each `.`, one link per continuation line; the formatted program must still run to 42.
-fmt_test_has_all fmt_wrap_member_chain 42 "    .id()" "    .val" "    .bump(fn(v : u64) -> u64 {"
+## The link's one argument is itself laid out on several lines, so the argument list is wrapped (TOOL-25).
+fmt_test_has_all fmt_wrap_member_chain 42 "    .id()" "    .val" "    .bump(" "      fn(v : u64) -> u64 {" "        return v + 2" "      }," "    )"
 ## Both spellings, so a fix cannot pass by always writing `mut`: the parser keeps only the POINTEE span
 ## for a sub-word bitcast target, so `mut` was absent from the AST and fmt wrote `ptr(u8)` for both —
 ## the same program today, a different SOURCE, and a build break the day pointer mutability is enforced.
@@ -14376,13 +14722,48 @@ run fmt_wrap_params_ret_reserve 42
 ## The existing chain fixture was registered as `run` only, so it could not see the rendering — it was
 ## classed NONIDEMPOTENT by the arbiter while the gate stayed green.
 fmt_test_has_all elseif_chain_value_form 42 "} else if "
-## NOT registered through `fmt_test_has_all`: `display_tuple` carries an INTERIOR comment
-## (`## expected: "(3, 4)" — 6 bytes.`) and fmt drops it, because the lexer emits no newline tokens and only
-## leading top-level `##` blocks survive — the corpus-wide interior-comment gap (272 of 1 357 fixtures
-## lose one), a reseed-class fix in
-## `src/lexer.al`/`src/lexrt.al`. Its tuple rendering is covered by `fmt_tuple` above and by
-## `scripts/fmt_corpus.sh`, whose ALLOW table records the residual instead of hiding it. Registering it here
-## would make the gate red for a defect we have decided not to fix yet, which is worse than either.
+## Tooling §4.3.4 — every comment is kept beside the code it documents, on its own line or trailing (#397).
+## `fmt_test` compares the number of `##` lines; the needles pin where each comment stands.
+fmt_test_has_all fmt_body_comments 42 "  ## above the first statement" "  if n == 0 { # beside the header" "    return 1 ## beside a return" "    # last in a block" "    # only a comment" "  mut i := n # beside a binding" "  while i > 100 { # beside a one-line block" "  sum := i + # beside an operator" '  s := "# {not a comment}" # after a string that holds one' "  ## last in the body" "  if sink(unchecked bitcast(usize, m)) != 18446744073709551615 {" "## after the last declaration"
+fmt_test_has_all fmt_value_block_comments 42 "  y := match n { # beside the match" "    ## above an arm" "    1 => { # beside an arm" "      ## first in an arm" "      q := n * 10 # beside a binding" "      q # beside the value" "      ## last in an arm" "    2 => 7 # beside a bare arm" "    ## last in the match" "    # first in a branch" "    # before else" "  } else if y == 7 { # beside else if" "  } else { # beside else" "    # above the value" "    # end of else" "    # first in a block" "    # end of the block" "  # after the block"
+## TOOL-26 (#1554): the comment of a line laid out as several trails the first of them, and does not keep
+## on one line a construct that does not fit. One that fits stays, its comment one space after it.
+fmt_test_has_all fmt_comment_expands 42 "  y : u64 = match e { A => 1; B => 2 } # fits" "  z := match e { # wide" "    A => a_function_with_a_long_name(1111111111)" "    A => 1 # two arms on a line" "    B => 2" "    # above no arm" "  v := if y == 1 { # cond"
+## The construct such a comment leaves behind on a later line is wrapped by width at once; the one that
+## stays beside the comment is not. `fmt_moved_comment_test` covers the places one by one.
+fmt_test_has_all fmt_comment_moves 42 "tail := fn() -> u64 { # tail" "  if c { # block" "    y = sub(" "  y += 1 # second" "  y += sub(" "  y += match e { # arm" "      long_name_of_a_function(4444444444444444444)," "5555555555555555554)) # stays"
+## TOOL-25 (#1553): an element laid out on several lines wraps the list or chain around it, at any depth.
+fmt_test_has_all fmt_multiline_element 42 "  one := g(y, match e { A => 5; B => 6 })" "    g(" "      match e { A => a_function_with_a_long_name(11111111111); B => a_function_with_a_long_name(2) }," "  three := y +" "      A => a_function_with_a_long_name(1111111111111)"
+fmt_test_has_all fmt_bitnot 42 "  y := ~(0 - n)" "  if ~a & 0xFF != 0x0F {" "  if a ^ ~a != ~u64(0) {" "  if a ^ 18446744073709551615 != ~a {" "  if ~~a != a {"
+run bare_exit_ends_line 42
+fmt_test_has_all bare_exit_ends_line 42 "  return" "    break" "    continue" "      break o"
+# So a value on the next line is not given, nor is one after `return;`: a bare exit where a value is needed is
+# refused at its keyword (Functions §3.4, Control Flow §7.2, §7.3). It built and answered another value.
+run bare_exit_valid 42
+run_wat bare_exit_valid 42
+check_accept check_accept_bare_exit
+check_build_located reject_bare_return_line 4 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_return_semi 3 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_return_fn_value_line 5 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_return_fn_value_semi 4 "a BARE \`return\` in a body with a result"
+check_build_located reject_bare_break_line 5 "a BARE \`break\` out of a \`loop\` whose value is used"
+check_build_located reject_bare_break_semi 6 "a BARE \`break\` out of a \`loop\` whose value is used"
+check_build_located reject_bare_break_label 7 "a BARE \`break\` out of a \`loop\` whose value is used"
+# A value block (#1149) is no loop of the user's: a bare exit in its branch leaves the loop or function around it.
+run bare_exit_value_block 42
+run_a64 bare_exit_value_block 42
+run_rv64 bare_exit_value_block 42
+run_wat bare_exit_value_block 42
+fmt_test bare_exit_value_block 42
+check_build_located reject_bare_break_value_block 10 "a BARE \`break\` out of a \`loop\` whose value is used"
+check_build_located reject_bare_return_value_block 6 "a BARE \`return\` in a body with a result"
+fmt_test_has_all fmt_written_forms 42 "    A | B => {" "    C | D => {" "    return" "  a := unchecked G + 0" "  b := unchecked { G }" "  c := unchecked (G + 0)"
+## #1395: `lt` lost its `Array` arm and its `_` patterns. A module, so nothing runs it; the text is what
+## `scripts/fmt_corpus.sh` compares for every module, and these are the arms that went missing.
+fmt_module_has_all lib/base/derive.al "    Enum(_) => {" "          _ => match b {" "            _ => {" "              return true" "    Array(_) => {"
+## A declaration fmt cannot rebuild is written as its author left it, and fmt says so.
+fmt_note_has import_reexport "is kept as written: fmt cannot rebuild its text at line"
+fmt_module_has_all test/import_reexport.al "module facade" "module import_reexport"
 fmt_test_has_all display_tuple_agg 42 "t : (Pt, u64) = (Pt(x = 1, y = 2), 9)"
 fmt_test_has_all tuple_lit_arg 42 "display((u64, u64, u64), (10, 20, 30), sb)"
 fmt_test_has_all tuple_nested_write 42 "mut t := (10, (99, 88))" "t.1.0 = 20" "t.1.1 = 12"
@@ -14393,6 +14774,13 @@ fmt_test_has_all comptime_typeinfo_n 34 "cnt((u64, u64, u64, u64))"
 # imported module (bare + generic-instance + qualified head), instead of fail-loud.
 fmt_crossmod_test
 fmt_package_test
+fmt_moved_comment_test 300
+# 1900 counts three of the 112 programs whole. `fmt` keeps them as written even without a comment: the brand
+# (`$(T) := brand(u64)`), `(a + b) * -c` and `'a' + 1.5`. Their 77 comments show only that kept text is copied,
+# not that a comment is put back. `is Some(v)` as a condition is no program here: it is not parsed (#1982).
+fmt_planted_comment_test 4000 1900
+fmt_no_final_newline_test
+fmt_deep_comment_test 40
 flush_status_test
 arena_init_mmap_failure_test
 fmt_large_input_test 1200000 42
