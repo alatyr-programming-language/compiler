@@ -8969,7 +8969,10 @@ AL
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
   local r
-  for r in fn_value fn_field fn_returned generic inline; do
+  ## a local bound to a function is a direct call, which the shared IR builds
+  run_x86 ir_array_result_fn_value 42
+  check_ir_took ir_array_result_fn_value mk main
+  for r in fn_field fn_returned generic inline; do
     build_reject_has ir_array_result_$r "no array result convention"
   done
   run_x86 ir_nested_tuple 42
