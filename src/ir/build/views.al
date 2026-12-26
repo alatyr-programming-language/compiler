@@ -8,8 +8,9 @@
 ## An aggregate element is taken only when its image is the WORD-tier one every x86_64 reader shares
 ## (`ib_agg_child_why`, IR-39), because a view carries no layout of its own: the function that made it may be
 ## legacy. The twins' legacy emitters are not measured for these elements, so a function that steps such a run
-## (makes a view of a range, indexes one, iterates one, or calls for one) is marked `fn_agg_field` and they keep
-## it; one that only reads or passes on the pair is not.
+## (makes a view of a range, indexes one, iterates one) AND lets a view of one in or out is marked `fn_agg_field`
+## and they keep it. One that only reads or passes on the pair is not, nor one whose views all start and end in
+## it: the run is laid out and stepped by one emitter.
 ##
 ## Also here: the view FIELD of a struct (`s.name : str`, `s.items : Slice(T)`), its pair at the field's place
 ## (Types §6.1), whatever place the struct has.
@@ -71,14 +72,21 @@ pub ib_pair_inner := fn(bp : ptr(mut IbB), in out a : rt::Arena, es : usize, en 
   if ib_spells_str(ib_b_src(bp), es, en) { return Option(IbVEl).Some(ib_str_el()) }
   ib_view_ty_el(bp, a, es, en)
 }
-## Mark the function that steps a run of `el`, or has one from a call (above).
-pub ib_mark_view := fn(bp : ptr(mut IbB), el : IbVEl) {
+## Is a run of `el` one the twins' legacy emitters are not measured on (above)?
+vw_run_marked := fn(el : IbVEl) -> bool {
   match el.ek {
-    IbEK.EkScalar => {}
-    IbEK.EkAgg => { fn_set_agg_field(ib_b_f(bp)) }
-    IbEK.EkPair => { if el.di != 0 { fn_set_agg_field(ib_b_f(bp)) } }
+    IbEK.EkScalar => { false }
+    IbEK.EkAgg => { true }
+    IbEK.EkPair => { el.di != 0 }
   }
 }
+## The function steps a run of `el`, or makes a view of one.
+pub ib_mark_view := fn(bp : ptr(mut IbB), el : IbVEl) { if vw_run_marked(el) { fn_set_view_step(ib_b_f(bp)) } }
+## A view of `el` enters the function (a parameter, a field, a payload, an element, a written pair) or leaves it
+## (an argument, a stored pair, its address or its `.ptr`).
+pub ib_cross_view := fn(bp : ptr(mut IbB), el : IbVEl) { if vw_run_marked(el) { fn_set_view_cross(ib_b_f(bp)) } }
+## The function has a view of `el` from a call, or returns one.
+pub ib_call_view := fn(bp : ptr(mut IbB), el : IbVEl) { ib_mark_view(bp, el); ib_cross_view(bp, el) }
 
 ## The view field `[fs, fs+fl)` of struct `st`, when the struct reserves exactly the pair for it.
 pub ib_view_fld := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, fl : usize) -> Option(IbVF) {
@@ -102,14 +110,16 @@ pub ib_view_fld := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : u
 }
 ## The element layout of the field TYPE `[ts, ts+tn)` when it is a view the layout gives two words. A run of
 ## elements narrower than a word is none: the struct may come from or go to a legacy function, which steps
-## such a run by the word (`ir::view_is_narrow`), and no signature rule sees inside a struct.
+## such a run by the word (`ir::view_is_narrow`), and no signature rule sees inside a struct. Bytes are one:
+## every x86_64 emitter steps a `Slice(u8)` by the byte, whichever of the two made the run (measured for `u8` and
+## `i8`: index, copy, re-slice and argument, in all four pairings; `u16`, `u32` and `bool` go wrong).
 pub ib_view_fty := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(IbVEl) {
   src := ib_b_src(bp)
   full : IbSpan = ib_type_span_full(src, ts, tn)
   if not ib_spells_str(src, full.s, full.n) and lower_layout::view_elem_span(src, full.s, full.n).n == 0 { return Option(IbVEl).None }
   if lower_layout::field_words(ib_b_decls(bp), src, full.s, full.n, 1, a) != 2 { return Option(IbVEl).None }
   eo : Option(IbVEl) = ib_view_ty_el(bp, a, full.s, full.n)
-  match eo { Some(el) => { if not el.utf8 and el.stride < 8 { return Option(IbVEl).None } }; None => {} }
+  match eo { Some(el) => { if not el.utf8 and el.stride < 8 and not kty_eq(el.ty, Kty.KI8) { return Option(IbVEl).None } }; None => {} }
   eo
 }
 ## Does a view field of type `[ts, ts+tn)` have the image a legacy x86_64 reader shares: the pair over a run
@@ -165,7 +175,7 @@ pub ib_bs_view_fld_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, pl : IbP
   match xo {
     Some(x) => {
       wo : Option(IbVObj) = ib_view_value(bp, a, fv, Option(IbVEl).Some(ib_vf_el(x)))
-      match wo { Some(w) => { ib_copy_to_place(bp, a, ib_place_at(pl, x.off), w.fr, 16) }; None => {} }
+      match wo { Some(w) => { ib_cross_view(bp, ib_vobj_el(w)); ib_copy_to_place(bp, a, ib_place_at(pl, x.off), w.fr, 16) }; None => {} }
       return true
     }
     None => {}

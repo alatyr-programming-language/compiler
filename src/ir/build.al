@@ -27,7 +27,7 @@ streq := lower_ctx::streq
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
-(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -2904,7 +2904,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     match aro { ArWords(w) => { agg_ret = true }; ArNo(c) => {} }
     ## #1622: a view result is received in a fresh `{ptr, len}` object, whatever its elements.
     vro : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
-    match vro { Some(vr) => { agg_ret = true; ib_mark_view(bp, vr) }; None => {} }
+    match vro { Some(vr) => { agg_ret = true; ib_call_view(bp, vr) }; None => {} }
     if agg_ret {
       rnw : usize = ib_run_words(ib_b_decls(bp), src, d.ret_ts, d.ret_tl)
       if rnw != 0 {
@@ -3755,7 +3755,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             vel := ib_view_el(vp)
             wpo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
             match wpo {
-              Some(wel) => { if ib_vel_same(vel, wel) and (ib_vel_agg(wel) or (ib_vel_pair(wel) and wel.di != 0)) { return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) } }
+              Some(wel) => { if ib_vel_same(vel, wel) and (ib_vel_agg(wel) or (ib_vel_pair(wel) and wel.di != 0)) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) } }
               None => {}
             }
           }
@@ -3785,6 +3785,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         pvo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
         match pvo {
           Some(pel) => {
+            ib_cross_view(bp, pel)
             wo : Option(IbVObj) = ib_view_owned(bp, a, ae, Option(IbVEl).Some(pel))
             match wo { Some(w) => { return Option(VRegId).Some(ib_addr_obj(bp, a, w.fr)) }; None => { return Option(VRegId).None } }
           }
@@ -6537,11 +6538,14 @@ ib_view_comp_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), 
   eo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, vw.s, vw.n)
   ib_view_pair_into(bp, a, e, eo, fr, boff + vw.off)
 }
+## A view the function did not make of an array of its own (`ib_cross_view`).
+ib_cross_got := fn(bp : ptr(mut IbB), got : Option(IbVObj)) { match got { Some(w) => { ib_cross_view(bp, ib_vobj_el(w)) }; None => {} } }
 ## The view value `e`, of elements `eo`, stored as a `{ptr, len}` pair at byte `off` of object `fr`.
 ib_view_pair_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), eo : Option(IbVEl), fr : FrameId, off : usize) -> bool {
   wo : Option(IbVObj) = ib_view_value(bp, a, e, eo)
   match wo {
     Some(w) => {
+      ib_cross_view(bp, ib_vobj_el(w))
       dst := ib_frame_at(bp, a, fr, off)
       mut ci := inst0(Op.OpCopy)
       set_a(ci, dst)
@@ -7024,7 +7028,7 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
                             vpay := ib_frame_at(bp, a, fr, x.off)
                             ib_copy_into(bp, a, vfr, vpay, 16)
                             veo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, x.s, x.n)
-                            match veo { Some(vel) => { ib_bind_view_el(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), vfr, vel) }; None => { return false } }
+                            match veo { Some(vel) => { ib_cross_view(bp, vel); ib_bind_view_el(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), vfr, vel) }; None => { return false } }
                           }
                           None => { return false }
                         }
@@ -8101,7 +8105,7 @@ ib_bs_view_word_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut
       wide = false
       if wen != 0 {
         elo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
-        match elo { Some(el) => { wide = ib_view_wide(el) }; None => {} }
+        match elo { Some(el) => { ib_cross_view(bp, el); wide = ib_view_wide(el) }; None => {} }
       }
     }
     BdStr(sf) => { fr = sf }
@@ -9780,9 +9784,9 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       }
     }
     Expr::StrLit(ss, sl, lbl, ps, pn) => { got = ib_view_strlit(bp, a, ss, sl, lbl) }
-    Expr::StructLit(ls, ll, lnf, lfh) => { got = ib_view_lit(bp, a, e, ls, ll, lnf, lfh) }
+    Expr::StructLit(ls, ll, lnf, lfh) => { got = ib_view_lit(bp, a, e, ls, ll, lnf, lfh); ib_cross_got(bp, got) }
     ## #2001: the view field of a struct place, its pair copied out.
-    Expr::Field(fb, ffs, ffl) => { got = ib_view_fld_value(bp, a, fb, ffs, ffl) }
+    Expr::Field(fb, ffs, ffl) => { got = ib_view_fld_value(bp, a, fb, ffs, ffl); ib_cross_got(bp, got) }
     Expr::If(ic, it, ix) => { got = ib_view_if(bp, a, IbIfE(c = ic, t = it, x = ix), want) }
     ## IR-36: `unchecked <view>` (`unchecked str_at(p, n)`) — its operand's view, built inside the
     ## `unchecked` region, as `ib_bx` builds a scalar operand.
@@ -9795,7 +9799,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_b_set_unch(bp, ou)
       ib_plain(bp, a, Op.OpEnd)
     }
-    Expr::Index(xb, xi) => { got = ib_pair_elem_value(bp, a, e, xb, xi) }
+    Expr::Index(xb, xi) => { got = ib_pair_elem_value(bp, a, e, xb, xi); ib_cross_got(bp, got) }
     Expr::Bitcast(inner, ts, tl) => { got = ib_view_bitcast(bp, a, inner, ts, tl) }
     Expr::Deref(pe) => { if ib_deref_is_str(bp, a, e, pe) { got = ib_view_deref(bp, a, e, pe) } }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
@@ -10502,6 +10506,7 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   ## stays refused: code reached by that pointer may step the run by the other stride.
   if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_view_wide(ib_view_el(vw)) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+    ib_cross_view(bp, ib_view_el(vw))
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
   }
   ib_no(bp, e, NyWhy.NwOutside)
@@ -11191,7 +11196,7 @@ ib_agarr_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : 
 ib_agarr_elem_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : IbAgArr) -> Option(FrameId) {
   if ib_ek_pair(r.ek) {
     wo : Option(IbVObj) = ib_view_value(bp, a, v, ib_pair_inner(bp, a, r.s, r.sn))
-    match wo { Some(w) => { return Option(FrameId).Some(w.fr) }; None => { return Option(FrameId).None } }
+    match wo { Some(w) => { ib_cross_view(bp, ib_vobj_el(w)); return Option(FrameId).Some(w.fr) }; None => { return Option(FrameId).None } }
   }
   oo : Option(IbObj) = ib_agg(bp, a, v, ib_agarr_el(r))
   match oo { Some(o) => { return Option(FrameId).Some(o.fr) }; None => {} }
@@ -11610,6 +11615,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             match weo {
               Some(we) => {
                 if ib_view_wide(we) {
+                  ib_cross_view(bp, we)
                   if not ib_vel_agg(we) and we.di == 0 { fn_set_deref_whole(ib_b_f(bp)) }
                   return ib_addr_frame(bp, a, e, wf)
                 }
@@ -14210,7 +14216,7 @@ ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
         ib_bind_agg(bp, a, ns, nl, fe.fr, IbSt(di = fe.di, s = fe.s, n = fe.n, size = fe.size, align = fe.align))
       } else if ib_ek_pair(fe.ek) {
         ieo : Option(IbVEl) = ib_pair_inner(bp, a, fe.s, fe.n)
-        match ieo { Some(ie) => { ib_bind_view_el(bp, a, ns, nl, ib_pair_at(bp, a, q), ie) }; None => {} }
+        match ieo { Some(ie) => { ib_cross_view(bp, ie); ib_bind_view_el(bp, a, ns, nl, ib_pair_at(bp, a, q), ie) }; None => {} }
       } else {
         xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
         ib_bind(bp, a, ns, nl, xv)
@@ -14379,7 +14385,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   bp := ptr(mut bb)
   if view_ret {
     vto : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
-    match vto { Some(vt) => { ib_mark_view(bp, vt) }; None => { return BuildOut.Refused } }
+    match vto { Some(vt) => { ib_call_view(bp, vt) }; None => { return BuildOut.Refused } }
   }
   ## The names `ptr(x)` takes, before any binding is made (an address-taken local lives in memory).
   ib_scan_stmts(bp, a, d.body_stmts)
@@ -15219,6 +15225,7 @@ ib_view_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, el : Ib
   vfr := ib_new_obj(bp, a, ib_view_st())
   ovp := o_vreg(vp)
   ib_copy_into(bp, a, vfr, ovp, 16)
+  ib_cross_view(bp, el)
   ib_bind_view_el(bp, a, pm.ns, pm.nl, vfr, el)
   Option(Construct).None
 }
