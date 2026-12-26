@@ -4626,12 +4626,14 @@ declared := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n :
 ## diagnostics; the compiler's OUTPUT is unchanged / fixpoint-neutral). Built once at `check_program`.
 mut SDNH : usize = 0
 mut SDNH_N : usize = 0
+SEMA_NAME_HASH_SEED : usize = 1469598103934665603
+SEMA_NAME_HASH_MUL : usize = 1099511628211
 sema_name_hash := fn(src : ptr(u8), s : usize, n : usize) -> usize {
   w := str_at((src + s), n)
-  mut h : usize = 1469598103934665603
+  mut h : usize = SEMA_NAME_HASH_SEED
   mut i : usize = 0
   while i < n {
-    unchecked { h = (h ^ usize(bytes(w)[i])) * 1099511628211 }
+    unchecked { h = (h ^ usize(bytes(w)[i])) * SEMA_NAME_HASH_MUL }
     i = i + 1
   }
   h
@@ -26253,6 +26255,211 @@ sema_instruments_put := fn(in s : SemaInstruments) {
   QH_FIRST_N = s.qfn
   QH_PROBE_LOST = s.qlost
 }
+## #2070 — WHICH library declarations are walked for records. An emission reads the records of the
+## functions it emits, and a small program emits a few dozen of the library's hundreds. A library
+## declaration is walked when the program can reach it BY NAME: its name is written in the program's own
+## text, in the text of a declaration already reached, or is one the compiler calls without a spelling
+## (`ir::ap_synth_name`, a `@convert`, an `@export`). A generic library function is walked when mono
+## collected an instance of it, or when its body is expanded where it is called; the emission takes the
+## names in every generic body as roots, so the text of every generic body counts as reached. Names are
+## compared without scope, which only adds declarations. A comment names nothing; a string's words count.
+##
+## Every declaration is walked when a consumer looks at all of them: the signedness census (fd 97), the
+## `ir` verb's walk (`SEMA_WALK_ALL`), a path that hands no instance set (the twins), or a buffer whose
+## files were not published. `lib_records_skipped` answers the emission, which refuses to emit a function
+## this left out: a name missing from the rule is a loud compiler error, never different code.
+##
+## Per declaration, one word: is it reached, and was its NAME already looked up.
+mut LR_ON : bool = false
+mut LR_REACHED : rt::WTab = rt::WTab(0)
+mut LR_REACHED_CAP : rt::Words = rt::Words(0)
+mut LR_NAMED : rt::WTab = rt::WTab(0)
+mut LR_NAMED_CAP : rt::Words = rt::Words(0)
+## The reached declarations whose text is still to be read.
+mut LR_WORK : rt::WTab = rt::WTab(0)
+mut LR_WORK_CAP : rt::Words = rt::Words(0)
+mut LR_WORK_N : usize = 0
+## The name offsets of the declarations left out, in declaration order.
+mut LR_SKIPPED : rt::WTab = rt::WTab(0)
+mut LR_SKIPPED_CAP : rt::Words = rt::Words(0)
+mut LR_SKIPPED_N : usize = 0
+
+lr_is_set := fn(t : rt::WTab, i : usize) -> bool { rt::wtab_get(t, rt::wtab_at(i, 1, 0)) != 0 }
+lr_set := fn(t : rt::WTab, i : usize) { rt::wtab_set(t, rt::wtab_at(i, 1, 0), 1) }
+lr_reach := fn(i : usize) {
+  if lr_is_set(LR_REACHED, i) { return }
+  lr_set(LR_REACHED, i)
+  rt::wtab_set(LR_WORK, rt::wtab_at(LR_WORK_N, 1, 0), i)
+  LR_WORK_N = LR_WORK_N + 1
+}
+## Reach every declaration whose name hashes to `h`.
+lr_reach_name := fn(decls : ptr(rt::Vec), cnt : usize, h : usize) {
+  mut i := sni_first_of(decls, h)
+  if i >= cnt or lr_is_set(LR_NAMED, i) { return }
+  lr_set(LR_NAMED, i)
+  while i < cnt {
+    lr_reach(i)
+    i = sni_next(decls, i)
+  }
+}
+lr_word_start := fn(b : u8) -> bool { (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95 }
+## Reach every name written in `[lo, hi)`. A `#` on a line that opened no quote before it starts a comment.
+lr_read := fn(decls : ptr(rt::Vec), cnt : usize, src : ptr(u8), lo : usize, hi : usize) {
+  if hi <= lo { return }
+  w := str_at((src + lo), hi - lo)
+  n := w.len
+  mut quoted := false
+  mut p : usize = 0
+  while p < n {
+    b := bytes(w)[p]
+    if lr_word_start(b) {
+      mut h : usize = SEMA_NAME_HASH_SEED
+      mut more := true
+      while more {
+        unchecked { h = (h ^ usize(bytes(w)[p])) * SEMA_NAME_HASH_MUL }
+        p += 1
+        more = false
+        if p < n {
+          c := bytes(w)[p]
+          more = lr_word_start(c) or (c >= 48 and c <= 57)
+        }
+      }
+      lr_reach_name(decls, cnt, h)
+    } else if b == 35 and not quoted {
+      while p < n and bytes(w)[p] != 10 { p += 1 }
+    } else {
+      if b == 34 or b == 39 { quoted = true }
+      if b == 10 { quoted = false }
+      p += 1
+    }
+  }
+}
+## The offset the text of declaration `i` ends at: where the next named declaration of its file starts, or
+## the end of the file `k`. What stands between two names (an attribute, `pub`) counts for the first.
+lr_text_end := fn(decls : ptr(rt::Vec), cnt : usize, i : usize, k : u64) -> usize {
+  at := deref(decl_get(decls, i)).name_start
+  end := lower_layout::spelling_file_end(k)
+  mut j := i + 1
+  while j < cnt {
+    nx := decl_get(decls, j)
+    if deref(nx).name_len != 0 {
+      if deref(nx).name_start > at and deref(nx).name_start < end { return deref(nx).name_start }
+      return end
+    }
+    j += 1
+  }
+  end
+}
+## Is the body of function `d` expanded where it is called: an operator over a comptime parameter (`+` over
+## `uint(N)`), or an `@inline` function?
+lr_expanded := fn(d : ptr(Decl), src : ptr(u8)) -> bool {
+  s := deref(d).name_start
+  n := deref(d).name_len
+  if n == 0 or not lr_word_start(bytes(str_at((src + s), n))[0]) { return true }
+  lower_attrs::fn_is_inline(src, s, n)
+}
+## Is library declaration `d` reached without its name being written?
+lr_root := fn(d : ptr(Decl), src : ptr(u8)) -> bool {
+  s := deref(d).name_start
+  n := deref(d).name_len
+  if n == 0 or deref(d).is_generic { return true }
+  if not lr_word_start(bytes(str_at((src + s), n))[0]) or ir::ap_synth_name(src, s, n) { return true }
+  if not deref(d).is_fn { return false }
+  sema_fn_is_convert(src, s, n) or export_name(src, s, n).n != 0
+}
+## Decide the declarations `sema_lib_record` walks (the band comment above).
+sema_lib_reach := fn(decls : ptr(rt::Vec), src : ptr(u8)) {
+  LR_ON = false
+  LR_SKIPPED_N = 0
+  if not SEMA_LIB_RECORDS or not ir::sty_on() or ir::sign_open() or SEMA_WALK_ALL or not sni_chained(decls) { return }
+  iv : Option(ptr(lower_layout::IVec)) = SEMA_INSTS
+  match iv { Some(v) => {}; None => { return } }
+  cnt := rt::vec_len(deref(decls))
+  none := rt::wtab_words(0, 1)
+  need := rt::wtab_words(cnt + 1, 1)
+  mut t := LR_REACHED
+  mut c := LR_REACHED_CAP
+  rt::wtab_reserve(t, c, none, need)
+  LR_REACHED = t
+  LR_REACHED_CAP = c
+  t = LR_NAMED
+  c = LR_NAMED_CAP
+  rt::wtab_reserve(t, c, none, need)
+  LR_NAMED = t
+  LR_NAMED_CAP = c
+  t = LR_WORK
+  c = LR_WORK_CAP
+  rt::wtab_reserve(t, c, none, need)
+  LR_WORK = t
+  LR_WORK_CAP = c
+  t = LR_SKIPPED
+  c = LR_SKIPPED_CAP
+  rt::wtab_reserve(t, c, none, need)
+  LR_SKIPPED = t
+  LR_SKIPPED_CAP = c
+  LR_WORK_N = 0
+  for i in 0..cnt {
+    rt::wtab_set(LR_REACHED, rt::wtab_at(i, 1, 0), 0)
+    rt::wtab_set(LR_NAMED, rt::wtab_at(i, 1, 0), 0)
+  }
+  ## The roots: the program's own declarations, and the library's that need no written name.
+  mut file : Option(u64) = Option.None
+  for i in 0..cnt {
+    d := decl_get(decls, i)
+    if not sema_module_is_lib(src, deref(d).mod_start, deref(d).mod_len) or lr_root(d, src) { lr_reach(i) }
+    ## what a file writes before its first declaration belongs to none
+    if deref(d).name_len != 0 {
+      k : Option(u64) = lower_layout::spelling_file_at(src, deref(d).name_start)
+      match k {
+        Some(kf) => {
+          mut same := false
+          match file { Some(was) => { same = was == kf }; None => {} }
+          if not same { lr_read(decls, cnt, src, lower_layout::spelling_file_start(kf), deref(d).name_start) }
+          file = k
+        }
+        None => {}
+      }
+    }
+  }
+  while LR_WORK_N > 0 {
+    LR_WORK_N = LR_WORK_N - 1
+    i := rt::wtab_get(LR_WORK, rt::wtab_at(LR_WORK_N, 1, 0))
+    d := decl_get(decls, i)
+    ## a lifted lambda (no name) stands in the text of the declaration that writes it
+    if deref(d).name_len != 0 {
+      k : Option(u64) = lower_layout::spelling_file_at(src, deref(d).name_start)
+      match k { Some(kf) => { lr_read(decls, cnt, src, deref(d).name_start, lr_text_end(decls, cnt, i, kf)) }; None => {} }
+    }
+  }
+  ## A generic function's text was read as a root; its records are wanted for the instances alone, unless
+  ## its body is expanded where it is called: mono collects no instance of that one.
+  for i in 0..cnt {
+    d := decl_get(decls, i)
+    if deref(d).is_fn and deref(d).is_generic and not lr_expanded(d, src) { rt::wtab_set(LR_REACHED, rt::wtab_at(i, 1, 0), 0) }
+  }
+  match iv {
+    Some(v) => {
+      insts := lower_layout::ivec_len(v)
+      for i in 0..insts { lr_set(LR_REACHED, lower_layout::ivec_at(v, i).gi) }
+    }
+    None => {}
+  }
+  LR_ON = true
+}
+## Whether library declaration `i` is walked for its records; one that is not is noted.
+lr_wanted := fn(d : ptr(Decl), i : usize) -> bool {
+  if not LR_ON or lr_is_set(LR_REACHED, i) { return true }
+  rt::wtab_set(LR_SKIPPED, rt::wtab_at(LR_SKIPPED_N, 1, 0), deref(d).name_start)
+  LR_SKIPPED_N = LR_SKIPPED_N + 1
+  false
+}
+## Did the last check leave the declaration named at `at` without records?
+pub lib_records_skipped := fn(at : usize) -> bool {
+  for i in 0..LR_SKIPPED_N {
+    if rt::wtab_get(LR_SKIPPED, rt::wtab_at(i, 1, 0)) == at { return true }
+  }
+  false
+}
 ## Check library declaration `d` (index `upto`) for its records; report what a user check would refuse.
 sema_lib_record := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : ptr(mut rt::Arena)) {
   kept := sema_instruments_take()
@@ -26416,7 +26623,7 @@ check_program_decl := fn(dp : ptr(Decl), decls : ptr(rt::Vec), i : usize, cnt : 
   ## nested submodule of the package under check spells its name the same way and is not a library.
   ## docs/ir.md §3.8.6 — when records are wanted, the body is still walked for them, verdict-free.
   if sema_module_is_lib(src, d.mod_start, d.mod_len) {
-    if SEMA_LIB_RECORDS and ir::sty_on() and not guard_is_false(d, src) { sema_lib_record(d, decls, i, src, a) }
+    if SEMA_LIB_RECORDS and ir::sty_on() and lr_wanted(dp, i) and not guard_is_false(d, src) { sema_lib_record(d, decls, i, src, a) }
   }
   ## a FALSE `when`-guarded decl (CT-5, Comptime §9) is "as if absent" for THIS target: skip its
   ## duplicate + body check entirely, exactly as `lower::emit_program` neuters it before emission.
@@ -26582,6 +26789,7 @@ check_program_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Ar
     if not SEMA_WALK_ALL { return bx }
     if first == 0 { first = bx }
   }
+  sema_lib_reach(decls, src)
   cnt := rt::vec_len(deref(decls))
   ## docs/ir.md §3.8 (#1028) — in the record walk (`set_walk_all`) a refusal does not end the walk: it
   ## is kept as the verdict and the next declaration is still checked, so one refused declaration no

@@ -837,8 +837,17 @@ pub spelling_module_of := fn(k : u64) -> ModSpan {
   }
   r
 }
+## The offset just past published file `k`.
+pub spelling_file_end := fn(k : u64) -> usize {
+  slo : Option(ptr(rt::Vec)) = TSM_SL
+  match slo {
+    Some(sl) => { return spelling_file_start(k) + rt::vec_get(deref(sl), usize(k)) }
+    None => { panic("lower_layout: spelling_file_end — a file index with no published module table") }
+  }
+  0
+}
 ## The offset published file `k` starts at.
-spelling_file_start := fn(k : u64) -> usize {
+pub spelling_file_start := fn(k : u64) -> usize {
   soo : Option(ptr(rt::Vec)) = TSM_SO
   match soo {
     Some(so) => { return rt::vec_get(deref(so), usize(k)) }
