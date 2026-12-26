@@ -494,8 +494,18 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if lty.n != 0 and rty.n != 0 and collect_ty_is_slice(src, lty.s, lty.n) == false and operator_decl_idx(decls, src, i64(op), lty.s, lty.n, a) < 0 {
           ## `Option` of `o1 == Option.Some(1)` is recorded with its argument, as the emitter names it. The
           ## emitter refuses a comparison whose type argument is not read, so that one records nothing.
-          full := lower::static_type::enum_type_full(lty, l, r, decls, src, a, insts.arena)
           gi := derive_cmp_decl(decls, src, not (op == 20 or op == 28))
+          full := if gi >= 0 { collect_enum_type(usize(gi), lty, l, r, decls, src, a, insts.arena) } else { lty }
+          pp := lower::static_type::ctor_payloads(l, r, decls, src, a)
+          if pp.ok and lower::static_type::enum_type_open(full, decls, src) {
+            ## two constructors with a wide payload are compared by it (`emit_ctor_payload_cmp`)
+            ph := mk_expr(deref(insts.arena), Expr.Bin(op, pp.l, pp.r))
+            collect_insts_expr(node_ptr(Expr, deref(insts.arena), ph), insts, decls, src, a, penv)
+            ## a payload of the enclosing instance's own type (`Option.Some(v)`, `v : T`)
+            pv := lower::static_type::value_type(pp.l, decls, src, a)
+            pt := collect_resolve(src, pv.s, pv.n)
+            if gi >= 0 and pt.n != 0 and is_derive_agg(pt, decls, src) { add_inst(insts, src, usize(gi), pt.s, pt.n, 0, 0, 0, 0) }
+          }
           if gi >= 0 and not lower::static_type::enum_type_open(full, decls, src) { add_inst(insts, src, usize(gi), full.s, full.n, 0, 0, 0, 0) }
         }
       }
@@ -589,7 +599,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
           if it_known and takes_bare_tparam(gdc, src) {
             e0 := arg_expr_at(args_head, 0, a)
             e1 := if nargs > 1 { arg_expr_at(args_head, 1, a) } else { e0 }
-            ta = lower::static_type::enum_type_full(ta, e0, e1, decls, src, a, insts.arena)
+            ta = collect_enum_type(usize(gi), ta, e0, e1, decls, src, a, insts.arena)
           }
         }
         ## IMPLICIT UFCS on a 2-or-3-type-param method — MIRROR the emit side exactly so the collected
@@ -805,6 +815,20 @@ bare_value_targ := fn(d : Decl, args_head : Option(ptr(mut Arg)), decls : ptr(rt
     }
   }
   CSpan(s = 0, n = 0)
+}
+## The bare generic enum type `t` of the arguments `e0` and `e1` of the generic `gi`, as `infer_implicit_targ`
+## completes it for the call.
+collect_enum_type := fn(gi : usize, t : CSpan, e0 : ptr(Expr), e1 : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, synth : ptr(mut rt::Arena)) -> CSpan {
+  d := deref(lower_ctx::decl_get(decls, gi))
+  if not is_word_derive(d, src) { return lower::static_type::enum_type_full(t, e0, e1, decls, src, a, synth) }
+  c : lower::static_type::EnumType = lower::static_type::derive_enum_type(t, e0, e1, derive_hashes(d, src), COLLECT_TP, decls, src, a, synth)
+  lower::static_type::enum_type_span(t, c)
+}
+## Is `t` a struct or an enum type, spelled in full, which `==` compares through `base::derive::eq`?
+is_derive_agg := fn(t : CSpan, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  hd := base_type_name(src, t.s, t.n)
+  if struct_decl_of(decls, src, hd.s, hd.n) < 0 and enum_decl_of(decls, src, hd.s, hd.n) < 0 { return false }
+  not lower::static_type::enum_type_open(t, decls, src)
 }
 ## `X` of the `typeinfo(X)` a collected loop or match reads, in the instance whose body is walked: a type
 ## parameter is that instance's argument (`COLLECT_TP`), any other spelling itself.

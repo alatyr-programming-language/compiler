@@ -445,8 +445,14 @@ pub ct_pick := fn(c : CtCase, arms : Option(ptr(mut Arm)), src : ptr(u8)) -> CtP
   cn : Option(str) = ct_kind_name(c.kind)
   match cn {
     Some(nm) => { return ct_pick_named(nm, arms, src) }
-    None => { return CtPick.Unknown }
+    None => {}
   }
+  ## a `_` above every named arm takes any case, a scrutinee's that is not known here too
+  match arms {
+    Some(q) => { if deref(arm_p(q)).wild == 1 { return CtPick.Take(q) } }
+    None => {}
+  }
+  CtPick.Unknown
 }
 ct_pick_named := fn(nm : str, arms : Option(ptr(mut Arm)), src : ptr(u8)) -> CtPick {
   mut c : Option(ptr(mut Arm)) = arms

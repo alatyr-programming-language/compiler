@@ -9220,15 +9220,117 @@ main := fn() -> u64 {
   42
 }
 AL
-  ## The bare value holds a tag and one word; `Option(ptr(u64))` is one word and `Option(str)` three.
-  cat > "$d/reject_bare_enum_compare_ptr.al" <<'AL'
+  cat > "$d/comptime_bare_enum_compare_ptr.al" <<'AL'
+## Stdlib §2.6 — a pointer, a brand, a function value and a `bits8` payload of a bare generic enum compare and hash
+## by the word they are, in a function and in an instance. They were refused.
+Id := brand(u64)
+At := fn(T : type) -> type { enum { at(ptr(T)), none } }
+G := struct { p : ptr(u64), k : u64 }
+param := fn(p : ptr(u64), q : ptr(u64)) -> bool { Option.Some(p) == Option.Some(q) }
+inst := fn(T : type, a : T, b : T) -> bool { Option.Some(a) == Option.Some(b) }
+inc := fn(x : u64) -> u64 { x + 1 }
+dec := fn(x : u64) -> u64 { x - 1 }
 main := fn() -> u64 {
-  x : u64 = 1
+  x : u64 = 7
+  y : u64 = 7
+  if not (Option.Some(ptr(x)) == Option.Some(ptr(x))) or Option.Some(ptr(x)) == Option.Some(ptr(y)) { return 1 }
   a := Option.Some(ptr(x))
-  if a == Option.Some(ptr(x)) { return 2 }
+  if a != Option.Some(ptr(x)) or a == Option.Some(ptr(y)) or not eq(a, a) { return 2 }
+  g := G(p = ptr(x), k = 1)
+  if not (Option.Some(g.p) == a) or not param(ptr(x), g.p) or param(ptr(x), ptr(y)) { return 3 }
+  if not inst(ptr(u64), ptr(x), ptr(x)) or inst(ptr(u64), ptr(x), ptr(y)) { return 4 }
+  if not (At.at(ptr(x)) == At.at(ptr(x))) or At.at(ptr(x)) == At.at(ptr(y)) { return 5 }
+  if not (Option.Some(Id(5)) == Option.Some(Id(5))) or Option.Some(Id(5)) == Option.Some(Id(6)) { return 6 }
+  if not (Option.Some(inc) == Option.Some(inc)) or Option.Some(inc) == Option.Some(dec) { return 7 }
+  if not (Option.Some(bits8(1)) == Option.Some(bits8(1))) or Option.Some(bits8(1)) == Option.Some(bits8(2)) { return 8 }
+  if hash(Option.Some(ptr(x))) != hash(a) or hash(a) == hash(Option.Some(ptr(y))) { return 9 }
+  if hash(Option.Some(Id(5))) != hash(Option.Some(Id(5))) or hash(Option.Some(Id(5))) == hash(Option.Some(Id(6))) { return 10 }
+  42
+}
+AL
+  cat > "$d/comptime_bare_enum_compare_word.al" <<'AL'
+## Stdlib §2.6 — two constructors of one variant over a two-word enum compare that payload; `bitcast(u64, f)` is a
+## `u64`, whose cast is erased before the instance is named, and it did not link.
+E := enum { A(u64), B }
+k := fn(a : E, b : E) -> bool { Option.Some(a) == Option.Some(b) }
+inst := fn(T : type, a : T, b : T) -> bool { Option.Some(a) == Option.Some(b) }
+main := fn() -> u64 {
+  if not k(E.A(1), E.A(1)) or k(E.A(1), E.A(2)) or not k(E.B, E.B) { return 1 }
+  x : E = E.A(1)
+  y : E = E.A(2)
+  if not inst(E, x, x) or inst(E, x, y) { return 2 }
+  f := 1.5
+  g := 2.5
+  if not (Option.Some(bitcast(u64, f)) == Option.Some(bitcast(u64, f))) or Option.Some(bitcast(u64, f)) == Option.Some(bitcast(u64, g)) { return 3 }
+  p := bitcast(u64, f)
+  if not (Option.Some(p) == Option.Some(bitcast(u64, f))) or Option.Some(p) == Option.Some(bitcast(u64, g)) { return 4 }
+  42
+}
+AL
+  cat > "$d/comptime_generic_struct_compare.al" <<'AL'
+## Stdlib §2.6 — `==` on a generic struct whose parameter has the name `eq` gives its own (`T`): the field `v` was
+## taken for a `Box(u64)`, passed by address, and compared as one.
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+P := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  a := Box(u64)(v = 5, n = 6)
+  if not (a == Box(u64)(v = 5, n = 6)) or a == Box(u64)(v = 4, n = 6) or a == Box(u64)(v = 5, n = 7) { return 1 }
+  p := Box(P)(v = P(a = 1, b = 2), n = 6)
+  if not (p == p) or p == Box(P)(v = P(a = 1, b = 3), n = 6) { return 2 }
+  s := Box(str)(v = "ab", n = 6)
+  if not (s == Box(str)(v = "ab", n = 6)) or s == Box(str)(v = "ac", n = 6) { return 3 }
+  42
+}
+AL
+  cat > "$d/reject_generic_struct_compare_tuple.al" <<'AL'
+Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+main := fn() -> u64 {
+  a := Box((u64, u64))(v = (1, 2), n = 6)
+  if a == a { return 2 }
   1
 }
 AL
+  cat > "$d/twin_bare_payload_generic.al" <<'AL'
+## Comptime §3.3 — the payload of a bare `Option.Some(3)` given to a generic: the twins read its type off the
+## constructor.
+k := fn(T : type, v : T) -> u64 { u64(v) * 14 }
+kind := fn(T : type, v : T) -> u64 { comptime match typeinfo(T) { Struct(_) => { return 1 } _ => { return 42 } } }
+literal := fn() -> u64 {
+  o := Option.Some(3)
+  match o { Some(q) => { if k(q) != 42 or kind(q) != 42 { return 1 } } None => { return 2 } }
+  42
+}
+local := fn() -> u64 {
+  x : u64 = 3
+  p := Option.Some(x)
+  match p { Some(q) => { return k(q) } None => { return 3 } }
+}
+main := fn() -> u64 {
+  if literal() != 42 { return 4 }
+  local()
+}
+AL
+  ## The payload holds two words and the binding one.
+  cat > "$d/twin_bare_payload_struct.al" <<'AL'
+S := struct { a : u64, b : u64 }
+k := fn(T : type, v : T) -> u64 { v.a }
+main := fn() -> u64 {
+  o := Option.Some(S(a = 42, b = 1))
+  match o { Some(q) => { return k(q) } None => { return 2 } }
+}
+AL
+  cat > "$d/comptime_match_first_wildcard.al" <<'AL'
+## Comptime §8.2 — a `_` in the first arm covers every type, one the compiler does not read (`typeof(v.a)`) too.
+S := struct { a : u64, b : u64 }
+k := fn(T : type, v : T) -> u64 { comptime match typeinfo(typeof(v.a)) { _ => { return 42 } } }
+two := fn(T : type, v : T) -> u64 { comptime match typeinfo(typeof(v.a)) { _ => { return 42 } Struct(_) => { return 2 } } }
+main := fn() -> u64 {
+  s := S(a = 12, b = 30)
+  if k(S, s) != 42 { return 1 }
+  two(S, s)
+}
+AL
+  ## The bare value holds a tag and one word; `Option(str)` takes three.
   cat > "$d/reject_bare_enum_compare_wide.al" <<'AL'
 main := fn() -> u64 {
   a := Option.Some("ab")
@@ -9247,7 +9349,8 @@ G := (1, 2)
 main := fn() -> u64 { comptime match typeinfo(G) { Tuple(_) => { return 2 } _ => { return 1 } } }
 AL
   local E2E_TEST="$d"
-  for n in comptime_loop_nested_members comptime_field_name_compare comptime_match_member_type comptime_typeinfo_count_value comptime_match_resolved_type; do
+  for n in comptime_loop_nested_members comptime_field_name_compare comptime_match_member_type comptime_typeinfo_count_value comptime_match_resolved_type \
+           comptime_match_first_wildcard; do
     run "$n" 42
     run_a64 "$n" 42
     run_rv64 "$n" 42
@@ -9257,10 +9360,16 @@ AL
   ## An implicit generic call on a projection. The twins trap on it, as they do on every implicit one (#1193).
   run comptime_loop_implicit_generic 42
   run comptime_uncalled_instance 42
-  run comptime_bare_enum_compare 42
-  for n in reject_bare_enum_compare_ptr reject_bare_enum_compare_wide; do
-    build_reject_has "$n" 'the type argument of this generic enum value is not read from its payload'
+  for n in comptime_bare_enum_compare comptime_bare_enum_compare_ptr comptime_bare_enum_compare_word comptime_generic_struct_compare; do
+    run "$n" 42
   done
+  build_reject_has reject_bare_enum_compare_wide 'the type argument of this generic enum value is not read from its payload'
+  build_reject_has reject_generic_struct_compare_tuple 'whose type argument is a tuple or an array cannot be passed on yet'
+  ## x86_64 does not link the call (#2365).
+  run_a64 twin_bare_payload_generic 42
+  run_rv64 twin_bare_payload_generic 42
+  run_a64 twin_bare_payload_struct 133
+  run_rv64 twin_bare_payload_struct 133
   for n in reject_comptime_match_typeof_expr reject_comptime_match_value; do
     build_reject_has "$n" 'this scrutinee is not comptime-known here'
   done

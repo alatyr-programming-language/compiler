@@ -21276,13 +21276,20 @@ infer_implicit_targ := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(L
   if t.n == 0 or not takes_bare_tparam(deref(lower_ctx::decl_get(cx.decls, usize(gi))), cx.src) { return t }
   e0 := arg_expr_at(args_head, 0, a)
   e1 : ptr(Expr) = match args_after(args_head) { Some(q) => { deref(arg_p(q)).e }; None => { e0 } }
-  c : lower::static_type::EnumType = lower::static_type::enum_type(t, e0, e1, cx.decls, cx.src, a, cx.mar)
+  gd := deref(lower_ctx::decl_get(cx.decls, usize(gi)))
+  word := is_word_derive(gd, cx.src)
+  mut tp := cx_targs(cx)
+  c : lower::static_type::EnumType = if word { lower::static_type::derive_enum_type(t, e0, e1, derive_hashes(gd, cx.src), Option(ptr(GuardTP)).Some(ptr(tp)), cx.decls, cx.src, a, cx.mar) } else { lower::static_type::enum_type(t, e0, e1, cx.decls, cx.src, a, cx.mar) }
   match c {
     lower::static_type::EnumType::Spelled(s, n) => {
       if names_unknown_tparam(cx, s, n) { return t }
       call_targ_span(cx, s, n)
     }
     lower::static_type::EnumType::Inferred(s, n) => {
+      if word {
+        if not lower::static_type::payloads_unmet(e0, e1, cx.src) and (ctor_payload_wide(e0, cx, a) or ctor_payload_wide(e1, cx, a)) { reject_ctor_targ(e0, cx.src) }
+        return CSpan(s = s, n = n)
+      }
       if names_unknown_tparam(cx, s, n) { return t }
       r := call_targ_span(cx, s, n)
       ## the enclosing instance's own argument lays the type out otherwise than the constructor was
@@ -21291,7 +21298,55 @@ infer_implicit_targ := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(L
     }
     lower::static_type::EnumType::Same => { t }
     lower::static_type::EnumType::Open => { t }
+    lower::static_type::EnumType::Wide => {
+      reject_ctor_targ(e0, cx.src)
+      t
+    }
   }
+}
+## The enclosing instance's type parameters and their arguments, as the collection holds them (`COLLECT_TP`).
+cx_targs := fn(cx : ptr(LCtx)) -> GuardTP {
+  GuardTP(gp_s = cx.gp_s, gp_l = cx.gp_l, its = cx.it_s, itl = cx.it_l,
+          gp2_s = cx.gp2_s, gp2_l = cx.gp2_l, its2 = cx.it2_s, itl2 = cx.it2_l,
+          gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
+}
+## Is `d` the `eq` or the `hash` of `base::derive`, which take a bare enum's payload as its word
+## (`static_type::derive_enum_type`)?
+is_word_derive := fn(d : Decl, src : ptr(u8)) -> bool {
+  if str_at((src + d.mod_start), d.mod_len) != "base__derive" { return false }
+  str_at((src + d.name_start), d.name_len) == "eq" or derive_hashes(d, src)
+}
+derive_hashes := fn(d : Decl, src : ptr(u8)) -> bool {
+  nm := str_at((src + d.name_start), d.name_len)
+  nm == "hash" or nm == "hash_of"
+}
+## Does the constructor `e` hold a payload of its enum's own parameter type that takes more than a word?
+ctor_payload_wide := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+  el := enum_lit_full(e)
+  if not el.is_e or el.np != 1 { return false }
+  p := arg_expr_at(el.phead, 0, a)
+  vn := var_name_span(p)
+  ## a function's name has no slot
+  if vn.n != 0 and slot_of(cx.slots, cx.src, vn.s, vn.n) < 0 { return false }
+  agg_cmp_operand_words(p, cx, a) > 1 or is_str_operand(p, cx)
+}
+## `Option.Some(a) == Option.Some(b)` over a payload that takes more than a word: the variants are the same, so
+## the two are equal when the payloads are, compared at their own type. False when it is no such comparison.
+emit_ctor_payload_cmp := fn(op : u8, l : ptr(Expr), r : ptr(Expr), di : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  if (op != 20 and op != 28) or not is_word_derive(deref(lower_ctx::decl_get(cx.decls, usize(di))), cx.src) { return false }
+  pp := lower::static_type::ctor_payloads(l, r, cx.decls, cx.src, a)
+  if not pp.ok { return false }
+  t := agg_cmp_operand_tag(l, cx)
+  mut tp := cx_targs(cx)
+  c : lower::static_type::EnumType = lower::static_type::derive_enum_type(t, l, r, false, Option(ptr(GuardTP)).Some(ptr(tp)), cx.decls, cx.src, a, cx.mar)
+  match c {
+    lower::static_type::EnumType::Wide => {}
+    lower::static_type::EnumType::Same | lower::static_type::EnumType::Spelled | lower::static_type::EnumType::Inferred
+      | lower::static_type::EnumType::Open => { return false }
+  }
+  h := mk_expr(deref(cx.mar), Expr.Bin(op, pp.l, pp.r))
+  emit_gas(node_ptr(Expr, deref(cx.mar), h), sb, cx, a, nl)
+  true
 }
 ## The second argument of a call, when it has one.
 args_after := fn(h : Option(ptr(mut Arg))) -> Option(ptr(mut Arg)) {
@@ -21303,7 +21358,7 @@ reject_ctor_targ := fn(e : ptr(Expr), src : ptr(u8)) {
   el := enum_lit_info(e)
   at := if vn.n != 0 { vn.s } else { el.es }
   if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
-  panic("selfhost: the type argument of this generic enum value is not read from its payload, or is a pointer or wider than one word; spell the type (`o : Option(P) = Option.Some(p)`)")
+  panic("selfhost: the type argument of this generic enum value is not read from its payload, or is wider than one word; spell the type (`o : Option(P) = Option.Some(p)`)")
 }
 infer_implicit_named := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> CSpan {
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
@@ -23238,6 +23293,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             a1 := if swap { l } else { r }
             arg1 := mk_arg(deref(cx.mar), Arg(e = a1, next = Option.None))
             arg0 := mk_arg(deref(cx.mar), Arg(e = a0, next = Option.Some(arg1)))
+            if emit_ctor_payload_cmp(op, l, r, di, sb, cx, a, nl) { return }
             ## the derive compares the payload at its type, so an unread one is refused here, at the comparison
             if lower::static_type::enum_type_open(infer_implicit_targ(di, Option.Some(arg0), cx, a), cx.decls, cx.src) { reject_ctor_targ(a0, cx.src) }
             cidx := mk_expr(deref(cx.mar), Expr.Call(dd.name_start, dd.name_len, 2, Option.Some(arg0)))

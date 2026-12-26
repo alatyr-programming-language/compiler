@@ -2699,6 +2699,7 @@ wat_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
         if pty.n != 0 and not lower_layout::enum_payload_open(decls, src, WAT_ARM_ENS, WAT_ARM_ENL, pty.s, a) { ts = pty.s ; tl = pty.n }
         ## the head alone (`Option`) does not say what `T` is: the scrutinee's own type does (`Option(u64)`)
         if tl == 0 { st := lower::static_type::value_type(a0, decls, src, a) ; ts = st.s ; tl = st.n }
+        if tl == 0 and pty.n != 0 { ot := lower::static_type::open_payload_type(a0, CSpan(s = pty.s, n = pty.n), decls, src, a) ; ts = ot.s ; tl = ot.n }
       }
     }
   }
