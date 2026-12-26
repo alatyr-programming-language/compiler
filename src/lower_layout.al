@@ -810,7 +810,7 @@ alias_cand_rank := fn(src : ptr(u8), ms : usize, ml : usize, nmod : Option(ModSp
 ## duplicated here because this base module cannot import `lower` back (the cycle `lower_ctx.al`
 ## exists to avoid). A type-name ambiguity is rejected AT THE RESOLVER, so it cannot be bypassed by
 ## a consumer that forgot to ask.
-ll_show_src_line := fn(src : ptr(u8), off0 : usize) {
+pub ll_show_src_line := fn(src : ptr(u8), off0 : usize) {
   ## #987 — a name a later pass synthesized for a source call shows that call's line (`ast::span_origin`)
   off := ast::span_origin(off0)
   ## Issue #523 — the same refusal `lower::ctfold::lower_show_src_line` makes, for the same reason and
