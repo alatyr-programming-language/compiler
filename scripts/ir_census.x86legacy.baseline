@@ -349,8 +349,9 @@
 # lib 248 -> 247 (`base::process::exit`), corpus 1438 -> 1427; pilots and refused do not move. The corpus count
 # holds four functions of the new fixtures that stay legacy: `sp` of test/ir_never_start.al, a naked function,
 # and the one function of each of three fixtures that calls `print`.
+# Merged with main `7dd723e4`, GitHub gate run 52006179421 measures corpus 1428 (main 1438); held at that number.
 src=38
 lib=247
-corpus=1427
+corpus=1428
 pilots=56
 refused=318
