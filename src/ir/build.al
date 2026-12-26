@@ -7324,9 +7324,60 @@ ib_struct_ptr_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> O
   if not ib_struct_word_slots(bp, a, st) { return Option(Construct).Some(Construct.EDerefTier) }
   Option(Construct).None
 }
+## Does `ib_struct_ptr_why` find no cause? Asked at every field read through a pointer, and the proof walks
+## the struct's layout once per field, so the answer is kept per declaration and asking module (an instance
+## of a generic struct is a type of its own and is proved each time). A kept answer leaves the same mark on
+## the function: the BYTE tier's, or the one for a proved array or aggregate field.
+IbPtrAns := enum { PaNo, PaNoByte, PaWord, PaAgg, PaByte }
+mut _spo_d : [usize; 1024] = [0; 1024]
+mut _spo_m : [usize; 1024] = [0; 1024]
+mut _spo_a : [usize; 1024] = [0; 1024]
+mut _spo_vd : usize = 0
+mut _spo_vn : usize = 0
 ib_struct_ptr_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
-  wo : Option(Construct) = ib_struct_ptr_why(bp, a, st)
-  match wo { None => { true }; Some(wc) => { false } }
+  bv : IbB = deref(bp)
+  d : Decl = deref(ib_decl_ptr(bv.decls, st.di))
+  if d.is_generic {
+    go : Option(Construct) = ib_struct_ptr_why(bp, a, st)
+    match go { None => { return true }; Some(gc) => { return false } }
+  }
+  cnt := rt::vec_len(deref(bv.decls))
+  ## unchecked-ok: the vector's block address, kept as a key and never read through.
+  vd := unchecked bitcast(usize, deref(bv.decls).data)
+  if _spo_vd != vd or _spo_vn != cnt {
+    mut i : usize = 0
+    while i < 1024 { _spo_d[i] = 0; i = i + 1 }
+    _spo_vd = vd
+    _spo_vn = cnt
+  }
+  h := (st.di + bv.mod_s * 31) % 1024
+  if _spo_d[h] != st.di + 1 or _spo_m[h] != bv.mod_s {
+    wo : Option(Construct) = ib_struct_ptr_why(bp, a, st)
+    byte := ib_deref_byte_whole(bp, a, st)
+    mut r := IbPtrAns.PaNo
+    match wo {
+      None => { r = if byte { IbPtrAns.PaByte } else if ib_struct_scalar_fields(bp, a, st) { IbPtrAns.PaWord } else { IbPtrAns.PaAgg } }
+      Some(wc) => { if byte { r = IbPtrAns.PaNoByte } }
+    }
+    _spo_d[h] = st.di + 1
+    _spo_m[h] = bv.mod_s
+    _spo_a[h] = ib_ptr_ans_code(r)
+  }
+  match ib_ptr_ans(_spo_a[h]) {
+    PaNo => { false }
+    PaNoByte => { fn_set_byte_param(ib_b_f(bp)); false }
+    PaWord => { true }
+    PaAgg => { fn_set_agg_field(ib_b_f(bp)); true }
+    PaByte => { fn_set_byte_param(ib_b_f(bp)); true }
+  }
+}
+ib_ptr_ans_code := fn(r : IbPtrAns) -> usize { match r { PaNo => { 0 }; PaNoByte => { 1 }; PaWord => { 2 }; PaAgg => { 3 }; PaByte => { 4 } } }
+ib_ptr_ans := fn(c : usize) -> IbPtrAns {
+  if c == 1 { return IbPtrAns.PaNoByte }
+  if c == 2 { return IbPtrAns.PaWord }
+  if c == 3 { return IbPtrAns.PaAgg }
+  if c == 4 { return IbPtrAns.PaByte }
+  IbPtrAns.PaNo
 }
 ## Does the layout give every field of struct `st` a word of its own — field `i` at byte `8 * i`, and
 ## the struct a word per field? Asked of a struct with scalar fields only.
