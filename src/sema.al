@@ -3767,6 +3767,141 @@ callee_arg_param_ty := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s :
 ## into a STRUCT parameter is the place representation the pointer ABI passes, and the checker and
 ## lower accept it by design. One predicate for every argument compare that meets it (#726).
 sema_arg_place_ptr_seam := fn(at : Ty, pt : Ty) -> bool { kind_is_ptr(at.kind) and kind_is_struct(pt.kind) }
+## #2276 / Types §4.5 (MOD-3, auto-ref) — how argument `pidx` of the call `[cs, cs+cl)` reaches its slot:
+## the receiver `r` of `r.f(…)`, a place of type `R`, fills a first slot `ptr(R)` by its own address, whatever
+## its mutability; a `ptr(mut R)` slot needs a mutable place, and `RrImmutable` carries the root that is not.
+## `RrNone` for every other argument: the operand and slot types decide it as they stand. That includes a
+## receiver behind a pointer (`w.p.h`), whose mutability is the pointer's and not the root's; the argument of a
+## plain call, which stands after the callee's name; a call of a local that hides the function, or one in a
+## function that binds that name anywhere (`sema_decl_binds_name`); and a receiver the lowering does not pass by
+## address (`sema_recv_passed`).
+RecvRef := enum { RrNone, RrByAddress, RrImmutable(usize) }
+sema_recv_ref := fn(e : ptr(Expr), cs : usize, cl : usize, pidx : usize, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> RecvRef {
+  if pidx != 0 or cl == 0 or ast::span_is_synthetic(cs) or ecallee_is(cs) or sema_direct_named_call(src, cs, cl) { return RecvRef.RrNone }
+  if local_in(locals, nloc, src, cs, cl) { return RecvRef.RrNone }
+  root := sema_recv_root(e, decls, src, a, locals, nloc)
+  if root.n == 0 or root.s >= cs { return RecvRef.RrNone }
+  pm : Option(ptr(mut Param)) = sema_call_param(decls, src, cs, cl, 0)
+  match pm {
+    Some(pq) => {
+      slot : ir::TySpell = sema_spell_param(deref(param_p(pq)), src)
+      if not sema_spell_text(slot) { return RecvRef.RrNone }
+      bn := base_type_name(src, slot.s, slot.n)
+      if str_at((src + bn.s), bn.n) != "ptr" { return RecvRef.RrNone }
+      want : ir::TySpell = sema_spell_pointee(slot, decls, src)
+      have : ir::TySpell = sema_spell_norm(sema_spell_child(e, locals, nloc, decls, src, a), decls, src)
+      if not sema_spell_same_type(have, want, decls, src) or not sema_recv_passed(e, have, decls, src, a) { return RecvRef.RrNone }
+      if sema_decl_binds_name(decls, src, cs, cl, a) { return RecvRef.RrNone }
+      ta := typearg_at(src, bn.s, bn.n, 0)
+      writes := sema_spell_unmut(ta.s, ta.n, src).n != ta.n
+      if writes {
+        if sema_write_mutability(decls, src, locals, nloc, root) != 0 { return RecvRef.RrImmutable(root.s) }
+        ## a root whose mutability is not known (a pattern's binding) does not prove a mutable place
+        if local_in(locals, nloc, src, root.s, root.n) {
+          raw := local_lookup(locals, nloc, src, root.s, root.n)
+          if not raw.found or raw.poison or not raw.mutable { return RecvRef.RrNone }
+        }
+      }
+      return RecvRef.RrByAddress
+    }
+    None => {}
+  }
+  RecvRef.RrNone
+}
+## Does the declaration being checked bind the name `[s, s+n)` anywhere in its body, in scope at the call or not?
+## The x86_64 emitter looks a callee up among all the locals of the function, so `get := h.get()` called the slot
+## of `get` and crashed. A lambda's own locals count too, though they are another function's (#2425).
+sema_decl_binds_name := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : ptr(mut rt::Arena)) -> bool {
+  d := deref(decl_get(decls, SEMA_DECL_IDX))
+  mut fw := 0
+  mut fs := 0
+  mut names := lvec_new(a, 16, ptr(fw), ptr(fs), d.mod_start, d.mod_len)
+  sema_collect_stmts(d.body_stmts, ptr(names), src, a)
+  sema_collect_expr(d.value, ptr(names), src, a)
+  local_in(ptr(names), names.len, src, s, n)
+}
+## Does the lowering pass the receiver `e` of type `sp` by its address? It does for a variable that holds a struct
+## or an enum and for ONE field of a variable, if that field is a struct of more than one word. A longer chain, a
+## one-word struct field (loaded as its value, not its address), an enum field, a union and a scalar are valid
+## receivers too (Types §4.5), but each came out as a wrong value or a crash on some backend, so they stay refused
+## (#2425).
+sema_recv_passed := fn(e : ptr(Expr), sp : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
+  mut bn := base_type_name(src, sp.s, sp.n)
+  mut ts := sp.s
+  mut tn := sp.n
+  ## a brand is held as its base
+  un := sema_brand_underlying(decls, rt::vec_len(deref(decls)), src, bn.s, bn.n)
+  if un.n != 0 {
+    ts = un.s
+    tn = un.n
+    bn = base_type_name(src, un.s, un.n)
+  }
+  mut is_struct := false
+  mut is_enum := false
+  td : Option(usize) = sema_alloc_type_decl(decls, src, bn.s, bn.n)
+  match td {
+    Some(i) => {
+      k := deref(decl_get(decls, i)).kind
+      is_struct = k == lower_layout::DECL_KIND_STRUCT
+      is_enum = k == lower_layout::DECL_KIND_ENUM and not is_union_decl(decls, src, bn.s, bn.n)
+    }
+    None => {}
+  }
+  match deref(e) {
+    Expr::Var(_s, _n) => { is_struct or is_enum }
+    Expr::Field(base, _fs, _fl) => { is_struct and sema_is_var(base) and sema_struct_over_word(decls, src, ts, tn, a) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Slice
+      | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Is the struct `[s, s+n)` more than one word? A word-tier struct around a byte-layout one has no size yet
+## (`struct_words` panics on it), and is answered as one that is not.
+sema_struct_over_word := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : ptr(mut rt::Arena)) -> bool {
+  k := layout_kind(decls, src, s, n, deref(a))
+  if not layout_kind_is_byte(k) and not is_packed(decls, src, s, n) and std_struct_has_byte_layout(decls, src, s, n, deref(a)) { return false }
+  struct_words(decls, src, s, n, deref(a)) > 1
+}
+sema_is_var := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var(_s, _n) => { true }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Slice | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## The root variable of a receiver that is a variable or a chain of fields of structs held by value, else
+## `{0, 0}`: a pointer, an index or an `unchecked` on the way makes it another kind of place.
+sema_recv_root := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> VSpan {
+  match deref(e) {
+    Expr::Var(s, n) => { VSpan(s = s, n = n) }
+    Expr::Field(base, fs, fl) => {
+      sp : ir::TySpell = sema_spell_norm(sema_spell_child(base, locals, nloc, decls, src, a), decls, src)
+      if not sema_spell_text(sp) { return VSpan(s = 0, n = 0) }
+      bn := base_type_name(src, sp.s, sp.n)
+      sd : Option(usize) = sema_alloc_type_decl(decls, src, bn.s, bn.n)
+      match sd {
+        Some(i) => {
+          if deref(decl_get(decls, i)).kind == lower_layout::DECL_KIND_STRUCT { return sema_recv_root(base, decls, src, a, locals, nloc) }
+        }
+        None => {}
+      }
+      VSpan(s = 0, n = 0)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Slice
+      | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { VSpan(s = 0, n = 0) }
+  }
+}
+## Do two written types name the same declaration with the same type arguments? Each name is resolved from
+## where it is written, so two modules' types of one name differ, and a brand is no other brand and not its base.
+sema_spell_same_type := fn(x : ir::TySpell, y : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  if not sema_spell_text(x) or not sema_spell_text(y) { return false }
+  lower_layout::targ_same(decls, src, x.s, x.n, y.s, y.n)
+}
 ## #1913 / Functions §5.5 (FN-16) — which binding a call with `nargs` POSITIONAL arguments has, for a
 ## callee `d` with ONE allocator parameter `a` (the `ptr(… Arena)` parameter, the one spelling the
 ## driver's splice recognises), neither generic nor variadic. The written reading binds the i-th
@@ -10871,9 +11006,16 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
                     ## literal arm gives this compare a known tag it never had). `s_of` has no span for a
                     ## literal argument, so it is located at the call, where the unbound report put it.
                     if not kind_compat(av.kind, pt.kind) and not sema_arg_place_ptr_seam(av, pt) {
-                      mut asp := s_of(ga.e, a)
-                      if asp == 0 and not ast::span_is_synthetic(cs) { asp = cs }
-                      mark_failed(locals, mismatch_err(asp, 0))
+                      rr : RecvRef = sema_recv_ref(ga.e, cs, cl, ai, decls, src, a, locals, nloc)
+                      match rr {
+                        RrByAddress => {}
+                        RrImmutable(rs) => { mark_failed(locals, immutable_err(rs)) }
+                        RrNone => {
+                          mut asp := s_of(ga.e, a)
+                          if asp == 0 and not ast::span_is_synthetic(cs) { asp = cs }
+                          mark_failed(locals, mismatch_err(asp, 0))
+                        }
+                      }
                     }
                   }
                   Result::Err(e0) => { bad = true }
@@ -14703,10 +14845,17 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
                 if not ty_compat(ta, pt, src) and not sema_arg_place_ptr_seam(ta, pt) {
                   ## located at the call when the argument has no span (a literal), as the compare in
                   ## `expr_has_unbound` locates it
-                  if not bad {
-                    bad = true
-                    bad_span = s_of(ga.e, a)
-                    if bad_span == 0 and not ast::span_is_synthetic(qcs) { bad_span = qcs }
+                  rr : RecvRef = sema_recv_ref(ga.e, qcs, qcl, pidx, decls, src, a, locals, nloc)
+                  match rr {
+                    RrByAddress => {}
+                    RrImmutable(rs) => { return Result(Ty, CheckErr).Err(immutable_err(rs)) }
+                    RrNone => {
+                      if not bad {
+                        bad = true
+                        bad_span = s_of(ga.e, a)
+                        if bad_span == 0 and not ast::span_is_synthetic(qcs) { bad_span = qcs }
+                      }
+                    }
                   }
                 }
               }

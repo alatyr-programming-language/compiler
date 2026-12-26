@@ -29,11 +29,11 @@ field-layout eightbytexpath wide-then-narrowxslice-element
 # fixtures name the check in their `## expect: reject "type mismatch"` lines (#1153). #304 stays open
 # for what those fixtures do not cover; its scope is in the issue, not in this baseline.
 
-# ── GAP — the residual of #298 at the two remaining targets ─────────────────────────────────────
+# ── GAP — the residual of #298 at the one remaining target ──────────────────────────────────────
 # #303 landed the mutability check for a field, a bare element, a slice element and a global. A write to
-# the FIELD OF AN ELEMENT and a write THROUGH A POINTER are the two path shapes its fixtures do not name.
+# the FIELD OF AN ELEMENT is the path shape its fixtures do not name. A write THROUGH A POINTER to an
+# immutable receiver is named by `issue2276_mut_receiver_neg` and `issue2276_mut_field_receiver_neg`.
 place-check targetxcheck element-fieldximmutability
-place-check targetxcheck pointer-derefximmutability
 
 # ── ACCEPTED — an unresolved name in a path position ────────────────────────────────────────────
 # The unbound-name check resolves the ROOT of a path, so varying the path should not change its verdict,
