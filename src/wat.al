@@ -6933,7 +6933,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
               push_str(sb, "    (unreachable) (; unsupported: block-local declaration shadowing a module binding (#1502) ;)\n")
             }
             ## #2297 — one local per name: the declaration would write over the one it hides
-            if nested and lower::shadow::hides_live_local(decls, src, fn_head, ns, nl, lower::shadow::Inner.Local, true) {
+            if nested and lower::shadow::hides_live_local(decls, src, fn_head, ns, nl, lower::shadow::Inner.Local(v), true) {
               push_str(sb, "    (unreachable) (; unsupported: a block-local declaration hides a local that is still used (#2297) ;)\n")
             }
             ## #1692 — a write to a scalar `out`/`in out` parameter cannot reach the caller's place here.
@@ -7695,7 +7695,7 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
             ## RANGE `for i in lo..hi { … }`: `i` is a WASM local (name_local_index). i := lo; `(block (loop …))`
             ## exits (br_if 1) when i >= hi (SIGNED, x86 parity via setl); body; i += 1; `(br 0)` back-edge.
             ## null-ok: an iterable `For` has no upper bound and carries a null Expr link (ast.al)
-            fby := if unchecked bitcast(usize, fhi) == 0 { lower::shadow::Inner.Item } else { lower::shadow::Inner.Index }
+            fby := if unchecked bitcast(usize, fhi) == 0 { lower::shadow::Inner.Item(flo) } else { lower::shadow::Inner.Index }
             if lower::shadow::hides_live_local(decls, src, fn_head, fns, fnl, fby, true) {
               push_str(sb, "    (unreachable) (; unsupported: a `for` variable hides a local that is still used (#2297) ;)\n")
             }

@@ -14,22 +14,23 @@ stmt_next := ast::stmt_next
 local_type_span := ast::local_type_span
 stmt_same := ast::stmt_same
 (CSpan) := lower_ctx
+(base_type_name, struct_decl_of, enum_decl_of) := lower_layout
 
-## What declares the inner name: a declaration statement, the variable of a range `for` (an integer), or that of
-## a `for` over a collection.
-pub Inner := enum { Local, Index, Item }
+## What declares the inner name: a declaration statement with its initialiser, the variable of a range `for` (an
+## integer), or that of a `for` over the collection given.
+pub Inner := enum { Local(ptr(Expr)), Index, Item(ptr(Expr)) }
 
-## Does the declaration `[ns, ns+nl)` of the function whose statements are `body` hide a local or a parameter
-## that is read again once it is out of scope, or that has another type? `own_params`: the back end keeps a
-## parameter apart from the locals of its name (wasm), so a hidden one is safe unless its type is taken for
-## the local's, which happens to a local that is no integer.
+## Does the declaration `[ns, ns+nl)` of the function whose statements are `body` write over a value of an outer
+## local or parameter of its name that is read afterwards, or meet a pair of types that one place cannot hold
+## (`place_mixes`)? `own_params`: the back end keeps a parameter apart from the locals of its name (wasm).
 pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(ptr(mut Stmt)), ns : usize, nl : usize, by : Inner, own_params : bool) -> bool {
   if ast::span_is_synthetic(ns) { return false }
   ## `_ := v` binds nothing (Grammar §3.1)
   if nl == 1 and str_at((src + ns), 1) == "_" { return false }
   match by {
-    Inner::Local => { if not ast::assign_is_decl(src, ns, nl) { return false } }
-    Inner::Index | Inner::Item => {}
+    Inner::Local(_v) => { if not ast::assign_is_decl(src, ns, nl) { return false } }
+    Inner::Index => {}
+    Inner::Item(_c) => {}
   }
   mut d : usize = 0
   match fn_of_body(decls, body) { Some(x) => { d = x }; None => { return false } }
@@ -37,31 +38,395 @@ pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(pt
   tail := Option(ptr(Expr)).Some(dd.value)
   mut out : UfcsBind = UfcsBind.Outer
   match ufcs_scope_body(body, tail, ns, nl, src) { Some(x) => { out = x }; None => { return false } }
-  match out {
-    UfcsBind::Outer => {
-      if param_type(src, dd, ns, nl).n == 0 { return false }
-      if own_params { return not (same_type(src, dd, out, ns, nl, by) or inner_is_int(src, ns, nl, by)) }
-    }
-    UfcsBind::Typed(_s, _n) => {}
-    UfcsBind::Init(_v) => {}
-    UfcsBind::Unread => {}
-  }
-  if not same_type(src, dd, out, ns, nl, by) { return true }
-  looped := in_loop(body, ns, nl, src)
-  ## every later occurrence of the name in the text, asked for the binding it sees; the first one past the
+  if same_bind(out, UfcsBind.Outer) and params_type(src, dd.params_head, ns, nl).n == 0 { return false }
+  if place_mixes(HideWalk(src = src, body = body, tail = dd.value, d = ns, p = ns, n = nl), decls, dd, out, by, own_params) { return true }
+  if own_params and same_bind(out, UfcsBind.Outer) { return false }
+  ## every other occurrence of the name in the text, asked for the binding it sees; the first one past the
   ## function is in neither its statements nor its tail, and so are all that follow
   end := fn_text_end(decls, dd)
   mut p := dd.name_start + dd.name_len
   while p + nl <= end {
-    if p != ns and lower_ctx::streq(src, p, nl, ns, nl) and (p > ns or looped) {
-      match ufcs_scope_body(body, tail, p, nl, src) {
-        Some(b) => { if same_bind(b, out) and not ast::assign_is_decl(src, p, nl) { return true } }
-        None => {}
+    if p != ns and lower_ctx::streq(src, p, nl, ns, nl) {
+      w := HideWalk(src = src, body = body, tail = dd.value, d = ns, p = p, n = nl)
+      if sees(w, p, out) and not ast::assign_is_decl(src, p, nl) and not plain_store(src, p, nl) {
+        if address_kept(src, p) or read_after(w, out) { return true }
       }
     }
     p += 1
   }
   false
+}
+## The inner declaration `d` and one read `p` of the name it hides, `n` bytes long, in a function.
+HideWalk := struct { src : ptr(u8), body : Option(ptr(mut Stmt)), tail : ptr(Expr), d : usize, p : usize, n : usize }
+## What control does past the inner declaration, over a statement list that holds it: `hit`, it comes to the read
+## with the outer value written over; `out`, it leaves the list at the end with the value still written over;
+## `jump`, it may leave it by a `break` or a `continue` so.
+HideFlow := struct { hit : bool, out : bool, jump : bool }
+
+read_after := fn(w : HideWalk, out : UfcsBind) -> bool {
+  f := flow_list(w, w.body, out)
+  f.hit or (f.out and expr_holds(w, w.tail, w.p))
+}
+## Every step is taken on the safe side: what is not read as an end of the path goes on to the next statement.
+flow_list := fn(w : HideWalk, head : Option(ptr(mut Stmt)), out : UfcsBind) -> HideFlow {
+  mut f := HideFlow(hit = false, out = true, jump = false)
+  mut past := false
+  mut s := head
+  loop {
+    match s {
+      Some(sq) => {
+        nx := stmt_next(sq)
+        if not past {
+          if list_holds(w, s, w.d) and not list_holds(w, nx, w.d) {
+            f = flow_in(w, sq, out)
+            past = true
+          }
+        } else {
+          if list_holds(w, s, w.p) and not list_holds(w, nx, w.p) { f.hit = true }
+          f = flow_past(w, sq, out, f)
+        }
+        if past and (f.hit or not f.out) { return f }
+        s = nx
+      }
+      None => { break }
+    }
+  }
+  f
+}
+## `f` past the statement `sq`, which does not hold the declaration.
+flow_past := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind, f : HideFlow) -> HideFlow {
+  st : Stmt = deref(stmt_p(Stmt, sq))
+  match st {
+    Stmt::Assign(ans, anl, _v, _nx) => { HideFlow(hit = f.hit, out = f.out and not stores_whole(w, ans, anl, out), jump = f.jump) }
+    Stmt::Return => { HideFlow(hit = f.hit, out = false, jump = f.jump) }
+    Stmt::Break | Stmt::Continue => { HideFlow(hit = f.hit, out = false, jump = true) }
+    Stmt::While | Stmt::Loop | Stmt::For | Stmt::If | Stmt::Match | Stmt::Unchecked | Stmt::AllocWith
+      | Stmt::CompIf | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => { HideFlow(hit = f.hit, out = f.out, jump = true) }
+    Stmt::ExprStmt | Stmt::FieldAssign | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+      | Stmt::FieldPathAssign => { f }
+  }
+}
+## The same for the one statement that holds the declaration.
+flow_in := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind) -> HideFlow {
+  st : Stmt = deref(stmt_p(Stmt, sq))
+  match st {
+    Stmt::Assign(ans, _al, _v, _nx) => { if ans == w.d { return HideFlow(hit = false, out = true, jump = false) } }
+    Stmt::For(fs, _fl, _lo, _hi, b, _nx) => {
+      if fs == w.d { return HideFlow(hit = false, out = true, jump = false) }
+      if list_holds(w, b, w.d) { return flow_loop(w, b, out) }
+    }
+    Stmt::While(c, b, _nx) => {
+      if list_holds(w, b, w.d) {
+        mut f := flow_loop(w, b, out)
+        if expr_holds(w, c, w.p) { f.hit = true }
+        return f
+      }
+    }
+    Stmt::Loop(b, _nx) => { if list_holds(w, b, w.d) { return flow_loop(w, b, out) } }
+    Stmt::CompFor(_cs, _cl, _ci, b, _nx) => { if list_holds(w, b, w.d) { return flow_loop(w, b, out) } }
+    Stmt::CompForRange(_rs, _rl, _lo, _hi, b, _nx) => { if list_holds(w, b, w.d) { return flow_loop(w, b, out) } }
+    Stmt::If(_c, t, e, _nx) => {
+      if list_holds(w, t, w.d) { return flow_list(w, t, out) }
+      if list_holds(w, e, w.d) { return flow_list(w, e, out) }
+    }
+    Stmt::CompIf(_c, t, e, _nx) => {
+      if list_holds(w, t, w.d) { return flow_list(w, t, out) }
+      if list_holds(w, e, w.d) { return flow_list(w, e, out) }
+    }
+    Stmt::Unchecked(b, _nx) => { if list_holds(w, b, w.d) { return flow_list(w, b, out) } }
+    Stmt::AllocWith(_ae, b, _nx) => { if list_holds(w, b, w.d) { return flow_list(w, b, out) } }
+    Stmt::Match(_sc, ah, _nx) => { return flow_arms(w, sq, ah, out) }
+    Stmt::CompMatch(_sc, ah, _nx) => { return flow_arms(w, sq, ah, out) }
+    Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+      | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::ExprStmt => {}
+  }
+  flow_expr(w, sq)
+}
+## The declaration is in an expression of the statement: a read anywhere in it may follow.
+flow_expr := fn(w : HideWalk, sq : ptr(mut Stmt)) -> HideFlow {
+  h := list_holds(w, Option(ptr(mut Stmt)).Some(sq), w.p) and not list_holds(w, stmt_next(sq), w.p)
+  HideFlow(hit = h, out = true, jump = true)
+}
+## The body `b` of a loop: what comes back to its top reads what the body reads before it writes the name again.
+flow_loop := fn(w : HideWalk, b : Option(ptr(mut Stmt)), out : UfcsBind) -> HideFlow {
+  f := flow_list(w, b, out)
+  back := f.out or f.jump
+  HideFlow(hit = f.hit or back and read_first(w, b, out), out = true, jump = f.jump)
+}
+read_first := fn(w : HideWalk, b : Option(ptr(mut Stmt)), out : UfcsBind) -> bool {
+  mut s := b
+  loop {
+    match s {
+      Some(sq) => {
+        nx := stmt_next(sq)
+        if not list_holds(w, s, w.p) { return false }
+        if not list_holds(w, nx, w.p) { return true }
+        st : Stmt = deref(stmt_p(Stmt, sq))
+        match st {
+          Stmt::Assign(ans, anl, _v, _nx) => {
+            if stores_whole(w, ans, anl, out) { return false }
+            if lower_ctx::streq(w.src, ans, anl, w.p, w.n) and ast::assign_is_decl(w.src, ans, anl) { return false }
+          }
+          Stmt::While | Stmt::Loop | Stmt::For | Stmt::If | Stmt::Match | Stmt::Unchecked | Stmt::AllocWith
+            | Stmt::CompIf | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch | Stmt::Return | Stmt::Break
+            | Stmt::Continue | Stmt::ExprStmt | Stmt::FieldAssign | Stmt::DerefAssign | Stmt::IndexAssign
+            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign => {}
+        }
+        s = nx
+      }
+      None => { break }
+    }
+  }
+  false
+}
+flow_arms := fn(w : HideWalk, sq : ptr(mut Stmt), ah : Option(ptr(mut Arm)), out : UfcsBind) -> HideFlow {
+  mut m := ah
+  loop {
+    match m {
+      Some(mq) => {
+        am := deref(arm_p(mq))
+        if list_holds(w, am.body_stmts, w.d) {
+          mut f := flow_list(w, am.body_stmts, out)
+          if f.out and expr_holds(w, am.body, w.p) { f.hit = true }
+          return f
+        }
+        m = am.next
+      }
+      None => { break }
+    }
+  }
+  flow_expr(w, sq)
+}
+list_holds := fn(w : HideWalk, b : Option(ptr(mut Stmt)), at : usize) -> bool { ufcs_found(ufcs_scope_stmts(b, at, w.n, UfcsBind.Outer, w.src)) }
+expr_holds := fn(w : HideWalk, e : ptr(Expr), at : usize) -> bool { ufcs_found(ufcs_scope_expr(e, at, w.n, UfcsBind.Outer, w.src)) }
+## Does the occurrence at `at` see the binding `out`?
+sees := fn(w : HideWalk, at : usize, out : UfcsBind) -> bool {
+  match ufcs_scope_body(w.body, Option(ptr(Expr)).Some(w.tail), at, w.n, w.src) {
+    Some(b) => { same_bind(b, out) }
+    None => { false }
+  }
+}
+## Is `[s, s+n)` the target of an assignment `k = v` of the whole outer binding?
+stores_whole := fn(w : HideWalk, s : usize, n : usize, out : UfcsBind) -> bool {
+  lower_ctx::streq(w.src, s, n, w.p, w.n) and plain_store(w.src, s, n) and sees(w, s, out)
+}
+plain_store := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  op := ast::compound_assign_op_at(src, s, n)
+  op.len == 0 and ast::assign_is_reassign(src, s, n)
+}
+## Is the address of the name at `p` bound to a name (`q := ptr(k)`)? A read through it is no occurrence of `k`.
+address_kept := fn(src : ptr(u8), p : usize) -> bool {
+  mut b := back_ws(src, p)
+  if b >= 3 and str_at((src + b - 3), 3) == "mut" { b = back_ws(src, b - 3) }
+  if b < 4 or str_at((src + b - 4), 4) != "ptr(" { return false }
+  b = back_ws(src, b - 4)
+  b > 0 and str_at((src + b - 1), 1) == "="
+}
+back_ws := fn(src : ptr(u8), p : usize) -> usize {
+  mut b := p
+  while b > 0 and (str_at((src + b - 1), 1) == " " or str_at((src + b - 1), 1) == "\n" or str_at((src + b - 1), 1) == "\t") { b -= 1 }
+  b
+}
+
+## What a place holds: a float; an integer narrower than a word; a `bool`; another scalar of one word; an
+## aggregate; or a type that is not read here.
+Held := enum { Float, Narrow, Bool, Word, Agg, Unread }
+## Do the hidden binding `out` and the inner one, in one place, give a wrong value even where the hidden one is not
+## read again? The back ends find a name's type by its text, and a parameter before a local, so either is read as
+## the other: an element or an index of a `for` as the parameter it hides, a narrow integer as a float.
+place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind, by : Inner, own_params : bool) -> bool {
+  k := HideTypes(w = at, decls = decls, params = d.params_head, ms = d.mod_start, ml = d.mod_len)
+  it := inner_type(k, by)
+  param := same_bind(out, UfcsBind.Outer)
+  match by {
+    Inner::Index => { if param { return true } }
+    Inner::Item(_c) => { if param { return own_params or not is_struct(k, it) } }
+    Inner::Local(_v) => {}
+  }
+  o := held_of_bind(k, out, bind_type(k, out, at.d, 0))
+  i := held_of_inner(k, by, it)
+  if o == Held.Float { return is_index(by) or i == Held.Narrow or i == Held.Unread }
+  o == Held.Unread and i == Held.Narrow
+}
+is_index := fn(by : Inner) -> bool { match by { Inner::Index => { true }; Inner::Local(_v) => { false }; Inner::Item(_c) => { false } } }
+is_struct := fn(k : HideTypes, t : CSpan) -> bool {
+  if t.n == 0 { return false }
+  b := base_type_name(k.w.src, t.s, t.n)
+  struct_decl_of(k.decls, k.w.src, b.s, b.n) >= 0
+}
+## Where the type of a name is read: the walk, the declarations, the parameters of the function and its module.
+HideTypes := struct { w : HideWalk, decls : ptr(rt::Vec), params : Option(ptr(mut Param)), ms : usize, ml : usize }
+## The type the declaration writes, or the one its initialiser is read to have; 0/0 when neither is read.
+inner_type := fn(k : HideTypes, by : Inner) -> CSpan {
+  match by {
+    Inner::Local(v) => {
+      t := local_type_span(k.w.src, k.w.d, k.w.n)
+      if t.n != 0 { return CSpan(s = t.s, n = t.n) }
+      expr_type(k, v, 0)
+    }
+    Inner::Index => { CSpan(s = 0, n = 0) }
+    Inner::Item(c) => { elem_type(k, expr_type(k, c, 0)) }
+  }
+}
+held_of_inner := fn(k : HideTypes, by : Inner, t : CSpan) -> Held {
+  if t.n != 0 { return held_of_type(k, t, 0) }
+  match by {
+    Inner::Local(v) => { held_of_literal(v) }
+    Inner::Index => { Held.Word }
+    Inner::Item(c) => {
+      match deref(c) {
+        Expr::ArrayLit(_n, h) => { match h { Some(hq) => { x := deref(ast::arg_p(hq)); held_of_expr(k, x.e) }; None => { Held.Unread } } }
+        Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::Bin | Expr::Unchecked | Expr::Bitcast | Expr::Call
+          | Expr::StructLit | Expr::EnumLit | Expr::Var | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref
+          | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { Held.Unread }
+      }
+    }
+  }
+}
+held_of_bind := fn(k : HideTypes, b : UfcsBind, t : CSpan) -> Held {
+  if t.n != 0 { return held_of_type(k, t, 0) }
+  match b {
+    UfcsBind::Init(v) => { held_of_literal(v) }
+    UfcsBind::Outer => { Held.Unread }
+    UfcsBind::Typed(_s, _n) => { Held.Unread }
+    UfcsBind::Unread => { Held.Unread }
+  }
+}
+held_of_expr := fn(k : HideTypes, e : ptr(Expr)) -> Held {
+  t := expr_type(k, e, 0)
+  if t.n != 0 { return held_of_type(k, t, 0) }
+  held_of_literal(e)
+}
+## The kind of an expression that spells no type.
+held_of_literal := fn(e : ptr(Expr)) -> Held {
+  match deref(e) {
+    Expr::FloatLit => { Held.Float }
+    Expr::BoolLit => { Held.Bool }
+    Expr::Num | Expr::AddrOf | Expr::Lambda | Expr::FnRef => { Held.Word }
+    Expr::StrLit | Expr::ArrayLit | Expr::StructLit | Expr::EnumLit | Expr::Slice => { Held.Agg }
+    Expr::Bin(op, l, r) => {
+      if lower_layout::ex_is_cmp_op(op) { return Held.Bool }
+      x := held_of_literal(l)
+      if x == Held.Float { return x }
+      held_of_literal(r)
+    }
+    Expr::Unchecked(x) => { held_of_literal(x) }
+    Expr::If(_c, t, _f) => { held_of_literal(t) }
+    Expr::Bitcast | Expr::Call | Expr::Var | Expr::Match | Expr::Field | Expr::Deref | Expr::Index | Expr::Try
+      | Expr::CompField | Expr::Loop => { Held.Unread }
+  }
+}
+held_of_type := fn(k : HideTypes, t : CSpan, depth : usize) -> Held {
+  if t.n == 0 or depth > 8 { return Held.Unread }
+  b := base_type_name(k.w.src, t.s, t.n)
+  nm := str_at((k.w.src + b.s), b.n)
+  if nm == "f64" or nm == "f32" { return Held.Float }
+  if nm == "bool" { return Held.Bool }
+  if nm == "u64" or nm == "i64" or nm == "usize" or nm == "isize" or nm == "ptr" or nm == "fn" { return Held.Word }
+  if lower_layout::scalar_name_is_int_conv(nm) or nm == "char" { return Held.Narrow }
+  if nm == "str" or b.n == 0 or str_at((k.w.src + t.s), 1) == "[" { return Held.Agg }
+  u := lower_layout::brand_underlying(k.decls, k.w.src, b.s, b.n)
+  if u.n != 0 { return held_of_type(k, CSpan(s = u.s, n = u.n), depth + 1) }
+  if struct_decl_of(k.decls, k.w.src, b.s, b.n) >= 0 or enum_decl_of(k.decls, k.w.src, b.s, b.n) >= 0 { return Held.Agg }
+  Held.Unread
+}
+## The type of the binding `b` of the name at `at`, as text.
+bind_type := fn(k : HideTypes, b : UfcsBind, at : usize, depth : usize) -> CSpan {
+  match b {
+    UfcsBind::Outer => { params_type(k.w.src, k.params, at, k.w.n) }
+    UfcsBind::Typed(s, n) => { CSpan(s = s, n = n) }
+    UfcsBind::Init(v) => { expr_type(k, v, depth + 1) }
+    UfcsBind::Unread => { CSpan(s = 0, n = 0) }
+  }
+}
+## The type of `e` as text, where a declaration writes it; else 0/0.
+expr_type := fn(k : HideTypes, e : ptr(Expr), depth : usize) -> CSpan {
+  src := k.w.src
+  none := CSpan(s = 0, n = 0)
+  if depth > 8 { return none }
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if ast::span_is_synthetic(s) { return none }
+      match ufcs_scope_body(k.w.body, Option(ptr(Expr)).Some(k.w.tail), s, n, src) {
+        Some(b) => {
+          if same_bind(b, UfcsBind.Outer) { return params_type(src, k.params, s, n) }
+          bind_type(k, b, s, depth)
+        }
+        None => { none }
+      }
+    }
+    Expr::StructLit(s, n, _k, _h) => { CSpan(s = s, n = n) }
+    Expr::EnumLit(s, n, _vs, _vn, _k, _h) => { CSpan(s = s, n = n) }
+    Expr::Call(s, n, _k, _h) => { call_type(k, s, n) }
+    Expr::Bitcast(_x, s, n) => { CSpan(s = s, n = n) }
+    Expr::Unchecked(x) => { expr_type(k, x, depth + 1) }
+    Expr::If(_c, t, _f) => { expr_type(k, t, depth + 1) }
+    Expr::Bin(op, l, r) => {
+      if lower_layout::ex_is_cmp_op(op) { return none }
+      t := expr_type(k, l, depth + 1)
+      if t.n != 0 { return t }
+      expr_type(k, r, depth + 1)
+    }
+    Expr::Field(b, s, n) => { field_type(k, expr_type(k, b, depth + 1), s, n) }
+    Expr::Index(b, _i) => { elem_type(k, expr_type(k, b, depth + 1)) }
+    Expr::Deref(b) => {
+      t := expr_type(k, b, depth + 1)
+      if t.n == 0 { return none }
+      h := base_type_name(src, t.s, t.n)
+      if str_at((src + h.s), h.n) != "ptr" { return none }
+      p := lower_layout::typearg_at(src, h.s, h.n, 0)
+      CSpan(s = p.s, n = p.n)
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::Match | Expr::AddrOf | Expr::ArrayLit
+      | Expr::Try | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { none }
+  }
+}
+## The type a call gives: the one a conversion names, or the declared result of a function that is not generic.
+call_type := fn(k : HideTypes, s : usize, n : usize) -> CSpan {
+  src := k.w.src
+  nm := str_at((src + s), n)
+  if lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "char" or nm == "bool" { return CSpan(s = s, n = n) }
+  if lower_layout::brand_underlying(k.decls, src, s, n).n != 0 { return CSpan(s = s, n = n) }
+  c := resolve_callee_idx(k.decls, src, s, n, k.ms, k.ml)
+  if c < 0 { return CSpan(s = 0, n = 0) }
+  d := deref(lower_ctx::decl_get(k.decls, usize(c)))
+  if d.is_generic { return CSpan(s = 0, n = 0) }
+  CSpan(s = d.ret_ts, n = d.ret_tl)
+}
+## The declared type of the field `[s, s+n)` of the struct `t`.
+field_type := fn(k : HideTypes, t : CSpan, s : usize, n : usize) -> CSpan {
+  src := k.w.src
+  if t.n == 0 { return t }
+  p := lower_layout::type_behind_ptrs(src, t.s, t.n)
+  h := base_type_name(src, p.s, p.n)
+  i := struct_decl_of(k.decls, src, h.s, h.n)
+  if i < 0 { return CSpan(s = 0, n = 0) }
+  d := deref(lower_ctx::decl_get(k.decls, usize(i)))
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        if lower_ctx::streq(src, fd.ns, fd.nl, s, n) { return CSpan(s = fd.ts, n = fd.tl) }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  CSpan(s = 0, n = 0)
+}
+## The element type of the array or slice type `t`.
+elem_type := fn(k : HideTypes, t : CSpan) -> CSpan {
+  src := k.w.src
+  if t.n == 0 { return t }
+  if str_at((src + t.s), 1) == "[" {
+    e := lower_layout::targ_arr_elem(src, t.s, t.n)
+    return CSpan(s = e.s, n = e.n)
+  }
+  h := base_type_name(src, t.s, t.n)
+  if str_at((src + h.s), h.n) != "Slice" { return CSpan(s = 0, n = 0) }
+  p := lower_layout::typearg_at(src, h.s, h.n, 0)
+  CSpan(s = p.s, n = p.n)
 }
 ## The index of the function whose statement list is `body`.
 fn_of_body := fn(decls : ptr(rt::Vec), body : Option(ptr(mut Stmt))) -> Option(usize) {
@@ -80,8 +445,8 @@ fn_text_end := fn(decls : ptr(rt::Vec), d : Decl) -> usize {
   }
   end
 }
-param_type := fn(src : ptr(u8), d : Decl, ns : usize, nl : usize) -> CSpan {
-  mut p := d.params_head
+params_type := fn(src : ptr(u8), head : Option(ptr(mut Param)), ns : usize, nl : usize) -> CSpan {
+  mut p := head
   loop {
     match p {
       Some(pq) => {
@@ -94,36 +459,6 @@ param_type := fn(src : ptr(u8), d : Decl, ns : usize, nl : usize) -> CSpan {
   }
   CSpan(s = 0, n = 0)
 }
-## Is the hidden binding `out` written with the type the declaration `[ns, ns+nl)` is? The type of an
-## initialiser or of an element is not worked out: it is taken for another one.
-same_type := fn(src : ptr(u8), d : Decl, out : UfcsBind, ns : usize, nl : usize, by : Inner) -> bool {
-  mut o := CSpan(s = 0, n = 0)
-  match out {
-    UfcsBind::Outer => { o = param_type(src, d, ns, nl) }
-    UfcsBind::Typed(ts, tn) => { o = CSpan(s = ts, n = tn) }
-    UfcsBind::Init(_v) => {}
-    UfcsBind::Unread => {}
-  }
-  if o.n == 0 { return false }
-  match by {
-    Inner::Local => {
-      t := local_type_span(src, ns, nl)
-      t.n != 0 and lower_ctx::streq(src, t.s, t.n, o.s, o.n)
-    }
-    Inner::Index => { lower_layout::scalar_name_is_int_conv(str_at((src + o.s), o.n)) }
-    Inner::Item => { false }
-  }
-}
-inner_is_int := fn(src : ptr(u8), ns : usize, nl : usize, by : Inner) -> bool {
-  match by {
-    Inner::Local => {
-      t := local_type_span(src, ns, nl)
-      t.n != 0 and lower_layout::scalar_name_is_int_conv(str_at((src + t.s), t.n))
-    }
-    Inner::Index => { true }
-    Inner::Item => { false }
-  }
-}
 same_bind := fn(x : UfcsBind, y : UfcsBind) -> bool {
   match x {
     UfcsBind::Outer => { match y { UfcsBind::Outer => { true }; UfcsBind::Typed(_s, _n) => { false }; UfcsBind::Init(_v) => { false }; UfcsBind::Unread => { false } } }
@@ -131,50 +466,4 @@ same_bind := fn(x : UfcsBind, y : UfcsBind) -> bool {
     UfcsBind::Init(xv) => { match y { UfcsBind::Init(yv) => { xv == yv }; UfcsBind::Outer => { false }; UfcsBind::Typed(_s, _n) => { false }; UfcsBind::Unread => { false } } }
     UfcsBind::Unread => { match y { UfcsBind::Unread => { true }; UfcsBind::Outer => { false }; UfcsBind::Typed(_s, _n) => { false }; UfcsBind::Init(_v) => { false } } }
   }
-}
-## Is the declaration `[ns, ns+nl)` in the body of a loop statement of the list `head`? A loop inside an
-## expression is taken for none.
-in_loop := fn(head : Option(ptr(mut Stmt)), ns : usize, nl : usize, src : ptr(u8)) -> bool {
-  mut s := head
-  loop {
-    match s {
-      Some(sq) => {
-        match deref(stmt_p(Stmt, sq)) {
-          Stmt::While(_c, b, _nx) => { if holds(b, ns, nl, src) { return true } }
-          Stmt::Loop(b, _nx) => { if holds(b, ns, nl, src) { return true } }
-          Stmt::For(_fs, _fl, _lo, _hi, b, _nx) => { if holds(b, ns, nl, src) { return true } }
-          Stmt::If(_c, t, e, _nx) => { if in_loop(t, ns, nl, src) or in_loop(e, ns, nl, src) { return true } }
-          Stmt::CompIf(_c, t, e, _nx) => { if in_loop(t, ns, nl, src) or in_loop(e, ns, nl, src) { return true } }
-          Stmt::CompFor(_cs, _cl, _ci, b, _nx) => { if holds(b, ns, nl, src) { return true } }
-          Stmt::CompForRange(_rs, _rl, _lo, _hi, b, _nx) => { if holds(b, ns, nl, src) { return true } }
-          Stmt::Unchecked(b, _nx) => { if in_loop(b, ns, nl, src) { return true } }
-          Stmt::AllocWith(_ae, b, _nx) => { if in_loop(b, ns, nl, src) { return true } }
-          Stmt::Match(_sc, ah, _nx) => { if arms_in_loop(ah, ns, nl, src) { return true } }
-          Stmt::CompMatch(_sc, ah, _nx) => { if arms_in_loop(ah, ns, nl, src) { return true } }
-          Stmt::Assign | Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign
-            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::ExprStmt => {}
-        }
-        s = stmt_next(sq)
-      }
-      None => { break }
-    }
-  }
-  false
-}
-arms_in_loop := fn(head : Option(ptr(mut Arm)), ns : usize, nl : usize, src : ptr(u8)) -> bool {
-  mut m := head
-  loop {
-    match m {
-      Some(mq) => {
-        am := deref(arm_p(mq))
-        if in_loop(am.body_stmts, ns, nl, src) { return true }
-        m = am.next
-      }
-      None => { break }
-    }
-  }
-  false
-}
-holds := fn(b : Option(ptr(mut Stmt)), ns : usize, nl : usize, src : ptr(u8)) -> bool {
-  ufcs_found(ufcs_scope_stmts(b, ns, nl, UfcsBind.Outer, src))
 }

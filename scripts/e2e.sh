@@ -2602,7 +2602,33 @@ pub run := fn(x : u64) -> u64 { mut s : u64 = 0
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
 EOF
-  held_program issue2382_after_dots_slice 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+  held_program issue2382_after_dots_slice 15 x86_64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_slice_twins 133 aarch64 riscv64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_slice_wasm 134 wasm <<'EOF'
 @@ geo.al
 f := fn(x : u64) -> u64 { x + 10 }
 @@ lib.al
@@ -2660,10 +2686,121 @@ pub run := fn(x : u64) -> u64 { h : f64 = 1.5
 @@ main.al
 main := fn() -> u64 { geo::child::run(1) }
 EOF
+  held_program issue2382_outer_alias 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { f(x) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_slice 15 x86_64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_slice_twins 133 aarch64 riscv64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_slice_wasm 134 wasm <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_in_literal 15 x86_64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+S := struct { a : u64 }
+pub run := fn(x : u64) -> u64 { s := S(a = f(x))
+  s.a }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_in_literal_twins 133 aarch64 riscv64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+S := struct { a : u64 }
+pub run := fn(x : u64) -> u64 { s := S(a = f(x))
+  s.a }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_in_literal_wasm 134 wasm <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+S := struct { a : u64 }
+pub run := fn(x : u64) -> u64 { s := S(a = f(x))
+  s.a }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_reexport 110 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ h.al
+pub h7 := other::f
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { h : f64 = 2.0
+  if h == 3.0 { return 99 }
+  f(x) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
 }
 ## #2297 (Declarations §6.1): an inner declaration hides the outer name inside its own scope only. In a function
 ## the shared IR does not build for them (it holds a float), the twins trap at the inner declaration (133, wasm
-## 134) when the hidden local is still used or has another type; the last three rows hide one harmlessly.
+## 134) where one place for the two gives a wrong value: the hidden local is read again with the inner value in
+## it, or either is read as the other's type. The rows that answer 42 everywhere hide one harmlessly.
 issue2297_inner_local_of_other_type_held_test() {
   held_program issue2297_if 42 x86_64 <<'EOF'
 main := fn() -> u64 {
@@ -2940,6 +3077,198 @@ f := fn(k : u64, g : f64) -> u64 {
   if g == 2.0 { x } else { 1 }
 }
 main := fn() -> u64 { f(2, 2.0) }
+EOF
+  held_program issue2297_item_over_parameter 42 x86_64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [u64; 2] = [40, 2]
+  for k in xs { x += k }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_item_over_parameter_twins 133 aarch64 riscv64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [u64; 2] = [40, 2]
+  for k in xs { x += k }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_item_over_parameter_wasm 134 wasm <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [u64; 2] = [40, 2]
+  for k in xs { x += k }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_bool_item_over_parameter 42 x86_64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [bool; 2] = [false, true]
+  for k in xs { if k { x += 40 } else { x += 2 } }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_bool_item_over_parameter_twins 133 aarch64 riscv64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [bool; 2] = [false, true]
+  for k in xs { if k { x += 40 } else { x += 2 } }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_bool_item_over_parameter_wasm 134 wasm <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [bool; 2] = [false, true]
+  for k in xs { if k { x += 40 } else { x += 2 } }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_struct_item_over_parameter 42 x86_64 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [S; 2] = [S(a = 30, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_struct_item_over_parameter_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [S; 2] = [S(a = 30, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_index_over_parameter 42 x86_64 <<'EOF'
+run := fn(k : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  for k in 0..4 { x += u64(k) * 7 }
+  x
+}
+main := fn() -> u64 { run(false) }
+EOF
+  held_program issue2297_index_over_parameter_twins 133 aarch64 riscv64 <<'EOF'
+run := fn(k : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  for k in 0..4 { x += u64(k) * 7 }
+  x
+}
+main := fn() -> u64 { run(false) }
+EOF
+  held_program issue2297_index_over_parameter_wasm 134 wasm <<'EOF'
+run := fn(k : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  for k in 0..4 { x += u64(k) * 7 }
+  x
+}
+main := fn() -> u64 { run(false) }
+EOF
+  held_program issue2297_index_over_float 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { for k in 0..4 { x += u64(k) * 7 } }
+  x
+}
+EOF
+  held_program issue2297_index_over_float_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { for k in 0..4 { x += u64(k) * 7 } }
+  x
+}
+EOF
+  held_program issue2297_index_over_float_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { for k in 0..4 { x += u64(k) * 7 } }
+  x
+}
+EOF
+  held_program issue2297_narrow_over_float 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { k : i32 = -42
+   x = u64(0 - k) }
+  x
+}
+EOF
+  held_program issue2297_narrow_over_float_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { k : i32 = -42
+   x = u64(0 - k) }
+  x
+}
+EOF
+  held_program issue2297_narrow_over_float_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { k : i32 = -42
+   x = u64(0 - k) }
+  x
+}
+EOF
+  held_program issue2297_written_before_read 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut k : u64 = 2
+  mut x : u64 = k
+  if f == 2.0 { k : u64 = 30
+   x += k }
+  k = 10
+  x + k
+}
+EOF
+  held_program issue2297_returns_from_the_block 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+run := fn(c : u64) -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  if c == 1 { k : u64 = 40
+   return k }
+  if f == 2.0 { k } else { 1 }
+}
+main := fn() -> u64 { run(1) + run(0) }
 EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.

@@ -6725,7 +6725,7 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
               push_str(sb, "  ebreak # unsupported: block-local declaration shadowing a module binding (#1502)\n")
             }
             ## #2297 — one frame slot per name: the declaration would write over the local it hides
-            if (not stmt_same(list_head, body_head)) and lower::shadow::hides_live_local(decls, src, body_head, ns, nl, lower::shadow::Inner.Local, false) {
+            if (not stmt_same(list_head, body_head)) and lower::shadow::hides_live_local(decls, src, body_head, ns, nl, lower::shadow::Inner.Local(v), false) {
               push_str(sb, "  ebreak # unsupported: a block-local declaration hides a local that is still used (#2297)\n")
             }
             isslit := expr_is_struct_lit(v)
@@ -7661,7 +7661,7 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
             ## RANGE `for i in lo..hi { … }`: `i` lives at its frame slot (rv_local_off). i := lo; loop while
             ## i < hi (SIGNED, x86 parity via setl); body; i += 1; back-edge.
             ## null-ok: an iterable `For` has no upper bound and carries a null Expr link (ast.al)
-            fby := if unchecked bitcast(usize, fhi) == 0 { lower::shadow::Inner.Item } else { lower::shadow::Inner.Index }
+            fby := if unchecked bitcast(usize, fhi) == 0 { lower::shadow::Inner.Item(flo) } else { lower::shadow::Inner.Index }
             if lower::shadow::hides_live_local(decls, src, body_head, fns, fnl, fby, false) {
               push_str(sb, "  ebreak # unsupported: a `for` variable hides a local that is still used (#2297)\n")
             }
