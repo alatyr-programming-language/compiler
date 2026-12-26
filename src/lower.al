@@ -36264,19 +36264,50 @@ x86_call_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   ## its definition carries (`emit_overload_def_suffix`).
   x86_def_label(src, d) and not callee_is_abi_c(src, d.name_start, d.name_len)
 }
+## The guard of generic `gd` for the instance at the written type arguments: 1 admitted, 0 absent, -1 not folded.
+pub inst_guard_fold := fn(gd : Decl, decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, a : rt::Arena) -> i64 {
+  ## collect up to the FIRST THREE type-PARAMETERS (params whose type spelling is `type`), each bound
+  ## to the instance's concrete type slot (`ts/tl`, `ts2/tl2`, `ts3/tl3`) — so a guard over the
+  ## 2nd/3rd type-param (`when size(V) <= 8`) folds against the correct instance type.
+  mut gtn_s := 0
+  mut gtn_l := 0
+  mut gtn2_s := 0
+  mut gtn2_l := 0
+  mut gtn3_s := 0
+  mut gtn3_l := 0
+  mut gdpp := gd.params_head
+  loop {
+    match gdpp {
+      Some(gdppq) => {
+        gpm := deref(param_p(gdppq))
+        if str_at((src + gpm.ts), gpm.tl) == "type" {
+          if gtn_l == 0 { gtn_s = gpm.ns; gtn_l = gpm.nl }
+          else if gtn2_l == 0 { gtn2_s = gpm.ns; gtn2_l = gpm.nl }
+          else if gtn3_l == 0 { gtn3_s = gpm.ns; gtn3_l = gpm.nl }
+        }
+        gdpp = gpm.next
+      }
+      None => { break }
+    }
+  }
+  gtp := GuardTP(gp_s = gtn_s, gp_l = gtn_l, its = ts, itl = tl,
+                 gp2_s = gtn2_s, gp2_l = gtn2_l, its2 = ts2, itl2 = tl2,
+                 gp3_s = gtn3_s, gp3_l = gtn3_l, its3 = ts3, itl3 = tl3)
+  guard_fold_inst(gd.when_cond, ptr(gtp), decls, src, a)
+}
 ## IR-40 (#1786): whether the instance of generic declaration `gi` at the written type arguments is
 ## one `emit_program` defines under `emit_generic_label`, so its label is reachable: mono's list holds
-## it (`add_inst`'s own text equality), its declaration carries no `when` guard that could drop it, and
+## it (`add_inst`'s own text equality), its `when` guard does not drop it (`inst_guard_fold`), and
 ## it is neither foreign nor naked. `allow_overload` says who asks. A call site (`sx_call`,
 ## `allow_overload = false`) needs the BARE instance label: a member of a generic overload set carries
 ## `emit_generic_sig_suffix` (#472) instead, which the call names only from the member overload
 ## resolution chose, so it is declined and the calling function stays legacy. The selector defining the
 ## body (`x86_isel_try_inst`, `allow_overload = true`) writes that same suffix from the `Decl`
 ## (`sx_fn`'s `SlInst`, #1994 slice 5), so it takes the member too. Anything else is declined.
-x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, allow_overload : bool) -> bool {
+x86_inst_label_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, allow_overload : bool, a : rt::Arena) -> bool {
   d := deref(lower_ctx::decl_get(decls, gi))
   if not d.is_fn or not d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
-  if ir::expr_present(d.when_cond) { return false }
+  if ir::expr_present(d.when_cond) and inst_guard_fold(d, decls, src, ts, tl, ts2, tl2, ts3, tl3, a) == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if not allow_overload and generic_overload_set_count(decls, src, d.name_start, d.name_len, d.mod_start, d.mod_len) >= 2 { return false }
   if fn_is_naked(src, d.name_start, d.name_len) or callee_is_abi_c(src, d.name_start, d.name_len) { return false }
@@ -37203,34 +37234,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
     ## tree is byte-identical → the TOOL-1 fixpoint holds.
     mut g_ok := true
     if unchecked bitcast(usize, gd.when_cond) != 0 {
-      ## collect up to the FIRST THREE type-PARAMETERS (params whose type spelling is `type`), each bound
-      ## to the instance's concrete type slot (`e.ts/tl`, `e.ts2/tl2`, `e.ts3/tl3`) — so a guard over the
-      ## 2nd/3rd type-param (`when size(V) <= 8`) folds against the correct instance type.
-      mut gtn_s := 0
-      mut gtn_l := 0
-      mut gtn2_s := 0
-      mut gtn2_l := 0
-      mut gtn3_s := 0
-      mut gtn3_l := 0
-      mut gdpp := gd.params_head
-      loop {
-        match gdpp {
-          Some(gdppq) => {
-            gpm := deref(param_p(gdppq))
-            if str_at((src + gpm.ts), gpm.tl) == "type" {
-              if gtn_l == 0 { gtn_s = gpm.ns; gtn_l = gpm.nl }
-              else if gtn2_l == 0 { gtn2_s = gpm.ns; gtn2_l = gpm.nl }
-              else if gtn3_l == 0 { gtn3_s = gpm.ns; gtn3_l = gpm.nl }
-            }
-            gdpp = gpm.next
-          }
-          None => { break }
-        }
-      }
-      gtp := GuardTP(gp_s = gtn_s, gp_l = gtn_l, its = e.ts, itl = e.tl,
-                     gp2_s = gtn2_s, gp2_l = gtn2_l, its2 = e.ts2, itl2 = e.tl2,
-                     gp3_s = gtn3_s, gp3_l = gtn3_l, its3 = e.ts3, itl3 = e.tl3)
-      if guard_fold_inst(gd.when_cond, ptr(gtp), decls, src, a) == 0 { g_ok = false }
+      if inst_guard_fold(gd, decls, src, e.ts, e.tl, e.ts2, e.tl2, e.ts3, e.tl3, a) == 0 { g_ok = false }
     }
     ## The instance collector intentionally runs before DCE so it can discover nested generic calls.
     ## In a library, however, it also sees bodies that are not roots (notably an excluded `main`), so

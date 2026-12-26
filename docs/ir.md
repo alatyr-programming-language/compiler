@@ -640,7 +640,9 @@ type arguments are inferred rather than written`), and each argument is a writte
 caller binds. At most three type parameters are allowed. With the type parameters replaced, every value
 parameter and the result must be a kernel scalar or a pointer passed by value; any
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
-is not an extern, `when`-guarded or a generic overload set (`emit_generic_sig_suffix`, #472).
+is not an extern or a generic overload set (`emit_generic_sig_suffix`, #472). A `when` guard is folded for
+the instance by the fold the instance pass uses (`lower::inst_guard_fold`), and the call is built when it folds
+to true.
 The legacy instance pass must bind the call to the same declaration (`lower::generic_decl_of`), and no
 non-generic function anywhere may share the name, because the legacy emitter may route such a call to
 that namesake (`nongen_type_match`). Both of those refusals are `… binds to another declaration`.
@@ -1111,7 +1113,7 @@ substitution.
   says so. Legacy and IR-built call sites therefore reach one definition. An instance whose label
   would need more than that is not selected, and stays with `emit_fn`. `x86_inst_label_ok` decides
   this, and it is the same check IR-40's call sites use: an overload set's
-  `emit_generic_sig_suffix`, a `when` guard, an extern, `naked` or C convention, or an `@export` alias.
+  `emit_generic_sig_suffix`, a `when` guard that folds to false, an extern, `naked` or C convention, or an `@export` alias.
 - **Selection and fallback, per instance.** The builder, the verifier and the selector each answer
   for the one instance. Any refusal leaves that instance alone to `emit_fn` in its record context,
   exactly as before. The other instances of the same generic are not affected.

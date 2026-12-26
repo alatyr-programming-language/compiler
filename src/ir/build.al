@@ -2960,8 +2960,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
 ##   type parameter is a pointer whatever the argument (`ptr(T)`); any other spelling that names a type
 ##   parameter (`Option(T)`, `[T; 4]`) is refused, and so is a signature type of another module that
 ##   does not resolve alike from here (#1731's rule, as `ib_sig_resolves_here`);
-## - the callee is not a member of an overload set, an extern, or guarded by `when`; an `@inline` one is
-##   substituted (`ib_inline_inst`).
+## - the callee is not a member of an overload set, an extern, or behind a `when` guard that does not fold to
+##   true; an `@inline` one is substituted (`ib_inline_inst`).
 ## The value arguments are passed in order with the type arguments left out, as the legacy caller erases
 ## them. The result is checked against sema's record of the call, which substitutes the instance's
 ## arguments (docs/ir.md §3.8 item 8).
@@ -2982,7 +2982,6 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
   ## takes as many arguments as the call writes, or when it stands beside the callee in one module, which
   ## a qualified call reads as the function meant (`lower::generic_decl_of`).
   if ib_nongen_namesake_fits(decls, src, d, Option(usize).Some(na), ib_span_is_qualified(src, cs, cl)) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericLegacy); return CallOut.CoRefused }
-  if expr_present(d.when_cond) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   if na != d.arity { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericImplicit); return CallOut.CoRefused }
   if na - ntp > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   ## The instance a target defines is the one its legacy instance pass collected, and that pass binds a
@@ -3002,6 +3001,8 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericTArg)
     return CallOut.CoRefused
   }
+  ## A `when` guard that does not fold to true leaves it open whether the instance exists (CT-4).
+  if expr_present(d.when_cond) and lower::inst_guard_fold(d, decls, src, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, a) != 1 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   ## The result first, as for a plain call.
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3 of #1994: a `-> T` result at a struct or enum argument is received in a fresh frame object,

@@ -1107,7 +1107,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       mut t := ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
       match ito {
         Some(w) => {
-          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3, false) { return false }
+          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3, false, a) { return false }
           inst = true
           t = w
           ## #1994 slice 3: a `-> T` result at a struct or enum argument is received at that
@@ -1739,7 +1739,7 @@ x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src
 pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
   ## Slice 5: a member of a generic overload set too (`allow_overload`), defined under its suffixed
   ## label (`sx_fn`); a call site may not name it, so `sx_call` asks with `allow_overload = false`.
-  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true) { x86_inst_why(decls, src, gi, t, "instance: its label is none the selector names"); return false }
+  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true, a) { x86_inst_why(decls, src, gi, t, "instance: its label is none the selector names"); return false }
   mut ia := a
   ## #1994 slice 3: a `-> T` result at a struct or enum argument is selected at that argument's
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
