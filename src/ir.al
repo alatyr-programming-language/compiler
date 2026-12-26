@@ -2171,7 +2171,7 @@ module_of := fn(off : usize, offs : ptr(rt::Vec), lens : ptr(rt::Vec)) -> Option
 }
 ## The last location `put_loc` counted to: the module's first byte, the offset, and its line and column.
 ## A program's traps are written mostly in source order, so the next count resumes there instead of at the
-## module's first byte.
+## module's first byte, or counts back from there when the trap is a little earlier.
 mut PL_SO : usize = 0
 mut PL_OFF : usize = 0
 mut PL_LINE : usize = 0
@@ -2191,7 +2191,20 @@ put_loc := fn(in out sb : rt::StrBuf, src : ptr(u8), off : usize, paths : ptr(rt
       mut q := so
       ## unchecked-ok: the source buffer's address, only compared
       sa := unchecked bitcast(usize, src)
-      if PL_LINE != 0 and PL_SRC == sa and PL_SO == so and PL_OFF <= off { q = PL_OFF; line = PL_LINE; col = PL_COL }
+      if PL_LINE != 0 and PL_SRC == sa and PL_SO == so {
+        if PL_OFF <= off { q = PL_OFF; line = PL_LINE; col = PL_COL }
+        else if PL_OFF - off < off - so {
+          ## A little before the last one: count the lines back, then the column from the line's first byte.
+          line = PL_LINE
+          mut b := PL_OFF
+          while b > off {
+            b = b - 1
+            if str_at((src + b), 1) == "\n" { line = line - 1 }
+          }
+          while b > so and str_at((src + b - 1), 1) != "\n" { b = b - 1 }
+          q = b
+        }
+      }
       while q < off {
         if str_at((src + q), 1) == "\n" { line = line + 1; col = 1 } else { col = col + 1 }
         q = q + 1

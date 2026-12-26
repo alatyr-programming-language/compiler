@@ -1842,6 +1842,431 @@ EOF
   if _e2e_runtime_failure "stale_binding_record(wasm)" "$got"; then return; fi
   if [ "$got" = 42 ]; then echo "ok   stale_binding_record(wasm): 42"; else echo "FAIL stale_binding_record(wasm): got $got want 42"; fail=1; fi
 }
+## Programs of issues that later work fixed. Each goes to `held_program` as a file, or as a package where `@@ path`
+## opens each source. It is judged on the targets the row names, on the default route on x86_64. They are held here
+## and not in `test/`, where a function the shared IR does not build would raise the legacy corpus ceiling.
+held_program() { # label, want, target...  (sources on stdin)
+  local label="$1" want="$2" d="$T/held_program_$1" t in="prog.al" tri got
+  shift 2
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL $label: scratch"; fail=1; return; }
+  awk -v d="$d" 'BEGIN { f = d "/prog.al" } /^@@ / { f = d "/src/" $2; g = f; sub("/[^/]*$", "", g); system("mkdir -p \"" g "\""); next } { print > f }' || { echo "FAIL $label: sources"; fail=1; return; }
+  if [ ! -f "$d/prog.al" ]; then in="package.al"; echo 'app := Package(version = "0.1.0")' > "$d/package.al"; fi
+  for t in "$@"; do
+    case "$t" in
+      x86_64)
+        ( cd "$d" && "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
+        _e2e_exec "$d/prog" >/dev/null 2>&1; got=$? ;;
+      aarch64|riscv64)
+        tri="$t-unknown-linux-gnu"
+        command -v "$tri-as" >/dev/null 2>&1 && command -v "qemu-$t" >/dev/null 2>&1 || { echo "skip $label($t): toolchain absent"; continue; }
+        ( cd "$d" && "$CC" "$t" "$in" ) > "$d/$t.s" 2>/dev/null || { echo "FAIL $label($t): emit"; fail=1; continue; }
+        "$tri-as" "$d/$t.s" -o "$d/$t.o" 2>/dev/null && "$tri-ld" "$d/$t.o" -o "$d/$t.elf" 2>/dev/null || { echo "FAIL $label($t): as/ld"; fail=1; continue; }
+        _e2e_exec "qemu-$t" "$d/$t.elf" >/dev/null 2>&1; got=$? ;;
+      wasm)
+        command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1 || { echo "skip $label($t): wat2wasm/wasmtime absent"; continue; }
+        ( cd "$d" && "$CC" wat "$in" ) > "$d/prog.wat" 2>/dev/null && wat2wasm "$d/prog.wat" -o "$d/prog.wasm" 2>/dev/null || { echo "FAIL $label($t): emit"; fail=1; continue; }
+        _e2e_exec wasmtime "$d/prog.wasm" >/dev/null 2>&1; got=$? ;;
+      *) echo "FAIL $label: unknown target $t"; fail=1; continue ;;
+    esac
+    if _e2e_runtime_failure "$label($t)" "$got"; then continue; fi
+    if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
+  done
+}
+## #576: a module global whose initializer is an enum variant without a payload. aarch64 and
+## riscv64 trap on it.
+issue576_nullary_enum_global_held_test() {
+  held_program issue576_nullary_enum_global_start 42 x86_64 wasm <<'EOF'
+E := enum { A, B, C }
+mut STATE := E.A
+main := fn() -> u64 {
+  match STATE { A => { return 42 }; B => { return 1 }; C => { return 2 } }
+  return 3
+}
+EOF
+}
+## #631: a struct local declared after an element store into another aggregate.
+issue631_struct_after_index_store_held_test() {
+  held_program issue631_struct_after_index_store_field 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+Leaf := struct { arr : [u64; 2] }
+main := fn() -> u64 {
+  mut a := Leaf(arr = [10, 20])
+  a.arr[0] = 42
+  mut b := Leaf(arr = [1, 2])
+  if a.arr[0] != 42 { return 7 }
+  if b.arr[1] != 2 { return 8 }
+  42
+}
+EOF
+  held_program issue631_struct_after_index_store_array 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+Leaf := struct { arr : [u64; 2] }
+main := fn() -> u64 {
+  mut xs := [10, 20]
+  xs[0] = 42
+  mut b := Leaf(arr = [1, 2])
+  if xs[0] != 42 { return 7 }
+  if b.arr[1] != 2 { return 8 }
+  42
+}
+EOF
+}
+## #1161: a binding whose `match` has an arm that returns, over both arms and in a package. The
+## twins trap on the package.
+issue1161_match_binding_return_arm_held_test() {
+  held_program issue1161_match_binding_return_arm_ok 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+f := fn(n : u64) -> Result(u64, u64) { Result(u64, u64).Ok(n) }
+g := fn(n : u64) -> Result(u64, u64) {
+  v := match f(n) {
+    Ok(x) => { x }
+    Err(e) => { return Result(u64, u64).Err(e) }
+  }
+  Result(u64, u64).Ok(v + 1)
+}
+main := fn() -> u64 {
+  match g(41) {
+    Ok(x) => { x }
+    Err(_) => { 7 }
+  }
+}
+EOF
+  held_program issue1161_match_binding_return_arm_err 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+f := fn(n : u64) -> Result(u64, u64) { Result(u64, u64).Err(n) }
+g := fn(n : u64) -> Result(u64, u64) {
+  v := match f(n) {
+    Ok(x) => { x }
+    Err(e) => { return Result(u64, u64).Err(e) }
+  }
+  Result(u64, u64).Ok(v + 1)
+}
+main := fn() -> u64 {
+  match g(42) { Ok(x) => { 7 }; Err(e) => { e } }
+}
+EOF
+  held_program issue1161_match_binding_return_arm_package 42 x86_64 <<'EOF'
+@@ text.al
+f := fn(n : u64) -> Result(u64, u64) { Result(u64, u64).Ok(n) }
+pub g := fn(n : u64) -> Result(u64, u64) {
+  a := match f(n) {
+    Ok(x) => { x }
+    Err(e) => { return Result(u64, u64).Err(e) }
+  }
+  b := match f(a) { Ok(x) => { x }; Err(e) => { return Result(u64, u64).Err(e) } }
+  c := match f(b) {
+    Ok(x) => { x }
+    Err(e) => { return Result(u64, u64).Err(e) }
+  }
+  Result(u64, u64).Ok(c + 1)
+}
+pub render := fn(a : u64, v : u64) -> Result(u64, u64) { Result(u64, u64).Ok(a + v) }
+@@ main.al
+main := fn() -> u64 {
+  match text::g(39) { Ok(x) => { match text::render(x, 2) { Ok(y) => { y }; Err(_) => { 8 } } }; Err(_) => { 7 } }
+}
+EOF
+}
+## #1168: a `String` of the program, an alias in a module or an unrelated struct, beside `alloc::string`. The
+## twins trap.
+issue1168_string_namesake_held_test() {
+  held_program issue1168_string_namesake_alias 4 x86_64 <<'EOF'
+@@ a.al
+String := alloc::string::String
+@@ main.al
+main := fn() -> u64 {
+  match std::os::arena(65536) {
+    Ok(osa) => {
+      mut ar := std::os::region(ptr(osa))
+      mut s : alloc::string::String = alloc::string::new(ptr(mut ar))
+      r := alloc::string::push_str(s, "true")
+      n := alloc::string::len(ptr(s))
+      std::os::free(osa)
+      u64(n)
+    }
+    Err(_) => { 100 }
+  }
+}
+EOF
+  held_program issue1168_string_namesake_struct 4 x86_64 <<'EOF'
+@@ a.al
+pub String := struct { x : u64 }
+@@ main.al
+main := fn() -> u64 {
+  match std::os::arena(65536) {
+    Ok(osa) => {
+      mut ar := std::os::region(ptr(osa))
+      mut s := alloc::string::new(ptr(mut ar))
+      r := alloc::string::push_str(s, "true")
+      n := alloc::string::len(ptr(s))
+      std::os::free(osa)
+      u64(n)
+    }
+    Err(_) => { 100 }
+  }
+}
+EOF
+}
+## #1208: a wrapping method whose receiver is an operator expression. The twins trap on it.
+issue1208_wrapping_on_operator_held_test() {
+  held_program issue1208_wrapping_on_operator_add 20 x86_64 <<'EOF'
+main := fn() -> u64 {
+  x : u64 = 3
+  (x + 1).wrapping_mul(5)
+}
+EOF
+  held_program issue1208_wrapping_on_operator_xor 10 x86_64 <<'EOF'
+main := fn() -> u64 { x : u64 = 3 ; (x ^ 1).wrapping_mul(5) }
+EOF
+}
+## #1776: an alias `step := a::f` beside a reachable `b::step`.
+issue1776_alias_beside_namesake_held_test() {
+  held_program issue1776_alias_beside_namesake_alias 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ a.al
+pub f := fn(x : u64) -> u64 { x + 1 }
+@@ b.al
+pub step := fn(x : u64) -> u64 { x + 100 }
+@@ main.al
+step := a::f
+main := fn() -> u64 { if b::step(0) != 100 { return 1 }; step(41) }
+EOF
+}
+## #1830: `size` and `align` of a type parameter, at a struct of the callee's module. The twins trap.
+issue1830_size_of_type_parameter_held_test() {
+  held_program issue1830_size_of_type_parameter_size 42 x86_64 <<'EOF'
+@@ m.al
+pub Node := struct { a : u64, b : u64 }
+pub sz := fn(T : type, k : u64) -> u64 { u64(size(T)) + k }
+pub msz := fn() -> u64 { sz(Node, 0) }
+@@ main.al
+main := fn() -> u64 { m::msz() + 26 }
+EOF
+  held_program issue1830_size_of_type_parameter_align 42 x86_64 <<'EOF'
+@@ m.al
+pub Node := struct { a : u64, b : u64 }
+pub al := fn(T : type, k : u64) -> u64 { u64(align(T)) + k }
+sz := fn(T : type, k : u64) -> u64 { u64(size(T)) + k }
+pub msz := fn() -> u64 { al(Node, 8) + sz(u64, 8) }
+@@ main.al
+main := fn() -> u64 { m::msz() + 10 }
+EOF
+}
+## #1853: a field through a pointer to a brand of an alias of a struct, direct and in an instance. The
+## twins trap.
+issue1853_brand_of_alias_held_test() {
+  held_program issue1853_brand_of_alias_direct 42 x86_64 <<'EOF'
+Node := struct { a : u64, b : u64 }
+A := Node
+Id := brand(A)
+main := fn() -> u64 {
+  mut t : Node = Node(a = 12, b = 42)
+  p : ptr(Id) = unchecked bitcast(ptr(Id), unchecked bitcast(usize, ptr(t)))
+  deref(p).b
+}
+EOF
+  held_program issue1853_brand_of_alias_generic 42 x86_64 <<'EOF'
+Node := struct { a : u64, b : u64 }
+A := Node
+Id := brand(A)
+second := fn(T : type, h : usize) -> u64 {
+  p : ptr(T) = unchecked bitcast(ptr(T), h)
+  deref(p).b
+}
+main := fn() -> u64 {
+  mut t : Node = Node(a = 12, b = 42)
+  second(Id, unchecked bitcast(usize, ptr(t)))
+}
+EOF
+}
+## #1921: an alias `f := other::h` beside a private `f` of a sibling module, at the root and one level down.
+issue1921_private_namesake_held_test() {
+  held_program issue1921_private_namesake_root 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 2 }
+@@ other.al
+pub h := fn(x : u64) -> u64 { 7 }
+@@ zz.al
+f := other::h
+pub run := fn() -> u64 { f(1) + 35 }
+@@ main.al
+main := fn() -> u64 { zz::run() }
+EOF
+  held_program issue1921_private_namesake_nested 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 2 }
+@@ other.al
+pub h := fn(x : u64) -> u64 { 7 }
+@@ top.al
+pub t := fn() -> u64 { 1 }
+@@ top/zz.al
+f := other::h
+pub run := fn() -> u64 { f(1) + 35 }
+@@ main.al
+main := fn() -> u64 { top::zz::run() }
+EOF
+}
+## #2267: one generic at two structs of one name from two modules, in one program. The fixtures
+## `ir1994_same_name_a` and `_b` hold each alone. The twins trap.
+issue2267_same_name_instances_held_test() {
+  held_program issue2267_same_name_instances_both 42 x86_64 <<'EOF'
+@@ a.al
+pub F := struct { x : i32 }
+@@ b.al
+pub F := struct { x : i64, y : i64 }
+@@ gen.al
+pub some := fn(T : type, v : T) -> Result(T, u64) { Result(T, u64).Ok(v) }
+@@ main.al
+main := fn() -> i32 {
+  p : Result(a::F, u64) = gen::some(a::F, a::F(x = -2))
+  q : Result(b::F, u64) = gen::some(b::F, b::F(x = 14, y = 30))
+  mut r : i64 = 0
+  match p { Ok(f) => { r = r + i64(f.x) }; Err(e) => { return 1 } }
+  match q { Ok(f) => { r = r + f.x + f.y }; Err(e) => { return 2 } }
+  i32(r)
+}
+EOF
+}
+## #2383: `break outer value` out of a `for` inside a value `loop`. The twins trap on the first
+## two.
+issue2383_labelled_break_value_held_test() {
+  held_program issue2383_labelled_break_value_tail 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  x : u64 = @label(outer) loop {
+    for i in 0..5 { if i == 3 { break outer 42 } }
+  }
+  x
+}
+EOF
+  held_program issue2383_labelled_break_value_defer 42 x86_64 <<'EOF'
+note := fn() { }
+main := fn() -> u64 {
+  defer note()
+  x : u64 = @label(outer) loop {
+    for i in 0..5 { if i == 3 { break outer 42 } }
+    break 7
+  }
+  x
+}
+EOF
+  held_program issue2383_labelled_break_value_bare 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  x : u64 = @label(outer) loop {
+    for i in 0..5 { if i == 3 { break outer 42 } }
+    break 7
+  }
+  x
+}
+EOF
+}
+## #2402: a local with a type whose value is a `match` or an `if` with a branch of several statements.
+issue2402_annotated_value_block_held_test() {
+  held_program issue2402_annotated_value_block_call 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+E := enum { A, B }
+mut G : u64 = 0
+g := fn(n : u64) { G = G + n }
+main := fn() -> u64 {
+  e := E.A
+  x   :   u64 = match e { A => { g(1); 40 }; B => 2 } # why
+  x + G + 1
+}
+EOF
+  held_program issue2402_annotated_value_block_local 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+E := enum { A, B }
+mut G : u64 = 0
+main := fn() -> u64 {
+  e := E.A
+  x : u64 = match e { A => { y := 40; y }; B => 2 }
+  x + 2
+}
+EOF
+  held_program issue2402_annotated_value_block_cond 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+mut G : u64 = 0
+g := fn(n : u64) { G = G + n }
+main := fn() -> u64 {
+  e := true
+  x : u64 = if e { g(1); 41 } else { 2 }
+  x + G
+}
+EOF
+}
+## #2410: a function of the program named `bytes`.
+issue2410_function_named_bytes_held_test() {
+  held_program issue2410_function_named_bytes_bytes 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+Pt := struct { x : u64, y : u64 }
+bytes := fn(k : u8) -> u64 { u64(k) }
+main := fn() -> u64 {
+  p := Pt(x = 1, y = 2)
+  bytes(42)
+}
+EOF
+}
+## #512: `==` of two enums whose payload is a struct, also a nested one. The twins trap.
+issue512_enum_struct_payload_eq_held_test() {
+  held_program issue512_enum_struct_payload_eq_equal 42 x86_64 <<'EOF'
+P := struct { a : u64, b : u64 }
+E := enum { A(P), B(u64) }
+main := fn() -> u64 { e := E.A(P(a = 1, b = 2)) ; f := E.A(P(a = 1, b = 2)) ; if e == f { 42 } else { 1 } }
+EOF
+  held_program issue512_enum_struct_payload_eq_nested 42 x86_64 <<'EOF'
+Q := struct { x : u64, y : u64 }
+P := struct { q : Q, b : u64 }
+E := enum { A(P), B(u64) }
+mk := fn(y : u64) -> E { E.A(P(q = Q(x = 1, y = y), b = 2)) }
+main := fn() -> u64 {
+  e := mk(3)
+  f := mk(3)
+  g := mk(4)
+  h := E.B(3)
+  if not (e == f) { return 1 }
+  if e == g { return 2 }
+  if e == h { return 3 }
+  42
+}
+EOF
+}
+## #607: `char(65)` of a bare literal.
+issue607_char_of_literal_held_test() {
+  held_program issue607_char_of_literal_literal 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 { c := char(65) ; if c == 'A' { 42 } else { 1 } }
+EOF
+}
+## #2467: a load through a pointer to an element of an `[i8; 2]`, in a function with a float local. The
+## twins trap.
+issue2467_narrow_element_pointer_held_test() {
+  held_program issue2467_narrow_element_pointer_element 42 x86_64 <<'EOF'
+rl := fn(p : ptr(i8)) -> i64 {
+  x : f64 = 1.0
+  if x > 2.0 { return 0 }
+  i64(deref(p))
+}
+main := fn() -> u64 {
+  a : [i8; 2] = [-2, 3]
+  if rl(ptr(a[0])) != -2 { return 1 }
+  42
+}
+EOF
+}
+## #2279: a method named like a library function, and one name on two types in two modules. The
+## twins trap on the package.
+issue2279_method_beside_library_name_held_test() {
+  held_program issue2279_method_beside_library_name_library 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+H := struct { b : u64, c : u64 }
+get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+main := fn() -> u64 { h := H(b = 40, c = 2); h.get() }
+EOF
+  held_program issue2279_method_beside_library_name_modules 42 x86_64 <<'EOF'
+@@ a.al
+pub H := struct { b : u64, c : u64 }
+pub get := fn(h : ptr(H)) -> u64 { deref(h).b + deref(h).c }
+pub run := fn() -> u64 { h := H(b = 20, c = 2) ; h.get() }
+@@ b.al
+pub K := struct { v : u64 }
+pub get := fn(k : ptr(K)) -> u64 { deref(k).v }
+pub run := fn() -> u64 { k := K(v = 20) ; k.get() }
+@@ main.al
+main := fn() -> u64 { a::run() + b::run() }
+EOF
+  local E2E_TEST="$T/held_program_issue2279_method_beside_library_name_library"
+  cp "$E2E_TEST/prog.al" "$E2E_TEST/issue2279_library_method.al"
+  check_ir_took issue2279_library_method main get
+}
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
   run_twins_panic issue2287_panic_targets 'no way on'
@@ -21415,6 +21840,24 @@ check_build_located issue2051_binding_name_neg 10 "must bind a payload component
 ## #2287: `panic` on the two cross targets, its message included.
 issue2287_panic_message_test
 stale_binding_record_held_test
+## Programs of issues that later work fixed, held where no fixture had the shape.
+issue576_nullary_enum_global_held_test
+issue631_struct_after_index_store_held_test
+issue1161_match_binding_return_arm_held_test
+issue1168_string_namesake_held_test
+issue1208_wrapping_on_operator_held_test
+issue1776_alias_beside_namesake_held_test
+issue1830_size_of_type_parameter_held_test
+issue1853_brand_of_alias_held_test
+issue1921_private_namesake_held_test
+issue2267_same_name_instances_held_test
+issue2383_labelled_break_value_held_test
+issue2402_annotated_value_block_held_test
+issue2410_function_named_bytes_held_test
+issue512_enum_struct_payload_eq_held_test
+issue607_char_of_literal_held_test
+issue2467_narrow_element_pointer_held_test
+issue2279_method_beside_library_name_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has

@@ -1887,11 +1887,11 @@ d_fwd_call_arity := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt:
   mut r : i64 = 0 - 1
   mut i : usize = 0
   while i < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if d.is_fn {
-      if d.name_len != 0 {
-        if str_at((src + d.name_start), d.name_len) == str_at((src + cs), cl) { r = d_fwd_hof_arity(d, na, src) }
-      }
+    ## The name's length is read through the pointer first: this runs for every call over every declaration.
+    dp := decl_at(Decl, rt::vec_get(decls, i))
+    if deref(dp).name_len == cl and cl != 0 {
+      d := deref(dp)
+      if d.is_fn and str_at((src + d.name_start), cl) == str_at((src + cs), cl) { r = d_fwd_hof_arity(d, na, src) }
     }
     i = i + 1
   }
