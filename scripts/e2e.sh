@@ -7723,6 +7723,80 @@ ir_if_param_branch_test() {
   check_ir_took ir_if_param_branch area keep main
 }
 
+## Epic #1992: a function value is one code address (Memory §6.1, Functions §1.5), called with the convention
+## of a direct call — so a caller and a callee may come from different selectors, in either direction. The
+## programs are written here because the register twins and wasm refuse a function value.
+ir_fn_value_test() {
+  local d="$T/ir_fn_value"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_fn_value: scratch"; fail=1; return; }
+  cat > "$d/ir_fn_value.al" <<'AL'
+P := struct { x : i64, y : i64 }
+E := enum { None0, One(i64), Two(i64, i64) }
+inc := fn(x : i64) -> i64 { x + 1 }
+dbl := fn(x : i64) -> i64 { x * 2 }
+sub := fn(a : i64, b : i64) -> i64 { a - b }
+nar := fn(a : u8) -> u8 { a / 2 }
+is3 := fn(a : i64) -> bool { a == 3 }
+mkp := fn(a : i64) -> P { P(x = a, y = a * 10) }
+mke := fn(a : i64) -> E { if a == 0 { E.None0 } else { E.Two(a, a + 1) } }
+sump := fn(p : P) -> i64 { p.x + p.y }
+seven := fn(a : i64, b : i64, c : i64, d : i64, e : i64, f : i64, g : i64, h : i64) -> i64 { ((((((a * 2 + b) * 2 + c) * 2 + d) * 2 + e) * 2 + f) * 2 + g) * 2 + h }
+apply := fn(f : fn(i64) -> i64, v : i64) -> i64 { f(v) }
+twice := fn(f : fn(x : i64) -> i64, v : i64) -> i64 { a := f(v); return f(a) }
+ap2 := fn(g : fn(i64, i64) -> i64, a : i64, b : i64) -> i64 {
+  g(a, b)
+}
+multi := fn(
+  g : fn(i64,
+         i64) -> i64,
+  a : i64
+) -> i64 { g(a, 1) }
+apn := fn(f : fn(u8) -> u8, v : u8) -> u8 { r := f(v); r }
+apb := fn(f : fn(i64) -> bool, v : i64) -> i64 { if f(v) { 1 } else { 0 } }
+app := fn(f : fn(i64) -> P, v : i64) -> i64 { p := f(v); p.x + p.y }
+ape := fn(f : fn(i64) -> E, v : i64) -> i64 { e := f(v); match e { E::None0 => { 7 }; E::One(a) => { a }; E::Two(a, b) => { a * 10 + b } } }
+aps := fn(f : fn(P) -> i64, p : P) -> i64 { f(p) }
+ap8 := fn(f : fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64) -> i64 { f(1, 2, 3, 4, 5, 6, 7, 8) }
+shadow := fn(inc : fn(i64) -> i64, v : i64) -> i64 { inc(v) }
+fwd := fn(f : fn(i64) -> i64, v : i64) -> i64 { apply(f, v) }
+loopf := fn(f : fn(i64) -> i64, n : i64) -> i64 { mut s : i64 = 1; mut i : i64 = 0; while i < n { s = f(s); i += 1 }; s }
+loc := fn(c : bool) -> i64 {
+  mut h := inc
+  a : i64 = h(5)
+  if c { h = dbl }
+  g : fn(i64) -> i64 = h
+  h = inc
+  a * 100 + g(5) * 10 + h(0)
+}
+lam := fn() -> i64 { f := fn(x : i64) -> i64 { x * 3 }; apply(f, 4) + apply(fn(x : i64) -> i64 { x + 9 }, 1) }
+main := fn() -> i64 {
+  if apply(inc, 4) != 5 or apply(dbl, 4) != 8 { return 1 }
+  if twice(dbl, 3) != 12 { return 2 }
+  if ap2(sub, 9, 4) != 5 { return 3 }
+  if multi(sub, 9) != 8 { return 4 }
+  if apn(nar, 200) != 100 { return 5 }
+  if apb(is3, 3) != 1 or apb(is3, 4) != 0 { return 6 }
+  if app(mkp, 3) != 33 { return 7 }
+  if ape(mke, 0) != 7 or ape(mke, 2) != 23 { return 8 }
+  if aps(sump, P(x = 3, y = 4)) != 7 { return 9 }
+  if ap8(seven) != seven(1, 2, 3, 4, 5, 6, 7, 8) { return 10 }
+  if shadow(dbl, 21) != 42 { return 11 }
+  if fwd(dbl, 5) != 10 { return 12 }
+  if loopf(dbl, 5) != 32 { return 13 }
+  if loc(true) != 701 { return 14 }
+  if loc(false) != 661 { return 15 }
+  if lam() != 22 { return 16 }
+  42
+}
+AL
+  local E2E_TEST="$d"
+  run_x86 ir_fn_value 42
+  check_ir_took ir_fn_value apply twice ap2 multi apn apb app ape aps ap8 shadow fwd loopf loc lam main
+  ir_cross ir_fn_value 42 inc dbl sub nar is3 mkp mke sump seven
+  ir_cross ir_fn_value 42 apply twice ap2 apn apb app ape aps ap8 shadow loopf
+}
+
 ## #1992: fixed arrays and views whose elements are structs, enums or `str` (Types §6.4, §7). Each program checks
 ## element places (a local's, a field's at any depth, a parameter's, one behind a pointer), copies against
 ## later writes, one evaluation of each index in source order (OP-13), and the bound. The legacy emitter answers
@@ -16228,6 +16302,7 @@ ir_cross ir_deref_expr_store 42 whole payload infer
 ir_cross ir_deref_expr_store 42 pick same slot score link_v
 ir_deref_call_store_test
 ir_agg_elements_test
+ir_fn_value_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42

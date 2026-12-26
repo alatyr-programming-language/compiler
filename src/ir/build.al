@@ -28,6 +28,8 @@ streq := lower_ctx::streq
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
 (ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+## Function values and calls through them (`src/ir/build/fnval.al`).
+(IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call) := fnval
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -362,6 +364,8 @@ ib_name_ks := fn(src : ptr(u8), s : usize, n : usize) -> Option(IbKS) {
 ## followed to a bounded depth; a plain alias falls through to `sema_vty_name`, which resolves alias
 ## and brand chains in one pass.
 ib_type_ks := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) -> Option(IbKS) {
+  ## A function type is one code address (Memory §6.1).
+  if ib_spells_fn(src, s0, n0) { return Option(IbKS).Some(IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)) }
   mut s := s0
   mut n := n0
   mut depth : usize = 0
@@ -1648,6 +1652,10 @@ ib_bx_bitcast := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inne
 ## parameters and result are all kernel scalars.
 ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   src := ib_b_src(bp)
+  ## A name bound here to a function value is what the call means, before any function of that name
+  ## (Declarations §6.1).
+  fvo : Option(IbFnV) = ib_fn_callee(bp, cs, cl)
+  match fvo { Some(cv) => { return ib_fn_call(bp, a, e, cv, na, ah) }; None => {} }
   ## Types §4.6 step (2) before the scalar-name arm: sema reads `char` as the kernel `u32`
   ## (`sema_vty_scalar`), so `char(n)` would otherwise be built as a narrow to `u32` and never reach
   ## `to_char` — "So `char(n)` … runs that conversion" (l.341, TYP-14). A builtin name answers -1 here
@@ -3959,6 +3967,9 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
     Expr::Call(cs, cl, na, ah) => {
       ## Slice 3d: the callee's declared struct result (slice 4b: or enum result).
       ## #1994 slice 3: a generic callee's `-> T` at a struct or enum argument names that type.
+      ## A call through a function value has the result its signature declares (`fnval`).
+      fvo : Option(IbFnV) = ib_fn_callee(bp, cs, cl)
+      match fvo { Some(cv) => { return ib_fn_result_agg(bp, a, cv) }; None => {} }
       ce : IbCallee = ib_callee(bp, a, cs, cl)
       match ce {
         CeFn(di) => {
@@ -12738,6 +12749,8 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
   if ast::assign_is_decl(src, ns, nl) {
     ## #1665: `ys := xs` of an array parameter, whose copy sema records no type for.
     if ast::local_type_span(src, ns, nl).n == 0 and ib_bs_arr_copy_inf(bp, a, ns, nl, v, lower_layout::ex_var_ns(v), lower_layout::ex_var_nl(v)) { return }
+    if ib_bs_fn_decl(bp, a, h, ns, nl, v) { return }
+    if ib_b_failed(bp) { return }
     if ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_agg_decl(bp, a, h, ns, nl, v); return }
     nvo : Option(VRegId) = ib_decl_value(bp, a, h, ns, v)
     match nvo {
@@ -12853,6 +12866,11 @@ ib_value_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), k : Ib
   if not kty_eq(k.ty, Kty.KNone) and ib_vty_untyped(t) {
     io : Option(IbIfE) = ib_if_parts(e)
     match io { Some(p) => { return ib_bx_if_at(bp, a, p.c, p.t, p.x, k) }; None => {} }
+  }
+  ## A function value: sema records no type for a code address.
+  if kty_is_ptr(k.ty) and ib_vty_untyped(t) {
+    fvo : Option(IbFnV) = ib_fn_value(bp, a, e)
+    match fvo { Some(x) => { return Option(VRegId).Some(x.v) }; None => {} }
   }
   v := ib_bx(bp, a, e)?
   ib_coerce(bp, a, v, k, e)

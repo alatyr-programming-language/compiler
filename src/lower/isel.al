@@ -696,6 +696,10 @@ sx_agg_base := fn(w : usize) -> SxR { if w <= 2 { return SxR.XrCx }; SxR.XrSi }
 sx_agg_res := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), cd : Decl) -> bool {
   nb := ir::frame_bytes(x.f, usize(ir::i_dv(ip)))
   if nb == 0 or nb % 8 != 0 or nb / 8 > sx_agg_max_words(x, cd.ret_ts, cd.ret_tl) { return false }
+  sx_agg_store(sb, x, ip, nb)
+}
+## The `nb` bytes of a register result, word by word into the frame object the call defines.
+sx_agg_store := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), nb : usize) -> bool {
   br : SxR = sx_agg_base(nb / 8)
   if not sx_base(sb, x, br, ir::i_dk(ip), ir::i_dv(ip)) { return false }
   mut k : usize = 0
@@ -836,6 +840,50 @@ sx_push_stack_args := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrIns
     av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
     sx_put(sb, "  pushq "); sx_int(sb, sx_off(av)); sx_put(sb, "(%rbp)\n")
   }
+}
+## `fn_addr @f`: the address of the label `f`'s one body has, a plain function's or a lifted lambda's (no name:
+## its label is made of the place it is written at), as the legacy emitter takes it.
+sx_fn_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+  gdo : Option(ptr(Decl)) = sx_sym_decl(x, ip)
+  match gdo {
+    Some(gq) => {
+      d : Decl = deref(gq)
+      if not d.is_fn or d.is_generic { return false }
+      if d.name_len != 0 and not x86_plain_label(x.decls, x.src, d) { return false }
+      sx_put(sb, "  leaq ")
+      emit_mangled_def(sb, x.src, d.mod_start, d.mod_len, d.name_start, d.name_len)
+      sx_put(sb, "(%rip), %rax\n")
+      sx_strax(sb, ip)
+    }
+    None => { false }
+  }
+}
+## `call_ind`: a direct call's convention through a code address, loaded last: `%rax` carries no argument.
+## A result of more than seven words, which takes the hidden pointer, is not built (`ib_fn_call`).
+sx_call_ind := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool {
+  n := ir::i_n(ip)
+  cap := sx_reg_cap(false)
+  mut nb : usize = 0
+  if ir::opndk_is_frame(ir::i_dk(ip)) {
+    nb = ir::frame_bytes(x.f, usize(ir::i_dv(ip)))
+    if nb == 0 or nb % 8 != 0 or nb > 56 { return false }
+  }
+  if n > cap { sx_push_stack_args(sb, x, ip, n, cap) }
+  mut j : usize = 0
+  while j < n and j < cap {
+    av := sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j))
+    ro : Option(SxR) = sx_argreg_h(j, false)
+    match ro { Some(r) => { sx_ldv(sb, r, av) }; None => { return false } }
+    j = j + 1
+  }
+  if not sx_lda(sb, SxR.XrAx, ip) { return false }
+  sx_put(sb, "  call *%rax\n")
+  sw := sx_stack_words(n, cap)
+  if sw != 0 { sx_put(sb, "  addq $"); sx_u(sb, sw * 8); sx_put(sb, ", %rsp\n") }
+  if nb != 0 { return sx_agg_store(sb, x, ip, nb) }
+  dv : Option(SxSlot) = sx_dst(ip)
+  match dv { Some(d) => { sx_stv(sb, SxR.XrAx, d); return sx_canon_slot(sb, x, d) }; None => {} }
+  true
 }
 sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt::Arena) -> bool {
   n := ir::i_n(ip)
@@ -1310,8 +1358,10 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
       true
     }
     OpSyscall => { sx_syscall(sb, x, ip) }
-    OpFConst | OpFnAddr | OpNot | OpNeg | OpTrunc | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg
-      | OpIToF | OpFToI | OpFExt | OpFDemote | OpCallInd
+    OpFnAddr => { sx_fn_addr(sb, x, ip) }
+    OpCallInd => { sx_call_ind(sb, x, ip) }
+    OpFConst | OpNot | OpNeg | OpTrunc | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg
+      | OpIToF | OpFToI | OpFExt | OpFDemote
       | OpCallC | OpSwitch => { false }
   }
 }

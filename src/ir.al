@@ -1313,6 +1313,17 @@ v1_conv := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
+## `call_ind` goes through a code address: a `ptr` vreg. The other calls name their callee (V8).
+v1_call := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
+  match i_op(ip) {
+    OpCallInd => { opndk_is_vreg(i_ak(ip)) and addr_ok(f, i_ak(ip), i_av(ip)) }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
+      | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
+      | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore
+      | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { true }
+  }
+}
 v1_addr := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if not dst_ok(f, ip, Kty.KPtr) { return false }
   match i_op(ip) {
@@ -1366,7 +1377,7 @@ v1_class := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst), c : OpClass) -> bool {
     }
     ClGep => { dst_ok(f, ip, Kty.KPtr) and a_val(f, ip, Kty.KPtr) and b_val(f, ip, Kty.KI64) }
     ClBound => { no_dst(ip) and a_val(f, ip, Kty.KI64) and b_val(f, ip, Kty.KI64) }
-    ClCall => { true }
+    ClCall => { v1_call(f, ip) }
     ClOpen => {
       if not no_dst(ip) { return false }
       if region_is_if(op_region(i_op(ip))) { return a_val(f, ip, Kty.KBool) }
