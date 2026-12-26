@@ -29,7 +29,7 @@ streq := lower_ctx::streq
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
 (ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Function values and calls through them (`src/ir/build/fnval.al`).
-(IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call) := fnval
+(IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call, ib_fn_expr_call, ib_fn_expr_result_agg) := fnval
 ## Aggregates out of `bitcast` (`src/ir/build/aggval.al`).
 (ib_bitcast_agg, ib_agg_bitcast) := aggval
 ## The slice variadic `...T` (`src/ir/build/variadic.al`).
@@ -1675,6 +1675,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   ## (Declarations §6.1).
   fvo : Option(IbFnV) = ib_fn_callee(bp, cs, cl)
   match fvo { Some(cv) => { return ib_fn_call(bp, a, e, cv, na, ah) }; None => {} }
+  if cl != 0 and ast::ecallee_is(cs) { return ib_fn_expr_call(bp, a, e, na, ah) }
   ## Types §4.6 step (2) before the scalar-name arm: sema reads `char` as the kernel `u32`
   ## (`sema_vty_scalar`), so `char(n)` would otherwise be built as a narrow to `u32` and never reach
   ## `to_char` — "So `char(n)` … runs that conversion" (l.341, TYP-14). A builtin name answers -1 here
@@ -4004,6 +4005,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       ## A call through a function value has the result its signature declares (`fnval`).
       fvo : Option(IbFnV) = ib_fn_callee(bp, cs, cl)
       match fvo { Some(cv) => { return ib_fn_result_agg(bp, a, cv) }; None => {} }
+      if cl != 0 and ast::ecallee_is(cs) { return ib_fn_expr_result_agg(bp, a, ah) }
       ce : IbCallee = ib_callee(bp, a, cs, cl)
       match ce {
         CeFn(di) => {

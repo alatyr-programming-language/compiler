@@ -227,6 +227,42 @@ fv_is_local := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
     BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr => { true }
   }
 }
+## The element type of the fixed array the name `b` is bound to; `n == 0` for anything else.
+fv_elem_span := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> IbSpan {
+  s := lower_layout::ex_var_ns(b)
+  n := lower_layout::ex_var_nl(b)
+  if n == 0 or ib_names_global(bp, s, n) { return IbSpan(s = 0, n = 0) }
+  bd : IbBind = ib_lookup(bp, s, n)
+  match bd {
+    BdArrRef(qv, qn, qes, qel) => { return IbSpan(s = qes, n = qel) }
+    BdNone | BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdRef | BdView | BdStr => {}
+  }
+  so : Option(IbSpan) = ib_arr_elem_span(bp, b)
+  match so { Some(sp) => { sp }; None => { IbSpan(s = 0, n = 0) } }
+}
+## `fs[i]` of a fixed array of function values: the element's word, its index checked (Types §6.4). `None`
+## with nothing emitted when `fs` is no such array.
+fv_element := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), ix : ptr(Expr)) -> Option(IbFnV) {
+  es : IbSpan = fv_elem_span(bp, b)
+  if es.n == 0 or not ib_spells_fn(ib_b_src(bp), es.s, es.n) { return Option(IbFnV).None }
+  apo : Option(IbArrAt) = ib_arr_place(bp, a, b)
+  match apo {
+    Some(ap) => {
+      x : IbIx = ib_arr_index(bp, a, ap, ix)
+      eo : Option(IbElem) = ib_arr_elem(bp, a, e, ap, x)
+      match eo {
+        Some(el) => {
+          eb := ib_elem_base(el)
+          lv := ib_load_at(bp, a, eb, IbFld(off = el.off, ty = ap.ty, sg = ap.sg, be = false))
+          return Option(IbFnV).Some(IbFnV(v = lv, pos = es.s))
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbFnV).None
+}
 ## `e` as a function value, or `None` with nothing emitted when it is none built here: a name that holds one
 ## (the nearest binding first, Declarations §6.1), a function's name, or a lambda that captures nothing.
 pub ib_fn_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbFnV) {
@@ -247,8 +283,9 @@ pub ib_fn_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
       match lo2 { Some(x) => { di = usize(x) }; None => { return Option(IbFnV).None } }
       pos = fnpos
     }
+    Expr::Index(b, ix) => { xo : Option(IbFnV) = fv_element(bp, a, e, b, ix); return xo }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::Bitcast | Expr::Loop => { return Option(IbFnV).None }
   }
@@ -287,10 +324,44 @@ pub ib_fn_callee := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> Option(IbFn
   r : Option(IbFnV) = fv_local(bp, cs, cl)
   r
 }
+## `f(x)` where `f` is an expression (`fs[i](x)`): the parser keeps it as argument 0 (`ast::ecallee_is`), so
+## it is evaluated first and the arguments after it follow (OP-10).
+pub ib_fn_expr_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
+  match ah {
+    Some(h) => {
+      c := deref(arg_p(h))
+      fo : Option(IbFnV) = ib_fn_value(bp, a, c.e)
+      match fo { Some(cv) => { return ib_fn_call(bp, a, e, cv, na - 1, c.next) }; None => {} }
+      if ib_b_failed(bp) { return CallOut.CoRefused }
+    }
+    None => {}
+  }
+  fv_no(bp, e, Construct.ECallFnValue)
+}
 ## The struct or enum a call through `cv` answers, `None` for any other result.
 pub ib_fn_result_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, cv : IbFnV) -> Option(IbSt) {
   ro : Option(IbSpan) = fv_result(ib_b_src(bp), cv.pos)
   match ro { Some(r) => { if r.n != 0 { return ib_agg_named(bp, a, r.s, r.n) } }; None => {} }
+  Option(IbSt).None
+}
+## The same for `fs[i](x)`, whose callee is argument 0.
+pub ib_fn_expr_result_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ah : Option(ptr(mut Arg))) -> Option(IbSt) {
+  match ah {
+    Some(h) => {
+      c := deref(arg_p(h))
+      match deref(c.e) {
+        Expr::Index(b, ix) => {
+          es : IbSpan = fv_elem_span(bp, b)
+          if es.n != 0 and ib_spells_fn(ib_b_src(bp), es.s, es.n) { return ib_fn_result_agg(bp, a, IbFnV(v = VRegId(0), pos = es.s)) }
+        }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+          | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+          | Expr::Bitcast | Expr::Loop => {}
+      }
+    }
+    None => {}
+  }
   Option(IbSt).None
 }
 fv_no := fn(bp : ptr(mut IbB), e : ptr(Expr), c : Construct) -> CallOut {
