@@ -288,11 +288,15 @@ model them (§4, last row).
 Every trap names a **kind** and carries the **source span** of the construct that owns it:
 
 `overflow` · `div_zero` · `div_overflow` · `shift_range` · `narrow` · `bounds` · `match_no_arm` ·
-`unwrap` · `require` · `panic`
+`unwrap` · `require` · `panic` · `never`
 
 The kind is what makes a trap located: the selector emits the target's trap instruction (`ud2`,
 `brk #0`, `ebreak`, `unreachable`) with the kind and location as the adjacent comment, so
 `xbackend_diff.sh --sites` stops having to borrow causes between backends.
+
+`never` stands after a call that does not return, of a function whose result type is `Never` or of a system
+call declared so (Control Flow §3, Stdlib §4.2). It ends the block, so nothing after the call is built, and it
+stops a callee that comes back all the same.
 
 ### 3.7 Calls and the Alatyr convention
 
@@ -367,7 +371,9 @@ IR signature onto registers or wasm params:
 - `syscall nr, args` is a single op; which trap instruction and registers it uses is per-target, and the
   numbers are the library's concern (D3). The one exception is a `panic`'s `write` and `exit`, which the
   builder makes itself: the two carry the trap kind `TkPanic`, their number operand is x86_64's, and another
-  target's selector supplies its own (#2287). A `syscall` the program wrote carries no trap kind.
+  target's selector supplies its own (#2287). A `syscall` the program wrote carries no trap kind;
+- a function of type `Never` has no result in its IR signature, and its body holds no `ret`: one the builder
+  sees coming back is refused by name (`ib_build_body`, `src/ir/build_never.al`).
 
 During the migration an IR-built function and a legacy-emitted function must be able to call each
 other, so each selector adopts **its target's existing convention** for every signature class it
@@ -1301,6 +1307,16 @@ passes it, so an instance and its caller agree whichever emitter builds either. 
 takes its recorded type with the instance's arguments put in (`existing := deref(key_at(K, V, …))` at
 `K = ptr(u64)`). `eq(a, b)` of two pointers is the library's generic, unless their pointee may be the
 `String` that `alloc::string` declares an `eq` for (`ib_ptr_differs`).
+
+**Functions that never return, and the process entry.** The builder's divergence rule was made for `panic`: a
+sub-build that answers no value with `term` set, and nothing refused, has diverged. A call of a function of type
+`Never` now follows it (`ib_never_end`), so it may stand wherever `panic` may: as a statement, as the function's
+tail, as an operand, and as a branch of an `if` or `match` whose value is a scalar, a struct, an enum, a view or
+an array (`ib_diverging_call`). The right operand of `and` / `or` and the condition of a `while` may diverge too.
+A literal branch beside a diverging one, `if c { 10 } else { exit(1) }` with no type from its context, has no
+type in sema's record and stays refused as a sema gap. The x86_64 selector takes a program's own `_start`, or a
+function exported under that name, and aligns the stack in its prologue: the kernel enters it with an aligned
+stack and no return address (ABI §3.3), so after `pushq %rbp` every call would be eight bytes off (ABI §3.2).
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own

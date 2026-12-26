@@ -342,8 +342,15 @@
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
 # lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
 # programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
-src=39
-lib=248
-corpus=1438
+#
+# #1992, functions that never return: the IR builder builds `exit`, the calls of it in every position, and the
+# x86_64 selector takes a program's own `_start`. Measured on omen with this change's own Stage3
+# (`scripts/ir_census.sh --targets --part targets --jobs 3`, fd 96), on main `75cd941c`: src 39 -> 38 (`_start`),
+# lib 248 -> 247 (`base::process::exit`), corpus 1438 -> 1427; pilots and refused do not move. The corpus count
+# holds four functions of the new fixtures that stay legacy: `sp` of test/ir_never_start.al, a naked function,
+# and the one function of each of three fixtures that calls `print`.
+src=38
+lib=247
+corpus=1427
 pilots=56
 refused=318
