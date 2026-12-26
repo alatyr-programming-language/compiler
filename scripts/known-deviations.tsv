@@ -240,8 +240,10 @@ aarch64	test/ir_inst_type_app.al	run/139	#2294
 aarch64	test/ir_lit_store.al	run/133	#1188
 aarch64	test/ir_method_two_modules.al	run/133	#1193
 aarch64	test/ir_nested_type_argument.al	run/133	#1193
+aarch64	test/ir_option_bool.al	run/133	#1187
 aarch64	test/ir_padded_param.al	run/133	#1188
 aarch64	test/ir_panic_str.al	run/133	#1184
+aarch64	test/ir_slice_spelled_param.al	link/1	#1207
 aarch64	test/ir_spelling_across_modules.al	run/133	#1193
 aarch64	test/ir_stack_params.al	run/133	#1727
 aarch64	test/ir_store_recorded_pointee.al	run/133	#1193
@@ -901,9 +903,11 @@ riscv64	test/ir_inst_type_app.al	run/139	#2294
 riscv64	test/ir_lit_store.al	run/133	#1188
 riscv64	test/ir_method_two_modules.al	run/133	#1193
 riscv64	test/ir_nested_type_argument.al	run/133	#1193
+riscv64	test/ir_option_bool.al	run/133	#1187
 riscv64	test/ir_padded_param.al	run/133	#1188
 riscv64	test/ir_panic_str.al	run/133	#1184
 riscv64	test/ir_ptr_agree.al	run/133	#1187
+riscv64	test/ir_slice_spelled_param.al	link/1	#1207
 riscv64	test/ir_spelling_across_modules.al	run/133	#1193
 riscv64	test/ir_stack_params.al	run/133	#1727
 riscv64	test/ir_store_recorded_pointee.al	run/133	#1193
@@ -1566,10 +1570,12 @@ wasm	test/ir_lit_store.al	run/134	#1188
 wasm	test/ir_method_two_modules.al	run/134	#1193
 wasm	test/ir_narrow_taken.al	run/134	#2482
 wasm	test/ir_nested_type_argument.al	run/134	#1193
+wasm	test/ir_option_bool.al	run/134	#1187
 wasm	test/ir_padded_param.al	run/134	#1188
 wasm	test/ir_panic_str.al	run/134	#1184
 wasm	test/ir_place_arg_scalar.al	run/134	#1692
 wasm	test/ir_ptr_agree.al	run/134	#1187
+wasm	test/ir_slice_spelled_param.al	run/134	#1200
 wasm	test/ir_spelling_across_modules.al	run/134	#1193
 wasm	test/ir_store_recorded_pointee.al	run/134	#1193
 wasm	test/ir_str_at_view_eq.al	run/134	#1188
