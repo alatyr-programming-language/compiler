@@ -2700,7 +2700,7 @@ ap_synth_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
     or nm == "Some" or nm == "None" or nm == "eq" or nm == "lt" or nm == "alloc_into" or nm == "isize"
     or ap_defer_marker(src, s, n) or nm == "print" or nm == "print_one"
     or nm == "print_one_int" or nm == "print_one_float" or nm == "main" or nm == "_start" or nm == "sort"
-    or nm == "display"
+    or nm == "display" or nm == "print_uint"
 }
 ## Whether `src[s .. s+n]` is one of the parser's `defer` marker calls (`parser.al`'s defer desugar): a
 ## statement, not a callee. Part of `ap_synth_name`'s list, and the builder's `ECallDefer` cause.
@@ -4097,26 +4097,27 @@ sty_get_key := fn(sp : StySpace, k : usize, iw : usize, tw : usize) -> VTy {
 ## parameter, never a type read off an expression's shape.
 ## What a spelling names before its wrappers: the type its text spells (`SfText`), the byte view `str`
 ## no declaration spells (`SfBytesView`), or the native signed integer an unannotated literal defaults
-## to (`SfI64`, Types §9.1), or the byte a byte view holds (`SfU8`), or the type of the tuple literal at the
-## node `call`, whose components differ and are each spelled on their own (`SfTupleLit`, Types §6.1) — the four
+## to (`SfI64`, Types §9.1; `SfCharLit` where that literal is a `char`), or the byte a byte view holds (`SfU8`), or the type of the tuple literal at the
+## node `call`, whose components differ and are each spelled on their own (`SfTupleLit`, Types §6.1) — these
 ## have no text.
-pub SpellForm := enum { SfText, SfBytesView, SfI64, SfU8, SfTupleLit }
+pub SpellForm := enum { SfText, SfBytesView, SfI64, SfCharLit, SfU8, SfTupleLit }
 ## `layers` wraps that type, outermost first in base 4 from the low digit: 1 a pointer to it (`ptr(x)`
 ## of a value of that type), 2 an array of it (`[e0, e1, …]`), 3 a view of it (`a[lo..hi]` of such an
 ## array). None has text of its own.
 pub TySpell := struct { s : usize, n : usize, form : SpellForm, layers : u64, ed : usize, he : usize, call : Option(ptr(Expr)) }
 ## Is `sp` exactly the byte view (no wrapper)?
-pub spell_bytes_view := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfBytesView => { sp.layers == 0 }; SfText | SfI64 | SfU8 | SfTupleLit => { false } } }
+pub spell_bytes_view := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfBytesView => { sp.layers == 0 }; SfText | SfI64 | SfCharLit | SfU8 | SfTupleLit => { false } } }
 ## Is `sp`'s outermost wrapper an array, or a pointer?
 pub spell_array := fn(sp : TySpell) -> bool { sp.layers % 4 == 2 }
 pub spell_ptr_layer := fn(sp : TySpell) -> bool { sp.layers % 4 == 1 }
 pub spell_view_layer := fn(sp : TySpell) -> bool { sp.layers % 4 == 3 }
 ## Is `sp` a type written in the source, with no wrapper around it?
-pub spell_is_text := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfU8 | SfTupleLit => { false } } }
-## Is `sp` the native signed integer of an unannotated literal (no wrapper)?
-pub spell_i64 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfI64 => { sp.layers == 0 }; SfText | SfBytesView | SfU8 | SfTupleLit => { false } } }
-pub spell_u8 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfU8 => { sp.layers == 0 }; SfText | SfBytesView | SfI64 | SfTupleLit => { false } } }
-pub spell_tuple_lit := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfTupleLit => { sp.layers == 0 }; SfText | SfBytesView | SfI64 | SfU8 => { false } } }
+pub spell_is_text := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfText => { sp.n != 0 and sp.layers == 0 }; SfBytesView | SfI64 | SfCharLit | SfU8 | SfTupleLit => { false } } }
+## Is `sp` the native signed integer of an unannotated literal (no wrapper)? A `char` literal is held as one.
+pub spell_i64 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfI64 | SfCharLit => { sp.layers == 0 }; SfText | SfBytesView | SfU8 | SfTupleLit => { false } } }
+pub spell_char_lit := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfCharLit => { sp.layers == 0 }; SfText | SfBytesView | SfI64 | SfU8 | SfTupleLit => { false } } }
+pub spell_u8 := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfU8 => { sp.layers == 0 }; SfText | SfBytesView | SfI64 | SfCharLit | SfTupleLit => { false } } }
+pub spell_tuple_lit := fn(sp : TySpell) -> bool { f : SpellForm = sp.form; match f { SfTupleLit => { sp.layers == 0 }; SfText | SfBytesView | SfI64 | SfCharLit | SfU8 => { false } } }
 pub sty_spell_put := fn(e : ptr(Expr), t : TySpell) {
   ## unchecked-ok: the node's address is the table key; nothing reads it back as a pointer.
   k := unchecked bitcast(usize, e)
