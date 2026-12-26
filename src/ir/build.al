@@ -30,6 +30,8 @@ streq := lower_ctx::streq
 (ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Function values and calls through them (`src/ir/build/fnval.al`).
 (IbFnV, ib_spells_fn, ib_fn_value, ib_bs_fn_decl, ib_fn_callee, ib_fn_result_agg, ib_fn_call) := fnval
+## Aggregates out of `bitcast` (`src/ir/build/aggval.al`).
+(ib_bitcast_agg, ib_agg_bitcast) := aggval
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -4029,9 +4031,10 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       tpo : Option(IbSub) = ib_try_payload_sub(bp, a, ti)
       match tpo { Some(tp) => { return ib_agg_named(bp, a, tp.s, tp.n) }; None => {} }
     }
+    Expr::Bitcast(bi, bts, btl) => { return ib_bitcast_agg(bp, a, bi, bts, btl) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
-      | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+      | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
     ## #2245 — a value loop has its `break` values' type.
     Expr::Loop(lb) => { return ib_loop_agg_type(bp, a, e) }
   }
@@ -4564,9 +4567,10 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
       }
     }
     Expr::Try(ti) => { return ib_agg_try(bp, a, e, ti, st) }
+    Expr::Bitcast(bi, bts, btl) => { return ib_agg_bitcast(bp, a, bi, st) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit
-      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast => {}
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef => {}
     Expr::Loop(lb) => {
       lf := ib_agg_loop(bp, a, lb, st)
       if ib_b_failed(bp) { return Option(IbObj).None }
