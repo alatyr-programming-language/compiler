@@ -2188,6 +2188,7 @@ ib_may_be_lib_call := fn(bp : ptr(mut IbB), ce : IbCallee, na : usize) -> bool {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(g)))
       na < d.arity
     }
+    ## wildcard-ok: asks for ONE refusal cause among all of `Construct`; a new cause is not an unbound name
     CeNo(c) => { match c { ECallUnbound => { true }; _ => { false } } }
     CeFn(x) => { false }
   }
