@@ -9623,6 +9623,253 @@ check_ir_bitcast_ptr() {
   if [ "$bad" = 0 ]; then echo "ok   ir #980 ptr<->integer bitcast: built under a grant and selected on four backends, erased or kept (#1781); narrow, unequal, float and ungranted shapes are never built"; else fail=1; fi
 }
 
+## #2285 / Declarations §6.1 (FN-15), Modules §4.1 (MOD-4): a module-level alias of a function joins the overload
+## set of a prelude name, so a call its parameters accept reaches the declared function. Every alias here has the
+## name of a built-in the compiler lowers itself, over a function whose result the built-in cannot give.
+## The programs are kept here and not in the corpus: the shared IR does not build a call through a renaming
+## alias (#2156), and the corpus count of functions left to the old emitter is at its ceiling.
+## NON-VACUOUS: on `0c5b78f8` `plain` does not build on x86_64 and `views` answers 2 there.
+check_alias_over_builtin() {
+  local d="$T/alias_over_builtin" n got bad=0
+  rm -rf "$d"; mkdir -p "$d/plain/src" "$d/views/src" || { echo "FAIL alias_over_builtin: scratch"; fail=1; return; }
+  cat > "$d/plain/package.al" <<'AL'
+## Issue #2285 / Declarations §6.1 (FN-15), Modules §4.1 (MOD-4) — a module-level alias of a function joins
+## the overload set of a prelude name, so a call its parameters accept reaches the declared function. Each of
+## the aliases below has the name of a built-in the compiler lowers itself, and each function gives a result
+## the built-in cannot give.
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2285-alias-over-intrinsic",
+    ),
+  ],
+)
+AL
+  cat > "$d/plain/src/m.al" <<'AL'
+## Module `m`: the functions the root names through aliases.
+pub P := struct { a : u64, b : u64 }
+
+pub add := fn(x : u64, y : u64) -> u64 { x + y }
+pub scale := fn(p : P) -> u64 { p.a * p.b }
+pub weigh := fn(x : u64) -> u64 { x + 3 }
+pub sum := fn(x : f64, y : f64) -> f64 { x + y }
+pub join := fn(x : u8, y : u8) -> u8 { x + y }
+AL
+  cat > "$d/plain/src/main.al" <<'AL'
+## Module `main`: aliases with the names of built-ins, called with arguments the declared functions take.
+shl := m::add
+rotr := m::add
+size := m::scale
+align := m::weigh
+rotl := m::sum
+shr := m::join
+
+main := fn() -> u64 {
+  if shl(40, 2) != 42 { return 1 }
+  if rotr(1, 2) != 3 { return 2 }
+  if size(m::P(a = 5, b = 2)) != 10 { return 3 }
+  if align(4) != 7 { return 4 }
+  if rotl(1.5, 2.0) != 3.5 { return 5 }
+  a : u8 = 40
+  if shr(a, 2) != 42 { return 6 }
+  42
+}
+AL
+  cat > "$d/views/package.al" <<'AL'
+## Issue #2285 / Declarations §6.1 (FN-15), Modules §4.1 (MOD-4) — the aliases of issue2285_alias_over_intrinsic
+## over functions that take a `str`, declared in module `sub`. The built-ins of
+## these names answer something else: `str_eq` is true for equal texts, `byte_at` gives 97 and `forget` nothing.
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2285-alias-over-view-intrinsic",
+    ),
+  ],
+)
+AL
+  cat > "$d/views/src/m.al" <<'AL'
+## Module `m`: the functions `sub` names through aliases.
+pub never := fn(a : str, b : str) -> bool { false }
+pub at := fn(s : str, i : u64) -> u64 { s.len + i }
+pub keep := fn(x : u64) -> u64 { x + 1 }
+AL
+  cat > "$d/views/src/main.al" <<'AL'
+## The entry module.
+main := fn() -> u64 { sub::here() }
+AL
+  cat > "$d/views/src/sub.al" <<'AL'
+## Module `sub` declares the aliases and calls through them (Modules §4.1).
+str_eq := m::never
+byte_at := m::at
+forget := m::keep
+
+pub here := fn() -> u64 {
+  if str_eq("a", "a") { return 1 }
+  byte_at("abc", 37) + forget(1)
+}
+AL
+  ## #2285: the other ways to spell such an alias, and what an alias of the root does not reach. `_aob_pkg` writes
+  ## package <name> with module `m` (functions), `m::i` (a nested one), <main> and <extra lines of package.al>.
+  _aob_pkg() { # name, extra package.al lines, src/m.al tail, src/main.al, src/a.al
+    mkdir -p "$d/$1/src/m"
+    { grep -v '^##' "$d/plain/package.al"; printf '%s\n' "$2"; } > "$d/$1/package.al"
+    { cat "$d/plain/src/m.al"; printf '%s\n' "$3"; } > "$d/$1/src/m.al"
+    printf '%s\n' 'pub f := fn(x : u64, y : u64) -> u64 { x + y }' 'pub shl := fn(x : u64, y : u64) -> u64 { x + y }' \
+      'pub rotl := fn(x : u64, y : u64) -> u64 { x + y }' 'pub own := fn() -> u64 { rotl(40, 2) }' > "$d/$1/src/m/i.al"
+    printf '%s\n' "$4" > "$d/$1/src/main.al"
+    [ -z "${5:-}" ] || printf '%s\n' "$5" > "$d/$1/src/a.al"
+  }
+  ## a nested module path, under another name and under the function's own; a path written inside the parent
+  ## module; a function declared in the nested module and called there
+  _aob_pkg nested "" 'rotr := i::f
+pub inner := fn() -> u64 { rotr(40, 2) }' 'shr := m::i::f
+shl := m::i::shl
+main := fn() -> u64 {
+  if shr(40, 2) != 42 { return 1 }
+  if shl(40, 2) != 42 { return 2 }
+  if m::inner() != 42 { return 3 }
+  m::i::own()
+}'
+  ## `bitcast := m::add` is module `a`'s own: `main` keeps the prelude's
+  _aob_pkg scoped "" "" 'conv := fn(T : type, x : T) -> u64 { unchecked bitcast(T, x) }
+main := fn() -> u64 {
+  v : u64 = 2
+  a::k() + conv(u64, v)
+}' 'bitcast := m::add
+pub k := fn() -> u64 { bitcast(38, 2) }'
+  ## the root module (`package.al`) names its aliases for the package's modules, not for the library's
+  ## text: `alloc::vec` keeps the prelude's `size` and `align`. A call through such an alias is not linked yet,
+  ## under any name, so the program makes none.
+  _aob_pkg root 'shl := m::add
+align := m::weigh
+size := m::scale' "" 'main := fn() -> u64 {
+  a::one() + 2
+}' 'sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+pub one := fn() -> u64 {
+  neg1 : isize = 0 - 1
+  r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, neg1), 0)
+  bp := unchecked bitcast(ptr(mut bits8), bitcast(usize, r))
+  mut ar := arena_over(bp, 65536)
+  mut v := alloc::vec::new(u64, ptr(ar))
+  alloc::vec::push(u64, v, 40).expect("push")
+  alloc::vec::at(u64, ptr(v), 0)
+}'
+  ## a function binds its name in its own module and the modules under it only: `m`'s and `m::i`'s declarations say
+  ## nothing about the prelude's calls in `main` and in `a` (Declarations §6.1)
+  _aob_pkg unrelated "" 'pub shr := fn(x : u64, y : u64) -> u64 { x + y }
+pub size := fn(p : P) -> u64 { p.a }' 'main := fn() -> u64 {
+  if shl(10, 2) != 40 { return 1 }
+  if shr(80, 1) != 40 { return 2 }
+  if rotl(10, 2) != 40 { return 3 }
+  a::k()
+}' 'pub k := fn() -> u64 { size(u64) + 34 }'
+  _aob_pkg unrelated_x86 "" 'pub bitcast := fn(x : u64, y : u64) -> u64 { x + y }
+pub str_eq := fn(x : str, y : str) -> bool { false }
+pub expect := fn(p : P) -> u64 { p.a }
+pub len := fn(p : P) -> u64 { p.b }
+pub fence := fn(x : u64) -> u64 { x + 2 }' 'conv := fn(T : type, x : T) -> u64 { unchecked bitcast(T, x) }
+g := fn(x : u64) -> Result(u64, u64) { Result(u64, u64).Ok(x) }
+main := fn() -> u64 {
+  if not str_eq("a", "a") { return 1 }
+  r := [1, 2, 3]
+  if len(r) != 3 { return 2 }
+  fence(Ordering.seq_cst)
+  v : u64 = 2
+  g(40).expect("p") + conv(u64, v)
+}'
+  ## `v.f()` is `f(v)` (Modules §2), so a method call finds its function by scope and not in the module of the
+  ## receiver's type: `m`'s functions are reached by their path, or through an alias `main` binds
+  _aob_recv='pub size := fn(p : P) -> u64 { p.a }
+pub align := fn(p : P) -> u64 { p.a }
+pub len := fn(p : P) -> u64 { p.a }
+pub expect := fn(p : P) -> u64 { p.a }
+pub shl := fn(p : P, n : u64) -> u64 { p.a + n }
+pub raise := fn(p : P, n : u64) -> u64 { p.a + n }'
+  ## (an alias named as functions of both `m` and `m::i` traps on the twins, under any name: #2347, #2348)
+  _aob_pkg receiver "" "$_aob_recv" 'size := m::size
+rotr := m::raise
+main := fn() -> u64 {
+  v := m::P(a = 42, b = 1)
+  if m::size(v) != 42 { return 1 }
+  if m::align(v) != 42 { return 2 }
+  if m::len(v) != 42 { return 3 }
+  if m::expect(v) != 42 { return 4 }
+  if m::shl(v, 1) != 43 { return 5 }
+  if v.rotr(1) != 43 { return 6 }
+  if rotr(v, 2) != 44 { return 7 }
+  v.size()
+}'
+  ## with no such binding the prelude's function resolves the call alone, and takes no struct: refused at the
+  ## call, never the shifted first word (84)
+  for n in 'v.shl(1)' 'shl(v, 1)' 'v.rotr(1)' 'v.size()' 'align(v)'; do
+    _aob_pkg refused "" "$_aob_recv" "main := fn() -> u64 {
+  v := m::P(a = 42, b = 1)
+  $n
+}"
+    if "$CC" check "$d/refused/package.al" >/dev/null 2>"$d/refused.err"; then
+      echo "FAIL alias_over_builtin: check accepts $n, the prelude's function over a struct"; bad=1
+    elif ! grep -q 'at line 3 in main' "$d/refused.err"; then
+      echo "FAIL alias_over_builtin: $n is not refused at its line"; head -4 "$d/refused.err" | sed 's/^/     /'; bad=1
+    fi
+  done
+  for n in plain views nested scoped root unrelated unrelated_x86 receiver; do
+    if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
+      echo "FAIL alias_over_builtin: $n does not build on x86_64"; head -4 "$d/$n.err" | sed 's/^/     /'; bad=1; continue
+    fi
+    _e2e_exec "$d/$n.out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "alias_over_builtin $n" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n(x86_64) got $got want 42"; bad=1; }
+  done
+  ## an alias of a re-export (Modules §4.3) is not linked under any name yet; it must not run the built-in
+  _aob_pkg reexport "" 'pub g := add' 'shl := m::g
+main := fn() -> u64 { shl(40, 2) }'
+  if "$CC" -o "$d/reexport.out" "$d/reexport/package.al" >/dev/null 2>&1; then
+    _e2e_exec "$d/reexport.out" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: reexport(x86_64) built and got $got, due 42 or a failed build"; bad=1; }
+  fi
+  ## `views` traps on the twins: they have no `str` literal argument (#1184). `root` is not here: the twins do not
+  ## compile the declarations of `package.al` at all (#2346). Nor are
+  ## `scoped` and `unrelated_x86`: a generic `conv` and `expect` trap there alone.
+  _aob_gas() { # verb, tool prefix, qemu
+    command -v "$2-as" >/dev/null 2>&1 && command -v "$3" >/dev/null 2>&1 || return 0
+    for n in plain nested unrelated receiver; do
+      "$CC" "$1" "$d/$n/package.al" > "$d/p.s" 2>/dev/null && "$2-as" "$d/p.s" -o "$d/p.o" 2>/dev/null &&
+        "$2-ld" "$d/p.o" -o "$d/p.elf" 2>/dev/null || { echo "FAIL alias_over_builtin: $n($1) emit/as/ld"; bad=1; continue; }
+      _e2e_exec "$3" "$d/p.elf" >/dev/null 2>&1; got=$?
+      [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n($1) got $got want 42"; bad=1; }
+    done
+  }
+  _aob_gas aarch64 aarch64-unknown-linux-gnu qemu-aarch64
+  _aob_gas riscv64 riscv64-unknown-linux-gnu qemu-riscv64
+  unset -f _aob_gas _aob_pkg
+  unset _aob_recv
+  if command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1; then
+    for n in plain nested unrelated receiver; do
+      if "$CC" wat "$d/$n/package.al" > "$d/p.wat" 2>/dev/null && wat2wasm "$d/p.wat" -o "$d/p.wasm" 2>/dev/null; then
+        _e2e_exec wasmtime "$d/p.wasm" >/dev/null 2>&1; got=$?
+        [ "$got" = 42 ] || { echo "FAIL alias_over_builtin: $n(wat) got $got want 42"; bad=1; }
+      else echo "FAIL alias_over_builtin: $n(wat) emit/wat2wasm"; bad=1; fi
+    done
+  fi
+  if [ "$bad" = 0 ]; then echo "ok   alias_over_builtin: aliases of functions win over the built-ins of their names"; else fail=1; fi
+}
+
 ## #1865: two `expr Index` shapes the builder now builds, each a checked read (Types §6.4). A runtime
 ## index into a module-global word array, `G[i]` (`ir_index_global_rt`), is `bound i, N` + `gep` from
 ## `addr @G`; the twins select it. x86_64 declines `addr @G` of an array (`sx_addr` takes only a scalar
@@ -13589,9 +13836,37 @@ root_package_test qualified_fn_alias "T _start" "T main__main" "T lower__b__run"
 ## field (the checker's half), or a qualified path (the control), on the check, run and build paths.
 root_package_test issue1734_alias_callee_agg_result "T _start" "T main__main" "T m__mk" "T m__weigh"
 root_package_test issue1734_alias_callee_agg_result_check "T _start" "T main__main" "T m__mk" "T m__weigh"
+## #2156 / Modules §4.1 — an alias that RENAMES a struct-returning function (`mk2 := m::mk`): no function
+## carries the call's name, and x86_64 read the struct result as a scalar. The twins answer it through the
+## corpus walk (`package.al`'s `## expect: run 42`).
+root_package_test issue2156_rename_alias_agg_result "T _start" "T main__main" "T m__mk" "T m__wide" "T m__weigh"
+## The alias's name after a same-named local whose block ended (Declarations §6.1), on every backend; the
+## callers the shared IR refuses are in `str_ret_call_field`. Two calls stay refused, never answered.
+run issue2156_alias_after_local 42
+run_a64 issue2156_alias_after_local 42
+run_rv64 issue2156_alias_after_local 42
+run_wat issue2156_alias_after_local 42
+build_reject_has issue2156_alias_target_hidden_neg "a function whose own name a local hides here"
+build_reject_has issue2156_alias_named_arg_neg "named arguments in a call through an alias of a function"
+build_reject_has issue2156_alias_result_type_neg "type mismatch at line 7"
+build_reject_has issue2156_alias_arity_neg "needs an argument (Functions §2.3, §5.1) at line 7"
+build_reject_has issue2156_alias_in_out_neg "immutable binding at line 7"
+build_reject_has issue2156_alias_missing_field_neg "unbound name at line 10"
+build_reject_has issue2156_alias_nested_line_neg "at line 9"
+root_package_test issue2156_alias_cross_module_default "T _start" "T main__main" "T m__f" "T m__nine"
+root_package_test issue2156_alias_of_type_not_fn "T _start" "T main__main"
+root_package_test issue2156_alias_overload_default "T _start" "T main__main"
+run issue2156_overload_set_default 42
 ## #1739: an import alias beside a qualified call to the same module; the twins answer it through
 ## the corpus walk (`package.al`'s `## expect: run 42`).
 root_package_test issue1739_alias_call_beside_qualified "T _start" "T main__main" "T m__mk" "T m__two"
+check_alias_over_builtin
+## #2285, #1719: the call is judged by the parameters of the function the alias names, as for a declared one.
+## NON-VACUOUS: `0c5b78f8` accepts it and runs the built-in shift.
+check_build_located issue2285_alias_over_intrinsic_neg 8 "type mismatch"
+check_build_located issue2285_shift_operand_neg 6 "type mismatch"
+check_build_located issue2285_rotate_array_neg 5 "type mismatch"
+check_build_located issue2285_shift_float_neg 5 "type mismatch"
 root_package_test issue1734_qualified_callee_agg_result "T _start" "T main__main" "T m__mk" "T m__weigh"
 ## #1737 / Modules §3, Types §4.1 — a struct's field types are its declaring module's, when the caller
 ## declares a same-named type; the control has no collision. NON-VACUOUS: 0 on `b74089f3` (x86_64).

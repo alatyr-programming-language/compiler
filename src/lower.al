@@ -3221,6 +3221,15 @@ const_rhs := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ptr(Expr)
   }
   v
 }
+## The value a binding at `use_s` is sized by. `const_rhs` answers a name only for an alias of a function
+## (`z := loc`); with a local `z` in scope the name is that local, whatever its size, and the store
+## (`lower::assign::const_rhs_unshadowed`) copies it (#2156). Every other constant is sized as before.
+const_rhs_sized := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), slots : ptr(SVec), ctslots : ptr(SVec), use_s : usize) -> ptr(Expr) {
+  r := const_rhs(v, decls, src)
+  vn := var_name_span(v)
+  if vn.n != 0 and var_name_span(r).n != 0 and name_shadowed(slots, ctslots, src, vn.s, vn.n, use_s) { return v }
+  r
+}
 ## The VALUE expr of field `[fs, fl)` of a module-level CONST STRUCT named by `base` (`ORIGIN.x`
 ## where `ORIGIN := Pt(x = …, y = …)`), else null. The const's `StructLit` args are in field
 ## DECLARATION order (as `emit_struct_assign` places them), so the field's value is the arg at its
@@ -21448,13 +21457,19 @@ overload_arg_fits := fn(src : ptr(u8), e : ptr(Expr), at : CSpan, pm : Param, tp
   ## parameter, never a struct / enum / str / float one. So `h(2, 10)` selects the `h(u64, u64)` overload
   ## over `h(u64, A)` / `h(u64, B)` (both structs), rather than being an ambiguous wildcard. A NON-literal
   ## uninferable arg stays a wildcard (match anything).
-  if arg_is_num_literal(e) { return sema::sema_int_overload_param(src, pb.s, pb.n) }
+  ## An integer literal is no `bool` and a `bool` literal is no integer (Types §9.1), and an alias stands for
+  ## its type: `f(6)` over `f(n : N, k : u64 = 3)`, `N := u64`, beside `f(b : bool)` is the first (#2156).
+  pu := mono_targ_unalias(src, pb.s, pb.n)
+  pl := base_type_name(src, pu.s, pu.n)
+  if arg_is_num_literal(e) {
+    return sema::sema_int_overload_param(src, pl.s, pl.n) and arg_is_bool_literal(e) == (str_at((src + pl.s), pl.n) == "bool")
+  }
   ## a bare float literal (`2.0`) mirrors the integer case: only a FLOAT scalar parameter, so `g(2.0)`
   ## selects `g(f64)` over `g(u64)` rather than matching both (an ambiguous call, a bare undefined label).
-  if arg_is_float_literal(e) { return sema::sema_float_overload_param(src, pb.s, pb.n) }
+  if arg_is_float_literal(e) { return sema::sema_float_overload_param(src, pl.s, pl.n) }
   ## a bare STRING literal binds only to a `str` parameter: as a wildcard it left `f("ok")` over
   ## `f(u64)` / `f(str)` ambiguous, a bare callee label that matches neither definition (Functions §1.4).
-  if str_lit_info(e).is_s { return str_at((src + pb.s), pb.n) == "str" }
+  if str_lit_info(e).is_s { return str_at((src + pl.s), pl.n) == "str" }
   true
 }
 
@@ -21497,6 +21512,16 @@ arg_is_num_literal := fn(e : ptr(Expr)) -> bool {
     Expr::Num(v, s, n) => { true }
     Expr::BoolLit(v) => { true }
     Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+
+arg_is_bool_literal := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::BoolLit(v) => { true }
+    Expr::Num | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
@@ -35022,30 +35047,41 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
+## The module of the function being lowered, and the module that declares the default written into it.
+DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize }
+## Is the function that a default calls as `[cs, cs+cl)` the same one from the caller's module as from the
+## default's own? A local or a module-level value of that name would be called instead (Declarations §6.1).
+default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, at : DefaultAt) -> bool {
+  if cl == 0 or driver::d_colon_pos(src, cs, cl) >= 0 { return false }
+  if driver::d_ovl_bind_count(cs, cl, src) != 0 or walk_module_value(decls, src, CSpan(s = cs, n = cl)) { return false }
+  own := callee_decl_idx(decls, src, cs, cl, at.ds, at.dl)
+  own >= 0 and own == callee_decl_idx(decls, src, cs, cl, at.ms, at.ml)
+}
 ## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
 ## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
-## function name is resolved in the module of the function being lowered.
-default_closed := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+## function name is resolved in the module of the function being lowered, so a call is as good only when its
+## name is the same function there (`default_call_same`).
+default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
   match deref(e) {
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { true }
-    Expr::Bin(op, l, r) => { default_closed(l, src) and default_closed(r, src) }
-    Expr::Unchecked(inner) => { default_closed(inner, src) }
-    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, src) }
-    Expr::Call(cs, cl, na, ah) => { lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) and default_args_closed(ah, src) }
-    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, src) }
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, src) }
-    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, src) }
+    Expr::Bin(op, l, r) => { default_closed(l, decls, src, at) and default_closed(r, decls, src, at) }
+    Expr::Unchecked(inner) => { default_closed(inner, decls, src, at) }
+    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, decls, src, at) }
+    Expr::Call(cs, cl, na, ah) => { (lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) or default_call_same(decls, src, cs, cl, at)) and default_args_closed(ah, decls, src, at) }
+    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, decls, src, at) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, decls, src, at) }
+    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, decls, src, at) }
     Expr::Var | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
       | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
   }
 }
-default_args_closed := fn(head : Option(ptr(mut Arg)), src : ptr(u8)) -> bool {
+default_args_closed := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
   mut g : Option(ptr(mut Arg)) = head
   loop {
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
-        if not default_closed(ga.e, src) { return false }
+        if not default_closed(ga.e, decls, src, at) { return false }
         g = ga.next
       }
       None => { break }
@@ -35131,7 +35167,10 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
                   defp := unchecked bitcast(ptr(Expr), pm.pps)
-                  if driver::d_colon_pos(src, cs, cl) >= 0 and not default_closed(defp, src) { reject_default_scope(src, cs, cl, pm) }
+                  if driver::d_colon_pos(src, cs, cl) >= 0 {
+                    at := DefaultAt(ms = ms, ml = ml, ds = cd.mod_start, dl = cd.mod_len)
+                    if not default_closed(defp, decls, src, at) { reject_default_scope(src, cs, cl, pm) }
+                  }
                   h := mk_arg(deref(mar), Arg(e = defp, next = Option.None))
                   match tail {
                     Some(tl0) => {

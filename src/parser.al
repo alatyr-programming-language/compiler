@@ -2060,19 +2060,28 @@ pub set_structs_tbl := fn(p : usize) { P_STRUCTS_TBL = p }
 ## Whether the struct field-order table is present (non-zero).
 structs_known := fn() -> bool { return P_STRUCTS_TBL != 0 }
 
-## #1718 — does the PROGRAM declare a module-level fn named `bitcast`? `bitcast` is a prelude identifier,
+## #1718 — the PROGRAM's module-level declarations of a fn named `bitcast`. `bitcast` is a prelude identifier,
 ## not a keyword (Grammar §2.3), and such a declaration joins the name's overload set (Declarations
 ## §6.1). The parser builds the reinterpret before any declaration is known, so the driver answers this
-## from PASS 1's decls (`lower_layout::program_declares_fn`) and sets it for PASS 2. When it holds,
+## from PASS 1's decls (`lower_layout::collect_program_fn`) and sets it for PASS 2. Where one is in reach,
 ## `bitcast(…)` parses as an ordinary call unless its first argument is a type (`bitcast_type_first`),
 ## the one shape only the prelude's reinterpret accepts: the lowerings route an ordinary call to the
 ## declaration (`lower_layout::callee_is_program_fn`), and sema refuses, located, a call no program
-## declaration of the name provably accepts (#1719). False on every single-pass path, which keeps the
-## old parse.
-mut P_PROG_BITCAST := false
+## declaration of the name provably accepts (#1719). `None` on every single-pass path, which keeps
+## the old parse.
+mut P_PROG_BITCAST : Option(ptr(rt::Vec)) = Option.None
 
-## Set by the driver between its parse passes (`false` before PASS 1).
-pub set_prog_bitcast := fn(b : bool) { P_PROG_BITCAST = b }
+## Set by the driver between its parse passes, cleared before PASS 1.
+pub set_prog_bitcast := fn(p : ptr(rt::Vec)) { P_PROG_BITCAST = Option(ptr(rt::Vec)).Some(p) }
+pub clear_prog_bitcast := fn() { P_PROG_BITCAST = Option(ptr(rt::Vec)).None }
+## May `bitcast` in the module being parsed mean the program's?
+prog_bitcast_here := fn(pc : PC) -> bool {
+  t : Option(ptr(rt::Vec)) = P_PROG_BITCAST
+  match t {
+    Some(v) => { lower_layout::parses_program_bitcast(v, pc.src, pc.mod_s, pc.mod_l) }
+    None => { false }
+  }
+}
 
 ## Is the cursor (on the `(` of `bitcast(`) at an argument list of exactly TWO arguments, the only shape
 ## the reinterpret `bitcast(T, v)` has? One comma at paren/bracket/brace depth 0 before the matching `)`.
@@ -3485,10 +3494,10 @@ p_factor := fn(in out pc : PC) -> ptr(mut Expr) {
       ## the compiler's own bitcasts) is the identity class, erased before lowering → fixpoint-neutral. While scanning the target type, capture the pointee name span (the
       ## last ident at paren-depth 1 of a `ptr(…)` head), while `tgt_s`/`tgt_e` retain the complete
       ## target text for the formatter and pointer-specific lower paths.
-      ## #1718: only the two-argument shape, and beside a program-declared `bitcast` (`P_PROG_BITCAST`)
+      ## #1718: only the two-argument shape, and beside a program-declared `bitcast` (`prog_bitcast_here`)
       ## only when the first argument is a type (`bitcast_type_first`); otherwise the call falls through
       ## to the ordinary call parse below.
-      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and cur(pc).kind == 10 and bitcast_two_args(pc) and (not P_PROG_BITCAST or bitcast_type_first(pc)) {
+      if str_eq(str_at(pc.src + t.start, t.len), "bitcast") and cur(pc).kind == 10 and bitcast_two_args(pc) and (not prog_bitcast_here(pc) or bitcast_type_first(pc)) {
         pc.idx = pc.idx + 1               ## '('
         mut bdepth := 0
         mut sawptr := false               ## the target head is `ptr`
