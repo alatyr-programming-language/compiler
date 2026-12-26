@@ -8996,7 +8996,7 @@ AL
 mut HELD : u64 = 0
 mk := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; r }
 mkb := fn(b : u8) -> [u8; 1] { [b] }
-neg := fn(b : i32) -> [i32; 1] { [0 - b] }
+neg := fn(b : i32) -> [i32; 1] { r : [i32; 1] = [0 - b]; r }
 Ops := struct { f : fn(u64) -> [u64; 1], n : u64 }
 gid := fn(T : type, x : T) -> T { x }
 strs := fn(T : type, b : T) -> [str; 3] { r : [str; 3] = ["a", "b", "c"]; r }
