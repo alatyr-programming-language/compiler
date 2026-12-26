@@ -345,11 +345,11 @@
 #
 # #1992, for the types whose layout the IR builder now decides: struct, enum, view and array elements of arrays
 # and views, raw unions, tuples and fixed arrays as parameters and results, function values, slice variadics,
-# aggregates out of `bitcast`, literals without an annotation. Measured on omen with this change's own compiler
-# (`scripts/ir_census.sh --gate --targets --jobs 3`), with main f74686a3 merged:
-# corpus 1595 -> 1358, pilots 76 -> 46, refused 319 -> 315; src and lib do not move.
+# aggregates out of `bitcast`, literals without an annotation. Measured natively with this change's own compiler
+# (`scripts/ir_census.sh --gate --targets`), with main 52fa35017 merged, which #2523 brought below its own ceilings
+# too: lib 349 -> 295, corpus 1469 -> 1177, pilots 56 -> 41, refused 318 -> 314; src does not move.
 src=39
-lib=376
-corpus=1358
-pilots=46
-refused=315
+lib=295
+corpus=1177
+pilots=41
+refused=314

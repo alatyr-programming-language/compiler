@@ -18,50 +18,21 @@
 ## `rt::…` and its types named `rt::Vec` / `rt::Arena` (the self-host parser skips param-type
 ## annotations; Stage-0 resolves the qualified type).
 
-## Compare the source span `[start, start+length)` to the literal `lit`, byte by byte (via the
-## spec byte access `bytes(...)[i]` — no `str_at`/`contains`, so it lowers under both compilers).
-streq_src_lit := fn(src : str, start : usize, length : usize, lit : str) -> bool {
-  if length != lit.len { return false }
-  mut j : usize = 0
-  mut ok := true
-  while j < length {
-    if bytes(src)[start + j] != bytes(lit)[j] { ok = false }
-    j += 1
-  }
-  return ok
-}
-
 ## The token kind of an identifier span: 2 (keyword) if the lexeme is a v1 keyword, else 1.
-## The keyword set mirrors `lexer.al`'s `is_kw` table; matched by explicit per-keyword
-## `streq_src_lit` (not an array `contains`, which does not lower on the lean runtime).
+## The keyword set mirrors `lexer.al`'s `is_kw` table. The length picks the few keywords a word is
+## compared with: this runs once per word of every module, library included.
 kw_kind := fn(src : str, start : usize, length : usize) -> usize {
-  if streq_src_lit(src, start, length, "fn") { return 2 }
-  if streq_src_lit(src, start, length, "return") { return 2 }
-  if streq_src_lit(src, start, length, "in") { return 2 }
-  if streq_src_lit(src, start, length, "out") { return 2 }
-  if streq_src_lit(src, start, length, "struct") { return 2 }
-  if streq_src_lit(src, start, length, "enum") { return 2 }
-  if streq_src_lit(src, start, length, "mut") { return 2 }
-  if streq_src_lit(src, start, length, "if") { return 2 }
-  if streq_src_lit(src, start, length, "else") { return 2 }
-  if streq_src_lit(src, start, length, "match") { return 2 }
-  if streq_src_lit(src, start, length, "while") { return 2 }
-  if streq_src_lit(src, start, length, "for") { return 2 }
-  if streq_src_lit(src, start, length, "comptime") { return 2 }
-  if streq_src_lit(src, start, length, "pub") { return 2 }
-  if streq_src_lit(src, start, length, "type") { return 2 }
-  if streq_src_lit(src, start, length, "union") { return 2 }
-  if streq_src_lit(src, start, length, "loop") { return 2 }
-  if streq_src_lit(src, start, length, "defer") { return 2 }
-  if streq_src_lit(src, start, length, "break") { return 2 }
-  if streq_src_lit(src, start, length, "continue") { return 2 }
-  if streq_src_lit(src, start, length, "unchecked") { return 2 }
-  if streq_src_lit(src, start, length, "and") { return 2 }
-  if streq_src_lit(src, start, length, "or") { return 2 }
-  if streq_src_lit(src, start, length, "not") { return 2 }
-  if streq_src_lit(src, start, length, "when") { return 2 }
-  if streq_src_lit(src, start, length, "dyn") { return 2 }
-  return 1
+  w := str_at((src.ptr + start), length)
+  mut kw := false
+  if length == 2 { kw = w == "fn" or w == "in" or w == "if" or w == "or" }
+  else if length == 3 { kw = w == "mut" or w == "for" or w == "pub" or w == "and" or w == "not" or w == "out" or w == "dyn" }
+  else if length == 4 { kw = w == "else" or w == "loop" or w == "enum" or w == "type" or w == "when" }
+  else if length == 5 { kw = w == "match" or w == "while" or w == "break" or w == "defer" or w == "union" }
+  else if length == 6 { kw = w == "return" or w == "struct" }
+  else if length == 8 { kw = w == "comptime" or w == "continue" }
+  else if length == 9 { kw = w == "unchecked" }
+  if kw { return 2 }
+  1
 }
 
 ## What a word is in Grammar §2.3: an ordinary identifier, a keyword or reserved word, or a word that is

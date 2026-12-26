@@ -4698,7 +4698,8 @@ d_manifest_owned_module := fn(src : ptr(u8), ms : usize, ml : usize, pv : rt::Ve
   mut found := false
   while k < rt::vec_len(pv) and found == false {
     p := rt::svec_str_get(pv, k)
-    if d_manifest_owned_path(p) and d_mod_seg_eq(src, ms, ml, rt::vec_get(name_start, k), rt::vec_get(name_len, k)) { found = true }
+    ## the name first: it differs for every file but one, and the path test reads the whole path
+    if d_mod_seg_eq(src, ms, ml, rt::vec_get(name_start, k), rt::vec_get(name_len, k)) and d_manifest_owned_path(p) { found = true }
     k += 1
   }
   found
@@ -6032,6 +6033,31 @@ pub compile_files_test_with_options := fn(paths : str, in out a : Arena, ceiling
   return compile_files_mode(paths, a, true, pkg_entry, ceiling, filter, 0, false)
 }
 
+## #2070 — the tokens of module `k`, for a front end that parses every module twice. The two passes read the
+## same text, so a program whose source is at most `D_KEEP_TOKENS_MAX` bytes keeps the first pass's tokens;
+## a larger one (the compiler itself) lexes again into the same room, one module at a time. `kept` holds
+## three words per module lexed so far: its token list's address, length and capacity.
+D_KEEP_TOKENS_MAX : usize = 4194304
+d_module_tokens := fn(in out tokar : rt::Arena, in out kept : rt::Vec, keep : bool, k : usize, base : usize, soff : usize, slen : usize) -> rt::Vec {
+  if keep and rt::vec_len(kept) > k * 3 {
+    at := rt::vec_get(kept, k * 3)
+    ln := rt::vec_get(kept, k * 3 + 1)
+    cp := rt::vec_get(kept, k * 3 + 2)
+    return rt::Vec(data = rt::rec_at(at), len = ln, cap = cp)
+  }
+  if not keep { tokar.off = 0 }
+  mut toks := rt::vec_cap(tokar, slen + 16)
+  zt := lexrt::lex_rt(str_at(base + soff, slen), soff, toks, tokar)
+  if keep {
+    ## unchecked-ok: the list's address as a table word; it lives in `tokar`, which this keeps
+    at := unchecked bitcast(usize, toks.data)
+    rt::vec_push(kept, at)
+    rt::vec_push(kept, toks.len)
+    rt::vec_push(kept, toks.cap)
+  }
+  toks
+}
+
 compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry : str, ceiling : str, filter : str, spanbase : usize, library_mode : bool) -> strbuf::StrBuf {
   ## One rt arena backs the rt::StrBuf source-concat + output buffers AND the token/decl records
   ## (created first; mmap is lazy). This is the TOOL-1 self-compile path — the concatenated `.al`
@@ -6212,21 +6238,22 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   parser::clear_type_decls()
   parser::set_manifest_value(MANIFEST_HAS, MANIFEST_VALUE_S)
   mut nstr : usize = 0
+  keep := strbuf::buf_len(bld) <= D_KEEP_TOKENS_MAX
+  mut kept := rt::vec_cap(tar, n * 3)
   ## --- PASS 1: parse to discover enum-type names (results otherwise discarded) ---
   k = 0
   while k < n {
     soff := rt::vec_get(src_off, k)
     slen := rt::vec_get(src_len, k)
-    tcap := slen + 16
-    tokar.off = 0
-    mut rt_toks := rt::vec_cap(tokar, tcap)
-    zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
+    mut rt_toks := d_module_tokens(tokar, kept, keep, k, base, soff, slen)
     mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
     ## stdlib module ahead of it (parser.al `src_line_at` / `P_MOD_BASE`).
     parser::set_module_base(soff)
+    parser::set_skip_bodies(lower_layout::module_in_stdlib(rt::vec_get(mod_start, k), rt::vec_get(mod_len, k)))
     pr := parser::parse_program(pc, decls, tar)
+    parser::set_skip_bodies(false)
     match pr { Result::Ok(c) => {}; Result::Err(e) => { pek := d_perr_kind(e) ; pmns := rt::vec_get(name_start, k) ; pmnl := rt::vec_get(name_len, k) ; d_parse_reject(pc, pek, soff, slen, pmns, pmnl, tar) } }
     nstr = pc.nstr
     k += 1
@@ -6257,10 +6284,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   while k < n {
     soff := rt::vec_get(src_off, k)
     slen := rt::vec_get(src_len, k)
-    tcap := slen + 16
-    tokar.off = 0                              ## reuse `tokar` for THIS module's tokens (prev module's are dead)
-    mut rt_toks := rt::vec_cap(tokar, tcap)
-    zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
+    mut rt_toks := d_module_tokens(tokar, kept, keep, k, base, soff, slen)
     mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
@@ -8651,15 +8675,14 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   ## `check` therefore returned 0 on programs `build` rejects. `compile_files` / `d_compile_file_multi` /
   ## `compile_file_fmt` already run this two-pass shape; this makes `check` agree with them.
   ## (Allocated after PASS 1, from its counts — #814.)
+  keep := strbuf::buf_len(bld) <= D_KEEP_TOKENS_MAX
+  mut kept := rt::vec_cap(tar, n * 3)
   ## --- PASS 1: parse with a NULL enum table to discover the enum-type names ---
   k = 0
   while k < n {
     soff := rt::vec_get(src_off, k)
     slen := rt::vec_get(src_len, k)
-    tcap := slen + 16
-    tokar.off = 0
-    mut rt_toks := rt::vec_cap(tokar, tcap)
-    zt := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks, tokar)
+    mut rt_toks := d_module_tokens(tokar, kept, keep, k, base, soff, slen)
     mut pc := PC(toks = ptr(rt_toks), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = unchecked bitcast(ptr(rt::Vec), 0))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient
@@ -8728,10 +8751,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   while k < n {
     soff := rt::vec_get(src_off, k)
     slen := rt::vec_get(src_len, k)
-    tcap := slen + 16
-    tokar.off = 0
-    mut rt_toks2 := rt::vec_cap(tokar, tcap)
-    zt2 := lexrt::lex_rt(str_at(base + soff, slen), soff, rt_toks2, tokar)
+    mut rt_toks2 := d_module_tokens(tokar, kept, keep, k, base, soff, slen)
     mut pc2 := PC(toks = ptr(rt_toks2), src = rt::rec_at(base), idx = 0, arena = ptr(na), nstr = nstr, mod_s = rt::vec_get(mod_start, k), mod_l = rt::vec_get(mod_len, k), enums = ptr(ev))
     ## tell the parser where THIS module starts in the shared buffer, so a parser-level located reject
     ## counts its line from the MODULE base, not from the base of a buffer that holds every ambient

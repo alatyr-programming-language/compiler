@@ -24,7 +24,7 @@
 #                  tokenizer — it needs the operand's type — and is counted by the compiler instead
 #                  (`strict_forms_check.sh --typed`, over the #529 census channel).
 #   kind-literal   a KIND compared with, or computed from, an integer literal: a name or field
-#                  `kind`, `tag`, `prov`, `flags`, `*_kind`, `*_tag` (or a call `*_kind(…)`) as one
+#                  `kind`, `tag`, `prov`, `flags`, `*_kind`, `*_tag` (or a call `*_kind(…)`, `kind_at(…)`) as one
 #                  operand of `==` `!=` `<` `>` `<=` `>=` `+` `-` `&` `|`, the other being an integer
 #                  literal; and a `match` over such a name whose arm pattern is an integer literal.
 #   try-inline     the VALUE of a `?` used inside a larger expression — `?` followed on its own line
@@ -36,7 +36,7 @@
 # rule kept anywhere else is a rule people route around.
 function isalnum_(c) { return c ~ /^[A-Za-z0-9_]$/ }
 function isint_(t)   { return t ~ /^[0-9]/ }
-function iskind_(t)  { return t ~ /^(kind|tag|prov|flags)$/ || t ~ /_(kind|tag)$/ }
+function iskind_(t)  { return t ~ /^(kind|tag|prov|flags)$/ || t ~ /_(kind|tag)$/ || t == "kind_at" }
 function iscmp_(t)   { return t == "==" || t == "!=" || t == "<" || t == ">" || t == "<=" || t == ">=" }
 function iskop_(t)   { return iscmp_(t) || t == "+" || t == "-" || t == "&" || t == "|" }
 
